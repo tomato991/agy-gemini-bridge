@@ -43,6 +43,7 @@ from sanitizer import (  # noqa: E402
     is_excluded_rel_path,
     redact_text,
 )
+import guard_ops  # noqa: E402
 import web_relay  # noqa: E402
 
 BRIDGE_VERSION = "2.3.1"
@@ -306,8 +307,29 @@ def _bridge_state_lock(root: Path) -> Iterator[None]:
                 pass
 
 
+def _env_synthetic_enabled() -> bool:
+    return os.environ.get("AGY_BRIDGE_SYNTHETIC", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _effective_synthetic(flag: bool) -> bool:
+    if flag:
+        os.environ["AGY_BRIDGE_SYNTHETIC"] = "1"
+        return True
+    return _env_synthetic_enabled()
+
+
 def resolve_bridge_root(cli_root: Optional[str] = None) -> Path:
-    raw = cli_root or os.environ.get("AGY_GEMINI_BRIDGE_ROOT") or str(DEFAULT_BRIDGE_ROOT)
+    raw = (
+        cli_root
+        or os.environ.get("AGY_GEMINI_BRIDGE_ROOT", "").strip()
+        or os.environ.get("AGY_BRIDGE_ROOT", "").strip()
+        or str(DEFAULT_BRIDGE_ROOT)
+    )
     return Path(raw).expanduser().resolve()
 
 
@@ -1594,7 +1616,7 @@ def cmd_pack(args: argparse.Namespace) -> Dict[str, Any]:
         redacted_instructions, instr_redactions = redact_text(args.instructions)
         redaction_count += instr_redactions
 
-        synthetic = bool(getattr(args, "synthetic", False))
+        synthetic = _effective_synthetic(bool(getattr(args, "synthetic", False)))
 
         # Preliminary size to compute estimated saved tokens.
         prelim_doc = _build_inbox_document(
@@ -1870,7 +1892,9 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
     target_model = getattr(args, "model", None) or inbox_meta.get("model") or "4 Neon"
     target_thinking = getattr(args, "thinking", None) or inbox_meta.get("thinking") or "High"
     gem_url = getattr(args, "gem_url", None)
-    is_synthetic = bool(getattr(args, "synthetic", False) or inbox_meta.get("synthetic", False))
+    is_synthetic = _effective_synthetic(
+        bool(getattr(args, "synthetic", False) or inbox_meta.get("synthetic", False))
+    )
     extra_attachments = _parse_extra_attachments(getattr(args, "attach", None))
     prompt_chars = len(prompt_text)
     raw_bytes = len(prompt_text.encode("utf-8"))
@@ -2147,7 +2171,9 @@ def cmd_submit(args: argparse.Namespace) -> Dict[str, Any]:
     inbox_meta: Dict[str, Any] = {}
     if inbox_path.is_file():
         inbox_meta = _parse_inbox_meta(inbox_path.read_text(encoding="utf-8"))
-    is_synthetic = bool(getattr(args, "synthetic", False) or inbox_meta.get("synthetic", False))
+    is_synthetic = _effective_synthetic(
+        bool(getattr(args, "synthetic", False) or inbox_meta.get("synthetic", False))
+    )
 
     outbox_path = _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}.result.md")
     normalized = content if content.endswith("\n") else content + "\n"
@@ -2323,7 +2349,9 @@ def cmd_pull_doc(args: argparse.Namespace) -> Dict[str, Any]:
     inbox_meta: Dict[str, Any] = {}
     if inbox_path.is_file():
         inbox_meta = _parse_inbox_meta(inbox_path.read_text(encoding="utf-8"))
-    is_synthetic = bool(getattr(args, "synthetic", False) or inbox_meta.get("synthetic", False))
+    is_synthetic = _effective_synthetic(
+        bool(getattr(args, "synthetic", False) or inbox_meta.get("synthetic", False))
+    )
 
     encoded = normalized.encode("utf-8")
     _record_telemetry_event(
@@ -2439,7 +2467,7 @@ def _collect_task(
             inbox_text = inbox_path.read_text(encoding="utf-8")
             inbox_meta = _parse_inbox_meta(inbox_text)
 
-        is_synthetic = bool(synthetic or inbox_meta.get("synthetic", False))
+        is_synthetic = _effective_synthetic(bool(synthetic or inbox_meta.get("synthetic", False)))
 
         archive_dir = _ensure_within(root / "03_ARCHIVE", root / "03_ARCHIVE" / task_id)
         archive_dir.mkdir(parents=True, exist_ok=True)
@@ -2571,7 +2599,7 @@ def cmd_collect(args: argparse.Namespace) -> Dict[str, Any]:
         sync=sync,
         task_id=args.task_id,
         min_chars=args.min_chars,
-        synthetic=bool(getattr(args, "synthetic", False)),
+        synthetic=_effective_synthetic(bool(getattr(args, "synthetic", False))),
         default_channel="manual",
     )
 
@@ -2679,7 +2707,7 @@ def cmd_watch(args: argparse.Namespace) -> Dict[str, Any]:
     sync = not args.no_sync
     _ensure_local_dirs(root)
     min_chars = int(args.min_chars)
-    synthetic = bool(getattr(args, "synthetic", False))
+    synthetic = _effective_synthetic(bool(getattr(args, "synthetic", False)))
 
     if args.once:
         cycle = _watch_poll_once(root, remote, sync, min_chars, synthetic)
@@ -2877,6 +2905,13 @@ def cmd_umount(args: argparse.Namespace) -> Dict[str, Any]:
     raise BridgeError(f"Failed to unmount {mount_dir}: {last_err or 'no unmount utility found'}")
 
 
+def cmd_guard(args: argparse.Namespace) -> Dict[str, Any]:
+    try:
+        return guard_ops.dispatch_guard_args(args)
+    except guard_ops.GuardOpsError as exc:
+        raise BridgeError(str(exc)) from exc
+
+
 def build_parser() -> argparse.ArgumentParser:
     root_common = argparse.ArgumentParser(add_help=False)
     root_common.add_argument("--bridge-root", default=None, help="Override local bridge directory")
@@ -3005,6 +3040,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_umount = sub.add_parser("umount", parents=[common], help="Unmount Drive bus")
     p_umount.add_argument("--dir", default=None, help=f"Mount point (default: {DEFAULT_MOUNT_DIR})")
 
+    guard_ops.register_guard_subparser(sub, parents=[common])
+
     return parser
 
 
@@ -3036,6 +3073,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "browser": cmd_browser,
         "watch": cmd_watch,
         "analytics": cmd_analytics,
+        "guard": cmd_guard,
         "mount": cmd_mount,
         "umount": cmd_umount,
     }

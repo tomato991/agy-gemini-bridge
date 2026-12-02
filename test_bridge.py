@@ -3361,6 +3361,88 @@ class CdpParityAndSecurityRegressionTests(unittest.TestCase):
             self.assertNotIn(uuid_tok, outbox_txt)
             self.assertNotIn(uuid_tok, json.dumps(res))
 
+    def test_cross_component_env_resolution_synthetic_and_guard_cli(self) -> None:
+        import analytics
+        import guard_ops
+
+        guard_dir = str(Path(__file__).resolve().parent / "plugins" / "agy-gemini-bridge" / "scripts")
+        if guard_dir not in sys.path:
+            sys.path.insert(0, guard_dir)
+        import agy_guard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            canonical_root = base / "canon" / "bridge_work"
+            legacy_root = base / "legacy" / "bridge_work"
+            explicit_telem = base / "explicit_telem"
+            fake_home = base / "home"
+            ws_dir = base / "ws"
+            fake_home.mkdir(parents=True)
+            ws_dir.mkdir(parents=True)
+
+            # 1) Canonical root only
+            env1 = {"HOME": str(fake_home), "AGY_GEMINI_BRIDGE_ROOT": str(canonical_root)}
+            with mock.patch.dict(os.environ, env1, clear=True):
+                b_root = bridge.resolve_bridge_root()
+                self.assertEqual(b_root, canonical_root.resolve())
+                self.assertEqual(analytics.resolve_canonical_bridge_root(), canonical_root.resolve())
+                self.assertEqual(Path(agy_guard._telemetry_file_path()).parent, canonical_root.parent / "telemetry")
+                self.assertEqual(guard_ops.inspect_bridge_paths()["telemetry_dir"], str(canonical_root.parent / "telemetry"))
+
+            # 2) Legacy AGY_BRIDGE_ROOT only
+            env2 = {"HOME": str(fake_home), "AGY_BRIDGE_ROOT": str(legacy_root)}
+            with mock.patch.dict(os.environ, env2, clear=True):
+                self.assertEqual(bridge.resolve_bridge_root(), legacy_root.resolve())
+                self.assertEqual(analytics.resolve_canonical_bridge_root(), legacy_root.resolve())
+                self.assertEqual(Path(agy_guard._telemetry_file_path()).parent, legacy_root.parent / "telemetry")
+                self.assertEqual(guard_ops.inspect_bridge_paths()["telemetry_dir"], str(legacy_root.parent / "telemetry"))
+
+            # 3) Dual conflicting roots -> canonical AGY_GEMINI_BRIDGE_ROOT wins + guard status warns
+            env3 = {
+                "HOME": str(fake_home),
+                "AGY_GEMINI_BRIDGE_ROOT": str(canonical_root),
+                "AGY_BRIDGE_ROOT": str(legacy_root),
+            }
+            with mock.patch.dict(os.environ, env3, clear=True):
+                self.assertEqual(bridge.resolve_bridge_root(), canonical_root.resolve())
+                self.assertEqual(Path(agy_guard._telemetry_file_path()).parent, canonical_root.parent / "telemetry")
+                st = self._run_cli(["guard", "status", "--workspace", str(ws_dir)])
+                self.assertEqual(st["status"], "OK")
+                self.assertEqual(st["telemetry_dir"], str(canonical_root.parent / "telemetry"))
+                self.assertTrue(st["env_conflict_warning"])
+
+            # 4) Explicit AGY_BRIDGE_TELEMETRY_DIR overrides both roots across all modules
+            env4 = {
+                "HOME": str(fake_home),
+                "AGY_GEMINI_BRIDGE_ROOT": str(canonical_root),
+                "AGY_BRIDGE_ROOT": str(legacy_root),
+                "AGY_BRIDGE_TELEMETRY_DIR": str(explicit_telem),
+            }
+            with mock.patch.dict(os.environ, env4, clear=True):
+                self.assertEqual(analytics.resolve_telemetry_dir(bridge.resolve_bridge_root()), explicit_telem.resolve())
+                self.assertEqual(Path(agy_guard._telemetry_file_path()).parent, explicit_telem.resolve())
+                self.assertEqual(guard_ops.inspect_bridge_paths()["telemetry_dir"], str(explicit_telem.resolve()))
+
+            # 5) AGY_BRIDGE_SYNTHETIC propagates from CLI --synthetic and env, and guard CLI enforces --yes
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home), "AGY_BRIDGE_TELEMETRY_DIR": str(explicit_telem)}, clear=True):
+                self.assertFalse(bridge._effective_synthetic(False))
+                self.assertTrue(bridge._effective_synthetic(True))
+                self.assertEqual(os.environ.get("AGY_BRIDGE_SYNTHETIC"), "1")
+                self.assertTrue(agy_guard._is_synthetic({}))
+                os.environ.pop("AGY_BRIDGE_SYNTHETIC", None)
+
+                # guard funnel returns JSON with readiness status INSUFFICIENT_DATA
+                funnel_out = self._run_cli(["guard", "funnel", "--since", "14d"])
+                self.assertEqual(funnel_out["readiness"]["status"], "INSUFFICIENT_DATA")
+
+                # guard mode enforce requires --yes
+                err_txt = self._run_cli_err(["guard", "mode", "enforce"])
+                self.assertIn("--yes", err_txt)
+                ok_mode = self._run_cli(["guard", "mode", "enforce", "--yes"])
+                self.assertEqual(ok_mode["mode"], "enforce")
+                ok_back = self._run_cli(["guard", "mode", "shadow"])
+                self.assertEqual(ok_back["mode"], "shadow")
+
 
 if __name__ == "__main__":
     unittest.main()

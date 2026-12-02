@@ -165,7 +165,8 @@ Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--rem
 | `watch` | Poll `02_OUTBOX/` and auto-collect completed results: `--once`, `--interval <s>`, `--min-chars`, `--max-cycles`, `--synthetic` |
 | `browser` | Inspect, authorize existing Chrome (`connect`), or manage isolated Chrome CDP profile: `start \| status \| connect \| stop` (`--port`, `--wait-allow`, `--devtools-active-port-file`, `--headless`, `--profile-dir`, `--url`, `--cdp-url`) |
 | `stats` | Print concise offloaded task and token-savings summary from `MANIFEST.json` |
-| `analytics` | Inspect Before/After telemetry & generate reports: `--days <N>`, `--format {json,md,html,x-thread,all}`, `--refresh`, `--init-baseline`, `--force`, `--include-synthetic`, `--html-out <path>` |
+| `analytics` | Inspect Before/After telemetry, guard funnel readiness & generate reports: `--days <N>`, `--format {json,md,html,x-thread,all}`, `--refresh`, `--init-baseline`, `--force`, `--include-synthetic`, `--html-out <path>` |
+| `guard` | Manage `agy-guard`: `status [--workspace PATH]`, `funnel [--since 14d] [--include-synthetic]`, `mode shadow\|enforce\|off [--yes]`, `reset-env --workspace PATH [--yes]` |
 | `mount` / `umount` | Optional `rclone mount --daemon` / unmount helper (`--dir <path>`) |
 
 ---

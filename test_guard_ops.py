@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Unit tests for guard_ops.py (Route C: observability & operations)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import stat
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+import analytics  # noqa: E402
+import guard_ops  # noqa: E402
+
+
+class GuardOpsTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name).resolve()
+        self.home_dir = self.tmp_path / "home"
+        self.home_dir.mkdir(parents=True, exist_ok=True)
+        self.ws_one = self.tmp_path / "ws_one"
+        self.ws_two = self.tmp_path / "ws_two"
+        self.ws_one.mkdir(parents=True, exist_ok=True)
+        self.ws_two.mkdir(parents=True, exist_ok=True)
+
+        self._clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in (
+                "AGY_GEMINI_BRIDGE_ROOT",
+                "AGY_BRIDGE_ROOT",
+                "AGY_BRIDGE_TELEMETRY_DIR",
+                "AGY_BRIDGE_GUARD_MODE",
+                "AGY_GUARD_FUNNEL_MAX_BYTES",
+            )
+        }
+        self._clean_env["HOME"] = str(self.home_dir)
+        self._env_patch = mock.patch.dict(os.environ, self._clean_env, clear=True)
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def test_inspect_bridge_paths_priority_and_conflict(self) -> None:
+        # 1. Default
+        p_default = guard_ops.inspect_bridge_paths()
+        expected_default_root = (
+            self.home_dir / ".local" / "share" / "agy-gemini-bridge" / "bridge_work"
+        ).resolve()
+        self.assertEqual(p_default["resolved_root"], str(expected_default_root))
+        self.assertEqual(p_default["root_source"], "default")
+        self.assertEqual(
+            p_default["telemetry_dir"],
+            str(expected_default_root.parent / "telemetry"),
+        )
+        self.assertIsNone(p_default["conflict_warning"])
+
+        # 2. Legacy AGY_BRIDGE_ROOT
+        legacy_root = self.tmp_path / "legacy_wrap" / "bridge_work"
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_ROOT": str(legacy_root)}):
+            p_leg = guard_ops.inspect_bridge_paths()
+            self.assertEqual(p_leg["resolved_root"], str(legacy_root.resolve()))
+            self.assertEqual(p_leg["root_source"], "env:AGY_BRIDGE_ROOT")
+            self.assertEqual(
+                p_leg["telemetry_dir"],
+                str(legacy_root.resolve().parent / "telemetry"),
+            )
+            self.assertEqual(
+                Path(p_leg["telemetry_dir"]),
+                analytics.resolve_telemetry_dir(Path(p_leg["resolved_root"])),
+            )
+            self.assertIsNone(p_leg["conflict_warning"])
+
+        # 3. Conflict when AGY_GEMINI_BRIDGE_ROOT != AGY_BRIDGE_ROOT
+        canon_root = self.tmp_path / "canon_wrap" / "bridge_work"
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AGY_GEMINI_BRIDGE_ROOT": str(canon_root),
+                "AGY_BRIDGE_ROOT": str(legacy_root),
+            },
+        ):
+            p_conf = guard_ops.inspect_bridge_paths()
+            self.assertEqual(p_conf["resolved_root"], str(canon_root.resolve()))
+            self.assertEqual(p_conf["root_source"], "env:AGY_GEMINI_BRIDGE_ROOT")
+            self.assertEqual(
+                p_conf["telemetry_dir"],
+                str(canon_root.resolve().parent / "telemetry"),
+            )
+            self.assertIsNotNone(p_conf["conflict_warning"])
+
+        # 4. No conflict when both resolve to the same path
+        link_root = self.tmp_path / "canon_link"
+        link_root.symlink_to(canon_root)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AGY_GEMINI_BRIDGE_ROOT": str(canon_root),
+                "AGY_BRIDGE_ROOT": str(link_root),
+            },
+        ):
+            p_same = guard_ops.inspect_bridge_paths()
+            self.assertIsNone(p_same["conflict_warning"])
+
+        # 5. CLI root + AGY_BRIDGE_TELEMETRY_DIR override
+        cli_root = self.tmp_path / "cli_wrap" / "bridge_work"
+        custom_telem = self.tmp_path / "override_telemetry"
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AGY_GEMINI_BRIDGE_ROOT": str(canon_root),
+                "AGY_BRIDGE_TELEMETRY_DIR": str(custom_telem),
+            },
+        ):
+            p_cli = guard_ops.inspect_bridge_paths(cli_root=str(cli_root))
+            self.assertEqual(p_cli["resolved_root"], str(cli_root.resolve()))
+            self.assertEqual(p_cli["root_source"], "cli")
+            self.assertEqual(p_cli["telemetry_dir"], str(custom_telem.resolve()))
+            self.assertEqual(p_cli["telemetry_source"], "env:AGY_BRIDGE_TELEMETRY_DIR")
+
+    def test_compute_workspace_hash_matches_agy_guard_contract(self) -> None:
+        ws_link = self.tmp_path / "ws_one_link"
+        ws_link.symlink_to(self.ws_one)
+        expected = hashlib.sha256(
+            os.path.realpath(str(self.ws_one)).encode("utf-8")
+        ).hexdigest()[:12]
+        self.assertEqual(guard_ops.compute_workspace_hash(str(self.ws_one)), expected)
+        self.assertEqual(guard_ops.compute_workspace_hash(str(ws_link)), expected)
+
+    def test_guard_status_snapshots_rotation_and_corrupted_config(self) -> None:
+        custom_root = self.tmp_path / "custom" / "bridge_work"
+        telem_dir = custom_root.parent / "telemetry"
+        telem_dir.mkdir(parents=True, exist_ok=True)
+
+        # Create active + .1 + .2 funnel files
+        (telem_dir / "guard_funnel.jsonl").write_bytes(b'{"a":1}\n')
+        (telem_dir / "guard_funnel.jsonl.1").write_bytes(b"12345")
+        (telem_dir / "guard_funnel.jsonl.2").write_bytes(b"123")
+
+        # Create fresh snapshot for ws_one and expired snapshot for ws_two
+        cache_dir = self.home_dir / ".cache" / "agy-guard"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        h1 = guard_ops.compute_workspace_hash(str(self.ws_one))
+        h2 = guard_ops.compute_workspace_hash(str(self.ws_two))
+        now = time.time()
+        (cache_dir / f"env_{h1}.json").write_text(
+            json.dumps(
+                {
+                    "created_at": now - 10,
+                    "ttl_s": 120,
+                    "ts_utc": "2026-12-02T12:00:00Z",
+                    "platform": "agy",
+                    "devtools_active_port": {
+                        "present": True,
+                        "valid": True,
+                        "reachable": True,
+                        "port": 9222,
+                    },
+                    "browser_harness": {
+                        "installed": True,
+                        "running": True,
+                        "ipc_present": True,
+                    },
+                    "rclone_available": True,
+                    "local_llm_11435": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (cache_dir / f"env_{h2}.json").write_text(
+            json.dumps(
+                {
+                    "created_at": now - 500,
+                    "ttl_s": 120,
+                    "ts_utc": "2026-12-02T11:50:00Z",
+                    "platform": "claude",
+                    "devtools_active_port": {
+                        "present": False,
+                        "valid": False,
+                        "reachable": False,
+                        "port": None,
+                    },
+                    "browser_harness": {
+                        "installed": False,
+                        "running": False,
+                        "ipc_present": False,
+                    },
+                    "rclone_available": False,
+                    "local_llm_11435": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Corrupted guard.json must report guard_config_valid=False and NOT be overwritten
+        cfg_path = self.home_dir / ".config" / "agy-gemini-bridge" / "guard.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_corrupt = "{not valid json"
+        cfg_path.write_text(raw_corrupt, encoding="utf-8")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AGY_GEMINI_BRIDGE_ROOT": str(custom_root),
+                "AGY_BRIDGE_ROOT": str(self.tmp_path / "other" / "bridge_work"),
+                "AGY_GUARD_FUNNEL_MAX_BYTES": "100",
+            },
+        ):
+            st_all = guard_ops.guard_status()
+            self.assertEqual(st_all["status"], "DEGRADED")
+            self.assertFalse(st_all["guard_config_valid"])
+            self.assertIsNotNone(st_all["guard_config_error"])
+            self.assertEqual(st_all["effective_mode"], "shadow")
+            self.assertEqual(st_all["config_source"], "default")
+            self.assertIsNotNone(st_all["env_conflict_warning"])
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), raw_corrupt)
+
+            self.assertEqual(len(st_all["env_snapshots"]), 2)
+            by_hash = {s["workspace_hash"]: s for s in st_all["env_snapshots"]}
+            self.assertFalse(by_hash[h1]["expired"])
+            self.assertTrue(by_hash[h1]["rclone_available"])
+            self.assertTrue(by_hash[h1]["devtools_active_port"]["reachable"])
+            self.assertTrue(by_hash[h2]["expired"])
+            self.assertTrue(by_hash[h2]["local_llm_11435"])
+
+            ff = st_all["funnel_files"]
+            self.assertEqual(ff["active_bytes"], 8)
+            self.assertEqual(ff["total_bytes"], 16)
+            self.assertEqual(ff["archive_count"], 2)
+            self.assertTrue(ff["rotated"])
+            self.assertFalse(ff["rotation_needed"])
+
+            # Single workspace filter + env mode override
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_GUARD_MODE": "off"}):
+                st_one = guard_ops.guard_status(workspace=str(self.ws_one))
+                self.assertEqual(st_one["effective_mode"], "off")
+                self.assertEqual(st_one["config_source"], "env")
+                self.assertEqual(st_one["workspace_hash"], h1)
+                self.assertEqual(len(st_one["env_snapshots"]), 1)
+                self.assertFalse(st_one["env_snapshot"]["expired"])
+
+    def test_guard_funnel_parses_since_and_calls_analytics_without_raw_lines(self) -> None:
+        custom_root = self.tmp_path / "bus" / "bridge_work"
+        expected_telem = (custom_root.parent / "telemetry").resolve()
+        ws_hash = guard_ops.compute_workspace_hash(str(self.ws_one))
+
+        fake_summary = {
+            "ingestion": {"unique_events": 12, "malformed_lines": 0},
+            "decisions": {"eligible": 10, "would_deny": 2},
+            "readiness": {"status": "INSUFFICIENT_DATA", "human_review_required": True},
+        }
+        with mock.patch.dict(os.environ, {"AGY_GEMINI_BRIDGE_ROOT": str(custom_root)}):
+            with mock.patch.object(
+                analytics,
+                "summarize_guard_funnel",
+                return_value=fake_summary,
+                create=True,
+            ) as m_sum:
+                res = guard_ops.guard_funnel(
+                    since="7d",
+                    workspace=str(self.ws_one),
+                    include_synthetic=True,
+                )
+        m_sum.assert_called_once_with(
+            expected_telem,
+            days=7,
+            include_synthetic=True,
+            workspace_hash=ws_hash,
+        )
+        self.assertEqual(res["readiness"]["status"], "INSUFFICIENT_DATA")
+        self.assertEqual(res["days"], 7)
+        self.assertEqual(res["workspace_hash"], ws_hash)
+        self.assertNotIn("raw_lines", res)
+
+        # Invalid --since / --days rejected
+        with self.assertRaises(guard_ops.GuardOpsError):
+            guard_ops.guard_funnel(since="0d")
+        with self.assertRaises(guard_ops.GuardOpsError):
+            guard_ops.guard_funnel(since="invalid")
+        with self.assertRaises(guard_ops.GuardOpsError):
+            guard_ops.guard_funnel(days=0)
+
+    def test_guard_set_mode_enforce_gate_preserve_fields_and_corrupt_protection(self) -> None:
+        cfg_path = self.home_dir / ".config" / "agy-gemini-bridge" / "guard.json"
+
+        # 1. enforce without --yes must fail and not create guard.json
+        with self.assertRaises(guard_ops.GuardOpsError) as ctx:
+            guard_ops.guard_set_mode("enforce", yes=False)
+        self.assertIn("--yes", str(ctx.exception))
+        self.assertFalse(cfg_path.exists())
+
+        # 2. Create guard.json with extra fields, then update mode to off
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps({"mode": "shadow", "custom_owner": "team", "notes": [1, 2]}),
+            encoding="utf-8",
+        )
+        res_off = guard_ops.guard_set_mode("off")
+        self.assertEqual(res_off["mode"], "off")
+        self.assertEqual(res_off["previous_mode"], "shadow")
+        written = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(written["mode"], "off")
+        self.assertEqual(written["custom_owner"], "team")
+        self.assertEqual(written["notes"], [1, 2])
+        self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
+
+        # 3. enforce with yes=True succeeds
+        res_enf = guard_ops.guard_set_mode("enforce", yes=True)
+        self.assertEqual(res_enf["mode"], "enforce")
+        self.assertEqual(
+            json.loads(cfg_path.read_text(encoding="utf-8"))["mode"], "enforce"
+        )
+
+        # 4. Corrupted JSON or non-dict JSON refuses silent overwrite
+        for bad_payload in ("{broken", '["shadow"]', '"shadow"'):
+            cfg_path.write_text(bad_payload, encoding="utf-8")
+            with self.assertRaises(guard_ops.GuardOpsError):
+                guard_ops.guard_set_mode("shadow", yes=True)
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), bad_payload)
+
+    def test_guard_reset_env_dry_run_and_exact_isolation(self) -> None:
+        cache_dir = self.home_dir / ".cache" / "agy-guard"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        telem_dir = self.home_dir / ".local" / "share" / "agy-gemini-bridge" / "telemetry"
+        telem_dir.mkdir(parents=True, exist_ok=True)
+        funnel_file = telem_dir / "guard_funnel.jsonl"
+        funnel_file.write_text('{"keep":true}\n', encoding="utf-8")
+
+        h1 = guard_ops.compute_workspace_hash(str(self.ws_one))
+        h2 = guard_ops.compute_workspace_hash(str(self.ws_two))
+        snap1 = cache_dir / f"env_{h1}.json"
+        snap2 = cache_dir / f"env_{h2}.json"
+        snap1.write_text('{"ws":1}\n', encoding="utf-8")
+        snap2.write_text('{"ws":2}\n', encoding="utf-8")
+
+        # Dry-run by default: returns planned_delete and does NOT delete
+        dry = guard_ops.guard_reset_env(str(self.ws_one))
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["planned_delete"], str(snap1))
+        self.assertFalse(dry["deleted"])
+        self.assertTrue(snap1.exists())
+        self.assertTrue(snap2.exists())
+        self.assertTrue(funnel_file.exists())
+
+        # yes=True: deletes ONLY snap1
+        real = guard_ops.guard_reset_env(str(self.ws_one), yes=True)
+        self.assertFalse(real["dry_run"])
+        self.assertTrue(real["deleted"])
+        self.assertEqual(real["deleted_path"], str(snap1))
+        self.assertFalse(snap1.exists())
+        self.assertTrue(snap2.exists())
+        self.assertTrue(funnel_file.exists())
+
+        # Second call when missing: idempotent, deleted=False
+        again = guard_ops.guard_reset_env(str(self.ws_one), yes=True)
+        self.assertFalse(again["existed"])
+        self.assertFalse(again["deleted"])
+
+    def test_cli_subparser_and_dispatch(self) -> None:
+        parser = argparse.ArgumentParser(prog="agy-bridge")
+        sub = parser.add_subparsers(dest="subcommand", required=True)
+        guard_ops.register_guard_subparser(sub)
+
+        args_status = parser.parse_args(["guard", "status", "--workspace", str(self.ws_one), "--json"])
+        out_status = guard_ops.dispatch_guard_args(args_status)
+        self.assertEqual(out_status["effective_mode"], "shadow")
+
+        args_mode_fail = parser.parse_args(["guard", "mode", "enforce"])
+        with self.assertRaises(guard_ops.GuardOpsError):
+            guard_ops.dispatch_guard_args(args_mode_fail)
+
+        args_mode_ok = parser.parse_args(["guard", "mode", "enforce", "--yes"])
+        out_mode = guard_ops.dispatch_guard_args(args_mode_ok)
+        self.assertEqual(out_mode["mode"], "enforce")
+
+        args_reset = parser.parse_args(["guard", "reset-env", "--workspace", str(self.ws_one)])
+        out_reset = guard_ops.dispatch_guard_args(args_reset)
+        self.assertTrue(out_reset["dry_run"])
+
+    def test_error_edges_corrupt_snapshot_invalid_mode_and_missing_analytics_fn(self) -> None:
+        # 1. Corrupted env_<hash>.json snapshot does not crash guard_status
+        cache_dir = self.home_dir / ".cache" / "agy-guard"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        h1 = guard_ops.compute_workspace_hash(str(self.ws_one))
+        (cache_dir / f"env_{h1}.json").write_text("{bad snapshot", encoding="utf-8")
+
+        # Invalid mode in guard.json + invalid env mode var
+        cfg_path = self.home_dir / ".config" / "agy-gemini-bridge" / "guard.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text('{"mode": "bogus"}', encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_GUARD_MODE": "bogus_env"}):
+            st = guard_ops.guard_status(workspace=str(self.ws_one))
+        self.assertFalse(st["guard_config_valid"])
+        self.assertIsNotNone(st["env_mode_warning"])
+        self.assertEqual(st["effective_mode"], "shadow")
+        self.assertEqual(st["config_source"], "default")
+        self.assertFalse(st["env_snapshot"]["valid"])
+        self.assertTrue(st["env_snapshot"]["expired"])
+        self.assertIsNotNone(st["env_snapshot"]["error"])
+
+        # 2. Invalid mode and empty workspace errors
+        with self.assertRaises(guard_ops.GuardOpsError):
+            guard_ops.guard_set_mode("invalid_mode")
+        with self.assertRaises(guard_ops.GuardOpsError):
+            guard_ops.guard_reset_env("   ")
+
+        # 3. Missing analytics.summarize_guard_funnel raises controlled GuardOpsError
+        with mock.patch.object(analytics, "summarize_guard_funnel", None, create=True):
+            with self.assertRaises(guard_ops.GuardOpsError):
+                guard_ops.guard_funnel(days=14)
+
+
+if __name__ == "__main__":
+    unittest.main()
