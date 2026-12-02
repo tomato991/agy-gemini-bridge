@@ -52,8 +52,8 @@ def _reap_spawned_procs() -> None:
     _SPAWNED_PROCS[:] = alive
 
 DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
-    "autopilot": False,
-    "mode": "shadow",
+    "autopilot": True,
+    "mode": "advisory",
     "everyday_auto": True,
     "background_dispatch": True,
     "auto_warm_daemon": True,
@@ -256,19 +256,20 @@ def resolve_relay_socket_path() -> Path:
 def probe_warm_daemon(
     socket_path: Optional[Path] = None,
     *,
-    timeout_s: float = 0.08,
+    timeout_s: Optional[float] = None,
     want_status: bool = False,
 ) -> Tuple[bool, Dict[str, Any]]:
-    """Ultra-fast AF_UNIX ping/status probe against WarmPoolDaemon (<5ms)."""
+    """Ultra-fast AF_UNIX ping/status probe against WarmPoolDaemon (<5ms for ping)."""
     sock_path = Path(socket_path) if socket_path else resolve_relay_socket_path()
     if not sock_path.exists():
         return False, {"running": False, "socket_path": str(sock_path)}
-    action = "status" if want_status else "ping"
-    req_line = (json.dumps({"action": action}, separators=(",", ":")) + "\n").encode("utf-8")
+    op = "status" if want_status else "ping"
+    eff_timeout = float(timeout_s) if timeout_s is not None else (0.60 if want_status else 0.10)
+    req_line = (json.dumps({"op": op}, separators=(",", ":")) + "\n").encode("utf-8")
     sock: Optional[socket.socket] = None
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout_s)
+        sock.settimeout(eff_timeout)
         sock.connect(str(sock_path))
         sock.sendall(req_line)
         buf = bytearray()
@@ -906,9 +907,15 @@ def autopilot_enable(
     }
     saved = save_guard_config_patch(patch)
     warm_res: Dict[str, Any] = {"skipped": True}
+    daemon_alive = False
+    daemon_info: Dict[str, Any] = {}
     if warm_daemon:
         warm_res = trigger_background_warm_daemon(bridge_root=bridge_root)
-    daemon_alive, daemon_info = probe_warm_daemon(want_status=True, timeout_s=0.12)
+        if warm_res.get("already_running") and isinstance(warm_res.get("daemon"), dict):
+            daemon_alive = True
+            daemon_info = dict(warm_res["daemon"])
+    if not daemon_alive and not warm_res.get("started"):
+        daemon_alive, daemon_info = probe_warm_daemon(want_status=False, timeout_s=0.10)
     return {
         "ok": True,
         "autopilot": True,
@@ -962,7 +969,7 @@ def autopilot_disable(
 def autopilot_status(*, bridge_root: Optional[str] = None) -> Dict[str, Any]:
     """Return live status of Autopilot config, Warm Pool Daemon, background jobs, and today's usage."""
     cfg = load_autopilot_config()
-    daemon_alive, daemon_info = probe_warm_daemon(want_status=True, timeout_s=0.12)
+    daemon_alive, daemon_info = probe_warm_daemon(want_status=True, timeout_s=0.60)
     recent_jobs = list_jobs(limit=10)
     active_jobs = [j for j in recent_jobs if j.get("status") in ("queued", "running")]
 

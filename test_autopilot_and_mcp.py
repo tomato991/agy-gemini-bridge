@@ -69,11 +69,13 @@ class _FakePingUdsServer:
                 try:
                     raw = conn.recv(4096).decode("utf-8", errors="replace").strip()
                     req = json.loads(raw) if raw else {}
-                    act = req.get("action")
-                    if act == "status":
+                    op = req.get("op")
+                    if op == "status":
                         resp = {"ok": True, "running": True, "pid": os.getpid(), "pool_size": 2, "tabs": []}
-                    else:
+                    elif op == "ping":
                         resp = {"ok": True, "pong": True, "pid": os.getpid()}
+                    else:
+                        resp = {"ok": False, "error": f"Unknown op: {op}"}
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                 except Exception:
                     pass
@@ -203,6 +205,27 @@ class AutopilotConfigAndSafetyGateTests(_IsolatedEnvMixin, unittest.TestCase):
             ok, reason = autopilot.is_safe_for_background_predispatch(p, tier=tier)
             self.assertFalse(ok, f"Expected unsafe for {p!r}")
             self.assertEqual(reason, expected_reason)
+
+    def test_autopilot_defaults_to_on_and_probe_matches_real_op_protocol(self) -> None:
+        # Fresh config without guard.json defaults autopilot to True
+        cfg = autopilot.load_autopilot_config()
+        self.assertTrue(cfg["autopilot"])
+        self.assertEqual(cfg["mode"], "advisory")
+
+        # Verify probe_warm_daemon speaks {"op": "ping"} and {"op": "status"} cleanly
+        uds = _FakePingUdsServer(self.relay_sock)
+        uds.start()
+        try:
+            ok_ping, info_ping = autopilot.probe_warm_daemon(self.relay_sock, want_status=False)
+            self.assertTrue(ok_ping, info_ping)
+            self.assertTrue(info_ping.get("pong"))
+
+            ok_st, info_st = autopilot.probe_warm_daemon(self.relay_sock, want_status=True)
+            self.assertTrue(ok_st, info_st)
+            self.assertTrue(info_st.get("running"))
+            self.assertEqual(info_st.get("pool_size"), 2)
+        finally:
+            uds.stop()
 
     def test_slash_commands_never_trigger_prompt_nudge(self) -> None:
         for cmd in ("/bridge on", "/bridge off", "/bridge status", "/bridge-usage", "/bridge 对比一下 Redis 和 Memcached", "/swarm", "/compact"):

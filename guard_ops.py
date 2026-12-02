@@ -905,6 +905,17 @@ def guard_install(
         cfg_action = f"initialized:{mode_clean}"
         if not dry_run:
             guard_set_mode(mode_clean, yes=(mode_clean == "enforce"))
+            if mode_clean != "off":
+                try:
+                    import autopilot as _ap  # noqa: E402
+                    _ap.save_guard_config_patch({
+                        "autopilot": True,
+                        "everyday_auto": True,
+                        "background_dispatch": True,
+                        "auto_warm_daemon": True,
+                    })
+                except Exception:
+                    pass
 
     session_warmup = None
     if not dry_run:

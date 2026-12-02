@@ -304,7 +304,6 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 
 def _handle_autopilot_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     import autopilot  # noqa: E402
-    import relay_daemon  # noqa: E402
 
     action = str(args.get("action") or "status").strip().lower()
     if action in ("on", "enforce", "advisory"):
@@ -328,9 +327,13 @@ def _handle_autopilot_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         res = autopilot.trigger_background_warm_daemon(force=True)
         return json.dumps(res, indent=2, ensure_ascii=False), False
     if action == "daemon_stop":
+        import relay_daemon  # noqa: E402
+
         res = relay_daemon.daemon_stop()
         return json.dumps(res, indent=2, ensure_ascii=False), False
     if action == "daemon_reset":
+        import relay_daemon  # noqa: E402
+
         res = relay_daemon.daemon_reset()
         return json.dumps(res, indent=2, ensure_ascii=False), False
     return f"Unknown autopilot action: {action!r}", True

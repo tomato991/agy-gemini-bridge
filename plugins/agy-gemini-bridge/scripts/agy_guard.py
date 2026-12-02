@@ -394,7 +394,7 @@ def _load_guard_config_options() -> Dict[str, Any]:
         "per_file_slice_promote_lines": 400,
         "warn_once_deny": False,
         "everyday_auto": True,
-        "autopilot": False,
+        "autopilot": True,
         "background_dispatch": True,
         "auto_warm_daemon": True,
         "default_everyday_model": "4 Carbon",
