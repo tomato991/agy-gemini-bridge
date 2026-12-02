@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import os
@@ -10,6 +11,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -22,6 +24,7 @@ DEFAULT_GEMINI_URL = "https://gemini.google.com/app"
 DEFAULT_CHROME_PROFILE_DIR = Path.home() / ".config" / "agy-gemini-bridge" / "chrome-profile"
 HOST_DEVTOOLS_ACTIVE_PORT = Path.home() / ".config" / "google-chrome" / "DevToolsActivePort"
 BROWSER_HARNESS_PATH = Path.home() / ".local" / "share" / "jev-ultrafast" / ".venv" / "bin" / "browser-harness"
+EGO_BROWSER_PATH = Path.home() / ".local" / "bin" / "ego-browser"
 
 MODEL_FALLBACK_CHAIN = (
     "4 Neon",
@@ -34,6 +37,7 @@ MODEL_FALLBACK_CHAIN = (
 
 CHROME_BINARY_CANDIDATES = (
     "/opt/google/chrome/chrome",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "google-chrome",
     "google-chrome-stable",
     "chromium",
@@ -113,7 +117,16 @@ EXTRACT_RESPONSE_MARKDOWN_JS = r"""
       return "";
     }
     const tag = node.tagName.toLowerCase();
-    if (tag === "script" || tag === "style" || tag === "button") {
+    if (
+      tag === "script" ||
+      tag === "style" ||
+      tag === "button" ||
+      tag === "uploader-file-preview" ||
+      tag === "sources-list" ||
+      tag === "model-response-disclaimers" ||
+      tag === "tts-control-v2" ||
+      tag === "message-actions"
+    ) {
       return "";
     }
     if (node.classList && (node.classList.contains("code-block-decoration") || node.classList.contains("buttons"))) {
@@ -323,7 +336,10 @@ def detect_display_env() -> Dict[str, str]:
         candidates: List[Path] = []
         if hasattr(os, "getuid"):
             candidates.append(Path(f"/run/user/{os.getuid()}/gdm/Xauthority"))
-        candidates.append(Path.home() / ".Xauthority")
+        try:
+            candidates.append(Path.home() / ".Xauthority")
+        except RuntimeError:
+            pass
         for cand in candidates:
             try:
                 if cand.is_file():
@@ -480,7 +496,7 @@ def browser_start(
 
     chrome_bin = _find_chrome_binary()
     env = detect_display_env()
-    if not headless and not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
+    if sys.platform != "darwin" and not headless and not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
         raise WebRelayError(
             "No DISPLAY or WAYLAND_DISPLAY detected (and /tmp/.X11-unix/X* absent). "
             "Pass --headless or start an X11 desktop session first."
@@ -725,8 +741,16 @@ def browser_status(
         except Exception as exc:
             check_error = str(exc)
 
+    ego_bin = _resolve_ego_browser_bin()
+    ego_exists = bool(ego_bin and ego_bin.exists())
+    ego_exec = bool(ego_bin and ego_bin.is_file() and os.access(ego_bin, os.X_OK))
+
     if not cdp_reachable:
-        next_action = "Run: agy-bridge browser start"
+        next_action = (
+            "Run: agy-bridge browser start (or use --mode ego-browser)"
+            if ego_exec
+            else "Run: agy-bridge browser start"
+        )
     elif not pw_avail:
         next_action = "Install python playwright or use: agy-bridge relay --mode bundle"
     elif login_required or not gemini_logged_in:
@@ -753,6 +777,11 @@ def browser_status(
             "path": str(harness),
             "exists": harness.exists(),
             "executable": harness.is_file() and os.access(harness, os.X_OK),
+        },
+        "ego_browser": {
+            "path": str(ego_bin or EGO_BROWSER_PATH),
+            "exists": ego_exists,
+            "executable": ego_exec,
         },
         "playwright_available": pw_avail,
         "gemini_logged_in": gemini_logged_in,
@@ -812,6 +841,8 @@ def _select_gemini_model(page: Any, requested_model: str) -> Tuple[str, bool]:
         return (current_label or "default"), True
 
     menu_item_selectors = (
+        'gem-menu-item[role="menuitemradio"]',
+        '[role="menuitemradio"]',
         '[role="menuitem"]',
         '[role="option"]',
         "button.mat-mdc-menu-item",
@@ -1249,7 +1280,7 @@ def _select_model(cand_list, thinking_lvl):
         expr = (
             "(() => {"
             "const target = " + json.dumps(cand.lower()) + ";"
-            "const items = Array.from(document.querySelectorAll('[role=\"menuitem\"], [role=\"option\"], button.mat-mdc-menu-item, .cdk-overlay-pane button'));"
+            "const items = Array.from(document.querySelectorAll('gem-menu-item[role=\"menuitemradio\"], [role=\"menuitemradio\"], [role=\"menuitem\"], [role=\"option\"], button.mat-mdc-menu-item, .cdk-overlay-pane button'));"
             "for (const el of items) {"
             "  const r = el.getBoundingClientRect();"
             "  const st = getComputedStyle(el);"
@@ -1267,16 +1298,24 @@ def _select_model(cand_list, thinking_lvl):
             break
     if thinking_lvl:
         wait(0.25)
+        js('''(() => {
+          const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item'));
+          const sub = items.find(el => /thinking\s*level/i.test((el.innerText || '').trim()));
+          if (sub) { sub.click(); return true; }
+          return false;
+        })()''')
+        wait(0.25)
         t_expr = (
             "(() => {"
             "const want = " + json.dumps(thinking_lvl.strip().lower()) + ";"
             "if (!want) return false;"
-            "const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role=\"menuitem\"], .cdk-overlay-pane [role=\"radio\"], .cdk-overlay-pane button, [data-test-id*=\"thinking\"] button'));"
+            "const items = Array.from(document.querySelectorAll('.submenu-container gem-menu-item[role=\"menuitemradio\"], .cdk-overlay-pane [role=\"menuitemradio\"], .cdk-overlay-pane [role=\"menuitem\"], .cdk-overlay-pane [role=\"radio\"], .cdk-overlay-pane button, [data-test-id*=\"thinking\"] button'));"
             "for (const el of items) {"
             "  const r = el.getBoundingClientRect();"
             "  if (r.width <= 0 || r.height <= 0) continue;"
+            "  const firstLine = (el.innerText || el.textContent || '').trim().split('\\n')[0].trim().toLowerCase();"
             "  const txt = (el.innerText || el.textContent || '').trim().toLowerCase();"
-            "  if (txt === want || new RegExp('\\\\b' + want + '\\\\b').test(txt)) { el.click(); return true; }"
+            "  if (firstLine === want || txt === want || new RegExp('\\\\b' + want + '\\\\b').test(firstLine)) { el.click(); return true; }"
             "}"
             "return false;"
             "})()"
@@ -1442,10 +1481,11 @@ try:
                     "  const t = (latest.innerText || latest.textContent || '').trim();"
                     "  len = t.length;"
                     "  sig = len + ':' + t.slice(-80);"
-                    "  if (t.toLowerCase().includes('sorry, something went wrong')) err = true;"
+                    "  const low = t.toLowerCase();"
+                    "  if (low.includes('sorry, something went wrong') || (t.length < 220 && (low.includes('i encountered an error doing what you asked') || low.includes('could you try again')))) err = true;"
                     "}"
                     "const alerts = Array.from(document.querySelectorAll('[role=\"alert\"], .error-message'));"
-                    "for (const a of alerts) { const r = a.getBoundingClientRect(); if (r.width > 0 && (a.innerText || '').toLowerCase().includes('sorry, something went wrong')) err = true; }"
+                    "for (const a of alerts) { const r = a.getBoundingClientRect(); const at = (a.innerText || '').toLowerCase(); if (r.width > 0 && (at.includes('sorry, something went wrong') || at.includes('encountered an error'))) err = true; }"
                     "return {count: nodes.length, stopActive, err, len, sig};"
                     "})()"
                 )
@@ -1541,8 +1581,9 @@ def _parse_harness_result_stdout(stdout: str) -> Optional[Dict[str, Any]]:
     prefix = "AGY_RELAY_RESULT_JSON:"
     for line in reversed((stdout or "").splitlines()):
         stripped = line.strip()
-        if stripped.startswith(prefix):
-            raw_json = stripped[len(prefix) :].strip()
+        idx = stripped.find(prefix)
+        if idx >= 0:
+            raw_json = stripped[idx + len(prefix) :].strip()
             try:
                 parsed = json.loads(raw_json)
                 if isinstance(parsed, dict):
@@ -1637,4 +1678,715 @@ def relay_via_browser_harness(
         "latency_s": round(float(latency_s), 3),
         "raw_chars": len(task_text) + snap_chars,
         "result_chars": len(result_md),
+    }
+
+
+def _resolve_ego_browser_bin() -> Optional[Path]:
+    env_bin = os.environ.get("AGY_BRIDGE_EGO_BROWSER", "").strip()
+    if env_bin:
+        cand = Path(env_bin).expanduser()
+        return cand if cand.is_file() and os.access(cand, os.X_OK) else None
+    which_bin = shutil.which("ego-browser")
+    if which_bin:
+        cand = Path(which_bin)
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    try:
+        cand = EGO_BROWSER_PATH.expanduser()
+    except RuntimeError:
+        return None
+    return cand if cand.is_file() and os.access(cand, os.X_OK) else None
+
+
+def is_ego_browser_available() -> bool:
+    """Return True if ego-browser (ego-lite) CLI binary is installed and executable."""
+    return _resolve_ego_browser_bin() is not None
+
+
+def _build_ego_browser_relay_script(
+    *,
+    task_id: str,
+    task_text: str,
+    attachments: Sequence[str],
+    assets_out_dir: str,
+    gemini_url: str,
+    candidates: List[str],
+    thinking: str,
+    timeout: int,
+    tool_mode: str = "",
+) -> str:
+    template = r"""const fs = await import("node:fs");
+const path = await import("node:path");
+
+const GEMINI_URL = __GEMINI_URL__;
+const TASK_ID = __TASK_ID__;
+const TASK_TEXT = __TASK_TEXT__;
+const ATTACHMENTS = __ATTACHMENTS__;
+const ASSETS_OUT_DIR = __ASSETS_OUT_DIR__;
+const CANDIDATES = __CANDIDATES__;
+const THINKING = __THINKING__;
+const TIMEOUT_S = __TIMEOUT_S__;
+const TOOL_MODE = __TOOL_MODE__;
+const EXTRACT_JS_SRC = __EXTRACT_JS_SRC__;
+const INSERT_JS_SRC = __INSERT_JS_SRC__;
+const RESULT_PREFIX = "AGY_RELAY_RESULT_JSON:";
+const RESPONSE_SELECTORS = [
+  "model-response .markdown",
+  "message-content .markdown",
+  "model-response",
+  '[data-message-author-role="model"]',
+];
+const EDITOR_SELECTORS = [
+  'rich-textarea div[role="textbox"]',
+  'rich-textarea div[contenteditable="true"]',
+  'div[contenteditable="true"][role="textbox"]',
+  "textarea",
+];
+
+function emit(payload) {
+  console.log(RESULT_PREFIX + JSON.stringify(payload));
+}
+
+async function checkAuth(page) {
+  return await page.evaluate(() => {
+    const u = (location.href || "").toLowerCase();
+    if (
+      u.includes("accounts.google.com") ||
+      u.includes("/servicelogin") ||
+      u.includes("/signin") ||
+      u.includes("sorry/index")
+    ) {
+      return "redirect:" + location.href;
+    }
+    const authSel =
+      'input[type="password"], iframe[src*="recaptcha"], iframe[src*="turnstile"], .g-recaptcha, #captcha-form';
+    if (document.querySelector(authSel)) {
+      return "auth_gate:" + location.href;
+    }
+    return "";
+  });
+}
+
+async function waitReady(page, maxWaitMs = 25000) {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    const auth = await checkAuth(page);
+    if (auth) return { ok: false, reason: auth };
+    const ready = await page.evaluate(() => {
+      const box = document.querySelector(
+        'rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]'
+      );
+      const modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+      if (!box || !modeBtn) return false;
+      const r1 = box.getBoundingClientRect();
+      const r2 = modeBtn.getBoundingClientRect();
+      return r1.width > 0 && r1.height > 0 && r2.width > 0 && r2.height > 0;
+    });
+    if (ready) return { ok: true, reason: "" };
+    await page.waitForTimeout(500);
+  }
+  const auth = await checkAuth(page);
+  if (auth) return { ok: false, reason: auth };
+  const signinVis = await page.evaluate(() => {
+    const els = Array.from(document.querySelectorAll('a[href*="accounts.google.com"], button, a'));
+    return els.some((el) => {
+      const t = (el.innerText || "").trim().toLowerCase();
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && (t === "sign in" || t === "登录");
+    });
+  });
+  return { ok: false, reason: signinVis ? "signin_required" : "timeout_waiting_for_gemini_ready" };
+}
+
+async function selectModel(page, candList, thinkingLvl) {
+  const curLabel = await page.evaluate(() => {
+    const btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+    return btn ? (btn.innerText || "").trim() : "";
+  });
+  if (candList.length && curLabel && curLabel.toLowerCase().includes(candList[0].toLowerCase().replace(/^4\s+/, "")) && !thinkingLvl) {
+    return { pickedIdx: 0, pickedName: curLabel };
+  }
+  const opened = await page.evaluate(() => {
+    const btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+    if (!btn) return false;
+    btn.click();
+    return true;
+  });
+  if (!opened) return { pickedIdx: 0, pickedName: curLabel || candList[0] || "default" };
+  await page.waitForTimeout(600);
+
+  let pickedIdx = 0;
+  let pickedName = curLabel || candList[0] || "default";
+  for (let i = 0; i < candList.length; i++) {
+    const cand = candList[i];
+    const matched = await page.evaluate((target) => {
+      const items = Array.from(
+        document.querySelectorAll(
+          'gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button'
+        )
+      );
+      for (const el of items) {
+        const r = el.getBoundingClientRect();
+        const st = getComputedStyle(el);
+        if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") continue;
+        const txt = (el.innerText || el.textContent || "").trim().toLowerCase();
+        if (txt.includes(target)) {
+          el.click();
+          return (el.innerText || el.textContent || "").trim();
+        }
+      }
+      return "";
+    }, cand.toLowerCase());
+    if (matched) {
+      pickedIdx = i;
+      pickedName = cand;
+      break;
+    }
+  }
+
+  if (thinkingLvl) {
+    await page.waitForTimeout(400);
+    // Reopen mode picker if selecting a model closed the popover
+    const stillOpen = await page.evaluate(() => Boolean(document.querySelector(".cdk-overlay-pane")));
+    if (!stillOpen) {
+      await page.evaluate(() => {
+        const btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+        if (btn) btn.click();
+      });
+      await page.waitForTimeout(450);
+    }
+    await page.evaluate(() => {
+      const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item'));
+      const sub = items.find((el) => /thinking\s*level/i.test((el.innerText || "").trim()));
+      if (sub) sub.click();
+    });
+    await page.waitForTimeout(350);
+    await page.evaluate((want) => {
+      const items = Array.from(
+        document.querySelectorAll(
+          '.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="radio"], .cdk-overlay-pane button'
+        )
+      );
+      for (const el of items) {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const firstLine = (el.innerText || el.textContent || "").trim().split("\n")[0].trim().toLowerCase();
+        if (firstLine === want || new RegExp("\\b" + want + "\\b").test(firstLine)) {
+          el.click();
+          return true;
+        }
+      }
+      return false;
+    }, thinkingLvl.trim().toLowerCase());
+  }
+
+  await page.keyboard.press("Escape").catch(() => {});
+  await page.waitForTimeout(300);
+  return { pickedIdx, pickedName };
+}
+
+async function enableToolMode(page, modeName) {
+  if (!modeName) return;
+  const pattern = modeName === "create_image" ? "create image|生成图片" : modeName;
+  await page.click('button[aria-label="Upload & tools"]', { label: "Open Upload & tools menu" });
+  await page.waitForTimeout(500);
+  const clicked = await page.evaluate((pat) => {
+    const re = new RegExp(pat, "i");
+    const items = Array.from(
+      document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"]')
+    );
+    for (const el of items) {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (re.test((el.innerText || el.getAttribute("aria-label") || "").trim())) {
+        el.click();
+        return true;
+      }
+    }
+    return false;
+  }, pattern);
+  if (!clicked) {
+    await page.keyboard.press("Escape").catch(() => {});
+  }
+  await page.waitForTimeout(400);
+}
+
+async function uploadAttachments(page, filePaths) {
+  if (!filePaths || !filePaths.length) return;
+  let hasInput = await page.evaluate(
+    () => document.querySelectorAll('input.hidden-file-input[accept*=".txt"], input.hidden-file-input').length > 0
+  );
+  if (!hasInput) {
+    await page.click('button[aria-label="Upload & tools"]', { label: "Open Upload & tools" });
+    await page.waitForFunction(
+      () => document.querySelectorAll('input.hidden-file-input[accept*=".txt"], input.hidden-file-input').length > 0,
+      undefined,
+      { timeout: 8000 }
+    );
+  }
+  const hasTxt = await page.evaluate(() => document.querySelectorAll('input.hidden-file-input[accept*=".txt"]').length > 0);
+  const inputSel = hasTxt ? 'input.hidden-file-input[accept*=".txt"] >> nth=0' : "input.hidden-file-input >> nth=0";
+  await page.setInputFiles(inputSel, filePaths);
+  await page.keyboard.press("Escape").catch(() => {});
+
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    const st = await page.evaluate(() => {
+      const chips = document.querySelectorAll("uploader-file-preview");
+      if (!chips.length) return { count: 0, ready: false };
+      const spins = Array.from(
+        document.querySelectorAll(
+          'uploader-file-preview mat-spinner, uploader-file-preview mat-progress-spinner, uploader-file-preview [role="progressbar"], uploader-file-preview .spinner'
+        )
+      );
+      const visSpins = spins.filter((el) => {
+        const s = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return s.display !== "none" && s.visibility !== "hidden" && s.opacity !== "0" && r.width > 0 && r.height > 0;
+      }).length;
+      return { count: chips.length, ready: visSpins === 0 };
+    });
+    if (st.count >= filePaths.length && st.ready) return;
+    if (st.count > 0 && st.ready && Date.now() > deadline - 15000) return;
+    await page.waitForTimeout(500);
+  }
+  throw new Error("Timed out waiting for uploader-file-preview chip to settle");
+}
+
+async function insertAndSend(page, text) {
+  const insRes = await page.evaluate(
+    ({ fnSrc, selectors, txt }) => {
+      const fn = eval("(" + fnSrc + ")");
+      return fn({ selectors, text: txt });
+    },
+    { fnSrc: INSERT_JS_SRC, selectors: EDITOR_SELECTORS, txt: text }
+  );
+  if (!insRes || !insRes.ok) {
+    await page.focus('rich-textarea div[role="textbox"]');
+    await page.keyboard.insertText(text);
+  }
+  await page.waitForTimeout(350);
+  const initialCount = await page.evaluate(() => document.querySelectorAll("model-response").length);
+  const clicked = await page.evaluate(() => {
+    const sels = [
+      'button[aria-label*="Send message" i]',
+      'button[aria-label*="Send" i]',
+      'button[aria-label*="发送"]',
+      'button[data-test-id="send-button"]',
+      "button.send-button",
+    ];
+    for (const s of sels) {
+      const b = document.querySelector(s);
+      if (b && !b.disabled) {
+        const r = b.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          b.click();
+          return true;
+        }
+      }
+    }
+    return false;
+  });
+  if (!clicked) {
+    await page.keyboard.press("Enter");
+  }
+  return initialCount;
+}
+
+async function saveGeneratedAssets(page, minIndex, outDir) {
+  if (!outDir) return [];
+  const imgs = await page.evaluate((idx) => {
+    const nodes = document.querySelectorAll("model-response");
+    if (!nodes || nodes.length <= idx) return [];
+    const latest = nodes[nodes.length - 1];
+    const found = [];
+    const seen = new Set();
+    for (const img of latest.querySelectorAll("img")) {
+      const src = img.currentSrc || img.src || "";
+      if (!src || seen.has(src)) continue;
+      const w = img.naturalWidth || img.getBoundingClientRect().width || 0;
+      const h = img.naturalHeight || img.getBoundingClientRect().height || 0;
+      if (w < 150 || h < 100) continue;
+      seen.add(src);
+      found.push({ src, alt: img.alt || "", w, h });
+    }
+    return found;
+  }, minIndex);
+
+  if (!imgs.length) return [];
+  fs.mkdirSync(outDir, { recursive: true });
+  const saved = [];
+  for (let i = 0; i < imgs.length; i++) {
+    const item = imgs[i];
+    const num = String(i + 1).padStart(2, "0");
+    let ext = ".png";
+    if (item.src.startsWith("data:image/jpeg")) ext = ".jpg";
+    else if (item.src.startsWith("data:image/webp")) ext = ".webp";
+    const dest = path.join(outDir, `gemini_asset_${num}${ext}`);
+    try {
+      if (item.src.startsWith("data:image/")) {
+        const b64 = item.src.split(",")[1] || "";
+        fs.writeFileSync(dest, Buffer.from(b64, "base64"));
+        saved.push(dest);
+      } else {
+        let fetched = false;
+        if (!item.src.startsWith("blob:")) {
+          try {
+            const resp = await page.fetch(item.src, { saveAs: dest, timeout: 25000 });
+            if (resp && resp.ok && fs.existsSync(dest) && fs.statSync(dest).size > 200) {
+              saved.push(dest);
+              fetched = true;
+            }
+          } catch (_e) {}
+        }
+        if (!fetched && item.src.startsWith("blob:")) {
+          try {
+            const cUrl = await page.evaluate((u) => {
+              const im = Array.from(document.querySelectorAll("model-response img")).find((x) => (x.currentSrc || x.src || "") === u);
+              if (!im || !im.naturalWidth || !im.naturalHeight) return "";
+              const c = document.createElement("canvas");
+              c.width = im.naturalWidth;
+              c.height = im.naturalHeight;
+              c.getContext("2d").drawImage(im, 0, 0);
+              return c.toDataURL("image/png");
+            }, item.src);
+            if (cUrl && cUrl.includes(",")) {
+              fs.writeFileSync(dest, Buffer.from(cUrl.split(",")[1], "base64"));
+              if (fs.statSync(dest).size > 200) {
+                saved.push(dest);
+                fetched = true;
+              }
+            }
+          } catch (_eCanvas) {}
+        }
+        if (!fetched) {
+          try {
+            const dlBtn = await page.evaluate(() => Boolean(document.querySelector('model-response button[aria-label="Download full size image"]')));
+            if (dlBtn && i === 0) {
+              const dlPromise = page.waitForEvent("download", { timeout: 20000 });
+              await page.click('model-response button[aria-label="Download full size image"]', { label: "Download full size generated image" });
+              const dl = await dlPromise;
+              await dl.saveAs(dest);
+              if (fs.existsSync(dest) && fs.statSync(dest).size > 200) {
+                saved.push(dest);
+                fetched = true;
+              }
+            }
+          } catch (_eDl) {}
+        }
+        if (!fetched) {
+          const dataUrl = await page.evaluate(async (u) => {
+            try {
+              const r = await fetch(u, u.startsWith("blob:") ? {} : { credentials: "include" });
+              if (!r.ok) return "";
+              const blob = await r.blob();
+              return await new Promise((resolve) => {
+                const fr = new FileReader();
+                fr.onloadend = () => resolve(typeof fr.result === "string" ? fr.result : "");
+                fr.readAsDataURL(blob);
+              });
+            } catch (_e) {
+              return "";
+            }
+          }, item.src);
+          if (dataUrl && dataUrl.includes(",")) {
+            const b64 = dataUrl.split(",")[1];
+            fs.writeFileSync(dest, Buffer.from(b64, "base64"));
+            if (fs.statSync(dest).size > 200) saved.push(dest);
+          }
+        }
+      }
+    } catch (_err) {}
+  }
+  return saved;
+}
+
+const started = Date.now();
+let task = null;
+try {
+  task = await taskSpace("agy-bridge relay " + TASK_ID);
+  const page = task.page("p1");
+  await page.goto(GEMINI_URL, { waitUntil: "domcontentloaded" });
+  const r0 = await waitReady(page, 25000);
+  if (!r0.ok) {
+    const isAuth = ["redirect:", "auth_gate:", "signin_required"].some((k) => r0.reason.includes(k));
+    emit({ ok: false, auth_error: isAuth, error: r0.reason });
+  } else {
+    let idx = 0;
+    let finalResult = null;
+    let lastErr = "";
+    while (idx < CANDIDATES.length) {
+      if (idx > 0) {
+        await page.goto(GEMINI_URL, { waitUntil: "domcontentloaded" });
+        const rNext = await waitReady(page, 25000);
+        if (!rNext.ok) {
+          const isAuth = ["redirect:", "auth_gate:", "signin_required"].some((k) => rNext.reason.includes(k));
+          emit({ ok: false, auth_error: isAuth, error: rNext.reason });
+          finalResult = null;
+          break;
+        }
+      }
+      const { pickedIdx, pickedName } = await selectModel(page, CANDIDATES.slice(idx), THINKING);
+      const actualIdx = idx + pickedIdx;
+      const fallbackUsed = actualIdx > 0 || pickedName.toLowerCase() !== CANDIDATES[0].toLowerCase();
+      if (TOOL_MODE) await enableToolMode(page, TOOL_MODE);
+      if (ATTACHMENTS.length) await uploadAttachments(page, ATTACHMENTS);
+      const initialCount = await insertAndSend(page, TASK_TEXT);
+
+      const attemptStart = Date.now();
+      const deadline = attemptStart + TIMEOUT_S * 1000;
+      const hasFallback = actualIdx + 1 < CANDIDATES.length;
+      const firstTokenLimitMs = Math.min(60000, Math.floor(TIMEOUT_S * 450));
+      let prevSig = null;
+      let stable = 0;
+      let upstreamError = false;
+      let midStreamTimeout = false;
+
+      while (Date.now() < deadline) {
+        await page.waitForTimeout(1200);
+        const probe = await page.evaluate((minIdx) => {
+          const nodes = document.querySelectorAll("model-response");
+          const stopBtns = Array.from(
+            document.querySelectorAll(
+              'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], .stop-generating-button'
+            )
+          );
+          const stopActive = stopBtns.some((b) => {
+            const r = b.getBoundingClientRect();
+            const s = getComputedStyle(b);
+            return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
+          });
+          let err = false;
+          let len = 0;
+          let imgCnt = 0;
+          let sig = "";
+          if (nodes.length > minIdx) {
+            const latest = nodes[nodes.length - 1];
+            const t = (latest.innerText || latest.textContent || "").trim();
+            len = t.length;
+            imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length;
+            sig = len + ":" + imgCnt + ":" + t.slice(-80);
+            const low = t.toLowerCase();
+            if (
+              low.includes("sorry, something went wrong") ||
+              low.includes("something went wrong") ||
+              (t.length < 220 && (low.includes("i encountered an error doing what you asked") || low.includes("could you try again")))
+            ) {
+              err = true;
+            }
+          }
+          const alerts = Array.from(document.querySelectorAll('[role="alert"], .error-message'));
+          for (const a of alerts) {
+            const r = a.getBoundingClientRect();
+            const at = (a.innerText || "").toLowerCase();
+            if (r.width > 0 && (at.includes("something went wrong") || at.includes("encountered an error"))) err = true;
+          }
+          return { count: nodes.length, stopActive, err, len, imgCnt, sig };
+        }, initialCount);
+
+        if (probe.err) {
+          upstreamError = true;
+          lastErr = "Upstream Gemini error on model " + pickedName;
+          break;
+        }
+        if (hasFallback && probe.count === initialCount && Date.now() - attemptStart > firstTokenLimitMs) {
+          await page.evaluate(() => {
+            const b = document.querySelector('button[aria-label*="Stop" i], button[data-test-id="stop-button"]');
+            if (b) b.click();
+          });
+          upstreamError = true;
+          lastErr = "First-token stall on model " + pickedName + ", cascading to fallback";
+          break;
+        }
+        const hasEnoughContent = TOOL_MODE === "create_image" ? probe.imgCnt > 0 : (probe.len > 0 || probe.imgCnt > 0);
+        if (!probe.stopActive && hasEnoughContent && probe.sig === prevSig) {
+          stable += 1;
+          if (stable >= 3) break;
+        } else {
+          prevSig = probe.sig;
+          stable = 0;
+        }
+      }
+
+      if (!upstreamError && Date.now() >= deadline) {
+        const stopNow = await page.evaluate(() => {
+          const btns = Array.from(
+            document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"]')
+          );
+          return btns.some((b) => {
+            const r = b.getBoundingClientRect();
+            const s = getComputedStyle(b);
+            return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
+          });
+        });
+        if (stopNow) midStreamTimeout = true;
+      }
+
+      if (upstreamError) {
+        idx = actualIdx + 1;
+        continue;
+      }
+      if (midStreamTimeout) {
+        emit({ ok: false, auth_error: false, error: "Timed out mid-stream while Gemini was still generating (" + TASK_ID + ")" });
+        finalResult = null;
+        break;
+      }
+
+      const resultMd = await page.evaluate(
+        ({ fnSrc, selectors, minIdx }) => {
+          const fn = eval("(" + fnSrc + ")");
+          return (fn({ selectors, minIndex: minIdx }) || "").trim();
+        },
+        { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: initialCount }
+      );
+      const savedAssets = await saveGeneratedAssets(page, initialCount, ASSETS_OUT_DIR);
+      if (!resultMd && !savedAssets.length) {
+        emit({ ok: false, auth_error: false, error: "Timed out waiting for Gemini response via ego-browser (" + TASK_ID + ")" });
+        finalResult = null;
+        break;
+      }
+      finalResult = {
+        ok: true,
+        result_md: resultMd || ("# Result: " + TASK_ID + "\n\nGenerated " + savedAssets.length + " visual asset(s).\n"),
+        selected_model: pickedName,
+        fallback_used: fallbackUsed,
+        latency_s: Math.round(((Date.now() - started) / 1000) * 1000) / 1000,
+        saved_assets: savedAssets,
+        chat_url: await page.url(),
+      };
+      break;
+    }
+    if (finalResult !== null) emit(finalResult);
+    else if (lastErr && idx >= CANDIDATES.length) emit({ ok: false, auth_error: false, error: lastErr });
+  }
+} catch (err) {
+  emit({ ok: false, auth_error: false, error: String(err && err.message ? err.message : err) });
+} finally {
+  if (task) {
+    try {
+      await task.finish({ keep: [] });
+    } catch (_e) {}
+  }
+}
+"""
+    replacements = {
+        "__GEMINI_URL__": json.dumps(gemini_url),
+        "__TASK_ID__": json.dumps(task_id),
+        "__TASK_TEXT__": json.dumps(task_text),
+        "__ATTACHMENTS__": json.dumps(list(attachments)),
+        "__ASSETS_OUT_DIR__": json.dumps(assets_out_dir),
+        "__CANDIDATES__": json.dumps(candidates),
+        "__THINKING__": json.dumps(thinking),
+        "__TIMEOUT_S__": str(int(max(15, int(timeout)))),
+        "__TOOL_MODE__": json.dumps(tool_mode or ""),
+        "__EXTRACT_JS_SRC__": json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip()),
+        "__INSERT_JS_SRC__": json.dumps(INSERT_TEXT_JS.strip()),
+    }
+    for key, val in replacements.items():
+        template = template.replace(key, val)
+    return template
+
+
+def relay_via_ego_browser(
+    task_id: str,
+    task_text: str,
+    *,
+    snapshot_path: Optional[Path] = None,
+    extra_attachments: Sequence[Path] = (),
+    assets_out_dir: Optional[Path] = None,
+    gemini_url: str = DEFAULT_GEMINI_URL,
+    model: str = "4 Neon",
+    thinking: str = "High",
+    timeout: int = 240,
+    tool_mode: str = "",
+) -> Dict[str, Any]:
+    """Relay task_text + optional sanitized attachments via ego-browser (ego-lite) Node.js runtime."""
+    ego_bin = _resolve_ego_browser_bin()
+    if ego_bin is None:
+        raise WebRelayError(
+            "ego-browser binary is not installed or executable; check PATH or AGY_BRIDGE_EGO_BROWSER"
+        )
+
+    target_url = (gemini_url or "").strip() or DEFAULT_GEMINI_URL
+    attachments: List[str] = []
+    seen_att = set()
+    attach_chars = 0
+    raw_paths: List[Path] = []
+    if snapshot_path is not None:
+        raw_paths.append(Path(snapshot_path))
+    for p in extra_attachments:
+        if p is not None:
+            raw_paths.append(Path(p))
+    for rp in raw_paths:
+        resolved = rp.expanduser().resolve()
+        if resolved.is_file() and resolved.stat().st_size > 0 and str(resolved) not in seen_att:
+            seen_att.add(str(resolved))
+            attachments.append(str(resolved))
+            try:
+                attach_chars += len(resolved.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                attach_chars += resolved.stat().st_size
+
+    assets_dir_str = str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None else ""
+    candidates = _build_harness_model_candidates(model)
+    script = _build_ego_browser_relay_script(
+        task_id=task_id,
+        task_text=task_text,
+        attachments=attachments,
+        assets_out_dir=assets_dir_str,
+        gemini_url=target_url,
+        candidates=candidates,
+        thinking=thinking,
+        timeout=timeout,
+        tool_mode=tool_mode,
+    )
+
+    started_at = time.monotonic()
+    sub_timeout = max(90, int(timeout) * max(2, len(candidates)) + 60)
+    try:
+        proc = subprocess.run(
+            [str(ego_bin), "nodejs"],
+            input=script,
+            capture_output=True,
+            text=True,
+            timeout=sub_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise WebRelayError(
+            f"ego-browser subprocess timed out after {sub_timeout}s ({task_id})"
+        ) from exc
+    except OSError as exc:
+        raise WebRelayError(f"Failed to execute ego-browser: {exc}") from exc
+
+    combined_out = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+    parsed = _parse_harness_result_stdout(combined_out)
+    if parsed is None:
+        err_detail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
+        raise WebRelayError(f"ego-browser relay failed ({task_id}): {err_detail[-500:]}")
+
+    if not parsed.get("ok"):
+        err_msg = str(parsed.get("error") or f"ego-browser relay failed ({task_id})")
+        if parsed.get("auth_error"):
+            raise WebRelayAuthError(err_msg)
+        raise WebRelayError(err_msg)
+
+    result_md = str(parsed.get("result_md") or "").strip()
+    saved_assets = [str(p) for p in (parsed.get("saved_assets") or []) if str(p).strip()]
+    if not result_md and not saved_assets:
+        raise WebRelayError(f"ego-browser returned empty result ({task_id})")
+
+    latency_s = parsed.get("latency_s")
+    if not isinstance(latency_s, (int, float)):
+        latency_s = max(0.0, time.monotonic() - started_at)
+
+    return {
+        "result_md": result_md,
+        "selected_model": str(parsed.get("selected_model") or model),
+        "fallback_used": bool(parsed.get("fallback_used", False)),
+        "latency_s": round(float(latency_s), 3),
+        "raw_chars": len(task_text) + attach_chars,
+        "result_chars": len(result_md),
+        "saved_assets": saved_assets,
+        "chat_url": str(parsed.get("chat_url") or ""),
     }

@@ -344,9 +344,13 @@ class RelayAndSyncTests(unittest.TestCase):
             task_id = pack_res["taskId"]
             clean_env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
             with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+                bridge.sys, "platform", "linux"
+            ), mock.patch.object(
                 bridge, "_is_cdp_reachable", return_value=False
             ), mock.patch.object(
                 bridge.web_relay, "is_browser_harness_available", return_value=False, create=True
+            ), mock.patch.object(
+                bridge.web_relay, "is_ego_browser_available", return_value=False, create=True
             ), mock.patch.object(bridge, "_is_local_llm_reachable", return_value=False):
                 relay_res = self._run_cli([
                     "relay",
@@ -548,11 +552,15 @@ class AutoModeContextGuardTests(unittest.TestCase):
 
             clean_env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
             with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+                bridge.sys, "platform", "linux"
+            ), mock.patch.object(
                 bridge, "_playwright_available", return_value=False
             ), mock.patch.object(
                 bridge, "_is_cdp_reachable", return_value=False
             ), mock.patch.object(
                 bridge.web_relay, "is_browser_harness_available", return_value=False, create=True
+            ), mock.patch.object(
+                bridge.web_relay, "is_ego_browser_available", return_value=False, create=True
             ), mock.patch.object(
                 bridge, "_is_local_llm_reachable", return_value=True
             ), mock.patch.object(
@@ -588,6 +596,8 @@ class AutoModeContextGuardTests(unittest.TestCase):
 
             with mock.patch.object(bridge, "_is_cdp_reachable", return_value=False), mock.patch.object(
                 bridge.web_relay, "is_browser_harness_available", return_value=False, create=True
+            ), mock.patch.object(
+                bridge.web_relay, "is_ego_browser_available", return_value=False, create=True
             ), mock.patch.object(
                 bridge, "_is_local_llm_reachable", return_value=True
             ), mock.patch.object(
@@ -1102,7 +1112,7 @@ class GemSlotsPullDocAndClipboardTests(unittest.TestCase):
                     "--remote", "gdrive:TEST_BRIDGE",
                 ])
 
-            self.assertIn(str(root / "06_GEM_SLOTS"), init_res["folders"])
+            self.assertIn(str(root.resolve() / "06_GEM_SLOTS"), init_res["folders"])
             for slot_name in bridge.GEM_SLOT_FILES:
                 self.assertTrue((root / "06_GEM_SLOTS" / slot_name).is_file())
             proto_txt = (root / "06_GEM_SLOTS" / "01_PROTOCOL.txt").read_text(encoding="utf-8")
@@ -1779,7 +1789,7 @@ class SecurityAndReliabilityRegressionTests(unittest.TestCase):
             call_kw = harness_calls[0]
             self.assertEqual(call_kw["task_id"], task_id)
             self.assertEqual(call_kw["gemini_url"], bridge.DEFAULT_GEMINI_APP_URL)
-            self.assertEqual(call_kw["snapshot_path"], root / "06_GEM_SLOTS" / "03_CODE_SNAPSHOT.txt")
+            self.assertEqual(call_kw["snapshot_path"], root.resolve() / "06_GEM_SLOTS" / "03_CODE_SNAPSHOT.txt")
             self.assertNotIn("def compute():", call_kw["task_text"])
             self.assertTrue((root / "02_OUTBOX" / f"{task_id}.result.md").is_file())
 
@@ -1795,6 +1805,111 @@ class SecurityAndReliabilityRegressionTests(unittest.TestCase):
             import analytics
             expected = max(500, analytics.estimate_tokens(cjk_text)) * int(analytics.MULTI_TURN_REUSE_FACTOR) + 4000
             self.assertEqual(est_bridge, expected)
+
+    def test_ego_browser_auto_routing_assets_and_macos_clipboard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            extra_csv = Path(tmp).resolve() / "metrics.csv"
+            extra_csv.write_text("col1,col2\n1,2\n", encoding="utf-8")
+
+            pack_res = self._run_cli([
+                "pack", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                "--type", "content-draft", "--title", "Ego browser relay test",
+                "--instructions", "Draft report and plot chart.",
+            ])
+            task_id = pack_res["taskId"]
+
+            ego_calls = []
+
+            def fake_ego(**kwargs):
+                ego_calls.append(kwargs)
+                assets_dir = Path(kwargs["assets_out_dir"])
+                assets_dir.mkdir(parents=True, exist_ok=True)
+                img_path = assets_dir / "gemini_asset_01.png"
+                img_path.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+                return {
+                    "result_md": f"# Result: {task_id}\n\nEgo browser output ok.\n",
+                    "selected_model": "4 Neon",
+                    "fallback_used": False,
+                    "latency_s": 5.1,
+                    "raw_chars": 200,
+                    "result_chars": 40,
+                    "saved_assets": [str(img_path)],
+                    "chat_url": "https://gemini.google.com/app/test123",
+                }
+
+            with mock.patch.object(bridge, "_playwright_available", return_value=False), mock.patch.object(
+                bridge, "_is_cdp_reachable", return_value=False
+            ), mock.patch.object(
+                bridge.web_relay, "is_browser_harness_available", return_value=False, create=True
+            ), mock.patch.object(
+                bridge.web_relay, "is_ego_browser_available", return_value=True, create=True
+            ), mock.patch.object(
+                bridge.web_relay, "relay_via_ego_browser", side_effect=fake_ego, create=True
+            ):
+                relay_res = self._run_cli([
+                    "relay", "--bridge-root", str(root), "--no-sync",
+                    "--task-id", task_id, "--mode", "auto",
+                    "--attach", str(extra_csv),
+                ])
+
+            self.assertEqual(relay_res["mode"], "ego-browser")
+            self.assertEqual(len(ego_calls), 1)
+            self.assertEqual(ego_calls[0]["extra_attachments"], [extra_csv])
+            self.assertEqual(len(relay_res["saved_assets"]), 1)
+
+            collect_res = self._run_cli([
+                "collect", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                "--task-id", task_id,
+            ])
+            self.assertEqual(collect_res["status"], "OK")
+            self.assertTrue((root / "03_ARCHIVE" / task_id / "assets" / "gemini_asset_01.png").is_file())
+            self.assertFalse((root / "02_OUTBOX" / f"{task_id}_assets").exists())
+
+            # macOS pbpaste clipboard support without X11/Wayland
+            with mock.patch.object(bridge.sys, "platform", "darwin"), mock.patch.object(
+                bridge.web_relay, "detect_display_env", return_value={"PATH": "/usr/bin"}
+            ), mock.patch.object(
+                bridge.shutil, "which", side_effect=lambda name: "/usr/bin/pbpaste" if name == "pbpaste" else None
+            ), mock.patch.object(
+                bridge.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["/usr/bin/pbpaste"], 0, stdout="macOS clip ok\n", stderr=""),
+            ):
+                txt, tool = bridge._read_clipboard()
+            self.assertEqual(tool, "pbpaste")
+            self.assertIn("macOS clip ok", txt)
+
+            # Verify ego-browser script generator includes live gem-menu-item[role="menuitemradio"] selector
+            script = web_relay._build_ego_browser_relay_script(
+                task_id=task_id,
+                task_text="hello",
+                attachments=[],
+                assets_out_dir="",
+                gemini_url="https://gemini.google.com/app",
+                candidates=["4 Neon", "4 Carbon", "4 Hydrogen"],
+                thinking="High",
+                timeout=120,
+                tool_mode="create_image",
+            )
+            self.assertIn('gem-menu-item[role="menuitemradio"]', script)
+            self.assertIn("saveGeneratedAssets", script)
+            self.assertIn("create_image", script)
+            self.assertIn("i encountered an error doing what you asked", script)
+
+            # Verify ego-browser relay parses AGY_RELAY_RESULT_JSON emitted on stderr
+            fake_proc = subprocess.CompletedProcess(
+                ["/usr/local/bin/ego-browser", "nodejs"],
+                0,
+                stdout="",
+                stderr='AGY_RELAY_RESULT_JSON:{"ok":true,"result_md":"# Result: t1\\n\\nFrom stderr ok.","selected_model":"4 Neon","fallback_used":false,"latency_s":3.2,"saved_assets":[],"chat_url":"https://gemini.google.com/app/abc"}\n',
+            )
+            with mock.patch.object(
+                web_relay, "_resolve_ego_browser_bin", return_value=Path("/usr/local/bin/ego-browser")
+            ), mock.patch.object(web_relay.subprocess, "run", return_value=fake_proc):
+                stderr_res = web_relay.relay_via_ego_browser("t1", "hi")
+            self.assertIn("From stderr ok.", stderr_res["result_md"])
 
 
 if __name__ == "__main__":

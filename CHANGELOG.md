@@ -2,6 +2,16 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [2.3.0] - 2026-12-02
+
+### Added
+- **Native `--mode ego-browser` channel (Ego Lite v2.2.1)**: Added `relay_via_ego_browser` and `is_ego_browser_available` in `web_relay.py` with automatic `--mode auto` fallback (`cdp -> browser-harness -> ego-browser -> local-llm -> bundle`), multi-file sanitized `--attach`, optional `--tool-mode create_image`, automatic generated-image/chart capture into `02_OUTBOX/<taskId>_assets/` -> `03_ARCHIVE/<taskId>/assets/`, and guaranteed `task.finish({ keep: [] })` cleanup.
+- **macOS native compatibility**: Added `pbcopy`/`pbpaste` clipboard support in `bridge.py`, macOS Chrome path detection in `CHROME_BINARY_CANDIDATES`, `Path.home()` exception guard in `detect_display_env`, and `/private/var` symlink-safe assertions in `test_bridge.py`.
+
+### Fixed
+- **Live Gemini mode picker DOM selectors**: Updated `_select_gemini_model`, `browser-harness`, and `ego-browser` model switchers to match `<gem-menu-item role="menuitemradio">` and open the `Thinking level` submenu before matching `Low`/`Medium`/`High`.
+- **Markdown extractor noise filter**: Ignored `uploader-file-preview`, `sources-list`, `model-response-disclaimers`, `tts-control-v2`, and `message-actions` tags in `EXTRACT_RESPONSE_MARKDOWN_JS`.
+
 ## [2.2.0] - 2026-12-02
 
 ### Security & Reliability
