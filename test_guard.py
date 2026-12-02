@@ -88,9 +88,12 @@ class TestPluginMetadataAndContracts(GuardBaseTestCase):
         self.assertEqual(spec["Stop"][0]["timeout"], 4)
         self.assertEqual(
             spec["PreToolUse"][0]["matcher"],
-            "read_file|mcp_agy-fast_fast_read_slices|view_file|run_command",
+            "read_file|mcp_agy-fast_fast_read_slices|view_file|call_mcp_tool",
         )
-        self.assertEqual(spec["PostToolUse"][0]["matcher"], "run_command|read_file")
+        self.assertEqual(
+            spec["PostToolUse"][0]["matcher"],
+            "run_command|read_file|mcp_agy-fast_fast_read_slices|call_mcp_tool",
+        )
         self.assertIn("--platform agy --event PreToolUse", spec["PreToolUse"][0]["hooks"][0]["command"])
 
 
@@ -309,10 +312,14 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
             self.work_dir / "skills" / "s1" / "SKILL.md",
             self.work_dir / "artifacts" / "rep.md",
             self.work_dir / "brain" / "notes.md",
-            self.work_dir / "telemetry" / "x.jsonl",
+            self.work_dir / "telemetry" / "guard_funnel.jsonl",
+            self.work_dir / "telemetry" / "offload_events.jsonl",
+            self.work_dir / "telemetry" / "latest_report.md",
+            self.work_dir / "telemetry" / "latest_report.json",
+            self.work_dir / "telemetry" / "x_publish_draft.md",
+            self.work_dir / "telemetry" / "baseline_before_bridge.json",
             self.work_dir / "02_OUTBOX" / "out.md",
             self.work_dir / "transcript_full.jsonl",
-            self.work_dir / "guard_funnel_backup.jsonl",
             Path(tempfile.gettempdir()) / f"agy_guard_wl_{os.getpid()}.py",
         ]
         try:
@@ -331,7 +338,23 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
         finally:
             whitelisted_paths[-1].unlink(missing_ok=True)
 
-        # Bridge pack -> collect transitions unlock large reads, and run_command is never blocked
+        # Narrowed telemetry whitelist: arbitrary files under telemetry/ or backup names are NOT whitelisted
+        non_wl_1 = _write_lines_file(self.work_dir / "telemetry" / "x.jsonl", 350)
+        non_wl_2 = _write_lines_file(self.work_dir / "guard_funnel_backup.jsonl", 350)
+        non_wl_3 = _write_lines_file(self.work_dir / "telemetry" / "other.py", 350)
+        for idx, nwp in enumerate((non_wl_1, non_wl_2, non_wl_3)):
+            res = agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {
+                    "conversationId": "conv-non-wl",
+                    "cwd": str(self.work_dir),
+                    "toolCall": {"name": "read_file", "args": {"Path": str(nwp)}},
+                },
+            )
+            self.assertEqual(res["decision"], "deny" if idx == 2 else "allow")
+
+        # Bridge pack -> collect resets episode budget cleanly (no permanent bypass)
         f1 = _write_lines_file(self.work_dir / "t1.py", 330)
         f2 = _write_lines_file(self.work_dir / "t2.py", 330)
         f3 = _write_lines_file(self.work_dir / "t3.py", 330)
@@ -370,7 +393,7 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
             )["decision"],
             "deny",
         )
-        # Successful pack -> unlocks while bridge_in_progress
+        # Successful pack -> unlocks while bridge_status == "in_progress"
         agy_guard.evaluate_hook(
             "agy",
             "PostToolUse",
@@ -387,7 +410,7 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
             ),
             {"decision": "allow"},
         )
-        # Collect marks bridge_collected=True
+        # Collect resets large_files, sets bridge_status="idle", increments episode_id
         agy_guard.evaluate_hook(
             "agy",
             "PostToolUse",
@@ -396,13 +419,32 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
                 "toolCall": {"name": "run_command", "args": {"CommandLine": "agy-bridge collect --task x"}},
             },
         )
-        # Stop should NOT emit pack_or_relay_uncollected
+        # Stop should NOT emit pack_or_relay_uncollected when idle after collect
         agy_guard.evaluate_hook("agy", "Stop", conv)
         stop_events = [e for e in self._funnel_events() if e.get("status") == "pack_or_relay_uncollected"]
         self.assertEqual(stop_events, [])
 
-        # Reading 03_ARCHIVE/*.result.md also sets bridge_collected
+        # Next episode still enforces the 2-large-file budget on 3 new large files
+        n1 = _write_lines_file(self.work_dir / "ep2_1.py", 330)
+        n2 = _write_lines_file(self.work_dir / "ep2_2.py", 330)
+        n3 = _write_lines_file(self.work_dir / "ep2_3.py", 330)
+        self.assertEqual(
+            agy_guard.evaluate_hook("agy", "PreToolUse", {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(n1)}}}),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            agy_guard.evaluate_hook("agy", "PreToolUse", {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(n2)}}}),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            agy_guard.evaluate_hook("agy", "PreToolUse", {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(n3)}}})["decision"],
+            "deny",
+        )
+
+        # Reading 03_ARCHIVE/*.result.md also resets episode budget and stays whitelisted
         f4 = _write_lines_file(self.work_dir / "t4.py", 330)
+        f5 = _write_lines_file(self.work_dir / "t5.py", 330)
+        f6 = _write_lines_file(self.work_dir / "t6.py", 330)
         res_file = _write_lines_file(self.work_dir / "03_ARCHIVE" / "t_1" / "t_1.result.md", 350)
         conv2 = {"conversationId": "conv-arch", "cwd": str(self.work_dir)}
         for fp in (f1, f2):
@@ -411,11 +453,15 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
                 "PreToolUse",
                 {**conv2, "toolCall": {"name": "read_file", "args": {"Path": str(fp)}}},
             )
-        agy_guard.evaluate_hook(
-            "agy",
-            "PreToolUse",
-            {**conv2, "toolCall": {"name": "read_file", "args": {"Path": str(res_file)}}},
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv2, "toolCall": {"name": "read_file", "args": {"Path": str(res_file)}}},
+            ),
+            {"decision": "allow"},
         )
+        # f4, f5 allowed in new episode, f6 denied
         self.assertEqual(
             agy_guard.evaluate_hook(
                 "agy",
@@ -423,6 +469,22 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
                 {**conv2, "toolCall": {"name": "read_file", "args": {"Path": str(f4)}}},
             ),
             {"decision": "allow"},
+        )
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv2, "toolCall": {"name": "read_file", "args": {"Path": str(f5)}}},
+            ),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv2, "toolCall": {"name": "read_file", "args": {"Path": str(f6)}}},
+            )["decision"],
+            "deny",
         )
 
 
@@ -509,8 +571,11 @@ class TestPromptsSessionStartStopAndSafety(GuardBaseTestCase):
         finally:
             srv.close()
 
-        env_cache = Path(agy_guard._env_cache_path())
+        env_cache = Path(agy_guard._env_cache_path(str(self.work_dir)))
         self.assertTrue(env_cache.is_file())
+        self.assertEqual(env_cache.parent, self.home_dir / ".cache" / "agy-guard")
+        self.assertEqual(stat.S_IMODE(env_cache.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(env_cache.stat().st_mode), 0o600)
         cached = json.loads(env_cache.read_text(encoding="utf-8"))
         self.assertTrue(cached["devtools_active_port"]["reachable"])
         self.assertEqual(cached["devtools_active_port"]["port"], port)
@@ -638,6 +703,404 @@ class TestPromptsSessionStartStopAndSafety(GuardBaseTestCase):
         self.assertLessEqual(state_file.stat().st_size, 64 * 1024)
         state = json.loads(state_file.read_text(encoding="utf-8"))
         self.assertEqual(len(state["large_files"]), 8)
+
+
+class TestKiroAuditGoldenFixtures(GuardBaseTestCase):
+    def test_telemetry_dir_isolated_to_temp_directory(self) -> None:
+        telem_path = Path(agy_guard._telemetry_file_path())
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        self.assertTrue(str(telem_path.resolve()).startswith(str(tmp_root)))
+        self.assertEqual(telem_path.parent.resolve(), self.telem_dir.resolve())
+
+    def test_fast_read_slices_ranges_merge_line_ranges_outlines_and_lazy_mcp(self) -> None:
+        os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
+        f1 = _write_lines_file(self.work_dir / "fs1.py", 350)
+        f2 = _write_lines_file(self.work_dir / "fs2.py", 350)
+        f3 = _write_lines_file(self.work_dir / "fs3.py", 350)
+        f4 = _write_lines_file(self.work_dir / "fs4.py", 350)
+        conv = {"conversationId": "conv-fast-real", "cwd": str(self.work_dir)}
+
+        # 1) outlines on 4 large files always allowed and do NOT count against budget
+        res_outlines = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {
+                **conv,
+                "toolCall": {
+                    "name": "mcp_agy-fast_fast_read_slices",
+                    "args": {"outlines": [str(f1), str(f2), str(f3), str(f4)]},
+                },
+            },
+        )
+        self.assertEqual(res_outlines, {"decision": "allow"})
+
+        # 2) Overlapping ranges on same file merge: [1, 120] + [80, 200] -> [1, 200] (<=220) allowed
+        res_overlap = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {
+                **conv,
+                "toolCall": {
+                    "name": "mcp_agy-fast_fast_read_slices",
+                    "args": {
+                        "slices": [
+                            {"path": str(f1), "ranges": [[1, 120], [80, 200]]},
+                            {"path": str(f2), "ranges": [[1, 100]]},
+                            {"path": str(f2), "ranges": [[50, 150]]},
+                        ],
+                        "lineRanges": [f"{f3}:1-100,120-200"],
+                    },
+                },
+            },
+        )
+        self.assertEqual(res_overlap, {"decision": "allow"})
+
+        # 3) Lazy call_mcp_tool unwrap (Arguments as JSON string) with wide merged_total > 220
+        # f1: [1, 130] + [140, 260] -> merged_total=251 > 220 (counted as #1)
+        # f2: lineRanges 1-130,140-260 -> merged_total=251 > 220 (counted as #2)
+        # f3: wide -> #3 -> DENIED!
+        res_lazy_allow = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {
+                **conv,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ToolName": "fast_read_slices",
+                        "Arguments": json.dumps(
+                            {
+                                "slices": [
+                                    {"path": str(f1), "ranges": [[1, 130], [140, 260]]},
+                                    {"path": str(f1), "ranges": [[1, 50]]},
+                                ],
+                                "lineRanges": [f"{f2}:1-130,140-260"],
+                            }
+                        ),
+                    },
+                },
+            },
+        )
+        self.assertEqual(res_lazy_allow, {"decision": "allow"})
+
+        res_lazy_deny = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {
+                **conv,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ToolName": "fast_read_slices",
+                        "Arguments": {
+                            "lineRanges": [f"{f3}:1-120,130-250"],
+                        },
+                    },
+                },
+            },
+        )
+        self.assertEqual(res_lazy_deny["decision"], "deny")
+
+        # 4) Empty or malformed ranges record unknown_width / parse_error in guard_funnel.jsonl
+        conv_parse = {"conversationId": "conv-fast-parse", "cwd": str(self.work_dir)}
+        agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {
+                **conv_parse,
+                "toolCall": {
+                    "name": "mcp_agy-fast_fast_read_slices",
+                    "args": {
+                        "slices": [
+                            {"path": str(f1), "ranges": []},
+                            {"path": str(f2), "ranges": [[50, 10]]},
+                        ],
+                        "lineRanges": [f"{f3}:bad-range"],
+                    },
+                },
+            },
+        )
+        events = self._funnel_events()
+        statuses = {e.get("status") for e in events}
+        self.assertIn("unknown_width", statuses)
+        self.assertIn("parse_error", statuses)
+        # All 3 files had unknown width (>300 lines), so 3rd triggered deny
+        self.assertTrue(any(e.get("decision") == "deny" for e in events))
+
+    def test_post_tool_failure_signals_and_command_spoofing_protection(self) -> None:
+        os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
+        f1 = _write_lines_file(self.work_dir / "sp1.py", 330)
+        f2 = _write_lines_file(self.work_dir / "sp2.py", 330)
+        f3 = _write_lines_file(self.work_dir / "sp3.py", 330)
+        conv = {"conversationId": "conv-spoof", "cwd": str(self.work_dir)}
+
+        for fp in (f1, f2):
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(fp)}}},
+            )
+
+        # Spoofed command strings must NOT transition state
+        spoof_cmds = [
+            'echo "agy-bridge pack --task x"',
+            "# agy-bridge pack --task x",
+            'echo "ok && agy-bridge relay --mode auto --task x"',
+            'python3 -c "print(\'agy-bridge pack\')"',
+            'agy-bridge status --note "agy-bridge collect"',
+        ]
+        for sc in spoof_cmds:
+            agy_guard.evaluate_hook(
+                "agy",
+                "PostToolUse",
+                {**conv, "toolCall": {"name": "run_command", "args": {"CommandLine": sc}}},
+            )
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f3)}}},
+            )["decision"],
+            "deny",
+        )
+
+        # Failed pack (various failure payloads) must NOT unlock
+        failure_payloads = [
+            {"is_error": True},
+            {"tool_response": {"is_error": True}},
+            {"tool_response": {"exitCode": 2}},
+            {"tool_response": {"returncode": 1}},
+            {"tool_response": {"output": "Command exited with code 1\nfailed"}},
+            {"tool_response": {"text": "Error: rclone failed"}},
+        ]
+        for fp_extra in failure_payloads:
+            agy_guard.evaluate_hook(
+                "agy",
+                "PostToolUse",
+                {
+                    **conv,
+                    **fp_extra,
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "agy-bridge pack --task x"}},
+                },
+            )
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f3)}}},
+            )["decision"],
+            "deny",
+        )
+
+        # Real prefixed env + python3 -B bridge.py pack unlocks
+        agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {
+                **conv,
+                "tool_response": {"exit_code": 0, "output": "Command exited with code 0\npacked"},
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "AGY_TEST=1 python3 -B /opt/agy/bridge.py pack --task x"},
+                },
+            },
+        )
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f3)}}},
+            ),
+            {"decision": "allow"},
+        )
+
+        # Failed collect and spoofed echo collect must NOT close episode
+        agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {
+                **conv,
+                "tool_response": {"exitCode": 1, "output": "Error: lease mismatch"},
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "agy-bridge collect --task x"}},
+            },
+        )
+        agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {**conv, "toolCall": {"name": "run_command", "args": {"CommandLine": 'echo "agy-bridge collect"'}}},
+        )
+        # Stop still sees in_progress uncollected
+        agy_guard.evaluate_hook("agy", "Stop", conv)
+        self.assertTrue(
+            any(e.get("status") == "pack_or_relay_uncollected" for e in self._funnel_events())
+        )
+
+    def test_hardlink_symlink_dedup_and_tool_use_id_idempotency(self) -> None:
+        os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
+        real_f1 = _write_lines_file(self.work_dir / "hl_base.py", 340)
+        sym_f1 = self.work_dir / "hl_sym.py"
+        sym_f1.symlink_to(real_f1)
+        hard_f1 = self.work_dir / "hl_hard.py"
+        os.link(real_f1, hard_f1)
+        f2 = _write_lines_file(self.work_dir / "hl_2.py", 340)
+        f3 = _write_lines_file(self.work_dir / "hl_3.py", 340)
+
+        conv = {"conversationId": "conv-inode", "cwd": str(self.work_dir)}
+        # Relative path, symlink, and hardlink to same file count as 1 large file
+        for candidate in ("hl_base.py", str(sym_f1), str(hard_f1), str(real_f1)):
+            self.assertEqual(
+                agy_guard.evaluate_hook(
+                    "agy",
+                    "PreToolUse",
+                    {**conv, "toolCall": {"name": "read_file", "args": {"Path": candidate}}},
+                ),
+                {"decision": "allow"},
+            )
+        # f2 -> 2nd large file (allowed), f3 -> 3rd large file (denied)
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f2)}}},
+            ),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f3)}}},
+            )["decision"],
+            "deny",
+        )
+
+        # tool_use_id idempotency: PreToolUse + PostToolUse share same id without blocking PostToolUse,
+        # and duplicate PostToolUse with same id does not double-increment episode_id
+        conv_idem = {"conversationId": "conv-idem", "cwd": str(self.work_dir)}
+        agy_guard.evaluate_hook(
+            "claude",
+            "PreToolUse",
+            {
+                "session_id": "conv-idem",
+                "cwd": str(self.work_dir),
+                "tool_use_id": "tu-1",
+                "tool_name": "Read",
+                "tool_input": {"file_path": str(real_f1)},
+            },
+        )
+        # Duplicate PostToolUse with same tool_use_id for collect
+        for _ in range(3):
+            agy_guard.evaluate_hook(
+                "claude",
+                "PostToolUse",
+                {
+                    "session_id": "conv-idem",
+                    "cwd": str(self.work_dir),
+                    "tool_use_id": "tu-collect-1",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "agy-bridge collect --task x"},
+                    "tool_response": {"exit_code": 0},
+                },
+            )
+        collect_events = [e for e in self._funnel_events() if e.get("event_type") == "bridge_collected"]
+        self.assertEqual(len(collect_events), 1)
+        self.assertEqual(collect_events[0]["episode_id"], 1)
+
+        # PreToolUse + PostToolUse with SAME toolCall.id on pack still transitions state
+        agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {
+                **conv_idem,
+                "toolCall": {"id": "tc-pack-1", "name": "run_command", "args": {"CommandLine": "agy-bridge pack --task y"}},
+            },
+        )
+        agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {
+                **conv_idem,
+                "toolCall": {"id": "tc-pack-1", "name": "run_command", "args": {"CommandLine": "agy-bridge pack --task y"}},
+            },
+        )
+        state_path = (
+            self.home_dir
+            / ".cache"
+            / "agy-guard"
+            / "sessions"
+            / agy_guard._session_key_filename("agy", conv_idem)
+        )
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["bridge_status"], "in_progress")
+
+    def test_user_request_extraction_negation_and_self_debug_budget_not_exempt(self) -> None:
+        # 1) <CONTEXT_SUMMARY> mentioning blind audit / full-repo must NOT trigger when <USER_REQUEST> is small
+        wrapped_small = (
+            "<CONTEXT_SUMMARY>Earlier we did 全库梳理 and blind audit.</CONTEXT_SUMMARY>\n"
+            "<USER_REQUEST>把 README 里的拼写改一下</USER_REQUEST>"
+        )
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreInvocation",
+                {"conversationId": "p-wrap-1", "cwd": str(self.work_dir), "lastUserInput": wrapped_small},
+            ),
+            {},
+        )
+
+        # 2) <USER_REQUEST> with heavy intent DOES trigger
+        wrapped_heavy = (
+            "<CONTEXT_SUMMARY>ok</CONTEXT_SUMMARY>\n"
+            "<USER_REQUEST>请做全库梳理并做架构摸底</USER_REQUEST>"
+        )
+        res_heavy = agy_guard.evaluate_hook(
+            "agy",
+            "PreInvocation",
+            {"conversationId": "p-wrap-2", "cwd": str(self.work_dir), "lastUserInput": wrapped_heavy},
+        )
+        self.assertIn("injectSteps", res_heavy)
+
+        # 3) Explicit negations do NOT trigger heavy intent nudge
+        for neg_prompt in (
+            "不要 deep research，直接改这一行",
+            "这次无需盲审",
+            "不用盲审，只跑单测",
+            "skip blind audit and fix typo",
+        ):
+            self.assertEqual(
+                agy_guard.evaluate_hook(
+                    "agy",
+                    "PreInvocation",
+                    {"conversationId": f"p-neg-{hash(neg_prompt)}", "cwd": str(self.work_dir), "lastUserInput": neg_prompt},
+                ),
+                {},
+                msg=f"Unexpected nudge for negated prompt: {neg_prompt}",
+            )
+
+        # 4) _is_bridge_self_debug skips prompt nudge ONLY, NEVER exempts PreToolUse budget
+        os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
+        conv_dbg = {"conversationId": "p-self-dbg", "cwd": str(self.work_dir)}
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreInvocation",
+                {**conv_dbg, "lastUserInput": "fix agy-gemini-bridge hook csv edge"},
+            ),
+            {},
+        )
+        files = [_write_lines_file(self.work_dir / f"dbg_{i}.py", 330) for i in range(3)]
+        self.assertEqual(
+            agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_dbg, "toolCall": {"name": "read_file", "args": {"Path": str(files[0])}}}),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_dbg, "toolCall": {"name": "read_file", "args": {"Path": str(files[1])}}}),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_dbg, "toolCall": {"name": "read_file", "args": {"Path": str(files[2])}}})["decision"],
+            "deny",
+        )
 
 
 if __name__ == "__main__":

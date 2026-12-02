@@ -16,7 +16,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "read_file|mcp_agy-fast_fast_read_slices|view_file|run_command",
+        "matcher": "read_file|mcp_agy-fast_fast_read_slices|view_file|call_mcp_tool",
         "hooks": [
           {
             "type": "command",
@@ -28,7 +28,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "run_command|read_file",
+        "matcher": "run_command|read_file|mcp_agy-fast_fast_read_slices|call_mcp_tool",
         "hooks": [
           {
             "type": "command",
