@@ -224,7 +224,12 @@ agy-bridge run --type research --title "Audit module" \
 - **Parallel fan-out (`agy-bridge fanout --specs tasks.json --concurrency 2`)**: Dispatches concurrent tasks across warm pool tabs using per-task scoped leases (`00_STATE/LEASES/<taskId>.json`).
 - **Warm daemon lifecycle**: `agy-bridge daemon {start,status,stop,reset}` (auto-started on demand with idle TTL cleanup).
 - **Async Drive queue**: `--async-sync` writes to `00_STATE/sync_queue.jsonl` without blocking CLI return; flush via `agy-bridge sync-worker run-once`.
-- **GitHub MCP data plane (`--transport github-mcp`)**: Inspects git repo via `github_mcp.py`, fails closed on excluded secrets or non-GitHub/dirty states unless using sanitized `--sync-repo`, wakes `api.githubcopilot.com/mcp/` with pinned SHA, and optionally pulls isolated `agy-bridge/<taskId>` branches via `agy-bridge github-pull --task-id <taskId>`.
+- **GitHub MCP data plane (`--transport github-mcp`)**: Inspects git repo via `github_mcp.py`, fails closed on excluded secrets or non-GitHub/dirty states unless using sanitized `--sync-repo`, wakes `api.githubcopilot.com/mcp/` with pinned SHA (note: add via Web Gemini `Customize -> Connectors -> + Custom` -> `https://api.githubcopilot.com/mcp/`, not only the built-in static code-import GitHub connector), and optionally pulls isolated `agy-bridge/<taskId>` branches via `agy-bridge github-pull --task-id <taskId>`.
+- **Antigravity brain session handoff (`--from-brain` / `agy-bridge handoff`)**: Safely bridges active Antigravity IDE/CLI sessions (`~/.gemini/antigravity*/brain/<id>`) to Web Gemini or local clients (Claude Code / Cursor / Gemini CLI) by tail-windowing `transcript.jsonl` (never `transcript_full.jsonl`), stripping secrets/host paths via `sanitizer.py`, and capping size at `<= 24 KiB`:
+```bash
+agy-bridge handoff --from-brain latest --project <repo> --out HANDOFF.md
+agy-bridge run --type research --title "Continue session" --from-brain latest --project <repo> --instructions "Continue next steps."
+```
 
 ### Step 4: Read ONLY Condensed Result
 After `run`, `pull-doc --latest --collect`, `collect --task-id <taskId>`, or `agy-bridge watch --once` finishes, read ONLY `03_ARCHIVE/<taskId>/<taskId>.result.md` into AGY CLI context.

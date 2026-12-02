@@ -16,6 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import brain_handoff  # noqa: E402
 import bridge  # noqa: E402
 import github_mcp  # noqa: E402
 import relay_daemon  # noqa: E402
@@ -277,6 +278,94 @@ class GitHubMcpDataPlaneTests(unittest.TestCase):
         self.assertIn("agy-bridge/arch_gh_01", prompt)
         self.assertIn("NEVER commit or push directly to `main` or `master`", prompt)
         self.assertIn("# Result: arch_gh_01", prompt)
+
+
+class BrainHandoffTests(unittest.TestCase):
+    def _run_cli(self, argv: list[str]) -> dict:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 0)
+        return json.loads(out.getvalue())
+
+    def test_tail_window_redaction_budget_and_cli_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            brain_root = Path(tmp) / "brain"
+            conv_id = "conv-test-1234"
+            conv_dir = brain_root / conv_id
+            logs_dir = conv_dir / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+
+            # Oversized transcript.jsonl (>600 KiB) + secrets + host paths
+            tpath = logs_dir / "transcript.jsonl"
+            filler = json.dumps({"type": "tool", "text": "x" * 10000}) + "\n"
+            tail_records = [
+                json.dumps({
+                    "type": "user",
+                    "text": "<CONTEXT_SUMMARY><summary>Working on /Users/alice/secret-repo with key sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456</summary></CONTEXT_SUMMARY>",
+                }),
+                json.dumps({
+                    "type": "user",
+                    "text": "<USER_REQUEST>Please finish Phase 3 handoff and verify /Users/alice/app.py</USER_REQUEST>",
+                }),
+                json.dumps({
+                    "type": "assistant",
+                    "text": "Completed sanitizer check; token AIzaSyDummyKeyValue1234567890123456789 must be redacted.",
+                }),
+            ]
+            tpath.write_text(filler * 65 + "\n".join(tail_records) + "\n", encoding="utf-8")
+
+            # Huge transcript_full.jsonl that must NEVER be read
+            full_path = logs_dir / "transcript_full.jsonl"
+            full_path.write_text("MUST_NEVER_BE_INCLUDED_MARKER\n", encoding="utf-8")
+
+            # Markdown artifact + excluded .env file
+            (conv_dir / "plan.md").write_text(
+                "# Plan\nStep 1: ship cleanly. Do not leak AIzaSyDummyKeyValue1234567890123456789.\n",
+                encoding="utf-8",
+            )
+            (conv_dir / ".env").write_text("TOP_SECRET=SHOULD_NOT_APPEAR\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"AGY_BRAIN_ROOTS": str(brain_root)}):
+                res = brain_handoff.build_brain_handoff("latest", max_bytes=8192, max_turns=4)
+                self.assertEqual(res["conversation_id"], conv_id)
+                self.assertLessEqual(res["bytes"], 8192)
+                self.assertTrue(res["has_checkpoint"])
+                self.assertIn("Please finish Phase 3 handoff", res["handoff_md"])
+                self.assertIn("plan.md", res["artifacts_included"])
+                self.assertNotIn(".env", res["artifacts_included"])
+                self.assertNotIn("sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456", res["handoff_md"])
+                self.assertNotIn("AIzaSyDummyKeyValue1234567890123456789", res["handoff_md"])
+                self.assertNotIn("/Users/alice/", res["handoff_md"])
+                self.assertNotIn("MUST_NEVER_BE_INCLUDED_MARKER", res["handoff_md"])
+                self.assertNotIn("TOP_SECRET", res["handoff_md"])
+                self.assertGreaterEqual(res["redaction_count"], 2)
+
+                # CLI `handoff` command + file export
+                out_md = Path(tmp) / "HANDOFF.md"
+                cli_res = self._run_cli([
+                    "handoff", "--no-sync", "--from-brain", "latest", "--max-kb", "8", "--out", str(out_md),
+                ])
+                self.assertEqual(cli_res["status"], "OK")
+                self.assertTrue(out_md.is_file())
+                self.assertLessEqual(out_md.stat().st_size, 8192)
+
+                # CLI `pack --from-brain` embeds sanitized handoff into 05_CONTEXT_EXTRA.txt
+                bridge_root = Path(tmp) / "bridge_work"
+                self._run_cli(["init", "--bridge-root", str(bridge_root), "--no-sync"])
+                pack_res = self._run_cli([
+                    "pack", "--bridge-root", str(bridge_root), "--no-sync", "--synthetic",
+                    "--type", "research", "--title", "Brain handoff pack",
+                    "--from-brain", conv_id, "--instructions", "Continue from handoff.",
+                ])
+                self.assertGreater(pack_res["extra_context_bytes"], 0)
+                slot_extra = (bridge_root / "06_GEM_SLOTS" / "05_CONTEXT_EXTRA.txt").read_text(encoding="utf-8")
+                self.assertIn("Antigravity Session Handoff", slot_extra)
+                self.assertNotIn("sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456", slot_extra)
+
+            # Path traversal rejected fail-closed
+            with self.assertRaises(brain_handoff.BrainHandoffError):
+                brain_handoff.build_brain_handoff("../../etc")
 
 
 if __name__ == "__main__":

@@ -45,6 +45,7 @@ from sanitizer import (  # noqa: E402
     is_excluded_rel_path,
     redact_text,
 )
+import brain_handoff  # noqa: E402
 import github_mcp  # noqa: E402
 import guard_ops  # noqa: E402
 import relay_daemon  # noqa: E402
@@ -1949,6 +1950,20 @@ def cmd_pack(args: argparse.Namespace) -> Dict[str, Any]:
             extra_text, extra_redactions = redact_text(raw_extra)
             redaction_count += extra_redactions
 
+        from_brain_arg = getattr(args, "from_brain", None)
+        if from_brain_arg:
+            try:
+                bh = brain_handoff.build_brain_handoff(
+                    from_brain_arg,
+                    project_dir=args.project,
+                    max_bytes=int(getattr(args, "brain_max_kb", 16) or 16) * 1024,
+                    max_turns=int(getattr(args, "brain_turns", 6) or 6),
+                )
+            except brain_handoff.BrainHandoffError as exc:
+                raise BridgeError(f"Brain handoff failed: {exc}") from exc
+            extra_text = (extra_text.rstrip() + "\n\n" + bh["handoff_md"]).strip() if extra_text.strip() else bh["handoff_md"]
+            redaction_count += int(bh.get("redaction_count") or 0)
+
         task_id = _validate_task_id(_generate_task_id(args.type))
         redacted_instructions, instr_redactions = redact_text(args.instructions)
         redaction_count += instr_redactions
@@ -3306,12 +3321,16 @@ def _execute_fast_run_spec(
     files: Optional[Sequence[str]] = None,
     diff: bool = False,
     extra_context: Optional[str] = None,
+    from_brain: Optional[str] = None,
+    brain_max_kb: int = 16,
+    brain_turns: int = 6,
     max_snapshot_kb: int = 512,
     model: str = "4 Neon",
     thinking: str = "High",
     mode: str = "auto",
     transport: str = "auto",
     writeback: str = "dom",
+    git_remote: Optional[str] = None,
     sync_repo: Optional[str] = None,
     allow_dirty: bool = False,
     attach: Optional[str] = None,
@@ -3384,6 +3403,20 @@ def _execute_fast_run_spec(
             redaction_count += extra_red
     elif project:
         repo_name = Path(project).expanduser().resolve().name
+
+    brain_meta: Optional[Dict[str, Any]] = None
+    if from_brain:
+        try:
+            brain_meta = brain_handoff.build_brain_handoff(
+                from_brain,
+                project_dir=project,
+                max_bytes=int(brain_max_kb or 16) * 1024,
+                max_turns=int(brain_turns or 6),
+            )
+        except brain_handoff.BrainHandoffError as exc:
+            raise BridgeError(f"Brain handoff failed: {exc}") from exc
+        extra_text = (extra_text.rstrip() + "\n\n" + brain_meta["handoff_md"]).strip() if extra_text.strip() else brain_meta["handoff_md"]
+        redaction_count += int(brain_meta.get("redaction_count") or 0)
 
     prelim_doc = _build_inbox_document(
         task_id=task_id,
@@ -3501,6 +3534,7 @@ def _execute_fast_run_spec(
             files=list(files or ()),
             instructions_override=redacted_instructions,
             writeback_mode=norm_writeback,
+            remote_name=git_remote,
             sync_repo=sync_repo,
             allow_dirty=allow_dirty,
             bundle_tmp_dir=Path(bundle_tmp_ctx.name),
@@ -3746,12 +3780,16 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
         files=files,
         diff=bool(getattr(args, "diff", False)),
         extra_context=getattr(args, "extra_context", None),
+        from_brain=getattr(args, "from_brain", None),
+        brain_max_kb=int(getattr(args, "brain_max_kb", 16) or 16),
+        brain_turns=int(getattr(args, "brain_turns", 6) or 6),
         max_snapshot_kb=int(getattr(args, "max_snapshot_kb", 512)),
         model=str(getattr(args, "model", "4 Neon")),
         thinking=str(getattr(args, "thinking", "High")),
         mode=str(getattr(args, "mode", "auto")),
         transport=str(getattr(args, "transport", "auto")),
         writeback=str(getattr(args, "writeback", "dom")),
+        git_remote=getattr(args, "git_remote", None),
         sync_repo=getattr(args, "sync_repo", None),
         allow_dirty=bool(getattr(args, "allow_dirty", False)),
         attach=getattr(args, "attach", None),
@@ -3891,6 +3929,31 @@ def cmd_github_pull(args: argparse.Namespace) -> Dict[str, Any]:
         raise BridgeError(str(exc)) from exc
 
 
+def cmd_handoff(args: argparse.Namespace) -> Dict[str, Any]:
+    try:
+        res = brain_handoff.build_brain_handoff(
+            args.from_brain,
+            project_dir=getattr(args, "project", None),
+            max_bytes=int(getattr(args, "max_kb", 16) or 16) * 1024,
+            max_turns=int(getattr(args, "brain_turns", 6) or 6),
+        )
+    except brain_handoff.BrainHandoffError as exc:
+        raise BridgeError(f"Brain handoff failed: {exc}") from exc
+
+    out_arg = getattr(args, "out", None)
+    written_path: Optional[str] = None
+    if out_arg:
+        out_path = Path(out_arg).expanduser().resolve()
+        _atomic_write_text(out_path, res["handoff_md"])
+        written_path = str(out_path)
+    return {
+        "status": "OK",
+        "command": "handoff",
+        "written_path": written_path,
+        **res,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     root_common = argparse.ArgumentParser(add_help=False)
     root_common.add_argument("--bridge-root", default=None, help="Override local bridge directory")
@@ -3931,6 +3994,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_pack.add_argument("--diff", action="store_true", help="Include sanitized git status and diff")
     p_pack.add_argument("--extra-context", default=None, help="Optional extra text/markdown/log file sanitized into 05_CONTEXT_EXTRA.txt")
+    p_pack.add_argument("--from-brain", default=None, help="Extract sanitized <=24 KiB handoff from Antigravity brain session ID (or 'latest')")
+    p_pack.add_argument("--brain-max-kb", type=int, default=16, help="Max KB for --from-brain handoff packet (default: 16, cap: 24)")
+    p_pack.add_argument("--brain-turns", type=int, default=6, help="Recent user turns to include in --from-brain handoff (default: 6)")
     p_pack.add_argument("--max-snapshot-kb", type=int, default=512, help="Max snapshot size in KB (default: 512)")
     p_pack.add_argument("--model", default="4 Neon", help="Target Gemini model hint (default: 4 Neon)")
     p_pack.add_argument("--thinking", default="High", help="Target thinking depth hint (default: High)")
@@ -3976,6 +4042,9 @@ def build_parser() -> argparse.ArgumentParser:
         p_run.add_argument("--files", action="append", nargs="+", default=None, help="Optional relative file paths under --project")
         p_run.add_argument("--diff", action="store_true", help="Include sanitized git status and diff")
         p_run.add_argument("--extra-context", default=None, help="Optional extra text/markdown file")
+        p_run.add_argument("--from-brain", default=None, help="Extract sanitized <=24 KiB handoff from Antigravity brain session ID (or 'latest')")
+        p_run.add_argument("--brain-max-kb", type=int, default=16, help="Max KB for --from-brain handoff packet (default: 16, cap: 24)")
+        p_run.add_argument("--brain-turns", type=int, default=6, help="Recent user turns to include in --from-brain handoff (default: 6)")
         p_run.add_argument("--max-snapshot-kb", type=int, default=512, help="Max snapshot size in KB (default: 512)")
         p_run.add_argument("--model", default="4 Neon", help="Target Gemini model (default: 4 Neon)")
         p_run.add_argument("--thinking", default="High", help="Target thinking depth (default: High)")
@@ -3983,6 +4052,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_run.add_argument("--mode", default="auto", choices=("auto", "ego-browser", "browser-harness", "cdp", "local-llm", "bundle"), help="Relay channel")
         p_run.add_argument("--transport", default="auto", choices=("auto", "inline", "bundle", "github-mcp"), help="Data-plane transport (default: auto)")
         p_run.add_argument("--writeback", default="dom", choices=("dom", "github"), help="Result writeback mode (default: dom)")
+        p_run.add_argument("--git-remote", default=None, help="Optional git remote name (e.g. origin or fork) for --transport github-mcp")
         p_run.add_argument("--sync-repo", default=None, help="Optional sanitized sync GitHub repo owner/name")
         p_run.add_argument("--allow-dirty", action="store_true", default=False, help="Allow dirty non-secret tree for github-mcp")
         p_run.add_argument("--attach", default=None, help="Optional comma-separated extra files")
@@ -4036,6 +4106,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ghpull.add_argument("--git-remote", default=None)
     p_ghpull.add_argument("--no-fetch", action="store_true", default=False)
     p_ghpull.add_argument("--checkout", action="store_true", default=False)
+
+    p_handoff = sub.add_parser("handoff", parents=[common], help="Generate a sanitized <=24 KiB HANDOFF.md packet from an Antigravity brain session")
+    p_handoff.add_argument("--from-brain", default="latest", help="Antigravity conversation ID or 'latest' (default: latest)")
+    p_handoff.add_argument("--project", default=None, help="Optional git repository path to include redacted git status/diff stat")
+    p_handoff.add_argument("--max-kb", type=int, default=16, help="Max KB budget (default: 16, hard cap: 24)")
+    p_handoff.add_argument("--brain-turns", type=int, default=6, help="Number of recent user turns to extract (default: 6)")
+    p_handoff.add_argument("--out", default=None, help="Optional output file path (e.g. HANDOFF.md)")
 
     p_submit = sub.add_parser("submit", parents=[common], help="Atomically write external result to 02_OUTBOX")
     p_submit.add_argument("--task-id", required=True, help="Task ID")
@@ -4131,6 +4208,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "daemon": cmd_daemon,
         "sync-worker": cmd_sync_worker,
         "github-pull": cmd_github_pull,
+        "handoff": cmd_handoff,
         "submit": cmd_submit,
         "pull-doc": cmd_pull_doc,
         "collect": cmd_collect,
