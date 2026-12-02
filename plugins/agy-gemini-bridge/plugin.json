@@ -1,6 +1,6 @@
 {
   "name": "agy-gemini-bridge",
   "displayName": "AGY Gemini Bridge Guard",
-  "version": "2.3.1",
-  "description": "Dual-stage context offload guard and telemetry plugin for agy-gemini-bridge: nudges heavy-context tasks toward outline slicing or Web Gemini / local LLM offload, and gates >=3 wide (>220-line) reads of >300-line files in shadow or enforce mode."
+  "version": "2.4.0",
+  "description": "Dual-stage context offload guard and telemetry plugin for agy-gemini-bridge: multi-signal heavy-intent classifier, advisory soft-nudge escalation, cumulative line/byte budget tracking, macOS channel probes, and enforce-mode wide-read gating."
 }

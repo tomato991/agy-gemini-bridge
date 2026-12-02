@@ -221,7 +221,10 @@ agy-bridge analytics --days 14 --format html
 agy-bridge analytics --days 14 --format json
 agy-bridge analytics --days 14 --format all --refresh
 agy-bridge analytics --init-baseline
+agy-bridge guard install
+agy-bridge guard doctor
 agy-bridge guard status
+agy-bridge guard test-prompt "Draft a long-form X article on OpenClaw"
 agy-bridge guard funnel --since 14d
 agy-bridge status
 agy-bridge unlock
@@ -229,7 +232,7 @@ agy-bridge stats
 ```
 - `agy-bridge-telemetry.timer` (`systemd --user`, every 30 min) runs `agy-bridge analytics --refresh` to update `telemetry/latest_report.{json,md}`, `telemetry/x_publish_draft.md`, and the Zero-CDN HTML dashboard (`http://127.0.0.1:8791/agy_bridge_analytics_latest.html` when served locally).
 - Pass `--include-synthetic` (or set `AGY_BRIDGE_SYNTHETIC=1` for synthetic runs) only when explicitly auditing synthetic test runs.
-- **Guard rollout, funnel & scope**: Changes to `plugins/agy-gemini-bridge` hooks take effect on a new session or restart (`agy -r <id>`); `telemetry/guard_funnel.jsonl` (Schema v2, `5 MiB` atomic rotation with `.1..3` archives) is ingested by `analytics.py` and `agy-bridge guard funnel` to report `INSUFFICIENT_DATA` vs `READY_FOR_REVIEW` (never auto-enforcing without human review; use `agy-bridge guard mode enforce --yes` explicitly). Codex and Cursor enforce offload via soft rules without hard `PreToolUse` interception.
+- **Guard rollout, funnel & scope (`v2.4.0`)**: Run `agy-bridge guard install` once to link `plugins/agy-gemini-bridge` + `skills/agy-gemini-bridge` and initialize `~/.config/agy-gemini-bridge/guard.json` in `advisory` mode (soft-nudge escalation on file #2 or `1,200` cumulative lines without hard blocking), then run `agy-bridge guard doctor` and restart or resume the session (`agy -r <id>`). Guard decisions use a 4-layer multi-signal heavy-intent classifier plus cumulative budget tracking (`2,000` lines / `100 KiB` hard cap; repeated slices `>= 400` lines promote per file). `analytics.py` and `agy-bridge guard funnel` report both standard `readiness` and pragmatic `advisory_readiness` (`advisory -> enforce`). Codex and Cursor enforce offload via soft rules without hard `PreToolUse` interception.
 
 ---
 

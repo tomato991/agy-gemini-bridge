@@ -422,6 +422,50 @@ class GuardOpsTestCase(unittest.TestCase):
             with self.assertRaises(guard_ops.GuardOpsError):
                 guard_ops.guard_funnel(days=14)
 
+    def test_install_uninstall_doctor_and_test_prompt(self) -> None:
+        # 1. Before install: guard_status surfaces missing plugin/skill + remediation
+        st0 = guard_ops.guard_status(workspace=str(self.ws_one))
+        self.assertFalse(st0["installation"]["installed"])
+        self.assertEqual(st0["remediation"], "agy-bridge guard install")
+
+        # 2. Dry-run install does not create files
+        dry = guard_ops.guard_install(dry_run=True, workspace=str(self.ws_one))
+        self.assertEqual(dry["status"], "DRY_RUN")
+        self.assertFalse((self.home_dir / guard_ops.PLUGIN_INSTALL_REL).exists())
+
+        # 3. Real install is idempotent, initializes advisory guard.json, and doctor passes
+        inst1 = guard_ops.guard_install(workspace=str(self.ws_one))
+        self.assertEqual(inst1["status"], "OK")
+        self.assertEqual(inst1["guard_config_action"], "initialized:advisory")
+        inst2 = guard_ops.guard_install(workspace=str(self.ws_one))
+        self.assertEqual(inst2["links"][0]["action"], "already_linked")
+
+        doc = guard_ops.guard_doctor(workspace=str(self.ws_one))
+        self.assertEqual(doc["status"], "OK")
+        self.assertEqual(doc["effective_mode"], "advisory")
+        self.assertTrue(doc["checks"]["plugin_linked"])
+        self.assertTrue(doc["checks"]["skill_linked"])
+        self.assertTrue(doc["checks"]["hooks_valid"])
+
+        # 4. Uninstall removes symlinks cleanly and preserves guard.json by default
+        un = guard_ops.guard_uninstall()
+        self.assertEqual(un["status"], "OK")
+        self.assertEqual(un["guard_config_action"], "preserved")
+        self.assertTrue(guard_ops.guard_config_path().is_file())
+
+        # 5. Fail-closed if non-symlink dir occupies target without --force
+        occ = self.home_dir / guard_ops.PLUGIN_INSTALL_REL
+        occ.mkdir(parents=True, exist_ok=True)
+        with self.assertRaises(guard_ops.GuardOpsError):
+            guard_ops.guard_install(workspace=str(self.ws_one))
+
+        # 6. test-prompt helper reports score and signals cleanly
+        tp_heavy = guard_ops.guard_test_prompt("帮我写一篇关于 OpenClaw 的英文 X 长文")
+        self.assertTrue(tp_heavy["would_nudge"])
+        self.assertGreaterEqual(tp_heavy["score"], 3)
+        tp_light = guard_ops.guard_test_prompt("Fix typo on line 12 of src/cli.mjs")
+        self.assertFalse(tp_light["would_nudge"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,8 +20,8 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-GUARD_VERSION = "2.3.1"
-POLICY_VERSION = "2.3.1-p0"
+GUARD_VERSION = "2.4.0"
+POLICY_VERSION = "2.4.0-p0"
 SCHEMA_VERSION = "1.0.0"
 FUNNEL_SCHEMA_VERSION = 2
 DEFAULT_FUNNEL_MAX_BYTES = 5 * 1024 * 1024
@@ -32,6 +32,8 @@ VALID_DECISION_REASONS = frozenset({
     "below_threshold",
     "sliced_within_budget",
     "large_file_budget_reached",
+    "cumulative_budget_soft",
+    "cumulative_budget_reached",
     "unknown_width",
     "bridge_in_progress",
     "override_local_only",
@@ -52,7 +54,7 @@ VALID_EVENTS = (
     "UserPromptSubmit",
     "Stop",
 )
-VALID_MODES = ("shadow", "enforce", "off")
+VALID_MODES = ("off", "shadow", "advisory", "enforce")
 
 EXEMPT_ENV_VARS = (
     "AGY_DISABLE_BRIDGE_GUARD_HOOK",
@@ -71,14 +73,21 @@ CMD_TOOLS = frozenset({"run_command", "Bash", "bash"})
 
 WIDE_READ_THRESHOLD = 220
 LARGE_FILE_LINE_THRESHOLD = 300
-LARGE_FILE_SCAN_CAP = 305
+LARGE_FILE_SCAN_CAP = 2005
 LARGE_FILE_COUNT_LIMIT = 3
+
+CUM_LINES_SOFT_LIMIT = 1200
+CUM_LINES_HARD_LIMIT = 2000
+CUM_BYTES_SOFT_LIMIT = 60 * 1024
+CUM_BYTES_HARD_LIMIT = 100 * 1024
+PER_FILE_SLICE_PROMOTE_LINES = 350
 
 SESSION_TTL_SECONDS = 86400
 MAX_SESSION_FILES = 500
 MAX_SESSION_BYTES = 64 * 1024
 ENV_CACHE_TTL_SECONDS = 120
 MAX_SEEN_TOOL_IDS = 64
+MAX_TRACKED_FILES = 64
 
 VALID_BRIDGE_STATUSES = ("idle", "in_progress", "collected")
 
@@ -102,28 +111,70 @@ ARCHIVE_RESULT_RE = re.compile(r"(?:^|/)03_ARCHIVE/.*\.result\.md$")
 
 WORKER_BRIEF_RE = re.compile(r"^\s*你是[^\n]{0,160}(?:Swarm|swarm)")
 OVERRIDE_RE = re.compile(
-    r"(?:local-only|(?:不走|不用|禁用)\s*bridge)",
+    r"(?:local-only|(?:不走|不用|禁用|关闭|跳过)\s*bridge|"
+    r"(?<![A-Za-z])(?:skip|no)\s+bridge(?![A-Za-z]))",
     re.IGNORECASE,
 )
-HEAVY_INTENT_RE = re.compile(
+
+# Multi-signal heavy-intent classifier (Layer 0..3)
+CLAUSE_SPLIT_RE = re.compile(
+    r"[，,。.;；!！?？\n]|(?:\s+(?:but|however|instead)\s+)|(?:但是|但|不过|而是|直接)",
+    re.IGNORECASE,
+)
+NEGATION_CLAUSE_RE = re.compile(
+    r"(?:不要|无需|不用|不必|别|禁止|跳过|免于|不做|不进行|不跑|不需要|"
+    r"(?<![A-Za-z])(?:no|not|without|skip|avoid|don't|do\s+not|never)(?![A-Za-z]))"
+    r"\s*(?:再|去|做|跑|进行|执行|用|do|run|use)?",
+    re.IGNORECASE,
+)
+LIGHT_EDIT_ANCHOR_RE = re.compile(
+    r"(?:第\s*\d+\s*行|改(?:一下|为|成)\s*[^\n]{0,18}(?:版本号|拼写|错别字|变量名)|"
+    r"改这(?:一|个)函数|只改\s*1\s*个文件|"
+    r"(?<![A-Za-z])(?:fix\s+(?:a\s+|the\s+)?typo|on\s+line\s+\d+|bump\s+version|"
+    r"rename\s+(?:this|the)\s+(?:var|function|symbol)|single[-\s]*line\s+fix)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+STRONG_HEAVY_RE = re.compile(
     r"(?:"
-    r"全库梳理|全库|架构摸底|全仓|"
-    r"盲审|深度调研|"
-    r"大量日志|日志分析|"
-    r"长\s*rfc|rfc\s*起草|"
+    r"全库梳理|全库|架构摸底|全仓|盲审|深度调研|大量日志|日志分析|长\s*rfc|rfc\s*起草|"
     r"读\s*3\s*个以上大文件|3\s*个以上[^\n]{0,12}大文件|>=\s*3[^\n]{0,12}大文件|读多个大文件|"
-    r"(?<![A-Za-z])(?:repo-wide|codebase\s+overview|blind\s*audit|blind\s*review|"
-    r"deep\s*research|csv|log\s+analysis|draft\s*rfc|canvas|"
-    r"multiple\s+large\s+files|read\s+3\+)(?![A-Za-z])"
+    r"(?:写|起草|撰写|输出|生成)[^\n]{0,24}(?:长文|深度(?:文章|分析|报告)|thread|推文(?:串)?|"
+    r"技术方案|设计文档|架构文档|重构方案|prd|rfc)|"
+    r"配(?:一张|上)?架构图|"
+    r"(?:全面|深入|系统|整体|完整)(?:审查|审阅|梳理|阅读|分析|评估|重构)|"
+    r"(?:深入|仔细|完整)(?:阅读|研读)[^\n]{0,16}(?:文档|代码|源码|报告|规范)|"
+    r"调研(?:一下)?[^\n]{0,24}(?:项目|工具|框架|方案|竞品|github|cli|趋势|trending)|"
+    r"(?<![A-Za-z])(?:"
+    r"repo-wide|codebase\s+overview|blind\s*audit|blind\s*review|deep\s*research|"
+    r"log\s+analysis|draft\s*rfc|canvas|multiple\s+large\s+files|read\s+3\+|"
+    r"(?:draft|write)\s+(?:a\s+|an\s+)?(?:\d{3,4}[-\s]*word|long[-\s]*form|comprehensive|complete|full)\s+"
+    r"(?:x\s+)?(?:article|thread|post|spec|proposal|design\s+doc|rfc|guide)|"
+    r"(?:review|audit)\s+(?:the\s+)?(?:entire|whole|full)\s+(?:architecture|codebase|repo|project|design)|"
+    r"(?:write|draft)\s+(?:a\s+|an\s+)?(?:refactor|architecture|migration)\s+(?:proposal|plan|doc)"
+    r")(?![A-Za-z])"
     r")",
     re.IGNORECASE,
 )
-NEGATION_PREFIX_RE = re.compile(
-    r"(?:不要|无需|不用|不必|别|禁止|跳过|免于|不做|不进行|不跑|"
-    r"no|not|without|skip|avoid|don't|do\s+not)"
-    r"\s*(?:做|跑|进行|执行|do|run|use)?\s*$",
+ACTION_SIGNAL_RE = re.compile(
+    r"(?:分析|调研|研究|审查|审阅|总结|对比|梳理|起草|撰写|设计|排查|诊断|"
+    r"(?<![A-Za-z])(?:analyze|analyse|investigate|review|research|compare|comparing|"
+    r"summarize|summarise|synthesize|audit|diagnose|draft|write)(?![A-Za-z]))",
     re.IGNORECASE,
 )
+OBJECT_SIGNAL_RE = re.compile(
+    r"(?:日志|遥测|文档|架构|设计|代码|项目|方案|长文|推文|thread|报告|指标|源码|规范|"
+    r"(?<![A-Za-z])(?:logs?|telemetry|docs?|documents?|architecture|codebase|repos?|"
+    r"projects?|proposals?|articles?|threads?|specs?|metrics|traces?|csv)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+SCOPE_DEPTH_SIGNAL_RE = re.compile(
+    r"(?:这几个|这些|多个|批量|所有|整个|全量|完整|深入|核心要点|为什么|根因|爆火|趋势|对比|架构图|\d{3,4}\s*(?:字|词)|"
+    r"(?<![A-Za-z])(?:these|multiple|several|entire|whole|full|deep|core\s+points?|"
+    r"why|root\s+cause|spikes?|trending|comparing|\d{3,4}[-\s]*words?)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+HEAVY_INTENT_RE = STRONG_HEAVY_RE
+NEGATION_PREFIX_RE = NEGATION_CLAUSE_RE
 USER_REQUEST_RE = re.compile(
     r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>",
     re.DOTALL | re.IGNORECASE,
@@ -298,6 +349,50 @@ def _prompt_nudge_response(platform: str, message: str) -> Dict[str, Any]:
     }
 
 
+def _load_guard_config_options() -> Dict[str, Any]:
+    """Load optional thresholds, warn_once_deny, and extra whitelist segments from guard.json."""
+    opts: Dict[str, Any] = {
+        "cum_lines_soft": CUM_LINES_SOFT_LIMIT,
+        "cum_lines_hard": CUM_LINES_HARD_LIMIT,
+        "cum_bytes_soft": CUM_BYTES_SOFT_LIMIT,
+        "cum_bytes_hard": CUM_BYTES_HARD_LIMIT,
+        "per_file_slice_promote_lines": 400,
+        "warn_once_deny": False,
+        "extra_whitelist_segments": (),
+    }
+    cfg_path = os.path.join(
+        _home_dir(), ".config", "agy-gemini-bridge", "guard.json"
+    )
+    try:
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                th = data.get("thresholds")
+                if isinstance(th, dict):
+                    for key in (
+                        "cum_lines_soft",
+                        "cum_lines_hard",
+                        "cum_bytes_soft",
+                        "cum_bytes_hard",
+                        "per_file_slice_promote_lines",
+                    ):
+                        val = _to_int(th.get(key))
+                        if val is not None and val > 0:
+                            opts[key] = val
+                opts["warn_once_deny"] = bool(data.get("warn_once_deny", False))
+                extra_wl = data.get("extra_whitelist_segments")
+                if isinstance(extra_wl, list):
+                    opts["extra_whitelist_segments"] = tuple(
+                        str(x).strip().replace("\\", "/")
+                        for x in extra_wl
+                        if isinstance(x, str) and x.strip()
+                    )
+    except Exception:
+        pass
+    return opts
+
+
 def _resolve_mode() -> str:
     env_mode = os.environ.get("AGY_BRIDGE_GUARD_MODE", "").strip().lower()
     if env_mode in VALID_MODES:
@@ -432,13 +527,39 @@ def _session_key_filename(platform: str, payload: Dict[str, Any]) -> str:
     return f"{platform}_{safe_conv}_{root_hash}_{key_digest}.json"
 
 
+def _post_tool_nudge_response(platform: str, message: str) -> Dict[str, Any]:
+    if platform == "claude":
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": message,
+            }
+        }
+    return {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": message,
+                }
+            }
+        ]
+    }
+
+
 def _default_state(platform: str) -> Dict[str, Any]:
     return {
-        "version": 2,
+        "version": 3,
         "platform": platform,
         "updated_at": time.time(),
         "large_files": [],
         "large_file_ids": [],
+        "cum_read_lines": 0,
+        "cum_read_bytes": 0,
+        "file_read_lines": {},
+        "budget_soft_nudged": False,
+        "pending_post_nudge": None,
+        "carryover_nudge_msg": None,
+        "soft_warned_episode": 0,
         "nudged_tasks": [],
         "override_local_only": False,
         "bridge_status": "idle",
@@ -460,6 +581,34 @@ def _normalize_state(raw: Any, platform: str) -> Dict[str, Any]:
         state["large_file_ids"] = [
             str(x) for x in raw["large_file_ids"] if isinstance(x, str)
         ]
+
+    crl = _to_int(raw.get("cum_read_lines"))
+    state["cum_read_lines"] = crl if (crl is not None and crl >= 0) else 0
+    crb = _to_int(raw.get("cum_read_bytes"))
+    state["cum_read_bytes"] = crb if (crb is not None and crb >= 0) else 0
+
+    raw_frl = raw.get("file_read_lines")
+    if isinstance(raw_frl, dict):
+        clean_frl: Dict[str, int] = {}
+        for k, v in list(raw_frl.items())[-MAX_TRACKED_FILES:]:
+            iv = _to_int(v)
+            if isinstance(k, str) and k and iv is not None and iv >= 0:
+                clean_frl[k[:24]] = iv
+        state["file_read_lines"] = clean_frl
+
+    state["budget_soft_nudged"] = bool(raw.get("budget_soft_nudged", False))
+    ppn = raw.get("pending_post_nudge")
+    if isinstance(ppn, dict) and isinstance(ppn.get("msg"), str) and ppn["msg"].strip():
+        state["pending_post_nudge"] = {
+            "kind": str(ppn.get("kind") or "soft"),
+            "msg": ppn["msg"][:800],
+        }
+    cnm = raw.get("carryover_nudge_msg")
+    if isinstance(cnm, str) and cnm.strip():
+        state["carryover_nudge_msg"] = cnm[:800]
+    swe = _to_int(raw.get("soft_warned_episode"))
+    state["soft_warned_episode"] = swe if (swe is not None and swe >= 0) else 0
+
     if isinstance(raw.get("nudged_tasks"), list):
         state["nudged_tasks"] = [str(x) for x in raw["nudged_tasks"] if isinstance(x, str)]
     state["override_local_only"] = bool(raw.get("override_local_only", False))
@@ -501,6 +650,10 @@ def _fit_state_size(state: Dict[str, Any]) -> bytes:
     state["updated_at"] = time.time()
     if len(state.get("seen_tool_ids", [])) > MAX_SEEN_TOOL_IDS:
         state["seen_tool_ids"] = state["seen_tool_ids"][-MAX_SEEN_TOOL_IDS:]
+    frl = state.get("file_read_lines")
+    if isinstance(frl, dict) and len(frl) > MAX_TRACKED_FILES:
+        top_items = sorted(frl.items(), key=lambda kv: kv[1], reverse=True)[:MAX_TRACKED_FILES]
+        state["file_read_lines"] = dict(top_items)
     encoded = json.dumps(
         state, ensure_ascii=False, separators=(",", ":")
     ).encode("utf-8")
@@ -509,6 +662,11 @@ def _fit_state_size(state: Dict[str, Any]) -> bytes:
 
     state["nudged_tasks"] = list(state.get("nudged_tasks", []))[-20:]
     state["seen_tool_ids"] = list(state.get("seen_tool_ids", []))[-16:]
+    if isinstance(state.get("file_read_lines"), dict) and len(state["file_read_lines"]) > 16:
+        top_items = sorted(
+            state["file_read_lines"].items(), key=lambda kv: kv[1], reverse=True
+        )[:16]
+        state["file_read_lines"] = dict(top_items)
     large = list(state.get("large_files", []))
     large_ids = list(state.get("large_file_ids", []))
     while len(encoded) > MAX_SESSION_BYTES and len(large) > 3:
@@ -524,6 +682,8 @@ def _fit_state_size(state: Dict[str, Any]) -> bytes:
         state["large_file_ids"] = large_ids[-3:]
         state["nudged_tasks"] = state["nudged_tasks"][-5:]
         state["seen_tool_ids"] = state["seen_tool_ids"][-8:]
+        state["pending_post_nudge"] = None
+        state["carryover_nudge_msg"] = None
         encoded = json.dumps(
             state, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8")
@@ -743,11 +903,19 @@ def _probe_tcp_loopback(port: int, timeout: float = 0.25) -> bool:
 
 def _probe_devtools_active_port() -> Dict[str, Any]:
     override = os.environ.get("AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT", "").strip()
-    target = (
-        os.path.expanduser(override)
-        if override
-        else os.path.join(_home_dir(), ".config", "google-chrome", "DevToolsActivePort")
-    )
+    if override:
+        target = os.path.expanduser(override)
+    elif sys.platform == "darwin":
+        target = os.path.join(
+            _home_dir(),
+            "Library",
+            "Application Support",
+            "Google",
+            "Chrome",
+            "DevToolsActivePort",
+        )
+    else:
+        target = os.path.join(_home_dir(), ".config", "google-chrome", "DevToolsActivePort")
     if not os.path.isfile(target):
         return {"present": False, "valid": False, "reachable": False, "port": None}
     try:
@@ -770,6 +938,23 @@ def _probe_devtools_active_port() -> Dict[str, Any]:
         return {"present": True, "valid": True, "reachable": reachable, "port": port}
     except Exception:
         return {"present": True, "valid": False, "reachable": False, "port": None}
+
+
+def _probe_ego_browser() -> Dict[str, Any]:
+    import shutil
+
+    env_bin = os.environ.get("AGY_BRIDGE_EGO_BROWSER", "").strip()
+    candidates = []
+    if env_bin:
+        candidates.append(os.path.expanduser(env_bin))
+    which_bin = shutil.which("ego-browser")
+    if which_bin:
+        candidates.append(which_bin)
+    candidates.append(os.path.join(_home_dir(), ".local", "bin", "ego-browser"))
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return {"installed": True, "executable": True}
+    return {"installed": False, "executable": False}
 
 
 def _probe_browser_harness() -> Dict[str, Any]:
@@ -811,7 +996,11 @@ def _probe_browser_harness() -> Dict[str, Any]:
 
     ipc_present = False
     uid = os.getuid()
-    for sock_dir in ("/tmp", f"/run/user/{uid}", os.path.join(_home_dir(), ".cache")):
+    tmpdir = os.environ.get("TMPDIR", "").strip()
+    sock_dirs = ["/tmp", f"/run/user/{uid}", os.path.join(_home_dir(), ".cache")]
+    if tmpdir and tmpdir not in sock_dirs:
+        sock_dirs.append(tmpdir)
+    for sock_dir in sock_dirs:
         if not os.path.isdir(sock_dir):
             continue
         try:
@@ -854,6 +1043,7 @@ def _handle_session_start(
         "ttl_s": ENV_CACHE_TTL_SECONDS,
         "devtools_active_port": _probe_devtools_active_port(),
         "browser_harness": _probe_browser_harness(),
+        "ego_browser": _probe_ego_browser(),
         "rclone_available": _probe_rclone(),
         "local_llm_11435": _probe_tcp_loopback(11435, timeout=0.25),
     }
@@ -906,13 +1096,87 @@ def _extract_prompt_text(platform: str, payload: Dict[str, Any]) -> str:
     return CONTEXT_SUMMARY_RE.sub("", text).strip()
 
 
-def _has_unnegated_heavy_intent(text: str) -> bool:
-    for match in HEAVY_INTENT_RE.finditer(text):
-        prefix = text[max(0, match.start() - 24) : match.start()]
-        if NEGATION_PREFIX_RE.search(prefix):
+def classify_prompt_intent(text: str) -> Dict[str, Any]:
+    """Multi-signal heavy-intent classifier with per-clause negation and light-edit guards."""
+    raw = str(text or "").strip()
+    if not raw:
+        return {"would_nudge": False, "score": 0, "override": False, "signals": []}
+
+    if OVERRIDE_RE.search(raw):
+        return {"would_nudge": False, "score": 0, "override": True, "signals": ["override_local_only"]}
+
+    clauses = [c.strip() for c in CLAUSE_SPLIT_RE.split(raw) if c and c.strip()]
+    if not clauses:
+        clauses = [raw]
+
+    best_score = 0
+    best_signals: List[str] = []
+    any_light_anchor = False
+    any_strong = False
+
+    for clause in clauses:
+        if NEGATION_CLAUSE_RE.search(clause):
             continue
-        return True
-    return False
+        score = 0
+        signals: List[str] = []
+        if STRONG_HEAVY_RE.search(clause):
+            score += 3
+            signals.append("strong_heavy")
+            any_strong = True
+        else:
+            has_action = bool(ACTION_SIGNAL_RE.search(clause))
+            has_object = bool(OBJECT_SIGNAL_RE.search(clause))
+            has_scope = bool(SCOPE_DEPTH_SIGNAL_RE.search(clause))
+            if has_action:
+                score += 1
+                signals.append("action")
+            if has_object:
+                score += 1
+                signals.append("object")
+            if has_scope:
+                score += 1
+                signals.append("scope_depth")
+        if LIGHT_EDIT_ANCHOR_RE.search(clause) and "strong_heavy" not in signals:
+            any_light_anchor = True
+            score -= 3
+            signals.append("light_edit_anchor")
+        if score > best_score:
+            best_score = score
+            best_signals = signals
+
+    # Also allow global multi-signal combo across non-negated clauses when user spreads
+    # action/object/scope across two short clauses without hitting any negation.
+    non_negated_text = " ".join(c for c in clauses if not NEGATION_CLAUSE_RE.search(c))
+    if not any_strong and non_negated_text:
+        g_signals: List[str] = []
+        g_score = 0
+        if ACTION_SIGNAL_RE.search(non_negated_text):
+            g_score += 1
+            g_signals.append("action")
+        if OBJECT_SIGNAL_RE.search(non_negated_text):
+            g_score += 1
+            g_signals.append("object")
+        if SCOPE_DEPTH_SIGNAL_RE.search(non_negated_text):
+            g_score += 1
+            g_signals.append("scope_depth")
+        if any_light_anchor:
+            g_score -= 3
+            g_signals.append("light_edit_anchor")
+        if g_score > best_score:
+            best_score = g_score
+            best_signals = g_signals
+
+    would_nudge = best_score >= 3
+    return {
+        "would_nudge": would_nudge,
+        "score": best_score,
+        "override": False,
+        "signals": best_signals,
+    }
+
+
+def _has_unnegated_heavy_intent(text: str) -> bool:
+    return bool(classify_prompt_intent(text)["would_nudge"])
 
 
 def _is_bridge_self_debug(text: str) -> bool:
@@ -921,7 +1185,7 @@ def _is_bridge_self_debug(text: str) -> bool:
     lower = text.lower()
     if "agy-gemini-bridge" not in lower and "agy_guard" not in lower:
         return False
-    if re.search(r"全库|架构摸底|盲审|deep\s*research", lower):
+    if re.search(r"全库|架构摸底|盲审|全面审查|重构方案|deep\s*research|entire\s+architecture", lower):
         return False
     return True
 
@@ -934,10 +1198,12 @@ def _handle_prompt_submit(
         return {}
     if WORKER_BRIEF_RE.match(text):
         return {}
-    if _is_bridge_self_debug(text):
+
+    intent = classify_prompt_intent(text)
+    if _is_bridge_self_debug(text) and not intent["would_nudge"]:
         return {}
 
-    if OVERRIDE_RE.search(text):
+    if intent["override"]:
         def _mark_override(state: Dict[str, Any]) -> Tuple[int, bool]:
             ep_id = int(state.get("episode_id", 1))
             if state.get("override_local_only"):
@@ -959,13 +1225,24 @@ def _handle_prompt_submit(
                 "unknown_width": False,
                 "action": "none",
                 "reason": "override_local_only",
+                "intent_score": 0,
+                "matched_signals": intent["signals"],
             },
             payload=payload,
             platform=platform,
         )
         return {}
 
-    if not _has_unnegated_heavy_intent(text):
+    def _consume_carryover(state: Dict[str, Any]) -> Tuple[Optional[str], bool]:
+        msg = state.get("carryover_nudge_msg")
+        if isinstance(msg, str) and msg.strip():
+            state["carryover_nudge_msg"] = None
+            return msg.strip(), True
+        return None, False
+
+    carryover_msg = _with_session_state(platform, payload, _consume_carryover)
+
+    if not intent["would_nudge"]:
         ep_id = _peek_session_episode_id(platform, payload)
         _record_funnel_event(
             {
@@ -980,10 +1257,14 @@ def _handle_prompt_submit(
                 "unknown_width": False,
                 "action": "none",
                 "reason": "below_threshold",
+                "intent_score": intent["score"],
+                "matched_signals": intent["signals"],
             },
             payload=payload,
             platform=platform,
         )
+        if carryover_msg and mode in ("advisory", "enforce"):
+            return _prompt_nudge_response(platform, carryover_msg)
         return {}
 
     task_key = hashlib.sha256(
@@ -1006,6 +1287,8 @@ def _handle_prompt_submit(
 
     outcome, ep_id = _with_session_state(platform, payload, _maybe_nudge)
     if outcome == "dedup":
+        if carryover_msg and mode in ("advisory", "enforce"):
+            return _prompt_nudge_response(platform, carryover_msg)
         return {}
     if outcome == "override":
         _record_funnel_event(
@@ -1021,6 +1304,8 @@ def _handle_prompt_submit(
                 "unknown_width": False,
                 "action": "none",
                 "reason": "override_local_only",
+                "intent_score": intent["score"],
+                "matched_signals": intent["signals"],
             },
             payload=payload,
             platform=platform,
@@ -1040,6 +1325,8 @@ def _handle_prompt_submit(
             "unknown_width": False,
             "action": "nudge",
             "reason": "heavy_intent_prompt",
+            "intent_score": intent["score"],
+            "matched_signals": intent["signals"],
         },
         payload=payload,
         platform=platform,
@@ -1064,9 +1351,11 @@ def _handle_prompt_submit(
     msg = (
         "[agy-guard] Heavy-context task detected. Probe structure first with "
         "quick_outline and targeted <=150-line slices; for >=3 >300-line files "
-        "or repo-wide audits/research/drafts, offload via "
+        "or repo-wide audits/research/drafts/reviews, offload via "
         "agy-bridge pack -> relay --mode auto -> collect."
     )
+    if carryover_msg and mode in ("advisory", "enforce"):
+        msg = f"{carryover_msg}\n{msg}"
     return _prompt_nudge_response(platform, msg)
 
 
@@ -1169,12 +1458,14 @@ def _file_identity(raw_path: str, cwd: str) -> Tuple[str, str]:
     return norm_path, dev_ino
 
 
-def _is_whitelisted_path(norm_path: str) -> bool:
+def _is_whitelisted_path(
+    norm_path: str, extra_segments: Tuple[str, ...] = ()
+) -> bool:
     p = norm_path.replace("\\", "/")
     if p.startswith("/tmp/"):
         return True
-    for seg in WHITELIST_SEGMENTS:
-        if seg in p:
+    for seg in WHITELIST_SEGMENTS + tuple(extra_segments):
+        if seg and seg in p:
             return True
     base = os.path.basename(p)
     if base in WHITELIST_TELEMETRY_FILENAMES:
@@ -1643,6 +1934,13 @@ def _reset_episode_on_collect(
     was_in_progress = state.get("bridge_status") == "in_progress"
     state["large_files"] = []
     state["large_file_ids"] = []
+    state["cum_read_lines"] = 0
+    state["cum_read_bytes"] = 0
+    state["file_read_lines"] = {}
+    state["budget_soft_nudged"] = False
+    state["pending_post_nudge"] = None
+    state["carryover_nudge_msg"] = None
+    state["soft_warned_episode"] = 0
     state["bridge_status"] = "idle"
     state["episode_id"] = completed_ep + 1
     state["last_collected_at"] = time.time()
@@ -1652,12 +1950,42 @@ def _reset_episode_on_collect(
     return completed_ep, last_dec_id if isinstance(last_dec_id, str) else None
 
 
+def _estimate_read_volume(
+    norm_path: str, width: Optional[int], scan_cap: int = LARGE_FILE_SCAN_CAP
+) -> Tuple[int, int, int]:
+    """Return (actual_lines, est_lines, est_bytes) for one read request."""
+    actual_lines = _count_lines_capped(norm_path, scan_cap)
+    try:
+        file_size = int(os.path.getsize(norm_path)) if os.path.isfile(norm_path) else 0
+    except OSError:
+        file_size = 0
+    if width is not None and width >= 1:
+        est_lines = min(width, actual_lines) if actual_lines > 0 else width
+        if actual_lines > 0 and file_size > 0:
+            est_bytes = min(file_size, int(file_size * (est_lines / actual_lines)))
+        else:
+            est_bytes = min(file_size, est_lines * 64) if file_size > 0 else est_lines * 64
+    else:
+        est_lines = actual_lines
+        est_bytes = file_size
+    return actual_lines, max(0, est_lines), max(0, est_bytes)
+
+
 def _handle_pre_tool_use(
     platform: str, payload: Dict[str, Any], mode: str
 ) -> Dict[str, Any]:
     tool_name, args = _extract_tool_call(platform, payload)
     if tool_name in CMD_TOOLS or tool_name not in READ_TOOLS:
         return _allow_response(platform, "PreToolUse")
+
+    cfg_opts = _load_guard_config_options()
+    extra_wl = cfg_opts["extra_whitelist_segments"]
+    cum_lines_soft = cfg_opts["cum_lines_soft"]
+    cum_lines_hard = cfg_opts["cum_lines_hard"]
+    cum_bytes_soft = cfg_opts["cum_bytes_soft"]
+    cum_bytes_hard = cfg_opts["cum_bytes_hard"]
+    slice_promote_lines = cfg_opts["per_file_slice_promote_lines"]
+    warn_once_deny = cfg_opts["warn_once_deny"]
 
     cwd = _extract_payload_cwd(payload)
     requests, parse_issues = _extract_read_requests_detailed(tool_name, args, cwd)
@@ -1710,7 +2038,7 @@ def _handle_pre_tool_use(
 
     all_whitelisted = (
         not unique_issues
-        and all(_is_whitelisted_path(req["norm_path"]) for req in requests)
+        and all(_is_whitelisted_path(req["norm_path"], extra_wl) for req in requests)
     )
     if all_whitelisted:
         if any(
@@ -1725,6 +2053,7 @@ def _handle_pre_tool_use(
                     state.get("bridge_status") == "in_progress"
                     or state["large_files"]
                     or state["large_file_ids"]
+                    or state.get("cum_read_lines", 0) > 0
                 ):
                     _reset_episode_on_collect(state, from_collect_cmd=False)
                     modified = True
@@ -1750,13 +2079,15 @@ def _handle_pre_tool_use(
                     "info": None,
                     "already_logged": True,
                     "episode_id": ep_id,
+                    "should_deny": False,
                 }, False
             if f"pre:{tool_id}:deny" in state["seen_tool_ids"]:
                 return {
                     "triggered": True,
-                    "info": (len(state["large_files"]) + 1, 0, ""),
+                    "info": (len(state["large_files"]) + 1, 0, "", "large_file_budget_reached"),
                     "already_logged": True,
                     "episode_id": ep_id,
+                    "should_deny": True,
                 }, False
 
         modified = False
@@ -1767,33 +2098,12 @@ def _handle_pre_tool_use(
                     state.get("bridge_status") == "in_progress"
                     or state["large_files"]
                     or state["large_file_ids"]
+                    or state.get("cum_read_lines", 0) > 0
                 ):
                     _reset_episode_on_collect(state, from_collect_cmd=False)
                     ep_id = int(state.get("episode_id", 1))
                     modified = True
                 break
-
-        all_sliced_or_outline = (not has_unknown) and all(
-            req["is_outline"]
-            or _is_whitelisted_path(req["norm_path"])
-            or (req["width"] is not None and 1 <= req["width"] <= WIDE_READ_THRESHOLD)
-            for req in requests
-        )
-        if all_sliced_or_outline:
-            if tool_id:
-                _record_seen_tool_id(state, f"pre:{tool_id}:allow")
-                modified = True
-            return {
-                "triggered": False,
-                "info": None,
-                "already_logged": False,
-                "episode_id": ep_id,
-                "candidate": False,
-                "eligible": False,
-                "unknown_width": False,
-                "action": "none",
-                "reason": "sliced_within_budget",
-            }, modified
 
         if state.get("override_local_only"):
             if tool_id:
@@ -1809,6 +2119,7 @@ def _handle_pre_tool_use(
                 "unknown_width": has_unknown,
                 "action": "none",
                 "reason": "override_local_only",
+                "should_deny": False,
             }, modified
 
         if state.get("bridge_status") == "in_progress":
@@ -1825,46 +2136,196 @@ def _handle_pre_tool_use(
                 "unknown_width": has_unknown,
                 "action": "none",
                 "reason": "bridge_in_progress",
+                "should_deny": False,
             }, modified
 
-        triggered_info: Optional[Tuple[int, int, str]] = None
-        any_gt_300 = False
+        all_sliced_or_outline = (not has_unknown) and all(
+            req["is_outline"]
+            or _is_whitelisted_path(req["norm_path"], extra_wl)
+            or (req["width"] is not None and 1 <= req["width"] <= WIDE_READ_THRESHOLD)
+            for req in requests
+        )
+
+        # Accumulate cumulative read lines/bytes for non-whitelisted, non-outline reads
+        req_volumes: List[Tuple[Dict[str, Any], int, int, int]] = []
+        prospective_cum_lines = int(state.get("cum_read_lines", 0))
+        prospective_cum_bytes = int(state.get("cum_read_bytes", 0))
+        file_read_lines = dict(state.get("file_read_lines") or {})
+
         for req in requests:
             if req["is_outline"]:
                 continue
             norm_path = req["norm_path"]
+            if _is_whitelisted_path(norm_path, extra_wl):
+                continue
+            actual_lines, est_lines, est_bytes = _estimate_read_volume(
+                norm_path, req["width"], scan_cap=LARGE_FILE_SCAN_CAP
+            )
+            fhash = hashlib.sha256(norm_path.encode("utf-8", errors="ignore")).hexdigest()[:12]
+            prev_file_lines = int(file_read_lines.get(fhash, 0))
+            already_full_read = (
+                req["width"] is None
+                and actual_lines > 0
+                and (
+                    norm_path in state["large_files"]
+                    or (req["dev_ino"] and req["dev_ino"] in state["large_file_ids"])
+                    or prev_file_lines >= actual_lines
+                )
+            )
+            if already_full_read:
+                delta_lines = 0
+                delta_bytes = 0
+            elif actual_lines > 0 and req["width"] is None:
+                delta_lines = max(0, actual_lines - prev_file_lines)
+                ratio = (delta_lines / actual_lines) if actual_lines > 0 else 0.0
+                delta_bytes = min(est_bytes, int(round(est_bytes * ratio))) if delta_lines > 0 else 0
+            else:
+                delta_lines = est_lines
+                delta_bytes = est_bytes
+            prospective_cum_lines += delta_lines
+            prospective_cum_bytes += delta_bytes
+            file_read_lines[fhash] = min(actual_lines, prev_file_lines + delta_lines) if actual_lines > 0 else (prev_file_lines + delta_lines)
+            req_volumes.append((req, actual_lines, delta_lines, delta_bytes))
+
+        # Large file tracking (wide reads on >300-line files OR repeated slices >= slice_promote_lines)
+        triggered_info: Optional[Tuple[int, int, str, str]] = None
+        any_gt_300 = False
+        large_files = list(state["large_files"])
+        large_file_ids = list(state["large_file_ids"])
+
+        for req, actual_lines, est_lines, _est_bytes in req_volumes:
+            norm_path = req["norm_path"]
             dev_ino = req["dev_ino"]
             width = req["width"]
-
-            if _is_whitelisted_path(norm_path):
-                continue
-            if width is not None and 1 <= width <= WIDE_READ_THRESHOLD:
-                continue
-            actual_lines = _count_lines_capped(norm_path, LARGE_FILE_SCAN_CAP)
-            if actual_lines <= LARGE_FILE_LINE_THRESHOLD:
+            fhash = hashlib.sha256(norm_path.encode("utf-8", errors="ignore")).hexdigest()[:12]
+            is_wide_large = (width is None or width > WIDE_READ_THRESHOLD) and (
+                actual_lines > LARGE_FILE_LINE_THRESHOLD
+            )
+            is_slice_promoted = (
+                actual_lines > LARGE_FILE_LINE_THRESHOLD
+                and file_read_lines.get(fhash, 0) >= slice_promote_lines
+            )
+            if not (is_wide_large or is_slice_promoted):
                 continue
 
             any_gt_300 = True
-            large_files = state["large_files"]
-            large_file_ids = state["large_file_ids"]
             if norm_path in large_files or (dev_ino and dev_ino in large_file_ids):
                 continue
 
             prospective_count = len(large_files) + 1
             if prospective_count >= LARGE_FILE_COUNT_LIMIT:
-                triggered_info = (prospective_count, actual_lines, norm_path)
+                triggered_info = (
+                    prospective_count,
+                    actual_lines,
+                    norm_path,
+                    "large_file_budget_reached",
+                )
                 if mode == "enforce":
                     break
             large_files.append(norm_path)
             if dev_ino and dev_ino not in large_file_ids:
                 large_file_ids.append(dev_ino)
+
+        # Check cumulative hard budget if large-file count limit hasn't triggered
+        if triggered_info is None and (
+            prospective_cum_lines >= cum_lines_hard
+            or prospective_cum_bytes >= cum_bytes_hard
+        ):
+            target_p = req_volumes[-1][0]["norm_path"] if req_volumes else requests[0]["norm_path"]
+            triggered_info = (
+                len(large_files),
+                prospective_cum_lines,
+                target_p,
+                "cumulative_budget_reached",
+            )
+
+        # Decide whether hard block occurs on this step
+        should_deny = False
+        if triggered_info is not None:
+            if mode == "enforce":
+                should_deny = True
+            elif mode == "advisory" and warn_once_deny:
+                if int(state.get("soft_warned_episode", 0)) != ep_id:
+                    state["soft_warned_episode"] = ep_id
+                    should_deny = True
+                    modified = True
+
+        # Persist state updates only if the tool call is NOT denied (or if count updated cleanly)
+        if not should_deny:
+            state["large_files"] = large_files
+            state["large_file_ids"] = large_file_ids
+            if req_volumes:
+                state["cum_read_lines"] = prospective_cum_lines
+                state["cum_read_bytes"] = prospective_cum_bytes
+                state["file_read_lines"] = file_read_lines
+                modified = True
+
+        # Determine soft-nudge (file #2 OR >= soft cumulative line/byte budget)
+        soft_triggered = False
+        if triggered_info is None and (not state.get("budget_soft_nudged")):
+            if (
+                len(large_files) == 2
+                or prospective_cum_lines >= cum_lines_soft
+                or prospective_cum_bytes >= cum_bytes_soft
+            ):
+                soft_triggered = True
+                if mode in ("advisory", "enforce"):
+                    state["budget_soft_nudged"] = True
+                    if mode == "advisory":
+                        msg = (
+                            f"[agy-guard] Advisory: read {len(large_files)}/{LARGE_FILE_COUNT_LIMIT} large files "
+                            f"(cum={prospective_cum_lines} lines / {prospective_cum_bytes // 1024} KiB). "
+                            "Prefer quick_outline + <=150-line slices, or offload via "
+                            "agy-bridge pack -> relay --mode auto -> collect."
+                        )
+                    else:
+                        msg = (
+                            f"[agy-guard] Warning: {len(large_files)}/{LARGE_FILE_COUNT_LIMIT} large files read "
+                            f"(cum={prospective_cum_lines}/{cum_lines_hard} lines). Next wide read or budget limit will block; "
+                            "switch to <=150-line slices or agy-bridge pack -> relay --mode auto -> collect."
+                        )
+                    state["pending_post_nudge"] = {"kind": "soft_budget", "msg": msg}
+                    state["carryover_nudge_msg"] = msg
+                    modified = True
+
+        if triggered_info is not None and not should_deny and mode == "advisory":
+            strong_msg = (
+                f"[agy-guard] Advisory limit reached ({triggered_info[3]}: {len(large_files)} large files, "
+                f"cum={prospective_cum_lines} lines / {prospective_cum_bytes // 1024} KiB). "
+                "Please offload multi-file reading now via agy-bridge pack -> relay --mode auto -> collect."
+            )
+            state["pending_post_nudge"] = {"kind": "advisory_hard", "msg": strong_msg}
+            state["carryover_nudge_msg"] = strong_msg
             modified = True
 
         if triggered_info is not None:
-            action = "would_deny" if mode == "shadow" else "deny"
-            reason = "large_file_budget_reached"
+            action = "deny" if should_deny else "would_deny"
+            reason = triggered_info[3]
             candidate = True
             eligible = True
+        elif soft_triggered:
+            action = "none"
+            reason = "cumulative_budget_soft"
+            candidate = True
+            eligible = True
+        elif all_sliced_or_outline:
+            if tool_id:
+                _record_seen_tool_id(state, f"pre:{tool_id}:allow")
+                modified = True
+            return {
+                "triggered": False,
+                "info": None,
+                "already_logged": False,
+                "episode_id": ep_id,
+                "candidate": False,
+                "eligible": False,
+                "unknown_width": False,
+                "action": "none",
+                "reason": "sliced_within_budget",
+                "should_deny": False,
+                "cum_lines": prospective_cum_lines,
+                "cum_bytes": prospective_cum_bytes,
+            }, modified
         elif any_gt_300:
             action = "none"
             reason = "unknown_width" if has_unknown else "below_threshold"
@@ -1881,7 +2342,7 @@ def _handle_pre_tool_use(
             modified = True
 
         if tool_id:
-            suffix = "deny" if (triggered_info is not None and mode == "enforce") else "allow"
+            suffix = "deny" if should_deny else "allow"
             _record_seen_tool_id(state, f"pre:{tool_id}:{suffix}")
             modified = True
 
@@ -1895,6 +2356,9 @@ def _handle_pre_tool_use(
             "unknown_width": has_unknown,
             "action": action,
             "reason": reason,
+            "should_deny": should_deny,
+            "cum_lines": prospective_cum_lines,
+            "cum_bytes": prospective_cum_bytes,
         }, modified
 
     eval_res = _with_session_state(platform, payload, _evaluate)
@@ -1902,6 +2366,7 @@ def _handle_pre_tool_use(
     info = eval_res["info"]
     already_logged = eval_res["already_logged"]
     ep_id = eval_res["episode_id"]
+    should_deny = bool(eval_res.get("should_deny", False))
 
     if not already_logged:
         _record_funnel_event(
@@ -1918,6 +2383,8 @@ def _handle_pre_tool_use(
                 "action": eval_res["action"],
                 "reason": eval_res["reason"],
                 "tool": tool_name,
+                "cum_read_lines": eval_res.get("cum_lines"),
+                "cum_read_bytes": eval_res.get("cum_bytes"),
             },
             payload=payload,
             platform=platform,
@@ -1944,8 +2411,8 @@ def _handle_pre_tool_use(
     if not triggered or info is None:
         return _allow_response(platform, "PreToolUse")
 
-    large_count, file_lines, target_norm = info
-    decision = "would_deny" if mode == "shadow" else "deny"
+    large_count, file_lines, target_norm, trig_reason = info
+    decision = "deny" if should_deny else "would_deny"
 
     if not already_logged:
         _record_funnel_event(
@@ -1957,7 +2424,7 @@ def _handle_pre_tool_use(
                 "episode_id": ep_id,
                 "decision_id": decision_id,
                 "action": decision,
-                "reason": "large_file_budget_reached",
+                "reason": trig_reason,
                 "decision": decision,
                 "tool": tool_name,
                 "large_files_count": large_count,
@@ -1971,16 +2438,23 @@ def _handle_pre_tool_use(
             platform=platform,
         )
 
-    if mode == "shadow":
+    if not should_deny:
         return _allow_response(platform, "PreToolUse")
 
-    reason = (
-        f"[agy-guard] Wide read blocked on large file #{large_count} (>300 lines, "
-        f"width >{WIDE_READ_THRESHOLD}). Choose Option A: use quick_outline / rg -n "
-        "and targeted <=150-line slices (StartLine/EndLine or offset/limit <= 150); "
-        "or Option B: offload multi-file analysis via "
-        "agy-bridge pack -> relay --mode auto -> collect."
-    )
+    if trig_reason == "cumulative_budget_reached":
+        reason = (
+            f"[agy-guard] Cumulative context budget reached ({file_lines} lines / "
+            f"{eval_res.get('cum_bytes', 0) // 1024} KiB). Choose Option A: inspect via quick_outline / "
+            "targeted <=150-line slices; or Option B: offload via agy-bridge pack -> relay --mode auto -> collect."
+        )
+    else:
+        reason = (
+            f"[agy-guard] Wide read blocked on large file #{large_count} (>300 lines, "
+            f"width >{WIDE_READ_THRESHOLD}). Choose Option A: use quick_outline / rg -n "
+            "and targeted <=150-line slices (StartLine/EndLine or offset/limit <= 150); "
+            "or Option B: offload multi-file analysis via "
+            "agy-bridge pack -> relay --mode auto -> collect."
+        )
     return _deny_response(platform, reason)
 
 
@@ -2018,6 +2492,8 @@ def _handle_post_tool_use(
                         return None, True
                     return None, False
                 state["bridge_status"] = "in_progress"
+                state["pending_post_nudge"] = None
+                state["carryover_nudge_msg"] = None
                 if tool_id:
                     _record_seen_tool_id(state, f"post:{tool_id}")
                 last_dec_id = state.get("last_decision_id")
@@ -2060,6 +2536,7 @@ def _handle_post_tool_use(
                     state.get("bridge_status") != "in_progress"
                     and not state["large_files"]
                     and not state["large_file_ids"]
+                    and state.get("cum_read_lines", 0) <= 0
                 ):
                     return False, False
                 _reset_episode_on_collect(state, from_collect_cmd=False)
@@ -2068,6 +2545,47 @@ def _handle_post_tool_use(
                 return True, True
 
             _with_session_state(platform, payload, _mark_collected)
+            return {}
+
+        if mode in ("advisory", "enforce"):
+            def _consume_post_nudge(
+                state: Dict[str, Any],
+            ) -> Tuple[Optional[Tuple[str, str, int, Optional[str]]], bool]:
+                ppn = state.get("pending_post_nudge")
+                if not isinstance(ppn, dict):
+                    return None, False
+                msg = str(ppn.get("msg") or "").strip()
+                kind = str(ppn.get("kind") or "soft")
+                state["pending_post_nudge"] = None
+                if not msg:
+                    return None, True
+                last_dec_id = state.get("last_decision_id")
+                return (
+                    kind,
+                    msg,
+                    int(state.get("episode_id", 1)),
+                    last_dec_id if isinstance(last_dec_id, str) else None,
+                ), True
+
+            consumed = _with_session_state(platform, payload, _consume_post_nudge)
+            if consumed:
+                kind, msg, ep_id, last_dec_id = consumed
+                _record_funnel_event(
+                    {
+                        "event": "soft_nudge",
+                        "event_type": "post_tool_use",
+                        "platform": platform,
+                        "mode": mode,
+                        "episode_id": ep_id,
+                        "last_decision_id": last_dec_id,
+                        "kind": kind,
+                        "action": "nudge",
+                        "status": "ok",
+                    },
+                    payload=payload,
+                    platform=platform,
+                )
+                return _post_tool_nudge_response(platform, msg)
 
     return {}
 

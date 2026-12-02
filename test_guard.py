@@ -83,7 +83,7 @@ class TestPluginMetadataAndContracts(GuardBaseTestCase):
     def test_plugin_and_hooks_json_schema(self) -> None:
         plugin_meta = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin_meta["name"], "agy-gemini-bridge")
-        self.assertEqual(plugin_meta["version"], "2.3.1")
+        self.assertEqual(plugin_meta["version"], "2.4.0")
         self.assertTrue(plugin_meta["description"])
 
         hooks_cfg = json.loads((PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))
@@ -1201,7 +1201,7 @@ class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
             )
 
     def test_contract_b_schema_v2_decision_id_cross_link_and_zero_leakage(self) -> None:
-        self.assertEqual(agy_guard.POLICY_VERSION, "2.3.1-p0")
+        self.assertEqual(agy_guard.POLICY_VERSION, "2.4.0-p0")
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
         conv = {"conversationId": "conv-v2-e2e", "cwd": str(self.work_dir)}
 
@@ -1455,6 +1455,193 @@ class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
         err_log = self.home_dir / ".cache" / "agy-guard" / "guard_errors.log"
         self.assertTrue(err_log.is_file())
         self.assertIn("guard_decision", err_log.read_text(encoding="utf-8"))
+
+
+class TestGuardV240Upgrades(GuardBaseTestCase):
+    def test_intent_recall_12_heavy_and_zero_false_positives(self) -> None:
+        heavy_prompts = [
+            "帮我做一次全库梳理和深度调研",
+            "帮我写一篇关于 OpenClaw 的英文 X 长文，配架构图",
+            "帮我起草一篇关于 Antigravity 新条款的英文 Thread 推文",
+            "帮我全面审查一下这个项目的代码和架构设计",
+            "帮我调研一下 GitHub Trending 上最近爆火的几个 CLI 项目",
+            "帮我写一份完整的技术方案和设计文档",
+            "帮我分析一下这些日志为什么额度掉这么快",
+            "请深入阅读这几个文档并总结核心要点",
+            "Run a repo-wide blind audit and deep research on this stack",
+            "Draft a 2500-word X article comparing CLI-Anything and stitch-skills",
+            "Review the entire architecture and write a refactor proposal",
+            "Analyze these telemetry logs to see why 429 spikes happened",
+        ]
+        light_or_neg = [
+            "把 package.json 第 12 行的版本号改成 0.8.1",
+            "Fix the typo on line 42 of src/cli.mjs",
+            "帮我做全库梳理，但是不用 bridge",
+            "今天不要做深度调研，直接改这一个函数就行",
+            "不要做代码审查，帮我把 src/cli.mjs 第 10 行改一下",
+            "排查一下 agy_guard.py 第 50 行报错",
+        ]
+        for idx, text in enumerate(heavy_prompts):
+            res = agy_guard.evaluate_hook(
+                "agy",
+                "PreInvocation",
+                {"conversationId": f"h-{idx}", "cwd": str(self.work_dir), "lastUserInput": text},
+            )
+            self.assertTrue(res.get("injectSteps"), f"Missed heavy prompt: {text}")
+        for idx, text in enumerate(light_or_neg):
+            res = agy_guard.evaluate_hook(
+                "agy",
+                "PreInvocation",
+                {"conversationId": f"l-{idx}", "cwd": str(self.work_dir), "lastUserInput": text},
+            )
+            self.assertEqual(res, {}, f"False positive on light/negated prompt: {text}")
+
+    def test_advisory_mode_gradual_nudge_and_warn_once_deny(self) -> None:
+        os.environ["AGY_BRIDGE_GUARD_MODE"] = "advisory"
+        files = [_write_lines_file(self.work_dir / f"adv_{i}.py", 320) for i in range(3)]
+        conv = {"conversationId": "conv-adv", "cwd": str(self.work_dir)}
+
+        # File #1: allow, no post nudge yet
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv, "toolCall": {"id": "t1", "name": "read_file", "args": {"Path": str(files[0])}}},
+            ),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PostToolUse",
+                {**conv, "toolCall": {"id": "t1", "name": "read_file", "args": {"Path": str(files[0])}}},
+            ),
+            {},
+        )
+
+        # File #2: PreToolUse allows, PostToolUse delivers soft advisory nudge
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv, "toolCall": {"id": "t2", "name": "read_file", "args": {"Path": str(files[1])}}},
+            ),
+            {"decision": "allow"},
+        )
+        post2 = agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {**conv, "toolCall": {"id": "t2", "name": "read_file", "args": {"Path": str(files[1])}}},
+        )
+        self.assertIn("injectSteps", post2)
+
+        # File #3: advisory logs would_deny + still allows by default, carryover queued
+        pre3 = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {**conv, "toolCall": {"id": "t3", "name": "read_file", "args": {"Path": str(files[2])}}},
+        )
+        self.assertEqual(pre3, {"decision": "allow"})
+        next_turn = agy_guard.evaluate_hook(
+            "agy",
+            "PreInvocation",
+            {**conv, "lastUserInput": "continue checking"},
+        )
+        self.assertIn("injectSteps", next_turn)
+
+    def test_cumulative_budget_medium_files_slices_and_minified_json(self) -> None:
+        os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
+
+        # 1) 8 medium 250-line files = 2000 lines -> hits cumulative hard limit
+        med_files = [_write_lines_file(self.work_dir / f"med_{i}.py", 250) for i in range(8)]
+        for idx, fp in enumerate(med_files):
+            res = agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {
+                    "conversationId": "conv-med",
+                    "cwd": str(self.work_dir),
+                    "toolCall": {"id": f"m{idx}", "name": "read_file", "args": {"Path": str(fp)}},
+                },
+            )
+            if idx < 7:
+                self.assertEqual(res, {"decision": "allow"})
+            else:
+                self.assertEqual(res.get("decision"), "deny")
+                self.assertIn("Cumulative context budget", res.get("reason", ""))
+
+        # 2) Repeated <=150-line slices on one 800-line file (>= 400 lines) promotes into large_files
+        big_single = _write_lines_file(self.work_dir / "big_single.py", 800)
+        for idx, (s, e) in enumerate(((1, 150), (151, 300), (301, 450))):
+            self.assertEqual(
+                agy_guard.evaluate_hook(
+                    "agy",
+                    "PreToolUse",
+                    {
+                        "conversationId": "conv-promote",
+                        "cwd": str(self.work_dir),
+                        "toolCall": {
+                            "id": f"sp{idx}",
+                            "name": "read_file",
+                            "args": {"Path": str(big_single), "StartLine": s, "EndLine": e},
+                        },
+                    },
+                ),
+                {"decision": "allow"},
+            )
+        # Adding 2 more distinct wide >300-line files triggers #3 deny because big_single promoted
+        other1 = _write_lines_file(self.work_dir / "other1.py", 320)
+        other2 = _write_lines_file(self.work_dir / "other2.py", 320)
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {
+                    "conversationId": "conv-promote",
+                    "cwd": str(self.work_dir),
+                    "toolCall": {"id": "sp3", "name": "read_file", "args": {"Path": str(other1)}},
+                },
+            ),
+            {"decision": "allow"},
+        )
+        res_block = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {
+                "conversationId": "conv-promote",
+                "cwd": str(self.work_dir),
+                "toolCall": {"id": "sp4", "name": "read_file", "args": {"Path": str(other2)}},
+            },
+        )
+        self.assertEqual(res_block.get("decision"), "deny")
+
+        # 3) Minified 120KB single-line JSON triggers CUM_BYTES_HARD_LIMIT
+        big_json = self.work_dir / "minified_120k.json"
+        big_json.write_text('{"data":"' + ("x" * (120 * 1024)) + '"}', encoding="utf-8")
+        res_json = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {
+                "conversationId": "conv-json",
+                "cwd": str(self.work_dir),
+                "toolCall": {"id": "js1", "name": "read_file", "args": {"Path": str(big_json)}},
+            },
+        )
+        self.assertEqual(res_json.get("decision"), "deny")
+
+    def test_macos_ego_browser_probe_in_session_start(self) -> None:
+        fake_ego = self.home_dir / ".local" / "bin" / "ego-browser"
+        fake_ego.parent.mkdir(parents=True, exist_ok=True)
+        fake_ego.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_ego.chmod(0o755)
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_EGO_BROWSER": str(fake_ego)}):
+            agy_guard.evaluate_hook(
+                "agy", "SessionStart", {"conversationId": "ego-s1", "cwd": str(self.work_dir)}
+            )
+        cached = json.loads(Path(agy_guard._env_cache_path(str(self.work_dir))).read_text(encoding="utf-8"))
+        self.assertTrue(cached["ego_browser"]["installed"])
+        self.assertTrue(cached["ego_browser"]["executable"])
+        self.assertNotIn(str(self.home_dir), json.dumps(cached))
 
 
 if __name__ == "__main__":

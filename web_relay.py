@@ -3569,14 +3569,18 @@ try {
       const deadline = attemptStart + TIMEOUT_S * 1000;
       const hasFallback = actualIdx + 1 < CANDIDATES.length;
       const firstTokenLimitMs = Math.min(60000, Math.floor(TIMEOUT_S * 450));
+      const QUIESCENCE_TICKS = 10; // ~12s static text quiescence fallback when Stop DOM selector drifts
       let prevSig = null;
       let stable = 0;
+      let unchangedTicks = 0;
       let upstreamError = false;
       let midStreamTimeout = false;
+      let quiescenceRecovered = false;
+      let lastProbe = { count: initialCount, stopActive: false, err: false, len: 0, imgCnt: 0, sig: "", hasHeader: false, hasSpinner: false };
 
       while (Date.now() < deadline) {
         await page.waitForTimeout(1200);
-        const probe = await page.evaluate((minIdx) => {
+        const probe = await page.evaluate((minIdx, tid) => {
           const nodes = document.querySelectorAll("model-response");
           const stopBtns = Array.from(
             document.querySelectorAll(
@@ -3588,16 +3592,24 @@ try {
             const s = getComputedStyle(b);
             return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
           });
+          const spinners = Array.from(document.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner'));
+          const hasSpinner = spinners.some((sp) => {
+            const r = sp.getBoundingClientRect();
+            const s = getComputedStyle(sp);
+            return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
+          });
           let err = false;
           let len = 0;
           let imgCnt = 0;
           let sig = "";
+          let hasHeader = false;
           if (nodes.length > minIdx) {
             const latest = nodes[nodes.length - 1];
             const t = (latest.innerText || latest.textContent || "").trim();
             len = t.length;
             imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length;
-            sig = len + ":" + imgCnt + ":" + t.slice(-80);
+            sig = len + ":" + imgCnt + ":" + t.slice(0, 64) + ":" + t.slice(-80);
+            hasHeader = t.includes("# Result: " + tid);
             const low = t.toLowerCase();
             if (
               low.includes("sorry, something went wrong") ||
@@ -3613,8 +3625,10 @@ try {
             const at = (a.innerText || "").toLowerCase();
             if (r.width > 0 && (at.includes("something went wrong") || at.includes("encountered an error"))) err = true;
           }
-          return { count: nodes.length, stopActive, err, len, imgCnt, sig };
-        }, initialCount);
+          return { count: nodes.length, stopActive, err, len, imgCnt, sig, hasHeader, hasSpinner };
+        }, initialCount, TASK_ID);
+
+        lastProbe = probe;
 
         if (probe.err) {
           upstreamError = true;
@@ -3631,27 +3645,49 @@ try {
           break;
         }
         const hasEnoughContent = TOOL_MODE === "create_image" ? probe.imgCnt > 0 : (probe.len > 0 || probe.imgCnt > 0);
-        if (!probe.stopActive && hasEnoughContent && probe.sig === prevSig) {
+        if (hasEnoughContent && probe.sig === prevSig) {
+          unchangedTicks += 1;
+        } else {
+          prevSig = probe.sig;
+          unchangedTicks = 0;
+        }
+
+        if (!probe.stopActive && hasEnoughContent) {
           stable += 1;
           if (stable >= 3) break;
         } else {
-          prevSig = probe.sig;
           stable = 0;
+        }
+
+        // Quiescence fallback: if response text/header is static for ~12s and spinner is gone,
+        // accept completion even if Google's Stop button selector stayed visible in DOM.
+        if (
+          probe.count > initialCount &&
+          !probe.hasSpinner &&
+          (probe.hasHeader || probe.len >= 80) &&
+          unchangedTicks >= QUIESCENCE_TICKS
+        ) {
+          quiescenceRecovered = true;
+          break;
         }
       }
 
-      if (!upstreamError && Date.now() >= deadline) {
-        const stopNow = await page.evaluate(() => {
-          const btns = Array.from(
-            document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"]')
-          );
-          return btns.some((b) => {
-            const r = b.getBoundingClientRect();
-            const s = getComputedStyle(b);
-            return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
+      if (!upstreamError && !quiescenceRecovered && Date.now() >= deadline) {
+        if (lastProbe.count > initialCount && lastProbe.hasHeader && unchangedTicks >= 5) {
+          quiescenceRecovered = true;
+        } else {
+          const stopNow = await page.evaluate(() => {
+            const btns = Array.from(
+              document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"]')
+            );
+            return btns.some((b) => {
+              const r = b.getBoundingClientRect();
+              const s = getComputedStyle(b);
+              return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
+            });
           });
-        });
-        if (stopNow) midStreamTimeout = true;
+          if (stopNow) midStreamTimeout = true;
+        }
       }
 
       if (upstreamError) {
@@ -3659,7 +3695,20 @@ try {
         continue;
       }
       if (midStreamTimeout) {
-        emit({ ok: false, auth_error: false, error: "Timed out mid-stream while Gemini was still generating (" + TASK_ID + ")" });
+        emit({
+          ok: false,
+          auth_error: false,
+          error:
+            "Timed out mid-stream while Gemini was still generating (" +
+            TASK_ID +
+            "). If Web Gemini finished in Chrome, recover without rerunning via `agy-bridge pull-doc --task-id " +
+            TASK_ID +
+            " --latest --collect` or Copy + `agy-bridge submit --task-id " +
+            TASK_ID +
+            " --clipboard && agy-bridge collect --task-id " +
+            TASK_ID +
+            "`.",
+        });
         finalResult = null;
         break;
       }
@@ -3682,6 +3731,7 @@ try {
         result_md: resultMd || ("# Result: " + TASK_ID + "\n\nGenerated " + savedAssets.length + " visual asset(s).\n"),
         selected_model: pickedName,
         fallback_used: fallbackUsed,
+        recovered_on_quiescence: quiescenceRecovered,
         latency_s: Math.round(((Date.now() - started) / 1000) * 1000) / 1000,
         saved_assets: savedAssets,
         chat_url: await page.url(),
