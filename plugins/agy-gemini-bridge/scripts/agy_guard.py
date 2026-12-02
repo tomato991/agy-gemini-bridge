@@ -13,7 +13,9 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -55,16 +57,26 @@ SESSION_TTL_SECONDS = 86400
 MAX_SESSION_FILES = 500
 MAX_SESSION_BYTES = 64 * 1024
 ENV_CACHE_TTL_SECONDS = 120
+MAX_SEEN_TOOL_IDS = 64
+
+VALID_BRIDGE_STATUSES = ("idle", "in_progress", "collected")
 
 WHITELIST_SEGMENTS = (
     "/.gemini/",
     "/skills/",
     "/artifacts/",
     "/brain/",
-    "/telemetry/",
     "/03_ARCHIVE/",
     "/02_OUTBOX/",
 )
+WHITELIST_TELEMETRY_FILENAMES = frozenset({
+    "guard_funnel.jsonl",
+    "offload_events.jsonl",
+    "latest_report.md",
+    "latest_report.json",
+    "x_publish_draft.md",
+    "baseline_before_bridge.json",
+})
 ARCHIVE_RESULT_RE = re.compile(r"(?:^|/)03_ARCHIVE/.*\.result\.md$")
 
 WORKER_BRIEF_RE = re.compile(r"^\s*你是[^\n]{0,160}(?:Swarm|swarm)")
@@ -85,18 +97,19 @@ HEAVY_INTENT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-
-BRIDGE_PACK_RELAY_RE = re.compile(
-    r"\bagy-bridge\b[^\n]*\b(?:pack|relay)\b",
+NEGATION_PREFIX_RE = re.compile(
+    r"(?:不要|无需|不用|不必|别|禁止|跳过|免于|不做|不进行|不跑|"
+    r"no|not|without|skip|avoid|don't|do\s+not)"
+    r"\s*(?:做|跑|进行|执行|do|run|use)?\s*$",
     re.IGNORECASE,
 )
-BRIDGE_COLLECT_RE = re.compile(
-    r"\bagy-bridge\b[^\n]*\bcollect\b",
-    re.IGNORECASE,
+USER_REQUEST_RE = re.compile(
+    r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>",
+    re.DOTALL | re.IGNORECASE,
 )
-BRIDGE_PULL_COLLECT_RE = re.compile(
-    r"\bpull-doc\b[^\n]*--collect\b",
-    re.IGNORECASE,
+CONTEXT_SUMMARY_RE = re.compile(
+    r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>",
+    re.DOTALL | re.IGNORECASE,
 )
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -139,8 +152,40 @@ def _error_log_path() -> str:
     return os.path.join(_cache_root(), "guard_errors.log")
 
 
-def _env_cache_path() -> str:
-    return f"/tmp/agy_guard_env_{os.getuid()}.json"
+def _extract_payload_cwd(payload: Optional[Dict[str, Any]]) -> str:
+    cwd = ""
+    if isinstance(payload, dict):
+        cwd = str(payload.get("cwd") or "").strip()
+        if not cwd:
+            ws = payload.get("workspacePaths")
+            if isinstance(ws, list) and ws:
+                cwd = str(ws[0] or "").strip()
+    if not cwd:
+        try:
+            cwd = os.getcwd()
+        except OSError:
+            cwd = "/"
+    try:
+        return os.path.realpath(os.path.expanduser(cwd))
+    except OSError:
+        return cwd
+
+
+def _env_cache_path(cwd: str = "") -> str:
+    base = cwd.strip() if isinstance(cwd, str) else ""
+    if not base:
+        try:
+            base = os.getcwd()
+        except OSError:
+            base = "/"
+    try:
+        real_cwd = os.path.realpath(os.path.expanduser(base))
+    except OSError:
+        real_cwd = base
+    ws_hash = hashlib.sha256(
+        real_cwd.encode("utf-8", errors="ignore")
+    ).hexdigest()[:12]
+    return os.path.join(_cache_root(), f"env_{ws_hash}.json")
 
 
 def _telemetry_file_path() -> str:
@@ -253,13 +298,33 @@ def _ensure_secure_dir(path: str) -> None:
 
 
 def _opportunistic_cleanup(now: float) -> None:
-    env_cache = _env_cache_path()
-    try:
-        st = os.stat(env_cache)
-        if now - st.st_mtime > ENV_CACHE_TTL_SECONDS:
-            os.unlink(env_cache)
-    except OSError:
-        pass
+    cache_dir = _cache_root()
+    if os.path.isdir(cache_dir):
+        try:
+            with os.scandir(cache_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if name.startswith(".tmp_env_") and now - st.st_mtime > 60:
+                        try:
+                            os.unlink(entry.path)
+                        except OSError:
+                            pass
+                        continue
+                    if (
+                        name.startswith("env_")
+                        and name.endswith(".json")
+                        and now - st.st_mtime > ENV_CACHE_TTL_SECONDS
+                    ):
+                        try:
+                            os.unlink(entry.path)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
 
     sess_dir = _sessions_dir()
     if not os.path.isdir(sess_dir):
@@ -319,22 +384,7 @@ def _session_key_filename(platform: str, payload: Dict[str, Any]) -> str:
     if not conv_id:
         conv_id = "default"
 
-    cwd = str(payload.get("cwd") or "").strip()
-    if not cwd:
-        ws = payload.get("workspacePaths")
-        if isinstance(ws, list) and ws:
-            cwd = str(ws[0] or "").strip()
-    if not cwd:
-        try:
-            cwd = os.getcwd()
-        except OSError:
-            cwd = "/"
-
-    try:
-        real_cwd = os.path.realpath(os.path.expanduser(cwd))
-    except OSError:
-        real_cwd = cwd
-
+    real_cwd = _extract_payload_cwd(payload)
     root_hash = hashlib.sha256(
         real_cwd.encode("utf-8", errors="ignore")
     ).hexdigest()[:12]
@@ -348,14 +398,17 @@ def _session_key_filename(platform: str, payload: Dict[str, Any]) -> str:
 
 def _default_state(platform: str) -> Dict[str, Any]:
     return {
-        "version": 1,
+        "version": 2,
         "platform": platform,
         "updated_at": time.time(),
         "large_files": [],
+        "large_file_ids": [],
         "nudged_tasks": [],
         "override_local_only": False,
-        "bridge_in_progress": False,
-        "bridge_collected": False,
+        "bridge_status": "idle",
+        "episode_id": 0,
+        "last_collected_at": None,
+        "seen_tool_ids": [],
     }
 
 
@@ -365,16 +418,40 @@ def _normalize_state(raw: Any, platform: str) -> Dict[str, Any]:
         return state
     if isinstance(raw.get("large_files"), list):
         state["large_files"] = [str(x) for x in raw["large_files"] if isinstance(x, str)]
+    if isinstance(raw.get("large_file_ids"), list):
+        state["large_file_ids"] = [
+            str(x) for x in raw["large_file_ids"] if isinstance(x, str)
+        ]
     if isinstance(raw.get("nudged_tasks"), list):
         state["nudged_tasks"] = [str(x) for x in raw["nudged_tasks"] if isinstance(x, str)]
     state["override_local_only"] = bool(raw.get("override_local_only", False))
-    state["bridge_in_progress"] = bool(raw.get("bridge_in_progress", False))
-    state["bridge_collected"] = bool(raw.get("bridge_collected", False))
+
+    raw_status = raw.get("bridge_status")
+    if isinstance(raw_status, str) and raw_status in VALID_BRIDGE_STATUSES:
+        state["bridge_status"] = raw_status
+    elif raw.get("bridge_in_progress"):
+        state["bridge_status"] = "in_progress"
+    else:
+        state["bridge_status"] = "idle"
+
+    ep = _to_int(raw.get("episode_id"))
+    state["episode_id"] = ep if (ep is not None and ep >= 0) else 0
+
+    lca = raw.get("last_collected_at")
+    if isinstance(lca, (int, float)) and not isinstance(lca, bool):
+        state["last_collected_at"] = float(lca)
+
+    if isinstance(raw.get("seen_tool_ids"), list):
+        state["seen_tool_ids"] = [
+            str(x) for x in raw["seen_tool_ids"] if isinstance(x, str)
+        ][-MAX_SEEN_TOOL_IDS:]
     return state
 
 
 def _fit_state_size(state: Dict[str, Any]) -> bytes:
     state["updated_at"] = time.time()
+    if len(state.get("seen_tool_ids", [])) > MAX_SEEN_TOOL_IDS:
+        state["seen_tool_ids"] = state["seen_tool_ids"][-MAX_SEEN_TOOL_IDS:]
     encoded = json.dumps(
         state, ensure_ascii=False, separators=(",", ":")
     ).encode("utf-8")
@@ -382,16 +459,22 @@ def _fit_state_size(state: Dict[str, Any]) -> bytes:
         return encoded
 
     state["nudged_tasks"] = list(state.get("nudged_tasks", []))[-20:]
+    state["seen_tool_ids"] = list(state.get("seen_tool_ids", []))[-16:]
     large = list(state.get("large_files", []))
+    large_ids = list(state.get("large_file_ids", []))
     while len(encoded) > MAX_SESSION_BYTES and len(large) > 3:
         large = large[len(large) // 2 :]
+        large_ids = large_ids[len(large_ids) // 2 :]
         state["large_files"] = large
+        state["large_file_ids"] = large_ids
         encoded = json.dumps(
             state, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8")
     if len(encoded) > MAX_SESSION_BYTES:
         state["large_files"] = large[-3:]
+        state["large_file_ids"] = large_ids[-3:]
         state["nudged_tasks"] = state["nudged_tasks"][-5:]
+        state["seen_tool_ids"] = state["seen_tool_ids"][-8:]
         encoded = json.dumps(
             state, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8")
@@ -606,7 +689,9 @@ def _probe_rclone() -> bool:
     return os.path.isfile(fallback) and os.access(fallback, os.X_OK)
 
 
-def _handle_session_start(platform: str) -> Dict[str, Any]:
+def _handle_session_start(
+    platform: str, payload: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
     now = time.time()
     cache_data = {
         "schema_version": SCHEMA_VERSION,
@@ -619,24 +704,33 @@ def _handle_session_start(platform: str) -> Dict[str, Any]:
         "rclone_available": _probe_rclone(),
         "local_llm_11435": _probe_tcp_loopback(11435, timeout=0.25),
     }
-    env_path = _env_cache_path()
+    cache_dir = _cache_root()
+    env_path = _env_cache_path(_extract_payload_cwd(payload))
+    tmp_path = ""
     try:
+        _ensure_secure_dir(cache_dir)
         encoded = (
             json.dumps(cache_data, ensure_ascii=False, separators=(",", ":")) + "\n"
         ).encode("utf-8")
-        tmp_path = f"{env_path}.tmp.{os.getpid()}.{os.urandom(4).hex()}"
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_env_", dir=cache_dir)
         try:
             try:
                 os.chmod(tmp_path, 0o600)
             except OSError:
                 pass
-            os.write(fd, encoded)
+            view = memoryview(encoded)
+            written = 0
+            while written < len(encoded):
+                written += os.write(fd, view[written:])
         finally:
             os.close(fd)
         os.replace(tmp_path, env_path)
     except Exception:
-        pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     return {}
 
 
@@ -650,7 +744,22 @@ def _extract_prompt_text(platform: str, payload: Dict[str, Any]) -> str:
         )
     else:
         raw = payload.get("lastUserInput") or payload.get("prompt") or ""
-    return str(raw).strip()
+    text = str(raw).strip()
+    if not text:
+        return ""
+    user_reqs = USER_REQUEST_RE.findall(text)
+    if user_reqs:
+        return user_reqs[-1].strip()
+    return CONTEXT_SUMMARY_RE.sub("", text).strip()
+
+
+def _has_unnegated_heavy_intent(text: str) -> bool:
+    for match in HEAVY_INTENT_RE.finditer(text):
+        prefix = text[max(0, match.start() - 24) : match.start()]
+        if NEGATION_PREFIX_RE.search(prefix):
+            continue
+        return True
+    return False
 
 
 def _is_bridge_self_debug(text: str) -> bool:
@@ -685,7 +794,7 @@ def _handle_prompt_submit(
         _with_session_state(platform, payload, _mark_override)
         return {}
 
-    if not HEAVY_INTENT_RE.search(text):
+    if not _has_unnegated_heavy_intent(text):
         return {}
 
     task_key = hashlib.sha256(
@@ -726,18 +835,72 @@ def _handle_prompt_submit(
     return _prompt_nudge_response(platform, msg)
 
 
+def _parse_args_dict(raw_args: Any) -> Dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if stripped:
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                return {}
+    return {}
+
+
+def _normalize_tool_name(name: str) -> str:
+    s = str(name or "").strip()
+    if s in (
+        "fast_read_slices",
+        "agy-fast:fast_read_slices",
+        "agy-fast.fast_read_slices",
+        "mcp_agy-fast_fast_read_slices",
+    ):
+        return "mcp_agy-fast_fast_read_slices"
+    return s
+
+
+def _extract_tool_use_id(platform: str, payload: Dict[str, Any]) -> Optional[str]:
+    tool_call = payload.get("toolCall")
+    if isinstance(tool_call, dict):
+        tid = tool_call.get("id")
+        if isinstance(tid, str) and tid.strip():
+            return tid.strip()
+    for key in ("tool_use_id", "toolUseId", "toolCallId"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def _extract_tool_call(
     platform: str, payload: Dict[str, Any]
 ) -> Tuple[str, Dict[str, Any]]:
     tool_call = payload.get("toolCall")
     if isinstance(tool_call, dict):
-        name = str(tool_call.get("name") or "")
-        args = tool_call.get("args")
-        return name, args if isinstance(args, dict) else {}
+        name = str(tool_call.get("name") or "").strip()
+        args = _parse_args_dict(tool_call.get("args"))
+    else:
+        name = str(payload.get("tool_name") or "").strip()
+        args = _parse_args_dict(payload.get("tool_input"))
 
-    name = str(payload.get("tool_name") or "")
-    args = payload.get("tool_input")
-    return name, args if isinstance(args, dict) else {}
+    if name == "call_mcp_tool":
+        inner_name = str(
+            args.get("ToolName")
+            or args.get("toolName")
+            or args.get("tool_name")
+            or ""
+        ).strip()
+        raw_inner = (
+            args.get("Arguments") if "Arguments" in args else args.get("arguments")
+        )
+        inner_args = _parse_args_dict(raw_inner)
+        if inner_name:
+            return _normalize_tool_name(inner_name), inner_args
+
+    return _normalize_tool_name(name), args
 
 
 def _to_int(val: Any) -> Optional[int]:
@@ -760,6 +923,17 @@ def _normalize_path(raw_path: str, cwd: str) -> str:
         return os.path.abspath(expanded)
 
 
+def _file_identity(raw_path: str, cwd: str) -> Tuple[str, str]:
+    norm_path = _normalize_path(raw_path, cwd)
+    dev_ino = ""
+    try:
+        st = os.stat(norm_path)
+        dev_ino = f"{st.st_dev}:{st.st_ino}"
+    except OSError:
+        dev_ino = ""
+    return norm_path, dev_ino
+
+
 def _is_whitelisted_path(norm_path: str) -> bool:
     p = norm_path.replace("\\", "/")
     if p.startswith("/tmp/"):
@@ -767,8 +941,10 @@ def _is_whitelisted_path(norm_path: str) -> bool:
     for seg in WHITELIST_SEGMENTS:
         if seg in p:
             return True
-    lower_p = p.lower()
-    if "transcript" in lower_p or "guard_funnel" in lower_p:
+    base = os.path.basename(p)
+    if base in WHITELIST_TELEMETRY_FILENAMES:
+        return True
+    if "transcript" in base.lower():
         return True
     return False
 
@@ -803,46 +979,198 @@ def _count_lines_capped(file_path: str, cap: int = LARGE_FILE_SCAN_CAP) -> int:
     return newlines
 
 
-def _extract_read_requests(
-    tool_name: str, args: Dict[str, Any], cwd: str
-) -> List[Tuple[str, Optional[int]]]:
-    items: List[Tuple[str, Optional[int]]] = []
+def _merge_intervals(intervals: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    if not intervals:
+        return []
+    sorted_iv = sorted(intervals, key=lambda x: (x[0], x[1]))
+    merged: List[Tuple[int, int]] = [sorted_iv[0]]
+    for s, e in sorted_iv[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+    return merged
 
-    if tool_name in ("mcp_agy-fast_fast_read_slices", "fast_read_slices"):
-        slices = args.get("slices")
-        if isinstance(slices, list):
-            for entry in slices:
-                if not isinstance(entry, dict):
-                    continue
-                raw_p = str(
-                    entry.get("path")
-                    or entry.get("Path")
-                    or entry.get("file_path")
-                    or entry.get("file")
-                    or ""
-                ).strip()
-                if not raw_p:
-                    continue
-                s = _to_int(
-                    entry.get("start_line")
-                    if entry.get("start_line") is not None
-                    else entry.get("StartLine")
-                )
-                e = _to_int(
-                    entry.get("end_line")
-                    if entry.get("end_line") is not None
-                    else entry.get("EndLine")
-                )
-                limit = _to_int(entry.get("limit"))
-                if s is not None and e is not None and s >= 1 and e >= s:
-                    width: Optional[int] = e - s + 1
-                elif limit is not None and limit >= 1:
-                    width = limit
+
+def _extract_read_requests_detailed(
+    tool_name: str, args: Dict[str, Any], cwd: str
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    requests: List[Dict[str, Any]] = []
+    parse_issues: List[str] = []
+
+    if tool_name == "mcp_agy-fast_fast_read_slices":
+        has_fast_keys = any(k in args for k in ("outlines", "slices", "lineRanges"))
+        if has_fast_keys:
+            grouped: Dict[str, Dict[str, Any]] = {}
+            outline_items: Dict[str, Tuple[str, str]] = {}
+
+            def _bucket(raw_p: str) -> Tuple[str, Dict[str, Any]]:
+                norm_path, dev_ino = _file_identity(raw_p, cwd)
+                canon = f"devino:{dev_ino}" if dev_ino else f"path:{norm_path}"
+                entry = grouped.get(canon)
+                if entry is None:
+                    entry = {
+                        "norm_path": norm_path,
+                        "dev_ino": dev_ino,
+                        "intervals": [],
+                        "extra_widths": [],
+                        "has_unknown": False,
+                    }
+                    grouped[canon] = entry
+                return canon, entry
+
+            outlines = args.get("outlines")
+            if isinstance(outlines, list):
+                for item in outlines:
+                    if isinstance(item, str):
+                        raw_p = item.strip()
+                    elif isinstance(item, dict):
+                        raw_p = str(
+                            item.get("path")
+                            or item.get("Path")
+                            or item.get("file_path")
+                            or ""
+                        ).strip()
+                    else:
+                        continue
+                    if raw_p:
+                        norm_path, dev_ino = _file_identity(raw_p, cwd)
+                        canon = f"devino:{dev_ino}" if dev_ino else f"path:{norm_path}"
+                        outline_items[canon] = (norm_path, dev_ino)
+
+            slices = args.get("slices")
+            if slices is not None and not isinstance(slices, list):
+                parse_issues.append("parse_error")
+            elif isinstance(slices, list):
+                for entry in slices:
+                    if not isinstance(entry, dict):
+                        parse_issues.append("parse_error")
+                        continue
+                    raw_p = str(
+                        entry.get("path")
+                        or entry.get("Path")
+                        or entry.get("file_path")
+                        or entry.get("file")
+                        or ""
+                    ).strip()
+                    if not raw_p:
+                        parse_issues.append("parse_error")
+                        continue
+                    _, bucket = _bucket(raw_p)
+                    if "ranges" in entry:
+                        raw_ranges = entry.get("ranges")
+                        if raw_ranges is None or raw_ranges == []:
+                            bucket["has_unknown"] = True
+                            parse_issues.append("unknown_width")
+                        elif not isinstance(raw_ranges, list):
+                            bucket["has_unknown"] = True
+                            parse_issues.append("parse_error")
+                        else:
+                            for rng in raw_ranges:
+                                if not isinstance(rng, (list, tuple)) or len(rng) != 2:
+                                    bucket["has_unknown"] = True
+                                    parse_issues.append("parse_error")
+                                    continue
+                                s = _to_int(rng[0])
+                                e = _to_int(rng[1])
+                                if s is None or e is None or s < 1 or e < s:
+                                    bucket["has_unknown"] = True
+                                    parse_issues.append("parse_error")
+                                    continue
+                                bucket["intervals"].append((s, e))
+                    else:
+                        s = _to_int(
+                            entry.get("start_line")
+                            if entry.get("start_line") is not None
+                            else entry.get("StartLine")
+                        )
+                        e = _to_int(
+                            entry.get("end_line")
+                            if entry.get("end_line") is not None
+                            else entry.get("EndLine")
+                        )
+                        limit = _to_int(entry.get("limit"))
+                        if s is not None and e is not None and s >= 1 and e >= s:
+                            bucket["intervals"].append((s, e))
+                        elif limit is not None and limit >= 1:
+                            bucket["extra_widths"].append(limit)
+                        else:
+                            bucket["has_unknown"] = True
+                            parse_issues.append("unknown_width")
+
+            line_ranges = args.get("lineRanges")
+            if line_ranges is not None and not isinstance(line_ranges, list):
+                parse_issues.append("parse_error")
+            elif isinstance(line_ranges, list):
+                for item in line_ranges:
+                    if not isinstance(item, str) or not item.strip():
+                        parse_issues.append("parse_error")
+                        continue
+                    text = item.strip()
+                    if ":" not in text:
+                        _, bucket = _bucket(text)
+                        bucket["has_unknown"] = True
+                        parse_issues.append("unknown_width")
+                        continue
+                    raw_p, range_spec = text.rsplit(":", 1)
+                    raw_p = raw_p.strip()
+                    range_spec = range_spec.strip()
+                    if not raw_p:
+                        parse_issues.append("parse_error")
+                        continue
+                    _, bucket = _bucket(raw_p)
+                    if not range_spec:
+                        bucket["has_unknown"] = True
+                        parse_issues.append("unknown_width")
+                        continue
+                    for tok in range_spec.split(","):
+                        tok = tok.strip()
+                        m = re.match(r"^(\d+)-(\d+)$", tok)
+                        if not m:
+                            bucket["has_unknown"] = True
+                            parse_issues.append("parse_error")
+                            continue
+                        s = int(m.group(1))
+                        e = int(m.group(2))
+                        if s < 1 or e < s:
+                            bucket["has_unknown"] = True
+                            parse_issues.append("parse_error")
+                            continue
+                        bucket["intervals"].append((s, e))
+
+            for bucket in grouped.values():
+                if bucket["has_unknown"]:
+                    width: Optional[int] = None
                 else:
-                    width = None
-                items.append((_normalize_path(raw_p, cwd), width))
-            if items:
-                return items
+                    merged = _merge_intervals(bucket["intervals"])
+                    max_span = max((e - s + 1 for s, e in merged), default=0)
+                    merged_total = sum(e - s + 1 for s, e in merged) + sum(
+                        bucket["extra_widths"]
+                    )
+                    if bucket["extra_widths"]:
+                        max_span = max(max_span, max(bucket["extra_widths"]))
+                    width = max(max_span, merged_total) if (merged or bucket["extra_widths"]) else None
+                requests.append(
+                    {
+                        "norm_path": bucket["norm_path"],
+                        "dev_ino": bucket["dev_ino"],
+                        "width": width,
+                        "is_outline": False,
+                    }
+                )
+
+            for canon, (norm_path, dev_ino) in outline_items.items():
+                if canon not in grouped:
+                    requests.append(
+                        {
+                            "norm_path": norm_path,
+                            "dev_ino": dev_ino,
+                            "width": 1,
+                            "is_outline": True,
+                        }
+                    )
+            return requests, parse_issues
 
     raw_path = str(
         args.get("Path")
@@ -852,7 +1180,7 @@ def _extract_read_requests(
         or ""
     ).strip()
     if not raw_path:
-        return items
+        return requests, parse_issues
 
     if tool_name == "Read":
         limit = _to_int(args.get("limit"))
@@ -876,8 +1204,208 @@ def _extract_read_requests(
         else:
             width = None
 
-    items.append((_normalize_path(raw_path, cwd), width))
-    return items
+    norm_path, dev_ino = _file_identity(raw_path, cwd)
+    requests.append(
+        {
+            "norm_path": norm_path,
+            "dev_ino": dev_ino,
+            "width": width,
+            "is_outline": False,
+        }
+    )
+    return requests, parse_issues
+
+
+def _extract_read_requests(
+    tool_name: str, args: Dict[str, Any], cwd: str
+) -> List[Tuple[str, Optional[int]]]:
+    requests, _ = _extract_read_requests_detailed(tool_name, args, cwd)
+    return [(req["norm_path"], req["width"]) for req in requests]
+
+
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
+_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_PYTHON_NOARG_FLAGS = frozenset({
+    "-B", "-E", "-I", "-O", "-OO", "-P", "-S", "-s", "-u", "-v", "-x", "-q",
+})
+
+
+def _split_shell_segments(cmd: str) -> List[str]:
+    segments: List[str] = []
+    buf: List[str] = []
+    in_single = False
+    in_double = False
+    escape = False
+    n = len(cmd)
+    i = 0
+    while i < n:
+        ch = cmd[i]
+        if escape:
+            buf.append(ch)
+            escape = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            buf.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\":
+            escape = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "#" and (not buf or buf[-1].isspace()):
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+        if ch in (";", "\n"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            i += 1
+            continue
+        if cmd[i : i + 2] in ("&&", "||"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _classify_bridge_command(cmd: str) -> str:
+    found_start = False
+    for seg in _split_shell_segments(cmd):
+        try:
+            tokens = shlex.split(seg, posix=True)
+        except ValueError:
+            tokens = seg.split()
+        while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
+            tokens.pop(0)
+        if not tokens:
+            continue
+        exe = os.path.basename(tokens[0])
+        rest: Optional[List[str]] = None
+        if exe == "agy-bridge":
+            rest = tokens[1:]
+        elif _PYTHON_BIN_RE.match(exe):
+            idx = 1
+            while idx < len(tokens):
+                tok = tokens[idx]
+                if tok in _PYTHON_NOARG_FLAGS:
+                    idx += 1
+                elif tok in ("-W", "-X") and idx + 1 < len(tokens):
+                    idx += 2
+                elif tok.startswith(("-W", "-X")):
+                    idx += 1
+                elif tok.startswith("-"):
+                    break
+                else:
+                    if os.path.basename(tok) == "bridge.py":
+                        rest = tokens[idx + 1 :]
+                    break
+        if rest is None:
+            continue
+        subcmd = next((t for t in rest if not t.startswith("-")), "")
+        if subcmd == "collect" or (subcmd == "pull-doc" and "--collect" in rest):
+            return "collect"
+        if subcmd in ("pack", "relay"):
+            found_start = True
+    return "start" if found_start else ""
+
+
+def _collect_response_texts(val: Any, out: List[str]) -> None:
+    if isinstance(val, str):
+        if val:
+            out.append(val)
+    elif isinstance(val, list):
+        for item in val:
+            _collect_response_texts(item, out)
+    elif isinstance(val, dict):
+        for key in ("output", "stdout", "stderr", "text", "message", "content"):
+            if key in val:
+                _collect_response_texts(val[key], out)
+
+
+def _post_tool_succeeded(payload: Dict[str, Any]) -> bool:
+    if payload.get("error") or payload.get("is_error") is True or payload.get("isError") is True:
+        return False
+    for key in ("exitCode", "returncode", "exit_code"):
+        val = _to_int(payload.get(key))
+        if val is not None and val != 0:
+            return False
+
+    texts: List[str] = []
+    for key in ("output", "stdout", "stderr"):
+        _collect_response_texts(payload.get(key), texts)
+
+    for resp_key in ("tool_response", "toolResponse", "result", "response"):
+        resp = payload.get(resp_key)
+        if isinstance(resp, dict):
+            if (
+                resp.get("error")
+                or resp.get("is_error") is True
+                or resp.get("isError") is True
+            ):
+                return False
+            for key in ("exitCode", "returncode", "exit_code"):
+                val = _to_int(resp.get(key))
+                if val is not None and val != 0:
+                    return False
+            _collect_response_texts(resp, texts)
+        elif isinstance(resp, str):
+            texts.append(resp)
+
+    for txt in texts:
+        m = re.search(r"Command exited with code\s+(-?\d+)", txt)
+        if m and int(m.group(1)) != 0:
+            return False
+        if "Error:" in txt:
+            return False
+    return True
+
+
+def _record_seen_tool_id(state: Dict[str, Any], key: str) -> None:
+    seen = state.setdefault("seen_tool_ids", [])
+    if key not in seen:
+        seen.append(key)
+        if len(seen) > MAX_SEEN_TOOL_IDS:
+            state["seen_tool_ids"] = seen[-MAX_SEEN_TOOL_IDS:]
+
+
+def _reset_episode_on_collect(state: Dict[str, Any]) -> None:
+    state["large_files"] = []
+    state["large_file_ids"] = []
+    state["bridge_status"] = "idle"
+    state["episode_id"] = int(state.get("episode_id", 0)) + 1
+    state["last_collected_at"] = time.time()
 
 
 def _handle_pre_tool_use(
@@ -887,24 +1415,61 @@ def _handle_pre_tool_use(
     if tool_name in CMD_TOOLS or tool_name not in READ_TOOLS:
         return _allow_response(platform, "PreToolUse")
 
-    cwd = str(payload.get("cwd") or "").strip()
-    requests = _extract_read_requests(tool_name, args, cwd)
+    cwd = _extract_payload_cwd(payload)
+    requests, parse_issues = _extract_read_requests_detailed(tool_name, args, cwd)
+    for issue in dict.fromkeys(parse_issues):
+        _record_funnel_event(
+            {
+                "event_type": "pre_tool_use",
+                "platform": platform,
+                "mode": mode,
+                "decision": "parse_warning",
+                "tool": tool_name,
+                "status": issue,
+                "reason": issue,
+            }
+        )
     if not requests:
         return _allow_response(platform, "PreToolUse")
 
-    def _evaluate(state: Dict[str, Any]) -> Tuple[Tuple[bool, Optional[Tuple[int, int]]], bool]:
+    tool_id = _extract_tool_use_id(platform, payload)
+
+    def _evaluate(
+        state: Dict[str, Any],
+    ) -> Tuple[Tuple[bool, Optional[Tuple[int, int, str]], bool], bool]:
+        if tool_id:
+            if f"pre:{tool_id}:allow" in state["seen_tool_ids"]:
+                return (False, None, True), False
+            if f"pre:{tool_id}:deny" in state["seen_tool_ids"]:
+                return (True, (len(state["large_files"]) + 1, 0, ""), True), False
+
         modified = False
 
-        for norm_path, _ in requests:
-            if _is_archive_result_path(norm_path) and not state.get("bridge_collected"):
-                state["bridge_collected"] = True
-                modified = True
+        for req in requests:
+            if not req["is_outline"] and _is_archive_result_path(req["norm_path"]):
+                if (
+                    state.get("bridge_status") == "in_progress"
+                    or state["large_files"]
+                    or state["large_file_ids"]
+                ):
+                    _reset_episode_on_collect(state)
+                    modified = True
+                break
 
-        if state.get("override_local_only") or state.get("bridge_collected"):
-            return (False, None), modified
+        if state.get("override_local_only") or state.get("bridge_status") == "in_progress":
+            if tool_id:
+                _record_seen_tool_id(state, f"pre:{tool_id}:allow")
+                modified = True
+            return (False, None, False), modified
 
         triggered_info: Optional[Tuple[int, int, str]] = None
-        for norm_path, width in requests:
+        for req in requests:
+            if req["is_outline"]:
+                continue
+            norm_path = req["norm_path"]
+            dev_ino = req["dev_ino"]
+            width = req["width"]
+
             if _is_whitelisted_path(norm_path):
                 continue
             if width is not None and 1 <= width <= WIDE_READ_THRESHOLD:
@@ -914,48 +1479,50 @@ def _handle_pre_tool_use(
                 continue
 
             large_files = state["large_files"]
-            if norm_path in large_files:
+            large_file_ids = state["large_file_ids"]
+            if norm_path in large_files or (dev_ino and dev_ino in large_file_ids):
                 continue
 
             prospective_count = len(large_files) + 1
-            bypassed = bool(
-                state.get("bridge_in_progress")
-                or state.get("bridge_collected")
-                or state.get("override_local_only")
-            )
-            if prospective_count >= LARGE_FILE_COUNT_LIMIT and not bypassed:
+            if prospective_count >= LARGE_FILE_COUNT_LIMIT:
                 triggered_info = (prospective_count, actual_lines, norm_path)
                 if mode == "enforce":
-                    # Do not record a blocked file as already-read, so retrying
-                    # the same wide read remains blocked until sliced or offloaded.
                     break
             large_files.append(norm_path)
+            if dev_ino and dev_ino not in large_file_ids:
+                large_file_ids.append(dev_ino)
             modified = True
 
-        return (triggered_info is not None, triggered_info), modified
+        if tool_id:
+            suffix = "deny" if (triggered_info is not None and mode == "enforce") else "allow"
+            _record_seen_tool_id(state, f"pre:{tool_id}:{suffix}")
+            modified = True
 
-    triggered, info = _with_session_state(platform, payload, _evaluate)
+        return (triggered_info is not None, triggered_info, False), modified
+
+    triggered, info, already_logged = _with_session_state(platform, payload, _evaluate)
     if not triggered or info is None:
         return _allow_response(platform, "PreToolUse")
 
     large_count, file_lines, target_norm = info
     decision = "would_deny" if mode == "shadow" else "deny"
 
-    _record_funnel_event(
-        {
-            "event_type": "pre_tool_use",
-            "platform": platform,
-            "mode": mode,
-            "decision": decision,
-            "tool": tool_name,
-            "large_files_count": large_count,
-            "file_lines": file_lines,
-            "file_hash": hashlib.sha256(
-                target_norm.encode("utf-8", errors="ignore")
-            ).hexdigest()[:12],
-            "status": decision,
-        }
-    )
+    if not already_logged:
+        _record_funnel_event(
+            {
+                "event_type": "pre_tool_use",
+                "platform": platform,
+                "mode": mode,
+                "decision": decision,
+                "tool": tool_name,
+                "large_files_count": large_count,
+                "file_lines": file_lines,
+                "file_hash": hashlib.sha256(
+                    target_norm.encode("utf-8", errors="ignore")
+                ).hexdigest()[:12],
+                "status": decision,
+            }
+        )
 
     if mode == "shadow":
         return _allow_response(platform, "PreToolUse")
@@ -973,52 +1540,73 @@ def _handle_pre_tool_use(
 def _handle_post_tool_use(
     platform: str, payload: Dict[str, Any], mode: str
 ) -> Dict[str, Any]:
-    tool_name, args = _extract_tool_call(platform, payload)
-    if payload.get("error"):
+    if not _post_tool_succeeded(payload):
         return {}
+
+    tool_name, args = _extract_tool_call(platform, payload)
+    tool_id = _extract_tool_use_id(platform, payload)
 
     if tool_name in CMD_TOOLS:
         cmd = str(args.get("CommandLine") or args.get("command") or "")
-        is_collect = bool(
-            BRIDGE_COLLECT_RE.search(cmd) or BRIDGE_PULL_COLLECT_RE.search(cmd)
-        )
-        is_start = (not is_collect) and bool(BRIDGE_PACK_RELAY_RE.search(cmd))
-        if not is_collect and not is_start:
+        action = _classify_bridge_command(cmd)
+        if not action:
             return {}
 
-        def _update_cmd(state: Dict[str, Any]) -> Tuple[Optional[str], bool]:
-            if is_collect:
-                if state.get("bridge_collected"):
+        def _update_cmd(
+            state: Dict[str, Any],
+        ) -> Tuple[Optional[Tuple[str, int]], bool]:
+            if tool_id and f"post:{tool_id}" in state["seen_tool_ids"]:
+                return None, False
+            if action == "collect":
+                _reset_episode_on_collect(state)
+                if tool_id:
+                    _record_seen_tool_id(state, f"post:{tool_id}")
+                return ("bridge_collected", state["episode_id"]), True
+            if action == "start":
+                if state.get("bridge_status") == "in_progress":
+                    if tool_id:
+                        _record_seen_tool_id(state, f"post:{tool_id}")
+                        return None, True
                     return None, False
-                state["bridge_collected"] = True
-                return "bridge_collected", True
-            if is_start:
-                if state.get("bridge_in_progress"):
-                    return None, False
-                state["bridge_in_progress"] = True
-                return "bridge_started", True
+                state["bridge_status"] = "in_progress"
+                if tool_id:
+                    _record_seen_tool_id(state, f"post:{tool_id}")
+                return ("bridge_started", state["episode_id"]), True
             return None, False
 
-        ev_name = _with_session_state(platform, payload, _update_cmd)
-        if ev_name:
+        res = _with_session_state(platform, payload, _update_cmd)
+        if res:
+            ev_name, ep_id = res
             _record_funnel_event(
                 {
                     "event_type": ev_name,
                     "platform": platform,
                     "mode": mode,
+                    "episode_id": ep_id,
                     "status": "ok",
                 }
             )
         return {}
 
     if tool_name in READ_TOOLS:
-        cwd = str(payload.get("cwd") or "").strip()
-        requests = _extract_read_requests(tool_name, args, cwd)
-        if any(_is_archive_result_path(p) for p, _ in requests):
+        cwd = _extract_payload_cwd(payload)
+        requests, _ = _extract_read_requests_detailed(tool_name, args, cwd)
+        if any(
+            (not req["is_outline"]) and _is_archive_result_path(req["norm_path"])
+            for req in requests
+        ):
             def _mark_collected(state: Dict[str, Any]) -> Tuple[bool, bool]:
-                if state.get("bridge_collected"):
+                if tool_id and f"post:{tool_id}" in state["seen_tool_ids"]:
                     return False, False
-                state["bridge_collected"] = True
+                if (
+                    state.get("bridge_status") != "in_progress"
+                    and not state["large_files"]
+                    and not state["large_file_ids"]
+                ):
+                    return False, False
+                _reset_episode_on_collect(state)
+                if tool_id:
+                    _record_seen_tool_id(state, f"post:{tool_id}")
                 return True, True
 
             _with_session_state(platform, payload, _mark_collected)
@@ -1035,9 +1623,7 @@ def _handle_stop(
         return {}
 
     def _inspect_stop(state: Dict[str, Any]) -> Tuple[Tuple[bool, int], bool]:
-        uncollected = bool(
-            state.get("bridge_in_progress") and not state.get("bridge_collected")
-        )
+        uncollected = bool(state.get("bridge_status") == "in_progress")
         return (uncollected, len(state.get("large_files", []))), False
 
     uncollected, large_count = _with_session_state(platform, payload, _inspect_stop)
@@ -1104,7 +1690,7 @@ def evaluate_hook(
     _opportunistic_cleanup(time.time())
 
     if event == "SessionStart":
-        return _handle_session_start(platform)
+        return _handle_session_start(platform, payload)
     if event in ("PreInvocation", "UserPromptSubmit"):
         return _handle_prompt_submit(platform, payload, mode)
     if event == "PreToolUse":
