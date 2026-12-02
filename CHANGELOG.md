@@ -10,8 +10,8 @@ All notable changes to `agy-gemini-bridge` are documented in this file.
 - **Direct CDP `--attach` & `--thinking` parity**: Unified attachment upload and thinking-level forwarding across `browser-harness`, `cdp`, and `ego-browser`.
 
 ### Fixed
-- **Eliminated hardcoded `/u/2/app`**: Switched `DEFAULT_GEMINI_APP_URL` to `https://gemini.google.com/app` with clean `/app` or `/u/<n>/app` inheritance from existing tabs and strict owned-tab cleanup (never closing user tabs or main Chrome).
-- **Reliable `.txt` upload staging & fail-closed diagnostics**: Staged temporary `.txt` upload copies (leaving `SNAPSHOT.md` untouched, cleaned in `finally:`), added upload menu/composer `input[type=file]` scoring and preview settle checks, and surfaced sanitized `--debug-upload` diagnostics without submitting incomplete prompts on upload timeout.
+- **Eliminated hardcoded `/u/2/app`**: Switched `DEFAULT_GEMINI_APP_URL` to `https://gemini.google.com/app` with clean `/app` or `/u/<n>/app` inheritance from existing tabs, strict owned-tab cleanup (never closing user tabs or main Chrome), and `activate_tab()` foreground activation before readiness polling so Chrome does not throttle Angular hydration.
+- **Reliable `.txt` upload staging, sequential multi-file upload & fail-closed diagnostics**: Staged temporary `.txt` upload copies (leaving `SNAPSHOT.md` untouched, cleaned in `finally:`), added upload menu/composer `input[type=file]` scoring (`selectedMultiple`) and sequential single-file upload across `browser-harness`, `cdp`, and `ego-browser` (waiting per chip/spinner settle so single-file Gemini inputs mount every attachment reliably), and surfaced sanitized `--debug-upload` diagnostics without submitting incomplete prompts on upload timeout.
 
 ## [2.3.0] - 2026-12-02
 

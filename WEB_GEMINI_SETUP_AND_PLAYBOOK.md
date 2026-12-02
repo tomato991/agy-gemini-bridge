@@ -1,4 +1,4 @@
-# Web Gemini 能力边界、跨机部署与省配额实战手册（`agy-bridge` v2.2.0）
+# Web Gemini 能力边界、跨机部署与省配额实战手册（`agy-bridge` v2.3.1）
 
 > **适用范围**：所有共享同一 `<your-google-account>` 账号的终端（Linux 工作站、macOS、Windows、平板浏览器）。Web 端扩展开关、Gem 绑定与云端定时任务均跟随 Google 账号漫游；一次配置，跨机复用。
 
@@ -21,9 +21,11 @@
      底层通过 `rclone lsjson` 严格按 `MimeType == "application/vnd.google-apps.document"` 发现导出的 Google Doc，使用 `rclone --drive-export-formats md` 转为标准 Markdown，**校验文中包含 `# Result: <taskId>` 标题后**（可用 `--allow-unmatched-header` 显式放行）拉入 `02_OUTBOX/<taskId>.result.md`、记账遥测，并直接完成归档、重置 `06_GEM_SLOTS/` 空闲占位符与租约释放。
    - **回流 2（最快·轻量文本）**：在 Web Gemini 回答底部点击 **Copy**，然后在本机执行：
      `agy-bridge submit --task-id <taskId> --clipboard` 后接 `agy-bridge collect --task-id <taskId>`（远程 SSH 无剪贴板时改用 `agy-bridge submit --task-id <taskId> --file -` 粘贴）。
-   - **回流 3（本机全自动无人值守：`browser-harness` / `cdp`）**：
-     - **`--mode browser-harness`（v2.2.0 原生文件直传引擎）**：连接在线 `browser-harness` 守护进程，通过 `activate_tab` 激活前台页签防 Chrome 后台冻结 Angular 渲染，调用 `DOM.setFileInputFiles`（`upload_file`）直传脱敏快照文件、支持级联模型降级与上游错误快速切换，并按 `20 KiB` 分片回读渲染 Markdown 原子写入 `02_OUTBOX/`；
-     - **`--mode cdp`**：在 Linux 本机通过 `agy-bridge browser start` 登录一次后，运行 `agy-bridge relay --task-id <taskId> --mode cdp`，由 Playwright 驱动独立隔离 Chrome 自动提交任务并抓取保留代码围栏的 Markdown 原子落盘至 `02_OUTBOX/`。
+   - **回流 3（本机自动：`browser-harness` / `cdp` / `ego-browser`）**：
+     - **`--mode browser-harness`（现有 Chrome 优先）**：复用 `browser-harness` 守护进程持有的已授权持久连接；即使 `daemon_alive: true` 而 `browser_ready: false`，`--mode auto` 也会把它视为可用候选，并在需要时要求先执行 `browser connect`。任务页通过 `Target.createTarget` 自建、`activate_tab` 前台激活，避免 Chrome 后台节流 Angular 水合；只继承 `/app` 或 `/u/<n>/app` 账号前缀，不硬编码账号序号。
+     - **`--mode cdp`（Chrome 147+ / 隔离 Profile 直连）**：支持回环 `DevToolsActivePort` 解析；Chrome 147+ 默认 Profile 的 `/json/version` 返回 HTTP `404` 时可继续使用有效 `DevToolsActivePort`，HTTP `403` 则映射为 Allow 待授权/权限阻断。也可连接 `browser start` 启动的独立隔离 Chrome。
+     - **`--mode ego-browser`（Ego Lite 独立运行时）**：通过已安装的 `ego-browser` 执行脱敏附件、模型/思考档位与可选 `--tool-mode create_image`；生成图片/图表保存到任务资产目录并随 `collect` 归档。
+     - **统一附件安全语义**：三通道均逐个顺序上传单文件，等待 `uploader-file-preview` 芯片计数增长且 spinner 归零稳定后再传下一份；任何一份超时都 fail-closed，绝不发送残缺 prompt。自建任务页在 `finally:` 仅关闭自己创建的标签页，绝不关闭用户主 Chrome 或原有标签页。
 
 ### 系统架构总览
 
@@ -41,7 +43,7 @@
 |  本地目录: ~/.local/share/agy-gemini-bridge/bridge_work                  |
 |  00_STATE/      PROTOCOL.md, LEASE.json, MANIFEST.json                  |
 |  01_INBOX/      <taskId>.md (AGY 写入, Web 只读)                         |
-|  02_OUTBOX/     <taskId>.result.md (pull-doc / submit / cdp / local)    |
+|  02_OUTBOX/     <taskId>.result.md (pull-doc / submit / browser / ego / local)    |
 |  03_ARCHIVE/    <taskId>/ (collect / watch 归档)                         |
 |  04_SNAPSHOTS/  <repo>/ (脱敏代码快照与 LATEST_DIFF.patch)               |
 |  05_SCHEDULED/  SCHEDULED_TEMPLATES.md (云端定时任务模板)                 |
@@ -50,16 +52,17 @@
 |                 03_CODE_SNAPSHOT.txt · 04_LATEST_DIFF.txt ·             |
 |                 05_CONTEXT_EXTRA.txt                                    |
 +--------+---------------------------+---------------------------+--------+
-         |                           |                           |
-         v                           v                           v
- [Web Gemini 读强写弱适配]    [本机全自动 CDP]          [本机 4B 零云费哨兵]
- - Gems 动态绑定 06_GEM_SLOTS  agy-bridge relay          http://127.0.0.1:11435
- - Deep Research 联网调研      --mode cdp                Qwen3.5-4B-RLVR
- - Python 沙盒清洗分析         (Playwright 自动抓取       (<=10,000 chars 护栏,
- - Canvas 实时协作起草          Markdown 落盘 02_OUTBOX)  0 云端 Token 消耗)
+         |                           |                           |                        |
+         v                           v                           v                        v
+ [Web Gemini 读强写弱适配]    [现有 Chrome / CDP]      [ego-browser]          [本机 4B 零云费哨兵]
+ - Gems 动态绑定 06_GEM_SLOTS  - browser-harness 持久授权  Ego Lite 独立运行时     http://127.0.0.1:11435
+ - Deep Research 联网调研      - Chrome 147+ DTP 发现      可选 create_image       Qwen3.5-4B-RLVR
+ - Python 沙盒清洗分析         - 隔离 Profile :9222        附件顺序上传/资产归档   (<=10,000 chars 护栏,
+ - Canvas 实时协作起草         - 自建页前台激活/仅关自建页  --no-launch 时不可用     0 云端 Token 消耗)
          |
          +--> [回流 1] Export to Docs -> pull-doc --latest --collect
          +--> [回流 2] Copy -> submit --clipboard -> collect
+         +--> [回流 3] browser-harness / cdp / ego-browser -> collect
 ```
 
 ---
@@ -297,10 +300,13 @@ Keep all metrics exact as reported; mark any missing baseline fields as UNKNOWN 
 ### 常用命令速查片段
 
 ```bash
-# 0. 初始化与浏览器隔离实例管理（仅专用配置目录 ~/.config/agy-gemini-bridge/chrome-profile，不碰主 Chrome）
+# 0. 初始化与现有 Chrome 授权 / 隔离实例检查
 agy-bridge init
-agy-bridge browser start
 agy-bridge browser status
+# 首次授权现有 Chrome 147+：保持运行并在 Chrome 中点击 Allow
+agy-bridge browser connect --wait-allow 60
+# 可选：管理独立隔离 CDP Chrome（~/.config/agy-gemini-bridge/chrome-profile）
+agy-bridge browser start
 agy-bridge browser stop
 
 # 1. 打包任务（原位同步 06_GEM_SLOTS/*.txt + 01_INBOX + 04_SNAPSHOTS）
@@ -316,10 +322,12 @@ agy-bridge submit --task-id <taskId> --clipboard
 agy-bridge collect --task-id <taskId>
 # 无桌面剪贴板时：agy-bridge submit --task-id <taskId> --file -
 
-# 2C. 本机全自动 browser-harness / CDP 或自动路由（auto 优先级: cdp -> browser-harness -> local-llm -> bundle）
-agy-bridge relay --task-id <taskId> --mode browser-harness --model "4 Neon" --thinking High
-agy-bridge relay --task-id <taskId> --mode cdp --model "4 Neon" --thinking High
-agy-bridge relay --task-id <taskId> --mode auto
+# 2C. 本机全自动路由（auto 优先级: browser-harness -> cdp -> [复用标志失败关闭] -> ego-browser -> local-llm -> bundle）
+agy-bridge relay --task-id <taskId> --mode auto --reuse-existing
+agy-bridge relay --task-id <taskId> --mode browser-harness --model "4 Neon" --thinking High --debug-upload
+agy-bridge relay --task-id <taskId> --mode cdp --reuse-existing --model "4 Neon" --thinking High
+agy-bridge relay --task-id <taskId> --mode ego-browser --model "4 Neon" --thinking High
+agy-bridge relay --task-id <taskId> --mode auto --attach notes.md --upload-timeout 45
 agy-bridge collect --task-id <taskId>
 
 # 2D. 跨机异步后台自动回收守护（定期扫描 02_OUTBOX/）
@@ -392,5 +400,5 @@ agy-bridge analytics --days 14 --format all --refresh
 6. **为什么 `pull-doc` 提示找不到刚导出的 Google Doc 或报 `# Result: <taskId>` 校验失败？**
    Export to Docs 默认可能把文档导出到你的 **My Drive 根目录（`gdrive:`）** 并以文档首行标题命名。自 `v2.2.0` 起，`pull-doc` 通过 `rclone lsjson` 严格只匹配 `MimeType == "application/vnd.google-apps.document"` 的 Google Doc（避免误抓普通 `.md` 文件），并强制校验导出结果包含 `# Result: <taskId>` 标题后才写入 `02_OUTBOX/`。请确认：(a) 回答第一行包含 `# Result: <taskId>`；(b) 执行 `agy-bridge pull-doc --task-id <taskId> --latest --collect`（若确需导入未带 `# Result:` 头的历史文档，可显式附加 `--allow-unmatched-header`）；(c) 若你手动将文档移入了子目录，可加 `--doc-name "<标题关键词>"` 与 `--search-root gdrive:<子目录>` 精确拉取。同时注意，所有 `--task-id` 参数均受严格白名单（`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`）与工作目录边界保护。
 
-7. **为什么长任务执行 `relay --mode local-llm` 或 `--mode auto` 时没走本地 `:11435` 模型？**
-   本地 4B 模型的上下文窗口为 `n_ctx=4096`，因此 `bridge.py` 内置了 `MAX_LOCAL_LLM_PROMPT_CHARS = 10000` 安全护栏：超过 `10,000` 字符的大包若强行发往 `:11435` 会触发 `HTTP 400 exceed_context_size_error`。`--mode auto` 会自动按优先级 `cdp` -> `browser-harness` -> `local-llm`（仅限 `<= 10,000` 字符）-> `bundle` 路由，避免溢出或误传。
+7. **为什么长任务或带 `--attach` 的任务执行 `relay --mode local-llm` 或 `--mode auto` 时没走本地 `:11435` 模型？**
+   本地 4B 模型的上下文窗口为 `n_ctx=4096`，因此 `bridge.py` 内置了 `MAX_LOCAL_LLM_PROMPT_CHARS = 10000` 安全护栏（且 `local-llm` 不支持直接上传 `--attach` 文件）：超过 `10,000` 字符或携带附件时若强行发往 `:11435` 会触发 `HTTP 400 exceed_context_size_error` 或上下文丢失。`--mode auto` 会自动按优先级 `browser-harness -> cdp ->`（若启用 `--reuse-existing`/`--no-launch` 且两者都不可用则 fail-closed）`-> ego-browser -> local-llm`（仅限无 `--attach` 且 `<= 10,000` 字符）`-> bundle` 路由；需要强制只复用现有 Chrome 且禁止自动启动新浏览器时，请附加 `--reuse-existing` / `--no-launch`。
