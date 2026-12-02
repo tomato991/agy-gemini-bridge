@@ -1,41 +1,45 @@
 ---
 name: agy-gemini-bridge
 description: >-
-  MANDATORY pre-flight offload gate for heavy reading (>=3 large files >300 lines),
-  repo-wide architecture exploration, blind code audits, external Deep Research,
-  Python-sandbox data analysis, Canvas design/content drafting, and daily intelligence
-  Offloads via agy-bridge (v2.4.0) to Web Gemini (Warm Ego Lite Tab Pool `run`/`fanout`,
-  06_GEM_SLOTS Gem + pull-doc / submit --clipboard / existing Chrome via browser-harness or
-  cdp / ego-browser, or GitHub MCP `--transport github-mcp`) or local :11435 4B LLM
-  (<=10K chars, 0 cloud tokens), with Chrome 147+ DevToolsActivePort discovery,
-  persistent Allow authorization, event-driven completion watchers, and fail-closed
-  inline/bundle/MCP transports.
+  PROACTIVE & MANDATORY pre-flight offload gate for BOTH everyday conversations
+  (research/Q&A, option comparison, trade-offs, brainstorming, drafting/polishing/
+  translating/summarizing, principle explanations, code review) AND heavy reading
+  (>=3 large files >300 lines), repo-wide architecture exploration, blind code
+  audits, external Deep Research, Python-sandbox data analysis, Canvas design/
+  content drafting, and daily intelligence. Offloads via agy-bridge (v2.4.0) fast
+  Warm Ego Lite Tab Pool (`run`/`ask`/`fanout`), 06_GEM_SLOTS Gem + pull-doc /
+  submit --clipboard / existing Chrome via browser-harness or cdp / ego-browser,
+  GitHub MCP (`--transport github-mcp`), or local :11435 4B LLM (<=10K chars, 0
+  cloud tokens); inspect invocation counts, bridge token spend, AGY savings, and
+  auto-trigger funnel via `bridge-usage` / `agy-bridge usage`.
 ---
 
-# AGY <-> Gemini Bridge Skill (`agy-gemini-bridge`, v2.4.0 Mandatory Gate & 10x Fast Path)
+# AGY <-> Gemini Bridge Skill (`agy-gemini-bridge`, v2.4.0 Everyday Auto-Offload & 10x Fast Path)
 
-Use this skill to enforce compact AGY CLI context (`< 100K/step`) while offloading heavy reading, repo-wide exploration, blind audits, Deep Research, Python data analysis, Canvas design/content drafting, and daily intelligence via `agy-bridge` (`~/.local/bin/agy-bridge`).
+Use this skill to keep AGY CLI quota lean by automatically offloading **both everyday cognitive/research/writing conversations** (via fast Warm Pool `agy-bridge run`) and **heavy repo/document tasks** (`< 100K/step`) to Web Gemini or local `:11435` via `agy-bridge` (`~/.local/bin/agy-bridge`), and monitor invocations/tokens/auto-trigger rate with `bridge-usage` (`~/.local/bin/bridge-usage`).
 For complete Chinese-first Web Gemini setup, `06_GEM_SLOTS/` Gem binding, 4 offload SOPs, and cross-machine playbooks, see `~/.local/share/agy-gemini-bridge/WEB_GEMINI_SETUP_AND_PLAYBOOK.md` (or `<repo>/WEB_GEMINI_SETUP_AND_PLAYBOOK.md`).
 
 ---
 
-## 1. Mandatory Pre-Flight Offload Gate
+## 1. Proactive Everyday & Mandatory Heavy Offload Gate
 
-**MANDATORY RULE**: BEFORE reading `>= 3` large files or docs (`> 300 lines` each) into AGY context, performing repo-wide architecture exploration, running blind code/architecture audits, executing external research, analyzing large CSV/log datasets, drafting long-form specs/prototypes, or gathering daily intelligence that would push AGY CLI input context **`> 100K tokens/step`**, ALL AGY conversations **MUST**:
+**PROACTIVE EVERYDAY RULE (`everyday_auto: true`)**: Whenever the user asks everyday knowledge/research questions, pros-and-cons comparisons, technology selection, brainstorming, writing/polishing/translating/summarizing, principle explanations, or non-trivial code/architecture review, **proactively offload to Web Gemini via `agy-bridge run`** (using fast Warm Ego Lite Tab Pool + `<= 24 KiB` inline transport, e.g. `--model "4 Carbon" --thinking Low` for quick everyday turns or `--model "4 Neon" --thinking High` for deep writing/architecture) instead of burning AGY quota directly. Skip only for trivial 1-word greetings, tiny `1-2` file line-anchored edits, or local shell/git commands (`git status`, `pytest`, etc.). Toggle anytime via `agy-bridge guard everyday on|off`.
+
+**MANDATORY HEAVY RULE**: BEFORE reading `>= 3` large files or docs (`> 300 lines` each) into AGY context, performing repo-wide architecture exploration, running blind code/architecture audits, executing external research, analyzing large CSV/log datasets, drafting long-form specs/prototypes, or gathering daily intelligence that would push AGY CLI input context **`> 100K tokens/step`**, ALL AGY conversations **MUST**:
 
 1. Activate `agy-gemini-bridge` immediately (do NOT bulk-read `>= 3` large files with `read_file` directly into AGY conversation history).
-2. Run `agy-bridge pack` to create a sanitized task package (`01_INBOX/<taskId>.md`, `04_SNAPSHOTS/<repo>/`, and in-place refreshed `06_GEM_SLOTS/*.txt` preserving Drive File IDs).
-3. Offload execution through the best available channel (respecting Web Gemini's asymmetric Drive write boundary—Web Gemini reads Drive strongly via `06_GEM_SLOTS/` and `@Google Drive`, and returns results via **Export to Docs + `pull-doc`**, **Copy + `submit --clipboard`**, **`--mode browser-harness`**, **`--mode cdp`**, or **`--mode ego-browser`**, NEVER by prompting Web Gemini to write `.md`/`.py` files directly into `02_OUTBOX/`):
+2. Prefer the single-command fast path `agy-bridge run` (Warm Ego Lite Tab Pool + scoped per-task lease + `<= 24 KiB` inline zero-upload), OR run `agy-bridge pack` -> `relay --mode auto` -> `collect` when `06_GEM_SLOTS/` Gem binding is needed.
+3. Offload execution through the best available channel (respecting Web Gemini's asymmetric Drive write boundary—Web Gemini reads Drive strongly via `06_GEM_SLOTS/` and `@Google Drive`, and returns results via **Warm Pool `run`**, **Export to Docs + `pull-doc`**, **Copy + `submit --clipboard`**, **`--mode browser-harness`**, **`--mode cdp`**, **`--mode ego-browser`**, or **`--transport github-mcp`**, NEVER by prompting Web Gemini to write `.md`/`.py` files directly into `02_OUTBOX/`):
    - Run `agy-bridge browser status` first. It is a short read-only probe and never waits for a human Allow click.
    - If status reports `browser_ready: false`, `permission_blocked`, HTTP `403`, or recommends authorization, run `agy-bridge browser connect --wait-allow 60`, keep it running, and click **Allow** in Chrome. The `browser-harness` daemon then retains the authorized connection for reuse.
-   - For automatic local routing, run `agy-bridge relay --task-id <taskId> --mode auto`. Add `--reuse-existing` (or `--no-launch`) when an already-running Chrome is mandatory and launching any isolated browser is forbidden.
+   - For automatic local routing, run `agy-bridge run ...` or `agy-bridge relay --task-id <taskId> --mode auto`. Add `--reuse-existing` (or `--no-launch`) when an already-running Chrome is mandatory and launching any isolated browser is forbidden.
    - `browser-harness` and `cdp` both inherit an existing Gemini tab's `/app` or `/u/<n>/app` account route, create and foreground only their own task tab, upload attachments sequentially, and close only that owned tab in `finally:`.
    - If no browser channel is usable, `--mode auto` may use `ego-browser`; otherwise it uses local `:11435` only when there is no `--attach` and the prompt is `<= 10,000` chars (`MAX_LOCAL_LLM_PROMPT_CHARS`), then falls back to `bundle`.
    - For cross-machine Web Gemini, use the `AGY-Bridge-Auditor` Gem bound to `06_GEM_SLOTS/`, Deep Research, Python sandbox, or Canvas, then return via `agy-bridge pull-doc --task-id <taskId> --latest --collect` (after Export to Docs) OR `agy-bridge submit --task-id <taskId> --clipboard` (after Copy).
-4. Run `agy-bridge collect --task-id <taskId>` (unless `pull-doc --collect` or `agy-bridge watch` already collected) and **read ONLY the condensed result file (`03_ARCHIVE/<taskId>/<taskId>.result.md`)** into AGY CLI context before performing surgical edits (`agy-fast-cli`), verification, and Git commits.
+4. Read **ONLY the condensed result file (`03_ARCHIVE/<taskId>/<taskId>.result.md`)** into AGY CLI context before performing surgical edits (`agy-fast-cli`), verification, and Git commits.
 
 When NOT to use `agy-bridge`:
-- Small targeted edits (`<= 1-2` files) where `~/.local/bin/agy-fast-cli` (`snapshot` / `batch_search` / `outline` / `read_slices`) already keeps AGY context compact.
+- Trivial greetings/confirmations, pure local git/test commands, or tiny targeted edits (`<= 1-2` files, line-anchored) where `~/.local/bin/agy-fast-cli` (`snapshot` / `batch_search` / `outline` / `read_slices`) is already minimal.
 
 ---
 
@@ -234,8 +238,14 @@ agy-bridge run --type research --title "Continue session" --from-brain latest --
 ### Step 4: Read ONLY Condensed Result
 After `run`, `pull-doc --latest --collect`, `collect --task-id <taskId>`, or `agy-bridge watch --once` finishes, read ONLY `03_ARCHIVE/<taskId>/<taskId>.result.md` into AGY CLI context.
 
-### Step 5: Analytics, X-Thread Export & Lease Recovery
+### Step 5: Usage (`bridge-usage`), Analytics, X-Thread Export & Lease Recovery
 ```bash
+bridge-usage                          # Terminal summary: invocations, bridge tokens, AGY savings, auto-triggers
+bridge-usage --today                  # Today only
+bridge-usage --days 30 --json         # 30-day machine-readable JSON
+bridge-usage --include-synthetic      # Include synthetic smoke runs
+agy-bridge usage --model "4 Neon"     # Filter by model or --channel
+agy-bridge guard everyday on          # Enable/disable everyday conversation auto-triggering
 agy-bridge analytics --days 14 --format md
 agy-bridge analytics --days 14 --format x-thread
 agy-bridge analytics --days 14 --format html

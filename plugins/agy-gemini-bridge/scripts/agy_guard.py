@@ -29,6 +29,7 @@ DEFAULT_FUNNEL_MAX_BYTES = 5 * 1024 * 1024
 VALID_DECISION_ACTIONS = ("none", "nudge", "would_deny", "deny")
 VALID_DECISION_REASONS = frozenset({
     "heavy_intent_prompt",
+    "everyday_intent_prompt",
     "below_threshold",
     "sliced_within_budget",
     "large_file_budget_reached",
@@ -171,6 +172,34 @@ SCOPE_DEPTH_SIGNAL_RE = re.compile(
     r"(?:这几个|这些|多个|批量|所有|整个|全量|完整|深入|核心要点|为什么|根因|爆火|趋势|对比|架构图|\d{3,4}\s*(?:字|词)|"
     r"(?<![A-Za-z])(?:these|multiple|several|entire|whole|full|deep|core\s+points?|"
     r"why|root\s+cause|spikes?|trending|comparing|\d{3,4}[-\s]*words?)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+# Everyday conversation offload signals (research/Q&A, comparison, drafting, summarizing, explaining, brainstorming)
+EVERYDAY_OFFLOAD_RE = re.compile(
+    r"(?:"
+    r"对比一下|比较一下|优缺点|技术选型|怎么选|选哪个|评估一下|可行吗|靠谱吗|值不值得|"
+    r"讲讲原理|解释一下|原理是什么|有什么区别|区别是什么|为什么会|"
+    r"调研一下|查一下|搜一下|总结一下|归纳一下|梳理一下|整理一下|复盘一下|"
+    r"头脑风暴|脑暴|给个思路|出个方案|列个方案|设计一下|规划一下|"
+    r"帮我(?:写|起草|润色|改写|扩写|缩写|翻译|总结|分析|看看这个(?:方案|思路|架构|设计|文档|报错|日志|问题))|"
+    r"写(?:一段|一份|个|篇)[^\n]{0,16}(?:邮件|周报|日报|文案|帖子|简介|大纲|方案|总结|报告|提示词|prompt|介绍|回复)|"
+    r"润色一下|翻译成|改写成|"
+    r"(?<![A-Za-z])(?:"
+    r"compare\s+\S+|pros\s+and\s+cons|trade[-\s]?offs?|what(?:'s|\s+is)\s+the\s+difference|"
+    r"explain\s+(?:how|why|the\s+difference)|how\s+does\s+\S+.{0,40}\s+work|"
+    r"brainstorm|summarize|summarise|evaluate\s+(?:whether|if|this|these)|recommend\s+(?:a|an|the|which)|"
+    r"(?:draft|write|polish|rewrite|translate)\s+(?:a|an|this|the|my)\s+(?:[A-Za-z0-9_-]+\s+){0,2}(?:email|summary|outline|post|reply|proposal|report|doc|copy|prompt)"
+    r")(?![A-Za-z])"
+    r")",
+    re.IGNORECASE,
+)
+TRIVIAL_LOCAL_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:你好|您好|hi|hello|hey|ok|okay|好的|好|行|嗯|收到|谢谢|感谢|继续|continue|go|yes|no|对|对的|可以|没问题|跳过|算了)[!！。.~～?？\s]*|"
+    r"(?:git\s+(?:status|diff|log|add|commit|push|pull|branch|checkout)|"
+    r"(?:运行|跑一下|执行)\s*(?:测试|单测|pytest|unittest|npm\s+test|git\s+\w+)|"
+    r"提交(?:并|一下)?\s*(?:push|代码)?|push\s*一下|看下?\s*git\s*状态)[^\n]{0,40}"
+    r")$",
     re.IGNORECASE,
 )
 HEAVY_INTENT_RE = STRONG_HEAVY_RE
@@ -358,6 +387,7 @@ def _load_guard_config_options() -> Dict[str, Any]:
         "cum_bytes_hard": CUM_BYTES_HARD_LIMIT,
         "per_file_slice_promote_lines": 400,
         "warn_once_deny": False,
+        "everyday_auto": True,
         "extra_whitelist_segments": (),
     }
     cfg_path = os.path.join(
@@ -381,6 +411,8 @@ def _load_guard_config_options() -> Dict[str, Any]:
                         if val is not None and val > 0:
                             opts[key] = val
                 opts["warn_once_deny"] = bool(data.get("warn_once_deny", False))
+                if "everyday_auto" in data:
+                    opts["everyday_auto"] = bool(data.get("everyday_auto"))
                 extra_wl = data.get("extra_whitelist_segments")
                 if isinstance(extra_wl, list):
                     opts["extra_whitelist_segments"] = tuple(
@@ -390,6 +422,11 @@ def _load_guard_config_options() -> Dict[str, Any]:
                     )
     except Exception:
         pass
+    env_everyday = os.environ.get("AGY_BRIDGE_EVERYDAY_AUTO", "").strip().lower()
+    if env_everyday in ("0", "false", "off", "no"):
+        opts["everyday_auto"] = False
+    elif env_everyday in ("1", "true", "on", "yes"):
+        opts["everyday_auto"] = True
     return opts
 
 
@@ -832,6 +869,11 @@ def _record_funnel_event(
         os.makedirs(telem_dir, exist_ok=True)
         ts_now = _utc_now_iso()
         ws_hash = _workspace_hash(payload)
+        sess_hash = (
+            hashlib.sha256(_session_key_filename(platform, payload).encode("utf-8", errors="ignore")).hexdigest()[:16]
+            if isinstance(payload, dict)
+            else ""
+        )
         ep_raw = event.get("episode_id")
         ep_val = int(ep_raw) if isinstance(ep_raw, int) and not isinstance(ep_raw, bool) else None
         clean_event: Dict[str, Any] = {
@@ -842,6 +884,7 @@ def _record_funnel_event(
             "date_local": _local_today_str(),
             "event": event_name,
             "workspace_hash": ws_hash,
+            "session_hash": sess_hash,
             "episode_id": ep_val,
             "mode": str(event.get("mode") or _resolve_mode()),
             "synthetic": _is_synthetic(payload),
@@ -1096,14 +1139,48 @@ def _extract_prompt_text(platform: str, payload: Dict[str, Any]) -> str:
     return CONTEXT_SUMMARY_RE.sub("", text).strip()
 
 
-def classify_prompt_intent(text: str) -> Dict[str, Any]:
-    """Multi-signal heavy-intent classifier with per-clause negation and light-edit guards."""
+def classify_prompt_intent(
+    text: str,
+    *,
+    everyday: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Multi-signal heavy & everyday conversation offload classifier with negation/light-edit guards."""
     raw = str(text or "").strip()
     if not raw:
-        return {"would_nudge": False, "score": 0, "override": False, "signals": []}
+        return {
+            "would_nudge": False,
+            "score": 0,
+            "tier": "none",
+            "reason": "below_threshold",
+            "override": False,
+            "signals": [],
+        }
 
     if OVERRIDE_RE.search(raw):
-        return {"would_nudge": False, "score": 0, "override": True, "signals": ["override_local_only"]}
+        return {
+            "would_nudge": False,
+            "score": 0,
+            "tier": "none",
+            "reason": "override_local_only",
+            "override": True,
+            "signals": ["override_local_only"],
+        }
+
+    if TRIVIAL_LOCAL_RE.match(raw):
+        return {
+            "would_nudge": False,
+            "score": 0,
+            "tier": "none",
+            "reason": "below_threshold",
+            "override": False,
+            "signals": ["trivial_local"],
+        }
+
+    everyday_enabled = (
+        bool(everyday)
+        if everyday is not None
+        else bool(_load_guard_config_options().get("everyday_auto", True))
+    )
 
     clauses = [c.strip() for c in CLAUSE_SPLIT_RE.split(raw) if c and c.strip()]
     if not clauses:
@@ -1113,8 +1190,11 @@ def classify_prompt_intent(text: str) -> Dict[str, Any]:
     best_signals: List[str] = []
     any_light_anchor = False
     any_strong = False
+    any_everyday = False
 
     for clause in clauses:
+        if LIGHT_EDIT_ANCHOR_RE.search(clause):
+            any_light_anchor = True
         if NEGATION_CLAUSE_RE.search(clause):
             continue
         score = 0
@@ -1136,8 +1216,12 @@ def classify_prompt_intent(text: str) -> Dict[str, Any]:
             if has_scope:
                 score += 1
                 signals.append("scope_depth")
+            if everyday_enabled and EVERYDAY_OFFLOAD_RE.search(clause):
+                any_everyday = True
+                if score < 2:
+                    score = 2
+                signals.append("everyday_conversation")
         if LIGHT_EDIT_ANCHOR_RE.search(clause) and "strong_heavy" not in signals:
-            any_light_anchor = True
             score -= 3
             signals.append("light_edit_anchor")
         if score > best_score:
@@ -1159,6 +1243,11 @@ def classify_prompt_intent(text: str) -> Dict[str, Any]:
         if SCOPE_DEPTH_SIGNAL_RE.search(non_negated_text):
             g_score += 1
             g_signals.append("scope_depth")
+        if everyday_enabled and EVERYDAY_OFFLOAD_RE.search(non_negated_text):
+            any_everyday = True
+            if g_score < 2:
+                g_score = 2
+            g_signals.append("everyday_conversation")
         if any_light_anchor:
             g_score -= 3
             g_signals.append("light_edit_anchor")
@@ -1166,10 +1255,24 @@ def classify_prompt_intent(text: str) -> Dict[str, Any]:
             best_score = g_score
             best_signals = g_signals
 
-    would_nudge = best_score >= 3
+    if best_score >= 3:
+        tier = "heavy"
+        reason = "heavy_intent_prompt"
+        would_nudge = True
+    elif everyday_enabled and any_everyday and not any_light_anchor and best_score >= 2 and not _is_bridge_self_debug(raw):
+        tier = "everyday"
+        reason = "everyday_intent_prompt"
+        would_nudge = True
+    else:
+        tier = "none"
+        reason = "below_threshold"
+        would_nudge = False
+
     return {
         "would_nudge": would_nudge,
         "score": best_score,
+        "tier": tier,
+        "reason": reason,
         "override": False,
         "signals": best_signals,
     }
@@ -1312,6 +1415,10 @@ def _handle_prompt_submit(
         )
         return {}
 
+    nudge_reason = str(intent.get("reason") or "heavy_intent_prompt")
+    if nudge_reason not in VALID_DECISION_REASONS:
+        nudge_reason = "heavy_intent_prompt"
+
     _record_funnel_event(
         {
             "event": "guard_decision",
@@ -1324,7 +1431,8 @@ def _handle_prompt_submit(
             "eligible": True,
             "unknown_width": False,
             "action": "nudge",
-            "reason": "heavy_intent_prompt",
+            "reason": nudge_reason,
+            "intent_tier": intent.get("tier", "heavy"),
             "intent_score": intent["score"],
             "matched_signals": intent["signals"],
         },
@@ -1340,7 +1448,8 @@ def _handle_prompt_submit(
             "episode_id": ep_id,
             "decision_id": decision_id,
             "action": "nudge",
-            "reason": "heavy_intent_prompt",
+            "reason": nudge_reason,
+            "intent_tier": intent.get("tier", "heavy"),
             "decision": "nudge",
             "status": "ok",
         },
@@ -1348,12 +1457,19 @@ def _handle_prompt_submit(
         platform=platform,
     )
 
-    msg = (
-        "[agy-guard] Heavy-context task detected. Probe structure first with "
-        "quick_outline and targeted <=150-line slices; for >=3 >300-line files "
-        "or repo-wide audits/research/drafts/reviews, offload via "
-        "agy-bridge pack -> relay --mode auto -> collect."
-    )
+    if nudge_reason == "everyday_intent_prompt":
+        msg = (
+            "[agy-guard] Everyday offload candidate detected. Prefer fast Warm-Pool offload via "
+            "agy-bridge run --type research --title '...' --model '4 Carbon' --thinking Low --instructions '...' "
+            "(or '4 Neon' for deep design/writing) to save AGY quota."
+        )
+    else:
+        msg = (
+            "[agy-guard] Heavy-context task detected. Probe structure first with "
+            "quick_outline and targeted <=150-line slices; for >=3 >300-line files "
+            "or repo-wide audits/research/drafts/reviews, offload via "
+            "agy-bridge run (fast warm pool) or agy-bridge pack -> relay --mode auto -> collect."
+        )
     if carryover_msg and mode in ("advisory", "enforce"):
         msg = f"{carryover_msg}\n{msg}"
     return _prompt_nudge_response(platform, msg)
@@ -1860,9 +1976,11 @@ def _classify_bridge_command(cmd: str) -> str:
         if rest is None:
             continue
         subcmd = next((t for t in rest if not t.startswith("-")), "")
+        if subcmd in ("run", "ask", "fanout"):
+            return "run_collect"
         if subcmd == "collect" or (subcmd == "pull-doc" and "--collect" in rest):
             return "collect"
-        if subcmd in ("pack", "relay"):
+        if subcmd in ("pack", "relay", "handoff"):
             found_start = True
     return "start" if found_start else ""
 
@@ -2478,6 +2596,13 @@ def _handle_post_tool_use(
         ) -> Tuple[Optional[Tuple[str, int, Optional[str]]], bool]:
             if tool_id and f"post:{tool_id}" in state["seen_tool_ids"]:
                 return None, False
+            if action == "run_collect":
+                completed_ep, last_dec_id = _reset_episode_on_collect(
+                    state, from_collect_cmd=True
+                )
+                if tool_id:
+                    _record_seen_tool_id(state, f"post:{tool_id}")
+                return ("bridge_run_collected", completed_ep, last_dec_id), True
             if action == "collect":
                 completed_ep, last_dec_id = _reset_episode_on_collect(
                     state, from_collect_cmd=True
@@ -2507,19 +2632,22 @@ def _handle_post_tool_use(
         res = _with_session_state(platform, payload, _update_cmd)
         if res:
             ev_name, ep_id, last_dec_id = res
-            _record_funnel_event(
-                {
-                    "event": ev_name,
-                    "event_type": ev_name,
-                    "platform": platform,
-                    "mode": mode,
-                    "episode_id": ep_id,
-                    "last_decision_id": last_dec_id,
-                    "status": "ok",
-                },
-                payload=payload,
-                platform=platform,
-            )
+            emit_names = ("bridge_started", "bridge_collected") if ev_name == "bridge_run_collected" else (ev_name,)
+            for name in emit_names:
+                _record_funnel_event(
+                    {
+                        "event": name,
+                        "event_type": name,
+                        "platform": platform,
+                        "mode": mode,
+                        "episode_id": ep_id,
+                        "last_decision_id": last_dec_id,
+                        "fast_path": ev_name == "bridge_run_collected",
+                        "status": "ok",
+                    },
+                    payload=payload,
+                    platform=platform,
+                )
         return {}
 
     if tool_name in READ_TOOLS:

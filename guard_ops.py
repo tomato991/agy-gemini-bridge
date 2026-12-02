@@ -507,10 +507,18 @@ def guard_status(
     healthy = bool(cfg["guard_config_valid"] and not installation["broken"])
     remediation = None if installation["installed"] else "agy-bridge guard install"
 
+    everyday_auto = True
+    try:
+        mod = _load_guard_module(repo_root)
+        everyday_auto = bool(mod._load_guard_config_options().get("everyday_auto", True))
+    except Exception:
+        pass
+
     return {
         "status": "OK" if healthy else "DEGRADED",
         "guard_ops_version": GUARD_OPS_VERSION,
         "effective_mode": cfg["effective_mode"],
+        "everyday_auto": everyday_auto,
         "config_source": cfg["config_source"],
         "guard_config_path": cfg["guard_config_path"],
         "guard_config_exists": cfg["guard_config_exists"],
@@ -698,6 +706,51 @@ def guard_set_mode(mode: str, *, yes: bool = False) -> Dict[str, Any]:
         "config_source": config_source,
         "env_override": env_override,
         "preserved_keys": [k for k in updated.keys() if k != "mode"],
+    }
+
+
+def guard_set_everyday(enabled: bool) -> Dict[str, Any]:
+    """Persist everyday_auto (everyday conversation auto-trigger) toggle in guard.json."""
+    cfg_path = guard_config_path()
+    existing_data: Dict[str, Any] = {}
+    if os.path.lexists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise GuardOpsError(
+                f"Refusing to overwrite corrupted guard config at {cfg_path}: {type(exc).__name__}: {exc}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise GuardOpsError(f"Non-object guard config at {cfg_path}")
+        existing_data = dict(parsed)
+
+    previous = existing_data.get("everyday_auto", True)
+    updated = dict(existing_data)
+    updated["everyday_auto"] = bool(enabled)
+    cfg_dir = cfg_path.parent
+    os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
+    encoded = (json.dumps(updated, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_guard_", dir=str(cfg_dir))
+    try:
+        try:
+            os.chmod(tmp_path, 0o600)
+            os.write(fd, encoded)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, cfg_path)
+    except Exception as exc:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise GuardOpsError(f"Failed writing guard.json: {exc}") from exc
+    return {
+        "status": "OK",
+        "guard_config_path": str(cfg_path),
+        "previous_everyday_auto": bool(previous),
+        "everyday_auto": bool(enabled),
     }
 
 
@@ -987,15 +1040,22 @@ def guard_doctor(
     }
 
 
-def guard_test_prompt(prompt: str, *, repo_root: Optional[Path] = None) -> Dict[str, Any]:
-    """Evaluate prompt heavy-intent classification score and matched signals."""
+def guard_test_prompt(
+    prompt: str,
+    *,
+    repo_root: Optional[Path] = None,
+    everyday: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Evaluate prompt heavy/everyday-intent classification score and matched signals."""
     mod = _load_guard_module(repo_root)
     t0 = time.perf_counter()
-    res = mod.classify_prompt_intent(prompt)
+    res = mod.classify_prompt_intent(prompt, everyday=everyday)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     return {
         "status": "OK",
         "would_nudge": bool(res["would_nudge"]),
+        "tier": str(res.get("tier") or ("heavy" if res["would_nudge"] else "none")),
+        "reason": str(res.get("reason") or ("heavy_intent_prompt" if res["would_nudge"] else "below_threshold")),
         "score": int(res["score"]),
         "override": bool(res["override"]),
         "matched_signals": list(res["signals"]),
@@ -1111,9 +1171,22 @@ def register_guard_subparser(
     p_test_prompt = guard_sub.add_parser(
         "test-prompt",
         parents=common_parents,
-        help="Test heavy-intent prompt classification score and matched signals",
+        help="Test heavy/everyday prompt classification score and matched signals",
     )
     p_test_prompt.add_argument("prompt_text", help="Prompt text to inspect")
+    p_test_prompt.add_argument(
+        "--no-everyday",
+        action="store_true",
+        default=False,
+        help="Disable everyday auto-trigger tier during test-prompt evaluation",
+    )
+
+    p_everyday = guard_sub.add_parser(
+        "everyday",
+        parents=common_parents,
+        help="Toggle everyday conversation auto-triggering (on | off) in guard.json",
+    )
+    p_everyday.add_argument("state", choices=("on", "off"), help="Enable or disable everyday auto-trigger")
 
     return p_guard
 
@@ -1140,6 +1213,8 @@ def dispatch_guard_args(args: argparse.Namespace) -> Dict[str, Any]:
             getattr(args, "target_mode"),
             yes=bool(getattr(args, "yes", False)),
         )
+    if action == "everyday":
+        return guard_set_everyday(getattr(args, "state") == "on")
     if action == "reset-env":
         return guard_reset_env(
             getattr(args, "workspace"),
@@ -1164,5 +1239,6 @@ def dispatch_guard_args(args: argparse.Namespace) -> Dict[str, Any]:
             cli_root=cli_root,
         )
     if action == "test-prompt":
-        return guard_test_prompt(getattr(args, "prompt_text", ""))
+        ev_override = False if getattr(args, "no_everyday", False) else None
+        return guard_test_prompt(getattr(args, "prompt_text", ""), everyday=ev_override)
     raise GuardOpsError(f"Unknown guard action: {action!r}")

@@ -438,7 +438,8 @@ def build_github_mcp_prompt(
         f"- Pinned Ref: branch `{branch}` @ `{head_sha}`",
         f"- Writeback Mode: `{writeback_mode}`",
         "",
-        "Attach the `github` MCP server and read repository state directly via `get_file_contents`, `search_code`, and `list_commits` pinned to the exact ref above.",
+        "Attach the `github` MCP server and read repository state directly via `get_commit` (`detail=\"full_patch\"`), `search_code`, `list_commits`, and `get_file_contents` pinned to the exact ref above.",
+        "Note: on Gemini Custom MCP adapters where `get_file_contents` drops embedded resource payloads, prefer `get_commit` with `detail=\"full_patch\"` or `search_code` to inspect exact code content.",
     ]
 
     if normalized_files:

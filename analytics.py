@@ -649,9 +649,11 @@ def _deduplicate_task_events(
         repo_name = ""
         date_local = ""
         latency_s = 0.0
+        generic_channels = ("", "manual", "pack", "unspecified")
         for e in sorted_group:
-            if e.get("channel"):
-                channel = str(e["channel"])
+            ch_val = str(e.get("channel") or "").strip()
+            if ch_val and (not channel or channel in generic_channels or ch_val not in generic_channels):
+                channel = ch_val
             if e.get("web_model"):
                 web_model = str(e["web_model"])
             if e.get("thinking_level"):

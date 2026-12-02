@@ -49,6 +49,7 @@ import brain_handoff  # noqa: E402
 import github_mcp  # noqa: E402
 import guard_ops  # noqa: E402
 import relay_daemon  # noqa: E402
+import usage_report  # noqa: E402
 import web_relay  # noqa: E402
 
 BRIDGE_VERSION = "2.4.0"
@@ -3930,6 +3931,7 @@ def cmd_github_pull(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def cmd_handoff(args: argparse.Namespace) -> Dict[str, Any]:
+    root = resolve_bridge_root(args.bridge_root)
     try:
         res = brain_handoff.build_brain_handoff(
             args.from_brain,
@@ -3946,12 +3948,47 @@ def cmd_handoff(args: argparse.Namespace) -> Dict[str, Any]:
         out_path = Path(out_arg).expanduser().resolve()
         _atomic_write_text(out_path, res["handoff_md"])
         written_path = str(out_path)
+    _record_telemetry_event(
+        root,
+        event_type="handoff",
+        task_id=f"handoff_{res['conversation_id'][:24]}",
+        task_type="handoff",
+        repo_name=Path(args.project).expanduser().resolve().name if getattr(args, "project", None) else "",
+        channel="brain-handoff",
+        web_model="",
+        thinking_level="",
+        raw_input_bytes=int(res["bytes"]),
+        raw_input_tokens_est=_estimate_text_tokens(res["handoff_md"]),
+        condensed_result_bytes=int(res["bytes"]),
+        condensed_result_tokens_est=_estimate_text_tokens(res["handoff_md"]),
+        latency_s=0.0,
+        status="ok",
+        synthetic=_effective_synthetic(bool(getattr(args, "synthetic", False))),
+        note=f"turns={res['turns_included']}",
+    )
     return {
         "status": "OK",
         "command": "handoff",
         "written_path": written_path,
         **res,
     }
+
+
+def cmd_usage(args: argparse.Namespace) -> Union[Dict[str, Any], str]:
+    root = resolve_bridge_root(args.bridge_root)
+    report = usage_report.build_usage_report(
+        root,
+        days=int(getattr(args, "days", 14)),
+        today_only=bool(getattr(args, "today", False)),
+        include_synthetic=bool(getattr(args, "include_synthetic", False)),
+        model_filter=getattr(args, "model", None),
+        channel_filter=getattr(args, "channel", None),
+        task_type_filter=getattr(args, "task_type", None),
+        include_uncollected=bool(getattr(args, "include_uncollected", False)),
+    )
+    if getattr(args, "json", False):
+        return report
+    return usage_report.render_usage_terminal(report)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -4113,6 +4150,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_handoff.add_argument("--max-kb", type=int, default=16, help="Max KB budget (default: 16, hard cap: 24)")
     p_handoff.add_argument("--brain-turns", type=int, default=6, help="Number of recent user turns to extract (default: 6)")
     p_handoff.add_argument("--out", default=None, help="Optional output file path (e.g. HANDOFF.md)")
+    p_handoff.add_argument("--synthetic", action="store_true", default=False, help="Mark handoff telemetry event as synthetic")
+
+    p_usage = sub.add_parser("usage", parents=[common], help="Query bridge invocation counts, token consumption, AGY savings, and auto-trigger funnel (`bridge-usage`)")
+    p_usage.add_argument("--days", type=int, default=14, help="Lookback window in days (0 = all-time, default: 14)")
+    p_usage.add_argument("--today", action="store_true", default=False, help="Show only today's usage and auto-triggers")
+    p_usage.add_argument("--include-synthetic", action="store_true", default=False, help="Include synthetic smoke/test events")
+    p_usage.add_argument("--include-uncollected", action="store_true", default=False, help="Include uncollected relay/submit events")
+    p_usage.add_argument("--model", default=None, help="Filter by Web Gemini / local model substring")
+    p_usage.add_argument("--channel", default=None, help="Filter by channel substring (e.g. ego-browser, local-llm, github-mcp)")
+    p_usage.add_argument("--task-type", default=None, help="Filter by task type (e.g. research, architecture)")
+    p_usage.add_argument("--json", action="store_true", default=False, help="Emit structured JSON instead of terminal summary table")
 
     p_submit = sub.add_parser("submit", parents=[common], help="Atomically write external result to 02_OUTBOX")
     p_submit.add_argument("--task-id", required=True, help="Task ID")
@@ -4209,6 +4257,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "sync-worker": cmd_sync_worker,
         "github-pull": cmd_github_pull,
         "handoff": cmd_handoff,
+        "usage": cmd_usage,
         "submit": cmd_submit,
         "pull-doc": cmd_pull_doc,
         "collect": cmd_collect,
