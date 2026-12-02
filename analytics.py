@@ -16,7 +16,7 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 ANALYTICS_VERSION = "1.0.0"
 
@@ -76,6 +76,17 @@ _LIFECYCLE_STAGE_PRIORITY: Dict[str, int] = {
     "relay": 2,
     "pack": 1,
 }
+
+READINESS_MIN_COVERAGE_DAYS = 14
+READINESS_MIN_ACTIVE_DAYS = 7
+READINESS_MIN_ELIGIBLE = 100
+READINESS_MIN_WOULD_DENY = 30
+READINESS_MAX_UNKNOWN_WIDTH_RATE = 0.01
+READINESS_MIN_MATURED_EPISODES = 30
+READINESS_MIN_COLLECTION_RATE = 0.98
+READINESS_MIN_APPLICABLE_AUDITS = 30
+READINESS_MAX_UNCOLLECTED_RATE = 0.02
+BRIDGE_MATURE_SECONDS = 120.0
 
 
 def _utc_now_iso() -> str:
@@ -183,6 +194,17 @@ def estimate_tokens(text: str) -> int:
     non_cjk_count = len(text) - cjk_count
     est = int(round(cjk_count * 1.5 + non_cjk_count / 3.6))
     return max(1, est)
+
+
+def resolve_canonical_bridge_root(cli_root: Optional[Union[str, Path]] = None) -> Path:
+    """Resolve canonical bridge_work root: cli_root > AGY_GEMINI_BRIDGE_ROOT > AGY_BRIDGE_ROOT > default."""
+    if cli_root is not None and str(cli_root).strip():
+        return Path(str(cli_root).strip()).expanduser().resolve()
+    for env_key in ("AGY_GEMINI_BRIDGE_ROOT", "AGY_BRIDGE_ROOT"):
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            return Path(env_val).expanduser().resolve()
+    return DEFAULT_BRIDGE_ROOT.expanduser().resolve()
 
 
 def resolve_telemetry_dir(bridge_root: Path) -> Path:
@@ -759,6 +781,604 @@ def _abs_delta(after: Optional[float], before: Optional[float], digits: int = 2)
     return round(after - before, digits)
 
 
+def _utc_now_dt() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_ts_utc(raw: Any) -> Optional[datetime]:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt
+
+
+def _parse_schema_major(schema_ver: Any) -> int:
+    if schema_ver is None or isinstance(schema_ver, bool):
+        return 0
+    if isinstance(schema_ver, (int, float)):
+        return int(schema_ver)
+    if isinstance(schema_ver, str):
+        m = re.match(r"^\s*(\d+)", schema_ver)
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def _is_legacy_guard_event(ev: Dict[str, Any]) -> bool:
+    """Return True if event predates Schema v2 or violates v2 event_id/guard_decision contract."""
+    if _parse_schema_major(ev.get("schema_version")) < 2:
+        return True
+    if not str(ev.get("event_id") or "").strip():
+        return True
+    ev_name = str(ev.get("event") or "").strip()
+    if not ev_name:
+        return True
+    if ev_name == "guard_decision":
+        if not str(ev.get("decision_id") or "").strip():
+            return True
+        if not isinstance(ev.get("eligible"), bool):
+            return True
+        if not isinstance(ev.get("candidate"), bool):
+            return True
+    return False
+
+
+def _extract_event_date_str(ev: Dict[str, Any], dt_utc: Optional[datetime]) -> str:
+    raw_date = str(ev.get("date_local") or "").strip()
+    if _DATE_RE.match(raw_date):
+        return raw_date
+    if dt_utc is not None:
+        return dt_utc.strftime("%Y-%m-%d")
+    return ""
+
+
+def _policy_version_sort_key(ver: str) -> Tuple[Tuple[Tuple[int, Any], ...], str]:
+    tokens = re.findall(r"\d+|[A-Za-z]+", ver or "")
+    parsed = tuple((0, int(t)) if t.isdigit() else (1, t.lower()) for t in tokens)
+    return parsed, ver
+
+
+def _read_guard_funnel_files(telemetry_dir: Path) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Read guard_funnel.jsonl and rotated archives .1..3 with cross-file event_id dedup."""
+    suffixes = [".3", ".2", ".1", ""]
+    archive_exists = {k: (telemetry_dir / f"guard_funnel.jsonl.{k}").is_file() for k in (1, 2, 3)}
+    has_archive_gap = (archive_exists[3] and not archive_exists[2]) or (
+        archive_exists[2] and not archive_exists[1]
+    )
+
+    seen_event_ids: Set[str] = set()
+    deduped_events: List[Dict[str, Any]] = []
+    files_read: List[str] = []
+    physical_lines = 0
+    parsed_events = 0
+    malformed_lines = 0
+    duplicate_event_ids = 0
+    partial_tail = False
+
+    for suffix in suffixes:
+        fname = f"guard_funnel.jsonl{suffix}"
+        fpath = telemetry_dir / fname
+        if not fpath.is_file():
+            continue
+        files_read.append(fname)
+        is_active = suffix == ""
+        with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                if not raw_line.strip():
+                    continue
+                physical_lines += 1
+                try:
+                    item = json.loads(raw_line)
+                except json.JSONDecodeError:
+                    if is_active and not raw_line.endswith("\n"):
+                        partial_tail = True
+                    else:
+                        malformed_lines += 1
+                    continue
+                if not isinstance(item, dict):
+                    malformed_lines += 1
+                    continue
+                parsed_events += 1
+                clean_item = _sanitize_obj(item)
+                eid = str(clean_item.get("event_id") or "").strip()
+                if eid:
+                    if eid in seen_event_ids:
+                        duplicate_event_ids += 1
+                        continue
+                    seen_event_ids.add(eid)
+                deduped_events.append(clean_item)
+
+    meta = {
+        "files_read": files_read,
+        "physical_lines": physical_lines,
+        "parsed_events": parsed_events,
+        "malformed_lines": malformed_lines,
+        "duplicate_event_ids": duplicate_event_ids,
+        "partial_tail": partial_tail,
+        "has_archive_3": archive_exists[3],
+        "has_archive_gap": has_archive_gap,
+    }
+    return deduped_events, meta
+
+
+def _summarize_observations(events: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, int]]:
+    obs_buckets: Dict[str, Dict[str, Any]] = {}
+    for ev in events:
+        ev_name = str(ev.get("event") or ev.get("event_type") or "unknown").strip() or "unknown"
+        bucket = obs_buckets.setdefault(
+            ev_name,
+            {"events": 0, "decision_ids": set(), "episode_keys": set()},
+        )
+        bucket["events"] += 1
+        did = str(ev.get("decision_id") or "").strip()
+        if did:
+            bucket["decision_ids"].add(did)
+        raw_ep = ev.get("episode_id")
+        if raw_ep is not None and not isinstance(raw_ep, bool):
+            try:
+                ep_id = int(raw_ep)
+                ws_h = str(ev.get("workspace_hash") or "").strip()
+                bucket["episode_keys"].add((ws_h, ep_id))
+            except (TypeError, ValueError):
+                pass
+    return {
+        k: {
+            "events": v["events"],
+            "distinct_decision_id": len(v["decision_ids"]),
+            "distinct_episode_id": len(v["episode_keys"]),
+        }
+        for k, v in sorted(obs_buckets.items())
+    }
+
+
+def _summarize_decision_subset(v2_events: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregate Schema v2 guard_decision & observation counts deduplicated by decision_id."""
+    gd_by_id: Dict[str, Dict[str, Any]] = {}
+    for ev in v2_events:
+        if str(ev.get("event") or "").strip() != "guard_decision":
+            continue
+        did = str(ev.get("decision_id") or "").strip()
+        if did and did not in gd_by_id:
+            gd_by_id[did] = ev
+
+    candidate_ids: Set[str] = {
+        did for did, ev in gd_by_id.items() if ev.get("candidate") is True
+    }
+    eligible_ids: Set[str] = {
+        did for did, ev in gd_by_id.items() if ev.get("eligible") is True
+    }
+    ineligible_ids: Set[str] = {
+        did for did, ev in gd_by_id.items() if ev.get("eligible") is False
+    }
+
+    ineligible_by_reason: Dict[str, int] = {}
+    for did in sorted(ineligible_ids):
+        reason = str(gd_by_id[did].get("reason") or "unspecified").strip() or "unspecified"
+        ineligible_by_reason[reason] = ineligible_by_reason.get(reason, 0) + 1
+
+    unknown_width_ids: Set[str] = {
+        did for did, ev in gd_by_id.items() if ev.get("unknown_width") is True
+    }
+    nudge_ids: Set[str] = {
+        did for did, ev in gd_by_id.items() if str(ev.get("action") or "").strip() == "nudge"
+    }
+    would_deny_ids: Set[str] = {
+        did for did, ev in gd_by_id.items() if str(ev.get("action") or "").strip() == "would_deny"
+    }
+    deny_ids: Set[str] = {
+        did for did, ev in gd_by_id.items() if str(ev.get("action") or "").strip() == "deny"
+    }
+
+    for ev in v2_events:
+        ev_name = str(ev.get("event") or "").strip()
+        did = str(ev.get("decision_id") or "").strip()
+        obs_key = did if did else f"__eid:{ev.get('event_id')}"
+        if ev_name == "unknown_width":
+            unknown_width_ids.add(obs_key)
+        elif ev_name == "prompt_nudge":
+            nudge_ids.add(obs_key)
+        elif ev_name == "would_deny":
+            would_deny_ids.add(obs_key)
+        elif ev_name == "deny":
+            deny_ids.add(obs_key)
+
+    return {
+        "total_guard_decisions": len(gd_by_id),
+        "candidate": len(candidate_ids),
+        "eligible": len(eligible_ids),
+        "ineligible": len(ineligible_ids),
+        "ineligible_by_reason": dict(sorted(ineligible_by_reason.items())),
+        "unknown_width": len(unknown_width_ids),
+        "nudge": len(nudge_ids),
+        "would_deny": len(would_deny_ids),
+        "deny": len(deny_ids),
+    }
+
+
+def _compute_conversion(dec: Dict[str, Any]) -> Dict[str, Optional[float]]:
+    eligible = int(dec.get("eligible") or 0)
+    candidate = int(dec.get("candidate") or 0)
+    return {
+        "would_deny_rate": round(int(dec.get("would_deny") or 0) / eligible, 6) if eligible > 0 else None,
+        "deny_rate": round(int(dec.get("deny") or 0) / eligible, 6) if eligible > 0 else None,
+        "unknown_width_rate": round(int(dec.get("unknown_width") or 0) / candidate, 6) if candidate > 0 else None,
+        "nudge_rate": round(int(dec.get("nudge") or 0) / eligible, 6) if eligible > 0 else None,
+    }
+
+
+def _summarize_bridge_episodes(
+    v2_events: Sequence[Dict[str, Any]],
+    now_utc: datetime,
+) -> Dict[str, Any]:
+    started_ts_by_ep: Dict[Tuple[str, int], Optional[datetime]] = {}
+    collected_eps: Set[Tuple[str, int]] = set()
+    for ev in v2_events:
+        ev_name = str(ev.get("event") or "").strip()
+        if ev_name not in ("bridge_started", "bridge_collected"):
+            continue
+        raw_ep = ev.get("episode_id")
+        if raw_ep is None or isinstance(raw_ep, bool):
+            continue
+        try:
+            ep_id = int(raw_ep)
+        except (TypeError, ValueError):
+            continue
+        ws_h = str(ev.get("workspace_hash") or "").strip()
+        ep_key = (ws_h, ep_id)
+        if ev_name == "bridge_started":
+            ts = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
+            prev = started_ts_by_ep.get(ep_key)
+            if ep_key not in started_ts_by_ep or (ts is not None and (prev is None or ts < prev)):
+                started_ts_by_ep[ep_key] = ts
+        elif ev_name == "bridge_collected":
+            collected_eps.add(ep_key)
+
+    matured_eps: Set[Tuple[str, int]] = set()
+    for ep_key, st_ts in started_ts_by_ep.items():
+        if ep_key in collected_eps:
+            matured_eps.add(ep_key)
+        elif st_ts is not None and (now_utc - st_ts).total_seconds() >= BRIDGE_MATURE_SECONDS:
+            matured_eps.add(ep_key)
+
+    matured_count = len(matured_eps)
+    collected_matured = len(matured_eps & collected_eps)
+    return {
+        "started_episodes": len(started_ts_by_ep),
+        "matured_started_episodes": matured_count,
+        "collected_episodes": len(collected_eps),
+        "collection_rate": round(collected_matured / matured_count, 6) if matured_count > 0 else None,
+    }
+
+
+def _summarize_stop_audits(v2_events: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    collected_ids: Set[str] = set()
+    uncollected_ids: Set[str] = set()
+    not_applicable_ids: Set[str] = set()
+    for ev in v2_events:
+        if str(ev.get("event") or "").strip() != "stop_audit":
+            continue
+        aid = str(ev.get("audit_id") or ev.get("event_id") or "").strip()
+        if not aid:
+            continue
+        result = str(ev.get("result") or ev.get("status") or "").strip().lower()
+        if result == "collected":
+            collected_ids.add(aid)
+        elif result == "pack_or_relay_uncollected":
+            uncollected_ids.add(aid)
+        elif result == "not_applicable":
+            not_applicable_ids.add(aid)
+
+    applicable_ids = collected_ids | uncollected_ids
+    applicable_count = len(applicable_ids)
+    uncollected_count = len(uncollected_ids)
+    return {
+        "applicable_audits": applicable_count,
+        "pack_or_relay_uncollected": uncollected_count,
+        "not_applicable_audits": len(not_applicable_ids),
+        "uncollected_rate": round(uncollected_count / applicable_count, 6) if applicable_count > 0 else None,
+    }
+
+
+def _evaluate_guard_readiness(
+    v2_events: Sequence[Dict[str, Any]],
+    *,
+    malformed_lines: int,
+    window_incomplete_due_to_rotation: bool,
+    now_utc: datetime,
+) -> Dict[str, Any]:
+    """Evaluate readiness on the latest compatible policy_version (never auto-enforces)."""
+    version_latest_ts: Dict[str, str] = {}
+    for ev in v2_events:
+        pv = str(ev.get("policy_version") or "").strip()
+        if not pv:
+            continue
+        ts_val = str(ev.get("ts") or ev.get("ts_utc") or ev.get("date_local") or "")
+        if pv not in version_latest_ts or ts_val > version_latest_ts[pv]:
+            version_latest_ts[pv] = ts_val
+
+    active_pv: Optional[str] = None
+    if version_latest_ts:
+        active_pv = max(
+            version_latest_ts.keys(),
+            key=lambda pv: (_policy_version_sort_key(pv), version_latest_ts[pv]),
+        )
+
+    pv_events = (
+        [ev for ev in v2_events if str(ev.get("policy_version") or "").strip() == active_pv]
+        if active_pv is not None
+        else []
+    )
+
+    pv_dates: Set[str] = set()
+    for ev in pv_events:
+        dt_utc = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
+        d_str = _extract_event_date_str(ev, dt_utc)
+        if d_str:
+            pv_dates.add(d_str)
+
+    if pv_dates:
+        min_d = datetime.strptime(min(pv_dates), "%Y-%m-%d").date()
+        max_d = datetime.strptime(max(pv_dates), "%Y-%m-%d").date()
+        coverage_days = (max_d - min_d).days + 1
+    else:
+        coverage_days = 0
+    active_days = len(pv_dates)
+
+    pv_dec = _summarize_decision_subset(pv_events)
+    pv_conv = _compute_conversion(pv_dec)
+    pv_bridge = _summarize_bridge_episodes(pv_events, now_utc)
+    pv_stop = _summarize_stop_audits(pv_events)
+
+    eligible_n = pv_dec["eligible"]
+    would_deny_n = pv_dec["would_deny"]
+    candidate_n = pv_dec["candidate"]
+    uw_rate = pv_conv["unknown_width_rate"]
+    matured_n = pv_bridge["matured_started_episodes"]
+    coll_rate = pv_bridge["collection_rate"]
+    app_audits = pv_stop["applicable_audits"]
+    uncoll_rate = pv_stop["uncollected_rate"]
+
+    checks: Dict[str, Dict[str, Any]] = {
+        "coverage_days": {
+            "passed": coverage_days >= READINESS_MIN_COVERAGE_DAYS,
+            "actual": coverage_days,
+            "required": f">= {READINESS_MIN_COVERAGE_DAYS}",
+        },
+        "rotation_window_complete": {
+            "passed": not window_incomplete_due_to_rotation,
+            "actual": not window_incomplete_due_to_rotation,
+            "required": "True",
+        },
+        "active_days": {
+            "passed": active_days >= READINESS_MIN_ACTIVE_DAYS,
+            "actual": active_days,
+            "required": f">= {READINESS_MIN_ACTIVE_DAYS}",
+        },
+        "eligible_decisions": {
+            "passed": eligible_n >= READINESS_MIN_ELIGIBLE,
+            "actual": eligible_n,
+            "required": f">= {READINESS_MIN_ELIGIBLE}",
+        },
+        "would_deny_decisions": {
+            "passed": would_deny_n >= READINESS_MIN_WOULD_DENY,
+            "actual": would_deny_n,
+            "required": f">= {READINESS_MIN_WOULD_DENY}",
+        },
+        "unknown_width_rate": {
+            "passed": (
+                candidate_n > 0
+                and uw_rate is not None
+                and uw_rate <= READINESS_MAX_UNKNOWN_WIDTH_RATE
+            ),
+            "actual": uw_rate,
+            "required": f"<= {READINESS_MAX_UNKNOWN_WIDTH_RATE}",
+        },
+        "malformed_lines": {
+            "passed": malformed_lines == 0,
+            "actual": malformed_lines,
+            "required": "== 0",
+        },
+        "matured_started_episodes": {
+            "passed": matured_n >= READINESS_MIN_MATURED_EPISODES,
+            "actual": matured_n,
+            "required": f">= {READINESS_MIN_MATURED_EPISODES}",
+        },
+        "bridge_collection_rate": {
+            "passed": (
+                matured_n >= READINESS_MIN_MATURED_EPISODES
+                and coll_rate is not None
+                and coll_rate >= READINESS_MIN_COLLECTION_RATE
+            ),
+            "actual": coll_rate,
+            "required": f">= {READINESS_MIN_COLLECTION_RATE}",
+        },
+        "applicable_stop_audits": {
+            "passed": app_audits >= READINESS_MIN_APPLICABLE_AUDITS,
+            "actual": app_audits,
+            "required": f">= {READINESS_MIN_APPLICABLE_AUDITS}",
+        },
+        "stop_audit_uncollected_rate": {
+            "passed": (
+                app_audits >= READINESS_MIN_APPLICABLE_AUDITS
+                and uncoll_rate is not None
+                and uncoll_rate <= READINESS_MAX_UNCOLLECTED_RATE
+            ),
+            "actual": uncoll_rate,
+            "required": f"<= {READINESS_MAX_UNCOLLECTED_RATE}",
+        },
+    }
+
+    failed_checks = [k for k, v in checks.items() if not v["passed"]]
+    all_passed = active_pv is not None and not failed_checks
+    return {
+        "status": "READY_FOR_REVIEW" if all_passed else "INSUFFICIENT_DATA",
+        "human_review_required": True,
+        "auto_enforce_allowed": False,
+        "policy_version": active_pv,
+        "coverage_days": coverage_days,
+        "active_days": active_days,
+        "checks": checks,
+        "failed_checks": failed_checks,
+    }
+
+
+def summarize_guard_funnel(
+    telemetry_dir: Path,
+    *,
+    days: int = 14,
+    include_synthetic: bool = False,
+    workspace_hash: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read, deduplicate, aggregate, and evaluate readiness for guard_funnel.jsonl (+ .1..3)."""
+    t_dir = Path(telemetry_dir).expanduser().resolve()
+    window_days = max(1, int(days))
+    ws_filter = workspace_hash.strip() if isinstance(workspace_hash, str) and workspace_hash.strip() else None
+    now_utc = _utc_now_dt()
+
+    deduped_events, read_meta = _read_guard_funnel_files(t_dir)
+
+    non_synth_events: List[Dict[str, Any]] = []
+    synthetic_excluded = 0
+    for ev in deduped_events:
+        if ev.get("synthetic") is True and not include_synthetic:
+            synthetic_excluded += 1
+            continue
+        non_synth_events.append(ev)
+
+    file_dates: List[str] = []
+    for ev in non_synth_events:
+        dt_utc = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
+        d_str = _extract_event_date_str(ev, dt_utc)
+        if d_str:
+            file_dates.append(d_str)
+
+    if ws_filter is not None:
+        scoped_events = [
+            ev for ev in non_synth_events
+            if str(ev.get("workspace_hash") or "").strip() == ws_filter
+        ]
+    else:
+        scoped_events = list(non_synth_events)
+
+    scoped_dates: List[str] = []
+    scoped_ts_strs: List[str] = []
+    parsed_scoped: List[Tuple[Dict[str, Any], Optional[datetime], str]] = []
+    for ev in scoped_events:
+        dt_utc = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
+        d_str = _extract_event_date_str(ev, dt_utc)
+        if d_str:
+            scoped_dates.append(d_str)
+        raw_ts = (
+            dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+            if dt_utc is not None
+            else str(ev.get("ts") or ev.get("ts_utc") or d_str or "").strip()
+        )
+        if raw_ts:
+            scoped_ts_strs.append(raw_ts)
+        parsed_scoped.append((ev, dt_utc, d_str))
+
+    anchor_candidates = scoped_dates or file_dates
+    anchor_date_str = max(anchor_candidates) if anchor_candidates else _local_today_str()
+    try:
+        anchor_dt = datetime.strptime(anchor_date_str, "%Y-%m-%d").date()
+    except ValueError:
+        anchor_dt = datetime.strptime(_local_today_str(), "%Y-%m-%d").date()
+        anchor_date_str = anchor_dt.strftime("%Y-%m-%d")
+    cutoff_date_str = (anchor_dt - timedelta(days=window_days - 1)).strftime("%Y-%m-%d")
+
+    file_earliest_date = min(file_dates) if file_dates else None
+    window_incomplete_due_to_rotation = bool(read_meta["has_archive_gap"]) or (
+        bool(read_meta["has_archive_3"])
+        and (file_earliest_date is None or file_earliest_date > cutoff_date_str)
+    )
+
+    window_events: List[Dict[str, Any]] = []
+    for ev, _dt_utc, d_str in parsed_scoped:
+        if not d_str or d_str >= cutoff_date_str:
+            window_events.append(ev)
+
+    legacy_events = 0
+    v2_events: List[Dict[str, Any]] = []
+    for ev in window_events:
+        if _is_legacy_guard_event(ev):
+            legacy_events += 1
+        else:
+            v2_events.append(ev)
+
+    decisions_all = _summarize_decision_subset(v2_events)
+
+    by_mode_buckets: Dict[str, List[Dict[str, Any]]] = {}
+    by_pv_buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for ev in v2_events:
+        mode_k = str(ev.get("mode") or "unknown").strip() or "unknown"
+        pv_k = str(ev.get("policy_version") or "unknown").strip() or "unknown"
+        by_mode_buckets.setdefault(mode_k, []).append(ev)
+        by_pv_buckets.setdefault(pv_k, []).append(ev)
+
+    decisions_by_mode = {
+        m: _summarize_decision_subset(evs) for m, evs in sorted(by_mode_buckets.items())
+    }
+    decisions_by_pv = {
+        pv: _summarize_decision_subset(evs) for pv, evs in sorted(by_pv_buckets.items())
+    }
+
+    coverage_start = min(scoped_ts_strs) if scoped_ts_strs else None
+    coverage_end = max(scoped_ts_strs) if scoped_ts_strs else None
+
+    result: Dict[str, Any] = {
+        "schema_version": 2,
+        "window_days": window_days,
+        "cutoff_date": cutoff_date_str,
+        "anchor_date": anchor_date_str,
+        "workspace_hash": ws_filter,
+        "include_synthetic": bool(include_synthetic),
+        "synthetic_included": bool(include_synthetic),
+        "ingestion": {
+            "files_read": read_meta["files_read"],
+            "physical_lines": read_meta["physical_lines"],
+            "parsed_events": read_meta["parsed_events"],
+            "malformed_lines": read_meta["malformed_lines"],
+            "legacy_events": legacy_events,
+            "synthetic_excluded": synthetic_excluded,
+            "synthetic_included": bool(include_synthetic),
+            "duplicate_event_ids": read_meta["duplicate_event_ids"],
+            "unique_events": len(window_events),
+            "partial_tail": read_meta["partial_tail"],
+            "coverage_start": coverage_start,
+            "coverage_end": coverage_end,
+            "window_incomplete_due_to_rotation": window_incomplete_due_to_rotation,
+        },
+        "observations": _summarize_observations(window_events),
+        "decisions": {
+            **decisions_all,
+            "by_mode": decisions_by_mode,
+            "by_policy_version": decisions_by_pv,
+        },
+        "conversion": _compute_conversion(decisions_all),
+        "bridge": _summarize_bridge_episodes(v2_events, now_utc),
+        "stop_audit": _summarize_stop_audits(v2_events),
+        "readiness": _evaluate_guard_readiness(
+            v2_events,
+            malformed_lines=read_meta["malformed_lines"],
+            window_incomplete_due_to_rotation=window_incomplete_due_to_rotation,
+            now_utc=now_utc,
+        ),
+    }
+    return _sanitize_obj(result)
+
+
 def build_analytics_report(
     telemetry_dir: Path,
     *,
@@ -939,6 +1559,12 @@ def build_analytics_report(
         ),
     }
 
+    guard_funnel = summarize_guard_funnel(
+        t_dir,
+        days=window_days,
+        include_synthetic=include_synthetic,
+    )
+
     report: Dict[str, Any] = {
         "schema_version": ANALYTICS_VERSION,
         "generated_at_utc": _utc_now_iso(),
@@ -966,6 +1592,7 @@ def build_analytics_report(
             ],
         },
         "offload_summary": offload_summary,
+        "guard_funnel": guard_funnel,
         "methodology": {
             "token_estimator": "CJK chars ~1.5 tokens/char; non-CJK ~1 token per 3.6 chars (min 1 if non-empty).",
             "multi_turn_reuse_factor": MULTI_TURN_REUSE_FACTOR,
@@ -1020,6 +1647,18 @@ def _fmt_signed_pp(val: Optional[float]) -> str:
     if val is None:
         return "N/A"
     return f"{float(val):+.2f}pp"
+
+
+def _fmt_rate_pct(val: Optional[float]) -> str:
+    if val is None:
+        return "N/A"
+    return f"{float(val) * 100.0:.2f}%"
+
+
+def _html_esc(val: Any) -> str:
+    if val is None:
+        return "N/A"
+    return html.escape(str(val), quote=True)
 
 
 def render_markdown(report: Dict[str, Any]) -> str:
@@ -1124,10 +1763,58 @@ def render_markdown(report: Dict[str, Any]) -> str:
                 f"{stats['weighted_compression_ratio']:.2f}x | {stats['avg_latency_s']:.2f}s |"
             )
 
+    gf = r.get("guard_funnel") or {}
+    gf_ing = gf.get("ingestion") or {}
+    gf_dec = gf.get("decisions") or {}
+    gf_conv = gf.get("conversion") or {}
+    gf_br = gf.get("bridge") or {}
+    gf_sa = gf.get("stop_audit") or {}
+    gf_rd = gf.get("readiness") or {}
+    gf_checks = gf_rd.get("checks") or {}
+
     lines.extend(
         [
             "",
-            "## 4. Transparent Methodology & Privacy",
+            "## 4. Guard Funnel & Readiness",
+            "",
+            f"- **Readiness Status**: `{gf_rd.get('status') or 'INSUFFICIENT_DATA'}` (policy_version=`{gf_rd.get('policy_version') if gf_rd.get('policy_version') is not None else 'N/A'}`, human_review_required=`{bool(gf_rd.get('human_review_required', True))}`, auto_enforce_allowed=`{bool(gf_rd.get('auto_enforce_allowed', False))}`)",
+            f"- **Coverage Window**: `{gf_ing.get('coverage_start') or 'N/A'}` to `{gf_ing.get('coverage_end') or 'N/A'}` (coverage_days=`{gf_rd.get('coverage_days', 0)}`, active_days=`{gf_rd.get('active_days', 0)}`, rotation_incomplete=`{bool(gf_ing.get('window_incomplete_due_to_rotation', False))}`)",
+            f"- **Ingestion**: physical=`{gf_ing.get('physical_lines', 0)}`, parsed=`{gf_ing.get('parsed_events', 0)}`, unique=`{gf_ing.get('unique_events', 0)}`, legacy=`{gf_ing.get('legacy_events', 0)}`, malformed=`{gf_ing.get('malformed_lines', 0)}`, duplicate_event_ids=`{gf_ing.get('duplicate_event_ids', 0)}`, synthetic_excluded=`{gf_ing.get('synthetic_excluded', 0)}`, partial_tail=`{bool(gf_ing.get('partial_tail', False))}`",
+            "",
+            "| Funnel Metric | Count | Rate |",
+            "| :--- | ---: | ---: |",
+            f"| Candidate Decisions | {_fmt_int(gf_dec.get('candidate', 0))} | -- |",
+            f"| Eligible Decisions (v2 guard_decision) | {_fmt_int(gf_dec.get('eligible', 0))} | -- |",
+            f"| Unknown Width | {_fmt_int(gf_dec.get('unknown_width', 0))} | {_fmt_rate_pct(gf_conv.get('unknown_width_rate'))} |",
+            f"| Prompt Nudge | {_fmt_int(gf_dec.get('nudge', 0))} | {_fmt_rate_pct(gf_conv.get('nudge_rate'))} |",
+            f"| Would Deny (Shadow) | {_fmt_int(gf_dec.get('would_deny', 0))} | {_fmt_rate_pct(gf_conv.get('would_deny_rate'))} |",
+            f"| Deny (Enforce) | {_fmt_int(gf_dec.get('deny', 0))} | {_fmt_rate_pct(gf_conv.get('deny_rate'))} |",
+            f"| Bridge Episodes (collected / matured / started) | {int(gf_br.get('collected_episodes') or 0)} / {int(gf_br.get('matured_started_episodes') or 0)} / {int(gf_br.get('started_episodes') or 0)} | {_fmt_rate_pct(gf_br.get('collection_rate'))} |",
+            f"| Stop Audits (uncollected / applicable) | {int(gf_sa.get('pack_or_relay_uncollected') or 0)} / {int(gf_sa.get('applicable_audits') or 0)} | {_fmt_rate_pct(gf_sa.get('uncollected_rate'))} |",
+        ]
+    )
+
+    if gf_checks:
+        lines.extend(
+            [
+                "",
+                "### Readiness Gate Checks",
+                "",
+                "| Check | Pass | Actual | Required |",
+                "| :--- | :---: | ---: | ---: |",
+            ]
+        )
+        for cname, cinfo in gf_checks.items():
+            actual_val = cinfo.get("actual")
+            actual_disp = "N/A" if actual_val is None else str(actual_val)
+            lines.append(
+                f"| `{cname}` | {'PASS' if cinfo.get('passed') else 'FAIL'} | {actual_disp} | {cinfo.get('required', '')} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## 5. Transparent Methodology & Privacy",
             "",
             "- **Token Estimator**: Mixed CJK + code estimator (`~1.5` tokens/CJK char, `~1` token per `3.6` non-CJK chars).",
             "- **Multi-Turn Attribution**: Direct savings `1x = max(0, raw_tokens - condensed_tokens)`; `4.0x` compounded token reuse models 1 uncached prefill + 3 cached reads at `agy-usage-stats` rates (`hydrogen` `$1.5/$0.075/$7.5` per 1M, `neon` `$3.0/$0.15/$15.0` per 1M).",
@@ -1528,6 +2215,52 @@ def render_html_dashboard(report: Dict[str, Any]) -> str:
         else "Pending (&gt;=1d)"
     )
 
+    gf = r.get("guard_funnel") or {}
+    gf_ing = gf.get("ingestion") or {}
+    gf_dec = gf.get("decisions") or {}
+    gf_conv = gf.get("conversion") or {}
+    gf_br = gf.get("bridge") or {}
+    gf_sa = gf.get("stop_audit") or {}
+    gf_rd = gf.get("readiness") or {}
+    gf_checks = gf_rd.get("checks") or {}
+    gf_status = str(gf_rd.get("status") or "INSUFFICIENT_DATA")
+    gf_badge_class = "banner-ok" if gf_status == "READY_FOR_REVIEW" else "banner-warn"
+
+    gf_check_rows_html: List[str] = []
+    for cname, cinfo in gf_checks.items():
+        passed = bool(cinfo.get("passed"))
+        actual_val = cinfo.get("actual")
+        gf_check_rows_html.append(
+            "<tr>"
+            f"<td><code>{_html_esc(cname)}</code></td>"
+            f"<td>{'PASS' if passed else 'FAIL'}</td>"
+            f"<td class='num'>{_html_esc(actual_val)}</td>"
+            f"<td class='num'>{_html_esc(cinfo.get('required'))}</td>"
+            "</tr>"
+        )
+    if not gf_check_rows_html:
+        gf_check_rows_html.append(
+            "<tr><td colspan='4' class='muted'>No guard_funnel.jsonl telemetry ingested yet.</td></tr>"
+        )
+
+    gf_mode_rows_html: List[str] = []
+    for m_name, m_stats in (gf_dec.get("by_mode") or {}).items():
+        gf_mode_rows_html.append(
+            "<tr>"
+            f"<td><code>{_html_esc(m_name)}</code></td>"
+            f"<td class='num'>{int(m_stats.get('candidate') or 0)}</td>"
+            f"<td class='num'>{int(m_stats.get('eligible') or 0)}</td>"
+            f"<td class='num'>{int(m_stats.get('unknown_width') or 0)}</td>"
+            f"<td class='num'>{int(m_stats.get('nudge') or 0)}</td>"
+            f"<td class='num'>{int(m_stats.get('would_deny') or 0)}</td>"
+            f"<td class='num'>{int(m_stats.get('deny') or 0)}</td>"
+            "</tr>"
+        )
+    if not gf_mode_rows_html:
+        gf_mode_rows_html.append(
+            "<tr><td colspan='7' class='muted'>No Schema v2 guard decisions recorded yet.</td></tr>"
+        )
+
     page = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1683,6 +2416,60 @@ def render_html_dashboard(report: Dict[str, Any]) -> str:
           {"".join(channel_rows_html)}
         </tbody>
       </table>
+    </section>
+
+    <section class="card chart-card">
+      <h2>Guard Funnel &amp; Readiness</h2>
+      <div class="banner {gf_badge_class}">
+        <strong>Readiness [{_html_esc(gf_status)}]:</strong>
+        Policy <code>{_html_esc(gf_rd.get('policy_version'))}</code> |
+        Coverage: {int(gf_rd.get('coverage_days') or 0)}d ({int(gf_rd.get('active_days') or 0)} active) |
+        Human review required: {_html_esc(bool(gf_rd.get('human_review_required', True)))} |
+        Auto enforce allowed: {_html_esc(bool(gf_rd.get('auto_enforce_allowed', False)))}
+      </div>
+      <div class="grid">
+        <div class="card">
+          <div class="kpi-label">Eligible / Candidate (v2)</div>
+          <div class="kpi-val">{_html_esc(_fmt_int(gf_dec.get('eligible', 0)))} / {_html_esc(_fmt_int(gf_dec.get('candidate', 0)))}</div>
+          <div class="kpi-sub">Legacy events: {int(gf_ing.get('legacy_events') or 0)} | Malformed: {int(gf_ing.get('malformed_lines') or 0)}</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Would-Deny / Deny Rate</div>
+          <div class="kpi-val">{_html_esc(_fmt_rate_pct(gf_conv.get('would_deny_rate')))} / {_html_esc(_fmt_rate_pct(gf_conv.get('deny_rate')))}</div>
+          <div class="kpi-sub">would_deny={int(gf_dec.get('would_deny') or 0)} | deny={int(gf_dec.get('deny') or 0)} | unknown_width={_html_esc(_fmt_rate_pct(gf_conv.get('unknown_width_rate')))}</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Bridge Collection Rate</div>
+          <div class="kpi-val">{_html_esc(_fmt_rate_pct(gf_br.get('collection_rate')))}</div>
+          <div class="kpi-sub">{int(gf_br.get('collected_episodes') or 0)} collected / {int(gf_br.get('matured_started_episodes') or 0)} matured ({int(gf_br.get('started_episodes') or 0)} started)</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Stop-Audit Uncollected Rate</div>
+          <div class="kpi-val">{_html_esc(_fmt_rate_pct(gf_sa.get('uncollected_rate')))}</div>
+          <div class="kpi-sub">{int(gf_sa.get('pack_or_relay_uncollected') or 0)} uncollected / {int(gf_sa.get('applicable_audits') or 0)} applicable</div>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Mode</th><th class="num">Candidate</th><th class="num">Eligible</th><th class="num">Unknown Width</th><th class="num">Nudge</th><th class="num">Would Deny</th><th class="num">Deny</th></tr>
+        </thead>
+        <tbody>
+          {"".join(gf_mode_rows_html)}
+        </tbody>
+      </table>
+      <br />
+      <table>
+        <thead>
+          <tr><th>Readiness Check</th><th>Result</th><th class="num">Actual</th><th class="num">Required</th></tr>
+        </thead>
+        <tbody>
+          {"".join(gf_check_rows_html)}
+        </tbody>
+      </table>
+      <ul class="notes">
+        <li>Ingestion: physical={int(gf_ing.get('physical_lines') or 0)}, parsed={int(gf_ing.get('parsed_events') or 0)}, unique={int(gf_ing.get('unique_events') or 0)}, duplicate_event_ids={int(gf_ing.get('duplicate_event_ids') or 0)}, synthetic_excluded={int(gf_ing.get('synthetic_excluded') or 0)}, partial_tail={_html_esc(bool(gf_ing.get('partial_tail', False)))}, rotation_incomplete={_html_esc(bool(gf_ing.get('window_incomplete_due_to_rotation', False)))}.</li>
+        <li>Coverage: <code>{_html_esc(gf_ing.get('coverage_start'))}</code> to <code>{_html_esc(gf_ing.get('coverage_end'))}</code>.</li>
+      </ul>
     </section>
 
     <section class="card">

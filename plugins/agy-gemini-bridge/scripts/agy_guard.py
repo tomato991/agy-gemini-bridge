@@ -17,10 +17,31 @@ import shlex
 import sys
 import tempfile
 import time
+import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 GUARD_VERSION = "2.3.1"
+POLICY_VERSION = "2.3.1-p0"
 SCHEMA_VERSION = "1.0.0"
+FUNNEL_SCHEMA_VERSION = 2
+DEFAULT_FUNNEL_MAX_BYTES = 5 * 1024 * 1024
+
+VALID_DECISION_ACTIONS = ("none", "nudge", "would_deny", "deny")
+VALID_DECISION_REASONS = frozenset({
+    "heavy_intent_prompt",
+    "below_threshold",
+    "sliced_within_budget",
+    "large_file_budget_reached",
+    "unknown_width",
+    "bridge_in_progress",
+    "override_local_only",
+    "whitelisted",
+})
+VALID_STOP_AUDIT_RESULTS = (
+    "collected",
+    "pack_or_relay_uncollected",
+    "not_applicable",
+)
 
 VALID_PLATFORMS = ("agy", "claude")
 VALID_EVENTS = (
@@ -171,6 +192,13 @@ def _extract_payload_cwd(payload: Optional[Dict[str, Any]]) -> str:
         return cwd
 
 
+def _workspace_hash(payload: Optional[Dict[str, Any]] = None) -> str:
+    real_cwd = _extract_payload_cwd(payload)
+    return hashlib.sha256(
+        real_cwd.encode("utf-8", errors="ignore")
+    ).hexdigest()[:12]
+
+
 def _env_cache_path(cwd: str = "") -> str:
     base = cwd.strip() if isinstance(cwd, str) else ""
     if not base:
@@ -188,20 +216,28 @@ def _env_cache_path(cwd: str = "") -> str:
     return os.path.join(_cache_root(), f"env_{ws_hash}.json")
 
 
-def _telemetry_file_path() -> str:
+def _resolve_bridge_root() -> str:
+    canonical = os.environ.get("AGY_GEMINI_BRIDGE_ROOT", "").strip()
+    alias = os.environ.get("AGY_BRIDGE_ROOT", "").strip()
+    raw = (
+        canonical
+        or alias
+        or os.path.join(
+            _home_dir(), ".local", "share", "agy-gemini-bridge", "bridge_work"
+        )
+    )
+    return os.path.abspath(os.path.expanduser(raw))
+
+
+def _resolve_telemetry_dir() -> str:
     env_dir = os.environ.get("AGY_BRIDGE_TELEMETRY_DIR", "").strip()
     if env_dir:
-        telem_dir = os.path.abspath(os.path.expanduser(env_dir))
-    else:
-        bridge_root = os.environ.get("AGY_BRIDGE_ROOT", "").strip()
-        if bridge_root:
-            root_abs = os.path.abspath(os.path.expanduser(bridge_root))
-            telem_dir = os.path.join(os.path.dirname(root_abs), "telemetry")
-        else:
-            telem_dir = os.path.join(
-                _home_dir(), ".local", "share", "agy-gemini-bridge", "telemetry"
-            )
-    return os.path.join(telem_dir, "guard_funnel.jsonl")
+        return os.path.abspath(os.path.expanduser(env_dir))
+    return os.path.join(os.path.dirname(_resolve_bridge_root()), "telemetry")
+
+
+def _telemetry_file_path() -> str:
+    return os.path.join(_resolve_telemetry_dir(), "guard_funnel.jsonl")
 
 
 def _log_guard_error(platform: str, event: str, exc: BaseException) -> None:
@@ -406,8 +442,10 @@ def _default_state(platform: str) -> Dict[str, Any]:
         "nudged_tasks": [],
         "override_local_only": False,
         "bridge_status": "idle",
-        "episode_id": 0,
+        "episode_id": 1,
         "last_collected_at": None,
+        "last_decision_id": None,
+        "pending_collect_audit": False,
         "seen_tool_ids": [],
     }
 
@@ -435,11 +473,22 @@ def _normalize_state(raw: Any, platform: str) -> Dict[str, Any]:
         state["bridge_status"] = "idle"
 
     ep = _to_int(raw.get("episode_id"))
-    state["episode_id"] = ep if (ep is not None and ep >= 0) else 0
+    if ep is not None and ep >= 1:
+        state["episode_id"] = ep
+    elif ep == 0 and state["bridge_status"] == "in_progress":
+        state["episode_id"] = 0
+    else:
+        state["episode_id"] = 1
 
     lca = raw.get("last_collected_at")
     if isinstance(lca, (int, float)) and not isinstance(lca, bool):
         state["last_collected_at"] = float(lca)
+
+    ldi = raw.get("last_decision_id")
+    if isinstance(ldi, str) and ldi.strip():
+        state["last_decision_id"] = ldi.strip()
+
+    state["pending_collect_audit"] = bool(raw.get("pending_collect_audit", False))
 
     if isinstance(raw.get("seen_tool_ids"), list):
         state["seen_tool_ids"] = [
@@ -542,31 +591,135 @@ def _with_session_state(
         os.close(lock_fd)
 
 
-def _record_funnel_event(event: Dict[str, Any]) -> None:
+def _peek_session_episode_id(
+    platform: str, payload: Dict[str, Any]
+) -> Optional[int]:
+    sess_dir = _sessions_dir()
+    state_path = os.path.join(sess_dir, _session_key_filename(platform, payload))
+    if not os.path.isfile(state_path):
+        return None
+    try:
+        with open(state_path, "r", encoding="utf-8") as fh:
+            raw_state = json.load(fh)
+        state = _normalize_state(raw_state, platform)
+        return int(state["episode_id"])
+    except Exception:
+        return None
+
+
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return val == 1
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def _is_synthetic(payload: Optional[Dict[str, Any]] = None) -> bool:
+    if _is_truthy_flag(os.environ.get("AGY_BRIDGE_SYNTHETIC", "")):
+        return True
+    if isinstance(payload, dict) and _is_truthy_flag(payload.get("synthetic")):
+        return True
+    return False
+
+
+def _funnel_max_bytes() -> int:
+    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_BYTES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_FUNNEL_MAX_BYTES
+
+
+def _rotate_funnel_if_needed(telem_path: str, max_bytes: int) -> None:
+    try:
+        current_size = os.path.getsize(telem_path)
+    except FileNotFoundError:
+        return
+    if current_size < max_bytes:
+        return
+
+    p3 = f"{telem_path}.3"
+    p2 = f"{telem_path}.2"
+    p1 = f"{telem_path}.1"
+
+    if os.path.lexists(p3):
+        os.unlink(p3)
+    if os.path.lexists(p2):
+        os.replace(p2, p3)
+    if os.path.lexists(p1):
+        os.replace(p1, p2)
+    if os.path.lexists(telem_path):
+        os.replace(telem_path, p1)
+
+
+def _record_funnel_event(
+    event: Dict[str, Any],
+    payload: Optional[Dict[str, Any]] = None,
+    *,
+    platform: str = "agy",
+) -> None:
+    event_name = str(event.get("event") or event.get("event_type") or "unknown")
     try:
         telem_path = _telemetry_file_path()
-        os.makedirs(os.path.dirname(telem_path), exist_ok=True)
+        telem_dir = os.path.dirname(telem_path)
+        os.makedirs(telem_dir, exist_ok=True)
+        ts_now = _utc_now_iso()
+        ws_hash = _workspace_hash(payload)
+        ep_raw = event.get("episode_id")
+        ep_val = int(ep_raw) if isinstance(ep_raw, int) and not isinstance(ep_raw, bool) else None
         clean_event: Dict[str, Any] = {
-            "schema_version": SCHEMA_VERSION,
-            "ts_utc": _utc_now_iso(),
+            "schema_version": FUNNEL_SCHEMA_VERSION,
+            "event_id": str(uuid.uuid4()),
+            "ts": ts_now,
+            "ts_utc": ts_now,
             "date_local": _local_today_str(),
+            "event": event_name,
+            "workspace_hash": ws_hash,
+            "episode_id": ep_val,
+            "mode": str(event.get("mode") or _resolve_mode()),
+            "synthetic": _is_synthetic(payload),
+            "guard_version": GUARD_VERSION,
+            "policy_version": POLICY_VERSION,
         }
+        reserved = frozenset(clean_event.keys())
         for key, val in event.items():
+            if key in reserved:
+                continue
             if isinstance(val, str):
                 clean_event[key] = _sanitize_text(val)
             else:
                 clean_event[key] = val
-        clean_event["synthetic"] = False
+
         line = json.dumps(clean_event, ensure_ascii=False, separators=(",", ":")) + "\n"
-        with open(telem_path, "a", encoding="utf-8") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        lock_path = os.path.join(telem_dir, ".guard_funnel.lock")
+        max_bytes = _funnel_max_bytes()
+
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
             try:
-                fh.write(line)
-                fh.flush()
+                os.chmod(lock_path, 0o600)
+            except OSError:
+                pass
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            try:
+                _rotate_funnel_if_needed(telem_path, max_bytes)
+                with open(telem_path, "a", encoding="utf-8") as fh:
+                    fh.write(line)
+                    fh.flush()
+                    os.fsync(fh.fileno())
             finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-    except Exception:
-        pass
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+    except Exception as exc:
+        _log_guard_error(str(event.get("platform") or platform), event_name, exc)
 
 
 def _probe_tcp_loopback(port: int, timeout: float = 0.25) -> bool:
@@ -785,45 +938,127 @@ def _handle_prompt_submit(
         return {}
 
     if OVERRIDE_RE.search(text):
-        def _mark_override(state: Dict[str, Any]) -> Tuple[None, bool]:
+        def _mark_override(state: Dict[str, Any]) -> Tuple[int, bool]:
+            ep_id = int(state.get("episode_id", 1))
             if state.get("override_local_only"):
-                return None, False
+                return ep_id, False
             state["override_local_only"] = True
-            return None, True
+            return ep_id, True
 
-        _with_session_state(platform, payload, _mark_override)
+        ep_id = _with_session_state(platform, payload, _mark_override)
+        _record_funnel_event(
+            {
+                "event": "guard_decision",
+                "event_type": "guard_decision",
+                "platform": platform,
+                "mode": mode,
+                "episode_id": ep_id,
+                "decision_id": str(uuid.uuid4()),
+                "candidate": True,
+                "eligible": False,
+                "unknown_width": False,
+                "action": "none",
+                "reason": "override_local_only",
+            },
+            payload=payload,
+            platform=platform,
+        )
         return {}
 
     if not _has_unnegated_heavy_intent(text):
+        ep_id = _peek_session_episode_id(platform, payload)
+        _record_funnel_event(
+            {
+                "event": "guard_decision",
+                "event_type": "guard_decision",
+                "platform": platform,
+                "mode": mode,
+                "episode_id": ep_id,
+                "decision_id": str(uuid.uuid4()),
+                "candidate": False,
+                "eligible": False,
+                "unknown_width": False,
+                "action": "none",
+                "reason": "below_threshold",
+            },
+            payload=payload,
+            platform=platform,
+        )
         return {}
 
     task_key = hashlib.sha256(
         text[:512].encode("utf-8", errors="ignore")
     ).hexdigest()[:16]
+    decision_id = str(uuid.uuid4())
 
-    def _maybe_nudge(state: Dict[str, Any]) -> Tuple[bool, bool]:
+    def _maybe_nudge(state: Dict[str, Any]) -> Tuple[Tuple[str, int], bool]:
+        ep_id = int(state.get("episode_id", 1))
         if state.get("override_local_only"):
-            return False, False
+            return ("override", ep_id), False
         nudged = state["nudged_tasks"]
         if task_key in nudged:
-            return False, False
+            return ("dedup", ep_id), False
         nudged.append(task_key)
         if len(nudged) > 50:
             state["nudged_tasks"] = nudged[-50:]
-        return True, True
+        state["last_decision_id"] = decision_id
+        return ("nudge", ep_id), True
 
-    should_nudge = _with_session_state(platform, payload, _maybe_nudge)
-    if not should_nudge:
+    outcome, ep_id = _with_session_state(platform, payload, _maybe_nudge)
+    if outcome == "dedup":
+        return {}
+    if outcome == "override":
+        _record_funnel_event(
+            {
+                "event": "guard_decision",
+                "event_type": "guard_decision",
+                "platform": platform,
+                "mode": mode,
+                "episode_id": ep_id,
+                "decision_id": decision_id,
+                "candidate": True,
+                "eligible": False,
+                "unknown_width": False,
+                "action": "none",
+                "reason": "override_local_only",
+            },
+            payload=payload,
+            platform=platform,
+        )
         return {}
 
     _record_funnel_event(
         {
+            "event": "guard_decision",
+            "event_type": "guard_decision",
+            "platform": platform,
+            "mode": mode,
+            "episode_id": ep_id,
+            "decision_id": decision_id,
+            "candidate": True,
+            "eligible": True,
+            "unknown_width": False,
+            "action": "nudge",
+            "reason": "heavy_intent_prompt",
+        },
+        payload=payload,
+        platform=platform,
+    )
+    _record_funnel_event(
+        {
+            "event": "prompt_nudge",
             "event_type": "prompt_nudge",
             "platform": platform,
             "mode": mode,
+            "episode_id": ep_id,
+            "decision_id": decision_id,
+            "action": "nudge",
+            "reason": "heavy_intent_prompt",
             "decision": "nudge",
             "status": "ok",
-        }
+        },
+        payload=payload,
+        platform=platform,
     )
 
     msg = (
@@ -1400,12 +1635,21 @@ def _record_seen_tool_id(state: Dict[str, Any], key: str) -> None:
             state["seen_tool_ids"] = seen[-MAX_SEEN_TOOL_IDS:]
 
 
-def _reset_episode_on_collect(state: Dict[str, Any]) -> None:
+def _reset_episode_on_collect(
+    state: Dict[str, Any], *, from_collect_cmd: bool = False
+) -> Tuple[int, Optional[str]]:
+    completed_ep = int(state.get("episode_id", 1))
+    last_dec_id = state.get("last_decision_id")
+    was_in_progress = state.get("bridge_status") == "in_progress"
     state["large_files"] = []
     state["large_file_ids"] = []
     state["bridge_status"] = "idle"
-    state["episode_id"] = int(state.get("episode_id", 0)) + 1
+    state["episode_id"] = completed_ep + 1
     state["last_collected_at"] = time.time()
+    state["last_decision_id"] = None
+    if from_collect_cmd or was_in_progress:
+        state["pending_collect_audit"] = True
+    return completed_ep, last_dec_id if isinstance(last_dec_id, str) else None
 
 
 def _handle_pre_tool_use(
@@ -1417,31 +1661,103 @@ def _handle_pre_tool_use(
 
     cwd = _extract_payload_cwd(payload)
     requests, parse_issues = _extract_read_requests_detailed(tool_name, args, cwd)
-    for issue in dict.fromkeys(parse_issues):
-        _record_funnel_event(
-            {
-                "event_type": "pre_tool_use",
-                "platform": platform,
-                "mode": mode,
-                "decision": "parse_warning",
-                "tool": tool_name,
-                "status": issue,
-                "reason": issue,
-            }
-        )
-    if not requests:
+    unique_issues = list(dict.fromkeys(parse_issues))
+    if not requests and not unique_issues:
         return _allow_response(platform, "PreToolUse")
 
     tool_id = _extract_tool_use_id(platform, payload)
 
+    if not requests and unique_issues:
+        decision_id = str(uuid.uuid4())
+        ep_id = _peek_session_episode_id(platform, payload)
+        _record_funnel_event(
+            {
+                "event": "guard_decision",
+                "event_type": "guard_decision",
+                "platform": platform,
+                "mode": mode,
+                "episode_id": ep_id,
+                "decision_id": decision_id,
+                "candidate": True,
+                "eligible": False,
+                "unknown_width": True,
+                "action": "none",
+                "reason": "unknown_width",
+                "tool": tool_name,
+            },
+            payload=payload,
+            platform=platform,
+        )
+        for issue in unique_issues:
+            _record_funnel_event(
+                {
+                    "event": "unknown_width",
+                    "event_type": "pre_tool_use",
+                    "platform": platform,
+                    "mode": mode,
+                    "episode_id": ep_id,
+                    "decision_id": decision_id,
+                    "decision": "parse_warning",
+                    "tool": tool_name,
+                    "issue": issue,
+                    "status": issue,
+                    "reason": "unknown_width",
+                },
+                payload=payload,
+                platform=platform,
+            )
+        return _allow_response(platform, "PreToolUse")
+
+    all_whitelisted = (
+        not unique_issues
+        and all(_is_whitelisted_path(req["norm_path"]) for req in requests)
+    )
+    if all_whitelisted:
+        if any(
+            (not req["is_outline"]) and _is_archive_result_path(req["norm_path"])
+            for req in requests
+        ):
+            def _archive_reset(state: Dict[str, Any]) -> Tuple[None, bool]:
+                if tool_id and f"pre:{tool_id}:allow" in state["seen_tool_ids"]:
+                    return None, False
+                modified = False
+                if (
+                    state.get("bridge_status") == "in_progress"
+                    or state["large_files"]
+                    or state["large_file_ids"]
+                ):
+                    _reset_episode_on_collect(state, from_collect_cmd=False)
+                    modified = True
+                if tool_id:
+                    _record_seen_tool_id(state, f"pre:{tool_id}:allow")
+                    modified = True
+                return None, modified
+
+            _with_session_state(platform, payload, _archive_reset)
+        return _allow_response(platform, "PreToolUse")
+
+    decision_id = str(uuid.uuid4())
+    has_unknown = bool(unique_issues)
+
     def _evaluate(
         state: Dict[str, Any],
-    ) -> Tuple[Tuple[bool, Optional[Tuple[int, int, str]], bool], bool]:
+    ) -> Tuple[Dict[str, Any], bool]:
+        ep_id = int(state.get("episode_id", 1))
         if tool_id:
             if f"pre:{tool_id}:allow" in state["seen_tool_ids"]:
-                return (False, None, True), False
+                return {
+                    "triggered": False,
+                    "info": None,
+                    "already_logged": True,
+                    "episode_id": ep_id,
+                }, False
             if f"pre:{tool_id}:deny" in state["seen_tool_ids"]:
-                return (True, (len(state["large_files"]) + 1, 0, ""), True), False
+                return {
+                    "triggered": True,
+                    "info": (len(state["large_files"]) + 1, 0, ""),
+                    "already_logged": True,
+                    "episode_id": ep_id,
+                }, False
 
         modified = False
 
@@ -1452,17 +1768,67 @@ def _handle_pre_tool_use(
                     or state["large_files"]
                     or state["large_file_ids"]
                 ):
-                    _reset_episode_on_collect(state)
+                    _reset_episode_on_collect(state, from_collect_cmd=False)
+                    ep_id = int(state.get("episode_id", 1))
                     modified = True
                 break
 
-        if state.get("override_local_only") or state.get("bridge_status") == "in_progress":
+        all_sliced_or_outline = (not has_unknown) and all(
+            req["is_outline"]
+            or _is_whitelisted_path(req["norm_path"])
+            or (req["width"] is not None and 1 <= req["width"] <= WIDE_READ_THRESHOLD)
+            for req in requests
+        )
+        if all_sliced_or_outline:
             if tool_id:
                 _record_seen_tool_id(state, f"pre:{tool_id}:allow")
                 modified = True
-            return (False, None, False), modified
+            return {
+                "triggered": False,
+                "info": None,
+                "already_logged": False,
+                "episode_id": ep_id,
+                "candidate": False,
+                "eligible": False,
+                "unknown_width": False,
+                "action": "none",
+                "reason": "sliced_within_budget",
+            }, modified
+
+        if state.get("override_local_only"):
+            if tool_id:
+                _record_seen_tool_id(state, f"pre:{tool_id}:allow")
+                modified = True
+            return {
+                "triggered": False,
+                "info": None,
+                "already_logged": False,
+                "episode_id": ep_id,
+                "candidate": True,
+                "eligible": False,
+                "unknown_width": has_unknown,
+                "action": "none",
+                "reason": "override_local_only",
+            }, modified
+
+        if state.get("bridge_status") == "in_progress":
+            if tool_id:
+                _record_seen_tool_id(state, f"pre:{tool_id}:allow")
+                modified = True
+            return {
+                "triggered": False,
+                "info": None,
+                "already_logged": False,
+                "episode_id": ep_id,
+                "candidate": True,
+                "eligible": False,
+                "unknown_width": has_unknown,
+                "action": "none",
+                "reason": "bridge_in_progress",
+            }, modified
 
         triggered_info: Optional[Tuple[int, int, str]] = None
+        any_gt_300 = False
         for req in requests:
             if req["is_outline"]:
                 continue
@@ -1478,6 +1844,7 @@ def _handle_pre_tool_use(
             if actual_lines <= LARGE_FILE_LINE_THRESHOLD:
                 continue
 
+            any_gt_300 = True
             large_files = state["large_files"]
             large_file_ids = state["large_file_ids"]
             if norm_path in large_files or (dev_ino and dev_ino in large_file_ids):
@@ -1493,14 +1860,87 @@ def _handle_pre_tool_use(
                 large_file_ids.append(dev_ino)
             modified = True
 
+        if triggered_info is not None:
+            action = "would_deny" if mode == "shadow" else "deny"
+            reason = "large_file_budget_reached"
+            candidate = True
+            eligible = True
+        elif any_gt_300:
+            action = "none"
+            reason = "unknown_width" if has_unknown else "below_threshold"
+            candidate = True
+            eligible = True
+        else:
+            action = "none"
+            reason = "unknown_width" if has_unknown else "below_threshold"
+            candidate = has_unknown
+            eligible = False
+
+        if eligible:
+            state["last_decision_id"] = decision_id
+            modified = True
+
         if tool_id:
             suffix = "deny" if (triggered_info is not None and mode == "enforce") else "allow"
             _record_seen_tool_id(state, f"pre:{tool_id}:{suffix}")
             modified = True
 
-        return (triggered_info is not None, triggered_info, False), modified
+        return {
+            "triggered": triggered_info is not None,
+            "info": triggered_info,
+            "already_logged": False,
+            "episode_id": ep_id,
+            "candidate": candidate,
+            "eligible": eligible,
+            "unknown_width": has_unknown,
+            "action": action,
+            "reason": reason,
+        }, modified
 
-    triggered, info, already_logged = _with_session_state(platform, payload, _evaluate)
+    eval_res = _with_session_state(platform, payload, _evaluate)
+    triggered = eval_res["triggered"]
+    info = eval_res["info"]
+    already_logged = eval_res["already_logged"]
+    ep_id = eval_res["episode_id"]
+
+    if not already_logged:
+        _record_funnel_event(
+            {
+                "event": "guard_decision",
+                "event_type": "guard_decision",
+                "platform": platform,
+                "mode": mode,
+                "episode_id": ep_id,
+                "decision_id": decision_id,
+                "candidate": eval_res["candidate"],
+                "eligible": eval_res["eligible"],
+                "unknown_width": eval_res["unknown_width"],
+                "action": eval_res["action"],
+                "reason": eval_res["reason"],
+                "tool": tool_name,
+            },
+            payload=payload,
+            platform=platform,
+        )
+        for issue in unique_issues:
+            _record_funnel_event(
+                {
+                    "event": "unknown_width",
+                    "event_type": "pre_tool_use",
+                    "platform": platform,
+                    "mode": mode,
+                    "episode_id": ep_id,
+                    "decision_id": decision_id,
+                    "decision": "parse_warning",
+                    "tool": tool_name,
+                    "issue": issue,
+                    "status": issue,
+                    "reason": "unknown_width",
+                },
+                payload=payload,
+                platform=platform,
+            )
+
     if not triggered or info is None:
         return _allow_response(platform, "PreToolUse")
 
@@ -1510,9 +1950,14 @@ def _handle_pre_tool_use(
     if not already_logged:
         _record_funnel_event(
             {
+                "event": decision,
                 "event_type": "pre_tool_use",
                 "platform": platform,
                 "mode": mode,
+                "episode_id": ep_id,
+                "decision_id": decision_id,
+                "action": decision,
+                "reason": "large_file_budget_reached",
                 "decision": decision,
                 "tool": tool_name,
                 "large_files_count": large_count,
@@ -1521,7 +1966,9 @@ def _handle_pre_tool_use(
                     target_norm.encode("utf-8", errors="ignore")
                 ).hexdigest()[:12],
                 "status": decision,
-            }
+            },
+            payload=payload,
+            platform=platform,
         )
 
     if mode == "shadow":
@@ -1554,14 +2001,16 @@ def _handle_post_tool_use(
 
         def _update_cmd(
             state: Dict[str, Any],
-        ) -> Tuple[Optional[Tuple[str, int]], bool]:
+        ) -> Tuple[Optional[Tuple[str, int, Optional[str]]], bool]:
             if tool_id and f"post:{tool_id}" in state["seen_tool_ids"]:
                 return None, False
             if action == "collect":
-                _reset_episode_on_collect(state)
+                completed_ep, last_dec_id = _reset_episode_on_collect(
+                    state, from_collect_cmd=True
+                )
                 if tool_id:
                     _record_seen_tool_id(state, f"post:{tool_id}")
-                return ("bridge_collected", state["episode_id"]), True
+                return ("bridge_collected", completed_ep, last_dec_id), True
             if action == "start":
                 if state.get("bridge_status") == "in_progress":
                     if tool_id:
@@ -1571,20 +2020,29 @@ def _handle_post_tool_use(
                 state["bridge_status"] = "in_progress"
                 if tool_id:
                     _record_seen_tool_id(state, f"post:{tool_id}")
-                return ("bridge_started", state["episode_id"]), True
+                last_dec_id = state.get("last_decision_id")
+                return (
+                    "bridge_started",
+                    int(state.get("episode_id", 1)),
+                    last_dec_id if isinstance(last_dec_id, str) else None,
+                ), True
             return None, False
 
         res = _with_session_state(platform, payload, _update_cmd)
         if res:
-            ev_name, ep_id = res
+            ev_name, ep_id, last_dec_id = res
             _record_funnel_event(
                 {
+                    "event": ev_name,
                     "event_type": ev_name,
                     "platform": platform,
                     "mode": mode,
                     "episode_id": ep_id,
+                    "last_decision_id": last_dec_id,
                     "status": "ok",
-                }
+                },
+                payload=payload,
+                platform=platform,
             )
         return {}
 
@@ -1604,7 +2062,7 @@ def _handle_post_tool_use(
                     and not state["large_file_ids"]
                 ):
                     return False, False
-                _reset_episode_on_collect(state)
+                _reset_episode_on_collect(state, from_collect_cmd=False)
                 if tool_id:
                     _record_seen_tool_id(state, f"post:{tool_id}")
                 return True, True
@@ -1620,23 +2078,51 @@ def _handle_stop(
     sess_dir = _sessions_dir()
     state_path = os.path.join(sess_dir, _session_key_filename(platform, payload))
     if not os.path.isfile(state_path):
-        return {}
-
-    def _inspect_stop(state: Dict[str, Any]) -> Tuple[Tuple[bool, int], bool]:
-        uncollected = bool(state.get("bridge_status") == "in_progress")
-        return (uncollected, len(state.get("large_files", []))), False
-
-    uncollected, large_count = _with_session_state(platform, payload, _inspect_stop)
-    if uncollected:
         _record_funnel_event(
             {
+                "event": "stop_audit",
                 "event_type": "stop_audit",
                 "platform": platform,
                 "mode": mode,
-                "large_files_count": large_count,
-                "status": "pack_or_relay_uncollected",
-            }
+                "episode_id": None,
+                "audit_id": str(uuid.uuid4()),
+                "result": "not_applicable",
+                "status": "not_applicable",
+                "large_files_count": 0,
+            },
+            payload=payload,
+            platform=platform,
         )
+        return {}
+
+    def _inspect_stop(state: Dict[str, Any]) -> Tuple[Tuple[str, int, int], bool]:
+        ep_id = int(state.get("episode_id", 1))
+        large_count = len(state.get("large_files", []))
+        if state.get("bridge_status") == "in_progress":
+            return ("pack_or_relay_uncollected", ep_id, large_count), False
+        if state.get("pending_collect_audit"):
+            state["pending_collect_audit"] = False
+            return ("collected", ep_id, large_count), True
+        return ("not_applicable", ep_id, large_count), False
+
+    audit_result, ep_id, large_count = _with_session_state(
+        platform, payload, _inspect_stop
+    )
+    _record_funnel_event(
+        {
+            "event": "stop_audit",
+            "event_type": "stop_audit",
+            "platform": platform,
+            "mode": mode,
+            "episode_id": ep_id,
+            "audit_id": str(uuid.uuid4()),
+            "result": audit_result,
+            "status": audit_result,
+            "large_files_count": large_count,
+        },
+        payload=payload,
+        platform=platform,
+    )
     return {}
 
 
