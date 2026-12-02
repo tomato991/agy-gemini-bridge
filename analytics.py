@@ -649,9 +649,11 @@ def _deduplicate_task_events(
         repo_name = ""
         date_local = ""
         latency_s = 0.0
+        generic_channels = ("", "manual", "pack", "unspecified")
         for e in sorted_group:
-            if e.get("channel"):
-                channel = str(e["channel"])
+            ch_val = str(e.get("channel") or "").strip()
+            if ch_val and (not channel or channel in generic_channels or ch_val not in generic_channels):
+                channel = ch_val
             if e.get("web_model"):
                 web_model = str(e["web_model"])
             if e.get("thinking_level"):
@@ -1222,6 +1224,46 @@ def _evaluate_guard_readiness(
 
     failed_checks = [k for k, v in checks.items() if not v["passed"]]
     all_passed = active_pv is not None and not failed_checks
+
+    soft_nudges = sum(
+        1
+        for ev in pv_events
+        if str(ev.get("event") or "") == "soft_nudge"
+        or (
+            str(ev.get("event") or "") == "guard_decision"
+            and str(ev.get("action") or "") == "nudge"
+        )
+    )
+    pragmatic_checks = {
+        "active_days_gte_5": {"passed": active_days >= 5, "actual": active_days, "required": ">= 5"},
+        "eligible_gte_20": {"passed": eligible_n >= 20, "actual": eligible_n, "required": ">= 20"},
+        "signal_hits_gte_5": {
+            "passed": (would_deny_n + soft_nudges) >= 5,
+            "actual": would_deny_n + soft_nudges,
+            "required": ">= 5",
+        },
+        "collected_episodes_gte_3": {
+            "passed": pv_bridge["collected_episodes"] >= 3,
+            "actual": pv_bridge["collected_episodes"],
+            "required": ">= 3",
+        },
+        "unknown_width_lte_0_15": {
+            "passed": (uw_rate is None) or (uw_rate <= 0.15),
+            "actual": uw_rate,
+            "required": "<= 0.15",
+        },
+        "malformed_lines_eq_0": {"passed": malformed_lines == 0, "actual": malformed_lines, "required": "== 0"},
+    }
+    pragmatic_failed = [k for k, v in pragmatic_checks.items() if not v["passed"]]
+    advisory_readiness = {
+        "shadow_to_advisory": "READY_FOR_ADVISORY",
+        "advisory_to_enforce": (
+            "READY_FOR_PRAGMATIC_ENFORCE" if not pragmatic_failed else "COLLECTING"
+        ),
+        "checks": pragmatic_checks,
+        "failed_checks": pragmatic_failed,
+    }
+
     return {
         "status": "READY_FOR_REVIEW" if all_passed else "INSUFFICIENT_DATA",
         "human_review_required": True,
@@ -1231,6 +1273,7 @@ def _evaluate_guard_readiness(
         "active_days": active_days,
         "checks": checks,
         "failed_checks": failed_checks,
+        "advisory_readiness": advisory_readiness,
     }
 
 

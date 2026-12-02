@@ -3443,6 +3443,67 @@ class CdpParityAndSecurityRegressionTests(unittest.TestCase):
                 ok_back = self._run_cli(["guard", "mode", "shadow"])
                 self.assertEqual(ok_back["mode"], "shadow")
 
+    def test_chrome_and_ego_lite_cross_platform_compatibility(self) -> None:
+        # 1) _iter_chrome_processes falls back cleanly to `ps` when /proc is absent (macOS)
+        fake_ps = subprocess.CompletedProcess(
+            args=["ps"],
+            returncode=0,
+            stdout=(
+                '4321 "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" '
+                '--user-data-dir=/tmp/prof-test --remote-debugging-port=9222\n'
+                '9999 /usr/bin/python3 worker.py\n'
+            ),
+            stderr="",
+        )
+        orig_is_dir = Path.is_dir
+
+        def _fake_is_dir(p: Path) -> bool:
+            if str(p) == "/proc":
+                return False
+            return orig_is_dir(p)
+
+        with mock.patch.object(Path, "is_dir", _fake_is_dir), mock.patch.object(
+            web_relay.subprocess, "run", return_value=fake_ps
+        ):
+            procs = web_relay._iter_chrome_processes()
+        self.assertEqual(len(procs), 1)
+        self.assertEqual(procs[0][0], 4321)
+
+        # 2) Ego Lite relay JS passes single argument objects to page.evaluate and parses cleanly
+        script = web_relay._build_ego_browser_relay_script(
+            task_id="research_compat_01",
+            task_text="test prompt",
+            attachments=[],
+            assets_out_dir="/tmp/assets",
+            gemini_url="https://gemini.google.com/app",
+            candidates=["4 Carbon"],
+            thinking="Low",
+            timeout=60,
+        )
+        self.assertIn("page.evaluate(({ minIdx, tid })", script)
+        self.assertNotIn("page.evaluate((minIdx, tid)", script)
+        self.assertIn("async function enableToolMode", script)
+
+        # 3) browser_status surfaces Ego Lite readiness cleanly when CDP is offline
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_ego = Path(tmp) / "ego-browser"
+            fake_ego.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_ego.chmod(0o755)
+            with mock.patch.object(web_relay, "EGO_BROWSER_PATH", fake_ego), mock.patch.object(
+                web_relay, "BROWSER_HARNESS_PATH", Path(tmp) / "missing-harness"
+            ), mock.patch.object(
+                web_relay, "_resolve_ego_browser_bin", return_value=fake_ego
+            ), mock.patch.object(
+                web_relay, "_fetch_cdp_version", return_value=None
+            ), mock.patch.object(
+                web_relay, "_discover_cdp_endpoint_with_version",
+                return_value=({"state": "unreachable", "reachable": False, "redacted_ws_url": None, "source": None, "port": 9222, "detail": "offline"}, None),
+            ):
+                st = web_relay.browser_status(cdp_url="http://127.0.0.1:9222")
+            self.assertTrue(st["ego_browser"]["executable"])
+            self.assertIn("Ego Lite", st["recommended_action"])
+            self.assertIn("browser start", st["next_action"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""Comprehensive tests for v2.5.0 Background Autopilot, Async Job Queue, Hooks, and Native MCP Server."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+REPO_ROOT = Path(__file__).resolve().parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import autopilot  # noqa: E402
+import usage_report  # noqa: E402
+
+GUARD_SCRIPT = REPO_ROOT / "plugins" / "agy-gemini-bridge" / "scripts" / "agy_guard.py"
+MCP_SERVER_SCRIPT = REPO_ROOT / "plugins" / "agy-gemini-bridge" / "scripts" / "mcp_server.py"
+BRIDGE_BIN = REPO_ROOT / "bin" / "agy-bridge"
+
+
+def _load_guard_module():
+    spec = importlib.util.spec_from_file_location("agy_guard_v25_mod", str(GUARD_SCRIPT))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _FakePingUdsServer:
+    """Tiny real AF_UNIX server responding to WarmPoolDaemon ping/status IPC."""
+
+    def __init__(self, sock_path: Path) -> None:
+        self.sock_path = sock_path
+        self._stop = threading.Event()
+        self._sock: Optional[socket.socket] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self.sock_path.exists():
+            self.sock_path.unlink()
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.bind(str(self.sock_path))
+        self._sock.listen(8)
+        self._sock.settimeout(0.1)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        assert self._sock is not None
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                try:
+                    raw = conn.recv(4096).decode("utf-8", errors="replace").strip()
+                    req = json.loads(raw) if raw else {}
+                    op = req.get("op")
+                    if op == "status":
+                        resp = {"ok": True, "running": True, "pid": os.getpid(), "pool_size": 2, "tabs": []}
+                    elif op == "ping":
+                        resp = {"ok": True, "pong": True, "pid": os.getpid()}
+                    else:
+                        resp = {"ok": False, "error": f"Unknown op: {op}"}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                except Exception:
+                    pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        if self.sock_path.exists():
+            try:
+                self.sock_path.unlink()
+            except OSError:
+                pass
+
+
+class _IsolatedEnvMixin:
+    def _setup_isolated_env(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="agy_ap_test_")
+        self.tmp_root = Path(self._tmp.name)
+        self.fake_home = self.tmp_root / "home"
+        self.fake_home.mkdir(parents=True, exist_ok=True)
+        self.bridge_root = self.tmp_root / "bridge_work"
+        self.bridge_root.mkdir(parents=True, exist_ok=True)
+        self.telemetry_dir = self.tmp_root / "telemetry"
+        self.telemetry_dir.mkdir(parents=True, exist_ok=True)
+        self.jobs_dir = self.tmp_root / "jobs"
+        self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self.relay_sock = self.tmp_root / "relay.sock"
+
+        self._saved_env: Dict[str, Optional[str]] = {}
+        overrides = {
+            "HOME": str(self.fake_home),
+            "AGY_GEMINI_BRIDGE_ROOT": str(self.bridge_root),
+            "AGY_BRIDGE_TELEMETRY_DIR": str(self.telemetry_dir),
+            "AGY_BRIDGE_JOBS_DIR": str(self.jobs_dir),
+            "AGY_BRIDGE_RELAY_SOCK": str(self.relay_sock),
+            "AGY_BRIDGE_GUARD_MODE": None,
+            "AGY_BRIDGE_AUTOPILOT": None,
+            "AGY_BRIDGE_EVERYDAY_AUTO": None,
+            "AGY_BRIDGE_BG_DISPATCH": None,
+            "AGY_BRIDGE_AUTO_WARM": None,
+            "AGY_DISABLE_BRIDGE_GUARD_HOOK": None,
+            "AGY_BRIDGE_MOCK_WORKER_REPLY": None,
+            "AGY_BRIDGE_MOCK_WORKER_DELAY_S": None,
+            "AGY_BRIDGE_FORCE_BG_DISPATCH": None,
+        }
+        for k, v in overrides.items():
+            self._saved_env[k] = os.environ.get(k)
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _teardown_isolated_env(self) -> None:
+        for k, v in self._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmp.cleanup()
+
+
+class AutopilotConfigAndSafetyGateTests(_IsolatedEnvMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        self._setup_isolated_env()
+        self.guard = _load_guard_module()
+
+    def tearDown(self) -> None:
+        self._teardown_isolated_env()
+
+    def test_enable_disable_preserves_custom_guard_keys(self) -> None:
+        cfg_path = autopilot.guard_config_path()
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps({"thresholds": {"cum_lines_hard": 2500}, "extra_whitelist_segments": ["/docs/"]}),
+            encoding="utf-8",
+        )
+
+        en = autopilot.autopilot_enable(mode="enforce", everyday=True, background_dispatch=True, warm_daemon=False)
+        self.assertTrue(en["ok"])
+        self.assertTrue(en["autopilot"])
+        self.assertEqual(en["mode"], "enforce")
+
+        disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(disk["thresholds"]["cum_lines_hard"], 2500)
+        self.assertEqual(disk["extra_whitelist_segments"], ["/docs/"])
+        self.assertTrue(disk["autopilot"])
+
+        st = autopilot.autopilot_status()
+        self.assertTrue(st["autopilot"])
+        self.assertEqual(st["mode"], "enforce")
+        self.assertIn("today", st)
+        self.assertEqual(st["today"].get("completed_tasks"), 0)
+
+        dis = autopilot.autopilot_disable(stop_daemon=False)
+        self.assertFalse(dis["autopilot"])
+        self.assertEqual(dis["mode"], "off")
+        disk2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(disk2["thresholds"]["cum_lines_hard"], 2500)
+
+    def test_background_predispatch_safety_matrix(self) -> None:
+        safe_prompts = [
+            "帮我对比一下 Redis 和 Memcached 的优缺点",
+            "讲讲 HTTP/3 QUIC 的核心原理",
+            "Explain how Raft consensus works",
+            "写一份季度 OKR 总结大纲",
+        ]
+        for p in safe_prompts:
+            ok, reason = autopilot.is_safe_for_background_predispatch(p, tier="everyday")
+            self.assertTrue(ok, f"Expected safe for {p!r}, got {reason}")
+
+        unsafe_cases = [
+            ("帮我分析一下 bridge.py 的并发问题", "everyday", "references_local_context"),
+            ("对比一下 /Users/markus/foo.py 和 bar.py 的优缺点", "everyday", "references_local_context"),
+            ("总结一下当前仓库的架构设计", "everyday", "references_local_context"),
+            ("帮我对比一下这个文件的实现方案", "everyday", "references_local_context"),
+            ("Compare API_KEY=sk-1234567890abcdefghijklmnop pros and cons", "everyday", "possible_inline_secret"),
+            ("帮我对比一下 Redis 和 Memcached 的优缺点", "heavy", "not_everyday_tier"),
+            ("x" * 5000, "everyday", "exceeds_max_chars"),
+        ]
+        for p, tier, expected_reason in unsafe_cases:
+            ok, reason = autopilot.is_safe_for_background_predispatch(p, tier=tier)
+            self.assertFalse(ok, f"Expected unsafe for {p!r}")
+            self.assertEqual(reason, expected_reason)
+
+    def test_autopilot_defaults_to_on_and_probe_matches_real_op_protocol(self) -> None:
+        # Fresh config without guard.json defaults autopilot to True
+        cfg = autopilot.load_autopilot_config()
+        self.assertTrue(cfg["autopilot"])
+        self.assertEqual(cfg["mode"], "advisory")
+
+        # Verify probe_warm_daemon speaks {"op": "ping"} and {"op": "status"} cleanly
+        uds = _FakePingUdsServer(self.relay_sock)
+        uds.start()
+        try:
+            ok_ping, info_ping = autopilot.probe_warm_daemon(self.relay_sock, want_status=False)
+            self.assertTrue(ok_ping, info_ping)
+            self.assertTrue(info_ping.get("pong"))
+
+            ok_st, info_st = autopilot.probe_warm_daemon(self.relay_sock, want_status=True)
+            self.assertTrue(ok_st, info_st)
+            self.assertTrue(info_st.get("running"))
+            self.assertEqual(info_st.get("pool_size"), 2)
+        finally:
+            uds.stop()
+
+    def test_slash_commands_never_trigger_prompt_nudge(self) -> None:
+        for cmd in ("/bridge on", "/bridge off", "/bridge status", "/bridge-usage", "/bridge 对比一下 Redis 和 Memcached", "/swarm", "/compact"):
+            res = self.guard.classify_prompt_intent(cmd, everyday=True)
+            self.assertFalse(res["would_nudge"], f"Slash command triggered nudge: {cmd!r} -> {res}")
+            self.assertEqual(res["signals"], ["slash_command"])
+
+
+class BackgroundJobLifecycleRealSubprocessTests(_IsolatedEnvMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        self._setup_isolated_env()
+
+    def tearDown(self) -> None:
+        self._teardown_isolated_env()
+
+    def test_spawn_dedup_wait_and_list(self) -> None:
+        os.environ["AGY_BRIDGE_MOCK_WORKER_REPLY"] = "# Result\nRedis vs Memcached summary from warm pool."
+        os.environ["AGY_BRIDGE_MOCK_WORKER_DELAY_S"] = "0.15"
+
+        d1 = autopilot.spawn_background_job(
+            prompt="帮我对比一下 Redis 和 Memcached 的优缺点",
+            title="Redis vs Memcached",
+            source="autopilot_hook",
+            synthetic=True,
+        )
+        self.assertTrue(d1["dispatched"])
+        self.assertFalse(d1["deduplicated"])
+        job_id = d1["job_id"]
+
+        # Same prompt within dedup window returns same job_id without spawning duplicate
+        d2 = autopilot.spawn_background_job(
+            prompt="帮我对比一下 Redis 和 Memcached 的优缺点",
+            title="Redis vs Memcached",
+            source="autopilot_hook",
+            synthetic=True,
+        )
+        self.assertTrue(d2["dispatched"])
+        self.assertTrue(d2["deduplicated"])
+        self.assertEqual(d2["job_id"], job_id)
+
+        waited = autopilot.wait_job(job_id, timeout_s=10.0, poll_interval=0.05)
+        self.assertTrue(waited["ok"], waited)
+        self.assertEqual(waited["status"], "done")
+        self.assertIn("Redis vs Memcached summary", waited["result_text"])
+        self.assertEqual(waited["channel"], "mock-warm-pool")
+
+        listed = autopilot.list_jobs(limit=10)
+        self.assertTrue(any(j["job_id"] == job_id and j["status"] == "done" for j in listed))
+
+    def test_concurrency_cap_and_cancel_live_worker(self) -> None:
+        os.environ["AGY_BRIDGE_MOCK_WORKER_REPLY"] = "slow reply"
+        os.environ["AGY_BRIDGE_MOCK_WORKER_DELAY_S"] = "4.0"
+
+        j1 = autopilot.spawn_background_job(prompt="Question alpha", dedup_window_s=0)
+        j2 = autopilot.spawn_background_job(prompt="Question beta", dedup_window_s=0)
+        self.assertTrue(j1["dispatched"])
+        self.assertTrue(j2["dispatched"])
+
+        # Default max_concurrent_bg_jobs is 2 -> 3rd job must hit concurrency_cap cleanly
+        j3 = autopilot.spawn_background_job(prompt="Question gamma", dedup_window_s=0)
+        self.assertFalse(j3["dispatched"])
+        self.assertEqual(j3["reason"], "concurrency_cap")
+
+        # Cancel both live workers
+        c1 = autopilot.cancel_job(j1["job_id"])
+        c2 = autopilot.cancel_job(j2["job_id"])
+        self.assertTrue(c1["ok"])
+        self.assertEqual(c1["status"], "cancelled")
+        self.assertTrue(c2["ok"])
+        self.assertEqual(c2["status"], "cancelled")
+
+
+class AutopilotHooksEndToEndTests(_IsolatedEnvMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        self._setup_isolated_env()
+        self.guard = _load_guard_module()
+        self.uds = _FakePingUdsServer(self.relay_sock)
+        self.uds.start()
+
+    def tearDown(self) -> None:
+        self.uds.stop()
+        self._teardown_isolated_env()
+
+    def test_session_start_banner_only_when_autopilot_enabled(self) -> None:
+        # Default guard.json (advisory, autopilot absent/False) -> returns {}
+        autopilot.save_guard_config_patch({"mode": "advisory", "autopilot": False})
+        r_off = self.guard.evaluate_hook("agy", "SessionStart", {"conversationId": "c-off", "cwd": str(self.tmp_root)})
+        self.assertEqual(r_off, {})
+
+        # Enable autopilot -> injects concise status banner with warm-pool=ready
+        autopilot.autopilot_enable(mode="advisory", everyday=True, background_dispatch=True, warm_daemon=False)
+        r_on = self.guard.evaluate_hook("agy", "SessionStart", {"conversationId": "c-on", "cwd": str(self.tmp_root)})
+        self.assertIn("injectSteps", r_on)
+        msg = r_on["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("autopilot: ON", msg)
+        self.assertIn("warm-pool=ready", msg)
+
+    def test_preinvocation_speculative_bg_dispatch_and_mcp_post_tool_conversion(self) -> None:
+        os.environ["AGY_BRIDGE_MOCK_WORKER_REPLY"] = "Autopilot Web Gemini answer for QUIC vs TCP."
+        autopilot.autopilot_enable(mode="advisory", everyday=True, background_dispatch=True, warm_daemon=False)
+
+        payload_everyday = {
+            "conversationId": "conv-bg-1",
+            "cwd": str(self.tmp_root),
+            "lastUserInput": "讲讲 HTTP/3 QUIC 和 TCP 的核心区别是什么",
+        }
+        res = self.guard.evaluate_hook("agy", "PreInvocation", payload_everyday)
+        self.assertIn("injectSteps", res)
+        msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("ALREADY RUNNING", msg)
+        self.assertIn("mcp_agy-gemini-bridge_bridge_jobs", msg)
+
+        m = re.search(r"job_id=\"(bg-[A-Za-z0-9_-]+)\"", msg)
+        self.assertIsNotNone(m, f"Expected job_id in injected message: {msg}")
+        job_id = m.group(1)
+
+        # Wait for the real background worker spawned by the hook!
+        waited = autopilot.wait_job(job_id, timeout_s=10.0, poll_interval=0.05)
+        self.assertTrue(waited["ok"], waited)
+        self.assertIn("QUIC vs TCP", waited["result_text"])
+
+        # Simulate AGY calling native MCP tool mcp_agy-gemini-bridge_bridge_jobs(action="wait")
+        self.guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {
+                "conversationId": "conv-bg-1",
+                "cwd": str(self.tmp_root),
+                "toolCall": {
+                    "id": "call-wait-1",
+                    "name": "mcp_agy-gemini-bridge_bridge_jobs",
+                    "args": {"action": "wait", "job_id": job_id},
+                },
+            },
+        )
+
+        # Local-file everyday prompt must NOT blind-dispatch; must nudge mcp_agy-gemini-bridge_bridge_run
+        payload_local = {
+            "conversationId": "conv-bg-2",
+            "cwd": str(self.tmp_root),
+            "lastUserInput": "帮我分析一下 bridge.py 的优缺点",
+        }
+        res_local = self.guard.evaluate_hook("agy", "PreInvocation", payload_local)
+        msg_local = res_local["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertNotIn("ALREADY RUNNING", msg_local)
+        self.assertIn("mcp_agy-gemini-bridge_bridge_run", msg_local)
+
+        # Simulate AGY calling native MCP bridge_run synchronously
+        self.guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {
+                "conversationId": "conv-bg-2",
+                "cwd": str(self.tmp_root),
+                "toolCall": {
+                    "id": "call-run-2",
+                    "name": "mcp_agy-gemini-bridge_bridge_run",
+                    "args": {"prompt": "分析 bridge.py", "files": "bridge.py"},
+                },
+            },
+        )
+
+        # Verify usage_report captures both triggers, background_dispatched_triggers=1, and 100% conversion!
+        rep = usage_report.build_usage_report(self.bridge_root, days=14, include_synthetic=True)
+        trig = rep["auto_triggers"]
+        self.assertEqual(trig["everyday_triggers"], 2)
+        self.assertEqual(trig["background_dispatched_triggers"], 1)
+        self.assertEqual(trig["triggers_followed"], 2)
+        self.assertEqual(trig["conversion_rate_pct"], 100.0)
+
+
+class StdioMcpServerRealSubprocessTests(_IsolatedEnvMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        self._setup_isolated_env()
+
+    def tearDown(self) -> None:
+        self._teardown_isolated_env()
+
+    def _spawn_mcp(self, extra_env: Optional[Dict[str, str]] = None) -> subprocess.Popen:
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.Popen(
+            [sys.executable, "-B", str(MCP_SERVER_SCRIPT)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+
+    def _send_ndjson(self, proc: subprocess.Popen, obj: Dict[str, Any]) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+
+    def _recv_ndjson(self, proc: subprocess.Popen) -> Dict[str, Any]:
+        assert proc.stdout is not None
+        line = proc.stdout.readline()
+        self.assertTrue(line, "MCP server closed stdout unexpectedly")
+        return json.loads(line.decode("utf-8"))
+
+    def test_ndjson_full_tool_lifecycle(self) -> None:
+        proc = self._spawn_mcp({
+            "AGY_BRIDGE_MOCK_WORKER_REPLY": "MCP background job answer: OK!",
+            "AGY_BRIDGE_MOCK_WORKER_DELAY_S": "0.1",
+        })
+        try:
+            # 1. initialize
+            self._send_ndjson(proc, {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "agy-cli", "version": "1.5.22"}},
+            })
+            r1 = self._recv_ndjson(proc)
+            self.assertEqual(r1["id"], 1)
+            self.assertEqual(r1["result"]["protocolVersion"], "2025-03-26")
+            self.assertEqual(r1["result"]["serverInfo"]["name"], "agy-gemini-bridge")
+
+            # notification (no reply)
+            self._send_ndjson(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+            # 2. ping & tools/list
+            self._send_ndjson(proc, {"jsonrpc": "2.0", "id": 2, "method": "ping"})
+            self.assertEqual(self._recv_ndjson(proc)["result"], {})
+
+            self._send_ndjson(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+            r3 = self._recv_ndjson(proc)
+            tool_names = [t["name"] for t in r3["result"]["tools"]]
+            self.assertEqual(tool_names, ["autopilot", "run", "jobs", "usage"])
+
+            # 3. autopilot on (no warm launch in unit test)
+            self._send_ndjson(proc, {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "autopilot", "arguments": {"action": "on", "warm_daemon": False}},
+            })
+            r4 = self._recv_ndjson(proc)
+            self.assertFalse(r4["result"]["isError"])
+            d4 = json.loads(r4["result"]["content"][0]["text"])
+            self.assertTrue(d4["autopilot"])
+            self.assertEqual(d4["mode"], "advisory")
+
+            # 4. run(background=True) -> immediate job_id
+            self._send_ndjson(proc, {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "run", "arguments": {"prompt": "Compare SQLite vs DuckDB", "background": True}},
+            })
+            r5 = self._recv_ndjson(proc)
+            self.assertFalse(r5["result"]["isError"])
+            d5 = json.loads(r5["result"]["content"][0]["text"])
+            self.assertTrue(d5["dispatched"])
+            job_id = d5["job_id"]
+
+            # 5. jobs(wait) -> retrieves completed Markdown
+            self._send_ndjson(proc, {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "jobs", "arguments": {"action": "wait", "job_id": job_id, "timeout_seconds": 10}},
+            })
+            r6 = self._recv_ndjson(proc)
+            self.assertFalse(r6["result"]["isError"])
+            self.assertIn("MCP background job answer: OK!", r6["result"]["content"][0]["text"])
+
+            # 6. usage (both summary & json)
+            self._send_ndjson(proc, {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "usage", "arguments": {"days": 14, "format": "summary"}},
+            })
+            r7 = self._recv_ndjson(proc)
+            self.assertFalse(r7["result"]["isError"])
+            self.assertIn("AGY <-> Gemini Bridge Usage", r7["result"]["content"][0]["text"])
+
+            # 7. unknown tool returns JSON-RPC -32602 without killing server
+            self._send_ndjson(proc, {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {"name": "nonexistent", "arguments": {}},
+            })
+            r8 = self._recv_ndjson(proc)
+            self.assertEqual(r8["error"]["code"], -32602)
+
+            # 8. autopilot off
+            self._send_ndjson(proc, {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "autopilot", "arguments": {"action": "off"}},
+            })
+            r9 = self._recv_ndjson(proc)
+            self.assertFalse(r9["result"]["isError"])
+            self.assertFalse(json.loads(r9["result"]["content"][0]["text"])["autopilot"])
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            proc.wait(timeout=5)
+            self.assertEqual(proc.returncode, 0)
+
+    def test_content_length_framing(self) -> None:
+        proc = self._spawn_mcp()
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            body = json.dumps({"jsonrpc": "2.0", "id": 10, "method": "ping"}).encode("utf-8")
+            proc.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+            proc.stdin.flush()
+
+            hdr = proc.stdout.readline().decode("ascii")
+            self.assertTrue(hdr.lower().startswith("content-length:"), hdr)
+            cl = int(hdr.split(":", 1)[1].strip())
+            blank = proc.stdout.readline()
+            self.assertEqual(blank, b"\r\n")
+            reply = json.loads(proc.stdout.read(cl).decode("utf-8"))
+            self.assertEqual(reply["id"], 10)
+            self.assertEqual(reply["result"], {})
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            proc.wait(timeout=5)
+            self.assertEqual(proc.returncode, 0)
+
+
+class BridgeCliAutopilotAndJobsSubprocessTests(_IsolatedEnvMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        self._setup_isolated_env()
+
+    def tearDown(self) -> None:
+        self._teardown_isolated_env()
+
+    def test_cli_autopilot_and_jobs_roundtrip(self) -> None:
+        env = os.environ.copy()
+        for args in (
+            ["--no-sync", "autopilot", "on", "--mode", "advisory", "--no-warm"],
+            ["--no-sync", "autopilot", "status"],
+            ["--no-sync", "jobs", "list"],
+            ["--no-sync", "autopilot", "off"],
+        ):
+            proc = subprocess.run(
+                [str(BRIDGE_BIN), *args],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, f"args={args} stderr={proc.stderr}")
+            parsed = json.loads(proc.stdout)
+            self.assertTrue(parsed.get("ok"), parsed)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""CLI usage, token accounting, and AGY auto-trigger reporting (`bridge-usage` / `agy-bridge usage`)."""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import analytics
+
+LOCAL_LLM_CHANNELS = frozenset({"local-llm", "local_llm"})
+TRIGGER_ACTIONS = frozenset({"nudge", "would_deny", "deny"})
+READ_BUDGET_REASONS = frozenset({
+    "large_file_budget_reached",
+    "cumulative_budget_soft",
+    "cumulative_budget_reached",
+})
+
+
+def _fmt_int(val: int) -> str:
+    return f"{int(val):,}"
+
+
+def _fmt_tokens(val: int) -> str:
+    n = int(val)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return round(float(sorted_vals[0]), 3)
+    k = (len(sorted_vals) - 1) * (pct / 100.0)
+    f = math.floor(k)
+    c = math.ceil(k)
+    if f == c:
+        return round(float(sorted_vals[int(k)]), 3)
+    d0 = sorted_vals[f] * (c - k)
+    d1 = sorted_vals[c] * (k - f)
+    return round(float(d0 + d1), 3)
+
+
+def _date_in_window(date_str: str, *, since_date: Optional[str], today_only: bool, today_str: str) -> bool:
+    if not date_str:
+        return True
+    if today_only:
+        return date_str == today_str
+    if since_date:
+        return date_str >= since_date
+    return True
+
+
+def _event_date_str(ev: Dict[str, Any], fallback: str) -> str:
+    dl = str(ev.get("date_local") or "").strip()
+    if len(dl) >= 10:
+        return dl[:10]
+    ts = str(ev.get("ts_utc") or "").strip()
+    if len(ts) >= 10:
+        return ts[:10]
+    return fallback
+
+
+def _summarize_auto_triggers(
+    telemetry_dir: Path,
+    *,
+    days: int,
+    today_only: bool,
+    today_str: str,
+    since_date: Optional[str],
+    include_synthetic: bool,
+) -> Dict[str, Any]:
+    raw_events, _meta = analytics._read_guard_funnel_files(telemetry_dir)
+
+    decisions: List[Dict[str, Any]] = []
+    started_eps: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    collected_eps: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    stop_uncollected = 0
+    triggers_by_day: Dict[str, int] = {}
+    followed_by_day: Dict[str, int] = {}
+
+    for ev in raw_events:
+        if bool(ev.get("synthetic")) and not include_synthetic:
+            continue
+        dstr = _event_date_str(ev, today_str)
+        if not _date_in_window(dstr, since_date=since_date, today_only=today_only, today_str=today_str):
+            continue
+        etype = str(ev.get("event_type") or ev.get("event") or "").strip().lower()
+        sess = str(ev.get("session_hash") or ev.get("session_key") or ev.get("conversation_hash") or ev.get("workspace_hash") or "")
+        ep = int(ev.get("episode_id") or 1)
+        ep_key = (sess, ep)
+
+        if etype == "guard_decision":
+            decisions.append(ev)
+        elif etype == "bridge_started":
+            started_eps[ep_key] = ev
+        elif etype == "bridge_collected":
+            collected_eps[ep_key] = ev
+        elif etype == "stop_audit" and str(ev.get("status") or "") == "pack_or_relay_uncollected":
+            stop_uncollected += 1
+
+    by_reason: Dict[str, int] = {}
+    by_action: Dict[str, int] = {}
+    triggered_decision_ids: Dict[str, str] = {}
+    triggered_episodes: Dict[Tuple[str, int], str] = {}
+    total_triggers = 0
+    everyday_triggers = 0
+    heavy_triggers = 0
+    read_budget_triggers = 0
+    background_dispatched_triggers = 0
+    override_count = 0
+
+    for dec in decisions:
+        action = str(dec.get("action") or "none").strip().lower()
+        reason = str(dec.get("reason") or "below_threshold").strip().lower()
+        dstr = _event_date_str(dec, today_str)
+        if reason == "override_local_only":
+            override_count += 1
+        if action in TRIGGER_ACTIONS:
+            total_triggers += 1
+            by_action[action] = by_action.get(action, 0) + 1
+            by_reason[reason] = by_reason.get(reason, 0) + 1
+            triggers_by_day[dstr] = triggers_by_day.get(dstr, 0) + 1
+            if bool(dec.get("background_dispatched")):
+                background_dispatched_triggers += 1
+            if reason == "everyday_intent_prompt":
+                everyday_triggers += 1
+            elif reason == "heavy_intent_prompt":
+                heavy_triggers += 1
+            elif reason in READ_BUDGET_REASONS:
+                read_budget_triggers += 1
+            did = str(dec.get("decision_id") or "").strip()
+            if did:
+                triggered_decision_ids[did] = dstr
+            sess = str(dec.get("session_hash") or dec.get("session_key") or dec.get("conversation_hash") or dec.get("workspace_hash") or "")
+            ep = int(dec.get("episode_id") or 1)
+            triggered_episodes[(sess, ep)] = dstr
+
+    followed_episodes: set[Tuple[str, int]] = set()
+    for ep_key, ev in list(started_eps.items()) + list(collected_eps.items()):
+        last_did = str(ev.get("last_decision_id") or "").strip()
+        if last_did and last_did in triggered_decision_ids:
+            if ep_key not in followed_episodes:
+                followed_episodes.add(ep_key)
+                dstr = triggered_decision_ids[last_did]
+                followed_by_day[dstr] = followed_by_day.get(dstr, 0) + 1
+        elif ep_key in triggered_episodes:
+            if ep_key not in followed_episodes:
+                followed_episodes.add(ep_key)
+                dstr = triggered_episodes[ep_key]
+                followed_by_day[dstr] = followed_by_day.get(dstr, 0) + 1
+
+    triggers_followed = len(followed_episodes)
+    # Cap denominator on distinct triggered episodes when multiple nudges occur in one episode,
+    # while also exposing raw trigger_events vs episode conversion cleanly.
+    distinct_triggered_episodes = len(triggered_episodes)
+    conv_denom = distinct_triggered_episodes if distinct_triggered_episodes > 0 else total_triggers
+    conversion_pct = round(100.0 * triggers_followed / conv_denom, 1) if conv_denom > 0 else 0.0
+
+    return {
+        "total_guard_checks": len(decisions),
+        "total_triggers": total_triggers,
+        "distinct_triggered_episodes": distinct_triggered_episodes,
+        "everyday_triggers": everyday_triggers,
+        "heavy_triggers": heavy_triggers,
+        "read_budget_triggers": read_budget_triggers,
+        "background_dispatched_triggers": background_dispatched_triggers,
+        "override_local_only_count": override_count,
+        "by_reason": by_reason,
+        "by_action": by_action,
+        "episodes_started": len(started_eps),
+        "episodes_collected": len(collected_eps),
+        "triggers_followed": triggers_followed,
+        "conversion_rate_pct": min(100.0, conversion_pct),
+        "stop_uncollected_count": stop_uncollected,
+        "triggers_by_day": triggers_by_day,
+        "followed_by_day": followed_by_day,
+    }
+
+
+def _aggregate_group(tasks: Sequence[Dict[str, Any]], key: str) -> Dict[str, Dict[str, Any]]:
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for t in tasks:
+        val = str(t.get(key) or "unspecified").strip() or "unspecified"
+        buckets.setdefault(val, []).append(t)
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for name, items in sorted(buckets.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        in_tok = sum(int(x.get("raw_input_tokens_est") or 0) for x in items)
+        out_tok = sum(int(x.get("condensed_result_tokens_est") or 0) for x in items)
+        saved_4x = sum(int(x.get("compounded_tokens_saved_est") or 0) for x in items)
+        lats = [float(x.get("latency_s") or 0.0) for x in items if float(x.get("latency_s") or 0.0) > 0]
+        out[name] = {
+            "tasks": len(items),
+            "bridge_input_tokens_est": in_tok,
+            "bridge_output_tokens_est": out_tok,
+            "bridge_total_tokens_est": in_tok + out_tok,
+            "agy_saved_4x_est": saved_4x,
+            "avg_latency_s": round(sum(lats) / len(lats), 3) if lats else 0.0,
+        }
+    return out
+
+
+def build_usage_report(
+    bridge_root: Path,
+    *,
+    days: int = 14,
+    today_only: bool = False,
+    include_synthetic: bool = False,
+    model_filter: Optional[str] = None,
+    channel_filter: Optional[str] = None,
+    task_type_filter: Optional[str] = None,
+    include_uncollected: bool = False,
+) -> Dict[str, Any]:
+    """Build consolidated bridge invocation, token consumption, AGY savings, and auto-trigger report."""
+    telemetry_dir = analytics.resolve_telemetry_dir(bridge_root)
+    today_str = analytics._local_today_str()
+    since_date: Optional[str] = None
+    if today_only:
+        since_date = today_str
+    elif days > 0:
+        since_dt = datetime.now(timezone.utc) - timedelta(days=max(1, int(days)) - 1)
+        since_date = since_dt.strftime("%Y-%m-%d")
+
+    events_path = telemetry_dir / "offload_events.jsonl"
+    all_raw_events = analytics._read_events(events_path)
+
+    synthetic_excluded = 0
+    window_events: List[Dict[str, Any]] = []
+    by_event_type: Dict[str, int] = {}
+    warm_pool_events = 0
+    fast_run_events = 0
+
+    for ev in all_raw_events:
+        is_syn = bool(ev.get("synthetic"))
+        dstr = str(ev.get("date_local") or "").strip()
+        if not dstr:
+            ts = str(ev.get("ts_utc") or "")
+            dstr = ts[:10] if len(ts) >= 10 else today_str
+        if not _date_in_window(dstr, since_date=since_date, today_only=today_only, today_str=today_str):
+            continue
+        if is_syn and not include_synthetic:
+            synthetic_excluded += 1
+            continue
+        window_events.append(ev)
+        et = str(ev.get("event_type") or "unknown").strip().lower()
+        by_event_type[et] = by_event_type.get(et, 0) + 1
+        note = str(ev.get("note") or "")
+        if "warm=True" in note or str(ev.get("channel") or "") == "ego-browser-warm":
+            warm_pool_events += 1
+        if "fast_run" in note:
+            fast_run_events += 1
+
+    # Exclude non-execution metadata events (like standalone handoff) from Gemini task dedup
+    exec_events = [e for e in window_events if str(e.get("event_type") or "").lower() != "handoff"]
+    tasks, pending_pack_only = analytics._deduplicate_task_events(
+        exec_events,
+        include_uncollected=include_uncollected,
+    )
+
+    if model_filter:
+        mf = model_filter.strip().lower()
+        tasks = [t for t in tasks if mf in str(t.get("web_model") or "").lower()]
+    if channel_filter:
+        cf = channel_filter.strip().lower()
+        tasks = [t for t in tasks if cf in str(t.get("channel") or "").lower()]
+    if task_type_filter:
+        tf = task_type_filter.strip().lower()
+        tasks = [t for t in tasks if tf in str(t.get("task_type") or "").lower()]
+
+    in_tokens = sum(int(t.get("raw_input_tokens_est") or 0) for t in tasks)
+    out_tokens = sum(int(t.get("condensed_result_tokens_est") or 0) for t in tasks)
+    total_bridge_tokens = in_tokens + out_tokens
+
+    local_tokens = 0
+    web_tokens = 0
+    for t in tasks:
+        tok = int(t.get("raw_input_tokens_est") or 0) + int(t.get("condensed_result_tokens_est") or 0)
+        ch = str(t.get("channel") or "").strip().lower()
+        if ch in LOCAL_LLM_CHANNELS:
+            local_tokens += tok
+        else:
+            web_tokens += tok
+
+    direct_saved = sum(int(t.get("direct_tokens_saved_est") or 0) for t in tasks)
+    compounded_saved = sum(int(t.get("compounded_tokens_saved_est") or 0) for t in tasks)
+    h_usd_4x = round(sum(float(t.get("hydrogen_equiv_usd_4x") or 0.0) for t in tasks), 4)
+    n_usd_4x = round(sum(float(t.get("neon_equiv_usd_4x") or 0.0) for t in tasks), 4)
+    avg_ratio = round(in_tokens / max(1, out_tokens), 2) if out_tokens > 0 else 0.0
+
+    lats = sorted(float(t.get("latency_s") or 0.0) for t in tasks if float(t.get("latency_s") or 0.0) > 0)
+    latency_stats = {
+        "samples": len(lats),
+        "avg_s": round(sum(lats) / len(lats), 3) if lats else 0.0,
+        "p50_s": _percentile(lats, 50),
+        "p95_s": _percentile(lats, 95),
+        "min_s": round(lats[0], 3) if lats else 0.0,
+        "max_s": round(lats[-1], 3) if lats else 0.0,
+    }
+
+    auto_triggers = _summarize_auto_triggers(
+        telemetry_dir,
+        days=days,
+        today_only=today_only,
+        today_str=today_str,
+        since_date=since_date,
+        include_synthetic=include_synthetic,
+    )
+
+    by_day_map: Dict[str, Dict[str, Any]] = {}
+    for t in tasks:
+        d = str(t.get("date_local") or today_str)
+        row = by_day_map.setdefault(
+            d,
+            {
+                "date": d,
+                "tasks": 0,
+                "bridge_input_tokens_est": 0,
+                "bridge_output_tokens_est": 0,
+                "bridge_total_tokens_est": 0,
+                "agy_saved_4x_est": 0,
+                "triggers": 0,
+                "followed": 0,
+            },
+        )
+        t_in = int(t.get("raw_input_tokens_est") or 0)
+        t_out = int(t.get("condensed_result_tokens_est") or 0)
+        row["tasks"] += 1
+        row["bridge_input_tokens_est"] += t_in
+        row["bridge_output_tokens_est"] += t_out
+        row["bridge_total_tokens_est"] += t_in + t_out
+        row["agy_saved_4x_est"] += int(t.get("compounded_tokens_saved_est") or 0)
+
+    for d, cnt in auto_triggers["triggers_by_day"].items():
+        row = by_day_map.setdefault(
+            d,
+            {
+                "date": d,
+                "tasks": 0,
+                "bridge_input_tokens_est": 0,
+                "bridge_output_tokens_est": 0,
+                "bridge_total_tokens_est": 0,
+                "agy_saved_4x_est": 0,
+                "triggers": 0,
+                "followed": 0,
+            },
+        )
+        row["triggers"] += cnt
+    for d, cnt in auto_triggers["followed_by_day"].items():
+        if d in by_day_map:
+            by_day_map[d]["followed"] += cnt
+
+    by_day = [by_day_map[k] for k in sorted(by_day_map.keys())]
+
+    return {
+        "status": "OK",
+        "command": "usage",
+        "telemetry_dir": str(telemetry_dir),
+        "window": {
+            "days": 1 if today_only else int(days),
+            "today_only": bool(today_only),
+            "since_date": since_date,
+            "until_date": today_str,
+            "include_synthetic": bool(include_synthetic),
+            "synthetic_events_excluded": synthetic_excluded,
+        },
+        "invocations": {
+            "total_raw_events": len(window_events),
+            "completed_tasks": len(tasks),
+            "pending_pack_only": pending_pack_only,
+            "handoff_count": by_event_type.get("handoff", 0),
+            "fast_run_count": fast_run_events,
+            "warm_pool_hits": warm_pool_events,
+            "by_event_type": by_event_type,
+        },
+        "bridge_tokens": {
+            "input_tokens_est": in_tokens,
+            "output_tokens_est": out_tokens,
+            "total_tokens_est": total_bridge_tokens,
+            "web_gemini_tokens_est": web_tokens,
+            "local_llm_tokens_est": local_tokens,
+        },
+        "agy_savings": {
+            "direct_tokens_saved_est": direct_saved,
+            "compounded_tokens_saved_est": compounded_saved,
+            "avg_compression_ratio": avg_ratio,
+            "hydrogen_equiv_usd_4x": h_usd_4x,
+            "neon_equiv_usd_4x": n_usd_4x,
+        },
+        "latency": latency_stats,
+        "auto_triggers": {
+            k: v for k, v in auto_triggers.items() if k not in ("triggers_by_day", "followed_by_day")
+        },
+        "by_channel": _aggregate_group(tasks, "channel"),
+        "by_model": _aggregate_group(tasks, "web_model"),
+        "by_task_type": _aggregate_group(tasks, "task_type"),
+        "by_day": by_day,
+    }
+
+
+def render_usage_terminal(report: Dict[str, Any]) -> str:
+    """Render a concise, zero-emoji terminal usage report (ccusage-style)."""
+    win = report["window"]
+    inv = report["invocations"]
+    bt = report["bridge_tokens"]
+    sav = report["agy_savings"]
+    lat = report["latency"]
+    trig = report["auto_triggers"]
+
+    scope_label = (
+        f"today ({win['until_date']})"
+        if win["today_only"]
+        else (f"last {win['days']}d ({win['since_date']}..{win['until_date']})" if win["days"] > 0 else "all-time")
+    )
+    syn_label = "including synthetic" if win["include_synthetic"] else f"real only ({win['synthetic_events_excluded']} synthetic excluded)"
+
+    lines: List[str] = [
+        f"AGY <-> Gemini Bridge Usage ({scope_label} | {syn_label})",
+        "=" * 74,
+        "1. Invocations & Latency",
+        f"   Completed Tasks : {_fmt_int(inv['completed_tasks'])}  (raw events: {_fmt_int(inv['total_raw_events'])}, fast-run: {_fmt_int(inv['fast_run_count'])}, warm hits: {_fmt_int(inv['warm_pool_hits'])}, handoffs: {_fmt_int(inv['handoff_count'])})",
+        f"   Latency (s)     : avg={lat['avg_s']}s  p50={lat['p50_s']}s  p95={lat['p95_s']}s  (n={lat['samples']})",
+        "",
+        "2. Bridge Token Consumption vs. AGY Savings",
+        f"   Bridge Consumed : {_fmt_tokens(bt['total_tokens_est'])} ({_fmt_int(bt['total_tokens_est'])})  [in: {_fmt_tokens(bt['input_tokens_est'])}, out: {_fmt_tokens(bt['output_tokens_est'])}]",
+        f"   Quota Split     : Web Gemini {_fmt_tokens(bt['web_gemini_tokens_est'])} | Local :11435 (0 cloud) {_fmt_tokens(bt['local_llm_tokens_est'])}",
+        f"   AGY Net Saved   : 1x {_fmt_tokens(sav['direct_tokens_saved_est'])} | 4x {_fmt_tokens(sav['compounded_tokens_saved_est'])} (compression {sav['avg_compression_ratio']}x)",
+        f"   Est. AGY Value  : Hydrogen 4x ~${sav['hydrogen_equiv_usd_4x']:.2f} | Neon 4x ~${sav['neon_equiv_usd_4x']:.2f}",
+        "",
+        "3. AGY Auto-Trigger Funnel (Guard Hooks)",
+        f"   Guard Checks    : {_fmt_int(trig['total_guard_checks'])}  | Auto-Triggers: {_fmt_int(trig['total_triggers'])} (everyday={trig['everyday_triggers']}, heavy={trig['heavy_triggers']}, read-budget={trig['read_budget_triggers']}, bg-dispatched={trig.get('background_dispatched_triggers', 0)})",
+        f"   Auto-Offloads   : followed={trig['triggers_followed']} / {trig['distinct_triggered_episodes']} episodes ({trig['conversion_rate_pct']}%) | started={trig['episodes_started']} collected={trig['episodes_collected']} | overrides={trig['override_local_only_count']}",
+    ]
+
+    if report["by_channel"]:
+        lines.extend(["", "4. By Channel", f"   {'Channel':<22} {'Tasks':>6} {'BridgeTok':>11} {'AGYSaved4x':>12} {'AvgLat':>8}"])
+        for name, row in report["by_channel"].items():
+            lines.append(
+                f"   {name:<22} {row['tasks']:>6} {_fmt_tokens(row['bridge_total_tokens_est']):>11} {_fmt_tokens(row['agy_saved_4x_est']):>12} {row['avg_latency_s']:>7.2f}s"
+            )
+
+    if report["by_model"]:
+        lines.extend(["", "5. By Model", f"   {'Model':<22} {'Tasks':>6} {'BridgeTok':>11} {'AGYSaved4x':>12} {'AvgLat':>8}"])
+        for name, row in report["by_model"].items():
+            lines.append(
+                f"   {name:<22} {row['tasks']:>6} {_fmt_tokens(row['bridge_total_tokens_est']):>11} {_fmt_tokens(row['agy_saved_4x_est']):>12} {row['avg_latency_s']:>7.2f}s"
+            )
+
+    if report["by_day"]:
+        lines.extend(["", "6. Daily Trend (Recent)", f"   {'Date':<12} {'Tasks':>6} {'BridgeTok':>11} {'AGYSaved4x':>12} {'Triggers':>9} {'Followed':>9}"])
+        for row in report["by_day"][-14:]:
+            lines.append(
+                f"   {row['date']:<12} {row['tasks']:>6} {_fmt_tokens(row['bridge_total_tokens_est']):>11} {_fmt_tokens(row['agy_saved_4x_est']):>12} {row['triggers']:>9} {row['followed']:>9}"
+            )
+
+    return "\n".join(lines) + "\n"

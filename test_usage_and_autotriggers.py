@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""Deep test suite for everyday/heavy AGY auto-triggers, bridge-usage token accounting, and real UDS WarmPoolDaemon IPC."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(REPO_ROOT))
+
+import analytics  # noqa: E402
+import bridge  # noqa: E402
+import guard_ops  # noqa: E402
+import relay_daemon  # noqa: E402
+import usage_report  # noqa: E402
+
+
+def _load_agy_guard():
+    script = REPO_ROOT / "plugins" / "agy-gemini-bridge" / "scripts" / "agy_guard.py"
+    spec = importlib.util.spec_from_file_location("agy_guard_test_mod", str(script))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+agy_guard = _load_agy_guard()
+
+
+def _write_lines(path: Path, count: int) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(f"line_{i} = {i}" for i in range(count)) + "\n", encoding="utf-8")
+    return path
+
+
+class EverydayAndHeavyAutoTriggerMatrixTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.home_dir = self.tmp / "home"
+        self.work_dir = self.tmp / "workspace"
+        self.bridge_root = self.tmp / "bridge_work"
+        self.telem_dir = self.tmp / "telemetry"
+        for d in (self.home_dir, self.work_dir, self.bridge_root, self.telem_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home_dir),
+                "AGY_GEMINI_BRIDGE_ROOT": str(self.bridge_root),
+                "AGY_BRIDGE_TELEMETRY_DIR": str(self.telem_dir),
+                "AGY_BRIDGE_GUARD_MODE": "advisory",
+                "AGY_BRIDGE_EVERYDAY_AUTO": "1",
+                "AGY_BRIDGE_SYNTHETIC": "0",
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def test_everyday_and_heavy_trigger_recall_100pct_and_zero_false_positives(self) -> None:
+        everyday_prompts = [
+            "帮我对比一下 Redis 和 Memcached 的优缺点",
+            "技术选型：Go 和 Rust 写轻量代理怎么选？",
+            "讲讲原理：HTTP/3 QUIC 为什么比 TCP 快？",
+            "评估一下这个缓存方案可行吗？",
+            "帮我调研一下目前主流的开源向量数据库",
+            "帮我总结一下分布式事务的两阶段提交和 Saga 模式",
+            "头脑风暴一下 AI Agent 变现的 5 个方向",
+            "帮我起草一封给客户的项目延期说明邮件",
+            "写一份本周研发周报大纲",
+            "帮我润色一下这段产品发布文案",
+            "把这段产品介绍翻译成自然地道的英文",
+            "帮我看看这个架构方案有没有单点瓶颈",
+            "Compare SQLite vs DuckDB for local analytics workloads",
+            "What is the difference between OAuth Apps and GitHub Apps?",
+            "Explain how browser MutationObserver works internally",
+            "Brainstorm 5 growth loops for a developer CLI product",
+            "Draft a concise email summarizing our Q4 migration milestones",
+            "Evaluate whether moving to event-driven queues is worth the trade-off",
+        ]
+        negative_controls = [
+            "你好",
+            "继续",
+            "ok",
+            "谢谢！",
+            "好的，没问题",
+            "git status",
+            "提交并 push 代码",
+            "跑一下 pytest",
+            "把 config.py 第 12 行的超时改成 30",
+            "Fix the typo on line 42 of src/cli.mjs",
+            "rename this variable foo to bar",
+            "帮我对比一下 Redis 和 Memcached，但是不用 bridge",
+            "不要帮我起草周报，直接改这一个函数就行",
+            "排查一下 agy_guard.py 第 50 行报错",
+        ]
+
+        triggered_everyday = 0
+        for idx, text in enumerate(everyday_prompts):
+            res = agy_guard.evaluate_hook(
+                "agy",
+                "PreInvocation",
+                {"conversationId": f"ev-{idx}", "cwd": str(self.work_dir), "lastUserInput": text},
+            )
+            self.assertTrue(res.get("injectSteps"), f"Missed everyday prompt: {text}")
+            triggered_everyday += 1
+
+        fp_count = 0
+        for idx, text in enumerate(negative_controls):
+            res = agy_guard.evaluate_hook(
+                "agy",
+                "PreInvocation",
+                {"conversationId": f"neg-{idx}", "cwd": str(self.work_dir), "lastUserInput": text},
+            )
+            if res:
+                fp_count += 1
+            self.assertEqual(res, {}, f"False positive on control prompt: {text}")
+
+        self.assertEqual(triggered_everyday, len(everyday_prompts))
+        self.assertEqual(fp_count, 0)
+
+        # Verify usage_report reflects exact trigger count + override count in guard_funnel.jsonl
+        rep = usage_report.build_usage_report(self.bridge_root, days=7, include_synthetic=False)
+        trig = rep["auto_triggers"]
+        self.assertEqual(trig["total_triggers"], len(everyday_prompts))
+        self.assertGreaterEqual(trig["everyday_triggers"], 14)
+        self.assertEqual(trig["override_local_only_count"], 1)
+
+        # Disabling everyday_auto suppresses everyday-only prompts while keeping heavy prompts active
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_EVERYDAY_AUTO": "0"}):
+            c_ev = agy_guard.classify_prompt_intent("帮我润色一下这段产品发布文案")
+            self.assertFalse(c_ev["would_nudge"])
+            c_heavy = agy_guard.classify_prompt_intent("帮我做一次全库梳理和深度调研")
+            self.assertTrue(c_heavy["would_nudge"])
+            self.assertEqual(c_heavy["tier"], "heavy")
+
+
+class AgyAutoTriggerToOffloadLifecycleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.home_dir = self.tmp / "home"
+        self.work_dir = self.tmp / "workspace"
+        self.bridge_root = self.tmp / "bridge_work"
+        self.telem_dir = self.tmp / "telemetry"
+        for d in (self.home_dir, self.work_dir, self.bridge_root, self.telem_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home_dir),
+                "AGY_GEMINI_BRIDGE_ROOT": str(self.bridge_root),
+                "AGY_BRIDGE_TELEMETRY_DIR": str(self.telem_dir),
+                "AGY_BRIDGE_GUARD_MODE": "advisory",
+                "AGY_BRIDGE_EVERYDAY_AUTO": "1",
+                "AGY_BRIDGE_SYNTHETIC": "0",
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def test_command_classifier_and_end_to_end_auto_trigger_conversion(self) -> None:
+        # 1) Command classification covers legacy pack/relay/collect AND fast-path run/ask/fanout/handoff
+        self.assertEqual(agy_guard._classify_bridge_command("agy-bridge run --title T --instructions X"), "run_collect")
+        self.assertEqual(agy_guard._classify_bridge_command("agy-bridge --no-sync ask --title T --instructions X"), "run_collect")
+        self.assertEqual(agy_guard._classify_bridge_command("python3 /path/bridge.py --no-sync fanout --specs s.json"), "run_collect")
+        self.assertEqual(agy_guard._classify_bridge_command("agy-bridge pack --type research --title T --instructions X"), "start")
+        self.assertEqual(agy_guard._classify_bridge_command("agy-bridge handoff --from-brain latest"), "start")
+        self.assertEqual(agy_guard._classify_bridge_command("agy-bridge collect --task-id t1"), "collect")
+        self.assertEqual(agy_guard._classify_bridge_command("agy-bridge pull-doc --task-id t1 --latest --collect"), "collect")
+        self.assertEqual(agy_guard._classify_bridge_command("pytest -q"), "")
+
+        # 2) Episode 1: everyday prompt triggers nudge -> AGY obeys via `agy-bridge run` -> counts as followed & collected
+        conv1 = {"conversationId": "sess-auto-1", "cwd": str(self.work_dir)}
+        p1 = agy_guard.evaluate_hook(
+            "agy",
+            "PreInvocation",
+            {**conv1, "lastUserInput": "帮我对比一下 DuckDB 和 ClickHouse 的优缺点"},
+        )
+        self.assertIn("agy-bridge run", json.dumps(p1))
+        agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {
+                **conv1,
+                "toolCall": {
+                    "id": "cmd-run-1",
+                    "name": "run_command",
+                    "args": {"CommandLine": "agy-bridge --no-sync run --type research --title Compare --instructions Go"},
+                },
+            },
+        )
+
+        # 3) Episode 2 (same conversation, counter reset cleanly!): 3 large reads trigger read-budget -> AGY obeys via pack+collect
+        big_files = [_write_lines(self.work_dir / f"big_{i}.py", 340) for i in range(3)]
+        for i, fp in enumerate(big_files):
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv1, "toolCall": {"id": f"r{i}", "name": "read_file", "args": {"Path": str(fp)}}},
+            )
+            agy_guard.evaluate_hook(
+                "agy",
+                "PostToolUse",
+                {**conv1, "toolCall": {"id": f"r{i}", "name": "read_file", "args": {"Path": str(fp)}}},
+            )
+        agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {**conv1, "toolCall": {"id": "cmd-pack-2", "name": "run_command", "args": {"CommandLine": "agy-bridge pack --type blind-audit --title A --instructions B"}}},
+        )
+        agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {**conv1, "toolCall": {"id": "cmd-col-2", "name": "run_command", "args": {"CommandLine": "agy-bridge collect --task-id t2"}}},
+        )
+
+        # 4) Episode 3 (new conversation): heavy prompt triggers nudge, AGY ignores (no bridge cmd) -> 2/3 conversion = 66.7%
+        conv2 = {"conversationId": "sess-auto-2", "cwd": str(self.work_dir)}
+        agy_guard.evaluate_hook(
+            "agy",
+            "PreInvocation",
+            {**conv2, "lastUserInput": "Run a repo-wide blind audit and deep research on this stack"},
+        )
+
+        rep = usage_report.build_usage_report(self.bridge_root, days=7, include_synthetic=False)
+        trig = rep["auto_triggers"]
+        self.assertEqual(trig["everyday_triggers"], 1)
+        self.assertEqual(trig["heavy_triggers"], 1)
+        self.assertGreaterEqual(trig["read_budget_triggers"], 1)
+        self.assertEqual(trig["episodes_started"], 2)
+        self.assertEqual(trig["episodes_collected"], 2)
+        self.assertEqual(trig["triggers_followed"], 2)
+        self.assertEqual(trig["distinct_triggered_episodes"], 3)
+        self.assertAlmostEqual(trig["conversion_rate_pct"], 66.7, places=1)
+
+
+class BridgeUsageTokenAccountingAndCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.home_dir = self.tmp / "home"
+        self.bridge_root = self.tmp / "bridge_work"
+        self.telem_dir = self.tmp / "telemetry"
+        for d in (self.home_dir, self.bridge_root, self.telem_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home_dir),
+                "AGY_GEMINI_BRIDGE_ROOT": str(self.bridge_root),
+                "AGY_BRIDGE_TELEMETRY_DIR": str(self.telem_dir),
+                "AGY_BRIDGE_SYNTHETIC": "0",
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def test_dedup_token_accounting_filters_and_bridge_usage_bin(self) -> None:
+        # Task A: multi-stage pack -> relay -> collect (must NOT triple count tokens!)
+        analytics.record_event(
+            self.bridge_root,
+            event_type="pack",
+            task_id="arch_001",
+            task_type="architecture",
+            channel="pack",
+            web_model="4 Neon",
+            thinking_level="High",
+            raw_input_bytes=40000,
+            raw_input_tokens_est=10000,
+            condensed_result_bytes=0,
+            condensed_result_tokens_est=0,
+            latency_s=0.0,
+        )
+        analytics.record_event(
+            self.bridge_root,
+            event_type="relay",
+            task_id="arch_001",
+            task_type="architecture",
+            channel="ego-browser",
+            web_model="4 Neon",
+            thinking_level="High",
+            raw_input_bytes=40000,
+            raw_input_tokens_est=10000,
+            condensed_result_bytes=4000,
+            condensed_result_tokens_est=1000,
+            latency_s=18.5,
+        )
+        analytics.record_event(
+            self.bridge_root,
+            event_type="collect",
+            task_id="arch_001",
+            task_type="architecture",
+            channel="ego-browser",
+            web_model="4 Neon",
+            thinking_level="High",
+            raw_input_bytes=40000,
+            raw_input_tokens_est=10000,
+            condensed_result_bytes=4000,
+            condensed_result_tokens_est=1000,
+            latency_s=18.5,
+        )
+
+        # Task B: single-command fast warm-pool run
+        analytics.record_event(
+            self.bridge_root,
+            event_type="collect",
+            task_id="res_002",
+            task_type="research",
+            channel="ego-browser",
+            web_model="4 Carbon",
+            thinking_level="Low",
+            raw_input_bytes=12000,
+            raw_input_tokens_est=3000,
+            condensed_result_bytes=1200,
+            condensed_result_tokens_est=300,
+            latency_s=4.2,
+            note="fast_run transport=inline warm=True",
+        )
+
+        # Task C: local-llm (0 cloud tokens!)
+        analytics.record_event(
+            self.bridge_root,
+            event_type="collect",
+            task_id="res_003",
+            task_type="research",
+            channel="local-llm",
+            web_model="Qwen3.5-4B",
+            raw_input_bytes=8000,
+            raw_input_tokens_est=2000,
+            condensed_result_bytes=800,
+            condensed_result_tokens_est=200,
+            latency_s=1.1,
+        )
+
+        # Event D: standalone handoff (counted in handoff_count, NOT in completed_tasks)
+        analytics.record_event(
+            self.bridge_root,
+            event_type="handoff",
+            task_id="handoff_abc",
+            task_type="handoff",
+            channel="brain-handoff",
+            raw_input_bytes=4000,
+            raw_input_tokens_est=1000,
+            condensed_result_bytes=4000,
+            condensed_result_tokens_est=1000,
+        )
+
+        # Event E: pending uncollected pack
+        analytics.record_event(
+            self.bridge_root,
+            event_type="pack",
+            task_id="pending_004",
+            task_type="research",
+            channel="pack",
+            web_model="4 Neon",
+            raw_input_tokens_est=5000,
+        )
+
+        # Event F: synthetic smoke (excluded by default)
+        analytics.record_event(
+            self.bridge_root,
+            event_type="collect",
+            task_id="syn_005",
+            task_type="research",
+            channel="ego-browser",
+            web_model="4 Hydrogen",
+            raw_input_tokens_est=9999,
+            condensed_result_tokens_est=100,
+            latency_s=6.0,
+            synthetic=True,
+        )
+
+        # Verify default (real only) report math
+        rep = usage_report.build_usage_report(self.bridge_root, days=14, include_synthetic=False)
+        self.assertEqual(rep["invocations"]["completed_tasks"], 3)
+        self.assertEqual(rep["invocations"]["pending_pack_only"], 1)
+        self.assertEqual(rep["invocations"]["handoff_count"], 1)
+        self.assertEqual(rep["invocations"]["fast_run_count"], 1)
+        self.assertEqual(rep["invocations"]["warm_pool_hits"], 1)
+        self.assertEqual(rep["window"]["synthetic_events_excluded"], 1)
+
+        # Bridge consumed tokens: Task A (10000+1000) + Task B (3000+300) + Task C (2000+200) = 15000 in + 1500 out = 16500
+        self.assertEqual(rep["bridge_tokens"]["input_tokens_est"], 15000)
+        self.assertEqual(rep["bridge_tokens"]["output_tokens_est"], 1500)
+        self.assertEqual(rep["bridge_tokens"]["total_tokens_est"], 16500)
+        self.assertEqual(rep["bridge_tokens"]["web_gemini_tokens_est"], 14300)
+        self.assertEqual(rep["bridge_tokens"]["local_llm_tokens_est"], 2200)
+        # AGY net saved 1x: (10000-1000) + (3000-300) + (2000-200) = 13500; 4x = 54000
+        self.assertEqual(rep["agy_savings"]["direct_tokens_saved_est"], 13500)
+        self.assertEqual(rep["agy_savings"]["compounded_tokens_saved_est"], 54000)
+        self.assertAlmostEqual(rep["agy_savings"]["avg_compression_ratio"], 10.0, places=2)
+
+        # Include synthetic adds Task F
+        rep_syn = usage_report.build_usage_report(self.bridge_root, days=14, include_synthetic=True)
+        self.assertEqual(rep_syn["invocations"]["completed_tasks"], 4)
+        self.assertEqual(rep_syn["bridge_tokens"]["input_tokens_est"], 24999)
+
+        # Model & channel filters
+        rep_neon = usage_report.build_usage_report(self.bridge_root, days=14, model_filter="Neon")
+        self.assertEqual(rep_neon["invocations"]["completed_tasks"], 1)
+        self.assertEqual(rep_neon["bridge_tokens"]["total_tokens_est"], 11000)
+
+        rep_local = usage_report.build_usage_report(self.bridge_root, days=14, channel_filter="local-llm")
+        self.assertEqual(rep_local["invocations"]["completed_tasks"], 1)
+        self.assertEqual(rep_local["bridge_tokens"]["local_llm_tokens_est"], 2200)
+
+        # Standalone bin/bridge-usage executable (both terminal table and --json)
+        bin_script = REPO_ROOT / "bin" / "bridge-usage"
+        self.assertTrue(bin_script.is_file())
+        bin_script.chmod(bin_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        proc_txt = subprocess.run(
+            [str(bin_script), "--today"],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            check=False,
+        )
+        self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
+        self.assertIn("AGY <-> Gemini Bridge Usage", proc_txt.stdout)
+        self.assertIn("Bridge Consumed : 16.5K (16,500)", proc_txt.stdout)
+        self.assertIn("AGY Auto-Trigger Funnel", proc_txt.stdout)
+        self.assertIn("4 Neon", proc_txt.stdout)
+        self.assertIn("local-llm", proc_txt.stdout)
+
+        proc_json = subprocess.run(
+            [str(bin_script), "--days", "14", "--json"],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            check=False,
+        )
+        self.assertEqual(proc_json.returncode, 0, proc_json.stderr)
+        parsed = json.loads(proc_json.stdout)
+        self.assertEqual(parsed["command"], "usage")
+        self.assertEqual(parsed["bridge_tokens"]["total_tokens_est"], 16500)
+
+
+class WarmPoolDaemonRealUdsIpcTests(unittest.TestCase):
+    def test_real_uds_daemon_ping_status_parallel_relay_auth_fail_closed_and_idle_ttl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = Path(tmp) / "relay.sock"
+
+            class FakeWorker:
+                def __init__(self) -> None:
+                    self._alive = False
+                    self.worker_pid = 424242
+                    self.active_tabs: set[str] = set()
+                    self.max_concurrent = 0
+                    self.lock = threading.Lock()
+
+                def is_alive(self) -> bool:
+                    return self._alive
+
+                def start(self, startup_timeout: float = 60.0) -> dict:
+                    self._alive = True
+                    return {
+                        "event": "ready",
+                        "worker_pid": self.worker_pid,
+                        "tabs": {
+                            "p1": {"warm": True, "healthy": True, "active_model": "4 Carbon", "active_thinking": "Low"},
+                            "p2": {"warm": True, "healthy": True, "active_model": "4 Carbon", "active_thinking": "Low"},
+                        },
+                    }
+
+                def rpc(self, op: str, params: dict | None = None, timeout: float = 30.0) -> dict:
+                    params = params or {}
+                    if op == "status":
+                        return {"ok": True, "tabs": {}}
+                    if op == "reset":
+                        return {"ok": True, "tabs": {"p1": {"warm": True, "healthy": True}}}
+                    if op == "relay":
+                        tid = str(params.get("task_id") or "")
+                        tab_id = str(params.get("tab_id") or "p1")
+                        if tid == "fail_auth":
+                            return {
+                                "ok": False,
+                                "error_code": "AUTH_ERROR",
+                                "auth_error": True,
+                                "upload_error": False,
+                                "tab_id": tab_id,
+                                "error": "signin_required",
+                            }
+                        if tid == "fail_upload":
+                            return {
+                                "ok": False,
+                                "error_code": "UPLOAD_ERROR",
+                                "auth_error": False,
+                                "upload_error": True,
+                                "tab_id": tab_id,
+                                "error": "chip_timeout",
+                            }
+                        with self.lock:
+                            self.active_tabs.add(tab_id)
+                            self.max_concurrent = max(self.max_concurrent, len(self.active_tabs))
+                        time.sleep(0.15)
+                        with self.lock:
+                            self.active_tabs.discard(tab_id)
+                        return {
+                            "ok": True,
+                            "tab_id": tab_id,
+                            "spa_reset_used": True,
+                            "reset_strategy": "spa_new_chat",
+                            "result_md": f"# Result: {tid}\n\nServed on {tab_id}.",
+                            "selected_model": "4 Carbon",
+                            "fallback_used": False,
+                            "model_skipped": True,
+                            "latency_s": 0.16,
+                            "timing_ms": {"new_chat_ms": 15, "model_ms": 1, "llm_and_wait_ms": 140},
+                            "saved_assets": [],
+                            "chat_url": "https://gemini.google.com/app/test",
+                        }
+                    return {"ok": True}
+
+                def stop(self, *, keep_tabs: bool = False, timeout: float = 8.0) -> dict:
+                    self._alive = False
+                    return {"stopped": True, "kept_tabs": []}
+
+            daemon = relay_daemon.WarmPoolDaemon(
+                sock_path=sock_path,
+                pool_size=2,
+                idle_ttl_s=60.0,
+                prewarm_on_start=False,
+            )
+            fake_worker = FakeWorker()
+            daemon._worker = fake_worker  # type: ignore[assignment]
+
+            srv_thread = threading.Thread(target=daemon.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                # Wait for socket to bind
+                dl = time.monotonic() + 5.0
+                while time.monotonic() < dl and not sock_path.exists():
+                    time.sleep(0.02)
+                self.assertTrue(sock_path.exists())
+
+                # 1) ping & status over real AF_UNIX IPC
+                st = relay_daemon.daemon_status(sock_path)
+                self.assertTrue(st["ok"])
+                self.assertTrue(st["running"])
+                self.assertEqual(st["pool_size"], 2)
+
+                # 2) Two concurrent relays acquire p1 & p2 simultaneously
+                out_list: list[dict] = []
+                errs: list[Exception] = []
+
+                def _worker_call(tid: str) -> None:
+                    try:
+                        out_list.append(
+                            relay_daemon.relay_via_warm_pool(
+                                tid,
+                                "hello",
+                                model="4 Carbon",
+                                thinking="Low",
+                                sock_path=sock_path,
+                                auto_start=False,
+                            )
+                        )
+                    except Exception as exc:
+                        errs.append(exc)
+
+                t1 = threading.Thread(target=_worker_call, args=("par_1",))
+                t2 = threading.Thread(target=_worker_call, args=("par_2",))
+                t1.start()
+                t2.start()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+                self.assertEqual(errs, [])
+                self.assertEqual(len(out_list), 2)
+                self.assertEqual({r["tab_id"] for r in out_list}, {"p1", "p2"})
+                self.assertEqual(fake_worker.max_concurrent, 2)
+                self.assertTrue(all(r["spa_reset_used"] and r["model_skipped"] for r in out_list))
+
+                # 3) AUTH_ERROR and UPLOAD_ERROR fail closed over real UDS IPC
+                with self.assertRaises(relay_daemon.RelayDaemonAuthError):
+                    relay_daemon.relay_via_warm_pool(
+                        "fail_auth", "hello", sock_path=sock_path, auto_start=False
+                    )
+                with self.assertRaises(relay_daemon.RelayDaemonUploadError):
+                    relay_daemon.relay_via_warm_pool(
+                        "fail_upload", "hello", sock_path=sock_path, auto_start=False
+                    )
+
+                # 4) reset & clean shutdown remove relay.sock
+                reset_res = relay_daemon.daemon_reset(sock_path=sock_path)
+                self.assertTrue(reset_res.get("ok"))
+                stop_res = relay_daemon.daemon_stop(sock_path=sock_path)
+                self.assertTrue(stop_res.get("stopped"))
+            finally:
+                daemon.stop()
+                srv_thread.join(timeout=5.0)
+            self.assertFalse(sock_path.exists())
+
+
+class GuardOpsEverydayToggleCliTests(unittest.TestCase):
+    def test_guard_everyday_toggle_persists_and_affects_test_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home_dir = Path(tmp) / "home"
+            home_dir.mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"HOME": str(home_dir)}, clear=False):
+                os.environ.pop("AGY_BRIDGE_EVERYDAY_AUTO", None)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = bridge.main(["--no-sync", "guard", "everyday", "off"])
+                self.assertEqual(rc, 0)
+                res_off = json.loads(out.getvalue())
+                self.assertFalse(res_off["everyday_auto"])
+
+                st_off = guard_ops.guard_status()
+                self.assertFalse(st_off["everyday_auto"])
+                tp_off = guard_ops.guard_test_prompt("帮我润色一下这段产品发布文案")
+                self.assertFalse(tp_off["would_nudge"])
+
+                out2 = io.StringIO()
+                with contextlib.redirect_stdout(out2):
+                    rc2 = bridge.main(["--no-sync", "guard", "everyday", "on"])
+                self.assertEqual(rc2, 0)
+                res_on = json.loads(out2.getvalue())
+                self.assertTrue(res_on["everyday_auto"])
+
+                st_on = guard_ops.guard_status()
+                self.assertTrue(st_on["everyday_auto"])
+                tp_on = guard_ops.guard_test_prompt("帮我润色一下这段产品发布文案")
+                self.assertTrue(tp_on["would_nudge"])
+                self.assertEqual(tp_on["tier"], "everyday")
+                self.assertEqual(tp_on["reason"], "everyday_intent_prompt")
+
+
+if __name__ == "__main__":
+    unittest.main()

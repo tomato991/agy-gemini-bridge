@@ -1,6 +1,12 @@
 {
   "name": "agy-gemini-bridge",
-  "displayName": "AGY Gemini Bridge Guard",
-  "version": "2.3.1",
-  "description": "Dual-stage context offload guard and telemetry plugin for agy-gemini-bridge: nudges heavy-context tasks toward outline slicing or Web Gemini / local LLM offload, and gates >=3 wide (>220-line) reads of >300-line files in shadow or enforce mode."
+  "displayName": "AGY Gemini Bridge Autopilot",
+  "version": "2.5.0",
+  "description": "Official-style AGY CLI background offload autopilot (/bridge, /bridge-usage): native eager MCP tools, persistent Warm Ego Lite Tab Pool pre-warming, speculative background pre-dispatch for everyday prompts, read-budget guard hooks, and token-savings telemetry.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/bridge on",
+    "/bridge status",
+    "/bridge-usage"
+  ]
 }

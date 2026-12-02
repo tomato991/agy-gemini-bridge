@@ -10,14 +10,16 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
@@ -25,13 +27,17 @@ if _THIS_DIR not in sys.path:
 
 import analytics  # noqa: E402
 
-GUARD_OPS_VERSION = "1.0.0"
+GUARD_OPS_VERSION = "2.4.0"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_FUNNEL_MAX_BYTES = 5 * 1024 * 1024
 ENV_CACHE_TTL_SECONDS = 120
-VALID_MODES = ("shadow", "enforce", "off")
+VALID_MODES = ("off", "shadow", "advisory", "enforce")
 DEFAULT_MODE = "shadow"
+
+PLUGIN_INSTALL_REL = Path(".gemini") / "config" / "plugins" / "agy-gemini-bridge"
+SKILL_INSTALL_MODERN_REL = Path(".agents") / "skills" / "agy-gemini-bridge"
+SKILL_INSTALL_LEGACY_REL = Path(".gemini") / "config" / "skills" / "agy-gemini-bridge"
 
 _SINCE_RE = re.compile(r"^\s*(\d+)\s*([dD]?)\s*$")
 _ENV_SNAPSHOT_NAME_RE = re.compile(r"^env_([0-9a-f]{12})\.json$")
@@ -281,9 +287,106 @@ def _inspect_single_env_snapshot(
         "platform": data.get("platform"),
         "devtools_active_port": data.get("devtools_active_port"),
         "browser_harness": data.get("browser_harness"),
+        "ego_browser": data.get("ego_browser"),
         "rclone_available": data.get("rclone_available"),
         "local_llm_11435": data.get("local_llm_11435"),
         "error": None,
+    }
+
+
+def _resolve_repo_root(repo_root: Optional[Path] = None) -> Path:
+    if repo_root is not None:
+        return Path(repo_root).expanduser().resolve()
+    return Path(__file__).resolve().parent
+
+
+def _load_guard_module(repo_root: Optional[Path] = None) -> Any:
+    root = _resolve_repo_root(repo_root)
+    script = root / "plugins" / "agy-gemini-bridge" / "scripts" / "agy_guard.py"
+    if not script.is_file():
+        raise GuardOpsError(f"agy_guard.py not found at {script}")
+    spec = importlib.util.spec_from_file_location("agy_guard_runtime", str(script))
+    if spec is None or spec.loader is None:
+        raise GuardOpsError(f"Failed to load agy_guard module from {script}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _check_symlink_target(target: Path, expected_src: Path) -> Dict[str, Any]:
+    exists = os.path.lexists(target)
+    is_symlink = target.is_symlink()
+    broken = is_symlink and not target.exists()
+    resolved: Optional[str] = None
+    if exists and not broken:
+        try:
+            resolved = str(target.resolve())
+        except OSError:
+            resolved = None
+    expected_resolved = str(expected_src.resolve())
+    points_to_repo = resolved == expected_resolved if resolved else False
+    return {
+        "path": str(target),
+        "exists": exists,
+        "is_symlink": is_symlink,
+        "broken": broken,
+        "resolved": resolved,
+        "points_to_repo": points_to_repo,
+    }
+
+
+def _inspect_installation(repo_root: Optional[Path] = None) -> Dict[str, Any]:
+    root = _resolve_repo_root(repo_root)
+    home = _home_dir()
+    plugin_src = root / "plugins" / "agy-gemini-bridge"
+    skill_src = root / "skills" / "agy-gemini-bridge"
+
+    plugin_dst = home / PLUGIN_INSTALL_REL
+    skill_modern_dst = home / SKILL_INSTALL_MODERN_REL
+    skill_legacy_dst = home / SKILL_INSTALL_LEGACY_REL
+
+    plugin_info = _check_symlink_target(plugin_dst, plugin_src)
+    skill_modern = _check_symlink_target(skill_modern_dst, skill_src)
+    skill_legacy = _check_symlink_target(skill_legacy_dst, skill_src)
+
+    hooks_file = plugin_dst / "hooks.json"
+    guard_script = plugin_dst / "scripts" / "agy_guard.py"
+    hooks_valid = False
+    hooks_error: Optional[str] = None
+    if hooks_file.is_file():
+        try:
+            parsed = json.loads(hooks_file.read_text(encoding="utf-8"))
+            hooks_valid = isinstance(parsed, dict) and "agy-gemini-bridge-guard" in parsed
+        except Exception as exc:
+            hooks_error = f"{type(exc).__name__}: {exc}"
+
+    warnings: List[str] = []
+    if not plugin_info["exists"] or plugin_info["broken"]:
+        warnings.append(
+            f"MISSING_PLUGIN: run `agy-bridge guard install` to link {plugin_dst}"
+        )
+    elif not hooks_valid or not guard_script.is_file():
+        warnings.append(
+            f"BROKEN_PLUGIN_HOOKS: hooks_valid={hooks_valid}, script_exists={guard_script.is_file()}"
+        )
+
+    modern_ok = skill_modern["exists"] and not skill_modern["broken"]
+    legacy_ok = skill_legacy["exists"] and not skill_legacy["broken"]
+    if not modern_ok and not legacy_ok:
+        warnings.append(
+            f"MISSING_SKILL: run `agy-bridge guard install` to link {skill_modern_dst}"
+        )
+
+    return {
+        "installed": not warnings,
+        "broken": bool(plugin_info["broken"] or skill_modern["broken"] or skill_legacy["broken"]),
+        "plugin": plugin_info,
+        "skill_modern": skill_modern,
+        "skill_legacy": skill_legacy,
+        "hooks_valid": hooks_valid,
+        "hooks_error": hooks_error,
+        "guard_script_exists": guard_script.is_file(),
+        "warnings": warnings,
     }
 
 
@@ -383,18 +486,39 @@ def _inspect_funnel_files(telemetry_dir: Path) -> Dict[str, Any]:
 def guard_status(
     workspace: Optional[str] = None,
     cli_root: Optional[str] = None,
+    repo_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Inspect effective guard mode, paths, env snapshots, and funnel rotation."""
+    """Inspect effective guard mode, installation, paths, env snapshots, and funnel rotation."""
     paths = inspect_bridge_paths(cli_root=cli_root)
     cfg = _read_guard_config_state()
     now = time.time()
     env_info = _inspect_env_snapshots(workspace, now)
     funnel_files = _inspect_funnel_files(Path(paths["telemetry_dir"]))
+    installation = _inspect_installation(repo_root=repo_root)
+
+    warnings = list(installation["warnings"])
+    if cfg["guard_config_error"]:
+        warnings.append(cfg["guard_config_error"])
+    if cfg["env_mode_warning"]:
+        warnings.append(cfg["env_mode_warning"])
+    if paths["conflict_warning"]:
+        warnings.append(paths["conflict_warning"])
+
+    healthy = bool(cfg["guard_config_valid"] and not installation["broken"])
+    remediation = None if installation["installed"] else "agy-bridge guard install"
+
+    everyday_auto = True
+    try:
+        mod = _load_guard_module(repo_root)
+        everyday_auto = bool(mod._load_guard_config_options().get("everyday_auto", True))
+    except Exception:
+        pass
 
     return {
-        "status": "OK" if cfg["guard_config_valid"] else "DEGRADED",
+        "status": "OK" if healthy else "DEGRADED",
         "guard_ops_version": GUARD_OPS_VERSION,
         "effective_mode": cfg["effective_mode"],
+        "everyday_auto": everyday_auto,
         "config_source": cfg["config_source"],
         "guard_config_path": cfg["guard_config_path"],
         "guard_config_exists": cfg["guard_config_exists"],
@@ -411,6 +535,9 @@ def guard_status(
         "env_snapshot": env_info["env_snapshot"],
         "env_snapshots": env_info["env_snapshots"],
         "funnel_files": funnel_files,
+        "installation": installation,
+        "warnings": warnings,
+        "remediation": remediation,
     }
 
 
@@ -582,6 +709,51 @@ def guard_set_mode(mode: str, *, yes: bool = False) -> Dict[str, Any]:
     }
 
 
+def guard_set_everyday(enabled: bool) -> Dict[str, Any]:
+    """Persist everyday_auto (everyday conversation auto-trigger) toggle in guard.json."""
+    cfg_path = guard_config_path()
+    existing_data: Dict[str, Any] = {}
+    if os.path.lexists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise GuardOpsError(
+                f"Refusing to overwrite corrupted guard config at {cfg_path}: {type(exc).__name__}: {exc}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise GuardOpsError(f"Non-object guard config at {cfg_path}")
+        existing_data = dict(parsed)
+
+    previous = existing_data.get("everyday_auto", True)
+    updated = dict(existing_data)
+    updated["everyday_auto"] = bool(enabled)
+    cfg_dir = cfg_path.parent
+    os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
+    encoded = (json.dumps(updated, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_guard_", dir=str(cfg_dir))
+    try:
+        try:
+            os.chmod(tmp_path, 0o600)
+            os.write(fd, encoded)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, cfg_path)
+    except Exception as exc:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise GuardOpsError(f"Failed writing guard.json: {exc}") from exc
+    return {
+        "status": "OK",
+        "guard_config_path": str(cfg_path),
+        "previous_everyday_auto": bool(previous),
+        "everyday_auto": bool(enabled),
+    }
+
+
 def guard_reset_env(workspace: str, *, yes: bool = False) -> Dict[str, Any]:
     """Delete only the exact ~/.cache/agy-guard/env_<ws_hash>.json file.
 
@@ -642,6 +814,263 @@ def guard_reset_env(workspace: str, *, yes: bool = False) -> Dict[str, Any]:
         "planned_delete": None,
         "deleted": deleted,
         "deleted_path": deleted_path,
+    }
+
+
+def _link_target_safely(
+    src: Path, dst: Path, *, force: bool = False, dry_run: bool = False
+) -> Dict[str, Any]:
+    if not src.exists():
+        raise GuardOpsError(f"Source path missing: {src}")
+    src_resolved = src.resolve()
+    exists = os.path.lexists(dst)
+    if exists:
+        if dst.is_symlink() and not dst.exists():
+            action = "relink_broken"
+        else:
+            try:
+                if dst.resolve() == src_resolved and dst.is_symlink():
+                    return {
+                        "target": str(dst),
+                        "source": str(src_resolved),
+                        "action": "already_linked",
+                        "backup": None,
+                    }
+            except OSError:
+                pass
+            if not force:
+                raise GuardOpsError(
+                    f"Target already exists and does not point to {src_resolved}: {dst}. "
+                    "Pass --force to back up and replace."
+                )
+            action = "backup_and_relink"
+    else:
+        action = "symlink_created"
+
+    backup_path: Optional[str] = None
+    if not dry_run:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if exists:
+            if dst.is_symlink() and not dst.exists():
+                os.unlink(dst)
+            elif dst.is_symlink():
+                os.unlink(dst)
+            else:
+                ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                backup = dst.parent / f"{dst.name}.bak.{ts}"
+                os.replace(dst, backup)
+                backup_path = str(backup)
+        os.symlink(str(src_resolved), str(dst))
+
+    return {
+        "target": str(dst),
+        "source": str(src_resolved),
+        "action": action,
+        "backup": backup_path,
+    }
+
+
+def guard_install(
+    *,
+    mode: str = "advisory",
+    legacy_skill: bool = False,
+    force: bool = False,
+    dry_run: bool = False,
+    workspace: Optional[str] = None,
+    repo_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Install plugin & skill symlinks, initialize guard.json if absent, and warm up SessionStart."""
+    mode_clean = str(mode or "advisory").strip().lower()
+    if mode_clean not in VALID_MODES:
+        raise GuardOpsError(
+            f"Invalid guard mode {mode!r}; expected one of: {', '.join(VALID_MODES)}."
+        )
+    root = _resolve_repo_root(repo_root)
+    home = _home_dir()
+
+    link_specs: List[Tuple[Path, Path]] = [
+        (root / "plugins" / "agy-gemini-bridge", home / PLUGIN_INSTALL_REL),
+        (root / "skills" / "agy-gemini-bridge", home / SKILL_INSTALL_MODERN_REL),
+    ]
+    if legacy_skill:
+        link_specs.append(
+            (root / "skills" / "agy-gemini-bridge", home / SKILL_INSTALL_LEGACY_REL)
+        )
+
+    links = [_link_target_safely(src, dst, force=force, dry_run=dry_run) for src, dst in link_specs]
+
+    cfg_path = guard_config_path()
+    cfg_action = "preserved_existing"
+    if not os.path.lexists(cfg_path):
+        cfg_action = f"initialized:{mode_clean}"
+        if not dry_run:
+            guard_set_mode(mode_clean, yes=(mode_clean == "enforce"))
+            if mode_clean != "off":
+                try:
+                    import autopilot as _ap  # noqa: E402
+                    _ap.save_guard_config_patch({
+                        "autopilot": True,
+                        "everyday_auto": True,
+                        "background_dispatch": True,
+                        "auto_warm_daemon": True,
+                    })
+                except Exception:
+                    pass
+
+    session_warmup = None
+    if not dry_run:
+        mod = _load_guard_module(root)
+        ws = workspace or os.getcwd()
+        session_warmup = mod.evaluate_hook(
+            "agy", "SessionStart", {"conversationId": "guard-install-warmup", "cwd": ws}
+        )
+
+    return {
+        "status": "DRY_RUN" if dry_run else "OK",
+        "dry_run": dry_run,
+        "links": links,
+        "guard_config_path": str(cfg_path),
+        "guard_config_action": cfg_action,
+        "session_warmup": session_warmup,
+        "notice": "Start a new session or run `agy -r <conversationId>` to reload hooks.",
+    }
+
+
+def guard_uninstall(
+    *,
+    purge_config: bool = False,
+    dry_run: bool = False,
+    repo_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Remove repo-owned plugin/skill symlinks cleanly without touching user directories."""
+    root = _resolve_repo_root(repo_root)
+    home = _home_dir()
+    targets: List[Tuple[Path, Path]] = [
+        (root / "plugins" / "agy-gemini-bridge", home / PLUGIN_INSTALL_REL),
+        (root / "skills" / "agy-gemini-bridge", home / SKILL_INSTALL_MODERN_REL),
+        (root / "skills" / "agy-gemini-bridge", home / SKILL_INSTALL_LEGACY_REL),
+    ]
+    removed: List[Dict[str, Any]] = []
+    for src, dst in targets:
+        if not os.path.lexists(dst):
+            removed.append({"path": str(dst), "action": "not_present"})
+            continue
+        if not dst.is_symlink():
+            removed.append({"path": str(dst), "action": "skipped_non_symlink"})
+            continue
+        points_to_repo = False
+        try:
+            points_to_repo = dst.resolve() == src.resolve()
+        except OSError:
+            points_to_repo = False
+        if not points_to_repo and dst.exists():
+            removed.append({"path": str(dst), "action": "skipped_foreign_symlink"})
+            continue
+        if not dry_run:
+            os.unlink(dst)
+        removed.append({"path": str(dst), "action": "unlinked"})
+
+    cfg_path = guard_config_path()
+    cfg_action = "preserved"
+    if purge_config and os.path.lexists(cfg_path) and not os.path.isdir(cfg_path):
+        cfg_action = "purged"
+        if not dry_run:
+            os.unlink(cfg_path)
+
+    return {
+        "status": "DRY_RUN" if dry_run else "OK",
+        "dry_run": dry_run,
+        "targets": removed,
+        "guard_config_action": cfg_action,
+    }
+
+
+def guard_doctor(
+    *,
+    workspace: Optional[str] = None,
+    cli_root: Optional[str] = None,
+    repo_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Run one-stop installation, hook latency (<15ms), and cross-platform channel diagnostics."""
+    root = _resolve_repo_root(repo_root)
+    status = guard_status(workspace=workspace, cli_root=cli_root, repo_root=root)
+
+    mod = _load_guard_module(root)
+    ws = workspace or os.getcwd()
+    t0 = time.perf_counter()
+    mod.evaluate_hook(
+        "agy",
+        "PreInvocation",
+        {
+            "conversationId": "doctor-probe",
+            "cwd": ws,
+            "lastUserInput": "fix typo on line 1",
+            "synthetic": True,
+        },
+    )
+    hook_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    ego_probe = mod._probe_ego_browser()
+    harness_probe = mod._probe_browser_harness()
+    dtp_probe = mod._probe_devtools_active_port()
+    rclone_ok = mod._probe_rclone()
+    local_llm_ok = mod._probe_tcp_loopback(11435, timeout=0.2)
+
+    funnel_bytes = status["funnel_files"]["active_bytes"]
+    checks = {
+        "plugin_linked": bool(status["installation"]["plugin"]["points_to_repo"]),
+        "skill_linked": bool(
+            status["installation"]["skill_modern"]["points_to_repo"]
+            or status["installation"]["skill_legacy"]["points_to_repo"]
+        ),
+        "hooks_valid": bool(status["installation"]["hooks_valid"]),
+        "guard_config_valid": bool(status["guard_config_valid"]),
+        "hook_latency_ms": hook_ms,
+        "hook_latency_under_15ms": hook_ms < 15.0,
+        "ego_browser_ready": bool(ego_probe.get("installed")),
+        "browser_harness_ready": bool(harness_probe.get("installed")),
+        "chrome_devtools_active_port": bool(dtp_probe.get("present")),
+        "rclone_ready": bool(rclone_ok),
+        "local_llm_11435": bool(local_llm_ok),
+        "funnel_active_bytes": funnel_bytes,
+    }
+    healthy = (
+        checks["plugin_linked"]
+        and checks["skill_linked"]
+        and checks["hooks_valid"]
+        and checks["guard_config_valid"]
+    )
+    return {
+        "status": "OK" if healthy else "DEGRADED",
+        "platform": sys.platform,
+        "effective_mode": status["effective_mode"],
+        "checks": checks,
+        "installation": status["installation"],
+        "warnings": status["warnings"],
+        "remediation": status["remediation"],
+    }
+
+
+def guard_test_prompt(
+    prompt: str,
+    *,
+    repo_root: Optional[Path] = None,
+    everyday: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Evaluate prompt heavy/everyday-intent classification score and matched signals."""
+    mod = _load_guard_module(repo_root)
+    t0 = time.perf_counter()
+    res = mod.classify_prompt_intent(prompt, everyday=everyday)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "status": "OK",
+        "would_nudge": bool(res["would_nudge"]),
+        "tier": str(res.get("tier") or ("heavy" if res["would_nudge"] else "none")),
+        "reason": str(res.get("reason") or ("heavy_intent_prompt" if res["would_nudge"] else "below_threshold")),
+        "score": int(res["score"]),
+        "override": bool(res["override"]),
+        "matched_signals": list(res["signals"]),
+        "elapsed_ms": elapsed_ms,
     }
 
 
@@ -718,6 +1147,58 @@ def register_guard_subparser(
         help="Actually delete the single env_<hash>.json file (default is dry-run)",
     )
 
+    p_install = guard_sub.add_parser(
+        "install",
+        parents=common_parents,
+        help="Idempotently link plugin & skill symlinks and initialize advisory guard.json",
+    )
+    p_install.add_argument(
+        "--mode",
+        choices=VALID_MODES,
+        default="advisory",
+        help="Initial mode if guard.json does not exist (default: advisory)",
+    )
+    p_install.add_argument("--legacy-skill", action="store_true", default=False)
+    p_install.add_argument("--force", action="store_true", default=False)
+    p_install.add_argument("--dry-run", action="store_true", default=False)
+    p_install.add_argument("--workspace", default=None)
+
+    p_uninstall = guard_sub.add_parser(
+        "uninstall",
+        parents=common_parents,
+        help="Unlink repo-owned plugin/skill symlinks cleanly",
+    )
+    p_uninstall.add_argument("--purge-config", action="store_true", default=False)
+    p_uninstall.add_argument("--dry-run", action="store_true", default=False)
+
+    p_doctor = guard_sub.add_parser(
+        "doctor",
+        parents=common_parents,
+        help="Check installation, hook latency (<15ms), and macOS/Linux channel health",
+    )
+    p_doctor.add_argument("--workspace", default=None)
+    p_doctor.add_argument("--json", action="store_true", default=False)
+
+    p_test_prompt = guard_sub.add_parser(
+        "test-prompt",
+        parents=common_parents,
+        help="Test heavy/everyday prompt classification score and matched signals",
+    )
+    p_test_prompt.add_argument("prompt_text", help="Prompt text to inspect")
+    p_test_prompt.add_argument(
+        "--no-everyday",
+        action="store_true",
+        default=False,
+        help="Disable everyday auto-trigger tier during test-prompt evaluation",
+    )
+
+    p_everyday = guard_sub.add_parser(
+        "everyday",
+        parents=common_parents,
+        help="Toggle everyday conversation auto-triggering (on | off) in guard.json",
+    )
+    p_everyday.add_argument("state", choices=("on", "off"), help="Enable or disable everyday auto-trigger")
+
     return p_guard
 
 
@@ -743,9 +1224,32 @@ def dispatch_guard_args(args: argparse.Namespace) -> Dict[str, Any]:
             getattr(args, "target_mode"),
             yes=bool(getattr(args, "yes", False)),
         )
+    if action == "everyday":
+        return guard_set_everyday(getattr(args, "state") == "on")
     if action == "reset-env":
         return guard_reset_env(
             getattr(args, "workspace"),
             yes=bool(getattr(args, "yes", False)),
         )
+    if action == "install":
+        return guard_install(
+            mode=getattr(args, "mode", "advisory"),
+            legacy_skill=bool(getattr(args, "legacy_skill", False)),
+            force=bool(getattr(args, "force", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            workspace=getattr(args, "workspace", None),
+        )
+    if action == "uninstall":
+        return guard_uninstall(
+            purge_config=bool(getattr(args, "purge_config", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+    if action == "doctor":
+        return guard_doctor(
+            workspace=getattr(args, "workspace", None),
+            cli_root=cli_root,
+        )
+    if action == "test-prompt":
+        ev_override = False if getattr(args, "no_everyday", False) else None
+        return guard_test_prompt(getattr(args, "prompt_text", ""), everyday=ev_override)
     raise GuardOpsError(f"Unknown guard action: {action!r}")
