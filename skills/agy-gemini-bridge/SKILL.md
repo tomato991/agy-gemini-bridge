@@ -16,7 +16,23 @@ description: >-
 
 # AGY <-> Gemini Bridge Skill (`agy-gemini-bridge`, v2.5.0 Background Autopilot & Native MCP)
 
-Use this skill (or type `/bridge on`, `/bridge status`, `/bridge-usage` right in AGY CLI) to keep AGY CLI quota lean by automatically offloading **both everyday cognitive/research/writing conversations** (via persistent **Background Autopilot** + native MCP tool `mcp_agy-gemini-bridge_bridge_run` / `bridge_jobs`) and **heavy repo/document tasks** (`< 100K/step`) to Web Gemini or local `:11435`. Monitor invocations/tokens/auto-trigger funnel with `/bridge-usage` or `bridge-usage` (`~/.local/bin/bridge-usage`).
+Use this skill via **`/agy-gemini-bridge`** OR **`/bridge`** (and **`/bridge-usage`**) right inside AGY CLI to control persistent **Background Autopilot** and keep AGY CLI quota lean by automatically offloading **both everyday cognitive/research/writing conversations** and **heavy repo/document tasks** (`< 100K/step`) to Web Gemini or local `:11435`.
+
+## 0. Instant Slash-Command Dispatch (`/agy-gemini-bridge` & `/bridge`)
+
+When the user invokes `/agy-gemini-bridge` or `/bridge`, make **ONLY ONE** native eager MCP tool call (never chain redundant parallel MCP calls on a status/toggle turn):
+
+| User Input | Single Native MCP Call |
+| :--- | :--- |
+| `/agy-gemini-bridge on` or `/bridge on` | `mcp_agy-gemini-bridge_bridge_autopilot(action="on")` |
+| `/agy-gemini-bridge enforce` or `/bridge enforce` | `mcp_agy-gemini-bridge_bridge_autopilot(action="enforce")` |
+| `/agy-gemini-bridge off` or `/bridge off` | `mcp_agy-gemini-bridge_bridge_autopilot(action="off")` |
+| `/agy-gemini-bridge` or `/agy-gemini-bridge status` or `/bridge status` | `mcp_agy-gemini-bridge_bridge_autopilot(action="status")` |
+| `/agy-gemini-bridge usage` or `/bridge usage` or `/bridge-usage` | `mcp_agy-gemini-bridge_bridge_usage(days=14)` |
+| `/agy-gemini-bridge jobs` or `/bridge jobs` | `mcp_agy-gemini-bridge_bridge_jobs(action="list")` |
+| `/agy-gemini-bridge handoff` or `/bridge handoff` | `mcp_agy-gemini-bridge_bridge_jobs(action="handoff", from_brain="latest")` |
+| `/agy-gemini-bridge <prompt>` or `/bridge <prompt>` | `mcp_agy-gemini-bridge_bridge_run(prompt="<prompt>")` |
+
 For complete Chinese-first Web Gemini setup, `06_GEM_SLOTS/` Gem binding, 4 offload SOPs, and cross-machine playbooks, see `~/.local/share/agy-gemini-bridge/WEB_GEMINI_SETUP_AND_PLAYBOOK.md` (or `<repo>/WEB_GEMINI_SETUP_AND_PLAYBOOK.md`).
 
 ---

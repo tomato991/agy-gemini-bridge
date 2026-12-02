@@ -57,6 +57,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "Warm Ego Lite Tab Pool daemon; 'enforce' for strict read-budget hard-blocking; 'off' to disable; "
             "'status' for live daemon/job/today snapshot; 'daemon_start'|'daemon_stop'|'daemon_reset' for pool control."
         ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -105,6 +111,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "(Warm Ego Lite Tab Pool / Chrome / GitHub MCP) or local :11435 to save AGY tokens. "
             "Set background=true to dispatch non-blockingly and get a job_id immediately."
         ),
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -185,6 +197,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "action='wait' blocks briefly until a background job (including PreInvocation auto-dispatched jobs) finishes and returns its Markdown answer; "
             "'list' lists recent/active jobs; 'status' checks one job; 'cancel' stops a running job; 'handoff' writes a sanitized HANDOFF.md."
         ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -236,6 +254,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "Query agy-gemini-bridge invocation counts, Bridge tokens consumed (Web Gemini vs Local :11435), "
             "AGY net tokens saved (1x/4x), latency percentiles, and AGY auto-trigger conversion funnel."
         ),
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
