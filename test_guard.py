@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import stat
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -52,6 +54,10 @@ class GuardBaseTestCase(unittest.TestCase):
         os.environ["HOME"] = str(self.home_dir)
         os.environ["AGY_BRIDGE_TELEMETRY_DIR"] = str(self.telem_dir)
         os.environ.pop("AGY_BRIDGE_GUARD_MODE", None)
+        os.environ.pop("AGY_GEMINI_BRIDGE_ROOT", None)
+        os.environ.pop("AGY_BRIDGE_ROOT", None)
+        os.environ.pop("AGY_BRIDGE_SYNTHETIC", None)
+        os.environ.pop("AGY_GUARD_FUNNEL_MAX_BYTES", None)
         for exempt_var in agy_guard.EXEMPT_ENV_VARS:
             os.environ.pop(exempt_var, None)
         os.environ.pop("AGY_GUARD_ROOT_SESSION", None)
@@ -216,11 +222,15 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
             self.assertEqual(res, {"decision": "allow"})
 
         events = self._funnel_events()
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0]["decision"], "would_deny")
-        self.assertEqual(events[0]["mode"], "shadow")
-        self.assertFalse(events[0]["synthetic"])
-        serialized = json.dumps(events[0])
+        decision_events = [e for e in events if e.get("event") == "guard_decision"]
+        would_deny_events = [e for e in events if e.get("event") == "would_deny"]
+        self.assertEqual(len(decision_events), 3)
+        self.assertEqual(len(would_deny_events), 1)
+        self.assertEqual(would_deny_events[0]["decision"], "would_deny")
+        self.assertEqual(would_deny_events[0]["mode"], "shadow")
+        self.assertFalse(would_deny_events[0]["synthetic"])
+        self.assertEqual(would_deny_events[0]["decision_id"], decision_events[2]["decision_id"])
+        serialized = "\n".join(json.dumps(e) for e in events)
         self.assertNotIn(str(self.work_dir), serialized)
         self.assertNotIn(str(self.home_dir), serialized)
 
@@ -1101,6 +1111,350 @@ class TestKiroAuditGoldenFixtures(GuardBaseTestCase):
             agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_dbg, "toolCall": {"name": "read_file", "args": {"Path": str(files[2])}}})["decision"],
             "deny",
         )
+
+
+class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
+    _RFC3339_Z_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+    def _assert_common_v2_fields(self, ev: dict) -> None:
+        self.assertEqual(ev["schema_version"], 2)
+        self.assertEqual(uuid.UUID(ev["event_id"]).version, 4)
+        self.assertRegex(ev["ts"], self._RFC3339_Z_RE)
+        self.assertEqual(ev["ts"], ev["ts_utc"])
+        self.assertRegex(ev["date_local"], r"^\d{4}-\d{2}-\d{2}$")
+        self.assertIsInstance(ev["event"], str)
+        self.assertRegex(ev["workspace_hash"], r"^[0-9a-f]{12}$")
+        self.assertTrue(ev["episode_id"] is None or isinstance(ev["episode_id"], int))
+        self.assertIn(ev["mode"], agy_guard.VALID_MODES)
+        self.assertIsInstance(ev["synthetic"], bool)
+        self.assertEqual(ev["guard_version"], agy_guard.GUARD_VERSION)
+        self.assertEqual(ev["policy_version"], agy_guard.POLICY_VERSION)
+
+    def test_contract_a_path_resolution_four_env_combos_and_clean_stdout(self) -> None:
+        # 1) Default: neither AGY_BRIDGE_TELEMETRY_DIR nor root env vars set
+        with mock.patch.dict(os.environ, {"HOME": str(self.home_dir)}, clear=False):
+            for key in ("AGY_BRIDGE_TELEMETRY_DIR", "AGY_GEMINI_BRIDGE_ROOT", "AGY_BRIDGE_ROOT"):
+                os.environ.pop(key, None)
+            expected_default = (
+                self.home_dir / ".local" / "share" / "agy-gemini-bridge" / "telemetry" / "guard_funnel.jsonl"
+            ).resolve()
+            self.assertEqual(Path(agy_guard._telemetry_file_path()).resolve(), expected_default)
+
+        # 2) Compat alias AGY_BRIDGE_ROOT only -> <resolved_root>.parent / telemetry
+        alias_root = self.work_dir / "alias_area" / "bridge_work"
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": str(self.home_dir), "AGY_BRIDGE_ROOT": str(alias_root)},
+            clear=False,
+        ):
+            os.environ.pop("AGY_BRIDGE_TELEMETRY_DIR", None)
+            os.environ.pop("AGY_GEMINI_BRIDGE_ROOT", None)
+            self.assertEqual(
+                Path(agy_guard._telemetry_file_path()).resolve(),
+                (alias_root.parent / "telemetry" / "guard_funnel.jsonl").resolve(),
+            )
+
+        # 3) Canonical AGY_GEMINI_BRIDGE_ROOT beats differing AGY_BRIDGE_ROOT, and stdout stays clean
+        canon_root = self.work_dir / "canon_area" / "bridge_work"
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home_dir),
+                "AGY_GEMINI_BRIDGE_ROOT": str(canon_root),
+                "AGY_BRIDGE_ROOT": str(alias_root),
+            },
+            clear=False,
+        ):
+            os.environ.pop("AGY_BRIDGE_TELEMETRY_DIR", None)
+            self.assertEqual(
+                Path(agy_guard._telemetry_file_path()).resolve(),
+                (canon_root.parent / "telemetry" / "guard_funnel.jsonl").resolve(),
+            )
+            env_sub = dict(os.environ)
+            proc = subprocess.run(
+                ["python3", "-B", str(GUARD_SCRIPT), "--platform", "agy", "--event", "PreInvocation"],
+                input=json.dumps({"conversationId": "c-env", "cwd": str(self.work_dir), "lastUserInput": "short task"}),
+                text=True,
+                capture_output=True,
+                env=env_sub,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(json.loads(proc.stdout.strip()), {})
+            self.assertEqual(len(proc.stdout.strip().splitlines()), 1)
+
+        # 4) Explicit AGY_BRIDGE_TELEMETRY_DIR overrides both root vars
+        override_dir = self.work_dir / "explicit_telem"
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home_dir),
+                "AGY_BRIDGE_TELEMETRY_DIR": str(override_dir),
+                "AGY_GEMINI_BRIDGE_ROOT": str(canon_root),
+                "AGY_BRIDGE_ROOT": str(alias_root),
+            },
+            clear=False,
+        ):
+            self.assertEqual(
+                Path(agy_guard._telemetry_file_path()).resolve(),
+                (override_dir / "guard_funnel.jsonl").resolve(),
+            )
+
+    def test_contract_b_schema_v2_decision_id_cross_link_and_zero_leakage(self) -> None:
+        self.assertEqual(agy_guard.POLICY_VERSION, "2.3.1-p0")
+        os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
+        conv = {"conversationId": "conv-v2-e2e", "cwd": str(self.work_dir)}
+
+        secret_prompt_token = "SECRET_PROMPT_BODY_9911"
+        secret_cmd_token = "SECRET_CMD_ARG_8822"
+        f_small = _write_lines_file(self.work_dir / "small_v2.py", 120)
+        f1 = _write_lines_file(self.work_dir / "v2_1.py", 330)
+        f2 = _write_lines_file(self.work_dir / "v2_2.py", 330)
+        f3 = _write_lines_file(self.work_dir / "v2_3.py", 330)
+        wl_skill = _write_lines_file(self.work_dir / "skills" / "demo" / "SKILL.md", 350)
+
+        # 1) Normal prompt -> guard_decision(below_threshold, candidate=False, eligible=False)
+        agy_guard.evaluate_hook("agy", "PreInvocation", {**conv, "lastUserInput": f"edit typo {secret_prompt_token}"})
+
+        # 2) Heavy intent prompt -> guard_decision(nudge) + prompt_nudge sharing decision_id; repeat deduped
+        heavy_input = f"请做全库梳理 {secret_prompt_token}"
+        agy_guard.evaluate_hook("agy", "PreInvocation", {**conv, "lastUserInput": heavy_input})
+        agy_guard.evaluate_hook("agy", "PreInvocation", {**conv, "lastUserInput": heavy_input})
+
+        # 3) Whitelisted PreToolUse -> produces ZERO guard_decision events
+        count_before_wl = len(self._funnel_events())
+        agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(wl_skill)}}},
+        )
+        self.assertEqual(len(self._funnel_events()), count_before_wl)
+
+        # 4) Sliced read & <=300-line file -> sliced_within_budget & below_threshold (eligible=False)
+        agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f1), "StartLine": 1, "EndLine": 100}}},
+        )
+        agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f_small)}}},
+        )
+
+        # 5) 3 large files + duplicate toolCall.id -> f1, f2 (below_threshold, eligible=True), f3 (deny + decision_id match)
+        for idx, fp in enumerate((f1, f2, f3)):
+            tid = f"tc-v2-{idx}"
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv, "toolCall": {"id": tid, "name": "read_file", "args": {"Path": str(fp)}}},
+            )
+            # Duplicate tool id must not emit duplicate guard_decision/deny
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv, "toolCall": {"id": tid, "name": "read_file", "args": {"Path": str(fp)}}},
+            )
+
+        # 6) pack -> bridge_started (links last_decision_id), then in_progress wide read, then collect -> bridge_collected, then Stop
+        agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {**conv, "toolCall": {"name": "run_command", "args": {"CommandLine": f"agy-bridge pack --note {secret_cmd_token}"}}},
+        )
+        agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f3)}}},
+        )
+        agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {**conv, "toolCall": {"name": "run_command", "args": {"CommandLine": f"agy-bridge collect --note {secret_cmd_token}"}}},
+        )
+        agy_guard.evaluate_hook("agy", "Stop", conv)
+        # Second Stop on idle session -> not_applicable
+        agy_guard.evaluate_hook("agy", "Stop", conv)
+
+        # 7) Separate session with unknown_width sharing decision_id
+        conv_unk = {"conversationId": "conv-v2-unk", "cwd": str(self.work_dir)}
+        agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {
+                **conv_unk,
+                "toolCall": {
+                    "name": "mcp_agy-fast_fast_read_slices",
+                    "args": {"slices": [{"path": str(f_small), "ranges": []}], "lineRanges": [f"{f1}:bad"]},
+                },
+            },
+        )
+
+        events = self._funnel_events()
+        self.assertGreaterEqual(len(events), 10)
+        for ev in events:
+            self._assert_common_v2_fields(ev)
+
+        serialized = "\n".join(json.dumps(e, ensure_ascii=False) for e in events)
+        self.assertNotIn(secret_prompt_token, serialized)
+        self.assertNotIn(secret_cmd_token, serialized)
+        self.assertNotIn(str(self.work_dir), serialized)
+        self.assertNotIn(str(self.home_dir), serialized)
+
+        decisions = [e for e in events if e["event"] == "guard_decision"]
+        for dec in decisions:
+            self.assertEqual(uuid.UUID(dec["decision_id"]).version, 4)
+            self.assertIn(dec["action"], agy_guard.VALID_DECISION_ACTIONS)
+            self.assertIn(dec["reason"], agy_guard.VALID_DECISION_REASONS)
+            self.assertIsInstance(dec["candidate"], bool)
+            self.assertIsInstance(dec["eligible"], bool)
+            self.assertIsInstance(dec["unknown_width"], bool)
+
+        # Cross-link prompt_nudge <-> guard_decision
+        nudge_decs = [d for d in decisions if d["action"] == "nudge"]
+        nudge_obs = [e for e in events if e["event"] == "prompt_nudge"]
+        self.assertEqual(len(nudge_decs), 1)
+        self.assertEqual(len(nudge_obs), 1)
+        self.assertEqual(nudge_obs[0]["decision_id"], nudge_decs[0]["decision_id"])
+
+        # Cross-link deny <-> guard_decision (and idempotent dedup ensured only 1 deny)
+        deny_decs = [d for d in decisions if d["action"] == "deny"]
+        deny_obs = [e for e in events if e["event"] == "deny"]
+        self.assertEqual(len(deny_decs), 1)
+        self.assertEqual(len(deny_obs), 1)
+        self.assertEqual(deny_obs[0]["decision_id"], deny_decs[0]["decision_id"])
+        self.assertEqual(deny_decs[0]["reason"], "large_file_budget_reached")
+
+        # Bridge started / collected link episode_id and last_decision_id == deny decision_id
+        started = [e for e in events if e["event"] == "bridge_started"]
+        collected = [e for e in events if e["event"] == "bridge_collected"]
+        self.assertEqual(len(started), 1)
+        self.assertEqual(len(collected), 1)
+        self.assertEqual(started[0]["episode_id"], 1)
+        self.assertEqual(collected[0]["episode_id"], 1)
+        self.assertEqual(started[0]["last_decision_id"], deny_decs[0]["decision_id"])
+        self.assertEqual(collected[0]["last_decision_id"], deny_decs[0]["decision_id"])
+
+        # Bridge in progress reason emitted once
+        self.assertTrue(any(d["reason"] == "bridge_in_progress" and not d["eligible"] for d in decisions))
+
+        # Stop audits have valid UUID4 audit_id and finite result
+        stop_audits = [e for e in events if e["event"] == "stop_audit"]
+        self.assertEqual([s["result"] for s in stop_audits], ["collected", "not_applicable"])
+        for sa in stop_audits:
+            self.assertEqual(uuid.UUID(sa["audit_id"]).version, 4)
+            self.assertIn(sa["result"], agy_guard.VALID_STOP_AUDIT_RESULTS)
+            self.assertEqual(sa["status"], sa["result"])
+
+        # Unknown width observation shares decision_id with its guard_decision
+        unk_decs = [d for d in decisions if d["unknown_width"]]
+        unk_obs = [e for e in events if e["event"] == "unknown_width"]
+        self.assertEqual(len(unk_decs), 1)
+        self.assertEqual(len(unk_obs), 2)
+        for uo in unk_obs:
+            self.assertEqual(uo["decision_id"], unk_decs[0]["decision_id"])
+
+    def test_contract_c_synthetic_atomic_rotation_concurrency_and_fail_open(self) -> None:
+        # 1) AGY_BRIDGE_SYNTHETIC truthy values and payload marker
+        for raw_val in ("1", "true", "YES", " on "):
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_SYNTHETIC": raw_val}):
+                agy_guard._record_funnel_event({"event": "guard_decision", "mode": "shadow"}, {"cwd": str(self.work_dir)})
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_SYNTHETIC": "0"}):
+            agy_guard._record_funnel_event(
+                {"event": "guard_decision", "mode": "shadow"},
+                {"cwd": str(self.work_dir), "synthetic": True},
+            )
+            agy_guard._record_funnel_event(
+                {"event": "guard_decision", "mode": "shadow"},
+                {"cwd": str(self.work_dir), "synthetic": False},
+            )
+
+        syn_events = self._funnel_events()
+        self.assertEqual([e["synthetic"] for e in syn_events], [True, True, True, True, True, False])
+
+        # 2) Small-threshold rotation (simulating 5 MiB) keeps active + .1/.2/.3 max and no .4
+        (self.telem_dir / "guard_funnel.jsonl").unlink()
+        with mock.patch.dict(os.environ, {"AGY_GUARD_FUNNEL_MAX_BYTES": "650", "AGY_BRIDGE_SYNTHETIC": "1"}):
+            for idx in range(25):
+                agy_guard._record_funnel_event(
+                    {
+                        "event": "guard_decision",
+                        "mode": "shadow",
+                        "episode_id": idx,
+                        "decision_id": str(uuid.uuid4()),
+                        "candidate": False,
+                        "eligible": False,
+                        "unknown_width": False,
+                        "action": "none",
+                        "reason": "below_threshold",
+                    },
+                    {"cwd": str(self.work_dir)},
+                )
+
+        active = self.telem_dir / "guard_funnel.jsonl"
+        self.assertTrue(active.is_file())
+        self.assertTrue((self.telem_dir / "guard_funnel.jsonl.1").is_file())
+        self.assertTrue((self.telem_dir / "guard_funnel.jsonl.2").is_file())
+        self.assertTrue((self.telem_dir / "guard_funnel.jsonl.3").is_file())
+        self.assertFalse((self.telem_dir / "guard_funnel.jsonl.4").exists())
+        self.assertTrue((self.telem_dir / ".guard_funnel.lock").is_file())
+
+        # 3) Concurrent writes across rotations produce zero torn lines and zero errors
+        errors: list[BaseException] = []
+
+        def _rot_worker(tid: int) -> None:
+            try:
+                for step in range(8):
+                    agy_guard._record_funnel_event(
+                        {
+                            "event": "guard_decision",
+                            "mode": "shadow",
+                            "episode_id": tid * 100 + step,
+                            "decision_id": str(uuid.uuid4()),
+                            "candidate": False,
+                            "eligible": False,
+                            "unknown_width": False,
+                            "action": "none",
+                            "reason": "below_threshold",
+                        },
+                        {"cwd": str(self.work_dir)},
+                    )
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        with mock.patch.dict(os.environ, {"AGY_GUARD_FUNNEL_MAX_BYTES": "650", "AGY_BRIDGE_SYNTHETIC": "1"}):
+            threads = [threading.Thread(target=_rot_worker, args=(i,)) for i in range(6)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+
+        self.assertEqual(errors, [])
+        all_ids: list[str] = []
+        for suffix in ("", ".1", ".2", ".3"):
+            fpath = self.telem_dir / f"guard_funnel.jsonl{suffix}"
+            if fpath.is_file():
+                for line in fpath.read_text(encoding="utf-8").splitlines():
+                    parsed = json.loads(line)
+                    self._assert_common_v2_fields(parsed)
+                    self.assertTrue(parsed["synthetic"])
+                    all_ids.append(parsed["event_id"])
+        self.assertEqual(len(all_ids), len(set(all_ids)))
+
+        # 4) Write/rotation failure is strictly fail-open and logged to guard_errors.log
+        blocked_telem = self.work_dir / "not_a_dir"
+        blocked_telem.write_text("file-blocking-mkdir", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_TELEMETRY_DIR": str(blocked_telem)}):
+            res = agy_guard.evaluate_hook(
+                "agy",
+                "PreInvocation",
+                {"conversationId": "conv-err", "cwd": str(self.work_dir), "lastUserInput": "normal prompt"},
+            )
+            self.assertEqual(res, {})
+        err_log = self.home_dir / ".cache" / "agy-guard" / "guard_errors.log"
+        self.assertTrue(err_log.is_file())
+        self.assertIn("guard_decision", err_log.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
