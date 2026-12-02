@@ -45,7 +45,7 @@ from sanitizer import (  # noqa: E402
 )
 import web_relay  # noqa: E402
 
-BRIDGE_VERSION = "2.2.0"
+BRIDGE_VERSION = "2.3.0"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_MOUNT_DIR = Path("~/.local/share/agy-gemini-bridge/mnt")
@@ -816,16 +816,20 @@ def _playwright_available() -> bool:
 
 
 def _try_copy_clipboard(text: str) -> Tuple[bool, str]:
-    """Try copying text to X11/Wayland clipboard cleanly without failing on headless Linux."""
-    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+    """Try copying text to clipboard (macOS pbcopy or X11/Wayland) cleanly without failing headless."""
+    env = os.environ.copy()
+    has_x_or_wl = bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
+    if sys.platform == "darwin" and not has_x_or_wl:
+        candidates: List[List[str]] = [["pbcopy"]]
+    elif has_x_or_wl:
+        candidates = [
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+            ["wl-copy"],
+        ]
+    else:
         return False, "no_display"
 
-    env = os.environ.copy()
-    candidates = [
-        ["xclip", "-selection", "clipboard"],
-        ["xsel", "--clipboard", "--input"],
-        ["wl-copy"],
-    ]
     for cmd in candidates:
         exe = shutil.which(cmd[0])
         if not exe:
@@ -848,12 +852,14 @@ def _try_copy_clipboard(text: str) -> Tuple[bool, str]:
 
 
 def _read_clipboard() -> Tuple[str, str]:
-    """Read text from X11/Wayland clipboard using detect_display_env() so SSH/CLI sessions work."""
+    """Read text from clipboard (macOS pbpaste or X11/Wayland via detect_display_env)."""
     env = web_relay.detect_display_env()
-    if not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+    has_x_or_wl = bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
+    if sys.platform == "darwin" and not has_x_or_wl:
+        candidates: List[List[str]] = [["pbpaste"]]
+    elif not has_x_or_wl:
         raise BridgeError("No X11 DISPLAY or WAYLAND_DISPLAY available; cannot read clipboard")
-
-    if env.get("WAYLAND_DISPLAY") and not env.get("DISPLAY"):
+    elif env.get("WAYLAND_DISPLAY") and not env.get("DISPLAY"):
         candidates = [
             ["wl-paste"],
             ["xclip", "-o", "-selection", "clipboard"],
@@ -865,6 +871,8 @@ def _read_clipboard() -> Tuple[str, str]:
             ["xsel", "-ob"],
             ["wl-paste"],
         ]
+        if sys.platform == "darwin":
+            candidates.append(["pbpaste"])
 
     saw_tool = False
     saw_empty = False
@@ -899,7 +907,7 @@ def _read_clipboard() -> Tuple[str, str]:
     if saw_empty:
         raise BridgeError("Clipboard is empty")
     if not saw_tool:
-        raise BridgeError("No clipboard utility found (install xclip, xsel, or wl-clipboard)")
+        raise BridgeError("No clipboard utility found (install xclip, xsel, wl-clipboard, or use macOS pbpaste)")
     raise BridgeError(f"Failed to read clipboard: {last_err or 'clipboard unavailable'}")
 
 
@@ -1104,6 +1112,80 @@ def _relay_via_browser_harness(
         header = (
             f"# Result: {task_id}\n\n"
             f"- **Channel**: `browser-harness`\n"
+            f"- **Gemini URL**: `{gemini_url}`\n"
+            f"- **Model**: `{res.get('selected_model', model)}`\n"
+            f"- **Fallback Used**: `{res.get('fallback_used', False)}`\n"
+            f"- **Latency**: `{res.get('latency_s', 0.0)}s`\n"
+            f"- **Completed At**: `{_utc_now_iso()}`\n\n"
+            "---\n\n"
+        )
+        full_md = header + raw_md + "\n"
+    return full_md, res
+
+
+def _parse_extra_attachments(attach_arg: Optional[str]) -> List[Path]:
+    """Validate comma-separated sanitized attachment paths against secret/binary exclusions."""
+    if not attach_arg:
+        return []
+    paths: List[Path] = []
+    for raw in str(attach_arg).split(","):
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        p = Path(cleaned).expanduser().resolve()
+        if not p.is_file():
+            raise BridgeError(f"Attachment file not found: {p}")
+        for cand in (p.name, cleaned):
+            excluded, reason = is_excluded_rel_path(cand)
+            if excluded:
+                raise BridgeError(f"Attachment '{cand}' blocked by security exclusion ({reason})")
+        try:
+            sample = p.read_bytes()[:8192]
+        except OSError as exc:
+            raise BridgeError(f"Cannot read attachment {p}: {exc}") from exc
+        if is_binary_bytes(sample):
+            raise BridgeError(f"Attachment '{p.name}' rejected: binary file")
+        paths.append(p)
+    return paths
+
+
+def _relay_via_ego_browser(
+    task_id: str,
+    task_text: str,
+    snapshot_path: Optional[Path],
+    extra_attachments: Sequence[Path],
+    assets_out_dir: Optional[Path],
+    gemini_url: str,
+    model: str = "4 Neon",
+    thinking: str = "High",
+    timeout: int = 240,
+    tool_mode: str = "",
+) -> Tuple[str, Dict[str, Any]]:
+    if not hasattr(web_relay, "relay_via_ego_browser"):
+        raise BridgeError("web_relay.relay_via_ego_browser is not available")
+    try:
+        res = web_relay.relay_via_ego_browser(
+            task_id=task_id,
+            task_text=task_text,
+            snapshot_path=snapshot_path,
+            extra_attachments=extra_attachments,
+            assets_out_dir=assets_out_dir,
+            gemini_url=gemini_url,
+            model=model,
+            thinking=thinking,
+            timeout=timeout,
+            tool_mode=tool_mode,
+        )
+    except web_relay.WebRelayError as exc:
+        raise BridgeError(str(exc)) from exc
+
+    raw_md = str(res.get("result_md") or "").strip()
+    if raw_md.startswith(f"# Result: {task_id}"):
+        full_md = raw_md + "\n"
+    else:
+        header = (
+            f"# Result: {task_id}\n\n"
+            f"- **Channel**: `ego-browser`\n"
             f"- **Gemini URL**: `{gemini_url}`\n"
             f"- **Model**: `{res.get('selected_model', model)}`\n"
             f"- **Fallback Used**: `{res.get('fallback_used', False)}`\n"
@@ -1541,6 +1623,9 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
         elif hasattr(web_relay, "is_browser_harness_available") and web_relay.is_browser_harness_available():
             selected_mode = "browser-harness"
             auto_reason = "browser_harness_available"
+        elif hasattr(web_relay, "is_ego_browser_available") and web_relay.is_ego_browser_available():
+            selected_mode = "ego-browser"
+            auto_reason = "ego_browser_available"
         elif prompt_chars <= MAX_LOCAL_LLM_PROMPT_CHARS and _is_local_llm_reachable(args.llm_url):
             selected_mode = "local-llm"
             auto_reason = "compact_prompt_local_llm"
@@ -1617,6 +1702,26 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
         )
         latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - started_at), 3))
         used_model = str(cdp_meta.get("selected_model") or target_model)
+    elif selected_mode == "ego-browser":
+        snapshot_path = _resolve_relay_snapshot_path(root, task_id, inbox_meta)
+        extra_attachments = _parse_extra_attachments(getattr(args, "attach", None))
+        task_text = _build_harness_task_text(prompt_text, snapshot_path)
+        ego_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", web_relay.DEFAULT_GEMINI_URL)
+        assets_out_dir = _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}_assets")
+        result_md, cdp_meta = _relay_via_ego_browser(
+            task_id=task_id,
+            task_text=task_text,
+            snapshot_path=snapshot_path,
+            extra_attachments=extra_attachments,
+            assets_out_dir=assets_out_dir,
+            gemini_url=ego_url,
+            model=str(target_model),
+            thinking=str(target_thinking),
+            timeout=args.timeout,
+            tool_mode=str(getattr(args, "tool_mode", "") or ""),
+        )
+        latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - started_at), 3))
+        used_model = str(cdp_meta.get("selected_model") or target_model)
     elif selected_mode == "cdp":
         result_md, cdp_meta = _relay_via_cdp(
             task_id=task_id,
@@ -1673,6 +1778,10 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
     }
     if cdp_meta:
         payload["fallback_used"] = bool(cdp_meta.get("fallback_used", False))
+        if cdp_meta.get("saved_assets"):
+            payload["saved_assets"] = list(cdp_meta["saved_assets"])
+        if cdp_meta.get("chat_url"):
+            payload["chat_url"] = str(cdp_meta["chat_url"])
     return payload
 
 
@@ -2017,6 +2126,15 @@ def _collect_task(
             _atomic_write_text(archived_inbox, inbox_text)
             inbox_path.unlink()
         outbox_path.unlink()
+
+        outbox_assets_dir = _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}_assets")
+        if outbox_assets_dir.is_dir():
+            archived_assets_dir = _ensure_within(archive_dir, archive_dir / "assets")
+            archived_assets_dir.mkdir(parents=True, exist_ok=True)
+            for asset_file in sorted(outbox_assets_dir.iterdir()):
+                if asset_file.is_file():
+                    shutil.copy2(asset_file, archived_assets_dir / asset_file.name)
+            shutil.rmtree(outbox_assets_dir, ignore_errors=True)
 
         result_bytes = result_text.encode("utf-8")
         result_sha256 = hashlib.sha256(result_bytes).hexdigest()
@@ -2461,16 +2579,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--force", action="store_true", help="Override an existing non-idle lease")
     p_pack.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
 
-    p_relay = sub.add_parser("relay", parents=[common], help="Execute or export task via browser-harness, cdp, local-llm, or bundle")
+    p_relay = sub.add_parser("relay", parents=[common], help="Execute or export task via ego-browser, browser-harness, cdp, local-llm, or bundle")
     p_relay.add_argument("--task-id", required=True, help="Task ID from 01_INBOX")
-    p_relay.add_argument("--mode", default="auto", choices=("auto", "browser-harness", "cdp", "local-llm", "bundle"), help="Relay channel")
+    p_relay.add_argument("--mode", default="auto", choices=("auto", "ego-browser", "browser-harness", "cdp", "local-llm", "bundle"), help="Relay channel")
     p_relay.add_argument("--cdp-url", default=DEFAULT_CDP_URL, help=f"CDP URL (default: {DEFAULT_CDP_URL})")
     p_relay.add_argument("--llm-url", default=DEFAULT_LLM_URL, help=f"Local OpenAI-compatible URL (default: {DEFAULT_LLM_URL})")
     p_relay.add_argument("--llm-model", default=DEFAULT_LLM_MODEL, help=f"Local LLM model ID (default: {DEFAULT_LLM_MODEL})")
     p_relay.add_argument("--model", default=None, help="Target Web Gemini model (e.g. '4 Neon', '4 Carbon', '4 Hydrogen')")
     p_relay.add_argument("--thinking", default=None, help="Target thinking depth hint (default: High)")
     p_relay.add_argument("--gem-url", default=None, help="Optional custom Gemini Gem URL")
-    p_relay.add_argument("--timeout", type=int, default=180, help="Timeout in seconds for cdp/browser-harness/local-llm")
+    p_relay.add_argument("--attach", default=None, help="Optional comma-separated sanitized text/CSV/Markdown files to attach in ego-browser")
+    p_relay.add_argument("--tool-mode", default="", choices=("", "create_image"), help="Optional Web Gemini tool toggle (e.g. create_image)")
+    p_relay.add_argument("--timeout", type=int, default=180, help="Timeout in seconds for ego-browser/cdp/browser-harness/local-llm")
     p_relay.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
 
     p_submit = sub.add_parser("submit", parents=[common], help="Atomically write external result to 02_OUTBOX")
