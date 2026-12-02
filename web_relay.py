@@ -2828,10 +2828,10 @@ try:
                     "  len = t.length;"
                     "  sig = len + ':' + t.slice(-80);"
                     "  const low = t.toLowerCase();"
-                    "  if (low.includes('sorry, something went wrong') || (t.length < 220 && (low.includes('i encountered an error doing what you asked') || low.includes('could you try again')))) err = true;"
+                    "  if (t.length < 280 && (low.includes('sorry, something went wrong') || low.includes('i encountered an error doing what you asked') || low.includes('could you try again'))) err = true;"
                     "}"
                     "const alerts = Array.from(document.querySelectorAll('[role=\"alert\"], .error-message'));"
-                    "for (const a of alerts) { const r = a.getBoundingClientRect(); const at = (a.innerText || '').toLowerCase(); if (r.width > 0 && (at.includes('sorry, something went wrong') || at.includes('encountered an error'))) err = true; }"
+                    "for (const a of alerts) { const r = a.getBoundingClientRect(); const at = (a.innerText || '').toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes('sorry, something went wrong') || at.includes('encountered an error'))) err = true; }"
                     "return {count: nodes.length, stopActive, err, len, sig};"
                     "})()"
                 )
@@ -3862,9 +3862,11 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
           });
           const low = t.toLowerCase();
           if (
-            low.includes("sorry, something went wrong") ||
-            low.includes("something went wrong") ||
-            (t.length < 220 && (low.includes("i encountered an error doing what you asked") || low.includes("could you try again")))
+            t.length < 280 &&
+            (low.includes("sorry, something went wrong") ||
+              low.includes("something went wrong") ||
+              low.includes("i encountered an error doing what you asked") ||
+              low.includes("could you try again"))
           ) {
             err = true;
           }
@@ -3873,7 +3875,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         for (const a of alerts) {
           const r = a.getBoundingClientRect();
           const at = (a.innerText || "").toLowerCase();
-          if (r.width > 0 && (at.includes("something went wrong") || at.includes("encountered an error"))) err = true;
+          if (r.width > 0 && at.length < 280 && (at.includes("something went wrong") || at.includes("encountered an error"))) err = true;
         }
         return { count: nodes.length, stopActive, err, len, imgCnt, sig, hasHeader, hasSpinner, hasActions };
       };
