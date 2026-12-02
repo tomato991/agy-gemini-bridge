@@ -6,15 +6,20 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import mimetypes
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
@@ -23,8 +28,37 @@ DEFAULT_CDP_URL = f"http://127.0.0.1:{DEFAULT_CDP_PORT}"
 DEFAULT_GEMINI_URL = "https://gemini.google.com/app"
 DEFAULT_CHROME_PROFILE_DIR = Path.home() / ".config" / "agy-gemini-bridge" / "chrome-profile"
 HOST_DEVTOOLS_ACTIVE_PORT = Path.home() / ".config" / "google-chrome" / "DevToolsActivePort"
+DEFAULT_DEVTOOLS_ACTIVE_PORT_FILE = HOST_DEVTOOLS_ACTIVE_PORT
+_ORIG_HOST_DEVTOOLS_ACTIVE_PORT = HOST_DEVTOOLS_ACTIVE_PORT
+DEFAULT_ALLOW_WAIT_SECONDS = 60.0
+DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS = 2.0
 BROWSER_HARNESS_PATH = Path.home() / ".local" / "share" / "jev-ultrafast" / ".venv" / "bin" / "browser-harness"
 EGO_BROWSER_PATH = Path.home() / ".local" / "bin" / "ego-browser"
+
+UPLOAD_PREVIEW_SELECTORS = (
+    "uploader-file-preview",
+    "[data-test-id*='file-preview']",
+    "[data-test-id*='attachment']",
+    "[class*='file-preview']",
+    "[class*='attachment-chip']",
+)
+UPLOAD_ERROR_SELECTORS = (
+    "[role='alert']",
+    "[data-test-id*='upload-error']",
+    "[class*='upload-error']",
+)
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEVTOOLS_WS_RE = re.compile(r"^/devtools/browser/[A-Za-z0-9._-]+$")
+_DEVTOOLS_REDACT_RE = re.compile(r"(/devtools/browser/)[^/?#\s]+")
+_GEMINI_APP_PATH_RE = re.compile(r"^(?P<prefix>/u/\d+)?/app(?:/.*)?$")
+_GEMINI_USER_PREFIX_RE = re.compile(r"^(/u/\d+)(?:/|$)")
+_IMAGE_ONLY_TOKENS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".heic", ".avif", ".ico", ".tiff",
+})
+_TEXT_OR_DOC_TOKENS = frozenset({
+    ".txt", "text/plain", "text/*", ".md", ".csv", ".json", ".pdf", "application/*",
+})
 
 MODEL_FALLBACK_CHAIN = (
     "4 Neon",
@@ -278,12 +312,709 @@ INSERT_TEXT_JS = r"""
 """
 
 
+OPEN_UPLOAD_MENU_JS = r"""
+() => {
+  const els = Array.from(document.querySelectorAll('button, [role="button"]'));
+  const vis = els.filter((el) => {
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && !el.disabled;
+  });
+  const btn =
+    vis.find((el) => /upload\s*&\s*tools/i.test((el.getAttribute("aria-label") || "") + " " + (el.innerText || ""))) ||
+    vis.find((el) => /upload|add files|上传|添加/i.test((el.getAttribute("aria-label") || "") + " " + (el.innerText || ""))) ||
+    document.querySelector('[data-test-id*="upload"] button, button[data-test-id*="upload"]');
+  if (btn) {
+    btn.click();
+    return true;
+  }
+  return false;
+}
+"""
+
+CLICK_UPLOAD_FILES_MENU_ITEM_JS = r"""
+() => {
+  const items = Array.from(
+    document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .cdk-overlay-pane [role="option"]')
+  );
+  for (const el of items) {
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") continue;
+    const txt = (el.innerText || el.getAttribute("aria-label") || "").trim();
+    if (/upload files?|from computer|upload from computer|上传文件|从计算机上传/i.test(txt)) {
+      el.click();
+      return txt || "clicked";
+    }
+  }
+  return "";
+}
+"""
+
+SCORE_AND_MARK_FILE_INPUT_JS = r"""
+() => {
+  document.querySelectorAll("input[data-agy-idx]").forEach((el) => el.removeAttribute("data-agy-idx"));
+  const imageTokens = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".heic", ".avif", ".ico", ".tiff"]);
+  const textTokens = new Set([".txt", "text/plain", "text/*", ".md", ".csv", ".json", ".pdf", "application/*"]);
+  const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+  let best = null;
+  let validCount = 0;
+  const summary = [];
+  inputs.forEach((el, idx) => {
+    const acceptRaw = (el.getAttribute("accept") || "").trim();
+    const tokens = acceptRaw.toLowerCase().split(",").map((s) => s.trim()).filter(Boolean);
+    const isGeneric = tokens.length === 0 || tokens.includes("*/*");
+    const hasText = tokens.some((t) => textTokens.has(t) || t.startsWith("text/"));
+    const isImageOnly = tokens.length > 0 && !isGeneric && !hasText && tokens.every((t) => t.startsWith("image/") || imageTokens.has(t));
+    const inComposer = Boolean(
+      el.closest("rich-textarea, chat-window, .input-area, .input-area-container, [data-test-id*='composer'], form")
+    );
+    let score = -1;
+    if (!el.disabled && !isImageOnly) {
+      score = 10;
+      if (tokens.includes(".txt") || tokens.includes("text/plain") || tokens.includes("text/*")) {
+        score += 50;
+      } else if (isGeneric) {
+        score += 30;
+      }
+      if (inComposer) score += 25;
+      if (((el.className || "").toString()).includes("hidden-file-input")) score += 10;
+      if (el.multiple) score += 5;
+    }
+    summary.push({ idx, accept: acceptRaw, disabled: Boolean(el.disabled), multiple: Boolean(el.multiple), inComposer, score });
+    if (score >= 0) {
+      validCount += 1;
+      if (!best || score > best.score) {
+        best = { el, score, accept: acceptRaw, inComposer };
+      }
+    }
+  });
+  if (best) {
+    best.el.setAttribute("data-agy-idx", "0");
+  }
+  return {
+    found: Boolean(best),
+    count: inputs.length,
+    validCount,
+    selectedAccept: best ? best.accept : "",
+    selectedInComposer: best ? best.inComposer : false,
+    selectedMultiple: best ? Boolean(best.el.multiple) : false,
+    candidatesSummary: summary.slice(0, 6),
+  };
+}
+"""
+
+PROBE_UPLOAD_STATE_JS = r"""
+(arg) => {
+  const previewSelectors = (arg && arg.previewSelectors) || ["uploader-file-preview"];
+  const errorSelectors = (arg && arg.errorSelectors) || ["[role='alert']"];
+  const expectedNames = ((arg && arg.expectedNames) || []).map((n) => String(n || "").toLowerCase()).filter(Boolean);
+
+  const u = (location.href || "").toLowerCase();
+  let authError = "";
+  if (u.includes("accounts.google.com") || u.includes("/servicelogin") || u.includes("/signin") || u.includes("sorry/index")) {
+    authError = "redirect:" + (location.pathname || "/");
+  } else if (document.querySelector('input[type="password"], iframe[src*="recaptcha"], iframe[src*="turnstile"], .g-recaptcha, #captcha-form')) {
+    authError = "auth_gate:" + (location.pathname || "/");
+  }
+
+  const box = document.querySelector(
+    'rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea'
+  );
+  const hasComposer = Boolean(box && box.getBoundingClientRect().width > 0 && box.getBoundingClientRect().height > 0);
+
+  let errorText = "";
+  for (const esel of errorSelectors) {
+    const errs = Array.from(document.querySelectorAll(esel));
+    for (const el of errs) {
+      const r = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") continue;
+      const t = (el.innerText || el.textContent || "").trim();
+      if (t) {
+        errorText = t.slice(0, 200);
+        break;
+      }
+    }
+    if (errorText) break;
+  }
+
+  const chipSet = new Set();
+  for (const sel of previewSelectors) {
+    try {
+      document.querySelectorAll(sel).forEach((el) => {
+        const r = el.getBoundingClientRect();
+        const st = getComputedStyle(el);
+        if (r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden") {
+          chipSet.add(el);
+        }
+      });
+    } catch (_e) {}
+  }
+  const chips = Array.from(chipSet);
+  const chipTexts = chips.map((el) => (el.innerText || el.textContent || el.getAttribute("aria-label") || "").toLowerCase());
+  let matchedCount = 0;
+  for (const name of expectedNames) {
+    if (chipTexts.some((t) => t.includes(name))) matchedCount += 1;
+  }
+
+  const spinSels = "mat-spinner, mat-progress-spinner, [role='progressbar'], .spinner";
+  const spinSet = new Set();
+  for (const chip of chips) {
+    chip.querySelectorAll(spinSels).forEach((s) => spinSet.add(s));
+  }
+  document.querySelectorAll("uploader-file-preview mat-spinner, uploader-file-preview mat-progress-spinner, uploader-file-preview [role='progressbar'], uploader-file-preview .spinner").forEach((s) => spinSet.add(s));
+  const visSpins = Array.from(spinSet).filter((el) => {
+    const s = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    return s.display !== "none" && s.visibility !== "hidden" && s.opacity !== "0" && r.width > 0 && r.height > 0;
+  }).length;
+
+  return {
+    count: chips.length,
+    matchedCount,
+    visSpins,
+    errorText,
+    authError,
+    hasComposer,
+    urlPath: location.pathname || "/",
+  };
+}
+"""
+
+
 class WebRelayError(RuntimeError):
     """Base error for Web Gemini CDP browser lifecycle and relay operations."""
 
 
 class WebRelayAuthError(WebRelayError):
     """Raised when Google authentication, login wall, or anti-bot gate is detected."""
+
+
+class WebRelayUploadError(WebRelayError):
+    """Raised when attachment preparation, file input selection, or preview settle fails."""
+
+
+@dataclass(frozen=True)
+class DevToolsActivePort:
+    """Validated Chrome DevToolsActivePort descriptor."""
+
+    port: int
+    ws_path: str
+
+    @property
+    def browser_ws_url(self) -> str:
+        return f"ws://127.0.0.1:{self.port}{self.ws_path}"
+
+    @property
+    def redacted_ws_url(self) -> str:
+        return redact_ws_url(self.browser_ws_url) or ""
+
+
+def redact_ws_url(url: Optional[str]) -> Optional[str]:
+    """Mask browser WebSocket capability UUIDs so they never appear in logs or status JSON."""
+    if url is None:
+        return None
+    return _DEVTOOLS_REDACT_RE.sub(r"\1<redacted>", str(url))
+
+
+def _resolve_active_port_file(active_port_file: Optional[Union[str, Path]] = None) -> Path:
+    if active_port_file is not None:
+        return Path(active_port_file).expanduser()
+    if DEFAULT_DEVTOOLS_ACTIVE_PORT_FILE != _ORIG_HOST_DEVTOOLS_ACTIVE_PORT:
+        return Path(DEFAULT_DEVTOOLS_ACTIVE_PORT_FILE).expanduser()
+    return Path(HOST_DEVTOOLS_ACTIVE_PORT).expanduser()
+
+
+def read_devtools_active_port(
+    path: Optional[Union[str, Path]] = None,
+) -> Optional[DevToolsActivePort]:
+    """Parse and strictly validate Chrome's DevToolsActivePort file."""
+    target = _resolve_active_port_file(path)
+    try:
+        if not target.is_file():
+            return None
+        raw_bytes = target.read_bytes()
+        if not raw_bytes or len(raw_bytes) > 4096 or b"\r" in raw_bytes or b"\x00" in raw_bytes:
+            return None
+        raw = raw_bytes.decode("utf-8", errors="strict")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+    lines = raw.split("\n")
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+    if len(lines) != 2:
+        return None
+
+    port_str, ws_path = lines[0], lines[1]
+    if not port_str or port_str != port_str.strip() or not port_str.isdigit():
+        return None
+    try:
+        port = int(port_str)
+    except ValueError:
+        return None
+    if not (1 <= port <= 65535):
+        return None
+
+    if not ws_path or ws_path != ws_path.strip() or any(ch.isspace() for ch in ws_path):
+        return None
+    if not ws_path.startswith("/devtools/browser/") or not _DEVTOOLS_WS_RE.match(ws_path):
+        return None
+
+    return DevToolsActivePort(port=port, ws_path=ws_path)
+
+
+def _is_loopback_port_listening(port: int, timeout: float = 0.8) -> bool:
+    try:
+        port_i = int(port)
+    except (TypeError, ValueError):
+        return False
+    if not (1 <= port_i <= 65535):
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", port_i), timeout=max(0.05, float(timeout))):
+            return True
+    except OSError:
+        return False
+
+
+def _probe_cdp_http_status(
+    cdp_url: str,
+    timeout: float = DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS,
+) -> Tuple[Optional[int], Optional[Dict[str, Any]], str]:
+    url = cdp_url.rstrip("/") + "/json/version"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with _loopback_opener().open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            if not (200 <= status < 300):
+                return status, None, f"HTTP {status} from {url}"
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            return status, (data if isinstance(data, dict) else {"raw": data}), ""
+    except urllib.error.HTTPError as exc:
+        return exc.code, None, f"HTTP {exc.code}: {exc.reason}"
+    except Exception as exc:
+        return None, None, str(exc)
+
+
+def _fetch_cdp_version(cdp_url: str, timeout: float = 2.0) -> Optional[Dict[str, Any]]:
+    status, data, _ = _probe_cdp_http_status(cdp_url, timeout=timeout)
+    if status is not None and 200 <= status < 300:
+        return data
+    return None
+
+
+_ORIG_FETCH_CDP_VERSION = _fetch_cdp_version
+
+
+def _discover_cdp_endpoint_with_version(
+    cdp_url: str = DEFAULT_CDP_URL,
+    active_port_file: Optional[Path] = None,
+    timeout: float = DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS,
+    allow_remote: bool = False,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    try:
+        parsed = urllib.parse.urlsplit((cdp_url or "").strip())
+    except ValueError as exc:
+        return (
+            {
+                "state": "invalid_endpoint",
+                "reachable": False,
+                "browser_ws_url": None,
+                "redacted_ws_url": None,
+                "source": None,
+                "port": None,
+                "detail": f"Invalid CDP URL: {exc}",
+            },
+            None,
+        )
+
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https", "ws", "wss") or not host:
+        return (
+            {
+                "state": "invalid_endpoint",
+                "reachable": False,
+                "browser_ws_url": None,
+                "redacted_ws_url": None,
+                "source": None,
+                "port": None,
+                "detail": f"Unsupported or malformed CDP URL scheme: {redact_ws_url(cdp_url)}",
+            },
+            None,
+        )
+
+    if not allow_remote and host not in _LOOPBACK_HOSTS:
+        return (
+            {
+                "state": "invalid_endpoint",
+                "reachable": False,
+                "browser_ws_url": None,
+                "redacted_ws_url": None,
+                "source": None,
+                "port": parsed.port,
+                "detail": f"Refusing non-loopback CDP endpoint host: {host}",
+            },
+            None,
+        )
+
+    if scheme in ("ws", "wss"):
+        ws_port = parsed.port
+        if ws_port is None or not (1 <= ws_port <= 65535):
+            return (
+                {
+                    "state": "invalid_endpoint",
+                    "reachable": False,
+                    "browser_ws_url": None,
+                    "redacted_ws_url": redact_ws_url(cdp_url),
+                    "source": "explicit_ws",
+                    "port": ws_port,
+                    "detail": "Explicit WebSocket CDP URL must specify a valid port",
+                },
+                None,
+            )
+        listening = (
+            True
+            if (allow_remote and host not in _LOOPBACK_HOSTS)
+            else _is_loopback_port_listening(ws_port, timeout=min(0.8, max(0.2, float(timeout))))
+        )
+        if listening:
+            return (
+                {
+                    "state": "ws_available",
+                    "reachable": True,
+                    "browser_ws_url": cdp_url.strip(),
+                    "redacted_ws_url": redact_ws_url(cdp_url.strip()),
+                    "source": "explicit_ws",
+                    "port": ws_port,
+                    "detail": "",
+                },
+                None,
+            )
+        return (
+            {
+                "state": "unreachable",
+                "reachable": False,
+                "browser_ws_url": None,
+                "redacted_ws_url": redact_ws_url(cdp_url.strip()),
+                "source": "explicit_ws",
+                "port": ws_port,
+                "detail": f"Explicit WebSocket port {ws_port} is not listening",
+            },
+            None,
+        )
+
+    http_port = parsed.port or (443 if scheme == "https" else 80)
+    if _fetch_cdp_version is not _ORIG_FETCH_CDP_VERSION:
+        ver = _fetch_cdp_version(cdp_url, timeout=timeout)
+        http_status: Optional[int] = 200 if ver is not None else None
+        http_data = ver
+        http_err = "" if ver is not None else "CDP HTTP endpoint unavailable"
+    else:
+        http_status, http_data, http_err = _probe_cdp_http_status(cdp_url, timeout=timeout)
+
+    if http_status is not None and 200 <= http_status < 300:
+        raw_ws = http_data.get("webSocketDebuggerUrl") if isinstance(http_data, dict) else None
+        clean_ws: Optional[str] = None
+        if isinstance(raw_ws, str) and raw_ws.strip():
+            cand_ws = raw_ws.strip()
+            try:
+                ws_parsed = urllib.parse.urlsplit(cand_ws)
+            except ValueError:
+                ws_parsed = None
+            if (
+                ws_parsed is None
+                or ws_parsed.scheme.lower() not in ("ws", "wss")
+                or not ws_parsed.hostname
+                or (not allow_remote and ws_parsed.hostname.lower() not in _LOOPBACK_HOSTS)
+            ):
+                return (
+                    {
+                        "state": "invalid_endpoint",
+                        "reachable": False,
+                        "browser_ws_url": None,
+                        "redacted_ws_url": None,
+                        "source": "http_json_version",
+                        "port": http_port,
+                        "detail": "Refusing non-loopback or invalid webSocketDebuggerUrl from /json/version",
+                    },
+                    None,
+                )
+            clean_ws = cand_ws
+        return (
+            {
+                "state": "http_ok",
+                "reachable": True,
+                "browser_ws_url": clean_ws,
+                "redacted_ws_url": redact_ws_url(clean_ws),
+                "source": "http_json_version",
+                "port": http_port,
+                "detail": "",
+            },
+            http_data,
+        )
+
+    if http_status == 403:
+        return (
+            {
+                "state": "permission_blocked",
+                "reachable": False,
+                "browser_ws_url": None,
+                "redacted_ws_url": None,
+                "source": "http_json_version",
+                "port": http_port,
+                "detail": "permission_blocked: Chrome Allow popup pending",
+            },
+            None,
+        )
+
+    dtp_path = _resolve_active_port_file(active_port_file)
+    dtp = read_devtools_active_port(dtp_path)
+    if dtp is not None:
+        if _is_loopback_port_listening(dtp.port, timeout=min(0.8, max(0.2, float(timeout)))):
+            msg = (
+                "HTTP /json/version returned 404; discovered live DevToolsActivePort"
+                if http_status == 404
+                else "Discovered live DevToolsActivePort"
+            )
+            return (
+                {
+                    "state": "ws_available",
+                    "reachable": True,
+                    "browser_ws_url": dtp.browser_ws_url,
+                    "redacted_ws_url": dtp.redacted_ws_url,
+                    "source": "DevToolsActivePort",
+                    "port": dtp.port,
+                    "detail": msg,
+                },
+                None,
+            )
+        return (
+            {
+                "state": "stale",
+                "reachable": False,
+                "browser_ws_url": None,
+                "redacted_ws_url": dtp.redacted_ws_url,
+                "source": "DevToolsActivePort",
+                "port": dtp.port,
+                "detail": f"DevToolsActivePort port {dtp.port} is not listening (stale)",
+            },
+            None,
+        )
+
+    if dtp_path.exists():
+        return (
+            {
+                "state": "invalid_endpoint",
+                "reachable": False,
+                "browser_ws_url": None,
+                "redacted_ws_url": None,
+                "source": "DevToolsActivePort",
+                "port": http_port,
+                "detail": "DevToolsActivePort exists but failed validation",
+            },
+            None,
+        )
+
+    detail = (
+        f"HTTP 404 at {cdp_url}/json/version and no DevToolsActivePort"
+        if http_status == 404
+        else (http_err or f"CDP endpoint {cdp_url} unreachable")
+    )
+    return (
+        {
+            "state": "unreachable",
+            "reachable": False,
+            "browser_ws_url": None,
+            "redacted_ws_url": None,
+            "source": None,
+            "port": http_port,
+            "detail": detail,
+        },
+        None,
+    )
+
+
+def discover_cdp_endpoint(
+    cdp_url: str = DEFAULT_CDP_URL,
+    active_port_file: Optional[Path] = None,
+    timeout: float = DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS,
+    allow_remote: bool = False,
+) -> Dict[str, Any]:
+    """Discover an existing Chrome CDP HTTP or DevToolsActivePort WebSocket endpoint safely."""
+    info, _ = _discover_cdp_endpoint_with_version(
+        cdp_url=cdp_url,
+        active_port_file=active_port_file,
+        timeout=timeout,
+        allow_remote=allow_remote,
+    )
+    return info
+
+
+def infer_gemini_route(
+    tab_urls: Sequence[str],
+    explicit_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Infer clean Gemini app URL and /u/<n> account prefix without copying conversation IDs."""
+    if explicit_url is not None and str(explicit_url).strip() and str(explicit_url).strip().upper() != "AUTO":
+        raw_explicit = str(explicit_url).strip()
+        try:
+            parsed = urllib.parse.urlsplit(raw_explicit)
+        except ValueError as exc:
+            raise WebRelayError(f"Invalid explicit Gemini URL: {exc}") from exc
+        if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "gemini.google.com":
+            raise WebRelayError(
+                f"Explicit Gemini URL must use https://gemini.google.com (got: {raw_explicit})"
+            )
+        path = parsed.path or "/app"
+        m_prefix = _GEMINI_USER_PREFIX_RE.match(path)
+        prefix = m_prefix.group(1) if m_prefix else ""
+        if "/gem/" in path:
+            clean_url = f"https://gemini.google.com{path}"
+        else:
+            clean_url = f"https://gemini.google.com{prefix}/app"
+        return {
+            "origin": "https://gemini.google.com",
+            "account_prefix": prefix,
+            "clean_url": clean_url,
+            "source": "explicit",
+        }
+
+    for raw_url in tab_urls:
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            continue
+        try:
+            parsed = urllib.parse.urlsplit(raw_url.strip())
+        except ValueError:
+            continue
+        if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "gemini.google.com":
+            continue
+        m = _GEMINI_APP_PATH_RE.match(parsed.path or "")
+        if not m:
+            continue
+        prefix = m.group("prefix") or ""
+        return {
+            "origin": "https://gemini.google.com",
+            "account_prefix": prefix,
+            "clean_url": f"https://gemini.google.com{prefix}/app",
+            "source": "existing_tab",
+        }
+
+    return {
+        "origin": "https://gemini.google.com",
+        "account_prefix": "",
+        "clean_url": DEFAULT_GEMINI_URL,
+        "source": "generic_app",
+    }
+
+
+def prepare_upload_spec(source_path: Path, staging_dir: Path) -> Dict[str, Any]:
+    """Prepare a Gemini-compatible upload spec, staging .md/.markdown files as UTF-8 .txt copies."""
+    src = Path(source_path).expanduser().resolve()
+    stg = Path(staging_dir).expanduser().resolve()
+    if not src.is_file() or src.stat().st_size <= 0:
+        raise WebRelayUploadError(f"Attachment file missing or empty: {src.name}")
+
+    stg.mkdir(parents=True, exist_ok=True)
+    if src.suffix.lower() in {".md", ".markdown"}:
+        stem_up = src.stem.upper()
+        if stem_up == "SNAPSHOT" or "code_snapshot" in src.stem.lower():
+            base_name = "agy-code-snapshot"
+        else:
+            cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", src.stem).strip("-")
+            base_name = cleaned or "agy-attachment"
+        candidate_name = f"{base_name}.txt"
+        dest = (stg / candidate_name).resolve()
+        counter = 2
+        while dest.exists():
+            candidate_name = f"{base_name}-{counter}.txt"
+            dest = (stg / candidate_name).resolve()
+            counter += 1
+        try:
+            dest.relative_to(stg)
+        except ValueError as exc:
+            raise WebRelayUploadError("Staged upload path escaped staging directory") from exc
+        content = src.read_text(encoding="utf-8", errors="replace")
+        dest.write_text(content, encoding="utf-8")
+        return {
+            "source_path": str(src),
+            "upload_path": str(dest),
+            "display_name": dest.name,
+            "mime_type": "text/plain",
+            "is_temp_copy": True,
+        }
+
+    guessed, _ = mimetypes.guess_type(src.name)
+    mime_type = guessed or "text/plain"
+    return {
+        "source_path": str(src),
+        "upload_path": str(src),
+        "display_name": src.name,
+        "mime_type": mime_type,
+        "is_temp_copy": False,
+    }
+
+
+def cleanup_upload_specs(specs: Sequence[Dict[str, Any]]) -> None:
+    """Remove any temporary staged upload copies without modifying original source files."""
+    for spec in specs:
+        if not isinstance(spec, dict) or not spec.get("is_temp_copy"):
+            continue
+        raw_path = spec.get("upload_path")
+        if not raw_path:
+            continue
+        try:
+            Path(str(raw_path)).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def score_file_input(attrs: Dict[str, Any]) -> int:
+    """Score a DOM file <input> candidate; returns < 0 for disabled or image-only inputs."""
+    if not isinstance(attrs, dict) or attrs.get("disabled"):
+        return -1
+    input_type = str(attrs.get("type") or "file").strip().lower()
+    if input_type and input_type != "file":
+        return -1
+
+    accept_raw = str(attrs.get("accept") or "").strip().lower()
+    tokens = [tok.strip() for tok in accept_raw.split(",") if tok.strip()]
+    is_generic = (not tokens) or ("*/*" in tokens)
+    has_text = any(tok in _TEXT_OR_DOC_TOKENS or tok.startswith("text/") for tok in tokens)
+    is_image_only = bool(tokens) and not is_generic and not has_text and all(
+        tok.startswith("image/") or tok in _IMAGE_ONLY_TOKENS for tok in tokens
+    )
+    if is_image_only:
+        return -1
+
+    score = 10
+    if any(tok in {".txt", "text/plain", "text/*"} for tok in tokens):
+        score += 50
+    elif is_generic:
+        score += 30
+    if attrs.get("in_composer") or attrs.get("inside_composer"):
+        score += 25
+    cls_val = str(attrs.get("class_name") or attrs.get("class") or "")
+    if "hidden-file-input" in cls_val:
+        score += 10
+    if attrs.get("multiple"):
+        score += 5
+    return score
+
+
+def choose_file_input(candidates: Sequence[Dict[str, Any]]) -> int:
+    """Return index of best compatible file input candidate, or -1 if none qualify."""
+    best_idx = -1
+    best_score = -1
+    for idx, cand in enumerate(candidates):
+        sc = score_file_input(cand)
+        if sc >= 0 and sc > best_score:
+            best_score = sc
+            best_idx = idx
+    return best_idx
 
 
 def _loopback_opener() -> urllib.request.OpenerDirector:
@@ -373,20 +1104,6 @@ def _find_chrome_binary() -> str:
     raise WebRelayError(
         "Google Chrome binary not found (checked /opt/google/chrome/chrome and google-chrome in PATH)."
     )
-
-
-def _fetch_cdp_version(cdp_url: str, timeout: float = 2.0) -> Optional[Dict[str, Any]]:
-    url = cdp_url.rstrip("/") + "/json/version"
-    req = urllib.request.Request(url, method="GET")
-    try:
-        with _loopback_opener().open(req, timeout=timeout) as resp:
-            if not (200 <= resp.status < 300):
-                return None
-            raw = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(raw)
-            return data if isinstance(data, dict) else {"raw": data}
-    except Exception:
-        return None
 
 
 def _playwright_available() -> bool:
@@ -677,17 +1394,23 @@ def _check_auth_or_captcha(page: Any) -> Optional[str]:
 def browser_status(
     cdp_url: str = DEFAULT_CDP_URL,
     profile_dir: Optional[Union[str, Path]] = None,
+    active_port_file: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Inspect dedicated CDP endpoint, host DevToolsActivePort, browser-harness, and Gemini login."""
+    """Inspect CDP endpoint, DevToolsActivePort, browser-harness, and Gemini status without hanging."""
     prof = (
         Path(profile_dir).expanduser().resolve()
         if profile_dir is not None
         else DEFAULT_CHROME_PROFILE_DIR.expanduser().resolve()
     )
-    cdp_version = _fetch_cdp_version(cdp_url, timeout=2.0)
-    cdp_reachable = cdp_version is not None
-    host_dtp = HOST_DEVTOOLS_ACTIVE_PORT.expanduser()
+    host_dtp = _resolve_active_port_file(active_port_file)
+    existing_chrome, cdp_version = _discover_cdp_endpoint_with_version(
+        cdp_url=cdp_url,
+        active_port_file=host_dtp,
+        timeout=DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS,
+    )
+    cdp_reachable = bool(cdp_version is not None or existing_chrome.get("reachable"))
     harness = BROWSER_HARNESS_PATH.expanduser()
+    harness_status = get_browser_harness_status(require_existing_daemon=False)
     pw_avail = _playwright_available()
     dedicated_pids = _find_dedicated_chrome_pids(prof, root_only=True)
 
@@ -695,13 +1418,15 @@ def browser_status(
     login_required = False
     check_error: Optional[str] = None
 
-    if cdp_reachable and pw_avail:
+    # Only run Playwright page probe when HTTP /json/version is 200 OK (dedicated Chrome or explicit 9222).
+    # Never open a short-timeout WebSocket probe on Chrome 147+ default profile (would trigger & abandon Allow popup).
+    if existing_chrome.get("state") == "http_ok" and cdp_version is not None and pw_avail:
         try:
             from playwright.sync_api import sync_playwright
 
             with _loopback_no_proxy_env():
                 with sync_playwright() as pw:
-                    browser = pw.chromium.connect_over_cdp(cdp_url)
+                    browser = pw.chromium.connect_over_cdp(cdp_url, timeout=2000)
                     try:
                         context = browser.contexts[0] if browser.contexts else browser.new_context()
                         page = context.new_page()
@@ -739,27 +1464,47 @@ def browser_status(
                         except Exception:
                             pass
         except Exception as exc:
-            check_error = str(exc)
+            check_error = redact_ws_url(str(exc))
 
     ego_bin = _resolve_ego_browser_bin()
     ego_exists = bool(ego_bin and ego_bin.exists())
     ego_exec = bool(ego_bin and ego_bin.is_file() and os.access(ego_bin, os.X_OK))
 
-    if not cdp_reachable:
+    authorization_required = bool(
+        existing_chrome.get("state") == "permission_blocked"
+        or harness_status.get("permission_blocked")
+        or (existing_chrome.get("state") == "ws_available" and not harness_status.get("browser_ready"))
+    )
+
+    if authorization_required:
+        recommended_action = "Run: agy-bridge browser connect --wait-allow 60"
+        next_action = recommended_action
+    elif harness_status.get("browser_ready"):
+        recommended_action = "Ready for automated relay: agy-bridge relay --task-id <taskId> --mode auto"
+        next_action = recommended_action
+    elif not cdp_reachable:
         next_action = (
             "Run: agy-bridge browser start (or use --mode ego-browser)"
             if ego_exec
             else "Run: agy-bridge browser start"
         )
+        recommended_action = (
+            "Run: agy-bridge browser connect --wait-allow 60"
+            if harness_status.get("needs_connect")
+            else next_action
+        )
     elif not pw_avail:
         next_action = "Install python playwright or use: agy-bridge relay --mode bundle"
+        recommended_action = next_action
     elif login_required or not gemini_logged_in:
         next_action = (
             "Log into https://gemini.google.com/app once in the dedicated Chrome window "
             "(~/.config/agy-gemini-bridge/chrome-profile)"
         )
+        recommended_action = next_action
     else:
         next_action = "Ready for automated relay: agy-bridge relay --task-id <taskId> --mode cdp"
+        recommended_action = next_action
 
     return {
         "status": "OK",
@@ -773,11 +1518,20 @@ def browser_status(
             "path": str(host_dtp),
             "exists": host_dtp.exists(),
         },
+        "existing_chrome": {
+            "state": existing_chrome.get("state"),
+            "reachable": existing_chrome.get("reachable"),
+            "redacted_ws_url": existing_chrome.get("redacted_ws_url"),
+            "source": existing_chrome.get("source"),
+            "port": existing_chrome.get("port"),
+            "detail": existing_chrome.get("detail"),
+        },
         "browser_harness": {
             "path": str(harness),
             "exists": harness.exists(),
             "executable": harness.is_file() and os.access(harness, os.X_OK),
         },
+        "browser_harness_status": harness_status,
         "ego_browser": {
             "path": str(ego_bin or EGO_BROWSER_PATH),
             "exists": ego_exists,
@@ -786,8 +1540,10 @@ def browser_status(
         "playwright_available": pw_avail,
         "gemini_logged_in": gemini_logged_in,
         "login_required": login_required,
+        "authorization_required": authorization_required,
         "check_error": check_error,
         "next_action": next_action,
+        "recommended_action": recommended_action,
     }
 
 
@@ -805,7 +1561,11 @@ def _build_model_candidates(requested_model: str) -> List[str]:
     return ordered
 
 
-def _select_gemini_model(page: Any, requested_model: str) -> Tuple[str, bool]:
+def _select_gemini_model(
+    page: Any,
+    requested_model: str,
+    thinking: str = "",
+) -> Tuple[str, bool]:
     """Attempt model selection with graceful fallback chain; returns (selected_model, fallback_used)."""
     candidates = _build_model_candidates(requested_model)
     switcher_selectors = (
@@ -832,51 +1592,204 @@ def _select_gemini_model(page: Any, requested_model: str) -> Tuple[str, bool]:
     if switcher is None:
         return (requested_model or "default", False) if requested_model == "default" else ("default", True)
 
-    if current_label and requested_model.lower() in current_label.lower():
-        return current_label, False
+    selected_model = current_label or "default"
+    fallback_used = False
+    already_selected = bool(current_label and requested_model.lower() in current_label.lower())
+    if not already_selected:
+        try:
+            switcher.click()
+        except Exception:
+            return (current_label or "default"), True
 
-    try:
-        switcher.click()
-    except Exception:
-        return (current_label or "default"), True
-
-    menu_item_selectors = (
-        'gem-menu-item[role="menuitemradio"]',
-        '[role="menuitemradio"]',
-        '[role="menuitem"]',
-        '[role="option"]',
-        "button.mat-mdc-menu-item",
-        ".cdk-overlay-pane button",
-    )
-    for cand in candidates:
-        for msel in menu_item_selectors:
-            locs = page.locator(msel)
-            try:
-                cnt = locs.count()
-            except Exception:
-                continue
-            if not isinstance(cnt, int) or cnt <= 0:
-                continue
-            for idx in range(cnt):
-                item = locs.nth(idx)
+        menu_item_selectors = (
+            'gem-menu-item[role="menuitemradio"]',
+            '[role="menuitemradio"]',
+            '[role="menuitem"]',
+            '[role="option"]',
+            "button.mat-mdc-menu-item",
+            ".cdk-overlay-pane button",
+        )
+        matched_model = False
+        for cand in candidates:
+            for msel in menu_item_selectors:
+                locs = page.locator(msel)
                 try:
-                    if item.is_visible(timeout=300) is not True:
-                        continue
-                    txt = item.inner_text()
-                    if not isinstance(txt, str):
-                        continue
-                    if cand.lower() in txt.lower():
-                        item.click()
-                        fallback_used = cand.lower() != requested_model.lower()
-                        return cand, fallback_used
+                    cnt = locs.count()
                 except Exception:
                     continue
+                if not isinstance(cnt, int) or cnt <= 0:
+                    continue
+                for idx in range(cnt):
+                    item = locs.nth(idx)
+                    try:
+                        if item.is_visible(timeout=300) is not True:
+                            continue
+                        txt = item.inner_text()
+                        if not isinstance(txt, str):
+                            continue
+                        if cand.lower() in txt.lower():
+                            item.click()
+                            selected_model = cand
+                            fallback_used = cand.lower() != requested_model.lower()
+                            matched_model = True
+                            break
+                    except Exception:
+                        continue
+                if matched_model:
+                    break
+            if matched_model:
+                break
+        if not matched_model:
+            fallback_used = True
+    else:
+        selected_model = current_label
+
+    want_thinking = (thinking or "").strip().lower()
+    if want_thinking:
+        try:
+            sub_locs = page.locator('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item')
+            sub_cnt = sub_locs.count()
+            if isinstance(sub_cnt, int) and sub_cnt > 0:
+                for idx in range(sub_cnt):
+                    sub = sub_locs.nth(idx)
+                    try:
+                        if sub.is_visible(timeout=200) is True and "thinking" in (sub.inner_text() or "").lower():
+                            sub.click()
+                            time.sleep(0.2)
+                            t_locs = page.locator(
+                                '.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"]'
+                            )
+                            t_cnt = t_locs.count()
+                            if isinstance(t_cnt, int) and t_cnt > 0:
+                                for tidx in range(t_cnt):
+                                    titem = t_locs.nth(tidx)
+                                    ttxt = (titem.inner_text() or "").strip().splitlines()[0].strip().lower()
+                                    if ttxt == want_thinking:
+                                        titem.click()
+                                        break
+                            break
+                    except Exception:
+                        continue
+        except Exception:
+            pass
 
     try:
         page.keyboard.press("Escape")
     except Exception:
         pass
-    return (current_label or "default"), True
+    return selected_model, fallback_used
+
+
+def _upload_playwright_attachments(
+    page: Any,
+    specs: Sequence[Dict[str, Any]],
+    *,
+    upload_timeout: float = 30.0,
+    debug_upload: bool = False,
+) -> None:
+    """Upload staged attachments via Playwright CDP with input scoring & preview settle state machine."""
+    if not specs:
+        return
+
+    auth_reason = _check_auth_or_captcha(page)
+    if auth_reason:
+        raise WebRelayAuthError(f"Web Gemini auth redirect before upload ({auth_reason})")
+
+    def _ensure_upload_input() -> Tuple[Dict[str, Any], bool]:
+        step_menu_clicked = False
+        inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
+        if not isinstance(inp, dict) or not inp.get("found"):
+            clicked = bool(page.evaluate(OPEN_UPLOAD_MENU_JS))
+            if clicked:
+                step_menu_clicked = True
+                time.sleep(0.4)
+                inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
+            if not isinstance(inp, dict) or not inp.get("found"):
+                deadline_inp = time.monotonic() + 5.0
+                while time.monotonic() < deadline_inp:
+                    item_clicked = page.evaluate(CLICK_UPLOAD_FILES_MENU_ITEM_JS)
+                    if item_clicked:
+                        step_menu_clicked = True
+                    time.sleep(0.35)
+                    inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
+                    if isinstance(inp, dict) and inp.get("found"):
+                        break
+
+        if not isinstance(inp, dict) or not inp.get("found"):
+            cnt = inp.get("count", 0) if isinstance(inp, dict) else 0
+            raise WebRelayUploadError(
+                f"Could not locate compatible non-image file upload input (candidates={cnt}, menu_clicked={menu_clicked or step_menu_clicked}). "
+                "The task was not submitted."
+            )
+        return inp, step_menu_clicked
+
+    menu_clicked = False
+    all_expected = [str(s["display_name"]) for s in specs]
+    settled_count = 0
+
+    for file_idx, spec in enumerate(specs):
+        probe_inp, step_menu = _ensure_upload_input()
+        menu_clicked = menu_clicked or step_menu
+        # Upload sequentially one file per CDP setFileInputFiles call so single-file
+        # Gemini <input type="file"> controls reliably mount every attachment chip.
+        page.locator('input[type="file"][data-agy-idx="0"]').first.set_input_files([str(spec["upload_path"])])
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+
+        expected_so_far = all_expected[: file_idx + 1]
+        target_count = max(settled_count + 1, file_idx + 1)
+        deadline = time.monotonic() + max(5.0, float(upload_timeout))
+        stable_polls = 0
+        last_st: Dict[str, Any] = {}
+        file_settled = False
+        while time.monotonic() < deadline:
+            st = page.evaluate(
+                PROBE_UPLOAD_STATE_JS,
+                {
+                    "previewSelectors": list(UPLOAD_PREVIEW_SELECTORS),
+                    "errorSelectors": list(UPLOAD_ERROR_SELECTORS),
+                    "expectedNames": expected_so_far,
+                },
+            )
+            if isinstance(st, dict):
+                last_st = st
+                if st.get("authError"):
+                    raise WebRelayAuthError(f"Web Gemini auth redirect during upload ({st['authError']})")
+                if st.get("errorText"):
+                    raise WebRelayUploadError(f"Gemini attachment upload failed: {st['errorText']}")
+                count = int(st.get("count") or 0)
+                matched = int(st.get("matchedCount") or 0)
+                vis_spins = int(st.get("visSpins") or 0)
+                enough = matched >= len(expected_so_far) or count >= target_count
+                if enough and count > 0 and vis_spins == 0:
+                    stable_polls += 1
+                    if stable_polls >= 2:
+                        settled_count = count
+                        file_settled = True
+                        break
+                else:
+                    stable_polls = 0
+            time.sleep(0.4)
+
+        if not file_settled:
+            diag_parts = [
+                f"path={last_st.get('urlPath', '/')}",
+                f"accept={probe_inp.get('selectedAccept', '')!r}",
+                f"multiple={bool(probe_inp.get('selectedMultiple'))}",
+                f"file_index={file_idx + 1}/{len(specs)}",
+                f"candidates={probe_inp.get('count', 0)}",
+                f"menu_clicked={menu_clicked}",
+                f"preview_count={last_st.get('count', 0)}",
+                f"spinner_count={last_st.get('visSpins', 0)}",
+            ]
+            if debug_upload and last_st.get("errorText"):
+                diag_parts.append(f"alert={last_st['errorText']!r}")
+            raise WebRelayUploadError(
+                f"Timed out waiting for uploader-file-preview chip to settle ({', '.join(diag_parts)}). "
+                "The task was not submitted."
+            )
 
 
 def _insert_prompt_fast(page: Any, editor: Any, editor_selectors: Sequence[str], prompt_text: str) -> None:
@@ -971,20 +1884,41 @@ def relay_via_web_gemini(
     timeout: int = 180,
     gem_url: Optional[str] = None,
     skip_cdp_probe: bool = False,
+    attachments: Sequence[Path] = (),
+    wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS,
+    upload_timeout: float = 30.0,
+    debug_upload: bool = False,
+    reuse_existing: bool = True,
+    active_port_file: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Send prompt_text to Gemini Web via Playwright CDP, extract clean Markdown, and close tab."""
-    del thinking  # Reserved for UI thinking toggle extensions; model selection uses fallback chain.
+    """Send prompt_text (+ optional attachments) to Gemini Web via Playwright CDP."""
+    del reuse_existing
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
         raise WebRelayError("Playwright is not installed; install playwright or use --mode bundle") from exc
 
-    if not skip_cdp_probe and _fetch_cdp_version(cdp_url, timeout=2.0) is None:
-        raise WebRelayError(
-            f"CDP endpoint {cdp_url} is not reachable. Run `agy-bridge browser start` first."
+    connect_target = cdp_url
+    browser_reused = str(connect_target).strip().lower().startswith(("ws://", "wss://"))
+    if not skip_cdp_probe:
+        disc = discover_cdp_endpoint(
+            cdp_url=cdp_url,
+            active_port_file=active_port_file,
+            timeout=DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS,
         )
+        if disc.get("state") == "permission_blocked":
+            raise WebRelayAuthError(
+                f"Chrome remote-debugging Allow popup is pending ({disc.get('detail')}). "
+                f"Run `agy-bridge browser connect --wait-allow {int(max(1.0, wait_allow_seconds))}` and click Allow."
+            )
+        if not disc.get("reachable"):
+            raise WebRelayError(
+                f"CDP endpoint {cdp_url} is not reachable ({disc.get('detail')}). "
+                "Run `agy-bridge browser start` or `agy-bridge browser connect` first."
+            )
+        connect_target = disc.get("browser_ws_url") or cdp_url
+        browser_reused = disc.get("source") in ("DevToolsActivePort", "explicit_ws")
 
-    target_url = gem_url or DEFAULT_GEMINI_URL
     started_at = time.monotonic()
 
     editor_selectors = (
@@ -1006,126 +1940,188 @@ def relay_via_web_gemini(
         '[data-message-author-role="model"]',
     )
 
-    with _loopback_no_proxy_env():
-        with sync_playwright() as pw:
-            browser = pw.chromium.connect_over_cdp(cdp_url)
-            try:
-                context = browser.contexts[0] if browser.contexts else browser.new_context()
-                page = context.new_page()
+    staging_tmp: Optional[tempfile.TemporaryDirectory[str]] = None
+    specs: List[Dict[str, Any]] = []
+    attach_chars = 0
+    raw_attachments = [Path(p) for p in attachments if p is not None]
+    try:
+        if raw_attachments:
+            staging_tmp = tempfile.TemporaryDirectory(prefix="agy_cdp_upload_")
+            stg_dir = Path(staging_tmp.name)
+            for ap in raw_attachments:
+                spec = prepare_upload_spec(ap, stg_dir)
+                specs.append(spec)
                 try:
-                    page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                    attach_chars += len(Path(spec["source_path"]).read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    attach_chars += Path(spec["source_path"]).stat().st_size
 
-                    auth_reason = _check_auth_or_captcha(page)
-                    if auth_reason:
-                        raise WebRelayAuthError(
-                            f"Web Gemini requires manual login or verification ({auth_reason}). "
-                            "Log into https://gemini.google.com/app in the dedicated Chrome window once."
-                        )
+        with _loopback_no_proxy_env():
+            with sync_playwright() as pw:
+                connect_timeout_ms = max(1000, int(float(wait_allow_seconds) * 1000.0))
+                try:
+                    browser = pw.chromium.connect_over_cdp(connect_target, timeout=connect_timeout_ms)
+                except TypeError:
+                    browser = pw.chromium.connect_over_cdp(connect_target)
+                try:
+                    open_tab_urls: List[str] = []
+                    try:
+                        for ctx in getattr(browser, "contexts", []) or []:
+                            for pg in getattr(ctx, "pages", []) or []:
+                                u = getattr(pg, "url", None)
+                                if isinstance(u, str) and u:
+                                    open_tab_urls.append(u)
+                    except Exception:
+                        open_tab_urls = []
 
-                    editor = None
-                    for sel in editor_selectors:
-                        loc = page.locator(sel).first
-                        try:
-                            loc.wait_for(state="visible", timeout=5000)
-                            editor = loc
-                            break
-                        except Exception:
-                            continue
-                    if editor is None:
-                        post_auth = _check_auth_or_captcha(page)
-                        if post_auth:
+                    explicit_for_route = gem_url
+                    if (
+                        explicit_for_route is not None
+                        and explicit_for_route.strip().rstrip("/") == DEFAULT_GEMINI_URL
+                    ):
+                        explicit_for_route = None
+                    route = infer_gemini_route(open_tab_urls, explicit_url=explicit_for_route)
+                    target_url = route["clean_url"]
+
+                    context = browser.contexts[0] if browser.contexts else browser.new_context()
+                    page = context.new_page()
+                    try:
+                        page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+
+                        auth_reason = _check_auth_or_captcha(page)
+                        if auth_reason:
                             raise WebRelayAuthError(
-                                f"Web Gemini login/CAPTCHA gate detected ({post_auth})."
+                                f"Web Gemini requires manual login or verification ({auth_reason}). "
+                                "Log into https://gemini.google.com/app in Chrome once."
                             )
-                        raise WebRelayError(
-                            f"Could not locate Gemini prompt input on {target_url} for task {task_id}"
-                        )
 
-                    selected_model, fallback_used = _select_gemini_model(page, model)
-                    _insert_prompt_fast(page, editor, editor_selectors, prompt_text)
-
-                    initial_count = _count_response_elements(page, response_selectors)
-
-                    sent = False
-                    for sel in send_selectors:
-                        btn = page.locator(sel).first
-                        try:
-                            if btn.is_visible(timeout=800) is True and btn.is_enabled(timeout=800) is True:
-                                btn.click()
-                                sent = True
+                        editor = None
+                        for sel in editor_selectors:
+                            loc = page.locator(sel).first
+                            try:
+                                loc.wait_for(state="visible", timeout=5000)
+                                editor = loc
                                 break
-                        except Exception:
-                            continue
-                    if not sent:
-                        # Also support standard mocks where is_visible/is_enabled aren't explicitly set to True
+                            except Exception:
+                                continue
+                        if editor is None:
+                            post_auth = _check_auth_or_captcha(page)
+                            if post_auth:
+                                raise WebRelayAuthError(
+                                    f"Web Gemini login/CAPTCHA gate detected ({post_auth})."
+                                )
+                            raise WebRelayError(
+                                f"Could not locate Gemini prompt input on {target_url} for task {task_id}"
+                            )
+
+                        selected_model, fallback_used = _select_gemini_model(page, model, thinking=thinking)
+                        if specs:
+                            _upload_playwright_attachments(
+                                page,
+                                specs,
+                                upload_timeout=upload_timeout,
+                                debug_upload=debug_upload,
+                            )
+                        _insert_prompt_fast(page, editor, editor_selectors, prompt_text)
+
+                        initial_count = _count_response_elements(page, response_selectors)
+
+                        sent = False
                         for sel in send_selectors:
                             btn = page.locator(sel).first
                             try:
-                                if bool(btn.is_visible(timeout=500)) and bool(btn.is_enabled(timeout=500)):
+                                if btn.is_visible(timeout=800) is True and btn.is_enabled(timeout=800) is True:
                                     btn.click()
                                     sent = True
                                     break
                             except Exception:
                                 continue
-                    if not sent:
-                        page.keyboard.press("Enter")
+                        if not sent:
+                            # Also support standard mocks where is_visible/is_enabled aren't explicitly set to True
+                            for sel in send_selectors:
+                                btn = page.locator(sel).first
+                                try:
+                                    if bool(btn.is_visible(timeout=500)) and bool(btn.is_enabled(timeout=500)):
+                                        btn.click()
+                                        sent = True
+                                        break
+                                except Exception:
+                                    continue
+                        if not sent:
+                            page.keyboard.press("Enter")
 
-                    deadline = time.monotonic() + max(15, int(timeout))
-                    last_md = ""
-                    stable_ticks = 0
-                    timed_out = True
-                    while time.monotonic() < deadline:
-                        stop_active = _is_stop_button_visible(page)
-                        current_md = _extract_latest_response_markdown(
-                            page,
-                            response_selectors,
-                            min_index=initial_count,
-                        )
-                        if not stop_active and current_md and current_md == last_md:
-                            stable_ticks += 1
-                            if stable_ticks >= 3:
-                                timed_out = False
-                                break
-                        else:
-                            last_md = current_md
-                            stable_ticks = 0
-                        time.sleep(1.0)
+                        deadline = time.monotonic() + max(15, int(timeout))
+                        last_md = ""
+                        stable_ticks = 0
+                        timed_out = True
+                        while time.monotonic() < deadline:
+                            stop_active = _is_stop_button_visible(page)
+                            current_md = _extract_latest_response_markdown(
+                                page,
+                                response_selectors,
+                                min_index=initial_count,
+                            )
+                            if not stop_active and current_md and current_md == last_md:
+                                stable_ticks += 1
+                                if stable_ticks >= 3:
+                                    timed_out = False
+                                    break
+                            else:
+                                last_md = current_md
+                                stable_ticks = 0
+                            time.sleep(1.0)
 
-                    if timed_out and _is_stop_button_visible(page):
-                        raise WebRelayError(
-                            f"Timed out mid-stream while Gemini was still generating ({task_id})"
-                        )
+                        if timed_out and _is_stop_button_visible(page):
+                            raise WebRelayError(
+                                f"Timed out mid-stream while Gemini was still generating ({task_id})"
+                            )
 
-                    if not last_md:
-                        raise WebRelayError(
-                            f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})"
-                        )
+                        if not last_md:
+                            raise WebRelayError(
+                                f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})"
+                            )
 
-                    latency_s = max(0.0, time.monotonic() - started_at)
-                    return {
-                        "result_md": last_md,
-                        "selected_model": selected_model,
-                        "fallback_used": fallback_used,
-                        "latency_s": round(latency_s, 3),
-                        "raw_chars": len(prompt_text),
-                        "result_chars": len(last_md),
-                    }
+                        latency_s = max(0.0, time.monotonic() - started_at)
+                        return {
+                            "result_md": last_md,
+                            "selected_model": selected_model,
+                            "fallback_used": fallback_used,
+                            "latency_s": round(latency_s, 3),
+                            "raw_chars": len(prompt_text) + attach_chars,
+                            "result_chars": len(last_md),
+                            "gemini_account_prefix": route["account_prefix"],
+                            "browser_reused": browser_reused,
+                        }
+                    finally:
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
                 finally:
+                    # Playwright connect_over_cdp().close() detaches the client WebSocket without closing Chrome.
                     try:
-                        page.close()
+                        browser.close()
                     except Exception:
                         pass
-            finally:
-                try:
-                    browser.close()
-                except Exception:
-                    pass
+    finally:
+        cleanup_upload_specs(specs)
+        if staging_tmp is not None:
+            try:
+                staging_tmp.cleanup()
+            except Exception:
+                pass
+
+
+_ORIG_BROWSER_HARNESS_PATH = BROWSER_HARNESS_PATH
 
 
 def _resolve_browser_harness_bin() -> Optional[Path]:
     env_bin = os.environ.get("AGY_BRIDGE_BROWSER_HARNESS", "").strip()
     if env_bin:
         cand = Path(env_bin).expanduser()
+        return cand if cand.is_file() and os.access(cand, os.X_OK) else None
+    if BROWSER_HARNESS_PATH != _ORIG_BROWSER_HARNESS_PATH:
+        cand = BROWSER_HARNESS_PATH.expanduser()
         return cand if cand.is_file() and os.access(cand, os.X_OK) else None
     which_bin = shutil.which("browser-harness")
     if which_bin:
@@ -1136,33 +2132,249 @@ def _resolve_browser_harness_bin() -> Optional[Path]:
     return cand if cand.is_file() and os.access(cand, os.X_OK) else None
 
 
-def is_browser_harness_available() -> bool:
-    """Return True only if browser-harness binary exists and its daemon has an active browser."""
+def get_browser_harness_status(require_existing_daemon: bool = False) -> Dict[str, Any]:
+    """Return 3-state status for browser-harness (installed/daemon/browser_ready/chrome_running)."""
     harness_bin = _resolve_browser_harness_bin()
     if harness_bin is None:
-        return False
+        return {
+            "installed": False,
+            "daemon_alive": False,
+            "browser_ready": False,
+            "chrome_running": False,
+            "permission_blocked": False,
+            "usable": False,
+            "needs_connect": False,
+            "detail": "browser-harness binary not found",
+        }
+    cmd = [str(harness_bin), "doctor", "--json"]
+    if require_existing_daemon:
+        cmd.append("--require-existing-daemon")
     try:
         proc = subprocess.run(
-            [str(harness_bin), "doctor", "--json", "--require-existing-daemon"],
+            cmd,
             capture_output=True,
             text=True,
             timeout=4.0,
             check=False,
         )
-    except Exception:
-        return False
-    if proc.returncode != 0:
-        return False
+    except Exception as exc:
+        return {
+            "installed": True,
+            "daemon_alive": False,
+            "browser_ready": False,
+            "chrome_running": False,
+            "permission_blocked": False,
+            "usable": False,
+            "needs_connect": False,
+            "detail": str(exc)[:300],
+        }
+
+    raw_out = (proc.stdout or "").strip()
+    data: Optional[Dict[str, Any]] = None
+    if raw_out:
+        try:
+            parsed = json.loads(raw_out)
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            data = None
+
+    if data is None:
+        detail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()[:300]
+        return {
+            "installed": True,
+            "daemon_alive": False,
+            "browser_ready": False,
+            "chrome_running": False,
+            "permission_blocked": False,
+            "usable": False,
+            "needs_connect": False,
+            "detail": detail or "browser-harness doctor produced no JSON",
+        }
+
+    daemon_info = data.get("daemon") if isinstance(data.get("daemon"), dict) else {}
+    daemon_alive = bool(daemon_info.get("alive"))
+    browser_ready = bool(daemon_info.get("browser_ready"))
+    chrome_running = bool(data.get("chrome_running"))
+    detail = str(data.get("detail") or (proc.stderr or "").strip() or "")[:300]
+    permission_blocked = bool(
+        data.get("permission_blocked")
+        or ("403" in detail)
+        or ("allow" in detail.lower() and "permission" in detail.lower())
+    )
+    usable = bool(daemon_alive or chrome_running)
+    needs_connect = bool(usable and not browser_ready)
+    if not detail:
+        detail = f"daemon_alive={daemon_alive}, browser_ready={browser_ready}, chrome_running={chrome_running}"
+    return {
+        "installed": True,
+        "daemon_alive": daemon_alive,
+        "browser_ready": browser_ready,
+        "chrome_running": chrome_running,
+        "permission_blocked": permission_blocked,
+        "usable": usable,
+        "needs_connect": needs_connect,
+        "detail": detail,
+    }
+
+
+def is_browser_harness_available() -> bool:
+    """Return True if browser-harness is usable (daemon_alive or chrome_running), even before first Allow."""
+    st = get_browser_harness_status(require_existing_daemon=False)
+    return bool(st.get("usable"))
+
+
+def _sanitize_tab_url_for_output(raw_url: str) -> str:
     try:
-        data = json.loads((proc.stdout or "").strip() or "{}")
-    except Exception:
-        return False
-    if not isinstance(data, dict) or data.get("healthy") is False:
-        return False
-    daemon_info = data.get("daemon")
-    if isinstance(daemon_info, dict):
-        return bool(daemon_info.get("alive")) and bool(daemon_info.get("browser_ready"))
-    return bool(data.get("healthy"))
+        parsed = urllib.parse.urlsplit((raw_url or "").strip())
+    except ValueError:
+        return ""
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+
+
+def browser_connect(
+    wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS,
+    cdp_url: Optional[str] = None,
+    active_port_file: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Establish persistent connection to existing Chrome, waiting cleanly for user Allow click."""
+    wait_s = max(1.0, float(wait_allow_seconds))
+    probe_url = cdp_url or DEFAULT_CDP_URL
+    disc = discover_cdp_endpoint(
+        cdp_url=probe_url,
+        active_port_file=active_port_file,
+        timeout=DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS,
+    )
+
+    print(
+        f"Chrome may show an 'Allow remote debugging?' popup.\n"
+        f"Keep running and click Allow in Chrome; daemon will retain persistent connection.\n"
+        f"Waiting up to {int(wait_s)}s...",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    harness_bin = _resolve_browser_harness_bin()
+    if harness_bin is not None:
+        connect_script = (
+            "import json\n"
+            "t = list_tabs(include_chrome=False)\n"
+            'print("AGY_CONNECT_TABS:" + json.dumps([x.get("url", "") for x in t], ensure_ascii=False), flush=True)\n'
+        )
+        sub_timeout = wait_s + 15.0
+        try:
+            proc = subprocess.run(
+                [str(harness_bin)],
+                input=connect_script,
+                capture_output=True,
+                text=True,
+                timeout=sub_timeout,
+                check=False,
+                env=detect_display_env(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise WebRelayAuthError(
+                f"Timed out after {int(wait_s)}s waiting for Chrome Allow authorization via browser-harness. "
+                f"Re-run `agy-bridge browser connect --wait-allow {int(wait_s)}` and click Allow in Chrome."
+            ) from exc
+        except OSError as exc:
+            raise WebRelayError(f"Failed to run browser-harness connect: {exc}") from exc
+
+        tab_urls: Optional[List[str]] = None
+        for line in reversed((proc.stdout or "").splitlines()):
+            s = line.strip()
+            idx = s.find("AGY_CONNECT_TABS:")
+            if idx >= 0:
+                try:
+                    parsed = json.loads(s[idx + len("AGY_CONNECT_TABS:") :].strip())
+                    if isinstance(parsed, list):
+                        tab_urls = [str(u) for u in parsed]
+                        break
+                except json.JSONDecodeError:
+                    continue
+
+        if tab_urls is None or proc.returncode != 0:
+            err_msg = redact_ws_url((proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()) or ""
+            low = err_msg.lower()
+            if any(tok in low for tok in ("403", "allow", "permission", "timeout", "timed out", "unauthorized")):
+                raise WebRelayAuthError(
+                    f"Chrome authorization pending or denied ({err_msg[-300:]}). "
+                    f"Re-run `agy-bridge browser connect --wait-allow {int(wait_s)}` and click Allow."
+                )
+            raise WebRelayError(f"browser-harness connect failed: {err_msg[-300:]}")
+
+        gemini_tabs = [
+            _sanitize_tab_url_for_output(u)
+            for u in tab_urls
+            if infer_gemini_route([u])["source"] == "existing_tab"
+        ]
+        st = get_browser_harness_status(require_existing_daemon=False)
+        return {
+            "status": "OK",
+            "command": "browser_connect",
+            "channel": "browser-harness",
+            "browser_ready": bool(st.get("browser_ready", True) or tab_urls is not None),
+            "endpoint": disc.get("redacted_ws_url") or redact_ws_url(probe_url),
+            "gemini_tabs": gemini_tabs,
+            "tab_count": len(tab_urls),
+            "recommended_action": "Ready for automated relay: agy-bridge relay --task-id <taskId> --mode auto",
+        }
+
+    ws_target = disc.get("browser_ws_url") or (probe_url if disc.get("reachable") else None)
+    if not ws_target:
+        if disc.get("state") == "permission_blocked":
+            ws_target = probe_url
+        else:
+            raise WebRelayError(
+                f"No existing Chrome CDP endpoint found ({disc.get('detail')}). "
+                "Start Chrome or run `agy-bridge browser start`."
+            )
+
+    if not _playwright_available():
+        raise WebRelayError("Neither browser-harness nor Playwright is installed; cannot connect to Chrome.")
+
+    from playwright.sync_api import sync_playwright
+
+    tab_urls_pw: List[str] = []
+    try:
+        with _loopback_no_proxy_env():
+            with sync_playwright() as pw:
+                browser = pw.chromium.connect_over_cdp(ws_target, timeout=wait_s * 1000.0)
+                try:
+                    for ctx in getattr(browser, "contexts", []) or []:
+                        for pg in getattr(ctx, "pages", []) or []:
+                            u = getattr(pg, "url", None)
+                            if isinstance(u, str) and u:
+                                tab_urls_pw.append(u)
+                finally:
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
+    except Exception as exc:
+        err_clean = redact_ws_url(str(exc)) or str(exc)
+        raise WebRelayAuthError(
+            f"Failed or timed out waiting {int(wait_s)}s for Chrome CDP authorization ({err_clean}). "
+            f"Re-run `agy-bridge browser connect --wait-allow {int(wait_s)}` and click Allow in Chrome."
+        ) from exc
+
+    gemini_tabs_pw = [
+        _sanitize_tab_url_for_output(u)
+        for u in tab_urls_pw
+        if infer_gemini_route([u])["source"] == "existing_tab"
+    ]
+    return {
+        "status": "OK",
+        "command": "browser_connect",
+        "channel": "cdp",
+        "browser_ready": True,
+        "endpoint": disc.get("redacted_ws_url") or redact_ws_url(ws_target),
+        "gemini_tabs": gemini_tabs_pw,
+        "tab_count": len(tab_urls_pw),
+        "recommended_action": "Ready for automated relay: agy-bridge relay --task-id <taskId> --mode cdp --reuse-existing",
+    }
 
 
 def _build_harness_model_candidates(requested_model: str) -> List[str]:
@@ -1183,23 +2395,45 @@ def _build_browser_harness_relay_script(
     *,
     task_id: str,
     task_text: str,
-    snapshot_path_str: str,
-    gemini_url: str,
-    candidates: List[str],
-    thinking: str,
-    timeout: int,
+    snapshot_path_str: str = "",
+    attachments: Sequence[str] = (),
+    gemini_url: Optional[str] = DEFAULT_GEMINI_URL,
+    candidates: Optional[List[str]] = None,
+    thinking: str = "High",
+    timeout: int = 240,
+    upload_timeout: float = 30.0,
+    debug_upload: bool = False,
 ) -> str:
+    combined_attachments: List[str] = []
+    for item in [snapshot_path_str, *list(attachments)]:
+        s = (item or "").strip()
+        if s and s not in combined_attachments:
+            combined_attachments.append(s)
+    cand_list = list(candidates) if candidates else _build_harness_model_candidates("4 Neon")
+    target_gemini = (gemini_url or "").strip() or DEFAULT_GEMINI_URL
     extract_fn_literal = json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip())
-    template = r"""import json, time
+    open_menu_fn_literal = json.dumps(OPEN_UPLOAD_MENU_JS.strip())
+    click_item_fn_literal = json.dumps(CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip())
+    score_input_fn_literal = json.dumps(SCORE_AND_MARK_FILE_INPUT_JS.strip())
+    probe_upload_fn_literal = json.dumps(PROBE_UPLOAD_STATE_JS.strip())
+    template = r"""import json, re, time
 
 GEMINI_URL = __GEMINI_URL__
 TASK_ID = __TASK_ID__
 TASK_TEXT = __TASK_TEXT__
-SNAPSHOT_PATH = __SNAPSHOT_PATH__
+ATTACHMENTS = __ATTACHMENTS__
 CANDIDATES = __CANDIDATES__
 THINKING = __THINKING__
 TIMEOUT_S = __TIMEOUT_S__
+UPLOAD_TIMEOUT_S = __UPLOAD_TIMEOUT_S__
+DEBUG_UPLOAD = __DEBUG_UPLOAD__
 EXTRACT_JS_FN = __EXTRACT_JS_FN__
+OPEN_MENU_JS_FN = __OPEN_MENU_JS_FN__
+CLICK_ITEM_JS_FN = __CLICK_ITEM_JS_FN__
+SCORE_INPUT_JS_FN = __SCORE_INPUT_JS_FN__
+PROBE_UPLOAD_JS_FN = __PROBE_UPLOAD_JS_FN__
+UPLOAD_PREVIEW_SELECTORS = __UPLOAD_PREVIEW_SELECTORS__
+UPLOAD_ERROR_SELECTORS = __UPLOAD_ERROR_SELECTORS__
 RESPONSE_SELECTORS = [
     "model-response .markdown",
     "message-content .markdown",
@@ -1211,6 +2445,32 @@ RESULT_PREFIX = "AGY_RELAY_RESULT_JSON:"
 
 def _emit(payload):
     print(RESULT_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
+
+def _infer_target_url(raw_url):
+    req = (raw_url or "").strip()
+    if req and req.upper() != "AUTO" and req.rstrip("/") != "https://gemini.google.com/app":
+        m_p = re.match(r"^https://gemini\.google\.com(/u/\d+)?(?:/|$)", req)
+        return req, ((m_p.group(1) or "") if m_p else "")
+    tab_urls = []
+    try:
+        cur = current_tab()
+        if isinstance(cur, dict) and cur.get("url"):
+            tab_urls.append(str(cur.get("url")))
+    except Exception:
+        pass
+    try:
+        for t in list_tabs(include_chrome=False):
+            if isinstance(t, dict) and t.get("url"):
+                tab_urls.append(str(t.get("url")))
+    except Exception:
+        pass
+    for u in tab_urls:
+        clean = u.split("?", 1)[0].split("#", 1)[0]
+        m = re.match(r"^https://gemini\.google\.com(?P<prefix>/u/\d+)?/app(?:/.*)?$", clean)
+        if m:
+            prefix = m.group("prefix") or ""
+            return f"https://gemini.google.com{prefix}/app", prefix
+    return "https://gemini.google.com/app", ""
 
 def _check_auth():
     state = js('''(() => {
@@ -1298,7 +2558,7 @@ def _select_model(cand_list, thinking_lvl):
             break
     if thinking_lvl:
         wait(0.25)
-        js('''(() => {
+        js(r'''(() => {
           const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item'));
           const sub = items.find(el => /thinking\s*level/i.test((el.innerText || '').trim()));
           if (sub) { sub.click(); return true; }
@@ -1328,61 +2588,103 @@ def _select_model(cand_list, thinking_lvl):
     wait(0.2)
     return picked_idx, picked_name
 
-def _upload_snapshot(snap_path):
-    has_input = js('''(() => !!document.querySelector('input.hidden-file-input[accept*=".txt"], input.hidden-file-input'))()''')
-    if not has_input:
+def _upload_attachments(file_paths):
+    if not file_paths:
+        return
+    auth0 = _check_auth()
+    if auth0:
+        raise RuntimeError("AUTH_ERROR:" + auth0)
+
+    menu_clicked = False
+
+    def _ensure_upload_input():
+        nonlocal menu_clicked
+        probe_inp = js("(" + SCORE_INPUT_JS_FN + ")()") or {}
+        if not probe_inp.get("found"):
+            if js("(" + OPEN_MENU_JS_FN + ")()"):
+                menu_clicked = True
+                wait(0.4)
+                probe_inp = js("(" + SCORE_INPUT_JS_FN + ")()") or {}
+            if not probe_inp.get("found"):
+                dl_inp = time.monotonic() + 5.0
+                while time.monotonic() < dl_inp:
+                    if js("(" + CLICK_ITEM_JS_FN + ")()"):
+                        menu_clicked = True
+                    wait(0.35)
+                    probe_inp = js("(" + SCORE_INPUT_JS_FN + ")()") or {}
+                    if probe_inp.get("found"):
+                        break
+
+        if not probe_inp.get("found"):
+            raise RuntimeError(
+                "UPLOAD_ERROR:Could not mount compatible non-image Gemini file upload input "
+                f"(candidates={probe_inp.get('count', 0)}, menu_clicked={menu_clicked}). The task was not submitted."
+            )
+        return probe_inp
+
+    all_expected = [p.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] for p in file_paths]
+    settled_count = 0
+
+    for file_idx, fp in enumerate(file_paths):
+        probe_inp = _ensure_upload_input()
+        upload_file('input[type="file"][data-agy-idx="0"]', fp)
         js('''(() => {
-          const els = Array.from(document.querySelectorAll('button, [role="button"]'));
-          const vis = els.filter(el => {
-            const r = el.getBoundingClientRect();
-            const st = getComputedStyle(el);
-            return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
-          });
-          const btn = vis.find(el => /upload\\s*&\\s*tools/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')))
-            || vis.find(el => /upload|add files|上传/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')))
-            || document.querySelector('[data-test-id*="upload"] button, button[data-test-id*="upload"]');
-          if (btn) { btn.click(); return true; }
-          return false;
+          const pane = document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role="menu"]');
+          if (pane) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
         })()''')
-        dl_inp = time.monotonic() + 4.0
-        while time.monotonic() < dl_inp:
-            if js('''(() => !!document.querySelector('input.hidden-file-input[accept*=".txt"], input.hidden-file-input'))()'''):
-                break
-            js('''(() => {
-              const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button'));
-              const hit = items.find(el => /upload files|upload from computer|上传文件/i.test((el.innerText || '').trim()));
-              if (hit) hit.click();
-            })()''')
-            wait(0.3)
-    count = int(js('''(() => {
-      document.querySelectorAll('input[data-agy-idx]').forEach(el => el.removeAttribute('data-agy-idx'));
-      let inputs = Array.from(document.querySelectorAll('input.hidden-file-input[accept*=".txt"]'));
-      if (!inputs.length) inputs = Array.from(document.querySelectorAll('input.hidden-file-input'));
-      inputs.forEach((el, idx) => el.setAttribute('data-agy-idx', String(idx)));
-      return inputs.length;
-    })()''') or 0)
-    if count <= 0:
-        raise RuntimeError("Could not mount Gemini file upload input")
-    upload_file('input[data-agy-idx="0"]', snap_path)
-    dl_chip = time.monotonic() + 20.0
-    while time.monotonic() < dl_chip:
-        st = js('''(() => {
-          const chips = document.querySelectorAll('uploader-file-preview');
-          if (!chips.length) return {ready: false};
-          const spins = Array.from(document.querySelectorAll(
-            'uploader-file-preview mat-spinner, uploader-file-preview mat-progress-spinner, uploader-file-preview [role="progressbar"], uploader-file-preview .spinner'
-          ));
-          const visSpins = spins.filter(el => {
-            const s = getComputedStyle(el);
-            const r = el.getBoundingClientRect();
-            return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0' && r.width > 0 && r.height > 0;
-          }).length;
-          return {ready: visSpins === 0};
-        })()''')
-        if isinstance(st, dict) and st.get("ready"):
-            return
-        wait(0.4)
-    raise RuntimeError("Timed out waiting for uploader-file-preview chip to settle")
+
+        expected_so_far = all_expected[: file_idx + 1]
+        target_count = max(settled_count + 1, file_idx + 1)
+        probe_arg = json.dumps({
+            "previewSelectors": UPLOAD_PREVIEW_SELECTORS,
+            "errorSelectors": UPLOAD_ERROR_SELECTORS,
+            "expectedNames": expected_so_far,
+        })
+        probe_expr = "(" + PROBE_UPLOAD_JS_FN + ")(" + probe_arg + ")"
+        dl_chip = time.monotonic() + max(5.0, float(UPLOAD_TIMEOUT_S))
+        stable_polls = 0
+        last_st = {}
+        file_settled = False
+        while time.monotonic() < dl_chip:
+            st = js(probe_expr)
+            if isinstance(st, dict):
+                last_st = st
+                if st.get("authError"):
+                    raise RuntimeError("AUTH_ERROR:" + str(st.get("authError")))
+                if st.get("errorText"):
+                    raise RuntimeError("UPLOAD_ERROR:Gemini attachment upload failed: " + str(st.get("errorText")))
+                cnt = int(st.get("count") or 0)
+                matched = int(st.get("matchedCount") or 0)
+                spins = int(st.get("visSpins") or 0)
+                enough = matched >= len(expected_so_far) or cnt >= target_count
+                if enough and cnt > 0 and spins == 0:
+                    stable_polls += 1
+                    if stable_polls >= 2:
+                        settled_count = cnt
+                        file_settled = True
+                        break
+                else:
+                    stable_polls = 0
+            wait(0.4)
+
+        if not file_settled:
+            diag = [
+                f"path={last_st.get('urlPath', '/')}",
+                f"accept={probe_inp.get('selectedAccept', '')!r}",
+                f"multiple={bool(probe_inp.get('selectedMultiple'))}",
+                f"file_index={file_idx + 1}/{len(file_paths)}",
+                f"candidates={probe_inp.get('count', 0)}",
+                f"menu_clicked={menu_clicked}",
+                f"preview_count={last_st.get('count', 0)}",
+                f"spinner_count={last_st.get('visSpins', 0)}",
+            ]
+            if DEBUG_UPLOAD and last_st.get("errorText"):
+                diag.append(f"alert={last_st.get('errorText')!r}")
+            raise RuntimeError(
+                "UPLOAD_ERROR:Timed out waiting for uploader-file-preview chip to settle ("
+                + ", ".join(diag)
+                + "). The task was not submitted."
+            )
 
 def _insert_and_send(text):
     ins_expr = (
@@ -1438,30 +2740,33 @@ def _insert_and_send(text):
 tid = None
 started = time.monotonic()
 try:
-    tid = new_tab(GEMINI_URL)
+    target_url, account_prefix = _infer_target_url(GEMINI_URL)
+    tid = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]
+    switch_tab(tid)
     activate_tab(tid)
-    ok_ready, reason = _wait_ready(20.0)
+    goto_url(target_url)
+    ok_ready, reason = _wait_ready(30.0)
     if not ok_ready:
         is_auth = any(k in reason for k in ("redirect:", "auth_gate:", "signin_required"))
-        _emit({"ok": False, "auth_error": is_auth, "error": reason})
+        _emit({"ok": False, "auth_error": is_auth, "upload_error": False, "error": reason})
     else:
         idx = 0
         final_result = None
         last_err = ""
         while idx < len(CANDIDATES):
             if idx > 0:
-                goto_url(GEMINI_URL)
-                ok_r2, r2 = _wait_ready(20.0)
+                goto_url(target_url)
+                ok_r2, r2 = _wait_ready(30.0)
                 if not ok_r2:
                     is_auth = any(k in r2 for k in ("redirect:", "auth_gate:", "signin_required"))
-                    _emit({"ok": False, "auth_error": is_auth, "error": r2})
+                    _emit({"ok": False, "auth_error": is_auth, "upload_error": False, "error": r2})
                     final_result = None
                     break
             picked_offset, selected_model = _select_model(CANDIDATES[idx:], THINKING)
             actual_idx = idx + picked_offset
             fallback_used = actual_idx > 0 or (selected_model.lower() != CANDIDATES[0].lower())
-            if SNAPSHOT_PATH:
-                _upload_snapshot(SNAPSHOT_PATH)
+            if ATTACHMENTS:
+                _upload_attachments(ATTACHMENTS)
             initial_count = _insert_and_send(TASK_TEXT)
 
             deadline = time.monotonic() + TIMEOUT_S
@@ -1521,7 +2826,7 @@ try:
                 idx = actual_idx + 1
                 continue
             if mid_stream_timeout:
-                _emit({"ok": False, "auth_error": False, "error": "Timed out mid-stream while Gemini was still generating (" + TASK_ID + ")"})
+                _emit({"ok": False, "auth_error": False, "upload_error": False, "error": "Timed out mid-stream while Gemini was still generating (" + TASK_ID + ")"})
                 final_result = None
                 break
 
@@ -1529,7 +2834,7 @@ try:
             extract_expr = "(() => { const fn = (" + EXTRACT_JS_FN + "); const md = fn(" + extract_arg + ") || ''; window.__agyResp = md; return md.length; })()"
             total_len = int(js(extract_expr) or 0)
             if total_len <= 0:
-                _emit({"ok": False, "auth_error": False, "error": "Timed out waiting for Gemini response via browser-harness (" + TASK_ID + ")"})
+                _emit({"ok": False, "auth_error": False, "upload_error": False, "error": "Timed out waiting for Gemini response via browser-harness (" + TASK_ID + ")"})
                 final_result = None
                 break
             chunks = []
@@ -1546,15 +2851,22 @@ try:
                 "selected_model": selected_model,
                 "fallback_used": fallback_used,
                 "latency_s": round(max(0.0, time.monotonic() - started), 3),
+                "gemini_account_prefix": account_prefix,
             }
             break
 
         if final_result is not None:
             _emit(final_result)
         elif last_err and idx >= len(CANDIDATES):
-            _emit({"ok": False, "auth_error": False, "error": last_err})
+            _emit({"ok": False, "auth_error": False, "upload_error": False, "error": last_err})
 except Exception as exc:
-    _emit({"ok": False, "auth_error": False, "error": str(exc)})
+    msg = str(exc)
+    if msg.startswith("AUTH_ERROR:"):
+        _emit({"ok": False, "auth_error": True, "upload_error": False, "error": msg[len("AUTH_ERROR:"):]})
+    elif msg.startswith("UPLOAD_ERROR:"):
+        _emit({"ok": False, "auth_error": False, "upload_error": True, "error": msg[len("UPLOAD_ERROR:"):]})
+    else:
+        _emit({"ok": False, "auth_error": False, "upload_error": False, "error": msg})
 finally:
     if tid is not None:
         try:
@@ -1563,14 +2875,22 @@ finally:
             pass
 """
     replacements = {
-        "__GEMINI_URL__": json.dumps(gemini_url),
+        "__GEMINI_URL__": json.dumps(target_gemini),
         "__TASK_ID__": json.dumps(task_id),
         "__TASK_TEXT__": json.dumps(task_text),
-        "__SNAPSHOT_PATH__": json.dumps(snapshot_path_str),
-        "__CANDIDATES__": json.dumps(candidates),
+        "__ATTACHMENTS__": json.dumps(combined_attachments),
+        "__CANDIDATES__": json.dumps(cand_list),
         "__THINKING__": json.dumps(thinking),
         "__TIMEOUT_S__": str(int(max(15, int(timeout)))),
+        "__UPLOAD_TIMEOUT_S__": str(float(max(5.0, float(upload_timeout)))),
+        "__DEBUG_UPLOAD__": "True" if debug_upload else "False",
         "__EXTRACT_JS_FN__": extract_fn_literal,
+        "__OPEN_MENU_JS_FN__": open_menu_fn_literal,
+        "__CLICK_ITEM_JS_FN__": click_item_fn_literal,
+        "__SCORE_INPUT_JS_FN__": score_input_fn_literal,
+        "__PROBE_UPLOAD_JS_FN__": probe_upload_fn_literal,
+        "__UPLOAD_PREVIEW_SELECTORS__": json.dumps(list(UPLOAD_PREVIEW_SELECTORS)),
+        "__UPLOAD_ERROR_SELECTORS__": json.dumps(list(UPLOAD_ERROR_SELECTORS)),
     }
     for key, val in replacements.items():
         template = template.replace(key, val)
@@ -1598,87 +2918,128 @@ def relay_via_browser_harness(
     task_text: str,
     *,
     snapshot_path: Optional[Path] = None,
-    gemini_url: str = "https://gemini.google.com/u/2/app",
+    extra_attachments: Sequence[Path] = (),
+    gemini_url: Optional[str] = None,
     model: str = "4 Neon",
     thinking: str = "High",
     timeout: int = 240,
+    wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS,
+    upload_timeout: float = 30.0,
+    debug_upload: bool = False,
 ) -> Dict[str, Any]:
-    """Relay task_text + optional snapshot_path via browser-harness native upload engine."""
+    """Relay task_text + optional staged attachments via browser-harness persistent CDP daemon."""
     harness_bin = _resolve_browser_harness_bin()
     if harness_bin is None:
         raise WebRelayError(
             "browser-harness binary is not installed or executable; check PATH or AGY_BRIDGE_BROWSER_HARNESS"
         )
 
-    target_url = (gemini_url or "").strip() or "https://gemini.google.com/u/2/app"
-    snap_path_str = ""
-    snap_chars = 0
+    target_url = (gemini_url or "").strip() or DEFAULT_GEMINI_URL
+    if target_url.upper() != "AUTO":
+        # Validate explicit URL scheme & domain cleanly
+        infer_gemini_route([], explicit_url=target_url)
+
+    raw_paths: List[Path] = []
     if snapshot_path is not None:
-        snap_p = Path(snapshot_path).expanduser().resolve()
-        if snap_p.is_file() and snap_p.stat().st_size > 0:
-            snap_path_str = str(snap_p)
-            try:
-                snap_chars = len(snap_p.read_text(encoding="utf-8", errors="replace"))
-            except OSError:
-                snap_chars = snap_p.stat().st_size
+        raw_paths.append(Path(snapshot_path))
+    for p in extra_attachments:
+        if p is not None:
+            raw_paths.append(Path(p))
 
-    candidates = _build_harness_model_candidates(model)
-    script = _build_browser_harness_relay_script(
-        task_id=task_id,
-        task_text=task_text,
-        snapshot_path_str=snap_path_str,
-        gemini_url=target_url,
-        candidates=candidates,
-        thinking=thinking,
-        timeout=timeout,
-    )
-
-    started_at = time.monotonic()
-    sub_timeout = max(30, int(timeout) + 60)
+    staging_tmp: Optional[tempfile.TemporaryDirectory[str]] = None
+    specs: List[Dict[str, Any]] = []
+    attach_chars = 0
     try:
-        proc = subprocess.run(
-            [str(harness_bin)],
-            input=script,
-            capture_output=True,
-            text=True,
-            timeout=sub_timeout,
-            check=False,
-            env=detect_display_env(),
+        if raw_paths:
+            staging_tmp = tempfile.TemporaryDirectory(prefix="agy_harness_upload_")
+            stg_dir = Path(staging_tmp.name)
+            seen_sources = set()
+            for rp in raw_paths:
+                resolved = rp.expanduser().resolve()
+                if not resolved.is_file() or resolved.stat().st_size <= 0:
+                    continue
+                if str(resolved) in seen_sources:
+                    continue
+                seen_sources.add(str(resolved))
+                spec = prepare_upload_spec(resolved, stg_dir)
+                specs.append(spec)
+                try:
+                    attach_chars += len(resolved.read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    attach_chars += resolved.stat().st_size
+
+        upload_paths = [str(s["upload_path"]) for s in specs]
+        candidates = _build_harness_model_candidates(model)
+        script = _build_browser_harness_relay_script(
+            task_id=task_id,
+            task_text=task_text,
+            snapshot_path_str=upload_paths[0] if upload_paths else "",
+            attachments=upload_paths[1:] if len(upload_paths) > 1 else (),
+            gemini_url=target_url,
+            candidates=candidates,
+            thinking=thinking,
+            timeout=timeout,
+            upload_timeout=upload_timeout,
+            debug_upload=debug_upload,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise WebRelayError(
-            f"browser-harness subprocess timed out after {sub_timeout}s ({task_id})"
-        ) from exc
-    except OSError as exc:
-        raise WebRelayError(f"Failed to execute browser-harness: {exc}") from exc
 
-    parsed = _parse_harness_result_stdout(proc.stdout)
-    if parsed is None:
-        err_detail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
-        raise WebRelayError(f"browser-harness relay failed ({task_id}): {err_detail[-400:]}")
+        started_at = time.monotonic()
+        sub_timeout = max(30, int(timeout) + int(max(0.0, float(wait_allow_seconds))) + 30)
+        try:
+            proc = subprocess.run(
+                [str(harness_bin)],
+                input=script,
+                capture_output=True,
+                text=True,
+                timeout=sub_timeout,
+                check=False,
+                env=detect_display_env(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise WebRelayError(
+                f"browser-harness subprocess timed out after {sub_timeout}s ({task_id})"
+            ) from exc
+        except OSError as exc:
+            raise WebRelayError(f"Failed to execute browser-harness: {exc}") from exc
 
-    if not parsed.get("ok"):
-        err_msg = str(parsed.get("error") or f"browser-harness relay failed ({task_id})")
-        if parsed.get("auth_error"):
-            raise WebRelayAuthError(err_msg)
-        raise WebRelayError(err_msg)
+        parsed = _parse_harness_result_stdout(proc.stdout)
+        if parsed is None:
+            err_detail = redact_ws_url((proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()) or ""
+            raise WebRelayError(f"browser-harness relay failed ({task_id}): {err_detail[-400:]}")
 
-    result_md = str(parsed.get("result_md") or "").strip()
-    if not result_md:
-        raise WebRelayError(f"browser-harness returned empty Markdown result ({task_id})")
+        if not parsed.get("ok"):
+            err_msg = redact_ws_url(str(parsed.get("error") or f"browser-harness relay failed ({task_id})")) or ""
+            if parsed.get("auth_error"):
+                raise WebRelayAuthError(err_msg)
+            if parsed.get("upload_error"):
+                raise WebRelayUploadError(err_msg)
+            raise WebRelayError(err_msg)
 
-    latency_s = parsed.get("latency_s")
-    if not isinstance(latency_s, (int, float)):
-        latency_s = max(0.0, time.monotonic() - started_at)
+        result_md = str(parsed.get("result_md") or "").strip()
+        if not result_md:
+            raise WebRelayError(f"browser-harness returned empty Markdown result ({task_id})")
 
-    return {
-        "result_md": result_md,
-        "selected_model": str(parsed.get("selected_model") or model),
-        "fallback_used": bool(parsed.get("fallback_used", False)),
-        "latency_s": round(float(latency_s), 3),
-        "raw_chars": len(task_text) + snap_chars,
-        "result_chars": len(result_md),
-    }
+        latency_s = parsed.get("latency_s")
+        if not isinstance(latency_s, (int, float)):
+            latency_s = max(0.0, time.monotonic() - started_at)
+
+        return {
+            "result_md": result_md,
+            "selected_model": str(parsed.get("selected_model") or model),
+            "fallback_used": bool(parsed.get("fallback_used", False)),
+            "latency_s": round(float(latency_s), 3),
+            "raw_chars": len(task_text) + attach_chars,
+            "result_chars": len(result_md),
+            "gemini_account_prefix": str(parsed.get("gemini_account_prefix") or ""),
+            "browser_reused": True,
+        }
+    finally:
+        cleanup_upload_specs(specs)
+        if staging_tmp is not None:
+            try:
+                staging_tmp.cleanup()
+            except Exception:
+                pass
 
 
 def _resolve_ego_browser_bin() -> Optional[Path]:
@@ -1714,6 +3075,8 @@ def _build_ego_browser_relay_script(
     thinking: str,
     timeout: int,
     tool_mode: str = "",
+    upload_timeout: float = 30.0,
+    debug_upload: bool = False,
 ) -> str:
     template = r"""const fs = await import("node:fs");
 const path = await import("node:path");
@@ -1726,9 +3089,17 @@ const ASSETS_OUT_DIR = __ASSETS_OUT_DIR__;
 const CANDIDATES = __CANDIDATES__;
 const THINKING = __THINKING__;
 const TIMEOUT_S = __TIMEOUT_S__;
+const UPLOAD_TIMEOUT_S = __UPLOAD_TIMEOUT_S__;
+const DEBUG_UPLOAD = __DEBUG_UPLOAD__;
 const TOOL_MODE = __TOOL_MODE__;
 const EXTRACT_JS_SRC = __EXTRACT_JS_SRC__;
 const INSERT_JS_SRC = __INSERT_JS_SRC__;
+const OPEN_MENU_JS_SRC = __OPEN_MENU_JS_SRC__;
+const CLICK_ITEM_JS_SRC = __CLICK_ITEM_JS_SRC__;
+const SCORE_INPUT_JS_SRC = __SCORE_INPUT_JS_SRC__;
+const PROBE_UPLOAD_JS_SRC = __PROBE_UPLOAD_JS_SRC__;
+const UPLOAD_PREVIEW_SELECTORS = __UPLOAD_PREVIEW_SELECTORS__;
+const UPLOAD_ERROR_SELECTORS = __UPLOAD_ERROR_SELECTORS__;
 const RESULT_PREFIX = "AGY_RELAY_RESULT_JSON:";
 const RESPONSE_SELECTORS = [
   "model-response .markdown",
@@ -1913,44 +3284,105 @@ async function enableToolMode(page, modeName) {
 
 async function uploadAttachments(page, filePaths) {
   if (!filePaths || !filePaths.length) return;
-  let hasInput = await page.evaluate(
-    () => document.querySelectorAll('input.hidden-file-input[accept*=".txt"], input.hidden-file-input').length > 0
-  );
-  if (!hasInput) {
-    await page.click('button[aria-label="Upload & tools"]', { label: "Open Upload & tools" });
-    await page.waitForFunction(
-      () => document.querySelectorAll('input.hidden-file-input[accept*=".txt"], input.hidden-file-input').length > 0,
-      undefined,
-      { timeout: 8000 }
-    );
-  }
-  const hasTxt = await page.evaluate(() => document.querySelectorAll('input.hidden-file-input[accept*=".txt"]').length > 0);
-  const inputSel = hasTxt ? 'input.hidden-file-input[accept*=".txt"] >> nth=0' : "input.hidden-file-input >> nth=0";
-  await page.setInputFiles(inputSel, filePaths);
-  await page.keyboard.press("Escape").catch(() => {});
+  const auth0 = await checkAuth(page);
+  if (auth0) throw new Error("AUTH_ERROR:" + auth0);
 
-  const deadline = Date.now() + 30000;
-  while (Date.now() < deadline) {
-    const st = await page.evaluate(() => {
-      const chips = document.querySelectorAll("uploader-file-preview");
-      if (!chips.length) return { count: 0, ready: false };
-      const spins = Array.from(
-        document.querySelectorAll(
-          'uploader-file-preview mat-spinner, uploader-file-preview mat-progress-spinner, uploader-file-preview [role="progressbar"], uploader-file-preview .spinner'
-        )
+  let menuClicked = false;
+  async function ensureUploadInput() {
+    let probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
+    if (!probeInp || !probeInp.found) {
+      const opened = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), OPEN_MENU_JS_SRC);
+      if (opened) {
+        menuClicked = true;
+        await page.waitForTimeout(400);
+        probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
+      }
+      if (!probeInp || !probeInp.found) {
+        const dlInp = Date.now() + 5000;
+        while (Date.now() < dlInp) {
+          const clickedItem = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), CLICK_ITEM_JS_SRC);
+          if (clickedItem) menuClicked = true;
+          await page.waitForTimeout(350);
+          probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
+          if (probeInp && probeInp.found) break;
+        }
+      }
+    }
+    if (!probeInp || !probeInp.found) {
+      throw new Error(
+        `UPLOAD_ERROR:Could not locate compatible non-image file upload input (candidates=${probeInp ? probeInp.count : 0}, menu_clicked=${menuClicked}). The task was not submitted.`
       );
-      const visSpins = spins.filter((el) => {
-        const s = getComputedStyle(el);
-        const r = el.getBoundingClientRect();
-        return s.display !== "none" && s.visibility !== "hidden" && s.opacity !== "0" && r.width > 0 && r.height > 0;
-      }).length;
-      return { count: chips.length, ready: visSpins === 0 };
-    });
-    if (st.count >= filePaths.length && st.ready) return;
-    if (st.count > 0 && st.ready && Date.now() > deadline - 15000) return;
-    await page.waitForTimeout(500);
+    }
+    return probeInp;
   }
-  throw new Error("Timed out waiting for uploader-file-preview chip to settle");
+
+  const allExpected = filePaths.map((p) => path.basename(String(p)));
+  let settledCount = 0;
+
+  for (let fileIdx = 0; fileIdx < filePaths.length; fileIdx += 1) {
+    const probeInp = await ensureUploadInput();
+    await page.setInputFiles('input[type="file"][data-agy-idx="0"]', [filePaths[fileIdx]]);
+    await page.keyboard.press("Escape").catch(() => {});
+
+    const expectedSoFar = allExpected.slice(0, fileIdx + 1);
+    const targetCount = Math.max(settledCount + 1, fileIdx + 1);
+    const deadline = Date.now() + Math.max(5, Number(UPLOAD_TIMEOUT_S) || 30) * 1000;
+    let stablePolls = 0;
+    let lastSt = {};
+    let fileSettled = false;
+    while (Date.now() < deadline) {
+      const st = await page.evaluate(
+        ({ fnSrc, previewSelectors, errorSelectors, expected }) => {
+          const fn = eval("(" + fnSrc + ")");
+          return fn({ previewSelectors, errorSelectors, expectedNames: expected });
+        },
+        {
+          fnSrc: PROBE_UPLOAD_JS_SRC,
+          previewSelectors: UPLOAD_PREVIEW_SELECTORS,
+          errorSelectors: UPLOAD_ERROR_SELECTORS,
+          expected: expectedSoFar,
+        }
+      );
+      if (st && typeof st === "object") {
+        lastSt = st;
+        if (st.authError) throw new Error("AUTH_ERROR:" + st.authError);
+        if (st.errorText) throw new Error("UPLOAD_ERROR:Gemini attachment upload failed: " + st.errorText);
+        const cnt = Number(st.count || 0);
+        const matched = Number(st.matchedCount || 0);
+        const spins = Number(st.visSpins || 0);
+        const enough = matched >= expectedSoFar.length || cnt >= targetCount;
+        if (enough && cnt > 0 && spins === 0) {
+          stablePolls += 1;
+          if (stablePolls >= 2) {
+            settledCount = cnt;
+            fileSettled = true;
+            break;
+          }
+        } else {
+          stablePolls = 0;
+        }
+      }
+      await page.waitForTimeout(400);
+    }
+    if (!fileSettled) {
+      const diag = [
+        `path=${lastSt.urlPath || "/"}`,
+        `accept=${JSON.stringify(probeInp.selectedAccept || "")}`,
+        `multiple=${Boolean(probeInp.selectedMultiple)}`,
+        `file_index=${fileIdx + 1}/${filePaths.length}`,
+        `candidates=${probeInp.count || 0}`,
+        `menu_clicked=${menuClicked}`,
+        `preview_count=${lastSt.count || 0}`,
+        `spinner_count=${lastSt.visSpins || 0}`,
+      ];
+      if (DEBUG_UPLOAD && lastSt.errorText) {
+        diag.push(`alert=${JSON.stringify(lastSt.errorText)}`);
+      }
+      throw new Error(
+        `UPLOAD_ERROR:Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
+      );
+    }
+  }
 }
 
 async function insertAndSend(page, text) {
@@ -2260,7 +3692,14 @@ try {
     else if (lastErr && idx >= CANDIDATES.length) emit({ ok: false, auth_error: false, error: lastErr });
   }
 } catch (err) {
-  emit({ ok: false, auth_error: false, error: String(err && err.message ? err.message : err) });
+  const msg = String(err && err.message ? err.message : err);
+  if (msg.startsWith("AUTH_ERROR:")) {
+    emit({ ok: false, auth_error: true, upload_error: false, error: msg.slice("AUTH_ERROR:".length) });
+  } else if (msg.startsWith("UPLOAD_ERROR:")) {
+    emit({ ok: false, auth_error: false, upload_error: true, error: msg.slice("UPLOAD_ERROR:".length) });
+  } else {
+    emit({ ok: false, auth_error: false, upload_error: false, error: msg });
+  }
 } finally {
   if (task) {
     try {
@@ -2278,9 +3717,17 @@ try {
         "__CANDIDATES__": json.dumps(candidates),
         "__THINKING__": json.dumps(thinking),
         "__TIMEOUT_S__": str(int(max(15, int(timeout)))),
+        "__UPLOAD_TIMEOUT_S__": str(float(max(5.0, float(upload_timeout)))),
+        "__DEBUG_UPLOAD__": "true" if debug_upload else "false",
         "__TOOL_MODE__": json.dumps(tool_mode or ""),
         "__EXTRACT_JS_SRC__": json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip()),
         "__INSERT_JS_SRC__": json.dumps(INSERT_TEXT_JS.strip()),
+        "__OPEN_MENU_JS_SRC__": json.dumps(OPEN_UPLOAD_MENU_JS.strip()),
+        "__CLICK_ITEM_JS_SRC__": json.dumps(CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip()),
+        "__SCORE_INPUT_JS_SRC__": json.dumps(SCORE_AND_MARK_FILE_INPUT_JS.strip()),
+        "__PROBE_UPLOAD_JS_SRC__": json.dumps(PROBE_UPLOAD_STATE_JS.strip()),
+        "__UPLOAD_PREVIEW_SELECTORS__": json.dumps(list(UPLOAD_PREVIEW_SELECTORS)),
+        "__UPLOAD_ERROR_SELECTORS__": json.dumps(list(UPLOAD_ERROR_SELECTORS)),
     }
     for key, val in replacements.items():
         template = template.replace(key, val)
@@ -2299,6 +3746,8 @@ def relay_via_ego_browser(
     thinking: str = "High",
     timeout: int = 240,
     tool_mode: str = "",
+    upload_timeout: float = 30.0,
+    debug_upload: bool = False,
 ) -> Dict[str, Any]:
     """Relay task_text + optional sanitized attachments via ego-browser (ego-lite) Node.js runtime."""
     ego_bin = _resolve_ego_browser_bin()
@@ -2308,85 +3757,105 @@ def relay_via_ego_browser(
         )
 
     target_url = (gemini_url or "").strip() or DEFAULT_GEMINI_URL
-    attachments: List[str] = []
-    seen_att = set()
-    attach_chars = 0
     raw_paths: List[Path] = []
     if snapshot_path is not None:
         raw_paths.append(Path(snapshot_path))
     for p in extra_attachments:
         if p is not None:
             raw_paths.append(Path(p))
-    for rp in raw_paths:
-        resolved = rp.expanduser().resolve()
-        if resolved.is_file() and resolved.stat().st_size > 0 and str(resolved) not in seen_att:
-            seen_att.add(str(resolved))
-            attachments.append(str(resolved))
-            try:
-                attach_chars += len(resolved.read_text(encoding="utf-8", errors="replace"))
-            except OSError:
-                attach_chars += resolved.stat().st_size
 
-    assets_dir_str = str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None else ""
-    candidates = _build_harness_model_candidates(model)
-    script = _build_ego_browser_relay_script(
-        task_id=task_id,
-        task_text=task_text,
-        attachments=attachments,
-        assets_out_dir=assets_dir_str,
-        gemini_url=target_url,
-        candidates=candidates,
-        thinking=thinking,
-        timeout=timeout,
-        tool_mode=tool_mode,
-    )
-
-    started_at = time.monotonic()
-    sub_timeout = max(90, int(timeout) * max(2, len(candidates)) + 60)
+    staging_tmp: Optional[tempfile.TemporaryDirectory[str]] = None
+    specs: List[Dict[str, Any]] = []
+    attach_chars = 0
     try:
-        proc = subprocess.run(
-            [str(ego_bin), "nodejs"],
-            input=script,
-            capture_output=True,
-            text=True,
-            timeout=sub_timeout,
-            check=False,
+        if raw_paths:
+            staging_tmp = tempfile.TemporaryDirectory(prefix="agy_ego_upload_")
+            stg_dir = Path(staging_tmp.name)
+            seen_att = set()
+            for rp in raw_paths:
+                resolved = rp.expanduser().resolve()
+                if not resolved.is_file() or resolved.stat().st_size <= 0 or str(resolved) in seen_att:
+                    continue
+                seen_att.add(str(resolved))
+                spec = prepare_upload_spec(resolved, stg_dir)
+                specs.append(spec)
+                try:
+                    attach_chars += len(resolved.read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    attach_chars += resolved.stat().st_size
+
+        attachments = [str(s["upload_path"]) for s in specs]
+        assets_dir_str = str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None else ""
+        candidates = _build_harness_model_candidates(model)
+        script = _build_ego_browser_relay_script(
+            task_id=task_id,
+            task_text=task_text,
+            attachments=attachments,
+            assets_out_dir=assets_dir_str,
+            gemini_url=target_url,
+            candidates=candidates,
+            thinking=thinking,
+            timeout=timeout,
+            tool_mode=tool_mode,
+            upload_timeout=upload_timeout,
+            debug_upload=debug_upload,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise WebRelayError(
-            f"ego-browser subprocess timed out after {sub_timeout}s ({task_id})"
-        ) from exc
-    except OSError as exc:
-        raise WebRelayError(f"Failed to execute ego-browser: {exc}") from exc
 
-    combined_out = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
-    parsed = _parse_harness_result_stdout(combined_out)
-    if parsed is None:
-        err_detail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
-        raise WebRelayError(f"ego-browser relay failed ({task_id}): {err_detail[-500:]}")
+        started_at = time.monotonic()
+        sub_timeout = max(90, int(timeout) * max(2, len(candidates)) + 60)
+        try:
+            proc = subprocess.run(
+                [str(ego_bin), "nodejs"],
+                input=script,
+                capture_output=True,
+                text=True,
+                timeout=sub_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise WebRelayError(
+                f"ego-browser subprocess timed out after {sub_timeout}s ({task_id})"
+            ) from exc
+        except OSError as exc:
+            raise WebRelayError(f"Failed to execute ego-browser: {exc}") from exc
 
-    if not parsed.get("ok"):
-        err_msg = str(parsed.get("error") or f"ego-browser relay failed ({task_id})")
-        if parsed.get("auth_error"):
-            raise WebRelayAuthError(err_msg)
-        raise WebRelayError(err_msg)
+        combined_out = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+        parsed = _parse_harness_result_stdout(combined_out)
+        if parsed is None:
+            err_detail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
+            raise WebRelayError(f"ego-browser relay failed ({task_id}): {err_detail[-500:]}")
 
-    result_md = str(parsed.get("result_md") or "").strip()
-    saved_assets = [str(p) for p in (parsed.get("saved_assets") or []) if str(p).strip()]
-    if not result_md and not saved_assets:
-        raise WebRelayError(f"ego-browser returned empty result ({task_id})")
+        if not parsed.get("ok"):
+            err_msg = str(parsed.get("error") or f"ego-browser relay failed ({task_id})")
+            if parsed.get("auth_error"):
+                raise WebRelayAuthError(err_msg)
+            if parsed.get("upload_error"):
+                raise WebRelayUploadError(err_msg)
+            raise WebRelayError(err_msg)
 
-    latency_s = parsed.get("latency_s")
-    if not isinstance(latency_s, (int, float)):
-        latency_s = max(0.0, time.monotonic() - started_at)
+        result_md = str(parsed.get("result_md") or "").strip()
+        saved_assets = [str(p) for p in (parsed.get("saved_assets") or []) if str(p).strip()]
+        if not result_md and not saved_assets:
+            raise WebRelayError(f"ego-browser returned empty result ({task_id})")
 
-    return {
-        "result_md": result_md,
-        "selected_model": str(parsed.get("selected_model") or model),
-        "fallback_used": bool(parsed.get("fallback_used", False)),
-        "latency_s": round(float(latency_s), 3),
-        "raw_chars": len(task_text) + attach_chars,
-        "result_chars": len(result_md),
-        "saved_assets": saved_assets,
-        "chat_url": str(parsed.get("chat_url") or ""),
-    }
+        latency_s = parsed.get("latency_s")
+        if not isinstance(latency_s, (int, float)):
+            latency_s = max(0.0, time.monotonic() - started_at)
+
+        return {
+            "result_md": result_md,
+            "selected_model": str(parsed.get("selected_model") or model),
+            "fallback_used": bool(parsed.get("fallback_used", False)),
+            "latency_s": round(float(latency_s), 3),
+            "raw_chars": len(task_text) + attach_chars,
+            "result_chars": len(result_md),
+            "saved_assets": saved_assets,
+            "chat_url": str(parsed.get("chat_url") or ""),
+        }
+    finally:
+        cleanup_upload_specs(specs)
+        if staging_tmp is not None:
+            try:
+                staging_tmp.cleanup()
+            except Exception:
+                pass

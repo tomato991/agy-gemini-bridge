@@ -1,4 +1,4 @@
-# agy-gemini-bridge (v2.2.0)
+# agy-gemini-bridge (v2.3.1)
 
 Pure-Python Google Drive relay and token-reduction bridge connecting local **Antigravity (AGY) CLI/IDE** with **Web Gemini** (Gems, Deep Research, Python sandbox, Canvas, automated `browser-harness` / CDP) and a **local 4B LLM sentinel** (`127.0.0.1:11435`), with verifiable Before/After token-saving telemetry.
 
@@ -55,8 +55,13 @@ Web Gemini (`gemini.google.com`) has **strong Drive read** capabilities but **co
 2. **Constrained Write (Closed Loop)**: Web Gemini cannot write arbitrary `.md`/`.py`/`.json` files into `02_OUTBOX/` via natural language. Every response starts with `# Result: <taskId>` and returns cleanly through one of 4 verified channels:
    - **`pull-doc` (Recommended cross-machine)**: Click **Export to Docs** in Web Gemini, then run `agy-bridge pull-doc --task-id <taskId> --latest --collect` (`rclone lsjson` filtered strictly on Google Docs MIME type + `# Result: <taskId>` header check).
    - **`submit --clipboard`**: Click **Copy**, then run `agy-bridge submit --task-id <taskId> --clipboard && agy-bridge collect --task-id <taskId>`.
-   - **`relay --mode browser-harness`**: Live-verified daemon automation using `activate_tab` and native `DOM.setFileInputFiles` snapshot upload, cascade model fallback, and `20 KiB` chunked DOM Markdown retrieval.
-   - **`relay --mode cdp`**: Isolated Chrome CDP automation on `127.0.0.1:9222` (`~/.config/agy-gemini-bridge/chrome-profile`, `0700`).
+   - **`relay --mode browser-harness`**: Existing-Chrome-first daemon automation (`browser-harness` holds the persistent authorized WebSocket connection, never closes your main Chrome, auto-inherits your active `/app` or `/u/<n>/app` account route, opens & closes only its own clean task tab, stages `.txt` compatibility copies cleaned up in `finally:`, and fails closed without submitting on upload errors; pass `--debug-upload` for sanitized diagnostics).
+   - **`relay --mode cdp`**: Direct Chrome CDP automation via `DevToolsActivePort` (Chrome 147+ default profile where `/json/version` may return `404`) or `127.0.0.1:9222`, supporting `--attach`, `--thinking`, and `--reuse-existing` / `--no-launch`.
+   - **First-time Chrome 147+ authorization (`browser connect`)**:
+     1. Run `agy-bridge browser status` (short read-only probe; does not wait for Allow).
+     2. Run `agy-bridge browser connect --wait-allow 60` and **keep the command running** while clicking **Allow** in Chrome (`browser-harness` daemon retains the authorized session for zero-prompt reuse on subsequent runs).
+     3. Use `--reuse-existing` (or `--no-launch`) on `relay` to require your running Chrome and forbid launching an isolated browser.
+     4. If file upload is blocked/unavailable, `--inline-small-attachment-fallback` is **off by default** and may be enabled explicitly only for a single sanitized UTF-8 text file `<= 32 KiB` (never binaries/exclusions/host paths).
 
 ---
 
@@ -153,12 +158,12 @@ Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--rem
 | `status` | Inspect `LEASE.json`, `MANIFEST.json`, `01_INBOX/`, and `02_OUTBOX/` |
 | `unlock` | Force-reset `LEASE.json` to `idle` and reset `06_GEM_SLOTS/` (`--reason <text>`) |
 | `pack` | Sanitize repo/files/extra-context, acquire lease, write `01_INBOX` + `06_GEM_SLOTS`: `--type {research,architecture,blind-audit,data-analysis,design-canvas,content-draft,scheduled-digest}`, `--title`, `--project`, `--files`, `--diff`, `--extra-context`, `--max-snapshot-kb`, `--model`, `--thinking`, `--instructions`, `--force`, `--synthetic` |
-| `relay` | Route task via `--mode {auto,browser-harness,cdp,local-llm,bundle}`, `--task-id`, `--model`, `--thinking`, `--gem-url`, `--timeout`, `--cdp-url`, `--llm-url`, `--llm-model`, `--synthetic` |
+| `relay` | Route task via `--mode {auto,browser-harness,cdp,ego-browser,local-llm,bundle}`, `--task-id`, `--attach`, `--model`, `--thinking`, `--gem-url`, `--reuse-existing`, `--no-launch`, `--wait-allow`, `--upload-timeout`, `--debug-upload`, `--inline-small-attachment-fallback`, `--devtools-active-port-file`, `--timeout`, `--cdp-url`, `--llm-url`, `--llm-model`, `--synthetic` |
 | `pull-doc` | Pull Web Gemini Export-to-Docs Google Doc (`rclone lsjson` MIME filter + `# Result: <taskId>` check): `--task-id`, `--doc-name`, `--latest`, `--search-root`, `--allow-unmatched-header`, `--collect`, `--synthetic` |
 | `submit` | Atomically write result to `02_OUTBOX/`: `--task-id`, `--clipboard` (X11/Wayland) or `--file <path\|->`, `--synthetic` |
 | `collect` | Verify result (`--min-chars`), archive to `03_ARCHIVE/<taskId>/`, update `MANIFEST.json`, reset `06_GEM_SLOTS/`, release `LEASE.json`: `--task-id`, `--synthetic` |
 | `watch` | Poll `02_OUTBOX/` and auto-collect completed results: `--once`, `--interval <s>`, `--min-chars`, `--max-cycles`, `--synthetic` |
-| `browser` | Manage isolated Chrome CDP profile (`~/.config/agy-gemini-bridge/chrome-profile`): `start \| status \| stop` (`--port`, `--headless`, `--profile-dir`, `--url`, `--cdp-url`) |
+| `browser` | Inspect, authorize existing Chrome (`connect`), or manage isolated Chrome CDP profile: `start \| status \| connect \| stop` (`--port`, `--wait-allow`, `--devtools-active-port-file`, `--headless`, `--profile-dir`, `--url`, `--cdp-url`) |
 | `stats` | Print concise offloaded task and token-savings summary from `MANIFEST.json` |
 | `analytics` | Inspect Before/After telemetry & generate reports: `--days <N>`, `--format {json,md,html,x-thread,all}`, `--refresh`, `--init-baseline`, `--force`, `--include-synthetic`, `--html-out <path>` |
 | `mount` / `umount` | Optional `rclone mount --daemon` / unmount helper (`--dir <path>`) |

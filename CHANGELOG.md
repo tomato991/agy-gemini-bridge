@@ -2,6 +2,17 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [2.3.1] - 2026-12-02
+
+### Added
+- **Chrome 147+ `DevToolsActivePort` discovery & `browser connect`**: Added loopback `DevToolsActivePort` parsing with HTTP `404`/`403` state mapping, read-only `browser status`, and `agy-bridge browser connect --wait-allow 60` persistent authorization held by `browser-harness` daemon.
+- **Existing-Chrome-first `--mode auto` & launch guards**: Prioritized `browser-harness` (`usable` when daemon is alive even before `browser_ready`) and `cdp` over `ego-browser`; added `--reuse-existing`, `--no-launch`, `--attach-existing`, `--wait-allow`, `--devtools-active-port-file`, `--upload-timeout`, `--debug-upload`, and opt-in `--inline-small-attachment-fallback` (`<= 32 KiB` single UTF-8 file).
+- **Direct CDP `--attach` & `--thinking` parity**: Unified attachment upload and thinking-level forwarding across `browser-harness`, `cdp`, and `ego-browser`.
+
+### Fixed
+- **Eliminated hardcoded `/u/2/app`**: Switched `DEFAULT_GEMINI_APP_URL` to `https://gemini.google.com/app` with clean `/app` or `/u/<n>/app` inheritance from existing tabs and strict owned-tab cleanup (never closing user tabs or main Chrome).
+- **Reliable `.txt` upload staging & fail-closed diagnostics**: Staged temporary `.txt` upload copies (leaving `SNAPSHOT.md` untouched, cleaned in `finally:`), added upload menu/composer `input[type=file]` scoring and preview settle checks, and surfaced sanitized `--debug-upload` diagnostics without submitting incomplete prompts on upload timeout.
+
 ## [2.3.0] - 2026-12-02
 
 ### Added
