@@ -83,7 +83,7 @@ class TestPluginMetadataAndContracts(GuardBaseTestCase):
     def test_plugin_and_hooks_json_schema(self) -> None:
         plugin_meta = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin_meta["name"], "agy-gemini-bridge")
-        self.assertEqual(plugin_meta["version"], "2.4.0")
+        self.assertEqual(plugin_meta["version"], "2.5.0")
         self.assertTrue(plugin_meta["description"])
 
         hooks_cfg = json.loads((PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))
@@ -98,7 +98,7 @@ class TestPluginMetadataAndContracts(GuardBaseTestCase):
         )
         self.assertEqual(
             spec["PostToolUse"][0]["matcher"],
-            "run_command|read_file|mcp_agy-fast_fast_read_slices|call_mcp_tool",
+            "run_command|read_file|mcp_agy-fast_fast_read_slices|call_mcp_tool|mcp_agy-gemini-bridge_bridge_run|mcp_agy-gemini-bridge_bridge_jobs",
         )
         self.assertIn("--platform agy --event PreToolUse", spec["PreToolUse"][0]["hooks"][0]["command"])
 
@@ -1201,7 +1201,7 @@ class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
             )
 
     def test_contract_b_schema_v2_decision_id_cross_link_and_zero_leakage(self) -> None:
-        self.assertEqual(agy_guard.POLICY_VERSION, "2.4.0-p0")
+        self.assertEqual(agy_guard.POLICY_VERSION, "2.5.0-autopilot")
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
         conv = {"conversationId": "conv-v2-e2e", "cwd": str(self.work_dir)}
 

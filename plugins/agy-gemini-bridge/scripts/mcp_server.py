@@ -1,0 +1,713 @@
+#!/usr/bin/env python3
+"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v2.5.0).
+
+Exposes native eager tools inside AGY CLI / Antigravity 2.0 (matching official
+swarm / schedule / agy-fast ergonomics):
+  - autopilot : turn persistent background Bridge Autopilot on/off/enforce/status
+  - run       : offload prompt/files/brain-handoff to Web Gemini or local :11435 (sync or background)
+  - jobs      : list/status/wait/cancel background autopilot jobs & export HANDOFF.md
+  - usage     : inspect bridge invocations, token consumption, AGY savings & trigger funnel
+
+Supports both newline-delimited JSON and Content-Length framed JSON-RPC 2.0 stdio.
+Redirects any stray library stdout into an isolated buffer so JSON-RPC framing stays clean.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
+
+SERVER_NAME = "agy-gemini-bridge"
+SERVER_VERSION = "2.5.0"
+DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = frozenset({
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+})
+MAX_FRAME_BYTES = 16 * 1024 * 1024
+
+
+def _resolve_repo_root() -> Path:
+    here = Path(__file__).resolve()
+    # <repo>/plugins/agy-gemini-bridge/scripts/mcp_server.py -> parents[3] == <repo>
+    if len(here.parents) >= 4 and (here.parents[3] / "autopilot.py").is_file():
+        return here.parents[3]
+    fallback = Path(os.path.expanduser("~/.local/share/agy-gemini-bridge")).resolve()
+    return fallback
+
+
+_REPO_ROOT = _resolve_repo_root()
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+
+TOOL_DEFINITIONS: List[Dict[str, Any]] = [
+    {
+        "name": "autopilot",
+        "description": (
+            "Control persistent background AGY-Gemini Bridge Autopilot (just like /swarm or /schedule). "
+            "Use action='on' to turn ON background auto-triggering, everyday auto-offload, and pre-warmed "
+            "Warm Ego Lite Tab Pool daemon; 'enforce' for strict read-budget hard-blocking; 'off' to disable; "
+            "'status' for live daemon/job/today snapshot; 'daemon_start'|'daemon_stop'|'daemon_reset' for pool control."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "on",
+                        "off",
+                        "status",
+                        "enforce",
+                        "advisory",
+                        "daemon_start",
+                        "daemon_stop",
+                        "daemon_reset",
+                    ],
+                    "description": "Autopilot or warm-pool control action.",
+                },
+                "everyday": {
+                    "type": "boolean",
+                    "description": "Enable everyday conversation auto-triggering (default true on 'on').",
+                },
+                "background_dispatch": {
+                    "type": "boolean",
+                    "description": "Enable speculative background pre-dispatch of pure everyday prompts when warm pool is alive.",
+                },
+                "warm_daemon": {
+                    "type": "boolean",
+                    "description": "Pre-warm persistent Warm Ego Lite Tab Pool daemon in background (default true).",
+                },
+                "stop_daemon": {
+                    "type": "boolean",
+                    "description": "When action='off', also stop the WarmPoolDaemon process.",
+                },
+                "toolSummary": {
+                    "type": "string",
+                    "description": "Optional brief 2-5 word summary for host UI.",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "run",
+        "description": (
+            "Offload an everyday Q&A/comparison/drafting prompt OR heavy repo/file analysis to Web Gemini "
+            "(Warm Ego Lite Tab Pool / Chrome / GitHub MCP) or local :11435 to save AGY tokens. "
+            "Set background=true to dispatch non-blockingly and get a job_id immediately."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "description": "Task instructions or question to offload to Web Gemini / local :11435.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Short descriptive title (default derived from prompt).",
+                },
+                "task_type": {
+                    "type": "string",
+                    "enum": [
+                        "research",
+                        "architecture",
+                        "blind-audit",
+                        "data-analysis",
+                        "design-canvas",
+                        "content-draft",
+                    ],
+                    "description": "Offload task category (default: research).",
+                },
+                "project": {
+                    "type": "string",
+                    "description": "Optional local git repo/project directory when passing files, diff, or github-mcp.",
+                },
+                "files": {
+                    "type": "string",
+                    "description": "Optional comma-separated relative file paths under project.",
+                },
+                "diff": {
+                    "type": "boolean",
+                    "description": "Include sanitized git diff from project.",
+                },
+                "from_brain": {
+                    "type": "string",
+                    "description": "Optional Antigravity brain session ID or 'latest' to attach <=24 KiB sanitized handoff.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Target Web Gemini model (e.g. '4 Carbon' for fast everyday, '4 Neon' for deep work).",
+                },
+                "thinking": {
+                    "type": "string",
+                    "description": "Thinking level hint: 'Low', 'Medium', or 'High'.",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["auto", "ego-browser", "browser-harness", "cdp", "local-llm", "bundle"],
+                    "description": "Execution channel (default: auto).",
+                },
+                "transport": {
+                    "type": "string",
+                    "enum": ["auto", "inline", "bundle", "github-mcp"],
+                    "description": "Data-plane transport (default: auto).",
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "If true, dispatch detached background job and return job_id immediately.",
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "description": "Execution timeout in seconds (default: 180).",
+                },
+                "toolSummary": {
+                    "type": "string",
+                    "description": "Optional brief 2-5 word summary for host UI.",
+                },
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "jobs",
+        "description": (
+            "Manage background autopilot & async bridge jobs (like manage_task): "
+            "action='wait' blocks briefly until a background job (including PreInvocation auto-dispatched jobs) finishes and returns its Markdown answer; "
+            "'list' lists recent/active jobs; 'status' checks one job; 'cancel' stops a running job; 'handoff' writes a sanitized HANDOFF.md."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "status", "wait", "cancel", "handoff"],
+                    "description": "Job or handoff action.",
+                },
+                "job_id": {
+                    "type": "string",
+                    "description": "Target background job ID (required for status|wait|cancel).",
+                },
+                "status_filter": {
+                    "type": "string",
+                    "enum": ["queued", "running", "done", "error", "cancelled"],
+                    "description": "Optional status filter for action='list'.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max jobs to return for action='list' (default: 20).",
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "description": "Max seconds to wait for action='wait' (default: 90).",
+                },
+                "from_brain": {
+                    "type": "string",
+                    "description": "For action='handoff': conversation ID or 'latest' (default: latest).",
+                },
+                "project": {
+                    "type": "string",
+                    "description": "For action='handoff': optional repository path for git status/diff stat.",
+                },
+                "out_path": {
+                    "type": "string",
+                    "description": "For action='handoff': optional file path to write HANDOFF.md.",
+                },
+                "toolSummary": {
+                    "type": "string",
+                    "description": "Optional brief 2-5 word summary for host UI.",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "usage",
+        "description": (
+            "Query agy-gemini-bridge invocation counts, Bridge tokens consumed (Web Gemini vs Local :11435), "
+            "AGY net tokens saved (1x/4x), latency percentiles, and AGY auto-trigger conversion funnel."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "days": {
+                    "type": "integer",
+                    "description": "Lookback window in days (0 = all-time, default: 14).",
+                },
+                "today": {
+                    "type": "boolean",
+                    "description": "If true, show only today's usage and auto-triggers.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model substring filter (e.g. '4 Neon', '4 Carbon').",
+                },
+                "channel": {
+                    "type": "string",
+                    "description": "Optional channel filter (e.g. 'ego-browser', 'local-llm', 'github-mcp').",
+                },
+                "task_type": {
+                    "type": "string",
+                    "description": "Optional task type filter.",
+                },
+                "include_synthetic": {
+                    "type": "boolean",
+                    "description": "Include synthetic test/smoke events (default: false).",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["summary", "json"],
+                    "description": "Output format: human-readable terminal table ('summary', default) or structured JSON ('json').",
+                },
+                "toolSummary": {
+                    "type": "string",
+                    "description": "Optional brief 2-5 word summary for host UI.",
+                },
+            },
+        },
+    },
+]
+
+
+def _handle_autopilot_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
+    import autopilot  # noqa: E402
+    import relay_daemon  # noqa: E402
+
+    action = str(args.get("action") or "status").strip().lower()
+    if action in ("on", "enforce", "advisory"):
+        mode = "enforce" if action == "enforce" else "advisory"
+        res = autopilot.autopilot_enable(
+            mode=mode,
+            everyday=bool(args.get("everyday", True)),
+            background_dispatch=bool(args.get("background_dispatch", True)),
+            warm_daemon=bool(args.get("warm_daemon", True)),
+        )
+        return json.dumps(res, indent=2, ensure_ascii=False), False
+    if action == "off":
+        res = autopilot.autopilot_disable(
+            stop_daemon=bool(args.get("stop_daemon", False)),
+        )
+        return json.dumps(res, indent=2, ensure_ascii=False), False
+    if action == "status":
+        res = autopilot.autopilot_status()
+        return json.dumps(res, indent=2, ensure_ascii=False), False
+    if action == "daemon_start":
+        res = autopilot.trigger_background_warm_daemon(force=True)
+        return json.dumps(res, indent=2, ensure_ascii=False), False
+    if action == "daemon_stop":
+        res = relay_daemon.daemon_stop()
+        return json.dumps(res, indent=2, ensure_ascii=False), False
+    if action == "daemon_reset":
+        res = relay_daemon.daemon_reset()
+        return json.dumps(res, indent=2, ensure_ascii=False), False
+    return f"Unknown autopilot action: {action!r}", True
+
+
+def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
+    import autopilot  # noqa: E402
+    import bridge  # noqa: E402
+
+    prompt = str(args.get("prompt") or "").strip()
+    if not prompt:
+        return "Missing required parameter: 'prompt'", True
+
+    raw_title = str(args.get("title") or "").strip()
+    title = raw_title or prompt.splitlines()[0][:64].strip() or "Bridge Task"
+    task_type = str(args.get("task_type") or "research").strip()
+    if task_type not in bridge.TASK_TYPES:
+        task_type = "research"
+
+    raw_files = args.get("files")
+    file_list: Optional[List[str]] = None
+    if isinstance(raw_files, str) and raw_files.strip():
+        file_list = [part.strip() for part in raw_files.split(",") if part.strip()]
+    elif isinstance(raw_files, list):
+        file_list = [str(part).strip() for part in raw_files if str(part).strip()]
+
+    cfg = autopilot.load_autopilot_config()
+    default_model = cfg.get("default_heavy_model", "4 Neon") if (file_list or args.get("diff") or task_type in ("architecture", "blind-audit")) else cfg.get("default_everyday_model", "4 Carbon")
+    default_thinking = cfg.get("default_heavy_thinking", "High") if default_model == "4 Neon" else cfg.get("default_everyday_thinking", "Low")
+    model = str(args.get("model") or default_model).strip()
+    thinking = str(args.get("thinking") or default_thinking).strip()
+    mode = str(args.get("mode") or "auto").strip()
+    transport = str(args.get("transport") or "auto").strip()
+    project = str(args.get("project") or "").strip() or None
+    from_brain = str(args.get("from_brain") or "").strip() or None
+    diff = bool(args.get("diff", False))
+    timeout_s = max(10, min(600, int(args.get("timeout_seconds") or 180)))
+
+    if bool(args.get("background", False)):
+        res = autopilot.spawn_background_job(
+            prompt=prompt,
+            title=title,
+            task_type=task_type,
+            model=model,
+            thinking=thinking,
+            mode=mode,
+            transport=transport,
+            project=project,
+            files=file_list,
+            diff=diff,
+            from_brain=from_brain,
+            source="mcp_background",
+        )
+        return json.dumps(res, indent=2, ensure_ascii=False), not bool(res.get("dispatched", False))
+
+    ns = argparse.Namespace(
+        bridge_root=None,
+        remote=None,
+        no_sync=True,
+        type=task_type,
+        title=title,
+        project=project,
+        files=file_list,
+        diff=diff,
+        extra_context=None,
+        from_brain=from_brain,
+        brain_max_kb=16,
+        brain_turns=6,
+        max_snapshot_kb=512,
+        model=model,
+        thinking=thinking,
+        instructions=prompt,
+        mode=mode,
+        transport=transport,
+        writeback="dom",
+        git_remote=None,
+        sync_repo=None,
+        allow_dirty=False,
+        attach=None,
+        tool_mode="",
+        timeout=timeout_s,
+        cdp_url=bridge.DEFAULT_CDP_URL,
+        llm_url=bridge.DEFAULT_LLM_URL,
+        llm_model=bridge.DEFAULT_LLM_MODEL,
+        gem_url=None,
+        reuse_existing=False,
+        no_launch=False,
+        attach_existing=False,
+        wait_allow=bridge.DEFAULT_WAIT_ALLOW_SECONDS,
+        devtools_active_port_file=None,
+        upload_timeout=bridge.DEFAULT_UPLOAD_TIMEOUT_SECONDS,
+        debug_upload=False,
+        gem_slots=False,
+        async_sync=True,
+        cold=False,
+        strict_warm_pool=False,
+        pool_size=None,
+        synthetic=False,
+    )
+    res = bridge.cmd_run(ns)
+    result_path = res.get("archived_result") or res.get("result_path") or res.get("outbox_result")
+    body = ""
+    if isinstance(result_path, str) and os.path.isfile(result_path):
+        try:
+            body = Path(result_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            body = ""
+    header = (
+        f"[agy-bridge] task_id={res.get('task_id')} channel={res.get('channel') or res.get('mode')} "
+        f"model={model} thinking={thinking} elapsed_ms={res.get('elapsed_ms')}"
+    )
+    if result_path:
+        header += f" archive={result_path}"
+    if body:
+        return f"{header}\n\n{body}", False
+    return f"{header}\n\n{json.dumps(res, indent=2, ensure_ascii=False)}", False
+
+
+def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
+    import autopilot  # noqa: E402
+    import bridge  # noqa: E402
+
+    action = str(args.get("action") or "list").strip().lower()
+    if action == "list":
+        jobs = autopilot.list_jobs(
+            limit=max(1, min(100, int(args.get("limit") or 20))),
+            status_filter=args.get("status_filter") or None,
+        )
+        return json.dumps({"ok": True, "count": len(jobs), "jobs": jobs}, indent=2, ensure_ascii=False), False
+
+    if action == "handoff":
+        ns = argparse.Namespace(
+            bridge_root=None,
+            remote=None,
+            no_sync=True,
+            from_brain=str(args.get("from_brain") or "latest"),
+            project=str(args.get("project") or "").strip() or None,
+            max_kb=16,
+            brain_turns=6,
+            out=str(args.get("out_path") or "").strip() or None,
+            synthetic=False,
+        )
+        res = bridge.cmd_handoff(ns)
+        return json.dumps(res, indent=2, ensure_ascii=False), False
+
+    job_id = str(args.get("job_id") or "").strip()
+    if not job_id:
+        return f"Missing required parameter 'job_id' for action='{action}'", True
+
+    if action == "status":
+        job = autopilot.get_job(job_id, include_result=False)
+        if job is None:
+            return f"Job not found: {job_id}", True
+        return json.dumps({"ok": True, "job": job}, indent=2, ensure_ascii=False), False
+
+    if action == "wait":
+        timeout_s = float(args.get("timeout_seconds") or 90.0)
+        res = autopilot.wait_job(job_id, timeout_s=timeout_s)
+        if res.get("ok") and isinstance(res.get("result_text"), str) and res["result_text"].strip():
+            header = (
+                f"[agy-bridge autopilot job={job_id}] status=done channel={res.get('channel')} "
+                f"model={res.get('model')} thinking={res.get('thinking')} elapsed_ms={res.get('elapsed_ms')}"
+            )
+            if res.get("result_path"):
+                header += f" archive={res['result_path']}"
+            return f"{header}\n\n{res['result_text']}", False
+        return json.dumps(res, indent=2, ensure_ascii=False), not bool(res.get("ok"))
+
+    if action == "cancel":
+        res = autopilot.cancel_job(job_id)
+        return json.dumps(res, indent=2, ensure_ascii=False), not bool(res.get("ok"))
+
+    return f"Unknown jobs action: {action!r}", True
+
+
+def _handle_usage_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
+    import bridge  # noqa: E402
+    import usage_report  # noqa: E402
+
+    root = bridge.resolve_bridge_root(None)
+    rep = usage_report.build_usage_report(
+        root,
+        days=int(args.get("days") if args.get("days") is not None else 14),
+        today_only=bool(args.get("today", False)),
+        include_synthetic=bool(args.get("include_synthetic", False)),
+        model_filter=args.get("model") or None,
+        channel_filter=args.get("channel") or None,
+        task_type_filter=args.get("task_type") or None,
+    )
+    fmt = str(args.get("format") or "summary").strip().lower()
+    if fmt == "json":
+        return json.dumps(rep, indent=2, ensure_ascii=False), False
+    return usage_report.render_usage_terminal(rep), False
+
+
+_TOOL_HANDLERS = {
+    "autopilot": _handle_autopilot_tool,
+    "run": _handle_run_tool,
+    "jobs": _handle_jobs_tool,
+    "usage": _handle_usage_tool,
+}
+
+
+def handle_jsonrpc_message(msg: Any) -> Optional[Dict[str, Any]]:
+    """Process one parsed JSON-RPC 2.0 message and return response dict (or None for notifications)."""
+    if not isinstance(msg, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+        }
+    has_id = "id" in msg
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if not isinstance(method, str) or not method:
+        if not has_id:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32600, "message": "Invalid Request: missing method"},
+        }
+
+    # Notifications (no id) require no reply
+    if not has_id:
+        return None
+
+    params = msg.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": "Invalid params: expected object"},
+        }
+
+    if method == "initialize":
+        requested = str(params.get("protocolVersion") or "").strip()
+        protocol_version = (
+            requested if requested in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
+        )
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": protocol_version,
+                "capabilities": {"tools": {}},
+                "serverInfo": {
+                    "name": SERVER_NAME,
+                    "version": SERVER_VERSION,
+                },
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_DEFINITIONS}}
+
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}}
+
+    if method == "resources/templates/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resourceTemplates": []}}
+
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
+
+    if method == "tools/call":
+        name = str(params.get("name") or "").strip()
+        handler = _TOOL_HANDLERS.get(name)
+        if handler is None:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": f"Unknown tool: {name}"},
+            }
+        raw_args = params.get("arguments")
+        if raw_args is None:
+            tool_args: Dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            tool_args = raw_args
+        elif isinstance(raw_args, str) and raw_args.strip().startswith("{"):
+            try:
+                parsed_args = json.loads(raw_args)
+                if not isinstance(parsed_args, dict):
+                    raise ValueError("must be JSON object")
+                tool_args = parsed_args
+            except Exception as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"Invalid arguments JSON: {exc}"},
+                }
+        else:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": f"Invalid params: arguments for '{name}' must be an object"},
+            }
+
+        try:
+            # Isolate stray print() calls inside imported bridge modules from MCP stdout
+            captured = io.StringIO()
+            with contextlib.redirect_stdout(captured):
+                text, is_error = handler(tool_args)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": str(text)}],
+                    "isError": bool(is_error),
+                },
+            }
+        except BaseException as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": f"Tool error ({type(exc).__name__}): {exc}"}],
+                    "isError": True,
+                },
+            }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def _read_next_frame(stream: BinaryIO) -> Optional[Tuple[bytes, bool]]:
+    """Read one JSON-RPC message supporting both Content-Length and NDJSON framing."""
+    while True:
+        line = stream.readline()
+        if not line:
+            return None
+        stripped = line.strip()
+        if not stripped:
+            continue
+        lower = stripped.lower()
+        if lower.startswith(b"content-length:"):
+            try:
+                content_length = int(stripped.split(b":", 1)[1].strip())
+            except ValueError:
+                return (b"{}", True)
+            if content_length < 0 or content_length > MAX_FRAME_BYTES:
+                return None
+            # Consume remaining headers until empty line
+            while True:
+                hdr = stream.readline()
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+            body = stream.read(content_length)
+            if not body:
+                return None
+            return (body, True)
+        return (stripped, False)
+
+
+def _write_frame(stream: BinaryIO, payload: Dict[str, Any], use_content_length: bool) -> None:
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if use_content_length:
+        header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+        stream.write(header + raw)
+    else:
+        stream.write(raw + b"\n")
+    stream.flush()
+
+
+def serve_stdio(
+    in_stream: Optional[BinaryIO] = None,
+    out_stream: Optional[BinaryIO] = None,
+) -> int:
+    inp = in_stream or sys.stdin.buffer
+    out = out_stream or sys.stdout.buffer
+    while True:
+        frame = _read_next_frame(inp)
+        if frame is None:
+            break
+        raw_bytes, use_cl = frame
+        try:
+            msg = json.loads(raw_bytes.decode("utf-8"))
+        except Exception:
+            _write_frame(
+                out,
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": "Parse error"},
+                },
+                use_cl,
+            )
+            continue
+        reply = handle_jsonrpc_message(msg)
+        if reply is not None:
+            _write_frame(out, reply, use_cl)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(serve_stdio())

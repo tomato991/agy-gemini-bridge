@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "bridge": {
+      "command": "python3",
+      "args": [
+        "-B",
+        "${PLUGIN_ROOT}/scripts/mcp_server.py"
+      ],
+      "tools": {
+        "autopilot": {
+          "eager": true
+        },
+        "run": {
+          "eager": true
+        },
+        "jobs": {
+          "eager": true
+        },
+        "usage": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

@@ -45,6 +45,7 @@ from sanitizer import (  # noqa: E402
     is_excluded_rel_path,
     redact_text,
 )
+import autopilot  # noqa: E402
 import brain_handoff  # noqa: E402
 import github_mcp  # noqa: E402
 import guard_ops  # noqa: E402
@@ -52,7 +53,7 @@ import relay_daemon  # noqa: E402
 import usage_report  # noqa: E402
 import web_relay  # noqa: E402
 
-BRIDGE_VERSION = "2.4.0"
+BRIDGE_VERSION = "2.5.0"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_MOUNT_DIR = Path("~/.local/share/agy-gemini-bridge/mnt")
@@ -3991,6 +3992,50 @@ def cmd_usage(args: argparse.Namespace) -> Union[Dict[str, Any], str]:
     return usage_report.render_usage_terminal(report)
 
 
+def cmd_autopilot(args: argparse.Namespace) -> Dict[str, Any]:
+    action = getattr(args, "action", "status")
+    bridge_root = getattr(args, "bridge_root", None)
+    if action == "on":
+        return autopilot.autopilot_enable(
+            mode=getattr(args, "mode", "advisory"),
+            everyday=not bool(getattr(args, "no_everyday", False)),
+            background_dispatch=not bool(getattr(args, "no_bg_dispatch", False)),
+            warm_daemon=not bool(getattr(args, "no_warm", False)),
+            bridge_root=bridge_root,
+        )
+    if action == "off":
+        return autopilot.autopilot_disable(
+            stop_daemon=bool(getattr(args, "stop_daemon", False)),
+            keep_mode=getattr(args, "keep_mode", None),
+        )
+    if action == "status":
+        return autopilot.autopilot_status(bridge_root=bridge_root)
+    raise BridgeError(f"Unsupported autopilot action: {action}")
+
+
+def cmd_jobs(args: argparse.Namespace) -> Dict[str, Any]:
+    action = getattr(args, "action", "list")
+    if action == "list":
+        jobs = autopilot.list_jobs(
+            limit=int(getattr(args, "limit", 20)),
+            status_filter=getattr(args, "status", None),
+        )
+        return {"ok": True, "count": len(jobs), "jobs": jobs}
+    job_id = getattr(args, "job_id", None)
+    if not job_id:
+        raise BridgeError(f"jobs {action} requires --job-id")
+    if action == "status":
+        job = autopilot.get_job(job_id, include_result=bool(getattr(args, "include_result", False)))
+        if job is None:
+            raise BridgeError(f"Job not found: {job_id}")
+        return {"ok": True, "job": job}
+    if action == "wait":
+        return autopilot.wait_job(job_id, timeout_s=float(getattr(args, "timeout", 90.0)))
+    if action == "cancel":
+        return autopilot.cancel_job(job_id)
+    raise BridgeError(f"Unsupported jobs action: {action}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     root_common = argparse.ArgumentParser(add_help=False)
     root_common.add_argument("--bridge-root", default=None, help="Override local bridge directory")
@@ -4162,6 +4207,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_usage.add_argument("--task-type", default=None, help="Filter by task type (e.g. research, architecture)")
     p_usage.add_argument("--json", action="store_true", default=False, help="Emit structured JSON instead of terminal summary table")
 
+    p_auto = sub.add_parser("autopilot", parents=[common], help="Toggle persistent background auto-offload autopilot (on | off | status)")
+    p_auto.add_argument("action", choices=("on", "off", "status"), help="Autopilot action")
+    p_auto.add_argument("--mode", default="advisory", choices=("advisory", "enforce", "shadow"), help="Guard mode when enabling autopilot (default: advisory)")
+    p_auto.add_argument("--no-everyday", action="store_true", default=False, help="Disable everyday conversation auto-triggering")
+    p_auto.add_argument("--no-bg-dispatch", action="store_true", default=False, help="Disable speculative background pre-dispatch")
+    p_auto.add_argument("--no-warm", action="store_true", default=False, help="Do not pre-warm WarmPoolDaemon on enable")
+    p_auto.add_argument("--stop-daemon", action="store_true", default=False, help="Also stop WarmPoolDaemon when disabling autopilot")
+    p_auto.add_argument("--keep-mode", default=None, choices=("off", "shadow", "advisory"), help="Guard mode to retain when disabling autopilot")
+
+    p_jobs = sub.add_parser("jobs", parents=[common], help="Inspect, wait for, or cancel background autopilot bridge jobs")
+    p_jobs.add_argument("action", choices=("list", "status", "wait", "cancel"), help="Job queue action")
+    p_jobs.add_argument("--job-id", default=None, help="Background job ID (for status|wait|cancel)")
+    p_jobs.add_argument("--status", default=None, choices=("queued", "running", "done", "error", "cancelled"), help="Filter list by status")
+    p_jobs.add_argument("--limit", type=int, default=20, help="Max jobs returned by list (default: 20)")
+    p_jobs.add_argument("--timeout", type=float, default=90.0, help="Max seconds to wait for completion (default: 90)")
+    p_jobs.add_argument("--include-result", action="store_true", default=False, help="Include full result_text in status output")
+
     p_submit = sub.add_parser("submit", parents=[common], help="Atomically write external result to 02_OUTBOX")
     p_submit.add_argument("--task-id", required=True, help="Task ID")
     p_submit.add_argument("--file", default=None, help="Path to result markdown file, or '-' for stdin")
@@ -4258,6 +4320,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "github-pull": cmd_github_pull,
         "handoff": cmd_handoff,
         "usage": cmd_usage,
+        "autopilot": cmd_autopilot,
+        "jobs": cmd_jobs,
         "submit": cmd_submit,
         "pull-doc": cmd_pull_doc,
         "collect": cmd_collect,

@@ -20,8 +20,8 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-GUARD_VERSION = "2.4.0"
-POLICY_VERSION = "2.4.0-p0"
+GUARD_VERSION = "2.5.0"
+POLICY_VERSION = "2.5.0-autopilot"
 SCHEMA_VERSION = "1.0.0"
 FUNNEL_SCHEMA_VERSION = 2
 DEFAULT_FUNNEL_MAX_BYTES = 5 * 1024 * 1024
@@ -71,6 +71,12 @@ READ_TOOLS = frozenset({
     "view_file",
 })
 CMD_TOOLS = frozenset({"run_command", "Bash", "bash"})
+BRIDGE_MCP_TOOLS = frozenset({
+    "mcp_agy-gemini-bridge_bridge_run",
+    "mcp_agy-gemini-bridge_bridge_jobs",
+    "bridge_run",
+    "bridge_jobs",
+})
 
 WIDE_READ_THRESHOLD = 220
 LARGE_FILE_LINE_THRESHOLD = 300
@@ -123,7 +129,7 @@ CLAUSE_SPLIT_RE = re.compile(
     re.IGNORECASE,
 )
 NEGATION_CLAUSE_RE = re.compile(
-    r"(?:不要|无需|不用|不必|别|禁止|跳过|免于|不做|不进行|不跑|不需要|"
+    r"(?:不要|无需|不用|不必|(?<![区特差识判鉴类级性告别离分])别(?![人的处离])|禁止|跳过|免于|不做|不进行|不跑|不需要|"
     r"(?<![A-Za-z])(?:no|not|without|skip|avoid|don't|do\s+not|never)(?![A-Za-z]))"
     r"\s*(?:再|去|做|跑|进行|执行|用|do|run|use)?",
     re.IGNORECASE,
@@ -379,7 +385,7 @@ def _prompt_nudge_response(platform: str, message: str) -> Dict[str, Any]:
 
 
 def _load_guard_config_options() -> Dict[str, Any]:
-    """Load optional thresholds, warn_once_deny, and extra whitelist segments from guard.json."""
+    """Load optional thresholds, autopilot flags, warn_once_deny, and extra whitelist segments from guard.json."""
     opts: Dict[str, Any] = {
         "cum_lines_soft": CUM_LINES_SOFT_LIMIT,
         "cum_lines_hard": CUM_LINES_HARD_LIMIT,
@@ -388,6 +394,12 @@ def _load_guard_config_options() -> Dict[str, Any]:
         "per_file_slice_promote_lines": 400,
         "warn_once_deny": False,
         "everyday_auto": True,
+        "autopilot": False,
+        "background_dispatch": True,
+        "auto_warm_daemon": True,
+        "default_everyday_model": "4 Carbon",
+        "default_everyday_thinking": "Low",
+        "bg_dispatch_max_chars": 4000,
         "extra_whitelist_segments": (),
     }
     cfg_path = os.path.join(
@@ -413,6 +425,19 @@ def _load_guard_config_options() -> Dict[str, Any]:
                 opts["warn_once_deny"] = bool(data.get("warn_once_deny", False))
                 if "everyday_auto" in data:
                     opts["everyday_auto"] = bool(data.get("everyday_auto"))
+                if "autopilot" in data:
+                    opts["autopilot"] = bool(data.get("autopilot"))
+                if "background_dispatch" in data:
+                    opts["background_dispatch"] = bool(data.get("background_dispatch"))
+                if "auto_warm_daemon" in data:
+                    opts["auto_warm_daemon"] = bool(data.get("auto_warm_daemon"))
+                if isinstance(data.get("default_everyday_model"), str) and data["default_everyday_model"].strip():
+                    opts["default_everyday_model"] = data["default_everyday_model"].strip()
+                if isinstance(data.get("default_everyday_thinking"), str) and data["default_everyday_thinking"].strip():
+                    opts["default_everyday_thinking"] = data["default_everyday_thinking"].strip()
+                bg_max = _to_int(data.get("bg_dispatch_max_chars"))
+                if bg_max is not None and bg_max >= 256:
+                    opts["bg_dispatch_max_chars"] = bg_max
                 extra_wl = data.get("extra_whitelist_segments")
                 if isinstance(extra_wl, list):
                     opts["extra_whitelist_segments"] = tuple(
@@ -427,7 +452,35 @@ def _load_guard_config_options() -> Dict[str, Any]:
         opts["everyday_auto"] = False
     elif env_everyday in ("1", "true", "on", "yes"):
         opts["everyday_auto"] = True
+    env_ap = os.environ.get("AGY_BRIDGE_AUTOPILOT", "").strip().lower()
+    if env_ap in ("0", "false", "off", "no"):
+        opts["autopilot"] = False
+    elif env_ap in ("1", "true", "on", "yes"):
+        opts["autopilot"] = True
+    env_bg = os.environ.get("AGY_BRIDGE_BG_DISPATCH", "").strip().lower()
+    if env_bg in ("0", "false", "off", "no"):
+        opts["background_dispatch"] = False
+    elif env_bg in ("1", "true", "on", "yes"):
+        opts["background_dispatch"] = True
+    env_warm = os.environ.get("AGY_BRIDGE_AUTO_WARM", "").strip().lower()
+    if env_warm in ("0", "false", "off", "no"):
+        opts["auto_warm_daemon"] = False
+    elif env_warm in ("1", "true", "on", "yes"):
+        opts["auto_warm_daemon"] = True
     return opts
+
+
+def _load_autopilot_module() -> Any:
+    """Lazily import repo-root autopilot.py only when autopilot mode is active."""
+    try:
+        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+        if repo_root and repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        import autopilot  # type: ignore
+
+        return autopilot
+    except Exception:
+        return None
 
 
 def _resolve_mode() -> str:
@@ -1117,6 +1170,43 @@ def _handle_session_start(
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+    opts = _load_guard_config_options()
+    mode = _resolve_mode()
+    if opts.get("autopilot") and mode in ("advisory", "enforce"):
+        pool_state = "cold"
+        ap = _load_autopilot_module()
+        if ap is not None:
+            try:
+                alive, _info = ap.probe_warm_daemon(timeout_s=0.06)
+                if alive:
+                    pool_state = "ready"
+                elif opts.get("auto_warm_daemon", True):
+                    warm = ap.trigger_background_warm_daemon()
+                    pool_state = "warming" if warm.get("started") or warm.get("debounced") else "cold"
+            except Exception:
+                pool_state = "cold"
+        banner = (
+            f"[agy-bridge autopilot: ON | mode={mode} | everyday={'ON' if opts.get('everyday_auto') else 'OFF'} | "
+            f"bg-dispatch={'ON' if opts.get('background_dispatch') else 'OFF'} | warm-pool={pool_state}] "
+            "Native tools ready: mcp_agy-gemini-bridge_bridge_run / bridge_jobs / bridge_autopilot / bridge_usage."
+        )
+        if platform == "claude":
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": banner,
+                }
+            }
+        return {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": banner,
+                    }
+                }
+            ]
+        }
     return {}
 
 
@@ -1174,6 +1264,16 @@ def classify_prompt_intent(
             "reason": "below_threshold",
             "override": False,
             "signals": ["trivial_local"],
+        }
+
+    if re.match(r"^/[A-Za-z0-9_:-]+(?:\s|$)", raw):
+        return {
+            "would_nudge": False,
+            "score": 0,
+            "tier": "none",
+            "reason": "below_threshold",
+            "override": False,
+            "signals": ["slash_command"],
         }
 
     everyday_enabled = (
@@ -1419,6 +1519,44 @@ def _handle_prompt_submit(
     if nudge_reason not in VALID_DECISION_REASONS:
         nudge_reason = "heavy_intent_prompt"
 
+    opts = _load_guard_config_options()
+    bg_job_id: Optional[str] = None
+    bg_model = str(opts.get("default_everyday_model") or "4 Carbon")
+    bg_thinking = str(opts.get("default_everyday_thinking") or "Low")
+
+    if opts.get("autopilot") and mode in ("advisory", "enforce"):
+        ap = _load_autopilot_module()
+        if ap is not None:
+            try:
+                daemon_alive, _ = ap.probe_warm_daemon(timeout_s=0.06)
+                force_bg = os.environ.get("AGY_BRIDGE_FORCE_BG_DISPATCH") == "1"
+                if (
+                    nudge_reason == "everyday_intent_prompt"
+                    and opts.get("background_dispatch", True)
+                    and (daemon_alive or force_bg)
+                ):
+                    safe, _safe_reason = ap.is_safe_for_background_predispatch(
+                        text,
+                        tier="everyday",
+                        max_chars=int(opts.get("bg_dispatch_max_chars") or 4000),
+                    )
+                    if safe:
+                        dispatched = ap.spawn_background_job(
+                            prompt=text,
+                            title=(text.splitlines()[0][:64].strip() or "Everyday Bridge Task"),
+                            task_type="research",
+                            model=bg_model,
+                            thinking=bg_thinking,
+                            source="autopilot_hook",
+                            synthetic=_is_synthetic(),
+                        )
+                        if dispatched.get("dispatched") and dispatched.get("job_id"):
+                            bg_job_id = str(dispatched["job_id"])
+                elif not daemon_alive and opts.get("auto_warm_daemon", True):
+                    ap.trigger_background_warm_daemon()
+            except Exception:
+                bg_job_id = None
+
     _record_funnel_event(
         {
             "event": "guard_decision",
@@ -1435,6 +1573,8 @@ def _handle_prompt_submit(
             "intent_tier": intent.get("tier", "heavy"),
             "intent_score": intent["score"],
             "matched_signals": intent["signals"],
+            "background_dispatched": bool(bg_job_id),
+            "job_id": bg_job_id,
         },
         payload=payload,
         platform=platform,
@@ -1450,6 +1590,8 @@ def _handle_prompt_submit(
             "action": "nudge",
             "reason": nudge_reason,
             "intent_tier": intent.get("tier", "heavy"),
+            "background_dispatched": bool(bg_job_id),
+            "job_id": bg_job_id,
             "decision": "nudge",
             "status": "ok",
         },
@@ -1457,18 +1599,26 @@ def _handle_prompt_submit(
         platform=platform,
     )
 
-    if nudge_reason == "everyday_intent_prompt":
+    if bg_job_id:
         msg = (
-            "[agy-guard] Everyday offload candidate detected. Prefer fast Warm-Pool offload via "
-            "agy-bridge run --type research --title '...' --model '4 Carbon' --thinking Low --instructions '...' "
-            "(or '4 Neon' for deep design/writing) to save AGY quota."
+            f"[agy-bridge autopilot] Background Web Gemini job {bg_job_id} ({bg_model} / {bg_thinking}) "
+            "is ALREADY RUNNING for this prompt. Do NOT answer from scratch — call "
+            f"mcp_agy-gemini-bridge_bridge_jobs(action=\"wait\", job_id=\"{bg_job_id}\") "
+            "to fetch the completed answer and save AGY quota."
+        )
+    elif nudge_reason == "everyday_intent_prompt":
+        msg = (
+            "[agy-guard] Everyday offload candidate detected. Prefer native tool "
+            "mcp_agy-gemini-bridge_bridge_run(prompt='...', model='4 Carbon', thinking='Low') "
+            "(or CLI `agy-bridge run --type research --title '...' --model '4 Carbon' --thinking Low --instructions '...'`) "
+            "to save AGY quota."
         )
     else:
         msg = (
             "[agy-guard] Heavy-context task detected. Probe structure first with "
             "quick_outline and targeted <=150-line slices; for >=3 >300-line files "
             "or repo-wide audits/research/drafts/reviews, offload via "
-            "agy-bridge run (fast warm pool) or agy-bridge pack -> relay --mode auto -> collect."
+            "mcp_agy-gemini-bridge_bridge_run (fast warm pool) or agy-bridge pack -> relay --mode auto -> collect."
         )
     if carryover_msg and mode in ("advisory", "enforce"):
         msg = f"{carryover_msg}\n{msg}"
@@ -2576,6 +2726,33 @@ def _handle_pre_tool_use(
     return _deny_response(platform, reason)
 
 
+def _classify_bridge_mcp_call(tool_name: str, args: Dict[str, Any]) -> Optional[str]:
+    """Classify native MCP bridge tool calls into start / run_collect actions."""
+    eff_name = tool_name
+    eff_args = args
+    if tool_name == "call_mcp_tool":
+        srv = str(args.get("ServerName") or args.get("serverName") or "")
+        tname = str(args.get("ToolName") or args.get("toolName") or "")
+        if "agy-gemini-bridge" in srv and tname in ("run", "jobs"):
+            eff_name = f"bridge_{tname}"
+            eff_args = _parse_args_dict(args.get("Arguments") or args.get("arguments"))
+        else:
+            return None
+    if eff_name not in BRIDGE_MCP_TOOLS:
+        return None
+    if eff_name.endswith("_run"):
+        if _is_truthy_flag(eff_args.get("background")):
+            return "start"
+        return "run_collect"
+    if eff_name.endswith("_jobs"):
+        act = str(eff_args.get("action") or "").strip().lower()
+        if act == "wait":
+            return "run_collect"
+        if act == "handoff":
+            return "start"
+    return None
+
+
 def _handle_post_tool_use(
     platform: str, payload: Dict[str, Any], mode: str
 ) -> Dict[str, Any]:
@@ -2585,9 +2762,14 @@ def _handle_post_tool_use(
     tool_name, args = _extract_tool_call(platform, payload)
     tool_id = _extract_tool_use_id(platform, payload)
 
-    if tool_name in CMD_TOOLS:
-        cmd = str(args.get("CommandLine") or args.get("command") or "")
-        action = _classify_bridge_command(cmd)
+    mcp_action = _classify_bridge_mcp_call(tool_name, args)
+    if tool_name in CMD_TOOLS or mcp_action is not None:
+        via_mcp = mcp_action is not None
+        if via_mcp:
+            action = mcp_action
+        else:
+            cmd = str(args.get("CommandLine") or args.get("command") or "")
+            action = _classify_bridge_command(cmd)
         if not action:
             return {}
 
@@ -2643,6 +2825,7 @@ def _handle_post_tool_use(
                         "episode_id": ep_id,
                         "last_decision_id": last_dec_id,
                         "fast_path": ev_name == "bridge_run_collected",
+                        "via_mcp": via_mcp,
                         "status": "ok",
                     },
                     payload=payload,

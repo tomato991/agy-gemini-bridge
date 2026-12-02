@@ -114,6 +114,7 @@ def _summarize_auto_triggers(
     everyday_triggers = 0
     heavy_triggers = 0
     read_budget_triggers = 0
+    background_dispatched_triggers = 0
     override_count = 0
 
     for dec in decisions:
@@ -127,6 +128,8 @@ def _summarize_auto_triggers(
             by_action[action] = by_action.get(action, 0) + 1
             by_reason[reason] = by_reason.get(reason, 0) + 1
             triggers_by_day[dstr] = triggers_by_day.get(dstr, 0) + 1
+            if bool(dec.get("background_dispatched")):
+                background_dispatched_triggers += 1
             if reason == "everyday_intent_prompt":
                 everyday_triggers += 1
             elif reason == "heavy_intent_prompt":
@@ -168,6 +171,7 @@ def _summarize_auto_triggers(
         "everyday_triggers": everyday_triggers,
         "heavy_triggers": heavy_triggers,
         "read_budget_triggers": read_budget_triggers,
+        "background_dispatched_triggers": background_dispatched_triggers,
         "override_local_only_count": override_count,
         "by_reason": by_reason,
         "by_action": by_action,
@@ -431,7 +435,7 @@ def render_usage_terminal(report: Dict[str, Any]) -> str:
         f"   Est. AGY Value  : Hydrogen 4x ~${sav['hydrogen_equiv_usd_4x']:.2f} | Neon 4x ~${sav['neon_equiv_usd_4x']:.2f}",
         "",
         "3. AGY Auto-Trigger Funnel (Guard Hooks)",
-        f"   Guard Checks    : {_fmt_int(trig['total_guard_checks'])}  | Auto-Triggers: {_fmt_int(trig['total_triggers'])} (everyday={trig['everyday_triggers']}, heavy={trig['heavy_triggers']}, read-budget={trig['read_budget_triggers']})",
+        f"   Guard Checks    : {_fmt_int(trig['total_guard_checks'])}  | Auto-Triggers: {_fmt_int(trig['total_triggers'])} (everyday={trig['everyday_triggers']}, heavy={trig['heavy_triggers']}, read-budget={trig['read_budget_triggers']}, bg-dispatched={trig.get('background_dispatched_triggers', 0)})",
         f"   Auto-Offloads   : followed={trig['triggers_followed']} / {trig['distinct_triggered_episodes']} episodes ({trig['conversion_rate_pct']}%) | started={trig['episodes_started']} collected={trig['episodes_collected']} | overrides={trig['override_local_only_count']}",
     ]
 

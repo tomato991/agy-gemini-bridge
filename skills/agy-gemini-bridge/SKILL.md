@@ -14,9 +14,9 @@ description: >-
   auto-trigger funnel via `bridge-usage` / `agy-bridge usage`.
 ---
 
-# AGY <-> Gemini Bridge Skill (`agy-gemini-bridge`, v2.4.0 Everyday Auto-Offload & 10x Fast Path)
+# AGY <-> Gemini Bridge Skill (`agy-gemini-bridge`, v2.5.0 Background Autopilot & Native MCP)
 
-Use this skill to keep AGY CLI quota lean by automatically offloading **both everyday cognitive/research/writing conversations** (via fast Warm Pool `agy-bridge run`) and **heavy repo/document tasks** (`< 100K/step`) to Web Gemini or local `:11435` via `agy-bridge` (`~/.local/bin/agy-bridge`), and monitor invocations/tokens/auto-trigger rate with `bridge-usage` (`~/.local/bin/bridge-usage`).
+Use this skill (or type `/bridge on`, `/bridge status`, `/bridge-usage` right in AGY CLI) to keep AGY CLI quota lean by automatically offloading **both everyday cognitive/research/writing conversations** (via persistent **Background Autopilot** + native MCP tool `mcp_agy-gemini-bridge_bridge_run` / `bridge_jobs`) and **heavy repo/document tasks** (`< 100K/step`) to Web Gemini or local `:11435`. Monitor invocations/tokens/auto-trigger funnel with `/bridge-usage` or `bridge-usage` (`~/.local/bin/bridge-usage`).
 For complete Chinese-first Web Gemini setup, `06_GEM_SLOTS/` Gem binding, 4 offload SOPs, and cross-machine playbooks, see `~/.local/share/agy-gemini-bridge/WEB_GEMINI_SETUP_AND_PLAYBOOK.md` (or `<repo>/WEB_GEMINI_SETUP_AND_PLAYBOOK.md`).
 
 ---
