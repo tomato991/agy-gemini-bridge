@@ -1,0 +1,1801 @@
+#!/usr/bin/env python3
+"""Comprehensive offline unit tests for agy-gemini-bridge."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+_BRIDGE_DIR = str(Path(__file__).resolve().parent)
+if _BRIDGE_DIR not in sys.path:
+    sys.path.insert(0, _BRIDGE_DIR)
+
+import bridge  # noqa: E402
+import sanitizer  # noqa: E402
+import web_relay  # noqa: E402
+
+
+class SanitizerTests(unittest.TestCase):
+    def test_redact_text_covers_all_secret_classes(self) -> None:
+        tok_bearer = "superSecretBearer" + "Token123456"
+        tok_google = "AIza" + "SyDummyKeyValue1234567890abcdef"
+        tok_oauth = "ya29." + "a0AfH6SMDummyAccessTokenValue12345"
+        tok_gsec = "GOCSPX-" + "DummyClientSecret12345"
+        tok_gh = "ghp_" + "1234567890abcdef1234567890abcdef1234"
+        tok_sk = "sk-" + "proj1234567890abcdef1234567890"
+        tok_aws = "AKIA" + "1234567890ABCDEF"
+        tok_hf = "hf_" + "abcdefghijklmnopqrstuvwxyz123456"
+        tok_ref = "1//0g" + "DummyRefreshTokenValue1234567890"
+        tok_pwd = "my_secret_pass_value"
+        tok_jwt = "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "signature12345"
+        pem_hdr = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        pem_ftr = "-----END RSA " + "PRIVATE KEY-----"
+
+        raw = "\n".join([
+            f"Authorization: Bearer {tok_bearer}",
+            f"GOOGLE_API_KEY={tok_google}",
+            f"OAUTH={tok_oauth}",
+            f"CLIENT_SEC={tok_gsec}",
+            f"GH={tok_gh}",
+            f"OPENAI={tok_sk}",
+            f"AWS={tok_aws}",
+            f"HF={tok_hf}",
+            json.dumps({"refresh_token": tok_ref}),
+            f"password = {tok_pwd}",
+            f"jwt={tok_jwt}",
+            f"{pem_hdr}\nMIIEowIBAAKCAQEAtest\n{pem_ftr}",
+        ])
+        redacted, count = sanitizer.redact_text(raw)
+        self.assertGreaterEqual(count, 11)
+        for leaked in (
+            tok_bearer,
+            tok_google,
+            tok_oauth,
+            tok_gsec,
+            tok_gh,
+            tok_sk,
+            tok_aws,
+            tok_hf,
+            tok_ref,
+            tok_pwd,
+            "signature12345",
+            "MIIEowIBAAKCAQEAtest",
+        ):
+            self.assertNotIn(leaked, redacted)
+
+    def test_hard_exclusions_and_binary_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "sample_repo"
+            snaps = Path(tmp) / "snapshots"
+            repo.mkdir()
+
+            # Allowed text source files (with one accidental inline secret).
+            inline_sk = "sk-" + "shouldbeRedacted1234567890"
+            (repo / "src").mkdir()
+            (repo / "src" / "main.py").write_text(
+                f'def hello():\n    api_key = "{inline_sk}"\n    return "ok"\n',
+                encoding="utf-8",
+            )
+            (repo / "README.md").write_text("# Sample Repo\n", encoding="utf-8")
+
+            # Hard-excluded directories and sensitive/binary files.
+            for rel in (
+                ".git/objects/pack/pack-123.idx",
+                "node_modules/pkg/index.js",
+                ".venv/lib/python.py",
+                "__pycache__/main.cpython-38.pyc",
+                "build/out.txt",
+                "dist/pkg.whl",
+                ".env",
+                ".env.production",
+                "certs/server.pem",
+                "certs/private.key",
+                "creds/tomato_adc.json",
+                "config/rclone.conf.bak",
+                "auth/oauth_token.json",
+                "auth/my_token.txt",
+                "models/weights.gguf",
+                "models/weights.safetensors",
+                "models/ckpt.pt",
+                "firmware/image.bin",
+            ):
+                fpath = repo / rel
+                fpath.parent.mkdir(parents=True, exist_ok=True)
+                fpath.write_text("SECRET_CONTENT_DO_NOT_LEAK", encoding="utf-8")
+
+            # Binary file without excluded extension.
+            (repo / "src" / "raw.dat").write_bytes(b"\x00\x01\x02\xff\xfe")
+            (repo / "src" / "blob_noext").write_bytes(b"ELF\x00\x00\x01\x02")
+
+            res = sanitizer.build_clean_snapshot(repo, snaps, max_snapshot_kb=128)
+            self.assertEqual(sorted(res.included_files), ["README.md", "src/main.py"])
+            self.assertNotIn("SECRET_CONTENT_DO_NOT_LEAK", res.snapshot_text)
+            self.assertNotIn(inline_sk, res.snapshot_text)
+            self.assertIn("[REDACTED_API_KEY]", res.snapshot_text)
+            self.assertGreaterEqual(res.redaction_count, 1)
+            self.assertTrue(res.snapshot_md_path.is_file())
+            self.assertTrue(res.meta_path.is_file())
+
+    def test_explicit_files_cannot_bypass_exclusions_or_escape_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            snaps = root / "snaps"
+            repo.mkdir()
+            (repo / "a.py").write_text("print('a')\n", encoding="utf-8")
+            (repo / "b.py").write_text("print('b')\n", encoding="utf-8")
+            (repo / ".env").write_text("API_KEY=secret123456\n", encoding="utf-8")
+            (root / "outside.txt").write_text("OUTSIDE_SECRET", encoding="utf-8")
+
+            res = sanitizer.build_clean_snapshot(
+                repo,
+                snaps,
+                file_specs=["a.py,.env", "../outside.txt", "b.py"],
+                max_snapshot_kb=64,
+            )
+            self.assertEqual(res.included_files, ["a.py", "b.py"])
+            self.assertNotIn("OUTSIDE_SECRET", res.snapshot_text)
+            self.assertNotIn("secret123456", res.snapshot_text)
+            reasons = {item["path"]: item["reason"] for item in res.excluded_files}
+            self.assertIn(".env", reasons)
+            self.assertIn("../outside.txt", reasons)
+
+    def test_snapshot_skips_bridge_work_dir_inside_project(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "agy-gemini-bridge"
+            project.mkdir()
+            (project / "bridge.py").write_text("print('bridge')\n", encoding="utf-8")
+            bridge_work = project / "bridge_work"
+            snaps = bridge_work / "04_SNAPSHOTS"
+            (bridge_work / "00_STATE").mkdir(parents=True)
+            (bridge_work / "00_STATE" / "LEASE.json").write_text('{"holder":"idle"}\n', encoding="utf-8")
+            res = sanitizer.build_clean_snapshot(project, snaps, max_snapshot_kb=64)
+            self.assertEqual(res.included_files, ["bridge.py"])
+            self.assertNotIn("LEASE.json", res.snapshot_text)
+
+    def test_git_diff_and_max_snapshot_kb_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "gitrepo"
+            snaps = Path(tmp) / "snaps"
+            repo.mkdir()
+            subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "ci@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "CI"], check=True)
+
+            (repo / "tracked.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "tracked.py"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "--no-gpg-sign", "-m", "init"],
+                check=True,
+                capture_output=True,
+            )
+
+            # Modify tracked file with an accidental bearer token and add large extra files.
+            (repo / "tracked.py").write_text(
+                'x = 2\nheader = "Bearer accidentalDiffToken123456"\n',
+                encoding="utf-8",
+            )
+            (repo / "z_large.txt").write_text("A" * 16000, encoding="utf-8")
+
+            res = sanitizer.build_clean_snapshot(
+                repo,
+                snaps,
+                include_diff=True,
+                max_snapshot_kb=8,
+            )
+            self.assertTrue(res.diff_path is not None and res.diff_path.is_file())
+            self.assertNotIn("accidentalDiffToken123456", res.diff_text)
+            self.assertIn("[REDACTED_BEARER_TOKEN]", res.diff_text)
+            self.assertIn("z_large.txt", res.omitted_budget_files)
+
+
+class BridgeLifecycleTests(unittest.TestCase):
+    def _run_cli(self, argv: list) -> dict:
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 0)
+        return json.loads(buf.getvalue())
+
+    def test_init_pack_submit_collect_stats_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge_work"
+            repo = Path(tmp) / "demo_repo"
+            repo.mkdir()
+            (repo / "app.py").write_text("def run():\n    return 42\n", encoding="utf-8")
+
+            # Global --no-sync before subcommand works identically to after subcommand.
+            init_res = self._run_cli(["--bridge-root", str(root), "--no-sync", "init"])
+            self.assertEqual(init_res["status"], "OK")
+            for sub in bridge.BUS_DIRS:
+                self.assertTrue((root / sub).is_dir(), f"Missing bus folder {sub}")
+            self.assertTrue((root / "00_STATE" / "PROTOCOL.md").is_file())
+            self.assertTrue((root / "00_STATE" / "LEASE.json").is_file())
+            self.assertTrue((root / "00_STATE" / "MANIFEST.json").is_file())
+            templates = (root / "05_SCHEDULED" / "SCHEDULED_TEMPLATES.md").read_text(encoding="utf-8")
+            self.assertIn("Template 1", templates)
+            self.assertIn("Template 2", templates)
+            self.assertIn("Template 3", templates)
+
+            pack_res = self._run_cli([
+                "pack",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--type", "blind-audit",
+                "--title", "Audit demo repo",
+                "--project", str(repo),
+                "--model", "4 Neon",
+                "--thinking", "High",
+                "--instructions", "Review app.py and check edge cases.",
+            ])
+            task_id = pack_res["taskId"]
+            self.assertTrue(task_id.startswith("blind_audit_"))
+            self.assertGreater(pack_res["estimated_saved_tokens"], 4000)
+            self.assertTrue((root / "01_INBOX" / f"{task_id}.md").is_file())
+
+            # Second pack fails while lease is held by gemini.
+            err_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", err_buf):
+                rc_locked = bridge.main([
+                    "pack",
+                    "--bridge-root", str(root),
+                    "--no-sync",
+                    "--type", "research",
+                    "--title", "Should fail on lock",
+                    "--instructions", "Test lock",
+                ])
+            self.assertEqual(rc_locked, 1)
+            self.assertIn("Lease is currently held", err_buf.getvalue())
+
+            # Submit external result via stdin.
+            with mock.patch.object(sys, "stdin", io.StringIO("## Findings\n- app.py looks solid.\n")):
+                submit_res = self._run_cli([
+                    "submit",
+                    "--bridge-root", str(root),
+                    "--no-sync",
+                    "--task-id", task_id,
+                    "--file", "-",
+                ])
+            self.assertEqual(submit_res["status"], "OK")
+            self.assertTrue((root / "02_OUTBOX" / f"{task_id}.result.md").is_file())
+
+            # Collect archives inbox/outbox, updates manifest, and resets lease to idle.
+            collect_res = self._run_cli([
+                "collect",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--task-id", task_id,
+            ])
+            self.assertEqual(collect_res["lease"]["holder"], "idle")
+            self.assertFalse((root / "01_INBOX" / f"{task_id}.md").exists())
+            self.assertFalse((root / "02_OUTBOX" / f"{task_id}.result.md").exists())
+            self.assertTrue((root / "03_ARCHIVE" / task_id / f"{task_id}.md").is_file())
+            self.assertTrue((root / "03_ARCHIVE" / task_id / f"{task_id}.result.md").is_file())
+
+            stats_res = self._run_cli(["stats", "--bridge-root", str(root), "--no-sync"])
+            self.assertEqual(stats_res["total_tasks"], 1)
+            self.assertEqual(stats_res["completed_tasks"], 1)
+            self.assertEqual(
+                stats_res["cumulative_estimated_saved_tokens"],
+                pack_res["estimated_saved_tokens"],
+            )
+
+    def test_status_and_unlock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge_work"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            self._run_cli([
+                "pack",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--type", "research",
+                "--title", "Locked task",
+                "--instructions", "Investigate X",
+            ])
+            status_res = self._run_cli(["status", "--bridge-root", str(root), "--no-sync"])
+            self.assertEqual(status_res["lease"]["holder"], "gemini")
+
+            unlock_res = self._run_cli([
+                "unlock",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--reason", "unit_test_reset",
+            ])
+            self.assertEqual(unlock_res["lease"]["holder"], "idle")
+            self.assertEqual(unlock_res["lease"]["previous_holder"], "gemini")
+            self.assertEqual(unlock_res["lease"]["unlock_reason"], "unit_test_reset")
+
+    def test_env_bridge_root_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_root = Path(tmp) / "env_root"
+            with mock.patch.dict(os.environ, {"AGY_GEMINI_BRIDGE_ROOT": str(custom_root)}):
+                res = self._run_cli(["init", "--no-sync"])
+            self.assertEqual(Path(res["bridge_root"]), custom_root.resolve())
+            self.assertTrue((custom_root / "00_STATE" / "LEASE.json").is_file())
+
+
+class RelayAndSyncTests(unittest.TestCase):
+    def _run_cli(self, argv: list) -> dict:
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 0)
+        return json.loads(buf.getvalue())
+
+    def test_relay_bundle_headless_without_display(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--type", "content-draft",
+                "--title", "Headless bundle test",
+                "--instructions", "Draft release summary.",
+            ])
+            task_id = pack_res["taskId"]
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+                bridge, "_is_cdp_reachable", return_value=False
+            ), mock.patch.object(
+                bridge.web_relay, "is_browser_harness_available", return_value=False, create=True
+            ), mock.patch.object(bridge, "_is_local_llm_reachable", return_value=False):
+                relay_res = self._run_cli([
+                    "relay",
+                    "--bridge-root", str(root),
+                    "--no-sync",
+                    "--task-id", task_id,
+                    "--mode", "auto",
+                ])
+            self.assertEqual(relay_res["mode"], "bundle")
+            self.assertFalse(relay_res["clipboard_copied"])
+            self.assertIn("Draft release summary.", relay_res["bundle_text"])
+
+    def test_relay_local_llm_writes_atomic_outbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--type", "architecture",
+                "--title", "Local 4B offload",
+                "--instructions", "Summarize component boundaries.",
+            ])
+            task_id = pack_res["taskId"]
+
+            class FakeResp:
+                def __init__(self, body: bytes, status: int = 200) -> None:
+                    self._body = body
+                    self.status = status
+
+                def read(self) -> bytes:
+                    return self._body
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb) -> bool:
+                    return False
+
+            mock_opener = mock.MagicMock()
+            mock_opener.open.return_value = FakeResp(
+                json.dumps({
+                    "choices": [{"message": {"content": "## Summary\nBoundary verified."}}]
+                }).encode("utf-8")
+            )
+
+            with mock.patch.object(bridge, "_loopback_opener", return_value=mock_opener):
+                relay_res = self._run_cli([
+                    "relay",
+                    "--bridge-root", str(root),
+                    "--no-sync",
+                    "--task-id", task_id,
+                    "--mode", "local-llm",
+                ])
+
+            self.assertEqual(relay_res["mode"], "local-llm")
+            outbox_file = root / "02_OUTBOX" / f"{task_id}.result.md"
+            self.assertTrue(outbox_file.is_file())
+            text = outbox_file.read_text(encoding="utf-8")
+            self.assertIn("**Cloud Tokens Used**: `0`", text)
+            self.assertIn("Boundary verified.", text)
+
+    def test_relay_cdp_mocked_playwright(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--type", "research",
+                "--title", "CDP relay test",
+                "--instructions", "Compare local inference engines.",
+            ])
+            task_id = pack_res["taskId"]
+
+            send_clicked = {"done": False}
+            other_loc = mock.MagicMock()
+            other_loc.first = other_loc
+
+            send_loc = mock.MagicMock()
+            send_loc.first = send_loc
+            send_loc.click.side_effect = lambda *a, **kw: send_clicked.__setitem__("done", True)
+
+            resp_loc = mock.MagicMock()
+            resp_loc.count.side_effect = lambda: 1 if send_clicked["done"] else 0
+            resp_loc.nth.return_value.inner_text.return_value = "Gemini CDP synthetic reply."
+            resp_loc.first = resp_loc
+
+            def _cdp_locator(sel: str):
+                if "model-response" in sel or "message-content" in sel or "data-message-author-role" in sel:
+                    return resp_loc
+                if "Send" in sel or "发送" in sel or "send-button" in sel:
+                    return send_loc
+                return other_loc
+
+            fake_page = mock.MagicMock()
+            fake_page.locator.side_effect = _cdp_locator
+            fake_ctx = mock.MagicMock()
+            fake_ctx.new_page.return_value = fake_page
+            fake_browser = mock.MagicMock()
+            fake_browser.contexts = [fake_ctx]
+            fake_pw = mock.MagicMock()
+            fake_pw.chromium.connect_over_cdp.return_value = fake_browser
+            fake_cm = mock.MagicMock()
+            fake_cm.__enter__.return_value = fake_pw
+            fake_cm.__exit__.return_value = False
+
+            fake_sync_api = mock.MagicMock()
+            fake_sync_api.sync_playwright.return_value = fake_cm
+            fake_pw_pkg = mock.MagicMock()
+            fake_pw_pkg.sync_api = fake_sync_api
+
+            with mock.patch.dict(
+                sys.modules,
+                {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api},
+            ), mock.patch.object(bridge, "_is_cdp_reachable", return_value=True), mock.patch.object(
+                bridge.time, "sleep", return_value=None
+            ):
+                relay_res = self._run_cli([
+                    "relay",
+                    "--bridge-root", str(root),
+                    "--no-sync",
+                    "--task-id", task_id,
+                    "--mode", "cdp",
+                ])
+
+            self.assertEqual(relay_res["mode"], "cdp")
+            outbox_file = root / "02_OUTBOX" / f"{task_id}.result.md"
+            self.assertIn("Gemini CDP synthetic reply.", outbox_file.read_text(encoding="utf-8"))
+
+    def test_rclone_preserves_proxy_env_and_mount_umount(self) -> None:
+        recorded_envs = []
+        recorded_cmds = []
+
+        def fake_run(cmd, **kwargs):
+            recorded_cmds.append(cmd)
+            recorded_envs.append(dict(kwargs.get("env") or {}))
+            if len(cmd) >= 2 and cmd[1] == "lsjson":
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            mnt = Path(tmp) / "mnt"
+            test_env = {
+                "http_proxy": "http://127.0.0.1:7890",
+                "https_proxy": "http://127.0.0.1:7890",
+                "all_proxy": "socks5h://127.0.0.1:7890",
+                "PATH": os.environ.get("PATH", ""),
+            }
+            with mock.patch.dict(os.environ, test_env), mock.patch.object(
+                bridge.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"
+            ), mock.patch.object(bridge.subprocess, "run", side_effect=fake_run):
+                self._run_cli([
+                    "init",
+                    "--bridge-root", str(root),
+                    "--remote", "gdrive:TEST_BRIDGE",
+                ])
+                self._run_cli(["mount", "--remote", "gdrive:TEST_BRIDGE", "--dir", str(mnt)])
+                self._run_cli(["umount", "--dir", str(mnt)])
+
+        self.assertTrue(len(recorded_envs) >= 4)
+        for env_snap in recorded_envs:
+            self.assertEqual(env_snap.get("http_proxy"), "http://127.0.0.1:7890")
+            self.assertEqual(env_snap.get("https_proxy"), "http://127.0.0.1:7890")
+            self.assertEqual(env_snap.get("all_proxy"), "socks5h://127.0.0.1:7890")
+
+        mount_cmds = [c for c in recorded_cmds if "mount" in c]
+        self.assertEqual(len(mount_cmds), 1)
+        self.assertIn("--vfs-cache-mode", mount_cmds[0])
+        self.assertIn("writes", mount_cmds[0])
+        self.assertIn("--daemon", mount_cmds[0])
+
+
+class AutoModeContextGuardTests(unittest.TestCase):
+    def _run_cli(self, argv: list) -> dict:
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 0)
+        return json.loads(buf.getvalue())
+
+    def test_auto_mode_skips_local_llm_when_prompt_exceeds_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            large_instr = "X" * (bridge.MAX_LOCAL_LLM_PROMPT_CHARS + 1500)
+            pack_res = self._run_cli([
+                "pack",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--type", "blind-audit",
+                "--title", "Large prompt context guard",
+                "--instructions", large_instr,
+            ])
+            task_id = pack_res["taskId"]
+
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+                bridge, "_playwright_available", return_value=False
+            ), mock.patch.object(
+                bridge, "_is_cdp_reachable", return_value=False
+            ), mock.patch.object(
+                bridge.web_relay, "is_browser_harness_available", return_value=False, create=True
+            ), mock.patch.object(
+                bridge, "_is_local_llm_reachable", return_value=True
+            ), mock.patch.object(
+                bridge, "_relay_via_local_llm", side_effect=AssertionError("Must not call local-llm for >10K chars")
+            ):
+                relay_res = self._run_cli([
+                    "relay",
+                    "--bridge-root", str(root),
+                    "--no-sync",
+                    "--task-id", task_id,
+                    "--mode", "auto",
+                ])
+
+            self.assertEqual(relay_res["mode"], "bundle")
+            self.assertGreater(relay_res["prompt_chars"], bridge.MAX_LOCAL_LLM_PROMPT_CHARS)
+            self.assertIn("exceeds_max_local_llm_chars", relay_res["auto_reason"])
+            self.assertIn("@Google Drive", relay_res["drive_quick_prompt"])
+            self.assertIn(task_id, relay_res["drive_quick_prompt"])
+
+    def test_auto_mode_uses_local_llm_for_compact_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--type", "research",
+                "--title", "Compact prompt",
+                "--instructions", "Summarize briefly.",
+            ])
+            task_id = pack_res["taskId"]
+
+            with mock.patch.object(bridge, "_is_cdp_reachable", return_value=False), mock.patch.object(
+                bridge.web_relay, "is_browser_harness_available", return_value=False, create=True
+            ), mock.patch.object(
+                bridge, "_is_local_llm_reachable", return_value=True
+            ), mock.patch.object(
+                bridge, "_relay_via_local_llm", return_value=f"# Result: {task_id}\n\nCompact OK\n"
+            ) as mock_llm:
+                relay_res = self._run_cli([
+                    "relay",
+                    "--bridge-root", str(root),
+                    "--no-sync",
+                    "--task-id", task_id,
+                    "--mode", "auto",
+                ])
+
+            self.assertEqual(relay_res["mode"], "local-llm")
+            mock_llm.assert_called_once()
+
+    def test_auto_mode_prefers_cdp_for_large_prompt_when_reachable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            large_instr = "Y" * (bridge.MAX_LOCAL_LLM_PROMPT_CHARS + 500)
+            pack_res = self._run_cli([
+                "pack",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--type", "architecture",
+                "--title", "Large CDP prompt",
+                "--instructions", large_instr,
+            ])
+            task_id = pack_res["taskId"]
+
+            with mock.patch.object(bridge, "_playwright_available", return_value=True), mock.patch.object(
+                bridge, "_is_cdp_reachable", return_value=True
+            ), mock.patch.object(
+                bridge,
+                "_relay_via_cdp",
+                return_value=(
+                    f"# Result: {task_id}\n\nCDP handled large prompt.\n",
+                    {"selected_model": "4 Neon", "fallback_used": False, "latency_s": 2.5},
+                ),
+            ) as mock_cdp:
+                relay_res = self._run_cli([
+                    "relay",
+                    "--bridge-root", str(root),
+                    "--no-sync",
+                    "--task-id", task_id,
+                    "--mode", "auto",
+                ])
+
+            self.assertEqual(relay_res["mode"], "cdp")
+            self.assertEqual(relay_res["selected_model"], "4 Neon")
+            self.assertFalse(relay_res["fallback_used"])
+            mock_cdp.assert_called_once()
+
+
+class WebRelayTests(unittest.TestCase):
+    def test_detect_display_env_preserves_vars_and_detects_x1(self) -> None:
+        base_env = {"PATH": "/usr/bin", "http_proxy": "http://127.0.0.1:7890"}
+        orig_exists = Path.exists
+        orig_is_file = Path.is_file
+
+        def fake_exists(path_obj: Path) -> bool:
+            if str(path_obj) == "/tmp/.X11-unix/X1":
+                return True
+            return orig_exists(path_obj)
+
+        def fake_is_file(path_obj: Path) -> bool:
+            if str(path_obj) == "/run/user/1000/gdm/Xauthority":
+                return True
+            return orig_is_file(path_obj)
+
+        with mock.patch.dict(os.environ, base_env, clear=True), mock.patch.object(
+            os, "getuid", return_value=1000
+        ), mock.patch.object(Path, "exists", fake_exists), mock.patch.object(Path, "is_file", fake_is_file):
+            detected = web_relay.detect_display_env()
+
+        self.assertEqual(detected.get("DISPLAY"), ":1")
+        self.assertEqual(detected.get("XAUTHORITY"), "/run/user/1000/gdm/Xauthority")
+        self.assertEqual(detected.get("http_proxy"), "http://127.0.0.1:7890")
+
+    def test_browser_start_idempotent_and_isolated_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp) / "chrome-profile"
+            # Case 1: Already running -> reuse idempotently
+            with mock.patch.object(
+                web_relay, "_fetch_cdp_version", return_value={"Browser": "Chrome/130.0"}
+            ), mock.patch.object(
+                web_relay, "_find_dedicated_chrome_pids", return_value=[4242]
+            ), mock.patch.object(web_relay.subprocess, "Popen") as mock_popen:
+                reused = web_relay.browser_start(port=9222, profile_dir=prof)
+
+            self.assertEqual(reused["action"], "reused")
+            self.assertTrue(reused["already_running"])
+            self.assertEqual(reused["pid"], 4242)
+            mock_popen.assert_not_called()
+            self.assertEqual(oct(prof.stat().st_mode & 0o777), "0o700")
+
+            # Case 2: Cold launch -> spawns detached Chrome and waits for CDP
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 9988
+            fake_proc.poll.return_value = None
+            probe_results = iter([None, None, {"Browser": "Chrome/130.0"}])
+
+            with mock.patch.object(
+                web_relay, "_fetch_cdp_version", side_effect=lambda *a, **kw: next(probe_results)
+            ), mock.patch.object(
+                web_relay, "_find_chrome_binary", return_value="/opt/google/chrome/chrome"
+            ), mock.patch.object(
+                web_relay, "detect_display_env", return_value={"DISPLAY": ":1", "PATH": "/usr/bin"}
+            ), mock.patch.object(
+                web_relay.subprocess, "Popen", return_value=fake_proc
+            ) as mock_popen, mock.patch.object(web_relay.time, "sleep", return_value=None):
+                started = web_relay.browser_start(port=9222, profile_dir=prof)
+
+            self.assertEqual(started["action"], "started")
+            self.assertFalse(started["already_running"])
+            self.assertEqual(started["pid"], 9988)
+            call_args = mock_popen.call_args
+            cmd = call_args[0][0]
+            self.assertIn("--remote-debugging-port=9222", cmd)
+            self.assertIn("--remote-debugging-address=127.0.0.1", cmd)
+            self.assertIn(f"--user-data-dir={prof.resolve()}", cmd)
+            self.assertTrue(call_args[1]["start_new_session"])
+
+    def test_browser_stop_never_touches_main_chrome(self) -> None:
+        main_prof = Path.home() / ".config" / "google-chrome"
+        with self.assertRaises(web_relay.WebRelayError):
+            web_relay.browser_stop(profile_dir=main_prof)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ded_prof = Path(tmp) / "agy-gemini-bridge" / "chrome-profile"
+            ded_prof.mkdir(parents=True)
+            fake_procs = [
+                (101, ["/opt/google/chrome/chrome", f"--user-data-dir={main_prof}"]),
+                (202, ["/opt/google/chrome/chrome", "--remote-debugging-port=9222", f"--user-data-dir={ded_prof}"]),
+                (203, ["/opt/google/chrome/chrome", "--type=renderer", f"--user-data-dir={ded_prof}"]),
+            ]
+            killed = []
+            # Second _find_dedicated_chrome_pids poll sees empty list (clean exit)
+            iter_calls = iter([fake_procs, []])
+
+            def fake_kill(pid: int, sig: int) -> None:
+                killed.append((pid, sig))
+
+            with mock.patch.object(
+                web_relay, "_iter_chrome_processes", side_effect=lambda: next(iter_calls, [])
+            ), mock.patch.object(web_relay.os, "kill", side_effect=fake_kill), mock.patch.object(
+                web_relay.time, "sleep", return_value=None
+            ):
+                res = web_relay.browser_stop(port=9222, profile_dir=ded_prof)
+
+            self.assertTrue(res["was_running"])
+            self.assertEqual(res["stopped_pids"], [202])
+            self.assertEqual(len(killed), 1)
+            self.assertEqual(killed[0][0], 202)
+            self.assertNotIn(101, [p for p, _ in killed])
+
+    def test_browser_status_mocked_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            host_dtp = Path(tmp) / "DevToolsActivePort"
+            host_dtp.write_text("9222\n/devtools/browser/abc\n", encoding="utf-8")
+            harness = Path(tmp) / "browser-harness"
+            harness.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            harness.chmod(0o755)
+
+            with mock.patch.object(web_relay, "HOST_DEVTOOLS_ACTIVE_PORT", host_dtp), mock.patch.object(
+                web_relay, "BROWSER_HARNESS_PATH", harness
+            ), mock.patch.object(web_relay, "_fetch_cdp_version", return_value=None):
+                offline_st = web_relay.browser_status()
+
+            self.assertFalse(offline_st["cdp_reachable"])
+            self.assertTrue(offline_st["host_devtools_active_port"]["exists"])
+            self.assertTrue(offline_st["browser_harness"]["executable"])
+            self.assertIn("browser start", offline_st["next_action"])
+
+            # Online + Playwright logged-in check
+            fake_loc = mock.MagicMock()
+            fake_loc.first = fake_loc
+            fake_loc.is_visible.return_value = False
+            fake_loc.wait_for.return_value = None
+
+            fake_page = mock.MagicMock()
+            fake_page.url = "https://gemini.google.com/app"
+            fake_page.locator.return_value = fake_loc
+
+            fake_ctx = mock.MagicMock()
+            fake_ctx.new_page.return_value = fake_page
+            fake_browser = mock.MagicMock()
+            fake_browser.contexts = [fake_ctx]
+            fake_pw = mock.MagicMock()
+            fake_pw.chromium.connect_over_cdp.return_value = fake_browser
+            fake_cm = mock.MagicMock()
+            fake_cm.__enter__.return_value = fake_pw
+            fake_cm.__exit__.return_value = False
+            fake_sync_api = mock.MagicMock()
+            fake_sync_api.sync_playwright.return_value = fake_cm
+            fake_pw_pkg = mock.MagicMock()
+            fake_pw_pkg.sync_api = fake_sync_api
+
+            with mock.patch.dict(
+                sys.modules,
+                {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api},
+            ), mock.patch.object(
+                web_relay, "_fetch_cdp_version", return_value={"Browser": "Chrome/130.0"}
+            ), mock.patch.object(
+                web_relay, "_find_dedicated_chrome_pids", return_value=[3344]
+            ):
+                online_st = web_relay.browser_status()
+
+            self.assertTrue(online_st["cdp_reachable"])
+            self.assertTrue(online_st["gemini_logged_in"])
+            self.assertFalse(online_st["login_required"])
+            fake_page.close.assert_called_once()
+
+    def test_relay_via_web_gemini_auth_redirect_and_tab_cleanup(self) -> None:
+        fake_page = mock.MagicMock()
+        fake_page.url = "https://accounts.google.com/v3/signin/identifier"
+        fake_ctx = mock.MagicMock()
+        fake_ctx.new_page.return_value = fake_page
+        fake_browser = mock.MagicMock()
+        fake_browser.contexts = [fake_ctx]
+        fake_pw = mock.MagicMock()
+        fake_pw.chromium.connect_over_cdp.return_value = fake_browser
+        fake_cm = mock.MagicMock()
+        fake_cm.__enter__.return_value = fake_pw
+        fake_cm.__exit__.return_value = False
+        fake_sync_api = mock.MagicMock()
+        fake_sync_api.sync_playwright.return_value = fake_cm
+        fake_pw_pkg = mock.MagicMock()
+        fake_pw_pkg.sync_api = fake_sync_api
+
+        with mock.patch.dict(
+            sys.modules,
+            {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api},
+        ), mock.patch.object(web_relay, "_fetch_cdp_version", return_value={"Browser": "Chrome"}):
+            with self.assertRaises(web_relay.WebRelayAuthError):
+                web_relay.relay_via_web_gemini("task_auth_1", "Hello")
+
+        fake_page.close.assert_called_once()
+
+    def test_relay_via_web_gemini_model_fallback_and_markdown_extraction(self) -> None:
+        switcher_loc = mock.MagicMock()
+        switcher_loc.is_visible.return_value = True
+        switcher_loc.inner_text.return_value = "Fast"
+
+        menu_item_carbon = mock.MagicMock()
+        menu_item_carbon.is_visible.return_value = True
+        menu_item_carbon.inner_text.return_value = "4 Carbon"
+
+        menu_locs = mock.MagicMock()
+        menu_locs.count.return_value = 1
+        menu_locs.nth.return_value = menu_item_carbon
+
+        editor_loc = mock.MagicMock()
+        editor_loc.wait_for.return_value = None
+
+        send_loc = mock.MagicMock()
+        send_loc.is_visible.return_value = True
+        send_loc.is_enabled.return_value = True
+
+        stop_loc = mock.MagicMock()
+        stop_loc.is_visible.return_value = False
+
+        def locator_dispatch(selector: str):
+            m = mock.MagicMock()
+            if "bard-mode-menu-button" in selector:
+                m.first = switcher_loc
+            elif selector == '[role="menuitem"]':
+                return menu_locs
+            elif "contenteditable" in selector:
+                m.first = editor_loc
+            elif "Send" in selector:
+                m.first = send_loc
+            elif "Stop" in selector or "停止" in selector or "stop-button" in selector:
+                m.first = stop_loc
+            else:
+                m.first = mock.MagicMock()
+                m.first.is_visible.return_value = False
+                m.count.return_value = 0
+            return m
+
+        expected_md = "## Audit\n\n```python\ndef safe():\n    return True\n```"
+
+        def fake_evaluate(script: str, arg=None):
+            if "execCommand" in script:
+                return {"ok": True, "method": "execCommand", "length": len(arg["text"])}
+            if "querySelectorAll" in script:
+                return expected_md
+            return None
+
+        fake_page = mock.MagicMock()
+        fake_page.url = "https://gemini.google.com/app"
+        fake_page.locator.side_effect = locator_dispatch
+        fake_page.evaluate.side_effect = fake_evaluate
+
+        fake_ctx = mock.MagicMock()
+        fake_ctx.new_page.return_value = fake_page
+        fake_browser = mock.MagicMock()
+        fake_browser.contexts = [fake_ctx]
+        fake_pw = mock.MagicMock()
+        fake_pw.chromium.connect_over_cdp.return_value = fake_browser
+        fake_cm = mock.MagicMock()
+        fake_cm.__enter__.return_value = fake_pw
+        fake_cm.__exit__.return_value = False
+        fake_sync_api = mock.MagicMock()
+        fake_sync_api.sync_playwright.return_value = fake_cm
+        fake_pw_pkg = mock.MagicMock()
+        fake_pw_pkg.sync_api = fake_sync_api
+
+        with mock.patch.dict(
+            sys.modules,
+            {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api},
+        ), mock.patch.object(
+            web_relay, "_fetch_cdp_version", return_value={"Browser": "Chrome"}
+        ), mock.patch.object(web_relay.time, "sleep", return_value=None):
+            res = web_relay.relay_via_web_gemini(
+                "task_md_1",
+                "Long prompt " * 500,
+                model="4 Neon",
+                thinking="High",
+            )
+
+        self.assertEqual(res["selected_model"], "4 Carbon")
+        self.assertTrue(res["fallback_used"])
+        self.assertIn("```python\ndef safe():", res["result_md"])
+        menu_item_carbon.click.assert_called_once()
+        send_loc.click.assert_called_once()
+        fake_page.close.assert_called_once()
+
+
+class WatchAndAnalyticsCliTests(unittest.TestCase):
+    def _run_cli(self, argv: list) -> dict:
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 0)
+        return json.loads(buf.getvalue())
+
+    def test_watch_once_auto_collects_remote_outbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--synthetic",
+                "--type", "research",
+                "--title", "Remote Mac Gemini result",
+                "--instructions", "Analyze module X.",
+            ])
+            task_id = pack_res["taskId"]
+            outbox_name = f"{task_id}.result.md"
+            remote_content = f"# Result: {task_id}\n\n- **Channel**: `drive-outbox`\n\nCompleted on remote machine.\n"
+
+            def fake_run(cmd, **kwargs):
+                subcmd = cmd[1] if len(cmd) > 1 else ""
+                if subcmd == "lsjson":
+                    target = cmd[2]
+                    if target.endswith("/02_OUTBOX"):
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps([
+                                {"Name": outbox_name, "Path": outbox_name, "IsDir": False, "ModTime": "2026-12-02T03:00:00Z"}
+                            ]),
+                            stderr="",
+                        )
+                    if target.endswith(outbox_name):
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps([
+                                {"Name": outbox_name, "Path": outbox_name, "IsDir": False, "ModTime": "2026-12-02T03:00:00Z"}
+                            ]),
+                            stderr="",
+                        )
+                    return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+                if subcmd == "copyto":
+                    src, dst = cmd[2], cmd[3]
+                    if src.endswith(outbox_name) and not Path(src).exists():
+                        Path(dst).write_text(remote_content, encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(
+                bridge.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"
+            ), mock.patch.object(bridge.subprocess, "run", side_effect=fake_run):
+                watch_res = self._run_cli([
+                    "watch",
+                    "--bridge-root", str(root),
+                    "--remote", "gdrive:TEST_BRIDGE",
+                    "--once",
+                    "--synthetic",
+                ])
+
+            self.assertEqual(watch_res["collected_count"], 1)
+            self.assertEqual(watch_res["collected"][0]["taskId"], task_id)
+            self.assertTrue((root / "03_ARCHIVE" / task_id / outbox_name).is_file())
+            lease = json.loads((root / "00_STATE" / "LEASE.json").read_text(encoding="utf-8"))
+            self.assertEqual(lease["holder"], "idle")
+
+    def test_synthetic_events_and_analytics_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--synthetic",
+                "--type", "blind-audit",
+                "--title", "Synthetic smoke",
+                "--instructions", "Check synthetic telemetry flag.",
+            ])
+            task_id = pack_res["taskId"]
+            with mock.patch.object(sys, "stdin", io.StringIO("Synthetic result ok.")):
+                self._run_cli([
+                    "submit",
+                    "--bridge-root", str(root),
+                    "--no-sync",
+                    "--synthetic",
+                    "--task-id", task_id,
+                    "--file", "-",
+                ])
+            self._run_cli([
+                "collect",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--task-id", task_id,
+            ])
+
+            # Check telemetry jsonl exists when analytics.py is available and marks synthetic=True
+            events_file = Path(tmp) / "telemetry" / "offload_events.jsonl"
+            self.assertTrue(events_file.is_file())
+            events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertTrue(all(ev["synthetic"] is True for ev in events))
+            self.assertEqual([ev["event_type"] for ev in events], ["pack", "submit", "collect"])
+
+            # Default analytics excludes synthetic; --include-synthetic includes it.
+            rep_default = self._run_cli(["analytics", "--bridge-root", str(root), "--days", "14", "--format", "json"])
+            rep_with_syn = self._run_cli([
+                "analytics", "--bridge-root", str(root), "--days", "14", "--format", "json", "--include-synthetic"
+            ])
+            self.assertEqual(rep_default["offload_summary"]["unique_completed_tasks"], 0)
+            self.assertEqual(rep_default["offload_summary"]["excluded_synthetic_events"], 3)
+            self.assertEqual(rep_with_syn["offload_summary"]["unique_completed_tasks"], 1)
+
+            # Refresh writes HTML dashboard to --html-out and --format all returns combined bundle
+            html_out = Path(tmp) / "dashboard.html"
+            all_res = self._run_cli([
+                "analytics",
+                "--bridge-root", str(root),
+                "--days", "14",
+                "--refresh",
+                "--html-out", str(html_out),
+                "--format", "all",
+            ])
+            self.assertEqual(all_res["status"], "OK")
+            self.assertTrue(html_out.is_file())
+            self.assertGreater(all_res["html_chars"], 100)
+
+            # Markdown and X thread formats output raw text cleanly
+            buf_md = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf_md):
+                rc_md = bridge.main(["analytics", "--bridge-root", str(root), "--format", "md"])
+            self.assertEqual(rc_md, 0)
+            self.assertIn("# ", buf_md.getvalue())
+
+            buf_x = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf_x):
+                rc_x = bridge.main(["analytics", "--bridge-root", str(root), "--format", "x-thread"])
+            self.assertEqual(rc_x, 0)
+            self.assertTrue(len(buf_x.getvalue().strip()) > 20)
+
+
+class GemSlotsPullDocAndClipboardTests(unittest.TestCase):
+    def _run_cli(self, argv: list) -> dict:
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 0)
+        return json.loads(buf.getvalue())
+
+    def test_gem_slots_init_and_inplace_pack_updates_with_extra_context(self) -> None:
+        recorded_copyto = []
+
+        def fake_run(cmd, **kwargs):
+            subcmd = cmd[1] if len(cmd) > 1 else ""
+            if subcmd == "lsjson":
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+            if subcmd == "copyto":
+                recorded_copyto.append((cmd[2], cmd[3]))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            repo = Path(tmp) / "sample_proj"
+            repo.mkdir()
+            (repo / "solver.py").write_text("def solve():\n    return 1\n", encoding="utf-8")
+
+            extra_file = Path(tmp) / "extra_notes.md"
+            secret_tok = "sk-" + "extraContextSecret1234567890"
+            extra_file.write_text(f"Dataset summary\nAPI={secret_tok}\n", encoding="utf-8")
+
+            with mock.patch.object(
+                bridge.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"
+            ), mock.patch.object(bridge.subprocess, "run", side_effect=fake_run):
+                init_res = self._run_cli([
+                    "init",
+                    "--bridge-root", str(root),
+                    "--remote", "gdrive:TEST_BRIDGE",
+                ])
+
+            self.assertIn(str(root / "06_GEM_SLOTS"), init_res["folders"])
+            for slot_name in bridge.GEM_SLOT_FILES:
+                self.assertTrue((root / "06_GEM_SLOTS" / slot_name).is_file())
+            proto_txt = (root / "06_GEM_SLOTS" / "01_PROTOCOL.txt").read_text(encoding="utf-8")
+            self.assertIn("Export to Docs", proto_txt)
+            self.assertIn("06_GEM_SLOTS", proto_txt)
+
+            init_targets = [dst for _, dst in recorded_copyto]
+            for slot_name in bridge.GEM_SLOT_FILES:
+                self.assertIn(f"gdrive:TEST_BRIDGE/06_GEM_SLOTS/{slot_name}", init_targets)
+
+            recorded_copyto.clear()
+            with mock.patch.object(
+                bridge.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"
+            ), mock.patch.object(bridge.subprocess, "run", side_effect=fake_run):
+                pack_1 = self._run_cli([
+                    "pack",
+                    "--bridge-root", str(root),
+                    "--remote", "gdrive:TEST_BRIDGE",
+                    "--type", "data-analysis",
+                    "--title", "Analyze telemetry CSV",
+                    "--project", str(repo),
+                    "--extra-context", str(extra_file),
+                    "--instructions", "Correlate metrics in solver.py and extra context.",
+                ])
+
+            tid1 = pack_1["taskId"]
+            self.assertTrue(tid1.startswith("data_analysis_"))
+            self.assertEqual(len(pack_1["gem_slots_updated"]), 4)
+            self.assertNotIn("\n", pack_1["web_gemini_prompt"])
+            self.assertIn(tid1, pack_1["web_gemini_prompt"])
+            self.assertIn("05_CONTEXT_EXTRA.txt", pack_1["web_gemini_prompt"])
+
+            slot_02 = (root / "06_GEM_SLOTS" / "02_ACTIVE_TASK.txt").read_text(encoding="utf-8")
+            slot_03 = (root / "06_GEM_SLOTS" / "03_CODE_SNAPSHOT.txt").read_text(encoding="utf-8")
+            slot_04 = (root / "06_GEM_SLOTS" / "04_LATEST_DIFF.txt").read_text(encoding="utf-8")
+            slot_05 = (root / "06_GEM_SLOTS" / "05_CONTEXT_EXTRA.txt").read_text(encoding="utf-8")
+
+            self.assertIn(tid1, slot_02)
+            self.assertIn("solver.py", slot_03)
+            self.assertEqual(slot_04.strip(), "(no diff requested)")
+            self.assertIn("Dataset summary", slot_05)
+            self.assertNotIn(secret_tok, slot_05)
+            self.assertIn("[REDACTED_API_KEY]", slot_05)
+
+            pack_targets = [dst for _, dst in recorded_copyto]
+            for slot_name in bridge.GEM_DYNAMIC_SLOT_FILES:
+                self.assertIn(f"gdrive:TEST_BRIDGE/06_GEM_SLOTS/{slot_name}", pack_targets)
+
+            # Second pack without --extra-context resets 05_CONTEXT_EXTRA.txt to idle and accepts design-canvas.
+            self._run_cli(["unlock", "--bridge-root", str(root), "--no-sync"])
+            pack_2 = self._run_cli([
+                "pack",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--type", "design-canvas",
+                "--title", "Canvas wireframe",
+                "--instructions", "Draft component layout.",
+            ])
+            self.assertTrue(pack_2["taskId"].startswith("design_canvas_"))
+            slot_05_after = (root / "06_GEM_SLOTS" / "05_CONTEXT_EXTRA.txt").read_text(encoding="utf-8")
+            self.assertIn("idle", slot_05_after)
+            self.assertNotIn("Dataset summary", slot_05_after)
+
+    def test_pull_doc_mocked_lsf_copyto_and_collect_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--synthetic",
+                "--type", "research",
+                "--title", "Export to Docs roundtrip",
+                "--instructions", "Research topic Y and export to Docs.",
+            ])
+            task_id = pack_res["taskId"]
+
+            exported_md = f"# Result: {task_id}\n\n## Findings\n- Verified via Export to Docs.\n"
+            rclone_calls = []
+
+            def fake_run(cmd, **kwargs):
+                rclone_calls.append(list(cmd))
+                subcmd = cmd[1] if len(cmd) > 1 else ""
+                if subcmd == "copyto":
+                    src, dst = cmd[2], cmd[3]
+                    if src == "gdrive:Gemini Export Report.md":
+                        self.assertIn("--drive-export-formats", cmd)
+                        self.assertIn("md", cmd)
+                        Path(dst).write_text(exported_md, encoding="utf-8")
+                    elif src.endswith(f"{task_id}.result.md") and not Path(src).exists():
+                        Path(dst).write_text(exported_md, encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if subcmd == "lsjson":
+                    target = cmd[2]
+                    if target == "gdrive:TEST_BRIDGE/02_OUTBOX":
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps([
+                                {
+                                    "Name": "unrelated_old.result.md",
+                                    "Path": "unrelated_old.result.md",
+                                    "MimeType": "text/markdown",
+                                    "IsDir": False,
+                                    "ModTime": "2026-12-02T09:00:00Z",
+                                }
+                            ]),
+                            stderr="",
+                        )
+                    if target == "gdrive:":
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps([
+                                {
+                                    "Name": "PlainUploaded.md",
+                                    "Path": "PlainUploaded.md",
+                                    "MimeType": "text/markdown",
+                                    "IsDir": False,
+                                    "ModTime": "2026-12-02T11:00:00Z",
+                                },
+                                {
+                                    "Name": "Older Note.md",
+                                    "Path": "Older Note.md",
+                                    "MimeType": "application/vnd.google-apps.document",
+                                    "IsDir": False,
+                                    "ModTime": "2026-12-01T08:00:00Z",
+                                },
+                                {
+                                    "Name": "Gemini Export Report.md",
+                                    "Path": "Gemini Export Report.md",
+                                    "MimeType": "application/vnd.google-apps.document",
+                                    "IsDir": False,
+                                    "ModTime": "2026-12-02T10:15:30Z",
+                                },
+                                {
+                                    "Name": "diagram.png",
+                                    "Path": "diagram.png",
+                                    "MimeType": "image/png",
+                                    "IsDir": False,
+                                    "ModTime": "2026-12-02T10:20:00Z",
+                                },
+                            ]),
+                            stderr="",
+                        )
+                    if target.endswith(f"{task_id}.result.md"):
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps([
+                                {
+                                    "Name": f"{task_id}.result.md",
+                                    "IsDir": False,
+                                    "ModTime": "2026-12-02T00:00:00Z",
+                                }
+                            ]),
+                            stderr="",
+                        )
+                    return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(
+                bridge.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"
+            ), mock.patch.object(bridge.subprocess, "run", side_effect=fake_run):
+                pull_res = self._run_cli([
+                    "pull-doc",
+                    "--bridge-root", str(root),
+                    "--remote", "gdrive:TEST_BRIDGE",
+                    "--task-id", task_id,
+                    "--latest",
+                    "--collect",
+                    "--synthetic",
+                ])
+
+            self.assertEqual(pull_res["status"], "OK")
+            self.assertEqual(pull_res["command"], "pull-doc")
+            self.assertEqual(pull_res["source_doc"], "gdrive:Gemini Export Report.md")
+            self.assertEqual(pull_res["channel"], "web-gemini-export-doc")
+            self.assertTrue(pull_res["collected"])
+            self.assertEqual(pull_res["lease"]["holder"], "idle")
+
+            archived = root / "03_ARCHIVE" / task_id / f"{task_id}.result.md"
+            self.assertTrue(archived.is_file())
+            self.assertIn("Verified via Export to Docs.", archived.read_text(encoding="utf-8"))
+
+            events_file = Path(tmp) / "telemetry" / "offload_events.jsonl"
+            events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            channels = [ev["channel"] for ev in events if ev["task_id"] == task_id]
+            self.assertIn("web-gemini-export-doc", channels)
+
+            lsjson_doc_cmds = [
+                c for c in rclone_calls if len(c) > 1 and c[1] == "lsjson" and "--files-only" in c
+            ]
+            self.assertEqual(len(lsjson_doc_cmds), 2)
+            self.assertIn("--max-depth", lsjson_doc_cmds[0])
+            self.assertIn("--drive-export-formats", lsjson_doc_cmds[0])
+
+    def test_submit_clipboard_uses_detect_display_env_and_handles_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack",
+                "--bridge-root", str(root),
+                "--no-sync",
+                "--synthetic",
+                "--type", "research",
+                "--title", "Clipboard submit test",
+                "--instructions", "Return summary.",
+            ])
+            task_id = pack_res["taskId"]
+
+            captured_envs = []
+            captured_cmds = []
+
+            def fake_clip_run(cmd, **kwargs):
+                captured_cmds.append(list(cmd))
+                captured_envs.append(dict(kwargs.get("env") or {}))
+                if cmd[0].endswith("xclip"):
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=f"# Result: {task_id}\n\nCopied from Gemini.\n", stderr=""
+                    )
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no clip")
+
+            fake_env = {"DISPLAY": ":1", "XAUTHORITY": "/run/user/1000/gdm/Xauthority", "PATH": "/usr/bin"}
+            with mock.patch.object(
+                bridge.web_relay, "detect_display_env", return_value=fake_env
+            ), mock.patch.object(
+                bridge.shutil, "which", side_effect=lambda name: "/usr/bin/xclip" if name == "xclip" else None
+            ), mock.patch.object(bridge.subprocess, "run", side_effect=fake_clip_run):
+                sub_res = self._run_cli([
+                    "submit",
+                    "--bridge-root", str(root),
+                    "--no-sync",
+                    "--task-id", task_id,
+                    "--clipboard",
+                ])
+
+            self.assertEqual(sub_res["status"], "OK")
+            self.assertEqual(sub_res["source"], "clipboard")
+            self.assertEqual(sub_res["clipboard_tool"], "xclip")
+            self.assertEqual(captured_cmds[0], ["/usr/bin/xclip", "-o", "-selection", "clipboard"])
+            self.assertEqual(captured_envs[0].get("DISPLAY"), ":1")
+            out_txt = (root / "02_OUTBOX" / f"{task_id}.result.md").read_text(encoding="utf-8")
+            self.assertIn("Copied from Gemini.", out_txt)
+
+            # Empty clipboard fails cleanly
+            err_buf = io.StringIO()
+            with mock.patch.object(
+                bridge.web_relay, "detect_display_env", return_value=fake_env
+            ), mock.patch.object(
+                bridge.shutil, "which", side_effect=lambda name: "/usr/bin/xsel" if name == "xsel" else None
+            ), mock.patch.object(
+                bridge.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["xsel", "-ob"], 0, stdout="   \n", stderr=""),
+            ), mock.patch.object(sys, "stderr", err_buf):
+                rc_empty = bridge.main([
+                    "submit",
+                    "--bridge-root", str(root),
+                    "--no-sync",
+                    "--task-id", task_id,
+                    "--clipboard",
+                ])
+            self.assertEqual(rc_empty, 1)
+            self.assertIn("Clipboard is empty", err_buf.getvalue())
+
+
+class SecurityAndReliabilityRegressionTests(unittest.TestCase):
+    def _run_cli(self, argv: list) -> dict:
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 0)
+        return json.loads(buf.getvalue())
+
+    def _run_cli_err(self, argv: list) -> str:
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 1)
+        return err_buf.getvalue()
+
+    def test_p0_1_task_id_traversal_and_ensure_within(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+
+            bad_ids = [
+                "../escape",
+                "../../etc/passwd",
+                "foo/bar",
+                "foo\\bar",
+                "..",
+                ".hidden_dot",
+                "-leading_dash",
+                "a" * 129,
+            ]
+            for bad_id in bad_ids:
+                with self.assertRaises(bridge.BridgeError):
+                    bridge._validate_task_id(bad_id)
+
+                with mock.patch.object(sys, "stdin", io.StringIO("# Result: x\nok\n")):
+                    err_submit = self._run_cli_err([
+                        "submit", "--bridge-root", str(root), "--no-sync", f"--task-id={bad_id}", "--file", "-"
+                    ])
+                self.assertIn("Invalid task_id", err_submit)
+
+                err_relay = self._run_cli_err([
+                    "relay", "--bridge-root", str(root), "--no-sync", f"--task-id={bad_id}", "--mode", "bundle"
+                ])
+                self.assertIn("Invalid task_id", err_relay)
+
+                err_pull = self._run_cli_err([
+                    "pull-doc", "--bridge-root", str(root), "--no-sync", f"--task-id={bad_id}", "--latest"
+                ])
+                self.assertIn("Invalid task_id", err_pull)
+
+                err_collect = self._run_cli_err([
+                    "collect", "--bridge-root", str(root), "--no-sync", f"--task-id={bad_id}"
+                ])
+                self.assertIn("Invalid task_id", err_collect)
+
+            # _ensure_within rejects paths escaping base (including via symlinks)
+            base_dir = root / "02_OUTBOX"
+            outside = Path(tmp) / "outside_secret.txt"
+            outside.write_text("secret", encoding="utf-8")
+            with self.assertRaises(bridge.BridgeError):
+                bridge._ensure_within(base_dir, outside)
+
+            symlink_target = base_dir / "bad_link.result.md"
+            symlink_target.symlink_to(outside)
+            with self.assertRaises(bridge.BridgeError):
+                bridge._ensure_within(base_dir, symlink_target)
+
+            # watch rejects malicious remote filename without writing outside bridge
+            def fake_watch_lsjson(remote_dir: str):
+                if remote_dir.endswith("/02_OUTBOX"):
+                    return [{"Name": "sub/evil.result.md", "Path": "sub/evil.result.md", "IsDir": False}]
+                return []
+
+            with mock.patch.object(bridge, "_rclone_lsjson_dir", side_effect=fake_watch_lsjson):
+                watch_res = self._run_cli(["watch", "--bridge-root", str(root), "--once"])
+            self.assertEqual(watch_res["collected_count"], 0)
+            errors_by_id = {e["taskId"]: e["error"] for e in watch_res["errors"]}
+            self.assertIn("sub/evil", errors_by_id)
+            self.assertIn("Invalid task_id", errors_by_id["sub/evil"])
+            self.assertIn("bad_link", errors_by_id)
+            self.assertIn("escapes bridge directory", errors_by_id["bad_link"])
+
+    def test_p0_2_collecting_non_active_task_preserves_active_lease_and_slots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+
+            # Pack task 1, then override with task 2 (task 2 holds active lease and slots)
+            pack_1 = self._run_cli([
+                "pack", "--bridge-root", str(root), "--no-sync",
+                "--type", "research", "--title", "Older task", "--instructions", "Old task work.",
+            ])
+            tid_1 = pack_1["taskId"]
+
+            pack_2 = self._run_cli([
+                "pack", "--bridge-root", str(root), "--no-sync", "--force",
+                "--type", "architecture", "--title", "Active task", "--instructions", "Active task work.",
+            ])
+            tid_2 = pack_2["taskId"]
+
+            # Submit & collect tid_1 while tid_2 holds the lease
+            with mock.patch.object(sys, "stdin", io.StringIO(f"# Result: {tid_1}\nOld done.\n")):
+                self._run_cli(["submit", "--bridge-root", str(root), "--no-sync", "--task-id", tid_1, "--file", "-"])
+            collect_1 = self._run_cli(["collect", "--bridge-root", str(root), "--no-sync", "--task-id", tid_1])
+
+            self.assertFalse(collect_1["lease_released"])
+            self.assertEqual(collect_1["lease"]["holder"], "gemini")
+            self.assertEqual(collect_1["lease"]["task_id"], tid_2)
+            active_slot = (root / "06_GEM_SLOTS" / "02_ACTIVE_TASK.txt").read_text(encoding="utf-8")
+            self.assertIn(tid_2, active_slot)
+
+            # Now collect active task tid_2 -> lease resets to idle AND slots reset to idle
+            with mock.patch.object(sys, "stdin", io.StringIO(f"# Result: {tid_2}\nActive done.\n")):
+                self._run_cli(["submit", "--bridge-root", str(root), "--no-sync", "--task-id", tid_2, "--file", "-"])
+            collect_2 = self._run_cli(["collect", "--bridge-root", str(root), "--no-sync", "--task-id", tid_2])
+
+            self.assertTrue(collect_2["lease_released"])
+            self.assertEqual(collect_2["lease"]["holder"], "idle")
+            for slot_name in bridge.GEM_DYNAMIC_SLOT_FILES:
+                slot_txt = (root / "06_GEM_SLOTS" / slot_name).read_text(encoding="utf-8")
+                self.assertEqual(slot_txt, bridge.GEM_IDLE_PLACEHOLDERS[slot_name])
+
+    def test_p1_1_prefixed_env_vars_refresh_token_extra_context_and_telemetry_note(self) -> None:
+        raw_refresh = "1//0g" + "StandaloneGoogleRefreshToken1234567890"
+        sample = "\n".join([
+            "GEMINI_API_KEY=secret_gemini_value_123",
+            "DEEPSEEK_API_KEY='secret_deepseek_value_456'",
+            'GOOGLE_CLIENT_SECRET="secret_google_client_789"',
+            "DB_PASSWORD=super_secret_db_pass",
+            "BYBIT_SECRET_KEY=bybit_secret_key_abcdef",
+            json.dumps({"GEMINI_API_KEY": "json_gemini_secret_999", "refresh_token": raw_refresh}),
+            f"token={raw_refresh}",
+        ])
+        redacted, count = sanitizer.redact_text(sample)
+        self.assertGreaterEqual(count, 8)
+        for leaked in (
+            "secret_gemini_value_123",
+            "secret_deepseek_value_456",
+            "secret_google_client_789",
+            "super_secret_db_pass",
+            "bybit_secret_key_abcdef",
+            "json_gemini_secret_999",
+            raw_refresh,
+        ):
+            self.assertNotIn(leaked, redacted)
+        self.assertIn("<REDACTED_GOOGLE_REFRESH_TOKEN>", redacted)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+
+            # --extra-context rejects excluded filenames and binary content
+            for bad_name in (".env", "rclone.conf", "server.pem", "private.key"):
+                bad_file = Path(tmp) / bad_name
+                bad_file.write_text("SECRET=12345678\n", encoding="utf-8")
+                err = self._run_cli_err([
+                    "pack", "--bridge-root", str(root), "--no-sync",
+                    "--type", "research", "--title", "Bad extra",
+                    "--extra-context", str(bad_file),
+                    "--instructions", "Test",
+                ])
+                self.assertIn("rejected by sanitizer", err)
+
+            bin_file = Path(tmp) / "notes.txt"
+            bin_file.write_bytes(b"HEADER\x00\xff\xfeBINARY")
+            err_bin = self._run_cli_err([
+                "pack", "--bridge-root", str(root), "--no-sync",
+                "--type", "research", "--title", "Binary extra",
+                "--extra-context", str(bin_file),
+                "--instructions", "Test",
+            ])
+            self.assertIn("rejected by sanitizer", err_bin)
+
+            # Telemetry note is redacted via sanitizer.redact_text() before analytics.record_event
+            leaked_key = "AIza" + "SyTelemetrySecretValue1234567890"
+            self._run_cli([
+                "pack", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                "--type", "research",
+                "--title", f"Audit GEMINI_API_KEY={leaked_key}",
+                "--instructions", "Check telemetry redaction.",
+            ])
+            events_file = Path(tmp) / "telemetry" / "offload_events.jsonl"
+            events_raw = events_file.read_text(encoding="utf-8")
+            self.assertNotIn(leaked_key, events_raw)
+            self.assertIn("[REDACTED_GOOGLE_API_KEY]", events_raw)
+
+    def test_p1_2_lsjson_mime_filter_and_result_header_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                "--type", "research", "--title", "Header check", "--instructions", "Check header.",
+            ])
+            task_id = pack_res["taskId"]
+
+            # lsjson strictly skips plain text/markdown files and selects Google Doc MIME only
+            def fake_lsjson_mixed(cmd, **kwargs):
+                subcmd = cmd[1] if len(cmd) > 1 else ""
+                if subcmd == "lsjson":
+                    target = cmd[2]
+                    if target == "gdrive:":
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps([
+                                {
+                                    "Name": "UploadedPlain.md",
+                                    "Path": "UploadedPlain.md",
+                                    "MimeType": "text/markdown",
+                                    "IsDir": False,
+                                    "ModTime": "2026-12-02T12:00:00Z",
+                                },
+                                {
+                                    "Name": "ExportedGoogleDoc.md",
+                                    "Path": "ExportedGoogleDoc.md",
+                                    "MimeType": "application/vnd.google-apps.document",
+                                    "IsDir": False,
+                                    "ModTime": "2026-12-02T11:00:00Z",
+                                },
+                            ]),
+                            stderr="",
+                        )
+                    return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+                if subcmd == "copyto":
+                    src, dst = cmd[2], cmd[3]
+                    if src == "gdrive:ExportedGoogleDoc.md":
+                        Path(dst).write_text("# Wrong Doc\n\nNo matching result header here.\n", encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(
+                bridge.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"
+            ), mock.patch.object(bridge.subprocess, "run", side_effect=fake_lsjson_mixed):
+                err_hdr = self._run_cli_err([
+                    "pull-doc", "--bridge-root", str(root), "--remote", "gdrive:TEST_BRIDGE",
+                    "--task-id", task_id, "--latest",
+                ])
+            self.assertIn("missing '# Result:", err_hdr)
+            self.assertFalse((root / "02_OUTBOX" / f"{task_id}.result.md").exists())
+
+            # With --allow-unmatched-header, pull-doc succeeds
+            with mock.patch.object(
+                bridge.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"
+            ), mock.patch.object(bridge.subprocess, "run", side_effect=fake_lsjson_mixed):
+                ok_override = self._run_cli([
+                    "pull-doc", "--bridge-root", str(root), "--remote", "gdrive:TEST_BRIDGE",
+                    "--task-id", task_id, "--latest", "--allow-unmatched-header",
+                ])
+            self.assertEqual(ok_override["source_doc"], "gdrive:ExportedGoogleDoc.md")
+            self.assertTrue((root / "02_OUTBOX" / f"{task_id}.result.md").is_file())
+
+    def test_p1_3_flock_mtime_zero_tolerance_and_unlock_resets_slots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            repo = Path(tmp) / "proj"
+            repo.mkdir()
+            (repo / "m.py").write_text("x = 1\n", encoding="utf-8")
+
+            flock_calls = []
+            orig_flock = bridge.fcntl.flock
+
+            def spy_flock(fd, op):
+                flock_calls.append(op)
+                return orig_flock(fd, op)
+
+            with mock.patch.object(bridge.fcntl, "flock", side_effect=spy_flock):
+                pack_res = self._run_cli([
+                    "pack", "--bridge-root", str(root), "--no-sync",
+                    "--type", "research", "--title", "Lock test", "--project", str(repo),
+                    "--instructions", "Test flock.",
+                ])
+                tid = pack_res["taskId"]
+                self.assertIn(bridge.fcntl.LOCK_EX, flock_calls)
+                self.assertTrue((root / "00_STATE" / ".bridge.lock").is_file())
+
+                # Verify unlock resets 06_GEM_SLOTS and syncs them via rclone copyto
+                copyto_dsts = []
+
+                def fake_unlock_run(cmd, **kwargs):
+                    if len(cmd) > 3 and cmd[1] == "copyto":
+                        copyto_dsts.append(cmd[3])
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                with mock.patch.object(
+                    bridge.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"
+                ), mock.patch.object(bridge.subprocess, "run", side_effect=fake_unlock_run):
+                    self._run_cli(["unlock", "--bridge-root", str(root), "--remote", "gdrive:TEST_BRIDGE"])
+
+                for slot_name in bridge.GEM_DYNAMIC_SLOT_FILES:
+                    self.assertEqual(
+                        (root / "06_GEM_SLOTS" / slot_name).read_text(encoding="utf-8"),
+                        bridge.GEM_IDLE_PLACEHOLDERS[slot_name],
+                    )
+                    self.assertIn(f"gdrive:TEST_BRIDGE/06_GEM_SLOTS/{slot_name}", copyto_dsts)
+
+                # Verify watch --once also acquires flock and does not deadlock when calling _collect_task
+                with mock.patch.object(sys, "stdin", io.StringIO(f"# Result: {tid}\nDone.\n")):
+                    self._run_cli(["submit", "--bridge-root", str(root), "--no-sync", "--task-id", tid, "--file", "-"])
+                watch_res = self._run_cli(["watch", "--bridge-root", str(root), "--no-sync", "--once"])
+                self.assertEqual(watch_res["collected_count"], 1)
+
+            # Verify _rclone_pull_if_newer pulls within <0.5s mtime difference and on size mismatch
+            local_lease = root / "00_STATE" / "LEASE.json"
+            os.utime(local_lease, (1700000000.0, 1700000000.0))
+            local_size = local_lease.stat().st_size
+
+            # 0.1s newer (previously skipped due to + 0.5 guard!)
+            remote_item_01s = {
+                "Name": "LEASE.json",
+                "Size": local_size,
+                "ModTime": "2023-11-14T22:13:20.100000Z",  # 1700000000.1
+            }
+            with mock.patch.object(bridge, "_rclone_lsjson_item", return_value=remote_item_01s), mock.patch.object(
+                bridge, "_rclone_copyto", side_effect=lambda s, d: Path(d).write_text('{"holder":"idle"}\n', encoding="utf-8")
+            ) as mock_ct:
+                pulled = bridge._rclone_pull_if_newer("gdrive:TEST/00_STATE/LEASE.json", local_lease)
+            self.assertTrue(pulled)
+            mock_ct.assert_called_once()
+
+            # Older timestamp but different Size still pulls
+            os.utime(local_lease, (1700000010.0, 1700000010.0))
+            remote_item_diff_size = {
+                "Name": "LEASE.json",
+                "Size": local_lease.stat().st_size + 15,
+                "ModTime": "2023-11-14T22:13:20Z",
+            }
+            with mock.patch.object(bridge, "_rclone_lsjson_item", return_value=remote_item_diff_size), mock.patch.object(
+                bridge, "_rclone_copyto", side_effect=lambda s, d: Path(d).write_text('{"holder":"gemini"}\n', encoding="utf-8")
+            ) as mock_ct2:
+                pulled2 = bridge._rclone_pull_if_newer("gdrive:TEST/00_STATE/LEASE.json", local_lease)
+            self.assertTrue(pulled2)
+            mock_ct2.assert_called_once()
+
+    def test_p2_2_rclone_argument_injection_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+
+            err_remote = self._run_cli_err(["status", "--bridge-root", str(root), "--remote=--config=/tmp/evil"])
+            self.assertIn("must not start with '-'", err_remote)
+
+            err_search = self._run_cli_err([
+                "pull-doc", "--bridge-root", str(root), "--task-id", "valid_1", "--search-root=-o"
+            ])
+            self.assertIn("must not start with '-'", err_search)
+
+            err_mount = self._run_cli_err(["mount", "--dir=-o"])
+            self.assertIn("must not start with '-'", err_mount)
+
+            for fn, args in (
+                (bridge._rclone_mkdir, ("-evil",)),
+                (bridge._rclone_copyto, ("--help", "dst")),
+                (bridge._rclone_copyto, ("src", "-dst")),
+                (bridge._rclone_lsjson_dir, ("-x",)),
+                (bridge._rclone_delete_if_exists, ("-del",)),
+            ):
+                with self.assertRaises(bridge.BridgeError):
+                    fn(*args)
+
+    def test_browser_harness_auto_routing_and_token_estimator_alignment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            repo = Path(tmp) / "sample_repo"
+            repo.mkdir()
+            (repo / "core.py").write_text("def compute():\n    return 123\n", encoding="utf-8")
+
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                "--type", "architecture", "--title", "Harness routing test",
+                "--project", str(repo),
+                "--instructions", "Review core.py via browser-harness.",
+            ])
+            task_id = pack_res["taskId"]
+
+            harness_calls = []
+
+            def fake_harness(**kwargs):
+                harness_calls.append(kwargs)
+                return {
+                    "result_md": f"# Result: {task_id}\n\nHarness output ok.\n",
+                    "selected_model": "4 Neon",
+                    "fallback_used": False,
+                    "latency_s": 4.2,
+                    "raw_chars": len(kwargs.get("task_text", "")),
+                    "result_chars": 40,
+                }
+
+            with mock.patch.object(bridge, "_playwright_available", return_value=False), mock.patch.object(
+                bridge, "_is_cdp_reachable", return_value=False
+            ), mock.patch.object(
+                bridge.web_relay, "is_browser_harness_available", return_value=True, create=True
+            ), mock.patch.object(
+                bridge.web_relay, "relay_via_browser_harness", side_effect=fake_harness, create=True
+            ):
+                relay_res = self._run_cli([
+                    "relay", "--bridge-root", str(root), "--no-sync",
+                    "--task-id", task_id, "--mode", "auto",
+                ])
+
+            self.assertEqual(relay_res["mode"], "browser-harness")
+            self.assertEqual(len(harness_calls), 1)
+            call_kw = harness_calls[0]
+            self.assertEqual(call_kw["task_id"], task_id)
+            self.assertEqual(call_kw["gemini_url"], bridge.DEFAULT_GEMINI_APP_URL)
+            self.assertEqual(call_kw["snapshot_path"], root / "06_GEM_SLOTS" / "03_CODE_SNAPSHOT.txt")
+            self.assertNotIn("def compute():", call_kw["task_text"])
+            self.assertTrue((root / "02_OUTBOX" / f"{task_id}.result.md").is_file())
+
+            # Token estimator aligns with analytics.estimate_tokens when analytics is importable
+            cjk_text = "测试中文上下文卸载估算" * 100
+            est_bridge = bridge._estimate_saved_tokens(
+                snapshot_bytes=0,
+                diff_bytes=0,
+                inbox_bytes=len(cjk_text.encode("utf-8")),
+                task_type="blind-audit",
+                context_text=cjk_text,
+            )
+            import analytics
+            expected = max(500, analytics.estimate_tokens(cjk_text)) * int(analytics.MULTI_TURN_REUSE_FACTOR) + 4000
+            self.assertEqual(est_bridge, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,15 @@
+[Unit]
+Description=AGY <-> Gemini Bridge Outbox Watcher Daemon (optional)
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/agy-bridge watch --interval 60
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

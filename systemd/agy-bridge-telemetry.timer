@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic AGY <-> Gemini Bridge Telemetry & Analytics Refresh (every 30 min)
+
+[Timer]
+OnCalendar=*:0/30
+Persistent=true
+Unit=agy-bridge-telemetry.service
+
+[Install]
+WantedBy=timers.target

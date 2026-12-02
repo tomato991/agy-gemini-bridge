@@ -1,0 +1,31 @@
+# Local relay state and telemetry outputs
+bridge_work/
+telemetry/
+mnt/
+
+# Python artifacts and virtual environments
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Credentials, environment files, and secrets (never commit)
+.env
+.env.*
+*.pem
+*.key
+*adc*.json
+*rclone.conf*
+*token*
+
+# Logs, temporary files, and OS metadata
+*.log
+*.tmp
+.DS_Store

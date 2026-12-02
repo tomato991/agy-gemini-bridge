@@ -1,0 +1,2580 @@
+#!/usr/bin/env python3
+"""Linux-native AGY <-> Gemini Google Drive relay & token-reduction bridge.
+
+Implements the 7-folder Google Drive relay bus:
+  00_STATE/{PROTOCOL.md,LEASE.json,MANIFEST.json}
+  01_INBOX/<taskId>.md
+  02_OUTBOX/<taskId>.result.md
+  03_ARCHIVE/<taskId>/
+  04_SNAPSHOTS/<repo>/
+  05_SCHEDULED/SCHEDULED_TEMPLATES.md
+  06_GEM_SLOTS/{01_PROTOCOL.txt,...,05_CONTEXT_EXTRA.txt}
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from sanitizer import (  # noqa: E402
+    build_clean_snapshot,
+    is_binary_bytes,
+    is_excluded_rel_path,
+    redact_text,
+)
+import web_relay  # noqa: E402
+
+BRIDGE_VERSION = "2.2.0"
+
+DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
+DEFAULT_MOUNT_DIR = Path("~/.local/share/agy-gemini-bridge/mnt")
+DEFAULT_REMOTE = "gdrive:AGY_GEMINI_BRIDGE"
+DEFAULT_CDP_URL = web_relay.DEFAULT_CDP_URL
+DEFAULT_LLM_URL = "http://127.0.0.1:11435/v1/chat/completions"
+DEFAULT_LLM_MODEL = "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M"
+DEFAULT_GEMINI_APP_URL = "https://gemini.google.com/u/2/app"
+MAX_LOCAL_LLM_PROMPT_CHARS = 10000
+GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_LOCK_STATE = threading.local()
+
+TASK_TYPES = (
+    "research",
+    "architecture",
+    "blind-audit",
+    "data-analysis",
+    "design-canvas",
+    "content-draft",
+    "scheduled-digest",
+)
+
+BUS_DIRS = (
+    "00_STATE",
+    "01_INBOX",
+    "02_OUTBOX",
+    "03_ARCHIVE",
+    "04_SNAPSHOTS",
+    "05_SCHEDULED",
+    "06_GEM_SLOTS",
+)
+
+GEM_DYNAMIC_SLOT_FILES = (
+    "02_ACTIVE_TASK.txt",
+    "03_CODE_SNAPSHOT.txt",
+    "04_LATEST_DIFF.txt",
+    "05_CONTEXT_EXTRA.txt",
+)
+
+GEM_SLOT_FILES = ("01_PROTOCOL.txt",) + GEM_DYNAMIC_SLOT_FILES
+
+GEM_IDLE_PLACEHOLDERS = {
+    "02_ACTIVE_TASK.txt": "(idle - no active task packed; run `agy-bridge pack`)\n",
+    "03_CODE_SNAPSHOT.txt": "(idle - no active code snapshot packed)\n",
+    "04_LATEST_DIFF.txt": "(no diff requested)\n",
+    "05_CONTEXT_EXTRA.txt": "(idle - no extra context attached)\n",
+}
+
+PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v2.2.0)
+
+This directory is the shared 7-folder relay bus between local Antigravity (AGY)
+and Gemini web / Gem / local sentinel execution pools.
+
+## Folder Layout
+- `00_STATE/PROTOCOL.md`: Read-only protocol contract.
+- `00_STATE/LEASE.json`: Single-writer lease lock (`idle` | `agy` | `gemini`).
+- `00_STATE/MANIFEST.json`: Task ledger and cumulative AGY token savings.
+- `01_INBOX/<taskId>.md`: Self-contained task prompt written by AGY (Gemini read-only).
+- `02_OUTBOX/<taskId>.result.md`: Result written atomically (`.tmp` -> rename) by relay / `pull-doc` / `submit`.
+- `03_ARCHIVE/<taskId>/`: Completed inbox/outbox pairs archived by `agy-bridge collect`.
+- `04_SNAPSHOTS/<repo>/`: Sanitized source snapshots and `LATEST_DIFF.patch` (secrets redacted, binaries/env/git excluded).
+- `05_SCHEDULED/SCHEDULED_TEMPLATES.md`: Cloud Scheduled Actions prompts for `gemini.google.com/scheduled`.
+- `06_GEM_SLOTS/`: 5 fixed-filename `.txt` slots dynamically bound to Web Gemini Gems (in-place `rclone copyto` preserves Drive File IDs):
+  - `01_PROTOCOL.txt`: Read-only copy of this protocol contract.
+  - `02_ACTIVE_TASK.txt`: Active task prompt overwritten in-place on each `pack`.
+  - `03_CODE_SNAPSHOT.txt`: Sanitized repository snapshot text overwritten in-place on each `pack`.
+  - `04_LATEST_DIFF.txt`: `LATEST_DIFF.patch` or `(no diff requested)`.
+  - `05_CONTEXT_EXTRA.txt`: Extra context from `--extra-context` or idle notice.
+
+## Web Gemini Read/Write Asymmetry & Single-Writer Lease Rules
+1. **Read**: Gems bound to `06_GEM_SLOTS/*` (or `@Google Drive` reading `01_INBOX/<taskId>.md` and `04_SNAPSHOTS/`) see in-place updates automatically with zero re-uploading.
+2. **Write**: Web Gemini CANNOT write arbitrary `.md`/`.py`/`.json` files into Drive folders via prompt. Begin your response with `# Result: <taskId>` so the user can either:
+   - Click **Export to Docs** (or Canvas export) and pull via `agy-bridge pull-doc --task-id <taskId> --latest --collect`, OR
+   - Copy the Markdown output and run `agy-bridge submit --task-id <taskId> --clipboard`.
+3. **Lease Lifecycle**: AGY packs a task (`agy-bridge pack`), updates `06_GEM_SLOTS/*`, and hands `LEASE.json` to `gemini`. AGY runs `agy-bridge collect --task-id <taskId>` (or `pull-doc --collect`) to archive into `03_ARCHIVE/<taskId>/`, update `MANIFEST.json`, and reset `LEASE.json` to `idle`.
+4. **Security**: Never upload `.env`, private keys, ADC JSON, rclone configs, or raw tokens.
+"""
+
+SCHEDULED_TEMPLATES_MD = """# Gemini Scheduled Actions Templates (`gemini.google.com/scheduled`)
+
+Copy any template below into https://gemini.google.com/scheduled to run recurring
+research and audit digests on the Gemini quota pool (0 AGY CLI tokens).
+After a scheduled run completes, save or submit its output via `agy-bridge submit --task-id <id> --file -`.
+
+---
+
+## Template 1: Daily AI / LLM Research & Release Digest
+- **Recommended Schedule**: Daily 08:30 local time
+- **Prompt**:
+```text
+Act as a principal ML systems researcher. Produce a concise, signal-only daily digest
+covering the past 24 hours of major developments in:
+1. Open-weights LLM releases, post-training (RLVR/GRPO/DPO), and quantization (GGUF/AWQ/FP8).
+2. Local inference engines (llama.cpp, vLLM, SGLang, MLC) and speculative decoding / KV-cache optimization.
+3. Coding agent toolchains, MCP protocols, and deterministic verification harnesses.
+
+Constraints:
+- Bullet points with concrete version numbers, parameter sizes, benchmark deltas, and primary source names.
+- Omit marketing fluff and unverified rumors.
+- End with "Actionable Takeaways for Local 4B-14B Stack" (max 5 bullets).
+```
+
+---
+
+## Template 2: Repository & Architecture Audit Digest
+- **Recommended Schedule**: Weekly Monday 09:00 local time (or after syncing `04_SNAPSHOTS/`)
+- **Prompt**:
+```text
+Read the latest sanitized repository snapshot and `LATEST_DIFF.patch` under
+`AGY_GEMINI_BRIDGE/04_SNAPSHOTS/`. Perform a blind architectural & reliability audit:
+1. Identify boundary-condition bugs, race conditions, resource leaks, or silent failure paths.
+2. Check interface contracts, error propagation, and timeout/retry behavior across modules.
+3. Flag any residual credential exposure patterns or missing regression tests.
+
+Output format:
+- Severity-ranked findings (`P0` critical, `P1` high, `P2` medium) with exact file paths and symbol names.
+- Concrete minimal patch plan per finding.
+- Verification test cases AGY should run locally.
+```
+
+---
+
+## Template 3: CI / Benchmark & Performance Radar
+- **Recommended Schedule**: Daily 18:00 local time
+- **Prompt**:
+```text
+Review the latest CI logs, test summaries, and benchmark JSON/Markdown reports provided
+in `AGY_GEMINI_BRIDGE/01_INBOX/` or pasted below. Produce an engineering health radar:
+1. Regressions: latency, throughput (tok/s), memory/VRAM delta, or accuracy drops vs baseline.
+2. Flaky or slow test hotspots and root-cause hypotheses.
+3. Top 3 highest-leverage optimizations ranked by expected speedup vs implementation risk.
+
+Keep all metrics exact as reported; mark any missing baseline fields as UNKNOWN rather than estimating.
+```
+"""
+
+
+class BridgeError(RuntimeError):
+    """Domain error raised by agy-bridge operations."""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+def _read_json(path: Path, default: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if not path.is_file():
+        return dict(default) if default is not None else {}
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise BridgeError(f"Expected JSON object in {path}")
+    return data
+
+
+def _guard_rclone_arg(value: str, label: str = "rclone argument") -> str:
+    """Reject empty or flag-like ('-...') arguments to prevent rclone option injection."""
+    if not isinstance(value, str) or not value or value.startswith("-"):
+        raise BridgeError(
+            f"Invalid {label} {value!r}: must be non-empty and must not start with '-'"
+        )
+    return value
+
+
+def _validate_task_id(task_id: str) -> str:
+    """Strictly validate task_id to prevent path traversal or shell/path anomalies."""
+    if not isinstance(task_id, str) or not task_id:
+        raise BridgeError("Invalid task_id: must be a non-empty string")
+    if ".." in task_id or "/" in task_id or "\\" in task_id:
+        raise BridgeError(f"Invalid task_id (path traversal rejected): {task_id!r}")
+    if not _TASK_ID_RE.match(task_id):
+        raise BridgeError(
+            f"Invalid task_id {task_id!r}: must match ^[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}}$"
+        )
+    return task_id
+
+
+def _ensure_within(base: Path, target: Path) -> Path:
+    """Ensure target resolves inside base directory."""
+    try:
+        target.resolve().relative_to(base.resolve())
+    except ValueError as exc:
+        raise BridgeError(f"Path {target} escapes bridge directory {base}") from exc
+    return target
+
+
+@contextlib.contextmanager
+def _bridge_state_lock(root: Path) -> Iterator[None]:
+    """Acquire exclusive advisory fcntl.flock on 00_STATE/.bridge.lock (reentrant per thread)."""
+    state_dir = root / "00_STATE"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = (state_dir / ".bridge.lock").resolve()
+    active: Optional[Dict[Path, int]] = getattr(_LOCK_STATE, "active_locks", None)
+    if active is None:
+        active = {}
+        _LOCK_STATE.active_locks = active
+
+    depth = active.get(lock_path, 0)
+    if depth > 0:
+        active[lock_path] = depth + 1
+        try:
+            yield
+        finally:
+            remaining = active.get(lock_path, 1) - 1
+            if remaining <= 0:
+                active.pop(lock_path, None)
+            else:
+                active[lock_path] = remaining
+        return
+
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        active[lock_path] = 1
+        try:
+            yield
+        finally:
+            active.pop(lock_path, None)
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def resolve_bridge_root(cli_root: Optional[str] = None) -> Path:
+    raw = cli_root or os.environ.get("AGY_GEMINI_BRIDGE_ROOT") or str(DEFAULT_BRIDGE_ROOT)
+    return Path(raw).expanduser().resolve()
+
+
+def resolve_remote(cli_remote: Optional[str] = None) -> str:
+    raw = cli_remote or os.environ.get("AGY_GEMINI_BRIDGE_REMOTE") or DEFAULT_REMOTE
+    cleaned = raw.strip().rstrip("/")
+    return _guard_rclone_arg(cleaned, "remote")
+
+
+def _default_lease() -> Dict[str, Any]:
+    return {
+        "version": BRIDGE_VERSION,
+        "holder": "idle",
+        "task_id": None,
+        "task_type": None,
+        "model": None,
+        "thinking": None,
+        "locked_at": None,
+        "updated_at": _utc_now_iso(),
+        "note": "Single-writer lease lock: idle | agy | gemini",
+    }
+
+
+def _default_manifest() -> Dict[str, Any]:
+    return {
+        "version": BRIDGE_VERSION,
+        "updated_at": _utc_now_iso(),
+        "total_tasks": 0,
+        "completed_tasks": 0,
+        "cumulative_estimated_saved_tokens": 0,
+        "tasks": [],
+    }
+
+
+def _ensure_local_dirs(root: Path) -> None:
+    for d in BUS_DIRS:
+        (root / d).mkdir(parents=True, exist_ok=True)
+
+
+def _run_rclone(args: Sequence[str], timeout: int = 120) -> subprocess.CompletedProcess:
+    """Invoke rclone while preserving full os.environ (including proxy settings)."""
+    rclone_bin = shutil.which("rclone")
+    if not rclone_bin:
+        raise BridgeError("rclone binary not found in PATH")
+    env = os.environ.copy()
+    cmd = [rclone_bin] + list(args)
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BridgeError(f"rclone timed out after {timeout}s: {' '.join(cmd)}") from exc
+    except OSError as exc:
+        raise BridgeError(f"Failed to execute rclone: {exc}") from exc
+
+
+def _rclone_mkdir(remote_dir: str) -> None:
+    _guard_rclone_arg(remote_dir, "remote_dir")
+    proc = _run_rclone(["mkdir", remote_dir])
+    if proc.returncode != 0:
+        raise BridgeError(f"rclone mkdir {remote_dir} failed: {proc.stderr.strip()}")
+
+
+def _rclone_copy_dir(src_dir: Path, dst_remote: str) -> None:
+    _guard_rclone_arg(str(src_dir), "src_dir")
+    _guard_rclone_arg(dst_remote, "dst_remote")
+    proc = _run_rclone(["copy", str(src_dir), dst_remote])
+    if proc.returncode != 0:
+        raise BridgeError(f"rclone copy {src_dir} -> {dst_remote} failed: {proc.stderr.strip()}")
+
+
+def _rclone_copyto(src: str, dst: str) -> None:
+    _guard_rclone_arg(src, "src")
+    _guard_rclone_arg(dst, "dst")
+    proc = _run_rclone(["copyto", src, dst])
+    if proc.returncode != 0:
+        raise BridgeError(f"rclone copyto {src} -> {dst} failed: {proc.stderr.strip()}")
+
+
+def _rclone_lsjson_dir(remote_dir: str) -> List[Dict[str, Any]]:
+    """Return list of item dicts inside a remote directory (empty list if missing)."""
+    _guard_rclone_arg(remote_dir, "remote_dir")
+    proc = _run_rclone(["lsjson", remote_dir])
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").lower()
+        if "not found" in stderr or "doesn't exist" in stderr or "directory not found" in stderr:
+            return []
+        raise BridgeError(f"rclone lsjson {remote_dir} failed: {proc.stderr.strip()}")
+    try:
+        items = json.loads(proc.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        raise BridgeError(f"Invalid rclone lsjson output for {remote_dir}: {exc}") from exc
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def _rclone_lsjson_item(remote_path: str) -> Optional[Dict[str, Any]]:
+    """Return metadata dict for a remote file if it exists, else None."""
+    items = _rclone_lsjson_dir(remote_path)
+    return items[0] if items else None
+
+
+def _rclone_pull_if_newer(
+    remote_file: str,
+    local_file: Path,
+    *,
+    tolerance_s: float = 0.0,
+) -> bool:
+    """Pull remote_file to local_file if remote exists and is newer, size differs, or missing locally."""
+    _guard_rclone_arg(remote_file, "remote_file")
+    item = _rclone_lsjson_item(remote_file)
+    if item is None:
+        return False
+
+    should_pull = not local_file.is_file()
+    if not should_pull:
+        local_stat = local_file.stat()
+        remote_size = item.get("Size")
+        if isinstance(remote_size, int) and remote_size >= 0 and remote_size != local_stat.st_size:
+            should_pull = True
+        else:
+            remote_mtime_raw = item.get("ModTime")
+            if remote_mtime_raw:
+                remote_ts = _parse_rclone_modtime(str(remote_mtime_raw))
+                if remote_ts <= 0.0 or remote_ts >= local_stat.st_mtime - tolerance_s:
+                    should_pull = True
+            else:
+                should_pull = True
+
+    if not should_pull:
+        return False
+
+    local_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = local_file.with_name(f".{local_file.name}.{os.getpid()}.pull.tmp")
+    try:
+        _rclone_copyto(remote_file, str(tmp))
+        os.replace(tmp, local_file)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return True
+
+
+def _rclone_delete_if_exists(remote_file: str) -> None:
+    _guard_rclone_arg(remote_file, "remote_file")
+    if _rclone_lsjson_item(remote_file) is None:
+        return
+    proc = _run_rclone(["deletefile", remote_file])
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").lower()
+        if "not found" not in stderr:
+            raise BridgeError(f"rclone deletefile {remote_file} failed: {proc.stderr.strip()}")
+
+
+def _remote_drive_root(remote: str) -> str:
+    """Return the Drive root for a given remote (e.g. 'gdrive:AGY_GEMINI_BRIDGE' -> 'gdrive:')."""
+    if ":" in remote:
+        return remote.split(":", 1)[0] + ":"
+    return remote
+
+
+def _join_remote_path(base: str, name: str) -> str:
+    _guard_rclone_arg(base, "remote_base")
+    clean = name.lstrip("/")
+    if not clean:
+        raise BridgeError("Remote item name must not be empty")
+    if base.endswith((":", "/")):
+        joined = f"{base}{clean}"
+    else:
+        joined = f"{base}/{clean}"
+    return _guard_rclone_arg(joined, "remote_path")
+
+
+def _parse_rclone_modtime(raw: str) -> float:
+    val = raw.strip()
+    if not val:
+        return 0.0
+    try:
+        norm = val.replace("Z", "+00:00")
+        norm = re.sub(r"(\.\d{6})\d+", r"\1", norm)
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _rclone_lsf_docs(remote_dir: str) -> List[Dict[str, Any]]:
+    """List Google Docs in remote_dir via rclone lsjson --max-depth 1 --files-only."""
+    _guard_rclone_arg(remote_dir, "remote_dir")
+    proc = _run_rclone([
+        "lsjson",
+        remote_dir,
+        "--drive-export-formats",
+        "md",
+        "--max-depth",
+        "1",
+        "--files-only",
+    ])
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").lower()
+        if "not found" in stderr or "doesn't exist" in stderr or "directory not found" in stderr:
+            return []
+        raise BridgeError(f"rclone lsjson {remote_dir} failed: {proc.stderr.strip()}")
+
+    try:
+        raw_items = json.loads(proc.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        raise BridgeError(f"Invalid rclone lsjson output for {remote_dir}: {exc}") from exc
+    if not isinstance(raw_items, list):
+        return []
+
+    items: List[Dict[str, Any]] = []
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
+            continue
+        if raw_item.get("IsDir"):
+            continue
+        if raw_item.get("MimeType") != GOOGLE_DOC_MIME:
+            continue
+        name = str(raw_item.get("Name") or raw_item.get("Path") or "").strip()
+        if not name or Path(name).name.startswith("."):
+            continue
+        mod_str = str(raw_item.get("ModTime") or "").strip()
+        rel_path = str(raw_item.get("Path") or name).strip()
+        items.append({
+            "name": name,
+            "mime_type": raw_item.get("MimeType"),
+            "mod_time": mod_str,
+            "timestamp": _parse_rclone_modtime(mod_str),
+            "search_root": remote_dir,
+            "remote_path": _join_remote_path(remote_dir, rel_path),
+        })
+    return items
+
+
+def _estimate_saved_tokens(
+    snapshot_bytes: int,
+    diff_bytes: int,
+    inbox_bytes: int,
+    task_type: str,
+    *,
+    context_text: str = "",
+) -> int:
+    """Estimate AGY CLI input tokens saved by offloading heavy context to Gemini/local-4B."""
+    mod = _load_analytics()
+    if mod is not None and hasattr(mod, "estimate_tokens"):
+        reuse_factor = int(getattr(mod, "MULTI_TURN_REUSE_FACTOR", 4))
+        if context_text:
+            base_tokens = max(500, int(mod.estimate_tokens(context_text)))
+        else:
+            context_bytes = max(inbox_bytes, snapshot_bytes + diff_bytes)
+            base_tokens = max(500, int(mod.estimate_tokens("x" * context_bytes)))
+    else:
+        reuse_factor = 4
+        context_bytes = max(inbox_bytes, snapshot_bytes + diff_bytes)
+        base_tokens = max(500, context_bytes // 4)
+
+    multipliers = {
+        "research": max(reuse_factor, 5),
+        "architecture": max(reuse_factor, 5),
+        "blind-audit": reuse_factor,
+        "data-analysis": reuse_factor,
+        "design-canvas": reuse_factor,
+        "content-draft": reuse_factor,
+        "scheduled-digest": reuse_factor,
+    }
+    mult = multipliers.get(task_type, reuse_factor)
+    return base_tokens * mult + 4000
+
+
+def _generate_task_id(task_type: str) -> str:
+    slug = task_type.replace("-", "_")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    suffix = uuid.uuid4().hex[:6]
+    return f"{slug}_{stamp}_{suffix}"
+
+
+def _load_analytics() -> Any:
+    """Import analytics module lazily so bridge works even before analytics.py is present."""
+    try:
+        import analytics  # type: ignore
+        return analytics
+    except ImportError:
+        return None
+
+
+def _estimate_text_tokens(text: str) -> int:
+    mod = _load_analytics()
+    if mod is not None and hasattr(mod, "estimate_tokens"):
+        return int(mod.estimate_tokens(text))
+    if not text:
+        return 0
+    return max(1, len(text) // 4)
+
+
+def _record_telemetry_event(bridge_root: Path, **kwargs: Any) -> Optional[Dict[str, Any]]:
+    mod = _load_analytics()
+    if mod is None or not hasattr(mod, "record_event"):
+        return None
+    if "note" in kwargs and kwargs["note"] is not None:
+        redacted_note, _ = redact_text(str(kwargs["note"]))
+        kwargs["note"] = redacted_note
+    try:
+        return mod.record_event(bridge_root, **kwargs)
+    except Exception as exc:
+        print(f"[agy-bridge] telemetry warning: {exc}", file=sys.stderr)
+        return None
+
+
+def _build_inbox_document(
+    task_id: str,
+    task_type: str,
+    title: str,
+    model: str,
+    thinking: str,
+    instructions: str,
+    estimated_saved_tokens: int,
+    repo_name: Optional[str],
+    snapshot_text: str,
+    diff_text: str,
+    extra_text: str = "",
+    synthetic: bool = False,
+) -> str:
+    meta = {
+        "task_id": task_id,
+        "task_type": task_type,
+        "title": title,
+        "model": model,
+        "thinking": thinking,
+        "repo": repo_name,
+        "estimated_saved_tokens": estimated_saved_tokens,
+        "synthetic": bool(synthetic),
+        "packed_at": _utc_now_iso(),
+    }
+    lines = [
+        f"# Task: {title}",
+        "",
+        "<!-- AGY_BRIDGE_META",
+        json.dumps(meta, indent=2, ensure_ascii=False),
+        "-->",
+        "",
+        f"- **Task ID**: `{task_id}`",
+        f"- **Type**: `{task_type}`",
+        f"- **Preferred Model / Thinking**: `{model}` / `{thinking}`",
+        f"- **Outbox Target**: `02_OUTBOX/{task_id}.result.md`",
+        "",
+        "## Instructions",
+        "",
+        instructions.strip(),
+        "",
+    ]
+
+    if diff_text.strip():
+        lines.extend([
+            "## Sanitized Git Diff / Status (`LATEST_DIFF.patch`)",
+            "",
+            "```diff",
+            diff_text.strip(),
+            "```",
+            "",
+        ])
+
+    if snapshot_text.strip():
+        lines.extend([
+            "## Sanitized Repository Context",
+            "",
+            snapshot_text.strip(),
+            "",
+        ])
+
+    if extra_text.strip():
+        lines.extend([
+            "## Extra Context",
+            "",
+            extra_text.strip(),
+            "",
+        ])
+
+    lines.extend([
+        "## Output Contract",
+        "",
+        f"Begin your response with `# Result: {task_id}` so it can be exported to Google Docs (`pull-doc`) or copied to `02_OUTBOX/{task_id}.result.md`.",
+        "Cite exact file paths and symbol names from the context above; mark missing info as UNKNOWN.",
+        "",
+    ])
+    raw_doc = "\n".join(lines)
+    redacted_doc, _ = redact_text(raw_doc)
+    return redacted_doc
+
+
+def _build_active_task_slot(
+    task_id: str,
+    task_type: str,
+    title: str,
+    model: str,
+    thinking: str,
+    instructions: str,
+    estimated_saved_tokens: int,
+    repo_name: Optional[str],
+    has_snapshot: bool,
+    has_diff: bool,
+    has_extra: bool,
+    synthetic: bool = False,
+) -> str:
+    meta = {
+        "task_id": task_id,
+        "task_type": task_type,
+        "title": title,
+        "model": model,
+        "thinking": thinking,
+        "repo": repo_name,
+        "estimated_saved_tokens": estimated_saved_tokens,
+        "synthetic": bool(synthetic),
+        "packed_at": _utc_now_iso(),
+    }
+    lines = [
+        f"# Active Task: {title}",
+        "",
+        "<!-- AGY_BRIDGE_META",
+        json.dumps(meta, indent=2, ensure_ascii=False),
+        "-->",
+        "",
+        f"- Task ID: {task_id}",
+        f"- Type: {task_type}",
+        f"- Preferred Model / Thinking: {model} / {thinking}",
+        f"- Snapshot Slot (03_CODE_SNAPSHOT.txt): {'POPULATED' if has_snapshot else 'IDLE'}",
+        f"- Diff Slot (04_LATEST_DIFF.txt): {'POPULATED' if has_diff else 'NONE'}",
+        f"- Extra Context Slot (05_CONTEXT_EXTRA.txt): {'POPULATED' if has_extra else 'IDLE'}",
+        "",
+        "## Instructions",
+        "",
+        instructions.strip(),
+        "",
+        "## Output Contract",
+        "",
+        f"Begin your response with: # Result: {task_id}",
+        "Web Gemini cannot write arbitrary files into Drive folders; use Export to Docs (pull-doc) or Copy (submit --clipboard).",
+        "Cite exact file paths and symbol names from the bound slots; mark missing info as UNKNOWN.",
+        "",
+    ]
+    raw_slot = "\n".join(lines)
+    redacted_slot, _ = redact_text(raw_slot)
+    return redacted_slot
+
+
+def _build_web_gemini_prompt(
+    task_id: str,
+    title: str,
+    has_snapshot: bool,
+    has_diff: bool,
+    has_extra: bool,
+) -> str:
+    slots = ["01_PROTOCOL.txt", "02_ACTIVE_TASK.txt"]
+    if has_snapshot:
+        slots.append("03_CODE_SNAPSHOT.txt")
+    if has_diff:
+        slots.append("04_LATEST_DIFF.txt")
+    if has_extra:
+        slots.append("05_CONTEXT_EXTRA.txt")
+    slot_list = ", ".join(slots)
+    return (
+        f"Read bound 06_GEM_SLOTS ({slot_list}) and execute task `{task_id}` ({title}); "
+        f"begin your response with `# Result: {task_id}` for Export to Docs or Copy."
+    )
+
+
+def _parse_inbox_meta(inbox_text: str) -> Dict[str, Any]:
+    match = re.search(r"<!--\s*AGY_BRIDGE_META\s*\n(.*?)\n-->", inbox_text, re.DOTALL)
+    if not match:
+        return {}
+    try:
+        data = json.loads(match.group(1))
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _loopback_opener() -> urllib.request.OpenerDirector:
+    """Build urllib opener bypassing http_proxy/https_proxy for localhost calls."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _is_cdp_reachable(cdp_url: str, timeout: float = 2.0) -> bool:
+    url = cdp_url.rstrip("/") + "/json/version"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with _loopback_opener().open(req, timeout=timeout) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def _is_local_llm_reachable(llm_url: str, timeout: float = 2.0) -> bool:
+    base = re.sub(r"/v1/chat/completions/?$", "", llm_url.rstrip("/"))
+    url = base + "/v1/models"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with _loopback_opener().open(req, timeout=timeout) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def _playwright_available() -> bool:
+    try:
+        import playwright.sync_api  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _try_copy_clipboard(text: str) -> Tuple[bool, str]:
+    """Try copying text to X11/Wayland clipboard cleanly without failing on headless Linux."""
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return False, "no_display"
+
+    env = os.environ.copy()
+    candidates = [
+        ["xclip", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+        ["wl-copy"],
+    ]
+    for cmd in candidates:
+        exe = shutil.which(cmd[0])
+        if not exe:
+            continue
+        try:
+            proc = subprocess.run(
+                [exe] + cmd[1:],
+                input=text,
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                timeout=3,
+                env=env,
+            )
+            if proc.returncode == 0:
+                return True, cmd[0]
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False, "clipboard_tool_unavailable"
+
+
+def _read_clipboard() -> Tuple[str, str]:
+    """Read text from X11/Wayland clipboard using detect_display_env() so SSH/CLI sessions work."""
+    env = web_relay.detect_display_env()
+    if not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+        raise BridgeError("No X11 DISPLAY or WAYLAND_DISPLAY available; cannot read clipboard")
+
+    if env.get("WAYLAND_DISPLAY") and not env.get("DISPLAY"):
+        candidates = [
+            ["wl-paste"],
+            ["xclip", "-o", "-selection", "clipboard"],
+            ["xsel", "-ob"],
+        ]
+    else:
+        candidates = [
+            ["xclip", "-o", "-selection", "clipboard"],
+            ["xsel", "-ob"],
+            ["wl-paste"],
+        ]
+
+    saw_tool = False
+    saw_empty = False
+    last_err = ""
+    for cmd in candidates:
+        exe = shutil.which(cmd[0])
+        if not exe:
+            continue
+        saw_tool = True
+        try:
+            proc = subprocess.run(
+                [exe] + cmd[1:],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                env=env,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            last_err = str(exc)
+            continue
+        if proc.returncode == 0:
+            if (proc.stdout or "").strip():
+                return proc.stdout, cmd[0]
+            saw_empty = True
+        else:
+            err_txt = (proc.stderr or "").strip()
+            if err_txt:
+                last_err = err_txt
+
+    if saw_empty:
+        raise BridgeError("Clipboard is empty")
+    if not saw_tool:
+        raise BridgeError("No clipboard utility found (install xclip, xsel, or wl-clipboard)")
+    raise BridgeError(f"Failed to read clipboard: {last_err or 'clipboard unavailable'}")
+
+
+def _relay_via_local_llm(
+    task_id: str,
+    prompt_text: str,
+    llm_url: str,
+    llm_model: str,
+    timeout: int,
+) -> str:
+    payload = {
+        "model": llm_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are an engineering and research assistant executing an offloaded AGY bridge task. "
+                    "Be concise, factual, cite exact file paths/symbols from the prompt, and never invent outputs."
+                ),
+            },
+            {"role": "user", "content": prompt_text},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 2048,
+    }
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        llm_url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with _loopback_opener().open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:400]
+        raise BridgeError(f"local-llm HTTP {exc.code}: {err_body}") from exc
+    except Exception as exc:
+        raise BridgeError(f"local-llm request failed ({llm_url}): {exc}") from exc
+
+    try:
+        parsed = json.loads(raw)
+        content = parsed["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+        raise BridgeError(f"Unexpected local-llm response format: {exc}") from exc
+
+    content = str(content or "").strip()
+    if not content:
+        raise BridgeError("local-llm returned empty completion content")
+
+    header = (
+        f"# Result: {task_id}\n\n"
+        f"- **Channel**: `local-llm`\n"
+        f"- **Model**: `{llm_model}`\n"
+        f"- **Cloud Tokens Used**: `0`\n"
+        f"- **Completed At**: `{_utc_now_iso()}`\n\n"
+        "---\n\n"
+    )
+    return header + content + "\n"
+
+
+def _build_drive_quick_prompt(task_id: str, inbox_meta: Dict[str, Any]) -> str:
+    repo = inbox_meta.get("repo")
+    title = inbox_meta.get("title") or task_id
+    snapshot_hint = (
+        f" and `@Google Drive AGY_GEMINI_BRIDGE/04_SNAPSHOTS/{repo}/`"
+        if repo
+        else ""
+    )
+    return (
+        f"Use @Google Drive to read `AGY_GEMINI_BRIDGE/01_INBOX/{task_id}.md`{snapshot_hint}. "
+        f"Execute task `{task_id}` ({title}) per `AGY_GEMINI_BRIDGE/00_STATE/PROTOCOL.md`. "
+        f"Begin your response with `# Result: {task_id}` and save/return Markdown for "
+        f"`AGY_GEMINI_BRIDGE/02_OUTBOX/{task_id}.result.md`."
+    )
+
+
+def _relay_via_cdp(
+    task_id: str,
+    prompt_text: str,
+    cdp_url: str,
+    timeout: int,
+    model: str = "4 Neon",
+    thinking: str = "High",
+    gem_url: Optional[str] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    if not _playwright_available():
+        raise BridgeError("Playwright is not installed; install playwright or use --mode bundle")
+    if not _is_cdp_reachable(cdp_url):
+        raise BridgeError(
+            f"CDP endpoint {cdp_url} is not reachable. Run `agy-bridge browser start` "
+            "or use --mode local-llm / --mode bundle."
+        )
+
+    try:
+        cdp_res = web_relay.relay_via_web_gemini(
+            task_id=task_id,
+            prompt_text=prompt_text,
+            cdp_url=cdp_url,
+            model=model,
+            thinking=thinking,
+            timeout=timeout,
+            gem_url=gem_url,
+            skip_cdp_probe=True,
+        )
+    except web_relay.WebRelayError as exc:
+        raise BridgeError(str(exc)) from exc
+
+    raw_md = str(cdp_res.get("result_md") or "").strip()
+    if raw_md.startswith(f"# Result: {task_id}"):
+        full_md = raw_md + "\n"
+    else:
+        header = (
+            f"# Result: {task_id}\n\n"
+            f"- **Channel**: `cdp`\n"
+            f"- **Endpoint**: `{cdp_url}`\n"
+            f"- **Model**: `{cdp_res.get('selected_model', model)}`\n"
+            f"- **Fallback Used**: `{cdp_res.get('fallback_used', False)}`\n"
+            f"- **Latency**: `{cdp_res.get('latency_s', 0.0)}s`\n"
+            f"- **Completed At**: `{_utc_now_iso()}`\n\n"
+            "---\n\n"
+        )
+        full_md = header + raw_md + "\n"
+    return full_md, cdp_res
+
+
+def _resolve_relay_snapshot_path(
+    root: Path,
+    task_id: str,
+    inbox_meta: Dict[str, Any],
+) -> Optional[Path]:
+    """Return path to sanitized snapshot attachment (.txt slot if active, else SNAPSHOT.md)."""
+    slots_dir = root / "06_GEM_SLOTS"
+    active_task_slot = slots_dir / "02_ACTIVE_TASK.txt"
+    code_slot = slots_dir / "03_CODE_SNAPSHOT.txt"
+    if active_task_slot.is_file() and code_slot.is_file():
+        try:
+            active_txt = active_task_slot.read_text(encoding="utf-8", errors="replace")
+            snap_txt = code_slot.read_text(encoding="utf-8", errors="replace")
+            if (
+                task_id in active_txt
+                and snap_txt.strip()
+                and snap_txt != GEM_IDLE_PLACEHOLDERS["03_CODE_SNAPSHOT.txt"]
+            ):
+                return code_slot
+        except OSError:
+            pass
+
+    repo_name = inbox_meta.get("repo")
+    if isinstance(repo_name, str) and repo_name.strip():
+        snaps_base = root / "04_SNAPSHOTS"
+        safe_repo = re.sub(r"[^A-Za-z0-9._-]+", "_", repo_name.strip()).strip("_")
+        if safe_repo:
+            candidate = snaps_base / safe_repo / "SNAPSHOT.md"
+            _ensure_within(snaps_base, candidate)
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+    return None
+
+
+def _build_harness_task_text(prompt_text: str, snapshot_path: Optional[Path]) -> str:
+    """Keep prompt concise when snapshot_path is attached as a file upload."""
+    if snapshot_path is None:
+        return prompt_text
+    return re.sub(
+        r"## Sanitized Repository Context\n\n[\s\S]*?(?=\n## (?:Extra Context|Output Contract)\b|$)",
+        f"## Sanitized Repository Context\n\n(Attached as file `{snapshot_path.name}`.)\n\n",
+        prompt_text,
+        count=1,
+    )
+
+
+def _relay_via_browser_harness(
+    task_id: str,
+    task_text: str,
+    snapshot_path: Optional[Path],
+    gemini_url: str,
+    model: str = "4 Neon",
+    thinking: str = "High",
+    timeout: int = 240,
+) -> Tuple[str, Dict[str, Any]]:
+    if not hasattr(web_relay, "relay_via_browser_harness"):
+        raise BridgeError("web_relay.relay_via_browser_harness is not available")
+    try:
+        res = web_relay.relay_via_browser_harness(
+            task_id=task_id,
+            task_text=task_text,
+            snapshot_path=snapshot_path,
+            gemini_url=gemini_url,
+            model=model,
+            thinking=thinking,
+            timeout=timeout,
+        )
+    except web_relay.WebRelayError as exc:
+        raise BridgeError(str(exc)) from exc
+
+    raw_md = str(res.get("result_md") or "").strip()
+    if raw_md.startswith(f"# Result: {task_id}"):
+        full_md = raw_md + "\n"
+    else:
+        header = (
+            f"# Result: {task_id}\n\n"
+            f"- **Channel**: `browser-harness`\n"
+            f"- **Gemini URL**: `{gemini_url}`\n"
+            f"- **Model**: `{res.get('selected_model', model)}`\n"
+            f"- **Fallback Used**: `{res.get('fallback_used', False)}`\n"
+            f"- **Latency**: `{res.get('latency_s', 0.0)}s`\n"
+            f"- **Completed At**: `{_utc_now_iso()}`\n\n"
+            "---\n\n"
+        )
+        full_md = header + raw_md + "\n"
+    return full_md, res
+
+
+def _reset_dynamic_gem_slots(root: Path, remote: str, sync: bool) -> List[Path]:
+    """Reset dynamic 06_GEM_SLOTS files (02..05) back to idle placeholders."""
+    gem_slots_dir = root / "06_GEM_SLOTS"
+    gem_slots_dir.mkdir(parents=True, exist_ok=True)
+    reset_paths: List[Path] = []
+    for slot_name in GEM_DYNAMIC_SLOT_FILES:
+        slot_path = gem_slots_dir / slot_name
+        _atomic_write_text(slot_path, GEM_IDLE_PLACEHOLDERS[slot_name])
+        reset_paths.append(slot_path)
+    if sync:
+        _rclone_mkdir(f"{remote}/06_GEM_SLOTS")
+        for slot_path in reset_paths:
+            _rclone_copyto(str(slot_path), f"{remote}/06_GEM_SLOTS/{slot_path.name}")
+    return reset_paths
+
+
+def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
+    root = resolve_bridge_root(args.bridge_root)
+    remote = resolve_remote(args.remote)
+    sync = not args.no_sync
+    _ensure_local_dirs(root)
+
+    protocol_path = root / "00_STATE" / "PROTOCOL.md"
+    lease_path = root / "00_STATE" / "LEASE.json"
+    manifest_path = root / "00_STATE" / "MANIFEST.json"
+    scheduled_path = root / "05_SCHEDULED" / "SCHEDULED_TEMPLATES.md"
+    gem_slots_dir = root / "06_GEM_SLOTS"
+
+    if sync:
+        for d in BUS_DIRS:
+            _rclone_mkdir(f"{remote}/{d}")
+        if not args.force:
+            _rclone_pull_if_newer(f"{remote}/00_STATE/LEASE.json", lease_path)
+            _rclone_pull_if_newer(f"{remote}/00_STATE/MANIFEST.json", manifest_path)
+
+    _atomic_write_text(protocol_path, PROTOCOL_MD)
+    if args.force or not lease_path.is_file():
+        _atomic_write_json(lease_path, _default_lease())
+    if args.force or not manifest_path.is_file():
+        _atomic_write_json(manifest_path, _default_manifest())
+    _atomic_write_text(scheduled_path, SCHEDULED_TEMPLATES_MD)
+
+    gem_protocol_path = gem_slots_dir / "01_PROTOCOL.txt"
+    _atomic_write_text(gem_protocol_path, PROTOCOL_MD)
+    gem_slot_paths: List[Path] = [gem_protocol_path]
+    for slot_name in GEM_DYNAMIC_SLOT_FILES:
+        slot_path = gem_slots_dir / slot_name
+        if args.force or not slot_path.is_file():
+            _atomic_write_text(slot_path, GEM_IDLE_PLACEHOLDERS[slot_name])
+        gem_slot_paths.append(slot_path)
+
+    if sync:
+        _rclone_copy_dir(root / "00_STATE", f"{remote}/00_STATE")
+        _rclone_copyto(str(scheduled_path), f"{remote}/05_SCHEDULED/SCHEDULED_TEMPLATES.md")
+        for slot_path in gem_slot_paths:
+            _rclone_copyto(str(slot_path), f"{remote}/06_GEM_SLOTS/{slot_path.name}")
+
+    return {
+        "status": "OK",
+        "command": "init",
+        "bridge_root": str(root),
+        "remote": remote,
+        "synced": sync,
+        "folders": [str(root / d) for d in BUS_DIRS],
+        "scheduled_templates": str(scheduled_path),
+        "gem_slots": [str(p) for p in gem_slot_paths],
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> Dict[str, Any]:
+    root = resolve_bridge_root(args.bridge_root)
+    remote = resolve_remote(args.remote)
+    sync = not args.no_sync
+    _ensure_local_dirs(root)
+
+    lease_path = root / "00_STATE" / "LEASE.json"
+    manifest_path = root / "00_STATE" / "MANIFEST.json"
+    if sync:
+        _rclone_pull_if_newer(f"{remote}/00_STATE/LEASE.json", lease_path)
+        _rclone_pull_if_newer(f"{remote}/00_STATE/MANIFEST.json", manifest_path)
+
+    lease = _read_json(lease_path, default=_default_lease())
+    manifest = _read_json(manifest_path, default=_default_manifest())
+    inbox_tasks = sorted(p.stem for p in (root / "01_INBOX").glob("*.md"))
+    outbox_results = sorted(p.name for p in (root / "02_OUTBOX").glob("*.result.md"))
+
+    return {
+        "status": "OK",
+        "command": "status",
+        "bridge_root": str(root),
+        "remote": remote,
+        "synced": sync,
+        "lease": lease,
+        "manifest_summary": {
+            "total_tasks": manifest.get("total_tasks", 0),
+            "completed_tasks": manifest.get("completed_tasks", 0),
+            "cumulative_estimated_saved_tokens": manifest.get("cumulative_estimated_saved_tokens", 0),
+        },
+        "pending_inbox": inbox_tasks,
+        "pending_outbox": outbox_results,
+    }
+
+
+def cmd_unlock(args: argparse.Namespace) -> Dict[str, Any]:
+    root = resolve_bridge_root(args.bridge_root)
+    remote = resolve_remote(args.remote)
+    sync = not args.no_sync
+    _ensure_local_dirs(root)
+
+    with _bridge_state_lock(root):
+        lease_path = root / "00_STATE" / "LEASE.json"
+        prev = _read_json(lease_path, default=_default_lease())
+        new_lease = _default_lease()
+        new_lease["previous_holder"] = prev.get("holder")
+        new_lease["previous_task_id"] = prev.get("task_id")
+        new_lease["unlocked_at"] = _utc_now_iso()
+        new_lease["unlock_reason"] = args.reason or "manual_unlock"
+        _atomic_write_json(lease_path, new_lease)
+
+        if sync:
+            _rclone_mkdir(f"{remote}/00_STATE")
+            _rclone_copyto(str(lease_path), f"{remote}/00_STATE/LEASE.json")
+
+        reset_paths = _reset_dynamic_gem_slots(root, remote, sync)
+
+    return {
+        "status": "OK",
+        "command": "unlock",
+        "bridge_root": str(root),
+        "remote": remote,
+        "synced": sync,
+        "lease": new_lease,
+        "gem_slots_reset": [str(p) for p in reset_paths],
+    }
+
+
+def cmd_pack(args: argparse.Namespace) -> Dict[str, Any]:
+    root = resolve_bridge_root(args.bridge_root)
+    remote = resolve_remote(args.remote)
+    sync = not args.no_sync
+    _ensure_local_dirs(root)
+
+    with _bridge_state_lock(root):
+        lease_path = root / "00_STATE" / "LEASE.json"
+        manifest_path = root / "00_STATE" / "MANIFEST.json"
+        if sync:
+            _rclone_pull_if_newer(f"{remote}/00_STATE/LEASE.json", lease_path)
+            _rclone_pull_if_newer(f"{remote}/00_STATE/MANIFEST.json", manifest_path)
+
+        lease = _read_json(lease_path, default=_default_lease())
+        holder = lease.get("holder", "idle")
+        if holder != "idle" and not args.force:
+            raise BridgeError(
+                f"Lease is currently held by '{holder}' for task '{lease.get('task_id')}'. "
+                "Run `agy-bridge collect --task-id ...` or `agy-bridge unlock` first (or pass --force)."
+            )
+
+        snapshot_res = None
+        repo_name: Optional[str] = None
+        snapshot_text = ""
+        diff_text = ""
+        extra_text = ""
+        snapshot_bytes = 0
+        diff_bytes = 0
+        redaction_count = 0
+
+        if args.project:
+            snapshot_res = build_clean_snapshot(
+                project_dir=Path(args.project),
+                snapshots_root=root / "04_SNAPSHOTS",
+                file_specs=args.files,
+                include_diff=args.diff,
+                max_snapshot_kb=args.max_snapshot_kb,
+            )
+            repo_name = snapshot_res.repo_name
+            snapshot_text = snapshot_res.snapshot_text
+            diff_text = snapshot_res.diff_text
+            snapshot_bytes = snapshot_res.snapshot_bytes
+            diff_bytes = snapshot_res.diff_bytes
+            redaction_count = snapshot_res.redaction_count
+        elif args.files or args.diff:
+            raise BridgeError("--files and --diff require --project <repo_dir>")
+
+        extra_context_arg = getattr(args, "extra_context", None)
+        if extra_context_arg:
+            extra_path = Path(extra_context_arg).expanduser()
+            if not extra_path.is_file():
+                raise BridgeError(f"Extra context file not found: {extra_path}")
+            candidates_to_check = [extra_path.name, extra_path.resolve().name]
+            if not extra_path.is_absolute():
+                candidates_to_check.append(str(extra_context_arg))
+            for candidate_rel in candidates_to_check:
+                excluded, reason = is_excluded_rel_path(candidate_rel)
+                if excluded:
+                    raise BridgeError(
+                        f"Extra context file rejected by sanitizer ({reason}): {extra_path}"
+                    )
+            extra_raw_bytes = extra_path.read_bytes()
+            if is_binary_bytes(extra_raw_bytes):
+                raise BridgeError(
+                    f"Extra context file appears binary and is rejected by sanitizer: {extra_path}"
+                )
+            raw_extra = extra_raw_bytes.decode("utf-8")
+            extra_text, extra_redactions = redact_text(raw_extra)
+            redaction_count += extra_redactions
+
+        task_id = _validate_task_id(_generate_task_id(args.type))
+        redacted_instructions, instr_redactions = redact_text(args.instructions)
+        redaction_count += instr_redactions
+
+        synthetic = bool(getattr(args, "synthetic", False))
+
+        # Preliminary size to compute estimated saved tokens.
+        prelim_doc = _build_inbox_document(
+            task_id=task_id,
+            task_type=args.type,
+            title=args.title,
+            model=args.model,
+            thinking=args.thinking,
+            instructions=redacted_instructions,
+            estimated_saved_tokens=0,
+            repo_name=repo_name,
+            snapshot_text=snapshot_text,
+            diff_text=diff_text,
+            extra_text=extra_text,
+            synthetic=synthetic,
+        )
+        est_saved = _estimate_saved_tokens(
+            snapshot_bytes=snapshot_bytes,
+            diff_bytes=diff_bytes,
+            inbox_bytes=len(prelim_doc.encode("utf-8")),
+            task_type=args.type,
+            context_text=prelim_doc,
+        )
+        inbox_doc = _build_inbox_document(
+            task_id=task_id,
+            task_type=args.type,
+            title=args.title,
+            model=args.model,
+            thinking=args.thinking,
+            instructions=redacted_instructions,
+            estimated_saved_tokens=est_saved,
+            repo_name=repo_name,
+            snapshot_text=snapshot_text,
+            diff_text=diff_text,
+            extra_text=extra_text,
+            synthetic=synthetic,
+        )
+
+        # Acquire transient agy lock, write inbox + 06_GEM_SLOTS, then hand off lease to gemini.
+        now_iso = _utc_now_iso()
+        agy_lease = {
+            "version": BRIDGE_VERSION,
+            "holder": "agy",
+            "task_id": task_id,
+            "task_type": args.type,
+            "model": args.model,
+            "thinking": args.thinking,
+            "locked_at": now_iso,
+            "updated_at": now_iso,
+            "forced_override": bool(args.force and holder != "idle"),
+            "note": "Packing task into 01_INBOX and 06_GEM_SLOTS",
+        }
+        _atomic_write_json(lease_path, agy_lease)
+
+        inbox_path = _ensure_within(root / "01_INBOX", root / "01_INBOX" / f"{task_id}.md")
+        _atomic_write_text(inbox_path, inbox_doc)
+
+        has_snapshot = bool(snapshot_text.strip())
+        has_diff = bool(diff_text.strip())
+        has_extra = bool(extra_text.strip())
+
+        gem_slots_dir = root / "06_GEM_SLOTS"
+        gem_protocol_path = gem_slots_dir / "01_PROTOCOL.txt"
+        protocol_created = not gem_protocol_path.is_file()
+        if protocol_created:
+            _atomic_write_text(gem_protocol_path, PROTOCOL_MD)
+
+        active_task_slot_text = _build_active_task_slot(
+            task_id=task_id,
+            task_type=args.type,
+            title=args.title,
+            model=args.model,
+            thinking=args.thinking,
+            instructions=redacted_instructions,
+            estimated_saved_tokens=est_saved,
+            repo_name=repo_name,
+            has_snapshot=has_snapshot,
+            has_diff=has_diff,
+            has_extra=has_extra,
+            synthetic=synthetic,
+        )
+        slot_contents = {
+            "02_ACTIVE_TASK.txt": active_task_slot_text if active_task_slot_text.endswith("\n") else active_task_slot_text + "\n",
+            "03_CODE_SNAPSHOT.txt": (
+                (snapshot_text if snapshot_text.endswith("\n") else snapshot_text + "\n")
+                if has_snapshot
+                else GEM_IDLE_PLACEHOLDERS["03_CODE_SNAPSHOT.txt"]
+            ),
+            "04_LATEST_DIFF.txt": (
+                (diff_text if diff_text.endswith("\n") else diff_text + "\n")
+                if has_diff
+                else "(no diff requested)\n"
+            ),
+            "05_CONTEXT_EXTRA.txt": (
+                (extra_text if extra_text.endswith("\n") else extra_text + "\n")
+                if has_extra
+                else GEM_IDLE_PLACEHOLDERS["05_CONTEXT_EXTRA.txt"]
+            ),
+        }
+        updated_slot_paths: List[Path] = []
+        for slot_name in GEM_DYNAMIC_SLOT_FILES:
+            slot_path = gem_slots_dir / slot_name
+            _atomic_write_text(slot_path, slot_contents[slot_name])
+            updated_slot_paths.append(slot_path)
+
+        gemini_lease = dict(agy_lease)
+        gemini_lease["holder"] = "gemini"
+        gemini_lease["updated_at"] = _utc_now_iso()
+        gemini_lease["note"] = "Waiting for Gemini / relay to write 02_OUTBOX/<taskId>.result.md"
+        _atomic_write_json(lease_path, gemini_lease)
+
+        if sync:
+            for sub in ("00_STATE", "01_INBOX", "04_SNAPSHOTS", "06_GEM_SLOTS"):
+                _rclone_mkdir(f"{remote}/{sub}")
+            if snapshot_res and snapshot_res.snapshot_dir:
+                _rclone_copy_dir(
+                    snapshot_res.snapshot_dir,
+                    f"{remote}/04_SNAPSHOTS/{snapshot_res.repo_name}",
+                )
+            _rclone_copyto(str(inbox_path), f"{remote}/01_INBOX/{task_id}.md")
+            if protocol_created:
+                _rclone_copyto(str(gem_protocol_path), f"{remote}/06_GEM_SLOTS/01_PROTOCOL.txt")
+            for slot_path in updated_slot_paths:
+                _rclone_copyto(str(slot_path), f"{remote}/06_GEM_SLOTS/{slot_path.name}")
+            _rclone_copyto(str(lease_path), f"{remote}/00_STATE/LEASE.json")
+
+        inbox_bytes = len(inbox_doc.encode("utf-8"))
+        _record_telemetry_event(
+            root,
+            event_type="pack",
+            task_id=task_id,
+            task_type=args.type,
+            repo_name=repo_name or "",
+            channel="pack",
+            web_model=args.model,
+            thinking_level=args.thinking,
+            raw_input_bytes=inbox_bytes,
+            raw_input_tokens_est=_estimate_text_tokens(inbox_doc),
+            condensed_result_bytes=0,
+            condensed_result_tokens_est=0,
+            latency_s=0.0,
+            status="ok",
+            synthetic=synthetic,
+            note=args.title,
+        )
+
+        web_gemini_prompt = _build_web_gemini_prompt(
+            task_id=task_id,
+            title=args.title,
+            has_snapshot=has_snapshot,
+            has_diff=has_diff,
+            has_extra=has_extra,
+        )
+
+        return {
+            "status": "OK",
+            "command": "pack",
+            "taskId": task_id,
+            "type": args.type,
+            "title": args.title,
+            "model": args.model,
+            "thinking": args.thinking,
+            "synthetic": synthetic,
+            "inbox_path": str(inbox_path),
+            "snapshot_dir": str(snapshot_res.snapshot_dir) if snapshot_res and snapshot_res.snapshot_dir else None,
+            "included_files": len(snapshot_res.included_files) if snapshot_res else 0,
+            "excluded_files": len(snapshot_res.excluded_files) if snapshot_res else 0,
+            "extra_context_bytes": len(extra_text.encode("utf-8")) if has_extra else 0,
+            "redaction_count": redaction_count,
+            "estimated_saved_tokens": est_saved,
+            "synced": sync,
+            "gem_slots_updated": [str(p) for p in updated_slot_paths],
+            "web_gemini_prompt": web_gemini_prompt,
+            "lease": gemini_lease,
+            "next_steps": [
+                f"agy-bridge relay --task-id {task_id} --mode auto",
+                f"agy-bridge pull-doc --task-id {task_id} --latest --collect",
+                f"agy-bridge submit --task-id {task_id} --clipboard",
+                f"agy-bridge collect --task-id {task_id}",
+            ],
+        }
+
+
+def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
+    root = resolve_bridge_root(args.bridge_root)
+    remote = resolve_remote(args.remote)
+    sync = not args.no_sync
+    _ensure_local_dirs(root)
+
+    task_id = _validate_task_id(args.task_id)
+    inbox_path = _ensure_within(root / "01_INBOX", root / "01_INBOX" / f"{task_id}.md")
+    if not inbox_path.is_file() and sync:
+        _rclone_pull_if_newer(f"{remote}/01_INBOX/{task_id}.md", inbox_path)
+    if not inbox_path.is_file():
+        raise BridgeError(f"Inbox task not found: {inbox_path}")
+
+    prompt_text = inbox_path.read_text(encoding="utf-8")
+    inbox_meta = _parse_inbox_meta(prompt_text)
+    target_model = getattr(args, "model", None) or inbox_meta.get("model") or "4 Neon"
+    target_thinking = getattr(args, "thinking", None) or inbox_meta.get("thinking") or "High"
+    gem_url = getattr(args, "gem_url", None)
+    is_synthetic = bool(getattr(args, "synthetic", False) or inbox_meta.get("synthetic", False))
+    prompt_chars = len(prompt_text)
+    raw_bytes = len(prompt_text.encode("utf-8"))
+    raw_tokens_est = _estimate_text_tokens(prompt_text)
+
+    selected_mode = args.mode
+    auto_reason = ""
+    if selected_mode == "auto":
+        if _playwright_available() and _is_cdp_reachable(args.cdp_url):
+            selected_mode = "cdp"
+            auto_reason = "cdp_reachable"
+        elif hasattr(web_relay, "is_browser_harness_available") and web_relay.is_browser_harness_available():
+            selected_mode = "browser-harness"
+            auto_reason = "browser_harness_available"
+        elif prompt_chars <= MAX_LOCAL_LLM_PROMPT_CHARS and _is_local_llm_reachable(args.llm_url):
+            selected_mode = "local-llm"
+            auto_reason = "compact_prompt_local_llm"
+        else:
+            selected_mode = "bundle"
+            if prompt_chars > MAX_LOCAL_LLM_PROMPT_CHARS:
+                auto_reason = "cdp_unavailable_and_prompt_exceeds_max_local_llm_chars"
+            else:
+                auto_reason = "cdp_and_local_llm_unavailable"
+
+    outbox_path = _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}.result.md")
+    if selected_mode == "bundle":
+        copied, clip_tool = _try_copy_clipboard(prompt_text)
+        quick_prompt = _build_drive_quick_prompt(task_id, inbox_meta)
+        _record_telemetry_event(
+            root,
+            event_type="relay",
+            task_id=task_id,
+            task_type=str(inbox_meta.get("task_type") or ""),
+            repo_name=str(inbox_meta.get("repo") or ""),
+            channel="bundle",
+            web_model=str(target_model),
+            thinking_level=str(target_thinking),
+            raw_input_bytes=raw_bytes,
+            raw_input_tokens_est=raw_tokens_est,
+            condensed_result_bytes=0,
+            condensed_result_tokens_est=0,
+            latency_s=0.0,
+            status="bundle",
+            synthetic=is_synthetic,
+            note=auto_reason or "explicit_bundle",
+        )
+        return {
+            "status": "OK",
+            "command": "relay",
+            "mode": "bundle",
+            "taskId": task_id,
+            "inbox_path": str(inbox_path),
+            "clipboard_copied": copied,
+            "clipboard_tool": clip_tool,
+            "prompt_chars": prompt_chars,
+            "max_local_llm_prompt_chars": MAX_LOCAL_LLM_PROMPT_CHARS,
+            "auto_reason": auto_reason or "explicit_bundle",
+            "synthetic": is_synthetic,
+            "drive_quick_prompt": quick_prompt,
+            "bundle_text": prompt_text,
+            "next_step": f"Paste into gemini.google.com/app (or use drive_quick_prompt), then run: agy-bridge submit --task-id {task_id} --file -",
+        }
+
+    started_at = time.monotonic()
+    cdp_meta: Dict[str, Any] = {}
+    if selected_mode == "local-llm":
+        result_md = _relay_via_local_llm(
+            task_id=task_id,
+            prompt_text=prompt_text,
+            llm_url=args.llm_url,
+            llm_model=args.llm_model,
+            timeout=args.timeout,
+        )
+        latency_s = round(max(0.0, time.monotonic() - started_at), 3)
+        used_model = args.llm_model
+    elif selected_mode == "browser-harness":
+        snapshot_path = _resolve_relay_snapshot_path(root, task_id, inbox_meta)
+        task_text = _build_harness_task_text(prompt_text, snapshot_path)
+        harness_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", DEFAULT_GEMINI_APP_URL)
+        result_md, cdp_meta = _relay_via_browser_harness(
+            task_id=task_id,
+            task_text=task_text,
+            snapshot_path=snapshot_path,
+            gemini_url=harness_url,
+            model=str(target_model),
+            thinking=str(target_thinking),
+            timeout=args.timeout,
+        )
+        latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - started_at), 3))
+        used_model = str(cdp_meta.get("selected_model") or target_model)
+    elif selected_mode == "cdp":
+        result_md, cdp_meta = _relay_via_cdp(
+            task_id=task_id,
+            prompt_text=prompt_text,
+            cdp_url=args.cdp_url,
+            timeout=args.timeout,
+            model=str(target_model),
+            thinking=str(target_thinking),
+            gem_url=gem_url,
+        )
+        latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - started_at), 3))
+        used_model = str(cdp_meta.get("selected_model") or target_model)
+    else:
+        raise BridgeError(f"Unsupported relay mode: {selected_mode}")
+
+    _atomic_write_text(outbox_path, result_md)
+    if sync:
+        _rclone_mkdir(f"{remote}/02_OUTBOX")
+        _rclone_copyto(str(outbox_path), f"{remote}/02_OUTBOX/{task_id}.result.md")
+
+    res_bytes = len(result_md.encode("utf-8"))
+    _record_telemetry_event(
+        root,
+        event_type="relay",
+        task_id=task_id,
+        task_type=str(inbox_meta.get("task_type") or ""),
+        repo_name=str(inbox_meta.get("repo") or ""),
+        channel=selected_mode,
+        web_model=used_model,
+        thinking_level=str(target_thinking),
+        raw_input_bytes=raw_bytes,
+        raw_input_tokens_est=raw_tokens_est,
+        condensed_result_bytes=res_bytes,
+        condensed_result_tokens_est=_estimate_text_tokens(result_md),
+        latency_s=latency_s,
+        status="ok",
+        synthetic=is_synthetic,
+        note=f"fallback_used={cdp_meta.get('fallback_used', False)}" if cdp_meta else "",
+    )
+
+    payload: Dict[str, Any] = {
+        "status": "OK",
+        "command": "relay",
+        "mode": selected_mode,
+        "taskId": task_id,
+        "outbox_path": str(outbox_path),
+        "bytes": res_bytes,
+        "sha256": hashlib.sha256(result_md.encode("utf-8")).hexdigest(),
+        "latency_s": latency_s,
+        "selected_model": used_model,
+        "synthetic": is_synthetic,
+        "synced": sync,
+        "next_step": f"agy-bridge collect --task-id {task_id}",
+    }
+    if cdp_meta:
+        payload["fallback_used"] = bool(cdp_meta.get("fallback_used", False))
+    return payload
+
+
+def cmd_submit(args: argparse.Namespace) -> Dict[str, Any]:
+    root = resolve_bridge_root(args.bridge_root)
+    remote = resolve_remote(args.remote)
+    sync = not args.no_sync
+    _ensure_local_dirs(root)
+
+    task_id = _validate_task_id(args.task_id)
+    use_clipboard = bool(getattr(args, "clipboard", False))
+    file_arg = getattr(args, "file", None)
+    if use_clipboard and file_arg:
+        raise BridgeError("Specify either --file or --clipboard, not both")
+    if not use_clipboard and not file_arg:
+        raise BridgeError("Either --file or --clipboard is required")
+
+    clipboard_tool: Optional[str] = None
+    if use_clipboard:
+        content, clipboard_tool = _read_clipboard()
+        channel = "clipboard"
+        source = "clipboard"
+    elif file_arg == "-":
+        content = sys.stdin.read()
+        channel = "manual"
+        source = "stdin"
+    else:
+        src_path = Path(file_arg)
+        if not src_path.is_file():
+            raise BridgeError(f"Submit source file not found: {src_path}")
+        content = src_path.read_text(encoding="utf-8")
+        channel = "manual"
+        source = "file"
+
+    if not content.strip():
+        raise BridgeError("Submitted result content is empty")
+
+    inbox_path = _ensure_within(root / "01_INBOX", root / "01_INBOX" / f"{task_id}.md")
+    inbox_meta: Dict[str, Any] = {}
+    if inbox_path.is_file():
+        inbox_meta = _parse_inbox_meta(inbox_path.read_text(encoding="utf-8"))
+    is_synthetic = bool(getattr(args, "synthetic", False) or inbox_meta.get("synthetic", False))
+
+    outbox_path = _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}.result.md")
+    normalized = content if content.endswith("\n") else content + "\n"
+    _atomic_write_text(outbox_path, normalized)
+
+    if sync:
+        _rclone_mkdir(f"{remote}/02_OUTBOX")
+        _rclone_copyto(str(outbox_path), f"{remote}/02_OUTBOX/{task_id}.result.md")
+
+    encoded = normalized.encode("utf-8")
+    _record_telemetry_event(
+        root,
+        event_type="submit",
+        task_id=task_id,
+        task_type=str(inbox_meta.get("task_type") or ""),
+        repo_name=str(inbox_meta.get("repo") or ""),
+        channel=channel,
+        web_model=str(inbox_meta.get("model") or ""),
+        thinking_level=str(inbox_meta.get("thinking") or ""),
+        raw_input_bytes=0,
+        raw_input_tokens_est=0,
+        condensed_result_bytes=len(encoded),
+        condensed_result_tokens_est=_estimate_text_tokens(normalized),
+        latency_s=0.0,
+        status="ok",
+        synthetic=is_synthetic,
+    )
+
+    payload: Dict[str, Any] = {
+        "status": "OK",
+        "command": "submit",
+        "taskId": task_id,
+        "source": source,
+        "outbox_path": str(outbox_path),
+        "bytes": len(encoded),
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+        "synthetic": is_synthetic,
+        "synced": sync,
+        "next_step": f"agy-bridge collect --task-id {task_id}",
+    }
+    if clipboard_tool:
+        payload["clipboard_tool"] = clipboard_tool
+    return payload
+
+
+def _select_pull_doc_candidate(
+    candidates: List[Dict[str, Any]],
+    *,
+    task_id: str,
+    doc_name: Optional[str],
+    latest: bool,
+) -> Dict[str, Any]:
+    if not candidates:
+        raise BridgeError("No Markdown-exportable Google Docs found in search roots")
+
+    def _sort_key(item: Dict[str, Any]) -> Tuple[float, int]:
+        return (float(item.get("timestamp") or 0.0), -int(item.get("_root_idx", 0)))
+
+    if doc_name:
+        needle = doc_name.lower()
+        both = [c for c in candidates if task_id in c["name"] and needle in c["name"].lower()]
+        if both:
+            return max(both, key=_sort_key)
+        by_doc = [c for c in candidates if needle in c["name"].lower()]
+        if by_doc:
+            return max(by_doc, key=_sort_key)
+        raise BridgeError(f"No Google Doc matching --doc-name '{doc_name}' found")
+
+    by_task = [c for c in candidates if task_id in c["name"]]
+    if by_task:
+        return max(by_task, key=_sort_key)
+
+    if latest:
+        return max(candidates, key=_sort_key)
+
+    raise BridgeError(
+        f"No Google Doc matching task_id '{task_id}' found; pass --doc-name <substring> or --latest"
+    )
+
+
+def cmd_pull_doc(args: argparse.Namespace) -> Dict[str, Any]:
+    root = resolve_bridge_root(args.bridge_root)
+    remote = resolve_remote(args.remote)
+    sync = not args.no_sync
+    _ensure_local_dirs(root)
+
+    task_id = _validate_task_id(args.task_id)
+    doc_name = getattr(args, "doc_name", None)
+    latest = bool(getattr(args, "latest", False))
+    search_root_arg = getattr(args, "search_root", None)
+    do_collect = bool(getattr(args, "collect", False))
+    allow_unmatched = bool(getattr(args, "allow_unmatched_header", False))
+
+    if search_root_arg:
+        cleaned = search_root_arg.strip()
+        if not cleaned.endswith(":"):
+            cleaned = cleaned.rstrip("/")
+        _guard_rclone_arg(cleaned, "search-root")
+        search_roots = [cleaned]
+    else:
+        outbox_remote = f"{remote}/02_OUTBOX"
+        drive_root = _remote_drive_root(remote)
+        search_roots = [outbox_remote]
+        if drive_root and drive_root != outbox_remote:
+            search_roots.append(drive_root)
+
+    candidates: List[Dict[str, Any]] = []
+    for root_idx, target in enumerate(search_roots):
+        is_outbox_root = target.rstrip("/").endswith("/02_OUTBOX")
+        for item in _rclone_lsf_docs(target):
+            # Ignore already-normalized bridge outbox artifacts when scanning 02_OUTBOX.
+            if is_outbox_root and item["name"].endswith(".result.md"):
+                continue
+            enriched = dict(item)
+            enriched["_root_idx"] = root_idx
+            candidates.append(enriched)
+
+    selected = _select_pull_doc_candidate(
+        candidates,
+        task_id=task_id,
+        doc_name=doc_name,
+        latest=latest,
+    )
+
+    outbox_dir = root / "02_OUTBOX"
+    outbox_dir.mkdir(parents=True, exist_ok=True)
+    outbox_path = _ensure_within(outbox_dir, outbox_dir / f"{task_id}.result.md")
+    tmp_path = _ensure_within(
+        outbox_dir,
+        outbox_dir / f".{task_id}.{os.getpid()}.{uuid.uuid4().hex[:6]}.pull_doc.tmp",
+    )
+    try:
+        _guard_rclone_arg(selected["remote_path"], "source_doc")
+        _guard_rclone_arg(str(tmp_path), "tmp_path")
+        proc = _run_rclone([
+            "copyto",
+            selected["remote_path"],
+            str(tmp_path),
+            "--drive-export-formats",
+            "md",
+        ])
+        if proc.returncode != 0:
+            raise BridgeError(f"rclone copyto {selected['remote_path']} failed: {proc.stderr.strip()}")
+        if not tmp_path.is_file():
+            raise BridgeError(f"rclone copyto produced no file for {selected['remote_path']}")
+        raw_content = tmp_path.read_text(encoding="utf-8", errors="replace")
+        if not raw_content.strip():
+            raise BridgeError(f"Pulled Google Doc '{selected['name']}' is empty")
+        if not allow_unmatched:
+            normalized_for_header = raw_content.replace("\\_", "_")
+            header_re = re.compile(
+                rf"(?i)#\s*result\s*:\s*{re.escape(task_id)}(?![A-Za-z0-9_.-])"
+            )
+            if not header_re.search(normalized_for_header):
+                raise BridgeError(
+                    f"Pulled Google Doc '{selected['name']}' is missing '# Result: {task_id}' header "
+                    "(pass --allow-unmatched-header to override)."
+                )
+        normalized = raw_content if raw_content.endswith("\n") else raw_content + "\n"
+        _atomic_write_text(outbox_path, normalized)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    if sync:
+        _rclone_mkdir(f"{remote}/02_OUTBOX")
+        _rclone_copyto(str(outbox_path), f"{remote}/02_OUTBOX/{task_id}.result.md")
+
+    inbox_path = _ensure_within(root / "01_INBOX", root / "01_INBOX" / f"{task_id}.md")
+    inbox_meta: Dict[str, Any] = {}
+    if inbox_path.is_file():
+        inbox_meta = _parse_inbox_meta(inbox_path.read_text(encoding="utf-8"))
+    is_synthetic = bool(getattr(args, "synthetic", False) or inbox_meta.get("synthetic", False))
+
+    encoded = normalized.encode("utf-8")
+    _record_telemetry_event(
+        root,
+        event_type="submit",
+        task_id=task_id,
+        task_type=str(inbox_meta.get("task_type") or ""),
+        repo_name=str(inbox_meta.get("repo") or ""),
+        channel="web-gemini-export-doc",
+        web_model=str(inbox_meta.get("model") or ""),
+        thinking_level=str(inbox_meta.get("thinking") or ""),
+        raw_input_bytes=0,
+        raw_input_tokens_est=0,
+        condensed_result_bytes=len(encoded),
+        condensed_result_tokens_est=_estimate_text_tokens(normalized),
+        latency_s=0.0,
+        status="ok",
+        synthetic=is_synthetic,
+        note=selected["name"],
+    )
+
+    payload: Dict[str, Any] = {
+        "status": "OK",
+        "command": "pull-doc",
+        "taskId": task_id,
+        "source_doc": selected["remote_path"],
+        "doc_name": selected["name"],
+        "mod_time": selected["mod_time"],
+        "search_root": selected["search_root"],
+        "outbox_path": str(outbox_path),
+        "bytes": len(encoded),
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+        "channel": "web-gemini-export-doc",
+        "synthetic": is_synthetic,
+        "synced": sync,
+        "collected": False,
+        "next_step": f"agy-bridge collect --task-id {task_id}",
+    }
+
+    if do_collect:
+        collect_res = _collect_task(
+            root=root,
+            remote=remote,
+            sync=sync,
+            task_id=task_id,
+            min_chars=1,
+            synthetic=is_synthetic,
+            default_channel="web-gemini-export-doc",
+        )
+        payload["collected"] = True
+        payload["collect_result"] = collect_res
+        payload["archive_dir"] = collect_res["archive_dir"]
+        payload["result_path"] = collect_res["result_path"]
+        payload["lease"] = collect_res["lease"]
+        payload.pop("next_step", None)
+
+    return payload
+
+
+def _detect_result_channel_meta(result_text: str, default_channel: str) -> Tuple[str, str, float]:
+    channel = default_channel
+    model = ""
+    latency_s = 0.0
+    m_chan = re.search(r"^-\s+\*\*Channel\*\*:\s+`([^`]+)`", result_text, re.MULTILINE)
+    if m_chan:
+        channel = m_chan.group(1).strip()
+    m_model = re.search(r"^-\s+\*\*Model\*\*:\s+`([^`]+)`", result_text, re.MULTILINE)
+    if m_model:
+        model = m_model.group(1).strip()
+    m_lat = re.search(r"^-\s+\*\*Latency\*\*:\s+`([0-9.]+)s`", result_text, re.MULTILINE)
+    if m_lat:
+        try:
+            latency_s = float(m_lat.group(1))
+        except ValueError:
+            latency_s = 0.0
+    return channel, model, latency_s
+
+
+def _collect_task(
+    root: Path,
+    remote: str,
+    sync: bool,
+    task_id: str,
+    *,
+    min_chars: int = 1,
+    synthetic: bool = False,
+    default_channel: str = "manual",
+) -> Dict[str, Any]:
+    task_id = _validate_task_id(task_id)
+    with _bridge_state_lock(root):
+        inbox_path = _ensure_within(root / "01_INBOX", root / "01_INBOX" / f"{task_id}.md")
+        outbox_path = _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}.result.md")
+        lease_path = root / "00_STATE" / "LEASE.json"
+        manifest_path = root / "00_STATE" / "MANIFEST.json"
+
+        if sync:
+            _rclone_pull_if_newer(f"{remote}/02_OUTBOX/{task_id}.result.md", outbox_path)
+            _rclone_pull_if_newer(f"{remote}/01_INBOX/{task_id}.md", inbox_path)
+            _rclone_pull_if_newer(f"{remote}/00_STATE/MANIFEST.json", manifest_path)
+            _rclone_pull_if_newer(f"{remote}/00_STATE/LEASE.json", lease_path)
+
+        if not outbox_path.is_file():
+            raise BridgeError(f"Outbox result not found: {outbox_path}")
+        result_text = outbox_path.read_text(encoding="utf-8")
+        if len(result_text.strip()) < max(1, int(min_chars)):
+            raise BridgeError(
+                f"Outbox result {outbox_path} is too short ({len(result_text.strip())} chars < {min_chars})"
+            )
+
+        inbox_meta: Dict[str, Any] = {}
+        inbox_text = ""
+        if inbox_path.is_file():
+            inbox_text = inbox_path.read_text(encoding="utf-8")
+            inbox_meta = _parse_inbox_meta(inbox_text)
+
+        is_synthetic = bool(synthetic or inbox_meta.get("synthetic", False))
+
+        archive_dir = _ensure_within(root / "03_ARCHIVE", root / "03_ARCHIVE" / task_id)
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        archived_result = _ensure_within(archive_dir, archive_dir / f"{task_id}.result.md")
+        _atomic_write_text(archived_result, result_text)
+        if inbox_path.is_file():
+            archived_inbox = _ensure_within(archive_dir, archive_dir / f"{task_id}.md")
+            _atomic_write_text(archived_inbox, inbox_text)
+            inbox_path.unlink()
+        outbox_path.unlink()
+
+        result_bytes = result_text.encode("utf-8")
+        result_sha256 = hashlib.sha256(result_bytes).hexdigest()
+        est_saved = int(inbox_meta.get("estimated_saved_tokens") or 4000)
+
+        manifest = _read_json(manifest_path, default=_default_manifest())
+        tasks: List[Dict[str, Any]] = list(manifest.get("tasks") or [])
+        existing_idx = next((i for i, item in enumerate(tasks) if item.get("task_id") == task_id), None)
+        entry = {
+            "task_id": task_id,
+            "task_type": inbox_meta.get("task_type", "unknown"),
+            "title": inbox_meta.get("title", task_id),
+            "model": inbox_meta.get("model"),
+            "thinking": inbox_meta.get("thinking"),
+            "repo": inbox_meta.get("repo"),
+            "status": "completed",
+            "synthetic": is_synthetic,
+            "estimated_saved_tokens": est_saved,
+            "result_bytes": len(result_bytes),
+            "result_sha256": result_sha256,
+            "packed_at": inbox_meta.get("packed_at"),
+            "collected_at": _utc_now_iso(),
+        }
+        if existing_idx is not None:
+            tasks[existing_idx] = entry
+        else:
+            tasks.append(entry)
+
+        cumulative_saved = sum(int(t.get("estimated_saved_tokens") or 0) for t in tasks)
+        manifest["version"] = BRIDGE_VERSION
+        manifest["updated_at"] = _utc_now_iso()
+        manifest["total_tasks"] = len(tasks)
+        manifest["completed_tasks"] = sum(1 for t in tasks if t.get("status") == "completed")
+        manifest["cumulative_estimated_saved_tokens"] = cumulative_saved
+        manifest["tasks"] = tasks
+        _atomic_write_json(manifest_path, manifest)
+
+        lease = _read_json(lease_path, default=_default_lease())
+        lease_released = lease.get("task_id") == task_id
+        if lease_released:
+            idle_lease = _default_lease()
+            idle_lease["last_task_id"] = task_id
+            _atomic_write_json(lease_path, idle_lease)
+            lease = idle_lease
+            _reset_dynamic_gem_slots(root, remote, sync=False)
+
+        if sync:
+            _rclone_mkdir(f"{remote}/03_ARCHIVE/{task_id}")
+            _rclone_copy_dir(archive_dir, f"{remote}/03_ARCHIVE/{task_id}")
+            _rclone_copyto(str(manifest_path), f"{remote}/00_STATE/MANIFEST.json")
+            if lease_released:
+                _rclone_copyto(str(lease_path), f"{remote}/00_STATE/LEASE.json")
+                _rclone_mkdir(f"{remote}/06_GEM_SLOTS")
+                for slot_name in GEM_DYNAMIC_SLOT_FILES:
+                    _rclone_copyto(
+                        str(root / "06_GEM_SLOTS" / slot_name),
+                        f"{remote}/06_GEM_SLOTS/{slot_name}",
+                    )
+            _rclone_delete_if_exists(f"{remote}/01_INBOX/{task_id}.md")
+            _rclone_delete_if_exists(f"{remote}/02_OUTBOX/{task_id}.result.md")
+
+        detected_channel, detected_model, detected_latency = _detect_result_channel_meta(
+            result_text, default_channel
+        )
+        raw_input_bytes = len(inbox_text.encode("utf-8")) if inbox_text else 0
+        raw_input_tokens = _estimate_text_tokens(inbox_text) if inbox_text else max(0, est_saved // 4)
+        _record_telemetry_event(
+            root,
+            event_type="collect",
+            task_id=task_id,
+            task_type=str(inbox_meta.get("task_type") or ""),
+            repo_name=str(inbox_meta.get("repo") or ""),
+            channel=detected_channel,
+            web_model=detected_model or str(inbox_meta.get("model") or ""),
+            thinking_level=str(inbox_meta.get("thinking") or ""),
+            raw_input_bytes=raw_input_bytes,
+            raw_input_tokens_est=raw_input_tokens,
+            condensed_result_bytes=len(result_bytes),
+            condensed_result_tokens_est=_estimate_text_tokens(result_text),
+            latency_s=detected_latency,
+            status="ok",
+            synthetic=is_synthetic,
+        )
+
+        return {
+            "status": "OK",
+            "command": "collect",
+            "taskId": task_id,
+            "archive_dir": str(archive_dir),
+            "result_path": str(archived_result),
+            "result_bytes": len(result_bytes),
+            "result_sha256": result_sha256,
+            "estimated_saved_tokens": est_saved,
+            "cumulative_estimated_saved_tokens": cumulative_saved,
+            "synthetic": is_synthetic,
+            "synced": sync,
+            "lease": lease,
+            "lease_released": lease_released,
+        }
+
+
+def cmd_collect(args: argparse.Namespace) -> Dict[str, Any]:
+    root = resolve_bridge_root(args.bridge_root)
+    remote = resolve_remote(args.remote)
+    sync = not args.no_sync
+    _ensure_local_dirs(root)
+    return _collect_task(
+        root=root,
+        remote=remote,
+        sync=sync,
+        task_id=args.task_id,
+        min_chars=args.min_chars,
+        synthetic=bool(getattr(args, "synthetic", False)),
+        default_channel="manual",
+    )
+
+
+def cmd_browser(args: argparse.Namespace) -> Dict[str, Any]:
+    port = int(args.port)
+    cdp_url = getattr(args, "cdp_url", None) or f"http://127.0.0.1:{port}"
+    profile_dir = getattr(args, "profile_dir", None)
+    try:
+        if args.action == "start":
+            return web_relay.browser_start(
+                port=port,
+                profile_dir=profile_dir,
+                url=args.url,
+                headless=bool(args.headless),
+            )
+        if args.action == "status":
+            return web_relay.browser_status(cdp_url=cdp_url, profile_dir=profile_dir)
+        if args.action == "stop":
+            return web_relay.browser_stop(port=port, profile_dir=profile_dir)
+        raise BridgeError(f"Unknown browser action: {args.action}")
+    except web_relay.WebRelayError as exc:
+        raise BridgeError(str(exc)) from exc
+
+
+def _discover_outbox_task_ids(root: Path, remote: str, sync: bool) -> List[str]:
+    task_ids = set()
+    outbox_dir = root / "02_OUTBOX"
+    if outbox_dir.is_dir():
+        for p in outbox_dir.glob("*.result.md"):
+            if p.name.startswith("."):
+                continue
+            task_ids.add(p.name[: -len(".result.md")])
+    if sync:
+        for item in _rclone_lsjson_dir(f"{remote}/02_OUTBOX"):
+            if item.get("IsDir"):
+                continue
+            name = str(item.get("Name") or item.get("Path") or "")
+            if name.startswith(".") or not name.endswith(".result.md"):
+                continue
+            task_ids.add(name[: -len(".result.md")])
+    return sorted(task_ids)
+
+
+def _watch_poll_once(
+    root: Path,
+    remote: str,
+    sync: bool,
+    min_chars: int,
+    synthetic: bool,
+) -> Dict[str, Any]:
+    with _bridge_state_lock(root):
+        discovered = _discover_outbox_task_ids(root, remote, sync)
+        collected: List[Dict[str, Any]] = []
+        errors: List[Dict[str, str]] = []
+        for tid in discovered:
+            try:
+                safe_tid = _validate_task_id(tid)
+                _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{safe_tid}.result.md")
+                res = _collect_task(
+                    root=root,
+                    remote=remote,
+                    sync=sync,
+                    task_id=safe_tid,
+                    min_chars=min_chars,
+                    synthetic=synthetic,
+                    default_channel="drive-outbox",
+                )
+                collected.append(res)
+            except BridgeError as exc:
+                errors.append({"taskId": tid, "error": str(exc)})
+        return {
+            "checked_at": _utc_now_iso(),
+            "discovered_count": len(discovered),
+            "collected_count": len(collected),
+            "collected": collected,
+            "errors": errors,
+        }
+
+
+def cmd_watch(args: argparse.Namespace) -> Dict[str, Any]:
+    root = resolve_bridge_root(args.bridge_root)
+    remote = resolve_remote(args.remote)
+    sync = not args.no_sync
+    _ensure_local_dirs(root)
+    min_chars = int(args.min_chars)
+    synthetic = bool(getattr(args, "synthetic", False))
+
+    if args.once:
+        cycle = _watch_poll_once(root, remote, sync, min_chars, synthetic)
+        return {
+            "status": "OK",
+            "command": "watch",
+            "once": True,
+            "bridge_root": str(root),
+            "remote": remote,
+            "synced": sync,
+            **cycle,
+        }
+
+    interval = max(5, int(args.interval))
+    stop_flag = False
+
+    def _handle_stop(_signum: int, _frame: Any) -> None:
+        nonlocal stop_flag
+        stop_flag = True
+
+    old_term = signal.getsignal(signal.SIGTERM)
+    old_int = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+
+    cycles = 0
+    total_collected = 0
+    try:
+        while not stop_flag:
+            cycles += 1
+            cycle = _watch_poll_once(root, remote, sync, min_chars, synthetic)
+            total_collected += cycle["collected_count"]
+            if cycle["collected_count"] > 0 or cycle["errors"] or cycles == 1:
+                print(
+                    json.dumps(
+                        {
+                            "status": "OK",
+                            "command": "watch",
+                            "cycle": cycles,
+                            "bridge_root": str(root),
+                            "remote": remote,
+                            **cycle,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    flush=True,
+                )
+            if args.max_cycles and cycles >= int(args.max_cycles):
+                break
+            slept = 0
+            while slept < interval and not stop_flag:
+                step = min(1, interval - slept)
+                time.sleep(step)
+                slept += step
+    finally:
+        signal.signal(signal.SIGTERM, old_term)
+        signal.signal(signal.SIGINT, old_int)
+
+    return {
+        "status": "OK",
+        "command": "watch",
+        "once": False,
+        "cycles": cycles,
+        "total_collected": total_collected,
+        "bridge_root": str(root),
+        "remote": remote,
+    }
+
+
+def cmd_analytics(args: argparse.Namespace) -> Union[Dict[str, Any], str]:
+    mod = _load_analytics()
+    if mod is None:
+        raise BridgeError("analytics.py module not found in agy-gemini-bridge directory.")
+
+    root = resolve_bridge_root(args.bridge_root)
+    telemetry_dir = mod.resolve_telemetry_dir(root)
+
+    baseline_res: Optional[Dict[str, Any]] = None
+    if args.init_baseline:
+        baseline_res = mod.freeze_baseline(telemetry_dir, force=bool(args.force))
+
+    refresh_res: Optional[Dict[str, Any]] = None
+    if args.refresh:
+        html_out = Path(args.html_out).expanduser() if getattr(args, "html_out", None) else None
+        refresh_res = mod.refresh_analytics_outputs(
+            telemetry_dir,
+            days=int(args.days),
+            html_out_path=html_out,
+        )
+
+    report = mod.build_analytics_report(
+        telemetry_dir,
+        days=int(args.days),
+        include_synthetic=bool(args.include_synthetic),
+    )
+
+    fmt = args.format
+    if fmt == "md":
+        return mod.render_markdown(report)
+    if fmt == "x-thread":
+        return mod.render_x_thread(report)
+    if fmt == "html":
+        return mod.render_html_dashboard(report)
+    if fmt == "all":
+        return {
+            "status": "OK",
+            "command": "analytics",
+            "telemetry_dir": str(telemetry_dir),
+            "baseline_initialized": baseline_res is not None,
+            "refreshed": refresh_res,
+            "report": report,
+            "markdown": mod.render_markdown(report),
+            "x_thread": mod.render_x_thread(report),
+            "html_chars": len(mod.render_html_dashboard(report)),
+        }
+    return report
+
+
+def cmd_stats(args: argparse.Namespace) -> Dict[str, Any]:
+    root = resolve_bridge_root(args.bridge_root)
+    remote = resolve_remote(args.remote)
+    sync = not args.no_sync
+    _ensure_local_dirs(root)
+
+    manifest_path = root / "00_STATE" / "MANIFEST.json"
+    lease_path = root / "00_STATE" / "LEASE.json"
+    if sync:
+        _rclone_pull_if_newer(f"{remote}/00_STATE/MANIFEST.json", manifest_path)
+        _rclone_pull_if_newer(f"{remote}/00_STATE/LEASE.json", lease_path)
+
+    manifest = _read_json(manifest_path, default=_default_manifest())
+    lease = _read_json(lease_path, default=_default_lease())
+    tasks: List[Dict[str, Any]] = list(manifest.get("tasks") or [])
+    by_type: Dict[str, Dict[str, int]] = {}
+    for t in tasks:
+        ttype = str(t.get("task_type") or "unknown")
+        bucket = by_type.setdefault(ttype, {"count": 0, "estimated_saved_tokens": 0})
+        bucket["count"] += 1
+        bucket["estimated_saved_tokens"] += int(t.get("estimated_saved_tokens") or 0)
+
+    return {
+        "status": "OK",
+        "command": "stats",
+        "bridge_root": str(root),
+        "remote": remote,
+        "total_tasks": len(tasks),
+        "completed_tasks": sum(1 for t in tasks if t.get("status") == "completed"),
+        "cumulative_estimated_saved_tokens": sum(int(t.get("estimated_saved_tokens") or 0) for t in tasks),
+        "by_type": by_type,
+        "active_lease": lease,
+        "recent_tasks": tasks[-10:],
+    }
+
+
+def cmd_mount(args: argparse.Namespace) -> Dict[str, Any]:
+    remote = resolve_remote(args.remote)
+    if args.dir is not None and str(args.dir).strip().startswith("-"):
+        raise BridgeError(f"Invalid mount directory {args.dir!r}: must not start with '-'")
+    mount_dir = Path(args.dir or str(DEFAULT_MOUNT_DIR)).expanduser().resolve()
+    _guard_rclone_arg(remote, "remote")
+    _guard_rclone_arg(str(mount_dir), "mount_dir")
+    mount_dir.mkdir(parents=True, exist_ok=True)
+    proc = _run_rclone(
+        ["mount", remote, str(mount_dir), "--vfs-cache-mode", "writes", "--daemon"],
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise BridgeError(f"rclone mount failed: {proc.stderr.strip()}")
+    return {
+        "status": "OK",
+        "command": "mount",
+        "remote": remote,
+        "mount_dir": str(mount_dir),
+    }
+
+
+def cmd_umount(args: argparse.Namespace) -> Dict[str, Any]:
+    mount_dir = Path(args.dir or str(DEFAULT_MOUNT_DIR)).expanduser().resolve()
+    env = os.environ.copy()
+    last_err = ""
+    for binary in ("fusermount3", "fusermount", "umount"):
+        exe = shutil.which(binary)
+        if not exe:
+            continue
+        cmd = [exe, "-u", str(mount_dir)] if binary.startswith("fusermount") else [exe, str(mount_dir)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, env=env)
+        if proc.returncode == 0:
+            return {
+                "status": "OK",
+                "command": "umount",
+                "mount_dir": str(mount_dir),
+                "tool": binary,
+            }
+        last_err = proc.stderr.strip() or proc.stdout.strip()
+    raise BridgeError(f"Failed to unmount {mount_dir}: {last_err or 'no unmount utility found'}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    root_common = argparse.ArgumentParser(add_help=False)
+    root_common.add_argument("--bridge-root", default=None, help="Override local bridge directory")
+    root_common.add_argument("--remote", default=None, help="Override rclone remote (default: gdrive:AGY_GEMINI_BRIDGE)")
+    root_common.add_argument("--no-sync", action="store_true", default=False, help="Disable rclone Drive sync (offline mode)")
+
+    # Subparsers use SUPPRESS so flags passed before the subcommand are not overwritten.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--bridge-root", default=argparse.SUPPRESS, help="Override local bridge directory")
+    common.add_argument("--remote", default=argparse.SUPPRESS, help="Override rclone remote (default: gdrive:AGY_GEMINI_BRIDGE)")
+    common.add_argument("--no-sync", action="store_true", default=argparse.SUPPRESS, help="Disable rclone Drive sync (offline mode)")
+
+    parser = argparse.ArgumentParser(
+        prog="agy-bridge",
+        description="Linux-native AGY <-> Gemini Google Drive relay & token-reduction bridge",
+        parents=[root_common],
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_init = sub.add_parser("init", parents=[common], help="Initialize 7-folder bus locally and on Drive")
+    p_init.add_argument("--force", action="store_true", help="Reset LEASE.json / MANIFEST.json and 06_GEM_SLOTS to defaults")
+
+    sub.add_parser("status", parents=[common], help="Inspect lease lock, manifest, and inbox/outbox")
+
+    p_unlock = sub.add_parser("unlock", parents=[common], help="Force-reset LEASE.json to idle")
+    p_unlock.add_argument("--reason", default="manual_unlock", help="Reason recorded in LEASE.json")
+
+    p_pack = sub.add_parser("pack", parents=[common], help="Sanitize context, acquire lease, write 01_INBOX + 06_GEM_SLOTS")
+    p_pack.add_argument("--type", required=True, choices=TASK_TYPES, help="Task category")
+    p_pack.add_argument("--title", required=True, help="Short descriptive task title")
+    p_pack.add_argument("--project", default=None, help="Repository directory to sanitize into 04_SNAPSHOTS")
+    p_pack.add_argument(
+        "--files",
+        action="append",
+        nargs="+",
+        default=None,
+        help="Optional CSV or space-separated relative file paths under --project",
+    )
+    p_pack.add_argument("--diff", action="store_true", help="Include sanitized git status and diff")
+    p_pack.add_argument("--extra-context", default=None, help="Optional extra text/markdown/log file sanitized into 05_CONTEXT_EXTRA.txt")
+    p_pack.add_argument("--max-snapshot-kb", type=int, default=512, help="Max snapshot size in KB (default: 512)")
+    p_pack.add_argument("--model", default="4 Neon", help="Target Gemini model hint (default: 4 Neon)")
+    p_pack.add_argument("--thinking", default="High", help="Target thinking depth hint (default: High)")
+    p_pack.add_argument("--instructions", required=True, help="Task instructions for Gemini")
+    p_pack.add_argument("--force", action="store_true", help="Override an existing non-idle lease")
+    p_pack.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
+
+    p_relay = sub.add_parser("relay", parents=[common], help="Execute or export task via browser-harness, cdp, local-llm, or bundle")
+    p_relay.add_argument("--task-id", required=True, help="Task ID from 01_INBOX")
+    p_relay.add_argument("--mode", default="auto", choices=("auto", "browser-harness", "cdp", "local-llm", "bundle"), help="Relay channel")
+    p_relay.add_argument("--cdp-url", default=DEFAULT_CDP_URL, help=f"CDP URL (default: {DEFAULT_CDP_URL})")
+    p_relay.add_argument("--llm-url", default=DEFAULT_LLM_URL, help=f"Local OpenAI-compatible URL (default: {DEFAULT_LLM_URL})")
+    p_relay.add_argument("--llm-model", default=DEFAULT_LLM_MODEL, help=f"Local LLM model ID (default: {DEFAULT_LLM_MODEL})")
+    p_relay.add_argument("--model", default=None, help="Target Web Gemini model (e.g. '4 Neon', '4 Carbon', '4 Hydrogen')")
+    p_relay.add_argument("--thinking", default=None, help="Target thinking depth hint (default: High)")
+    p_relay.add_argument("--gem-url", default=None, help="Optional custom Gemini Gem URL")
+    p_relay.add_argument("--timeout", type=int, default=180, help="Timeout in seconds for cdp/browser-harness/local-llm")
+    p_relay.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
+
+    p_submit = sub.add_parser("submit", parents=[common], help="Atomically write external result to 02_OUTBOX")
+    p_submit.add_argument("--task-id", required=True, help="Task ID")
+    p_submit.add_argument("--file", default=None, help="Path to result markdown file, or '-' for stdin")
+    p_submit.add_argument("--clipboard", action="store_true", default=False, help="Read result markdown from X11/Wayland clipboard")
+    p_submit.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
+
+    p_pull_doc = sub.add_parser("pull-doc", parents=[common], help="Pull Web Gemini Export-to-Docs Google Doc as Markdown")
+    p_pull_doc.add_argument("--task-id", required=True, help="Task ID to associate with pulled result")
+    p_pull_doc.add_argument("--doc-name", default=None, help="Optional substring to match Google Doc title")
+    p_pull_doc.add_argument("--latest", action="store_true", default=False, help="Pick newest .md-exportable Google Doc")
+    p_pull_doc.add_argument("--search-root", default=None, help="Override Drive directory to search (default: 02_OUTBOX then Drive root)")
+    p_pull_doc.add_argument("--collect", action="store_true", default=False, help="Immediately archive and release lease after pulling")
+    p_pull_doc.add_argument("--allow-unmatched-header", action="store_true", default=False, help="Allow pulling doc even if '# Result: <taskId>' header is missing")
+    p_pull_doc.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
+
+    p_collect = sub.add_parser("collect", parents=[common], help="Verify result, archive task, update MANIFEST, release lease")
+    p_collect.add_argument("--task-id", required=True, help="Task ID")
+    p_collect.add_argument("--min-chars", type=int, default=1, help="Minimum non-whitespace chars in result")
+    p_collect.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
+
+    sub.add_parser("stats", parents=[common], help="Print offloaded task & token savings summary")
+
+    p_browser = sub.add_parser("browser", parents=[common], help="Manage dedicated Chrome CDP browser for Web Gemini")
+    p_browser.add_argument("action", choices=("start", "status", "stop"), help="Browser lifecycle action")
+    p_browser.add_argument("--port", type=int, default=web_relay.DEFAULT_CDP_PORT, help=f"CDP port (default: {web_relay.DEFAULT_CDP_PORT})")
+    p_browser.add_argument("--headless", action="store_true", default=False, help="Launch Chrome headless (only for non-interactive checks)")
+    p_browser.add_argument("--profile-dir", default=None, help="Override isolated Chrome user-data-dir")
+    p_browser.add_argument("--url", default=web_relay.DEFAULT_GEMINI_URL, help="Initial URL on start")
+    p_browser.add_argument("--cdp-url", default=None, help="Override CDP URL for status check")
+
+    p_watch = sub.add_parser("watch", parents=[common], help="Poll 02_OUTBOX and auto-collect completed results")
+    p_watch.add_argument("--once", action="store_true", default=False, help="Run a single poll cycle and exit")
+    p_watch.add_argument("--interval", type=int, default=60, help="Polling interval in seconds (default: 60)")
+    p_watch.add_argument("--min-chars", type=int, default=1, help="Minimum non-whitespace chars per result")
+    p_watch.add_argument("--max-cycles", type=int, default=0, help="Optional max cycles before exiting (0 = unlimited)")
+    p_watch.add_argument("--synthetic", action="store_true", help="Mark collected telemetry events as synthetic")
+
+    p_analytics = sub.add_parser("analytics", parents=[common], help="Inspect telemetry, Before/After baseline, and X drafts")
+    p_analytics.add_argument("--days", type=int, default=14, help="Lookback window in days (default: 14)")
+    p_analytics.add_argument(
+        "--format",
+        default="json",
+        choices=("json", "md", "html", "x-thread", "all"),
+        help="Output format (default: json)",
+    )
+    p_analytics.add_argument("--refresh", action="store_true", default=False, help="Regenerate telemetry reports and HTML dashboard")
+    p_analytics.add_argument("--include-synthetic", action="store_true", default=False, help="Include synthetic test events")
+    p_analytics.add_argument("--init-baseline", action="store_true", default=False, help="Freeze baseline_before_bridge.json")
+    p_analytics.add_argument("--force", action="store_true", default=False, help="Overwrite existing frozen baseline when --init-baseline")
+    p_analytics.add_argument("--html-out", default=None, help="Optional HTML dashboard output path")
+
+    p_mount = sub.add_parser("mount", parents=[common], help="Mount Drive bus via rclone mount --daemon")
+    p_mount.add_argument("--dir", default=None, help=f"Mount point (default: {DEFAULT_MOUNT_DIR})")
+
+    p_umount = sub.add_parser("umount", parents=[common], help="Unmount Drive bus")
+    p_umount.add_argument("--dir", default=None, help=f"Mount point (default: {DEFAULT_MOUNT_DIR})")
+
+    return parser
+
+
+def _flatten_files_arg(raw_files: Optional[List[List[str]]]) -> Optional[List[str]]:
+    if not raw_files:
+        return None
+    flat: List[str] = []
+    for group in raw_files:
+        flat.extend(group)
+    return flat
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "subcommand", None) == "pack":
+        args.files = _flatten_files_arg(args.files)
+
+    handlers = {
+        "init": cmd_init,
+        "status": cmd_status,
+        "unlock": cmd_unlock,
+        "pack": cmd_pack,
+        "relay": cmd_relay,
+        "submit": cmd_submit,
+        "pull-doc": cmd_pull_doc,
+        "collect": cmd_collect,
+        "stats": cmd_stats,
+        "browser": cmd_browser,
+        "watch": cmd_watch,
+        "analytics": cmd_analytics,
+        "mount": cmd_mount,
+        "umount": cmd_umount,
+    }
+    try:
+        result = handlers[args.subcommand](args)
+        if isinstance(result, str):
+            print(result, end="" if result.endswith("\n") else "\n")
+        else:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    except BridgeError as exc:
+        print(json.dumps({"status": "ERROR", "error": str(exc)}, indent=2, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

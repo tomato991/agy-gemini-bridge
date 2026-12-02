@@ -1,0 +1,10 @@
+[Unit]
+Description=AGY <-> Gemini Bridge Telemetry & Analytics Refresh (oneshot)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/agy-bridge analytics --refresh
+StandardOutput=journal
+StandardError=journal
