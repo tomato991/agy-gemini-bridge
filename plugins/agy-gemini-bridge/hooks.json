@@ -1,0 +1,49 @@
+{
+  "agy-gemini-bridge-guard": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 -B ./scripts/agy_guard.py --platform agy --event SessionStart",
+        "timeout": 3
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -B ./scripts/agy_guard.py --platform agy --event PreInvocation",
+        "timeout": 3
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "read_file|mcp_agy-fast_fast_read_slices|view_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B ./scripts/agy_guard.py --platform agy --event PreToolUse",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B ./scripts/agy_guard.py --platform agy --event PostToolUse",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 -B ./scripts/agy_guard.py --platform agy --event Stop",
+        "timeout": 4
+      }
+    ]
+  }
+}
