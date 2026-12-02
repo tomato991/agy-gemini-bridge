@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -675,6 +676,495 @@ class TestExportersAndSystemd(unittest.TestCase):
         self.assertIn("ExecStart=%h/.local/bin/agy-bridge watch --interval 60", watch_svc)
         for content in (tel_svc, tel_tmr, watch_svc):
             self.assertNotIn("/home/", content)
+
+
+class TestGuardFunnelAndReadiness(unittest.TestCase):
+    @staticmethod
+    def _write_jsonl(path: Path, records: list) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for rec in records:
+            if isinstance(rec, str):
+                lines.append(rec)
+            else:
+                lines.append(json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+        path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+    @staticmethod
+    def _v2_decision(
+        *,
+        event_id: str,
+        decision_id: str,
+        day: str,
+        ts: str = "",
+        mode: str = "shadow",
+        policy_version: str = "2.3.1-p0",
+        workspace_hash: str = "ws_abc123456",
+        candidate: bool = True,
+        eligible: bool = True,
+        unknown_width: bool = False,
+        action: str = "none",
+        reason: str = "sliced_within_budget",
+        synthetic: bool = False,
+    ) -> dict:
+        ts_val = ts or f"{day}T12:00:00Z"
+        return {
+            "schema_version": 2,
+            "event_id": event_id,
+            "ts": ts_val,
+            "ts_utc": ts_val,
+            "date_local": day,
+            "event": "guard_decision",
+            "workspace_hash": workspace_hash,
+            "episode_id": 1,
+            "mode": mode,
+            "synthetic": synthetic,
+            "guard_version": "2.3.1",
+            "policy_version": policy_version,
+            "decision_id": decision_id,
+            "candidate": candidate,
+            "eligible": eligible,
+            "unknown_width": unknown_width,
+            "action": action,
+            "reason": reason,
+        }
+
+    @staticmethod
+    def _v2_obs(
+        *,
+        event_id: str,
+        event: str,
+        day: str,
+        ts: str = "",
+        decision_id: str = "",
+        episode_id: int = None,
+        audit_id: str = "",
+        result: str = "",
+        mode: str = "shadow",
+        policy_version: str = "2.3.1-p0",
+        workspace_hash: str = "ws_abc123456",
+        synthetic: bool = False,
+    ) -> dict:
+        ts_val = ts or f"{day}T12:00:00Z"
+        rec = {
+            "schema_version": 2,
+            "event_id": event_id,
+            "ts": ts_val,
+            "ts_utc": ts_val,
+            "date_local": day,
+            "event": event,
+            "workspace_hash": workspace_hash,
+            "episode_id": episode_id,
+            "mode": mode,
+            "synthetic": synthetic,
+            "guard_version": "2.3.1",
+            "policy_version": policy_version,
+        }
+        if decision_id:
+            rec["decision_id"] = decision_id
+        if audit_id:
+            rec["audit_id"] = audit_id
+        if result:
+            rec["result"] = result
+            rec["status"] = result
+        return rec
+
+    def test_resolve_canonical_bridge_root_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cli_dir = base / "cli_root"
+            env_canon = base / "canon_root"
+            env_alias = base / "alias_root"
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AGY_GEMINI_BRIDGE_ROOT": str(env_canon),
+                    "AGY_BRIDGE_ROOT": str(env_alias),
+                },
+                clear=False,
+            ):
+                os.environ.pop("AGY_BRIDGE_TELEMETRY_DIR", None)
+                self.assertEqual(analytics.resolve_canonical_bridge_root(cli_dir), cli_dir.resolve())
+                self.assertEqual(analytics.resolve_canonical_bridge_root(None), env_canon.resolve())
+                self.assertEqual(
+                    analytics.resolve_telemetry_dir(analytics.resolve_canonical_bridge_root()),
+                    env_canon.resolve().parent / "telemetry",
+                )
+
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_ROOT": str(env_alias)}, clear=False):
+                os.environ.pop("AGY_GEMINI_BRIDGE_ROOT", None)
+                self.assertEqual(analytics.resolve_canonical_bridge_root(), env_alias.resolve())
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AGY_GEMINI_BRIDGE_ROOT", None)
+                os.environ.pop("AGY_BRIDGE_ROOT", None)
+                self.assertEqual(
+                    analytics.resolve_canonical_bridge_root(),
+                    analytics.DEFAULT_BRIDGE_ROOT.expanduser().resolve(),
+                )
+
+    def test_legacy_events_zero_eligible_and_null_rates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t_dir = Path(td) / "telemetry"
+            legacy_recs = [
+                {
+                    "schema_version": "1.0.0",
+                    "ts_utc": "2026-12-02T10:00:00Z",
+                    "date_local": "2026-12-02",
+                    "event_type": "pre_tool_use",
+                    "mode": "shadow",
+                    "decision": "would_deny",
+                    "synthetic": False,
+                },
+                {
+                    "schema_version": 2,
+                    "ts": "2026-12-02T10:05:00Z",
+                    "date_local": "2026-12-02",
+                    "event": "guard_decision",
+                    # missing event_id and decision_id -> treated as legacy/contract-invalid
+                    "eligible": True,
+                    "candidate": True,
+                },
+            ]
+            self._write_jsonl(t_dir / "guard_funnel.jsonl", legacy_recs)
+            gf = analytics.summarize_guard_funnel(t_dir, days=14)
+            self.assertEqual(gf["ingestion"]["legacy_events"], 2)
+            self.assertEqual(gf["decisions"]["eligible"], 0)
+            self.assertEqual(gf["decisions"]["candidate"], 0)
+            self.assertEqual(gf["decisions"]["would_deny"], 0)
+            for rate_key in ("would_deny_rate", "deny_rate", "unknown_width_rate", "nudge_rate"):
+                self.assertIsNone(gf["conversion"][rate_key])
+            self.assertIsNone(gf["bridge"]["collection_rate"])
+            self.assertIsNone(gf["stop_audit"]["uncollected_rate"])
+            self.assertEqual(gf["readiness"]["status"], "INSUFFICIENT_DATA")
+            # JSON serialization must produce null, never 0% or 100%
+            dumped = json.dumps(gf)
+            self.assertIn('"would_deny_rate": null', dumped)
+
+    def test_decision_id_dedup_and_orphan_observation_no_fabricated_eligible(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t_dir = Path(td) / "telemetry"
+            day = "2026-12-02"
+            records = [
+                self._v2_decision(
+                    event_id="e1",
+                    decision_id="dec_shared",
+                    day=day,
+                    candidate=True,
+                    eligible=True,
+                    action="would_deny",
+                    reason="large_file_budget_reached",
+                ),
+                self._v2_obs(
+                    event_id="e2",
+                    event="would_deny",
+                    day=day,
+                    decision_id="dec_shared",
+                ),
+                self._v2_obs(
+                    event_id="e3",
+                    event="would_deny",
+                    day=day,
+                    decision_id="dec_shared",
+                ),
+                self._v2_decision(
+                    event_id="e4",
+                    decision_id="dec_ineligible",
+                    day=day,
+                    candidate=True,
+                    eligible=False,
+                    action="none",
+                    reason="bridge_in_progress",
+                ),
+            ]
+            self._write_jsonl(t_dir / "guard_funnel.jsonl", records)
+            gf = analytics.summarize_guard_funnel(t_dir, days=14)
+            self.assertEqual(gf["observations"]["would_deny"]["events"], 2)
+            self.assertEqual(gf["observations"]["would_deny"]["distinct_decision_id"], 1)
+            self.assertEqual(gf["decisions"]["candidate"], 2)
+            self.assertEqual(gf["decisions"]["eligible"], 1)
+            self.assertEqual(gf["decisions"]["would_deny"], 1)
+            self.assertEqual(gf["decisions"]["ineligible_by_reason"]["bridge_in_progress"], 1)
+            self.assertAlmostEqual(gf["conversion"]["would_deny_rate"], 1.0, places=6)
+
+            # Separate dir: observation events ONLY (no guard_decision) -> eligible must stay 0!
+            t_dir_orphan = Path(td) / "telemetry_orphan"
+            self._write_jsonl(
+                t_dir_orphan / "guard_funnel.jsonl",
+                [self._v2_obs(event_id="eo1", event="would_deny", day=day, decision_id="dec_only_obs")],
+            )
+            gf_orphan = analytics.summarize_guard_funnel(t_dir_orphan, days=14)
+            self.assertEqual(gf_orphan["decisions"]["eligible"], 0)
+            self.assertEqual(gf_orphan["decisions"]["would_deny"], 1)
+            self.assertIsNone(gf_orphan["conversion"]["would_deny_rate"])
+
+    def test_cross_archive_event_id_dedup_and_rotation_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t_dir = Path(td) / "telemetry"
+            # Populate .3, .2, .1, active within only 5 days (< 14d window), with duplicate event_ids
+            dup_ev = self._v2_decision(
+                event_id="dup_evt_1",
+                decision_id="dec_1",
+                day="2026-11-28",
+                action="would_deny",
+                reason="large_file_budget_reached",
+            )
+            self._write_jsonl(t_dir / "guard_funnel.jsonl.3", [dup_ev])
+            self._write_jsonl(
+                t_dir / "guard_funnel.jsonl.2",
+                [
+                    dup_ev,
+                    self._v2_decision(event_id="evt_2", decision_id="dec_2", day="2026-11-29"),
+                ],
+            )
+            self._write_jsonl(
+                t_dir / "guard_funnel.jsonl.1",
+                [self._v2_decision(event_id="evt_3", decision_id="dec_3", day="2026-11-30")],
+            )
+            self._write_jsonl(
+                t_dir / "guard_funnel.jsonl",
+                [
+                    dup_ev,
+                    self._v2_decision(event_id="evt_4", decision_id="dec_4", day="2026-12-02"),
+                ],
+            )
+
+            gf = analytics.summarize_guard_funnel(t_dir, days=14)
+            ing = gf["ingestion"]
+            self.assertEqual(ing["physical_lines"], 6)
+            self.assertEqual(ing["parsed_events"], 6)
+            self.assertEqual(ing["duplicate_event_ids"], 2)
+            self.assertEqual(ing["unique_events"], 4)
+            self.assertEqual(gf["decisions"]["eligible"], 4)
+            self.assertTrue(ing["window_incomplete_due_to_rotation"])
+            self.assertEqual(gf["readiness"]["status"], "INSUFFICIENT_DATA")
+            self.assertIn("rotation_window_complete", gf["readiness"]["failed_checks"])
+
+    def test_synthetic_exclusion_inclusion_and_partial_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t_dir = Path(td) / "telemetry"
+            real_ev = self._v2_decision(event_id="real_1", decision_id="d_real", day="2026-12-02")
+            synth_ev = self._v2_decision(
+                event_id="synth_1",
+                decision_id="d_synth",
+                day="2026-12-02",
+                action="would_deny",
+                synthetic=True,
+            )
+            raw_content = (
+                json.dumps(real_ev)
+                + "\n"
+                + json.dumps(synth_ev)
+                + "\n"
+                + '{"schema_version":2,"event":"guard_'  # partial tail without newline
+            )
+            t_dir.mkdir(parents=True, exist_ok=True)
+            (t_dir / "guard_funnel.jsonl").write_text(raw_content, encoding="utf-8")
+
+            gf_excl = analytics.summarize_guard_funnel(t_dir, days=14, include_synthetic=False)
+            self.assertTrue(gf_excl["ingestion"]["partial_tail"])
+            self.assertEqual(gf_excl["ingestion"]["malformed_lines"], 0)
+            self.assertEqual(gf_excl["ingestion"]["synthetic_excluded"], 1)
+            self.assertFalse(gf_excl["ingestion"]["synthetic_included"])
+            self.assertEqual(gf_excl["decisions"]["eligible"], 1)
+            self.assertEqual(gf_excl["decisions"]["would_deny"], 0)
+
+            gf_incl = analytics.summarize_guard_funnel(t_dir, days=14, include_synthetic=True)
+            self.assertTrue(gf_incl["ingestion"]["synthetic_included"])
+            self.assertTrue(gf_incl["synthetic_included"])
+            self.assertEqual(gf_incl["ingestion"]["synthetic_excluded"], 0)
+            self.assertEqual(gf_incl["decisions"]["eligible"], 2)
+            self.assertEqual(gf_incl["decisions"]["would_deny"], 1)
+
+    def test_bridge_maturation_and_stop_audit_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t_dir = Path(td) / "telemetry"
+            now = datetime.now(timezone.utc)
+            day = now.strftime("%Y-%m-%d")
+            recent_ts = (now - timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            old_ts = (now - timedelta(seconds=300)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            records = [
+                # Episode 1: started 30s ago, not collected -> NOT matured
+                self._v2_obs(event_id="b1", event="bridge_started", day=day, ts=recent_ts, episode_id=1),
+                # Episode 2: started 300s ago, collected -> matured & collected
+                self._v2_obs(event_id="b2", event="bridge_started", day=day, ts=old_ts, episode_id=2),
+                self._v2_obs(event_id="b3", event="bridge_collected", day=day, ts=recent_ts, episode_id=2),
+                # Episode 3: started 300s ago, uncollected -> matured & uncollected
+                self._v2_obs(event_id="b4", event="bridge_started", day=day, ts=old_ts, episode_id=3),
+                # Stop audits: duplicate audit_id + not_applicable ignored
+                self._v2_obs(
+                    event_id="s1",
+                    event="stop_audit",
+                    day=day,
+                    ts=old_ts,
+                    audit_id="aud_1",
+                    result="collected",
+                ),
+                self._v2_obs(
+                    event_id="s2",
+                    event="stop_audit",
+                    day=day,
+                    ts=old_ts,
+                    audit_id="aud_2",
+                    result="pack_or_relay_uncollected",
+                ),
+                self._v2_obs(
+                    event_id="s3",
+                    event="stop_audit",
+                    day=day,
+                    ts=old_ts,
+                    audit_id="aud_2",
+                    result="pack_or_relay_uncollected",
+                ),
+                self._v2_obs(
+                    event_id="s4",
+                    event="stop_audit",
+                    day=day,
+                    ts=old_ts,
+                    audit_id="aud_3",
+                    result="not_applicable",
+                ),
+            ]
+            self._write_jsonl(t_dir / "guard_funnel.jsonl", records)
+            gf = analytics.summarize_guard_funnel(t_dir, days=14)
+            self.assertEqual(gf["bridge"]["started_episodes"], 3)
+            self.assertEqual(gf["bridge"]["matured_started_episodes"], 2)
+            self.assertEqual(gf["bridge"]["collected_episodes"], 1)
+            self.assertAlmostEqual(gf["bridge"]["collection_rate"], 0.5, places=6)
+
+            self.assertEqual(gf["stop_audit"]["applicable_audits"], 2)
+            self.assertEqual(gf["stop_audit"]["pack_or_relay_uncollected"], 1)
+            self.assertEqual(gf["stop_audit"]["not_applicable_audits"], 1)
+            self.assertAlmostEqual(gf["stop_audit"]["uncollected_rate"], 0.5, places=6)
+
+    def test_ready_for_review_thresholds_and_render_xss_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            t_dir = base / "telemetry"
+            end_d = datetime(2026, 12, 2, tzinfo=timezone.utc).date()
+            start_d = end_d - timedelta(days=13)  # 14 inclusive days: Nov 19 .. Dec 2
+
+            records = []
+            # 105 eligible decisions across 14-day span (>= 7 active days), 32 would_deny, 1 unknown_width (<=1%)
+            for i in range(105):
+                day_str = (start_d + timedelta(days=(i % 14))).strftime("%Y-%m-%d")
+                is_wd = i < 32
+                is_uw = i == 104
+                did = f"dec_{i}"
+                records.append(
+                    self._v2_decision(
+                        event_id=f"gd_{i}",
+                        decision_id=did,
+                        day=day_str,
+                        candidate=True,
+                        eligible=True,
+                        unknown_width=is_uw,
+                        action="would_deny" if is_wd else "none",
+                        reason="large_file_budget_reached" if is_wd else "sliced_within_budget",
+                    )
+                )
+                if is_wd:
+                    records.append(
+                        self._v2_obs(
+                            event_id=f"wd_{i}",
+                            event="would_deny",
+                            day=day_str,
+                            decision_id=did,
+                        )
+                    )
+
+            # 30 matured episodes all collected (100% >= 98%)
+            for ep in range(30):
+                day_str = (start_d + timedelta(days=(ep % 14))).strftime("%Y-%m-%d")
+                records.append(
+                    self._v2_obs(event_id=f"bs_{ep}", event="bridge_started", day=day_str, episode_id=ep)
+                )
+                records.append(
+                    self._v2_obs(event_id=f"bc_{ep}", event="bridge_collected", day=day_str, episode_id=ep)
+                )
+
+            # 30 applicable stop audits, 0 uncollected (0% <= 2%)
+            for sa in range(30):
+                day_str = (start_d + timedelta(days=(sa % 14))).strftime("%Y-%m-%d")
+                records.append(
+                    self._v2_obs(
+                        event_id=f"sa_{sa}",
+                        event="stop_audit",
+                        day=day_str,
+                        audit_id=f"aud_{sa}",
+                        result="collected",
+                    )
+                )
+
+            self._write_jsonl(t_dir / "guard_funnel.jsonl", records)
+            gf = analytics.summarize_guard_funnel(t_dir, days=14)
+            rd = gf["readiness"]
+            self.assertEqual(rd["status"], "READY_FOR_REVIEW")
+            self.assertTrue(rd["human_review_required"])
+            self.assertFalse(rd["auto_enforce_allowed"])
+            self.assertEqual(rd["failed_checks"], [])
+            self.assertEqual(gf["decisions"]["would_deny"], 32)
+            self.assertAlmostEqual(gf["conversion"]["unknown_width_rate"], 1 / 105, places=6)
+
+            # Verify build_analytics_report single source of truth + Markdown/HTML rendering
+            u_json = base / "usage_stats_latest.json"
+            u_md = base / "usage_stats_by_day_latest.md"
+            u_json.write_text(json.dumps(_sample_usage_json("2026-12-02T10:16:22+08:00")), encoding="utf-8")
+            u_md.write_text(
+                _sample_by_day_md(
+                    [("2026-12-02", 1000, 20, 2.0, 10, 200.0, 180000000, 20000000, 1500000, 90.0, 54.75)]
+                ),
+                encoding="utf-8",
+            )
+            rep = analytics.build_analytics_report(t_dir, days=14, usage_json_path=u_json, usage_by_day_md_path=u_md)
+            self.assertEqual(rep["guard_funnel"]["readiness"]["status"], "READY_FOR_REVIEW")
+            self.assertEqual(rep["guard_funnel"]["decisions"], gf["decisions"])
+
+            md_text = analytics.render_markdown(rep)
+            self.assertIn("Guard Funnel & Readiness", md_text)
+            self.assertIn("READY_FOR_REVIEW", md_text)
+            self.assertIn("N/A", md_text)  # zero-denom or missing fields rendered safely as N/A
+
+            html_text = analytics.render_html_dashboard(rep)
+            self.assertIn("Guard Funnel &amp; Readiness", html_text)
+            self.assertIn("READY_FOR_REVIEW", html_text)
+            self.assertNotIn("<script", html_text)
+
+            # XSS escaping test in HTML dashboard
+            xss_rep = dict(rep)
+            xss_gf = json.loads(json.dumps(rep["guard_funnel"]))
+            xss_gf["readiness"]["policy_version"] = '<script>alert("xss")</script>'
+            xss_gf["decisions"]["by_mode"] = {
+                '<img src=x onerror=alert(1)>': {
+                    "candidate": 1,
+                    "eligible": 1,
+                    "unknown_width": 0,
+                    "nudge": 0,
+                    "would_deny": 0,
+                    "deny": 0,
+                }
+            }
+            xss_rep["guard_funnel"] = xss_gf
+            xss_html = analytics.render_html_dashboard(xss_rep)
+            self.assertNotIn("<script", xss_html)
+            self.assertNotIn("<img src=x", xss_html)
+            self.assertIn("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;", xss_html)
+            self.assertIn("&lt;img src=x onerror=alert(1)&gt;", xss_html)
+
+            # Adding a newer policy_version with insufficient data must drop readiness back to INSUFFICIENT_DATA
+            records.append(
+                self._v2_decision(
+                    event_id="gd_new_pv",
+                    decision_id="dec_new_pv",
+                    day="2026-12-02",
+                    policy_version="2.4.0-p0",
+                )
+            )
+            self._write_jsonl(t_dir / "guard_funnel.jsonl", records)
+            gf_new_pv = analytics.summarize_guard_funnel(t_dir, days=14)
+            self.assertEqual(gf_new_pv["readiness"]["policy_version"], "2.4.0-p0")
+            self.assertEqual(gf_new_pv["readiness"]["status"], "INSUFFICIENT_DATA")
 
 
 if __name__ == "__main__":
