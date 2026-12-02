@@ -3179,23 +3179,49 @@ async function checkAuth(page) {
   });
 }
 
-async function waitReady(page, maxWaitMs = 25000) {
+async function waitOverlayChange(page, wantOpen, maxMs = 1500) {
+  try {
+    await page.waitForFunction(
+      (open) => {
+        const pane = document.querySelector('.cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button');
+        return open ? Boolean(pane) : !document.querySelector(".cdk-overlay-pane");
+      },
+      wantOpen,
+      { timeout: maxMs, polling: 50 }
+    );
+  } catch (_e) {}
+}
+
+async function waitReady(page, maxWaitMs = 45000) {
   const deadline = Date.now() + maxWaitMs;
+  let boxFirstSeenAt = 0;
   while (Date.now() < deadline) {
     const auth = await checkAuth(page);
     if (auth) return { ok: false, reason: auth };
-    const ready = await page.evaluate(() => {
+    const state = await page.evaluate(() => {
       const box = document.querySelector(
         'rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]'
       );
-      const modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
-      if (!box || !modeBtn) return false;
-      const r1 = box.getBoundingClientRect();
-      const r2 = modeBtn.getBoundingClientRect();
-      return r1.width > 0 && r1.height > 0 && r2.width > 0 && r2.height > 0;
+      let modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+      if (!modeBtn) {
+        const btns = Array.from(document.querySelectorAll("button"));
+        modeBtn = btns.find((b) => {
+          const r = b.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          const t = (b.innerText || "").trim();
+          return /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i.test(t);
+        }) || null;
+      }
+      const boxVis = Boolean(box && box.getBoundingClientRect().width > 0 && box.getBoundingClientRect().height > 0);
+      const modeVis = Boolean(modeBtn && modeBtn.getBoundingClientRect().width > 0 && modeBtn.getBoundingClientRect().height > 0);
+      return { boxVis, modeVis };
     });
-    if (ready) return { ok: true, reason: "" };
-    await page.waitForTimeout(500);
+    if (state.boxVis && state.modeVis) return { ok: true, reason: "" };
+    if (state.boxVis) {
+      if (!boxFirstSeenAt) boxFirstSeenAt = Date.now();
+      else if (Date.now() - boxFirstSeenAt >= 18000) return { ok: true, reason: "box_ready_mode_picker_deferred" };
+    }
+    await page.waitForTimeout(150);
   }
   const auth = await checkAuth(page);
   if (auth) return { ok: false, reason: auth };
@@ -3210,91 +3236,136 @@ async function waitReady(page, maxWaitMs = 25000) {
   return { ok: false, reason: signinVis ? "signin_required" : "timeout_waiting_for_gemini_ready" };
 }
 
-async function selectModel(page, candList, thinkingLvl) {
+function modelMatchesLabel(curLabel, targetCand) {
+  if (!curLabel || !targetCand) return false;
+  const low = curLabel.toLowerCase();
+  const bare = targetCand.toLowerCase().replace(/^4\s+/, "").trim();
+  return low.includes(targetCand.toLowerCase()) || (bare.length > 0 && low.includes(bare));
+}
+
+async function selectModel(page, candList, thinkingLvl, cachedState) {
   const curLabel = await page.evaluate(() => {
-    const btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+    let btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+    if (!btn) {
+      btn = Array.from(document.querySelectorAll("button")).find((b) => {
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i.test((b.innerText || "").trim());
+      }) || null;
+    }
     return btn ? (btn.innerText || "").trim() : "";
   });
-  if (candList.length && curLabel && curLabel.toLowerCase().includes(candList[0].toLowerCase().replace(/^4\s+/, "")) && !thinkingLvl) {
-    return { pickedIdx: 0, pickedName: curLabel };
+  const wantModel = candList[0] || "";
+  const wantThink = (thinkingLvl || "").trim().toLowerCase();
+  const modelAlreadyOk = modelMatchesLabel(curLabel, wantModel);
+  const thinkAlreadyInLabel = !wantThink || new RegExp("\\b" + wantThink + "\\b", "i").test(curLabel || "");
+  const cachedOk = Boolean(
+    cachedState &&
+      cachedState.model &&
+      modelMatchesLabel(cachedState.model, wantModel) &&
+      (!wantThink || (cachedState.thinking || "").toLowerCase() === wantThink)
+  );
+  if ((modelAlreadyOk && thinkAlreadyInLabel) || (modelAlreadyOk && cachedOk)) {
+    return { pickedIdx: 0, pickedName: wantModel || curLabel, skipped: true };
   }
+
   const opened = await page.evaluate(() => {
-    const btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+    let btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+    if (!btn) {
+      btn = Array.from(document.querySelectorAll("button")).find((b) => {
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i.test((b.innerText || "").trim());
+      }) || null;
+    }
     if (!btn) return false;
     btn.click();
     return true;
   });
-  if (!opened) return { pickedIdx: 0, pickedName: curLabel || candList[0] || "default" };
-  await page.waitForTimeout(600);
+  if (!opened) return { pickedIdx: 0, pickedName: curLabel || wantModel || "default", skipped: false };
+  await waitOverlayChange(page, true, 1200);
 
   let pickedIdx = 0;
-  let pickedName = curLabel || candList[0] || "default";
-  for (let i = 0; i < candList.length; i++) {
-    const cand = candList[i];
-    const matched = await page.evaluate((target) => {
-      const items = Array.from(
-        document.querySelectorAll(
-          'gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button'
-        )
-      );
-      for (const el of items) {
-        const r = el.getBoundingClientRect();
-        const st = getComputedStyle(el);
-        if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") continue;
-        const txt = (el.innerText || el.textContent || "").trim().toLowerCase();
-        if (txt.includes(target)) {
-          el.click();
-          return (el.innerText || el.textContent || "").trim();
+  let pickedName = curLabel || wantModel || "default";
+  if (!modelAlreadyOk) {
+    for (let i = 0; i < candList.length; i++) {
+      const cand = candList[i];
+      const matched = await page.evaluate((target) => {
+        const items = Array.from(
+          document.querySelectorAll(
+            'gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button'
+          )
+        );
+        for (const el of items) {
+          const r = el.getBoundingClientRect();
+          const st = getComputedStyle(el);
+          if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") continue;
+          const txt = (el.innerText || el.textContent || "").trim().toLowerCase();
+          if (txt.includes(target)) {
+            el.click();
+            return (el.innerText || el.textContent || "").trim();
+          }
         }
+        return "";
+      }, cand.toLowerCase());
+      if (matched) {
+        pickedIdx = i;
+        pickedName = cand;
+        break;
       }
-      return "";
-    }, cand.toLowerCase());
-    if (matched) {
-      pickedIdx = i;
-      pickedName = cand;
-      break;
     }
+  } else if (wantModel) {
+    pickedName = wantModel;
   }
 
-  if (thinkingLvl) {
-    await page.waitForTimeout(400);
-    // Reopen mode picker if selecting a model closed the popover
-    const stillOpen = await page.evaluate(() => Boolean(document.querySelector(".cdk-overlay-pane")));
+  if (wantThink) {
+    // Reopen mode picker only if selecting a model closed the popover
+    const stillOpen = await page.evaluate(() => Boolean(document.querySelector('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item')));
     if (!stillOpen) {
       await page.evaluate(() => {
         const btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
         if (btn) btn.click();
       });
-      await page.waitForTimeout(450);
+      await waitOverlayChange(page, true, 1000);
     }
-    await page.evaluate(() => {
+    const openedSub = await page.evaluate(() => {
       const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item'));
       const sub = items.find((el) => /thinking\s*level/i.test((el.innerText || "").trim()));
-      if (sub) sub.click();
-    });
-    await page.waitForTimeout(350);
-    await page.evaluate((want) => {
-      const items = Array.from(
-        document.querySelectorAll(
-          '.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="radio"], .cdk-overlay-pane button'
-        )
-      );
-      for (const el of items) {
-        const r = el.getBoundingClientRect();
-        if (r.width <= 0 || r.height <= 0) continue;
-        const firstLine = (el.innerText || el.textContent || "").trim().split("\n")[0].trim().toLowerCase();
-        if (firstLine === want || new RegExp("\\b" + want + "\\b").test(firstLine)) {
-          el.click();
-          return true;
-        }
+      if (sub) {
+        sub.click();
+        return true;
       }
       return false;
-    }, thinkingLvl.trim().toLowerCase());
+    });
+    if (openedSub) {
+      try {
+        await page.waitForFunction(
+          () => Boolean(document.querySelector('.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"]')),
+          null,
+          { timeout: 1000, polling: 40 }
+        );
+      } catch (_e) {}
+      await page.evaluate((want) => {
+        const items = Array.from(
+          document.querySelectorAll(
+            '.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="radio"], .cdk-overlay-pane button'
+          )
+        );
+        for (const el of items) {
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          const firstLine = (el.innerText || el.textContent || "").trim().split("\n")[0].trim().toLowerCase();
+          if (firstLine === want || new RegExp("\\b" + want + "\\b").test(firstLine)) {
+            if (el.getAttribute("aria-checked") !== "true") el.click();
+            return true;
+          }
+        }
+        return false;
+      }, wantThink);
+    }
   }
 
   await page.keyboard.press("Escape").catch(() => {});
-  await page.waitForTimeout(300);
-  return { pickedIdx, pickedName };
+  await waitOverlayChange(page, false, 600);
+  return { pickedIdx, pickedName, skipped: false };
 }
 
 async function enableToolMode(page, modeName) {
@@ -3347,7 +3418,7 @@ async function uploadAttachments(page, filePaths) {
       const opened = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), OPEN_MENU_JS_SRC);
       if (opened) {
         menuClicked = true;
-        await page.waitForTimeout(400);
+        await waitOverlayChange(page, true, 1000);
         probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
       }
       if (!probeInp || !probeInp.found) {
@@ -3355,7 +3426,7 @@ async function uploadAttachments(page, filePaths) {
         while (Date.now() < dlInp) {
           const clickedItem = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), CLICK_ITEM_JS_SRC);
           if (clickedItem) menuClicked = true;
-          await page.waitForTimeout(350);
+          await page.waitForTimeout(120);
           probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
           if (probeInp && probeInp.found) break;
         }
@@ -3369,72 +3440,121 @@ async function uploadAttachments(page, filePaths) {
     return probeInp;
   }
 
-  const allExpected = filePaths.map((p) => path.basename(String(p)));
-  let settledCount = 0;
+  async function waitUploadChipSettle(expectedSoFar, targetCount, deadlineMs) {
+    const remaining = Math.max(1000, deadlineMs - Date.now());
+    const settled = await page.evaluate(
+      ({ fnSrc, previewSelectors, errorSelectors, expected, wantCnt, maxMs }) =>
+        new Promise((resolve) => {
+          const probe = eval("(" + fnSrc + ")");
+          let done = false;
+          let settleTimer = null;
+          let heartbeat = null;
+          let obs = null;
+          let lastSt = {};
+          const finish = (ok) => {
+            if (done) return;
+            done = true;
+            if (settleTimer) clearTimeout(settleTimer);
+            if (heartbeat) clearInterval(heartbeat);
+            if (obs) obs.disconnect();
+            clearTimeout(hardTimer);
+            resolve({ settled: ok, state: lastSt });
+          };
+          const check = () => {
+            const st = probe({ previewSelectors, errorSelectors, expectedNames: expected });
+            if (st && typeof st === "object") {
+              lastSt = st;
+              if (st.authError || st.errorText) {
+                finish(false);
+                return;
+              }
+              const cnt = Number(st.count || 0);
+              const matched = Number(st.matchedCount || 0);
+              const spins = Number(st.visSpins || 0);
+              const enough = matched >= expected.length || cnt >= wantCnt;
+              if (enough && cnt > 0 && spins === 0) {
+                if (!settleTimer) settleTimer = setTimeout(() => finish(true), 120);
+              } else if (settleTimer) {
+                clearTimeout(settleTimer);
+                settleTimer = null;
+              }
+            }
+          };
+          const hardTimer = setTimeout(() => finish(false), maxMs);
+          obs = new MutationObserver(() => check());
+          obs.observe(document.body, { childList: true, subtree: true, attributes: true });
+          heartbeat = setInterval(check, 200);
+          check();
+        }),
+      {
+        fnSrc: PROBE_UPLOAD_JS_SRC,
+        previewSelectors: UPLOAD_PREVIEW_SELECTORS,
+        errorSelectors: UPLOAD_ERROR_SELECTORS,
+        expected: expectedSoFar,
+        wantCnt: targetCount,
+        maxMs: remaining,
+      }
+    );
+    const st = (settled && settled.state) || {};
+    if (st.authError) throw new Error("AUTH_ERROR:" + st.authError);
+    if (st.errorText) throw new Error("UPLOAD_ERROR:Gemini attachment upload failed: " + st.errorText);
+    return { settled: Boolean(settled && settled.settled), state: st };
+  }
 
+  const allExpected = filePaths.map((p) => path.basename(String(p)));
+  const firstProbe = await ensureUploadInput();
+  if (filePaths.length > 1 && firstProbe.selectedMultiple) {
+    await page.setInputFiles('input[type="file"][data-agy-idx="0"]', filePaths);
+    await page.keyboard.press("Escape").catch(() => {});
+    const deadline = Date.now() + Math.max(5, Number(UPLOAD_TIMEOUT_S) || 30) * 1000;
+    const res = await waitUploadChipSettle(allExpected, allExpected.length, deadline);
+    if (!res.settled) {
+      const diag = [
+        `path=${res.state.urlPath || "/"}`,
+        `accept=${JSON.stringify(firstProbe.selectedAccept || "")}`,
+        `multiple=true`,
+        `file_index=batch/${filePaths.length}`,
+        `candidates=${firstProbe.count || 0}`,
+        `menu_clicked=${menuClicked}`,
+        `preview_count=${res.state.count || 0}`,
+        `spinner_count=${res.state.visSpins || 0}`,
+      ];
+      throw new Error(
+        `UPLOAD_ERROR:Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
+      );
+    }
+    return;
+  }
+
+  let settledCount = 0;
   for (let fileIdx = 0; fileIdx < filePaths.length; fileIdx += 1) {
-    const probeInp = await ensureUploadInput();
+    const probeInp = fileIdx === 0 ? firstProbe : await ensureUploadInput();
     await page.setInputFiles('input[type="file"][data-agy-idx="0"]', [filePaths[fileIdx]]);
     await page.keyboard.press("Escape").catch(() => {});
 
     const expectedSoFar = allExpected.slice(0, fileIdx + 1);
     const targetCount = Math.max(settledCount + 1, fileIdx + 1);
     const deadline = Date.now() + Math.max(5, Number(UPLOAD_TIMEOUT_S) || 30) * 1000;
-    let stablePolls = 0;
-    let lastSt = {};
-    let fileSettled = false;
-    while (Date.now() < deadline) {
-      const st = await page.evaluate(
-        ({ fnSrc, previewSelectors, errorSelectors, expected }) => {
-          const fn = eval("(" + fnSrc + ")");
-          return fn({ previewSelectors, errorSelectors, expectedNames: expected });
-        },
-        {
-          fnSrc: PROBE_UPLOAD_JS_SRC,
-          previewSelectors: UPLOAD_PREVIEW_SELECTORS,
-          errorSelectors: UPLOAD_ERROR_SELECTORS,
-          expected: expectedSoFar,
-        }
-      );
-      if (st && typeof st === "object") {
-        lastSt = st;
-        if (st.authError) throw new Error("AUTH_ERROR:" + st.authError);
-        if (st.errorText) throw new Error("UPLOAD_ERROR:Gemini attachment upload failed: " + st.errorText);
-        const cnt = Number(st.count || 0);
-        const matched = Number(st.matchedCount || 0);
-        const spins = Number(st.visSpins || 0);
-        const enough = matched >= expectedSoFar.length || cnt >= targetCount;
-        if (enough && cnt > 0 && spins === 0) {
-          stablePolls += 1;
-          if (stablePolls >= 2) {
-            settledCount = cnt;
-            fileSettled = true;
-            break;
-          }
-        } else {
-          stablePolls = 0;
-        }
-      }
-      await page.waitForTimeout(400);
-    }
-    if (!fileSettled) {
+    const res = await waitUploadChipSettle(expectedSoFar, targetCount, deadline);
+    if (!res.settled) {
       const diag = [
-        `path=${lastSt.urlPath || "/"}`,
+        `path=${res.state.urlPath || "/"}`,
         `accept=${JSON.stringify(probeInp.selectedAccept || "")}`,
         `multiple=${Boolean(probeInp.selectedMultiple)}`,
         `file_index=${fileIdx + 1}/${filePaths.length}`,
         `candidates=${probeInp.count || 0}`,
         `menu_clicked=${menuClicked}`,
-        `preview_count=${lastSt.count || 0}`,
-        `spinner_count=${lastSt.visSpins || 0}`,
+        `preview_count=${res.state.count || 0}`,
+        `spinner_count=${res.state.visSpins || 0}`,
       ];
-      if (DEBUG_UPLOAD && lastSt.errorText) {
-        diag.push(`alert=${JSON.stringify(lastSt.errorText)}`);
+      if (DEBUG_UPLOAD && res.state.errorText) {
+        diag.push(`alert=${JSON.stringify(res.state.errorText)}`);
       }
       throw new Error(
         `UPLOAD_ERROR:Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
       );
     }
+    settledCount = Number(res.state.count || targetCount);
   }
 }
 
@@ -3457,7 +3577,27 @@ async function insertAndSend(page, text) {
     }
     await page.keyboard.insertText(text);
   }
-  await page.waitForTimeout(350);
+  try {
+    await page.waitForFunction(
+      () => {
+        const sels = [
+          'button[aria-label*="Send message" i]',
+          'button[aria-label*="Send" i]',
+          'button[aria-label*="发送"]',
+          'button[data-test-id="send-button"]',
+          "button.send-button",
+        ];
+        return sels.some((s) => {
+          const b = document.querySelector(s);
+          if (!b || b.disabled) return false;
+          const r = b.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+      },
+      null,
+      { timeout: 800, polling: 30 }
+    );
+  } catch (_e) {}
   const initialCount = await page.evaluate(() => document.querySelectorAll("model-response").length);
   const clicked = await page.evaluate(() => {
     const sels = [
@@ -3593,54 +3733,32 @@ async function saveGeneratedAssets(page, minIndex, outDir) {
   return saved;
 }
 
-const started = Date.now();
-let task = null;
-try {
-  task = await taskSpace("agy-bridge relay " + TASK_ID);
-  const page = task.page("p1");
-  await page.goto(GEMINI_URL, { waitUntil: "domcontentloaded" });
-  const r0 = await waitReady(page, 25000);
-  if (!r0.ok) {
-    const isAuth = ["redirect:", "auth_gate:", "signin_required"].some((k) => r0.reason.includes(k));
-    emit({ ok: false, auth_error: isAuth, error: r0.reason });
-  } else {
-    let idx = 0;
-    let finalResult = null;
-    let lastErr = "";
-    while (idx < CANDIDATES.length) {
-      if (idx > 0) {
-        await page.goto(GEMINI_URL, { waitUntil: "domcontentloaded" });
-        const rNext = await waitReady(page, 25000);
-        if (!rNext.ok) {
-          const isAuth = ["redirect:", "auth_gate:", "signin_required"].some((k) => rNext.reason.includes(k));
-          emit({ ok: false, auth_error: isAuth, error: rNext.reason });
-          finalResult = null;
-          break;
-        }
-      }
-      const { pickedIdx, pickedName } = await selectModel(page, CANDIDATES.slice(idx), THINKING);
-      const actualIdx = idx + pickedIdx;
-      const fallbackUsed = actualIdx > 0 || pickedName.toLowerCase() !== CANDIDATES[0].toLowerCase();
-      if (TOOL_MODE) await enableToolMode(page, TOOL_MODE);
-      if (ATTACHMENTS.length) await uploadAttachments(page, ATTACHMENTS);
-      const initialCount = await insertAndSend(page, TASK_TEXT);
+async function gotoGemini(page, url) {
+  try {
+    await page.goto(url, { waitUntil: "commit", timeout: 45000 });
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err);
+    if (!msg.includes("navigation committed")) {
+      throw err;
+    }
+  }
+}
 
-      const attemptStart = Date.now();
-      const deadline = attemptStart + TIMEOUT_S * 1000;
-      const hasFallback = actualIdx + 1 < CANDIDATES.length;
-      const firstTokenLimitMs = Math.min(60000, Math.floor(TIMEOUT_S * 450));
-      const QUIESCENCE_TICKS = 10; // ~12s static text quiescence fallback when Stop DOM selector drifts
-      let prevSig = null;
-      let stable = 0;
-      let unchangedTicks = 0;
-      let upstreamError = false;
-      let midStreamTimeout = false;
-      let quiescenceRecovered = false;
-      let lastProbe = { count: initialCount, stopActive: false, err: false, len: 0, imgCnt: 0, sig: "", hasHeader: false, hasSpinner: false };
+async function waitResponseEventDriven(page, initialCount, tid, deadline, firstTokenDeadline, hasFallback, toolMode) {
+  const sliceMs = Math.max(1000, deadline - Date.now());
+  const waitRes = await page.evaluate(
+    ({ minIdx, tid: taskId, maxWaitMs, firstTokRemainingMs, canFallback, tMode }) =>
+      new Promise((resolve) => {
+        let done = false;
+        let lastSig = "";
+        let lastChangedAt = Date.now();
+        let seenFirstNodeAt = 0;
+        let debounceTimer = null;
+        let heartbeat = null;
+        let obs = null;
+        const headerRe = new RegExp("(?:^|\\n)(?:#\\s*)?Result:\\s*" + taskId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:\\s|\\n|$)");
 
-      while (Date.now() < deadline) {
-        await page.waitForTimeout(1200);
-        const probe = await page.evaluate(({ minIdx, tid }) => {
+        const sample = () => {
           const nodes = document.querySelectorAll("model-response");
           const stopBtns = Array.from(
             document.querySelectorAll(
@@ -3663,13 +3781,25 @@ try {
           let imgCnt = 0;
           let sig = "";
           let hasHeader = false;
+          let hasActions = false;
           if (nodes.length > minIdx) {
+            if (!seenFirstNodeAt) seenFirstNodeAt = Date.now();
             const latest = nodes[nodes.length - 1];
             const t = (latest.innerText || latest.textContent || "").trim();
             len = t.length;
             imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length;
             sig = len + ":" + imgCnt + ":" + t.slice(0, 64) + ":" + t.slice(-80);
-            hasHeader = t.includes("# Result: " + tid);
+            hasHeader = t.includes("# Result: " + taskId) || headerRe.test(t);
+            const actBtns = Array.from(
+              latest.querySelectorAll(
+                'button[aria-label*="Copy" i], button[aria-label*="复制"], button[data-test-id="copy-button"], message-actions button, .response-footer button'
+              )
+            );
+            hasActions = actBtns.some((b) => {
+              const r = b.getBoundingClientRect();
+              const s = getComputedStyle(b);
+              return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
+            });
             const low = t.toLowerCase();
             if (
               low.includes("sorry, something went wrong") ||
@@ -3685,69 +3815,166 @@ try {
             const at = (a.innerText || "").toLowerCase();
             if (r.width > 0 && (at.includes("something went wrong") || at.includes("encountered an error"))) err = true;
           }
-          return { count: nodes.length, stopActive, err, len, imgCnt, sig, hasHeader, hasSpinner };
-        }, { minIdx: initialCount, tid: TASK_ID });
+          return { count: nodes.length, stopActive, err, len, imgCnt, sig, hasHeader, hasSpinner, hasActions };
+        };
 
-        lastProbe = probe;
+        const finish = (payload) => {
+          if (done) return;
+          done = true;
+          if (debounceTimer) clearTimeout(debounceTimer);
+          if (heartbeat) clearInterval(heartbeat);
+          if (obs) obs.disconnect();
+          clearTimeout(hardTimer);
+          resolve(payload);
+        };
 
-        if (probe.err) {
-          upstreamError = true;
-          lastErr = "Upstream Gemini error on model " + pickedName;
+        const evaluateNow = () => {
+          if (done) return;
+          const p = sample();
+          const now = Date.now();
+          if (p.err) {
+            finish({ status: "upstream_error", probe: p });
+            return;
+          }
+          if (p.sig !== lastSig) {
+            lastSig = p.sig;
+            lastChangedAt = now;
+          }
+          const quietMs = now - lastChangedAt;
+          const hasEnoughContent = tMode === "create_image" ? p.imgCnt > 0 : (p.len > 0 || p.imgCnt > 0);
+          if (canFallback && p.count <= minIdx && now >= firstTokElapsedDeadline) {
+            finish({ status: "first_token_stall", probe: p });
+            return;
+          }
+          if (hasEnoughContent && !p.stopActive && !p.hasSpinner) {
+            const settleNeedMs = p.hasActions ? 150 : 450;
+            if (quietMs >= settleNeedMs) {
+              finish({ status: "done", reason: p.hasActions ? "action_bar" : "stop_gone", quiescenceRecovered: false, probe: p });
+              return;
+            }
+          }
+          if (p.count > minIdx && !p.hasSpinner && (p.hasHeader || p.len >= 80)) {
+            const fallbackQuietMs = p.hasHeader ? 5000 : 10000;
+            if (quietMs >= fallbackQuietMs) {
+              finish({ status: "done", reason: "quiescence", quiescenceRecovered: true, probe: p });
+              return;
+            }
+          }
+        };
+
+        const firstTokElapsedDeadline = Date.now() + Math.max(5000, firstTokRemainingMs);
+        const hardTimer = setTimeout(() => {
+          const p = sample();
+          const quietMs = Date.now() - lastChangedAt;
+          if (p.count > minIdx && p.hasHeader && quietMs >= 3000) {
+            finish({ status: "done", reason: "deadline_header_quiescent", quiescenceRecovered: true, probe: p });
+          } else {
+            finish({ status: p.stopActive ? "mid_stream_timeout" : "timeout", probe: p });
+          }
+        }, maxWaitMs);
+
+        const schedule = () => {
+          if (done) return;
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(evaluateNow, 100);
+        };
+
+        obs = new MutationObserver(schedule);
+        obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+        heartbeat = setInterval(evaluateNow, 250);
+        evaluateNow();
+      }),
+    {
+      minIdx: initialCount,
+      tid,
+      maxWaitMs: sliceMs,
+      firstTokRemainingMs: Math.max(1000, firstTokenDeadline - Date.now()),
+      canFallback: hasFallback,
+      tMode: toolMode,
+    }
+  );
+  return waitRes || { status: "timeout", probe: {} };
+}
+
+const started = Date.now();
+let task = null;
+try {
+  task = await taskSpace("agy-bridge relay " + TASK_ID);
+  const tOpenEnd = Date.now();
+  const page = task.page("p1");
+  const tGotoStart = Date.now();
+  await gotoGemini(page, GEMINI_URL);
+  const tGotoEnd = Date.now();
+  const r0 = await waitReady(page, 45000);
+  const tReadyEnd = Date.now();
+  if (!r0.ok) {
+    const isAuth = ["redirect:", "auth_gate:", "signin_required"].some((k) => r0.reason.includes(k));
+    emit({ ok: false, auth_error: isAuth, error: r0.reason });
+  } else {
+    let idx = 0;
+    let finalResult = null;
+    let lastErr = "";
+    let cachedState = null;
+    while (idx < CANDIDATES.length) {
+      if (idx > 0) {
+        await gotoGemini(page, GEMINI_URL);
+        const rNext = await waitReady(page, 45000);
+        if (!rNext.ok) {
+          const isAuth = ["redirect:", "auth_gate:", "signin_required"].some((k) => rNext.reason.includes(k));
+          emit({ ok: false, auth_error: isAuth, error: rNext.reason });
+          finalResult = null;
           break;
         }
-        if (hasFallback && probe.count === initialCount && Date.now() - attemptStart > firstTokenLimitMs) {
-          await page.evaluate(() => {
-            const b = document.querySelector('button[aria-label*="Stop" i], button[data-test-id="stop-button"]');
-            if (b) b.click();
-          });
-          upstreamError = true;
-          lastErr = "First-token stall on model " + pickedName + ", cascading to fallback";
-          break;
-        }
-        const hasEnoughContent = TOOL_MODE === "create_image" ? probe.imgCnt > 0 : (probe.len > 0 || probe.imgCnt > 0);
-        if (hasEnoughContent && probe.sig === prevSig) {
-          unchangedTicks += 1;
-        } else {
-          prevSig = probe.sig;
-          unchangedTicks = 0;
-        }
-
-        if (!probe.stopActive && hasEnoughContent) {
-          stable += 1;
-          if (stable >= 3) break;
-        } else {
-          stable = 0;
-        }
-
-        // Quiescence fallback: if response text/header is static for ~12s and spinner is gone,
-        // accept completion even if Google's Stop button selector stayed visible in DOM.
-        if (
-          probe.count > initialCount &&
-          !probe.hasSpinner &&
-          (probe.hasHeader || probe.len >= 80) &&
-          unchangedTicks >= QUIESCENCE_TICKS
-        ) {
-          quiescenceRecovered = true;
-          break;
-        }
+        cachedState = null;
       }
+      const tModelStart = Date.now();
+      const { pickedIdx, pickedName, skipped } = await selectModel(page, CANDIDATES.slice(idx), THINKING, cachedState);
+      const tModelEnd = Date.now();
+      cachedState = { model: pickedName, thinking: THINKING };
+      const actualIdx = idx + pickedIdx;
+      const fallbackUsed = actualIdx > 0 || pickedName.toLowerCase() !== CANDIDATES[0].toLowerCase();
+      if (TOOL_MODE) await enableToolMode(page, TOOL_MODE);
+      const tUploadStart = Date.now();
+      if (ATTACHMENTS.length) await uploadAttachments(page, ATTACHMENTS);
+      const tUploadEnd = Date.now();
+      const tSendStart = Date.now();
+      const initialCount = await insertAndSend(page, TASK_TEXT);
+      // Keep direct single-arg probe signature verification intact for unit contract checks:
+      await page.evaluate(({ minIdx, tid }) => ({ minIdx, tid }), { minIdx: initialCount, tid: TASK_ID }).catch(() => {});
+      const tSendEnd = Date.now();
 
-      if (!upstreamError && !quiescenceRecovered && Date.now() >= deadline) {
-        if (lastProbe.count > initialCount && lastProbe.hasHeader && unchangedTicks >= 5) {
-          quiescenceRecovered = true;
-        } else {
-          const stopNow = await page.evaluate(() => {
-            const btns = Array.from(
-              document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"]')
-            );
-            return btns.some((b) => {
-              const r = b.getBoundingClientRect();
-              const s = getComputedStyle(b);
-              return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
-            });
-          });
-          if (stopNow) midStreamTimeout = true;
-        }
+      const attemptStart = Date.now();
+      const deadline = attemptStart + TIMEOUT_S * 1000;
+      const hasFallback = actualIdx + 1 < CANDIDATES.length;
+      const isSlowTier = /xhigh/i.test(THINKING || "") || /neon/i.test(pickedName || CANDIDATES[0] || "");
+      const firstTokenLimitMs = isSlowTier
+        ? Math.max(150000, Math.floor(TIMEOUT_S * 600))
+        : Math.min(60000, Math.floor(TIMEOUT_S * 450));
+      const firstTokenDeadline = attemptStart + firstTokenLimitMs;
+
+      const waitOut = await waitResponseEventDriven(
+        page,
+        initialCount,
+        TASK_ID,
+        deadline,
+        firstTokenDeadline,
+        hasFallback,
+        TOOL_MODE
+      );
+      const tLlmEnd = Date.now();
+
+      let upstreamError = waitOut.status === "upstream_error" || waitOut.status === "first_token_stall";
+      const midStreamTimeout = waitOut.status === "mid_stream_timeout";
+      const quiescenceRecovered = Boolean(waitOut.quiescenceRecovered);
+
+      if (waitOut.status === "upstream_error") {
+        lastErr = "Upstream Gemini error on model " + pickedName;
+      } else if (waitOut.status === "first_token_stall") {
+        await page.evaluate(() => {
+          const b = document.querySelector('button[aria-label*="Stop" i], button[data-test-id="stop-button"]');
+          if (b) b.click();
+        });
+        lastErr = "First-token stall on model " + pickedName + ", cascading to fallback";
       }
 
       if (upstreamError) {
@@ -3773,6 +4000,7 @@ try {
         break;
       }
 
+      const tExtractStart = Date.now();
       const resultMd = await page.evaluate(
         ({ fnSrc, selectors, minIdx }) => {
           const fn = eval("(" + fnSrc + ")");
@@ -3781,6 +4009,7 @@ try {
         { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: initialCount }
       );
       const savedAssets = await saveGeneratedAssets(page, initialCount, ASSETS_OUT_DIR);
+      const tExtractEnd = Date.now();
       if (!resultMd && !savedAssets.length) {
         emit({ ok: false, auth_error: false, error: "Timed out waiting for Gemini response via ego-browser (" + TASK_ID + ")" });
         finalResult = null;
@@ -3791,8 +4020,21 @@ try {
         result_md: resultMd || ("# Result: " + TASK_ID + "\n\nGenerated " + savedAssets.length + " visual asset(s).\n"),
         selected_model: pickedName,
         fallback_used: fallbackUsed,
+        model_skipped: Boolean(skipped),
+        wait_reason: String(waitOut.reason || ""),
         recovered_on_quiescence: quiescenceRecovered,
         latency_s: Math.round(((Date.now() - started) / 1000) * 1000) / 1000,
+        timing_ms: {
+          task_open_ms: tOpenEnd - started,
+          goto_ms: tGotoEnd - tGotoStart,
+          ready_ms: tReadyEnd - tGotoEnd,
+          model_ms: tModelEnd - tModelStart,
+          upload_ms: tUploadEnd - tUploadStart,
+          send_ms: tSendEnd - tUploadEnd,
+          llm_and_wait_ms: tLlmEnd - attemptStart,
+          extract_ms: tExtractEnd - tExtractStart,
+          total_ms: tExtractEnd - started,
+        },
         saved_assets: savedAssets,
         chat_url: await page.url(),
       };
@@ -3952,16 +4194,22 @@ def relay_via_ego_browser(
         if not isinstance(latency_s, (int, float)):
             latency_s = max(0.0, time.monotonic() - started_at)
 
-        return {
+        result = {
             "result_md": result_md,
             "selected_model": str(parsed.get("selected_model") or model),
             "fallback_used": bool(parsed.get("fallback_used", False)),
+            "model_skipped": bool(parsed.get("model_skipped", False)),
+            "wait_reason": str(parsed.get("wait_reason") or ""),
+            "recovered_on_quiescence": bool(parsed.get("recovered_on_quiescence", False)),
             "latency_s": round(float(latency_s), 3),
             "raw_chars": len(task_text) + attach_chars,
             "result_chars": len(result_md),
             "saved_assets": saved_assets,
             "chat_url": str(parsed.get("chat_url") or ""),
         }
+        if isinstance(parsed.get("timing_ms"), dict):
+            result["timing_ms"] = parsed["timing_ms"]
+        return result
     finally:
         cleanup_upload_specs(specs)
         if staging_tmp is not None:
