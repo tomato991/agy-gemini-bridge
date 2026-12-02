@@ -1183,13 +1183,20 @@ def _relay_via_cdp(
     debug_upload: bool = False,
     active_port_file: Optional[Path] = None,
 ) -> Tuple[str, Dict[str, Any]]:
+    ego_tip = (
+        " Or run with `--mode auto` / `--mode ego-browser` (Ego Lite is available on this host)."
+        if hasattr(web_relay, "is_ego_browser_available") and web_relay.is_ego_browser_available()
+        else ""
+    )
     if not _playwright_available():
-        raise BridgeError("Playwright is not installed; install playwright or use --mode bundle")
+        raise BridgeError(
+            "Playwright is not installed; install playwright or use --mode bundle." + ego_tip
+        )
     if not _probe_cdp_reachable(cdp_url, active_port_file=active_port_file):
         raise BridgeError(
             f"CDP endpoint {_redact_cdp_endpoint(cdp_url)} is not reachable. "
             "Run `agy-bridge browser connect --wait-allow 60` "
-            "(or `agy-bridge browser start`), or use --mode local-llm / --mode bundle."
+            "(or `agy-bridge browser start`), or use --mode local-llm / --mode bundle." + ego_tip
         )
 
     connect_cdp_url = cdp_url

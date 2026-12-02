@@ -9,6 +9,7 @@ import json
 import mimetypes
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -27,7 +28,11 @@ DEFAULT_CDP_PORT = 9222
 DEFAULT_CDP_URL = f"http://127.0.0.1:{DEFAULT_CDP_PORT}"
 DEFAULT_GEMINI_URL = "https://gemini.google.com/app"
 DEFAULT_CHROME_PROFILE_DIR = Path.home() / ".config" / "agy-gemini-bridge" / "chrome-profile"
-HOST_DEVTOOLS_ACTIVE_PORT = Path.home() / ".config" / "google-chrome" / "DevToolsActivePort"
+HOST_DEVTOOLS_ACTIVE_PORT = (
+    Path.home() / "Library" / "Application Support" / "Google" / "Chrome" / "DevToolsActivePort"
+    if sys.platform == "darwin"
+    else Path.home() / ".config" / "google-chrome" / "DevToolsActivePort"
+)
 DEFAULT_DEVTOOLS_ACTIVE_PORT_FILE = HOST_DEVTOOLS_ACTIVE_PORT
 _ORIG_HOST_DEVTOOLS_ACTIVE_PORT = HOST_DEVTOOLS_ACTIVE_PORT
 DEFAULT_ALLOW_WAIT_SECONDS = 60.0
@@ -1117,25 +1122,57 @@ def _playwright_available() -> bool:
 def _iter_chrome_processes() -> List[Tuple[int, List[str]]]:
     results: List[Tuple[int, List[str]]] = []
     proc_root = Path("/proc")
-    if not proc_root.is_dir():
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            cmdline_path = entry / "cmdline"
+            try:
+                raw = cmdline_path.read_bytes()
+            except OSError:
+                continue
+            if not raw:
+                continue
+            args = [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
+            if not args:
+                continue
+            exe_name = os.path.basename(args[0]).lower()
+            if "chrome" in exe_name or "chromium" in exe_name:
+                results.append((pid, args))
         return results
-    for entry in proc_root.iterdir():
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        cmdline_path = entry / "cmdline"
-        try:
-            raw = cmdline_path.read_bytes()
-        except OSError:
-            continue
-        if not raw:
-            continue
-        args = [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
-        if not args:
-            continue
-        exe_name = os.path.basename(args[0]).lower()
-        if "chrome" in exe_name or "chromium" in exe_name:
-            results.append((pid, args))
+
+    # macOS / BSD fallback where /proc does not exist
+    try:
+        proc = subprocess.run(
+            ["ps", "-ax", "-o", "pid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return results
+        for line in (proc.stdout or "").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split(None, 1)
+            if len(parts) != 2 or not parts[0].isdigit():
+                continue
+            pid = int(parts[0])
+            cmd_str = parts[1].strip()
+            try:
+                args = shlex.split(cmd_str)
+            except ValueError:
+                args = cmd_str.split()
+            if not args:
+                continue
+            exe_name = os.path.basename(args[0]).lower()
+            if "chrome" in exe_name or "chromium" in exe_name:
+                results.append((pid, args))
+    except Exception:
+        return results
     return results
 
 
@@ -1488,11 +1525,15 @@ def browser_status(
             if ego_exec
             else "Run: agy-bridge browser start"
         )
-        recommended_action = (
-            "Run: agy-bridge browser connect --wait-allow 60"
-            if harness_status.get("needs_connect")
-            else next_action
-        )
+        if harness_status.get("needs_connect"):
+            recommended_action = "Run: agy-bridge browser connect --wait-allow 60"
+        elif ego_exec:
+            recommended_action = (
+                "Ready via Ego Lite: agy-bridge relay --task-id <taskId> --mode auto "
+                "(or --mode ego-browser); or run agy-bridge browser start for Chrome CDP"
+            )
+        else:
+            recommended_action = next_action
     elif not pw_avail:
         next_action = "Install python playwright or use: agy-bridge relay --mode bundle"
         recommended_action = next_action
@@ -3259,7 +3300,19 @@ async function selectModel(page, candList, thinkingLvl) {
 async function enableToolMode(page, modeName) {
   if (!modeName) return;
   const pattern = modeName === "create_image" ? "create image|生成图片" : modeName;
-  await page.click('button[aria-label="Upload & tools"]', { label: "Open Upload & tools menu" });
+  const openedTools = await page.evaluate(() => {
+    const btn = document.querySelector(
+      'button[aria-label*="Upload & tools" i], button[aria-label*="上传和工具"], button[aria-label*="Tools" i]'
+    );
+    if (!btn) return false;
+    btn.click();
+    return true;
+  });
+  if (!openedTools) {
+    try {
+      await page.click('button[aria-label="Upload & tools"]', { label: "Open Upload & tools menu" });
+    } catch (_e) {}
+  }
   await page.waitForTimeout(500);
   const clicked = await page.evaluate((pat) => {
     const re = new RegExp(pat, "i");
@@ -3394,7 +3447,14 @@ async function insertAndSend(page, text) {
     { fnSrc: INSERT_JS_SRC, selectors: EDITOR_SELECTORS, txt: text }
   );
   if (!insRes || !insRes.ok) {
-    await page.focus('rich-textarea div[role="textbox"]');
+    try {
+      await page.focus('rich-textarea div[role="textbox"] >> nth=0');
+    } catch (_eFocus) {
+      await page.evaluate(() => {
+        const el = document.querySelector('rich-textarea div[role="textbox"], div[contenteditable="true"][role="textbox"]');
+        if (el) el.focus();
+      });
+    }
     await page.keyboard.insertText(text);
   }
   await page.waitForTimeout(350);
