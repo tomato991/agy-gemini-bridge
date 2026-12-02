@@ -381,7 +381,7 @@ SCORE_AND_MARK_FILE_INPUT_JS = r"""
       if (((el.className || "").toString()).includes("hidden-file-input")) score += 10;
       if (el.multiple) score += 5;
     }
-    summary.push({ idx, accept: acceptRaw, disabled: Boolean(el.disabled), inComposer, score });
+    summary.push({ idx, accept: acceptRaw, disabled: Boolean(el.disabled), multiple: Boolean(el.multiple), inComposer, score });
     if (score >= 0) {
       validCount += 1;
       if (!best || score > best.score) {
@@ -398,6 +398,7 @@ SCORE_AND_MARK_FILE_INPUT_JS = r"""
     validCount,
     selectedAccept: best ? best.accept : "",
     selectedInComposer: best ? best.inComposer : false,
+    selectedMultiple: best ? Boolean(best.el.multiple) : false,
     candidatesSummary: summary.slice(0, 6),
   };
 }
@@ -1694,84 +1695,101 @@ def _upload_playwright_attachments(
     if auth_reason:
         raise WebRelayAuthError(f"Web Gemini auth redirect before upload ({auth_reason})")
 
+    def _ensure_upload_input() -> Tuple[Dict[str, Any], bool]:
+        step_menu_clicked = False
+        inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
+        if not isinstance(inp, dict) or not inp.get("found"):
+            clicked = bool(page.evaluate(OPEN_UPLOAD_MENU_JS))
+            if clicked:
+                step_menu_clicked = True
+                time.sleep(0.4)
+                inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
+            if not isinstance(inp, dict) or not inp.get("found"):
+                deadline_inp = time.monotonic() + 5.0
+                while time.monotonic() < deadline_inp:
+                    item_clicked = page.evaluate(CLICK_UPLOAD_FILES_MENU_ITEM_JS)
+                    if item_clicked:
+                        step_menu_clicked = True
+                    time.sleep(0.35)
+                    inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
+                    if isinstance(inp, dict) and inp.get("found"):
+                        break
+
+        if not isinstance(inp, dict) or not inp.get("found"):
+            cnt = inp.get("count", 0) if isinstance(inp, dict) else 0
+            raise WebRelayUploadError(
+                f"Could not locate compatible non-image file upload input (candidates={cnt}, menu_clicked={menu_clicked or step_menu_clicked}). "
+                "The task was not submitted."
+            )
+        return inp, step_menu_clicked
+
     menu_clicked = False
-    probe_inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
-    if not isinstance(probe_inp, dict) or not probe_inp.get("found"):
-        clicked = bool(page.evaluate(OPEN_UPLOAD_MENU_JS))
-        if clicked:
-            menu_clicked = True
+    all_expected = [str(s["display_name"]) for s in specs]
+    settled_count = 0
+
+    for file_idx, spec in enumerate(specs):
+        probe_inp, step_menu = _ensure_upload_input()
+        menu_clicked = menu_clicked or step_menu
+        # Upload sequentially one file per CDP setFileInputFiles call so single-file
+        # Gemini <input type="file"> controls reliably mount every attachment chip.
+        page.locator('input[type="file"][data-agy-idx="0"]').first.set_input_files([str(spec["upload_path"])])
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+
+        expected_so_far = all_expected[: file_idx + 1]
+        target_count = max(settled_count + 1, file_idx + 1)
+        deadline = time.monotonic() + max(5.0, float(upload_timeout))
+        stable_polls = 0
+        last_st: Dict[str, Any] = {}
+        file_settled = False
+        while time.monotonic() < deadline:
+            st = page.evaluate(
+                PROBE_UPLOAD_STATE_JS,
+                {
+                    "previewSelectors": list(UPLOAD_PREVIEW_SELECTORS),
+                    "errorSelectors": list(UPLOAD_ERROR_SELECTORS),
+                    "expectedNames": expected_so_far,
+                },
+            )
+            if isinstance(st, dict):
+                last_st = st
+                if st.get("authError"):
+                    raise WebRelayAuthError(f"Web Gemini auth redirect during upload ({st['authError']})")
+                if st.get("errorText"):
+                    raise WebRelayUploadError(f"Gemini attachment upload failed: {st['errorText']}")
+                count = int(st.get("count") or 0)
+                matched = int(st.get("matchedCount") or 0)
+                vis_spins = int(st.get("visSpins") or 0)
+                enough = matched >= len(expected_so_far) or count >= target_count
+                if enough and count > 0 and vis_spins == 0:
+                    stable_polls += 1
+                    if stable_polls >= 2:
+                        settled_count = count
+                        file_settled = True
+                        break
+                else:
+                    stable_polls = 0
             time.sleep(0.4)
-            probe_inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
-        if not isinstance(probe_inp, dict) or not probe_inp.get("found"):
-            deadline_inp = time.monotonic() + 5.0
-            while time.monotonic() < deadline_inp:
-                item_clicked = page.evaluate(CLICK_UPLOAD_FILES_MENU_ITEM_JS)
-                if item_clicked:
-                    menu_clicked = True
-                time.sleep(0.35)
-                probe_inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
-                if isinstance(probe_inp, dict) and probe_inp.get("found"):
-                    break
 
-    if not isinstance(probe_inp, dict) or not probe_inp.get("found"):
-        cnt = probe_inp.get("count", 0) if isinstance(probe_inp, dict) else 0
-        raise WebRelayUploadError(
-            f"Could not locate compatible non-image file upload input (candidates={cnt}, menu_clicked={menu_clicked}). "
-            "The task was not submitted."
-        )
-
-    upload_paths = [str(s["upload_path"]) for s in specs]
-    expected_names = [str(s["display_name"]) for s in specs]
-    page.locator('input[type="file"][data-agy-idx="0"]').first.set_input_files(upload_paths)
-    try:
-        page.keyboard.press("Escape")
-    except Exception:
-        pass
-
-    deadline = time.monotonic() + max(5.0, float(upload_timeout))
-    stable_polls = 0
-    last_st: Dict[str, Any] = {}
-    while time.monotonic() < deadline:
-        st = page.evaluate(
-            PROBE_UPLOAD_STATE_JS,
-            {
-                "previewSelectors": list(UPLOAD_PREVIEW_SELECTORS),
-                "errorSelectors": list(UPLOAD_ERROR_SELECTORS),
-                "expectedNames": expected_names,
-            },
-        )
-        if isinstance(st, dict):
-            last_st = st
-            if st.get("authError"):
-                raise WebRelayAuthError(f"Web Gemini auth redirect during upload ({st['authError']})")
-            if st.get("errorText"):
-                raise WebRelayUploadError(f"Gemini attachment upload failed: {st['errorText']}")
-            count = int(st.get("count") or 0)
-            matched = int(st.get("matchedCount") or 0)
-            vis_spins = int(st.get("visSpins") or 0)
-            enough = matched >= len(expected_names) or count >= len(expected_names)
-            if enough and count > 0 and vis_spins == 0:
-                stable_polls += 1
-                if stable_polls >= 2:
-                    return
-            else:
-                stable_polls = 0
-        time.sleep(0.4)
-
-    diag_parts = [
-        f"path={last_st.get('urlPath', '/')}",
-        f"accept={probe_inp.get('selectedAccept', '')!r}",
-        f"candidates={probe_inp.get('count', 0)}",
-        f"menu_clicked={menu_clicked}",
-        f"preview_count={last_st.get('count', 0)}",
-        f"spinner_count={last_st.get('visSpins', 0)}",
-    ]
-    if debug_upload and last_st.get("errorText"):
-        diag_parts.append(f"alert={last_st['errorText']!r}")
-    raise WebRelayUploadError(
-        f"Timed out waiting for uploader-file-preview chip to settle ({', '.join(diag_parts)}). "
-        "The task was not submitted."
-    )
+        if not file_settled:
+            diag_parts = [
+                f"path={last_st.get('urlPath', '/')}",
+                f"accept={probe_inp.get('selectedAccept', '')!r}",
+                f"multiple={bool(probe_inp.get('selectedMultiple'))}",
+                f"file_index={file_idx + 1}/{len(specs)}",
+                f"candidates={probe_inp.get('count', 0)}",
+                f"menu_clicked={menu_clicked}",
+                f"preview_count={last_st.get('count', 0)}",
+                f"spinner_count={last_st.get('visSpins', 0)}",
+            ]
+            if debug_upload and last_st.get("errorText"):
+                diag_parts.append(f"alert={last_st['errorText']!r}")
+            raise WebRelayUploadError(
+                f"Timed out waiting for uploader-file-preview chip to settle ({', '.join(diag_parts)}). "
+                "The task was not submitted."
+            )
 
 
 def _insert_prompt_fast(page: Any, editor: Any, editor_selectors: Sequence[str], prompt_text: str) -> None:
@@ -2578,80 +2596,95 @@ def _upload_attachments(file_paths):
         raise RuntimeError("AUTH_ERROR:" + auth0)
 
     menu_clicked = False
-    probe_inp = js("(" + SCORE_INPUT_JS_FN + ")()") or {}
-    if not probe_inp.get("found"):
-        if js("(" + OPEN_MENU_JS_FN + ")()"):
-            menu_clicked = True
-            wait(0.4)
-            probe_inp = js("(" + SCORE_INPUT_JS_FN + ")()") or {}
+
+    def _ensure_upload_input():
+        nonlocal menu_clicked
+        probe_inp = js("(" + SCORE_INPUT_JS_FN + ")()") or {}
         if not probe_inp.get("found"):
-            dl_inp = time.monotonic() + 5.0
-            while time.monotonic() < dl_inp:
-                if js("(" + CLICK_ITEM_JS_FN + ")()"):
-                    menu_clicked = True
-                wait(0.35)
+            if js("(" + OPEN_MENU_JS_FN + ")()"):
+                menu_clicked = True
+                wait(0.4)
                 probe_inp = js("(" + SCORE_INPUT_JS_FN + ")()") or {}
-                if probe_inp.get("found"):
-                    break
+            if not probe_inp.get("found"):
+                dl_inp = time.monotonic() + 5.0
+                while time.monotonic() < dl_inp:
+                    if js("(" + CLICK_ITEM_JS_FN + ")()"):
+                        menu_clicked = True
+                    wait(0.35)
+                    probe_inp = js("(" + SCORE_INPUT_JS_FN + ")()") or {}
+                    if probe_inp.get("found"):
+                        break
 
-    if not probe_inp.get("found"):
-        raise RuntimeError(
-            "UPLOAD_ERROR:Could not mount compatible non-image Gemini file upload input "
-            f"(candidates={probe_inp.get('count', 0)}, menu_clicked={menu_clicked}). The task was not submitted."
-        )
+        if not probe_inp.get("found"):
+            raise RuntimeError(
+                "UPLOAD_ERROR:Could not mount compatible non-image Gemini file upload input "
+                f"(candidates={probe_inp.get('count', 0)}, menu_clicked={menu_clicked}). The task was not submitted."
+            )
+        return probe_inp
 
-    payload_files = file_paths[0] if len(file_paths) == 1 else list(file_paths)
-    upload_file('input[type="file"][data-agy-idx="0"]', payload_files)
-    js('''(() => {
-      const pane = document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role="menu"]');
-      if (pane) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
-    })()''')
+    all_expected = [p.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] for p in file_paths]
+    settled_count = 0
 
-    expected_names = [p.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] for p in file_paths]
-    probe_arg = json.dumps({
-        "previewSelectors": UPLOAD_PREVIEW_SELECTORS,
-        "errorSelectors": UPLOAD_ERROR_SELECTORS,
-        "expectedNames": expected_names,
-    })
-    probe_expr = "(" + PROBE_UPLOAD_JS_FN + ")(" + probe_arg + ")"
-    dl_chip = time.monotonic() + max(5.0, float(UPLOAD_TIMEOUT_S))
-    stable_polls = 0
-    last_st = {}
-    while time.monotonic() < dl_chip:
-        st = js(probe_expr)
-        if isinstance(st, dict):
-            last_st = st
-            if st.get("authError"):
-                raise RuntimeError("AUTH_ERROR:" + str(st.get("authError")))
-            if st.get("errorText"):
-                raise RuntimeError("UPLOAD_ERROR:Gemini attachment upload failed: " + str(st.get("errorText")))
-            cnt = int(st.get("count") or 0)
-            matched = int(st.get("matchedCount") or 0)
-            spins = int(st.get("visSpins") or 0)
-            enough = matched >= len(expected_names) or cnt >= len(expected_names)
-            if enough and cnt > 0 and spins == 0:
-                stable_polls += 1
-                if stable_polls >= 2:
-                    return
-            else:
-                stable_polls = 0
-        wait(0.4)
+    for file_idx, fp in enumerate(file_paths):
+        probe_inp = _ensure_upload_input()
+        upload_file('input[type="file"][data-agy-idx="0"]', fp)
+        js('''(() => {
+          const pane = document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role="menu"]');
+          if (pane) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
+        })()''')
 
-    diag = [
-        f"path={last_st.get('urlPath', '/')}",
-        f"accept={probe_inp.get('selectedAccept', '')!r}",
-        f"candidates={probe_inp.get('count', 0)}",
-        f"menu_clicked={menu_clicked}",
-        f"preview_count={last_st.get('count', 0)}",
-        f"spinner_count={last_st.get('visSpins', 0)}",
-    ]
-    if DEBUG_UPLOAD and last_st.get("errorText"):
-        diag.append(f"alert={last_st.get('errorText')!r}")
-    raise RuntimeError(
-        "UPLOAD_ERROR:Timed out waiting for uploader-file-preview chip to settle ("
-        + ", ".join(diag)
-        + "). The task was not submitted."
-    )
+        expected_so_far = all_expected[: file_idx + 1]
+        target_count = max(settled_count + 1, file_idx + 1)
+        probe_arg = json.dumps({
+            "previewSelectors": UPLOAD_PREVIEW_SELECTORS,
+            "errorSelectors": UPLOAD_ERROR_SELECTORS,
+            "expectedNames": expected_so_far,
+        })
+        probe_expr = "(" + PROBE_UPLOAD_JS_FN + ")(" + probe_arg + ")"
+        dl_chip = time.monotonic() + max(5.0, float(UPLOAD_TIMEOUT_S))
+        stable_polls = 0
+        last_st = {}
+        file_settled = False
+        while time.monotonic() < dl_chip:
+            st = js(probe_expr)
+            if isinstance(st, dict):
+                last_st = st
+                if st.get("authError"):
+                    raise RuntimeError("AUTH_ERROR:" + str(st.get("authError")))
+                if st.get("errorText"):
+                    raise RuntimeError("UPLOAD_ERROR:Gemini attachment upload failed: " + str(st.get("errorText")))
+                cnt = int(st.get("count") or 0)
+                matched = int(st.get("matchedCount") or 0)
+                spins = int(st.get("visSpins") or 0)
+                enough = matched >= len(expected_so_far) or cnt >= target_count
+                if enough and cnt > 0 and spins == 0:
+                    stable_polls += 1
+                    if stable_polls >= 2:
+                        settled_count = cnt
+                        file_settled = True
+                        break
+                else:
+                    stable_polls = 0
+            wait(0.4)
+
+        if not file_settled:
+            diag = [
+                f"path={last_st.get('urlPath', '/')}",
+                f"accept={probe_inp.get('selectedAccept', '')!r}",
+                f"multiple={bool(probe_inp.get('selectedMultiple'))}",
+                f"file_index={file_idx + 1}/{len(file_paths)}",
+                f"candidates={probe_inp.get('count', 0)}",
+                f"menu_clicked={menu_clicked}",
+                f"preview_count={last_st.get('count', 0)}",
+                f"spinner_count={last_st.get('visSpins', 0)}",
+            ]
+            if DEBUG_UPLOAD and last_st.get("errorText"):
+                diag.append(f"alert={last_st.get('errorText')!r}")
+            raise RuntimeError(
+                "UPLOAD_ERROR:Timed out waiting for uploader-file-preview chip to settle ("
+                + ", ".join(diag)
+                + "). The task was not submitted."
+            )
 
 def _insert_and_send(text):
     ins_expr = (
@@ -2710,8 +2743,9 @@ try:
     target_url, account_prefix = _infer_target_url(GEMINI_URL)
     tid = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]
     switch_tab(tid)
+    activate_tab(tid)
     goto_url(target_url)
-    ok_ready, reason = _wait_ready(20.0)
+    ok_ready, reason = _wait_ready(30.0)
     if not ok_ready:
         is_auth = any(k in reason for k in ("redirect:", "auth_gate:", "signin_required"))
         _emit({"ok": False, "auth_error": is_auth, "upload_error": False, "error": reason})
@@ -2722,7 +2756,7 @@ try:
         while idx < len(CANDIDATES):
             if idx > 0:
                 goto_url(target_url)
-                ok_r2, r2 = _wait_ready(20.0)
+                ok_r2, r2 = _wait_ready(30.0)
                 if not ok_r2:
                     is_auth = any(k in r2 for k in ("redirect:", "auth_gate:", "signin_required"))
                     _emit({"ok": False, "auth_error": is_auth, "upload_error": False, "error": r2})
@@ -3254,81 +3288,101 @@ async function uploadAttachments(page, filePaths) {
   if (auth0) throw new Error("AUTH_ERROR:" + auth0);
 
   let menuClicked = false;
-  let probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
-  if (!probeInp || !probeInp.found) {
-    const opened = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), OPEN_MENU_JS_SRC);
-    if (opened) {
-      menuClicked = true;
-      await page.waitForTimeout(400);
-      probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
+  async function ensureUploadInput() {
+    let probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
+    if (!probeInp || !probeInp.found) {
+      const opened = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), OPEN_MENU_JS_SRC);
+      if (opened) {
+        menuClicked = true;
+        await page.waitForTimeout(400);
+        probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
+      }
+      if (!probeInp || !probeInp.found) {
+        const dlInp = Date.now() + 5000;
+        while (Date.now() < dlInp) {
+          const clickedItem = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), CLICK_ITEM_JS_SRC);
+          if (clickedItem) menuClicked = true;
+          await page.waitForTimeout(350);
+          probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
+          if (probeInp && probeInp.found) break;
+        }
+      }
     }
     if (!probeInp || !probeInp.found) {
-      const dlInp = Date.now() + 5000;
-      while (Date.now() < dlInp) {
-        const clickedItem = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), CLICK_ITEM_JS_SRC);
-        if (clickedItem) menuClicked = true;
-        await page.waitForTimeout(350);
-        probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
-        if (probeInp && probeInp.found) break;
-      }
+      throw new Error(
+        `UPLOAD_ERROR:Could not locate compatible non-image file upload input (candidates=${probeInp ? probeInp.count : 0}, menu_clicked=${menuClicked}). The task was not submitted.`
+      );
     }
+    return probeInp;
   }
-  if (!probeInp || !probeInp.found) {
-    throw new Error(
-      `UPLOAD_ERROR:Could not locate compatible non-image file upload input (candidates=${probeInp ? probeInp.count : 0}, menu_clicked=${menuClicked}). The task was not submitted.`
-    );
-  }
-  await page.setInputFiles('input[type="file"][data-agy-idx="0"]', filePaths);
-  await page.keyboard.press("Escape").catch(() => {});
 
-  const expectedNames = filePaths.map((p) => path.basename(String(p)));
-  const deadline = Date.now() + Math.max(5, Number(UPLOAD_TIMEOUT_S) || 30) * 1000;
-  let stablePolls = 0;
-  let lastSt = {};
-  while (Date.now() < deadline) {
-    const st = await page.evaluate(
-      ({ fnSrc, previewSelectors, errorSelectors, expected }) => {
-        const fn = eval("(" + fnSrc + ")");
-        return fn({ previewSelectors, errorSelectors, expectedNames: expected });
-      },
-      {
-        fnSrc: PROBE_UPLOAD_JS_SRC,
-        previewSelectors: UPLOAD_PREVIEW_SELECTORS,
-        errorSelectors: UPLOAD_ERROR_SELECTORS,
-        expected: expectedNames,
+  const allExpected = filePaths.map((p) => path.basename(String(p)));
+  let settledCount = 0;
+
+  for (let fileIdx = 0; fileIdx < filePaths.length; fileIdx += 1) {
+    const probeInp = await ensureUploadInput();
+    await page.setInputFiles('input[type="file"][data-agy-idx="0"]', [filePaths[fileIdx]]);
+    await page.keyboard.press("Escape").catch(() => {});
+
+    const expectedSoFar = allExpected.slice(0, fileIdx + 1);
+    const targetCount = Math.max(settledCount + 1, fileIdx + 1);
+    const deadline = Date.now() + Math.max(5, Number(UPLOAD_TIMEOUT_S) || 30) * 1000;
+    let stablePolls = 0;
+    let lastSt = {};
+    let fileSettled = false;
+    while (Date.now() < deadline) {
+      const st = await page.evaluate(
+        ({ fnSrc, previewSelectors, errorSelectors, expected }) => {
+          const fn = eval("(" + fnSrc + ")");
+          return fn({ previewSelectors, errorSelectors, expectedNames: expected });
+        },
+        {
+          fnSrc: PROBE_UPLOAD_JS_SRC,
+          previewSelectors: UPLOAD_PREVIEW_SELECTORS,
+          errorSelectors: UPLOAD_ERROR_SELECTORS,
+          expected: expectedSoFar,
+        }
+      );
+      if (st && typeof st === "object") {
+        lastSt = st;
+        if (st.authError) throw new Error("AUTH_ERROR:" + st.authError);
+        if (st.errorText) throw new Error("UPLOAD_ERROR:Gemini attachment upload failed: " + st.errorText);
+        const cnt = Number(st.count || 0);
+        const matched = Number(st.matchedCount || 0);
+        const spins = Number(st.visSpins || 0);
+        const enough = matched >= expectedSoFar.length || cnt >= targetCount;
+        if (enough && cnt > 0 && spins === 0) {
+          stablePolls += 1;
+          if (stablePolls >= 2) {
+            settledCount = cnt;
+            fileSettled = true;
+            break;
+          }
+        } else {
+          stablePolls = 0;
+        }
       }
-    );
-    if (st && typeof st === "object") {
-      lastSt = st;
-      if (st.authError) throw new Error("AUTH_ERROR:" + st.authError);
-      if (st.errorText) throw new Error("UPLOAD_ERROR:Gemini attachment upload failed: " + st.errorText);
-      const cnt = Number(st.count || 0);
-      const matched = Number(st.matchedCount || 0);
-      const spins = Number(st.visSpins || 0);
-      const enough = matched >= expectedNames.length || cnt >= expectedNames.length;
-      if (enough && cnt > 0 && spins === 0) {
-        stablePolls += 1;
-        if (stablePolls >= 2) return;
-      } else {
-        stablePolls = 0;
-      }
+      await page.waitForTimeout(400);
     }
-    await page.waitForTimeout(400);
+    if (!fileSettled) {
+      const diag = [
+        `path=${lastSt.urlPath || "/"}`,
+        `accept=${JSON.stringify(probeInp.selectedAccept || "")}`,
+        `multiple=${Boolean(probeInp.selectedMultiple)}`,
+        `file_index=${fileIdx + 1}/${filePaths.length}`,
+        `candidates=${probeInp.count || 0}`,
+        `menu_clicked=${menuClicked}`,
+        `preview_count=${lastSt.count || 0}`,
+        `spinner_count=${lastSt.visSpins || 0}`,
+      ];
+      if (DEBUG_UPLOAD && lastSt.errorText) {
+        diag.push(`alert=${JSON.stringify(lastSt.errorText)}`);
+      }
+      throw new Error(
+        `UPLOAD_ERROR:Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
+      );
+    }
   }
-  const diag = [
-    `path=${lastSt.urlPath || "/"}`,
-    `accept=${JSON.stringify(probeInp.selectedAccept || "")}`,
-    `candidates=${probeInp.count || 0}`,
-    `menu_clicked=${menuClicked}`,
-    `preview_count=${lastSt.count || 0}`,
-    `spinner_count=${lastSt.visSpins || 0}`,
-  ];
-  if (DEBUG_UPLOAD && lastSt.errorText) {
-    diag.push(`alert=${JSON.stringify(lastSt.errorText)}`);
-  }
-  throw new Error(
-    `UPLOAD_ERROR:Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
-  );
 }
 
 async function insertAndSend(page, text) {

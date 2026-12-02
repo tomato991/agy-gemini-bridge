@@ -2556,6 +2556,7 @@ class GeminiRouteAndTabOwnershipTests(unittest.TestCase):
             closed = []
             navigated = []
             switched = []
+            activated = []
 
             def fake_current_tab():
                 return {"targetId": "user-gitlab-1", "url": "https://gitlab.wd.in/team/proj"}
@@ -2574,6 +2575,9 @@ class GeminiRouteAndTabOwnershipTests(unittest.TestCase):
 
             def fake_switch_tab(tid: str):
                 switched.append(tid)
+
+            def fake_activate_tab(tid: str):
+                activated.append(tid)
 
             def fake_goto_url(url: str):
                 navigated.append(url)
@@ -2626,6 +2630,7 @@ class GeminiRouteAndTabOwnershipTests(unittest.TestCase):
                 "list_tabs": fake_list_tabs,
                 "cdp": fake_cdp,
                 "switch_tab": fake_switch_tab,
+                "activate_tab": fake_activate_tab,
                 "goto_url": fake_goto_url,
                 "close_tab": fake_close_tab,
                 "js": fake_js,
@@ -2881,6 +2886,127 @@ class AttachmentUploadAndFailClosedTests(unittest.TestCase):
             self.assertIn("Timed out waiting for uploader-file-preview chip to settle", str(err_to.exception))
             self.assertIn("The task was not submitted.", str(err_to.exception))
             self.assertIn("spinner_count=1", str(err_to.exception))
+
+    def test_sequential_multifile_upload_harness_and_playwright(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f1 = root / "first.txt"
+            f2 = root / "second.txt"
+            f1.write_text("file one", encoding="utf-8")
+            f2.write_text("file two", encoding="utf-8")
+
+            # 1) Browser-harness generated script uploads each file sequentially and calls activate_tab
+            script = web_relay._build_browser_harness_relay_script(
+                task_id="t_seq_upload",
+                task_text="Compare both",
+                snapshot_path_str=str(f1),
+                attachments=[str(f2)],
+                gemini_url=web_relay.DEFAULT_GEMINI_URL,
+                candidates=["4 Hydrogen"],
+                thinking="Medium",
+                timeout=30,
+                upload_timeout=5.0,
+            )
+            upload_calls = []
+            activated = []
+            chip_state = {"count": 0}
+
+            def fake_upload_file(sel: str, file_arg):
+                upload_calls.append((sel, file_arg))
+                chip_state["count"] += 1
+
+            def fake_js(expr: str):
+                if "authSel" in expr and "accounts.google.com" in expr and "return state" not in expr:
+                    return ""
+                if "bard-mode-menu-button" in expr and "getBoundingClientRect" in expr:
+                    return True
+                if "cur_label" in expr or "btn.innerText" in expr:
+                    return "4 Hydrogen"
+                if "CANDIDATES" in expr and "btn.click()" in expr:
+                    return True
+                if "selectedMultiple" in expr or "candidatesSummary" in expr:
+                    return {"found": True, "count": 3, "validCount": 1, "selectedAccept": ".txt,.md", "selectedMultiple": False}
+                if "matchedCount" in expr and "visSpins" in expr:
+                    c = chip_state["count"]
+                    return {"count": c, "matchedCount": c, "visSpins": 0, "errorText": "", "authError": "", "urlPath": "/u/2/app"}
+                if "rich-textarea" in expr and "insertText" in expr:
+                    return True
+                if "document.querySelectorAll('model-response').length" == expr.strip():
+                    return 0
+                if "model-response" in expr and "stopActive" in expr:
+                    return {"count": 1, "stopActive": False, "err": False, "len": 25, "sig": "25:ok"}
+                if "__agyResp" in expr and "md.length" in expr:
+                    return len("# Result: t_seq_upload\nok")
+                if "__agyResp.slice" in expr:
+                    return "# Result: t_seq_upload\nok"
+                return True
+
+            out_buf = io.StringIO()
+            ns = {
+                "current_tab": lambda: {"targetId": "user-tab-1", "url": "https://gemini.google.com/u/2/app"},
+                "list_tabs": lambda include_chrome=False: [{"targetId": "user-tab-1", "url": "https://gemini.google.com/u/2/app"}],
+                "cdp": lambda method, **kw: {"targetId": "owned-seq-tab"} if method == "Target.createTarget" else {},
+                "switch_tab": lambda tid: None,
+                "activate_tab": lambda tid: activated.append(tid),
+                "goto_url": lambda url: None,
+                "close_tab": lambda tid: None,
+                "js": fake_js,
+                "wait": lambda s: None,
+                "upload_file": fake_upload_file,
+                "dispatch_key": lambda *a, **kw: None,
+            }
+            with mock.patch("sys.stdout", out_buf):
+                exec(compile(script, "<harness_seq_test>", "exec"), ns, ns)
+            parsed = web_relay._parse_harness_result_stdout(out_buf.getvalue())
+            self.assertIsNotNone(parsed)
+            self.assertTrue(parsed["ok"])
+            self.assertEqual(activated, ["owned-seq-tab"])
+            self.assertEqual(
+                upload_calls,
+                [
+                    ('input[type="file"][data-agy-idx="0"]', str(f1)),
+                    ('input[type="file"][data-agy-idx="0"]', str(f2)),
+                ],
+            )
+
+            # 2) Playwright uploader sequentially uploads single files and surfaces file_index on partial timeout
+            pw_uploads = []
+            file_inp_loc = mock.MagicMock()
+            file_inp_loc.first = file_inp_loc
+            file_inp_loc.set_input_files.side_effect = lambda files: pw_uploads.append(list(files))
+            fake_page = mock.MagicMock()
+            fake_page.url = "https://gemini.google.com/u/2/app"
+            fake_page.locator.return_value = file_inp_loc
+
+            pw_probes = iter([
+                {"count": 1, "matchedCount": 1, "visSpins": 0, "errorText": "", "authError": "", "urlPath": "/u/2/app"},
+                {"count": 1, "matchedCount": 1, "visSpins": 0, "errorText": "", "authError": "", "urlPath": "/u/2/app"},
+            ])
+
+            def pw_eval(js_src: str, arg=None):
+                if "candidatesSummary" in js_src:
+                    return {"found": True, "count": 3, "validCount": 1, "selectedAccept": ".txt", "selectedMultiple": False}
+                if "matchedCount" in js_src:
+                    # Wait on file 2 stays stuck at count=1 after file 1 settles
+                    if len(pw_uploads) <= 1:
+                        return {"count": 1, "matchedCount": 1, "visSpins": 0, "errorText": "", "authError": "", "urlPath": "/u/2/app"}
+                    return next(pw_probes, {"count": 1, "matchedCount": 1, "visSpins": 0, "errorText": "", "authError": "", "urlPath": "/u/2/app"})
+                return None
+
+            fake_page.evaluate.side_effect = pw_eval
+            clock = {"t": 100.0}
+            specs = [
+                {"upload_path": f1, "display_name": "first.txt"},
+                {"upload_path": f2, "display_name": "second.txt"},
+            ]
+            with mock.patch.object(web_relay.time, "monotonic", side_effect=lambda: clock["t"]), mock.patch.object(
+                web_relay.time, "sleep", side_effect=lambda s: clock.__setitem__("t", clock["t"] + float(s))
+            ):
+                with self.assertRaises(web_relay.WebRelayUploadError) as err_pw:
+                    web_relay._upload_playwright_attachments(fake_page, specs, upload_timeout=2.0)
+            self.assertEqual(pw_uploads, [[str(f1)], [str(f2)]])
+            self.assertIn("file_index=2/2", str(err_pw.exception))
+            self.assertIn("multiple=False", str(err_pw.exception))
 
     def test_inline_small_attachment_fallback_default_false_and_security_gates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
