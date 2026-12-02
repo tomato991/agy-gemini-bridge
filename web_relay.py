@@ -3580,7 +3580,7 @@ try {
 
       while (Date.now() < deadline) {
         await page.waitForTimeout(1200);
-        const probe = await page.evaluate((minIdx, tid) => {
+        const probe = await page.evaluate(({ minIdx, tid }) => {
           const nodes = document.querySelectorAll("model-response");
           const stopBtns = Array.from(
             document.querySelectorAll(
@@ -3626,7 +3626,7 @@ try {
             if (r.width > 0 && (at.includes("something went wrong") || at.includes("encountered an error"))) err = true;
           }
           return { count: nodes.length, stopActive, err, len, imgCnt, sig, hasHeader, hasSpinner };
-        }, initialCount, TASK_ID);
+        }, { minIdx: initialCount, tid: TASK_ID });
 
         lastProbe = probe;
 
