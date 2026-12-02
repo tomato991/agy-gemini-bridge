@@ -66,6 +66,24 @@
 
 ## 二、Web Gemini 端 10 分钟一次性部署配置
 
+### 2.0 前置环境与 AGY CLI 版本要求
+
+- **纯独立运行**：`agy-bridge` 仅依赖 Linux/macOS/WSL 下的 **Python 3.8+** 与已配置 `gdrive:` 的 **`rclone`**，不强依赖 `agy` 二进制即可独立执行全部子命令。
+- **与 Antigravity (AGY) CLI 协同版本要求**：
+
+| 档位 | AGY CLI 版本 | 关键能力说明 |
+| :--- | :--- | :--- |
+| 最低推荐（技能自动发现） | **`agy >= 1.5.16`** | 支持 `~/.agents/skills` 跨工具全局技能自动发现、`agy -r` 恢复会话、Auto 模式仓库内写放宽。若使用 `< 1.5.16`，需将 `SKILL.md` 手动安装到 `~/.gemini/config/skills/agy-gemini-bridge/SKILL.md`。 |
+| 完整稳定推荐 | **`agy >= 1.5.20`**（实测基线：**`1.5.21`**） | 包含 `run_command` 的 `NotificationTimeoutSeconds` 后台唤醒（`1.5.17`）、长回合 OAuth 1 小时提前续期防 `401` 与 `503` 流式续传（`1.5.17`）、后台任务运行中主会话静默自动恢复（`1.5.19`）、`agy conversations list/clean/compact` 会话瘦身（`1.5.19`–`1.5.20`）以及 headless 无效 `--conversation` 严格报错（`1.5.20`）。 |
+
+```bash
+# 查看当前版本并升级到最新版
+agy --version
+agy update
+```
+
+> **注意**：升级 `agy` 或更新全局 `AGENTS.md` / `SKILL.md` 后，**此前已经启动的旧会话仍运行在旧二进制和旧规则快照中**；需要退出并通过 `agy -r <conversation-id>` 重新进入，才会切换到新版 `agy` 并加载最新技能。
+
 在开始前，先在 Linux 本机初始化本地与云盘 7 目录总线（确保 `06_GEM_SLOTS/` 的 5 个 `.txt` 槽位已创建并同步到 Drive）：
 
 ```bash

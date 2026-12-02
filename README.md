@@ -82,6 +82,15 @@ All findings from that self-audit were fixed and covered by offline unit tests b
 ### Prerequisites
 - Linux (or macOS/WSL) with **Python 3.8+**
 - **`rclone`** configured with a Google Drive remote named `gdrive` (test with `rclone lsd gdrive:`)
+- **Antigravity (AGY) CLI version requirements** (when integrating as an AGY skill / offload gate):
+
+  | Tier | AGY CLI Version | Why It Matters |
+  | :--- | :--- | :--- |
+  | Standalone CLI (`agy-bridge`) | Not required | `agy-bridge` is a pure-Python tool; `pack`/`relay`/`pull-doc`/`submit`/`collect`/`analytics` work standalone without `agy`. |
+  | Minimum recommended (Skill auto-discovery) | **`agy >= 1.5.16`** | Adds cross-tool `~/.agents/skills` auto-discovery, `-r`/`--resume` aliases, live step checklist, and refined Auto mode permissions. On **`< 1.5.16`**, install `SKILL.md` explicitly under `~/.gemini/config/skills/agy-gemini-bridge/`. |
+  | Recommended (Full long-task stability) | **`agy >= 1.5.20`** (verified baseline: **`1.5.21`**) | Adds `agy conversations compact/list/clean`, `NotificationTimeoutSeconds` background command wakeups (`1.5.17`), OAuth `401` pre-expiry refresh & `503` stream resume (`1.5.17`), quiet background-session auto-resume (`1.5.19`), strict headless `--conversation` validation (`1.5.20`), and `xhigh`/`max` custom model effort (`1.5.20`). |
+
+  Check and upgrade with `agy --version` and `agy update`. **Important:** already-running CLI sessions stay pinned to their previous binary and startup rules in memory—exit and resume (`agy -r <conversation-id>`) after upgrading `agy` or updating `SKILL.md` / `AGENTS.md`.
 - Optional: `browser-harness` daemon or Playwright (`pip install playwright`) for `--mode browser-harness` / `--mode cdp`
 - Optional: Local OpenAI-compatible 4B server on `http://127.0.0.1:11435/v1/chat/completions` for `--mode local-llm`
 
@@ -118,7 +127,15 @@ systemctl --user enable --now agy-bridge-telemetry.timer
 
 ### Optional: Install the Agent Skill
 
+On **`agy >= 1.5.16`**, you can install into the cross-tool `~/.agents/skills/` directory (automatically discovered by AGY CLI alongside other compatible agents; `~/.gemini/config/skills/` takes precedence on name collisions). On **`agy < 1.5.16`**, install directly into `~/.gemini/config/skills/`:
+
 ```bash
+# Universal path (auto-discovered by agy >= 1.5.16)
+mkdir -p ~/.agents/skills/agy-gemini-bridge
+cp ~/.local/share/agy-gemini-bridge/skills/agy-gemini-bridge/SKILL.md \
+  ~/.agents/skills/agy-gemini-bridge/SKILL.md
+
+# Legacy / explicit AGY path (works on all versions, required for agy < 1.5.16)
 mkdir -p ~/.gemini/config/skills/agy-gemini-bridge
 cp ~/.local/share/agy-gemini-bridge/skills/agy-gemini-bridge/SKILL.md \
   ~/.gemini/config/skills/agy-gemini-bridge/SKILL.md
@@ -165,6 +182,8 @@ Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--rem
 ## 6. 中文快速开始 (Chinese Quickstart)
 
 `agy-gemini-bridge` 通过 Google Drive 7 目录总线将大仓库梳理、代码盲审、外部联网调研、Python 沙盒清洗与 Canvas 方案起草卸载至 Web Gemini（或本机 `:11435` 4B 哨兵），让 AGY CLI 每步上下文稳定保持紧凑。
+
+- **AGY CLI 版本要求**：纯命令行使用 `agy-bridge` 不依赖 `agy`；若与 AGY CLI 技能自动发现协同，最低推荐 **`agy >= 1.5.16`**（支持 `~/.agents/skills` 自动发现；低于 `1.5.16` 需手动放入 `~/.gemini/config/skills/`），完整稳定体验推荐 **`agy >= 1.5.20`**（实测基线 `1.5.21`，含长回合 OAuth 自动续期、`503` 续传、后台任务静默自唤醒与 `agy conversations compact`）。使用 `agy --version` 检查、`agy update` 升级，并记得**重启已开启的旧会话**（`agy -r <id>`）以加载新版二进制和最新技能。
 
 1. **5 分钟安装与初始化**：
    ```bash
