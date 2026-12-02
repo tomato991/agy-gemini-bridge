@@ -630,6 +630,8 @@ class AutoModeContextGuardTests(unittest.TestCase):
             task_id = pack_res["taskId"]
 
             with mock.patch.object(bridge, "_playwright_available", return_value=True), mock.patch.object(
+                bridge.web_relay, "is_browser_harness_available", return_value=False, create=True
+            ), mock.patch.object(
                 bridge, "_is_cdp_reachable", return_value=True
             ), mock.patch.object(
                 bridge,
@@ -1910,6 +1912,1328 @@ class SecurityAndReliabilityRegressionTests(unittest.TestCase):
             ), mock.patch.object(web_relay.subprocess, "run", return_value=fake_proc):
                 stderr_res = web_relay.relay_via_ego_browser("t1", "hi")
             self.assertIn("From stderr ok.", stderr_res["result_md"])
+
+
+class DevToolsActivePortTests(unittest.TestCase):
+    def test_read_devtools_active_port_builds_ws_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dtp = Path(tmp) / "DevToolsActivePort"
+            dtp.write_text("35781\n/devtools/browser/309c1176-1234-4abc-9999-deadbeef0001\n", encoding="utf-8")
+            parsed = web_relay.read_devtools_active_port(dtp)
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            self.assertEqual(parsed.port, 35781)
+            self.assertEqual(parsed.ws_path, "/devtools/browser/309c1176-1234-4abc-9999-deadbeef0001")
+            self.assertEqual(
+                parsed.browser_ws_url,
+                "ws://127.0.0.1:35781/devtools/browser/309c1176-1234-4abc-9999-deadbeef0001",
+            )
+            self.assertEqual(
+                parsed.redacted_ws_url,
+                "ws://127.0.0.1:35781/devtools/browser/<redacted>",
+            )
+
+    def test_read_devtools_active_port_missing_returns_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(web_relay.read_devtools_active_port(Path(tmp) / "missing_DevToolsActivePort"))
+
+    def test_read_devtools_active_port_rejects_non_loopback_and_crlf_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_payloads = [
+                b"35781\r\n/devtools/browser/abc\r\n",
+                b"35781\n/devtools/browser/abc\x00def\n",
+                b"35781\nws://evil.example:9222/devtools/browser/abc\n",
+                b"evil.example:35781\n/devtools/browser/abc\n",
+                b"35781\n/devtools/browser/abc extra\n",
+                b" 35781\n/devtools/browser/abc\n",
+                b"35781\n",
+                b"",
+                b"35781\n/devtools/browser/abc\nextra_line\n",
+            ]
+            for idx, payload in enumerate(bad_payloads):
+                dtp = Path(tmp) / f"dtp_{idx}"
+                dtp.write_bytes(payload)
+                self.assertIsNone(
+                    web_relay.read_devtools_active_port(dtp),
+                    f"Expected None for payload #{idx}: {payload!r}",
+                )
+
+    def test_read_devtools_active_port_rejects_bad_ws_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_paths = [
+                "/devtools/page/1234",
+                "/devtools/browser/",
+                "/devtools/browser/uuid?inject=1",
+                "/devtools/browser/uuid#frag",
+                "/devtools/browser/uuid/sub",
+                "devtools/browser/uuid",
+            ]
+            for idx, ws_path in enumerate(bad_paths):
+                dtp = Path(tmp) / f"bad_ws_{idx}"
+                dtp.write_text(f"35781\n{ws_path}\n", encoding="utf-8")
+                self.assertIsNone(web_relay.read_devtools_active_port(dtp), f"Rejected ws_path: {ws_path}")
+
+    def test_read_devtools_active_port_rejects_invalid_port(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx, bad_port in enumerate(("0", "-1", "65536", "99999", "notaport", "127.0.0.1:9222")):
+                dtp = Path(tmp) / f"bad_port_{idx}"
+                dtp.write_text(f"{bad_port}\n/devtools/browser/uuid-1\n", encoding="utf-8")
+                self.assertIsNone(web_relay.read_devtools_active_port(dtp), f"Rejected port: {bad_port}")
+
+    def test_stale_active_port_is_not_reported_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dtp = Path(tmp) / "DevToolsActivePort"
+            dtp.write_text("35781\n/devtools/browser/stale-uuid-9999\n", encoding="utf-8")
+
+            with mock.patch.object(
+                web_relay, "_probe_cdp_http_status", return_value=(None, None, "Connection refused")
+            ), mock.patch.object(
+                web_relay.socket, "create_connection", side_effect=OSError("Connection refused")
+            ):
+                disc = web_relay.discover_cdp_endpoint(
+                    cdp_url="http://127.0.0.1:9222",
+                    active_port_file=dtp,
+                )
+
+            self.assertEqual(disc["state"], "stale")
+            self.assertFalse(disc["reachable"])
+            self.assertIsNone(disc["browser_ws_url"])
+            self.assertEqual(disc["source"], "DevToolsActivePort")
+            self.assertEqual(disc["port"], 35781)
+            self.assertNotIn("stale-uuid-9999", disc["redacted_ws_url"])
+
+
+class CdpDiscoveryAndAllowLifecycleTests(unittest.TestCase):
+    def _run_cli(self, argv: list) -> dict:
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 0)
+        return json.loads(buf.getvalue())
+
+    def test_json_version_404_falls_back_to_active_port_ws(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dtp = Path(tmp) / "DevToolsActivePort"
+            uuid_secret = "309c1176-5555-4444-8888-abcdef123456"
+            dtp.write_text(f"35781\n/devtools/browser/{uuid_secret}\n", encoding="utf-8")
+
+            fake_sock = mock.MagicMock()
+            fake_sock.__enter__.return_value = fake_sock
+            fake_sock.__exit__.return_value = False
+
+            with mock.patch.object(
+                web_relay, "_probe_cdp_http_status", return_value=(404, None, "HTTP 404: Not Found")
+            ), mock.patch.object(
+                web_relay.socket, "create_connection", return_value=fake_sock
+            ) as mock_conn:
+                disc = web_relay.discover_cdp_endpoint(
+                    cdp_url="http://127.0.0.1:35781",
+                    active_port_file=dtp,
+                )
+
+            mock_conn.assert_called_once()
+            self.assertEqual(mock_conn.call_args[0][0], ("127.0.0.1", 35781))
+            self.assertEqual(disc["state"], "ws_available")
+            self.assertTrue(disc["reachable"])
+            self.assertEqual(disc["source"], "DevToolsActivePort")
+            self.assertEqual(disc["browser_ws_url"], f"ws://127.0.0.1:35781/devtools/browser/{uuid_secret}")
+            self.assertEqual(disc["redacted_ws_url"], "ws://127.0.0.1:35781/devtools/browser/<redacted>")
+
+            # HTTP 404 without DevToolsActivePort must NOT guess a browser UUID
+            missing_dtp = Path(tmp) / "missing_dtp"
+            with mock.patch.object(
+                web_relay, "_probe_cdp_http_status", return_value=(404, None, "HTTP 404: Not Found")
+            ):
+                disc_missing = web_relay.discover_cdp_endpoint(
+                    cdp_url="http://127.0.0.1:35781",
+                    active_port_file=missing_dtp,
+                )
+            self.assertEqual(disc_missing["state"], "unreachable")
+            self.assertFalse(disc_missing["reachable"])
+            self.assertIsNone(disc_missing["browser_ws_url"])
+
+    def test_json_version_200_uses_websocket_debugger_url(self) -> None:
+        ws_url = "ws://127.0.0.1:9222/devtools/browser/live-uuid-0001"
+        with mock.patch.object(
+            web_relay,
+            "_probe_cdp_http_status",
+            return_value=(200, {"Browser": "Chrome/130.0", "webSocketDebuggerUrl": ws_url}, ""),
+        ):
+            disc = web_relay.discover_cdp_endpoint(cdp_url="http://127.0.0.1:9222")
+
+        self.assertEqual(disc["state"], "http_ok")
+        self.assertTrue(disc["reachable"])
+        self.assertEqual(disc["browser_ws_url"], ws_url)
+        self.assertEqual(disc["redacted_ws_url"], "ws://127.0.0.1:9222/devtools/browser/<redacted>")
+
+        # Reject non-loopback webSocketDebuggerUrl from /json/version
+        with mock.patch.object(
+            web_relay,
+            "_probe_cdp_http_status",
+            return_value=(
+                200,
+                {"Browser": "Chrome/130.0", "webSocketDebuggerUrl": "ws://evil.example:9222/devtools/browser/x"},
+                "",
+            ),
+        ):
+            bad_disc = web_relay.discover_cdp_endpoint(cdp_url="http://127.0.0.1:9222")
+        self.assertEqual(bad_disc["state"], "invalid_endpoint")
+        self.assertFalse(bad_disc["reachable"])
+        self.assertIsNone(bad_disc["browser_ws_url"])
+
+    def test_http_403_maps_to_permission_blocked(self) -> None:
+        with mock.patch.object(
+            web_relay, "_probe_cdp_http_status", return_value=(403, None, "HTTP 403: Forbidden")
+        ):
+            disc = web_relay.discover_cdp_endpoint(cdp_url="http://127.0.0.1:35781")
+            bridge_st = bridge._discover_cdp_status("http://127.0.0.1:35781")
+
+        self.assertEqual(disc["state"], "permission_blocked")
+        self.assertFalse(disc["reachable"])
+        self.assertIn("permission_blocked", disc["detail"])
+        self.assertEqual(bridge_st["state"], "permission_blocked")
+        self.assertFalse(bridge_st["reachable"])
+
+    def test_short_status_probe_does_not_wait_for_allow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dtp = Path(tmp) / "DevToolsActivePort"
+            dtp.write_text("35781\n/devtools/browser/secret-browser-uuid\n", encoding="utf-8")
+
+            fake_sock = mock.MagicMock()
+            fake_sock.__enter__.return_value = fake_sock
+            fake_sock.__exit__.return_value = False
+
+            seen_timeouts = []
+
+            def fake_probe(cdp_url: str, timeout: float = 2.0):
+                seen_timeouts.append(timeout)
+                return (404, None, "HTTP 404")
+
+            fake_harness_st = {
+                "installed": True,
+                "daemon_alive": True,
+                "browser_ready": False,
+                "chrome_running": True,
+                "permission_blocked": False,
+                "usable": True,
+                "needs_connect": True,
+                "detail": "awaiting first connect",
+            }
+            with mock.patch.object(
+                web_relay, "_probe_cdp_http_status", side_effect=fake_probe
+            ), mock.patch.object(
+                web_relay.socket, "create_connection", return_value=fake_sock
+            ), mock.patch.object(
+                web_relay, "get_browser_harness_status", return_value=fake_harness_st
+            ), mock.patch.object(
+                web_relay, "_playwright_available", return_value=True
+            ), mock.patch.object(
+                web_relay.subprocess, "Popen", side_effect=AssertionError("Must not launch Chrome")
+            ):
+                # Also verify playwright connect_over_cdp is never called on ws_available status check
+                fake_pw_pkg = mock.MagicMock()
+                fake_pw_pkg.sync_api.sync_playwright.side_effect = AssertionError(
+                    "browser status must not open Playwright WS probe on default Chrome"
+                )
+                with mock.patch.dict(
+                    sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_pw_pkg.sync_api}
+                ):
+                    st = web_relay.browser_status(
+                        cdp_url="http://127.0.0.1:35781",
+                        active_port_file=dtp,
+                    )
+
+            self.assertEqual(seen_timeouts, [web_relay.DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS])
+            self.assertLessEqual(seen_timeouts[0], 2.0)
+            self.assertTrue(st["cdp_reachable"])
+            self.assertTrue(st["authorization_required"])
+            self.assertIn("browser connect", st["recommended_action"])
+            self.assertEqual(st["existing_chrome"]["state"], "ws_available")
+            self.assertNotIn("secret-browser-uuid", json.dumps(st))
+
+            # CLI browser status passes --devtools-active-port-file without waiting
+            with mock.patch.object(web_relay, "browser_status", return_value=st) as mock_bs:
+                cli_res = self._run_cli([
+                    "browser", "status", "--devtools-active-port-file", str(dtp),
+                ])
+            self.assertEqual(cli_res["existing_chrome"]["state"], "ws_available")
+            self.assertEqual(mock_bs.call_args.kwargs["active_port_file"], dtp)
+
+    def test_browser_connect_harness_passes_wait_allow_and_sanitizes_tabs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dtp = Path(tmp) / "DevToolsActivePort"
+            uuid_tok = "11223344-aaaa-bbbb-cccc-556677889900"
+            dtp.write_text(f"35781\n/devtools/browser/{uuid_tok}\n", encoding="utf-8")
+            fake_harness = Path(tmp) / "browser-harness"
+            fake_harness.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_harness.chmod(0o755)
+
+            recorded_runs = []
+
+            def fake_run(cmd, **kwargs):
+                recorded_runs.append((cmd, kwargs))
+                if len(cmd) >= 2 and cmd[1] == "doctor":
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({
+                            "daemon": {"alive": True, "browser_ready": True},
+                            "chrome_running": True,
+                        }),
+                        stderr="",
+                    )
+                tabs_payload = [
+                    "https://gemini.google.com/u/0/app/conv999?hl=en",
+                    "https://gitlab.wd.in/org/repo/-/merge_requests/1",
+                    "https://gemini.google.com/app",
+                ]
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=f"AGY_CONNECT_TABS:{json.dumps(tabs_payload)}\n",
+                    stderr="",
+                )
+
+            fake_sock = mock.MagicMock()
+            fake_sock.__enter__.return_value = fake_sock
+            fake_sock.__exit__.return_value = False
+
+            with mock.patch.object(
+                web_relay, "BROWSER_HARNESS_PATH", fake_harness
+            ), mock.patch.object(
+                web_relay, "_resolve_browser_harness_bin", return_value=fake_harness
+            ), mock.patch.object(
+                web_relay, "_probe_cdp_http_status", return_value=(404, None, "HTTP 404")
+            ), mock.patch.object(
+                web_relay.socket, "create_connection", return_value=fake_sock
+            ), mock.patch.object(
+                web_relay.subprocess, "run", side_effect=fake_run
+            ), mock.patch.object(
+                web_relay.subprocess, "Popen", side_effect=AssertionError("Must not launch Chrome")
+            ):
+                err_buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", err_buf):
+                    res = self._run_cli([
+                        "browser", "connect", "--wait-allow", "45",
+                        "--devtools-active-port-file", str(dtp),
+                    ])
+
+            self.assertEqual(res["status"], "OK")
+            self.assertEqual(res["channel"], "browser-harness")
+            self.assertTrue(res["browser_ready"])
+            self.assertEqual(res["tab_count"], 3)
+            self.assertEqual(
+                res["gemini_tabs"],
+                ["https://gemini.google.com/u/0/app/conv999", "https://gemini.google.com/app"],
+            )
+            self.assertNotIn("gitlab.wd.in", json.dumps(res["gemini_tabs"]))
+            self.assertNotIn(uuid_tok, json.dumps(res))
+            self.assertIn("<redacted>", res["endpoint"])
+            connect_calls = [kw for cmd, kw in recorded_runs if len(cmd) == 1]
+            self.assertEqual(len(connect_calls), 1)
+            self.assertEqual(connect_calls[0]["timeout"], 60.0)
+
+            # Timeout raises WebRelayAuthError / CLI error cleanly
+            with mock.patch.object(
+                web_relay, "_resolve_browser_harness_bin", return_value=fake_harness
+            ), mock.patch.object(
+                web_relay, "_probe_cdp_http_status", return_value=(404, None, "HTTP 404")
+            ), mock.patch.object(
+                web_relay.socket, "create_connection", return_value=fake_sock
+            ), mock.patch.object(
+                web_relay.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=[str(fake_harness)], timeout=60.0),
+            ), mock.patch.object(sys, "stderr", io.StringIO()):
+                with self.assertRaises(web_relay.WebRelayAuthError):
+                    web_relay.browser_connect(wait_allow_seconds=45.0, active_port_file=dtp)
+
+            # Invalid --wait-allow bounds rejected
+            for bad_wait in ("0", "301"):
+                err = io.StringIO()
+                with mock.patch.object(sys, "stderr", err):
+                    rc = bridge.main(["browser", "connect", "--wait-allow", bad_wait])
+                self.assertEqual(rc, 1)
+                self.assertIn("--wait-allow", err.getvalue())
+
+    def test_browser_connect_direct_cdp_fallback_respects_wait_allow_and_keeps_tabs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dtp = Path(tmp) / "DevToolsActivePort"
+            uuid_tok = "deadbeef-0000-1111-2222-333344445555"
+            dtp.write_text(f"35781\n/devtools/browser/{uuid_tok}\n", encoding="utf-8")
+
+            user_gemini_page = mock.MagicMock()
+            user_gemini_page.url = "https://gemini.google.com/u/2/app/conv123?hl=en"
+            user_gitlab_page = mock.MagicMock()
+            user_gitlab_page.url = "https://gitlab.wd.in/team/proj"
+
+            fake_ctx = mock.MagicMock()
+            fake_ctx.pages = [user_gemini_page, user_gitlab_page]
+            fake_browser = mock.MagicMock()
+            fake_browser.contexts = [fake_ctx]
+            fake_pw = mock.MagicMock()
+            fake_pw.chromium.connect_over_cdp.return_value = fake_browser
+            fake_cm = mock.MagicMock()
+            fake_cm.__enter__.return_value = fake_pw
+            fake_cm.__exit__.return_value = False
+            fake_sync_api = mock.MagicMock()
+            fake_sync_api.sync_playwright.return_value = fake_cm
+            fake_pw_pkg = mock.MagicMock()
+            fake_pw_pkg.sync_api = fake_sync_api
+
+            fake_sock = mock.MagicMock()
+            fake_sock.__enter__.return_value = fake_sock
+            fake_sock.__exit__.return_value = False
+
+            with mock.patch.dict(
+                sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api}
+            ), mock.patch.object(
+                web_relay, "_resolve_browser_harness_bin", return_value=None
+            ), mock.patch.object(
+                web_relay, "_playwright_available", return_value=True
+            ), mock.patch.object(
+                web_relay, "_probe_cdp_http_status", return_value=(404, None, "HTTP 404")
+            ), mock.patch.object(
+                web_relay.socket, "create_connection", return_value=fake_sock
+            ), mock.patch.object(
+                web_relay.subprocess, "Popen", side_effect=AssertionError("Must not launch Chrome")
+            ):
+                err_buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", err_buf):
+                    res = web_relay.browser_connect(wait_allow_seconds=50.0, active_port_file=dtp)
+
+            fake_pw.chromium.connect_over_cdp.assert_called_once_with(
+                f"ws://127.0.0.1:35781/devtools/browser/{uuid_tok}",
+                timeout=50000.0,
+            )
+            user_gemini_page.close.assert_not_called()
+            user_gitlab_page.close.assert_not_called()
+            fake_browser.close.assert_called_once()
+            self.assertEqual(res["channel"], "cdp")
+            self.assertEqual(res["gemini_tabs"], ["https://gemini.google.com/u/2/app/conv123"])
+            self.assertNotIn(uuid_tok, json.dumps(res))
+
+            # Timeout on direct CDP raises WebRelayAuthError with redacted WS URL
+            fake_pw.chromium.connect_over_cdp.side_effect = RuntimeError(
+                f"Timeout 50000ms connecting to ws://127.0.0.1:35781/devtools/browser/{uuid_tok}"
+            )
+            with mock.patch.dict(
+                sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api}
+            ), mock.patch.object(
+                web_relay, "_resolve_browser_harness_bin", return_value=None
+            ), mock.patch.object(
+                web_relay, "_playwright_available", return_value=True
+            ), mock.patch.object(
+                web_relay, "_probe_cdp_http_status", return_value=(404, None, "HTTP 404")
+            ), mock.patch.object(
+                web_relay.socket, "create_connection", return_value=fake_sock
+            ), mock.patch.object(sys, "stderr", io.StringIO()):
+                with self.assertRaises(web_relay.WebRelayAuthError) as ctx_err:
+                    web_relay.browser_connect(wait_allow_seconds=50.0, active_port_file=dtp)
+            self.assertNotIn(uuid_tok, str(ctx_err.exception))
+            self.assertIn("<redacted>", str(ctx_err.exception))
+
+
+class AutoRoutingAndNoLaunchTests(unittest.TestCase):
+    def _run_cli(self, argv: list) -> dict:
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 0)
+        return json.loads(buf.getvalue())
+
+    def _run_cli_err(self, argv: list) -> str:
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 1)
+        return err_buf.getvalue()
+
+    def test_harness_alive_browser_not_ready_is_connectable_and_selected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_harness = Path(tmp) / "browser-harness"
+            fake_harness.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_harness.chmod(0o755)
+
+            doctor_proc = subprocess.CompletedProcess(
+                [str(fake_harness), "doctor", "--json"],
+                0,
+                stdout=json.dumps({
+                    "daemon": {"alive": True, "browser_ready": False},
+                    "chrome_running": True,
+                }),
+                stderr="",
+            )
+            with mock.patch.object(
+                web_relay, "_resolve_browser_harness_bin", return_value=fake_harness
+            ), mock.patch.object(
+                web_relay.subprocess, "run", return_value=doctor_proc
+            ):
+                st = web_relay.get_browser_harness_status()
+                avail = web_relay.is_browser_harness_available()
+                mode, reason = bridge.select_auto_mode(prompt_chars=500)
+
+            self.assertTrue(st["installed"])
+            self.assertTrue(st["daemon_alive"])
+            self.assertFalse(st["browser_ready"])
+            self.assertTrue(st["usable"])
+            self.assertTrue(st["needs_connect"])
+            self.assertTrue(avail)
+            self.assertEqual(mode, "browser-harness")
+            self.assertEqual(reason, "browser_harness_available")
+
+    def test_auto_prefers_harness_when_chrome_running_even_before_daemon(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_harness = Path(tmp) / "browser-harness"
+            fake_harness.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_harness.chmod(0o755)
+
+            doctor_proc = subprocess.CompletedProcess(
+                [str(fake_harness), "doctor", "--json"],
+                0,
+                stdout=json.dumps({
+                    "daemon": {"alive": False, "browser_ready": False},
+                    "chrome_running": True,
+                }),
+                stderr="",
+            )
+            with mock.patch.object(
+                web_relay, "_resolve_browser_harness_bin", return_value=fake_harness
+            ), mock.patch.object(
+                web_relay.subprocess, "run", return_value=doctor_proc
+            ), mock.patch.object(
+                web_relay, "is_ego_browser_available", return_value=True
+            ):
+                mode, _ = bridge.select_auto_mode(prompt_chars=500)
+            self.assertEqual(mode, "browser-harness")
+
+    def test_reuse_existing_and_no_launch_refuse_ego_and_never_launch_chrome(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                "--type", "research", "--title", "Reuse existing guard",
+                "--instructions", "Verify no fallback to ego-browser.",
+            ])
+            task_id = pack_res["taskId"]
+
+            harness_st = {
+                "installed": False,
+                "daemon_alive": False,
+                "browser_ready": False,
+                "chrome_running": False,
+                "permission_blocked": False,
+                "usable": False,
+                "needs_connect": False,
+                "detail": "browser-harness binary not found",
+            }
+            for flag in ("--reuse-existing", "--no-launch", "--attach-existing"):
+                with mock.patch.object(
+                    bridge.web_relay, "is_browser_harness_available", return_value=False
+                ), mock.patch.object(
+                    bridge.web_relay, "get_browser_harness_status", return_value=harness_st
+                ), mock.patch.object(
+                    bridge, "_is_cdp_reachable", return_value=False
+                ), mock.patch.object(
+                    bridge.web_relay, "is_ego_browser_available", return_value=True
+                ), mock.patch.object(
+                    bridge.web_relay,
+                    "relay_via_ego_browser",
+                    side_effect=AssertionError("Must never fall back to ego-browser"),
+                ), mock.patch.object(
+                    web_relay.subprocess,
+                    "Popen",
+                    side_effect=AssertionError("Must never invoke Chrome launcher"),
+                ):
+                    err = self._run_cli_err([
+                        "relay", "--bridge-root", str(root), "--no-sync",
+                        "--task-id", task_id, "--mode", "auto", flag,
+                    ])
+                self.assertIn("browser connect", err)
+                self.assertIn("--reuse-existing / --no-launch", err)
+
+    def test_explicit_ego_with_no_launch_or_reuse_existing_is_argument_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                "--type", "research", "--title", "Conflict check", "--instructions", "Check.",
+            ])
+            task_id = pack_res["taskId"]
+
+            for flag in ("--no-launch", "--reuse-existing", "--attach-existing"):
+                with mock.patch.object(
+                    bridge.web_relay,
+                    "relay_via_ego_browser",
+                    side_effect=AssertionError("Must fail before ego-browser"),
+                ):
+                    err = self._run_cli_err([
+                        "relay", "--bridge-root", str(root), "--no-sync",
+                        "--task-id", task_id, "--mode", "ego-browser", flag,
+                    ])
+                self.assertIn("Argument conflict", err)
+
+
+class GeminiRouteAndTabOwnershipTests(unittest.TestCase):
+    def test_default_gemini_url_has_no_u2_prefix(self) -> None:
+        self.assertEqual(bridge.DEFAULT_GEMINI_APP_URL, "https://gemini.google.com/app")
+        self.assertEqual(web_relay.DEFAULT_GEMINI_URL, "https://gemini.google.com/app")
+        self.assertNotIn("/u/2", bridge.DEFAULT_GEMINI_APP_URL)
+        self.assertNotIn("/u/2", web_relay.DEFAULT_GEMINI_URL)
+
+    def test_infer_gemini_route_inherits_u0_u2_app_and_strips_conv_and_ignores_non_gemini(self) -> None:
+        non_gemini = [
+            "chrome://settings",
+            "about:blank",
+            "https://gitlab.wd.in/org/repo/-/issues/10",
+            "https://accounts.google.com/signin/v2",
+        ]
+        # Inherit /u/0 and strip conversation ID & query string
+        r0 = web_relay.infer_gemini_route(
+            non_gemini + ["https://gemini.google.com/u/0/app/conv123456?hl=en#frag"]
+        )
+        self.assertEqual(r0["source"], "existing_tab")
+        self.assertEqual(r0["account_prefix"], "/u/0")
+        self.assertEqual(r0["clean_url"], "https://gemini.google.com/u/0/app")
+
+        # Inherit /u/2 when user actually has /u/2 open
+        r2 = web_relay.infer_gemini_route(
+            non_gemini + ["https://gemini.google.com/u/2/app/abc999"]
+        )
+        self.assertEqual(r2["source"], "existing_tab")
+        self.assertEqual(r2["account_prefix"], "/u/2")
+        self.assertEqual(r2["clean_url"], "https://gemini.google.com/u/2/app")
+
+        # Inherit plain /app
+        rapp = web_relay.infer_gemini_route(
+            non_gemini + ["https://gemini.google.com/app/conv789"]
+        )
+        self.assertEqual(rapp["source"], "existing_tab")
+        self.assertEqual(rapp["account_prefix"], "")
+        self.assertEqual(rapp["clean_url"], "https://gemini.google.com/app")
+
+        # Fallback to generic /app when only non-Gemini tabs exist
+        rgen = web_relay.infer_gemini_route(non_gemini)
+        self.assertEqual(rgen["source"], "generic_app")
+        self.assertEqual(rgen["account_prefix"], "")
+        self.assertEqual(rgen["clean_url"], "https://gemini.google.com/app")
+
+    def test_explicit_gemini_url_wins_and_rejects_unsafe_schemes(self) -> None:
+        tabs = ["https://gemini.google.com/u/0/app/conv1"]
+        r_gem = web_relay.infer_gemini_route(tabs, explicit_url="https://gemini.google.com/u/1/gem/mygem")
+        self.assertEqual(r_gem["source"], "explicit")
+        self.assertEqual(r_gem["account_prefix"], "/u/1")
+        self.assertEqual(r_gem["clean_url"], "https://gemini.google.com/u/1/gem/mygem")
+
+        r_app = web_relay.infer_gemini_route(tabs, explicit_url="https://gemini.google.com/u/3/app/conv99")
+        self.assertEqual(r_app["source"], "explicit")
+        self.assertEqual(r_app["clean_url"], "https://gemini.google.com/u/3/app")
+
+        for bad_url in (
+            "http://gemini.google.com/app",
+            "https://evil.example.com/u/0/app",
+            "javascript:alert(1)",
+        ):
+            with self.assertRaises(web_relay.WebRelayError):
+                web_relay.infer_gemini_route(tabs, explicit_url=bad_url)
+
+    def test_browser_harness_script_only_closes_owned_tab_and_inherits_route(self) -> None:
+        script = web_relay._build_browser_harness_relay_script(
+            task_id="t_tab_own_1",
+            task_text="Analyze code",
+            attachments=[],
+            gemini_url=web_relay.DEFAULT_GEMINI_URL,
+            candidates=["4 Neon"],
+            thinking="High",
+            timeout=30,
+        )
+
+        # Execute generated script in an isolated fake browser-harness environment
+        def _run_generated(upload_should_fail: bool = False) -> Tuple[dict, list, list, list]:
+            created = []
+            closed = []
+            navigated = []
+            switched = []
+
+            def fake_current_tab():
+                return {"targetId": "user-gitlab-1", "url": "https://gitlab.wd.in/team/proj"}
+
+            def fake_list_tabs(include_chrome: bool = False):
+                return [
+                    {"targetId": "user-gitlab-1", "url": "https://gitlab.wd.in/team/proj"},
+                    {"targetId": "user-gemini-1", "url": "https://gemini.google.com/u/0/app/oldconv777"},
+                ]
+
+            def fake_cdp(method: str, **params):
+                if method == "Target.createTarget":
+                    created.append(params)
+                    return {"targetId": "owned-tab-42"}
+                return {}
+
+            def fake_switch_tab(tid: str):
+                switched.append(tid)
+
+            def fake_goto_url(url: str):
+                navigated.append(url)
+
+            def fake_close_tab(tid: str):
+                closed.append(tid)
+
+            probe_calls = {"n": 0}
+
+            def fake_js(expr: str):
+                if "authSel" in expr and "accounts.google.com" in expr and "return state" not in expr:
+                    return ""
+                if "bard-mode-menu-button" in expr and "getBoundingClientRect" in expr:
+                    return True
+                if "cur_label" in expr or "btn.innerText" in expr:
+                    return "4 Neon"
+                if "btn.click()" in expr and "bard-mode-menu-button" in expr:
+                    return True
+                if "candidatesSummary" in expr:
+                    return {"found": True, "count": 1, "validCount": 1, "selectedAccept": ".txt"}
+                if "previewSelectors" in expr and "matchedCount" in expr:
+                    if upload_should_fail:
+                        return {"count": 0, "matchedCount": 0, "visSpins": 0, "errorText": "Unsupported file type", "authError": "", "urlPath": "/u/0/app"}
+                    return {"count": 1, "matchedCount": 1, "visSpins": 0, "errorText": "", "authError": "", "urlPath": "/u/0/app"}
+                if "execCommand" in expr:
+                    return True
+                if expr.strip() == "document.querySelectorAll('model-response').length":
+                    return 0
+                if "Send message" in expr:
+                    return True
+                if "model-response" in expr and "empty ||" in expr:
+                    return True
+                if "stopActive" in expr:
+                    return {"count": 1, "stopActive": False, "err": False, "len": 25, "sig": "25:ok"}
+                if "window.__agyResp =" in expr:
+                    return 18
+                if "window.__agyResp.slice" in expr:
+                    return "# Result: t_tab_own_1\nOK"
+                return ""
+
+            clock = {"t": 100.0}
+
+            def fake_wait(sec: float):
+                clock["t"] += float(sec)
+
+            captured_out = io.StringIO()
+            script_to_run = _build_script_with_test_attachments(script, upload_should_fail)
+            ns = {
+                "current_tab": fake_current_tab,
+                "list_tabs": fake_list_tabs,
+                "cdp": fake_cdp,
+                "switch_tab": fake_switch_tab,
+                "goto_url": fake_goto_url,
+                "close_tab": fake_close_tab,
+                "js": fake_js,
+                "wait": fake_wait,
+                "upload_file": lambda sel, files: probe_calls.__setitem__("n", probe_calls["n"] + 1),
+                "dispatch_key": lambda *a, **kw: None,
+            }
+            with mock.patch("builtins.print", side_effect=lambda *a, **kw: captured_out.write(" ".join(str(x) for x in a) + "\n")), mock.patch(
+                "time.monotonic", side_effect=lambda: clock["t"]
+            ):
+                exec(compile(script_to_run, "<harness_script>", "exec"), ns)
+
+            parsed = web_relay._parse_harness_result_stdout(captured_out.getvalue())
+            assert parsed is not None
+            return parsed, created, navigated, closed
+
+        def _build_script_with_test_attachments(src: str, with_attach: bool) -> str:
+            if not with_attach:
+                return src
+            return src.replace("ATTACHMENTS = []", 'ATTACHMENTS = ["/tmp/agy-code-snapshot.txt"]', 1)
+
+        ok_res, created_ok, nav_ok, closed_ok = _run_generated(upload_should_fail=False)
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(ok_res["gemini_account_prefix"], "/u/0")
+        self.assertEqual(created_ok, [{"url": "about:blank", "background": True}])
+        self.assertEqual(nav_ok, ["https://gemini.google.com/u/0/app"])
+        self.assertEqual(closed_ok, ["owned-tab-42"])
+
+        fail_res, _, nav_fail, closed_fail = _run_generated(upload_should_fail=True)
+        self.assertFalse(fail_res["ok"])
+        self.assertTrue(fail_res["upload_error"])
+        self.assertEqual(nav_fail, ["https://gemini.google.com/u/0/app"])
+        self.assertEqual(closed_fail, ["owned-tab-42"])
+
+
+class AttachmentUploadAndFailClosedTests(unittest.TestCase):
+    def _run_cli(self, argv: list) -> dict:
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 0)
+        return json.loads(buf.getvalue())
+
+    def _run_cli_err(self, argv: list) -> str:
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 1)
+        return err_buf.getvalue()
+
+    def test_prepare_upload_spec_converts_md_to_txt_preserving_snapshot_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snap = root / "SNAPSHOT.md"
+            snap_content = "# Snapshot\nprint('hello')\n"
+            snap.write_text(snap_content, encoding="utf-8")
+
+            notes_md = root / "notes.markdown"
+            notes_md.write_text("# Notes\nLine 2\n", encoding="utf-8")
+
+            plain_csv = root / "metrics.csv"
+            plain_csv.write_text("a,b\n1,2\n", encoding="utf-8")
+
+            staging = root / "staging"
+            spec_snap = web_relay.prepare_upload_spec(snap, staging)
+            spec_notes = web_relay.prepare_upload_spec(notes_md, staging)
+            spec_csv = web_relay.prepare_upload_spec(plain_csv, staging)
+
+            self.assertEqual(spec_snap["display_name"], "agy-code-snapshot.txt")
+            self.assertEqual(spec_snap["mime_type"], "text/plain")
+            self.assertTrue(spec_snap["is_temp_copy"])
+            staged_snap = Path(spec_snap["upload_path"])
+            self.assertTrue(staged_snap.is_file())
+            self.assertEqual(staged_snap.read_text(encoding="utf-8"), snap_content)
+            self.assertTrue(snap.is_file())
+            self.assertEqual(snap.read_text(encoding="utf-8"), snap_content)
+
+            self.assertEqual(spec_notes["display_name"], "notes.txt")
+            self.assertTrue(spec_notes["is_temp_copy"])
+            self.assertFalse(spec_csv["is_temp_copy"])
+            self.assertEqual(spec_csv["upload_path"], str(plain_csv.resolve()))
+
+            web_relay.cleanup_upload_specs([spec_snap, spec_notes, spec_csv])
+            self.assertFalse(staged_snap.exists())
+            self.assertFalse(Path(spec_notes["upload_path"]).exists())
+            self.assertTrue(snap.is_file())
+            self.assertTrue(plain_csv.is_file())
+
+    def test_score_file_input_rejects_image_only_and_prefers_txt_in_composer(self) -> None:
+        self.assertLess(web_relay.score_file_input({"disabled": True, "accept": ".txt"}), 0)
+        self.assertLess(web_relay.score_file_input({"accept": "image/*"}), 0)
+        self.assertLess(web_relay.score_file_input({"accept": ".png,.jpg,.jpeg,.webp"}), 0)
+        self.assertLess(web_relay.score_file_input({"type": "text", "accept": ".txt"}), 0)
+
+        s_hidden_generic = web_relay.score_file_input(
+            {"accept": "*/*", "in_composer": True, "class_name": "hidden-file-input"}
+        )
+        s_txt_composer = web_relay.score_file_input(
+            {"accept": ".txt,text/plain,.md", "in_composer": True, "multiple": True}
+        )
+        s_txt_outside = web_relay.score_file_input(
+            {"accept": ".txt", "in_composer": False}
+        )
+        self.assertGreater(s_hidden_generic, 0)
+        self.assertGreater(s_txt_composer, s_hidden_generic)
+        self.assertGreater(s_txt_composer, s_txt_outside)
+
+        candidates = [
+            {"accept": "image/png,image/jpeg", "in_composer": True},
+            {"accept": ".txt", "in_composer": False},
+            {"accept": "*/*", "in_composer": True},
+            {"accept": "text/plain,.txt", "in_composer": True, "class_name": "hidden-file-input"},
+        ]
+        self.assertEqual(web_relay.choose_file_input(candidates), 3)
+        self.assertEqual(web_relay.choose_file_input([{"accept": "image/*"}, {"disabled": True}]), -1)
+
+    def test_upload_scripts_include_menu_selectors_and_fail_fast_checks(self) -> None:
+        harness_script = web_relay._build_browser_harness_relay_script(
+            task_id="t_script_1",
+            task_text="Prompt",
+            snapshot_path_str="/tmp/agy-code-snapshot.txt",
+        )
+        ego_script = web_relay._build_ego_browser_relay_script(
+            task_id="t_script_1",
+            task_text="Prompt",
+            attachments=["/tmp/agy-code-snapshot.txt"],
+            assets_out_dir="",
+            gemini_url=web_relay.DEFAULT_GEMINI_URL,
+            candidates=["4 Neon"],
+            thinking="High",
+            timeout=120,
+        )
+        for script in (harness_script, ego_script):
+            self.assertIn("upload files", script.lower())
+            self.assertIn("from computer", script.lower())
+            for sel in web_relay.UPLOAD_PREVIEW_SELECTORS:
+                self.assertIn(sel, script)
+            for err_sel in web_relay.UPLOAD_ERROR_SELECTORS:
+                self.assertIn(err_sel, script)
+            self.assertIn("authError", script)
+            self.assertIn("The task was not submitted.", script)
+
+    def test_upload_playwright_fail_fast_on_error_auth_and_timeout_without_submitting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            attach = Path(tmp) / "SNAPSHOT.md"
+            attach.write_text("# Snap\nx = 1\n", encoding="utf-8")
+
+            def _run_cdp_with_probe(probe_results: list, *, auth_url: str = "https://gemini.google.com/app"):
+                editor_loc = mock.MagicMock()
+                editor_loc.wait_for.return_value = None
+                send_loc = mock.MagicMock()
+                send_loc.is_visible.return_value = True
+                send_loc.is_enabled.return_value = True
+                switcher_loc = mock.MagicMock()
+                switcher_loc.is_visible.return_value = True
+                switcher_loc.inner_text.return_value = "4 Neon"
+                file_inp_loc = mock.MagicMock()
+                file_inp_loc.first = file_inp_loc
+
+                def locator_dispatch(sel: str):
+                    m = mock.MagicMock()
+                    if "bard-mode-menu-button" in sel:
+                        m.first = switcher_loc
+                    elif "contenteditable" in sel:
+                        m.first = editor_loc
+                    elif 'input[type="file"]' in sel:
+                        return file_inp_loc
+                    elif "Send" in sel:
+                        m.first = send_loc
+                    else:
+                        m.first = mock.MagicMock()
+                        m.first.is_visible.return_value = False
+                    return m
+
+                probe_iter = iter(probe_results)
+                last_probe = probe_results[-1]
+
+                def fake_evaluate(script: str, arg=None):
+                    if "candidatesSummary" in script:
+                        return {"found": True, "count": 2, "validCount": 1, "selectedAccept": ".txt"}
+                    if "matchedCount" in script and "visSpins" in script:
+                        return next(probe_iter, last_probe)
+                    return None
+
+                fake_page = mock.MagicMock()
+                fake_page.url = auth_url
+                fake_page.locator.side_effect = locator_dispatch
+                fake_page.evaluate.side_effect = fake_evaluate
+
+                fake_ctx = mock.MagicMock()
+                fake_ctx.new_page.return_value = fake_page
+                fake_browser = mock.MagicMock()
+                fake_browser.contexts = [fake_ctx]
+                fake_pw = mock.MagicMock()
+                fake_pw.chromium.connect_over_cdp.return_value = fake_browser
+                fake_cm = mock.MagicMock()
+                fake_cm.__enter__.return_value = fake_pw
+                fake_cm.__exit__.return_value = False
+                fake_sync_api = mock.MagicMock()
+                fake_sync_api.sync_playwright.return_value = fake_cm
+                fake_pw_pkg = mock.MagicMock()
+                fake_pw_pkg.sync_api = fake_sync_api
+
+                clock = {"t": 100.0}
+
+                def fake_sleep(sec: float) -> None:
+                    clock["t"] += float(sec)
+
+                with mock.patch.dict(
+                    sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api}
+                ), mock.patch.object(
+                    web_relay.time, "monotonic", side_effect=lambda: clock["t"]
+                ), mock.patch.object(
+                    web_relay.time, "sleep", side_effect=fake_sleep
+                ):
+                    try:
+                        web_relay.relay_via_web_gemini(
+                            "t_upload_fail",
+                            "Review attached",
+                            skip_cdp_probe=True,
+                            attachments=[attach],
+                            upload_timeout=5.0,
+                            debug_upload=True,
+                        )
+                    finally:
+                        send_loc.click.assert_not_called()
+                        enter_calls = [
+                            c for c in fake_page.keyboard.press.call_args_list if c.args and c.args[0] == "Enter"
+                        ]
+                        self.assertEqual(enter_calls, [])
+                        fake_page.close.assert_called_once()
+                return send_loc, file_inp_loc, fake_page
+
+            # 1) Visible upload error fails fast without submitting
+            with self.assertRaises(web_relay.WebRelayUploadError) as err_vis:
+                _run_cdp_with_probe([
+                    {"count": 0, "matchedCount": 0, "visSpins": 0, "errorText": "File type not supported", "authError": "", "urlPath": "/app"}
+                ])
+            self.assertIn("File type not supported", str(err_vis.exception))
+
+            # 2) Auth redirect during upload fails fast with WebRelayAuthError
+            with self.assertRaises(web_relay.WebRelayAuthError) as err_auth:
+                _run_cdp_with_probe([
+                    {"count": 0, "matchedCount": 0, "visSpins": 0, "errorText": "", "authError": "redirect:/signin", "urlPath": "/signin"}
+                ])
+            self.assertIn("redirect:/signin", str(err_auth.exception))
+
+            # 3) Preview timeout raises WebRelayUploadError and NEVER submits prompt in relay_via_web_gemini
+            with self.assertRaises(web_relay.WebRelayUploadError) as err_to:
+                _run_cdp_with_probe([
+                    {"count": 0, "matchedCount": 0, "visSpins": 1, "errorText": "", "authError": "", "urlPath": "/app"}
+                ])
+            self.assertIn("Timed out waiting for uploader-file-preview chip to settle", str(err_to.exception))
+            self.assertIn("The task was not submitted.", str(err_to.exception))
+            self.assertIn("spinner_count=1", str(err_to.exception))
+
+    def test_inline_small_attachment_fallback_default_false_and_security_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            small_txt = Path(tmp) / "notes.txt"
+            leaked_tok = "sk-" + "InlineFallbackSecret1234567890"
+            small_txt.write_text(
+                f"See /home/alice/secret_repo/file.py and token={leaked_tok}\n",
+                encoding="utf-8",
+            )
+
+            # Default flag is False
+            args_default = bridge.build_parser().parse_args(["relay", "--task-id", "t1"])
+            self.assertFalse(args_default.inline_small_attachment_fallback)
+
+            # Rejects multi-file, binary, oversized, and excluded (.env)
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("SECRET=1\n", encoding="utf-8")
+            with self.assertRaises(bridge.BridgeError):
+                bridge.build_inline_attachment_fallback([env_file])
+
+            bin_file = Path(tmp) / "blob.txt"
+            bin_file.write_bytes(b"abc\x00\xff\xfe")
+            with self.assertRaises(bridge.BridgeError):
+                bridge.build_inline_attachment_fallback([bin_file])
+
+            big_file = Path(tmp) / "big.txt"
+            big_file.write_text("A" * (bridge.MAX_INLINE_FALLBACK_BYTES + 1), encoding="utf-8")
+            with self.assertRaises(bridge.BridgeError):
+                bridge.build_inline_attachment_fallback([big_file])
+
+            with self.assertRaises(bridge.BridgeError):
+                bridge.build_inline_attachment_fallback([small_txt, small_txt])
+
+            block, safe_name = bridge.build_inline_attachment_fallback([small_txt])
+            self.assertEqual(safe_name, "notes.txt")
+            self.assertIn("[BEGIN INLINE ATTACHMENT: notes.txt]", block)
+            self.assertNotIn(leaked_tok, block)
+            self.assertNotIn("/home/alice", block)
+            self.assertIn("<REDACTED_HOST_PATH>", block)
+
+            # Pack task and test default-off vs explicit --inline-small-attachment-fallback
+            pack_res = self._run_cli([
+                "pack", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                "--type", "research", "--title", "Inline fallback test",
+                "--instructions", "Review attached notes.",
+            ])
+            task_id = pack_res["taskId"]
+
+            # Without flag: WebRelayUploadError aborts without retry
+            with mock.patch.object(
+                bridge.web_relay,
+                "relay_via_browser_harness",
+                side_effect=web_relay.WebRelayUploadError("preview timeout"),
+            ) as mock_h:
+                err = self._run_cli_err([
+                    "relay", "--bridge-root", str(root), "--no-sync",
+                    "--task-id", task_id, "--mode", "browser-harness",
+                    "--attach", str(small_txt),
+                ])
+            self.assertIn("preview timeout", err)
+            self.assertEqual(mock_h.call_count, 1)
+
+            # With explicit --inline-small-attachment-fallback: retries once inline without host path
+            calls = []
+
+            def fake_harness(**kwargs):
+                calls.append(kwargs)
+                if len(calls) == 1:
+                    raise web_relay.WebRelayUploadError("preview timeout")
+                return {
+                    "result_md": f"# Result: {task_id}\n\nInline fallback succeeded.\n",
+                    "selected_model": "4 Neon",
+                    "fallback_used": False,
+                    "latency_s": 1.2,
+                }
+
+            with mock.patch.object(
+                bridge.web_relay, "relay_via_browser_harness", side_effect=fake_harness
+            ):
+                ok_res = self._run_cli([
+                    "relay", "--bridge-root", str(root), "--no-sync",
+                    "--task-id", task_id, "--mode", "browser-harness",
+                    "--attach", str(small_txt), "--inline-small-attachment-fallback",
+                ])
+
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(ok_res["attachment_mode"], "inline_fallback")
+            self.assertNotIn("/home/alice", calls[1]["task_text"])
+            self.assertIn("[BEGIN INLINE ATTACHMENT: notes.txt]", calls[1]["task_text"])
+            outbox_txt = Path(ok_res["outbox_path"]).read_text(encoding="utf-8")
+            self.assertIn("inline_fallback", outbox_txt)
+
+
+class CdpParityAndSecurityRegressionTests(unittest.TestCase):
+    def _run_cli(self, argv: list) -> dict:
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 0)
+        return json.loads(buf.getvalue())
+
+    def _run_cli_err(self, argv: list) -> str:
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf):
+            rc = bridge.main(argv)
+        self.assertEqual(rc, 1)
+        return err_buf.getvalue()
+
+    def test_cdp_mode_forwards_attach_and_thinking_and_closes_only_page(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            extra = Path(tmp) / "data.csv"
+            extra.write_text("k,v\n1,2\n", encoding="utf-8")
+
+            pack_res = self._run_cli([
+                "pack", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                "--type", "research", "--title", "CDP parity",
+                "--instructions", "Analyze attached data.",
+            ])
+            task_id = pack_res["taskId"]
+
+            captured_cdp_kwargs = {}
+
+            def fake_cdp(**kwargs):
+                captured_cdp_kwargs.update(kwargs)
+                return {
+                    "result_md": f"# Result: {task_id}\n\nCDP parity ok.\n",
+                    "selected_model": "4 Neon",
+                    "fallback_used": False,
+                    "latency_s": 2.0,
+                    "gemini_account_prefix": "/u/0",
+                    "browser_reused": True,
+                }
+
+            with mock.patch.object(
+                bridge, "_playwright_available", return_value=True
+            ), mock.patch.object(
+                bridge, "_is_cdp_reachable", return_value=True
+            ), mock.patch.object(
+                bridge.web_relay, "relay_via_web_gemini", side_effect=fake_cdp
+            ):
+                res = self._run_cli([
+                    "relay", "--bridge-root", str(root), "--no-sync",
+                    "--task-id", task_id, "--mode", "cdp",
+                    "--attach", str(extra), "--thinking", "Low",
+                ])
+
+            self.assertEqual(res["mode"], "cdp")
+            self.assertEqual(res["attachment_mode"], "file")
+            self.assertTrue(res["browser_reused"])
+            self.assertEqual(res["gemini_account_prefix"], "/u/0")
+            self.assertEqual(captured_cdp_kwargs["thinking"], "Low")
+            self.assertEqual(captured_cdp_kwargs["attachments"], (extra.resolve(),))
+
+            # Also verify relay_via_web_gemini executes _upload_playwright_attachments, passes thinking,
+            # closes created page, and never closes browser context
+            fake_page = mock.MagicMock()
+            fake_page.url = "https://gemini.google.com/app"
+            editor_loc = mock.MagicMock()
+            editor_loc.wait_for.return_value = None
+            send_loc = mock.MagicMock()
+            send_loc.is_visible.return_value = True
+            send_loc.is_enabled.return_value = True
+            stop_loc = mock.MagicMock()
+            stop_loc.is_visible.return_value = False
+            resp_loc = mock.MagicMock()
+            resp_loc.count.return_value = 1
+            resp_loc.nth.return_value.inner_text.return_value = "Reply OK"
+
+            def loc_disp(sel: str):
+                m = mock.MagicMock()
+                if "contenteditable" in sel:
+                    m.first = editor_loc
+                elif "Send" in sel:
+                    m.first = send_loc
+                elif "Stop" in sel or "停止" in sel or "stop-button" in sel:
+                    m.first = stop_loc
+                elif "model-response" in sel or "message-content" in sel:
+                    return resp_loc
+                else:
+                    m.first = mock.MagicMock()
+                    m.first.is_visible.return_value = False
+                return m
+
+            fake_page.locator.side_effect = loc_disp
+            fake_page.evaluate.side_effect = lambda script, arg=None: (
+                {"ok": True} if "execCommand" in script else ("## Done" if "querySelectorAll" in script else None)
+            )
+            fake_ctx = mock.MagicMock()
+            fake_ctx.new_page.return_value = fake_page
+            fake_ctx.pages = []
+            fake_browser = mock.MagicMock()
+            fake_browser.contexts = [fake_ctx]
+            fake_pw = mock.MagicMock()
+            fake_pw.chromium.connect_over_cdp.return_value = fake_browser
+            fake_cm = mock.MagicMock()
+            fake_cm.__enter__.return_value = fake_pw
+            fake_cm.__exit__.return_value = False
+            fake_sync_api = mock.MagicMock()
+            fake_sync_api.sync_playwright.return_value = fake_cm
+            fake_pw_pkg = mock.MagicMock()
+            fake_pw_pkg.sync_api = fake_sync_api
+
+            with mock.patch.dict(
+                sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api}
+            ), mock.patch.object(
+                web_relay, "_select_gemini_model", return_value=("4 Neon", False)
+            ) as mock_sel_model, mock.patch.object(
+                web_relay, "_upload_playwright_attachments"
+            ) as mock_up_pw, mock.patch.object(
+                web_relay.time, "sleep", return_value=None
+            ):
+                pw_res = web_relay.relay_via_web_gemini(
+                    task_id,
+                    "Test",
+                    skip_cdp_probe=True,
+                    attachments=[extra],
+                    thinking="Low",
+                )
+
+            self.assertEqual(pw_res["result_md"], "## Done")
+            mock_sel_model.assert_called_once_with(fake_page, "4 Neon", thinking="Low")
+            mock_up_pw.assert_called_once()
+            fake_page.close.assert_called_once()
+            fake_ctx.close.assert_not_called()
+
+    def test_browser_uuid_redacted_in_status_and_logs(self) -> None:
+        raw_uuid = "9a8b7c6d-1234-5678-9abc-def012345678"
+        raw_ws = f"ws://127.0.0.1:35781/devtools/browser/{raw_uuid}"
+        self.assertEqual(
+            web_relay.redact_ws_url(raw_ws),
+            "ws://127.0.0.1:35781/devtools/browser/<redacted>",
+        )
+        self.assertNotIn(raw_uuid, web_relay.redact_ws_url(f"Error connecting {raw_ws}") or "")
+
+    def test_task_id_and_exclusion_gates_intact_with_new_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                "--type", "research", "--title", "Security gate test", "--instructions", "Check.",
+            ])
+            task_id = pack_res["taskId"]
+
+            err_tid = self._run_cli_err([
+                "relay", "--bridge-root", str(root), "--no-sync",
+                "--task-id", "../evil", "--mode", "auto", "--no-launch",
+            ])
+            self.assertIn("Invalid task_id", err_tid)
+
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("TOKEN=secret123\n", encoding="utf-8")
+            err_env = self._run_cli_err([
+                "relay", "--bridge-root", str(root), "--no-sync",
+                "--task-id", task_id, "--mode", "cdp", "--attach", str(env_file),
+            ])
+            self.assertIn("blocked by security exclusion", err_env)
+
+    def test_cdp_mode_unmocked_devtools_active_port_connects_ws_and_redacts_outbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                "--type", "research", "--title", "Unmocked DevToolsActivePort CDP",
+                "--instructions", "Verify ws:// target forwarding and outbox redaction.",
+            ])
+            task_id = pack_res["taskId"]
+
+            dtp = Path(tmp) / "DevToolsActivePort"
+            uuid_tok = "cafe1234-5678-90ab-cdef-112233445566"
+            expected_ws = f"ws://127.0.0.1:35781/devtools/browser/{uuid_tok}"
+            dtp.write_text(f"35781\n/devtools/browser/{uuid_tok}\n", encoding="utf-8")
+
+            fake_sock = mock.MagicMock()
+            fake_sock.__enter__.return_value = fake_sock
+            fake_sock.__exit__.return_value = False
+
+            fake_page = mock.MagicMock()
+            fake_page.url = "https://gemini.google.com/app"
+            editor_loc = mock.MagicMock()
+            editor_loc.wait_for.return_value = None
+            send_loc = mock.MagicMock()
+            send_loc.is_visible.return_value = True
+            send_loc.is_enabled.return_value = True
+            stop_loc = mock.MagicMock()
+            stop_loc.is_visible.return_value = False
+            resp_loc = mock.MagicMock()
+            resp_loc.count.return_value = 1
+            resp_loc.nth.return_value.inner_text.return_value = "Unmocked CDP ok."
+
+            def loc_disp(sel: str):
+                m = mock.MagicMock()
+                if "contenteditable" in sel:
+                    m.first = editor_loc
+                elif "Send" in sel:
+                    m.first = send_loc
+                elif "Stop" in sel or "停止" in sel or "stop-button" in sel:
+                    m.first = stop_loc
+                elif "model-response" in sel or "message-content" in sel:
+                    return resp_loc
+                else:
+                    m.first = mock.MagicMock()
+                    m.first.is_visible.return_value = False
+                return m
+
+            fake_page.locator.side_effect = loc_disp
+            fake_page.evaluate.side_effect = lambda script, arg=None: (
+                {"ok": True} if "execCommand" in script else ("Unmocked CDP ok." if "querySelectorAll" in script else None)
+            )
+            fake_ctx = mock.MagicMock()
+            fake_ctx.new_page.return_value = fake_page
+            fake_ctx.pages = []
+            fake_browser = mock.MagicMock()
+            fake_browser.contexts = [fake_ctx]
+            fake_pw = mock.MagicMock()
+            fake_pw.chromium.connect_over_cdp.return_value = fake_browser
+            fake_cm = mock.MagicMock()
+            fake_cm.__enter__.return_value = fake_pw
+            fake_cm.__exit__.return_value = False
+            fake_sync_api = mock.MagicMock()
+            fake_sync_api.sync_playwright.return_value = fake_cm
+            fake_pw_pkg = mock.MagicMock()
+            fake_pw_pkg.sync_api = fake_sync_api
+
+            with mock.patch.dict(
+                sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api}
+            ), mock.patch.object(
+                web_relay, "_probe_cdp_http_status", return_value=(404, None, "HTTP 404")
+            ), mock.patch.object(
+                web_relay.socket, "create_connection", return_value=fake_sock
+            ), mock.patch.object(
+                web_relay, "_select_gemini_model", return_value=("4 Neon", False)
+            ), mock.patch.object(
+                web_relay.time, "sleep", return_value=None
+            ):
+                res = self._run_cli([
+                    "relay", "--bridge-root", str(root), "--no-sync",
+                    "--task-id", task_id, "--mode", "cdp",
+                    "--devtools-active-port-file", str(dtp),
+                ])
+
+            fake_pw.chromium.connect_over_cdp.assert_called_once()
+            self.assertEqual(fake_pw.chromium.connect_over_cdp.call_args[0][0], expected_ws)
+            self.assertTrue(res["browser_reused"])
+            outbox_txt = Path(res["outbox_path"]).read_text(encoding="utf-8")
+            self.assertIn("ws://127.0.0.1:35781/devtools/browser/<redacted>", outbox_txt)
+            self.assertNotIn(uuid_tok, outbox_txt)
+            self.assertNotIn(uuid_tok, json.dumps(res))
 
 
 if __name__ == "__main__":

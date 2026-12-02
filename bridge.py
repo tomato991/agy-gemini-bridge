@@ -45,7 +45,7 @@ from sanitizer import (  # noqa: E402
 )
 import web_relay  # noqa: E402
 
-BRIDGE_VERSION = "2.3.0"
+BRIDGE_VERSION = "2.3.1"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_MOUNT_DIR = Path("~/.local/share/agy-gemini-bridge/mnt")
@@ -53,10 +53,20 @@ DEFAULT_REMOTE = "gdrive:AGY_GEMINI_BRIDGE"
 DEFAULT_CDP_URL = web_relay.DEFAULT_CDP_URL
 DEFAULT_LLM_URL = "http://127.0.0.1:11435/v1/chat/completions"
 DEFAULT_LLM_MODEL = "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M"
-DEFAULT_GEMINI_APP_URL = "https://gemini.google.com/u/2/app"
+DEFAULT_GEMINI_APP_URL = "https://gemini.google.com/app"
+DEFAULT_WAIT_ALLOW_SECONDS = 60.0
+MIN_WAIT_ALLOW_SECONDS = 1.0
+MAX_WAIT_ALLOW_SECONDS = 300.0
+DEFAULT_UPLOAD_TIMEOUT_SECONDS = 30.0
+MIN_UPLOAD_TIMEOUT_SECONDS = 5.0
+MAX_UPLOAD_TIMEOUT_SECONDS = 180.0
+MAX_INLINE_FALLBACK_BYTES = 32768
 MAX_LOCAL_LLM_PROMPT_CHARS = 10000
 GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_HOST_ABS_PATH_RE = re.compile(
+    r"(?:(?:/home|/Users|/tmp|/var|/opt|/etc|/root|/public)/[^\s`'\")\]>}]+|[A-Za-z]:\\[^\s`'\")\]>}]+)"
+)
 _LOCK_STATE = threading.local()
 
 TASK_TYPES = (
@@ -186,6 +196,10 @@ Keep all metrics exact as reported; mark any missing baseline fields as UNKNOWN 
 
 class BridgeError(RuntimeError):
     """Domain error raised by agy-bridge operations."""
+
+
+class BridgeUploadError(BridgeError):
+    """Attachment upload failure raised before prompt submission."""
 
 
 def _utc_now_iso() -> str:
@@ -786,7 +800,83 @@ def _loopback_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _is_cdp_reachable(cdp_url: str, timeout: float = 2.0) -> bool:
+def _discover_cdp_status(
+    cdp_url: str,
+    timeout: float = 2.0,
+    active_port_file: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Discover existing Chrome CDP endpoint via DevToolsActivePort or HTTP /json/version."""
+    if hasattr(web_relay, "discover_cdp_endpoint"):
+        try:
+            res = web_relay.discover_cdp_endpoint(
+                cdp_url=cdp_url,
+                active_port_file=active_port_file,
+                timeout=timeout,
+            )
+            if isinstance(res, dict):
+                return res
+        except Exception as exc:
+            return {
+                "state": "unreachable",
+                "reachable": False,
+                "browser_ws_url": None,
+                "redacted_ws_url": None,
+                "source": None,
+                "port": None,
+                "detail": str(exc),
+            }
+    url = cdp_url.rstrip("/") + "/json/version"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with _loopback_opener().open(req, timeout=timeout) as resp:
+            ok = 200 <= resp.status < 300
+            return {
+                "state": "http_ok" if ok else "unreachable",
+                "reachable": ok,
+                "browser_ws_url": None,
+                "redacted_ws_url": None,
+                "source": "http_json_version" if ok else None,
+                "port": None,
+                "detail": f"HTTP {resp.status}",
+            }
+    except urllib.error.HTTPError as exc:
+        return {
+            "state": "permission_blocked" if exc.code == 403 else "unreachable",
+            "reachable": False,
+            "browser_ws_url": None,
+            "redacted_ws_url": None,
+            "source": None,
+            "port": None,
+            "detail": f"HTTP {exc.code}",
+        }
+    except Exception as exc:
+        return {
+            "state": "unreachable",
+            "reachable": False,
+            "browser_ws_url": None,
+            "redacted_ws_url": None,
+            "source": None,
+            "port": None,
+            "detail": str(exc),
+        }
+
+
+def _is_cdp_reachable(
+    cdp_url: str,
+    timeout: float = 2.0,
+    active_port_file: Optional[Path] = None,
+) -> bool:
+    if hasattr(web_relay, "discover_cdp_endpoint"):
+        try:
+            res = web_relay.discover_cdp_endpoint(
+                cdp_url=cdp_url,
+                active_port_file=active_port_file,
+                timeout=timeout,
+            )
+            if isinstance(res, dict) and "reachable" in res:
+                return bool(res.get("reachable"))
+        except Exception:
+            return False
     url = cdp_url.rstrip("/") + "/json/version"
     req = urllib.request.Request(url, method="GET")
     try:
@@ -794,6 +884,13 @@ def _is_cdp_reachable(cdp_url: str, timeout: float = 2.0) -> bool:
             return 200 <= resp.status < 300
     except Exception:
         return False
+
+
+def _probe_cdp_reachable(cdp_url: str, active_port_file: Optional[Path] = None) -> bool:
+    """Call _is_cdp_reachable while preserving 1-arg mock compatibility when active_port_file is None."""
+    if active_port_file is not None:
+        return _is_cdp_reachable(cdp_url, active_port_file=active_port_file)
+    return _is_cdp_reachable(cdp_url)
 
 
 def _is_local_llm_reachable(llm_url: str, timeout: float = 2.0) -> bool:
@@ -986,6 +1083,70 @@ def _build_drive_quick_prompt(task_id: str, inbox_meta: Dict[str, Any]) -> str:
     )
 
 
+def _validate_bounded_float(value: Any, label: str, lo: float, hi: float) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise BridgeError(f"Invalid {label}: {value!r}") from exc
+    if not (lo <= num <= hi) or num != num:
+        raise BridgeError(f"Invalid {label} {num}: must be within [{lo}, {hi}]")
+    return num
+
+
+def _raise_relay_error(exc: Exception) -> None:
+    upload_err_cls = getattr(web_relay, "WebRelayUploadError", None)
+    if upload_err_cls is not None and isinstance(exc, upload_err_cls):
+        raise BridgeUploadError(str(exc)) from exc
+    raise BridgeError(str(exc)) from exc
+
+
+def build_inline_attachment_fallback(
+    attachments: Sequence[Path],
+    max_bytes: int = MAX_INLINE_FALLBACK_BYTES,
+) -> Tuple[str, str]:
+    """Validate and format a single small UTF-8 text attachment for explicit inline fallback."""
+    valid = [Path(p) for p in attachments if p is not None]
+    if len(valid) != 1:
+        raise BridgeError(
+            f"Inline attachment fallback requires exactly 1 file (got {len(valid)})"
+        )
+    src = valid[0].expanduser().resolve()
+    if not src.is_file():
+        raise BridgeError(f"Inline fallback attachment not found: {src.name}")
+    excluded, reason = is_excluded_rel_path(src.name)
+    if excluded:
+        raise BridgeError(f"Inline fallback blocked by security exclusion ({reason})")
+    try:
+        raw_bytes = src.read_bytes()
+    except OSError as exc:
+        raise BridgeError(f"Cannot read inline fallback attachment {src.name}: {exc}") from exc
+    if len(raw_bytes) > max_bytes:
+        raise BridgeError(
+            f"Inline fallback rejected: {src.name} is {len(raw_bytes)} bytes (limit {max_bytes})"
+        )
+    if is_binary_bytes(raw_bytes):
+        raise BridgeError(f"Inline fallback rejected: {src.name} is binary or non-UTF-8")
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BridgeError(f"Inline fallback rejected: {src.name} is not valid UTF-8") from exc
+    redacted, _ = redact_text(text)
+    redacted = _HOST_ABS_PATH_RE.sub("<REDACTED_HOST_PATH>", redacted)
+    safe_name = Path(src.name).name
+    block = (
+        f"\n\n[BEGIN INLINE ATTACHMENT: {safe_name}]\n"
+        f"{redacted.rstrip()}\n"
+        f"[END INLINE ATTACHMENT: {safe_name}]\n"
+    )
+    return block, safe_name
+
+
+def _redact_cdp_endpoint(endpoint: str) -> str:
+    if hasattr(web_relay, "redact_ws_url"):
+        return str(web_relay.redact_ws_url(endpoint))
+    return re.sub(r"(/devtools/browser/)[^\s/?#]+", r"\1<redacted>", str(endpoint))
+
+
 def _relay_via_cdp(
     task_id: str,
     prompt_text: str,
@@ -994,29 +1155,47 @@ def _relay_via_cdp(
     model: str = "4 Neon",
     thinking: str = "High",
     gem_url: Optional[str] = None,
+    attachments: Sequence[Path] = (),
+    wait_allow_seconds: float = DEFAULT_WAIT_ALLOW_SECONDS,
+    upload_timeout: float = DEFAULT_UPLOAD_TIMEOUT_SECONDS,
+    debug_upload: bool = False,
+    active_port_file: Optional[Path] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     if not _playwright_available():
         raise BridgeError("Playwright is not installed; install playwright or use --mode bundle")
-    if not _is_cdp_reachable(cdp_url):
+    if not _probe_cdp_reachable(cdp_url, active_port_file=active_port_file):
         raise BridgeError(
-            f"CDP endpoint {cdp_url} is not reachable. Run `agy-bridge browser start` "
-            "or use --mode local-llm / --mode bundle."
+            f"CDP endpoint {_redact_cdp_endpoint(cdp_url)} is not reachable. "
+            "Run `agy-bridge browser connect --wait-allow 60` "
+            "(or `agy-bridge browser start`), or use --mode local-llm / --mode bundle."
         )
+
+    connect_cdp_url = cdp_url
+    if hasattr(web_relay, "discover_cdp_endpoint"):
+        disc = _discover_cdp_status(cdp_url, active_port_file=active_port_file)
+        if disc.get("reachable") and disc.get("browser_ws_url"):
+            connect_cdp_url = str(disc["browser_ws_url"])
 
     try:
         cdp_res = web_relay.relay_via_web_gemini(
             task_id=task_id,
             prompt_text=prompt_text,
-            cdp_url=cdp_url,
+            cdp_url=connect_cdp_url,
             model=model,
             thinking=thinking,
             timeout=timeout,
             gem_url=gem_url,
             skip_cdp_probe=True,
+            attachments=tuple(attachments),
+            wait_allow_seconds=wait_allow_seconds,
+            upload_timeout=upload_timeout,
+            debug_upload=debug_upload,
+            active_port_file=active_port_file,
         )
     except web_relay.WebRelayError as exc:
-        raise BridgeError(str(exc)) from exc
+        _raise_relay_error(exc)
 
+    safe_endpoint = _redact_cdp_endpoint(connect_cdp_url)
     raw_md = str(cdp_res.get("result_md") or "").strip()
     if raw_md.startswith(f"# Result: {task_id}"):
         full_md = raw_md + "\n"
@@ -1024,7 +1203,7 @@ def _relay_via_cdp(
         header = (
             f"# Result: {task_id}\n\n"
             f"- **Channel**: `cdp`\n"
-            f"- **Endpoint**: `{cdp_url}`\n"
+            f"- **Endpoint**: `{safe_endpoint}`\n"
             f"- **Model**: `{cdp_res.get('selected_model', model)}`\n"
             f"- **Fallback Used**: `{cdp_res.get('fallback_used', False)}`\n"
             f"- **Latency**: `{cdp_res.get('latency_s', 0.0)}s`\n"
@@ -1089,6 +1268,10 @@ def _relay_via_browser_harness(
     model: str = "4 Neon",
     thinking: str = "High",
     timeout: int = 240,
+    extra_attachments: Sequence[Path] = (),
+    wait_allow_seconds: float = DEFAULT_WAIT_ALLOW_SECONDS,
+    upload_timeout: float = DEFAULT_UPLOAD_TIMEOUT_SECONDS,
+    debug_upload: bool = False,
 ) -> Tuple[str, Dict[str, Any]]:
     if not hasattr(web_relay, "relay_via_browser_harness"):
         raise BridgeError("web_relay.relay_via_browser_harness is not available")
@@ -1101,9 +1284,13 @@ def _relay_via_browser_harness(
             model=model,
             thinking=thinking,
             timeout=timeout,
+            extra_attachments=tuple(extra_attachments),
+            wait_allow_seconds=wait_allow_seconds,
+            upload_timeout=upload_timeout,
+            debug_upload=debug_upload,
         )
     except web_relay.WebRelayError as exc:
-        raise BridgeError(str(exc)) from exc
+        _raise_relay_error(exc)
 
     raw_md = str(res.get("result_md") or "").strip()
     if raw_md.startswith(f"# Result: {task_id}"):
@@ -1177,7 +1364,7 @@ def _relay_via_ego_browser(
             tool_mode=tool_mode,
         )
     except web_relay.WebRelayError as exc:
-        raise BridgeError(str(exc)) from exc
+        _raise_relay_error(exc)
 
     raw_md = str(res.get("result_md") or "").strip()
     if raw_md.startswith(f"# Result: {task_id}"):
@@ -1591,7 +1778,81 @@ def cmd_pack(args: argparse.Namespace) -> Dict[str, Any]:
         }
 
 
+def select_auto_mode(
+    *,
+    cdp_url: str = DEFAULT_CDP_URL,
+    llm_url: str = DEFAULT_LLM_URL,
+    prompt_chars: int = 0,
+    reuse_existing: bool = False,
+    no_launch: bool = False,
+    has_attach: bool = False,
+    active_port_file: Optional[Path] = None,
+) -> Tuple[str, str]:
+    """Select --mode auto channel with existing-Chrome-first priority and strict --no-launch."""
+    if hasattr(web_relay, "is_browser_harness_available") and web_relay.is_browser_harness_available():
+        return "browser-harness", "browser_harness_available"
+    if _playwright_available() and _probe_cdp_reachable(cdp_url, active_port_file=active_port_file):
+        return "cdp", "cdp_reachable"
+    if reuse_existing or no_launch:
+        detail = ""
+        if hasattr(web_relay, "get_browser_harness_status"):
+            try:
+                st = web_relay.get_browser_harness_status(require_existing_daemon=False)
+                if isinstance(st, dict) and st.get("detail"):
+                    detail = f" ({st['detail']})"
+            except Exception:
+                pass
+        raise BridgeError(
+            "No reusable existing Chrome connection is available"
+            f"{detail}. Run `agy-bridge browser connect --wait-allow 60` "
+            "to authorize your existing Chrome instance; refusing to launch a new browser "
+            "because --reuse-existing / --no-launch is active."
+        )
+    if hasattr(web_relay, "is_ego_browser_available") and web_relay.is_ego_browser_available():
+        return "ego-browser", "ego_browser_available"
+    if not has_attach and prompt_chars <= MAX_LOCAL_LLM_PROMPT_CHARS and _is_local_llm_reachable(llm_url):
+        return "local-llm", "compact_prompt_local_llm"
+    if has_attach:
+        return "bundle", "browser_channels_unavailable_with_attachments"
+    if prompt_chars > MAX_LOCAL_LLM_PROMPT_CHARS:
+        return "bundle", "cdp_unavailable_and_prompt_exceeds_max_local_llm_chars"
+    return "bundle", "cdp_and_local_llm_unavailable"
+
+
+def _annotate_inline_fallback_md(result_md: str, safe_name: str) -> str:
+    note = f"> Note: attachment `{safe_name}` delivered via `inline_fallback`.\n\n"
+    lines = result_md.splitlines(keepends=True)
+    if lines and lines[0].startswith("# Result:"):
+        rest = "".join(lines[1:]).lstrip("\r\n")
+        return f"{lines[0].rstrip()}\n\n{note}{rest}"
+    return f"{note}{result_md}"
+
+
 def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
+    reuse_existing = bool(getattr(args, "reuse_existing", False) or getattr(args, "attach_existing", False))
+    no_launch = bool(getattr(args, "no_launch", False) or reuse_existing)
+    if args.mode == "ego-browser" and (no_launch or reuse_existing):
+        raise BridgeError(
+            "Argument conflict: --mode ego-browser cannot be combined with --no-launch or --reuse-existing"
+        )
+
+    wait_allow_seconds = _validate_bounded_float(
+        getattr(args, "wait_allow", DEFAULT_WAIT_ALLOW_SECONDS),
+        "--wait-allow",
+        MIN_WAIT_ALLOW_SECONDS,
+        MAX_WAIT_ALLOW_SECONDS,
+    )
+    upload_timeout = _validate_bounded_float(
+        getattr(args, "upload_timeout", DEFAULT_UPLOAD_TIMEOUT_SECONDS),
+        "--upload-timeout",
+        MIN_UPLOAD_TIMEOUT_SECONDS,
+        MAX_UPLOAD_TIMEOUT_SECONDS,
+    )
+    active_port_raw = getattr(args, "devtools_active_port_file", None)
+    active_port_file = Path(active_port_raw).expanduser() if active_port_raw else None
+    debug_upload = bool(getattr(args, "debug_upload", False))
+    inline_fallback = bool(getattr(args, "inline_small_attachment_fallback", False))
+
     root = resolve_bridge_root(args.bridge_root)
     remote = resolve_remote(args.remote)
     sync = not args.no_sync
@@ -1610,6 +1871,7 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
     target_thinking = getattr(args, "thinking", None) or inbox_meta.get("thinking") or "High"
     gem_url = getattr(args, "gem_url", None)
     is_synthetic = bool(getattr(args, "synthetic", False) or inbox_meta.get("synthetic", False))
+    extra_attachments = _parse_extra_attachments(getattr(args, "attach", None))
     prompt_chars = len(prompt_text)
     raw_bytes = len(prompt_text.encode("utf-8"))
     raw_tokens_est = _estimate_text_tokens(prompt_text)
@@ -1617,24 +1879,15 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
     selected_mode = args.mode
     auto_reason = ""
     if selected_mode == "auto":
-        if _playwright_available() and _is_cdp_reachable(args.cdp_url):
-            selected_mode = "cdp"
-            auto_reason = "cdp_reachable"
-        elif hasattr(web_relay, "is_browser_harness_available") and web_relay.is_browser_harness_available():
-            selected_mode = "browser-harness"
-            auto_reason = "browser_harness_available"
-        elif hasattr(web_relay, "is_ego_browser_available") and web_relay.is_ego_browser_available():
-            selected_mode = "ego-browser"
-            auto_reason = "ego_browser_available"
-        elif prompt_chars <= MAX_LOCAL_LLM_PROMPT_CHARS and _is_local_llm_reachable(args.llm_url):
-            selected_mode = "local-llm"
-            auto_reason = "compact_prompt_local_llm"
-        else:
-            selected_mode = "bundle"
-            if prompt_chars > MAX_LOCAL_LLM_PROMPT_CHARS:
-                auto_reason = "cdp_unavailable_and_prompt_exceeds_max_local_llm_chars"
-            else:
-                auto_reason = "cdp_and_local_llm_unavailable"
+        selected_mode, auto_reason = select_auto_mode(
+            cdp_url=args.cdp_url,
+            llm_url=args.llm_url,
+            prompt_chars=prompt_chars,
+            reuse_existing=reuse_existing,
+            no_launch=no_launch,
+            has_attach=bool(extra_attachments),
+            active_port_file=active_port_file,
+        )
 
     outbox_path = _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}.result.md")
     if selected_mode == "bundle":
@@ -1677,7 +1930,10 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
 
     started_at = time.monotonic()
     cdp_meta: Dict[str, Any] = {}
+    attachment_mode = "none"
     if selected_mode == "local-llm":
+        if extra_attachments:
+            raise BridgeError("--mode local-llm does not support --attach")
         result_md = _relay_via_local_llm(
             task_id=task_id,
             prompt_text=prompt_text,
@@ -1689,24 +1945,51 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
         used_model = args.llm_model
     elif selected_mode == "browser-harness":
         snapshot_path = _resolve_relay_snapshot_path(root, task_id, inbox_meta)
+        all_attachments = ([snapshot_path] if snapshot_path is not None else []) + list(extra_attachments)
+        attachment_mode = "file" if all_attachments else "none"
         task_text = _build_harness_task_text(prompt_text, snapshot_path)
-        harness_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", DEFAULT_GEMINI_APP_URL)
-        result_md, cdp_meta = _relay_via_browser_harness(
-            task_id=task_id,
-            task_text=task_text,
-            snapshot_path=snapshot_path,
-            gemini_url=harness_url,
-            model=str(target_model),
-            thinking=str(target_thinking),
-            timeout=args.timeout,
-        )
+        harness_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", "").strip() or DEFAULT_GEMINI_APP_URL
+        try:
+            result_md, cdp_meta = _relay_via_browser_harness(
+                task_id=task_id,
+                task_text=task_text,
+                snapshot_path=snapshot_path,
+                gemini_url=harness_url,
+                model=str(target_model),
+                thinking=str(target_thinking),
+                timeout=args.timeout,
+                extra_attachments=extra_attachments,
+                wait_allow_seconds=wait_allow_seconds,
+                upload_timeout=upload_timeout,
+                debug_upload=debug_upload,
+            )
+        except BridgeUploadError:
+            if not inline_fallback or not all_attachments:
+                raise
+            inline_block, safe_name = build_inline_attachment_fallback(all_attachments)
+            result_md, cdp_meta = _relay_via_browser_harness(
+                task_id=task_id,
+                task_text=task_text + inline_block,
+                snapshot_path=None,
+                gemini_url=harness_url,
+                model=str(target_model),
+                thinking=str(target_thinking),
+                timeout=args.timeout,
+                extra_attachments=(),
+                wait_allow_seconds=wait_allow_seconds,
+                upload_timeout=upload_timeout,
+                debug_upload=debug_upload,
+            )
+            attachment_mode = "inline_fallback"
+            result_md = _annotate_inline_fallback_md(result_md, safe_name)
         latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - started_at), 3))
         used_model = str(cdp_meta.get("selected_model") or target_model)
     elif selected_mode == "ego-browser":
         snapshot_path = _resolve_relay_snapshot_path(root, task_id, inbox_meta)
-        extra_attachments = _parse_extra_attachments(getattr(args, "attach", None))
+        all_attachments = ([snapshot_path] if snapshot_path is not None else []) + list(extra_attachments)
+        attachment_mode = "file" if all_attachments else "none"
         task_text = _build_harness_task_text(prompt_text, snapshot_path)
-        ego_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", web_relay.DEFAULT_GEMINI_URL)
+        ego_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", "").strip() or web_relay.DEFAULT_GEMINI_URL
         assets_out_dir = _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}_assets")
         result_md, cdp_meta = _relay_via_ego_browser(
             task_id=task_id,
@@ -1723,15 +2006,46 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
         latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - started_at), 3))
         used_model = str(cdp_meta.get("selected_model") or target_model)
     elif selected_mode == "cdp":
-        result_md, cdp_meta = _relay_via_cdp(
-            task_id=task_id,
-            prompt_text=prompt_text,
-            cdp_url=args.cdp_url,
-            timeout=args.timeout,
-            model=str(target_model),
-            thinking=str(target_thinking),
-            gem_url=gem_url,
-        )
+        snapshot_path = _resolve_relay_snapshot_path(root, task_id, inbox_meta)
+        all_attachments = ([snapshot_path] if snapshot_path is not None else []) + list(extra_attachments)
+        attachment_mode = "file" if all_attachments else "none"
+        task_text = _build_harness_task_text(prompt_text, snapshot_path) if all_attachments else prompt_text
+        cdp_gem_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", "").strip() or None
+        try:
+            result_md, cdp_meta = _relay_via_cdp(
+                task_id=task_id,
+                prompt_text=task_text,
+                cdp_url=args.cdp_url,
+                timeout=args.timeout,
+                model=str(target_model),
+                thinking=str(target_thinking),
+                gem_url=cdp_gem_url,
+                attachments=all_attachments,
+                wait_allow_seconds=wait_allow_seconds,
+                upload_timeout=upload_timeout,
+                debug_upload=debug_upload,
+                active_port_file=active_port_file,
+            )
+        except BridgeUploadError:
+            if not inline_fallback or not all_attachments:
+                raise
+            inline_block, safe_name = build_inline_attachment_fallback(all_attachments)
+            result_md, cdp_meta = _relay_via_cdp(
+                task_id=task_id,
+                prompt_text=task_text + inline_block,
+                cdp_url=args.cdp_url,
+                timeout=args.timeout,
+                model=str(target_model),
+                thinking=str(target_thinking),
+                gem_url=cdp_gem_url,
+                attachments=(),
+                wait_allow_seconds=wait_allow_seconds,
+                upload_timeout=upload_timeout,
+                debug_upload=debug_upload,
+                active_port_file=active_port_file,
+            )
+            attachment_mode = "inline_fallback"
+            result_md = _annotate_inline_fallback_md(result_md, safe_name)
         latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - started_at), 3))
         used_model = str(cdp_meta.get("selected_model") or target_model)
     else:
@@ -1772,16 +2086,26 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
         "sha256": hashlib.sha256(result_md.encode("utf-8")).hexdigest(),
         "latency_s": latency_s,
         "selected_model": used_model,
+        "attachment_mode": str(cdp_meta.get("attachment_mode") or attachment_mode) if cdp_meta else attachment_mode,
         "synthetic": is_synthetic,
         "synced": sync,
         "next_step": f"agy-bridge collect --task-id {task_id}",
     }
+    if selected_mode in ("browser-harness", "cdp", "ego-browser"):
+        default_reused = selected_mode in ("browser-harness", "cdp")
+        payload["browser_reused"] = bool(cdp_meta.get("browser_reused", default_reused)) if cdp_meta else default_reused
     if cdp_meta:
         payload["fallback_used"] = bool(cdp_meta.get("fallback_used", False))
+        if cdp_meta.get("gemini_account_prefix") is not None:
+            payload["gemini_account_prefix"] = str(cdp_meta["gemini_account_prefix"])
+        if "owned_tab_closed" in cdp_meta:
+            payload["owned_tab_closed"] = bool(cdp_meta["owned_tab_closed"])
         if cdp_meta.get("saved_assets"):
             payload["saved_assets"] = list(cdp_meta["saved_assets"])
         if cdp_meta.get("chat_url"):
             payload["chat_url"] = str(cdp_meta["chat_url"])
+        if debug_upload and cdp_meta.get("upload_diagnostics"):
+            payload["upload_diagnostics"] = cdp_meta["upload_diagnostics"]
     return payload
 
 
@@ -2256,6 +2580,8 @@ def cmd_browser(args: argparse.Namespace) -> Dict[str, Any]:
     port = int(args.port)
     cdp_url = getattr(args, "cdp_url", None) or f"http://127.0.0.1:{port}"
     profile_dir = getattr(args, "profile_dir", None)
+    active_port_raw = getattr(args, "devtools_active_port_file", None)
+    active_port_file = Path(active_port_raw).expanduser() if active_port_raw else None
     try:
         if args.action == "start":
             return web_relay.browser_start(
@@ -2265,12 +2591,31 @@ def cmd_browser(args: argparse.Namespace) -> Dict[str, Any]:
                 headless=bool(args.headless),
             )
         if args.action == "status":
-            return web_relay.browser_status(cdp_url=cdp_url, profile_dir=profile_dir)
+            return web_relay.browser_status(
+                cdp_url=cdp_url,
+                profile_dir=profile_dir,
+                active_port_file=active_port_file,
+            )
+        if args.action == "connect":
+            wait_allow_seconds = _validate_bounded_float(
+                getattr(args, "wait_allow", DEFAULT_WAIT_ALLOW_SECONDS),
+                "--wait-allow",
+                MIN_WAIT_ALLOW_SECONDS,
+                MAX_WAIT_ALLOW_SECONDS,
+            )
+            connect_cdp_url = getattr(args, "cdp_url", None) or (
+                f"http://127.0.0.1:{port}" if port != web_relay.DEFAULT_CDP_PORT else None
+            )
+            return web_relay.browser_connect(
+                wait_allow_seconds=wait_allow_seconds,
+                cdp_url=connect_cdp_url,
+                active_port_file=active_port_file,
+            )
         if args.action == "stop":
             return web_relay.browser_stop(port=port, profile_dir=profile_dir)
         raise BridgeError(f"Unknown browser action: {args.action}")
     except web_relay.WebRelayError as exc:
-        raise BridgeError(str(exc)) from exc
+        _raise_relay_error(exc)
 
 
 def _discover_outbox_task_ids(root: Path, remote: str, sync: bool) -> List[str]:
@@ -2579,7 +2924,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--force", action="store_true", help="Override an existing non-idle lease")
     p_pack.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
 
-    p_relay = sub.add_parser("relay", parents=[common], help="Execute or export task via ego-browser, browser-harness, cdp, local-llm, or bundle")
+    p_relay = sub.add_parser("relay", parents=[common], help="Execute or export task via browser-harness, cdp, ego-browser, local-llm, or bundle")
     p_relay.add_argument("--task-id", required=True, help="Task ID from 01_INBOX")
     p_relay.add_argument("--mode", default="auto", choices=("auto", "ego-browser", "browser-harness", "cdp", "local-llm", "bundle"), help="Relay channel")
     p_relay.add_argument("--cdp-url", default=DEFAULT_CDP_URL, help=f"CDP URL (default: {DEFAULT_CDP_URL})")
@@ -2588,9 +2933,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_relay.add_argument("--model", default=None, help="Target Web Gemini model (e.g. '4 Neon', '4 Carbon', '4 Hydrogen')")
     p_relay.add_argument("--thinking", default=None, help="Target thinking depth hint (default: High)")
     p_relay.add_argument("--gem-url", default=None, help="Optional custom Gemini Gem URL")
-    p_relay.add_argument("--attach", default=None, help="Optional comma-separated sanitized text/CSV/Markdown files to attach in ego-browser")
+    p_relay.add_argument("--attach", default=None, help="Optional comma-separated sanitized text/CSV/Markdown files to attach in browser channels")
     p_relay.add_argument("--tool-mode", default="", choices=("", "create_image"), help="Optional Web Gemini tool toggle (e.g. create_image)")
-    p_relay.add_argument("--timeout", type=int, default=180, help="Timeout in seconds for ego-browser/cdp/browser-harness/local-llm")
+    p_relay.add_argument("--timeout", type=int, default=180, help="Timeout in seconds for browser-harness/cdp/ego-browser/local-llm")
+    p_relay.add_argument("--reuse-existing", action="store_true", default=False, help="Require reusing an existing Chrome instance; never launch an isolated browser")
+    p_relay.add_argument("--no-launch", action="store_true", default=False, help="Forbid launching any new Chrome instance")
+    p_relay.add_argument("--attach-existing", action="store_true", default=False, help="Deprecated alias for --reuse-existing")
+    p_relay.add_argument("--wait-allow", type=float, default=DEFAULT_WAIT_ALLOW_SECONDS, help=f"Seconds to wait for Chrome Allow authorization in [1, 300] (default: {int(DEFAULT_WAIT_ALLOW_SECONDS)})")
+    p_relay.add_argument("--devtools-active-port-file", default=None, help="Optional path to Chrome DevToolsActivePort file")
+    p_relay.add_argument("--upload-timeout", type=float, default=DEFAULT_UPLOAD_TIMEOUT_SECONDS, help=f"Attachment upload settle timeout in [5, 180] seconds (default: {int(DEFAULT_UPLOAD_TIMEOUT_SECONDS)})")
+    p_relay.add_argument("--debug-upload", action="store_true", default=False, help="Include sanitized attachment upload diagnostics on failure or result metadata")
+    p_relay.add_argument("--inline-small-attachment-fallback", action="store_true", default=False, help="Explicitly allow single small UTF-8 text (<=32 KiB) inline fallback if file upload fails")
     p_relay.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
 
     p_submit = sub.add_parser("submit", parents=[common], help="Atomically write external result to 02_OUTBOX")
@@ -2615,13 +2968,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("stats", parents=[common], help="Print offloaded task & token savings summary")
 
-    p_browser = sub.add_parser("browser", parents=[common], help="Manage dedicated Chrome CDP browser for Web Gemini")
-    p_browser.add_argument("action", choices=("start", "status", "stop"), help="Browser lifecycle action")
+    p_browser = sub.add_parser("browser", parents=[common], help="Inspect, connect to existing Chrome, or manage isolated Chrome CDP browser")
+    p_browser.add_argument("action", choices=("start", "status", "connect", "stop"), help="Browser lifecycle action")
     p_browser.add_argument("--port", type=int, default=web_relay.DEFAULT_CDP_PORT, help=f"CDP port (default: {web_relay.DEFAULT_CDP_PORT})")
     p_browser.add_argument("--headless", action="store_true", default=False, help="Launch Chrome headless (only for non-interactive checks)")
     p_browser.add_argument("--profile-dir", default=None, help="Override isolated Chrome user-data-dir")
     p_browser.add_argument("--url", default=web_relay.DEFAULT_GEMINI_URL, help="Initial URL on start")
-    p_browser.add_argument("--cdp-url", default=None, help="Override CDP URL for status check")
+    p_browser.add_argument("--cdp-url", default=None, help="Override CDP URL for status/connect check")
+    p_browser.add_argument("--wait-allow", type=float, default=DEFAULT_WAIT_ALLOW_SECONDS, help=f"Seconds to wait for Chrome Allow authorization during connect [1, 300] (default: {int(DEFAULT_WAIT_ALLOW_SECONDS)})")
+    p_browser.add_argument("--devtools-active-port-file", default=None, help="Optional path to Chrome DevToolsActivePort file")
 
     p_watch = sub.add_parser("watch", parents=[common], help="Poll 02_OUTBOX and auto-collect completed results")
     p_watch.add_argument("--once", action="store_true", default=False, help="Run a single poll cycle and exit")
