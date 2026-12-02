@@ -227,6 +227,7 @@ agy-bridge stats
 ```
 - `agy-bridge-telemetry.timer` (`systemd --user`, every 30 min) runs `agy-bridge analytics --refresh` to update `telemetry/latest_report.{json,md}`, `telemetry/x_publish_draft.md`, and the Zero-CDN HTML dashboard (`http://127.0.0.1:8791/agy_bridge_analytics_latest.html` when served locally).
 - Pass `--include-synthetic` only when explicitly auditing synthetic test runs.
+- **Guard hook rollout & scope**: Changes to `plugins/agy-gemini-bridge` hooks or `guard.json` (`shadow` / `enforce` / `off`) take effect on a new session or restart; `telemetry/guard_funnel.jsonl` is currently tracked independently and not yet ingested by `analytics.py`; Codex and Cursor enforce offload via soft rules without hard `PreToolUse` interception.
 
 ---
 

@@ -181,6 +181,7 @@ Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--rem
   ```bash
   python3 -m unittest discover -s ~/.local/share/agy-gemini-bridge -p "test_*.py" -v
   ```
+- **Guard plugin notes (`plugins/agy-gemini-bridge`)**: Hook config updates take effect on a new session or CLI/IDE restart; guard funnel events (`telemetry/guard_funnel.jsonl`) are not yet aggregated into `analytics.py`; Codex and Cursor follow soft workspace rules (`AGENTS.md` / `.cursorrules`) without hard tool-gating hooks.
 
 ---
 
