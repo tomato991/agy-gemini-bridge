@@ -3441,64 +3441,111 @@ async function uploadAttachments(page, filePaths) {
   }
 
   async function waitUploadChipSettle(expectedSoFar, targetCount, deadlineMs) {
-    const remaining = Math.max(1000, deadlineMs - Date.now());
-    const settled = await page.evaluate(
-      ({ fnSrc, previewSelectors, errorSelectors, expected, wantCnt, maxMs }) =>
-        new Promise((resolve) => {
-          const probe = eval("(" + fnSrc + ")");
-          let done = false;
-          let settleTimer = null;
-          let heartbeat = null;
-          let obs = null;
-          let lastSt = {};
-          const finish = (ok) => {
-            if (done) return;
-            done = true;
-            if (settleTimer) clearTimeout(settleTimer);
-            if (heartbeat) clearInterval(heartbeat);
-            if (obs) obs.disconnect();
-            clearTimeout(hardTimer);
-            resolve({ settled: ok, state: lastSt });
-          };
-          const check = () => {
-            const st = probe({ previewSelectors, errorSelectors, expectedNames: expected });
-            if (st && typeof st === "object") {
-              lastSt = st;
-              if (st.authError || st.errorText) {
-                finish(false);
-                return;
-              }
-              const cnt = Number(st.count || 0);
-              const matched = Number(st.matchedCount || 0);
-              const spins = Number(st.visSpins || 0);
-              const enough = matched >= expected.length || cnt >= wantCnt;
-              if (enough && cnt > 0 && spins === 0) {
-                if (!settleTimer) settleTimer = setTimeout(() => finish(true), 120);
-              } else if (settleTimer) {
-                clearTimeout(settleTimer);
-                settleTimer = null;
-              }
+    await page.evaluate(
+      ({ fnSrc, previewSelectors, errorSelectors, expected, wantCnt }) => {
+        if (window.__agyUpState && typeof window.__agyUpState.cleanup === "function") {
+          window.__agyUpState.cleanup();
+        }
+        const probe = eval("(" + fnSrc + ")");
+        const state = {
+          result: null,
+          notify: null,
+          lastSt: {},
+          settleTimer: null,
+          heartbeat: null,
+          obs: null,
+          cleanup: () => {
+            if (state.settleTimer) clearTimeout(state.settleTimer);
+            if (state.heartbeat) clearInterval(state.heartbeat);
+            if (state.obs) state.obs.disconnect();
+            state.settleTimer = null;
+            state.heartbeat = null;
+            state.obs = null;
+          },
+        };
+        const finish = (ok) => {
+          if (state.result) return;
+          state.result = { settled: ok, state: state.lastSt };
+          state.cleanup();
+          if (typeof state.notify === "function") {
+            const cb = state.notify;
+            state.notify = null;
+            cb(state.result);
+          }
+        };
+        const check = () => {
+          if (state.result) return;
+          const st = probe({ previewSelectors, errorSelectors, expectedNames: expected });
+          if (st && typeof st === "object") {
+            state.lastSt = st;
+            if (st.authError || st.errorText) {
+              finish(false);
+              return;
             }
-          };
-          const hardTimer = setTimeout(() => finish(false), maxMs);
-          obs = new MutationObserver(() => check());
-          obs.observe(document.body, { childList: true, subtree: true, attributes: true });
-          heartbeat = setInterval(check, 200);
-          check();
-        }),
+            const cnt = Number(st.count || 0);
+            const matched = Number(st.matchedCount || 0);
+            const spins = Number(st.visSpins || 0);
+            const enough = matched >= expected.length || cnt >= wantCnt;
+            if (enough && cnt > 0 && spins === 0) {
+              if (!state.settleTimer) state.settleTimer = setTimeout(() => finish(true), 120);
+            } else if (state.settleTimer) {
+              clearTimeout(state.settleTimer);
+              state.settleTimer = null;
+            }
+          }
+        };
+        state.obs = new MutationObserver(() => check());
+        state.obs.observe(document.body, { childList: true, subtree: true, attributes: true });
+        state.heartbeat = setInterval(check, 200);
+        window.__agyUpState = state;
+        check();
+      },
       {
         fnSrc: PROBE_UPLOAD_JS_SRC,
         previewSelectors: UPLOAD_PREVIEW_SELECTORS,
         errorSelectors: UPLOAD_ERROR_SELECTORS,
         expected: expectedSoFar,
         wantCnt: targetCount,
-        maxMs: remaining,
       }
     );
-    const st = (settled && settled.state) || {};
+
+    let lastRes = { settled: false, state: {} };
+    while (Date.now() < deadlineMs) {
+      const sliceMs = Math.min(8000, Math.max(400, deadlineMs - Date.now()));
+      const step = await page.evaluate(
+        ({ maxSliceMs }) =>
+          new Promise((resolve) => {
+            const s = window.__agyUpState;
+            if (!s) return resolve({ settled: false, state: {} });
+            if (s.result) return resolve(s.result);
+            const t = setTimeout(() => {
+              if (s.notify === done) s.notify = null;
+              resolve({ pending: true, state: s.lastSt });
+            }, maxSliceMs);
+            const done = (payload) => {
+              clearTimeout(t);
+              resolve(payload);
+            };
+            s.notify = done;
+          }),
+        { maxSliceMs: sliceMs }
+      );
+      if (step && step.state) lastRes.state = step.state;
+      if (step && !step.pending) {
+        lastRes = step;
+        break;
+      }
+    }
+    await page.evaluate(() => {
+      if (window.__agyUpState && typeof window.__agyUpState.cleanup === "function") {
+        window.__agyUpState.cleanup();
+      }
+      window.__agyUpState = null;
+    }).catch(() => {});
+    const st = lastRes.state || {};
     if (st.authError) throw new Error("AUTH_ERROR:" + st.authError);
     if (st.errorText) throw new Error("UPLOAD_ERROR:Gemini attachment upload failed: " + st.errorText);
-    return { settled: Boolean(settled && settled.settled), state: st };
+    return { settled: Boolean(lastRes.settled), state: st };
   }
 
   const allExpected = filePaths.map((p) => path.basename(String(p)));
@@ -3745,154 +3792,206 @@ async function gotoGemini(page, url) {
 }
 
 async function waitResponseEventDriven(page, initialCount, tid, deadline, firstTokenDeadline, hasFallback, toolMode) {
-  const sliceMs = Math.max(1000, deadline - Date.now());
-  const waitRes = await page.evaluate(
-    ({ minIdx, tid: taskId, maxWaitMs, firstTokRemainingMs, canFallback, tMode }) =>
-      new Promise((resolve) => {
-        let done = false;
-        let lastSig = "";
-        let lastChangedAt = Date.now();
-        let seenFirstNodeAt = 0;
-        let debounceTimer = null;
-        let heartbeat = null;
-        let obs = null;
-        const headerRe = new RegExp("(?:^|\\n)(?:#\\s*)?Result:\\s*" + taskId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:\\s|\\n|$)");
+  await page.evaluate(
+    ({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode }) => {
+      if (window.__agyWaitState && typeof window.__agyWaitState.cleanup === "function") {
+        window.__agyWaitState.cleanup();
+      }
+      const headerRe = new RegExp("(?:^|\\n)(?:#\\s*)?Result:\\s*" + taskId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:\\s|\\n|$)");
+      const firstTokElapsedDeadline = Date.now() + Math.max(5000, firstTokRemainingMs);
+      const state = {
+        result: null,
+        notify: null,
+        lastSig: "",
+        lastChangedAt: Date.now(),
+        lastProbe: {},
+        debounceTimer: null,
+        heartbeat: null,
+        obs: null,
+        sample: null,
+        cleanup: () => {
+          if (state.debounceTimer) clearTimeout(state.debounceTimer);
+          if (state.heartbeat) clearInterval(state.heartbeat);
+          if (state.obs) state.obs.disconnect();
+          state.debounceTimer = null;
+          state.heartbeat = null;
+          state.obs = null;
+        },
+      };
 
-        const sample = () => {
-          const nodes = document.querySelectorAll("model-response");
-          const stopBtns = Array.from(
-            document.querySelectorAll(
-              'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], .stop-generating-button'
+      const sample = () => {
+        const nodes = document.querySelectorAll("model-response");
+        const stopBtns = Array.from(
+          document.querySelectorAll(
+            'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], .stop-generating-button'
+          )
+        );
+        const stopActive = stopBtns.some((b) => {
+          const r = b.getBoundingClientRect();
+          const s = getComputedStyle(b);
+          return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
+        });
+        const spinners = Array.from(document.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner'));
+        const hasSpinner = spinners.some((sp) => {
+          const r = sp.getBoundingClientRect();
+          const s = getComputedStyle(sp);
+          return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
+        });
+        let err = false;
+        let len = 0;
+        let imgCnt = 0;
+        let sig = "";
+        let hasHeader = false;
+        let hasActions = false;
+        if (nodes.length > minIdx) {
+          const latest = nodes[nodes.length - 1];
+          const t = (latest.innerText || latest.textContent || "").trim();
+          len = t.length;
+          imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length;
+          sig = len + ":" + imgCnt + ":" + t.slice(0, 64) + ":" + t.slice(-80);
+          hasHeader = t.includes("# Result: " + taskId) || headerRe.test(t);
+          const actBtns = Array.from(
+            latest.querySelectorAll(
+              'button[aria-label*="Copy" i], button[aria-label*="复制"], button[data-test-id="copy-button"], message-actions button, .response-footer button'
             )
           );
-          const stopActive = stopBtns.some((b) => {
+          hasActions = actBtns.some((b) => {
             const r = b.getBoundingClientRect();
             const s = getComputedStyle(b);
             return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
           });
-          const spinners = Array.from(document.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner'));
-          const hasSpinner = spinners.some((sp) => {
-            const r = sp.getBoundingClientRect();
-            const s = getComputedStyle(sp);
-            return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
-          });
-          let err = false;
-          let len = 0;
-          let imgCnt = 0;
-          let sig = "";
-          let hasHeader = false;
-          let hasActions = false;
-          if (nodes.length > minIdx) {
-            if (!seenFirstNodeAt) seenFirstNodeAt = Date.now();
-            const latest = nodes[nodes.length - 1];
-            const t = (latest.innerText || latest.textContent || "").trim();
-            len = t.length;
-            imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length;
-            sig = len + ":" + imgCnt + ":" + t.slice(0, 64) + ":" + t.slice(-80);
-            hasHeader = t.includes("# Result: " + taskId) || headerRe.test(t);
-            const actBtns = Array.from(
-              latest.querySelectorAll(
-                'button[aria-label*="Copy" i], button[aria-label*="复制"], button[data-test-id="copy-button"], message-actions button, .response-footer button'
-              )
-            );
-            hasActions = actBtns.some((b) => {
-              const r = b.getBoundingClientRect();
-              const s = getComputedStyle(b);
-              return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
-            });
-            const low = t.toLowerCase();
-            if (
-              low.includes("sorry, something went wrong") ||
-              low.includes("something went wrong") ||
-              (t.length < 220 && (low.includes("i encountered an error doing what you asked") || low.includes("could you try again")))
-            ) {
-              err = true;
-            }
+          const low = t.toLowerCase();
+          if (
+            low.includes("sorry, something went wrong") ||
+            low.includes("something went wrong") ||
+            (t.length < 220 && (low.includes("i encountered an error doing what you asked") || low.includes("could you try again")))
+          ) {
+            err = true;
           }
-          const alerts = Array.from(document.querySelectorAll('[role="alert"], .error-message'));
-          for (const a of alerts) {
-            const r = a.getBoundingClientRect();
-            const at = (a.innerText || "").toLowerCase();
-            if (r.width > 0 && (at.includes("something went wrong") || at.includes("encountered an error"))) err = true;
-          }
-          return { count: nodes.length, stopActive, err, len, imgCnt, sig, hasHeader, hasSpinner, hasActions };
-        };
+        }
+        const alerts = Array.from(document.querySelectorAll('[role="alert"], .error-message'));
+        for (const a of alerts) {
+          const r = a.getBoundingClientRect();
+          const at = (a.innerText || "").toLowerCase();
+          if (r.width > 0 && (at.includes("something went wrong") || at.includes("encountered an error"))) err = true;
+        }
+        return { count: nodes.length, stopActive, err, len, imgCnt, sig, hasHeader, hasSpinner, hasActions };
+      };
+      state.sample = sample;
 
-        const finish = (payload) => {
-          if (done) return;
-          done = true;
-          if (debounceTimer) clearTimeout(debounceTimer);
-          if (heartbeat) clearInterval(heartbeat);
-          if (obs) obs.disconnect();
-          clearTimeout(hardTimer);
-          resolve(payload);
-        };
+      const finish = (payload) => {
+        if (state.result) return;
+        state.result = payload;
+        state.cleanup();
+        if (typeof state.notify === "function") {
+          const cb = state.notify;
+          state.notify = null;
+          cb(payload);
+        }
+      };
 
-        const evaluateNow = () => {
-          if (done) return;
-          const p = sample();
-          const now = Date.now();
-          if (p.err) {
-            finish({ status: "upstream_error", probe: p });
+      const evaluateNow = () => {
+        if (state.result) return;
+        const p = sample();
+        state.lastProbe = p;
+        const now = Date.now();
+        if (p.err) {
+          finish({ status: "upstream_error", probe: p });
+          return;
+        }
+        if (p.sig !== state.lastSig) {
+          state.lastSig = p.sig;
+          state.lastChangedAt = now;
+        }
+        const quietMs = now - state.lastChangedAt;
+        const hasEnoughContent = tMode === "create_image" ? p.imgCnt > 0 : (p.len > 0 || p.imgCnt > 0);
+        if (canFallback && p.count <= minIdx && now >= firstTokElapsedDeadline) {
+          finish({ status: "first_token_stall", probe: p });
+          return;
+        }
+        if (hasEnoughContent && !p.stopActive && !p.hasSpinner) {
+          const settleNeedMs = p.hasActions ? 150 : 450;
+          if (quietMs >= settleNeedMs) {
+            finish({ status: "done", reason: p.hasActions ? "action_bar" : "stop_gone", quiescenceRecovered: false, probe: p });
             return;
           }
-          if (p.sig !== lastSig) {
-            lastSig = p.sig;
-            lastChangedAt = now;
-          }
-          const quietMs = now - lastChangedAt;
-          const hasEnoughContent = tMode === "create_image" ? p.imgCnt > 0 : (p.len > 0 || p.imgCnt > 0);
-          if (canFallback && p.count <= minIdx && now >= firstTokElapsedDeadline) {
-            finish({ status: "first_token_stall", probe: p });
+        }
+        if (p.count > minIdx && !p.hasSpinner && (p.hasHeader || p.len >= 80)) {
+          const fallbackQuietMs = p.hasHeader ? 5000 : 10000;
+          if (quietMs >= fallbackQuietMs) {
+            finish({ status: "done", reason: "quiescence", quiescenceRecovered: true, probe: p });
             return;
           }
-          if (hasEnoughContent && !p.stopActive && !p.hasSpinner) {
-            const settleNeedMs = p.hasActions ? 150 : 450;
-            if (quietMs >= settleNeedMs) {
-              finish({ status: "done", reason: p.hasActions ? "action_bar" : "stop_gone", quiescenceRecovered: false, probe: p });
-              return;
-            }
-          }
-          if (p.count > minIdx && !p.hasSpinner && (p.hasHeader || p.len >= 80)) {
-            const fallbackQuietMs = p.hasHeader ? 5000 : 10000;
-            if (quietMs >= fallbackQuietMs) {
-              finish({ status: "done", reason: "quiescence", quiescenceRecovered: true, probe: p });
-              return;
-            }
-          }
-        };
+        }
+      };
 
-        const firstTokElapsedDeadline = Date.now() + Math.max(5000, firstTokRemainingMs);
-        const hardTimer = setTimeout(() => {
-          const p = sample();
-          const quietMs = Date.now() - lastChangedAt;
-          if (p.count > minIdx && p.hasHeader && quietMs >= 3000) {
-            finish({ status: "done", reason: "deadline_header_quiescent", quiescenceRecovered: true, probe: p });
-          } else {
-            finish({ status: p.stopActive ? "mid_stream_timeout" : "timeout", probe: p });
-          }
-        }, maxWaitMs);
+      const schedule = () => {
+        if (state.result) return;
+        if (state.debounceTimer) clearTimeout(state.debounceTimer);
+        state.debounceTimer = setTimeout(evaluateNow, 100);
+      };
 
-        const schedule = () => {
-          if (done) return;
-          if (debounceTimer) clearTimeout(debounceTimer);
-          debounceTimer = setTimeout(evaluateNow, 100);
-        };
-
-        obs = new MutationObserver(schedule);
-        obs.observe(document.body, { childList: true, subtree: true, characterData: true });
-        heartbeat = setInterval(evaluateNow, 250);
-        evaluateNow();
-      }),
+      state.obs = new MutationObserver(schedule);
+      state.obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+      state.heartbeat = setInterval(evaluateNow, 250);
+      window.__agyWaitState = state;
+      evaluateNow();
+    },
     {
       minIdx: initialCount,
       tid,
-      maxWaitMs: sliceMs,
       firstTokRemainingMs: Math.max(1000, firstTokenDeadline - Date.now()),
       canFallback: hasFallback,
       tMode: toolMode,
     }
   );
+
+  let waitRes = null;
+  while (Date.now() < deadline) {
+    const sliceMs = Math.min(8000, Math.max(400, deadline - Date.now()));
+    const step = await page.evaluate(
+      ({ maxSliceMs }) =>
+        new Promise((resolve) => {
+          const s = window.__agyWaitState;
+          if (!s) return resolve({ status: "timeout", probe: {} });
+          if (s.result) return resolve(s.result);
+          const t = setTimeout(() => {
+            if (s.notify === done) s.notify = null;
+            resolve({ pending: true, probe: s.lastProbe || {} });
+          }, maxSliceMs);
+          const done = (payload) => {
+            clearTimeout(t);
+            resolve(payload);
+          };
+          s.notify = done;
+        }),
+      { maxSliceMs: sliceMs }
+    );
+    if (step && !step.pending) {
+      waitRes = step;
+      break;
+    }
+  }
+
+  if (!waitRes) {
+    waitRes = await page.evaluate(() => {
+      const s = window.__agyWaitState;
+      if (s && s.result) return s.result;
+      const p = s && typeof s.sample === "function" ? s.sample() : {};
+      const quietMs = s ? Date.now() - s.lastChangedAt : 0;
+      if (s && p.count > 0 && p.hasHeader && quietMs >= 3000) {
+        return { status: "done", reason: "deadline_header_quiescent", quiescenceRecovered: true, probe: p };
+      }
+      return { status: p.stopActive ? "mid_stream_timeout" : "timeout", probe: p };
+    }).catch(() => ({ status: "timeout", probe: {} }));
+  }
+
+  await page.evaluate(() => {
+    if (window.__agyWaitState && typeof window.__agyWaitState.cleanup === "function") {
+      window.__agyWaitState.cleanup();
+    }
+    window.__agyWaitState = null;
+  }).catch(() => {});
   return waitRes || { status: "timeout", probe: {} };
 }
 
