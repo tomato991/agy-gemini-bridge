@@ -2,6 +2,10 @@
 bridge_work/
 telemetry/
 mnt/
+relay.sock
+relay.pid
+relay.start.lock
+*.w.sock
 
 # Python artifacts and virtual environments
 __pycache__/

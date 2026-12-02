@@ -14,6 +14,7 @@ Implements the 7-folder Google Drive relay bus:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import fcntl
 import hashlib
@@ -24,6 +25,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -43,10 +45,12 @@ from sanitizer import (  # noqa: E402
     is_excluded_rel_path,
     redact_text,
 )
+import github_mcp  # noqa: E402
 import guard_ops  # noqa: E402
+import relay_daemon  # noqa: E402
 import web_relay  # noqa: E402
 
-BRIDGE_VERSION = "2.3.1"
+BRIDGE_VERSION = "2.4.0"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_MOUNT_DIR = Path("~/.local/share/agy-gemini-bridge/mnt")
@@ -62,6 +66,7 @@ DEFAULT_UPLOAD_TIMEOUT_SECONDS = 30.0
 MIN_UPLOAD_TIMEOUT_SECONDS = 5.0
 MAX_UPLOAD_TIMEOUT_SECONDS = 180.0
 MAX_INLINE_FALLBACK_BYTES = 32768
+DEFAULT_INLINE_TRANSPORT_BYTES = int(os.environ.get("AGY_BRIDGE_INLINE_BYTES", "24576") or 24576)
 MAX_LOCAL_LLM_PROMPT_CHARS = 10000
 GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -1119,7 +1124,113 @@ def _raise_relay_error(exc: Exception) -> None:
     upload_err_cls = getattr(web_relay, "WebRelayUploadError", None)
     if upload_err_cls is not None and isinstance(exc, upload_err_cls):
         raise BridgeUploadError(str(exc)) from exc
+    auth_err_cls = getattr(web_relay, "WebRelayAuthError", None)
+    if auth_err_cls is not None and isinstance(exc, auth_err_cls):
+        raise BridgeError(f"AUTH_ERROR: {exc}") from exc
     raise BridgeError(str(exc)) from exc
+
+
+def _task_lease_path(root: Path, task_id: str) -> Path:
+    leases_dir = _ensure_within(root / "00_STATE", root / "00_STATE" / "LEASES")
+    leases_dir.mkdir(parents=True, exist_ok=True)
+    return _ensure_within(leases_dir, leases_dir / f"{_validate_task_id(task_id)}.json")
+
+
+def _write_task_lease(
+    root: Path,
+    task_id: str,
+    *,
+    holder: str,
+    task_type: str,
+    model: str,
+    thinking: str,
+    note: str = "",
+) -> Path:
+    path = _task_lease_path(root, task_id)
+    now_iso = _utc_now_iso()
+    existing = _read_json(path, default={})
+    payload = {
+        "version": BRIDGE_VERSION,
+        "scope": "task",
+        "holder": holder,
+        "task_id": task_id,
+        "task_type": task_type,
+        "model": model,
+        "thinking": thinking,
+        "locked_at": existing.get("locked_at") or now_iso,
+        "updated_at": now_iso,
+        "note": note,
+    }
+    _atomic_write_json(path, payload)
+    return path
+
+
+def _sync_queue_path(root: Path) -> Path:
+    state_dir = _ensure_within(root, root / "00_STATE")
+    state_dir.mkdir(parents=True, exist_ok=True)
+    return _ensure_within(state_dir, state_dir / "sync_queue.jsonl")
+
+
+def _enqueue_sync_job(root: Path, remote: str, ops: Sequence[Dict[str, str]]) -> Path:
+    qpath = _sync_queue_path(root)
+    record = {
+        "id": uuid.uuid4().hex,
+        "queued_at": _utc_now_iso(),
+        "remote": remote,
+        "ops": list(ops),
+    }
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    with _bridge_state_lock(root):
+        with open(qpath, "a", encoding="utf-8") as fh:
+            fh.write(line)
+    return qpath
+
+
+def _flush_sync_queue(root: Path, default_remote: str) -> Dict[str, Any]:
+    qpath = _sync_queue_path(root)
+    if not qpath.is_file():
+        return {"processed": 0, "remaining": 0, "errors": []}
+    with _bridge_state_lock(root):
+        raw_lines = [ln for ln in qpath.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        if not raw_lines:
+            return {"processed": 0, "remaining": 0, "errors": []}
+        _atomic_write_text(qpath, "")
+
+    processed = 0
+    failed: List[str] = []
+    errors: List[str] = []
+    for raw in raw_lines:
+        try:
+            job = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        remote = resolve_remote(job.get("remote") or default_remote)
+        try:
+            for op in job.get("ops") or ():
+                kind = str(op.get("kind") or "")
+                if kind == "mkdir":
+                    _rclone_mkdir(f"{remote}/{op['dst']}")
+                elif kind == "copyto":
+                    src = Path(op["src"])
+                    if src.is_file():
+                        _rclone_copyto(str(src), f"{remote}/{op['dst']}")
+                elif kind == "copydir":
+                    src = Path(op["src"])
+                    if src.is_dir():
+                        _rclone_copy_dir(src, f"{remote}/{op['dst']}")
+                elif kind == "delete":
+                    _rclone_delete_if_exists(f"{remote}/{op['dst']}")
+            processed += 1
+        except Exception as exc:
+            failed.append(raw)
+            errors.append(str(exc))
+
+    if failed:
+        with _bridge_state_lock(root):
+            existing = qpath.read_text(encoding="utf-8", errors="replace") if qpath.is_file() else ""
+            combined = "\n".join(failed) + "\n" + existing
+            _atomic_write_text(qpath, combined)
+    return {"processed": processed, "remaining": len(failed), "errors": errors}
 
 
 def build_inline_attachment_fallback(
@@ -1365,6 +1476,192 @@ def _parse_extra_attachments(attach_arg: Optional[str]) -> List[Path]:
     return paths
 
 
+def _create_single_bundle_attachment(
+    task_id: str,
+    attachments: Sequence[Path],
+    bundle_dir: Path,
+) -> Path:
+    """Merge multiple UTF-8 sanitized text files into one single sanitized bundle upload file."""
+    parts: List[str] = [f"# AGY Sanitized Bundle ({task_id})\n\n"]
+    total_redactions = 0
+    for idx, src in enumerate(attachments, start=1):
+        resolved = Path(src).expanduser().resolve()
+        if not resolved.is_file():
+            raise BridgeError(f"Attachment file not found: {resolved}")
+        excluded, reason = is_excluded_rel_path(resolved.name)
+        if excluded:
+            raise BridgeError(f"Attachment '{resolved.name}' blocked by security exclusion ({reason})")
+        raw_bytes = resolved.read_bytes()
+        if is_binary_bytes(raw_bytes):
+            raise BridgeError(f"Cannot single-bundle binary attachment: {resolved.name}")
+        text = raw_bytes.decode("utf-8")
+        redacted, r_cnt = redact_text(text)
+        total_redactions += r_cnt
+        redacted = _HOST_ABS_PATH_RE.sub("<REDACTED_HOST_PATH>", redacted)
+        parts.append(f"=== FILE {idx}: {resolved.name} ===\n{redacted.rstrip()}\n\n")
+    out_path = bundle_dir / f"agy-bundle-{_validate_task_id(task_id)}.txt"
+    _atomic_write_text(out_path, "".join(parts))
+    return out_path
+
+
+def _prepare_browser_relay_payload(
+    *,
+    root: Path,
+    task_id: str,
+    prompt_text: str,
+    inbox_meta: Dict[str, Any],
+    extra_attachments: Sequence[Path],
+    transport: str = "compat",
+    inline_max_bytes: int = DEFAULT_INLINE_TRANSPORT_BYTES,
+    project_dir: Optional[Union[str, Path]] = None,
+    files: Sequence[str] = (),
+    instructions_override: Optional[str] = None,
+    writeback_mode: str = "dom",
+    remote_name: Optional[str] = None,
+    sync_repo: Optional[str] = None,
+    allow_dirty: bool = False,
+    bundle_tmp_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Resolve task_text + attachments cleanly across compat, inline, bundle, and github-mcp."""
+    norm_transport = (transport or "compat").strip().lower()
+    if norm_transport == "github-mcp":
+        target_proj = Path(project_dir).expanduser().resolve() if project_dir else Path.cwd().resolve()
+        try:
+            repo_info = github_mcp.inspect_github_repo(target_proj, remote_name=remote_name)
+            github_mcp.verify_github_mcp_eligibility(
+                repo_info,
+                sync_repo=sync_repo,
+                allow_dirty=allow_dirty,
+                writeback_mode=writeback_mode,
+                target_files=files,
+            )
+            instr = (instructions_override or "").strip()
+            if not instr:
+                m_instr = re.search(
+                    r"## Instructions\n\n([\s\S]*?)(?=\n## (?:Sanitized|Extra Context|Output Contract)\b|$)",
+                    prompt_text,
+                )
+                instr = m_instr.group(1).strip() if m_instr else prompt_text
+            mcp_prompt = github_mcp.build_github_mcp_prompt(
+                task_id=task_id,
+                instructions=instr,
+                repo_info=repo_info,
+                files=files,
+                writeback_mode=writeback_mode,
+                sync_repo=sync_repo,
+                outbox_rel=f"02_OUTBOX/{task_id}.result.md",
+            )
+        except github_mcp.GitHubMCPError as exc:
+            raise BridgeError(f"GitHub MCP transport blocked: {exc}") from exc
+        return {
+            "task_text": mcp_prompt,
+            "snapshot_path": None,
+            "extra_attachments": [],
+            "attachment_mode": "github-mcp",
+            "transport": "github-mcp",
+            "repo_info": repo_info,
+        }
+
+    snapshot_path = _resolve_relay_snapshot_path(root, task_id, inbox_meta)
+    extras = list(extra_attachments)
+
+    if norm_transport == "compat":
+        all_att = ([snapshot_path] if snapshot_path is not None else []) + list(extras)
+        if len(all_att) >= 2 and bundle_tmp_dir is not None:
+            bundle_path = _create_single_bundle_attachment(task_id, all_att, bundle_tmp_dir)
+            task_text = _build_harness_task_text(prompt_text, snapshot_path)
+            return {
+                "task_text": task_text,
+                "snapshot_path": bundle_path,
+                "extra_attachments": [],
+                "attachment_mode": "single_bundle",
+                "transport": "bundle",
+            }
+        task_text = _build_harness_task_text(prompt_text, snapshot_path) if all_att else prompt_text
+        return {
+            "task_text": task_text,
+            "snapshot_path": snapshot_path,
+            "extra_attachments": extras,
+            "attachment_mode": "file" if all_att else "none",
+            "transport": "compat",
+        }
+
+    # "auto" (run/fanout), "inline", or "bundle"
+    all_att = ([snapshot_path] if snapshot_path is not None else []) + list(extras)
+    can_try_inline = norm_transport == "inline" or (norm_transport == "auto" and not extras)
+    if can_try_inline:
+        if not extras:
+            raw_bytes = len(prompt_text.encode("utf-8"))
+            if raw_bytes <= inline_max_bytes or norm_transport == "inline":
+                return {
+                    "task_text": prompt_text,
+                    "snapshot_path": None,
+                    "extra_attachments": [],
+                    "attachment_mode": "inline" if snapshot_path is not None else "none",
+                    "transport": "inline",
+                }
+        elif len(all_att) == 1:
+            single_bytes = all_att[0].stat().st_size if all_att[0].is_file() else 0
+            if len(prompt_text.encode("utf-8")) + single_bytes <= inline_max_bytes:
+                inline_block, _ = build_inline_attachment_fallback([all_att[0]], max_bytes=inline_max_bytes)
+                return {
+                    "task_text": prompt_text + inline_block,
+                    "snapshot_path": None,
+                    "extra_attachments": [],
+                    "attachment_mode": "inline",
+                    "transport": "inline",
+                }
+        elif norm_transport == "inline" and bundle_tmp_dir is not None:
+            bundle_path = _create_single_bundle_attachment(task_id, all_att, bundle_tmp_dir)
+            if len(prompt_text.encode("utf-8")) + bundle_path.stat().st_size <= inline_max_bytes:
+                inline_block, _ = build_inline_attachment_fallback([bundle_path], max_bytes=inline_max_bytes)
+                return {
+                    "task_text": prompt_text + inline_block,
+                    "snapshot_path": None,
+                    "extra_attachments": [],
+                    "attachment_mode": "inline",
+                    "transport": "inline",
+                }
+
+    if len(all_att) >= 2 and bundle_tmp_dir is not None:
+        bundle_path = _create_single_bundle_attachment(task_id, all_att, bundle_tmp_dir)
+        task_text = _build_harness_task_text(prompt_text, snapshot_path)
+        return {
+            "task_text": task_text,
+            "snapshot_path": bundle_path,
+            "extra_attachments": [],
+            "attachment_mode": "single_bundle",
+            "transport": "bundle",
+        }
+
+    task_text = _build_harness_task_text(prompt_text, snapshot_path) if all_att else prompt_text
+    return {
+        "task_text": task_text,
+        "snapshot_path": snapshot_path,
+        "extra_attachments": extras,
+        "attachment_mode": "file" if all_att else "none",
+        "transport": "bundle" if all_att else "inline",
+    }
+
+
+def _should_use_warm_pool(
+    *,
+    explicit_warm: bool = False,
+    cold: bool = False,
+) -> bool:
+    if cold:
+        return False
+    if os.environ.get("AGY_BRIDGE_WARM_POOL", "1") == "0" and not explicit_warm:
+        return False
+    ego_fn = getattr(web_relay, "relay_via_ego_browser", None)
+    if ego_fn is None:
+        return False
+    if not explicit_warm and getattr(ego_fn, "__module__", "") != "web_relay":
+        # Preserve unit tests that monkeypatch web_relay.relay_via_ego_browser.
+        return False
+    return True
+
+
 def _relay_via_ego_browser(
     task_id: str,
     task_text: str,
@@ -1376,24 +1673,57 @@ def _relay_via_ego_browser(
     thinking: str = "High",
     timeout: int = 240,
     tool_mode: str = "",
+    *,
+    use_warm_pool: Optional[bool] = None,
+    cold: bool = False,
+    strict_warm_pool: bool = False,
+    pool_size: Optional[int] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     if not hasattr(web_relay, "relay_via_ego_browser"):
         raise BridgeError("web_relay.relay_via_ego_browser is not available")
-    try:
-        res = web_relay.relay_via_ego_browser(
-            task_id=task_id,
-            task_text=task_text,
-            snapshot_path=snapshot_path,
-            extra_attachments=extra_attachments,
-            assets_out_dir=assets_out_dir,
-            gemini_url=gemini_url,
-            model=model,
-            thinking=thinking,
-            timeout=timeout,
-            tool_mode=tool_mode,
-        )
-    except web_relay.WebRelayError as exc:
-        _raise_relay_error(exc)
+
+    want_warm = _should_use_warm_pool(explicit_warm=bool(use_warm_pool), cold=cold)
+    res: Optional[Dict[str, Any]] = None
+    channel_label = "ego-browser"
+    if want_warm:
+        try:
+            res = relay_daemon.relay_via_warm_pool(
+                task_id=task_id,
+                task_text=task_text,
+                snapshot_path=snapshot_path,
+                extra_attachments=extra_attachments,
+                assets_out_dir=assets_out_dir,
+                gemini_url=gemini_url,
+                model=model,
+                thinking=thinking,
+                timeout=timeout,
+                tool_mode=tool_mode,
+                pool_size=pool_size,
+            )
+            channel_label = "ego-browser-warm"
+        except (relay_daemon.RelayDaemonAuthError, relay_daemon.RelayDaemonUploadError) as exc:
+            _raise_relay_error(exc)
+        except relay_daemon.RelayDaemonError as exc:
+            if strict_warm_pool:
+                _raise_relay_error(exc)
+            res = None
+
+    if res is None:
+        try:
+            res = web_relay.relay_via_ego_browser(
+                task_id=task_id,
+                task_text=task_text,
+                snapshot_path=snapshot_path,
+                extra_attachments=extra_attachments,
+                assets_out_dir=assets_out_dir,
+                gemini_url=gemini_url,
+                model=model,
+                thinking=thinking,
+                timeout=timeout,
+                tool_mode=tool_mode,
+            )
+        except web_relay.WebRelayError as exc:
+            _raise_relay_error(exc)
 
     raw_md = str(res.get("result_md") or "").strip()
     if raw_md.startswith(f"# Result: {task_id}"):
@@ -1401,7 +1731,7 @@ def _relay_via_ego_browser(
     else:
         header = (
             f"# Result: {task_id}\n\n"
-            f"- **Channel**: `ego-browser`\n"
+            f"- **Channel**: `{channel_label}`\n"
             f"- **Gemini URL**: `{gemini_url}`\n"
             f"- **Model**: `{res.get('selected_model', model)}`\n"
             f"- **Fallback Used**: `{res.get('fallback_used', False)}`\n"
@@ -1959,128 +2289,162 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
             "next_step": f"Paste into gemini.google.com/app (or use drive_quick_prompt), then run: agy-bridge submit --task-id {task_id} --file -",
         }
 
+    transport = str(getattr(args, "transport", "compat") or "compat")
+    writeback_mode = str(getattr(args, "writeback", "dom") or "dom")
+    project_arg = getattr(args, "project", None) or inbox_meta.get("repo_path")
+    allow_dirty = bool(getattr(args, "allow_dirty", False))
+    sync_repo = getattr(args, "sync_repo", None)
+    use_warm = bool(getattr(args, "warm_pool", False))
+    cold = bool(getattr(args, "cold", False))
+    strict_warm = bool(getattr(args, "strict_warm_pool", False))
+
     started_at = time.monotonic()
     cdp_meta: Dict[str, Any] = {}
     attachment_mode = "none"
-    if selected_mode == "local-llm":
-        if extra_attachments:
-            raise BridgeError("--mode local-llm does not support --attach")
-        result_md = _relay_via_local_llm(
-            task_id=task_id,
-            prompt_text=prompt_text,
-            llm_url=args.llm_url,
-            llm_model=args.llm_model,
-            timeout=args.timeout,
-        )
-        latency_s = round(max(0.0, time.monotonic() - started_at), 3)
-        used_model = args.llm_model
-    elif selected_mode == "browser-harness":
-        snapshot_path = _resolve_relay_snapshot_path(root, task_id, inbox_meta)
-        all_attachments = ([snapshot_path] if snapshot_path is not None else []) + list(extra_attachments)
-        attachment_mode = "file" if all_attachments else "none"
-        task_text = _build_harness_task_text(prompt_text, snapshot_path)
-        harness_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", "").strip() or DEFAULT_GEMINI_APP_URL
-        try:
-            result_md, cdp_meta = _relay_via_browser_harness(
+    bundle_tmp_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
+    try:
+        if selected_mode in ("browser-harness", "ego-browser", "cdp"):
+            bundle_tmp_ctx = tempfile.TemporaryDirectory(prefix="agy_relay_bundle_")
+            prep = _prepare_browser_relay_payload(
+                root=root,
+                task_id=task_id,
+                prompt_text=prompt_text,
+                inbox_meta=inbox_meta,
+                extra_attachments=extra_attachments,
+                transport=transport,
+                project_dir=project_arg,
+                writeback_mode=writeback_mode,
+                sync_repo=sync_repo,
+                allow_dirty=allow_dirty,
+                bundle_tmp_dir=Path(bundle_tmp_ctx.name),
+            )
+            snapshot_path = prep["snapshot_path"]
+            eff_extras = prep["extra_attachments"]
+            task_text = prep["task_text"]
+            attachment_mode = prep["attachment_mode"]
+        else:
+            snapshot_path = None
+            eff_extras = extra_attachments
+            task_text = prompt_text
+
+        if selected_mode == "local-llm":
+            if extra_attachments:
+                raise BridgeError("--mode local-llm does not support --attach")
+            result_md = _relay_via_local_llm(
+                task_id=task_id,
+                prompt_text=prompt_text,
+                llm_url=args.llm_url,
+                llm_model=args.llm_model,
+                timeout=args.timeout,
+            )
+            latency_s = round(max(0.0, time.monotonic() - started_at), 3)
+            used_model = args.llm_model
+        elif selected_mode == "browser-harness":
+            harness_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", "").strip() or DEFAULT_GEMINI_APP_URL
+            try:
+                result_md, cdp_meta = _relay_via_browser_harness(
+                    task_id=task_id,
+                    task_text=task_text,
+                    snapshot_path=snapshot_path,
+                    gemini_url=harness_url,
+                    model=str(target_model),
+                    thinking=str(target_thinking),
+                    timeout=args.timeout,
+                    extra_attachments=eff_extras,
+                    wait_allow_seconds=wait_allow_seconds,
+                    upload_timeout=upload_timeout,
+                    debug_upload=debug_upload,
+                )
+            except BridgeUploadError:
+                raw_atts = ([snapshot_path] if snapshot_path is not None else []) + list(eff_extras)
+                if not inline_fallback or not raw_atts:
+                    raise
+                inline_block, safe_name = build_inline_attachment_fallback(raw_atts)
+                result_md, cdp_meta = _relay_via_browser_harness(
+                    task_id=task_id,
+                    task_text=task_text + inline_block,
+                    snapshot_path=None,
+                    gemini_url=harness_url,
+                    model=str(target_model),
+                    thinking=str(target_thinking),
+                    timeout=args.timeout,
+                    extra_attachments=(),
+                    wait_allow_seconds=wait_allow_seconds,
+                    upload_timeout=upload_timeout,
+                    debug_upload=debug_upload,
+                )
+                attachment_mode = "inline_fallback"
+                result_md = _annotate_inline_fallback_md(result_md, safe_name)
+            latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - started_at), 3))
+            used_model = str(cdp_meta.get("selected_model") or target_model)
+        elif selected_mode == "ego-browser":
+            ego_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", "").strip() or web_relay.DEFAULT_GEMINI_URL
+            assets_out_dir = _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}_assets")
+            result_md, cdp_meta = _relay_via_ego_browser(
                 task_id=task_id,
                 task_text=task_text,
                 snapshot_path=snapshot_path,
-                gemini_url=harness_url,
+                extra_attachments=eff_extras,
+                assets_out_dir=assets_out_dir,
+                gemini_url=ego_url,
                 model=str(target_model),
                 thinking=str(target_thinking),
                 timeout=args.timeout,
-                extra_attachments=extra_attachments,
-                wait_allow_seconds=wait_allow_seconds,
-                upload_timeout=upload_timeout,
-                debug_upload=debug_upload,
+                tool_mode=str(getattr(args, "tool_mode", "") or ""),
+                use_warm_pool=use_warm,
+                cold=cold,
+                strict_warm_pool=strict_warm,
             )
-        except BridgeUploadError:
-            if not inline_fallback or not all_attachments:
-                raise
-            inline_block, safe_name = build_inline_attachment_fallback(all_attachments)
-            result_md, cdp_meta = _relay_via_browser_harness(
-                task_id=task_id,
-                task_text=task_text + inline_block,
-                snapshot_path=None,
-                gemini_url=harness_url,
-                model=str(target_model),
-                thinking=str(target_thinking),
-                timeout=args.timeout,
-                extra_attachments=(),
-                wait_allow_seconds=wait_allow_seconds,
-                upload_timeout=upload_timeout,
-                debug_upload=debug_upload,
-            )
-            attachment_mode = "inline_fallback"
-            result_md = _annotate_inline_fallback_md(result_md, safe_name)
-        latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - started_at), 3))
-        used_model = str(cdp_meta.get("selected_model") or target_model)
-    elif selected_mode == "ego-browser":
-        snapshot_path = _resolve_relay_snapshot_path(root, task_id, inbox_meta)
-        all_attachments = ([snapshot_path] if snapshot_path is not None else []) + list(extra_attachments)
-        attachment_mode = "file" if all_attachments else "none"
-        task_text = _build_harness_task_text(prompt_text, snapshot_path)
-        ego_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", "").strip() or web_relay.DEFAULT_GEMINI_URL
-        assets_out_dir = _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}_assets")
-        result_md, cdp_meta = _relay_via_ego_browser(
-            task_id=task_id,
-            task_text=task_text,
-            snapshot_path=snapshot_path,
-            extra_attachments=extra_attachments,
-            assets_out_dir=assets_out_dir,
-            gemini_url=ego_url,
-            model=str(target_model),
-            thinking=str(target_thinking),
-            timeout=args.timeout,
-            tool_mode=str(getattr(args, "tool_mode", "") or ""),
-        )
-        latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - started_at), 3))
-        used_model = str(cdp_meta.get("selected_model") or target_model)
-    elif selected_mode == "cdp":
-        snapshot_path = _resolve_relay_snapshot_path(root, task_id, inbox_meta)
-        all_attachments = ([snapshot_path] if snapshot_path is not None else []) + list(extra_attachments)
-        attachment_mode = "file" if all_attachments else "none"
-        task_text = _build_harness_task_text(prompt_text, snapshot_path) if all_attachments else prompt_text
-        cdp_gem_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", "").strip() or None
-        try:
-            result_md, cdp_meta = _relay_via_cdp(
-                task_id=task_id,
-                prompt_text=task_text,
-                cdp_url=args.cdp_url,
-                timeout=args.timeout,
-                model=str(target_model),
-                thinking=str(target_thinking),
-                gem_url=cdp_gem_url,
-                attachments=all_attachments,
-                wait_allow_seconds=wait_allow_seconds,
-                upload_timeout=upload_timeout,
-                debug_upload=debug_upload,
-                active_port_file=active_port_file,
-            )
-        except BridgeUploadError:
-            if not inline_fallback or not all_attachments:
-                raise
-            inline_block, safe_name = build_inline_attachment_fallback(all_attachments)
-            result_md, cdp_meta = _relay_via_cdp(
-                task_id=task_id,
-                prompt_text=task_text + inline_block,
-                cdp_url=args.cdp_url,
-                timeout=args.timeout,
-                model=str(target_model),
-                thinking=str(target_thinking),
-                gem_url=cdp_gem_url,
-                attachments=(),
-                wait_allow_seconds=wait_allow_seconds,
-                upload_timeout=upload_timeout,
-                debug_upload=debug_upload,
-                active_port_file=active_port_file,
-            )
-            attachment_mode = "inline_fallback"
-            result_md = _annotate_inline_fallback_md(result_md, safe_name)
-        latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - started_at), 3))
-        used_model = str(cdp_meta.get("selected_model") or target_model)
-    else:
-        raise BridgeError(f"Unsupported relay mode: {selected_mode}")
+            latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - started_at), 3))
+            used_model = str(cdp_meta.get("selected_model") or target_model)
+        elif selected_mode == "cdp":
+            cdp_gem_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", "").strip() or None
+            all_atts = ([snapshot_path] if snapshot_path is not None else []) + list(eff_extras)
+            try:
+                result_md, cdp_meta = _relay_via_cdp(
+                    task_id=task_id,
+                    prompt_text=task_text,
+                    cdp_url=args.cdp_url,
+                    timeout=args.timeout,
+                    model=str(target_model),
+                    thinking=str(target_thinking),
+                    gem_url=cdp_gem_url,
+                    attachments=all_atts,
+                    wait_allow_seconds=wait_allow_seconds,
+                    upload_timeout=upload_timeout,
+                    debug_upload=debug_upload,
+                    active_port_file=active_port_file,
+                )
+            except BridgeUploadError:
+                if not inline_fallback or not all_atts:
+                    raise
+                inline_block, safe_name = build_inline_attachment_fallback(all_atts)
+                result_md, cdp_meta = _relay_via_cdp(
+                    task_id=task_id,
+                    prompt_text=task_text + inline_block,
+                    cdp_url=args.cdp_url,
+                    timeout=args.timeout,
+                    model=str(target_model),
+                    thinking=str(target_thinking),
+                    gem_url=cdp_gem_url,
+                    attachments=(),
+                    wait_allow_seconds=wait_allow_seconds,
+                    upload_timeout=upload_timeout,
+                    debug_upload=debug_upload,
+                    active_port_file=active_port_file,
+                )
+                attachment_mode = "inline_fallback"
+                result_md = _annotate_inline_fallback_md(result_md, safe_name)
+            latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - started_at), 3))
+            used_model = str(cdp_meta.get("selected_model") or target_model)
+        else:
+            raise BridgeError(f"Unsupported relay mode: {selected_mode}")
+    finally:
+        if bundle_tmp_ctx is not None:
+            try:
+                bundle_tmp_ctx.cleanup()
+            except Exception:
+                pass
 
     _atomic_write_text(outbox_path, result_md)
     if sync:
@@ -2135,6 +2499,16 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
             payload["saved_assets"] = list(cdp_meta["saved_assets"])
         if cdp_meta.get("chat_url"):
             payload["chat_url"] = str(cdp_meta["chat_url"])
+        if cdp_meta.get("timing_ms"):
+            payload["timing_ms"] = cdp_meta["timing_ms"]
+        if "warm_pool" in cdp_meta:
+            payload["warm_pool"] = bool(cdp_meta["warm_pool"])
+        if "spa_reset_used" in cdp_meta:
+            payload["spa_reset_used"] = bool(cdp_meta["spa_reset_used"])
+        if "model_skipped" in cdp_meta:
+            payload["model_skipped"] = bool(cdp_meta["model_skipped"])
+        if cdp_meta.get("tab_id"):
+            payload["tab_id"] = str(cdp_meta["tab_id"])
         if debug_upload and cdp_meta.get("upload_diagnostics"):
             payload["upload_diagnostics"] = cdp_meta["upload_diagnostics"]
     return payload
@@ -2919,6 +3293,604 @@ def cmd_guard(args: argparse.Namespace) -> Dict[str, Any]:
         raise BridgeError(str(exc)) from exc
 
 
+def _execute_fast_run_spec(
+    *,
+    root: Path,
+    remote: str,
+    sync: bool,
+    async_sync: bool,
+    task_type: str,
+    title: str,
+    instructions: str,
+    project: Optional[str] = None,
+    files: Optional[Sequence[str]] = None,
+    diff: bool = False,
+    extra_context: Optional[str] = None,
+    max_snapshot_kb: int = 512,
+    model: str = "4 Neon",
+    thinking: str = "High",
+    mode: str = "auto",
+    transport: str = "auto",
+    writeback: str = "dom",
+    sync_repo: Optional[str] = None,
+    allow_dirty: bool = False,
+    attach: Optional[str] = None,
+    tool_mode: str = "",
+    timeout: int = 180,
+    cdp_url: str = DEFAULT_CDP_URL,
+    llm_url: str = DEFAULT_LLM_URL,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    gem_url: Optional[str] = None,
+    reuse_existing: bool = False,
+    no_launch: bool = False,
+    wait_allow_seconds: float = DEFAULT_WAIT_ALLOW_SECONDS,
+    upload_timeout: float = DEFAULT_UPLOAD_TIMEOUT_SECONDS,
+    debug_upload: bool = False,
+    active_port_file: Optional[Path] = None,
+    synthetic: bool = False,
+    gem_slots: bool = False,
+    cold: bool = False,
+    strict_warm_pool: bool = False,
+    pool_size: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Single-process fast-path (`pack + relay + collect`) using scoped per-task leases."""
+    total_start = time.monotonic()
+    _ensure_local_dirs(root)
+    is_synthetic = _effective_synthetic(bool(synthetic))
+    task_id = _validate_task_id(_generate_task_id(task_type))
+    norm_transport = (transport or "auto").strip().lower()
+    norm_writeback = (writeback or "dom").strip().lower()
+
+    extra_attachments = _parse_extra_attachments(attach)
+    redacted_instructions, redaction_count = redact_text(instructions)
+    snapshot_res = None
+    repo_name: Optional[str] = None
+    snapshot_text = ""
+    diff_text = ""
+    extra_text = ""
+    snapshot_bytes = 0
+    diff_bytes = 0
+
+    if norm_transport != "github-mcp":
+        if project:
+            snapshot_res = build_clean_snapshot(
+                project_dir=Path(project),
+                snapshots_root=root / "04_SNAPSHOTS",
+                file_specs=list(files) if files else None,
+                include_diff=bool(diff),
+                max_snapshot_kb=int(max_snapshot_kb),
+            )
+            repo_name = snapshot_res.repo_name
+            snapshot_text = snapshot_res.snapshot_text
+            diff_text = snapshot_res.diff_text
+            snapshot_bytes = snapshot_res.snapshot_bytes
+            diff_bytes = snapshot_res.diff_bytes
+            redaction_count += snapshot_res.redaction_count
+        elif files or diff:
+            raise BridgeError("--files and --diff require --project <repo_dir>")
+
+        if extra_context:
+            extra_path = Path(extra_context).expanduser()
+            if not extra_path.is_file():
+                raise BridgeError(f"Extra context file not found: {extra_path}")
+            for candidate_rel in [extra_path.name, extra_path.resolve().name, *( [str(extra_context)] if not extra_path.is_absolute() else [] )]:
+                excluded, reason = is_excluded_rel_path(candidate_rel)
+                if excluded:
+                    raise BridgeError(f"Extra context file rejected by sanitizer ({reason}): {extra_path}")
+            extra_raw = extra_path.read_bytes()
+            if is_binary_bytes(extra_raw):
+                raise BridgeError(f"Extra context file appears binary and is rejected by sanitizer: {extra_path}")
+            extra_text, extra_red = redact_text(extra_raw.decode("utf-8"))
+            redaction_count += extra_red
+    elif project:
+        repo_name = Path(project).expanduser().resolve().name
+
+    prelim_doc = _build_inbox_document(
+        task_id=task_id,
+        task_type=task_type,
+        title=title,
+        model=model,
+        thinking=thinking,
+        instructions=redacted_instructions,
+        estimated_saved_tokens=0,
+        repo_name=repo_name,
+        snapshot_text=snapshot_text,
+        diff_text=diff_text,
+        extra_text=extra_text,
+        synthetic=is_synthetic,
+    )
+    est_saved = _estimate_saved_tokens(
+        snapshot_bytes=snapshot_bytes,
+        diff_bytes=diff_bytes,
+        inbox_bytes=len(prelim_doc.encode("utf-8")),
+        task_type=task_type,
+        context_text=prelim_doc,
+    )
+    prompt_text = _build_inbox_document(
+        task_id=task_id,
+        task_type=task_type,
+        title=title,
+        model=model,
+        thinking=thinking,
+        instructions=redacted_instructions,
+        estimated_saved_tokens=est_saved,
+        repo_name=repo_name,
+        snapshot_text=snapshot_text,
+        diff_text=diff_text,
+        extra_text=extra_text,
+        synthetic=is_synthetic,
+    )
+    inbox_meta = {
+        "task_id": task_id,
+        "task_type": task_type,
+        "title": title,
+        "model": model,
+        "thinking": thinking,
+        "repo": repo_name,
+        "estimated_saved_tokens": est_saved,
+        "synthetic": is_synthetic,
+        "packed_at": _utc_now_iso(),
+    }
+
+    task_lease_path = _write_task_lease(
+        root,
+        task_id,
+        holder="gemini",
+        task_type=task_type,
+        model=model,
+        thinking=thinking,
+        note="Fast-path in-flight execution",
+    )
+
+    if gem_slots:
+        gem_slots_dir = root / "06_GEM_SLOTS"
+        gem_slots_dir.mkdir(parents=True, exist_ok=True)
+        active_txt = _build_active_task_slot(
+            task_id=task_id,
+            task_type=task_type,
+            title=title,
+            model=model,
+            thinking=thinking,
+            instructions=redacted_instructions,
+            estimated_saved_tokens=est_saved,
+            repo_name=repo_name,
+            has_snapshot=bool(snapshot_text.strip()),
+            has_diff=bool(diff_text.strip()),
+            has_extra=bool(extra_text.strip()),
+            synthetic=is_synthetic,
+        )
+        _atomic_write_text(gem_slots_dir / "02_ACTIVE_TASK.txt", active_txt + ("\n" if not active_txt.endswith("\n") else ""))
+        _atomic_write_text(
+            gem_slots_dir / "03_CODE_SNAPSHOT.txt",
+            (snapshot_text if snapshot_text.strip() else GEM_IDLE_PLACEHOLDERS["03_CODE_SNAPSHOT.txt"]),
+        )
+
+    prompt_chars = len(prompt_text)
+    raw_bytes = len(prompt_text.encode("utf-8"))
+    selected_mode = mode
+    if selected_mode == "auto":
+        selected_mode, _ = select_auto_mode(
+            cdp_url=cdp_url,
+            llm_url=llm_url,
+            prompt_chars=prompt_chars,
+            reuse_existing=reuse_existing,
+            no_launch=no_launch,
+            has_attach=bool(extra_attachments),
+            active_port_file=active_port_file,
+        )
+
+    snapshot_file = (
+        snapshot_res.snapshot_file
+        if (snapshot_res is not None and getattr(snapshot_res, "snapshot_file", None))
+        else None
+    )
+    bundle_tmp_ctx = tempfile.TemporaryDirectory(prefix="agy_run_bundle_")
+    try:
+        # Resolve payload cleanly (<=24 KiB -> zero upload; >=2 files -> single bundle; or github-mcp)
+        if snapshot_file is not None and not (root / "06_GEM_SLOTS" / "03_CODE_SNAPSHOT.txt").is_file():
+            pass
+        prep_meta = dict(inbox_meta)
+        prep = _prepare_browser_relay_payload(
+            root=root,
+            task_id=task_id,
+            prompt_text=prompt_text,
+            inbox_meta=prep_meta,
+            extra_attachments=extra_attachments,
+            transport=norm_transport,
+            project_dir=project,
+            files=list(files or ()),
+            instructions_override=redacted_instructions,
+            writeback_mode=norm_writeback,
+            sync_repo=sync_repo,
+            allow_dirty=allow_dirty,
+            bundle_tmp_dir=Path(bundle_tmp_ctx.name),
+        )
+        eff_snapshot = prep["snapshot_path"] or (snapshot_file if norm_transport == "bundle" else None)
+        if prep["transport"] == "inline" or prep["transport"] == "github-mcp":
+            eff_snapshot = None
+        eff_extras = prep["extra_attachments"]
+        task_text = prep["task_text"]
+        attachment_mode = prep["attachment_mode"]
+
+        cdp_meta: Dict[str, Any] = {}
+        relay_started = time.monotonic()
+        if selected_mode == "bundle":
+            copied, clip_tool = _try_copy_clipboard(task_text)
+            _write_task_lease(root, task_id, holder="gemini", task_type=task_type, model=model, thinking=thinking, note="Waiting manual bundle submit")
+            inbox_path = _ensure_within(root / "01_INBOX", root / "01_INBOX" / f"{task_id}.md")
+            _atomic_write_text(inbox_path, task_text)
+            return {
+                "status": "OK",
+                "command": "run",
+                "mode": "bundle",
+                "taskId": task_id,
+                "inbox_path": str(inbox_path),
+                "clipboard_copied": copied,
+                "clipboard_tool": clip_tool,
+                "transport": prep["transport"],
+                "next_step": f"Paste into gemini.google.com/app, then run: agy-bridge submit --task-id {task_id} --clipboard && agy-bridge collect --task-id {task_id}",
+            }
+        elif selected_mode == "local-llm":
+            result_md = _relay_via_local_llm(
+                task_id=task_id,
+                prompt_text=task_text,
+                llm_url=llm_url,
+                llm_model=llm_model,
+                timeout=timeout,
+            )
+            used_model = llm_model
+        elif selected_mode == "ego-browser":
+            ego_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", "").strip() or web_relay.DEFAULT_GEMINI_URL
+            assets_out_dir = _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}_assets")
+            result_md, cdp_meta = _relay_via_ego_browser(
+                task_id=task_id,
+                task_text=task_text,
+                snapshot_path=eff_snapshot,
+                extra_attachments=eff_extras,
+                assets_out_dir=assets_out_dir,
+                gemini_url=ego_url,
+                model=str(model),
+                thinking=str(thinking),
+                timeout=timeout,
+                tool_mode=tool_mode,
+                use_warm_pool=not cold,
+                cold=cold,
+                strict_warm_pool=strict_warm_pool,
+                pool_size=pool_size,
+            )
+            used_model = str(cdp_meta.get("selected_model") or model)
+        elif selected_mode == "browser-harness":
+            harness_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", "").strip() or DEFAULT_GEMINI_APP_URL
+            result_md, cdp_meta = _relay_via_browser_harness(
+                task_id=task_id,
+                task_text=task_text,
+                snapshot_path=eff_snapshot,
+                gemini_url=harness_url,
+                model=str(model),
+                thinking=str(thinking),
+                timeout=timeout,
+                extra_attachments=eff_extras,
+                wait_allow_seconds=wait_allow_seconds,
+                upload_timeout=upload_timeout,
+                debug_upload=debug_upload,
+            )
+            used_model = str(cdp_meta.get("selected_model") or model)
+        elif selected_mode == "cdp":
+            cdp_gem_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", "").strip() or None
+            all_atts = ([eff_snapshot] if eff_snapshot is not None else []) + list(eff_extras)
+            result_md, cdp_meta = _relay_via_cdp(
+                task_id=task_id,
+                prompt_text=task_text,
+                cdp_url=cdp_url,
+                timeout=timeout,
+                model=str(model),
+                thinking=str(thinking),
+                gem_url=cdp_gem_url,
+                attachments=all_atts,
+                wait_allow_seconds=wait_allow_seconds,
+                upload_timeout=upload_timeout,
+                debug_upload=debug_upload,
+                active_port_file=active_port_file,
+            )
+            used_model = str(cdp_meta.get("selected_model") or model)
+        else:
+            raise BridgeError(f"Unsupported run mode: {selected_mode}")
+        relay_latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - relay_started), 3))
+    finally:
+        try:
+            bundle_tmp_ctx.cleanup()
+        except Exception:
+            pass
+
+    archive_dir = _ensure_within(root / "03_ARCHIVE", root / "03_ARCHIVE" / task_id)
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    archived_inbox = _ensure_within(archive_dir, archive_dir / f"{task_id}.md")
+    archived_result = _ensure_within(archive_dir, archive_dir / f"{task_id}.result.md")
+    _atomic_write_text(archived_inbox, task_text)
+    _atomic_write_text(archived_result, result_md)
+
+    outbox_assets_dir = _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}_assets")
+    if outbox_assets_dir.is_dir():
+        archived_assets_dir = _ensure_within(archive_dir, archive_dir / "assets")
+        archived_assets_dir.mkdir(parents=True, exist_ok=True)
+        for asset_file in sorted(outbox_assets_dir.iterdir()):
+            if asset_file.is_file():
+                shutil.copy2(asset_file, archived_assets_dir / asset_file.name)
+        shutil.rmtree(outbox_assets_dir, ignore_errors=True)
+
+    result_bytes = result_md.encode("utf-8")
+    result_sha256 = hashlib.sha256(result_bytes).hexdigest()
+
+    with _bridge_state_lock(root):
+        manifest_path = root / "00_STATE" / "MANIFEST.json"
+        manifest = _read_json(manifest_path, default=_default_manifest())
+        tasks: List[Dict[str, Any]] = list(manifest.get("tasks") or [])
+        entry = {
+            "task_id": task_id,
+            "task_type": task_type,
+            "title": title,
+            "model": used_model,
+            "thinking": thinking,
+            "repo": repo_name,
+            "status": "completed",
+            "synthetic": is_synthetic,
+            "estimated_saved_tokens": est_saved,
+            "result_bytes": len(result_bytes),
+            "result_sha256": result_sha256,
+            "packed_at": inbox_meta["packed_at"],
+            "collected_at": _utc_now_iso(),
+        }
+        tasks.append(entry)
+        cumulative_saved = sum(int(t.get("estimated_saved_tokens") or 0) for t in tasks)
+        manifest["version"] = BRIDGE_VERSION
+        manifest["updated_at"] = _utc_now_iso()
+        manifest["total_tasks"] = len(tasks)
+        manifest["completed_tasks"] = sum(1 for t in tasks if t.get("status") == "completed")
+        manifest["cumulative_estimated_saved_tokens"] = cumulative_saved
+        manifest["tasks"] = tasks
+        _atomic_write_json(manifest_path, manifest)
+
+        _write_task_lease(
+            root,
+            task_id,
+            holder="idle",
+            task_type=task_type,
+            model=used_model,
+            thinking=thinking,
+            note="Fast-path completed",
+        )
+
+    _record_telemetry_event(
+        root,
+        event_type="collect",
+        task_id=task_id,
+        task_type=task_type,
+        repo_name=repo_name or "",
+        channel=selected_mode,
+        web_model=used_model,
+        thinking_level=thinking,
+        raw_input_bytes=raw_bytes,
+        raw_input_tokens_est=_estimate_text_tokens(task_text),
+        condensed_result_bytes=len(result_bytes),
+        condensed_result_tokens_est=_estimate_text_tokens(result_md),
+        latency_s=relay_latency_s,
+        status="ok",
+        synthetic=is_synthetic,
+        note=f"fast_run transport={prep['transport']} warm={bool(cdp_meta.get('warm_pool'))}",
+    )
+
+    sync_queued = False
+    if sync:
+        ops: List[Dict[str, str]] = [
+            {"kind": "mkdir", "dst": f"03_ARCHIVE/{task_id}"},
+            {"kind": "copydir", "src": str(archive_dir), "dst": f"03_ARCHIVE/{task_id}"},
+            {"kind": "copyto", "src": str(root / "00_STATE" / "MANIFEST.json"), "dst": "00_STATE/MANIFEST.json"},
+        ]
+        if async_sync:
+            _enqueue_sync_job(root, remote, ops)
+            sync_queued = True
+        else:
+            for op in ops:
+                if op["kind"] == "mkdir":
+                    _rclone_mkdir(f"{remote}/{op['dst']}")
+                elif op["kind"] == "copydir":
+                    _rclone_copy_dir(Path(op["src"]), f"{remote}/{op['dst']}")
+                elif op["kind"] == "copyto":
+                    _rclone_copyto(op["src"], f"{remote}/{op['dst']}")
+
+    total_wall_s = round(max(0.0, time.monotonic() - total_start), 3)
+    out: Dict[str, Any] = {
+        "status": "OK",
+        "command": "run",
+        "taskId": task_id,
+        "mode": selected_mode,
+        "transport": prep["transport"],
+        "writeback": norm_writeback,
+        "attachment_mode": attachment_mode,
+        "selected_model": used_model,
+        "thinking": thinking,
+        "latency_s": relay_latency_s,
+        "total_wall_s": total_wall_s,
+        "result_path": str(archived_result),
+        "result_bytes": len(result_bytes),
+        "result_sha256": result_sha256,
+        "estimated_saved_tokens": est_saved,
+        "cumulative_estimated_saved_tokens": cumulative_saved,
+        "redaction_count": redaction_count,
+        "task_lease_path": str(task_lease_path),
+        "synthetic": is_synthetic,
+        "synced": bool(sync and not async_sync),
+        "sync_queued": sync_queued,
+        "result_md": result_md,
+    }
+    for k in ("warm_pool", "spa_reset_used", "model_skipped", "tab_id", "wait_reason", "timing_ms", "chat_url", "saved_assets", "fallback_used"):
+        if k in cdp_meta:
+            out[k] = cdp_meta[k]
+    return out
+
+
+def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
+    root = resolve_bridge_root(args.bridge_root)
+    remote = resolve_remote(args.remote)
+    sync = not args.no_sync
+    files = _flatten_files_arg(getattr(args, "files", None))
+    return _execute_fast_run_spec(
+        root=root,
+        remote=remote,
+        sync=sync,
+        async_sync=bool(getattr(args, "async_sync", False)),
+        task_type=args.type,
+        title=args.title,
+        instructions=args.instructions,
+        project=getattr(args, "project", None),
+        files=files,
+        diff=bool(getattr(args, "diff", False)),
+        extra_context=getattr(args, "extra_context", None),
+        max_snapshot_kb=int(getattr(args, "max_snapshot_kb", 512)),
+        model=str(getattr(args, "model", "4 Neon")),
+        thinking=str(getattr(args, "thinking", "High")),
+        mode=str(getattr(args, "mode", "auto")),
+        transport=str(getattr(args, "transport", "auto")),
+        writeback=str(getattr(args, "writeback", "dom")),
+        sync_repo=getattr(args, "sync_repo", None),
+        allow_dirty=bool(getattr(args, "allow_dirty", False)),
+        attach=getattr(args, "attach", None),
+        tool_mode=str(getattr(args, "tool_mode", "") or ""),
+        timeout=int(getattr(args, "timeout", 180)),
+        cdp_url=str(getattr(args, "cdp_url", DEFAULT_CDP_URL)),
+        llm_url=str(getattr(args, "llm_url", DEFAULT_LLM_URL)),
+        llm_model=str(getattr(args, "llm_model", DEFAULT_LLM_MODEL)),
+        gem_url=getattr(args, "gem_url", None),
+        reuse_existing=bool(getattr(args, "reuse_existing", False) or getattr(args, "attach_existing", False)),
+        no_launch=bool(getattr(args, "no_launch", False)),
+        wait_allow_seconds=float(getattr(args, "wait_allow", DEFAULT_WAIT_ALLOW_SECONDS)),
+        upload_timeout=float(getattr(args, "upload_timeout", DEFAULT_UPLOAD_TIMEOUT_SECONDS)),
+        debug_upload=bool(getattr(args, "debug_upload", False)),
+        active_port_file=Path(args.devtools_active_port_file).expanduser() if getattr(args, "devtools_active_port_file", None) else None,
+        synthetic=bool(getattr(args, "synthetic", False)),
+        gem_slots=bool(getattr(args, "gem_slots", False)),
+        cold=bool(getattr(args, "cold", False)),
+        strict_warm_pool=bool(getattr(args, "strict_warm_pool", False)),
+        pool_size=getattr(args, "pool_size", None),
+    )
+
+
+def cmd_fanout(args: argparse.Namespace) -> Dict[str, Any]:
+    root = resolve_bridge_root(args.bridge_root)
+    remote = resolve_remote(args.remote)
+    sync = not args.no_sync
+    async_sync = bool(getattr(args, "async_sync", False) or sync)
+    raw_specs = sys.stdin.read() if args.specs == "-" else Path(args.specs).expanduser().read_text(encoding="utf-8")
+    specs = json.loads(raw_specs)
+    if not isinstance(specs, list) or not specs:
+        raise BridgeError("--specs must resolve to a non-empty JSON list of task definitions")
+    concurrency = max(1, min(8, int(getattr(args, "concurrency", 2) or 2)))
+    started = time.monotonic()
+
+    def _run_one(item: Dict[str, Any]) -> Dict[str, Any]:
+        return _execute_fast_run_spec(
+            root=root,
+            remote=remote,
+            sync=sync,
+            async_sync=async_sync,
+            task_type=str(item.get("type") or "research"),
+            title=str(item.get("title") or "Fanout Task"),
+            instructions=str(item["instructions"]),
+            project=item.get("project"),
+            files=item.get("files"),
+            diff=bool(item.get("diff", False)),
+            extra_context=item.get("extra_context"),
+            max_snapshot_kb=int(item.get("max_snapshot_kb") or 512),
+            model=str(item.get("model") or getattr(args, "model", "4 Carbon")),
+            thinking=str(item.get("thinking") or getattr(args, "thinking", "Low")),
+            mode=str(item.get("mode") or getattr(args, "mode", "auto")),
+            transport=str(item.get("transport") or getattr(args, "transport", "auto")),
+            writeback=str(item.get("writeback") or "dom"),
+            sync_repo=item.get("sync_repo"),
+            allow_dirty=bool(item.get("allow_dirty", False)),
+            timeout=int(item.get("timeout") or getattr(args, "timeout", 180)),
+            synthetic=bool(item.get("synthetic", getattr(args, "synthetic", False))),
+            cold=bool(getattr(args, "cold", False)),
+            pool_size=concurrency,
+        )
+
+    results: List[Optional[Dict[str, Any]]] = [None] * len(specs)
+    errors: List[Dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        fut_map = {pool.submit(_run_one, spec): idx for idx, spec in enumerate(specs)}
+        for fut in concurrent.futures.as_completed(fut_map):
+            idx = fut_map[fut]
+            try:
+                results[idx] = fut.result()
+            except Exception as exc:
+                errors.append({"index": idx, "title": specs[idx].get("title"), "error": str(exc)})
+                results[idx] = {"status": "ERROR", "index": idx, "error": str(exc)}
+
+    return {
+        "status": "OK" if not errors else "PARTIAL_ERROR",
+        "command": "fanout",
+        "total": len(specs),
+        "succeeded": len(specs) - len(errors),
+        "failed": len(errors),
+        "concurrency": concurrency,
+        "wall_s": round(max(0.0, time.monotonic() - started), 3),
+        "results": results,
+        "errors": errors,
+    }
+
+
+def cmd_daemon(args: argparse.Namespace) -> Dict[str, Any]:
+    action = args.action
+    sock = getattr(args, "sock", None)
+    try:
+        if action == "status":
+            return relay_daemon.daemon_status(sock)
+        if action == "start":
+            return relay_daemon.ensure_daemon_started(
+                sock_path=sock,
+                pool_size=getattr(args, "pool_size", None),
+                idle_ttl_s=getattr(args, "idle_ttl", None),
+                default_gemini_url=getattr(args, "gemini_url", None) or web_relay.DEFAULT_GEMINI_URL,
+            )
+        if action == "reset":
+            return relay_daemon.daemon_reset(
+                sock_path=sock,
+                tab_id=getattr(args, "tab_id", None),
+                gemini_url=getattr(args, "gemini_url", None),
+            )
+        if action == "stop":
+            return relay_daemon.daemon_stop(sock_path=sock, keep_tabs=bool(getattr(args, "keep_tabs", False)))
+    except relay_daemon.RelayDaemonError as exc:
+        raise BridgeError(str(exc)) from exc
+    raise BridgeError(f"Unsupported daemon action: {action}")
+
+
+def cmd_sync_worker(args: argparse.Namespace) -> Dict[str, Any]:
+    root = resolve_bridge_root(args.bridge_root)
+    remote = resolve_remote(args.remote)
+    _ensure_local_dirs(root)
+    if args.action == "status":
+        qpath = _sync_queue_path(root)
+        lines = [ln for ln in qpath.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()] if qpath.is_file() else []
+        return {"status": "OK", "command": "sync-worker", "queue_path": str(qpath), "pending_jobs": len(lines)}
+    res = _flush_sync_queue(root, remote)
+    return {"status": "OK" if not res["errors"] else "PARTIAL_ERROR", "command": "sync-worker", **res}
+
+
+def cmd_github_pull(args: argparse.Namespace) -> Dict[str, Any]:
+    try:
+        res = github_mcp.pull_github_writeback(
+            project_dir=args.project or Path.cwd(),
+            task_id=args.task_id,
+            remote_name=getattr(args, "git_remote", None),
+            fetch=not bool(getattr(args, "no_fetch", False)),
+            checkout=bool(getattr(args, "checkout", False)),
+        )
+        return {"status": "OK", "command": "github-pull", **res}
+    except github_mcp.GitHubMCPError as exc:
+        raise BridgeError(str(exc)) from exc
+
+
 def build_parser() -> argparse.ArgumentParser:
     root_common = argparse.ArgumentParser(add_help=False)
     root_common.add_argument("--bridge-root", default=None, help="Override local bridge directory")
@@ -2986,7 +3958,84 @@ def build_parser() -> argparse.ArgumentParser:
     p_relay.add_argument("--upload-timeout", type=float, default=DEFAULT_UPLOAD_TIMEOUT_SECONDS, help=f"Attachment upload settle timeout in [5, 180] seconds (default: {int(DEFAULT_UPLOAD_TIMEOUT_SECONDS)})")
     p_relay.add_argument("--debug-upload", action="store_true", default=False, help="Include sanitized attachment upload diagnostics on failure or result metadata")
     p_relay.add_argument("--inline-small-attachment-fallback", action="store_true", default=False, help="Explicitly allow single small UTF-8 text (<=32 KiB) inline fallback if file upload fails")
+    p_relay.add_argument("--transport", default="compat", choices=("compat", "auto", "inline", "bundle", "github-mcp"), help="Payload transport mode (default: compat)")
+    p_relay.add_argument("--writeback", default="dom", choices=("dom", "github"), help="Result writeback mode for github-mcp transport (default: dom)")
+    p_relay.add_argument("--project", default=None, help="Git repository path (used for --transport github-mcp)")
+    p_relay.add_argument("--sync-repo", default=None, help="Optional sanitized sync GitHub repo owner/name")
+    p_relay.add_argument("--allow-dirty", action="store_true", default=False, help="Allow dirty worktree in github-mcp non-secret checks")
+    p_relay.add_argument("--warm-pool", action="store_true", default=False, help="Prefer persistent Warm Ego Lite Tab Pool daemon")
+    p_relay.add_argument("--cold", action="store_true", default=False, help="Bypass warm pool and run isolated cold tab")
+    p_relay.add_argument("--strict-warm-pool", action="store_true", default=False, help="Fail instead of falling back to cold tab if warm pool fails")
     p_relay.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
+
+    for run_name in ("run", "ask"):
+        p_run = sub.add_parser(run_name, parents=[common], help="Single-process fast path: sanitize, relay via warm pool, archive, and release scoped lease")
+        p_run.add_argument("--type", default="research", choices=TASK_TYPES, help="Task category (default: research)")
+        p_run.add_argument("--title", required=True, help="Short descriptive task title")
+        p_run.add_argument("--project", default=None, help="Repository directory to sanitize or inspect")
+        p_run.add_argument("--files", action="append", nargs="+", default=None, help="Optional relative file paths under --project")
+        p_run.add_argument("--diff", action="store_true", help="Include sanitized git status and diff")
+        p_run.add_argument("--extra-context", default=None, help="Optional extra text/markdown file")
+        p_run.add_argument("--max-snapshot-kb", type=int, default=512, help="Max snapshot size in KB (default: 512)")
+        p_run.add_argument("--model", default="4 Neon", help="Target Gemini model (default: 4 Neon)")
+        p_run.add_argument("--thinking", default="High", help="Target thinking depth (default: High)")
+        p_run.add_argument("--instructions", required=True, help="Task instructions for Gemini")
+        p_run.add_argument("--mode", default="auto", choices=("auto", "ego-browser", "browser-harness", "cdp", "local-llm", "bundle"), help="Relay channel")
+        p_run.add_argument("--transport", default="auto", choices=("auto", "inline", "bundle", "github-mcp"), help="Data-plane transport (default: auto)")
+        p_run.add_argument("--writeback", default="dom", choices=("dom", "github"), help="Result writeback mode (default: dom)")
+        p_run.add_argument("--sync-repo", default=None, help="Optional sanitized sync GitHub repo owner/name")
+        p_run.add_argument("--allow-dirty", action="store_true", default=False, help="Allow dirty non-secret tree for github-mcp")
+        p_run.add_argument("--attach", default=None, help="Optional comma-separated extra files")
+        p_run.add_argument("--tool-mode", default="", choices=("", "create_image"), help="Optional Web Gemini tool toggle")
+        p_run.add_argument("--timeout", type=int, default=180, help="Relay timeout in seconds")
+        p_run.add_argument("--cdp-url", default=DEFAULT_CDP_URL)
+        p_run.add_argument("--llm-url", default=DEFAULT_LLM_URL)
+        p_run.add_argument("--llm-model", default=DEFAULT_LLM_MODEL)
+        p_run.add_argument("--gem-url", default=None)
+        p_run.add_argument("--reuse-existing", action="store_true", default=False)
+        p_run.add_argument("--no-launch", action="store_true", default=False)
+        p_run.add_argument("--attach-existing", action="store_true", default=False)
+        p_run.add_argument("--wait-allow", type=float, default=DEFAULT_WAIT_ALLOW_SECONDS)
+        p_run.add_argument("--devtools-active-port-file", default=None)
+        p_run.add_argument("--upload-timeout", type=float, default=DEFAULT_UPLOAD_TIMEOUT_SECONDS)
+        p_run.add_argument("--debug-upload", action="store_true", default=False)
+        p_run.add_argument("--gem-slots", action="store_true", default=False, help="Also update 06_GEM_SLOTS text files")
+        p_run.add_argument("--async-sync", action="store_true", default=False, help="Queue Drive rclone sync asynchronously in sync_queue.jsonl")
+        p_run.add_argument("--cold", action="store_true", default=False, help="Disable warm pool and use fresh browser page")
+        p_run.add_argument("--strict-warm-pool", action="store_true", default=False, help="Do not fall back to cold tab")
+        p_run.add_argument("--pool-size", type=int, default=None, help="Warm pool tab count if starting daemon")
+        p_run.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
+
+    p_fan = sub.add_parser("fanout", parents=[common], help="Execute parallel batch of task specs across warm pool tabs with scoped task leases")
+    p_fan.add_argument("--specs", required=True, help="Path to JSON array of task spec objects (or '-' for stdin)")
+    p_fan.add_argument("--concurrency", type=int, default=2, help="Parallel worker threads / warm tabs (1..8, default: 2)")
+    p_fan.add_argument("--model", default="4 Carbon", help="Default model for specs")
+    p_fan.add_argument("--thinking", default="Low", help="Default thinking level for specs")
+    p_fan.add_argument("--mode", default="auto", choices=("auto", "ego-browser", "browser-harness", "cdp", "local-llm"))
+    p_fan.add_argument("--transport", default="auto", choices=("auto", "inline", "bundle", "github-mcp"))
+    p_fan.add_argument("--timeout", type=int, default=180)
+    p_fan.add_argument("--async-sync", action="store_true", default=False)
+    p_fan.add_argument("--cold", action="store_true", default=False)
+    p_fan.add_argument("--synthetic", action="store_true")
+
+    p_daemon = sub.add_parser("daemon", parents=[common], help="Manage persistent Warm Ego Lite Tab Pool daemon")
+    p_daemon.add_argument("action", choices=("start", "status", "stop", "reset"))
+    p_daemon.add_argument("--sock", default=None)
+    p_daemon.add_argument("--pool-size", type=int, default=None)
+    p_daemon.add_argument("--idle-ttl", type=float, default=None)
+    p_daemon.add_argument("--gemini-url", default=None)
+    p_daemon.add_argument("--tab-id", default=None)
+    p_daemon.add_argument("--keep-tabs", action="store_true", default=False)
+
+    p_syncw = sub.add_parser("sync-worker", parents=[common], help="Inspect or flush asynchronous Drive sync_queue.jsonl")
+    p_syncw.add_argument("action", choices=("run-once", "status"))
+
+    p_ghpull = sub.add_parser("github-pull", parents=[common], help="Fetch and inspect an isolated agy-bridge/<taskId> GitHub MCP writeback branch")
+    p_ghpull.add_argument("--task-id", required=True)
+    p_ghpull.add_argument("--project", default=None)
+    p_ghpull.add_argument("--git-remote", default=None)
+    p_ghpull.add_argument("--no-fetch", action="store_true", default=False)
+    p_ghpull.add_argument("--checkout", action="store_true", default=False)
 
     p_submit = sub.add_parser("submit", parents=[common], help="Atomically write external result to 02_OUTBOX")
     p_submit.add_argument("--task-id", required=True, help="Task ID")
@@ -3052,20 +4101,23 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _flatten_files_arg(raw_files: Optional[List[List[str]]]) -> Optional[List[str]]:
+def _flatten_files_arg(raw_files: Optional[Sequence[Any]]) -> Optional[List[str]]:
     if not raw_files:
         return None
     flat: List[str] = []
     for group in raw_files:
-        flat.extend(group)
+        if isinstance(group, (list, tuple)):
+            flat.extend(str(item) for item in group)
+        else:
+            flat.append(str(group))
     return flat
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if getattr(args, "subcommand", None) == "pack":
-        args.files = _flatten_files_arg(args.files)
+    if getattr(args, "subcommand", None) in ("pack", "run", "ask"):
+        args.files = _flatten_files_arg(getattr(args, "files", None))
 
     handlers = {
         "init": cmd_init,
@@ -3073,6 +4125,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "unlock": cmd_unlock,
         "pack": cmd_pack,
         "relay": cmd_relay,
+        "run": cmd_run,
+        "ask": cmd_run,
+        "fanout": cmd_fanout,
+        "daemon": cmd_daemon,
+        "sync-worker": cmd_sync_worker,
+        "github-pull": cmd_github_pull,
         "submit": cmd_submit,
         "pull-doc": cmd_pull_doc,
         "collect": cmd_collect,

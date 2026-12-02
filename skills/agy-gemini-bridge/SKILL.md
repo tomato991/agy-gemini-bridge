@@ -4,14 +4,15 @@ description: >-
   MANDATORY pre-flight offload gate for heavy reading (>=3 large files >300 lines),
   repo-wide architecture exploration, blind code audits, external Deep Research,
   Python-sandbox data analysis, Canvas design/content drafting, and daily intelligence
-  that would push AGY CLI input context >100K tokens/step. Offloads via agy-bridge
-  (v2.3.1) to Web Gemini (06_GEM_SLOTS Gem + pull-doc / submit --clipboard / existing
-  Chrome via browser-harness or cdp / ego-browser) or local :11435 4B LLM (<=10K chars,
-  0 cloud tokens), with Chrome 147+ DevToolsActivePort discovery, persistent Allow
-  authorization, launch guards, and fail-closed sequential attachments.
+  Offloads via agy-bridge (v2.4.0) to Web Gemini (Warm Ego Lite Tab Pool `run`/`fanout`,
+  06_GEM_SLOTS Gem + pull-doc / submit --clipboard / existing Chrome via browser-harness or
+  cdp / ego-browser, or GitHub MCP `--transport github-mcp`) or local :11435 4B LLM
+  (<=10K chars, 0 cloud tokens), with Chrome 147+ DevToolsActivePort discovery,
+  persistent Allow authorization, event-driven completion watchers, and fail-closed
+  inline/bundle/MCP transports.
 ---
 
-# AGY <-> Gemini Bridge Skill (`agy-gemini-bridge`, v2.3.1 Mandatory Gate)
+# AGY <-> Gemini Bridge Skill (`agy-gemini-bridge`, v2.4.0 Mandatory Gate & 10x Fast Path)
 
 Use this skill to enforce compact AGY CLI context (`< 100K/step`) while offloading heavy reading, repo-wide exploration, blind audits, Deep Research, Python data analysis, Canvas design/content drafting, and daily intelligence via `agy-bridge` (`~/.local/bin/agy-bridge`).
 For complete Chinese-first Web Gemini setup, `06_GEM_SLOTS/` Gem binding, 4 offload SOPs, and cross-machine playbooks, see `~/.local/share/agy-gemini-bridge/WEB_GEMINI_SETUP_AND_PLAYBOOK.md` (or `<repo>/WEB_GEMINI_SETUP_AND_PLAYBOOK.md`).
@@ -209,9 +210,24 @@ agy-bridge relay --task-id <taskId> --mode auto \
 | `--upload-timeout <seconds>` | Per-file preview/spinner settle timeout in `[5, 180]`. |
 | `--debug-upload` | Include sanitized upload diagnostics on failure or result metadata. |
 | `--inline-small-attachment-fallback` | Opt in to one redacted UTF-8 text attachment `<= 32 KiB` only after upload failure; default off. |
+| `--transport <compat|auto|inline|bundle|github-mcp>` | Select data-plane transport (`inline` for `<= 24 KiB` zero-upload, `bundle` for single merged upload, `github-mcp` for pinned GitHub MCP exploration/writeback). |
+| `--writeback <dom|github>` | For `github-mcp`: `dom` (fastest read-only Markdown return) or `github` (isolated `agy-bridge/<taskId>` branch + Draft PR, never `main`). |
+
+### v2.4.0 10x Fast Path (`run` / `fanout` / `daemon` / `github-mcp`)
+
+- **Single-process fast path (`agy-bridge run` / `ask`)**: Combines sanitize + relay + collect + scoped `00_STATE/LEASES/<taskId>.json` in one process, reuses the persistent **Warm Ego Lite Tab Pool** (`relay_daemon.py` SPA New Chat instant reset + cached model/thinking skip + in-page `MutationObserver`), inlines sanitized payloads `<= 24 KiB` (`AGY_BRIDGE_INLINE_BYTES`), and merges multi-file text context into one sanitized upload bundle:
+```bash
+agy-bridge run --type research --title "Audit module" \
+  --project <repo> --files bridge.py --model "4 Neon" --thinking High \
+  --async-sync --instructions "Audit concurrency and return P0/P1 findings."
+```
+- **Parallel fan-out (`agy-bridge fanout --specs tasks.json --concurrency 2`)**: Dispatches concurrent tasks across warm pool tabs using per-task scoped leases (`00_STATE/LEASES/<taskId>.json`).
+- **Warm daemon lifecycle**: `agy-bridge daemon {start,status,stop,reset}` (auto-started on demand with idle TTL cleanup).
+- **Async Drive queue**: `--async-sync` writes to `00_STATE/sync_queue.jsonl` without blocking CLI return; flush via `agy-bridge sync-worker run-once`.
+- **GitHub MCP data plane (`--transport github-mcp`)**: Inspects git repo via `github_mcp.py`, fails closed on excluded secrets or non-GitHub/dirty states unless using sanitized `--sync-repo`, wakes `api.githubcopilot.com/mcp/` with pinned SHA, and optionally pulls isolated `agy-bridge/<taskId>` branches via `agy-bridge github-pull --task-id <taskId>`.
 
 ### Step 4: Read ONLY Condensed Result
-After `pull-doc --latest --collect`, `collect --task-id <taskId>`, or `agy-bridge watch --once` finishes, read ONLY `03_ARCHIVE/<taskId>/<taskId>.result.md` into AGY CLI context.
+After `run`, `pull-doc --latest --collect`, `collect --task-id <taskId>`, or `agy-bridge watch --once` finishes, read ONLY `03_ARCHIVE/<taskId>/<taskId>.result.md` into AGY CLI context.
 
 ### Step 5: Analytics, X-Thread Export & Lease Recovery
 ```bash
