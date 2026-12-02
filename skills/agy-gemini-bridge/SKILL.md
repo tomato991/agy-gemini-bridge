@@ -38,6 +38,7 @@ When NOT to use `agy-bridge`:
 
 ## 2. Bus Layout, Browser Profile & Telemetry Defaults
 
+- **AGY CLI Version Requirement**: Standalone `agy-bridge` requires only Python 3.8+ and `rclone`; for AGY CLI skill auto-discovery (`~/.agents/skills`), **`agy >= 1.5.16`** is the minimum recommended version (for `< 1.5.16`, place `SKILL.md` under `~/.gemini/config/skills/agy-gemini-bridge/`). **`agy >= 1.5.20`** (verified baseline: `1.5.21`) is recommended for long-turn OAuth refresh, `503` stream resume, background task auto-resume, and `agy conversations compact`. Existing sessions must be restarted (`agy -r <id>`) after upgrading `agy` or updating this skill.
 - **CLI**: `agy-bridge` (`~/.local/bin/agy-bridge`, pure Python 3, preserves proxy env vars for `rclone`, bypasses proxy for loopback `127.0.0.1`).
 - **Local bus root**: `~/.local/share/agy-gemini-bridge/bridge_work` (override via `AGY_GEMINI_BRIDGE_ROOT` or `--bridge-root`).
 - **Drive remote**: `gdrive:AGY_GEMINI_BRIDGE` (override via `AGY_GEMINI_BRIDGE_REMOTE` or `--remote`; pass `--no-sync` for offline runs).
