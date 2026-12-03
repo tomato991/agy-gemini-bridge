@@ -2,6 +2,34 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [2.6.0] - 2026-12-03
+
+### Added
+- **Standalone cross-platform `./install.sh` (Linux & macOS)**: One-command installer checking `python3 >= 3.8`, symlinking `agy-bridge` and `bridge-usage` into `--prefix` (default `~/.local/bin`), linking the AGY plugin and skills (`--legacy-skill`), optionally installing Linux `systemd --user` units (`--systemd`), supporting `--with-drive`, `--offline`, `--force`, `--dry-run`, and non-destructive `--uninstall` (preserving user `bridge_work/` archives and `guard.json`).
+- **New `dx_ops.py` & top-level `agy-bridge setup` / `agy-bridge doctor`**:
+  - `agy-bridge setup`: Auto-detects existing Chrome / `browser-harness` (defaulting to `existing-only` + `auto_warm_daemon=False` when present, else `existing-first`), initializes the local 7-folder bus without requiring `rclone`, installs plugin/skills, writes `browser_policy` into `guard.json`, and prints the exact first smoke command.
+  - `agy-bridge doctor`: Strictly read-only diagnostic checklist (`[PASS]`/`[WARN]`/`[FAIL]`/`[SKIP]`, `--json`, `--offline`) covering Python `>= 3.8`, `PATH`, AGY plugin/MCP/skill/CLI, `guard.json` policy & hook latency, browser channels (`browser-harness`, `DevToolsActivePort`, CDP, Playwright, optional `ego-browser`/`:11435`/`rclone`), and live `https://gemini.google.com/app` reachability with proxy credential redaction and explicit Google `/sorry/index` CAPTCHA & `HTTP 429` detection.
+- **Persistent `browser_policy` (`existing-only` | `existing-first` | `warm-pool`)**: Configured in `guard.json` (`agy-bridge guard browser-policy ...`, `AGY_BRIDGE_BROWSER_POLICY`, `AGY_BRIDGE_NO_LAUNCH=1`) and enforced across `bridge.py` (`run`, `relay`, `fanout`), `mcp_server.py`, `autopilot.py`, and `agy_guard.py` so users with an open Chrome never get unexpected `EgoBrowser` / Chrome launches.
+- **Mid-stream timeout partial output recovery**: Added `WebRelayTimeoutError` carrying partial Markdown and `chat_url`, persisting non-empty partial output to `02_OUTBOX/<taskId>.partial.md` with actionable `--timeout` / `pull-doc` / `submit --clipboard` recovery hints.
+
+### Fixed
+- **`browser status` false-negative (`ready_for_relay`)**: Distinguished idle attached-tab state (`tab_attached`) from persistent daemon authorization (`ready_for_relay`) so an authorized idle `browser-harness` daemon no longer falsely reports `needs_connect=True` / `authorization_required=True`.
+- **MCP & autopilot `task_id` / `elapsed_ms` reporting**: Fixed `task_id=None` and `elapsed_ms=None` in `mcp_server.py` (`_handle_run_tool`) and `autopilot.py` (`_execute_worker_job`) by emitting and reading `task_id`, `channel`, and `elapsed_ms`.
+- **Test-suite browser process isolation**: Guarded `trigger_background_warm_daemon()` and test `setUp` fixtures (`AGY_BRIDGE_AUTO_WARM=0`, `AGY_BRIDGE_NO_LAUNCH=1`, isolated `AGY_BRIDGE_RELAY_SOCK`/`AGY_BRIDGE_JOBS_DIR`) to eliminate orphan `EgoBrowser` Chrome leaks during test runs.
+- **Version lockstep**: Synchronized version strings across `bridge.py`, `autopilot.py`, `guard_ops.py`, `relay_daemon.py`, `dx_ops.py`, `plugin.json`, `mcp_server.py`, `agy_guard.py`, `README.md`, and `CHANGELOG.md` to `2.6.0`.
+
+## [2.5.0] - 2026-12-02
+
+### Added
+- **Native AGY CLI v1.5.22 plugin & eager MCP tools**: Added `plugins/agy-gemini-bridge/scripts/mcp_server.py` exposing `autopilot`, `run`, `jobs`, and `usage` tools, `/bridge` slash routing, persistent background job queue (`~/.cache/agy-guard/jobs/`), speculative background dispatch for everyday queries, and the standalone `bridge-usage` CLI.
+- **Token-budget optimization**: Slimmed `skills/agy-gemini-bridge/SKILL.md` for minimal per-session token overhead and added `WarmPoolDaemon` UDS fast-path pre-warming.
+
+## [2.4.0] - 2026-12-02
+
+### Added
+- **10x fast path & multi-transport relay**: Added single-process `run` / `ask` fast path, scoped parallel `fanout`, `inline` / `bundle` / `github-mcp` transports, `handoff --from-brain`, and `--async-sync` Drive queueing.
+- **Guard v2.4.0 advisory escalation & ops**: Added multi-signal prompt intent classifier, cumulative read-budget tracking, and `agy-bridge guard` subcommands (`status`, `funnel`, `mode`, `install`, `uninstall`, `doctor`, `test-prompt`, `reset-env`).
+
 ## [2.3.1] - 2026-12-02
 
 ### Added
