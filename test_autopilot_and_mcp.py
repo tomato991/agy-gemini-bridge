@@ -863,7 +863,7 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
                             self.assertFalse(bh_short["running"])
                             spy_run_short.assert_not_called()
 
-        # 2) Darwin native libSystem path avoids subprocess.run even when installed=True
+        # 2) Darwin native libSystem path takes priority over /proc and avoids subprocess.run
         with mock.patch.dict(
             os.environ,
             {
@@ -874,32 +874,39 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
             clear=False,
         ):
             with mock.patch.object(guard.sys, "platform", "darwin"):
-                with mock.patch("os.path.isdir", side_effect=_fake_isdir_no_proc):
-                    with mock.patch.object(
-                        guard, "_probe_process_running_darwin", return_value=True
-                    ) as spy_darwin:
-                        with mock.patch("subprocess.run") as spy_run_native:
-                            bh_darwin = guard._probe_browser_harness()
-                            self.assertTrue(bh_darwin["installed"])
-                            self.assertTrue(bh_darwin["running"])
-                            spy_darwin.assert_called_once()
-                            spy_run_native.assert_not_called()
+                with mock.patch.object(
+                    guard, "_probe_process_running_darwin", return_value=True
+                ) as spy_darwin:
+                    with mock.patch("subprocess.run") as spy_run_native:
+                        bh_darwin = guard._probe_browser_harness()
+                        self.assertTrue(bh_darwin["installed"])
+                        self.assertTrue(bh_darwin["running"])
+                        spy_darwin.assert_called_once()
+                        spy_run_native.assert_not_called()
 
-            # 3) Fallback to ps -ax when /proc is absent, installed=True, and native probe returns None
+            # 3) Fallback to ps -ax when darwin native probe returns None, or non-darwin /proc absent
             fake_ps = mock.MagicMock(
                 returncode=0, stdout="/usr/bin/python3 browser-harness --daemon\n"
             )
             with mock.patch.object(guard.sys, "platform", "darwin"):
+                with mock.patch.object(
+                    guard, "_probe_process_running_darwin", return_value=None
+                ):
+                    with mock.patch(
+                        "subprocess.run", return_value=fake_ps
+                    ) as spy_run_fb:
+                        bh_fb = guard._probe_browser_harness()
+                        self.assertTrue(bh_fb["running"])
+                        spy_run_fb.assert_called_once()
+
+            with mock.patch.object(guard.sys, "platform", "freebsd"):
                 with mock.patch("os.path.isdir", side_effect=_fake_isdir_no_proc):
-                    with mock.patch.object(
-                        guard, "_probe_process_running_darwin", return_value=None
-                    ):
-                        with mock.patch(
-                            "subprocess.run", return_value=fake_ps
-                        ) as spy_run_fb:
-                            bh_fb = guard._probe_browser_harness()
-                            self.assertTrue(bh_fb["running"])
-                            spy_run_fb.assert_called_once()
+                    with mock.patch(
+                        "subprocess.run", return_value=fake_ps
+                    ) as spy_run_noproc:
+                        bh_noproc = guard._probe_browser_harness()
+                        self.assertTrue(bh_noproc["running"])
+                        spy_run_noproc.assert_called_once()
 
         # 4) KERN_PROCARGS2 binary parser: extracts exec_path + argv, never scans envp
         argc_2 = int(2).to_bytes(4, sys.byteorder, signed=True)
@@ -919,6 +926,120 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertIsNone(guard._parse_darwin_procargs2(b"\x00\x00\x00"))
         bad_argc = int(9999).to_bytes(4, sys.byteorder, signed=True)
         self.assertIsNone(guard._parse_darwin_procargs2(bad_argc + b"/bin/zsh\x00"))
+
+    def test_probe_process_running_darwin_hardening(self) -> None:
+        import ctypes
+        import errno
+        import types
+
+        guard = _load_guard_module()
+        argc_1 = int(1).to_bytes(4, sys.byteorder, signed=True)
+        argc_2 = int(2).to_bytes(4, sys.byteorder, signed=True)
+        zsh_payload = argc_1 + b"/bin/zsh\x00\x00\x00/bin/zsh\x00"
+        harness_payload = (
+            argc_2 + b"/usr/bin/python3\x00\x00\x00/usr/bin/python3\x00browser-harness\x00"
+        )
+
+        def _run_probe(
+            pids: List[int],
+            pid_outcomes: Dict[int, Any],
+            *,
+            libsystem_has_proc: bool = True,
+            oversized_filled_bytes: bool = False,
+            argmax_val: int = 65536,
+        ) -> tuple[Optional[bool], List[str]]:
+            loaded_libs: List[str] = []
+
+            def _fake_proc_listpids(_ptype: int, _arg: int, buf: Any, buf_sz: int) -> int:
+                needed = len(pids) * ctypes.sizeof(ctypes.c_int)
+                if buf is None:
+                    return needed
+                for idx, pid_val in enumerate(pids):
+                    buf[idx] = pid_val
+                if oversized_filled_bytes:
+                    return int(buf_sz) + 128
+                return needed
+
+            def _fake_sysctl(
+                mib: Any,
+                _namelen: int,
+                oldp: Any,
+                oldlenp: Any,
+                _newp: Any,
+                _newlen: int,
+            ) -> int:
+                # KERN_ARGMAX (mib[1] == 8)
+                if mib[1] == 8:
+                    oldp._obj.value = argmax_val
+                    return 0
+                pid = int(mib[2])
+                outcome = pid_outcomes[pid]
+                if callable(outcome):
+                    return outcome(oldp, oldlenp)
+                if isinstance(outcome, int):
+                    ctypes.set_errno(outcome)
+                    return -1
+                payload: bytes = outcome
+                oldp[: len(payload)] = payload
+                oldlenp._obj.value = len(payload)
+                return 0
+
+            def _fake_cdll(path: str, use_errno: bool = False) -> Any:
+                loaded_libs.append(path)
+                if path == "/usr/lib/libSystem.B.dylib":
+                    ns = types.SimpleNamespace(sysctl=_fake_sysctl)
+                    if libsystem_has_proc:
+                        ns.proc_listpids = _fake_proc_listpids
+                    return ns
+                if path == "/usr/lib/libproc.dylib":
+                    return types.SimpleNamespace(proc_listpids=_fake_proc_listpids)
+                raise OSError(f"unexpected dylib: {path}")
+
+            with mock.patch.object(ctypes, "CDLL", side_effect=_fake_cdll):
+                res = guard._probe_process_running_darwin(
+                    (b"browser-harness", b"browser_harness")
+                )
+            return res, loaded_libs
+
+        # 1) libproc.dylib fallback + filled_bytes > sizeof(pid_buf) clamped safely + ENOMEM retry with sz.value
+        seen_buf_sizes: List[int] = []
+
+        def _enomem_then_match(oldp: Any, oldlenp: Any) -> int:
+            cap = len(oldp)
+            seen_buf_sizes.append(cap)
+            if cap < 8192:
+                oldlenp._obj.value = 8192
+                ctypes.set_errno(errno.ENOMEM)
+                return -1
+            oldp[: len(harness_payload)] = harness_payload
+            oldlenp._obj.value = len(harness_payload)
+            return 0
+
+        res_libproc, libs_loaded = _run_probe(
+            [1001, 1002],
+            {1001: zsh_payload, 1002: _enomem_then_match},
+            libsystem_has_proc=False,
+            oversized_filled_bytes=True,
+            argmax_val=4096,
+        )
+        self.assertIs(res_libproc, True)
+        self.assertIn("/usr/lib/libproc.dylib", libs_loaded)
+        self.assertEqual(seen_buf_sizes, [4096, 8192])
+
+        # 2) EPERM on one PID returns None (triggers ps fallback) even when another PID succeeded
+        res_eperm, _ = _run_probe(
+            [2001, 2002],
+            {2001: zsh_payload, 2002: errno.EPERM},
+        )
+        self.assertIsNone(res_eperm)
+
+        # 3) ESRCH (exited process) is tolerated when another PID was inspected cleanly
+        esrch = getattr(errno, "ESRCH", 3)
+        res_esrch, _ = _run_probe(
+            [3001, 3002],
+            {3001: zsh_payload, 3002: esrch},
+        )
+        self.assertIs(res_esrch, False)
 
     def test_three_tier_model_routing_defaults_and_config_exposure(self) -> None:
         import bridge  # noqa: E402

@@ -1143,6 +1143,7 @@ def _parse_darwin_procargs2(raw: bytes) -> Optional[bytes]:
         parts.append(raw[4:nul])
     pos = nul
     raw_len = len(raw)
+    # Skip XNU pointer-alignment NUL padding between exec_path and argv[0].
     while pos < raw_len and raw[pos] == 0:
         pos += 1
     for _ in range(argc):
@@ -1187,8 +1188,14 @@ def _probe_process_running_darwin(needles: Tuple[bytes, ...]) -> Optional[bool]:
     except OSError:
         return None
 
-    proc_listpids = getattr(libc, "proc_listpids", None)
     sysctl = getattr(libc, "sysctl", None)
+    proc_listpids = getattr(libc, "proc_listpids", None)
+    if proc_listpids is None:
+        try:
+            libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+            proc_listpids = getattr(libproc, "proc_listpids", None)
+        except OSError:
+            proc_listpids = None
     if proc_listpids is None or sysctl is None:
         return None
 
@@ -1225,9 +1232,10 @@ def _probe_process_running_darwin(needles: Tuple[bytes, ...]) -> Optional[bool]:
     if filled_bytes <= 0:
         return None
 
+    safe_bytes = min(filled_bytes, ctypes.sizeof(pid_buf))
     pids = [
         pid_buf[i]
-        for i in range(filled_bytes // ctypes.sizeof(ctypes.c_int))
+        for i in range(safe_bytes // ctypes.sizeof(ctypes.c_int))
         if pid_buf[i] > 0 and pid_buf[i] != self_pid
     ]
     if not pids:
@@ -1244,27 +1252,39 @@ def _probe_process_running_darwin(needles: Tuple[bytes, ...]) -> Optional[bool]:
     buf = ctypes.create_string_buffer(min(65536, argmax_cap))
     mib = (ctypes.c_int * 3)(CTL_KERN, KERN_PROCARGS2, 0)
     inspected = 0
+    perm_failures = 0
+    esrch = getattr(errno, "ESRCH", 3)
     for pid in pids:
         mib[2] = pid
         sz = ctypes.c_size_t(len(buf))
         ctypes.set_errno(0)
         rc = sysctl(mib, 3, buf, ctypes.byref(sz), None, 0)
-        if rc != 0 and ctypes.get_errno() == errno.ENOMEM and len(buf) < argmax_cap:
-            buf = ctypes.create_string_buffer(argmax_cap)
-            sz = ctypes.c_size_t(len(buf))
-            ctypes.set_errno(0)
-            rc = sysctl(mib, 3, buf, ctypes.byref(sz), None, 0)
-        if rc != 0 or sz.value <= 4:
+        if rc != 0 and ctypes.get_errno() == errno.ENOMEM:
+            retry_cap = min(
+                max(argmax_cap, int(sz.value or 0), len(buf) * 2),
+                2 * 1024 * 1024,
+            )
+            if retry_cap > len(buf):
+                buf = ctypes.create_string_buffer(retry_cap)
+                sz = ctypes.c_size_t(len(buf))
+                ctypes.set_errno(0)
+                rc = sysctl(mib, 3, buf, ctypes.byref(sz), None, 0)
+        if rc != 0:
+            err = ctypes.get_errno()
+            if err != esrch:
+                perm_failures += 1
+            continue
+        if sz.value <= 4:
             continue
         inspected += 1
-        cmd = _parse_darwin_procargs2(buf.raw[: sz.value])
+        cmd = _parse_darwin_procargs2(buf.raw[: min(sz.value, len(buf))])
         if not cmd:
             continue
         low = cmd.lower()
         if any(needle in low for needle in needles):
             return True
 
-    if inspected == 0:
+    if inspected == 0 or perm_failures > 0:
         return None
     return False
 
@@ -1328,19 +1348,21 @@ def _probe_browser_harness() -> Dict[str, Any]:
             continue
 
     running = False
+    # Gate process probing on binary/IPC presence so zero-install sandboxes never spawn ps.
     if installed or ipc_present:
-        if os.path.isdir("/proc"):
+        if sys.platform == "darwin":
+            native_res = _probe_process_running_darwin(
+                (b"browser-harness", b"browser_harness")
+            )
+            running = (
+                native_res
+                if native_res is not None
+                else _probe_process_running_ps(("browser-harness", "browser_harness"))
+            )
+        elif os.path.isdir("/proc"):
             running = _probe_process_running_proc((b"browser-harness", b"browser_harness"))
         else:
-            native_res: Optional[bool] = None
-            if sys.platform == "darwin":
-                native_res = _probe_process_running_darwin(
-                    (b"browser-harness", b"browser_harness")
-                )
-            if native_res is not None:
-                running = native_res
-            else:
-                running = _probe_process_running_ps(("browser-harness", "browser_harness"))
+            running = _probe_process_running_ps(("browser-harness", "browser_harness"))
 
     return {
         "installed": installed,
