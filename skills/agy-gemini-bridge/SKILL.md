@@ -33,7 +33,7 @@ Make **ONLY ONE** direct call to the native eager MCP tools (never chain redunda
 
 ## 2. Core Offload & Trigger Engine v2.7.0 Rules
 
-- **Whole-Prompt + Cross-Clause Intent Detection**: `agy-guard` evaluates the whole prompt across clauses (including `repo_planning` across roadmaps, schedules, matrices, and design docs). Mixed prompts like `"fix line 10 AND audit the entire architecture"` stay `heavy` rather than being suppressed by a minor line anchor.
+- **Whole-Prompt + Structural + Session-Context Trigger Engine (v2.7.0 / Engine 2.0)**: `agy-guard` evaluates the whole prompt across clauses with Layer-0 precision guardrails (`LOCAL_GIT_ONLY_RE`, weak-pair `+1` cap, expanded `TRIVIAL_LOCAL_RE` & `LIGHT_EDIT_ANCHOR_RE`, subagent/worker brief exemptions), structural cues (`>=3` clauses, `>=2` file/symbol refs, technical questions), and single-I/O session-context pressure (`cum_read_lines >= 600`, `cum_read_bytes >= 30720`, `large_files_count >= 1`, `repo_planning_active`). Open engineering consults route to `everyday` (`4 Hydrogen` / `High`), while mixed heavy prompts like `"fix line 10 AND audit the entire architecture"` stay `heavy` (`4 Neon` / `XHigh`).
 - **Role-Aware 3-Tier Model Routing (`bridge_run` / `agy-bridge run`)**:
   - `model="4 Neon", thinking="XHigh"`: Use **ONLY** for deep planning (`architecture`, `repo_planning` across resolved doc paths `files=[...]`), heavy audits (`blind-audit`, `files`, `diff`), and concise final review verdicts.
   - `model="4 Hydrogen", thinking="High"`: Built-in default for everyday doc/comparison/explanation/Q&A (`research` without `files`/`diff`) AND Web Gemini code and prose execution (`content-draft`, `design-canvas`, `data-analysis`).

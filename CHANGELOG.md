@@ -5,8 +5,9 @@ All notable changes to `agy-gemini-bridge` are documented in this file.
 ## [2.7.0] - 2026-12-03
 
 ### Added
-- **Trigger Engine v2.7.0 (Whole-Prompt + Cross-Clause Classifier in `agy_guard.py`)**:
-  - Added `<USER_REQUEST>` unwrapping and Markdown blockquote normalization before scoring, expanded Chinese and English Swarm worker brief exemptions (`worker_exempt`), and introduced weighted cross-clause signals (`repo_planning`, `execution_writing`, multi-doc connectors, and deliverable phrases).
+- **Trigger Engine v2.7.0 (Trigger Engine 2.0 Whole-Prompt, Structural & Session-Context Classifier in `agy_guard.py`)**:
+  - Added `<USER_REQUEST>` unwrapping and Markdown blockquote normalization before scoring, expanded Chinese and English Swarm/subagent/daemon brief exemptions (`worker_exempt`), expanded `TRIVIAL_LOCAL_RE` acks and standalone shell commands, expanded `LIGHT_EDIT_ANCHOR_RE` (`file:line-line`, small-fix anchors), and added clause-level `LOCAL_GIT_ONLY_RE` zeroing for pure git merge/branch/push clauses while removing the direct-action splitter from `CLAUSE_SPLIT_RE`.
+  - Introduced weak vs. strong signal separation (`WEAK_ACTION_SIGNAL_RE` / `WEAK_OBJECT_SIGNAL_RE` capped at `+1` `weak_action_object` when no strong signal is present), `PLANNING_DOC_MUTATION_RE`, visual QA `STRONG_HEAVY_RE` triggers, expanded `EVERYDAY_OFFLOAD_RE` (decision sanity, ideation, gap/next steps, fault diagnostics), structural bonus (`_compute_structural_bonus` for 3+ clauses, 2+ file/symbol refs, or technical questions), `open_consult_everyday` routing (`4 Hydrogen` / `High`), and single-I/O `session_ctx` pressure bonuses (`cum_read_lines`, `cum_read_bytes`, `large_files_count`, `repo_planning_active`) inside `_handle_prompt_submit`.
   - Fixed `LIGHT_EDIT_ANCHOR_RE` suppression so mixed prompts (e.g., `"fix line 10 AND audit the entire architecture"`) remain `heavy` rather than being downgraded by a minor line anchor.
   - Added `PreToolUse` normalized file-path deduplication (re-reading 1 file multiple times no longer inflates the large-file counter) and a `2`-doc offload threshold when `repo_planning` is active.
 - **Tunable `trigger_sensitivity` (`conservative` | `balanced` | `proactive`)**:
