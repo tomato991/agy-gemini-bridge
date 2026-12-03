@@ -819,20 +819,106 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         finally:
             srv.close()
 
-        # macOS ps -ax fallback when /proc does not exist
+        # Browser-harness probing:
+        # 1) Short-circuit with 0 subprocesses when neither installed nor IPC socket present
         orig_isdir = os.path.isdir
+        orig_scandir = os.scandir
 
-        def _fake_isdir(p: Any) -> bool:
+        def _fake_isdir_no_proc(p: Any) -> bool:
             if str(p) == "/proc":
                 return False
             return orig_isdir(p)
 
-        fake_ps = mock.MagicMock(returncode=0, stdout="/usr/bin/python3 browser-harness --daemon\n")
-        with mock.patch("os.path.isdir", side_effect=_fake_isdir):
-            with mock.patch("subprocess.run", return_value=fake_ps) as spy_run:
-                bh = guard._probe_browser_harness()
-                self.assertTrue(bh["running"])
-                spy_run.assert_called_once()
+        def _fake_scandir_isolated(p: Any = "."):
+            if str(p) == "/tmp":
+                class _EmptyDir:
+                    def __enter__(self_inner):
+                        return iter(())
+
+                    def __exit__(self_inner, exc_type, exc, tb):
+                        return False
+
+                return _EmptyDir()
+            return orig_scandir(p)
+
+        iso_tmp = self.tmp_root / "isolated_tmp"
+        iso_tmp.mkdir(parents=True, exist_ok=True)
+        fake_bin = self.tmp_root / "fake-browser-harness"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": str(fake_home), "TMPDIR": str(iso_tmp)},
+            clear=False,
+        ):
+            os.environ.pop("AGY_BRIDGE_BROWSER_HARNESS", None)
+            with mock.patch("os.path.isdir", side_effect=_fake_isdir_no_proc):
+                with mock.patch("os.scandir", side_effect=_fake_scandir_isolated):
+                    with mock.patch("shutil.which", return_value=None):
+                        with mock.patch("subprocess.run") as spy_run_short:
+                            bh_short = guard._probe_browser_harness()
+                            self.assertFalse(bh_short["installed"])
+                            self.assertFalse(bh_short["ipc_present"])
+                            self.assertFalse(bh_short["running"])
+                            spy_run_short.assert_not_called()
+
+        # 2) Darwin native libSystem path avoids subprocess.run even when installed=True
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(fake_home),
+                "TMPDIR": str(iso_tmp),
+                "AGY_BRIDGE_BROWSER_HARNESS": str(fake_bin),
+            },
+            clear=False,
+        ):
+            with mock.patch.object(guard.sys, "platform", "darwin"):
+                with mock.patch("os.path.isdir", side_effect=_fake_isdir_no_proc):
+                    with mock.patch.object(
+                        guard, "_probe_process_running_darwin", return_value=True
+                    ) as spy_darwin:
+                        with mock.patch("subprocess.run") as spy_run_native:
+                            bh_darwin = guard._probe_browser_harness()
+                            self.assertTrue(bh_darwin["installed"])
+                            self.assertTrue(bh_darwin["running"])
+                            spy_darwin.assert_called_once()
+                            spy_run_native.assert_not_called()
+
+            # 3) Fallback to ps -ax when /proc is absent, installed=True, and native probe returns None
+            fake_ps = mock.MagicMock(
+                returncode=0, stdout="/usr/bin/python3 browser-harness --daemon\n"
+            )
+            with mock.patch.object(guard.sys, "platform", "darwin"):
+                with mock.patch("os.path.isdir", side_effect=_fake_isdir_no_proc):
+                    with mock.patch.object(
+                        guard, "_probe_process_running_darwin", return_value=None
+                    ):
+                        with mock.patch(
+                            "subprocess.run", return_value=fake_ps
+                        ) as spy_run_fb:
+                            bh_fb = guard._probe_browser_harness()
+                            self.assertTrue(bh_fb["running"])
+                            spy_run_fb.assert_called_once()
+
+        # 4) KERN_PROCARGS2 binary parser: extracts exec_path + argv, never scans envp
+        argc_2 = int(2).to_bytes(4, sys.byteorder, signed=True)
+        raw_match = argc_2 + b"/usr/bin/python3\x00\x00\x00/usr/bin/python3\x00browser-harness\x00HOME=/tmp\x00"
+        parsed_match = guard._parse_darwin_procargs2(raw_match)
+        assert parsed_match is not None
+        self.assertIn(b"browser-harness", parsed_match)
+
+        argc_1 = int(1).to_bytes(4, sys.byteorder, signed=True)
+        raw_env_only = (
+            argc_1
+            + b"/bin/zsh\x00\x00\x00/bin/zsh\x00AGY_BRIDGE_BROWSER_HARNESS=/tmp/browser-harness\x00"
+        )
+        parsed_env = guard._parse_darwin_procargs2(raw_env_only)
+        assert parsed_env is not None
+        self.assertNotIn(b"browser-harness", parsed_env)
+        self.assertIsNone(guard._parse_darwin_procargs2(b"\x00\x00\x00"))
+        bad_argc = int(9999).to_bytes(4, sys.byteorder, signed=True)
+        self.assertIsNone(guard._parse_darwin_procargs2(bad_argc + b"/bin/zsh\x00"))
 
     def test_three_tier_model_routing_defaults_and_config_exposure(self) -> None:
         import bridge  # noqa: E402

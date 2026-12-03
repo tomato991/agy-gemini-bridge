@@ -1128,6 +1128,167 @@ def _probe_ego_browser() -> Dict[str, Any]:
     return {"installed": False, "executable": False}
 
 
+def _parse_darwin_procargs2(raw: bytes) -> Optional[bytes]:
+    """Extract exec_path and argv bytes from macOS KERN_PROCARGS2 without reading envp."""
+    if len(raw) < 5:
+        return None
+    argc = int.from_bytes(raw[:4], sys.byteorder, signed=True)
+    if argc <= 0 or argc > 1024:
+        return None
+    nul = raw.find(b"\x00", 4)
+    if nul < 0:
+        return raw[4:]
+    parts: List[bytes] = []
+    if nul > 4:
+        parts.append(raw[4:nul])
+    pos = nul
+    raw_len = len(raw)
+    while pos < raw_len and raw[pos] == 0:
+        pos += 1
+    for _ in range(argc):
+        if pos >= raw_len:
+            break
+        end = raw.find(b"\x00", pos)
+        if end < 0:
+            if raw_len > pos:
+                parts.append(raw[pos:])
+            break
+        if end > pos:
+            parts.append(raw[pos:end])
+        pos = end + 1
+    return b" ".join(parts)
+
+
+def _probe_process_running_proc(needles: Tuple[bytes, ...]) -> bool:
+    try:
+        with os.scandir("/proc") as it:
+            for entry in it:
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    with open(os.path.join(entry.path, "cmdline"), "rb") as fh:
+                        cmd = fh.read(512).lower()
+                    if any(needle in cmd for needle in needles):
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return False
+
+
+def _probe_process_running_darwin(needles: Tuple[bytes, ...]) -> Optional[bool]:
+    """Probe same-UID macOS processes via libSystem sysctl without spawning ps."""
+    import ctypes
+    import errno
+
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    except OSError:
+        return None
+
+    proc_listpids = getattr(libc, "proc_listpids", None)
+    sysctl = getattr(libc, "sysctl", None)
+    if proc_listpids is None or sysctl is None:
+        return None
+
+    proc_listpids.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    proc_listpids.restype = ctypes.c_int
+    sysctl.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_uint,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    sysctl.restype = ctypes.c_int
+
+    PROC_UID_ONLY = 4
+    CTL_KERN = 1
+    KERN_ARGMAX = 8
+    KERN_PROCARGS2 = 49
+    uid = os.getuid()
+    self_pid = os.getpid()
+
+    needed_bytes = proc_listpids(PROC_UID_ONLY, uid, None, 0)
+    if needed_bytes <= 0:
+        return None
+    pid_cap = max(64, (needed_bytes // ctypes.sizeof(ctypes.c_int)) + 32)
+    pid_buf = (ctypes.c_int * pid_cap)()
+    filled_bytes = proc_listpids(PROC_UID_ONLY, uid, pid_buf, ctypes.sizeof(pid_buf))
+    if filled_bytes <= 0:
+        return None
+
+    pids = [
+        pid_buf[i]
+        for i in range(filled_bytes // ctypes.sizeof(ctypes.c_int))
+        if pid_buf[i] > 0 and pid_buf[i] != self_pid
+    ]
+    if not pids:
+        return False
+
+    argmax_cap = 262144
+    mib_argmax = (ctypes.c_int * 2)(CTL_KERN, KERN_ARGMAX)
+    argmax_val = ctypes.c_int(0)
+    argmax_sz = ctypes.c_size_t(ctypes.sizeof(argmax_val))
+    if sysctl(mib_argmax, 2, ctypes.byref(argmax_val), ctypes.byref(argmax_sz), None, 0) == 0:
+        if 4096 <= argmax_val.value <= 1048576:
+            argmax_cap = argmax_val.value
+
+    buf = ctypes.create_string_buffer(min(65536, argmax_cap))
+    mib = (ctypes.c_int * 3)(CTL_KERN, KERN_PROCARGS2, 0)
+    inspected = 0
+    for pid in pids:
+        mib[2] = pid
+        sz = ctypes.c_size_t(len(buf))
+        ctypes.set_errno(0)
+        rc = sysctl(mib, 3, buf, ctypes.byref(sz), None, 0)
+        if rc != 0 and ctypes.get_errno() == errno.ENOMEM and len(buf) < argmax_cap:
+            buf = ctypes.create_string_buffer(argmax_cap)
+            sz = ctypes.c_size_t(len(buf))
+            ctypes.set_errno(0)
+            rc = sysctl(mib, 3, buf, ctypes.byref(sz), None, 0)
+        if rc != 0 or sz.value <= 4:
+            continue
+        inspected += 1
+        cmd = _parse_darwin_procargs2(buf.raw[: sz.value])
+        if not cmd:
+            continue
+        low = cmd.lower()
+        if any(needle in low for needle in needles):
+            return True
+
+    if inspected == 0:
+        return None
+    return False
+
+
+def _probe_process_running_ps(needles: Tuple[str, ...]) -> bool:
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["ps", "-ax", "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=0.5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            low = (proc.stdout or "").lower()
+            if any(needle in low for needle in needles):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _probe_browser_harness() -> Dict[str, Any]:
     import shutil
 
@@ -1144,43 +1305,6 @@ def _probe_browser_harness() -> Dict[str, Any]:
         )
     )
     installed = any(os.path.isfile(c) and os.access(c, os.X_OK) for c in candidates)
-
-    running = False
-    if os.path.isdir("/proc"):
-        try:
-            with os.scandir("/proc") as it:
-                for entry in it:
-                    if not entry.name.isdigit():
-                        continue
-                    try:
-                        with open(
-                            os.path.join(entry.path, "cmdline"), "rb"
-                        ) as fh:
-                            cmd = fh.read(512)
-                        if b"browser-harness" in cmd or b"browser_harness" in cmd:
-                            running = True
-                            break
-                    except OSError:
-                        continue
-        except OSError:
-            pass
-    else:
-        import subprocess
-
-        try:
-            proc = subprocess.run(
-                ["ps", "-ax", "-o", "command="],
-                capture_output=True,
-                text=True,
-                timeout=0.5,
-                check=False,
-            )
-            if proc.returncode == 0:
-                low = (proc.stdout or "").lower()
-                if "browser-harness" in low or "browser_harness" in low:
-                    running = True
-        except Exception:
-            pass
 
     ipc_present = False
     uid = os.getuid()
@@ -1202,6 +1326,21 @@ def _probe_browser_harness() -> Dict[str, Any]:
                 break
         except OSError:
             continue
+
+    running = False
+    if installed or ipc_present:
+        if os.path.isdir("/proc"):
+            running = _probe_process_running_proc((b"browser-harness", b"browser_harness"))
+        else:
+            native_res: Optional[bool] = None
+            if sys.platform == "darwin":
+                native_res = _probe_process_running_darwin(
+                    (b"browser-harness", b"browser_harness")
+                )
+            if native_res is not None:
+                running = native_res
+            else:
+                running = _probe_process_running_ps(("browser-harness", "browser_harness"))
 
     return {
         "installed": installed,
