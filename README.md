@@ -1,15 +1,210 @@
 # agy-gemini-bridge (v2.7.0)
 
-Offload heavy repo reading, multi-doc planning, blind code audits, deep research, and long-context reasoning from **Antigravity (AGY) CLI/IDE** (or any terminal agent) to **Web Gemini** in your existing Chrome — or an optional local 4B model (`127.0.0.1:11435`) — and keep your agent context lean (roughly an order of magnitude smaller in our own dogfooding).
+[![Release](https://img.shields.io/badge/release-v2.7.0-blue.svg)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB.svg)](https://www.python.org/)
+[![Platform: Linux | macOS](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)](#8-cross-platform-support-linux--macos)
+[![Tests: 190 passed](https://img.shields.io/badge/tests-190%20passed-brightgreen.svg)](#11-repository-module-map-testing--contributing)
 
-- **Zero-Friction Install & Setup**: Cross-platform `./install.sh` (Linux & macOS, Python 3.8+ stdlib only), read-only `agy-bridge doctor` (with `sensitivity=...` and trigger classifier readiness), and zero-config local execution (no `rclone` or Node.js required).
-- **Trigger Engine v2.7.0**: Whole-prompt + cross-clause intent detection with Trigger Engine 2.0 precision guardrails (`LOCAL_GIT_ONLY_RE`, weak-pair `+1` cap, expanded `TRIVIAL_LOCAL_RE` & `LIGHT_EDIT_ANCHOR_RE`), structural & session-context pressure signals (`_compute_structural_bonus`, `session_read_pressure`, `session_planning_carry`), `open_consult_everyday` routing (`4 Hydrogen` + `High`), `repo_planning` deduplicated multi-doc 2-file threshold, tunable `trigger_sensitivity` (`conservative` | `balanced` | `proactive`), safe `existing-only` nudge-only `PreInvocation` behavior, and role-aware model routing (`4 Neon` + `XHigh` for deep planning/audits, `4 Hydrogen` + `High` default for everyday Q&A/comparisons/consults/writing, optional manual `4 Carbon` + `Low` override).
-- **Existing-Chrome-First (`browser_policy`)**: Reuses your open Chrome session without spawning surprise browser windows (`existing-only` / `existing-first` defaults).
-- **Context Reduction**: Dogfooded on core modules (~60K raw input tokens -> ~4K condensed tokens, ~55K single-pass tokens kept out of the coding session).
+Offload heavy repository reading, multi-document planning, blind code audits, deep research, and everyday technical reasoning from **Antigravity (AGY) CLI/IDE** (or Claude Code / terminal agents) to **Web Gemini** inside your existing Chrome session — or an optional local 4B sentinel (`127.0.0.1:11435`, `<= 10,000` chars, zero cloud tokens) — and return only condensed Markdown findings (roughly an order of magnitude smaller in our own dogfooding) so your coding agent stays fast and lean.
+
+## Table of Contents
+
+1. [Why `agy-gemini-bridge` & Verified Benchmarks](#1-why-agy-gemini-bridge--verified-benchmarks)
+2. [System Architecture & Diagrams](#2-system-architecture--diagrams)
+3. [2-Minute Quickstart & Dependencies](#3-2-minute-quickstart--dependencies)
+4. [Browser Modes, Chrome 147+ Setup & Execution Channels](#4-browser-modes-chrome-147-setup--execution-channels)
+5. [AGY CLI Plugin, Native MCP Tools, Slash Commands & Hook Lifecycle](#5-agy-cli-plugin-native-mcp-tools-slash-commands--hook-lifecycle)
+6. [Installation (`./install.sh`) & Full CLI Reference](#6-installation-installsh--full-cli-reference)
+7. [Configuration Reference (`guard.json` & Environment Variables)](#7-configuration-reference-guardjson--environment-variables)
+8. [Cross-Platform Support (Linux & macOS)](#8-cross-platform-support-linux--macos)
+9. [Troubleshooting](#9-troubleshooting)
+10. [Security & Privacy Guarantees](#10-security--privacy-guarantees)
+11. [Repository Module Map, Testing & Contributing](#11-repository-module-map-testing--contributing)
+12. [Docs & MIT License](#12-docs--mit-license)
 
 ---
 
-## 1. 2-Minute Quickstart
+## 1. Why `agy-gemini-bridge` & Verified Benchmarks
+
+Reading `3+` large files (`> 300` lines), exploring whole repositories, running blind audits, researching external docs, or iterating long RFCs directly inside an agent session inflates input context to **hundreds of thousands of tokens per step**, exhausting premium agent quota across multi-turn conversations.
+
+`agy-gemini-bridge` enforces **quota separation**:
+- **Execution Quota (AGY CLI/IDE)**: Surgical file edits (`agy-fast-cli`), targeted unit tests, and Git commits.
+- **Context & Reasoning Quota (Web Gemini / Local 4B)**: Whole-repo ingestion, multi-doc planning, blind audits, Deep Research, Canvas drafting, Python-sandbox CSV/log analysis, and everyday Q&A — returning only a condensed `03_ARCHIVE/<taskId>/<taskId>.result.md` summary back to AGY.
+
+### Snapshot 1: Blind Self-Audit (Dogfooding)
+
+Before tagging `v2.2.0`, `agy-gemini-bridge` ran a blind self-audit on its own codebase:
+
+| Metric | Measured Value |
+| :--- | ---: |
+| Offloaded Scope | Core Python modules (~200 KB of source) |
+| Raw Context Offloaded | ~60K tokens |
+| Condensed Audit Report Returned | ~14 KB (~4K tokens) |
+| **Context Compression** | **~15x smaller** |
+| **Single-Pass Input Saved** | **~55K tokens** |
+| Defects Caught | Multiple real defects, all resolved |
+
+### Snapshot 2: Auto-Trigger Recall Across Classifier Presets
+
+Backtested on several thousand real user prompts from private dogfooding history (with automated banners and subagent briefs filtered out):
+
+| Preset / Stage | Non-Trivial Recall | Behavior Profile |
+| :--- | ---: | :--- |
+| Initial Heuristics | ~14% | Initial single-pass keyword matching |
+| **`balanced`** *(default)* | **~33%** | Precision-first multi-signal intent + structural pressure scoring (~2.4x gain over initial heuristics) |
+| `proactive` | ~35% | Earlier triggering for multi-doc planning & action prompts with the same safety exemptions |
+
+---
+
+## 2. System Architecture & Diagrams
+
+### Diagram 1: System Architecture
+
+```mermaid
+flowchart TB
+    subgraph AGY["AGY CLI / IDE Host"]
+        HOOKS["5 Lifecycle Hooks: SessionStart, PreInvocation, PreToolUse, PostToolUse, Stop"]
+        MCP["4 Eager MCP Tools: bridge_autopilot, bridge_run, bridge_jobs, bridge_usage"]
+    end
+
+    subgraph CORE["Core Python 3.8+ Engine - Stdlib Only"]
+        GUARD["agy_guard.py - Trigger Engine 2.0 & Read Budget"]
+        AUTO["autopilot.py - Background Jobs & 3-Tier Routing"]
+        SAN["sanitizer.py - Exclusions & Secret Redaction"]
+        CLI["bridge.py / dx_ops.py - CLI, Pack, Relay, Setup, Doctor"]
+        ANA["analytics.py - Telemetry, Funnel & Zero-CDN HTML"]
+    end
+
+    subgraph BUS["7-Folder Relay Bus: ~/.local/share/agy-gemini-bridge/bridge_work"]
+        S0["00_STATE - LEASE.json, MANIFEST.json, .bridge.lock"]
+        S1["01_INBOX - Sanitized Task Briefs"]
+        S2["02_OUTBOX - .result.md or .partial.md"]
+        S3["03_ARCHIVE - Condensed Results & Assets"]
+        S4["04_SNAPSHOTS - Sanitized Code & Diffs"]
+        S5["05_SCHEDULED - Cloud Scheduled Templates"]
+        S6["06_GEM_SLOTS - 5 Fixed-ID Gem .txt Slots"]
+    end
+
+    subgraph CHANNELS["Execution Channels"]
+        C1["Existing Chrome via browser-harness or CDP"]
+        C2["Isolated Chrome CDP at 127.0.0.1:9222"]
+        C3["ego-browser / WarmPoolDaemon UDS Pool"]
+        C4["Local 4B Sentinel 127.0.0.1:11435 <= 10K chars"]
+        C5["Optional Google Drive Bus via rclone"]
+    end
+
+    HOOKS --> GUARD
+    MCP --> AUTO
+    GUARD --> AUTO
+    AUTO --> CLI
+    CLI --> SAN
+    CLI --> ANA
+    SAN --> BUS
+    CLI --> BUS
+    BUS --> CHANNELS
+    S6 -. "rclone copyto in-place" .-> C5
+```
+
+#### 7-Folder Relay Bus Layout
+
+Default local root: `~/.local/share/agy-gemini-bridge/bridge_work` (override via `AGY_GEMINI_BRIDGE_ROOT` or `--bridge-root`).
+
+| Folder | Contents & Purpose |
+| :--- | :--- |
+| `00_STATE/` | `PROTOCOL.md`, `LEASE.json` (`idle` / `agy` / `gemini`), `LEASES/<taskId>.json` (scoped parallel leases), `MANIFEST.json` (task ledger & `estimated_saved_tokens`), `sync_queue.jsonl`, `.bridge.lock` (`fcntl.flock`) |
+| `01_INBOX/` | `<taskId>.md` sanitized task briefs written by AGY (read-only for Web Gemini) |
+| `02_OUTBOX/` | `<taskId>.result.md` (atomic `.tmp` -> rename) or `<taskId>.partial.md` on mid-stream timeout, plus optional `<taskId>_assets/` |
+| `03_ARCHIVE/` | `<taskId>/<taskId>.result.md` and archived artifacts after `collect` / `run` / `watch` |
+| `04_SNAPSHOTS/` | `<repo>/` sanitized `SNAPSHOT.md` and `LATEST_DIFF.patch` (never raw `.git/` or secrets) |
+| `05_SCHEDULED/` | `SCHEDULED_TEMPLATES.md` for Web Gemini cloud Scheduled Actions |
+| `06_GEM_SLOTS/` | 5 fixed-filename `.txt` slots synced in-place via `rclone copyto` to keep Drive File IDs constant for one-time Gem binding (`01_PROTOCOL.txt`, `02_ACTIVE_TASK.txt`, `03_CODE_SNAPSHOT.txt`, `04_LATEST_DIFF.txt`, `05_CONTEXT_EXTRA.txt`; slots `02..05` reset on `collect` & `unlock`) |
+
+---
+
+### Diagram 2: End-to-End Request, Offload & Timeout Recovery Sequence
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant A as AGY CLI / IDE
+    participant G as Guard Hook
+    participant B as bridge.py / sanitizer.py
+    participant C as Chrome Relay
+    participant F as 7-Folder Bus
+
+    U->>A: Submit prompt (planning, audit, or everyday Q&A)
+    A->>G: PreInvocation event (JSON stdin)
+    G->>G: Trigger Engine 2.0 + session_ctx pressure check
+    G-->>A: Role-aware nudge (4 Neon/XHigh or 4 Hydrogen/High)
+    A->>B: bridge_run or agy-bridge run (project, files, diff)
+    B->>B: sanitizer.py strips secrets, host paths & binary files
+    B->>F: Acquire scoped lease & write 01_INBOX + 04_SNAPSHOTS
+    B->>C: Activate owned tab, select model/thinking, upload sequentially
+
+    alt Normal Completion
+        C->>C: Stream DOM Markdown in 20 KiB chunks
+        C-->>B: Complete Markdown response
+        B->>F: Write 02_OUTBOX/<taskId>.result.md atomically -> collect to 03_ARCHIVE
+    else Mid-Stream Timeout (WebRelayTimeoutError)
+        C-->>B: Raise WebRelayTimeoutError with partial Markdown & chat_url
+        B->>F: Save partial output to 02_OUTBOX/<taskId>.partial.md
+        Note over U,F: Recover via Export to Docs + pull-doc --latest --collect OR Copy + submit --clipboard
+    end
+
+    B-->>A: Return condensed result path & summary
+    A->>F: Read ONLY 03_ARCHIVE/<taskId>/<taskId>.result.md
+    A->>U: Apply surgical edits, run targeted tests & commit
+```
+
+---
+
+### Diagram 3: Trigger Engine 2.0 Decision & Role Routing
+
+```mermaid
+flowchart TD
+    IN["Raw User Prompt"] --> UNWRAP["Unwrap USER_REQUEST blocks & Markdown blockquotes"]
+    UNWRAP --> L0{"Layer-0 Exemptions: WORKER_BRIEF, AUTOMATED_BANNER, OVERRIDE, TRIVIAL_LOCAL, slash cmd?"}
+    L0 -- "Yes" --> SKIP["No Nudge - Local Execution"]
+    L0 -- "No" --> CLAUSE["Split clauses - zero pure LOCAL_GIT_ONLY clauses & negated clauses"]
+    CLAUSE --> SCORE["Weighted intent scoring across clauses and whole prompt"]
+    SCORE --> BONUS["Add structural and session read-pressure signals"]
+    BONUS --> SENS{"Apply trigger_sensitivity threshold"}
+    SENS -- "conservative" --> TIER
+    SENS -- "balanced" --> TIER
+    SENS -- "proactive" --> TIER
+    SENS -- "Below threshold or pure light edit anchor" --> SKIP
+
+    TIER{"Matched Tier & Intent"}
+    TIER -- "repo_planning / architecture / blind-audit / heavy" --> NEON["Tier 1: 4 Neon / XHigh - 2-doc budget if repo_planning"]
+    TIER -- "everyday Q&A / open_consult_everyday / execution writing" --> HYDRO["Tier 2: 4 Hydrogen / High - Default everyday & prose/code"]
+    TIER -- "Optional manual override" --> CARBON["Tier 3: 4 Carbon / Low - Fast conceptual Q&A"]
+
+    NEON --> POLICY{"Check browser_policy"}
+    HYDRO --> POLICY
+    CARBON --> POLICY
+    POLICY -- "existing-only / existing-first" --> NUDGE["Nudge-Only PreInvocation - Zero background Chrome spawn"]
+    POLICY -- "warm-pool + live daemon + safe everyday" --> BG["Speculative background pre-dispatch via WarmPoolDaemon"]
+```
+
+#### Role-Aware 3-Tier Routing & `trigger_sensitivity` Presets
+
+| Tier | Model & Thinking | Default Timeout | Scope |
+| :--- | :--- | ---: | :--- |
+| **Deep Plan & Audit** | `4 Neon` / `XHigh` *(falls back `XHigh -> Extra High -> High` in Web Gemini UI)* | `240s` | `repo_planning` across resolved `files=[...]`, `architecture`, `blind-audit`, `--files`, `--diff`, and concise final verdicts |
+| **Everyday & Execution** *(default)* | `4 Hydrogen` / `High` | `240s` | Everyday Q&A, comparisons, `open_consult_everyday`, `research` (without `files`/`diff`), `content-draft`, `design-canvas`, `data-analysis` |
+| **Lightweight Manual Override** | `4 Carbon` / `Low` | `180s` | Optional manual override (`--model "4 Carbon"`) for fast conceptual Q&A |
+
+| `trigger_sensitivity` | Behavior |
+| :--- | :--- |
+| `conservative` | Triggers only on explicit offload requests or the heaviest prompts; skips inferred everyday triggers |
+| **`balanced`** *(default)* | Precision-first calibration for multi-doc planning, architecture audits, and everyday technical consults |
+| `proactive` | Earlier triggering for planning and action-heavy prompts while preserving Layer-0 & light-edit exemptions |
+
+---
+
+## 3. 2-Minute Quickstart & Dependencies
 
 Get your first working offload in 4 commands:
 
@@ -27,185 +222,288 @@ agy-bridge doctor
 agy-bridge run "Explain this repo" --project .
 ```
 
-If `~/.local/bin` is not on your `PATH`, `./install.sh` prints the exact `export PATH="$HOME/.local/bin:$PATH"` line to run.
+If `~/.local/bin` is not on your `PATH`, `./install.sh` prints the exact `export PATH="$HOME/.local/bin:$PATH"` line to add to your shell profile.
 
-### Dependencies at a Glance
+### Dependencies Matrix
 
 | Capability | Requirement | Notes |
 | :--- | :--- | :--- |
-| Core CLI (`setup`, `doctor`, `pack`, `submit`, `collect`, `analytics`, `guard`) & local `:11435` | **Python 3.8+** only | Zero third-party Python packages, zero Node.js, zero `rclone` needed |
-| Automated Web Gemini relay (`--mode cdp` / `--mode browser-harness`) | **Playwright** (`pip install playwright`) or **`browser-harness`** | Needed for automated browser driving; `--mode bundle` works with zero browser deps |
-| Cross-machine Drive bus & `pull-doc` | **`rclone`** (optional) | Only needed when passing `--remote` or `--with-drive` |
+| Core CLI (`setup`, `doctor`, `pack`, `submit`, `collect`, `analytics`, `guard`, `usage`) & local `:11435` | **Python 3.8+** only | Pure stdlib; zero third-party Python packages, zero Node.js, zero `rclone` needed |
+| Automated Web Gemini relay (`--mode browser-harness` / `--mode cdp`) | **`browser-harness`** or **Playwright** (`pip install playwright`) | Needed for automated browser driving; `--mode bundle` works with zero browser dependencies |
+| Warm Ego Lite Tab Pool (`--mode ego-browser` / `daemon`) | **`ego-browser`** (Ego Lite v2.2.1+) | Optional; only used when `browser_policy=warm-pool` or `--mode ego-browser` |
+| Cross-machine Drive bus (`06_GEM_SLOTS/`) & `pull-doc` | **`rclone`** (optional) | Only needed when passing `--remote`, `--with-drive`, `pull-doc`, or `mount` |
 
 ---
 
-## 2. Choose Your Browser Mode: Reuse Existing Chrome vs. Isolated Chrome
-
-| Option | How to Enable | Why Choose It |
-| :--- | :--- | :--- |
-| **Reuse Existing Chrome** *(Zero Extra Windows)* | In Chrome 147+, open `chrome://inspect/#remote-debugging` and turn on remote debugging (with `browser-harness` or `pip install playwright`). With `browser-harness`, run `agy-bridge browser connect --wait-allow 60` once and click **Allow**. | Keeps your existing Google login and tabs untouched; opens and closes only its own task tab; serialized via an inter-process `browser_harness.lock` so concurrent runs never collide. |
-| **Isolated Chrome** (`agy-bridge browser start`) | Run `agy-bridge browser start` (requires Playwright) and sign into `https://gemini.google.com/app` once in `~/.config/agy-gemini-bridge/chrome-profile` (`127.0.0.1:9222`). | Works immediately with Playwright alone; zero Chrome 147+ per-connection Allow popups; `browser stop` closes only the dedicated bridge window. |
+## 4. Browser Modes, Chrome 147+ Setup & Execution Channels
 
 ### Persistent `browser_policy` Controls
 
-Set `browser_policy` during `./install.sh --browser-policy ...`, `agy-bridge setup --browser-policy ...`, or anytime via `agy-bridge guard browser-policy <policy>` (persisted in `~/.config/agy-gemini-bridge/guard.json`, overridable with `AGY_BRIDGE_BROWSER_POLICY` or `AGY_BRIDGE_NO_LAUNCH=1`):
+Set during `./install.sh --browser-policy ...`, `agy-bridge setup --browser-policy ...`, or anytime via `agy-bridge guard browser-policy <policy>` (persisted in `~/.config/agy-gemini-bridge/guard.json`; overridable via `AGY_BRIDGE_BROWSER_POLICY` or `AGY_BRIDGE_NO_LAUNCH=1`):
 
 | Policy | Behavior | Warm `EgoBrowser` Daemon | Best For |
 | :--- | :--- | :--- | :--- |
-| **`existing-only`** | Reuses your already-running Chrome (`browser-harness` / CDP) only; forbids launching isolated Chrome/`ego-browser` | Blocked (`auto_warm_daemon=False`) | Users with Chrome already open (`./install.sh` `auto` picks this whenever Chrome or `browser-harness` is detected) |
-| **`existing-first`** *(default)* | Prefers existing Chrome (`browser-harness` / CDP) first; falls back only if requested and no existing Chrome is available | Off (`auto_warm_daemon=False`) | Safe cross-machine default when Chrome may not be running yet |
-| **`warm-pool`** | Enables persistent `WarmPoolDaemon` pre-warmed tabs for sub-second background dispatch | Opt-in (`auto_warm_daemon=True`) | High-frequency unattended `/bridge on` background offload |
+| **`existing-only`** | Reuses your already-running Chrome (`browser-harness` / CDP) only; forbids launching isolated Chrome or `ego-browser` | Blocked (`auto_warm_daemon=False`) | Users with Chrome open (`./install.sh --browser-policy auto` selects this when Chrome or `browser-harness` is detected) |
+| **`existing-first`** *(default)* | Prefers existing Chrome (`browser-harness` / CDP) first; `PreInvocation` stays nudge-only with zero background Chrome launches | Off (`auto_warm_daemon=False`) | Safe cross-machine default when Chrome may not be running yet |
+| **`warm-pool`** | Enables persistent `WarmPoolDaemon` pre-warmed tabs and speculative background pre-dispatch for safe everyday prompts | Opt-in (`auto_warm_daemon=True`) | High-frequency unattended `/bridge on` background offload |
+
+### Chrome 147+ Existing-Browser Setup (`browser-harness` & CDP)
+
+1. In Chrome 147+, open `chrome://inspect/#remote-debugging` and enable remote debugging.
+2. Inspect channel state (read-only): `agy-bridge browser status`.
+3. If `browser-harness` reports `browser_ready: false`, `permission_blocked`, or HTTP `403`, authorize once:
+   ```bash
+   agy-bridge browser connect --wait-allow 60
+   ```
+   Click **Allow** in Chrome; `browser-harness` retains the authorized connection (`ready_for_relay=true`). Concurrent runs serialize safely via `fcntl.flock` on `browser_harness.lock`.
+4. **Isolated CDP Alternative**: Run `agy-bridge browser start` (requires Playwright) to launch a dedicated profile at `~/.config/agy-gemini-bridge/chrome-profile` (`0700`, `127.0.0.1:9222`) with zero per-connection Allow popups. `agy-bridge browser stop` closes only that dedicated window.
+
+### Execution Channels & `--mode auto` Waterfall
+
+When `--mode auto` is selected, `select_auto_mode()` resolves channels in strict order:
+1. **`browser-harness`**: Reuses attached Chrome via persistent authorized daemon (`daemon_alive` or `chrome_running`); inherits `/app` or `/u/<n>/app`, foregrounds only its owned task tab via `activate_tab()`, uploads attachments sequentially, reads DOM Markdown in `20 KiB` chunks, and closes only its owned tab in `finally:`.
+2. **`cdp`**: Direct Playwright CDP via Chrome 147+ loopback `DevToolsActivePort` (including HTTP `404` fallback from `/json/version`) or isolated `127.0.0.1:9222`. If `--reuse-existing` or `--no-launch` is active and neither `browser-harness` nor existing CDP is usable, `--mode auto` fails closed without launching Chrome.
+3. **`ego-browser`**: Ego Lite runtime (`WarmPoolDaemon` UDS pool or single-shot), supporting multi-file `--attach` and `--tool-mode create_image` asset capture (`02_OUTBOX/<taskId>_assets/`).
+4. **`local-llm`**: Loopback `http://127.0.0.1:11435/v1/chat/completions` (`MAX_LOCAL_LLM_PROMPT_CHARS = 10000`, rejects `--attach`, zero cloud tokens).
+5. **`bundle`**: Exports a sanitized prompt/snapshot bundle into `01_INBOX/` and `04_SNAPSHOTS/` with zero browser dependencies.
+
+### Data-Plane Transports & `06_GEM_SLOTS/`
+
+- **`--transport inline`**: Zero-upload fast inline injection for payloads `<= 24 KiB` (`AGY_BRIDGE_INLINE_BYTES=24576`).
+- **`--transport bundle`**: Merges multi-file sanitized text context into a single upload bundle (`.md`/`.markdown` inputs are staged as temporary `.txt` copies and cleaned in `finally:`).
+- **`--transport github-mcp`**: Inspects the Git repo via `github_mcp.py` (failing closed on excluded secrets or dirty/non-GitHub state unless `--sync-repo` is passed), connects Web Gemini to `https://api.githubcopilot.com/mcp/` at the pinned commit SHA, and returns via `dom` (default) or an isolated `agy-bridge/<taskId>` branch + Draft PR (`--writeback github`, inspectable via `agy-bridge github-pull`).
+- **`06_GEM_SLOTS/` + Drive (`pull-doc` / `submit --clipboard`)**: Keeps Google Drive File IDs constant across runs via `rclone copyto` for one-time `AGY-Bridge-Auditor` Gem binding, then returns results via Web Gemini **Export to Docs** -> `agy-bridge pull-doc --task-id <taskId> --latest --collect` (verifying `MimeType == "application/vnd.google-apps.document"` and `# Result: <taskId>`) or **Copy** -> `agy-bridge submit --task-id <taskId> --clipboard`.
 
 ---
 
-## 3. Architecture & Core Workflow
+## 5. AGY CLI Plugin, Native MCP Tools, Slash Commands & Hook Lifecycle
 
-Reading 3+ large files, exploring whole repositories, running blind code audits, performing web research, analyzing CSV/logs, or iterating long RFCs directly inside AGY CLI inflates input context to **hundreds of thousands of tokens per step**, burning agent quota across multi-turn conversations.
+For AGY CLI skill auto-discovery (`~/.agents/skills`), **`agy >= 1.5.16`** is recommended (pass `--legacy-skill` for older builds). For native eager MCP tools and `/bridge` slash routing, **`agy >= 1.5.22`** is recommended.
 
-`agy-gemini-bridge` separates **execution quota** (AGY CLI: surgical edits, tests, Git) from **heavy context quota** (Web Gemini Pro/Ultra or local 4B `0`-cloud-token sentinel) over a 7-folder local/optional-Drive relay bus:
+### Native Eager MCP Tools (`plugins/agy-gemini-bridge/scripts/mcp_server.py`)
 
-```text
-+-------------------------------------------------------------------------+
-|               AGY CLI / IDE (Surgical Edits, Tests, Git)                |
-|  - Gate: >=3 large files (>300 lines) / audits / research -> offload    |
-|  - Reads ONLY condensed 03_ARCHIVE/<taskId>/<taskId>.result.md          |
-+------------------------------------+------------------------------------+
-                                     |
-        local fast-path / optional   | 00_STATE/{LEASE.json,.bridge.lock}
-        rclone Drive sync            v
-+-------------------------------------------------------------------------+
-|        7-Folder Relay Bus (optional Drive sync: gdrive:AGY_GEMINI_BRIDGE)|
-|  Local root: ~/.local/share/agy-gemini-bridge/bridge_work               |
-|  00_STATE/      PROTOCOL.md, LEASE.json, MANIFEST.json, .bridge.lock    |
-|  01_INBOX/      <taskId>.md (sanitized task brief, AGY -> Web read-only)|
-|  02_OUTBOX/     <taskId>.result.md (or <taskId>.partial.md on timeout)  |
-|  03_ARCHIVE/    <taskId>/ (archived task + condensed result)            |
-|  04_SNAPSHOTS/  <repo>/ (sanitized SNAPSHOT.md & LATEST_DIFF.patch)     |
-|  05_SCHEDULED/  SCHEDULED_TEMPLATES.md (cloud Scheduled Actions)        |
-|  06_GEM_SLOTS/  5 fixed-File-ID .txt slots (rclone copyto in-place):    |
-|                 01_PROTOCOL.txt, 02_ACTIVE_TASK.txt,                    |
-|                 03_CODE_SNAPSHOT.txt, 04_LATEST_DIFF.txt,               |
-|                 05_CONTEXT_EXTRA.txt (02..05 reset on collect/unlock)   |
-+--------+---------------------------+---------------------------+--------+
-         |                           |                           |
-         v                           v                           v
- [Existing Chrome Relay]     [Optional Drive Bus]        [Local 4B Sentinel]
- - --mode browser-harness    - 06_GEM_SLOTS/ Gem binding http://127.0.0.1:11435
-   (flocked, own tab)        - Export to Docs -> pull-doc <= 10,000 chars guard
- - --mode cdp                - Copy -> submit --clipboard 0 cloud tokens
-```
+| MCP Tool Name | Purpose | Key Parameters |
+| :--- | :--- | :--- |
+| `mcp_agy-gemini-bridge_bridge_autopilot` | Control Autopilot, guard mode, warm pool, sensitivity & browser policy | `action` (`on`, `off`, `status`, `enforce`, `advisory`, `sensitivity`, `daemon_start`, `daemon_stop`, `daemon_reset`), `everyday`, `background_dispatch`, `warm_daemon`, `browser_policy`, `trigger_sensitivity`, `stop_daemon` |
+| `mcp_agy-gemini-bridge_bridge_run` | Offload prompt/files/diff to Web Gemini or `:11435` | `prompt` *(required)*, `title`, `task_type` (`research`, `architecture`, `blind-audit`, `data-analysis`, `design-canvas`, `content-draft`), `project`, `files`, `diff`, `from_brain`, `model`, `thinking`, `mode`, `transport`, `background`, `reuse_existing`, `no_launch`, `timeout_seconds`, `trigger_id`, `decision_id`, `role` |
+| `mcp_agy-gemini-bridge_bridge_jobs` | Inspect, wait on, or cancel async jobs; export brain handoff | `action` (`list`, `status`, `wait`, `cancel`, `handoff`), `job_id`, `status_filter`, `limit`, `timeout_seconds`, `from_brain`, `project`, `out_path` |
+| `mcp_agy-gemini-bridge_bridge_usage` | Query invocations, token spend, `1x`/`4x` savings & funnel | `days` (`14` default, `0` = all-time), `today`, `model`, `channel`, `task_type`, `include_synthetic`, `format` (`summary` \| `json`) |
 
-### Measured Impact (Dogfooding Snapshot)
+### Slash Commands
 
-Before tagging `v2.2.0`, `agy-gemini-bridge` ran a blind self-audit on its own codebase:
+- `/bridge` or `/agy-gemini-bridge` (`on`, `off`, `enforce`, `status`, `usage`, `jobs`, `handoff`, or `<prompt>`): Dispatches a single native eager MCP call without chaining redundant parallel status calls.
+- `/bridge-usage` (`today`, `<days>`, `all`, `json`): Immediately calls `mcp_agy-gemini-bridge_bridge_usage` to render terminal telemetry.
 
-| Metric | Measured Value |
-| :--- | ---: |
-| Offloaded Scope | Core Python modules (~200 KB of source) |
-| Raw Context Offloaded | ~60K tokens |
-| Condensed Audit Report Returned | ~14 KB (~4K tokens) |
-| **Context Compression** | **~15x smaller** |
-| **Single-Pass Input Saved** | **~55K tokens** |
-| Defects Caught | Multiple real defects, all resolved |
+### 5-Hook Lifecycle (`plugins/agy-gemini-bridge/hooks.json` -> `agy_guard.py`)
+
+| Hook Event | Timeout | Behavior |
+| :--- | ---: | :--- |
+| `SessionStart` | `3s` | Probes `DevToolsActivePort`, `browser-harness`, `ego-browser`, `rclone`, and `:11435` into per-workspace `env_<hash>.json` (using zero-`Popen` native `libSystem`/`libproc` on macOS); optionally warms pool under `warm-pool` policy and injects autopilot status banner |
+| `PreInvocation` | `3s` | Evaluates the Trigger Engine classifier with a single-I/O session read-pressure check; injects role-aware nudge (`existing-only`/`existing-first` stay strictly nudge-only) or speculative pre-dispatch (`warm-pool` only); logs funnel telemetry |
+| `PreToolUse` | `3s` | Deduplicates normalized read paths (`read_file`, `Read`, `mcp_agy-fast_fast_read_slices`, `view_file`); enforces `2`-doc offload threshold during `repo_planning` and `>= 3` distinct large files (`> 300` lines) or `2,000` lines / `100 KiB` cumulative read budget (`soft`/`hard`) in `advisory`/`enforce` modes |
+| `PostToolUse` | `3s` | Tracks `run_command`/`Bash` and `bridge_run`/`bridge_jobs` MCP completions, marks episodes `in_progress` or `collected` when reading `03_ARCHIVE/<taskId>/<taskId>.result.md`, and delivers any pending post-tool soft nudge |
+| `Stop` | `4s` | Audits session state (`collected`, `pack_or_relay_uncollected`, or `not_applicable`) and logs `stop_audit` funnel telemetry |
 
 ---
 
-## 4. Installation, AGY CLI Integration & Installer Flags
+## 6. Installation (`./install.sh`) & Full CLI Reference
 
-- **Standalone CLI (`agy-bridge`)**: Works with **Python 3.8+** alone (no `agy` required).
-- **AGY CLI skill auto-discovery**: `agy >= 1.5.16` auto-discovers `~/.agents/skills/` (pass `--legacy-skill` on older versions).
-- **AGY CLI native MCP autopilot (`agy >= 1.5.22`)**: Enables `/bridge`, `/bridge-usage`, and eager MCP tools (`autopilot`, `run`, `jobs`, `usage`). Restart or resume (`agy -r <conversation-id>`) after installing so running sessions reload hooks and skills.
+### `./install.sh` Options
 
 ```bash
 ./install.sh [OPTIONS]
-  --prefix <dir>              Install agy-bridge & bridge-usage into <dir>/bin (default: ~/.local)
+  --prefix <dir>              Install agy-bridge & bridge-usage symlinks into <dir>/bin (default: ~/.local)
   --mode <mode>               Guard mode: advisory | shadow | enforce | off (default: advisory)
   --browser-policy <policy>   auto | existing-only | existing-first | warm-pool (default: auto)
-  --legacy-skill              Also link ~/.gemini/config/skills/agy-gemini-bridge
-  --systemd                   Install & enable systemd --user telemetry timer (Linux only)
+  --legacy-skill              Also symlink ~/.gemini/config/skills/agy-gemini-bridge
+  --systemd                   Install & enable systemd --user units (Linux only)
   --with-drive                Initialize optional rclone Google Drive bus during setup
   --offline                   Skip live HTTPS reachability check during post-setup doctor
-  --force                     Back up & replace conflicting symlinks and update mode in guard.json
+  --force                     Back up & replace conflicting symlinks/files and update guard.json mode
   --dry-run                   Preview all actions without modifying disk
   --uninstall                 Remove repo-owned CLI/plugin/skill symlinks (preserves archives & guard.json)
+  -h, --help                  Show help message
 ```
 
----
+### Full CLI Reference (All 27 `agy-bridge` Subcommands + `bridge-usage`)
 
-## 5. Command Reference
+Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--remote <rclone_remote>`, `--no-sync`. Standalone telemetry wrapper: `bridge-usage` (alias for `agy-bridge usage`).
 
-Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--remote <rclone_remote>`, `--no-sync`.
-
-| Command | Purpose & Key Flags |
-| :--- | :--- |
-| `setup` | One-command setup: initialize local bus, link plugin/skills, write `browser_policy` and `trigger_sensitivity` to `guard.json`, and run `doctor` (`--mode`, `--browser-policy`, `--trigger-sensitivity`, `--with-drive`, `--legacy-skill`, `--offline`, `--dry-run`, `--force`, `--json`) |
-| `doctor` | Strictly read-only health check (never spawns a browser or writes cache/funnel files): Python, `PATH`, AGY plugin/MCP/skill/version, `guard.json` policy (`mode`, `browser_policy`, `sensitivity`, `hook` latency), browser channels, and live `gemini.google.com/app` check (`--offline`, `--workspace`, `--timeout`, `--cdp-url`, `--json`) |
-| `run` / `ask` | Fast path: `agy-bridge run "Prompt" [--project .] [--files ...]` (or `--title` + `--instructions`), sanitizes, relays, archives, and releases scoped lease (`--mode`, `--transport`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
-| `fanout` | Parallel batch of task specs across tabs/channels (`--specs`, `--concurrency`, `--mode`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
-| `autopilot` | Toggle persistent background autopilot (`on \| off \| status`, `--mode`, `--no-warm`, `--stop-daemon`) |
-| `jobs` | Inspect, wait for, or cancel background autopilot jobs (`list \| status \| wait \| cancel`, `--job-id`, `--timeout`) |
-| `usage` | Query bridge invocations, token consumption, AGY savings, and trigger funnel (`bridge-usage`; `--days`, `--today`, `--json`) |
-| `handoff` | Extract sanitized `<=24 KiB` `HANDOFF.md` from an AGY brain session (`--from-brain`, `--project`, `--out`) |
-| `browser` | Inspect, authorize existing Chrome (`connect`), or manage isolated Chrome CDP profile: `start \| status \| connect \| stop` (`--wait-allow`, `--devtools-active-port-file`, `--cdp-url`) |
-| `guard` | Manage `agy-guard`: `status`, `funnel`, `mode`, `browser-policy <existing-only\|existing-first\|warm-pool>`, `sensitivity <conservative\|balanced\|proactive>`, `everyday <on\|off>`, `install`, `uninstall`, `doctor`, `test-prompt`, `reset-env` |
-| `init` / `status` / `unlock` | Initialize 7-folder bus, inspect `LEASE.json`/`MANIFEST.json`, or force-reset `LEASE.json` |
-| `pack` / `relay` / `collect` | Explicit multi-step bus lifecycle (`01_INBOX` -> relay -> `02_OUTBOX` -> `03_ARCHIVE`) |
-| `pull-doc` / `submit` / `watch` | Pull Export-to-Docs Markdown, submit clipboard/file output, or poll `02_OUTBOX/` |
-| `stats` / `analytics` | Print `MANIFEST.json` totals or generate Before/After JSON/Markdown/HTML/`x-thread` reports |
-| `mount` / `umount` | Optional `rclone mount --daemon` / unmount helper (`--dir <path>`) |
-
-### Trigger Engine v2.7.0 & Role-Aware Model Routing
-
-`agy-guard` (`v2.7.0`, Trigger Engine 2.0) scores the **whole prompt across clauses** (after unwrapping `<USER_REQUEST>` blocks and Markdown blockquotes, while exempting Swarm/subagent/daemon worker briefs and pure `LOCAL_GIT_ONLY_RE` clauses) and combines weak/strong lexical signals, structural cues, and session-context pressure:
-
-- **Cross-Clause `repo_planning`, Structural & Session-Context Signals**: Evaluates prompt clauses together with structural complexity and active session read/planning pressure to trigger deep offload (`4 Neon` / `XHigh`) for multi-document planning and everyday consult routing (`4 Hydrogen` / `High`), while deduplicating repeated reads of the same file.
-- **Tunable `trigger_sensitivity`**: Configure via `agy-bridge setup --trigger-sensitivity <level>`, `agy-bridge guard sensitivity <level>`, or `AGY_BRIDGE_TRIGGER_SENSITIVITY`:
-  - `conservative`: Triggers only on explicit offload requests or the heaviest prompts, suppressing inferred everyday triggers.
-  - `balanced` *(default)*: Precision-first calibration for daily engineering, architecture, and planning workflows.
-  - `proactive`: Catches multi-doc planning and action-heavy prompts earlier while preserving trivial, override, Swarm brief, and single-file line-edit exemptions.
-- **Safe `existing-only` Nudge-Only `PreInvocation`**: Under `browser_policy` `existing-only` or `existing-first`, `PreInvocation` hooks never spawn background Chrome or `WarmPoolDaemon` jobs (eliminating background Chrome contention) and render role-aware nudges explaining that attached Chrome is reused only when invoked. Background pre-dispatch runs only when `browser_policy == "warm-pool"` with a live daemon.
-- **Inspect & Diagnose**: Test any prompt read-only with `agy-bridge guard test-prompt "<prompt>"` (returns clauses, signals, penalties, `repo_planning`, `recommended_model`, `dispatch_decision`, and `rendered_nudge`) and check readiness with `agy-bridge doctor`.
-
-| Tier | Default Model & Thinking | Recommended Scope |
+| Command | Category | Purpose & Key Flags |
 | :--- | :--- | :--- |
-| **Deep Plan & Audit** | `model="4 Neon", thinking="XHigh"` *(falls back to `High` if `XHigh` is unavailable in Web Gemini UI)* | Use **ONLY** for deep planning (`architecture`, `repo_planning` across resolved `files=[...]`), heavy multi-file/diff audits (`blind-audit`, `--files`, `--diff`), and concise final review verdicts |
-| **Everyday Q&A & Code/Prose Execution** | `model="4 Hydrogen", thinking="High"` | Built-in default for everyday Q&A, comparisons, explanations (`research` without `files`/`diff`), code generation, content drafting, canvas design, and data analysis (`content-draft`, `design-canvas`, `data-analysis`) |
-| **Lightweight Manual Override** | `model="4 Carbon", thinking="Low"` | Optional manual override for lightweight fast everyday Q&A (`--model "4 Carbon"`) |
+| `setup` | DX & Setup | One-command setup: link plugin/skills, set `browser_policy` & `trigger_sensitivity` in `guard.json`, init local bus, run `doctor` (`--mode`, `--browser-policy`, `--trigger-sensitivity`, `--with-drive`, `--legacy-skill`, `--offline`, `--dry-run`, `--force`, `--workspace`, `--json`) |
+| `doctor` | DX & Setup | Strictly read-only diagnostics (never spawns Chrome or writes cache/funnel files): Python, `PATH`, AGY plugin/MCP/skills/version lockstep, `guard.json`, browser channels, live Gemini reachability (`--offline`, `--workspace`, `--timeout`, `--cdp-url`, `--json`) |
+| `run` | Fast Path | Single-process offload: `agy-bridge run "Prompt" [--project .] [--files ...]` (`--title`, `--type`, `--diff`, `--from-brain`, `--model`, `--thinking`, `--mode`, `--transport`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
+| `ask` | Fast Path | Ergonomic alias for `run` with identical fast-path sanitize, relay, archive, and scoped lease handling |
+| `fanout` | Fast Path | Parallel batch execution across warm pool tabs with per-task scoped leases (`--specs`, `--concurrency`, `--mode`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
+| `daemon` | Fast Path | Manage persistent `WarmPoolDaemon` (`start`, `status`, `stop`, `reset`) |
+| `autopilot` | Autopilot | Toggle persistent background autopilot (`on`, `off`, `status`, `--mode`, `--no-warm`, `--stop-daemon`) |
+| `jobs` | Autopilot | Inspect, wait for, or cancel async background jobs (`list`, `status`, `wait`, `cancel`, `--job-id`, `--timeout`) |
+| `handoff` | Session Bridge | Extract sanitized `<= 24 KiB` `HANDOFF.md` from Antigravity brain session (`--from-brain`, `--project`, `--out`) |
+| `usage` | Telemetry | Query invocations, Bridge token spend, `1x`/`4x` AGY savings, latency & auto-trigger funnel (`--days`, `--today`, `--model`, `--channel`, `--include-synthetic`, `--json`) |
+| `analytics` | Telemetry | Generate Before/After JSON, Markdown, Zero-CDN HTML dashboard (`--html-out`), and X-thread drafts (`--days`, `--format`, `--refresh`, `--init-baseline`) |
+| `stats` | Telemetry | Print `MANIFEST.json` cumulative offloaded tasks and token savings summary |
+| `guard` | Guard Ops | Manage `agy-guard`: `status`, `funnel`, `mode`, `browser-policy`, `sensitivity`, `everyday`, `install`, `uninstall`, `doctor`, `test-prompt`, `reset-env` |
+| `browser` | Browser | Inspect, authorize Chrome 147+ (`connect --wait-allow 60`), or manage isolated `:9222` Chrome (`start`, `status`, `connect`, `stop`, `--devtools-active-port-file`, `--cdp-url`) |
+| `init` | Relay Bus | Initialize 7-folder bus locally and optionally on Drive |
+| `status` | Relay Bus | Inspect `LEASE.json`, `MANIFEST.json`, `01_INBOX/`, and `02_OUTBOX/` |
+| `unlock` | Relay Bus | Force-reset `LEASE.json` to `idle` and reset `06_GEM_SLOTS/` (`02..05`) |
+| `pack` | Relay Bus | Sanitize repo/files/diff/extra-context, acquire lease, write `01_INBOX/` + `04_SNAPSHOTS/` + `06_GEM_SLOTS/` (`--type`, `--title`, `--project`, `--files`, `--diff`, `--extra-context`, `--synthetic`) |
+| `relay` | Relay Bus | Execute or export packed task via `auto`, `browser-harness`, `cdp`, `ego-browser`, `local-llm`, or `bundle` (`--attach`, `--upload-timeout`, `--debug-upload`, `--inline-small-attachment-fallback`) |
+| `submit` | Relay Bus | Atomically write external Markdown reply into `02_OUTBOX/<taskId>.result.md` (`--clipboard`, `--file -`, `--file <path>`) |
+| `pull-doc` | Relay Bus | Export Web Gemini Google Doc (`MimeType == application/vnd.google-apps.document`) as Markdown with `# Result: <taskId>` header check (`--latest`, `--doc-name`, `--collect`, `--allow-unmatched-header`) |
+| `collect` | Relay Bus | Verify `02_OUTBOX/` result, archive to `03_ARCHIVE/<taskId>/`, update `MANIFEST.json` & telemetry, reset Gem slots, release matching `LEASE.json` |
+| `watch` | Relay Bus | Poll `02_OUTBOX/` and auto-collect completed results (`--interval`, `--once`) |
+| `sync-worker` | Drive Sync | Inspect or flush asynchronous Drive `00_STATE/sync_queue.jsonl` (`status`, `run-once`) |
+| `github-pull` | GitHub MCP | Fetch and inspect an isolated `agy-bridge/<taskId>` GitHub MCP writeback branch |
+| `mount` | Drive Mount | Mount Drive bus locally via `rclone mount --daemon` (`--dir <path>`) |
+| `umount` | Drive Mount | Unmount local Drive bus mount (`--dir <path>`) |
 
 ---
 
-## 6. Troubleshooting
+## 7. Configuration Reference (`guard.json` & Environment Variables)
+
+### `~/.config/agy-gemini-bridge/guard.json` Schema
+
+```json
+{
+  "autopilot": true,
+  "mode": "advisory",
+  "browser_policy": "existing-first",
+  "trigger_sensitivity": "balanced",
+  "everyday_auto": true,
+  "background_dispatch": true,
+  "auto_warm_daemon": false,
+  "default_everyday_model": "4 Hydrogen",
+  "default_everyday_thinking": "High",
+  "default_execution_model": "4 Hydrogen",
+  "default_execution_thinking": "High",
+  "default_heavy_model": "4 Neon",
+  "default_heavy_thinking": "XHigh",
+  "max_concurrent_bg_jobs": 2,
+  "bg_dispatch_max_chars": 4000,
+  "warn_once_deny": false,
+  "extra_whitelist_segments": [],
+  "thresholds": {
+    "cum_lines_soft": 1200,
+    "cum_lines_hard": 2000,
+    "cum_bytes_soft": 61440,
+    "cum_bytes_hard": 102400,
+    "per_file_slice_promote_lines": 400
+  }
+}
+```
+
+### Key Environment Variables
+
+| Variable | Effect |
+| :--- | :--- |
+| `AGY_GEMINI_BRIDGE_ROOT` / `AGY_BRIDGE_ROOT` | Override local `bridge_work` root (`AGY_GEMINI_BRIDGE_ROOT` takes precedence) |
+| `AGY_GEMINI_BRIDGE_REMOTE` | Override `rclone` remote (default `gdrive:AGY_GEMINI_BRIDGE`) |
+| `AGY_BRIDGE_TELEMETRY_DIR` | Override telemetry directory (default `<bridge_root>.parent/telemetry`) |
+| `AGY_BRIDGE_GUARD_MODE` | Override `guard.json` mode (`off`, `shadow`, `advisory`, `enforce`) |
+| `AGY_BRIDGE_BROWSER_POLICY` | Override `browser_policy` (`existing-only`, `existing-first`, `warm-pool`) |
+| `AGY_BRIDGE_TRIGGER_SENSITIVITY` | Override `trigger_sensitivity` (`conservative`, `balanced`, `proactive`) |
+| `AGY_BRIDGE_NO_LAUNCH` | Set `1` to force `existing-only` and forbid launching any Chrome / `WarmPoolDaemon` |
+| `AGY_BRIDGE_AUTOPILOT` / `AGY_BRIDGE_EVERYDAY_AUTO` / `AGY_BRIDGE_BG_DISPATCH` / `AGY_BRIDGE_AUTO_WARM` | Override boolean Autopilot flags (`1`/`0`, `true`/`false`) |
+| `AGY_BRIDGE_WARM_POOL` | Set `0` to disable warm-pool dispatch unless explicitly requested |
+| `AGY_BRIDGE_GEMINI_URL` | Override default Web Gemini URL (`https://gemini.google.com/app`) |
+| `AGY_BRIDGE_INLINE_BYTES` | Override inline zero-upload payload byte threshold (default `24576`) |
+| `AGY_BRIDGE_BROWSER_HARNESS` | Override path to `browser-harness` executable |
+| `AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT` | Override Chrome `DevToolsActivePort` discovery path |
+| `AGY_BRIDGE_EGO_BROWSER` | Override path to `ego-browser` binary |
+| `AGY_BRIDGE_RELAY_SOCK` / `AGY_BRIDGE_RELAY_POOL_SIZE` / `AGY_BRIDGE_RELAY_IDLE_TTL` | Override `WarmPoolDaemon` UDS socket path, tab pool size, and idle TTL |
+| `AGY_BRIDGE_JOBS_DIR` | Override persistent background jobs directory (default `~/.cache/agy-guard/jobs`) |
+| `AGY_BRIDGE_SYNTHETIC` | Set `1` to mark test/smoke runs synthetic and isolate production telemetry |
+| `AGY_DISABLE_BRIDGE_GUARD_HOOK` | Set `1` to bypass `agy_guard.py` hook evaluation |
+
+---
+
+## 8. Cross-Platform Support (Linux & macOS)
+
+- **macOS (`darwin`)**:
+  - **Zero-`Popen` Native Process Probe**: `agy_guard.py` inspects same-UID running processes via `ctypes` against `/usr/lib/libSystem.B.dylib` (`sysctl` `CTL_KERN`, `KERN_PROCARGS2`) and `/usr/lib/libproc.dylib` (`proc_listpids`) without spawning `ps` and without reading `envp` (`_parse_darwin_procargs2` parses `exec_path` + `argv` only).
+  - **Native Clipboard**: Uses `pbcopy` and `pbpaste` in `submit --clipboard` and clipboard helpers.
+  - **Browser & `DevToolsActivePort` Discovery**: Detects `/Applications/Google Chrome.app`, `Google Chrome Canary.app`, `Chromium.app`, `Brave Browser.app`, and `~/Library/Application Support/{Google/Chrome,Google/Chrome Canary,Chromium,BraveSoftware/Brave-Browser}/DevToolsActivePort`.
+- **Linux**:
+  - **Display & Clipboard**: Auto-detects X11/Wayland (`xclip`, `xsel`, `wl-paste` / `wl-copy`).
+  - **Browser & `DevToolsActivePort` Discovery**: Detects `/opt/google/chrome/chrome`, `google-chrome`, `chromium`, `brave-browser`, `~/.config/{google-chrome,chromium,BraveSoftware/Brave-Browser}/DevToolsActivePort`, Snap Chromium (`~/snap/chromium/common/chromium/DevToolsActivePort`), and WSL Windows Chrome (`/mnt/c/Users/<user>/AppData/Local/Google/Chrome/User Data/DevToolsActivePort`).
+  - **Optional `systemd --user` Units** (`./install.sh --systemd`, Linux-only): Installs portable `%h/.local/bin/agy-bridge` units in `~/.config/systemd/user/` — `agy-bridge-telemetry.timer` (`OnCalendar=*:0/30` runs `agy-bridge analytics --refresh`) and optional `agy-bridge-watch.service` (`agy-bridge watch --interval 60`).
+
+---
+
+## 9. Troubleshooting
 
 - **`doctor` reports `HTTP 302 -> /sorry/index` or `HTTP 429` (Google anti-bot / CAPTCHA wall)**:
-  Google flagged the current proxy/VPN egress IP. Switch to a clean proxy egress node (or wait before retrying) and re-run `agy-bridge doctor`. Never attempt to automate or bypass CAPTCHAs; solve manually in a visible browser window if needed.
-- **Chrome 147+ "Allow remote debugging" prompt (`authorization_required` / `needs_connect`)**:
-  - With `browser-harness`: run `agy-bridge browser connect --wait-allow 60` and click **Allow** in Chrome; `browser-harness` retains the authorized session (`ready_for_relay=true, needs_connect=false`).
-  - With Playwright only: click **Allow** when Chrome prompts, or run `agy-bridge browser start` to use a dedicated `:9222` bridge profile with zero repeated Allow popups.
+  Google flagged the current proxy or VPN egress IP. Switch to a clean egress node (or wait before retrying) and re-run `agy-bridge doctor`. Never automate or bypass CAPTCHAs; solve manually in a visible browser window if required.
+- **Chrome 147+ "Allow remote debugging" popup (`authorization_required` / `needs_connect`)**:
+  - With `browser-harness`: run `agy-bridge browser connect --wait-allow 60` and click **Allow** in Chrome; the daemon retains authorization (`ready_for_relay=true`).
+  - With Playwright only: click **Allow** when Chrome prompts, or run `agy-bridge browser start` to use the dedicated `:9222` profile.
 - **Unwanted `EgoBrowser` or isolated Chrome windows launching**:
-  Pin `agy-bridge guard browser-policy existing-only` (or re-run `./install.sh --browser-policy existing-only`). That forces `reuse_existing=True, no_launch=True` across CLI, autopilot, and MCP, and blocks background `WarmPoolDaemon` launches.
-- **Mid-stream timeout while Gemini is still generating**:
-  `agy-bridge` extracts already-streamed Markdown before raising a timeout error and saves non-empty partial output to `bridge_work/02_OUTBOX/<taskId>.partial.md` along with the `chat_url`. You can re-run with `--timeout 300`, copy from the `chat_url` into `agy-bridge submit --task-id <taskId> --clipboard && agy-bridge collect --task-id <taskId>`, or Export to Docs and run `agy-bridge pull-doc --task-id <taskId> --latest --collect`.
-- **Proxy credentials in logs**:
-  `agy-bridge doctor` honors `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` and automatically redacts `user:pass@` credentials in all diagnostic output.
+  Pin `agy-bridge guard browser-policy existing-only` (or `./install.sh --browser-policy existing-only`) to enforce `reuse_existing=True, no_launch=True` and block background `WarmPoolDaemon` spawns.
+- **Mid-stream timeout while Gemini is still generating (`WebRelayTimeoutError`)**:
+  `agy-bridge` extracts already-streamed DOM Markdown before raising `WebRelayTimeoutError` and saves non-empty partial output plus `chat_url` to `02_OUTBOX/<taskId>.partial.md`. Re-run with `--timeout 300`, copy from `chat_url` into `agy-bridge submit --task-id <taskId> --clipboard && agy-bridge collect --task-id <taskId>`, or click **Export to Docs** and run `agy-bridge pull-doc --task-id <taskId> --latest --collect`.
+- **Proxy credentials in diagnostics**:
+  `agy-bridge doctor` honors `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` and automatically redacts `user:pass@` credentials in all output.
 
 ---
 
-## 7. Security & Privacy Guarantees
+## 10. Security & Privacy Guarantees
 
-- **Strict `task_id` allowlist & path containment**: `_validate_task_id` enforces `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$` (blocking `..`, `/`, `\`), and `_ensure_within` verifies every derived path stays inside `bridge_work`.
-- **Exclusion & redaction pipeline (`sanitizer.py`)**: Hard-excludes `.git/`, `node_modules/`, `.venv/`, `__pycache__/`, `build/`, `dist/`, `.env*`, `*.pem`, `*.key`, `*adc*.json`, `*rclone.conf*`, `*token*`, model weights (`*.gguf`, `*.safetensors`, `*.pt`, `*.bin`), and binary files. Redacts prefixed env var secrets, Google OAuth refresh tokens (`1//...`), bearer tokens, JWTs, PEM blocks, and telemetry `note` fields before disk or Drive writes.
-- **Concurrency & argument safety**: Serializes `browser-harness` runs with `fcntl.flock` (`browser_harness.lock`), serializes bus mutations on `00_STATE/.bridge.lock`, and rejects leading `-` `rclone` arguments.
-- **Fail-closed auth & CAPTCHA boundary**: Detects Google login redirects or anti-bot walls and aborts cleanly so the user signs in manually in the visible browser window. Never bypasses auth or CAPTCHAs.
-- **Zero-credential repository & `--synthetic` isolation**: Sensitive directories (`bridge_work/`, `telemetry/`), credentials, and keys are gitignored; smoke tests pass `--synthetic` so production metrics remain uncontaminated.
-- **Offline verification**:
-  ```bash
-  python3 -B -m unittest discover -s ~/.local/share/agy-gemini-bridge -p "test_*.py" -v
-  ```
+- **Strict `task_id` allowlist & path containment**: `_validate_task_id` enforces `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$` (blocking `..`, `/`, `\`), and `_ensure_within` verifies every resolved path stays inside `bridge_work`.
+- **Exclusion & secret redaction pipeline (`sanitizer.py`)**: Hard-excludes `.git/`, `node_modules/`, `.venv/`, `__pycache__/`, `build/`, `dist/`, `.env*`, `*.pem`, `*.key`, `*adc*.json`, `*rclone.conf*`, `*token*`, model weights (`*.gguf`, `*.safetensors`, `*.pt`, `*.bin`), and binary files. Redacts prefixed env var secrets, Google OAuth refresh tokens (`1//...`), bearer tokens, JWTs, PEM blocks, personal emails, and absolute host filesystem paths before disk, Drive, or telemetry writes.
+- **Concurrency & argument safety**: Serializes `browser-harness` runs with `fcntl.flock` (`browser_harness.lock`), serializes bus mutations on `00_STATE/.bridge.lock`, and rejects leading `-` arguments passed to `rclone`.
+- **Fail-closed auth, upload & CAPTCHA boundary**: Aborts cleanly on Google login redirects (`WebRelayAuthError`), anti-bot gates, or attachment settle timeouts without submitting partial prompts.
+- **`--synthetic` telemetry isolation**: All self-tests and smoke checks pass `--synthetic` (or `AGY_BRIDGE_SYNTHETIC=1`) so production metrics in `telemetry/offload_events.jsonl` and `guard_funnel.jsonl` stay clean.
 
 ---
 
-## Docs & License
+## 11. Repository Module Map, Testing & Contributing
 
+### Repository Module Map
+
+| Path | Role |
+| :--- | :--- |
+| `bridge.py` | Core CLI (`27` subcommands), 7-folder bus lifecycle, `run`/`ask`/`fanout`, `submit`, `pull-doc`, `collect`, `watch` |
+| `web_relay.py` | `browser-harness`, Playwright CDP (`DevToolsActivePort` + `:9222`), `ego-browser`, `:11435` local LLM, `WebRelayTimeoutError` |
+| `relay_daemon.py` | Persistent `WarmPoolDaemon` UDS server & IPC client (`ping`, `status`, `relay`, `reset`, `shutdown`) |
+| `autopilot.py` | Background autopilot toggle, 3-tier `resolve_model_routing`, speculative pre-dispatch & `~/.cache/agy-guard/jobs/` queue |
+| `dx_ops.py` | Zero-dependency cross-platform `agy-bridge setup` and read-only `agy-bridge doctor` |
+| `guard_ops.py` | `agy-bridge guard` operations (`status`, `funnel`, `mode`, `browser-policy`, `sensitivity`, `test-prompt`, `reset-env`) |
+| `analytics.py` | Before/After token-saving attribution, guard funnel aggregation, X-thread & Zero-CDN HTML dashboard exporter |
+| `usage_report.py` | Terminal & JSON usage reporting powering `bridge-usage` and `agy-bridge usage` |
+| `sanitizer.py` | Excluded directory/secret filtering, binary checks, and token/host-path redaction |
+| `github_mcp.py` | GitHub MCP data-plane repo readiness checks and `agy-bridge/<taskId>` writeback handling |
+| `brain_handoff.py` | Sanitized `<= 24 KiB` Antigravity session `HANDOFF.md` extractor (`transcript.jsonl` tail-window) |
+| `bin/` | Portable `agy-bridge` and `bridge-usage` CLI wrappers |
+| `plugins/agy-gemini-bridge/` | AGY plugin manifest (`plugin.json`), `hooks.json`, `mcp_config.json`, `rules/AGENTS.md`, `/bridge` & `/bridge-usage` skills, `scripts/agy_guard.py`, `scripts/mcp_server.py` |
+| `skills/agy-gemini-bridge/` | Standalone `SKILL.md` and `references/MANUAL.md` |
+| `systemd/` | Linux `systemd --user` telemetry timer & outbox watcher unit templates |
+| `test_*.py` | Offline unit test suite (`190` tests across `8` test modules with zero Chrome leaks) |
+
+### Testing & Contributing
+
+Run the full offline unit suite, plugin validation, and diff hygiene checks before opening a PR:
+
+```bash
+# Run the full offline unit suite
+python3 -B -m unittest discover -s <repo> -p "test_*.py" -v
+
+# Validate AGY plugin manifest, hooks, and MCP config
+agy plugin validate <repo>/plugins/agy-gemini-bridge
+
+# Check patch hygiene and version lockstep across modules/docs
+git diff --check
+```
+
+When bumping versions, keep `plugin.json`, `agy_guard.py`, `autopilot.py`, `bridge.py`, `dx_ops.py`, `relay_daemon.py`, `skills/agy-gemini-bridge/SKILL.md`, `skills/agy-gemini-bridge/references/MANUAL.md`, `CHANGELOG.md`, and `README.md` in lockstep.
+
+---
+
+## 12. Docs & MIT License
+
+- [Changelog](CHANGELOG.md)
+- [Skill Quick Reference](skills/agy-gemini-bridge/SKILL.md)
 - [Detailed Skill Manual](skills/agy-gemini-bridge/references/MANUAL.md)
-- [Setup & Playbook](WEB_GEMINI_SETUP_AND_PLAYBOOK.md) (Chinese)
-- License: [MIT](LICENSE)
+- [Web Gemini Setup & Playbook](WEB_GEMINI_SETUP_AND_PLAYBOOK.md) (Chinese)
+- **License**: Released under the [MIT License](LICENSE) (`Copyright (c) 2026 agy-gemini-bridge contributors`).
