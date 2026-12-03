@@ -7,13 +7,14 @@ description: >-
   (>=3 large files >300 lines), repo-wide architecture exploration, blind code
   audits, external Deep Research, Python-sandbox data analysis, Canvas design/
   content drafting, and daily intelligence. Offloads via native eager MCP tools
-  (`mcp_agy-gemini-bridge_bridge_*`) + persistent Warm Ego Lite Tab Pool (`run`/`ask`/`fanout`),
-  GitHub MCP (`--transport github-mcp`), or local :11435 4B LLM (<=10K chars, 0 cloud tokens).
+  (`mcp_agy-gemini-bridge_bridge_*`) + existing Chrome (`browser-harness`/`cdp`) or
+  optional Warm Tab Pool (`run`/`ask`/`fanout`), GitHub MCP (`--transport github-mcp`),
+  or local :11435 4B LLM (<=10K chars, 0 cloud tokens).
 ---
 
-# AGY <-> Gemini Bridge (`agy-gemini-bridge`, v2.5.0 Default-ON Autopilot)
+# AGY <-> Gemini Bridge (`agy-gemini-bridge`, v2.6.0 Default-ON Autopilot)
 
-Background Autopilot is **ON by default**. Use `/agy-gemini-bridge`, `/bridge`, or `/bridge-usage` right inside AGY CLI.
+Background Autopilot is **ON by default** with safe existing-Chrome-first `browser_policy` defaults (`existing-only` / `existing-first`, `auto_warm_daemon=False` unless `warm-pool`). Use `/agy-gemini-bridge`, `/bridge`, or `/bridge-usage` right inside AGY CLI.
 
 ## 1. Instant Slash-Command Dispatch (Single Native MCP Call)
 
@@ -35,8 +36,9 @@ Make **ONLY ONE** direct call to the native eager MCP tools (never chain redunda
 - **Honor Background Pre-Dispatch**: When `<SYSTEM_MESSAGE>` reports `[agy-bridge autopilot] Background Web Gemini job <job_id> ... is ALREADY RUNNING`, immediately call `mcp_agy-gemini-bridge_bridge_jobs(action="wait", job_id="<job_id>")` instead of answering from scratch.
 - **Everyday Auto-Offload**: Offload comparisons, research, explanations, brainstorming, and drafting via `mcp_agy-gemini-bridge_bridge_run(prompt="...", model="4 Carbon", thinking="Low")` (or `"4 Neon"` / `"High"` for deep writing/architecture).
 - **Mandatory Heavy Offload**: Before reading `>= 3` large files (`> 300` lines each) or running repo-wide audits/research/data analysis, offload via `mcp_agy-gemini-bridge_bridge_run(prompt=..., project=..., files=..., diff=...)` or `agy-bridge pack -> relay --mode auto -> collect`, then read ONLY the condensed `03_ARCHIVE/<taskId>/<taskId>.result.md`.
-- **Skip Only For**: Trivial greetings, pure local git/test commands, line-anchored small edits (`<= 1-2` files), or explicit `local-only` / `不走 bridge` / `skip bridge`.
+- **Existing-Chrome Safety**: Respect `browser_policy` (`existing-only` / `existing-first` / `warm-pool`); pass `reuse_existing=True` / `no_launch=True` when running against an open Chrome session. Use `agy-bridge doctor` and `agy-bridge setup` for read-only diagnostics and one-step configuration.
+- **Skip Only For**: Trivial greetings, pure local git/test commands, line-anchored small edits (`<= 1-2` files), or explicit `local-only` / `skip bridge`.
 
 ## 3. Deep Reference (Read On Demand Only)
 
-For full CLI flags, 7-folder bus layout, `06_GEM_SLOTS/` Gem binding, Chrome 147+ `browser connect`, `pull-doc`, `fanout`, `github-mcp`, and `systemd` telemetry timers, read [references/MANUAL.md](./references/MANUAL.md) or `~/.local/share/agy-gemini-bridge/WEB_GEMINI_SETUP_AND_PLAYBOOK.md`.
+For full CLI flags, `setup`/`doctor`, `browser_policy`, 7-folder bus layout, `06_GEM_SLOTS/` Gem binding, Chrome 147+ `browser connect`, `pull-doc`, `fanout`, `github-mcp`, and `systemd` telemetry timers, read [references/MANUAL.md](./references/MANUAL.md).

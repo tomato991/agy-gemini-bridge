@@ -200,7 +200,7 @@ link_cli_bin() {
     echo "[dry-run] would symlink ${dst} -> ${src_real}"
   else
     mkdir -p "${BIN_DIR}"
-    chmod +x "${src}"
+    [ -x "${src}" ] || chmod +x "${src}"
     ln -s "${src_real}" "${dst}"
     echo "[linked] ${dst} -> ${src_real}"
   fi
