@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux-native AGY <-> Gemini Google Drive relay & token-reduction bridge.
+"""Cross-platform (macOS/Linux) AGY <-> Gemini relay & token-reduction bridge.
 
 Implements the 7-folder Google Drive relay bus:
   00_STATE/{PROTOCOL.md,LEASE.json,MANIFEST.json}
@@ -114,7 +114,7 @@ GEM_IDLE_PLACEHOLDERS = {
     "05_CONTEXT_EXTRA.txt": "(idle - no extra context attached)\n",
 }
 
-PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v2.2.0)
+PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v2.6.0)
 
 This directory is the shared 7-folder relay bus between local Antigravity (AGY)
 and Gemini web / Gem / local sentinel execution pools.
@@ -397,6 +397,68 @@ def resolve_remote(cli_remote: Optional[str] = None) -> str:
     raw = cli_remote or os.environ.get("AGY_GEMINI_BRIDGE_REMOTE") or DEFAULT_REMOTE
     cleaned = raw.strip().rstrip("/")
     return _guard_rclone_arg(cleaned, "remote")
+
+
+def _has_configured_rclone_remote(remote: str) -> bool:
+    remote_name = remote.split(":", 1)[0].strip()
+    if not remote_name:
+        return False
+    env_key = f"RCLONE_CONFIG_{remote_name.upper()}_TYPE"
+    if os.environ.get(env_key, "").strip():
+        return True
+    conf_candidates: List[Path] = []
+    env_conf = os.environ.get("RCLONE_CONFIG", "").strip()
+    if env_conf:
+        conf_candidates.append(Path(env_conf).expanduser())
+    xdg_conf = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_conf:
+        conf_candidates.append(Path(xdg_conf).expanduser() / "rclone" / "rclone.conf")
+    conf_candidates.append(Path(os.path.expanduser("~")) / ".config" / "rclone" / "rclone.conf")
+    section_header = f"[{remote_name}]"
+    for cand in conf_candidates:
+        try:
+            if cand.is_file():
+                text = cand.read_text(encoding="utf-8", errors="replace")
+                if any(line.strip() == section_header for line in text.splitlines()):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _resolve_effective_sync(
+    args: argparse.Namespace,
+    remote: str,
+    *,
+    allow_fallback: bool = True,
+) -> Tuple[bool, Optional[str]]:
+    if bool(getattr(args, "no_sync", False)):
+        return False, None
+    explicit_remote = bool(
+        getattr(args, "remote", None)
+        or os.environ.get("AGY_GEMINI_BRIDGE_REMOTE", "").strip()
+    )
+    if bool(getattr(args, "async_sync", False)):
+        return True, None
+    if not shutil.which("rclone"):
+        if explicit_remote or not allow_fallback:
+            raise BridgeError(
+                "rclone binary not found in PATH (required when --remote or Drive commands are used; "
+                "omit --remote or pass --no-sync for local-only mode)"
+            )
+        return False, "rclone_not_installed"
+    if not explicit_remote and allow_fallback and not _has_configured_rclone_remote(remote):
+        return False, "rclone_remote_not_configured"
+    return True, None
+
+
+def _auto_title_from_prompt(prompt: str, max_len: int = 48) -> str:
+    compact = " ".join(str(prompt or "").split())
+    if not compact:
+        return "Bridge Task"
+    if len(compact) <= max_len:
+        return compact
+    return compact[: max_len - 3].rstrip() + "..."
 
 
 def _default_lease() -> Dict[str, Any]:
@@ -1533,23 +1595,27 @@ def _relay_via_browser_harness(
     wait_allow_seconds: float = DEFAULT_WAIT_ALLOW_SECONDS,
     upload_timeout: float = DEFAULT_UPLOAD_TIMEOUT_SECONDS,
     debug_upload: bool = False,
+    bridge_root: Optional[Path] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     if not hasattr(web_relay, "relay_via_browser_harness"):
         raise BridgeError("web_relay.relay_via_browser_harness is not available")
     try:
-        res = web_relay.relay_via_browser_harness(
-            task_id=task_id,
-            task_text=task_text,
-            snapshot_path=snapshot_path,
-            gemini_url=gemini_url,
-            model=model,
-            thinking=thinking,
-            timeout=timeout,
-            extra_attachments=tuple(extra_attachments),
-            wait_allow_seconds=wait_allow_seconds,
-            upload_timeout=upload_timeout,
-            debug_upload=debug_upload,
-        )
+        call_kwargs: Dict[str, Any] = {
+            "task_id": task_id,
+            "task_text": task_text,
+            "snapshot_path": snapshot_path,
+            "gemini_url": gemini_url,
+            "model": model,
+            "thinking": thinking,
+            "timeout": timeout,
+            "extra_attachments": tuple(extra_attachments),
+            "wait_allow_seconds": wait_allow_seconds,
+            "upload_timeout": upload_timeout,
+            "debug_upload": debug_upload,
+        }
+        if bridge_root is not None:
+            call_kwargs["bridge_root"] = bridge_root
+        res = web_relay.relay_via_browser_harness(**call_kwargs)
     except web_relay.WebRelayError as exc:
         _raise_relay_error(exc)
 
@@ -1887,7 +1953,7 @@ def _reset_dynamic_gem_slots(root: Path, remote: str, sync: bool) -> List[Path]:
 def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
     root = resolve_bridge_root(args.bridge_root)
     remote = resolve_remote(args.remote)
-    sync = not args.no_sync
+    sync, sync_skipped_reason = _resolve_effective_sync(args, remote, allow_fallback=True)
     _ensure_local_dirs(root)
 
     protocol_path = root / "00_STATE" / "PROTOCOL.md"
@@ -1925,7 +1991,7 @@ def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
         for slot_path in gem_slot_paths:
             _rclone_copyto(str(slot_path), f"{remote}/06_GEM_SLOTS/{slot_path.name}")
 
-    return {
+    out: Dict[str, Any] = {
         "status": "OK",
         "command": "init",
         "bridge_root": str(root),
@@ -1935,12 +2001,15 @@ def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
         "scheduled_templates": str(scheduled_path),
         "gem_slots": [str(p) for p in gem_slot_paths],
     }
+    if sync_skipped_reason:
+        out["sync_skipped_reason"] = sync_skipped_reason
+    return out
 
 
 def cmd_status(args: argparse.Namespace) -> Dict[str, Any]:
     root = resolve_bridge_root(args.bridge_root)
     remote = resolve_remote(args.remote)
-    sync = not args.no_sync
+    sync, sync_skipped_reason = _resolve_effective_sync(args, remote, allow_fallback=True)
     _ensure_local_dirs(root)
 
     lease_path = root / "00_STATE" / "LEASE.json"
@@ -1954,7 +2023,7 @@ def cmd_status(args: argparse.Namespace) -> Dict[str, Any]:
     inbox_tasks = sorted(p.stem for p in (root / "01_INBOX").glob("*.md"))
     outbox_results = sorted(p.name for p in (root / "02_OUTBOX").glob("*.result.md"))
 
-    return {
+    out: Dict[str, Any] = {
         "status": "OK",
         "command": "status",
         "bridge_root": str(root),
@@ -1969,12 +2038,15 @@ def cmd_status(args: argparse.Namespace) -> Dict[str, Any]:
         "pending_inbox": inbox_tasks,
         "pending_outbox": outbox_results,
     }
+    if sync_skipped_reason:
+        out["sync_skipped_reason"] = sync_skipped_reason
+    return out
 
 
 def cmd_unlock(args: argparse.Namespace) -> Dict[str, Any]:
     root = resolve_bridge_root(args.bridge_root)
     remote = resolve_remote(args.remote)
-    sync = not args.no_sync
+    sync, sync_skipped_reason = _resolve_effective_sync(args, remote, allow_fallback=True)
     _ensure_local_dirs(root)
 
     with _bridge_state_lock(root):
@@ -1993,7 +2065,7 @@ def cmd_unlock(args: argparse.Namespace) -> Dict[str, Any]:
 
         reset_paths = _reset_dynamic_gem_slots(root, remote, sync)
 
-    return {
+    out: Dict[str, Any] = {
         "status": "OK",
         "command": "unlock",
         "bridge_root": str(root),
@@ -2002,12 +2074,15 @@ def cmd_unlock(args: argparse.Namespace) -> Dict[str, Any]:
         "lease": new_lease,
         "gem_slots_reset": [str(p) for p in reset_paths],
     }
+    if sync_skipped_reason:
+        out["sync_skipped_reason"] = sync_skipped_reason
+    return out
 
 
 def cmd_pack(args: argparse.Namespace) -> Dict[str, Any]:
     root = resolve_bridge_root(args.bridge_root)
     remote = resolve_remote(args.remote)
-    sync = not args.no_sync
+    sync, sync_skipped_reason = _resolve_effective_sync(args, remote, allow_fallback=True)
     _ensure_local_dirs(root)
 
     with _bridge_state_lock(root):
@@ -2247,7 +2322,7 @@ def cmd_pack(args: argparse.Namespace) -> Dict[str, Any]:
             has_extra=has_extra,
         )
 
-        return {
+        pack_out: Dict[str, Any] = {
             "status": "OK",
             "command": "pack",
             "taskId": task_id,
@@ -2274,6 +2349,9 @@ def cmd_pack(args: argparse.Namespace) -> Dict[str, Any]:
                 f"agy-bridge collect --task-id {task_id}",
             ],
         }
+        if sync_skipped_reason:
+            pack_out["sync_skipped_reason"] = sync_skipped_reason
+        return pack_out
 
 
 def select_auto_mode(
@@ -2359,7 +2437,7 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
 
     root = resolve_bridge_root(args.bridge_root)
     remote = resolve_remote(args.remote)
-    sync = not args.no_sync
+    sync, sync_skipped_reason = _resolve_effective_sync(args, remote, allow_fallback=True)
     _ensure_local_dirs(root)
 
     task_id = _validate_task_id(args.task_id)
@@ -2417,7 +2495,8 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
             synthetic=is_synthetic,
             note=auto_reason or "explicit_bundle",
         )
-        return {
+        sync_flag = "" if sync else " --no-sync"
+        bundle_out: Dict[str, Any] = {
             "status": "OK",
             "command": "relay",
             "mode": "bundle",
@@ -2429,10 +2508,14 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
             "max_local_llm_prompt_chars": MAX_LOCAL_LLM_PROMPT_CHARS,
             "auto_reason": auto_reason or "explicit_bundle",
             "synthetic": is_synthetic,
+            "synced": sync,
             "drive_quick_prompt": quick_prompt,
             "bundle_text": prompt_text,
-            "next_step": f"Paste into gemini.google.com/app (or use drive_quick_prompt), then run: agy-bridge submit --task-id {task_id} --file -",
+            "next_step": f"Paste into gemini.google.com/app (or use drive_quick_prompt), then run: agy-bridge submit{sync_flag} --task-id {task_id} --file -",
         }
+        if sync_skipped_reason:
+            bundle_out["sync_skipped_reason"] = sync_skipped_reason
+        return bundle_out
 
     transport = str(getattr(args, "transport", "compat") or "compat")
     writeback_mode = str(getattr(args, "writeback", "dom") or "dom")
@@ -2499,6 +2582,7 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
                     wait_allow_seconds=wait_allow_seconds,
                     upload_timeout=upload_timeout,
                     debug_upload=debug_upload,
+                    bridge_root=root,
                 )
             except BridgeUploadError:
                 raw_atts = ([snapshot_path] if snapshot_path is not None else []) + list(eff_extras)
@@ -2517,6 +2601,7 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
                     wait_allow_seconds=wait_allow_seconds,
                     upload_timeout=upload_timeout,
                     debug_upload=debug_upload,
+                    bridge_root=root,
                 )
                 attachment_mode = "inline_fallback"
                 result_md = _annotate_inline_fallback_md(result_md, safe_name)
@@ -2658,13 +2743,15 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
             payload["tab_id"] = str(cdp_meta["tab_id"])
         if debug_upload and cdp_meta.get("upload_diagnostics"):
             payload["upload_diagnostics"] = cdp_meta["upload_diagnostics"]
+    if sync_skipped_reason:
+        payload["sync_skipped_reason"] = sync_skipped_reason
     return payload
 
 
 def cmd_submit(args: argparse.Namespace) -> Dict[str, Any]:
     root = resolve_bridge_root(args.bridge_root)
     remote = resolve_remote(args.remote)
-    sync = not args.no_sync
+    sync, sync_skipped_reason = _resolve_effective_sync(args, remote, allow_fallback=True)
     _ensure_local_dirs(root)
 
     task_id = _validate_task_id(args.task_id)
@@ -2744,6 +2831,8 @@ def cmd_submit(args: argparse.Namespace) -> Dict[str, Any]:
     }
     if clipboard_tool:
         payload["clipboard_tool"] = clipboard_tool
+    if sync_skipped_reason:
+        payload["sync_skipped_reason"] = sync_skipped_reason
     return payload
 
 
@@ -2785,7 +2874,7 @@ def _select_pull_doc_candidate(
 def cmd_pull_doc(args: argparse.Namespace) -> Dict[str, Any]:
     root = resolve_bridge_root(args.bridge_root)
     remote = resolve_remote(args.remote)
-    sync = not args.no_sync
+    sync, _ = _resolve_effective_sync(args, remote, allow_fallback=False)
     _ensure_local_dirs(root)
 
     task_id = _validate_task_id(args.task_id)
@@ -3119,9 +3208,9 @@ def _collect_task(
 def cmd_collect(args: argparse.Namespace) -> Dict[str, Any]:
     root = resolve_bridge_root(args.bridge_root)
     remote = resolve_remote(args.remote)
-    sync = not args.no_sync
+    sync, sync_skipped_reason = _resolve_effective_sync(args, remote, allow_fallback=True)
     _ensure_local_dirs(root)
-    return _collect_task(
+    res = _collect_task(
         root=root,
         remote=remote,
         sync=sync,
@@ -3130,6 +3219,9 @@ def cmd_collect(args: argparse.Namespace) -> Dict[str, Any]:
         synthetic=_effective_synthetic(bool(getattr(args, "synthetic", False))),
         default_channel="manual",
     )
+    if sync_skipped_reason:
+        res["sync_skipped_reason"] = sync_skipped_reason
+    return res
 
 
 def cmd_browser(args: argparse.Namespace) -> Dict[str, Any]:
@@ -3357,7 +3449,7 @@ def cmd_analytics(args: argparse.Namespace) -> Union[Dict[str, Any], str]:
 def cmd_stats(args: argparse.Namespace) -> Dict[str, Any]:
     root = resolve_bridge_root(args.bridge_root)
     remote = resolve_remote(args.remote)
-    sync = not args.no_sync
+    sync, sync_skipped_reason = _resolve_effective_sync(args, remote, allow_fallback=True)
     _ensure_local_dirs(root)
 
     manifest_path = root / "00_STATE" / "MANIFEST.json"
@@ -3483,6 +3575,7 @@ def _execute_fast_run_spec(
     cold: bool = False,
     strict_warm_pool: bool = False,
     pool_size: Optional[int] = None,
+    sync_skipped_reason: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Single-process fast-path (`pack + relay + collect`) using scoped per-task leases."""
     total_start = time.monotonic()
@@ -3694,7 +3787,8 @@ def _execute_fast_run_spec(
             inbox_path = _ensure_within(root / "01_INBOX", root / "01_INBOX" / f"{task_id}.md")
             _atomic_write_text(inbox_path, task_text)
             total_wall_s = round(max(0.0, time.monotonic() - total_start), 3)
-            return {
+            sync_flag = "" if sync else " --no-sync"
+            bundle_run_out: Dict[str, Any] = {
                 "status": "OK",
                 "command": "run",
                 "mode": "bundle",
@@ -3707,8 +3801,12 @@ def _execute_fast_run_spec(
                 "clipboard_copied": copied,
                 "clipboard_tool": clip_tool,
                 "transport": prep["transport"],
-                "next_step": f"Paste into gemini.google.com/app, then run: agy-bridge submit --task-id {task_id} --clipboard && agy-bridge collect --task-id {task_id}",
+                "synced": sync,
+                "next_step": f"Paste into gemini.google.com/app, then run: agy-bridge submit{sync_flag} --task-id {task_id} --clipboard && agy-bridge collect{sync_flag} --task-id {task_id}",
             }
+            if sync_skipped_reason:
+                bundle_run_out["sync_skipped_reason"] = sync_skipped_reason
+            return bundle_run_out
         elif selected_mode == "local-llm":
             result_md = _relay_via_local_llm(
                 task_id=task_id,
@@ -3752,6 +3850,7 @@ def _execute_fast_run_spec(
                 wait_allow_seconds=wait_allow_seconds,
                 upload_timeout=upload_timeout,
                 debug_upload=debug_upload,
+                bridge_root=root,
             )
             used_model = str(cdp_meta.get("selected_model") or model)
         elif selected_mode == "cdp":
@@ -3910,14 +4009,33 @@ def _execute_fast_run_spec(
     for k in ("warm_pool", "spa_reset_used", "model_skipped", "tab_id", "wait_reason", "timing_ms", "chat_url", "saved_assets", "fallback_used"):
         if k in cdp_meta:
             out[k] = cdp_meta[k]
+    if sync_skipped_reason:
+        out["sync_skipped_reason"] = sync_skipped_reason
     return out
 
 
 def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
     root = resolve_bridge_root(args.bridge_root)
     remote = resolve_remote(args.remote)
-    sync = not args.no_sync
+    sync, sync_skipped_reason = _resolve_effective_sync(args, remote, allow_fallback=True)
     files = _flatten_files_arg(getattr(args, "files", None))
+
+    raw_instructions = getattr(args, "instructions", None)
+    raw_prompt = getattr(args, "prompt", None)
+    if raw_instructions is not None and str(raw_instructions).strip():
+        instructions = str(raw_instructions)
+    elif raw_prompt is not None and str(raw_prompt).strip():
+        instructions = str(raw_prompt)
+    else:
+        raise BridgeError("Either positional prompt or --instructions is required for `run`")
+
+    raw_title = getattr(args, "title", None)
+    if raw_title is not None and str(raw_title).strip():
+        title = str(raw_title).strip()
+    else:
+        redacted_preview, _ = redact_text(instructions)
+        title = _auto_title_from_prompt(redacted_preview, max_len=48)
+
     policy_no_launch = _effective_no_launch_from_policy()
     reuse_existing = bool(
         getattr(args, "reuse_existing", False)
@@ -3931,8 +4049,8 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
         sync=sync,
         async_sync=bool(getattr(args, "async_sync", False)),
         task_type=args.type,
-        title=args.title,
-        instructions=args.instructions,
+        title=title,
+        instructions=instructions,
         project=getattr(args, "project", None),
         files=files,
         diff=bool(getattr(args, "diff", False)),
@@ -3967,14 +4085,15 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
         cold=bool(getattr(args, "cold", False)),
         strict_warm_pool=bool(getattr(args, "strict_warm_pool", False)),
         pool_size=getattr(args, "pool_size", None),
+        sync_skipped_reason=sync_skipped_reason,
     )
 
 
 def cmd_fanout(args: argparse.Namespace) -> Dict[str, Any]:
     root = resolve_bridge_root(args.bridge_root)
     remote = resolve_remote(args.remote)
-    sync = not args.no_sync
-    async_sync = bool(getattr(args, "async_sync", False) or sync)
+    sync, sync_skipped_reason = _resolve_effective_sync(args, remote, allow_fallback=True)
+    async_sync = bool((getattr(args, "async_sync", False) or sync) and sync)
     policy_no_launch = _effective_no_launch_from_policy()
     fanout_reuse_existing = bool(
         getattr(args, "reuse_existing", False)
@@ -4038,7 +4157,7 @@ def cmd_fanout(args: argparse.Namespace) -> Dict[str, Any]:
                 errors.append({"index": idx, "title": specs[idx].get("title"), "error": str(exc)})
                 results[idx] = {"status": "ERROR", "index": idx, "error": str(exc)}
 
-    return {
+    fan_out: Dict[str, Any] = {
         "status": "OK" if not errors else "PARTIAL_ERROR",
         "command": "fanout",
         "total": len(specs),
@@ -4046,9 +4165,13 @@ def cmd_fanout(args: argparse.Namespace) -> Dict[str, Any]:
         "failed": len(errors),
         "concurrency": concurrency,
         "wall_s": round(max(0.0, time.monotonic() - started), 3),
+        "synced": sync,
         "results": results,
         "errors": errors,
     }
+    if sync_skipped_reason:
+        fan_out["sync_skipped_reason"] = sync_skipped_reason
+    return fan_out
 
 
 def cmd_daemon(args: argparse.Namespace) -> Dict[str, Any]:
@@ -4222,7 +4345,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="agy-bridge",
-        description="Linux-native AGY <-> Gemini Google Drive relay & token-reduction bridge",
+        description="Cross-platform (macOS/Linux) AGY <-> Gemini relay & token-reduction bridge",
         parents=[root_common],
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
@@ -4290,8 +4413,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     for run_name in ("run", "ask"):
         p_run = sub.add_parser(run_name, parents=[common], help="Single-process fast path: sanitize, relay via warm pool, archive, and release scoped lease")
+        p_run.add_argument("prompt", nargs="?", default=None, help="Optional prompt text (alternative to --instructions)")
         p_run.add_argument("--type", default="research", choices=TASK_TYPES, help="Task category (default: research)")
-        p_run.add_argument("--title", required=True, help="Short descriptive task title")
+        p_run.add_argument("--title", default=None, help="Short descriptive task title (auto-generated from prompt if omitted)")
         p_run.add_argument("--project", default=None, help="Repository directory to sanitize or inspect")
         p_run.add_argument("--files", action="append", nargs="+", default=None, help="Optional relative file paths under --project")
         p_run.add_argument("--diff", action="store_true", help="Include sanitized git status and diff")
@@ -4302,7 +4426,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_run.add_argument("--max-snapshot-kb", type=int, default=512, help="Max snapshot size in KB (default: 512)")
         p_run.add_argument("--model", default="4 Neon", help="Target Gemini model (default: 4 Neon)")
         p_run.add_argument("--thinking", default="High", help="Target thinking depth (default: High)")
-        p_run.add_argument("--instructions", required=True, help="Task instructions for Gemini")
+        p_run.add_argument("--instructions", default=None, help="Task instructions for Gemini (or pass positional prompt)")
         p_run.add_argument("--mode", default="auto", choices=("auto", "ego-browser", "browser-harness", "cdp", "local-llm", "bundle"), help="Relay channel")
         p_run.add_argument("--transport", default="auto", choices=("auto", "inline", "bundle", "github-mcp"), help="Data-plane transport (default: auto)")
         p_run.add_argument("--writeback", default="dom", choices=("dom", "github"), help="Result writeback mode (default: dom)")

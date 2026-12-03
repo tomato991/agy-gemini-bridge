@@ -5,6 +5,11 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 import json
 import mimetypes
 import os
@@ -77,10 +82,14 @@ MODEL_FALLBACK_CHAIN = (
 CHROME_BINARY_CANDIDATES = (
     "/opt/google/chrome/chrome",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
     "google-chrome",
     "google-chrome-stable",
     "chromium",
     "chromium-browser",
+    "brave-browser",
 )
 
 EXTRACT_RESPONSE_MARKDOWN_JS = r"""
@@ -567,12 +576,70 @@ def redact_ws_url(url: Optional[str]) -> Optional[str]:
     return _DEVTOOLS_REDACT_RE.sub(r"\1<redacted>", str(url))
 
 
+def _is_wsl_env() -> bool:
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        proc_ver = Path("/proc/version")
+        if proc_ver.is_file():
+            return "microsoft" in proc_ver.read_text(encoding="utf-8", errors="replace").lower()
+    except OSError:
+        pass
+    return False
+
+
+def _devtools_active_port_candidates(
+    *,
+    platform: Optional[str] = None,
+    home_dir: Optional[Path] = None,
+    wsl_users_root: Optional[Path] = None,
+) -> List[Path]:
+    plat = platform or sys.platform
+    home = home_dir or Path(os.path.expanduser("~"))
+    if plat == "darwin":
+        app_support = home / "Library" / "Application Support"
+        return [
+            app_support / "Google" / "Chrome" / "DevToolsActivePort",
+            app_support / "Google" / "Chrome Canary" / "DevToolsActivePort",
+            app_support / "Chromium" / "DevToolsActivePort",
+            app_support / "BraveSoftware" / "Brave-Browser" / "DevToolsActivePort",
+        ]
+    cfg = home / ".config"
+    candidates: List[Path] = [
+        cfg / "google-chrome" / "DevToolsActivePort",
+        cfg / "chromium" / "DevToolsActivePort",
+        cfg / "BraveSoftware" / "Brave-Browser" / "DevToolsActivePort",
+        home / "snap" / "chromium" / "common" / "chromium" / "DevToolsActivePort",
+    ]
+    users_root = wsl_users_root if wsl_users_root is not None else Path("/mnt/c/Users")
+    if (wsl_users_root is not None or _is_wsl_env()) and users_root.is_dir():
+        skip_names = {"public", "default", "default user", "all users"}
+        try:
+            for user_dir in sorted(users_root.iterdir()):
+                if not user_dir.is_dir() or user_dir.name.lower() in skip_names:
+                    continue
+                candidates.append(
+                    user_dir / "AppData" / "Local" / "Google" / "Chrome" / "User Data" / "DevToolsActivePort"
+                )
+        except OSError:
+            pass
+    return candidates
+
+
 def _resolve_active_port_file(active_port_file: Optional[Union[str, Path]] = None) -> Path:
     if active_port_file is not None:
         return Path(active_port_file).expanduser()
     if DEFAULT_DEVTOOLS_ACTIVE_PORT_FILE != _ORIG_HOST_DEVTOOLS_ACTIVE_PORT:
         return Path(DEFAULT_DEVTOOLS_ACTIVE_PORT_FILE).expanduser()
-    return Path(HOST_DEVTOOLS_ACTIVE_PORT).expanduser()
+    if HOST_DEVTOOLS_ACTIVE_PORT != _ORIG_HOST_DEVTOOLS_ACTIVE_PORT:
+        return Path(HOST_DEVTOOLS_ACTIVE_PORT).expanduser()
+    primary = Path(HOST_DEVTOOLS_ACTIVE_PORT).expanduser()
+    if primary.is_file():
+        return primary
+    for cand in _devtools_active_port_candidates():
+        if cand.is_file():
+            return cand
+    return primary
 
 
 def read_devtools_active_port(
@@ -1567,12 +1634,17 @@ def browser_status(
         if "ready_for_relay" in harness_status
         else harness_status.get("browser_ready")
     )
+    harness_installed = bool(harness_status.get("installed"))
     authorization_required = bool(
         not ready_for_relay
         and (
             existing_chrome.get("state") == "permission_blocked"
             or harness_status.get("permission_blocked")
-            or (existing_chrome.get("state") == "ws_available" and not harness_status.get("browser_ready"))
+            or (
+                harness_installed
+                and existing_chrome.get("state") == "ws_available"
+                and not harness_status.get("browser_ready")
+            )
         )
     )
 
@@ -1583,7 +1655,7 @@ def browser_status(
         recommended_action = (
             "Ready for automated relay (existing Chrome): "
             "agy-bridge relay --task-id <taskId> --mode auto "
-            "(or agy-bridge run --reuse-existing --no-launch --title \"Smoke\" --instructions \"...\")"
+            "(or agy-bridge run \"Smoke\" --reuse-existing --no-launch)"
         )
         next_action = recommended_action
     elif not cdp_reachable:
@@ -1602,7 +1674,14 @@ def browser_status(
         else:
             recommended_action = next_action
     elif not pw_avail:
-        next_action = "Install python playwright or use: agy-bridge relay --mode bundle"
+        next_action = "Install python playwright (`pip install playwright`) or use: agy-bridge relay --mode bundle"
+        recommended_action = next_action
+    elif existing_chrome.get("state") == "ws_available" and not harness_installed:
+        next_action = (
+            "Existing Chrome DevToolsActivePort detected (Playwright CDP mode): "
+            "run `agy-bridge run \"Hello\" --reuse-existing` (click Allow in Chrome when prompted), "
+            "or run `agy-bridge browser start` for an isolated :9222 Chrome profile"
+        )
         recommended_action = next_action
     elif login_required or not gemini_logged_in:
         next_action = (
@@ -3144,6 +3223,77 @@ def _parse_harness_result_stdout(stdout: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _resolve_browser_harness_lock_path(
+    bridge_root: Optional[Union[str, Path]] = None,
+) -> Path:
+    if bridge_root is not None and str(bridge_root).strip():
+        return Path(bridge_root).expanduser().resolve() / "00_STATE" / "browser_harness.lock"
+    env_root = (
+        os.environ.get("AGY_GEMINI_BRIDGE_ROOT", "").strip()
+        or os.environ.get("AGY_BRIDGE_ROOT", "").strip()
+    )
+    if env_root:
+        return Path(env_root).expanduser().resolve() / "00_STATE" / "browser_harness.lock"
+    return (
+        Path(os.path.expanduser("~"))
+        / ".local"
+        / "state"
+        / "agy-gemini-bridge"
+        / "browser_harness.lock"
+    )
+
+
+@contextlib.contextmanager
+def _browser_harness_mutex(
+    lock_path: Path,
+    wait_timeout: float = 120.0,
+) -> Iterator[None]:
+    """Serialize browser-harness invocations across processes and threads via fcntl.flock."""
+    if fcntl is None:
+        yield
+        return
+
+    chosen_path = lock_path
+    try:
+        chosen_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(chosen_path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        uid = os.getuid() if hasattr(os, "getuid") else "user"
+        chosen_path = Path(tempfile.gettempdir()) / f"agy_browser_harness_{uid}.lock"
+        chosen_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(chosen_path), os.O_CREAT | os.O_RDWR, 0o600)
+
+    locked = False
+    deadline = time.monotonic() + max(0.0, float(wait_timeout))
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise WebRelayError(
+                        f"Timed out after {float(wait_timeout):.1f}s waiting for browser-harness "
+                        f"concurrency lock ({chosen_path}); another relay is currently using Chrome. "
+                        "Wait for the active relay to finish or retry shortly."
+                    ) from exc
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def relay_via_browser_harness(
     task_id: str,
     task_text: str,
@@ -3157,6 +3307,8 @@ def relay_via_browser_harness(
     wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS,
     upload_timeout: float = 30.0,
     debug_upload: bool = False,
+    bridge_root: Optional[Union[str, Path]] = None,
+    lock_timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Relay task_text + optional staged attachments via browser-harness persistent CDP daemon."""
     harness_bin = _resolve_browser_harness_bin()
@@ -3214,34 +3366,44 @@ def relay_via_browser_harness(
             debug_upload=debug_upload,
         )
 
-        started_at = time.monotonic()
+        eff_lock_timeout = (
+            float(lock_timeout)
+            if lock_timeout is not None
+            else float(
+                os.environ.get("AGY_BRIDGE_HARNESS_LOCK_TIMEOUT", "").strip()
+                or max(30.0, min(float(timeout), 300.0))
+            )
+        )
+        lock_path = _resolve_browser_harness_lock_path(bridge_root)
         sub_timeout = max(30, int(timeout) + int(max(0.0, float(wait_allow_seconds))) + 30)
-        try:
-            proc = subprocess.run(
-                [str(harness_bin)],
-                input=script,
-                capture_output=True,
-                text=True,
-                timeout=sub_timeout,
-                check=False,
-                env=detect_display_env(),
-            )
-        except subprocess.TimeoutExpired as exc:
-            err_msg = _format_timeout_recovery_hint(
-                base_msg=f"browser-harness subprocess timed out after {sub_timeout}s ({task_id})",
-                task_id=task_id,
-                timeout_s=int(timeout),
-            )
-            raise WebRelayTimeoutError(
-                err_msg,
-                partial_md="",
-                partial_chars=0,
-                chat_url="",
-                timeout_s=int(timeout),
-                task_id=task_id,
-            ) from exc
-        except OSError as exc:
-            raise WebRelayError(f"Failed to execute browser-harness: {exc}") from exc
+        with _browser_harness_mutex(lock_path, wait_timeout=eff_lock_timeout):
+            started_at = time.monotonic()
+            try:
+                proc = subprocess.run(
+                    [str(harness_bin)],
+                    input=script,
+                    capture_output=True,
+                    text=True,
+                    timeout=sub_timeout,
+                    check=False,
+                    env=detect_display_env(),
+                )
+            except subprocess.TimeoutExpired as exc:
+                err_msg = _format_timeout_recovery_hint(
+                    base_msg=f"browser-harness subprocess timed out after {sub_timeout}s ({task_id})",
+                    task_id=task_id,
+                    timeout_s=int(timeout),
+                )
+                raise WebRelayTimeoutError(
+                    err_msg,
+                    partial_md="",
+                    partial_chars=0,
+                    chat_url="",
+                    timeout_s=int(timeout),
+                    task_id=task_id,
+                ) from exc
+            except OSError as exc:
+                raise WebRelayError(f"Failed to execute browser-harness: {exc}") from exc
 
         parsed = _parse_harness_result_stdout(proc.stdout)
         if parsed is None:

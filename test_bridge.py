@@ -2204,7 +2204,7 @@ class CdpDiscoveryAndAllowLifecycleTests(unittest.TestCase):
                     )
                 tabs_payload = [
                     "https://gemini.google.com/u/0/app/conv999?hl=en",
-                    "https://gitlab.wd.in/org/repo/-/merge_requests/1",
+                    "https://git.example.invalid/org/repo/-/merge_requests/1",
                     "https://gemini.google.com/app",
                 ]
                 return subprocess.CompletedProcess(
@@ -2246,7 +2246,7 @@ class CdpDiscoveryAndAllowLifecycleTests(unittest.TestCase):
                 res["gemini_tabs"],
                 ["https://gemini.google.com/u/0/app/conv999", "https://gemini.google.com/app"],
             )
-            self.assertNotIn("gitlab.wd.in", json.dumps(res["gemini_tabs"]))
+            self.assertNotIn("git.example.invalid", json.dumps(res["gemini_tabs"]))
             self.assertNotIn(uuid_tok, json.dumps(res))
             self.assertIn("<redacted>", res["endpoint"])
             connect_calls = [kw for cmd, kw in recorded_runs if len(cmd) == 1]
@@ -2285,7 +2285,7 @@ class CdpDiscoveryAndAllowLifecycleTests(unittest.TestCase):
             user_gemini_page = mock.MagicMock()
             user_gemini_page.url = "https://gemini.google.com/u/2/app/conv123?hl=en"
             user_gitlab_page = mock.MagicMock()
-            user_gitlab_page.url = "https://gitlab.wd.in/team/proj"
+            user_gitlab_page.url = "https://git.example.invalid/team/proj"
 
             fake_ctx = mock.MagicMock()
             fake_ctx.pages = [user_gemini_page, user_gitlab_page]
@@ -2510,7 +2510,7 @@ class GeminiRouteAndTabOwnershipTests(unittest.TestCase):
         non_gemini = [
             "chrome://settings",
             "about:blank",
-            "https://gitlab.wd.in/org/repo/-/issues/10",
+            "https://git.example.invalid/org/repo/-/issues/10",
             "https://accounts.google.com/signin/v2",
         ]
         # Inherit /u/0 and strip conversation ID & query string
@@ -2582,11 +2582,11 @@ class GeminiRouteAndTabOwnershipTests(unittest.TestCase):
             activated = []
 
             def fake_current_tab():
-                return {"targetId": "user-gitlab-1", "url": "https://gitlab.wd.in/team/proj"}
+                return {"targetId": "user-gitlab-1", "url": "https://git.example.invalid/team/proj"}
 
             def fake_list_tabs(include_chrome: bool = False):
                 return [
-                    {"targetId": "user-gitlab-1", "url": "https://gitlab.wd.in/team/proj"},
+                    {"targetId": "user-gitlab-1", "url": "https://git.example.invalid/team/proj"},
                     {"targetId": "user-gemini-1", "url": "https://gemini.google.com/u/0/app/oldconv777"},
                 ]
 
@@ -3981,6 +3981,246 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
                         synthetic=True,
                     )
             self.assertEqual(list((root / "02_OUTBOX").glob("*.partial.md")), [partial_file])
+
+    def test_browser_harness_concurrency_mutex_serializes_and_times_out(self) -> None:
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge_root = Path(tmp) / "bridge"
+            fake_harness = Path(tmp) / "browser-harness"
+            fake_harness.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_harness.chmod(0o755)
+
+            active_count = 0
+            max_active = 0
+            state_lock = threading.Lock()
+
+            def fake_run(cmd, **kwargs):
+                nonlocal active_count, max_active
+                with state_lock:
+                    active_count += 1
+                    max_active = max(max_active, active_count)
+                time.sleep(0.08)
+                with state_lock:
+                    active_count -= 1
+                payload = {
+                    "ok": True,
+                    "result_md": "Serialized harness reply",
+                    "selected_model": "4 Carbon",
+                    "fallback_used": False,
+                    "latency_s": 0.08,
+                }
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="AGY_RELAY_RESULT_JSON:" + json.dumps(payload) + "\n",
+                    stderr="",
+                )
+
+            results = []
+            errors = []
+
+            def worker(tid: str) -> None:
+                try:
+                    results.append(
+                        web_relay.relay_via_browser_harness(
+                            tid,
+                            "hello",
+                            model="4 Carbon",
+                            thinking="Low",
+                            timeout=30,
+                            bridge_root=bridge_root,
+                            lock_timeout=5.0,
+                        )
+                    )
+                except Exception as exc:
+                    errors.append(exc)
+
+            with mock.patch.object(
+                web_relay, "_resolve_browser_harness_bin", return_value=fake_harness
+            ), mock.patch.object(
+                web_relay.subprocess, "run", side_effect=fake_run
+            ):
+                t1 = threading.Thread(target=worker, args=("t_serial_1",))
+                t2 = threading.Thread(target=worker, args=("t_serial_2",))
+                t1.start()
+                t2.start()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 2)
+            self.assertEqual(max_active, 1)
+            self.assertTrue((bridge_root / "00_STATE" / "browser_harness.lock").is_file())
+
+            # Verify finite lock timeout raises clear WebRelayError when another holder owns flock
+            lock_path = web_relay._resolve_browser_harness_lock_path(bridge_root)
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                web_relay.fcntl.flock(fd, web_relay.fcntl.LOCK_EX | web_relay.fcntl.LOCK_NB)
+                with self.assertRaises(web_relay.WebRelayError) as lock_ctx:
+                    with web_relay._browser_harness_mutex(lock_path, wait_timeout=0.15):
+                        pass
+                self.assertIn("concurrency lock", str(lock_ctx.exception))
+            finally:
+                web_relay.fcntl.flock(fd, web_relay.fcntl.LOCK_UN)
+                os.close(fd)
+
+    def test_no_rclone_local_fallback_and_ergonomic_run_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            repo = Path(tmp) / "repo"
+            repo.mkdir(parents=True)
+            (repo / "main.py").write_text("print('hi')\n", encoding="utf-8")
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("AGY_GEMINI_BRIDGE_REMOTE", "AGY_BRIDGE_NO_LAUNCH", "AGY_BRIDGE_BROWSER_POLICY")
+            }
+            clean_env["HOME"] = str(Path(tmp) / "empty_home")
+
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+                bridge.shutil, "which", return_value=None
+            ), mock.patch.object(
+                bridge.subprocess,
+                "run",
+                side_effect=AssertionError("Must never invoke rclone when absent and no --remote passed"),
+            ):
+                init_res = self._run_cli(["init", "--bridge-root", str(root)])
+                self.assertFalse(init_res["synced"])
+                self.assertEqual(init_res["sync_skipped_reason"], "rclone_not_installed")
+
+                pack_res = self._run_cli([
+                    "pack", "--bridge-root", str(root), "--synthetic",
+                    "--type", "research", "--title", "No rclone pack", "--instructions", "Check.",
+                ])
+                self.assertFalse(pack_res["synced"])
+                self.assertEqual(pack_res["sync_skipped_reason"], "rclone_not_installed")
+                tid = pack_res["taskId"]
+
+                with mock.patch.object(bridge, "_playwright_available", return_value=False), mock.patch.object(
+                    bridge, "_is_cdp_reachable", return_value=False
+                ), mock.patch.object(
+                    bridge.web_relay, "is_browser_harness_available", return_value=False
+                ), mock.patch.object(
+                    bridge.web_relay, "is_ego_browser_available", return_value=False
+                ), mock.patch.object(
+                    bridge, "_is_local_llm_reachable", return_value=False
+                ):
+                    relay_res = self._run_cli([
+                        "relay", "--bridge-root", str(root), "--task-id", tid, "--mode", "auto",
+                    ])
+                self.assertEqual(relay_res["mode"], "bundle")
+                self.assertFalse(relay_res["synced"])
+                self.assertEqual(relay_res["sync_skipped_reason"], "rclone_not_installed")
+                self.assertIn("--no-sync", relay_res["next_step"])
+
+                with mock.patch.object(sys, "stdin", io.StringIO(f"# Result: {tid}\nLocal ok.\n")):
+                    sub_res = self._run_cli([
+                        "submit", "--bridge-root", str(root), "--synthetic", "--task-id", tid, "--file", "-",
+                    ])
+                self.assertFalse(sub_res["synced"])
+                self.assertEqual(sub_res["sync_skipped_reason"], "rclone_not_installed")
+
+                col_res = self._run_cli([
+                    "collect", "--bridge-root", str(root), "--synthetic", "--task-id", tid,
+                ])
+                self.assertFalse(col_res["synced"])
+                self.assertEqual(col_res["sync_skipped_reason"], "rclone_not_installed")
+
+                # Ergonomic 1-line `run "prompt"` without --title or --instructions
+                long_prompt = "Explain this repository architecture and highlight the key entrypoints clearly"
+                run_res = self._run_cli([
+                    "run", long_prompt, "--bridge-root", str(root), "--project", str(repo),
+                    "--mode", "bundle", "--synthetic",
+                ])
+                self.assertEqual(run_res["status"], "OK")
+                self.assertEqual(run_res["mode"], "bundle")
+                self.assertFalse(run_res["synced"])
+                self.assertEqual(run_res["sync_skipped_reason"], "rclone_not_installed")
+                self.assertIn("--no-sync", run_res["next_step"])
+                inbox_txt = Path(run_res["inbox_path"]).read_text(encoding="utf-8")
+                self.assertIn(long_prompt, inbox_txt)
+
+                # Explicit --remote or pull-doc without rclone MUST fail clearly
+                err_remote = self._run_cli_err([
+                    "pack", "--bridge-root", str(root), "--remote", "gdrive:CUSTOM",
+                    "--type", "research", "--title", "Needs rclone", "--instructions", "Check.",
+                ])
+                self.assertIn("rclone binary not found", err_remote)
+
+                err_pulldoc = self._run_cli_err([
+                    "pull-doc", "--bridge-root", str(root), "--task-id", tid, "--latest",
+                ])
+                self.assertIn("rclone binary not found", err_pulldoc)
+
+            # When rclone binary exists in PATH but remote [gdrive] is not configured -> graceful local fallback
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+                bridge.shutil, "which", side_effect=lambda name: "/usr/bin/rclone" if name == "rclone" else None
+            ):
+                init_unconf = self._run_cli(["init", "--bridge-root", str(root)])
+                self.assertFalse(init_unconf["synced"])
+                self.assertEqual(init_unconf["sync_skipped_reason"], "rclone_remote_not_configured")
+
+    def test_cross_platform_chrome_discovery_playwright_only_and_english_copy(self) -> None:
+        self.assertIn("v2.6.0", bridge.PROTOCOL_MD)
+        self.assertIn("Cross-platform (macOS/Linux)", bridge.build_parser().description or "")
+        self.assertIn("/Applications/Chromium.app/Contents/MacOS/Chromium", web_relay.CHROME_BINARY_CANDIDATES)
+        self.assertIn("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", web_relay.CHROME_BINARY_CANDIDATES)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            wsl_users = Path(tmp) / "wsl_users"
+            (wsl_users / "alice" / "AppData" / "Local" / "Google" / "Chrome" / "User Data").mkdir(parents=True)
+            (wsl_users / "Public").mkdir(parents=True)
+
+            darwin_cands = web_relay._devtools_active_port_candidates(platform="darwin", home_dir=fake_home)
+            self.assertTrue(any("Google/Chrome Canary/DevToolsActivePort" in str(p) for p in darwin_cands))
+            self.assertTrue(any("Chromium/DevToolsActivePort" in str(p) for p in darwin_cands))
+            self.assertTrue(any("Brave-Browser/DevToolsActivePort" in str(p) for p in darwin_cands))
+
+            linux_cands = web_relay._devtools_active_port_candidates(
+                platform="linux", home_dir=fake_home, wsl_users_root=wsl_users
+            )
+            self.assertTrue(any("snap/chromium/common/chromium/DevToolsActivePort" in str(p) for p in linux_cands))
+            self.assertTrue(any("alice/AppData/Local/Google/Chrome/User Data/DevToolsActivePort" in str(p) for p in linux_cands))
+            self.assertFalse(any("Public/AppData" in str(p) for p in linux_cands))
+
+            # Playwright-only (no browser-harness) with ws_available must NOT trap user in authorization_required=True
+            dtp = Path(tmp) / "DevToolsActivePort"
+            dtp.write_text("41235\n/devtools/browser/pw-only-uuid\n", encoding="utf-8")
+            fake_sock = mock.MagicMock()
+            fake_sock.__enter__.return_value = fake_sock
+            fake_sock.__exit__.return_value = False
+            no_harness_st = {
+                "installed": False,
+                "daemon_alive": False,
+                "tab_attached": False,
+                "ready_for_relay": False,
+                "browser_ready": False,
+                "chrome_running": False,
+                "permission_blocked": False,
+                "usable": False,
+                "needs_connect": False,
+                "detail": "browser-harness binary not found",
+            }
+            with mock.patch.object(
+                web_relay, "_resolve_browser_harness_bin", return_value=None
+            ), mock.patch.object(
+                web_relay, "get_browser_harness_status", return_value=no_harness_st
+            ), mock.patch.object(
+                web_relay, "_probe_cdp_http_status", return_value=(404, None, "HTTP 404")
+            ), mock.patch.object(
+                web_relay.socket, "create_connection", return_value=fake_sock
+            ), mock.patch.object(
+                web_relay, "_playwright_available", return_value=True
+            ):
+                pw_st = web_relay.browser_status(cdp_url="http://127.0.0.1:41235", active_port_file=dtp)
+            self.assertFalse(pw_st["authorization_required"])
+            self.assertIn("Playwright CDP mode", pw_st["recommended_action"])
+            self.assertIn("browser start", pw_st["recommended_action"])
 
 
 if __name__ == "__main__":
