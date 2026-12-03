@@ -34,7 +34,11 @@ Make **ONLY ONE** direct call to the native eager MCP tools (never chain redunda
 ## 2. Core Offload Rules
 
 - **Honor Background Pre-Dispatch**: When `<SYSTEM_MESSAGE>` reports `[agy-bridge autopilot] Background Web Gemini job <job_id> ... is ALREADY RUNNING`, immediately call `mcp_agy-gemini-bridge_bridge_jobs(action="wait", job_id="<job_id>")` instead of answering from scratch.
-- **Everyday Auto-Offload**: Offload comparisons, research, explanations, brainstorming, and drafting via `mcp_agy-gemini-bridge_bridge_run(prompt="...", model="4 Carbon", thinking="Low")` (or `"4 Neon"` / `"High"` for deep writing/architecture).
+- **3-Tier Model Routing (`bridge_run` / `agy-bridge run`)**:
+  - `model="4 Neon", thinking="XHigh"`: Use **ONLY** for deep planning (`architecture`), heavy audits (`blind-audit`, `files`, `diff`), and concise final review verdicts.
+  - `model="4 Hydrogen", thinking="High"`: Use for Web Gemini code and prose execution (`content-draft`, `design-canvas`, `data-analysis`).
+  - `model="4 Carbon", thinking="Low"`: Use for fast everyday Q&A (`research` without `files`/`diff`).
+- **Everyday Auto-Offload**: Offload comparisons, research, explanations, and brainstorming via `mcp_agy-gemini-bridge_bridge_run(prompt="...", model="4 Carbon", thinking="Low")` (or `task_type="content-draft"` -> `"4 Hydrogen"` / `"High"` for code/prose execution).
 - **Mandatory Heavy Offload**: Before reading `>= 3` large files (`> 300` lines each) or running repo-wide audits/research/data analysis, offload via `mcp_agy-gemini-bridge_bridge_run(prompt=..., project=..., files=..., diff=...)` or `agy-bridge pack -> relay --mode auto -> collect`, then read ONLY the condensed `03_ARCHIVE/<taskId>/<taskId>.result.md`.
 - **Existing-Chrome Safety**: Respect `browser_policy` (`existing-only` / `existing-first` / `warm-pool`); pass `reuse_existing=True` / `no_launch=True` when running against an open Chrome session. Use `agy-bridge doctor` and `agy-bridge setup` for read-only diagnostics and one-step configuration.
 - **Skip Only For**: Trivial greetings, pure local git/test commands, line-anchored small edits (`<= 1-2` files), or explicit `local-only` / `skip bridge`.

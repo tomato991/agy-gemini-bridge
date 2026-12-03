@@ -1750,6 +1750,16 @@ def _build_model_candidates(requested_model: str) -> List[str]:
     return ordered
 
 
+def _build_thinking_candidates(thinking: str) -> List[str]:
+    """Return ordered lowercase thinking-level candidates with XHigh -> High fallback."""
+    want = (thinking or "").strip().lower()
+    if not want:
+        return []
+    if want in ("xhigh", "extra high", "extra-high"):
+        return ["xhigh", "extra high", "high"]
+    return [want]
+
+
 def _select_gemini_model(
     page: Any,
     requested_model: str,
@@ -1833,8 +1843,8 @@ def _select_gemini_model(
     else:
         selected_model = current_label
 
-    want_thinking = (thinking or "").strip().lower()
-    if want_thinking:
+    thinking_candidates = _build_thinking_candidates(thinking)
+    if thinking_candidates:
         try:
             sub_locs = page.locator('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item')
             sub_cnt = sub_locs.count()
@@ -1850,11 +1860,17 @@ def _select_gemini_model(
                             )
                             t_cnt = t_locs.count()
                             if isinstance(t_cnt, int) and t_cnt > 0:
-                                for tidx in range(t_cnt):
-                                    titem = t_locs.nth(tidx)
-                                    ttxt = (titem.inner_text() or "").strip().splitlines()[0].strip().lower()
-                                    if ttxt == want_thinking:
-                                        titem.click()
+                                picked_thinking = False
+                                for cand_think in thinking_candidates:
+                                    for tidx in range(t_cnt):
+                                        titem = t_locs.nth(tidx)
+                                        lines = (titem.inner_text() or "").strip().splitlines()
+                                        ttxt = lines[0].strip().lower() if lines else ""
+                                        if ttxt == cand_think:
+                                            titem.click()
+                                            picked_thinking = True
+                                            break
+                                    if picked_thinking:
                                         break
                             break
                     except Exception:
@@ -2828,17 +2844,21 @@ def _select_model(cand_list, thinking_lvl):
           return false;
         })()''')
         wait(0.25)
+        want_t = thinking_lvl.strip().lower()
+        t_cands = ["xhigh", "extra high", "high"] if want_t in ("xhigh", "extra high", "extra-high") else [want_t]
         t_expr = (
             "(() => {"
-            "const want = " + json.dumps(thinking_lvl.strip().lower()) + ";"
-            "if (!want) return false;"
+            "const wants = " + json.dumps(t_cands) + ";"
+            "if (!wants.length || !wants[0]) return false;"
             "const items = Array.from(document.querySelectorAll('.submenu-container gem-menu-item[role=\"menuitemradio\"], .cdk-overlay-pane [role=\"menuitemradio\"], .cdk-overlay-pane [role=\"menuitem\"], .cdk-overlay-pane [role=\"radio\"], .cdk-overlay-pane button, [data-test-id*=\"thinking\"] button'));"
-            "for (const el of items) {"
-            "  const r = el.getBoundingClientRect();"
-            "  if (r.width <= 0 || r.height <= 0) continue;"
-            "  const firstLine = (el.innerText || el.textContent || '').trim().split('\\n')[0].trim().toLowerCase();"
-            "  const txt = (el.innerText || el.textContent || '').trim().toLowerCase();"
-            "  if (firstLine === want || txt === want || new RegExp('\\\\b' + want + '\\\\b').test(firstLine)) { el.click(); return true; }"
+            "for (const want of wants) {"
+            "  for (const el of items) {"
+            "    const r = el.getBoundingClientRect();"
+            "    if (r.width <= 0 || r.height <= 0) continue;"
+            "    const firstLine = (el.innerText || el.textContent || '').trim().split('\\n')[0].trim().toLowerCase();"
+            "    const txt = (el.innerText || el.textContent || '').trim().toLowerCase();"
+            "    if (firstLine === want || txt === want || new RegExp('\\\\b' + want + '\\\\b').test(firstLine)) { el.click(); return true; }"
+            "  }"
             "}"
             "return false;"
             "})()"
@@ -3638,8 +3658,11 @@ async function selectModel(page, candList, thinkingLvl, cachedState) {
   });
   const wantModel = candList[0] || "";
   const wantThink = (thinkingLvl || "").trim().toLowerCase();
+  const thinkCands = (wantThink === "xhigh" || wantThink === "extra high" || wantThink === "extra-high")
+    ? ["xhigh", "extra high", "high"]
+    : (wantThink ? [wantThink] : []);
   const modelAlreadyOk = modelMatchesLabel(curLabel, wantModel);
-  const thinkAlreadyInLabel = !wantThink || new RegExp("\\b" + wantThink + "\\b", "i").test(curLabel || "");
+  const thinkAlreadyInLabel = !thinkCands.length || thinkCands.some((t) => new RegExp("\\b" + t + "\\b", "i").test(curLabel || ""));
   const cachedOk = Boolean(
     cachedState &&
       cachedState.model &&
@@ -3725,23 +3748,25 @@ async function selectModel(page, candList, thinkingLvl, cachedState) {
           { timeout: 1000, polling: 40 }
         );
       } catch (_e) {}
-      await page.evaluate((want) => {
+      await page.evaluate((wants) => {
         const items = Array.from(
           document.querySelectorAll(
             '.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="radio"], .cdk-overlay-pane button'
           )
         );
-        for (const el of items) {
-          const r = el.getBoundingClientRect();
-          if (r.width <= 0 || r.height <= 0) continue;
-          const firstLine = (el.innerText || el.textContent || "").trim().split("\n")[0].trim().toLowerCase();
-          if (firstLine === want || new RegExp("\\b" + want + "\\b").test(firstLine)) {
-            if (el.getAttribute("aria-checked") !== "true") el.click();
-            return true;
+        for (const want of wants) {
+          for (const el of items) {
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            const firstLine = (el.innerText || el.textContent || "").trim().split("\n")[0].trim().toLowerCase();
+            if (firstLine === want || new RegExp("\\b" + want + "\\b").test(firstLine)) {
+              if (el.getAttribute("aria-checked") !== "true") el.click();
+              return true;
+            }
           }
         }
         return false;
-      }, wantThink);
+      }, thinkCands);
     }
   }
 
