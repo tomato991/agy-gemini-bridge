@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Comprehensive tests for v2.5.0 Background Autopilot, Async Job Queue, Hooks, and Native MCP Server."""
+"""Comprehensive tests for v2.6.0 Background Autopilot, Async Job Queue, Hooks, and Native MCP Server."""
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import os
@@ -16,6 +17,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent
 if str(REPO_ROOT) not in sys.path:
@@ -121,7 +123,9 @@ class _IsolatedEnvMixin:
             "AGY_BRIDGE_AUTOPILOT": None,
             "AGY_BRIDGE_EVERYDAY_AUTO": None,
             "AGY_BRIDGE_BG_DISPATCH": None,
-            "AGY_BRIDGE_AUTO_WARM": None,
+            "AGY_BRIDGE_AUTO_WARM": "0",
+            "AGY_BRIDGE_BROWSER_POLICY": None,
+            "AGY_BRIDGE_NO_LAUNCH": None,
             "AGY_DISABLE_BRIDGE_GUARD_HOOK": None,
             "AGY_BRIDGE_MOCK_WORKER_REPLY": None,
             "AGY_BRIDGE_MOCK_WORKER_DELAY_S": None,
@@ -587,6 +591,204 @@ class BridgeCliAutopilotAndJobsSubprocessTests(_IsolatedEnvMixin, unittest.TestC
             self.assertEqual(proc.returncode, 0, f"args={args} stderr={proc.stderr}")
             parsed = json.loads(proc.stdout)
             self.assertTrue(parsed.get("ok"), parsed)
+
+        # CLI guard browser-policy roundtrip
+        for policy in ("existing-only", "existing-first", "warm-pool"):
+            proc = subprocess.run(
+                [str(BRIDGE_BIN), "--no-sync", "guard", "browser-policy", policy],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, f"policy={policy} stderr={proc.stderr}")
+            parsed = json.loads(proc.stdout)
+            self.assertEqual(parsed.get("status"), "OK")
+            self.assertEqual(parsed.get("browser_policy"), policy)
+
+
+class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        self._setup_isolated_env()
+        scripts_dir = str(MCP_SERVER_SCRIPT.parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import mcp_server  # noqa: E402
+
+        self.mcp_server = mcp_server
+
+    def tearDown(self) -> None:
+        self._teardown_isolated_env()
+
+    def test_browser_policy_normalization_defaults_and_warm_hard_block(self) -> None:
+        self.assertEqual(autopilot.AUTOPILOT_VERSION, "2.6.0")
+        self.assertEqual(self.mcp_server.SERVER_VERSION, "2.6.0")
+
+        self.assertEqual(autopilot.normalize_browser_policy("reuse-existing"), "existing-only")
+        self.assertEqual(autopilot.normalize_browser_policy("no-launch"), "existing-only")
+        self.assertEqual(autopilot.normalize_browser_policy("auto"), "existing-first")
+        self.assertEqual(autopilot.normalize_browser_policy("warm-pool"), "warm-pool")
+        self.assertEqual(autopilot.normalize_browser_policy(None), "existing-first")
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGY_BRIDGE_AUTO_WARM", None)
+            os.environ.pop("AGY_BRIDGE_BROWSER_POLICY", None)
+            os.environ.pop("AGY_BRIDGE_NO_LAUNCH", None)
+
+            # Safe defaults without guard.json
+            cfg = autopilot.load_autopilot_config()
+            self.assertEqual(cfg["browser_policy"], "existing-first")
+            self.assertFalse(cfg["auto_warm_daemon"])
+            self.assertFalse(autopilot.effective_no_launch(cfg=cfg))
+
+            # guard.json warm-pool enables auto_warm_daemon automatically
+            autopilot.save_guard_config_patch({"browser_policy": "warm-pool"})
+            cfg_warm = autopilot.load_autopilot_config()
+            self.assertEqual(cfg_warm["browser_policy"], "warm-pool")
+            self.assertTrue(cfg_warm["auto_warm_daemon"])
+
+            # AGY_BRIDGE_NO_LAUNCH=1 overrides guard.json warm-pool -> existing-only & blocks warm daemon
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_NO_LAUNCH": "1"}):
+                self.assertEqual(autopilot.resolve_browser_policy(), "existing-only")
+                self.assertTrue(autopilot.effective_no_launch())
+                with mock.patch("subprocess.Popen") as spy_popen:
+                    w1 = autopilot.trigger_background_warm_daemon(force=True)
+                    self.assertFalse(w1["started"])
+                    self.assertTrue(w1["skipped"])
+                    self.assertEqual(w1["reason"], "browser_policy_existing_only")
+                    self.assertEqual(spy_popen.call_count, 0)
+
+            # guard.json existing-only hard-blocks warm daemon even with force=True
+            autopilot.save_guard_config_patch({"browser_policy": "existing-only"})
+            with mock.patch("subprocess.Popen") as spy_popen:
+                w2 = autopilot.trigger_background_warm_daemon(force=True)
+                self.assertFalse(w2["started"])
+                self.assertTrue(w2["skipped"])
+                self.assertEqual(w2["reason"], "browser_policy_existing_only")
+                self.assertEqual(spy_popen.call_count, 0)
+
+            # AGY_BRIDGE_AUTO_WARM=0 hard-blocks warm daemon under warm-pool
+            autopilot.save_guard_config_patch({"browser_policy": "warm-pool"})
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_AUTO_WARM": "0"}):
+                with mock.patch("subprocess.Popen") as spy_popen:
+                    w3 = autopilot.trigger_background_warm_daemon(force=True)
+                    self.assertFalse(w3["started"])
+                    self.assertTrue(w3["skipped"])
+                    self.assertEqual(w3["reason"], "auto_warm_disabled")
+                    self.assertEqual(spy_popen.call_count, 0)
+
+    def test_mcp_schemas_run_task_id_elapsed_ms_forwarding_and_timeouts(self) -> None:
+        tools_by_name = {t["name"]: t for t in self.mcp_server.TOOL_DEFINITIONS}
+        self.assertIn("browser_policy", tools_by_name["autopilot"]["inputSchema"]["properties"])
+        self.assertIn("reuse_existing", tools_by_name["run"]["inputSchema"]["properties"])
+        self.assertIn("no_launch", tools_by_name["run"]["inputSchema"]["properties"])
+        self.assertIn("120", tools_by_name["jobs"]["inputSchema"]["properties"]["timeout_seconds"]["description"])
+
+        import bridge  # noqa: E402
+
+        captured_ns: List[argparse.Namespace] = []
+
+        def _fake_cmd_run_legacy_keys(ns: argparse.Namespace) -> Dict[str, Any]:
+            captured_ns.append(ns)
+            return {
+                "status": "OK",
+                "taskId": "task-legacy-123",
+                "mode": "cdp",
+                "selected_model": "4 Neon",
+                "total_wall_s": 2.345,
+                "result_md": "Legacy keys body",
+            }
+
+        # 1. Under existing-only: reuse_existing/no_launch auto-forced True; heavy task defaults timeout=240
+        autopilot.save_guard_config_patch({"browser_policy": "existing-only"})
+        with mock.patch.object(bridge, "cmd_run", side_effect=_fake_cmd_run_legacy_keys):
+            out_txt, is_err = self.mcp_server._handle_run_tool({
+                "prompt": "Audit architecture",
+                "task_type": "architecture",
+            })
+        self.assertFalse(is_err)
+        self.assertIn("task_id=task-legacy-123", out_txt)
+        self.assertIn("channel=cdp", out_txt)
+        self.assertIn("elapsed_ms=2345", out_txt)
+        self.assertNotIn("task_id=None", out_txt)
+        self.assertNotIn("elapsed_ms=None", out_txt)
+        self.assertTrue(captured_ns[-1].reuse_existing)
+        self.assertTrue(captured_ns[-1].no_launch)
+        self.assertEqual(captured_ns[-1].timeout, 240)
+
+        # 2. Everyday task defaults timeout=180; omitted elapsed_ms & total_wall_s falls back to monotonic timer (never None)
+        def _fake_cmd_run_no_timing(ns: argparse.Namespace) -> Dict[str, Any]:
+            captured_ns.append(ns)
+            return {"status": "OK", "task_id": "task-new-456", "channel": "browser-harness", "result_md": "OK"}
+
+        autopilot.save_guard_config_patch({"browser_policy": "existing-first"})
+        with mock.patch.object(bridge, "cmd_run", side_effect=_fake_cmd_run_no_timing):
+            out2, is_err2 = self.mcp_server._handle_run_tool({
+                "prompt": "Explain TCP vs UDP",
+                "reuse_existing": True,
+                "no_launch": False,
+            })
+        self.assertFalse(is_err2)
+        self.assertIn("task_id=task-new-456", out2)
+        self.assertNotIn("elapsed_ms=None", out2)
+        self.assertRegex(out2, r"elapsed_ms=\d+")
+        self.assertEqual(captured_ns[-1].timeout, 180)
+        self.assertTrue(captured_ns[-1].reuse_existing)
+        self.assertFalse(captured_ns[-1].no_launch)
+
+        # 3. Model "4 Neon" alone triggers 240s default timeout
+        with mock.patch.object(bridge, "cmd_run", side_effect=_fake_cmd_run_no_timing):
+            self.mcp_server._handle_run_tool({"prompt": "Deep question", "model": "4 Neon"})
+        self.assertEqual(captured_ns[-1].timeout, 240)
+
+        # 4. jobs(action="wait") defaults timeout_seconds to 120.0
+        with mock.patch.object(autopilot, "wait_job", return_value={"ok": True, "result_text": "done"}) as spy_wait:
+            self.mcp_server._handle_jobs_tool({"action": "wait", "job_id": "bg-1"})
+            spy_wait.assert_called_once_with("bg-1", timeout_s=120.0)
+
+    def test_worker_job_forwards_flags_and_reads_taskId_fallback(self) -> None:
+        import bridge  # noqa: E402
+
+        autopilot.save_guard_config_patch({"browser_policy": "existing-only"})
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 999999
+        fake_proc.poll.return_value = 0
+        with mock.patch("subprocess.Popen", return_value=fake_proc):
+            dispatched = autopilot.spawn_background_job(
+                prompt="Audit repo architecture",
+                task_type="architecture",
+                model="4 Neon",
+                timeout_seconds=300,
+                reuse_existing=True,
+                no_launch=True,
+                dedup_window_s=0,
+            )
+        self.assertTrue(dispatched["dispatched"])
+        job_id = dispatched["job_id"]
+        rec = autopilot.get_job(job_id)
+        assert rec is not None
+        self.assertEqual(rec["timeout_seconds"], 300)
+        self.assertTrue(rec["reuse_existing"])
+        self.assertTrue(rec["no_launch"])
+
+        captured_ns: List[argparse.Namespace] = []
+
+        def _fake_worker_cmd_run(ns: argparse.Namespace) -> Dict[str, Any]:
+            captured_ns.append(ns)
+            return {"status": "OK", "taskId": "worker-task-789", "mode": "browser-harness", "result_md": "Worker OK"}
+
+        with mock.patch.object(bridge, "cmd_run", side_effect=_fake_worker_cmd_run):
+            rc = autopilot._execute_worker_job(job_id)
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured_ns[0].timeout, 300)
+        self.assertTrue(captured_ns[0].reuse_existing)
+        self.assertTrue(captured_ns[0].no_launch)
+
+        done_rec = autopilot.get_job(job_id, include_result=True)
+        assert done_rec is not None
+        self.assertEqual(done_rec["status"], "done")
+        self.assertEqual(done_rec["task_id"], "worker-task-789")
+        self.assertIsNotNone(done_rec["elapsed_ms"])
 
 
 if __name__ == "__main__":
