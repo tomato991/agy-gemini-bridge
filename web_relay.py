@@ -2682,6 +2682,8 @@ def _build_browser_harness_relay_script(
     timeout: int = 240,
     upload_timeout: float = 30.0,
     debug_upload: bool = False,
+    tool_mode: str = "",
+    assets_out_dir: Optional[Union[str, Path]] = None,
 ) -> str:
     combined_attachments: List[str] = []
     for item in [snapshot_path_str, *list(attachments)]:
@@ -2690,19 +2692,26 @@ def _build_browser_harness_relay_script(
             combined_attachments.append(s)
     cand_list = list(candidates) if candidates else _build_harness_model_candidates("4 Neon")
     target_gemini = (gemini_url or "").strip() or DEFAULT_GEMINI_URL
+    assets_dir_str = (
+        str(Path(assets_out_dir).expanduser().resolve())
+        if assets_out_dir is not None and str(assets_out_dir).strip()
+        else ""
+    )
     extract_fn_literal = json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip())
     open_menu_fn_literal = json.dumps(OPEN_UPLOAD_MENU_JS.strip())
     click_item_fn_literal = json.dumps(CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip())
     score_input_fn_literal = json.dumps(SCORE_AND_MARK_FILE_INPUT_JS.strip())
     probe_upload_fn_literal = json.dumps(PROBE_UPLOAD_STATE_JS.strip())
-    template = r"""import json, re, time
+    template = r"""import base64, json, os, re, time
 
 GEMINI_URL = __GEMINI_URL__
 TASK_ID = __TASK_ID__
 TASK_TEXT = __TASK_TEXT__
 ATTACHMENTS = __ATTACHMENTS__
+ASSETS_OUT_DIR = __ASSETS_OUT_DIR__
 CANDIDATES = __CANDIDATES__
 THINKING = __THINKING__
+TOOL_MODE = __TOOL_MODE__
 TIMEOUT_S = __TIMEOUT_S__
 UPLOAD_TIMEOUT_S = __UPLOAD_TIMEOUT_S__
 DEBUG_UPLOAD = __DEBUG_UPLOAD__
@@ -2871,6 +2880,40 @@ def _select_model(cand_list, thinking_lvl):
     wait(0.2)
     return picked_idx, picked_name
 
+def _enable_tool_mode(mode_name):
+    if not mode_name:
+        return
+    pattern = "create image|生成图片" if mode_name == "create_image" else str(mode_name)
+    opened = js('''(() => {
+      const btn = document.querySelector('button[aria-label*="Upload & tools" i], button[aria-label*="上传和工具"], button[aria-label*="Tools" i]');
+      if (!btn) return false;
+      btn.click();
+      return true;
+    })()''')
+    if not opened:
+        return
+    wait(0.4)
+    click_expr = (
+        "(() => {"
+        "const re = new RegExp(" + json.dumps(pattern) + ", 'i');"
+        "const items = Array.from(document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role=\"menuitem\"], .cdk-overlay-pane [role=\"option\"]'));"
+        "for (const el of items) {"
+        "  const r = el.getBoundingClientRect();"
+        "  const st = getComputedStyle(el);"
+        "  if (r.width <= 0 || r.height <= 0 || st.display === 'none' || st.visibility === 'hidden') continue;"
+        "  const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();"
+        "  if (re.test(txt)) { el.click(); return true; }"
+        "}"
+        "return false;"
+        "})()"
+    )
+    clicked = js(click_expr)
+    if not clicked:
+        js('''(() => {
+          document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
+        })()''')
+    wait(0.3)
+
 def _upload_attachments(file_paths):
     if not file_paths:
         return
@@ -3020,6 +3063,157 @@ def _insert_and_send(text):
         wait(0.5)
     return initial_count
 
+def _save_generated_assets(min_idx, out_dir):
+    if not out_dir:
+        return []
+    find_expr = (
+        "(() => {"
+        "const nodes = document.querySelectorAll('model-response');"
+        "if (!nodes || nodes.length <= " + str(int(min_idx)) + ") return [];"
+        "const latest = nodes[nodes.length - 1];"
+        "const found = [];"
+        "const seen = new Set();"
+        "for (const img of latest.querySelectorAll('img')) {"
+        "  const src = img.currentSrc || img.src || '';"
+        "  if (!src || seen.has(src)) continue;"
+        "  const r = img.getBoundingClientRect();"
+        "  const w = img.naturalWidth || r.width || 0;"
+        "  const h = img.naturalHeight || r.height || 0;"
+        "  if (w < 150 || h < 100) continue;"
+        "  seen.add(src);"
+        "  found.push({src, alt: img.alt || '', w, h});"
+        "}"
+        "return found;"
+        "})()"
+    )
+    imgs = js(find_expr) or []
+    if not imgs:
+        return []
+    os.makedirs(out_dir, exist_ok=True)
+    saved = []
+
+    def _write_data_url(data_url, dest_path):
+        if isinstance(data_url, str) and "," in data_url:
+            b64_part = data_url.split(",", 1)[1].strip()
+            if b64_part:
+                raw = base64.b64decode(b64_part)
+                if raw:
+                    with open(dest_path, "wb") as fh:
+                        fh.write(raw)
+                    return True
+        return False
+
+    for i, item in enumerate(imgs):
+        src = str(item.get("src") or "") if isinstance(item, dict) else ""
+        if not src:
+            continue
+        num = f"{i + 1:02d}"
+        ext = ".png"
+        if src.startswith("data:image/jpeg"):
+            ext = ".jpg"
+        elif src.startswith("data:image/webp"):
+            ext = ".webp"
+        dest = os.path.join(out_dir, f"gemini_asset_{num}{ext}")
+
+        # 1) Direct data:image/ URL decode
+        if src.startswith("data:image/"):
+            try:
+                if _write_data_url(src, dest):
+                    saved.append(dest)
+                    continue
+            except Exception:
+                pass
+
+        # 2) Async CDP Runtime.evaluate fetch -> Blob -> FileReader.readAsDataURL
+        fetch_expr = (
+            "(async () => {"
+            "try {"
+            "  const u = " + json.dumps(src) + ";"
+            "  const r = await fetch(u, u.startsWith('blob:') ? {} : {credentials: 'include'});"
+            "  if (!r.ok) return '';"
+            "  const blob = await r.blob();"
+            "  return await new Promise((resolve) => {"
+            "    const fr = new FileReader();"
+            "    fr.onloadend = () => resolve(typeof fr.result === 'string' ? fr.result : '');"
+            "    fr.onerror = () => resolve('');"
+            "    fr.readAsDataURL(blob);"
+            "  });"
+            "} catch (_e) { return ''; }"
+            "})()"
+        )
+        try:
+            eval_res = cdp("Runtime.evaluate", expression=fetch_expr, awaitPromise=True, returnByValue=True)
+            data_url = ""
+            if isinstance(eval_res, dict):
+                inner = eval_res.get("result")
+                if isinstance(inner, dict):
+                    data_url = str(inner.get("value") or "")
+                else:
+                    data_url = str(eval_res.get("value") or "")
+            elif isinstance(eval_res, str):
+                data_url = eval_res
+            if _write_data_url(data_url, dest):
+                saved.append(dest)
+                continue
+        except Exception:
+            pass
+
+        # 3) Canvas drawImage -> toDataURL('image/png')
+        canvas_expr = (
+            "(() => {"
+            "try {"
+            "  const u = " + json.dumps(src) + ";"
+            "  const im = Array.from(document.querySelectorAll('model-response img')).find(x => (x.currentSrc || x.src || '') === u);"
+            "  if (!im || !im.naturalWidth || !im.naturalHeight) return '';"
+            "  const c = document.createElement('canvas');"
+            "  c.width = im.naturalWidth;"
+            "  c.height = im.naturalHeight;"
+            "  c.getContext('2d').drawImage(im, 0, 0);"
+            "  return c.toDataURL('image/png');"
+            "} catch (_e) { return ''; }"
+            "})()"
+        )
+        try:
+            c_url = js(canvas_expr) or ""
+            if _write_data_url(c_url, dest):
+                saved.append(dest)
+                continue
+        except Exception:
+            pass
+
+        # 4) Scroll centered & capture clipped element screenshot via CDP
+        rect_expr = (
+            "(() => {"
+            "  const u = " + json.dumps(src) + ";"
+            "  const im = Array.from(document.querySelectorAll('model-response img')).find(x => (x.currentSrc || x.src || '') === u);"
+            "  if (!im) return null;"
+            "  im.scrollIntoView({block: 'center', inline: 'center'});"
+            "  const r = im.getBoundingClientRect();"
+            "  if (!r || r.width < 10 || r.height < 10) return null;"
+            "  return {x: Math.max(0, r.x), y: Math.max(0, r.y), width: r.width, height: r.height};"
+            "})()"
+        )
+        try:
+            r = js(rect_expr)
+            if isinstance(r, dict) and float(r.get("width") or 0) > 0 and float(r.get("height") or 0) > 0:
+                wait(0.15)
+                shot = cdp(
+                    "Page.captureScreenshot",
+                    format="png",
+                    clip={"x": r["x"], "y": r["y"], "width": r["width"], "height": r["height"], "scale": 1},
+                )
+                b64_shot = shot.get("data", "") if isinstance(shot, dict) else ""
+                if b64_shot:
+                    raw_shot = base64.b64decode(b64_shot)
+                    if raw_shot:
+                        with open(dest, "wb") as fh:
+                            fh.write(raw_shot)
+                        saved.append(dest)
+                        continue
+        except Exception:
+            pass
+    return saved
+
 tid = None
 started = time.monotonic()
 try:
@@ -3048,11 +3242,14 @@ try:
             picked_offset, selected_model = _select_model(CANDIDATES[idx:], THINKING)
             actual_idx = idx + picked_offset
             fallback_used = actual_idx > 0 or (selected_model.lower() != CANDIDATES[0].lower())
+            if TOOL_MODE:
+                _enable_tool_mode(TOOL_MODE)
             if ATTACHMENTS:
                 _upload_attachments(ATTACHMENTS)
             initial_count = _insert_and_send(TASK_TEXT)
 
             deadline = time.monotonic() + TIMEOUT_S
+            img_wait_deadline = time.monotonic() + min(float(TIMEOUT_S), 90.0)
             prev_sig = None
             stable = 0
             upstream_error = False
@@ -3063,18 +3260,26 @@ try:
                     "const nodes = document.querySelectorAll('model-response');"
                     "const stopBtns = Array.from(document.querySelectorAll('button[aria-label*=\"Stop\" i], button[aria-label*=\"停止\"], button[data-test-id=\"stop-button\"], .stop-generating-button'));"
                     "const stopActive = stopBtns.some(b => { const r = b.getBoundingClientRect(); const s = getComputedStyle(b); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });"
-                    "let err = false; let sig = ''; let len = 0;"
+                    "const spinners = Array.from(document.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator'));"
+                    "const hasSpinner = spinners.some(sp => { const r = sp.getBoundingClientRect(); const s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });"
+                    "let err = false; let sig = ''; let len = 0; let imgCnt = 0;"
                     "if (nodes.length > " + str(initial_count) + ") {"
                     "  const latest = nodes[nodes.length - 1];"
                     "  const t = (latest.innerText || latest.textContent || '').trim();"
                     "  len = t.length;"
-                    "  sig = len + ':' + t.slice(-80);"
+                    "  imgCnt = Array.from(latest.querySelectorAll('img')).filter(im => {"
+                    "    const r = im.getBoundingClientRect();"
+                    "    const w = im.naturalWidth || r.width || 0;"
+                    "    const h = im.naturalHeight || r.height || 0;"
+                    "    return w >= 150 && h >= 100;"
+                    "  }).length;"
+                    "  sig = len + ':' + imgCnt + ':' + t.slice(-80);"
                     "  const low = t.toLowerCase();"
                     "  if (t.length < 280 && (low.includes('sorry, something went wrong') || low.includes('i encountered an error doing what you asked') || low.includes('could you try again'))) err = true;"
                     "}"
                     "const alerts = Array.from(document.querySelectorAll('[role=\"alert\"], .error-message'));"
                     "for (const a of alerts) { const r = a.getBoundingClientRect(); const at = (a.innerText || '').toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes('sorry, something went wrong') || at.includes('encountered an error'))) err = true; }"
-                    "return {count: nodes.length, stopActive, err, len, sig};"
+                    "return {count: nodes.length, stopActive, hasSpinner, err, len, imgCnt, sig};"
                     "})()"
                 )
                 probe = js(probe_expr) or {}
@@ -3083,9 +3288,15 @@ try:
                     last_err = "Upstream Gemini error on model " + str(selected_model)
                     break
                 stop_active = bool(probe.get("stopActive"))
+                has_spinner = bool(probe.get("hasSpinner"))
                 cur_len = int(probe.get("len") or 0)
+                cur_img_cnt = int(probe.get("imgCnt") or 0)
                 cur_sig = probe.get("sig") or ""
-                if not stop_active and cur_len > 0 and cur_sig == prev_sig:
+                if TOOL_MODE == "create_image":
+                    has_content = cur_img_cnt > 0 or (time.monotonic() >= img_wait_deadline and cur_len > 0)
+                else:
+                    has_content = cur_len > 0 or cur_img_cnt > 0
+                if not stop_active and not has_spinner and has_content and cur_sig == prev_sig:
                     stable += 1
                     if stable >= 3:
                         break
@@ -3155,8 +3366,9 @@ try:
                 break
 
             result_md = _extract_current_md()
+            saved_assets = _save_generated_assets(initial_count, ASSETS_OUT_DIR) if ASSETS_OUT_DIR else []
             chat_url = _current_chat_url()
-            if not result_md:
+            if not result_md and not saved_assets:
                 _emit({
                     "ok": False,
                     "auth_error": False,
@@ -3174,6 +3386,8 @@ try:
                 })
                 final_result = None
                 break
+            if not result_md and saved_assets:
+                result_md = f"# Result: {TASK_ID}\n\nGenerated {len(saved_assets)} visual asset(s).\n"
             final_result = {
                 "ok": True,
                 "result_md": result_md,
@@ -3182,6 +3396,7 @@ try:
                 "latency_s": round(max(0.0, time.monotonic() - started), 3),
                 "gemini_account_prefix": account_prefix,
                 "chat_url": chat_url,
+                "saved_assets": saved_assets,
             }
             break
 
@@ -3209,8 +3424,10 @@ finally:
         "__TASK_ID__": json.dumps(task_id),
         "__TASK_TEXT__": json.dumps(task_text),
         "__ATTACHMENTS__": json.dumps(combined_attachments),
+        "__ASSETS_OUT_DIR__": json.dumps(assets_dir_str),
         "__CANDIDATES__": json.dumps(cand_list),
         "__THINKING__": json.dumps(thinking),
+        "__TOOL_MODE__": json.dumps(tool_mode or ""),
         "__TIMEOUT_S__": str(int(max(15, int(timeout)))),
         "__UPLOAD_TIMEOUT_S__": str(float(max(5.0, float(upload_timeout)))),
         "__DEBUG_UPLOAD__": "True" if debug_upload else "False",
@@ -3329,6 +3546,8 @@ def relay_via_browser_harness(
     debug_upload: bool = False,
     bridge_root: Optional[Union[str, Path]] = None,
     lock_timeout: Optional[float] = None,
+    tool_mode: str = "",
+    assets_out_dir: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Relay task_text + optional staged attachments via browser-harness persistent CDP daemon."""
     harness_bin = _resolve_browser_harness_bin()
@@ -3384,6 +3603,8 @@ def relay_via_browser_harness(
             timeout=timeout,
             upload_timeout=upload_timeout,
             debug_upload=debug_upload,
+            tool_mode=tool_mode,
+            assets_out_dir=assets_out_dir,
         )
 
         eff_lock_timeout = (
@@ -3458,9 +3679,12 @@ def relay_via_browser_harness(
                 )
             raise WebRelayError(err_msg)
 
+        saved_assets = [str(p) for p in (parsed.get("saved_assets") or []) if str(p).strip()]
         result_md = str(parsed.get("result_md") or "").strip()
-        if not result_md:
+        if not result_md and not saved_assets:
             raise WebRelayError(f"browser-harness returned empty Markdown result ({task_id})")
+        if not result_md and saved_assets:
+            result_md = f"# Result: {task_id}\n\nGenerated {len(saved_assets)} visual asset(s)."
 
         latency_s = parsed.get("latency_s")
         if not isinstance(latency_s, (int, float)):
@@ -3475,6 +3699,7 @@ def relay_via_browser_harness(
             "result_chars": len(result_md),
             "gemini_account_prefix": str(parsed.get("gemini_account_prefix") or ""),
             "browser_reused": True,
+            "saved_assets": list(parsed.get("saved_assets") or []),
         }
     finally:
         cleanup_upload_specs(specs)
