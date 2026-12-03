@@ -6,7 +6,7 @@ description: >-
   translating/summarizing, principle explanations, code review) AND heavy reading
   (>=3 large files >300 lines), repo-wide architecture exploration, blind code
   audits, external Deep Research, Python-sandbox data analysis, Canvas design/
-  content drafting, and daily intelligence. Offloads via agy-bridge (v2.6.0) fast
+  content drafting, and daily intelligence. Offloads via agy-bridge (v2.7.0) fast
   existing-Chrome relay or Warm Tab Pool (`run`/`ask`/`fanout`), 06_GEM_SLOTS Gem +
   pull-doc / submit --clipboard / browser-harness or cdp / ego-browser,
   GitHub MCP (`--transport github-mcp`), or local :11435 4B LLM (<=10K chars, 0
@@ -14,7 +14,7 @@ description: >-
   auto-trigger funnel via `bridge-usage` / `agy-bridge usage`.
 ---
 
-# AGY <-> Gemini Bridge Skill (`agy-gemini-bridge`, v2.6.0 Background Autopilot & Native MCP)
+# AGY <-> Gemini Bridge Skill (`agy-gemini-bridge`, v2.7.0 Background Autopilot & Native MCP)
 
 Use this skill via **`/agy-gemini-bridge`** OR **`/bridge`** (and **`/bridge-usage`**) right inside AGY CLI to control persistent **Background Autopilot** and keep AGY CLI quota lean by automatically offloading **both everyday cognitive/research/writing conversations** and **heavy repo/document tasks** (`< 100K/step`) to Web Gemini or local `:11435`.
 
