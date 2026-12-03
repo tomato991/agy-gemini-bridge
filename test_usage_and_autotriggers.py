@@ -497,10 +497,15 @@ class BridgeUsageTokenAccountingAndCliTests(unittest.TestCase):
         # Standalone bin/bridge-usage executable (both terminal table and --json)
         bin_script = REPO_ROOT / "bin" / "bridge-usage"
         self.assertTrue(bin_script.is_file())
-        bin_script.chmod(bin_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        if not os.access(bin_script, os.X_OK):
+            try:
+                bin_script.chmod(bin_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            except OSError:
+                pass
+        cmd_prefix = [str(bin_script)] if os.access(bin_script, os.X_OK) else [sys.executable, "-B", str(bin_script)]
 
         proc_txt = subprocess.run(
-            [str(bin_script), "--today"],
+            [*cmd_prefix, "--today"],
             capture_output=True,
             text=True,
             env=dict(os.environ),
@@ -514,7 +519,7 @@ class BridgeUsageTokenAccountingAndCliTests(unittest.TestCase):
         self.assertIn("local-llm", proc_txt.stdout)
 
         proc_json = subprocess.run(
-            [str(bin_script), "--days", "14", "--json"],
+            [*cmd_prefix, "--days", "14", "--json"],
             capture_output=True,
             text=True,
             env=dict(os.environ),
