@@ -4304,6 +4304,284 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
         self.assertEqual(len(thinking_js), 1)
         self.assertIn('const wants = ["xhigh", "extra high", "high"];', thinking_js[0])
 
+    def test_browser_harness_create_image_tool_mode_and_asset_capture(self) -> None:
+        import base64
+
+        png_bytes = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 64)
+        png_b64 = base64.b64encode(png_bytes).decode("ascii")
+        data_url = f"data:image/png;base64,{png_b64}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            assets_dir = Path(tmp) / "out_assets"
+            script = web_relay._build_browser_harness_relay_script(
+                task_id="t_img_1",
+                task_text="Generate a minimal diagram",
+                gemini_url="https://gemini.google.com/app",
+                candidates=["4 Neon"],
+                thinking="High",
+                timeout=180,
+                tool_mode="create_image",
+                assets_out_dir=assets_dir,
+            )
+            compile(script, "<harness_create_image>", "exec")
+            self.assertIn("def _enable_tool_mode", script)
+            self.assertIn("imgCnt", script)
+            self.assertIn("hasSpinner", script)
+            self.assertIn("def _save_generated_assets", script)
+            self.assertIn("create image|生成图片", script)
+            self.assertIn("Page.captureScreenshot", script)
+
+            clock = {"t": 100.0}
+            probe_step = {"n": 0}
+            cdp_calls: list[tuple[str, dict]] = []
+            tool_clicks: list[str] = []
+
+            def fake_js(expr: str):
+                if "authSel" in expr and "accounts.google.com" in expr and "return state" not in expr:
+                    return ""
+                if "bard-mode-menu-button" in expr and "getBoundingClientRect" in expr:
+                    return True
+                if "cur_label" in expr or "btn.innerText" in expr:
+                    return "4 Neon"
+                if "Upload & tools" in expr:
+                    tool_clicks.append("open")
+                    return True
+                if "create image|" in expr and ".cdk-overlay-pane" in expr:
+                    tool_clicks.append("select_create_image")
+                    return True
+                if "execCommand" in expr:
+                    return True
+                if expr.strip() == "document.querySelectorAll('model-response').length":
+                    return 0
+                if "Send message" in expr:
+                    return True
+                if "model-response" in expr and "empty ||" in expr:
+                    return True
+                if "stopActive" in expr and "imgCnt" in expr:
+                    probe_step["n"] += 1
+                    # First poll has text only (imgCnt=0); must wait until imgCnt > 0
+                    if probe_step["n"] == 1:
+                        return {
+                            "count": 1,
+                            "stopActive": False,
+                            "hasSpinner": False,
+                            "err": False,
+                            "len": 20,
+                            "imgCnt": 0,
+                            "sig": "20:0:Generating...",
+                        }
+                    return {
+                        "count": 1,
+                        "stopActive": False,
+                        "hasSpinner": False,
+                        "err": False,
+                        "len": 0,
+                        "imgCnt": 4,
+                        "sig": "0:4:",
+                    }
+                if "window.__agyResp =" in expr:
+                    return 0
+                if "seen.has(src)" in expr:
+                    return [
+                        {"src": data_url, "alt": "img1", "w": 512, "h": 512},
+                        {"src": "https://lh3.googleusercontent.com/gen/img2", "alt": "img2", "w": 512, "h": 512},
+                        {"src": "blob:https://gemini.google.com/img3", "alt": "img3", "w": 512, "h": 512},
+                        {"src": "https://lh3.googleusercontent.com/gen/img4", "alt": "img4", "w": 512, "h": 512},
+                    ]
+                if "toDataURL('image/png')" in expr:
+                    if "img3" in expr:
+                        return data_url
+                    return ""
+                if "scrollIntoView" in expr:
+                    return {"x": 10, "y": 20, "width": 300, "height": 200}
+                if expr.strip() == "location.href":
+                    return "https://gemini.google.com/u/0/app/imgchat1"
+                return ""
+
+            def fake_cdp(method: str, **params):
+                cdp_calls.append((method, params))
+                if method == "Target.createTarget":
+                    return {"targetId": "owned-img-tab"}
+                if method == "Runtime.evaluate":
+                    if "img2" in params.get("expression", ""):
+                        return {"result": {"type": "string", "value": data_url}}
+                    return {"result": {"type": "string", "value": ""}}
+                if method == "Page.captureScreenshot":
+                    return {"data": png_b64}
+                return {}
+
+            def fake_wait(sec: float):
+                clock["t"] += float(sec)
+
+            captured_out = io.StringIO()
+            ns = {
+                "current_tab": lambda: {"targetId": "t0", "url": "https://gemini.google.com/u/0/app"},
+                "list_tabs": lambda include_chrome=False: [],
+                "cdp": fake_cdp,
+                "switch_tab": lambda tid: None,
+                "activate_tab": lambda tid: None,
+                "goto_url": lambda url: None,
+                "close_tab": lambda tid: None,
+                "js": fake_js,
+                "wait": fake_wait,
+                "upload_file": lambda *a, **kw: None,
+                "dispatch_key": lambda *a, **kw: None,
+            }
+            with mock.patch("builtins.print", side_effect=lambda *a, **kw: captured_out.write(" ".join(str(x) for x in a) + "\n")), mock.patch(
+                "time.monotonic", side_effect=lambda: clock["t"]
+            ):
+                exec(compile(script, "<harness_create_image>", "exec"), ns)
+
+            parsed = web_relay._parse_harness_result_stdout(captured_out.getvalue())
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            self.assertTrue(parsed["ok"])
+            self.assertEqual(tool_clicks, ["open", "select_create_image"])
+            self.assertGreaterEqual(probe_step["n"], 4)
+            self.assertEqual(len(parsed["saved_assets"]), 4)
+            for idx_num, asset_path_str in enumerate(parsed["saved_assets"], start=1):
+                ap = Path(asset_path_str)
+                self.assertTrue(ap.is_file())
+                self.assertEqual(ap.name, f"gemini_asset_{idx_num:02d}.png")
+                self.assertEqual(ap.read_bytes(), png_bytes)
+            self.assertIn("Generated 4 visual asset(s).", parsed["result_md"])
+            self.assertTrue(any(m == "Runtime.evaluate" and kw.get("awaitPromise") for m, kw in cdp_calls))
+            self.assertTrue(any(m == "Page.captureScreenshot" and kw.get("clip", {}).get("scale") == 1 for m, kw in cdp_calls))
+
+            # Verify relay_via_browser_harness returns saved_assets and allows empty result_md when saved_assets is non-empty
+            fake_harness_bin = Path(tmp) / "browser-harness"
+            fake_harness_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_harness_bin.chmod(0o755)
+            fake_asset = assets_dir / "gemini_asset_01.png"
+            fake_proc = subprocess.CompletedProcess(
+                [str(fake_harness_bin)],
+                0,
+                stdout="AGY_RELAY_RESULT_JSON:" + json.dumps({
+                    "ok": True,
+                    "result_md": "",
+                    "selected_model": "4 Neon",
+                    "fallback_used": False,
+                    "latency_s": 1.5,
+                    "saved_assets": [str(fake_asset)],
+                }) + "\n",
+                stderr="",
+            )
+            with mock.patch.object(
+                web_relay, "_resolve_browser_harness_bin", return_value=fake_harness_bin
+            ), mock.patch.object(
+                web_relay.subprocess, "run", return_value=fake_proc
+            ) as mock_sub:
+                h_res = web_relay.relay_via_browser_harness(
+                    "t_img_wrap",
+                    "Draw diagram",
+                    bridge_root=Path(tmp),
+                    tool_mode="create_image",
+                    assets_out_dir=assets_dir,
+                )
+            self.assertEqual(h_res["saved_assets"], [str(fake_asset)])
+            self.assertIn("Generated 1 visual asset(s).", h_res["result_md"])
+            sent_script = mock_sub.call_args.kwargs["input"]
+            self.assertIn('TOOL_MODE = "create_image"', sent_script)
+            self.assertIn(str(assets_dir.resolve()), sent_script)
+
+    def test_cmd_run_browser_harness_create_image_archives_saved_assets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "bridge"
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf):
+                self.assertEqual(bridge.main(["init", "--bridge-root", str(root), "--no-sync"]), 0)
+
+            harness_calls: list[dict] = []
+
+            def fake_harness(**kwargs):
+                harness_calls.append(kwargs)
+                assets_dir = Path(kwargs["assets_out_dir"])
+                assets_dir.mkdir(parents=True, exist_ok=True)
+                img_path = assets_dir / "gemini_asset_01.png"
+                img_path.write_bytes(b"\x89PNG\r\n\x1a\nfakeimg")
+                return {
+                    "result_md": f"# Result: {kwargs['task_id']}\n\nGenerated 1 visual asset(s).\n",
+                    "selected_model": "4 Neon",
+                    "fallback_used": False,
+                    "latency_s": 2.1,
+                    "saved_assets": [str(img_path)],
+                    "chat_url": "https://gemini.google.com/app/img123",
+                }
+
+            out_buf = io.StringIO()
+            with mock.patch.object(
+                bridge.web_relay, "is_browser_harness_available", return_value=True, create=True
+            ), mock.patch.object(
+                bridge.web_relay, "relay_via_browser_harness", side_effect=fake_harness, create=True
+            ), mock.patch.object(sys, "stdout", out_buf):
+                rc = bridge.main([
+                    "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                    "--mode", "browser-harness", "--tool-mode", "create_image",
+                    "--type", "content-draft", "--title", "Create image via harness",
+                    "--instructions", "Draw a clean system architecture diagram.",
+                ])
+            self.assertEqual(rc, 0)
+            res = json.loads(out_buf.getvalue())
+            task_id = res["task_id"]
+            self.assertEqual(res["mode"], "browser-harness")
+            self.assertEqual(len(harness_calls), 1)
+            self.assertEqual(harness_calls[0]["tool_mode"], "create_image")
+            self.assertEqual(Path(harness_calls[0]["assets_out_dir"]), root / "02_OUTBOX" / f"{task_id}_assets")
+
+            archived_img = root / "03_ARCHIVE" / task_id / "assets" / "gemini_asset_01.png"
+            self.assertTrue(archived_img.is_file())
+            self.assertFalse((root / "02_OUTBOX" / f"{task_id}_assets").exists())
+            self.assertEqual(res["saved_assets"], [str(archived_img)])
+
+            # Also verify cmd_relay with empty tool_mode preserves old call signature (no tool_mode/assets_out_dir keys)
+            legacy_calls: list[dict] = []
+
+            def fake_legacy_harness(
+                *,
+                task_id,
+                task_text,
+                snapshot_path,
+                gemini_url,
+                model,
+                thinking,
+                timeout,
+                extra_attachments,
+                wait_allow_seconds,
+                upload_timeout,
+                debug_upload,
+                bridge_root=None,
+            ):
+                legacy_calls.append({"task_id": task_id})
+                return {
+                    "result_md": f"# Result: {task_id}\n\nLegacy ok.\n",
+                    "selected_model": "4 Neon",
+                    "fallback_used": False,
+                    "latency_s": 1.0,
+                }
+
+            pack_buf = io.StringIO()
+            with mock.patch.object(sys, "stdout", pack_buf):
+                self.assertEqual(
+                    bridge.main([
+                        "pack", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                        "--type", "research", "--title", "Legacy sig", "--instructions", "Check.",
+                    ]),
+                    0,
+                )
+            legacy_tid = json.loads(pack_buf.getvalue())["taskId"]
+            relay_buf = io.StringIO()
+            with mock.patch.object(
+                bridge.web_relay, "relay_via_browser_harness", side_effect=fake_legacy_harness, create=True
+            ), mock.patch.object(sys, "stdout", relay_buf):
+                self.assertEqual(
+                    bridge.main([
+                        "relay", "--bridge-root", str(root), "--no-sync",
+                        "--task-id", legacy_tid, "--mode", "browser-harness",
+                    ]),
+                    0,
+                )
+            self.assertEqual(len(legacy_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1596,6 +1596,8 @@ def _relay_via_browser_harness(
     upload_timeout: float = DEFAULT_UPLOAD_TIMEOUT_SECONDS,
     debug_upload: bool = False,
     bridge_root: Optional[Path] = None,
+    tool_mode: str = "",
+    assets_out_dir: Optional[Path] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     if not hasattr(web_relay, "relay_via_browser_harness"):
         raise BridgeError("web_relay.relay_via_browser_harness is not available")
@@ -1615,6 +1617,10 @@ def _relay_via_browser_harness(
         }
         if bridge_root is not None:
             call_kwargs["bridge_root"] = bridge_root
+        if tool_mode:
+            call_kwargs["tool_mode"] = tool_mode
+        if assets_out_dir is not None:
+            call_kwargs["assets_out_dir"] = assets_out_dir
         res = web_relay.relay_via_browser_harness(**call_kwargs)
     except web_relay.WebRelayError as exc:
         _raise_relay_error(exc)
@@ -2569,6 +2575,12 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
             used_model = args.llm_model
         elif selected_mode == "browser-harness":
             harness_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", "").strip() or DEFAULT_GEMINI_APP_URL
+            harness_tool_mode = str(getattr(args, "tool_mode", "") or "")
+            harness_assets_out_dir = (
+                _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}_assets")
+                if harness_tool_mode
+                else None
+            )
             try:
                 result_md, cdp_meta = _relay_via_browser_harness(
                     task_id=task_id,
@@ -2583,6 +2595,8 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
                     upload_timeout=upload_timeout,
                     debug_upload=debug_upload,
                     bridge_root=root,
+                    tool_mode=harness_tool_mode,
+                    assets_out_dir=harness_assets_out_dir,
                 )
             except BridgeUploadError:
                 raw_atts = ([snapshot_path] if snapshot_path is not None else []) + list(eff_extras)
@@ -2602,6 +2616,8 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
                     upload_timeout=upload_timeout,
                     debug_upload=debug_upload,
                     bridge_root=root,
+                    tool_mode=harness_tool_mode,
+                    assets_out_dir=harness_assets_out_dir,
                 )
                 attachment_mode = "inline_fallback"
                 result_md = _annotate_inline_fallback_md(result_md, safe_name)
@@ -3838,6 +3854,11 @@ def _execute_fast_run_spec(
             used_model = str(cdp_meta.get("selected_model") or model)
         elif selected_mode == "browser-harness":
             harness_url = gem_url or os.environ.get("AGY_BRIDGE_GEMINI_URL", "").strip() or DEFAULT_GEMINI_APP_URL
+            harness_assets_out_dir = (
+                _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}_assets")
+                if tool_mode
+                else None
+            )
             result_md, cdp_meta = _relay_via_browser_harness(
                 task_id=task_id,
                 task_text=task_text,
@@ -3851,6 +3872,8 @@ def _execute_fast_run_spec(
                 upload_timeout=upload_timeout,
                 debug_upload=debug_upload,
                 bridge_root=root,
+                tool_mode=tool_mode,
+                assets_out_dir=harness_assets_out_dir,
             )
             used_model = str(cdp_meta.get("selected_model") or model)
         elif selected_mode == "cdp":
@@ -3889,13 +3912,20 @@ def _execute_fast_run_spec(
     _atomic_write_text(archived_inbox, task_text)
     _atomic_write_text(archived_result, result_md)
 
+    archived_asset_map: Dict[str, str] = {}
+    archived_asset_paths: List[str] = []
     outbox_assets_dir = _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}_assets")
     if outbox_assets_dir.is_dir():
         archived_assets_dir = _ensure_within(archive_dir, archive_dir / "assets")
         archived_assets_dir.mkdir(parents=True, exist_ok=True)
         for asset_file in sorted(outbox_assets_dir.iterdir()):
             if asset_file.is_file():
-                shutil.copy2(asset_file, archived_assets_dir / asset_file.name)
+                dst_asset = archived_assets_dir / asset_file.name
+                shutil.copy2(asset_file, dst_asset)
+                archived_asset_map[str(asset_file)] = str(dst_asset)
+                archived_asset_map[str(asset_file.resolve())] = str(dst_asset)
+                archived_asset_map[asset_file.name] = str(dst_asset)
+                archived_asset_paths.append(str(dst_asset))
         shutil.rmtree(outbox_assets_dir, ignore_errors=True)
 
     result_bytes = result_md.encode("utf-8")
@@ -4009,6 +4039,34 @@ def _execute_fast_run_spec(
     for k in ("warm_pool", "spa_reset_used", "model_skipped", "tab_id", "wait_reason", "timing_ms", "chat_url", "saved_assets", "fallback_used"):
         if k in cdp_meta:
             out[k] = cdp_meta[k]
+    if cdp_meta.get("saved_assets"):
+        if archived_asset_paths:
+            updated_assets: List[str] = []
+            for raw_asset in cdp_meta["saved_assets"]:
+                raw_s = str(raw_asset)
+                mapped = archived_asset_map.get(raw_s)
+                if not mapped:
+                    try:
+                        mapped = archived_asset_map.get(str(Path(raw_s).resolve()))
+                    except OSError:
+                        mapped = None
+                if not mapped:
+                    mapped = archived_asset_map.get(Path(raw_s).name)
+                updated_assets.append(mapped or raw_s)
+            out["saved_assets"] = updated_assets
+        else:
+            updated_assets = []
+            archived_assets_dir = _ensure_within(archive_dir, archive_dir / "assets")
+            for raw_asset in cdp_meta["saved_assets"]:
+                p_asset = Path(str(raw_asset))
+                if p_asset.is_file():
+                    archived_assets_dir.mkdir(parents=True, exist_ok=True)
+                    dst_asset = archived_assets_dir / p_asset.name
+                    shutil.copy2(p_asset, dst_asset)
+                    updated_assets.append(str(dst_asset))
+                else:
+                    updated_assets.append(str(raw_asset))
+            out["saved_assets"] = updated_assets
     if sync_skipped_reason:
         out["sync_skipped_reason"] = sync_skipped_reason
     return out
