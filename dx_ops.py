@@ -227,6 +227,7 @@ def _check_plugin_and_skills(
     mcp_cfg_ok = False
     hooks_json_ok = False
     mcp_server_ok = False
+    version_mismatch = False
     issues: List[str] = []
 
     if plugin_broken:
@@ -239,6 +240,12 @@ def _check_plugin_and_skills(
             if isinstance(pdata, dict) and pdata.get("name"):
                 plugin_json_ok = True
                 plugin_version = str(pdata.get("version") or "")
+                if plugin_version != DX_OPS_VERSION:
+                    version_mismatch = True
+                    issues.append(
+                        f"plugin version mismatch (mounted={plugin_version or 'unknown'}, "
+                        f"expected={DX_OPS_VERSION})"
+                    )
             else:
                 issues.append("plugin.json invalid object")
         except Exception as exc:
@@ -266,7 +273,17 @@ def _check_plugin_and_skills(
         if not mcp_server_ok and mcp_err:
             issues.append(mcp_err)
 
-    plugin_status = "PASS" if (plugin_exists and not issues) else ("FAIL" if plugin_broken or (plugin_exists and issues) else "WARN")
+    structural_error = plugin_broken or (
+        plugin_exists
+        and not (plugin_json_ok and mcp_cfg_ok and hooks_json_ok and mcp_server_ok)
+    )
+    if structural_error:
+        plugin_status = "FAIL"
+    elif not plugin_exists or version_mismatch:
+        plugin_status = "WARN"
+    else:
+        plugin_status = "PASS"
+
     plugin_detail = (
         f"mounted (version={plugin_version or 'unknown'}, plugin/mcp/hooks/mcp_server ok)"
         if plugin_status == "PASS"
@@ -283,6 +300,8 @@ def _check_plugin_and_skills(
             "exists": plugin_exists,
             "broken_symlink": plugin_broken,
             "version": plugin_version,
+            "expected_version": DX_OPS_VERSION,
+            "version_mismatch": version_mismatch,
             "plugin_json_ok": plugin_json_ok,
             "mcp_config_ok": mcp_cfg_ok,
             "hooks_json_ok": hooks_json_ok,
@@ -429,18 +448,8 @@ def _check_guard_config(
     hook_ok = False
     try:
         mod = guard_ops._load_guard_module(repo_root)
-        ws = workspace or os.getcwd()
         t0 = time.perf_counter()
-        mod.evaluate_hook(
-            "agy",
-            "PreInvocation",
-            {
-                "conversationId": "dx-doctor-probe",
-                "cwd": ws,
-                "lastUserInput": "fix typo on line 1",
-                "synthetic": True,
-            },
-        )
+        mod.classify_prompt_intent("fix typo on line 1")
         hook_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         hook_ok = hook_ms < 15.0
     except Exception:
@@ -537,21 +546,28 @@ def _check_browser_and_optional_channels(
 
     if auth_required or harness_needs_connect:
         br_status = "WARN"
-        br_rem = "agy-bridge browser connect --wait-allow 60"
+        if harness_installed or harness_daemon_alive:
+            br_rem = "agy-bridge browser connect --wait-allow 60"
+        else:
+            br_rem = (
+                "Click Allow in Chrome when connecting, or run `agy-bridge browser start` "
+                "(isolated :9222 profile without repeated Allow prompts)"
+            )
     elif harness_ready or cdp_reachable:
         br_status = "PASS"
         br_rem = None
-    elif harness_installed or pw_avail or ego_exec or local_llm_ok:
+    elif not harness_installed and not pw_avail:
         br_status = "WARN"
         br_rem = (
-            "Open Google Chrome (logged into https://gemini.google.com/app) "
-            "or run `agy-bridge browser start`"
+            "Install Playwright (`pip install playwright`) or browser-harness, then enable "
+            "chrome://inspect/#remote-debugging (reuse existing Chrome) or run `agy-bridge browser start` "
+            "(isolated :9222 profile)."
         )
     else:
         br_status = "WARN"
         br_rem = (
-            "Install Playwright (`pip install playwright`) or browser-harness to automate Web Gemini, "
-            "or use `--mode bundle` for manual copy/paste."
+            "To reuse existing Chrome 147+, enable chrome://inspect/#remote-debugging; "
+            "or launch an isolated profile with `agy-bridge browser start`."
         )
 
     browser_check = {
@@ -783,16 +799,7 @@ def _build_next_steps(
 
 
 def _default_smoke_command(browser_policy: str) -> str:
-    if browser_policy == "existing-only":
-        return (
-            'agy-bridge run --type research --title "Quickstart smoke" '
-            '--mode auto --reuse-existing --no-launch --synthetic '
-            '--instructions "Reply with exactly: BRIDGE_OK"'
-        )
-    return (
-        'agy-bridge run --type research --title "Quickstart smoke" '
-        '--mode auto --synthetic --instructions "Reply with exactly: BRIDGE_OK"'
-    )
+    return 'agy-bridge run "Reply with exactly: BRIDGE_OK"'
 
 
 def format_doctor_human_summary(report: Dict[str, Any]) -> str:
@@ -833,8 +840,19 @@ def format_setup_human_summary(report: Dict[str, Any]) -> str:
         f"  bridge_root    : {report.get('bridge_root')}",
         f"  guard_config   : {report.get('guard_config_path')}",
         f"  first_smoke    : {report.get('next_smoke_command')}",
-        "",
     ]
+    if report.get("dry_run"):
+        guard_install = report.get("guard_install") or {}
+        links = guard_install.get("links") or []
+        if links:
+            lines.append("  dry_run_links  :")
+            for item in links:
+                lines.append(
+                    f"    - [{item.get('action')}] {item.get('target')} -> {item.get('source')}"
+                )
+        if report.get("force_hint"):
+            lines.append(f"  force_hint     : {report.get('force_hint')}")
+    lines.append("")
     doctor_rep = report.get("doctor") or {}
     if doctor_rep:
         lines.append(format_doctor_human_summary(doctor_rep).rstrip("\n"))
@@ -1076,6 +1094,8 @@ def run_setup(
     prev_warm = os.environ.get("AGY_BRIDGE_AUTO_WARM")
     prev_no_launch = os.environ.get("AGY_BRIDGE_NO_LAUNCH")
     prev_policy = os.environ.get("AGY_BRIDGE_BROWSER_POLICY")
+    would_require_force = False
+    force_hint: Optional[str] = None
     try:
         if not auto_warm_daemon:
             os.environ["AGY_BRIDGE_AUTO_WARM"] = "0"
@@ -1085,7 +1105,17 @@ def run_setup(
         try:
             guard_res = guard_ops.guard_install(**install_kwargs)
         except guard_ops.GuardOpsError as exc:
-            raise DxOpsError(str(exc)) from exc
+            msg = str(exc)
+            if dry_run and not force and ("already exists" in msg or "--force" in msg):
+                would_require_force = True
+                force_hint = (
+                    "Existing non-repo symlink/file detected; pass --force to back up and replace."
+                )
+                preview_kwargs = dict(install_kwargs)
+                preview_kwargs["force"] = True
+                guard_res = guard_ops.guard_install(**preview_kwargs)
+            else:
+                raise DxOpsError(msg) from exc
     finally:
         if prev_warm is None:
             os.environ.pop("AGY_BRIDGE_AUTO_WARM", None)
@@ -1118,10 +1148,12 @@ def run_setup(
     smoke_cmd = _default_smoke_command(resolved_policy)
 
     return {
-        "status": "DRY_RUN" if dry_run else "OK",
+        "status": "OK" if (dry_run and would_require_force) else ("DRY_RUN" if dry_run else "OK"),
         "command": "setup",
         "version": DX_OPS_VERSION,
         "dry_run": bool(dry_run),
+        "would_require_force": would_require_force,
+        "force_hint": force_hint,
         "mode": mode_clean,
         "browser_policy": resolved_policy,
         "browser_policy_reason": policy_reason,

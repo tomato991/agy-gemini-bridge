@@ -330,7 +330,10 @@ class DxOpsTestCase(unittest.TestCase):
         self.assertTrue((self.bridge_root / "00_STATE" / "LEASE.json").is_file())
         self.assertTrue((self.home_dir / guard_ops.PLUGIN_INSTALL_REL / "plugin.json").is_file())
         self.assertTrue((self.home_dir / guard_ops.SKILL_INSTALL_MODERN_REL / "SKILL.md").is_file())
-        self.assertIn("--reuse-existing --no-launch", res["next_smoke_command"])
+        self.assertEqual(
+            res["next_smoke_command"],
+            'agy-bridge run "Reply with exactly: BRIDGE_OK"',
+        )
 
     def test_setup_auto_selects_existing_first_when_no_chrome(self) -> None:
         fake_st = _fake_browser_status(existing_state="none", harness_installed=False)
@@ -533,10 +536,124 @@ class DxOpsTestCase(unittest.TestCase):
                     )
                     self.assertFalse(mock_init.call_args.args[0].no_sync)
 
-    def test_no_emoji_or_personal_host_paths_in_dx_deliverables(self) -> None:
+    def test_doctor_plugin_version_mismatch_warns(self) -> None:
+        plugin_dir = self.home_dir / guard_ops.PLUGIN_INSTALL_REL
+        scripts_dir = plugin_dir / "scripts"
+        scripts_dir.mkdir(parents=True, exist_ok=True)
+        (plugin_dir / "plugin.json").write_text(
+            json.dumps({"name": "agy-gemini-bridge", "version": "2.5.0"}),
+            encoding="utf-8",
+        )
+        (plugin_dir / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {"bridge": {"command": "python3"}}}),
+            encoding="utf-8",
+        )
+        (plugin_dir / "hooks.json").write_text(
+            json.dumps({"agy-gemini-bridge-guard": {}}),
+            encoding="utf-8",
+        )
+        (scripts_dir / "mcp_server.py").write_text(
+            "TOOL_DEFINITIONS = [{'name': 'run'}]\n",
+            encoding="utf-8",
+        )
+
+        with mock.patch.object(web_relay, "browser_status", return_value=_fake_browser_status()):
+            with mock.patch.object(dx_ops, "_probe_tcp_loopback", return_value=False):
+                rep = dx_ops.run_doctor(
+                    offline=True,
+                    workspace=str(self.ws_dir),
+                    repo_root=REPO_ROOT,
+                )
+
+        plug = rep["checks_by_id"]["agy_plugin"]
+        self.assertEqual(plug["status"], "WARN")
+        self.assertTrue(plug["data"]["version_mismatch"])
+        self.assertIn("2.5.0", plug["detail"])
+        self.assertEqual(plug["remediation"], "./install.sh --force")
+
+    def test_doctor_strictly_read_only_no_cache_or_funnel_writes(self) -> None:
+        guard_ops.guard_set_mode("advisory")
+        cache_dir = self.home_dir / ".cache" / "agy-guard"
+        telem_dir = self.bridge_root.parent / "telemetry"
+        self.assertFalse(cache_dir.exists())
+        self.assertFalse((telem_dir / "guard_funnel.jsonl").exists())
+
+        with mock.patch.object(web_relay, "browser_status", return_value=_fake_browser_status()):
+            with mock.patch.object(dx_ops, "_probe_tcp_loopback", return_value=False):
+                rep = dx_ops.run_doctor(
+                    offline=True,
+                    workspace=str(self.ws_dir),
+                    cli_root=str(self.bridge_root),
+                    repo_root=REPO_ROOT,
+                )
+
+        self.assertEqual(rep["checks_by_id"]["guard_config"]["status"], "PASS")
+        self.assertFalse(cache_dir.exists())
+        self.assertFalse((telem_dir / "guard_funnel.jsonl").exists())
+
+    def test_setup_dry_run_existing_conflicting_symlink_no_error(self) -> None:
+        foreign_dir = self.tmp_path / "foreign_plugin"
+        foreign_dir.mkdir(parents=True, exist_ok=True)
+        plugin_dst = self.home_dir / guard_ops.PLUGIN_INSTALL_REL
+        plugin_dst.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(str(foreign_dir), str(plugin_dst))
+
+        fake_st = _fake_browser_status(existing_state="none", harness_installed=False)
+        with mock.patch.object(web_relay, "browser_status", return_value=fake_st):
+            with mock.patch.object(dx_ops, "_probe_tcp_loopback", return_value=False):
+                res = dx_ops.run_setup(
+                    browser_policy="existing-first",
+                    offline=True,
+                    dry_run=True,
+                    force=False,
+                    workspace=str(self.ws_dir),
+                    cli_root=str(self.bridge_root),
+                    repo_root=REPO_ROOT,
+                )
+
+        self.assertEqual(res["status"], "OK")
+        self.assertTrue(res["dry_run"])
+        self.assertTrue(res["would_require_force"])
+        self.assertIn("--force", res["force_hint"])
+        summary = dx_ops.format_setup_human_summary(res)
+        self.assertIn("dry_run_links", summary)
+        self.assertIn("backup_and_relink", summary)
+        self.assertIn("--force", summary)
+        # Ensure dry-run did not overwrite the foreign symlink on disk.
+        self.assertEqual(plugin_dst.resolve(), foreign_dir.resolve())
+
+    def test_doctor_next_steps_no_playwright_no_harness(self) -> None:
+        fake_st = _fake_browser_status(
+            existing_state="none",
+            harness_installed=False,
+            pw_avail=False,
+        )
+        with mock.patch.object(web_relay, "browser_status", return_value=fake_st):
+            with mock.patch.object(dx_ops, "_probe_tcp_loopback", return_value=False):
+                rep = dx_ops.run_doctor(
+                    offline=True,
+                    workspace=str(self.ws_dir),
+                    repo_root=REPO_ROOT,
+                )
+
+        rem = rep["checks_by_id"]["browser_channels"]["remediation"]
+        self.assertIn("pip install playwright", rem)
+        self.assertIn("chrome://inspect/#remote-debugging", rem)
+        self.assertIn("agy-bridge browser start", rem)
+        self.assertLess(rem.index("pip install playwright"), rem.index("agy-bridge browser start"))
+
+    def test_no_emoji_or_personal_host_paths_or_cjk_in_dx_deliverables(self) -> None:
         import re
 
-        targets = ("dx_ops.py", "install.sh", "test_dx_ops.py", "README.md", "CHANGELOG.md")
+        targets = (
+            "dx_ops.py",
+            "install.sh",
+            "test_dx_ops.py",
+            "README.md",
+            "CHANGELOG.md",
+            "skills/agy-gemini-bridge/SKILL.md",
+            "skills/agy-gemini-bridge/references/MANUAL.md",
+        )
         home_re = re.compile(r"/(?:home|Users)/[A-Za-z0-9_.-]+")
         pub_re = re.compile(r"/public/[A-Za-z0-9_.-]+")
         for rel in targets:
@@ -550,6 +667,12 @@ class DxOpsTestCase(unittest.TestCase):
                     or 0x2600 <= cp <= 0x27BF
                 )
                 self.assertFalse(is_emoji, msg=f"emoji char {ch!r} in {rel}")
+                is_cjk = 0x4E00 <= cp <= 0x9FFF
+                self.assertFalse(is_cjk, msg=f"CJK char {ch!r} in English deliverable {rel}")
+
+        self.assertIn("v2.6.0", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("v2.6.0", (REPO_ROOT / "skills/agy-gemini-bridge/SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn("v2.6.0", (REPO_ROOT / "skills/agy-gemini-bridge/references/MANUAL.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
