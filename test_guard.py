@@ -90,7 +90,7 @@ class TestPluginMetadataAndContracts(GuardBaseTestCase):
     def test_plugin_and_hooks_json_schema(self) -> None:
         plugin_meta = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin_meta["name"], "agy-gemini-bridge")
-        self.assertEqual(plugin_meta["version"], "2.6.0")
+        self.assertEqual(plugin_meta["version"], "2.7.0")
         self.assertTrue(plugin_meta["description"])
 
         hooks_cfg = json.loads((PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))
@@ -1208,7 +1208,7 @@ class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
             )
 
     def test_contract_b_schema_v2_decision_id_cross_link_and_zero_leakage(self) -> None:
-        self.assertEqual(agy_guard.POLICY_VERSION, "2.6.0-autopilot")
+        self.assertEqual(agy_guard.POLICY_VERSION, "2.7.0-autopilot")
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
         conv = {"conversationId": "conv-v2-e2e", "cwd": str(self.work_dir)}
 
@@ -1692,6 +1692,296 @@ class TestGuardV240Upgrades(GuardBaseTestCase):
                         },
                     )
                     self.assertEqual(spy_popen.call_count, 0, f"Unexpected Popen calls in case {idx}: {spy_popen.call_args_list}")
+
+
+class TestGuardV270Upgrades(GuardBaseTestCase):
+    def test_whole_prompt_normalization_repo_planning_mixed_anchor_and_worker_exempt(self) -> None:
+        # 1) Chinese blockquote + multi-clause repo_planning -> heavy + 4 Neon / XHigh
+        p_cn = "> 批准合并，然后请你阅读最新的roadmap以及排期矩阵文档，给出本对话接下去的执行规划"
+        res_cn = agy_guard.classify_prompt_intent(p_cn)
+        self.assertTrue(res_cn["would_nudge"])
+        self.assertEqual(res_cn["tier"], "heavy")
+        self.assertEqual(res_cn["reason"], "heavy_intent_prompt")
+        self.assertTrue(res_cn["repo_planning"])
+        self.assertFalse(res_cn["execution_writing"])
+        self.assertEqual(res_cn["recommended_model"], "4 Neon")
+        self.assertEqual(res_cn["recommended_thinking"], "XHigh")
+        self.assertEqual(res_cn["role_label"], "4 Neon / XHigh")
+        self.assertFalse(res_cn["normalized_text"].startswith(">"))
+        self.assertGreaterEqual(len(res_cn["clauses"]), 2)
+        self.assertIn('bridge_run(project=".", files=[...], model="4 Neon", thinking="XHigh")', res_cn["rendered_nudge"])
+        self.assertIn("reuses attached Chrome when invoked; no warm pool", res_cn["rendered_nudge"])
+        self.assertNotIn("fast warm pool", res_cn["rendered_nudge"])
+
+        # 2) <USER_REQUEST> + blockquote English roadmap planning -> heavy + 4 Neon / XHigh
+        p_en = (
+            "<CONTEXT_SUMMARY>ignore this</CONTEXT_SUMMARY>\n"
+            "<USER_REQUEST>\n> Read the latest roadmap and schedule matrix docs and provide an execution plan\n</USER_REQUEST>"
+        )
+        res_en = agy_guard.classify_prompt_intent(p_en)
+        self.assertTrue(res_en["would_nudge"])
+        self.assertEqual(res_en["tier"], "heavy")
+        self.assertTrue(res_en["repo_planning"])
+        self.assertEqual(res_en["recommended_model"], "4 Neon")
+        self.assertEqual(res_en["recommended_thinking"], "XHigh")
+        self.assertFalse(res_en["normalized_text"].startswith(">"))
+
+        # 3) Mixed light anchor + strong heavy stays heavy; pure light anchor stays none
+        res_mix = agy_guard.classify_prompt_intent("fix line 10 AND audit the entire architecture")
+        self.assertTrue(res_mix["would_nudge"])
+        self.assertEqual(res_mix["tier"], "heavy")
+        self.assertEqual(res_mix["recommended_model"], "4 Neon")
+        self.assertNotIn("light_edit_anchor", res_mix["penalties"])
+
+        res_pure_light = agy_guard.classify_prompt_intent("fix typo on line 10")
+        self.assertFalse(res_pure_light["would_nudge"])
+        self.assertEqual(res_pure_light["tier"], "none")
+        self.assertIn("light_edit_anchor", res_pure_light["penalties"])
+
+        # 4) Explicit negative override -> override=True, no nudge
+        res_ov = agy_guard.classify_prompt_intent("不要用 bridge，直接阅读 roadmap.md")
+        self.assertFalse(res_ov["would_nudge"])
+        self.assertTrue(res_ov["override"])
+        self.assertEqual(res_ov["reason"], "override_local_only")
+
+        # 5) Chinese and English Swarm briefs -> worker_exempt=True and hook returns {}
+        worker_briefs = [
+            "你是 verifier Swarm 成员，请盲审",
+            "[Stage 3 Guard Engine Author] Work STRICTLY inside /tmp/wt",
+            "Role: Swarm Worker\nRead roadmap.md and plan",
+            "You are this swarm's verifier. Audit the architecture.",
+            "You are author-guard, a worker in a swarm. Review docs.",
+        ]
+        for idx, wb in enumerate(worker_briefs):
+            c_wb = agy_guard.classify_prompt_intent(wb)
+            self.assertTrue(c_wb["worker_exempt"], f"Expected worker_exempt for: {wb}")
+            self.assertFalse(c_wb["would_nudge"])
+            hook_out = agy_guard.evaluate_hook(
+                "agy",
+                "PreInvocation",
+                {"conversationId": f"wb-{idx}", "cwd": str(self.work_dir), "lastUserInput": wb},
+            )
+            self.assertEqual(hook_out, {})
+
+    def test_trigger_sensitivity_presets_and_role_routing(self) -> None:
+        # Role routing check
+        c_write = agy_guard.classify_prompt_intent("帮我润色一下这段产品发布文案")
+        self.assertTrue(c_write["would_nudge"])
+        self.assertEqual(c_write["tier"], "everyday")
+        self.assertTrue(c_write["execution_writing"])
+        self.assertEqual(c_write["recommended_model"], "4 Hydrogen")
+        self.assertEqual(c_write["recommended_thinking"], "High")
+        self.assertIn("4 Hydrogen", c_write["rendered_nudge"])
+
+        c_qa = agy_guard.classify_prompt_intent("Explain how HTTP/3 QUIC works")
+        self.assertTrue(c_qa["would_nudge"])
+        self.assertEqual(c_qa["tier"], "everyday")
+        self.assertFalse(c_qa["execution_writing"])
+        self.assertEqual(c_qa["recommended_model"], "4 Carbon")
+        self.assertEqual(c_qa["recommended_thinking"], "Low")
+        self.assertIn("4 Carbon", c_qa["rendered_nudge"])
+
+        # Conservative: raises heavy threshold to >=4 and disables inferred everyday triggers
+        c_cons_ev = agy_guard.classify_prompt_intent("Compare SQLite vs DuckDB", sensitivity="conservative")
+        self.assertFalse(c_cons_ev["would_nudge"])
+        c_cons_med = agy_guard.classify_prompt_intent(
+            "帮我分析一下这些日志为什么额度掉这么快", sensitivity="conservative"
+        )
+        self.assertFalse(c_cons_med["would_nudge"])
+        c_cons_strong = agy_guard.classify_prompt_intent(
+            "阅读最新的roadmap以及排期矩阵文档，给出本对话接下去的执行规划",
+            sensitivity="conservative",
+        )
+        self.assertTrue(c_cons_strong["would_nudge"])
+        self.assertEqual(c_cons_strong["tier"], "heavy")
+
+        # Proactive: promotes score >= 2 action+object to heavy, never triggers on trivial/override/light-anchor
+        c_pro_ao = agy_guard.classify_prompt_intent("Review architecture", sensitivity="proactive")
+        self.assertTrue(c_pro_ao["would_nudge"])
+        self.assertEqual(c_pro_ao["tier"], "heavy")
+        for ctrl in ("你好", "git status", "不要用 bridge", "fix typo on line 10", "[Stage 3] worker"):
+            self.assertFalse(
+                agy_guard.classify_prompt_intent(ctrl, sensitivity="proactive")["would_nudge"],
+                f"Proactive false positive on {ctrl!r}",
+            )
+
+        # Env / guard.json config integration
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_TRIGGER_SENSITIVITY": "conservative"}):
+            self.assertFalse(agy_guard.classify_prompt_intent("Compare SQLite vs DuckDB")["would_nudge"])
+
+    def test_existing_only_and_existing_first_never_bg_dispatch_and_funnel_fields(self) -> None:
+        os.environ["AGY_BRIDGE_GUARD_MODE"] = "advisory"
+        import sys as _sys
+        repo_root = str(Path(__file__).resolve().parent)
+        if repo_root not in _sys.path:
+            _sys.path.insert(0, repo_root)
+        import autopilot  # noqa: E402
+
+        for policy in ("existing-only", "existing-first"):
+            with mock.patch.dict(
+                os.environ,
+                {"AGY_BRIDGE_BROWSER_POLICY": policy, "AGY_BRIDGE_FORCE_BG_DISPATCH": "1"},
+            ):
+                with mock.patch.object(autopilot, "probe_warm_daemon", return_value=(True, {"running": True})) as spy_probe:
+                    with mock.patch.object(autopilot, "spawn_background_job") as spy_spawn:
+                        res = agy_guard.evaluate_hook(
+                            "agy",
+                            "PreInvocation",
+                            {
+                                "conversationId": f"pol-{policy}",
+                                "cwd": str(self.work_dir),
+                                "lastUserInput": "Compare SQLite vs DuckDB for local analytics workloads",
+                            },
+                        )
+                        self.assertEqual(spy_probe.call_count, 0)
+                        self.assertEqual(spy_spawn.call_count, 0)
+                        msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+                        self.assertNotIn("fast warm pool", msg)
+                        if policy == "existing-only":
+                            self.assertIn("reuses attached Chrome when invoked; no warm pool", msg)
+
+        # Verify warm-pool + force_bg still enforces local-context safety
+        with mock.patch.dict(
+            os.environ,
+            {"AGY_BRIDGE_BROWSER_POLICY": "warm-pool", "AGY_BRIDGE_FORCE_BG_DISPATCH": "1"},
+        ):
+            with mock.patch.object(autopilot, "probe_warm_daemon", return_value=(False, {"running": False})):
+                with mock.patch.object(autopilot, "spawn_background_job") as spy_spawn_local:
+                    agy_guard.evaluate_hook(
+                        "agy",
+                        "PreInvocation",
+                        {
+                            "conversationId": "pol-wp-local",
+                            "cwd": str(self.work_dir),
+                            "lastUserInput": "帮我分析一下 bridge.py 的优缺点",
+                        },
+                    )
+                    self.assertEqual(spy_spawn_local.call_count, 0)
+
+        # Verify warm-pool + daemon_not_running records bg_skip_reason="daemon_not_running"
+        with mock.patch.dict(
+            os.environ,
+            {"AGY_BRIDGE_BROWSER_POLICY": "warm-pool", "AGY_BRIDGE_FORCE_BG_DISPATCH": "0"},
+        ):
+            with mock.patch.object(autopilot, "probe_warm_daemon", return_value=(False, {"running": False})):
+                with mock.patch.object(autopilot, "spawn_background_job") as spy_spawn_down:
+                    agy_guard.evaluate_hook(
+                        "agy",
+                        "PreInvocation",
+                        {
+                            "conversationId": "pol-wp-down",
+                            "cwd": str(self.work_dir),
+                            "lastUserInput": "Compare SQLite vs DuckDB for local analytics workloads",
+                        },
+                    )
+                    self.assertEqual(spy_spawn_down.call_count, 0)
+
+        decisions = [e for e in self._funnel_events() if e.get("event") == "guard_decision"]
+        self.assertGreaterEqual(len(decisions), 4)
+        for dec in decisions:
+            self.assertIn("recommended_model", dec)
+            self.assertIn("recommended_thinking", dec)
+            self.assertIn("trigger_sensitivity", dec)
+            self.assertIn("browser_policy", dec)
+            self.assertIn("bg_skip_reason", dec)
+        skip_reasons = [d["bg_skip_reason"] for d in decisions]
+        self.assertIn("existing_chrome_policy", skip_reasons)
+        self.assertIn("local_repo_context", skip_reasons)
+        self.assertIn("daemon_not_running", skip_reasons)
+
+    def test_pretooluse_dedup_single_file_and_repo_planning_two_doc_budget(self) -> None:
+        os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
+
+        # 1) Repeated reads of the exact same 1500-line file 3 times do not trigger multi-file budget
+        single_big = _write_lines_file(self.work_dir / "single_1500.md", 1500)
+        conv_single = {"conversationId": "conv-single-dedup", "cwd": str(self.work_dir)}
+        for idx in range(3):
+            res = agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {
+                    **conv_single,
+                    "toolCall": {"id": f"sd-{idx}", "name": "read_file", "args": {"Path": str(single_big)}},
+                },
+            )
+            self.assertEqual(res, {"decision": "allow"}, f"Unexpected block on repeat #{idx + 1} of same file")
+
+        # 2) Under repo_planning episode, 2 substantial docs (1500 lines each) trip on doc #2
+        doc1 = _write_lines_file(self.work_dir / "roadmap.md", 1500)
+        doc2 = _write_lines_file(self.work_dir / "schedule_matrix.md", 1500)
+        conv_rp = {"conversationId": "conv-repo-plan", "cwd": str(self.work_dir)}
+        pre_res = agy_guard.evaluate_hook(
+            "agy",
+            "PreInvocation",
+            {
+                **conv_rp,
+                "lastUserInput": "> 批准合并，然后请你阅读最新的roadmap以及排期矩阵文档，给出本对话接下去的执行规划",
+            },
+        )
+        self.assertIn("injectSteps", pre_res)
+
+        allow_doc1 = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {**conv_rp, "toolCall": {"id": "rp-1", "name": "read_file", "args": {"Path": str(doc1)}}},
+        )
+        self.assertEqual(allow_doc1, {"decision": "allow"})
+
+        # Re-reading doc1 is still deduplicated and allowed
+        allow_doc1_again = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {**conv_rp, "toolCall": {"id": "rp-1b", "name": "read_file", "args": {"Path": str(doc1)}}},
+        )
+        self.assertEqual(allow_doc1_again, {"decision": "allow"})
+
+        deny_doc2 = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {**conv_rp, "toolCall": {"id": "rp-2", "name": "read_file", "args": {"Path": str(doc2)}}},
+        )
+        self.assertEqual(deny_doc2.get("decision"), "deny")
+
+        # Collecting resets repo_planning_active back to normal 3-file threshold
+        agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {
+                **conv_rp,
+                "toolCall": {
+                    "id": "rp-collect",
+                    "name": "mcp_agy-gemini-bridge_bridge_run",
+                    "args": {"project": ".", "files": [str(doc1), str(doc2)], "model": "4 Neon", "thinking": "XHigh"},
+                },
+            },
+        )
+        small_a = _write_lines_file(self.work_dir / "post_a.py", 320)
+        small_b = _write_lines_file(self.work_dir / "post_b.py", 320)
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv_rp, "toolCall": {"id": "rp-post-1", "name": "read_file", "args": {"Path": str(small_a)}}},
+            ),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {**conv_rp, "toolCall": {"id": "rp-post-2", "name": "read_file", "args": {"Path": str(small_b)}}},
+            ),
+            {"decision": "allow"},
+        )
+
+    def test_rules_agents_md_v270_english_hygiene(self) -> None:
+        rules_text = (PLUGIN_DIR / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("v2.7.0", rules_text)
+        self.assertIn("trigger_sensitivity", rules_text)
+        self.assertIn("repo_planning", rules_text)
+        self.assertIsNone(re.search(r"[\u4e00-\u9fff]", rules_text))
+        self.assertNotIn("/home/", rules_text)
+        self.assertNotIn("/Users/", rules_text)
 
 
 if __name__ == "__main__":
