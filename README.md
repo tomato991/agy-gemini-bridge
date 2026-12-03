@@ -75,7 +75,7 @@ flowchart TB
     end
 
     subgraph CORE["Core Python 3.8+ Engine - Stdlib Only"]
-        GUARD["agy_guard.py - Trigger Engine 2.0 & Read Budget"]
+        GUARD["agy_guard.py - Trigger Engine & Read Budget"]
         AUTO["autopilot.py - Background Jobs & 3-Tier Routing"]
         SAN["sanitizer.py - Exclusions & Secret Redaction"]
         CLI["bridge.py / dx_ops.py - CLI, Pack, Relay, Setup, Doctor"]
@@ -148,7 +148,7 @@ sequenceDiagram
 
     U->>A: Submit prompt (planning, audit, or everyday Q&A)
     A->>G: PreInvocation event (JSON stdin)
-    G->>G: Trigger Engine 2.0 + session_ctx pressure check
+    G->>G: Trigger Engine + session_ctx pressure check
     G-->>A: Role-aware nudge (4 Neon/XHigh or 4 Hydrogen/High)
     A->>B: bridge_run or agy-bridge run (project, files, diff)
     B->>B: sanitizer.py strips secrets, host paths & binary files
@@ -174,9 +174,9 @@ sequenceDiagram
 
 ---
 
-### Diagram 3: Trigger Engine 2.0 & Role Routing
+### Diagram 3: Trigger Engine & Role Routing
 
-![Trigger Engine 2.0 & 3-Tier Role Routing](assets/trigger_routing.png)
+![Trigger Engine & 3-Tier Role Routing](assets/trigger_routing.png)
 
 <details>
 <summary>Mermaid Flowchart Source</summary>
@@ -497,7 +497,7 @@ Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--rem
 | `github_mcp.py` | GitHub MCP data-plane repo readiness checks and `agy-bridge/<taskId>` writeback handling |
 | `brain_handoff.py` | Sanitized `<= 24 KiB` Antigravity session `HANDOFF.md` extractor (`transcript.jsonl` tail-window) |
 | `bin/` | Portable `agy-bridge` and `bridge-usage` CLI wrappers |
-| `assets/` | Web Gemini-generated system architecture, offload workflow, and Trigger Engine 2.0 visual diagrams |
+| `assets/` | Web Gemini-generated system architecture, offload workflow, and Trigger Engine visual diagrams |
 | `plugins/agy-gemini-bridge/` | AGY plugin manifest (`plugin.json`), `hooks.json`, `mcp_config.json`, `rules/AGENTS.md`, `/bridge` & `/bridge-usage` skills, `scripts/agy_guard.py`, `scripts/mcp_server.py` |
 | `skills/agy-gemini-bridge/` | Standalone `SKILL.md` and `references/MANUAL.md` |
 | `systemd/` | Linux `systemd --user` telemetry timer & outbox watcher unit templates |
