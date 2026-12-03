@@ -25,7 +25,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 AUTOPILOT_VERSION = "2.6.0"
 
@@ -72,11 +72,71 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "auto_warm_daemon": False,
     "default_everyday_model": "4 Carbon",
     "default_everyday_thinking": "Low",
+    "default_execution_model": "4 Hydrogen",
+    "default_execution_thinking": "High",
     "default_heavy_model": "4 Neon",
-    "default_heavy_thinking": "High",
+    "default_heavy_thinking": "XHigh",
     "max_concurrent_bg_jobs": 2,
     "bg_dispatch_max_chars": 4000,
 }
+
+PLAN_AUDIT_TASK_TYPES = ("architecture", "blind-audit")
+EXECUTION_TASK_TYPES = ("content-draft", "design-canvas", "data-analysis")
+
+
+def resolve_model_routing(
+    cfg: Mapping[str, Any],
+    *,
+    task_type: str = "research",
+    files: Optional[Sequence[str]] = None,
+    diff: bool = False,
+    model: Optional[str] = None,
+    thinking: Optional[str] = None,
+    source: str = "mcp_background",
+) -> Tuple[str, str, int]:
+    """Resolve (model, thinking, default_timeout_s) from task tier and explicit overrides."""
+    is_plan_or_audit = bool(files or diff or task_type in PLAN_AUDIT_TASK_TYPES)
+    is_execution_write = (not is_plan_or_audit) and (task_type in EXECUTION_TASK_TYPES)
+    if source == "autopilot_hook" and not is_plan_or_audit and not is_execution_write:
+        tier_model = str(cfg.get("default_everyday_model") or "4 Carbon")
+        tier_thinking = str(cfg.get("default_everyday_thinking") or "Low")
+    elif is_plan_or_audit:
+        tier_model = str(cfg.get("default_heavy_model") or "4 Neon")
+        tier_thinking = str(cfg.get("default_heavy_thinking") or "XHigh")
+    elif is_execution_write:
+        tier_model = str(cfg.get("default_execution_model") or "4 Hydrogen")
+        tier_thinking = str(cfg.get("default_execution_thinking") or "High")
+    else:
+        tier_model = str(cfg.get("default_everyday_model") or "4 Carbon")
+        tier_thinking = str(cfg.get("default_everyday_thinking") or "Low")
+
+    raw_model = str(model or "").strip()
+    raw_thinking = str(thinking or "").strip()
+    eff_model = raw_model or tier_model
+
+    if raw_thinking:
+        eff_thinking = raw_thinking
+    elif raw_model:
+        low_m = raw_model.lower()
+        if "neon" in low_m:
+            eff_thinking = str(cfg.get("default_heavy_thinking") or "XHigh")
+        elif "hydrogen" in low_m:
+            eff_thinking = str(cfg.get("default_execution_thinking") or "High")
+        elif "carbon" in low_m:
+            eff_thinking = str(cfg.get("default_everyday_thinking") or "Low")
+        else:
+            eff_thinking = tier_thinking
+    else:
+        eff_thinking = tier_thinking
+
+    is_heavy_timeout = bool(
+        is_plan_or_audit
+        or is_execution_write
+        or "neon" in eff_model.lower()
+        or "hydrogen" in eff_model.lower()
+        or "xhigh" in eff_thinking.lower()
+    )
+    return eff_model, eff_thinking, (240 if is_heavy_timeout else 180)
 
 # Prompts referencing local repo files or code-edit actions should NOT be
 # speculatively pre-dispatched without attaching those files; AGY should call
@@ -662,24 +722,22 @@ def spawn_background_job(
 ) -> Dict[str, Any]:
     """Create a persistent job record and spawn a detached background worker (<5ms)."""
     cfg = load_autopilot_config()
-    eff_model = model or (
-        cfg.get("default_everyday_model", "4 Carbon")
-        if source == "autopilot_hook"
-        else cfg.get("default_heavy_model", "4 Neon")
-    )
-    eff_thinking = thinking or (
-        cfg.get("default_everyday_thinking", "Low")
-        if source == "autopilot_hook"
-        else cfg.get("default_heavy_thinking", "High")
+    eff_model, eff_thinking, default_timeout_s = resolve_model_routing(
+        cfg,
+        task_type=task_type,
+        files=files,
+        diff=diff,
+        model=model,
+        thinking=thinking,
+        source=source,
     )
     policy_no_launch = effective_no_launch(cfg=cfg)
     eff_no_launch = (bool(no_launch) or policy_no_launch) if no_launch is not None else policy_no_launch
     eff_reuse_existing = (bool(reuse_existing) or eff_no_launch) if reuse_existing is not None else eff_no_launch
-    is_heavy = bool(files or diff or task_type in ("architecture", "blind-audit") or "neon" in str(eff_model).lower())
     if timeout_seconds is not None:
         eff_timeout_s = max(10, min(600, int(timeout_seconds)))
     else:
-        eff_timeout_s = 240 if is_heavy else 180
+        eff_timeout_s = default_timeout_s
     jdir = jobs_dir()
     _ensure_secure_dir(jdir)
     _prune_old_jobs()
@@ -898,17 +956,19 @@ def _execute_worker_job(job_id: str) -> int:
         policy_no_launch = effective_no_launch(cfg=cfg)
         eff_no_launch = bool(job.get("no_launch", False)) or policy_no_launch
         eff_reuse_existing = bool(job.get("reuse_existing", False)) or eff_no_launch
-        eff_model = job.get("model") or "4 Carbon"
-        is_heavy = bool(
-            job.get("files")
-            or job.get("diff")
-            or job.get("task_type") in ("architecture", "blind-audit")
-            or "neon" in str(eff_model).lower()
+        files_arg = [job["files"]] if job.get("files") else None
+        eff_model, eff_thinking, default_timeout_s = resolve_model_routing(
+            cfg,
+            task_type=str(job.get("task_type") or "research"),
+            files=files_arg,
+            diff=bool(job.get("diff", False)),
+            model=job.get("model"),
+            thinking=job.get("thinking"),
+            source=str(job.get("source") or "mcp_background"),
         )
         raw_timeout = job.get("timeout_seconds")
-        eff_timeout = max(10, min(600, int(raw_timeout if raw_timeout is not None else (240 if is_heavy else 180))))
+        eff_timeout = max(10, min(600, int(raw_timeout if raw_timeout is not None else default_timeout_s)))
 
-        files_arg = [job["files"]] if job.get("files") else None
         ns = argparse.Namespace(
             bridge_root=job.get("bridge_root"),
             remote=None,
@@ -924,7 +984,7 @@ def _execute_worker_job(job_id: str) -> int:
             brain_turns=6,
             max_snapshot_kb=512,
             model=eff_model,
-            thinking=job.get("thinking") or "Low",
+            thinking=eff_thinking,
             instructions=job.get("prompt") or "",
             mode=job.get("mode") or "auto",
             transport=job.get("transport") or "auto",
@@ -1150,7 +1210,11 @@ def autopilot_status(*, bridge_root: Optional[str] = None) -> Dict[str, Any]:
         "background_dispatch": bool(cfg.get("background_dispatch", True)),
         "auto_warm_daemon": bool(cfg.get("auto_warm_daemon", False)),
         "default_everyday_model": cfg.get("default_everyday_model"),
+        "default_everyday_thinking": cfg.get("default_everyday_thinking"),
+        "default_execution_model": cfg.get("default_execution_model"),
+        "default_execution_thinking": cfg.get("default_execution_thinking"),
         "default_heavy_model": cfg.get("default_heavy_model"),
+        "default_heavy_thinking": cfg.get("default_heavy_thinking"),
         "guard_config_path": str(guard_config_path()),
         "warm_daemon": daemon_info if daemon_alive else {"running": False, "socket_path": str(resolve_relay_socket_path())},
         "active_jobs_count": len(active_jobs),

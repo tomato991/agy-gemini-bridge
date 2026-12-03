@@ -834,6 +834,90 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
                 self.assertTrue(bh["running"])
                 spy_run.assert_called_once()
 
+    def test_three_tier_model_routing_defaults_and_config_exposure(self) -> None:
+        import bridge  # noqa: E402
+
+        # 1. Config defaults and autopilot_status exposure
+        cfg = autopilot.load_autopilot_config()
+        self.assertEqual(cfg["default_heavy_model"], "4 Neon")
+        self.assertEqual(cfg["default_heavy_thinking"], "XHigh")
+        self.assertEqual(cfg["default_execution_model"], "4 Hydrogen")
+        self.assertEqual(cfg["default_execution_thinking"], "High")
+        self.assertEqual(cfg["default_everyday_model"], "4 Carbon")
+        self.assertEqual(cfg["default_everyday_thinking"], "Low")
+
+        with mock.patch.object(autopilot, "probe_warm_daemon", return_value=(False, {})):
+            st = autopilot.autopilot_status()
+        self.assertEqual(st["default_heavy_model"], "4 Neon")
+        self.assertEqual(st["default_heavy_thinking"], "XHigh")
+        self.assertEqual(st["default_execution_model"], "4 Hydrogen")
+        self.assertEqual(st["default_execution_thinking"], "High")
+        self.assertEqual(st["default_everyday_model"], "4 Carbon")
+        self.assertEqual(st["default_everyday_thinking"], "Low")
+
+        # 2. MCP schema descriptions include XHigh and 3-tier guidance
+        tools_by_name = {t["name"]: t for t in self.mcp_server.TOOL_DEFINITIONS}
+        run_props = tools_by_name["run"]["inputSchema"]["properties"]
+        self.assertIn("XHigh", run_props["thinking"]["description"])
+        self.assertIn("4 Hydrogen", run_props["model"]["description"])
+        self.assertIn("4 Neon", run_props["model"]["description"])
+        self.assertIn("4 Carbon", run_props["model"]["description"])
+
+        # 3. mcp_server._handle_run_tool routing parity
+        captured_ns: List[argparse.Namespace] = []
+
+        def _fake_cmd_run(ns: argparse.Namespace) -> Dict[str, Any]:
+            captured_ns.append(ns)
+            return {"status": "OK", "task_id": "t-route", "channel": "cdp", "result_md": "OK"}
+
+        mcp_cases = [
+            ({"prompt": "Plan module", "task_type": "architecture"}, "4 Neon", "XHigh", 240),
+            ({"prompt": "Review diff", "task_type": "blind-audit"}, "4 Neon", "XHigh", 240),
+            ({"prompt": "Check file", "task_type": "research", "files": "a.py"}, "4 Neon", "XHigh", 240),
+            ({"prompt": "Check git diff", "task_type": "research", "diff": True}, "4 Neon", "XHigh", 240),
+            ({"prompt": "Draft release post", "task_type": "content-draft"}, "4 Hydrogen", "High", 240),
+            ({"prompt": "Sketch UI flow", "task_type": "design-canvas"}, "4 Hydrogen", "High", 240),
+            ({"prompt": "Analyze CSV", "task_type": "data-analysis"}, "4 Hydrogen", "High", 240),
+            ({"prompt": "What is CAP theorem?", "task_type": "research"}, "4 Carbon", "Low", 180),
+            ({"prompt": "Write helper", "model": "4 Hydrogen"}, "4 Hydrogen", "High", 240),
+            ({"prompt": "Quick deep check", "model": "4 Carbon", "thinking": "XHigh"}, "4 Carbon", "XHigh", 240),
+        ]
+        with mock.patch.object(bridge, "cmd_run", side_effect=_fake_cmd_run):
+            for payload, exp_model, exp_thinking, exp_timeout in mcp_cases:
+                _, is_err = self.mcp_server._handle_run_tool(payload)
+                self.assertFalse(is_err, payload)
+                ns = captured_ns[-1]
+                self.assertEqual((ns.model, ns.thinking, ns.timeout), (exp_model, exp_thinking, exp_timeout), payload)
+
+        # 4. autopilot.spawn_background_job mirrors exact same routing
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 888888
+        fake_proc.poll.return_value = 0
+        bg_cases = [
+            ({"prompt": "Arch plan", "task_type": "architecture"}, "4 Neon", "XHigh", 240),
+            ({"prompt": "Blind audit", "task_type": "blind-audit"}, "4 Neon", "XHigh", 240),
+            ({"prompt": "Files audit", "task_type": "research", "files": ["a.py"]}, "4 Neon", "XHigh", 240),
+            ({"prompt": "Draft blog", "task_type": "content-draft"}, "4 Hydrogen", "High", 240),
+            ({"prompt": "Design card", "task_type": "design-canvas"}, "4 Hydrogen", "High", 240),
+            ({"prompt": "Data crunch", "task_type": "data-analysis"}, "4 Hydrogen", "High", 240),
+            ({"prompt": "Plain Q&A", "task_type": "research"}, "4 Carbon", "Low", 180),
+            ({"prompt": "Hook everyday", "source": "autopilot_hook"}, "4 Carbon", "Low", 180),
+            ({"prompt": "Explicit hydro", "model": "4 Hydrogen"}, "4 Hydrogen", "High", 240),
+            ({"prompt": "Explicit xhigh", "model": "4 Carbon", "thinking": "XHigh"}, "4 Carbon", "XHigh", 240),
+        ]
+        with mock.patch("subprocess.Popen", return_value=fake_proc):
+            for idx, (kwargs, exp_model, exp_thinking, exp_timeout) in enumerate(bg_cases):
+                res = autopilot.spawn_background_job(dedup_window_s=0, **kwargs)
+                self.assertTrue(res["dispatched"], (idx, kwargs, res))
+                rec = autopilot.get_job(res["job_id"])
+                assert rec is not None
+                self.assertEqual(
+                    (rec["model"], rec["thinking"], rec["timeout_seconds"]),
+                    (exp_model, exp_thinking, exp_timeout),
+                    (idx, kwargs),
+                )
+                autopilot.cancel_job(res["job_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

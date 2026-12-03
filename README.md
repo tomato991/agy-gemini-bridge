@@ -153,6 +153,14 @@ Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--rem
 | `stats` / `analytics` | Print `MANIFEST.json` totals or generate Before/After JSON/Markdown/HTML/`x-thread` reports |
 | `mount` / `umount` | Optional `rclone mount --daemon` / unmount helper (`--dir <path>`) |
 
+### Model & Thinking Routing Defaults
+
+| Tier | Default Model & Thinking | Recommended Scope |
+| :--- | :--- | :--- |
+| **Deep Plan & Audit** | `model="4 Neon", thinking="XHigh"` *(falls back to `High` if `XHigh` is unavailable in Web Gemini UI)* | Use **ONLY** for deep planning (`architecture`), heavy multi-file/diff audits (`blind-audit`, `--files`, `--diff`), and concise final review verdicts |
+| **Code & Prose Execution** | `model="4 Hydrogen", thinking="High"` | Web Gemini code generation, content drafting, canvas design, and data analysis (`content-draft`, `design-canvas`, `data-analysis`) |
+| **Fast Everyday Q&A** | `model="4 Carbon", thinking="Low"` | Lightweight everyday Q&A, comparisons, and explanations (`research` without `files`/`diff`) |
+
 ---
 
 ## 6. Troubleshooting

@@ -164,11 +164,20 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "model": {
                     "type": "string",
-                    "description": "Target Web Gemini model (e.g. '4 Carbon' for fast everyday, '4 Neon' for deep work).",
+                    "description": (
+                        "Target Web Gemini model: '4 Neon' (+ thinking='XHigh') for deep planning, "
+                        "architecture, heavy files/diff audits, and concise final review verdicts; "
+                        "'4 Hydrogen' (+ thinking='High') for writing code/text ('content-draft', "
+                        "'design-canvas', 'data-analysis'); '4 Carbon' (+ thinking='Low') for fast everyday Q&A."
+                    ),
                 },
                 "thinking": {
                     "type": "string",
-                    "description": "Thinking level hint: 'Low', 'Medium', or 'High'.",
+                    "description": (
+                        "Thinking level hint: 'Low', 'Medium', 'High', or 'XHigh' "
+                        "(recommended: 'XHigh' with '4 Neon' for deep planning/concise audit verdicts, "
+                        "'High' with '4 Hydrogen' for writing code/text, 'Low' with '4 Carbon' for fast Q&A)."
+                    ),
                 },
                 "mode": {
                     "type": "string",
@@ -194,7 +203,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Execution timeout in seconds (default: 240 for heavy/4 Neon/files/diff tasks, 180 for everyday tasks).",
+                    "description": "Execution timeout in seconds (default: 240 for 4 Neon/4 Hydrogen/XHigh/files/diff/execution tasks, 180 for everyday tasks).",
                 },
                 "toolSummary": {
                     "type": "string",
@@ -378,17 +387,19 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
 
     cfg = autopilot.load_autopilot_config()
     diff = bool(args.get("diff", False))
-    is_heavy = bool(file_list or diff or task_type in ("architecture", "blind-audit"))
-    default_model = cfg.get("default_heavy_model", "4 Neon") if is_heavy else cfg.get("default_everyday_model", "4 Carbon")
-    default_thinking = cfg.get("default_heavy_thinking", "High") if default_model == "4 Neon" else cfg.get("default_everyday_thinking", "Low")
-    model = str(args.get("model") or default_model).strip()
-    thinking = str(args.get("thinking") or default_thinking).strip()
+    model, thinking, default_timeout = autopilot.resolve_model_routing(
+        cfg,
+        task_type=task_type,
+        files=file_list,
+        diff=diff,
+        model=str(args.get("model") or "").strip() or None,
+        thinking=str(args.get("thinking") or "").strip() or None,
+        source="mcp_run",
+    )
     mode = str(args.get("mode") or "auto").strip()
     transport = str(args.get("transport") or "auto").strip()
     project = str(args.get("project") or "").strip() or None
     from_brain = str(args.get("from_brain") or "").strip() or None
-    is_heavy_timeout = is_heavy or ("neon" in model.lower())
-    default_timeout = 240 if is_heavy_timeout else 180
     raw_timeout = args.get("timeout_seconds")
     timeout_s = max(10, min(600, int(raw_timeout if raw_timeout is not None else default_timeout)))
 

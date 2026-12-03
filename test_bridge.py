@@ -4222,6 +4222,85 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
             self.assertIn("Playwright CDP mode", pw_st["recommended_action"])
             self.assertIn("browser start", pw_st["recommended_action"])
 
+    def test_thinking_xhigh_ordered_fallback_cdp_and_harness_script(self) -> None:
+        self.assertEqual(web_relay._build_thinking_candidates("XHigh"), ["xhigh", "extra high", "high"])
+        self.assertEqual(web_relay._build_thinking_candidates("Extra High"), ["xhigh", "extra high", "high"])
+        self.assertEqual(web_relay._build_thinking_candidates("Low"), ["low"])
+
+        def _run_select(menu_labels: list[str], thinking: str) -> list[str]:
+            clicked: list[str] = []
+
+            switcher_loc = mock.MagicMock()
+            switcher_loc.is_visible.return_value = True
+            switcher_loc.inner_text.return_value = "4 Neon"
+
+            sub_item = mock.MagicMock()
+            sub_item.is_visible.return_value = True
+            sub_item.inner_text.return_value = "Thinking level"
+            sub_locs = mock.MagicMock()
+            sub_locs.count.return_value = 1
+            sub_locs.nth.return_value = sub_item
+
+            t_items = []
+            for lbl in menu_labels:
+                it = mock.MagicMock()
+                it.inner_text.return_value = lbl
+                it.click.side_effect = lambda label=lbl: clicked.append(label)
+                t_items.append(it)
+            t_locs = mock.MagicMock()
+            t_locs.count.return_value = len(t_items)
+            t_locs.nth.side_effect = lambda idx: t_items[idx]
+
+            def loc_disp(sel: str):
+                m = mock.MagicMock()
+                if "bard-mode-menu-button" in sel:
+                    m.first = switcher_loc
+                elif sel == '.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item':
+                    return sub_locs
+                elif "submenu-container" in sel:
+                    return t_locs
+                else:
+                    m.first = mock.MagicMock()
+                    m.first.is_visible.return_value = False
+                return m
+
+            fake_page = mock.MagicMock()
+            fake_page.locator.side_effect = loc_disp
+            with mock.patch.object(web_relay.time, "sleep", return_value=None):
+                web_relay._select_gemini_model(fake_page, "4 Neon", thinking=thinking)
+            return clicked
+
+        # Prefers XHigh over High even when High appears earlier in the menu
+        self.assertEqual(_run_select(["Low", "Medium", "High", "XHigh"], "XHigh"), ["XHigh"])
+        # Prefers Extra High over High when XHigh is labeled Extra High
+        self.assertEqual(_run_select(["Low", "High", "Extra High"], "XHigh"), ["Extra High"])
+        # Falls back cleanly to High when XHigh is absent from the Web Gemini UI
+        self.assertEqual(_run_select(["Low", "Medium", "High"], "XHigh"), ["High"])
+
+        # Harness script embeds ordered XHigh -> Extra High -> High fallback and compiles cleanly
+        harness_script = web_relay._build_browser_harness_relay_script(
+            task_id="t_xhigh_1",
+            task_text="Plan architecture",
+            candidates=["4 Neon"],
+            thinking="XHigh",
+        )
+        compile(harness_script, "<harness_xhigh>", "exec")
+        self.assertIn('["xhigh", "extra high", "high"]', harness_script)
+
+        # Execute _select_model extracted from harness_script with fake js() bridge
+        captured_js: list[str] = []
+        ns_exec: dict = {
+            "js": lambda expr: (captured_js.append(expr) or ("4 Neon" if "bard-mode-menu-button" in expr else True)),
+            "wait": lambda _s: None,
+        }
+        # Only define helper functions from the template up through _select_model
+        prefix_src = harness_script.split("def _upload_attachments", 1)[0]
+        exec(prefix_src, ns_exec)
+        ns_exec["_select_model"](["4 Neon"], "XHigh")
+        thinking_js = [s for s in captured_js if "submenu-container" in s]
+        self.assertEqual(len(thinking_js), 1)
+        self.assertIn('const wants = ["xhigh", "extra high", "high"];', thinking_js[0])
+
 
 if __name__ == "__main__":
     unittest.main()
