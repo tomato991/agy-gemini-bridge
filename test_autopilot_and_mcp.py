@@ -193,8 +193,34 @@ class AutopilotConfigAndSafetyGateTests(_IsolatedEnvMixin, unittest.TestCase):
             "写一份季度 OKR 总结大纲",
         ]
         for p in safe_prompts:
-            ok, reason = autopilot.is_safe_for_background_predispatch(p, tier="everyday")
+            ok, reason = autopilot.is_safe_for_background_predispatch(
+                p,
+                tier="everyday",
+                browser_policy="warm-pool",
+                daemon_alive=True,
+            )
             self.assertTrue(ok, f"Expected safe for {p!r}, got {reason}")
+
+        # existing-only / existing-first NEVER pre-dispatch even for pure everyday prompts
+        for policy in ("existing-only", "existing-first"):
+            ok_pol, reason_pol = autopilot.is_safe_for_background_predispatch(
+                "Explain how Raft consensus works",
+                tier="everyday",
+                browser_policy=policy,
+                daemon_alive=True,
+            )
+            self.assertFalse(ok_pol)
+            self.assertEqual(reason_pol, "existing_chrome_policy")
+
+        # warm-pool with daemon offline must not pre-dispatch
+        ok_down, reason_down = autopilot.is_safe_for_background_predispatch(
+            "Explain how Raft consensus works",
+            tier="everyday",
+            browser_policy="warm-pool",
+            daemon_alive=False,
+        )
+        self.assertFalse(ok_down)
+        self.assertEqual(reason_down, "daemon_not_running")
 
         unsafe_cases = [
             ("帮我分析一下 bridge.py 的并发问题", "everyday", "references_local_context"),
@@ -206,7 +232,12 @@ class AutopilotConfigAndSafetyGateTests(_IsolatedEnvMixin, unittest.TestCase):
             ("x" * 5000, "everyday", "exceeds_max_chars"),
         ]
         for p, tier, expected_reason in unsafe_cases:
-            ok, reason = autopilot.is_safe_for_background_predispatch(p, tier=tier)
+            ok, reason = autopilot.is_safe_for_background_predispatch(
+                p,
+                tier=tier,
+                browser_policy="warm-pool",
+                daemon_alive=True,
+            )
             self.assertFalse(ok, f"Expected unsafe for {p!r}")
             self.assertEqual(reason, expected_reason)
 
@@ -329,7 +360,13 @@ class AutopilotHooksEndToEndTests(_IsolatedEnvMixin, unittest.TestCase):
 
     def test_preinvocation_speculative_bg_dispatch_and_mcp_post_tool_conversion(self) -> None:
         os.environ["AGY_BRIDGE_MOCK_WORKER_REPLY"] = "Autopilot Web Gemini answer for QUIC vs TCP."
-        autopilot.autopilot_enable(mode="advisory", everyday=True, background_dispatch=True, warm_daemon=False)
+        autopilot.autopilot_enable(
+            mode="advisory",
+            everyday=True,
+            background_dispatch=True,
+            warm_daemon=False,
+            browser_policy="warm-pool",
+        )
 
         payload_everyday = {
             "conversationId": "conv-bg-1",
@@ -399,6 +436,31 @@ class AutopilotHooksEndToEndTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertEqual(trig["background_dispatched_triggers"], 1)
         self.assertEqual(trig["triggers_followed"], 2)
         self.assertEqual(trig["conversion_rate_pct"], 100.0)
+
+    def test_preinvocation_existing_policy_never_predispatches(self) -> None:
+        os.environ["AGY_BRIDGE_MOCK_WORKER_REPLY"] = "Should not run in background."
+        for safe_policy in ("existing-only", "existing-first"):
+            autopilot.autopilot_enable(
+                mode="advisory",
+                everyday=True,
+                background_dispatch=True,
+                warm_daemon=False,
+                browser_policy=safe_policy,
+            )
+            with mock.patch("subprocess.Popen") as spy_popen:
+                res_safe = self.guard.evaluate_hook(
+                    "agy",
+                    "PreInvocation",
+                    {
+                        "conversationId": f"conv-safe-{safe_policy}",
+                        "cwd": str(self.tmp_root),
+                        "lastUserInput": "讲讲 HTTP/3 QUIC 和 TCP 的核心区别是什么",
+                    },
+                )
+                self.assertEqual(spy_popen.call_count, 0)
+            self.assertIn("injectSteps", res_safe)
+            msg_safe = res_safe["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertNotIn("ALREADY RUNNING", msg_safe)
 
 
 class StdioMcpServerRealSubprocessTests(_IsolatedEnvMixin, unittest.TestCase):
@@ -621,8 +683,8 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self._teardown_isolated_env()
 
     def test_browser_policy_normalization_defaults_and_warm_hard_block(self) -> None:
-        self.assertEqual(autopilot.AUTOPILOT_VERSION, "2.6.0")
-        self.assertEqual(self.mcp_server.SERVER_VERSION, "2.6.0")
+        self.assertEqual(autopilot.AUTOPILOT_VERSION, "2.7.0")
+        self.assertEqual(self.mcp_server.SERVER_VERSION, "2.7.0")
 
         self.assertEqual(autopilot.normalize_browser_policy("reuse-existing"), "existing-only")
         self.assertEqual(autopilot.normalize_browser_policy("no-launch"), "existing-only")
@@ -917,6 +979,123 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
                     (idx, kwargs),
                 )
                 autopilot.cancel_job(res["job_id"])
+
+    def test_trigger_sensitivity_config_and_mcp_correlation_telemetry(self) -> None:
+        import analytics  # noqa: E402
+        import bridge  # noqa: E402
+
+        # 1. trigger_sensitivity constants, aliases, env override, autopilot_enable & autopilot_status
+        self.assertEqual(autopilot.VALID_TRIGGER_SENSITIVITIES, ("conservative", "balanced", "proactive"))
+        self.assertEqual(autopilot.DEFAULT_TRIGGER_SENSITIVITY, "balanced")
+        self.assertEqual(autopilot.normalize_trigger_sensitivity("CONSERVATIVE"), "conservative")
+        self.assertEqual(autopilot.normalize_trigger_sensitivity("proactive"), "proactive")
+        self.assertEqual(autopilot.normalize_trigger_sensitivity(None), "balanced")
+        with self.assertRaises(ValueError):
+            autopilot.normalize_trigger_sensitivity("ultra-invalid", strict=True)
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGY_BRIDGE_TRIGGER_SENSITIVITY", None)
+            cfg0 = autopilot.load_autopilot_config()
+            self.assertEqual(cfg0["trigger_sensitivity"], "balanced")
+
+            en = autopilot.autopilot_enable(mode="advisory", trigger_sensitivity="proactive", warm_daemon=False)
+            self.assertEqual(en["trigger_sensitivity"], "proactive")
+            with mock.patch.object(autopilot, "probe_warm_daemon", return_value=(False, {})):
+                st = autopilot.autopilot_status()
+            self.assertEqual(st["trigger_sensitivity"], "proactive")
+
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_TRIGGER_SENSITIVITY": "conservative"}):
+                self.assertEqual(autopilot.resolve_trigger_sensitivity(), "conservative")
+                self.assertEqual(autopilot.load_autopilot_config()["trigger_sensitivity"], "conservative")
+
+        # 2. MCP autopilot schema + sensitivity configuration
+        tools_by_name = {t["name"]: t for t in self.mcp_server.TOOL_DEFINITIONS}
+        ap_props = tools_by_name["autopilot"]["inputSchema"]["properties"]
+        self.assertIn("trigger_sensitivity", ap_props)
+        self.assertEqual(ap_props["trigger_sensitivity"]["enum"], ["conservative", "balanced", "proactive"])
+        self.assertIn("sensitivity", ap_props["action"]["enum"])
+
+        txt_on, err_on = self.mcp_server._handle_autopilot_tool({
+            "action": "on",
+            "trigger_sensitivity": "conservative",
+            "warm_daemon": False,
+        })
+        self.assertFalse(err_on)
+        self.assertEqual(json.loads(txt_on)["trigger_sensitivity"], "conservative")
+
+        txt_sens, err_sens = self.mcp_server._handle_autopilot_tool({
+            "action": "sensitivity",
+            "trigger_sensitivity": "proactive",
+        })
+        self.assertFalse(err_sens)
+        self.assertEqual(json.loads(txt_sens)["trigger_sensitivity"], "proactive")
+
+        _, err_bad = self.mcp_server._handle_autopilot_tool({
+            "action": "sensitivity",
+            "trigger_sensitivity": "bogus",
+        })
+        self.assertTrue(err_bad)
+
+        # 3. MCP run logs correlation telemetry (trigger_id / decision_id / role / status) on start/complete/partial/error
+        funnel_file = self.telemetry_dir / "guard_funnel.jsonl"
+        if funnel_file.exists():
+            funnel_file.unlink()
+
+        def _fake_complete(ns: argparse.Namespace) -> Dict[str, Any]:
+            return {"status": "OK", "task_id": "t-ok-1", "channel": "browser-harness", "selected_model": "4 Neon", "result_md": "OK"}
+
+        def _fake_partial(ns: argparse.Namespace) -> Dict[str, Any]:
+            return {"status": "PARTIAL_ERROR", "task_id": "t-part-2", "channel": "cdp", "selected_model": "4 Hydrogen", "result_md": "Partial"}
+
+        def _fake_boom(ns: argparse.Namespace) -> Dict[str, Any]:
+            raise RuntimeError("relay failed")
+
+        with mock.patch.object(bridge, "cmd_run", side_effect=_fake_complete):
+            _, err1 = self.mcp_server._handle_run_tool({
+                "prompt": "Plan roadmap",
+                "task_type": "architecture",
+                "trigger_id": "trig-001",
+                "decision_id": "dec-001",
+            })
+            self.assertFalse(err1)
+
+        with mock.patch.object(bridge, "cmd_run", side_effect=_fake_partial):
+            _, err2 = self.mcp_server._handle_run_tool({
+                "prompt": "Draft release notes",
+                "task_type": "content-draft",
+                "trigger_id": "trig-002",
+                "decision_id": "dec-002",
+            })
+            self.assertFalse(err2)
+
+        with mock.patch.object(bridge, "cmd_run", side_effect=_fake_boom):
+            with self.assertRaises(RuntimeError):
+                self.mcp_server._handle_run_tool({
+                    "prompt": "Quick question",
+                    "task_type": "research",
+                    "trigger_id": "trig-003",
+                    "decision_id": "dec-003",
+                })
+
+        events = [json.loads(ln) for ln in funnel_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        bridge_run_events = [e for e in events if e.get("event") == "bridge_run"]
+        self.assertEqual(len(bridge_run_events), 6)
+        pairs = [(e.get("trigger_id"), e.get("decision_id"), e.get("role"), e.get("status")) for e in bridge_run_events]
+        self.assertEqual(
+            pairs,
+            [
+                ("trig-001", "dec-001", "4 Neon", "start"),
+                ("trig-001", "dec-001", "4 Neon", "complete"),
+                ("trig-002", "dec-002", "4 Hydrogen", "start"),
+                ("trig-002", "dec-002", "4 Hydrogen", "partial"),
+                ("trig-003", "dec-003", "4 Carbon", "start"),
+                ("trig-003", "dec-003", "4 Carbon", "error"),
+            ],
+        )
+        rep = analytics.compute_usage_report(self.telemetry_dir, include_synthetic=True)
+        self.assertEqual(rep["bridge_runs"]["total_runs"], 3)
+        self.assertEqual(rep["bridge_runs"]["by_status"], {"complete": 1, "error": 1, "partial": 1})
+        self.assertEqual(rep["by_role"], {"4 Neon": 1, "4 Hydrogen": 1, "4 Carbon": 1})
 
 
 if __name__ == "__main__":

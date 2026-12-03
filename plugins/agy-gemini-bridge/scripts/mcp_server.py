@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v2.6.0).
+"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v2.7.0).
 
 Exposes native eager tools inside AGY CLI / Antigravity 2.0 (matching official
 swarm / schedule / agy-fast ergonomics):
@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 SERVER_NAME = "agy-gemini-bridge"
-SERVER_VERSION = "2.6.0"
+SERVER_VERSION = "2.7.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({
     "2024-11-05",
@@ -75,6 +75,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                         "status",
                         "enforce",
                         "advisory",
+                        "sensitivity",
                         "daemon_start",
                         "daemon_stop",
                         "daemon_reset",
@@ -97,6 +98,14 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "enum": ["existing-only", "existing-first", "warm-pool"],
                     "description": "Browser reuse/launch policy: existing-only (never launch), existing-first (default), or warm-pool.",
+                },
+                "trigger_sensitivity": {
+                    "type": "string",
+                    "enum": ["conservative", "balanced", "proactive"],
+                    "description": (
+                        "Trigger classifier sensitivity: 'conservative' (fewer nudges, higher threshold), "
+                        "'balanced' (default), or 'proactive' (catches multi-doc/planning prompts earlier)."
+                    ),
                 },
                 "stop_daemon": {
                     "type": "boolean",
@@ -204,6 +213,18 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "timeout_seconds": {
                     "type": "integer",
                     "description": "Execution timeout in seconds (default: 240 for 4 Neon/4 Hydrogen/XHigh/files/diff/execution tasks, 180 for everyday tasks).",
+                },
+                "trigger_id": {
+                    "type": "string",
+                    "description": "Optional trigger correlation identifier from guard hook.",
+                },
+                "decision_id": {
+                    "type": "string",
+                    "description": "Optional guard_decision correlation identifier.",
+                },
+                "role": {
+                    "type": "string",
+                    "description": "Optional explicit target role label (4 Neon | 4 Hydrogen | 4 Carbon).",
                 },
                 "toolSummary": {
                     "type": "string",
@@ -338,8 +359,23 @@ def _handle_autopilot_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
             background_dispatch=bool(args.get("background_dispatch", True)),
             warm_daemon=(bool(raw_warm) if raw_warm is not None else None),
             browser_policy=args.get("browser_policy"),
+            trigger_sensitivity=args.get("trigger_sensitivity"),
         )
         return json.dumps(res, indent=2, ensure_ascii=False), False
+    if action == "sensitivity":
+        raw_sens = args.get("trigger_sensitivity")
+        if not raw_sens:
+            return "Missing required parameter: 'trigger_sensitivity'", True
+        try:
+            norm_sens = autopilot.normalize_trigger_sensitivity(raw_sens, strict=True)
+        except ValueError as exc:
+            return str(exc), True
+        saved = autopilot.save_guard_config_patch({"trigger_sensitivity": norm_sens})
+        return json.dumps({
+            "ok": True,
+            "trigger_sensitivity": autopilot.resolve_trigger_sensitivity(cfg=saved),
+            "guard_config_path": str(autopilot.guard_config_path()),
+        }, indent=2, ensure_ascii=False), False
     if action == "off":
         res = autopilot.autopilot_disable(
             stop_daemon=bool(args.get("stop_daemon", False)),
@@ -409,6 +445,49 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     raw_reuse = args.get("reuse_existing")
     reuse_existing = (bool(raw_reuse) or no_launch) if raw_reuse is not None else no_launch
 
+    trigger_id = str(args.get("trigger_id") or "").strip() or None
+    decision_id = str(args.get("decision_id") or "").strip() or None
+    raw_role = str(args.get("role") or "").strip() or model
+    is_synthetic = bool(args.get("synthetic", False)) or (os.environ.get("AGY_BRIDGE_SYNTHETIC") == "1")
+
+    try:
+        import analytics as _analytics  # noqa: E402
+        eff_role = _analytics.normalize_role_label(raw_role)
+    except Exception:
+        _analytics = None  # type: ignore[assignment]
+        eff_role = raw_role
+
+    def _log_correlation(
+        status: str,
+        *,
+        task_id: Optional[str] = None,
+        channel: Optional[str] = None,
+        used_model: Optional[str] = None,
+        elapsed_ms: Optional[int] = None,
+        note: str = "",
+    ) -> None:
+        if _analytics is None:
+            return
+        try:
+            b_root = bridge.resolve_bridge_root(None)
+            _analytics.record_bridge_run_event(
+                b_root,
+                status=status,
+                role=_analytics.normalize_role_label(args.get("role") or used_model or model),
+                model=str(used_model or model or ""),
+                thinking=thinking,
+                task_type=task_type,
+                task_id=task_id,
+                channel=channel,
+                trigger_id=trigger_id,
+                decision_id=decision_id,
+                elapsed_ms=elapsed_ms,
+                synthetic=is_synthetic,
+                note=note,
+            )
+        except Exception:
+            pass
+
     if bool(args.get("background", False)):
         res = autopilot.spawn_background_job(
             prompt=prompt,
@@ -423,11 +502,21 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
             diff=diff,
             from_brain=from_brain,
             source="mcp_background",
+            synthetic=is_synthetic,
             timeout_seconds=timeout_s,
             reuse_existing=reuse_existing,
             no_launch=no_launch,
+            trigger_id=trigger_id,
+            decision_id=decision_id,
+            role=eff_role,
         )
-        return json.dumps(res, indent=2, ensure_ascii=False), not bool(res.get("dispatched", False))
+        dispatched = bool(res.get("dispatched", False))
+        _log_correlation(
+            "start" if dispatched else "error",
+            task_id=str(res.get("job_id") or "") or None,
+            note="" if dispatched else str(res.get("error") or res.get("reason") or "dispatch_failed"),
+        )
+        return json.dumps(res, indent=2, ensure_ascii=False), not dispatched
 
     ns = argparse.Namespace(
         bridge_root=None,
@@ -471,10 +560,16 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         cold=False,
         strict_warm_pool=False,
         pool_size=None,
-        synthetic=False,
+        synthetic=is_synthetic,
     )
+    _log_correlation("start")
     t0 = time.monotonic()
-    res = bridge.cmd_run(ns)
+    try:
+        res = bridge.cmd_run(ns)
+    except BaseException as exc:
+        err_elapsed = int(round(max(0.0, time.monotonic() - t0) * 1000))
+        _log_correlation("error", elapsed_ms=err_elapsed, note=f"{type(exc).__name__}: {exc}")
+        raise
     wall_elapsed_ms = int(round(max(0.0, time.monotonic() - t0) * 1000))
     task_id = res.get("task_id") or res.get("taskId")
     channel = res.get("channel") or res.get("mode")
@@ -492,6 +587,22 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
             elapsed_ms = None
     if elapsed_ms is None:
         elapsed_ms = wall_elapsed_ms
+
+    raw_status = str(res.get("status") or "OK").strip().upper()
+    if "PARTIAL" in raw_status:
+        final_status = "partial"
+    elif raw_status in ("ERROR", "FAIL", "FAILED") or res.get("error"):
+        final_status = "error"
+    else:
+        final_status = "complete"
+    _log_correlation(
+        final_status,
+        task_id=str(task_id) if task_id else None,
+        channel=str(channel) if channel else None,
+        used_model=str(used_model) if used_model else None,
+        elapsed_ms=elapsed_ms,
+        note=str(res.get("error") or ""),
+    )
 
     result_path = res.get("archived_result") or res.get("result_path") or res.get("outbox_result")
     body = ""

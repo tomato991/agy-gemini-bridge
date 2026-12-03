@@ -235,6 +235,91 @@ def _compute_cost_equivalents(direct_tokens_saved: int) -> Dict[str, float]:
     }
 
 
+def normalize_role_label(model_or_role: Any) -> str:
+    """Normalize model or role label to canonical 3-tier role name when recognizable."""
+    raw = sanitize_telemetry_text(str(model_or_role or "").strip())
+    if not raw:
+        return "unspecified"
+    low = raw.lower()
+    if "neon" in low:
+        return "4 Neon"
+    if "hydrogen" in low:
+        return "4 Hydrogen"
+    if "carbon" in low:
+        return "4 Carbon"
+    return raw
+
+
+def record_bridge_run_event(
+    bridge_root: Optional[Path] = None,
+    *,
+    status: str,
+    role: str = "",
+    model: str = "",
+    thinking: str = "",
+    task_type: str = "",
+    task_id: Optional[str] = None,
+    channel: Optional[str] = None,
+    trigger_id: Optional[str] = None,
+    decision_id: Optional[str] = None,
+    elapsed_ms: Optional[int] = None,
+    synthetic: bool = False,
+    note: str = "",
+) -> Dict[str, Any]:
+    """Append a Schema v2 bridge_run correlation event atomically to guard_funnel.jsonl."""
+    root = bridge_root if bridge_root is not None else resolve_canonical_bridge_root()
+    telemetry_dir = resolve_telemetry_dir(root)
+    telemetry_dir.mkdir(parents=True, exist_ok=True)
+    funnel_path = telemetry_dir / "guard_funnel.jsonl"
+    now_iso = _utc_now_iso()
+    norm_role = normalize_role_label(role or model)
+    clean_status = sanitize_telemetry_text(str(status or "start").strip().lower()) or "start"
+
+    event: Dict[str, Any] = {
+        "schema_version": 2,
+        "event_id": str(uuid.uuid4()),
+        "ts": now_iso,
+        "ts_utc": now_iso,
+        "date_local": _local_today_str(),
+        "event": "bridge_run",
+        "event_type": "bridge_run",
+        "status": clean_status,
+        "role": norm_role,
+        "model": sanitize_telemetry_text(str(model or "").strip()),
+        "thinking": sanitize_telemetry_text(str(thinking or "").strip()),
+        "task_type": sanitize_telemetry_text(str(task_type or "").strip()),
+        "synthetic": bool(synthetic),
+    }
+    if trigger_id is not None and str(trigger_id).strip():
+        event["trigger_id"] = sanitize_telemetry_text(str(trigger_id).strip())
+    if decision_id is not None and str(decision_id).strip():
+        clean_did = sanitize_telemetry_text(str(decision_id).strip())
+        event["decision_id"] = clean_did
+        event["last_decision_id"] = clean_did
+    if task_id is not None and str(task_id).strip():
+        event["task_id"] = sanitize_telemetry_text(str(task_id).strip())
+    if channel is not None and str(channel).strip():
+        event["channel"] = sanitize_telemetry_text(str(channel).strip())
+    if elapsed_ms is not None:
+        try:
+            event["elapsed_ms"] = max(0, int(elapsed_ms))
+        except (TypeError, ValueError):
+            pass
+    if note and str(note).strip():
+        event["note"] = sanitize_telemetry_text(str(note).strip())
+
+    line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with open(funnel_path, "a", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    return event
+
+
 def record_event(
     bridge_root: Path,
     *,
@@ -253,6 +338,9 @@ def record_event(
     status: str = "ok",
     synthetic: bool = False,
     note: str = "",
+    trigger_id: Optional[str] = None,
+    decision_id: Optional[str] = None,
+    role: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Append an anonymized offload telemetry event atomically to offload_events.jsonl."""
     telemetry_dir = resolve_telemetry_dir(bridge_root)
@@ -300,6 +388,12 @@ def record_event(
         "synthetic": bool(synthetic),
         "note": sanitize_telemetry_text(str(note).strip()),
     }
+    if trigger_id is not None and str(trigger_id).strip():
+        event["trigger_id"] = sanitize_telemetry_text(str(trigger_id).strip())
+    if decision_id is not None and str(decision_id).strip():
+        event["decision_id"] = sanitize_telemetry_text(str(decision_id).strip())
+    if role is not None and str(role).strip():
+        event["role"] = normalize_role_label(role)
 
     line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
     with open(events_path, "a", encoding="utf-8") as fh:
@@ -945,6 +1039,62 @@ def _summarize_observations(events: Sequence[Dict[str, Any]]) -> Dict[str, Dict[
     }
 
 
+_CANONICAL_REASONS = ("read-budget", "heavy", "everyday", "near_miss")
+_CANONICAL_ROLES = ("4 Neon", "4 Hydrogen", "4 Carbon")
+_READ_BUDGET_REASONS = frozenset({
+    "large_file_budget_reached",
+    "cumulative_budget_soft",
+    "cumulative_budget_reached",
+    "read-budget",
+    "read_budget",
+})
+_BRIDGE_RUN_STATUS_PRIORITY = {
+    "complete": 4,
+    "ok": 4,
+    "partial": 3,
+    "error": 2,
+    "start": 1,
+    "queued": 1,
+}
+
+
+def _classify_trigger_reason(ev: Dict[str, Any]) -> Optional[str]:
+    reason = str(ev.get("reason") or "").strip().lower()
+    action = str(ev.get("action") or "").strip().lower()
+    tier = str(ev.get("intent_tier") or "").strip().lower()
+    if reason in _READ_BUDGET_REASONS:
+        return "read-budget"
+    if reason in ("heavy_intent_prompt", "heavy", "repo_planning"):
+        return "heavy"
+    if reason in ("everyday_intent_prompt", "everyday"):
+        return "everyday"
+    if action in ("nudge", "would_deny", "deny"):
+        return "everyday" if tier == "everyday" else "heavy"
+    if reason == "near_miss":
+        return "near_miss"
+    if action == "none" and reason in ("below_threshold", "unknown_width"):
+        raw_score = ev.get("intent_score")
+        try:
+            score_val = (
+                int(raw_score)
+                if raw_score is not None and not isinstance(raw_score, bool)
+                else 0
+            )
+        except (TypeError, ValueError):
+            score_val = 0
+        if score_val > 0 or ev.get("candidate") is True or ev.get("eligible") is True:
+            return "near_miss"
+    return None
+
+
+def _extract_decision_role(ev: Dict[str, Any]) -> Optional[str]:
+    for key in ("role", "role_label", "recommended_model", "model", "web_model"):
+        val = str(ev.get(key) or "").strip()
+        if val:
+            return normalize_role_label(val)
+    return None
+
+
 def _summarize_decision_subset(v2_events: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """Aggregate Schema v2 guard_decision & observation counts deduplicated by decision_id."""
     gd_by_id: Dict[str, Dict[str, Any]] = {}
@@ -983,6 +1133,27 @@ def _summarize_decision_subset(v2_events: Sequence[Dict[str, Any]]) -> Dict[str,
         did for did, ev in gd_by_id.items() if str(ev.get("action") or "").strip() == "deny"
     }
 
+    by_reason: Dict[str, int] = {r: 0 for r in _CANONICAL_REASONS}
+    by_role: Dict[str, int] = {r: 0 for r in _CANONICAL_ROLES}
+    bg_skip_reasons: Dict[str, int] = {}
+    role_counted_dids: Set[str] = set()
+    skip_counted_dids: Set[str] = set()
+
+    for did in sorted(gd_by_id):
+        ev = gd_by_id[did]
+        r_cat = _classify_trigger_reason(ev)
+        if r_cat is not None:
+            by_reason[r_cat] = by_reason.get(r_cat, 0) + 1
+        if str(ev.get("action") or "").strip() in ("nudge", "would_deny", "deny"):
+            role = _extract_decision_role(ev)
+            if role:
+                by_role[role] = by_role.get(role, 0) + 1
+                role_counted_dids.add(did)
+        skip_r = str(ev.get("bg_skip_reason") or "").strip()
+        if skip_r:
+            bg_skip_reasons[skip_r] = bg_skip_reasons.get(skip_r, 0) + 1
+            skip_counted_dids.add(did)
+
     for ev in v2_events:
         ev_name = str(ev.get("event") or "").strip()
         did = str(ev.get("decision_id") or "").strip()
@@ -991,6 +1162,16 @@ def _summarize_decision_subset(v2_events: Sequence[Dict[str, Any]]) -> Dict[str,
             unknown_width_ids.add(obs_key)
         elif ev_name == "prompt_nudge":
             nudge_ids.add(obs_key)
+            if did not in skip_counted_dids:
+                skip_r = str(ev.get("bg_skip_reason") or "").strip()
+                if skip_r:
+                    bg_skip_reasons[skip_r] = bg_skip_reasons.get(skip_r, 0) + 1
+                    skip_counted_dids.add(obs_key)
+            if did not in role_counted_dids:
+                role = _extract_decision_role(ev)
+                if role:
+                    by_role[role] = by_role.get(role, 0) + 1
+                    role_counted_dids.add(obs_key)
         elif ev_name == "would_deny":
             would_deny_ids.add(obs_key)
         elif ev_name == "deny":
@@ -1006,6 +1187,10 @@ def _summarize_decision_subset(v2_events: Sequence[Dict[str, Any]]) -> Dict[str,
         "nudge": len(nudge_ids),
         "would_deny": len(would_deny_ids),
         "deny": len(deny_ids),
+        "by_reason": by_reason,
+        "by_role": by_role,
+        "bg_skip_reasons": dict(sorted(bg_skip_reasons.items())),
+        "_role_counted_dids": sorted(role_counted_dids),
     }
 
 
@@ -1061,6 +1246,137 @@ def _summarize_bridge_episodes(
         "matured_started_episodes": matured_count,
         "collected_episodes": len(collected_eps),
         "collection_rate": round(collected_matured / matured_count, 6) if matured_count > 0 else None,
+    }
+
+
+def _summarize_bridge_runs(
+    v2_events: Sequence[Dict[str, Any]],
+    decisions_all: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Summarize correlated bridge_run lifecycle events and nudge -> bridge_run conversion."""
+    triggered_dids: Set[str] = set()
+    trigger_id_to_did: Dict[str, str] = {}
+    ep_to_dids: Dict[Tuple[str, int], Set[str]] = {}
+    for ev in v2_events:
+        ev_name = str(ev.get("event") or "").strip()
+        action = str(ev.get("action") or "").strip()
+        is_nudge_ev = (
+            (ev_name == "guard_decision" and action in ("nudge", "would_deny", "deny"))
+            or ev_name == "prompt_nudge"
+        )
+        if not is_nudge_ev:
+            continue
+        did = str(ev.get("decision_id") or "").strip()
+        nudge_key = did if did else f"__eid:{ev.get('event_id')}"
+        triggered_dids.add(nudge_key)
+        trig_id = str(ev.get("trigger_id") or "").strip()
+        if trig_id:
+            trigger_id_to_did[trig_id] = nudge_key
+        raw_ep = ev.get("episode_id")
+        if raw_ep is not None and not isinstance(raw_ep, bool):
+            try:
+                ep_key = (str(ev.get("workspace_hash") or "").strip(), int(raw_ep))
+                ep_to_dids.setdefault(ep_key, set()).add(nudge_key)
+            except (TypeError, ValueError):
+                pass
+
+    raw_runs: List[Dict[str, Any]] = []
+    converted_nudge_keys: Set[str] = set()
+    for ev in v2_events:
+        ev_name = str(ev.get("event") or ev.get("event_type") or "").strip()
+        if ev_name not in ("bridge_run", "bridge_started", "bridge_collected"):
+            continue
+        did = str(ev.get("decision_id") or ev.get("last_decision_id") or "").strip()
+        trig_id = str(ev.get("trigger_id") or "").strip()
+        if did and did in triggered_dids:
+            converted_nudge_keys.add(did)
+        elif trig_id and trig_id in trigger_id_to_did:
+            converted_nudge_keys.add(trigger_id_to_did[trig_id])
+        else:
+            raw_ep = ev.get("episode_id")
+            if raw_ep is not None and not isinstance(raw_ep, bool):
+                try:
+                    ep_key = (str(ev.get("workspace_hash") or "").strip(), int(raw_ep))
+                    if ep_key in ep_to_dids:
+                        converted_nudge_keys.update(ep_to_dids[ep_key])
+                except (TypeError, ValueError):
+                    pass
+        if ev_name == "bridge_run":
+            raw_runs.append(ev)
+
+    # Deduplicate bridge_run lifecycle events belonging to one logical run
+    # (e.g., start -> complete/partial/error sharing task_id, trigger_id, or decision_id).
+    run_groups: Dict[str, Dict[str, Any]] = {}
+    dec_only_start_keys: Dict[str, str] = {}
+    for ev in raw_runs:
+        trig_id = str(ev.get("trigger_id") or "").strip()
+        task_id = str(ev.get("task_id") or "").strip()
+        did = str(ev.get("decision_id") or ev.get("last_decision_id") or "").strip()
+        eid = str(ev.get("event_id") or "").strip()
+        status = str(ev.get("status") or "start").strip().lower() or "start"
+
+        if trig_id:
+            rkey = f"trig:{trig_id}"
+        elif task_id:
+            rkey = f"task:{task_id}"
+        elif did:
+            rkey = f"dec:{did}"
+        else:
+            rkey = f"ev:{eid}"
+
+        if did and rkey.startswith(("task:", "trig:")) and did in dec_only_start_keys:
+            old_key = dec_only_start_keys.pop(did)
+            existing = run_groups.pop(old_key, None)
+            if existing is not None and rkey not in run_groups:
+                run_groups[rkey] = existing
+
+        cur = run_groups.get(rkey)
+        if cur is None:
+            run_groups[rkey] = dict(ev)
+            if did and rkey.startswith("dec:") and status in ("start", "queued"):
+                dec_only_start_keys[did] = rkey
+        else:
+            cur_st = str(cur.get("status") or "start").strip().lower()
+            cur_p = _BRIDGE_RUN_STATUS_PRIORITY.get(cur_st, 0)
+            new_p = _BRIDGE_RUN_STATUS_PRIORITY.get(status, 0)
+            if new_p >= cur_p:
+                merged = dict(cur)
+                merged.update({k: v for k, v in ev.items() if v not in (None, "")})
+                run_groups[rkey] = merged
+            else:
+                for k in ("role", "model", "task_id", "channel", "trigger_id", "decision_id"):
+                    if not cur.get(k) and ev.get(k):
+                        cur[k] = ev[k]
+
+    by_status: Dict[str, int] = {}
+    runs_by_role: Dict[str, int] = {r: 0 for r in _CANONICAL_ROLES}
+    role_counted_dids = set(decisions_all.get("_role_counted_dids") or [])
+    combined_by_role: Dict[str, int] = dict(decisions_all.get("by_role") or {r: 0 for r in _CANONICAL_ROLES})
+
+    for ev in run_groups.values():
+        st = str(ev.get("status") or "start").strip().lower() or "start"
+        by_status[st] = by_status.get(st, 0) + 1
+        role = _extract_decision_role(ev)
+        if role:
+            runs_by_role[role] = runs_by_role.get(role, 0) + 1
+            did = str(ev.get("decision_id") or ev.get("last_decision_id") or "").strip()
+            if not did or did not in role_counted_dids:
+                combined_by_role[role] = combined_by_role.get(role, 0) + 1
+                if did:
+                    role_counted_dids.add(did)
+
+    nudges_total = len(triggered_dids)
+    converted_nudges = min(nudges_total, len(converted_nudge_keys)) if nudges_total > 0 else 0
+    conversion_rate_pct = round(100.0 * converted_nudges / nudges_total, 1) if nudges_total > 0 else 0.0
+
+    return {
+        "total_runs": len(run_groups),
+        "by_status": dict(sorted(by_status.items())),
+        "by_role": runs_by_role,
+        "combined_by_role": combined_by_role,
+        "nudges_total": nudges_total,
+        "converted_nudges": converted_nudges,
+        "conversion_rate_pct": conversion_rate_pct,
     }
 
 
@@ -1361,6 +1677,8 @@ def summarize_guard_funnel(
             v2_events.append(ev)
 
     decisions_all = _summarize_decision_subset(v2_events)
+    bridge_runs_summary = _summarize_bridge_runs(v2_events, decisions_all)
+    decisions_all.pop("_role_counted_dids", None)
 
     by_mode_buckets: Dict[str, List[Dict[str, Any]]] = {}
     by_pv_buckets: Dict[str, List[Dict[str, Any]]] = {}
@@ -1370,15 +1688,21 @@ def summarize_guard_funnel(
         by_mode_buckets.setdefault(mode_k, []).append(ev)
         by_pv_buckets.setdefault(pv_k, []).append(ev)
 
-    decisions_by_mode = {
-        m: _summarize_decision_subset(evs) for m, evs in sorted(by_mode_buckets.items())
-    }
-    decisions_by_pv = {
-        pv: _summarize_decision_subset(evs) for pv, evs in sorted(by_pv_buckets.items())
-    }
+    decisions_by_mode: Dict[str, Dict[str, Any]] = {}
+    for m, evs in sorted(by_mode_buckets.items()):
+        sub = _summarize_decision_subset(evs)
+        sub.pop("_role_counted_dids", None)
+        decisions_by_mode[m] = sub
+    decisions_by_pv: Dict[str, Dict[str, Any]] = {}
+    for pv, evs in sorted(by_pv_buckets.items()):
+        sub = _summarize_decision_subset(evs)
+        sub.pop("_role_counted_dids", None)
+        decisions_by_pv[pv] = sub
 
     coverage_start = min(scoped_ts_strs) if scoped_ts_strs else None
     coverage_end = max(scoped_ts_strs) if scoped_ts_strs else None
+    conversion_dict = _compute_conversion(decisions_all)
+    conversion_dict["conversion_rate_pct"] = bridge_runs_summary["conversion_rate_pct"]
 
     result: Dict[str, Any] = {
         "schema_version": 2,
@@ -1409,7 +1733,19 @@ def summarize_guard_funnel(
             "by_mode": decisions_by_mode,
             "by_policy_version": decisions_by_pv,
         },
-        "conversion": _compute_conversion(decisions_all),
+        "conversion": conversion_dict,
+        "by_reason": dict(decisions_all["by_reason"]),
+        "by_role": dict(bridge_runs_summary["combined_by_role"]),
+        "bg_skip_reasons": dict(decisions_all["bg_skip_reasons"]),
+        "conversion_rate_pct": bridge_runs_summary["conversion_rate_pct"],
+        "bridge_runs": {
+            "total_runs": bridge_runs_summary["total_runs"],
+            "by_status": bridge_runs_summary["by_status"],
+            "by_role": bridge_runs_summary["by_role"],
+            "nudges_total": bridge_runs_summary["nudges_total"],
+            "converted_nudges": bridge_runs_summary["converted_nudges"],
+            "conversion_rate_pct": bridge_runs_summary["conversion_rate_pct"],
+        },
         "bridge": _summarize_bridge_episodes(v2_events, now_utc),
         "stop_audit": _summarize_stop_audits(v2_events),
         "readiness": _evaluate_guard_readiness(
@@ -1420,6 +1756,93 @@ def summarize_guard_funnel(
         ),
     }
     return _sanitize_obj(result)
+
+
+def compute_usage_report(
+    telemetry_dir: Path,
+    *,
+    days: int = 14,
+    include_synthetic: bool = False,
+    include_uncollected: bool = False,
+    workspace_hash: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compute unified trigger-observability and offload usage summary from telemetry_dir or bridge_root."""
+    candidate = Path(telemetry_dir).expanduser().resolve()
+    if (
+        not (candidate / "guard_funnel.jsonl").is_file()
+        and not (candidate / "offload_events.jsonl").is_file()
+        and (candidate / "telemetry").is_dir()
+    ):
+        t_dir = (candidate / "telemetry").resolve()
+    else:
+        t_dir = candidate
+
+    window_days = max(1, int(days))
+    guard_funnel = summarize_guard_funnel(
+        t_dir,
+        days=window_days,
+        include_synthetic=include_synthetic,
+        workspace_hash=workspace_hash,
+    )
+
+    events_path = t_dir / "offload_events.jsonl"
+    raw_events = _read_events(events_path)
+    synthetic_excluded = sum(1 for e in raw_events if e.get("synthetic") is True) if not include_synthetic else 0
+    filtered_events = (
+        list(raw_events)
+        if include_synthetic
+        else [e for e in raw_events if not e.get("synthetic")]
+    )
+    observed_dates = [str(e.get("date_local") or "") for e in filtered_events if e.get("date_local")]
+    anchor_str = max(observed_dates) if observed_dates else _local_today_str()
+    try:
+        anchor_dt = datetime.strptime(anchor_str, "%Y-%m-%d").date()
+    except ValueError:
+        anchor_dt = datetime.strptime(_local_today_str(), "%Y-%m-%d").date()
+    cutoff_str = (anchor_dt - timedelta(days=window_days - 1)).strftime("%Y-%m-%d")
+    window_events = [
+        e for e in filtered_events
+        if not e.get("date_local") or str(e["date_local"]) >= cutoff_str
+    ]
+    realized_tasks, pending_pack_only = _deduplicate_task_events(
+        window_events,
+        include_uncollected=include_uncollected,
+    )
+    offload_totals = _aggregate_task_bucket(realized_tasks)
+    offload_summary: Dict[str, Any] = {
+        "raw_event_count": len(window_events),
+        "excluded_synthetic_events": synthetic_excluded,
+        "include_synthetic": bool(include_synthetic),
+        "unique_completed_tasks": offload_totals["tasks"],
+        "pending_pack_tasks": pending_pack_only,
+        **offload_totals,
+        "by_channel": _group_tasks_by(realized_tasks, "channel"),
+        "by_task_type": _group_tasks_by(realized_tasks, "task_type"),
+        "by_web_model": _group_tasks_by(realized_tasks, "web_model"),
+        "by_date": _group_tasks_by(realized_tasks, "date_local", sort_by_key=True),
+    }
+
+    by_role = dict(guard_funnel.get("by_role") or {r: 0 for r in _CANONICAL_ROLES})
+    if sum(by_role.values()) == 0:
+        for model_name, stats in offload_summary["by_web_model"].items():
+            if model_name and model_name != "unspecified":
+                norm_r = normalize_role_label(model_name)
+                by_role[norm_r] = by_role.get(norm_r, 0) + int(stats.get("tasks") or 0)
+
+    return _sanitize_obj({
+        "schema_version": ANALYTICS_VERSION,
+        "window_days": window_days,
+        "cutoff_date": cutoff_str,
+        "anchor_date": anchor_str,
+        "include_synthetic": bool(include_synthetic),
+        "by_reason": dict(guard_funnel["by_reason"]),
+        "by_role": by_role,
+        "bg_skip_reasons": dict(guard_funnel["bg_skip_reasons"]),
+        "conversion_rate_pct": guard_funnel["conversion_rate_pct"],
+        "bridge_runs": dict(guard_funnel["bridge_runs"]),
+        "guard_funnel": guard_funnel,
+        "offload_summary": offload_summary,
+    })
 
 
 def build_analytics_report(
@@ -1636,6 +2059,13 @@ def build_analytics_report(
         },
         "offload_summary": offload_summary,
         "guard_funnel": guard_funnel,
+        "trigger_observability": {
+            "by_reason": dict(guard_funnel.get("by_reason") or {}),
+            "by_role": dict(guard_funnel.get("by_role") or {}),
+            "bg_skip_reasons": dict(guard_funnel.get("bg_skip_reasons") or {}),
+            "conversion_rate_pct": guard_funnel.get("conversion_rate_pct", 0.0),
+            "bridge_runs": dict(guard_funnel.get("bridge_runs") or {}),
+        },
         "methodology": {
             "token_estimator": "CJK chars ~1.5 tokens/char; non-CJK ~1 token per 3.6 chars (min 1 if non-empty).",
             "multi_turn_reuse_factor": MULTI_TURN_REUSE_FACTOR,
@@ -1834,6 +2264,24 @@ def render_markdown(report: Dict[str, Any]) -> str:
             f"| Deny (Enforce) | {_fmt_int(gf_dec.get('deny', 0))} | {_fmt_rate_pct(gf_conv.get('deny_rate'))} |",
             f"| Bridge Episodes (collected / matured / started) | {int(gf_br.get('collected_episodes') or 0)} / {int(gf_br.get('matured_started_episodes') or 0)} / {int(gf_br.get('started_episodes') or 0)} | {_fmt_rate_pct(gf_br.get('collection_rate'))} |",
             f"| Stop Audits (uncollected / applicable) | {int(gf_sa.get('pack_or_relay_uncollected') or 0)} / {int(gf_sa.get('applicable_audits') or 0)} | {_fmt_rate_pct(gf_sa.get('uncollected_rate'))} |",
+            f"| Nudge -> bridge_run Conversion | {int((gf.get('bridge_runs') or {}).get('converted_nudges') or 0)} / {int((gf.get('bridge_runs') or {}).get('nudges_total') or 0)} | {float(gf.get('conversion_rate_pct') or 0.0):.1f}% |",
+        ]
+    )
+
+    gf_reasons = gf.get("by_reason") or {}
+    gf_roles = gf.get("by_role") or {}
+    gf_skips = gf.get("bg_skip_reasons") or {}
+    lines.extend(
+        [
+            "",
+            f"- **Trigger Reasons**: `read-budget={_fmt_int(gf_reasons.get('read-budget', 0))}`, `heavy={_fmt_int(gf_reasons.get('heavy', 0))}`, `everyday={_fmt_int(gf_reasons.get('everyday', 0))}`, `near_miss={_fmt_int(gf_reasons.get('near_miss', 0))}`",
+            f"- **Role Distribution**: `4 Neon={_fmt_int(gf_roles.get('4 Neon', 0))}`, `4 Hydrogen={_fmt_int(gf_roles.get('4 Hydrogen', 0))}`, `4 Carbon={_fmt_int(gf_roles.get('4 Carbon', 0))}`",
+            "- **Background Skip Reasons**: "
+            + (
+                ", ".join(f"`{k}={v}`" for k, v in sorted(gf_skips.items()))
+                if gf_skips
+                else "`(none)`"
+            ),
         ]
     )
 

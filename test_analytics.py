@@ -1166,6 +1166,194 @@ class TestGuardFunnelAndReadiness(unittest.TestCase):
             self.assertEqual(gf_new_pv["readiness"]["policy_version"], "2.4.0-p0")
             self.assertEqual(gf_new_pv["readiness"]["status"], "INSUFFICIENT_DATA")
 
+    def test_trigger_reason_role_skip_reasons_and_bridge_run_conversion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t_dir = Path(td) / "telemetry"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            records = [
+                # 1. Heavy repo-planning nudge (4 Neon), skipped bg due to existing_chrome_policy, converted via bridge_run
+                {
+                    "schema_version": 2,
+                    "event_id": "gd_heavy_1",
+                    "decision_id": "dec_heavy_1",
+                    "trigger_id": "trig_heavy_1",
+                    "ts": "2026-12-02T01:00:00Z",
+                    "date_local": "2026-12-02",
+                    "event": "guard_decision",
+                    "mode": "advisory",
+                    "policy_version": "2.7.0-autopilot",
+                    "candidate": True,
+                    "eligible": True,
+                    "unknown_width": False,
+                    "action": "nudge",
+                    "reason": "heavy_intent_prompt",
+                    "intent_tier": "heavy",
+                    "intent_score": 5,
+                    "recommended_model": "4 Neon",
+                    "recommended_thinking": "XHigh",
+                    "bg_skip_reason": "existing_chrome_policy",
+                    "episode_id": 1,
+                    "workspace_hash": "ws1",
+                },
+                # 2. Everyday nudge (4 Carbon), skipped bg due to local_repo_context, NOT converted
+                {
+                    "schema_version": 2,
+                    "event_id": "gd_ev_1",
+                    "decision_id": "dec_ev_1",
+                    "ts": "2026-12-02T02:00:00Z",
+                    "date_local": "2026-12-02",
+                    "event": "guard_decision",
+                    "mode": "advisory",
+                    "policy_version": "2.7.0-autopilot",
+                    "candidate": True,
+                    "eligible": True,
+                    "unknown_width": False,
+                    "action": "nudge",
+                    "reason": "everyday_intent_prompt",
+                    "intent_tier": "everyday",
+                    "intent_score": 2,
+                    "recommended_model": "4 Carbon",
+                    "bg_skip_reason": "local_repo_context",
+                    "episode_id": 2,
+                    "workspace_hash": "ws1",
+                },
+                # 3. Read-budget would_deny (4 Neon), NOT converted
+                {
+                    "schema_version": 2,
+                    "event_id": "gd_rb_1",
+                    "decision_id": "dec_rb_1",
+                    "ts": "2026-12-02T03:00:00Z",
+                    "date_local": "2026-12-02",
+                    "event": "guard_decision",
+                    "mode": "advisory",
+                    "policy_version": "2.7.0-autopilot",
+                    "candidate": True,
+                    "eligible": True,
+                    "unknown_width": False,
+                    "action": "would_deny",
+                    "reason": "large_file_budget_reached",
+                    "recommended_model": "4 Neon",
+                    "episode_id": 3,
+                    "workspace_hash": "ws1",
+                },
+                # 4. Near-miss prompt (score=2 < 3)
+                {
+                    "schema_version": 2,
+                    "event_id": "gd_nm_1",
+                    "decision_id": "dec_nm_1",
+                    "ts": "2026-12-02T04:00:00Z",
+                    "date_local": "2026-12-02",
+                    "event": "guard_decision",
+                    "mode": "advisory",
+                    "policy_version": "2.7.0-autopilot",
+                    "candidate": False,
+                    "eligible": False,
+                    "unknown_width": False,
+                    "action": "none",
+                    "reason": "below_threshold",
+                    "intent_score": 2,
+                    "episode_id": 4,
+                    "workspace_hash": "ws1",
+                },
+                # 5. Trivial score-0 prompt (must NOT count in near_miss)
+                {
+                    "schema_version": 2,
+                    "event_id": "gd_triv_1",
+                    "decision_id": "dec_triv_1",
+                    "ts": "2026-12-02T04:30:00Z",
+                    "date_local": "2026-12-02",
+                    "event": "guard_decision",
+                    "mode": "advisory",
+                    "policy_version": "2.7.0-autopilot",
+                    "candidate": False,
+                    "eligible": False,
+                    "unknown_width": False,
+                    "action": "none",
+                    "reason": "below_threshold",
+                    "intent_score": 0,
+                    "episode_id": 5,
+                    "workspace_hash": "ws1",
+                },
+                # 6. Correlated bridge_run start -> complete for dec_heavy_1 (must NOT double-count 4 Neon)
+                {
+                    "schema_version": 2,
+                    "event_id": "br_1_start",
+                    "ts": "2026-12-02T01:01:00Z",
+                    "date_local": "2026-12-02",
+                    "event": "bridge_run",
+                    "status": "start",
+                    "role": "4 Neon",
+                    "trigger_id": "trig_heavy_1",
+                    "decision_id": "dec_heavy_1",
+                    "last_decision_id": "dec_heavy_1",
+                },
+                {
+                    "schema_version": 2,
+                    "event_id": "br_1_done",
+                    "ts": "2026-12-02T01:02:00Z",
+                    "date_local": "2026-12-02",
+                    "event": "bridge_run",
+                    "status": "complete",
+                    "role": "4 Neon",
+                    "task_id": "task_heavy_1",
+                    "trigger_id": "trig_heavy_1",
+                    "decision_id": "dec_heavy_1",
+                    "last_decision_id": "dec_heavy_1",
+                },
+                # 7. Unlinked bridge_run for 4 Hydrogen (partial) -> adds 1 to by_role["4 Hydrogen"]
+                {
+                    "schema_version": 2,
+                    "event_id": "br_2_partial",
+                    "ts": "2026-12-02T05:00:00Z",
+                    "date_local": "2026-12-02",
+                    "event": "bridge_run",
+                    "status": "partial",
+                    "role": "4 Hydrogen",
+                    "task_id": "task_hydro_2",
+                },
+            ]
+            self._write_jsonl(t_dir / "guard_funnel.jsonl", records)
+
+            gf = analytics.summarize_guard_funnel(t_dir, days=14)
+            self.assertEqual(
+                gf["by_reason"],
+                {"read-budget": 1, "heavy": 1, "everyday": 1, "near_miss": 1},
+            )
+            self.assertEqual(
+                gf["by_role"],
+                {"4 Neon": 2, "4 Hydrogen": 1, "4 Carbon": 1},
+            )
+            self.assertEqual(
+                gf["bg_skip_reasons"],
+                {"existing_chrome_policy": 1, "local_repo_context": 1},
+            )
+            self.assertEqual(gf["bridge_runs"]["total_runs"], 2)
+            self.assertEqual(gf["bridge_runs"]["by_status"], {"complete": 1, "partial": 1})
+            self.assertEqual(gf["bridge_runs"]["nudges_total"], 3)
+            self.assertEqual(gf["bridge_runs"]["converted_nudges"], 1)
+            self.assertEqual(gf["conversion_rate_pct"], 33.3)
+
+            cu = analytics.compute_usage_report(Path(td), days=14)
+            self.assertEqual(cu["by_reason"], gf["by_reason"])
+            self.assertEqual(cu["by_role"], gf["by_role"])
+            self.assertEqual(cu["bg_skip_reasons"], gf["bg_skip_reasons"])
+            self.assertEqual(cu["conversion_rate_pct"], 33.3)
+
+            u_json = Path(td) / "usage.json"
+            u_md = Path(td) / "by_day.md"
+            u_json.write_text(json.dumps(_sample_usage_json()), encoding="utf-8")
+            u_md.write_text(
+                _sample_by_day_md([("2026-12-01", 10, 0, 0.0, 1, 20.0, 100000, 10000, 2000, 90.0, 1.0)]),
+                encoding="utf-8",
+            )
+            full_rep = analytics.build_analytics_report(t_dir, days=14, usage_json_path=u_json, usage_by_day_md_path=u_md)
+            self.assertEqual(full_rep["trigger_observability"]["by_reason"], gf["by_reason"])
+            md = analytics.render_markdown(full_rep)
+            self.assertIn("Nudge -> bridge_run Conversion", md)
+            self.assertIn("33.3%", md)
+            self.assertIn("existing_chrome_policy=1", md)
+            self.assertIn("4 Neon=2", md)
+
 
 if __name__ == "__main__":
     unittest.main()

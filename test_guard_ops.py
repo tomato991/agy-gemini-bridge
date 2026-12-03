@@ -476,7 +476,7 @@ class GuardOpsTestCase(unittest.TestCase):
         self.assertFalse(tp_light["would_nudge"])
 
     def test_browser_policy_cli_and_guard_install_zero_popen_regression(self) -> None:
-        self.assertEqual(guard_ops.GUARD_OPS_VERSION, "2.6.0")
+        self.assertEqual(guard_ops.GUARD_OPS_VERSION, "2.7.0")
 
         parser = argparse.ArgumentParser(prog="agy-bridge")
         sub = parser.add_subparsers(dest="subcommand", required=True)
@@ -519,6 +519,99 @@ class GuardOpsTestCase(unittest.TestCase):
 
             with self.assertRaises(guard_ops.GuardOpsError):
                 guard_ops.guard_set_browser_policy("not-a-valid-policy")
+
+    def test_trigger_sensitivity_cli_install_status_and_readonly_rich_test_prompt(self) -> None:
+        parser = argparse.ArgumentParser(prog="agy-bridge")
+        sub = parser.add_subparsers(dest="subcommand", required=True)
+        guard_ops.register_guard_subparser(sub)
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGY_BRIDGE_TRIGGER_SENSITIVITY", None)
+
+            # 1. guard_install supports --trigger-sensitivity and exposes trigger_sensitivity
+            inst = guard_ops.guard_install(
+                mode="advisory",
+                trigger_sensitivity="proactive",
+                workspace=str(self.ws_one),
+            )
+            self.assertEqual(inst["status"], "OK")
+            self.assertEqual(inst["trigger_sensitivity"], "proactive")
+            st0 = guard_ops.guard_status(workspace=str(self.ws_one))
+            self.assertEqual(st0["trigger_sensitivity"], "proactive")
+
+            # 2. CLI `agy-bridge guard sensitivity <conservative|balanced|proactive>` preserves unrelated keys
+            import autopilot  # noqa: E402
+            autopilot.save_guard_config_patch({"custom_keep": 42})
+
+            for sens in ("conservative", "balanced", "proactive"):
+                args_s = parser.parse_args(["guard", "sensitivity", sens])
+                res_s = guard_ops.dispatch_guard_args(args_s)
+                self.assertEqual(res_s["status"], "OK")
+                self.assertEqual(res_s["trigger_sensitivity"], sens)
+                self.assertEqual(res_s["effective_trigger_sensitivity"], sens)
+                st = guard_ops.guard_status(workspace=str(self.ws_one))
+                self.assertEqual(st["trigger_sensitivity"], sens)
+
+            disk = json.loads(guard_ops.guard_config_path().read_text(encoding="utf-8"))
+            self.assertEqual(disk["custom_keep"], 42)
+
+            with self.assertRaises(guard_ops.GuardOpsError):
+                guard_ops.guard_set_sensitivity("hyper-aggressive")
+
+            # 3. guard_test_prompt is strictly read-only and surfaces rich v2.7.0 breakdown
+            funnel_path = Path(guard_ops.inspect_bridge_paths()["telemetry_dir"]) / "guard_funnel.jsonl"
+            if funnel_path.exists():
+                funnel_path.unlink()
+            cfg_before = guard_ops.guard_config_path().read_text(encoding="utf-8")
+
+            fake_rich = {
+                "would_nudge": True,
+                "score": 5,
+                "tier": "heavy",
+                "reason": "heavy_intent_prompt",
+                "override": False,
+                "signals": ["deep_action", "object", "deliverable", "repo_planning"],
+                "normalized_text": "Read roadmap and schedule matrix and plan next steps",
+                "clauses": ["Read roadmap and schedule matrix", "plan next steps"],
+                "penalties": [],
+                "worker_exempt": False,
+                "repo_planning": True,
+                "execution_writing": False,
+                "recommended_model": "4 Neon",
+                "recommended_thinking": "XHigh",
+                "dispatch_decision": "nudge",
+                "bg_skip_reason": "existing_chrome_policy",
+                "rendered_nudge": "[agy-guard] Use bridge_run(files=[...], model='4 Neon', thinking='XHigh').",
+            }
+            fake_mod = mock.MagicMock()
+
+            def _fake_classify(text: str, *, everyday: Optional[bool] = None, sensitivity: Optional[str] = None) -> Dict[str, Any]:
+                self.assertEqual(sensitivity, "conservative")
+                return dict(fake_rich)
+
+            fake_mod.classify_prompt_intent = _fake_classify
+
+            with mock.patch.object(guard_ops, "_load_guard_module", return_value=fake_mod):
+                with mock.patch("subprocess.Popen") as spy_popen:
+                    args_tp = parser.parse_args(["guard", "test-prompt", "--sensitivity", "conservative", "> Read roadmap"])
+                    tp = guard_ops.dispatch_guard_args(args_tp)
+                    self.assertEqual(spy_popen.call_count, 0)
+
+            self.assertEqual(tp["status"], "OK")
+            self.assertEqual(tp["trigger_sensitivity"], "conservative")
+            self.assertTrue(tp["would_nudge"])
+            self.assertEqual(tp["normalized_text"], fake_rich["normalized_text"])
+            self.assertEqual(tp["clauses"], fake_rich["clauses"])
+            self.assertEqual(tp["signals"], fake_rich["signals"])
+            self.assertEqual(tp["penalties"], [])
+            self.assertFalse(tp["worker_exempt"])
+            self.assertTrue(tp["repo_planning"])
+            self.assertEqual(tp["recommended_model"], "4 Neon")
+            self.assertEqual(tp["recommended_thinking"], "XHigh")
+            self.assertEqual(tp["dispatch_decision"], "nudge")
+            self.assertEqual(tp["rendered_nudge"], fake_rich["rendered_nudge"])
+            self.assertFalse(funnel_path.exists())
+            self.assertEqual(guard_ops.guard_config_path().read_text(encoding="utf-8"), cfg_before)
 
 
 if __name__ == "__main__":
