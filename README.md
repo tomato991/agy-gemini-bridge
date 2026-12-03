@@ -1,8 +1,9 @@
-# agy-gemini-bridge (v2.6.0)
+# agy-gemini-bridge (v2.7.0)
 
-Offload heavy repo reading, blind code audits, deep research, and long-context reasoning from **Antigravity (AGY) CLI/IDE** (or any terminal agent) to **Web Gemini** in your existing Chrome — or an optional local 4B model (`127.0.0.1:11435`) — and keep your agent context lean (roughly an order of magnitude smaller in our own dogfooding).
+Offload heavy repo reading, multi-doc planning, blind code audits, deep research, and long-context reasoning from **Antigravity (AGY) CLI/IDE** (or any terminal agent) to **Web Gemini** in your existing Chrome — or an optional local 4B model (`127.0.0.1:11435`) — and keep your agent context lean (roughly an order of magnitude smaller in our own dogfooding).
 
-- **Zero-Friction Install & Setup**: Cross-platform `./install.sh` (Linux & macOS, Python 3.8+ stdlib only), read-only `agy-bridge doctor`, and zero-config local execution (no `rclone` or Node.js required).
+- **Zero-Friction Install & Setup**: Cross-platform `./install.sh` (Linux & macOS, Python 3.8+ stdlib only), read-only `agy-bridge doctor` (with `sensitivity=...` and trigger classifier readiness), and zero-config local execution (no `rclone` or Node.js required).
+- **Trigger Engine v2.7.0**: Whole-prompt + cross-clause intent detection (`repo_planning`, deduplicated multi-doc 2-file threshold, tunable `trigger_sensitivity`: `conservative` | `balanced` | `proactive`), safe `existing-only` nudge-only `PreInvocation` behavior (zero background Chrome contention), and role-aware model routing (`4 Neon` + `XHigh` vs `4 Hydrogen` + `High` vs `4 Carbon` + `Low`).
 - **Existing-Chrome-First (`browser_policy`)**: Reuses your open Chrome session without spawning surprise browser windows (`existing-only` / `existing-first` defaults).
 - **Context Reduction**: Dogfooded on core modules (~60K raw input tokens -> ~4K condensed tokens, ~55K single-pass tokens kept out of the coding session).
 
@@ -137,8 +138,8 @@ Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--rem
 
 | Command | Purpose & Key Flags |
 | :--- | :--- |
-| `setup` | One-command setup: initialize local bus, link plugin/skills, write `browser_policy` to `guard.json`, and run `doctor` (`--mode`, `--browser-policy`, `--with-drive`, `--legacy-skill`, `--offline`, `--dry-run`, `--force`, `--json`) |
-| `doctor` | Strictly read-only health check (never spawns a browser or writes cache/funnel files): Python, `PATH`, AGY plugin/MCP/skill/version, `guard.json` policy, browser channels, and live `gemini.google.com/app` check (`--offline`, `--workspace`, `--timeout`, `--cdp-url`, `--json`) |
+| `setup` | One-command setup: initialize local bus, link plugin/skills, write `browser_policy` and `trigger_sensitivity` to `guard.json`, and run `doctor` (`--mode`, `--browser-policy`, `--trigger-sensitivity`, `--with-drive`, `--legacy-skill`, `--offline`, `--dry-run`, `--force`, `--json`) |
+| `doctor` | Strictly read-only health check (never spawns a browser or writes cache/funnel files): Python, `PATH`, AGY plugin/MCP/skill/version, `guard.json` policy (`mode`, `browser_policy`, `sensitivity`, `hook` latency), browser channels, and live `gemini.google.com/app` check (`--offline`, `--workspace`, `--timeout`, `--cdp-url`, `--json`) |
 | `run` / `ask` | Fast path: `agy-bridge run "Prompt" [--project .] [--files ...]` (or `--title` + `--instructions`), sanitizes, relays, archives, and releases scoped lease (`--mode`, `--transport`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
 | `fanout` | Parallel batch of task specs across tabs/channels (`--specs`, `--concurrency`, `--mode`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
 | `autopilot` | Toggle persistent background autopilot (`on \| off \| status`, `--mode`, `--no-warm`, `--stop-daemon`) |
@@ -146,18 +147,28 @@ Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--rem
 | `usage` | Query bridge invocations, token consumption, AGY savings, and trigger funnel (`bridge-usage`; `--days`, `--today`, `--json`) |
 | `handoff` | Extract sanitized `<=24 KiB` `HANDOFF.md` from an AGY brain session (`--from-brain`, `--project`, `--out`) |
 | `browser` | Inspect, authorize existing Chrome (`connect`), or manage isolated Chrome CDP profile: `start \| status \| connect \| stop` (`--wait-allow`, `--devtools-active-port-file`, `--cdp-url`) |
-| `guard` | Manage `agy-guard`: `status`, `funnel`, `mode`, `browser-policy <existing-only\|existing-first\|warm-pool>`, `everyday <on\|off>`, `install`, `uninstall`, `doctor`, `test-prompt`, `reset-env` |
+| `guard` | Manage `agy-guard`: `status`, `funnel`, `mode`, `browser-policy <existing-only\|existing-first\|warm-pool>`, `sensitivity <conservative\|balanced\|proactive>`, `everyday <on\|off>`, `install`, `uninstall`, `doctor`, `test-prompt`, `reset-env` |
 | `init` / `status` / `unlock` | Initialize 7-folder bus, inspect `LEASE.json`/`MANIFEST.json`, or force-reset `LEASE.json` |
 | `pack` / `relay` / `collect` | Explicit multi-step bus lifecycle (`01_INBOX` -> relay -> `02_OUTBOX` -> `03_ARCHIVE`) |
 | `pull-doc` / `submit` / `watch` | Pull Export-to-Docs Markdown, submit clipboard/file output, or poll `02_OUTBOX/` |
 | `stats` / `analytics` | Print `MANIFEST.json` totals or generate Before/After JSON/Markdown/HTML/`x-thread` reports |
 | `mount` / `umount` | Optional `rclone mount --daemon` / unmount helper (`--dir <path>`) |
 
-### Model & Thinking Routing Defaults
+### Trigger Engine v2.7.0 & Role-Aware Model Routing
+
+`agy-guard` (`v2.7.0`) scores the **whole prompt across clauses** (after unwrapping `<USER_REQUEST>` blocks and Markdown blockquotes, while exempting Swarm worker briefs) and adapts both read-budget promotion and role-aware nudges:
+
+- **Cross-Clause `repo_planning` & 2-Doc Trigger**: Multi-doc planning prompts (roadmaps, schedules, matrices, design docs, or mixed clauses such as `"fix line 10 AND audit the entire architecture"`) classify as `heavy` (`repo_planning=True`) instead of being suppressed by a minor line anchor. Repeated reads of the same file are deduplicated, and when `repo_planning` is active, reading `2+` substantial documents triggers offload (`bridge_run(project=".", files=[...], model="4 Neon", thinking="XHigh")`). Standard heavy mode retains the `>= 3` distinct large files (`> 300` lines) gate.
+- **Tunable `trigger_sensitivity`**: Configure via `agy-bridge setup --trigger-sensitivity <level>`, `agy-bridge guard sensitivity <level>`, or `AGY_BRIDGE_TRIGGER_SENSITIVITY`:
+  - `conservative`: Triggers only on explicit offload requests or the heaviest prompts, suppressing inferred everyday triggers.
+  - `balanced` *(default)*: Precision-first calibration for daily engineering, architecture, and planning workflows.
+  - `proactive`: Catches multi-doc planning and action-heavy prompts earlier while preserving trivial, override, Swarm brief, and single-file line-edit exemptions.
+- **Safe `existing-only` Nudge-Only `PreInvocation`**: Under `browser_policy` `existing-only` or `existing-first`, `PreInvocation` hooks never spawn background Chrome or `WarmPoolDaemon` jobs (eliminating background Chrome contention) and render role-aware nudges explaining that attached Chrome is reused only when invoked. Background pre-dispatch runs only when `browser_policy == "warm-pool"` with a live daemon.
+- **Inspect & Diagnose**: Test any prompt read-only with `agy-bridge guard test-prompt "<prompt>"` (returns clauses, signals, penalties, `repo_planning`, `recommended_model`, `dispatch_decision`, and `rendered_nudge`) and check readiness with `agy-bridge doctor`.
 
 | Tier | Default Model & Thinking | Recommended Scope |
 | :--- | :--- | :--- |
-| **Deep Plan & Audit** | `model="4 Neon", thinking="XHigh"` *(falls back to `High` if `XHigh` is unavailable in Web Gemini UI)* | Use **ONLY** for deep planning (`architecture`), heavy multi-file/diff audits (`blind-audit`, `--files`, `--diff`), and concise final review verdicts |
+| **Deep Plan & Audit** | `model="4 Neon", thinking="XHigh"` *(falls back to `High` if `XHigh` is unavailable in Web Gemini UI)* | Use **ONLY** for deep planning (`architecture`, `repo_planning` across resolved `files=[...]`), heavy multi-file/diff audits (`blind-audit`, `--files`, `--diff`), and concise final review verdicts |
 | **Code & Prose Execution** | `model="4 Hydrogen", thinking="High"` | Web Gemini code generation, content drafting, canvas design, and data analysis (`content-draft`, `design-canvas`, `data-analysis`) |
 | **Fast Everyday Q&A** | `model="4 Carbon", thinking="Low"` | Lightweight everyday Q&A, comparisons, and explanations (`research` without `files`/`diff`) |
 

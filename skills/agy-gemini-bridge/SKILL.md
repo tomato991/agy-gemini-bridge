@@ -12,9 +12,9 @@ description: >-
   or local :11435 4B LLM (<=10K chars, 0 cloud tokens).
 ---
 
-# AGY <-> Gemini Bridge (`agy-gemini-bridge`, v2.6.0 Default-ON Autopilot)
+# AGY <-> Gemini Bridge (`agy-gemini-bridge`, v2.7.0 Trigger Engine & Default-ON Autopilot)
 
-Background Autopilot is **ON by default** with safe existing-Chrome-first `browser_policy` defaults (`existing-only` / `existing-first`, `auto_warm_daemon=False` unless `warm-pool`). Use `/agy-gemini-bridge`, `/bridge`, or `/bridge-usage` right inside AGY CLI.
+Background Autopilot is **ON by default** with safe existing-Chrome-first `browser_policy` defaults (`existing-only` / `existing-first`, `auto_warm_daemon=False` unless `warm-pool`) and Trigger Engine v2.7.0 (`trigger_sensitivity`: `conservative` | `balanced` [default] | `proactive`). Use `/agy-gemini-bridge`, `/bridge`, or `/bridge-usage` right inside AGY CLI.
 
 ## 1. Instant Slash-Command Dispatch (Single Native MCP Call)
 
@@ -31,17 +31,17 @@ Make **ONLY ONE** direct call to the native eager MCP tools (never chain redunda
 | `/agy-gemini-bridge handoff` or `/bridge handoff` | `mcp_agy-gemini-bridge_bridge_jobs(action="handoff", from_brain="latest")` |
 | `/agy-gemini-bridge <prompt>` or `/bridge <prompt>` | `mcp_agy-gemini-bridge_bridge_run(prompt="<prompt>")` |
 
-## 2. Core Offload Rules
+## 2. Core Offload & Trigger Engine v2.7.0 Rules
 
-- **Honor Background Pre-Dispatch**: When `<SYSTEM_MESSAGE>` reports `[agy-bridge autopilot] Background Web Gemini job <job_id> ... is ALREADY RUNNING`, immediately call `mcp_agy-gemini-bridge_bridge_jobs(action="wait", job_id="<job_id>")` instead of answering from scratch.
-- **3-Tier Model Routing (`bridge_run` / `agy-bridge run`)**:
-  - `model="4 Neon", thinking="XHigh"`: Use **ONLY** for deep planning (`architecture`), heavy audits (`blind-audit`, `files`, `diff`), and concise final review verdicts.
+- **Whole-Prompt + Cross-Clause Intent Detection**: `agy-guard` evaluates the whole prompt across clauses (including `repo_planning` across roadmaps, schedules, matrices, and design docs). Mixed prompts like `"fix line 10 AND audit the entire architecture"` stay `heavy` rather than being suppressed by a minor line anchor.
+- **Role-Aware 3-Tier Model Routing (`bridge_run` / `agy-bridge run`)**:
+  - `model="4 Neon", thinking="XHigh"`: Use **ONLY** for deep planning (`architecture`, `repo_planning` across resolved doc paths `files=[...]`), heavy audits (`blind-audit`, `files`, `diff`), and concise final review verdicts.
   - `model="4 Hydrogen", thinking="High"`: Use for Web Gemini code and prose execution (`content-draft`, `design-canvas`, `data-analysis`).
   - `model="4 Carbon", thinking="Low"`: Use for fast everyday Q&A (`research` without `files`/`diff`).
-- **Everyday Auto-Offload**: Offload comparisons, research, explanations, and brainstorming via `mcp_agy-gemini-bridge_bridge_run(prompt="...", model="4 Carbon", thinking="Low")` (or `task_type="content-draft"` -> `"4 Hydrogen"` / `"High"` for code/prose execution).
-- **Mandatory Heavy Offload**: Before reading `>= 3` large files (`> 300` lines each) or running repo-wide audits/research/data analysis, offload via `mcp_agy-gemini-bridge_bridge_run(prompt=..., project=..., files=..., diff=...)` or `agy-bridge pack -> relay --mode auto -> collect`, then read ONLY the condensed `03_ARCHIVE/<taskId>/<taskId>.result.md`.
-- **Existing-Chrome Safety**: Respect `browser_policy` (`existing-only` / `existing-first` / `warm-pool`); pass `reuse_existing=True` / `no_launch=True` when running against an open Chrome session. Use `agy-bridge doctor` and `agy-bridge setup` for read-only diagnostics and one-step configuration.
-- **Skip Only For**: Trivial greetings, pure local git/test commands, line-anchored small edits (`<= 1-2` files), or explicit `local-only` / `skip bridge`.
+- **Safe `existing-only` Nudge-Only Behavior**: Under `browser_policy` `existing-only` or `existing-first`, `PreInvocation` hooks NEVER spawn background Chrome or `WarmPoolDaemon` jobs (zero background Chrome contention; attached Chrome is reused only when you explicitly invoke `bridge_run`). Under `warm-pool` with a live daemon, honor `<SYSTEM_MESSAGE>` `[agy-bridge autopilot] Background Web Gemini job <job_id> ... is ALREADY RUNNING` via `mcp_agy-gemini-bridge_bridge_jobs(action="wait", job_id="<job_id>")`.
+- **Multi-Doc 2-File Trigger & Deduplication**: Repeated reads of the same file are deduplicated; when `repo_planning` is active, reading `2+` substantial docs promotes to offload (`bridge_run(project=".", files=[...], model="4 Neon", thinking="XHigh")`); otherwise the `>= 3` large files (`> 300` lines each) gate applies. Read ONLY the condensed `03_ARCHIVE/<taskId>/<taskId>.result.md` after offloading.
+- **Sensitivity & Diagnostics**: Tune via `agy-bridge setup --trigger-sensitivity <conservative|balanced|proactive>` or `agy-bridge guard sensitivity <level>`, inspect via `agy-bridge guard test-prompt "<prompt>"`, and verify readiness via read-only `agy-bridge doctor`.
+- **Skip Only For**: Trivial greetings, pure local git/test commands, single-file line-anchored edits (`<= 1-2` files) without planning/audit clauses, Swarm worker briefs, or explicit `local-only` / `skip bridge`.
 
 ## 3. Deep Reference (Read On Demand Only)
 
