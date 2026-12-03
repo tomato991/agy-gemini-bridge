@@ -171,7 +171,15 @@ class FastRunFanoutAndAsyncSyncTests(unittest.TestCase):
                     "saved_assets": [],
                 }
 
-            with mock.patch.object(bridge, "_playwright_available", return_value=False), mock.patch.object(
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HOME": tmp,
+                    "AGY_BRIDGE_BROWSER_POLICY": "warm-pool",
+                    "AGY_BRIDGE_NO_LAUNCH": "0",
+                    "AGY_BRIDGE_AUTO_WARM": "0",
+                },
+            ), mock.patch.object(bridge, "_playwright_available", return_value=False), mock.patch.object(
                 bridge, "_is_cdp_reachable", return_value=False
             ), mock.patch.object(
                 bridge.web_relay, "is_browser_harness_available", return_value=False
@@ -179,6 +187,10 @@ class FastRunFanoutAndAsyncSyncTests(unittest.TestCase):
                 bridge.web_relay, "is_ego_browser_available", return_value=True
             ), mock.patch.object(
                 bridge, "_should_use_warm_pool", return_value=True
+            ), mock.patch.object(
+                bridge, "_has_configured_rclone_remote", return_value=True
+            ), mock.patch.object(
+                bridge.shutil, "which", return_value="/usr/bin/rclone"
             ), mock.patch.object(
                 bridge.relay_daemon, "relay_via_warm_pool", side_effect=fake_warm
             ):
