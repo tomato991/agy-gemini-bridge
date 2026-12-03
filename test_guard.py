@@ -47,12 +47,19 @@ class GuardBaseTestCase(unittest.TestCase):
         self._orig_env = os.environ.copy()
         self.home_dir = Path(tempfile.mkdtemp(prefix="agy_guard_home_"))
         self.telem_dir = Path(tempfile.mkdtemp(prefix="agy_guard_telem_"))
+        self.jobs_dir = Path(tempfile.mkdtemp(prefix="agy_guard_jobs_"))
         non_tmp_parent = _choose_non_tmp_parent()
         self.work_dir = Path(
             tempfile.mkdtemp(prefix="agy_guard_repo_", dir=str(non_tmp_parent))
         )
+        self.relay_sock = self.home_dir / ".cache" / "agy-guard" / "test_relay.sock"
         os.environ["HOME"] = str(self.home_dir)
         os.environ["AGY_BRIDGE_TELEMETRY_DIR"] = str(self.telem_dir)
+        os.environ["AGY_BRIDGE_AUTO_WARM"] = "0"
+        os.environ["AGY_BRIDGE_BROWSER_POLICY"] = "existing-only"
+        os.environ["AGY_BRIDGE_RELAY_SOCK"] = str(self.relay_sock)
+        os.environ["AGY_BRIDGE_JOBS_DIR"] = str(self.jobs_dir)
+        os.environ.pop("AGY_BRIDGE_NO_LAUNCH", None)
         os.environ.pop("AGY_BRIDGE_GUARD_MODE", None)
         os.environ.pop("AGY_GEMINI_BRIDGE_ROOT", None)
         os.environ.pop("AGY_BRIDGE_ROOT", None)
@@ -65,7 +72,7 @@ class GuardBaseTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         os.environ.clear()
         os.environ.update(self._orig_env)
-        for path in (self.home_dir, self.telem_dir, self.work_dir):
+        for path in (self.home_dir, self.telem_dir, self.jobs_dir, self.work_dir):
             shutil.rmtree(path, ignore_errors=True)
 
     def _funnel_events(self) -> list[dict]:
@@ -83,7 +90,7 @@ class TestPluginMetadataAndContracts(GuardBaseTestCase):
     def test_plugin_and_hooks_json_schema(self) -> None:
         plugin_meta = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin_meta["name"], "agy-gemini-bridge")
-        self.assertEqual(plugin_meta["version"], "2.5.0")
+        self.assertEqual(plugin_meta["version"], "2.6.0")
         self.assertTrue(plugin_meta["description"])
 
         hooks_cfg = json.loads((PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))
@@ -1201,7 +1208,7 @@ class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
             )
 
     def test_contract_b_schema_v2_decision_id_cross_link_and_zero_leakage(self) -> None:
-        self.assertEqual(agy_guard.POLICY_VERSION, "2.5.0-autopilot")
+        self.assertEqual(agy_guard.POLICY_VERSION, "2.6.0-autopilot")
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
         conv = {"conversationId": "conv-v2-e2e", "cwd": str(self.work_dir)}
 
@@ -1642,6 +1649,49 @@ class TestGuardV240Upgrades(GuardBaseTestCase):
         self.assertTrue(cached["ego_browser"]["installed"])
         self.assertTrue(cached["ego_browser"]["executable"])
         self.assertNotIn(str(self.home_dir), json.dumps(cached))
+
+    def test_session_start_and_preinvocation_zero_daemon_spawn_regression(self) -> None:
+        cfg_dir = self.home_dir / ".config" / "agy-gemini-bridge"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path = cfg_dir / "guard.json"
+        conv = {"conversationId": "no-spawn-conv", "cwd": str(self.work_dir)}
+
+        cases = [
+            # Case 1: explicit existing-only even if AUTO_WARM is unset and auto_warm_daemon=True in file
+            (
+                {"mode": "advisory", "autopilot": True, "browser_policy": "existing-only", "auto_warm_daemon": True},
+                {"AGY_BRIDGE_AUTO_WARM": "", "AGY_BRIDGE_BROWSER_POLICY": ""},
+            ),
+            # Case 2: warm-pool in config, but AGY_BRIDGE_AUTO_WARM=0 blocks spawn
+            (
+                {"mode": "advisory", "autopilot": True, "browser_policy": "warm-pool", "auto_warm_daemon": True},
+                {"AGY_BRIDGE_AUTO_WARM": "0", "AGY_BRIDGE_BROWSER_POLICY": ""},
+            ),
+            # Case 3: default existing-first with auto_warm_daemon omitted -> safe default False, zero spawn
+            (
+                {"mode": "advisory", "autopilot": True},
+                {"AGY_BRIDGE_AUTO_WARM": "", "AGY_BRIDGE_BROWSER_POLICY": ""},
+            ),
+        ]
+        for idx, (cfg_data, env_overrides) in enumerate(cases):
+            cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+            with mock.patch.dict(os.environ, env_overrides, clear=False):
+                if env_overrides.get("AGY_BRIDGE_AUTO_WARM") == "":
+                    os.environ.pop("AGY_BRIDGE_AUTO_WARM", None)
+                if env_overrides.get("AGY_BRIDGE_BROWSER_POLICY") == "":
+                    os.environ.pop("AGY_BRIDGE_BROWSER_POLICY", None)
+                with mock.patch("subprocess.Popen") as spy_popen:
+                    agy_guard.evaluate_hook("agy", "SessionStart", {**conv, "conversationId": f"ns-s-{idx}"})
+                    agy_guard.evaluate_hook(
+                        "agy",
+                        "PreInvocation",
+                        {
+                            "conversationId": f"ns-p-{idx}",
+                            "cwd": str(self.work_dir),
+                            "lastUserInput": "请做全库梳理并给出架构评审",
+                        },
+                    )
+                    self.assertEqual(spy_popen.call_count, 0, f"Unexpected Popen calls in case {idx}: {spy_popen.call_args_list}")
 
 
 if __name__ == "__main__":

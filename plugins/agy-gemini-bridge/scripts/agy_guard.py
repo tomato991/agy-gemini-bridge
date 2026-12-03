@@ -20,8 +20,8 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-GUARD_VERSION = "2.5.0"
-POLICY_VERSION = "2.5.0-autopilot"
+GUARD_VERSION = "2.6.0"
+POLICY_VERSION = "2.6.0-autopilot"
 SCHEMA_VERSION = "1.0.0"
 FUNNEL_SCHEMA_VERSION = 2
 DEFAULT_FUNNEL_MAX_BYTES = 5 * 1024 * 1024
@@ -59,7 +59,7 @@ VALID_MODES = ("off", "shadow", "advisory", "enforce")
 
 EXEMPT_ENV_VARS = (
     "AGY_DISABLE_BRIDGE_GUARD_HOOK",
-    "AGYD_INTERNAL_CALL",
+    "AGY_BRIDGE_INTERNAL_CALL",
     "AGY_CICD_WATCHDOG_ACTIVE",
 )
 
@@ -384,6 +384,32 @@ def _prompt_nudge_response(platform: str, message: str) -> Dict[str, Any]:
     }
 
 
+_BROWSER_POLICY_ALIASES = {
+    "existing-only": "existing-only",
+    "reuse-existing": "existing-only",
+    "no-launch": "existing-only",
+    "existing-first": "existing-first",
+    "auto": "existing-first",
+    "warm-pool": "warm-pool",
+    "warmpool": "warm-pool",
+}
+
+
+def _normalize_browser_policy(raw: Any, default: str = "existing-first") -> str:
+    cleaned = str(raw or "").strip().lower().replace("_", "-")
+    return _BROWSER_POLICY_ALIASES.get(cleaned, default)
+
+
+def _should_spawn_warm_daemon(opts: Dict[str, Any]) -> bool:
+    if os.environ.get("AGY_BRIDGE_AUTO_WARM", "").strip().lower() in ("0", "false", "off", "no"):
+        return False
+    if os.environ.get("AGY_BRIDGE_NO_LAUNCH", "").strip().lower() in ("1", "true", "on", "yes"):
+        return False
+    if opts.get("browser_policy", "existing-first") == "existing-only":
+        return False
+    return bool(opts.get("auto_warm_daemon", False))
+
+
 def _load_guard_config_options() -> Dict[str, Any]:
     """Load optional thresholds, autopilot flags, warn_once_deny, and extra whitelist segments from guard.json."""
     opts: Dict[str, Any] = {
@@ -396,12 +422,14 @@ def _load_guard_config_options() -> Dict[str, Any]:
         "everyday_auto": True,
         "autopilot": True,
         "background_dispatch": True,
-        "auto_warm_daemon": True,
+        "browser_policy": "existing-first",
+        "auto_warm_daemon": False,
         "default_everyday_model": "4 Carbon",
         "default_everyday_thinking": "Low",
         "bg_dispatch_max_chars": 4000,
         "extra_whitelist_segments": (),
     }
+    explicit_auto_warm: Optional[bool] = None
     cfg_path = os.path.join(
         _home_dir(), ".config", "agy-gemini-bridge", "guard.json"
     )
@@ -429,8 +457,13 @@ def _load_guard_config_options() -> Dict[str, Any]:
                     opts["autopilot"] = bool(data.get("autopilot"))
                 if "background_dispatch" in data:
                     opts["background_dispatch"] = bool(data.get("background_dispatch"))
-                if "auto_warm_daemon" in data:
-                    opts["auto_warm_daemon"] = bool(data.get("auto_warm_daemon"))
+                if "browser_policy" in data and data.get("browser_policy") is not None:
+                    opts["browser_policy"] = _normalize_browser_policy(data.get("browser_policy"))
+                if "auto_warm_daemon" in data and data.get("auto_warm_daemon") is not None:
+                    explicit_auto_warm = bool(data.get("auto_warm_daemon"))
+                    opts["auto_warm_daemon"] = explicit_auto_warm
+                else:
+                    opts["auto_warm_daemon"] = opts["browser_policy"] == "warm-pool"
                 if isinstance(data.get("default_everyday_model"), str) and data["default_everyday_model"].strip():
                     opts["default_everyday_model"] = data["default_everyday_model"].strip()
                 if isinstance(data.get("default_everyday_thinking"), str) and data["default_everyday_thinking"].strip():
@@ -447,6 +480,13 @@ def _load_guard_config_options() -> Dict[str, Any]:
                     )
     except Exception:
         pass
+    env_bp = os.environ.get("AGY_BRIDGE_BROWSER_POLICY", "").strip().lower().replace("_", "-")
+    if env_bp in _BROWSER_POLICY_ALIASES:
+        opts["browser_policy"] = _BROWSER_POLICY_ALIASES[env_bp]
+        if explicit_auto_warm is None:
+            opts["auto_warm_daemon"] = opts["browser_policy"] == "warm-pool"
+    if os.environ.get("AGY_BRIDGE_NO_LAUNCH", "").strip().lower() in ("1", "true", "on", "yes"):
+        opts["browser_policy"] = "existing-only"
     env_everyday = os.environ.get("AGY_BRIDGE_EVERYDAY_AUTO", "").strip().lower()
     if env_everyday in ("0", "false", "off", "no"):
         opts["everyday_auto"] = False
@@ -467,6 +507,8 @@ def _load_guard_config_options() -> Dict[str, Any]:
         opts["auto_warm_daemon"] = False
     elif env_warm in ("1", "true", "on", "yes"):
         opts["auto_warm_daemon"] = True
+    if opts["browser_policy"] == "existing-only":
+        opts["auto_warm_daemon"] = False
     return opts
 
 
@@ -997,23 +1039,43 @@ def _probe_tcp_loopback(port: int, timeout: float = 0.25) -> bool:
                 pass
 
 
-def _probe_devtools_active_port() -> Dict[str, Any]:
+def _devtools_active_port_candidates() -> List[str]:
     override = os.environ.get("AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT", "").strip()
     if override:
-        target = os.path.expanduser(override)
-    elif sys.platform == "darwin":
-        target = os.path.join(
-            _home_dir(),
-            "Library",
-            "Application Support",
-            "Google",
-            "Chrome",
-            "DevToolsActivePort",
+        return [os.path.expanduser(override)]
+    home = _home_dir()
+    if sys.platform == "darwin":
+        app_support = os.path.join(home, "Library", "Application Support")
+        return [
+            os.path.join(app_support, "Google", "Chrome", "DevToolsActivePort"),
+            os.path.join(app_support, "Google", "Chrome Canary", "DevToolsActivePort"),
+            os.path.join(app_support, "Google", "Chrome Beta", "DevToolsActivePort"),
+            os.path.join(app_support, "Chromium", "DevToolsActivePort"),
+            os.path.join(app_support, "BraveSoftware", "Brave-Browser", "DevToolsActivePort"),
+        ]
+    cfg = os.path.join(home, ".config")
+    cands = [
+        os.path.join(cfg, "google-chrome", "DevToolsActivePort"),
+        os.path.join(cfg, "google-chrome-beta", "DevToolsActivePort"),
+        os.path.join(cfg, "google-chrome-unstable", "DevToolsActivePort"),
+        os.path.join(cfg, "chromium", "DevToolsActivePort"),
+        os.path.join(home, "snap", "chromium", "common", "chromium", "DevToolsActivePort"),
+        os.path.join(cfg, "BraveSoftware", "Brave-Browser", "DevToolsActivePort"),
+    ]
+    if os.path.isdir("/mnt/c/Users"):
+        import glob
+
+        cands.extend(
+            sorted(
+                glob.glob(
+                    "/mnt/c/Users/*/AppData/Local/Google/Chrome/User Data/DevToolsActivePort"
+                )
+            )
         )
-    else:
-        target = os.path.join(_home_dir(), ".config", "google-chrome", "DevToolsActivePort")
-    if not os.path.isfile(target):
-        return {"present": False, "valid": False, "reachable": False, "port": None}
+    return cands
+
+
+def _parse_devtools_active_port_file(target: str) -> Dict[str, Any]:
     try:
         with open(target, "rb") as fh:
             raw = fh.read(4096)
@@ -1034,6 +1096,19 @@ def _probe_devtools_active_port() -> Dict[str, Any]:
         return {"present": True, "valid": True, "reachable": reachable, "port": port}
     except Exception:
         return {"present": True, "valid": False, "reachable": False, "port": None}
+
+
+def _probe_devtools_active_port() -> Dict[str, Any]:
+    first_present: Optional[Dict[str, Any]] = None
+    for target in _devtools_active_port_candidates():
+        if not os.path.isfile(target):
+            continue
+        res = _parse_devtools_active_port_file(target)
+        if res["valid"] and res["reachable"]:
+            return res
+        if first_present is None:
+            first_present = res
+    return first_present or {"present": False, "valid": False, "reachable": False, "port": None}
 
 
 def _probe_ego_browser() -> Dict[str, Any]:
@@ -1088,6 +1163,23 @@ def _probe_browser_harness() -> Dict[str, Any]:
                     except OSError:
                         continue
         except OSError:
+            pass
+    else:
+        import subprocess
+
+        try:
+            proc = subprocess.run(
+                ["ps", "-ax", "-o", "command="],
+                capture_output=True,
+                text=True,
+                timeout=0.5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                low = (proc.stdout or "").lower()
+                if "browser-harness" in low or "browser_harness" in low:
+                    running = True
+        except Exception:
             pass
 
     ipc_present = False
@@ -1181,7 +1273,7 @@ def _handle_session_start(
                 alive, _info = ap.probe_warm_daemon(timeout_s=0.06)
                 if alive:
                     pool_state = "ready"
-                elif opts.get("auto_warm_daemon", True):
+                elif _should_spawn_warm_daemon(opts):
                     warm = ap.trigger_background_warm_daemon()
                     pool_state = "warming" if warm.get("started") or warm.get("debounced") else "cold"
             except Exception:
@@ -1552,7 +1644,7 @@ def _handle_prompt_submit(
                         )
                         if dispatched.get("dispatched") and dispatched.get("job_id"):
                             bg_job_id = str(dispatched["job_id"])
-                elif not daemon_alive and opts.get("auto_warm_daemon", True):
+                elif not daemon_alive and _should_spawn_warm_daemon(opts):
                     ap.trigger_background_warm_daemon()
             except Exception:
                 bg_job_id = None

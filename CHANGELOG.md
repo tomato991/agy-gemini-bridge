@@ -2,6 +2,37 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [2.6.0] - 2026-12-03
+
+### Added
+- **Standalone cross-platform `./install.sh` (Linux & macOS)**: One-command installer checking `python3 >= 3.8`, symlinking `agy-bridge` and `bridge-usage` into `--prefix` (default `~/.local/bin`), linking the AGY plugin and skills (`--legacy-skill`), optionally installing Linux `systemd --user` units (`--systemd`), supporting `--with-drive`, `--offline`, `--force`, `--dry-run`, and non-destructive `--uninstall` (preserving user `bridge_work/` archives and `guard.json`). Handles read-only repo mounts gracefully.
+- **New `dx_ops.py` & top-level `agy-bridge setup` / `agy-bridge doctor`**:
+  - `agy-bridge setup`: Auto-detects existing Chrome / `browser-harness` (defaulting to `existing-only` + `auto_warm_daemon=False` when present, else `existing-first`), initializes the local 7-folder bus without requiring `rclone`, installs plugin/skills, writes `browser_policy` into `guard.json`, previews conflicting symlinks cleanly in `--dry-run` (`would_require_force=True`), and prints the minimal smoke command (`agy-bridge run "Reply with exactly: BRIDGE_OK"`).
+  - `agy-bridge doctor`: Strictly read-only diagnostic checklist (zero browser launches, zero cache/funnel file writes via pure `classify_prompt_intent`) covering Python `>= 3.8`, `PATH`, AGY plugin/MCP/skill/version lockstep (`[WARN]` on version mismatch), `guard.json` policy, browser channels (`browser-harness`, `DevToolsActivePort`, CDP, Playwright, optional `ego-browser`/`:11435`/`rclone`), and live `https://gemini.google.com/app` reachability with proxy credential redaction and explicit Google `/sorry/index` CAPTCHA & `HTTP 429` detection.
+- **Ergonomic `agy-bridge run "<prompt>"` & graceful no-`rclone` local mode**: Added optional positional `prompt` argument (auto-generating `--title` when omitted) and automatic local-only fallback when `rclone` is not installed (unless `--remote` or explicit Drive commands are invoked).
+- **Cross-platform Chrome/Chromium/Brave/Canary/Snap/WSL discovery & `browser-harness` serialization lock**: Expanded `DevToolsActivePort` and Chrome binary discovery across macOS, Linux, Snap, and WSL, and added an `fcntl.flock` lock (`browser_harness.lock`) around `relay_via_browser_harness()` to prevent concurrent tab collisions.
+- **Persistent `browser_policy` (`existing-only` | `existing-first` | `warm-pool`)**: Configured in `guard.json` (`agy-bridge guard browser-policy ...`, `AGY_BRIDGE_BROWSER_POLICY`, `AGY_BRIDGE_NO_LAUNCH=1`) and enforced across `bridge.py`, `mcp_server.py`, `autopilot.py`, and `agy_guard.py`.
+- **3-Tier Model & Thinking Routing (`4 Neon` + `XHigh` / `4 Hydrogen` + `High` / `4 Carbon` + `Low`)**: Routed `architecture`, `blind-audit`, `files`, and `diff` (and concise final review verdicts) to `model="4 Neon", thinking="XHigh"` (with ordered `XHigh` -> `Extra High` -> `High` Web Gemini UI fallback in `web_relay.py`), routed `content-draft`, `design-canvas`, and `data-analysis` to `model="4 Hydrogen", thinking="High"` (`default_execution_model` / `default_execution_thinking`), and kept everyday `research` Q&A on `model="4 Carbon", thinking="Low"`.
+- **Mid-stream timeout partial output recovery**: Added `WebRelayTimeoutError` carrying partial Markdown and `chat_url`, persisting non-empty partial output to `02_OUTBOX/<taskId>.partial.md` with actionable recovery hints.
+
+### Fixed
+- **`browser status` false-negative (`ready_for_relay`) & Playwright-only `authorization_required` loop**: Distinguished idle attached-tab state (`tab_attached`) from persistent daemon authorization (`ready_for_relay`) and avoided endless `browser connect` loops for Playwright-only setups.
+- **MCP & autopilot `task_id` / `elapsed_ms` reporting**: Fixed `task_id=None` and `elapsed_ms=None` in `mcp_server.py` and `autopilot.py`.
+- **Test-suite browser isolation & `/tmp/` whitelist test fix**: Guarded `trigger_background_warm_daemon()` and isolated test `setUp` fixtures (plus non-`/tmp/` temp dirs in `test_usage_and_autotriggers.py`) to eliminate orphan `EgoBrowser` Chrome leaks and reach 100% unit test pass.
+- **English-first launch polish & version lockstep**: Scrubbed internal/corporate test references, removed mixed non-English snippets from English docs/skills/rules, and synchronized version strings across all modules, plugin manifests, skills, `README.md`, and `CHANGELOG.md` to `2.6.0`.
+
+## [2.5.0] - 2026-12-02
+
+### Added
+- **Native AGY CLI v1.5.22 plugin & eager MCP tools**: Added `plugins/agy-gemini-bridge/scripts/mcp_server.py` exposing `autopilot`, `run`, `jobs`, and `usage` tools, `/bridge` slash routing, persistent background job queue (`~/.cache/agy-guard/jobs/`), speculative background dispatch for everyday queries, and the standalone `bridge-usage` CLI.
+- **Token-budget optimization**: Slimmed `skills/agy-gemini-bridge/SKILL.md` for minimal per-session token overhead and added `WarmPoolDaemon` UDS fast-path pre-warming.
+
+## [2.4.0] - 2026-12-02
+
+### Added
+- **10x fast path & multi-transport relay**: Added single-process `run` / `ask` fast path, scoped parallel `fanout`, `inline` / `bundle` / `github-mcp` transports, `handoff --from-brain`, and `--async-sync` Drive queueing.
+- **Guard v2.4.0 advisory escalation & ops**: Added multi-signal prompt intent classifier, cumulative read-budget tracking, and `agy-bridge guard` subcommands (`status`, `funnel`, `mode`, `install`, `uninstall`, `doctor`, `test-prompt`, `reset-env`).
+
 ## [2.3.1] - 2026-12-02
 
 ### Added

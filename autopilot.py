@@ -25,9 +25,21 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-AUTOPILOT_VERSION = "2.5.0"
+AUTOPILOT_VERSION = "2.6.0"
+
+VALID_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool")
+DEFAULT_BROWSER_POLICY = "existing-first"
+_BROWSER_POLICY_ALIASES: Dict[str, str] = {
+    "existing-only": "existing-only",
+    "reuse-existing": "existing-only",
+    "no-launch": "existing-only",
+    "existing-first": "existing-first",
+    "auto": "existing-first",
+    "warm-pool": "warm-pool",
+    "warmpool": "warm-pool",
+}
 
 JOB_TTL_SECONDS = 86400
 MAX_JOB_FILES = 200
@@ -54,16 +66,77 @@ def _reap_spawned_procs() -> None:
 DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "autopilot": True,
     "mode": "advisory",
+    "browser_policy": DEFAULT_BROWSER_POLICY,
     "everyday_auto": True,
     "background_dispatch": True,
-    "auto_warm_daemon": True,
+    "auto_warm_daemon": False,
     "default_everyday_model": "4 Carbon",
     "default_everyday_thinking": "Low",
+    "default_execution_model": "4 Hydrogen",
+    "default_execution_thinking": "High",
     "default_heavy_model": "4 Neon",
-    "default_heavy_thinking": "High",
+    "default_heavy_thinking": "XHigh",
     "max_concurrent_bg_jobs": 2,
     "bg_dispatch_max_chars": 4000,
 }
+
+PLAN_AUDIT_TASK_TYPES = ("architecture", "blind-audit")
+EXECUTION_TASK_TYPES = ("content-draft", "design-canvas", "data-analysis")
+
+
+def resolve_model_routing(
+    cfg: Mapping[str, Any],
+    *,
+    task_type: str = "research",
+    files: Optional[Sequence[str]] = None,
+    diff: bool = False,
+    model: Optional[str] = None,
+    thinking: Optional[str] = None,
+    source: str = "mcp_background",
+) -> Tuple[str, str, int]:
+    """Resolve (model, thinking, default_timeout_s) from task tier and explicit overrides."""
+    is_plan_or_audit = bool(files or diff or task_type in PLAN_AUDIT_TASK_TYPES)
+    is_execution_write = (not is_plan_or_audit) and (task_type in EXECUTION_TASK_TYPES)
+    if source == "autopilot_hook" and not is_plan_or_audit and not is_execution_write:
+        tier_model = str(cfg.get("default_everyday_model") or "4 Carbon")
+        tier_thinking = str(cfg.get("default_everyday_thinking") or "Low")
+    elif is_plan_or_audit:
+        tier_model = str(cfg.get("default_heavy_model") or "4 Neon")
+        tier_thinking = str(cfg.get("default_heavy_thinking") or "XHigh")
+    elif is_execution_write:
+        tier_model = str(cfg.get("default_execution_model") or "4 Hydrogen")
+        tier_thinking = str(cfg.get("default_execution_thinking") or "High")
+    else:
+        tier_model = str(cfg.get("default_everyday_model") or "4 Carbon")
+        tier_thinking = str(cfg.get("default_everyday_thinking") or "Low")
+
+    raw_model = str(model or "").strip()
+    raw_thinking = str(thinking or "").strip()
+    eff_model = raw_model or tier_model
+
+    if raw_thinking:
+        eff_thinking = raw_thinking
+    elif raw_model:
+        low_m = raw_model.lower()
+        if "neon" in low_m:
+            eff_thinking = str(cfg.get("default_heavy_thinking") or "XHigh")
+        elif "hydrogen" in low_m:
+            eff_thinking = str(cfg.get("default_execution_thinking") or "High")
+        elif "carbon" in low_m:
+            eff_thinking = str(cfg.get("default_everyday_thinking") or "Low")
+        else:
+            eff_thinking = tier_thinking
+    else:
+        eff_thinking = tier_thinking
+
+    is_heavy_timeout = bool(
+        is_plan_or_audit
+        or is_execution_write
+        or "neon" in eff_model.lower()
+        or "hydrogen" in eff_model.lower()
+        or "xhigh" in eff_thinking.lower()
+    )
+    return eff_model, eff_thinking, (240 if is_heavy_timeout else 180)
 
 # Prompts referencing local repo files or code-edit actions should NOT be
 # speculatively pre-dispatched without attaching those files; AGY should call
@@ -160,13 +233,79 @@ def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
     os.replace(tmp_path, str(path))
 
 
-def _env_bool(name: str) -> Optional[bool]:
-    raw = os.environ.get(name, "").strip().lower()
+def _env_bool_from(env: Optional[Mapping[str, str]], name: str) -> Optional[bool]:
+    src = env if env is not None else os.environ
+    raw = str(src.get(name) or "").strip().lower()
     if raw in ("1", "true", "on", "yes"):
         return True
     if raw in ("0", "false", "off", "no"):
         return False
     return None
+
+
+def _env_bool(name: str) -> Optional[bool]:
+    return _env_bool_from(os.environ, name)
+
+
+def normalize_browser_policy(
+    raw: Any,
+    *,
+    default: str = DEFAULT_BROWSER_POLICY,
+    strict: bool = False,
+) -> str:
+    """Normalize browser_policy string (with aliases) to canonical enum."""
+    cleaned = str(raw or "").strip().lower().replace("_", "-")
+    if cleaned in _BROWSER_POLICY_ALIASES:
+        return _BROWSER_POLICY_ALIASES[cleaned]
+    if strict:
+        raise ValueError(
+            f"Invalid browser_policy {raw!r}; expected one of: {', '.join(VALID_BROWSER_POLICIES)}"
+        )
+    return default
+
+
+def _read_guard_json_dict() -> Dict[str, Any]:
+    cfg_path = guard_config_path()
+    try:
+        if cfg_path.is_file():
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                return raw
+    except Exception:
+        pass
+    return {}
+
+
+def resolve_browser_policy(
+    cfg: Optional[Dict[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Resolve effective browser_policy from env (NO_LAUNCH / BROWSER_POLICY) and guard.json."""
+    src_env = env if env is not None else os.environ
+    if _env_bool_from(src_env, "AGY_BRIDGE_NO_LAUNCH") is True:
+        return "existing-only"
+    env_raw = str(src_env.get("AGY_BRIDGE_BROWSER_POLICY") or "").strip()
+    if env_raw:
+        cleaned = env_raw.lower().replace("_", "-")
+        if cleaned in _BROWSER_POLICY_ALIASES:
+            return _BROWSER_POLICY_ALIASES[cleaned]
+    src_cfg = cfg if isinstance(cfg, dict) else _read_guard_json_dict()
+    raw_cfg = src_cfg.get("browser_policy")
+    if raw_cfg is not None and str(raw_cfg).strip():
+        return normalize_browser_policy(raw_cfg)
+    return DEFAULT_BROWSER_POLICY
+
+
+def effective_no_launch(
+    cfg: Optional[Dict[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Return True when launching a new browser / warm daemon is prohibited."""
+    src_env = env if env is not None else os.environ
+    if _env_bool_from(src_env, "AGY_BRIDGE_NO_LAUNCH") is True:
+        return True
+    return resolve_browser_policy(cfg=cfg, env=src_env) == "existing-only"
 
 
 def _pid_alive(pid: Optional[int]) -> bool:
@@ -186,17 +325,17 @@ def _pid_alive(pid: Optional[int]) -> bool:
 def load_autopilot_config() -> Dict[str, Any]:
     """Load merged autopilot + guard config from ~/.config/agy-gemini-bridge/guard.json."""
     cfg = dict(DEFAULT_AUTOPILOT_CONFIG)
-    cfg_path = guard_config_path()
-    try:
-        if cfg_path.is_file():
-            with open(cfg_path, "r", encoding="utf-8") as fh:
-                raw = json.load(fh)
-            if isinstance(raw, dict):
-                for key in DEFAULT_AUTOPILOT_CONFIG:
-                    if key in raw and raw[key] is not None:
-                        cfg[key] = raw[key]
-    except Exception:
-        pass
+    raw = _read_guard_json_dict()
+    for key in DEFAULT_AUTOPILOT_CONFIG:
+        if key in raw and raw[key] is not None:
+            cfg[key] = raw[key]
+
+    eff_policy = resolve_browser_policy(cfg=raw, env=os.environ)
+    cfg["browser_policy"] = eff_policy
+    if "auto_warm_daemon" in raw and raw["auto_warm_daemon"] is not None:
+        cfg["auto_warm_daemon"] = bool(raw["auto_warm_daemon"])
+    else:
+        cfg["auto_warm_daemon"] = eff_policy == "warm-pool"
 
     env_ap = _env_bool("AGY_BRIDGE_AUTOPILOT")
     if env_ap is not None:
@@ -210,6 +349,8 @@ def load_autopilot_config() -> Dict[str, Any]:
     env_warm = _env_bool("AGY_BRIDGE_AUTO_WARM")
     if env_warm is not None:
         cfg["auto_warm_daemon"] = env_warm
+    if eff_policy == "existing-only" or _env_bool("AGY_BRIDGE_NO_LAUNCH") is True:
+        cfg["auto_warm_daemon"] = False
     env_mode = os.environ.get("AGY_BRIDGE_GUARD_MODE", "").strip().lower()
     if env_mode in ("off", "shadow", "advisory", "enforce"):
         cfg["mode"] = env_mode
@@ -310,6 +451,11 @@ def trigger_background_warm_daemon(
     bridge_root: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Non-blockingly spawn `agy-bridge --no-sync daemon start` in background with debounce."""
+    if _env_bool("AGY_BRIDGE_AUTO_WARM") is False:
+        return {"started": False, "skipped": True, "reason": "auto_warm_disabled"}
+    if effective_no_launch():
+        return {"started": False, "skipped": True, "reason": "browser_policy_existing_only"}
+
     alive, info = probe_warm_daemon(timeout_s=0.06)
     if alive:
         return {"started": False, "already_running": True, "daemon": info}
@@ -569,20 +715,29 @@ def spawn_background_job(
     source: str = "mcp_background",
     bridge_root: Optional[str] = None,
     synthetic: bool = False,
+    timeout_seconds: Optional[int] = None,
+    reuse_existing: Optional[bool] = None,
+    no_launch: Optional[bool] = None,
     dedup_window_s: float = DEDUP_WINDOW_SECONDS,
 ) -> Dict[str, Any]:
     """Create a persistent job record and spawn a detached background worker (<5ms)."""
     cfg = load_autopilot_config()
-    eff_model = model or (
-        cfg.get("default_everyday_model", "4 Carbon")
-        if source == "autopilot_hook"
-        else cfg.get("default_heavy_model", "4 Neon")
+    eff_model, eff_thinking, default_timeout_s = resolve_model_routing(
+        cfg,
+        task_type=task_type,
+        files=files,
+        diff=diff,
+        model=model,
+        thinking=thinking,
+        source=source,
     )
-    eff_thinking = thinking or (
-        cfg.get("default_everyday_thinking", "Low")
-        if source == "autopilot_hook"
-        else cfg.get("default_heavy_thinking", "High")
-    )
+    policy_no_launch = effective_no_launch(cfg=cfg)
+    eff_no_launch = (bool(no_launch) or policy_no_launch) if no_launch is not None else policy_no_launch
+    eff_reuse_existing = (bool(reuse_existing) or eff_no_launch) if reuse_existing is not None else eff_no_launch
+    if timeout_seconds is not None:
+        eff_timeout_s = max(10, min(600, int(timeout_seconds)))
+    else:
+        eff_timeout_s = default_timeout_s
     jdir = jobs_dir()
     _ensure_secure_dir(jdir)
     _prune_old_jobs()
@@ -639,6 +794,9 @@ def spawn_background_job(
         "from_brain": from_brain,
         "bridge_root": bridge_root,
         "synthetic": bool(synthetic),
+        "timeout_seconds": eff_timeout_s,
+        "reuse_existing": eff_reuse_existing,
+        "no_launch": eff_no_launch,
         "prompt": prompt,
         "prompt_chars": len(prompt),
         "prompt_hash": prompt_hash,
@@ -711,7 +869,7 @@ def spawn_background_job(
 def wait_job(
     job_id: str,
     *,
-    timeout_s: float = 90.0,
+    timeout_s: float = 120.0,
     poll_interval: float = 0.2,
 ) -> Dict[str, Any]:
     """Wait until a background job reaches terminal state or timeout expires."""
@@ -794,7 +952,23 @@ def _execute_worker_job(job_id: str) -> int:
             sys.path.insert(0, repo_str)
         import bridge  # noqa: E402
 
+        cfg = load_autopilot_config()
+        policy_no_launch = effective_no_launch(cfg=cfg)
+        eff_no_launch = bool(job.get("no_launch", False)) or policy_no_launch
+        eff_reuse_existing = bool(job.get("reuse_existing", False)) or eff_no_launch
         files_arg = [job["files"]] if job.get("files") else None
+        eff_model, eff_thinking, default_timeout_s = resolve_model_routing(
+            cfg,
+            task_type=str(job.get("task_type") or "research"),
+            files=files_arg,
+            diff=bool(job.get("diff", False)),
+            model=job.get("model"),
+            thinking=job.get("thinking"),
+            source=str(job.get("source") or "mcp_background"),
+        )
+        raw_timeout = job.get("timeout_seconds")
+        eff_timeout = max(10, min(600, int(raw_timeout if raw_timeout is not None else default_timeout_s)))
+
         ns = argparse.Namespace(
             bridge_root=job.get("bridge_root"),
             remote=None,
@@ -809,8 +983,8 @@ def _execute_worker_job(job_id: str) -> int:
             brain_max_kb=16,
             brain_turns=6,
             max_snapshot_kb=512,
-            model=job.get("model") or "4 Carbon",
-            thinking=job.get("thinking") or "Low",
+            model=eff_model,
+            thinking=eff_thinking,
             instructions=job.get("prompt") or "",
             mode=job.get("mode") or "auto",
             transport=job.get("transport") or "auto",
@@ -820,13 +994,13 @@ def _execute_worker_job(job_id: str) -> int:
             allow_dirty=False,
             attach=None,
             tool_mode="",
-            timeout=180,
+            timeout=eff_timeout,
             cdp_url=bridge.DEFAULT_CDP_URL,
             llm_url=bridge.DEFAULT_LLM_URL,
             llm_model=bridge.DEFAULT_LLM_MODEL,
             gem_url=None,
-            reuse_existing=False,
-            no_launch=False,
+            reuse_existing=eff_reuse_existing,
+            no_launch=eff_no_launch,
             attach_existing=False,
             wait_allow=bridge.DEFAULT_WAIT_ALLOW_SECONDS,
             devtools_active_port_file=None,
@@ -852,6 +1026,8 @@ def _execute_worker_job(job_id: str) -> int:
                 result_text = Path(result_path).read_text(encoding="utf-8", errors="replace")
             except OSError:
                 result_text = ""
+        if not result_text and isinstance(res.get("result_md"), str):
+            result_text = res["result_md"]
         if not result_text and isinstance(res.get("reply_preview"), str):
             result_text = res["reply_preview"]
         if not result_text and isinstance(res.get("bundle_instructions"), str):
@@ -862,7 +1038,7 @@ def _execute_worker_job(job_id: str) -> int:
             return 0
 
         job["status"] = "done"
-        job["task_id"] = res.get("task_id")
+        job["task_id"] = res.get("task_id") or res.get("taskId")
         job["channel"] = res.get("channel") or res.get("mode")
         job["result_path"] = result_path
         job["result_text"] = result_text[:MAX_RESULT_STORED_CHARS]
@@ -893,36 +1069,62 @@ def autopilot_enable(
     mode: str = "advisory",
     everyday: bool = True,
     background_dispatch: bool = True,
-    warm_daemon: bool = True,
+    warm_daemon: Optional[bool] = None,
+    browser_policy: Optional[str] = None,
     bridge_root: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Enable persistent background Bridge Autopilot (equivalent to `/bridge on`)."""
     eff_mode = mode if mode in ("advisory", "enforce", "shadow") else "advisory"
+    if browser_policy is not None:
+        persisted_policy = normalize_browser_policy(browser_policy)
+    else:
+        raw_cfg = _read_guard_json_dict()
+        persisted_policy = normalize_browser_policy(raw_cfg.get("browser_policy"))
+
+    if persisted_policy == "existing-only":
+        persisted_warm = False
+    elif warm_daemon is not None:
+        persisted_warm = bool(warm_daemon)
+    else:
+        persisted_warm = persisted_policy == "warm-pool"
+
     patch = {
         "autopilot": True,
         "mode": eff_mode,
+        "browser_policy": persisted_policy,
         "everyday_auto": bool(everyday),
         "background_dispatch": bool(background_dispatch),
-        "auto_warm_daemon": bool(warm_daemon),
+        "auto_warm_daemon": bool(persisted_warm),
     }
     saved = save_guard_config_patch(patch)
+    runtime_policy = resolve_browser_policy(cfg=saved, env=os.environ)
+    eff_warm = (
+        bool(persisted_warm)
+        and runtime_policy != "existing-only"
+        and _env_bool("AGY_BRIDGE_AUTO_WARM") is not False
+    )
+
     warm_res: Dict[str, Any] = {"skipped": True}
     daemon_alive = False
     daemon_info: Dict[str, Any] = {}
-    if warm_daemon:
+    if eff_warm:
         warm_res = trigger_background_warm_daemon(bridge_root=bridge_root)
         if warm_res.get("already_running") and isinstance(warm_res.get("daemon"), dict):
             daemon_alive = True
             daemon_info = dict(warm_res["daemon"])
+    elif warm_daemon is True and runtime_policy == "existing-only":
+        warm_res = {"started": False, "skipped": True, "reason": "browser_policy_existing_only"}
     if not daemon_alive and not warm_res.get("started"):
         daemon_alive, daemon_info = probe_warm_daemon(want_status=False, timeout_s=0.10)
     return {
         "ok": True,
         "autopilot": True,
         "mode": eff_mode,
+        "browser_policy": runtime_policy,
+        "no_launch": effective_no_launch(cfg=saved),
         "everyday_auto": bool(everyday),
         "background_dispatch": bool(background_dispatch),
-        "auto_warm_daemon": bool(warm_daemon),
+        "auto_warm_daemon": eff_warm,
         "guard_config_path": str(guard_config_path()),
         "saved_config": saved,
         "warm_launch": warm_res,
@@ -1002,11 +1204,17 @@ def autopilot_status(*, bridge_root: Optional[str] = None) -> Dict[str, Any]:
         "version": AUTOPILOT_VERSION,
         "autopilot": bool(cfg.get("autopilot", False)),
         "mode": cfg.get("mode", "shadow"),
+        "browser_policy": cfg.get("browser_policy", DEFAULT_BROWSER_POLICY),
+        "no_launch": effective_no_launch(cfg=cfg),
         "everyday_auto": bool(cfg.get("everyday_auto", True)),
         "background_dispatch": bool(cfg.get("background_dispatch", True)),
-        "auto_warm_daemon": bool(cfg.get("auto_warm_daemon", True)),
+        "auto_warm_daemon": bool(cfg.get("auto_warm_daemon", False)),
         "default_everyday_model": cfg.get("default_everyday_model"),
+        "default_everyday_thinking": cfg.get("default_everyday_thinking"),
+        "default_execution_model": cfg.get("default_execution_model"),
+        "default_execution_thinking": cfg.get("default_execution_thinking"),
         "default_heavy_model": cfg.get("default_heavy_model"),
+        "default_heavy_thinking": cfg.get("default_heavy_thinking"),
         "guard_config_path": str(guard_config_path()),
         "warm_daemon": daemon_info if daemon_alive else {"running": False, "socket_path": str(resolve_relay_socket_path())},
         "active_jobs_count": len(active_jobs),

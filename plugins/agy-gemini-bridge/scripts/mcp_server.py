@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v2.5.0).
+"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v2.6.0).
 
 Exposes native eager tools inside AGY CLI / Antigravity 2.0 (matching official
 swarm / schedule / agy-fast ergonomics):
@@ -20,11 +20,12 @@ import io
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 SERVER_NAME = "agy-gemini-bridge"
-SERVER_VERSION = "2.5.0"
+SERVER_VERSION = "2.6.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({
     "2024-11-05",
@@ -90,7 +91,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "warm_daemon": {
                     "type": "boolean",
-                    "description": "Pre-warm persistent Warm Ego Lite Tab Pool daemon in background (default true).",
+                    "description": "Pre-warm persistent Warm Ego Lite Tab Pool daemon in background (default false unless browser_policy='warm-pool').",
+                },
+                "browser_policy": {
+                    "type": "string",
+                    "enum": ["existing-only", "existing-first", "warm-pool"],
+                    "description": "Browser reuse/launch policy: existing-only (never launch), existing-first (default), or warm-pool.",
                 },
                 "stop_daemon": {
                     "type": "boolean",
@@ -158,11 +164,20 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "model": {
                     "type": "string",
-                    "description": "Target Web Gemini model (e.g. '4 Carbon' for fast everyday, '4 Neon' for deep work).",
+                    "description": (
+                        "Target Web Gemini model: '4 Neon' (+ thinking='XHigh') for deep planning, "
+                        "architecture, heavy files/diff audits, and concise final review verdicts; "
+                        "'4 Hydrogen' (+ thinking='High') for writing code/text ('content-draft', "
+                        "'design-canvas', 'data-analysis'); '4 Carbon' (+ thinking='Low') for fast everyday Q&A."
+                    ),
                 },
                 "thinking": {
                     "type": "string",
-                    "description": "Thinking level hint: 'Low', 'Medium', or 'High'.",
+                    "description": (
+                        "Thinking level hint: 'Low', 'Medium', 'High', or 'XHigh' "
+                        "(recommended: 'XHigh' with '4 Neon' for deep planning/concise audit verdicts, "
+                        "'High' with '4 Hydrogen' for writing code/text, 'Low' with '4 Carbon' for fast Q&A)."
+                    ),
                 },
                 "mode": {
                     "type": "string",
@@ -178,9 +193,17 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "description": "If true, dispatch detached background job and return job_id immediately.",
                 },
+                "reuse_existing": {
+                    "type": "boolean",
+                    "description": "Reuse an already-open Chrome/Web Gemini tab instead of launching a new browser (auto-enabled by browser_policy='existing-only').",
+                },
+                "no_launch": {
+                    "type": "boolean",
+                    "description": "Never launch a new browser or WarmPoolDaemon; fail closed if no existing browser is available.",
+                },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Execution timeout in seconds (default: 180).",
+                    "description": "Execution timeout in seconds (default: 240 for 4 Neon/4 Hydrogen/XHigh/files/diff/execution tasks, 180 for everyday tasks).",
                 },
                 "toolSummary": {
                     "type": "string",
@@ -226,7 +249,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "timeout_seconds": {
                     "type": "number",
-                    "description": "Max seconds to wait for action='wait' (default: 90).",
+                    "description": "Max seconds to wait for action='wait' (default: 120).",
                 },
                 "from_brain": {
                     "type": "string",
@@ -308,11 +331,13 @@ def _handle_autopilot_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     action = str(args.get("action") or "status").strip().lower()
     if action in ("on", "enforce", "advisory"):
         mode = "enforce" if action == "enforce" else "advisory"
+        raw_warm = args.get("warm_daemon")
         res = autopilot.autopilot_enable(
             mode=mode,
             everyday=bool(args.get("everyday", True)),
             background_dispatch=bool(args.get("background_dispatch", True)),
-            warm_daemon=bool(args.get("warm_daemon", True)),
+            warm_daemon=(bool(raw_warm) if raw_warm is not None else None),
+            browser_policy=args.get("browser_policy"),
         )
         return json.dumps(res, indent=2, ensure_ascii=False), False
     if action == "off":
@@ -361,16 +386,28 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         file_list = [str(part).strip() for part in raw_files if str(part).strip()]
 
     cfg = autopilot.load_autopilot_config()
-    default_model = cfg.get("default_heavy_model", "4 Neon") if (file_list or args.get("diff") or task_type in ("architecture", "blind-audit")) else cfg.get("default_everyday_model", "4 Carbon")
-    default_thinking = cfg.get("default_heavy_thinking", "High") if default_model == "4 Neon" else cfg.get("default_everyday_thinking", "Low")
-    model = str(args.get("model") or default_model).strip()
-    thinking = str(args.get("thinking") or default_thinking).strip()
+    diff = bool(args.get("diff", False))
+    model, thinking, default_timeout = autopilot.resolve_model_routing(
+        cfg,
+        task_type=task_type,
+        files=file_list,
+        diff=diff,
+        model=str(args.get("model") or "").strip() or None,
+        thinking=str(args.get("thinking") or "").strip() or None,
+        source="mcp_run",
+    )
     mode = str(args.get("mode") or "auto").strip()
     transport = str(args.get("transport") or "auto").strip()
     project = str(args.get("project") or "").strip() or None
     from_brain = str(args.get("from_brain") or "").strip() or None
-    diff = bool(args.get("diff", False))
-    timeout_s = max(10, min(600, int(args.get("timeout_seconds") or 180)))
+    raw_timeout = args.get("timeout_seconds")
+    timeout_s = max(10, min(600, int(raw_timeout if raw_timeout is not None else default_timeout)))
+
+    policy_no_launch = autopilot.effective_no_launch(cfg=cfg)
+    raw_no_launch = args.get("no_launch")
+    no_launch = (bool(raw_no_launch) or policy_no_launch) if raw_no_launch is not None else policy_no_launch
+    raw_reuse = args.get("reuse_existing")
+    reuse_existing = (bool(raw_reuse) or no_launch) if raw_reuse is not None else no_launch
 
     if bool(args.get("background", False)):
         res = autopilot.spawn_background_job(
@@ -386,6 +423,9 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
             diff=diff,
             from_brain=from_brain,
             source="mcp_background",
+            timeout_seconds=timeout_s,
+            reuse_existing=reuse_existing,
+            no_launch=no_launch,
         )
         return json.dumps(res, indent=2, ensure_ascii=False), not bool(res.get("dispatched", False))
 
@@ -419,8 +459,8 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         llm_url=bridge.DEFAULT_LLM_URL,
         llm_model=bridge.DEFAULT_LLM_MODEL,
         gem_url=None,
-        reuse_existing=False,
-        no_launch=False,
+        reuse_existing=reuse_existing,
+        no_launch=no_launch,
         attach_existing=False,
         wait_allow=bridge.DEFAULT_WAIT_ALLOW_SECONDS,
         devtools_active_port_file=None,
@@ -433,7 +473,26 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         pool_size=None,
         synthetic=False,
     )
+    t0 = time.monotonic()
     res = bridge.cmd_run(ns)
+    wall_elapsed_ms = int(round(max(0.0, time.monotonic() - t0) * 1000))
+    task_id = res.get("task_id") or res.get("taskId")
+    channel = res.get("channel") or res.get("mode")
+    used_model = res.get("selected_model") or model
+    elapsed_ms: Optional[int] = None
+    if res.get("elapsed_ms") is not None:
+        try:
+            elapsed_ms = int(round(float(res["elapsed_ms"])))
+        except (TypeError, ValueError):
+            elapsed_ms = None
+    if elapsed_ms is None and res.get("total_wall_s") is not None:
+        try:
+            elapsed_ms = int(round(float(res["total_wall_s"]) * 1000.0))
+        except (TypeError, ValueError):
+            elapsed_ms = None
+    if elapsed_ms is None:
+        elapsed_ms = wall_elapsed_ms
+
     result_path = res.get("archived_result") or res.get("result_path") or res.get("outbox_result")
     body = ""
     if isinstance(result_path, str) and os.path.isfile(result_path):
@@ -441,9 +500,11 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
             body = Path(result_path).read_text(encoding="utf-8", errors="replace")
         except OSError:
             body = ""
+    if not body and isinstance(res.get("result_md"), str):
+        body = res["result_md"]
     header = (
-        f"[agy-bridge] task_id={res.get('task_id')} channel={res.get('channel') or res.get('mode')} "
-        f"model={model} thinking={thinking} elapsed_ms={res.get('elapsed_ms')}"
+        f"[agy-bridge] task_id={task_id} channel={channel} "
+        f"model={used_model} thinking={thinking} elapsed_ms={elapsed_ms}"
     )
     if result_path:
         header += f" archive={result_path}"
@@ -490,7 +551,7 @@ def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         return json.dumps({"ok": True, "job": job}, indent=2, ensure_ascii=False), False
 
     if action == "wait":
-        timeout_s = float(args.get("timeout_seconds") or 90.0)
+        timeout_s = float(args.get("timeout_seconds") or 120.0)
         res = autopilot.wait_job(job_id, timeout_s=timeout_s)
         if res.get("ok") and isinstance(res.get("result_text"), str) and res["result_text"].strip():
             header = (

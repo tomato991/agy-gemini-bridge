@@ -171,7 +171,15 @@ class FastRunFanoutAndAsyncSyncTests(unittest.TestCase):
                     "saved_assets": [],
                 }
 
-            with mock.patch.object(bridge, "_playwright_available", return_value=False), mock.patch.object(
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HOME": tmp,
+                    "AGY_BRIDGE_BROWSER_POLICY": "warm-pool",
+                    "AGY_BRIDGE_NO_LAUNCH": "0",
+                    "AGY_BRIDGE_AUTO_WARM": "0",
+                },
+            ), mock.patch.object(bridge, "_playwright_available", return_value=False), mock.patch.object(
                 bridge, "_is_cdp_reachable", return_value=False
             ), mock.patch.object(
                 bridge.web_relay, "is_browser_harness_available", return_value=False
@@ -179,6 +187,10 @@ class FastRunFanoutAndAsyncSyncTests(unittest.TestCase):
                 bridge.web_relay, "is_ego_browser_available", return_value=True
             ), mock.patch.object(
                 bridge, "_should_use_warm_pool", return_value=True
+            ), mock.patch.object(
+                bridge, "_has_configured_rclone_remote", return_value=True
+            ), mock.patch.object(
+                bridge.shutil, "which", return_value="/usr/bin/rclone"
             ), mock.patch.object(
                 bridge.relay_daemon, "relay_via_warm_pool", side_effect=fake_warm
             ):
@@ -228,9 +240,9 @@ class FastRunFanoutAndAsyncSyncTests(unittest.TestCase):
 
 class GitHubMcpDataPlaneTests(unittest.TestCase):
     def test_remote_parsing_eligibility_and_prompt_contract(self) -> None:
-        ssh_parsed = github_mcp.parse_github_remote_url("git@github.com:T-Markus-Liang/agy-gemini-bridge.git")
+        ssh_parsed = github_mcp.parse_github_remote_url("git@github.com:tomato991/agy-gemini-bridge.git")
         self.assertTrue(ssh_parsed["is_github"])
-        self.assertEqual(ssh_parsed["slug"], "T-Markus-Liang/agy-gemini-bridge")
+        self.assertEqual(ssh_parsed["slug"], "tomato991/agy-gemini-bridge")
 
         https_parsed = github_mcp.parse_github_remote_url("https://github.com/tomato991/agy-gemini-bridge.git")
         self.assertTrue(https_parsed["is_github"])
@@ -241,7 +253,7 @@ class GitHubMcpDataPlaneTests(unittest.TestCase):
         # Dirty excluded file blocks github-mcp fail-closed
         bad_repo = {
             "is_github": True,
-            "slug": "T-Markus-Liang/agy-gemini-bridge",
+            "slug": "tomato991/agy-gemini-bridge",
             "branch": "feat/test",
             "head_sha": "deadbeef1234",
             "is_dirty": True,
@@ -255,7 +267,7 @@ class GitHubMcpDataPlaneTests(unittest.TestCase):
         # Protected branch writeback blocked fail-closed
         clean_repo = {
             "is_github": True,
-            "slug": "T-Markus-Liang/agy-gemini-bridge",
+            "slug": "tomato991/agy-gemini-bridge",
             "branch": "feat/test",
             "head_sha": "deadbeef1234",
             "is_dirty": False,
@@ -274,7 +286,7 @@ class GitHubMcpDataPlaneTests(unittest.TestCase):
             writeback_mode="github",
         )
         self.assertIn("api.githubcopilot.com/mcp/", prompt)
-        self.assertIn("T-Markus-Liang/agy-gemini-bridge", prompt)
+        self.assertIn("tomato991/agy-gemini-bridge", prompt)
         self.assertIn("agy-bridge/arch_gh_01", prompt)
         self.assertIn("NEVER commit or push directly to `main` or `master`", prompt)
         self.assertIn("# Result: arch_gh_01", prompt)

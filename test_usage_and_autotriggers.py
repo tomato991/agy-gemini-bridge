@@ -40,6 +40,13 @@ def _load_agy_guard():
 agy_guard = _load_agy_guard()
 
 
+def _choose_non_tmp_parent() -> Path:
+    for cand in (Path("/dev/shm"), Path("/var/tmp"), REPO_ROOT):
+        if cand.is_dir() and os.access(cand, os.W_OK):
+            return cand
+    return Path(tempfile.gettempdir())
+
+
 def _write_lines(path: Path, count: int) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(f"line_{i} = {i}" for i in range(count)) + "\n", encoding="utf-8")
@@ -51,7 +58,7 @@ class EverydayAndHeavyAutoTriggerMatrixTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
         self.home_dir = self.tmp / "home"
-        self.work_dir = self.tmp / "workspace"
+        self.work_dir = Path(tempfile.mkdtemp(prefix="agy_usage_ws_", dir=str(_choose_non_tmp_parent())))
         self.bridge_root = self.tmp / "bridge_work"
         self.telem_dir = self.tmp / "telemetry"
         for d in (self.home_dir, self.work_dir, self.bridge_root, self.telem_dir):
@@ -65,6 +72,10 @@ class EverydayAndHeavyAutoTriggerMatrixTests(unittest.TestCase):
                 "AGY_BRIDGE_GUARD_MODE": "advisory",
                 "AGY_BRIDGE_EVERYDAY_AUTO": "1",
                 "AGY_BRIDGE_SYNTHETIC": "0",
+                "AGY_BRIDGE_AUTO_WARM": "0",
+                "AGY_BRIDGE_BROWSER_POLICY": "existing-only",
+                "AGY_BRIDGE_RELAY_SOCK": str(self.tmp / "relay.sock"),
+                "AGY_BRIDGE_JOBS_DIR": str(self.tmp / "jobs"),
             },
             clear=False,
         )
@@ -72,6 +83,8 @@ class EverydayAndHeavyAutoTriggerMatrixTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._env_patch.stop()
+        import shutil
+        shutil.rmtree(self.work_dir, ignore_errors=True)
         self._tmp.cleanup()
 
     def test_everyday_and_heavy_trigger_recall_100pct_and_zero_false_positives(self) -> None:
@@ -157,7 +170,7 @@ class AgyAutoTriggerToOffloadLifecycleTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
         self.home_dir = self.tmp / "home"
-        self.work_dir = self.tmp / "workspace"
+        self.work_dir = Path(tempfile.mkdtemp(prefix="agy_lifecycle_ws_", dir=str(_choose_non_tmp_parent())))
         self.bridge_root = self.tmp / "bridge_work"
         self.telem_dir = self.tmp / "telemetry"
         for d in (self.home_dir, self.work_dir, self.bridge_root, self.telem_dir):
@@ -171,6 +184,10 @@ class AgyAutoTriggerToOffloadLifecycleTests(unittest.TestCase):
                 "AGY_BRIDGE_GUARD_MODE": "advisory",
                 "AGY_BRIDGE_EVERYDAY_AUTO": "1",
                 "AGY_BRIDGE_SYNTHETIC": "0",
+                "AGY_BRIDGE_AUTO_WARM": "0",
+                "AGY_BRIDGE_BROWSER_POLICY": "existing-only",
+                "AGY_BRIDGE_RELAY_SOCK": str(self.tmp / "relay.sock"),
+                "AGY_BRIDGE_JOBS_DIR": str(self.tmp / "jobs"),
             },
             clear=False,
         )
@@ -178,6 +195,8 @@ class AgyAutoTriggerToOffloadLifecycleTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._env_patch.stop()
+        import shutil
+        shutil.rmtree(self.work_dir, ignore_errors=True)
         self._tmp.cleanup()
 
     def test_command_classifier_and_end_to_end_auto_trigger_conversion(self) -> None:
