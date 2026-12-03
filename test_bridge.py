@@ -342,7 +342,12 @@ class RelayAndSyncTests(unittest.TestCase):
                 "--instructions", "Draft release summary.",
             ])
             task_id = pack_res["taskId"]
-            clean_env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("DISPLAY", "WAYLAND_DISPLAY", "AGY_BRIDGE_NO_LAUNCH", "AGY_BRIDGE_BROWSER_POLICY")
+            }
+            clean_env["HOME"] = str(Path(tmp) / "fake_home")
             with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
                 bridge.sys, "platform", "linux"
             ), mock.patch.object(
@@ -550,7 +555,12 @@ class AutoModeContextGuardTests(unittest.TestCase):
             ])
             task_id = pack_res["taskId"]
 
-            clean_env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("DISPLAY", "WAYLAND_DISPLAY", "AGY_BRIDGE_NO_LAUNCH", "AGY_BRIDGE_BROWSER_POLICY")
+            }
+            clean_env["HOME"] = str(Path(tmp) / "fake_home")
             with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
                 bridge.sys, "platform", "linux"
             ), mock.patch.object(
@@ -594,7 +604,15 @@ class AutoModeContextGuardTests(unittest.TestCase):
             ])
             task_id = pack_res["taskId"]
 
-            with mock.patch.object(bridge, "_is_cdp_reachable", return_value=False), mock.patch.object(
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("DISPLAY", "WAYLAND_DISPLAY", "AGY_BRIDGE_NO_LAUNCH", "AGY_BRIDGE_BROWSER_POLICY")
+            }
+            clean_env["HOME"] = str(Path(tmp) / "fake_home")
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+                bridge, "_is_cdp_reachable", return_value=False
+            ), mock.patch.object(
                 bridge.web_relay, "is_browser_harness_available", return_value=False, create=True
             ), mock.patch.object(
                 bridge.web_relay, "is_ego_browser_available", return_value=False, create=True
@@ -1841,7 +1859,9 @@ class SecurityAndReliabilityRegressionTests(unittest.TestCase):
                     "chat_url": "https://gemini.google.com/app/test123",
                 }
 
-            with mock.patch.object(bridge, "_playwright_available", return_value=False), mock.patch.object(
+            with mock.patch.object(
+                bridge, "_effective_no_launch_from_policy", return_value=False
+            ), mock.patch.object(bridge, "_playwright_available", return_value=False), mock.patch.object(
                 bridge, "_is_cdp_reachable", return_value=False
             ), mock.patch.object(
                 bridge.web_relay, "is_browser_harness_available", return_value=False, create=True
@@ -2361,6 +2381,7 @@ class AutoRoutingAndNoLaunchTests(unittest.TestCase):
                 stdout=json.dumps({
                     "daemon": {"alive": True, "browser_ready": False},
                     "chrome_running": True,
+                    "detail": "awaiting first connect",
                 }),
                 stderr="",
             )
@@ -2375,6 +2396,8 @@ class AutoRoutingAndNoLaunchTests(unittest.TestCase):
 
             self.assertTrue(st["installed"])
             self.assertTrue(st["daemon_alive"])
+            self.assertFalse(st["tab_attached"])
+            self.assertFalse(st["ready_for_relay"])
             self.assertFalse(st["browser_ready"])
             self.assertTrue(st["usable"])
             self.assertTrue(st["needs_connect"])
@@ -3503,6 +3526,461 @@ class CdpParityAndSecurityRegressionTests(unittest.TestCase):
             self.assertTrue(st["ego_browser"]["executable"])
             self.assertIn("Ego Lite", st["recommended_action"])
             self.assertIn("browser start", st["next_action"])
+
+
+class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
+    def _run_cli_raw(self, argv: list) -> tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", out_buf), mock.patch.object(sys, "stderr", err_buf):
+            rc = bridge.main(argv)
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def _run_cli(self, argv: list) -> dict:
+        rc, out, err = self._run_cli_raw(argv)
+        self.assertEqual(rc, 0, f"Unexpected stderr: {err}")
+        return json.loads(out)
+
+    def _run_cli_err(self, argv: list) -> str:
+        rc, _, err = self._run_cli_raw(argv)
+        self.assertEqual(rc, 1)
+        return err
+
+    def test_version_constants_bumped_to_2_6_0(self) -> None:
+        import relay_daemon
+
+        self.assertEqual(bridge.BRIDGE_VERSION, "2.6.0")
+        self.assertEqual(relay_daemon.DAEMON_VERSION, "2.6.0")
+
+    def test_idle_authorized_harness_daemon_browser_status_not_false_negative(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_bin_dir = Path(tmp) / "custom_bin"
+            custom_bin_dir.mkdir(parents=True)
+            custom_harness = custom_bin_dir / "browser-harness"
+            custom_harness.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            custom_harness.chmod(0o755)
+            dtp = Path(tmp) / "DevToolsActivePort"
+            dtp.write_text("41234\n/devtools/browser/uuid-idle-auth\n", encoding="utf-8")
+
+            fake_sock = mock.MagicMock()
+            fake_sock.__enter__.return_value = fake_sock
+            fake_sock.__exit__.return_value = False
+
+            # Idle authorized daemon (daemon.alive=True, daemon.browser_ready=False after close_tab, chrome_running=True)
+            doctor_proc = subprocess.CompletedProcess(
+                [str(custom_harness), "doctor", "--json"],
+                0,
+                stdout=json.dumps({
+                    "daemon": {"alive": True, "browser_ready": False},
+                    "chrome_running": True,
+                }),
+                stderr="",
+            )
+            env_patch = {"AGY_BRIDGE_BROWSER_HARNESS": str(custom_harness)}
+            with mock.patch.dict(os.environ, env_patch), mock.patch.object(
+                web_relay.subprocess, "run", return_value=doctor_proc
+            ), mock.patch.object(
+                web_relay, "_probe_cdp_http_status", return_value=(404, None, "HTTP 404")
+            ), mock.patch.object(
+                web_relay.socket, "create_connection", return_value=fake_sock
+            ), mock.patch.object(
+                web_relay, "_playwright_available", return_value=True
+            ), mock.patch.object(
+                web_relay.subprocess, "Popen", side_effect=AssertionError("Must not launch Chrome")
+            ):
+                harness_st = web_relay.get_browser_harness_status()
+                st = web_relay.browser_status(
+                    cdp_url="http://127.0.0.1:41234",
+                    active_port_file=dtp,
+                )
+
+            self.assertFalse(harness_st["tab_attached"])
+            self.assertTrue(harness_st["ready_for_relay"])
+            self.assertTrue(harness_st["browser_ready"])
+            self.assertFalse(harness_st["needs_connect"])
+
+            self.assertEqual(st["browser_harness"]["path"], str(custom_harness))
+            self.assertTrue(st["browser_harness"]["executable"])
+            self.assertTrue(st["browser_harness_status"]["ready_for_relay"])
+            self.assertFalse(st["browser_harness_status"]["needs_connect"])
+            self.assertFalse(st["authorization_required"])
+            self.assertFalse(st["gemini_login_checked"])
+            self.assertEqual(st["gemini_login_state"], "unprobed_existing_chrome")
+            self.assertFalse(st["gemini_logged_in"])
+            self.assertIn("Ready for automated relay", st["recommended_action"])
+            self.assertIn("Ready for automated relay", st["next_action"])
+
+    def test_fast_run_spec_emits_task_id_channel_and_elapsed_ms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+
+            def fake_harness(**kwargs):
+                return {
+                    "result_md": f"# Result: {kwargs['task_id']}\n\nHarness output.\n",
+                    "selected_model": "4 Neon",
+                    "fallback_used": False,
+                    "latency_s": 0.25,
+                }
+
+            with mock.patch.object(
+                bridge.web_relay, "relay_via_browser_harness", side_effect=fake_harness
+            ):
+                res = bridge._execute_fast_run_spec(
+                    root=root,
+                    remote="gdrive:TEST",
+                    sync=False,
+                    async_sync=False,
+                    task_type="research",
+                    title="Fast run fields",
+                    instructions="Check output fields.",
+                    mode="browser-harness",
+                    synthetic=True,
+                )
+            self.assertEqual(res["task_id"], res["taskId"])
+            self.assertTrue(res["task_id"].startswith("research_"))
+            self.assertEqual(res["channel"], "browser-harness")
+            self.assertIsInstance(res["elapsed_ms"], int)
+            self.assertGreaterEqual(res["elapsed_ms"], 0)
+
+            bundle_res = bridge._execute_fast_run_spec(
+                root=root,
+                remote="gdrive:TEST",
+                sync=False,
+                async_sync=False,
+                task_type="research",
+                title="Bundle run fields",
+                instructions="Check bundle output fields.",
+                mode="bundle",
+                synthetic=True,
+            )
+            self.assertEqual(bundle_res["task_id"], bundle_res["taskId"])
+            self.assertEqual(bundle_res["channel"], "bundle")
+            self.assertIsInstance(bundle_res["elapsed_ms"], int)
+            self.assertGreaterEqual(bundle_res["elapsed_ms"], 0)
+
+    def test_browser_policy_existing_only_blocks_ego_fallback_in_run_relay_fanout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home_dir = Path(tmp) / "home"
+            cfg_dir = home_dir / ".config" / "agy-gemini-bridge"
+            cfg_dir.mkdir(parents=True)
+            guard_file = cfg_dir / "guard.json"
+
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                "--type", "research", "--title", "Policy existing-only",
+                "--instructions", "Verify ego fallback blocked.",
+            ])
+            task_id = pack_res["taskId"]
+
+            specs_file = Path(tmp) / "specs.json"
+            specs_file.write_text(json.dumps([
+                {"type": "research", "title": "Fanout 1", "instructions": "Task 1", "synthetic": True},
+            ]), encoding="utf-8")
+
+            for policy_val in ("existing-only", "reuse-existing", "no-launch"):
+                guard_file.write_text(json.dumps({"mode": "advisory", "browser_policy": policy_val}), encoding="utf-8")
+                clean_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k not in ("AGY_BRIDGE_NO_LAUNCH", "AGY_BRIDGE_BROWSER_POLICY")
+                }
+                clean_env["HOME"] = str(home_dir)
+                with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+                    bridge.web_relay, "is_browser_harness_available", return_value=False
+                ), mock.patch.object(
+                    bridge.web_relay,
+                    "get_browser_harness_status",
+                    return_value={"usable": False, "detail": "no daemon"},
+                ), mock.patch.object(
+                    bridge, "_is_cdp_reachable", return_value=False
+                ), mock.patch.object(
+                    bridge.web_relay, "is_ego_browser_available", return_value=True
+                ), mock.patch.object(
+                    bridge.web_relay,
+                    "relay_via_ego_browser",
+                    side_effect=AssertionError("Must never fall back to ego-browser"),
+                ), mock.patch.object(
+                    bridge.relay_daemon,
+                    "relay_via_warm_pool",
+                    side_effect=AssertionError("Must never invoke warm pool"),
+                ), mock.patch.object(
+                    web_relay.subprocess,
+                    "Popen",
+                    side_effect=AssertionError("Must never launch Chrome"),
+                ):
+                    self.assertTrue(bridge._effective_no_launch_from_policy())
+
+                    relay_err = self._run_cli_err([
+                        "relay", "--bridge-root", str(root), "--no-sync",
+                        "--task-id", task_id, "--mode", "auto",
+                    ])
+                    self.assertIn("--reuse-existing / --no-launch", relay_err)
+
+                    run_err = self._run_cli_err([
+                        "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                        "--title", "Blocked run", "--instructions", "Should not launch.",
+                    ])
+                    self.assertIn("--reuse-existing / --no-launch", run_err)
+
+                    fan_res = self._run_cli([
+                        "fanout", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                        "--specs", str(specs_file), "--concurrency", "1",
+                    ])
+                    self.assertEqual(fan_res["status"], "PARTIAL_ERROR")
+                    self.assertEqual(fan_res["succeeded"], 0)
+                    self.assertEqual(fan_res["failed"], 1)
+                    self.assertIn("--reuse-existing / --no-launch", fan_res["errors"][0]["error"])
+
+            # Also verify --reuse-existing / --no-launch flags on fanout CLI even under existing-first policy
+            guard_file.write_text(json.dumps({"mode": "advisory", "browser_policy": "existing-first"}), encoding="utf-8")
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("AGY_BRIDGE_NO_LAUNCH", "AGY_BRIDGE_BROWSER_POLICY")
+            }
+            clean_env["HOME"] = str(home_dir)
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+                bridge.web_relay, "is_browser_harness_available", return_value=False
+            ), mock.patch.object(
+                bridge.web_relay,
+                "get_browser_harness_status",
+                return_value={"usable": False, "detail": "no daemon"},
+            ), mock.patch.object(
+                bridge, "_is_cdp_reachable", return_value=False
+            ), mock.patch.object(
+                bridge.web_relay, "is_ego_browser_available", return_value=True
+            ), mock.patch.object(
+                bridge.web_relay,
+                "relay_via_ego_browser",
+                side_effect=AssertionError("Must never fall back to ego-browser"),
+            ):
+                for flag in ("--reuse-existing", "--no-launch"):
+                    fan_flag_res = self._run_cli([
+                        "fanout", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                        "--specs", str(specs_file), "--concurrency", "1", flag,
+                    ])
+                    self.assertEqual(fan_flag_res["status"], "PARTIAL_ERROR")
+                    self.assertEqual(fan_flag_res["failed"], 1)
+                    self.assertIn("--reuse-existing / --no-launch", fan_flag_res["errors"][0]["error"])
+
+    def test_dx_ops_lazy_hook_and_human_summary_output(self) -> None:
+        import types
+
+        fake_dx = types.ModuleType("dx_ops")
+
+        def register_dx_subparsers(subparsers, parents):
+            p_doc = subparsers.add_parser("doctor", parents=parents, help="Fake doctor")
+            p_doc.add_argument("--json", action="store_true", default=False)
+
+        def dispatch_dx_args(args):
+            return {
+                "status": "OK",
+                "command": "doctor",
+                "human_summary": "[PASS] Python >= 3.8\nNext Steps: ready\n",
+            }
+
+        fake_dx.register_dx_subparsers = register_dx_subparsers
+        fake_dx.dispatch_dx_args = dispatch_dx_args
+
+        with mock.patch.dict(sys.modules, {"dx_ops": fake_dx}):
+            rc1, out1, err1 = self._run_cli_raw(["doctor"])
+            self.assertEqual(rc1, 0, err1)
+            self.assertIn("[PASS] Python >= 3.8", out1)
+            self.assertNotIn('"human_summary"', out1)
+
+            rc2, out2, err2 = self._run_cli_raw(["doctor", "--json"])
+            self.assertEqual(rc2, 0, err2)
+            parsed = json.loads(out2)
+            self.assertEqual(parsed["command"], "doctor")
+            self.assertIn("human_summary", parsed)
+
+    def test_mid_stream_timeout_captures_partial_md_and_recovery_hints(self) -> None:
+        # 1) CDP relay_via_web_gemini extracts partial Markdown + chat_url and raises WebRelayTimeoutError
+        fake_page = mock.MagicMock()
+        fake_page.url = "https://gemini.google.com/app/conv_cdp_partial"
+        editor_loc = mock.MagicMock()
+        editor_loc.wait_for.return_value = None
+        send_loc = mock.MagicMock()
+        send_loc.is_visible.return_value = True
+        send_loc.is_enabled.return_value = True
+
+        def loc_disp(sel: str):
+            m = mock.MagicMock()
+            if "contenteditable" in sel:
+                m.first = editor_loc
+            elif "Send" in sel:
+                m.first = send_loc
+            else:
+                m.first = mock.MagicMock()
+                m.first.is_visible.return_value = False
+            return m
+
+        fake_page.locator.side_effect = loc_disp
+        fake_ctx = mock.MagicMock()
+        fake_ctx.new_page.return_value = fake_page
+        fake_browser = mock.MagicMock()
+        fake_browser.contexts = [fake_ctx]
+        fake_pw = mock.MagicMock()
+        fake_pw.chromium.connect_over_cdp.return_value = fake_browser
+        fake_cm = mock.MagicMock()
+        fake_cm.__enter__.return_value = fake_pw
+        fake_cm.__exit__.return_value = False
+        fake_sync_api = mock.MagicMock()
+        fake_sync_api.sync_playwright.return_value = fake_cm
+        fake_pw_pkg = mock.MagicMock()
+        fake_pw_pkg.sync_api = fake_sync_api
+
+        mono_vals = iter([0.0, 0.0, 20.0, 20.0])
+        with mock.patch.dict(
+            sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api}
+        ), mock.patch.object(
+            web_relay, "_fetch_cdp_version", return_value={"Browser": "Chrome/130.0"}
+        ), mock.patch.object(
+            web_relay, "_select_gemini_model", return_value=("4 Neon", False)
+        ), mock.patch.object(
+            web_relay, "_insert_prompt_fast", return_value=None
+        ), mock.patch.object(
+            web_relay, "_count_response_elements", return_value=0
+        ), mock.patch.object(
+            web_relay, "_is_stop_button_visible", return_value=True
+        ), mock.patch.object(
+            web_relay,
+            "_extract_latest_response_markdown",
+            return_value="## Partial Analysis\nHalf-streamed CDP answer.",
+        ), mock.patch.object(
+            web_relay.time, "monotonic", side_effect=lambda: next(mono_vals, 25.0)
+        ), mock.patch.object(
+            web_relay.time, "sleep", return_value=None
+        ):
+            with self.assertRaises(web_relay.WebRelayTimeoutError) as ctx:
+                web_relay.relay_via_web_gemini("task_cdp_partial", "Analyze", timeout=15)
+
+        self.assertEqual(ctx.exception.partial_md, "## Partial Analysis\nHalf-streamed CDP answer.")
+        self.assertEqual(ctx.exception.partial_chars, len("## Partial Analysis\nHalf-streamed CDP answer."))
+        self.assertEqual(ctx.exception.chat_url, "https://gemini.google.com/app/conv_cdp_partial")
+        self.assertEqual(ctx.exception.timeout_s, 15)
+        self.assertEqual(ctx.exception.task_id, "task_cdp_partial")
+        for hint in ("--timeout 300", "conv_cdp_partial", "pull-doc", "submit --task-id task_cdp_partial --clipboard"):
+            self.assertIn(hint, str(ctx.exception))
+
+        # 2) Script templates & warm pool IPC raise WebRelayTimeoutError / RelayDaemonTimeoutError with partial_md
+        harness_script = web_relay._build_browser_harness_relay_script(
+            task_id="t_h",
+            task_text="hello",
+            gemini_url="https://gemini.google.com/app",
+            candidates=["4 Neon"],
+            timeout=30,
+        )
+        self.assertIn('"timeout_error": True', harness_script)
+        self.assertIn('"partial_md": partial_md', harness_script)
+        self.assertIn("--timeout 300", harness_script)
+        self.assertIn("pull-doc", harness_script)
+        self.assertIn("--clipboard", harness_script)
+
+        ego_script = web_relay._build_ego_browser_relay_script(
+            task_id="t_e",
+            task_text="hello",
+            attachments=[],
+            assets_out_dir="",
+            gemini_url="https://gemini.google.com/app",
+            candidates=["4 Neon"],
+            thinking="High",
+            timeout=30,
+        )
+        self.assertIn("timeout_error: true", ego_script)
+        self.assertIn("partial_md: partialMd", ego_script)
+        self.assertIn("--timeout 300", ego_script)
+
+        import relay_daemon
+
+        with mock.patch.object(
+            relay_daemon, "ensure_daemon_started", return_value={"sock_path": "/tmp/fake.sock"}
+        ), mock.patch.object(
+            relay_daemon,
+            "_send_ipc_request",
+            return_value={
+                "ok": False,
+                "error_code": "TIMEOUT_ERROR",
+                "timeout_error": True,
+                "partial_md": "Warm pool partial text",
+                "partial_chars": 22,
+                "chat_url": "https://gemini.google.com/app/warm_99",
+                "error": "Timed out mid-stream while Gemini was still generating (t_warm_to)",
+            },
+        ):
+            with self.assertRaises(relay_daemon.RelayDaemonTimeoutError) as w_ctx:
+                relay_daemon.relay_via_warm_pool("t_warm_to", "hello", timeout=45)
+        self.assertIsInstance(w_ctx.exception, web_relay.WebRelayTimeoutError)
+        self.assertEqual(w_ctx.exception.partial_md, "Warm pool partial text")
+        self.assertEqual(w_ctx.exception.chat_url, "https://gemini.google.com/app/warm_99")
+        for hint in ("--timeout 300", "warm_99", "pull-doc", "submit --task-id t_warm_to --clipboard"):
+            self.assertIn(hint, str(w_ctx.exception))
+
+        # 3) bridge.py saves non-empty sanitized partial output to 02_OUTBOX/<taskId>.partial.md on cmd_relay & cmd_run
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            pack_res = self._run_cli([
+                "pack", "--bridge-root", str(root), "--no-sync", "--synthetic",
+                "--type", "research", "--title", "Partial capture test",
+                "--instructions", "Generate long report.",
+            ])
+            task_id = pack_res["taskId"]
+            secret_tok = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+            timeout_exc = web_relay.WebRelayTimeoutError(
+                f"Timed out mid-stream ({task_id}). Retry with --timeout 300; chat_url=https://gemini.google.com/app/c1; pull-doc; submit --clipboard",
+                partial_md=f"## Partial Draft\nToken leaked in response: {secret_tok}\n",
+                partial_chars=65,
+                chat_url="https://gemini.google.com/app/c1",
+                timeout_s=180,
+                task_id=task_id,
+            )
+
+            with mock.patch.object(
+                bridge.web_relay, "relay_via_browser_harness", side_effect=timeout_exc
+            ):
+                err_relay = self._run_cli_err([
+                    "relay", "--bridge-root", str(root), "--no-sync",
+                    "--task-id", task_id, "--mode", "browser-harness",
+                ])
+
+            partial_file = root / "02_OUTBOX" / f"{task_id}.partial.md"
+            self.assertTrue(partial_file.is_file())
+            partial_txt = partial_file.read_text(encoding="utf-8")
+            self.assertIn("## Partial Draft", partial_txt)
+            self.assertNotIn(secret_tok, partial_txt)
+            self.assertIn("https://gemini.google.com/app/c1", partial_txt)
+            self.assertIn(".partial.md", err_relay)
+            self.assertIn("--timeout 300", err_relay)
+
+            # Empty partial_md must NOT create an empty .partial.md file
+            empty_timeout = web_relay.WebRelayTimeoutError(
+                "Timed out empty",
+                partial_md="   ",
+                partial_chars=0,
+                chat_url="https://gemini.google.com/app/c2",
+                timeout_s=180,
+                task_id="empty_case",
+            )
+            with mock.patch.object(
+                bridge.web_relay, "relay_via_browser_harness", side_effect=empty_timeout
+            ):
+                with self.assertRaises(bridge.BridgeTimeoutError):
+                    bridge._execute_fast_run_spec(
+                        root=root,
+                        remote="gdrive:TEST",
+                        sync=False,
+                        async_sync=False,
+                        task_type="research",
+                        title="Empty partial",
+                        instructions="Hello",
+                        mode="browser-harness",
+                        synthetic=True,
+                    )
+            self.assertEqual(list((root / "02_OUTBOX").glob("*.partial.md")), [partial_file])
 
 
 if __name__ == "__main__":

@@ -500,6 +500,50 @@ class WebRelayUploadError(WebRelayError):
     """Raised when attachment preparation, file input selection, or preview settle fails."""
 
 
+class WebRelayTimeoutError(WebRelayError):
+    """Raised when a Web Gemini relay times out (optionally carrying partial generated Markdown)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_md: str = "",
+        partial_chars: Optional[int] = None,
+        chat_url: str = "",
+        timeout_s: Optional[int] = None,
+        task_id: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.partial_md = str(partial_md or "")
+        self.partial_chars = (
+            int(partial_chars) if partial_chars is not None else len(self.partial_md)
+        )
+        self.chat_url = str(chat_url or "")
+        self.timeout_s = int(timeout_s) if timeout_s is not None else None
+        self.task_id = str(task_id or "")
+
+
+def _format_timeout_recovery_hint(
+    *,
+    base_msg: str,
+    task_id: str,
+    timeout_s: int,
+    chat_url: str = "",
+    partial_chars: int = 0,
+) -> str:
+    parts = [base_msg.rstrip(".")]
+    if partial_chars > 0:
+        parts.append(f"Captured {partial_chars} chars of partial Markdown")
+    safe_url = redact_ws_url(chat_url) if chat_url else ""
+    parts.append(f"chat_url={safe_url or '<unavailable>'}")
+    parts.append(f"Retry with --timeout 300 (current {int(timeout_s)}s)")
+    parts.append(
+        f"or recover without rerunning via `agy-bridge pull-doc --task-id {task_id} --latest --collect` "
+        f"or Copy + `agy-bridge submit --task-id {task_id} --clipboard && agy-bridge collect --task-id {task_id}`"
+    )
+    return ". ".join(parts) + "."
+
+
 @dataclass(frozen=True)
 class DevToolsActivePort:
     """Validated Chrome DevToolsActivePort descriptor."""
@@ -1446,13 +1490,17 @@ def browser_status(
         timeout=DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS,
     )
     cdp_reachable = bool(cdp_version is not None or existing_chrome.get("reachable"))
-    harness = BROWSER_HARNESS_PATH.expanduser()
+    harness_bin = _resolve_browser_harness_bin()
+    harness = harness_bin or BROWSER_HARNESS_PATH.expanduser()
+    harness_exists = harness.exists()
+    harness_exec = harness.is_file() and os.access(harness, os.X_OK)
     harness_status = get_browser_harness_status(require_existing_daemon=False)
     pw_avail = _playwright_available()
     dedicated_pids = _find_dedicated_chrome_pids(prof, root_only=True)
 
     gemini_logged_in = False
     login_required = False
+    gemini_login_checked = False
     check_error: Optional[str] = None
 
     # Only run Playwright page probe when HTTP /json/version is 200 OK (dedicated Chrome or explicit 9222).
@@ -1473,6 +1521,7 @@ def browser_status(
                             if auth_reason:
                                 login_required = True
                                 gemini_logged_in = False
+                                gemini_login_checked = True
                                 check_error = auth_reason
                             else:
                                 editor_found = False
@@ -1490,6 +1539,7 @@ def browser_status(
                                         continue
                                 gemini_logged_in = editor_found
                                 login_required = not editor_found
+                                gemini_login_checked = True
                         finally:
                             try:
                                 page.close()
@@ -1503,21 +1553,38 @@ def browser_status(
         except Exception as exc:
             check_error = redact_ws_url(str(exc))
 
+    if gemini_login_checked:
+        gemini_login_state = "logged_in" if gemini_logged_in else "login_required"
+    else:
+        gemini_login_state = "unprobed_existing_chrome"
+
     ego_bin = _resolve_ego_browser_bin()
     ego_exists = bool(ego_bin and ego_bin.exists())
     ego_exec = bool(ego_bin and ego_bin.is_file() and os.access(ego_bin, os.X_OK))
 
+    ready_for_relay = bool(
+        harness_status.get("ready_for_relay")
+        if "ready_for_relay" in harness_status
+        else harness_status.get("browser_ready")
+    )
     authorization_required = bool(
-        existing_chrome.get("state") == "permission_blocked"
-        or harness_status.get("permission_blocked")
-        or (existing_chrome.get("state") == "ws_available" and not harness_status.get("browser_ready"))
+        not ready_for_relay
+        and (
+            existing_chrome.get("state") == "permission_blocked"
+            or harness_status.get("permission_blocked")
+            or (existing_chrome.get("state") == "ws_available" and not harness_status.get("browser_ready"))
+        )
     )
 
     if authorization_required:
         recommended_action = "Run: agy-bridge browser connect --wait-allow 60"
         next_action = recommended_action
-    elif harness_status.get("browser_ready"):
-        recommended_action = "Ready for automated relay: agy-bridge relay --task-id <taskId> --mode auto"
+    elif ready_for_relay:
+        recommended_action = (
+            "Ready for automated relay (existing Chrome): "
+            "agy-bridge relay --task-id <taskId> --mode auto "
+            "(or agy-bridge run --reuse-existing --no-launch --title \"Smoke\" --instructions \"...\")"
+        )
         next_action = recommended_action
     elif not cdp_reachable:
         next_action = (
@@ -1569,8 +1636,8 @@ def browser_status(
         },
         "browser_harness": {
             "path": str(harness),
-            "exists": harness.exists(),
-            "executable": harness.is_file() and os.access(harness, os.X_OK),
+            "exists": harness_exists,
+            "executable": harness_exec,
         },
         "browser_harness_status": harness_status,
         "ego_browser": {
@@ -1580,6 +1647,8 @@ def browser_status(
         },
         "playwright_available": pw_avail,
         "gemini_logged_in": gemini_logged_in,
+        "gemini_login_checked": gemini_login_checked,
+        "gemini_login_state": gemini_login_state,
         "login_required": login_required,
         "authorization_required": authorization_required,
         "check_error": check_error,
@@ -2113,14 +2182,67 @@ def relay_via_web_gemini(
                             time.sleep(1.0)
 
                         if timed_out and _is_stop_button_visible(page):
-                            raise WebRelayError(
-                                f"Timed out mid-stream while Gemini was still generating ({task_id})"
+                            partial_md = (
+                                _extract_latest_response_markdown(
+                                    page,
+                                    response_selectors,
+                                    min_index=initial_count,
+                                )
+                                or last_md
+                                or ""
+                            ).strip()
+                            chat_url = ""
+                            try:
+                                chat_url = redact_ws_url(str(getattr(page, "url", "") or "").strip()) or ""
+                            except Exception:
+                                chat_url = ""
+                            err_msg = _format_timeout_recovery_hint(
+                                base_msg=f"Timed out mid-stream while Gemini was still generating ({task_id})",
+                                task_id=task_id,
+                                timeout_s=int(timeout),
+                                chat_url=chat_url,
+                                partial_chars=len(partial_md),
+                            )
+                            raise WebRelayTimeoutError(
+                                err_msg,
+                                partial_md=partial_md,
+                                partial_chars=len(partial_md),
+                                chat_url=chat_url,
+                                timeout_s=int(timeout),
+                                task_id=task_id,
                             )
 
                         if not last_md:
-                            raise WebRelayError(
-                                f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})"
-                            )
+                            partial_md = (
+                                _extract_latest_response_markdown(
+                                    page,
+                                    response_selectors,
+                                    min_index=initial_count,
+                                )
+                                or ""
+                            ).strip()
+                            if not partial_md:
+                                chat_url = ""
+                                try:
+                                    chat_url = redact_ws_url(str(getattr(page, "url", "") or "").strip()) or ""
+                                except Exception:
+                                    chat_url = ""
+                                err_msg = _format_timeout_recovery_hint(
+                                    base_msg=f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})",
+                                    task_id=task_id,
+                                    timeout_s=int(timeout),
+                                    chat_url=chat_url,
+                                    partial_chars=0,
+                                )
+                                raise WebRelayTimeoutError(
+                                    err_msg,
+                                    partial_md="",
+                                    partial_chars=0,
+                                    chat_url=chat_url,
+                                    timeout_s=int(timeout),
+                                    task_id=task_id,
+                                )
+                            last_md = partial_md
 
                         latency_s = max(0.0, time.monotonic() - started_at)
                         return {
@@ -2180,6 +2302,8 @@ def get_browser_harness_status(require_existing_daemon: bool = False) -> Dict[st
         return {
             "installed": False,
             "daemon_alive": False,
+            "tab_attached": False,
+            "ready_for_relay": False,
             "browser_ready": False,
             "chrome_running": False,
             "permission_blocked": False,
@@ -2202,6 +2326,8 @@ def get_browser_harness_status(require_existing_daemon: bool = False) -> Dict[st
         return {
             "installed": True,
             "daemon_alive": False,
+            "tab_attached": False,
+            "ready_for_relay": False,
             "browser_ready": False,
             "chrome_running": False,
             "permission_blocked": False,
@@ -2225,6 +2351,8 @@ def get_browser_harness_status(require_existing_daemon: bool = False) -> Dict[st
         return {
             "installed": True,
             "daemon_alive": False,
+            "tab_attached": False,
+            "ready_for_relay": False,
             "browser_ready": False,
             "chrome_running": False,
             "permission_blocked": False,
@@ -2235,7 +2363,7 @@ def get_browser_harness_status(require_existing_daemon: bool = False) -> Dict[st
 
     daemon_info = data.get("daemon") if isinstance(data.get("daemon"), dict) else {}
     daemon_alive = bool(daemon_info.get("alive"))
-    browser_ready = bool(daemon_info.get("browser_ready"))
+    tab_attached = bool(daemon_info.get("browser_ready"))
     chrome_running = bool(data.get("chrome_running"))
     detail = str(data.get("detail") or (proc.stderr or "").strip() or "")[:300]
     permission_blocked = bool(
@@ -2243,13 +2371,28 @@ def get_browser_harness_status(require_existing_daemon: bool = False) -> Dict[st
         or ("403" in detail)
         or ("allow" in detail.lower() and "permission" in detail.lower())
     )
+    ready_for_relay = bool(
+        tab_attached
+        or (
+            daemon_alive
+            and chrome_running
+            and not permission_blocked
+            and "awaiting" not in detail.lower()
+        )
+    )
+    browser_ready = ready_for_relay
     usable = bool(daemon_alive or chrome_running)
-    needs_connect = bool(usable and not browser_ready)
+    needs_connect = bool(usable and not ready_for_relay)
     if not detail:
-        detail = f"daemon_alive={daemon_alive}, browser_ready={browser_ready}, chrome_running={chrome_running}"
+        detail = (
+            f"daemon_alive={daemon_alive}, tab_attached={tab_attached}, "
+            f"ready_for_relay={ready_for_relay}, chrome_running={chrome_running}"
+        )
     return {
         "installed": True,
         "daemon_alive": daemon_alive,
+        "tab_attached": tab_attached,
+        "ready_for_relay": ready_for_relay,
         "browser_ready": browser_ready,
         "chrome_running": chrome_running,
         "permission_blocked": permission_blocked,
@@ -2863,29 +3006,75 @@ try:
                 if stop_now:
                     mid_stream_timeout = True
 
+            def _extract_current_md():
+                extract_arg = json.dumps({"selectors": RESPONSE_SELECTORS, "minIndex": initial_count})
+                extract_expr = "(() => { const fn = (" + EXTRACT_JS_FN + "); const md = fn(" + extract_arg + ") || ''; window.__agyResp = md; return md.length; })()"
+                total_len = int(js(extract_expr) or 0)
+                if total_len <= 0:
+                    return ""
+                chunks = []
+                for off in range(0, total_len, CHUNK_SIZE):
+                    chunks.append(js("window.__agyResp.slice(" + str(off) + ", " + str(off + CHUNK_SIZE) + ")") or "")
+                try:
+                    js("delete window.__agyResp")
+                except Exception:
+                    pass
+                return "".join(chunks).strip()
+
+            def _current_chat_url():
+                try:
+                    return str(js("location.href") or "").strip()
+                except Exception:
+                    return ""
+
             if upstream_error:
                 idx = actual_idx + 1
                 continue
             if mid_stream_timeout:
-                _emit({"ok": False, "auth_error": False, "upload_error": False, "error": "Timed out mid-stream while Gemini was still generating (" + TASK_ID + ")"})
+                partial_md = ""
+                try:
+                    partial_md = _extract_current_md()
+                except Exception:
+                    partial_md = ""
+                chat_url = _current_chat_url()
+                _emit({
+                    "ok": False,
+                    "auth_error": False,
+                    "upload_error": False,
+                    "timeout_error": True,
+                    "partial_md": partial_md,
+                    "partial_chars": len(partial_md),
+                    "chat_url": chat_url,
+                    "error": (
+                        "Timed out mid-stream while Gemini was still generating (" + TASK_ID + "). "
+                        "Retry with --timeout 300; chat_url=" + (chat_url or "<unavailable>") + ". "
+                        "Recover via `agy-bridge pull-doc --task-id " + TASK_ID + " --latest --collect` "
+                        "or Copy + `agy-bridge submit --task-id " + TASK_ID + " --clipboard && agy-bridge collect --task-id " + TASK_ID + "`."
+                    ),
+                })
                 final_result = None
                 break
 
-            extract_arg = json.dumps({"selectors": RESPONSE_SELECTORS, "minIndex": initial_count})
-            extract_expr = "(() => { const fn = (" + EXTRACT_JS_FN + "); const md = fn(" + extract_arg + ") || ''; window.__agyResp = md; return md.length; })()"
-            total_len = int(js(extract_expr) or 0)
-            if total_len <= 0:
-                _emit({"ok": False, "auth_error": False, "upload_error": False, "error": "Timed out waiting for Gemini response via browser-harness (" + TASK_ID + ")"})
+            result_md = _extract_current_md()
+            chat_url = _current_chat_url()
+            if not result_md:
+                _emit({
+                    "ok": False,
+                    "auth_error": False,
+                    "upload_error": False,
+                    "timeout_error": True,
+                    "partial_md": "",
+                    "partial_chars": 0,
+                    "chat_url": chat_url,
+                    "error": (
+                        "Timed out waiting for Gemini response via browser-harness (" + TASK_ID + "). "
+                        "Retry with --timeout 300; chat_url=" + (chat_url or "<unavailable>") + ". "
+                        "Recover via `agy-bridge pull-doc --task-id " + TASK_ID + " --latest --collect` "
+                        "or `agy-bridge submit --task-id " + TASK_ID + " --clipboard && agy-bridge collect --task-id " + TASK_ID + "`."
+                    ),
+                })
                 final_result = None
                 break
-            chunks = []
-            for off in range(0, total_len, CHUNK_SIZE):
-                chunks.append(js("window.__agyResp.slice(" + str(off) + ", " + str(off + CHUNK_SIZE) + ")") or "")
-            try:
-                js("delete window.__agyResp")
-            except Exception:
-                pass
-            result_md = "".join(chunks).strip()
             final_result = {
                 "ok": True,
                 "result_md": result_md,
@@ -2893,6 +3082,7 @@ try:
                 "fallback_used": fallback_used,
                 "latency_s": round(max(0.0, time.monotonic() - started), 3),
                 "gemini_account_prefix": account_prefix,
+                "chat_url": chat_url,
             }
             break
 
@@ -3037,8 +3227,18 @@ def relay_via_browser_harness(
                 env=detect_display_env(),
             )
         except subprocess.TimeoutExpired as exc:
-            raise WebRelayError(
-                f"browser-harness subprocess timed out after {sub_timeout}s ({task_id})"
+            err_msg = _format_timeout_recovery_hint(
+                base_msg=f"browser-harness subprocess timed out after {sub_timeout}s ({task_id})",
+                task_id=task_id,
+                timeout_s=int(timeout),
+            )
+            raise WebRelayTimeoutError(
+                err_msg,
+                partial_md="",
+                partial_chars=0,
+                chat_url="",
+                timeout_s=int(timeout),
+                task_id=task_id,
             ) from exc
         except OSError as exc:
             raise WebRelayError(f"Failed to execute browser-harness: {exc}") from exc
@@ -3054,6 +3254,26 @@ def relay_via_browser_harness(
                 raise WebRelayAuthError(err_msg)
             if parsed.get("upload_error"):
                 raise WebRelayUploadError(err_msg)
+            if parsed.get("timeout_error") or "timed out" in err_msg.lower():
+                partial_md = str(parsed.get("partial_md") or "").strip()
+                partial_chars = int(parsed.get("partial_chars") or len(partial_md))
+                chat_url = redact_ws_url(str(parsed.get("chat_url") or "")) or ""
+                if "--timeout 300" not in err_msg or "pull-doc" not in err_msg or "submit --clipboard" not in err_msg:
+                    err_msg = _format_timeout_recovery_hint(
+                        base_msg=err_msg,
+                        task_id=task_id,
+                        timeout_s=int(timeout),
+                        chat_url=chat_url,
+                        partial_chars=partial_chars,
+                    )
+                raise WebRelayTimeoutError(
+                    err_msg,
+                    partial_md=partial_md,
+                    partial_chars=partial_chars,
+                    chat_url=chat_url,
+                    timeout_s=int(timeout),
+                    task_id=task_id,
+                )
             raise WebRelayError(err_msg)
 
         result_md = str(parsed.get("result_md") or "").strip()
@@ -4083,13 +4303,33 @@ try {
         continue;
       }
       if (midStreamTimeout) {
+        let partialMd = "";
+        try {
+          partialMd = await page.evaluate(
+            ({ fnSrc, selectors, minIdx }) => {
+              const fn = eval("(" + fnSrc + ")");
+              return (fn({ selectors, minIndex: minIdx }) || "").trim();
+            },
+            { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: initialCount }
+          );
+        } catch (_e) {}
+        let chatUrl = "";
+        try {
+          chatUrl = await Promise.resolve(page.url()).catch(() => "");
+        } catch (_e) {}
         emit({
           ok: false,
           auth_error: false,
+          timeout_error: true,
+          partial_md: partialMd,
+          partial_chars: partialMd.length,
+          chat_url: chatUrl,
           error:
             "Timed out mid-stream while Gemini was still generating (" +
             TASK_ID +
-            "). If Web Gemini finished in Chrome, recover without rerunning via `agy-bridge pull-doc --task-id " +
+            "). Retry with --timeout 300; chat_url=" +
+            (chatUrl || "<unavailable>") +
+            ". If Web Gemini finished in Chrome, recover without rerunning via `agy-bridge pull-doc --task-id " +
             TASK_ID +
             " --latest --collect` or Copy + `agy-bridge submit --task-id " +
             TASK_ID +
@@ -4112,7 +4352,30 @@ try {
       const savedAssets = await saveGeneratedAssets(page, initialCount, ASSETS_OUT_DIR);
       const tExtractEnd = Date.now();
       if (!resultMd && !savedAssets.length) {
-        emit({ ok: false, auth_error: false, error: "Timed out waiting for Gemini response via ego-browser (" + TASK_ID + ")" });
+        let chatUrl = "";
+        try {
+          chatUrl = await Promise.resolve(page.url()).catch(() => "");
+        } catch (_e) {}
+        emit({
+          ok: false,
+          auth_error: false,
+          timeout_error: true,
+          partial_md: "",
+          partial_chars: 0,
+          chat_url: chatUrl,
+          error:
+            "Timed out waiting for Gemini response via ego-browser (" +
+            TASK_ID +
+            "). Retry with --timeout 300; chat_url=" +
+            (chatUrl || "<unavailable>") +
+            ". Recover via `agy-bridge pull-doc --task-id " +
+            TASK_ID +
+            " --latest --collect` or `agy-bridge submit --task-id " +
+            TASK_ID +
+            " --clipboard && agy-bridge collect --task-id " +
+            TASK_ID +
+            "`.",
+        });
         finalResult = null;
         break;
       }
@@ -4266,8 +4529,18 @@ def relay_via_ego_browser(
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            raise WebRelayError(
-                f"ego-browser subprocess timed out after {sub_timeout}s ({task_id})"
+            err_msg = _format_timeout_recovery_hint(
+                base_msg=f"ego-browser subprocess timed out after {sub_timeout}s ({task_id})",
+                task_id=task_id,
+                timeout_s=int(timeout),
+            )
+            raise WebRelayTimeoutError(
+                err_msg,
+                partial_md="",
+                partial_chars=0,
+                chat_url="",
+                timeout_s=int(timeout),
+                task_id=task_id,
             ) from exc
         except OSError as exc:
             raise WebRelayError(f"Failed to execute ego-browser: {exc}") from exc
@@ -4284,6 +4557,26 @@ def relay_via_ego_browser(
                 raise WebRelayAuthError(err_msg)
             if parsed.get("upload_error"):
                 raise WebRelayUploadError(err_msg)
+            if parsed.get("timeout_error") or "timed out" in err_msg.lower():
+                partial_md = str(parsed.get("partial_md") or "").strip()
+                partial_chars = int(parsed.get("partial_chars") or len(partial_md))
+                chat_url = redact_ws_url(str(parsed.get("chat_url") or "")) or ""
+                if "--timeout 300" not in err_msg or "pull-doc" not in err_msg or "submit --clipboard" not in err_msg:
+                    err_msg = _format_timeout_recovery_hint(
+                        base_msg=err_msg,
+                        task_id=task_id,
+                        timeout_s=int(timeout),
+                        chat_url=chat_url,
+                        partial_chars=partial_chars,
+                    )
+                raise WebRelayTimeoutError(
+                    err_msg,
+                    partial_md=partial_md,
+                    partial_chars=partial_chars,
+                    chat_url=chat_url,
+                    timeout_s=int(timeout),
+                    task_id=task_id,
+                )
             raise WebRelayError(err_msg)
 
         result_md = str(parsed.get("result_md") or "").strip()
