@@ -59,7 +59,7 @@ VALID_MODES = ("off", "shadow", "advisory", "enforce")
 
 EXEMPT_ENV_VARS = (
     "AGY_DISABLE_BRIDGE_GUARD_HOOK",
-    "AGYD_INTERNAL_CALL",
+    "AGY_BRIDGE_INTERNAL_CALL",
     "AGY_CICD_WATCHDOG_ACTIVE",
 )
 
@@ -1039,23 +1039,43 @@ def _probe_tcp_loopback(port: int, timeout: float = 0.25) -> bool:
                 pass
 
 
-def _probe_devtools_active_port() -> Dict[str, Any]:
+def _devtools_active_port_candidates() -> List[str]:
     override = os.environ.get("AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT", "").strip()
     if override:
-        target = os.path.expanduser(override)
-    elif sys.platform == "darwin":
-        target = os.path.join(
-            _home_dir(),
-            "Library",
-            "Application Support",
-            "Google",
-            "Chrome",
-            "DevToolsActivePort",
+        return [os.path.expanduser(override)]
+    home = _home_dir()
+    if sys.platform == "darwin":
+        app_support = os.path.join(home, "Library", "Application Support")
+        return [
+            os.path.join(app_support, "Google", "Chrome", "DevToolsActivePort"),
+            os.path.join(app_support, "Google", "Chrome Canary", "DevToolsActivePort"),
+            os.path.join(app_support, "Google", "Chrome Beta", "DevToolsActivePort"),
+            os.path.join(app_support, "Chromium", "DevToolsActivePort"),
+            os.path.join(app_support, "BraveSoftware", "Brave-Browser", "DevToolsActivePort"),
+        ]
+    cfg = os.path.join(home, ".config")
+    cands = [
+        os.path.join(cfg, "google-chrome", "DevToolsActivePort"),
+        os.path.join(cfg, "google-chrome-beta", "DevToolsActivePort"),
+        os.path.join(cfg, "google-chrome-unstable", "DevToolsActivePort"),
+        os.path.join(cfg, "chromium", "DevToolsActivePort"),
+        os.path.join(home, "snap", "chromium", "common", "chromium", "DevToolsActivePort"),
+        os.path.join(cfg, "BraveSoftware", "Brave-Browser", "DevToolsActivePort"),
+    ]
+    if os.path.isdir("/mnt/c/Users"):
+        import glob
+
+        cands.extend(
+            sorted(
+                glob.glob(
+                    "/mnt/c/Users/*/AppData/Local/Google/Chrome/User Data/DevToolsActivePort"
+                )
+            )
         )
-    else:
-        target = os.path.join(_home_dir(), ".config", "google-chrome", "DevToolsActivePort")
-    if not os.path.isfile(target):
-        return {"present": False, "valid": False, "reachable": False, "port": None}
+    return cands
+
+
+def _parse_devtools_active_port_file(target: str) -> Dict[str, Any]:
     try:
         with open(target, "rb") as fh:
             raw = fh.read(4096)
@@ -1076,6 +1096,19 @@ def _probe_devtools_active_port() -> Dict[str, Any]:
         return {"present": True, "valid": True, "reachable": reachable, "port": port}
     except Exception:
         return {"present": True, "valid": False, "reachable": False, "port": None}
+
+
+def _probe_devtools_active_port() -> Dict[str, Any]:
+    first_present: Optional[Dict[str, Any]] = None
+    for target in _devtools_active_port_candidates():
+        if not os.path.isfile(target):
+            continue
+        res = _parse_devtools_active_port_file(target)
+        if res["valid"] and res["reachable"]:
+            return res
+        if first_present is None:
+            first_present = res
+    return first_present or {"present": False, "valid": False, "reachable": False, "port": None}
 
 
 def _probe_ego_browser() -> Dict[str, Any]:
@@ -1130,6 +1163,23 @@ def _probe_browser_harness() -> Dict[str, Any]:
                     except OSError:
                         continue
         except OSError:
+            pass
+    else:
+        import subprocess
+
+        try:
+            proc = subprocess.run(
+                ["ps", "-ax", "-o", "command="],
+                capture_output=True,
+                text=True,
+                timeout=0.5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                low = (proc.stdout or "").lower()
+                if "browser-harness" in low or "browser_harness" in low:
+                    running = True
+        except Exception:
             pass
 
     ipc_present = False
