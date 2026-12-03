@@ -198,7 +198,7 @@ class AutopilotConfigAndSafetyGateTests(_IsolatedEnvMixin, unittest.TestCase):
 
         unsafe_cases = [
             ("帮我分析一下 bridge.py 的并发问题", "everyday", "references_local_context"),
-            ("对比一下 /Users/markus/foo.py 和 bar.py 的优缺点", "everyday", "references_local_context"),
+            ("对比一下 /Users/alice/foo.py 和 bar.py 的优缺点", "everyday", "references_local_context"),
             ("总结一下当前仓库的架构设计", "everyday", "references_local_context"),
             ("帮我对比一下这个文件的实现方案", "everyday", "references_local_context"),
             ("Compare API_KEY=sk-1234567890abcdefghijklmnop pros and cons", "everyday", "possible_inline_secret"),
@@ -789,6 +789,50 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertEqual(done_rec["status"], "done")
         self.assertEqual(done_rec["task_id"], "worker-task-789")
         self.assertIsNotNone(done_rec["elapsed_ms"])
+
+    def test_guard_macos_probes_multibrowser_and_exempt_env_scrub(self) -> None:
+        guard = _load_guard_module()
+        self.assertIn("AGY_BRIDGE_INTERNAL_CALL", guard.EXEMPT_ENV_VARS)
+        self.assertNotIn("AGYD_INTERNAL_CALL", guard.EXEMPT_ENV_VARS)
+
+        # Multi-browser DevToolsActivePort discovery on macOS & Linux/WSL
+        fake_home = self.tmp_root / "probe_home"
+        chromium_dtp = fake_home / "Library" / "Application Support" / "Chromium" / "DevToolsActivePort"
+        chromium_dtp.parent.mkdir(parents=True, exist_ok=True)
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        chromium_dtp.write_text(f"{port}\n/devtools/browser/mac-chromium\n", encoding="utf-8")
+        try:
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}, clear=False):
+                os.environ.pop("AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT", None)
+                with mock.patch.object(guard.sys, "platform", "darwin"):
+                    cands = guard._devtools_active_port_candidates()
+                    self.assertTrue(any("Chromium/DevToolsActivePort" in c for c in cands))
+                    self.assertTrue(any("BraveSoftware" in c for c in cands))
+                    res = guard._probe_devtools_active_port()
+                    self.assertTrue(res["present"])
+                    self.assertTrue(res["valid"])
+                    self.assertTrue(res["reachable"])
+                    self.assertEqual(res["port"], port)
+        finally:
+            srv.close()
+
+        # macOS ps -ax fallback when /proc does not exist
+        orig_isdir = os.path.isdir
+
+        def _fake_isdir(p: Any) -> bool:
+            if str(p) == "/proc":
+                return False
+            return orig_isdir(p)
+
+        fake_ps = mock.MagicMock(returncode=0, stdout="/usr/bin/python3 browser-harness --daemon\n")
+        with mock.patch("os.path.isdir", side_effect=_fake_isdir):
+            with mock.patch("subprocess.run", return_value=fake_ps) as spy_run:
+                bh = guard._probe_browser_harness()
+                self.assertTrue(bh["running"])
+                spy_run.assert_called_once()
 
 
 if __name__ == "__main__":

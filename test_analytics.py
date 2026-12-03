@@ -587,7 +587,7 @@ class TestExportersAndSystemd(unittest.TestCase):
                     event_type="relay",
                     task_id="task_x1",
                     task_type="research",
-                    repo_name="/home/dev/workspace/tier-iv-if",
+                    repo_name="/home/dev/workspace/sample-project",
                     channel="local-llm",
                     web_model="Qwen3.5-4B",
                     raw_input_tokens_est=12000,
