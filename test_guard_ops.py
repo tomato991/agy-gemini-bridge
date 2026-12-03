@@ -44,9 +44,18 @@ class GuardOpsTestCase(unittest.TestCase):
                 "AGY_BRIDGE_TELEMETRY_DIR",
                 "AGY_BRIDGE_GUARD_MODE",
                 "AGY_GUARD_FUNNEL_MAX_BYTES",
+                "AGY_BRIDGE_AUTO_WARM",
+                "AGY_BRIDGE_BROWSER_POLICY",
+                "AGY_BRIDGE_NO_LAUNCH",
+                "AGY_BRIDGE_RELAY_SOCK",
+                "AGY_BRIDGE_JOBS_DIR",
             )
         }
         self._clean_env["HOME"] = str(self.home_dir)
+        self._clean_env["AGY_BRIDGE_AUTO_WARM"] = "0"
+        self._clean_env["AGY_BRIDGE_BROWSER_POLICY"] = "existing-only"
+        self._clean_env["AGY_BRIDGE_RELAY_SOCK"] = str(self.tmp_path / "relay.sock")
+        self._clean_env["AGY_BRIDGE_JOBS_DIR"] = str(self.tmp_path / "jobs")
         self._env_patch = mock.patch.dict(os.environ, self._clean_env, clear=True)
         self._env_patch.start()
 
@@ -465,6 +474,51 @@ class GuardOpsTestCase(unittest.TestCase):
         self.assertGreaterEqual(tp_heavy["score"], 3)
         tp_light = guard_ops.guard_test_prompt("Fix typo on line 12 of src/cli.mjs")
         self.assertFalse(tp_light["would_nudge"])
+
+    def test_browser_policy_cli_and_guard_install_zero_popen_regression(self) -> None:
+        self.assertEqual(guard_ops.GUARD_OPS_VERSION, "2.6.0")
+
+        parser = argparse.ArgumentParser(prog="agy-bridge")
+        sub = parser.add_subparsers(dest="subcommand", required=True)
+        guard_ops.register_guard_subparser(sub)
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGY_BRIDGE_AUTO_WARM", None)
+            os.environ.pop("AGY_BRIDGE_BROWSER_POLICY", None)
+            os.environ.pop("AGY_BRIDGE_NO_LAUNCH", None)
+
+            # Even if browser_policy="warm-pool" and AGY_BRIDGE_AUTO_WARM is unset,
+            # guard_install() MUST run its SessionStart warmup with AGY_BRIDGE_AUTO_WARM=0
+            # and spawn ZERO daemon/ego-browser subprocesses.
+            with mock.patch("subprocess.Popen") as spy_popen:
+                inst = guard_ops.guard_install(
+                    mode="advisory",
+                    browser_policy="warm-pool",
+                    workspace=str(self.ws_one),
+                )
+                self.assertEqual(inst["status"], "OK")
+                self.assertEqual(spy_popen.call_count, 0, f"guard_install spawned subprocesses: {spy_popen.call_args_list}")
+
+            # CLI: agy-bridge guard browser-policy <existing-only|existing-first|warm-pool>
+            for policy, expected_warm, expected_no_launch in (
+                ("existing-only", False, True),
+                ("existing-first", False, False),
+                ("warm-pool", True, False),
+            ):
+                args_bp = parser.parse_args(["guard", "browser-policy", policy])
+                res_bp = guard_ops.dispatch_guard_args(args_bp)
+                self.assertEqual(res_bp["status"], "OK")
+                self.assertEqual(res_bp["browser_policy"], policy)
+                self.assertEqual(res_bp["auto_warm_daemon"], expected_warm)
+                self.assertEqual(res_bp["no_launch"], expected_no_launch)
+
+                st = guard_ops.guard_status(workspace=str(self.ws_one))
+                self.assertEqual(st["browser_policy"], policy)
+                self.assertEqual(st["auto_warm_daemon"], expected_warm)
+                self.assertEqual(st["no_launch"], expected_no_launch)
+
+            with self.assertRaises(guard_ops.GuardOpsError):
+                guard_ops.guard_set_browser_policy("not-a-valid-policy")
 
 
 if __name__ == "__main__":

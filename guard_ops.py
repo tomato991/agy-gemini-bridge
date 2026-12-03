@@ -26,14 +26,17 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 import analytics  # noqa: E402
+import autopilot  # noqa: E402
 
-GUARD_OPS_VERSION = "2.4.0"
+GUARD_OPS_VERSION = "2.6.0"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_FUNNEL_MAX_BYTES = 5 * 1024 * 1024
 ENV_CACHE_TTL_SECONDS = 120
 VALID_MODES = ("off", "shadow", "advisory", "enforce")
 DEFAULT_MODE = "shadow"
+VALID_BROWSER_POLICIES = autopilot.VALID_BROWSER_POLICIES
+DEFAULT_BROWSER_POLICY = autopilot.DEFAULT_BROWSER_POLICY
 
 PLUGIN_INSTALL_REL = Path(".gemini") / "config" / "plugins" / "agy-gemini-bridge"
 SKILL_INSTALL_MODERN_REL = Path(".agents") / "skills" / "agy-gemini-bridge"
@@ -202,9 +205,24 @@ def _read_guard_config_state() -> Dict[str, Any]:
         effective_mode = DEFAULT_MODE
         config_source = "default"
 
+    eff_bp = autopilot.resolve_browser_policy(cfg=config_data, env=os.environ)
+    eff_no_launch = autopilot.effective_no_launch(cfg=config_data, env=os.environ)
+    if isinstance(config_data, dict) and "auto_warm_daemon" in config_data and config_data["auto_warm_daemon"] is not None:
+        eff_auto_warm = bool(config_data["auto_warm_daemon"])
+    else:
+        eff_auto_warm = eff_bp == "warm-pool"
+    env_warm = autopilot._env_bool("AGY_BRIDGE_AUTO_WARM")
+    if env_warm is not None:
+        eff_auto_warm = env_warm
+    if eff_no_launch:
+        eff_auto_warm = False
+
     return {
         "effective_mode": effective_mode,
         "config_source": config_source,
+        "browser_policy": eff_bp,
+        "no_launch": eff_no_launch,
+        "auto_warm_daemon": eff_auto_warm,
         "guard_config_path": str(cfg_path),
         "guard_config_exists": exists,
         "guard_config_valid": config_valid,
@@ -518,6 +536,9 @@ def guard_status(
         "status": "OK" if healthy else "DEGRADED",
         "guard_ops_version": GUARD_OPS_VERSION,
         "effective_mode": cfg["effective_mode"],
+        "browser_policy": cfg["browser_policy"],
+        "no_launch": cfg["no_launch"],
+        "auto_warm_daemon": cfg["auto_warm_daemon"],
         "everyday_auto": everyday_auto,
         "config_source": cfg["config_source"],
         "guard_config_path": cfg["guard_config_path"],
@@ -616,30 +637,10 @@ def guard_funnel(
     return out
 
 
-def guard_set_mode(mode: str, *, yes: bool = False) -> Dict[str, Any]:
-    """Atomically update mode in ~/.config/agy-gemini-bridge/guard.json.
-
-    - Enabling global 'enforce' requires yes=True.
-    - Corrupted guard.json is never silently overwritten.
-    - Unknown fields in existing guard.json are preserved.
-    - Writes via mkstemp + chmod(0o600) + os.replace.
-    """
-    mode_clean = str(mode or "").strip().lower()
-    if mode_clean not in VALID_MODES:
-        raise GuardOpsError(
-            f"Invalid guard mode {mode!r}; expected one of: {', '.join(VALID_MODES)}."
-        )
-
-    if mode_clean == "enforce" and not yes:
-        raise GuardOpsError(
-            "Refusing to enable global 'enforce' mode without explicit --yes confirmation. "
-            "guard.json applies globally to all workspaces on this machine."
-        )
-
+def _update_guard_config_json(mutator: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Atomically read, validate, mutate, and write ~/.config/agy-gemini-bridge/guard.json."""
     cfg_path = guard_config_path()
     existing_data: Dict[str, Any] = {}
-    previous_mode: Optional[str] = None
-
     if os.path.lexists(cfg_path):
         try:
             with open(cfg_path, "r", encoding="utf-8") as fh:
@@ -655,11 +656,9 @@ def guard_set_mode(mode: str, *, yes: bool = False) -> Dict[str, Any]:
                 f"got {type(parsed).__name__}"
             )
         existing_data = dict(parsed)
-        if "mode" in existing_data and existing_data["mode"] is not None:
-            previous_mode = str(existing_data["mode"]).strip().lower()
 
     updated = dict(existing_data)
-    updated["mode"] = mode_clean
+    mutator(updated, existing_data)
 
     cfg_dir = cfg_path.parent
     os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
@@ -691,6 +690,38 @@ def guard_set_mode(mode: str, *, yes: bool = False) -> Dict[str, Any]:
         raise GuardOpsError(
             f"Failed to write guard config at {cfg_path}: {type(exc).__name__}: {exc}"
         ) from exc
+    return existing_data, updated
+
+
+def guard_set_mode(mode: str, *, yes: bool = False) -> Dict[str, Any]:
+    """Atomically update mode in ~/.config/agy-gemini-bridge/guard.json.
+
+    - Enabling global 'enforce' requires yes=True.
+    - Corrupted guard.json is never silently overwritten.
+    - Unknown fields in existing guard.json are preserved.
+    - Writes via mkstemp + chmod(0o600) + os.replace.
+    """
+    mode_clean = str(mode or "").strip().lower()
+    if mode_clean not in VALID_MODES:
+        raise GuardOpsError(
+            f"Invalid guard mode {mode!r}; expected one of: {', '.join(VALID_MODES)}."
+        )
+
+    if mode_clean == "enforce" and not yes:
+        raise GuardOpsError(
+            "Refusing to enable global 'enforce' mode without explicit --yes confirmation. "
+            "guard.json applies globally to all workspaces on this machine."
+        )
+
+    cfg_path = guard_config_path()
+
+    def _mutate(updated: Dict[str, Any], _existing: Dict[str, Any]) -> None:
+        updated["mode"] = mode_clean
+
+    existing_data, updated = _update_guard_config_json(_mutate)
+    previous_mode: Optional[str] = None
+    if "mode" in existing_data and existing_data["mode"] is not None:
+        previous_mode = str(existing_data["mode"]).strip().lower()
 
     env_mode = os.environ.get("AGY_BRIDGE_GUARD_MODE", "").strip().lower()
     env_override = env_mode if env_mode in VALID_MODES else None
@@ -712,45 +743,48 @@ def guard_set_mode(mode: str, *, yes: bool = False) -> Dict[str, Any]:
 def guard_set_everyday(enabled: bool) -> Dict[str, Any]:
     """Persist everyday_auto (everyday conversation auto-trigger) toggle in guard.json."""
     cfg_path = guard_config_path()
-    existing_data: Dict[str, Any] = {}
-    if os.path.lexists(cfg_path):
-        try:
-            with open(cfg_path, "r", encoding="utf-8") as fh:
-                parsed = json.load(fh)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise GuardOpsError(
-                f"Refusing to overwrite corrupted guard config at {cfg_path}: {type(exc).__name__}: {exc}"
-            ) from exc
-        if not isinstance(parsed, dict):
-            raise GuardOpsError(f"Non-object guard config at {cfg_path}")
-        existing_data = dict(parsed)
 
+    def _mutate(updated: Dict[str, Any], _existing: Dict[str, Any]) -> None:
+        updated["everyday_auto"] = bool(enabled)
+
+    existing_data, _updated = _update_guard_config_json(_mutate)
     previous = existing_data.get("everyday_auto", True)
-    updated = dict(existing_data)
-    updated["everyday_auto"] = bool(enabled)
-    cfg_dir = cfg_path.parent
-    os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
-    encoded = (json.dumps(updated, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_guard_", dir=str(cfg_dir))
-    try:
-        try:
-            os.chmod(tmp_path, 0o600)
-            os.write(fd, encoded)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp_path, cfg_path)
-    except Exception as exc:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise GuardOpsError(f"Failed writing guard.json: {exc}") from exc
     return {
         "status": "OK",
         "guard_config_path": str(cfg_path),
         "previous_everyday_auto": bool(previous),
         "everyday_auto": bool(enabled),
+    }
+
+
+def guard_set_browser_policy(policy: str) -> Dict[str, Any]:
+    """Persist global browser_policy (existing-only | existing-first | warm-pool) in guard.json."""
+    try:
+        norm_policy = autopilot.normalize_browser_policy(policy, strict=True)
+    except ValueError as exc:
+        raise GuardOpsError(str(exc)) from exc
+
+    cfg_path = guard_config_path()
+
+    def _mutate(updated: Dict[str, Any], _existing: Dict[str, Any]) -> None:
+        updated["browser_policy"] = norm_policy
+        updated["auto_warm_daemon"] = norm_policy == "warm-pool"
+
+    existing_data, updated = _update_guard_config_json(_mutate)
+    prev_raw = existing_data.get("browser_policy")
+    prev_policy = (
+        autopilot.normalize_browser_policy(prev_raw)
+        if prev_raw is not None and str(prev_raw).strip()
+        else None
+    )
+    return {
+        "status": "OK",
+        "guard_config_path": str(cfg_path),
+        "previous_browser_policy": prev_policy,
+        "browser_policy": norm_policy,
+        "effective_browser_policy": autopilot.resolve_browser_policy(cfg=updated),
+        "auto_warm_daemon": bool(updated["auto_warm_daemon"]),
+        "no_launch": autopilot.effective_no_launch(cfg=updated),
     }
 
 
@@ -873,6 +907,8 @@ def _link_target_safely(
 def guard_install(
     *,
     mode: str = "advisory",
+    browser_policy: Optional[str] = None,
+    warm_daemon: bool = False,
     legacy_skill: bool = False,
     force: bool = False,
     dry_run: bool = False,
@@ -885,6 +921,13 @@ def guard_install(
         raise GuardOpsError(
             f"Invalid guard mode {mode!r}; expected one of: {', '.join(VALID_MODES)}."
         )
+    norm_bp: Optional[str] = None
+    if browser_policy is not None:
+        try:
+            norm_bp = autopilot.normalize_browser_policy(browser_policy, strict=True)
+        except ValueError as exc:
+            raise GuardOpsError(str(exc)) from exc
+
     root = _resolve_repo_root(repo_root)
     home = _home_dir()
 
@@ -902,31 +945,49 @@ def guard_install(
     cfg_path = guard_config_path()
     cfg_action = "preserved_existing"
     if not os.path.lexists(cfg_path):
+        init_bp = norm_bp if norm_bp is not None else autopilot.DEFAULT_BROWSER_POLICY
+        eff_warm = (
+            False
+            if init_bp == "existing-only"
+            else (True if init_bp == "warm-pool" else bool(warm_daemon))
+        )
         cfg_action = f"initialized:{mode_clean}"
         if not dry_run:
             guard_set_mode(mode_clean, yes=(mode_clean == "enforce"))
+            patch: Dict[str, Any] = {
+                "browser_policy": init_bp,
+                "auto_warm_daemon": eff_warm,
+            }
             if mode_clean != "off":
-                try:
-                    import autopilot as _ap  # noqa: E402
-                    _ap.save_guard_config_patch({
-                        "autopilot": True,
-                        "everyday_auto": True,
-                        "background_dispatch": True,
-                        "auto_warm_daemon": True,
-                    })
-                except Exception:
-                    pass
+                patch.update({
+                    "autopilot": True,
+                    "everyday_auto": True,
+                    "background_dispatch": True,
+                })
+            autopilot.save_guard_config_patch(patch)
+    elif norm_bp is not None:
+        cfg_action = f"updated_browser_policy:{norm_bp}"
+        if not dry_run:
+            guard_set_browser_policy(norm_bp)
 
     session_warmup = None
     if not dry_run:
         mod = _load_guard_module(root)
         ws = workspace or os.getcwd()
-        session_warmup = mod.evaluate_hook(
-            "agy", "SessionStart", {"conversationId": "guard-install-warmup", "cwd": ws}
-        )
+        prev_auto_warm = os.environ.get("AGY_BRIDGE_AUTO_WARM")
+        os.environ["AGY_BRIDGE_AUTO_WARM"] = "0"
+        try:
+            session_warmup = mod.evaluate_hook(
+                "agy", "SessionStart", {"conversationId": "guard-install-warmup", "cwd": ws}
+            )
+        finally:
+            if prev_auto_warm is None:
+                os.environ.pop("AGY_BRIDGE_AUTO_WARM", None)
+            else:
+                os.environ["AGY_BRIDGE_AUTO_WARM"] = prev_auto_warm
 
     return {
-        "status": "DRY_RUN" if dry_run else "OK",
+        "status": "OK" if not dry_run else "DRY_RUN",
         "dry_run": dry_run,
         "links": links,
         "guard_config_path": str(cfg_path),
@@ -1158,6 +1219,18 @@ def register_guard_subparser(
         default="advisory",
         help="Initial mode if guard.json does not exist (default: advisory)",
     )
+    p_install.add_argument(
+        "--browser-policy",
+        choices=VALID_BROWSER_POLICIES,
+        default=None,
+        help="Initial/target browser_policy in guard.json (default: existing-first)",
+    )
+    p_install.add_argument(
+        "--warm-daemon",
+        action="store_true",
+        default=False,
+        help="Opt in to auto_warm_daemon when initializing guard.json (ignored for existing-only)",
+    )
     p_install.add_argument("--legacy-skill", action="store_true", default=False)
     p_install.add_argument("--force", action="store_true", default=False)
     p_install.add_argument("--dry-run", action="store_true", default=False)
@@ -1199,6 +1272,17 @@ def register_guard_subparser(
     )
     p_everyday.add_argument("state", choices=("on", "off"), help="Enable or disable everyday auto-trigger")
 
+    p_bp = guard_sub.add_parser(
+        "browser-policy",
+        parents=common_parents,
+        help="Persist global browser_policy (existing-only | existing-first | warm-pool) in guard.json",
+    )
+    p_bp.add_argument(
+        "policy",
+        choices=VALID_BROWSER_POLICIES,
+        help="Target browser policy",
+    )
+
     return p_guard
 
 
@@ -1226,6 +1310,8 @@ def dispatch_guard_args(args: argparse.Namespace) -> Dict[str, Any]:
         )
     if action == "everyday":
         return guard_set_everyday(getattr(args, "state") == "on")
+    if action == "browser-policy":
+        return guard_set_browser_policy(getattr(args, "policy"))
     if action == "reset-env":
         return guard_reset_env(
             getattr(args, "workspace"),
@@ -1234,6 +1320,8 @@ def dispatch_guard_args(args: argparse.Namespace) -> Dict[str, Any]:
     if action == "install":
         return guard_install(
             mode=getattr(args, "mode", "advisory"),
+            browser_policy=getattr(args, "browser_policy", None),
+            warm_daemon=bool(getattr(args, "warm_daemon", False)),
             legacy_skill=bool(getattr(args, "legacy_skill", False)),
             force=bool(getattr(args, "force", False)),
             dry_run=bool(getattr(args, "dry_run", False)),
