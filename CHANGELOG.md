@@ -2,6 +2,21 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [2.7.0] - 2026-12-03
+
+### Added
+- **Trigger Engine v2.7.0 (Whole-Prompt + Cross-Clause Classifier in `agy_guard.py`)**:
+  - Added `<USER_REQUEST>` unwrapping and Markdown blockquote normalization before scoring, expanded Chinese and English Swarm worker brief exemptions (`worker_exempt`), and introduced weighted cross-clause signals (`repo_planning`, `execution_writing`, multi-doc connectors, and deliverable phrases).
+  - Fixed `LIGHT_EDIT_ANCHOR_RE` suppression so mixed prompts (e.g., `"fix line 10 AND audit the entire architecture"`) remain `heavy` rather than being downgraded by a minor line anchor.
+  - Added `PreToolUse` normalized file-path deduplication (re-reading 1 file multiple times no longer inflates the large-file counter) and a `2`-doc offload threshold when `repo_planning` is active.
+- **Tunable `trigger_sensitivity` (`conservative` | `balanced` | `proactive`)**:
+  - Exposed via `guard.json` (`AGY_BRIDGE_TRIGGER_SENSITIVITY`), `agy-bridge setup --trigger-sensitivity`, `agy-bridge guard sensitivity`, `autopilot`, and `mcp_server`.
+  - Displayed in `agy-bridge doctor` (`Guard Config`: `mode=..., browser_policy=..., sensitivity=..., auto_warm_daemon=..., hook=...ms`) and `agy-bridge guard test-prompt` (strictly read-only clause, signal, penalty, role, and rendered-nudge breakdown).
+- **Safe `existing-only` Nudge-Only `PreInvocation` & Role-Aware Guidance**:
+  - Enforced zero background Chrome / `WarmPoolDaemon` pre-dispatch under `existing-only` and `existing-first` `browser_policy` (eliminating background Chrome contention) with clear role-aware nudges (`4 Neon` / `XHigh` for planning & concise verdicts, `4 Hydrogen` / `High` for code/prose writing, `4 Carbon` / `Low` for fast Q&A).
+  - Extended `analytics.py` trigger and role observability (`by_reason`, `by_role`, `bg_skip_reasons`, `conversion_rate_pct`) and `mcp_server.py` correlation telemetry.
+- **Version Lockstep (`2.7.0`)**: Synchronized version constants and documentation across CLI (`bridge.py`), daemon (`relay_daemon.py`), DX (`dx_ops.py`), guard/control modules, plugin metadata, `skills/agy-gemini-bridge/SKILL.md`, `README.md`, and `CHANGELOG.md`.
+
 ## [2.6.0] - 2026-12-03
 
 ### Added
