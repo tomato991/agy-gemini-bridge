@@ -1,16 +1,16 @@
-# agy-gemini-bridge (v2.7.0)
+# agy-gemini-bridge
 
 [![Release](https://img.shields.io/badge/release-v2.7.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB.svg)](https://www.python.org/)
 [![Platform: Linux | macOS](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)](#8-cross-platform-support-linux--macos)
-[![Tests: 192 passed](https://img.shields.io/badge/tests-192%20passed-brightgreen.svg)](#11-repository-module-map-testing--contributing)
+[![Tests: Offline Suite](https://img.shields.io/badge/tests-offline%20suite-brightgreen.svg)](#11-repository-module-map-testing--contributing)
 
-Offload heavy repository reading, multi-document planning, blind code audits, deep research, and everyday technical reasoning from **Antigravity (AGY) CLI/IDE** (or Claude Code / terminal agents) to **Web Gemini** inside your existing Chrome session — or an optional local 4B sentinel (`127.0.0.1:11435`, `<= 10,000` chars, zero cloud tokens) — and return only condensed Markdown findings (roughly an order of magnitude smaller in our own dogfooding) so your coding agent stays fast and lean.
+Offload heavy repository reading, multi-document planning, blind code audits, deep research, and everyday technical reasoning from **Antigravity (AGY) CLI/IDE** (or Claude Code / terminal agents) to **Web Gemini** inside your existing Chrome session — or an optional local sentinel model on `127.0.0.1:11435` (zero cloud tokens) — and return only a condensed Markdown report (roughly an order of magnitude smaller in our own dogfooding) so your coding agent stays fast and lean.
 
 ## Table of Contents
 
-1. [Why `agy-gemini-bridge` & Verified Benchmarks](#1-why-agy-gemini-bridge--verified-benchmarks)
+1. [Why `agy-gemini-bridge` & Measured Impact](#1-why-agy-gemini-bridge--measured-impact)
 2. [System Architecture & Diagrams](#2-system-architecture--diagrams)
 3. [2-Minute Quickstart & Dependencies](#3-2-minute-quickstart--dependencies)
 4. [Browser Modes, Chrome 147+ Setup & Execution Channels](#4-browser-modes-chrome-147-setup--execution-channels)
@@ -25,19 +25,23 @@ Offload heavy repository reading, multi-document planning, blind code audits, de
 
 ---
 
-## 1. Why `agy-gemini-bridge` & Verified Benchmarks
+## 1. Why `agy-gemini-bridge` & Measured Impact
 
-Reading `3+` large files (`> 300` lines), exploring whole repositories, running blind audits, researching external docs, or iterating long RFCs directly inside an agent session inflates input context to **hundreds of thousands of tokens per step**, exhausting premium agent quota across multi-turn conversations.
+Reading multiple large files, exploring whole repositories, running blind audits, researching external docs, or iterating long RFCs directly inside an agent session inflates input context to **hundreds of thousands of tokens per step**, exhausting premium agent quota across multi-turn conversations.
 
 `agy-gemini-bridge` enforces **quota separation**:
 - **Execution Quota (AGY CLI/IDE)**: Surgical file edits (`agy-fast-cli`), targeted unit tests, and Git commits.
 - **Context & Reasoning Quota (Web Gemini / Local 4B)**: Whole-repo ingestion, multi-doc planning, blind audits, Deep Research, Canvas drafting, Python-sandbox CSV/log analysis, and everyday Q&A — returning only a condensed `03_ARCHIVE/<taskId>/<taskId>.result.md` summary back to AGY.
 
-### Snapshot 1: Blind Self-Audit (Dogfooding)
+### Measured Impact (Dogfooding Snapshots)
 
-Before tagging `v2.2.0`, `agy-gemini-bridge` ran a blind self-audit on its own codebase:
+These figures reflect our own day-to-day usage rather than a public benchmark suite, and illustrate typical order-of-magnitude gains. Run `agy-bridge usage --days 14` on your own workspace for locally measured telemetry.
 
-| Metric | Measured Value |
+#### Snapshot 1: Blind Self-Audit (Dogfooding)
+
+We ran the bridge's blind-audit workflow against core repository modules and returned only the condensed audit report to the coding session:
+
+| Metric | Observed Magnitude |
 | :--- | ---: |
 | Offloaded Scope | Core Python modules (~200 KB of source) |
 | Raw Context Offloaded | ~60K tokens |
@@ -46,7 +50,9 @@ Before tagging `v2.2.0`, `agy-gemini-bridge` ran a blind self-audit on its own c
 | **Single-Pass Input Saved** | **~55K tokens** |
 | Defects Caught | Multiple real defects, all resolved |
 
-### Snapshot 2: Auto-Trigger Recall Across Classifier Presets
+Because the coding agent only keeps the condensed report in subsequent turns, multi-turn sessions avoid repeating the full source context several times over.
+
+#### Snapshot 2: Auto-Trigger Recall Across Classifier Presets
 
 Backtested on several thousand real user prompts from private dogfooding history (with automated banners and subagent briefs filtered out):
 
@@ -55,6 +61,8 @@ Backtested on several thousand real user prompts from private dogfooding history
 | Initial Heuristics | ~14% | Initial single-pass keyword matching |
 | **`balanced`** *(default)* | **~33%** | Precision-first multi-signal intent + structural pressure scoring (~2.4x gain over initial heuristics) |
 | `proactive` | ~35% | Earlier triggering for multi-doc planning & action prompts with the same safety exemptions |
+
+> Because this backtest corpus is private and tuned for precision-first nudging, treat these figures as directional rather than a reproducible benchmark suite.
 
 ---
 
@@ -184,19 +192,19 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     IN["Raw User Prompt"] --> UNWRAP["Unwrap USER_REQUEST blocks & Markdown blockquotes"]
-    UNWRAP --> L0{"Layer-0 Exemptions: WORKER_BRIEF, AUTOMATED_BANNER, OVERRIDE, TRIVIAL_LOCAL, slash cmd?"}
+    UNWRAP --> L0{"Layer-0 Exemptions: Worker briefs, bot banners, trivial local ops, slash commands?"}
     L0 -- "Yes" --> SKIP["No Nudge - Local Execution"]
-    L0 -- "No" --> CLAUSE["Split clauses - zero pure LOCAL_GIT_ONLY clauses & negated clauses"]
+    L0 -- "No" --> CLAUSE["Split clauses - exclude local git-only and negated clauses"]
     CLAUSE --> SCORE["Weighted intent scoring across clauses and whole prompt"]
     SCORE --> BONUS["Add structural and session read-pressure signals"]
-    BONUS --> SENS{"Apply trigger_sensitivity threshold"}
+    BONUS --> SENS{"Apply trigger_sensitivity preset"}
     SENS -- "conservative" --> TIER
     SENS -- "balanced" --> TIER
     SENS -- "proactive" --> TIER
     SENS -- "Below threshold or pure light edit anchor" --> SKIP
 
     TIER{"Matched Tier & Intent"}
-    TIER -- "repo_planning / architecture / blind-audit / heavy" --> NEON["Tier 1: 4 Neon / XHigh - 2-doc budget if repo_planning"]
+    TIER -- "repo_planning / architecture / blind-audit / heavy" --> NEON["Tier 1: 4 Neon / XHigh - Strict doc read budget if repo_planning"]
     TIER -- "everyday Q&A / open_consult_everyday / execution writing" --> HYDRO["Tier 2: 4 Hydrogen / High - Default everyday & prose/code"]
     TIER -- "Optional manual override" --> CARBON["Tier 3: 4 Carbon / Low - Fast conceptual Q&A"]
 
@@ -320,8 +328,8 @@ For AGY CLI skill auto-discovery (`~/.agents/skills`), **`agy >= 1.5.16`** is re
 | Hook Event | Timeout | Behavior |
 | :--- | ---: | :--- |
 | `SessionStart` | `3s` | Probes `DevToolsActivePort`, `browser-harness`, `ego-browser`, `rclone`, and `:11435` into per-workspace `env_<hash>.json` (using zero-`Popen` native `libSystem`/`libproc` on macOS); optionally warms pool under `warm-pool` policy and injects autopilot status banner |
-| `PreInvocation` | `3s` | Evaluates the Trigger Engine classifier with a single-I/O session read-pressure check; injects role-aware nudge (`existing-only`/`existing-first` stay strictly nudge-only) or speculative pre-dispatch (`warm-pool` only); logs funnel telemetry |
-| `PreToolUse` | `3s` | Deduplicates normalized read paths (`read_file`, `Read`, `mcp_agy-fast_fast_read_slices`, `view_file`); enforces `2`-doc offload threshold during `repo_planning` and `>= 3` distinct large files (`> 300` lines) or `2,000` lines / `100 KiB` cumulative read budget (`soft`/`hard`) in `advisory`/`enforce` modes |
+| `PreInvocation` | `3s` | Evaluates the Trigger Engine classifier with a single-I/O session read-pressure check; injects a role-aware nudge (`existing-only`/`existing-first` stay strictly nudge-only) or speculative pre-dispatch (`warm-pool` only); logs funnel telemetry |
+| `PreToolUse` | `3s` | Deduplicates normalized read paths across tool aliases (`read_file`, `Read`, `mcp_agy-fast_fast_read_slices`, `view_file`); enforces configured `advisory` / `enforce` read budgets during `repo_planning` or sustained large-file reading |
 | `PostToolUse` | `3s` | Tracks `run_command`/`Bash` and `bridge_run`/`bridge_jobs` MCP completions, marks episodes `in_progress` or `collected` when reading `03_ARCHIVE/<taskId>/<taskId>.result.md`, and delivers any pending post-tool soft nudge |
 | `Stop` | `4s` | Audits session state (`collected`, `pack_or_relay_uncollected`, or `not_applicable`) and logs `stop_audit` funnel telemetry |
 
@@ -514,11 +522,11 @@ python3 -B -m unittest discover -s <repo> -p "test_*.py" -v
 # Validate AGY plugin manifest, hooks, and MCP config
 agy plugin validate <repo>/plugins/agy-gemini-bridge
 
-# Check patch hygiene and version lockstep across modules/docs
+# Check patch hygiene
 git diff --check
 ```
 
-When bumping versions, keep `plugin.json`, `agy_guard.py`, `autopilot.py`, `bridge.py`, `dx_ops.py`, `relay_daemon.py`, `skills/agy-gemini-bridge/SKILL.md`, `skills/agy-gemini-bridge/references/MANUAL.md`, `CHANGELOG.md`, and `README.md` in lockstep.
+When contributing release updates, verify plugin manifests, skills, docs, and unit tests pass together before opening a PR.
 
 ---
 
