@@ -2200,6 +2200,64 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
         self.assertIn("injectSteps", res_ctx_hook)
         self.assertIn("4 Neon", res_ctx_hook["injectSteps"][0]["systemMessage"]["systemMessage"])
 
+    def test_trigger_engine_20_banner_structural_status_lookup_and_everyday_consult_refinements(self) -> None:
+        # 1) Automated CI/deputy push banners exempted
+        for idx, banner in enumerate((
+            "[agyd CI 秒推通告] 审查架构文档并更新roadmap",
+            "【副手裁决】批准合并，全面审查代码并更新roadmap",
+        )):
+            res_b = agy_guard.classify_prompt_intent(banner)
+            self.assertFalse(res_b["would_nudge"], banner)
+            self.assertEqual(res_b["score"], 0, banner)
+            self.assertEqual(res_b["signals"], ["automated_banner"], banner)
+            self.assertEqual(
+                agy_guard.evaluate_hook(
+                    "agy",
+                    "PreInvocation",
+                    {"conversationId": f"banner-{idx}", "cwd": str(self.work_dir), "lastUserInput": banner},
+                ),
+                {},
+            )
+
+        # 2) Tightened _compute_structural_bonus stops short selection/path replies from hitting heavy
+        for short_sel in (
+            "方案a，pilot-auto. x2/src/whale_components/目录下",
+            "方案a，src/a.py 和 src/b.py",
+        ):
+            r_sel = agy_guard.classify_prompt_intent(short_sel)
+            self.assertFalse(r_sel["would_nudge"], short_sel)
+            self.assertNotIn("structural_bonus", r_sel["signals"], short_sel)
+
+        # 3) Past-tense status/phase lookups excluded from planning_doc_mutation & repo_planning
+        for status_q in (
+            "设计文档更新了吗",
+            "刚才更新了roadmap，我们现在在哪个版本阶段",
+            "刚才更新了roadmap，我们现在在哪个版本阶段？",
+        ):
+            r_sq = agy_guard.classify_prompt_intent(status_q)
+            self.assertFalse(r_sq["would_nudge"], status_q)
+            self.assertFalse(r_sq["repo_planning"], status_q)
+            self.assertNotIn("planning_doc_mutation", r_sq["signals"], status_q)
+
+        # Active planning imperative alongside status check still triggers heavy + repo_planning
+        r_active = agy_guard.classify_prompt_intent("设计文档更新了吗，帮我制定下一步规划")
+        self.assertTrue(r_active["would_nudge"])
+        self.assertEqual(r_active["tier"], "heavy")
+        self.assertTrue(r_active["repo_planning"])
+
+        # 4) Unlocked everyday consulting levers -> 4 Hydrogen / High
+        for ev_q in (
+            "有没有办法大致计算一下当前单次调用的上下文开销？",
+            "根因是什么？怎么定位？",
+            "如果改成端到端方案，另外前提是兼容旧接口，怎么继续优化？",
+            "为什么能做到 15x 压缩？列出具体清单",
+        ):
+            r_ev = agy_guard.classify_prompt_intent(ev_q)
+            self.assertTrue(r_ev["would_nudge"], f"Missed everyday consult: {ev_q}")
+            self.assertEqual(r_ev["tier"], "everyday", ev_q)
+            self.assertEqual(r_ev["recommended_model"], "4 Hydrogen", ev_q)
+            self.assertEqual(r_ev["recommended_thinking"], "High", ev_q)
+
 
 if __name__ == "__main__":
     unittest.main()

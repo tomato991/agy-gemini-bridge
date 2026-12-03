@@ -130,6 +130,10 @@ WORKER_BRIEF_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+AUTOMATED_BANNER_RE = re.compile(
+    r"(?:^\s*\[agyd\b|^\s*【副手裁决】)",
+    re.IGNORECASE,
+)
 OVERRIDE_RE = re.compile(
     r"(?:local-only|(?:不走|不用|不要用|无需用|禁用|关闭|跳过)\s*bridge|"
     r"(?<![A-Za-z])(?:skip|no|disable|without)\s+bridge(?![A-Za-z]))",
@@ -259,6 +263,15 @@ PLANNING_DOC_MUTATION_RE = re.compile(
     r"(?:[A-Za-z0-9_-]+\s+){0,2}(?:roadmap|schedule|matrix|plan|rules|policy|guidelines)(?![A-Za-z]))",
     re.IGNORECASE,
 )
+STATUS_PHASE_LOOKUP_RE = re.compile(
+    r"(?:(?:更新|修订|改|调整)了[^\n]{0,16}(?:吗|没有)|在哪个(?:版本)?阶段)",
+    re.IGNORECASE,
+)
+ACTIVE_PLANNING_IMPERATIVE_RE = re.compile(
+    r"(?:全面更新|制定|规划|输出|拆分|继续优化|深入|审核|审查|审计|重构|起草|撰写|"
+    r"(?<![A-Za-z])(?:audit|architect|decompose|plan|planning|draft|write|refactor)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
 REPO_PLANNING_DOC_RE = re.compile(
     r"(?:roadmap|排期|矩阵|路线图|文档|架构|代码库|仓库|"
     r"(?<![A-Za-z])(?:docs?|documents?|schedule|matrix|roadmap|architecture|codebase|repo)(?![A-Za-z]))",
@@ -333,6 +346,9 @@ EVERYDAY_OFFLOAD_RE = re.compile(
     r"(?:做到|进行到|推进到)(?:哪里|哪一步|什么程度)了|"
     r"(?:那边|接下来|下一步)?(?:我)?该怎么(?:操作|做|走|推进|处理)|"
     r"(?:为什么|为啥|怎么会)[^\n]{2,28}(?:报错|失败|卡住|变慢|不行|没生效|不触发|丢了|不一致)|"
+    r"(?:为什么能|如何才能)(?:实现|做到)|列(?:出|清楚)?[^\n]{0,8}清单|"
+    r"(?:有没有|还有什么)(?:办法|方案|思路)|根因是什么|怎么定位|"
+    r"(?:另外|前提是|如果改成)[^\n]{6,48}(?:继续优化|细化|怎么|能不能|行不行)|"
     r"(?<![A-Za-z])(?:"
     r"compare\s+\S+|pros\s+and\s+cons|trade[-\s]?offs?|what(?:'s|\s+is)\s+the\s+difference|"
     r"explain\s+(?:how|why|the\s+difference)|how\s+does\s+\S+[^\n]{0,40}\s+work|"
@@ -367,6 +383,10 @@ _STRUCTURAL_REF_RE = re.compile(
     r"`[^`\n]{2,64}`"
     r"|(?:[A-Za-z0-9_.-]{1,40}/)+[A-Za-z0-9_.-]{1,64}"
     r"|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{1,48}\.(?:py|ts|tsx|js|jsx|go|rs|java|cpp|c|h|hpp|json|ya?ml|toml|md|txt|rst|csv|log|sh|html|css)(?![A-Za-z0-9_.-])",
+    re.IGNORECASE,
+)
+EVERYDAY_ITERATIVE_REFINEMENT_RE = re.compile(
+    r"(?:另外|前提是|如果改成)[^\n]{6,48}(?:继续优化|细化|怎么|能不能|行不行)",
     re.IGNORECASE,
 )
 TRIVIAL_LOCAL_RE = re.compile(
@@ -1828,6 +1848,7 @@ def _score_prompt_unit(
     *,
     everyday_enabled: bool,
     allow_light_penalty: bool,
+    allow_planning_mutation: bool = True,
 ) -> Tuple[int, List[str], bool, bool, bool]:
     """Score a single clause or whole non-negated prompt unit."""
     if LOCAL_GIT_ONLY_RE.fullmatch(unit_text.strip()):
@@ -1848,7 +1869,9 @@ def _score_prompt_unit(
     has_scope = bool(SCOPE_DEPTH_SIGNAL_RE.search(unit_text))
     has_deliverable = bool(DELIVERABLE_SIGNAL_RE.search(unit_text))
     has_local_multi = bool(LOCAL_MULTI_DOC_SIGNAL_RE.search(unit_text))
-    has_planning_doc_mutation = bool(PLANNING_DOC_MUTATION_RE.search(unit_text))
+    has_planning_doc_mutation = bool(
+        allow_planning_mutation and PLANNING_DOC_MUTATION_RE.search(unit_text)
+    )
 
     if has_deep_action or has_action or has_object:
         if has_deep_action:
@@ -1906,11 +1929,21 @@ def _compute_structural_bonus(
     best_signals: List[str],
 ) -> int:
     """Return +1 structural bonus for multi-clause, multi-file, or technical question prompts."""
+    if len(normalized) < 24:
+        return 0
     if len(non_negated_clauses) >= 3 and len(normalized) >= 45:
         return 1
-    if len(_STRUCTURAL_REF_RE.findall(normalized)) >= 2:
+    distinct_refs = set(_STRUCTURAL_REF_RE.findall(normalized))
+    if len(distinct_refs) >= 2 and (
+        len(normalized) >= 40
+        or ACTION_SIGNAL_RE.search(normalized)
+        or DEEP_ACTION_SIGNAL_RE.search(normalized)
+        or OPEN_ENGINEERING_CONSULT_RE.search(normalized)
+        or "?" in normalized
+        or "？" in normalized
+    ):
         return 1
-    if ("?" in normalized or "？" in normalized) and len(normalized) >= 24:
+    if "?" in normalized or "？" in normalized:
         if OBJECT_SIGNAL_RE.search(normalized) or TECHNICAL_DOMAIN_RE.search(normalized):
             return 1
     return 0
@@ -2037,6 +2070,21 @@ def classify_prompt_intent(
             execution_writing=False,
         )
 
+    if AUTOMATED_BANNER_RE.search(normalized):
+        return _finish(
+            would_nudge=False,
+            score=0,
+            tier="none",
+            reason="below_threshold",
+            override=False,
+            signals=["automated_banner"],
+            clauses=[normalized],
+            penalties=[],
+            worker_exempt=True,
+            repo_planning=False,
+            execution_writing=False,
+        )
+
     if OVERRIDE_RE.search(normalized):
         return _finish(
             would_nudge=False,
@@ -2113,8 +2161,14 @@ def classify_prompt_intent(
     if non_negated_text and LIGHT_EDIT_ANCHOR_RE.search(non_negated_text):
         any_light_anchor = True
 
+    status_check_text = non_negated_text or normalized
+    is_status_phase_lookup = bool(
+        STATUS_PHASE_LOOKUP_RE.search(status_check_text)
+        and not ACTIVE_PLANNING_IMPERATIVE_RE.search(status_check_text)
+    )
+
     repo_planning = False
-    if non_negated_text:
+    if non_negated_text and not is_status_phase_lookup:
         has_doc_or_repo = bool(
             LOCAL_MULTI_DOC_SIGNAL_RE.search(non_negated_text)
             or REPO_PLANNING_DOC_RE.search(non_negated_text)
@@ -2145,6 +2199,7 @@ def classify_prompt_intent(
             clause,
             everyday_enabled=everyday_enabled,
             allow_light_penalty=not any_strong,
+            allow_planning_mutation=not is_status_phase_lookup,
         )
         if c_strong:
             any_strong = True
@@ -2159,6 +2214,7 @@ def classify_prompt_intent(
             non_negated_text,
             everyday_enabled=everyday_enabled,
             allow_light_penalty=False,
+            allow_planning_mutation=not is_status_phase_lookup,
         )
         if g_strong:
             any_strong = True
@@ -2187,7 +2243,7 @@ def classify_prompt_intent(
     session_pressure_bonus = 0
 
     if non_ws_punct_len >= 10 and base_score >= 1 and not any_light_anchor:
-        if base_score in (1, 2):
+        if base_score in (1, 2) and not is_status_phase_lookup:
             structural_bonus = _compute_structural_bonus(
                 normalized, non_negated_clauses, best_signals
             )
@@ -2265,7 +2321,11 @@ def classify_prompt_intent(
         repo_planning
         or "deliverable" in best_signals
         or "planning_doc_mutation" in best_signals
-        or (non_negated_text and REPO_PLANNING_INTENT_RE.search(non_negated_text))
+        or (
+            non_negated_text
+            and not is_status_phase_lookup
+            and REPO_PLANNING_INTENT_RE.search(non_negated_text)
+        )
     )
 
     if eff_sensitivity == "conservative":
@@ -2277,7 +2337,25 @@ def classify_prompt_intent(
     else:
         heavy_threshold = 3
 
-    if best_score >= heavy_threshold and not (any_light_anchor and not any_strong):
+    is_everyday_iterative_consult = bool(
+        everyday_enabled
+        and any_everyday
+        and not any_light_anchor
+        and not any_strong
+        and not repo_planning
+        and not any(
+            s in best_signals
+            for s in ("deep_action", "deliverable", "planning_doc_mutation", "local_multi_doc")
+        )
+        and best_score == 3
+        and EVERYDAY_ITERATIVE_REFINEMENT_RE.search(non_negated_text or normalized)
+    )
+
+    if (
+        best_score >= heavy_threshold
+        and not (any_light_anchor and not any_strong)
+        and not is_everyday_iterative_consult
+    ):
         tier = "heavy"
         reason = "heavy_intent_prompt"
         would_nudge = True
@@ -2334,7 +2412,7 @@ def _handle_prompt_submit(
         return {}
 
     pre_norm = _normalize_prompt_for_classification(text)
-    if not pre_norm or WORKER_BRIEF_RE.search(pre_norm):
+    if not pre_norm or WORKER_BRIEF_RE.search(pre_norm) or AUTOMATED_BANNER_RE.search(pre_norm):
         return {}
 
     opts = _load_guard_config_options()
