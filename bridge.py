@@ -53,7 +53,7 @@ import relay_daemon  # noqa: E402
 import usage_report  # noqa: E402
 import web_relay  # noqa: E402
 
-BRIDGE_VERSION = "2.5.0"
+BRIDGE_VERSION = "2.6.0"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_MOUNT_DIR = Path("~/.local/share/agy-gemini-bridge/mnt")
@@ -209,6 +209,58 @@ class BridgeError(RuntimeError):
 
 class BridgeUploadError(BridgeError):
     """Attachment upload failure raised before prompt submission."""
+
+
+class BridgeTimeoutError(BridgeError):
+    """Timeout failure optionally carrying partial generated Markdown and chat_url."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_md: str = "",
+        partial_chars: Optional[int] = None,
+        chat_url: str = "",
+        timeout_s: Optional[int] = None,
+        task_id: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.partial_md = str(partial_md or "")
+        self.partial_chars = (
+            int(partial_chars) if partial_chars is not None else len(self.partial_md)
+        )
+        self.chat_url = str(chat_url or "")
+        self.timeout_s = int(timeout_s) if timeout_s is not None else None
+        self.task_id = str(task_id or "")
+
+
+def _normalize_browser_policy(raw: Any) -> str:
+    val = str(raw or "").strip().lower().replace("_", "-")
+    if val in ("existing-only", "reuse-existing", "no-launch", "reuse", "no-surprise"):
+        return "existing-only"
+    if val in ("existing-first", "auto", ""):
+        return "existing-first"
+    if val in ("warm-pool", "warm"):
+        return "warm-pool"
+    return val
+
+
+def _effective_no_launch_from_policy() -> bool:
+    raw_no_launch = os.environ.get("AGY_BRIDGE_NO_LAUNCH", "").strip().lower()
+    if raw_no_launch in ("1", "true", "yes", "on"):
+        return True
+    env_policy = os.environ.get("AGY_BRIDGE_BROWSER_POLICY", "").strip()
+    if env_policy:
+        return _normalize_browser_policy(env_policy) == "existing-only"
+    cfg_path = Path(os.path.expanduser("~")) / ".config" / "agy-gemini-bridge" / "guard.json"
+    if cfg_path.is_file():
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            return _normalize_browser_policy(parsed.get("browser_policy")) == "existing-only"
+    return False
 
 
 def _utc_now_iso() -> str:
@@ -1130,7 +1182,73 @@ def _raise_relay_error(exc: Exception) -> None:
     auth_err_cls = getattr(web_relay, "WebRelayAuthError", None)
     if auth_err_cls is not None and isinstance(exc, auth_err_cls):
         raise BridgeError(f"AUTH_ERROR: {exc}") from exc
+    timeout_err_cls = getattr(web_relay, "WebRelayTimeoutError", None)
+    if timeout_err_cls is not None and isinstance(exc, timeout_err_cls):
+        raise BridgeTimeoutError(
+            str(exc),
+            partial_md=str(getattr(exc, "partial_md", "") or ""),
+            partial_chars=getattr(exc, "partial_chars", None),
+            chat_url=str(getattr(exc, "chat_url", "") or ""),
+            timeout_s=getattr(exc, "timeout_s", None),
+            task_id=str(getattr(exc, "task_id", "") or ""),
+        ) from exc
     raise BridgeError(str(exc)) from exc
+
+
+def _save_partial_timeout_output(
+    root: Path,
+    task_id: str,
+    exc: BaseException,
+) -> Optional[Path]:
+    raw_partial = str(getattr(exc, "partial_md", "") or "").strip()
+    if not raw_partial:
+        return None
+    sanitized_partial, _ = redact_text(raw_partial)
+    if hasattr(web_relay, "redact_ws_url"):
+        sanitized_partial = web_relay.redact_ws_url(sanitized_partial) or sanitized_partial
+    sanitized_partial = sanitized_partial.strip()
+    if not sanitized_partial:
+        return None
+    chat_url = str(getattr(exc, "chat_url", "") or "").strip()
+    if chat_url and hasattr(web_relay, "redact_ws_url"):
+        chat_url = web_relay.redact_ws_url(chat_url) or chat_url
+    timeout_s = getattr(exc, "timeout_s", None)
+    outbox_dir = root / "02_OUTBOX"
+    outbox_dir.mkdir(parents=True, exist_ok=True)
+    partial_path = _ensure_within(outbox_dir, outbox_dir / f"{task_id}.partial.md")
+    header_lines = [
+        f"# Partial Result (Timed Out): {task_id}",
+        "",
+        "- **Status**: `timed_out_partial`",
+    ]
+    if timeout_s is not None:
+        header_lines.append(f"- **Timeout**: `{timeout_s}s`")
+    if chat_url:
+        header_lines.append(f"- **Chat URL**: `{chat_url}`")
+    header_lines.extend([
+        f"- **Captured Chars**: `{len(sanitized_partial)}`",
+        f"- **Captured At**: `{_utc_now_iso()}`",
+        "",
+        "---",
+        "",
+    ])
+    _atomic_write_text(partial_path, "\n".join(header_lines) + sanitized_partial + "\n")
+    return partial_path
+
+
+def _re_raise_with_partial_saved(root: Path, task_id: str, exc: BaseException) -> None:
+    partial_path = _save_partial_timeout_output(root, task_id, exc)
+    msg = str(exc)
+    if partial_path is not None:
+        msg = f"{msg} Partial sanitized output saved to: {partial_path}"
+    raise BridgeTimeoutError(
+        msg,
+        partial_md=str(getattr(exc, "partial_md", "") or ""),
+        partial_chars=getattr(exc, "partial_chars", None),
+        chat_url=str(getattr(exc, "chat_url", "") or ""),
+        timeout_s=getattr(exc, "timeout_s", None),
+        task_id=str(getattr(exc, "task_id", "") or task_id),
+    ) from exc
 
 
 def _task_lease_path(root: Path, task_id: str) -> Path:
@@ -1704,7 +1822,11 @@ def _relay_via_ego_browser(
                 pool_size=pool_size,
             )
             channel_label = "ego-browser-warm"
-        except (relay_daemon.RelayDaemonAuthError, relay_daemon.RelayDaemonUploadError) as exc:
+        except (
+            relay_daemon.RelayDaemonAuthError,
+            relay_daemon.RelayDaemonUploadError,
+            relay_daemon.RelayDaemonTimeoutError,
+        ) as exc:
             _raise_relay_error(exc)
         except relay_daemon.RelayDaemonError as exc:
             if strict_warm_pool:
@@ -2205,11 +2327,17 @@ def _annotate_inline_fallback_md(result_md: str, safe_name: str) -> str:
 
 
 def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
-    reuse_existing = bool(getattr(args, "reuse_existing", False) or getattr(args, "attach_existing", False))
-    no_launch = bool(getattr(args, "no_launch", False) or reuse_existing)
+    policy_no_launch = _effective_no_launch_from_policy()
+    reuse_existing = bool(
+        getattr(args, "reuse_existing", False)
+        or getattr(args, "attach_existing", False)
+        or policy_no_launch
+    )
+    no_launch = bool(getattr(args, "no_launch", False) or reuse_existing or policy_no_launch)
     if args.mode == "ego-browser" and (no_launch or reuse_existing):
         raise BridgeError(
             "Argument conflict: --mode ego-browser cannot be combined with --no-launch or --reuse-existing"
+            + (" (browser_policy='existing-only' is active)" if policy_no_launch else "")
         )
 
     wait_allow_seconds = _validate_bounded_float(
@@ -2456,6 +2584,8 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
             used_model = str(cdp_meta.get("selected_model") or target_model)
         else:
             raise BridgeError(f"Unsupported relay mode: {selected_mode}")
+    except (BridgeTimeoutError, web_relay.WebRelayTimeoutError) as exc:
+        _re_raise_with_partial_saved(root, task_id, exc)
     finally:
         if bundle_tmp_ctx is not None:
             try:
@@ -3502,7 +3632,15 @@ def _execute_fast_run_spec(
 
     prompt_chars = len(prompt_text)
     raw_bytes = len(prompt_text.encode("utf-8"))
+    policy_no_launch = _effective_no_launch_from_policy()
+    reuse_existing = bool(reuse_existing or policy_no_launch)
+    no_launch = bool(no_launch or reuse_existing or policy_no_launch)
     selected_mode = mode
+    if selected_mode == "ego-browser" and (no_launch or reuse_existing):
+        raise BridgeError(
+            "Argument conflict: --mode ego-browser cannot be combined with --no-launch or --reuse-existing"
+            + (" (browser_policy='existing-only' is active)" if policy_no_launch else "")
+        )
     if selected_mode == "auto":
         selected_mode, _ = select_auto_mode(
             cdp_url=cdp_url,
@@ -3555,11 +3693,16 @@ def _execute_fast_run_spec(
             _write_task_lease(root, task_id, holder="gemini", task_type=task_type, model=model, thinking=thinking, note="Waiting manual bundle submit")
             inbox_path = _ensure_within(root / "01_INBOX", root / "01_INBOX" / f"{task_id}.md")
             _atomic_write_text(inbox_path, task_text)
+            total_wall_s = round(max(0.0, time.monotonic() - total_start), 3)
             return {
                 "status": "OK",
                 "command": "run",
                 "mode": "bundle",
+                "channel": selected_mode,
+                "task_id": task_id,
                 "taskId": task_id,
+                "elapsed_ms": int(round(total_wall_s * 1000)),
+                "total_wall_s": total_wall_s,
                 "inbox_path": str(inbox_path),
                 "clipboard_copied": copied,
                 "clipboard_tool": clip_tool,
@@ -3632,6 +3775,8 @@ def _execute_fast_run_spec(
         else:
             raise BridgeError(f"Unsupported run mode: {selected_mode}")
         relay_latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - relay_started), 3))
+    except (BridgeTimeoutError, web_relay.WebRelayTimeoutError) as exc:
+        _re_raise_with_partial_saved(root, task_id, exc)
     finally:
         try:
             bundle_tmp_ctx.cleanup()
@@ -3738,14 +3883,17 @@ def _execute_fast_run_spec(
     out: Dict[str, Any] = {
         "status": "OK",
         "command": "run",
+        "task_id": task_id,
         "taskId": task_id,
         "mode": selected_mode,
+        "channel": selected_mode,
         "transport": prep["transport"],
         "writeback": norm_writeback,
         "attachment_mode": attachment_mode,
         "selected_model": used_model,
         "thinking": thinking,
         "latency_s": relay_latency_s,
+        "elapsed_ms": int(round(total_wall_s * 1000)),
         "total_wall_s": total_wall_s,
         "result_path": str(archived_result),
         "result_bytes": len(result_bytes),
@@ -3770,6 +3918,13 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
     remote = resolve_remote(args.remote)
     sync = not args.no_sync
     files = _flatten_files_arg(getattr(args, "files", None))
+    policy_no_launch = _effective_no_launch_from_policy()
+    reuse_existing = bool(
+        getattr(args, "reuse_existing", False)
+        or getattr(args, "attach_existing", False)
+        or policy_no_launch
+    )
+    no_launch = bool(getattr(args, "no_launch", False) or reuse_existing or policy_no_launch)
     return _execute_fast_run_spec(
         root=root,
         remote=remote,
@@ -3801,8 +3956,8 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
         llm_url=str(getattr(args, "llm_url", DEFAULT_LLM_URL)),
         llm_model=str(getattr(args, "llm_model", DEFAULT_LLM_MODEL)),
         gem_url=getattr(args, "gem_url", None),
-        reuse_existing=bool(getattr(args, "reuse_existing", False) or getattr(args, "attach_existing", False)),
-        no_launch=bool(getattr(args, "no_launch", False)),
+        reuse_existing=reuse_existing,
+        no_launch=no_launch,
         wait_allow_seconds=float(getattr(args, "wait_allow", DEFAULT_WAIT_ALLOW_SECONDS)),
         upload_timeout=float(getattr(args, "upload_timeout", DEFAULT_UPLOAD_TIMEOUT_SECONDS)),
         debug_upload=bool(getattr(args, "debug_upload", False)),
@@ -3820,6 +3975,15 @@ def cmd_fanout(args: argparse.Namespace) -> Dict[str, Any]:
     remote = resolve_remote(args.remote)
     sync = not args.no_sync
     async_sync = bool(getattr(args, "async_sync", False) or sync)
+    policy_no_launch = _effective_no_launch_from_policy()
+    fanout_reuse_existing = bool(
+        getattr(args, "reuse_existing", False)
+        or getattr(args, "attach_existing", False)
+        or policy_no_launch
+    )
+    fanout_no_launch = bool(
+        getattr(args, "no_launch", False) or fanout_reuse_existing or policy_no_launch
+    )
     raw_specs = sys.stdin.read() if args.specs == "-" else Path(args.specs).expanduser().read_text(encoding="utf-8")
     specs = json.loads(raw_specs)
     if not isinstance(specs, list) or not specs:
@@ -3828,6 +3992,12 @@ def cmd_fanout(args: argparse.Namespace) -> Dict[str, Any]:
     started = time.monotonic()
 
     def _run_one(item: Dict[str, Any]) -> Dict[str, Any]:
+        item_reuse = bool(
+            item.get("reuse_existing", False)
+            or item.get("attach_existing", False)
+            or fanout_reuse_existing
+        )
+        item_no_launch = bool(item.get("no_launch", False) or item_reuse or fanout_no_launch)
         return _execute_fast_run_spec(
             root=root,
             remote=remote,
@@ -3849,6 +4019,8 @@ def cmd_fanout(args: argparse.Namespace) -> Dict[str, Any]:
             sync_repo=item.get("sync_repo"),
             allow_dirty=bool(item.get("allow_dirty", False)),
             timeout=int(item.get("timeout") or getattr(args, "timeout", 180)),
+            reuse_existing=item_reuse,
+            no_launch=item_no_launch,
             synthetic=bool(item.get("synthetic", getattr(args, "synthetic", False))),
             cold=bool(getattr(args, "cold", False)),
             pool_size=concurrency,
@@ -4166,6 +4338,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_fan.add_argument("--mode", default="auto", choices=("auto", "ego-browser", "browser-harness", "cdp", "local-llm"))
     p_fan.add_argument("--transport", default="auto", choices=("auto", "inline", "bundle", "github-mcp"))
     p_fan.add_argument("--timeout", type=int, default=180)
+    p_fan.add_argument("--reuse-existing", action="store_true", default=False, help="Require reusing an existing Chrome instance; never launch an isolated browser")
+    p_fan.add_argument("--no-launch", action="store_true", default=False, help="Forbid launching any new Chrome instance")
+    p_fan.add_argument("--attach-existing", action="store_true", default=False, help="Deprecated alias for --reuse-existing")
     p_fan.add_argument("--async-sync", action="store_true", default=False)
     p_fan.add_argument("--cold", action="store_true", default=False)
     p_fan.add_argument("--synthetic", action="store_true")
@@ -4285,7 +4460,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     guard_ops.register_guard_subparser(sub, parents=[common])
 
+    try:
+        import dx_ops  # type: ignore[import-not-found]
+    except ImportError:
+        dx_ops = None  # type: ignore[assignment]
+    if dx_ops is not None and hasattr(dx_ops, "register_dx_subparsers"):
+        dx_ops.register_dx_subparsers(sub, [common])
+
     return parser
+
+
+def cmd_dx(args: argparse.Namespace) -> Any:
+    try:
+        import dx_ops  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise BridgeError(f"dx_ops module is not available: {exc}") from exc
+    try:
+        return dx_ops.dispatch_dx_args(args)
+    except BridgeError:
+        raise
+    except Exception as exc:
+        raise BridgeError(str(exc)) from exc
 
 
 def _flatten_files_arg(raw_files: Optional[Sequence[Any]]) -> Optional[List[str]]:
@@ -4330,6 +4525,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "watch": cmd_watch,
         "analytics": cmd_analytics,
         "guard": cmd_guard,
+        "setup": cmd_dx,
+        "doctor": cmd_dx,
         "mount": cmd_mount,
         "umount": cmd_umount,
     }
@@ -4337,6 +4534,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         result = handlers[args.subcommand](args)
         if isinstance(result, str):
             print(result, end="" if result.endswith("\n") else "\n")
+        elif (
+            isinstance(result, dict)
+            and isinstance(result.get("human_summary"), str)
+            and result["human_summary"].strip()
+            and not getattr(args, "json", False)
+        ):
+            summary = result["human_summary"]
+            print(summary, end="" if summary.endswith("\n") else "\n")
         else:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0

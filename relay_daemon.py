@@ -33,7 +33,7 @@ if _THIS_DIR not in sys.path:
 
 import web_relay  # noqa: E402
 
-DAEMON_VERSION = "2.4.0"
+DAEMON_VERSION = "2.6.0"
 TASK_SPACE_NAME = "agy-bridge-warm-pool"
 DEFAULT_RUNTIME_DIR = Path("~/.local/share/agy-gemini-bridge")
 DEFAULT_RELAY_SOCK = DEFAULT_RUNTIME_DIR / "relay.sock"
@@ -97,6 +97,32 @@ class RelayDaemonUploadError(RelayDaemonError, web_relay.WebRelayUploadError):
         payload: Optional[Dict[str, Any]] = None,
     ) -> None:
         super().__init__(message, error_code="UPLOAD_ERROR", payload=payload)
+
+
+class RelayDaemonTimeoutError(RelayDaemonError, web_relay.WebRelayTimeoutError):
+    """Timeout error raised by warm pool relay, preserving partial Markdown and chat_url."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_md: str = "",
+        partial_chars: Optional[int] = None,
+        chat_url: str = "",
+        timeout_s: Optional[int] = None,
+        task_id: str = "",
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        RelayDaemonError.__init__(
+            self, message, error_code="TIMEOUT_ERROR", payload=payload
+        )
+        self.partial_md = str(partial_md or "")
+        self.partial_chars = (
+            int(partial_chars) if partial_chars is not None else len(self.partial_md)
+        )
+        self.chat_url = str(chat_url or "")
+        self.timeout_s = int(timeout_s) if timeout_s is not None else None
+        self.task_id = str(task_id or "")
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1552,22 +1578,41 @@ async function handleRelay(params) {
         continue;
       }
       if (waitOut.status === "mid_stream_timeout") {
+        let partialMd = "";
+        try {
+          partialMd = await page.evaluate(
+            ({ fnSrc, selectors, minIdx }) => {
+              const fn = eval("(" + fnSrc + ")");
+              return (fn({ selectors, minIndex: minIdx }) || "").trim();
+            },
+            { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: initialCount }
+          );
+        } catch (_e) {}
+        const chatUrl = await Promise.resolve(page.url()).catch(() => "");
         invalidateTabState(tabId, "mid_stream_timeout");
         return {
           ok: false,
           error_code: "TIMEOUT_ERROR",
+          timeout_error: true,
           auth_error: false,
           upload_error: false,
           tab_id: tabId,
           tab_invalidated: true,
+          partial_md: partialMd,
+          partial_chars: partialMd.length,
+          chat_url: chatUrl,
           error:
             "Timed out mid-stream while Gemini was still generating (" +
             taskId +
-            "). If Web Gemini finished in Chrome, recover via `agy-bridge pull-doc --task-id " +
+            "). Retry with --timeout 300; chat_url=" +
+            (chatUrl || "<unavailable>") +
+            ". If Web Gemini finished in Chrome, recover via `agy-bridge pull-doc --task-id " +
             taskId +
             " --latest --collect` or Copy + `agy-bridge submit --task-id " +
             taskId +
-            " --clipboard`.",
+            " --clipboard && agy-bridge collect --task-id " +
+            taskId +
+            "`.",
           tab_state: tabState,
         };
       }
@@ -1584,15 +1629,31 @@ async function handleRelay(params) {
       const tExtractEnd = Date.now();
 
       if (!resultMd && !savedAssets.length) {
+        const chatUrl = await Promise.resolve(page.url()).catch(() => "");
         invalidateTabState(tabId, "empty_response");
         return {
           ok: false,
           error_code: "TIMEOUT_ERROR",
+          timeout_error: true,
           auth_error: false,
           upload_error: false,
           tab_id: tabId,
           tab_invalidated: true,
-          error: "Timed out waiting for Gemini response via warm pool (" + taskId + ")",
+          partial_md: "",
+          partial_chars: 0,
+          chat_url: chatUrl,
+          error:
+            "Timed out waiting for Gemini response via warm pool (" +
+            taskId +
+            "). Retry with --timeout 300; chat_url=" +
+            (chatUrl || "<unavailable>") +
+            ". Recover via `agy-bridge pull-doc --task-id " +
+            taskId +
+            " --latest --collect` or `agy-bridge submit --task-id " +
+            taskId +
+            " --clipboard && agy-bridge collect --task-id " +
+            taskId +
+            "`.",
           tab_state: tabState,
         };
       }
@@ -2898,6 +2959,35 @@ def relay_via_warm_pool(
                 raise RelayDaemonAuthError(err_msg, payload=resp)
             if resp.get("upload_error") or resp.get("error_code") == "UPLOAD_ERROR":
                 raise RelayDaemonUploadError(err_msg, payload=resp)
+            if (
+                resp.get("timeout_error")
+                or resp.get("error_code") == "TIMEOUT_ERROR"
+                or "timed out" in err_msg.lower()
+            ):
+                partial_md = str(resp.get("partial_md") or "").strip()
+                partial_chars = int(resp.get("partial_chars") or len(partial_md))
+                chat_url = web_relay.redact_ws_url(str(resp.get("chat_url") or "")) or ""
+                if (
+                    "--timeout 300" not in err_msg
+                    or "pull-doc" not in err_msg
+                    or "submit --clipboard" not in err_msg
+                ):
+                    err_msg = web_relay._format_timeout_recovery_hint(
+                        base_msg=err_msg,
+                        task_id=task_id,
+                        timeout_s=int(timeout),
+                        chat_url=chat_url,
+                        partial_chars=partial_chars,
+                    )
+                raise RelayDaemonTimeoutError(
+                    err_msg,
+                    partial_md=partial_md,
+                    partial_chars=partial_chars,
+                    chat_url=chat_url,
+                    timeout_s=int(timeout),
+                    task_id=task_id,
+                    payload=resp,
+                )
             raise RelayDaemonError(
                 err_msg,
                 error_code=str(resp.get("error_code") or "RELAY_ERROR"),
