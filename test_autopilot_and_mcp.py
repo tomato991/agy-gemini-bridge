@@ -778,7 +778,7 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertTrue(captured_ns[-1].no_launch)
         self.assertEqual(captured_ns[-1].timeout, 240)
 
-        # 2. Everyday task defaults timeout=180; omitted elapsed_ms & total_wall_s falls back to monotonic timer (never None)
+        # 2. Everyday task defaults model="4 Hydrogen", thinking="High", timeout=240; omitted elapsed_ms & total_wall_s falls back to monotonic timer (never None)
         def _fake_cmd_run_no_timing(ns: argparse.Namespace) -> Dict[str, Any]:
             captured_ns.append(ns)
             return {"status": "OK", "task_id": "task-new-456", "channel": "browser-harness", "result_md": "OK"}
@@ -794,7 +794,9 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertIn("task_id=task-new-456", out2)
         self.assertNotIn("elapsed_ms=None", out2)
         self.assertRegex(out2, r"elapsed_ms=\d+")
-        self.assertEqual(captured_ns[-1].timeout, 180)
+        self.assertEqual(captured_ns[-1].model, "4 Hydrogen")
+        self.assertEqual(captured_ns[-1].thinking, "High")
+        self.assertEqual(captured_ns[-1].timeout, 240)
         self.assertTrue(captured_ns[-1].reuse_existing)
         self.assertFalse(captured_ns[-1].no_launch)
 
@@ -905,8 +907,8 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertEqual(cfg["default_heavy_thinking"], "XHigh")
         self.assertEqual(cfg["default_execution_model"], "4 Hydrogen")
         self.assertEqual(cfg["default_execution_thinking"], "High")
-        self.assertEqual(cfg["default_everyday_model"], "4 Carbon")
-        self.assertEqual(cfg["default_everyday_thinking"], "Low")
+        self.assertEqual(cfg["default_everyday_model"], "4 Hydrogen")
+        self.assertEqual(cfg["default_everyday_thinking"], "High")
 
         with mock.patch.object(autopilot, "probe_warm_daemon", return_value=(False, {})):
             st = autopilot.autopilot_status()
@@ -914,8 +916,8 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertEqual(st["default_heavy_thinking"], "XHigh")
         self.assertEqual(st["default_execution_model"], "4 Hydrogen")
         self.assertEqual(st["default_execution_thinking"], "High")
-        self.assertEqual(st["default_everyday_model"], "4 Carbon")
-        self.assertEqual(st["default_everyday_thinking"], "Low")
+        self.assertEqual(st["default_everyday_model"], "4 Hydrogen")
+        self.assertEqual(st["default_everyday_thinking"], "High")
 
         # 2. MCP schema descriptions include XHigh and 3-tier guidance
         tools_by_name = {t["name"]: t for t in self.mcp_server.TOOL_DEFINITIONS}
@@ -940,8 +942,9 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
             ({"prompt": "Draft release post", "task_type": "content-draft"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Sketch UI flow", "task_type": "design-canvas"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Analyze CSV", "task_type": "data-analysis"}, "4 Hydrogen", "High", 240),
-            ({"prompt": "What is CAP theorem?", "task_type": "research"}, "4 Carbon", "Low", 180),
+            ({"prompt": "What is CAP theorem?", "task_type": "research"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Write helper", "model": "4 Hydrogen"}, "4 Hydrogen", "High", 240),
+            ({"prompt": "Manual carbon check", "model": "4 Carbon"}, "4 Carbon", "Low", 180),
             ({"prompt": "Quick deep check", "model": "4 Carbon", "thinking": "XHigh"}, "4 Carbon", "XHigh", 240),
         ]
         with mock.patch.object(bridge, "cmd_run", side_effect=_fake_cmd_run):
@@ -962,9 +965,10 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
             ({"prompt": "Draft blog", "task_type": "content-draft"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Design card", "task_type": "design-canvas"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Data crunch", "task_type": "data-analysis"}, "4 Hydrogen", "High", 240),
-            ({"prompt": "Plain Q&A", "task_type": "research"}, "4 Carbon", "Low", 180),
-            ({"prompt": "Hook everyday", "source": "autopilot_hook"}, "4 Carbon", "Low", 180),
+            ({"prompt": "Plain Q&A", "task_type": "research"}, "4 Hydrogen", "High", 240),
+            ({"prompt": "Hook everyday", "source": "autopilot_hook"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Explicit hydro", "model": "4 Hydrogen"}, "4 Hydrogen", "High", 240),
+            ({"prompt": "Explicit carbon", "model": "4 Carbon"}, "4 Carbon", "Low", 180),
             ({"prompt": "Explicit xhigh", "model": "4 Carbon", "thinking": "XHigh"}, "4 Carbon", "XHigh", 240),
         ]
         with mock.patch("subprocess.Popen", return_value=fake_proc):
@@ -1088,14 +1092,14 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
                 ("trig-001", "dec-001", "4 Neon", "complete"),
                 ("trig-002", "dec-002", "4 Hydrogen", "start"),
                 ("trig-002", "dec-002", "4 Hydrogen", "partial"),
-                ("trig-003", "dec-003", "4 Carbon", "start"),
-                ("trig-003", "dec-003", "4 Carbon", "error"),
+                ("trig-003", "dec-003", "4 Hydrogen", "start"),
+                ("trig-003", "dec-003", "4 Hydrogen", "error"),
             ],
         )
         rep = analytics.compute_usage_report(self.telemetry_dir, include_synthetic=True)
         self.assertEqual(rep["bridge_runs"]["total_runs"], 3)
         self.assertEqual(rep["bridge_runs"]["by_status"], {"complete": 1, "error": 1, "partial": 1})
-        self.assertEqual(rep["by_role"], {"4 Neon": 1, "4 Hydrogen": 1, "4 Carbon": 1})
+        self.assertEqual(rep["by_role"], {"4 Neon": 1, "4 Hydrogen": 2, "4 Carbon": 0})
 
 
 if __name__ == "__main__":

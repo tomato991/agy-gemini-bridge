@@ -516,8 +516,8 @@ def _load_guard_config_options() -> Dict[str, Any]:
         "browser_policy": "existing-first",
         "trigger_sensitivity": DEFAULT_TRIGGER_SENSITIVITY,
         "auto_warm_daemon": False,
-        "default_everyday_model": "4 Carbon",
-        "default_everyday_thinking": "Low",
+        "default_everyday_model": "4 Hydrogen",
+        "default_everyday_thinking": "High",
         "bg_dispatch_max_chars": 4000,
         "extra_whitelist_segments": (),
     }
@@ -1480,8 +1480,8 @@ def _build_prompt_nudge_message(
 ) -> str:
     if tier not in ("heavy", "everyday"):
         return ""
-    model = recommended_model or ("4 Neon" if tier == "heavy" else "4 Carbon")
-    thinking = recommended_thinking or ("XHigh" if tier == "heavy" else "Low")
+    model = recommended_model or ("4 Neon" if tier == "heavy" else "4 Hydrogen")
+    thinking = recommended_thinking or ("XHigh" if tier == "heavy" else "High")
     if bg_job_id:
         return (
             f"[agy-bridge autopilot] Background Web Gemini job {bg_job_id} ({model} / {thinking}) "
@@ -1667,8 +1667,8 @@ def classify_prompt_intent(
                 rec_model = "4 Hydrogen"
                 rec_thinking = "High"
             else:
-                rec_model = str(opts.get("default_everyday_model") or "4 Carbon")
-                rec_thinking = str(opts.get("default_everyday_thinking") or "Low")
+                rec_model = str(opts.get("default_everyday_model") or "4 Hydrogen")
+                rec_thinking = str(opts.get("default_everyday_thinking") or "High")
             role_label = f"{rec_model} / {rec_thinking}"
 
         dispatch_decision, bg_skip_reason = _compute_dispatch_preview(
@@ -2120,8 +2120,8 @@ def _handle_prompt_submit(
 
     bg_job_id: Optional[str] = None
     bg_skip_reason: Optional[str] = intent.get("bg_skip_reason")
-    bg_model = str(rec_model or opts.get("default_everyday_model") or "4 Carbon")
-    bg_thinking = str(rec_thinking or opts.get("default_everyday_thinking") or "Low")
+    bg_model = str(rec_model or opts.get("default_everyday_model") or "4 Hydrogen")
+    bg_thinking = str(rec_thinking or opts.get("default_everyday_thinking") or "High")
 
     if browser_policy in ("existing-only", "existing-first"):
         bg_skip_reason = "existing_chrome_policy"

@@ -1777,9 +1777,10 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
         self.assertTrue(c_qa["would_nudge"])
         self.assertEqual(c_qa["tier"], "everyday")
         self.assertFalse(c_qa["execution_writing"])
-        self.assertEqual(c_qa["recommended_model"], "4 Carbon")
-        self.assertEqual(c_qa["recommended_thinking"], "Low")
-        self.assertIn("4 Carbon", c_qa["rendered_nudge"])
+        self.assertEqual(c_qa["recommended_model"], "4 Hydrogen")
+        self.assertEqual(c_qa["recommended_thinking"], "High")
+        self.assertIn("4 Hydrogen", c_qa["rendered_nudge"])
+        self.assertIn("High", c_qa["rendered_nudge"])
 
         # Conservative: raises heavy threshold to >=4 and disables inferred everyday triggers
         c_cons_ev = agy_guard.classify_prompt_intent("Compare SQLite vs DuckDB", sensitivity="conservative")

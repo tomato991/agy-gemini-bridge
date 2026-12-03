@@ -4130,8 +4130,8 @@ def cmd_fanout(args: argparse.Namespace) -> Dict[str, Any]:
             diff=bool(item.get("diff", False)),
             extra_context=item.get("extra_context"),
             max_snapshot_kb=int(item.get("max_snapshot_kb") or 512),
-            model=str(item.get("model") or getattr(args, "model", "4 Carbon")),
-            thinking=str(item.get("thinking") or getattr(args, "thinking", "Low")),
+            model=str(item.get("model") or getattr(args, "model", "4 Hydrogen")),
+            thinking=str(item.get("thinking") or getattr(args, "thinking", "High")),
             mode=str(item.get("mode") or getattr(args, "mode", "auto")),
             transport=str(item.get("transport") or getattr(args, "transport", "auto")),
             writeback=str(item.get("writeback") or "dom"),
@@ -4457,8 +4457,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_fan = sub.add_parser("fanout", parents=[common], help="Execute parallel batch of task specs across warm pool tabs with scoped task leases")
     p_fan.add_argument("--specs", required=True, help="Path to JSON array of task spec objects (or '-' for stdin)")
     p_fan.add_argument("--concurrency", type=int, default=2, help="Parallel worker threads / warm tabs (1..8, default: 2)")
-    p_fan.add_argument("--model", default="4 Carbon", help="Default model for specs")
-    p_fan.add_argument("--thinking", default="Low", help="Default thinking level for specs")
+    p_fan.add_argument("--model", default="4 Hydrogen", help="Default model for specs")
+    p_fan.add_argument("--thinking", default="High", help="Default thinking level for specs")
     p_fan.add_argument("--mode", default="auto", choices=("auto", "ego-browser", "browser-harness", "cdp", "local-llm"))
     p_fan.add_argument("--transport", default="auto", choices=("auto", "inline", "bundle", "github-mcp"))
     p_fan.add_argument("--timeout", type=int, default=180)

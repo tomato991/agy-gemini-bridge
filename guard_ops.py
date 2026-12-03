@@ -1230,8 +1230,8 @@ def guard_test_prompt(
     rec_thinking = res.get("recommended_thinking")
     if rec_model is None and would_nudge:
         if tier == "everyday":
-            rec_model = "4 Carbon"
-            rec_thinking = rec_thinking or "Low"
+            rec_model = "4 Hydrogen"
+            rec_thinking = rec_thinking or "High"
         elif tier == "heavy":
             rec_model = "4 Neon"
             rec_thinking = rec_thinking or "XHigh"

@@ -174,18 +174,20 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "model": {
                     "type": "string",
                     "description": (
-                        "Target Web Gemini model: '4 Neon' (+ thinking='XHigh') for deep planning, "
-                        "architecture, heavy files/diff audits, and concise final review verdicts; "
-                        "'4 Hydrogen' (+ thinking='High') for writing code/text ('content-draft', "
-                        "'design-canvas', 'data-analysis'); '4 Carbon' (+ thinking='Low') for fast everyday Q&A."
+                        "Target Web Gemini model: '4 Hydrogen' (+ thinking='High') is the built-in default "
+                        "for everyday doc/comparison/explanation/Q&A ('research' without 'files'/'diff') AND "
+                        "writing/execution ('content-draft', 'design-canvas', 'data-analysis'); "
+                        "'4 Neon' (+ thinking='XHigh') for deep planning, architecture, heavy files/diff audits, "
+                        "and concise final review verdicts; '4 Carbon' (+ thinking='Low') is an optional manual override."
                     ),
                 },
                 "thinking": {
                     "type": "string",
                     "description": (
                         "Thinking level hint: 'Low', 'Medium', 'High', or 'XHigh' "
-                        "(recommended: 'XHigh' with '4 Neon' for deep planning/concise audit verdicts, "
-                        "'High' with '4 Hydrogen' for writing code/text, 'Low' with '4 Carbon' for fast Q&A)."
+                        "(recommended: 'High' with '4 Hydrogen' as the built-in default for everyday Q&A/doc/comparison "
+                        "and writing/execution, 'XHigh' with '4 Neon' for deep planning/audits/concise verdicts, "
+                        "'Low' with optional manual '4 Carbon' override)."
                     ),
                 },
                 "mode": {
@@ -212,7 +214,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Execution timeout in seconds (default: 240 for 4 Neon/4 Hydrogen/XHigh/files/diff/execution tasks, 180 for everyday tasks).",
+                    "description": "Execution timeout in seconds (default: 240 for built-in 4 Neon/4 Hydrogen, XHigh, files/diff, execution, and everyday tasks; 180 for manual 4 Carbon Low overrides).",
                 },
                 "trigger_id": {
                     "type": "string",

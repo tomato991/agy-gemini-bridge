@@ -3,7 +3,7 @@
 Offload heavy repo reading, multi-doc planning, blind code audits, deep research, and long-context reasoning from **Antigravity (AGY) CLI/IDE** (or any terminal agent) to **Web Gemini** in your existing Chrome — or an optional local 4B model (`127.0.0.1:11435`) — and keep your agent context lean (roughly an order of magnitude smaller in our own dogfooding).
 
 - **Zero-Friction Install & Setup**: Cross-platform `./install.sh` (Linux & macOS, Python 3.8+ stdlib only), read-only `agy-bridge doctor` (with `sensitivity=...` and trigger classifier readiness), and zero-config local execution (no `rclone` or Node.js required).
-- **Trigger Engine v2.7.0**: Whole-prompt + cross-clause intent detection (`repo_planning`, deduplicated multi-doc 2-file threshold, tunable `trigger_sensitivity`: `conservative` | `balanced` | `proactive`), safe `existing-only` nudge-only `PreInvocation` behavior (zero background Chrome contention), and role-aware model routing (`4 Neon` + `XHigh` vs `4 Hydrogen` + `High` vs `4 Carbon` + `Low`).
+- **Trigger Engine v2.7.0**: Whole-prompt + cross-clause intent detection (`repo_planning`, deduplicated multi-doc 2-file threshold, tunable `trigger_sensitivity`: `conservative` | `balanced` | `proactive`), safe `existing-only` nudge-only `PreInvocation` behavior (zero background Chrome contention), and role-aware model routing (`4 Neon` + `XHigh` for deep planning/audits, `4 Hydrogen` + `High` default for everyday Q&A/comparisons/writing, optional manual `4 Carbon` + `Low` override).
 - **Existing-Chrome-First (`browser_policy`)**: Reuses your open Chrome session without spawning surprise browser windows (`existing-only` / `existing-first` defaults).
 - **Context Reduction**: Dogfooded on core modules (~60K raw input tokens -> ~4K condensed tokens, ~55K single-pass tokens kept out of the coding session).
 
@@ -169,8 +169,8 @@ Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--rem
 | Tier | Default Model & Thinking | Recommended Scope |
 | :--- | :--- | :--- |
 | **Deep Plan & Audit** | `model="4 Neon", thinking="XHigh"` *(falls back to `High` if `XHigh` is unavailable in Web Gemini UI)* | Use **ONLY** for deep planning (`architecture`, `repo_planning` across resolved `files=[...]`), heavy multi-file/diff audits (`blind-audit`, `--files`, `--diff`), and concise final review verdicts |
-| **Code & Prose Execution** | `model="4 Hydrogen", thinking="High"` | Web Gemini code generation, content drafting, canvas design, and data analysis (`content-draft`, `design-canvas`, `data-analysis`) |
-| **Fast Everyday Q&A** | `model="4 Carbon", thinking="Low"` | Lightweight everyday Q&A, comparisons, and explanations (`research` without `files`/`diff`) |
+| **Everyday Q&A & Code/Prose Execution** | `model="4 Hydrogen", thinking="High"` | Built-in default for everyday Q&A, comparisons, explanations (`research` without `files`/`diff`), code generation, content drafting, canvas design, and data analysis (`content-draft`, `design-canvas`, `data-analysis`) |
+| **Lightweight Manual Override** | `model="4 Carbon", thinking="Low"` | Optional manual override for lightweight fast everyday Q&A (`--model "4 Carbon"`) |
 
 ---
 
