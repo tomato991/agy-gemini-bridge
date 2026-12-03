@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -28,7 +29,7 @@ if _THIS_DIR not in sys.path:
 import analytics  # noqa: E402
 import autopilot  # noqa: E402
 
-GUARD_OPS_VERSION = "2.6.0"
+GUARD_OPS_VERSION = "2.7.0"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_FUNNEL_MAX_BYTES = 5 * 1024 * 1024
@@ -37,6 +38,8 @@ VALID_MODES = ("off", "shadow", "advisory", "enforce")
 DEFAULT_MODE = "shadow"
 VALID_BROWSER_POLICIES = autopilot.VALID_BROWSER_POLICIES
 DEFAULT_BROWSER_POLICY = autopilot.DEFAULT_BROWSER_POLICY
+VALID_TRIGGER_SENSITIVITIES = autopilot.VALID_TRIGGER_SENSITIVITIES
+DEFAULT_TRIGGER_SENSITIVITY = autopilot.DEFAULT_TRIGGER_SENSITIVITY
 
 PLUGIN_INSTALL_REL = Path(".gemini") / "config" / "plugins" / "agy-gemini-bridge"
 SKILL_INSTALL_MODERN_REL = Path(".agents") / "skills" / "agy-gemini-bridge"
@@ -206,6 +209,7 @@ def _read_guard_config_state() -> Dict[str, Any]:
         config_source = "default"
 
     eff_bp = autopilot.resolve_browser_policy(cfg=config_data, env=os.environ)
+    eff_sens = autopilot.resolve_trigger_sensitivity(cfg=config_data, env=os.environ)
     eff_no_launch = autopilot.effective_no_launch(cfg=config_data, env=os.environ)
     if isinstance(config_data, dict) and "auto_warm_daemon" in config_data and config_data["auto_warm_daemon"] is not None:
         eff_auto_warm = bool(config_data["auto_warm_daemon"])
@@ -221,6 +225,7 @@ def _read_guard_config_state() -> Dict[str, Any]:
         "effective_mode": effective_mode,
         "config_source": config_source,
         "browser_policy": eff_bp,
+        "trigger_sensitivity": eff_sens,
         "no_launch": eff_no_launch,
         "auto_warm_daemon": eff_auto_warm,
         "guard_config_path": str(cfg_path),
@@ -537,6 +542,7 @@ def guard_status(
         "guard_ops_version": GUARD_OPS_VERSION,
         "effective_mode": cfg["effective_mode"],
         "browser_policy": cfg["browser_policy"],
+        "trigger_sensitivity": cfg["trigger_sensitivity"],
         "no_launch": cfg["no_launch"],
         "auto_warm_daemon": cfg["auto_warm_daemon"],
         "everyday_auto": everyday_auto,
@@ -788,6 +794,34 @@ def guard_set_browser_policy(policy: str) -> Dict[str, Any]:
     }
 
 
+def guard_set_sensitivity(sensitivity: str) -> Dict[str, Any]:
+    """Persist global trigger_sensitivity (conservative | balanced | proactive) in guard.json."""
+    try:
+        norm_sens = autopilot.normalize_trigger_sensitivity(sensitivity, strict=True)
+    except ValueError as exc:
+        raise GuardOpsError(str(exc)) from exc
+
+    cfg_path = guard_config_path()
+
+    def _mutate(updated: Dict[str, Any], _existing: Dict[str, Any]) -> None:
+        updated["trigger_sensitivity"] = norm_sens
+
+    existing_data, updated = _update_guard_config_json(_mutate)
+    prev_raw = existing_data.get("trigger_sensitivity")
+    prev_sens = (
+        autopilot.normalize_trigger_sensitivity(prev_raw)
+        if prev_raw is not None and str(prev_raw).strip()
+        else None
+    )
+    return {
+        "status": "OK",
+        "guard_config_path": str(cfg_path),
+        "previous_trigger_sensitivity": prev_sens,
+        "trigger_sensitivity": norm_sens,
+        "effective_trigger_sensitivity": autopilot.resolve_trigger_sensitivity(cfg=updated),
+    }
+
+
 def guard_reset_env(workspace: str, *, yes: bool = False) -> Dict[str, Any]:
     """Delete only the exact ~/.cache/agy-guard/env_<ws_hash>.json file.
 
@@ -908,6 +942,7 @@ def guard_install(
     *,
     mode: str = "advisory",
     browser_policy: Optional[str] = None,
+    trigger_sensitivity: Optional[str] = None,
     warm_daemon: bool = False,
     legacy_skill: bool = False,
     force: bool = False,
@@ -925,6 +960,12 @@ def guard_install(
     if browser_policy is not None:
         try:
             norm_bp = autopilot.normalize_browser_policy(browser_policy, strict=True)
+        except ValueError as exc:
+            raise GuardOpsError(str(exc)) from exc
+    norm_sens: Optional[str] = None
+    if trigger_sensitivity is not None:
+        try:
+            norm_sens = autopilot.normalize_trigger_sensitivity(trigger_sensitivity, strict=True)
         except ValueError as exc:
             raise GuardOpsError(str(exc)) from exc
 
@@ -946,6 +987,7 @@ def guard_install(
     cfg_action = "preserved_existing"
     if not os.path.lexists(cfg_path):
         init_bp = norm_bp if norm_bp is not None else autopilot.DEFAULT_BROWSER_POLICY
+        init_sens = norm_sens if norm_sens is not None else autopilot.DEFAULT_TRIGGER_SENSITIVITY
         eff_warm = (
             False
             if init_bp == "existing-only"
@@ -956,6 +998,7 @@ def guard_install(
             guard_set_mode(mode_clean, yes=(mode_clean == "enforce"))
             patch: Dict[str, Any] = {
                 "browser_policy": init_bp,
+                "trigger_sensitivity": init_sens,
                 "auto_warm_daemon": eff_warm,
             }
             if mode_clean != "off":
@@ -965,10 +1008,25 @@ def guard_install(
                     "background_dispatch": True,
                 })
             autopilot.save_guard_config_patch(patch)
-    elif norm_bp is not None:
-        cfg_action = f"updated_browser_policy:{norm_bp}"
-        if not dry_run:
-            guard_set_browser_policy(norm_bp)
+        eff_sens = init_sens
+    else:
+        if norm_bp is not None:
+            cfg_action = f"updated_browser_policy:{norm_bp}"
+            if not dry_run:
+                guard_set_browser_policy(norm_bp)
+        if norm_sens is not None:
+            cfg_action = (
+                f"{cfg_action}+trigger_sensitivity:{norm_sens}"
+                if norm_bp is not None
+                else f"updated_trigger_sensitivity:{norm_sens}"
+            )
+            if not dry_run:
+                guard_set_sensitivity(norm_sens)
+        eff_sens = (
+            norm_sens
+            if norm_sens is not None
+            else autopilot.resolve_trigger_sensitivity(cfg=_read_guard_config_state().get("guard_config_data"))
+        )
 
     session_warmup = None
     if not dry_run:
@@ -992,6 +1050,7 @@ def guard_install(
         "links": links,
         "guard_config_path": str(cfg_path),
         "guard_config_action": cfg_action,
+        "trigger_sensitivity": eff_sens,
         "session_warmup": session_warmup,
         "notice": "Start a new session or run `agy -r <conversationId>` to reload hooks.",
     }
@@ -1117,20 +1176,91 @@ def guard_test_prompt(
     *,
     repo_root: Optional[Path] = None,
     everyday: Optional[bool] = None,
+    sensitivity: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Evaluate prompt heavy/everyday-intent classification score and matched signals."""
+    """Evaluate prompt intent classification score, clauses, role routing, and rendered nudge (read-only)."""
+    if sensitivity is not None:
+        try:
+            eff_sens = autopilot.normalize_trigger_sensitivity(sensitivity, strict=True)
+        except ValueError as exc:
+            raise GuardOpsError(str(exc)) from exc
+    else:
+        eff_sens = autopilot.resolve_trigger_sensitivity()
+
     mod = _load_guard_module(repo_root)
+    classify_fn = mod.classify_prompt_intent
+    try:
+        sig_params = inspect.signature(classify_fn).parameters
+        supports_sensitivity = "sensitivity" in sig_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+        )
+    except (TypeError, ValueError):
+        supports_sensitivity = False
+
     t0 = time.perf_counter()
-    res = mod.classify_prompt_intent(prompt, everyday=everyday)
+    if supports_sensitivity:
+        res = classify_fn(prompt, everyday=everyday, sensitivity=eff_sens)
+    else:
+        res = classify_fn(prompt, everyday=everyday)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+    would_nudge = bool(res.get("would_nudge"))
+    tier = str(res.get("tier") or ("heavy" if would_nudge else "none"))
+    reason = str(res.get("reason") or ("heavy_intent_prompt" if would_nudge else "below_threshold"))
+    signals = list(res.get("signals") or [])
+    raw_penalties = res.get("penalties")
+    if isinstance(raw_penalties, dict):
+        penalties: Any = dict(raw_penalties)
+    elif isinstance(raw_penalties, list):
+        penalties = list(raw_penalties)
+    else:
+        penalties = ["light_edit_anchor"] if "light_edit_anchor" in signals else []
+
+    raw_clauses = res.get("clauses")
+    if isinstance(raw_clauses, list):
+        clauses = list(raw_clauses)
+    else:
+        clauses = [c.strip() for c in re.split(r"[;\n。！？]+", str(prompt or "").strip()) if c and c.strip()]
+
+    norm_text = res.get("normalized_text")
+    if not isinstance(norm_text, str):
+        norm_text = str(prompt or "").strip()
+
+    rec_model = res.get("recommended_model")
+    rec_thinking = res.get("recommended_thinking")
+    if rec_model is None and would_nudge:
+        if tier == "everyday":
+            rec_model = "4 Carbon"
+            rec_thinking = rec_thinking or "Low"
+        elif tier == "heavy":
+            rec_model = "4 Neon"
+            rec_thinking = rec_thinking or "XHigh"
+
+    dispatch_decision = res.get("dispatch_decision")
+    if dispatch_decision is None:
+        dispatch_decision = "nudge" if would_nudge else ("override" if res.get("override") else "none")
+
     return {
         "status": "OK",
-        "would_nudge": bool(res["would_nudge"]),
-        "tier": str(res.get("tier") or ("heavy" if res["would_nudge"] else "none")),
-        "reason": str(res.get("reason") or ("heavy_intent_prompt" if res["would_nudge"] else "below_threshold")),
-        "score": int(res["score"]),
-        "override": bool(res["override"]),
-        "matched_signals": list(res["signals"]),
+        "trigger_sensitivity": eff_sens,
+        "would_nudge": would_nudge,
+        "tier": tier,
+        "reason": reason,
+        "score": int(res.get("score") or 0),
+        "override": bool(res.get("override")),
+        "worker_exempt": bool(res.get("worker_exempt", False)),
+        "repo_planning": bool(res.get("repo_planning", False)),
+        "execution_writing": bool(res.get("execution_writing", False)),
+        "normalized_text": norm_text,
+        "clauses": clauses,
+        "signals": signals,
+        "matched_signals": signals,
+        "penalties": penalties,
+        "recommended_model": rec_model,
+        "recommended_thinking": rec_thinking,
+        "dispatch_decision": dispatch_decision,
+        "bg_skip_reason": res.get("bg_skip_reason"),
+        "rendered_nudge": str(res.get("rendered_nudge") or ""),
         "elapsed_ms": elapsed_ms,
     }
 
@@ -1226,6 +1356,12 @@ def register_guard_subparser(
         help="Initial/target browser_policy in guard.json (default: existing-first)",
     )
     p_install.add_argument(
+        "--trigger-sensitivity",
+        choices=VALID_TRIGGER_SENSITIVITIES,
+        default=None,
+        help="Initial/target trigger_sensitivity in guard.json (default: balanced)",
+    )
+    p_install.add_argument(
         "--warm-daemon",
         action="store_true",
         default=False,
@@ -1264,6 +1400,12 @@ def register_guard_subparser(
         default=False,
         help="Disable everyday auto-trigger tier during test-prompt evaluation",
     )
+    p_test_prompt.add_argument(
+        "--sensitivity",
+        choices=VALID_TRIGGER_SENSITIVITIES,
+        default=None,
+        help="Optional trigger_sensitivity override for test-prompt evaluation",
+    )
 
     p_everyday = guard_sub.add_parser(
         "everyday",
@@ -1281,6 +1423,17 @@ def register_guard_subparser(
         "policy",
         choices=VALID_BROWSER_POLICIES,
         help="Target browser policy",
+    )
+
+    p_sens = guard_sub.add_parser(
+        "sensitivity",
+        parents=common_parents,
+        help="Persist global trigger_sensitivity (conservative | balanced | proactive) in guard.json",
+    )
+    p_sens.add_argument(
+        "sensitivity",
+        choices=VALID_TRIGGER_SENSITIVITIES,
+        help="Target trigger sensitivity",
     )
 
     return p_guard
@@ -1312,6 +1465,8 @@ def dispatch_guard_args(args: argparse.Namespace) -> Dict[str, Any]:
         return guard_set_everyday(getattr(args, "state") == "on")
     if action == "browser-policy":
         return guard_set_browser_policy(getattr(args, "policy"))
+    if action == "sensitivity":
+        return guard_set_sensitivity(getattr(args, "sensitivity"))
     if action == "reset-env":
         return guard_reset_env(
             getattr(args, "workspace"),
@@ -1321,6 +1476,7 @@ def dispatch_guard_args(args: argparse.Namespace) -> Dict[str, Any]:
         return guard_install(
             mode=getattr(args, "mode", "advisory"),
             browser_policy=getattr(args, "browser_policy", None),
+            trigger_sensitivity=getattr(args, "trigger_sensitivity", None),
             warm_daemon=bool(getattr(args, "warm_daemon", False)),
             legacy_skill=bool(getattr(args, "legacy_skill", False)),
             force=bool(getattr(args, "force", False)),
@@ -1339,5 +1495,9 @@ def dispatch_guard_args(args: argparse.Namespace) -> Dict[str, Any]:
         )
     if action == "test-prompt":
         ev_override = False if getattr(args, "no_everyday", False) else None
-        return guard_test_prompt(getattr(args, "prompt_text", ""), everyday=ev_override)
+        return guard_test_prompt(
+            getattr(args, "prompt_text", ""),
+            everyday=ev_override,
+            sensitivity=getattr(args, "sensitivity", None),
+        )
     raise GuardOpsError(f"Unknown guard action: {action!r}")

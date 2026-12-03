@@ -27,7 +27,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-AUTOPILOT_VERSION = "2.6.0"
+AUTOPILOT_VERSION = "2.7.0"
 
 VALID_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool")
 DEFAULT_BROWSER_POLICY = "existing-first"
@@ -39,6 +39,21 @@ _BROWSER_POLICY_ALIASES: Dict[str, str] = {
     "auto": "existing-first",
     "warm-pool": "warm-pool",
     "warmpool": "warm-pool",
+}
+
+VALID_TRIGGER_SENSITIVITIES = ("conservative", "balanced", "proactive")
+DEFAULT_TRIGGER_SENSITIVITY = "balanced"
+_TRIGGER_SENSITIVITY_ALIASES: Dict[str, str] = {
+    "conservative": "conservative",
+    "low": "conservative",
+    "strict": "conservative",
+    "balanced": "balanced",
+    "default": "balanced",
+    "medium": "balanced",
+    "normal": "balanced",
+    "proactive": "proactive",
+    "high": "proactive",
+    "aggressive": "proactive",
 }
 
 JOB_TTL_SECONDS = 86400
@@ -67,6 +82,7 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "autopilot": True,
     "mode": "advisory",
     "browser_policy": DEFAULT_BROWSER_POLICY,
+    "trigger_sensitivity": DEFAULT_TRIGGER_SENSITIVITY,
     "everyday_auto": True,
     "background_dispatch": True,
     "auto_warm_daemon": False,
@@ -297,6 +313,41 @@ def resolve_browser_policy(
     return DEFAULT_BROWSER_POLICY
 
 
+def normalize_trigger_sensitivity(
+    raw: Any,
+    *,
+    default: str = DEFAULT_TRIGGER_SENSITIVITY,
+    strict: bool = False,
+) -> str:
+    """Normalize trigger_sensitivity string to canonical enum (conservative | balanced | proactive)."""
+    cleaned = str(raw or "").strip().lower().replace("_", "-")
+    if cleaned in _TRIGGER_SENSITIVITY_ALIASES:
+        return _TRIGGER_SENSITIVITY_ALIASES[cleaned]
+    if strict:
+        raise ValueError(
+            f"Invalid trigger_sensitivity {raw!r}; expected one of: {', '.join(VALID_TRIGGER_SENSITIVITIES)}"
+        )
+    return default
+
+
+def resolve_trigger_sensitivity(
+    cfg: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Resolve effective trigger_sensitivity from env (AGY_BRIDGE_TRIGGER_SENSITIVITY) and guard.json."""
+    src_env = env if env is not None else os.environ
+    env_raw = str(src_env.get("AGY_BRIDGE_TRIGGER_SENSITIVITY") or "").strip()
+    if env_raw:
+        cleaned = env_raw.lower().replace("_", "-")
+        if cleaned in _TRIGGER_SENSITIVITY_ALIASES:
+            return _TRIGGER_SENSITIVITY_ALIASES[cleaned]
+    src_cfg = cfg if isinstance(cfg, Mapping) else _read_guard_json_dict()
+    raw_cfg = src_cfg.get("trigger_sensitivity")
+    if raw_cfg is not None and str(raw_cfg).strip():
+        return normalize_trigger_sensitivity(raw_cfg)
+    return DEFAULT_TRIGGER_SENSITIVITY
+
+
 def effective_no_launch(
     cfg: Optional[Dict[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
@@ -332,6 +383,7 @@ def load_autopilot_config() -> Dict[str, Any]:
 
     eff_policy = resolve_browser_policy(cfg=raw, env=os.environ)
     cfg["browser_policy"] = eff_policy
+    cfg["trigger_sensitivity"] = resolve_trigger_sensitivity(cfg=raw, env=os.environ)
     if "auto_warm_daemon" in raw and raw["auto_warm_daemon"] is not None:
         cfg["auto_warm_daemon"] = bool(raw["auto_warm_daemon"])
     else:
@@ -511,6 +563,8 @@ def is_safe_for_background_predispatch(
     *,
     tier: str,
     max_chars: int = 4000,
+    browser_policy: Optional[str] = None,
+    daemon_alive: Optional[bool] = None,
 ) -> Tuple[bool, str]:
     """Decide whether a prompt is safe to speculatively pre-dispatch without local files."""
     text = str(prompt or "").strip()
@@ -524,6 +578,19 @@ def is_safe_for_background_predispatch(
         return False, "references_local_context"
     if _INLINE_SECRET_RE.search(text):
         return False, "possible_inline_secret"
+    eff_policy = (
+        normalize_browser_policy(browser_policy)
+        if browser_policy is not None
+        else resolve_browser_policy()
+    )
+    if eff_policy != "warm-pool":
+        return False, "existing_chrome_policy"
+    if daemon_alive is False:
+        return False, "daemon_not_running"
+    if daemon_alive is None:
+        alive, _ = probe_warm_daemon(want_status=False, timeout_s=0.06)
+        if not alive:
+            return False, "daemon_not_running"
     return True, "eligible"
 
 
@@ -719,6 +786,9 @@ def spawn_background_job(
     reuse_existing: Optional[bool] = None,
     no_launch: Optional[bool] = None,
     dedup_window_s: float = DEDUP_WINDOW_SECONDS,
+    trigger_id: Optional[str] = None,
+    decision_id: Optional[str] = None,
+    role: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create a persistent job record and spawn a detached background worker (<5ms)."""
     cfg = load_autopilot_config()
@@ -815,6 +885,12 @@ def spawn_background_job(
         "usage_tokens": None,
         "error": None,
     }
+    if trigger_id:
+        record["trigger_id"] = str(trigger_id).strip()
+    if decision_id:
+        record["decision_id"] = str(decision_id).strip()
+    if role:
+        record["role"] = str(role).strip()
     _atomic_write_json(job_path, record)
 
     worker_cmd = [
@@ -945,6 +1021,7 @@ def _execute_worker_job(job_id: str) -> int:
             job["finished_at"] = _utc_now_iso()
             job["finished_at_ts"] = time.time()
             _atomic_write_json(job_path, job)
+            _emit_worker_correlation(job, status="complete", elapsed_ms=elapsed_ms)
             return 0
 
         repo_str = str(_repo_root())
@@ -1052,6 +1129,9 @@ def _execute_worker_job(job_id: str) -> int:
         job["finished_at"] = _utc_now_iso()
         job["finished_at_ts"] = time.time()
         _atomic_write_json(job_path, job)
+        raw_st = str(res.get("status") or "OK").strip().upper()
+        corr_st = "partial" if "PARTIAL" in raw_st else ("error" if raw_st in ("ERROR", "FAIL", "FAILED") or res.get("error") else "complete")
+        _emit_worker_correlation(job, status=corr_st, elapsed_ms=elapsed_ms)
         return 0
     except BaseException as exc:
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
@@ -1061,7 +1141,44 @@ def _execute_worker_job(job_id: str) -> int:
         job["finished_at"] = _utc_now_iso()
         job["finished_at_ts"] = time.time()
         _atomic_write_json(job_path, job)
+        _emit_worker_correlation(job, status="error", elapsed_ms=elapsed_ms, note=job["error"])
         return 1
+
+
+def _emit_worker_correlation(
+    job: Mapping[str, Any],
+    *,
+    status: str,
+    elapsed_ms: Optional[int] = None,
+    note: str = "",
+) -> None:
+    if not (job.get("trigger_id") or job.get("decision_id")):
+        return
+    try:
+        repo_str = str(_repo_root())
+        if repo_str not in sys.path:
+            sys.path.insert(0, repo_str)
+        import analytics  # noqa: E402
+
+        raw_root = job.get("bridge_root")
+        b_root = Path(str(raw_root)).expanduser().resolve() if raw_root else None
+        analytics.record_bridge_run_event(
+            b_root,
+            status=status,
+            role=str(job.get("role") or job.get("model") or ""),
+            model=str(job.get("model") or ""),
+            thinking=str(job.get("thinking") or ""),
+            task_type=str(job.get("task_type") or ""),
+            task_id=str(job.get("task_id") or "") or None,
+            channel=str(job.get("channel") or "") or None,
+            trigger_id=str(job.get("trigger_id") or "") or None,
+            decision_id=str(job.get("decision_id") or "") or None,
+            elapsed_ms=elapsed_ms,
+            synthetic=bool(job.get("synthetic", False)) or (_env_bool("AGY_BRIDGE_SYNTHETIC") is True),
+            note=note,
+        )
+    except Exception:
+        pass
 
 
 def autopilot_enable(
@@ -1071,15 +1188,21 @@ def autopilot_enable(
     background_dispatch: bool = True,
     warm_daemon: Optional[bool] = None,
     browser_policy: Optional[str] = None,
+    trigger_sensitivity: Optional[str] = None,
     bridge_root: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Enable persistent background Bridge Autopilot (equivalent to `/bridge on`)."""
     eff_mode = mode if mode in ("advisory", "enforce", "shadow") else "advisory"
+    raw_cfg = _read_guard_json_dict()
     if browser_policy is not None:
         persisted_policy = normalize_browser_policy(browser_policy)
     else:
-        raw_cfg = _read_guard_json_dict()
         persisted_policy = normalize_browser_policy(raw_cfg.get("browser_policy"))
+
+    if trigger_sensitivity is not None:
+        persisted_sensitivity = normalize_trigger_sensitivity(trigger_sensitivity)
+    else:
+        persisted_sensitivity = normalize_trigger_sensitivity(raw_cfg.get("trigger_sensitivity"))
 
     if persisted_policy == "existing-only":
         persisted_warm = False
@@ -1092,12 +1215,14 @@ def autopilot_enable(
         "autopilot": True,
         "mode": eff_mode,
         "browser_policy": persisted_policy,
+        "trigger_sensitivity": persisted_sensitivity,
         "everyday_auto": bool(everyday),
         "background_dispatch": bool(background_dispatch),
         "auto_warm_daemon": bool(persisted_warm),
     }
     saved = save_guard_config_patch(patch)
     runtime_policy = resolve_browser_policy(cfg=saved, env=os.environ)
+    runtime_sensitivity = resolve_trigger_sensitivity(cfg=saved, env=os.environ)
     eff_warm = (
         bool(persisted_warm)
         and runtime_policy != "existing-only"
@@ -1121,6 +1246,7 @@ def autopilot_enable(
         "autopilot": True,
         "mode": eff_mode,
         "browser_policy": runtime_policy,
+        "trigger_sensitivity": runtime_sensitivity,
         "no_launch": effective_no_launch(cfg=saved),
         "everyday_auto": bool(everyday),
         "background_dispatch": bool(background_dispatch),
@@ -1205,6 +1331,7 @@ def autopilot_status(*, bridge_root: Optional[str] = None) -> Dict[str, Any]:
         "autopilot": bool(cfg.get("autopilot", False)),
         "mode": cfg.get("mode", "shadow"),
         "browser_policy": cfg.get("browser_policy", DEFAULT_BROWSER_POLICY),
+        "trigger_sensitivity": cfg.get("trigger_sensitivity", DEFAULT_TRIGGER_SENSITIVITY),
         "no_launch": effective_no_launch(cfg=cfg),
         "everyday_auto": bool(cfg.get("everyday_auto", True)),
         "background_dispatch": bool(cfg.get("background_dispatch", True)),
