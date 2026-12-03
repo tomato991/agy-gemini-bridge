@@ -1,8 +1,8 @@
 {
   "name": "agy-gemini-bridge",
   "displayName": "AGY Gemini Bridge Autopilot",
-  "version": "2.6.0",
-  "description": "Official-style AGY CLI background offload autopilot (/bridge, /bridge-usage): native eager MCP tools, persistent Warm Ego Lite Tab Pool pre-warming, speculative background pre-dispatch for everyday prompts, read-budget guard hooks, and token-savings telemetry.",
+  "version": "2.7.0",
+  "description": "Official-style AGY CLI background offload autopilot (/bridge, /bridge-usage): native eager MCP tools, whole-prompt & repo-planning trigger classifier with sensitivity presets, role-aware routing (4 Neon / 4 Hydrogen / 4 Carbon), existing-Chrome-safe PreInvocation nudges, 2-doc repo-planning read budget, and token-savings telemetry.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/bridge on",

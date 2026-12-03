@@ -164,6 +164,51 @@ class EverydayAndHeavyAutoTriggerMatrixTests(unittest.TestCase):
             self.assertTrue(c_heavy["would_nudge"])
             self.assertEqual(c_heavy["tier"], "heavy")
 
+    def test_v270_repo_planning_role_routing_and_existing_only_copy(self) -> None:
+        planning_prompts = [
+            "> 批准合并，然后请你阅读最新的roadmap以及排期矩阵文档，给出本对话接下去的执行规划",
+            "Read the latest roadmap and schedule matrix docs and provide an execution plan",
+        ]
+        for idx, p in enumerate(planning_prompts):
+            c = agy_guard.classify_prompt_intent(p)
+            self.assertTrue(c["would_nudge"], p)
+            self.assertEqual(c["tier"], "heavy", p)
+            self.assertTrue(c["repo_planning"], p)
+            self.assertEqual(c["recommended_model"], "4 Neon", p)
+            self.assertEqual(c["recommended_thinking"], "XHigh", p)
+            res = agy_guard.evaluate_hook(
+                "agy",
+                "PreInvocation",
+                {"conversationId": f"rp-270-{idx}", "cwd": str(self.work_dir), "lastUserInput": p},
+            )
+            msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn('bridge_run(project=".", files=[...], model="4 Neon", thinking="XHigh")', msg)
+            self.assertIn("reuses attached Chrome when invoked; no warm pool", msg)
+            self.assertNotIn("fast warm pool", msg)
+
+        c_write = agy_guard.classify_prompt_intent("Draft a concise email summarizing our Q4 migration milestones")
+        self.assertTrue(c_write["would_nudge"])
+        self.assertTrue(c_write["execution_writing"])
+        self.assertEqual(c_write["recommended_model"], "4 Hydrogen")
+        self.assertEqual(c_write["recommended_thinking"], "High")
+
+        c_qa = agy_guard.classify_prompt_intent("Compare SQLite vs DuckDB for local analytics workloads")
+        self.assertTrue(c_qa["would_nudge"])
+        self.assertFalse(c_qa["execution_writing"])
+        self.assertEqual(c_qa["recommended_model"], "4 Carbon")
+        self.assertEqual(c_qa["recommended_thinking"], "Low")
+
+        funnel_path = self.telem_dir / "guard_funnel.jsonl"
+        events = [json.loads(line) for line in funnel_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        decs = [e for e in events if e.get("event") == "guard_decision"]
+        self.assertEqual(len(decs), len(planning_prompts))
+        for dec in decs:
+            self.assertEqual(dec["recommended_model"], "4 Neon")
+            self.assertEqual(dec["recommended_thinking"], "XHigh")
+            self.assertEqual(dec["trigger_sensitivity"], "balanced")
+            self.assertEqual(dec["browser_policy"], "existing-only")
+            self.assertEqual(dec["bg_skip_reason"], "existing_chrome_policy")
+
 
 class AgyAutoTriggerToOffloadLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
