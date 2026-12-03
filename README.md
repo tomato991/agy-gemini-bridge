@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB.svg)](https://www.python.org/)
 [![Platform: Linux | macOS](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)](#8-cross-platform-support-linux--macos)
-[![Tests: 190 passed](https://img.shields.io/badge/tests-190%20passed-brightgreen.svg)](#11-repository-module-map-testing--contributing)
+[![Tests: 192 passed](https://img.shields.io/badge/tests-192%20passed-brightgreen.svg)](#11-repository-module-map-testing--contributing)
 
 Offload heavy repository reading, multi-document planning, blind code audits, deep research, and everyday technical reasoning from **Antigravity (AGY) CLI/IDE** (or Claude Code / terminal agents) to **Web Gemini** inside your existing Chrome session — or an optional local 4B sentinel (`127.0.0.1:11435`, `<= 10,000` chars, zero cloud tokens) — and return only condensed Markdown findings (roughly an order of magnitude smaller in our own dogfooding) so your coding agent stays fast and lean.
 
@@ -62,6 +62,11 @@ Backtested on several thousand real user prompts from private dogfooding history
 
 ### Diagram 1: System Architecture
 
+![System Architecture](assets/architecture.png)
+
+<details>
+<summary>Mermaid Architecture Source</summary>
+
 ```mermaid
 flowchart TB
     subgraph AGY["AGY CLI / IDE Host"]
@@ -107,6 +112,8 @@ flowchart TB
     S6 -. "rclone copyto in-place" .-> C5
 ```
 
+</details>
+
 #### 7-Folder Relay Bus Layout
 
 Default local root: `~/.local/share/agy-gemini-bridge/bridge_work` (override via `AGY_GEMINI_BRIDGE_ROOT` or `--bridge-root`).
@@ -124,6 +131,11 @@ Default local root: `~/.local/share/agy-gemini-bridge/bridge_work` (override via
 ---
 
 ### Diagram 2: End-to-End Request, Offload & Timeout Recovery Sequence
+
+![End-to-End Offload Workflow](assets/workflow.png)
+
+<details>
+<summary>Mermaid Sequence Source</summary>
 
 ```mermaid
 sequenceDiagram
@@ -158,9 +170,16 @@ sequenceDiagram
     A->>U: Apply surgical edits, run targeted tests & commit
 ```
 
+</details>
+
 ---
 
-### Diagram 3: Trigger Engine 2.0 Decision & Role Routing
+### Diagram 3: Trigger Engine 2.0 & Role Routing
+
+![Trigger Engine 2.0 & 3-Tier Role Routing](assets/trigger_routing.png)
+
+<details>
+<summary>Mermaid Flowchart Source</summary>
 
 ```mermaid
 flowchart TD
@@ -187,6 +206,8 @@ flowchart TD
     POLICY -- "existing-only / existing-first" --> NUDGE["Nudge-Only PreInvocation - Zero background Chrome spawn"]
     POLICY -- "warm-pool + live daemon + safe everyday" --> BG["Speculative background pre-dispatch via WarmPoolDaemon"]
 ```
+
+</details>
 
 #### Role-Aware 3-Tier Routing & `trigger_sensitivity` Presets
 
@@ -476,10 +497,11 @@ Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--rem
 | `github_mcp.py` | GitHub MCP data-plane repo readiness checks and `agy-bridge/<taskId>` writeback handling |
 | `brain_handoff.py` | Sanitized `<= 24 KiB` Antigravity session `HANDOFF.md` extractor (`transcript.jsonl` tail-window) |
 | `bin/` | Portable `agy-bridge` and `bridge-usage` CLI wrappers |
+| `assets/` | Web Gemini-generated system architecture, offload workflow, and Trigger Engine 2.0 visual diagrams |
 | `plugins/agy-gemini-bridge/` | AGY plugin manifest (`plugin.json`), `hooks.json`, `mcp_config.json`, `rules/AGENTS.md`, `/bridge` & `/bridge-usage` skills, `scripts/agy_guard.py`, `scripts/mcp_server.py` |
 | `skills/agy-gemini-bridge/` | Standalone `SKILL.md` and `references/MANUAL.md` |
 | `systemd/` | Linux `systemd --user` telemetry timer & outbox watcher unit templates |
-| `test_*.py` | Offline unit test suite (`190` tests across `8` test modules with zero Chrome leaks) |
+| `test_*.py` | Offline unit test suite covering sanitization, routing, relay, hooks, and analytics |
 
 ### Testing & Contributing
 
