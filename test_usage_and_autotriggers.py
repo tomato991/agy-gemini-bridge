@@ -164,6 +164,78 @@ class EverydayAndHeavyAutoTriggerMatrixTests(unittest.TestCase):
             self.assertTrue(c_heavy["would_nudge"])
             self.assertEqual(c_heavy["tier"], "heavy")
 
+    def test_v270_repo_planning_role_routing_and_existing_only_copy(self) -> None:
+        planning_prompts = [
+            "> 批准合并，然后请你阅读最新的roadmap以及排期矩阵文档，给出本对话接下去的执行规划",
+            "Read the latest roadmap and schedule matrix docs and provide an execution plan",
+        ]
+        for idx, p in enumerate(planning_prompts):
+            c = agy_guard.classify_prompt_intent(p)
+            self.assertTrue(c["would_nudge"], p)
+            self.assertEqual(c["tier"], "heavy", p)
+            self.assertTrue(c["repo_planning"], p)
+            self.assertEqual(c["recommended_model"], "4 Neon", p)
+            self.assertEqual(c["recommended_thinking"], "XHigh", p)
+            res = agy_guard.evaluate_hook(
+                "agy",
+                "PreInvocation",
+                {"conversationId": f"rp-270-{idx}", "cwd": str(self.work_dir), "lastUserInput": p},
+            )
+            msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn('bridge_run(project=".", files=[...], model="4 Neon", thinking="XHigh")', msg)
+            self.assertIn("reuses attached Chrome when invoked; no warm pool", msg)
+            self.assertNotIn("fast warm pool", msg)
+
+        c_write = agy_guard.classify_prompt_intent("Draft a concise email summarizing our Q4 migration milestones")
+        self.assertTrue(c_write["would_nudge"])
+        self.assertTrue(c_write["execution_writing"])
+        self.assertEqual(c_write["recommended_model"], "4 Hydrogen")
+        self.assertEqual(c_write["recommended_thinking"], "High")
+
+        c_qa = agy_guard.classify_prompt_intent("Compare SQLite vs DuckDB for local analytics workloads")
+        self.assertTrue(c_qa["would_nudge"])
+        self.assertFalse(c_qa["execution_writing"])
+        self.assertEqual(c_qa["recommended_model"], "4 Hydrogen")
+        self.assertEqual(c_qa["recommended_thinking"], "High")
+        self.assertIn("4 Hydrogen", c_qa["rendered_nudge"])
+        self.assertIn("High", c_qa["rendered_nudge"])
+
+        # Trigger Engine 2.0 everyday expansions (decision sanity, ideation, gap/next steps, fault diagnostics, open consult)
+        v2_everyday_prompts = [
+            "我是不是选错了这套存储方案？",
+            "换用 SQLite 合适吗？",
+            "有没有更多优化空间？",
+            "还有什么遗漏没做？",
+            "推进到哪一步了？",
+            "接下来我该怎么推进？",
+            "为什么这个构建任务一直报错？",
+            "Did I pick the wrong queue backend?",
+            "Any other suggestions for caching?",
+            "What is missing before launch?",
+            "这套触发器策略在精度和召回率上应该怎么取舍比较好？",
+        ]
+        for ep in v2_everyday_prompts:
+            c_ev2 = agy_guard.classify_prompt_intent(ep)
+            self.assertTrue(c_ev2["would_nudge"], f"Missed v2 everyday prompt: {ep!r}")
+            self.assertEqual(c_ev2["tier"], "everyday", ep)
+            self.assertEqual(c_ev2["recommended_model"], "4 Hydrogen", ep)
+            self.assertEqual(c_ev2["recommended_thinking"], "High", ep)
+
+        for ctrl in ("检查一下接口", "看一下进度", "直接合并进入main分支", "lgtm", "ls -la", "agy_guard.py:120-135"):
+            c_ctrl = agy_guard.classify_prompt_intent(ctrl)
+            self.assertFalse(c_ctrl["would_nudge"], f"False positive on control: {ctrl!r}")
+
+        funnel_path = self.telem_dir / "guard_funnel.jsonl"
+        events = [json.loads(line) for line in funnel_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        decs = [e for e in events if e.get("event") == "guard_decision"]
+        self.assertEqual(len(decs), len(planning_prompts))
+        for dec in decs:
+            self.assertEqual(dec["recommended_model"], "4 Neon")
+            self.assertEqual(dec["recommended_thinking"], "XHigh")
+            self.assertEqual(dec["trigger_sensitivity"], "balanced")
+            self.assertEqual(dec["browser_policy"], "existing-only")
+            self.assertEqual(dec["bg_skip_reason"], "existing_chrome_policy")
+
 
 class AgyAutoTriggerToOffloadLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -452,10 +524,15 @@ class BridgeUsageTokenAccountingAndCliTests(unittest.TestCase):
         # Standalone bin/bridge-usage executable (both terminal table and --json)
         bin_script = REPO_ROOT / "bin" / "bridge-usage"
         self.assertTrue(bin_script.is_file())
-        bin_script.chmod(bin_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        if not os.access(bin_script, os.X_OK):
+            try:
+                bin_script.chmod(bin_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            except OSError:
+                pass
+        cmd_prefix = [str(bin_script)] if os.access(bin_script, os.X_OK) else [sys.executable, "-B", str(bin_script)]
 
         proc_txt = subprocess.run(
-            [str(bin_script), "--today"],
+            [*cmd_prefix, "--today"],
             capture_output=True,
             text=True,
             env=dict(os.environ),
@@ -469,7 +546,7 @@ class BridgeUsageTokenAccountingAndCliTests(unittest.TestCase):
         self.assertIn("local-llm", proc_txt.stdout)
 
         proc_json = subprocess.run(
-            [str(bin_script), "--days", "14", "--json"],
+            [*cmd_prefix, "--days", "14", "--json"],
             capture_output=True,
             text=True,
             env=dict(os.environ),

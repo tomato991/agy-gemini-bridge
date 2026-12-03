@@ -123,6 +123,7 @@ class DxOpsTestCase(unittest.TestCase):
             "all_proxy",
             "AGY_BRIDGE_GUARD_MODE",
             "AGY_BRIDGE_BROWSER_POLICY",
+            "AGY_BRIDGE_TRIGGER_SENSITIVITY",
             "AGY_BRIDGE_AUTOPILOT",
             "AGY_BRIDGE_EVERYDAY_AUTO",
             "AGY_BRIDGE_BG_DISPATCH",
@@ -161,6 +162,11 @@ class DxOpsTestCase(unittest.TestCase):
         args_setup = parser.parse_args(["setup", "--offline", "--dry-run", "--browser-policy", "existing-only"])
         self.assertEqual(args_setup.subcommand, "setup")
         self.assertTrue(args_setup.dry_run)
+        self.assertEqual(args_setup.trigger_sensitivity, "balanced")
+        args_setup_pro = parser.parse_args(
+            ["setup", "--offline", "--dry-run", "--trigger-sensitivity", "proactive"]
+        )
+        self.assertEqual(args_setup_pro.trigger_sensitivity, "proactive")
 
         with mock.patch.object(web_relay, "browser_status", return_value=_fake_browser_status()):
             with mock.patch.object(dx_ops, "_probe_tcp_loopback", return_value=False):
@@ -642,6 +648,51 @@ class DxOpsTestCase(unittest.TestCase):
         self.assertIn("agy-bridge browser start", rem)
         self.assertLess(rem.index("pip install playwright"), rem.index("agy-bridge browser start"))
 
+    def test_setup_proactive_sensitivity_and_doctor_reporting(self) -> None:
+        fake_st = _fake_browser_status(existing_state="ws_available", dtp_exists=True)
+        with mock.patch.object(web_relay, "browser_status", return_value=fake_st):
+            with mock.patch.object(dx_ops, "_probe_tcp_loopback", return_value=False):
+                res = dx_ops.run_setup(
+                    mode="advisory",
+                    browser_policy="existing-only",
+                    trigger_sensitivity="proactive",
+                    offline=True,
+                    workspace=str(self.ws_dir),
+                    cli_root=str(self.bridge_root),
+                    repo_root=REPO_ROOT,
+                )
+
+        self.assertEqual(res["version"], "2.7.0")
+        self.assertEqual(res["trigger_sensitivity"], "proactive")
+        cfg = json.loads(guard_ops.guard_config_path().read_text(encoding="utf-8"))
+        self.assertEqual(cfg["trigger_sensitivity"], "proactive")
+
+        setup_human = dx_ops.format_setup_human_summary(res)
+        self.assertIn("v2.7.0", setup_human)
+        self.assertIn("sensitivity    : proactive", setup_human)
+        self.assertIn("sensitivity=proactive", setup_human)
+
+        guard_chk = res["doctor"]["checks_by_id"]["guard_config"]
+        self.assertEqual(guard_chk["status"], "PASS")
+        self.assertEqual(guard_chk["data"]["trigger_sensitivity"], "proactive")
+        self.assertTrue(guard_chk["data"]["trigger_classifier_ready"])
+        self.assertIn("sensitivity=proactive", guard_chk["detail"])
+
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_TRIGGER_SENSITIVITY": "conservative"}):
+            with mock.patch.object(web_relay, "browser_status", return_value=fake_st):
+                with mock.patch.object(dx_ops, "_probe_tcp_loopback", return_value=False):
+                    rep_env = dx_ops.run_doctor(
+                        offline=True,
+                        workspace=str(self.ws_dir),
+                        cli_root=str(self.bridge_root),
+                        repo_root=REPO_ROOT,
+                    )
+        self.assertEqual(rep_env["checks_by_id"]["guard_config"]["data"]["trigger_sensitivity"], "conservative")
+        self.assertIn("sensitivity=conservative", rep_env["checks_by_id"]["guard_config"]["detail"])
+
+        with self.assertRaises(dx_ops.DxOpsError):
+            dx_ops.run_setup(trigger_sensitivity="ultra-aggressive", offline=True, repo_root=REPO_ROOT)
+
     def test_no_emoji_or_personal_host_paths_or_cjk_in_dx_deliverables(self) -> None:
         import re
 
@@ -670,9 +721,11 @@ class DxOpsTestCase(unittest.TestCase):
                 is_cjk = 0x4E00 <= cp <= 0x9FFF
                 self.assertFalse(is_cjk, msg=f"CJK char {ch!r} in English deliverable {rel}")
 
-        self.assertIn("v2.6.0", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
-        self.assertIn("v2.6.0", (REPO_ROOT / "skills/agy-gemini-bridge/SKILL.md").read_text(encoding="utf-8"))
-        self.assertIn("v2.6.0", (REPO_ROOT / "skills/agy-gemini-bridge/references/MANUAL.md").read_text(encoding="utf-8"))
+        self.assertEqual(dx_ops.DX_OPS_VERSION, "2.7.0")
+        self.assertIn("v2.7.0", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("## [2.7.0] - ", (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+        self.assertIn("v2.7.0", (REPO_ROOT / "skills/agy-gemini-bridge/SKILL.md").read_text(encoding="utf-8"))
+        self.assertRegex((REPO_ROOT / "skills/agy-gemini-bridge/references/MANUAL.md").read_text(encoding="utf-8"), r"v2\.[67]\.0")
 
 
 if __name__ == "__main__":

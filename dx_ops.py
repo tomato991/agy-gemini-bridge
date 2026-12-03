@@ -31,10 +31,12 @@ if _THIS_DIR not in sys.path:
 import guard_ops  # noqa: E402
 import web_relay  # noqa: E402
 
-DX_OPS_VERSION = "2.6.0"
+DX_OPS_VERSION = "2.7.0"
 
 VALID_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool")
 SETUP_BROWSER_POLICIES = ("auto",) + VALID_BROWSER_POLICIES
+VALID_TRIGGER_SENSITIVITIES = ("conservative", "balanced", "proactive")
+DEFAULT_TRIGGER_SENSITIVITY = "balanced"
 
 _BROWSER_POLICY_ALIASES: Dict[str, str] = {
     "existing-only": "existing-only",
@@ -97,6 +99,19 @@ def normalize_browser_policy(
     allowed = ", ".join(SETUP_BROWSER_POLICIES if allow_auto else VALID_BROWSER_POLICIES)
     raise DxOpsError(
         f"Invalid browser_policy {raw!r}; expected one of: {allowed}."
+    )
+
+
+def normalize_trigger_sensitivity(raw: Optional[str]) -> str:
+    """Normalize trigger_sensitivity string or raise DxOpsError on unknown values."""
+    cleaned = str(raw or "").strip().lower()
+    if not cleaned:
+        return DEFAULT_TRIGGER_SENSITIVITY
+    if cleaned in VALID_TRIGGER_SENSITIVITIES:
+        return cleaned
+    allowed = ", ".join(VALID_TRIGGER_SENSITIVITIES)
+    raise DxOpsError(
+        f"Invalid trigger_sensitivity {raw!r}; expected one of: {allowed}."
     )
 
 
@@ -429,12 +444,39 @@ def _resolve_effective_guard_policy(cfg_state: Dict[str, Any]) -> Dict[str, Any]
     if effective_policy == "existing-only":
         auto_warm = False
 
+    raw_sens = cfg_data.get("trigger_sensitivity")
+    sens_source = "guard.json" if raw_sens is not None else "default"
+    sens_valid = True
+    sens_error: Optional[str] = None
+    effective_sens = DEFAULT_TRIGGER_SENSITIVITY
+    if raw_sens is not None:
+        try:
+            effective_sens = normalize_trigger_sensitivity(str(raw_sens))
+        except DxOpsError as exc:
+            sens_valid = False
+            sens_error = str(exc)
+
+    env_sens = os.environ.get("AGY_BRIDGE_TRIGGER_SENSITIVITY", "").strip()
+    if env_sens:
+        try:
+            effective_sens = normalize_trigger_sensitivity(env_sens)
+            sens_source = "env:AGY_BRIDGE_TRIGGER_SENSITIVITY"
+            sens_valid = True
+            sens_error = None
+        except DxOpsError as exc:
+            sens_valid = False
+            sens_error = str(exc)
+
     return {
         "browser_policy": effective_policy,
         "policy_source": policy_source,
         "policy_valid": policy_valid,
         "policy_error": policy_error,
         "auto_warm_daemon": auto_warm,
+        "trigger_sensitivity": effective_sens,
+        "sensitivity_source": sens_source,
+        "sensitivity_valid": sens_valid,
+        "sensitivity_error": sens_error,
     }
 
 
@@ -446,25 +488,37 @@ def _check_guard_config(
 
     hook_ms: Optional[float] = None
     hook_ok = False
+    trigger_ready = False
     try:
         mod = guard_ops._load_guard_module(repo_root)
+        classify_kwargs: Dict[str, Any] = {}
+        try:
+            if "sensitivity" in inspect.signature(mod.classify_prompt_intent).parameters:
+                classify_kwargs["sensitivity"] = pol["trigger_sensitivity"]
+        except (TypeError, ValueError):
+            pass
         t0 = time.perf_counter()
-        mod.classify_prompt_intent("fix typo on line 1")
+        probe_res = mod.classify_prompt_intent("fix typo on line 1", **classify_kwargs)
         hook_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         hook_ok = hook_ms < 15.0
+        trigger_ready = isinstance(probe_res, dict) and "tier" in probe_res and "would_nudge" in probe_res
     except Exception:
         hook_ms = None
+        trigger_ready = False
 
-    if not cfg_state["guard_config_valid"] or not pol["policy_valid"]:
+    if not cfg_state["guard_config_valid"] or not pol["policy_valid"] or not pol["sensitivity_valid"]:
         status = "FAIL"
-        err = cfg_state.get("guard_config_error") or pol.get("policy_error")
+        err = cfg_state.get("guard_config_error") or pol.get("policy_error") or pol.get("sensitivity_error")
         detail = f"Invalid guard.json: {err}"
         rem = "Inspect ~/.config/agy-gemini-bridge/guard.json or run `agy-bridge setup --force`"
     elif not cfg_state["guard_config_exists"]:
         status = "WARN"
+        hook_part = f", hook={hook_ms}ms" if hook_ms is not None else ""
         detail = (
             f"guard.json missing (defaults: mode={cfg_state['effective_mode']}, "
-            f"browser_policy={pol['browser_policy']}, auto_warm_daemon={pol['auto_warm_daemon']})"
+            f"browser_policy={pol['browser_policy']}, "
+            f"sensitivity={pol['trigger_sensitivity']}, "
+            f"auto_warm_daemon={pol['auto_warm_daemon']}{hook_part})"
         )
         rem = "agy-bridge setup"
     else:
@@ -473,6 +527,7 @@ def _check_guard_config(
         detail = (
             f"mode={cfg_state['effective_mode']} ({cfg_state['config_source']}), "
             f"browser_policy={pol['browser_policy']}, "
+            f"sensitivity={pol['trigger_sensitivity']}, "
             f"auto_warm_daemon={pol['auto_warm_daemon']}{hook_part}"
         )
         rem = None
@@ -486,11 +541,14 @@ def _check_guard_config(
         "data": {
             "guard_config_path": cfg_state["guard_config_path"],
             "exists": cfg_state["guard_config_exists"],
-            "valid": bool(cfg_state["guard_config_valid"] and pol["policy_valid"]),
+            "valid": bool(cfg_state["guard_config_valid"] and pol["policy_valid"] and pol["sensitivity_valid"]),
             "mode": cfg_state["effective_mode"],
             "mode_source": cfg_state["config_source"],
             "browser_policy": pol["browser_policy"],
             "policy_source": pol["policy_source"],
+            "trigger_sensitivity": pol["trigger_sensitivity"],
+            "sensitivity_source": pol["sensitivity_source"],
+            "trigger_classifier_ready": trigger_ready,
             "auto_warm_daemon": pol["auto_warm_daemon"],
             "hook_latency_ms": hook_ms,
             "hook_latency_under_15ms": hook_ok if hook_ms is not None else None,
@@ -836,6 +894,7 @@ def format_setup_human_summary(report: Dict[str, Any]) -> str:
         f"agy-bridge setup ({report.get('status', 'OK')}, v{report.get('version', DX_OPS_VERSION)})",
         f"  mode           : {report.get('mode')}",
         f"  browser_policy : {report.get('browser_policy')} ({report.get('browser_policy_reason')})",
+        f"  sensitivity    : {report.get('trigger_sensitivity', DEFAULT_TRIGGER_SENSITIVITY)}",
         f"  auto_warm      : {report.get('auto_warm_daemon')}",
         f"  bridge_root    : {report.get('bridge_root')}",
         f"  guard_config   : {report.get('guard_config_path')}",
@@ -997,6 +1056,7 @@ def _patch_guard_json_fields(
     mode: str,
     browser_policy: str,
     auto_warm_daemon: bool,
+    trigger_sensitivity: str = DEFAULT_TRIGGER_SENSITIVITY,
     force: bool,
 ) -> Path:
     cfg_path = guard_ops.guard_config_path()
@@ -1018,6 +1078,7 @@ def _patch_guard_json_fields(
         existing["mode"] = mode
     existing["browser_policy"] = browser_policy
     existing["auto_warm_daemon"] = bool(auto_warm_daemon)
+    existing["trigger_sensitivity"] = normalize_trigger_sensitivity(trigger_sensitivity)
     if browser_policy == "existing-only":
         existing["reuse_existing_only"] = True
     else:
@@ -1038,6 +1099,7 @@ def run_setup(
     *,
     mode: str = "advisory",
     browser_policy: str = "auto",
+    trigger_sensitivity: str = DEFAULT_TRIGGER_SENSITIVITY,
     with_drive: bool = False,
     legacy_skill: bool = False,
     offline: bool = False,
@@ -1053,6 +1115,7 @@ def run_setup(
         raise DxOpsError(
             f"Invalid guard mode {mode!r}; expected one of: {', '.join(guard_ops.VALID_MODES)}."
         )
+    sens_clean = normalize_trigger_sensitivity(trigger_sensitivity)
 
     requested_policy = normalize_browser_policy(browser_policy, allow_auto=True)
     if requested_policy == "auto":
@@ -1088,6 +1151,8 @@ def run_setup(
             install_kwargs["warm_daemon"] = auto_warm_daemon
         if "browser_policy" in sig.parameters:
             install_kwargs["browser_policy"] = resolved_policy
+        if "trigger_sensitivity" in sig.parameters:
+            install_kwargs["trigger_sensitivity"] = sens_clean
     except (TypeError, ValueError):
         pass
 
@@ -1136,6 +1201,7 @@ def run_setup(
             mode=mode_clean,
             browser_policy=resolved_policy,
             auto_warm_daemon=auto_warm_daemon,
+            trigger_sensitivity=sens_clean,
             force=force,
         )
 
@@ -1157,6 +1223,7 @@ def run_setup(
         "mode": mode_clean,
         "browser_policy": resolved_policy,
         "browser_policy_reason": policy_reason,
+        "trigger_sensitivity": sens_clean,
         "auto_warm_daemon": auto_warm_daemon,
         "with_drive": bool(with_drive),
         "bridge_root": str(bridge_root),
@@ -1191,6 +1258,12 @@ def register_dx_subparsers(
         choices=SETUP_BROWSER_POLICIES,
         default="auto",
         help="Browser launch policy: auto | existing-only | existing-first | warm-pool (default: auto)",
+    )
+    p_setup.add_argument(
+        "--trigger-sensitivity",
+        choices=VALID_TRIGGER_SENSITIVITIES,
+        default=DEFAULT_TRIGGER_SENSITIVITY,
+        help="Prompt trigger sensitivity: conservative | balanced | proactive (default: balanced)",
     )
     p_setup.add_argument(
         "--with-drive",
@@ -1279,6 +1352,7 @@ def dispatch_dx_args(args: argparse.Namespace) -> Dict[str, Any]:
         res = run_setup(
             mode=getattr(args, "mode", "advisory"),
             browser_policy=getattr(args, "browser_policy", "auto"),
+            trigger_sensitivity=getattr(args, "trigger_sensitivity", DEFAULT_TRIGGER_SENSITIVITY),
             with_drive=bool(getattr(args, "with_drive", False)),
             legacy_skill=bool(getattr(args, "legacy_skill", False)),
             offline=bool(getattr(args, "offline", False)),

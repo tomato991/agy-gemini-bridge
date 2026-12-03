@@ -20,8 +20,8 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-GUARD_VERSION = "2.6.0"
-POLICY_VERSION = "2.6.0-autopilot"
+GUARD_VERSION = "2.7.0"
+POLICY_VERSION = "2.7.0-autopilot"
 SCHEMA_VERSION = "1.0.0"
 FUNNEL_SCHEMA_VERSION = 2
 DEFAULT_FUNNEL_MAX_BYTES = 5 * 1024 * 1024
@@ -56,6 +56,8 @@ VALID_EVENTS = (
     "Stop",
 )
 VALID_MODES = ("off", "shadow", "advisory", "enforce")
+VALID_TRIGGER_SENSITIVITIES = ("conservative", "balanced", "proactive")
+DEFAULT_TRIGGER_SENSITIVITY = "balanced"
 
 EXEMPT_ENV_VARS = (
     "AGY_DISABLE_BRIDGE_GUARD_HOOK",
@@ -116,16 +118,31 @@ WHITELIST_TELEMETRY_FILENAMES = frozenset({
 })
 ARCHIVE_RESULT_RE = re.compile(r"(?:^|/)03_ARCHIVE/.*\.result\.md$")
 
-WORKER_BRIEF_RE = re.compile(r"^\s*你是[^\n]{0,160}(?:Swarm|swarm)")
+WORKER_BRIEF_RE = re.compile(
+    r"(?:"
+    r"^\s*你是[^\n]{0,160}(?:Swarm|swarm)"
+    r"|^\s*\[(?:Stage|Worker|Subagent|Daemon)[^\]]{0,240}\]"
+    r"|\bSwarm Worker\b"
+    r"|^\s*You are this swarm's\b"
+    r"|^\s*You are [^\n]{0,80}\b(?:worker|subagent)\b"
+    r"|<!--\s*AGY_BRIDGE_META\b"
+    r"|^\s*#\s*Task:\s*"
+    r")",
+    re.IGNORECASE,
+)
+AUTOMATED_BANNER_RE = re.compile(
+    r"(?:^\s*\[agyd\b|^\s*【副手裁决】)",
+    re.IGNORECASE,
+)
 OVERRIDE_RE = re.compile(
-    r"(?:local-only|(?:不走|不用|禁用|关闭|跳过)\s*bridge|"
-    r"(?<![A-Za-z])(?:skip|no)\s+bridge(?![A-Za-z]))",
+    r"(?:local-only|(?:不走|不用|不要用|无需用|禁用|关闭|跳过)\s*bridge|"
+    r"(?<![A-Za-z])(?:skip|no|disable|without)\s+bridge(?![A-Za-z]))",
     re.IGNORECASE,
 )
 
 # Multi-signal heavy-intent classifier (Layer 0..3)
 CLAUSE_SPLIT_RE = re.compile(
-    r"[，,。.;；!！?？\n]|(?:\s+(?:but|however|instead)\s+)|(?:但是|但|不过|而是|直接)",
+    r"[，,。;；!！?？\n]|\.(?=\s|$)|(?:\s+(?:but|however|instead)\s+)|(?:但是|但|不过|而是)",
     re.IGNORECASE,
 )
 NEGATION_CLAUSE_RE = re.compile(
@@ -135,10 +152,29 @@ NEGATION_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 LIGHT_EDIT_ANCHOR_RE = re.compile(
-    r"(?:第\s*\d+\s*行|改(?:一下|为|成)\s*[^\n]{0,18}(?:版本号|拼写|错别字|变量名)|"
-    r"改这(?:一|个)函数|只改\s*1\s*个文件|"
-    r"(?<![A-Za-z])(?:fix\s+(?:a\s+|the\s+)?typo|on\s+line\s+\d+|bump\s+version|"
-    r"rename\s+(?:this|the)\s+(?:var|function|symbol)|single[-\s]*line\s+fix)(?![A-Za-z]))",
+    r"(?:"
+    r"(?:把|将)?第?\s*\d+\s*行[^\n]{0,20}(?:改|换|删|加)|"
+    r"第\s*\d+\s*行|"
+    r"改(?:一下|为|成)\s*[^\n]{0,18}(?:版本号|拼写|错别字|变量名)|"
+    r"改这(?:一|个)函数|"
+    r"只改(?:这|那)?(?:一|1)(?:处|行|个文件)|"
+    r"小改一下|"
+    r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{1,80}\.[A-Za-z]{1,6}:\d{1,7}(?:-\d{1,7})?|"
+    r"(?<![A-Za-z])(?:"
+    r"fix\s+(?:a\s+|the\s+)?typo|on\s+line\s+\d{1,7}|lines?\s+\d{1,7}(?:\s*[-–]\s*\d{1,7})?|"
+    r"bump\s+version|rename\s+(?:this|the)\s+(?:var|function|symbol)|"
+    r"single[-\s]{0,4}line\s+fix|one-?liner|quick\s+fix|hotfix\s+line"
+    r")(?![A-Za-z])"
+    r")",
+    re.IGNORECASE,
+)
+LOCAL_GIT_ONLY_RE = re.compile(
+    r"^(?:(?:同意|确认|批准|直接|请|现在|先|帮我)[,，\s]*){0,3}"
+    r"(?:直接)?(?:git\s+)?"
+    r"(?:合并(?:进入|到)?(?:\s*(?!(?:and|then|after|before|audit|review|update|check|explain)\b)[A-Za-z0-9_./-]{1,64})?|"
+    r"(?:merge|cherry-pick|rebase|push|checkout|pull)(?:\s+(?:-b\s+)?(?!(?:and|then|after|before|audit|review|update|check|explain)\b)[A-Za-z0-9_./-]{1,64}){0,2}"
+    r"(?:\s+(?:into|to)\s+[A-Za-z0-9_./-]{1,64})?)"
+    r"(?:\s*(?:分支|branch|main|master|origin)){0,2}[!！。.\s]*$",
     re.IGNORECASE,
 )
 STRONG_HEAVY_RE = re.compile(
@@ -148,7 +184,9 @@ STRONG_HEAVY_RE = re.compile(
     r"(?:写|起草|撰写|输出|生成)[^\n]{0,24}(?:长文|深度(?:文章|分析|报告)|thread|推文(?:串)?|"
     r"技术方案|设计文档|架构文档|重构方案|prd|rfc)|"
     r"配(?:一张|上)?架构图|"
-    r"(?:全面|深入|系统|整体|完整)(?:审查|审阅|梳理|阅读|分析|评估|重构)|"
+    r"(?:全面|深入|深度|系统|整体|完整|彻底)(?:审查|审阅|梳理|阅读|分析|评估|重构|更新|修订|复盘|思考|诊断)|"
+    r"深入(?:底层|源码|代码|系统|架构|剖析|排查)|"
+    r"(?:契合度|架构对齐|技术债务|可行性)(?:分析|评估|研究|调研)|"
     r"(?:深入|仔细|完整)(?:阅读|研读)[^\n]{0,16}(?:文档|代码|源码|报告|规范)|"
     r"调研(?:一下)?[^\n]{0,24}(?:项目|工具|框架|方案|竞品|github|cli|趋势|trending)|"
     r"(?<![A-Za-z])(?:"
@@ -157,27 +195,136 @@ STRONG_HEAVY_RE = re.compile(
     r"(?:draft|write)\s+(?:a\s+|an\s+)?(?:\d{3,4}[-\s]*word|long[-\s]*form|comprehensive|complete|full)\s+"
     r"(?:x\s+)?(?:article|thread|post|spec|proposal|design\s+doc|rfc|guide)|"
     r"(?:review|audit)\s+(?:the\s+)?(?:entire|whole|full)\s+(?:architecture|codebase|repo|project|design)|"
-    r"(?:write|draft)\s+(?:a\s+|an\s+)?(?:refactor|architecture|migration)\s+(?:proposal|plan|doc)"
+    r"(?:write|draft)\s+(?:a\s+|an\s+)?(?:refactor|architecture|migration)\s+(?:proposal|plan|doc)|"
+    r"(?:inspect|audit|review)\s+(?:the\s+)?(?:3d\s+)?(?:rendered?\s+)?(?:visual\s+)?(?:plates?|renders?|screenshots?|scenes?|mesh(?:es)?|outputs?)"
     r")(?![A-Za-z])"
     r")",
     re.IGNORECASE,
 )
+DEEP_ACTION_SIGNAL_RE = re.compile(
+    r"(?:通读|研读|规划|制定|拆解|梳理|审查|审计|复盘|重构|整合|统筹|"
+    r"(?<![A-Za-z])(?:audit|architect|decompose|plan|planning|refactor|reconcile|benchmark)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
 ACTION_SIGNAL_RE = re.compile(
-    r"(?:分析|调研|研究|审查|审阅|总结|对比|梳理|起草|撰写|设计|排查|诊断|"
-    r"(?<![A-Za-z])(?:analyze|analyse|investigate|review|research|compare|comparing|"
-    r"summarize|summarise|synthesize|audit|diagnose|draft|write)(?![A-Za-z]))",
+    r"(?:阅读|通读|研读|分析|评估|规划|制定|拆解|整理|梳理|审查|审阅|审计|调研|研究|总结|对比|起草|撰写|设计|排查|诊断|"
+    r"修订|评价|自评|反思|优化|完善|思考|核对|验收|对齐|拎出来|拆出|并行启动|"
+    r"(?<![A-Za-z])(?:read|review|analyze|analyse|evaluate|plan|planning|audit|architect|decompose|"
+    r"investigate|research|compare|comparing|summarize|summarise|synthesize|diagnose|draft|write|"
+    r"inspect|verify|examine|critique|optimize|reconcile|integrate|migrate|prioritize)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+WEAK_ACTION_SIGNAL_RE = re.compile(
+    r"(?:更新|同步|检查|看(?:一?下|看)|"
+    r"(?<![A-Za-z])(?:update|sync|check)(?![A-Za-z]))",
     re.IGNORECASE,
 )
 OBJECT_SIGNAL_RE = re.compile(
     r"(?:日志|遥测|文档|架构|设计|代码|项目|方案|长文|推文|thread|报告|指标|源码|规范|"
+    r"roadmap|排期|矩阵|路线图|计划|执行规划|"
+    r"规则|策略|流程|标准|守则|机制|底层|契合度|依赖|管线|渲染|截图|画面|视觉|"
     r"(?<![A-Za-z])(?:logs?|telemetry|docs?|documents?|architecture|codebase|repos?|"
-    r"projects?|proposals?|articles?|threads?|specs?|metrics|traces?|csv)(?![A-Za-z]))",
+    r"projects?|proposals?|articles?|threads?|specs?|metrics|traces?|csv|schedule|matrix|roadmap|"
+    r"rules?|polic(?:y|ies)|guidelines?|workflows?|pipelines?|plates?|renders?|screenshots?|visuals?|meshes?|scenes?|artifacts?|benchmarks?)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+WEAK_OBJECT_SIGNAL_RE = re.compile(
+    r"(?:现状|进展|进度|模块|系统|产品|接口|"
+    r"(?<![A-Za-z])(?:status|progress|modules?|interfaces?)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+DELIVERABLE_SIGNAL_RE = re.compile(
+    r"(?:"
+    r"(?:给出|制定|输出|提供|形成|拆出)[^\n]{0,16}(?:规划|计划|方案|路线图|排期|清单)"
+    r"|(?<![A-Za-z])(?:execution\s+plan|implementation\s+plan|action\s+plan|next\s+steps|rollout\s+plan)(?![A-Za-z])"
+    r")",
+    re.IGNORECASE,
+)
+_DOC_NOUN_PATTERN = (
+    r"(?:文档|roadmap|排期|矩阵|路线图|计划|设计|架构|规范|报告|文件|"
+    r"现状|进展|规则|策略|模块|产品|"
+    r"docs?|documents?|files?|specs?|matrix|schedule|codebase|repo)"
+)
+LOCAL_MULTI_DOC_SIGNAL_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+\.(?:md|py|ts|tsx|js|jsx|go|rs|java|cpp|c|h|json|ya?ml|toml|txt|rst|csv|log)(?![A-Za-z0-9_.-])"
+    r"|(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+"
+    r"|(?<![A-Za-z])(?:this\s+(?:project|repo|repository|codebase)|our\s+(?:project|repo|repository|codebase)|"
+    r"repo|repository|codebase)(?![A-Za-z])"
+    r"|(?:当前|这个|本)(?:仓库|项目|代码库)"
+    rf"|{_DOC_NOUN_PATTERN}[^\n]{{0,24}}(?:以及|和|与|(?<![A-Za-z])and(?![A-Za-z]))[^\n]{{0,24}}{_DOC_NOUN_PATTERN}"
+    r")",
+    re.IGNORECASE,
+)
+PLANNING_DOC_MUTATION_RE = re.compile(
+    r"(?:(?:更新|修订|优化|完善|同步|维护|调整|拆分|整理)[^\n]{0,16}"
+    r"(?:roadmap|路线图|排期|矩阵|推进计划|权威文档|架构文档|规则|策略)|"
+    r"(?<![A-Za-z])(?:update|revise|sync|refine|split|reorganize)\s+(?:the\s+)?"
+    r"(?:[A-Za-z0-9_-]+\s+){0,2}(?:roadmap|schedule|matrix|plan|rules|policy|guidelines)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+STATUS_PHASE_LOOKUP_RE = re.compile(
+    r"(?:(?:更新|修订|改|调整)了[^\n]{0,16}(?:吗|没有)|在哪个(?:版本)?阶段)",
+    re.IGNORECASE,
+)
+ACTIVE_PLANNING_IMPERATIVE_RE = re.compile(
+    r"(?:全面更新|制定|规划|输出|拆分|继续优化|深入|审核|审查|审计|重构|起草|撰写|"
+    r"(?<![A-Za-z])(?:audit|architect|decompose|plan|planning|draft|write|refactor)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+REPO_PLANNING_DOC_RE = re.compile(
+    r"(?:roadmap|排期|矩阵|路线图|文档|架构|代码库|仓库|"
+    r"(?<![A-Za-z])(?:docs?|documents?|schedule|matrix|roadmap|architecture|codebase|repo)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+REPO_PLANNING_INTENT_RE = re.compile(
+    r"(?:规划|制定|拆解|执行计划|执行规划|"
+    r"(?:给出|制定|输出|提供|形成|拆出)[^\n]{0,16}(?:规划|计划|路线图|排期|清单)|"
+    r"(?:更新|修订|优化|完善|同步|调整|推进)[^\n]{0,16}(?:roadmap|路线图|排期|矩阵|推进计划|计划|权威文档)|"
+    r"(?:接下来|后续|下一步)(?:应该)?(?:怎么走|如何推进|做什么|怎么安排)|"
+    r"批准(?:并行)?启动|"
+    r"(?<![A-Za-z])(?:plan|planning|execution\s+plan|implementation\s+plan|action\s+plan|next\s+steps|rollout\s+plan)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+STRONG_PLANNING_AUDIT_RE = re.compile(
+    r"(?:"
+    r"(?:roadmap|排期|矩阵|路线图|架构|architecture|codebase)[^\n]{0,40}(?:审查|审计|规划|制定|设计|audit|review|plan|planning|architect)"
+    r"|(?:审查|审计|规划|制定|设计|audit|review|plan|planning|architect)[^\n]{0,40}(?:roadmap|排期|矩阵|路线图|架构|architecture|codebase)"
+    r")",
+    re.IGNORECASE,
+)
+WRITING_ACTION_RE = re.compile(
+    r"(?:写|起草|润色|翻译|改写|撰写|(?<![A-Za-z])(?:draft|write|polish|translate|rewrite)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+NON_EXECUTION_HEAVY_RE = re.compile(
+    r"(?:审查|审计|全库|全仓|盲审|架构摸底|技术方案|设计文档|架构文档|重构方案|roadmap|排期|矩阵|路线图|"
+    r"(?<![A-Za-z])(?:audit|blind\s*audit|blind\s*review|architecture|refactor|migration\s+(?:proposal|plan|doc)|rfc|design\s+doc|codebase|repo-wide)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+EXPLICIT_BRIDGE_REQUEST_RE = re.compile(
+    r"(?:用\s*bridge|走\s*bridge|(?<![A-Za-z])(?:use|via|with)\s+bridge(?![A-Za-z])|(?<![A-Za-z])offload(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+_LOCAL_CONTEXT_HINT_FALLBACK_RE = re.compile(
+    r"(?:"
+    r"(?:^|[\s\"'`(])(?:/(?:Users|home|tmp|var|opt|etc)/|\./|\.\./|~/)"
+    r"|\b[A-Za-z0-9_./-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte)\b"
+    r"|当前(?:仓库|项目|目录|代码|分支|文件|报错|日志)"
+    r"|这个(?:仓库|项目|文件|函数|类|模块|接口|脚本|报错|日志)"
+    r"|我们(?:的)?(?:仓库|项目|代码|服务|后端|前端)"
+    r"|(?:帮我|直接)?(?:改|修改|修复|重构|删除|新增|提交|commit|push)\s*(?:代码|文件|函数|bug)"
+    r"|(?<![A-Za-z])(?:this\s+(?:repo|project|codebase|file|function|module|branch|diff|error|log)|"
+    r"our\s+(?:repo|codebase|project)|in\s+this\s+directory|git\s+(?:diff|status|log|branch))(?![A-Za-z])"
+    r")",
     re.IGNORECASE,
 )
 SCOPE_DEPTH_SIGNAL_RE = re.compile(
     r"(?:这几个|这些|多个|批量|所有|整个|全量|完整|深入|核心要点|为什么|根因|爆火|趋势|对比|架构图|\d{3,4}\s*(?:字|词)|"
+    r"深度|全面|详细|彻底|后续|底层|权威|并行|全局|端到端|"
     r"(?<![A-Za-z])(?:these|multiple|several|entire|whole|full|deep|core\s+points?|"
-    r"why|root\s+cause|spikes?|trending|comparing|\d{3,4}[-\s]*words?)(?![A-Za-z]))",
+    r"why|root\s+cause|spikes?|trending|comparing|\d{3,4}[-\s]*words?|"
+    r"e2e|in-?depth|thorough|detailed|comprehensive|end-to-end|parallel|holistic)(?![A-Za-z]))",
     re.IGNORECASE,
 )
 # Everyday conversation offload signals (research/Q&A, comparison, drafting, summarizing, explaining, brainstorming)
@@ -185,26 +332,73 @@ EVERYDAY_OFFLOAD_RE = re.compile(
     r"(?:"
     r"对比一下|比较一下|优缺点|技术选型|怎么选|选哪个|评估一下|可行吗|靠谱吗|值不值得|"
     r"讲讲原理|解释一下|原理是什么|有什么区别|区别是什么|为什么会|"
-    r"调研一下|查一下|搜一下|总结一下|归纳一下|梳理一下|整理一下|复盘一下|"
+    r"调研一下|(?<![检排核巡复审追])查一下|搜一下|总结一下|归纳一下|梳理一下|整理一下|复盘一下|"
     r"头脑风暴|脑暴|给个思路|出个方案|列个方案|设计一下|规划一下|"
     r"帮我(?:写|起草|润色|改写|扩写|缩写|翻译|总结|分析|看看这个(?:方案|思路|架构|设计|文档|报错|日志|问题))|"
     r"写(?:一段|一份|个|篇)[^\n]{0,16}(?:邮件|周报|日报|文案|帖子|简介|大纲|方案|总结|报告|提示词|prompt|介绍|回复)|"
     r"润色一下|翻译成|改写成|"
+    r"(?:我)?是不是[^\n]{0,16}(?:选错|用错|搞错|理解错|漏了|少了)|"
+    r"应该选(?:哪个|什么|[A-Za-z0-9_ \t-]{2,24})|"
+    r"换(?:成|用)[^\n]{0,16}(?:更好|行不行|合适吗)|"
+    r"有没有(?:更多|其他|别的|什么)?(?:想法|建议|思路|方案|办法|优化空间)|"
+    r"(?:你觉得|你怎么看|有什么建议|给点建议|怎么看这个|评价一下|自己评价)|"
+    r"还有什么(?:没|没有|遗漏|漏掉|需要|可以){1,2}(?:做|完成|补|加|改)|"
+    r"(?:做到|进行到|推进到)(?:哪里|哪一步|什么程度)了|"
+    r"(?:那边|接下来|下一步)?(?:我)?该怎么(?:操作|做|走|推进|处理)|"
+    r"(?:为什么|为啥|怎么会)[^\n]{2,28}(?:报错|失败|卡住|变慢|不行|没生效|不触发|丢了|不一致)|"
+    r"(?:为什么能|如何才能)(?:实现|做到)|列(?:出|清楚)?[^\n]{0,8}清单|"
+    r"(?:有没有|还有什么)(?:办法|方案|思路)|根因是什么|怎么定位|"
+    r"(?:另外|前提是|如果改成)[^\n]{6,48}(?:继续优化|细化|怎么|能不能|行不行)|"
     r"(?<![A-Za-z])(?:"
     r"compare\s+\S+|pros\s+and\s+cons|trade[-\s]?offs?|what(?:'s|\s+is)\s+the\s+difference|"
-    r"explain\s+(?:how|why|the\s+difference)|how\s+does\s+\S+.{0,40}\s+work|"
+    r"explain\s+(?:how|why|the\s+difference)|how\s+does\s+\S+[^\n]{0,40}\s+work|"
     r"brainstorm|summarize|summarise|evaluate\s+(?:whether|if|this|these)|recommend\s+(?:a|an|the|which)|"
-    r"(?:draft|write|polish|rewrite|translate)\s+(?:a|an|this|the|my)\s+(?:[A-Za-z0-9_-]+\s+){0,2}(?:email|summary|outline|post|reply|proposal|report|doc|copy|prompt)"
+    r"(?:draft|write|polish|rewrite|translate)\s+(?:a|an|this|the|my)\s+(?:[A-Za-z0-9_-]+\s+){0,2}(?:email|summary|outline|post|reply|proposal|report|doc|copy|prompt)|"
+    r"did\s+i\s+(?:pick|choose)\s+the\s+wrong|should\s+i\s+(?:use|switch\s+to|choose)|"
+    r"any\s+(?:other\s+)?(?:ideas?|suggestions?|thoughts?)|what\s+do\s+you\s+think|your\s+thoughts\s+on|"
+    r"what(?:'s|\s+is)\s+(?:left|missing|remaining)|where\s+are\s+we\s+at|what\s+should\s+i\s+do\s+next"
     r")(?![A-Za-z])"
     r")",
     re.IGNORECASE,
 )
+TECHNICAL_DOMAIN_RE = re.compile(
+    r"(?:触发|分类器|路由|并发|锁|缓存|内存|性能|延迟|调度|协议|接口|模块|系统|模型|"
+    r"数据库|索引|队列|容器|部署|构建|编译|测试|单测|回归|沙箱|权限|安全|兼容|"
+    r"重构|迁移|同步|异步|状态机|守护进程|插件|钩子|权重|训练|推理|网格|材质|着色器|"
+    r"碰撞|物理|运动学|仿真|帧率|粒子|"
+    r"(?<![A-Za-z])(?:trigger|classifier|routing|concurrency|lock|cache|memory|latency|"
+    r"throughput|scheduler|protocol|interface|module|system|model|database|index|queue|"
+    r"container|deploy|build|compile|test|regression|sandbox|permission|security|"
+    r"compatibility|refactor|migration|sync|async|state\s+machine|daemon|plugin|hook|"
+    r"shader|mesh|physics|kinematics|simulation|api|cli|sdk|mcp|gpu|cpu|fps|abi|ci|cd)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+OPEN_ENGINEERING_CONSULT_RE = re.compile(
+    r"(?:建议|思路|方案|做法|取舍|怎么走|如何推进|如何处理|比较|评价|评估|契合|整合|"
+    r"(?<![A-Za-z])(?:architect|trade[-\s]?off|approach|strategy|recommend|"
+    r"how\s+should\s+(?:we|i)|what\s+do\s+you\s+think)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+_STRUCTURAL_REF_RE = re.compile(
+    r"`[^`\n]{2,64}`"
+    r"|(?:[A-Za-z0-9_.-]{1,40}/)+[A-Za-z0-9_.-]{1,64}"
+    r"|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{1,48}\.(?:py|ts|tsx|js|jsx|go|rs|java|cpp|c|h|hpp|json|ya?ml|toml|md|txt|rst|csv|log|sh|html|css)(?![A-Za-z0-9_.-])",
+    re.IGNORECASE,
+)
+EVERYDAY_ITERATIVE_REFINEMENT_RE = re.compile(
+    r"(?:另外|前提是|如果改成)[^\n]{6,48}(?:继续优化|细化|怎么|能不能|行不行)",
+    re.IGNORECASE,
+)
 TRIVIAL_LOCAL_RE = re.compile(
     r"^\s*(?:"
-    r"(?:你好|您好|hi|hello|hey|ok|okay|好的|好|行|嗯|收到|谢谢|感谢|继续|continue|go|yes|no|对|对的|可以|没问题|跳过|算了)[!！。.~～?？\s]*|"
+    r"(?:你好|您好|hi|hello|hey|ok|okay|好的|好|行|嗯|收到|谢谢|感谢|继续|继续吧|重试|再试一次|"
+    r"好了|重启了|跑通了|确认|明白|了解|知道了|赞|厉害|棒|"
+    r"continue|go|yes|no|done|lgtm|proceed|ship\s+it|对|对的|可以|没问题|跳过|算了)[!！。.~～?？\s]*|"
     r"(?:git\s+(?:status|diff|log|add|commit|push|pull|branch|checkout)|"
     r"(?:运行|跑一下|执行)\s*(?:测试|单测|pytest|unittest|npm\s+test|git\s+\w+)|"
-    r"提交(?:并|一下)?\s*(?:push|代码)?|push\s*一下|看下?\s*git\s*状态)[^\n]{0,40}"
+    r"提交(?:并|一下)?\s*(?:push|代码)?|push\s*一下|看下?\s*git\s*状态)[^\n]{0,40}|"
+    r"(?:ls|cat|head|tail|pwd|cd|mkdir|rm|mv|cp|chmod|pkill|kill|ps|htop|nvidia-smi|docker\s+ps|rg|grep)"
+    r"(?:\s+(?!(?:and|then|please|audit|review|explain|analyze|analyse|compare|summarize|summarise|refactor|check|inspect)\b)[^\s\u4e00-\u9fff]{1,48}){0,6}\s*"
     r")$",
     re.IGNORECASE,
 )
@@ -400,6 +594,15 @@ def _normalize_browser_policy(raw: Any, default: str = "existing-first") -> str:
     return _BROWSER_POLICY_ALIASES.get(cleaned, default)
 
 
+def _normalize_trigger_sensitivity(
+    raw: Any, default: str = DEFAULT_TRIGGER_SENSITIVITY
+) -> str:
+    cleaned = str(raw or "").strip().lower().replace("_", "-")
+    if cleaned in VALID_TRIGGER_SENSITIVITIES:
+        return cleaned
+    return default
+
+
 def _should_spawn_warm_daemon(opts: Dict[str, Any]) -> bool:
     if os.environ.get("AGY_BRIDGE_AUTO_WARM", "").strip().lower() in ("0", "false", "off", "no"):
         return False
@@ -423,9 +626,10 @@ def _load_guard_config_options() -> Dict[str, Any]:
         "autopilot": True,
         "background_dispatch": True,
         "browser_policy": "existing-first",
+        "trigger_sensitivity": DEFAULT_TRIGGER_SENSITIVITY,
         "auto_warm_daemon": False,
-        "default_everyday_model": "4 Carbon",
-        "default_everyday_thinking": "Low",
+        "default_everyday_model": "4 Hydrogen",
+        "default_everyday_thinking": "High",
         "bg_dispatch_max_chars": 4000,
         "extra_whitelist_segments": (),
     }
@@ -459,6 +663,10 @@ def _load_guard_config_options() -> Dict[str, Any]:
                     opts["background_dispatch"] = bool(data.get("background_dispatch"))
                 if "browser_policy" in data and data.get("browser_policy") is not None:
                     opts["browser_policy"] = _normalize_browser_policy(data.get("browser_policy"))
+                if "trigger_sensitivity" in data and data.get("trigger_sensitivity") is not None:
+                    opts["trigger_sensitivity"] = _normalize_trigger_sensitivity(
+                        data.get("trigger_sensitivity")
+                    )
                 if "auto_warm_daemon" in data and data.get("auto_warm_daemon") is not None:
                     explicit_auto_warm = bool(data.get("auto_warm_daemon"))
                     opts["auto_warm_daemon"] = explicit_auto_warm
@@ -487,6 +695,9 @@ def _load_guard_config_options() -> Dict[str, Any]:
             opts["auto_warm_daemon"] = opts["browser_policy"] == "warm-pool"
     if os.environ.get("AGY_BRIDGE_NO_LAUNCH", "").strip().lower() in ("1", "true", "on", "yes"):
         opts["browser_policy"] = "existing-only"
+    env_sens = os.environ.get("AGY_BRIDGE_TRIGGER_SENSITIVITY", "").strip().lower()
+    if env_sens in VALID_TRIGGER_SENSITIVITIES:
+        opts["trigger_sensitivity"] = env_sens
     env_everyday = os.environ.get("AGY_BRIDGE_EVERYDAY_AUTO", "").strip().lower()
     if env_everyday in ("0", "false", "off", "no"):
         opts["everyday_auto"] = False
@@ -694,6 +905,7 @@ def _default_state(platform: str) -> Dict[str, Any]:
         "soft_warned_episode": 0,
         "nudged_tasks": [],
         "override_local_only": False,
+        "repo_planning_active": False,
         "bridge_status": "idle",
         "episode_id": 1,
         "last_collected_at": None,
@@ -708,11 +920,13 @@ def _normalize_state(raw: Any, platform: str) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         return state
     if isinstance(raw.get("large_files"), list):
-        state["large_files"] = [str(x) for x in raw["large_files"] if isinstance(x, str)]
+        state["large_files"] = list(
+            dict.fromkeys(str(x) for x in raw["large_files"] if isinstance(x, str))
+        )
     if isinstance(raw.get("large_file_ids"), list):
-        state["large_file_ids"] = [
-            str(x) for x in raw["large_file_ids"] if isinstance(x, str)
-        ]
+        state["large_file_ids"] = list(
+            dict.fromkeys(str(x) for x in raw["large_file_ids"] if isinstance(x, str))
+        )
 
     crl = _to_int(raw.get("cum_read_lines"))
     state["cum_read_lines"] = crl if (crl is not None and crl >= 0) else 0
@@ -744,6 +958,7 @@ def _normalize_state(raw: Any, platform: str) -> Dict[str, Any]:
     if isinstance(raw.get("nudged_tasks"), list):
         state["nudged_tasks"] = [str(x) for x in raw["nudged_tasks"] if isinstance(x, str)]
     state["override_local_only"] = bool(raw.get("override_local_only", False))
+    state["repo_planning_active"] = bool(raw.get("repo_planning_active", False))
 
     raw_status = raw.get("bridge_status")
     if isinstance(raw_status, str) and raw_status in VALID_BRIDGE_STATUSES:
@@ -1482,137 +1697,675 @@ def _extract_prompt_text(platform: str, payload: Dict[str, Any]) -> str:
     return CONTEXT_SUMMARY_RE.sub("", text).strip()
 
 
+def _normalize_prompt_for_classification(text: str) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    user_reqs = USER_REQUEST_RE.findall(raw)
+    if user_reqs:
+        unwrapped = user_reqs[-1].strip()
+    else:
+        unwrapped = CONTEXT_SUMMARY_RE.sub("", raw).strip()
+    return re.sub(r"(?m)^\s*(?:>\s*)+", "", unwrapped).strip()
+
+
+def _is_safe_for_bg_predispatch_local(
+    prompt: str,
+    *,
+    tier: str,
+    max_chars: int = 4000,
+) -> Tuple[bool, str]:
+    ap = _load_autopilot_module()
+    if ap is not None and hasattr(ap, "is_safe_for_background_predispatch"):
+        try:
+            return ap.is_safe_for_background_predispatch(
+                prompt, tier=tier, max_chars=max_chars
+            )
+        except Exception:
+            pass
+    cleaned = str(prompt or "").strip()
+    if not cleaned:
+        return False, "empty_prompt"
+    if tier != "everyday":
+        return False, "not_everyday_tier"
+    if len(cleaned) > max_chars:
+        return False, "exceeds_max_chars"
+    if _LOCAL_CONTEXT_HINT_FALLBACK_RE.search(cleaned):
+        return False, "references_local_context"
+    return True, "eligible"
+
+
+def _map_bg_skip_reason(raw_reason: str) -> str:
+    if raw_reason == "references_local_context":
+        return "local_repo_context"
+    return raw_reason or "local_repo_context"
+
+
+def _build_prompt_nudge_message(
+    *,
+    tier: str,
+    repo_planning: bool,
+    execution_writing: bool,
+    recommended_model: Optional[str],
+    recommended_thinking: Optional[str],
+    browser_policy: str,
+    bg_job_id: Optional[str] = None,
+) -> str:
+    if tier not in ("heavy", "everyday"):
+        return ""
+    model = recommended_model or ("4 Neon" if tier == "heavy" else "4 Hydrogen")
+    thinking = recommended_thinking or ("XHigh" if tier == "heavy" else "High")
+    if bg_job_id:
+        return (
+            f"[agy-bridge autopilot] Background Web Gemini job {bg_job_id} ({model} / {thinking}) "
+            "is ALREADY RUNNING for this prompt. Do NOT answer from scratch — call "
+            f"mcp_agy-gemini-bridge_bridge_jobs(action=\"wait\", job_id=\"{bg_job_id}\") "
+            "to fetch the completed answer and save AGY quota."
+        )
+    if browser_policy == "existing-only":
+        policy_note = "Browser policy: existing-only (reuses attached Chrome when invoked; no warm pool)."
+    elif browser_policy == "existing-first":
+        policy_note = "Browser policy: existing-first (reuses attached Chrome when invoked)."
+    else:
+        policy_note = "Browser policy: warm-pool."
+
+    if repo_planning:
+        return (
+            f"[agy-guard] Repo planning / multi-doc task detected (recommended: {model} / {thinking}). "
+            "Resolve the target doc/file paths first (never upload the whole repo blindly), and offload via "
+            f'mcp_agy-gemini-bridge_bridge_run(project=".", files=[...], model="{model}", thinking="{thinking}") '
+            "with your task prompt, or probe with quick_outline + <=150-line slices. "
+            f"{policy_note}"
+        )
+    if execution_writing:
+        return (
+            f"[agy-guard] Writing/execution offload candidate detected (recommended: {model} / {thinking}). "
+            "Prefer native tool "
+            f"mcp_agy-gemini-bridge_bridge_run(prompt='...', model='{model}', thinking='{thinking}') "
+            f"(or CLI `agy-bridge run --type content-draft --title '...' --model '{model}' --thinking {thinking} --instructions '...'`) "
+            f"to save AGY quota. {policy_note}"
+        )
+    if tier == "heavy":
+        return (
+            f"[agy-guard] Heavy-context task detected (recommended: {model} / {thinking}). "
+            "Probe structure first with quick_outline and targeted <=150-line slices; for >=3 >300-line files "
+            "or repo-wide audits/research/reviews, offload via "
+            f'mcp_agy-gemini-bridge_bridge_run(project=".", files=[...], model="{model}", thinking="{thinking}") '
+            f"or agy-bridge pack -> relay --mode auto -> collect. {policy_note}"
+        )
+    return (
+        f"[agy-guard] Everyday offload candidate detected (recommended: {model} / {thinking}). "
+        "Prefer native tool "
+        f"mcp_agy-gemini-bridge_bridge_run(prompt='...', model='{model}', thinking='{thinking}') "
+        f"(or CLI `agy-bridge run --type research --title '...' --model '{model}' --thinking {thinking} --instructions '...'`) "
+        f"to save AGY quota. {policy_note}"
+    )
+
+
+def _compute_dispatch_preview(
+    *,
+    normalized: str,
+    would_nudge: bool,
+    tier: str,
+    repo_planning: bool,
+    worker_exempt: bool,
+    override: bool,
+    signals: List[str],
+    opts: Dict[str, Any],
+) -> Tuple[str, Optional[str]]:
+    if worker_exempt:
+        return "skip_worker_brief", "worker_exempt"
+    if override:
+        return "skip_override", "override_local_only"
+    if not would_nudge:
+        if "trivial_local" in signals:
+            return "skip_trivial_local", None
+        if "slash_command" in signals:
+            return "skip_slash_command", None
+        return "skip_no_nudge", None
+
+    browser_policy = str(opts.get("browser_policy") or "existing-first")
+    if browser_policy in ("existing-only", "existing-first"):
+        return "nudge_only", "existing_chrome_policy"
+    if not opts.get("autopilot", True):
+        return "nudge_only", "autopilot_off"
+    if not opts.get("background_dispatch", True):
+        return "nudge_only", "bg_dispatch_disabled"
+    if tier != "everyday":
+        return "nudge_only", ("local_repo_context" if repo_planning else "heavy_tier")
+    safe, safe_reason = _is_safe_for_bg_predispatch_local(
+        normalized,
+        tier=tier,
+        max_chars=int(opts.get("bg_dispatch_max_chars") or 4000),
+    )
+    if not safe:
+        return "nudge_only", _map_bg_skip_reason(safe_reason)
+    return "bg_predispatch_eligible", None
+
+
+def _score_prompt_unit(
+    unit_text: str,
+    *,
+    everyday_enabled: bool,
+    allow_light_penalty: bool,
+    allow_planning_mutation: bool = True,
+) -> Tuple[int, List[str], bool, bool, bool]:
+    """Score a single clause or whole non-negated prompt unit."""
+    if LOCAL_GIT_ONLY_RE.fullmatch(unit_text.strip()):
+        return 0, ["local_git_clause"], False, False, False
+
+    score = 0
+    signals: List[str] = []
+    is_strong = bool(STRONG_HEAVY_RE.search(unit_text))
+    if is_strong:
+        score += 3
+        signals.append("strong_heavy")
+
+    has_deep_action = bool(DEEP_ACTION_SIGNAL_RE.search(unit_text))
+    has_action = bool(ACTION_SIGNAL_RE.search(unit_text))
+    has_weak_action = bool(WEAK_ACTION_SIGNAL_RE.search(unit_text))
+    has_object = bool(OBJECT_SIGNAL_RE.search(unit_text))
+    has_weak_object = bool(WEAK_OBJECT_SIGNAL_RE.search(unit_text))
+    has_scope = bool(SCOPE_DEPTH_SIGNAL_RE.search(unit_text))
+    has_deliverable = bool(DELIVERABLE_SIGNAL_RE.search(unit_text))
+    has_local_multi = bool(LOCAL_MULTI_DOC_SIGNAL_RE.search(unit_text))
+    has_planning_doc_mutation = bool(
+        allow_planning_mutation and PLANNING_DOC_MUTATION_RE.search(unit_text)
+    )
+
+    if has_deep_action or has_action or has_object:
+        if has_deep_action:
+            score += 2
+            signals.append("deep_action")
+        elif has_action:
+            score += 1
+            signals.append("action")
+        elif has_weak_action:
+            score += 1
+            signals.append("weak_action")
+
+        if has_object:
+            score += 1
+            signals.append("object")
+        elif has_weak_object:
+            score += 1
+            signals.append("weak_object")
+    elif has_weak_action or has_weak_object:
+        score += 1
+        signals.append("weak_action_object")
+
+    if has_scope:
+        score += 1
+        signals.append("scope_depth")
+    if has_deliverable:
+        score += 2
+        signals.append("deliverable")
+    if has_planning_doc_mutation:
+        score += 2
+        signals.append("planning_doc_mutation")
+    if has_local_multi:
+        score += 1
+        signals.append("local_multi_doc")
+
+    is_everyday = False
+    if everyday_enabled and EVERYDAY_OFFLOAD_RE.search(unit_text):
+        is_everyday = True
+        if score < 2:
+            score = 2
+        signals.append("everyday_conversation")
+
+    light_penalized = False
+    if allow_light_penalty and LIGHT_EDIT_ANCHOR_RE.search(unit_text) and not is_strong:
+        score -= 3
+        signals.append("light_edit_anchor")
+        light_penalized = True
+
+    return score, signals, is_strong, is_everyday, light_penalized
+
+
+def _compute_structural_bonus(
+    normalized: str,
+    non_negated_clauses: List[str],
+    best_signals: List[str],
+) -> int:
+    """Return +1 structural bonus for multi-clause, multi-file, or technical question prompts."""
+    if len(normalized) < 24:
+        return 0
+    if len(non_negated_clauses) >= 3 and len(normalized) >= 45:
+        return 1
+    distinct_refs = set(_STRUCTURAL_REF_RE.findall(normalized))
+    if len(distinct_refs) >= 2 and (
+        len(normalized) >= 40
+        or ACTION_SIGNAL_RE.search(normalized)
+        or DEEP_ACTION_SIGNAL_RE.search(normalized)
+        or OPEN_ENGINEERING_CONSULT_RE.search(normalized)
+        or "?" in normalized
+        or "？" in normalized
+    ):
+        return 1
+    if "?" in normalized or "？" in normalized:
+        if OBJECT_SIGNAL_RE.search(normalized) or TECHNICAL_DOMAIN_RE.search(normalized):
+            return 1
+    return 0
+
+
 def classify_prompt_intent(
     text: str,
     *,
     everyday: Optional[bool] = None,
+    sensitivity: Optional[str] = None,
+    session_ctx: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Multi-signal heavy & everyday conversation offload classifier with negation/light-edit guards."""
-    raw = str(text or "").strip()
-    if not raw:
-        return {
-            "would_nudge": False,
-            "score": 0,
-            "tier": "none",
-            "reason": "below_threshold",
-            "override": False,
-            "signals": [],
-        }
-
-    if OVERRIDE_RE.search(raw):
-        return {
-            "would_nudge": False,
-            "score": 0,
-            "tier": "none",
-            "reason": "override_local_only",
-            "override": True,
-            "signals": ["override_local_only"],
-        }
-
-    if TRIVIAL_LOCAL_RE.match(raw):
-        return {
-            "would_nudge": False,
-            "score": 0,
-            "tier": "none",
-            "reason": "below_threshold",
-            "override": False,
-            "signals": ["trivial_local"],
-        }
-
-    if re.match(r"^/[A-Za-z0-9_:-]+(?:\s|$)", raw):
-        return {
-            "would_nudge": False,
-            "score": 0,
-            "tier": "none",
-            "reason": "below_threshold",
-            "override": False,
-            "signals": ["slash_command"],
-        }
-
-    everyday_enabled = (
-        bool(everyday)
-        if everyday is not None
-        else bool(_load_guard_config_options().get("everyday_auto", True))
+    """Multi-signal whole-prompt + clause offload classifier with role routing & safety guards."""
+    opts = _load_guard_config_options()
+    eff_sensitivity = _normalize_trigger_sensitivity(
+        sensitivity if sensitivity is not None else opts.get("trigger_sensitivity"),
+        DEFAULT_TRIGGER_SENSITIVITY,
     )
+    browser_policy = str(opts.get("browser_policy") or "existing-first")
+    raw = str(text or "").strip()
+    normalized = _normalize_prompt_for_classification(raw)
 
-    clauses = [c.strip() for c in CLAUSE_SPLIT_RE.split(raw) if c and c.strip()]
+    def _finish(
+        *,
+        would_nudge: bool,
+        score: int,
+        tier: str,
+        reason: str,
+        override: bool,
+        signals: List[str],
+        clauses: List[str],
+        penalties: List[str],
+        worker_exempt: bool,
+        repo_planning: bool,
+        execution_writing: bool,
+    ) -> Dict[str, Any]:
+        rec_model: Optional[str] = None
+        rec_thinking: Optional[str] = None
+        role_label = ""
+        if would_nudge:
+            if repo_planning or (tier == "heavy" and not execution_writing):
+                rec_model = "4 Neon"
+                rec_thinking = "XHigh"
+            elif execution_writing:
+                rec_model = "4 Hydrogen"
+                rec_thinking = "High"
+            else:
+                rec_model = str(opts.get("default_everyday_model") or "4 Hydrogen")
+                rec_thinking = str(opts.get("default_everyday_thinking") or "High")
+            role_label = f"{rec_model} / {rec_thinking}"
+
+        dispatch_decision, bg_skip_reason = _compute_dispatch_preview(
+            normalized=normalized,
+            would_nudge=would_nudge,
+            tier=tier,
+            repo_planning=repo_planning,
+            worker_exempt=worker_exempt,
+            override=override,
+            signals=signals,
+            opts=opts,
+        )
+        rendered_nudge = (
+            _build_prompt_nudge_message(
+                tier=tier,
+                repo_planning=repo_planning,
+                execution_writing=execution_writing,
+                recommended_model=rec_model,
+                recommended_thinking=rec_thinking,
+                browser_policy=browser_policy,
+            )
+            if would_nudge
+            else ""
+        )
+        return {
+            "would_nudge": would_nudge,
+            "score": score,
+            "tier": tier,
+            "reason": reason,
+            "override": override,
+            "signals": signals,
+            "normalized_text": normalized,
+            "clauses": clauses,
+            "penalties": penalties,
+            "worker_exempt": worker_exempt,
+            "repo_planning": repo_planning,
+            "execution_writing": execution_writing,
+            "recommended_model": rec_model,
+            "recommended_thinking": rec_thinking,
+            "role_label": role_label,
+            "dispatch_decision": dispatch_decision,
+            "bg_skip_reason": bg_skip_reason,
+            "rendered_nudge": rendered_nudge,
+            "trigger_sensitivity": eff_sensitivity,
+            "browser_policy": browser_policy,
+        }
+
+    if not normalized:
+        return _finish(
+            would_nudge=False,
+            score=0,
+            tier="none",
+            reason="below_threshold",
+            override=False,
+            signals=[],
+            clauses=[],
+            penalties=[],
+            worker_exempt=False,
+            repo_planning=False,
+            execution_writing=False,
+        )
+
+    if WORKER_BRIEF_RE.search(normalized):
+        return _finish(
+            would_nudge=False,
+            score=0,
+            tier="none",
+            reason="below_threshold",
+            override=False,
+            signals=["worker_exempt"],
+            clauses=[normalized],
+            penalties=[],
+            worker_exempt=True,
+            repo_planning=False,
+            execution_writing=False,
+        )
+
+    if AUTOMATED_BANNER_RE.search(normalized):
+        return _finish(
+            would_nudge=False,
+            score=0,
+            tier="none",
+            reason="below_threshold",
+            override=False,
+            signals=["automated_banner"],
+            clauses=[normalized],
+            penalties=[],
+            worker_exempt=True,
+            repo_planning=False,
+            execution_writing=False,
+        )
+
+    if OVERRIDE_RE.search(normalized):
+        return _finish(
+            would_nudge=False,
+            score=0,
+            tier="none",
+            reason="override_local_only",
+            override=True,
+            signals=["override_local_only"],
+            clauses=[normalized],
+            penalties=[],
+            worker_exempt=False,
+            repo_planning=False,
+            execution_writing=False,
+        )
+
+    if TRIVIAL_LOCAL_RE.fullmatch(normalized):
+        return _finish(
+            would_nudge=False,
+            score=0,
+            tier="none",
+            reason="below_threshold",
+            override=False,
+            signals=["trivial_local"],
+            clauses=[normalized],
+            penalties=[],
+            worker_exempt=False,
+            repo_planning=False,
+            execution_writing=False,
+        )
+
+    if re.match(r"^/[A-Za-z0-9_:-]+(?:\s|$)", normalized):
+        return _finish(
+            would_nudge=False,
+            score=0,
+            tier="none",
+            reason="below_threshold",
+            override=False,
+            signals=["slash_command"],
+            clauses=[normalized],
+            penalties=[],
+            worker_exempt=False,
+            repo_planning=False,
+            execution_writing=False,
+        )
+
+    if everyday is True:
+        everyday_enabled = True
+    elif everyday is False:
+        everyday_enabled = False
+    elif eff_sensitivity == "conservative":
+        everyday_enabled = bool(EXPLICIT_BRIDGE_REQUEST_RE.search(normalized))
+    else:
+        everyday_enabled = bool(opts.get("everyday_auto", True))
+
+    clauses = [c.strip() for c in CLAUSE_SPLIT_RE.split(normalized) if c and c.strip()]
     if not clauses:
-        clauses = [raw]
+        clauses = [normalized]
 
-    best_score = 0
-    best_signals: List[str] = []
+    non_negated_clauses: List[str] = []
+    penalties: List[str] = []
     any_light_anchor = False
-    any_strong = False
-    any_everyday = False
-
+    any_negated = False
     for clause in clauses:
         if LIGHT_EDIT_ANCHOR_RE.search(clause):
             any_light_anchor = True
         if NEGATION_CLAUSE_RE.search(clause):
+            any_negated = True
             continue
-        score = 0
-        signals: List[str] = []
-        if STRONG_HEAVY_RE.search(clause):
-            score += 3
-            signals.append("strong_heavy")
-            any_strong = True
-        else:
-            has_action = bool(ACTION_SIGNAL_RE.search(clause))
-            has_object = bool(OBJECT_SIGNAL_RE.search(clause))
-            has_scope = bool(SCOPE_DEPTH_SIGNAL_RE.search(clause))
-            if has_action:
-                score += 1
-                signals.append("action")
-            if has_object:
-                score += 1
-                signals.append("object")
-            if has_scope:
-                score += 1
-                signals.append("scope_depth")
-            if everyday_enabled and EVERYDAY_OFFLOAD_RE.search(clause):
-                any_everyday = True
-                if score < 2:
-                    score = 2
-                signals.append("everyday_conversation")
-        if LIGHT_EDIT_ANCHOR_RE.search(clause) and "strong_heavy" not in signals:
-            score -= 3
-            signals.append("light_edit_anchor")
-        if score > best_score:
-            best_score = score
-            best_signals = signals
+        non_negated_clauses.append(clause)
+    if any_negated:
+        penalties.append("negated_clause")
 
-    # Also allow global multi-signal combo across non-negated clauses when user spreads
-    # action/object/scope across two short clauses without hitting any negation.
-    non_negated_text = " ".join(c for c in clauses if not NEGATION_CLAUSE_RE.search(c))
-    if not any_strong and non_negated_text:
-        g_signals: List[str] = []
-        g_score = 0
-        if ACTION_SIGNAL_RE.search(non_negated_text):
-            g_score += 1
-            g_signals.append("action")
-        if OBJECT_SIGNAL_RE.search(non_negated_text):
-            g_score += 1
-            g_signals.append("object")
-        if SCOPE_DEPTH_SIGNAL_RE.search(non_negated_text):
-            g_score += 1
-            g_signals.append("scope_depth")
-        if everyday_enabled and EVERYDAY_OFFLOAD_RE.search(non_negated_text):
+    non_negated_text = " ".join(non_negated_clauses).strip()
+    if non_negated_text and LIGHT_EDIT_ANCHOR_RE.search(non_negated_text):
+        any_light_anchor = True
+
+    status_check_text = non_negated_text or normalized
+    is_status_phase_lookup = bool(
+        STATUS_PHASE_LOOKUP_RE.search(status_check_text)
+        and not ACTIVE_PLANNING_IMPERATIVE_RE.search(status_check_text)
+    )
+
+    repo_planning = False
+    if non_negated_text and not is_status_phase_lookup:
+        has_doc_or_repo = bool(
+            LOCAL_MULTI_DOC_SIGNAL_RE.search(non_negated_text)
+            or REPO_PLANNING_DOC_RE.search(non_negated_text)
+        )
+        has_planning_intent = bool(
+            DELIVERABLE_SIGNAL_RE.search(non_negated_text)
+            or REPO_PLANNING_INTENT_RE.search(non_negated_text)
+            or PLANNING_DOC_MUTATION_RE.search(non_negated_text)
+        )
+        if has_doc_or_repo and has_planning_intent:
+            repo_planning = True
+
+    any_strong = bool(
+        non_negated_text
+        and (
+            STRONG_HEAVY_RE.search(non_negated_text)
+            or repo_planning
+            or STRONG_PLANNING_AUDIT_RE.search(non_negated_text)
+        )
+    )
+
+    best_score = 0
+    best_signals: List[str] = []
+    any_everyday = False
+
+    for clause in non_negated_clauses:
+        c_score, c_signals, c_strong, c_everyday, _ = _score_prompt_unit(
+            clause,
+            everyday_enabled=everyday_enabled,
+            allow_light_penalty=not any_strong,
+            allow_planning_mutation=not is_status_phase_lookup,
+        )
+        if c_strong:
+            any_strong = True
+        if c_everyday:
             any_everyday = True
-            if g_score < 2:
-                g_score = 2
-            g_signals.append("everyday_conversation")
-        if any_light_anchor:
+        if c_score > best_score:
+            best_score = c_score
+            best_signals = c_signals
+
+    if non_negated_text:
+        g_score, g_signals, g_strong, g_everyday, _ = _score_prompt_unit(
+            non_negated_text,
+            everyday_enabled=everyday_enabled,
+            allow_light_penalty=False,
+            allow_planning_mutation=not is_status_phase_lookup,
+        )
+        if g_strong:
+            any_strong = True
+        if g_everyday:
+            any_everyday = True
+        if repo_planning and "repo_planning" not in g_signals:
+            g_signals.append("repo_planning")
+        if any_light_anchor and not any_strong:
             g_score -= 3
             g_signals.append("light_edit_anchor")
         if g_score > best_score:
             best_score = g_score
             best_signals = g_signals
 
-    if best_score >= 3:
+    if any_light_anchor and not any_strong:
+        penalties.append("light_edit_anchor")
+        if best_score < 0:
+            best_score = 0
+
+    if repo_planning and "repo_planning" not in best_signals:
+        best_signals.append("repo_planning")
+
+    base_score = best_score
+    non_ws_punct_len = len(re.sub(r"[\s\W]+", "", normalized))
+    structural_bonus = 0
+    session_pressure_bonus = 0
+
+    if non_ws_punct_len >= 10 and base_score >= 1 and not any_light_anchor:
+        if base_score in (1, 2) and not is_status_phase_lookup:
+            structural_bonus = _compute_structural_bonus(
+                normalized, non_negated_clauses, best_signals
+            )
+            if structural_bonus >= 1 and "structural_bonus" not in best_signals:
+                best_signals.append("structural_bonus")
+
+        if isinstance(session_ctx, dict) and session_ctx:
+            cum_lines = int(session_ctx.get("cum_read_lines") or 0)
+            cum_bytes = int(session_ctx.get("cum_read_bytes") or 0)
+            large_files_count = int(session_ctx.get("large_files_count") or 0)
+            if cum_lines >= 600 or cum_bytes >= 30720 or large_files_count >= 1:
+                session_pressure_bonus += 1
+                if "session_read_pressure" not in best_signals:
+                    best_signals.append("session_read_pressure")
+
+            check_text = non_negated_text or normalized
+            if (
+                bool(session_ctx.get("repo_planning_active"))
+                and len(normalized) >= 12
+                and (
+                    ACTION_SIGNAL_RE.search(check_text)
+                    or DEEP_ACTION_SIGNAL_RE.search(check_text)
+                    or REPO_PLANNING_INTENT_RE.search(check_text)
+                    or "?" in normalized
+                    or "？" in normalized
+                )
+            ):
+                session_pressure_bonus += 1
+                if "session_planning_carry" not in best_signals:
+                    best_signals.append("session_planning_carry")
+
+        total_bonus = structural_bonus + session_pressure_bonus
+        _signal_weights = {
+            "strong_heavy": 3,
+            "deep_action": 2,
+            "deliverable": 2,
+            "planning_doc_mutation": 2,
+            "action": 1,
+            "weak_action": 1,
+            "object": 1,
+            "weak_object": 1,
+            "weak_action_object": 1,
+            "scope_depth": 1,
+            "local_multi_doc": 1,
+        }
+        lexical_base_score = sum(_signal_weights.get(s, 0) for s in best_signals)
+        if base_score == 1:
+            best_score = base_score + min(1, total_bonus)
+            if (
+                everyday_enabled
+                and not any_light_anchor
+                and structural_bonus >= 1
+                and OPEN_ENGINEERING_CONSULT_RE.search(non_negated_text or normalized)
+            ):
+                any_everyday = True
+                if "open_consult_everyday" not in best_signals:
+                    best_signals.append("open_consult_everyday")
+        elif base_score == 2 and total_bonus >= 1:
+            if lexical_base_score >= 2 or session_pressure_bonus >= 1:
+                best_score = 3
+        elif base_score >= 3 and session_pressure_bonus >= 1:
+            best_score = base_score + min(1, session_pressure_bonus)
+
+    execution_writing = bool(
+        non_negated_text
+        and WRITING_ACTION_RE.search(non_negated_text)
+        and not repo_planning
+        and not NON_EXECUTION_HEAVY_RE.search(non_negated_text)
+    )
+
+    has_action_object = ("deep_action" in best_signals or "action" in best_signals) and (
+        "object" in best_signals
+    )
+    has_planning_sig = bool(
+        repo_planning
+        or "deliverable" in best_signals
+        or "planning_doc_mutation" in best_signals
+        or (
+            non_negated_text
+            and not is_status_phase_lookup
+            and REPO_PLANNING_INTENT_RE.search(non_negated_text)
+        )
+    )
+
+    if eff_sensitivity == "conservative":
+        heavy_threshold = 4
+    elif eff_sensitivity == "proactive" and not any_light_anchor and (
+        any_strong or has_planning_sig or has_action_object
+    ):
+        heavy_threshold = 2
+    else:
+        heavy_threshold = 3
+
+    is_everyday_iterative_consult = bool(
+        everyday_enabled
+        and any_everyday
+        and not any_light_anchor
+        and not any_strong
+        and not repo_planning
+        and not any(
+            s in best_signals
+            for s in ("deep_action", "deliverable", "planning_doc_mutation", "local_multi_doc")
+        )
+        and best_score == 3
+        and EVERYDAY_ITERATIVE_REFINEMENT_RE.search(non_negated_text or normalized)
+    )
+
+    if (
+        best_score >= heavy_threshold
+        and not (any_light_anchor and not any_strong)
+        and not is_everyday_iterative_consult
+    ):
         tier = "heavy"
         reason = "heavy_intent_prompt"
         would_nudge = True
-    elif everyday_enabled and any_everyday and not any_light_anchor and best_score >= 2 and not _is_bridge_self_debug(raw):
+    elif (
+        everyday_enabled
+        and any_everyday
+        and not any_light_anchor
+        and best_score >= 2
+        and not _is_bridge_self_debug(normalized)
+    ):
         tier = "everyday"
         reason = "everyday_intent_prompt"
         would_nudge = True
@@ -1621,14 +2374,19 @@ def classify_prompt_intent(
         reason = "below_threshold"
         would_nudge = False
 
-    return {
-        "would_nudge": would_nudge,
-        "score": best_score,
-        "tier": tier,
-        "reason": reason,
-        "override": False,
-        "signals": best_signals,
-    }
+    return _finish(
+        would_nudge=would_nudge,
+        score=max(0, best_score),
+        tier=tier,
+        reason=reason,
+        override=False,
+        signals=best_signals,
+        clauses=clauses,
+        penalties=penalties,
+        worker_exempt=False,
+        repo_planning=repo_planning,
+        execution_writing=execution_writing,
+    )
 
 
 def _has_unnegated_heavy_intent(text: str) -> bool:
@@ -1652,20 +2410,27 @@ def _handle_prompt_submit(
     text = _extract_prompt_text(platform, payload)
     if not text:
         return {}
-    if WORKER_BRIEF_RE.match(text):
+
+    pre_norm = _normalize_prompt_for_classification(text)
+    if not pre_norm or WORKER_BRIEF_RE.search(pre_norm) or AUTOMATED_BANNER_RE.search(pre_norm):
         return {}
 
-    intent = classify_prompt_intent(text)
-    if _is_bridge_self_debug(text) and not intent["would_nudge"]:
-        return {}
+    opts = _load_guard_config_options()
+    browser_policy = str(opts.get("browser_policy") or "existing-first")
+    trigger_sensitivity = str(opts.get("trigger_sensitivity") or DEFAULT_TRIGGER_SENSITIVITY)
 
-    if intent["override"]:
+    if OVERRIDE_RE.search(pre_norm):
+        intent = classify_prompt_intent(text)
+        rec_model = intent.get("recommended_model")
+        rec_thinking = intent.get("recommended_thinking")
+
         def _mark_override(state: Dict[str, Any]) -> Tuple[int, bool]:
-            ep_id = int(state.get("episode_id", 1))
-            if state.get("override_local_only"):
-                return ep_id, False
+            ep_id_ov = int(state.get("episode_id", 1))
+            if state.get("override_local_only") and not state.get("repo_planning_active"):
+                return ep_id_ov, False
             state["override_local_only"] = True
-            return ep_id, True
+            state["repo_planning_active"] = False
+            return ep_id_ov, True
 
         ep_id = _with_session_state(platform, payload, _mark_override)
         _record_funnel_event(
@@ -1683,23 +2448,54 @@ def _handle_prompt_submit(
                 "reason": "override_local_only",
                 "intent_score": 0,
                 "matched_signals": intent["signals"],
+                "recommended_model": rec_model,
+                "recommended_thinking": rec_thinking,
+                "trigger_sensitivity": trigger_sensitivity,
+                "browser_policy": browser_policy,
+                "bg_skip_reason": intent.get("bg_skip_reason"),
             },
             payload=payload,
             platform=platform,
         )
         return {}
 
-    def _consume_carryover(state: Dict[str, Any]) -> Tuple[Optional[str], bool]:
-        msg = state.get("carryover_nudge_msg")
-        if isinstance(msg, str) and msg.strip():
-            state["carryover_nudge_msg"] = None
-            return msg.strip(), True
-        return None, False
+    is_self_dbg_candidate = _is_bridge_self_debug(pre_norm)
 
-    carryover_msg = _with_session_state(platform, payload, _consume_carryover)
+    def _consume_carryover_and_read_ctx(
+        state: Dict[str, Any]
+    ) -> Tuple[Tuple[Optional[str], Dict[str, Any], int], bool]:
+        ep = int(state.get("episode_id", 1))
+        carry: Optional[str] = None
+        modified = False
+        if not is_self_dbg_candidate:
+            msg = state.get("carryover_nudge_msg")
+            if isinstance(msg, str) and msg.strip():
+                state["carryover_nudge_msg"] = None
+                carry = msg.strip()
+                modified = True
+        ctx = {
+            "cum_read_lines": int(state.get("cum_read_lines") or 0),
+            "cum_read_bytes": int(state.get("cum_read_bytes") or 0),
+            "large_files_count": len(state.get("large_files") or []),
+            "repo_planning_active": bool(state.get("repo_planning_active", False)),
+        }
+        return (carry, ctx, ep), modified
+
+    carryover_msg, session_ctx, ep_id = _with_session_state(
+        platform, payload, _consume_carryover_and_read_ctx
+    )
+
+    intent = classify_prompt_intent(text, session_ctx=session_ctx)
+    normalized = str(intent.get("normalized_text") or text).strip()
+    if intent.get("worker_exempt") or WORKER_BRIEF_RE.search(normalized):
+        return {}
+    if _is_bridge_self_debug(normalized) and not intent["would_nudge"]:
+        return {}
+
+    rec_model = intent.get("recommended_model")
+    rec_thinking = intent.get("recommended_thinking")
 
     if not intent["would_nudge"]:
-        ep_id = _peek_session_episode_id(platform, payload)
         _record_funnel_event(
             {
                 "event": "guard_decision",
@@ -1715,6 +2511,11 @@ def _handle_prompt_submit(
                 "reason": "below_threshold",
                 "intent_score": intent["score"],
                 "matched_signals": intent["signals"],
+                "recommended_model": rec_model,
+                "recommended_thinking": rec_thinking,
+                "trigger_sensitivity": trigger_sensitivity,
+                "browser_policy": browser_policy,
+                "bg_skip_reason": intent.get("bg_skip_reason"),
             },
             payload=payload,
             platform=platform,
@@ -1724,24 +2525,40 @@ def _handle_prompt_submit(
         return {}
 
     task_key = hashlib.sha256(
-        text[:512].encode("utf-8", errors="ignore")
+        normalized[:512].encode("utf-8", errors="ignore")
     ).hexdigest()[:16]
     decision_id = str(uuid.uuid4())
+    is_repo_planning = bool(intent.get("repo_planning", False))
 
-    def _maybe_nudge(state: Dict[str, Any]) -> Tuple[Tuple[str, int], bool]:
-        ep_id = int(state.get("episode_id", 1))
+    def _maybe_nudge(state: Dict[str, Any]) -> Tuple[Tuple[str, int, Optional[str]], bool]:
+        ep_id_inner = int(state.get("episode_id", 1))
+        late_carry: Optional[str] = None
+        modified = False
+        if carryover_msg is None and is_self_dbg_candidate:
+            cmsg = state.get("carryover_nudge_msg")
+            if isinstance(cmsg, str) and cmsg.strip():
+                state["carryover_nudge_msg"] = None
+                late_carry = cmsg.strip()
+                modified = True
         if state.get("override_local_only"):
-            return ("override", ep_id), False
+            return ("override", ep_id_inner, late_carry), modified
         nudged = state["nudged_tasks"]
         if task_key in nudged:
-            return ("dedup", ep_id), False
+            if is_repo_planning and not state.get("repo_planning_active"):
+                state["repo_planning_active"] = True
+                return ("dedup", ep_id_inner, late_carry), True
+            return ("dedup", ep_id_inner, late_carry), modified
         nudged.append(task_key)
         if len(nudged) > 50:
             state["nudged_tasks"] = nudged[-50:]
         state["last_decision_id"] = decision_id
-        return ("nudge", ep_id), True
+        if is_repo_planning:
+            state["repo_planning_active"] = True
+        return ("nudge", ep_id_inner, late_carry), True
 
-    outcome, ep_id = _with_session_state(platform, payload, _maybe_nudge)
+    outcome, ep_id, late_carryover = _with_session_state(platform, payload, _maybe_nudge)
+    if late_carryover and not carryover_msg:
+        carryover_msg = late_carryover
     if outcome == "dedup":
         if carryover_msg and mode in ("advisory", "enforce"):
             return _prompt_nudge_response(platform, carryover_msg)
@@ -1762,6 +2579,11 @@ def _handle_prompt_submit(
                 "reason": "override_local_only",
                 "intent_score": intent["score"],
                 "matched_signals": intent["signals"],
+                "recommended_model": rec_model,
+                "recommended_thinking": rec_thinking,
+                "trigger_sensitivity": trigger_sensitivity,
+                "browser_policy": browser_policy,
+                "bg_skip_reason": "override_local_only",
             },
             payload=payload,
             platform=platform,
@@ -1772,41 +2594,59 @@ def _handle_prompt_submit(
     if nudge_reason not in VALID_DECISION_REASONS:
         nudge_reason = "heavy_intent_prompt"
 
-    opts = _load_guard_config_options()
     bg_job_id: Optional[str] = None
-    bg_model = str(opts.get("default_everyday_model") or "4 Carbon")
-    bg_thinking = str(opts.get("default_everyday_thinking") or "Low")
+    bg_skip_reason: Optional[str] = intent.get("bg_skip_reason")
+    bg_model = str(rec_model or opts.get("default_everyday_model") or "4 Hydrogen")
+    bg_thinking = str(rec_thinking or opts.get("default_everyday_thinking") or "High")
 
-    if opts.get("autopilot") and mode in ("advisory", "enforce"):
+    if browser_policy in ("existing-only", "existing-first"):
+        bg_skip_reason = "existing_chrome_policy"
+    elif not opts.get("autopilot"):
+        bg_skip_reason = "autopilot_off"
+    elif mode in ("advisory", "enforce"):
         ap = _load_autopilot_module()
         if ap is not None:
             try:
-                daemon_alive, _ = ap.probe_warm_daemon(timeout_s=0.06)
-                force_bg = os.environ.get("AGY_BRIDGE_FORCE_BG_DISPATCH") == "1"
                 if (
                     nudge_reason == "everyday_intent_prompt"
                     and opts.get("background_dispatch", True)
-                    and (daemon_alive or force_bg)
                 ):
-                    safe, _safe_reason = ap.is_safe_for_background_predispatch(
-                        text,
+                    safe, safe_reason = ap.is_safe_for_background_predispatch(
+                        normalized,
                         tier="everyday",
                         max_chars=int(opts.get("bg_dispatch_max_chars") or 4000),
                     )
-                    if safe:
-                        dispatched = ap.spawn_background_job(
-                            prompt=text,
-                            title=(text.splitlines()[0][:64].strip() or "Everyday Bridge Task"),
-                            task_type="research",
-                            model=bg_model,
-                            thinking=bg_thinking,
-                            source="autopilot_hook",
-                            synthetic=_is_synthetic(),
-                        )
-                        if dispatched.get("dispatched") and dispatched.get("job_id"):
-                            bg_job_id = str(dispatched["job_id"])
-                elif not daemon_alive and _should_spawn_warm_daemon(opts):
-                    ap.trigger_background_warm_daemon()
+                    if not safe:
+                        bg_skip_reason = _map_bg_skip_reason(str(safe_reason))
+                    else:
+                        daemon_alive, _ = ap.probe_warm_daemon(timeout_s=0.06)
+                        force_bg = os.environ.get("AGY_BRIDGE_FORCE_BG_DISPATCH") == "1"
+                        if daemon_alive or force_bg:
+                            dispatched = ap.spawn_background_job(
+                                prompt=normalized,
+                                title=(normalized.splitlines()[0][:64].strip() or "Everyday Bridge Task"),
+                                task_type="content-draft" if intent.get("execution_writing") else "research",
+                                model=bg_model,
+                                thinking=bg_thinking,
+                                source="autopilot_hook",
+                                synthetic=_is_synthetic(),
+                            )
+                            if dispatched.get("dispatched") and dispatched.get("job_id"):
+                                bg_job_id = str(dispatched["job_id"])
+                                bg_skip_reason = None
+                            else:
+                                bg_skip_reason = str(dispatched.get("reason") or "dispatch_skipped")
+                        else:
+                            bg_skip_reason = "daemon_not_running"
+                            if _should_spawn_warm_daemon(opts):
+                                ap.trigger_background_warm_daemon()
+                elif not opts.get("background_dispatch", True):
+                    bg_skip_reason = "bg_dispatch_disabled"
+                else:
+                    bg_skip_reason = "local_repo_context" if is_repo_planning else "heavy_tier"
+                    daemon_alive, _ = ap.probe_warm_daemon(timeout_s=0.06)
+                    if not daemon_alive and _should_spawn_warm_daemon(opts):
+                        ap.trigger_background_warm_daemon()
             except Exception:
                 bg_job_id = None
 
@@ -1826,6 +2666,13 @@ def _handle_prompt_submit(
             "intent_tier": intent.get("tier", "heavy"),
             "intent_score": intent["score"],
             "matched_signals": intent["signals"],
+            "repo_planning": is_repo_planning,
+            "execution_writing": bool(intent.get("execution_writing", False)),
+            "recommended_model": rec_model,
+            "recommended_thinking": rec_thinking,
+            "trigger_sensitivity": trigger_sensitivity,
+            "browser_policy": browser_policy,
+            "bg_skip_reason": bg_skip_reason,
             "background_dispatched": bool(bg_job_id),
             "job_id": bg_job_id,
         },
@@ -1843,6 +2690,10 @@ def _handle_prompt_submit(
             "action": "nudge",
             "reason": nudge_reason,
             "intent_tier": intent.get("tier", "heavy"),
+            "recommended_model": rec_model,
+            "recommended_thinking": rec_thinking,
+            "browser_policy": browser_policy,
+            "bg_skip_reason": bg_skip_reason,
             "background_dispatched": bool(bg_job_id),
             "job_id": bg_job_id,
             "decision": "nudge",
@@ -1852,27 +2703,15 @@ def _handle_prompt_submit(
         platform=platform,
     )
 
-    if bg_job_id:
-        msg = (
-            f"[agy-bridge autopilot] Background Web Gemini job {bg_job_id} ({bg_model} / {bg_thinking}) "
-            "is ALREADY RUNNING for this prompt. Do NOT answer from scratch — call "
-            f"mcp_agy-gemini-bridge_bridge_jobs(action=\"wait\", job_id=\"{bg_job_id}\") "
-            "to fetch the completed answer and save AGY quota."
-        )
-    elif nudge_reason == "everyday_intent_prompt":
-        msg = (
-            "[agy-guard] Everyday offload candidate detected. Prefer native tool "
-            "mcp_agy-gemini-bridge_bridge_run(prompt='...', model='4 Carbon', thinking='Low') "
-            "(or CLI `agy-bridge run --type research --title '...' --model '4 Carbon' --thinking Low --instructions '...'`) "
-            "to save AGY quota."
-        )
-    else:
-        msg = (
-            "[agy-guard] Heavy-context task detected. Probe structure first with "
-            "quick_outline and targeted <=150-line slices; for >=3 >300-line files "
-            "or repo-wide audits/research/drafts/reviews, offload via "
-            "mcp_agy-gemini-bridge_bridge_run (fast warm pool) or agy-bridge pack -> relay --mode auto -> collect."
-        )
+    msg = _build_prompt_nudge_message(
+        tier=str(intent.get("tier") or "heavy"),
+        repo_planning=is_repo_planning,
+        execution_writing=bool(intent.get("execution_writing", False)),
+        recommended_model=rec_model,
+        recommended_thinking=rec_thinking,
+        browser_policy=browser_policy,
+        bg_job_id=bg_job_id,
+    )
     if carryover_msg and mode in ("advisory", "enforce"):
         msg = f"{carryover_msg}\n{msg}"
     return _prompt_nudge_response(platform, msg)
@@ -2462,6 +3301,7 @@ def _reset_episode_on_collect(
     state["pending_post_nudge"] = None
     state["carryover_nudge_msg"] = None
     state["soft_warned_episode"] = 0
+    state["repo_planning_active"] = False
     state["bridge_status"] = "idle"
     state["episode_id"] = completed_ep + 1
     state["last_collected_at"] = time.time()
@@ -2685,8 +3525,8 @@ def _handle_pre_tool_use(
             fhash = hashlib.sha256(norm_path.encode("utf-8", errors="ignore")).hexdigest()[:12]
             prev_file_lines = int(file_read_lines.get(fhash, 0))
             already_full_read = (
-                req["width"] is None
-                and actual_lines > 0
+                actual_lines > 0
+                and (req["width"] is None or req["width"] >= actual_lines)
                 and (
                     norm_path in state["large_files"]
                     or (req["dev_ino"] and req["dev_ino"] in state["large_file_ids"])
@@ -2711,8 +3551,10 @@ def _handle_pre_tool_use(
         # Large file tracking (wide reads on >300-line files OR repeated slices >= slice_promote_lines)
         triggered_info: Optional[Tuple[int, int, str, str]] = None
         any_gt_300 = False
-        large_files = list(state["large_files"])
-        large_file_ids = list(state["large_file_ids"])
+        repo_planning_active = bool(state.get("repo_planning_active", False))
+        effective_large_file_limit = 2 if repo_planning_active else LARGE_FILE_COUNT_LIMIT
+        large_files = list(dict.fromkeys(state["large_files"]))
+        large_file_ids = list(dict.fromkeys(state["large_file_ids"]))
 
         for req, actual_lines, est_lines, _est_bytes in req_volumes:
             norm_path = req["norm_path"]
@@ -2734,7 +3576,7 @@ def _handle_pre_tool_use(
                 continue
 
             prospective_count = len(large_files) + 1
-            if prospective_count >= LARGE_FILE_COUNT_LIMIT:
+            if prospective_count >= effective_large_file_limit:
                 triggered_info = (
                     prospective_count,
                     actual_lines,
@@ -2781,11 +3623,11 @@ def _handle_pre_tool_use(
                 state["file_read_lines"] = file_read_lines
                 modified = True
 
-        # Determine soft-nudge (file #2 OR >= soft cumulative line/byte budget)
+        # Determine soft-nudge (file #(limit-1) OR >= soft cumulative line/byte budget)
         soft_triggered = False
         if triggered_info is None and (not state.get("budget_soft_nudged")):
             if (
-                len(large_files) == 2
+                len(large_files) == (effective_large_file_limit - 1)
                 or prospective_cum_lines >= cum_lines_soft
                 or prospective_cum_bytes >= cum_bytes_soft
             ):
@@ -2794,16 +3636,17 @@ def _handle_pre_tool_use(
                     state["budget_soft_nudged"] = True
                     if mode == "advisory":
                         msg = (
-                            f"[agy-guard] Advisory: read {len(large_files)}/{LARGE_FILE_COUNT_LIMIT} large files "
+                            f"[agy-guard] Advisory: read {len(large_files)}/{effective_large_file_limit} large files "
                             f"(cum={prospective_cum_lines} lines / {prospective_cum_bytes // 1024} KiB). "
                             "Prefer quick_outline + <=150-line slices, or offload via "
-                            "agy-bridge pack -> relay --mode auto -> collect."
+                            'mcp_agy-gemini-bridge_bridge_run(project=".", files=[...], model="4 Neon", thinking="XHigh") '
+                            "or agy-bridge pack -> relay --mode auto -> collect."
                         )
                     else:
                         msg = (
-                            f"[agy-guard] Warning: {len(large_files)}/{LARGE_FILE_COUNT_LIMIT} large files read "
+                            f"[agy-guard] Warning: {len(large_files)}/{effective_large_file_limit} large files read "
                             f"(cum={prospective_cum_lines}/{cum_lines_hard} lines). Next wide read or budget limit will block; "
-                            "switch to <=150-line slices or agy-bridge pack -> relay --mode auto -> collect."
+                            "switch to <=150-line slices or offload via bridge_run / agy-bridge pack -> relay --mode auto -> collect."
                         )
                     state["pending_post_nudge"] = {"kind": "soft_budget", "msg": msg}
                     state["carryover_nudge_msg"] = msg

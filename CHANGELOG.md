@@ -2,6 +2,23 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [2.7.0] - 2026-12-03
+
+### Added
+- **Trigger Engine v2.7.0 (Trigger Engine 2.0 Whole-Prompt, Structural & Session-Context Classifier in `agy_guard.py`)**:
+  - Added `<USER_REQUEST>` unwrapping and Markdown blockquote normalization before scoring, expanded Chinese and English Swarm/subagent/daemon brief exemptions (`worker_exempt`), expanded `TRIVIAL_LOCAL_RE` acks and standalone shell commands, expanded `LIGHT_EDIT_ANCHOR_RE` (`file:line-line`, small-fix anchors), and added clause-level `LOCAL_GIT_ONLY_RE` zeroing for pure git merge/branch/push clauses while removing the direct-action splitter from `CLAUSE_SPLIT_RE`.
+  - Introduced weak vs. strong signal separation (`WEAK_ACTION_SIGNAL_RE` / `WEAK_OBJECT_SIGNAL_RE` capped at `+1` `weak_action_object` when no strong signal is present), `PLANNING_DOC_MUTATION_RE`, visual QA `STRONG_HEAVY_RE` triggers, expanded `EVERYDAY_OFFLOAD_RE` (decision sanity, ideation, gap/next steps, fault diagnostics), structural bonus (`_compute_structural_bonus` for 3+ clauses, 2+ file/symbol refs, or technical questions), `open_consult_everyday` routing (`4 Hydrogen` / `High`), and single-I/O `session_ctx` pressure bonuses (`cum_read_lines`, `cum_read_bytes`, `large_files_count`, `repo_planning_active`) inside `_handle_prompt_submit`.
+  - Fixed `LIGHT_EDIT_ANCHOR_RE` suppression so mixed prompts (e.g., `"fix line 10 AND audit the entire architecture"`) remain `heavy` rather than being downgraded by a minor line anchor.
+  - Added `PreToolUse` normalized file-path deduplication (re-reading 1 file multiple times no longer inflates the large-file counter) and a `2`-doc offload threshold when `repo_planning` is active.
+- **Tunable `trigger_sensitivity` (`conservative` | `balanced` | `proactive`)**:
+  - Exposed via `guard.json` (`AGY_BRIDGE_TRIGGER_SENSITIVITY`), `agy-bridge setup --trigger-sensitivity`, `agy-bridge guard sensitivity`, `autopilot`, and `mcp_server`.
+  - Displayed in `agy-bridge doctor` (`Guard Config`: `mode=..., browser_policy=..., sensitivity=..., auto_warm_daemon=..., hook=...ms`) and `agy-bridge guard test-prompt` (strictly read-only clause, signal, penalty, role, and rendered-nudge breakdown).
+- **Safe `existing-only` Nudge-Only `PreInvocation` & Role-Aware Guidance**:
+  - Enforced zero background Chrome / `WarmPoolDaemon` pre-dispatch under `existing-only` and `existing-first` `browser_policy` (eliminating background Chrome contention) with clear role-aware nudges (`4 Neon` / `XHigh` for planning & concise verdicts, `4 Hydrogen` / `High` default for everyday doc/comparison/explanation/Q&A and code/prose writing, optional manual `4 Carbon` / `Low` override).
+  - Updated built-in everyday routing defaults (`autopilot.py`, `agy_guard.py`, `guard_ops.py`, `bridge.py` `fanout`, and `mcp_server.py` schema) from `4 Carbon` / `Low` (180s) to `4 Hydrogen` / `High` (240s), while keeping explicit manual `model="4 Carbon"` overrides defaulting to `Low` (180s).
+  - Extended `analytics.py` trigger and role observability (`by_reason`, `by_role`, `bg_skip_reasons`, `conversion_rate_pct`) and `mcp_server.py` correlation telemetry.
+- **Version Lockstep (`2.7.0`)**: Synchronized version constants and documentation across CLI (`bridge.py`), daemon (`relay_daemon.py`), DX (`dx_ops.py`), guard/control modules, plugin metadata, `skills/agy-gemini-bridge/SKILL.md`, `README.md`, and `CHANGELOG.md`.
+
 ## [2.6.0] - 2026-12-03
 
 ### Added
