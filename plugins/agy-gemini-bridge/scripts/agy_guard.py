@@ -121,10 +121,12 @@ ARCHIVE_RESULT_RE = re.compile(r"(?:^|/)03_ARCHIVE/.*\.result\.md$")
 WORKER_BRIEF_RE = re.compile(
     r"(?:"
     r"^\s*你是[^\n]{0,160}(?:Swarm|swarm)"
-    r"|^\s*\[Stage[^\]]*\]"
+    r"|^\s*\[(?:Stage|Worker|Subagent|Daemon)[^\]]{0,240}\]"
     r"|\bSwarm Worker\b"
     r"|^\s*You are this swarm's\b"
-    r"|^\s*You are [^\n]{0,80}\bworker\b"
+    r"|^\s*You are [^\n]{0,80}\b(?:worker|subagent)\b"
+    r"|<!--\s*AGY_BRIDGE_META\b"
+    r"|^\s*#\s*Task:\s*"
     r")",
     re.IGNORECASE,
 )
@@ -136,7 +138,7 @@ OVERRIDE_RE = re.compile(
 
 # Multi-signal heavy-intent classifier (Layer 0..3)
 CLAUSE_SPLIT_RE = re.compile(
-    r"[，,。.;；!！?？\n]|(?:\s+(?:but|however|instead)\s+)|(?:但是|但|不过|而是|直接)",
+    r"[，,。;；!！?？\n]|\.(?=\s|$)|(?:\s+(?:but|however|instead)\s+)|(?:但是|但|不过|而是)",
     re.IGNORECASE,
 )
 NEGATION_CLAUSE_RE = re.compile(
@@ -146,10 +148,29 @@ NEGATION_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 LIGHT_EDIT_ANCHOR_RE = re.compile(
-    r"(?:第\s*\d+\s*行|改(?:一下|为|成)\s*[^\n]{0,18}(?:版本号|拼写|错别字|变量名)|"
-    r"改这(?:一|个)函数|只改\s*1\s*个文件|"
-    r"(?<![A-Za-z])(?:fix\s+(?:a\s+|the\s+)?typo|on\s+line\s+\d+|bump\s+version|"
-    r"rename\s+(?:this|the)\s+(?:var|function|symbol)|single[-\s]*line\s+fix)(?![A-Za-z]))",
+    r"(?:"
+    r"(?:把|将)?第?\s*\d+\s*行[^\n]{0,20}(?:改|换|删|加)|"
+    r"第\s*\d+\s*行|"
+    r"改(?:一下|为|成)\s*[^\n]{0,18}(?:版本号|拼写|错别字|变量名)|"
+    r"改这(?:一|个)函数|"
+    r"只改(?:这|那)?(?:一|1)(?:处|行|个文件)|"
+    r"小改一下|"
+    r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{1,80}\.[A-Za-z]{1,6}:\d{1,7}(?:-\d{1,7})?|"
+    r"(?<![A-Za-z])(?:"
+    r"fix\s+(?:a\s+|the\s+)?typo|on\s+line\s+\d{1,7}|lines?\s+\d{1,7}(?:\s*[-–]\s*\d{1,7})?|"
+    r"bump\s+version|rename\s+(?:this|the)\s+(?:var|function|symbol)|"
+    r"single[-\s]{0,4}line\s+fix|one-?liner|quick\s+fix|hotfix\s+line"
+    r")(?![A-Za-z])"
+    r")",
+    re.IGNORECASE,
+)
+LOCAL_GIT_ONLY_RE = re.compile(
+    r"^(?:(?:同意|确认|批准|直接|请|现在|先|帮我)[,，\s]*){0,3}"
+    r"(?:直接)?(?:git\s+)?"
+    r"(?:合并(?:进入|到)?(?:\s*(?!(?:and|then|after|before|audit|review|update|check|explain)\b)[A-Za-z0-9_./-]{1,64})?|"
+    r"(?:merge|cherry-pick|rebase|push|checkout|pull)(?:\s+(?:-b\s+)?(?!(?:and|then|after|before|audit|review|update|check|explain)\b)[A-Za-z0-9_./-]{1,64}){0,2}"
+    r"(?:\s+(?:into|to)\s+[A-Za-z0-9_./-]{1,64})?)"
+    r"(?:\s*(?:分支|branch|main|master|origin)){0,2}[!！。.\s]*$",
     re.IGNORECASE,
 )
 STRONG_HEAVY_RE = re.compile(
@@ -159,7 +180,9 @@ STRONG_HEAVY_RE = re.compile(
     r"(?:写|起草|撰写|输出|生成)[^\n]{0,24}(?:长文|深度(?:文章|分析|报告)|thread|推文(?:串)?|"
     r"技术方案|设计文档|架构文档|重构方案|prd|rfc)|"
     r"配(?:一张|上)?架构图|"
-    r"(?:全面|深入|系统|整体|完整)(?:审查|审阅|梳理|阅读|分析|评估|重构)|"
+    r"(?:全面|深入|深度|系统|整体|完整|彻底)(?:审查|审阅|梳理|阅读|分析|评估|重构|更新|修订|复盘|思考|诊断)|"
+    r"深入(?:底层|源码|代码|系统|架构|剖析|排查)|"
+    r"(?:契合度|架构对齐|技术债务|可行性)(?:分析|评估|研究|调研)|"
     r"(?:深入|仔细|完整)(?:阅读|研读)[^\n]{0,16}(?:文档|代码|源码|报告|规范)|"
     r"调研(?:一下)?[^\n]{0,24}(?:项目|工具|框架|方案|竞品|github|cli|趋势|trending)|"
     r"(?<![A-Za-z])(?:"
@@ -168,27 +191,42 @@ STRONG_HEAVY_RE = re.compile(
     r"(?:draft|write)\s+(?:a\s+|an\s+)?(?:\d{3,4}[-\s]*word|long[-\s]*form|comprehensive|complete|full)\s+"
     r"(?:x\s+)?(?:article|thread|post|spec|proposal|design\s+doc|rfc|guide)|"
     r"(?:review|audit)\s+(?:the\s+)?(?:entire|whole|full)\s+(?:architecture|codebase|repo|project|design)|"
-    r"(?:write|draft)\s+(?:a\s+|an\s+)?(?:refactor|architecture|migration)\s+(?:proposal|plan|doc)"
+    r"(?:write|draft)\s+(?:a\s+|an\s+)?(?:refactor|architecture|migration)\s+(?:proposal|plan|doc)|"
+    r"(?:inspect|audit|review)\s+(?:the\s+)?(?:3d\s+)?(?:rendered?\s+)?(?:visual\s+)?(?:plates?|renders?|screenshots?|scenes?|mesh(?:es)?|outputs?)"
     r")(?![A-Za-z])"
     r")",
     re.IGNORECASE,
 )
 DEEP_ACTION_SIGNAL_RE = re.compile(
-    r"(?:通读|研读|规划|制定|拆解|梳理|审查|审计|"
-    r"(?<![A-Za-z])(?:audit|architect|decompose|plan|planning)(?![A-Za-z]))",
+    r"(?:通读|研读|规划|制定|拆解|梳理|审查|审计|复盘|重构|整合|统筹|"
+    r"(?<![A-Za-z])(?:audit|architect|decompose|plan|planning|refactor|reconcile|benchmark)(?![A-Za-z]))",
     re.IGNORECASE,
 )
 ACTION_SIGNAL_RE = re.compile(
     r"(?:阅读|通读|研读|分析|评估|规划|制定|拆解|整理|梳理|审查|审阅|审计|调研|研究|总结|对比|起草|撰写|设计|排查|诊断|"
+    r"修订|评价|自评|反思|优化|完善|思考|核对|验收|对齐|拎出来|拆出|并行启动|"
     r"(?<![A-Za-z])(?:read|review|analyze|analyse|evaluate|plan|planning|audit|architect|decompose|"
-    r"investigate|research|compare|comparing|summarize|summarise|synthesize|diagnose|draft|write)(?![A-Za-z]))",
+    r"investigate|research|compare|comparing|summarize|summarise|synthesize|diagnose|draft|write|"
+    r"inspect|verify|examine|critique|optimize|reconcile|integrate|migrate|prioritize)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+WEAK_ACTION_SIGNAL_RE = re.compile(
+    r"(?:更新|同步|检查|看(?:一?下|看)|"
+    r"(?<![A-Za-z])(?:update|sync|check)(?![A-Za-z]))",
     re.IGNORECASE,
 )
 OBJECT_SIGNAL_RE = re.compile(
     r"(?:日志|遥测|文档|架构|设计|代码|项目|方案|长文|推文|thread|报告|指标|源码|规范|"
     r"roadmap|排期|矩阵|路线图|计划|执行规划|"
+    r"规则|策略|流程|标准|守则|机制|底层|契合度|依赖|管线|渲染|截图|画面|视觉|"
     r"(?<![A-Za-z])(?:logs?|telemetry|docs?|documents?|architecture|codebase|repos?|"
-    r"projects?|proposals?|articles?|threads?|specs?|metrics|traces?|csv|schedule|matrix|roadmap)(?![A-Za-z]))",
+    r"projects?|proposals?|articles?|threads?|specs?|metrics|traces?|csv|schedule|matrix|roadmap|"
+    r"rules?|polic(?:y|ies)|guidelines?|workflows?|pipelines?|plates?|renders?|screenshots?|visuals?|meshes?|scenes?|artifacts?|benchmarks?)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+WEAK_OBJECT_SIGNAL_RE = re.compile(
+    r"(?:现状|进展|进度|模块|系统|产品|接口|"
+    r"(?<![A-Za-z])(?:status|progress|modules?|interfaces?)(?![A-Za-z]))",
     re.IGNORECASE,
 )
 DELIVERABLE_SIGNAL_RE = re.compile(
@@ -200,6 +238,7 @@ DELIVERABLE_SIGNAL_RE = re.compile(
 )
 _DOC_NOUN_PATTERN = (
     r"(?:文档|roadmap|排期|矩阵|路线图|计划|设计|架构|规范|报告|文件|"
+    r"现状|进展|规则|策略|模块|产品|"
     r"docs?|documents?|files?|specs?|matrix|schedule|codebase|repo)"
 )
 LOCAL_MULTI_DOC_SIGNAL_RE = re.compile(
@@ -213,13 +252,24 @@ LOCAL_MULTI_DOC_SIGNAL_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+PLANNING_DOC_MUTATION_RE = re.compile(
+    r"(?:(?:更新|修订|优化|完善|同步|维护|调整|拆分|整理)[^\n]{0,16}"
+    r"(?:roadmap|路线图|排期|矩阵|推进计划|权威文档|架构文档|规则|策略)|"
+    r"(?<![A-Za-z])(?:update|revise|sync|refine|split|reorganize)\s+(?:the\s+)?"
+    r"(?:[A-Za-z0-9_-]+\s+){0,2}(?:roadmap|schedule|matrix|plan|rules|policy|guidelines)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
 REPO_PLANNING_DOC_RE = re.compile(
     r"(?:roadmap|排期|矩阵|路线图|文档|架构|代码库|仓库|"
     r"(?<![A-Za-z])(?:docs?|documents?|schedule|matrix|roadmap|architecture|codebase|repo)(?![A-Za-z]))",
     re.IGNORECASE,
 )
 REPO_PLANNING_INTENT_RE = re.compile(
-    r"(?:规划|制定|拆解|执行计划|执行规划|(?:给出|制定|输出|提供|形成|拆出)[^\n]{0,16}(?:规划|计划|路线图|排期|清单)|"
+    r"(?:规划|制定|拆解|执行计划|执行规划|"
+    r"(?:给出|制定|输出|提供|形成|拆出)[^\n]{0,16}(?:规划|计划|路线图|排期|清单)|"
+    r"(?:更新|修订|优化|完善|同步|调整|推进)[^\n]{0,16}(?:roadmap|路线图|排期|矩阵|推进计划|计划|权威文档)|"
+    r"(?:接下来|后续|下一步)(?:应该)?(?:怎么走|如何推进|做什么|怎么安排)|"
+    r"批准(?:并行)?启动|"
     r"(?<![A-Za-z])(?:plan|planning|execution\s+plan|implementation\s+plan|action\s+plan|next\s+steps|rollout\s+plan)(?![A-Za-z]))",
     re.IGNORECASE,
 )
@@ -258,8 +308,10 @@ _LOCAL_CONTEXT_HINT_FALLBACK_RE = re.compile(
 )
 SCOPE_DEPTH_SIGNAL_RE = re.compile(
     r"(?:这几个|这些|多个|批量|所有|整个|全量|完整|深入|核心要点|为什么|根因|爆火|趋势|对比|架构图|\d{3,4}\s*(?:字|词)|"
+    r"深度|全面|详细|彻底|后续|底层|权威|并行|全局|端到端|"
     r"(?<![A-Za-z])(?:these|multiple|several|entire|whole|full|deep|core\s+points?|"
-    r"why|root\s+cause|spikes?|trending|comparing|\d{3,4}[-\s]*words?)(?![A-Za-z]))",
+    r"why|root\s+cause|spikes?|trending|comparing|\d{3,4}[-\s]*words?|"
+    r"e2e|in-?depth|thorough|detailed|comprehensive|end-to-end|parallel|holistic)(?![A-Za-z]))",
     re.IGNORECASE,
 )
 # Everyday conversation offload signals (research/Q&A, comparison, drafting, summarizing, explaining, brainstorming)
@@ -267,26 +319,66 @@ EVERYDAY_OFFLOAD_RE = re.compile(
     r"(?:"
     r"对比一下|比较一下|优缺点|技术选型|怎么选|选哪个|评估一下|可行吗|靠谱吗|值不值得|"
     r"讲讲原理|解释一下|原理是什么|有什么区别|区别是什么|为什么会|"
-    r"调研一下|查一下|搜一下|总结一下|归纳一下|梳理一下|整理一下|复盘一下|"
+    r"调研一下|(?<![检排核巡复审追])查一下|搜一下|总结一下|归纳一下|梳理一下|整理一下|复盘一下|"
     r"头脑风暴|脑暴|给个思路|出个方案|列个方案|设计一下|规划一下|"
     r"帮我(?:写|起草|润色|改写|扩写|缩写|翻译|总结|分析|看看这个(?:方案|思路|架构|设计|文档|报错|日志|问题))|"
     r"写(?:一段|一份|个|篇)[^\n]{0,16}(?:邮件|周报|日报|文案|帖子|简介|大纲|方案|总结|报告|提示词|prompt|介绍|回复)|"
     r"润色一下|翻译成|改写成|"
+    r"(?:我)?是不是[^\n]{0,16}(?:选错|用错|搞错|理解错|漏了|少了)|"
+    r"应该选(?:哪个|什么|[A-Za-z0-9_ \t-]{2,24})|"
+    r"换(?:成|用)[^\n]{0,16}(?:更好|行不行|合适吗)|"
+    r"有没有(?:更多|其他|别的|什么)?(?:想法|建议|思路|方案|办法|优化空间)|"
+    r"(?:你觉得|你怎么看|有什么建议|给点建议|怎么看这个|评价一下|自己评价)|"
+    r"还有什么(?:没|没有|遗漏|漏掉|需要|可以){1,2}(?:做|完成|补|加|改)|"
+    r"(?:做到|进行到|推进到)(?:哪里|哪一步|什么程度)了|"
+    r"(?:那边|接下来|下一步)?(?:我)?该怎么(?:操作|做|走|推进|处理)|"
+    r"(?:为什么|为啥|怎么会)[^\n]{2,28}(?:报错|失败|卡住|变慢|不行|没生效|不触发|丢了|不一致)|"
     r"(?<![A-Za-z])(?:"
     r"compare\s+\S+|pros\s+and\s+cons|trade[-\s]?offs?|what(?:'s|\s+is)\s+the\s+difference|"
-    r"explain\s+(?:how|why|the\s+difference)|how\s+does\s+\S+.{0,40}\s+work|"
+    r"explain\s+(?:how|why|the\s+difference)|how\s+does\s+\S+[^\n]{0,40}\s+work|"
     r"brainstorm|summarize|summarise|evaluate\s+(?:whether|if|this|these)|recommend\s+(?:a|an|the|which)|"
-    r"(?:draft|write|polish|rewrite|translate)\s+(?:a|an|this|the|my)\s+(?:[A-Za-z0-9_-]+\s+){0,2}(?:email|summary|outline|post|reply|proposal|report|doc|copy|prompt)"
+    r"(?:draft|write|polish|rewrite|translate)\s+(?:a|an|this|the|my)\s+(?:[A-Za-z0-9_-]+\s+){0,2}(?:email|summary|outline|post|reply|proposal|report|doc|copy|prompt)|"
+    r"did\s+i\s+(?:pick|choose)\s+the\s+wrong|should\s+i\s+(?:use|switch\s+to|choose)|"
+    r"any\s+(?:other\s+)?(?:ideas?|suggestions?|thoughts?)|what\s+do\s+you\s+think|your\s+thoughts\s+on|"
+    r"what(?:'s|\s+is)\s+(?:left|missing|remaining)|where\s+are\s+we\s+at|what\s+should\s+i\s+do\s+next"
     r")(?![A-Za-z])"
     r")",
     re.IGNORECASE,
 )
+TECHNICAL_DOMAIN_RE = re.compile(
+    r"(?:触发|分类器|路由|并发|锁|缓存|内存|性能|延迟|调度|协议|接口|模块|系统|模型|"
+    r"数据库|索引|队列|容器|部署|构建|编译|测试|单测|回归|沙箱|权限|安全|兼容|"
+    r"重构|迁移|同步|异步|状态机|守护进程|插件|钩子|权重|训练|推理|网格|材质|着色器|"
+    r"碰撞|物理|运动学|仿真|帧率|粒子|"
+    r"(?<![A-Za-z])(?:trigger|classifier|routing|concurrency|lock|cache|memory|latency|"
+    r"throughput|scheduler|protocol|interface|module|system|model|database|index|queue|"
+    r"container|deploy|build|compile|test|regression|sandbox|permission|security|"
+    r"compatibility|refactor|migration|sync|async|state\s+machine|daemon|plugin|hook|"
+    r"shader|mesh|physics|kinematics|simulation|api|cli|sdk|mcp|gpu|cpu|fps|abi|ci|cd)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+OPEN_ENGINEERING_CONSULT_RE = re.compile(
+    r"(?:建议|思路|方案|做法|取舍|怎么走|如何推进|如何处理|比较|评价|评估|契合|整合|"
+    r"(?<![A-Za-z])(?:architect|trade[-\s]?off|approach|strategy|recommend|"
+    r"how\s+should\s+(?:we|i)|what\s+do\s+you\s+think)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+_STRUCTURAL_REF_RE = re.compile(
+    r"`[^`\n]{2,64}`"
+    r"|(?:[A-Za-z0-9_.-]{1,40}/)+[A-Za-z0-9_.-]{1,64}"
+    r"|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{1,48}\.(?:py|ts|tsx|js|jsx|go|rs|java|cpp|c|h|hpp|json|ya?ml|toml|md|txt|rst|csv|log|sh|html|css)(?![A-Za-z0-9_.-])",
+    re.IGNORECASE,
+)
 TRIVIAL_LOCAL_RE = re.compile(
     r"^\s*(?:"
-    r"(?:你好|您好|hi|hello|hey|ok|okay|好的|好|行|嗯|收到|谢谢|感谢|继续|continue|go|yes|no|对|对的|可以|没问题|跳过|算了)[!！。.~～?？\s]*|"
+    r"(?:你好|您好|hi|hello|hey|ok|okay|好的|好|行|嗯|收到|谢谢|感谢|继续|继续吧|重试|再试一次|"
+    r"好了|重启了|跑通了|确认|明白|了解|知道了|赞|厉害|棒|"
+    r"continue|go|yes|no|done|lgtm|proceed|ship\s+it|对|对的|可以|没问题|跳过|算了)[!！。.~～?？\s]*|"
     r"(?:git\s+(?:status|diff|log|add|commit|push|pull|branch|checkout)|"
     r"(?:运行|跑一下|执行)\s*(?:测试|单测|pytest|unittest|npm\s+test|git\s+\w+)|"
-    r"提交(?:并|一下)?\s*(?:push|代码)?|push\s*一下|看下?\s*git\s*状态)[^\n]{0,40}"
+    r"提交(?:并|一下)?\s*(?:push|代码)?|push\s*一下|看下?\s*git\s*状态)[^\n]{0,40}|"
+    r"(?:ls|cat|head|tail|pwd|cd|mkdir|rm|mv|cp|chmod|pkill|kill|ps|htop|nvidia-smi|docker\s+ps|rg|grep)"
+    r"(?:\s+(?!(?:and|then|please|audit|review|explain|analyze|analyse|compare|summarize|summarise|refactor|check|inspect)\b)[^\s\u4e00-\u9fff]{1,48}){0,6}\s*"
     r")$",
     re.IGNORECASE,
 )
@@ -1738,6 +1830,9 @@ def _score_prompt_unit(
     allow_light_penalty: bool,
 ) -> Tuple[int, List[str], bool, bool, bool]:
     """Score a single clause or whole non-negated prompt unit."""
+    if LOCAL_GIT_ONLY_RE.fullmatch(unit_text.strip()):
+        return 0, ["local_git_clause"], False, False, False
+
     score = 0
     signals: List[str] = []
     is_strong = bool(STRONG_HEAVY_RE.search(unit_text))
@@ -1747,26 +1842,44 @@ def _score_prompt_unit(
 
     has_deep_action = bool(DEEP_ACTION_SIGNAL_RE.search(unit_text))
     has_action = bool(ACTION_SIGNAL_RE.search(unit_text))
+    has_weak_action = bool(WEAK_ACTION_SIGNAL_RE.search(unit_text))
     has_object = bool(OBJECT_SIGNAL_RE.search(unit_text))
+    has_weak_object = bool(WEAK_OBJECT_SIGNAL_RE.search(unit_text))
     has_scope = bool(SCOPE_DEPTH_SIGNAL_RE.search(unit_text))
     has_deliverable = bool(DELIVERABLE_SIGNAL_RE.search(unit_text))
     has_local_multi = bool(LOCAL_MULTI_DOC_SIGNAL_RE.search(unit_text))
+    has_planning_doc_mutation = bool(PLANNING_DOC_MUTATION_RE.search(unit_text))
 
-    if has_deep_action:
-        score += 2
-        signals.append("deep_action")
-    elif has_action:
+    if has_deep_action or has_action or has_object:
+        if has_deep_action:
+            score += 2
+            signals.append("deep_action")
+        elif has_action:
+            score += 1
+            signals.append("action")
+        elif has_weak_action:
+            score += 1
+            signals.append("weak_action")
+
+        if has_object:
+            score += 1
+            signals.append("object")
+        elif has_weak_object:
+            score += 1
+            signals.append("weak_object")
+    elif has_weak_action or has_weak_object:
         score += 1
-        signals.append("action")
-    if has_object:
-        score += 1
-        signals.append("object")
+        signals.append("weak_action_object")
+
     if has_scope:
         score += 1
         signals.append("scope_depth")
     if has_deliverable:
         score += 2
         signals.append("deliverable")
+    if has_planning_doc_mutation:
+        score += 2
+        signals.append("planning_doc_mutation")
     if has_local_multi:
         score += 1
         signals.append("local_multi_doc")
@@ -1787,11 +1900,28 @@ def _score_prompt_unit(
     return score, signals, is_strong, is_everyday, light_penalized
 
 
+def _compute_structural_bonus(
+    normalized: str,
+    non_negated_clauses: List[str],
+    best_signals: List[str],
+) -> int:
+    """Return +1 structural bonus for multi-clause, multi-file, or technical question prompts."""
+    if len(non_negated_clauses) >= 3 and len(normalized) >= 45:
+        return 1
+    if len(_STRUCTURAL_REF_RE.findall(normalized)) >= 2:
+        return 1
+    if ("?" in normalized or "？" in normalized) and len(normalized) >= 24:
+        if OBJECT_SIGNAL_RE.search(normalized) or TECHNICAL_DOMAIN_RE.search(normalized):
+            return 1
+    return 0
+
+
 def classify_prompt_intent(
     text: str,
     *,
     everyday: Optional[bool] = None,
     sensitivity: Optional[str] = None,
+    session_ctx: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Multi-signal whole-prompt + clause offload classifier with role routing & safety guards."""
     opts = _load_guard_config_options()
@@ -1922,7 +2052,7 @@ def classify_prompt_intent(
             execution_writing=False,
         )
 
-    if TRIVIAL_LOCAL_RE.match(normalized):
+    if TRIVIAL_LOCAL_RE.fullmatch(normalized):
         return _finish(
             would_nudge=False,
             score=0,
@@ -1992,6 +2122,7 @@ def classify_prompt_intent(
         has_planning_intent = bool(
             DELIVERABLE_SIGNAL_RE.search(non_negated_text)
             or REPO_PLANNING_INTENT_RE.search(non_negated_text)
+            or PLANNING_DOC_MUTATION_RE.search(non_negated_text)
         )
         if has_doc_or_repo and has_planning_intent:
             repo_planning = True
@@ -2050,6 +2181,76 @@ def classify_prompt_intent(
     if repo_planning and "repo_planning" not in best_signals:
         best_signals.append("repo_planning")
 
+    base_score = best_score
+    non_ws_punct_len = len(re.sub(r"[\s\W]+", "", normalized))
+    structural_bonus = 0
+    session_pressure_bonus = 0
+
+    if non_ws_punct_len >= 10 and base_score >= 1 and not any_light_anchor:
+        if base_score in (1, 2):
+            structural_bonus = _compute_structural_bonus(
+                normalized, non_negated_clauses, best_signals
+            )
+            if structural_bonus >= 1 and "structural_bonus" not in best_signals:
+                best_signals.append("structural_bonus")
+
+        if isinstance(session_ctx, dict) and session_ctx:
+            cum_lines = int(session_ctx.get("cum_read_lines") or 0)
+            cum_bytes = int(session_ctx.get("cum_read_bytes") or 0)
+            large_files_count = int(session_ctx.get("large_files_count") or 0)
+            if cum_lines >= 600 or cum_bytes >= 30720 or large_files_count >= 1:
+                session_pressure_bonus += 1
+                if "session_read_pressure" not in best_signals:
+                    best_signals.append("session_read_pressure")
+
+            check_text = non_negated_text or normalized
+            if (
+                bool(session_ctx.get("repo_planning_active"))
+                and len(normalized) >= 12
+                and (
+                    ACTION_SIGNAL_RE.search(check_text)
+                    or DEEP_ACTION_SIGNAL_RE.search(check_text)
+                    or REPO_PLANNING_INTENT_RE.search(check_text)
+                    or "?" in normalized
+                    or "？" in normalized
+                )
+            ):
+                session_pressure_bonus += 1
+                if "session_planning_carry" not in best_signals:
+                    best_signals.append("session_planning_carry")
+
+        total_bonus = structural_bonus + session_pressure_bonus
+        _signal_weights = {
+            "strong_heavy": 3,
+            "deep_action": 2,
+            "deliverable": 2,
+            "planning_doc_mutation": 2,
+            "action": 1,
+            "weak_action": 1,
+            "object": 1,
+            "weak_object": 1,
+            "weak_action_object": 1,
+            "scope_depth": 1,
+            "local_multi_doc": 1,
+        }
+        lexical_base_score = sum(_signal_weights.get(s, 0) for s in best_signals)
+        if base_score == 1:
+            best_score = base_score + min(1, total_bonus)
+            if (
+                everyday_enabled
+                and not any_light_anchor
+                and structural_bonus >= 1
+                and OPEN_ENGINEERING_CONSULT_RE.search(non_negated_text or normalized)
+            ):
+                any_everyday = True
+                if "open_consult_everyday" not in best_signals:
+                    best_signals.append("open_consult_everyday")
+        elif base_score == 2 and total_bonus >= 1:
+            if lexical_base_score >= 2 or session_pressure_bonus >= 1:
+                best_score = 3
+        elif base_score >= 3 and session_pressure_bonus >= 1:
+            best_score = base_score + min(1, session_pressure_bonus)
+
     execution_writing = bool(
         non_negated_text
         and WRITING_ACTION_RE.search(non_negated_text)
@@ -2063,6 +2264,7 @@ def classify_prompt_intent(
     has_planning_sig = bool(
         repo_planning
         or "deliverable" in best_signals
+        or "planning_doc_mutation" in best_signals
         or (non_negated_text and REPO_PLANNING_INTENT_RE.search(non_negated_text))
     )
 
@@ -2131,27 +2333,26 @@ def _handle_prompt_submit(
     if not text:
         return {}
 
-    intent = classify_prompt_intent(text)
-    normalized = str(intent.get("normalized_text") or text).strip()
-    if intent.get("worker_exempt") or WORKER_BRIEF_RE.search(normalized):
-        return {}
-    if _is_bridge_self_debug(normalized) and not intent["would_nudge"]:
+    pre_norm = _normalize_prompt_for_classification(text)
+    if not pre_norm or WORKER_BRIEF_RE.search(pre_norm):
         return {}
 
     opts = _load_guard_config_options()
     browser_policy = str(opts.get("browser_policy") or "existing-first")
     trigger_sensitivity = str(opts.get("trigger_sensitivity") or DEFAULT_TRIGGER_SENSITIVITY)
-    rec_model = intent.get("recommended_model")
-    rec_thinking = intent.get("recommended_thinking")
 
-    if intent["override"]:
+    if OVERRIDE_RE.search(pre_norm):
+        intent = classify_prompt_intent(text)
+        rec_model = intent.get("recommended_model")
+        rec_thinking = intent.get("recommended_thinking")
+
         def _mark_override(state: Dict[str, Any]) -> Tuple[int, bool]:
-            ep_id = int(state.get("episode_id", 1))
+            ep_id_ov = int(state.get("episode_id", 1))
             if state.get("override_local_only") and not state.get("repo_planning_active"):
-                return ep_id, False
+                return ep_id_ov, False
             state["override_local_only"] = True
             state["repo_planning_active"] = False
-            return ep_id, True
+            return ep_id_ov, True
 
         ep_id = _with_session_state(platform, payload, _mark_override)
         _record_funnel_event(
@@ -2180,17 +2381,43 @@ def _handle_prompt_submit(
         )
         return {}
 
-    def _consume_carryover(state: Dict[str, Any]) -> Tuple[Optional[str], bool]:
-        msg = state.get("carryover_nudge_msg")
-        if isinstance(msg, str) and msg.strip():
-            state["carryover_nudge_msg"] = None
-            return msg.strip(), True
-        return None, False
+    is_self_dbg_candidate = _is_bridge_self_debug(pre_norm)
 
-    carryover_msg = _with_session_state(platform, payload, _consume_carryover)
+    def _consume_carryover_and_read_ctx(
+        state: Dict[str, Any]
+    ) -> Tuple[Tuple[Optional[str], Dict[str, Any], int], bool]:
+        ep = int(state.get("episode_id", 1))
+        carry: Optional[str] = None
+        modified = False
+        if not is_self_dbg_candidate:
+            msg = state.get("carryover_nudge_msg")
+            if isinstance(msg, str) and msg.strip():
+                state["carryover_nudge_msg"] = None
+                carry = msg.strip()
+                modified = True
+        ctx = {
+            "cum_read_lines": int(state.get("cum_read_lines") or 0),
+            "cum_read_bytes": int(state.get("cum_read_bytes") or 0),
+            "large_files_count": len(state.get("large_files") or []),
+            "repo_planning_active": bool(state.get("repo_planning_active", False)),
+        }
+        return (carry, ctx, ep), modified
+
+    carryover_msg, session_ctx, ep_id = _with_session_state(
+        platform, payload, _consume_carryover_and_read_ctx
+    )
+
+    intent = classify_prompt_intent(text, session_ctx=session_ctx)
+    normalized = str(intent.get("normalized_text") or text).strip()
+    if intent.get("worker_exempt") or WORKER_BRIEF_RE.search(normalized):
+        return {}
+    if _is_bridge_self_debug(normalized) and not intent["would_nudge"]:
+        return {}
+
+    rec_model = intent.get("recommended_model")
+    rec_thinking = intent.get("recommended_thinking")
 
     if not intent["would_nudge"]:
-        ep_id = _peek_session_episode_id(platform, payload)
         _record_funnel_event(
             {
                 "event": "guard_decision",
@@ -2225,25 +2452,35 @@ def _handle_prompt_submit(
     decision_id = str(uuid.uuid4())
     is_repo_planning = bool(intent.get("repo_planning", False))
 
-    def _maybe_nudge(state: Dict[str, Any]) -> Tuple[Tuple[str, int], bool]:
-        ep_id = int(state.get("episode_id", 1))
+    def _maybe_nudge(state: Dict[str, Any]) -> Tuple[Tuple[str, int, Optional[str]], bool]:
+        ep_id_inner = int(state.get("episode_id", 1))
+        late_carry: Optional[str] = None
+        modified = False
+        if carryover_msg is None and is_self_dbg_candidate:
+            cmsg = state.get("carryover_nudge_msg")
+            if isinstance(cmsg, str) and cmsg.strip():
+                state["carryover_nudge_msg"] = None
+                late_carry = cmsg.strip()
+                modified = True
         if state.get("override_local_only"):
-            return ("override", ep_id), False
+            return ("override", ep_id_inner, late_carry), modified
         nudged = state["nudged_tasks"]
         if task_key in nudged:
             if is_repo_planning and not state.get("repo_planning_active"):
                 state["repo_planning_active"] = True
-                return ("dedup", ep_id), True
-            return ("dedup", ep_id), False
+                return ("dedup", ep_id_inner, late_carry), True
+            return ("dedup", ep_id_inner, late_carry), modified
         nudged.append(task_key)
         if len(nudged) > 50:
             state["nudged_tasks"] = nudged[-50:]
         state["last_decision_id"] = decision_id
         if is_repo_planning:
             state["repo_planning_active"] = True
-        return ("nudge", ep_id), True
+        return ("nudge", ep_id_inner, late_carry), True
 
-    outcome, ep_id = _with_session_state(platform, payload, _maybe_nudge)
+    outcome, ep_id, late_carryover = _with_session_state(platform, payload, _maybe_nudge)
+    if late_carryover and not carryover_msg:
+        carryover_msg = late_carryover
     if outcome == "dedup":
         if carryover_msg and mode in ("advisory", "enforce"):
             return _prompt_nudge_response(platform, carryover_msg)

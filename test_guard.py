@@ -1984,6 +1984,222 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
         self.assertNotIn("/home/", rules_text)
         self.assertNotIn("/Users/", rules_text)
 
+    def test_trigger_engine_20_layer0_weak_strong_structural_open_consult_and_session_ctx(self) -> None:
+        # 1) CLAUSE_SPLIT_RE keeps "直接" intact & LOCAL_GIT_ONLY_RE zeros pure git merge clauses
+        unit_git = agy_guard._score_prompt_unit(
+            "直接合并进入main分支",
+            everyday_enabled=True,
+            allow_light_penalty=True,
+        )
+        self.assertEqual(unit_git[:2], (0, ["local_git_clause"]))
+        c_git_only = agy_guard.classify_prompt_intent("直接合并进入main分支")
+        self.assertFalse(c_git_only["would_nudge"])
+        self.assertEqual(c_git_only["score"], 0)
+        self.assertEqual(c_git_only["tier"], "none")
+
+        c_git_plus_doc = agy_guard.classify_prompt_intent("合并进入main分支，记得更新roadmap文档")
+        self.assertTrue(c_git_plus_doc["would_nudge"])
+        self.assertEqual(c_git_plus_doc["tier"], "heavy")
+        self.assertTrue(c_git_plus_doc["repo_planning"])
+        self.assertEqual(c_git_plus_doc["recommended_model"], "4 Neon")
+        self.assertIn("planning_doc_mutation", c_git_plus_doc["signals"])
+
+        c_integrate = agy_guard.classify_prompt_intent("直接整合到现有渲染管线")
+        self.assertTrue(c_integrate["would_nudge"])
+        self.assertEqual(c_integrate["tier"], "heavy")
+        self.assertEqual(len(c_integrate["clauses"]), 1)
+
+        # 2) Expanded WORKER_BRIEF_RE exemptions
+        extra_worker_briefs = [
+            "[Worker-2] Audit architecture",
+            "[Subagent] Inspect codebase",
+            "[Daemon] Sync pipeline",
+            "You are this subagent. Review docs.",
+            "<!-- AGY_BRIDGE_META -->\nReview entire architecture",
+            "# Task: Deep research on telemetry",
+        ]
+        for wb in extra_worker_briefs:
+            res_wb = agy_guard.classify_prompt_intent(wb)
+            self.assertTrue(res_wb["worker_exempt"], wb)
+            self.assertFalse(res_wb["would_nudge"], wb)
+
+        # 3) Expanded TRIVIAL_LOCAL_RE (acks + standalone shell commands) & negative control
+        for triv in (
+            "继续吧",
+            "重试",
+            "再试一次",
+            "好了",
+            "重启了",
+            "跑通了",
+            "done",
+            "lgtm",
+            "proceed",
+            "ship it",
+            "确认",
+            "明白",
+            "了解",
+            "知道了",
+            "赞",
+            "厉害",
+            "棒",
+            "ls -la /tmp",
+            "cat foo.py",
+            "head -n 20 app.log",
+            "tail -f app.log",
+            "pwd",
+            "cd /tmp",
+            "mkdir -p /tmp/demo",
+            "chmod +x install.sh",
+            "pkill -f demo",
+            "ps aux | grep python",
+            "nvidia-smi",
+            "docker ps",
+            "rg pattern src/",
+        ):
+            r_triv = agy_guard.classify_prompt_intent(triv)
+            self.assertFalse(r_triv["would_nudge"], f"False positive on trivial: {triv!r}")
+            self.assertIn("trivial_local", r_triv["signals"], triv)
+
+        r_shell_heavy = agy_guard.classify_prompt_intent("cat a.py b.py and audit the entire architecture")
+        self.assertTrue(r_shell_heavy["would_nudge"])
+        self.assertEqual(r_shell_heavy["tier"], "heavy")
+
+        # 4) Expanded LIGHT_EDIT_ANCHOR_RE (line ranges, file:lines, small-fix phrasing)
+        for light in (
+            "agy_guard.py:120-135",
+            "把第 12 行改一下",
+            "将第 8 行删掉",
+            "只改这一处",
+            "只改1个文件",
+            "小改一下",
+            "lines 10-20",
+            "one-liner",
+            "quick fix",
+            "hotfix line",
+        ):
+            r_light = agy_guard.classify_prompt_intent(light)
+            self.assertFalse(r_light["would_nudge"], f"False positive on light anchor: {light!r}")
+            self.assertIn("light_edit_anchor", r_light["penalties"], light)
+
+        r_mixed_fileline = agy_guard.classify_prompt_intent(
+            "Inspect agy_guard.py:120-135 and audit the entire architecture"
+        )
+        self.assertTrue(r_mixed_fileline["would_nudge"])
+        self.assertEqual(r_mixed_fileline["tier"], "heavy")
+
+        # 5) Weak-pair cap (stays score=1 without strong action/object) & weak+strong below heavy threshold
+        for weak_p in ("检查一下接口", "看一下进度", "更新一下模块", "check status", "update progress"):
+            r_w = agy_guard.classify_prompt_intent(weak_p)
+            self.assertFalse(r_w["would_nudge"], weak_p)
+            self.assertEqual(r_w["score"], 1, f"Expected score=1 for {weak_p!r}, got {r_w}")
+            self.assertIn("weak_action_object", r_w["signals"], weak_p)
+
+        r_dep = agy_guard.classify_prompt_intent("更新模块依赖")
+        self.assertFalse(r_dep["would_nudge"])
+        self.assertEqual(r_dep["tier"], "none")
+
+        # 6) Strong heavy, visual QA, and planning doc mutation
+        for strong_p in (
+            "深度复盘这个项目",
+            "深入底层源码排查",
+            "进行一次契合度分析",
+            "Inspect the 3D rendered visual plate",
+            "Audit the rendered screenshot",
+            "更新权威文档中的策略",
+            "批准并行启动，下一步应该怎么推进roadmap排期",
+        ):
+            r_s = agy_guard.classify_prompt_intent(strong_p)
+            self.assertTrue(r_s["would_nudge"], strong_p)
+            self.assertEqual(r_s["tier"], "heavy", strong_p)
+            self.assertEqual(r_s["recommended_model"], "4 Neon", strong_p)
+            self.assertEqual(r_s["recommended_thinking"], "XHigh", strong_p)
+
+        # 7) Structural bonus & open_consult_everyday (routes base=1 to 4 Hydrogen / High; promotes base=2 -> 3)
+        r_consult = agy_guard.classify_prompt_intent(
+            "这套触发器策略在精度和召回率上应该怎么取舍比较好？"
+        )
+        self.assertTrue(r_consult["would_nudge"])
+        self.assertEqual(r_consult["tier"], "everyday")
+        self.assertEqual(r_consult["score"], 2)
+        self.assertEqual(r_consult["recommended_model"], "4 Hydrogen")
+        self.assertEqual(r_consult["recommended_thinking"], "High")
+        self.assertIn("structural_bonus", r_consult["signals"])
+        self.assertIn("open_consult_everyday", r_consult["signals"])
+
+        r_two_syms = agy_guard.classify_prompt_intent(
+            "对比 `classify_prompt_intent` 和 `_score_prompt_unit` 的职责边界"
+        )
+        self.assertTrue(r_two_syms["would_nudge"])
+        self.assertEqual(r_two_syms["tier"], "heavy")
+        self.assertEqual(r_two_syms["score"], 3)
+        self.assertIn("structural_bonus", r_two_syms["signals"])
+
+        r_two_files = agy_guard.classify_prompt_intent(
+            "对比 `agy_guard.py` 和 `guard_ops.py` 的职责边界"
+        )
+        self.assertTrue(r_two_files["would_nudge"])
+        self.assertEqual(r_two_files["tier"], "heavy")
+        self.assertGreaterEqual(r_two_files["score"], 3)
+
+        r_three_clauses = agy_guard.classify_prompt_intent(
+            "我们先核对一下当前模块的接口细节，再看看具体的依赖关系变化，最后确认一下本次发布的节奏与顺序"
+        )
+        self.assertTrue(r_three_clauses["would_nudge"])
+        self.assertEqual(r_three_clauses["tier"], "heavy")
+        self.assertIn("structural_bonus", r_three_clauses["signals"])
+
+        self.assertFalse(agy_guard.classify_prompt_intent("今天天气怎么样？")["would_nudge"])
+
+        # 8) session_ctx pressure bonuses (read pressure, planning carry, base=1 cap, light-anchor block)
+        self.assertFalse(agy_guard.classify_prompt_intent("Review the pipeline")["would_nudge"])
+        r_read_p = agy_guard.classify_prompt_intent(
+            "Review the pipeline",
+            session_ctx={"cum_read_lines": 650, "cum_read_bytes": 1024, "large_files_count": 0, "repo_planning_active": False},
+        )
+        self.assertTrue(r_read_p["would_nudge"])
+        self.assertEqual(r_read_p["tier"], "heavy")
+        self.assertEqual(r_read_p["score"], 3)
+        self.assertIn("session_read_pressure", r_read_p["signals"])
+
+        r_plan_p = agy_guard.classify_prompt_intent(
+            "Analyze this module",
+            session_ctx={"cum_read_lines": 100, "cum_read_bytes": 1024, "large_files_count": 0, "repo_planning_active": True},
+        )
+        self.assertTrue(r_plan_p["would_nudge"])
+        self.assertEqual(r_plan_p["tier"], "heavy")
+        self.assertEqual(r_plan_p["score"], 3)
+        self.assertIn("session_planning_carry", r_plan_p["signals"])
+
+        r_cap_one = agy_guard.classify_prompt_intent(
+            "看一下当前的模块进度如何？",
+            session_ctx={"cum_read_lines": 800, "cum_read_bytes": 40000, "large_files_count": 2, "repo_planning_active": True},
+        )
+        self.assertEqual(r_cap_one["score"], 2)
+        self.assertFalse(r_cap_one["would_nudge"])
+
+        r_light_sess = agy_guard.classify_prompt_intent(
+            "Fix the typo on line 12 of agy_guard.py",
+            session_ctx={"cum_read_lines": 1000, "cum_read_bytes": 50000, "large_files_count": 2, "repo_planning_active": True},
+        )
+        self.assertFalse(r_light_sess["would_nudge"])
+
+        # 9) End-to-end _handle_prompt_submit reads session_ctx from PreToolUse state with zero extra setup
+        os.environ["AGY_BRIDGE_GUARD_MODE"] = "advisory"
+        conv_ctx = {"conversationId": "conv-sess-ctx", "cwd": str(self.work_dir)}
+        big_ctx = _write_lines_file(self.work_dir / "ctx_big.py", 650)
+        agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {**conv_ctx, "toolCall": {"id": "ctx-r1", "name": "read_file", "args": {"Path": str(big_ctx)}}},
+        )
+        res_ctx_hook = agy_guard.evaluate_hook(
+            "agy",
+            "PreInvocation",
+            {**conv_ctx, "lastUserInput": "Review the pipeline"},
+        )
+        self.assertIn("injectSteps", res_ctx_hook)
+        self.assertIn("4 Neon", res_ctx_hook["injectSteps"][0]["systemMessage"]["systemMessage"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -200,6 +200,31 @@ class EverydayAndHeavyAutoTriggerMatrixTests(unittest.TestCase):
         self.assertIn("4 Hydrogen", c_qa["rendered_nudge"])
         self.assertIn("High", c_qa["rendered_nudge"])
 
+        # Trigger Engine 2.0 everyday expansions (decision sanity, ideation, gap/next steps, fault diagnostics, open consult)
+        v2_everyday_prompts = [
+            "我是不是选错了这套存储方案？",
+            "换用 SQLite 合适吗？",
+            "有没有更多优化空间？",
+            "还有什么遗漏没做？",
+            "推进到哪一步了？",
+            "接下来我该怎么推进？",
+            "为什么这个构建任务一直报错？",
+            "Did I pick the wrong queue backend?",
+            "Any other suggestions for caching?",
+            "What is missing before launch?",
+            "这套触发器策略在精度和召回率上应该怎么取舍比较好？",
+        ]
+        for ep in v2_everyday_prompts:
+            c_ev2 = agy_guard.classify_prompt_intent(ep)
+            self.assertTrue(c_ev2["would_nudge"], f"Missed v2 everyday prompt: {ep!r}")
+            self.assertEqual(c_ev2["tier"], "everyday", ep)
+            self.assertEqual(c_ev2["recommended_model"], "4 Hydrogen", ep)
+            self.assertEqual(c_ev2["recommended_thinking"], "High", ep)
+
+        for ctrl in ("检查一下接口", "看一下进度", "直接合并进入main分支", "lgtm", "ls -la", "agy_guard.py:120-135"):
+            c_ctrl = agy_guard.classify_prompt_intent(ctrl)
+            self.assertFalse(c_ctrl["would_nudge"], f"False positive on control: {ctrl!r}")
+
         funnel_path = self.telem_dir / "guard_funnel.jsonl"
         events = [json.loads(line) for line in funnel_path.read_text(encoding="utf-8").splitlines() if line.strip()]
         decs = [e for e in events if e.get("event") == "guard_decision"]
