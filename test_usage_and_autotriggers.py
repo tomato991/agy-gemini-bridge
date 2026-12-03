@@ -195,8 +195,10 @@ class EverydayAndHeavyAutoTriggerMatrixTests(unittest.TestCase):
         c_qa = agy_guard.classify_prompt_intent("Compare SQLite vs DuckDB for local analytics workloads")
         self.assertTrue(c_qa["would_nudge"])
         self.assertFalse(c_qa["execution_writing"])
-        self.assertEqual(c_qa["recommended_model"], "4 Carbon")
-        self.assertEqual(c_qa["recommended_thinking"], "Low")
+        self.assertEqual(c_qa["recommended_model"], "4 Hydrogen")
+        self.assertEqual(c_qa["recommended_thinking"], "High")
+        self.assertIn("4 Hydrogen", c_qa["rendered_nudge"])
+        self.assertIn("High", c_qa["rendered_nudge"])
 
         funnel_path = self.telem_dir / "guard_funnel.jsonl"
         events = [json.loads(line) for line in funnel_path.read_text(encoding="utf-8").splitlines() if line.strip()]

@@ -86,8 +86,8 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "everyday_auto": True,
     "background_dispatch": True,
     "auto_warm_daemon": False,
-    "default_everyday_model": "4 Carbon",
-    "default_everyday_thinking": "Low",
+    "default_everyday_model": "4 Hydrogen",
+    "default_everyday_thinking": "High",
     "default_execution_model": "4 Hydrogen",
     "default_execution_thinking": "High",
     "default_heavy_model": "4 Neon",
@@ -114,8 +114,8 @@ def resolve_model_routing(
     is_plan_or_audit = bool(files or diff or task_type in PLAN_AUDIT_TASK_TYPES)
     is_execution_write = (not is_plan_or_audit) and (task_type in EXECUTION_TASK_TYPES)
     if source == "autopilot_hook" and not is_plan_or_audit and not is_execution_write:
-        tier_model = str(cfg.get("default_everyday_model") or "4 Carbon")
-        tier_thinking = str(cfg.get("default_everyday_thinking") or "Low")
+        tier_model = str(cfg.get("default_everyday_model") or "4 Hydrogen")
+        tier_thinking = str(cfg.get("default_everyday_thinking") or "High")
     elif is_plan_or_audit:
         tier_model = str(cfg.get("default_heavy_model") or "4 Neon")
         tier_thinking = str(cfg.get("default_heavy_thinking") or "XHigh")
@@ -123,8 +123,8 @@ def resolve_model_routing(
         tier_model = str(cfg.get("default_execution_model") or "4 Hydrogen")
         tier_thinking = str(cfg.get("default_execution_thinking") or "High")
     else:
-        tier_model = str(cfg.get("default_everyday_model") or "4 Carbon")
-        tier_thinking = str(cfg.get("default_everyday_thinking") or "Low")
+        tier_model = str(cfg.get("default_everyday_model") or "4 Hydrogen")
+        tier_thinking = str(cfg.get("default_everyday_thinking") or "High")
 
     raw_model = str(model or "").strip()
     raw_thinking = str(thinking or "").strip()
@@ -139,7 +139,7 @@ def resolve_model_routing(
         elif "hydrogen" in low_m:
             eff_thinking = str(cfg.get("default_execution_thinking") or "High")
         elif "carbon" in low_m:
-            eff_thinking = str(cfg.get("default_everyday_thinking") or "Low")
+            eff_thinking = "Low"
         else:
             eff_thinking = tier_thinking
     else:
