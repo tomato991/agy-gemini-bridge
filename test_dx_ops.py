@@ -662,13 +662,13 @@ class DxOpsTestCase(unittest.TestCase):
                     repo_root=REPO_ROOT,
                 )
 
-        self.assertEqual(res["version"], "2.7.0")
+        self.assertEqual(res["version"], "2.9.1")
         self.assertEqual(res["trigger_sensitivity"], "proactive")
         cfg = json.loads(guard_ops.guard_config_path().read_text(encoding="utf-8"))
         self.assertEqual(cfg["trigger_sensitivity"], "proactive")
 
         setup_human = dx_ops.format_setup_human_summary(res)
-        self.assertIn("v2.7.0", setup_human)
+        self.assertIn("v2.9.1", setup_human)
         self.assertIn("sensitivity    : proactive", setup_human)
         self.assertIn("sensitivity=proactive", setup_human)
 
@@ -721,11 +721,11 @@ class DxOpsTestCase(unittest.TestCase):
                 is_cjk = 0x4E00 <= cp <= 0x9FFF
                 self.assertFalse(is_cjk, msg=f"CJK char {ch!r} in English deliverable {rel}")
 
-        self.assertEqual(dx_ops.DX_OPS_VERSION, "2.7.0")
-        self.assertIn("v2.7.0", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
-        self.assertIn("## [2.7.0] - ", (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
-        self.assertIn("v2.7.0", (REPO_ROOT / "skills/agy-gemini-bridge/SKILL.md").read_text(encoding="utf-8"))
-        self.assertRegex((REPO_ROOT / "skills/agy-gemini-bridge/references/MANUAL.md").read_text(encoding="utf-8"), r"v2\.[67]\.0")
+        self.assertEqual(dx_ops.DX_OPS_VERSION, "2.9.1")
+        self.assertIn("v2.9.1", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("## [2.9.1] - ", (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+        self.assertIn("v2.9.1", (REPO_ROOT / "skills/agy-gemini-bridge/SKILL.md").read_text(encoding="utf-8"))
+        self.assertRegex((REPO_ROOT / "skills/agy-gemini-bridge/references/MANUAL.md").read_text(encoding="utf-8"), r"v2\.9\.1")
 
 
 if __name__ == "__main__":

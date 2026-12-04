@@ -37,7 +37,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-AUTOPILOT_VERSION = "2.7.0"
+AUTOPILOT_VERSION = "2.9.1"
 
 VALID_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool")
 DEFAULT_BROWSER_POLICY = "existing-first"

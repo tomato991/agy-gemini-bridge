@@ -53,7 +53,7 @@ import relay_daemon  # noqa: E402
 import usage_report  # noqa: E402
 import web_relay  # noqa: E402
 
-BRIDGE_VERSION = "2.7.0"
+BRIDGE_VERSION = "2.9.1"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_MOUNT_DIR = Path("~/.local/share/agy-gemini-bridge/mnt")
@@ -114,7 +114,7 @@ GEM_IDLE_PLACEHOLDERS = {
     "05_CONTEXT_EXTRA.txt": "(idle - no extra context attached)\n",
 }
 
-PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v2.7.0)
+PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v2.9.1)
 
 This directory is the shared 7-folder relay bus between local Antigravity (AGY)
 and Gemini web / Gem / local sentinel execution pools.

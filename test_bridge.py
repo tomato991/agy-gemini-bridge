@@ -3588,8 +3588,8 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
     def test_version_constants_bumped_to_2_7_0(self) -> None:
         import relay_daemon
 
-        self.assertEqual(bridge.BRIDGE_VERSION, "2.7.0")
-        self.assertEqual(relay_daemon.DAEMON_VERSION, "2.7.0")
+        self.assertEqual(bridge.BRIDGE_VERSION, "2.9.1")
+        self.assertEqual(relay_daemon.DAEMON_VERSION, "2.9.1")
         parsed_guard = bridge.build_parser().parse_args(["guard", "status", "--json"])
         self.assertEqual(parsed_guard.subcommand, "guard")
         self.assertEqual(parsed_guard.guard_action, "status")
@@ -4288,7 +4288,7 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
                 self.assertEqual(init_unconf["sync_skipped_reason"], "rclone_remote_not_configured")
 
     def test_cross_platform_chrome_discovery_playwright_only_and_english_copy(self) -> None:
-        self.assertIn("v2.7.0", bridge.PROTOCOL_MD)
+        self.assertIn("v2.9.1", bridge.PROTOCOL_MD)
         self.assertIn("Cross-platform (macOS/Linux)", bridge.build_parser().description or "")
         self.assertIn("/Applications/Chromium.app/Contents/MacOS/Chromium", web_relay.CHROME_BINARY_CANDIDATES)
         self.assertIn("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", web_relay.CHROME_BINARY_CANDIDATES)

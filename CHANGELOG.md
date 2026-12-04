@@ -2,6 +2,53 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [2.9.1] - 2026-12-04
+
+### Added
+- **Smart 6-Slot Concurrency Scheduler (`web_relay.py`, `autopilot.py`, `guard_ops.py`, `dx_ops.py`)**:
+  - Added a two-tier deadlock-free slot pool (`max_parallel_tabs=6`, clamped `1..8`, `AGY_BRIDGE_MAX_PARALLEL_TABS`; `max_heavy_tabs=4`, clamped `1..max_parallel_tabs`, `AGY_BRIDGE_MAX_HEAVY_TABS`) where heavy `4 Neon` / `XHigh` tasks acquire a heavy lane first and then a standard slot, immediately releasing the heavy fd if standard slots are busy.
+  - Decoupled the background job queue up to `max_concurrent_bg_jobs=12` (clamped `1..16`).
+  - Added a cross-process `1.5s` wall-clock launch pacer (`launch_pace_seconds=1.5`, clamped `0.0..10.0`, `AGY_BRIDGE_LAUNCH_PACE_SECONDS`) via `launch_pacer.lock` / `launch_pacer.json` with bounded jitter.
+  - Added a lightweight adaptive step-down circuit breaker (`circuit_breaker.json`) that halves effective capacity down to `CIRCUIT_BREAKER_MIN_TABS=2` with a `30s` cooldown on HTTP `429` / challenge or `2` consecutive errors, and steps back up after `5` consecutive successes or `900s` decay.
+  - Added live slot-pool telemetry (`parallel_tabs=6 (busy=X/6, heavy=Y/4)`) to `agy-bridge doctor` and `guard_ops.py`.
+- **Version Lockstep (`2.9.1`)**: Synchronized version constants and documentation across CLI, plugin manifests, skills, `README.md`, and `CHANGELOG.md`.
+
+### Changed
+- **`360s` deep-thinking timeout (`autopilot.py`)**: Raised default execution timeout to `360s` for deep-thinking tiers (`4 Neon` / `High` or `XHigh`, `4 Carbon` / `High` or `XHigh`, and any `XHigh`), keeping `4 Hydrogen` / `High` at `240s` and `4 Carbon` / `Low` at `180s`.
+
+### Fixed
+- **Worker error `NameError` & `.chat_url` recovery (`autopilot.py`, `mcp_server.py`)**: Fixed `NameError` in `_mark_error` / `_mark_dead_pid` and surfaced `.chat_url` sidecars across wait, timeout, promotion, and error payloads.
+- **Blind-audit FD cleanup & read-only probe purity (`web_relay.py`)**: Hardened `BaseException` file-descriptor cleanup in `_try_acquire_nb_lock` / `_acquire_pool_slot_nb` and kept `get_effective_parallel_tabs` / `get_browser_slot_pool_status` strictly read-only when `browser_slots/` does not yet exist.
+
+## [2.9.0] - 2026-12-04
+
+### Added
+- **Multi-Tab Parallel Relay (`web_relay.py`, `bridge.py`, `mcp_server.py`, `analytics.py`)**:
+  - Replaced `browser-harness` single-tab focus-stealing with explicit per-task CDP `session_id` targeting (`Target.createTarget(..., background=True)` + `Target.attachToTarget(..., flatten=True)` + `Emulation.setFocusEmulationEnabled` + `Page.setWebLifecycleState`), preserving `AGY_BRIDGE_LEGACY_SINGLE_TAB=1` as a fallback.
+  - Introduced parallel slot locking (`00_STATE/browser_slots/slot_*.lock`) and a decoupled background job queue.
+  - Isolated concurrent `run` / `fanout` project snapshots under `04_SNAPSHOTS/_tasks/<taskId>/<repo>/` (cleaned up in `finally:`) to prevent cross-task snapshot races.
+  - Added `slot_id` and `queue_wait_ms` slot occupancy/wait telemetry across `analytics.py`, `autopilot.py`, and `mcp_server.py`.
+
+## [2.8.0] - 2026-12-04
+
+### Added
+- **Stage-0 attribution, multi-session locking & 120s async promotion (`mcp_server.py`, `agy_guard.py`, `autopilot.py`, `dx_ops.py`, `conftest.py`)**:
+  - Added automatic `trigger_id` (`agent:<first-8-of-ANTIGRAVITY_CONVERSATION_ID>`) and `decision_id` backfill in `mcp_server.py` so every offload is attributable in `guard_funnel.jsonl`.
+  - Added `(agy_pid, starttime)` multi-session attribution (`session_map/<agy_pid>_<starttime>.json`) in `agy_guard.py` and `fcntl.flock` sidecar locking in `autopilot.py` / `agy_guard.py`.
+  - Added `15s` busy-slot fast-fail pre-check (`AGY_BRIDGE_LOCK_FAST_FAIL_S=15`), `120s` automatic async promotion (`AGY_BRIDGE_MCP_SYNC_BUDGET_S=120`, `AGY_BRIDGE_MCP_SYNC_AUTO_PROMOTE=1`), early `.chat_url` sidecar persistence (`AGY_BRIDGE_CHAT_URL_FILE`), and `agy-bridge doctor` `Stale MCP Processes` detection.
+  - Added `conftest.py` (`AGY_BRIDGE_DEFAULT_TELEMETRY_DIR`) so pytest suites never write to production telemetry paths.
+
+### Documented
+- **Agent-initiated offload path (`README.md`)**: Documented the three coexisting initiators (`user-explicit` / `agent-rule` / `guard-auto`) triggered via always-on workspace/agent rules and the shared atomic dispatch ledger (`session_id + task_fingerprint + context_hash`) that prevents duplicate runs.
+
+### Fixed
+- **`_effective_synthetic()` process-env pollution (`bridge.py`)**: Made `_effective_synthetic()` side-effect free so synthetic-flagged requests never contaminate later real offloads in long-lived MCP processes.
+- **Background-job lost-update race (`autopilot.py`)**: Re-read the freshest job record under lock and only attach `pid` after `Popen`, preventing terminal-state regression and `wait_job` hangs.
+- **Sync-queue crash loss (`bridge.py`)**: Upgraded `_flush_sync_queue()` to a WAL claim (atomic rename to inflight, per-line ack with `fsync`, and crash recovery) with at-least-once semantics.
+
+### Notes
+- Telemetry JSONL schema, CLI subcommands, MCP tool schemas, and job JSON format remain backward compatible across `v2.8.0`–`v2.9.1`.
+
 ## [2.7.0] - 2026-12-03
 
 ### Added

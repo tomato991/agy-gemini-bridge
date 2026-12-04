@@ -1,4 +1,4 @@
-# AGY Gemini Bridge Autopilot Rules (`agy-gemini-bridge`, v2.7.0)
+# AGY Gemini Bridge Autopilot Rules (`agy-gemini-bridge`, v2.9.1)
 
 Native eager MCP tools are mounted for this plugin (`mcp_agy-gemini-bridge_bridge_autopilot`, `mcp_agy-gemini-bridge_bridge_run`, `mcp_agy-gemini-bridge_bridge_jobs`, `mcp_agy-gemini-bridge_bridge_usage`). Treat them like official `swarm` / `schedule` controls rather than shelling out via `run_command`.
 
