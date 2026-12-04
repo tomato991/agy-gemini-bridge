@@ -531,7 +531,7 @@ def test_relay_via_browser_harness_wiring_heavy_breaker_and_no_legacy_sleep(
         res_light = web_relay.relay_via_browser_harness(
             "t_ok_light",
             "hi",
-            model="4 Carbon",
+            model="4 Hydrogen",
             thinking="High",
             bridge_root=bridge_root,
             max_parallel_tabs=6,

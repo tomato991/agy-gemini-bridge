@@ -2,6 +2,28 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [2.10.1] - 2026-12-05
+
+### Added
+- **Adaptive Mid-Stream Generating Grace & Volume-Aware Timeouts (`web_relay.py`, `autopilot.py`, `mcp_server.py`)**:
+  - Extended all three relay wait loops (Python Playwright, CDP JS, and Node Playwright `waitResponseEventDriven`) with adaptive mid-stream grace up to `min(360, max(120, timeout))` seconds (`AGY_BRIDGE_STREAM_GRACE_SECONDS`) whenever the stop button remains active and output keeps growing within a `60s` idle window, preventing premature mid-stream timeouts on active deep-thinking generations while preserving fast timeout failure on stalled runs and full `partial_md` capture.
+  - Unified `is_heavy_model_request` / `is_heavy_request` across `web_relay.py`, `autopilot.py`, and `mcp_server.py` (covering `4 Neon`, `XHigh` thinking, and `4 Carbon` with `High`/`XHigh`), added file-size timeout compensation (`+60s` per `64 KiB` beyond `64 KiB`, capped at `900s`), and preserved `partial_chars` / `partial_path` / `partial_preview` on worker timeout records.
+- **Expanded 90 MiB Funnel Capacity & Unified `.guard_funnel.lock` (`agy_guard.py`, `analytics.py`, `guard_ops.py`)**:
+  - Raised `DEFAULT_FUNNEL_MAX_BYTES` to `15 MiB` (`15 * 1024 * 1024`) and expanded rotation retention to `5` archives (`.1`..`.5`, configurable via `AGY_GUARD_FUNNEL_MAX_ARCHIVES`, `6 x 15 MiB = 90 MiB` total capacity).
+  - Unified `analytics.record_bridge_run_event` onto `telemetry/.guard_funnel.lock` with size-based rotation under lock, matching `agy_guard.py`.
+- **Analytics Read-Path Speedup & Ops Contract Alignment (`analytics.py`, `guard_ops.py`, `bridge.py`)**:
+  - Added fast PII pre-screening (`_needs_line_sanitize`) in `_read_guard_funnel_files` to bypass redundant per-line deep dict sanitization on clean lines, plus `cutoff_date_str` archive sampling to skip rotated archives strictly older than the requested window.
+  - Added `"dispatch_action"` compatibility alias to `guard_test_prompt`, `.1..5` archive inspection in `_inspect_funnel_files`, non-fatal stray `*.bak*` telemetry warnings in `guard_status` / `guard_doctor`, and cache/backup directory exclusions during `bridge.py` project snapshot packing.
+- **Version Lockstep (`2.10.1`)**: Synchronized version constants and documentation across `bridge.py`, `autopilot.py`, `mcp_server.py`, `relay_daemon.py`, `guard_ops.py`, `dx_ops.py`, `agy_guard.py`, plugin manifests, rules, skills, `README.md`, and `CHANGELOG.md`.
+
+### Fixed
+- **`hybrid` Readiness & Cross-Version Collection Attribution (`analytics.py`)**:
+  - Counted `action="deny"` alongside `would_deny` in `_evaluate_guard_readiness` (`would_deny_decisions` and `signal_hits_gte_5`) so `hybrid`/`enforce` runs accurately advance readiness checks without altering `shadow`-mode metrics.
+  - Fixed cross-version `bridge_collection_rate = 0.0` by recognizing matching `(workspace_hash, episode_id)` `stop_audit(result="collected")` and cross-version `bridge_collected` events for episodes started under the active `policy_version`.
+- **Non-Error `jobs wait` While Running & Heavy-Slot / Sidecar Hardening (`autopilot.py`, `mcp_server.py`)**:
+  - Updated `bridge_jobs(action="wait")` to return `isError=False` with `status="still_running"` when a background job is still queued or running past the wait slice, rather than reporting a spurious MCP error.
+  - Fixed `get_browser_slot_pool_status` fallback missing `heavy_*.lock` metrics, upgraded legacy non-explicit `timeout_source` worker timeouts to current defaults, and cleaned up `.chat_url` / unheld `.lock` sidecars in `_prune_old_jobs()`.
+
 ## [2.10.0] - 2026-12-04
 
 ### Added

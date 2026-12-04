@@ -17,6 +17,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -43,6 +44,7 @@ from sanitizer import (  # noqa: E402
     build_clean_snapshot,
     is_binary_bytes,
     is_excluded_rel_path,
+    parse_file_specs,
     redact_text,
 )
 import autopilot  # noqa: E402
@@ -53,7 +55,33 @@ import relay_daemon  # noqa: E402
 import usage_report  # noqa: E402
 import web_relay  # noqa: E402
 
-BRIDGE_VERSION = "2.10.0"
+BRIDGE_VERSION = "2.10.1"
+
+SNAPSHOT_EXCLUDED_DIRS = frozenset({
+    ".git",
+    ".pytest_cache",
+    ".mypy_cache",
+    "__pycache__",
+    "bridge_work",
+    "telemetry",
+    "node_modules",
+    ".venv",
+    "venv",
+    "build",
+    "dist",
+})
+
+SNAPSHOT_EXCLUDED_FILE_NAMES = frozenset({
+    "relay.log",
+    "relay.start.lock",
+})
+
+SNAPSHOT_EXCLUDED_FILE_GLOBS = (
+    "*.bak",
+    "*.bak*",
+    "*.pyc",
+    "*.pyo",
+)
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_MOUNT_DIR = Path("~/.local/share/agy-gemini-bridge/mnt")
@@ -114,7 +142,7 @@ GEM_IDLE_PLACEHOLDERS = {
     "05_CONTEXT_EXTRA.txt": "(idle - no extra context attached)\n",
 }
 
-PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v2.10.0)
+PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v2.10.1)
 
 This directory is the shared 7-folder relay bus between local Antigravity (AGY)
 and Gemini web / Gem / local sentinel execution pools.
@@ -2244,6 +2272,155 @@ def cmd_unlock(args: argparse.Namespace) -> Dict[str, Any]:
     return out
 
 
+def _is_snapshot_noise_rel_path(rel_path: str) -> Tuple[bool, str]:
+    """Return (excluded, reason) for cache, backup, log, and runtime noise paths."""
+    norm = rel_path.replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    if not norm:
+        return True, "empty_path"
+    parts = [p for p in norm.split("/") if p]
+    for part in parts[:-1]:
+        if part in SNAPSHOT_EXCLUDED_DIRS:
+            return True, f"excluded_dir:{part}"
+    name = parts[-1]
+    if name in SNAPSHOT_EXCLUDED_DIRS:
+        return True, f"excluded_dir:{name}"
+    lower_name = name.lower()
+    if lower_name in SNAPSHOT_EXCLUDED_FILE_NAMES:
+        return True, f"excluded_noise_file:{name}"
+    for pattern in SNAPSHOT_EXCLUDED_FILE_GLOBS:
+        if fnmatch.fnmatch(lower_name, pattern):
+            return True, f"excluded_noise_pattern:{pattern}"
+    return False, ""
+
+
+def _build_project_snapshot(
+    *,
+    project_dir: Path,
+    snapshots_root: Path,
+    file_specs: Optional[Sequence[str]] = None,
+    include_diff: bool = False,
+    max_snapshot_kb: int = 512,
+):
+    """Build sanitized project snapshot while excluding cache/backup/runtime noise."""
+    resolved_project = Path(project_dir).expanduser().resolve()
+    if not resolved_project.is_dir():
+        return build_clean_snapshot(
+            project_dir=project_dir,
+            snapshots_root=snapshots_root,
+            file_specs=file_specs,
+            include_diff=include_diff,
+            max_snapshot_kb=max_snapshot_kb,
+        )
+
+    parsed_specs = parse_file_specs(file_specs)
+    excluded_records: List[Dict[str, str]] = []
+    excluded_roots: List[Path] = []
+    kept_specs: List[str] = []
+
+    if parsed_specs:
+        for spec in parsed_specs:
+            raw_path = Path(spec)
+            resolved = raw_path.resolve() if raw_path.is_absolute() else (resolved_project / raw_path).resolve()
+            try:
+                rel = resolved.relative_to(resolved_project).as_posix()
+            except ValueError:
+                kept_specs.append(spec)
+                continue
+            noise_excl, noise_reason = _is_snapshot_noise_rel_path(rel)
+            if noise_excl:
+                excluded_records.append({"path": rel, "reason": noise_reason})
+                continue
+            kept_specs.append(spec)
+    else:
+        auto_skip_roots: List[Path] = []
+        resolved_snaps = Path(snapshots_root).expanduser().resolve()
+        for cand_excl in (resolved_snaps, resolved_snaps.parent):
+            if cand_excl != resolved_project:
+                try:
+                    cand_excl.relative_to(resolved_project)
+                    auto_skip_roots.append(cand_excl)
+                except ValueError:
+                    pass
+
+        for dirpath, dirnames, filenames in os.walk(resolved_project, followlinks=False):
+            cur_dir = Path(dirpath)
+            kept_dirs: List[str] = []
+            for d in sorted(dirnames):
+                d_path = cur_dir / d
+                if d in SNAPSHOT_EXCLUDED_DIRS:
+                    excluded_roots.append(d_path)
+                    excluded_records.append({
+                        "path": d_path.relative_to(resolved_project).as_posix(),
+                        "reason": f"excluded_dir:{d}",
+                    })
+                    continue
+                d_resolved = d_path.resolve()
+                skip_auto = False
+                for sroot in auto_skip_roots:
+                    if d_resolved == sroot:
+                        skip_auto = True
+                        break
+                    try:
+                        d_resolved.relative_to(sroot)
+                        skip_auto = True
+                        break
+                    except ValueError:
+                        pass
+                if skip_auto:
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
+            for fname in sorted(filenames):
+                fpath = cur_dir / fname
+                rel = fpath.relative_to(resolved_project).as_posix()
+                if fpath.is_symlink():
+                    excluded_records.append({"path": rel, "reason": "symlink_skipped"})
+                    continue
+                noise_excl, noise_reason = _is_snapshot_noise_rel_path(rel)
+                if noise_excl:
+                    excluded_records.append({"path": rel, "reason": noise_reason})
+                    continue
+                san_excl, san_reason = is_excluded_rel_path(rel)
+                if san_excl:
+                    excluded_records.append({"path": rel, "reason": san_reason})
+                    continue
+                kept_specs.append(rel)
+        kept_specs.sort()
+
+    empty_marker_used = False
+    eff_specs: Sequence[str] = kept_specs
+    if not kept_specs:
+        # Pass "." so build_clean_snapshot writes an empty-file snapshot without re-walking noise.
+        eff_specs = ["."]
+        empty_marker_used = True
+
+    res = build_clean_snapshot(
+        project_dir=resolved_project,
+        snapshots_root=snapshots_root,
+        file_specs=eff_specs,
+        include_diff=include_diff,
+        max_snapshot_kb=max_snapshot_kb,
+        exclude_roots=excluded_roots or None,
+    )
+    if empty_marker_used:
+        res.excluded_files = [item for item in res.excluded_files if item.get("path") != "."]
+    if excluded_records:
+        res.excluded_files.extend(excluded_records)
+        if res.meta_path and res.meta_path.is_file():
+            try:
+                meta = json.loads(res.meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict):
+                    meta["excluded_files_count"] = len(res.excluded_files)
+                    meta["excluded_files"] = res.excluded_files[:200]
+                    _atomic_write_text(res.meta_path, json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+    return res
+
+
 def cmd_pack(args: argparse.Namespace) -> Dict[str, Any]:
     root = resolve_bridge_root(args.bridge_root)
     remote = resolve_remote(args.remote)
@@ -2275,7 +2452,7 @@ def cmd_pack(args: argparse.Namespace) -> Dict[str, Any]:
         redaction_count = 0
 
         if args.project:
-            snapshot_res = build_clean_snapshot(
+            snapshot_res = _build_project_snapshot(
                 project_dir=Path(args.project),
                 snapshots_root=root / "04_SNAPSHOTS",
                 file_specs=args.files,
@@ -3912,7 +4089,7 @@ def _execute_fast_run_spec_impl(
 
     if norm_transport != "github-mcp":
         if project:
-            snapshot_res = build_clean_snapshot(
+            snapshot_res = _build_project_snapshot(
                 project_dir=Path(project),
                 snapshots_root=task_snap_root if task_snap_root is not None else (root / "04_SNAPSHOTS"),
                 file_specs=list(files) if files else None,

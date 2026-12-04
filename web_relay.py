@@ -54,6 +54,9 @@ DEFAULT_MAX_HEAVY_TABS = 4
 DEFAULT_LAUNCH_PACE_SECONDS = 1.5
 MIN_LAUNCH_PACE_SECONDS = 0.0
 MAX_LAUNCH_PACE_SECONDS = 10.0
+DEFAULT_STREAM_IDLE_SECONDS = 60.0
+MIN_STREAM_GRACE_TIMEOUT_SECONDS = 30
+MAX_STREAM_GRACE_SECONDS = 720
 
 CIRCUIT_BREAKER_COOLDOWN_SECONDS = 30.0
 CIRCUIT_BREAKER_DECAY_SECONDS = 900.0
@@ -2279,17 +2282,46 @@ def relay_via_web_gemini(
                         if not sent:
                             page.keyboard.press("Enter")
 
-                        deadline = time.monotonic() + max(15, int(timeout))
+                        base_timeout_s = max(15, int(timeout))
+                        base_deadline = time.monotonic() + base_timeout_s
+                        grace_eligible = int(timeout) >= MIN_STREAM_GRACE_TIMEOUT_SECONDS or _force_stream_grace_enabled()
+                        grace_cap_s = resolve_stream_grace_seconds(int(timeout)) if grace_eligible else 0
+                        hard_deadline = base_deadline + grace_cap_s
+                        stream_idle_s = DEFAULT_STREAM_IDLE_SECONDS
                         last_md = ""
+                        last_len = 0
+                        last_growth_at: Optional[float] = None
+                        grace_entered = False
+                        grace_stop_gone_at: Optional[float] = None
                         stable_ticks = 0
                         timed_out = True
-                        while time.monotonic() < deadline:
+                        while True:
+                            now = time.monotonic()
+                            if now >= base_deadline:
+                                if not grace_eligible or grace_cap_s <= 0 or now >= hard_deadline:
+                                    break
+                                if last_len <= 0 or last_growth_at is None or (now - last_growth_at) > stream_idle_s:
+                                    break
+                                if not grace_entered:
+                                    break
+                                if grace_stop_gone_at is not None and (now - grace_stop_gone_at) > 15.0:
+                                    break
                             stop_active = _is_stop_button_visible(page)
                             current_md = _extract_latest_response_markdown(
                                 page,
                                 response_selectors,
                                 min_index=initial_count,
                             )
+                            cur_len = len(current_md or "")
+                            if cur_len > last_len:
+                                last_len = cur_len
+                                last_growth_at = now
+                            if stop_active:
+                                if last_len > 0 or last_growth_at is not None:
+                                    grace_entered = True
+                                grace_stop_gone_at = None
+                            elif grace_entered and grace_stop_gone_at is None:
+                                grace_stop_gone_at = now
                             if not stop_active and current_md and current_md == last_md:
                                 stable_ticks += 1
                                 if stable_ticks >= 3:
@@ -2300,7 +2332,8 @@ def relay_via_web_gemini(
                                 stable_ticks = 0
                             time.sleep(1.0)
 
-                        if timed_out and _is_stop_button_visible(page):
+                        if timed_out:
+                            stop_still_active = _is_stop_button_visible(page)
                             partial_md = (
                                 _extract_latest_response_markdown(
                                     page,
@@ -2315,8 +2348,14 @@ def relay_via_web_gemini(
                                 chat_url = redact_ws_url(str(getattr(page, "url", "") or "").strip()) or ""
                             except Exception:
                                 chat_url = ""
+                            if stop_still_active:
+                                base_msg = f"Timed out mid-stream while Gemini was still generating ({task_id})"
+                            elif partial_md:
+                                base_msg = f"Timed out before Gemini response settled ({task_id})"
+                            else:
+                                base_msg = f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})"
                             err_msg = _format_timeout_recovery_hint(
-                                base_msg=f"Timed out mid-stream while Gemini was still generating ({task_id})",
+                                base_msg=base_msg,
                                 task_id=task_id,
                                 timeout_s=int(timeout),
                                 chat_url=chat_url,
@@ -3413,14 +3452,44 @@ __TAB_OPEN_BLOCK__
                 _upload_attachments(ATTACHMENTS)
             initial_count = _insert_and_send(TASK_TEXT)
 
-            deadline = time.monotonic() + TIMEOUT_S
+            base_deadline = time.monotonic() + TIMEOUT_S
+            _env_grace = os.environ.get("AGY_BRIDGE_STREAM_GRACE_SECONDS", "").strip()
+            if _env_grace:
+                try:
+                    grace_cap_s = max(0, min(720, int(float(_env_grace))))
+                except Exception:
+                    grace_cap_s = min(360, max(120, int(TIMEOUT_S)))
+            else:
+                grace_cap_s = min(360, max(120, int(TIMEOUT_S)))
+            _force_grace = os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower() in ("1", "true", "yes", "on")
+            grace_eligible = int(TIMEOUT_S) >= 30 or _force_grace
+            if not grace_eligible:
+                grace_cap_s = 0
+            hard_deadline = base_deadline + grace_cap_s
+            stream_idle_s = 60.0
             img_wait_deadline = time.monotonic() + min(float(TIMEOUT_S), 90.0)
             prev_sig = None
+            prev_len = 0
+            prev_img_cnt = 0
+            last_growth_at = None
+            grace_entered = False
+            grace_stop_gone_at = None
+            settled = False
             stable = 0
             upstream_error = False
             mid_stream_timeout = False
             captured_chat_url = ""
-            while time.monotonic() < deadline:
+            while True:
+                now = time.monotonic()
+                if now >= base_deadline:
+                    if not grace_eligible or grace_cap_s <= 0 or now >= hard_deadline:
+                        break
+                    if (prev_len <= 0 and prev_img_cnt <= 0) or last_growth_at is None or (now - last_growth_at) > stream_idle_s:
+                        break
+                    if not grace_entered:
+                        break
+                    if grace_stop_gone_at is not None and (now - grace_stop_gone_at) > 15.0:
+                        break
                 probe_expr = (
                     "(() => {"
                     "const nodes = document.querySelectorAll('model-response');"
@@ -3467,15 +3536,26 @@ __TAB_OPEN_BLOCK__
                     has_content = cur_img_cnt > 0 or (time.monotonic() >= img_wait_deadline and cur_len > 0)
                 else:
                     has_content = cur_len > 0 or cur_img_cnt > 0
+                if cur_len > prev_len or cur_img_cnt > prev_img_cnt:
+                    prev_len = max(prev_len, cur_len)
+                    prev_img_cnt = max(prev_img_cnt, cur_img_cnt)
+                    last_growth_at = now
+                if stop_active or has_spinner:
+                    if prev_len > 0 or prev_img_cnt > 0 or last_growth_at is not None:
+                        grace_entered = True
+                    grace_stop_gone_at = None
+                elif grace_entered and grace_stop_gone_at is None:
+                    grace_stop_gone_at = now
                 if not stop_active and not has_spinner and has_content and cur_sig == prev_sig:
                     stable += 1
                     if stable >= 3:
+                        settled = True
                         break
                 else:
                     prev_sig = cur_sig
                     stable = 0
                 wait(0.8)
-            else:
+            if not upstream_error and not settled:
                 stop_now = _s_js('''(() => {
                   const stopBtns = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], .stop-generating-button'));
                   return stopBtns.some(b => {
@@ -3484,8 +3564,10 @@ __TAB_OPEN_BLOCK__
                     return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
                   });
                 })()''')
-                if stop_now:
-                    mid_stream_timeout = True
+                mid_stream_timeout = True
+                mid_stream_stop_active = bool(stop_now)
+            else:
+                mid_stream_stop_active = False
 
             def _extract_current_md():
                 extract_arg = json.dumps({"selectors": RESPONSE_SELECTORS, "minIndex": initial_count})
@@ -3525,6 +3607,12 @@ __TAB_OPEN_BLOCK__
                 except Exception:
                     partial_md = ""
                 chat_url = _current_chat_url()
+                if mid_stream_stop_active:
+                    err_prefix = "Timed out mid-stream while Gemini was still generating (" + TASK_ID + "). "
+                elif partial_md:
+                    err_prefix = "Timed out before Gemini response settled (" + TASK_ID + "). "
+                else:
+                    err_prefix = "Timed out waiting for Gemini response via browser-harness (" + TASK_ID + "). "
                 _emit({
                     "ok": False,
                     "auth_error": False,
@@ -3534,8 +3622,8 @@ __TAB_OPEN_BLOCK__
                     "partial_chars": len(partial_md),
                     "chat_url": chat_url,
                     "error": (
-                        "Timed out mid-stream while Gemini was still generating (" + TASK_ID + "). "
-                        "Retry with --timeout 300; chat_url=" + (chat_url or "<unavailable>") + ". "
+                        err_prefix
+                        + "Retry with --timeout 300; chat_url=" + (chat_url or "<unavailable>") + ". "
                         "Recover via `agy-bridge pull-doc --task-id " + TASK_ID + " --latest --collect` "
                         "or Copy + `agy-bridge submit --task-id " + TASK_ID + " --clipboard && agy-bridge collect --task-id " + TASK_ID + "`."
                     ),
@@ -3750,11 +3838,33 @@ def resolve_launch_pace_seconds(explicit: Optional[float] = None) -> float:
     return DEFAULT_LAUNCH_PACE_SECONDS
 
 
+def resolve_stream_grace_seconds(timeout: int) -> int:
+    """Resolve max mid-stream grace extension seconds above base timeout."""
+    raw = os.environ.get("AGY_BRIDGE_STREAM_GRACE_SECONDS", "").strip()
+    if raw:
+        try:
+            val = int(float(raw))
+            return max(0, min(MAX_STREAM_GRACE_SECONDS, val))
+        except (TypeError, ValueError):
+            pass
+    return min(360, max(120, int(timeout)))
+
+
+def _force_stream_grace_enabled() -> bool:
+    raw = os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 def is_heavy_model_request(model: Optional[str], thinking: Optional[str] = None) -> bool:
-    """Return True if the request targets a heavy model (Neon) or XHigh thinking depth."""
-    if "neon" in str(model or "").lower():
+    """Return True for heavy requests: Neon models, XHigh thinking, or Carbon High/XHigh."""
+    model_low = str(model or "").strip().lower()
+    think_low = str(thinking or "").strip().lower()
+    is_xhigh = think_low in ("xhigh", "extra high", "extra-high")
+    if "neon" in model_low:
         return True
-    if str(thinking or "").strip().lower() == "xhigh":
+    if is_xhigh:
+        return True
+    if "carbon" in model_low and (think_low == "high" or is_xhigh):
         return True
     return False
 
@@ -4442,7 +4552,21 @@ def relay_via_browser_harness(
                 or max(30.0, min(float(timeout), 300.0))
             )
         )
-        sub_timeout = max(30, int(timeout) + int(max(0.0, float(wait_allow_seconds))) + 30)
+        grace_eligible = int(timeout) >= MIN_STREAM_GRACE_TIMEOUT_SECONDS or _force_stream_grace_enabled()
+        grace_cap_s = resolve_stream_grace_seconds(int(timeout)) if grace_eligible else 0
+        upload_budget_s = (
+            int(math.ceil(max(5.0, float(upload_timeout)) * max(1, len(upload_paths))))
+            if upload_paths
+            else 0
+        )
+        sub_timeout = max(
+            60,
+            int(timeout) * max(1, len(candidates))
+            + int(grace_cap_s)
+            + upload_budget_s
+            + int(max(0.0, float(wait_allow_seconds)))
+            + 60,
+        )
         configured_k = resolve_max_parallel_tabs(max_parallel_tabs)
         is_heavy = is_heavy_model_request(model, thinking)
         slot_acquired = False
@@ -5303,6 +5427,11 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         result: null,
         notify: null,
         lastSig: "",
+        lastLen: 0,
+        lastImgCnt: 0,
+        lastGrowthAt: 0,
+        graceEntered: false,
+        graceStopGoneAt: 0,
         lastChangedAt: Date.now(),
         lastProbe: {},
         debounceTimer: null,
@@ -5407,6 +5536,19 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         }
         const quietMs = now - state.lastChangedAt;
         const hasEnoughContent = tMode === "create_image" ? p.imgCnt > 0 : (p.len > 0 || p.imgCnt > 0);
+        if (p.len > state.lastLen || p.imgCnt > state.lastImgCnt) {
+          state.lastLen = Math.max(state.lastLen, p.len);
+          state.lastImgCnt = Math.max(state.lastImgCnt, p.imgCnt);
+          state.lastGrowthAt = now;
+        }
+        if (p.stopActive) {
+          if (state.lastLen > 0 || state.lastImgCnt > 0 || state.lastGrowthAt > 0) {
+            state.graceEntered = true;
+          }
+          state.graceStopGoneAt = 0;
+        } else if (state.graceEntered && !state.graceStopGoneAt) {
+          state.graceStopGoneAt = now;
+        }
         if (canFallback && p.count <= minIdx && now >= firstTokElapsedDeadline) {
           finish({ status: "first_token_stall", probe: p });
           return;
@@ -5448,9 +5590,31 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
     }
   );
 
+  const envGraceRaw =
+    typeof process !== "undefined" && process.env && process.env.AGY_BRIDGE_STREAM_GRACE_SECONDS
+      ? String(process.env.AGY_BRIDGE_STREAM_GRACE_SECONDS).trim()
+      : "";
+  let graceCapMs = Math.min(360, Math.max(120, TIMEOUT_S)) * 1000;
+  if (envGraceRaw) {
+    const parsedGrace = Number(envGraceRaw);
+    if (Number.isFinite(parsedGrace) && parsedGrace >= 0) {
+      graceCapMs = Math.min(720, Math.floor(parsedGrace)) * 1000;
+    }
+  }
+  const forceGraceRaw =
+    typeof process !== "undefined" && process.env && process.env.AGY_BRIDGE_FORCE_STREAM_GRACE
+      ? String(process.env.AGY_BRIDGE_FORCE_STREAM_GRACE).trim().toLowerCase()
+      : "";
+  const forceGrace = ["1", "true", "yes", "on"].includes(forceGraceRaw);
+  const graceEligible = TIMEOUT_S >= 30 || forceGrace;
+  if (!graceEligible) graceCapMs = 0;
+  const hardDeadline = deadline + graceCapMs;
+  const streamIdleMs = 60000;
+
   let waitRes = null;
-  while (Date.now() < deadline) {
-    const sliceMs = Math.min(8000, Math.max(400, deadline - Date.now()));
+  let effectiveDeadline = deadline;
+  while (Date.now() < effectiveDeadline) {
+    const sliceMs = Math.min(8000, Math.max(50, effectiveDeadline - Date.now()));
     const step = await page.evaluate(
       ({ maxSliceMs }) =>
         new Promise((resolve) => {
@@ -5459,7 +5623,16 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
           if (s.result) return resolve(s.result);
           const t = setTimeout(() => {
             if (s.notify === done) s.notify = null;
-            resolve({ pending: true, probe: s.lastProbe || {} });
+            const p = s.lastProbe || {};
+            resolve({
+              pending: true,
+              probe: p,
+              stopActive: Boolean(p.stopActive),
+              hasSpinner: Boolean(p.hasSpinner),
+              lastGrowthAt: s.lastGrowthAt || 0,
+              graceEntered: Boolean(s.graceEntered),
+              graceStopGoneAt: s.graceStopGoneAt || 0,
+            });
           }, maxSliceMs);
           const done = (payload) => {
             clearTimeout(t);
@@ -5472,6 +5645,21 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
     if (step && !step.pending) {
       waitRes = step;
       break;
+    }
+    const now = Date.now();
+    if (now >= deadline && graceEligible && graceCapMs > 0 && now < hardDeadline) {
+      const p = (step && step.probe) || {};
+      const lastGrowthAt = Number((step && step.lastGrowthAt) || 0);
+      const hasContent =
+        toolMode === "create_image" ? Number(p.imgCnt || 0) > 0 : Number(p.len || 0) > 0 || Number(p.imgCnt || 0) > 0;
+      const recentlyGrew = lastGrowthAt > 0 && now - lastGrowthAt <= streamIdleMs;
+      const stopActive = Boolean((step && step.stopActive) || p.stopActive);
+      const hasSpinner = Boolean((step && step.hasSpinner) || p.hasSpinner);
+      const settlingFromGrace =
+        Boolean(step && step.graceEntered) && (!step.graceStopGoneAt || now - step.graceStopGoneAt <= 15000);
+      if (hasContent && recentlyGrew && (stopActive || hasSpinner || settlingFromGrace)) {
+        effectiveDeadline = Math.min(hardDeadline, now + 8000);
+      }
     }
   }
 
@@ -5565,7 +5753,7 @@ try {
       const tLlmEnd = Date.now();
 
       let upstreamError = waitOut.status === "upstream_error" || waitOut.status === "first_token_stall";
-      const midStreamTimeout = waitOut.status === "mid_stream_timeout";
+      const midStreamTimeout = waitOut.status === "mid_stream_timeout" || waitOut.status === "timeout";
       const quiescenceRecovered = Boolean(waitOut.quiescenceRecovered);
 
       if (waitOut.status === "upstream_error") {
@@ -5597,6 +5785,12 @@ try {
         try {
           chatUrl = await Promise.resolve(page.url()).catch(() => "");
         } catch (_e) {}
+        const errPrefix =
+          waitOut.status === "mid_stream_timeout"
+            ? "Timed out mid-stream while Gemini was still generating (" + TASK_ID + "). "
+            : partialMd
+              ? "Timed out before Gemini response settled (" + TASK_ID + "). "
+              : "Timed out waiting for Gemini response via ego-browser (" + TASK_ID + "). ";
         emit({
           ok: false,
           auth_error: false,
@@ -5605,9 +5799,8 @@ try {
           partial_chars: partialMd.length,
           chat_url: chatUrl,
           error:
-            "Timed out mid-stream while Gemini was still generating (" +
-            TASK_ID +
-            "). Retry with --timeout 300; chat_url=" +
+            errPrefix +
+            "Retry with --timeout 300; chat_url=" +
             (chatUrl || "<unavailable>") +
             ". If Web Gemini finished in Chrome, recover without rerunning via `agy-bridge pull-doc --task-id " +
             TASK_ID +
@@ -5798,7 +5991,9 @@ def relay_via_ego_browser(
         )
 
         started_at = time.monotonic()
-        sub_timeout = max(90, int(timeout) * max(2, len(candidates)) + 60)
+        grace_eligible = int(timeout) >= MIN_STREAM_GRACE_TIMEOUT_SECONDS or _force_stream_grace_enabled()
+        grace_cap_s = resolve_stream_grace_seconds(int(timeout)) if grace_eligible else 0
+        sub_timeout = max(90, int(timeout) * max(2, len(candidates)) + int(grace_cap_s) + 60)
         try:
             proc = subprocess.run(
                 [str(ego_bin), "nodejs"],

@@ -902,15 +902,23 @@ class TestGuardFunnelAndReadiness(unittest.TestCase):
     def test_cross_archive_event_id_dedup_and_rotation_truncation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             t_dir = Path(td) / "telemetry"
-            # Populate .3, .2, .1, active within only 5 days (< 14d window), with duplicate event_ids
+            # Populate .5, .4, .3, .2, .1, active within only 6 days (< 14d window), with duplicate event_ids
             dup_ev = self._v2_decision(
                 event_id="dup_evt_1",
                 decision_id="dec_1",
-                day="2026-11-28",
+                day="2026-11-27",
                 action="would_deny",
                 reason="large_file_budget_reached",
             )
-            self._write_jsonl(t_dir / "guard_funnel.jsonl.3", [dup_ev])
+            self._write_jsonl(t_dir / "guard_funnel.jsonl.5", [dup_ev])
+            self._write_jsonl(
+                t_dir / "guard_funnel.jsonl.4",
+                [self._v2_decision(event_id="evt_4a", decision_id="dec_4a", day="2026-11-28")],
+            )
+            self._write_jsonl(
+                t_dir / "guard_funnel.jsonl.3",
+                [dup_ev],
+            )
             self._write_jsonl(
                 t_dir / "guard_funnel.jsonl.2",
                 [
@@ -932,11 +940,11 @@ class TestGuardFunnelAndReadiness(unittest.TestCase):
 
             gf = analytics.summarize_guard_funnel(t_dir, days=14)
             ing = gf["ingestion"]
-            self.assertEqual(ing["physical_lines"], 6)
-            self.assertEqual(ing["parsed_events"], 6)
-            self.assertEqual(ing["duplicate_event_ids"], 2)
-            self.assertEqual(ing["unique_events"], 4)
-            self.assertEqual(gf["decisions"]["eligible"], 4)
+            self.assertEqual(ing["physical_lines"], 8)
+            self.assertEqual(ing["parsed_events"], 8)
+            self.assertEqual(ing["duplicate_event_ids"], 3)
+            self.assertEqual(ing["unique_events"], 5)
+            self.assertEqual(gf["decisions"]["eligible"], 5)
             self.assertTrue(ing["window_incomplete_due_to_rotation"])
             self.assertEqual(gf["readiness"]["status"], "INSUFFICIENT_DATA")
             self.assertIn("rotation_window_complete", gf["readiness"]["failed_checks"])
@@ -1548,6 +1556,222 @@ class TestPureTokensAndMismatchTelemetry(unittest.TestCase):
             self.assertNotIn("$", html_pure)
             md_cost = analytics.render_markdown(rep, show_cost=True)
             self.assertIn("$", md_cost)
+
+
+class TestV2101FunnelReadinessLockAndSpeed(unittest.TestCase):
+    def _v2_dec(
+        self,
+        *,
+        event_id: str,
+        decision_id: str,
+        day: str,
+        mode: str = "hybrid",
+        action: str = "deny",
+        reason: str = "large_file_budget_reached",
+        policy_version: str = "2.10.1-autopilot",
+        workspace_hash: str = "ws_v2101",
+    ) -> dict:
+        return {
+            "schema_version": 2,
+            "event_id": event_id,
+            "decision_id": decision_id,
+            "ts": f"{day}T10:00:00Z",
+            "ts_utc": f"{day}T10:00:00Z",
+            "date_local": day,
+            "event": "guard_decision",
+            "workspace_hash": workspace_hash,
+            "mode": mode,
+            "synthetic": False,
+            "guard_version": "2.10.1",
+            "policy_version": policy_version,
+            "candidate": True,
+            "eligible": True,
+            "unknown_width": False,
+            "action": action,
+            "reason": reason,
+        }
+
+    def test_hybrid_deny_counted_in_readiness_and_cross_version_collection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t_dir = Path(td) / "telemetry"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            end_d = datetime(2026, 12, 5, tzinfo=timezone.utc).date()
+            start_d = end_d - timedelta(days=13)
+            records = []
+
+            # 35 hybrid action="deny" + 65 allowed -> 100 eligible, 0 would_deny, 35 deny
+            for i in range(100):
+                day_str = (start_d + timedelta(days=(i % 14))).strftime("%Y-%m-%d")
+                is_deny = i < 35
+                records.append(
+                    self._v2_dec(
+                        event_id=f"hy_gd_{i}",
+                        decision_id=f"hy_dec_{i}",
+                        day=day_str,
+                        mode="hybrid",
+                        action="deny" if is_deny else "none",
+                        reason="large_file_budget_reached" if is_deny else "sliced_within_budget",
+                    )
+                )
+
+            # 30 episodes started under 2.10.1-autopilot:
+            # - 15 collected via un-restarted mcp_server (versionless bridge_collected)
+            # - 10 collected via older policy_version bridge_collected
+            # - 5 collected via stop_audit(result="collected") on matching (workspace_hash, episode_id)
+            for ep in range(30):
+                day_str = (start_d + timedelta(days=(ep % 14))).strftime("%Y-%m-%d")
+                records.append({
+                    "schema_version": 2,
+                    "event_id": f"bs_{ep}",
+                    "ts": f"{day_str}T10:00:00Z",
+                    "ts_utc": f"{day_str}T10:00:00Z",
+                    "date_local": day_str,
+                    "event": "bridge_started",
+                    "workspace_hash": "ws_v2101",
+                    "episode_id": ep + 1,
+                    "mode": "hybrid",
+                    "synthetic": False,
+                    "policy_version": "2.10.1-autopilot",
+                })
+                if ep < 15:
+                    records.append({
+                        "schema_version": 2,
+                        "event_id": f"bc_{ep}",
+                        "ts": f"{day_str}T10:01:00Z",
+                        "ts_utc": f"{day_str}T10:01:00Z",
+                        "date_local": day_str,
+                        "event": "bridge_collected",
+                        "workspace_hash": "ws_v2101",
+                        "episode_id": ep + 1,
+                        "mode": "hybrid",
+                        "synthetic": False,
+                    })
+                elif ep < 25:
+                    records.append({
+                        "schema_version": 2,
+                        "event_id": f"bc_old_{ep}",
+                        "ts": f"{day_str}T10:01:00Z",
+                        "ts_utc": f"{day_str}T10:01:00Z",
+                        "date_local": day_str,
+                        "event": "bridge_collected",
+                        "workspace_hash": "ws_v2101",
+                        "episode_id": ep + 1,
+                        "mode": "hybrid",
+                        "synthetic": False,
+                        "policy_version": "2.10.0-autopilot",
+                    })
+                else:
+                    records.append({
+                        "schema_version": 2,
+                        "event_id": f"sa_ep_{ep}",
+                        "ts": f"{day_str}T10:01:30Z",
+                        "ts_utc": f"{day_str}T10:01:30Z",
+                        "date_local": day_str,
+                        "event": "stop_audit",
+                        "workspace_hash": "ws_v2101",
+                        "episode_id": ep + 1,
+                        "audit_id": f"aud_ep_{ep}",
+                        "result": "collected",
+                        "mode": "hybrid",
+                        "synthetic": False,
+                        "policy_version": "2.10.1-autopilot",
+                    })
+
+            for sa in range(25):
+                day_str = (start_d + timedelta(days=(sa % 14))).strftime("%Y-%m-%d")
+                records.append({
+                    "schema_version": 2,
+                    "event_id": f"sa_extra_{sa}",
+                    "ts": f"{day_str}T10:02:00Z",
+                    "ts_utc": f"{day_str}T10:02:00Z",
+                    "date_local": day_str,
+                    "event": "stop_audit",
+                    "workspace_hash": "ws_v2101",
+                    "audit_id": f"aud_extra_{sa}",
+                    "result": "collected",
+                    "mode": "hybrid",
+                    "synthetic": False,
+                    "policy_version": "2.10.1-autopilot",
+                })
+
+            with open(t_dir / "guard_funnel.jsonl", "w", encoding="utf-8") as fh:
+                for rec in records:
+                    fh.write(json.dumps(rec) + "\n")
+
+            gf = analytics.summarize_guard_funnel(t_dir, days=14)
+            rd = gf["readiness"]
+            self.assertEqual(rd["policy_version"], "2.10.1-autopilot")
+            self.assertEqual(rd["status"], "READY_FOR_REVIEW")
+            self.assertTrue(rd["checks"]["would_deny_decisions"]["passed"])
+            self.assertEqual(rd["checks"]["would_deny_decisions"]["actual"], 35)
+            self.assertTrue(rd["checks"]["bridge_collection_rate"]["passed"])
+            self.assertAlmostEqual(rd["checks"]["bridge_collection_rate"]["actual"], 1.0, places=6)
+            self.assertTrue(rd["advisory_readiness"]["checks"]["signal_hits_gte_5"]["passed"])
+            self.assertEqual(rd["advisory_readiness"]["checks"]["signal_hits_gte_5"]["actual"], 35)
+            self.assertEqual(gf["bridge"]["collected_episodes"], 30)
+
+    def test_fast_prescreen_sanitizes_tainted_lines_and_skips_old_archives(self) -> None:
+        sample_home = f"/{'home'}/alice"
+        sample_users = f"/{'Users'}/bob"
+        sample_emoji = chr(0x1F680)
+        self.assertFalse(analytics._needs_line_sanitize('{"event":"guard_decision","mode":"hybrid"}'))
+        self.assertTrue(analytics._needs_line_sanitize('{"note":"user@example.com"}'))
+        self.assertTrue(analytics._needs_line_sanitize(f'{{"path":"{sample_home}/repo"}}'))
+        self.assertTrue(analytics._needs_line_sanitize(f'{{"path":"{sample_users}/repo"}}'))
+        self.assertTrue(analytics._needs_line_sanitize('{"path":"~/secret"}'))
+        self.assertTrue(analytics._needs_line_sanitize(f'{{"note":"done {sample_emoji}"}}'))
+        self.assertTrue(analytics._needs_line_sanitize('{"note":"escaped \\uD83D\\uDE80"}'))
+
+        with tempfile.TemporaryDirectory() as td:
+            t_dir = Path(td) / "telemetry"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            # Archive .1 is strictly older than 1-day window around 2026-12-05
+            old_rec = self._v2_dec(
+                event_id="old_1",
+                decision_id="old_d1",
+                day="2026-11-20",
+            )
+            tainted_rec = self._v2_dec(
+                event_id="new_1",
+                decision_id="new_d1",
+                day="2026-12-05",
+            )
+            tainted_rec["note"] = f"contact alice@example.com at {sample_home}/work {sample_emoji}"
+            (t_dir / "guard_funnel.jsonl.1").write_text(json.dumps(old_rec) + "\n", encoding="utf-8")
+            (t_dir / "guard_funnel.jsonl").write_text(
+                json.dumps(tainted_rec, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+            events, meta = analytics._read_guard_funnel_files(t_dir, cutoff_date_str="2026-12-05")
+            self.assertEqual(meta["skipped_older_archives"], ["guard_funnel.jsonl.1"])
+            self.assertEqual(len(events), 1)
+            self.assertNotIn("alice@example.com", events[0]["note"])
+            self.assertNotIn(sample_home, events[0]["note"])
+            self.assertNotIn(sample_emoji, events[0]["note"])
+            self.assertIn("[REDACTED_EMAIL]", events[0]["note"])
+            self.assertIn("[REDACTED_PATH]", events[0]["note"])
+
+    def test_record_bridge_run_event_uses_funnel_lock_and_rotates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            b_root = base / "bridge_work"
+            t_dir = base / "telemetry"
+            with mock.patch.dict(
+                os.environ,
+                {"AGY_GUARD_FUNNEL_MAX_BYTES": "400", "AGY_GUARD_FUNNEL_MAX_ARCHIVES": "5"},
+            ):
+                for idx in range(18):
+                    analytics.record_bridge_run_event(
+                        b_root,
+                        status="complete",
+                        role="4 Hydrogen",
+                        task_id=f"task_rot_{idx}",
+                    )
+            self.assertTrue((t_dir / ".guard_funnel.lock").is_file())
+            self.assertTrue((t_dir / "guard_funnel.jsonl").is_file())
+            self.assertTrue((t_dir / "guard_funnel.jsonl.1").is_file())
+            self.assertFalse((t_dir / "guard_funnel.jsonl.6").exists())
 
 
 if __name__ == "__main__":

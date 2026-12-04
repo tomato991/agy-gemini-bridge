@@ -20,11 +20,12 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-GUARD_VERSION = "2.10.0"
-POLICY_VERSION = "2.10.0-autopilot"
+GUARD_VERSION = "2.10.1"
+POLICY_VERSION = "2.10.1-autopilot"
 SCHEMA_VERSION = "1.0.0"
 FUNNEL_SCHEMA_VERSION = 2
-DEFAULT_FUNNEL_MAX_BYTES = 5 * 1024 * 1024
+DEFAULT_FUNNEL_MAX_BYTES = 15 * 1024 * 1024
+DEFAULT_FUNNEL_MAX_ARCHIVES = 5
 BRIDGE_IN_PROGRESS_TTL_SECONDS = 900
 
 VALID_DECISION_ACTIONS = ("none", "nudge", "would_deny", "deny")
@@ -1430,7 +1431,23 @@ def _funnel_max_bytes() -> int:
     return DEFAULT_FUNNEL_MAX_BYTES
 
 
-def _rotate_funnel_if_needed(telem_path: str, max_bytes: int) -> None:
+def _funnel_max_archives() -> int:
+    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_ARCHIVES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_FUNNEL_MAX_ARCHIVES
+
+
+def _rotate_funnel_if_needed(
+    telem_path: str,
+    max_bytes: int,
+    max_archives: Optional[int] = None,
+) -> None:
     try:
         current_size = os.path.getsize(telem_path)
     except FileNotFoundError:
@@ -1438,18 +1455,17 @@ def _rotate_funnel_if_needed(telem_path: str, max_bytes: int) -> None:
     if current_size < max_bytes:
         return
 
-    p3 = f"{telem_path}.3"
-    p2 = f"{telem_path}.2"
-    p1 = f"{telem_path}.1"
-
-    if os.path.lexists(p3):
-        os.unlink(p3)
-    if os.path.lexists(p2):
-        os.replace(p2, p3)
-    if os.path.lexists(p1):
-        os.replace(p1, p2)
+    keep_archives = max_archives if max_archives is not None else _funnel_max_archives()
+    oldest = f"{telem_path}.{keep_archives}"
+    if os.path.lexists(oldest):
+        os.unlink(oldest)
+    for idx in range(keep_archives - 1, 0, -1):
+        src = f"{telem_path}.{idx}"
+        dst = f"{telem_path}.{idx + 1}"
+        if os.path.lexists(src):
+            os.replace(src, dst)
     if os.path.lexists(telem_path):
-        os.replace(telem_path, p1)
+        os.replace(telem_path, f"{telem_path}.1")
 
 
 def _record_funnel_event(

@@ -434,7 +434,8 @@ class RoutingAndDefaultsTests(_IsolatedV291EnvMixin, unittest.TestCase):
                 self.assertFalse(err_light)
                 self.assertIn("Light reply on fast slot", out_light)
 
-        # bridge_jobs(action="wait") error payload exposes chat_url & appends to error
+        # bridge_jobs(action="wait") while running/queued returns isError=False + still_running,
+        # while exposing chat_url; true error status returns isError=True + chat_url in error
         wait_err_url = "https://gemini.google.com/app/wait-err-chat-7"
         with mock.patch.object(
             autopilot,
@@ -449,10 +450,31 @@ class RoutingAndDefaultsTests(_IsolatedV291EnvMixin, unittest.TestCase):
             },
         ):
             wait_txt, wait_is_err = self.mcp._handle_jobs_tool({"action": "wait", "job_id": "bg-wait-err"})
-        self.assertTrue(wait_is_err)
+        self.assertFalse(wait_is_err)
         wait_payload = json.loads(wait_txt)
+        self.assertTrue(wait_payload["ok"])
+        self.assertTrue(wait_payload["timed_out"])
+        self.assertEqual(wait_payload["status"], "still_running")
+        self.assertEqual(wait_payload["job_status"], "running")
         self.assertEqual(wait_payload["chat_url"], wait_err_url)
-        self.assertIn(wait_err_url, wait_payload["error"])
+        self.assertIn("wait", wait_payload["hint"].lower())
+
+        with mock.patch.object(
+            autopilot,
+            "wait_job",
+            return_value={
+                "ok": False,
+                "job_id": "bg-wait-fail",
+                "status": "error",
+                "chat_url": wait_err_url,
+                "error": "BridgeTimeoutError: stalled",
+            },
+        ):
+            fail_txt, fail_is_err = self.mcp._handle_jobs_tool({"action": "wait", "job_id": "bg-wait-fail"})
+        self.assertTrue(fail_is_err)
+        fail_payload = json.loads(fail_txt)
+        self.assertEqual(fail_payload["chat_url"], wait_err_url)
+        self.assertIn(wait_err_url, fail_payload["error"])
 
 
 if __name__ == "__main__":

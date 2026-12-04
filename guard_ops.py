@@ -29,10 +29,11 @@ if _THIS_DIR not in sys.path:
 import analytics  # noqa: E402
 import autopilot  # noqa: E402
 
-GUARD_OPS_VERSION = "2.10.0"
+GUARD_OPS_VERSION = "2.10.1"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
-DEFAULT_FUNNEL_MAX_BYTES = 5 * 1024 * 1024
+DEFAULT_FUNNEL_MAX_BYTES = 15 * 1024 * 1024
+DEFAULT_FUNNEL_MAX_ARCHIVES = 5
 ENV_CACHE_TTL_SECONDS = 120
 VALID_MODES = ("off", "shadow", "advisory", "hybrid", "enforce")
 DEFAULT_MODE = "shadow"
@@ -77,6 +78,18 @@ def _resolve_funnel_max_bytes() -> int:
         except ValueError:
             pass
     return DEFAULT_FUNNEL_MAX_BYTES
+
+
+def _resolve_funnel_max_archives() -> int:
+    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_ARCHIVES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_FUNNEL_MAX_ARCHIVES
 
 
 def compute_workspace_hash(workspace_path: Optional[str] = None) -> str:
@@ -554,11 +567,9 @@ def _inspect_env_snapshots(
 
 def _inspect_funnel_files(telemetry_dir: Path) -> Dict[str, Any]:
     max_bytes = _resolve_funnel_max_bytes()
-    specs = [
-        ("active", "guard_funnel.jsonl"),
-        (".1", "guard_funnel.jsonl.1"),
-        (".2", "guard_funnel.jsonl.2"),
-        (".3", "guard_funnel.jsonl.3"),
+    max_archives = _resolve_funnel_max_archives()
+    specs = [("active", "guard_funnel.jsonl")] + [
+        (f".{k}", f"guard_funnel.jsonl.{k}") for k in range(1, max_archives + 1)
     ]
     files: List[Dict[str, Any]] = []
     active_bytes = 0
@@ -596,6 +607,7 @@ def _inspect_funnel_files(telemetry_dir: Path) -> Dict[str, Any]:
         "active_exists": active_exists,
         "active_bytes": active_bytes,
         "max_bytes": max_bytes,
+        "max_archives": max_archives,
         "total_bytes": total_bytes,
         "archive_count": archive_count,
         "rotated": archive_count > 0,
@@ -614,7 +626,8 @@ def guard_status(
     cfg = _read_guard_config_state()
     now = time.time()
     env_info = _inspect_env_snapshots(workspace, now)
-    funnel_files = _inspect_funnel_files(Path(paths["telemetry_dir"]))
+    telem_dir = Path(paths["telemetry_dir"])
+    funnel_files = _inspect_funnel_files(telem_dir)
     installation = _inspect_installation(repo_root=repo_root)
 
     warnings = list(installation["warnings"])
@@ -624,6 +637,21 @@ def guard_status(
         warnings.append(cfg["env_mode_warning"])
     if paths["conflict_warning"]:
         warnings.append(paths["conflict_warning"])
+    if telem_dir.is_dir():
+        try:
+            stray_baks = sorted(
+                p.name
+                for p in telem_dir.iterdir()
+                if ".bak" in p.name and (p.is_file() or p.is_symlink())
+            )
+        except OSError:
+            stray_baks = []
+        if stray_baks:
+            preview = ", ".join(stray_baks[:5])
+            suffix = f" (+{len(stray_baks) - 5} more)" if len(stray_baks) > 5 else ""
+            warnings.append(
+                f"Stray backup files detected in telemetry dir: {preview}{suffix}."
+            )
 
     healthy = bool(cfg["guard_config_valid"] and not installation["broken"])
     remediation = None if installation["installed"] else "agy-bridge guard install"
@@ -1369,6 +1397,7 @@ def guard_test_prompt(
         "recommended_model": rec_model,
         "recommended_thinking": rec_thinking,
         "dispatch_decision": dispatch_decision,
+        "dispatch_action": dispatch_decision,
         "bg_skip_reason": res.get("bg_skip_reason"),
         "rendered_nudge": str(res.get("rendered_nudge") or ""),
         "elapsed_ms": elapsed_ms,

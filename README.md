@@ -1,6 +1,6 @@
 # agy-gemini-bridge
 
-[![Release](https://img.shields.io/badge/release-v2.10.0-blue.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.10.1-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB.svg)](https://www.python.org/)
 [![Platform: Linux | macOS](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)](#8-cross-platform-support-linux--macos)
@@ -354,12 +354,12 @@ So the three coexistence initiators are: **user-explicit** (user types "bridge")
 - `/bridge` or `/agy-gemini-bridge` (`on`, `off`, `hybrid`, `enforce`, `status`, `usage`, `jobs`, `handoff`, or `<prompt>`): Dispatches a single native eager MCP call without chaining redundant parallel status calls.
 - `/bridge-usage` (`today`, `<days>`, `all`, `json`): Immediately calls `mcp_agy-gemini-bridge_bridge_usage` to render terminal telemetry.
 
-### 5-Hook Lifecycle (`plugins/agy-gemini-bridge/hooks.json` -> `agy_guard.py`, v2.10.0)
+### 5-Hook Lifecycle (`plugins/agy-gemini-bridge/hooks.json` -> `agy_guard.py`, v2.10.1)
 
 | Hook Event | Timeout | Behavior |
 | :--- | ---: | :--- |
 | `SessionStart` | `3s` | Probes `DevToolsActivePort`, `browser-harness`, `ego-browser`, `rclone`, and `:11435` into per-workspace `env_<hash>.json` (using zero-`Popen` native `libSystem`/`libproc` on macOS); optionally warms pool under `warm-pool` policy and injects autopilot status banner |
-| `PreInvocation` | `3s` | Evaluates the v2.10.0 Smart Trigger Engine (zero `everyday` -> `heavy` siphoning, `>= 2`-file `local_multi_doc`, pasted stacktraces/CI logs, PR diff reviews, engineering test/script drafting, deduplicated non-nudged telemetry) with a single-I/O session read-pressure check; injects strengthened 2-step / 1-step role-aware nudges (`existing-only`/`existing-first` stay nudge-only unless opt-in `existing_attached_bg_dispatch=true` verifies attached Chrome + free slot) or speculative pre-dispatch (`warm-pool`) |
+| `PreInvocation` | `3s` | Evaluates the v2.10.1 Smart Trigger Engine (zero `everyday` -> `heavy` siphoning, `>= 2`-file `local_multi_doc`, pasted stacktraces/CI logs, PR diff reviews, engineering test/script drafting, deduplicated non-nudged telemetry) with a single-I/O session read-pressure check; injects strengthened 2-step / 1-step role-aware nudges (`existing-only`/`existing-first` stay nudge-only unless opt-in `existing_attached_bg_dispatch=true` verifies attached Chrome + free slot) or speculative pre-dispatch (`warm-pool`) |
 | `PreToolUse` | `3s` | Deduplicates normalized read paths across tool aliases (`read_file`, `Read`, `mcp_agy-fast_fast_read_slices`, `view_file`); auto-expires stale `in_progress` locks after `900s` TTL; enforces `advisory`, `hybrid` (non-blocking prompt nudges + strict hard-blocking above `3` large files or `2,000` lines / `100 KiB`), or `enforce` read budgets |
 | `PostToolUse` | `3s` | Tracks `run_command`/`Bash`, search tools (`0.5x` soft-budget tracking for `>= 8 KiB` outputs), and `bridge_run`/`bridge_jobs` (`status`/`collect`/`result`/`get`) or CLI `jobs wait|collect` completions; marks episodes `in_progress` or `collected` across `03_ARCHIVE/*.result.md` and `02_OUTBOX/*.result.md` without false `"Error:"` body substring failures |
 | `Stop` | `4s` | Audits session state (`collected`, `background_in_flight` [excluded from uncollected failure rate], `pack_or_relay_uncollected`, or `not_applicable`) and logs `stop_audit` funnel telemetry |
