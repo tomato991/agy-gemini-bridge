@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 490" width="1120" height="490" role="img">
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748B"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#4F46E5"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#E11D48"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#D97706"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="1118" height="488" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <text x="28" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">agy-gemini-bridge v2.10.1 — Dual-Plane System Architecture</text>
+  <text x="28" y="55" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Quota Separation: Execution stays lean in AGY; heavy context &amp; reasoning offload to Web Gemini / Local :11435</text>
+  <rect x="946" y="18" width="146" height="28" rx="14" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.2"/>
+  <text x="1019" y="36" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4338CA">v2.10.1 | Stdlib</text>
+  <line x1="24" y1="68" x2="1096" y2="68" stroke="#E2E8F0" stroke-width="1"/>
+
+  <rect x="24" y="80" width="260" height="276" rx="12" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.5"/>
+  <rect x="38" y="92" width="232" height="28" rx="7" fill="#4338CA"/>
+  <text x="154" y="110" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#FFFFFF">AGY CLI / IDE Host</text>
+
+  <rect x="38" y="130" width="232" height="68" rx="8" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+  <text x="54" y="150" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.2" font-weight="700" fill="#0F172A">5 Lifecycle Hooks</text>
+  <text x="54" y="168" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">SessionStart, PreInvocation,</text>
+  <text x="54" y="184" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">PreToolUse, PostToolUse, Stop</text>
+
+  <rect x="38" y="206" width="232" height="68" rx="8" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+  <text x="54" y="226" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.2" font-weight="700" fill="#0F172A">4 Eager MCP Tools</text>
+  <text x="54" y="244" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">bridge_autopilot, bridge_run,</text>
+  <text x="54" y="260" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">bridge_jobs, bridge_usage</text>
+
+  <rect x="38" y="282" width="232" height="62" rx="8" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+  <text x="54" y="302" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.2" font-weight="700" fill="#0F172A">Slash &amp; CLI Entry</text>
+  <text x="54" y="320" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">/bridge, /bridge-usage</text>
+  <text x="54" y="335" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">agy-bridge CLI</text>
+
+  <rect x="324" y="80" width="360" height="276" rx="12" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+  <rect x="338" y="92" width="332" height="28" rx="7" fill="#0F172A"/>
+  <text x="504" y="110" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#FFFFFF">Core Python 3.8+ Engine (Stdlib) &amp; 7-Folder Bus</text>
+
+  <rect x="338" y="128" width="332" height="32" rx="7" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="354" y="148" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#4338CA">agy_guard.py</text>
+  <text x="448" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#334155">Smart Trigger &amp; Hybrid Read Budget</text>
+
+  <rect x="338" y="165" width="332" height="32" rx="7" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="354" y="185" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0F172A">autopilot.py</text>
+  <text x="448" y="185" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#334155">12-Job Queue &amp; 3-Tier Router</text>
+
+  <rect x="338" y="202" width="332" height="32" rx="7" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="354" y="222" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#047857">sanitizer.py</text>
+  <text x="448" y="222" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#334155">Secret Redaction &amp; Noise Exclude</text>
+
+  <rect x="338" y="242" width="332" height="102" rx="8" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.2"/>
+  <text x="354" y="260" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#0F172A">7-Folder Relay Bus (bridge_work/)</text>
+
+  <rect x="352" y="268" width="96" height="20" rx="5" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1"/>
+  <text x="400" y="282" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600" fill="#4338CA">00_STATE</text>
+  <rect x="456" y="268" width="96" height="20" rx="5" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1"/>
+  <text x="504" y="282" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600" fill="#4338CA">01_INBOX</text>
+  <rect x="560" y="268" width="96" height="20" rx="5" fill="#FFFBEB" stroke="#D97706" stroke-width="1"/>
+  <text x="608" y="282" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600" fill="#B45309">02_OUTBOX</text>
+
+  <rect x="352" y="293" width="148" height="20" rx="5" fill="#ECFDF5" stroke="#059669" stroke-width="1"/>
+  <text x="426" y="307" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600" fill="#047857">03_ARCHIVE</text>
+  <rect x="508" y="293" width="148" height="20" rx="5" fill="#FFFFFF" stroke="#64748B" stroke-width="1"/>
+  <text x="582" y="307" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600" fill="#334155">04_SNAPSHOTS</text>
+
+  <rect x="352" y="318" width="148" height="20" rx="5" fill="#FFFFFF" stroke="#64748B" stroke-width="1"/>
+  <text x="426" y="332" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600" fill="#334155">05_SCHEDULED</text>
+  <rect x="508" y="318" width="148" height="20" rx="5" fill="#FFFFFF" stroke="#64748B" stroke-width="1"/>
+  <text x="582" y="332" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600" fill="#334155">06_GEM_SLOTS</text>
+
+  <rect x="724" y="80" width="372" height="276" rx="12" fill="#ECFDF5" stroke="#059669" stroke-width="1.5"/>
+  <rect x="738" y="92" width="344" height="28" rx="7" fill="#047857"/>
+  <text x="910" y="110" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#FFFFFF">Execution Channels Waterfall (--mode auto)</text>
+
+  <rect x="738" y="130" width="344" height="72" rx="8" fill="#FFFFFF" stroke="#059669" stroke-width="1.3"/>
+  <text x="754" y="150" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#047857">1. Existing Chrome 147+ (browser-harness / CDP)</text>
+  <text x="754" y="169" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#334155">6 Tabs / 4 Heavy Cap | Zero Focus Steal</text>
+  <text x="754" y="185" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#334155">&lt;2ms Opt-in Attached Chrome Probe</text>
+
+  <rect x="738" y="210" width="344" height="62" rx="8" fill="#FFFFFF" stroke="#64748B" stroke-width="1.2"/>
+  <text x="754" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#0F172A">2. GitHub MCP &amp; Bundle Transports</text>
+  <text x="754" y="252" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#334155">Private Repo Sync | Clipboard / File Fallback</text>
+
+  <rect x="738" y="280" width="344" height="64" rx="8" fill="#FFFBEB" stroke="#D97706" stroke-width="1.3"/>
+  <text x="754" y="302" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#B45309">3. Local :11435 Sentinel (Zero Cloud Tokens)</text>
+  <text x="754" y="322" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#334155">Private &lt;=10K-char Offline Triage &amp; Fallback</text>
+
+  <line x1="286" y1="164" x2="320" y2="164" stroke="#4F46E5" stroke-width="2" marker-end="url(#arrow-indigo)"/>
+  <line x1="322" y1="224" x2="288" y2="224" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+
+  <line x1="686" y1="166" x2="720" y2="166" stroke="#4F46E5" stroke-width="2" marker-end="url(#arrow-indigo)"/>
+  <line x1="686" y1="241" x2="720" y2="241" stroke="#64748B" stroke-width="1.8" marker-end="url(#arrow-slate)"/>
+  <line x1="686" y1="312" x2="720" y2="312" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrow-amber)"/>
+
+  <path d="M 910 356 L 910 376 L 154 376 L 154 360" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+  <rect x="334" y="364" width="380" height="24" rx="12" fill="#ECFDF5" stroke="#059669" stroke-width="1.2"/>
+  <text x="524" y="380" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#047857">Condensed .result.md (6x-15x smaller) back to AGY</text>
+
+  <rect x="24" y="396" width="1072" height="70" rx="12" fill="#FFFBEB" stroke="#D97706" stroke-width="1.5"/>
+  <text x="44" y="421" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#B45309">Pure-Tokens Telemetry &amp; Observability (analytics.py)</text>
+  <text x="44" y="446" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#334155">bridge-usage  |  guard funnel  |  6 x 15 MiB = 90 MiB .guard_funnel.lock Rotation  |  4.9x Faster Scan  |  Zero-CDN HTML Dashboard</text>
+</svg>
