@@ -2,6 +2,15 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Stage-0 telemetry correlation backfill (`mcp_server.py`, 2026-12-04)**: when the calling agent omits `trigger_id`/`decision_id`, `bridge_run` now derives `trigger_id = agent:<first-8-of-ANTIGRAVITY_CONVERSATION_ID>` (or `agent-unknown`) and `decision_id = uuid4().hex[:16]` so every offload is attributable to a session + trigger source in `guard_funnel.jsonl`. Caller-supplied values are respected; the backfill is `try/except`-wrapped and never affects the offload path. No behavior change to dispatch, model routing, or thresholds.
+
+### Documented
+- **Agent-initiated offload path (`README.md`)**: clarified that offload is triggered not only by the guard hook or explicit user request, but also by the agent itself via the always-on hard gate (`~/.ai-shared/AGY_GEMINI_BRIDGE_GUARD.md`, "≥3 large files >300 lines for full-text cross-file reasoning"). Added the three coexisting initiators (`user-explicit` / `agent-rule` / `guard-auto`) and the shared atomic dispatch ledger (`session_id + task_fingerprint + context_hash`) that prevents duplicate runs.
+- **Known Issues (`README.md`)**: documented 3 Critical defects found by a 2026-12-04 `blind-audit` offload and confirmed by local line-level cross-check — synthetic-flag env pollution (`bridge.py` `_effective_synthetic`), background-job lost update (`autopilot.py`), and sync-queue data loss on crash (`bridge.py` `_flush_sync_queue`).
+
 ## [2.7.0] - 2026-12-03
 
 ### Added

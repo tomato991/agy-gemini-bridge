@@ -259,7 +259,7 @@ If `~/.local/bin` is not on your `PATH`, `./install.sh` prints the exact `export
 | :--- | :--- | :--- |
 | Core CLI (`setup`, `doctor`, `pack`, `submit`, `collect`, `analytics`, `guard`, `usage`) & local `:11435` | **Python 3.8+** only | Pure stdlib; zero third-party Python packages, zero Node.js, zero `rclone` needed |
 | Automated Web Gemini relay (`--mode browser-harness` / `--mode cdp`) | **`browser-harness`** or **Playwright** (`pip install playwright`) | Needed for automated browser driving; `--mode bundle` works with zero browser dependencies |
-| Warm Ego Lite Tab Pool (`--mode ego-browser` / `daemon`) | **`ego-browser`** (Ego Lite v2.2.1+) | Optional; only used when `browser_policy=warm-pool` or `--mode ego-browser` |
+| Warm Ego Lite Tab Pool (`--mode ego-browser` / `daemon`) | **`ego-browser`** (Ego Lite v2.2.1+) | **Optional acceleration layer** — not required. Only used when `browser_policy=warm-pool` or `--mode ego-browser`. Falls back to `browser-harness` automatically if unavailable. ~2-6x faster relay latency when active. On Linux, prefer `browser-harness` as the stable default; the warm pool is best suited for macOS or dedicated headless Linux servers. |
 | Cross-machine Drive bus (`06_GEM_SLOTS/`) & `pull-doc` | **`rclone`** (optional) | Only needed when passing `--remote`, `--with-drive`, `pull-doc`, or `mount` |
 
 ---
@@ -274,7 +274,7 @@ Set during `./install.sh --browser-policy ...`, `agy-bridge setup --browser-poli
 | :--- | :--- | :--- | :--- |
 | **`existing-only`** | Reuses your already-running Chrome (`browser-harness` / CDP) only; forbids launching isolated Chrome or `ego-browser` | Blocked (`auto_warm_daemon=False`) | Users with Chrome open (`./install.sh --browser-policy auto` selects this when Chrome or `browser-harness` is detected) |
 | **`existing-first`** *(default)* | Prefers existing Chrome (`browser-harness` / CDP) first; `PreInvocation` stays nudge-only with zero background Chrome launches | Off (`auto_warm_daemon=False`) | Safe cross-machine default when Chrome may not be running yet |
-| **`warm-pool`** | Enables persistent `WarmPoolDaemon` pre-warmed tabs and speculative background pre-dispatch for safe everyday prompts | Opt-in (`auto_warm_daemon=True`) | High-frequency unattended `/bridge on` background offload |
+| **`warm-pool`** *(optional)* | Enables persistent `WarmPoolDaemon` pre-warmed tabs and speculative background pre-dispatch for safe everyday prompts. **~2-6x faster** than `browser-harness` (measured: ~10-11s vs ~12-65s) because the Gemini page is pre-loaded and kept warm. Runs a separate Chrome for Testing window; fully compatible with `existing-first` fallback — if the warm pool is unhealthy or the daemon is stopped, relay automatically falls back to `browser-harness` without user intervention. | Opt-in (`auto_warm_daemon=True`) | High-frequency unattended `/bridge on` background offload, or any workload where relay latency matters |
 
 ### Chrome 147+ Existing-Browser Setup (`browser-harness` & CDP)
 
@@ -292,7 +292,7 @@ Set during `./install.sh --browser-policy ...`, `agy-bridge setup --browser-poli
 When `--mode auto` is selected, `select_auto_mode()` resolves channels in strict order:
 1. **`browser-harness`**: Reuses attached Chrome via persistent authorized daemon (`daemon_alive` or `chrome_running`); inherits `/app` or `/u/<n>/app`, foregrounds only its owned task tab via `activate_tab()`, uploads attachments sequentially, reads DOM Markdown in `20 KiB` chunks, and closes only its owned tab in `finally:`.
 2. **`cdp`**: Direct Playwright CDP via Chrome 147+ loopback `DevToolsActivePort` (including HTTP `404` fallback from `/json/version`) or isolated `127.0.0.1:9222`. If `--reuse-existing` or `--no-launch` is active and neither `browser-harness` nor existing CDP is usable, `--mode auto` fails closed without launching Chrome.
-3. **`ego-browser`**: Ego Lite runtime (`WarmPoolDaemon` UDS pool or single-shot), supporting multi-file `--attach` and `--tool-mode create_image` asset capture (`02_OUTBOX/<taskId>_assets/`).
+3. **`ego-browser`** *(optional, warm-pool)*: Ego Lite runtime (`WarmPoolDaemon` UDS pool or single-shot), supporting multi-file `--attach` and `--tool-mode create_image` asset capture (`02_OUTBOX/<taskId>_assets/`). When the warm pool daemon is running and healthy (`tabs.*.healthy=true`), relay latency drops to **~10-11s** (vs ~12-65s for `browser-harness`) because the Gemini page is pre-loaded and kept warm. The warm pool is **not a required dependency** — it is an opt-in acceleration layer. If the daemon is stopped, the tab is unhealthy, or the ego-browser runtime is unavailable, relay transparently falls back to `browser-harness` (or `cdp`) without failing the task.
 4. **`local-llm`**: Loopback `http://127.0.0.1:11435/v1/chat/completions` (`MAX_LOCAL_LLM_PROMPT_CHARS = 10000`, rejects `--attach`, zero cloud tokens).
 5. **`bundle`**: Exports a sanitized prompt/snapshot bundle into `01_INBOX/` and `04_SNAPSHOTS/` with zero browser dependencies.
 
@@ -317,6 +317,18 @@ For AGY CLI skill auto-discovery (`~/.agents/skills`), **`agy >= 1.5.16`** is re
 | `mcp_agy-gemini-bridge_bridge_run` | Offload prompt/files/diff to Web Gemini or `:11435` | `prompt` *(required)*, `title`, `task_type` (`research`, `architecture`, `blind-audit`, `data-analysis`, `design-canvas`, `content-draft`), `project`, `files`, `diff`, `from_brain`, `model`, `thinking`, `mode`, `transport`, `background`, `reuse_existing`, `no_launch`, `timeout_seconds`, `trigger_id`, `decision_id`, `role` |
 | `mcp_agy-gemini-bridge_bridge_jobs` | Inspect, wait on, or cancel async jobs; export brain handoff | `action` (`list`, `status`, `wait`, `cancel`, `handoff`), `job_id`, `status_filter`, `limit`, `timeout_seconds`, `from_brain`, `project`, `out_path` |
 | `mcp_agy-gemini-bridge_bridge_usage` | Query invocations, token spend, `1x`/`4x` savings & funnel | `days` (`14` default, `0` = all-time), `today`, `model`, `channel`, `task_type`, `include_synthetic`, `format` (`summary` \| `json`) |
+
+> **`trigger_id` / `decision_id` auto-backfill (Stage-0 telemetry, 2026-12-04):** when the calling agent does not supply these correlation IDs, `mcp_server.py` derives them automatically — `trigger_id` falls back to `agent:<first-8-of-ANTIGRAVITY_CONVERSATION_ID>` (or `agent-unknown` when the env var is absent) and `decision_id` to a fresh `uuid4().hex[:16]`. Caller-supplied values are always respected, and the whole backfill is wrapped in `try/except` so telemetry can never break the offload path. This makes every offload attributable to a session + trigger source in `guard_funnel.jsonl` without any behavior change.
+
+### Agent-Initiated Offload (no user prompt required)
+
+Offload is **not** only triggered by the guard hook or by the user explicitly typing "bridge". When the agent's always-on rules (`plugins/agy-gemini-bridge/rules/AGENTS.md` + `~/.ai-shared/AGY_GEMINI_BRIDGE_GUARD.md`) detect a heavy task — the canonical hard gate is **"about to read ≥3 large files (>300 lines) for full-text cross-file reasoning / blind audit / architecture survey"** — the agent is expected to offload to Web Gemini **before** doing the local heavy read, then verify the returned result locally (line-number-level cross-check) instead of blindly trusting it.
+
+Verified behavior (2026-12-04 controlled experiments):
+- **Heavy task** (4 files >1300 lines, cross-file architecture audit): agent self-initiated offload via `blind-audit` + `4 Neon/XHigh` in the background, then cross-validated all 3 Critical findings locally — recall ✓.
+- **Light task** (single 104-line file, version lookup): agent correctly stayed local per the "Skip Only for Trivial/Local Work" rule — precision ✓.
+
+So the three coexistence initiators are: **user-explicit** (user types "bridge"), **agent-rule** (agent self-offloads on the hard gate), and **guard-auto** (PreInvocation nudge). All three share one atomic dispatch ledger keyed by `session_id + task_fingerprint + context_hash` so the same logical task never spawns duplicate runs (`jobs` polling/retries attach to the existing run, never create a new one).
 
 ### Slash Commands
 
@@ -470,10 +482,20 @@ Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--rem
   - With Playwright only: click **Allow** when Chrome prompts, or run `agy-bridge browser start` to use the dedicated `:9222` profile.
 - **Unwanted `EgoBrowser` or isolated Chrome windows launching**:
   Pin `agy-bridge guard browser-policy existing-only` (or `./install.sh --browser-policy existing-only`) to enforce `reuse_existing=True, no_launch=True` and block background `WarmPoolDaemon` spawns.
+- **Warm pool `Target does not belong to the selected task space` (Linux)**:
+  This occurs when the ego-browser/Cairn host process restarts (e.g. after a system reboot or manual `cairn stop`) while the `WarmPoolDaemon` worker still holds tab handles from the previous host instance. The worker's `taskSpace()` re-attaches to the new host, but the pre-warmed tabs belong to the old one. **Fix**: `agy-bridge daemon stop && agy-bridge daemon start` (or `/bridge` → `daemon_stop` → `daemon_start`). This re-creates the task space on the new host. If the warm pool repeatedly fails on Linux, switch to `browser-policy existing-only` — `browser-harness` via your daily Chrome is the stable default.
 - **Mid-stream timeout while Gemini is still generating (`WebRelayTimeoutError`)**:
   `agy-bridge` extracts already-streamed DOM Markdown before raising `WebRelayTimeoutError` and saves non-empty partial output plus `chat_url` to `02_OUTBOX/<taskId>.partial.md`. Re-run with `--timeout 300`, copy from `chat_url` into `agy-bridge submit --task-id <taskId> --clipboard && agy-bridge collect --task-id <taskId>`, or click **Export to Docs** and run `agy-bridge pull-doc --task-id <taskId> --latest --collect`.
 - **Proxy credentials in diagnostics**:
   `agy-bridge doctor` honors `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` and automatically redacts `user:pass@` credentials in all output.
+
+### Known Issues (from 2026-12-04 blind architecture audit, locally verified)
+
+The following defects were found by a `blind-audit` offload and confirmed by line-level local cross-check. They are documented here for transparency; fixes are tracked on the P0/P1 roadmap.
+
+- **Critical — Synthetic-flag env pollution (`bridge.py` `_effective_synthetic`)**: setting `flag=True` writes `os.environ["AGY_BRIDGE_SYNTHETIC"]="1"` and never restores it, so in a long-lived MCP process or a `fanout` batch one synthetic spec can contaminate all later real tasks as synthetic (and get filtered out of analytics).
+- **Critical — Background-job lost update (`autopilot.py`)**: the parent writes `queued/pid=None`, spawns the worker, then re-writes the stale record; if that lands after the worker's own write it can roll `running/done` back to `queued` and drop `result_text`, leaving `wait_job` blocked.
+- **Critical — Sync-queue data loss on crash (`bridge.py` `_flush_sync_queue`)**: the queue file is read and immediately truncated inside the lock, then tasks are processed outside the lock; a SIGKILL/OOM mid-flush loses unfinished tasks permanently (should switch to a WAL/rename pattern).
 
 ---
 
