@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 370" width="1120" height="370" role="img">
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748B"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#4F46E5"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#E11D48"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#D97706"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="1118" height="368" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <text x="28" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">Role-Aware 3-Tier Routing &amp; Local Zero-Cloud Fallback</text>
+  <text x="28" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Automatic model selection driven by prompt complexity, pool capacity, and privacy constraints</text>
+  <line x1="24" y1="65" x2="1096" y2="65" stroke="#E2E8F0" stroke-width="1"/>
+
+  <rect x="25" y="76" width="254" height="216" rx="12" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.5"/>
+  <rect x="37" y="88" width="230" height="26" rx="6" fill="#4338CA"/>
+  <text x="152" y="105" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#FFFFFF">TIER 1: DEEP PLANNING &amp; AUDITS</text>
+
+  <rect x="37" y="122" width="230" height="58" rx="8" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1" stroke-opacity="0.45"/>
+  <text x="51" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.8" font-weight="700" fill="#0F172A">4 Neon / XHigh</text>
+  <text x="51" y="159" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">Pool: 4 Heavy Cap</text>
+  <text x="51" y="173" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#64748B">Budget: 360s + Grace</text>
+
+  <circle cx="47" cy="200.5" r="2.8" fill="#4338CA"/>
+  <text x="57" y="204" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Repo-wide architecture</text>
+
+  <circle cx="47" cy="221.5" r="2.8" fill="#4338CA"/>
+  <text x="57" y="225" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Multi-doc roadmaps</text>
+
+  <circle cx="47" cy="242.5" r="2.8" fill="#4338CA"/>
+  <text x="57" y="246" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Blind audits, --files &amp; --diff</text>
+
+  <circle cx="47" cy="263.5" r="2.8" fill="#4338CA"/>
+  <text x="57" y="267" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Complex root-cause synthesis</text>
+
+  <rect x="297" y="76" width="254" height="216" rx="12" fill="#ECFDF5" stroke="#059669" stroke-width="1.5"/>
+  <rect x="309" y="88" width="230" height="26" rx="6" fill="#047857"/>
+  <text x="424" y="105" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#FFFFFF">TIER 2: EVERYDAY &amp; EXECUTION</text>
+
+  <rect x="309" y="122" width="230" height="58" rx="8" fill="#FFFFFF" stroke="#059669" stroke-width="1" stroke-opacity="0.45"/>
+  <text x="323" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.8" font-weight="700" fill="#0F172A">4 Hydrogen / High</text>
+  <text x="323" y="159" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">Pool: All 6 Slots</text>
+  <text x="323" y="173" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#64748B">Budget: 240s Default</text>
+
+  <circle cx="319" cy="200.5" r="2.8" fill="#047857"/>
+  <text x="329" y="204" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Everyday Q&amp;A &amp; trade-offs</text>
+
+  <circle cx="319" cy="221.5" r="2.8" fill="#047857"/>
+  <text x="329" y="225" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Open engineering consults</text>
+
+  <circle cx="319" cy="242.5" r="2.8" fill="#047857"/>
+  <text x="329" y="246" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Stacktrace triage</text>
+
+  <circle cx="319" cy="263.5" r="2.8" fill="#047857"/>
+  <text x="329" y="267" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Unit tests, scripts &amp; Canvas</text>
+
+  <rect x="569" y="76" width="254" height="216" rx="12" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+  <rect x="581" y="88" width="230" height="26" rx="6" fill="#0F172A"/>
+  <text x="696" y="105" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#FFFFFF">TIER 3: EXPLICIT OVERRIDE</text>
+
+  <rect x="581" y="122" width="230" height="58" rx="8" fill="#FFFFFF" stroke="#64748B" stroke-width="1" stroke-opacity="0.45"/>
+  <text x="595" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.8" font-weight="700" fill="#0F172A">4 Carbon / High or Low</text>
+  <text x="595" y="159" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">High: Heavy 360s</text>
+  <text x="595" y="173" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#64748B">Low: Fast 180s</text>
+
+  <circle cx="591" cy="200.5" r="2.8" fill="#0F172A"/>
+  <text x="601" y="204" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Manual deep-review (High)</text>
+
+  <circle cx="591" cy="221.5" r="2.8" fill="#0F172A"/>
+  <text x="601" y="225" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Ultra-fast light Q&amp;A (Low)</text>
+
+  <circle cx="591" cy="242.5" r="2.8" fill="#0F172A"/>
+  <text x="601" y="246" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Explicit model pinning</text>
+
+  <circle cx="591" cy="263.5" r="2.8" fill="#0F172A"/>
+  <text x="601" y="267" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Selectable via MCP or CLI</text>
+
+  <rect x="841" y="76" width="254" height="216" rx="12" fill="#FFFBEB" stroke="#D97706" stroke-width="1.5"/>
+  <rect x="853" y="88" width="230" height="26" rx="6" fill="#B45309"/>
+  <text x="968" y="105" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#FFFFFF">LOCAL SENTINEL (0 CLOUD)</text>
+
+  <rect x="853" y="122" width="230" height="58" rx="8" fill="#FFFFFF" stroke="#D97706" stroke-width="1" stroke-opacity="0.45"/>
+  <text x="867" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.8" font-weight="700" fill="#0F172A">127.0.0.1:11435 (4B)</text>
+  <text x="867" y="159" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">Cost: 0 Cloud Tokens</text>
+  <text x="867" y="173" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#64748B">Mode: Offline Ready</text>
+
+  <circle cx="863" cy="200.5" r="2.8" fill="#B45309"/>
+  <text x="873" y="204" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Private &lt;=10K-char prompts</text>
+
+  <circle cx="863" cy="221.5" r="2.8" fill="#B45309"/>
+  <text x="873" y="225" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Local summaries &amp; triage</text>
+
+  <circle cx="863" cy="242.5" r="2.8" fill="#B45309"/>
+  <text x="873" y="246" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Zero external data egress</text>
+
+  <circle cx="863" cy="263.5" r="2.8" fill="#B45309"/>
+  <text x="873" y="267" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Auto-fallback if offline</text>
+
+  <rect x="25" y="308" width="1070" height="44" rx="10" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.3"/>
+  <text x="560" y="334" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0F172A">Quota Separation: AGY keeps only condensed Markdown reports (~6x-15x smaller)  |  Pure-Tokens accounting via bridge-usage</text>
+</svg>

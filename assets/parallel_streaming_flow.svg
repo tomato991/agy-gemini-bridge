@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 450" width="1120" height="450" role="img">
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748B"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#4F46E5"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#E11D48"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#D97706"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="1118" height="448" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <text x="28" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">Multi-Tab Parallel Relay &amp; Mid-Stream Grace (v2.9.0 - v2.10.1)</text>
+  <text x="28" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Explicit CDP session_id tab routing, cross-process burst pacing, and monotonic stream watchdog</text>
+  <line x1="24" y1="66" x2="1096" y2="66" stroke="#E2E8F0" stroke-width="1"/>
+
+  <rect x="24" y="78" width="250" height="348" rx="12" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+  <rect x="38" y="90" width="222" height="28" rx="7" fill="#0F172A"/>
+  <text x="149" y="108" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">Queue &amp; Pacing</text>
+
+  <rect x="38" y="132" width="222" height="84" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="54" y="155" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0F172A">12-Job Background Queue</text>
+  <text x="54" y="176" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#334155">_worker subprocesses</text>
+  <text x="54" y="194" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#334155">stat-cached wait_job</text>
+
+  <rect x="38" y="228" width="222" height="82" rx="8" fill="#FFFBEB" stroke="#D97706" stroke-width="1.2"/>
+  <text x="54" y="251" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#B45309">1.5s Cross-Process Pacer</text>
+  <text x="54" y="272" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">Prevents burst Chrome tab</text>
+  <text x="54" y="289" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">launch spikes across jobs</text>
+
+  <rect x="38" y="322" width="222" height="90" rx="8" fill="#ECFDF5" stroke="#059669" stroke-width="1.2"/>
+  <text x="54" y="345" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#047857">&lt;2ms Opt-in Chrome Probe</text>
+  <text x="54" y="366" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">Attached browser check:</text>
+  <text x="54" y="386" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#047857">existing_attached_bg_dispatch</text>
+
+  <line x1="276" y1="252" x2="306" y2="252" stroke="#4F46E5" stroke-width="2.2" marker-end="url(#arrow-indigo)"/>
+
+  <rect x="310" y="78" width="398" height="348" rx="12" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.5"/>
+  <rect x="324" y="90" width="370" height="28" rx="7" fill="#4338CA"/>
+  <text x="509" y="108" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.4" font-weight="700" fill="#FFFFFF">Two-Tier 6-Slot Chrome 147+ Pool (Explicit CDP session_id)</text>
+
+  <rect x="324" y="132" width="178" height="58" rx="8" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.3"/>
+  <rect x="336" y="140" width="64" height="18" rx="5" fill="#4338CA"/>
+  <text x="368" y="152.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#FFFFFF">Heavy 0</text>
+  <text x="338" y="170" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0F172A">4 Neon / XHigh</text>
+  <text x="338" y="183" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" fill="#475569">or 4 Carbon High</text>
+
+  <rect x="516" y="132" width="178" height="58" rx="8" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.3"/>
+  <rect x="528" y="140" width="64" height="18" rx="5" fill="#4338CA"/>
+  <text x="560" y="152.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#FFFFFF">Heavy 1</text>
+  <text x="530" y="170" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0F172A">4 Neon / XHigh</text>
+  <text x="530" y="183" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" fill="#475569">or 4 Carbon High</text>
+
+  <rect x="324" y="200" width="178" height="58" rx="8" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.3"/>
+  <rect x="336" y="208" width="64" height="18" rx="5" fill="#4338CA"/>
+  <text x="368" y="220.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#FFFFFF">Heavy 2</text>
+  <text x="338" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0F172A">4 Neon / XHigh</text>
+  <text x="338" y="251" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" fill="#475569">or 4 Carbon High</text>
+
+  <rect x="516" y="200" width="178" height="58" rx="8" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.3"/>
+  <rect x="528" y="208" width="64" height="18" rx="5" fill="#4338CA"/>
+  <text x="560" y="220.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#FFFFFF">Heavy 3</text>
+  <text x="530" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0F172A">4 Neon / XHigh</text>
+  <text x="530" y="251" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" fill="#475569">or 4 Carbon High</text>
+
+  <rect x="324" y="268" width="178" height="58" rx="8" fill="#ECFDF5" stroke="#059669" stroke-width="1.3"/>
+  <rect x="336" y="276" width="64" height="18" rx="5" fill="#047857"/>
+  <text x="368" y="288.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#FFFFFF">Std 4</text>
+  <text x="338" y="306" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0F172A">4 Hydrogen / High</text>
+  <text x="338" y="319" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" fill="#475569">Everyday &amp; Fast</text>
+
+  <rect x="516" y="268" width="178" height="58" rx="8" fill="#ECFDF5" stroke="#059669" stroke-width="1.3"/>
+  <rect x="528" y="276" width="64" height="18" rx="5" fill="#047857"/>
+  <text x="560" y="288.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#FFFFFF">Std 5</text>
+  <text x="530" y="306" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0F172A">4 Hydrogen / High</text>
+  <text x="530" y="319" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" fill="#475569">Everyday &amp; Fast</text>
+
+  <rect x="324" y="340" width="370" height="72" rx="9" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.3"/>
+  <text x="509" y="366" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.8" font-weight="700" fill="#4338CA">Zero OS Focus Steal | Per-Task Snapshot Isolation</text>
+  <text x="509" y="388" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#334155">Strict 4-Heavy Cap prevents tab throttling</text>
+
+  <line x1="710" y1="252" x2="740" y2="252" stroke="#059669" stroke-width="2.2" marker-end="url(#arrow-emerald)"/>
+
+  <rect x="744" y="78" width="352" height="348" rx="12" fill="#ECFDF5" stroke="#059669" stroke-width="1.5"/>
+  <rect x="758" y="90" width="324" height="28" rx="7" fill="#047857"/>
+  <text x="920" y="108" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#FFFFFF">Adaptive Stream Watchdog &amp; Recovery</text>
+
+  <rect x="758" y="132" width="302" height="68" rx="8" fill="#FFFFFF" stroke="#64748B" stroke-width="1.2"/>
+  <text x="774" y="153" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0F172A">Base Budget + Payload Volume</text>
+  <text x="774" y="172" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">240s / 360s base + 60s per 64 KiB</text>
+  <text x="774" y="188" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#64748B">(capped at 900s max)</text>
+
+  <line x1="909" y1="200" x2="909" y2="216" stroke="#4F46E5" stroke-width="1.8" marker-end="url(#arrow-indigo)"/>
+
+  <rect x="758" y="220" width="302" height="68" rx="8" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.2"/>
+  <text x="774" y="241" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#4338CA">Mid-Stream Generating Grace</text>
+  <text x="774" y="260" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">+120s..+360s while text grows</text>
+  <text x="774" y="276" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">monotonically (60s idle window)</text>
+
+  <!-- Clean non-overlapping arrows from Mid-Stream Grace -->
+  <line x1="909" y1="288" x2="909" y2="304" stroke="#059669" stroke-width="1.8" marker-end="url(#arrow-emerald)"/>
+  <path d="M 1060 254 L 1078 254 L 1078 386 L 1064 386" fill="none" stroke="#E11D48" stroke-width="1.8" marker-end="url(#arrow-rose)"/>
+
+  <rect x="758" y="308" width="302" height="44" rx="8" fill="#FFFFFF" stroke="#059669" stroke-width="1.4"/>
+  <text x="774" y="328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#047857">Settled -&gt; 03_ARCHIVE/*.result.md</text>
+  <text x="774" y="343" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.6" fill="#334155">Clean condensed Markdown collected</text>
+
+  <rect x="758" y="360" width="302" height="52" rx="8" fill="#FFF1F2" stroke="#E11D48" stroke-width="1.4"/>
+  <text x="774" y="381" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#BE123C">Unsettled / Timeout (Fail-Closed)</text>
+  <text x="774" y="400" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#334155">02_OUTBOX/*.partial.md + .chat_url</text>
+</svg>
