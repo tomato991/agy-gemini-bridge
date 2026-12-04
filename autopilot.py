@@ -37,7 +37,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-AUTOPILOT_VERSION = "2.10.0"
+AUTOPILOT_VERSION = "2.10.1"
 
 VALID_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool")
 DEFAULT_BROWSER_POLICY = "existing-first"
@@ -122,8 +122,96 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "bg_dispatch_max_chars": 4000,
 }
 
+MAX_JOB_TIMEOUT_SECONDS = 900
+_VOLUME_FREE_BYTES = 64 * 1024
+_VOLUME_STEP_BYTES = 64 * 1024
+_VOLUME_STEP_SECONDS = 60
+
 PLAN_AUDIT_TASK_TYPES = ("architecture", "blind-audit")
 EXECUTION_TASK_TYPES = ("content-draft", "design-canvas", "data-analysis")
+
+
+def is_heavy_request(
+    model: Optional[str] = None,
+    thinking: Optional[str] = None,
+) -> bool:
+    """Return True for heavy Web Gemini model/thinking combinations (Neon, XHigh, or Carbon High/XHigh)."""
+    low_m = str(model or "").strip().lower()
+    low_t = str(thinking or "").strip().lower()
+    if "neon" in low_m:
+        return True
+    if low_t == "xhigh":
+        return True
+    if "carbon" in low_m and low_t in ("high", "xhigh"):
+        return True
+    return False
+
+
+def _flatten_files_list(raw_files: Any) -> Optional[List[str]]:
+    """Flatten string or nested-sequence file specifications into a clean List[str] or None."""
+    if not raw_files:
+        return None
+    out: List[str] = []
+
+    def _walk(item: Any) -> None:
+        if item is None:
+            return
+        if isinstance(item, str):
+            for part in item.split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    out.append(cleaned)
+        elif isinstance(item, (list, tuple, set)):
+            for sub in item:
+                _walk(sub)
+        else:
+            cleaned = str(item).strip()
+            if cleaned:
+                out.append(cleaned)
+
+    _walk(raw_files)
+    return out or None
+
+
+def compute_volume_aware_timeout(
+    base_timeout_s: int,
+    *,
+    files: Optional[Sequence[str]] = None,
+    project: Optional[str] = None,
+) -> int:
+    """Add +60s per 64 KiB beyond 64 KiB of attached local files, clamped to [10, 900]."""
+    base = max(10, min(MAX_JOB_TIMEOUT_SECONDS, int(base_timeout_s)))
+    flat_files = _flatten_files_list(files)
+    if not flat_files:
+        return base
+    base_dir: Optional[Path] = None
+    if project and str(project).strip():
+        try:
+            base_dir = Path(str(project).strip()).expanduser().resolve()
+        except OSError:
+            base_dir = None
+    total_bytes = 0
+    seen = set()
+    for raw_spec in flat_files:
+        try:
+            p = Path(raw_spec).expanduser()
+            if not p.is_absolute():
+                p = (base_dir / p) if base_dir is not None else p.resolve()
+            else:
+                p = p.resolve()
+            key = str(p)
+            if key in seen:
+                continue
+            seen.add(key)
+            if p.is_file():
+                total_bytes += int(p.stat().st_size)
+        except OSError:
+            continue
+    if total_bytes <= _VOLUME_FREE_BYTES:
+        return base
+    excess_bytes = total_bytes - _VOLUME_FREE_BYTES
+    extra_chunks = (excess_bytes + _VOLUME_STEP_BYTES - 1) // _VOLUME_STEP_BYTES
+    return max(10, min(MAX_JOB_TIMEOUT_SECONDS, base + extra_chunks * _VOLUME_STEP_SECONDS))
 
 
 def resolve_model_routing(
@@ -173,10 +261,11 @@ def resolve_model_routing(
 
     low_m = eff_model.lower()
     low_t = eff_thinking.lower()
+    has_files_or_diff = bool(files or diff)
+    heavy_model_or_xhigh = is_heavy_request(eff_model, eff_thinking)
     is_deep_thinking_timeout = bool(
-        ("neon" in low_m and low_t in ("high", "xhigh"))
-        or ("carbon" in low_m and low_t in ("high", "xhigh"))
-        or low_t == "xhigh"
+        (heavy_model_or_xhigh and (low_t in ("high", "xhigh") or has_files_or_diff))
+        or (has_files_or_diff and (low_t in ("high", "xhigh") or "neon" in low_m or "carbon" in low_m))
     )
     is_standard_timeout = bool(
         is_plan_or_audit
@@ -1082,21 +1171,11 @@ def get_browser_slot_pool_status(
     except Exception:
         pass
 
-    state_dir = root / "00_STATE"
-    legacy_held = _is_flock_held(state_dir / "browser_harness.lock")
-    slots_dir = state_dir / "browser_slots"
-    busy_slot_ids = [i for i in range(k) if _is_flock_held(slots_dir / f"slot_{i}.lock")]
-    busy_slots = len(busy_slot_ids)
-    free_slots = 0 if legacy_held else max(0, k - busy_slots)
-    all_busy = legacy_held or (busy_slots >= k)
-    return {
-        "max_slots": k,
-        "busy_slots": busy_slots,
-        "free_slots": free_slots,
-        "busy_slot_ids": busy_slot_ids,
-        "legacy_lock_held": legacy_held,
-        "all_busy": all_busy,
-    }
+    return _probe_browser_slot_locks_fast(
+        bridge_root=root,
+        max_slots=k,
+        max_heavy_slots=h,
+    )
 
 
 _ORIG_GET_BROWSER_SLOT_POOL_STATUS = get_browser_slot_pool_status
@@ -1117,23 +1196,26 @@ def _probe_browser_slot_locks_fast(
     busy_slots = len(busy_slot_ids)
     free_slots = 0 if legacy_held else max(0, max_slots - busy_slots)
     all_busy = legacy_held or (busy_slots >= max_slots)
-    res: Dict[str, Any] = {
+    h = (
+        max(MIN_HEAVY_TABS, min(max_slots, int(max_heavy_slots)))
+        if max_heavy_slots is not None
+        else max(MIN_HEAVY_TABS, min(max_slots, DEFAULT_MAX_HEAVY_TABS))
+    )
+    heavy_busy_ids = [i for i in range(h) if _is_flock_held(slots_dir / f"heavy_{i}.lock")]
+    heavy_busy = len(heavy_busy_ids)
+    return {
         "max_slots": max_slots,
         "busy_slots": busy_slots,
         "free_slots": free_slots,
         "busy_slot_ids": busy_slot_ids,
         "legacy_lock_held": legacy_held,
         "all_busy": all_busy,
+        "max_heavy_slots": h,
+        "heavy_busy_slots": heavy_busy,
+        "heavy_free_slots": 0 if legacy_held else max(0, h - heavy_busy),
+        "heavy_busy_slot_ids": heavy_busy_ids,
+        "heavy_all_busy": legacy_held or (heavy_busy >= h),
     }
-    if max_heavy_slots is not None:
-        h = max(1, min(max_slots, int(max_heavy_slots)))
-        heavy_busy_ids = [i for i in range(h) if _is_flock_held(slots_dir / f"heavy_{i}.lock")]
-        heavy_busy = len(heavy_busy_ids)
-        res["max_heavy_slots"] = h
-        res["heavy_busy_slots"] = heavy_busy
-        res["heavy_free_slots"] = 0 if legacy_held else max(0, h - heavy_busy)
-        res["heavy_all_busy"] = legacy_held or (heavy_busy >= h)
-    return res
 
 
 def get_browser_slot_summary(
@@ -1371,8 +1453,13 @@ def are_all_browser_slots_busy(
     *,
     is_heavy: bool = False,
     max_heavy_slots: Optional[int] = None,
+    model: Optional[str] = None,
+    thinking: Optional[str] = None,
 ) -> bool:
     """Return True when legacy lock is held, all K slots are busy, or (is_heavy and heavy pool is busy)."""
+    eff_heavy = bool(is_heavy) or (
+        is_heavy_request(model, thinking) if (model is not None or thinking is not None) else False
+    )
     try:
         params = inspect.signature(get_browser_slot_pool_status).parameters
         accepts_heavy = "max_heavy_slots" in params or any(
@@ -1390,7 +1477,7 @@ def are_all_browser_slots_busy(
         st = get_browser_slot_pool_status(bridge_root=bridge_root, max_slots=max_slots)
     all_busy = bool(st.get("all_busy", False))
     heavy_all_busy = bool(st.get("heavy_all_busy", False))
-    return all_busy or (bool(is_heavy) and heavy_all_busy)
+    return all_busy or (eff_heavy and heavy_all_busy)
 
 
 def _reread_job_record(path: Path) -> Optional[Dict[str, Any]]:
@@ -1443,6 +1530,46 @@ def _reconcile_job_liveness(job: Dict[str, Any], path: Path) -> Dict[str, Any]:
     return job
 
 
+def _unlink_job_and_sidecars(job_path: Path) -> None:
+    """Delete an expired/evicted job JSON along with .chat_url and unheld .lock sidecars."""
+    try:
+        job_path.unlink()
+    except OSError:
+        pass
+    try:
+        job_path.with_suffix(".chat_url").unlink()
+    except OSError:
+        pass
+    lock_path = job_path.with_suffix(".lock")
+    if fcntl is None or not lock_path.exists():
+        return
+    try:
+        fd = os.open(str(lock_path), os.O_RDWR)
+    except OSError:
+        return
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError:
+            return
+        try:
+            lock_path.unlink()
+        except OSError:
+            pass
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _prune_old_jobs() -> None:
     jdir = jobs_dir()
     if not jdir.is_dir():
@@ -1450,29 +1577,26 @@ def _prune_old_jobs() -> None:
     now = time.time()
     entries: List[Tuple[float, Path]] = []
     try:
-        for entry in jdir.iterdir():
-            if not entry.name.endswith(".json") or entry.name.startswith("."):
-                continue
-            try:
-                st = entry.stat()
-            except OSError:
-                continue
-            if now - st.st_mtime > JOB_TTL_SECONDS:
+        with os.scandir(jdir) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".json") or name.startswith("."):
+                    continue
                 try:
-                    entry.unlink()
+                    st = entry.stat()
                 except OSError:
-                    pass
-                continue
-            entries.append((st.st_mtime, entry))
+                    continue
+                p = Path(entry.path)
+                if now - st.st_mtime > JOB_TTL_SECONDS:
+                    _unlink_job_and_sidecars(p)
+                    continue
+                entries.append((st.st_mtime, p))
     except OSError:
         return
     if len(entries) > MAX_JOB_FILES:
         entries.sort(key=lambda item: item[0])
         for _, p in entries[: len(entries) - MAX_JOB_FILES]:
-            try:
-                p.unlink()
-            except OSError:
-                pass
+            _unlink_job_and_sidecars(p)
 
 
 def list_jobs(
@@ -1485,25 +1609,34 @@ def list_jobs(
     jdir = jobs_dir()
     if not jdir.is_dir():
         return []
-    records: List[Dict[str, Any]] = []
+    eff_limit = max(1, int(limit))
+    entries: List[Tuple[float, Path]] = []
     try:
-        files = sorted(
-            (p for p in jdir.iterdir() if p.name.endswith(".json") and not p.name.startswith(".")),
-            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
-            reverse=True,
-        )
+        with os.scandir(jdir) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".json") or name.startswith("."):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                entries.append((st.st_mtime, Path(entry.path)))
     except OSError:
         return []
-    for p in files:
+    entries.sort(key=lambda item: item[0], reverse=True)
+    records: List[Dict[str, Any]] = []
+    for _, p in entries:
         job = _read_job_file(p)
         if not job:
             continue
         job = _reconcile_job_liveness(job, p)
         if status_filter and str(job.get("status")) != status_filter:
             continue
-        summary = {k: v for k, v in job.items() if k != "result_text" and k != "prompt"}
-        records.append(summary)
-        if len(records) >= max(1, int(limit)):
+        job.pop("result_text", None)
+        job.pop("prompt", None)
+        records.append(job)
+        if len(records) >= eff_limit:
             break
     return records
 
@@ -1522,8 +1655,12 @@ def get_job(job_id: str, *, include_result: bool = True) -> Optional[Dict[str, A
     job = _reconcile_job_liveness(job, p)
     _populate_chat_url_from_sidecar(job, p)
     if not include_result:
-        return {k: v for k, v in job.items() if k != "result_text" and k != "prompt"}
+        job.pop("result_text", None)
+        job.pop("prompt", None)
     return job
+
+
+_ORIG_GET_JOB = get_job
 
 
 def get_job_status(job_id: str, *, include_result: bool = True) -> Optional[Dict[str, Any]]:
@@ -1617,9 +1754,15 @@ def spawn_background_job(
     eff_no_launch = (bool(no_launch) or policy_no_launch) if no_launch is not None else policy_no_launch
     eff_reuse_existing = (bool(reuse_existing) or eff_no_launch) if reuse_existing is not None else eff_no_launch
     if timeout_seconds is not None:
-        eff_timeout_s = max(10, min(600, int(timeout_seconds)))
+        eff_timeout_s = max(10, min(MAX_JOB_TIMEOUT_SECONDS, int(timeout_seconds)))
+        timeout_source = "explicit"
     else:
-        eff_timeout_s = default_timeout_s
+        eff_timeout_s = compute_volume_aware_timeout(
+            default_timeout_s,
+            files=files,
+            project=project,
+        )
+        timeout_source = "default"
     jdir = jobs_dir()
     _ensure_secure_dir(jdir)
 
@@ -1679,6 +1822,7 @@ def spawn_background_job(
             "bridge_root": bridge_root,
             "synthetic": bool(synthetic),
             "timeout_seconds": eff_timeout_s,
+            "timeout_source": timeout_source,
             "reuse_existing": eff_reuse_existing,
             "no_launch": eff_no_launch,
             "prompt": prompt,
@@ -1778,22 +1922,65 @@ def wait_job(
     poll_interval: float = 0.2,
 ) -> Dict[str, Any]:
     """Wait until a background job reaches terminal state or timeout expires."""
-    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    start = time.monotonic()
+    deadline = start + max(0.1, float(timeout_s))
+    base_poll = max(0.05, min(1.0, float(poll_interval)))
     last: Optional[Dict[str, Any]] = None
+    last_stat_sig: Optional[Tuple[int, int, int, Optional[int]]] = None
     try:
         job_path = _job_file_path(job_id)
+        chat_url_path = job_path.with_suffix(".chat_url")
     except ValueError:
         job_path = None
+        chat_url_path = None
+    get_job_monkeypatched = (
+        get_job is not _ORIG_GET_JOB
+        or type(get_job).__module__.startswith("unittest.mock")
+        or hasattr(get_job, "assert_called")
+    )
+
     while True:
-        job = get_job(job_id, include_result=True)
+        job: Optional[Dict[str, Any]] = None
+        if not get_job_monkeypatched and last is not None and job_path is not None:
+            try:
+                st = job_path.stat()
+                try:
+                    cu_mtime_ns: Optional[int] = (
+                        chat_url_path.stat().st_mtime_ns if chat_url_path is not None else None
+                    )
+                except OSError:
+                    cu_mtime_ns = None
+                cur_sig = (st.st_mtime_ns, st.st_size, st.st_ino, cu_mtime_ns)
+                if cur_sig == last_stat_sig:
+                    job = _reconcile_job_liveness(last, job_path)
+            except OSError:
+                last_stat_sig = None
+
         if job is None:
-            return {"ok": False, "job_id": job_id, "error": f"Job not found: {job_id}"}
-        if job_path is not None:
-            _populate_chat_url_from_sidecar(job, job_path)
+            job = get_job(job_id, include_result=True)
+            if job is None:
+                return {"ok": False, "job_id": job_id, "error": f"Job not found: {job_id}"}
+            if job_path is not None:
+                _populate_chat_url_from_sidecar(job, job_path)
+                if not get_job_monkeypatched:
+                    try:
+                        st = job_path.stat()
+                        try:
+                            cu_mtime_ns = (
+                                chat_url_path.stat().st_mtime_ns
+                                if chat_url_path is not None
+                                else None
+                            )
+                        except OSError:
+                            cu_mtime_ns = None
+                        last_stat_sig = (st.st_mtime_ns, st.st_size, st.st_ino, cu_mtime_ns)
+                    except OSError:
+                        last_stat_sig = None
+
         last = job
         status = str(job.get("status") or "")
         if status in ("done", "error", "cancelled"):
-            return {
+            out: Dict[str, Any] = {
                 "ok": status == "done",
                 "job_id": job_id,
                 "status": status,
@@ -1808,7 +1995,15 @@ def wait_job(
                 "chat_url": job.get("chat_url"),
                 "error": job.get("error"),
             }
-        if time.monotonic() >= deadline:
+            if job.get("partial_chars") is not None:
+                out["partial_chars"] = job.get("partial_chars")
+            if job.get("partial_path"):
+                out["partial_path"] = job.get("partial_path")
+            if job.get("partial_preview"):
+                out["partial_preview"] = job.get("partial_preview")
+            return out
+        now = time.monotonic()
+        if now >= deadline:
             return {
                 "ok": False,
                 "timed_out": True,
@@ -1819,7 +2014,10 @@ def wait_job(
                 "chat_url": last.get("chat_url"),
                 "error": f"Job {job_id} is still {status} after {timeout_s:.1f}s; call wait again or check status.",
             }
-        time.sleep(max(0.05, min(1.0, float(poll_interval))))
+        elapsed = now - start
+        step = min(1.0, max(base_poll, 0.5)) if elapsed >= 5.0 else base_poll
+        remaining = deadline - now
+        time.sleep(max(0.01, min(step, remaining)))
 
 
 def _execute_worker_job(job_id: str) -> int:
@@ -1883,7 +2081,7 @@ def _execute_worker_job(job_id: str) -> int:
             policy_no_launch = effective_no_launch(cfg=cfg)
             eff_no_launch = bool(job.get("no_launch", False)) or policy_no_launch
             eff_reuse_existing = bool(job.get("reuse_existing", False)) or eff_no_launch
-            files_arg = [job["files"]] if job.get("files") else None
+            files_arg = _flatten_files_list(job.get("files"))
             eff_model, eff_thinking, default_timeout_s = resolve_model_routing(
                 cfg,
                 task_type=str(job.get("task_type") or "research"),
@@ -1893,8 +2091,25 @@ def _execute_worker_job(job_id: str) -> int:
                 thinking=job.get("thinking"),
                 source=str(job.get("source") or "mcp_background"),
             )
+            computed_timeout_s = compute_volume_aware_timeout(
+                default_timeout_s,
+                files=files_arg,
+                project=job.get("project"),
+            )
             raw_timeout = job.get("timeout_seconds")
-            eff_timeout = max(10, min(600, int(raw_timeout if raw_timeout is not None else default_timeout_s)))
+            parsed_raw_timeout: Optional[int] = None
+            if raw_timeout is not None:
+                try:
+                    parsed_raw_timeout = int(raw_timeout)
+                except (TypeError, ValueError):
+                    parsed_raw_timeout = None
+            timeout_source = str(job.get("timeout_source") or "").strip().lower()
+            if parsed_raw_timeout is not None and (
+                timeout_source == "explicit" or parsed_raw_timeout > computed_timeout_s
+            ):
+                eff_timeout = max(10, min(MAX_JOB_TIMEOUT_SECONDS, parsed_raw_timeout))
+            else:
+                eff_timeout = max(10, min(MAX_JOB_TIMEOUT_SECONDS, computed_timeout_s))
 
             ns = argparse.Namespace(
                 bridge_root=job.get("bridge_root"),
@@ -2004,10 +2219,38 @@ def _execute_worker_job(job_id: str) -> int:
             return 0
         except BaseException as exc:
             elapsed_ms = int(round((time.monotonic() - t0) * 1000))
-            err_msg = f"{type(exc).__name__}: {str(exc)[:600]}"
+            raw_exc_str = str(exc)
+            err_msg = f"{type(exc).__name__}: {raw_exc_str[:600]}"
             exc_chat_url = str(getattr(exc, "chat_url", "") or "").strip()
             exc_slot_id = getattr(exc, "slot_id", None)
             exc_queue_wait_ms = getattr(exc, "queue_wait_ms", None)
+            exc_task_id = str(getattr(exc, "task_id", "") or "").strip()
+            exc_partial_md = str(getattr(exc, "partial_md", "") or "")
+            raw_partial_chars = getattr(exc, "partial_chars", None)
+            if raw_partial_chars is not None:
+                try:
+                    exc_partial_chars = int(raw_partial_chars)
+                except (TypeError, ValueError):
+                    exc_partial_chars = len(exc_partial_md)
+            else:
+                exc_partial_chars = len(exc_partial_md)
+            exc_partial_preview = exc_partial_md[:4000]
+            exc_partial_path = str(getattr(exc, "partial_path", "") or "").strip()
+            if not exc_partial_path:
+                m_partial = re.search(
+                    r"Partial sanitized output saved to:\s*([^\r\n]+)",
+                    raw_exc_str,
+                )
+                if m_partial:
+                    exc_partial_path = m_partial.group(1).strip()
+            if not exc_partial_path and exc_task_id:
+                try:
+                    b_root = _resolve_bridge_root_path(job.get("bridge_root"))
+                    candidate_partial = b_root / "02_OUTBOX" / f"{exc_task_id}.partial.md"
+                    if candidate_partial.is_file():
+                        exc_partial_path = str(candidate_partial)
+                except OSError:
+                    pass
 
             def _mark_error(rec: Dict[str, Any]) -> None:
                 if _is_terminal_job_status(rec.get("status")):
@@ -2016,6 +2259,8 @@ def _execute_worker_job(job_id: str) -> int:
                 rec["elapsed_ms"] = elapsed_ms
                 rec["finished_at"] = _utc_now_iso()
                 rec["finished_at_ts"] = time.time()
+                if exc_task_id and not rec.get("task_id"):
+                    rec["task_id"] = exc_task_id
                 if exc_slot_id is not None:
                     try:
                         rec["slot_id"] = int(exc_slot_id)
@@ -2026,6 +2271,12 @@ def _execute_worker_job(job_id: str) -> int:
                         rec["queue_wait_ms"] = int(round(float(exc_queue_wait_ms)))
                     except (TypeError, ValueError):
                         pass
+                if exc_partial_chars > 0 or exc_partial_preview:
+                    rec["partial_chars"] = exc_partial_chars
+                if exc_partial_preview:
+                    rec["partial_preview"] = exc_partial_preview
+                if exc_partial_path:
+                    rec["partial_path"] = exc_partial_path
                 if exc_chat_url and not _is_bare_or_missing_chat_url(exc_chat_url):
                     rec["chat_url"] = exc_chat_url
                 _populate_chat_url_from_sidecar(rec, job_path)

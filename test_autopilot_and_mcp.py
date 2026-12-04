@@ -684,8 +684,8 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self._teardown_isolated_env()
 
     def test_browser_policy_normalization_defaults_and_warm_hard_block(self) -> None:
-        self.assertEqual(autopilot.AUTOPILOT_VERSION, "2.10.0")
-        self.assertEqual(self.mcp_server.SERVER_VERSION, "2.10.0")
+        self.assertEqual(autopilot.AUTOPILOT_VERSION, "2.10.1")
+        self.assertEqual(self.mcp_server.SERVER_VERSION, "2.10.1")
 
         self.assertEqual(autopilot.normalize_browser_policy("reuse-existing"), "existing-only")
         self.assertEqual(autopilot.normalize_browser_policy("no-launch"), "existing-only")
@@ -1493,6 +1493,349 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         finally:
             if saved_wr is not None:
                 sys.modules["web_relay"] = saved_wr
+
+    def test_v2101_slot_pool_fallback_heavy_locks_and_is_heavy_request(self) -> None:
+        import fcntl as _fcntl
+
+        self.assertTrue(autopilot.is_heavy_request("4 Neon", "Medium"))
+        self.assertTrue(autopilot.is_heavy_request("4 Hydrogen", "XHigh"))
+        self.assertTrue(autopilot.is_heavy_request("4 Carbon", "High"))
+        self.assertTrue(autopilot.is_heavy_request("4 Carbon", "xhigh"))
+        self.assertFalse(autopilot.is_heavy_request("4 Carbon", "Low"))
+        self.assertFalse(autopilot.is_heavy_request("4 Hydrogen", "High"))
+
+        slots_dir = self.bridge_root / "00_STATE" / "browser_slots"
+        slots_dir.mkdir(parents=True, exist_ok=True)
+        fds: List[int] = []
+        saved_wr = sys.modules.pop("web_relay", None)
+        try:
+            for i in range(2):
+                lp = slots_dir / f"heavy_{i}.lock"
+                fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o600)
+                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                fds.append(fd)
+
+            with mock.patch.dict(sys.modules, {"web_relay": None}):
+                st = autopilot.get_browser_slot_pool_status(
+                    bridge_root=self.bridge_root,
+                    max_slots=6,
+                    max_heavy_slots=2,
+                )
+            self.assertEqual(st["max_heavy_slots"], 2)
+            self.assertEqual(st["heavy_busy_slots"], 2)
+            self.assertEqual(st["heavy_free_slots"], 0)
+            self.assertTrue(st["heavy_all_busy"])
+            self.assertFalse(st["all_busy"])
+
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_MAX_HEAVY_TABS": "2"}):
+                with mock.patch.object(
+                    autopilot,
+                    "are_all_browser_slots_busy",
+                    side_effect=AttributeError("missing"),
+                ):
+                    with mock.patch.object(
+                        autopilot,
+                        "is_browser_harness_lock_busy",
+                        side_effect=AttributeError("missing"),
+                    ):
+                        self.assertTrue(
+                            self.mcp_server._are_all_browser_slots_busy(
+                                autopilot,
+                                self.bridge_root,
+                                model="4 Carbon",
+                                thinking="High",
+                            )
+                        )
+                        self.assertFalse(
+                            self.mcp_server._are_all_browser_slots_busy(
+                                autopilot,
+                                self.bridge_root,
+                                model="4 Hydrogen",
+                                thinking="High",
+                            )
+                        )
+        finally:
+            for fd in fds:
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if saved_wr is not None:
+                sys.modules["web_relay"] = saved_wr
+
+    def test_v2101_jobs_wait_still_running_non_error_and_schema(self) -> None:
+        tools_by_name = {t["name"]: t for t in self.mcp_server.TOOL_DEFINITIONS}
+        run_desc = tools_by_name["run"]["description"]
+        timeout_desc = tools_by_name["run"]["inputSchema"]["properties"]["timeout_seconds"]["description"]
+        self.assertIn("heavy_free_slots == 0", run_desc)
+        self.assertIn("360", timeout_desc)
+        self.assertIn("900", timeout_desc)
+        self.assertIn("180", timeout_desc)
+
+        for live_status in ("queued", "running"):
+            with mock.patch.object(
+                autopilot,
+                "wait_job",
+                return_value={
+                    "ok": False,
+                    "timed_out": True,
+                    "job_id": "bg-live-1",
+                    "status": live_status,
+                    "model": "4 Neon",
+                    "thinking": "XHigh",
+                    "chat_url": "https://gemini.google.com/app/live123",
+                    "error": f"Job bg-live-1 is still {live_status} after 120.0s",
+                },
+            ):
+                out_txt, is_err = self.mcp_server._handle_jobs_tool(
+                    {"action": "wait", "job_id": "bg-live-1", "timeout_seconds": 1}
+                )
+            self.assertFalse(is_err)
+            payload = json.loads(out_txt)
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["timed_out"])
+            self.assertEqual(payload["status"], "still_running")
+            self.assertEqual(payload["job_status"], live_status)
+            self.assertEqual(payload["chat_url"], "https://gemini.google.com/app/live123")
+            self.assertIn("wait", payload["hint"].lower())
+            self.assertNotIn("error", payload)
+
+        for term_status in ("error", "cancelled"):
+            with mock.patch.object(
+                autopilot,
+                "wait_job",
+                return_value={
+                    "ok": False,
+                    "job_id": "bg-term-1",
+                    "status": term_status,
+                    "error": f"Job {term_status}",
+                },
+            ):
+                out_txt, is_err = self.mcp_server._handle_jobs_tool(
+                    {"action": "wait", "job_id": "bg-term-1"}
+                )
+            self.assertTrue(is_err)
+            self.assertEqual(json.loads(out_txt)["status"], term_status)
+
+    def test_v2101_legacy_timeout_upgrade_volume_scaling_and_flat_files(self) -> None:
+        import bridge  # noqa: E402
+
+        cfg = autopilot.load_autopilot_config()
+        # files/diff with High thinking or Neon/Carbon defaults to 360s
+        self.assertEqual(
+            autopilot.resolve_model_routing(
+                cfg, model="4 Hydrogen", thinking="High", files=["a.py"]
+            ),
+            ("4 Hydrogen", "High", 360),
+        )
+        self.assertEqual(
+            autopilot.resolve_model_routing(
+                cfg, model="4 Carbon", thinking="Low", diff=True
+            ),
+            ("4 Carbon", "Low", 360),
+        )
+
+        # Create a 192 KiB file under project -> 360 + 2*60 = 480s
+        proj_dir = self.tmp_root / "vol_proj"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        big_file = proj_dir / "big_input.py"
+        big_file.write_bytes(b"x" * (192 * 1024))
+        self.assertEqual(
+            autopilot.compute_volume_aware_timeout(360, files=["big_input.py"], project=str(proj_dir)),
+            480,
+        )
+        huge_file = proj_dir / "huge_input.py"
+        huge_file.write_bytes(b"y" * (2 * 1024 * 1024))
+        self.assertEqual(
+            autopilot.compute_volume_aware_timeout(360, files=["huge_input.py"], project=str(proj_dir)),
+            900,
+        )
+
+        fake_proc = mock.MagicMock(pid=777777)
+        fake_proc.poll.return_value = 0
+        with mock.patch("subprocess.Popen", return_value=fake_proc):
+            disp_legacy = autopilot.spawn_background_job(
+                prompt="Legacy Carbon High with big file",
+                model="4 Carbon",
+                thinking="High",
+                project=str(proj_dir),
+                files=["big_input.py"],
+                dedup_window_s=0,
+            )
+            disp_explicit = autopilot.spawn_background_job(
+                prompt="Explicit timeout preserved",
+                model="4 Neon",
+                thinking="XHigh",
+                timeout_seconds=750,
+                dedup_window_s=0,
+            )
+        self.assertTrue(disp_legacy["dispatched"])
+        self.assertTrue(disp_explicit["dispatched"])
+
+        legacy_id = disp_legacy["job_id"]
+        legacy_path = autopilot._job_file_path(legacy_id)
+
+        # Simulate stale v2.9.0 parent stamping 240 without timeout_source
+        def _stamp_legacy(rec: Dict[str, Any]) -> None:
+            rec["timeout_seconds"] = 240
+            rec.pop("timeout_source", None)
+
+        autopilot._mutate_job(legacy_path, _stamp_legacy)
+
+        explicit_id = disp_explicit["job_id"]
+        explicit_rec = autopilot.get_job(explicit_id)
+        assert explicit_rec is not None
+        self.assertEqual(explicit_rec["timeout_source"], "explicit")
+        self.assertEqual(explicit_rec["timeout_seconds"], 750)
+
+        captured_ns: List[argparse.Namespace] = []
+
+        def _fake_cmd_run(ns: argparse.Namespace) -> Dict[str, Any]:
+            captured_ns.append(ns)
+            return {"status": "OK", "task_id": "t-vol", "channel": "cdp", "result_md": "OK"}
+
+        with mock.patch.object(bridge, "cmd_run", side_effect=_fake_cmd_run):
+            rc1 = autopilot._execute_worker_job(legacy_id)
+            rc2 = autopilot._execute_worker_job(explicit_id)
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(captured_ns[0].timeout, 480)
+        self.assertEqual(captured_ns[0].files, ["big_input.py"])
+        self.assertEqual(captured_ns[1].timeout, 750)
+
+    def test_v2101_execute_worker_preserves_partial_on_timeout(self) -> None:
+        import bridge  # noqa: E402
+
+        fake_proc = mock.MagicMock(pid=777778)
+        fake_proc.poll.return_value = 0
+        with mock.patch("subprocess.Popen", return_value=fake_proc):
+            disp = autopilot.spawn_background_job(
+                prompt="Timeout with partial markdown",
+                model="4 Neon",
+                thinking="XHigh",
+                dedup_window_s=0,
+            )
+        self.assertTrue(disp["dispatched"])
+        job_id = disp["job_id"]
+
+        outbox_dir = self.bridge_root / "02_OUTBOX"
+        outbox_dir.mkdir(parents=True, exist_ok=True)
+        task_id = "20261205_partial_test"
+        partial_file = outbox_dir / f"{task_id}.partial.md"
+        partial_file.write_text("# Partial\n\nhello", encoding="utf-8")
+        long_partial = "A" * 5000
+
+        def _raise_bridge_timeout(_ns: argparse.Namespace) -> Dict[str, Any]:
+            raise bridge.BridgeTimeoutError(
+                "Timed out mid-stream while Gemini was still generating",
+                partial_md=long_partial,
+                partial_chars=len(long_partial),
+                chat_url="https://gemini.google.com/app/partial-chat",
+                timeout_s=360,
+                task_id=task_id,
+            )
+
+        with mock.patch.object(bridge, "cmd_run", side_effect=_raise_bridge_timeout):
+            rc = autopilot._execute_worker_job(job_id)
+        self.assertEqual(rc, 1)
+
+        rec = autopilot.get_job(job_id)
+        assert rec is not None
+        self.assertEqual(rec["status"], "error")
+        self.assertEqual(rec["partial_chars"], 5000)
+        self.assertEqual(len(rec["partial_preview"]), 4000)
+        self.assertEqual(rec["partial_path"], str(partial_file))
+
+        waited = autopilot.wait_job(job_id, timeout_s=0.2)
+        self.assertFalse(waited["ok"])
+        self.assertEqual(waited["partial_chars"], 5000)
+        self.assertEqual(len(waited["partial_preview"]), 4000)
+        self.assertEqual(waited["partial_path"], str(partial_file))
+
+    def test_v2101_prune_old_jobs_sidecars_and_wait_stat_cache(self) -> None:
+        import fcntl as _fcntl
+
+        jdir = autopilot.jobs_dir()
+        jdir.mkdir(parents=True, exist_ok=True)
+
+        # 1) Expired job with unheld .lock and .chat_url -> all 3 removed
+        unheld_json = jdir / "bg-expired-unheld.json"
+        unheld_chat = jdir / "bg-expired-unheld.chat_url"
+        unheld_lock = jdir / "bg-expired-unheld.lock"
+        unheld_json.write_text('{"job_id":"bg-expired-unheld","status":"done"}', encoding="utf-8")
+        unheld_chat.write_text("https://gemini.google.com/app/old1\n", encoding="utf-8")
+        unheld_lock.write_text("", encoding="utf-8")
+        old_ts = time.time() - (autopilot.JOB_TTL_SECONDS + 120)
+        os.utime(unheld_json, (old_ts, old_ts))
+
+        # 2) Expired job with held .lock -> .json & .chat_url removed, held .lock kept
+        held_json = jdir / "bg-expired-held.json"
+        held_chat = jdir / "bg-expired-held.chat_url"
+        held_lock = jdir / "bg-expired-held.lock"
+        held_json.write_text('{"job_id":"bg-expired-held","status":"done"}', encoding="utf-8")
+        held_chat.write_text("https://gemini.google.com/app/old2\n", encoding="utf-8")
+        held_fd = os.open(str(held_lock), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            _fcntl.flock(held_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            os.utime(held_json, (old_ts, old_ts))
+            autopilot._prune_old_jobs()
+            self.assertFalse(unheld_json.exists())
+            self.assertFalse(unheld_chat.exists())
+            self.assertFalse(unheld_lock.exists())
+            self.assertFalse(held_json.exists())
+            self.assertFalse(held_chat.exists())
+            self.assertTrue(held_lock.exists())
+        finally:
+            try:
+                _fcntl.flock(held_fd, _fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(held_fd)
+
+        # 3) MAX_JOB_FILES eviction also removes .chat_url and unheld .lock
+        evict_ids = ["bg-evict-1", "bg-evict-2", "bg-evict-3"]
+        base_ts = time.time() - 100.0
+        for idx, eid in enumerate(evict_ids):
+            ej = jdir / f"{eid}.json"
+            ec = jdir / f"{eid}.chat_url"
+            el = jdir / f"{eid}.lock"
+            ej.write_text(json.dumps({"job_id": eid, "status": "done"}), encoding="utf-8")
+            ec.write_text(f"https://gemini.google.com/app/{eid}\n", encoding="utf-8")
+            el.write_text("", encoding="utf-8")
+            os.utime(ej, (base_ts + idx * 10.0, base_ts + idx * 10.0))
+        with mock.patch.object(autopilot, "MAX_JOB_FILES", 2):
+            autopilot._prune_old_jobs()
+        self.assertFalse((jdir / "bg-evict-1.json").exists())
+        self.assertFalse((jdir / "bg-evict-1.chat_url").exists())
+        self.assertFalse((jdir / "bg-evict-1.lock").exists())
+        self.assertTrue((jdir / "bg-evict-2.json").exists())
+        self.assertTrue((jdir / "bg-evict-3.json").exists())
+
+        # 4) wait_job skips redundant JSON re-parse when mtime_ns/inode is unchanged
+        wait_id = "bg-stat-cache-1"
+        wait_json = autopilot._job_file_path(wait_id)
+        autopilot._atomic_write_json(
+            wait_json,
+            {
+                "job_id": wait_id,
+                "status": "running",
+                "pid": os.getpid(),
+                "created_at_ts": time.time(),
+            },
+        )
+        with mock.patch.object(
+            autopilot,
+            "_read_job_file",
+            wraps=autopilot._read_job_file,
+        ) as spy_read:
+            res = autopilot.wait_job(wait_id, timeout_s=0.35, poll_interval=0.05)
+        self.assertTrue(res["timed_out"])
+        self.assertEqual(res["status"], "running")
+        self.assertEqual(spy_read.call_count, 1)
 
 
 if __name__ == "__main__":
