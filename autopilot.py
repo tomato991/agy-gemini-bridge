@@ -615,6 +615,18 @@ def _read_job_file(path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
+_TERMINAL_JOB_STATUSES = ("done", "error", "cancelled", "failed")
+
+
+def _is_terminal_job_status(status: Any) -> bool:
+    return str(status or "") in _TERMINAL_JOB_STATUSES
+
+
+def _reread_job_record(path: Path) -> Optional[Dict[str, Any]]:
+    """Re-read the freshest job record from disk; None if missing/corrupt."""
+    return _read_job_file(path)
+
+
 def _reconcile_job_liveness(job: Dict[str, Any], path: Path) -> Dict[str, Any]:
     """If a job claims to be running/queued but its worker PID died, mark it error."""
     status = str(job.get("status") or "")
@@ -915,26 +927,45 @@ def spawn_background_job(
         )
         _SPAWNED_PROCS.append(proc)
         _reap_spawned_procs()
-        record["pid"] = proc.pid
-        _atomic_write_json(job_path, record)
+        # Re-read the freshest record before attaching the pid: the worker may
+        # already have advanced the job (running/done/error/cancelled) on disk.
+        # Writing the stale in-memory record here would roll back its terminal
+        # state (lost update) and hang wait_job.
+        fresh = _reread_job_record(job_path)
+        if fresh is None:
+            record["pid"] = proc.pid
+            _atomic_write_json(job_path, record)
+        else:
+            if not fresh.get("pid"):
+                fresh["pid"] = proc.pid
+                _atomic_write_json(job_path, fresh)
+            record = fresh
     except Exception as exc:
-        record["status"] = "error"
-        record["error"] = f"Failed to spawn background worker: {type(exc).__name__}: {exc}"
-        record["finished_at"] = _utc_now_iso()
-        record["finished_at_ts"] = time.time()
-        _atomic_write_json(job_path, record)
+        # Same lost-update guard on spawn failure: only stamp an error if the
+        # freshest record is not already terminal.
+        fresh = _reread_job_record(job_path)
+        if fresh is not None and _is_terminal_job_status(fresh.get("status")):
+            record = fresh
+        else:
+            target = fresh if fresh is not None else record
+            target["status"] = "error"
+            target["error"] = f"Failed to spawn background worker: {type(exc).__name__}: {exc}"
+            target["finished_at"] = _utc_now_iso()
+            target["finished_at_ts"] = time.time()
+            _atomic_write_json(job_path, target)
+            record = target
         return {
             "dispatched": False,
             "reason": "spawn_error",
             "job_id": job_id,
-            "error": record["error"],
+            "error": record.get("error") or "Failed to spawn background worker",
         }
 
     return {
         "dispatched": True,
         "deduplicated": False,
         "job_id": job_id,
-        "status": "queued",
+        "status": str(record.get("status") or "queued"),
         "pid": proc.pid,
         "model": eff_model,
         "thinking": eff_thinking,
