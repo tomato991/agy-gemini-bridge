@@ -2,6 +2,16 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **`_effective_synthetic()` process-env pollution**: A synthetic-flagged request permanently set `AGY_BRIDGE_SYNTHETIC=1` in the long-lived MCP server process, silently marking all later real offloads synthetic and corrupting savings telemetry. The function is now side-effect free.
+- **Background-job lost-update race**: The autopilot parent re-wrote a stale job record after `Popen`, which could roll back a worker that had already reached `running`/`done` (terminal-state regression, `wait_job` hang). The parent now re-reads the freshest record and only attaches `pid`.
+- **Sync-queue crash loss**: `_flush_sync_queue()` truncated the queue before processing, so a crash mid-flush permanently lost jobs. It now uses a WAL claim (atomic rename to inflight, per-line ack, and crash recovery) with at-least-once semantics.
+
+### Notes
+- Telemetry JSONL schema, CLI subcommands, MCP tool schemas, and job JSON format are unchanged (fully backward compatible); these fixes take effect for new MCP server processes only (existing sessions keep the old code until respawn).
+
 ## [2.7.0] - 2026-12-03
 
 ### Added
