@@ -33,7 +33,7 @@ import autopilot  # noqa: E402
 import guard_ops  # noqa: E402
 import web_relay  # noqa: E402
 
-DX_OPS_VERSION = "2.9.1"
+DX_OPS_VERSION = "2.10.0"
 
 VALID_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool")
 SETUP_BROWSER_POLICIES = ("auto",) + VALID_BROWSER_POLICIES
@@ -647,6 +647,7 @@ def _check_guard_config(
             "sensitivity_source": pol["sensitivity_source"],
             "trigger_classifier_ready": trigger_ready,
             "auto_warm_daemon": pol["auto_warm_daemon"],
+            "existing_attached_bg_dispatch": bool(cfg_state.get("existing_attached_bg_dispatch", False)),
             "max_parallel_tabs": max_tabs,
             "max_parallel_tabs_source": cfg_state.get("max_parallel_tabs_source", "default"),
             "max_concurrent_bg_jobs": max_bg_jobs,

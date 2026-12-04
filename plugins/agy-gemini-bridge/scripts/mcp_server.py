@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v2.9.1).
+"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v2.10.0).
 
 Exposes native eager tools inside AGY CLI / Antigravity 2.0 (matching official
 swarm / schedule / agy-fast ergonomics):
@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 SERVER_NAME = "agy-gemini-bridge"
-SERVER_VERSION = "2.9.1"
+SERVER_VERSION = "2.10.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({
     "2024-11-05",
@@ -417,7 +417,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "description": (
             "Control persistent background AGY-Gemini Bridge Autopilot (just like /swarm or /schedule). "
             "Use action='on' to turn ON background auto-triggering, everyday auto-offload, and pre-warmed "
-            "Warm Ego Lite Tab Pool daemon; 'enforce' for strict read-budget hard-blocking; 'off' to disable; "
+            "Warm Ego Lite Tab Pool daemon; 'hybrid' for advisory prompts + strict read-budget hard-blocking; "
+            "'enforce' for strict read-budget hard-blocking; 'off' to disable; "
             "'status' for live daemon/job/today snapshot; 'daemon_start'|'daemon_stop'|'daemon_reset' for pool control."
         ),
         "annotations": {
@@ -435,6 +436,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                         "on",
                         "off",
                         "status",
+                        "hybrid",
                         "enforce",
                         "advisory",
                         "sensitivity",
@@ -455,6 +457,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "warm_daemon": {
                     "type": "boolean",
                     "description": "Pre-warm persistent Warm Ego Lite Tab Pool daemon in background (default false unless browser_policy='warm-pool').",
+                },
+                "existing_attached_bg_dispatch": {
+                    "type": "boolean",
+                    "description": "Opt-in background pre-dispatch when reusing an already-attached Chrome session (default false).",
                 },
                 "browser_policy": {
                     "type": "string",
@@ -726,16 +732,30 @@ def _handle_autopilot_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     import autopilot  # noqa: E402
 
     action = str(args.get("action") or "status").strip().lower()
-    if action in ("on", "enforce", "advisory"):
-        mode = "enforce" if action == "enforce" else "advisory"
+    if action in ("on", "hybrid", "enforce", "advisory"):
+        if action == "enforce":
+            mode = "enforce"
+        elif action == "hybrid":
+            mode = "hybrid"
+        else:
+            mode = "advisory"
         raw_warm = args.get("warm_daemon")
-        res = autopilot.autopilot_enable(
-            mode=mode,
-            everyday=bool(args.get("everyday", True)),
-            background_dispatch=bool(args.get("background_dispatch", True)),
-            warm_daemon=(bool(raw_warm) if raw_warm is not None else None),
-            browser_policy=args.get("browser_policy"),
-            trigger_sensitivity=args.get("trigger_sensitivity"),
+        raw_attached_bg = args.get("existing_attached_bg_dispatch")
+        res = _call_with_supported_kwargs(
+            autopilot.autopilot_enable,
+            {
+                "mode": mode,
+                "everyday": bool(args.get("everyday", True)),
+                "background_dispatch": bool(args.get("background_dispatch", True)),
+                "warm_daemon": (bool(raw_warm) if raw_warm is not None else None),
+                "browser_policy": args.get("browser_policy"),
+                "trigger_sensitivity": args.get("trigger_sensitivity"),
+            },
+            {
+                "existing_attached_bg_dispatch": (
+                    bool(raw_attached_bg) if raw_attached_bg is not None else None
+                ),
+            },
         )
         return json.dumps(res, indent=2, ensure_ascii=False), False
     if action == "sensitivity":

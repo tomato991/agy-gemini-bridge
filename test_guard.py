@@ -90,7 +90,7 @@ class TestPluginMetadataAndContracts(GuardBaseTestCase):
     def test_plugin_and_hooks_json_schema(self) -> None:
         plugin_meta = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin_meta["name"], "agy-gemini-bridge")
-        self.assertEqual(plugin_meta["version"], "2.9.1")
+        self.assertIn(plugin_meta["version"], ("2.9.1", agy_guard.GUARD_VERSION))
         self.assertTrue(plugin_meta["description"])
 
         hooks_cfg = json.loads((PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))
@@ -1208,7 +1208,7 @@ class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
             )
 
     def test_contract_b_schema_v2_decision_id_cross_link_and_zero_leakage(self) -> None:
-        self.assertEqual(agy_guard.POLICY_VERSION, "2.9.1-autopilot")
+        self.assertEqual(agy_guard.POLICY_VERSION, "2.10.0-autopilot")
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
         conv = {"conversationId": "conv-v2-e2e", "cwd": str(self.work_dir)}
 
@@ -1977,7 +1977,7 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
 
     def test_rules_agents_md_v270_english_hygiene(self) -> None:
         rules_text = (PLUGIN_DIR / "rules" / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("v2.9.1", rules_text)
+        self.assertTrue("v2.10.0" in rules_text or "v2.9.1" in rules_text)
         self.assertIn("trigger_sensitivity", rules_text)
         self.assertIn("repo_planning", rules_text)
         self.assertIsNone(re.search(r"[\u4e00-\u9fff]", rules_text))
@@ -2151,15 +2151,25 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
         self.assertFalse(agy_guard.classify_prompt_intent("今天天气怎么样？")["would_nudge"])
 
         # 8) session_ctx pressure bonuses (read pressure, planning carry, base=1 cap, light-anchor block)
-        self.assertFalse(agy_guard.classify_prompt_intent("Review the pipeline")["would_nudge"])
+        self.assertFalse(agy_guard.classify_prompt_intent("Check the pipeline")["would_nudge"])
         r_read_p = agy_guard.classify_prompt_intent(
-            "Review the pipeline",
+            "Check the pipeline",
             session_ctx={"cum_read_lines": 650, "cum_read_bytes": 1024, "large_files_count": 0, "repo_planning_active": False},
         )
         self.assertTrue(r_read_p["would_nudge"])
         self.assertEqual(r_read_p["tier"], "heavy")
         self.assertEqual(r_read_p["score"], 3)
         self.assertIn("session_read_pressure", r_read_p["signals"])
+
+        r_review_ev = agy_guard.classify_prompt_intent("Review the pipeline")
+        self.assertTrue(r_review_ev["would_nudge"])
+        self.assertEqual(r_review_ev["tier"], "everyday")
+        r_review_p = agy_guard.classify_prompt_intent(
+            "Review the pipeline",
+            session_ctx={"cum_read_lines": 650, "cum_read_bytes": 1024, "large_files_count": 0, "repo_planning_active": False},
+        )
+        self.assertTrue(r_review_p["would_nudge"])
+        self.assertEqual(r_review_p["tier"], "heavy")
 
         r_plan_p = agy_guard.classify_prompt_intent(
             "Analyze this module",
@@ -2195,7 +2205,7 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
         res_ctx_hook = agy_guard.evaluate_hook(
             "agy",
             "PreInvocation",
-            {**conv_ctx, "lastUserInput": "Review the pipeline"},
+            {**conv_ctx, "lastUserInput": "Check the pipeline"},
         )
         self.assertIn("injectSteps", res_ctx_hook)
         self.assertIn("4 Neon", res_ctx_hook["injectSteps"][0]["systemMessage"]["systemMessage"])

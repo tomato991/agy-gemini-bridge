@@ -37,7 +37,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-AUTOPILOT_VERSION = "2.9.1"
+AUTOPILOT_VERSION = "2.10.0"
 
 VALID_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool")
 DEFAULT_BROWSER_POLICY = "existing-first"
@@ -108,6 +108,7 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "everyday_auto": True,
     "background_dispatch": True,
     "auto_warm_daemon": False,
+    "existing_attached_bg_dispatch": False,
     "default_everyday_model": "4 Hydrogen",
     "default_everyday_thinking": "High",
     "default_execution_model": "4 Hydrogen",
@@ -581,8 +582,13 @@ def load_autopilot_config() -> Dict[str, Any]:
     if eff_policy == "existing-only" or _env_bool("AGY_BRIDGE_NO_LAUNCH") is True:
         cfg["auto_warm_daemon"] = False
     env_mode = os.environ.get("AGY_BRIDGE_GUARD_MODE", "").strip().lower()
-    if env_mode in ("off", "shadow", "advisory", "enforce"):
+    if env_mode in ("off", "shadow", "advisory", "hybrid", "enforce"):
         cfg["mode"] = env_mode
+    env_attached_bg = _env_bool("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH")
+    if env_attached_bg is not None:
+        cfg["existing_attached_bg_dispatch"] = env_attached_bg
+    else:
+        cfg["existing_attached_bg_dispatch"] = bool(cfg.get("existing_attached_bg_dispatch", False))
 
     eff_max_tabs = resolve_max_parallel_tabs(cfg=raw, env=os.environ)
     cfg["max_parallel_tabs"] = eff_max_tabs
@@ -788,6 +794,8 @@ def is_safe_for_background_predispatch(
     max_chars: int = 4000,
     browser_policy: Optional[str] = None,
     daemon_alive: Optional[bool] = None,
+    existing_attached_bg_dispatch: Optional[bool] = None,
+    cfg: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """Decide whether a prompt is safe to speculatively pre-dispatch without local files."""
     text = str(prompt or "").strip()
@@ -804,10 +812,25 @@ def is_safe_for_background_predispatch(
     eff_policy = (
         normalize_browser_policy(browser_policy)
         if browser_policy is not None
-        else resolve_browser_policy()
+        else resolve_browser_policy(cfg=cfg)
     )
     if eff_policy != "warm-pool":
-        return False, "existing_chrome_policy"
+        if existing_attached_bg_dispatch is not None:
+            eff_attached_bg = bool(existing_attached_bg_dispatch)
+        else:
+            env_attached_bg = _env_bool("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH")
+            if env_attached_bg is not None:
+                eff_attached_bg = env_attached_bg
+            elif cfg is not None:
+                eff_attached_bg = bool(cfg.get("existing_attached_bg_dispatch", False))
+            else:
+                eff_attached_bg = bool(load_autopilot_config().get("existing_attached_bg_dispatch", False))
+        if not eff_attached_bg:
+            return False, "existing_chrome_policy"
+        ready, _info = probe_existing_chrome_ready(timeout_s=0.01, cfg=cfg)
+        if not ready:
+            return False, "existing_chrome_not_ready"
+        return True, "eligible"
     if daemon_alive is False:
         return False, "daemon_not_running"
     if daemon_alive is None:
@@ -1074,6 +1097,272 @@ def get_browser_slot_pool_status(
         "legacy_lock_held": legacy_held,
         "all_busy": all_busy,
     }
+
+
+_ORIG_GET_BROWSER_SLOT_POOL_STATUS = get_browser_slot_pool_status
+_DEVTOOLS_WS_FAST_RE = re.compile(r"^/devtools/browser/[A-Za-z0-9._-]+$")
+
+
+def _probe_browser_slot_locks_fast(
+    bridge_root: Optional[Path] = None,
+    max_slots: int = DEFAULT_MAX_PARALLEL_TABS,
+    max_heavy_slots: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Pure-stdlib non-blocking slot lock probe (zero web_relay import)."""
+    root = _resolve_bridge_root_path(bridge_root)
+    state_dir = root / "00_STATE"
+    legacy_held = _is_flock_held(state_dir / "browser_harness.lock")
+    slots_dir = state_dir / "browser_slots"
+    busy_slot_ids = [i for i in range(max_slots) if _is_flock_held(slots_dir / f"slot_{i}.lock")]
+    busy_slots = len(busy_slot_ids)
+    free_slots = 0 if legacy_held else max(0, max_slots - busy_slots)
+    all_busy = legacy_held or (busy_slots >= max_slots)
+    res: Dict[str, Any] = {
+        "max_slots": max_slots,
+        "busy_slots": busy_slots,
+        "free_slots": free_slots,
+        "busy_slot_ids": busy_slot_ids,
+        "legacy_lock_held": legacy_held,
+        "all_busy": all_busy,
+    }
+    if max_heavy_slots is not None:
+        h = max(1, min(max_slots, int(max_heavy_slots)))
+        heavy_busy_ids = [i for i in range(h) if _is_flock_held(slots_dir / f"heavy_{i}.lock")]
+        heavy_busy = len(heavy_busy_ids)
+        res["max_heavy_slots"] = h
+        res["heavy_busy_slots"] = heavy_busy
+        res["heavy_free_slots"] = 0 if legacy_held else max(0, h - heavy_busy)
+        res["heavy_all_busy"] = legacy_held or (heavy_busy >= h)
+    return res
+
+
+def get_browser_slot_summary(
+    bridge_root: Optional[Path] = None,
+    max_slots: Optional[int] = None,
+    max_heavy_slots: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Return non-blocking browser slot pool status summary without forced heavy imports."""
+    if "web_relay" in sys.modules or get_browser_slot_pool_status is not _ORIG_GET_BROWSER_SLOT_POOL_STATUS:
+        return get_browser_slot_pool_status(
+            bridge_root=bridge_root,
+            max_slots=max_slots,
+            max_heavy_slots=max_heavy_slots,
+        )
+    k = resolve_max_parallel_tabs(explicit=max_slots)
+    h = resolve_max_heavy_tabs(explicit=max_heavy_slots, max_slots=k)
+    return _probe_browser_slot_locks_fast(
+        bridge_root=bridge_root,
+        max_slots=k,
+        max_heavy_slots=h,
+    )
+
+
+def _is_fn_monkeypatched(mod: Any, attr_name: str, expected_module: str) -> bool:
+    fn = getattr(mod, attr_name, None)
+    if fn is None:
+        return False
+    if type(fn).__module__.startswith("unittest.mock") or hasattr(fn, "assert_called"):
+        return True
+    if getattr(fn, "__module__", None) != expected_module:
+        return True
+    if getattr(fn, "__name__", None) != attr_name:
+        return True
+    return False
+
+
+def _devtools_active_port_candidates_fast() -> List[Path]:
+    explicit = os.environ.get("AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT", "").strip()
+    if explicit:
+        return [Path(explicit).expanduser()]
+    home = _home_dir()
+    if sys.platform == "darwin":
+        app_support = home / "Library" / "Application Support"
+        return [
+            app_support / "Google" / "Chrome" / "DevToolsActivePort",
+            app_support / "Google" / "Chrome Canary" / "DevToolsActivePort",
+            app_support / "Google" / "Chrome Beta" / "DevToolsActivePort",
+            app_support / "Chromium" / "DevToolsActivePort",
+            app_support / "BraveSoftware" / "Brave-Browser" / "DevToolsActivePort",
+        ]
+    cfg_dir = home / ".config"
+    return [
+        cfg_dir / "google-chrome" / "DevToolsActivePort",
+        cfg_dir / "google-chrome-beta" / "DevToolsActivePort",
+        cfg_dir / "google-chrome-unstable" / "DevToolsActivePort",
+        cfg_dir / "chromium" / "DevToolsActivePort",
+        home / "snap" / "chromium" / "common" / "chromium" / "DevToolsActivePort",
+        cfg_dir / "BraveSoftware" / "Brave-Browser" / "DevToolsActivePort",
+    ]
+
+
+def _read_devtools_port_fast(path: Path) -> Optional[int]:
+    try:
+        if not path.is_file():
+            return None
+        raw = path.read_bytes()
+        if not raw or len(raw) > 4096 or b"\r" in raw or b"\x00" in raw:
+            return None
+        lines = raw.decode("utf-8", errors="strict").split("\n")
+        if lines and lines[-1] == "":
+            lines = lines[:-1]
+        if len(lines) != 2:
+            return None
+        port_str, ws_path = lines[0], lines[1]
+        if not port_str or port_str != port_str.strip() or not port_str.isdigit():
+            return None
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            return None
+        if not ws_path or ws_path != ws_path.strip() or any(ch.isspace() for ch in ws_path):
+            return None
+        if not ws_path.startswith("/devtools/browser/") or not _DEVTOOLS_WS_FAST_RE.match(ws_path):
+            return None
+        return port
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _tcp_connect_loopback_fast(port: int, timeout_s: float) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=max(0.002, float(timeout_s))):
+            return True
+    except OSError:
+        return False
+
+
+def _probe_chrome_devtools_fast(
+    timeout_s: float = 0.01,
+    cdp_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Pure-stdlib fast probe for localhost CDP port or DevToolsActivePort."""
+    deadline = time.monotonic() + max(0.002, float(timeout_s))
+    port = 9222
+    raw_port = os.environ.get("AGY_BRIDGE_CDP_PORT", "").strip()
+    if raw_port.isdigit():
+        cand_port = int(raw_port)
+        if 1 <= cand_port <= 65535:
+            port = cand_port
+    if cdp_url:
+        m = re.match(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)", str(cdp_url).strip(), re.I)
+        if m:
+            cand_port = int(m.group(1))
+            if 1 <= cand_port <= 65535:
+                port = cand_port
+
+    rem = deadline - time.monotonic()
+    if rem > 0 and _tcp_connect_loopback_fast(port, min(float(timeout_s), rem)):
+        return {
+            "reachable": True,
+            "state": "tcp_ok",
+            "source": "cdp_tcp",
+            "port": port,
+        }
+
+    stale_port: Optional[int] = None
+    for cand in _devtools_active_port_candidates_fast():
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        dtp_port = _read_devtools_port_fast(cand)
+        if dtp_port is None:
+            continue
+        if _tcp_connect_loopback_fast(dtp_port, min(float(timeout_s), rem)):
+            return {
+                "reachable": True,
+                "state": "ws_available",
+                "source": "DevToolsActivePort",
+                "port": dtp_port,
+            }
+        if stale_port is None:
+            stale_port = dtp_port
+
+    if stale_port is not None:
+        return {
+            "reachable": False,
+            "state": "stale",
+            "source": "DevToolsActivePort",
+            "port": stale_port,
+        }
+    return {
+        "reachable": False,
+        "state": "unreachable",
+        "source": None,
+        "port": port,
+    }
+
+
+def probe_existing_chrome_ready(
+    timeout_s: float = 0.01,
+    cfg: Optional[Mapping[str, Any]] = None,
+    *,
+    bridge_root: Optional[Path] = None,
+    cdp_url: Optional[str] = None,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Fast fail-closed check for an attached Chrome DevTools port + free non-heavy slot.
+
+    Avoids importing web_relay or re-reading guard.json when cfg is supplied; never launches
+    Chrome and verifies get_browser_slot_summary() shows at least 1 free slot
+    (busy_slots < max_parallel_tabs).
+    """
+    eff_timeout = max(0.002, min(1.0, float(timeout_s)))
+    try:
+        eff_cfg: Mapping[str, Any] = cfg if cfg is not None else load_autopilot_config()
+        max_tabs = resolve_max_parallel_tabs(cfg=eff_cfg, env=os.environ)
+        max_heavy = resolve_max_heavy_tabs(max_slots=max_tabs, cfg=eff_cfg, env=os.environ)
+        slot_summary = get_browser_slot_summary(
+            bridge_root=bridge_root,
+            max_slots=max_tabs,
+            max_heavy_slots=max_heavy,
+        )
+        if not isinstance(slot_summary, dict):
+            return False, {"ready": False, "reason": "invalid_slot_summary"}
+
+        legacy_held = bool(slot_summary.get("legacy_lock_held", False))
+        eff_max_tabs = int(slot_summary.get("max_slots") or max_tabs)
+        busy_slots = eff_max_tabs if legacy_held else int(slot_summary.get("busy_slots") or 0)
+        free_slots = max(0, eff_max_tabs - busy_slots)
+        has_free_slot = (
+            not legacy_held
+            and not bool(slot_summary.get("all_busy", False))
+            and busy_slots < eff_max_tabs
+        )
+        if not has_free_slot:
+            return False, {
+                "ready": False,
+                "reason": "no_free_browser_slot",
+                "busy_slots": busy_slots,
+                "max_parallel_tabs": eff_max_tabs,
+                "free_slots": free_slots,
+                "slot_summary": slot_summary,
+            }
+
+        wr = sys.modules.get("web_relay")
+        if wr is not None and _is_fn_monkeypatched(wr, "discover_cdp_endpoint", "web_relay"):
+            disc = wr.discover_cdp_endpoint(
+                cdp_url=cdp_url or getattr(wr, "DEFAULT_CDP_URL", "http://127.0.0.1:9222"),
+                timeout=eff_timeout,
+            )
+        else:
+            disc = _probe_chrome_devtools_fast(timeout_s=eff_timeout, cdp_url=cdp_url)
+
+        if not isinstance(disc, dict):
+            return False, {"ready": False, "reason": "invalid_cdp_discovery"}
+
+        reachable = bool(disc.get("reachable", False))
+        info: Dict[str, Any] = {
+            "ready": reachable,
+            "reason": "ready" if reachable else f"chrome_{disc.get('state') or 'unreachable'}",
+            "chrome_state": disc.get("state"),
+            "source": disc.get("source"),
+            "port": disc.get("port"),
+            "busy_slots": busy_slots,
+            "max_parallel_tabs": eff_max_tabs,
+            "free_slots": free_slots,
+            "slot_summary": slot_summary,
+        }
+        return reachable, info
+    except Exception as exc:
+        return False, {"ready": False, "reason": f"probe_error:{type(exc).__name__}"}
 
 
 def are_all_browser_slots_busy(
@@ -1805,10 +2094,11 @@ def autopilot_enable(
     warm_daemon: Optional[bool] = None,
     browser_policy: Optional[str] = None,
     trigger_sensitivity: Optional[str] = None,
+    existing_attached_bg_dispatch: Optional[bool] = None,
     bridge_root: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Enable persistent background Bridge Autopilot (equivalent to `/bridge on`)."""
-    eff_mode = mode if mode in ("advisory", "enforce", "shadow") else "advisory"
+    eff_mode = mode if mode in ("advisory", "hybrid", "enforce", "shadow") else "advisory"
     raw_cfg = _read_guard_json_dict()
     if browser_policy is not None:
         persisted_policy = normalize_browser_policy(browser_policy)
@@ -1827,7 +2117,12 @@ def autopilot_enable(
     else:
         persisted_warm = persisted_policy == "warm-pool"
 
-    patch = {
+    if existing_attached_bg_dispatch is not None:
+        persisted_attached_bg = bool(existing_attached_bg_dispatch)
+    else:
+        persisted_attached_bg = bool(raw_cfg.get("existing_attached_bg_dispatch", False))
+
+    patch: Dict[str, Any] = {
         "autopilot": True,
         "mode": eff_mode,
         "browser_policy": persisted_policy,
@@ -1836,9 +2131,17 @@ def autopilot_enable(
         "background_dispatch": bool(background_dispatch),
         "auto_warm_daemon": bool(persisted_warm),
     }
+    if existing_attached_bg_dispatch is not None:
+        patch["existing_attached_bg_dispatch"] = persisted_attached_bg
     saved = save_guard_config_patch(patch)
     runtime_policy = resolve_browser_policy(cfg=saved, env=os.environ)
     runtime_sensitivity = resolve_trigger_sensitivity(cfg=saved, env=os.environ)
+    env_attached_bg = _env_bool("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH")
+    runtime_attached_bg = (
+        env_attached_bg
+        if env_attached_bg is not None
+        else bool(saved.get("existing_attached_bg_dispatch", persisted_attached_bg))
+    )
     eff_warm = (
         bool(persisted_warm)
         and runtime_policy != "existing-only"
@@ -1867,6 +2170,7 @@ def autopilot_enable(
         "everyday_auto": bool(everyday),
         "background_dispatch": bool(background_dispatch),
         "auto_warm_daemon": eff_warm,
+        "existing_attached_bg_dispatch": runtime_attached_bg,
         "guard_config_path": str(guard_config_path()),
         "saved_config": saved,
         "warm_launch": warm_res,
@@ -1881,7 +2185,7 @@ def autopilot_disable(
     keep_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Disable persistent background Bridge Autopilot (equivalent to `/bridge off`)."""
-    target_mode = keep_mode if keep_mode in ("off", "shadow", "advisory") else "off"
+    target_mode = keep_mode if keep_mode in ("off", "shadow", "advisory", "hybrid") else "off"
     patch = {
         "autopilot": False,
         "background_dispatch": False,
@@ -1952,6 +2256,7 @@ def autopilot_status(*, bridge_root: Optional[str] = None) -> Dict[str, Any]:
         "everyday_auto": bool(cfg.get("everyday_auto", True)),
         "background_dispatch": bool(cfg.get("background_dispatch", True)),
         "auto_warm_daemon": bool(cfg.get("auto_warm_daemon", False)),
+        "existing_attached_bg_dispatch": bool(cfg.get("existing_attached_bg_dispatch", False)),
         "max_parallel_tabs": int(cfg.get("max_parallel_tabs", DEFAULT_MAX_PARALLEL_TABS)),
         "max_concurrent_bg_jobs": int(cfg.get("max_concurrent_bg_jobs", DEFAULT_MAX_CONCURRENT_BG_JOBS)),
         "max_heavy_tabs": int(cfg.get("max_heavy_tabs", DEFAULT_MAX_HEAVY_TABS)),

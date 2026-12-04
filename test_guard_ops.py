@@ -476,7 +476,7 @@ class GuardOpsTestCase(unittest.TestCase):
         self.assertFalse(tp_light["would_nudge"])
 
     def test_browser_policy_cli_and_guard_install_zero_popen_regression(self) -> None:
-        self.assertEqual(guard_ops.GUARD_OPS_VERSION, "2.9.1")
+        self.assertEqual(guard_ops.GUARD_OPS_VERSION, "2.10.0")
 
         parser = argparse.ArgumentParser(prog="agy-bridge")
         sub = parser.add_subparsers(dest="subcommand", required=True)
@@ -612,6 +612,48 @@ class GuardOpsTestCase(unittest.TestCase):
             self.assertEqual(tp["rendered_nudge"], fake_rich["rendered_nudge"])
             self.assertFalse(funnel_path.exists())
             self.assertEqual(guard_ops.guard_config_path().read_text(encoding="utf-8"), cfg_before)
+
+    def test_hybrid_mode_and_status_engineering_and_attached_bg_fields(self) -> None:
+        self.assertIn("hybrid", guard_ops.VALID_MODES)
+
+        parser = argparse.ArgumentParser(prog="agy-bridge")
+        sub = parser.add_subparsers(dest="subcommand", required=True)
+        guard_ops.register_guard_subparser(sub)
+
+        # guard_set_mode("hybrid") succeeds without yes=True
+        res_direct = guard_ops.guard_set_mode("hybrid")
+        self.assertEqual(res_direct["status"], "OK")
+        self.assertEqual(res_direct["mode"], "hybrid")
+        self.assertEqual(res_direct["effective_mode"], "hybrid")
+
+        # CLI supports both `guard mode hybrid` and `guard set-mode hybrid`
+        for cmd_name in ("mode", "set-mode"):
+            args_m = parser.parse_args(["guard", cmd_name, "hybrid"])
+            out_m = guard_ops.dispatch_guard_args(args_m)
+            self.assertEqual(out_m["status"], "OK")
+            self.assertEqual(out_m["mode"], "hybrid")
+
+        st_default = guard_ops.guard_status(workspace=str(self.ws_one))
+        self.assertEqual(st_default["effective_mode"], "hybrid")
+        self.assertFalse(st_default["existing_attached_bg_dispatch"])
+        self.assertIsNone(st_default["default_engineering_model"])
+        self.assertIsNone(st_default["default_engineering_thinking"])
+
+        import autopilot  # noqa: E402
+
+        autopilot.save_guard_config_patch({
+            "existing_attached_bg_dispatch": True,
+            "default_engineering_model": "4 Neon",
+            "default_engineering_thinking": "XHigh",
+        })
+        st_cfg = guard_ops.guard_status(workspace=str(self.ws_one))
+        self.assertTrue(st_cfg["existing_attached_bg_dispatch"])
+        self.assertEqual(st_cfg["default_engineering_model"], "4 Neon")
+        self.assertEqual(st_cfg["default_engineering_thinking"], "XHigh")
+
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH": "0"}):
+            st_env = guard_ops.guard_status(workspace=str(self.ws_one))
+            self.assertFalse(st_env["existing_attached_bg_dispatch"])
 
 
 if __name__ == "__main__":

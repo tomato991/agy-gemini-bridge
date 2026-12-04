@@ -684,8 +684,8 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self._teardown_isolated_env()
 
     def test_browser_policy_normalization_defaults_and_warm_hard_block(self) -> None:
-        self.assertEqual(autopilot.AUTOPILOT_VERSION, "2.9.1")
-        self.assertEqual(self.mcp_server.SERVER_VERSION, "2.9.1")
+        self.assertEqual(autopilot.AUTOPILOT_VERSION, "2.10.0")
+        self.assertEqual(self.mcp_server.SERVER_VERSION, "2.10.0")
 
         self.assertEqual(autopilot.normalize_browser_policy("reuse-existing"), "existing-only")
         self.assertEqual(autopilot.normalize_browser_policy("no-launch"), "existing-only")
@@ -1338,6 +1338,161 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertFalse(err)
         self.assertIn("2026-12-03T00:00:00Z .. 2026-12-04T00:00:00Z", out_txt)
         self.assertNotIn("$", out_txt)
+
+    def test_hybrid_mode_mcp_autopilot_and_probe_existing_chrome_ready(self) -> None:
+        import web_relay  # noqa: E402
+
+        # 1. Default config keeps existing_attached_bg_dispatch=False
+        self.assertFalse(autopilot.DEFAULT_AUTOPILOT_CONFIG["existing_attached_bg_dispatch"])
+        cfg0 = autopilot.load_autopilot_config()
+        self.assertFalse(cfg0["existing_attached_bg_dispatch"])
+
+        # 2. MCP schema includes 'hybrid' and 'existing_attached_bg_dispatch'
+        tools_by_name = {t["name"]: t for t in self.mcp_server.TOOL_DEFINITIONS}
+        ap_tool = tools_by_name["autopilot"]
+        self.assertIn("hybrid", ap_tool["description"])
+        ap_props = ap_tool["inputSchema"]["properties"]
+        self.assertIn("hybrid", ap_props["action"]["enum"])
+        for expected_action in ("on", "off", "status", "hybrid", "enforce", "advisory", "sensitivity", "daemon_start", "daemon_stop", "daemon_reset"):
+            self.assertIn(expected_action, ap_props["action"]["enum"])
+        self.assertIn("existing_attached_bg_dispatch", ap_props)
+
+        # 3. MCP action='hybrid' enables hybrid mode & persists optional existing_attached_bg_dispatch
+        txt_hy, err_hy = self.mcp_server._handle_autopilot_tool({
+            "action": "hybrid",
+            "warm_daemon": False,
+            "existing_attached_bg_dispatch": True,
+        })
+        self.assertFalse(err_hy)
+        res_hy = json.loads(txt_hy)
+        self.assertTrue(res_hy["ok"])
+        self.assertEqual(res_hy["mode"], "hybrid")
+        self.assertTrue(res_hy["existing_attached_bg_dispatch"])
+
+        with mock.patch.object(autopilot, "probe_warm_daemon", return_value=(False, {})):
+            txt_st, err_st = self.mcp_server._handle_autopilot_tool({"action": "status"})
+        self.assertFalse(err_st)
+        st = json.loads(txt_st)
+        self.assertEqual(st["mode"], "hybrid")
+        self.assertTrue(st["existing_attached_bg_dispatch"])
+
+        # Existing actions remain backward compatible
+        txt_adv, err_adv = self.mcp_server._handle_autopilot_tool({"action": "advisory", "warm_daemon": False})
+        self.assertFalse(err_adv)
+        self.assertEqual(json.loads(txt_adv)["mode"], "advisory")
+
+        txt_enf, err_enf = self.mcp_server._handle_autopilot_tool({"action": "enforce", "warm_daemon": False})
+        self.assertFalse(err_enf)
+        self.assertEqual(json.loads(txt_enf)["mode"], "enforce")
+
+        txt_off, err_off = self.mcp_server._handle_autopilot_tool({"action": "off"})
+        self.assertFalse(err_off)
+        self.assertEqual(json.loads(txt_off)["mode"], "off")
+
+        # 4. probe_existing_chrome_ready: ready when CDP reachable + free slot; fail-closed otherwise; never launches browser
+        with mock.patch("subprocess.Popen") as spy_popen:
+            with mock.patch.object(
+                autopilot,
+                "get_browser_slot_summary",
+                return_value={"max_slots": 6, "busy_slots": 2, "free_slots": 4, "all_busy": False, "legacy_lock_held": False},
+            ):
+                with mock.patch.object(
+                    web_relay,
+                    "discover_cdp_endpoint",
+                    return_value={"reachable": True, "state": "http_ok", "source": "http_json_version", "port": 9222},
+                ):
+                    ok_r, info_r = autopilot.probe_existing_chrome_ready(timeout_s=0.05)
+                    self.assertTrue(ok_r, info_r)
+                    self.assertTrue(info_r["ready"])
+                    self.assertEqual(info_r["free_slots"], 4)
+                    self.assertEqual(info_r["port"], 9222)
+
+                with mock.patch.object(
+                    web_relay,
+                    "discover_cdp_endpoint",
+                    return_value={"reachable": False, "state": "unreachable", "source": None, "port": 9222},
+                ):
+                    ok_down, info_down = autopilot.probe_existing_chrome_ready(timeout_s=0.05)
+                    self.assertFalse(ok_down)
+                    self.assertFalse(info_down["ready"])
+
+                with mock.patch.object(
+                    web_relay,
+                    "discover_cdp_endpoint",
+                    side_effect=RuntimeError("boom"),
+                ):
+                    ok_err, info_err = autopilot.probe_existing_chrome_ready(timeout_s=0.05)
+                    self.assertFalse(ok_err)
+                    self.assertIn("probe_error", info_err["reason"])
+
+            with mock.patch.object(
+                autopilot,
+                "get_browser_slot_summary",
+                return_value={"max_slots": 6, "busy_slots": 6, "free_slots": 0, "all_busy": True, "legacy_lock_held": False},
+            ):
+                ok_busy, info_busy = autopilot.probe_existing_chrome_ready(timeout_s=0.05)
+                self.assertFalse(ok_busy)
+                self.assertEqual(info_busy["reason"], "no_free_browser_slot")
+
+            self.assertEqual(spy_popen.call_count, 0)
+
+    def test_probe_existing_chrome_ready_fast_stdlib_path_and_latency(self) -> None:
+        import socket as _socket
+
+        cfg_in = {"max_parallel_tabs": 4, "max_heavy_tabs": 2, "existing_attached_bg_dispatch": True}
+
+        # Pick a guaranteed closed ephemeral port and a missing DevToolsActivePort path
+        probe_sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        probe_sock.bind(("127.0.0.1", 0))
+        closed_port = probe_sock.getsockname()[1]
+        probe_sock.close()
+
+        missing_dtp = self.fake_home / "nonexistent_DevToolsActivePort"
+        saved_wr = sys.modules.pop("web_relay", None)
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AGY_BRIDGE_CDP_PORT": str(closed_port),
+                    "AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT": str(missing_dtp),
+                },
+            ):
+                with mock.patch.object(autopilot, "load_autopilot_config", side_effect=AssertionError("should not re-read guard.json")):
+                    t0 = time.perf_counter()
+                    ok_closed, info_closed = autopilot.probe_existing_chrome_ready(timeout_s=0.01, cfg=cfg_in)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    self.assertFalse(ok_closed)
+                    self.assertFalse(info_closed["ready"])
+                    self.assertEqual(info_closed["max_parallel_tabs"], 4)
+                    self.assertLess(elapsed_ms, 12.0, f"probe took {elapsed_ms:.2f}ms")
+                    self.assertNotIn("web_relay", sys.modules)
+
+                    # Now bind a real listening loopback socket and verify DevToolsActivePort discovery
+                    srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+                    srv.bind(("127.0.0.1", 0))
+                    srv.listen(1)
+                    try:
+                        live_port = srv.getsockname()[1]
+                        dtp_file = self.fake_home / "DevToolsActivePort"
+                        dtp_file.write_text(f"{live_port}\n/devtools/browser/test-id-123\n", encoding="utf-8")
+                        with mock.patch.dict(os.environ, {"AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT": str(dtp_file)}):
+                            ok_dtp, info_dtp = autopilot.probe_existing_chrome_ready(timeout_s=0.01, cfg=cfg_in)
+                            self.assertTrue(ok_dtp, info_dtp)
+                            self.assertEqual(info_dtp["source"], "DevToolsActivePort")
+                            self.assertEqual(info_dtp["port"], live_port)
+
+                            ok_bg, reason_bg = autopilot.is_safe_for_background_predispatch(
+                                "Explain Raft vs Paxos",
+                                tier="everyday",
+                                browser_policy="existing-only",
+                                cfg=cfg_in,
+                            )
+                            self.assertTrue(ok_bg, reason_bg)
+                    finally:
+                        srv.close()
+        finally:
+            if saved_wr is not None:
+                sys.modules["web_relay"] = saved_wr
 
 
 if __name__ == "__main__":
