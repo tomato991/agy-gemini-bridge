@@ -3088,7 +3088,10 @@ def _handle_prompt_submit(
                     elif is_attached_bg:
                         chrome_ready = False
                         if hasattr(ap, "probe_existing_chrome_ready"):
-                            chrome_ready, _info = ap.probe_existing_chrome_ready(timeout_s=0.05)
+                            try:
+                                chrome_ready, _info = ap.probe_existing_chrome_ready(timeout_s=0.01, cfg=opts)
+                            except TypeError:
+                                chrome_ready, _info = ap.probe_existing_chrome_ready(timeout_s=0.01)
                         else:
                             chrome_ready = bool(_probe_devtools_active_port().get("reachable"))
                         force_bg = os.environ.get("AGY_BRIDGE_FORCE_BG_DISPATCH") == "1"
