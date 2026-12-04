@@ -1208,7 +1208,9 @@ class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
             )
 
     def test_contract_b_schema_v2_decision_id_cross_link_and_zero_leakage(self) -> None:
-        self.assertEqual(agy_guard.POLICY_VERSION, "2.10.0-autopilot")
+        self.assertEqual(agy_guard.POLICY_VERSION, "2.10.1-autopilot")
+        self.assertEqual(agy_guard.DEFAULT_FUNNEL_MAX_BYTES, 15 * 1024 * 1024)
+        self.assertEqual(agy_guard.DEFAULT_FUNNEL_MAX_ARCHIVES, 5)
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
         conv = {"conversationId": "conv-v2-e2e", "cwd": str(self.work_dir)}
 
@@ -1380,10 +1382,10 @@ class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
         syn_events = self._funnel_events()
         self.assertEqual([e["synthetic"] for e in syn_events], [True, True, True, True, True, False])
 
-        # 2) Small-threshold rotation (simulating 5 MiB) keeps active + .1/.2/.3 max and no .4
+        # 2) Small-threshold rotation (simulating 15 MiB) keeps active + .1..5 max and no .6
         (self.telem_dir / "guard_funnel.jsonl").unlink()
         with mock.patch.dict(os.environ, {"AGY_GUARD_FUNNEL_MAX_BYTES": "650", "AGY_BRIDGE_SYNTHETIC": "1"}):
-            for idx in range(25):
+            for idx in range(40):
                 agy_guard._record_funnel_event(
                     {
                         "event": "guard_decision",
@@ -1401,10 +1403,9 @@ class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
 
         active = self.telem_dir / "guard_funnel.jsonl"
         self.assertTrue(active.is_file())
-        self.assertTrue((self.telem_dir / "guard_funnel.jsonl.1").is_file())
-        self.assertTrue((self.telem_dir / "guard_funnel.jsonl.2").is_file())
-        self.assertTrue((self.telem_dir / "guard_funnel.jsonl.3").is_file())
-        self.assertFalse((self.telem_dir / "guard_funnel.jsonl.4").exists())
+        for k in range(1, 6):
+            self.assertTrue((self.telem_dir / f"guard_funnel.jsonl.{k}").is_file())
+        self.assertFalse((self.telem_dir / "guard_funnel.jsonl.6").exists())
         self.assertTrue((self.telem_dir / ".guard_funnel.lock").is_file())
 
         # 3) Concurrent writes across rotations produce zero torn lines and zero errors
@@ -1439,7 +1440,7 @@ class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
 
         self.assertEqual(errors, [])
         all_ids: list[str] = []
-        for suffix in ("", ".1", ".2", ".3"):
+        for suffix in ("", ".1", ".2", ".3", ".4", ".5"):
             fpath = self.telem_dir / f"guard_funnel.jsonl{suffix}"
             if fpath.is_file():
                 for line in fpath.read_text(encoding="utf-8").splitlines():
@@ -1977,7 +1978,7 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
 
     def test_rules_agents_md_v270_english_hygiene(self) -> None:
         rules_text = (PLUGIN_DIR / "rules" / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertTrue("v2.10.0" in rules_text or "v2.9.1" in rules_text)
+        self.assertTrue("v2.10.1" in rules_text or "v2.10.0" in rules_text)
         self.assertIn("trigger_sensitivity", rules_text)
         self.assertIn("repo_planning", rules_text)
         self.assertIsNone(re.search(r"[\u4e00-\u9fff]", rules_text))

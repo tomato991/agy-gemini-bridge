@@ -33,7 +33,7 @@ import autopilot  # noqa: E402
 import guard_ops  # noqa: E402
 import web_relay  # noqa: E402
 
-DX_OPS_VERSION = "2.10.0"
+DX_OPS_VERSION = "2.10.1"
 
 VALID_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool")
 SETUP_BROWSER_POLICIES = ("auto",) + VALID_BROWSER_POLICIES

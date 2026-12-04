@@ -7,7 +7,7 @@ description: >-
   check token savings (`/bridge usage`), or immediately offload a prompt (`/bridge <task>`).
 ---
 
-# `/bridge` — Persistent Background Bridge Autopilot Control
+# `/bridge` — Persistent Background Bridge Autopilot Control (v2.10.1)
 
 Use the native eager MCP tools from `agy-gemini-bridge` directly (never shell out to `agy-bridge` when the native MCP tools are available).
 
@@ -23,7 +23,7 @@ Match the user's arguments after `/bridge`:
 | `/bridge off` | Call `mcp_agy-gemini-bridge_bridge_autopilot(action="off")` (pass `stop_daemon=true` if the user asks to also stop the background warm pool). |
 | `/bridge status` | Call `mcp_agy-gemini-bridge_bridge_autopilot(action="status")` — reports Autopilot flags, guard mode, Warm Pool daemon state, active background jobs, and today's token savings. |
 | `/bridge usage` | Call `mcp_agy-gemini-bridge_bridge_usage()` — reports invocations, Bridge tokens consumed, AGY saved tokens, and auto-trigger funnel. |
-| `/bridge jobs` | Call `mcp_agy-gemini-bridge_bridge_jobs(action="list")` — lists active & recent background autopilot jobs (supports `status`, `wait`, `cancel`). |
+| `/bridge jobs` | Call `mcp_agy-gemini-bridge_bridge_jobs(action="list")` — lists active & recent background autopilot jobs (supports `status`, `wait` [returns non-error `still_running` while active], `cancel`). |
 | `/bridge handoff` | Call `mcp_agy-gemini-bridge_bridge_jobs(action="handoff", from_brain="latest")` — exports a sanitized `<=24 KiB` `HANDOFF.md` for quota relay. |
 | `/bridge <prompt>` | Call `mcp_agy-gemini-bridge_bridge_run(prompt="<prompt>")` — offloads immediately to Web Gemini (or Local `:11435` fallback). |
 
