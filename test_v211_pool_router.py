@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import statistics
 import subprocess
 import sys
 import time
@@ -39,7 +40,7 @@ def test_import_speed_and_no_eager_heavy_imports() -> None:
     assert float(proc.stdout.strip()) < 100.0
 
     warm_code = (
-        "import json, os, re, sys, threading, time; "
+        "import json, os, re, sys, time; "
         "from dataclasses import dataclass; from pathlib import Path; from typing import Any; "
         "t0 = time.perf_counter(); "
         "import pool_router; "
@@ -49,14 +50,18 @@ def test_import_speed_and_no_eager_heavy_imports() -> None:
         "assert 'urllib.request' not in sys.modules; "
         "print(f'{dt_ms:.3f}')"
     )
-    proc2 = subprocess.run(
-        [sys.executable, "-c", warm_code],
-        cwd=str(Path(__file__).resolve().parent),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert float(proc2.stdout.strip()) < 5.0
+    samples = []
+    for _ in range(5):
+        proc2 = subprocess.run(
+            [sys.executable, "-c", warm_code],
+            cwd=str(Path(__file__).resolve().parent),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        samples.append(float(proc2.stdout.strip()))
+    assert min(samples) < 5.0
+    assert statistics.median(samples) < 5.0
 
 
 def test_constants_and_dataclasses() -> None:

@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,7 +56,6 @@ _EXPLICIT_WEB_MODELS = frozenset(
 )
 _HEAVY_TASK_TYPES = frozenset({"architecture", "blind-audit"})
 _EXECUTION_TASK_TYPES = frozenset({"content-draft", "design-canvas", "data-analysis"})
-_ACCOUNT_INDEX_RE = re.compile(r"/u/(\d+)(?:/|$)")
 _CASCADE_WEB_MODELS: Tuple[Tuple[str, str], ...] = (
     ("4 Neon", "XHigh"),
     ("4 Carbon", "High"),
@@ -95,6 +93,8 @@ class ExecutionPlan:
 
 def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
     """Atomically write JSON via temporary file + os.replace."""
+    import threading
+
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
@@ -325,7 +325,7 @@ def is_local_llm_eligible(
 
 
 def _extract_account_index(url: str) -> Optional[int]:
-    match = _ACCOUNT_INDEX_RE.search(url or "")
+    match = re.search(r"/u/(\d+)(?:/|$)", url or "")
     if not match:
         return None
     try:
