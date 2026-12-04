@@ -377,8 +377,10 @@ def _env_synthetic_enabled() -> bool:
 
 
 def _effective_synthetic(flag: bool) -> bool:
+    # Pure predicate: never mutate os.environ here. Writing AGY_BRIDGE_SYNTHETIC=1
+    # into the process env would leak synthetic mode into every later real offload
+    # handled by this long-lived process (telemetry pollution).
     if flag:
-        os.environ["AGY_BRIDGE_SYNTHETIC"] = "1"
         return True
     return _env_synthetic_enabled()
 

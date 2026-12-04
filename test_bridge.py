@@ -3450,7 +3450,14 @@ class CdpParityAndSecurityRegressionTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"HOME": str(fake_home), "AGY_BRIDGE_TELEMETRY_DIR": str(explicit_telem)}, clear=True):
                 self.assertFalse(bridge._effective_synthetic(False))
                 self.assertTrue(bridge._effective_synthetic(True))
-                self.assertEqual(os.environ.get("AGY_BRIDGE_SYNTHETIC"), "1")
+                # _effective_synthetic is side-effect free: it must NOT mutate
+                # the process env (a synthetic request must not pollute later
+                # real offloads handled by this long-lived process).
+                self.assertIsNone(os.environ.get("AGY_BRIDGE_SYNTHETIC"))
+                self.assertFalse(agy_guard._is_synthetic({}))
+                # Inherited env still wins when no explicit flag is given.
+                os.environ["AGY_BRIDGE_SYNTHETIC"] = "1"
+                self.assertTrue(bridge._effective_synthetic(False))
                 self.assertTrue(agy_guard._is_synthetic({}))
                 os.environ.pop("AGY_BRIDGE_SYNTHETIC", None)
 
