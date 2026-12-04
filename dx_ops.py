@@ -33,7 +33,7 @@ import autopilot  # noqa: E402
 import guard_ops  # noqa: E402
 import web_relay  # noqa: E402
 
-DX_OPS_VERSION = "2.10.1"
+DX_OPS_VERSION = "2.11.0"
 
 VALID_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool")
 SETUP_BROWSER_POLICIES = ("auto",) + VALID_BROWSER_POLICIES
@@ -702,6 +702,38 @@ def _check_browser_and_optional_channels(
     local_llm_ok = _probe_tcp_loopback(11435, timeout=0.2)
     rclone_bin = _probe_rclone()
 
+    ap_cfg = autopilot.load_autopilot_config()
+    acct_urls: List[str] = []
+    try:
+        import pool_router  # noqa: E402
+
+        acct_pairs = pool_router.resolve_account_urls(ap_cfg)
+        acct_urls = [u for _idx, u in acct_pairs]
+    except Exception:
+        acct_urls = list(ap_cfg.get("gemini_account_urls") or [])
+        for idx in ap_cfg.get("gemini_account_indices") or []:
+            u = f"https://gemini.google.com/u/{idx}/app"
+            if u not in acct_urls:
+                acct_urls.append(u)
+        if not acct_urls:
+            acct_urls = ["https://gemini.google.com/app"]
+
+    api_enabled = bool(ap_cfg.get("api_pool_enabled", False))
+    api_key_env = str(ap_cfg.get("api_pool_key_env") or "AGY_GEMINI_API_KEY").strip() or "AGY_GEMINI_API_KEY"
+    api_key_present = bool(os.environ.get(api_key_env, "").strip())
+    api_state = "ready" if (api_enabled and api_key_present) else ("missing_key" if api_enabled else "off")
+    multi_pool_summary: Dict[str, Any] = {
+        "local_llm_11435": local_llm_ok,
+        "local_llm_auto": bool(ap_cfg.get("local_llm_auto", True)),
+        "local_llm_model": str(ap_cfg.get("local_llm_model") or ""),
+        "web_accounts_count": len(acct_urls),
+        "web_account_urls": acct_urls,
+        "api_pool_enabled": api_enabled,
+        "api_pool_state": api_state,
+        "api_pool_key_env": api_key_env,
+        "api_pool_model": str(ap_cfg.get("api_pool_model") or "gemini-2.5-pro"),
+    }
+
     slot_status = autopilot.get_browser_slot_pool_status(bridge_root=bridge_root)
     fallback_tabs = int(slot_status.get("max_slots") or autopilot.DEFAULT_MAX_PARALLEL_TABS)
     busy_tabs, max_tabs, heavy_busy, max_heavy = _extract_slot_pool_counts(
@@ -767,12 +799,14 @@ def _check_browser_and_optional_channels(
     opt_parts = [
         f"ego-browser={'ok' if ego_exec else 'absent'}",
         f"local:11435={'up' if local_llm_ok else 'off'}",
+        f"web_accounts={len(acct_urls)}",
+        f"http_api={api_state}",
         f"rclone={'ok' if rclone_bin else 'absent'}",
     ]
     optional_check = {
         "id": "optional_channels",
         "label": "Optional Channels",
-        "status": "PASS" if (ego_exec or local_llm_ok or rclone_bin) else "SKIP",
+        "status": "PASS" if (ego_exec or local_llm_ok or rclone_bin or (api_enabled and api_key_present)) else "SKIP",
         "detail": ", ".join(opt_parts) + " (all optional for existing-Chrome Web Gemini)",
         "remediation": None,
         "data": {
@@ -780,6 +814,7 @@ def _check_browser_and_optional_channels(
             "local_llm_11435": local_llm_ok,
             "rclone_available": bool(rclone_bin),
             "rclone_path": rclone_bin,
+            "multi_pool": multi_pool_summary,
         },
     }
 
@@ -1249,6 +1284,7 @@ def run_doctor(
         "checks": checks,
         "checks_by_id": {chk["id"]: chk for chk in checks},
         "browser_status": raw_browser_status,
+        "multi_pool": (chk_opt.get("data") or {}).get("multi_pool", {}),
         "next_smoke_command": smoke_cmd,
         "next_steps": next_steps,
     }

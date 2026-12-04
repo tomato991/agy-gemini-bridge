@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""Isolated unit tests for v2.11.0 3-tier pre-dispatch, Poteto MCP, re-ingest compaction, and telemetry."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent
+SCRIPTS_DIR = REPO_ROOT / "plugins" / "agy-gemini-bridge" / "scripts"
+for _p in (str(REPO_ROOT), str(SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import agy_guard  # noqa: E402
+import analytics  # noqa: E402
+import autopilot  # noqa: E402
+import dx_ops  # noqa: E402
+import guard_ops  # noqa: E402
+import mcp_server  # noqa: E402
+import usage_report  # noqa: E402
+
+
+class _IsolatedV211Base(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.home_dir = self.tmp / "home"
+        self.work_dir = self.tmp / "repo"
+        self.bridge_root = self.tmp / "bridge_work"
+        self.telem_dir = self.tmp / "telemetry"
+        self.jobs_dir = self.tmp / "jobs"
+        self.cache_dir = self.tmp / "guard_cache"
+        self.health_cache = self.tmp / "local_llm_health.json"
+        for d in (
+            self.home_dir,
+            self.work_dir,
+            self.bridge_root,
+            self.telem_dir,
+            self.jobs_dir,
+            self.cache_dir,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+        (self.home_dir / ".config" / "agy-gemini-bridge").mkdir(parents=True, exist_ok=True)
+
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home_dir),
+                "AGY_GEMINI_BRIDGE_ROOT": str(self.bridge_root),
+                "AGY_BRIDGE_TELEMETRY_DIR": str(self.telem_dir),
+                "AGY_BRIDGE_JOBS_DIR": str(self.jobs_dir),
+                "AGY_GUARD_CACHE_DIR": str(self.cache_dir),
+                "AGY_BRIDGE_LOCAL_HEALTH_CACHE": str(self.health_cache),
+                "AGY_BRIDGE_RELAY_SOCK": str(self.tmp / "relay.sock"),
+                "AGY_BRIDGE_SYNTHETIC": "1",
+                "AGY_BRIDGE_GUARD_MODE": "hybrid",
+                "AGY_BRIDGE_BROWSER_POLICY": "existing-only",
+                "AGY_BRIDGE_AUTO_WARM": "0",
+                "AGY_BRIDGE_LOCAL_LLM_AUTO": "1",
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def _write_guard_json(self, data: Dict[str, Any]) -> Path:
+        p = self.home_dir / ".config" / "agy-gemini-bridge" / "guard.json"
+        p.write_text(json.dumps(data), encoding="utf-8")
+        return p
+
+    def _write_local_health(self, *, healthy: bool = True, age_s: float = 1.0) -> None:
+        payload = {
+            "healthy": healthy,
+            "llm_url": "http://127.0.0.1:11435/v1/chat/completions",
+            "checked_at_ts": time.time() - age_s,
+        }
+        self.health_cache.write_text(json.dumps(payload), encoding="utf-8")
+
+    def _funnel_events(self) -> List[Dict[str, Any]]:
+        fp = self.telem_dir / "guard_funnel.jsonl"
+        if not fp.is_file():
+            return []
+        return [
+            json.loads(line)
+            for line in fp.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+
+class TestV211ConfigAndLockstep(_IsolatedV211Base):
+    def test_version_lockstep_and_config_defaults(self) -> None:
+        self.assertEqual(autopilot.AUTOPILOT_VERSION, "2.11.0")
+        self.assertEqual(agy_guard.GUARD_VERSION, "2.11.0")
+        self.assertEqual(agy_guard.POLICY_VERSION, "2.11.0-autopilot")
+        self.assertEqual(mcp_server.SERVER_VERSION, "2.11.0")
+        self.assertEqual(guard_ops.GUARD_OPS_VERSION, "2.11.0")
+        self.assertEqual(dx_ops.DX_OPS_VERSION, "2.11.0")
+
+        cfg = autopilot.load_autopilot_config()
+        g_opts = agy_guard._load_guard_config_options()
+
+        expected_defaults = {
+            "local_llm_auto": True,
+            "local_llm_url": "http://127.0.0.1:11435/v1/chat/completions",
+            "local_llm_model": "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M",
+            "local_llm_max_chars": 6000,
+            "local_llm_short_qa_max_chars": 2500,
+            "local_llm_health_ttl_s": 30,
+            "gemini_account_indices": [],
+            "gemini_account_urls": [],
+            "per_account_max_tabs": 3,
+            "per_account_max_heavy_tabs": 2,
+            "account_rate_limit_cooldown_s": 900,
+            "model_cascade_enabled": True,
+            "allow_local_heavy_fallback": False,
+            "api_pool_enabled": False,
+            "api_pool_base_url": "",
+            "api_pool_key_env": "AGY_GEMINI_API_KEY",
+            "api_pool_model": "gemini-2.5-pro",
+            "inline_payload_max_bytes": 49152,
+            "hybrid_small_file_inline_bytes": 16384,
+            "upload_stall_fast_fail_s": 12,
+            "reingest_max_chars": 6000,
+            "reingest_mode": "structured_digest",
+            "compact_output_default": True,
+            "predispatch_tiers": ["everyday", "research", "heavy_explicit"],
+        }
+        for k, v in expected_defaults.items():
+            self.assertEqual(cfg[k], v, f"autopilot config mismatch for {k}")
+            self.assertEqual(g_opts[k], v, f"agy_guard config mismatch for {k}")
+
+        self._write_guard_json(
+            {
+                "mode": "hybrid",
+                "gemini_account_indices": [0, 2],
+                "gemini_account_urls": ["https://gemini.google.com/u/1/app"],
+                "reingest_max_chars": 4500,
+                "reingest_mode": "truncate",
+                "compact_output_default": False,
+                "predispatch_tiers": ["everyday", "research"],
+            }
+        )
+        cfg2 = autopilot.load_autopilot_config()
+        self.assertEqual(cfg2["gemini_account_indices"], [0, 2])
+        self.assertEqual(cfg2["gemini_account_urls"], ["https://gemini.google.com/u/1/app"])
+        self.assertEqual(cfg2["reingest_max_chars"], 4500)
+        self.assertEqual(cfg2["reingest_mode"], "truncate")
+        self.assertFalse(cfg2["compact_output_default"])
+        self.assertEqual(cfg2["predispatch_tiers"], ["everyday", "research"])
+
+
+class TestV211ThreeTierPredispatch(_IsolatedV211Base):
+    def test_url_stripped_safety_and_explicit_file_extraction(self) -> None:
+        # Doc URLs should NOT trigger false local_context rejection
+        ok, reason = autopilot.is_safe_for_background_predispatch(
+            "Compare https://foo.io/bar.html and https://docs.python.org/3/library/asyncio.html",
+            tier="everyday",
+            browser_policy="warm-pool",
+            daemon_alive=True,
+        )
+        self.assertTrue(ok, reason)
+
+        # Real local file hints still rejected in legacy is_safe_for_background_predispatch
+        ok_loc, reason_loc = autopilot.is_safe_for_background_predispatch(
+            "Analyze src/engine.py for race conditions",
+            tier="everyday",
+            browser_policy="warm-pool",
+            daemon_alive=True,
+        )
+        self.assertFalse(ok_loc)
+        self.assertEqual(reason_loc, "references_local_context")
+
+        # extract_explicit_existing_files resolves repo-relative files safely
+        src_dir = self.work_dir / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        (src_dir / "router.py").write_text("def route(): return 1\n", encoding="utf-8")
+        (self.work_dir / "README.md").write_text("# Demo\n", encoding="utf-8")
+        (self.work_dir / ".env").write_text("SECRET=abc\n", encoding="utf-8")
+        (self.work_dir / "huge.py").write_text("x = 1\n" * 60000, encoding="utf-8")
+
+        prompt = (
+            "Please audit `src/router.py`, README.md, .env, ../../etc/passwd, "
+            "huge.py, and https://example.com/guide.py"
+        )
+        extracted = autopilot.extract_explicit_existing_files(
+            prompt,
+            cwd=str(self.work_dir),
+            max_files=8,
+            max_total_bytes=262144,
+        )
+        self.assertEqual(extracted, ["src/router.py", "README.md"])
+
+    def test_evaluate_predispatch_plan_three_tiers(self) -> None:
+        # Tier A: Local :11435 instant pre-dispatch
+        plan_a = autopilot.evaluate_predispatch_plan(
+            "Compare SQLite vs DuckDB for local analytics",
+            tier="everyday",
+            cwd=str(self.work_dir),
+            local_llm_healthy=True,
+            chrome_ready=False,
+            daemon_alive=False,
+        )
+        self.assertTrue(plan_a["dispatch"])
+        self.assertEqual(plan_a["pool"], "local-llm")
+        self.assertEqual(plan_a["mode"], "local-llm")
+        self.assertEqual(plan_a["thinking"], "Low")
+        self.assertEqual(plan_a["task_type"], "research")
+        self.assertEqual(plan_a["reason"], "local_llm_fast_predispatch")
+
+        # Tier B: Everyday Web Gemini
+        plan_b = autopilot.evaluate_predispatch_plan(
+            "Compare https://foo.io/bar.html vs WebSockets",
+            tier="everyday",
+            cwd=str(self.work_dir),
+            local_llm_healthy=False,
+            chrome_ready=True,
+            daemon_alive=False,
+        )
+        self.assertTrue(plan_b["dispatch"])
+        self.assertEqual(plan_b["tier"], "everyday")
+        self.assertEqual(plan_b["pool"], "web-gemini")
+
+        # Tier C1: Self-contained research (>4000 chars, <=12000 chars)
+        long_research = "Compare Raft and Paxos consensus invariants. " + ("Detail " * 700)
+        plan_c1 = autopilot.evaluate_predispatch_plan(
+            long_research,
+            tier="research",
+            cwd=str(self.work_dir),
+            local_llm_healthy=False,
+            chrome_ready=True,
+        )
+        self.assertTrue(plan_c1["dispatch"])
+        self.assertEqual(plan_c1["tier"], "research")
+        self.assertEqual(plan_c1["reason"], "research_self_contained_predispatch")
+
+        # Tier C2: Explicit existing file grounded audit
+        (self.work_dir / "module_a.py").write_text("def run():\n    return 42\n", encoding="utf-8")
+        plan_c2 = autopilot.evaluate_predispatch_plan(
+            "Audit module_a.py for edge cases and invariants",
+            tier="heavy_explicit",
+            cwd=str(self.work_dir),
+            local_llm_healthy=True,
+            chrome_ready=True,
+        )
+        self.assertTrue(plan_c2["dispatch"])
+        self.assertEqual(plan_c2["tier"], "heavy_explicit")
+        self.assertEqual(plan_c2["files"], ["module_a.py"])
+        self.assertEqual(plan_c2["reason"], "heavy_explicit_files_predispatch")
+
+        # Mutation intent must NOT pre-dispatch
+        plan_mut = autopilot.evaluate_predispatch_plan(
+            "Fix the bug in module_a.py and write new lines",
+            tier="heavy_explicit",
+            cwd=str(self.work_dir),
+            local_llm_healthy=False,
+            chrome_ready=True,
+        )
+        self.assertFalse(plan_mut["dispatch"])
+        self.assertEqual(plan_mut["reason"], "mutation_intent")
+
+    def test_preinvocation_hook_zero_sockets_and_sub_2ms_latency(self) -> None:
+        self._write_local_health(healthy=True, age_s=1.0)
+        self._write_guard_json(
+            {
+                "mode": "hybrid",
+                "browser_policy": "existing-only",
+                "local_llm_auto": True,
+                "existing_attached_bg_dispatch": False,
+            }
+        )
+
+        # Ensure PreInvocation uses ZERO live sockets on warm cache
+        with mock.patch.object(socket, "create_connection", side_effect=AssertionError("no live sockets allowed in hook")):
+            # Verify warm-cache pre-dispatch evaluation latency (<0.8ms median, <2.0ms p99)
+            eval_latencies_ms: List[float] = []
+            cfg_loaded = autopilot.load_autopilot_config()
+            for idx in range(50):
+                t0 = time.perf_counter()
+                loc_ok, _ = autopilot.read_local_llm_health_cached(cfg=cfg_loaded)
+                plan = autopilot.evaluate_predispatch_plan(
+                    f"Compare SQLite vs DuckDB for workload #{idx}",
+                    tier="everyday",
+                    cwd=str(self.work_dir),
+                    cfg=cfg_loaded,
+                    local_llm_healthy=loc_ok,
+                )
+                eval_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                self.assertTrue(plan["dispatch"])
+            eval_sorted = sorted(eval_latencies_ms)
+            eval_p50 = eval_sorted[len(eval_sorted) // 2]
+            eval_p99 = eval_sorted[min(len(eval_sorted) - 1, int(len(eval_sorted) * 0.99))]
+            self.assertLess(eval_p50, 0.8, f"Predispatch eval median too slow: {eval_p50:.3f}ms")
+            self.assertLess(eval_p99, 2.0, f"Predispatch eval p99 too slow: {eval_p99:.3f}ms")
+
+            with mock.patch.object(
+                autopilot,
+                "spawn_background_job",
+                return_value={"dispatched": True, "job_id": "bg-local-1"},
+            ) as spy_spawn:
+                latencies_ms: List[float] = []
+                for idx in range(10):
+                    t0 = time.perf_counter()
+                    res = agy_guard.evaluate_hook(
+                        "agy",
+                        "PreInvocation",
+                        {
+                            "conversationId": f"conv-lat-{idx}",
+                            "cwd": str(self.work_dir),
+                            "lastUserInput": f"Compare SQLite vs DuckDB for workload #{idx}",
+                        },
+                    )
+                    latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                    self.assertIn("injectSteps", res)
+                    self.assertIn("bg-local-1", res["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+                self.assertEqual(spy_spawn.call_count, 10)
+                self.assertEqual(spy_spawn.call_args.kwargs.get("mode"), "local-llm")
+                self.assertEqual(spy_spawn.call_args.kwargs.get("pool"), "local-llm")
+
+                sorted_lat = sorted(latencies_ms)
+                p50 = sorted_lat[len(sorted_lat) // 2]
+                self.assertLess(p50, 30.0, f"Full hook median too slow: {p50:.2f}ms ({sorted_lat})")
+
+        events = [e for e in self._funnel_events() if e.get("event") == "guard_decision"]
+        self.assertGreaterEqual(len(events), 10)
+        self.assertTrue(all(e.get("background_dispatched") is True for e in events))
+        self.assertTrue(all(e.get("predispatch_pool") == "local-llm" for e in events))
+
+    def test_preinvocation_tier_c_explicit_files_with_attached_chrome(self) -> None:
+        (self.work_dir / "target.py").write_text("def calc(x):\n    return x + 1\n", encoding="utf-8")
+        self._write_guard_json(
+            {
+                "mode": "hybrid",
+                "browser_policy": "existing-only",
+                "existing_attached_bg_dispatch": True,
+                "local_llm_auto": False,
+            }
+        )
+        with mock.patch.object(
+            autopilot,
+            "probe_existing_chrome_ready",
+            return_value=(True, {"ready": True, "port": 9222}),
+        ):
+            with mock.patch.object(
+                autopilot,
+                "spawn_background_job",
+                return_value={"dispatched": True, "job_id": "bg-tierc-1"},
+            ) as spy_spawn:
+                res = agy_guard.evaluate_hook(
+                    "agy",
+                    "PreInvocation",
+                    {
+                        "conversationId": "conv-tierc-1",
+                        "cwd": str(self.work_dir),
+                        "lastUserInput": "Audit target.py architecture and boundary conditions",
+                    },
+                )
+                self.assertEqual(spy_spawn.call_count, 1)
+                self.assertEqual(spy_spawn.call_args.kwargs.get("files"), ["target.py"])
+                self.assertIn("bg-tierc-1", res["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+
+class TestV211WorkerAndMCPPotetoCompaction(_IsolatedV211Base):
+    def test_spawn_and_worker_propagate_preset_compact_and_account_url(self) -> None:
+        fake_proc = mock.MagicMock(pid=998877)
+        fake_proc.poll.return_value = 0
+        with mock.patch("subprocess.Popen", return_value=fake_proc):
+            disp = autopilot.spawn_background_job(
+                prompt="Plan module refactoring",
+                task_type="architecture",
+                mode="local-llm",
+                preset="wish-plan",
+                compact=True,
+                account_url="https://gemini.google.com/u/1/app",
+                pool="local-llm",
+                account_index=1,
+                dedup_window_s=0,
+                synthetic=True,
+            )
+        self.assertTrue(disp["dispatched"])
+        job_id = disp["job_id"]
+        rec = autopilot.get_job(job_id)
+        assert rec is not None
+        self.assertEqual(rec["preset"], "wish-plan")
+        self.assertTrue(rec["compact"])
+        self.assertEqual(rec["account_url"], "https://gemini.google.com/u/1/app")
+        self.assertEqual(rec["pool"], "local-llm")
+        self.assertEqual(rec["account_index"], 1)
+
+        out_md = self.tmp / "out.result.md"
+        out_md.write_text("# Plan\n\nDone.\n", encoding="utf-8")
+        captured_ns: Dict[str, Any] = {}
+
+        def _fake_cmd_run(ns: Any) -> Dict[str, Any]:
+            captured_ns["preset"] = getattr(ns, "preset", None)
+            captured_ns["compact"] = getattr(ns, "compact", None)
+            captured_ns["account_url"] = getattr(ns, "account_url", None)
+            captured_ns["gem_url"] = getattr(ns, "gem_url", None)
+            captured_ns["mode"] = getattr(ns, "mode", None)
+            return {
+                "status": "OK",
+                "task_id": "task-w-1",
+                "channel": "local-llm",
+                "archived_result": str(out_md),
+                "pool": "local-llm",
+                "account_index": 1,
+                "cascade_hops": 0,
+            }
+
+        import bridge  # noqa: E402
+
+        with mock.patch.object(bridge, "cmd_run", side_effect=_fake_cmd_run):
+            rc = autopilot._execute_worker_job(job_id)
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured_ns["preset"], "wish-plan")
+        self.assertTrue(captured_ns["compact"])
+        self.assertEqual(captured_ns["account_url"], "https://gemini.google.com/u/1/app")
+        self.assertEqual(captured_ns["gem_url"], "https://gemini.google.com/u/1/app")
+        self.assertEqual(captured_ns["mode"], "local-llm")
+
+    def test_mcp_schema_pools_action_and_reingest_compaction(self) -> None:
+        tools = {t["name"]: t for t in mcp_server.TOOL_DEFINITIONS}
+        self.assertIn("pools", tools["autopilot"]["inputSchema"]["properties"]["action"]["enum"])
+        run_props = tools["run"]["inputSchema"]["properties"]
+        self.assertEqual(
+            run_props["preset"]["enum"],
+            ["wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress"],
+        )
+        self.assertIn("compact", run_props)
+        self.assertIn("include_full_text", run_props)
+        self.assertIn("include_full_text", tools["jobs"]["inputSchema"]["properties"])
+
+        self._write_local_health(healthy=True, age_s=1.0)
+        self._write_guard_json(
+            {
+                "gemini_account_indices": [0, 1],
+                "api_pool_enabled": True,
+                "api_pool_key_env": "TEST_V211_API_KEY",
+            }
+        )
+        with mock.patch.dict(os.environ, {"TEST_V211_API_KEY": "secret-should-never-leak"}):
+            pools_txt, is_err = mcp_server._handle_autopilot_tool({"action": "pools"})
+        self.assertFalse(is_err)
+        self.assertNotIn("secret-should-never-leak", pools_txt)
+        pools_data = json.loads(pools_txt)
+        self.assertTrue(pools_data["ok"])
+        self.assertIn("local_llm", pools_data)
+        self.assertIn("web_gemini", pools_data)
+        self.assertIn("http_api", pools_data)
+        self.assertTrue(pools_data["http_api"]["available"])
+
+        # Long output (>18000 chars): archive on disk stays verbatim; reingest text compacted >=60%
+        long_body = (
+            "# Architecture Report\n\n"
+            "## Findings\n"
+            + ("Finding detail line with invariant evidence. " * 400)
+            + "\n\n## Final Verdict\nPASS at module_a.py:10.\n"
+        )
+        self.assertGreater(len(long_body), 18000)
+        archive_path = self.tmp / "02_OUTBOX" / "t-long.result.md"
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        archive_path.write_text(long_body, encoding="utf-8")
+
+        job_file = self.jobs_dir / "bg-long-1.json"
+        job_file.write_text(
+            json.dumps(
+                {
+                    "job_id": "bg-long-1",
+                    "status": "done",
+                    "task_id": "t-long",
+                    "channel": "browser-harness",
+                    "model": "4 Neon",
+                    "thinking": "XHigh",
+                    "elapsed_ms": 1200,
+                    "result_path": str(archive_path),
+                    "result_text": long_body,
+                    "created_at_ts": time.time(),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        compacted_wait = autopilot.wait_job("bg-long-1", timeout_s=1.0, include_full_text=False)
+        self.assertTrue(compacted_wait["ok"])
+        self.assertTrue(compacted_wait["reingest_compacted"])
+        self.assertLessEqual(len(compacted_wait["result_text"]), 6000)
+        self.assertIn(f"[Full output archived at {archive_path}]", compacted_wait["result_text"])
+        self.assertGreaterEqual(
+            compacted_wait["reingest_saved_chars"] / len(long_body),
+            0.60,
+        )
+        # Disk archive remains untouched verbatim
+        self.assertEqual(archive_path.read_text(encoding="utf-8"), long_body)
+
+        # include_full_text=True returns full verbatim text
+        full_wait = autopilot.wait_job("bg-long-1", timeout_s=1.0, include_full_text=True)
+        self.assertEqual(full_wait["result_text"], long_body)
+
+        # MCP bridge_jobs(action="wait") respects include_full_text
+        mcp_compact_txt, mcp_err = mcp_server._handle_jobs_tool(
+            {"action": "wait", "job_id": "bg-long-1"}
+        )
+        self.assertFalse(mcp_err)
+        self.assertLessEqual(len(mcp_compact_txt), 6600)
+        self.assertIn(f"[Full output archived at {archive_path}]", mcp_compact_txt)
+
+
+class TestV211TelemetryDoctorAndHygiene(_IsolatedV211Base):
+    def test_telemetry_usage_report_and_doctor(self) -> None:
+        analytics.record_event(
+            self.bridge_root,
+            event_type="collect",
+            task_id="t-v211-loc",
+            task_type="research",
+            channel="local-llm",
+            web_model="Qwen3.5-4B",
+            raw_input_tokens_est=800,
+            condensed_result_tokens_est=200,
+            latency_s=0.9,
+            pool="local-llm",
+            local_llm_tokens_est=1000,
+            reingest_saved_tokens_est=450,
+            preset="wish-compress",
+            synthetic=False,
+        )
+        analytics.record_event(
+            self.bridge_root,
+            event_type="collect",
+            task_id="t-v211-web",
+            task_type="architecture",
+            channel="browser-harness",
+            web_model="4 Neon",
+            raw_input_tokens_est=4000,
+            condensed_result_tokens_est=500,
+            latency_s=12.0,
+            pool="web-gemini",
+            account_index=1,
+            cascade_hops=2,
+            reingest_saved_tokens_est=1500,
+            preset="wish-plan",
+            synthetic=False,
+        )
+        rep = usage_report.build_usage_report(self.bridge_root, days=1, include_synthetic=False)
+        pc = rep["pools_and_compression"]
+        self.assertEqual(pc["local_llm_tokens_est"], 1000)
+        self.assertEqual(pc["reingest_saved_tokens_est"], 1950)
+        self.assertEqual(pc["cascade_hops_total"], 2)
+        self.assertEqual(pc["by_account"], {"u/1": 1})
+        self.assertEqual(pc["by_preset"], {"wish-compress": 1, "wish-plan": 1})
+
+        term = usage_report.render_usage_terminal(rep)
+        self.assertIn("Pools & Compression", term)
+        self.assertNotIn("$", term)
+
+        self._write_guard_json(
+            {
+                "mode": "hybrid",
+                "gemini_account_indices": [0, 1],
+                "api_pool_enabled": True,
+                "api_pool_key_env": "TEST_V211_API_KEY",
+            }
+        )
+        with mock.patch.dict(os.environ, {"TEST_V211_API_KEY": "secret-val"}):
+            g_doc = guard_ops.guard_doctor(workspace=str(self.work_dir), repo_root=REPO_ROOT)
+            with mock.patch.object(dx_ops, "_probe_tcp_loopback", return_value=False):
+                d_rep = dx_ops.run_doctor(
+                    offline=True,
+                    workspace=str(self.work_dir),
+                    cli_root=str(self.bridge_root),
+                    repo_root=REPO_ROOT,
+                )
+        self.assertEqual(g_doc["multi_pool"]["web_account_count"], 2)
+        self.assertTrue(g_doc["multi_pool"]["api_pool_ready"])
+        self.assertNotIn("secret-val", json.dumps(g_doc))
+        self.assertEqual(d_rep["multi_pool"]["web_accounts_count"], 2)
+        self.assertEqual(d_rep["multi_pool"]["api_pool_state"], "ready")
+        self.assertNotIn("secret-val", json.dumps(d_rep))
+
+    def test_public_repo_hygiene_owned_files(self) -> None:
+        strict_files = (
+            "autopilot.py",
+            "plugins/agy-gemini-bridge/scripts/mcp_server.py",
+            "guard_ops.py",
+            "usage_report.py",
+            "dx_ops.py",
+            "test_v211_autopilot_predispatch.py",
+        )
+        home_re = re.compile(r"/(?:home|Users)/[A-Za-z0-9_.-]+")
+        pub_re = re.compile(r"/public/[A-Za-z0-9_.-]+")
+        for rel in strict_files:
+            txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIsNone(home_re.search(txt), f"host path leak in {rel}")
+            self.assertIsNone(pub_re.search(txt), f"public path leak in {rel}")
+            for ch in txt:
+                cp = ord(ch)
+                self.assertFalse(0x1F300 <= cp <= 0x1FAFF or 0x2600 <= cp <= 0x27BF, f"emoji in {rel}")
+                self.assertFalse(0x4E00 <= cp <= 0x9FFF, f"literal CJK in {rel}: {ch!r}")
+
+
+if __name__ == "__main__":
+    unittest.main()

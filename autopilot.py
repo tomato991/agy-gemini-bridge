@@ -37,7 +37,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-AUTOPILOT_VERSION = "2.10.1"
+AUTOPILOT_VERSION = "2.11.0"
 
 VALID_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool")
 DEFAULT_BROWSER_POLICY = "existing-first"
@@ -120,6 +120,30 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "max_heavy_tabs": DEFAULT_MAX_HEAVY_TABS,
     "launch_pace_seconds": DEFAULT_LAUNCH_PACE_SECONDS,
     "bg_dispatch_max_chars": 4000,
+    "local_llm_auto": True,
+    "local_llm_url": "http://127.0.0.1:11435/v1/chat/completions",
+    "local_llm_model": "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M",
+    "local_llm_max_chars": 6000,
+    "local_llm_short_qa_max_chars": 2500,
+    "local_llm_health_ttl_s": 30,
+    "gemini_account_indices": [],
+    "gemini_account_urls": [],
+    "per_account_max_tabs": 3,
+    "per_account_max_heavy_tabs": 2,
+    "account_rate_limit_cooldown_s": 900,
+    "model_cascade_enabled": True,
+    "allow_local_heavy_fallback": False,
+    "api_pool_enabled": False,
+    "api_pool_base_url": "",
+    "api_pool_key_env": "AGY_GEMINI_API_KEY",
+    "api_pool_model": "gemini-2.5-pro",
+    "inline_payload_max_bytes": 49152,
+    "hybrid_small_file_inline_bytes": 16384,
+    "upload_stall_fast_fail_s": 12,
+    "reingest_max_chars": 6000,
+    "reingest_mode": "structured_digest",
+    "compact_output_default": True,
+    "predispatch_tiers": ["everyday", "research", "heavy_explicit"],
 }
 
 MAX_JOB_TIMEOUT_SECONDS = 900
@@ -281,6 +305,8 @@ def resolve_model_routing(
         default_timeout_s = 180
     return eff_model, eff_thinking, default_timeout_s
 
+_URL_STRIP_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
 # Prompts referencing local repo files or code-edit actions should NOT be
 # speculatively pre-dispatched without attaching those files; AGY should call
 # bridge_run(files=...) explicitly instead.
@@ -288,15 +314,46 @@ _LOCAL_CONTEXT_HINT_RE = re.compile(
     r"(?:"
     r"(?:^|[\s\"'`(])(?:/(?:Users|home|tmp|var|opt|etc)/|\./|\.\./|~/)"
     r"|\b[A-Za-z0-9_./-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte)\b"
-    r"|当前(?:仓库|项目|目录|代码|分支|文件|报错|日志)"
-    r"|这个(?:仓库|项目|文件|函数|类|模块|接口|脚本|报错|日志)"
-    r"|我们(?:的)?(?:仓库|项目|代码|服务|后端|前端)"
-    r"|(?:帮我|直接)?(?:改|修改|修复|重构|删除|新增|提交|commit|push)\s*(?:代码|文件|函数|bug)"
+    r"|\u5f53\u524d(?:\u4ed3\u5e93|\u9879\u76ee|\u76ee\u5f55|\u4ee3\u7801|\u5206\u652f|\u6587\u4ef6|\u62a5\u9519|\u65e5\u5fd7)"
+    r"|\u8fd9\u4e2a(?:\u4ed3\u5e93|\u9879\u76ee|\u6587\u4ef6|\u51fd\u6570|\u7c7b|\u6a21\u5757|\u63a5\u53e3|\u811a\u672c|\u62a5\u9519|\u65e5\u5fd7)"
+    r"|\u6211\u4eec(?:\u7684)?(?:\u4ed3\u5e93|\u9879\u76ee|\u4ee3\u7801|\u670d\u52a1|\u540e\u7aef|\u524d\u7aef)"
+    r"|(?:\u5e2e\u6211|\u76f4\u63a5)?(?:\u6539|\u4fee\u6539|\u4fee\u590d|\u91cd\u6784|\u5220\u9664|\u65b0\u589e|\u63d0\u4ea4|commit|push)\s*(?:\u4ee3\u7801|\u6587\u4ef6|\u51fd\u6570|bug)"
     r"|(?<![A-Za-z])(?:this\s+(?:repo|project|codebase|file|function|module|branch|diff|error|log)|"
     r"our\s+(?:repo|codebase|project)|in\s+this\s+directory|git\s+(?:diff|status|log|branch))(?![A-Za-z])"
     r")",
     re.IGNORECASE,
 )
+
+_MUTATION_INTENT_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z])(?:edit|modify|fix|patch|refactor|delete|remove|rewrite|update|write\s+(?:to|into)|"
+    r"apply\s+(?:fix|patch|changes?)|commit|push|merge|rebase)\s+(?:the\s+|this\s+)?(?:file|files|code|bug|line|lines|repo|branch|function|class|module)?(?![A-Za-z])"
+    r"|(?:git\s+(?:commit|push|merge|rebase|checkout|reset))"
+    r"|(?:\u4fee\u6539|\u7f16\u8f91|\u4fee\u590d|\u91cd\u6784|\u5220\u9664|\u65b0\u589e|\u5199\u5165|\u8986\u76d6|\u63d0\u4ea4|\u5408\u5e76|\u63a8\u9001|\u6539\u4e00\u4e0b)"
+    r")",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_FILE_TOKEN_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s\"'`(,;]))"
+    r"(?:(?:\./)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*"
+    r"\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|txt|rst|sql|csv|log|html|css|vue|svelte))"
+    r"(?=$|[\s\"'`),;:!?])",
+    re.IGNORECASE,
+)
+
+_SENSITIVE_FILE_BASENAME_RE = re.compile(
+    r"(?:^\.env(?:\.|$)|\.pem$|\.key$|\.p12$|\.pfx$|id_rsa|id_ed25519|\.netrc$|secrets?\.|credentials?\.)",
+    re.IGNORECASE,
+)
+
+_LOCAL_CONTEXT_FILE_EXT_RE = re.compile(
+    r"\b[A-Za-z0-9_./-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte)\b",
+    re.IGNORECASE,
+)
+
+VALID_PREDISPATCH_TIERS = ("everyday", "research", "heavy_explicit")
+VALID_REINGEST_MODES = ("structured_digest", "truncate", "full")
 
 # Lightweight inline secret detector to prevent blind pre-dispatch of raw secrets.
 _INLINE_SECRET_RE = re.compile(
@@ -688,6 +745,89 @@ def load_autopilot_config() -> Dict[str, Any]:
         cfg["bg_dispatch_max_chars"] = max(256, min(16000, int(cfg.get("bg_dispatch_max_chars", 4000))))
     except (TypeError, ValueError):
         cfg["bg_dispatch_max_chars"] = 4000
+
+    env_local_auto = _env_bool("AGY_BRIDGE_LOCAL_LLM_AUTO")
+    if env_local_auto is not None:
+        cfg["local_llm_auto"] = env_local_auto
+    else:
+        cfg["local_llm_auto"] = bool(cfg.get("local_llm_auto", True))
+
+    env_llm_url = os.environ.get("AGY_BRIDGE_LLM_URL", "").strip()
+    if env_llm_url:
+        cfg["local_llm_url"] = env_llm_url
+    else:
+        cfg["local_llm_url"] = str(cfg.get("local_llm_url") or DEFAULT_AUTOPILOT_CONFIG["local_llm_url"]).strip()
+
+    env_llm_model = os.environ.get("AGY_BRIDGE_LLM_MODEL", "").strip()
+    if env_llm_model:
+        cfg["local_llm_model"] = env_llm_model
+    else:
+        cfg["local_llm_model"] = str(cfg.get("local_llm_model") or DEFAULT_AUTOPILOT_CONFIG["local_llm_model"]).strip()
+
+    cfg["local_llm_max_chars"] = _clamp_int(cfg.get("local_llm_max_chars"), minimum=256, maximum=32000) or 6000
+    cfg["local_llm_short_qa_max_chars"] = _clamp_int(cfg.get("local_llm_short_qa_max_chars"), minimum=128, maximum=16000) or 2500
+    cfg["local_llm_health_ttl_s"] = _clamp_int(cfg.get("local_llm_health_ttl_s"), minimum=1, maximum=3600) or 30
+
+    raw_indices = cfg.get("gemini_account_indices")
+    clean_indices: List[int] = []
+    if isinstance(raw_indices, (list, tuple)):
+        for item in raw_indices:
+            try:
+                idx = int(item)
+                if idx >= 0 and idx not in clean_indices:
+                    clean_indices.append(idx)
+            except (TypeError, ValueError):
+                continue
+    cfg["gemini_account_indices"] = clean_indices
+
+    raw_urls = cfg.get("gemini_account_urls")
+    clean_urls: List[str] = []
+    if isinstance(raw_urls, (list, tuple)):
+        for item in raw_urls:
+            s = str(item or "").strip()
+            if s and s not in clean_urls:
+                clean_urls.append(s)
+    cfg["gemini_account_urls"] = clean_urls
+
+    cfg["per_account_max_tabs"] = _clamp_int(cfg.get("per_account_max_tabs"), minimum=1, maximum=8) or 3
+    cfg["per_account_max_heavy_tabs"] = _clamp_int(cfg.get("per_account_max_heavy_tabs"), minimum=1, maximum=cfg["per_account_max_tabs"]) or min(2, cfg["per_account_max_tabs"])
+    cfg["account_rate_limit_cooldown_s"] = _clamp_int(cfg.get("account_rate_limit_cooldown_s"), minimum=10, maximum=86400) or 900
+    cfg["model_cascade_enabled"] = bool(cfg.get("model_cascade_enabled", True))
+    cfg["allow_local_heavy_fallback"] = bool(cfg.get("allow_local_heavy_fallback", False))
+    cfg["api_pool_enabled"] = bool(cfg.get("api_pool_enabled", False))
+    cfg["api_pool_base_url"] = str(cfg.get("api_pool_base_url") or "").strip()
+    cfg["api_pool_key_env"] = str(cfg.get("api_pool_key_env") or "AGY_GEMINI_API_KEY").strip() or "AGY_GEMINI_API_KEY"
+    cfg["api_pool_model"] = str(cfg.get("api_pool_model") or "gemini-2.5-pro").strip() or "gemini-2.5-pro"
+
+    cfg["inline_payload_max_bytes"] = _clamp_int(cfg.get("inline_payload_max_bytes"), minimum=1024, maximum=524288) or 49152
+    cfg["hybrid_small_file_inline_bytes"] = _clamp_int(cfg.get("hybrid_small_file_inline_bytes"), minimum=1024, maximum=262144) or 16384
+    cfg["upload_stall_fast_fail_s"] = _clamp_int(cfg.get("upload_stall_fast_fail_s"), minimum=2, maximum=120) or 12
+
+    env_reingest_max = os.environ.get("AGY_BRIDGE_REINGEST_MAX_CHARS", "").strip()
+    if env_reingest_max:
+        parsed_rm = _clamp_int(env_reingest_max, minimum=500, maximum=100000)
+        cfg["reingest_max_chars"] = parsed_rm if parsed_rm is not None else 6000
+    else:
+        cfg["reingest_max_chars"] = _clamp_int(cfg.get("reingest_max_chars"), minimum=500, maximum=100000) or 6000
+
+    env_reingest_mode = os.environ.get("AGY_BRIDGE_REINGEST_MODE", "").strip().lower()
+    raw_rmode = env_reingest_mode or str(cfg.get("reingest_mode") or "structured_digest").strip().lower()
+    cfg["reingest_mode"] = raw_rmode if raw_rmode in VALID_REINGEST_MODES else "structured_digest"
+
+    env_compact = _env_bool("AGY_BRIDGE_COMPACT_OUTPUT")
+    if env_compact is not None:
+        cfg["compact_output_default"] = env_compact
+    else:
+        cfg["compact_output_default"] = bool(cfg.get("compact_output_default", True))
+
+    raw_tiers = cfg.get("predispatch_tiers")
+    clean_tiers: List[str] = []
+    if isinstance(raw_tiers, (list, tuple)):
+        for item in raw_tiers:
+            t_name = str(item or "").strip().lower()
+            if t_name in VALID_PREDISPATCH_TIERS and t_name not in clean_tiers:
+                clean_tiers.append(t_name)
+    cfg["predispatch_tiers"] = clean_tiers if clean_tiers else list(VALID_PREDISPATCH_TIERS)
     return cfg
 
 
@@ -876,6 +1016,228 @@ def trigger_background_warm_daemon(
         return {"started": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _try_import_pool_router() -> Any:
+    """Safely import pool_router if present in repo_root; return None if unavailable."""
+    try:
+        repo_str = str(_repo_root())
+        if repo_str not in sys.path:
+            sys.path.insert(0, repo_str)
+        import pool_router  # noqa: E402
+
+        return pool_router
+    except Exception:
+        return None
+
+
+def _try_import_prompt_presets() -> Any:
+    """Safely import prompt_presets if present in repo_root; return None if unavailable."""
+    try:
+        repo_str = str(_repo_root())
+        if repo_str not in sys.path:
+            sys.path.insert(0, repo_str)
+        import prompt_presets  # noqa: E402
+
+        return prompt_presets
+    except Exception:
+        return None
+
+
+def _strip_urls_for_context_scan(text: str) -> str:
+    """Strip http(s) URLs so web doc links do not trigger local file path heuristics."""
+    return _URL_STRIP_RE.sub(" ", str(text or ""))
+
+
+def read_local_llm_health_cached(
+    cfg: Optional[Mapping[str, Any]] = None,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Read cached local :11435 health strictly from disk (ZERO live network sockets)."""
+    eff_cfg = cfg if cfg is not None else load_autopilot_config()
+    llm_url = str(eff_cfg.get("local_llm_url") or DEFAULT_AUTOPILOT_CONFIG["local_llm_url"]).strip()
+    try:
+        ttl_s = max(1.0, float(eff_cfg.get("local_llm_health_ttl_s", 30) or 30))
+    except (TypeError, ValueError):
+        ttl_s = 30.0
+
+    pr = _try_import_pool_router()
+    if pr is not None and hasattr(pr, "probe_local_llm_cached"):
+        try:
+            return pr.probe_local_llm_cached(
+                llm_url=llm_url,
+                ttl_s=ttl_s,
+                allow_live_probe=False,
+            )
+        except Exception:
+            pass
+
+    raw_cache = os.environ.get("AGY_BRIDGE_LOCAL_HEALTH_CACHE", "").strip()
+    cache_path = (
+        Path(raw_cache).expanduser()
+        if raw_cache
+        else (_home_dir() / ".cache" / "agy-gemini-bridge" / "local_llm_health.json")
+    )
+    if not cache_path.is_file():
+        return False, {"healthy": False, "cached": False, "reason": "cache_missing", "cache_path": str(cache_path)}
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False, {"healthy": False, "cached": False, "reason": "invalid_cache"}
+        cached_url = str(data.get("llm_url") or data.get("url") or "").strip()
+        if cached_url and cached_url != llm_url:
+            return False, {"healthy": False, "cached": False, "reason": "url_mismatch"}
+        ts_val = data.get("checked_at_ts")
+        if ts_val is None:
+            ts_val = data.get("ts")
+        if ts_val is None:
+            ts_val = data.get("timestamp")
+        if ts_val is not None:
+            age = time.time() - float(ts_val)
+        else:
+            age = time.time() - cache_path.stat().st_mtime
+        if age < 0 or age > ttl_s:
+            return False, {"healthy": False, "cached": True, "stale": True, "age_s": round(age, 2)}
+        healthy = bool(data.get("healthy", False))
+        info = dict(data)
+        info["cached"] = True
+        info["age_s"] = round(age, 2)
+        return healthy, info
+    except Exception:
+        return False, {"healthy": False, "cached": False, "reason": "cache_read_error"}
+
+
+def extract_explicit_existing_files(
+    prompt: str,
+    cwd: Optional[str] = None,
+    max_files: int = 8,
+    max_total_bytes: int = 262144,
+) -> List[str]:
+    """Resolve real readable repo-relative files explicitly mentioned in a prompt."""
+    cleaned = _strip_urls_for_context_scan(str(prompt or ""))
+    if not cleaned.strip() or max_files <= 0 or max_total_bytes <= 0:
+        return []
+    matches = list(_EXPLICIT_FILE_TOKEN_RE.finditer(cleaned))
+    if not matches:
+        return []
+    try:
+        base_dir = Path(cwd).expanduser().resolve() if cwd and str(cwd).strip() else Path.cwd().resolve()
+    except OSError:
+        return []
+    if not base_dir.is_dir():
+        return []
+
+    resolved: List[str] = []
+    seen = set()
+    total_bytes = 0
+    for match in matches:
+        raw_tok = match.group(0).strip().strip("`\"'(),;:")
+        if not raw_tok:
+            continue
+        if raw_tok.startswith("~"):
+            continue
+        cand_path = Path(raw_tok)
+        try:
+            full = (base_dir / cand_path).resolve() if not cand_path.is_absolute() else cand_path.resolve()
+            rel = full.relative_to(base_dir).as_posix()
+        except (OSError, ValueError):
+            continue
+        if not rel or rel == "." or rel in seen:
+            continue
+        if _SENSITIVE_FILE_BASENAME_RE.search(full.name):
+            continue
+        try:
+            if not full.is_file() or not os.access(str(full), os.R_OK):
+                continue
+            size = int(full.stat().st_size)
+        except OSError:
+            continue
+        if size <= 0 or size > max_total_bytes:
+            continue
+        if total_bytes + size > max_total_bytes:
+            continue
+        seen.add(rel)
+        resolved.append(rel)
+        total_bytes += size
+        if len(resolved) >= max_files:
+            break
+    return resolved
+
+
+def compact_result_for_reingest(
+    result_text: str,
+    result_path: Optional[str] = None,
+    *,
+    max_chars: int = 6000,
+    mode: str = "structured_digest",
+) -> Dict[str, Any]:
+    """Compact oversized bridge output for AGY re-ingestion while preserving disk archive."""
+    raw = str(result_text or "")
+    orig_len = len(raw)
+    eff_mode = str(mode or "structured_digest").strip().lower()
+    if eff_mode == "full" or orig_len <= max_chars:
+        return {
+            "text": raw,
+            "compacted": False,
+            "original_chars": orig_len,
+            "compacted_chars": orig_len,
+            "saved_chars": 0,
+            "headings": [],
+            "filler_chars_removed": 0,
+        }
+
+    pp = _try_import_prompt_presets()
+    if pp is not None and hasattr(pp, "compact_for_agy_reingest"):
+        try:
+            res = pp.compact_for_agy_reingest(
+                raw,
+                result_path=result_path,
+                max_chars=max_chars,
+                mode=eff_mode,
+            )
+            if isinstance(res, dict) and isinstance(res.get("text"), str):
+                return res
+        except Exception:
+            pass
+
+    headings = [
+        ln.strip()
+        for ln in raw.splitlines()
+        if ln.lstrip().startswith("#") and len(ln.strip()) <= 120
+    ][:24]
+    pointer = f"\n\n[Full output archived at {result_path}]" if result_path else "\n\n[Output truncated for re-ingestion]"
+    if eff_mode == "truncate":
+        keep = max(200, max_chars - len(pointer))
+        compacted_text = raw[:keep].rstrip() + pointer
+    else:
+        heading_block = ""
+        if headings:
+            heading_block = "## Headings\n" + "\n".join(f"- {h}" for h in headings[:16]) + "\n\n"
+        budget = max(400, max_chars - len(heading_block) - len(pointer) - 64)
+        head_chars = min(2400, max(200, int(budget * 0.65)))
+        tail_chars = min(1200, max(100, budget - head_chars))
+        head_part = raw[:head_chars].rstrip()
+        tail_part = raw[-tail_chars:].lstrip() if tail_chars > 0 else ""
+        omitted = max(0, orig_len - len(head_part) - len(tail_part))
+        compacted_text = (
+            f"{heading_block}"
+            f"{head_part}\n\n"
+            f"... [omitted {omitted} chars; structured digest] ...\n\n"
+            f"{tail_part}{pointer}"
+        )
+        if len(compacted_text) > max_chars:
+            trim_budget = max(200, max_chars - len(pointer))
+            compacted_text = compacted_text[:trim_budget].rstrip() + pointer
+
+    comp_len = len(compacted_text)
+    return {
+        "text": compacted_text,
+        "compacted": True,
+        "original_chars": orig_len,
+        "compacted_chars": comp_len,
+        "saved_chars": max(0, orig_len - comp_len),
+        "headings": headings,
+        "filler_chars_removed": 0,
+    }
+
+
 def is_safe_for_background_predispatch(
     prompt: str,
     *,
@@ -894,7 +1256,8 @@ def is_safe_for_background_predispatch(
         return False, "not_everyday_tier"
     if len(text) > max_chars:
         return False, "exceeds_max_chars"
-    if _LOCAL_CONTEXT_HINT_RE.search(text):
+    scan_text = _strip_urls_for_context_scan(text)
+    if _LOCAL_CONTEXT_HINT_RE.search(scan_text):
         return False, "references_local_context"
     if _INLINE_SECRET_RE.search(text):
         return False, "possible_inline_secret"
@@ -927,6 +1290,202 @@ def is_safe_for_background_predispatch(
         if not alive:
             return False, "daemon_not_running"
     return True, "eligible"
+
+
+def evaluate_predispatch_plan(
+    prompt: str,
+    *,
+    tier: str = "everyday",
+    cwd: Optional[str] = None,
+    cfg: Optional[Mapping[str, Any]] = None,
+    local_llm_healthy: bool = False,
+    chrome_ready: bool = False,
+    daemon_alive: bool = False,
+    repo_planning: bool = False,
+    execution_writing: bool = False,
+    task_type: Optional[str] = None,
+    model: Optional[str] = None,
+    thinking: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Evaluate 3-tier background pre-dispatch plan with zero live network sockets.
+
+    Tier A: Local :11435 instant pre-dispatch (from cached health ONLY).
+    Tier B: Everyday Web Gemini (URL-stripped safety check).
+    Tier C: Smart Research & Heavy Explicit file-grounded pre-dispatch.
+    """
+    eff_cfg = dict(DEFAULT_AUTOPILOT_CONFIG)
+    if cfg is not None:
+        eff_cfg.update(dict(cfg))
+    else:
+        eff_cfg = load_autopilot_config()
+
+    text = str(prompt or "").strip()
+    if not text:
+        return {"dispatch": False, "tier": None, "pool": None, "files": [], "reason": "empty_prompt"}
+    if not bool(eff_cfg.get("autopilot", True)):
+        return {"dispatch": False, "tier": None, "pool": None, "files": [], "reason": "autopilot_off"}
+    if not bool(eff_cfg.get("background_dispatch", True)):
+        return {"dispatch": False, "tier": None, "pool": None, "files": [], "reason": "bg_dispatch_disabled"}
+    if _INLINE_SECRET_RE.search(text):
+        return {"dispatch": False, "tier": None, "pool": None, "files": [], "reason": "possible_inline_secret"}
+
+    scan_text = _strip_urls_for_context_scan(text)
+    resolved_files = extract_explicit_existing_files(text, cwd=cwd)
+    has_local_hint = bool(_LOCAL_CONTEXT_HINT_RE.search(scan_text))
+    has_mutation_intent = bool(_MUTATION_INTENT_RE.search(scan_text))
+    compact_default = bool(eff_cfg.get("compact_output_default", True))
+    raw_tiers = eff_cfg.get("predispatch_tiers")
+    predispatch_tiers = (
+        [str(t).strip().lower() for t in raw_tiers if str(t).strip()]
+        if isinstance(raw_tiers, (list, tuple))
+        else list(VALID_PREDISPATCH_TIERS)
+    )
+
+    norm_tier = str(tier or "everyday").strip().lower()
+    local_llm_auto = bool(eff_cfg.get("local_llm_auto", True))
+    local_max_chars = int(eff_cfg.get("local_llm_max_chars", 6000) or 6000)
+    local_model = str(eff_cfg.get("local_llm_model") or DEFAULT_AUTOPILOT_CONFIG["local_llm_model"])
+    allow_local_heavy = bool(eff_cfg.get("allow_local_heavy_fallback", False))
+    eff_task_type = str(task_type or ("content-draft" if execution_writing else "research")).strip()
+
+    # Tier A: Local :11435 Instant Pre-Dispatch (zero files, zero local hints, zero secrets)
+    is_heavy_tier_a = bool(
+        repo_planning
+        or eff_task_type in PLAN_AUDIT_TASK_TYPES
+        or norm_tier == "heavy_explicit"
+        or (norm_tier == "heavy" and not allow_local_heavy)
+    )
+    if (
+        local_llm_auto
+        and local_llm_healthy
+        and len(text) <= local_max_chars
+        and not resolved_files
+        and not has_local_hint
+        and (norm_tier in ("everyday", "research") or allow_local_heavy)
+        and not is_heavy_tier_a
+    ):
+        return {
+            "dispatch": True,
+            "tier": "local",
+            "pool": "local-llm",
+            "mode": "local-llm",
+            "model": local_model,
+            "thinking": "Low",
+            "task_type": "research",
+            "files": [],
+            "preset": None,
+            "compact": compact_default,
+            "reason": "local_llm_fast_predispatch",
+        }
+
+    web_ready = bool(chrome_ready or daemon_alive)
+    if not web_ready:
+        if has_local_hint and not resolved_files:
+            return {"dispatch": False, "tier": None, "pool": None, "files": [], "reason": "references_local_context"}
+        eff_pol = resolve_browser_policy(cfg=eff_cfg)
+        if eff_pol == "warm-pool":
+            return {"dispatch": False, "tier": None, "pool": None, "files": [], "reason": "daemon_not_running"}
+        if not bool(eff_cfg.get("existing_attached_bg_dispatch", False)):
+            return {"dispatch": False, "tier": None, "pool": None, "files": [], "reason": "existing_chrome_policy"}
+        return {"dispatch": False, "tier": None, "pool": None, "files": [], "reason": "existing_chrome_not_ready"}
+
+    ev_model = str(model or eff_cfg.get("default_everyday_model") or "4 Hydrogen")
+    ev_thinking = str(thinking or eff_cfg.get("default_everyday_thinking") or "High")
+    if execution_writing:
+        ev_model = str(model or eff_cfg.get("default_execution_model") or ev_model)
+        ev_thinking = str(thinking or eff_cfg.get("default_execution_thinking") or ev_thinking)
+
+    bg_max_chars = int(eff_cfg.get("bg_dispatch_max_chars", 4000) or 4000)
+
+    # Tier B: Everyday Web Gemini
+    if (
+        norm_tier == "everyday"
+        and "everyday" in predispatch_tiers
+        and len(text) <= bg_max_chars
+        and not resolved_files
+        and not has_local_hint
+    ):
+        return {
+            "dispatch": True,
+            "tier": "everyday",
+            "pool": "web-gemini",
+            "mode": "auto",
+            "model": ev_model,
+            "thinking": ev_thinking,
+            "task_type": eff_task_type,
+            "files": [],
+            "preset": None,
+            "compact": compact_default,
+            "reason": "everyday_web_predispatch",
+        }
+
+    # Tier C: Smart Research & Heavy Explicit Pre-Dispatch
+    if "research" in predispatch_tiers or "heavy_explicit" in predispatch_tiers:
+        if (
+            "research" in predispatch_tiers
+            and not resolved_files
+            and not has_local_hint
+            and not has_mutation_intent
+            and len(text) <= 12000
+        ):
+            r_model = str(model or (eff_cfg.get("default_heavy_model") if repo_planning else ev_model) or "4 Hydrogen")
+            r_thinking = str(thinking or (eff_cfg.get("default_heavy_thinking") if repo_planning else ev_thinking) or "High")
+            r_task_type = "architecture" if (repo_planning or eff_task_type == "architecture") else eff_task_type
+            return {
+                "dispatch": True,
+                "tier": "research",
+                "pool": "web-gemini",
+                "mode": "auto",
+                "model": r_model,
+                "thinking": r_thinking,
+                "task_type": r_task_type,
+                "files": [],
+                "preset": ("wish-plan" if r_task_type == "architecture" else None),
+                "compact": compact_default,
+                "reason": "research_self_contained_predispatch",
+            }
+
+        if (
+            "heavy_explicit" in predispatch_tiers
+            and len(resolved_files) >= 1
+            and not has_mutation_intent
+        ):
+            # Ensure prompt doesn't mention unresolved file names alongside the resolved ones
+            mentioned_files = {
+                m.group(0).strip().lstrip("./")
+                for m in _LOCAL_CONTEXT_FILE_EXT_RE.finditer(scan_text)
+            }
+            resolved_basenames = {Path(f).name for f in resolved_files}
+            resolved_set = set(resolved_files)
+            unresolved = [
+                mf for mf in mentioned_files
+                if mf not in resolved_set and Path(mf).name not in resolved_basenames
+            ]
+            if not unresolved:
+                h_model = str(model or eff_cfg.get("default_heavy_model") or "4 Neon")
+                h_thinking = str(thinking or eff_cfg.get("default_heavy_thinking") or "XHigh")
+                h_task_type = str(task_type or ("architecture" if repo_planning else "research"))
+                return {
+                    "dispatch": True,
+                    "tier": "heavy_explicit",
+                    "pool": "web-gemini",
+                    "mode": "auto",
+                    "model": h_model,
+                    "thinking": h_thinking,
+                    "task_type": h_task_type,
+                    "files": resolved_files,
+                    "preset": ("wish-audit" if h_task_type == "blind-audit" else None),
+                    "compact": compact_default,
+                    "reason": "heavy_explicit_files_predispatch",
+                }
+
+    if has_mutation_intent:
+        return {"dispatch": False, "tier": None, "pool": None, "files": resolved_files, "reason": "mutation_intent"}
+    if has_local_hint:
+        return {"dispatch": False, "tier": None, "pool": None, "files": resolved_files, "reason": "references_local_context"}
+    if len(text) > bg_max_chars:
+        return {"dispatch": False, "tier": None, "pool": None, "files": resolved_files, "reason": "exceeds_max_chars"}
+    return {"dispatch": False, "tier": None, "pool": None, "files": resolved_files, "reason": "not_eligible"}
 
 
 def _compute_prompt_hash(prompt: str, task_type: str, model: str, thinking: str) -> str:
@@ -1738,6 +2297,11 @@ def spawn_background_job(
     session_hash: Optional[str] = None,
     offload_id: Optional[str] = None,
     attempt_id: Optional[str] = None,
+    preset: Optional[str] = None,
+    compact: Optional[bool] = None,
+    account_url: Optional[str] = None,
+    pool: Optional[str] = None,
+    account_index: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Create a persistent job record and spawn a detached background worker (<5ms)."""
     cfg = load_autopilot_config()
@@ -1750,6 +2314,10 @@ def spawn_background_job(
         thinking=thinking,
         source=source,
     )
+    eff_preset = str(preset).strip() if preset and str(preset).strip() else None
+    eff_compact = bool(cfg.get("compact_output_default", True)) if compact is None else bool(compact)
+    eff_account_url = str(account_url).strip() if account_url and str(account_url).strip() else None
+    eff_pool = str(pool).strip() if pool and str(pool).strip() else ("local-llm" if mode == "local-llm" else None)
     policy_no_launch = effective_no_launch(cfg=cfg)
     eff_no_launch = (bool(no_launch) or policy_no_launch) if no_launch is not None else policy_no_launch
     eff_reuse_existing = (bool(reuse_existing) or eff_no_launch) if reuse_existing is not None else eff_no_launch
@@ -1825,6 +2393,11 @@ def spawn_background_job(
             "timeout_source": timeout_source,
             "reuse_existing": eff_reuse_existing,
             "no_launch": eff_no_launch,
+            "preset": eff_preset,
+            "compact": eff_compact,
+            "account_url": eff_account_url,
+            "pool": eff_pool,
+            "account_index": account_index,
             "prompt": prompt,
             "prompt_chars": len(prompt),
             "prompt_hash": prompt_hash,
@@ -1911,7 +2484,12 @@ def spawn_background_job(
         "pid": proc.pid,
         "model": eff_model,
         "thinking": eff_thinking,
+        "mode": mode,
         "source": source,
+        "preset": eff_preset,
+        "compact": eff_compact,
+        "pool": eff_pool,
+        "account_url": eff_account_url,
     }
 
 
@@ -1920,6 +2498,7 @@ def wait_job(
     *,
     timeout_s: float = 120.0,
     poll_interval: float = 0.2,
+    include_full_text: bool = False,
 ) -> Dict[str, Any]:
     """Wait until a background job reaches terminal state or timeout expires."""
     start = time.monotonic()
@@ -1980,6 +2559,22 @@ def wait_job(
         last = job
         status = str(job.get("status") or "")
         if status in ("done", "error", "cancelled"):
+            raw_result_text = job.get("result_text")
+            res_path = job.get("result_path")
+            out_result_text = raw_result_text
+            compaction_meta: Optional[Dict[str, Any]] = None
+            if status == "done" and not include_full_text and isinstance(raw_result_text, str):
+                cfg = load_autopilot_config()
+                rmode = str(cfg.get("reingest_mode") or "structured_digest").strip().lower()
+                rmax = int(cfg.get("reingest_max_chars") or 6000)
+                if rmode != "full" and len(raw_result_text) > rmax:
+                    compaction_meta = compact_result_for_reingest(
+                        raw_result_text,
+                        result_path=str(res_path) if res_path else None,
+                        max_chars=rmax,
+                        mode=rmode,
+                    )
+                    out_result_text = compaction_meta["text"]
             out: Dict[str, Any] = {
                 "ok": status == "done",
                 "job_id": job_id,
@@ -1989,12 +2584,25 @@ def wait_job(
                 "model": job.get("model"),
                 "thinking": job.get("thinking"),
                 "elapsed_ms": job.get("elapsed_ms"),
-                "result_path": job.get("result_path"),
-                "result_text": job.get("result_text"),
+                "result_path": res_path,
+                "result_text": out_result_text,
                 "usage_tokens": job.get("usage_tokens"),
                 "chat_url": job.get("chat_url"),
                 "error": job.get("error"),
             }
+            if job.get("pool") is not None:
+                out["pool"] = job.get("pool")
+            if job.get("account_index") is not None:
+                out["account_index"] = job.get("account_index")
+            if job.get("cascade_hops") is not None:
+                out["cascade_hops"] = job.get("cascade_hops")
+            if job.get("preset") is not None:
+                out["preset"] = job.get("preset")
+            if compaction_meta and compaction_meta.get("compacted"):
+                out["reingest_compacted"] = True
+                out["reingest_original_chars"] = compaction_meta.get("original_chars")
+                out["reingest_compacted_chars"] = compaction_meta.get("compacted_chars")
+                out["reingest_saved_chars"] = compaction_meta.get("saved_chars")
             if job.get("partial_chars") is not None:
                 out["partial_chars"] = job.get("partial_chars")
             if job.get("partial_path"):
@@ -2138,9 +2746,17 @@ def _execute_worker_job(job_id: str) -> int:
                 tool_mode="",
                 timeout=eff_timeout,
                 cdp_url=bridge.DEFAULT_CDP_URL,
-                llm_url=bridge.DEFAULT_LLM_URL,
-                llm_model=bridge.DEFAULT_LLM_MODEL,
-                gem_url=None,
+                llm_url=str(cfg.get("local_llm_url") or bridge.DEFAULT_LLM_URL),
+                llm_model=str(cfg.get("local_llm_model") or bridge.DEFAULT_LLM_MODEL),
+                gem_url=job.get("account_url") or None,
+                account_url=job.get("account_url") or None,
+                preset=job.get("preset") or None,
+                compact=(
+                    bool(job.get("compact"))
+                    if job.get("compact") is not None
+                    else bool(cfg.get("compact_output_default", True))
+                ),
+                full_stdout=False,
                 reuse_existing=eff_reuse_existing,
                 no_launch=eff_no_launch,
                 attach_existing=False,
@@ -2207,6 +2823,25 @@ def _execute_worker_job(job_id: str) -> int:
                 if res.get("queue_wait_ms") is not None:
                     try:
                         rec["queue_wait_ms"] = int(round(float(res["queue_wait_ms"])))
+                    except (TypeError, ValueError):
+                        pass
+                if res.get("pool") is not None:
+                    rec["pool"] = str(res["pool"])
+                if res.get("account_index") is not None:
+                    try:
+                        rec["account_index"] = int(res["account_index"])
+                    except (TypeError, ValueError):
+                        pass
+                if res.get("cascade_hops") is not None:
+                    try:
+                        rec["cascade_hops"] = int(res["cascade_hops"])
+                    except (TypeError, ValueError):
+                        pass
+                if res.get("preset") is not None and not rec.get("preset"):
+                    rec["preset"] = str(res["preset"])
+                if res.get("reingest_saved_tokens_est") is not None:
+                    try:
+                        rec["reingest_saved_tokens_est"] = int(res["reingest_saved_tokens_est"])
                     except (TypeError, ValueError):
                         pass
 
@@ -2330,6 +2965,12 @@ def _emit_worker_correlation(
                 call_kwargs["slot_id"] = int(job["slot_id"])
             if job.get("queue_wait_ms") is not None and (accepts_var_kw or "queue_wait_ms" in params):
                 call_kwargs["queue_wait_ms"] = int(round(float(job["queue_wait_ms"])))
+            for opt_key in ("pool", "preset"):
+                if job.get(opt_key) is not None and (accepts_var_kw or opt_key in params):
+                    call_kwargs[opt_key] = str(job[opt_key])
+            for int_key in ("account_index", "cascade_hops", "reingest_saved_tokens_est"):
+                if job.get(int_key) is not None and (accepts_var_kw or int_key in params):
+                    call_kwargs[int_key] = int(job[int_key])
         except (TypeError, ValueError):
             pass
         analytics.record_bridge_run_event(b_root, **call_kwargs)
@@ -2529,6 +3170,115 @@ def autopilot_status(*, bridge_root: Optional[str] = None) -> Dict[str, Any]:
         "active_jobs": active_jobs,
         "recent_jobs_count": len(recent_jobs),
         "today": today_summary,
+        "local_llm_auto": bool(cfg.get("local_llm_auto", True)),
+        "compact_output_default": bool(cfg.get("compact_output_default", True)),
+        "reingest_mode": cfg.get("reingest_mode", "structured_digest"),
+        "reingest_max_chars": int(cfg.get("reingest_max_chars", 6000)),
+        "predispatch_tiers": list(cfg.get("predispatch_tiers", list(VALID_PREDISPATCH_TIERS))),
+    }
+
+
+def autopilot_pools(*, bridge_root: Optional[str] = None, allow_live_probe: bool = True) -> Dict[str, Any]:
+    """Return live multi-pool readiness: Local :11435, Web Gemini accounts, HTTP API, Warm Pool."""
+    cfg = load_autopilot_config()
+    b_root = _resolve_bridge_root_path(Path(bridge_root) if bridge_root else None)
+    pr = _try_import_pool_router()
+
+    llm_url = str(cfg.get("local_llm_url") or DEFAULT_AUTOPILOT_CONFIG["local_llm_url"]).strip()
+    ttl_s = float(cfg.get("local_llm_health_ttl_s", 30) or 30)
+    if pr is not None and hasattr(pr, "probe_local_llm_cached"):
+        try:
+            local_ok, local_info = pr.probe_local_llm_cached(
+                llm_url=llm_url,
+                ttl_s=ttl_s,
+                allow_live_probe=allow_live_probe,
+            )
+        except Exception as exc:
+            local_ok, local_info = False, {"healthy": False, "error": type(exc).__name__}
+    else:
+        local_ok, local_info = read_local_llm_health_cached(cfg=cfg)
+        if not local_ok and allow_live_probe:
+            # Pure-stdlib loopback TCP check if pool_router not yet merged
+            m_port = re.match(r"^https?://(?:127\.0\.0\.1|localhost):(\d+)", llm_url, re.I)
+            if m_port:
+                local_ok = _tcp_connect_loopback_fast(int(m_port.group(1)), 0.15)
+                local_info = dict(local_info)
+                local_info["healthy"] = local_ok
+                local_info["tcp_reachable"] = local_ok
+
+    if pr is not None and hasattr(pr, "get_account_pool_status"):
+        try:
+            accounts_info = pr.get_account_pool_status(b_root, cfg=cfg)
+        except Exception as exc:
+            accounts_info = {"error": type(exc).__name__, "accounts": []}
+    else:
+        raw_urls = list(cfg.get("gemini_account_urls") or [])
+        for idx in cfg.get("gemini_account_indices") or []:
+            u = f"https://gemini.google.com/u/{idx}/app"
+            if u not in raw_urls:
+                raw_urls.append(u)
+        if not raw_urls:
+            raw_urls = ["https://gemini.google.com/app"]
+        accounts_info = {
+            "configured_urls": raw_urls,
+            "account_count": len(raw_urls),
+            "per_account_max_tabs": int(cfg.get("per_account_max_tabs", 3)),
+            "per_account_max_heavy_tabs": int(cfg.get("per_account_max_heavy_tabs", 2)),
+            "cooldown_s": int(cfg.get("account_rate_limit_cooldown_s", 900)),
+            "slots": get_browser_slot_pool_status(
+                bridge_root=b_root,
+                max_slots=cfg.get("max_parallel_tabs"),
+                max_heavy_slots=cfg.get("max_heavy_tabs"),
+            ),
+        }
+
+    if pr is not None and hasattr(pr, "check_http_api_available"):
+        try:
+            api_ok, api_info = pr.check_http_api_available(cfg=cfg)
+        except Exception as exc:
+            api_ok, api_info = False, {"available": False, "error": type(exc).__name__}
+    else:
+        key_env = str(cfg.get("api_pool_key_env") or "AGY_GEMINI_API_KEY").strip() or "AGY_GEMINI_API_KEY"
+        has_key = bool(os.environ.get(key_env, "").strip())
+        api_enabled = bool(cfg.get("api_pool_enabled", False))
+        api_ok = api_enabled and has_key
+        api_info = {
+            "enabled": api_enabled,
+            "available": api_ok,
+            "key_env": key_env,
+            "key_present": has_key,
+            "model": str(cfg.get("api_pool_model") or "gemini-2.5-pro"),
+            "base_url": str(cfg.get("api_pool_base_url") or ""),
+        }
+
+    daemon_alive, daemon_info = probe_warm_daemon(want_status=True, timeout_s=0.30)
+    chrome_ready, chrome_info = probe_existing_chrome_ready(timeout_s=0.05, cfg=cfg, bridge_root=b_root)
+
+    return {
+        "ok": True,
+        "version": AUTOPILOT_VERSION,
+        "bridge_root": str(b_root),
+        "local_llm": {
+            "auto": bool(cfg.get("local_llm_auto", True)),
+            "healthy": bool(local_ok),
+            "url": llm_url,
+            "model": str(cfg.get("local_llm_model") or DEFAULT_AUTOPILOT_CONFIG["local_llm_model"]),
+            "max_chars": int(cfg.get("local_llm_max_chars", 6000)),
+            "detail": local_info,
+        },
+        "web_gemini": {
+            "browser_policy": cfg.get("browser_policy", DEFAULT_BROWSER_POLICY),
+            "chrome_ready": bool(chrome_ready),
+            "chrome_detail": chrome_info,
+            "model_cascade_enabled": bool(cfg.get("model_cascade_enabled", True)),
+            "allow_local_heavy_fallback": bool(cfg.get("allow_local_heavy_fallback", False)),
+            "accounts": accounts_info,
+        },
+        "http_api": {
+            "available": bool(api_ok),
+            **{k: v for k, v in api_info.items() if k != "api_key"},
+        },
+        "warm_pool": daemon_info if daemon_alive else {"running": False, "socket_path": str(resolve_relay_socket_path())},
     }
 
 
