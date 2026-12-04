@@ -1,6 +1,6 @@
 # agy-gemini-bridge
 
-[![Release](https://img.shields.io/badge/release-v2.9.1-blue.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.10.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB.svg)](https://www.python.org/)
 [![Platform: Linux | macOS](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)](#8-cross-platform-support-linux--macos)
@@ -211,7 +211,7 @@ flowchart TD
     NEON --> POLICY{"Check browser_policy"}
     HYDRO --> POLICY
     CARBON --> POLICY
-    POLICY -- "existing-only / existing-first" --> NUDGE["Nudge-Only PreInvocation - Zero background Chrome spawn"]
+    POLICY -- "existing-only / existing-first (default)" --> NUDGE["Nudge-Only PreInvocation - Optional existing_attached_bg_dispatch if enabled"]
     POLICY -- "warm-pool + live daemon + safe everyday" --> BG["Speculative background pre-dispatch via WarmPoolDaemon"]
 ```
 
@@ -332,7 +332,7 @@ For AGY CLI skill auto-discovery (`~/.agents/skills`), **`agy >= 1.5.16`** is re
 
 | MCP Tool Name | Purpose | Key Parameters |
 | :--- | :--- | :--- |
-| `mcp_agy-gemini-bridge_bridge_autopilot` | Control Autopilot, guard mode, warm pool, sensitivity & browser policy | `action` (`on`, `off`, `status`, `enforce`, `advisory`, `sensitivity`, `daemon_start`, `daemon_stop`, `daemon_reset`), `everyday`, `background_dispatch`, `warm_daemon`, `browser_policy`, `trigger_sensitivity`, `stop_daemon` |
+| `mcp_agy-gemini-bridge_bridge_autopilot` | Control Autopilot, guard mode, warm pool, sensitivity & browser policy | `action` (`on`, `off`, `status`, `hybrid`, `enforce`, `advisory`, `sensitivity`, `daemon_start`, `daemon_stop`, `daemon_reset`), `everyday`, `background_dispatch`, `warm_daemon`, `existing_attached_bg_dispatch`, `browser_policy`, `trigger_sensitivity`, `stop_daemon` |
 | `mcp_agy-gemini-bridge_bridge_run` | Offload prompt/files/diff to Web Gemini or `:11435` | `prompt` *(required)*, `title`, `task_type` (`research`, `architecture`, `blind-audit`, `data-analysis`, `design-canvas`, `content-draft`), `project`, `files`, `diff`, `from_brain`, `model`, `thinking`, `mode`, `transport`, `background`, `reuse_existing`, `no_launch`, `timeout_seconds`, `trigger_id`, `decision_id`, `role` |
 | `mcp_agy-gemini-bridge_bridge_jobs` | Inspect, wait on, or cancel async jobs; export brain handoff | `action` (`list`, `status`, `wait`, `cancel`, `handoff`), `job_id`, `status_filter`, `limit`, `timeout_seconds`, `from_brain`, `project`, `out_path` |
 | `mcp_agy-gemini-bridge_bridge_usage` | Query invocations, token spend, `1x`/`4x` savings & funnel | `days` (`14` default, `0` = all-time), `today`, `model`, `channel`, `task_type`, `include_synthetic`, `format` (`summary` \| `json`) |
@@ -351,18 +351,18 @@ So the three coexistence initiators are: **user-explicit** (user types "bridge")
 
 ### Slash Commands
 
-- `/bridge` or `/agy-gemini-bridge` (`on`, `off`, `enforce`, `status`, `usage`, `jobs`, `handoff`, or `<prompt>`): Dispatches a single native eager MCP call without chaining redundant parallel status calls.
+- `/bridge` or `/agy-gemini-bridge` (`on`, `off`, `hybrid`, `enforce`, `status`, `usage`, `jobs`, `handoff`, or `<prompt>`): Dispatches a single native eager MCP call without chaining redundant parallel status calls.
 - `/bridge-usage` (`today`, `<days>`, `all`, `json`): Immediately calls `mcp_agy-gemini-bridge_bridge_usage` to render terminal telemetry.
 
-### 5-Hook Lifecycle (`plugins/agy-gemini-bridge/hooks.json` -> `agy_guard.py`)
+### 5-Hook Lifecycle (`plugins/agy-gemini-bridge/hooks.json` -> `agy_guard.py`, v2.10.0)
 
 | Hook Event | Timeout | Behavior |
 | :--- | ---: | :--- |
 | `SessionStart` | `3s` | Probes `DevToolsActivePort`, `browser-harness`, `ego-browser`, `rclone`, and `:11435` into per-workspace `env_<hash>.json` (using zero-`Popen` native `libSystem`/`libproc` on macOS); optionally warms pool under `warm-pool` policy and injects autopilot status banner |
-| `PreInvocation` | `3s` | Evaluates the Trigger Engine classifier with a single-I/O session read-pressure check; injects a role-aware nudge (`existing-only`/`existing-first` stay strictly nudge-only) or speculative pre-dispatch (`warm-pool` only); logs funnel telemetry |
-| `PreToolUse` | `3s` | Deduplicates normalized read paths across tool aliases (`read_file`, `Read`, `mcp_agy-fast_fast_read_slices`, `view_file`); enforces configured `advisory` / `enforce` read budgets during `repo_planning` or sustained large-file reading |
-| `PostToolUse` | `3s` | Tracks `run_command`/`Bash` and `bridge_run`/`bridge_jobs` MCP completions, marks episodes `in_progress` or `collected` when reading `03_ARCHIVE/<taskId>/<taskId>.result.md`, and delivers any pending post-tool soft nudge |
-| `Stop` | `4s` | Audits session state (`collected`, `pack_or_relay_uncollected`, or `not_applicable`) and logs `stop_audit` funnel telemetry |
+| `PreInvocation` | `3s` | Evaluates the v2.10.0 Smart Trigger Engine (zero `everyday` -> `heavy` siphoning, `>= 2`-file `local_multi_doc`, pasted stacktraces/CI logs, PR diff reviews, engineering test/script drafting, deduplicated non-nudged telemetry) with a single-I/O session read-pressure check; injects strengthened 2-step / 1-step role-aware nudges (`existing-only`/`existing-first` stay nudge-only unless opt-in `existing_attached_bg_dispatch=true` verifies attached Chrome + free slot) or speculative pre-dispatch (`warm-pool`) |
+| `PreToolUse` | `3s` | Deduplicates normalized read paths across tool aliases (`read_file`, `Read`, `mcp_agy-fast_fast_read_slices`, `view_file`); auto-expires stale `in_progress` locks after `900s` TTL; enforces `advisory`, `hybrid` (non-blocking prompt nudges + strict hard-blocking above `3` large files or `2,000` lines / `100 KiB`), or `enforce` read budgets |
+| `PostToolUse` | `3s` | Tracks `run_command`/`Bash`, search tools (`0.5x` soft-budget tracking for `>= 8 KiB` outputs), and `bridge_run`/`bridge_jobs` (`status`/`collect`/`result`/`get`) or CLI `jobs wait|collect` completions; marks episodes `in_progress` or `collected` across `03_ARCHIVE/*.result.md` and `02_OUTBOX/*.result.md` without false `"Error:"` body substring failures |
+| `Stop` | `4s` | Audits session state (`collected`, `background_in_flight` [excluded from uncollected failure rate], `pack_or_relay_uncollected`, or `not_applicable`) and logs `stop_audit` funnel telemetry |
 
 ---
 
@@ -373,7 +373,7 @@ So the three coexistence initiators are: **user-explicit** (user types "bridge")
 ```bash
 ./install.sh [OPTIONS]
   --prefix <dir>              Install agy-bridge & bridge-usage symlinks into <dir>/bin (default: ~/.local)
-  --mode <mode>               Guard mode: advisory | shadow | enforce | off (default: advisory)
+  --mode <mode>               Guard mode: advisory | hybrid | shadow | enforce | off (default: advisory)
   --browser-policy <policy>   auto | existing-only | existing-first | warm-pool (default: auto)
   --legacy-skill              Also symlink ~/.gemini/config/skills/agy-gemini-bridge
   --systemd                   Install & enable systemd --user units (Linux only)
@@ -406,13 +406,13 @@ Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--rem
 | `ask` | Fast Path | Ergonomic alias for `run` with identical fast-path sanitize, relay, archive, and scoped lease handling |
 | `fanout` | Fast Path | Parallel batch execution across warm pool tabs with per-task scoped leases (`--specs`, `--concurrency`, `--mode`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
 | `daemon` | Fast Path | Manage persistent `WarmPoolDaemon` (`start`, `status`, `stop`, `reset`) |
-| `autopilot` | Autopilot | Toggle persistent background autopilot (`on`, `off`, `status`, `--mode`, `--no-warm`, `--stop-daemon`) |
+| `autopilot` | Autopilot | Toggle persistent background autopilot (`on`, `off`, `status`, `--mode advisory|hybrid|enforce|shadow`, `--no-warm`, `--stop-daemon`) |
 | `jobs` | Autopilot | Inspect, wait for, or cancel async background jobs (`list`, `status`, `wait`, `cancel`, `--job-id`, `--timeout`) |
 | `handoff` | Session Bridge | Extract sanitized `<= 24 KiB` `HANDOFF.md` from Antigravity brain session (`--from-brain`, `--project`, `--out`) |
 | `usage` | Telemetry | Query invocations, Bridge token spend, `1x`/`4x` AGY savings, latency & auto-trigger funnel (`--days`, `--today`, `--model`, `--channel`, `--include-synthetic`, `--json`) |
 | `analytics` | Telemetry | Generate Before/After JSON, Markdown, Zero-CDN HTML dashboard (`--html-out`), and X-thread drafts (`--days`, `--format`, `--refresh`, `--init-baseline`) |
 | `stats` | Telemetry | Print `MANIFEST.json` cumulative offloaded tasks and token savings summary |
-| `guard` | Guard Ops | Manage `agy-guard`: `status`, `funnel`, `mode`, `browser-policy`, `sensitivity`, `everyday`, `install`, `uninstall`, `doctor`, `test-prompt`, `reset-env` |
+| `guard` | Guard Ops | Manage `agy-guard`: `status`, `funnel`, `mode <off|shadow|advisory|hybrid|enforce>`, `browser-policy`, `sensitivity`, `everyday`, `install`, `uninstall`, `doctor`, `test-prompt`, `reset-env` |
 | `browser` | Browser | Inspect, authorize Chrome 147+ (`connect --wait-allow 60`), or manage isolated `:9222` Chrome (`start`, `status`, `connect`, `stop`, `--devtools-active-port-file`, `--cdp-url`) |
 | `init` | Relay Bus | Initialize 7-folder bus locally and optionally on Drive |
 | `status` | Relay Bus | Inspect `LEASE.json`, `MANIFEST.json`, `01_INBOX/`, and `02_OUTBOX/` |
@@ -443,6 +443,7 @@ Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--rem
   "everyday_auto": true,
   "background_dispatch": true,
   "auto_warm_daemon": false,
+  "existing_attached_bg_dispatch": false,
   "default_everyday_model": "4 Hydrogen",
   "default_everyday_thinking": "High",
   "default_execution_model": "4 Hydrogen",
@@ -473,7 +474,7 @@ Global flags accepted before or after subcommands: `--bridge-root <dir>`, `--rem
 | `AGY_GEMINI_BRIDGE_ROOT` / `AGY_BRIDGE_ROOT` | Override local `bridge_work` root (`AGY_GEMINI_BRIDGE_ROOT` takes precedence) |
 | `AGY_GEMINI_BRIDGE_REMOTE` | Override `rclone` remote (default `gdrive:AGY_GEMINI_BRIDGE`) |
 | `AGY_BRIDGE_TELEMETRY_DIR` | Override telemetry directory (default `<bridge_root>.parent/telemetry`; `AGY_BRIDGE_DEFAULT_TELEMETRY_DIR` sets fallback when unset) |
-| `AGY_BRIDGE_GUARD_MODE` | Override `guard.json` mode (`off`, `shadow`, `advisory`, `enforce`) |
+| `AGY_BRIDGE_GUARD_MODE` | Override `guard.json` mode (`off`, `shadow`, `advisory`, `hybrid`, `enforce`) |
 | `AGY_BRIDGE_BROWSER_POLICY` | Override `browser_policy` (`existing-only`, `existing-first`, `warm-pool`) |
 | `AGY_BRIDGE_TRIGGER_SENSITIVITY` | Override `trigger_sensitivity` (`conservative`, `balanced`, `proactive`) |
 | `AGY_BRIDGE_MAX_PARALLEL_TABS` | Override `max_parallel_tabs` slot pool size (`1..8`, default `6`) |
