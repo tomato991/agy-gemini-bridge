@@ -3662,6 +3662,86 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
             self.assertIsInstance(bundle_res["elapsed_ms"], int)
             self.assertGreaterEqual(bundle_res["elapsed_ms"], 0)
 
+    def test_fast_run_collect_telemetry_uses_full_inbox_token_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge"
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            payload_text = "def payload():\n    return 'ok'\n" * 4000
+            (repo / "payload.py").write_text(payload_text, encoding="utf-8")
+            telemetry_dir = Path(tmp) / "telemetry"
+            self.assertGreater(len(payload_text.encode("utf-8")), 100_000)
+
+            self._run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+            inbox_docs: list[str] = []
+            real_build_inbox = bridge._build_inbox_document
+
+            def _capture_inbox_document(**kwargs):
+                doc = real_build_inbox(**kwargs)
+                inbox_docs.append(doc)
+                return doc
+
+            def fake_harness(**kwargs):
+                return {
+                    "result_md": f"# Result: {kwargs['task_id']}\n\nBundle telemetry output.\n",
+                    "selected_model": "4 Neon",
+                    "fallback_used": False,
+                    "latency_s": 0.1,
+                }
+
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_TELEMETRY_DIR": str(telemetry_dir)}), mock.patch.object(
+                bridge, "_build_inbox_document", side_effect=_capture_inbox_document
+            ), mock.patch.object(
+                bridge.web_relay, "relay_via_browser_harness", side_effect=fake_harness
+            ):
+                res = self._run_cli([
+                    "run",
+                    "--bridge-root", str(root),
+                    "--no-sync",
+                    "--synthetic",
+                    "--type", "blind-audit",
+                    "--title", "Full inbox token accounting",
+                    "--instructions", "Review the attached payload.",
+                    "--project", str(repo),
+                    "--files", "payload.py",
+                    "--mode", "browser-harness",
+                    "--transport", "bundle",
+                ])
+
+            self.assertEqual(res["transport"], "bundle")
+            self.assertEqual(res["input_scope"], "full_inbox")
+            self.assertTrue(inbox_docs)
+            full_inbox_text = inbox_docs[-1]
+            expected_raw_bytes = len(full_inbox_text.encode("utf-8"))
+            expected_input_tokens = bridge._estimate_text_tokens(full_inbox_text)
+            expected_prompt_tokens = bridge._estimate_text_tokens("Review the attached payload.")
+            self.assertGreater(expected_raw_bytes, 100_000)
+            self.assertGreater(expected_input_tokens, 20_000)
+            self.assertEqual(res["input_tokens_est"], expected_input_tokens)
+            self.assertGreater(res["output_tokens_est"], 0)
+            self.assertEqual(res["prompt_tokens_est"], expected_prompt_tokens)
+            self.assertEqual(
+                res["bundle_tokens_est"],
+                max(0, expected_input_tokens - expected_prompt_tokens),
+            )
+
+            events_file = telemetry_dir / "offload_events.jsonl"
+            self.assertTrue(events_file.is_file())
+            events = [
+                json.loads(line)
+                for line in events_file.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            collect_events = [
+                ev for ev in events
+                if ev.get("event_type") == "collect" and ev.get("task_id") == res["task_id"]
+            ]
+            self.assertEqual(len(collect_events), 1)
+            collect = collect_events[0]
+            self.assertEqual(collect["raw_input_bytes"], expected_raw_bytes)
+            self.assertEqual(collect["raw_input_tokens_est"], expected_input_tokens)
+            self.assertEqual(collect["raw_input_tokens_est"], res["input_tokens_est"])
+
     def test_browser_policy_existing_only_blocks_ego_fallback_in_run_relay_fanout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home_dir = Path(tmp) / "home"

@@ -1355,5 +1355,94 @@ class TestGuardFunnelAndReadiness(unittest.TestCase):
             self.assertIn("4 Neon=2", md)
 
 
+class TestPureTokensAndMismatchTelemetry(unittest.TestCase):
+    def test_paired_bytes_tokens_mismatch_flag_and_pure_tokens_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            bridge_root = base / "bridge_work"
+            t_dir = base / "telemetry"
+            u_json = base / "usage.json"
+            u_md = base / "by_day.md"
+            today_str = analytics._local_today_str()
+            u_json.write_text(json.dumps({"generated_at": f"{today_str}T10:00:00+08:00", "summary": {}}), encoding="utf-8")
+            u_md.write_text(
+                "| Date | Model | Steps | Mid / Cold | Avg/Step | CacheRead | Uncached | Output | Hit% | Cost |\n"
+                "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+                "| **2026-12-02** | **当日小计** | **1000** | **10 (1.0%) / 冷2** | **100.0K** | **90,000,000** | **10,000,000** | **1,000,000** | **90.00%** | **$10.00** |\n"
+                f"| **{today_str}** | **当日小计** | **500** | **5 (1.0%) / 冷1** | **100.0K** | **45,000,000** | **5,000,000** | **500,000** | **90.00%** | **$5.00** |\n",
+                encoding="utf-8",
+            )
+            analytics.freeze_baseline(t_dir, usage_json_path=u_json, usage_by_day_md_path=u_md, force=True)
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AGY_BRIDGE_TELEMETRY_DIR", None)
+                # 1) Legacy mismatched event: 101,732 bytes vs 438 tokens
+                ev_bad = analytics.record_event(
+                    bridge_root,
+                    event_type="collect",
+                    task_id="mismatch_101k",
+                    task_type="research",
+                    channel="ego-browser",
+                    web_model="4 Neon",
+                    raw_input_bytes=101732,
+                    raw_input_tokens_est=438,
+                    condensed_result_bytes=1200,
+                    condensed_result_tokens_est=440,
+                )
+                self.assertTrue(ev_bad["telemetry_mismatch"])
+
+                # 2) Valid paired event across stages: pack (consistent) + collect (zero/smaller)
+                analytics.record_event(
+                    bridge_root,
+                    event_type="pack",
+                    task_id="paired_bundle_1",
+                    task_type="blind-audit",
+                    channel="pack",
+                    raw_input_bytes=101732,
+                    raw_input_tokens_est=28258,
+                    condensed_result_bytes=0,
+                    condensed_result_tokens_est=0,
+                    input_scope="bundle",
+                    prompt_tokens_est=438,
+                    bundle_tokens_est=27820,
+                )
+                analytics.record_event(
+                    bridge_root,
+                    event_type="collect",
+                    task_id="paired_bundle_1",
+                    task_type="blind-audit",
+                    channel="ego-browser",
+                    web_model="4 Neon",
+                    raw_input_bytes=1500,
+                    raw_input_tokens_est=438,
+                    condensed_result_bytes=1200,
+                    condensed_result_tokens_est=440,
+                    input_scope="prompt_only",
+                )
+
+            rep = analytics.build_analytics_report(
+                t_dir,
+                days=14,
+                complete_days_only=True,
+                usage_json_path=u_json,
+                usage_by_day_md_path=u_md,
+            )
+            self.assertEqual(rep["incomplete_days_excluded"], [today_str])
+            self.assertEqual(rep["offload_summary"]["telemetry_mismatches"], 1)
+            self.assertEqual(rep["offload_summary"]["unique_completed_tasks"], 2)
+            # Total input tokens = 438 + 28258 = 28696 (consistent pack paired stage kept!)
+            self.assertEqual(rep["offload_summary"]["raw_input_tokens_est"], 28696)
+            self.assertIn("new_tokens_per_1k_steps", rep["before_after"]["pre_bridge_summary"])
+
+            # Pure-Tokens defaults omit '$' unless show_cost=True
+            md_pure = analytics.render_markdown(rep)
+            self.assertNotIn("$", md_pure)
+            self.assertIn("New Tokens / 1K Steps", md_pure)
+            html_pure = analytics.render_html_dashboard(rep)
+            self.assertNotIn("$", html_pure)
+            md_cost = analytics.render_markdown(rep, show_cost=True)
+            self.assertIn("$", md_cost)
+
+
 if __name__ == "__main__":
     unittest.main()
