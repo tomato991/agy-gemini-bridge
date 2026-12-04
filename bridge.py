@@ -53,7 +53,7 @@ import relay_daemon  # noqa: E402
 import usage_report  # noqa: E402
 import web_relay  # noqa: E402
 
-BRIDGE_VERSION = "2.7.0"
+BRIDGE_VERSION = "2.9.1"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_MOUNT_DIR = Path("~/.local/share/agy-gemini-bridge/mnt")
@@ -114,7 +114,7 @@ GEM_IDLE_PLACEHOLDERS = {
     "05_CONTEXT_EXTRA.txt": "(idle - no extra context attached)\n",
 }
 
-PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v2.7.0)
+PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v2.9.1)
 
 This directory is the shared 7-folder relay bus between local Antigravity (AGY)
 and Gemini web / Gem / local sentinel execution pools.
@@ -377,8 +377,10 @@ def _env_synthetic_enabled() -> bool:
 
 
 def _effective_synthetic(flag: bool) -> bool:
+    # Pure predicate: never mutate os.environ here. Writing AGY_BRIDGE_SYNTHETIC=1
+    # into the process env would leak synthetic mode into every later real offload
+    # handled by this long-lived process (telemetry pollution).
     if flag:
-        os.environ["AGY_BRIDGE_SYNTHETIC"] = "1"
         return True
     return _env_synthetic_enabled()
 
@@ -755,6 +757,38 @@ def _estimate_text_tokens(text: str) -> int:
     if not text:
         return 0
     return max(1, len(text) // 4)
+
+
+def _extract_correlation_kwargs(args: Any) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for key in ("trigger_id", "decision_id", "session_hash", "offload_id", "attempt_id"):
+        val = getattr(args, key, None)
+        if val is not None:
+            out[key] = str(val)
+    return out
+
+
+def _add_telemetry_correlation_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--trigger-id", default=None, help="Optional trigger correlation ID")
+    subparser.add_argument("--decision-id", default=None, help="Optional guard decision correlation ID")
+    subparser.add_argument("--session-hash", default=None, help="Optional anonymized session hash")
+    subparser.add_argument("--offload-id", default=None, help="Optional offload correlation ID")
+    subparser.add_argument("--attempt-id", default=None, help="Optional attempt correlation ID")
+
+
+def _extract_slot_telemetry(meta: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    """Extract optional non-negative slot_id and queue_wait_ms from relay metadata."""
+    out: Dict[str, int] = {}
+    if not isinstance(meta, dict):
+        return out
+    for key in ("slot_id", "queue_wait_ms"):
+        val = meta.get(key)
+        if val is not None and not isinstance(val, bool):
+            try:
+                out[key] = max(0, int(val))
+            except (TypeError, ValueError):
+                pass
+    return out
 
 
 def _record_telemetry_event(bridge_root: Path, **kwargs: Any) -> Optional[Dict[str, Any]]:
@@ -1369,51 +1403,164 @@ def _enqueue_sync_job(root: Path, remote: str, ops: Sequence[Dict[str, str]]) ->
     return qpath
 
 
+_SYNC_QUEUE_INFLIGHT_NAME = "sync_queue.inflight.jsonl"
+_SYNC_QUEUE_ACK_NAME = "sync_queue.inflight.ack"
+_SYNC_QUEUE_FLUSH_LOCK_NAME = "sync_flush.lock"
+
+
+def _sync_queue_inflight_path(root: Path) -> Path:
+    return _sync_queue_path(root).with_name(_SYNC_QUEUE_INFLIGHT_NAME)
+
+
+def _sync_queue_ack_path(root: Path) -> Path:
+    return _sync_queue_path(root).with_name(_SYNC_QUEUE_ACK_NAME)
+
+
+def _sync_queue_flush_lock_path(root: Path) -> Path:
+    state_dir = _ensure_within(root, root / "00_STATE")
+    state_dir.mkdir(parents=True, exist_ok=True)
+    return _ensure_within(state_dir, state_dir / _SYNC_QUEUE_FLUSH_LOCK_NAME)
+
+
+def _sync_queue_acked_lines(ack_path: Path) -> set:
+    """Return the set of inflight line indexes recorded in the ack sidecar."""
+    acked: set = set()
+    try:
+        if ack_path.is_file():
+            for tok in ack_path.read_text(encoding="utf-8", errors="replace").split():
+                try:
+                    acked.add(int(tok))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return acked
+
+
+def _read_sync_inflight_lines(inflight_path: Path, ack_path: Path) -> List[str]:
+    """Recover the UN-acked lines of a leftover inflight file from a prior crash.
+
+    Returns lines that were claimed but not yet acknowledged (acked lines were
+    already side-effected and must not be reprocessed).
+    """
+    if not inflight_path.is_file():
+        return []
+    try:
+        lines = [ln for ln in inflight_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return []
+    acked = _sync_queue_acked_lines(ack_path)
+    return [ln for i, ln in enumerate(lines) if i not in acked]
+
+
 def _flush_sync_queue(root: Path, default_remote: str) -> Dict[str, Any]:
     qpath = _sync_queue_path(root)
-    if not qpath.is_file():
+    inflight_path = _sync_queue_inflight_path(root)
+    ack_path = _sync_queue_ack_path(root)
+
+    # Serialize concurrent flushers with a dedicated flock held for the whole
+    # flush; a concurrent flusher returns zeros immediately (non-blocking).
+    flush_lock_path = _sync_queue_flush_lock_path(root)
+    flush_lock_fh = open(flush_lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(flush_lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        flush_lock_fh.close()
         return {"processed": 0, "remaining": 0, "errors": []}
-    with _bridge_state_lock(root):
-        raw_lines = [ln for ln in qpath.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-        if not raw_lines:
+
+    try:
+        if not qpath.is_file() and not inflight_path.is_file():
             return {"processed": 0, "remaining": 0, "errors": []}
-        _atomic_write_text(qpath, "")
 
-    processed = 0
-    failed: List[str] = []
-    errors: List[str] = []
-    for raw in raw_lines:
-        try:
-            job = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        remote = resolve_remote(job.get("remote") or default_remote)
-        try:
-            for op in job.get("ops") or ():
-                kind = str(op.get("kind") or "")
-                if kind == "mkdir":
-                    _rclone_mkdir(f"{remote}/{op['dst']}")
-                elif kind == "copyto":
-                    src = Path(op["src"])
-                    if src.is_file():
-                        _rclone_copyto(str(src), f"{remote}/{op['dst']}")
-                elif kind == "copydir":
-                    src = Path(op["src"])
-                    if src.is_dir():
-                        _rclone_copy_dir(src, f"{remote}/{op['dst']}")
-                elif kind == "delete":
-                    _rclone_delete_if_exists(f"{remote}/{op['dst']}")
-            processed += 1
-        except Exception as exc:
-            failed.append(raw)
-            errors.append(str(exc))
-
-    if failed:
+        # Claim the queue atomically (WAL): recover any leftover inflight lines
+        # from a previous crash, then os.replace the queue to the inflight file.
         with _bridge_state_lock(root):
-            existing = qpath.read_text(encoding="utf-8", errors="replace") if qpath.is_file() else ""
-            combined = "\n".join(failed) + "\n" + existing
-            _atomic_write_text(qpath, combined)
-    return {"processed": processed, "remaining": len(failed), "errors": errors}
+            recovered = _read_sync_inflight_lines(inflight_path, ack_path)
+            try:
+                ack_path.unlink()
+            except OSError:
+                pass
+            try:
+                inflight_path.unlink()
+            except OSError:
+                pass
+            queued: List[str] = []
+            if qpath.is_file():
+                queued = [ln for ln in qpath.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            raw_lines = recovered + queued
+            if not raw_lines:
+                return {"processed": 0, "remaining": 0, "errors": []}
+            _atomic_write_text(inflight_path, "\n".join(raw_lines) + "\n")
+            _atomic_write_text(qpath, "")
+
+        processed = 0
+        failed: List[str] = []
+        errors: List[str] = []
+        acked_count = 0
+        for idx, raw in enumerate(raw_lines):
+            try:
+                job = json.loads(raw)
+            except json.JSONDecodeError:
+                _append_sync_ack(ack_path, idx)
+                acked_count += 1
+                continue
+            remote = resolve_remote(job.get("remote") or default_remote)
+            try:
+                for op in job.get("ops") or ():
+                    kind = str(op.get("kind") or "")
+                    if kind == "mkdir":
+                        _rclone_mkdir(f"{remote}/{op['dst']}")
+                    elif kind == "copyto":
+                        src = Path(op["src"])
+                        if src.is_file():
+                            _rclone_copyto(str(src), f"{remote}/{op['dst']}")
+                    elif kind == "copydir":
+                        src = Path(op["src"])
+                        if src.is_dir():
+                            _rclone_copy_dir(src, f"{remote}/{op['dst']}")
+                    elif kind == "delete":
+                        _rclone_delete_if_exists(f"{remote}/{op['dst']}")
+                processed += 1
+                _append_sync_ack(ack_path, idx)
+                acked_count += 1
+            except Exception as exc:
+                failed.append(raw)
+                errors.append(str(exc))
+
+        if failed:
+            with _bridge_state_lock(root):
+                existing = qpath.read_text(encoding="utf-8", errors="replace") if qpath.is_file() else ""
+                combined = "\n".join(failed) + "\n" + existing
+                _atomic_write_text(qpath, combined)
+            _sync_queue_cleanup(inflight_path, ack_path)
+            return {"processed": processed, "remaining": len(failed), "errors": errors}
+
+        _sync_queue_cleanup(inflight_path, ack_path)
+        return {"processed": processed, "remaining": 0, "errors": errors}
+    finally:
+        try:
+            fcntl.flock(flush_lock_fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        flush_lock_fh.close()
+
+
+def _append_sync_ack(ack_path: Path, idx: int) -> None:
+    try:
+        with open(ack_path, "a", encoding="utf-8") as fh:
+            fh.write(f"{idx}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    except OSError:
+        pass
+
+
+def _sync_queue_cleanup(inflight_path: Path, ack_path: Path) -> None:
+    for p in (inflight_path, ack_path):
+        try:
+            p.unlink()
+        except OSError:
+            pass
 
 
 def build_inline_attachment_fallback(
@@ -1541,27 +1688,31 @@ def _resolve_relay_snapshot_path(
     root: Path,
     task_id: str,
     inbox_meta: Dict[str, Any],
+    *,
+    snapshots_root: Optional[Path] = None,
+    prefer_gem_slots: bool = True,
 ) -> Optional[Path]:
     """Return path to sanitized snapshot attachment (.txt slot if active, else SNAPSHOT.md)."""
-    slots_dir = root / "06_GEM_SLOTS"
-    active_task_slot = slots_dir / "02_ACTIVE_TASK.txt"
-    code_slot = slots_dir / "03_CODE_SNAPSHOT.txt"
-    if active_task_slot.is_file() and code_slot.is_file():
-        try:
-            active_txt = active_task_slot.read_text(encoding="utf-8", errors="replace")
-            snap_txt = code_slot.read_text(encoding="utf-8", errors="replace")
-            if (
-                task_id in active_txt
-                and snap_txt.strip()
-                and snap_txt != GEM_IDLE_PLACEHOLDERS["03_CODE_SNAPSHOT.txt"]
-            ):
-                return code_slot
-        except OSError:
-            pass
+    if prefer_gem_slots:
+        slots_dir = root / "06_GEM_SLOTS"
+        active_task_slot = slots_dir / "02_ACTIVE_TASK.txt"
+        code_slot = slots_dir / "03_CODE_SNAPSHOT.txt"
+        if active_task_slot.is_file() and code_slot.is_file():
+            try:
+                active_txt = active_task_slot.read_text(encoding="utf-8", errors="replace")
+                snap_txt = code_slot.read_text(encoding="utf-8", errors="replace")
+                if (
+                    task_id in active_txt
+                    and snap_txt.strip()
+                    and snap_txt != GEM_IDLE_PLACEHOLDERS["03_CODE_SNAPSHOT.txt"]
+                ):
+                    return code_slot
+            except OSError:
+                pass
 
     repo_name = inbox_meta.get("repo")
     if isinstance(repo_name, str) and repo_name.strip():
-        snaps_base = root / "04_SNAPSHOTS"
+        snaps_base = snapshots_root if snapshots_root is not None else (root / "04_SNAPSHOTS")
         safe_repo = re.sub(r"[^A-Za-z0-9._-]+", "_", repo_name.strip()).strip("_")
         if safe_repo:
             candidate = snaps_base / safe_repo / "SNAPSHOT.md"
@@ -1621,7 +1772,7 @@ def _relay_via_browser_harness(
             call_kwargs["tool_mode"] = tool_mode
         if assets_out_dir is not None:
             call_kwargs["assets_out_dir"] = assets_out_dir
-        res = web_relay.relay_via_browser_harness(**call_kwargs)
+        res = dict(web_relay.relay_via_browser_harness(**call_kwargs) or {})
     except web_relay.WebRelayError as exc:
         _raise_relay_error(exc)
 
@@ -1714,6 +1865,8 @@ def _prepare_browser_relay_payload(
     sync_repo: Optional[str] = None,
     allow_dirty: bool = False,
     bundle_tmp_dir: Optional[Path] = None,
+    snapshots_root: Optional[Path] = None,
+    prefer_gem_slots: bool = True,
 ) -> Dict[str, Any]:
     """Resolve task_text + attachments cleanly across compat, inline, bundle, and github-mcp."""
     norm_transport = (transport or "compat").strip().lower()
@@ -1755,7 +1908,13 @@ def _prepare_browser_relay_payload(
             "repo_info": repo_info,
         }
 
-    snapshot_path = _resolve_relay_snapshot_path(root, task_id, inbox_meta)
+    snapshot_path = _resolve_relay_snapshot_path(
+        root,
+        task_id,
+        inbox_meta,
+        snapshots_root=snapshots_root,
+        prefer_gem_slots=prefer_gem_slots,
+    )
     extras = list(extra_attachments)
 
     if norm_transport == "compat":
@@ -2318,6 +2477,7 @@ def cmd_pack(args: argparse.Namespace) -> Dict[str, Any]:
             status="ok",
             synthetic=synthetic,
             note=args.title,
+            **_extract_correlation_kwargs(args),
         )
 
         web_gemini_prompt = _build_web_gemini_prompt(
@@ -2700,6 +2860,7 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
         _rclone_copyto(str(outbox_path), f"{remote}/02_OUTBOX/{task_id}.result.md")
 
     res_bytes = len(result_md.encode("utf-8"))
+    slot_telemetry = _extract_slot_telemetry(cdp_meta)
     _record_telemetry_event(
         root,
         event_type="relay",
@@ -2717,6 +2878,7 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
         status="ok",
         synthetic=is_synthetic,
         note=f"fallback_used={cdp_meta.get('fallback_used', False)}" if cdp_meta else "",
+        **slot_telemetry,
     )
 
     payload: Dict[str, Any] = {
@@ -2757,6 +2919,7 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
             payload["model_skipped"] = bool(cdp_meta["model_skipped"])
         if cdp_meta.get("tab_id"):
             payload["tab_id"] = str(cdp_meta["tab_id"])
+        payload.update(slot_telemetry)
         if debug_upload and cdp_meta.get("upload_diagnostics"):
             payload["upload_diagnostics"] = cdp_meta["upload_diagnostics"]
     if sync_skipped_reason:
@@ -3072,6 +3235,11 @@ def _collect_task(
     min_chars: int = 1,
     synthetic: bool = False,
     default_channel: str = "manual",
+    trigger_id: Optional[str] = None,
+    decision_id: Optional[str] = None,
+    session_hash: Optional[str] = None,
+    offload_id: Optional[str] = None,
+    attempt_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     task_id = _validate_task_id(task_id)
     with _bridge_state_lock(root):
@@ -3202,6 +3370,11 @@ def _collect_task(
             latency_s=detected_latency,
             status="ok",
             synthetic=is_synthetic,
+            trigger_id=trigger_id,
+            decision_id=decision_id,
+            session_hash=session_hash,
+            offload_id=offload_id,
+            attempt_id=attempt_id,
         )
 
         return {
@@ -3234,6 +3407,7 @@ def cmd_collect(args: argparse.Namespace) -> Dict[str, Any]:
         min_chars=args.min_chars,
         synthetic=_effective_synthetic(bool(getattr(args, "synthetic", False))),
         default_channel="manual",
+        **_extract_correlation_kwargs(args),
     )
     if sync_skipped_reason:
         res["sync_skipped_reason"] = sync_skipped_reason
@@ -3596,6 +3770,11 @@ def _execute_fast_run_spec(
     strict_warm_pool: bool = False,
     pool_size: Optional[int] = None,
     sync_skipped_reason: Optional[str] = None,
+    trigger_id: Optional[str] = None,
+    decision_id: Optional[str] = None,
+    session_hash: Optional[str] = None,
+    offload_id: Optional[str] = None,
+    attempt_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Single-process fast-path (`pack + relay + collect`) using scoped per-task leases."""
     total_start = time.monotonic()
@@ -3604,7 +3783,123 @@ def _execute_fast_run_spec(
     task_id = _validate_task_id(_generate_task_id(task_type))
     norm_transport = (transport or "auto").strip().lower()
     norm_writeback = (writeback or "dom").strip().lower()
+    task_snap_root: Optional[Path] = None
+    if norm_transport != "github-mcp" and project:
+        task_snap_root = _ensure_within(
+            root / "04_SNAPSHOTS",
+            root / "04_SNAPSHOTS" / "_tasks" / task_id,
+        )
+    try:
+        return _execute_fast_run_spec_impl(
+            root=root,
+            remote=remote,
+            sync=sync,
+            async_sync=async_sync,
+            task_id=task_id,
+            task_snap_root=task_snap_root,
+            total_start=total_start,
+            is_synthetic=is_synthetic,
+            norm_transport=norm_transport,
+            norm_writeback=norm_writeback,
+            task_type=task_type,
+            title=title,
+            instructions=instructions,
+            project=project,
+            files=files,
+            diff=diff,
+            extra_context=extra_context,
+            from_brain=from_brain,
+            brain_max_kb=brain_max_kb,
+            brain_turns=brain_turns,
+            max_snapshot_kb=max_snapshot_kb,
+            model=model,
+            thinking=thinking,
+            mode=mode,
+            git_remote=git_remote,
+            sync_repo=sync_repo,
+            allow_dirty=allow_dirty,
+            attach=attach,
+            tool_mode=tool_mode,
+            timeout=timeout,
+            cdp_url=cdp_url,
+            llm_url=llm_url,
+            llm_model=llm_model,
+            gem_url=gem_url,
+            reuse_existing=reuse_existing,
+            no_launch=no_launch,
+            wait_allow_seconds=wait_allow_seconds,
+            upload_timeout=upload_timeout,
+            debug_upload=debug_upload,
+            active_port_file=active_port_file,
+            gem_slots=gem_slots,
+            cold=cold,
+            strict_warm_pool=strict_warm_pool,
+            pool_size=pool_size,
+            sync_skipped_reason=sync_skipped_reason,
+            trigger_id=trigger_id,
+            decision_id=decision_id,
+            session_hash=session_hash,
+            offload_id=offload_id,
+            attempt_id=attempt_id,
+        )
+    finally:
+        if task_snap_root is not None:
+            shutil.rmtree(task_snap_root, ignore_errors=True)
 
+
+def _execute_fast_run_spec_impl(
+    *,
+    root: Path,
+    remote: str,
+    sync: bool,
+    async_sync: bool,
+    task_id: str,
+    task_snap_root: Optional[Path],
+    total_start: float,
+    is_synthetic: bool,
+    norm_transport: str,
+    norm_writeback: str,
+    task_type: str,
+    title: str,
+    instructions: str,
+    project: Optional[str] = None,
+    files: Optional[Sequence[str]] = None,
+    diff: bool = False,
+    extra_context: Optional[str] = None,
+    from_brain: Optional[str] = None,
+    brain_max_kb: int = 16,
+    brain_turns: int = 6,
+    max_snapshot_kb: int = 512,
+    model: str = "4 Neon",
+    thinking: str = "High",
+    mode: str = "auto",
+    git_remote: Optional[str] = None,
+    sync_repo: Optional[str] = None,
+    allow_dirty: bool = False,
+    attach: Optional[str] = None,
+    tool_mode: str = "",
+    timeout: int = 180,
+    cdp_url: str = DEFAULT_CDP_URL,
+    llm_url: str = DEFAULT_LLM_URL,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    gem_url: Optional[str] = None,
+    reuse_existing: bool = False,
+    no_launch: bool = False,
+    wait_allow_seconds: float = DEFAULT_WAIT_ALLOW_SECONDS,
+    upload_timeout: float = DEFAULT_UPLOAD_TIMEOUT_SECONDS,
+    debug_upload: bool = False,
+    active_port_file: Optional[Path] = None,
+    gem_slots: bool = False,
+    cold: bool = False,
+    strict_warm_pool: bool = False,
+    pool_size: Optional[int] = None,
+    sync_skipped_reason: Optional[str] = None,
+    trigger_id: Optional[str] = None,
+    decision_id: Optional[str] = None,
+    session_hash: Optional[str] = None,
+    offload_id: Optional[str] = None,
+    attempt_id: Optional[str] = None,
+) -> Dict[str, Any]:
     extra_attachments = _parse_extra_attachments(attach)
     redacted_instructions, redaction_count = redact_text(instructions)
     snapshot_res = None
@@ -3619,7 +3914,7 @@ def _execute_fast_run_spec(
         if project:
             snapshot_res = build_clean_snapshot(
                 project_dir=Path(project),
-                snapshots_root=root / "04_SNAPSHOTS",
+                snapshots_root=task_snap_root if task_snap_root is not None else (root / "04_SNAPSHOTS"),
                 file_specs=list(files) if files else None,
                 include_diff=bool(diff),
                 max_snapshot_kb=int(max_snapshot_kb),
@@ -3720,29 +4015,6 @@ def _execute_fast_run_spec(
         note="Fast-path in-flight execution",
     )
 
-    if gem_slots:
-        gem_slots_dir = root / "06_GEM_SLOTS"
-        gem_slots_dir.mkdir(parents=True, exist_ok=True)
-        active_txt = _build_active_task_slot(
-            task_id=task_id,
-            task_type=task_type,
-            title=title,
-            model=model,
-            thinking=thinking,
-            instructions=redacted_instructions,
-            estimated_saved_tokens=est_saved,
-            repo_name=repo_name,
-            has_snapshot=bool(snapshot_text.strip()),
-            has_diff=bool(diff_text.strip()),
-            has_extra=bool(extra_text.strip()),
-            synthetic=is_synthetic,
-        )
-        _atomic_write_text(gem_slots_dir / "02_ACTIVE_TASK.txt", active_txt + ("\n" if not active_txt.endswith("\n") else ""))
-        _atomic_write_text(
-            gem_slots_dir / "03_CODE_SNAPSHOT.txt",
-            (snapshot_text if snapshot_text.strip() else GEM_IDLE_PLACEHOLDERS["03_CODE_SNAPSHOT.txt"]),
-        )
-
     prompt_chars = len(prompt_text)
     raw_bytes = len(prompt_text.encode("utf-8"))
     full_inbox_tokens = _estimate_text_tokens(prompt_text)
@@ -3771,15 +4043,17 @@ def _execute_fast_run_spec(
         )
 
     snapshot_file = (
-        snapshot_res.snapshot_file
-        if (snapshot_res is not None and getattr(snapshot_res, "snapshot_file", None))
-        else None
+        snapshot_res.snapshot_md_path
+        if (snapshot_res is not None and getattr(snapshot_res, "snapshot_md_path", None))
+        else (
+            snapshot_res.snapshot_file
+            if (snapshot_res is not None and getattr(snapshot_res, "snapshot_file", None))
+            else None
+        )
     )
     bundle_tmp_ctx = tempfile.TemporaryDirectory(prefix="agy_run_bundle_")
     try:
         # Resolve payload cleanly (<=24 KiB -> zero upload; >=2 files -> single bundle; or github-mcp)
-        if snapshot_file is not None and not (root / "06_GEM_SLOTS" / "03_CODE_SNAPSHOT.txt").is_file():
-            pass
         prep_meta = dict(inbox_meta)
         prep = _prepare_browser_relay_payload(
             root=root,
@@ -3796,7 +4070,38 @@ def _execute_fast_run_spec(
             sync_repo=sync_repo,
             allow_dirty=allow_dirty,
             bundle_tmp_dir=Path(bundle_tmp_ctx.name),
+            snapshots_root=task_snap_root,
+            prefer_gem_slots=False,
         )
+        local_direct_mode = (not sync) and (
+            prep["transport"] in ("inline", "bundle")
+            or norm_transport in ("inline", "bundle")
+        )
+        if gem_slots and not local_direct_mode:
+            gem_slots_dir = root / "06_GEM_SLOTS"
+            gem_slots_dir.mkdir(parents=True, exist_ok=True)
+            active_txt = _build_active_task_slot(
+                task_id=task_id,
+                task_type=task_type,
+                title=title,
+                model=model,
+                thinking=thinking,
+                instructions=redacted_instructions,
+                estimated_saved_tokens=est_saved,
+                repo_name=repo_name,
+                has_snapshot=bool(snapshot_text.strip()),
+                has_diff=bool(diff_text.strip()),
+                has_extra=bool(extra_text.strip()),
+                synthetic=is_synthetic,
+            )
+            _atomic_write_text(
+                gem_slots_dir / "02_ACTIVE_TASK.txt",
+                active_txt + ("\n" if not active_txt.endswith("\n") else ""),
+            )
+            _atomic_write_text(
+                gem_slots_dir / "03_CODE_SNAPSHOT.txt",
+                (snapshot_text if snapshot_text.strip() else GEM_IDLE_PLACEHOLDERS["03_CODE_SNAPSHOT.txt"]),
+            )
         eff_snapshot = prep["snapshot_path"] or (snapshot_file if norm_transport == "bundle" else None)
         if prep["transport"] == "inline" or prep["transport"] == "github-mcp":
             eff_snapshot = None
@@ -3980,6 +4285,7 @@ def _execute_fast_run_spec(
             note="Fast-path completed",
         )
 
+    slot_telemetry = _extract_slot_telemetry(cdp_meta)
     _record_telemetry_event(
         root,
         event_type="collect",
@@ -4000,6 +4306,12 @@ def _execute_fast_run_spec(
         input_scope=input_scope,
         prompt_tokens_est=prompt_tokens_est,
         bundle_tokens_est=bundle_tokens_est,
+        trigger_id=trigger_id,
+        decision_id=decision_id,
+        session_hash=session_hash,
+        offload_id=offload_id,
+        attempt_id=attempt_id,
+        **slot_telemetry,
     )
 
     sync_queued = False
@@ -4057,6 +4369,7 @@ def _execute_fast_run_spec(
     for k in ("warm_pool", "spa_reset_used", "model_skipped", "tab_id", "wait_reason", "timing_ms", "chat_url", "saved_assets", "fallback_used"):
         if k in cdp_meta:
             out[k] = cdp_meta[k]
+    out.update(slot_telemetry)
     if cdp_meta.get("saved_assets"):
         if archived_asset_paths:
             updated_assets: List[str] = []
@@ -4162,6 +4475,7 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
         strict_warm_pool=bool(getattr(args, "strict_warm_pool", False)),
         pool_size=getattr(args, "pool_size", None),
         sync_skipped_reason=sync_skipped_reason,
+        **_extract_correlation_kwargs(args),
     )
 
 
@@ -4458,6 +4772,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--instructions", required=True, help="Task instructions for Gemini")
     p_pack.add_argument("--force", action="store_true", help="Override an existing non-idle lease")
     p_pack.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
+    _add_telemetry_correlation_args(p_pack)
 
     p_relay = sub.add_parser("relay", parents=[common], help="Execute or export task via browser-harness, cdp, ego-browser, local-llm, or bundle")
     p_relay.add_argument("--task-id", required=True, help="Task ID from 01_INBOX")
@@ -4531,6 +4846,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_run.add_argument("--strict-warm-pool", action="store_true", default=False, help="Do not fall back to cold tab")
         p_run.add_argument("--pool-size", type=int, default=None, help="Warm pool tab count if starting daemon")
         p_run.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
+        _add_telemetry_correlation_args(p_run)
 
     p_fan = sub.add_parser("fanout", parents=[common], help="Execute parallel batch of task specs across warm pool tabs with scoped task leases")
     p_fan.add_argument("--specs", required=True, help="Path to JSON array of task spec objects (or '-' for stdin)")
@@ -4623,6 +4939,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_collect.add_argument("--task-id", required=True, help="Task ID")
     p_collect.add_argument("--min-chars", type=int, default=1, help="Minimum non-whitespace chars in result")
     p_collect.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
+    _add_telemetry_correlation_args(p_collect)
 
     sub.add_parser("stats", parents=[common], help="Print offloaded task & token savings summary")
 

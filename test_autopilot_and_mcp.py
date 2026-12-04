@@ -311,6 +311,7 @@ class BackgroundJobLifecycleRealSubprocessTests(_IsolatedEnvMixin, unittest.Test
         self.assertTrue(any(j["job_id"] == job_id and j["status"] == "done" for j in listed))
 
     def test_concurrency_cap_and_cancel_live_worker(self) -> None:
+        autopilot.save_guard_config_patch({"max_concurrent_bg_jobs": 2})
         os.environ["AGY_BRIDGE_MOCK_WORKER_REPLY"] = "slow reply"
         os.environ["AGY_BRIDGE_MOCK_WORKER_DELAY_S"] = "4.0"
 
@@ -319,7 +320,7 @@ class BackgroundJobLifecycleRealSubprocessTests(_IsolatedEnvMixin, unittest.Test
         self.assertTrue(j1["dispatched"])
         self.assertTrue(j2["dispatched"])
 
-        # Default max_concurrent_bg_jobs is 2 -> 3rd job must hit concurrency_cap cleanly
+        # Configured max_concurrent_bg_jobs=2 -> 3rd job must hit concurrency_cap cleanly
         j3 = autopilot.spawn_background_job(prompt="Question gamma", dedup_window_s=0)
         self.assertFalse(j3["dispatched"])
         self.assertEqual(j3["reason"], "concurrency_cap")
@@ -683,8 +684,8 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self._teardown_isolated_env()
 
     def test_browser_policy_normalization_defaults_and_warm_hard_block(self) -> None:
-        self.assertEqual(autopilot.AUTOPILOT_VERSION, "2.7.0")
-        self.assertEqual(self.mcp_server.SERVER_VERSION, "2.7.0")
+        self.assertEqual(autopilot.AUTOPILOT_VERSION, "2.9.1")
+        self.assertEqual(self.mcp_server.SERVER_VERSION, "2.9.1")
 
         self.assertEqual(autopilot.normalize_browser_policy("reuse-existing"), "existing-only")
         self.assertEqual(autopilot.normalize_browser_policy("no-launch"), "existing-only")
@@ -761,7 +762,7 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
                 "result_md": "Legacy keys body",
             }
 
-        # 1. Under existing-only: reuse_existing/no_launch auto-forced True; heavy task defaults timeout=240
+        # 1. Under existing-only: reuse_existing/no_launch auto-forced True; heavy Neon XHigh task defaults timeout=360
         autopilot.save_guard_config_patch({"browser_policy": "existing-only"})
         with mock.patch.object(bridge, "cmd_run", side_effect=_fake_cmd_run_legacy_keys):
             out_txt, is_err = self.mcp_server._handle_run_tool({
@@ -776,7 +777,7 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertNotIn("elapsed_ms=None", out_txt)
         self.assertTrue(captured_ns[-1].reuse_existing)
         self.assertTrue(captured_ns[-1].no_launch)
-        self.assertEqual(captured_ns[-1].timeout, 240)
+        self.assertEqual(captured_ns[-1].timeout, 360)
 
         # 2. Everyday task defaults model="4 Hydrogen", thinking="High", timeout=240; omitted elapsed_ms & total_wall_s falls back to monotonic timer (never None)
         def _fake_cmd_run_no_timing(ns: argparse.Namespace) -> Dict[str, Any]:
@@ -800,10 +801,10 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertTrue(captured_ns[-1].reuse_existing)
         self.assertFalse(captured_ns[-1].no_launch)
 
-        # 3. Model "4 Neon" alone triggers 240s default timeout
+        # 3. Model "4 Neon" alone (defaults to XHigh) triggers 360s default timeout
         with mock.patch.object(bridge, "cmd_run", side_effect=_fake_cmd_run_no_timing):
             self.mcp_server._handle_run_tool({"prompt": "Deep question", "model": "4 Neon"})
-        self.assertEqual(captured_ns[-1].timeout, 240)
+        self.assertEqual(captured_ns[-1].timeout, 360)
 
         # 4. jobs(action="wait") defaults timeout_seconds to 120.0
         with mock.patch.object(autopilot, "wait_job", return_value={"ok": True, "result_text": "done"}) as spy_wait:
@@ -1142,17 +1143,17 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
             return {"status": "OK", "task_id": "t-route", "channel": "cdp", "result_md": "OK"}
 
         mcp_cases = [
-            ({"prompt": "Plan module", "task_type": "architecture"}, "4 Neon", "XHigh", 240),
-            ({"prompt": "Review diff", "task_type": "blind-audit"}, "4 Neon", "XHigh", 240),
-            ({"prompt": "Check file", "task_type": "research", "files": "a.py"}, "4 Neon", "XHigh", 240),
-            ({"prompt": "Check git diff", "task_type": "research", "diff": True}, "4 Neon", "XHigh", 240),
+            ({"prompt": "Plan module", "task_type": "architecture"}, "4 Neon", "XHigh", 360),
+            ({"prompt": "Review diff", "task_type": "blind-audit"}, "4 Neon", "XHigh", 360),
+            ({"prompt": "Check file", "task_type": "research", "files": "a.py"}, "4 Neon", "XHigh", 360),
+            ({"prompt": "Check git diff", "task_type": "research", "diff": True}, "4 Neon", "XHigh", 360),
             ({"prompt": "Draft release post", "task_type": "content-draft"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Sketch UI flow", "task_type": "design-canvas"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Analyze CSV", "task_type": "data-analysis"}, "4 Hydrogen", "High", 240),
             ({"prompt": "What is CAP theorem?", "task_type": "research"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Write helper", "model": "4 Hydrogen"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Manual carbon check", "model": "4 Carbon"}, "4 Carbon", "Low", 180),
-            ({"prompt": "Quick deep check", "model": "4 Carbon", "thinking": "XHigh"}, "4 Carbon", "XHigh", 240),
+            ({"prompt": "Quick deep check", "model": "4 Carbon", "thinking": "XHigh"}, "4 Carbon", "XHigh", 360),
         ]
         with mock.patch.object(bridge, "cmd_run", side_effect=_fake_cmd_run):
             for payload, exp_model, exp_thinking, exp_timeout in mcp_cases:
@@ -1166,9 +1167,9 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         fake_proc.pid = 888888
         fake_proc.poll.return_value = 0
         bg_cases = [
-            ({"prompt": "Arch plan", "task_type": "architecture"}, "4 Neon", "XHigh", 240),
-            ({"prompt": "Blind audit", "task_type": "blind-audit"}, "4 Neon", "XHigh", 240),
-            ({"prompt": "Files audit", "task_type": "research", "files": ["a.py"]}, "4 Neon", "XHigh", 240),
+            ({"prompt": "Arch plan", "task_type": "architecture"}, "4 Neon", "XHigh", 360),
+            ({"prompt": "Blind audit", "task_type": "blind-audit"}, "4 Neon", "XHigh", 360),
+            ({"prompt": "Files audit", "task_type": "research", "files": ["a.py"]}, "4 Neon", "XHigh", 360),
             ({"prompt": "Draft blog", "task_type": "content-draft"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Design card", "task_type": "design-canvas"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Data crunch", "task_type": "data-analysis"}, "4 Hydrogen", "High", 240),
@@ -1176,7 +1177,7 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
             ({"prompt": "Hook everyday", "source": "autopilot_hook"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Explicit hydro", "model": "4 Hydrogen"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Explicit carbon", "model": "4 Carbon"}, "4 Carbon", "Low", 180),
-            ({"prompt": "Explicit xhigh", "model": "4 Carbon", "thinking": "XHigh"}, "4 Carbon", "XHigh", 240),
+            ({"prompt": "Explicit xhigh", "model": "4 Carbon", "thinking": "XHigh"}, "4 Carbon", "XHigh", 360),
         ]
         with mock.patch("subprocess.Popen", return_value=fake_proc):
             for idx, (kwargs, exp_model, exp_thinking, exp_timeout) in enumerate(bg_cases):

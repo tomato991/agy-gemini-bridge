@@ -33,7 +33,7 @@ if _THIS_DIR not in sys.path:
 
 import web_relay  # noqa: E402
 
-DAEMON_VERSION = "2.7.0"
+DAEMON_VERSION = "2.9.1"
 TASK_SPACE_NAME = "agy-bridge-warm-pool"
 DEFAULT_RUNTIME_DIR = Path("~/.local/share/agy-gemini-bridge")
 DEFAULT_RELAY_SOCK = DEFAULT_RUNTIME_DIR / "relay.sock"

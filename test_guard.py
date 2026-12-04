@@ -90,7 +90,7 @@ class TestPluginMetadataAndContracts(GuardBaseTestCase):
     def test_plugin_and_hooks_json_schema(self) -> None:
         plugin_meta = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin_meta["name"], "agy-gemini-bridge")
-        self.assertEqual(plugin_meta["version"], "2.7.0")
+        self.assertEqual(plugin_meta["version"], "2.9.1")
         self.assertTrue(plugin_meta["description"])
 
         hooks_cfg = json.loads((PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))
@@ -1208,7 +1208,7 @@ class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
             )
 
     def test_contract_b_schema_v2_decision_id_cross_link_and_zero_leakage(self) -> None:
-        self.assertEqual(agy_guard.POLICY_VERSION, "2.7.0-autopilot")
+        self.assertEqual(agy_guard.POLICY_VERSION, "2.9.1-autopilot")
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
         conv = {"conversationId": "conv-v2-e2e", "cwd": str(self.work_dir)}
 
@@ -1977,7 +1977,7 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
 
     def test_rules_agents_md_v270_english_hygiene(self) -> None:
         rules_text = (PLUGIN_DIR / "rules" / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("v2.7.0", rules_text)
+        self.assertIn("v2.9.1", rules_text)
         self.assertIn("trigger_sensitivity", rules_text)
         self.assertIn("repo_planning", rules_text)
         self.assertIsNone(re.search(r"[\u4e00-\u9fff]", rules_text))

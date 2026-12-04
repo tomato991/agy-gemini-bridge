@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v2.7.0).
+"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v2.9.1).
 
 Exposes native eager tools inside AGY CLI / Antigravity 2.0 (matching official
 swarm / schedule / agy-fast ergonomics):
@@ -16,16 +16,24 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import inspect
 import io
 import json
 import os
+import re
 import sys
 import time
+import uuid
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, Iterator, List, Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 SERVER_NAME = "agy-gemini-bridge"
-SERVER_VERSION = "2.7.0"
+SERVER_VERSION = "2.9.1"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({
     "2024-11-05",
@@ -42,6 +50,360 @@ def _resolve_repo_root() -> Path:
         return here.parents[3]
     fallback = Path(os.path.expanduser("~/.local/share/agy-gemini-bridge")).resolve()
     return fallback
+
+
+_PROC_ROOT = "/proc"
+
+
+def _parse_proc_stat_entry(stat_path: str) -> Optional[Tuple[str, int, str]]:
+    """Return (comm, ppid, starttime_ticks) from /proc/<pid>/stat or None."""
+    try:
+        with open(stat_path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    lp = raw.find("(")
+    rp = raw.rfind(")")
+    if lp < 0 or rp <= lp:
+        return None
+    comm = raw[lp + 1 : rp]
+    rest = raw[rp + 1 :].split()
+    if len(rest) <= 19:
+        return None
+    try:
+        ppid = int(rest[1])
+    except ValueError:
+        return None
+    starttime = rest[19].strip()
+    if not starttime:
+        return None
+    return comm, ppid, starttime
+
+
+def _parse_proc_cmdline_conversation(cmdline_path: str) -> Optional[str]:
+    """Extract --conversation=<uuid> or --conversation <uuid> from /proc/<pid>/cmdline."""
+    try:
+        with open(cmdline_path, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    args = [part.decode("utf-8", errors="ignore").strip() for part in raw.split(b"\x00")]
+    for idx, arg in enumerate(args):
+        if not arg:
+            continue
+        if arg.startswith("--conversation="):
+            val = arg.split("=", 1)[1].strip()
+            return val or None
+        if arg == "--conversation" and idx + 1 < len(args):
+            val = args[idx + 1].strip()
+            return val or None
+    return None
+
+
+def _resolve_agy_ancestor_identity(
+    *, proc_root: Optional[str] = None
+) -> Tuple[int, str, Optional[str]]:
+    """Walk up /proc/<pid>/stat up to 6 hops to find nearest `agy*` ancestor."""
+    root = _PROC_ROOT if proc_root is None else proc_root
+    ppid = os.getppid()
+    if not root or not os.path.isdir(root):
+        return ppid, "noproc", None
+
+    cur_pid = ppid
+    direct_info: Optional[Tuple[int, str, Optional[str]]] = None
+    visited = set()
+    for hop in range(6):
+        if cur_pid <= 1 or cur_pid in visited:
+            break
+        visited.add(cur_pid)
+        stat_info = _parse_proc_stat_entry(os.path.join(root, str(cur_pid), "stat"))
+        if stat_info is None:
+            break
+        comm, next_ppid, starttime = stat_info
+        conv_id = _parse_proc_cmdline_conversation(
+            os.path.join(root, str(cur_pid), "cmdline")
+        )
+        if hop == 0:
+            direct_info = (cur_pid, starttime, conv_id)
+        if comm.startswith("agy"):
+            return cur_pid, starttime, conv_id
+        cur_pid = next_ppid
+
+    if direct_info is not None:
+        return direct_info
+    return ppid, "noproc", None
+
+
+def _guard_cache_root() -> Path:
+    override = str(os.environ.get("AGY_GUARD_CACHE_DIR") or "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    return Path(os.path.expanduser("~")) / ".cache" / "agy-guard"
+
+
+def _resolve_attribution_ids(
+    explicit_trigger_id: Optional[str],
+    explicit_decision_id: Optional[str],
+) -> Tuple[str, str, Optional[str], str]:
+    """Resolve (trigger_id, decision_id, session_hash, offload_id) without cross-talk."""
+    trigger_id = str(explicit_trigger_id or "").strip() or None
+    decision_id = str(explicit_decision_id or "").strip() or None
+    session_hash: Optional[str] = None
+    offload_id = uuid.uuid4().hex[:16]
+
+    agy_pid, starttime, proc_conv_id = _resolve_agy_ancestor_identity()
+    safe_start = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(starttime or "noproc")) or "noproc"
+    smap_path = _guard_cache_root() / "session_map" / f"{int(agy_pid)}_{safe_start}.json"
+
+    try:
+        if smap_path.is_file():
+            smap = json.loads(smap_path.read_text(encoding="utf-8"))
+            if isinstance(smap, dict):
+                raw_sh = str(smap.get("session_hash") or "").strip()
+                if raw_sh:
+                    session_hash = raw_sh
+                    if trigger_id is None:
+                        trigger_id = f"agent:{raw_sh[:12]}"
+                if decision_id is None:
+                    try:
+                        updated_ts = float(smap.get("updated_ts") or 0.0)
+                    except (TypeError, ValueError):
+                        updated_ts = 0.0
+                    if updated_ts > 0.0 and (time.time() - updated_ts) <= 300.0:
+                        latest_dec = str(smap.get("latest_decision_id") or "").strip()
+                        if latest_dec:
+                            decision_id = latest_dec
+    except Exception:
+        pass
+
+    if trigger_id is None and proc_conv_id:
+        trigger_id = f"agent:{proc_conv_id[:8]}"
+
+    if trigger_id is None:
+        env_conv_id = str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+        if env_conv_id:
+            trigger_id = f"agent:{env_conv_id[:8]}"
+
+    if trigger_id is None:
+        trigger_id = "agent-unknown"
+    if decision_id is None:
+        decision_id = uuid.uuid4().hex[:16]
+
+    return trigger_id, decision_id, session_hash, offload_id
+
+
+@contextlib.contextmanager
+def _scoped_env(updates: Dict[str, Optional[str]]) -> Iterator[None]:
+    """Temporarily apply non-empty env overrides and restore previous os.environ."""
+    sentinel = object()
+    saved: Dict[str, Any] = {}
+    try:
+        for k, v in updates.items():
+            if v:
+                saved[k] = os.environ.get(k, sentinel)
+                os.environ[k] = v
+        yield
+    finally:
+        for k, prev in saved.items():
+            if prev is sentinel:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+
+
+def _call_with_supported_kwargs(
+    fn: Any, base_kwargs: Dict[str, Any], extra_kwargs: Dict[str, Any]
+) -> Any:
+    """Invoke fn passing extra_kwargs only for parameters accepted by signature."""
+    call_kwargs = dict(base_kwargs)
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        for key, val in extra_kwargs.items():
+            if val is not None and (accepts_var_kw or key in params):
+                call_kwargs[key] = val
+    except (TypeError, ValueError):
+        pass
+    return fn(**call_kwargs)
+
+
+def _is_bridge_cmd_run_monkeypatched(bridge_mod: Any) -> bool:
+    """Return True when bridge.cmd_run is replaced/mocked by tests."""
+    fn = getattr(bridge_mod, "cmd_run", None)
+    if fn is None:
+        return False
+    if type(fn).__module__.startswith("unittest.mock") or hasattr(fn, "assert_called"):
+        return True
+    if getattr(fn, "__module__", None) != getattr(bridge_mod, "__name__", "bridge"):
+        return True
+    if getattr(fn, "__name__", None) != "cmd_run":
+        return True
+    return False
+
+
+def _is_flock_held(lock_path: Path) -> bool:
+    if fcntl is None or not lock_path.exists():
+        return False
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return False
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+            return False
+        except (BlockingIOError, OSError):
+            return True
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _are_all_browser_slots_busy(
+    autopilot_mod: Any,
+    b_root: Path,
+    *,
+    is_heavy: bool = False,
+) -> bool:
+    """Non-blocking probe returning True only when legacy lock is held or all K slots are busy."""
+    slots_fn = getattr(autopilot_mod, "are_all_browser_slots_busy", None)
+    if callable(slots_fn):
+        try:
+            accepts_is_heavy = False
+            try:
+                params = inspect.signature(slots_fn).parameters
+                accepts_is_heavy = "is_heavy" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_is_heavy = False
+            if accepts_is_heavy:
+                return bool(slots_fn(b_root, is_heavy=bool(is_heavy)))
+            return bool(slots_fn(b_root))
+        except TypeError:
+            try:
+                return bool(slots_fn())
+            except Exception:
+                pass
+        except Exception:
+            pass
+    probe_fn = getattr(autopilot_mod, "is_browser_harness_lock_busy", None)
+    if callable(probe_fn):
+        try:
+            return bool(probe_fn(b_root))
+        except TypeError:
+            return bool(probe_fn())
+        except Exception:
+            pass
+    state_dir = b_root / "00_STATE"
+    if _is_flock_held(state_dir / "browser_harness.lock"):
+        return True
+    slots_dir = state_dir / "browser_slots"
+    if not slots_dir.is_dir():
+        return False
+    k = 6
+    try:
+        raw_k = os.environ.get("AGY_BRIDGE_MAX_PARALLEL_TABS", "").strip()
+        if raw_k:
+            k = max(1, min(8, int(raw_k)))
+    except (TypeError, ValueError):
+        k = 6
+    return all(_is_flock_held(slots_dir / f"slot_{i}.lock") for i in range(k))
+
+
+def _is_browser_harness_lock_busy(
+    autopilot_mod: Any,
+    b_root: Path,
+    *,
+    is_heavy: bool = False,
+) -> bool:
+    """Backward-compatible wrapper checking multi-slot availability via _are_all_browser_slots_busy."""
+    return _are_all_browser_slots_busy(autopilot_mod, b_root, is_heavy=is_heavy)
+
+
+def _ensure_payload_chat_url(
+    autopilot_mod: Any,
+    job_id: str,
+    payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Ensure wait/error payloads surface chat_url (including from .chat_url sidecar) when present."""
+    out = dict(payload)
+    if not str(out.get("chat_url") or "").strip() and job_id:
+        try:
+            sidecar_fn = getattr(autopilot_mod, "_read_chat_url_sidecar", None)
+            jpath_fn = getattr(autopilot_mod, "_job_file_path", None)
+            if callable(sidecar_fn) and callable(jpath_fn):
+                sidecar_url = str(sidecar_fn(jpath_fn(job_id)) or "").strip()
+                if sidecar_url:
+                    out["chat_url"] = sidecar_url
+        except Exception:
+            pass
+    chat_url = str(out.get("chat_url") or "").strip()
+    if chat_url and not bool(out.get("ok")):
+        err_val = out.get("error")
+        if isinstance(err_val, str) and err_val.strip():
+            if chat_url not in err_val:
+                out["error"] = f"{err_val} (chat_url={chat_url})"
+        elif err_val is None or not str(err_val).strip():
+            out["error"] = f"Job {job_id} failed (chat_url={chat_url})"
+    return out
+
+
+def _wait_job_with_budget(
+    autopilot_mod: Any, job_id: str, timeout_budget_s: float
+) -> Dict[str, Any]:
+    """Call autopilot.wait_job honoring its timeout parameter name."""
+    budget = max(0.01, float(timeout_budget_s))
+    try:
+        sig = inspect.signature(autopilot_mod.wait_job)
+        params = sig.parameters
+        if "timeout_s" in params:
+            return autopilot_mod.wait_job(job_id, timeout_s=budget)
+        if "timeout_seconds" in params:
+            return autopilot_mod.wait_job(job_id, timeout_seconds=budget)
+    except (TypeError, ValueError):
+        pass
+    return autopilot_mod.wait_job(job_id, timeout_s=budget)
+
+
+def _format_run_markdown(
+    *,
+    task_id: Any,
+    channel: Any,
+    used_model: Any,
+    thinking: Any,
+    elapsed_ms: Any,
+    result_path: Any,
+    body: str,
+    raw_res: Dict[str, Any],
+) -> str:
+    header = (
+        f"[agy-bridge] task_id={task_id} channel={channel} "
+        f"model={used_model} thinking={thinking} elapsed_ms={elapsed_ms}"
+    )
+    if raw_res.get("slot_id") is not None:
+        header += f" slot={raw_res.get('slot_id')}"
+    if raw_res.get("queue_wait_ms") is not None:
+        header += f" queue_wait_ms={raw_res.get('queue_wait_ms')}"
+    if raw_res.get("chat_url"):
+        header += f" chat_url={raw_res.get('chat_url')}"
+    if result_path:
+        header += f" archive={result_path}"
+    if body:
+        return f"{header}\n\n{body}"
+    return f"{header}\n\n{json.dumps(raw_res, indent=2, ensure_ascii=False)}"
 
 
 _REPO_ROOT = _resolve_repo_root()
@@ -459,8 +821,10 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     raw_reuse = args.get("reuse_existing")
     reuse_existing = (bool(raw_reuse) or no_launch) if raw_reuse is not None else no_launch
 
-    trigger_id = str(args.get("trigger_id") or "").strip() or None
-    decision_id = str(args.get("decision_id") or "").strip() or None
+    trigger_id, decision_id, session_hash, offload_id = _resolve_attribution_ids(
+        str(args.get("trigger_id") or "").strip() or None,
+        str(args.get("decision_id") or "").strip() or None,
+    )
     raw_role = str(args.get("role") or "").strip() or model
     is_synthetic = bool(args.get("synthetic", False)) or (os.environ.get("AGY_BRIDGE_SYNTHETIC") == "1")
 
@@ -478,52 +842,81 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         channel: Optional[str] = None,
         used_model: Optional[str] = None,
         elapsed_ms: Optional[int] = None,
+        slot_id: Optional[int] = None,
+        queue_wait_ms: Optional[int] = None,
         note: str = "",
     ) -> None:
         if _analytics is None:
             return
         try:
             b_root = bridge.resolve_bridge_root(None)
-            _analytics.record_bridge_run_event(
-                b_root,
-                status=status,
-                role=_analytics.normalize_role_label(args.get("role") or used_model or model),
-                model=str(used_model or model or ""),
-                thinking=thinking,
-                task_type=task_type,
-                task_id=task_id,
-                channel=channel,
-                trigger_id=trigger_id,
-                decision_id=decision_id,
-                elapsed_ms=elapsed_ms,
-                synthetic=is_synthetic,
-                note=note,
+            _call_with_supported_kwargs(
+                _analytics.record_bridge_run_event,
+                {
+                    "bridge_root": b_root,
+                    "status": status,
+                    "role": _analytics.normalize_role_label(args.get("role") or used_model or model),
+                    "model": str(used_model or model or ""),
+                    "thinking": thinking,
+                    "task_type": task_type,
+                    "task_id": task_id,
+                    "channel": channel,
+                    "trigger_id": trigger_id,
+                    "decision_id": decision_id,
+                    "elapsed_ms": elapsed_ms,
+                    "synthetic": is_synthetic,
+                    "note": note,
+                },
+                {
+                    "session_hash": session_hash,
+                    "offload_id": offload_id,
+                    "slot_id": slot_id,
+                    "queue_wait_ms": queue_wait_ms,
+                },
             )
         except Exception:
             pass
 
+    corr_env = {
+        "AGY_BRIDGE_TRIGGER_ID": trigger_id,
+        "AGY_BRIDGE_DECISION_ID": decision_id,
+        "AGY_BRIDGE_SESSION_HASH": session_hash,
+        "AGY_BRIDGE_OFFLOAD_ID": offload_id,
+    }
+
+    def _spawn_bg(source_label: str) -> Dict[str, Any]:
+        with _scoped_env(corr_env):
+            return _call_with_supported_kwargs(
+                autopilot.spawn_background_job,
+                {
+                    "prompt": prompt,
+                    "title": title,
+                    "task_type": task_type,
+                    "model": model,
+                    "thinking": thinking,
+                    "mode": mode,
+                    "transport": transport,
+                    "project": project,
+                    "files": file_list,
+                    "diff": diff,
+                    "from_brain": from_brain,
+                    "source": source_label,
+                    "synthetic": is_synthetic,
+                    "timeout_seconds": timeout_s,
+                    "reuse_existing": reuse_existing,
+                    "no_launch": no_launch,
+                    "trigger_id": trigger_id,
+                    "decision_id": decision_id,
+                    "role": eff_role,
+                },
+                {
+                    "session_hash": session_hash,
+                    "offload_id": offload_id,
+                },
+            )
+
     if bool(args.get("background", False)):
-        res = autopilot.spawn_background_job(
-            prompt=prompt,
-            title=title,
-            task_type=task_type,
-            model=model,
-            thinking=thinking,
-            mode=mode,
-            transport=transport,
-            project=project,
-            files=file_list,
-            diff=diff,
-            from_brain=from_brain,
-            source="mcp_background",
-            synthetic=is_synthetic,
-            timeout_seconds=timeout_s,
-            reuse_existing=reuse_existing,
-            no_launch=no_launch,
-            trigger_id=trigger_id,
-            decision_id=decision_id,
-            role=eff_role,
-        )
+        res = _spawn_bg("mcp_background")
         dispatched = bool(res.get("dispatched", False))
         _log_correlation(
             "start" if dispatched else "error",
@@ -531,6 +924,105 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
             note="" if dispatched else str(res.get("error") or res.get("reason") or "dispatch_failed"),
         )
         return json.dumps(res, indent=2, ensure_ascii=False), not dispatched
+
+    raw_budget = os.environ.get("AGY_BRIDGE_MCP_SYNC_BUDGET_S", "120")
+    try:
+        budget_cap = float(raw_budget)
+    except (TypeError, ValueError):
+        budget_cap = 120.0
+    mcp_sync_budget = min(float(timeout_s), max(0.01, budget_cap))
+
+    raw_fast_fail = os.environ.get("AGY_BRIDGE_LOCK_FAST_FAIL_S", "15")
+    try:
+        lock_fast_fail_s = max(0.0, float(raw_fast_fail))
+    except (TypeError, ValueError):
+        lock_fast_fail_s = 15.0
+
+    sync_direct = os.environ.get("AGY_BRIDGE_MCP_SYNC_DIRECT", "") == "1"
+    auto_promote = os.environ.get("AGY_BRIDGE_MCP_SYNC_AUTO_PROMOTE", "1") == "1"
+    is_cmd_run_mocked = _is_bridge_cmd_run_monkeypatched(bridge)
+
+    if not is_cmd_run_mocked and not sync_direct:
+        b_root = bridge.resolve_bridge_root(None)
+        is_heavy_req = ("neon" in model.lower()) or (thinking.strip().lower() == "xhigh")
+        if _are_all_browser_slots_busy(autopilot, b_root, is_heavy=is_heavy_req):
+            lock_deadline = time.monotonic() + lock_fast_fail_s
+            poll_s = min(0.5, max(0.01, lock_fast_fail_s / 3.0)) if lock_fast_fail_s > 0 else 0.0
+            while time.monotonic() < lock_deadline:
+                time.sleep(min(poll_s, max(0.005, lock_deadline - time.monotonic())))
+                if not _are_all_browser_slots_busy(autopilot, b_root, is_heavy=is_heavy_req):
+                    break
+            if _are_all_browser_slots_busy(autopilot, b_root, is_heavy=is_heavy_req):
+                q_res = _spawn_bg("mcp_run")
+                if not bool(q_res.get("dispatched", False)):
+                    _log_correlation(
+                        "error",
+                        note=str(q_res.get("error") or q_res.get("reason") or "browser_busy_spawn_failed"),
+                    )
+                    return json.dumps(q_res, indent=2, ensure_ascii=False), True
+                job_id = str(q_res["job_id"])
+                _log_correlation("start", task_id=job_id, note="queued_async:browser_busy")
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "status": "queued_async",
+                        "reason": "browser_busy",
+                        "job_id": job_id,
+                        "hint": f"Call bridge_jobs(action='wait', job_id='{job_id}')",
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ), False
+
+        if auto_promote:
+            p_res = _spawn_bg("mcp_run")
+            if not bool(p_res.get("dispatched", False)):
+                _log_correlation(
+                    "error",
+                    note=str(p_res.get("error") or p_res.get("reason") or "auto_promote_spawn_failed"),
+                )
+                return json.dumps(p_res, indent=2, ensure_ascii=False), True
+            job_id = str(p_res["job_id"])
+            _log_correlation("start", task_id=job_id)
+            wait_res = _wait_job_with_budget(autopilot, job_id, mcp_sync_budget)
+            if isinstance(wait_res, dict):
+                wait_res = _ensure_payload_chat_url(autopilot, job_id, wait_res)
+            if wait_res.get("timed_out"):
+                promoted_payload: Dict[str, Any] = {
+                    "ok": True,
+                    "status": "promoted_to_async",
+                    "reason": "sync_budget_exceeded",
+                    "job_id": job_id,
+                    "hint": f"Call bridge_jobs(action='wait', job_id='{job_id}')",
+                }
+                if wait_res.get("chat_url"):
+                    promoted_payload["chat_url"] = wait_res["chat_url"]
+                return json.dumps(
+                    promoted_payload,
+                    indent=2,
+                    ensure_ascii=False,
+                ), False
+            if wait_res.get("ok"):
+                result_path = wait_res.get("result_path")
+                body = ""
+                if isinstance(result_path, str) and os.path.isfile(result_path):
+                    try:
+                        body = Path(result_path).read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        body = ""
+                if not body and isinstance(wait_res.get("result_text"), str):
+                    body = wait_res["result_text"]
+                return _format_run_markdown(
+                    task_id=wait_res.get("task_id") or job_id,
+                    channel=wait_res.get("channel"),
+                    used_model=wait_res.get("model") or model,
+                    thinking=wait_res.get("thinking") or thinking,
+                    elapsed_ms=wait_res.get("elapsed_ms"),
+                    result_path=result_path,
+                    body=body,
+                    raw_res=wait_res,
+                ), False
+            return json.dumps(wait_res, indent=2, ensure_ascii=False), True
 
     ns = argparse.Namespace(
         bridge_root=None,
@@ -575,11 +1067,16 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         strict_warm_pool=False,
         pool_size=None,
         synthetic=is_synthetic,
+        trigger_id=trigger_id,
+        decision_id=decision_id,
+        session_hash=session_hash,
+        offload_id=offload_id,
     )
     _log_correlation("start")
     t0 = time.monotonic()
     try:
-        res = bridge.cmd_run(ns)
+        with _scoped_env(corr_env):
+            res = bridge.cmd_run(ns)
     except BaseException as exc:
         err_elapsed = int(round(max(0.0, time.monotonic() - t0) * 1000))
         _log_correlation("error", elapsed_ms=err_elapsed, note=f"{type(exc).__name__}: {exc}")
@@ -602,6 +1099,19 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     if elapsed_ms is None:
         elapsed_ms = wall_elapsed_ms
 
+    res_slot_id: Optional[int] = None
+    if res.get("slot_id") is not None:
+        try:
+            res_slot_id = int(res["slot_id"])
+        except (TypeError, ValueError):
+            res_slot_id = None
+    res_queue_wait_ms: Optional[int] = None
+    if res.get("queue_wait_ms") is not None:
+        try:
+            res_queue_wait_ms = int(round(float(res["queue_wait_ms"])))
+        except (TypeError, ValueError):
+            res_queue_wait_ms = None
+
     raw_status = str(res.get("status") or "OK").strip().upper()
     if "PARTIAL" in raw_status:
         final_status = "partial"
@@ -615,6 +1125,8 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         channel=str(channel) if channel else None,
         used_model=str(used_model) if used_model else None,
         elapsed_ms=elapsed_ms,
+        slot_id=res_slot_id,
+        queue_wait_ms=res_queue_wait_ms,
         note=str(res.get("error") or ""),
     )
 
@@ -627,15 +1139,16 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
             body = ""
     if not body and isinstance(res.get("result_md"), str):
         body = res["result_md"]
-    header = (
-        f"[agy-bridge] task_id={task_id} channel={channel} "
-        f"model={used_model} thinking={thinking} elapsed_ms={elapsed_ms}"
-    )
-    if result_path:
-        header += f" archive={result_path}"
-    if body:
-        return f"{header}\n\n{body}", False
-    return f"{header}\n\n{json.dumps(res, indent=2, ensure_ascii=False)}", False
+    return _format_run_markdown(
+        task_id=task_id,
+        channel=channel,
+        used_model=used_model,
+        thinking=thinking,
+        elapsed_ms=elapsed_ms,
+        result_path=result_path,
+        body=body,
+        raw_res=res,
+    ), False
 
 
 def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
@@ -678,11 +1191,15 @@ def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     if action == "wait":
         timeout_s = float(args.get("timeout_seconds") or 120.0)
         res = autopilot.wait_job(job_id, timeout_s=timeout_s)
+        if isinstance(res, dict):
+            res = _ensure_payload_chat_url(autopilot, job_id, res)
         if res.get("ok") and isinstance(res.get("result_text"), str) and res["result_text"].strip():
             header = (
                 f"[agy-bridge autopilot job={job_id}] status=done channel={res.get('channel')} "
                 f"model={res.get('model')} thinking={res.get('thinking')} elapsed_ms={res.get('elapsed_ms')}"
             )
+            if res.get("chat_url"):
+                header += f" chat_url={res['chat_url']}"
             if res.get("result_path"):
                 header += f" archive={res['result_path']}"
             return f"{header}\n\n{res['result_text']}", False

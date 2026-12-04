@@ -20,8 +20,8 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-GUARD_VERSION = "2.7.0"
-POLICY_VERSION = "2.7.0-autopilot"
+GUARD_VERSION = "2.9.1"
+POLICY_VERSION = "2.9.1-autopilot"
 SCHEMA_VERSION = "1.0.0"
 FUNNEL_SCHEMA_VERSION = 2
 DEFAULT_FUNNEL_MAX_BYTES = 5 * 1024 * 1024
@@ -92,11 +92,13 @@ CUM_BYTES_HARD_LIMIT = 100 * 1024
 PER_FILE_SLICE_PROMOTE_LINES = 350
 
 SESSION_TTL_SECONDS = 86400
+SESSION_MAP_TTL_SECONDS = 86400
 MAX_SESSION_FILES = 500
 MAX_SESSION_BYTES = 64 * 1024
 ENV_CACHE_TTL_SECONDS = 120
 MAX_SEEN_TOOL_IDS = 64
 MAX_TRACKED_FILES = 64
+_PROC_ROOT = "/proc"
 
 VALID_BRIDGE_STATUSES = ("idle", "in_progress", "collected")
 
@@ -442,11 +444,18 @@ def _home_dir() -> str:
 
 
 def _cache_root() -> str:
+    override = str(os.environ.get("AGY_GUARD_CACHE_DIR") or "").strip()
+    if override:
+        return os.path.expanduser(override)
     return os.path.join(_home_dir(), ".cache", "agy-guard")
 
 
 def _sessions_dir() -> str:
     return os.path.join(_cache_root(), "sessions")
+
+
+def _session_map_dir() -> str:
+    return os.path.join(_cache_root(), "session_map")
 
 
 def _error_log_path() -> str:
@@ -847,6 +856,202 @@ def _opportunistic_cleanup(now: float) -> None:
             except OSError:
                 pass
 
+    smap_dir = _session_map_dir()
+    if os.path.isdir(smap_dir):
+        try:
+            with os.scandir(smap_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if name.startswith(".tmp_") and now - st.st_mtime > 60:
+                        try:
+                            os.unlink(entry.path)
+                        except OSError:
+                            pass
+                    elif (
+                        name.endswith(".json")
+                        and not name.startswith(".")
+                        and now - st.st_mtime > SESSION_MAP_TTL_SECONDS
+                    ):
+                        try:
+                            os.unlink(entry.path)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+
+
+def _parse_proc_stat_entry(stat_path: str) -> Optional[Tuple[str, int, str]]:
+    """Return (comm, ppid, starttime_ticks) from /proc/<pid>/stat or None."""
+    try:
+        with open(stat_path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    lp = raw.find("(")
+    rp = raw.rfind(")")
+    if lp < 0 or rp <= lp:
+        return None
+    comm = raw[lp + 1 : rp]
+    rest = raw[rp + 1 :].split()
+    if len(rest) <= 19:
+        return None
+    try:
+        ppid = int(rest[1])
+    except ValueError:
+        return None
+    starttime = rest[19].strip()
+    if not starttime:
+        return None
+    return comm, ppid, starttime
+
+
+def _parse_proc_cmdline_conversation(cmdline_path: str) -> Optional[str]:
+    """Extract --conversation=<uuid> or --conversation <uuid> from /proc/<pid>/cmdline."""
+    try:
+        with open(cmdline_path, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    args = [part.decode("utf-8", errors="ignore").strip() for part in raw.split(b"\x00")]
+    for idx, arg in enumerate(args):
+        if not arg:
+            continue
+        if arg.startswith("--conversation="):
+            val = arg.split("=", 1)[1].strip()
+            return val or None
+        if arg == "--conversation" and idx + 1 < len(args):
+            val = args[idx + 1].strip()
+            return val or None
+    return None
+
+
+def _resolve_agy_ancestor_identity(
+    *, proc_root: Optional[str] = None
+) -> Tuple[int, str, Optional[str]]:
+    """Walk up /proc/<pid>/stat up to 6 hops to find nearest `agy*` ancestor."""
+    root = _PROC_ROOT if proc_root is None else proc_root
+    ppid = os.getppid()
+    if not root or not os.path.isdir(root):
+        return ppid, "noproc", None
+
+    cur_pid = ppid
+    direct_info: Optional[Tuple[int, str, Optional[str]]] = None
+    visited = set()
+    for hop in range(6):
+        if cur_pid <= 1 or cur_pid in visited:
+            break
+        visited.add(cur_pid)
+        stat_info = _parse_proc_stat_entry(os.path.join(root, str(cur_pid), "stat"))
+        if stat_info is None:
+            break
+        comm, next_ppid, starttime = stat_info
+        conv_id = _parse_proc_cmdline_conversation(
+            os.path.join(root, str(cur_pid), "cmdline")
+        )
+        if hop == 0:
+            direct_info = (cur_pid, starttime, conv_id)
+        if comm.startswith("agy"):
+            return cur_pid, starttime, conv_id
+        cur_pid = next_ppid
+
+    if direct_info is not None:
+        return direct_info
+    return ppid, "noproc", None
+
+
+def _write_session_map(
+    *,
+    session_hash: str,
+    workspace_hash: str,
+    latest_decision_id: Optional[str] = None,
+    preserve_existing_decision_id: bool = False,
+) -> None:
+    """Atomically write session_map/<agy_pid>_<starttime>.json for multi-session attribution."""
+    if not session_hash:
+        return
+    tmp_path = ""
+    try:
+        agy_pid, starttime, _conv_id = _resolve_agy_ancestor_identity()
+        smap_dir = _session_map_dir()
+        _ensure_secure_dir(smap_dir)
+        safe_start = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(starttime or "noproc")) or "noproc"
+        target_path = os.path.join(smap_dir, f"{int(agy_pid)}_{safe_start}.json")
+
+        eff_decision_id = str(latest_decision_id).strip() if latest_decision_id else None
+        if eff_decision_id is None and preserve_existing_decision_id and os.path.isfile(target_path):
+            try:
+                with open(target_path, "r", encoding="utf-8") as fh:
+                    prev = json.load(fh)
+                if isinstance(prev, dict) and prev.get("session_hash") == session_hash:
+                    prev_dec = str(prev.get("latest_decision_id") or "").strip()
+                    if prev_dec:
+                        eff_decision_id = prev_dec
+            except Exception:
+                pass
+
+        map_payload = {
+            "agy_pid": int(agy_pid),
+            "starttime": str(starttime),
+            "session_hash": str(session_hash),
+            "workspace_hash": str(workspace_hash),
+            "latest_decision_id": eff_decision_id,
+            "updated_ts": time.time(),
+        }
+        encoded = (
+            json.dumps(map_payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", dir=smap_dir)
+        try:
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            view = memoryview(encoded)
+            written = 0
+            while written < len(encoded):
+                written += os.write(fd, view[written:])
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, target_path)
+        tmp_path = ""
+
+        now = time.time()
+        try:
+            with os.scandir(smap_dir) as it:
+                for entry in it:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if entry.name.startswith(".tmp_") and now - st.st_mtime > 60:
+                        try:
+                            os.unlink(entry.path)
+                        except OSError:
+                            pass
+                    elif (
+                        entry.name.endswith(".json")
+                        and not entry.name.startswith(".")
+                        and now - st.st_mtime > SESSION_MAP_TTL_SECONDS
+                    ):
+                        try:
+                            os.unlink(entry.path)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+    except Exception:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
 
 def _session_key_filename(platform: str, payload: Dict[str, Any]) -> str:
     conv_id = str(
@@ -1231,6 +1436,14 @@ def _record_funnel_event(
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
         finally:
             os.close(lock_fd)
+        if event_name in ("guard_decision", "prompt_nudge") and sess_hash:
+            dec_id = str(clean_event.get("decision_id") or "").strip() or None
+            _write_session_map(
+                session_hash=sess_hash,
+                workspace_hash=ws_hash,
+                latest_decision_id=dec_id,
+                preserve_existing_decision_id=(dec_id is None),
+            )
     except Exception as exc:
         _log_guard_error(str(event.get("platform") or platform), event_name, exc)
 
@@ -1639,6 +1852,17 @@ def _handle_session_start(
             except OSError:
                 pass
 
+    if isinstance(payload, dict):
+        sess_hash = hashlib.sha256(
+            _session_key_filename(platform, payload).encode("utf-8", errors="ignore")
+        ).hexdigest()[:16]
+        _write_session_map(
+            session_hash=sess_hash,
+            workspace_hash=_workspace_hash(payload),
+            latest_decision_id=None,
+            preserve_existing_decision_id=True,
+        )
+
     opts = _load_guard_config_options()
     mode = _resolve_mode()
     if opts.get("autopilot") and mode in ("advisory", "enforce"):
@@ -1750,17 +1974,19 @@ def _build_prompt_nudge_message(
     recommended_thinking: Optional[str],
     browser_policy: str,
     bg_job_id: Optional[str] = None,
+    decision_id: Optional[str] = None,
 ) -> str:
     if tier not in ("heavy", "everyday"):
         return ""
     model = recommended_model or ("4 Neon" if tier == "heavy" else "4 Hydrogen")
     thinking = recommended_thinking or ("XHigh" if tier == "heavy" else "High")
+    dec_suffix = f" (decision_id={decision_id})" if decision_id else ""
     if bg_job_id:
         return (
             f"[agy-bridge autopilot] Background Web Gemini job {bg_job_id} ({model} / {thinking}) "
             "is ALREADY RUNNING for this prompt. Do NOT answer from scratch — call "
             f"mcp_agy-gemini-bridge_bridge_jobs(action=\"wait\", job_id=\"{bg_job_id}\") "
-            "to fetch the completed answer and save AGY quota."
+            f"to fetch the completed answer and save AGY quota.{dec_suffix}"
         )
     if browser_policy == "existing-only":
         policy_note = "Browser policy: existing-only (reuses attached Chrome when invoked; no warm pool)."
@@ -1775,7 +2001,7 @@ def _build_prompt_nudge_message(
             "Resolve the target doc/file paths first (never upload the whole repo blindly), and offload via "
             f'mcp_agy-gemini-bridge_bridge_run(project=".", files=[...], model="{model}", thinking="{thinking}") '
             "with your task prompt, or probe with quick_outline + <=150-line slices. "
-            f"{policy_note}"
+            f"{policy_note}{dec_suffix}"
         )
     if execution_writing:
         return (
@@ -1783,7 +2009,7 @@ def _build_prompt_nudge_message(
             "Prefer native tool "
             f"mcp_agy-gemini-bridge_bridge_run(prompt='...', model='{model}', thinking='{thinking}') "
             f"(or CLI `agy-bridge run --type content-draft --title '...' --model '{model}' --thinking {thinking} --instructions '...'`) "
-            f"to save AGY quota. {policy_note}"
+            f"to save AGY quota. {policy_note}{dec_suffix}"
         )
     if tier == "heavy":
         return (
@@ -1791,14 +2017,14 @@ def _build_prompt_nudge_message(
             "Probe structure first with quick_outline and targeted <=150-line slices; for >=3 >300-line files "
             "or repo-wide audits/research/reviews, offload via "
             f'mcp_agy-gemini-bridge_bridge_run(project=".", files=[...], model="{model}", thinking="{thinking}") '
-            f"or agy-bridge pack -> relay --mode auto -> collect. {policy_note}"
+            f"or agy-bridge pack -> relay --mode auto -> collect. {policy_note}{dec_suffix}"
         )
     return (
         f"[agy-guard] Everyday offload candidate detected (recommended: {model} / {thinking}). "
         "Prefer native tool "
         f"mcp_agy-gemini-bridge_bridge_run(prompt='...', model='{model}', thinking='{thinking}') "
         f"(or CLI `agy-bridge run --type research --title '...' --model '{model}' --thinking {thinking} --instructions '...'`) "
-        f"to save AGY quota. {policy_note}"
+        f"to save AGY quota. {policy_note}{dec_suffix}"
     )
 
 
@@ -2711,6 +2937,7 @@ def _handle_prompt_submit(
         recommended_thinking=rec_thinking,
         browser_policy=browser_policy,
         bg_job_id=bg_job_id,
+        decision_id=decision_id,
     )
     if carryover_msg and mode in ("advisory", "enforce"):
         msg = f"{carryover_msg}\n{msg}"
@@ -3640,13 +3867,13 @@ def _handle_pre_tool_use(
                             f"(cum={prospective_cum_lines} lines / {prospective_cum_bytes // 1024} KiB). "
                             "Prefer quick_outline + <=150-line slices, or offload via "
                             'mcp_agy-gemini-bridge_bridge_run(project=".", files=[...], model="4 Neon", thinking="XHigh") '
-                            "or agy-bridge pack -> relay --mode auto -> collect."
+                            f"or agy-bridge pack -> relay --mode auto -> collect. (decision_id={decision_id})"
                         )
                     else:
                         msg = (
                             f"[agy-guard] Warning: {len(large_files)}/{effective_large_file_limit} large files read "
                             f"(cum={prospective_cum_lines}/{cum_lines_hard} lines). Next wide read or budget limit will block; "
-                            "switch to <=150-line slices or offload via bridge_run / agy-bridge pack -> relay --mode auto -> collect."
+                            f"switch to <=150-line slices or offload via bridge_run / agy-bridge pack -> relay --mode auto -> collect. (decision_id={decision_id})"
                         )
                     state["pending_post_nudge"] = {"kind": "soft_budget", "msg": msg}
                     state["carryover_nudge_msg"] = msg
@@ -3656,7 +3883,7 @@ def _handle_pre_tool_use(
             strong_msg = (
                 f"[agy-guard] Advisory limit reached ({triggered_info[3]}: {len(large_files)} large files, "
                 f"cum={prospective_cum_lines} lines / {prospective_cum_bytes // 1024} KiB). "
-                "Please offload multi-file reading now via agy-bridge pack -> relay --mode auto -> collect."
+                f"Please offload multi-file reading now via agy-bridge pack -> relay --mode auto -> collect. (decision_id={decision_id})"
             )
             state["pending_post_nudge"] = {"kind": "advisory_hard", "msg": strong_msg}
             state["carryover_nudge_msg"] = strong_msg

@@ -13,8 +13,13 @@ Pure Python 3 stdlib; fast import (<10ms) with lazy imports for heavy bridge mod
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
+import errno
 import hashlib
+import inspect
 import json
+import math
 import os
 import re
 import signal
@@ -25,9 +30,14 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
-AUTOPILOT_VERSION = "2.7.0"
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
+AUTOPILOT_VERSION = "2.9.1"
 
 VALID_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool")
 DEFAULT_BROWSER_POLICY = "existing-first"
@@ -78,6 +88,18 @@ def _reap_spawned_procs() -> None:
             pass
     _SPAWNED_PROCS[:] = alive
 
+DEFAULT_MAX_PARALLEL_TABS = 6
+MIN_PARALLEL_TABS = 1
+MAX_PARALLEL_TABS = 8
+DEFAULT_MAX_CONCURRENT_BG_JOBS = 12
+MIN_CONCURRENT_BG_JOBS = 1
+MAX_CONCURRENT_BG_JOBS = 16
+DEFAULT_MAX_HEAVY_TABS = 4
+MIN_HEAVY_TABS = 1
+DEFAULT_LAUNCH_PACE_SECONDS = 1.5
+MIN_LAUNCH_PACE_SECONDS = 0.0
+MAX_LAUNCH_PACE_SECONDS = 10.0
+
 DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "autopilot": True,
     "mode": "advisory",
@@ -92,7 +114,10 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "default_execution_thinking": "High",
     "default_heavy_model": "4 Neon",
     "default_heavy_thinking": "XHigh",
-    "max_concurrent_bg_jobs": 2,
+    "max_parallel_tabs": DEFAULT_MAX_PARALLEL_TABS,
+    "max_concurrent_bg_jobs": DEFAULT_MAX_CONCURRENT_BG_JOBS,
+    "max_heavy_tabs": DEFAULT_MAX_HEAVY_TABS,
+    "launch_pace_seconds": DEFAULT_LAUNCH_PACE_SECONDS,
     "bg_dispatch_max_chars": 4000,
 }
 
@@ -145,14 +170,26 @@ def resolve_model_routing(
     else:
         eff_thinking = tier_thinking
 
-    is_heavy_timeout = bool(
+    low_m = eff_model.lower()
+    low_t = eff_thinking.lower()
+    is_deep_thinking_timeout = bool(
+        ("neon" in low_m and low_t in ("high", "xhigh"))
+        or ("carbon" in low_m and low_t in ("high", "xhigh"))
+        or low_t == "xhigh"
+    )
+    is_standard_timeout = bool(
         is_plan_or_audit
         or is_execution_write
-        or "neon" in eff_model.lower()
-        or "hydrogen" in eff_model.lower()
-        or "xhigh" in eff_thinking.lower()
+        or "neon" in low_m
+        or "hydrogen" in low_m
     )
-    return eff_model, eff_thinking, (240 if is_heavy_timeout else 180)
+    if is_deep_thinking_timeout:
+        default_timeout_s = 360
+    elif is_standard_timeout:
+        default_timeout_s = 240
+    else:
+        default_timeout_s = 180
+    return eff_model, eff_thinking, default_timeout_s
 
 # Prompts referencing local repo files or code-edit actions should NOT be
 # speculatively pre-dispatched without attaching those files; AGY should call
@@ -373,6 +410,146 @@ def _pid_alive(pid: Optional[int]) -> bool:
         return False
 
 
+def _clamp_int(
+    raw: Any,
+    *,
+    minimum: int,
+    maximum: int,
+) -> Optional[int]:
+    """Parse an integer (rejecting booleans) and clamp to [minimum, maximum], or None."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(str(raw).strip()) if isinstance(raw, str) else int(raw)
+    except (TypeError, ValueError):
+        return None
+    return max(minimum, min(maximum, val))
+
+
+def _clamp_float(
+    raw: Any,
+    *,
+    minimum: float,
+    maximum: float,
+) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(str(raw).strip()) if isinstance(raw, str) else float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return max(minimum, min(maximum, val))
+
+
+def resolve_max_parallel_tabs(
+    explicit: Optional[int] = None,
+    *,
+    cfg: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> int:
+    """Resolve max parallel browser tabs (explicit > env > guard.json > default 6), clamped [1, 8]."""
+    parsed_explicit = _clamp_int(explicit, minimum=MIN_PARALLEL_TABS, maximum=MAX_PARALLEL_TABS)
+    if parsed_explicit is not None:
+        return parsed_explicit
+    src_env = env if env is not None else os.environ
+    raw_env = str(src_env.get("AGY_BRIDGE_MAX_PARALLEL_TABS") or "").strip()
+    if raw_env:
+        parsed_env = _clamp_int(raw_env, minimum=MIN_PARALLEL_TABS, maximum=MAX_PARALLEL_TABS)
+        if parsed_env is not None:
+            return parsed_env
+    src_cfg = cfg if isinstance(cfg, Mapping) else _read_guard_json_dict()
+    parsed_cfg = _clamp_int(
+        src_cfg.get("max_parallel_tabs"),
+        minimum=MIN_PARALLEL_TABS,
+        maximum=MAX_PARALLEL_TABS,
+    )
+    if parsed_cfg is not None:
+        return parsed_cfg
+    return DEFAULT_MAX_PARALLEL_TABS
+
+
+def resolve_max_concurrent_bg_jobs(
+    *,
+    cfg: Optional[Mapping[str, Any]] = None,
+) -> int:
+    """Resolve max concurrent background jobs from guard.json or default 12, clamped [1, 16]."""
+    src_cfg = cfg if isinstance(cfg, Mapping) else _read_guard_json_dict()
+    parsed_cfg = _clamp_int(
+        src_cfg.get("max_concurrent_bg_jobs"),
+        minimum=MIN_CONCURRENT_BG_JOBS,
+        maximum=MAX_CONCURRENT_BG_JOBS,
+    )
+    if parsed_cfg is not None:
+        return parsed_cfg
+    return DEFAULT_MAX_CONCURRENT_BG_JOBS
+
+
+def resolve_max_heavy_tabs(
+    explicit: Optional[int] = None,
+    *,
+    max_slots: Optional[int] = None,
+    cfg: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> int:
+    """Resolve max concurrent heavy tabs (explicit > env > guard.json > default 4), clamped [1, max_parallel_tabs]."""
+    src_env = env if env is not None else os.environ
+    src_cfg = cfg if isinstance(cfg, Mapping) else _read_guard_json_dict()
+    cap = resolve_max_parallel_tabs(explicit=max_slots, cfg=src_cfg, env=src_env)
+    parsed_explicit = _clamp_int(explicit, minimum=MIN_HEAVY_TABS, maximum=cap)
+    if parsed_explicit is not None:
+        return parsed_explicit
+    raw_env = str(src_env.get("AGY_BRIDGE_MAX_HEAVY_TABS") or "").strip()
+    if raw_env:
+        parsed_env = _clamp_int(raw_env, minimum=MIN_HEAVY_TABS, maximum=cap)
+        if parsed_env is not None:
+            return parsed_env
+    parsed_cfg = _clamp_int(
+        src_cfg.get("max_heavy_tabs"),
+        minimum=MIN_HEAVY_TABS,
+        maximum=cap,
+    )
+    if parsed_cfg is not None:
+        return parsed_cfg
+    return max(MIN_HEAVY_TABS, min(cap, DEFAULT_MAX_HEAVY_TABS))
+
+
+def resolve_launch_pace_seconds(
+    explicit: Optional[float] = None,
+    *,
+    cfg: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve launch pace seconds (explicit > env > guard.json > default 1.5), clamped [0.0, 10.0]."""
+    parsed_explicit = _clamp_float(
+        explicit,
+        minimum=MIN_LAUNCH_PACE_SECONDS,
+        maximum=MAX_LAUNCH_PACE_SECONDS,
+    )
+    if parsed_explicit is not None:
+        return parsed_explicit
+    src_env = env if env is not None else os.environ
+    raw_env = str(src_env.get("AGY_BRIDGE_LAUNCH_PACE_SECONDS") or "").strip()
+    if raw_env:
+        parsed_env = _clamp_float(
+            raw_env,
+            minimum=MIN_LAUNCH_PACE_SECONDS,
+            maximum=MAX_LAUNCH_PACE_SECONDS,
+        )
+        if parsed_env is not None:
+            return parsed_env
+    src_cfg = cfg if isinstance(cfg, Mapping) else _read_guard_json_dict()
+    parsed_cfg = _clamp_float(
+        src_cfg.get("launch_pace_seconds"),
+        minimum=MIN_LAUNCH_PACE_SECONDS,
+        maximum=MAX_LAUNCH_PACE_SECONDS,
+    )
+    if parsed_cfg is not None:
+        return parsed_cfg
+    return DEFAULT_LAUNCH_PACE_SECONDS
+
+
 def load_autopilot_config() -> Dict[str, Any]:
     """Load merged autopilot + guard config from ~/.config/agy-gemini-bridge/guard.json."""
     cfg = dict(DEFAULT_AUTOPILOT_CONFIG)
@@ -407,10 +584,11 @@ def load_autopilot_config() -> Dict[str, Any]:
     if env_mode in ("off", "shadow", "advisory", "enforce"):
         cfg["mode"] = env_mode
 
-    try:
-        cfg["max_concurrent_bg_jobs"] = max(1, min(8, int(cfg.get("max_concurrent_bg_jobs", 2))))
-    except (TypeError, ValueError):
-        cfg["max_concurrent_bg_jobs"] = 2
+    eff_max_tabs = resolve_max_parallel_tabs(cfg=raw, env=os.environ)
+    cfg["max_parallel_tabs"] = eff_max_tabs
+    cfg["max_concurrent_bg_jobs"] = resolve_max_concurrent_bg_jobs(cfg=raw)
+    cfg["max_heavy_tabs"] = resolve_max_heavy_tabs(max_slots=eff_max_tabs, cfg=raw, env=os.environ)
+    cfg["launch_pace_seconds"] = resolve_launch_pace_seconds(cfg=raw, env=os.environ)
     try:
         cfg["bg_dispatch_max_chars"] = max(256, min(16000, int(cfg.get("bg_dispatch_max_chars", 4000))))
     except (TypeError, ValueError):
@@ -418,21 +596,66 @@ def load_autopilot_config() -> Dict[str, Any]:
     return cfg
 
 
-def save_guard_config_patch(patch: Dict[str, Any]) -> Dict[str, Any]:
-    """Atomically patch guard.json while preserving all unrelated user keys."""
-    cfg_path = guard_config_path()
-    existing: Dict[str, Any] = {}
-    if cfg_path.is_file():
+@contextlib.contextmanager
+def _sidecar_flock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive advisory flock on a persistent sidecar lock file."""
+    _ensure_secure_dir(lock_path.parent)
+    if fcntl is None:
+        yield
+        return
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
         try:
-            with open(cfg_path, "r", encoding="utf-8") as fh:
-                raw = json.load(fh)
-            if isinstance(raw, dict):
-                existing = raw
-        except Exception:
-            existing = {}
-    existing.update(patch)
-    _atomic_write_json(cfg_path, existing)
-    return existing
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def _guard_config_lock(cfg_path: Optional[Path] = None) -> Iterator[None]:
+    """Acquire the shared exclusive lock for guard.json."""
+    target = cfg_path if cfg_path is not None else guard_config_path()
+    lock_path = target.with_name(target.name + ".lock")
+    with _sidecar_flock(lock_path):
+        yield
+
+
+def save_guard_config_patch(patch: Dict[str, Any]) -> Dict[str, Any]:
+    """Atomically patch guard.json under exclusive lock, failing closed on corruption."""
+    cfg_path = guard_config_path()
+    with _guard_config_lock(cfg_path):
+        existing: Dict[str, Any] = {}
+        if os.path.lexists(cfg_path):
+            try:
+                raw_text = cfg_path.read_text(encoding="utf-8")
+                raw = json.loads(raw_text)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(
+                    f"Refusing to overwrite corrupted guard.json at {cfg_path}: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+            if not isinstance(raw, dict):
+                raise ValueError(
+                    f"Refusing to overwrite corrupted guard.json at {cfg_path}: "
+                    f"expected JSON object, got {type(raw).__name__}"
+                )
+            existing = dict(raw)
+        existing.update(patch)
+        _atomic_write_json(cfg_path, existing)
+        return existing
 
 
 def resolve_relay_socket_path() -> Path:
@@ -615,6 +838,277 @@ def _read_job_file(path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
+_TERMINAL_JOB_STATUSES = ("done", "error", "cancelled", "failed")
+
+_CORRELATION_ENV_FIELDS: Tuple[Tuple[str, str], ...] = (
+    ("trigger_id", "AGY_BRIDGE_TRIGGER_ID"),
+    ("decision_id", "AGY_BRIDGE_DECISION_ID"),
+    ("session_hash", "AGY_BRIDGE_SESSION_HASH"),
+    ("offload_id", "AGY_BRIDGE_OFFLOAD_ID"),
+    ("attempt_id", "AGY_BRIDGE_ATTEMPT_ID"),
+)
+
+
+def _is_terminal_job_status(status: Any) -> bool:
+    return str(status or "") in _TERMINAL_JOB_STATUSES
+
+
+def _is_forbidden_transition(prev_status: str, next_status: str) -> bool:
+    if not prev_status or prev_status == next_status:
+        return False
+    if prev_status in _TERMINAL_JOB_STATUSES:
+        return True
+    if prev_status == "running" and next_status == "queued":
+        return True
+    return False
+
+
+@contextlib.contextmanager
+def _jobs_dir_lock(jobs_root: Optional[Path] = None) -> Iterator[None]:
+    """Acquire an exclusive flock on <jobs_dir>/.jobs.lock."""
+    jdir = jobs_root if jobs_root is not None else jobs_dir()
+    with _sidecar_flock(jdir / ".jobs.lock"):
+        yield
+
+
+@contextlib.contextmanager
+def _job_lock(job_path: Path) -> Iterator[None]:
+    """Acquire an exclusive flock on the persistent <job_id>.lock sidecar."""
+    with _sidecar_flock(job_path.with_suffix(".lock")):
+        yield
+
+
+def _mutate_job(
+    job_path: Path,
+    mutator: Callable[[Dict[str, Any]], Any],
+    fallback_record: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Atomically read, mutate, enforce monotonic transitions, and write job JSON under <job_id>.lock."""
+    with _job_lock(job_path):
+        disk_rec = _read_job_file(job_path)
+        if disk_rec is not None:
+            base = copy.deepcopy(disk_rec)
+        elif fallback_record is not None:
+            base = copy.deepcopy(fallback_record)
+        else:
+            raise FileNotFoundError(f"Job record missing or unreadable: {job_path}")
+
+        snapshot = copy.deepcopy(base)
+        prev_status = str(snapshot.get("status") or "")
+        mutator(base)
+        next_status = str(base.get("status") or "")
+        if _is_forbidden_transition(prev_status, next_status):
+            base = snapshot
+
+        if disk_rec is None or base != snapshot:
+            _atomic_write_json(job_path, base)
+        return base
+
+
+def _is_bare_or_missing_chat_url(url: Any) -> bool:
+    s = str(url or "").strip()
+    if not s:
+        return True
+    base = s.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    return base == "/app" or base.endswith("/app")
+
+
+def _read_chat_url_sidecar(job_path: Path) -> str:
+    sidecar = job_path.with_suffix(".chat_url")
+    try:
+        if sidecar.is_file():
+            raw = sidecar.read_text(encoding="utf-8", errors="replace").strip()
+            for line in raw.splitlines():
+                cleaned = line.strip()
+                if cleaned:
+                    return cleaned
+    except OSError:
+        pass
+    return ""
+
+
+def _populate_chat_url_from_sidecar(job: Dict[str, Any], job_path: Path) -> None:
+    if not _is_bare_or_missing_chat_url(job.get("chat_url")):
+        return
+    sidecar_url = _read_chat_url_sidecar(job_path)
+    if sidecar_url and not _is_bare_or_missing_chat_url(sidecar_url):
+        job["chat_url"] = sidecar_url
+    elif sidecar_url and not str(job.get("chat_url") or "").strip():
+        job["chat_url"] = sidecar_url
+
+
+def _build_worker_env(
+    job_record: Mapping[str, Any],
+    job_path: Path,
+    base_env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
+    env = dict(base_env if base_env is not None else os.environ)
+    env["AGY_DISABLE_BRIDGE_GUARD_HOOK"] = "1"
+    env["AGY_BRIDGE_CHAT_URL_FILE"] = str(job_path.with_suffix(".chat_url"))
+    for field, env_key in _CORRELATION_ENV_FIELDS:
+        val = str(job_record.get(field) or "").strip()
+        if val:
+            env[env_key] = val
+    return env
+
+
+@contextlib.contextmanager
+def _scoped_worker_env(job_record: Mapping[str, Any], job_path: Path) -> Iterator[None]:
+    desired: Dict[str, str] = {
+        "AGY_DISABLE_BRIDGE_GUARD_HOOK": "1",
+        "AGY_BRIDGE_CHAT_URL_FILE": str(job_path.with_suffix(".chat_url")),
+    }
+    for field, env_key in _CORRELATION_ENV_FIELDS:
+        val = str(job_record.get(field) or "").strip()
+        if val:
+            desired[env_key] = val
+    prev: Dict[str, Optional[str]] = {k: os.environ.get(k) for k in desired}
+    os.environ.update(desired)
+    try:
+        yield
+    finally:
+        for k, old_v in prev.items():
+            if old_v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old_v
+
+
+def _resolve_bridge_root_path(bridge_root: Optional[Path] = None) -> Path:
+    """Resolve bridge_work root path without creating directories."""
+    if bridge_root is not None and str(bridge_root).strip():
+        return Path(bridge_root).expanduser().resolve()
+    raw_env = (
+        os.environ.get("AGY_GEMINI_BRIDGE_ROOT", "").strip()
+        or os.environ.get("AGY_BRIDGE_ROOT", "").strip()
+    )
+    if raw_env:
+        return Path(raw_env).expanduser().resolve()
+    return _home_dir() / ".local" / "share" / "agy-gemini-bridge" / "bridge_work"
+
+
+def _is_flock_held(lock_path: Path) -> bool:
+    """Read-only non-blocking probe returning True if lock_path exists and is flock-held."""
+    if fcntl is None or not lock_path.exists():
+        return False
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return False
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+            return False
+        except OSError as exc:
+            if isinstance(exc, BlockingIOError) or exc.errno in (
+                errno.EACCES,
+                errno.EAGAIN,
+                errno.EWOULDBLOCK,
+            ):
+                return True
+            return False
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def is_browser_harness_lock_busy(bridge_root: Optional[Path] = None) -> bool:
+    """Non-blocking probe returning True if browser_harness.lock is currently held."""
+    root = _resolve_bridge_root_path(bridge_root)
+    return _is_flock_held(root / "00_STATE" / "browser_harness.lock")
+
+
+def get_browser_slot_pool_status(
+    bridge_root: Optional[Path] = None,
+    max_slots: Optional[int] = None,
+    max_heavy_slots: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Non-blocking probe of legacy browser_harness.lock, slot locks, and optional heavy-tab pool."""
+    k = resolve_max_parallel_tabs(explicit=max_slots)
+    h = resolve_max_heavy_tabs(explicit=max_heavy_slots, max_slots=k)
+    root = _resolve_bridge_root_path(bridge_root)
+    try:
+        repo_str = str(_repo_root())
+        if repo_str not in sys.path:
+            sys.path.insert(0, repo_str)
+        import web_relay  # noqa: E402
+
+        relay_probe = getattr(web_relay, "get_browser_slot_pool_status", None)
+        if callable(relay_probe):
+            call_kwargs: Dict[str, Any] = {"bridge_root": root, "max_slots": k}
+            try:
+                params = inspect.signature(relay_probe).parameters
+                if "max_heavy_slots" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    call_kwargs["max_heavy_slots"] = h
+            except (TypeError, ValueError):
+                pass
+            res = relay_probe(**call_kwargs)
+            if isinstance(res, dict):
+                return dict(res)
+    except Exception:
+        pass
+
+    state_dir = root / "00_STATE"
+    legacy_held = _is_flock_held(state_dir / "browser_harness.lock")
+    slots_dir = state_dir / "browser_slots"
+    busy_slot_ids = [i for i in range(k) if _is_flock_held(slots_dir / f"slot_{i}.lock")]
+    busy_slots = len(busy_slot_ids)
+    free_slots = 0 if legacy_held else max(0, k - busy_slots)
+    all_busy = legacy_held or (busy_slots >= k)
+    return {
+        "max_slots": k,
+        "busy_slots": busy_slots,
+        "free_slots": free_slots,
+        "busy_slot_ids": busy_slot_ids,
+        "legacy_lock_held": legacy_held,
+        "all_busy": all_busy,
+    }
+
+
+def are_all_browser_slots_busy(
+    bridge_root: Optional[Path] = None,
+    max_slots: Optional[int] = None,
+    *,
+    is_heavy: bool = False,
+    max_heavy_slots: Optional[int] = None,
+) -> bool:
+    """Return True when legacy lock is held, all K slots are busy, or (is_heavy and heavy pool is busy)."""
+    try:
+        params = inspect.signature(get_browser_slot_pool_status).parameters
+        accepts_heavy = "max_heavy_slots" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_heavy = False
+    if accepts_heavy:
+        st = get_browser_slot_pool_status(
+            bridge_root=bridge_root,
+            max_slots=max_slots,
+            max_heavy_slots=max_heavy_slots,
+        )
+    else:
+        st = get_browser_slot_pool_status(bridge_root=bridge_root, max_slots=max_slots)
+    all_busy = bool(st.get("all_busy", False))
+    heavy_all_busy = bool(st.get("heavy_all_busy", False))
+    return all_busy or (bool(is_heavy) and heavy_all_busy)
+
+
+def _reread_job_record(path: Path) -> Optional[Dict[str, Any]]:
+    """Re-read the freshest job record from disk; None if missing/corrupt."""
+    return _read_job_file(path)
+
+
 def _reconcile_job_liveness(job: Dict[str, Any], path: Path) -> Dict[str, Any]:
     """If a job claims to be running/queued but its worker PID died, mark it error."""
     status = str(job.get("status") or "")
@@ -625,24 +1119,36 @@ def _reconcile_job_liveness(job: Dict[str, Any], path: Path) -> Dict[str, Any]:
     if isinstance(pid, int) and pid > 0 and not _pid_alive(pid):
         # Allow a tiny grace window right after spawn before worker writes pid/done
         if age_s > 2.0:
-            reloaded = _read_job_file(path)
-            if reloaded and reloaded.get("status") not in ("queued", "running"):
-                return reloaded
-            job["status"] = "error"
-            job["error"] = job.get("error") or "Background bridge worker exited unexpectedly."
-            job["finished_at"] = _utc_now_iso()
-            job["finished_at_ts"] = time.time()
+            def _mark_dead_pid(rec: Dict[str, Any]) -> None:
+                if str(rec.get("status") or "") not in ("queued", "running"):
+                    return
+                rec_pid = rec.get("pid")
+                if isinstance(rec_pid, int) and rec_pid > 0 and _pid_alive(rec_pid):
+                    return
+                rec["status"] = "error"
+                rec["error"] = rec.get("error") or "Background bridge worker exited unexpectedly."
+                rec["finished_at"] = _utc_now_iso()
+                rec["finished_at_ts"] = time.time()
+                _populate_chat_url_from_sidecar(rec, path)
+                rec_chat_url = str(rec.get("chat_url") or "").strip()
+                if rec_chat_url and rec_chat_url not in str(rec["error"]):
+                    rec["error"] = f"{rec['error']} (chat_url={rec_chat_url})"
+
             try:
-                _atomic_write_json(path, job)
+                return _mutate_job(path, _mark_dead_pid, fallback_record=job)
             except OSError:
                 pass
     elif status == "queued" and age_s > 30.0 and not pid:
-        job["status"] = "error"
-        job["error"] = "Background bridge worker failed to start within 30s."
-        job["finished_at"] = _utc_now_iso()
-        job["finished_at_ts"] = time.time()
+        def _mark_stale_queued(rec: Dict[str, Any]) -> None:
+            if str(rec.get("status") or "") != "queued" or rec.get("pid"):
+                return
+            rec["status"] = "error"
+            rec["error"] = "Background bridge worker failed to start within 30s."
+            rec["finished_at"] = _utc_now_iso()
+            rec["finished_at_ts"] = time.time()
+
         try:
-            _atomic_write_json(path, job)
+            return _mutate_job(path, _mark_stale_queued, fallback_record=job)
         except OSError:
             pass
     return job
@@ -725,9 +1231,15 @@ def get_job(job_id: str, *, include_result: bool = True) -> Optional[Dict[str, A
     if not job:
         return None
     job = _reconcile_job_liveness(job, p)
+    _populate_chat_url_from_sidecar(job, p)
     if not include_result:
         return {k: v for k, v in job.items() if k != "result_text" and k != "prompt"}
     return job
+
+
+def get_job_status(job_id: str, *, include_result: bool = True) -> Optional[Dict[str, Any]]:
+    """Backward/alias wrapper around get_job() populating early .chat_url sidecar."""
+    return get_job(job_id, include_result=include_result)
 
 
 def cancel_job(job_id: str) -> Dict[str, Any]:
@@ -741,7 +1253,7 @@ def cancel_job(job_id: str) -> Dict[str, Any]:
     if not job:
         return {"ok": False, "error": f"Corrupted job file: {job_id}"}
     status = str(job.get("status") or "")
-    if status in ("done", "error", "cancelled"):
+    if _is_terminal_job_status(status):
         return {"ok": True, "job_id": job_id, "status": status, "already_terminal": True}
     pid = job.get("pid")
     killed = False
@@ -758,11 +1270,19 @@ def cancel_job(job_id: str) -> Dict[str, Any]:
             except Exception:
                 pass
     _reap_spawned_procs()
-    job["status"] = "cancelled"
-    job["finished_at"] = _utc_now_iso()
-    job["finished_at_ts"] = time.time()
-    job["error"] = "Cancelled by user/agent."
-    _atomic_write_json(p, job)
+
+    def _mark_cancelled(rec: Dict[str, Any]) -> None:
+        if _is_terminal_job_status(rec.get("status")):
+            return
+        rec["status"] = "cancelled"
+        rec["finished_at"] = _utc_now_iso()
+        rec["finished_at_ts"] = time.time()
+        rec["error"] = "Cancelled by user/agent."
+
+    updated = _mutate_job(p, _mark_cancelled, fallback_record=job)
+    final_status = str(updated.get("status") or "")
+    if final_status != "cancelled":
+        return {"ok": True, "job_id": job_id, "status": final_status, "already_terminal": True}
     return {"ok": True, "job_id": job_id, "status": "cancelled", "killed_pid": pid if killed else None}
 
 
@@ -789,6 +1309,9 @@ def spawn_background_job(
     trigger_id: Optional[str] = None,
     decision_id: Optional[str] = None,
     role: Optional[str] = None,
+    session_hash: Optional[str] = None,
+    offload_id: Optional[str] = None,
+    attempt_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create a persistent job record and spawn a detached background worker (<5ms)."""
     cfg = load_autopilot_config()
@@ -810,88 +1333,96 @@ def spawn_background_job(
         eff_timeout_s = default_timeout_s
     jdir = jobs_dir()
     _ensure_secure_dir(jdir)
-    _prune_old_jobs()
 
     prompt_hash = _compute_prompt_hash(prompt, task_type, eff_model, eff_thinking)
     now = time.time()
 
-    # Check active concurrency and deduplication
-    active_count = 0
-    for existing in list_jobs(limit=50):
-        st = str(existing.get("status") or "")
-        if st in ("queued", "running"):
-            active_count += 1
-        if (
-            dedup_window_s > 0
-            and existing.get("prompt_hash") == prompt_hash
-            and st in ("queued", "running", "done")
-            and (now - float(existing.get("created_at_ts") or 0.0)) <= dedup_window_s
-        ):
+    with _jobs_dir_lock(jdir):
+        _prune_old_jobs()
+
+        # Check active concurrency and deduplication atomically under .jobs.lock
+        active_count = 0
+        for existing in list_jobs(limit=50):
+            st = str(existing.get("status") or "")
+            if st in ("queued", "running"):
+                active_count += 1
+            if (
+                dedup_window_s > 0
+                and existing.get("prompt_hash") == prompt_hash
+                and st in ("queued", "running", "done")
+                and (now - float(existing.get("created_at_ts") or 0.0)) <= dedup_window_s
+            ):
+                return {
+                    "dispatched": True,
+                    "deduplicated": True,
+                    "job_id": existing["job_id"],
+                    "status": st,
+                    "model": existing.get("model"),
+                    "thinking": existing.get("thinking"),
+                    "source": existing.get("source"),
+                }
+
+        max_conc = int(cfg.get("max_concurrent_bg_jobs", DEFAULT_MAX_CONCURRENT_BG_JOBS))
+        if active_count >= max_conc:
             return {
-                "dispatched": True,
-                "deduplicated": True,
-                "job_id": existing["job_id"],
-                "status": st,
-                "model": existing.get("model"),
-                "thinking": existing.get("thinking"),
-                "source": existing.get("source"),
+                "dispatched": False,
+                "reason": "concurrency_cap",
+                "active_jobs": active_count,
+                "max_concurrent_bg_jobs": max_conc,
             }
 
-    max_conc = int(cfg.get("max_concurrent_bg_jobs", 2))
-    if active_count >= max_conc:
-        return {
-            "dispatched": False,
-            "reason": "concurrency_cap",
-            "active_jobs": active_count,
-            "max_concurrent_bg_jobs": max_conc,
+        job_id = f"bg-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        job_path = _job_file_path(job_id)
+        record: Dict[str, Any] = {
+            "job_id": job_id,
+            "status": "queued",
+            "source": source,
+            "title": str(title or "Background Bridge Task")[:120],
+            "task_type": task_type,
+            "model": eff_model,
+            "thinking": eff_thinking,
+            "mode": mode,
+            "transport": transport,
+            "project": project,
+            "files": list(files) if files else [],
+            "diff": bool(diff),
+            "from_brain": from_brain,
+            "bridge_root": bridge_root,
+            "synthetic": bool(synthetic),
+            "timeout_seconds": eff_timeout_s,
+            "reuse_existing": eff_reuse_existing,
+            "no_launch": eff_no_launch,
+            "prompt": prompt,
+            "prompt_chars": len(prompt),
+            "prompt_hash": prompt_hash,
+            "created_at": _utc_now_iso(),
+            "created_at_ts": now,
+            "started_at": None,
+            "finished_at": None,
+            "finished_at_ts": None,
+            "elapsed_ms": None,
+            "pid": None,
+            "task_id": None,
+            "channel": None,
+            "result_path": None,
+            "result_preview": None,
+            "result_text": None,
+            "usage_tokens": None,
+            "error": None,
         }
-
-    job_id = f"bg-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-    job_path = _job_file_path(job_id)
-    record: Dict[str, Any] = {
-        "job_id": job_id,
-        "status": "queued",
-        "source": source,
-        "title": str(title or "Background Bridge Task")[:120],
-        "task_type": task_type,
-        "model": eff_model,
-        "thinking": eff_thinking,
-        "mode": mode,
-        "transport": transport,
-        "project": project,
-        "files": list(files) if files else [],
-        "diff": bool(diff),
-        "from_brain": from_brain,
-        "bridge_root": bridge_root,
-        "synthetic": bool(synthetic),
-        "timeout_seconds": eff_timeout_s,
-        "reuse_existing": eff_reuse_existing,
-        "no_launch": eff_no_launch,
-        "prompt": prompt,
-        "prompt_chars": len(prompt),
-        "prompt_hash": prompt_hash,
-        "created_at": _utc_now_iso(),
-        "created_at_ts": now,
-        "started_at": None,
-        "finished_at": None,
-        "finished_at_ts": None,
-        "elapsed_ms": None,
-        "pid": None,
-        "task_id": None,
-        "channel": None,
-        "result_path": None,
-        "result_preview": None,
-        "result_text": None,
-        "usage_tokens": None,
-        "error": None,
-    }
-    if trigger_id:
-        record["trigger_id"] = str(trigger_id).strip()
-    if decision_id:
-        record["decision_id"] = str(decision_id).strip()
-    if role:
-        record["role"] = str(role).strip()
-    _atomic_write_json(job_path, record)
+        if trigger_id and str(trigger_id).strip():
+            record["trigger_id"] = str(trigger_id).strip()
+        if decision_id and str(decision_id).strip():
+            record["decision_id"] = str(decision_id).strip()
+        if role and str(role).strip():
+            record["role"] = str(role).strip()
+        if session_hash and str(session_hash).strip():
+            record["session_hash"] = str(session_hash).strip()
+        if offload_id and str(offload_id).strip():
+            record["offload_id"] = str(offload_id).strip()
+        if attempt_id and str(attempt_id).strip():
+            record["attempt_id"] = str(attempt_id).strip()
+        _atomic_write_json(job_path, record)
 
     worker_cmd = [
         sys.executable,
@@ -901,8 +1432,7 @@ def spawn_background_job(
         "--job-id",
         job_id,
     ]
-    env = os.environ.copy()
-    env["AGY_DISABLE_BRIDGE_GUARD_HOOK"] = "1"
+    env = _build_worker_env(record, job_path)
     try:
         proc = subprocess.Popen(
             worker_cmd,
@@ -915,26 +1445,36 @@ def spawn_background_job(
         )
         _SPAWNED_PROCS.append(proc)
         _reap_spawned_procs()
-        record["pid"] = proc.pid
-        _atomic_write_json(job_path, record)
+
+        def _attach_pid(rec: Dict[str, Any]) -> None:
+            if not rec.get("pid"):
+                rec["pid"] = proc.pid
+
+        record = _mutate_job(job_path, _attach_pid, fallback_record=record)
     except Exception as exc:
-        record["status"] = "error"
-        record["error"] = f"Failed to spawn background worker: {type(exc).__name__}: {exc}"
-        record["finished_at"] = _utc_now_iso()
-        record["finished_at_ts"] = time.time()
-        _atomic_write_json(job_path, record)
+        err_msg = f"Failed to spawn background worker: {type(exc).__name__}: {exc}"
+
+        def _mark_spawn_error(rec: Dict[str, Any]) -> None:
+            if _is_terminal_job_status(rec.get("status")):
+                return
+            rec["status"] = "error"
+            rec["error"] = err_msg
+            rec["finished_at"] = _utc_now_iso()
+            rec["finished_at_ts"] = time.time()
+
+        record = _mutate_job(job_path, _mark_spawn_error, fallback_record=record)
         return {
             "dispatched": False,
             "reason": "spawn_error",
             "job_id": job_id,
-            "error": record["error"],
+            "error": record.get("error") or "Failed to spawn background worker",
         }
 
     return {
         "dispatched": True,
         "deduplicated": False,
         "job_id": job_id,
-        "status": "queued",
+        "status": str(record.get("status") or "queued"),
         "pid": proc.pid,
         "model": eff_model,
         "thinking": eff_thinking,
@@ -951,10 +1491,16 @@ def wait_job(
     """Wait until a background job reaches terminal state or timeout expires."""
     deadline = time.monotonic() + max(0.1, float(timeout_s))
     last: Optional[Dict[str, Any]] = None
+    try:
+        job_path = _job_file_path(job_id)
+    except ValueError:
+        job_path = None
     while True:
         job = get_job(job_id, include_result=True)
         if job is None:
             return {"ok": False, "job_id": job_id, "error": f"Job not found: {job_id}"}
+        if job_path is not None:
+            _populate_chat_url_from_sidecar(job, job_path)
         last = job
         status = str(job.get("status") or "")
         if status in ("done", "error", "cancelled"):
@@ -970,6 +1516,7 @@ def wait_job(
                 "result_path": job.get("result_path"),
                 "result_text": job.get("result_text"),
                 "usage_tokens": job.get("usage_tokens"),
+                "chat_url": job.get("chat_url"),
                 "error": job.get("error"),
             }
         if time.monotonic() >= deadline:
@@ -980,6 +1527,7 @@ def wait_job(
                 "status": status,
                 "model": last.get("model"),
                 "thinking": last.get("thinking"),
+                "chat_url": last.get("chat_url"),
                 "error": f"Job {job_id} is still {status} after {timeout_s:.1f}s; call wait again or check status.",
             }
         time.sleep(max(0.05, min(1.0, float(poll_interval))))
@@ -988,164 +1536,219 @@ def wait_job(
 def _execute_worker_job(job_id: str) -> int:
     """Internal detached worker entrypoint: executes a queued job via bridge.cmd_run."""
     job_path = _job_file_path(job_id)
-    job = _read_job_file(job_path)
-    if not job:
-        return 1
-    if job.get("status") == "cancelled":
-        return 0
-
     t0 = time.monotonic()
-    job["status"] = "running"
-    job["pid"] = os.getpid()
-    job["started_at"] = _utc_now_iso()
-    _atomic_write_json(job_path, job)
+
+    def _mark_running(rec: Dict[str, Any]) -> None:
+        if _is_terminal_job_status(rec.get("status")):
+            return
+        rec["status"] = "running"
+        rec["pid"] = os.getpid()
+        rec["started_at"] = _utc_now_iso()
 
     try:
-        # Optional test hook for fast deterministic worker verification without network/browser
-        mock_reply = os.environ.get("AGY_BRIDGE_MOCK_WORKER_REPLY", "").strip()
-        if mock_reply:
-            mock_delay = float(os.environ.get("AGY_BRIDGE_MOCK_WORKER_DELAY_S", "0") or "0")
-            if mock_delay > 0:
-                time.sleep(min(5.0, mock_delay))
-            elapsed_ms = int(round((time.monotonic() - t0) * 1000))
-            job["status"] = "done"
-            job["channel"] = "mock-warm-pool"
-            job["task_id"] = f"mock-{job_id}"
-            job["result_text"] = mock_reply[:MAX_RESULT_STORED_CHARS]
-            job["result_preview"] = mock_reply[:300]
-            job["elapsed_ms"] = elapsed_ms
-            job["usage_tokens"] = {
-                "input_est": max(1, len(str(job.get("prompt") or "")) // 4),
-                "output_est": max(1, len(mock_reply) // 4),
-            }
-            job["finished_at"] = _utc_now_iso()
-            job["finished_at_ts"] = time.time()
-            _atomic_write_json(job_path, job)
-            _emit_worker_correlation(job, status="complete", elapsed_ms=elapsed_ms)
-            return 0
-
-        repo_str = str(_repo_root())
-        if repo_str not in sys.path:
-            sys.path.insert(0, repo_str)
-        import bridge  # noqa: E402
-
-        cfg = load_autopilot_config()
-        policy_no_launch = effective_no_launch(cfg=cfg)
-        eff_no_launch = bool(job.get("no_launch", False)) or policy_no_launch
-        eff_reuse_existing = bool(job.get("reuse_existing", False)) or eff_no_launch
-        files_arg = [job["files"]] if job.get("files") else None
-        eff_model, eff_thinking, default_timeout_s = resolve_model_routing(
-            cfg,
-            task_type=str(job.get("task_type") or "research"),
-            files=files_arg,
-            diff=bool(job.get("diff", False)),
-            model=job.get("model"),
-            thinking=job.get("thinking"),
-            source=str(job.get("source") or "mcp_background"),
-        )
-        raw_timeout = job.get("timeout_seconds")
-        eff_timeout = max(10, min(600, int(raw_timeout if raw_timeout is not None else default_timeout_s)))
-
-        ns = argparse.Namespace(
-            bridge_root=job.get("bridge_root"),
-            remote=None,
-            no_sync=True,
-            type=job.get("task_type") or "research",
-            title=job.get("title") or "Background Bridge Task",
-            project=job.get("project"),
-            files=files_arg,
-            diff=bool(job.get("diff", False)),
-            extra_context=None,
-            from_brain=job.get("from_brain"),
-            brain_max_kb=16,
-            brain_turns=6,
-            max_snapshot_kb=512,
-            model=eff_model,
-            thinking=eff_thinking,
-            instructions=job.get("prompt") or "",
-            mode=job.get("mode") or "auto",
-            transport=job.get("transport") or "auto",
-            writeback="dom",
-            git_remote=None,
-            sync_repo=None,
-            allow_dirty=False,
-            attach=None,
-            tool_mode="",
-            timeout=eff_timeout,
-            cdp_url=bridge.DEFAULT_CDP_URL,
-            llm_url=bridge.DEFAULT_LLM_URL,
-            llm_model=bridge.DEFAULT_LLM_MODEL,
-            gem_url=None,
-            reuse_existing=eff_reuse_existing,
-            no_launch=eff_no_launch,
-            attach_existing=False,
-            wait_allow=bridge.DEFAULT_WAIT_ALLOW_SECONDS,
-            devtools_active_port_file=None,
-            upload_timeout=bridge.DEFAULT_UPLOAD_TIMEOUT_SECONDS,
-            debug_upload=False,
-            gem_slots=False,
-            async_sync=True,
-            cold=False,
-            strict_warm_pool=False,
-            pool_size=None,
-            synthetic=bool(job.get("synthetic", False)),
-        )
-        res = bridge.cmd_run(ns)
-        elapsed_ms = int(round((time.monotonic() - t0) * 1000))
-        result_path = (
-            res.get("archived_result")
-            or res.get("result_path")
-            or res.get("outbox_result")
-        )
-        result_text = ""
-        if isinstance(result_path, str) and os.path.isfile(result_path):
-            try:
-                result_text = Path(result_path).read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                result_text = ""
-        if not result_text and isinstance(res.get("result_md"), str):
-            result_text = res["result_md"]
-        if not result_text and isinstance(res.get("reply_preview"), str):
-            result_text = res["reply_preview"]
-        if not result_text and isinstance(res.get("bundle_instructions"), str):
-            result_text = res["bundle_instructions"]
-
-        latest = _read_job_file(job_path)
-        if latest and latest.get("status") == "cancelled":
-            return 0
-
-        job["status"] = "done"
-        job["task_id"] = res.get("task_id") or res.get("taskId")
-        job["channel"] = res.get("channel") or res.get("mode")
-        job["result_path"] = result_path
-        job["result_text"] = result_text[:MAX_RESULT_STORED_CHARS]
-        job["result_preview"] = result_text[:300]
-        job["elapsed_ms"] = elapsed_ms
-        job["usage_tokens"] = {
-            "input_est": res.get("input_tokens_est") or res.get("estimated_input_tokens"),
-            "output_est": res.get("output_tokens_est") or res.get("estimated_output_tokens"),
-            "saved_est": res.get("estimated_saved_tokens"),
-            "prompt_tokens_est": res.get("prompt_tokens_est"),
-            "bundle_tokens_est": res.get("bundle_tokens_est"),
-            "input_scope": res.get("input_scope"),
-        }
-        job["finished_at"] = _utc_now_iso()
-        job["finished_at_ts"] = time.time()
-        _atomic_write_json(job_path, job)
-        raw_st = str(res.get("status") or "OK").strip().upper()
-        corr_st = "partial" if "PARTIAL" in raw_st else ("error" if raw_st in ("ERROR", "FAIL", "FAILED") or res.get("error") else "complete")
-        _emit_worker_correlation(job, status=corr_st, elapsed_ms=elapsed_ms)
-        return 0
-    except BaseException as exc:
-        elapsed_ms = int(round((time.monotonic() - t0) * 1000))
-        job["status"] = "error"
-        job["elapsed_ms"] = elapsed_ms
-        job["error"] = f"{type(exc).__name__}: {str(exc)[:600]}"
-        job["finished_at"] = _utc_now_iso()
-        job["finished_at_ts"] = time.time()
-        _atomic_write_json(job_path, job)
-        _emit_worker_correlation(job, status="error", elapsed_ms=elapsed_ms, note=job["error"])
+        job = _mutate_job(job_path, _mark_running)
+    except (FileNotFoundError, OSError):
         return 1
+    if _is_terminal_job_status(job.get("status")):
+        return 0
+
+    with _scoped_worker_env(job, job_path):
+        try:
+            # Optional test hook for fast deterministic worker verification without network/browser
+            mock_reply = os.environ.get("AGY_BRIDGE_MOCK_WORKER_REPLY", "").strip()
+            if mock_reply:
+                mock_delay = float(os.environ.get("AGY_BRIDGE_MOCK_WORKER_DELAY_S", "0") or "0")
+                if mock_delay > 0:
+                    time.sleep(min(5.0, mock_delay))
+                elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+
+                def _mark_mock_done(rec: Dict[str, Any]) -> None:
+                    if _is_terminal_job_status(rec.get("status")):
+                        return
+                    rec["status"] = "done"
+                    rec["channel"] = "mock-warm-pool"
+                    rec["task_id"] = f"mock-{job_id}"
+                    rec["result_text"] = mock_reply[:MAX_RESULT_STORED_CHARS]
+                    rec["result_preview"] = mock_reply[:300]
+                    rec["elapsed_ms"] = elapsed_ms
+                    rec["usage_tokens"] = {
+                        "input_est": max(1, len(str(rec.get("prompt") or "")) // 4),
+                        "output_est": max(1, len(mock_reply) // 4),
+                    }
+                    rec["finished_at"] = _utc_now_iso()
+                    rec["finished_at_ts"] = time.time()
+                    _populate_chat_url_from_sidecar(rec, job_path)
+
+                job = _mutate_job(job_path, _mark_mock_done, fallback_record=job)
+                if job.get("status") != "done":
+                    return 0
+                _emit_worker_correlation(job, status="complete", elapsed_ms=elapsed_ms)
+                return 0
+
+            repo_str = str(_repo_root())
+            if repo_str not in sys.path:
+                sys.path.insert(0, repo_str)
+            import bridge  # noqa: E402
+
+            cfg = load_autopilot_config()
+            policy_no_launch = effective_no_launch(cfg=cfg)
+            eff_no_launch = bool(job.get("no_launch", False)) or policy_no_launch
+            eff_reuse_existing = bool(job.get("reuse_existing", False)) or eff_no_launch
+            files_arg = [job["files"]] if job.get("files") else None
+            eff_model, eff_thinking, default_timeout_s = resolve_model_routing(
+                cfg,
+                task_type=str(job.get("task_type") or "research"),
+                files=files_arg,
+                diff=bool(job.get("diff", False)),
+                model=job.get("model"),
+                thinking=job.get("thinking"),
+                source=str(job.get("source") or "mcp_background"),
+            )
+            raw_timeout = job.get("timeout_seconds")
+            eff_timeout = max(10, min(600, int(raw_timeout if raw_timeout is not None else default_timeout_s)))
+
+            ns = argparse.Namespace(
+                bridge_root=job.get("bridge_root"),
+                remote=None,
+                no_sync=True,
+                type=job.get("task_type") or "research",
+                title=job.get("title") or "Background Bridge Task",
+                project=job.get("project"),
+                files=files_arg,
+                diff=bool(job.get("diff", False)),
+                extra_context=None,
+                from_brain=job.get("from_brain"),
+                brain_max_kb=16,
+                brain_turns=6,
+                max_snapshot_kb=512,
+                model=eff_model,
+                thinking=eff_thinking,
+                instructions=job.get("prompt") or "",
+                mode=job.get("mode") or "auto",
+                transport=job.get("transport") or "auto",
+                writeback="dom",
+                git_remote=None,
+                sync_repo=None,
+                allow_dirty=False,
+                attach=None,
+                tool_mode="",
+                timeout=eff_timeout,
+                cdp_url=bridge.DEFAULT_CDP_URL,
+                llm_url=bridge.DEFAULT_LLM_URL,
+                llm_model=bridge.DEFAULT_LLM_MODEL,
+                gem_url=None,
+                reuse_existing=eff_reuse_existing,
+                no_launch=eff_no_launch,
+                attach_existing=False,
+                wait_allow=bridge.DEFAULT_WAIT_ALLOW_SECONDS,
+                devtools_active_port_file=None,
+                upload_timeout=bridge.DEFAULT_UPLOAD_TIMEOUT_SECONDS,
+                debug_upload=False,
+                gem_slots=False,
+                async_sync=True,
+                cold=False,
+                strict_warm_pool=False,
+                pool_size=None,
+                synthetic=bool(job.get("synthetic", False)),
+            )
+            res = bridge.cmd_run(ns)
+            elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+            result_path = (
+                res.get("archived_result")
+                or res.get("result_path")
+                or res.get("outbox_result")
+            )
+            result_text = ""
+            if isinstance(result_path, str) and os.path.isfile(result_path):
+                try:
+                    result_text = Path(result_path).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    result_text = ""
+            if not result_text and isinstance(res.get("result_md"), str):
+                result_text = res["result_md"]
+            if not result_text and isinstance(res.get("reply_preview"), str):
+                result_text = res["reply_preview"]
+            if not result_text and isinstance(res.get("bundle_instructions"), str):
+                result_text = res["bundle_instructions"]
+
+            def _mark_done(rec: Dict[str, Any]) -> None:
+                if _is_terminal_job_status(rec.get("status")):
+                    return
+                rec["status"] = "done"
+                rec["task_id"] = res.get("task_id") or res.get("taskId")
+                rec["channel"] = res.get("channel") or res.get("mode")
+                rec["result_path"] = result_path
+                rec["result_text"] = result_text[:MAX_RESULT_STORED_CHARS]
+                rec["result_preview"] = result_text[:300]
+                rec["elapsed_ms"] = elapsed_ms
+                res_chat_url = str(res.get("chat_url") or "").strip()
+                if res_chat_url and not _is_bare_or_missing_chat_url(res_chat_url):
+                    rec["chat_url"] = res_chat_url
+                _populate_chat_url_from_sidecar(rec, job_path)
+                rec["usage_tokens"] = {
+                    "input_est": res.get("input_tokens_est") or res.get("estimated_input_tokens"),
+                    "output_est": res.get("output_tokens_est") or res.get("estimated_output_tokens"),
+                    "saved_est": res.get("estimated_saved_tokens"),
+                    "prompt_tokens_est": res.get("prompt_tokens_est"),
+                    "bundle_tokens_est": res.get("bundle_tokens_est"),
+                    "input_scope": res.get("input_scope"),
+                }
+                rec["finished_at"] = _utc_now_iso()
+                rec["finished_at_ts"] = time.time()
+                if res.get("slot_id") is not None:
+                    try:
+                        rec["slot_id"] = int(res["slot_id"])
+                    except (TypeError, ValueError):
+                        pass
+                if res.get("queue_wait_ms") is not None:
+                    try:
+                        rec["queue_wait_ms"] = int(round(float(res["queue_wait_ms"])))
+                    except (TypeError, ValueError):
+                        pass
+
+            job = _mutate_job(job_path, _mark_done, fallback_record=job)
+            if job.get("status") != "done":
+                return 0
+            raw_st = str(res.get("status") or "OK").strip().upper()
+            corr_st = "partial" if "PARTIAL" in raw_st else ("error" if raw_st in ("ERROR", "FAIL", "FAILED") or res.get("error") else "complete")
+            _emit_worker_correlation(job, status=corr_st, elapsed_ms=elapsed_ms)
+            return 0
+        except BaseException as exc:
+            elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+            err_msg = f"{type(exc).__name__}: {str(exc)[:600]}"
+            exc_chat_url = str(getattr(exc, "chat_url", "") or "").strip()
+            exc_slot_id = getattr(exc, "slot_id", None)
+            exc_queue_wait_ms = getattr(exc, "queue_wait_ms", None)
+
+            def _mark_error(rec: Dict[str, Any]) -> None:
+                if _is_terminal_job_status(rec.get("status")):
+                    return
+                rec["status"] = "error"
+                rec["elapsed_ms"] = elapsed_ms
+                rec["finished_at"] = _utc_now_iso()
+                rec["finished_at_ts"] = time.time()
+                if exc_slot_id is not None:
+                    try:
+                        rec["slot_id"] = int(exc_slot_id)
+                    except (TypeError, ValueError):
+                        pass
+                if exc_queue_wait_ms is not None:
+                    try:
+                        rec["queue_wait_ms"] = int(round(float(exc_queue_wait_ms)))
+                    except (TypeError, ValueError):
+                        pass
+                if exc_chat_url and not _is_bare_or_missing_chat_url(exc_chat_url):
+                    rec["chat_url"] = exc_chat_url
+                _populate_chat_url_from_sidecar(rec, job_path)
+                final_err = err_msg
+                rec_chat_url = str(rec.get("chat_url") or "").strip()
+                if rec_chat_url and rec_chat_url not in final_err:
+                    final_err = f"{final_err} (chat_url={rec_chat_url})"
+                rec["error"] = final_err
+
+            job = _mutate_job(job_path, _mark_error, fallback_record=job)
+            _emit_worker_correlation(job, status="error", elapsed_ms=elapsed_ms, note=job.get("error") or err_msg)
+            return 1
 
 
 def _emit_worker_correlation(
@@ -1165,21 +1768,31 @@ def _emit_worker_correlation(
 
         raw_root = job.get("bridge_root")
         b_root = Path(str(raw_root)).expanduser().resolve() if raw_root else None
-        analytics.record_bridge_run_event(
-            b_root,
-            status=status,
-            role=str(job.get("role") or job.get("model") or ""),
-            model=str(job.get("model") or ""),
-            thinking=str(job.get("thinking") or ""),
-            task_type=str(job.get("task_type") or ""),
-            task_id=str(job.get("task_id") or "") or None,
-            channel=str(job.get("channel") or "") or None,
-            trigger_id=str(job.get("trigger_id") or "") or None,
-            decision_id=str(job.get("decision_id") or "") or None,
-            elapsed_ms=elapsed_ms,
-            synthetic=bool(job.get("synthetic", False)) or (_env_bool("AGY_BRIDGE_SYNTHETIC") is True),
-            note=note,
-        )
+        call_kwargs: Dict[str, Any] = {
+            "status": status,
+            "role": str(job.get("role") or job.get("model") or ""),
+            "model": str(job.get("model") or ""),
+            "thinking": str(job.get("thinking") or ""),
+            "task_type": str(job.get("task_type") or ""),
+            "task_id": str(job.get("task_id") or "") or None,
+            "channel": str(job.get("channel") or "") or None,
+            "trigger_id": str(job.get("trigger_id") or "") or None,
+            "decision_id": str(job.get("decision_id") or "") or None,
+            "elapsed_ms": elapsed_ms,
+            "synthetic": bool(job.get("synthetic", False)) or (_env_bool("AGY_BRIDGE_SYNTHETIC") is True),
+            "note": note,
+        }
+        try:
+            sig = inspect.signature(analytics.record_bridge_run_event)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if job.get("slot_id") is not None and (accepts_var_kw or "slot_id" in params):
+                call_kwargs["slot_id"] = int(job["slot_id"])
+            if job.get("queue_wait_ms") is not None and (accepts_var_kw or "queue_wait_ms" in params):
+                call_kwargs["queue_wait_ms"] = int(round(float(job["queue_wait_ms"])))
+        except (TypeError, ValueError):
+            pass
+        analytics.record_bridge_run_event(b_root, **call_kwargs)
     except Exception:
         pass
 
@@ -1339,6 +1952,15 @@ def autopilot_status(*, bridge_root: Optional[str] = None) -> Dict[str, Any]:
         "everyday_auto": bool(cfg.get("everyday_auto", True)),
         "background_dispatch": bool(cfg.get("background_dispatch", True)),
         "auto_warm_daemon": bool(cfg.get("auto_warm_daemon", False)),
+        "max_parallel_tabs": int(cfg.get("max_parallel_tabs", DEFAULT_MAX_PARALLEL_TABS)),
+        "max_concurrent_bg_jobs": int(cfg.get("max_concurrent_bg_jobs", DEFAULT_MAX_CONCURRENT_BG_JOBS)),
+        "max_heavy_tabs": int(cfg.get("max_heavy_tabs", DEFAULT_MAX_HEAVY_TABS)),
+        "launch_pace_seconds": float(cfg.get("launch_pace_seconds", DEFAULT_LAUNCH_PACE_SECONDS)),
+        "browser_slot_pool": get_browser_slot_pool_status(
+            bridge_root=Path(bridge_root) if bridge_root else None,
+            max_slots=cfg.get("max_parallel_tabs"),
+            max_heavy_slots=cfg.get("max_heavy_tabs"),
+        ),
         "default_everyday_model": cfg.get("default_everyday_model"),
         "default_everyday_thinking": cfg.get("default_everyday_thinking"),
         "default_execution_model": cfg.get("default_execution_model"),

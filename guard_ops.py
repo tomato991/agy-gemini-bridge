@@ -29,7 +29,7 @@ if _THIS_DIR not in sys.path:
 import analytics  # noqa: E402
 import autopilot  # noqa: E402
 
-GUARD_OPS_VERSION = "2.7.0"
+GUARD_OPS_VERSION = "2.9.1"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_FUNNEL_MAX_BYTES = 5 * 1024 * 1024
@@ -221,6 +221,71 @@ def _read_guard_config_state() -> Dict[str, Any]:
     if eff_no_launch:
         eff_auto_warm = False
 
+    eff_max_parallel_tabs = autopilot.resolve_max_parallel_tabs(cfg=config_data, env=os.environ)
+    raw_env_tabs = os.environ.get("AGY_BRIDGE_MAX_PARALLEL_TABS", "").strip()
+    if raw_env_tabs and autopilot._clamp_int(
+        raw_env_tabs,
+        minimum=autopilot.MIN_PARALLEL_TABS,
+        maximum=autopilot.MAX_PARALLEL_TABS,
+    ) is not None:
+        parallel_tabs_source = "env"
+    elif isinstance(config_data, dict) and autopilot._clamp_int(
+        config_data.get("max_parallel_tabs"),
+        minimum=autopilot.MIN_PARALLEL_TABS,
+        maximum=autopilot.MAX_PARALLEL_TABS,
+    ) is not None:
+        parallel_tabs_source = "guard.json"
+    else:
+        parallel_tabs_source = "default"
+
+    eff_max_bg_jobs = autopilot.resolve_max_concurrent_bg_jobs(cfg=config_data)
+    if isinstance(config_data, dict) and autopilot._clamp_int(
+        config_data.get("max_concurrent_bg_jobs"),
+        minimum=autopilot.MIN_CONCURRENT_BG_JOBS,
+        maximum=autopilot.MAX_CONCURRENT_BG_JOBS,
+    ) is not None:
+        bg_jobs_source = "guard.json"
+    else:
+        bg_jobs_source = "default"
+
+    eff_max_heavy_tabs = autopilot.resolve_max_heavy_tabs(
+        max_slots=eff_max_parallel_tabs,
+        cfg=config_data,
+        env=os.environ,
+    )
+    raw_env_heavy = os.environ.get("AGY_BRIDGE_MAX_HEAVY_TABS", "").strip()
+    if raw_env_heavy and autopilot._clamp_int(
+        raw_env_heavy,
+        minimum=autopilot.MIN_HEAVY_TABS,
+        maximum=eff_max_parallel_tabs,
+    ) is not None:
+        heavy_tabs_source = "env"
+    elif isinstance(config_data, dict) and autopilot._clamp_int(
+        config_data.get("max_heavy_tabs"),
+        minimum=autopilot.MIN_HEAVY_TABS,
+        maximum=eff_max_parallel_tabs,
+    ) is not None:
+        heavy_tabs_source = "guard.json"
+    else:
+        heavy_tabs_source = "default"
+
+    eff_launch_pace_seconds = autopilot.resolve_launch_pace_seconds(cfg=config_data, env=os.environ)
+    raw_env_pace = os.environ.get("AGY_BRIDGE_LAUNCH_PACE_SECONDS", "").strip()
+    if raw_env_pace and autopilot._clamp_float(
+        raw_env_pace,
+        minimum=autopilot.MIN_LAUNCH_PACE_SECONDS,
+        maximum=autopilot.MAX_LAUNCH_PACE_SECONDS,
+    ) is not None:
+        launch_pace_source = "env"
+    elif isinstance(config_data, dict) and autopilot._clamp_float(
+        config_data.get("launch_pace_seconds"),
+        minimum=autopilot.MIN_LAUNCH_PACE_SECONDS,
+        maximum=autopilot.MAX_LAUNCH_PACE_SECONDS,
+    ) is not None:
+        launch_pace_source = "guard.json"
+    else:
+        launch_pace_source = "default"
+
     return {
         "effective_mode": effective_mode,
         "config_source": config_source,
@@ -228,6 +293,14 @@ def _read_guard_config_state() -> Dict[str, Any]:
         "trigger_sensitivity": eff_sens,
         "no_launch": eff_no_launch,
         "auto_warm_daemon": eff_auto_warm,
+        "max_parallel_tabs": eff_max_parallel_tabs,
+        "max_parallel_tabs_source": parallel_tabs_source,
+        "max_concurrent_bg_jobs": eff_max_bg_jobs,
+        "max_concurrent_bg_jobs_source": bg_jobs_source,
+        "max_heavy_tabs": eff_max_heavy_tabs,
+        "max_heavy_tabs_source": heavy_tabs_source,
+        "launch_pace_seconds": eff_launch_pace_seconds,
+        "launch_pace_seconds_source": launch_pace_source,
         "guard_config_path": str(cfg_path),
         "guard_config_exists": exists,
         "guard_config_valid": config_valid,
@@ -545,6 +618,14 @@ def guard_status(
         "trigger_sensitivity": cfg["trigger_sensitivity"],
         "no_launch": cfg["no_launch"],
         "auto_warm_daemon": cfg["auto_warm_daemon"],
+        "max_parallel_tabs": cfg["max_parallel_tabs"],
+        "max_parallel_tabs_source": cfg["max_parallel_tabs_source"],
+        "max_concurrent_bg_jobs": cfg["max_concurrent_bg_jobs"],
+        "max_concurrent_bg_jobs_source": cfg["max_concurrent_bg_jobs_source"],
+        "max_heavy_tabs": cfg["max_heavy_tabs"],
+        "max_heavy_tabs_source": cfg["max_heavy_tabs_source"],
+        "launch_pace_seconds": cfg["launch_pace_seconds"],
+        "launch_pace_seconds_source": cfg["launch_pace_seconds_source"],
         "everyday_auto": everyday_auto,
         "config_source": cfg["config_source"],
         "guard_config_path": cfg["guard_config_path"],
@@ -646,57 +727,58 @@ def guard_funnel(
 def _update_guard_config_json(mutator: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Atomically read, validate, mutate, and write ~/.config/agy-gemini-bridge/guard.json."""
     cfg_path = guard_config_path()
-    existing_data: Dict[str, Any] = {}
-    if os.path.lexists(cfg_path):
-        try:
-            with open(cfg_path, "r", encoding="utf-8") as fh:
-                parsed = json.load(fh)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise GuardOpsError(
-                f"Refusing to overwrite corrupted guard config at {cfg_path}: "
-                f"{type(exc).__name__}: {exc}"
-            ) from exc
-        if not isinstance(parsed, dict):
-            raise GuardOpsError(
-                f"Refusing to overwrite non-object guard config at {cfg_path}: "
-                f"got {type(parsed).__name__}"
-            )
-        existing_data = dict(parsed)
-
-    updated = dict(existing_data)
-    mutator(updated, existing_data)
-
-    cfg_dir = cfg_path.parent
-    os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(cfg_dir, 0o700)
-    except OSError:
-        pass
-
-    encoded = (json.dumps(updated, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    tmp_path = ""
-    try:
-        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_guard_", dir=str(cfg_dir))
-        try:
-            os.chmod(tmp_path, 0o600)
-            view = memoryview(encoded)
-            written = 0
-            while written < len(encoded):
-                written += os.write(fd, view[written:])
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp_path, cfg_path)
-    except Exception as exc:
-        if tmp_path:
+    with autopilot._guard_config_lock(cfg_path):
+        existing_data: Dict[str, Any] = {}
+        if os.path.lexists(cfg_path):
             try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        raise GuardOpsError(
-            f"Failed to write guard config at {cfg_path}: {type(exc).__name__}: {exc}"
-        ) from exc
-    return existing_data, updated
+                with open(cfg_path, "r", encoding="utf-8") as fh:
+                    parsed = json.load(fh)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise GuardOpsError(
+                    f"Refusing to overwrite corrupted guard config at {cfg_path}: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise GuardOpsError(
+                    f"Refusing to overwrite non-object guard config at {cfg_path}: "
+                    f"got {type(parsed).__name__}"
+                )
+            existing_data = dict(parsed)
+
+        updated = dict(existing_data)
+        mutator(updated, existing_data)
+
+        cfg_dir = cfg_path.parent
+        os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(cfg_dir, 0o700)
+        except OSError:
+            pass
+
+        encoded = (json.dumps(updated, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        tmp_path = ""
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=".tmp_guard_", dir=str(cfg_dir))
+            try:
+                os.chmod(tmp_path, 0o600)
+                view = memoryview(encoded)
+                written = 0
+                while written < len(encoded):
+                    written += os.write(fd, view[written:])
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, cfg_path)
+        except Exception as exc:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise GuardOpsError(
+                f"Failed to write guard config at {cfg_path}: {type(exc).__name__}: {exc}"
+            ) from exc
+        return existing_data, updated
 
 
 def guard_set_mode(mode: str, *, yes: bool = False) -> Dict[str, Any]:
