@@ -29,12 +29,12 @@ if _THIS_DIR not in sys.path:
 import analytics  # noqa: E402
 import autopilot  # noqa: E402
 
-GUARD_OPS_VERSION = "2.9.1"
+GUARD_OPS_VERSION = "2.10.0"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_FUNNEL_MAX_BYTES = 5 * 1024 * 1024
 ENV_CACHE_TTL_SECONDS = 120
-VALID_MODES = ("off", "shadow", "advisory", "enforce")
+VALID_MODES = ("off", "shadow", "advisory", "hybrid", "enforce")
 DEFAULT_MODE = "shadow"
 VALID_BROWSER_POLICIES = autopilot.VALID_BROWSER_POLICIES
 DEFAULT_BROWSER_POLICY = autopilot.DEFAULT_BROWSER_POLICY
@@ -286,6 +286,28 @@ def _read_guard_config_state() -> Dict[str, Any]:
     else:
         launch_pace_source = "default"
 
+    eff_attached_bg = (
+        bool(config_data.get("existing_attached_bg_dispatch", False))
+        if isinstance(config_data, dict)
+        else False
+    )
+    env_attached_bg = autopilot._env_bool("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH")
+    if env_attached_bg is not None:
+        eff_attached_bg = env_attached_bg
+
+    raw_eng_model = config_data.get("default_engineering_model") if isinstance(config_data, dict) else None
+    default_eng_model = (
+        str(raw_eng_model).strip()
+        if isinstance(raw_eng_model, str) and raw_eng_model.strip()
+        else None
+    )
+    raw_eng_thinking = config_data.get("default_engineering_thinking") if isinstance(config_data, dict) else None
+    default_eng_thinking = (
+        str(raw_eng_thinking).strip()
+        if isinstance(raw_eng_thinking, str) and raw_eng_thinking.strip()
+        else None
+    )
+
     return {
         "effective_mode": effective_mode,
         "config_source": config_source,
@@ -293,6 +315,9 @@ def _read_guard_config_state() -> Dict[str, Any]:
         "trigger_sensitivity": eff_sens,
         "no_launch": eff_no_launch,
         "auto_warm_daemon": eff_auto_warm,
+        "existing_attached_bg_dispatch": eff_attached_bg,
+        "default_engineering_model": default_eng_model,
+        "default_engineering_thinking": default_eng_thinking,
         "max_parallel_tabs": eff_max_parallel_tabs,
         "max_parallel_tabs_source": parallel_tabs_source,
         "max_concurrent_bg_jobs": eff_max_bg_jobs,
@@ -618,6 +643,9 @@ def guard_status(
         "trigger_sensitivity": cfg["trigger_sensitivity"],
         "no_launch": cfg["no_launch"],
         "auto_warm_daemon": cfg["auto_warm_daemon"],
+        "existing_attached_bg_dispatch": cfg["existing_attached_bg_dispatch"],
+        "default_engineering_model": cfg["default_engineering_model"],
+        "default_engineering_thinking": cfg["default_engineering_thinking"],
         "max_parallel_tabs": cfg["max_parallel_tabs"],
         "max_parallel_tabs_source": cfg["max_parallel_tabs_source"],
         "max_concurrent_bg_jobs": cfg["max_concurrent_bg_jobs"],
@@ -1396,6 +1424,7 @@ def register_guard_subparser(
 
     p_mode = guard_sub.add_parser(
         "mode",
+        aliases=["set-mode"],
         parents=common_parents,
         help="Persist global guard mode to ~/.config/agy-gemini-bridge/guard.json",
     )
@@ -1538,7 +1567,7 @@ def dispatch_guard_args(args: argparse.Namespace) -> Dict[str, Any]:
             include_synthetic=bool(getattr(args, "include_synthetic", False)),
             cli_root=cli_root,
         )
-    if action == "mode":
+    if action in ("mode", "set-mode"):
         return guard_set_mode(
             getattr(args, "target_mode"),
             yes=bool(getattr(args, "yes", False)),

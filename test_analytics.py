@@ -1166,6 +1166,112 @@ class TestGuardFunnelAndReadiness(unittest.TestCase):
             self.assertEqual(gf_new_pv["readiness"]["policy_version"], "2.4.0-p0")
             self.assertEqual(gf_new_pv["readiness"]["status"], "INSUFFICIENT_DATA")
 
+    def test_stop_audit_background_in_flight_and_hybrid_mode_funnel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t_dir = Path(td) / "telemetry"
+            now = datetime.now(timezone.utc)
+            day = now.strftime("%Y-%m-%d")
+            ts = (now - timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 1. background_in_flight excluded from applicable_audits & uncollected_rate
+            records = [
+                self._v2_decision(
+                    event_id="hy_1",
+                    decision_id="d_hy_1",
+                    day=day,
+                    ts=ts,
+                    mode="hybrid",
+                    candidate=True,
+                    eligible=True,
+                    action="nudge",
+                    reason="everyday_intent_prompt",
+                ),
+                self._v2_decision(
+                    event_id="hy_2",
+                    decision_id="d_hy_2",
+                    day=day,
+                    ts=ts,
+                    mode="hybrid",
+                    candidate=True,
+                    eligible=True,
+                    action="deny",
+                    reason="large_file_budget_reached",
+                ),
+                self._v2_obs(
+                    event_id="sa_c1",
+                    event="stop_audit",
+                    day=day,
+                    ts=ts,
+                    mode="hybrid",
+                    audit_id="aud_c1",
+                    result="collected",
+                ),
+                self._v2_obs(
+                    event_id="sa_bg1",
+                    event="stop_audit",
+                    day=day,
+                    ts=ts,
+                    mode="hybrid",
+                    audit_id="aud_bg1",
+                    result="background_in_flight",
+                ),
+                self._v2_obs(
+                    event_id="sa_bg2",
+                    event="stop_audit",
+                    day=day,
+                    ts=ts,
+                    mode="hybrid",
+                    audit_id="aud_bg2",
+                    result="background_in_flight",
+                ),
+                self._v2_obs(
+                    event_id="sa_na1",
+                    event="stop_audit",
+                    day=day,
+                    ts=ts,
+                    mode="hybrid",
+                    audit_id="aud_na1",
+                    result="not_applicable",
+                ),
+            ]
+            self._write_jsonl(t_dir / "guard_funnel.jsonl", records)
+            gf = analytics.summarize_guard_funnel(t_dir, days=14)
+            self.assertEqual(gf["stop_audit"]["applicable_audits"], 1)
+            self.assertEqual(gf["stop_audit"]["pack_or_relay_uncollected"], 0)
+            self.assertEqual(gf["stop_audit"]["background_in_flight_audits"], 2)
+            self.assertEqual(gf["stop_audit"]["not_applicable_audits"], 1)
+            self.assertAlmostEqual(gf["stop_audit"]["uncollected_rate"], 0.0, places=6)
+
+            hy_mode = gf["decisions"]["by_mode"]["hybrid"]
+            self.assertEqual(hy_mode["candidate"], 2)
+            self.assertEqual(hy_mode["eligible"], 2)
+            self.assertEqual(hy_mode["nudge"], 1)
+            self.assertEqual(hy_mode["deny"], 1)
+            self.assertEqual(gf["decisions"]["deny"], 1)
+            self.assertEqual(gf["decisions"]["nudge"], 1)
+
+            # 2. Only background_in_flight stop audits -> uncollected_rate is None
+            t_dir_only = Path(td) / "telemetry_only_bg"
+            self._write_jsonl(
+                t_dir_only / "guard_funnel.jsonl",
+                [
+                    self._v2_obs(
+                        event_id="sa_only_1",
+                        event="stop_audit",
+                        day=day,
+                        ts=ts,
+                        mode="hybrid",
+                        audit_id="aud_only_1",
+                        result="background_in_flight",
+                    ),
+                ],
+            )
+            gf_only = analytics.summarize_guard_funnel(t_dir_only, days=14)
+            self.assertEqual(gf_only["stop_audit"]["applicable_audits"], 0)
+            self.assertEqual(gf_only["stop_audit"]["pack_or_relay_uncollected"], 0)
+            self.assertEqual(gf_only["stop_audit"]["background_in_flight_audits"], 1)
+            self.assertIsNone(gf_only["stop_audit"]["uncollected_rate"])
+
     def test_trigger_reason_role_skip_reasons_and_bridge_run_conversion(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             t_dir = Path(td) / "telemetry"

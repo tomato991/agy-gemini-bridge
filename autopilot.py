@@ -37,7 +37,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-AUTOPILOT_VERSION = "2.9.1"
+AUTOPILOT_VERSION = "2.10.0"
 
 VALID_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool")
 DEFAULT_BROWSER_POLICY = "existing-first"
@@ -108,6 +108,7 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "everyday_auto": True,
     "background_dispatch": True,
     "auto_warm_daemon": False,
+    "existing_attached_bg_dispatch": False,
     "default_everyday_model": "4 Hydrogen",
     "default_everyday_thinking": "High",
     "default_execution_model": "4 Hydrogen",
@@ -581,8 +582,13 @@ def load_autopilot_config() -> Dict[str, Any]:
     if eff_policy == "existing-only" or _env_bool("AGY_BRIDGE_NO_LAUNCH") is True:
         cfg["auto_warm_daemon"] = False
     env_mode = os.environ.get("AGY_BRIDGE_GUARD_MODE", "").strip().lower()
-    if env_mode in ("off", "shadow", "advisory", "enforce"):
+    if env_mode in ("off", "shadow", "advisory", "hybrid", "enforce"):
         cfg["mode"] = env_mode
+    env_attached_bg = _env_bool("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH")
+    if env_attached_bg is not None:
+        cfg["existing_attached_bg_dispatch"] = env_attached_bg
+    else:
+        cfg["existing_attached_bg_dispatch"] = bool(cfg.get("existing_attached_bg_dispatch", False))
 
     eff_max_tabs = resolve_max_parallel_tabs(cfg=raw, env=os.environ)
     cfg["max_parallel_tabs"] = eff_max_tabs
@@ -788,6 +794,7 @@ def is_safe_for_background_predispatch(
     max_chars: int = 4000,
     browser_policy: Optional[str] = None,
     daemon_alive: Optional[bool] = None,
+    existing_attached_bg_dispatch: Optional[bool] = None,
 ) -> Tuple[bool, str]:
     """Decide whether a prompt is safe to speculatively pre-dispatch without local files."""
     text = str(prompt or "").strip()
@@ -807,7 +814,17 @@ def is_safe_for_background_predispatch(
         else resolve_browser_policy()
     )
     if eff_policy != "warm-pool":
-        return False, "existing_chrome_policy"
+        eff_attached_bg = (
+            bool(existing_attached_bg_dispatch)
+            if existing_attached_bg_dispatch is not None
+            else bool(load_autopilot_config().get("existing_attached_bg_dispatch", False))
+        )
+        if not eff_attached_bg:
+            return False, "existing_chrome_policy"
+        ready, _info = probe_existing_chrome_ready(timeout_s=0.05)
+        if not ready:
+            return False, "existing_chrome_not_ready"
+        return True, "eligible"
     if daemon_alive is False:
         return False, "daemon_not_running"
     if daemon_alive is None:
@@ -1074,6 +1091,93 @@ def get_browser_slot_pool_status(
         "legacy_lock_held": legacy_held,
         "all_busy": all_busy,
     }
+
+
+def get_browser_slot_summary(
+    bridge_root: Optional[Path] = None,
+    max_slots: Optional[int] = None,
+    max_heavy_slots: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Return non-blocking browser slot pool status summary."""
+    return get_browser_slot_pool_status(
+        bridge_root=bridge_root,
+        max_slots=max_slots,
+        max_heavy_slots=max_heavy_slots,
+    )
+
+
+def probe_existing_chrome_ready(
+    timeout_s: float = 0.05,
+    *,
+    bridge_root: Optional[Path] = None,
+    cdp_url: Optional[str] = None,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Fast fail-closed check for an attached Chrome DevTools port + free non-heavy slot.
+
+    Reuses web_relay.discover_cdp_endpoint() (never launches Chrome) and verifies
+    get_browser_slot_summary() shows at least 1 free slot (busy_slots < max_parallel_tabs).
+    """
+    eff_timeout = max(0.01, min(1.0, float(timeout_s)))
+    try:
+        cfg = load_autopilot_config()
+        max_tabs = int(cfg.get("max_parallel_tabs") or DEFAULT_MAX_PARALLEL_TABS)
+        max_heavy = int(
+            cfg.get("max_heavy_tabs") or resolve_max_heavy_tabs(max_slots=max_tabs, cfg=cfg)
+        )
+        slot_summary = get_browser_slot_summary(
+            bridge_root=bridge_root,
+            max_slots=max_tabs,
+            max_heavy_slots=max_heavy,
+        )
+        if not isinstance(slot_summary, dict):
+            return False, {"ready": False, "reason": "invalid_slot_summary"}
+
+        legacy_held = bool(slot_summary.get("legacy_lock_held", False))
+        eff_max_tabs = int(slot_summary.get("max_slots") or max_tabs)
+        busy_slots = eff_max_tabs if legacy_held else int(slot_summary.get("busy_slots") or 0)
+        free_slots = max(0, eff_max_tabs - busy_slots)
+        has_free_slot = (
+            not legacy_held
+            and not bool(slot_summary.get("all_busy", False))
+            and busy_slots < eff_max_tabs
+        )
+        if not has_free_slot:
+            return False, {
+                "ready": False,
+                "reason": "no_free_browser_slot",
+                "busy_slots": busy_slots,
+                "max_parallel_tabs": eff_max_tabs,
+                "free_slots": free_slots,
+                "slot_summary": slot_summary,
+            }
+
+        repo_str = str(_repo_root())
+        if repo_str not in sys.path:
+            sys.path.insert(0, repo_str)
+        import web_relay  # noqa: E402
+
+        disc = web_relay.discover_cdp_endpoint(
+            cdp_url=cdp_url or getattr(web_relay, "DEFAULT_CDP_URL", "http://127.0.0.1:9222"),
+            timeout=eff_timeout,
+        )
+        if not isinstance(disc, dict):
+            return False, {"ready": False, "reason": "invalid_cdp_discovery"}
+
+        reachable = bool(disc.get("reachable", False))
+        info: Dict[str, Any] = {
+            "ready": reachable,
+            "reason": "ready" if reachable else f"chrome_{disc.get('state') or 'unreachable'}",
+            "chrome_state": disc.get("state"),
+            "source": disc.get("source"),
+            "port": disc.get("port"),
+            "busy_slots": busy_slots,
+            "max_parallel_tabs": eff_max_tabs,
+            "free_slots": free_slots,
+            "slot_summary": slot_summary,
+        }
+        return reachable, info
+    except Exception as exc:
+        return False, {"ready": False, "reason": f"probe_error:{type(exc).__name__}"}
 
 
 def are_all_browser_slots_busy(
@@ -1805,10 +1909,11 @@ def autopilot_enable(
     warm_daemon: Optional[bool] = None,
     browser_policy: Optional[str] = None,
     trigger_sensitivity: Optional[str] = None,
+    existing_attached_bg_dispatch: Optional[bool] = None,
     bridge_root: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Enable persistent background Bridge Autopilot (equivalent to `/bridge on`)."""
-    eff_mode = mode if mode in ("advisory", "enforce", "shadow") else "advisory"
+    eff_mode = mode if mode in ("advisory", "hybrid", "enforce", "shadow") else "advisory"
     raw_cfg = _read_guard_json_dict()
     if browser_policy is not None:
         persisted_policy = normalize_browser_policy(browser_policy)
@@ -1827,7 +1932,12 @@ def autopilot_enable(
     else:
         persisted_warm = persisted_policy == "warm-pool"
 
-    patch = {
+    if existing_attached_bg_dispatch is not None:
+        persisted_attached_bg = bool(existing_attached_bg_dispatch)
+    else:
+        persisted_attached_bg = bool(raw_cfg.get("existing_attached_bg_dispatch", False))
+
+    patch: Dict[str, Any] = {
         "autopilot": True,
         "mode": eff_mode,
         "browser_policy": persisted_policy,
@@ -1836,9 +1946,17 @@ def autopilot_enable(
         "background_dispatch": bool(background_dispatch),
         "auto_warm_daemon": bool(persisted_warm),
     }
+    if existing_attached_bg_dispatch is not None:
+        patch["existing_attached_bg_dispatch"] = persisted_attached_bg
     saved = save_guard_config_patch(patch)
     runtime_policy = resolve_browser_policy(cfg=saved, env=os.environ)
     runtime_sensitivity = resolve_trigger_sensitivity(cfg=saved, env=os.environ)
+    env_attached_bg = _env_bool("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH")
+    runtime_attached_bg = (
+        env_attached_bg
+        if env_attached_bg is not None
+        else bool(saved.get("existing_attached_bg_dispatch", persisted_attached_bg))
+    )
     eff_warm = (
         bool(persisted_warm)
         and runtime_policy != "existing-only"
@@ -1867,6 +1985,7 @@ def autopilot_enable(
         "everyday_auto": bool(everyday),
         "background_dispatch": bool(background_dispatch),
         "auto_warm_daemon": eff_warm,
+        "existing_attached_bg_dispatch": runtime_attached_bg,
         "guard_config_path": str(guard_config_path()),
         "saved_config": saved,
         "warm_launch": warm_res,
@@ -1881,7 +2000,7 @@ def autopilot_disable(
     keep_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Disable persistent background Bridge Autopilot (equivalent to `/bridge off`)."""
-    target_mode = keep_mode if keep_mode in ("off", "shadow", "advisory") else "off"
+    target_mode = keep_mode if keep_mode in ("off", "shadow", "advisory", "hybrid") else "off"
     patch = {
         "autopilot": False,
         "background_dispatch": False,
@@ -1952,6 +2071,7 @@ def autopilot_status(*, bridge_root: Optional[str] = None) -> Dict[str, Any]:
         "everyday_auto": bool(cfg.get("everyday_auto", True)),
         "background_dispatch": bool(cfg.get("background_dispatch", True)),
         "auto_warm_daemon": bool(cfg.get("auto_warm_daemon", False)),
+        "existing_attached_bg_dispatch": bool(cfg.get("existing_attached_bg_dispatch", False)),
         "max_parallel_tabs": int(cfg.get("max_parallel_tabs", DEFAULT_MAX_PARALLEL_TABS)),
         "max_concurrent_bg_jobs": int(cfg.get("max_concurrent_bg_jobs", DEFAULT_MAX_CONCURRENT_BG_JOBS)),
         "max_heavy_tabs": int(cfg.get("max_heavy_tabs", DEFAULT_MAX_HEAVY_TABS)),

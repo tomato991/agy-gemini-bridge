@@ -1560,6 +1560,7 @@ def _summarize_bridge_runs(
 def _summarize_stop_audits(v2_events: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     collected_ids: Set[str] = set()
     uncollected_ids: Set[str] = set()
+    in_flight_ids: Set[str] = set()
     not_applicable_ids: Set[str] = set()
     for ev in v2_events:
         if str(ev.get("event") or "").strip() != "stop_audit":
@@ -1572,15 +1573,19 @@ def _summarize_stop_audits(v2_events: Sequence[Dict[str, Any]]) -> Dict[str, Any
             collected_ids.add(aid)
         elif result == "pack_or_relay_uncollected":
             uncollected_ids.add(aid)
+        elif result == "background_in_flight":
+            in_flight_ids.add(aid)
         elif result == "not_applicable":
             not_applicable_ids.add(aid)
 
     applicable_ids = collected_ids | uncollected_ids
     applicable_count = len(applicable_ids)
     uncollected_count = len(uncollected_ids)
+    in_flight_only_ids = in_flight_ids - applicable_ids
     return {
         "applicable_audits": applicable_count,
         "pack_or_relay_uncollected": uncollected_count,
+        "background_in_flight_audits": len(in_flight_only_ids),
         "not_applicable_audits": len(not_applicable_ids),
         "uncollected_rate": round(uncollected_count / applicable_count, 6) if applicable_count > 0 else None,
     }
@@ -3217,7 +3222,7 @@ def render_html_dashboard(report: Dict[str, Any], *, show_cost: bool = False) ->
         <div class="card">
           <div class="kpi-label">Stop-Audit Uncollected Rate</div>
           <div class="kpi-val">{_html_esc(_fmt_rate_pct(gf_sa.get('uncollected_rate')))}</div>
-          <div class="kpi-sub">{int(gf_sa.get('pack_or_relay_uncollected') or 0)} uncollected / {int(gf_sa.get('applicable_audits') or 0)} applicable</div>
+          <div class="kpi-sub">{int(gf_sa.get('pack_or_relay_uncollected') or 0)} uncollected / {int(gf_sa.get('applicable_audits') or 0)} applicable (bg_in_flight={int(gf_sa.get('background_in_flight_audits') or 0)})</div>
         </div>
       </div>
       <table>
