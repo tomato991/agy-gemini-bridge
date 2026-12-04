@@ -66,3 +66,101 @@ class EffectiveSyntheticPureTests(unittest.TestCase):
         self.assertEqual(results, [True, False, True, False])
         self.assertNotIn("AGY_BRIDGE_SYNTHETIC", os.environ)
         self.assertEqual(dict(os.environ), env_before)
+
+
+# --------------------------------------------------------------------------- #
+# B2: autopilot lost-update race on post-spawn write
+# --------------------------------------------------------------------------- #
+class _IsolatedJobsEnv:
+    def __enter__(self):
+        self._tmp = _mk_tmp("agy_ap_b2_")
+        root = Path(self._tmp.name)
+        self.jobs_dir = root / "jobs"
+        self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self._saved = os.environ.get("AGY_BRIDGE_JOBS_DIR")
+        os.environ["AGY_BRIDGE_JOBS_DIR"] = str(self.jobs_dir)
+        return self
+
+    def __exit__(self, *exc):
+        if self._saved is None:
+            os.environ.pop("AGY_BRIDGE_JOBS_DIR", None)
+        else:
+            os.environ["AGY_BRIDGE_JOBS_DIR"] = self._saved
+        self._tmp.cleanup()
+        return False
+
+
+class AutopilotSpawnRaceTests(unittest.TestCase):
+    def _write_terminal_job(self, job_id: str, status: str = "done") -> Path:
+        path = autopilot._job_file_path(job_id)
+        path.write_text(
+            json.dumps({
+                "job_id": job_id,
+                "status": status,
+                "result_text": "worker already finished",
+                "pid": None,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def test_post_spawn_reread_preserves_terminal_state(self) -> None:
+        with _IsolatedJobsEnv() as env:
+            seen_job_id = {}
+
+            def fake_popen(cmd, *a, **kw):
+                # Simulate the worker finishing BEFORE the parent writes pid.
+                # The real job_id is embedded in the worker command line.
+                jid = cmd[cmd.index("--job-id") + 1]
+                seen_job_id["id"] = jid
+                self._write_terminal_job(jid, "done")
+                return mock.Mock(pid=424242, poll=lambda: 0)
+
+            with mock.patch.object(subprocess, "Popen", fake_popen):
+                result = autopilot.spawn_background_job(prompt="p1", title="t1")
+
+            self.assertTrue(result["dispatched"])
+            job_id = seen_job_id["id"]
+            self.assertEqual(result["job_id"], job_id)
+            data = json.loads(autopilot._job_file_path(job_id).read_text(encoding="utf-8"))
+            self.assertEqual(data["status"], "done")
+            self.assertEqual(data["result_text"], "worker already finished")
+            self.assertEqual(data["pid"], 424242)
+            # parent return must reflect the freshest record, not stale queued
+            self.assertEqual(result["status"], "done")
+
+    def test_post_spawn_reread_does_not_rollback_running(self) -> None:
+        with _IsolatedJobsEnv():
+            seen_job_id = {}
+
+            def fake_popen(cmd, *a, **kw):
+                jid = cmd[cmd.index("--job-id") + 1]
+                seen_job_id["id"] = jid
+                self._write_terminal_job(jid, "running")
+                return mock.Mock(pid=424243, poll=lambda: None)
+
+            with mock.patch.object(subprocess, "Popen", fake_popen):
+                autopilot.spawn_background_job(prompt="p2", title="t2")
+
+            data = json.loads(autopilot._job_file_path(seen_job_id["id"]).read_text(encoding="utf-8"))
+            self.assertEqual(data["status"], "running")
+            self.assertEqual(data["pid"], 424243)
+
+    def test_spawn_error_preserves_existing_terminal_record(self) -> None:
+        with _IsolatedJobsEnv():
+            seen_job_id = {}
+
+            def boom_popen(cmd, *a, **kw):
+                jid = cmd[cmd.index("--job-id") + 1]
+                seen_job_id["id"] = jid
+                self._write_terminal_job(jid, "done")
+                raise OSError("simulated spawn failure")
+
+            with mock.patch.object(subprocess, "Popen", boom_popen):
+                result = autopilot.spawn_background_job(prompt="p3", title="t3")
+
+            self.assertFalse(result["dispatched"])
+            self.assertEqual(result["reason"], "spawn_error")
+            data = json.loads(autopilot._job_file_path(seen_job_id["id"]).read_text(encoding="utf-8"))
+            self.assertEqual(data["status"], "done")
+            self.assertEqual(data["result_text"], "worker already finished")
