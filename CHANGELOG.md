@@ -2,6 +2,26 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [2.10.0] - 2026-12-04
+
+### Added
+- **`hybrid` Guard Mode & Optional Attached-Chrome Pre-Dispatch (`agy_guard.py`, `guard_ops.py`, `autopilot.py`, `dx_ops.py`, `mcp_server.py`, `bridge.py`)**:
+  - Added `mode="hybrid"` combining non-blocking `PreInvocation` prompt nudges with strict `PreToolUse` hard-blocking when cumulative read budgets exceed `3` large files or `2,000` lines / `100 KiB`.
+  - Exposed `hybrid` in CLI (`agy-bridge guard mode hybrid`, `agy-bridge autopilot on --mode hybrid`), MCP (`bridge_autopilot(action="hybrid")`), and slash commands (`/bridge hybrid`).
+  - Strengthened 2-step prompt nudge instructions for `repo_planning` and heavy audits, and added opt-in `existing_attached_bg_dispatch` (default `false`) with fast `probe_existing_chrome_ready()` readiness probing.
+- **Smart Trigger Engine v2.10.0 (`agy_guard.py`)**:
+  - Eliminated `everyday` -> `heavy` siphoning under session read pressure and tightened `local_multi_doc` to require `>= 2` distinct file references (zero false positives on weak checks or single-file edits).
+  - Unlocked high-value `action + object`, engineering consultation, and dual-bonus deep follow-up recall.
+  - Added pasted stacktrace / CI log detection (`PASTED_LOG_STACK_RE`), PR diff review signals, engineering test/script writing signals, and `0.5x` soft-budget tracking for large search/command outputs (`>= 8 KiB`).
+- **Version Lockstep (`2.10.0`)**: Synchronized version constants and documentation across CLI (`bridge.py`), daemon (`relay_daemon.py`), guard (`agy_guard.py`), ops/MCP modules, plugin manifests, skills, `README.md`, and `CHANGELOG.md`.
+
+### Fixed
+- **Guard State Machine & Telemetry Hardening (`agy_guard.py`, `analytics.py`)**:
+  - Fixed zombie `bridge_status="in_progress"` lock via `900s` TTL auto-expiry (`BRIDGE_IN_PROGRESS_TTL_SECONDS = 900`).
+  - Removed false-negative `"Error:"` substring body scan in `_post_tool_succeeded` so valid reports containing `"Error:"` inside Markdown no longer fail collection checks.
+  - Added `02_OUTBOX/*.result.md`, `bridge_jobs` (`status`/`collect`/`result`/`get`), and CLI `jobs wait|collect` collection recognition.
+  - Added `background_in_flight` stop-audit classification in `agy_guard.py` and `analytics.py` (excluded from `pack_or_relay_uncollected` failure rate) and deduplicated repeated non-nudged `PreInvocation` telemetry events per episode.
+
 ## [2.9.1] - 2026-12-04
 
 ### Added

@@ -1,12 +1,12 @@
 {
   "name": "agy-gemini-bridge",
   "displayName": "AGY Gemini Bridge Autopilot",
-  "version": "2.9.1",
-  "description": "Official-style AGY CLI background offload autopilot (/bridge, /bridge-usage): native eager MCP tools, whole-prompt & repo-planning trigger classifier with sensitivity presets, role-aware routing (4 Neon / 4 Hydrogen / 4 Carbon), existing-Chrome-safe PreInvocation nudges, 2-doc repo-planning read budget, and token-savings telemetry.",
+  "version": "2.10.0",
+  "description": "Official-style AGY CLI background offload autopilot (/bridge, /bridge-usage): native eager MCP tools, v2.10.0 smart trigger engine (stacktraces, PR diff review, engineering test/script drafting, search-output soft budget), hybrid guard mode, role-aware routing (4 Neon / 4 Hydrogen / 4 Carbon), existing-Chrome-safe PreInvocation nudges with optional attached-Chrome pre-dispatch, 2-doc repo-planning read budget, and token-savings telemetry.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/bridge on",
-    "/bridge status",
+    "/bridge hybrid",
     "/bridge-usage"
   ]
 }
