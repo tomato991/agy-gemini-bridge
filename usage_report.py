@@ -48,6 +48,73 @@ def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
     return round(float(d0 + d1), 3)
 
 
+def _parse_iso_epoch(val: Optional[str]) -> Optional[float]:
+    if not val:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return dt.timestamp()
+
+
+def _event_ts_epoch(ev: Dict[str, Any]) -> Optional[float]:
+    for key in ("ts_utc", "ts"):
+        val = ev.get(key)
+        if val:
+            ep = _parse_iso_epoch(str(val))
+            if ep is not None:
+                return ep
+    return None
+
+
+def _classify_task_scenario(task: Dict[str, Any]) -> str:
+    scope = str(task.get("input_scope") or "").strip().lower()
+    bundle_tok = int(task.get("bundle_tokens_est") or 0)
+    raw_in = int(task.get("raw_input_tokens_est") or 0)
+    raw_bytes = int(task.get("raw_input_bytes") or 0)
+    note = str(task.get("note") or "").lower()
+    if (
+        bundle_tok > 0
+        or scope in ("bundle", "files", "diff", "github-mcp", "files_and_diff")
+        or "transport=bundle" in note
+        or "transport=github-mcp" in note
+        or (raw_in >= 4000 and raw_bytes >= 12000)
+        or (raw_bytes >= 20000)
+    ):
+        return "large_file_or_diff"
+    return "short_deep_analysis_or_design"
+
+
+def _event_in_window(
+    ev: Dict[str, Any],
+    *,
+    since_ts: Optional[float],
+    until_ts: Optional[float],
+    since_date: Optional[str],
+    today_only: bool,
+    today_str: str,
+) -> bool:
+    if since_ts is not None or until_ts is not None:
+        ep = _event_ts_epoch(ev)
+        if ep is None:
+            return False
+        if since_ts is not None and ep < since_ts:
+            return False
+        if until_ts is not None and ep >= until_ts:
+            return False
+        return True
+    dstr = _event_date_str(ev, today_str)
+    return _date_in_window(dstr, since_date=since_date, today_only=today_only, today_str=today_str)
+
+
 def _date_in_window(date_str: str, *, since_date: Optional[str], today_only: bool, today_str: str) -> bool:
     if not date_str:
         return True
@@ -76,6 +143,8 @@ def _summarize_auto_triggers(
     today_str: str,
     since_date: Optional[str],
     include_synthetic: bool,
+    since_ts: Optional[float] = None,
+    until_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
     raw_events, _meta = analytics._read_guard_funnel_files(telemetry_dir)
 
@@ -90,7 +159,14 @@ def _summarize_auto_triggers(
         if bool(ev.get("synthetic")) and not include_synthetic:
             continue
         dstr = _event_date_str(ev, today_str)
-        if not _date_in_window(dstr, since_date=since_date, today_only=today_only, today_str=today_str):
+        if not _event_in_window(
+            ev,
+            since_ts=since_ts,
+            until_ts=until_ts,
+            since_date=since_date,
+            today_only=today_only,
+            today_str=today_str,
+        ):
             continue
         etype = str(ev.get("event_type") or ev.get("event") or "").strip().lower()
         sess = str(ev.get("session_hash") or ev.get("session_key") or ev.get("conversation_hash") or ev.get("workspace_hash") or "")
@@ -213,6 +289,8 @@ def build_usage_report(
     *,
     days: int = 14,
     today_only: bool = False,
+    since_iso: Optional[str] = None,
+    until_iso: Optional[str] = None,
     include_synthetic: bool = False,
     model_filter: Optional[str] = None,
     channel_filter: Optional[str] = None,
@@ -222,12 +300,21 @@ def build_usage_report(
     """Build consolidated bridge invocation, token consumption, AGY savings, and auto-trigger report."""
     telemetry_dir = analytics.resolve_telemetry_dir(bridge_root)
     today_str = analytics._local_today_str()
+    since_ts = _parse_iso_epoch(since_iso)
+    until_ts = _parse_iso_epoch(until_iso)
     since_date: Optional[str] = None
-    if today_only:
+    if since_ts is not None:
+        since_date = datetime.fromtimestamp(since_ts).astimezone().strftime("%Y-%m-%d")
+    elif today_only:
         since_date = today_str
     elif days > 0:
         since_dt = datetime.now(timezone.utc) - timedelta(days=max(1, int(days)) - 1)
         since_date = since_dt.strftime("%Y-%m-%d")
+    until_date = (
+        datetime.fromtimestamp(until_ts).astimezone().strftime("%Y-%m-%d")
+        if until_ts is not None
+        else today_str
+    )
 
     events_path = telemetry_dir / "offload_events.jsonl"
     all_raw_events = analytics._read_events(events_path)
@@ -240,11 +327,14 @@ def build_usage_report(
 
     for ev in all_raw_events:
         is_syn = bool(ev.get("synthetic"))
-        dstr = str(ev.get("date_local") or "").strip()
-        if not dstr:
-            ts = str(ev.get("ts_utc") or "")
-            dstr = ts[:10] if len(ts) >= 10 else today_str
-        if not _date_in_window(dstr, since_date=since_date, today_only=today_only, today_str=today_str):
+        if not _event_in_window(
+            ev,
+            since_ts=since_ts,
+            until_ts=until_ts,
+            since_date=since_date,
+            today_only=today_only,
+            today_str=today_str,
+        ):
             continue
         if is_syn and not include_synthetic:
             synthetic_excluded += 1
@@ -275,6 +365,21 @@ def build_usage_report(
         tf = task_type_filter.strip().lower()
         tasks = [t for t in tasks if tf in str(t.get("task_type") or "").lower()]
 
+    for t in tasks:
+        t["scenario"] = _classify_task_scenario(t)
+
+    realized_ids = {str(t.get("task_id") or "") for t in tasks if t.get("task_id")}
+    unclosed_groups: Dict[str, List[Dict[str, Any]]] = {}
+    for ev in exec_events:
+        tid = str(ev.get("task_id") or "").strip()
+        if tid and tid not in realized_ids:
+            unclosed_groups.setdefault(tid, []).append(ev)
+    invalid_in_tok = 0
+    invalid_out_tok = 0
+    for grp in unclosed_groups.values():
+        invalid_in_tok += max(int(e.get("raw_input_tokens_est") or 0) for e in grp)
+        invalid_out_tok += max(int(e.get("condensed_result_tokens_est") or 0) for e in grp)
+
     in_tokens = sum(int(t.get("raw_input_tokens_est") or 0) for t in tasks)
     out_tokens = sum(int(t.get("condensed_result_tokens_est") or 0) for t in tasks)
     total_bridge_tokens = in_tokens + out_tokens
@@ -291,6 +396,9 @@ def build_usage_report(
 
     direct_saved = sum(int(t.get("direct_tokens_saved_est") or 0) for t in tasks)
     compounded_saved = sum(int(t.get("compounded_tokens_saved_est") or 0) for t in tasks)
+    large_file_tasks = [t for t in tasks if t.get("scenario") == "large_file_or_diff"]
+    large_file_direct_saved = sum(int(t.get("direct_tokens_saved_est") or 0) for t in large_file_tasks)
+    telemetry_mismatches = sum(1 for t in tasks if t.get("telemetry_mismatch"))
     h_usd_4x = round(sum(float(t.get("hydrogen_equiv_usd_4x") or 0.0) for t in tasks), 4)
     n_usd_4x = round(sum(float(t.get("neon_equiv_usd_4x") or 0.0) for t in tasks), 4)
     avg_ratio = round(in_tokens / max(1, out_tokens), 2) if out_tokens > 0 else 0.0
@@ -312,6 +420,8 @@ def build_usage_report(
         today_str=today_str,
         since_date=since_date,
         include_synthetic=include_synthetic,
+        since_ts=since_ts,
+        until_ts=until_ts,
     )
 
     by_day_map: Dict[str, Dict[str, Any]] = {}
@@ -367,7 +477,9 @@ def build_usage_report(
             "days": 1 if today_only else int(days),
             "today_only": bool(today_only),
             "since_date": since_date,
-            "until_date": today_str,
+            "until_date": until_date,
+            "since_iso": since_iso,
+            "until_iso": until_iso,
             "include_synthetic": bool(include_synthetic),
             "synthetic_events_excluded": synthetic_excluded,
         },
@@ -378,6 +490,7 @@ def build_usage_report(
             "handoff_count": by_event_type.get("handoff", 0),
             "fast_run_count": fast_run_events,
             "warm_pool_hits": warm_pool_events,
+            "telemetry_mismatches": telemetry_mismatches,
             "by_event_type": by_event_type,
         },
         "bridge_tokens": {
@@ -386,10 +499,15 @@ def build_usage_report(
             "total_tokens_est": total_bridge_tokens,
             "web_gemini_tokens_est": web_tokens,
             "local_llm_tokens_est": local_tokens,
+            "bridge_output_reingested_est": out_tokens,
+            "invalid_or_unclosed_tasks": len(unclosed_groups),
+            "invalid_or_unclosed_input_est": invalid_in_tok,
+            "invalid_or_unclosed_output_est": invalid_out_tok,
         },
         "agy_savings": {
             "direct_tokens_saved_est": direct_saved,
             "compounded_tokens_saved_est": compounded_saved,
+            "large_file_direct_saved_est": large_file_direct_saved,
             "avg_compression_ratio": avg_ratio,
             "hydrogen_equiv_usd_4x": h_usd_4x,
             "neon_equiv_usd_4x": n_usd_4x,
@@ -398,6 +516,7 @@ def build_usage_report(
         "auto_triggers": {
             k: v for k, v in auto_triggers.items() if k not in ("triggers_by_day", "followed_by_day")
         },
+        "by_scenario": _aggregate_group(tasks, "scenario"),
         "by_channel": _aggregate_group(tasks, "channel"),
         "by_model": _aggregate_group(tasks, "web_model"),
         "by_task_type": _aggregate_group(tasks, "task_type"),
@@ -405,8 +524,8 @@ def build_usage_report(
     }
 
 
-def render_usage_terminal(report: Dict[str, Any]) -> str:
-    """Render a concise, zero-emoji terminal usage report (ccusage-style)."""
+def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) -> str:
+    """Render a concise, zero-emoji pure-Tokens terminal usage report (ccusage-style)."""
     win = report["window"]
     inv = report["invocations"]
     bt = report["bridge_tokens"]
@@ -414,11 +533,14 @@ def render_usage_terminal(report: Dict[str, Any]) -> str:
     lat = report["latency"]
     trig = report["auto_triggers"]
 
-    scope_label = (
-        f"today ({win['until_date']})"
-        if win["today_only"]
-        else (f"last {win['days']}d ({win['since_date']}..{win['until_date']})" if win["days"] > 0 else "all-time")
-    )
+    if win.get("since_iso") or win.get("until_iso"):
+        scope_label = f"{win.get('since_iso') or '*'} .. {win.get('until_iso') or 'now'}"
+    elif win["today_only"]:
+        scope_label = f"today ({win['until_date']})"
+    elif win["days"] > 0:
+        scope_label = f"last {win['days']}d ({win['since_date']}..{win['until_date']})"
+    else:
+        scope_label = "all-time"
     syn_label = "including synthetic" if win["include_synthetic"] else f"real only ({win['synthetic_events_excluded']} synthetic excluded)"
 
     lines: List[str] = [
@@ -428,16 +550,29 @@ def render_usage_terminal(report: Dict[str, Any]) -> str:
         f"   Completed Tasks : {_fmt_int(inv['completed_tasks'])}  (raw events: {_fmt_int(inv['total_raw_events'])}, fast-run: {_fmt_int(inv['fast_run_count'])}, warm hits: {_fmt_int(inv['warm_pool_hits'])}, handoffs: {_fmt_int(inv['handoff_count'])})",
         f"   Latency (s)     : avg={lat['avg_s']}s  p50={lat['p50_s']}s  p95={lat['p95_s']}s  (n={lat['samples']})",
         "",
-        "2. Bridge Token Consumption vs. AGY Savings",
-        f"   Bridge Consumed : {_fmt_tokens(bt['total_tokens_est'])} ({_fmt_int(bt['total_tokens_est'])})  [in: {_fmt_tokens(bt['input_tokens_est'])}, out: {_fmt_tokens(bt['output_tokens_est'])}]",
+        "2. Bridge Token Consumption vs. AGY Offload Proxy (Pure Tokens)",
+        f"   Bridge Consumed : {_fmt_tokens(bt['total_tokens_est'])} ({_fmt_int(bt['total_tokens_est'])})  [in: {_fmt_tokens(bt['input_tokens_est'])}, out->AGY: {_fmt_tokens(bt['output_tokens_est'])}]",
         f"   Quota Split     : Web Gemini {_fmt_tokens(bt['web_gemini_tokens_est'])} | Local :11435 (0 cloud) {_fmt_tokens(bt['local_llm_tokens_est'])}",
-        f"   AGY Net Saved   : 1x {_fmt_tokens(sav['direct_tokens_saved_est'])} | 4x {_fmt_tokens(sav['compounded_tokens_saved_est'])} (compression {sav['avg_compression_ratio']}x)",
-        f"   Est. AGY Value  : Hydrogen 4x ~${sav['hydrogen_equiv_usd_4x']:.2f} | Neon 4x ~${sav['neon_equiv_usd_4x']:.2f}",
+        f"   AGY Net Saved   : 1x {_fmt_tokens(sav['direct_tokens_saved_est'])} | 4x {_fmt_tokens(sav['compounded_tokens_saved_est'])} | large-file 1x {_fmt_tokens(sav.get('large_file_direct_saved_est', 0))} (compression {sav['avg_compression_ratio']}x)",
+        f"   Unclosed/Invalid: {bt.get('invalid_or_unclosed_tasks', 0)} tasks  [in: {_fmt_tokens(bt.get('invalid_or_unclosed_input_est', 0))}, out: {_fmt_tokens(bt.get('invalid_or_unclosed_output_est', 0))}] | mismatches: {inv.get('telemetry_mismatches', 0)}",
+    ]
+    if show_cost:
+        lines.append(
+            f"   Est. AGY Value  : Hydrogen 4x ~${sav['hydrogen_equiv_usd_4x']:.2f} | Neon 4x ~${sav['neon_equiv_usd_4x']:.2f}"
+        )
+    lines.extend([
         "",
         "3. AGY Auto-Trigger Funnel (Guard Hooks)",
         f"   Guard Checks    : {_fmt_int(trig['total_guard_checks'])}  | Auto-Triggers: {_fmt_int(trig['total_triggers'])} (everyday={trig['everyday_triggers']}, heavy={trig['heavy_triggers']}, read-budget={trig['read_budget_triggers']}, bg-dispatched={trig.get('background_dispatched_triggers', 0)})",
         f"   Auto-Offloads   : followed={trig['triggers_followed']} / {trig['distinct_triggered_episodes']} episodes ({trig['conversion_rate_pct']}%) | started={trig['episodes_started']} collected={trig['episodes_collected']} | overrides={trig['override_local_only_count']}",
-    ]
+    ])
+
+    if report.get("by_scenario"):
+        lines.extend(["", "3b. By Scenario (Matched Pure-Tokens)", f"   {'Scenario':<30} {'Tasks':>6} {'BridgeIn':>10} {'Out->AGY':>10} {'AvgLat':>8}"])
+        for name, row in report["by_scenario"].items():
+            lines.append(
+                f"   {name:<30} {row['tasks']:>6} {_fmt_tokens(row['bridge_input_tokens_est']):>10} {_fmt_tokens(row['bridge_output_tokens_est']):>10} {row['avg_latency_s']:>7.2f}s"
+            )
 
     if report["by_channel"]:
         lines.extend(["", "4. By Channel", f"   {'Channel':<22} {'Tasks':>6} {'BridgeTok':>11} {'AGYSaved4x':>12} {'AvgLat':>8}"])

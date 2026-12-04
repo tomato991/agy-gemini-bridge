@@ -317,6 +317,18 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "description": "If true, show only today's usage and auto-triggers.",
                 },
+                "since": {
+                    "type": "string",
+                    "description": "Optional ISO-8601 start timestamp (inclusive) for exact-clock matching.",
+                },
+                "until": {
+                    "type": "string",
+                    "description": "Optional ISO-8601 end timestamp (exclusive) for exact-clock matching.",
+                },
+                "show_cost": {
+                    "type": "boolean",
+                    "description": "Include optional legacy USD estimate line in terminal output (default: false, pure-Tokens).",
+                },
                 "model": {
                     "type": "string",
                     "description": "Optional model substring filter (e.g. '4 Neon', '4 Carbon').",
@@ -692,6 +704,8 @@ def _handle_usage_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         root,
         days=int(args.get("days") if args.get("days") is not None else 14),
         today_only=bool(args.get("today", False)),
+        since_iso=args.get("since") or None,
+        until_iso=args.get("until") or None,
         include_synthetic=bool(args.get("include_synthetic", False)),
         model_filter=args.get("model") or None,
         channel_filter=args.get("channel") or None,
@@ -700,7 +714,7 @@ def _handle_usage_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     fmt = str(args.get("format") or "summary").strip().lower()
     if fmt == "json":
         return json.dumps(rep, indent=2, ensure_ascii=False), False
-    return usage_report.render_usage_terminal(rep), False
+    return usage_report.render_usage_terminal(rep, show_cost=bool(args.get("show_cost", False))), False
 
 
 _TOOL_HANDLERS = {

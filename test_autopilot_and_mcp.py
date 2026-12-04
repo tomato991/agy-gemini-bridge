@@ -1308,6 +1308,36 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertEqual(rep["bridge_runs"]["by_status"], {"complete": 1, "error": 1, "partial": 1})
         self.assertEqual(rep["by_role"], {"4 Neon": 1, "4 Hydrogen": 2, "4 Carbon": 0})
 
+    def test_mcp_usage_accepts_since_until_and_pure_tokens_and_job_fields(self) -> None:
+        import analytics  # noqa: E402
+
+        events_path = self.telemetry_dir / "offload_events.jsonl"
+        ev1 = analytics.record_event(
+            self.bridge_root,
+            event_type="collect",
+            task_id="mcp_t1",
+            task_type="research",
+            channel="ego-browser",
+            web_model="4 Hydrogen",
+            raw_input_bytes=400,
+            raw_input_tokens_est=100,
+            condensed_result_bytes=1200,
+            condensed_result_tokens_est=300,
+            input_scope="prompt_only",
+            prompt_tokens_est=100,
+        )
+        ev1["ts_utc"] = "2026-12-03T12:00:00Z"
+        events_path.write_text(json.dumps(ev1) + "\n", encoding="utf-8")
+
+        out_txt, err = self.mcp_server._handle_usage_tool({
+            "since": "2026-12-03T00:00:00Z",
+            "until": "2026-12-04T00:00:00Z",
+            "format": "summary",
+        })
+        self.assertFalse(err)
+        self.assertIn("2026-12-03T00:00:00Z .. 2026-12-04T00:00:00Z", out_txt)
+        self.assertNotIn("$", out_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

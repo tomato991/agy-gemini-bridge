@@ -748,5 +748,79 @@ class GuardOpsEverydayToggleCliTests(unittest.TestCase):
                 self.assertEqual(tp_on["reason"], "everyday_intent_prompt")
 
 
+class UsageReportPureTokensAndWindowTests(unittest.TestCase):
+    def test_since_until_scenario_split_and_pure_tokens_terminal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "bridge"
+            t_dir = root / "00_STATE" / "telemetry"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_TELEMETRY_DIR": str(t_dir)}, clear=False):
+                e1 = analytics.record_event(
+                    root,
+                    event_type="collect",
+                    task_id="win_old",
+                    task_type="research",
+                    channel="ego-browser",
+                    web_model="4 Hydrogen",
+                    raw_input_bytes=400,
+                    raw_input_tokens_est=120,
+                    condensed_result_bytes=1600,
+                    condensed_result_tokens_est=450,
+                    latency_s=3.0,
+                )
+                e2 = analytics.record_event(
+                    root,
+                    event_type="collect",
+                    task_id="win_large",
+                    task_type="blind-audit",
+                    channel="ego-browser",
+                    web_model="4 Neon",
+                    raw_input_bytes=60000,
+                    raw_input_tokens_est=15000,
+                    condensed_result_bytes=2000,
+                    condensed_result_tokens_est=500,
+                    latency_s=8.0,
+                    input_scope="bundle",
+                    bundle_tokens_est=14500,
+                )
+                e3 = analytics.record_event(
+                    root,
+                    event_type="pack",
+                    task_id="win_unclosed",
+                    task_type="research",
+                    channel="pack",
+                    raw_input_bytes=2000,
+                    raw_input_tokens_est=600,
+                )
+            # Rewrite timestamps cleanly for [since, until) filtering test
+            events_path = t_dir / "offload_events.jsonl"
+            e1["ts_utc"] = "2026-12-03T04:00:00Z"
+            e2["ts_utc"] = "2026-12-03T10:00:00Z"
+            e3["ts_utc"] = "2026-12-03T11:00:00Z"
+            events_path.write_text(
+                "\n".join(json.dumps(x) for x in (e1, e2, e3)) + "\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_TELEMETRY_DIR": str(t_dir)}, clear=False):
+                rep = usage_report.build_usage_report(
+                    root,
+                    since_iso="2026-12-03T08:00:00Z",
+                    until_iso="2026-12-04T00:00:00Z",
+                )
+            self.assertEqual(rep["invocations"]["completed_tasks"], 1)
+            self.assertEqual(rep["bridge_tokens"]["input_tokens_est"], 15000)
+            self.assertEqual(rep["bridge_tokens"]["invalid_or_unclosed_tasks"], 1)
+            self.assertEqual(rep["bridge_tokens"]["invalid_or_unclosed_input_est"], 600)
+            self.assertEqual(rep["agy_savings"]["large_file_direct_saved_est"], 14500)
+            self.assertIn("large_file_or_diff", rep["by_scenario"])
+
+            term_pure = usage_report.render_usage_terminal(rep)
+            self.assertNotIn("$", term_pure)
+            self.assertIn("By Scenario", term_pure)
+            term_cost = usage_report.render_usage_terminal(rep, show_cost=True)
+            self.assertIn("$", term_cost)
+
+
 if __name__ == "__main__":
     unittest.main()
