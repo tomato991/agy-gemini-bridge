@@ -341,6 +341,9 @@ def record_event(
     trigger_id: Optional[str] = None,
     decision_id: Optional[str] = None,
     role: Optional[str] = None,
+    input_scope: str = "",
+    prompt_tokens_est: int = 0,
+    bundle_tokens_est: int = 0,
 ) -> Dict[str, Any]:
     """Append an anonymized offload telemetry event atomically to offload_events.jsonl."""
     telemetry_dir = resolve_telemetry_dir(bridge_root)
@@ -351,7 +354,13 @@ def record_event(
     raw_tokens = max(0, int(raw_input_tokens_est))
     condensed_bytes = max(0, int(condensed_result_bytes))
     condensed_tokens = max(0, int(condensed_result_tokens_est))
+    prompt_tok = max(0, int(prompt_tokens_est))
+    bundle_tok = max(0, int(bundle_tokens_est))
     lat_s = round(max(0.0, float(latency_s)), 3)
+    telemetry_mismatch = bool(
+        (raw_bytes > 0 and raw_tokens == 0)
+        or (raw_bytes > 4096 and raw_bytes > max(1, raw_tokens) * 20)
+    )
 
     compression_ratio = (
         round(raw_tokens / max(1, condensed_tokens), 2) if condensed_tokens > 0 else 0.0
@@ -387,7 +396,14 @@ def record_event(
         "status": sanitize_telemetry_text(str(status).strip() or "ok"),
         "synthetic": bool(synthetic),
         "note": sanitize_telemetry_text(str(note).strip()),
+        "telemetry_mismatch": telemetry_mismatch,
     }
+    if input_scope:
+        event["input_scope"] = sanitize_telemetry_text(str(input_scope).strip())
+    if prompt_tok > 0:
+        event["prompt_tokens_est"] = prompt_tok
+    if bundle_tok > 0:
+        event["bundle_tokens_est"] = bundle_tok
     if trigger_id is not None and str(trigger_id).strip():
         event["trigger_id"] = sanitize_telemetry_text(str(trigger_id).strip())
     if decision_id is not None and str(decision_id).strip():
@@ -665,7 +681,11 @@ def _aggregate_daily_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     total_mid_zero = sum(int(r.get("mid_zero_steps") or 0) for r in rows)
     total_cold_zero = sum(int(r.get("cold_zero_steps") or 0) for r in rows)
 
+    total_new_tokens = total_uncached + total_output
     avg_input = round(total_input / total_steps, 1) if total_steps > 0 else None
+    new_tokens_per_1k_steps = round(1000.0 * total_new_tokens / total_steps, 1) if total_steps > 0 else None
+    uncached_per_1k_steps = round(1000.0 * total_uncached / total_steps, 1) if total_steps > 0 else None
+    output_per_1k_steps = round(1000.0 * total_output / total_steps, 1) if total_steps > 0 else None
     avg_daily_cost = round(total_cost / days_count, 2) if days_count > 0 else None
     avg_daily_steps = round(total_steps / days_count, 1) if days_count > 0 else None
     cache_hit = round(100.0 * total_cache_read / total_input, 2) if total_input > 0 else None
@@ -680,6 +700,10 @@ def _aggregate_daily_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "total_cache_read_tokens": total_cache_read,
         "total_uncached_input_tokens": total_uncached,
         "total_output_tokens": total_output,
+        "total_new_tokens": total_new_tokens,
+        "new_tokens_per_1k_steps": new_tokens_per_1k_steps,
+        "uncached_per_1k_steps": uncached_per_1k_steps,
+        "output_per_1k_steps": output_per_1k_steps,
         "avg_input_per_step": avg_input,
         "cache_hit_rate_pct": cache_hit,
         "total_cost_usd": total_cost,
@@ -722,8 +746,26 @@ def _deduplicate_task_events(
         )
         best = sorted_group[-1]
 
-        raw_bytes = max(int(e.get("raw_input_bytes") or 0) for e in group)
-        raw_tokens = max(int(e.get("raw_input_tokens_est") or 0) for e in group)
+        # Pair raw_bytes & raw_tokens from the stage with consistent/largest valid input scope
+        # rather than taking disconnected maxes across stages.
+        def _raw_pair_key(e: Dict[str, Any]) -> Tuple[int, int, int, int]:
+            rb = int(e.get("raw_input_bytes") or 0)
+            rt = int(e.get("raw_input_tokens_est") or 0)
+            consistent = 1 if (rt > 0 and (rb == 0 or rb <= rt * 20)) else 0
+            st_prio = _LIFECYCLE_STAGE_PRIORITY.get(str(e.get("event_type") or "").lower(), 0)
+            return (consistent, rt, st_prio, rb)
+
+        raw_ev = max(group, key=_raw_pair_key)
+        raw_bytes = int(raw_ev.get("raw_input_bytes") or 0)
+        raw_tokens = int(raw_ev.get("raw_input_tokens_est") or 0)
+        telemetry_mismatch = bool(
+            (raw_bytes > 0 and raw_tokens == 0)
+            or (raw_bytes > 4096 and raw_bytes > max(1, raw_tokens) * 20)
+        )
+        prompt_tok = int(raw_ev.get("prompt_tokens_est") or 0)
+        bundle_tok = int(raw_ev.get("bundle_tokens_est") or 0)
+        input_scope = str(raw_ev.get("input_scope") or "").strip()
+        best_note = str(best.get("note") or raw_ev.get("note") or "").strip()
 
         # Prefer latest non-zero condensed result from highest stage
         condensed_bytes = 0
@@ -806,6 +848,11 @@ def _deduplicate_task_events(
                 "neon_equiv_usd_4x": cost_eq["neon_equiv_usd_4x"],
                 "latency_s": round(latency_s, 3),
                 "status": status,
+                "telemetry_mismatch": telemetry_mismatch,
+                "prompt_tokens_est": prompt_tok,
+                "bundle_tokens_est": bundle_tok,
+                "input_scope": input_scope,
+                "note": best_note,
             }
         )
 
@@ -831,6 +878,7 @@ def _aggregate_task_bucket(tasks: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     h_4x = round(sum(float(t["hydrogen_equiv_usd_4x"]) for t in tasks), 4)
     n_1x = round(sum(float(t["neon_equiv_usd_1x"]) for t in tasks), 4)
     n_4x = round(sum(float(t["neon_equiv_usd_4x"]) for t in tasks), 4)
+    telemetry_mismatches = sum(1 for t in tasks if t.get("telemetry_mismatch"))
     return {
         "tasks": count,
         "raw_input_bytes": raw_bytes,
@@ -842,6 +890,7 @@ def _aggregate_task_bucket(tasks: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "avg_compression_ratio": avg_ratio,
         "weighted_compression_ratio": weighted_ratio,
         "avg_latency_s": avg_latency,
+        "telemetry_mismatches": telemetry_mismatches,
         "hydrogen_equiv_usd_1x": h_1x,
         "hydrogen_equiv_usd_4x": h_4x,
         "neon_equiv_usd_1x": n_1x,
@@ -1845,10 +1894,48 @@ def compute_usage_report(
     })
 
 
+def _parse_iso_epoch_analytics(val: Optional[str]) -> Optional[float]:
+    if not val:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return dt.timestamp()
+
+
+def _classify_analytics_scenario(task: Dict[str, Any]) -> str:
+    scope = str(task.get("input_scope") or "").strip().lower()
+    bundle_tok = int(task.get("bundle_tokens_est") or 0)
+    raw_in = int(task.get("raw_input_tokens_est") or 0)
+    raw_bytes = int(task.get("raw_input_bytes") or 0)
+    note = str(task.get("note") or "").lower()
+    if (
+        bundle_tok > 0
+        or scope in ("bundle", "files", "diff", "github-mcp", "files_and_diff")
+        or "transport=bundle" in note
+        or "transport=github-mcp" in note
+        or (raw_in >= 4000 and raw_bytes >= 12000)
+        or (raw_bytes >= 20000)
+    ):
+        return "large_file_or_diff"
+    return "short_deep_analysis_or_design"
+
+
 def build_analytics_report(
     telemetry_dir: Path,
     *,
     days: int = 14,
+    since_iso: Optional[str] = None,
+    until_iso: Optional[str] = None,
+    complete_days_only: bool = False,
     include_synthetic: bool = False,
     include_uncollected: bool = False,
     usage_json_path: Optional[Path] = None,
@@ -1951,25 +2038,57 @@ def build_analytics_report(
 
     window_days = max(1, int(days))
     cutoff_date_str = (anchor_dt - timedelta(days=window_days - 1)).strftime("%Y-%m-%d")
+    since_ts = _parse_iso_epoch_analytics(since_iso)
+    until_ts = _parse_iso_epoch_analytics(until_iso)
+    today_local_str = _local_today_str()
 
     window_daily_rows = [r for r in all_daily_rows if str(r["date"]) >= cutoff_date_str]
-    window_events = [
-        e for e in filtered_events
-        if not e.get("date_local") or str(e["date_local"]) >= cutoff_date_str
-    ]
+    incomplete_days_excluded: List[str] = []
+    if complete_days_only:
+        filtered_daily: List[Dict[str, Any]] = []
+        for r in window_daily_rows:
+            d = str(r.get("date") or "")
+            if d == today_local_str:
+                incomplete_days_excluded.append(d)
+            else:
+                filtered_daily.append(r)
+        window_daily_rows = filtered_daily
+
+    if since_ts is not None or until_ts is not None:
+        window_events = []
+        for e in filtered_events:
+            ep = _parse_iso_epoch_analytics(str(e.get("ts_utc") or e.get("ts") or ""))
+            if ep is None:
+                continue
+            if since_ts is not None and ep < since_ts:
+                continue
+            if until_ts is not None and ep >= until_ts:
+                continue
+            window_events.append(e)
+    else:
+        window_events = [
+            e for e in filtered_events
+            if not e.get("date_local") or str(e["date_local"]) >= cutoff_date_str
+        ]
 
     realized_tasks, pending_pack_only = _deduplicate_task_events(
         window_events,
         include_uncollected=include_uncollected,
     )
+    for t in realized_tasks:
+        t["scenario"] = _classify_analytics_scenario(t)
     offload_totals = _aggregate_task_bucket(realized_tasks)
+    large_file_tasks = [t for t in realized_tasks if t.get("scenario") == "large_file_or_diff"]
+    large_file_direct_saved = sum(int(t.get("direct_tokens_saved_est") or 0) for t in large_file_tasks)
     offload_summary: Dict[str, Any] = {
         "raw_event_count": len(window_events),
         "excluded_synthetic_events": 0 if include_synthetic else synthetic_count,
         "include_synthetic": bool(include_synthetic),
         "unique_completed_tasks": offload_totals["tasks"],
         "pending_pack_tasks": pending_pack_only,
+        "large_file_direct_saved_est": large_file_direct_saved,
         **offload_totals,
+        "by_scenario": _group_tasks_by(realized_tasks, "scenario"),
         "by_channel": _group_tasks_by(realized_tasks, "channel"),
         "by_task_type": _group_tasks_by(realized_tasks, "task_type"),
         "by_web_model": _group_tasks_by(realized_tasks, "web_model"),
@@ -2011,6 +2130,12 @@ def build_analytics_report(
         "avg_input_per_step_pct_change": _pct_delta(
             post_agg["avg_input_per_step"], pre_agg["avg_input_per_step"]
         ),
+        "new_tokens_per_1k_steps_delta": _abs_delta(
+            post_agg["new_tokens_per_1k_steps"], pre_agg["new_tokens_per_1k_steps"], 1
+        ),
+        "new_tokens_per_1k_steps_pct_change": _pct_delta(
+            post_agg["new_tokens_per_1k_steps"], pre_agg["new_tokens_per_1k_steps"]
+        ),
         "avg_daily_cost_delta_usd": _abs_delta(
             post_agg["avg_daily_cost_usd"], pre_agg["avg_daily_cost_usd"], 2
         ),
@@ -2035,6 +2160,10 @@ def build_analytics_report(
         "schema_version": ANALYTICS_VERSION,
         "generated_at_utc": _utc_now_iso(),
         "window_days": window_days,
+        "since_iso": since_iso,
+        "until_iso": until_iso,
+        "complete_days_only": bool(complete_days_only),
+        "incomplete_days_excluded": incomplete_days_excluded,
         "cutoff_date": cutoff_date_str,
         "anchor_date": anchor_date_str,
         "baseline_frozen": baseline_frozen,
@@ -2068,12 +2197,11 @@ def build_analytics_report(
         },
         "methodology": {
             "token_estimator": "CJK chars ~1.5 tokens/char; non-CJK ~1 token per 3.6 chars (min 1 if non-empty).",
+            "primary_metric": "Pure Tokens: AGY new tokens per 1,000 steps ((Uncached + Output) / 1k steps) + Bridge diverted in/out tokens.",
             "multi_turn_reuse_factor": MULTI_TURN_REUSE_FACTOR,
             "pricing_rates_per_1m_usd": PRICING_RATES_PER_1M,
-            "cost_formula_1x": "direct_tokens_saved_est * uncached_input_rate / 1e6",
-            "cost_formula_4x": "direct_tokens_saved_est * (uncached_input_rate + 3 * cache_read_input_rate) / 1e6",
             "synthetic_exclusion": "synthetic=True events are excluded by default.",
-            "deduplication": "Multi-stage lifecycle events (pack/relay/submit/collect) are consolidated per task_id.",
+            "deduplication": "Multi-stage lifecycle events (pack/relay/submit/collect) are consolidated per task_id with paired bytes/tokens.",
         },
     }
     return _sanitize_obj(report)
@@ -2134,8 +2262,8 @@ def _html_esc(val: Any) -> str:
     return html.escape(str(val), quote=True)
 
 
-def render_markdown(report: Dict[str, Any]) -> str:
-    """Render an anonymized, emoji-free Markdown analytics report."""
+def render_markdown(report: Dict[str, Any], *, show_cost: bool = False) -> str:
+    """Render an anonymized, emoji-free Markdown analytics report (pure-Tokens default)."""
     r = _sanitize_obj(report)
     b_sum = r.get("baseline_summary") or {}
     ba = r.get("before_after") or {}
@@ -2163,36 +2291,54 @@ def render_markdown(report: Dict[str, Any]) -> str:
         f"| Cache Read Tokens | {_fmt_tokens_compact(b_sum.get('cache_read_tokens'))} |",
         f"| Output Tokens | {_fmt_tokens_compact(b_sum.get('output_tokens'))} |",
         f"| Prompt Cache Hit Rate | {_fmt_pct(b_sum.get('cache_hit_rate_pct'))} |",
-        f"| API Equiv Cost (Baseline Window) | {_fmt_usd(b_sum.get('est_cost_usd'))} |",
-        f"| Cache-Drop Waste (API Equiv) | {_fmt_usd(b_sum.get('cache_drop_waste_usd'))} |",
+    ]
+    if show_cost:
+        lines.extend([
+            f"| API Equiv Cost (Baseline Window) | {_fmt_usd(b_sum.get('est_cost_usd'))} |",
+            f"| Cache-Drop Waste (API Equiv) | {_fmt_usd(b_sum.get('cache_drop_waste_usd'))} |",
+        ])
+
+    lines.extend([
         "",
-        "## 2. Before vs After AGY Comparison",
+        "## 2. Before vs After AGY Comparison (Pure Tokens)",
         "",
         "| Metric | Pre-Bridge (`<= baseline_date`) | Post-Bridge (`> baseline_date`) | Delta |",
         "| :--- | ---: | ---: | ---: |",
         f"| Measured Days | {_fmt_int(pre.get('days_count'))} | {_fmt_int(post.get('days_count'))} | -- |",
         f"| Total Steps | {_fmt_int(pre.get('total_steps'))} | {_fmt_int(post.get('total_steps'))} | -- |",
         f"| Avg Input / Step | {_fmt_tokens_compact(pre.get('avg_input_per_step'))} | {_fmt_tokens_compact(post.get('avg_input_per_step'))} | {_fmt_signed_pct(deltas.get('avg_input_per_step_pct_change'))} |",
-        f"| Avg Daily API-Equiv Cost | {_fmt_usd(pre.get('avg_daily_cost_usd'))} | {_fmt_usd(post.get('avg_daily_cost_usd'))} | {_fmt_signed_pct(deltas.get('avg_daily_cost_pct_change'))} |",
+        f"| New Tokens / 1K Steps `(U+O)` | {_fmt_tokens_compact(pre.get('new_tokens_per_1k_steps'))} | {_fmt_tokens_compact(post.get('new_tokens_per_1k_steps'))} | {_fmt_signed_pct(deltas.get('new_tokens_per_1k_steps_pct_change'))} |",
+    ])
+    if show_cost:
+        lines.append(
+            f"| Avg Daily API-Equiv Cost | {_fmt_usd(pre.get('avg_daily_cost_usd'))} | {_fmt_usd(post.get('avg_daily_cost_usd'))} | {_fmt_signed_pct(deltas.get('avg_daily_cost_pct_change'))} |"
+        )
+    lines.extend([
         f"| Cache Hit Rate | {_fmt_pct(pre.get('cache_hit_rate_pct'))} | {_fmt_pct(post.get('cache_hit_rate_pct'))} | {_fmt_signed_pp(deltas.get('cache_hit_rate_delta_pct_pts'))} |",
         f"| Mid-Session Cache-Drop Rate | {_fmt_pct(pre.get('mid_zero_rate_pct'))} | {_fmt_pct(post.get('mid_zero_rate_pct'))} | {_fmt_signed_pp(deltas.get('mid_zero_rate_delta_pct_pts'))} |",
         "",
-        "## 3. Offloaded Task Attribution (Non-Synthetic)",
+        "## 3. Offloaded Task Attribution (Non-Synthetic, Pure Tokens)",
         "",
-        f"- **Completed Unique Tasks**: `{off.get('unique_completed_tasks', 0)}` (Pending pack-only: `{off.get('pending_pack_tasks', 0)}`, Raw events: `{off.get('raw_event_count', 0)}`, Excluded synthetic events: `{off.get('excluded_synthetic_events', 0)}`)",
+        f"- **Completed Unique Tasks**: `{off.get('unique_completed_tasks', 0)}` (Pending pack-only: `{off.get('pending_pack_tasks', 0)}`, Raw events: `{off.get('raw_event_count', 0)}`, Excluded synthetic events: `{off.get('excluded_synthetic_events', 0)}`, Telemetry mismatches: `{off.get('telemetry_mismatches', 0)}`)",
         f"- **Raw Context Offloaded**: `{_fmt_int(off.get('raw_input_tokens_est'))}` tokens ({_fmt_tokens_compact(off.get('raw_input_tokens_est'))})",
-        f"- **Condensed Summary Returned**: `{_fmt_int(off.get('condensed_result_tokens_est'))}` tokens ({_fmt_tokens_compact(off.get('condensed_result_tokens_est'))})",
+        f"- **Condensed Summary Returned -> AGY**: `{_fmt_int(off.get('condensed_result_tokens_est'))}` tokens ({_fmt_tokens_compact(off.get('condensed_result_tokens_est'))})",
+        f"- **Large-File Offload Direct Proxy (1x)**: `{_fmt_int(off.get('large_file_direct_saved_est', 0))}` tokens ({_fmt_tokens_compact(off.get('large_file_direct_saved_est', 0))})",
         f"- **Direct Tokens Saved (1x)**: `{_fmt_int(off.get('direct_tokens_saved_est'))}` tokens ({_fmt_tokens_compact(off.get('direct_tokens_saved_est'))})",
         f"- **Compounded Tokens Saved (4.0x multi-turn reuse)**: `{_fmt_int(off.get('compounded_tokens_saved_est'))}` tokens ({_fmt_tokens_compact(off.get('compounded_tokens_saved_est'))})",
         f"- **Weighted Compression Ratio**: `{off.get('weighted_compression_ratio', 0.0):.2f}x` (Mean per-task: `{off.get('avg_compression_ratio', 0.0):.2f}x`)",
-        f"- **Hydrogen API Equiv Saved**: `{_fmt_usd(off.get('hydrogen_equiv_usd_1x'), 4)}` (1x uncached) / `{_fmt_usd(off.get('hydrogen_equiv_usd_4x'), 4)}` (4x: 1 uncached + 3 cache-read)",
-        f"- **Neon API Equiv Saved**: `{_fmt_usd(off.get('neon_equiv_usd_1x'), 4)}` (1x uncached) / `{_fmt_usd(off.get('neon_equiv_usd_4x'), 4)}` (4x: 1 uncached + 3 cache-read)",
+    ])
+    if show_cost:
+        lines.extend([
+            f"- **Hydrogen API Equiv Saved**: `{_fmt_usd(off.get('hydrogen_equiv_usd_1x'), 4)}` (1x uncached) / `{_fmt_usd(off.get('hydrogen_equiv_usd_4x'), 4)}` (4x: 1 uncached + 3 cache-read)",
+            f"- **Neon API Equiv Saved**: `{_fmt_usd(off.get('neon_equiv_usd_1x'), 4)}` (1x uncached) / `{_fmt_usd(off.get('neon_equiv_usd_4x'), 4)}` (4x: 1 uncached + 3 cache-read)",
+        ])
+    lines.extend([
         "",
         "### Breakdown by Channel",
         "",
-        "| Channel | Tasks | Raw Tokens | Condensed | Direct Saved | 4.0x Compounded | Ratio | Hydrogen 4x USD | Neon 4x USD |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ]
+        "| Channel | Tasks | Raw Tokens | Condensed | Direct Saved | 4.0x Compounded | Ratio |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
 
     by_channel = off.get("by_channel") or {}
     if by_channel:
@@ -2202,12 +2348,10 @@ def render_markdown(report: Dict[str, Any]) -> str:
                 f"{_fmt_tokens_compact(stats['condensed_result_tokens_est'])} | "
                 f"{_fmt_tokens_compact(stats['direct_tokens_saved_est'])} | "
                 f"{_fmt_tokens_compact(stats['compounded_tokens_saved_est'])} | "
-                f"{stats['weighted_compression_ratio']:.2f}x | "
-                f"{_fmt_usd(stats['hydrogen_equiv_usd_4x'], 4)} | "
-                f"{_fmt_usd(stats['neon_equiv_usd_4x'], 4)} |"
+                f"{stats['weighted_compression_ratio']:.2f}x |"
             )
     else:
-        lines.append("| `(none yet)` | 0 | 0 | 0 | 0 | 0 | 0.00x | $0.0000 | $0.0000 |")
+        lines.append("| `(none yet)` | 0 | 0 | 0 | 0 | 0 | 0.00x |")
 
     lines.extend(
         [
@@ -2308,7 +2452,11 @@ def render_markdown(report: Dict[str, Any]) -> str:
             "## 5. Transparent Methodology & Privacy",
             "",
             "- **Token Estimator**: Mixed CJK + code estimator (`~1.5` tokens/CJK char, `~1` token per `3.6` non-CJK chars).",
-            "- **Multi-Turn Attribution**: Direct savings `1x = max(0, raw_tokens - condensed_tokens)`; `4.0x` compounded token reuse models 1 uncached prefill + 3 cached reads at `agy-usage-stats` rates (`hydrogen` `$1.5/$0.075/$7.5` per 1M, `neon` `$3.0/$0.15/$15.0` per 1M).",
+            (
+                "- **Multi-Turn Attribution**: Direct savings `1x = max(0, raw_tokens - condensed_tokens)`; `4.0x` compounded token reuse models 1 uncached prefill + 3 cached reads at `agy-usage-stats` rates (`hydrogen` `$1.5/$0.075/$7.5` per 1M, `neon` `$3.0/$0.15/$15.0` per 1M)."
+                if show_cost
+                else "- **Pure-Token Accounting**: Primary window comparisons use raw tokens (`(U+O)/1K steps`, Bridge in/out tokens, and `large_file_or_diff` 1x proxy); no USD pricing estimates are shown unless `--show-cost` is enabled."
+            ),
             "- **Synthetic Isolation**: Smoke tests (`synthetic=True`) are excluded from all publication metrics.",
             "- **Anonymization**: Personal emails, local host filesystem paths, and emojis are stripped prior to persistence and export.",
             "",
@@ -2660,8 +2808,8 @@ def _svg_channel_savings_chart(by_channel: Dict[str, Dict[str, Any]]) -> str:
     return "".join(parts)
 
 
-def render_html_dashboard(report: Dict[str, Any]) -> str:
-    """Render a self-contained Zero-CDN HTML dashboard with inline SVG charts."""
+def render_html_dashboard(report: Dict[str, Any], *, show_cost: bool = False) -> str:
+    """Render a self-contained Zero-CDN HTML dashboard with inline SVG charts (pure-Tokens default)."""
     r = _sanitize_obj(report)
     ver = str(r.get("schema_version") or ANALYTICS_VERSION)
     b_sum = r.get("baseline_summary") or {}
@@ -2677,11 +2825,17 @@ def render_html_dashboard(report: Dict[str, Any]) -> str:
     banner_class = "banner-ok" if status_code == "comparable" else "banner-warn"
 
     svg_input = _svg_bar_line_chart(series, baseline_date)
-    svg_cost = _svg_daily_cost_chart(series, baseline_date)
+    svg_cost = _svg_daily_cost_chart(series, baseline_date) if show_cost else ""
     svg_channel = _svg_channel_savings_chart(off.get("by_channel") or {})
 
     channel_rows_html: List[str] = []
     for ch, st in (off.get("by_channel") or {}).items():
+        usd_cells = (
+            f"<td class='num'>{_fmt_usd(st['hydrogen_equiv_usd_4x'], 4)}</td>"
+            f"<td class='num'>{_fmt_usd(st['neon_equiv_usd_4x'], 4)}</td>"
+            if show_cost
+            else ""
+        )
         channel_rows_html.append(
             "<tr>"
             f"<td><code>{html.escape(ch)}</code></td>"
@@ -2691,13 +2845,13 @@ def render_html_dashboard(report: Dict[str, Any]) -> str:
             f"<td class='num'>{_fmt_tokens_compact(st['direct_tokens_saved_est'])}</td>"
             f"<td class='num'>{_fmt_tokens_compact(st['compounded_tokens_saved_est'])}</td>"
             f"<td class='num'>{st['weighted_compression_ratio']:.2f}x</td>"
-            f"<td class='num'>{_fmt_usd(st['hydrogen_equiv_usd_4x'], 4)}</td>"
-            f"<td class='num'>{_fmt_usd(st['neon_equiv_usd_4x'], 4)}</td>"
+            f"{usd_cells}"
             "</tr>"
         )
     if not channel_rows_html:
+        colspan = 9 if show_cost else 7
         channel_rows_html.append(
-            "<tr><td colspan='9' class='muted'>No non-synthetic offload events recorded yet.</td></tr>"
+            f"<tr><td colspan='{colspan}' class='muted'>No non-synthetic offload events recorded yet.</td></tr>"
         )
 
     post_avg_display = (
@@ -2856,9 +3010,9 @@ def render_html_dashboard(report: Dict[str, Any]) -> str:
         <div class="kpi-sub">{int(off.get('unique_completed_tasks') or 0)} real task(s) | Ratio {float(off.get('weighted_compression_ratio') or 0.0):.2f}x</div>
       </div>
       <div class="card">
-        <div class="kpi-label">API-Equiv Saved (4x H / N)</div>
-        <div class="kpi-val">{html.escape(_fmt_usd(off.get('hydrogen_equiv_usd_4x'), 2))} / {html.escape(_fmt_usd(off.get('neon_equiv_usd_4x'), 2))}</div>
-        <div class="kpi-sub">1x uncached: {html.escape(_fmt_usd(off.get('hydrogen_equiv_usd_1x'), 2))} H / {html.escape(_fmt_usd(off.get('neon_equiv_usd_1x'), 2))} N</div>
+        <div class="kpi-label">{"API-Equiv Saved (4x H / N)" if show_cost else "Post New Tokens / 1K Steps (U+O)"}</div>
+        <div class="kpi-val">{html.escape(_fmt_usd(off.get('hydrogen_equiv_usd_4x'), 2) + " / " + _fmt_usd(off.get('neon_equiv_usd_4x'), 2)) if show_cost else html.escape(_fmt_tokens_compact(post.get('new_tokens_per_1k_steps')))}</div>
+        <div class="kpi-sub">{"1x uncached: " + html.escape(_fmt_usd(off.get('hydrogen_equiv_usd_1x'), 2)) + " H / " + html.escape(_fmt_usd(off.get('neon_equiv_usd_1x'), 2)) + " N" if show_cost else "Pre: " + html.escape(_fmt_tokens_compact(pre.get('new_tokens_per_1k_steps'))) + " | Delta: " + html.escape(_fmt_signed_pct(deltas.get('new_tokens_per_1k_steps_pct_change')))}</div>
       </div>
     </section>
 
@@ -2867,10 +3021,7 @@ def render_html_dashboard(report: Dict[str, Any]) -> str:
       {svg_input}
     </section>
 
-    <section class="card chart-card">
-      <h2>Daily AGY API-Equivalent Cost (USD)</h2>
-      {svg_cost}
-    </section>
+    {"" if not show_cost else f'<section class="card chart-card"><h2>Daily AGY API-Equivalent Cost (USD)</h2>{svg_cost}</section>'}
 
     <section class="card chart-card">
       <h2>Offload Token Savings by Channel (Direct 1x vs 4.0x Multi-Turn)</h2>
@@ -2887,7 +3038,8 @@ def render_html_dashboard(report: Dict[str, Any]) -> str:
           <tr><td>Measured Days</td><td class="num">{int(pre.get('days_count') or 0)}</td><td class="num">{int(post.get('days_count') or 0)}</td><td class="num">--</td></tr>
           <tr><td>Total Steps</td><td class="num">{html.escape(_fmt_int(pre.get('total_steps')))}</td><td class="num">{html.escape(_fmt_int(post.get('total_steps')))}</td><td class="num">--</td></tr>
           <tr><td>Avg Input / Step</td><td class="num">{html.escape(_fmt_tokens_compact(pre.get('avg_input_per_step')))}</td><td class="num">{html.escape(_fmt_tokens_compact(post.get('avg_input_per_step')))}</td><td class="num">{html.escape(_fmt_signed_pct(deltas.get('avg_input_per_step_pct_change')))}</td></tr>
-          <tr><td>Avg Daily Cost</td><td class="num">{html.escape(_fmt_usd(pre.get('avg_daily_cost_usd')))}</td><td class="num">{html.escape(_fmt_usd(post.get('avg_daily_cost_usd')))}</td><td class="num">{html.escape(_fmt_signed_pct(deltas.get('avg_daily_cost_pct_change')))}</td></tr>
+          <tr><td>New Tokens / 1K Steps (U+O)</td><td class="num">{html.escape(_fmt_tokens_compact(pre.get('new_tokens_per_1k_steps')))}</td><td class="num">{html.escape(_fmt_tokens_compact(post.get('new_tokens_per_1k_steps')))}</td><td class="num">{html.escape(_fmt_signed_pct(deltas.get('new_tokens_per_1k_steps_pct_change')))}</td></tr>
+          {"" if not show_cost else f"<tr><td>Avg Daily Cost</td><td class='num'>{html.escape(_fmt_usd(pre.get('avg_daily_cost_usd')))}</td><td class='num'>{html.escape(_fmt_usd(post.get('avg_daily_cost_usd')))}</td><td class='num'>{html.escape(_fmt_signed_pct(deltas.get('avg_daily_cost_pct_change')))}</td></tr>"}
           <tr><td>Cache Hit Rate</td><td class="num">{html.escape(_fmt_pct(pre.get('cache_hit_rate_pct')))}</td><td class="num">{html.escape(_fmt_pct(post.get('cache_hit_rate_pct')))}</td><td class="num">{html.escape(_fmt_signed_pp(deltas.get('cache_hit_rate_delta_pct_pts')))}</td></tr>
         </tbody>
       </table>
@@ -2900,7 +3052,7 @@ def render_html_dashboard(report: Dict[str, Any]) -> str:
           <tr>
             <th>Channel</th><th class="num">Tasks</th><th class="num">Raw</th><th class="num">Condensed</th>
             <th class="num">Direct 1x</th><th class="num">Compounded 4x</th><th class="num">Ratio</th>
-            <th class="num">Hydrogen 4x</th><th class="num">Neon 4x</th>
+            {"" if not show_cost else "<th class='num'>Hydrogen 4x</th><th class='num'>Neon 4x</th>"}
           </tr>
         </thead>
         <tbody>
@@ -2967,7 +3119,7 @@ def render_html_dashboard(report: Dict[str, Any]) -> str:
       <h2>Methodology &amp; Privacy Guarantees</h2>
       <ul class="notes">
         <li>Mixed token estimator: CJK ~1.5 tokens/char; non-CJK ~1 token per 3.6 chars.</li>
-        <li>4.0x multi-turn attribution models 1 uncached prefill + 3 cached reads at local agy-usage-stats rates (Hydrogen $1.5/$0.075/$7.5, Neon $3.0/$0.15/$15.0 per 1M).</li>
+        <li>{"4.0x multi-turn attribution models 1 uncached prefill + 3 cached reads at local agy-usage-stats rates (Hydrogen $1.5/$0.075/$7.5, Neon $3.0/$0.15/$15.0 per 1M)." if show_cost else "Pure-Token accounting: compares AGY (U+O)/1K steps and Bridge in/out tokens directly without USD price estimates."}</li>
         <li>Synthetic smoke-test events (<code>synthetic=True</code>) are excluded ({int(off.get('excluded_synthetic_events') or 0)} excluded).</li>
         <li>Zero-CDN self-contained HTML; personal emails, host paths, and emojis are stripped from all telemetry and outputs.</li>
       </ul>

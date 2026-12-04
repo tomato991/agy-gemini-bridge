@@ -1125,6 +1125,9 @@ def _execute_worker_job(job_id: str) -> int:
             "input_est": res.get("input_tokens_est") or res.get("estimated_input_tokens"),
             "output_est": res.get("output_tokens_est") or res.get("estimated_output_tokens"),
             "saved_est": res.get("estimated_saved_tokens"),
+            "prompt_tokens_est": res.get("prompt_tokens_est"),
+            "bundle_tokens_est": res.get("bundle_tokens_est"),
+            "input_scope": res.get("input_scope"),
         }
         job["finished_at"] = _utc_now_iso()
         job["finished_at_ts"] = time.time()

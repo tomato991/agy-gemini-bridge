@@ -3437,16 +3437,20 @@ def cmd_analytics(args: argparse.Namespace) -> Union[Dict[str, Any], str]:
     report = mod.build_analytics_report(
         telemetry_dir,
         days=int(args.days),
+        since_iso=getattr(args, "since", None),
+        until_iso=getattr(args, "until", None),
+        complete_days_only=bool(getattr(args, "complete_days_only", False)),
         include_synthetic=bool(args.include_synthetic),
     )
 
+    show_cost = bool(getattr(args, "show_cost", False))
     fmt = args.format
     if fmt == "md":
-        return mod.render_markdown(report)
+        return mod.render_markdown(report, show_cost=show_cost)
     if fmt == "x-thread":
         return mod.render_x_thread(report)
     if fmt == "html":
-        return mod.render_html_dashboard(report)
+        return mod.render_html_dashboard(report, show_cost=show_cost)
     if fmt == "all":
         return {
             "status": "OK",
@@ -3455,9 +3459,9 @@ def cmd_analytics(args: argparse.Namespace) -> Union[Dict[str, Any], str]:
             "baseline_initialized": baseline_res is not None,
             "refreshed": refresh_res,
             "report": report,
-            "markdown": mod.render_markdown(report),
+            "markdown": mod.render_markdown(report, show_cost=show_cost),
             "x_thread": mod.render_x_thread(report),
-            "html_chars": len(mod.render_html_dashboard(report)),
+            "html_chars": len(mod.render_html_dashboard(report, show_cost=show_cost)),
         }
     return report
 
@@ -3741,6 +3745,11 @@ def _execute_fast_run_spec(
 
     prompt_chars = len(prompt_text)
     raw_bytes = len(prompt_text.encode("utf-8"))
+    full_inbox_tokens = _estimate_text_tokens(prompt_text)
+    prompt_tokens_est = _estimate_text_tokens(redacted_instructions)
+    bundle_tokens_est = max(0, full_inbox_tokens - prompt_tokens_est)
+    input_scope = "full_inbox" if (snapshot_bytes > 0 or diff_bytes > 0 or extra_text) else "prompt_only"
+    input_tokens_est = full_inbox_tokens
     policy_no_launch = _effective_no_launch_from_policy()
     reuse_existing = bool(reuse_existing or policy_no_launch)
     no_launch = bool(no_launch or reuse_existing or policy_no_launch)
@@ -3930,6 +3939,7 @@ def _execute_fast_run_spec(
 
     result_bytes = result_md.encode("utf-8")
     result_sha256 = hashlib.sha256(result_bytes).hexdigest()
+    output_tokens_est = _estimate_text_tokens(result_md)
 
     with _bridge_state_lock(root):
         manifest_path = root / "00_STATE" / "MANIFEST.json"
@@ -3980,13 +3990,16 @@ def _execute_fast_run_spec(
         web_model=used_model,
         thinking_level=thinking,
         raw_input_bytes=raw_bytes,
-        raw_input_tokens_est=_estimate_text_tokens(task_text),
+        raw_input_tokens_est=full_inbox_tokens,
         condensed_result_bytes=len(result_bytes),
-        condensed_result_tokens_est=_estimate_text_tokens(result_md),
+        condensed_result_tokens_est=output_tokens_est,
         latency_s=relay_latency_s,
         status="ok",
         synthetic=is_synthetic,
         note=f"fast_run transport={prep['transport']} warm={bool(cdp_meta.get('warm_pool'))}",
+        input_scope=input_scope,
+        prompt_tokens_est=prompt_tokens_est,
+        bundle_tokens_est=bundle_tokens_est,
     )
 
     sync_queued = False
@@ -4031,6 +4044,11 @@ def _execute_fast_run_spec(
         "cumulative_estimated_saved_tokens": cumulative_saved,
         "redaction_count": redaction_count,
         "task_lease_path": str(task_lease_path),
+        "input_tokens_est": input_tokens_est,
+        "output_tokens_est": output_tokens_est,
+        "prompt_tokens_est": prompt_tokens_est,
+        "bundle_tokens_est": bundle_tokens_est,
+        "input_scope": input_scope,
         "synthetic": is_synthetic,
         "synced": bool(sync and not async_sync),
         "sync_queued": sync_queued,
@@ -4334,6 +4352,8 @@ def cmd_usage(args: argparse.Namespace) -> Union[Dict[str, Any], str]:
         root,
         days=int(getattr(args, "days", 14)),
         today_only=bool(getattr(args, "today", False)),
+        since_iso=getattr(args, "since", None),
+        until_iso=getattr(args, "until", None),
         include_synthetic=bool(getattr(args, "include_synthetic", False)),
         model_filter=getattr(args, "model", None),
         channel_filter=getattr(args, "channel", None),
@@ -4342,7 +4362,7 @@ def cmd_usage(args: argparse.Namespace) -> Union[Dict[str, Any], str]:
     )
     if getattr(args, "json", False):
         return report
-    return usage_report.render_usage_terminal(report)
+    return usage_report.render_usage_terminal(report, show_cost=bool(getattr(args, "show_cost", False)))
 
 
 def cmd_autopilot(args: argparse.Namespace) -> Dict[str, Any]:
@@ -4557,6 +4577,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_usage = sub.add_parser("usage", parents=[common], help="Query bridge invocation counts, token consumption, AGY savings, and auto-trigger funnel (`bridge-usage`)")
     p_usage.add_argument("--days", type=int, default=14, help="Lookback window in days (0 = all-time, default: 14)")
     p_usage.add_argument("--today", action="store_true", default=False, help="Show only today's usage and auto-triggers")
+    p_usage.add_argument("--since", default=None, help="ISO-8601 start timestamp (inclusive) for exact-clock matching")
+    p_usage.add_argument("--until", default=None, help="ISO-8601 end timestamp (exclusive) for exact-clock matching")
+    p_usage.add_argument("--show-cost", action="store_true", default=False, help="Include optional legacy USD line in terminal summary")
     p_usage.add_argument("--include-synthetic", action="store_true", default=False, help="Include synthetic smoke/test events")
     p_usage.add_argument("--include-uncollected", action="store_true", default=False, help="Include uncollected relay/submit events")
     p_usage.add_argument("--model", default=None, help="Filter by Web Gemini / local model substring")
@@ -4622,6 +4645,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_analytics = sub.add_parser("analytics", parents=[common], help="Inspect telemetry, Before/After baseline, and X drafts")
     p_analytics.add_argument("--days", type=int, default=14, help="Lookback window in days (default: 14)")
+    p_analytics.add_argument("--since", default=None, help="ISO-8601 start timestamp (inclusive) for exact-clock event matching")
+    p_analytics.add_argument("--until", default=None, help="ISO-8601 end timestamp (exclusive) for exact-clock event matching")
+    p_analytics.add_argument("--complete-days-only", action="store_true", default=False, help="Exclude incomplete today row from before/after daily aggregation")
+    p_analytics.add_argument("--show-cost", action="store_true", default=False, help="Include optional legacy USD estimates in Markdown/HTML output")
     p_analytics.add_argument(
         "--format",
         default="json",
