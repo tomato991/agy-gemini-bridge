@@ -9,6 +9,7 @@ host paths or Emoji.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import inspect
 import json
@@ -22,12 +23,13 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
+import autopilot  # noqa: E402
 import guard_ops  # noqa: E402
 import web_relay  # noqa: E402
 
@@ -221,6 +223,17 @@ def _verify_mcp_server_import(mcp_path: Path) -> Tuple[bool, Optional[str]]:
         sys.path[:] = orig_sys_path
 
 
+def _file_sha256(path: Path) -> Optional[str]:
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
 def _check_plugin_and_skills(
     repo_root: Path, *, timeout: float = 3.0
 ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
@@ -243,6 +256,8 @@ def _check_plugin_and_skills(
     hooks_json_ok = False
     mcp_server_ok = False
     version_mismatch = False
+    drifted_files: List[str] = []
+    script_hashes: Dict[str, Dict[str, Optional[str]]] = {}
     issues: List[str] = []
 
     if plugin_broken:
@@ -288,13 +303,32 @@ def _check_plugin_and_skills(
         if not mcp_server_ok and mcp_err:
             issues.append(mcp_err)
 
+        for script_name in ("mcp_server.py", "agy_guard.py"):
+            repo_script = (
+                repo_root / "plugins" / "agy-gemini-bridge" / "scripts" / script_name
+            )
+            mounted_script = plugin_dir / "scripts" / script_name
+            repo_sha = _file_sha256(repo_script) if repo_script.is_file() else None
+            mounted_sha = _file_sha256(mounted_script) if mounted_script.is_file() else None
+            script_hashes[script_name] = {
+                "repo_sha256": repo_sha,
+                "mounted_sha256": mounted_sha,
+            }
+            if repo_sha and mounted_sha and repo_sha != mounted_sha:
+                drifted_files.append(script_name)
+        if drifted_files:
+            issues.append(
+                f"plugin script sha256 drift ({', '.join(drifted_files)}); "
+                "re-run ./install.sh --force"
+            )
+
     structural_error = plugin_broken or (
         plugin_exists
         and not (plugin_json_ok and mcp_cfg_ok and hooks_json_ok and mcp_server_ok)
     )
     if structural_error:
         plugin_status = "FAIL"
-    elif not plugin_exists or version_mismatch:
+    elif not plugin_exists or version_mismatch or bool(drifted_files):
         plugin_status = "WARN"
     else:
         plugin_status = "PASS"
@@ -317,6 +351,8 @@ def _check_plugin_and_skills(
             "version": plugin_version,
             "expected_version": DX_OPS_VERSION,
             "version_mismatch": version_mismatch,
+            "drifted_files": drifted_files,
+            "script_hashes": script_hashes,
             "plugin_json_ok": plugin_json_ok,
             "mcp_config_ok": mcp_cfg_ok,
             "hooks_json_ok": hooks_json_ok,
@@ -480,11 +516,70 @@ def _resolve_effective_guard_policy(cfg_state: Dict[str, Any]) -> Dict[str, Any]
     }
 
 
+def _extract_slot_pool_counts(
+    slot_status: Mapping[str, Any],
+    *,
+    max_tabs: int,
+    default_max_heavy: Optional[int] = None,
+) -> Tuple[int, int, int, int]:
+    """Extract (busy_tabs, max_tabs, heavy_busy, max_heavy) safely from slot pool status."""
+    try:
+        eff_max_tabs = int(slot_status.get("max_slots") or max_tabs)
+    except (TypeError, ValueError):
+        eff_max_tabs = max_tabs
+    legacy_held = bool(slot_status.get("legacy_lock_held"))
+    try:
+        busy_tabs = eff_max_tabs if legacy_held else int(slot_status.get("busy_slots") or 0)
+    except (TypeError, ValueError):
+        busy_tabs = eff_max_tabs if legacy_held else 0
+    fallback_heavy = (
+        int(default_max_heavy)
+        if default_max_heavy is not None
+        else autopilot.resolve_max_heavy_tabs(max_slots=eff_max_tabs)
+    )
+    raw_max_heavy = slot_status.get("max_heavy_slots")
+    try:
+        eff_max_heavy = int(raw_max_heavy) if raw_max_heavy is not None else fallback_heavy
+    except (TypeError, ValueError):
+        eff_max_heavy = fallback_heavy
+    raw_heavy_busy = slot_status.get("heavy_busy_slots")
+    try:
+        heavy_busy = eff_max_heavy if legacy_held else int(raw_heavy_busy or 0)
+    except (TypeError, ValueError):
+        heavy_busy = eff_max_heavy if legacy_held else 0
+    return busy_tabs, eff_max_tabs, heavy_busy, eff_max_heavy
+
+
 def _check_guard_config(
-    *, workspace: Optional[str], repo_root: Path
+    *, workspace: Optional[str], repo_root: Path, bridge_root: Optional[Path] = None
 ) -> Dict[str, Any]:
     cfg_state = guard_ops._read_guard_config_state()
     pol = _resolve_effective_guard_policy(cfg_state)
+    max_tabs = int(cfg_state.get("max_parallel_tabs") or autopilot.DEFAULT_MAX_PARALLEL_TABS)
+    max_bg_jobs = int(cfg_state.get("max_concurrent_bg_jobs") or autopilot.DEFAULT_MAX_CONCURRENT_BG_JOBS)
+    max_heavy = int(cfg_state.get("max_heavy_tabs") or autopilot.resolve_max_heavy_tabs(max_slots=max_tabs))
+    raw_pace = cfg_state.get("launch_pace_seconds")
+    launch_pace = float(raw_pace if raw_pace is not None else autopilot.DEFAULT_LAUNCH_PACE_SECONDS)
+    slot_kwargs: Dict[str, Any] = {"bridge_root": bridge_root, "max_slots": max_tabs}
+    try:
+        slot_params = inspect.signature(autopilot.get_browser_slot_pool_status).parameters
+        if "max_heavy_slots" in slot_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in slot_params.values()
+        ):
+            slot_kwargs["max_heavy_slots"] = max_heavy
+    except (TypeError, ValueError):
+        pass
+    slot_status = autopilot.get_browser_slot_pool_status(**slot_kwargs)
+    busy_tabs, eff_max_tabs, heavy_busy, eff_max_heavy = _extract_slot_pool_counts(
+        slot_status,
+        max_tabs=max_tabs,
+        default_max_heavy=max_heavy,
+    )
+    conc_part = (
+        f"parallel_tabs={eff_max_tabs} (busy={busy_tabs}/{eff_max_tabs}, "
+        f"heavy={heavy_busy}/{eff_max_heavy}), max_bg_jobs={max_bg_jobs}, "
+        f"launch_pace={launch_pace}s"
+    )
 
     hook_ms: Optional[float] = None
     hook_ok = False
@@ -518,7 +613,8 @@ def _check_guard_config(
             f"guard.json missing (defaults: mode={cfg_state['effective_mode']}, "
             f"browser_policy={pol['browser_policy']}, "
             f"sensitivity={pol['trigger_sensitivity']}, "
-            f"auto_warm_daemon={pol['auto_warm_daemon']}{hook_part})"
+            f"auto_warm_daemon={pol['auto_warm_daemon']}, "
+            f"{conc_part}{hook_part})"
         )
         rem = "agy-bridge setup"
     else:
@@ -528,7 +624,8 @@ def _check_guard_config(
             f"mode={cfg_state['effective_mode']} ({cfg_state['config_source']}), "
             f"browser_policy={pol['browser_policy']}, "
             f"sensitivity={pol['trigger_sensitivity']}, "
-            f"auto_warm_daemon={pol['auto_warm_daemon']}{hook_part}"
+            f"auto_warm_daemon={pol['auto_warm_daemon']}, "
+            f"{conc_part}{hook_part}"
         )
         rem = None
 
@@ -550,6 +647,15 @@ def _check_guard_config(
             "sensitivity_source": pol["sensitivity_source"],
             "trigger_classifier_ready": trigger_ready,
             "auto_warm_daemon": pol["auto_warm_daemon"],
+            "max_parallel_tabs": max_tabs,
+            "max_parallel_tabs_source": cfg_state.get("max_parallel_tabs_source", "default"),
+            "max_concurrent_bg_jobs": max_bg_jobs,
+            "max_concurrent_bg_jobs_source": cfg_state.get("max_concurrent_bg_jobs_source", "default"),
+            "max_heavy_tabs": max_heavy,
+            "max_heavy_tabs_source": cfg_state.get("max_heavy_tabs_source", "default"),
+            "launch_pace_seconds": launch_pace,
+            "launch_pace_seconds_source": cfg_state.get("launch_pace_seconds_source", "default"),
+            "browser_slot_pool": slot_status,
             "hook_latency_ms": hook_ms,
             "hook_latency_under_15ms": hook_ok if hook_ms is not None else None,
         },
@@ -557,7 +663,7 @@ def _check_guard_config(
 
 
 def _check_browser_and_optional_channels(
-    *, cdp_url: Optional[str] = None
+    *, cdp_url: Optional[str] = None, bridge_root: Optional[Path] = None
 ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     target_cdp = cdp_url or web_relay.DEFAULT_CDP_URL
     b_status = web_relay.browser_status(cdp_url=target_cdp)
@@ -595,8 +701,16 @@ def _check_browser_and_optional_channels(
     local_llm_ok = _probe_tcp_loopback(11435, timeout=0.2)
     rclone_bin = _probe_rclone()
 
+    slot_status = autopilot.get_browser_slot_pool_status(bridge_root=bridge_root)
+    fallback_tabs = int(slot_status.get("max_slots") or autopilot.DEFAULT_MAX_PARALLEL_TABS)
+    busy_tabs, max_tabs, heavy_busy, max_heavy = _extract_slot_pool_counts(
+        slot_status,
+        max_tabs=fallback_tabs,
+    )
+
     parts = [
         f"browser-harness={'ready' if harness_ready else ('installed' if harness_installed else 'absent')}",
+        f"parallel_tabs={max_tabs} (busy={busy_tabs}/{max_tabs}, heavy={heavy_busy}/{max_heavy})",
         f"DevToolsActivePort={'present' if dtp_exists else 'absent'} ({chrome_state})",
         f"cdp={'reachable' if cdp_reachable else 'unreachable'}",
         f"playwright={'ok' if pw_avail else 'absent'}",
@@ -644,6 +758,7 @@ def _check_browser_and_optional_channels(
             "browser_harness_status": harness_status,
             "browser_harness_ready": harness_ready,
             "playwright_available": pw_avail,
+            "browser_slot_pool": slot_status,
             "recommended_action": b_status.get("recommended_action"),
         },
     }
@@ -918,6 +1033,152 @@ def format_setup_human_summary(report: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _check_stale_mcp_processes(
+    repo_root: Path, *, proc_root: Optional[Path] = None
+) -> Dict[str, Any]:
+    """Read-only scan of /proc for mcp_server.py processes older than bridge.py/autopilot.py."""
+    p_root = Path(proc_root) if proc_root is not None else Path("/proc")
+    if proc_root is None and not sys.platform.startswith("linux"):
+        return {
+            "id": "stale_mcp",
+            "label": "Stale MCP Processes",
+            "status": "SKIP",
+            "detail": f"procfs check skipped on {sys.platform}",
+            "remediation": None,
+            "data": {"stale_count": 0, "stale_pids": [], "running_count": 0, "code_mtime": 0.0},
+        }
+    if not p_root.is_dir() or not (p_root / "stat").is_file():
+        return {
+            "id": "stale_mcp",
+            "label": "Stale MCP Processes",
+            "status": "SKIP",
+            "detail": "procfs unavailable for stale MCP check",
+            "remediation": None,
+            "data": {"stale_count": 0, "stale_pids": [], "running_count": 0, "code_mtime": 0.0},
+        }
+
+    btime: Optional[int] = None
+    try:
+        for line in (p_root / "stat").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("btime "):
+                btime = int(line.split()[1])
+                break
+    except (OSError, ValueError, IndexError):
+        btime = None
+
+    if btime is None:
+        return {
+            "id": "stale_mcp",
+            "label": "Stale MCP Processes",
+            "status": "SKIP",
+            "detail": "procfs btime unavailable",
+            "remediation": None,
+            "data": {"stale_count": 0, "stale_pids": [], "running_count": 0, "code_mtime": 0.0},
+        }
+
+    try:
+        clk_tck = float(os.sysconf("SC_CLK_TCK"))
+        if clk_tck <= 0:
+            clk_tck = 100.0
+    except (AttributeError, ValueError, OSError):
+        clk_tck = 100.0
+
+    mtimes: List[float] = []
+    for fname in ("bridge.py", "autopilot.py"):
+        fpath = repo_root / fname
+        try:
+            if fpath.is_file():
+                mtimes.append(float(fpath.stat().st_mtime))
+        except OSError:
+            pass
+    code_mtime = max(mtimes) if mtimes else 0.0
+
+    self_pid = os.getpid()
+    running_count = 0
+    stale_pids: List[int] = []
+    try:
+        entries = list(os.scandir(p_root))
+    except OSError:
+        entries = []
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == self_pid:
+            continue
+        pdir = Path(entry.path)
+        try:
+            raw_cmd = (pdir / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw_cmd:
+            continue
+        args = [part.decode("utf-8", errors="ignore").strip() for part in raw_cmd.split(b"\x00") if part]
+        if not args:
+            continue
+        is_mcp = any(
+            a == "mcp_server.py" or a.endswith("/mcp_server.py") or a.endswith("\\mcp_server.py")
+            for a in args
+        )
+        if not is_mcp or any("pytest" in os.path.basename(a) for a in args):
+            continue
+        running_count += 1
+        try:
+            raw_stat = (pdir / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rp = raw_stat.rfind(")")
+        if rp < 0:
+            continue
+        rest = raw_stat[rp + 1 :].split()
+        if len(rest) <= 19:
+            continue
+        try:
+            starttime_ticks = int(rest[19])
+        except ValueError:
+            continue
+        proc_start_ts = float(btime) + (float(starttime_ticks) / clk_tck)
+        if code_mtime > 0.0 and proc_start_ts < code_mtime:
+            stale_pids.append(pid)
+
+    stale_pids.sort()
+    if stale_pids:
+        pid_preview = ", ".join(str(p) for p in stale_pids[:5])
+        return {
+            "id": "stale_mcp",
+            "label": "Stale MCP Processes",
+            "status": "WARN",
+            "detail": (
+                f"{len(stale_pids)} stale mcp_server.py session(s) running older code "
+                f"(pids: {pid_preview})"
+            ),
+            "remediation": (
+                "Restart AGY / MCP host sessions so running mcp_server.py processes "
+                "reload updated bridge.py and autopilot.py."
+            ),
+            "data": {
+                "stale_count": len(stale_pids),
+                "stale_pids": stale_pids,
+                "running_count": running_count,
+                "code_mtime": code_mtime,
+            },
+        }
+    return {
+        "id": "stale_mcp",
+        "label": "Stale MCP Processes",
+        "status": "PASS",
+        "detail": f"no stale mcp_server.py processes (running={running_count})",
+        "remediation": None,
+        "data": {
+            "stale_count": 0,
+            "stale_pids": [],
+            "running_count": running_count,
+            "code_mtime": code_mtime,
+        },
+    }
+
+
 def run_doctor(
     *,
     offline: bool = False,
@@ -935,9 +1196,12 @@ def run_doctor(
     chk_python = _check_python_version()
     chk_cli = _check_cli_path()
     chk_plugin, chk_skill, chk_agy = _check_plugin_and_skills(root, timeout=timeout)
-    chk_guard = _check_guard_config(workspace=ws, repo_root=root)
+    chk_stale_mcp = _check_stale_mcp_processes(root)
+    b_root_path = Path(paths["resolved_root"])
+    chk_guard = _check_guard_config(workspace=ws, repo_root=root, bridge_root=b_root_path)
     chk_browser, chk_opt, raw_browser_status = _check_browser_and_optional_channels(
-        cdp_url=cdp_url
+        cdp_url=cdp_url,
+        bridge_root=b_root_path,
     )
     chk_network = _check_gemini_network(offline=offline, timeout=timeout)
 
@@ -945,6 +1209,7 @@ def run_doctor(
         chk_python,
         chk_cli,
         chk_plugin,
+        chk_stale_mcp,
         chk_skill,
         chk_agy,
         chk_guard,

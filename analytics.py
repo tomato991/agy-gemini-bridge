@@ -213,7 +213,26 @@ def resolve_telemetry_dir(bridge_root: Path) -> Path:
     if env_val:
         return Path(env_val).expanduser().resolve()
     root_path = Path(bridge_root).expanduser().resolve()
+    default_root = DEFAULT_BRIDGE_ROOT.expanduser().resolve()
+    if root_path == default_root:
+        default_env = os.environ.get("AGY_BRIDGE_DEFAULT_TELEMETRY_DIR", "").strip()
+        if default_env:
+            return Path(default_env).expanduser().resolve()
     return root_path.parent / "telemetry"
+
+
+def _guard_pytest_prod_telemetry_write(target_path: Path) -> None:
+    """Fail closed if pytest attempts to write inside the production telemetry directory."""
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    prod_telemetry_dir = (
+        Path.home() / ".local" / "share" / "agy-gemini-bridge" / "telemetry"
+    ).resolve()
+    resolved_target = Path(target_path).expanduser().resolve()
+    if resolved_target == prod_telemetry_dir or prod_telemetry_dir in resolved_target.parents:
+        raise RuntimeError(
+            "Refusing to write production telemetry during pytest; redirect via tmp_path or AGY_BRIDGE_TELEMETRY_DIR"
+        )
 
 
 def _compute_cost_equivalents(direct_tokens_saved: int) -> Dict[str, float]:
@@ -235,12 +254,51 @@ def _compute_cost_equivalents(direct_tokens_saved: int) -> Dict[str, float]:
     }
 
 
+_WEB_MODEL_CANONICAL_MAP: Dict[str, str] = {
+    "neon\n\u9ad8": "4 Neon",
+    "neon": "4 Neon",
+    "4 neon": "4 Neon",
+    "hydrogen\n\u9ad8": "4 Hydrogen",
+    "hydrogen": "4 Hydrogen",
+    "4 hydrogen": "4 Hydrogen",
+    "carbon\n\u4f4e": "4 Carbon",
+    "carbon": "4 Carbon",
+    "4 carbon": "4 Carbon",
+    "\u81ea\u52a8": "auto",
+    "auto": "auto",
+}
+
+
+def canonicalize_web_model(raw: Any) -> Tuple[str, Optional[str]]:
+    """Normalize web_model strings to canonical labels and preserve differing raw value."""
+    raw_clean = sanitize_telemetry_text(str(raw if raw is not None else "").strip())
+    if not raw_clean:
+        return "", None
+    lines = [part.strip() for part in raw_clean.replace("\r\n", "\n").splitlines() if part.strip()]
+    norm_key = "\n".join(lines).lower()
+    canonical = _WEB_MODEL_CANONICAL_MAP.get(norm_key)
+    if canonical is None and lines:
+        first_line = lines[0].lower()
+        if first_line in ("neon", "4 neon"):
+            canonical = "4 Neon"
+        elif first_line in ("hydrogen", "4 hydrogen"):
+            canonical = "4 Hydrogen"
+        elif first_line in ("carbon", "4 carbon"):
+            canonical = "4 Carbon"
+    if canonical is None:
+        canonical = raw_clean
+    raw_if_different: Optional[str] = raw_clean if canonical != raw_clean else None
+    return canonical, raw_if_different
+
+
 def normalize_role_label(model_or_role: Any) -> str:
     """Normalize model or role label to canonical 3-tier role name when recognizable."""
     raw = sanitize_telemetry_text(str(model_or_role or "").strip())
     if not raw:
         return "unspecified"
     low = raw.lower()
+    if low in ("auto", "\u81ea\u52a8"):
+        return "auto"
     if "neon" in low:
         return "4 Neon"
     if "hydrogen" in low:
@@ -248,6 +306,21 @@ def normalize_role_label(model_or_role: Any) -> str:
     if "carbon" in low:
         return "4 Carbon"
     return raw
+
+
+def _attach_slot_telemetry(
+    event: Dict[str, Any],
+    *,
+    slot_id: Optional[int] = None,
+    queue_wait_ms: Optional[int] = None,
+) -> None:
+    """Attach optional non-negative slot_id and queue_wait_ms fields when provided."""
+    for key, val in (("slot_id", slot_id), ("queue_wait_ms", queue_wait_ms)):
+        if val is not None and not isinstance(val, bool):
+            try:
+                event[key] = max(0, int(val))
+            except (TypeError, ValueError):
+                pass
 
 
 def record_bridge_run_event(
@@ -263,14 +336,17 @@ def record_bridge_run_event(
     trigger_id: Optional[str] = None,
     decision_id: Optional[str] = None,
     elapsed_ms: Optional[int] = None,
+    slot_id: Optional[int] = None,
+    queue_wait_ms: Optional[int] = None,
     synthetic: bool = False,
     note: str = "",
 ) -> Dict[str, Any]:
     """Append a Schema v2 bridge_run correlation event atomically to guard_funnel.jsonl."""
     root = bridge_root if bridge_root is not None else resolve_canonical_bridge_root()
     telemetry_dir = resolve_telemetry_dir(root)
-    telemetry_dir.mkdir(parents=True, exist_ok=True)
     funnel_path = telemetry_dir / "guard_funnel.jsonl"
+    _guard_pytest_prod_telemetry_write(funnel_path)
+    telemetry_dir.mkdir(parents=True, exist_ok=True)
     now_iso = _utc_now_iso()
     norm_role = normalize_role_label(role or model)
     clean_status = sanitize_telemetry_text(str(status or "start").strip().lower()) or "start"
@@ -307,6 +383,7 @@ def record_bridge_run_event(
             pass
     if note and str(note).strip():
         event["note"] = sanitize_telemetry_text(str(note).strip())
+    _attach_slot_telemetry(event, slot_id=slot_id, queue_wait_ms=queue_wait_ms)
 
     line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
     with open(funnel_path, "a", encoding="utf-8") as fh:
@@ -344,11 +421,17 @@ def record_event(
     input_scope: str = "",
     prompt_tokens_est: int = 0,
     bundle_tokens_est: int = 0,
+    session_hash: Optional[str] = None,
+    offload_id: Optional[str] = None,
+    attempt_id: Optional[str] = None,
+    slot_id: Optional[int] = None,
+    queue_wait_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Append an anonymized offload telemetry event atomically to offload_events.jsonl."""
     telemetry_dir = resolve_telemetry_dir(bridge_root)
-    telemetry_dir.mkdir(parents=True, exist_ok=True)
     events_path = telemetry_dir / "offload_events.jsonl"
+    _guard_pytest_prod_telemetry_write(events_path)
+    telemetry_dir.mkdir(parents=True, exist_ok=True)
 
     raw_bytes = max(0, int(raw_input_bytes))
     raw_tokens = max(0, int(raw_input_tokens_est))
@@ -368,6 +451,7 @@ def record_event(
     direct_saved = max(0, raw_tokens - condensed_tokens)
     compounded_saved = int(direct_saved * MULTI_TURN_REUSE_FACTOR)
     cost_eq = _compute_cost_equivalents(direct_saved)
+    canon_web_model, raw_web_model = canonicalize_web_model(web_model)
 
     event: Dict[str, Any] = {
         "schema_version": ANALYTICS_VERSION,
@@ -378,7 +462,7 @@ def record_event(
         "task_type": sanitize_telemetry_text(str(task_type).strip()),
         "repo_name": sanitize_repo_name(repo_name),
         "channel": sanitize_telemetry_text(str(channel).strip()),
-        "web_model": sanitize_telemetry_text(str(web_model).strip()),
+        "web_model": canon_web_model,
         "thinking_level": sanitize_telemetry_text(str(thinking_level).strip()),
         "raw_input_bytes": raw_bytes,
         "raw_input_tokens_est": raw_tokens,
@@ -398,18 +482,29 @@ def record_event(
         "note": sanitize_telemetry_text(str(note).strip()),
         "telemetry_mismatch": telemetry_mismatch,
     }
+    if raw_web_model:
+        event["web_model_raw"] = raw_web_model
     if input_scope:
         event["input_scope"] = sanitize_telemetry_text(str(input_scope).strip())
     if prompt_tok > 0:
         event["prompt_tokens_est"] = prompt_tok
     if bundle_tok > 0:
         event["bundle_tokens_est"] = bundle_tok
-    if trigger_id is not None and str(trigger_id).strip():
-        event["trigger_id"] = sanitize_telemetry_text(str(trigger_id).strip())
-    if decision_id is not None and str(decision_id).strip():
-        event["decision_id"] = sanitize_telemetry_text(str(decision_id).strip())
+    for field_name, raw_val, env_name in (
+        ("trigger_id", trigger_id, "AGY_BRIDGE_TRIGGER_ID"),
+        ("decision_id", decision_id, "AGY_BRIDGE_DECISION_ID"),
+        ("session_hash", session_hash, "AGY_BRIDGE_SESSION_HASH"),
+        ("offload_id", offload_id, "AGY_BRIDGE_OFFLOAD_ID"),
+        ("attempt_id", attempt_id, "AGY_BRIDGE_ATTEMPT_ID"),
+    ):
+        resolved_val = os.environ.get(env_name) if raw_val is None else raw_val
+        if resolved_val is not None:
+            cleaned_val = sanitize_telemetry_text(str(resolved_val).strip())
+            if cleaned_val:
+                event[field_name] = cleaned_val
     if role is not None and str(role).strip():
         event["role"] = normalize_role_label(role)
+    _attach_slot_telemetry(event, slot_id=slot_id, queue_wait_ms=queue_wait_ms)
 
     line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
     with open(events_path, "a", encoding="utf-8") as fh:
@@ -422,6 +517,9 @@ def record_event(
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     return event
+
+
+record_offload_event = record_event
 
 
 def _parse_int_cell(cell: str) -> int:
@@ -649,9 +747,33 @@ def freeze_baseline(
     return baseline
 
 
+_DEFAULT_TOMBSTONE_TASK_IDS: Set[str] = {"handoff_conv-test-1234"}
+
+
+def _load_telemetry_tombstones(telemetry_dir: Path) -> Set[str]:
+    """Load built-in and sidecar tombstones.json synthetic task_id exclusions."""
+    tombstones: Set[str] = set(_DEFAULT_TOMBSTONE_TASK_IDS)
+    tomb_path = Path(telemetry_dir) / "tombstones.json"
+    if not tomb_path.is_file():
+        return tombstones
+    try:
+        loaded = json.loads(tomb_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return tombstones
+    if isinstance(loaded, dict):
+        raw_ids = loaded.get("synthetic_task_ids")
+        if isinstance(raw_ids, list):
+            for item in raw_ids:
+                tid = sanitize_telemetry_text(str(item or "").strip())
+                if tid:
+                    tombstones.add(tid)
+    return tombstones
+
+
 def _read_events(events_path: Path) -> List[Dict[str, Any]]:
     if not events_path.is_file():
         return []
+    tombstones = _load_telemetry_tombstones(events_path.parent)
     events: List[Dict[str, Any]] = []
     with open(events_path, "r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -663,7 +785,13 @@ def _read_events(events_path: Path) -> List[Dict[str, Any]]:
             except json.JSONDecodeError:
                 continue
             if isinstance(item, dict):
-                events.append(_sanitize_obj(item))
+                sanitized = _sanitize_obj(item)
+                tid = str(sanitized.get("task_id") or "").strip()
+                if tid and tid in tombstones:
+                    sanitized = dict(sanitized)
+                    sanitized["synthetic"] = True
+                    sanitized["synthetic_tombstoned"] = True
+                events.append(sanitized)
     return events
 
 

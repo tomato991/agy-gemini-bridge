@@ -11,8 +11,10 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
 import json
+import math
 import mimetypes
 import os
+import random
 import re
 import shlex
 import shutil
@@ -21,6 +23,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -44,6 +47,27 @@ DEFAULT_ALLOW_WAIT_SECONDS = 60.0
 DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS = 2.0
 BROWSER_HARNESS_PATH = Path.home() / ".local" / "share" / "jev-ultrafast" / ".venv" / "bin" / "browser-harness"
 EGO_BROWSER_PATH = Path.home() / ".local" / "bin" / "ego-browser"
+DEFAULT_MAX_PARALLEL_TABS = 6
+MIN_PARALLEL_TABS = 1
+MAX_PARALLEL_TABS = 8
+DEFAULT_MAX_HEAVY_TABS = 4
+DEFAULT_LAUNCH_PACE_SECONDS = 1.5
+MIN_LAUNCH_PACE_SECONDS = 0.0
+MAX_LAUNCH_PACE_SECONDS = 10.0
+
+CIRCUIT_BREAKER_COOLDOWN_SECONDS = 30.0
+CIRCUIT_BREAKER_DECAY_SECONDS = 900.0
+CIRCUIT_BREAKER_RECOVERY_STREAK = 5
+CIRCUIT_BREAKER_MIN_TABS = 2
+
+_RATE_LIMIT_PATTERNS = (
+    re.compile(r"\b429\b"),
+    re.compile(r"too\s+many\s+requests", re.IGNORECASE),
+    re.compile(r"\bcaptcha\b", re.IGNORECASE),
+    re.compile(r"verify\s+you\s+are\s+human", re.IGNORECASE),
+    re.compile(r"unusual\s+traffic", re.IGNORECASE),
+    re.compile(r"something\s+went\s+wrong", re.IGNORECASE),
+)
 
 UPLOAD_PREVIEW_SELECTORS = (
     "uploader-file-preview",
@@ -2684,6 +2708,7 @@ def _build_browser_harness_relay_script(
     debug_upload: bool = False,
     tool_mode: str = "",
     assets_out_dir: Optional[Union[str, Path]] = None,
+    slot_id: int = 0,
 ) -> str:
     combined_attachments: List[str] = []
     for item in [snapshot_path_str, *list(attachments)]:
@@ -2697,11 +2722,129 @@ def _build_browser_harness_relay_script(
         if assets_out_dir is not None and str(assets_out_dir).strip()
         else ""
     )
+    legacy_single_tab = os.environ.get("AGY_BRIDGE_LEGACY_SINGLE_TAB") == "1"
     extract_fn_literal = json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip())
     open_menu_fn_literal = json.dumps(OPEN_UPLOAD_MENU_JS.strip())
     click_item_fn_literal = json.dumps(CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip())
     score_input_fn_literal = json.dumps(SCORE_AND_MARK_FILE_INPUT_JS.strip())
     probe_upload_fn_literal = json.dumps(PROBE_UPLOAD_STATE_JS.strip())
+
+    if legacy_single_tab:
+        tab_helpers_block = r"""sid = None
+
+def _s_cdp(method, _response_timeout=30.0, **params):
+    return cdp(method, **params)
+
+def _s_js(expression, _response_timeout=30.0):
+    return js(expression)
+
+def _s_goto(url, _response_timeout=30.0):
+    return goto_url(url)
+
+def _s_dispatch_key(selector, key="Enter", event="keydown"):
+    return dispatch_key(selector, key, event)
+
+def _s_upload(file_paths, selector='input[type="file"][data-agy-idx="0"]'):
+    items = [file_paths] if isinstance(file_paths, str) else list(file_paths)
+    for fp in items:
+        upload_file(selector, fp)
+"""
+        tab_open_block = r"""    tid = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]
+    switch_tab(tid)
+    activate_tab(tid)
+    _s_goto(target_url)"""
+        tab_close_block = r"""    if tid is not None:
+        try:
+            close_tab(tid)
+        except Exception:
+            pass"""
+    else:
+        tab_helpers_block = r"""sid = None
+
+def _s_cdp(method, _response_timeout=30.0, **params):
+    return cdp(method, session_id=sid, _response_timeout=_response_timeout, **params)
+
+def _s_js(expression, _response_timeout=30.0):
+    if sid is None and "js" in globals() and callable(globals()["js"]):
+        return globals()["js"](expression)
+    res = _s_cdp(
+        "Runtime.evaluate",
+        expression=expression,
+        returnByValue=True,
+        awaitPromise=True,
+        _response_timeout=_response_timeout,
+    )
+    if isinstance(res, dict):
+        details = res.get("exceptionDetails")
+        inner = res.get("result")
+        if details or (isinstance(inner, dict) and inner.get("subtype") == "error"):
+            desc = ""
+            if isinstance(inner, dict):
+                desc = str(inner.get("description") or "")
+            if not desc and isinstance(details, dict):
+                exc = details.get("exception")
+                if isinstance(exc, dict):
+                    desc = str(exc.get("description") or exc.get("value") or exc.get("className") or "")
+                if not desc:
+                    desc = str(details.get("text") or "")
+            raise RuntimeError(f"JavaScript evaluation failed: {desc or 'Runtime.evaluate error'}")
+        if isinstance(inner, dict):
+            if "value" in inner:
+                return inner["value"]
+            if "unserializableValue" in inner:
+                return inner["unserializableValue"]
+            return None
+        if "value" in res:
+            return res["value"]
+    return res
+
+def _s_goto(url, _response_timeout=30.0):
+    return _s_cdp("Page.navigate", url=url, _response_timeout=_response_timeout)
+
+def _s_dispatch_key(selector, key="Enter", event="keydown"):
+    kc_map = {"Enter": 13, "Tab": 9, "Escape": 27, "Backspace": 8, " ": 32}
+    kc = kc_map.get(key, ord(key) if len(key) == 1 else 0)
+    _s_js(
+        f"(()=>{{const e=document.querySelector({json.dumps(selector)});"
+        f"if(e){{e.focus();e.dispatchEvent(new KeyboardEvent({json.dumps(event)},{{key:{json.dumps(key)},code:{json.dumps(key)},keyCode:{kc},which:{kc},bubbles:true}}));}}}})()"
+    )
+
+def _s_upload(file_paths, selector='input[type="file"][data-agy-idx="0"]'):
+    doc = _s_cdp("DOM.getDocument", depth=-1)
+    root_id = (doc.get("root") or {}).get("nodeId") if isinstance(doc, dict) else None
+    if not root_id:
+        raise RuntimeError("UPLOAD_ERROR:DOM.getDocument returned no root nodeId")
+    qres = _s_cdp("DOM.querySelector", nodeId=root_id, selector=selector)
+    input_id = qres.get("nodeId") if isinstance(qres, dict) else None
+    if not input_id:
+        raise RuntimeError(f"UPLOAD_ERROR:DOM.querySelector found no node for {selector}")
+    files_arg = [file_paths] if isinstance(file_paths, str) else list(file_paths)
+    return _s_cdp("DOM.setFileInputFiles", nodeId=input_id, files=files_arg)
+"""
+        tab_open_block = r"""    tid = cdp("Target.createTarget", url="about:blank", background=True, _response_timeout=15.0)["targetId"]
+    sid = cdp("Target.attachToTarget", targetId=tid, flatten=True, _response_timeout=15.0)["sessionId"]
+    for _dom in ("Page.enable", "DOM.enable", "Runtime.enable"):
+        _s_cdp(_dom, _response_timeout=15.0)
+    try:
+        cdp("Emulation.setFocusEmulationEnabled", session_id=sid, enabled=True, _response_timeout=10.0)
+    except Exception:
+        pass
+    try:
+        cdp("Page.setWebLifecycleState", session_id=sid, state="active", _response_timeout=10.0)
+    except Exception:
+        pass
+    _s_goto(target_url)"""
+        tab_close_block = r"""    if sid is not None:
+        try:
+            cdp("Target.detachFromTarget", sessionId=sid, _response_timeout=10.0)
+        except Exception:
+            pass
+    if tid is not None:
+        try:
+            cdp("Target.closeTarget", targetId=tid, _response_timeout=10.0)
+        except Exception:
+            pass"""
+
     template = r"""import base64, json, os, re, time
 
 GEMINI_URL = __GEMINI_URL__
@@ -2715,6 +2858,7 @@ TOOL_MODE = __TOOL_MODE__
 TIMEOUT_S = __TIMEOUT_S__
 UPLOAD_TIMEOUT_S = __UPLOAD_TIMEOUT_S__
 DEBUG_UPLOAD = __DEBUG_UPLOAD__
+SLOT_ID = __SLOT_ID__
 EXTRACT_JS_FN = __EXTRACT_JS_FN__
 OPEN_MENU_JS_FN = __OPEN_MENU_JS_FN__
 CLICK_ITEM_JS_FN = __CLICK_ITEM_JS_FN__
@@ -2730,6 +2874,28 @@ RESPONSE_SELECTORS = [
 ]
 CHUNK_SIZE = 20480
 RESULT_PREFIX = "AGY_RELAY_RESULT_JSON:"
+_CHAT_URL_PATH_RE = re.compile(r"/app/[A-Za-z0-9_-]{6,}")
+
+def _persist_chat_url(url_val):
+    target = (os.environ.get("AGY_BRIDGE_CHAT_URL_FILE") or "").strip()
+    if not target or not url_val:
+        return
+    tmp_p = f"{target}.{os.getpid()}.tmp"
+    try:
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(tmp_p, "w", encoding="utf-8") as fh:
+            fh.write(str(url_val).strip() + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_p, target)
+    except Exception:
+        try:
+            if os.path.exists(tmp_p):
+                os.unlink(tmp_p)
+        except Exception:
+            pass
 
 def _emit(payload):
     print(RESULT_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
@@ -2741,15 +2907,15 @@ def _infer_target_url(raw_url):
         return req, ((m_p.group(1) or "") if m_p else "")
     tab_urls = []
     try:
-        cur = current_tab()
-        if isinstance(cur, dict) and cur.get("url"):
-            tab_urls.append(str(cur.get("url")))
-    except Exception:
-        pass
-    try:
         for t in list_tabs(include_chrome=False):
             if isinstance(t, dict) and t.get("url"):
                 tab_urls.append(str(t.get("url")))
+    except Exception:
+        pass
+    try:
+        cur = current_tab()
+        if isinstance(cur, dict) and cur.get("url"):
+            tab_urls.append(str(cur.get("url")))
     except Exception:
         pass
     for u in tab_urls:
@@ -2760,8 +2926,10 @@ def _infer_target_url(raw_url):
             return f"https://gemini.google.com{prefix}/app", prefix
     return "https://gemini.google.com/app", ""
 
+__TAB_HELPERS_BLOCK__
+
 def _check_auth():
-    state = js('''(() => {
+    state = _s_js('''(() => {
       const u = (location.href || '').toLowerCase();
       if (u.includes('accounts.google.com') || u.includes('/servicelogin') || u.includes('/signin') || u.includes('sorry/index')) {
         return 'redirect:' + location.href;
@@ -2780,7 +2948,7 @@ def _wait_ready(max_wait=20.0):
         auth = _check_auth()
         if auth:
             return False, auth
-        ready = js('''(() => {
+        ready = _s_js('''(() => {
           const box = document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]');
           const modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
           if (!box || !modeBtn) return false;
@@ -2794,7 +2962,7 @@ def _wait_ready(max_wait=20.0):
     auth = _check_auth()
     if auth:
         return False, auth
-    signin_vis = js('''(() => {
+    signin_vis = _s_js('''(() => {
       const els = Array.from(document.querySelectorAll('a[href*="accounts.google.com"], button, a'));
       return els.some(el => {
         const t = (el.innerText || '').trim().toLowerCase();
@@ -2807,13 +2975,13 @@ def _wait_ready(max_wait=20.0):
     return False, "timeout_waiting_for_gemini_ready"
 
 def _select_model(cand_list, thinking_lvl):
-    cur_label = js('''(() => {
+    cur_label = _s_js('''(() => {
       const btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
       return btn ? (btn.innerText || '').trim() : '';
     })()''') or ""
     if cand_list and cur_label and cand_list[0].lower() in cur_label.lower() and not thinking_lvl:
         return 0, cur_label
-    clicked_btn = js('''(() => {
+    clicked_btn = _s_js('''(() => {
       const btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
       if (!btn) return false;
       btn.click();
@@ -2839,14 +3007,14 @@ def _select_model(cand_list, thinking_lvl):
             "return '';"
             "})()"
         )
-        matched = js(expr)
+        matched = _s_js(expr)
         if matched:
             picked_idx = idx
             picked_name = cand
             break
     if thinking_lvl:
         wait(0.25)
-        js(r'''(() => {
+        _s_js(r'''(() => {
           const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item'));
           const sub = items.find(el => /thinking\s*level/i.test((el.innerText || '').trim()));
           if (sub) { sub.click(); return true; }
@@ -2872,8 +3040,8 @@ def _select_model(cand_list, thinking_lvl):
             "return false;"
             "})()"
         )
-        js(t_expr)
-    js('''(() => {
+        _s_js(t_expr)
+    _s_js('''(() => {
       const pane = document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role="menu"]');
       if (pane) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
     })()''')
@@ -2884,7 +3052,7 @@ def _enable_tool_mode(mode_name):
     if not mode_name:
         return
     pattern = "create image|生成图片" if mode_name == "create_image" else str(mode_name)
-    opened = js('''(() => {
+    opened = _s_js('''(() => {
       const btn = document.querySelector('button[aria-label*="Upload & tools" i], button[aria-label*="上传和工具"], button[aria-label*="Tools" i]');
       if (!btn) return false;
       btn.click();
@@ -2907,9 +3075,9 @@ def _enable_tool_mode(mode_name):
         "return false;"
         "})()"
     )
-    clicked = js(click_expr)
+    clicked = _s_js(click_expr)
     if not clicked:
-        js('''(() => {
+        _s_js('''(() => {
           document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
         })()''')
     wait(0.3)
@@ -2925,19 +3093,19 @@ def _upload_attachments(file_paths):
 
     def _ensure_upload_input():
         nonlocal menu_clicked
-        probe_inp = js("(" + SCORE_INPUT_JS_FN + ")()") or {}
+        probe_inp = _s_js("(" + SCORE_INPUT_JS_FN + ")()") or {}
         if not probe_inp.get("found"):
-            if js("(" + OPEN_MENU_JS_FN + ")()"):
+            if _s_js("(" + OPEN_MENU_JS_FN + ")()"):
                 menu_clicked = True
                 wait(0.4)
-                probe_inp = js("(" + SCORE_INPUT_JS_FN + ")()") or {}
+                probe_inp = _s_js("(" + SCORE_INPUT_JS_FN + ")()") or {}
             if not probe_inp.get("found"):
                 dl_inp = time.monotonic() + 5.0
                 while time.monotonic() < dl_inp:
-                    if js("(" + CLICK_ITEM_JS_FN + ")()"):
+                    if _s_js("(" + CLICK_ITEM_JS_FN + ")()"):
                         menu_clicked = True
                     wait(0.35)
-                    probe_inp = js("(" + SCORE_INPUT_JS_FN + ")()") or {}
+                    probe_inp = _s_js("(" + SCORE_INPUT_JS_FN + ")()") or {}
                     if probe_inp.get("found"):
                         break
 
@@ -2953,8 +3121,8 @@ def _upload_attachments(file_paths):
 
     for file_idx, fp in enumerate(file_paths):
         probe_inp = _ensure_upload_input()
-        upload_file('input[type="file"][data-agy-idx="0"]', fp)
-        js('''(() => {
+        _s_upload([fp])
+        _s_js('''(() => {
           const pane = document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role="menu"]');
           if (pane) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
         })()''')
@@ -2972,7 +3140,7 @@ def _upload_attachments(file_paths):
         last_st = {}
         file_settled = False
         while time.monotonic() < dl_chip:
-            st = js(probe_expr)
+            st = _s_js(probe_expr)
             if isinstance(st, dict):
                 last_st = st
                 if st.get("authError"):
@@ -3027,11 +3195,11 @@ def _insert_and_send(text):
         "return Boolean((el.innerText || el.textContent || '').trim());"
         "})()"
     )
-    if not js(ins_expr):
+    if not _s_js(ins_expr):
         raise RuntimeError("Failed to insert task text into Gemini prompt editor")
     wait(0.2)
-    initial_count = int(js("document.querySelectorAll('model-response').length") or 0)
-    js('''(() => {
+    initial_count = int(_s_js("document.querySelectorAll('model-response').length") or 0)
+    _s_js('''(() => {
       const sels = ['button[aria-label*="Send message" i]', 'button[aria-label*="Send" i]', 'button[aria-label*="发送"]', 'button[data-test-id="send-button"]', 'button.send-button'];
       for (const s of sels) {
         const b = document.querySelector(s);
@@ -3054,12 +3222,12 @@ def _insert_and_send(text):
             "return empty || cnt > " + str(initial_count) + " || stop;"
             "})()"
         )
-        if js(sub_expr):
+        if _s_js(sub_expr):
             submitted = True
             break
         wait(0.3)
     if not submitted:
-        dispatch_key('rich-textarea div[role="textbox"]', 'Enter', 'keydown')
+        _s_dispatch_key('rich-textarea div[role="textbox"]', 'Enter', 'keydown')
         wait(0.5)
     return initial_count
 
@@ -3086,7 +3254,7 @@ def _save_generated_assets(min_idx, out_dir):
         "return found;"
         "})()"
     )
-    imgs = js(find_expr) or []
+    imgs = _s_js(find_expr) or []
     if not imgs:
         return []
     os.makedirs(out_dir, exist_ok=True)
@@ -3142,7 +3310,7 @@ def _save_generated_assets(min_idx, out_dir):
             "})()"
         )
         try:
-            eval_res = cdp("Runtime.evaluate", expression=fetch_expr, awaitPromise=True, returnByValue=True)
+            eval_res = _s_cdp("Runtime.evaluate", expression=fetch_expr, awaitPromise=True, returnByValue=True)
             data_url = ""
             if isinstance(eval_res, dict):
                 inner = eval_res.get("result")
@@ -3174,7 +3342,7 @@ def _save_generated_assets(min_idx, out_dir):
             "})()"
         )
         try:
-            c_url = js(canvas_expr) or ""
+            c_url = _s_js(canvas_expr) or ""
             if _write_data_url(c_url, dest):
                 saved.append(dest)
                 continue
@@ -3194,10 +3362,10 @@ def _save_generated_assets(min_idx, out_dir):
             "})()"
         )
         try:
-            r = js(rect_expr)
+            r = _s_js(rect_expr)
             if isinstance(r, dict) and float(r.get("width") or 0) > 0 and float(r.get("height") or 0) > 0:
                 wait(0.15)
-                shot = cdp(
+                shot = _s_cdp(
                     "Page.captureScreenshot",
                     format="png",
                     clip={"x": r["x"], "y": r["y"], "width": r["width"], "height": r["height"], "scale": 1},
@@ -3218,10 +3386,7 @@ tid = None
 started = time.monotonic()
 try:
     target_url, account_prefix = _infer_target_url(GEMINI_URL)
-    tid = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]
-    switch_tab(tid)
-    activate_tab(tid)
-    goto_url(target_url)
+__TAB_OPEN_BLOCK__
     ok_ready, reason = _wait_ready(30.0)
     if not ok_ready:
         is_auth = any(k in reason for k in ("redirect:", "auth_gate:", "signin_required"))
@@ -3232,7 +3397,7 @@ try:
         last_err = ""
         while idx < len(CANDIDATES):
             if idx > 0:
-                goto_url(target_url)
+                _s_goto(target_url)
                 ok_r2, r2 = _wait_ready(30.0)
                 if not ok_r2:
                     is_auth = any(k in r2 for k in ("redirect:", "auth_gate:", "signin_required"))
@@ -3254,6 +3419,7 @@ try:
             stable = 0
             upstream_error = False
             mid_stream_timeout = False
+            captured_chat_url = ""
             while time.monotonic() < deadline:
                 probe_expr = (
                     "(() => {"
@@ -3279,10 +3445,15 @@ try:
                     "}"
                     "const alerts = Array.from(document.querySelectorAll('[role=\"alert\"], .error-message'));"
                     "for (const a of alerts) { const r = a.getBoundingClientRect(); const at = (a.innerText || '').toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes('sorry, something went wrong') || at.includes('encountered an error'))) err = true; }"
-                    "return {count: nodes.length, stopActive, hasSpinner, err, len, imgCnt, sig};"
+                    "return {count: nodes.length, stopActive, hasSpinner, err, len, imgCnt, sig, href: (location.href || '')};"
                     "})()"
                 )
-                probe = js(probe_expr) or {}
+                probe = _s_js(probe_expr) or {}
+                if not captured_chat_url:
+                    _cur_href = str(probe.get("href") or "").strip()
+                    if _CHAT_URL_PATH_RE.search(_cur_href):
+                        captured_chat_url = _cur_href
+                        _persist_chat_url(captured_chat_url)
                 if probe.get("err"):
                     upstream_error = True
                     last_err = "Upstream Gemini error on model " + str(selected_model)
@@ -3305,7 +3476,7 @@ try:
                     stable = 0
                 wait(0.8)
             else:
-                stop_now = js('''(() => {
+                stop_now = _s_js('''(() => {
                   const stopBtns = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], .stop-generating-button'));
                   return stopBtns.some(b => {
                     const r = b.getBoundingClientRect();
@@ -3319,23 +3490,30 @@ try:
             def _extract_current_md():
                 extract_arg = json.dumps({"selectors": RESPONSE_SELECTORS, "minIndex": initial_count})
                 extract_expr = "(() => { const fn = (" + EXTRACT_JS_FN + "); const md = fn(" + extract_arg + ") || ''; window.__agyResp = md; return md.length; })()"
-                total_len = int(js(extract_expr) or 0)
+                total_len = int(_s_js(extract_expr) or 0)
                 if total_len <= 0:
                     return ""
                 chunks = []
                 for off in range(0, total_len, CHUNK_SIZE):
-                    chunks.append(js("window.__agyResp.slice(" + str(off) + ", " + str(off + CHUNK_SIZE) + ")") or "")
+                    chunks.append(_s_js("window.__agyResp.slice(" + str(off) + ", " + str(off + CHUNK_SIZE) + ")") or "")
                 try:
-                    js("delete window.__agyResp")
+                    _s_js("delete window.__agyResp")
                 except Exception:
                     pass
                 return "".join(chunks).strip()
 
             def _current_chat_url():
                 try:
-                    return str(js("location.href") or "").strip()
+                    _u = str(_s_js("location.href") or "").strip()
                 except Exception:
-                    return ""
+                    _u = ""
+                if _CHAT_URL_PATH_RE.search(_u):
+                    if not captured_chat_url:
+                        _persist_chat_url(_u)
+                    return _u
+                if captured_chat_url:
+                    return captured_chat_url
+                return _u
 
             if upstream_error:
                 idx = actual_idx + 1
@@ -3413,13 +3591,12 @@ except Exception as exc:
     else:
         _emit({"ok": False, "auth_error": False, "upload_error": False, "error": msg})
 finally:
-    if tid is not None:
-        try:
-            close_tab(tid)
-        except Exception:
-            pass
+__TAB_CLOSE_BLOCK__
 """
     replacements = {
+        "__TAB_HELPERS_BLOCK__": tab_helpers_block,
+        "__TAB_OPEN_BLOCK__": tab_open_block,
+        "__TAB_CLOSE_BLOCK__": tab_close_block,
         "__GEMINI_URL__": json.dumps(target_gemini),
         "__TASK_ID__": json.dumps(task_id),
         "__TASK_TEXT__": json.dumps(task_text),
@@ -3431,6 +3608,7 @@ finally:
         "__TIMEOUT_S__": str(int(max(15, int(timeout)))),
         "__UPLOAD_TIMEOUT_S__": str(float(max(5.0, float(upload_timeout)))),
         "__DEBUG_UPLOAD__": "True" if debug_upload else "False",
+        "__SLOT_ID__": str(int(max(0, int(slot_id)))),
         "__EXTRACT_JS_FN__": extract_fn_literal,
         "__OPEN_MENU_JS_FN__": open_menu_fn_literal,
         "__CLICK_ITEM_JS_FN__": click_item_fn_literal,
@@ -3460,6 +3638,127 @@ def _parse_harness_result_stdout(stdout: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _clamp_parallel_tabs(value: int) -> int:
+    return max(MIN_PARALLEL_TABS, min(MAX_PARALLEL_TABS, value))
+
+
+def _parse_int_opt(raw: Any) -> Optional[int]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_float_opt(raw: Any) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    else:
+        s = str(raw).strip()
+        if not s:
+            return None
+        try:
+            val = float(s)
+        except (TypeError, ValueError):
+            return None
+    if not math.isfinite(val):
+        return None
+    return val
+
+
+def _clamp_launch_pace(value: float) -> float:
+    return max(MIN_LAUNCH_PACE_SECONDS, min(MAX_LAUNCH_PACE_SECONDS, float(value)))
+
+
+def _read_user_guard_config() -> Dict[str, Any]:
+    try:
+        guard_path = Path(os.path.expanduser("~")) / ".config" / "agy-gemini-bridge" / "guard.json"
+        if guard_path.is_file():
+            raw = json.loads(guard_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict):
+                return raw
+    except Exception:
+        pass
+    return {}
+
+
+def resolve_max_parallel_tabs(explicit: Optional[int] = None) -> int:
+    """Resolve max parallel browser tabs: explicit > env > guard.json > default (6), clamped [1, 8]."""
+    val = _parse_int_opt(explicit)
+    if val is not None:
+        return _clamp_parallel_tabs(val)
+
+    env_val = _parse_int_opt(os.environ.get("AGY_BRIDGE_MAX_PARALLEL_TABS"))
+    if env_val is not None:
+        return _clamp_parallel_tabs(env_val)
+
+    cfg_val = _parse_int_opt(_read_user_guard_config().get("max_parallel_tabs"))
+    if cfg_val is not None:
+        return _clamp_parallel_tabs(cfg_val)
+
+    return DEFAULT_MAX_PARALLEL_TABS
+
+
+def resolve_max_heavy_tabs(
+    explicit: Optional[int] = None,
+    max_parallel_tabs: Optional[int] = None,
+) -> int:
+    """Resolve max concurrent heavy tabs: explicit > env > guard.json > min(4, max_k), clamped [1, max_k]."""
+    max_k = resolve_max_parallel_tabs(max_parallel_tabs)
+    default_heavy = min(DEFAULT_MAX_HEAVY_TABS, max_k)
+
+    def _clamp_heavy(v: int) -> int:
+        return max(MIN_PARALLEL_TABS, min(max_k, v))
+
+    val = _parse_int_opt(explicit)
+    if val is not None:
+        return _clamp_heavy(val)
+
+    env_val = _parse_int_opt(os.environ.get("AGY_BRIDGE_MAX_HEAVY_TABS"))
+    if env_val is not None:
+        return _clamp_heavy(env_val)
+
+    cfg_val = _parse_int_opt(_read_user_guard_config().get("max_heavy_tabs"))
+    if cfg_val is not None:
+        return _clamp_heavy(cfg_val)
+
+    return default_heavy
+
+
+def resolve_launch_pace_seconds(explicit: Optional[float] = None) -> float:
+    """Resolve global cross-process launch pace seconds: explicit > env > guard.json > 1.5, clamped [0.0, 10.0]."""
+    val = _parse_float_opt(explicit)
+    if val is not None:
+        return _clamp_launch_pace(val)
+
+    env_val = _parse_float_opt(os.environ.get("AGY_BRIDGE_LAUNCH_PACE_SECONDS"))
+    if env_val is not None:
+        return _clamp_launch_pace(env_val)
+
+    cfg_val = _parse_float_opt(_read_user_guard_config().get("launch_pace_seconds"))
+    if cfg_val is not None:
+        return _clamp_launch_pace(cfg_val)
+
+    return DEFAULT_LAUNCH_PACE_SECONDS
+
+
+def is_heavy_model_request(model: Optional[str], thinking: Optional[str] = None) -> bool:
+    """Return True if the request targets a heavy model (Neon) or XHigh thinking depth."""
+    if "neon" in str(model or "").lower():
+        return True
+    if str(thinking or "").strip().lower() == "xhigh":
+        return True
+    return False
+
+
 def _resolve_browser_harness_lock_path(
     bridge_root: Optional[Union[str, Path]] = None,
 ) -> Path:
@@ -3478,6 +3777,546 @@ def _resolve_browser_harness_lock_path(
         / "agy-gemini-bridge"
         / "browser_harness.lock"
     )
+
+
+def _ensure_browser_slots_dir(
+    bridge_root: Optional[Union[str, Path]] = None,
+) -> Path:
+    slots_dir = _resolve_browser_harness_lock_path(bridge_root).parent / "browser_slots"
+    try:
+        slots_dir.mkdir(parents=True, exist_ok=True)
+        return slots_dir
+    except OSError:
+        uid = os.getuid() if hasattr(os, "getuid") else "user"
+        fallback_dir = Path(tempfile.gettempdir()) / f"agy_browser_slots_{uid}"
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        return fallback_dir
+
+
+def _resolve_browser_slot_paths(
+    bridge_root: Optional[Union[str, Path]] = None,
+    max_slots: Optional[int] = None,
+) -> List[Path]:
+    k = resolve_max_parallel_tabs(max_slots)
+    state_dir = _resolve_browser_harness_lock_path(bridge_root).parent
+    slots_dir = state_dir / "browser_slots"
+    return [slots_dir / f"slot_{i}.lock" for i in range(k)]
+
+
+@contextlib.contextmanager
+def _exclusive_file_lock(lock_path: Path) -> Iterator[int]:
+    if fcntl is None:
+        yield -1
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _try_acquire_nb_lock(lock_path: Path) -> Optional[int]:
+    if fcntl is None:
+        return -1
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError as exc:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if isinstance(exc, BlockingIOError) or exc.errno in (
+            errno.EACCES,
+            errno.EAGAIN,
+            errno.EWOULDBLOCK,
+        ):
+            return None
+        raise
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _release_fd_lock(fd: Optional[int]) -> None:
+    if fd is None or fd < 0:
+        return
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _read_json_safe(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(str(tmp_path), str(path))
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def is_rate_limit_or_challenge_error(error_msg: str) -> bool:
+    """Detect HTTP 429, rate-limit, or anti-bot challenge signatures in error text."""
+    text = str(error_msg or "")
+    if not text:
+        return False
+    return any(pat.search(text) for pat in _RATE_LIMIT_PATTERNS)
+
+
+def _default_cb_state() -> Dict[str, Any]:
+    return {
+        "effective_max_tabs": None,
+        "cooldown_until_ts": 0.0,
+        "consecutive_errors": 0,
+        "consecutive_successes": 0,
+        "last_trip_ts": 0.0,
+        "last_error": "",
+    }
+
+
+def _find_existing_browser_slots_dir(
+    bridge_root: Optional[Union[str, Path]] = None,
+) -> Optional[Path]:
+    """Return existing browser_slots dir without creating any directories or lock files."""
+    primary = _resolve_browser_harness_lock_path(bridge_root).parent / "browser_slots"
+    if primary.is_dir():
+        return primary
+    uid = os.getuid() if hasattr(os, "getuid") else "user"
+    fallback_dir = Path(tempfile.gettempdir()) / f"agy_browser_slots_{uid}"
+    if fallback_dir.is_dir() and primary.parent.exists() and not os.access(primary.parent, os.W_OK):
+        return fallback_dir
+    return None
+
+
+def get_effective_parallel_tabs(
+    bridge_root: Optional[Union[str, Path]],
+    configured_max: int,
+) -> Tuple[int, float]:
+    """Read adaptive effective tab cap and remaining cooldown seconds (fail-safe, read-only when absent)."""
+    configured = max(MIN_PARALLEL_TABS, int(configured_max))
+    try:
+        slots_dir = _find_existing_browser_slots_dir(bridge_root)
+        if slots_dir is None:
+            return configured, 0.0
+        state_path = slots_dir / "circuit_breaker.json"
+        if not state_path.is_file():
+            return configured, 0.0
+        lock_path = slots_dir / "circuit_breaker.lock"
+        with _exclusive_file_lock(lock_path):
+            state = _read_json_safe(state_path)
+            if not state:
+                return configured, 0.0
+
+            now = time.time()
+            cooldown_until = float(state.get("cooldown_until_ts") or 0.0)
+            if not math.isfinite(cooldown_until):
+                cooldown_until = 0.0
+            remaining_cooldown = max(0.0, cooldown_until - now)
+
+            raw_eff = state.get("effective_max_tabs")
+            if raw_eff is None:
+                eff_k = configured
+            else:
+                eff_k = max(MIN_PARALLEL_TABS, min(configured, int(raw_eff)))
+            return eff_k, remaining_cooldown
+    except Exception:
+        return configured, 0.0
+
+
+def record_browser_slot_failure(
+    bridge_root: Optional[Union[str, Path]],
+    configured_max: int,
+    error_msg: str = "",
+) -> Dict[str, Any]:
+    """Record a browser relay failure; step down concurrency and set cooldown on trip."""
+    configured = max(MIN_PARALLEL_TABS, int(configured_max))
+    slots_dir = _ensure_browser_slots_dir(bridge_root)
+    lock_path = slots_dir / "circuit_breaker.lock"
+    state_path = slots_dir / "circuit_breaker.json"
+
+    with _exclusive_file_lock(lock_path):
+        state = _default_cb_state()
+        state.update(_read_json_safe(state_path))
+
+        now = time.time()
+        try:
+            prev_err = int(state.get("consecutive_errors") or 0)
+        except (TypeError, ValueError):
+            prev_err = 0
+        consec_err = prev_err + 1
+        state["consecutive_errors"] = consec_err
+        state["consecutive_successes"] = 0
+        state["last_error"] = str(error_msg or "")[:500]
+
+        if is_rate_limit_or_challenge_error(error_msg) or consec_err >= 2:
+            raw_cur = state.get("effective_max_tabs")
+            try:
+                cur = configured if raw_cur is None else min(configured, max(MIN_PARALLEL_TABS, int(raw_cur)))
+            except (TypeError, ValueError):
+                cur = configured
+            reduced = min(configured, max(CIRCUIT_BREAKER_MIN_TABS, cur // 2))
+            state["effective_max_tabs"] = reduced
+            state["cooldown_until_ts"] = now + CIRCUIT_BREAKER_COOLDOWN_SECONDS
+            state["last_trip_ts"] = now
+
+        _write_json_atomic(state_path, state)
+        return dict(state)
+
+
+def record_browser_slot_success(
+    bridge_root: Optional[Union[str, Path]],
+    configured_max: int,
+) -> Dict[str, Any]:
+    """Record a browser relay success; gradually step capacity back up to full."""
+    configured = max(MIN_PARALLEL_TABS, int(configured_max))
+    slots_dir = _ensure_browser_slots_dir(bridge_root)
+    lock_path = slots_dir / "circuit_breaker.lock"
+    state_path = slots_dir / "circuit_breaker.json"
+
+    with _exclusive_file_lock(lock_path):
+        state = _default_cb_state()
+        state.update(_read_json_safe(state_path))
+
+        now = time.time()
+        state["consecutive_errors"] = 0
+        try:
+            prev_ok = int(state.get("consecutive_successes") or 0)
+        except (TypeError, ValueError):
+            prev_ok = 0
+        consec_ok = prev_ok + 1
+        state["consecutive_successes"] = consec_ok
+
+        raw_eff = state.get("effective_max_tabs")
+        if raw_eff is not None:
+            try:
+                cur_eff = max(MIN_PARALLEL_TABS, min(configured, int(raw_eff)))
+            except (TypeError, ValueError):
+                cur_eff = configured
+            try:
+                last_trip = float(state.get("last_trip_ts") or 0.0)
+            except (TypeError, ValueError):
+                last_trip = 0.0
+            elapsed_since_trip = (now - last_trip) if last_trip > 0.0 else 0.0
+
+            if (
+                consec_ok >= CIRCUIT_BREAKER_RECOVERY_STREAK
+                or elapsed_since_trip >= CIRCUIT_BREAKER_DECAY_SECONDS
+            ):
+                next_eff = min(configured, cur_eff + 1)
+                state["consecutive_successes"] = 0
+                if next_eff >= configured:
+                    state["effective_max_tabs"] = None
+                    state["cooldown_until_ts"] = 0.0
+                else:
+                    state["effective_max_tabs"] = next_eff
+
+        _write_json_atomic(state_path, state)
+        return dict(state)
+
+
+def _acquire_launch_pace(
+    slots_dir: Path,
+    pace_seconds: float,
+    max_jitter: float = 0.3,
+) -> float:
+    """Reserve next launch timestamp under lock, then sleep outside lock."""
+    if pace_seconds <= 0.0:
+        return 0.0
+
+    lock_path = slots_dir / "launch_pacer.lock"
+    state_path = slots_dir / "launch_pacer.json"
+
+    with _exclusive_file_lock(lock_path):
+        now = time.time()
+        state = _read_json_safe(state_path)
+        try:
+            last_launch_ts = float(state.get("last_launch_ts") or 0.0)
+        except (TypeError, ValueError):
+            last_launch_ts = 0.0
+
+        if (
+            not math.isfinite(last_launch_ts)
+            or last_launch_ts <= 0.0
+            or last_launch_ts > now + MAX_LAUNCH_PACE_SECONDS * 8
+        ):
+            base_wait = 0.0
+            base_reserved = now
+        else:
+            base_wait = max(0.0, last_launch_ts + pace_seconds - now)
+            base_reserved = max(now, last_launch_ts + pace_seconds)
+
+        jitter_cap = max(0.0, min(float(max_jitter), float(pace_seconds) * 0.25))
+        jitter = random.uniform(0.0, jitter_cap) if jitter_cap > 0.0 else 0.0
+        wait_s = base_wait + jitter
+        reserved_ts = base_reserved + jitter
+
+        _write_json_atomic(state_path, {"last_launch_ts": reserved_ts})
+
+    if wait_s > 0.0:
+        time.sleep(wait_s)
+    return wait_s
+
+
+def _is_flock_held(lock_path: Path) -> bool:
+    if fcntl is None or not lock_path.exists():
+        return False
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return False
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+            return False
+        except OSError as exc:
+            if isinstance(exc, BlockingIOError) or exc.errno in (
+                errno.EACCES,
+                errno.EAGAIN,
+                errno.EWOULDBLOCK,
+            ):
+                return True
+            return False
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def get_browser_slot_pool_status(
+    bridge_root: Optional[Union[str, Path]] = None,
+    max_slots: Optional[int] = None,
+    max_heavy_slots: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Non-blocking probe of legacy lock, two-tier browser slot locks, and circuit breaker state."""
+    configured_k = resolve_max_parallel_tabs(max_slots)
+    eff_k, cooldown_remaining_s = get_effective_parallel_tabs(bridge_root, configured_k)
+    configured_heavy_k = resolve_max_heavy_tabs(
+        explicit=max_heavy_slots,
+        max_parallel_tabs=configured_k,
+    )
+    eff_heavy_k = min(configured_heavy_k, eff_k)
+
+    legacy_held = _is_flock_held(_resolve_browser_harness_lock_path(bridge_root))
+    slots_dir = _find_existing_browser_slots_dir(bridge_root)
+    if slots_dir is not None:
+        busy = [
+            idx
+            for idx in range(configured_k)
+            if _is_flock_held(slots_dir / f"slot_{idx}.lock")
+        ]
+        heavy_busy = [
+            h_idx
+            for h_idx in range(configured_heavy_k)
+            if _is_flock_held(slots_dir / f"heavy_{h_idx}.lock")
+        ]
+    else:
+        busy = []
+        heavy_busy = []
+
+    free_slots = 0 if legacy_held else max(0, eff_k - len(busy))
+    heavy_free_slots = 0 if legacy_held else max(0, eff_heavy_k - len(heavy_busy))
+
+    return {
+        "max_slots": configured_k,
+        "busy_slots": len(busy),
+        "free_slots": free_slots,
+        "busy_slot_ids": busy,
+        "legacy_lock_held": legacy_held,
+        "all_busy": legacy_held or (len(busy) >= eff_k),
+        "max_heavy_slots": eff_heavy_k,
+        "heavy_busy_slots": len(heavy_busy),
+        "heavy_free_slots": heavy_free_slots,
+        "heavy_busy_slot_ids": heavy_busy,
+        "heavy_all_busy": legacy_held or (len(heavy_busy) >= eff_heavy_k),
+        "effective_max_slots": eff_k,
+        "cooldown_remaining_s": round(cooldown_remaining_s, 3),
+    }
+
+
+def _acquire_pool_slot_nb(
+    slots_dir: Path,
+    eff_k: int,
+    heavy_k: int,
+    is_heavy: bool,
+) -> Tuple[Optional[Tuple[int, int, Optional[int]]], Optional[str]]:
+    """Non-blocking two-tier slot acquire: heavy_0..heavy_{heavy_k-1} FIRST, then slot_0..slot_{eff_k-1}.
+
+    If no standard slot is free, immediately releases any acquired heavy fd before returning.
+    """
+    use_heavy_lane = bool(is_heavy) and (heavy_k < eff_k)
+    heavy_fd: Optional[int] = None
+
+    if use_heavy_lane:
+        for h_idx in range(heavy_k):
+            candidate_h = _try_acquire_nb_lock(slots_dir / f"heavy_{h_idx}.lock")
+            if candidate_h is not None:
+                heavy_fd = candidate_h
+                break
+        if heavy_fd is None:
+            return None, "heavy"
+
+    try:
+        for s_idx in range(eff_k):
+            slot_fd = _try_acquire_nb_lock(slots_dir / f"slot_{s_idx}.lock")
+            if slot_fd is not None:
+                return (s_idx, slot_fd, heavy_fd), None
+        _release_fd_lock(heavy_fd)
+        return None, "slot"
+    except BaseException:
+        _release_fd_lock(heavy_fd)
+        raise
+
+
+@contextlib.contextmanager
+def _browser_harness_slot_pool(
+    bridge_root: Optional[Union[str, Path]] = None,
+    max_slots: Optional[int] = None,
+    wait_timeout: float = 120.0,
+    *,
+    is_heavy: bool = False,
+    max_heavy_slots: Optional[int] = None,
+    pace_seconds: Optional[float] = None,
+    use_circuit_breaker: bool = True,
+) -> Iterator[Tuple[int, int]]:
+    """Acquire one of K parallel browser slot locks with optional heavy-lane cap, pacer, and circuit breaker."""
+    configured_k = resolve_max_parallel_tabs(max_slots)
+    configured_heavy_k = resolve_max_heavy_tabs(
+        explicit=max_heavy_slots,
+        max_parallel_tabs=configured_k,
+    )
+    resolved_pace = resolve_launch_pace_seconds(explicit=pace_seconds)
+    legacy_single = (configured_k == 1) or (os.environ.get("AGY_BRIDGE_LEGACY_SINGLE_TAB") == "1")
+    if legacy_single:
+        lock_path = _resolve_browser_harness_lock_path(bridge_root)
+        t0 = time.monotonic()
+        deadline = t0 + max(0.0, float(wait_timeout))
+        if use_circuit_breaker:
+            while True:
+                _, cooldown_s = get_effective_parallel_tabs(bridge_root, configured_k)
+                if cooldown_s <= 0.0:
+                    break
+                rem_timeout = deadline - time.monotonic()
+                if rem_timeout <= 0.0:
+                    raise WebRelayError(
+                        f"Timed out after {float(wait_timeout):.1f}s waiting for circuit breaker cooldown "
+                        f"({cooldown_s:.1f}s remaining)"
+                    )
+                time.sleep(min(0.25, cooldown_s, rem_timeout))
+        rem_wait = max(0.0, deadline - time.monotonic())
+        with _browser_harness_mutex(lock_path, wait_timeout=rem_wait):
+            if resolved_pace > 0.0:
+                _acquire_launch_pace(_ensure_browser_slots_dir(bridge_root), pace_seconds=resolved_pace)
+            queue_wait_ms = int(round(max(0.0, time.monotonic() - t0) * 1000.0))
+            yield (0, queue_wait_ms)
+        return
+
+    if fcntl is None:
+        yield (0, 0)
+        return
+
+    slots_dir = _ensure_browser_slots_dir(bridge_root)
+    t0 = time.monotonic()
+    deadline = t0 + max(0.0, float(wait_timeout))
+    acquired_slot_idx: Optional[int] = None
+    acquired_slot_fd: Optional[int] = None
+    acquired_heavy_fd: Optional[int] = None
+
+    try:
+        while True:
+            if use_circuit_breaker:
+                eff_k, cooldown_s = get_effective_parallel_tabs(bridge_root, configured_k)
+            else:
+                eff_k, cooldown_s = configured_k, 0.0
+            eff_heavy_k = min(configured_heavy_k, eff_k)
+
+            if cooldown_s > 0.0:
+                rem_timeout = deadline - time.monotonic()
+                if rem_timeout <= 0.0:
+                    raise WebRelayError(
+                        f"Timed out after {float(wait_timeout):.1f}s waiting for circuit breaker cooldown "
+                        f"({cooldown_s:.1f}s remaining; eff_k={eff_k})"
+                    )
+                time.sleep(min(0.25, cooldown_s, rem_timeout))
+                continue
+
+            acquired, miss_reason = _acquire_pool_slot_nb(
+                slots_dir=slots_dir,
+                eff_k=eff_k,
+                heavy_k=eff_heavy_k,
+                is_heavy=is_heavy,
+            )
+            if acquired is not None:
+                acquired_slot_idx, acquired_slot_fd, acquired_heavy_fd = acquired
+                break
+
+            rem_timeout = deadline - time.monotonic()
+            if rem_timeout <= 0.0:
+                if miss_reason == "heavy":
+                    raise WebRelayError(
+                        f"Timed out after {float(wait_timeout):.1f}s waiting for heavy browser-harness slot pool: "
+                        f"all {eff_heavy_k} heavy slots are busy (eff_k={eff_k}, {slots_dir}); "
+                        "wait for an active heavy relay to finish or retry shortly."
+                    )
+                raise WebRelayError(
+                    f"Timed out after {float(wait_timeout):.1f}s waiting for browser-harness slot pool: "
+                    f"all {eff_k} parallel slots are busy ({slots_dir}); "
+                    "wait for an active relay to finish or retry shortly."
+                )
+            time.sleep(min(0.05, rem_timeout))
+
+        if resolved_pace > 0.0:
+            _acquire_launch_pace(slots_dir, pace_seconds=resolved_pace)
+
+        queue_wait_ms = int(round(max(0.0, time.monotonic() - t0) * 1000.0))
+        yield (acquired_slot_idx, queue_wait_ms)
+    finally:
+        _release_fd_lock(acquired_slot_fd)
+        _release_fd_lock(acquired_heavy_fd)
 
 
 @contextlib.contextmanager
@@ -3548,6 +4387,8 @@ def relay_via_browser_harness(
     lock_timeout: Optional[float] = None,
     tool_mode: str = "",
     assets_out_dir: Optional[Union[str, Path]] = None,
+    max_parallel_tabs: Optional[int] = None,
+    pace_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Relay task_text + optional staged attachments via browser-harness persistent CDP daemon."""
     harness_bin = _resolve_browser_harness_bin()
@@ -3592,20 +4433,6 @@ def relay_via_browser_harness(
 
         upload_paths = [str(s["upload_path"]) for s in specs]
         candidates = _build_harness_model_candidates(model)
-        script = _build_browser_harness_relay_script(
-            task_id=task_id,
-            task_text=task_text,
-            snapshot_path_str=upload_paths[0] if upload_paths else "",
-            attachments=upload_paths[1:] if len(upload_paths) > 1 else (),
-            gemini_url=target_url,
-            candidates=candidates,
-            thinking=thinking,
-            timeout=timeout,
-            upload_timeout=upload_timeout,
-            debug_upload=debug_upload,
-            tool_mode=tool_mode,
-            assets_out_dir=assets_out_dir,
-        )
 
         eff_lock_timeout = (
             float(lock_timeout)
@@ -3615,76 +4442,115 @@ def relay_via_browser_harness(
                 or max(30.0, min(float(timeout), 300.0))
             )
         )
-        lock_path = _resolve_browser_harness_lock_path(bridge_root)
         sub_timeout = max(30, int(timeout) + int(max(0.0, float(wait_allow_seconds))) + 30)
-        with _browser_harness_mutex(lock_path, wait_timeout=eff_lock_timeout):
-            started_at = time.monotonic()
-            try:
-                proc = subprocess.run(
-                    [str(harness_bin)],
-                    input=script,
-                    capture_output=True,
-                    text=True,
-                    timeout=sub_timeout,
-                    check=False,
-                    env=detect_display_env(),
-                )
-            except subprocess.TimeoutExpired as exc:
-                err_msg = _format_timeout_recovery_hint(
-                    base_msg=f"browser-harness subprocess timed out after {sub_timeout}s ({task_id})",
+        configured_k = resolve_max_parallel_tabs(max_parallel_tabs)
+        is_heavy = is_heavy_model_request(model, thinking)
+        slot_acquired = False
+        try:
+            with _browser_harness_slot_pool(
+                bridge_root=bridge_root,
+                max_slots=max_parallel_tabs,
+                wait_timeout=eff_lock_timeout,
+                is_heavy=is_heavy,
+                pace_seconds=pace_seconds,
+            ) as (slot_id, queue_wait_ms):
+                slot_acquired = True
+                script = _build_browser_harness_relay_script(
                     task_id=task_id,
-                    timeout_s=int(timeout),
+                    task_text=task_text,
+                    snapshot_path_str=upload_paths[0] if upload_paths else "",
+                    attachments=upload_paths[1:] if len(upload_paths) > 1 else (),
+                    gemini_url=target_url,
+                    candidates=candidates,
+                    thinking=thinking,
+                    timeout=timeout,
+                    upload_timeout=upload_timeout,
+                    debug_upload=debug_upload,
+                    tool_mode=tool_mode,
+                    assets_out_dir=assets_out_dir,
+                    slot_id=slot_id,
                 )
-                raise WebRelayTimeoutError(
-                    err_msg,
-                    partial_md="",
-                    partial_chars=0,
-                    chat_url="",
-                    timeout_s=int(timeout),
-                    task_id=task_id,
-                ) from exc
-            except OSError as exc:
-                raise WebRelayError(f"Failed to execute browser-harness: {exc}") from exc
-
-        parsed = _parse_harness_result_stdout(proc.stdout)
-        if parsed is None:
-            err_detail = redact_ws_url((proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()) or ""
-            raise WebRelayError(f"browser-harness relay failed ({task_id}): {err_detail[-400:]}")
-
-        if not parsed.get("ok"):
-            err_msg = redact_ws_url(str(parsed.get("error") or f"browser-harness relay failed ({task_id})")) or ""
-            if parsed.get("auth_error"):
-                raise WebRelayAuthError(err_msg)
-            if parsed.get("upload_error"):
-                raise WebRelayUploadError(err_msg)
-            if parsed.get("timeout_error") or "timed out" in err_msg.lower():
-                partial_md = str(parsed.get("partial_md") or "").strip()
-                partial_chars = int(parsed.get("partial_chars") or len(partial_md))
-                chat_url = redact_ws_url(str(parsed.get("chat_url") or "")) or ""
-                if "--timeout 300" not in err_msg or "pull-doc" not in err_msg or "submit --clipboard" not in err_msg:
+                started_at = time.monotonic()
+                try:
+                    proc = subprocess.run(
+                        [str(harness_bin)],
+                        input=script,
+                        capture_output=True,
+                        text=True,
+                        timeout=sub_timeout,
+                        check=False,
+                        env=detect_display_env(),
+                    )
+                except subprocess.TimeoutExpired as exc:
                     err_msg = _format_timeout_recovery_hint(
-                        base_msg=err_msg,
+                        base_msg=f"browser-harness subprocess timed out after {sub_timeout}s ({task_id})",
                         task_id=task_id,
                         timeout_s=int(timeout),
-                        chat_url=chat_url,
-                        partial_chars=partial_chars,
                     )
-                raise WebRelayTimeoutError(
-                    err_msg,
-                    partial_md=partial_md,
-                    partial_chars=partial_chars,
-                    chat_url=chat_url,
-                    timeout_s=int(timeout),
-                    task_id=task_id,
-                )
-            raise WebRelayError(err_msg)
+                    raise WebRelayTimeoutError(
+                        err_msg,
+                        partial_md="",
+                        partial_chars=0,
+                        chat_url="",
+                        timeout_s=int(timeout),
+                        task_id=task_id,
+                    ) from exc
+                except OSError as exc:
+                    raise WebRelayError(f"Failed to execute browser-harness: {exc}") from exc
 
-        saved_assets = [str(p) for p in (parsed.get("saved_assets") or []) if str(p).strip()]
-        result_md = str(parsed.get("result_md") or "").strip()
-        if not result_md and not saved_assets:
-            raise WebRelayError(f"browser-harness returned empty Markdown result ({task_id})")
-        if not result_md and saved_assets:
-            result_md = f"# Result: {task_id}\n\nGenerated {len(saved_assets)} visual asset(s)."
+            parsed = _parse_harness_result_stdout(proc.stdout)
+            if parsed is None:
+                err_detail = redact_ws_url((proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()) or ""
+                raise WebRelayError(f"browser-harness relay failed ({task_id}): {err_detail[-400:]}")
+
+            if not parsed.get("ok"):
+                err_msg = redact_ws_url(str(parsed.get("error") or f"browser-harness relay failed ({task_id})")) or ""
+                if parsed.get("auth_error"):
+                    raise WebRelayAuthError(err_msg)
+                if parsed.get("upload_error"):
+                    raise WebRelayUploadError(err_msg)
+                if parsed.get("timeout_error") or "timed out" in err_msg.lower():
+                    partial_md = str(parsed.get("partial_md") or "").strip()
+                    partial_chars = int(parsed.get("partial_chars") or len(partial_md))
+                    chat_url = redact_ws_url(str(parsed.get("chat_url") or "")) or ""
+                    if "--timeout 300" not in err_msg or "pull-doc" not in err_msg or "submit --clipboard" not in err_msg:
+                        err_msg = _format_timeout_recovery_hint(
+                            base_msg=err_msg,
+                            task_id=task_id,
+                            timeout_s=int(timeout),
+                            chat_url=chat_url,
+                            partial_chars=partial_chars,
+                        )
+                    raise WebRelayTimeoutError(
+                        err_msg,
+                        partial_md=partial_md,
+                        partial_chars=partial_chars,
+                        chat_url=chat_url,
+                        timeout_s=int(timeout),
+                        task_id=task_id,
+                    )
+                raise WebRelayError(err_msg)
+
+            saved_assets = [str(p) for p in (parsed.get("saved_assets") or []) if str(p).strip()]
+            result_md = str(parsed.get("result_md") or "").strip()
+            if not result_md and not saved_assets:
+                raise WebRelayError(f"browser-harness returned empty Markdown result ({task_id})")
+            if not result_md and saved_assets:
+                result_md = f"# Result: {task_id}\n\nGenerated {len(saved_assets)} visual asset(s)."
+        except WebRelayAuthError:
+            raise
+        except WebRelayError as exc:
+            if slot_acquired:
+                try:
+                    record_browser_slot_failure(bridge_root, configured_k, str(exc))
+                except Exception:
+                    pass
+            raise
+
+        try:
+            record_browser_slot_success(bridge_root, configured_k)
+        except Exception:
+            pass
 
         latency_s = parsed.get("latency_s")
         if not isinstance(latency_s, (int, float)):
@@ -3700,6 +4566,8 @@ def relay_via_browser_harness(
             "gemini_account_prefix": str(parsed.get("gemini_account_prefix") or ""),
             "browser_reused": True,
             "saved_assets": list(parsed.get("saved_assets") or []),
+            "slot_id": slot_id,
+            "queue_wait_ms": queue_wait_ms,
         }
     finally:
         cleanup_upload_specs(specs)

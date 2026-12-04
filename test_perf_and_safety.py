@@ -354,16 +354,17 @@ class BrainHandoffTests(unittest.TestCase):
                 self.assertGreaterEqual(res["redaction_count"], 2)
 
                 # CLI `handoff` command + file export
+                bridge_root = Path(tmp) / "bridge_work"
                 out_md = Path(tmp) / "HANDOFF.md"
                 cli_res = self._run_cli([
-                    "handoff", "--no-sync", "--from-brain", "latest", "--max-kb", "8", "--out", str(out_md),
+                    "handoff", "--bridge-root", str(bridge_root), "--no-sync", "--synthetic",
+                    "--from-brain", "latest", "--max-kb", "8", "--out", str(out_md),
                 ])
                 self.assertEqual(cli_res["status"], "OK")
                 self.assertTrue(out_md.is_file())
                 self.assertLessEqual(out_md.stat().st_size, 8192)
 
                 # CLI `pack --from-brain` embeds sanitized handoff into 05_CONTEXT_EXTRA.txt
-                bridge_root = Path(tmp) / "bridge_work"
                 self._run_cli(["init", "--bridge-root", str(bridge_root), "--no-sync"])
                 pack_res = self._run_cli([
                     "pack", "--bridge-root", str(bridge_root), "--no-sync", "--synthetic",

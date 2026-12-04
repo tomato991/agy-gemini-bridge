@@ -2594,6 +2594,23 @@ class GeminiRouteAndTabOwnershipTests(unittest.TestCase):
                 if method == "Target.createTarget":
                     created.append(params)
                     return {"targetId": "owned-tab-42"}
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "owned-sess-42"}
+                if method == "Page.navigate":
+                    navigated.append(params.get("url"))
+                    return {}
+                if method == "Runtime.evaluate":
+                    return {"result": {"value": fake_js(params.get("expression", ""))}}
+                if method == "DOM.getDocument":
+                    return {"root": {"nodeId": 1}}
+                if method == "DOM.querySelector":
+                    return {"nodeId": 2}
+                if method == "DOM.setFileInputFiles":
+                    probe_calls["n"] += 1
+                    return {}
+                if method == "Target.closeTarget":
+                    closed.append(params.get("targetId"))
+                    return {}
                 return {}
 
             def fake_switch_tab(tid: str):
@@ -2678,7 +2695,7 @@ class GeminiRouteAndTabOwnershipTests(unittest.TestCase):
         ok_res, created_ok, nav_ok, closed_ok = _run_generated(upload_should_fail=False)
         self.assertTrue(ok_res["ok"])
         self.assertEqual(ok_res["gemini_account_prefix"], "/u/0")
-        self.assertEqual(created_ok, [{"url": "about:blank", "background": True}])
+        self.assertEqual(created_ok, [{"url": "about:blank", "background": True, "_response_timeout": 15.0}])
         self.assertEqual(nav_ok, ["https://gemini.google.com/u/0/app"])
         self.assertEqual(closed_ok, ["owned-tab-42"])
 
@@ -2918,7 +2935,7 @@ class AttachmentUploadAndFailClosedTests(unittest.TestCase):
             f1.write_text("file one", encoding="utf-8")
             f2.write_text("file two", encoding="utf-8")
 
-            # 1) Browser-harness generated script uploads each file sequentially and calls activate_tab
+            # 1) Browser-harness generated script uploads each file sequentially via explicit session CDP without stealing focus
             script = web_relay._build_browser_harness_relay_script(
                 task_id="t_seq_upload",
                 task_text="Compare both",
@@ -2932,11 +2949,8 @@ class AttachmentUploadAndFailClosedTests(unittest.TestCase):
             )
             upload_calls = []
             activated = []
+            switched = []
             chip_state = {"count": 0}
-
-            def fake_upload_file(sel: str, file_arg):
-                upload_calls.append((sel, file_arg))
-                chip_state["count"] += 1
 
             def fake_js(expr: str):
                 if "authSel" in expr and "accounts.google.com" in expr and "return state" not in expr:
@@ -2964,18 +2978,35 @@ class AttachmentUploadAndFailClosedTests(unittest.TestCase):
                     return "# Result: t_seq_upload\nok"
                 return True
 
+            def fake_cdp(method: str, **kw):
+                if method == "Target.createTarget":
+                    return {"targetId": "owned-seq-tab"}
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "owned-seq-sess"}
+                if method == "Runtime.evaluate":
+                    return {"result": {"value": fake_js(kw.get("expression", ""))}}
+                if method == "DOM.getDocument":
+                    return {"root": {"nodeId": 10}}
+                if method == "DOM.querySelector":
+                    return {"nodeId": 20}
+                if method == "DOM.setFileInputFiles":
+                    upload_calls.append((kw.get("session_id"), kw.get("nodeId"), list(kw.get("files") or [])))
+                    chip_state["count"] += 1
+                    return {}
+                return {}
+
             out_buf = io.StringIO()
             ns = {
                 "current_tab": lambda: {"targetId": "user-tab-1", "url": "https://gemini.google.com/u/2/app"},
                 "list_tabs": lambda include_chrome=False: [{"targetId": "user-tab-1", "url": "https://gemini.google.com/u/2/app"}],
-                "cdp": lambda method, **kw: {"targetId": "owned-seq-tab"} if method == "Target.createTarget" else {},
-                "switch_tab": lambda tid: None,
+                "cdp": fake_cdp,
+                "switch_tab": lambda tid: switched.append(tid),
                 "activate_tab": lambda tid: activated.append(tid),
                 "goto_url": lambda url: None,
                 "close_tab": lambda tid: None,
                 "js": fake_js,
                 "wait": lambda s: None,
-                "upload_file": fake_upload_file,
+                "upload_file": lambda *a, **kw: None,
                 "dispatch_key": lambda *a, **kw: None,
             }
             with mock.patch("sys.stdout", out_buf):
@@ -2983,12 +3014,13 @@ class AttachmentUploadAndFailClosedTests(unittest.TestCase):
             parsed = web_relay._parse_harness_result_stdout(out_buf.getvalue())
             self.assertIsNotNone(parsed)
             self.assertTrue(parsed["ok"])
-            self.assertEqual(activated, ["owned-seq-tab"])
+            self.assertEqual(activated, [])
+            self.assertEqual(switched, [])
             self.assertEqual(
                 upload_calls,
                 [
-                    ('input[type="file"][data-agy-idx="0"]', str(f1)),
-                    ('input[type="file"][data-agy-idx="0"]', str(f2)),
+                    ("owned-seq-sess", 20, [str(f1)]),
+                    ("owned-seq-sess", 20, [str(f2)]),
                 ],
             )
 
@@ -3450,7 +3482,14 @@ class CdpParityAndSecurityRegressionTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"HOME": str(fake_home), "AGY_BRIDGE_TELEMETRY_DIR": str(explicit_telem)}, clear=True):
                 self.assertFalse(bridge._effective_synthetic(False))
                 self.assertTrue(bridge._effective_synthetic(True))
-                self.assertEqual(os.environ.get("AGY_BRIDGE_SYNTHETIC"), "1")
+                # _effective_synthetic is side-effect free: it must NOT mutate
+                # the process env (a synthetic request must not pollute later
+                # real offloads handled by this long-lived process).
+                self.assertIsNone(os.environ.get("AGY_BRIDGE_SYNTHETIC"))
+                self.assertFalse(agy_guard._is_synthetic({}))
+                # Inherited env still wins when no explicit flag is given.
+                os.environ["AGY_BRIDGE_SYNTHETIC"] = "1"
+                self.assertTrue(bridge._effective_synthetic(False))
                 self.assertTrue(agy_guard._is_synthetic({}))
                 os.environ.pop("AGY_BRIDGE_SYNTHETIC", None)
 
@@ -4115,6 +4154,7 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
                             timeout=30,
                             bridge_root=bridge_root,
                             lock_timeout=5.0,
+                            max_parallel_tabs=1,
                         )
                     )
                 except Exception as exc:
@@ -4482,10 +4522,15 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
                 cdp_calls.append((method, params))
                 if method == "Target.createTarget":
                     return {"targetId": "owned-img-tab"}
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "owned-img-sess"}
                 if method == "Runtime.evaluate":
-                    if "img2" in params.get("expression", ""):
-                        return {"result": {"type": "string", "value": data_url}}
-                    return {"result": {"type": "string", "value": ""}}
+                    expr = params.get("expression", "")
+                    if "await fetch(" in expr:
+                        if "img2" in expr:
+                            return {"result": {"type": "string", "value": data_url}}
+                        return {"result": {"type": "string", "value": ""}}
+                    return {"result": {"value": fake_js(expr)}}
                 if method == "Page.captureScreenshot":
                     return {"data": png_b64}
                 return {}
