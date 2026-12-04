@@ -189,6 +189,85 @@ class TestPythonPlaywrightMidStreamGrace:
         assert clock["t"] == 15.0
         assert exc_info.value.partial_md == ""
 
+    def test_unsettled_partial_with_stop_false_raises_timeout_not_ok(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("AGY_BRIDGE_FORCE_STREAM_GRACE", raising=False)
+        fake_pw_pkg, fake_sync_api = _make_fake_playwright_env(
+            "https://gemini.google.com/app/v2101_unsettled"
+        )
+        clock = {"t": 0.0}
+        tick = {"n": 0}
+
+        def fake_extract(_page: Any, _selectors: Any, min_index: int = 0) -> str:
+            tick["n"] += 1
+            return f"Truncated partial chunk #{tick['n']}"
+
+        with mock.patch.dict(
+            sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api}
+        ), mock.patch.object(
+            web_relay, "_fetch_cdp_version", return_value={"Browser": "Chrome/131.0"}
+        ), mock.patch.object(
+            web_relay, "_select_gemini_model", return_value=("4 Carbon", False)
+        ), mock.patch.object(
+            web_relay, "_insert_prompt_fast", return_value=None
+        ), mock.patch.object(
+            web_relay, "_count_response_elements", return_value=0
+        ), mock.patch.object(
+            web_relay, "_is_stop_button_visible", return_value=False
+        ), mock.patch.object(
+            web_relay, "_extract_latest_response_markdown", side_effect=fake_extract
+        ), mock.patch.object(
+            web_relay.time, "monotonic", side_effect=lambda: clock["t"]
+        ), mock.patch.object(
+            web_relay.time, "sleep", side_effect=lambda sec: clock.__setitem__("t", clock["t"] + float(sec))
+        ):
+            with pytest.raises(web_relay.WebRelayTimeoutError) as exc_info:
+                web_relay.relay_via_web_gemini("task_unsettled", "Analyze", timeout=15)
+
+        assert "Truncated partial chunk #" in exc_info.value.partial_md
+        assert exc_info.value.chat_url == "https://gemini.google.com/app/v2101_unsettled"
+
+    def test_oscillating_shorter_or_equal_text_does_not_refresh_growth(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("AGY_BRIDGE_FORCE_STREAM_GRACE", "1")
+        monkeypatch.setenv("AGY_BRIDGE_STREAM_GRACE_SECONDS", "300")
+        fake_pw_pkg, fake_sync_api = _make_fake_playwright_env()
+        clock = {"t": 0.0}
+        tick = {"n": 0}
+
+        def fake_extract(_page: Any, _selectors: Any, min_index: int = 0) -> str:
+            tick["n"] += 1
+            # Same length oscillation after initial text at t=0
+            return "Partial body A!" if (tick["n"] % 2 == 0) else "Partial body B!"
+
+        with mock.patch.dict(
+            sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api}
+        ), mock.patch.object(
+            web_relay, "_fetch_cdp_version", return_value={"Browser": "Chrome/131.0"}
+        ), mock.patch.object(
+            web_relay, "_select_gemini_model", return_value=("4 Neon", False)
+        ), mock.patch.object(
+            web_relay, "_insert_prompt_fast", return_value=None
+        ), mock.patch.object(
+            web_relay, "_count_response_elements", return_value=0
+        ), mock.patch.object(
+            web_relay, "_is_stop_button_visible", return_value=True
+        ), mock.patch.object(
+            web_relay, "_extract_latest_response_markdown", side_effect=fake_extract
+        ), mock.patch.object(
+            web_relay.time, "monotonic", side_effect=lambda: clock["t"]
+        ), mock.patch.object(
+            web_relay.time, "sleep", side_effect=lambda sec: clock.__setitem__("t", clock["t"] + float(sec))
+        ):
+            with pytest.raises(web_relay.WebRelayTimeoutError) as exc_info:
+                web_relay.relay_via_web_gemini("task_oscillate", "Analyze", timeout=15)
+
+        # Must time out at ~60s idle from t=0 rather than extending to 315s hard_deadline
+        assert 60.0 <= clock["t"] < 70.0
+        assert "Partial body " in exc_info.value.partial_md
+
 
 class TestHarnessAndEgoMidStreamGrace:
     def _run_harness_script_sim(
@@ -343,6 +422,37 @@ class TestHarnessAndEgoMidStreamGrace:
         assert parsed["partial_md"] == partial
         assert 60.0 <= elapsed < 70.0
 
+    def test_harness_cdp_loop_unsettled_with_stop_false_emits_timeout_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        partial = "Truncated harness output without settle."
+        step = {"n": 0}
+
+        def probe(_t: float) -> Dict[str, Any]:
+            step["n"] += 1
+            txt = f"{partial} #{step['n']}"
+            return {
+                "count": 1,
+                "stopActive": False,
+                "hasSpinner": False,
+                "err": False,
+                "len": len(txt),
+                "imgCnt": 0,
+                "sig": f"{len(txt)}:0:{txt}",
+                "href": "https://gemini.google.com/app/harness_unsettled",
+            }
+
+        parsed, _elapsed = self._run_harness_script_sim(
+            timeout=15,
+            probe_fn=probe,
+            extract_text=partial,
+            monkeypatch=monkeypatch,
+            force_grace="0",
+        )
+        assert parsed["ok"] is False
+        assert parsed["timeout_error"] is True
+        assert parsed["partial_md"] == partial
+
     def test_ego_script_contains_grace_contract_and_valid_js_syntax(
         self, tmp_path: Path
     ) -> None:
@@ -364,6 +474,8 @@ class TestHarnessAndEgoMidStreamGrace:
             "AGY_BRIDGE_STREAM_GRACE_SECONDS",
             "AGY_BRIDGE_FORCE_STREAM_GRACE",
             "mid_stream_timeout",
+            'waitOut.status === "timeout"',
+            "Math.max(50, effectiveDeadline - Date.now())",
         ):
             assert token in script
 
@@ -397,6 +509,11 @@ class TestHarnessAndEgoMidStreamGrace:
             }) + "\n",
             stderr="",
         )
+        snap = tmp_path / "snap.md"
+        snap.write_text("# Snapshot\n", encoding="utf-8")
+        att = tmp_path / "extra.txt"
+        att.write_text("extra context\n", encoding="utf-8")
+
         with mock.patch.object(
             web_relay, "_resolve_browser_harness_bin", return_value=fake_harness
         ), mock.patch.object(
@@ -405,23 +522,34 @@ class TestHarnessAndEgoMidStreamGrace:
             web_relay.relay_via_browser_harness(
                 "t_sub",
                 "hello",
-                model="4 Carbon",
+                snapshot_path=snap,
+                extra_attachments=[att],
+                model="4 Neon",
                 thinking="High",
                 timeout=240,
+                upload_timeout=30.0,
+                wait_allow_seconds=60.0,
                 bridge_root=tmp_path / "bridge",
             )
-        assert mock_sub.call_args.kwargs["timeout"] >= 240 + 240 + 30
+        candidates_count = len(web_relay._build_harness_model_candidates("4 Neon"))
+        # 240 * candidates + grace(240) + upload(30*2=60) + wait_allow(60) + 60
+        expected_min = 240 * candidates_count + 240 + 60 + 60 + 60
+        assert mock_sub.call_args.kwargs["timeout"] >= expected_min
 
 
 class TestHeavyModelClassification:
     def test_heavy_model_request_unification(self) -> None:
         assert web_relay.is_heavy_model_request("4 Carbon", "High") is True
         assert web_relay.is_heavy_model_request("4 Carbon", "XHigh") is True
+        assert web_relay.is_heavy_model_request("4 Carbon", "Extra High") is True
+        assert web_relay.is_heavy_model_request("4 Carbon", "extra-high") is True
         assert web_relay.is_heavy_model_request("4 Carbon", "Medium") is False
         assert web_relay.is_heavy_model_request("4 Carbon", "Low") is False
         assert web_relay.is_heavy_model_request("4 Carbon", None) is False
         assert web_relay.is_heavy_model_request("4 Hydrogen", "High") is False
         assert web_relay.is_heavy_model_request("4 Hydrogen", "XHigh") is True
+        assert web_relay.is_heavy_model_request("4 Hydrogen", "Extra High") is True
+        assert web_relay.is_heavy_model_request("4 Hydrogen", "extra-high") is True
         assert web_relay.is_heavy_model_request("4 Neon", "Low") is True
         assert web_relay.is_heavy_model_request("4 Neon", None) is True
         assert web_relay.is_heavy_model_request("auto", "Medium") is False

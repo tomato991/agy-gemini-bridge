@@ -2313,11 +2313,11 @@ def relay_via_web_gemini(
                                 min_index=initial_count,
                             )
                             cur_len = len(current_md or "")
-                            if current_md and (cur_len > last_len or current_md != last_md):
-                                last_len = max(last_len, cur_len)
+                            if cur_len > last_len:
+                                last_len = cur_len
                                 last_growth_at = now
                             if stop_active:
-                                if cur_len > 0 or last_growth_at is not None:
+                                if last_len > 0 or last_growth_at is not None:
                                     grace_entered = True
                                 grace_stop_gone_at = None
                             elif grace_entered and grace_stop_gone_at is None:
@@ -2332,7 +2332,8 @@ def relay_via_web_gemini(
                                 stable_ticks = 0
                             time.sleep(1.0)
 
-                        if timed_out and _is_stop_button_visible(page):
+                        if timed_out:
+                            stop_still_active = _is_stop_button_visible(page)
                             partial_md = (
                                 _extract_latest_response_markdown(
                                     page,
@@ -2347,8 +2348,14 @@ def relay_via_web_gemini(
                                 chat_url = redact_ws_url(str(getattr(page, "url", "") or "").strip()) or ""
                             except Exception:
                                 chat_url = ""
+                            if stop_still_active:
+                                base_msg = f"Timed out mid-stream while Gemini was still generating ({task_id})"
+                            elif partial_md:
+                                base_msg = f"Timed out before Gemini response settled ({task_id})"
+                            else:
+                                base_msg = f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})"
                             err_msg = _format_timeout_recovery_hint(
-                                base_msg=f"Timed out mid-stream while Gemini was still generating ({task_id})",
+                                base_msg=base_msg,
                                 task_id=task_id,
                                 timeout_s=int(timeout),
                                 chat_url=chat_url,
@@ -3529,9 +3536,7 @@ __TAB_OPEN_BLOCK__
                     has_content = cur_img_cnt > 0 or (time.monotonic() >= img_wait_deadline and cur_len > 0)
                 else:
                     has_content = cur_len > 0 or cur_img_cnt > 0
-                if (cur_len > 0 or cur_img_cnt > 0) and (
-                    cur_len > prev_len or cur_img_cnt > prev_img_cnt or (cur_sig and cur_sig != prev_sig)
-                ):
+                if cur_len > prev_len or cur_img_cnt > prev_img_cnt:
                     prev_len = max(prev_len, cur_len)
                     prev_img_cnt = max(prev_img_cnt, cur_img_cnt)
                     last_growth_at = now
@@ -3559,8 +3564,10 @@ __TAB_OPEN_BLOCK__
                     return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
                   });
                 })()''')
-                if stop_now:
-                    mid_stream_timeout = True
+                mid_stream_timeout = True
+                mid_stream_stop_active = bool(stop_now)
+            else:
+                mid_stream_stop_active = False
 
             def _extract_current_md():
                 extract_arg = json.dumps({"selectors": RESPONSE_SELECTORS, "minIndex": initial_count})
@@ -3600,6 +3607,12 @@ __TAB_OPEN_BLOCK__
                 except Exception:
                     partial_md = ""
                 chat_url = _current_chat_url()
+                if mid_stream_stop_active:
+                    err_prefix = "Timed out mid-stream while Gemini was still generating (" + TASK_ID + "). "
+                elif partial_md:
+                    err_prefix = "Timed out before Gemini response settled (" + TASK_ID + "). "
+                else:
+                    err_prefix = "Timed out waiting for Gemini response via browser-harness (" + TASK_ID + "). "
                 _emit({
                     "ok": False,
                     "auth_error": False,
@@ -3609,8 +3622,8 @@ __TAB_OPEN_BLOCK__
                     "partial_chars": len(partial_md),
                     "chat_url": chat_url,
                     "error": (
-                        "Timed out mid-stream while Gemini was still generating (" + TASK_ID + "). "
-                        "Retry with --timeout 300; chat_url=" + (chat_url or "<unavailable>") + ". "
+                        err_prefix
+                        + "Retry with --timeout 300; chat_url=" + (chat_url or "<unavailable>") + ". "
                         "Recover via `agy-bridge pull-doc --task-id " + TASK_ID + " --latest --collect` "
                         "or Copy + `agy-bridge submit --task-id " + TASK_ID + " --clipboard && agy-bridge collect --task-id " + TASK_ID + "`."
                     ),
@@ -3846,11 +3859,12 @@ def is_heavy_model_request(model: Optional[str], thinking: Optional[str] = None)
     """Return True for heavy requests: Neon models, XHigh thinking, or Carbon High/XHigh."""
     model_low = str(model or "").strip().lower()
     think_low = str(thinking or "").strip().lower()
+    is_xhigh = think_low in ("xhigh", "extra high", "extra-high")
     if "neon" in model_low:
         return True
-    if think_low == "xhigh":
+    if is_xhigh:
         return True
-    if "carbon" in model_low and think_low in ("high", "xhigh"):
+    if "carbon" in model_low and (think_low == "high" or is_xhigh):
         return True
     return False
 
@@ -4540,7 +4554,19 @@ def relay_via_browser_harness(
         )
         grace_eligible = int(timeout) >= MIN_STREAM_GRACE_TIMEOUT_SECONDS or _force_stream_grace_enabled()
         grace_cap_s = resolve_stream_grace_seconds(int(timeout)) if grace_eligible else 0
-        sub_timeout = max(30, int(timeout) + int(grace_cap_s) + int(max(0.0, float(wait_allow_seconds))) + 30)
+        upload_budget_s = (
+            int(math.ceil(max(5.0, float(upload_timeout)) * max(1, len(upload_paths))))
+            if upload_paths
+            else 0
+        )
+        sub_timeout = max(
+            60,
+            int(timeout) * max(1, len(candidates))
+            + int(grace_cap_s)
+            + upload_budget_s
+            + int(max(0.0, float(wait_allow_seconds)))
+            + 60,
+        )
         configured_k = resolve_max_parallel_tabs(max_parallel_tabs)
         is_heavy = is_heavy_model_request(model, thinking)
         slot_acquired = False
@@ -5401,7 +5427,6 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         result: null,
         notify: null,
         lastSig: "",
-        lastGrowthSig: "",
         lastLen: 0,
         lastImgCnt: 0,
         lastGrowthAt: 0,
@@ -5511,16 +5536,12 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         }
         const quietMs = now - state.lastChangedAt;
         const hasEnoughContent = tMode === "create_image" ? p.imgCnt > 0 : (p.len > 0 || p.imgCnt > 0);
-        if (
-          (p.len > 0 || p.imgCnt > 0) &&
-          (p.len > state.lastLen || p.imgCnt > state.lastImgCnt || (p.sig && p.sig !== state.lastGrowthSig))
-        ) {
+        if (p.len > state.lastLen || p.imgCnt > state.lastImgCnt) {
           state.lastLen = Math.max(state.lastLen, p.len);
           state.lastImgCnt = Math.max(state.lastImgCnt, p.imgCnt);
-          state.lastGrowthSig = p.sig;
           state.lastGrowthAt = now;
         }
-        if (p.stopActive || p.hasSpinner) {
+        if (p.stopActive) {
           if (state.lastLen > 0 || state.lastImgCnt > 0 || state.lastGrowthAt > 0) {
             state.graceEntered = true;
           }
@@ -5593,7 +5614,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
   let waitRes = null;
   let effectiveDeadline = deadline;
   while (Date.now() < effectiveDeadline) {
-    const sliceMs = Math.min(8000, Math.max(400, effectiveDeadline - Date.now()));
+    const sliceMs = Math.min(8000, Math.max(50, effectiveDeadline - Date.now()));
     const step = await page.evaluate(
       ({ maxSliceMs }) =>
         new Promise((resolve) => {
@@ -5602,9 +5623,12 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
           if (s.result) return resolve(s.result);
           const t = setTimeout(() => {
             if (s.notify === done) s.notify = null;
+            const p = s.lastProbe || {};
             resolve({
               pending: true,
-              probe: s.lastProbe || {},
+              probe: p,
+              stopActive: Boolean(p.stopActive),
+              hasSpinner: Boolean(p.hasSpinner),
               lastGrowthAt: s.lastGrowthAt || 0,
               graceEntered: Boolean(s.graceEntered),
               graceStopGoneAt: s.graceStopGoneAt || 0,
@@ -5629,10 +5653,11 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
       const hasContent =
         toolMode === "create_image" ? Number(p.imgCnt || 0) > 0 : Number(p.len || 0) > 0 || Number(p.imgCnt || 0) > 0;
       const recentlyGrew = lastGrowthAt > 0 && now - lastGrowthAt <= streamIdleMs;
-      const stopActive = Boolean(p.stopActive);
+      const stopActive = Boolean((step && step.stopActive) || p.stopActive);
+      const hasSpinner = Boolean((step && step.hasSpinner) || p.hasSpinner);
       const settlingFromGrace =
         Boolean(step && step.graceEntered) && (!step.graceStopGoneAt || now - step.graceStopGoneAt <= 15000);
-      if (hasContent && recentlyGrew && (stopActive || settlingFromGrace)) {
+      if (hasContent && recentlyGrew && (stopActive || hasSpinner || settlingFromGrace)) {
         effectiveDeadline = Math.min(hardDeadline, now + 8000);
       }
     }
@@ -5728,7 +5753,7 @@ try {
       const tLlmEnd = Date.now();
 
       let upstreamError = waitOut.status === "upstream_error" || waitOut.status === "first_token_stall";
-      const midStreamTimeout = waitOut.status === "mid_stream_timeout";
+      const midStreamTimeout = waitOut.status === "mid_stream_timeout" || waitOut.status === "timeout";
       const quiescenceRecovered = Boolean(waitOut.quiescenceRecovered);
 
       if (waitOut.status === "upstream_error") {
@@ -5760,6 +5785,12 @@ try {
         try {
           chatUrl = await Promise.resolve(page.url()).catch(() => "");
         } catch (_e) {}
+        const errPrefix =
+          waitOut.status === "mid_stream_timeout"
+            ? "Timed out mid-stream while Gemini was still generating (" + TASK_ID + "). "
+            : partialMd
+              ? "Timed out before Gemini response settled (" + TASK_ID + "). "
+              : "Timed out waiting for Gemini response via ego-browser (" + TASK_ID + "). ";
         emit({
           ok: false,
           auth_error: false,
@@ -5768,9 +5799,8 @@ try {
           partial_chars: partialMd.length,
           chat_url: chatUrl,
           error:
-            "Timed out mid-stream while Gemini was still generating (" +
-            TASK_ID +
-            "). Retry with --timeout 300; chat_url=" +
+            errPrefix +
+            "Retry with --timeout 300; chat_url=" +
             (chatUrl || "<unavailable>") +
             ". If Web Gemini finished in Chrome, recover without rerunning via `agy-bridge pull-doc --task-id " +
             TASK_ID +
