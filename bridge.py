@@ -1371,51 +1371,164 @@ def _enqueue_sync_job(root: Path, remote: str, ops: Sequence[Dict[str, str]]) ->
     return qpath
 
 
+_SYNC_QUEUE_INFLIGHT_NAME = "sync_queue.inflight.jsonl"
+_SYNC_QUEUE_ACK_NAME = "sync_queue.inflight.ack"
+_SYNC_QUEUE_FLUSH_LOCK_NAME = "sync_flush.lock"
+
+
+def _sync_queue_inflight_path(root: Path) -> Path:
+    return _sync_queue_path(root).with_name(_SYNC_QUEUE_INFLIGHT_NAME)
+
+
+def _sync_queue_ack_path(root: Path) -> Path:
+    return _sync_queue_path(root).with_name(_SYNC_QUEUE_ACK_NAME)
+
+
+def _sync_queue_flush_lock_path(root: Path) -> Path:
+    state_dir = _ensure_within(root, root / "00_STATE")
+    state_dir.mkdir(parents=True, exist_ok=True)
+    return _ensure_within(state_dir, state_dir / _SYNC_QUEUE_FLUSH_LOCK_NAME)
+
+
+def _sync_queue_acked_lines(ack_path: Path) -> set:
+    """Return the set of inflight line indexes recorded in the ack sidecar."""
+    acked: set = set()
+    try:
+        if ack_path.is_file():
+            for tok in ack_path.read_text(encoding="utf-8", errors="replace").split():
+                try:
+                    acked.add(int(tok))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return acked
+
+
+def _read_sync_inflight_lines(inflight_path: Path, ack_path: Path) -> List[str]:
+    """Recover the UN-acked lines of a leftover inflight file from a prior crash.
+
+    Returns lines that were claimed but not yet acknowledged (acked lines were
+    already side-effected and must not be reprocessed).
+    """
+    if not inflight_path.is_file():
+        return []
+    try:
+        lines = [ln for ln in inflight_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return []
+    acked = _sync_queue_acked_lines(ack_path)
+    return [ln for i, ln in enumerate(lines) if i not in acked]
+
+
 def _flush_sync_queue(root: Path, default_remote: str) -> Dict[str, Any]:
     qpath = _sync_queue_path(root)
-    if not qpath.is_file():
+    inflight_path = _sync_queue_inflight_path(root)
+    ack_path = _sync_queue_ack_path(root)
+
+    # Serialize concurrent flushers with a dedicated flock held for the whole
+    # flush; a concurrent flusher returns zeros immediately (non-blocking).
+    flush_lock_path = _sync_queue_flush_lock_path(root)
+    flush_lock_fh = open(flush_lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(flush_lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        flush_lock_fh.close()
         return {"processed": 0, "remaining": 0, "errors": []}
-    with _bridge_state_lock(root):
-        raw_lines = [ln for ln in qpath.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-        if not raw_lines:
+
+    try:
+        if not qpath.is_file() and not inflight_path.is_file():
             return {"processed": 0, "remaining": 0, "errors": []}
-        _atomic_write_text(qpath, "")
 
-    processed = 0
-    failed: List[str] = []
-    errors: List[str] = []
-    for raw in raw_lines:
-        try:
-            job = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        remote = resolve_remote(job.get("remote") or default_remote)
-        try:
-            for op in job.get("ops") or ():
-                kind = str(op.get("kind") or "")
-                if kind == "mkdir":
-                    _rclone_mkdir(f"{remote}/{op['dst']}")
-                elif kind == "copyto":
-                    src = Path(op["src"])
-                    if src.is_file():
-                        _rclone_copyto(str(src), f"{remote}/{op['dst']}")
-                elif kind == "copydir":
-                    src = Path(op["src"])
-                    if src.is_dir():
-                        _rclone_copy_dir(src, f"{remote}/{op['dst']}")
-                elif kind == "delete":
-                    _rclone_delete_if_exists(f"{remote}/{op['dst']}")
-            processed += 1
-        except Exception as exc:
-            failed.append(raw)
-            errors.append(str(exc))
-
-    if failed:
+        # Claim the queue atomically (WAL): recover any leftover inflight lines
+        # from a previous crash, then os.replace the queue to the inflight file.
         with _bridge_state_lock(root):
-            existing = qpath.read_text(encoding="utf-8", errors="replace") if qpath.is_file() else ""
-            combined = "\n".join(failed) + "\n" + existing
-            _atomic_write_text(qpath, combined)
-    return {"processed": processed, "remaining": len(failed), "errors": errors}
+            recovered = _read_sync_inflight_lines(inflight_path, ack_path)
+            try:
+                ack_path.unlink()
+            except OSError:
+                pass
+            try:
+                inflight_path.unlink()
+            except OSError:
+                pass
+            queued: List[str] = []
+            if qpath.is_file():
+                queued = [ln for ln in qpath.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            raw_lines = recovered + queued
+            if not raw_lines:
+                return {"processed": 0, "remaining": 0, "errors": []}
+            _atomic_write_text(inflight_path, "\n".join(raw_lines) + "\n")
+            _atomic_write_text(qpath, "")
+
+        processed = 0
+        failed: List[str] = []
+        errors: List[str] = []
+        acked_count = 0
+        for idx, raw in enumerate(raw_lines):
+            try:
+                job = json.loads(raw)
+            except json.JSONDecodeError:
+                _append_sync_ack(ack_path, idx)
+                acked_count += 1
+                continue
+            remote = resolve_remote(job.get("remote") or default_remote)
+            try:
+                for op in job.get("ops") or ():
+                    kind = str(op.get("kind") or "")
+                    if kind == "mkdir":
+                        _rclone_mkdir(f"{remote}/{op['dst']}")
+                    elif kind == "copyto":
+                        src = Path(op["src"])
+                        if src.is_file():
+                            _rclone_copyto(str(src), f"{remote}/{op['dst']}")
+                    elif kind == "copydir":
+                        src = Path(op["src"])
+                        if src.is_dir():
+                            _rclone_copy_dir(src, f"{remote}/{op['dst']}")
+                    elif kind == "delete":
+                        _rclone_delete_if_exists(f"{remote}/{op['dst']}")
+                processed += 1
+                _append_sync_ack(ack_path, idx)
+                acked_count += 1
+            except Exception as exc:
+                failed.append(raw)
+                errors.append(str(exc))
+
+        if failed:
+            with _bridge_state_lock(root):
+                existing = qpath.read_text(encoding="utf-8", errors="replace") if qpath.is_file() else ""
+                combined = "\n".join(failed) + "\n" + existing
+                _atomic_write_text(qpath, combined)
+            _sync_queue_cleanup(inflight_path, ack_path)
+            return {"processed": processed, "remaining": len(failed), "errors": errors}
+
+        _sync_queue_cleanup(inflight_path, ack_path)
+        return {"processed": processed, "remaining": 0, "errors": errors}
+    finally:
+        try:
+            fcntl.flock(flush_lock_fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        flush_lock_fh.close()
+
+
+def _append_sync_ack(ack_path: Path, idx: int) -> None:
+    try:
+        with open(ack_path, "a", encoding="utf-8") as fh:
+            fh.write(f"{idx}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    except OSError:
+        pass
+
+
+def _sync_queue_cleanup(inflight_path: Path, ack_path: Path) -> None:
+    for p in (inflight_path, ack_path):
+        try:
+            p.unlink()
+        except OSError:
+            pass
 
 
 def build_inline_attachment_fallback(
