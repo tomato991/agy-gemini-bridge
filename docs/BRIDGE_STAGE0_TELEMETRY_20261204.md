@@ -127,3 +127,40 @@ Agent 的决策复盘显示，它不是"该调没调"，而是**权衡后主动�
 **最终结论**：当前 Agent 的 offload 决策已接近最优——`>=3 大文件` 门禁恰好踩在正确边界上（≥3 需通读全文推理才 offload 划算，2 个文件用结构化检索本地更划算）。**没有明显的自发率提升空间**，阶段 1 的"降门槛扩量"不成立（会把本地更优的 2-文件任务也甩给 Web Gemini，反而更慢更贵）。用户手动催 bridge 的习惯与 Agent 自发判断已收敛一致。
 
 **阶段 0 正式收尾**：埋点已补（trigger_id 归因）、加载已验证（规则+工具都在）、自发率已测（recall/precision 双✓）、缺口已对账（三个缺口全闭环）。后续唯一值得做的是 Kiro 提的**历史 43/45/49 计数对账**（验证节省公式），但这不阻塞任何行为改动。
+
+## 9. 历史计数对账与三项 Critical 缺陷修复（2026-12-04 补，阶段 0 延伸）
+
+本节为 §8 遗留的"历史计数对账"闭环，以及与 Kiro 第三轮评审后落地的三项 Critical 缺陷修复。全部由 Swarm 集群（coordinator + reconcile + core-impl + docs + verifier，模型 `kimi-k2.8-preview`，因 `kimi-k3.1-pro` 账户 402 余额不足原位热切）并行完成，独立 verifier 双阶段验收。
+
+### 9.1 历史 43/45/49 计数对账（reconcile，只读）
+
+**结论：三个数字不是同一份快照的内部矛盾，而是对同一个 append-only 实时日志在 2026-12-04 三个不同时刻的读取。** 逐时刻重放 `offload_events.jsonl`（非合成行，`date_local=2026-12-04`，按 `ts_utc` 截断）：
+
+| 快照时刻 (UTC) | completed | task_type 合计 | model 合计 | raw 行 |
+|---|---|---|---|---|
+| 09:05:08 | 43 | 43 | 43 | 49 |
+| 09:25:34 | 45 | 45 | 45 | 51 |
+| 09:51:10 (final) | 49 | 49 | 49 | 55 |
+
+每个快照点 `T==M==C`，集合差（`T-M`/`M-C`/`T-C`）全为 0；假设 `C⊆M⊆T` 成立但三者恒等，**不存在 non-model 行或 retry 重复计数**。43→45 新增 2 个 task_id、45→49 新增 4 个，纯粹是后续 offload 落盘。
+
+- **净节省复核 PASS**：final 49 任务 `G(direct_saved)=2,482,067`、`compounded(×4)=9,928,268`、`A(actual)=105,315`、`N(net)=2,376,752`；报告值 ~7.96M/8.46M(4x) 与 as-of 09:05Z/09:25Z 精确吻合 → 同为时点差异，非缩放误差。
+- **数据卫生提示（非计数 bug）**：`web_model` 存在非规范标签（`Neon\n高`×3、`Neon`×1、`自动`×8）；`normalize_role_label()` 可归并前者，但 `自动`（fast_run 自动路由）不归入任何 canonical role。
+- **guard_funnel 口径警示**：其 `event_type`（guard_decision/stop_audit/bridge_run/...）为生命周期阶段行，**不能当完成数求和**；`bridge_runs` 去重 12 与 offload completed=49 是两套口径，严禁混用。
+- 产物：`/tmp/reconcile_stage0/reconcile_stage0.py`（stdlib-only，快照复制 + `path:line` 打标 + importlib 复用 analytics 谓词）、`reconcile_stage0_output.json`；0 bad/empty 行。
+
+### 9.2 三项 Critical 缺陷修复（core-impl + docs，verifier 双阶段 PASS）
+
+集成分支 `fix/critical-telemetry-race-defects`（基于 `main@68fef0c`，HEAD `dd9baec`），Stage-B 终验全量 `206 passed, 0 failed`：
+
+| 缺陷 | 根因 | 修复 | commit |
+|---|---|---|---|
+| B1 `_effective_synthetic` 环境污染 | flag=True 时写 `os.environ["AGY_BRIDGE_SYNTHETIC"]="1"` 永不恢复，长驻 MCP 进程后续真实任务遥测被污染 | 删除唯一 env 写行，纯函数化（签名/真值表不变，~10 处调用点不动） | `ca9e96a` |
+| B2 后台任务丢失更新竞态 | 父进程 Popen 后用陈旧内存 record 二次写，可回滚已 `running/done` 的 worker（终态回退→`wait_job` 死等） | 父进程写前 `_reread_job_record()` 重读最新，仅附 `pid`，终态(`done/failed/error/cancelled`)绝不覆盖；Popen 异常分支同样重读 | `f5d9983` |
+| B3 同步队列崩溃丢失 | `_flush_sync_queue` 锁内先截断队列再锁外处理，崩溃永久丢任务 | WAL claim：`sync_flush.lock` 非阻塞互斥 + 同目录原子替换到 inflight + 按行 ack(fsync) + 崩溃恢复未 ack 行 + 失败重排队首；at-least-once | `51958b8` |
+
+**兼容性**：遥测 JSONL schema、27 个 CLI 子命令、MCP 工具 schema、job JSON 格式全部不变（向后兼容）；修复仅对**新 MCP server 进程**生效（存量会话续用旧码直到 respawn，bridge 每会话独立进程天然蓝绿）。CHANGELOG `[Unreleased]` 已记录（`bf698da`）。
+
+**Coordinator 复核披露的已知窄窗**（非阻塞，超出现实威胁模型）：B3 claim 采用"先写 inflight 再截断队列"两步（非同目录 rename），两步间 µs 级崩溃窗口会致该批在下轮重复入队；因 rclone 操作幂等，后果仅为重复执行而非丢失，符合 at-least-once 语义。
+
+**待用户授权**：集成分支 `fix/critical-telemetry-race-defects` 尚未 push、未 `--no-ff` 合入 `main`（需明确授权）。
