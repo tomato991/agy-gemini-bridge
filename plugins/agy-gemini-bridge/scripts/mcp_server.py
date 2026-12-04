@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v2.10.0).
+"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v2.10.1).
 
 Exposes native eager tools inside AGY CLI / Antigravity 2.0 (matching official
 swarm / schedule / agy-fast ergonomics):
@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 SERVER_NAME = "agy-gemini-bridge"
-SERVER_VERSION = "2.10.0"
+SERVER_VERSION = "2.10.1"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({
     "2024-11-05",
@@ -271,13 +271,36 @@ def _is_flock_held(lock_path: Path) -> bool:
             pass
 
 
+def _is_heavy_request_compat(
+    autopilot_mod: Any,
+    model: Optional[str],
+    thinking: Optional[str],
+) -> bool:
+    heavy_fn = getattr(autopilot_mod, "is_heavy_request", None)
+    if callable(heavy_fn):
+        try:
+            return bool(heavy_fn(model, thinking))
+        except Exception:
+            pass
+    low_m = str(model or "").strip().lower()
+    low_t = str(thinking or "").strip().lower()
+    return ("neon" in low_m) or (low_t == "xhigh") or ("carbon" in low_m and low_t in ("high", "xhigh"))
+
+
 def _are_all_browser_slots_busy(
     autopilot_mod: Any,
     b_root: Path,
     *,
     is_heavy: bool = False,
+    model: Optional[str] = None,
+    thinking: Optional[str] = None,
 ) -> bool:
-    """Non-blocking probe returning True only when legacy lock is held or all K slots are busy."""
+    """Non-blocking probe returning True only when legacy lock is held or all K slots (or heavy pool) are busy."""
+    eff_heavy = bool(is_heavy) or (
+        _is_heavy_request_compat(autopilot_mod, model, thinking)
+        if (model is not None or thinking is not None)
+        else False
+    )
     slots_fn = getattr(autopilot_mod, "are_all_browser_slots_busy", None)
     if callable(slots_fn):
         try:
@@ -290,7 +313,7 @@ def _are_all_browser_slots_busy(
             except (TypeError, ValueError):
                 accepts_is_heavy = False
             if accepts_is_heavy:
-                return bool(slots_fn(b_root, is_heavy=bool(is_heavy)))
+                return bool(slots_fn(b_root, is_heavy=eff_heavy))
             return bool(slots_fn(b_root))
         except TypeError:
             try:
@@ -320,7 +343,19 @@ def _are_all_browser_slots_busy(
             k = max(1, min(8, int(raw_k)))
     except (TypeError, ValueError):
         k = 6
-    return all(_is_flock_held(slots_dir / f"slot_{i}.lock") for i in range(k))
+    if all(_is_flock_held(slots_dir / f"slot_{i}.lock") for i in range(k)):
+        return True
+    if eff_heavy:
+        h = min(k, 4)
+        try:
+            raw_h = os.environ.get("AGY_BRIDGE_MAX_HEAVY_TABS", "").strip()
+            if raw_h:
+                h = max(1, min(k, int(raw_h)))
+        except (TypeError, ValueError):
+            h = min(k, 4)
+        if all(_is_flock_held(slots_dir / f"heavy_{i}.lock") for i in range(h)):
+            return True
+    return False
 
 
 def _is_browser_harness_lock_busy(
@@ -492,7 +527,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "description": (
             "Offload an everyday Q&A/comparison/drafting prompt OR heavy repo/file analysis to Web Gemini "
             "(Warm Ego Lite Tab Pool / Chrome / GitHub MCP) or local :11435 to save AGY tokens. "
-            "Set background=true to dispatch non-blockingly and get a job_id immediately."
+            "Set background=true to dispatch non-blockingly and get a job_id immediately. "
+            "Heavy requests (4 Neon, XHigh, or 4 Carbon High/XHigh) contend for heavy slots; "
+            "if heavy_free_slots == 0 while standard slots are free, switch non-critical prompts to "
+            "4 Hydrogen (High) or pass background=true."
         ),
         "annotations": {
             "readOnlyHint": True,
@@ -582,7 +620,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Execution timeout in seconds (default: 240 for built-in 4 Neon/4 Hydrogen, XHigh, files/diff, execution, and everyday tasks; 180 for manual 4 Carbon Low overrides).",
+                    "description": (
+                        "Execution timeout in seconds (default: 360 for 4 Neon, 4 Carbon High/XHigh, XHigh thinking, "
+                        "or files/diff with High/Neon/Carbon, auto-scaling +60s per 64 KiB beyond 64 KiB up to 900s; "
+                        "240 for standard 4 Hydrogen High / execution / everyday tasks; 180 for manual 4 Carbon Low overrides)."
+                    ),
                 },
                 "trigger_id": {
                     "type": "string",
@@ -833,7 +875,20 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     project = str(args.get("project") or "").strip() or None
     from_brain = str(args.get("from_brain") or "").strip() or None
     raw_timeout = args.get("timeout_seconds")
-    timeout_s = max(10, min(600, int(raw_timeout if raw_timeout is not None else default_timeout)))
+    vol_fn = getattr(autopilot, "compute_volume_aware_timeout", None)
+    eff_default_timeout = (
+        int(vol_fn(default_timeout, files=file_list, project=project))
+        if callable(vol_fn)
+        else int(default_timeout)
+    )
+    explicit_timeout_s = (
+        max(10, min(900, int(raw_timeout))) if raw_timeout is not None else None
+    )
+    timeout_s = (
+        explicit_timeout_s
+        if explicit_timeout_s is not None
+        else max(10, min(900, eff_default_timeout))
+    )
 
     policy_no_launch = autopilot.effective_no_launch(cfg=cfg)
     raw_no_launch = args.get("no_launch")
@@ -922,7 +977,7 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
                     "from_brain": from_brain,
                     "source": source_label,
                     "synthetic": is_synthetic,
-                    "timeout_seconds": timeout_s,
+                    "timeout_seconds": explicit_timeout_s,
                     "reuse_existing": reuse_existing,
                     "no_launch": no_launch,
                     "trigger_id": trigger_id,
@@ -964,7 +1019,7 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
 
     if not is_cmd_run_mocked and not sync_direct:
         b_root = bridge.resolve_bridge_root(None)
-        is_heavy_req = ("neon" in model.lower()) or (thinking.strip().lower() == "xhigh")
+        is_heavy_req = _is_heavy_request_compat(autopilot, model, thinking)
         if _are_all_browser_slots_busy(autopilot, b_root, is_heavy=is_heavy_req):
             lock_deadline = time.monotonic() + lock_fast_fail_s
             poll_s = min(0.5, max(0.01, lock_fast_fail_s / 3.0)) if lock_fast_fail_s > 0 else 0.0
@@ -1213,6 +1268,30 @@ def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         res = autopilot.wait_job(job_id, timeout_s=timeout_s)
         if isinstance(res, dict):
             res = _ensure_payload_chat_url(autopilot, job_id, res)
+        if (
+            isinstance(res, dict)
+            and res.get("timed_out") is True
+            and res.get("status") in ("queued", "running")
+        ):
+            raw_job_status = str(res.get("status"))
+            still_payload: Dict[str, Any] = {
+                "ok": True,
+                "timed_out": True,
+                "job_id": job_id,
+                "status": "still_running",
+                "job_status": raw_job_status,
+                "hint": (
+                    f"Job {job_id} is still {raw_job_status}. "
+                    f"Call jobs(action='wait', job_id='{job_id}') again to continue waiting."
+                ),
+            }
+            if res.get("model") is not None:
+                still_payload["model"] = res.get("model")
+            if res.get("thinking") is not None:
+                still_payload["thinking"] = res.get("thinking")
+            if res.get("chat_url"):
+                still_payload["chat_url"] = res.get("chat_url")
+            return json.dumps(still_payload, indent=2, ensure_ascii=False), False
         if res.get("ok") and isinstance(res.get("result_text"), str) and res["result_text"].strip():
             header = (
                 f"[agy-bridge autopilot job={job_id}] status=done channel={res.get('channel')} "
