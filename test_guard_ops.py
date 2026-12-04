@@ -476,7 +476,9 @@ class GuardOpsTestCase(unittest.TestCase):
         self.assertFalse(tp_light["would_nudge"])
 
     def test_browser_policy_cli_and_guard_install_zero_popen_regression(self) -> None:
-        self.assertEqual(guard_ops.GUARD_OPS_VERSION, "2.10.0")
+        self.assertEqual(guard_ops.GUARD_OPS_VERSION, "2.10.1")
+        self.assertEqual(guard_ops.DEFAULT_FUNNEL_MAX_BYTES, 15 * 1024 * 1024)
+        self.assertEqual(guard_ops.DEFAULT_FUNNEL_MAX_ARCHIVES, 5)
 
         parser = argparse.ArgumentParser(prog="agy-bridge")
         sub = parser.add_subparsers(dest="subcommand", required=True)
@@ -609,6 +611,7 @@ class GuardOpsTestCase(unittest.TestCase):
             self.assertEqual(tp["recommended_model"], "4 Neon")
             self.assertEqual(tp["recommended_thinking"], "XHigh")
             self.assertEqual(tp["dispatch_decision"], "nudge")
+            self.assertEqual(tp["dispatch_action"], "nudge")
             self.assertEqual(tp["rendered_nudge"], fake_rich["rendered_nudge"])
             self.assertFalse(funnel_path.exists())
             self.assertEqual(guard_ops.guard_config_path().read_text(encoding="utf-8"), cfg_before)
@@ -654,6 +657,30 @@ class GuardOpsTestCase(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH": "0"}):
             st_env = guard_ops.guard_status(workspace=str(self.ws_one))
             self.assertFalse(st_env["existing_attached_bg_dispatch"])
+
+    def test_funnel_archives_1_to_5_and_stray_bak_warning_and_dispatch_action(self) -> None:
+        custom_root = self.tmp_path / "bak_bus" / "bridge_work"
+        telem_dir = custom_root.parent / "telemetry"
+        telem_dir.mkdir(parents=True, exist_ok=True)
+        (telem_dir / "guard_funnel.jsonl").write_bytes(b"{}\n")
+        for idx in range(1, 6):
+            (telem_dir / f"guard_funnel.jsonl.{idx}").write_bytes(b"abc")
+
+        with mock.patch.dict(os.environ, {"AGY_GEMINI_BRIDGE_ROOT": str(custom_root)}):
+            st_clean = guard_ops.guard_status(workspace=str(self.ws_one))
+            self.assertEqual(st_clean["funnel_files"]["archive_count"], 5)
+            self.assertEqual(st_clean["funnel_files"]["max_archives"], 5)
+            self.assertEqual(st_clean["funnel_files"]["total_bytes"], 3 + 5 * 3)
+            self.assertFalse(any(".bak" in w for w in st_clean["warnings"]))
+
+            (telem_dir / "guard_funnel.jsonl.bak-stale").write_text("bak", encoding="utf-8")
+            st_bak = guard_ops.guard_status(workspace=str(self.ws_one))
+            self.assertTrue(any("Stray backup files detected" in w and "guard_funnel.jsonl.bak-stale" in w for w in st_bak["warnings"]))
+            doc_bak = guard_ops.guard_doctor(workspace=str(self.ws_one))
+            self.assertTrue(any("guard_funnel.jsonl.bak-stale" in w for w in doc_bak["warnings"]))
+
+        tp = guard_ops.guard_test_prompt("Fix typo on line 12 of src/cli.mjs")
+        self.assertEqual(tp["dispatch_decision"], tp["dispatch_action"])
 
 
 if __name__ == "__main__":

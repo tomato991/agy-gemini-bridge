@@ -87,6 +87,25 @@ READINESS_MIN_COLLECTION_RATE = 0.98
 READINESS_MIN_APPLICABLE_AUDITS = 30
 READINESS_MAX_UNCOLLECTED_RATE = 0.02
 BRIDGE_MATURE_SECONDS = 120.0
+DEFAULT_FUNNEL_MAX_BYTES = 15 * 1024 * 1024
+DEFAULT_FUNNEL_MAX_ARCHIVES = 5
+
+_UTC_Z_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+_LINE_SANITIZE_TRIGGERS = (
+    "@",
+    "/home",
+    "/Users",
+    "/public",
+    "/tmp",
+    "/root",
+    "/var",
+    "/opt",
+    "/mnt",
+    "/run/user",
+    "~/",
+    "\\u",
+    "\\/",
+)
 
 
 def _utc_now_iso() -> str:
@@ -158,6 +177,66 @@ def _sanitize_obj(obj: Any) -> Any:
             for k, v in obj.items()
         }
     return obj
+
+
+def _needs_line_sanitize(raw_line: str) -> bool:
+    """Return True only when a raw JSONL line may contain emails, host paths, or emojis."""
+    for token in _LINE_SANITIZE_TRIGGERS:
+        if token in raw_line:
+            return True
+    if not raw_line.isascii() and _EMOJI_RE.search(raw_line) is not None:
+        return True
+    return False
+
+
+def _resolve_funnel_max_bytes() -> int:
+    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_BYTES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_FUNNEL_MAX_BYTES
+
+
+def _resolve_funnel_max_archives() -> int:
+    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_ARCHIVES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_FUNNEL_MAX_ARCHIVES
+
+
+def _rotate_funnel_if_needed(
+    funnel_path: Path,
+    max_bytes: int,
+    max_archives: Optional[int] = None,
+) -> None:
+    try:
+        current_size = funnel_path.stat().st_size
+    except FileNotFoundError:
+        return
+    if current_size < max_bytes:
+        return
+
+    keep_archives = max_archives if max_archives is not None else _resolve_funnel_max_archives()
+    base_str = str(funnel_path)
+    oldest = f"{base_str}.{keep_archives}"
+    if os.path.lexists(oldest):
+        os.unlink(oldest)
+    for idx in range(keep_archives - 1, 0, -1):
+        src = f"{base_str}.{idx}"
+        dst = f"{base_str}.{idx + 1}"
+        if os.path.lexists(src):
+            os.replace(src, dst)
+    if os.path.lexists(base_str):
+        os.replace(base_str, f"{base_str}.1")
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -386,14 +465,26 @@ def record_bridge_run_event(
     _attach_slot_telemetry(event, slot_id=slot_id, queue_wait_ms=queue_wait_ms)
 
     line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
-    with open(funnel_path, "a", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    lock_path = telemetry_dir / ".guard_funnel.lock"
+    max_bytes = _resolve_funnel_max_bytes()
+    max_archives = _resolve_funnel_max_archives()
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
         try:
-            fh.write(line)
-            fh.flush()
-            os.fsync(fh.fileno())
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            _rotate_funnel_if_needed(funnel_path, max_bytes, max_archives)
+            with open(funnel_path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
+                os.fsync(fh.fileno())
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
     return event
 
 
@@ -1123,17 +1214,111 @@ def _policy_version_sort_key(ver: str) -> Tuple[Tuple[Tuple[int, Any], ...], str
     return parsed, ver
 
 
-def _read_guard_funnel_files(telemetry_dir: Path) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Read guard_funnel.jsonl and rotated archives .1..3 with cross-file event_id dedup."""
-    suffixes = [".3", ".2", ".1", ""]
-    archive_exists = {k: (telemetry_dir / f"guard_funnel.jsonl.{k}").is_file() for k in (1, 2, 3)}
-    has_archive_gap = (archive_exists[3] and not archive_exists[2]) or (
-        archive_exists[2] and not archive_exists[1]
+def _extract_raw_date_from_line(
+    raw_line: str,
+    *,
+    include_synthetic: bool = True,
+) -> Optional[str]:
+    stripped = raw_line.strip()
+    if not stripped:
+        return None
+    try:
+        obj = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if not include_synthetic and obj.get("synthetic") is True:
+        return None
+    raw_d = str(obj.get("date_local") or "").strip()
+    if _DATE_RE.match(raw_d):
+        return raw_d
+    dt_utc = _parse_ts_utc(obj.get("ts") or obj.get("ts_utc"))
+    if dt_utc is not None:
+        return dt_utc.strftime("%Y-%m-%d")
+    return None
+
+
+def _sample_funnel_file_date_bounds(
+    fpath: Path,
+    *,
+    include_synthetic: bool = True,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Sample first and last valid event date from a JSONL file without reading the full file."""
+    try:
+        size = fpath.stat().st_size
+    except OSError:
+        return None, None
+    if size <= 0:
+        return None, None
+    chunk_bytes = 8192
+    first_date: Optional[str] = None
+    last_date: Optional[str] = None
+    try:
+        with open(fpath, "rb") as fh:
+            head_raw = fh.read(chunk_bytes).decode("utf-8", errors="replace")
+            head_lines = head_raw.splitlines()
+            if size > chunk_bytes and len(head_lines) > 1:
+                head_lines = head_lines[:-1]
+            for line in head_lines:
+                d = _extract_raw_date_from_line(line, include_synthetic=include_synthetic)
+                if d is not None:
+                    first_date = d
+                    break
+
+            if size <= chunk_bytes:
+                for line in reversed(head_lines):
+                    d = _extract_raw_date_from_line(line, include_synthetic=include_synthetic)
+                    if d is not None:
+                        last_date = d
+                        break
+            else:
+                offset = max(0, size - chunk_bytes)
+                fh.seek(offset)
+                tail_raw = fh.read(chunk_bytes).decode("utf-8", errors="replace")
+                tail_lines = tail_raw.splitlines()
+                if offset > 0 and len(tail_lines) > 1:
+                    tail_lines = tail_lines[1:]
+                for line in reversed(tail_lines):
+                    d = _extract_raw_date_from_line(line, include_synthetic=include_synthetic)
+                    if d is not None:
+                        last_date = d
+                        break
+    except OSError:
+        return None, None
+    return first_date, last_date
+
+
+def _read_guard_funnel_files(
+    telemetry_dir: Path,
+    *,
+    cutoff_date_str: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Read guard_funnel.jsonl and rotated archives .1..N with cross-file event_id dedup."""
+    max_archives = _resolve_funnel_max_archives()
+    suffixes = [f".{k}" for k in range(max_archives, 0, -1)] + [""]
+    archive_exists = {
+        k: (telemetry_dir / f"guard_funnel.jsonl.{k}").is_file()
+        for k in range(1, max_archives + 1)
+    }
+    has_archive_gap = any(
+        archive_exists[k] and not archive_exists[k - 1]
+        for k in range(2, max_archives + 1)
     )
+
+    skip_before_date: Optional[str] = None
+    if cutoff_date_str and _DATE_RE.match(cutoff_date_str):
+        try:
+            c_dt = datetime.strptime(cutoff_date_str, "%Y-%m-%d").date()
+            skip_before_date = (c_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+        except ValueError:
+            skip_before_date = None
 
     seen_event_ids: Set[str] = set()
     deduped_events: List[Dict[str, Any]] = []
     files_read: List[str] = []
+    skipped_older_archives: List[str] = []
+    earliest_skipped_date: Optional[str] = None
     physical_lines = 0
     parsed_events = 0
     malformed_lines = 0
@@ -1145,8 +1330,16 @@ def _read_guard_funnel_files(telemetry_dir: Path) -> Tuple[List[Dict[str, Any]],
         fpath = telemetry_dir / fname
         if not fpath.is_file():
             continue
-        files_read.append(fname)
         is_active = suffix == ""
+        if not is_active and skip_before_date is not None:
+            first_d, last_d = _sample_funnel_file_date_bounds(fpath)
+            if first_d is not None and last_d is not None and max(first_d, last_d) < skip_before_date:
+                skipped_older_archives.append(fname)
+                cand_min = min(first_d, last_d)
+                if earliest_skipped_date is None or cand_min < earliest_skipped_date:
+                    earliest_skipped_date = cand_min
+                continue
+        files_read.append(fname)
         with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
             for raw_line in fh:
                 if not raw_line.strip():
@@ -1164,7 +1357,7 @@ def _read_guard_funnel_files(telemetry_dir: Path) -> Tuple[List[Dict[str, Any]],
                     malformed_lines += 1
                     continue
                 parsed_events += 1
-                clean_item = _sanitize_obj(item)
+                clean_item = _sanitize_obj(item) if _needs_line_sanitize(raw_line) else item
                 eid = str(clean_item.get("event_id") or "").strip()
                 if eid:
                     if eid in seen_event_ids:
@@ -1175,12 +1368,16 @@ def _read_guard_funnel_files(telemetry_dir: Path) -> Tuple[List[Dict[str, Any]],
 
     meta = {
         "files_read": files_read,
+        "skipped_older_archives": skipped_older_archives,
+        "earliest_skipped_date": earliest_skipped_date,
         "physical_lines": physical_lines,
         "parsed_events": parsed_events,
         "malformed_lines": malformed_lines,
         "duplicate_event_ids": duplicate_event_ids,
         "partial_tail": partial_tail,
-        "has_archive_3": archive_exists[3],
+        "max_archives": max_archives,
+        "has_archive_3": archive_exists.get(3, False),
+        "has_oldest_archive": archive_exists[max_archives],
         "has_archive_gap": has_archive_gap,
     }
     return deduped_events, meta
@@ -1385,29 +1582,83 @@ def _compute_conversion(dec: Dict[str, Any]) -> Dict[str, Optional[float]]:
 def _summarize_bridge_episodes(
     v2_events: Sequence[Dict[str, Any]],
     now_utc: datetime,
+    *,
+    cross_version_events: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     started_ts_by_ep: Dict[Tuple[str, int], Optional[datetime]] = {}
+    started_sess_by_ep: Dict[Tuple[str, int], str] = {}
     collected_eps: Set[Tuple[str, int]] = set()
-    for ev in v2_events:
-        ev_name = str(ev.get("event") or "").strip()
-        if ev_name not in ("bridge_started", "bridge_collected"):
-            continue
+    stop_collected_candidates: List[Tuple[Tuple[str, int], Optional[datetime], str]] = []
+
+    def _parse_ep_key(ev: Dict[str, Any]) -> Optional[Tuple[str, int]]:
         raw_ep = ev.get("episode_id")
         if raw_ep is None or isinstance(raw_ep, bool):
-            continue
+            return None
         try:
             ep_id = int(raw_ep)
         except (TypeError, ValueError):
-            continue
+            return None
         ws_h = str(ev.get("workspace_hash") or "").strip()
-        ep_key = (ws_h, ep_id)
+        return (ws_h, ep_id)
+
+    for ev in v2_events:
+        ev_name = str(ev.get("event") or "").strip()
         if ev_name == "bridge_started":
+            ep_key = _parse_ep_key(ev)
+            if ep_key is None:
+                continue
             ts = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
             prev = started_ts_by_ep.get(ep_key)
             if ep_key not in started_ts_by_ep or (ts is not None and (prev is None or ts < prev)):
                 started_ts_by_ep[ep_key] = ts
+                sess_h = str(ev.get("session_hash") or "").strip()
+                if sess_h:
+                    started_sess_by_ep[ep_key] = sess_h
         elif ev_name == "bridge_collected":
+            ep_key = _parse_ep_key(ev)
+            if ep_key is not None:
+                collected_eps.add(ep_key)
+        elif ev_name == "stop_audit":
+            result = str(ev.get("result") or ev.get("status") or "").strip().lower()
+            if result == "collected":
+                ep_key = _parse_ep_key(ev)
+                if ep_key is not None:
+                    ev_ts = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
+                    ev_sess = str(ev.get("session_hash") or "").strip()
+                    stop_collected_candidates.append((ep_key, ev_ts, ev_sess))
+
+    def _matches_started(ep_key: Tuple[str, int], ev_ts: Optional[datetime], ev_sess: str) -> bool:
+        if ep_key not in started_ts_by_ep:
+            return False
+        st_sess = started_sess_by_ep.get(ep_key, "")
+        if st_sess and ev_sess and st_sess != ev_sess:
+            return False
+        st_ts = started_ts_by_ep[ep_key]
+        if st_ts is not None and ev_ts is not None and ev_ts < st_ts - timedelta(seconds=5):
+            return False
+        return True
+
+    for ep_key, ev_ts, ev_sess in stop_collected_candidates:
+        if _matches_started(ep_key, ev_ts, ev_sess):
             collected_eps.add(ep_key)
+
+    if cross_version_events is not None and started_ts_by_ep:
+        for ev in cross_version_events:
+            ev_name = str(ev.get("event") or "").strip()
+            if ev_name == "bridge_collected":
+                pass
+            elif ev_name == "stop_audit":
+                if str(ev.get("result") or ev.get("status") or "").strip().lower() != "collected":
+                    continue
+            else:
+                continue
+            ep_key = _parse_ep_key(ev)
+            if ep_key is None or ep_key in collected_eps:
+                continue
+            ev_ts = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
+            ev_sess = str(ev.get("session_hash") or "").strip()
+            if _matches_started(ep_key, ev_ts, ev_sess):
+                collected_eps.add(ep_key)
 
     matured_eps: Set[Tuple[str, int]] = set()
     for ep_key, st_ts in started_ts_by_ep.items():
@@ -1638,11 +1889,17 @@ def _evaluate_guard_readiness(
 
     pv_dec = _summarize_decision_subset(pv_events)
     pv_conv = _compute_conversion(pv_dec)
-    pv_bridge = _summarize_bridge_episodes(pv_events, now_utc)
+    pv_bridge = _summarize_bridge_episodes(
+        pv_events,
+        now_utc,
+        cross_version_events=v2_events,
+    )
     pv_stop = _summarize_stop_audits(pv_events)
 
     eligible_n = pv_dec["eligible"]
     would_deny_n = pv_dec["would_deny"]
+    deny_n = int(pv_dec.get("deny", 0))
+    effective_deny_n = would_deny_n + deny_n
     candidate_n = pv_dec["candidate"]
     uw_rate = pv_conv["unknown_width_rate"]
     matured_n = pv_bridge["matured_started_episodes"]
@@ -1672,8 +1929,8 @@ def _evaluate_guard_readiness(
             "required": f">= {READINESS_MIN_ELIGIBLE}",
         },
         "would_deny_decisions": {
-            "passed": would_deny_n >= READINESS_MIN_WOULD_DENY,
-            "actual": would_deny_n,
+            "passed": effective_deny_n >= READINESS_MIN_WOULD_DENY,
+            "actual": effective_deny_n,
             "required": f">= {READINESS_MIN_WOULD_DENY}",
         },
         "unknown_width_rate": {
@@ -1736,8 +1993,8 @@ def _evaluate_guard_readiness(
         "active_days_gte_5": {"passed": active_days >= 5, "actual": active_days, "required": ">= 5"},
         "eligible_gte_20": {"passed": eligible_n >= 20, "actual": eligible_n, "required": ">= 20"},
         "signal_hits_gte_5": {
-            "passed": (would_deny_n + soft_nudges) >= 5,
-            "actual": would_deny_n + soft_nudges,
+            "passed": (effective_deny_n + soft_nudges) >= 5,
+            "actual": effective_deny_n + soft_nudges,
             "required": ">= 5",
         },
         "collected_episodes_gte_3": {
@@ -1782,13 +2039,32 @@ def summarize_guard_funnel(
     include_synthetic: bool = False,
     workspace_hash: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Read, deduplicate, aggregate, and evaluate readiness for guard_funnel.jsonl (+ .1..3)."""
+    """Read, deduplicate, aggregate, and evaluate readiness for guard_funnel.jsonl (+ .1..5)."""
     t_dir = Path(telemetry_dir).expanduser().resolve()
     window_days = max(1, int(days))
     ws_filter = workspace_hash.strip() if isinstance(workspace_hash, str) and workspace_hash.strip() else None
     now_utc = _utc_now_dt()
 
-    deduped_events, read_meta = _read_guard_funnel_files(t_dir)
+    hint_cutoff: Optional[str] = None
+    if ws_filter is None:
+        max_archives = _resolve_funnel_max_archives()
+        has_any_archive = any((t_dir / f"guard_funnel.jsonl.{k}").is_file() for k in range(1, max_archives + 1))
+        if has_any_archive:
+            active_path = t_dir / "guard_funnel.jsonl"
+            if active_path.is_file():
+                first_d, last_d = _sample_funnel_file_date_bounds(
+                    active_path,
+                    include_synthetic=include_synthetic,
+                )
+                hint_anchor_str = max(d for d in (first_d, last_d) if d) if (first_d or last_d) else None
+                if hint_anchor_str:
+                    try:
+                        hint_dt = datetime.strptime(hint_anchor_str, "%Y-%m-%d").date()
+                        hint_cutoff = (hint_dt - timedelta(days=window_days - 1)).strftime("%Y-%m-%d")
+                    except ValueError:
+                        hint_cutoff = None
+
+    deduped_events, read_meta = _read_guard_funnel_files(t_dir, cutoff_date_str=hint_cutoff)
 
     non_synth_events: List[Dict[str, Any]] = []
     synthetic_excluded = 0
@@ -1800,10 +2076,14 @@ def summarize_guard_funnel(
 
     file_dates: List[str] = []
     for ev in non_synth_events:
-        dt_utc = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
-        d_str = _extract_event_date_str(ev, dt_utc)
-        if d_str:
-            file_dates.append(d_str)
+        raw_d = ev.get("date_local")
+        if isinstance(raw_d, str) and len(raw_d) == 10 and _DATE_RE.match(raw_d):
+            file_dates.append(raw_d)
+        else:
+            dt_utc = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
+            d_str = _extract_event_date_str(ev, dt_utc)
+            if d_str:
+                file_dates.append(d_str)
 
     if ws_filter is not None:
         scoped_events = [
@@ -1811,21 +2091,34 @@ def summarize_guard_funnel(
             if str(ev.get("workspace_hash") or "").strip() == ws_filter
         ]
     else:
-        scoped_events = list(non_synth_events)
+        scoped_events = non_synth_events
 
     scoped_dates: List[str] = []
     scoped_ts_strs: List[str] = []
     parsed_scoped: List[Tuple[Dict[str, Any], Optional[datetime], str]] = []
     for ev in scoped_events:
-        dt_utc = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
-        d_str = _extract_event_date_str(ev, dt_utc)
+        raw_d = ev.get("date_local")
+        raw_ts_in = ev.get("ts") or ev.get("ts_utc")
+        if (
+            isinstance(raw_d, str)
+            and len(raw_d) == 10
+            and _DATE_RE.match(raw_d)
+            and isinstance(raw_ts_in, str)
+            and _UTC_Z_TS_RE.match(raw_ts_in)
+        ):
+            d_str = raw_d
+            dt_utc = None
+            raw_ts = raw_ts_in
+        else:
+            dt_utc = _parse_ts_utc(raw_ts_in)
+            d_str = _extract_event_date_str(ev, dt_utc)
+            raw_ts = (
+                dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+                if dt_utc is not None
+                else str(raw_ts_in or d_str or "").strip()
+            )
         if d_str:
             scoped_dates.append(d_str)
-        raw_ts = (
-            dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-            if dt_utc is not None
-            else str(ev.get("ts") or ev.get("ts_utc") or d_str or "").strip()
-        )
         if raw_ts:
             scoped_ts_strs.append(raw_ts)
         parsed_scoped.append((ev, dt_utc, d_str))
@@ -1839,9 +2132,12 @@ def summarize_guard_funnel(
         anchor_date_str = anchor_dt.strftime("%Y-%m-%d")
     cutoff_date_str = (anchor_dt - timedelta(days=window_days - 1)).strftime("%Y-%m-%d")
 
-    file_earliest_date = min(file_dates) if file_dates else None
+    earliest_dates = list(file_dates)
+    if read_meta.get("earliest_skipped_date"):
+        earliest_dates.append(str(read_meta["earliest_skipped_date"]))
+    file_earliest_date = min(earliest_dates) if earliest_dates else None
     window_incomplete_due_to_rotation = bool(read_meta["has_archive_gap"]) or (
-        bool(read_meta["has_archive_3"])
+        bool(read_meta["has_oldest_archive"])
         and (file_earliest_date is None or file_earliest_date > cutoff_date_str)
     )
 
