@@ -1436,6 +1436,64 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
 
             self.assertEqual(spy_popen.call_count, 0)
 
+    def test_probe_existing_chrome_ready_fast_stdlib_path_and_latency(self) -> None:
+        import socket as _socket
+
+        cfg_in = {"max_parallel_tabs": 4, "max_heavy_tabs": 2, "existing_attached_bg_dispatch": True}
+
+        # Pick a guaranteed closed ephemeral port and a missing DevToolsActivePort path
+        probe_sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        probe_sock.bind(("127.0.0.1", 0))
+        closed_port = probe_sock.getsockname()[1]
+        probe_sock.close()
+
+        missing_dtp = self.fake_home / "nonexistent_DevToolsActivePort"
+        saved_wr = sys.modules.pop("web_relay", None)
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AGY_BRIDGE_CDP_PORT": str(closed_port),
+                    "AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT": str(missing_dtp),
+                },
+            ):
+                with mock.patch.object(autopilot, "load_autopilot_config", side_effect=AssertionError("should not re-read guard.json")):
+                    t0 = time.perf_counter()
+                    ok_closed, info_closed = autopilot.probe_existing_chrome_ready(timeout_s=0.01, cfg=cfg_in)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    self.assertFalse(ok_closed)
+                    self.assertFalse(info_closed["ready"])
+                    self.assertEqual(info_closed["max_parallel_tabs"], 4)
+                    self.assertLess(elapsed_ms, 12.0, f"probe took {elapsed_ms:.2f}ms")
+                    self.assertNotIn("web_relay", sys.modules)
+
+                    # Now bind a real listening loopback socket and verify DevToolsActivePort discovery
+                    srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+                    srv.bind(("127.0.0.1", 0))
+                    srv.listen(1)
+                    try:
+                        live_port = srv.getsockname()[1]
+                        dtp_file = self.fake_home / "DevToolsActivePort"
+                        dtp_file.write_text(f"{live_port}\n/devtools/browser/test-id-123\n", encoding="utf-8")
+                        with mock.patch.dict(os.environ, {"AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT": str(dtp_file)}):
+                            ok_dtp, info_dtp = autopilot.probe_existing_chrome_ready(timeout_s=0.01, cfg=cfg_in)
+                            self.assertTrue(ok_dtp, info_dtp)
+                            self.assertEqual(info_dtp["source"], "DevToolsActivePort")
+                            self.assertEqual(info_dtp["port"], live_port)
+
+                            ok_bg, reason_bg = autopilot.is_safe_for_background_predispatch(
+                                "Explain Raft vs Paxos",
+                                tier="everyday",
+                                browser_policy="existing-only",
+                                cfg=cfg_in,
+                            )
+                            self.assertTrue(ok_bg, reason_bg)
+                    finally:
+                        srv.close()
+        finally:
+            if saved_wr is not None:
+                sys.modules["web_relay"] = saved_wr
+
 
 if __name__ == "__main__":
     unittest.main()
