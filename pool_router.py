@@ -1,0 +1,1147 @@
+#!/usr/bin/env python3
+"""Pure-stdlib Multi-Pool Gemini Router for agy-gemini-bridge v2.11.0.
+
+Routes prompts across three execution pools without eager heavy imports (<5ms):
+  1. Local LLM (:11435 OpenAI-compatible endpoint) via TTL-cached health probes
+  2. Web Gemini multi-account pool (/u/{i}/app) with flock-safe lease & cooldowns
+  3. Opt-in HTTP API pool (Gemini REST or OpenAI-compatible)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+
+DEFAULT_LOCAL_LLM_URL = "http://127.0.0.1:11435/v1/chat/completions"
+DEFAULT_LOCAL_LLM_MODEL = "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M"
+DEFAULT_LOCAL_LLM_MAX_CHARS = 6000
+DEFAULT_LOCAL_SHORT_QA_MAX_CHARS = 2500
+DEFAULT_LOCAL_HEALTH_TTL_S = 30.0
+DEFAULT_GEMINI_URL = "https://gemini.google.com/app"
+DEFAULT_INLINE_PAYLOAD_MAX_BYTES = 49152
+DEFAULT_REINGEST_MAX_CHARS = 6000
+DEFAULT_ACCOUNT_COOLDOWN_S = 900
+DEFAULT_AUTH_QUARANTINE_S = 3600
+DEFAULT_UPLOAD_DEGRADED_S = 300
+DEFAULT_TIMEOUT_COOLDOWN_S = 180
+
+LOCAL_FAST_TASK_TYPES = (
+    "everyday",
+    "summarize",
+    "translate",
+    "commit-msg",
+    "boilerplate",
+    "read-digest",
+    "wish-compress",
+)
+
+_EXPLICIT_LOCAL_MODELS = frozenset({"local", "local-llm", "qwen3.5-4b"})
+_EXPLICIT_WEB_MODELS = frozenset(
+    {
+        "4 neon",
+        "4 hydrogen",
+        "4 carbon",
+        "pro",
+        "thinking",
+        "fast",
+        "neon",
+        "hydrogen",
+        "carbon",
+    }
+)
+_HEAVY_TASK_TYPES = frozenset({"architecture", "blind-audit"})
+_EXECUTION_TASK_TYPES = frozenset({"content-draft", "design-canvas", "data-analysis"})
+_CASCADE_WEB_MODELS: Tuple[Tuple[str, str], ...] = (
+    ("4 Neon", "XHigh"),
+    ("4 Carbon", "High"),
+    ("4 Hydrogen", "High"),
+    ("Pro", "High"),
+    ("Thinking", "High"),
+    ("Fast", "Low"),
+)
+
+
+@dataclass
+class RouteTarget:
+    """Single executable target in a multi-pool route plan."""
+
+    pool: str
+    channel: str
+    model: str
+    thinking: str
+    account_url: Optional[str]
+    account_index: Optional[int]
+    timeout_s: int
+    inline_max_bytes: int
+
+
+@dataclass
+class ExecutionPlan:
+    """Primary route target plus ordered fallbacks and payload policy."""
+
+    primary: RouteTarget
+    fallbacks: Tuple[RouteTarget, ...]
+    attachment_mode: str
+    reingest_max_chars: int
+    reason: str
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    """Atomically write JSON via temporary file + os.replace."""
+    import threading
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(encoded)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _resolve_health_cache_path(cache_dir: Optional[Union[str, Path]] = None) -> Path:
+    env_override = os.environ.get("AGY_BRIDGE_LOCAL_HEALTH_CACHE", "").strip()
+    if env_override:
+        return Path(env_override)
+    base_dir = Path(cache_dir) if cache_dir is not None else Path.home() / ".cache" / "agy-gemini-bridge"
+    return base_dir / "local_llm_health.json"
+
+
+def _derive_models_url(llm_url: str) -> str:
+    stripped = (llm_url or DEFAULT_LOCAL_LLM_URL).strip().rstrip("/")
+    if stripped.endswith("/v1/chat/completions"):
+        return stripped[: -len("/v1/chat/completions")] + "/v1/models"
+    if stripped.endswith("/v1"):
+        return stripped + "/models"
+    return stripped + "/v1/models"
+
+
+def _loopback_opener() -> Any:
+    import urllib.request
+
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def probe_local_llm_cached(
+    llm_url: str = DEFAULT_LOCAL_LLM_URL,
+    *,
+    ttl_s: float = DEFAULT_LOCAL_HEALTH_TTL_S,
+    allow_live_probe: bool = True,
+    probe_timeout_s: float = 0.15,
+    cache_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Return local LLM health using TTL cache first, probing /v1/models only if stale."""
+    cache_path = _resolve_health_cache_path(cache_dir)
+    now = time.time()
+    norm_url = (llm_url or DEFAULT_LOCAL_LLM_URL).strip().rstrip("/")
+    ttl_val = max(0.0, float(ttl_s))
+
+    try:
+        if cache_path.is_file():
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cached_url = str(raw.get("llm_url", "")).strip().rstrip("/")
+                checked_at = float(raw.get("checked_at", 0.0))
+                expires_at_raw = raw.get("expires_at")
+                age_s = now - checked_at
+                not_expired = True
+                if expires_at_raw is not None:
+                    try:
+                        not_expired = now <= float(expires_at_raw)
+                    except (TypeError, ValueError):
+                        not_expired = False
+                if cached_url == norm_url and 0.0 <= age_s <= ttl_val and not_expired:
+                    healthy = bool(raw.get("healthy", False))
+                    info = dict(raw)
+                    info["cached"] = True
+                    info["age_s"] = round(age_s, 4)
+                    info["cache_path"] = str(cache_path)
+                    return healthy, info
+    except (OSError, ValueError, TypeError):
+        pass
+
+    if not allow_live_probe:
+        return False, {
+            "healthy": False,
+            "cached": False,
+            "llm_url": norm_url,
+            "reason": "cache_stale_live_probe_disabled",
+            "cache_path": str(cache_path),
+        }
+
+    import urllib.error
+    import urllib.request
+
+    models_url = _derive_models_url(norm_url)
+    healthy = False
+    reason = "unreachable"
+    models: List[str] = []
+    req = urllib.request.Request(models_url, method="GET")
+    try:
+        with _loopback_opener().open(req, timeout=float(probe_timeout_s)) as resp:
+            status = getattr(resp, "status", 200)
+            healthy = 200 <= int(status) < 300
+            reason = "ok" if healthy else f"http_{status}"
+            body = resp.read().decode("utf-8", errors="replace")
+            if body.strip():
+                try:
+                    parsed = json.loads(body)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("data"), list):
+                        models = [
+                            str(item.get("id"))
+                            for item in parsed["data"]
+                            if isinstance(item, dict) and item.get("id")
+                        ]
+                except ValueError:
+                    pass
+    except urllib.error.HTTPError as exc:
+        healthy = False
+        reason = f"http_{exc.code}"
+    except Exception as exc:
+        healthy = False
+        reason = f"probe_error:{type(exc).__name__}"
+
+    record: Dict[str, Any] = {
+        "healthy": healthy,
+        "llm_url": norm_url,
+        "models_url": models_url,
+        "checked_at": now,
+        "expires_at": now + ttl_val,
+        "ttl_s": ttl_val,
+        "reason": reason,
+        "models": models,
+    }
+    try:
+        _atomic_write_json(cache_path, record)
+    except OSError:
+        pass
+    out = dict(record)
+    out["cached"] = False
+    out["age_s"] = 0.0
+    out["cache_path"] = str(cache_path)
+    return healthy, out
+
+
+def mark_local_llm_unhealthy(
+    llm_url: str = DEFAULT_LOCAL_LLM_URL,
+    *,
+    reason: str = "error",
+    ttl_s: float = DEFAULT_LOCAL_HEALTH_TTL_S,
+    cache_dir: Optional[Union[str, Path]] = None,
+) -> None:
+    """Persist an immediate unhealthy marker for local LLM until ttl_s expires."""
+    cache_path = _resolve_health_cache_path(cache_dir)
+    now = time.time()
+    ttl_val = max(0.0, float(ttl_s))
+    norm_url = (llm_url or DEFAULT_LOCAL_LLM_URL).strip().rstrip("/")
+    record = {
+        "healthy": False,
+        "llm_url": norm_url,
+        "models_url": _derive_models_url(norm_url),
+        "checked_at": now,
+        "expires_at": now + ttl_val,
+        "ttl_s": ttl_val,
+        "reason": str(reason or "error"),
+        "models": [],
+    }
+    try:
+        _atomic_write_json(cache_path, record)
+    except OSError:
+        pass
+
+
+def is_local_llm_eligible(
+    prompt: str,
+    *,
+    task_type: str = "research",
+    files: Optional[Sequence[str]] = None,
+    diff: bool = False,
+    explicit_model: Optional[str] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str]:
+    """Determine whether a request is eligible for the local :11435 LLM pool."""
+    config = cfg or {}
+    prompt_text = prompt or ""
+    explicit_norm = (explicit_model or "").strip().lower()
+    cfg_local_model = str(config.get("local_llm_model", DEFAULT_LOCAL_LLM_MODEL) or "").strip().lower()
+    is_explicit_local = bool(
+        explicit_norm
+        and (
+            explicit_norm in _EXPLICIT_LOCAL_MODELS
+            or (cfg_local_model and explicit_norm == cfg_local_model)
+        )
+    )
+
+    if explicit_norm and not is_explicit_local:
+        if explicit_norm in _EXPLICIT_WEB_MODELS or explicit_norm.startswith("gemini"):
+            return False, f"explicit_web_model:{explicit_model}"
+
+    if files:
+        return False, "has_files"
+    if diff:
+        return False, "has_diff"
+
+    max_chars = int(config.get("local_llm_max_chars", DEFAULT_LOCAL_LLM_MAX_CHARS))
+    if len(prompt_text) > max_chars:
+        return False, f"prompt_too_long:{len(prompt_text)}>{max_chars}"
+
+    if not bool(config.get("local_llm_auto", True)) and not is_explicit_local:
+        return False, "local_llm_auto_disabled"
+
+    task_norm = (task_type or "research").strip().lower()
+    allow_heavy = bool(config.get("allow_local_heavy_fallback", False))
+    if task_norm in _HEAVY_TASK_TYPES and not (is_explicit_local or allow_heavy):
+        return False, f"heavy_task_rejected:{task_norm}"
+
+    if is_explicit_local:
+        return True, "explicit_local_model"
+
+    if task_norm in LOCAL_FAST_TASK_TYPES:
+        return True, f"local_fast_task:{task_norm}"
+
+    if task_norm in _HEAVY_TASK_TYPES and allow_heavy:
+        return True, f"heavy_local_fallback_allowed:{task_norm}"
+
+    short_qa_max = int(config.get("local_llm_short_qa_max_chars", DEFAULT_LOCAL_SHORT_QA_MAX_CHARS))
+    if task_norm == "research":
+        if len(prompt_text) <= short_qa_max:
+            return True, "short_research_qa"
+        return False, f"research_exceeds_short_qa:{len(prompt_text)}>{short_qa_max}"
+
+    return False, f"task_type_not_local:{task_norm}"
+
+
+def _extract_account_index(url: str) -> Optional[int]:
+    match = re.search(r"/u/(\d+)(?:/|$)", url or "")
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def resolve_account_urls(cfg: Optional[Dict[str, Any]] = None) -> List[Tuple[Optional[int], str]]:
+    """Resolve ordered deduplicated (account_index, url) pairs from config."""
+    config = cfg or {}
+    results: List[Tuple[Optional[int], str]] = []
+    seen: Set[str] = set()
+
+    raw_urls = config.get("gemini_account_urls") or []
+    if isinstance(raw_urls, str):
+        raw_urls = [part.strip() for part in raw_urls.split(",") if part.strip()]
+    for raw in raw_urls:
+        url = str(raw).strip().rstrip("/")
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        results.append((_extract_account_index(url), url))
+
+    raw_indices = config.get("gemini_account_indices") or []
+    if isinstance(raw_indices, str):
+        raw_indices = [part.strip() for part in raw_indices.split(",") if part.strip()]
+    for raw_idx in raw_indices:
+        try:
+            idx = int(raw_idx)
+        except (TypeError, ValueError):
+            continue
+        if idx < 0:
+            continue
+        url = f"https://gemini.google.com/u/{idx}/app"
+        if url in seen:
+            continue
+        seen.add(url)
+        results.append((idx, url))
+
+    if not results:
+        return [(None, DEFAULT_GEMINI_URL)]
+    return results
+
+
+def _default_account_entry(account_index: Optional[int], account_url: str) -> Dict[str, Any]:
+    return {
+        "account_index": account_index,
+        "account_url": account_url,
+        "active_leases": 0,
+        "active_heavy_leases": 0,
+        "total_leases": 0,
+        "consecutive_errors": 0,
+        "cooldown_until_ts": 0.0,
+        "auth_quarantine_until_ts": 0.0,
+        "upload_degraded_until_ts": 0.0,
+        "last_outcome": "none",
+        "last_outcome_ts": 0.0,
+    }
+
+
+def _load_pool_state_unlocked(state_path: Path) -> Dict[str, Any]:
+    try:
+        if state_path.is_file():
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("accounts"), dict):
+                return data
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"version": 1, "updated_at": 0.0, "accounts": {}}
+
+
+def _with_account_state_lock(bridge_root: Union[str, Path], fn: Any) -> Any:
+    import fcntl
+
+    root = Path(bridge_root)
+    state_dir = root / "00_STATE"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / ".account_pool.lock"
+    state_path = state_dir / "account_pool_state.json"
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            state = _load_pool_state_unlocked(state_path)
+            result, dirty = fn(state)
+            if dirty:
+                state["updated_at"] = time.time()
+                _atomic_write_json(state_path, state)
+            return result
+        finally:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def acquire_web_account_lease(
+    bridge_root: Optional[Union[str, Path]],
+    *,
+    is_heavy: bool = False,
+    has_attachments: bool = False,
+    cfg: Optional[Dict[str, Any]] = None,
+    exclude_urls: Iterable[str] = (),
+) -> Optional[Dict[str, Any]]:
+    """Acquire least-loaded healthy Web Gemini account lease under flock."""
+    config = cfg or {}
+    candidates = resolve_account_urls(config)
+    excluded = {str(u).strip().rstrip("/") for u in (exclude_urls or ()) if str(u).strip()}
+    max_tabs = int(config.get("per_account_max_tabs", 3))
+    max_heavy = int(config.get("per_account_max_heavy_tabs", 2))
+
+    if bridge_root is None:
+        for idx, url in candidates:
+            if url not in excluded:
+                return {
+                    "account_index": idx,
+                    "account_url": url,
+                    "lease_id": f"ephemeral_{os.urandom(4).hex()}",
+                }
+        return None
+
+    def _mutate(state: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], bool]:
+        now = time.time()
+        accounts = state.setdefault("accounts", {})
+        eligible_clean: List[Tuple[Tuple[int, int, int, int, int], Optional[int], str]] = []
+        eligible_upload_degraded: List[Tuple[Tuple[int, int, int, int, int], Optional[int], str]] = []
+
+        for order_idx, (idx, url) in enumerate(candidates):
+            if url in excluded:
+                continue
+            entry = accounts.get(url)
+            if not isinstance(entry, dict):
+                entry = _default_account_entry(idx, url)
+                accounts[url] = entry
+            if float(entry.get("auth_quarantine_until_ts", 0.0)) > now:
+                continue
+            if float(entry.get("cooldown_until_ts", 0.0)) > now:
+                continue
+
+            active = int(entry.get("active_leases", 0))
+            active_heavy = int(entry.get("active_heavy_leases", 0))
+            total = int(entry.get("total_leases", 0))
+            over_cap = 1 if (active >= max_tabs or (is_heavy and active_heavy >= max_heavy)) else 0
+            sort_key = (over_cap, active, active_heavy, total, order_idx)
+
+            if has_attachments and float(entry.get("upload_degraded_until_ts", 0.0)) > now:
+                eligible_upload_degraded.append((sort_key, idx, url))
+            else:
+                eligible_clean.append((sort_key, idx, url))
+
+        pool = eligible_clean if eligible_clean else eligible_upload_degraded
+        if not pool:
+            return None, False
+
+        pool.sort(key=lambda item: item[0])
+        _, chosen_idx, chosen_url = pool[0]
+        chosen_entry = accounts.setdefault(chosen_url, _default_account_entry(chosen_idx, chosen_url))
+        chosen_entry["account_index"] = chosen_idx
+        chosen_entry["account_url"] = chosen_url
+        chosen_entry["active_leases"] = int(chosen_entry.get("active_leases", 0)) + 1
+        if is_heavy:
+            chosen_entry["active_heavy_leases"] = int(chosen_entry.get("active_heavy_leases", 0)) + 1
+        chosen_entry["total_leases"] = int(chosen_entry.get("total_leases", 0)) + 1
+        lease_id = f"lease_{int(now * 1000)}_{os.urandom(4).hex()}"
+        return {
+            "account_index": chosen_idx,
+            "account_url": chosen_url,
+            "lease_id": lease_id,
+        }, True
+
+    try:
+        return _with_account_state_lock(bridge_root, _mutate)
+    except OSError:
+        for idx, url in candidates:
+            if url not in excluded:
+                return {
+                    "account_index": idx,
+                    "account_url": url,
+                    "lease_id": f"fallback_{os.urandom(4).hex()}",
+                }
+        return None
+
+
+def release_web_account_lease(
+    bridge_root: Optional[Union[str, Path]],
+    account_url: str,
+    *,
+    is_heavy: bool = False,
+) -> None:
+    """Release an active Web Gemini account lease under flock."""
+    if bridge_root is None or not account_url:
+        return
+    norm_url = account_url.strip().rstrip("/")
+
+    def _mutate(state: Dict[str, Any]) -> Tuple[None, bool]:
+        accounts = state.get("accounts")
+        if not isinstance(accounts, dict):
+            return None, False
+        entry = accounts.get(norm_url)
+        if not isinstance(entry, dict):
+            return None, False
+        entry["active_leases"] = max(0, int(entry.get("active_leases", 0)) - 1)
+        if is_heavy:
+            entry["active_heavy_leases"] = max(0, int(entry.get("active_heavy_leases", 0)) - 1)
+        return None, True
+
+    try:
+        _with_account_state_lock(bridge_root, _mutate)
+    except OSError:
+        pass
+
+
+def record_account_outcome(
+    bridge_root: Optional[Union[str, Path]],
+    account_url: str,
+    *,
+    outcome: str = "ok",
+    cooldown_s: Optional[float] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Record account execution outcome and apply cooldown/quarantine transitions."""
+    config = cfg or {}
+    norm_url = (account_url or DEFAULT_GEMINI_URL).strip().rstrip("/")
+    idx = _extract_account_index(norm_url)
+    now = time.time()
+    outcome_norm = (outcome or "ok").strip().lower()
+
+    def _apply(entry: Dict[str, Any]) -> Dict[str, Any]:
+        if outcome_norm == "ok":
+            entry["consecutive_errors"] = 0
+            entry["cooldown_until_ts"] = 0.0
+            entry["auth_quarantine_until_ts"] = 0.0
+            entry["upload_degraded_until_ts"] = 0.0
+        elif outcome_norm == "rate_limit":
+            cd = float(
+                cooldown_s
+                if cooldown_s is not None
+                else config.get("account_rate_limit_cooldown_s", DEFAULT_ACCOUNT_COOLDOWN_S)
+            )
+            entry["consecutive_errors"] = int(entry.get("consecutive_errors", 0)) + 1
+            entry["cooldown_until_ts"] = max(float(entry.get("cooldown_until_ts", 0.0)), now + cd)
+        elif outcome_norm == "auth_missing":
+            q_s = float(cooldown_s if cooldown_s is not None else DEFAULT_AUTH_QUARANTINE_S)
+            entry["consecutive_errors"] = int(entry.get("consecutive_errors", 0)) + 1
+            entry["auth_quarantine_until_ts"] = max(
+                float(entry.get("auth_quarantine_until_ts", 0.0)), now + q_s
+            )
+        elif outcome_norm == "upload_stall":
+            u_s = float(cooldown_s if cooldown_s is not None else DEFAULT_UPLOAD_DEGRADED_S)
+            entry["consecutive_errors"] = int(entry.get("consecutive_errors", 0)) + 1
+            entry["upload_degraded_until_ts"] = max(
+                float(entry.get("upload_degraded_until_ts", 0.0)), now + u_s
+            )
+        elif outcome_norm == "timeout":
+            errs = int(entry.get("consecutive_errors", 0)) + 1
+            entry["consecutive_errors"] = errs
+            if errs >= 2:
+                t_cd = float(cooldown_s if cooldown_s is not None else DEFAULT_TIMEOUT_COOLDOWN_S)
+                entry["cooldown_until_ts"] = max(float(entry.get("cooldown_until_ts", 0.0)), now + t_cd)
+        else:
+            entry["consecutive_errors"] = int(entry.get("consecutive_errors", 0)) + 1
+        entry["last_outcome"] = outcome_norm
+        entry["last_outcome_ts"] = now
+        return dict(entry)
+
+    if bridge_root is None:
+        return _apply(_default_account_entry(idx, norm_url))
+
+    def _mutate(state: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+        accounts = state.setdefault("accounts", {})
+        entry = accounts.get(norm_url)
+        if not isinstance(entry, dict):
+            entry = _default_account_entry(idx, norm_url)
+            accounts[norm_url] = entry
+        result = _apply(entry)
+        return result, True
+
+    try:
+        return _with_account_state_lock(bridge_root, _mutate)
+    except OSError:
+        return _apply(_default_account_entry(idx, norm_url))
+
+
+def get_account_pool_status(
+    bridge_root: Optional[Union[str, Path]],
+    *,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Return non-mutating snapshot of all configured Web Gemini account slots."""
+    config = cfg or {}
+    candidates = resolve_account_urls(config)
+    now = time.time()
+    state: Dict[str, Any] = {"accounts": {}}
+
+    if bridge_root is not None:
+        state_path = Path(bridge_root) / "00_STATE" / "account_pool_state.json"
+        if state_path.is_file():
+            try:
+                state = _with_account_state_lock(bridge_root, lambda s: (s, False))
+            except OSError:
+                state = _load_pool_state_unlocked(state_path)
+
+    raw_accounts = state.get("accounts", {}) if isinstance(state, dict) else {}
+    rows: List[Dict[str, Any]] = []
+    healthy_count = 0
+    total_active = 0
+    total_heavy = 0
+
+    for idx, url in candidates:
+        saved = raw_accounts.get(url)
+        entry = dict(saved) if isinstance(saved, dict) else _default_account_entry(idx, url)
+        cd_rem = max(0.0, float(entry.get("cooldown_until_ts", 0.0)) - now)
+        auth_rem = max(0.0, float(entry.get("auth_quarantine_until_ts", 0.0)) - now)
+        up_rem = max(0.0, float(entry.get("upload_degraded_until_ts", 0.0)) - now)
+        if auth_rem > 0:
+            status = "auth_quarantined"
+        elif cd_rem > 0:
+            status = "cooldown"
+        elif up_rem > 0:
+            status = "upload_degraded"
+            healthy_count += 1
+        else:
+            status = "healthy"
+            healthy_count += 1
+        active = int(entry.get("active_leases", 0))
+        heavy = int(entry.get("active_heavy_leases", 0))
+        total_active += active
+        total_heavy += heavy
+        entry["status"] = status
+        entry["cooldown_remaining_s"] = round(cd_rem, 1)
+        entry["auth_quarantine_remaining_s"] = round(auth_rem, 1)
+        entry["upload_degraded_remaining_s"] = round(up_rem, 1)
+        rows.append(entry)
+
+    return {
+        "total_accounts": len(rows),
+        "healthy_accounts": healthy_count,
+        "active_leases": total_active,
+        "active_heavy_leases": total_heavy,
+        "accounts": rows,
+    }
+
+
+def check_http_api_available(cfg: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any]]:
+    """Return True only when api_pool_enabled is truthy and key env var is non-empty."""
+    config = cfg or {}
+    enabled = bool(config.get("api_pool_enabled", False))
+    key_env = str(config.get("api_pool_key_env", "AGY_GEMINI_API_KEY") or "AGY_GEMINI_API_KEY").strip()
+    base_url = str(config.get("api_pool_base_url", "") or "").strip()
+    model = str(config.get("api_pool_model", "gemini-2.5-pro") or "gemini-2.5-pro").strip()
+    key_present = bool(os.environ.get(key_env, "").strip())
+    available = enabled and key_present
+    if not enabled:
+        reason = "api_pool_disabled"
+    elif not key_present:
+        reason = f"missing_env:{key_env}"
+    else:
+        reason = "ready"
+    return available, {
+        "available": available,
+        "enabled": enabled,
+        "key_env": key_env,
+        "key_present": key_present,
+        "base_url": base_url,
+        "model": model,
+        "reason": reason,
+    }
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    if not text or not secret:
+        return text
+    import urllib.parse
+
+    redacted = text.replace(secret, "[REDACTED]")
+    quoted = urllib.parse.quote(secret, safe="")
+    if quoted and quoted != secret:
+        redacted = redacted.replace(quoted, "[REDACTED]")
+    return redacted
+
+
+def relay_via_http_api(
+    prompt: str,
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    timeout_s: float = 120.0,
+) -> str:
+    """Execute prompt via Gemini REST or OpenAI-compatible HTTP API with key redaction."""
+    import urllib.error
+    import urllib.request
+
+    secret = (api_key or "").strip()
+    if not secret:
+        raise RuntimeError("HTTP API relay requires a non-empty api_key")
+
+    target_base = (base_url or "https://generativelanguage.googleapis.com").strip().rstrip("/")
+    is_gemini_rest = (
+        "generativelanguage.googleapis.com" in target_base.lower()
+        or ":generatecontent" in target_base.lower()
+    )
+
+    if is_gemini_rest:
+        if ":generatecontent" in target_base.lower():
+            endpoint = target_base
+        elif "/v1beta" in target_base or "/v1" in target_base:
+            endpoint = f"{target_base}/models/{model}:generateContent"
+        else:
+            endpoint = f"{target_base}/v1beta/models/{model}:generateContent"
+        payload = {"contents": [{"parts": [{"text": prompt}]}]}
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": secret,
+        }
+    else:
+        if target_base.endswith("/chat/completions"):
+            endpoint = target_base
+        elif target_base.endswith("/v1"):
+            endpoint = f"{target_base}/chat/completions"
+        else:
+            endpoint = f"{target_base}/v1/chat/completions"
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {secret}",
+        }
+
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+            raw_body = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        err_detail = ""
+        try:
+            err_detail = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        msg = _redact_secret(f"HTTP API error {exc.code}: {err_detail or exc.reason}", secret)
+        raise RuntimeError(msg) from None
+    except Exception as exc:
+        msg = _redact_secret(f"HTTP API request failed ({type(exc).__name__}): {exc}", secret)
+        raise RuntimeError(msg) from None
+
+    try:
+        parsed = json.loads(raw_body)
+    except ValueError as exc:
+        raise RuntimeError(_redact_secret(f"HTTP API returned invalid JSON: {exc}", secret)) from None
+
+    if is_gemini_rest:
+        candidates = parsed.get("candidates") or []
+        if not candidates:
+            raise RuntimeError("Gemini HTTP API returned no candidates")
+        parts = ((candidates[0].get("content") or {}).get("parts")) or []
+        text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
+    else:
+        choices = parsed.get("choices") or []
+        if not choices:
+            raise RuntimeError("OpenAI-compatible HTTP API returned no choices")
+        msg_obj = choices[0].get("message") or {}
+        text = str(msg_obj.get("content", "")).strip()
+
+    if not text:
+        raise RuntimeError("HTTP API returned empty text response")
+    return text
+
+
+def build_model_cascade(
+    primary_model: str,
+    primary_thinking: str,
+    *,
+    task_type: str = "research",
+    has_files_or_diff: bool = False,
+    prompt_chars: int = 0,
+    local_healthy: bool = False,
+    api_available: bool = False,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> List[Tuple[str, str, str]]:
+    """Build deduplicated ordered fallback cascade of (pool, model, thinking)."""
+    config = cfg or {}
+    cascade_enabled = bool(config.get("model_cascade_enabled", True))
+    allow_local_heavy = bool(config.get("allow_local_heavy_fallback", False))
+    local_model = str(config.get("local_llm_model", DEFAULT_LOCAL_LLM_MODEL) or DEFAULT_LOCAL_LLM_MODEL)
+    local_max_chars = int(config.get("local_llm_max_chars", DEFAULT_LOCAL_LLM_MAX_CHARS))
+    api_model = str(config.get("api_pool_model", "gemini-2.5-pro") or "gemini-2.5-pro")
+    task_norm = (task_type or "research").strip().lower()
+
+    pm_norm = (primary_model or "4 Hydrogen").strip()
+    pm_low = pm_norm.lower()
+    pt_norm = (primary_thinking or "High").strip()
+
+    if pm_low in _EXPLICIT_LOCAL_MODELS or pm_low == local_model.lower():
+        primary_pool = "local-llm"
+        primary_entry = ("local-llm", local_model if pm_low in ("local", "local-llm") else pm_norm, pt_norm or "Low")
+    elif pm_low.startswith("gemini-") and api_available:
+        primary_pool = "http-api"
+        primary_entry = ("http-api", pm_norm, pt_norm)
+    else:
+        primary_pool = "web-gemini"
+        primary_entry = ("web-gemini", pm_norm, pt_norm)
+
+    raw_cascade: List[Tuple[str, str, str]] = [primary_entry]
+    if not cascade_enabled:
+        return raw_cascade
+
+    local_ok_for_fallback = (
+        local_healthy
+        and not has_files_or_diff
+        and prompt_chars <= local_max_chars
+        and (allow_local_heavy or task_norm not in _HEAVY_TASK_TYPES)
+    )
+
+    if primary_pool == "local-llm":
+        raw_cascade.extend(
+            [
+                ("web-gemini", str(config.get("default_everyday_model", "4 Hydrogen")), str(config.get("default_everyday_thinking", "High"))),
+                ("web-gemini", "4 Carbon", "High"),
+                ("web-gemini", "Pro", "High"),
+                ("web-gemini", "Fast", "Low"),
+            ]
+        )
+        if api_available:
+            raw_cascade.append(("http-api", api_model, "High"))
+    elif primary_pool == "http-api":
+        raw_cascade.extend(
+            [
+                ("web-gemini", "4 Hydrogen", "High"),
+                ("web-gemini", "4 Carbon", "High"),
+                ("web-gemini", "Pro", "High"),
+            ]
+        )
+        if local_ok_for_fallback:
+            raw_cascade.append(("local-llm", local_model, "Low"))
+    else:
+        web_order = list(_CASCADE_WEB_MODELS)
+        start_idx = next(
+            (i for i, (m_name, _) in enumerate(web_order) if m_name.lower() == pm_low),
+            None,
+        )
+        if start_idx is not None:
+            for m_name, m_think in web_order[start_idx + 1 :]:
+                raw_cascade.append(("web-gemini", m_name, m_think))
+        else:
+            for m_name, m_think in web_order:
+                raw_cascade.append(("web-gemini", m_name, m_think))
+        if api_available:
+            raw_cascade.append(("http-api", api_model, "High"))
+        if local_ok_for_fallback:
+            raw_cascade.append(("local-llm", local_model, "Low"))
+
+    deduped: List[Tuple[str, str, str]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for pool_name, m_name, t_level in raw_cascade:
+        key = (pool_name, m_name.strip().lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append((pool_name, m_name, t_level))
+    return deduped
+
+
+def _pick_healthy_accounts(
+    bridge_root: Optional[Union[str, Path]],
+    cfg: Dict[str, Any],
+    *,
+    has_attachments: bool,
+) -> List[Tuple[Optional[int], str]]:
+    """Select healthy accounts ordered by lowest active load without mutating leases."""
+    status = get_account_pool_status(bridge_root, cfg=cfg)
+    rows = status.get("accounts") or []
+    clean: List[Tuple[Tuple[int, int, int, int], Optional[int], str]] = []
+    degraded: List[Tuple[Tuple[int, int, int, int], Optional[int], str]] = []
+    for order_idx, row in enumerate(rows):
+        st = row.get("status", "healthy")
+        if st in ("auth_quarantined", "cooldown"):
+            continue
+        key = (
+            int(row.get("active_leases", 0)),
+            int(row.get("active_heavy_leases", 0)),
+            int(row.get("total_leases", 0)),
+            order_idx,
+        )
+        pair = (row.get("account_index"), str(row.get("account_url", DEFAULT_GEMINI_URL)))
+        if has_attachments and st == "upload_degraded":
+            degraded.append((key, pair[0], pair[1]))
+        else:
+            clean.append((key, pair[0], pair[1]))
+    chosen = clean if clean else degraded
+    if not chosen:
+        return resolve_account_urls(cfg)
+    chosen.sort(key=lambda item: item[0])
+    return [(item[1], item[2]) for item in chosen]
+
+
+def select_execution_plan(
+    *,
+    prompt: str,
+    task_type: str = "research",
+    files: Optional[Sequence[str]] = None,
+    diff: bool = False,
+    total_attachment_bytes: int = 0,
+    model: Optional[str] = None,
+    thinking: Optional[str] = None,
+    mode: str = "auto",
+    source: str = "cli",
+    bridge_root: Optional[Union[str, Path]] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    allow_live_probe: bool = True,
+) -> ExecutionPlan:
+    """Select primary RouteTarget, fallback cascade, and payload policies."""
+    config = cfg or {}
+    files_list = list(files) if files else []
+    has_files_or_diff = bool(files_list or diff)
+    prompt_text = prompt or ""
+    prompt_chars = len(prompt_text)
+    task_norm = (task_type or "research").strip().lower()
+    mode_norm = (mode or "auto").strip().lower()
+
+    inline_max_bytes = int(config.get("inline_payload_max_bytes", DEFAULT_INLINE_PAYLOAD_MAX_BYTES))
+    reingest_max_chars = int(config.get("reingest_max_chars", DEFAULT_REINGEST_MAX_CHARS))
+    local_model = str(config.get("local_llm_model", DEFAULT_LOCAL_LLM_MODEL) or DEFAULT_LOCAL_LLM_MODEL)
+    local_url = str(config.get("local_llm_url", DEFAULT_LOCAL_LLM_URL) or DEFAULT_LOCAL_LLM_URL)
+    local_ttl = float(config.get("local_llm_health_ttl_s", DEFAULT_LOCAL_HEALTH_TTL_S))
+
+    if not has_files_or_diff and total_attachment_bytes <= 0:
+        attachment_mode = "none"
+    elif total_attachment_bytes <= inline_max_bytes:
+        attachment_mode = "all-inline"
+    else:
+        attachment_mode = "hybrid-single-bundle"
+
+    if task_norm in _HEAVY_TASK_TYPES:
+        default_model = str(config.get("default_heavy_model", "4 Neon"))
+        default_thinking = str(config.get("default_heavy_thinking", "XHigh"))
+    elif task_norm in _EXECUTION_TASK_TYPES:
+        default_model = str(config.get("default_execution_model", "4 Hydrogen"))
+        default_thinking = str(config.get("default_execution_thinking", "High"))
+    else:
+        default_model = str(config.get("default_everyday_model", "4 Hydrogen"))
+        default_thinking = str(config.get("default_everyday_thinking", "High"))
+
+    chosen_model = (model or default_model).strip()
+    chosen_thinking = (thinking or default_thinking).strip()
+
+    eligible_local, elig_reason = is_local_llm_eligible(
+        prompt_text,
+        task_type=task_norm,
+        files=files_list,
+        diff=diff,
+        explicit_model=model,
+        cfg=config,
+    )
+    need_local_probe = (
+        mode_norm == "local-llm"
+        or eligible_local
+        or bool(config.get("model_cascade_enabled", True))
+    )
+    local_healthy = False
+    if need_local_probe:
+        local_healthy, _ = probe_local_llm_cached(
+            local_url,
+            ttl_s=local_ttl,
+            allow_live_probe=allow_live_probe,
+        )
+
+    api_available, api_info = check_http_api_available(config)
+    healthy_accounts = _pick_healthy_accounts(
+        bridge_root,
+        config,
+        has_attachments=(attachment_mode == "hybrid-single-bundle"),
+    )
+    primary_acct_idx, primary_acct_url = healthy_accounts[0]
+
+    def _timeout_for(pool_name: str) -> int:
+        if pool_name == "local-llm":
+            return 30
+        if pool_name == "http-api":
+            return 120
+        return 240 if task_norm in _HEAVY_TASK_TYPES else 180
+
+    if mode_norm == "local-llm":
+        eff_model = local_model if chosen_model.lower() in ("", "local", "local-llm", default_model.lower()) else chosen_model
+        primary = RouteTarget(
+            pool="local-llm",
+            channel="local-llm",
+            model=eff_model,
+            thinking="Low",
+            account_url=None,
+            account_index=None,
+            timeout_s=_timeout_for("local-llm"),
+            inline_max_bytes=inline_max_bytes,
+        )
+        reason = f"explicit_mode_local_llm:{source}"
+    elif mode_norm == "http-api":
+        eff_model = model.strip() if model else str(api_info.get("model", "gemini-2.5-pro"))
+        primary = RouteTarget(
+            pool="http-api",
+            channel="http-api",
+            model=eff_model,
+            thinking=chosen_thinking,
+            account_url=None,
+            account_index=None,
+            timeout_s=_timeout_for("http-api"),
+            inline_max_bytes=inline_max_bytes,
+        )
+        reason = f"explicit_mode_http_api:{source}"
+    elif mode_norm in ("browser-harness", "cdp", "ego-browser", "bundle"):
+        primary = RouteTarget(
+            pool="web-gemini",
+            channel=mode_norm,
+            model=chosen_model,
+            thinking=chosen_thinking,
+            account_url=primary_acct_url,
+            account_index=primary_acct_idx,
+            timeout_s=_timeout_for("web-gemini"),
+            inline_max_bytes=inline_max_bytes,
+        )
+        reason = f"explicit_mode_{mode_norm}:{source}"
+    elif eligible_local and local_healthy:
+        eff_model = local_model if (not model or model.strip().lower() in _EXPLICIT_LOCAL_MODELS) else model.strip()
+        primary = RouteTarget(
+            pool="local-llm",
+            channel="local-llm",
+            model=eff_model,
+            thinking="Low",
+            account_url=None,
+            account_index=None,
+            timeout_s=_timeout_for("local-llm"),
+            inline_max_bytes=inline_max_bytes,
+        )
+        reason = f"auto_local_llm:{elig_reason}"
+    elif api_available and bool(config.get("prefer_http_api", False)):
+        eff_model = model.strip() if model else str(api_info.get("model", "gemini-2.5-pro"))
+        primary = RouteTarget(
+            pool="http-api",
+            channel="http-api",
+            model=eff_model,
+            thinking=chosen_thinking,
+            account_url=None,
+            account_index=None,
+            timeout_s=_timeout_for("http-api"),
+            inline_max_bytes=inline_max_bytes,
+        )
+        reason = f"auto_http_api:{source}"
+    else:
+        primary = RouteTarget(
+            pool="web-gemini",
+            channel="auto",
+            model=chosen_model,
+            thinking=chosen_thinking,
+            account_url=primary_acct_url,
+            account_index=primary_acct_idx,
+            timeout_s=_timeout_for("web-gemini"),
+            inline_max_bytes=inline_max_bytes,
+        )
+        reason = f"auto_web_gemini:{elig_reason}"
+
+    cascade = build_model_cascade(
+        primary.model,
+        primary.thinking,
+        task_type=task_norm,
+        has_files_or_diff=has_files_or_diff,
+        prompt_chars=prompt_chars,
+        local_healthy=local_healthy,
+        api_available=api_available,
+        cfg=config,
+    )
+
+    fallbacks: List[RouteTarget] = []
+    if primary.pool == "web-gemini" and len(healthy_accounts) > 1:
+        for alt_idx, alt_url in healthy_accounts[1:]:
+            fallbacks.append(
+                RouteTarget(
+                    pool="web-gemini",
+                    channel=primary.channel,
+                    model=primary.model,
+                    thinking=primary.thinking,
+                    account_url=alt_url,
+                    account_index=alt_idx,
+                    timeout_s=_timeout_for("web-gemini"),
+                    inline_max_bytes=inline_max_bytes,
+                )
+            )
+
+    for c_pool, c_model, c_thinking in cascade[1:]:
+        if c_pool == "web-gemini":
+            acct_idx, acct_url = primary_acct_idx, primary_acct_url
+            ch = "auto" if mode_norm == "auto" else mode_norm
+        else:
+            acct_idx, acct_url = None, None
+            ch = c_pool
+        fallbacks.append(
+            RouteTarget(
+                pool=c_pool,
+                channel=ch,
+                model=c_model,
+                thinking=c_thinking,
+                account_url=acct_url,
+                account_index=acct_idx,
+                timeout_s=_timeout_for(c_pool),
+                inline_max_bytes=inline_max_bytes,
+            )
+        )
+
+    return ExecutionPlan(
+        primary=primary,
+        fallbacks=tuple(fallbacks),
+        attachment_mode=attachment_mode,
+        reingest_max_chars=reingest_max_chars,
+        reason=reason,
+    )
