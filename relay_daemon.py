@@ -34,7 +34,7 @@ if _THIS_DIR not in sys.path:
 import network_profile  # noqa: E402
 import web_relay  # noqa: E402
 
-DAEMON_VERSION = "3.0.0"
+DAEMON_VERSION = "3.1.0"
 TASK_SPACE_NAME = "agy-bridge-warm-pool"
 DEFAULT_RUNTIME_DIR = Path("~/.local/share/agy-gemini-bridge")
 DEFAULT_RELAY_SOCK = DEFAULT_RUNTIME_DIR / "relay.sock"
@@ -463,9 +463,13 @@ async function gotoGemini(page, url) {
   }
 }
 
-async function waitReady(page, maxWaitMs = 45000) {
-  const deadline = Date.now() + maxWaitMs;
+async function waitReady(page, maxWaitMs = 35000) {
+  const envTimeoutSec = Number(process.env.AGY_BRIDGE_READY_TIMEOUT_S || "");
+  const effectiveWaitMs = Number.isFinite(envTimeoutSec) && envTimeoutSec > 0 ? envTimeoutSec * 1000 : maxWaitMs;
+  const waitStartedAt = Date.now();
+  const deadline = waitStartedAt + effectiveWaitMs;
   let boxFirstSeenAt = 0;
+  let reloaded = false;
   while (Date.now() < deadline) {
     const auth = await checkAuth(page);
     if (auth) return { ok: false, reason: auth };
@@ -473,7 +477,7 @@ async function waitReady(page, maxWaitMs = 45000) {
       const box = document.querySelector(
         'rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]'
       );
-      let modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+      let modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]');
       if (!modeBtn) {
         const btns = Array.from(document.querySelectorAll("button"));
         modeBtn =
@@ -488,28 +492,62 @@ async function waitReady(page, maxWaitMs = 45000) {
       const modeVis = Boolean(
         modeBtn && modeBtn.getBoundingClientRect().width > 0 && modeBtn.getBoundingClientRect().height > 0
       );
-      return { boxVis, modeVis };
+      return {
+        boxVis,
+        modeVis,
+        readyState: document.readyState || "",
+        textLen: ((document.body && document.body.innerText) || "").trim().length,
+      };
     });
     if (state.boxVis && state.modeVis) return { ok: true, reason: "" };
     if (state.boxVis) {
       if (!boxFirstSeenAt) boxFirstSeenAt = Date.now();
-      else if (Date.now() - boxFirstSeenAt >= 18000) {
+      else if (Date.now() - boxFirstSeenAt >= 2000) {
         return { ok: true, reason: "box_ready_mode_picker_deferred" };
+      }
+    } else {
+      boxFirstSeenAt = 0;
+      if (
+        !reloaded &&
+        Date.now() - waitStartedAt >= 15000 &&
+        (state.readyState !== "complete" || state.textLen < 40)
+      ) {
+        reloaded = true;
+        await page.reload({ waitUntil: "commit", timeout: 15000 }).catch(() =>
+          page.evaluate(() => location.reload()).catch(() => {})
+        );
+        await page.waitForTimeout(500);
+        continue;
       }
     }
     await page.waitForTimeout(150);
   }
   const auth = await checkAuth(page);
   if (auth) return { ok: false, reason: auth };
-  const signinVis = await page.evaluate(() => {
+  const diag = await page.evaluate(() => {
     const els = Array.from(document.querySelectorAll('a[href*="accounts.google.com"], button, a'));
-    return els.some((el) => {
+    const signinVis = els.some((el) => {
       const t = (el.innerText || "").trim().toLowerCase();
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0 && (t === "sign in" || t === "登录");
     });
+    const box = document.querySelector(
+      'rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]'
+    );
+    const modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]');
+    return {
+      signinVis,
+      url: (location.href || "").slice(0, 120),
+      readyState: document.readyState || "unknown",
+      hasBox: Boolean(box),
+      hasModeBtn: Boolean(modeBtn),
+    };
   });
-  return { ok: false, reason: signinVis ? "signin_required" : "timeout_waiting_for_gemini_ready" };
+  if (diag.signinVis) return { ok: false, reason: "signin_required" };
+  return {
+    ok: false,
+    reason: `timeout_waiting_for_gemini_ready(url=${diag.url},readyState=${diag.readyState},hasBox=${diag.hasBox},hasModeBtn=${diag.hasModeBtn})`,
+  };
 }
 
 function isCustomGemUrl(url) {
