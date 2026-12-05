@@ -33,6 +33,8 @@ def _isolate_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guard_cfg: di
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("AGY_BRIDGE_TELEMETRY_DIR", str(tmp_path / "telemetry"))
     monkeypatch.setenv("AGY_BRIDGE_LOCAL_HEALTH_CACHE", str(tmp_path / "local_llm_health.json"))
+    monkeypatch.setenv("AGY_BRIDGE_RELAY_SOCK", str(tmp_path / "relay.sock"))
+    monkeypatch.setenv("AGY_GUARD_CACHE_DIR", str(tmp_path / "guard_cache"))
     monkeypatch.delenv("AGY_BRIDGE_LOCAL_LLM_AUTO", raising=False)
     monkeypatch.delenv("AGY_BRIDGE_BROWSER_POLICY", raising=False)
     monkeypatch.delenv("AGY_BRIDGE_NO_LAUNCH", raising=False)
@@ -45,6 +47,15 @@ def _run_cli(argv: list[str]) -> dict:
         rc = bridge.main(argv)
     assert rc == 0, f"CLI failed ({rc}): {argv}"
     return json.loads(buf.getvalue())
+
+
+def _run_cli_err(argv: list[str]) -> dict:
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with mock.patch.object(sys, "stdout", out_buf), mock.patch.object(sys, "stderr", err_buf):
+        rc = bridge.main(argv)
+    assert rc != 0, f"Expected CLI failure for {argv}, got rc=0"
+    return json.loads(err_buf.getvalue())
 
 
 def test_default_inline_transport_bytes_48kib_and_bundle_plan_all_inline(
@@ -137,6 +148,26 @@ def test_plan_bundle_attachments_hybrid_single_bundle_over_48kib(tmp_path: Path)
     assert "module_one.py" in bundle_txt
     assert "module_two.py" in bundle_txt
     assert "[BEGIN INLINE ATTACHMENT: config.json]" in plan.inline_text
+
+
+def test_plan_bundle_attachments_exact_48kib_boundary(tmp_path: Path) -> None:
+    wrapper_overhead = len(
+        "[BEGIN INLINE ATTACHMENT: bound.txt]\n\n[END INLINE ATTACHMENT: bound.txt]".encode("utf-8")
+    )
+    bound_file = tmp_path / "bound.txt"
+
+    bound_file.write_text("a" * (49151 - wrapper_overhead), encoding="utf-8")
+    plan_under = bridge.plan_bundle_attachments([bound_file], extra_text="", task_id="t_b_under")
+    assert plan_under.total_bytes == 49151
+    assert plan_under.mode == "all-inline"
+    assert plan_under.upload_files == []
+
+    bound_file.write_text("a" * (49153 - wrapper_overhead), encoding="utf-8")
+    plan_over = bridge.plan_bundle_attachments(
+        [bound_file], extra_text="", bundle_dir=tmp_path / "bundles", task_id="t_b_over"
+    )
+    assert plan_over.mode == "hybrid-single-bundle"
+    assert len(plan_over.upload_files) == 1
 
 
 def test_plan_bundle_attachments_binary_safety_and_security_exclusion(tmp_path: Path) -> None:
@@ -332,6 +363,86 @@ def test_multi_account_rate_limit_failover_and_model_cascade(
     assert res2["selected_model"] == "4 Carbon"
     assert res2["cascade_hops"] == 1
 
+    # 3) All accounts exhausted (both u/0 and u/1 raise 429) -> rate_limit recorded for both + clean BridgeError,
+    # and automatic http-api fallback when enabled.
+    exhausted_outcomes: list[tuple[str, str, str]] = []
+    exhausted_releases: list[tuple[str, str | None]] = []
+
+    def fake_acquire_v2(_root, *, is_heavy=False, has_attachments=False, cfg=None, exclude_urls=(), model=""):
+        del is_heavy, has_attachments, cfg, model
+        for idx, url in ((0, "https://gemini.google.com/u/0/app"), (1, "https://gemini.google.com/u/1/app")):
+            if url not in exclude_urls:
+                return {"account_index": idx, "account_url": url, "lease_id": f"lease-v2-{idx}"}
+        return None
+
+    def fake_release_v2(_root, url, *, is_heavy=False, lease_id=None):
+        del is_heavy
+        exhausted_releases.append((url, lease_id))
+
+    def fake_outcome_v2(_root, url, *, outcome="ok", cooldown_s=None, cfg=None, model=""):
+        del cooldown_s, cfg
+        exhausted_outcomes.append((url, outcome, model))
+        return {"url": url, "outcome": outcome, "model": model}
+
+    def always_429(**kwargs):
+        del kwargs
+        raise web_relay.WebRelayError("HTTP 429 Too Many Requests")
+
+    fake_router_closed = types.SimpleNamespace(
+        resolve_account_urls=lambda cfg=None: [
+            (0, "https://gemini.google.com/u/0/app"),
+            (1, "https://gemini.google.com/u/1/app"),
+        ],
+        acquire_web_account_lease=fake_acquire_v2,
+        release_web_account_lease=fake_release_v2,
+        record_account_outcome=fake_outcome_v2,
+        check_http_api_available=lambda cfg=None: (False, {}),
+        build_model_cascade=lambda m, t, **kw: [("web", m, t), ("web", "4 Carbon", t)],
+        is_local_llm_eligible=lambda *a, **kw: (False, "disabled"),
+        probe_local_llm_cached=lambda *a, **kw: (False, {}),
+    )
+    with mock.patch.object(bridge, "pool_router", fake_router_closed), mock.patch.object(
+        bridge.web_relay, "is_browser_harness_available", return_value=True
+    ), mock.patch.object(bridge.web_relay, "relay_via_browser_harness", side_effect=always_429):
+        err_res = _run_cli_err([
+            "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--mode", "browser-harness", "--model", "4 Neon", "All exhausted",
+        ])
+        assert err_res["status"] == "ERROR"
+        assert "429" in err_res["error"]
+
+    assert ("https://gemini.google.com/u/0/app", "rate_limit", "4 Neon") in exhausted_outcomes
+    assert ("https://gemini.google.com/u/1/app", "rate_limit", "4 Neon") in exhausted_outcomes
+    assert ("https://gemini.google.com/u/0/app", "lease-v2-0") in exhausted_releases
+    assert ("https://gemini.google.com/u/1/app", "lease-v2-1") in exhausted_releases
+
+    # With http-api enabled in auto mode, exhaustion falls back cleanly to http-api
+    monkeypatch.setenv("AGY_GEMINI_API_KEY", "test-ephemeral-key-not-real")
+    fake_router_api = types.SimpleNamespace(
+        resolve_account_urls=fake_router_closed.resolve_account_urls,
+        acquire_web_account_lease=fake_acquire_v2,
+        release_web_account_lease=fake_release_v2,
+        record_account_outcome=fake_outcome_v2,
+        check_http_api_available=lambda cfg=None: (
+            True,
+            {"enabled": True, "has_key": True, "key_env": "AGY_GEMINI_API_KEY", "base_url": "https://api.example.invalid", "model": "gemini-2.5-pro"},
+        ),
+        relay_via_http_api=lambda prompt, **kw: "API fallback after 429.",
+        build_model_cascade=lambda m, t, **kw: [("web", m, t), ("http-api", "gemini-2.5-pro", "High")],
+        is_local_llm_eligible=lambda *a, **kw: (False, "disabled"),
+        probe_local_llm_cached=lambda *a, **kw: (False, {}),
+    )
+    with mock.patch.object(bridge, "pool_router", fake_router_api), mock.patch.object(
+        bridge.web_relay, "is_browser_harness_available", return_value=True
+    ), mock.patch.object(bridge.web_relay, "relay_via_browser_harness", side_effect=always_429):
+        res_api_fb = _run_cli([
+            "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--mode", "auto", "--model", "4 Neon", "Exhausted fallback to API",
+        ])
+    assert res_api_fb["mode"] == "http-api"
+    assert res_api_fb["fallback_used"] is True
+    assert "API fallback after 429." in res_api_fb["result_md"]
+
 
 def test_upload_stall_fast_fail_s(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _isolate_home(tmp_path, monkeypatch)
@@ -449,6 +560,7 @@ def test_presets_pools_cli_compact_reingest_and_http_api(
     assert res_comp["preset"] == "wish-audit"
     assert res_comp["compact"] is True
     assert res_comp["reingest_saved_chars"] > 0
+    assert str(res_comp["outbox_path"]) in res_comp["result_md"]
     assert len(res_comp["result_md"]) < len(long_body)
     outbox_full = Path(res_comp["outbox_path"]).read_text(encoding="utf-8")
     assert "Detailed finding line." in outbox_full
@@ -499,3 +611,232 @@ def test_wait_response_event_driven_post_loop_requires_not_has_spinner() -> None
     )
     assert pat.search(ego_js), "web_relay waitResponseEventDriven post-loop check must require !p.stopActive && !p.hasSpinner"
     assert pat.search(daemon_js), "relay_daemon waitResponseEventDriven post-loop check must require !p.stopActive && !p.hasSpinner"
+
+
+def test_browser_harness_daemon_failover_cdp_http_api_local_llm_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_home(tmp_path, monkeypatch, guard_cfg={"mode": "hybrid", "local_llm_auto": True})
+    root = tmp_path / "bridge_work"
+    _run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+
+    # 1) daemon startup failure -> automatic direct CDP failover
+    cdp_calls: list[dict] = []
+
+    def fake_cdp_relay(**kwargs):
+        cdp_calls.append(kwargs)
+        return f"# Result: {kwargs['task_id']}\n\nRecovered via CDP.\n", {
+            "selected_model": kwargs.get("model", "4 Neon"),
+            "latency_s": 0.15,
+            "fallback_used": False,
+        }
+
+    with mock.patch.object(bridge, "pool_router", None), mock.patch.object(
+        bridge, "_is_local_llm_reachable", return_value=False
+    ), mock.patch.object(
+        bridge.web_relay, "is_browser_harness_available", return_value=True
+    ), mock.patch.object(
+        bridge.web_relay,
+        "relay_via_browser_harness",
+        side_effect=web_relay.WebRelayError("browser-harness: daemon default didn't come up"),
+    ), mock.patch.object(bridge, "_playwright_available", return_value=True), mock.patch.object(
+        bridge, "_probe_cdp_reachable", return_value=True
+    ), mock.patch.object(bridge, "_relay_via_cdp", side_effect=fake_cdp_relay):
+        res_cdp = _run_cli([
+            "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--mode", "auto", "Test daemon failover to cdp",
+        ])
+
+    assert len(cdp_calls) == 1
+    assert res_cdp["mode"] == "cdp"
+    assert res_cdp["channel"] == "cdp"
+    assert res_cdp["channel_failover_from"] == "browser-harness"
+    assert res_cdp["fallback_used"] is True
+    assert "Recovered via CDP." in res_cdp["result_md"]
+
+    # 2) Runtime.evaluate timed out waiting for the daemon + CDP unavailable -> http-api failover
+    monkeypatch.setenv("AGY_GEMINI_API_KEY", "test-ephemeral-key-not-real")
+    _isolate_home(
+        tmp_path,
+        monkeypatch,
+        guard_cfg={"api_pool_enabled": True, "api_pool_key_env": "AGY_GEMINI_API_KEY"},
+    )
+    fake_api_router = types.SimpleNamespace(
+        check_http_api_available=lambda cfg=None: (
+            True,
+            {"enabled": True, "has_key": True, "key_env": "AGY_GEMINI_API_KEY", "base_url": "https://api.example.invalid", "model": "gemini-2.5-pro"},
+        ),
+        relay_via_http_api=lambda prompt, **kw: "Recovered via HTTP API.",
+        build_model_cascade=lambda m, t, **kw: [("web-gemini", m, t)],
+        is_local_llm_eligible=lambda *a, **kw: (False, "disabled"),
+        probe_local_llm_cached=lambda *a, **kw: (False, {}),
+    )
+    with mock.patch.object(bridge, "pool_router", fake_api_router), mock.patch.object(
+        bridge.web_relay, "is_browser_harness_available", return_value=True
+    ), mock.patch.object(
+        bridge.web_relay,
+        "relay_via_browser_harness",
+        side_effect=web_relay.WebRelayTimeoutError(
+            "Runtime.evaluate timed out waiting for the daemon", task_id="t_daemon_to"
+        ),
+    ), mock.patch.object(bridge, "_playwright_available", return_value=False):
+        res_api = _run_cli([
+            "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--mode", "browser-harness", "Test daemon failover to http-api",
+        ])
+
+    assert res_api["mode"] == "http-api"
+    assert res_api["channel"] == "http-api"
+    assert res_api["channel_failover_from"] == "browser-harness"
+    assert "Recovered via HTTP API." in res_api["result_md"]
+
+    # 3) CDP fails + http-api disabled + no attachments -> local-llm failover
+    _isolate_home(tmp_path, monkeypatch, guard_cfg={"mode": "hybrid", "local_llm_auto": True, "api_pool_enabled": False})
+    with mock.patch.object(bridge, "pool_router", None), mock.patch.object(
+        bridge.web_relay, "is_browser_harness_available", return_value=True
+    ), mock.patch.object(
+        bridge.web_relay,
+        "relay_via_browser_harness",
+        side_effect=web_relay.WebRelayError("connection refused on daemon socket"),
+    ), mock.patch.object(bridge, "_playwright_available", return_value=True), mock.patch.object(
+        bridge, "_probe_cdp_reachable", return_value=True
+    ), mock.patch.object(
+        bridge, "_relay_via_cdp", side_effect=bridge.BridgeError("cdp connect failed")
+    ), mock.patch.object(
+        bridge, "_is_local_llm_reachable", return_value=True
+    ), mock.patch.object(
+        bridge, "_relay_via_local_llm", return_value="# Result: local\n\nRecovered via local-llm.\n"
+    ):
+        res_loc = _run_cli([
+            "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--mode", "browser-harness", "Short local fallback question",
+        ])
+
+    assert res_loc["mode"] == "local-llm"
+    assert res_loc["channel"] == "local-llm"
+    assert res_loc["channel_failover_from"] == "browser-harness"
+    assert "Recovered via local-llm." in res_loc["result_md"]
+
+    # 4) Fail-closed when all fallback channels fail or are unavailable
+    with mock.patch.object(bridge, "pool_router", None), mock.patch.object(
+        bridge.web_relay, "is_browser_harness_available", return_value=True
+    ), mock.patch.object(
+        bridge.web_relay,
+        "relay_via_browser_harness",
+        side_effect=web_relay.WebRelayError("browser-harness relay failed: socket closed"),
+    ), mock.patch.object(bridge, "_playwright_available", return_value=True), mock.patch.object(
+        bridge, "_probe_cdp_reachable", return_value=True
+    ), mock.patch.object(
+        bridge, "_relay_via_cdp", side_effect=bridge.BridgeError("cdp target crashed")
+    ), mock.patch.object(bridge, "_is_local_llm_reachable", return_value=False):
+        err_closed = _run_cli_err([
+            "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--mode", "browser-harness", "Fail closed check",
+        ])
+        assert err_closed["status"] == "ERROR"
+        assert "socket closed" in err_closed["error"]
+        assert "cdp target crashed" in err_closed["error"]
+
+
+def test_response_cache_hit_and_no_cache_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_home(tmp_path, monkeypatch, guard_cfg={"response_cache_ttl_s": 900})
+    root = tmp_path / "bridge_work"
+    _run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+
+    cache_store: dict[str, dict] = {}
+    harness_calls: list[dict] = []
+
+    def fake_compute_key(prompt, *, files_digest="", task_type="research", model_tier="", preset=""):
+        return f"key:{task_type}:{model_tier}:{preset}:{files_digest}:{prompt}"
+
+    def fake_lookup(_root, key, *, ttl_s=900.0):
+        del _root, ttl_s
+        return cache_store.get(key)
+
+    def fake_store(_root, key, *, result_md, meta=None, ttl_s=900.0, max_entries=64):
+        del _root, ttl_s, max_entries
+        cache_store[key] = {"result_md": result_md, "meta": dict(meta or {})}
+        return tmp_path / "cache_entry.json"
+
+    fake_cache_router = types.SimpleNamespace(
+        compute_response_cache_key=fake_compute_key,
+        lookup_response_cache=fake_lookup,
+        store_response_cache=fake_store,
+        resolve_account_urls=lambda cfg=None: [(None, bridge.DEFAULT_GEMINI_APP_URL)],
+        check_http_api_available=lambda cfg=None: (False, {}),
+        build_model_cascade=lambda m, t, **kw: [("web-gemini", m, t)],
+        is_local_llm_eligible=lambda *a, **kw: (False, "disabled"),
+        probe_local_llm_cached=lambda *a, **kw: (False, {}),
+    )
+
+    def fake_harness(**kwargs):
+        harness_calls.append(kwargs)
+        return {
+            "result_md": f"# Result: {kwargs['task_id']}\n\nLive answer #{len(harness_calls)}.\n",
+            "selected_model": "4 Neon",
+            "fallback_used": False,
+            "latency_s": 0.25,
+        }
+
+    with mock.patch.object(bridge, "pool_router", fake_cache_router), mock.patch.object(
+        bridge.web_relay, "is_browser_harness_available", return_value=True
+    ), mock.patch.object(bridge.web_relay, "relay_via_browser_harness", side_effect=fake_harness):
+        res1 = _run_cli([
+            "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--mode", "browser-harness", "Explain cache invariance",
+        ])
+        assert res1["response_cache_hit"] is False
+        assert len(harness_calls) == 1
+
+        # Second identical run hits response-cache with 0 harness calls and elapsed_ms == 0
+        res2 = _run_cli([
+            "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--mode", "browser-harness", "Explain   cache   invariance",
+        ])
+        assert res2["channel"] == "response-cache"
+        assert res2["mode"] == "response-cache"
+        assert res2["response_cache_hit"] is True
+        assert res2["elapsed_ms"] == 0
+        assert len(harness_calls) == 1
+        outbox_cached = Path(res2["outbox_path"]).read_text(encoding="utf-8")
+        archive_cached = Path(res2["result_path"]).read_text(encoding="utf-8")
+        assert "Live answer #1." in outbox_cached
+        assert archive_cached == outbox_cached
+
+        # --no-cache bypasses cache and invokes live harness again
+        res3 = _run_cli([
+            "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--mode", "browser-harness", "--no-cache", "Explain cache invariance",
+        ])
+        assert res3["response_cache_hit"] is False
+        assert len(harness_calls) == 2
+        assert "Live answer #2." in res3["result_md"]
+
+    # Also verify `relay --no-cache` parser flag and cmd_relay browser-harness->cdp failover
+    pack_res = _run_cli([
+        "pack", "--bridge-root", str(root), "--no-sync", "--synthetic",
+        "--type", "research", "--title", "Relay failover",
+        "--instructions", "Verify relay daemon failover",
+    ])
+    tid = pack_res["taskId"]
+    with mock.patch.object(bridge, "pool_router", None), mock.patch.object(
+        bridge.web_relay, "is_browser_harness_available", return_value=True
+    ), mock.patch.object(
+        bridge.web_relay,
+        "relay_via_browser_harness",
+        side_effect=web_relay.WebRelayError("browser-harness: daemon default didn't come up"),
+    ), mock.patch.object(bridge, "_playwright_available", return_value=True), mock.patch.object(
+        bridge, "_probe_cdp_reachable", return_value=True
+    ), mock.patch.object(
+        bridge,
+        "_relay_via_cdp",
+        return_value=(f"# Result: {tid}\n\nRelay CDP ok.\n", {"selected_model": "4 Neon", "latency_s": 0.1}),
+    ):
+        relay_res = _run_cli([
+            "relay", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--task-id", tid, "--mode", "browser-harness", "--no-cache",
+        ])
+    assert relay_res["mode"] == "cdp"
+    assert relay_res["channel_failover_from"] == "browser-harness"

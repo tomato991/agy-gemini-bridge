@@ -19,6 +19,7 @@ import contextlib
 import fcntl
 import fnmatch
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -3123,9 +3124,27 @@ def _check_http_api_pool_status(cfg: Optional[Dict[str, Any]]) -> Tuple[bool, Di
         return pool_router.check_http_api_available(eff_cfg)
     enabled = bool(eff_cfg.get("api_pool_enabled", False))
     base_url = str(eff_cfg.get("api_pool_base_url") or "").strip()
-    key_env = str(eff_cfg.get("api_pool_key_env") or "AGY_GEMINI_API_KEY").strip() or "AGY_GEMINI_API_KEY"
+    raw_key_env = str(eff_cfg.get("api_pool_key_env") or "AGY_GEMINI_API_KEY").strip() or "AGY_GEMINI_API_KEY"
+    fallbacks = eff_cfg.get("api_pool_key_env_fallbacks") or (
+        "AGY_GEMINI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    )
+    if isinstance(fallbacks, str):
+        fallbacks = [p.strip() for p in fallbacks.split(",") if p.strip()]
+    cand_envs: List[str] = []
+    for env_name in [raw_key_env, *fallbacks]:
+        norm_name = str(env_name or "").strip()
+        if norm_name and norm_name not in cand_envs:
+            cand_envs.append(norm_name)
+    key_env = raw_key_env
+    has_key = False
+    for env_name in cand_envs:
+        if os.environ.get(env_name, "").strip():
+            key_env = env_name
+            has_key = True
+            break
     model = str(eff_cfg.get("api_pool_model") or "gemini-2.5-pro").strip() or "gemini-2.5-pro"
-    has_key = bool(os.environ.get(key_env, "").strip())
     return (enabled and has_key), {
         "enabled": enabled,
         "has_key": has_key,
@@ -3191,6 +3210,295 @@ def _relay_via_http_api_channel(
     }
 
 
+_HARNESS_DAEMON_ERROR_TOKENS = (
+    "daemon",
+    "didn't come up",
+    "browser-harness relay failed",
+    "waiting for the daemon",
+    "connection refused",
+    "socket",
+)
+
+
+def _is_harness_daemon_error(exc: BaseException) -> bool:
+    """Return True when an exception indicates browser-harness daemon/socket startup failure."""
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in _HARNESS_DAEMON_ERROR_TOKENS)
+
+
+def _supports_kwarg(fn: Any, kw: str) -> bool:
+    """Return True if callable accepts keyword `kw` explicitly or via **kwargs."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kw in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _acquire_account_lease_compat(
+    root: Path,
+    *,
+    is_heavy: bool,
+    has_attachments: bool,
+    cfg: Dict[str, Any],
+    exclude_urls: Tuple[str, ...],
+    model: str,
+) -> Optional[Dict[str, Any]]:
+    fn = pool_router.acquire_web_account_lease
+    kwargs: Dict[str, Any] = {
+        "is_heavy": is_heavy,
+        "has_attachments": has_attachments,
+        "cfg": cfg,
+        "exclude_urls": exclude_urls,
+    }
+    if _supports_kwarg(fn, "model"):
+        kwargs["model"] = model
+    try:
+        return fn(root, **kwargs)
+    except TypeError:
+        kwargs.pop("model", None)
+        return fn(root, **kwargs)
+
+
+def _release_account_lease_compat(
+    root: Path,
+    leased_url: str,
+    *,
+    is_heavy: bool,
+    lease_id: Optional[str],
+) -> None:
+    fn = pool_router.release_web_account_lease
+    kwargs: Dict[str, Any] = {"is_heavy": is_heavy}
+    if lease_id is not None and _supports_kwarg(fn, "lease_id"):
+        kwargs["lease_id"] = lease_id
+    try:
+        fn(root, leased_url, **kwargs)
+    except TypeError:
+        kwargs.pop("lease_id", None)
+        fn(root, leased_url, **kwargs)
+
+
+def _record_account_outcome_compat(
+    root: Path,
+    account_url: str,
+    *,
+    outcome: str,
+    cfg: Dict[str, Any],
+    model: str,
+) -> None:
+    fn = pool_router.record_account_outcome
+    kwargs: Dict[str, Any] = {"outcome": outcome, "cfg": cfg}
+    if _supports_kwarg(fn, "model"):
+        kwargs["model"] = model
+    try:
+        fn(root, account_url, **kwargs)
+    except TypeError:
+        kwargs.pop("model", None)
+        fn(root, account_url, **kwargs)
+
+
+def _failover_from_browser_harness(
+    *,
+    orig_exc: BaseException,
+    root: Path,
+    task_id: str,
+    task_text: str,
+    snapshot_path: Optional[Path],
+    extra_attachments: Sequence[Path],
+    hop_model: str,
+    hop_thinking: str,
+    target_model: str,
+    model_explicit: bool,
+    attempt_url: Optional[str],
+    acct_idx: Optional[int],
+    leased_url: Optional[str],
+    task_type: str,
+    cfg: Dict[str, Any],
+    cdp_url: str,
+    llm_url: str,
+    llm_model: str,
+    timeout: int,
+    wait_allow_seconds: float,
+    upload_timeout: float,
+    debug_upload: bool,
+    active_port_file: Optional[Path],
+    cascade_hops: int,
+    inline_fallback_note: Optional[str],
+    has_atts: bool,
+    has_files_or_diff: bool,
+) -> Tuple[str, Dict[str, Any], str, str, str]:
+    """Retry a failed browser-harness relay via direct CDP, then http-api or local-llm."""
+    failover_errors: List[str] = []
+    reason_summary = str(orig_exc)[:200]
+    att_flag = "inline_fallback" if inline_fallback_note else ""
+
+    cdp_fn_override = getattr(web_relay, "relay_via_cdp", None)
+    cdp_is_mocked = (
+        getattr(_relay_via_cdp, "__module__", __name__) != __name__
+        or (callable(cdp_fn_override) and getattr(cdp_fn_override, "__module__", "") != "web_relay")
+    )
+    cdp_reachable = cdp_is_mocked or (
+        _playwright_available() and _probe_cdp_reachable(cdp_url, active_port_file=active_port_file)
+    )
+    if cdp_reachable:
+        all_atts = ([snapshot_path] if snapshot_path is not None else []) + list(extra_attachments)
+        try:
+            if (
+                callable(cdp_fn_override)
+                and getattr(_relay_via_cdp, "__module__", __name__) == __name__
+            ):
+                raw_cdp = dict(
+                    cdp_fn_override(
+                        task_id=task_id,
+                        prompt_text=task_text,
+                        cdp_url=cdp_url,
+                        timeout=timeout,
+                        model=str(hop_model),
+                        thinking=str(hop_thinking),
+                        gem_url=attempt_url,
+                        attachments=all_atts,
+                        wait_allow_seconds=wait_allow_seconds,
+                        upload_timeout=upload_timeout,
+                        debug_upload=debug_upload,
+                        active_port_file=active_port_file,
+                    )
+                    or {}
+                )
+                raw_md = str(raw_cdp.get("result_md") or "").strip()
+                if not raw_md:
+                    raise BridgeError(f"cdp returned empty Markdown result ({task_id})")
+                res_md = raw_md + "\n" if raw_md.startswith(f"# Result: {task_id}") else (
+                    f"# Result: {task_id}\n\n- **Channel**: `cdp`\n\n---\n\n{raw_md}\n"
+                )
+                meta = raw_cdp
+            else:
+                res_md, meta = _relay_via_cdp(
+                    task_id=task_id,
+                    prompt_text=task_text,
+                    cdp_url=cdp_url,
+                    timeout=timeout,
+                    model=str(hop_model),
+                    thinking=str(hop_thinking),
+                    gem_url=attempt_url,
+                    attachments=all_atts,
+                    wait_allow_seconds=wait_allow_seconds,
+                    upload_timeout=upload_timeout,
+                    debug_upload=debug_upload,
+                    active_port_file=active_port_file,
+                )
+            meta = dict(meta or {})
+            meta["channel_failover_from"] = "browser-harness"
+            meta["channel_failover_reason"] = reason_summary
+            meta["fallback_used"] = True
+            meta["cascade_hops"] = cascade_hops + 1
+            if acct_idx is not None and "account_index" not in meta:
+                meta["account_index"] = acct_idx
+            if attempt_url and "gemini_url" not in meta:
+                meta["gemini_url"] = attempt_url
+            if inline_fallback_note:
+                res_md = _annotate_inline_fallback_md(res_md, inline_fallback_note)
+            if leased_url and pool_router is not None and hasattr(pool_router, "record_account_outcome"):
+                try:
+                    _record_account_outcome_compat(
+                        root, leased_url, outcome="ok", cfg=cfg, model=str(hop_model)
+                    )
+                except Exception:
+                    pass
+            used_model = str(meta.get("selected_model") or hop_model)
+            return res_md, meta, used_model, "cdp", att_flag
+        except Exception as cdp_exc:
+            failover_errors.append(f"cdp: {cdp_exc}")
+    else:
+        failover_errors.append("cdp: unavailable")
+
+    api_avail, _api_info = _check_http_api_pool_status(cfg)
+    if api_avail:
+        try:
+            res_md, api_meta = _relay_via_http_api_channel(
+                task_id, task_text, model=hop_model, cfg=cfg, timeout=timeout
+            )
+            api_meta = dict(api_meta or {})
+            api_meta["channel_failover_from"] = "browser-harness"
+            api_meta["channel_failover_reason"] = reason_summary
+            api_meta["fallback_used"] = True
+            api_meta["cascade_hops"] = cascade_hops + 1
+            if inline_fallback_note:
+                res_md = _annotate_inline_fallback_md(res_md, inline_fallback_note)
+            used_model = str(api_meta.get("selected_model") or hop_model)
+            return res_md, api_meta, used_model, "http-api", att_flag
+        except Exception as api_exc:
+            failover_errors.append(f"http-api: {api_exc}")
+
+    if not has_atts and not has_files_or_diff:
+        eff_llm_url = str(cfg.get("local_llm_url") or llm_url or DEFAULT_LLM_URL)
+        eff_llm_model = str(cfg.get("local_llm_model") or llm_model or DEFAULT_LLM_MODEL)
+        fb_explicit_model: Optional[str] = None
+        if model_explicit and str(target_model).strip().lower() not in (
+            "", "4 neon", "4 carbon", "4 hydrogen", "pro", "fast", "thinking", "flash"
+        ):
+            fb_explicit_model = str(target_model)
+        if pool_router is not None and hasattr(pool_router, "is_local_llm_eligible"):
+            local_eligible, _ = pool_router.is_local_llm_eligible(
+                task_text,
+                task_type=task_type,
+                files=None,
+                diff=False,
+                explicit_model=fb_explicit_model,
+                cfg=cfg,
+            )
+        else:
+            try:
+                local_max_chars = int(cfg.get("local_llm_max_chars") or MAX_LOCAL_LLM_PROMPT_CHARS)
+            except (TypeError, ValueError):
+                local_max_chars = MAX_LOCAL_LLM_PROMPT_CHARS
+            local_eligible = (
+                len(task_text) <= local_max_chars
+                and task_type not in ("architecture", "blind-audit")
+                and (
+                    not fb_explicit_model
+                    or fb_explicit_model.strip().lower() in ("local", "local-llm", eff_llm_model.lower())
+                )
+            )
+        if local_eligible:
+            if (
+                _is_local_llm_reachable.__module__ == __name__
+                and pool_router is not None
+                and hasattr(pool_router, "probe_local_llm_cached")
+            ):
+                ttl_s = float(cfg.get("local_llm_health_ttl_s") or 30.0)
+                local_healthy, _ = pool_router.probe_local_llm_cached(eff_llm_url, ttl_s=ttl_s)
+            else:
+                local_healthy = _is_local_llm_reachable(eff_llm_url)
+            if local_healthy:
+                try:
+                    res_md = _relay_via_local_llm(
+                        task_id=task_id,
+                        prompt_text=task_text,
+                        llm_url=eff_llm_url,
+                        llm_model=eff_llm_model,
+                        timeout=timeout,
+                    )
+                    if inline_fallback_note:
+                        res_md = _annotate_inline_fallback_md(res_md, inline_fallback_note)
+                    loc_meta: Dict[str, Any] = {
+                        "selected_model": eff_llm_model,
+                        "fallback_used": True,
+                        "cascade_hops": cascade_hops + 1,
+                        "channel_failover_from": "browser-harness",
+                        "channel_failover_reason": reason_summary,
+                    }
+                    return res_md, loc_meta, eff_llm_model, "local-llm", att_flag
+                except Exception as loc_exc:
+                    failover_errors.append(f"local-llm: {loc_exc}")
+
+    fb_detail = "; ".join(failover_errors) if failover_errors else "no fallback channel available"
+    raise BridgeError(
+        f"browser-harness failed ({orig_exc}) and fallback channels failed ({fb_detail})"
+    ) from orig_exc
+
+
 def _is_failover_eligible_error(exc: BaseException) -> Tuple[bool, str]:
     if isinstance(exc, (BridgeTimeoutError, web_relay.WebRelayTimeoutError)):
         return True, "timeout"
@@ -3241,6 +3549,7 @@ def _execute_web_relay_with_failover(
     prompt_chars: int,
     has_files_or_diff: bool,
     allow_cross_pool_fallback: bool,
+    model_explicit: bool = False,
 ) -> Tuple[str, Dict[str, Any], str, str, str]:
     """Execute Web Gemini relay with multi-account lease rotation and model cascade failover.
 
@@ -3290,9 +3599,17 @@ def _execute_web_relay_with_failover(
         cascade = [("web", str(target_model), str(target_thinking))]
 
     tried_urls: List[str] = []
+    dead_urls: List[str] = []
     cascade_hops = 0
     cascade_idx = 0
-    max_attempts = min(8, len(cascade) + max(0, len(account_urls) - 1) + 1)
+    max_attempts = min(
+        16,
+        sum(
+            max(1, len(account_urls)) if hop[0] not in ("http-api", "local-llm") else 1
+            for hop in cascade
+        )
+        + 2,
+    )
     inline_fallback_note: Optional[str] = None
     cur_task_text = task_text
     cur_snapshot = snapshot_path
@@ -3308,6 +3625,8 @@ def _execute_web_relay_with_failover(
                 task_id, cur_task_text, model=hop_model, cfg=cfg, timeout=timeout
             )
             api_meta["cascade_hops"] = cascade_hops
+            if cascade_hops > 0:
+                api_meta["fallback_used"] = True
             return res_md, api_meta, str(api_meta.get("selected_model") or hop_model), "http-api", (
                 "inline_fallback" if inline_fallback_note else ""
             )
@@ -3331,20 +3650,34 @@ def _execute_web_relay_with_failover(
 
         leased_url: Optional[str] = None
         leased_acct_idx: Optional[int] = None
+        leased_id: Optional[str] = None
+        exclude_combined = tuple(dict.fromkeys([*tried_urls, *dead_urls]))
         if has_multi_accounts and pool_router is not None and hasattr(pool_router, "acquire_web_account_lease"):
-            lease = pool_router.acquire_web_account_lease(
+            lease = _acquire_account_lease_compat(
                 root,
                 is_heavy=is_heavy,
                 has_attachments=has_atts,
                 cfg=cfg,
-                exclude_urls=tuple(tried_urls),
+                exclude_urls=exclude_combined,
+                model=str(hop_model),
             )
             if lease:
                 leased_url = str(lease.get("account_url") or "").strip() or None
                 leased_acct_idx = lease.get("account_index")
+                raw_lid = lease.get("lease_id")
+                leased_id = str(raw_lid) if raw_lid else None
+            elif cascade_idx + 1 < len(cascade):
+                cascade_idx += 1
+                cascade_hops += 1
+                tried_urls.clear()
+                continue
+            else:
+                raise BridgeError(
+                    f"All Web Gemini accounts exhausted or in cooldown for model '{hop_model}' (task {task_id})"
+                )
         elif has_multi_accounts:
             for idx_cand, url_cand in account_urls:
-                if url_cand not in tried_urls:
+                if url_cand not in exclude_combined:
                     leased_url = url_cand
                     leased_acct_idx = idx_cand
                     break
@@ -3446,7 +3779,9 @@ def _execute_web_relay_with_failover(
                 res_md = _annotate_inline_fallback_md(res_md, inline_fallback_note)
             if leased_url and pool_router is not None and hasattr(pool_router, "record_account_outcome"):
                 try:
-                    pool_router.record_account_outcome(root, leased_url, outcome="ok", cfg=cfg)
+                    _record_account_outcome_compat(
+                        root, leased_url, outcome="ok", cfg=cfg, model=str(hop_model)
+                    )
                 except Exception:
                     pass
             used_model = str(meta.get("selected_model") or hop_model)
@@ -3466,46 +3801,98 @@ def _execute_web_relay_with_failover(
                 raise
             if attempt_url and pool_router is not None and hasattr(pool_router, "record_account_outcome"):
                 try:
-                    pool_router.record_account_outcome(root, attempt_url, outcome=outcome or "upload_stall", cfg=cfg)
+                    _record_account_outcome_compat(
+                        root,
+                        attempt_url,
+                        outcome=outcome or "upload_stall",
+                        cfg=cfg,
+                        model=str(hop_model),
+                    )
                 except Exception:
                     pass
             if attempt_url and attempt_url not in tried_urls:
                 tried_urls.append(attempt_url)
             next_acct = False
             if has_multi_accounts:
-                next_acct = any(u not in tried_urls for _, u in account_urls)
+                next_acct = any(u not in tried_urls and u not in dead_urls for _, u in account_urls)
             if next_acct:
                 cascade_hops += 1
                 continue
             if cascade_idx + 1 < len(cascade):
                 cascade_idx += 1
                 cascade_hops += 1
+                tried_urls.clear()
                 continue
             raise
         except (BridgeTimeoutError, web_relay.WebRelayTimeoutError, BridgeError, web_relay.WebRelayError) as exc:
+            if selected_mode == "browser-harness" and _is_harness_daemon_error(exc):
+                return _failover_from_browser_harness(
+                    orig_exc=exc,
+                    root=root,
+                    task_id=task_id,
+                    task_text=cur_task_text,
+                    snapshot_path=cur_snapshot,
+                    extra_attachments=cur_extras,
+                    hop_model=str(hop_model),
+                    hop_thinking=str(hop_thinking),
+                    target_model=target_model,
+                    model_explicit=model_explicit,
+                    attempt_url=attempt_url,
+                    acct_idx=acct_idx,
+                    leased_url=leased_url,
+                    task_type=task_type,
+                    cfg=cfg,
+                    cdp_url=cdp_url,
+                    llm_url=llm_url,
+                    llm_model=llm_model,
+                    timeout=timeout,
+                    wait_allow_seconds=wait_allow_seconds,
+                    upload_timeout=upload_timeout,
+                    debug_upload=debug_upload,
+                    active_port_file=active_port_file,
+                    cascade_hops=cascade_hops,
+                    inline_fallback_note=inline_fallback_note,
+                    has_atts=has_atts,
+                    has_files_or_diff=has_files_or_diff,
+                )
             eligible, outcome = _is_failover_eligible_error(exc)
             if not eligible:
                 raise
             if attempt_url and pool_router is not None and hasattr(pool_router, "record_account_outcome"):
                 try:
-                    pool_router.record_account_outcome(root, attempt_url, outcome=outcome, cfg=cfg)
+                    _record_account_outcome_compat(
+                        root,
+                        attempt_url,
+                        outcome=outcome,
+                        cfg=cfg,
+                        model=str(hop_model),
+                    )
                 except Exception:
                     pass
-            if attempt_url and attempt_url not in tried_urls:
-                tried_urls.append(attempt_url)
+            if attempt_url:
+                if outcome == "auth_missing" and attempt_url not in dead_urls:
+                    dead_urls.append(attempt_url)
+                if attempt_url not in tried_urls:
+                    tried_urls.append(attempt_url)
             if outcome in ("rate_limit", "auth_missing", "upload_stall") and has_multi_accounts:
-                if any(u not in tried_urls for _, u in account_urls):
+                if any(u not in tried_urls and u not in dead_urls for _, u in account_urls):
                     cascade_hops += 1
                     continue
             if cascade_idx + 1 < len(cascade):
                 cascade_idx += 1
                 cascade_hops += 1
+                tried_urls.clear()
                 continue
             raise
         finally:
             if leased_url and pool_router is not None and hasattr(pool_router, "release_web_account_lease"):
                 try:
-                    pool_router.release_web_account_lease(root, leased_url, is_heavy=is_heavy)
+                    _release_account_lease_compat(
+                        root,
+                        leased_url,
+                        is_heavy=is_heavy,
+                        lease_id=leased_id,
+                    )
                 except Exception:
                     pass
 
@@ -3859,6 +4246,7 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
                 prompt_chars=prompt_chars,
                 has_files_or_diff=bool(snapshot_path is not None or eff_extras),
                 allow_cross_pool_fallback=(args.mode == "auto"),
+                model_explicit=bool(getattr(args, "model", None)),
             )
             if att_override:
                 attachment_mode = att_override
@@ -3957,6 +4345,10 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
             payload["model_skipped"] = bool(cdp_meta["model_skipped"])
         if cdp_meta.get("tab_id"):
             payload["tab_id"] = str(cdp_meta["tab_id"])
+        if cdp_meta.get("channel_failover_from"):
+            payload["channel_failover_from"] = str(cdp_meta["channel_failover_from"])
+        if cdp_meta.get("channel_failover_reason"):
+            payload["channel_failover_reason"] = str(cdp_meta["channel_failover_reason"])
         payload.update(slot_telemetry)
         if debug_upload and cdp_meta.get("upload_diagnostics"):
             payload["upload_diagnostics"] = cdp_meta["upload_diagnostics"]
@@ -4817,6 +5209,7 @@ def _execute_fast_run_spec(
     compact: Optional[bool] = None,
     full_stdout: bool = False,
     model_explicit: bool = False,
+    no_cache: bool = False,
 ) -> Dict[str, Any]:
     """Single-process fast-path (`pack + relay + collect`) using scoped per-task leases."""
     total_start = time.monotonic()
@@ -4887,6 +5280,7 @@ def _execute_fast_run_spec(
             compact=compact,
             full_stdout=full_stdout,
             model_explicit=model_explicit,
+            no_cache=no_cache,
         )
     finally:
         if task_snap_root is not None:
@@ -4949,6 +5343,7 @@ def _execute_fast_run_spec_impl(
     compact: Optional[bool] = None,
     full_stdout: bool = False,
     model_explicit: bool = False,
+    no_cache: bool = False,
 ) -> Dict[str, Any]:
     cfg = _read_user_guard_config_raw()
     extra_attachments = _parse_extra_attachments(attach)
@@ -5063,6 +5458,195 @@ def _execute_fast_run_spec_impl(
         "packed_at": _utc_now_iso(),
     }
 
+    prompt_chars = len(prompt_text)
+    raw_bytes = len(prompt_text.encode("utf-8"))
+    full_inbox_tokens = _estimate_text_tokens(prompt_text)
+    prompt_tokens_est = _estimate_text_tokens(redacted_instructions)
+    bundle_tokens_est = max(0, full_inbox_tokens - prompt_tokens_est)
+    input_scope = "full_inbox" if (snapshot_bytes > 0 or diff_bytes > 0 or extra_text) else "prompt_only"
+    input_tokens_est = full_inbox_tokens
+
+    raw_cache_ttl = cfg.get("response_cache_ttl_s", 900)
+    try:
+        cache_ttl_s = float(900 if raw_cache_ttl is None else raw_cache_ttl)
+    except (TypeError, ValueError):
+        cache_ttl_s = 900.0
+    cache_eligible = (
+        not no_cache
+        and cache_ttl_s > 0
+        and (mode or "auto").strip().lower() != "bundle"
+        and not tool_mode
+        and pool_router is not None
+        and hasattr(pool_router, "lookup_response_cache")
+    )
+    cache_key = ""
+    if cache_eligible:
+        norm_prompt = " ".join(redacted_instructions.split())
+        files_digest = ""
+        if snapshot_text or diff_text or extra_text or extra_attachments:
+            h_digest = hashlib.sha256()
+            if snapshot_text:
+                h_digest.update(b"SNAPSHOT:\n")
+                h_digest.update(snapshot_text.encode("utf-8", errors="replace"))
+            if diff_text:
+                h_digest.update(b"DIFF:\n")
+                h_digest.update(diff_text.encode("utf-8", errors="replace"))
+            if extra_text:
+                h_digest.update(b"EXTRA:\n")
+                h_digest.update(extra_text.encode("utf-8", errors="replace"))
+            for att_p in sorted((Path(x) for x in extra_attachments), key=lambda p: p.name):
+                h_digest.update(f"ATTACH:{att_p.name}\n".encode("utf-8"))
+                try:
+                    h_digest.update(att_p.read_bytes())
+                except OSError:
+                    pass
+            files_digest = h_digest.hexdigest()
+        if hasattr(pool_router, "compute_response_cache_key"):
+            try:
+                cache_key = str(
+                    pool_router.compute_response_cache_key(
+                        norm_prompt,
+                        files_digest=files_digest,
+                        task_type=task_type,
+                        model_tier=str(model or ""),
+                        preset=str(eff_preset or ""),
+                    )
+                )
+            except TypeError:
+                cache_key = str(pool_router.compute_response_cache_key(norm_prompt))
+        else:
+            cache_payload = json.dumps(
+                {
+                    "prompt": norm_prompt,
+                    "files_digest": files_digest,
+                    "task_type": task_type,
+                    "model": str(model or ""),
+                    "preset": str(eff_preset or ""),
+                },
+                sort_keys=True,
+            )
+            cache_key = hashlib.sha256(cache_payload.encode("utf-8")).hexdigest()
+        if cache_key:
+            try:
+                cached_entry = pool_router.lookup_response_cache(root, cache_key, ttl_s=cache_ttl_s)
+            except Exception:
+                cached_entry = None
+            cached_md = str((cached_entry or {}).get("result_md") or "") if isinstance(cached_entry, dict) else ""
+            if cached_md.strip():
+                archive_dir = _ensure_within(root / "03_ARCHIVE", root / "03_ARCHIVE" / task_id)
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                archived_inbox = _ensure_within(archive_dir, archive_dir / f"{task_id}.md")
+                archived_result = _ensure_within(archive_dir, archive_dir / f"{task_id}.result.md")
+                outbox_result_path = _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}.result.md")
+                _atomic_write_text(archived_inbox, prompt_text)
+                _atomic_write_text(archived_result, cached_md)
+                _atomic_write_text(outbox_result_path, cached_md)
+
+                cached_bytes = cached_md.encode("utf-8")
+                cached_sha256 = hashlib.sha256(cached_bytes).hexdigest()
+                cached_out_tokens = _estimate_text_tokens(cached_md)
+                cached_meta = cached_entry.get("meta") if isinstance(cached_entry.get("meta"), dict) else {}
+                cached_model = str(cached_meta.get("selected_model") or model)
+                with _bridge_state_lock(root):
+                    manifest_path = root / "00_STATE" / "MANIFEST.json"
+                    manifest = _read_json(manifest_path, default=_default_manifest())
+                    tasks_list: List[Dict[str, Any]] = list(manifest.get("tasks") or [])
+                    tasks_list.append({
+                        "task_id": task_id,
+                        "task_type": task_type,
+                        "title": title,
+                        "model": cached_model,
+                        "thinking": thinking,
+                        "repo": repo_name,
+                        "status": "completed",
+                        "synthetic": is_synthetic,
+                        "estimated_saved_tokens": est_saved,
+                        "result_bytes": len(cached_bytes),
+                        "result_sha256": cached_sha256,
+                        "packed_at": inbox_meta["packed_at"],
+                        "collected_at": _utc_now_iso(),
+                    })
+                    cumulative_saved = sum(int(t.get("estimated_saved_tokens") or 0) for t in tasks_list)
+                    manifest["version"] = BRIDGE_VERSION
+                    manifest["updated_at"] = _utc_now_iso()
+                    manifest["total_tasks"] = len(tasks_list)
+                    manifest["completed_tasks"] = sum(1 for t in tasks_list if t.get("status") == "completed")
+                    manifest["cumulative_estimated_saved_tokens"] = cumulative_saved
+                    manifest["tasks"] = tasks_list
+                    _atomic_write_json(manifest_path, manifest)
+
+                _record_telemetry_event(
+                    root,
+                    event_type="collect",
+                    task_id=task_id,
+                    task_type=task_type,
+                    repo_name=repo_name or "",
+                    channel="response-cache",
+                    web_model=cached_model,
+                    thinking_level=thinking,
+                    raw_input_bytes=raw_bytes,
+                    raw_input_tokens_est=full_inbox_tokens,
+                    condensed_result_bytes=len(cached_bytes),
+                    condensed_result_tokens_est=cached_out_tokens,
+                    latency_s=0.0,
+                    status="ok",
+                    synthetic=is_synthetic,
+                    note="response_cache_hit",
+                    input_scope=input_scope,
+                    prompt_tokens_est=prompt_tokens_est,
+                    bundle_tokens_est=bundle_tokens_est,
+                    trigger_id=trigger_id,
+                    decision_id=decision_id,
+                    session_hash=session_hash,
+                    offload_id=offload_id,
+                    attempt_id=attempt_id,
+                )
+                display_cached_md, reingest_saved_chars = _compact_reingest_if_needed(
+                    cached_md,
+                    result_path=outbox_result_path,
+                    full_stdout=full_stdout,
+                    cfg=cfg,
+                )
+                cache_out: Dict[str, Any] = {
+                    "status": "OK",
+                    "command": "run",
+                    "task_id": task_id,
+                    "taskId": task_id,
+                    "mode": "response-cache",
+                    "channel": "response-cache",
+                    "response_cache_hit": True,
+                    "response_cache_key": cache_key,
+                    "selected_model": cached_model,
+                    "thinking": thinking,
+                    "latency_s": 0.0,
+                    "elapsed_ms": 0,
+                    "total_wall_s": 0.0,
+                    "result_path": str(archived_result),
+                    "outbox_path": str(outbox_result_path),
+                    "result_bytes": len(cached_bytes),
+                    "result_sha256": cached_sha256,
+                    "estimated_saved_tokens": est_saved,
+                    "cumulative_estimated_saved_tokens": cumulative_saved,
+                    "redaction_count": redaction_count,
+                    "input_tokens_est": input_tokens_est,
+                    "output_tokens_est": cached_out_tokens,
+                    "prompt_tokens_est": prompt_tokens_est,
+                    "bundle_tokens_est": bundle_tokens_est,
+                    "input_scope": input_scope,
+                    "reingest_saved_chars": reingest_saved_chars,
+                    "synthetic": is_synthetic,
+                    "synced": False,
+                    "sync_queued": False,
+                    "result_md": display_cached_md,
+                }
+                if eff_preset:
+                    cache_out["preset"] = eff_preset
+                if eff_compact:
+                    cache_out["compact"] = True
+                if sync_skipped_reason:
+                    cache_out["sync_skipped_reason"] = sync_skipped_reason
+                return cache_out
+
     task_lease_path = _write_task_lease(
         root,
         task_id,
@@ -5072,14 +5656,6 @@ def _execute_fast_run_spec_impl(
         thinking=thinking,
         note="Fast-path in-flight execution",
     )
-
-    prompt_chars = len(prompt_text)
-    raw_bytes = len(prompt_text.encode("utf-8"))
-    full_inbox_tokens = _estimate_text_tokens(prompt_text)
-    prompt_tokens_est = _estimate_text_tokens(redacted_instructions)
-    bundle_tokens_est = max(0, full_inbox_tokens - prompt_tokens_est)
-    input_scope = "full_inbox" if (snapshot_bytes > 0 or diff_bytes > 0 or extra_text) else "prompt_only"
-    input_tokens_est = full_inbox_tokens
     policy_no_launch = _effective_no_launch_from_policy()
     reuse_existing = bool(reuse_existing or policy_no_launch)
     no_launch = bool(no_launch or reuse_existing or policy_no_launch)
@@ -5257,6 +5833,7 @@ def _execute_fast_run_spec_impl(
                 prompt_chars=prompt_chars,
                 has_files_or_diff=bool(files or diff or eff_snapshot is not None or eff_extras),
                 allow_cross_pool_fallback=(mode == "auto"),
+                model_explicit=model_explicit,
             )
             if att_override:
                 attachment_mode = att_override
@@ -5279,6 +5856,30 @@ def _execute_fast_run_spec_impl(
     _atomic_write_text(archived_inbox, task_text)
     _atomic_write_text(archived_result, result_md)
     _atomic_write_text(outbox_result_path, result_md)
+
+    if (
+        cache_eligible
+        and cache_key
+        and selected_mode != "bundle"
+        and result_md.strip()
+        and pool_router is not None
+        and hasattr(pool_router, "store_response_cache")
+    ):
+        try:
+            pool_router.store_response_cache(
+                root,
+                cache_key,
+                result_md=result_md,
+                meta={
+                    "selected_model": used_model,
+                    "channel": selected_mode,
+                    "task_type": task_type,
+                    "preset": eff_preset or "",
+                },
+                ttl_s=cache_ttl_s,
+            )
+        except Exception:
+            pass
 
     archived_asset_map: Dict[str, str] = {}
     archived_asset_paths: List[str] = []
@@ -5427,6 +6028,7 @@ def _execute_fast_run_spec_impl(
         "synthetic": is_synthetic,
         "synced": bool(sync and not async_sync),
         "sync_queued": sync_queued,
+        "response_cache_hit": False,
         "result_md": display_result_md,
     }
     if eff_preset:
@@ -5446,6 +6048,8 @@ def _execute_fast_run_spec_impl(
         "cascade_hops",
         "account_index",
         "gemini_account_prefix",
+        "channel_failover_from",
+        "channel_failover_reason",
     ):
         if k in cdp_meta:
             out[k] = cdp_meta[k]
@@ -5559,6 +6163,7 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
         compact=getattr(args, "compact", None),
         full_stdout=bool(getattr(args, "full_stdout", False)),
         model_explicit=bool(getattr(args, "model_explicit", False)),
+        no_cache=bool(getattr(args, "no_cache", False)),
         **_extract_correlation_kwargs(args),
     )
 
@@ -5975,6 +6580,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_relay.add_argument("--warm-pool", action="store_true", default=False, help="Prefer persistent Warm Ego Lite Tab Pool daemon")
     p_relay.add_argument("--cold", action="store_true", default=False, help="Bypass warm pool and run isolated cold tab")
     p_relay.add_argument("--strict-warm-pool", action="store_true", default=False, help="Fail instead of falling back to cold tab if warm pool fails")
+    p_relay.add_argument("--no-cache", action="store_true", default=False, help="Bypass cross-session response cache")
     p_relay.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
 
     for run_name in ("run", "ask"):
@@ -6023,6 +6629,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_run.add_argument("--cold", action="store_true", default=False, help="Disable warm pool and use fresh browser page")
         p_run.add_argument("--strict-warm-pool", action="store_true", default=False, help="Do not fall back to cold tab")
         p_run.add_argument("--pool-size", type=int, default=None, help="Warm pool tab count if starting daemon")
+        p_run.add_argument("--no-cache", action="store_true", default=False, help="Bypass cross-session response cache")
         p_run.add_argument("--synthetic", action="store_true", help="Mark telemetry event as synthetic smoke/test")
         _add_telemetry_correlation_args(p_run)
 
