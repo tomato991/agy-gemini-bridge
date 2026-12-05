@@ -386,13 +386,29 @@ def build_usage_report(
 
     local_tokens = 0
     web_tokens = 0
+    reingest_saved_tokens = 0
+    cascade_hops_total = 0
+    by_account: Dict[str, int] = {}
+    by_preset: Dict[str, int] = {}
     for t in tasks:
         tok = int(t.get("raw_input_tokens_est") or 0) + int(t.get("condensed_result_tokens_est") or 0)
         ch = str(t.get("channel") or "").strip().lower()
-        if ch in LOCAL_LLM_CHANNELS:
-            local_tokens += tok
+        explicit_local_tok = int(t.get("local_llm_tokens_est") or 0)
+        if ch in LOCAL_LLM_CHANNELS or str(t.get("pool") or "").strip().lower() == "local-llm":
+            local_tokens += explicit_local_tok if explicit_local_tok > 0 else tok
         else:
             web_tokens += tok
+            if explicit_local_tok > 0:
+                local_tokens += explicit_local_tok
+        reingest_saved_tokens += int(t.get("reingest_saved_tokens_est") or 0)
+        cascade_hops_total += int(t.get("cascade_hops") or 0)
+        acct_idx = t.get("account_index")
+        if acct_idx is not None:
+            acct_key = f"u/{acct_idx}"
+            by_account[acct_key] = by_account.get(acct_key, 0) + 1
+        preset_name = str(t.get("preset") or "").strip()
+        if preset_name:
+            by_preset[preset_name] = by_preset.get(preset_name, 0) + 1
 
     direct_saved = sum(int(t.get("direct_tokens_saved_est") or 0) for t in tasks)
     compounded_saved = sum(int(t.get("compounded_tokens_saved_est") or 0) for t in tasks)
@@ -500,9 +516,19 @@ def build_usage_report(
             "web_gemini_tokens_est": web_tokens,
             "local_llm_tokens_est": local_tokens,
             "bridge_output_reingested_est": out_tokens,
+            "reingest_saved_tokens_est": reingest_saved_tokens,
             "invalid_or_unclosed_tasks": len(unclosed_groups),
             "invalid_or_unclosed_input_est": invalid_in_tok,
             "invalid_or_unclosed_output_est": invalid_out_tok,
+        },
+        "pools_and_compression": {
+            "local_llm_tokens_est": local_tokens,
+            "web_gemini_tokens_est": web_tokens,
+            "reingest_saved_tokens_est": reingest_saved_tokens,
+            "cascade_hops_total": cascade_hops_total,
+            "by_pool": _aggregate_group(tasks, "pool"),
+            "by_account": by_account,
+            "by_preset": by_preset,
         },
         "agy_savings": {
             "direct_tokens_saved_est": direct_saved,
@@ -566,6 +592,19 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
         f"   Guard Checks    : {_fmt_int(trig['total_guard_checks'])}  | Auto-Triggers: {_fmt_int(trig['total_triggers'])} (everyday={trig['everyday_triggers']}, heavy={trig['heavy_triggers']}, read-budget={trig['read_budget_triggers']}, bg-dispatched={trig.get('background_dispatched_triggers', 0)})",
         f"   Auto-Offloads   : followed={trig['triggers_followed']} / {trig['distinct_triggered_episodes']} episodes ({trig['conversion_rate_pct']}%) | started={trig['episodes_started']} collected={trig['episodes_collected']} | overrides={trig['override_local_only_count']}",
     ])
+
+    pc = report.get("pools_and_compression") or {}
+    if pc:
+        reingest_sav = int(pc.get("reingest_saved_tokens_est") or 0)
+        casc_hops = int(pc.get("cascade_hops_total") or 0)
+        acct_str = ", ".join(f"{k}:{v}" for k, v in sorted((pc.get("by_account") or {}).items())) or "default"
+        preset_str = ", ".join(f"{k}:{v}" for k, v in sorted((pc.get("by_preset") or {}).items())) or "none"
+        lines.extend([
+            "",
+            "3c. Pools & Compression",
+            f"   Pools           : Web Gemini {_fmt_tokens(pc.get('web_gemini_tokens_est', 0))} | Local :11435 {_fmt_tokens(pc.get('local_llm_tokens_est', 0))} | Cascade Hops={_fmt_int(casc_hops)}",
+            f"   Compression     : Re-ingest Saved {_fmt_tokens(reingest_sav)} | Accounts={acct_str} | Presets={preset_str}",
+        ])
 
     if report.get("by_scenario"):
         lines.extend(["", "3b. By Scenario (Matched Pure-Tokens)", f"   {'Scenario':<30} {'Tasks':>6} {'BridgeIn':>10} {'Out->AGY':>10} {'AvgLat':>8}"])

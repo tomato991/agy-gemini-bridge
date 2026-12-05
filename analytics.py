@@ -417,6 +417,12 @@ def record_bridge_run_event(
     elapsed_ms: Optional[int] = None,
     slot_id: Optional[int] = None,
     queue_wait_ms: Optional[int] = None,
+    local_llm_tokens_est: Optional[int] = None,
+    pool: Optional[str] = None,
+    account_index: Optional[int] = None,
+    cascade_hops: Optional[int] = None,
+    reingest_saved_tokens_est: Optional[int] = None,
+    preset: Optional[str] = None,
     synthetic: bool = False,
     note: str = "",
 ) -> Dict[str, Any]:
@@ -462,6 +468,21 @@ def record_bridge_run_event(
             pass
     if note and str(note).strip():
         event["note"] = sanitize_telemetry_text(str(note).strip())
+    if pool is not None and str(pool).strip():
+        event["pool"] = sanitize_telemetry_text(str(pool).strip())
+    if preset is not None and str(preset).strip():
+        event["preset"] = sanitize_telemetry_text(str(preset).strip())
+    for opt_int_key, opt_int_val in (
+        ("local_llm_tokens_est", local_llm_tokens_est),
+        ("account_index", account_index),
+        ("cascade_hops", cascade_hops),
+        ("reingest_saved_tokens_est", reingest_saved_tokens_est),
+    ):
+        if opt_int_val is not None:
+            try:
+                event[opt_int_key] = max(0, int(opt_int_val))
+            except (TypeError, ValueError):
+                pass
     _attach_slot_telemetry(event, slot_id=slot_id, queue_wait_ms=queue_wait_ms)
 
     line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
@@ -517,6 +538,12 @@ def record_event(
     attempt_id: Optional[str] = None,
     slot_id: Optional[int] = None,
     queue_wait_ms: Optional[int] = None,
+    local_llm_tokens_est: Optional[int] = None,
+    pool: Optional[str] = None,
+    account_index: Optional[int] = None,
+    cascade_hops: Optional[int] = None,
+    reingest_saved_tokens_est: Optional[int] = None,
+    preset: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Append an anonymized offload telemetry event atomically to offload_events.jsonl."""
     telemetry_dir = resolve_telemetry_dir(bridge_root)
@@ -595,6 +622,21 @@ def record_event(
                 event[field_name] = cleaned_val
     if role is not None and str(role).strip():
         event["role"] = normalize_role_label(role)
+    if pool is not None and str(pool).strip():
+        event["pool"] = sanitize_telemetry_text(str(pool).strip())
+    if preset is not None and str(preset).strip():
+        event["preset"] = sanitize_telemetry_text(str(preset).strip())
+    for opt_int_key, opt_int_val in (
+        ("local_llm_tokens_est", local_llm_tokens_est),
+        ("account_index", account_index),
+        ("cascade_hops", cascade_hops),
+        ("reingest_saved_tokens_est", reingest_saved_tokens_est),
+    ):
+        if opt_int_val is not None:
+            try:
+                event[opt_int_key] = max(0, int(opt_int_val))
+            except (TypeError, ValueError):
+                pass
     _attach_slot_telemetry(event, slot_id=slot_id, queue_wait_ms=queue_wait_ms)
 
     line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
@@ -1004,6 +1046,12 @@ def _deduplicate_task_events(
         repo_name = ""
         date_local = ""
         latency_s = 0.0
+        pool_val = ""
+        preset_val = ""
+        account_idx_val: Optional[int] = None
+        cascade_hops_val = 0
+        reingest_saved_val = 0
+        local_llm_tok_val = 0
         generic_channels = ("", "manual", "pack", "unspecified")
         for e in sorted_group:
             ch_val = str(e.get("channel") or "").strip()
@@ -1022,6 +1070,30 @@ def _deduplicate_task_events(
             lat = float(e.get("latency_s") or 0.0)
             if lat > 0.0:
                 latency_s = lat
+            if e.get("pool"):
+                pool_val = str(e["pool"]).strip()
+            if e.get("preset"):
+                preset_val = str(e["preset"]).strip()
+            if e.get("account_index") is not None:
+                try:
+                    account_idx_val = int(e["account_index"])
+                except (TypeError, ValueError):
+                    pass
+            if e.get("cascade_hops") is not None:
+                try:
+                    cascade_hops_val = max(cascade_hops_val, int(e["cascade_hops"]))
+                except (TypeError, ValueError):
+                    pass
+            if e.get("reingest_saved_tokens_est") is not None:
+                try:
+                    reingest_saved_val = max(reingest_saved_val, int(e["reingest_saved_tokens_est"]))
+                except (TypeError, ValueError):
+                    pass
+            if e.get("local_llm_tokens_est") is not None:
+                try:
+                    local_llm_tok_val = max(local_llm_tok_val, int(e["local_llm_tokens_est"]))
+                except (TypeError, ValueError):
+                    pass
 
         event_types_seen = {str(e.get("event_type") or "").lower() for e in group}
         status = str(best.get("status") or "ok")
@@ -1072,6 +1144,15 @@ def _deduplicate_task_events(
                 "bundle_tokens_est": bundle_tok,
                 "input_scope": input_scope,
                 "note": best_note,
+                "pool": pool_val or (
+                    "local-llm" if channel.lower() in ("local-llm", "local_llm")
+                    else ("http-api" if "http-api" in channel.lower() else ("web-gemini" if channel and channel != "unspecified" else ""))
+                ),
+                "account_index": account_idx_val,
+                "cascade_hops": cascade_hops_val,
+                "reingest_saved_tokens_est": reingest_saved_val,
+                "local_llm_tokens_est": local_llm_tok_val,
+                "preset": preset_val,
             }
         )
 

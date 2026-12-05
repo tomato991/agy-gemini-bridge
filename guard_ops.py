@@ -29,7 +29,7 @@ if _THIS_DIR not in sys.path:
 import analytics  # noqa: E402
 import autopilot  # noqa: E402
 
-GUARD_OPS_VERSION = "2.10.1"
+GUARD_OPS_VERSION = "2.11.0"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_FUNNEL_MAX_BYTES = 15 * 1024 * 1024
@@ -321,6 +321,8 @@ def _read_guard_config_state() -> Dict[str, Any]:
         else None
     )
 
+    ap_cfg = autopilot.load_autopilot_config()
+
     return {
         "effective_mode": effective_mode,
         "config_source": config_source,
@@ -331,6 +333,16 @@ def _read_guard_config_state() -> Dict[str, Any]:
         "existing_attached_bg_dispatch": eff_attached_bg,
         "default_engineering_model": default_eng_model,
         "default_engineering_thinking": default_eng_thinking,
+        "local_llm_auto": bool(ap_cfg.get("local_llm_auto", True)),
+        "gemini_account_indices": list(ap_cfg.get("gemini_account_indices") or []),
+        "gemini_account_urls": list(ap_cfg.get("gemini_account_urls") or []),
+        "api_pool_enabled": bool(ap_cfg.get("api_pool_enabled", False)),
+        "api_pool_key_env": str(ap_cfg.get("api_pool_key_env") or "AGY_GEMINI_API_KEY"),
+        "api_pool_model": str(ap_cfg.get("api_pool_model") or "gemini-2.5-pro"),
+        "compact_output_default": bool(ap_cfg.get("compact_output_default", True)),
+        "reingest_mode": str(ap_cfg.get("reingest_mode") or "structured_digest"),
+        "reingest_max_chars": int(ap_cfg.get("reingest_max_chars") or 6000),
+        "predispatch_tiers": list(ap_cfg.get("predispatch_tiers") or ["everyday", "research", "heavy_explicit"]),
         "max_parallel_tabs": eff_max_parallel_tabs,
         "max_parallel_tabs_source": parallel_tabs_source,
         "max_concurrent_bg_jobs": eff_max_bg_jobs,
@@ -674,6 +686,16 @@ def guard_status(
         "existing_attached_bg_dispatch": cfg["existing_attached_bg_dispatch"],
         "default_engineering_model": cfg["default_engineering_model"],
         "default_engineering_thinking": cfg["default_engineering_thinking"],
+        "local_llm_auto": cfg["local_llm_auto"],
+        "gemini_account_indices": cfg["gemini_account_indices"],
+        "gemini_account_urls": cfg["gemini_account_urls"],
+        "api_pool_enabled": cfg["api_pool_enabled"],
+        "api_pool_key_env": cfg["api_pool_key_env"],
+        "api_pool_model": cfg["api_pool_model"],
+        "compact_output_default": cfg["compact_output_default"],
+        "reingest_mode": cfg["reingest_mode"],
+        "reingest_max_chars": cfg["reingest_max_chars"],
+        "predispatch_tiers": cfg["predispatch_tiers"],
         "max_parallel_tabs": cfg["max_parallel_tabs"],
         "max_parallel_tabs_source": cfg["max_parallel_tabs_source"],
         "max_concurrent_bg_jobs": cfg["max_concurrent_bg_jobs"],
@@ -1298,11 +1320,31 @@ def guard_doctor(
         and checks["hooks_valid"]
         and checks["guard_config_valid"]
     )
+    api_key_env = str(status.get("api_pool_key_env") or "AGY_GEMINI_API_KEY")
+    api_enabled = bool(status.get("api_pool_enabled", False))
+    api_key_present = bool(os.environ.get(api_key_env, "").strip())
+    acct_urls = list(status.get("gemini_account_urls") or [])
+    for idx in status.get("gemini_account_indices") or []:
+        u = f"https://gemini.google.com/u/{idx}/app"
+        if u not in acct_urls:
+            acct_urls.append(u)
+    if not acct_urls:
+        acct_urls = ["https://gemini.google.com/app"]
+
     return {
         "status": "OK" if healthy else "DEGRADED",
         "platform": sys.platform,
         "effective_mode": status["effective_mode"],
         "checks": checks,
+        "multi_pool": {
+            "local_llm_11435": bool(local_llm_ok),
+            "local_llm_auto": bool(status.get("local_llm_auto", True)),
+            "web_account_urls": acct_urls,
+            "web_account_count": len(acct_urls),
+            "api_pool_enabled": api_enabled,
+            "api_pool_ready": api_enabled and api_key_present,
+            "api_pool_key_env": api_key_env,
+        },
         "installation": status["installation"],
         "warnings": status["warnings"],
         "remediation": status["remediation"],

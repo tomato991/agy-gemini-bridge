@@ -20,8 +20,8 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-GUARD_VERSION = "2.10.1"
-POLICY_VERSION = "2.10.1-autopilot"
+GUARD_VERSION = "2.11.0"
+POLICY_VERSION = "2.11.0-autopilot"
 SCHEMA_VERSION = "1.0.0"
 FUNNEL_SCHEMA_VERSION = 2
 DEFAULT_FUNNEL_MAX_BYTES = 15 * 1024 * 1024
@@ -344,14 +344,15 @@ EXPLICIT_BRIDGE_REQUEST_RE = re.compile(
     r"(?:用\s*bridge|走\s*bridge|(?<![A-Za-z])(?:use|via|with)\s+bridge(?![A-Za-z])|(?<![A-Za-z])offload(?![A-Za-z]))",
     re.IGNORECASE,
 )
+_URL_STRIP_FALLBACK_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _LOCAL_CONTEXT_HINT_FALLBACK_RE = re.compile(
     r"(?:"
     r"(?:^|[\s\"'`(])(?:/(?:Users|home|tmp|var|opt|etc)/|\./|\.\./|~/)"
     r"|\b[A-Za-z0-9_./-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte)\b"
-    r"|当前(?:仓库|项目|目录|代码|分支|文件|报错|日志)"
-    r"|这个(?:仓库|项目|文件|函数|类|模块|接口|脚本|报错|日志)"
-    r"|我们(?:的)?(?:仓库|项目|代码|服务|后端|前端)"
-    r"|(?:帮我|直接)?(?:改|修改|修复|重构|删除|新增|提交|commit|push)\s*(?:代码|文件|函数|bug)"
+    r"|\u5f53\u524d(?:\u4ed3\u5e93|\u9879\u76ee|\u76ee\u5f55|\u4ee3\u7801|\u5206\u652f|\u6587\u4ef6|\u62a5\u9519|\u65e5\u5fd7)"
+    r"|\u8fd9\u4e2a(?:\u4ed3\u5e93|\u9879\u76ee|\u6587\u4ef6|\u51fd\u6570|\u7c7b|\u6a21\u5757|\u63a5\u53e3|\u811a\u672c|\u62a5\u9519|\u65e5\u5fd7)"
+    r"|\u6211\u4eec(?:\u7684)?(?:\u4ed3\u5e93|\u9879\u76ee|\u4ee3\u7801|\u670d\u52a1|\u540e\u7aef|\u524d\u7aef)"
+    r"|(?:\u5e2e\u6211|\u76f4\u63a5)?(?:\u6539|\u4fee\u6539|\u4fee\u590d|\u91cd\u6784|\u5220\u9664|\u65b0\u589e|\u63d0\u4ea4|commit|push)\s*(?:\u4ee3\u7801|\u6587\u4ef6|\u51fd\u6570|bug)"
     r"|(?<![A-Za-z])(?:this\s+(?:repo|project|codebase|file|function|module|branch|diff|error|log)|"
     r"our\s+(?:repo|codebase|project)|in\s+this\s+directory|git\s+(?:diff|status|log|branch))(?![A-Za-z])"
     r")",
@@ -697,6 +698,30 @@ def _load_guard_config_options() -> Dict[str, Any]:
         "default_engineering_thinking": None,
         "existing_attached_bg_dispatch": False,
         "bg_dispatch_max_chars": 4000,
+        "local_llm_auto": True,
+        "local_llm_url": "http://127.0.0.1:11435/v1/chat/completions",
+        "local_llm_model": "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M",
+        "local_llm_max_chars": 6000,
+        "local_llm_short_qa_max_chars": 2500,
+        "local_llm_health_ttl_s": 30,
+        "gemini_account_indices": [],
+        "gemini_account_urls": [],
+        "per_account_max_tabs": 3,
+        "per_account_max_heavy_tabs": 2,
+        "account_rate_limit_cooldown_s": 900,
+        "model_cascade_enabled": True,
+        "allow_local_heavy_fallback": False,
+        "api_pool_enabled": False,
+        "api_pool_base_url": "",
+        "api_pool_key_env": "AGY_GEMINI_API_KEY",
+        "api_pool_model": "gemini-2.5-pro",
+        "inline_payload_max_bytes": 49152,
+        "hybrid_small_file_inline_bytes": 16384,
+        "upload_stall_fast_fail_s": 12,
+        "reingest_max_chars": 6000,
+        "reingest_mode": "structured_digest",
+        "compact_output_default": True,
+        "predispatch_tiers": ["everyday", "research", "heavy_explicit"],
         "extra_whitelist_segments": (),
     }
     explicit_auto_warm: Optional[bool] = None
@@ -751,6 +776,49 @@ def _load_guard_config_options() -> Dict[str, Any]:
                 bg_max = _to_int(data.get("bg_dispatch_max_chars"))
                 if bg_max is not None and bg_max >= 256:
                     opts["bg_dispatch_max_chars"] = bg_max
+                if "local_llm_auto" in data:
+                    opts["local_llm_auto"] = bool(data.get("local_llm_auto"))
+                if isinstance(data.get("local_llm_url"), str) and data["local_llm_url"].strip():
+                    opts["local_llm_url"] = data["local_llm_url"].strip()
+                if isinstance(data.get("local_llm_model"), str) and data["local_llm_model"].strip():
+                    opts["local_llm_model"] = data["local_llm_model"].strip()
+                for int_key, min_v in (
+                    ("local_llm_max_chars", 256),
+                    ("local_llm_short_qa_max_chars", 128),
+                    ("local_llm_health_ttl_s", 1),
+                    ("per_account_max_tabs", 1),
+                    ("per_account_max_heavy_tabs", 1),
+                    ("account_rate_limit_cooldown_s", 10),
+                    ("inline_payload_max_bytes", 1024),
+                    ("hybrid_small_file_inline_bytes", 1024),
+                    ("upload_stall_fast_fail_s", 2),
+                    ("reingest_max_chars", 500),
+                ):
+                    parsed_int = _to_int(data.get(int_key))
+                    if parsed_int is not None and parsed_int >= min_v:
+                        opts[int_key] = parsed_int
+                if isinstance(data.get("gemini_account_indices"), list):
+                    opts["gemini_account_indices"] = [
+                        int(x) for x in data["gemini_account_indices"] if _to_int(x) is not None and int(x) >= 0
+                    ]
+                if isinstance(data.get("gemini_account_urls"), list):
+                    opts["gemini_account_urls"] = [
+                        str(x).strip() for x in data["gemini_account_urls"] if isinstance(x, str) and x.strip()
+                    ]
+                for bool_key in ("model_cascade_enabled", "allow_local_heavy_fallback", "api_pool_enabled", "compact_output_default"):
+                    if bool_key in data:
+                        opts[bool_key] = bool(data.get(bool_key))
+                for str_key in ("api_pool_base_url", "api_pool_key_env", "api_pool_model", "reingest_mode"):
+                    if isinstance(data.get(str_key), str) and data[str_key].strip():
+                        opts[str_key] = data[str_key].strip()
+                if isinstance(data.get("predispatch_tiers"), list):
+                    tiers = [
+                        str(x).strip().lower()
+                        for x in data["predispatch_tiers"]
+                        if isinstance(x, str) and str(x).strip().lower() in ("everyday", "research", "heavy_explicit")
+                    ]
+                    if tiers:
+                        opts["predispatch_tiers"] = tiers
                 extra_wl = data.get("extra_whitelist_segments")
                 if isinstance(extra_wl, list):
                     opts["extra_whitelist_segments"] = tuple(
@@ -797,6 +865,17 @@ def _load_guard_config_options() -> Dict[str, Any]:
         opts["existing_attached_bg_dispatch"] = False
     elif env_ex_bg in ("1", "true", "on", "yes"):
         opts["existing_attached_bg_dispatch"] = True
+    env_local_auto = os.environ.get("AGY_BRIDGE_LOCAL_LLM_AUTO", "").strip().lower()
+    if env_local_auto in ("0", "false", "off", "no"):
+        opts["local_llm_auto"] = False
+    elif env_local_auto in ("1", "true", "on", "yes"):
+        opts["local_llm_auto"] = True
+    env_llm_url = os.environ.get("AGY_BRIDGE_LLM_URL", "").strip()
+    if env_llm_url:
+        opts["local_llm_url"] = env_llm_url
+    env_llm_model = os.environ.get("AGY_BRIDGE_LLM_MODEL", "").strip()
+    if env_llm_model:
+        opts["local_llm_model"] = env_llm_model
     return opts
 
 
@@ -2030,6 +2109,43 @@ def _normalize_prompt_for_classification(text: str) -> str:
     return re.sub(r"(?m)^\s*(?:>\s*)+", "", unwrapped).strip()
 
 
+def _read_local_llm_health_cached_fast(opts: Dict[str, Any]) -> bool:
+    """Strictly read-only disk cache check for local :11435 health (zero sockets)."""
+    if not opts.get("local_llm_auto", True):
+        return False
+    raw_cache = os.environ.get("AGY_BRIDGE_LOCAL_HEALTH_CACHE", "").strip()
+    cache_path = (
+        raw_cache
+        if raw_cache
+        else os.path.join(_home_dir(), ".cache", "agy-gemini-bridge", "local_llm_health.json")
+    )
+    if not os.path.isfile(cache_path):
+        return False
+    try:
+        with open(cache_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return False
+        llm_url = str(opts.get("local_llm_url") or "http://127.0.0.1:11435/v1/chat/completions").strip().rstrip("/")
+        cached_url = str(data.get("llm_url") or data.get("url") or "").strip().rstrip("/")
+        if cached_url and cached_url != llm_url:
+            return False
+        ttl_s = max(1.0, float(opts.get("local_llm_health_ttl_s") or 30))
+        ts_val = data.get("checked_at")
+        if ts_val is None:
+            ts_val = data.get("checked_at_ts")
+        if ts_val is None:
+            ts_val = data.get("ts")
+        if ts_val is None:
+            ts_val = data.get("timestamp")
+        age = (time.time() - float(ts_val)) if ts_val is not None else (time.time() - os.path.getmtime(cache_path))
+        if age < 0 or age > ttl_s:
+            return False
+        return bool(data.get("healthy", False))
+    except Exception:
+        return False
+
+
 def _is_safe_for_bg_predispatch_local(
     prompt: str,
     *,
@@ -2055,7 +2171,8 @@ def _is_safe_for_bg_predispatch_local(
         return False, "not_everyday_tier"
     if len(cleaned) > max_chars:
         return False, "exceeds_max_chars"
-    if _LOCAL_CONTEXT_HINT_FALLBACK_RE.search(cleaned):
+    scan_text = _URL_STRIP_FALLBACK_RE.sub(" ", cleaned)
+    if _LOCAL_CONTEXT_HINT_FALLBACK_RE.search(scan_text):
         return False, "references_local_context"
     return True, "eligible"
 
@@ -2078,6 +2195,7 @@ def _build_prompt_nudge_message(
     decision_id: Optional[str] = None,
     is_fanout: bool = False,
     is_stacktrace: bool = False,
+    bg_pool: Optional[str] = None,
 ) -> str:
     if tier not in ("heavy", "everyday"):
         return ""
@@ -2085,8 +2203,9 @@ def _build_prompt_nudge_message(
     thinking = recommended_thinking or ("XHigh" if tier == "heavy" else "High")
     dec_suffix = f" (decision_id={decision_id})" if decision_id else ""
     if bg_job_id:
+        pool_label = "Local :11435" if bg_pool == "local-llm" else "Web Gemini"
         return (
-            f"[agy-bridge autopilot] Background Web Gemini job {bg_job_id} ({model} / {thinking}) "
+            f"[agy-bridge autopilot] Background {pool_label} job {bg_job_id} ({model} / {thinking}) "
             "is ALREADY RUNNING for this prompt. Do NOT answer from scratch — call "
             f'mcp_agy-gemini-bridge_bridge_jobs(action="wait", job_id="{bg_job_id}") '
             f"to fetch the completed answer and save AGY quota.{dec_suffix}"
@@ -2162,14 +2281,24 @@ def _compute_dispatch_preview(
             return "skip_slash_command", None
         return "skip_no_nudge", None
 
+    if not opts.get("autopilot", True):
+        return "nudge_only", "autopilot_off"
+    if not opts.get("background_dispatch", True):
+        return "nudge_only", "bg_dispatch_disabled"
+
+    if opts.get("local_llm_auto", True) and tier == "everyday" and _read_local_llm_health_cached_fast(opts):
+        safe_loc, _ = _is_safe_for_bg_predispatch_local(
+            normalized,
+            tier="everyday",
+            max_chars=int(opts.get("local_llm_max_chars") or 6000),
+        )
+        if safe_loc:
+            return "bg_predispatch_eligible", None
+
     browser_policy = str(opts.get("browser_policy") or "existing-first")
     if browser_policy in ("existing-only", "existing-first"):
         if not opts.get("existing_attached_bg_dispatch", False):
             return "nudge_only", "existing_chrome_policy"
-        if not opts.get("autopilot", True):
-            return "nudge_only", "autopilot_off"
-        if not opts.get("background_dispatch", True):
-            return "nudge_only", "bg_dispatch_disabled"
         if tier != "everyday":
             return "nudge_only", ("local_repo_context" if repo_planning else "heavy_tier")
         safe, safe_reason = _is_safe_for_bg_predispatch_local(
@@ -2182,10 +2311,6 @@ def _compute_dispatch_preview(
         if not _probe_devtools_active_port().get("reachable"):
             return "nudge_only", "existing_chrome_not_ready"
         return "bg_predispatch_eligible", None
-    if not opts.get("autopilot", True):
-        return "nudge_only", "autopilot_off"
-    if not opts.get("background_dispatch", True):
-        return "nudge_only", "bg_dispatch_disabled"
     if tier != "everyday":
         return "nudge_only", ("local_repo_context" if repo_planning else "heavy_tier")
     safe, safe_reason = _is_safe_for_bg_predispatch_local(
@@ -3069,40 +3194,33 @@ def _handle_prompt_submit(
 
     bg_job_id: Optional[str] = None
     bg_skip_reason: Optional[str] = intent.get("bg_skip_reason")
+    bg_pool: Optional[str] = None
+    bg_tier: Optional[str] = None
     bg_model = str(rec_model or opts.get("default_everyday_model") or "4 Hydrogen")
     bg_thinking = str(rec_thinking or opts.get("default_everyday_thinking") or "High")
 
-    if browser_policy in ("existing-only", "existing-first") and not opts.get("existing_attached_bg_dispatch", False):
-        bg_skip_reason = "existing_chrome_policy"
-    elif not opts.get("autopilot"):
+    if not opts.get("autopilot"):
         bg_skip_reason = "autopilot_off"
+    elif not opts.get("background_dispatch", True):
+        bg_skip_reason = "bg_dispatch_disabled"
     elif mode in ("advisory", "hybrid", "enforce"):
         ap = _load_autopilot_module()
         if ap is not None:
             try:
-                if (
-                    nudge_reason == "everyday_intent_prompt"
-                    and opts.get("background_dispatch", True)
-                ):
-                    is_attached_bg = browser_policy in ("existing-only", "existing-first")
-                    if is_attached_bg:
-                        safe, safe_reason = ap.is_safe_for_background_predispatch(
-                            normalized,
-                            tier="everyday",
-                            max_chars=int(opts.get("bg_dispatch_max_chars") or 4000),
-                            browser_policy="warm-pool",
-                            daemon_alive=True,
-                        )
+                local_llm_healthy = False
+                if opts.get("local_llm_auto", True):
+                    if hasattr(ap, "read_local_llm_health_cached"):
+                        local_llm_healthy, _linfo = ap.read_local_llm_health_cached(cfg=opts)
                     else:
-                        safe, safe_reason = ap.is_safe_for_background_predispatch(
-                            normalized,
-                            tier="everyday",
-                            max_chars=int(opts.get("bg_dispatch_max_chars") or 4000),
-                        )
-                    if not safe:
-                        bg_skip_reason = _map_bg_skip_reason(str(safe_reason))
-                    elif is_attached_bg:
-                        chrome_ready = False
+                        local_llm_healthy = _read_local_llm_health_cached_fast(opts)
+
+                is_attached_policy = browser_policy in ("existing-only", "existing-first")
+                force_bg = os.environ.get("AGY_BRIDGE_FORCE_BG_DISPATCH") == "1"
+                chrome_ready = False
+                daemon_alive = False
+
+                if is_attached_policy:
+                    if opts.get("existing_attached_bg_dispatch", False):
                         if hasattr(ap, "probe_existing_chrome_ready"):
                             try:
                                 chrome_ready, _info = ap.probe_existing_chrome_ready(timeout_s=0.01, cfg=opts)
@@ -3110,56 +3228,123 @@ def _handle_prompt_submit(
                                 chrome_ready, _info = ap.probe_existing_chrome_ready(timeout_s=0.01)
                         else:
                             chrome_ready = bool(_probe_devtools_active_port().get("reachable"))
-                        force_bg = os.environ.get("AGY_BRIDGE_FORCE_BG_DISPATCH") == "1"
-                        if chrome_ready or force_bg:
-                            dispatched = ap.spawn_background_job(
-                                prompt=normalized,
-                                title=(normalized.splitlines()[0][:64].strip() or "Everyday Bridge Task"),
-                                task_type="content-draft" if intent.get("execution_writing") else "research",
-                                model=bg_model,
-                                thinking=bg_thinking,
-                                source="autopilot_hook",
-                                synthetic=_is_synthetic(),
-                            )
-                            if dispatched.get("dispatched") and dispatched.get("job_id"):
-                                bg_job_id = str(dispatched["job_id"])
-                                bg_skip_reason = None
-                            else:
-                                bg_skip_reason = str(dispatched.get("reason") or "dispatch_skipped")
-                        else:
-                            bg_skip_reason = "existing_chrome_not_ready"
-                    else:
-                        daemon_alive, _ = ap.probe_warm_daemon(timeout_s=0.06)
-                        force_bg = os.environ.get("AGY_BRIDGE_FORCE_BG_DISPATCH") == "1"
-                        if daemon_alive or force_bg:
-                            dispatched = ap.spawn_background_job(
-                                prompt=normalized,
-                                title=(normalized.splitlines()[0][:64].strip() or "Everyday Bridge Task"),
-                                task_type="content-draft" if intent.get("execution_writing") else "research",
-                                model=bg_model,
-                                thinking=bg_thinking,
-                                source="autopilot_hook",
-                                synthetic=_is_synthetic(),
-                            )
-                            if dispatched.get("dispatched") and dispatched.get("job_id"):
-                                bg_job_id = str(dispatched["job_id"])
-                                bg_skip_reason = None
-                            else:
-                                bg_skip_reason = str(dispatched.get("reason") or "dispatch_skipped")
-                        else:
-                            bg_skip_reason = "daemon_not_running"
-                            if _should_spawn_warm_daemon(opts):
-                                ap.trigger_background_warm_daemon()
-                elif not opts.get("background_dispatch", True):
-                    bg_skip_reason = "bg_dispatch_disabled"
+                        if force_bg:
+                            chrome_ready = True
                 else:
-                    bg_skip_reason = "local_repo_context" if is_repo_planning else "heavy_tier"
-                    if browser_policy not in ("existing-only", "existing-first"):
-                        daemon_alive, _ = ap.probe_warm_daemon(timeout_s=0.06)
-                        if not daemon_alive and _should_spawn_warm_daemon(opts):
+                    daemon_alive, _ = ap.probe_warm_daemon(timeout_s=0.06)
+                    if force_bg:
+                        daemon_alive = True
+
+                if hasattr(ap, "evaluate_predispatch_plan"):
+                    cwd_val = _extract_payload_cwd(payload)
+                    plan = ap.evaluate_predispatch_plan(
+                        normalized,
+                        tier=str(intent.get("tier") or "everyday"),
+                        cwd=cwd_val,
+                        cfg=opts,
+                        local_llm_healthy=local_llm_healthy,
+                        chrome_ready=chrome_ready,
+                        daemon_alive=daemon_alive,
+                        repo_planning=is_repo_planning,
+                        execution_writing=bool(intent.get("execution_writing", False)),
+                        model=rec_model,
+                        thinking=rec_thinking,
+                    )
+                    if plan.get("dispatch"):
+                        plan_model = str(plan.get("model") or bg_model)
+                        plan_thinking = str(plan.get("thinking") or bg_thinking)
+                        plan_mode = str(plan.get("mode") or "auto")
+                        plan_task_type = str(
+                            plan.get("task_type")
+                            or ("content-draft" if intent.get("execution_writing") else "research")
+                        )
+                        plan_files = plan.get("files") or None
+                        spawn_kwargs: Dict[str, Any] = {
+                            "prompt": normalized,
+                            "title": (normalized.splitlines()[0][:64].strip() or "Everyday Bridge Task"),
+                            "task_type": plan_task_type,
+                            "model": plan_model,
+                            "thinking": plan_thinking,
+                            "source": "autopilot_hook",
+                            "synthetic": _is_synthetic(),
+                        }
+                        if plan_mode and plan_mode != "auto":
+                            spawn_kwargs["mode"] = plan_mode
+                        if plan_files:
+                            spawn_kwargs["files"] = list(plan_files)
+                            if cwd_val:
+                                spawn_kwargs["project"] = cwd_val
+                        if plan.get("preset"):
+                            spawn_kwargs["preset"] = plan.get("preset")
+                        if plan.get("compact") is not None:
+                            spawn_kwargs["compact"] = bool(plan.get("compact"))
+                        if plan.get("pool"):
+                            spawn_kwargs["pool"] = str(plan.get("pool"))
+
+                        dispatched = ap.spawn_background_job(**spawn_kwargs)
+                        if dispatched.get("dispatched") and dispatched.get("job_id"):
+                            bg_job_id = str(dispatched["job_id"])
+                            bg_skip_reason = None
+                            bg_pool = str(plan.get("pool") or "") or None
+                            bg_tier = str(plan.get("tier") or "") or None
+                            bg_model = plan_model
+                            bg_thinking = plan_thinking
+                        else:
+                            bg_skip_reason = str(dispatched.get("reason") or "dispatch_skipped")
+                    else:
+                        if is_attached_policy and not opts.get("existing_attached_bg_dispatch", False):
+                            bg_skip_reason = "existing_chrome_policy"
+                        else:
+                            bg_skip_reason = _map_bg_skip_reason(str(plan.get("reason") or ""))
+                        if not is_attached_policy and not daemon_alive and _should_spawn_warm_daemon(opts):
+                            ap.trigger_background_warm_daemon()
+                else:
+                    if is_attached_policy and not opts.get("existing_attached_bg_dispatch", False):
+                        bg_skip_reason = "existing_chrome_policy"
+                    elif nudge_reason == "everyday_intent_prompt":
+                        if is_attached_policy:
+                            safe, safe_reason = ap.is_safe_for_background_predispatch(
+                                normalized,
+                                tier="everyday",
+                                max_chars=int(opts.get("bg_dispatch_max_chars") or 4000),
+                                browser_policy="warm-pool",
+                                daemon_alive=True,
+                            )
+                        else:
+                            safe, safe_reason = ap.is_safe_for_background_predispatch(
+                                normalized,
+                                tier="everyday",
+                                max_chars=int(opts.get("bg_dispatch_max_chars") or 4000),
+                            )
+                        if not safe:
+                            bg_skip_reason = _map_bg_skip_reason(str(safe_reason))
+                        elif (is_attached_policy and chrome_ready) or (not is_attached_policy and daemon_alive):
+                            dispatched = ap.spawn_background_job(
+                                prompt=normalized,
+                                title=(normalized.splitlines()[0][:64].strip() or "Everyday Bridge Task"),
+                                task_type="content-draft" if intent.get("execution_writing") else "research",
+                                model=bg_model,
+                                thinking=bg_thinking,
+                                source="autopilot_hook",
+                                synthetic=_is_synthetic(),
+                            )
+                            if dispatched.get("dispatched") and dispatched.get("job_id"):
+                                bg_job_id = str(dispatched["job_id"])
+                                bg_skip_reason = None
+                            else:
+                                bg_skip_reason = str(dispatched.get("reason") or "dispatch_skipped")
+                        else:
+                            bg_skip_reason = "existing_chrome_not_ready" if is_attached_policy else "daemon_not_running"
+                            if not is_attached_policy and _should_spawn_warm_daemon(opts):
+                                ap.trigger_background_warm_daemon()
+                    else:
+                        bg_skip_reason = "local_repo_context" if is_repo_planning else "heavy_tier"
+                        if not is_attached_policy and not daemon_alive and _should_spawn_warm_daemon(opts):
                             ap.trigger_background_warm_daemon()
             except Exception:
                 bg_job_id = None
+    elif browser_policy in ("existing-only", "existing-first") and not opts.get("existing_attached_bg_dispatch", False):
+        bg_skip_reason = "existing_chrome_policy"
 
     _record_funnel_event(
         {
@@ -3186,6 +3371,8 @@ def _handle_prompt_submit(
             "bg_skip_reason": bg_skip_reason,
             "background_dispatched": bool(bg_job_id),
             "job_id": bg_job_id,
+            "predispatch_pool": bg_pool,
+            "predispatch_tier": bg_tier,
         },
         payload=payload,
         platform=platform,
@@ -3207,6 +3394,8 @@ def _handle_prompt_submit(
             "bg_skip_reason": bg_skip_reason,
             "background_dispatched": bool(bg_job_id),
             "job_id": bg_job_id,
+            "predispatch_pool": bg_pool,
+            "predispatch_tier": bg_tier,
             "decision": "nudge",
             "status": "ok",
         },
@@ -3216,7 +3405,7 @@ def _handle_prompt_submit(
 
     is_fanout = bool(
         re.search(
-            r"并行|fanout|多(?:个|种)(?:方案|方向|思路|选项)|(?:multi-?option|parallel)",
+            r"\u5e76\u884c|fanout|\u591a(?:\u4e2a|\u79cd)(?:\u65b9\u6848|\u65b9\u5411|\u601d\u8def|\u9009\u9879)|(?:multi-?option|parallel)",
             normalized,
             re.IGNORECASE,
         )
@@ -3226,13 +3415,14 @@ def _handle_prompt_submit(
         tier=str(intent.get("tier") or "heavy"),
         repo_planning=is_repo_planning,
         execution_writing=bool(intent.get("execution_writing", False)),
-        recommended_model=rec_model,
-        recommended_thinking=rec_thinking,
+        recommended_model=bg_model if bg_job_id else rec_model,
+        recommended_thinking=bg_thinking if bg_job_id else rec_thinking,
         browser_policy=browser_policy,
         bg_job_id=bg_job_id,
         decision_id=decision_id,
         is_fanout=is_fanout,
         is_stacktrace=is_stacktrace,
+        bg_pool=bg_pool,
     )
     if carryover_msg and mode in ("advisory", "hybrid", "enforce"):
         msg = f"{carryover_msg}\n{msg}"
