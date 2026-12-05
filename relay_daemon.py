@@ -33,7 +33,7 @@ if _THIS_DIR not in sys.path:
 
 import web_relay  # noqa: E402
 
-DAEMON_VERSION = "2.10.1"
+DAEMON_VERSION = "2.11.0"
 TASK_SPACE_NAME = "agy-bridge-warm-pool"
 DEFAULT_RUNTIME_DIR = Path("~/.local/share/agy-gemini-bridge")
 DEFAULT_RELAY_SOCK = DEFAULT_RUNTIME_DIR / "relay.sock"
@@ -515,6 +515,11 @@ function isCustomGemUrl(url) {
   return String(url || "").includes("/gem/");
 }
 
+function accountPrefix(pathname) {
+  const m = String(pathname || "").match(/^(\/u\/\d+)(?:\/|$)/);
+  return m ? m[1] : "";
+}
+
 function sameGeminiRoute(curUrl, targetUrl) {
   try {
     const a = new URL(curUrl);
@@ -523,7 +528,8 @@ function sameGeminiRoute(curUrl, targetUrl) {
     if (isCustomGemUrl(targetUrl)) {
       return a.pathname === b.pathname;
     }
-    return /^(\/u\/\d+)?\/app(\/|$)/.test(a.pathname);
+    if (!/^(\/u\/\d+)?\/app(\/|$)/.test(a.pathname)) return false;
+    return accountPrefix(a.pathname) === accountPrefix(b.pathname);
   } catch (_e) {
     return false;
   }
@@ -826,7 +832,7 @@ async function enableToolMode(page, modeName) {
   await page.waitForTimeout(400);
 }
 
-async function uploadAttachments(page, filePaths, uploadTimeoutS, debugUpload) {
+async function uploadAttachments(page, filePaths, uploadTimeoutS, debugUpload, uploadStallFastFailS) {
   if (!filePaths || !filePaths.length) return;
   const auth0 = await checkAuth(page);
   if (auth0) throw new Error("AUTH_ERROR:" + auth0);
@@ -930,8 +936,16 @@ async function uploadAttachments(page, filePaths, uploadTimeoutS, debugUpload) {
     );
 
     let lastRes = { settled: false, state: {} };
+    let lastProgressAt = Date.now();
+    let prevCount = -1;
+    let prevMatched = -1;
+    let stalledFastFail = false;
+    const stallMs = Math.max(500, (Number(uploadStallFastFailS) || 12) * 1000);
+    const totalBudgetMs = Math.max(5, Number(uploadTimeoutS) || 30) * 1000;
     while (Date.now() < deadlineMs) {
-      const sliceMs = Math.min(8000, Math.max(400, deadlineMs - Date.now()));
+      const remTotalMs = Math.max(100, deadlineMs - Date.now());
+      const remStallMs = stallMs < totalBudgetMs ? Math.max(100, lastProgressAt + stallMs - Date.now()) : remTotalMs;
+      const sliceMs = Math.min(8000, remTotalMs, remStallMs);
       const step = await page.evaluate(
         ({ maxSliceMs }) =>
           new Promise((resolve) => {
@@ -950,9 +964,24 @@ async function uploadAttachments(page, filePaths, uploadTimeoutS, debugUpload) {
           }),
         { maxSliceMs: sliceMs }
       );
-      if (step && step.state) lastRes.state = step.state;
+      if (step && step.state) {
+        lastRes.state = step.state;
+        const cNow = Number(step.state.count || 0);
+        const mNow = Number(step.state.matchedCount || 0);
+        if (cNow > prevCount || mNow > prevMatched) {
+          prevCount = cNow;
+          prevMatched = mNow;
+          lastProgressAt = Date.now();
+        }
+      }
       if (step && !step.pending) {
         lastRes = step;
+        break;
+      }
+      const stNow = lastRes.state || {};
+      const enoughNow = Number(stNow.matchedCount || 0) >= expectedSoFar.length || Number(stNow.count || 0) >= targetCount;
+      if (!enoughNow && stallMs < totalBudgetMs && Date.now() - lastProgressAt >= stallMs) {
+        stalledFastFail = true;
         break;
       }
     }
@@ -965,7 +994,7 @@ async function uploadAttachments(page, filePaths, uploadTimeoutS, debugUpload) {
     const st = lastRes.state || {};
     if (st.authError) throw new Error("AUTH_ERROR:" + st.authError);
     if (st.errorText) throw new Error("UPLOAD_ERROR:Gemini attachment upload failed: " + st.errorText);
-    return { settled: Boolean(lastRes.settled), state: st };
+    return { settled: Boolean(lastRes.settled), stalled: stalledFastFail, state: st };
   }
 
   const allExpected = filePaths.map((p) => path.basename(String(p)));
@@ -989,8 +1018,9 @@ async function uploadAttachments(page, filePaths, uploadTimeoutS, debugUpload) {
       if (debugUpload && res.state.errorText) {
         diag.push(`alert=${JSON.stringify(res.state.errorText)}`);
       }
+      const prefix = res.stalled ? "upload_stall: " : "";
       throw new Error(
-        `UPLOAD_ERROR:Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
+        `UPLOAD_ERROR:${prefix}Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
       );
     }
     return;
@@ -1020,8 +1050,9 @@ async function uploadAttachments(page, filePaths, uploadTimeoutS, debugUpload) {
       if (debugUpload && res.state.errorText) {
         diag.push(`alert=${JSON.stringify(res.state.errorText)}`);
       }
+      const prefix = res.stalled ? "upload_stall: " : "";
       throw new Error(
-        `UPLOAD_ERROR:Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
+        `UPLOAD_ERROR:${prefix}Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
       );
     }
     settledCount = Number(res.state.count || targetCount);
@@ -1412,7 +1443,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
       if (s && s.result) return s.result;
       const p = s && typeof s.sample === "function" ? s.sample() : {};
       const quietMs = s ? Date.now() - s.lastChangedAt : 0;
-      if (s && p.count > 0 && p.hasHeader && quietMs >= 3000) {
+      if (s && p.count > 0 && p.hasHeader && !p.stopActive && !p.hasSpinner && quietMs >= 3000) {
         return { status: "done", reason: "deadline_header_quiescent", quiescenceRecovered: true, probe: p };
       }
       return { status: p.stopActive ? "mid_stream_timeout" : "timeout", probe: p };
@@ -1439,6 +1470,7 @@ async function handleRelay(params) {
   const thinking = String(params.thinking || "High");
   const timeoutS = Math.max(15, Number(params.timeout) || 240);
   const uploadTimeoutS = Math.max(5, Number(params.upload_timeout) || 30);
+  const uploadStallFastFailS = Math.max(0.5, Number(params.upload_stall_fast_fail_s) || 12);
   const debugUpload = Boolean(params.debug_upload);
   const toolMode = String(params.tool_mode || "");
   const attachments = Array.isArray(params.attachments) ? params.attachments : [];
@@ -1535,7 +1567,7 @@ async function handleRelay(params) {
 
       const tUploadStart = Date.now();
       if (attachments.length) {
-        await uploadAttachments(page, attachments, uploadTimeoutS, debugUpload);
+        await uploadAttachments(page, attachments, uploadTimeoutS, debugUpload, uploadStallFastFailS);
       }
       const tUploadEnd = Date.now();
 
@@ -2540,6 +2572,10 @@ class WarmPoolDaemon:
                     "thinking": thinking,
                     "timeout": timeout_s,
                     "upload_timeout": float(params.get("upload_timeout") or 30.0),
+                    "upload_stall_fast_fail_s": float(
+                        params.get("upload_stall_fast_fail_s")
+                        or web_relay.resolve_upload_stall_fast_fail_seconds()
+                    ),
                     "debug_upload": bool(params.get("debug_upload")),
                     "tool_mode": str(params.get("tool_mode") or ""),
                 },
@@ -2892,6 +2928,7 @@ def relay_via_warm_pool(
     auto_start: bool = True,
     pool_size: Optional[int] = None,
     tab_id: Optional[str] = None,
+    upload_stall_fast_fail_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Send a task over the persistent Warm Ego Lite Tab Pool daemon with fail-closed staging."""
     sock = resolve_socket_path(sock_path)
@@ -2948,6 +2985,9 @@ def relay_via_warm_pool(
                     "timeout": int(timeout),
                     "tool_mode": tool_mode or "",
                     "upload_timeout": float(upload_timeout),
+                    "upload_stall_fast_fail_s": float(
+                        web_relay.resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s)
+                    ),
                     "debug_upload": bool(debug_upload),
                 },
             },
@@ -3018,8 +3058,12 @@ def relay_via_warm_pool(
             "result_chars": len(result_md),
             "saved_assets": saved_assets,
             "chat_url": str(resp.get("chat_url") or ""),
+            "gemini_url": target_url,
             "warm_pool": True,
         }
+        acct_idx = web_relay._extract_account_index(target_url)
+        if acct_idx is not None:
+            out["account_index"] = acct_idx
         if isinstance(resp.get("timing_ms"), dict):
             out["timing_ms"] = resp["timing_ms"]
         return out
