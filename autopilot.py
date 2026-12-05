@@ -1058,7 +1058,7 @@ def read_local_llm_health_cached(
     except (TypeError, ValueError):
         ttl_s = 30.0
 
-    pr = _try_import_pool_router()
+    pr = sys.modules.get("pool_router")
     if pr is not None and hasattr(pr, "probe_local_llm_cached"):
         try:
             return pr.probe_local_llm_cached(
