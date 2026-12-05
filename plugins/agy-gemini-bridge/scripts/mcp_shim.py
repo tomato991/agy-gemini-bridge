@@ -11,9 +11,9 @@ def _read_epoch(ep_file):
     try:
         with open(ep_file, "r", encoding="utf-8") as fh: d = json.load(fh); return d if isinstance(d, dict) else {}
     except (OSError, ValueError): return {}
-def _uds_exchange(sock_path, env_msg, timeout=180.0):
+def _uds_exchange(sock_path, env_msg, timeout=None):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout); sock.connect(sock_path)
+        sock.settimeout(float(timeout if timeout is not None else (os.environ.get("AGY_MCP_UDS_TIMEOUT") or "300.0"))); sock.connect(sock_path)
         raw = json.dumps(env_msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         sock.sendall(struct.pack("!I", len(raw)) + raw)
         buf, need = bytearray(), 4

@@ -455,6 +455,11 @@ class RelayAndSyncTests(unittest.TestCase):
 
             fake_page = mock.MagicMock()
             fake_page.locator.side_effect = _cdp_locator
+            fake_page.evaluate.side_effect = lambda script, arg=None: (
+                {"ok": True, "method": "synthetic_paste", "text": arg["text"]}
+                if isinstance(arg, dict) and "text" in arg
+                else ("Gemini CDP synthetic reply." if "querySelectorAll" in script else None)
+            )
             fake_ctx = mock.MagicMock()
             fake_ctx.new_page.return_value = fake_page
             fake_browser = mock.MagicMock()
@@ -3256,7 +3261,9 @@ class CdpParityAndSecurityRegressionTests(unittest.TestCase):
 
             fake_page.locator.side_effect = loc_disp
             fake_page.evaluate.side_effect = lambda script, arg=None: (
-                {"ok": True} if "execCommand" in script else ("## Done" if "querySelectorAll" in script else None)
+                {"ok": True, "method": "synthetic_paste", "text": arg["text"]}
+                if ("ClipboardEvent" in script or "execCommand" in script) and isinstance(arg, dict)
+                else ("## Done" if "querySelectorAll" in script else None)
             )
             fake_ctx = mock.MagicMock()
             fake_ctx.new_page.return_value = fake_page
@@ -3379,7 +3386,9 @@ class CdpParityAndSecurityRegressionTests(unittest.TestCase):
 
             fake_page.locator.side_effect = loc_disp
             fake_page.evaluate.side_effect = lambda script, arg=None: (
-                {"ok": True} if "execCommand" in script else ("Unmocked CDP ok." if "querySelectorAll" in script else None)
+                {"ok": True, "method": "synthetic_paste", "text": arg["text"]}
+                if ("ClipboardEvent" in script or "execCommand" in script) and isinstance(arg, dict)
+                else ("Unmocked CDP ok." if "querySelectorAll" in script else None)
             )
             fake_ctx = mock.MagicMock()
             fake_ctx.new_page.return_value = fake_page
