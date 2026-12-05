@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v3.1.0).
+"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v3.2.0).
 
 Exposes native eager tools inside AGY CLI / Antigravity 2.0 (matching official
 swarm / schedule / agy-fast ergonomics):
@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 SERVER_NAME = "agy-gemini-bridge"
-SERVER_VERSION = "3.1.0"
+SERVER_VERSION = "3.2.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({
     "2024-11-05",

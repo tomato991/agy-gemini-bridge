@@ -188,7 +188,7 @@ def probe_gemini_reachability(timeout_seconds: float = 5.0, env: Optional[Mappin
 
     proxies = {k: v for k, v in (("http", http_p), ("https", https_p)) if v}
     opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirectHandler())
-    req = urllib.request.Request(_GEMINI_PROBE_URL, headers={"User-Agent": "agy-gemini-bridge/3.1.0"}, method="GET")
+    req = urllib.request.Request(_GEMINI_PROBE_URL, headers={"User-Agent": "agy-gemini-bridge/3.2.0"}, method="GET")
     try:
         with opener.open(req, timeout=max(0.5, float(timeout_seconds))) as resp:
             code = int(getattr(resp, "status", None) or resp.getcode() or 200)

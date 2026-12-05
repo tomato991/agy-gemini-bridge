@@ -5,7 +5,7 @@ description: >-
   enforce, status, pools, usage, jobs, handoff, or <prompt>).
 ---
 
-# `/bridge` — Bridge Autopilot Control (v3.1.0)
+# `/bridge` — Bridge Autopilot Control (v3.2.0)
 
 Use mounted native MCP tools directly (one call per slash turn):
 
@@ -22,6 +22,8 @@ Use mounted native MCP tools directly (one call per slash turn):
 | `/bridge handoff` | `mcp_agy-gemini-bridge_bridge_jobs(action="handoff", from_brain="latest")` |
 | `/bridge <prompt>` | `mcp_agy-gemini-bridge_bridge_run(prompt="<prompt>", preset=..., compact=true)` |
 
-CLI ops outside MCP: `agy-bridge upgrade`, `lint`, `eval-context`, `patch-apply`, `factory`, `land`.
+`design-canvas`: diagrams/SVGs; compact guard trims logs + `>6`-turn drift hints.
+
+CLI: `agy-bridge upgrade`, `lint`, `eval-context`, `patch-apply`, `factory`, `land`.
 
 Report crisply: Autopilot `ON`/`OFF`, guard mode (`advisory`/`hybrid`/`enforce`), `local_llm_auto`, and Warm Pool status (`ready`/`warming`/`stopped`).

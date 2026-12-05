@@ -99,9 +99,9 @@ def _fresh_cold_summary(src_dir: Path, tmp_copy_dir: Path, *, days: int = 14) ->
 def test_guard_ops_deduplicated_funnel_resolvers_and_versions() -> None:
     assert guard_ops._resolve_funnel_max_bytes is analytics._resolve_funnel_max_bytes
     assert guard_ops._resolve_funnel_max_archives is analytics._resolve_funnel_max_archives
-    assert guard_ops.GUARD_OPS_VERSION == "3.1.0"
-    assert agy_guard.GUARD_VERSION == "3.1.0"
-    assert agy_guard.POLICY_VERSION == "3.1.0-autopilot"
+    assert guard_ops.GUARD_OPS_VERSION == "3.2.0"
+    assert agy_guard.GUARD_VERSION == "3.2.0"
+    assert agy_guard.POLICY_VERSION == "3.2.0-autopilot"
 
 
 def test_funnel_cache_cold_warm_append_rotation_and_truncation_bit_exact(tmp_path: Path) -> None:

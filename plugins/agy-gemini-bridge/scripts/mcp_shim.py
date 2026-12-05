@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frozen <=120-LOC stdlib stdio-to-UDS MCP shim for agy-gemini-bridge (v3.1.0)."""
+"""Frozen <=120-LOC stdlib stdio-to-UDS MCP shim for agy-gemini-bridge (v3.2.0)."""
 from __future__ import annotations
 import fcntl, hashlib, json, os, pathlib, re, socket, struct, subprocess, sys, threading, time, uuid
 SAFE_RETRY_TOOLS = frozenset({"tools/list", "bridge_status", "bridge_doctor", "bridge_autopilot", "bridge_usage", "bridge_jobs_peek"})
@@ -111,7 +111,7 @@ def main():
         except (UnicodeDecodeError, ValueError): _write_out({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}); continue
         m = msg.get("method") if isinstance(msg, dict) else None
         if m == "initialize" and "id" in msg:
-            req_p, _STATE["init"] = str((msg.get("params") or {}).get("protocolVersion") or ""), True; _write_out({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": req_p if req_p in PROTO_VERS else "2024-11-05", "capabilities": {"tools": {"listChanged": True}}, "serverInfo": {"name": "agy-gemini-bridge", "version": "3.1.0"}}})
+            req_p, _STATE["init"] = str((msg.get("params") or {}).get("protocolVersion") or ""), True; _write_out({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": req_p if req_p in PROTO_VERS else "2024-11-05", "capabilities": {"tools": {"listChanged": True}}, "serverInfo": {"name": "agy-gemini-bridge", "version": "3.2.0"}}})
         elif m == "notifications/initialized": _STATE["init"] = True
         else: t = threading.Thread(target=_dispatch, args=(msg, rt_dir, ep_file, lock_path), daemon=True); t.start(); pending = [p for p in pending if p.is_alive()] + [t]
     for t in pending: t.join(timeout=180.0)

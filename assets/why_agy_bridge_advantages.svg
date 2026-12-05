@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 520" width="1120" height="520" role="img">
   <rect x="1" y="1" width="1118" height="518" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
 
-  <text x="28" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">Why agy-gemini-bridge v3.1.0 — Four Production Engineering Pillars</text>
+  <text x="28" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">Why agy-gemini-bridge v3.2.0 — Four Production Engineering Pillars</text>
   <text x="28" y="55" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Absolute latency, memory, Chrome transport &amp; Git co-maintenance specs built for direct tool-to-tool comparison</text>
   <rect x="932" y="18" width="162" height="28" rx="14" fill="#ECFDF5" stroke="#059669" stroke-width="1.2"/>
-  <text x="1013" y="36" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="700" fill="#047857">v3.1.0 | Production</text>
+  <text x="1013" y="36" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="700" fill="#047857">v3.2.0 | Production</text>
   <line x1="24" y1="68" x2="1096" y2="68" stroke="#E2E8F0" stroke-width="1"/>
 
   <!-- PILLAR 1 -->

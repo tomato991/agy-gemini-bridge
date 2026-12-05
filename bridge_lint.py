@@ -12,6 +12,10 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+EXPECTED_LOCKSTEP_VERSION = "3.2.0"
+MCP_TOOL_CAP = 8
+_SSOT_EXTRACT_SYMBOL = "EXTRACT_RESPONSE_MARKDOWN_JS"
+
 PROSE_BYTE_BUDGETS: Tuple[Tuple[str, int], ...] = (
     ("plugins/agy-gemini-bridge/rules/AGENTS.md", 1800),
     ("skills/agy-gemini-bridge/SKILL.md", 3500),
@@ -387,22 +391,157 @@ def _check_version_lockstep(repo_root: Path) -> Dict[str, Any]:
     if missing:
         failures.append(f"version_lockstep: missing version in {missing}")
     present_vals: Set[str] = {v for v in versions.values() if v}
-    if len(present_vals) > 1:
-        failures.append(f"version_lockstep: mismatched versions {versions}")
+    mismatched = {k: v for k, v in versions.items() if v and v != EXPECTED_LOCKSTEP_VERSION}
+    if len(present_vals) > 1 or mismatched:
+        failures.append(
+            f"version_lockstep: expected {EXPECTED_LOCKSTEP_VERSION}, got {versions}"
+        )
     elif not present_vals:
         failures.append("version_lockstep: no versions discovered")
 
-    canonical = next(iter(present_vals)) if len(present_vals) == 1 and not missing else None
+    canonical = (
+        EXPECTED_LOCKSTEP_VERSION
+        if present_vals == {EXPECTED_LOCKSTEP_VERSION} and not missing
+        else None
+    )
     return {
         "name": "version_lockstep",
         "ok": not failures,
-        "details": {"canonical": canonical, "versions": versions},
+        "details": {"expected": EXPECTED_LOCKSTEP_VERSION, "canonical": canonical, "versions": versions},
+        "failures": failures,
+    }
+
+
+def _ast_assigned_names(tree: ast.AST) -> Set[str]:
+    names: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+    return names
+
+
+def _check_single_extract_js_ssot(repo_root: Path) -> Dict[str, Any]:
+    """Assert relay_daemon.py does NOT redefine EXTRACT_RESPONSE_MARKDOWN_JS."""
+    failures: List[str] = []
+    relay_path = repo_root / "relay_daemon.py"
+    web_path = repo_root / "web_relay.py"
+    redefined_in_daemon = False
+    web_defined: Optional[bool] = None
+
+    if not relay_path.is_file():
+        failures.append("single_extract_js_ssot: missing relay_daemon.py")
+    else:
+        try:
+            tree = ast.parse(relay_path.read_text(encoding="utf-8"), filename="relay_daemon.py")
+            redefined_in_daemon = _SSOT_EXTRACT_SYMBOL in _ast_assigned_names(tree)
+            if redefined_in_daemon:
+                failures.append(
+                    f"single_extract_js_ssot: relay_daemon.py redefines {_SSOT_EXTRACT_SYMBOL}"
+                )
+        except SyntaxError as exc:
+            failures.append(f"single_extract_js_ssot: invalid AST in relay_daemon.py: {exc}")
+
+    if web_path.is_file():
+        try:
+            w_tree = ast.parse(web_path.read_text(encoding="utf-8"), filename="web_relay.py")
+            web_defined = _SSOT_EXTRACT_SYMBOL in _ast_assigned_names(w_tree)
+            if not web_defined:
+                failures.append(
+                    f"single_extract_js_ssot: web_relay.py missing canonical {_SSOT_EXTRACT_SYMBOL}"
+                )
+        except SyntaxError as exc:
+            failures.append(f"single_extract_js_ssot: invalid AST in web_relay.py: {exc}")
+
+    return {
+        "name": "single_extract_js_ssot",
+        "ok": not failures,
+        "details": {"redefined_in_relay_daemon": redefined_in_daemon, "defined_in_web_relay": web_defined},
+        "failures": failures,
+    }
+
+
+def _extract_tool_names_from_ast(tree: ast.AST) -> List[str]:
+    names: List[str] = []
+    for node in getattr(tree, "body", ()):
+        target_id: Optional[str] = None
+        value_node: Optional[ast.AST] = None
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id in ("TOOL_DEFINITIONS", "MCP_TOOLS"):
+                    target_id = t.id
+                    value_node = node.value
+                    break
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id in ("TOOL_DEFINITIONS", "MCP_TOOLS"):
+                target_id = node.target.id
+                value_node = node.value
+        if target_id and isinstance(value_node, (ast.List, ast.Tuple)):
+            for elt in value_node.elts:
+                if isinstance(elt, ast.Dict):
+                    for k_node, v_node in zip(elt.keys, elt.values):
+                        if (
+                            isinstance(k_node, ast.Constant)
+                            and k_node.value == "name"
+                            and isinstance(v_node, ast.Constant)
+                            and isinstance(v_node.value, str)
+                        ):
+                            names.append(v_node.value)
+    return names
+
+
+def _check_mcp_tool_cap_yagni(repo_root: Path) -> Dict[str, Any]:
+    """Assert mcp_server.py / bridge.py exposes <= 8 MCP tools with zero tool_lookup bloat."""
+    failures: List[str] = []
+    mcp_rel = "plugins/agy-gemini-bridge/scripts/mcp_server.py"
+    mcp_path = repo_root / mcp_rel
+    bridge_path = repo_root / "bridge.py"
+    tool_names: List[str] = []
+    bloat_hits: List[str] = []
+    bloat_re = re.compile(r"\bdef\s+tool_lookup\b|[\"']tool_lookup[\"']")
+
+    if not mcp_path.is_file():
+        failures.append(f"mcp_tool_cap_yagni: missing {mcp_rel}")
+    else:
+        mcp_text = mcp_path.read_text(encoding="utf-8")
+        if bloat_re.search(mcp_text):
+            bloat_hits.append(mcp_rel)
+        try:
+            tree = ast.parse(mcp_text, filename=mcp_rel)
+            tool_names = _extract_tool_names_from_ast(tree)
+        except SyntaxError as exc:
+            failures.append(f"mcp_tool_cap_yagni: invalid AST in {mcp_rel}: {exc}")
+
+    if bridge_path.is_file():
+        b_text = bridge_path.read_text(encoding="utf-8")
+        if bloat_re.search(b_text):
+            bloat_hits.append("bridge.py")
+        try:
+            b_tree = ast.parse(b_text, filename="bridge.py")
+            b_tools = _extract_tool_names_from_ast(b_tree)
+            if b_tools:
+                tool_names.extend(b_tools)
+        except SyntaxError as exc:
+            failures.append(f"mcp_tool_cap_yagni: invalid AST in bridge.py: {exc}")
+
+    if len(tool_names) > MCP_TOOL_CAP:
+        failures.append(
+            f"mcp_tool_cap_yagni: {len(tool_names)} MCP tools exceed cap <= {MCP_TOOL_CAP}: {tool_names}"
+        )
+    if "tool_lookup" in tool_names or bloat_hits:
+        failures.append(
+            f"mcp_tool_cap_yagni: forbidden tool_lookup meta-tool bloat in {sorted(set(bloat_hits)) or tool_names}"
+        )
+
+    return {
+        "name": "mcp_tool_cap_yagni",
+        "ok": not failures,
+        "details": {"tool_count": len(tool_names), "cap": MCP_TOOL_CAP, "tools": tool_names, "bloat_hits": bloat_hits},
         "failures": failures,
     }
 
 
 def run_lint(repo_root: Path, *, check_version_lockstep: bool = True) -> Dict[str, Any]:
-    """Run all 7 structural invariant checks on repo_root."""
+    """Run all 9 structural invariant checks on repo_root."""
     root = Path(repo_root).resolve()
     checks = [
         _check_prose_byte_budgets(root),
@@ -411,6 +550,8 @@ def run_lint(repo_root: Path, *, check_version_lockstep: bool = True) -> Dict[st
         _check_fast_import_hygiene(root),
         _check_plugin_schema_integrity(root),
         _check_airgap_policy_contract(root),
+        _check_single_extract_js_ssot(root),
+        _check_mcp_tool_cap_yagni(root),
     ]
     if check_version_lockstep:
         checks.append(_check_version_lockstep(root))
