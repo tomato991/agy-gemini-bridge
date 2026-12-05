@@ -7,7 +7,7 @@ description: >-
   check token savings (`/bridge usage`), or immediately offload a prompt (`/bridge <task>`).
 ---
 
-# `/bridge` — Persistent Background Bridge Autopilot Control (v2.11.0)
+# `/bridge` — Persistent Background Bridge Autopilot Control (v3.0.0)
 
 Use the native eager MCP tools from `agy-gemini-bridge` directly (never shell out to `agy-bridge` when the native MCP tools are available).
 
@@ -26,7 +26,9 @@ Match the user's arguments after `/bridge`:
 | `/bridge usage` | Call `mcp_agy-gemini-bridge_bridge_usage()` — reports invocations, Bridge tokens consumed, AGY saved tokens, pool/preset counters, and auto-trigger funnel. |
 | `/bridge jobs` | Call `mcp_agy-gemini-bridge_bridge_jobs(action="list")` — lists active & recent background autopilot jobs (supports `status`, `wait` [with `include_full_text=true|false`, returning non-error `still_running` while active], `cancel`). |
 | `/bridge handoff` | Call `mcp_agy-gemini-bridge_bridge_jobs(action="handoff", from_brain="latest")` — exports a sanitized `<=24 KiB` `HANDOFF.md` for quota relay. |
-| `/bridge <prompt>` | Call `mcp_agy-gemini-bridge_bridge_run(prompt="<prompt>", preset=..., compact=..., include_full_text=...)` — offloads via Multi-Pool Router (Local `:11435` fast-path for short everyday/compress prompts, multi-account `/u/{i}/app` Web Gemini with cascade failover, or opt-in HTTP API). |
+| `/bridge <prompt>` | Call `mcp_agy-gemini-bridge_bridge_run(prompt="<prompt>", preset=..., compact=..., include_full_text=...)` — offloads via Multi-Pool Router (Local `:11435` fast-path for short everyday/compress prompts, multi-account `/u/{i}/app` Web Gemini with cascade failover and `<=85k` synthetic paste, or opt-in HTTP API; supports `wish-patch` for `AGY_PATCH_V1`). |
+
+For Zero-Restart Hot-MCP upgrades and Dual-End Git Co-Maintenance outside MCP, use CLI commands `agy-bridge upgrade`, `agy-bridge patch-apply`, `agy-bridge factory`, and `agy-bridge land`.
 
 ## Reporting Back
 

@@ -20,8 +20,8 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-GUARD_VERSION = "2.11.0"
-POLICY_VERSION = "2.11.0-autopilot"
+GUARD_VERSION = "3.0.0"
+POLICY_VERSION = "3.0.0-autopilot"
 SCHEMA_VERSION = "1.0.0"
 FUNNEL_SCHEMA_VERSION = 2
 DEFAULT_FUNNEL_MAX_BYTES = 15 * 1024 * 1024

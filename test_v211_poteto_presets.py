@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated unit tests for prompt_presets.py (agy-gemini-bridge v2.11.0)."""
+"""Isolated unit tests for prompt_presets.py (agy-gemini-bridge v3.0.0)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ def test_presets_metadata_and_footer_hygiene() -> None:
         "wish-implement",
         "wish-debug",
         "wish-compress",
+        "wish-patch",
     ]
     for item in presets:
         assert item["description"]
