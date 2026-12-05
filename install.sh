@@ -22,6 +22,7 @@ OFFLINE=0
 FORCE=0
 DRY_RUN=0
 UNINSTALL=0
+DEPLOY_MODE="symlink"
 
 usage() {
   cat <<'EOF'
@@ -33,6 +34,8 @@ Options:
   --prefix <dir>              Install CLI symlinks under <dir>/bin (default: ~/.local)
   --mode <mode>               Guard mode: advisory | shadow | enforce | off (default: advisory)
   --browser-policy <policy>   Browser launch policy: auto | existing-only | existing-first | warm-pool (default: auto)
+  --symlink                   Symlink plugins/agy-gemini-bridge directly for zero-drift SSOT (default)
+  --copy                      Copy plugins/agy-gemini-bridge instead of symlinking (fallback)
   --legacy-skill              Also symlink ~/.gemini/config/skills/agy-gemini-bridge
   --systemd                   Install optional systemd --user units (Linux only)
   --with-drive                Initialize optional rclone Google Drive bus during setup
@@ -75,6 +78,14 @@ while [ "$#" -gt 0 ]; do
       ;;
     --legacy-skill)
       LEGACY_SKILL=1
+      shift
+      ;;
+    --symlink)
+      DEPLOY_MODE="symlink"
+      shift
+      ;;
+    --copy)
+      DEPLOY_MODE="copy"
       shift
       ;;
     --systemd)
@@ -282,6 +293,22 @@ if python3 -B "${REPO_DIR}/bridge.py" setup --help >/dev/null 2>&1; then
 else
   PYTHONPATH="${REPO_DIR}${PYTHONPATH:+:$PYTHONPATH}" \
     python3 -B "${REPO_DIR}/dx_ops.py" setup "${SETUP_ARGS[@]}"
+fi
+
+PLUGIN_DST="${HOME}/.gemini/config/plugins/agy-gemini-bridge"
+if [ "${DEPLOY_MODE}" = "copy" ]; then
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    echo "[dry-run] would copy ${REPO_DIR}/plugins/agy-gemini-bridge -> ${PLUGIN_DST}"
+  else
+    if [ -L "${PLUGIN_DST}" ]; then
+      rm -f "${PLUGIN_DST}"
+    elif [ -e "${PLUGIN_DST}" ]; then
+      rm -rf "${PLUGIN_DST}"
+    fi
+    mkdir -p "$(dirname -- "${PLUGIN_DST}")"
+    cp -R "${REPO_DIR}/plugins/agy-gemini-bridge" "${PLUGIN_DST}"
+    echo "[copied] ${PLUGIN_DST} <- ${REPO_DIR}/plugins/agy-gemini-bridge"
+  fi
 fi
 
 if [ "${INSTALL_SYSTEMD}" -eq 1 ]; then
