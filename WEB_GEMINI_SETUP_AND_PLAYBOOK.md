@@ -1,4 +1,4 @@
-# Web Gemini Capability Boundaries, Cross-Machine Setup & Playbook (`agy-bridge` v3.1.0)
+# Web Gemini Capability Boundaries, Cross-Machine Setup & Playbook (`agy-bridge` v3.2.0)
 
 > Applies across Linux, macOS, WSL, and browser endpoints sharing your Google account. Workspace extensions, Gem bindings, and Cloud Scheduled Actions roam with the signed-in Google account.
 
@@ -80,8 +80,8 @@ Use the templates in `05_SCHEDULED/SCHEDULED_TEMPLATES.md` (Daily AI/LLM Researc
    Pack research prompt -> run Web Gemini **Deep Research** -> **Export to Docs** -> `agy-bridge pull-doc --task-id <taskId> --latest --collect`.
 3. **Data Cleaning & Analysis (`--type data-analysis`)**:
    Pass sanitized CSV/logs via `--extra-context` or `--attach` -> run Web Gemini Python sandbox -> Export to Sheets/Docs -> `pull-doc` or `submit --clipboard`.
-4. **Specs & Prototypes (`--type design-canvas` / `content-draft`)**:
-   Iterate RFCs/UI specs in Web Gemini **Canvas** -> Export to Docs -> `pull-doc --latest --collect` -> AGY implements cleanly.
+4. **Specs, Diagrams & Visual Artifacts (`--type design-canvas` / `content-draft`)**:
+   Iterate RFCs, UI specs, SVG diagrams, and architecture illustrations in Web Gemini **Canvas** (`detect_visual_artifact_intent` routes diagram/SVG prompts automatically to `design-canvas`); local extraction captures inline `<svg viewBox>` via `XMLSerializer` and `immersive-entry-chip` / `design-canvas` DOM cards, or export to Docs -> `pull-doc --latest --collect`.
 
 ---
 
@@ -95,7 +95,7 @@ agy-bridge lint
 agy-bridge browser status
 agy-bridge browser connect --wait-allow 60
 
-# 1. Single-process fast path (v3.1.0 multi-pool + Poteto presets)
+# 1. Single-process fast path (v3.2.0 multi-pool + Poteto presets)
 agy-bridge run "Audit module boundaries" --project <repo> --files bridge.py \
   --model "4 Neon" --thinking XHigh --preset wish-audit --compact
 
@@ -114,7 +114,7 @@ agy-bridge factory --spec factory_spec.json --repo .
 agy-bridge land <taskId> --repo . --verify-cmd "pytest -q"
 ```
 
-- **Transport Hardening (`network_profile.py`, `web_relay.py`, v3.1.0)**: Enforces unified proxy routing + `--disable-quic`, `<=85k` UTF-16 (`96 KiB` UTF-8 exact surrogate counting) isolated `ClipboardEvent('paste')` with `16 KB` chunk fallback and fail-closed `AGY_EOF` canary, single-`.txt` bundle aggregation (`<=350 KiB`, `12.0s` stall fallback), and `35.0s` `_wait_ready` with `15s` soft-reload recovery.
+- **Transport, Streaming & Extraction Hardening (`network_profile.py`, `web_relay.py`, `relay_daemon.py`, v3.2.0)**: Enforces unified proxy routing + `--disable-quic`, `<=85k` UTF-16 (`96 KiB` UTF-8 exact surrogate counting) isolated `ClipboardEvent('paste')` with `16 KB` chunk fallback and fail-closed `AGY_EOF` canary, single-`.txt` bundle aggregation (`<=350 KiB`, `12.0s` stall fallback), native Playwright `page.expect_file_chooser()` upload fallback with chip verification, unified `StreamSettleTracker` with `"Show thinking"` flicker normalization (`stable_hits >= 3`, `stable_span_s >= 2.0`), 4-tier `EXTRACT_RESPONSE_MARKDOWN_JS` SSOT (`code-block pre code` -> inline `<svg viewBox>` -> `immersive-entry-chip` / `design-canvas` / `content-draft` -> text + bare `"SVG"`/`"Code"` sentinel retry), and `35.0s` `_wait_ready` with `15s` soft-reload recovery.
 
 ---
 

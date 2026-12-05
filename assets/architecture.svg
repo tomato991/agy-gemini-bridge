@@ -18,10 +18,10 @@
   </defs>
   <rect x="1" y="1" width="1118" height="488" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
 
-  <text x="28" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">agy-gemini-bridge v3.1.0 — Dual-Plane System Architecture</text>
+  <text x="28" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">agy-gemini-bridge v3.2.0 — Dual-Plane System Architecture</text>
   <text x="28" y="55" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Quota Separation: Execution stays lean in AGY; heavy context &amp; reasoning offload to Web Gemini / Local :11435</text>
   <rect x="946" y="18" width="146" height="28" rx="14" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.2"/>
-  <text x="1019" y="36" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4338CA">v3.1.0 | Stdlib</text>
+  <text x="1019" y="36" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4338CA">v3.2.0 | Stdlib</text>
   <line x1="24" y1="68" x2="1096" y2="68" stroke="#E2E8F0" stroke-width="1"/>
 
   <rect x="24" y="80" width="260" height="276" rx="12" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.5"/>

@@ -2,6 +2,24 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [3.2.0] - 2026-12-05
+
+### Added
+- **Unified Stream Settling, 4-Tier DOM/SVG Extraction & Native Upload (`web_relay.py`, `relay_daemon.py`)**:
+  - Consolidated `StreamSettleTracker` across CDP, `browser-harness`, and `WarmPoolDaemon` (`relay_daemon.py` imports directly from `web_relay.py`): `ack = (response_count > baseline_count) or stop_visible`, settling only when `not stop_visible`, `stable_hits >= 3`, and `stable_span_s >= 2.0`, normalizing `"Show thinking"` collapse/toggle state to avoid flicker resets or premature settles.
+  - Established `EXTRACT_RESPONSE_MARKDOWN_JS` in `web_relay.py` as single source of truth with 4 extraction tiers: (1) `code-block pre code`, (2) inline `<svg viewBox>` serialized via `XMLSerializer` into fenced `svg` blocks, (3) `immersive-entry-chip` / `design-canvas` / `content-draft` card DOM extraction, and (4) text fallback with bare `"SVG"` / `"Code"` sentinel retry.
+  - Added native Playwright `page.expect_file_chooser()` upload fallback in `_upload_playwright_attachments` with upload chip verification, plus offline `file://` DOM fixture tests (`tests/test_stream_settle.py`, `tests/test_dom_fixtures.py`).
+- **Stdlib Log Compaction & Declarative Auto File Bundling (`sanitizer.py`, `bridge.py`)**:
+  - Added `compact_tool_stdout(text, *, is_diff=False, max_bytes=8192)` leaving diffs (`is_diff=True`) and `<= 8192`-byte outputs untouched while compacting oversized non-diff CLI/log outputs to head, tail, and key failure lines (`FAILED|ERROR|Traceback|AssertionError|panic:`), with opt-in `AGY_USE_RTK=1` support.
+  - Added passive declarative `AGY_NEED_FILES: [...]` extraction (`extract_need_files_marker`, `resolve_need_files_safe`) validated against repo root, `.agy-bridge-policy.toml`, secret exclusions, and size bounds behind opt-in `AGY_ENABLE_AUTO_FILE_BUNDLE=1` (max `1` follow-up hop).
+- **Visual Artifact Guard, Long-Session Hint & Structural SSOT Lints (`agy_guard.py`, `bridge_lint.py`)**:
+  - Added `_LazyRegex`-backed `detect_visual_artifact_intent(prompt)` routing diagram/SVG/architecture/illustration requests to `design-canvas`, plus compact `REMINDER_DRIFT_HINT` (`<= 180` chars) emitted on long sessions (`> 6` turns).
+  - Added `single_extract_js_ssot` (banning duplicate `EXTRACT_RESPONSE_MARKDOWN_JS` in `relay_daemon.py`) and `mcp_tool_cap_yagni` (`<= 8` MCP tools, no `tool_lookup` meta-tool bloat) checks to `bridge_lint.py` alongside `3.2.0` lockstep.
+
+### Changed
+- **Version Lockstep (`3.2.0`)**:
+  - Synchronized `3.2.0` across `bridge.py`, `autopilot.py`, `dx_ops.py`, `guard_ops.py`, `mcp_worker.py`, `network_profile.py`, `relay_daemon.py`, `plugins/agy-gemini-bridge/scripts/agy_guard.py`, `mcp_server.py`, `mcp_shim.py` (`118 <= 120` lines), `pyproject.toml`, `plugin.json`, rules, skills, `README.md`, `CHANGELOG.md`, and `assets/*.svg`.
+
 ## [3.1.0] - 2026-12-05
 
 ### Added

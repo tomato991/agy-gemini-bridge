@@ -1,7 +1,7 @@
 {
   "name": "agy-gemini-bridge",
   "displayName": "AGY Gemini Bridge Autopilot",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "description": "Official-style AGY CLI background offload autopilot (/bridge, /bridge-usage): 10x-100x incremental funnel cache & zero-heavy-import CLI fast-path, Zero-Restart Hot-MCP shim + UDS epoch worker, <=85k synthetic paste + --disable-quic transport, Dual-End Git Co-Maintenance, Poteto context lint & ablation, and token-savings telemetry.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
