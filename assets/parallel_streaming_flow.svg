@@ -18,7 +18,7 @@
   </defs>
   <rect x="1" y="1" width="1118" height="448" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
 
-  <text x="28" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">Multi-Tab Parallel Relay &amp; Mid-Stream Grace (v2.9.0 - v2.10.1)</text>
+  <text x="28" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">Multi-Tab Parallel Relay &amp; Mid-Stream Grace (v2.9.0 - v2.11.0)</text>
   <text x="28" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Explicit CDP session_id tab routing, cross-process burst pacing, and monotonic stream watchdog</text>
   <line x1="24" y1="66" x2="1096" y2="66" stroke="#E2E8F0" stroke-width="1"/>
 

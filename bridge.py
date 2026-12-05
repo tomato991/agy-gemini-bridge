@@ -67,7 +67,7 @@ try:
 except ImportError:
     prompt_presets = None  # type: ignore[assignment]
 
-BRIDGE_VERSION = "2.10.1"
+BRIDGE_VERSION = "2.11.0"
 
 SNAPSHOT_EXCLUDED_DIRS = frozenset({
     ".git",
@@ -155,7 +155,7 @@ GEM_IDLE_PLACEHOLDERS = {
     "05_CONTEXT_EXTRA.txt": "(idle - no extra context attached)\n",
 }
 
-PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v2.10.1)
+PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v2.11.0)
 
 This directory is the shared 7-folder relay bus between local Antigravity (AGY)
 and Gemini web / Gem / local sentinel execution pools.

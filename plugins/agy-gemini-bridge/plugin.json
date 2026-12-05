@@ -1,8 +1,8 @@
 {
   "name": "agy-gemini-bridge",
   "displayName": "AGY Gemini Bridge Autopilot",
-  "version": "2.10.1",
-  "description": "Official-style AGY CLI background offload autopilot (/bridge, /bridge-usage): native eager MCP tools, v2.10.1 smart trigger engine and streaming-grace relay (mid-stream grace, heavy-slot/file-size timeouts, non-error jobs wait, hybrid readiness, 90 MiB funnel), role-aware routing (4 Neon / 4 Hydrogen / 4 Carbon), existing-Chrome-safe PreInvocation nudges, and token-savings telemetry.",
+  "version": "2.11.0",
+  "description": "Official-style AGY CLI background offload autopilot (/bridge, /bridge-usage): native eager MCP tools, v2.11.0 Multi-Pool Gemini Router (local-11435, multi-account Web /u/{i}/app rotation, model cascade, opt-in HTTP API), 3-tier pre-dispatch (<2ms), <48 KiB smart inline attachments, Poteto-Mode (@poteto) compact prompt presets & re-ingestion compaction, and token-savings telemetry.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/bridge on",
