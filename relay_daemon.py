@@ -31,9 +31,10 @@ _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
+import network_profile  # noqa: E402
 import web_relay  # noqa: E402
 
-DAEMON_VERSION = "2.11.0"
+DAEMON_VERSION = "3.0.0"
 TASK_SPACE_NAME = "agy-bridge-warm-pool"
 DEFAULT_RUNTIME_DIR = Path("~/.local/share/agy-gemini-bridge")
 DEFAULT_RELAY_SOCK = DEFAULT_RUNTIME_DIR / "relay.sock"
@@ -1060,25 +1061,61 @@ async function uploadAttachments(page, filePaths, uploadTimeoutS, debugUpload, u
 }
 
 async function insertAndSend(page, text) {
+  const canary = "<!-- AGY_EOF_" + Math.random().toString(16).slice(2, 10) + Date.now().toString(16).slice(-4) + " -->";
+  const payload = text ? (String(text).trimEnd().endsWith(canary) ? String(text) : String(text) + "\n\n" + canary) : canary;
   const insRes = await page.evaluate(
     ({ fnSrc, selectors, txt }) => {
       const fn = eval("(" + fnSrc + ")");
       return fn({ selectors, text: txt });
     },
-    { fnSrc: INSERT_JS_SRC, selectors: EDITOR_SELECTORS, txt: text }
+    { fnSrc: INSERT_JS_SRC, selectors: EDITOR_SELECTORS, txt: payload }
   );
-  if (!insRes || !insRes.ok) {
-    try {
-      await page.focus('rich-textarea div[role="textbox"] >> nth=0');
-    } catch (_eFocus) {
-      await page.evaluate(() => {
-        const el = document.querySelector(
-          'rich-textarea div[role="textbox"], div[contenteditable="true"][role="textbox"]'
-        );
-        if (el) el.focus();
-      });
+  const pastedText = insRes && typeof insRes.text === "string" ? insRes.text : "";
+  if (!insRes || !insRes.ok || !pastedText.trimEnd().endsWith(canary)) {
+    await page.evaluate(({ selectors }) => {
+      const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || []);
+      for (const s of ordered) {
+        const el = document.querySelector(s);
+        if (!el) continue;
+        el.focus();
+        if (el.tagName && el.tagName.toLowerCase() === "textarea") {
+          el.value = "";
+        } else {
+          el.textContent = "";
+        }
+        break;
+      }
+    }, { selectors: EDITOR_SELECTORS }).catch(() => {});
+    const encoder = new TextEncoder();
+    let chunk = "";
+    let chunkBytes = 0;
+    for (const ch of payload) {
+      const cb = encoder.encode(ch).length;
+      if (chunk && chunkBytes + cb > 16384) {
+        await page.keyboard.insertText(chunk);
+        chunk = ch;
+        chunkBytes = cb;
+      } else {
+        chunk += ch;
+        chunkBytes += cb;
+      }
     }
-    await page.keyboard.insertText(text);
+    if (chunk) {
+      await page.keyboard.insertText(chunk);
+    }
+    const readBack = await page.evaluate(({ selectors }) => {
+      const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || []);
+      for (const s of ordered) {
+        const el = document.querySelector(s);
+        if (!el) continue;
+        if (el.tagName && el.tagName.toLowerCase() === "textarea") return el.value || "";
+        return el.innerText !== undefined ? el.innerText : (el.textContent || "");
+      }
+      return "";
+    }, { selectors: EDITOR_SELECTORS });
+    if (!String(readBack || "").trimEnd().endsWith(canary)) {
+      throw new Error("Prompt injection truncated or missing EOF canary (" + canary + "); refusing to click Send.");
+    }
   }
   try {
     await page.waitForFunction(
@@ -2123,6 +2160,7 @@ class WarmPoolWorkerClient:
         self._ready_event.clear()
         self._ready_payload = None
 
+        worker_env, _ = network_profile.build_worker_subprocess_env(route="gemini")
         proc = subprocess.Popen(
             [str(ego_bin), "nodejs"],
             stdin=subprocess.PIPE,
@@ -2132,6 +2170,7 @@ class WarmPoolWorkerClient:
             encoding="utf-8",
             errors="replace",
             start_new_session=True,
+            env=worker_env,
         )
         assert proc.stdin is not None
         try:
@@ -2950,18 +2989,7 @@ def relay_via_warm_pool(
         if raw_paths:
             staging_tmp = tempfile.TemporaryDirectory(prefix="agy_warm_upload_")
             stg_dir = Path(staging_tmp.name)
-            seen_att = set()
-            for rp in raw_paths:
-                resolved = rp.expanduser().resolve()
-                if not resolved.is_file() or resolved.stat().st_size <= 0 or str(resolved) in seen_att:
-                    continue
-                seen_att.add(str(resolved))
-                spec = web_relay.prepare_upload_spec(resolved, stg_dir)
-                specs.append(spec)
-                try:
-                    attach_chars += len(resolved.read_text(encoding="utf-8", errors="replace"))
-                except OSError:
-                    attach_chars += resolved.stat().st_size
+            specs, attach_chars = web_relay.prepare_upload_specs(raw_paths, stg_dir, skip_missing=True)
 
         attachments = [str(s["upload_path"]) for s in specs]
         assets_dir_str = str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None else ""

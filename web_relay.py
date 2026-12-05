@@ -32,6 +32,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+import network_profile  # noqa: E402
+
 DEFAULT_CDP_PORT = 9222
 DEFAULT_CDP_URL = f"http://127.0.0.1:{DEFAULT_CDP_PORT}"
 DEFAULT_GEMINI_URL = "https://gemini.google.com/app"
@@ -57,9 +63,10 @@ MAX_LAUNCH_PACE_SECONDS = 10.0
 DEFAULT_STREAM_IDLE_SECONDS = 60.0
 MIN_STREAM_GRACE_TIMEOUT_SECONDS = 30
 MAX_STREAM_GRACE_SECONDS = 720
-DEFAULT_UPLOAD_STALL_FAST_FAIL_S = 12.0
+DEFAULT_UPLOAD_STALL_FAST_FAIL_S = network_profile.UPLOAD_READY_FALLBACK_SECONDS
 MIN_UPLOAD_STALL_FAST_FAIL_S = 0.5
 MAX_UPLOAD_STALL_FAST_FAIL_S = 120.0
+DEFAULT_PASTE_CHUNK_BYTES = 16384
 
 CIRCUIT_BREAKER_COOLDOWN_SECONDS = 30.0
 CIRCUIT_BREAKER_DECAY_SECONDS = 900.0
@@ -287,19 +294,31 @@ EXTRACT_RESPONSE_MARKDOWN_JS = r"""
 }
 """
 
-INSERT_TEXT_JS = r"""
+DEFAULT_EDITOR_SELECTORS = (
+    "rich-textarea .ql-editor",
+    ".ql-editor",
+    'rich-textarea div[role="textbox"]',
+    'rich-textarea div[contenteditable="true"]',
+    'div[contenteditable="true"][role="textbox"]',
+    'div[contenteditable="true"]',
+    "textarea",
+)
+
+SYNTHETIC_PASTE_JS = r"""
 ({selectors, text}) => {
+  const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(
+    Array.isArray(selectors) ? selectors : []
+  );
   let el = null;
-  for (const sel of selectors) {
+  for (const sel of ordered) {
     const found = document.querySelector(sel);
     if (found) {
       el = found;
       break;
     }
   }
-  if (!el) return {ok: false, reason: "no_element"};
+  if (!el) return {ok: false, reason: "no_element", text: ""};
   el.focus();
-  let inserted = false;
   try {
     if (el.tagName && el.tagName.toLowerCase() === "textarea") {
       const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value");
@@ -310,47 +329,173 @@ INSERT_TEXT_JS = r"""
       }
       el.dispatchEvent(new Event("input", {bubbles: true}));
       el.dispatchEvent(new Event("change", {bubbles: true}));
-      return {ok: true, method: "textarea_value", length: (el.value || "").length};
+      const val = el.value || "";
+      return {ok: Boolean(val.trim()), method: "textarea_value", length: val.length, text: val};
+    }
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      sel.removeAllRanges();
+      sel.addRange(range);
     }
     try {
-      const sel = window.getSelection();
-      if (sel) {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        sel.removeAllRanges();
-        sel.addRange(range);
-      }
-      inserted = document.execCommand("insertText", false, text);
-    } catch (_e) {
-      inserted = false;
-    }
-    if (!inserted || !(el.innerText || "").trim()) {
-      try {
-        const dt = new DataTransfer();
-        dt.setData("text/plain", text);
-        const pasteEvt = new ClipboardEvent("paste", {
-          bubbles: true,
-          cancelable: true,
-          clipboardData: dt,
-        });
-        el.dispatchEvent(pasteEvt);
-      } catch (_e2) {}
-    }
-    if (!(el.innerText || "").trim()) {
-      el.textContent = text;
-      el.dispatchEvent(new InputEvent("input", {
-        bubbles: true,
-        inputType: "insertText",
-        data: text,
-      }));
-    }
+      document.execCommand("delete", false, null);
+    } catch (_eDel) {}
+    const dt = new DataTransfer();
+    dt.setData("text/plain", text);
+    const pasteEvt = new ClipboardEvent("paste", {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: dt,
+    });
+    el.dispatchEvent(pasteEvt);
+    const cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");
     return {
-      ok: Boolean((el.innerText || el.textContent || "").trim()),
-      method: inserted ? "execCommand" : "dom_fallback",
-      length: (el.innerText || el.textContent || "").length,
+      ok: Boolean(cur.trim()),
+      method: "synthetic_paste",
+      length: cur.length,
+      text: cur,
     };
   } catch (err) {
-    return {ok: false, reason: String(err)};
+    return {ok: false, reason: String(err), text: ""};
+  }
+}
+"""
+
+CLEAR_EDITOR_JS = r"""
+({selectors}) => {
+  const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(
+    Array.isArray(selectors) ? selectors : []
+  );
+  for (const sel of ordered) {
+    const el = document.querySelector(sel);
+    if (!el) continue;
+    el.focus();
+    if (el.tagName && el.tagName.toLowerCase() === "textarea") {
+      el.value = "";
+      el.dispatchEvent(new Event("input", {bubbles: true}));
+      return true;
+    }
+    const winSel = window.getSelection();
+    if (winSel) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      winSel.removeAllRanges();
+      winSel.addRange(range);
+    }
+    try {
+      document.execCommand("delete", false, null);
+    } catch (_eDel) {}
+    if ((el.innerText || el.textContent || "").length > 0) {
+      el.textContent = "";
+      el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "deleteContentBackward", data: ""}));
+    }
+    return true;
+  }
+  return false;
+}
+"""
+
+READ_EDITOR_TEXT_JS = r"""
+({selectors}) => {
+  const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(
+    Array.isArray(selectors) ? selectors : []
+  );
+  for (const sel of ordered) {
+    const el = document.querySelector(sel);
+    if (!el) continue;
+    if (el.tagName && el.tagName.toLowerCase() === "textarea") {
+      return {found: true, text: el.value || ""};
+    }
+    return {
+      found: true,
+      text: el.innerText !== undefined ? el.innerText : (el.textContent || ""),
+    };
+  }
+  return {found: false, text: ""};
+}
+"""
+
+INSERT_TEXT_JS = r"""
+({selectors, text}) => {
+  const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(
+    Array.isArray(selectors) ? selectors : []
+  );
+  let el = null;
+  for (const sel of ordered) {
+    const found = document.querySelector(sel);
+    if (found) {
+      el = found;
+      break;
+    }
+  }
+  if (!el) return {ok: false, reason: "no_element", text: ""};
+  el.focus();
+  let methodUsed = "synthetic_paste";
+  try {
+    if (el.tagName && el.tagName.toLowerCase() === "textarea") {
+      const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value");
+      if (proto && proto.set) {
+        proto.set.call(el, text);
+      } else {
+        el.value = text;
+      }
+      el.dispatchEvent(new Event("input", {bubbles: true}));
+      el.dispatchEvent(new Event("change", {bubbles: true}));
+      const val = el.value || "";
+      return {ok: Boolean(val.trim()), method: "textarea_value", length: val.length, text: val};
+    }
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    try {
+      document.execCommand("delete", false, null);
+    } catch (_eDel) {}
+    try {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", text);
+      const pasteEvt = new ClipboardEvent("paste", {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      });
+      el.dispatchEvent(pasteEvt);
+    } catch (_ePaste) {}
+    let cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");
+    if (!cur.trim()) {
+      let inserted = false;
+      try {
+        inserted = document.execCommand("insertText", false, text);
+      } catch (_eExec) {
+        inserted = false;
+      }
+      cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");
+      if (inserted && cur.trim()) {
+        methodUsed = "execCommand";
+      } else if (!cur.trim()) {
+        el.textContent = text;
+        el.dispatchEvent(new InputEvent("input", {
+          bubbles: true,
+          inputType: "insertText",
+          data: text,
+        }));
+        cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");
+        methodUsed = "dom_fallback";
+      }
+    }
+    return {
+      ok: Boolean(cur.trim()),
+      method: methodUsed,
+      length: cur.length,
+      text: cur,
+    };
+  } catch (err) {
+    return {ok: false, reason: String(err), text: ""};
   }
 }
 """
@@ -1104,6 +1249,103 @@ def prepare_upload_spec(source_path: Path, staging_dir: Path) -> Dict[str, Any]:
     }
 
 
+_BUNDLE_BINARY_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".tiff", ".svg", ".heic", ".avif",
+    ".pdf", ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".glb", ".gltf", ".usdc", ".usda",
+    ".bin", ".exe", ".dll", ".so", ".dylib", ".pyc", ".whl", ".mp3", ".mp4", ".wav", ".ogg",
+    ".woff", ".woff2", ".ttf", ".otf",
+})
+_BUNDLE_TEXT_EXTS = frozenset({
+    ".txt", ".md", ".markdown", ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".csv", ".tsv",
+    ".xml", ".html", ".htm", ".css", ".scss", ".sh", ".bash", ".zsh", ".sql", ".rs", ".go",
+    ".java", ".kt", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".log", ".diff", ".patch",
+    ".rst", ".tex",
+})
+
+
+def _is_text_attachment(path: Path) -> bool:
+    ext = path.suffix.lower()
+    if ext in _BUNDLE_BINARY_EXTS:
+        return False
+    if ext in _BUNDLE_TEXT_EXTS:
+        return True
+    try:
+        sample = path.read_bytes()[:4096]
+    except OSError:
+        return False
+    if b"\x00" in sample:
+        return False
+    try:
+        sample.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def prepare_upload_specs(
+    file_paths: Sequence[Path],
+    staging_dir: Path,
+    *,
+    skip_missing: bool = True,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Stage attachments and aggregate multiple text files into a single agy_context_bundle.txt."""
+    stg = Path(staging_dir).expanduser().resolve()
+    stg.mkdir(parents=True, exist_ok=True)
+    unique_paths: List[Path] = []
+    seen = set()
+    attach_chars = 0
+
+    for raw_p in file_paths:
+        if raw_p is None:
+            continue
+        resolved = Path(raw_p).expanduser().resolve()
+        key = str(resolved)
+        if key in seen:
+            continue
+        if not resolved.is_file() or resolved.stat().st_size <= 0:
+            if skip_missing:
+                continue
+            raise WebRelayUploadError(f"Attachment file missing or empty: {resolved.name}")
+        seen.add(key)
+        unique_paths.append(resolved)
+        try:
+            attach_chars += len(resolved.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            attach_chars += resolved.stat().st_size
+
+    if not unique_paths:
+        return [], 0
+
+    text_paths = [p for p in unique_paths if _is_text_attachment(p)]
+    non_text_paths = [p for p in unique_paths if not _is_text_attachment(p)]
+
+    specs: List[Dict[str, Any]] = []
+    if len(text_paths) > 1:
+        try:
+            bundle_path = network_profile.build_single_txt_bundle(text_paths, stg)
+            specs.append({
+                "source_path": str(text_paths[0]),
+                "source_paths": [str(p) for p in text_paths],
+                "upload_path": str(bundle_path),
+                "display_name": bundle_path.name,
+                "mime_type": "text/plain",
+                "is_temp_copy": True,
+                "is_bundle": True,
+            })
+        except ValueError:
+            for tp in text_paths:
+                specs.append(prepare_upload_spec(tp, stg))
+    else:
+        for tp in text_paths:
+            specs.append(prepare_upload_spec(tp, stg))
+
+    for bp in non_text_paths:
+        specs.append(prepare_upload_spec(bp, stg))
+
+    return specs, attach_chars
+
+
 def cleanup_upload_specs(specs: Sequence[Dict[str, Any]]) -> None:
     """Remove any temporary staged upload copies without modifying original source files."""
     for spec in specs:
@@ -1397,8 +1639,7 @@ def browser_start(
             "Pass --headless or start an X11 desktop session first."
         )
 
-    cmd = [
-        chrome_bin,
+    base_flags = [
         f"--remote-debugging-port={int(port)}",
         "--remote-debugging-address=127.0.0.1",
         f"--user-data-dir={prof}",
@@ -1406,7 +1647,8 @@ def browser_start(
         "--no-default-browser-check",
     ]
     if headless:
-        cmd.append("--headless=new")
+        base_flags.append("--headless=new")
+    cmd = [chrome_bin, *network_profile.build_chromium_launch_args(base_flags, env=env)]
     if url:
         cmd.append(url)
 
@@ -2076,29 +2318,120 @@ def _upload_playwright_attachments(
             )
 
 
-def _insert_prompt_fast(page: Any, editor: Any, editor_selectors: Sequence[str], prompt_text: str) -> None:
-    """Insert large prompt text cleanly without slow char-by-char typing."""
-    editor.click()
-    eval_ok = False
+def _chunk_text_utf8(text: str, max_bytes: int = DEFAULT_PASTE_CHUNK_BYTES) -> List[str]:
+    """Split text into chunks strictly <= max_bytes in UTF-8 without breaking codepoints."""
+    budget = max(256, int(max_bytes))
+    if not text:
+        return [""]
+    if len(text.encode("utf-8")) <= budget:
+        return [text]
+    chunks: List[str] = []
+    buf: List[str] = []
+    cur_bytes = 0
+    for ch in text:
+        ch_bytes = len(ch.encode("utf-8"))
+        if buf and cur_bytes + ch_bytes > budget:
+            chunks.append("".join(buf))
+            buf = [ch]
+            cur_bytes = ch_bytes
+        else:
+            buf.append(ch)
+            cur_bytes += ch_bytes
+    if buf:
+        chunks.append("".join(buf))
+    return chunks
+
+
+def _extract_editor_text(page: Any, editor_selectors: Sequence[str]) -> str:
+    res = page.evaluate(READ_EDITOR_TEXT_JS, {"selectors": list(editor_selectors)})
+    if isinstance(res, dict):
+        if not res.get("found", True):
+            return ""
+        return str(res.get("text") or "")
+    if isinstance(res, str):
+        return res
+    return ""
+
+
+def inject_prompt_paste(
+    page: Any,
+    prompt_text: str,
+    *,
+    editor_selectors: Sequence[str] = DEFAULT_EDITOR_SELECTORS,
+    canary_nonce: Optional[str] = None,
+    chunk_bytes: int = DEFAULT_PASTE_CHUNK_BYTES,
+) -> Dict[str, Any]:
+    """Inject prompt via isolated page-context synthetic paste with 16KB insertText fallback and EOF canary."""
+    canary = network_profile.make_eof_canary(canary_nonce)
+    raw_prompt = str(prompt_text or "")
+    if raw_prompt.rstrip().endswith(canary):
+        payload = raw_prompt
+    elif raw_prompt:
+        payload = f"{raw_prompt}\n\n{canary}"
+    else:
+        payload = canary
+
+    selectors_list = list(editor_selectors)
+    paste_res: Any = None
     try:
-        res = page.evaluate(INSERT_TEXT_JS, {"selectors": list(editor_selectors), "text": prompt_text})
-        if isinstance(res, dict) and res.get("ok") is True:
-            eval_ok = True
+        paste_res = page.evaluate(SYNTHETIC_PASTE_JS, {"selectors": selectors_list, "text": payload})
     except Exception:
-        eval_ok = False
+        paste_res = None
 
-    if eval_ok:
-        return
+    if isinstance(paste_res, dict) and paste_res.get("ok") is True:
+        editor_text = paste_res.get("text") if isinstance(paste_res.get("text"), str) else _extract_editor_text(page, selectors_list)
+        if network_profile.verify_eof_canary(editor_text, canary):
+            return {
+                "ok": True,
+                "method": str(paste_res.get("method") or "synthetic_paste"),
+                "canary": canary,
+                "canary_verified": True,
+                "chunks": 1,
+                "utf16_chars": network_profile.utf16_len(payload),
+                "utf8_bytes": len(payload.encode("utf-8")),
+            }
 
     try:
-        editor.fill(prompt_text)
-        return
+        page.evaluate(CLEAR_EDITOR_JS, {"selectors": selectors_list})
     except Exception:
         pass
 
-    chunk_size = 8192
-    for offset in range(0, len(prompt_text), chunk_size):
-        page.keyboard.insert_text(prompt_text[offset : offset + chunk_size])
+    chunks = _chunk_text_utf8(payload, max_bytes=chunk_bytes)
+    keyboard = getattr(page, "keyboard", None)
+    if keyboard is None:
+        raise WebRelayError(
+            f"Prompt injection failed synthetic paste and page exposes no keyboard for chunked Input.insertText ({canary})."
+        )
+    insert_fn = getattr(keyboard, "insert_text", None) or getattr(keyboard, "insertText", None)
+    if not callable(insert_fn):
+        raise WebRelayError(
+            f"Prompt injection failed synthetic paste and keyboard exposes no insert_text ({canary})."
+        )
+
+    for chunk in chunks:
+        insert_fn(chunk)
+
+    read_back = _extract_editor_text(page, selectors_list)
+    if not network_profile.verify_eof_canary(read_back, canary):
+        raise WebRelayError(
+            f"Prompt injection truncated or missing EOF canary ({canary}); refusing to click Send."
+        )
+
+    return {
+        "ok": True,
+        "method": "chunked_insert_text",
+        "canary": canary,
+        "canary_verified": True,
+        "chunks": len(chunks),
+        "utf16_chars": network_profile.utf16_len(payload),
+        "utf8_bytes": len(payload.encode("utf-8")),
+    }
+
+
+def _insert_prompt_fast(page: Any, editor: Any, editor_selectors: Sequence[str], prompt_text: str) -> None:
+    """Insert prompt via isolated synthetic paste + 16KB chunked fallback + EOF canary verification."""
+    editor.click()
+    inject_prompt_paste(page, prompt_text, editor_selectors=editor_selectors)
 
 
 def _is_stop_button_visible(page: Any) -> bool:
@@ -2233,13 +2566,7 @@ def relay_via_web_gemini(
         if raw_attachments:
             staging_tmp = tempfile.TemporaryDirectory(prefix="agy_cdp_upload_")
             stg_dir = Path(staging_tmp.name)
-            for ap in raw_attachments:
-                spec = prepare_upload_spec(ap, stg_dir)
-                specs.append(spec)
-                try:
-                    attach_chars += len(Path(spec["source_path"]).read_text(encoding="utf-8", errors="replace"))
-                except OSError:
-                    attach_chars += Path(spec["source_path"]).stat().st_size
+            specs, attach_chars = prepare_upload_specs(raw_attachments, stg_dir, skip_missing=False)
 
         with _loopback_no_proxy_env():
             with sync_playwright() as pw:
@@ -3300,22 +3627,66 @@ def _upload_attachments(file_paths):
             )
 
 def _insert_and_send(text):
+    canary = f"<!-- AGY_EOF_{int(time.time() * 1000) & 0xffffffff:08x} -->"
+    payload = text if text.rstrip().endswith(canary) else (f"{text}\n\n{canary}" if text else canary)
     ins_expr = (
         "(() => {"
-        "const txt = " + json.dumps(text) + ";"
-        "const sels = ['rich-textarea div[role=\"textbox\"]', 'rich-textarea div[contenteditable=\"true\"]', 'div[contenteditable=\"true\"][role=\"textbox\"]', 'textarea'];"
+        "const txt = " + json.dumps(payload) + ";"
+        "const sels = ['rich-textarea .ql-editor', '.ql-editor', 'rich-textarea div[role=\"textbox\"]', 'rich-textarea div[contenteditable=\"true\"]', 'div[contenteditable=\"true\"][role=\"textbox\"]', 'textarea'];"
         "let el = null;"
         "for (const s of sels) { const f = document.querySelector(s); if (f) { el = f; break; } }"
-        "if (!el) return false;"
+        "if (!el) return {ok: false, text: ''};"
         "el.focus();"
-        "if (el.tagName.toLowerCase() === 'textarea') { el.value = txt; el.dispatchEvent(new Event('input', {bubbles: true})); return true; }"
-        "const ok = document.execCommand('insertText', false, txt);"
-        "if (!ok || !(el.innerText || '').trim()) { el.textContent = txt; el.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: txt})); }"
-        "return Boolean((el.innerText || el.textContent || '').trim());"
+        "if (el.tagName.toLowerCase() === 'textarea') { el.value = txt; el.dispatchEvent(new Event('input', {bubbles: true})); return {ok: true, text: el.value || ''}; }"
+        "const sel = window.getSelection();"
+        "if (sel) { const r = document.createRange(); r.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(r); }"
+        "try { document.execCommand('delete', false, null); } catch (_e) {}"
+        "try {"
+        "  const dt = new DataTransfer(); dt.setData('text/plain', txt);"
+        "  el.dispatchEvent(new ClipboardEvent('paste', {bubbles: true, cancelable: true, clipboardData: dt}));"
+        "} catch (_ePaste) {}"
+        "let cur = el.innerText !== undefined ? el.innerText : (el.textContent || '');"
+        "if (!cur.trim()) {"
+        "  try { document.execCommand('insertText', false, txt); } catch (_eExec) {}"
+        "  cur = el.innerText !== undefined ? el.innerText : (el.textContent || '');"
+        "}"
+        "return {ok: Boolean(cur.trim()), text: cur};"
         "})()"
     )
-    if not _s_js(ins_expr):
-        raise RuntimeError("Failed to insert task text into Gemini prompt editor")
+    ins_res = _s_js(ins_expr)
+    if ins_res is True:
+        pass
+    else:
+        cur_txt = str(ins_res.get("text") or "") if isinstance(ins_res, dict) else ""
+        if not (isinstance(ins_res, dict) and ins_res.get("ok") and cur_txt.rstrip().endswith(canary)):
+            _s_js(
+                "(() => {"
+                "const sels = ['rich-textarea .ql-editor', '.ql-editor', 'rich-textarea div[role=\"textbox\"]', 'rich-textarea div[contenteditable=\"true\"]', 'textarea'];"
+                "for (const s of sels) { const el = document.querySelector(s); if (!el) continue; el.focus(); if (el.tagName.toLowerCase() === 'textarea') { el.value = ''; } else { el.textContent = ''; } break; }"
+                "})()"
+            )
+            chunk_buf = []
+            chunk_bytes = 0
+            for ch in payload:
+                cb = len(ch.encode("utf-8"))
+                if chunk_buf and chunk_bytes + cb > 16384:
+                    _s_cdp("Input.insertText", text="".join(chunk_buf))
+                    chunk_buf = [ch]
+                    chunk_bytes = cb
+                else:
+                    chunk_buf.append(ch)
+                    chunk_bytes += cb
+            if chunk_buf:
+                _s_cdp("Input.insertText", text="".join(chunk_buf))
+            read_txt = str(_s_js(
+                "(() => {"
+                "const sels = ['rich-textarea .ql-editor', '.ql-editor', 'rich-textarea div[role=\"textbox\"]', 'rich-textarea div[contenteditable=\"true\"]', 'textarea'];"
+                "for (const s of sels) { const el = document.querySelector(s); if (el) return el.tagName.toLowerCase() === 'textarea' ? (el.value || '') : (el.innerText !== undefined ? el.innerText : (el.textContent || '')); }"
+                "return '';"
+                "})()"
+            ) or "")
+            if not read_txt.rstrip().endswith(canary):
+                raise RuntimeError(f"Prompt injection truncated or missing EOF canary ({canary}); refusing to click Send.")
     wait(0.2)
     initial_count = int(_s_js("document.querySelectorAll('model-response').length") or 0)
     _s_js('''(() => {
@@ -4625,20 +4996,7 @@ def relay_via_browser_harness(
         if raw_paths:
             staging_tmp = tempfile.TemporaryDirectory(prefix="agy_harness_upload_")
             stg_dir = Path(staging_tmp.name)
-            seen_sources = set()
-            for rp in raw_paths:
-                resolved = rp.expanduser().resolve()
-                if not resolved.is_file() or resolved.stat().st_size <= 0:
-                    continue
-                if str(resolved) in seen_sources:
-                    continue
-                seen_sources.add(str(resolved))
-                spec = prepare_upload_spec(resolved, stg_dir)
-                specs.append(spec)
-                try:
-                    attach_chars += len(resolved.read_text(encoding="utf-8", errors="replace"))
-                except OSError:
-                    attach_chars += resolved.stat().st_size
+            specs, attach_chars = prepare_upload_specs(raw_paths, stg_dir, skip_missing=True)
 
         upload_paths = [str(s["upload_path"]) for s in specs]
         candidates = _build_harness_model_candidates(model)
@@ -5379,23 +5737,61 @@ async function uploadAttachments(page, filePaths) {
 }
 
 async function insertAndSend(page, text) {
+  const canary = "<!-- AGY_EOF_" + Math.random().toString(16).slice(2, 10) + Date.now().toString(16).slice(-4) + " -->";
+  const payload = text ? (String(text).trimEnd().endsWith(canary) ? String(text) : String(text) + "\n\n" + canary) : canary;
   const insRes = await page.evaluate(
     ({ fnSrc, selectors, txt }) => {
       const fn = eval("(" + fnSrc + ")");
       return fn({ selectors, text: txt });
     },
-    { fnSrc: INSERT_JS_SRC, selectors: EDITOR_SELECTORS, txt: text }
+    { fnSrc: INSERT_JS_SRC, selectors: EDITOR_SELECTORS, txt: payload }
   );
-  if (!insRes || !insRes.ok) {
-    try {
-      await page.focus('rich-textarea div[role="textbox"] >> nth=0');
-    } catch (_eFocus) {
-      await page.evaluate(() => {
-        const el = document.querySelector('rich-textarea div[role="textbox"], div[contenteditable="true"][role="textbox"]');
-        if (el) el.focus();
-      });
+  const pastedText = insRes && typeof insRes.text === "string" ? insRes.text : "";
+  if (!insRes || !insRes.ok || !pastedText.trimEnd().endsWith(canary)) {
+    await page.evaluate(({ selectors }) => {
+      const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || []);
+      for (const s of ordered) {
+        const el = document.querySelector(s);
+        if (!el) continue;
+        el.focus();
+        if (el.tagName && el.tagName.toLowerCase() === "textarea") {
+          el.value = "";
+        } else {
+          el.textContent = "";
+        }
+        break;
+      }
+    }, { selectors: EDITOR_SELECTORS }).catch(() => {});
+    const encoder = new TextEncoder();
+    let chunk = "";
+    let chunkBytes = 0;
+    for (const ch of payload) {
+      const cb = encoder.encode(ch).length;
+      if (chunk && chunkBytes + cb > 16384) {
+        await page.keyboard.insertText(chunk);
+        chunk = ch;
+        chunkBytes = cb;
+      } else {
+        chunk += ch;
+        chunkBytes += cb;
+      }
     }
-    await page.keyboard.insertText(text);
+    if (chunk) {
+      await page.keyboard.insertText(chunk);
+    }
+    const readBack = await page.evaluate(({ selectors }) => {
+      const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || []);
+      for (const s of ordered) {
+        const el = document.querySelector(s);
+        if (!el) continue;
+        if (el.tagName && el.tagName.toLowerCase() === "textarea") return el.value || "";
+        return el.innerText !== undefined ? el.innerText : (el.textContent || "");
+      }
+      return "";
+    }, { selectors: EDITOR_SELECTORS });
+    if (!String(readBack || "").trimEnd().endsWith(canary)) {
+      throw new Error("Prompt injection truncated or missing EOF canary (" + canary + "); refusing to click Send.");
+    }
   }
   try {
     await page.waitForFunction(
@@ -6111,18 +6507,7 @@ def relay_via_ego_browser(
         if raw_paths:
             staging_tmp = tempfile.TemporaryDirectory(prefix="agy_ego_upload_")
             stg_dir = Path(staging_tmp.name)
-            seen_att = set()
-            for rp in raw_paths:
-                resolved = rp.expanduser().resolve()
-                if not resolved.is_file() or resolved.stat().st_size <= 0 or str(resolved) in seen_att:
-                    continue
-                seen_att.add(str(resolved))
-                spec = prepare_upload_spec(resolved, stg_dir)
-                specs.append(spec)
-                try:
-                    attach_chars += len(resolved.read_text(encoding="utf-8", errors="replace"))
-                except OSError:
-                    attach_chars += resolved.stat().st_size
+            specs, attach_chars = prepare_upload_specs(raw_paths, stg_dir, skip_missing=True)
 
         attachments = [str(s["upload_path"]) for s in specs]
         assets_dir_str = str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None else ""
@@ -6148,6 +6533,7 @@ def relay_via_ego_browser(
         grace_eligible = int(timeout) >= MIN_STREAM_GRACE_TIMEOUT_SECONDS or _force_stream_grace_enabled()
         grace_cap_s = resolve_stream_grace_seconds(int(timeout)) if grace_eligible else 0
         sub_timeout = max(90, int(timeout) * max(2, len(candidates)) + int(grace_cap_s) + 60)
+        ego_env, _ = network_profile.build_worker_subprocess_env(route="gemini")
         try:
             proc = subprocess.run(
                 [str(ego_bin), "nodejs"],
@@ -6156,6 +6542,7 @@ def relay_via_ego_browser(
                 text=True,
                 timeout=sub_timeout,
                 check=False,
+                env=ego_env,
             )
         except subprocess.TimeoutExpired as exc:
             err_msg = _format_timeout_recovery_hint(
