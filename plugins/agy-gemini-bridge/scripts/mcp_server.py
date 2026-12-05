@@ -492,6 +492,8 @@ def _format_run_markdown(
         header += f" queue_wait_ms={raw_res.get('queue_wait_ms')}"
     if raw_res.get("reingest_saved_chars"):
         header += f" reingest_saved_chars={raw_res.get('reingest_saved_chars')}"
+    if raw_res.get("response_cache_hit"):
+        header += " response_cache_hit=true"
     if raw_res.get("chat_url"):
         header += f" chat_url={raw_res.get('chat_url')}"
     if result_path:
@@ -682,6 +684,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": "Return full verbatim output in MCP response even if larger than reingest_max_chars (default: false; full output is always archived on disk).",
+                },
+                "no_cache": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Bypass cross-session TTL response cache and force fresh execution (default: false).",
                 },
                 "background": {
                     "type": "boolean",
@@ -973,6 +980,7 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         else bool(cfg.get("compact_output_default", True))
     )
     include_full_text = bool(args.get("include_full_text", False))
+    no_cache = bool(args.get("no_cache", False))
     raw_timeout = args.get("timeout_seconds")
     vol_fn = getattr(autopilot, "compute_volume_aware_timeout", None)
     eff_default_timeout = (
@@ -1104,6 +1112,7 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
                     "offload_id": offload_id,
                     "preset": preset,
                     "compact": compact,
+                    "no_cache": no_cache,
                 },
             )
 
@@ -1277,6 +1286,7 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         cold=False,
         strict_warm_pool=False,
         pool_size=None,
+        no_cache=no_cache,
         synthetic=is_synthetic,
         trigger_id=trigger_id,
         decision_id=decision_id,
@@ -1413,6 +1423,7 @@ def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         return f"Missing required parameter 'job_id' for action='{action}'", True
 
     include_full_text = bool(args.get("include_full_text", False))
+    no_cache = bool(args.get("no_cache", False))
 
     if action == "status":
         job = autopilot.get_job(job_id, include_result=include_full_text)
@@ -1474,6 +1485,8 @@ def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
                 header += f" pool={res['pool']}"
             if saved_chars:
                 header += f" reingest_saved_chars={saved_chars}"
+            if res.get("response_cache_hit"):
+                header += " response_cache_hit=true"
             if res.get("chat_url"):
                 header += f" chat_url={res['chat_url']}"
             if res.get("result_path"):

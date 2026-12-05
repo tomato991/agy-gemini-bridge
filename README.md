@@ -21,7 +21,7 @@ Reading large files, exploring repositories, or running long RFC iterations insi
 
 ### What's New in v2.11.0: Multi-Pool Mobilization & Poteto-Mode Presets
 
-- **Multi-Pool Gemini Router (`pool_router.py`, `agy-bridge pools`)**: Automatically routes across **Local `:11435`** (`local_llm_auto: true`, zero cloud tokens via TTL-cached health probes for short `everyday`/`summarize`/`translate`/`wish-compress` prompts), **Web Gemini multi-account `/u/{i}/app` rotation** (`gemini_account_indices` / `gemini_account_urls` with `flock` leases and cooldowns), **model cascade failover** (`4 Neon -> 4 Carbon -> 4 Hydrogen -> Pro -> Thinking -> Fast`), and an **opt-in HTTP API pool**.
+- **Multi-Pool Gemini Router (`pool_router.py`, `agy-bridge pools`)**: Automatically routes across **Local `:11435`** (`local_llm_auto: true`, zero cloud tokens via TTL-cached health probes for short `everyday`/`summarize`/`translate`/`wish-compress` prompts), **Web Gemini multi-account `/u/{i}/app` rotation** (`gemini_account_indices` / `gemini_account_urls` with `flock` + crash-safe PID/TTL lease reaping and per-`(account, model)` cooldowns), **intra-pool `browser-harness -> cdp -> http-api` + model cascade failover** (`4 Neon -> 4 Carbon -> 4 Hydrogen -> Pro -> Thinking -> Fast`), an **opt-in HTTP API pool** (`AGY_GEMINI_API_KEY -> GEMINI_API_KEY -> GOOGLE_API_KEY` env fallback chain), and a **cross-session TTL response cache** (`response_cache_ttl_s: 900`, bypass with `--no-cache` or `no_cache=True`).
 - **Poteto-Mode (`@poteto`) Wish-Driven Presets (`prompt_presets.py`, `agy-bridge presets`)**: Pass `--preset wish-plan|wish-audit|wish-implement|wish-debug|wish-compress` and `--compact` (or `bridge_run(preset=..., compact=...)`) to frame prompts in Inverse Pyramid form, append a `~78`-token `OUTPUT CONTRACT (STRICT):` footer, strip conversational filler outside code fences, and compact oversized outputs on AGY re-ingestion (`reingest_mode: "structured_digest"`, override with `--full-stdout` or `include_full_text=true`).
 - **Smart `<48 KiB` Auto-Inline & 3-Tier `<2ms` Pre-Dispatch**: Payloads `<= 48 KiB` (`49152` bytes) inline directly with zero browser file upload (`all-inline`), while larger multi-file sets inline small files `<= 16 KiB` and merge remaining text into a single upload (`hybrid-single-bundle`). `PreInvocation` uses `<2ms` cached health reads across 3 configurable `predispatch_tiers` (`everyday`, `research`, `heavy_explicit`).
 
@@ -221,7 +221,7 @@ Recommended AGY versions: **`agy >= 1.5.16`** for `~/.agents/skills` (`--legacy-
 | MCP Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
 | `mcp_agy-gemini-bridge_bridge_autopilot` | Control Autopilot, guard mode, pools, warm pool, sensitivity & browser policy | `action` (`on`, `off`, `status`, `pools`, `hybrid`, `enforce`, `advisory`, `sensitivity`, `daemon_start`, `daemon_stop`, `daemon_reset`), `everyday`, `background_dispatch`, `warm_daemon`, `existing_attached_bg_dispatch`, `browser_policy`, `trigger_sensitivity`, `stop_daemon` |
-| `mcp_agy-gemini-bridge_bridge_run` | Offload prompt, files, or diff to Local `:11435`, Web Gemini, or HTTP API | `prompt` *(required)*, `title`, `task_type` (`research`, `architecture`, `blind-audit`, `data-analysis`, `design-canvas`, `content-draft`), `project`, `files`, `diff`, `from_brain`, `model`, `thinking`, `mode`, `transport`, `preset` (`wish-plan`..`wish-compress`), `compact`, `include_full_text`, `background`, `reuse_existing`, `no_launch`, `timeout_seconds`, `trigger_id`, `decision_id`, `role` |
+| `mcp_agy-gemini-bridge_bridge_run` | Offload prompt, files, or diff to Local `:11435`, Web Gemini, or HTTP API | `prompt` *(required)*, `title`, `task_type` (`research`, `architecture`, `blind-audit`, `data-analysis`, `design-canvas`, `content-draft`), `project`, `files`, `diff`, `from_brain`, `model`, `thinking`, `mode`, `transport`, `preset` (`wish-plan`..`wish-compress`), `compact`, `include_full_text`, `no_cache`, `background`, `reuse_existing`, `no_launch`, `timeout_seconds`, `trigger_id`, `decision_id`, `role` |
 | `mcp_agy-gemini-bridge_bridge_jobs` | Inspect, wait on (`still_running` non-error), or cancel async jobs; export brain handoff | `action` (`list`, `status`, `wait`, `cancel`, `handoff`), `job_id`, `status_filter`, `limit`, `timeout_seconds`, `include_full_text`, `from_brain`, `project`, `out_path` |
 | `mcp_agy-gemini-bridge_bridge_usage` | Query invocations, token spend, `1x`/`4x` savings, pools & guard funnel | `days` (`14` default, `0` = all-time), `today`, `model`, `channel`, `task_type`, `include_synthetic`, `format` (`summary` \| `json`) |
 
@@ -258,7 +258,7 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
 | :--- | :--- | :--- |
 | `setup` | DX & Setup | Link plugin/skills, write `guard.json`, init local bus, run `doctor` (`--mode`, `--browser-policy`, `--trigger-sensitivity`, `--with-drive`, `--legacy-skill`, `--offline`, `--dry-run`, `--force`, `--workspace`, `--json`) |
 | `doctor` | DX & Setup | Strictly read-only diagnostics: Python, `PATH`, version lockstep, stale MCPs, `guard.json`, slot pool (`busy=X/6, heavy=Y/4`), channels, Gemini HTTPS (`--offline`, `--workspace`, `--timeout`, `--cdp-url`, `--json`) |
-| `run` / `ask` | Fast Path | Single-process offload (`ask` is an ergonomic alias): `agy-bridge run "Prompt" [--project .] [--files ...]` (`--title`, `--type`, `--diff`, `--from-brain`, `--model`, `--thinking`, `--mode`, `--transport`, `--preset`, `--compact` / `--no-compact`, `--account-url`, `--full-stdout`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
+| `run` / `ask` | Fast Path | Single-process offload (`ask` is an ergonomic alias): `agy-bridge run "Prompt" [--project .] [--files ...]` (`--title`, `--type`, `--diff`, `--from-brain`, `--model`, `--thinking`, `--mode`, `--transport`, `--preset`, `--compact` / `--no-compact`, `--no-cache`, `--account-url`, `--full-stdout`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
 | `presets` | Poteto-Mode | List the 5 wish-driven prompt presets (`wish-plan`, `wish-audit`, `wish-implement`, `wish-debug`, `wish-compress`) (`--json`) |
 | `pools` | Multi-Pool | Inspect live multi-pool readiness: Local `:11435`, Web Gemini accounts (`/u/{i}/app`), opt-in HTTP API, and `browser-harness` (`--json`) |
 | `fanout` | Fast Path | Parallel batch execution with per-task scoped leases (`--specs`, `--concurrency`, `--mode`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
@@ -305,6 +305,8 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
   "gemini_account_indices": [0, 1],
   "model_cascade_enabled": true,
   "api_pool_enabled": false,
+  "api_pool_key_env_fallbacks": ["AGY_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
+  "response_cache_ttl_s": 900,
   "compact_output_default": true,
   "reingest_mode": "structured_digest",
   "reingest_max_chars": 6000,
