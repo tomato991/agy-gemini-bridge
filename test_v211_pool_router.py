@@ -219,10 +219,24 @@ def test_is_local_llm_eligible() -> None:
     )
     assert ok_arch_explicit is True
 
-    ok_arch_cfg, _ = pool_router.is_local_llm_eligible(
+    ok_arch_cfg, reason_arch_cfg = pool_router.is_local_llm_eligible(
         "Design system", task_type="blind-audit", cfg={"allow_local_heavy_fallback": True}
     )
-    assert ok_arch_cfg is True
+    assert ok_arch_cfg is False
+    assert "heavy_task_rejected" in reason_arch_cfg
+
+    for non_local in ("gpt-4o", "claude-3-7-sonnet", "o3", "gemini-2.5-pro"):
+        ok_nl, reason_nl = pool_router.is_local_llm_eligible(
+            "hello", task_type="summarize", explicit_model=non_local
+        )
+        assert ok_nl is False
+        assert reason_nl == f"explicit_non_local_model:{non_local}"
+
+    ok_att, reason_att = pool_router.is_local_llm_eligible(
+        "hello", task_type="summarize", total_attachment_bytes=64
+    )
+    assert ok_att is False
+    assert reason_att == "has_attachments"
 
 
 def test_resolve_account_urls() -> None:
@@ -309,9 +323,12 @@ def test_upload_degraded_fallback_behavior(tmp_path: Path) -> None:
 
 def test_check_http_api_and_relay_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGY_GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     avail, info = pool_router.check_http_api_available({"api_pool_enabled": True})
     assert avail is False
     assert info["key_present"] is False
+    assert info["base_url"] == "https://generativelanguage.googleapis.com/v1beta"
 
     secret_val = "sk-test-super-secret-value-98765"
     monkeypatch.setenv("AGY_GEMINI_API_KEY", secret_val)
@@ -450,3 +467,275 @@ def test_build_model_cascade_and_select_execution_plan(
         "4 Hydrogen", "High", cfg={"model_cascade_enabled": False}
     )
     assert single == [("web-gemini", "4 Hydrogen", "High")]
+
+
+def test_blind_audit_p0_p1_routing_and_cascade_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_file = tmp_path / "health.json"
+    cache_file.write_text(
+        json.dumps(
+            {
+                "healthy": True,
+                "llm_url": pool_router.DEFAULT_LOCAL_LLM_URL,
+                "checked_at": time.time(),
+                "expires_at": time.time() + 60.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGY_BRIDGE_LOCAL_HEALTH_CACHE", str(cache_file))
+    monkeypatch.setenv("AGY_GEMINI_API_KEY", "sk-test-api-key-12345")
+
+    # P0-1: web-gemini fallback targets never inherit channel="local-llm" or "http-api"
+    plan_mode_local = pool_router.select_execution_plan(
+        prompt="Summarize",
+        task_type="summarize",
+        mode="local-llm",
+        allow_live_probe=False,
+    )
+    assert plan_mode_local.primary.channel == "local-llm"
+    web_fbs_local = [fb for fb in plan_mode_local.fallbacks if fb.pool == "web-gemini"]
+    assert web_fbs_local and all(fb.channel == "auto" for fb in web_fbs_local)
+
+    plan_mode_api = pool_router.select_execution_plan(
+        prompt="Summarize",
+        task_type="summarize",
+        mode="http-api",
+        cfg={"api_pool_enabled": True, "api_pool_model": "gpt-4o"},
+        allow_live_probe=False,
+    )
+    assert plan_mode_api.primary.channel == "http-api"
+    web_fbs_api = [fb for fb in plan_mode_api.fallbacks if fb.pool == "web-gemini"]
+    assert web_fbs_api and all(fb.channel == "auto" for fb in web_fbs_api)
+    # P1-4: OpenAI-compatible primary_pool="http-api" never duplicates http-api in fallbacks
+    assert all(fb.pool != "http-api" for fb in plan_mode_api.fallbacks)
+
+    # P1-4: explicit gemini-* REST model routes to http-api in auto mode when api_available
+    plan_gem_rest = pool_router.select_execution_plan(
+        prompt="Explain Python GIL.",
+        model="gemini-2.5-pro",
+        mode="auto",
+        cfg={"api_pool_enabled": True, "prefer_http_api": False},
+        allow_live_probe=False,
+    )
+    assert plan_gem_rest.primary.pool == "http-api"
+    assert plan_gem_rest.primary.channel == "http-api"
+    assert plan_gem_rest.primary.model == "gemini-2.5-pro"
+
+    # P1-1: allow_local_heavy_fallback never makes local-llm primary for heavy tasks, only fallback
+    plan_heavy_fb = pool_router.select_execution_plan(
+        prompt="Audit system architecture",
+        task_type="blind-audit",
+        cfg={"allow_local_heavy_fallback": True},
+        allow_live_probe=False,
+    )
+    assert plan_heavy_fb.primary.pool == "web-gemini"
+    assert any(fb.pool == "local-llm" for fb in plan_heavy_fb.fallbacks)
+
+    # P1-2: total_attachment_bytes > 0 with files=[] and diff=False never routes to local-llm
+    plan_bytes_only = pool_router.select_execution_plan(
+        prompt="Summarize attached diff",
+        task_type="summarize",
+        files=None,
+        diff=False,
+        total_attachment_bytes=512,
+        cfg={"allow_local_heavy_fallback": True},
+        allow_live_probe=False,
+    )
+    assert plan_bytes_only.primary.pool != "local-llm"
+    assert plan_bytes_only.attachment_mode == "all-inline"
+    assert all(fb.pool != "local-llm" for fb in plan_bytes_only.fallbacks)
+
+
+def test_lease_reaping_lease_id_release_and_per_model_cooldowns(tmp_path: Path) -> None:
+    bus = tmp_path / "bus_reap"
+    cfg = {"gemini_account_indices": [0, 1], "account_lease_ttl_s": 1800.0}
+    u0 = "https://gemini.google.com/u/0/app"
+    u1 = "https://gemini.google.com/u/1/app"
+
+    # P1-5: dead PID and expired leases are reaped on acquire
+    state_dir = bus / "00_STATE"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_proc.wait()
+    dead_pid = dead_proc.pid
+    (state_dir / "account_pool_state.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "updated_at": now,
+                "accounts": {
+                    u0: {
+                        "account_index": 0,
+                        "account_url": u0,
+                        "active_leases": 2,
+                        "active_heavy_leases": 1,
+                        "total_leases": 0,
+                        "consecutive_errors": 0,
+                        "cooldown_until_ts": 0.0,
+                        "auth_quarantine_until_ts": 0.0,
+                        "upload_degraded_until_ts": 0.0,
+                        "leases": {
+                            "dead_pid_lease": {"pid": dead_pid, "ts": now, "heavy": True},
+                            "expired_lease": {"pid": 1, "ts": now - 4000.0, "heavy": False},
+                        },
+                        "model_cooldowns": {},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    l_a = pool_router.acquire_web_account_lease(bus, is_heavy=False, cfg=cfg)
+    assert l_a is not None and l_a["account_url"] == u0
+    state_after = json.loads((state_dir / "account_pool_state.json").read_text(encoding="utf-8"))
+    assert set(state_after["accounts"][u0]["leases"].keys()) == {l_a["lease_id"]}
+    assert state_after["accounts"][u0]["active_leases"] == 1
+    assert state_after["accounts"][u0]["active_heavy_leases"] == 0
+
+    # Release with fallback_* synthetic ID does not touch real active lease
+    pool_router.release_web_account_lease(bus, u0, lease_id="fallback_deadbeef")
+    st1 = pool_router.get_account_pool_status(bus, cfg=cfg)
+    assert st1["active_leases"] == 1
+
+    # Releasing exact lease_id twice only removes it once and leaves other worker leases intact
+    l_b = pool_router.acquire_web_account_lease(bus, is_heavy=True, exclude_urls=[u1], cfg=cfg)
+    assert l_b is not None and l_b["account_url"] == u0
+    pool_router.release_web_account_lease(bus, u0, lease_id=l_a["lease_id"])
+    pool_router.release_web_account_lease(bus, u0, lease_id=l_a["lease_id"])
+    st2 = pool_router.get_account_pool_status(bus, cfg=cfg)
+    assert st2["active_leases"] == 1
+    assert st2["active_heavy_leases"] == 1
+    pool_router.release_web_account_lease(bus, u0, lease_id=l_b["lease_id"])
+
+    # Upgrade C: per-(account, model) cooldown keeps other models on u0 live
+    pool_router.record_account_outcome(bus, u0, outcome="rate_limit", model="4 Neon", cooldown_s=600, cfg=cfg)
+    l_neon = pool_router.acquire_web_account_lease(bus, model="4 Neon", cfg=cfg)
+    assert l_neon is not None and l_neon["account_url"] == u1
+    pool_router.release_web_account_lease(bus, u1, lease_id=l_neon["lease_id"])
+    assert pool_router.acquire_web_account_lease(bus, model="4 Neon", exclude_urls=[u1], cfg=cfg) is None
+
+    l_hydro = pool_router.acquire_web_account_lease(bus, model="4 Hydrogen", exclude_urls=[u1], cfg=cfg)
+    assert l_hydro is not None and l_hydro["account_url"] == u0
+    pool_router.release_web_account_lease(bus, u0, lease_id=l_hydro["lease_id"])
+
+
+def test_health_probe_lock_prevents_stale_clobber_and_http_api_scrub_and_env_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # P1-6: fresher mark_local_llm_unhealthy is never clobbered by in-flight probe
+    cache_file = tmp_path / "health_race.json"
+    monkeypatch.setenv("AGY_BRIDGE_LOCAL_HEALTH_CACHE", str(cache_file))
+
+    class _FakeResp:
+        status = 200
+
+        def read(self) -> bytes:
+            return json.dumps({"data": [{"id": pool_router.DEFAULT_LOCAL_LLM_MODEL}]}).encode("utf-8")
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    class _RacingOpener:
+        def open(self, req: urllib.request.Request, timeout: float = 0.5) -> _FakeResp:
+            time.sleep(0.01)
+            pool_router.mark_local_llm_unhealthy(reason="concurrent_failure", ttl_s=30.0)
+            return _FakeResp()
+
+    monkeypatch.setattr(pool_router, "_loopback_opener", lambda: _RacingOpener())
+    healthy, info = pool_router.probe_local_llm_cached(allow_live_probe=True)
+    assert healthy is False
+    assert info["reason"] == "concurrent_failure"
+    assert (tmp_path / ".local_llm_health.lock").exists()
+    disk_data = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert disk_data["healthy"] is False
+    assert disk_data["reason"] == "concurrent_failure"
+
+    # P1-7 + Upgrade A: env fallback chain + URL credential scrubbing + full-body redaction before [:300]
+    monkeypatch.delenv("AGY_GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    secret = "sk-fallback-gemini-key-xyz987654321"
+    monkeypatch.setenv("GEMINI_API_KEY", secret)
+
+    avail, api_info = pool_router.check_http_api_available(
+        {
+            "api_pool_enabled": True,
+            "api_pool_base_url": "https://user:pass@proxy.example.invalid/v1?key=leak1&api_key=leak2&token=leak3",
+        }
+    )
+    assert avail is True
+    assert api_info["key_env"] == "GEMINI_API_KEY"
+    assert api_info["base_url"] == "https://proxy.example.invalid/v1"
+    assert secret not in json.dumps(api_info)
+
+    # Error redaction runs BEFORE [:300] slice so secret spanning offset 290..325 is never partially leaked
+    long_err_body = ("A" * 290) + secret + " trailing"
+    prefix_fragment = secret[:10]
+
+    def _long_fail(req: urllib.request.Request, timeout: float = 120.0) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            500,
+            "err",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(long_err_body.encode("utf-8")),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _long_fail)
+    with pytest.raises(RuntimeError) as exc_info:
+        pool_router.relay_via_http_api(
+            "ping",
+            base_url="https://u:p@proxy.example.invalid/v1?token=secret_tok",
+            api_key=secret,
+            model="gpt-4o",
+        )
+    msg = str(exc_info.value)
+    assert secret not in msg
+    assert prefix_fragment not in msg
+    assert "secret_tok" not in msg
+    assert "u:p@" not in msg
+
+
+def test_cross_session_response_ttl_cache(tmp_path: Path) -> None:
+    bus = tmp_path / "bus_cache"
+    k1 = pool_router.compute_response_cache_key(
+        "Explain flock", files_digest="abc", task_type="research", model_tier="local", preset="wish-compress"
+    )
+    assert len(k1) == 64
+    assert pool_router.lookup_response_cache(bus, k1) is None
+
+    # Empty or error results are skipped
+    assert pool_router.store_response_cache(bus, k1, result_md="   ") is None
+    assert pool_router.store_response_cache(bus, k1, result_md="Error: bad", meta={"status": "ERROR"}) is None
+
+    saved = pool_router.store_response_cache(
+        bus, k1, result_md="# Answer\n\nflock is advisory.", meta={"status": "OK", "channel": "local-llm"}, ttl_s=60.0
+    )
+    assert saved is not None and saved.is_file()
+    hit = pool_router.lookup_response_cache(bus, k1, ttl_s=60.0)
+    assert hit is not None
+    assert hit["cache_hit"] is True
+    assert "flock is advisory" in hit["result_md"]
+
+    # Expired TTL returns None and removes file
+    expired = pool_router.lookup_response_cache(bus, k1, ttl_s=0.0)
+    assert expired is None
+
+    # max_entries pruning keeps newest entries
+    keys = []
+    for idx in range(5):
+        ki = pool_router.compute_response_cache_key(f"prompt-{idx}")
+        keys.append(ki)
+        pool_router.store_response_cache(bus, ki, result_md=f"ok-{idx}", ttl_s=60.0, max_entries=3)
+        time.sleep(0.005)
+    cache_files = list((bus / "00_STATE" / "response_cache").glob("*.json"))
+    assert len(cache_files) == 3
+    assert pool_router.lookup_response_cache(bus, keys[0], ttl_s=60.0) is None
+    assert pool_router.lookup_response_cache(bus, keys[-1], ttl_s=60.0) is not None

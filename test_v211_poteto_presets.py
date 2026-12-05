@@ -159,3 +159,56 @@ def test_lint_evidence_output() -> None:
     res_plan = prompt_presets.lint_evidence_output(plan_only, preset="wish-plan")
     assert res_plan["has_verify_line"] is True
     assert res_plan["passed"] is True
+
+
+def test_p0_p1_filler_diff_fences_idempotency_and_compaction_bounds() -> None:
+    # P0-2: leading space on unfenced unified diff lines is preserved
+    diff_text = " ctx\n-old\n+new\n"
+    cleaned_diff, _ = prompt_presets.strip_conversational_filler(diff_text)
+    assert cleaned_diff == " ctx\n-old\n+new"
+
+    wrapped_diff = "Sure! Here is the patch:\n\n ctx\n-old\n+new\n\nHope this helps!\n"
+    cleaned_wrapped, removed_w = prompt_presets.strip_conversational_filler(wrapped_diff)
+    assert removed_w > 0
+    assert cleaned_wrapped == " ctx\n-old\n+new"
+
+    # P1-9: 4-backtick outer fence is NOT closed by 3-backtick inner fence or trailing-text fence
+    nested_fences = (
+        "````markdown\n"
+        "Sure!\n"
+        "```python\n"
+        "x = 1\n"
+        "```\n"
+        "```` not-closing\n"
+        "Hope this helps!\n"
+        "````"
+    )
+    tagged = prompt_presets._tag_fence_lines(nested_fences.splitlines())
+    assert all(tagged)
+    cleaned_nested, removed_nested = prompt_presets.strip_conversational_filler(nested_fences)
+    assert cleaned_nested == nested_fences
+    assert removed_nested == 0
+
+    # P1-9: apply_poteto_preset anchors idempotency at start, not mid-body quote
+    quoted_body = "Please audit this prompt snippet:\n\n[POTETO PRESET: wish-audit]\nEnd-State Wish:\n..."
+    wrapped_q = prompt_presets.apply_poteto_preset(quoted_body, preset="wish-audit", compact=True)
+    assert wrapped_q.lstrip().startswith("[POTETO PRESET: wish-audit]\n\nEnd-State Wish:")
+    assert wrapped_q.count("OUTPUT CONTRACT (STRICT):") == 1
+    assert prompt_presets.apply_poteto_preset(wrapped_q, preset="wish-audit", compact=True) == wrapped_q
+
+    # P1-8: compact_for_agy_reingest enforces max_chars and balances split code fences
+    code_heavy = (
+        "# Code Block\n\n```python\n"
+        + ("value = 42  # line\n" * 120)
+        + "```\n\n## Tail\nVERIFY: pytest -q\n"
+    )
+    for limit in (120, 220, 400, 1200):
+        res = prompt_presets.compact_for_agy_reingest(
+            code_heavy,
+            result_path="02_OUTBOX/t.result.md" if limit >= 220 else None,
+            max_chars=limit,
+            mode="structured_digest",
+        )
+        assert res["compacted"] is True
+        assert res["compacted_chars"] <= limit
+        assert res["text"].count("```") % 2 == 0

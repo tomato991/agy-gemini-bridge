@@ -21,7 +21,7 @@ COMPACT_OUTPUT_FOOTER = (
 
 _FOOTER_MARKER = "OUTPUT CONTRACT (STRICT):"
 _PRESET_HEADER_RE = re.compile(r"^\[POTETO PRESET:\s*([a-z0-9-]+)\]", re.MULTILINE)
-_FENCE_LINE_RE = re.compile(r"^\s*(```|~~~)")
+_FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _HEADING_RE = re.compile(r"^(#{1,2})\s+(.+?)\s*$")
 _FILE_LINE_RE = re.compile(r"(?:^|[\s`(\[])[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}:\d+\b")
 _VERIFY_LINE_RE = re.compile(r"(?m)^\s*(?:[-*]\s+|\*\*)?VERIFY\s*:")
@@ -194,8 +194,7 @@ def apply_poteto_preset(
                 f"Unknown Poteto preset {preset!r}; expected one of: {', '.join(POTETO_PRESETS)}"
             )
         spec = POTETO_PRESETS[preset]
-        existing_match = _PRESET_HEADER_RE.search(raw_prompt)
-        if existing_match and existing_match.group(1) == preset:
+        if raw_prompt.lstrip().startswith(f"[POTETO PRESET: {preset}]"):
             if should_append_footer and _FOOTER_MARKER not in raw_prompt:
                 return raw_prompt.rstrip() + "\n\n" + COMPACT_OUTPUT_FOOTER
             return raw_prompt
@@ -215,7 +214,7 @@ def apply_poteto_preset(
             else spec["gate_default"]
         )
         sections.append(f"Mechanical Verification Gate:\n{eff_gate}")
-        if should_append_footer:
+        if should_append_footer and _FOOTER_MARKER not in raw_prompt:
             sections.append(COMPACT_OUTPUT_FOOTER)
         return "\n\n".join(sections)
 
@@ -236,27 +235,117 @@ def apply_poteto_preset(
     return raw_prompt
 
 
-def _tag_fence_lines(lines: List[str]) -> List[bool]:
-    """Return per-line boolean indicating whether line is inside/part of a fenced block."""
+def _scan_fences(lines: List[str]) -> Tuple[List[bool], Optional[Tuple[str, int]]]:
+    """Scan lines for Markdown code fences, tracking exact fence char and length."""
     in_fence = False
     fence_char = ""
+    fence_len = 0
     tagged: List[bool] = []
     for line in lines:
         match = _FENCE_LINE_RE.match(line)
         if match:
-            token = match.group(1)
+            token, rest = match.group(1), match.group(2)
+            t_char = token[0]
+            t_len = len(token)
             if not in_fence:
+                if t_char == "`" and "`" in rest:
+                    tagged.append(False)
+                    continue
                 in_fence = True
-                fence_char = token[0]
+                fence_char = t_char
+                fence_len = t_len
                 tagged.append(True)
                 continue
-            elif token[0] == fence_char:
+            if t_char == fence_char and t_len >= fence_len and not rest.strip():
                 tagged.append(True)
                 in_fence = False
                 fence_char = ""
+                fence_len = 0
                 continue
         tagged.append(in_fence)
+    unclosed = (fence_char, fence_len) if in_fence else None
+    return tagged, unclosed
+
+
+def _tag_fence_lines(lines: List[str]) -> List[bool]:
+    """Return per-line boolean indicating whether line is inside/part of a fenced block."""
+    tagged, _ = _scan_fences(lines)
     return tagged
+
+
+def _unclosed_fence(text: str) -> Optional[Tuple[str, int]]:
+    """Return (fence_char, fence_len) if text ends inside an unclosed code fence."""
+    if not text:
+        return None
+    _, unclosed = _scan_fences(text.splitlines())
+    return unclosed
+
+
+def _balance_head_fence(head_part: str, max_len: int) -> str:
+    """Trim head_part if needed and close any unclosed Markdown code fence within max_len."""
+    if max_len <= 0 or not head_part:
+        return ""
+    part = head_part[:max_len].rstrip()
+    unclosed = _unclosed_fence(part)
+    if unclosed is None:
+        return part
+    closer = "\n" + (unclosed[0] * unclosed[1])
+    if len(part) + len(closer) <= max_len:
+        return part + closer
+    budget = max_len - len(closer)
+    if budget <= 0:
+        return ""
+    trimmed = part[:budget].rstrip()
+    unclosed_after = _unclosed_fence(trimmed)
+    if unclosed_after is None:
+        return trimmed
+    closer_after = "\n" + (unclosed_after[0] * unclosed_after[1])
+    if len(trimmed) + len(closer_after) <= max_len:
+        return trimmed + closer_after
+    return ""
+
+
+def _slice_tail_start(cleaned: str, min_idx: int, tail_chars: int) -> int:
+    """Compute a line-aligned tail start index in cleaned for tail_chars."""
+    if tail_chars <= 0:
+        return len(cleaned)
+    raw_idx = max(min_idx, len(cleaned) - tail_chars)
+    if 0 < raw_idx < len(cleaned) and cleaned[raw_idx - 1] != "\n":
+        nl = cleaned.find("\n", raw_idx)
+        if nl != -1 and nl + 1 < len(cleaned):
+            raw_idx = nl + 1
+    while raw_idx < len(cleaned) and cleaned[raw_idx] in (" ", "\t", "\n", "\r"):
+        raw_idx += 1
+    return raw_idx
+
+
+def _balance_tail_fence(cleaned: str, raw_tail_idx: int, max_len: int) -> str:
+    """Reopen/close fences on tail slice from cleaned[raw_tail_idx:] within max_len."""
+    if max_len <= 0 or raw_tail_idx >= len(cleaned):
+        return ""
+    part = cleaned[raw_tail_idx:]
+    prefix_unclosed = _unclosed_fence(cleaned[:raw_tail_idx])
+    opener = (prefix_unclosed[0] * prefix_unclosed[1]) + "\n" if prefix_unclosed else ""
+    candidate = opener + part
+    tail_unclosed = _unclosed_fence(candidate)
+    closer = ("\n" + (tail_unclosed[0] * tail_unclosed[1])) if tail_unclosed else ""
+    if len(candidate) + len(closer) <= max_len:
+        return candidate + closer
+    inner_budget = max_len - len(opener) - len(closer)
+    if inner_budget <= 0:
+        return ""
+    new_start = _slice_tail_start(cleaned, raw_tail_idx, inner_budget)
+    if new_start >= len(cleaned):
+        return ""
+    part2 = cleaned[new_start:]
+    prefix2 = _unclosed_fence(cleaned[:new_start])
+    opener2 = (prefix2[0] * prefix2[1]) + "\n" if prefix2 else ""
+    cand2 = opener2 + part2
+    tail2 = _unclosed_fence(cand2)
+    closer2 = ("\n" + (tail2[0] * tail2[1])) if tail2 else ""
+    if len(cand2) + len(closer2) <= max_len:
+        return cand2 + closer2
+    return ""
 
 
 def strip_conversational_filler(text: str) -> Tuple[str, int]:
@@ -296,10 +385,10 @@ def strip_conversational_filler(text: str) -> Tuple[str, int]:
             continue
         break
 
-    cleaned = "\n".join(lines[start:end]).strip()
-    if not cleaned and raw.strip():
-        # Safety: if everything was treated as filler, return original stripped text
-        cleaned = raw.strip()
+    cleaned = "\n".join(lines[start:end])
+    if not cleaned.strip() and raw.strip():
+        # Safety: if everything was treated as filler, return original text
+        return raw, 0
     removed = max(0, len(raw) - len(cleaned))
     if removed == 0:
         return raw, 0
@@ -347,11 +436,16 @@ def compact_for_agy_reingest(
             "filler_chars_removed": filler_removed,
         }
 
-    limit = max(256, int(max_chars))
+    limit = max(120, int(max_chars))
     if result_path:
         footer = f"\n\n[Full output archived at {result_path}]"
     else:
         footer = "\n\n[Output compacted; request include_full_text=true for full text]"
+
+    def _fmt_omission(n: int, short: bool = False) -> str:
+        if short:
+            return f"\n\n... [{n} omitted] ...\n\n"
+        return f"\n\n... [{n} chars omitted; see headings & archive] ...\n\n"
 
     index_block = ""
     if headings and mode_norm == "structured_digest":
@@ -360,22 +454,51 @@ def compact_for_agy_reingest(
 
     head_chars = 2400
     tail_chars = 1200
-    omission_probe = f"\n\n... [{max(0, len(cleaned) - head_chars - tail_chars)} chars omitted] ...\n\n"
+    short_omission = False
+    omission_probe = _fmt_omission(len(cleaned), short=False)
+    if len(omission_probe) + len(footer) > limit:
+        short_omission = True
+        omission_probe = _fmt_omission(len(cleaned), short=True)
+        index_block = ""
 
     overhead = len(index_block) + len(omission_probe) + len(footer)
     if head_chars + tail_chars + overhead > limit:
-        if len(index_block) > limit // 4:
+        if len(index_block) > limit // 4 or overhead >= limit:
             index_block = ""
             overhead = len(omission_probe) + len(footer)
-        avail = max(120, limit - overhead)
-        head_chars = max(80, (avail * 2) // 3)
-        tail_chars = max(40, avail - head_chars)
+        avail = max(0, limit - overhead)
+        head_chars = (avail * 2) // 3
+        tail_chars = avail - head_chars
 
-    head_part = cleaned[:head_chars].rstrip()
-    tail_part = cleaned[-tail_chars:].lstrip() if tail_chars > 0 else ""
+    head_part = _balance_head_fence(cleaned[:head_chars], head_chars) if head_chars > 0 else ""
+
+    if tail_chars > 0:
+        raw_tail_idx = _slice_tail_start(cleaned, len(head_part), tail_chars)
+        tail_part = _balance_tail_fence(cleaned, raw_tail_idx, tail_chars)
+    else:
+        tail_part = ""
+
     omitted_chars = max(0, len(cleaned) - len(head_part) - len(tail_part))
-    omission = f"\n\n... [{omitted_chars} chars omitted; see headings & archive] ...\n\n"
+    omission = _fmt_omission(omitted_chars, short=short_omission)
     compacted_text = f"{index_block}{head_part}{omission}{tail_part}{footer}"
+
+    if len(compacted_text) > limit and index_block:
+        index_block = ""
+        compacted_text = f"{head_part}{omission}{tail_part}{footer}"
+
+    if len(compacted_text) > limit:
+        avail2 = max(0, limit - len(omission_probe) - len(footer))
+        h2 = (avail2 * 2) // 3
+        t2 = avail2 - h2
+        head_part = _balance_head_fence(head_part, h2)
+        if t2 > 0:
+            raw_tail_idx2 = _slice_tail_start(cleaned, len(head_part), t2)
+            tail_part = _balance_tail_fence(cleaned, raw_tail_idx2, t2)
+        else:
+            tail_part = ""
+        omitted_chars = max(0, len(cleaned) - len(head_part) - len(tail_part))
+        omission = _fmt_omission(omitted_chars, short=short_omission)
+        compacted_text = f"{head_part}{omission}{tail_part}{footer}"
 
     return {
         "text": compacted_text,
