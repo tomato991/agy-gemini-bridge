@@ -147,7 +147,7 @@ class HotMcpAndUpgradeTests(unittest.TestCase):
             init_reply = _read_ndjson_line(proc)
             self.assertEqual(init_reply["id"], 1)
             self.assertEqual(init_reply["result"]["capabilities"]["tools"]["listChanged"], True)
-            self.assertEqual(init_reply["result"]["serverInfo"]["version"], "3.1.0")
+            self.assertEqual(init_reply["result"]["serverInfo"]["version"], "3.2.0")
 
             _send_ndjson(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
             time.sleep(0.08)
@@ -635,7 +635,7 @@ class HotMcpAndUpgradeTests(unittest.TestCase):
         # pyproject.toml metadata check
         pyproj = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "agy-gemini-bridge"', pyproj)
-        self.assertIn('version = "3.1.0"', pyproj)
+        self.assertIn('version = "3.2.0"', pyproj)
         self.assertIn('agy-bridge = "bridge:main"', pyproj)
         self.assertIn('bridge-usage = "upgrade_ops:bridge_usage_main"', pyproj)
 
