@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Gemini DOM Fixture: Thinking Flicker and Stream Settle</title>
+</head>
+<body>
+  <main id="chat-history">
+    <model-response id="baseline-turn">
+      <div class="markdown"><p>Previous turn answer.</p></div>
+    </model-response>
+  </main>
+
+  <div id="controls">
+    <button type="button" data-test-id="stop-button" id="stop-btn" style="display:none; width:32px; height:32px;">Stop</button>
+    <div role="progressbar" id="spinner" style="display:none; width:24px; height:24px;">Loading</div>
+  </div>
+
+  <script>
+    window.__spawnThinkingOnlyTurn = function (stopVisible) {
+      const stopBtn = document.getElementById("stop-btn");
+      stopBtn.style.display = stopVisible ? "inline-block" : "none";
+      let resp = document.getElementById("active-turn");
+      if (!resp) {
+        resp = document.createElement("model-response");
+        resp.id = "active-turn";
+        document.getElementById("chat-history").appendChild(resp);
+      }
+      resp.innerHTML = `
+        <model-thoughts>
+          <button type="button" id="think-btn" aria-label="Show thinking">Show thinking</button>
+          <div class="thoughts-container" id="thoughts-box" style="display:none;">Step 1 reasoning</div>
+        </model-thoughts>
+        <div class="markdown" id="active-md"><p>Show thinking</p></div>
+      `;
+    };
+
+    window.__setFinalAnswer = function (answerText) {
+      document.getElementById("stop-btn").style.display = "none";
+      document.getElementById("spinner").style.display = "none";
+      const md = document.getElementById("active-md");
+      if (md) {
+        md.innerHTML = `<p id="answer-p">${answerText}</p>`;
+      }
+    };
+
+    window.__toggleThinkingState = function (expanded) {
+      const btn = document.getElementById("think-btn");
+      const box = document.getElementById("thoughts-box");
+      if (btn) {
+        btn.textContent = expanded ? "Hide thinking" : "Show thinking";
+        btn.setAttribute("aria-label", expanded ? "Hide thinking" : "Show thinking");
+      }
+      if (box) {
+        box.style.display = expanded ? "block" : "none";
+      }
+    };
+  </script>
+</body>
+</html>

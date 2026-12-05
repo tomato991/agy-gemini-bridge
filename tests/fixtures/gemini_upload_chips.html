@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Gemini DOM Fixture: Native File Chooser Upload Chips</title>
+  <style>
+    .cdk-overlay-pane {
+      position: relative;
+      display: none;
+    }
+    .cdk-overlay-pane.open {
+      display: block;
+    }
+    uploader-file-preview {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      border: 1px solid #cbd5e1;
+      min-width: 80px;
+      min-height: 24px;
+    }
+    .spinner {
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+    }
+  </style>
+</head>
+<body>
+  <div class="input-area">
+    <div id="chips"></div>
+    <rich-textarea>
+      <div contenteditable="true" role="textbox" style="width:300px; height:40px;"></div>
+    </rich-textarea>
+    <button type="button" id="upload-menu-btn" aria-label="Upload & tools" style="width:120px; height:32px;">Upload &amp; tools</button>
+  </div>
+
+  <div class="cdk-overlay-pane" id="upload-menu">
+    <button type="button" role="menuitem" id="upload-files-item" style="width:140px; height:30px;">Upload files</button>
+  </div>
+
+  <script>
+    const menuBtn = document.getElementById("upload-menu-btn");
+    const menuPane = document.getElementById("upload-menu");
+    const uploadItem = document.getElementById("upload-files-item");
+    const chipsDiv = document.getElementById("chips");
+
+    menuBtn.addEventListener("click", () => {
+      menuPane.classList.add("open");
+    });
+
+    uploadItem.addEventListener("click", () => {
+      menuPane.classList.remove("open");
+      // Transient off-DOM file input triggering native file chooser only
+      const transientInput = document.createElement("input");
+      transientInput.type = "file";
+      transientInput.accept = ".txt,.md,.py";
+      transientInput.addEventListener("change", (ev) => {
+        const files = Array.from((ev.target && ev.target.files) || []);
+        for (const f of files) {
+          const chip = document.createElement("uploader-file-preview");
+          const label = document.createElement("span");
+          label.textContent = f.name;
+          const spin = document.createElement("span");
+          spin.className = "spinner";
+          spin.setAttribute("role", "progressbar");
+          spin.textContent = "...";
+          chip.appendChild(label);
+          chip.appendChild(spin);
+          chipsDiv.appendChild(chip);
+          setTimeout(() => {
+            spin.remove();
+          }, 250);
+        }
+      });
+      transientInput.click();
+    });
+  </script>
+</body>
+</html>

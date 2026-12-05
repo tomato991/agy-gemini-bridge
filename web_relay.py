@@ -10,6 +10,7 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
+import inspect
 import json
 import math
 import mimetypes
@@ -146,11 +147,120 @@ EXTRACT_RESPONSE_MARKDOWN_JS = r"""
   const root = findTarget(selectors);
   if (!root) return "";
 
+  const THINKING_LINE_RE = /^(?:show|hide)\s+thinking(?:\s*(?:process|steps))?(?:\s*[⌄^▾▴▼▲›»]+)?$/i;
+  const BARE_SENTINEL_RE = /^(?:svg|code|show\s+thinking|hide\s+thinking|thinking|loading)\.?$/i;
+
+  function normalizeTextLines(raw) {
+    if (!raw) return "";
+    const lines = String(raw).replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    const kept = [];
+    for (const ln of lines) {
+      if (THINKING_LINE_RE.test(ln.trim())) continue;
+      kept.push(ln.replace(/\s+$/, ""));
+    }
+    return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  function isBareSentinel(txt) {
+    const t = normalizeTextLines(txt);
+    if (!t) return true;
+    return BARE_SENTINEL_RE.test(t);
+  }
+
+  function isThinkingOrChrome(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+    const tag = node.tagName.toLowerCase();
+    if (
+      tag === "script" ||
+      tag === "style" ||
+      tag === "button" ||
+      tag === "uploader-file-preview" ||
+      tag === "sources-list" ||
+      tag === "model-response-disclaimers" ||
+      tag === "tts-control-v2" ||
+      tag === "message-actions" ||
+      tag === "model-thoughts" ||
+      tag === "mat-icon"
+    ) {
+      return true;
+    }
+    if (
+      node.classList &&
+      (node.classList.contains("code-block-decoration") ||
+        node.classList.contains("buttons") ||
+        node.classList.contains("thoughts-container") ||
+        node.classList.contains("thoughts-wrapper") ||
+        node.classList.contains("thinking-toggle") ||
+        node.classList.contains("mat-icon"))
+    ) {
+      return true;
+    }
+    const dtid = (node.getAttribute("data-test-id") || "").toLowerCase();
+    if (dtid.includes("thought")) return true;
+    const aria = (node.getAttribute("aria-label") || "").toLowerCase();
+    if (aria === "show thinking" || aria === "hide thinking") return true;
+    return false;
+  }
+
+  function isCardContainer(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+    const tag = node.tagName.toLowerCase();
+    if (tag === "immersive-entry-chip" || tag === "design-canvas" || tag === "content-draft") {
+      return true;
+    }
+    if (
+      node.classList &&
+      (node.classList.contains("immersive-entry-chip") ||
+        node.classList.contains("design-canvas") ||
+        node.classList.contains("content-draft"))
+    ) {
+      return true;
+    }
+    const dtid = (node.getAttribute("data-test-id") || "").toLowerCase();
+    return (
+      dtid.includes("immersive-entry-chip") ||
+      dtid.includes("design-canvas") ||
+      dtid.includes("content-draft")
+    );
+  }
+
+  function isContentSvg(svgEl) {
+    if (!svgEl || svgEl.nodeType !== Node.ELEMENT_NODE || svgEl.tagName.toLowerCase() !== "svg") {
+      return false;
+    }
+    if (!svgEl.hasAttribute("viewBox") || !(svgEl.getAttribute("viewBox") || "").trim()) {
+      return false;
+    }
+    if (svgEl.closest("button, [role='button'], mat-icon, .mat-icon, message-actions, tts-control-v2, model-thoughts, .thoughts-container, .code-block-decoration, .buttons, mat-spinner, .spinner")) {
+      return false;
+    }
+    const hasShapes = (svgEl.children && svgEl.children.length > 0) || Boolean((svgEl.innerHTML || "").trim());
+    if (!hasShapes) return false;
+    try {
+      const r = svgEl.getBoundingClientRect();
+      if (r && r.width > 0 && r.height > 0 && r.width <= 24 && r.height <= 24) {
+        if (svgEl.getAttribute("aria-hidden") === "true" || svgEl.closest(".icon, [class*='icon']")) {
+          return false;
+        }
+      }
+    } catch (_eRect) {}
+    return true;
+  }
+
+  function serializeSvg(svgEl) {
+    try {
+      const xml = new XMLSerializer().serializeToString(svgEl).trim();
+      return xml ? "\n```svg\n" + xml + "\n```\n\n" : "";
+    } catch (_eSer) {
+      return "";
+    }
+  }
+
   function extractCodeLang(preEl, codeEl) {
     const cls = ((codeEl && codeEl.className) || (preEl && preEl.className) || "").toString();
     const m = cls.match(/language-([a-zA-Z0-9_+-]+)/);
     if (m) return m[1];
-    const block = preEl.closest("code-block");
+    const block = preEl ? preEl.closest("code-block") : null;
     if (block) {
       const header = block.querySelector(".code-block-decoration span, [data-test-id='code-lang']");
       if (header && header.innerText) {
@@ -163,16 +273,27 @@ EXTRACT_RESPONSE_MARKDOWN_JS = r"""
     return "";
   }
 
+  function renderCodeBlock(preEl, codeEl) {
+    const targetCode = codeEl || preEl;
+    if (!targetCode) return "";
+    const lang = extractCodeLang(preEl || targetCode, codeEl || preEl);
+    let codeText = (targetCode.innerText !== undefined ? targetCode.innerText : targetCode.textContent) || "";
+    codeText = codeText.replace(/\r\n/g, "\n").replace(/\n+$/, "");
+    if (!codeText.trim()) return "";
+    return "\n```" + lang + "\n" + codeText + "\n```\n\n";
+  }
+
   function renderInline(node) {
     if (!node) return "";
     if (node.nodeType === Node.TEXT_NODE) {
       return node.nodeValue || "";
     }
-    if (node.nodeType !== Node.ELEMENT_NODE) {
+    if (node.nodeType !== Node.ELEMENT_NODE || isThinkingOrChrome(node)) {
       return "";
     }
     const tag = node.tagName.toLowerCase();
     if (tag === "br") return "\n";
+    if (tag === "svg") return isContentSvg(node) ? serializeSvg(node) : "";
     if (tag === "code" && !node.closest("pre")) {
       const txt = (node.textContent || "").replace(/`/g, "\\`");
       return "`" + txt + "`";
@@ -193,36 +314,59 @@ EXTRACT_RESPONSE_MARKDOWN_JS = r"""
     return Array.from(node.childNodes).map(renderInline).join("");
   }
 
+  function renderCard(cardNode, listDepth) {
+    const titleEl = cardNode.querySelector(".title, .card-title, .chip-title, [data-test-id*='title'], h1, h2, h3, h4");
+    let title = titleEl ? normalizeTextLines(titleEl.innerText || titleEl.textContent || "") : "";
+    if (isBareSentinel(title) || /^open$/i.test(title)) {
+      title = "";
+    }
+    const parts = [];
+    for (const child of cardNode.childNodes) {
+      if (titleEl && child === titleEl) continue;
+      const chunk = renderBlock(child, listDepth);
+      if (chunk && chunk.trim()) parts.push(chunk);
+    }
+    let body = normalizeTextLines(parts.join(""));
+    if (!body) {
+      const attrBody = cardNode.getAttribute("data-content") || cardNode.getAttribute("data-markdown") || "";
+      body = normalizeTextLines(attrBody);
+    }
+    if (isBareSentinel(body)) {
+      body = "";
+    }
+    if (!body) {
+      return title && !isBareSentinel(title) ? "\n### " + title + "\n\n" : "";
+    }
+    if (title) {
+      return "\n### " + title + "\n\n" + body + "\n\n";
+    }
+    return "\n" + body + "\n\n";
+  }
+
   function renderBlock(node, listDepth) {
     if (!node) return "";
     if (node.nodeType === Node.TEXT_NODE) {
       return node.nodeValue || "";
     }
-    if (node.nodeType !== Node.ELEMENT_NODE) {
+    if (node.nodeType !== Node.ELEMENT_NODE || isThinkingOrChrome(node)) {
       return "";
     }
     const tag = node.tagName.toLowerCase();
-    if (
-      tag === "script" ||
-      tag === "style" ||
-      tag === "button" ||
-      tag === "uploader-file-preview" ||
-      tag === "sources-list" ||
-      tag === "model-response-disclaimers" ||
-      tag === "tts-control-v2" ||
-      tag === "message-actions"
-    ) {
-      return "";
-    }
-    if (node.classList && (node.classList.contains("code-block-decoration") || node.classList.contains("buttons"))) {
-      return "";
+    if (tag === "code-block") {
+      const preEl = node.querySelector("pre");
+      const codeEl = node.querySelector("pre code") || preEl;
+      if (codeEl) {
+        return renderCodeBlock(preEl || node, codeEl);
+      }
     }
     if (tag === "pre") {
-      const codeEl = node.querySelector("code") || node;
-      const lang = extractCodeLang(node, codeEl);
-      let codeText = (codeEl.innerText !== undefined ? codeEl.innerText : codeEl.textContent) || "";
-      codeText = codeText.replace(/\r\n/g, "\n").replace(/\n+$/, "");
-      return "\n```" + lang + "\n" + codeText + "\n```\n\n";
+      return renderCodeBlock(node, node.querySelector("code") || node);
+    }
+    if (tag === "svg") {
+      return isContentSvg(node) ? serializeSvg(node) : "";
+    }
+    if (isCardContainer(node)) {
+      return renderCard(node, listDepth);
     }
     if (/^h[1-6]$/.test(tag)) {
       const level = parseInt(tag.slice(1), 10);
@@ -250,7 +394,7 @@ EXTRACT_RESPONSE_MARKDOWN_JS = r"""
             const gtag = gc.nodeType === Node.ELEMENT_NODE ? gc.tagName.toLowerCase() : "";
             if (gtag === "ul" || gtag === "ol") {
               itemParts.push("\n" + renderBlock(gc, listDepth + 1).replace(/\n+$/, ""));
-            } else if (gtag === "pre" || gtag === "p") {
+            } else if (gtag === "pre" || gtag === "p" || gtag === "code-block" || gtag === "svg") {
               itemParts.push(renderBlock(gc, listDepth).trim());
             } else {
               itemParts.push(renderInline(gc));
@@ -285,10 +429,21 @@ EXTRACT_RESPONSE_MARKDOWN_JS = r"""
     return Array.from(node.childNodes).map((c) => renderBlock(c, listDepth)).join("");
   }
 
-  let out = renderBlock(root, 0);
-  out = out.replace(/\n{3,}/g, "\n\n").trim();
-  if (!out && root.innerText) {
-    out = root.innerText.trim();
+  function extractCleanFallbackText(node) {
+    if (!node) return "";
+    if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || "";
+    if (node.nodeType !== Node.ELEMENT_NODE || isThinkingOrChrome(node)) return "";
+    return Array.from(node.childNodes).map(extractCleanFallbackText).join(" ");
+  }
+
+  let out = normalizeTextLines(renderBlock(root, 0));
+  if (!out) {
+    const cleanText = normalizeTextLines(extractCleanFallbackText(root));
+    const rawText = normalizeTextLines(root.innerText !== undefined ? root.innerText : (root.textContent || ""));
+    out = cleanText || rawText;
+  }
+  if (isBareSentinel(out)) {
+    return "";
   }
   return out;
 }
@@ -667,6 +822,339 @@ PROBE_UPLOAD_STATE_JS = r"""
     authError,
     hasComposer,
     urlPath: location.pathname || "/",
+  };
+}
+"""
+
+
+_THINKING_TOGGLE_LINE_RE = re.compile(
+    r"^(?:show|hide)\s+thinking(?:\s*(?:process|steps))?(?:\s*[⌄^▾▴▼▲›»]+)?$",
+    re.IGNORECASE,
+)
+_BARE_SENTINEL_RE = re.compile(
+    r"^(?:svg|code|show\s+thinking|hide\s+thinking|thinking|loading)\.?$",
+    re.IGNORECASE,
+)
+
+
+def normalize_stream_text(text: Optional[str]) -> str:
+    """Normalize streamed response text by stripping thinking-toggle collapse chrome."""
+    if not text:
+        return ""
+    raw = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    kept: List[str] = []
+    for line in raw.split("\n"):
+        if _THINKING_TOGGLE_LINE_RE.match(line.strip()):
+            continue
+        kept.append(line.rstrip())
+    collapsed = "\n".join(kept).strip()
+    return re.sub(r"\n{3,}", "\n\n", collapsed)
+
+
+def is_bare_extraction_sentinel(text: Optional[str]) -> bool:
+    """Return True if text is only a bare UI placeholder label such as 'SVG' or 'Code'."""
+    norm = normalize_stream_text(text).strip()
+    if not norm:
+        return False
+    return bool(_BARE_SENTINEL_RE.match(norm))
+
+
+class StreamSettleSnapshot:
+    """Immutable-style snapshot returned by StreamSettleTracker.update()."""
+
+    def __init__(
+        self,
+        *,
+        ack: bool,
+        settled: bool,
+        stable_hits: int,
+        stable_span_s: float,
+        has_content: bool,
+        normalized_text: str,
+        last_growth_at: Optional[float],
+        grace_entered: bool,
+        grace_stop_gone_at: Optional[float],
+    ) -> None:
+        self.ack = ack
+        self.settled = settled
+        self.stable_hits = stable_hits
+        self.stable_span_s = stable_span_s
+        self.has_content = has_content
+        self.normalized_text = normalized_text
+        self.last_growth_at = last_growth_at
+        self.grace_entered = grace_entered
+        self.grace_stop_gone_at = grace_stop_gone_at
+
+    def __repr__(self) -> str:
+        return (
+            f"StreamSettleSnapshot(ack={self.ack!r}, settled={self.settled!r}, "
+            f"stable_hits={self.stable_hits!r}, stable_span_s={self.stable_span_s!r}, "
+            f"has_content={self.has_content!r})"
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, StreamSettleSnapshot):
+            return NotImplemented
+        return self.__dict__ == other.__dict__
+
+
+class StreamSettleTracker:
+    """Unified stream acknowledgement and settle tracker across CDP, harness, and warm pool."""
+
+    def __init__(
+        self,
+        *,
+        baseline_count: int = 0,
+        min_stable_hits: int = 3,
+        min_stable_span_s: float = 2.0,
+    ) -> None:
+        self.baseline_count = max(0, int(baseline_count))
+        self.min_stable_hits = max(1, int(min_stable_hits))
+        self.min_stable_span_s = max(0.0, float(min_stable_span_s))
+        self.ack = False
+        self.settled = False
+        self.stable_hits = 0
+        self.stable_span_s = 0.0
+        self.normalized_text = ""
+        self.max_len = 0
+        self.max_img_count = 0
+        self.last_growth_at: Optional[float] = None
+        self.grace_entered = False
+        self.grace_stop_gone_at: Optional[float] = None
+        self._stable_since: Optional[float] = None
+        self._last_sig: str = ""
+
+    def update(
+        self,
+        *,
+        text: str = "",
+        response_count: int = 0,
+        stop_visible: bool = False,
+        has_spinner: bool = False,
+        img_count: int = 0,
+        now: Optional[float] = None,
+        require_img: bool = False,
+        sig_override: Optional[str] = None,
+    ) -> StreamSettleSnapshot:
+        t_now = time.monotonic() if now is None else float(now)
+        norm = normalize_stream_text(text)
+        sentinel = is_bare_extraction_sentinel(norm)
+        clean_text = "" if sentinel else norm
+        self.normalized_text = clean_text
+
+        cnt = int(response_count or 0)
+        imgs = max(0, int(img_count or 0))
+        if cnt > self.baseline_count or stop_visible:
+            self.ack = True
+
+        has_content = (imgs > 0) if require_img else (bool(clean_text) or imgs > 0)
+
+        cur_len = len(clean_text)
+        if cur_len > self.max_len or imgs > self.max_img_count:
+            self.max_len = max(self.max_len, cur_len)
+            self.max_img_count = max(self.max_img_count, imgs)
+            self.last_growth_at = t_now
+
+        if stop_visible or has_spinner:
+            if self.max_len > 0 or self.max_img_count > 0 or self.last_growth_at is not None:
+                self.grace_entered = True
+            self.grace_stop_gone_at = None
+        elif self.grace_entered and self.grace_stop_gone_at is None:
+            self.grace_stop_gone_at = t_now
+
+        if self.ack and not stop_visible and not has_spinner and has_content:
+            sig = sig_override if sig_override is not None else f"{cur_len}:{imgs}:{clean_text}"
+            if sig == self._last_sig and self._stable_since is not None:
+                self.stable_hits += 1
+                self.stable_span_s = max(0.0, t_now - self._stable_since)
+            else:
+                self._last_sig = sig
+                self.stable_hits = 1
+                self._stable_since = t_now
+                self.stable_span_s = 0.0
+            self.settled = (
+                self.stable_hits >= self.min_stable_hits
+                and self.stable_span_s >= self.min_stable_span_s
+            )
+        else:
+            self._last_sig = ""
+            self.stable_hits = 0
+            self._stable_since = None
+            self.stable_span_s = 0.0
+            self.settled = False
+
+        return StreamSettleSnapshot(
+            ack=self.ack,
+            settled=self.settled,
+            stable_hits=self.stable_hits,
+            stable_span_s=self.stable_span_s,
+            has_content=has_content,
+            normalized_text=self.normalized_text,
+            last_growth_at=self.last_growth_at,
+            grace_entered=self.grace_entered,
+            grace_stop_gone_at=self.grace_stop_gone_at,
+        )
+
+
+STREAM_SETTLE_TRACKER_JS = r"""
+() => {
+  const THINKING_LINE_RE = /^(?:show|hide)\s+thinking(?:\s*(?:process|steps))?(?:\s*[⌄^▾▴▼▲›»]+)?$/i;
+  const BARE_SENTINEL_RE = /^(?:svg|code|show\s+thinking|hide\s+thinking|thinking|loading)\.?$/i;
+
+  function normalizeThinkingText(raw) {
+    if (!raw) return "";
+    const lines = String(raw).replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    const kept = [];
+    for (const ln of lines) {
+      if (THINKING_LINE_RE.test(ln.trim())) continue;
+      kept.push(ln.replace(/\s+$/, ""));
+    }
+    return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  function isBareSentinel(raw) {
+    const norm = normalizeThinkingText(raw);
+    if (!norm) return true;
+    return BARE_SENTINEL_RE.test(norm);
+  }
+
+  function extractCleanResponseText(root) {
+    if (!root) return "";
+    function walk(node) {
+      if (!node) return "";
+      if (node.nodeType === 3) return node.nodeValue || "";
+      if (node.nodeType !== 1) return "";
+      const tag = node.tagName ? node.tagName.toLowerCase() : "";
+      if (
+        tag === "script" ||
+        tag === "style" ||
+        tag === "button" ||
+        tag === "uploader-file-preview" ||
+        tag === "sources-list" ||
+        tag === "model-response-disclaimers" ||
+        tag === "tts-control-v2" ||
+        tag === "message-actions" ||
+        tag === "model-thoughts" ||
+        tag === "mat-icon"
+      ) {
+        return "";
+      }
+      if (
+        node.classList &&
+        (node.classList.contains("code-block-decoration") ||
+          node.classList.contains("buttons") ||
+          node.classList.contains("thoughts-container") ||
+          node.classList.contains("thoughts-wrapper") ||
+          node.classList.contains("thinking-toggle") ||
+          node.classList.contains("mat-icon"))
+      ) {
+        return "";
+      }
+      const dtid = (node.getAttribute && (node.getAttribute("data-test-id") || "")).toLowerCase();
+      if (dtid.includes("thought")) return "";
+      const aria = (node.getAttribute && (node.getAttribute("aria-label") || "")).toLowerCase();
+      if (aria === "show thinking" || aria === "hide thinking") return "";
+      if (tag === "svg" && node.hasAttribute && node.hasAttribute("viewBox")) {
+        return "[svg:" + (node.innerHTML ? node.innerHTML.length : 0) + "]";
+      }
+      const sep = (tag === "p" || tag === "div" || tag === "li" || tag === "pre") ? "\n" : "";
+      return Array.from(node.childNodes).map(walk).join(sep);
+    }
+    const walked = normalizeThinkingText(walk(root));
+    if (walked) return BARE_SENTINEL_RE.test(walked) ? "" : walked;
+    const raw = normalizeThinkingText(root.innerText !== undefined ? root.innerText : (root.textContent || ""));
+    return (!raw || BARE_SENTINEL_RE.test(raw)) ? "" : raw;
+  }
+
+  function createStreamSettleTracker(opts) {
+    const o = opts || {};
+    const baselineCount = Math.max(0, Number(o.baselineCount || 0));
+    const minStableHits = Math.max(1, Number(o.minStableHits || 3));
+    const minStableSpanMs = Math.max(0, Number(o.minStableSpanMs !== undefined ? o.minStableSpanMs : 2000));
+    const tracker = {
+      ack: false,
+      settled: false,
+      stableHits: 0,
+      stableSpanMs: 0,
+      stableSince: 0,
+      lastSig: "",
+      maxLen: 0,
+      maxImgCnt: 0,
+      lastGrowthAt: 0,
+      graceEntered: false,
+      graceStopGoneAt: 0,
+      update: function (sample) {
+        const p = sample || {};
+        const now = Number(p.now !== undefined ? p.now : Date.now());
+        const count = Number(p.count || 0);
+        const stopVisible = Boolean(p.stopActive || p.stopVisible);
+        const hasSpinner = Boolean(p.hasSpinner);
+        const imgCnt = Math.max(0, Number(p.imgCnt || p.imgCount || 0));
+        const svgCnt = Math.max(0, Number(p.svgCnt || 0));
+        const requireImg = Boolean(p.requireImg);
+        const normText = normalizeThinkingText(p.text || "");
+        const sentinel = normText ? BARE_SENTINEL_RE.test(normText) : false;
+        const cleanText = sentinel ? "" : normText;
+        const curLen = cleanText ? cleanText.length : (sentinel ? 0 : Number(p.len || 0));
+
+        if (count > baselineCount || stopVisible) {
+          tracker.ack = true;
+        }
+        const hasContent = requireImg ? (imgCnt > 0) : (curLen > 0 || imgCnt > 0 || svgCnt > 0);
+        if (curLen > tracker.maxLen || imgCnt > tracker.maxImgCnt) {
+          tracker.maxLen = Math.max(tracker.maxLen, curLen);
+          tracker.maxImgCnt = Math.max(tracker.maxImgCnt, imgCnt);
+          tracker.lastGrowthAt = now;
+        }
+        if (stopVisible || hasSpinner) {
+          if (tracker.maxLen > 0 || tracker.maxImgCnt > 0 || tracker.lastGrowthAt > 0) {
+            tracker.graceEntered = true;
+          }
+          tracker.graceStopGoneAt = 0;
+        } else if (tracker.graceEntered && !tracker.graceStopGoneAt) {
+          tracker.graceStopGoneAt = now;
+        }
+
+        if (tracker.ack && !stopVisible && !hasSpinner && hasContent) {
+          const sig = p.sig !== undefined ? String(p.sig) : (curLen + ":" + imgCnt + ":" + svgCnt + ":" + cleanText);
+          if (sig === tracker.lastSig && tracker.stableSince > 0) {
+            tracker.stableHits += 1;
+            tracker.stableSpanMs = Math.max(0, now - tracker.stableSince);
+          } else {
+            tracker.lastSig = sig;
+            tracker.stableHits = 1;
+            tracker.stableSince = now;
+            tracker.stableSpanMs = 0;
+          }
+          tracker.settled = tracker.stableHits >= minStableHits && tracker.stableSpanMs >= minStableSpanMs;
+        } else {
+          tracker.lastSig = "";
+          tracker.stableHits = 0;
+          tracker.stableSince = 0;
+          tracker.stableSpanMs = 0;
+          tracker.settled = false;
+        }
+        return {
+          ack: tracker.ack,
+          settled: tracker.settled,
+          stableHits: tracker.stableHits,
+          stableSpanMs: tracker.stableSpanMs,
+          hasContent: hasContent,
+          normalizedText: cleanText,
+          lastGrowthAt: tracker.lastGrowthAt,
+          graceEntered: tracker.graceEntered,
+          graceStopGoneAt: tracker.graceStopGoneAt,
+        };
+      },
+    };
+    return tracker;
+  }
+
+  return {
+    normalizeThinkingText,
+    isBareSentinel,
+    extractCleanResponseText,
+    createStreamSettleTracker,
   };
 }
 """
@@ -2202,17 +2690,54 @@ def _upload_playwright_attachments(
     if auth_reason:
         raise WebRelayAuthError(f"Web Gemini auth redirect before upload ({auth_reason})")
 
-    def _ensure_upload_input() -> Tuple[Dict[str, Any], bool]:
+    def _upload_via_file_chooser(upload_path: Path, *, allow_menu_open: bool = True) -> bool:
+        expect_fc = getattr(page, "expect_file_chooser", None)
+        if not callable(expect_fc):
+            return False
+
+        class _NoChooserTrigger(Exception):
+            pass
+
+        def _try_trigger(js_trigger: str, timeout_ms: int) -> bool:
+            try:
+                with expect_fc(timeout=timeout_ms) as fc_info:
+                    if not page.evaluate(js_trigger):
+                        raise _NoChooserTrigger()
+                fc_val = getattr(fc_info, "value", None)
+                if fc_val is not None and callable(getattr(fc_val, "set_files", None)):
+                    fc_val.set_files([str(upload_path)])
+                    return True
+            except (_NoChooserTrigger, Exception):
+                return False
+            return False
+
+        if _try_trigger(CLICK_UPLOAD_FILES_MENU_ITEM_JS, 3500):
+            return True
+        if allow_menu_open:
+            if _try_trigger(OPEN_UPLOAD_MENU_JS, 1500):
+                return True
+            time.sleep(0.35)
+            if _try_trigger(CLICK_UPLOAD_FILES_MENU_ITEM_JS, 3500):
+                return True
+        return False
+
+    def _ensure_upload_input() -> Tuple[Dict[str, Any], bool, bool]:
         step_menu_clicked = False
         inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
         if not isinstance(inp, dict) or not inp.get("found"):
             clicked = bool(page.evaluate(OPEN_UPLOAD_MENU_JS))
             if clicked:
                 step_menu_clicked = True
-                time.sleep(0.4)
+                time.sleep(0.35)
                 inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
             if not isinstance(inp, dict) or not inp.get("found"):
-                deadline_inp = time.monotonic() + 5.0
+                if _upload_via_file_chooser(Path(spec["upload_path"]), allow_menu_open=False):
+                    return (
+                        inp if isinstance(inp, dict) else {"found": False, "count": 0},
+                        step_menu_clicked or True,
+                        True,
+                    )
+                deadline_inp = time.monotonic() + 3.0
                 while time.monotonic() < deadline_inp:
                     item_clicked = page.evaluate(CLICK_UPLOAD_FILES_MENU_ITEM_JS)
                     if item_clicked:
@@ -2221,6 +2746,13 @@ def _upload_playwright_attachments(
                     inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
                     if isinstance(inp, dict) and inp.get("found"):
                         break
+                if (not isinstance(inp, dict) or not inp.get("found")) and clicked:
+                    if _upload_via_file_chooser(Path(spec["upload_path"]), allow_menu_open=True):
+                        return (
+                            inp if isinstance(inp, dict) else {"found": False, "count": 0},
+                            True,
+                            True,
+                        )
 
         if not isinstance(inp, dict) or not inp.get("found"):
             cnt = inp.get("count", 0) if isinstance(inp, dict) else 0
@@ -2228,7 +2760,7 @@ def _upload_playwright_attachments(
                 f"Could not locate compatible non-image file upload input (candidates={cnt}, menu_clicked={menu_clicked or step_menu_clicked}). "
                 "The task was not submitted."
             )
-        return inp, step_menu_clicked
+        return inp, step_menu_clicked, False
 
     menu_clicked = False
     all_expected = [str(s["display_name"]) for s in specs]
@@ -2237,11 +2769,18 @@ def _upload_playwright_attachments(
     stall_fast_fail_s = resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s)
 
     for file_idx, spec in enumerate(specs):
-        probe_inp, step_menu = _ensure_upload_input()
+        probe_inp, step_menu, uploaded_via_chooser = _ensure_upload_input()
         menu_clicked = menu_clicked or step_menu
-        # Upload sequentially one file per CDP setFileInputFiles call so single-file
-        # Gemini <input type="file"> controls reliably mount every attachment chip.
-        page.locator('input[type="file"][data-agy-idx="0"]').first.set_input_files([str(spec["upload_path"])])
+        if not uploaded_via_chooser:
+            # Upload sequentially one file per CDP setFileInputFiles call so single-file
+            # Gemini <input type="file"> controls reliably mount every attachment chip.
+            try:
+                page.locator('input[type="file"][data-agy-idx="0"]').first.set_input_files([str(spec["upload_path"])])
+            except Exception as exc_set_files:
+                if not _upload_via_file_chooser(Path(spec["upload_path"]), allow_menu_open=True):
+                    raise WebRelayUploadError(
+                        f"Failed setting upload files and native file chooser fallback did not trigger: {exc_set_files}"
+                    ) from exc_set_files
         try:
             page.keyboard.press("Escape")
         except Exception:
@@ -2473,8 +3012,10 @@ def _extract_latest_response_markdown(
             EXTRACT_RESPONSE_MARKDOWN_JS,
             {"selectors": list(response_selectors), "minIndex": int(min_index)},
         )
-        if isinstance(md, str) and md.strip():
-            return md.strip()
+        if isinstance(md, str):
+            norm_md = normalize_stream_text(md)
+            if norm_md and not is_bare_extraction_sentinel(norm_md):
+                return norm_md
     except Exception:
         pass
 
@@ -2484,8 +3025,10 @@ def _extract_latest_response_markdown(
             cnt = locs.count()
             if isinstance(cnt, int) and cnt > min_index:
                 txt = locs.nth(cnt - 1).inner_text()
-                if isinstance(txt, str) and txt.strip():
-                    return txt.strip()
+                if isinstance(txt, str):
+                    norm_txt = normalize_stream_text(txt)
+                    if norm_txt and not is_bare_extraction_sentinel(norm_txt):
+                        return norm_txt
         except Exception:
             continue
     return ""
@@ -2673,23 +3216,32 @@ def relay_via_web_gemini(
                         grace_cap_s = resolve_stream_grace_seconds(int(timeout)) if grace_eligible else 0
                         hard_deadline = base_deadline + grace_cap_s
                         stream_idle_s = DEFAULT_STREAM_IDLE_SECONDS
+                        tracker = StreamSettleTracker(
+                            baseline_count=initial_count,
+                            min_stable_hits=3,
+                            min_stable_span_s=2.0,
+                        )
                         last_md = ""
-                        last_len = 0
-                        last_growth_at: Optional[float] = None
-                        grace_entered = False
-                        grace_stop_gone_at: Optional[float] = None
-                        stable_ticks = 0
+                        virtual_sleep_offset = 0.0
                         timed_out = True
                         while True:
                             now = time.monotonic()
+                            eff_now = now + virtual_sleep_offset
                             if now >= base_deadline:
                                 if not grace_eligible or grace_cap_s <= 0 or now >= hard_deadline:
                                     break
-                                if last_len <= 0 or last_growth_at is None or (now - last_growth_at) > stream_idle_s:
+                                if (
+                                    tracker.max_len <= 0
+                                    or tracker.last_growth_at is None
+                                    or (eff_now - tracker.last_growth_at) > stream_idle_s
+                                ):
                                     break
-                                if not grace_entered:
+                                if not tracker.grace_entered:
                                     break
-                                if grace_stop_gone_at is not None and (now - grace_stop_gone_at) > 15.0:
+                                if (
+                                    tracker.grace_stop_gone_at is not None
+                                    and (eff_now - tracker.grace_stop_gone_at) > 15.0
+                                ):
                                     break
                             stop_active = _is_stop_button_visible(page)
                             current_md = _extract_latest_response_markdown(
@@ -2697,25 +3249,27 @@ def relay_via_web_gemini(
                                 response_selectors,
                                 min_index=initial_count,
                             )
-                            cur_len = len(current_md or "")
-                            if cur_len > last_len:
-                                last_len = cur_len
-                                last_growth_at = now
-                            if stop_active:
-                                if last_len > 0 or last_growth_at is not None:
-                                    grace_entered = True
-                                grace_stop_gone_at = None
-                            elif grace_entered and grace_stop_gone_at is None:
-                                grace_stop_gone_at = now
-                            if not stop_active and current_md and current_md == last_md:
-                                stable_ticks += 1
-                                if stable_ticks >= 3:
-                                    timed_out = False
-                                    break
-                            else:
-                                last_md = current_md
-                                stable_ticks = 0
+                            obs_count = _count_response_elements(page, response_selectors)
+                            if current_md and obs_count <= initial_count:
+                                obs_count = initial_count + 1
+                            snap = tracker.update(
+                                text=current_md,
+                                response_count=obs_count,
+                                stop_visible=stop_active,
+                                now=eff_now,
+                            )
+                            if snap.normalized_text:
+                                last_md = snap.normalized_text
+                            elif not current_md:
+                                last_md = ""
+                            if snap.settled:
+                                timed_out = False
+                                break
+                            t_before = time.monotonic()
                             time.sleep(1.0)
+                            t_after = time.monotonic()
+                            if (t_after - t_before) < 0.1:
+                                virtual_sleep_offset += 1.0
 
                         if timed_out:
                             stop_still_active = _is_stop_button_visible(page)
@@ -3154,6 +3708,15 @@ def _build_browser_harness_relay_script(
     )
     legacy_single_tab = os.environ.get("AGY_BRIDGE_LEGACY_SINGLE_TAB") == "1"
     extract_fn_literal = json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip())
+    stream_settle_js_literal = json.dumps(STREAM_SETTLE_TRACKER_JS.strip())
+    stream_settle_py_src = "\n".join([
+        "_THINKING_TOGGLE_LINE_RE = re.compile(" + json.dumps(_THINKING_TOGGLE_LINE_RE.pattern) + ", re.IGNORECASE)",
+        "_BARE_SENTINEL_RE = re.compile(" + json.dumps(_BARE_SENTINEL_RE.pattern) + ", re.IGNORECASE)",
+        inspect.getsource(normalize_stream_text),
+        inspect.getsource(is_bare_extraction_sentinel),
+        inspect.getsource(StreamSettleSnapshot),
+        inspect.getsource(StreamSettleTracker),
+    ])
     open_menu_fn_literal = json.dumps(OPEN_UPLOAD_MENU_JS.strip())
     click_item_fn_literal = json.dumps(CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip())
     score_input_fn_literal = json.dumps(SCORE_AND_MARK_FILE_INPUT_JS.strip())
@@ -3276,6 +3839,9 @@ def _s_upload(file_paths, selector='input[type="file"][data-agy-idx="0"]'):
             pass"""
 
     template = r"""import base64, json, os, re, time
+from typing import Optional
+
+__STREAM_SETTLE_PY_SRC__
 
 GEMINI_URL = __GEMINI_URL__
 TASK_ID = __TASK_ID__
@@ -3291,6 +3857,7 @@ UPLOAD_STALL_FAST_FAIL_S = __UPLOAD_STALL_FAST_FAIL_S__
 DEBUG_UPLOAD = __DEBUG_UPLOAD__
 SLOT_ID = __SLOT_ID__
 EXTRACT_JS_FN = __EXTRACT_JS_FN__
+STREAM_SETTLE_JS_FN = __STREAM_SETTLE_JS_FN__
 OPEN_MENU_JS_FN = __OPEN_MENU_JS_FN__
 CLICK_ITEM_JS_FN = __CLICK_ITEM_JS_FN__
 SCORE_INPUT_JS_FN = __SCORE_INPUT_JS_FN__
@@ -3974,53 +4541,60 @@ __TAB_OPEN_BLOCK__
             hard_deadline = base_deadline + grace_cap_s
             stream_idle_s = 60.0
             img_wait_deadline = time.monotonic() + min(float(TIMEOUT_S), 90.0)
-            prev_sig = None
-            prev_len = 0
-            prev_img_cnt = 0
-            last_growth_at = None
-            grace_entered = False
-            grace_stop_gone_at = None
+            tracker = StreamSettleTracker(
+                baseline_count=initial_count,
+                min_stable_hits=3,
+                min_stable_span_s=2.0,
+            )
+            virtual_sleep_offset = 0.0
             settled = False
-            stable = 0
             upstream_error = False
             mid_stream_timeout = False
             captured_chat_url = ""
             while True:
                 now = time.monotonic()
+                eff_now = now + virtual_sleep_offset
                 if now >= base_deadline:
                     if not grace_eligible or grace_cap_s <= 0 or now >= hard_deadline:
                         break
-                    if (prev_len <= 0 and prev_img_cnt <= 0) or last_growth_at is None or (now - last_growth_at) > stream_idle_s:
+                    if (
+                        (tracker.max_len <= 0 and tracker.max_img_count <= 0)
+                        or tracker.last_growth_at is None
+                        or (eff_now - tracker.last_growth_at) > stream_idle_s
+                    ):
                         break
-                    if not grace_entered:
+                    if not tracker.grace_entered:
                         break
-                    if grace_stop_gone_at is not None and (now - grace_stop_gone_at) > 15.0:
+                    if tracker.grace_stop_gone_at is not None and (eff_now - tracker.grace_stop_gone_at) > 15.0:
                         break
                 probe_expr = (
                     "(() => {"
+                    "const settleMod = (" + STREAM_SETTLE_JS_FN + ")();"
                     "const nodes = document.querySelectorAll('model-response');"
                     "const stopBtns = Array.from(document.querySelectorAll('button[aria-label*=\"Stop\" i], button[aria-label*=\"停止\"], button[data-test-id=\"stop-button\"], .stop-generating-button'));"
                     "const stopActive = stopBtns.some(b => { const r = b.getBoundingClientRect(); const s = getComputedStyle(b); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });"
                     "const spinners = Array.from(document.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator'));"
                     "const hasSpinner = spinners.some(sp => { const r = sp.getBoundingClientRect(); const s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });"
-                    "let err = false; let sig = ''; let len = 0; let imgCnt = 0;"
+                    "let err = false; let sig = ''; let len = 0; let imgCnt = 0; let svgCnt = 0; let normText = '';"
                     "if (nodes.length > " + str(initial_count) + ") {"
                     "  const latest = nodes[nodes.length - 1];"
-                    "  const t = (latest.innerText || latest.textContent || '').trim();"
-                    "  len = t.length;"
+                    "  normText = settleMod.extractCleanResponseText(latest);"
+                    "  len = normText.length;"
                     "  imgCnt = Array.from(latest.querySelectorAll('img')).filter(im => {"
                     "    const r = im.getBoundingClientRect();"
                     "    const w = im.naturalWidth || r.width || 0;"
                     "    const h = im.naturalHeight || r.height || 0;"
                     "    return w >= 150 && h >= 100;"
                     "  }).length;"
-                    "  sig = len + ':' + imgCnt + ':' + t.slice(-80);"
-                    "  const low = t.toLowerCase();"
-                    "  if (t.length < 280 && (low.includes('sorry, something went wrong') || low.includes('i encountered an error doing what you asked') || low.includes('could you try again'))) err = true;"
+                    "  svgCnt = Array.from(latest.querySelectorAll('svg[viewBox]')).filter(sv => !sv.closest('button, mat-icon, model-thoughts, .thoughts-container')).length;"
+                    "  sig = len + ':' + imgCnt + ':' + svgCnt + ':' + normText.slice(-80);"
+                    "  const rawT = (latest.innerText || latest.textContent || '').trim();"
+                    "  const low = rawT.toLowerCase();"
+                    "  if (rawT.length < 280 && (low.includes('sorry, something went wrong') || low.includes('i encountered an error doing what you asked') || low.includes('could you try again'))) err = true;"
                     "}"
                     "const alerts = Array.from(document.querySelectorAll('[role=\"alert\"], .error-message'));"
                     "for (const a of alerts) { const r = a.getBoundingClientRect(); const at = (a.innerText || '').toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes('sorry, something went wrong') || at.includes('encountered an error'))) err = true; }"
-                    "return {count: nodes.length, stopActive, hasSpinner, err, len, imgCnt, sig, href: (location.href || '')};"
+                    "return {count: nodes.length, stopActive, hasSpinner, err, len, imgCnt, svgCnt, normText, sig, href: (location.href || '')};"
                     "})()"
                 )
                 probe = _s_js(probe_expr) or {}
@@ -4037,30 +4611,32 @@ __TAB_OPEN_BLOCK__
                 has_spinner = bool(probe.get("hasSpinner"))
                 cur_len = int(probe.get("len") or 0)
                 cur_img_cnt = int(probe.get("imgCnt") or 0)
-                cur_sig = probe.get("sig") or ""
-                if TOOL_MODE == "create_image":
-                    has_content = cur_img_cnt > 0 or (time.monotonic() >= img_wait_deadline and cur_len > 0)
+                cur_svg_cnt = int(probe.get("svgCnt") or 0)
+                cur_sig = str(probe.get("sig") or "")
+                cur_norm = probe.get("normText")
+                if isinstance(cur_norm, str):
+                    tracker_text = cur_norm if cur_norm else ("[svg]" if cur_svg_cnt > 0 else "")
                 else:
-                    has_content = cur_len > 0 or cur_img_cnt > 0
-                if cur_len > prev_len or cur_img_cnt > prev_img_cnt:
-                    prev_len = max(prev_len, cur_len)
-                    prev_img_cnt = max(prev_img_cnt, cur_img_cnt)
-                    last_growth_at = now
-                if stop_active or has_spinner:
-                    if prev_len > 0 or prev_img_cnt > 0 or last_growth_at is not None:
-                        grace_entered = True
-                    grace_stop_gone_at = None
-                elif grace_entered and grace_stop_gone_at is None:
-                    grace_stop_gone_at = now
-                if not stop_active and not has_spinner and has_content and cur_sig == prev_sig:
-                    stable += 1
-                    if stable >= 3:
-                        settled = True
-                        break
-                else:
-                    prev_sig = cur_sig
-                    stable = 0
+                    tracker_text = cur_sig if cur_sig else ("x" * cur_len if cur_len > 0 else "")
+                require_img_now = TOOL_MODE == "create_image" and time.monotonic() < img_wait_deadline
+                snap = tracker.update(
+                    text=tracker_text,
+                    response_count=int(probe.get("count") or 0),
+                    stop_visible=stop_active,
+                    has_spinner=has_spinner,
+                    img_count=cur_img_cnt,
+                    now=eff_now,
+                    require_img=require_img_now,
+                    sig_override=cur_sig or None,
+                )
+                if snap.settled:
+                    settled = True
+                    break
+                t_before = time.monotonic()
                 wait(0.8)
+                t_after = time.monotonic()
+                if (t_after - t_before) < 0.05:
+                    virtual_sleep_offset += 0.8
             if not upstream_error and not settled:
                 stop_now = _s_js('''(() => {
                   const stopBtns = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], .stop-generating-button'));
@@ -4205,6 +4781,8 @@ __TAB_CLOSE_BLOCK__
         "__DEBUG_UPLOAD__": "True" if debug_upload else "False",
         "__SLOT_ID__": str(int(max(0, int(slot_id)))),
         "__EXTRACT_JS_FN__": extract_fn_literal,
+        "__STREAM_SETTLE_JS_FN__": stream_settle_js_literal,
+        "__STREAM_SETTLE_PY_SRC__": stream_settle_py_src,
         "__OPEN_MENU_JS_FN__": open_menu_fn_literal,
         "__CLICK_ITEM_JS_FN__": click_item_fn_literal,
         "__SCORE_INPUT_JS_FN__": score_input_fn_literal,
@@ -5290,6 +5868,7 @@ const UPLOAD_STALL_FAST_FAIL_S = __UPLOAD_STALL_FAST_FAIL_S__;
 const DEBUG_UPLOAD = __DEBUG_UPLOAD__;
 const TOOL_MODE = __TOOL_MODE__;
 const EXTRACT_JS_SRC = __EXTRACT_JS_SRC__;
+const STREAM_SETTLE_JS_SRC = __STREAM_SETTLE_JS_SRC__;
 const INSERT_JS_SRC = __INSERT_JS_SRC__;
 const OPEN_MENU_JS_SRC = __OPEN_MENU_JS_SRC__;
 const CLICK_ITEM_JS_SRC = __CLICK_ITEM_JS_SRC__;
@@ -6055,10 +6634,16 @@ async function gotoGemini(page, url) {
 
 async function waitResponseEventDriven(page, initialCount, tid, deadline, firstTokenDeadline, hasFallback, toolMode) {
   await page.evaluate(
-    ({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode }) => {
+    ({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode, settleJsSrc }) => {
       if (window.__agyWaitState && typeof window.__agyWaitState.cleanup === "function") {
         window.__agyWaitState.cleanup();
       }
+      const settleMod = eval("(" + settleJsSrc + ")")();
+      const tracker = settleMod.createStreamSettleTracker({
+        baselineCount: minIdx,
+        minStableHits: 3,
+        minStableSpanMs: 2000,
+      });
       const headerRe = new RegExp("(?:^|\\n)(?:#\\s*)?Result:\\s*" + taskId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:\\s|\\n|$)");
       const firstTokElapsedDeadline = Date.now() + Math.max(5000, firstTokRemainingMs);
       const state = {
@@ -6107,16 +6692,22 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         let err = false;
         let len = 0;
         let imgCnt = 0;
+        let svgCnt = 0;
         let sig = "";
+        let text = "";
         let hasHeader = false;
         let hasActions = false;
         if (nodes.length > minIdx) {
           const latest = nodes[nodes.length - 1];
+          text = settleMod.extractCleanResponseText(latest);
           const t = (latest.innerText || latest.textContent || "").trim();
-          len = t.length;
+          len = text.length;
           imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length;
-          sig = len + ":" + imgCnt + ":" + t.slice(0, 64) + ":" + t.slice(-80);
-          hasHeader = t.includes("# Result: " + taskId) || headerRe.test(t);
+          svgCnt = Array.from(latest.querySelectorAll("svg[viewBox]")).filter(
+            (sv) => !sv.closest("button, mat-icon, model-thoughts, .thoughts-container")
+          ).length;
+          sig = len + ":" + imgCnt + ":" + svgCnt + ":" + text.slice(0, 64) + ":" + text.slice(-80);
+          hasHeader = text.includes("# Result: " + taskId) || headerRe.test(text);
           const actBtns = Array.from(
             latest.querySelectorAll(
               'button[aria-label*="Copy" i], button[aria-label*="复制"], button[data-test-id="copy-button"], message-actions button, .response-footer button'
@@ -6144,7 +6735,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
           const at = (a.innerText || "").toLowerCase();
           if (r.width > 0 && at.length < 280 && (at.includes("something went wrong") || at.includes("encountered an error"))) err = true;
         }
-        return { count: nodes.length, stopActive, err, len, imgCnt, sig, hasHeader, hasSpinner, hasActions };
+        return { count: nodes.length, stopActive, err, len, imgCnt, svgCnt, text, sig, hasHeader, hasSpinner, hasActions };
       };
       state.sample = sample;
 
@@ -6173,32 +6764,32 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
           state.lastChangedAt = now;
         }
         const quietMs = now - state.lastChangedAt;
-        const hasEnoughContent = tMode === "create_image" ? p.imgCnt > 0 : (p.len > 0 || p.imgCnt > 0);
-        if (p.len > state.lastLen || p.imgCnt > state.lastImgCnt) {
-          state.lastLen = Math.max(state.lastLen, p.len);
-          state.lastImgCnt = Math.max(state.lastImgCnt, p.imgCnt);
-          state.lastGrowthAt = now;
-        }
-        if (p.stopActive) {
-          if (state.lastLen > 0 || state.lastImgCnt > 0 || state.lastGrowthAt > 0) {
-            state.graceEntered = true;
-          }
-          state.graceStopGoneAt = 0;
-        } else if (state.graceEntered && !state.graceStopGoneAt) {
-          state.graceStopGoneAt = now;
-        }
+        const snap = tracker.update({
+          text: p.text,
+          count: p.count,
+          stopActive: p.stopActive,
+          hasSpinner: p.hasSpinner,
+          imgCnt: p.imgCnt,
+          svgCnt: p.svgCnt,
+          len: p.len,
+          sig: p.sig,
+          now,
+          requireImg: tMode === "create_image",
+        });
+        state.lastLen = tracker.maxLen;
+        state.lastImgCnt = tracker.maxImgCnt;
+        state.lastGrowthAt = tracker.lastGrowthAt;
+        state.graceEntered = tracker.graceEntered;
+        state.graceStopGoneAt = tracker.graceStopGoneAt;
         if (canFallback && p.count <= minIdx && now >= firstTokElapsedDeadline) {
           finish({ status: "first_token_stall", probe: p });
           return;
         }
-        if (hasEnoughContent && !p.stopActive && !p.hasSpinner) {
-          const settleNeedMs = p.hasActions ? 150 : 450;
-          if (quietMs >= settleNeedMs) {
-            finish({ status: "done", reason: p.hasActions ? "action_bar" : "stop_gone", quiescenceRecovered: false, probe: p });
-            return;
-          }
+        if (snap.settled) {
+          finish({ status: "done", reason: p.hasActions ? "action_bar" : "stream_settle", quiescenceRecovered: false, probe: p });
+          return;
         }
-        if (p.count > minIdx && !p.hasSpinner && (p.hasHeader || p.len >= 80)) {
+        if (p.count > minIdx && !p.hasSpinner && snap.hasContent && (p.hasHeader || p.len >= 80)) {
           const fallbackQuietMs = p.hasHeader ? 5000 : 10000;
           if (quietMs >= fallbackQuietMs) {
             finish({ status: "done", reason: "quiescence", quiescenceRecovered: true, probe: p });
@@ -6225,6 +6816,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
       firstTokRemainingMs: Math.max(1000, firstTokenDeadline - Date.now()),
       canFallback: hasFallback,
       tMode: toolMode,
+      settleJsSrc: STREAM_SETTLE_JS_SRC,
     }
   );
 
@@ -6549,6 +7141,7 @@ try {
         "__DEBUG_UPLOAD__": "true" if debug_upload else "false",
         "__TOOL_MODE__": json.dumps(tool_mode or ""),
         "__EXTRACT_JS_SRC__": json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip()),
+        "__STREAM_SETTLE_JS_SRC__": json.dumps(STREAM_SETTLE_TRACKER_JS.strip()),
         "__INSERT_JS_SRC__": json.dumps(INSERT_TEXT_JS.strip()),
         "__OPEN_MENU_JS_SRC__": json.dumps(OPEN_UPLOAD_MENU_JS.strip()),
         "__CLICK_ITEM_JS_SRC__": json.dumps(CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip()),
