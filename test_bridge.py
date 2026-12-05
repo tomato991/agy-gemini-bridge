@@ -902,8 +902,13 @@ class WebRelayTests(unittest.TestCase):
         expected_md = "## Audit\n\n```python\ndef safe():\n    return True\n```"
 
         def fake_evaluate(script: str, arg=None):
-            if "execCommand" in script:
-                return {"ok": True, "method": "execCommand", "length": len(arg["text"])}
+            if "ClipboardEvent" in script or "execCommand" in script:
+                return {
+                    "ok": True,
+                    "method": "synthetic_paste",
+                    "length": len(arg["text"]),
+                    "text": arg["text"],
+                }
             if "querySelectorAll" in script:
                 return expected_md
             return None
