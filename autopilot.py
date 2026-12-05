@@ -1081,10 +1081,12 @@ def read_local_llm_health_cached(
         data = json.loads(cache_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return False, {"healthy": False, "cached": False, "reason": "invalid_cache"}
-        cached_url = str(data.get("llm_url") or data.get("url") or "").strip()
-        if cached_url and cached_url != llm_url:
+        cached_url = str(data.get("llm_url") or data.get("url") or "").strip().rstrip("/")
+        if cached_url and cached_url != llm_url.rstrip("/"):
             return False, {"healthy": False, "cached": False, "reason": "url_mismatch"}
-        ts_val = data.get("checked_at_ts")
+        ts_val = data.get("checked_at")
+        if ts_val is None:
+            ts_val = data.get("checked_at_ts")
         if ts_val is None:
             ts_val = data.get("ts")
         if ts_val is None:

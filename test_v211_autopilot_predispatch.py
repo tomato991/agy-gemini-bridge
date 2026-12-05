@@ -82,10 +82,12 @@ class _IsolatedV211Base(unittest.TestCase):
         return p
 
     def _write_local_health(self, *, healthy: bool = True, age_s: float = 1.0) -> None:
+        ts = time.time() - age_s
         payload = {
             "healthy": healthy,
             "llm_url": "http://127.0.0.1:11435/v1/chat/completions",
-            "checked_at_ts": time.time() - age_s,
+            "checked_at": ts,
+            "checked_at_ts": ts,
         }
         self.health_cache.write_text(json.dumps(payload), encoding="utf-8")
 
@@ -599,7 +601,7 @@ class TestV211TelemetryDoctorAndHygiene(_IsolatedV211Base):
             "test_v211_autopilot_predispatch.py",
         )
         home_re = re.compile(r"/(?:home|Users)/[A-Za-z0-9_.-]+")
-        pub_re = re.compile(r"/public/[A-Za-z0-9_.-]+")
+        pub_re = re.compile(r"/" + r"public/[A-Za-z0-9_.-]+")
         for rel in strict_files:
             txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
             self.assertIsNone(home_re.search(txt), f"host path leak in {rel}")

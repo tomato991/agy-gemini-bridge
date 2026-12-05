@@ -2126,12 +2126,14 @@ def _read_local_llm_health_cached_fast(opts: Dict[str, Any]) -> bool:
             data = json.load(fh)
         if not isinstance(data, dict):
             return False
-        llm_url = str(opts.get("local_llm_url") or "http://127.0.0.1:11435/v1/chat/completions").strip()
-        cached_url = str(data.get("llm_url") or data.get("url") or "").strip()
+        llm_url = str(opts.get("local_llm_url") or "http://127.0.0.1:11435/v1/chat/completions").strip().rstrip("/")
+        cached_url = str(data.get("llm_url") or data.get("url") or "").strip().rstrip("/")
         if cached_url and cached_url != llm_url:
             return False
         ttl_s = max(1.0, float(opts.get("local_llm_health_ttl_s") or 30))
-        ts_val = data.get("checked_at_ts")
+        ts_val = data.get("checked_at")
+        if ts_val is None:
+            ts_val = data.get("checked_at_ts")
         if ts_val is None:
             ts_val = data.get("ts")
         if ts_val is None:
