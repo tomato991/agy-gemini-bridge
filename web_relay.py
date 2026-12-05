@@ -57,6 +57,9 @@ MAX_LAUNCH_PACE_SECONDS = 10.0
 DEFAULT_STREAM_IDLE_SECONDS = 60.0
 MIN_STREAM_GRACE_TIMEOUT_SECONDS = 30
 MAX_STREAM_GRACE_SECONDS = 720
+DEFAULT_UPLOAD_STALL_FAST_FAIL_S = 12.0
+MIN_UPLOAD_STALL_FAST_FAIL_S = 0.5
+MAX_UPLOAD_STALL_FAST_FAIL_S = 120.0
 
 CIRCUIT_BREAKER_COOLDOWN_SECONDS = 30.0
 CIRCUIT_BREAKER_DECAY_SECONDS = 900.0
@@ -1912,12 +1915,42 @@ def _select_gemini_model(
     return selected_model, fallback_used
 
 
+def _extract_account_index(gemini_url: Optional[str]) -> Optional[int]:
+    """Extract numeric /u/<index> account index from a Gemini URL when present."""
+    raw = str(gemini_url or "").strip()
+    if not raw:
+        return None
+    m = re.search(r"/u/(\d+)(?:/|$|\?|#)", raw)
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except (TypeError, ValueError):
+        return None
+
+
+def resolve_upload_stall_fast_fail_seconds(explicit: Optional[float] = None) -> float:
+    """Resolve upload stall fast-fail budget: explicit > env > guard.json > default (12.0s)."""
+    val = _parse_float_opt(explicit)
+    if val is not None:
+        return max(MIN_UPLOAD_STALL_FAST_FAIL_S, min(MAX_UPLOAD_STALL_FAST_FAIL_S, float(val)))
+    env_val = _parse_float_opt(os.environ.get("AGY_BRIDGE_UPLOAD_STALL_FAST_FAIL_S"))
+    if env_val is not None:
+        return max(MIN_UPLOAD_STALL_FAST_FAIL_S, min(MAX_UPLOAD_STALL_FAST_FAIL_S, float(env_val)))
+    cfg = _read_user_guard_config()
+    cfg_val = _parse_float_opt(cfg.get("upload_stall_fast_fail_s"))
+    if cfg_val is not None:
+        return max(MIN_UPLOAD_STALL_FAST_FAIL_S, min(MAX_UPLOAD_STALL_FAST_FAIL_S, float(cfg_val)))
+    return DEFAULT_UPLOAD_STALL_FAST_FAIL_S
+
+
 def _upload_playwright_attachments(
     page: Any,
     specs: Sequence[Dict[str, Any]],
     *,
     upload_timeout: float = 30.0,
     debug_upload: bool = False,
+    upload_stall_fast_fail_s: Optional[float] = None,
 ) -> None:
     """Upload staged attachments via Playwright CDP with input scoring & preview settle state machine."""
     if not specs:
@@ -1958,6 +1991,8 @@ def _upload_playwright_attachments(
     menu_clicked = False
     all_expected = [str(s["display_name"]) for s in specs]
     settled_count = 0
+    eff_upload_timeout = max(5.0, float(upload_timeout))
+    stall_fast_fail_s = resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s)
 
     for file_idx, spec in enumerate(specs):
         probe_inp, step_menu = _ensure_upload_input()
@@ -1972,10 +2007,15 @@ def _upload_playwright_attachments(
 
         expected_so_far = all_expected[: file_idx + 1]
         target_count = max(settled_count + 1, file_idx + 1)
-        deadline = time.monotonic() + max(5.0, float(upload_timeout))
+        now_start = time.monotonic()
+        deadline = now_start + eff_upload_timeout
+        last_progress_at = now_start
+        prev_cnt = settled_count
+        prev_matched = 0
         stable_polls = 0
         last_st: Dict[str, Any] = {}
         file_settled = False
+        stalled_fast_fail = False
         while time.monotonic() < deadline:
             st = page.evaluate(
                 PROBE_UPLOAD_STATE_JS,
@@ -1994,6 +2034,10 @@ def _upload_playwright_attachments(
                 count = int(st.get("count") or 0)
                 matched = int(st.get("matchedCount") or 0)
                 vis_spins = int(st.get("visSpins") or 0)
+                if count > prev_cnt or matched > prev_matched:
+                    prev_cnt = max(prev_cnt, count)
+                    prev_matched = max(prev_matched, matched)
+                    last_progress_at = time.monotonic()
                 enough = matched >= len(expected_so_far) or count >= target_count
                 if enough and count > 0 and vis_spins == 0:
                     stable_polls += 1
@@ -2003,6 +2047,13 @@ def _upload_playwright_attachments(
                         break
                 else:
                     stable_polls = 0
+                if (
+                    not enough
+                    and stall_fast_fail_s < eff_upload_timeout
+                    and (time.monotonic() - last_progress_at) >= stall_fast_fail_s
+                ):
+                    stalled_fast_fail = True
+                    break
             time.sleep(0.4)
 
         if not file_settled:
@@ -2018,8 +2069,9 @@ def _upload_playwright_attachments(
             ]
             if debug_upload and last_st.get("errorText"):
                 diag_parts.append(f"alert={last_st['errorText']!r}")
+            prefix = "upload_stall: " if stalled_fast_fail else ""
             raise WebRelayUploadError(
-                f"Timed out waiting for uploader-file-preview chip to settle ({', '.join(diag_parts)}). "
+                f"{prefix}Timed out waiting for uploader-file-preview chip to settle ({', '.join(diag_parts)}). "
                 "The task was not submitted."
             )
 
@@ -2122,6 +2174,7 @@ def relay_via_web_gemini(
     debug_upload: bool = False,
     reuse_existing: bool = True,
     active_port_file: Optional[Path] = None,
+    upload_stall_fast_fail_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Send prompt_text (+ optional attachments) to Gemini Web via Playwright CDP."""
     del reuse_existing
@@ -2248,11 +2301,16 @@ def relay_via_web_gemini(
 
                         selected_model, fallback_used = _select_gemini_model(page, model, thinking=thinking)
                         if specs:
+                            up_kwargs: Dict[str, Any] = {
+                                "upload_timeout": upload_timeout,
+                                "debug_upload": debug_upload,
+                            }
+                            if upload_stall_fast_fail_s is not None:
+                                up_kwargs["upload_stall_fast_fail_s"] = upload_stall_fast_fail_s
                             _upload_playwright_attachments(
                                 page,
                                 specs,
-                                upload_timeout=upload_timeout,
-                                debug_upload=debug_upload,
+                                **up_kwargs,
                             )
                         _insert_prompt_fast(page, editor, editor_selectors, prompt_text)
 
@@ -2403,7 +2461,7 @@ def relay_via_web_gemini(
                             last_md = partial_md
 
                         latency_s = max(0.0, time.monotonic() - started_at)
-                        return {
+                        res_payload: Dict[str, Any] = {
                             "result_md": last_md,
                             "selected_model": selected_model,
                             "fallback_used": fallback_used,
@@ -2411,8 +2469,13 @@ def relay_via_web_gemini(
                             "raw_chars": len(prompt_text) + attach_chars,
                             "result_chars": len(last_md),
                             "gemini_account_prefix": route["account_prefix"],
+                            "gemini_url": target_url,
                             "browser_reused": browser_reused,
                         }
+                        acct_idx = _extract_account_index(target_url)
+                        if acct_idx is not None:
+                            res_payload["account_index"] = acct_idx
+                        return res_payload
                     finally:
                         try:
                             page.close()
@@ -2748,6 +2811,7 @@ def _build_browser_harness_relay_script(
     tool_mode: str = "",
     assets_out_dir: Optional[Union[str, Path]] = None,
     slot_id: int = 0,
+    upload_stall_fast_fail_s: Optional[float] = None,
 ) -> str:
     combined_attachments: List[str] = []
     for item in [snapshot_path_str, *list(attachments)]:
@@ -2896,6 +2960,7 @@ THINKING = __THINKING__
 TOOL_MODE = __TOOL_MODE__
 TIMEOUT_S = __TIMEOUT_S__
 UPLOAD_TIMEOUT_S = __UPLOAD_TIMEOUT_S__
+UPLOAD_STALL_FAST_FAIL_S = __UPLOAD_STALL_FAST_FAIL_S__
 DEBUG_UPLOAD = __DEBUG_UPLOAD__
 SLOT_ID = __SLOT_ID__
 EXTRACT_JS_FN = __EXTRACT_JS_FN__
@@ -3174,10 +3239,17 @@ def _upload_attachments(file_paths):
             "expectedNames": expected_so_far,
         })
         probe_expr = "(" + PROBE_UPLOAD_JS_FN + ")(" + probe_arg + ")"
-        dl_chip = time.monotonic() + max(5.0, float(UPLOAD_TIMEOUT_S))
+        eff_upload_s = max(5.0, float(UPLOAD_TIMEOUT_S))
+        stall_s = float(UPLOAD_STALL_FAST_FAIL_S)
+        now_start = time.monotonic()
+        dl_chip = now_start + eff_upload_s
+        last_progress_at = now_start
+        prev_cnt = settled_count
+        prev_matched = 0
         stable_polls = 0
         last_st = {}
         file_settled = False
+        stalled_fast_fail = False
         while time.monotonic() < dl_chip:
             st = _s_js(probe_expr)
             if isinstance(st, dict):
@@ -3189,6 +3261,10 @@ def _upload_attachments(file_paths):
                 cnt = int(st.get("count") or 0)
                 matched = int(st.get("matchedCount") or 0)
                 spins = int(st.get("visSpins") or 0)
+                if cnt > prev_cnt or matched > prev_matched:
+                    prev_cnt = max(prev_cnt, cnt)
+                    prev_matched = max(prev_matched, matched)
+                    last_progress_at = time.monotonic()
                 enough = matched >= len(expected_so_far) or cnt >= target_count
                 if enough and cnt > 0 and spins == 0:
                     stable_polls += 1
@@ -3198,6 +3274,9 @@ def _upload_attachments(file_paths):
                         break
                 else:
                     stable_polls = 0
+                if not enough and stall_s < eff_upload_s and (time.monotonic() - last_progress_at) >= stall_s:
+                    stalled_fast_fail = True
+                    break
             wait(0.4)
 
         if not file_settled:
@@ -3213,8 +3292,9 @@ def _upload_attachments(file_paths):
             ]
             if DEBUG_UPLOAD and last_st.get("errorText"):
                 diag.append(f"alert={last_st.get('errorText')!r}")
+            prefix = "upload_stall: " if stalled_fast_fail else ""
             raise RuntimeError(
-                "UPLOAD_ERROR:Timed out waiting for uploader-file-preview chip to settle ("
+                "UPLOAD_ERROR:" + prefix + "Timed out waiting for uploader-file-preview chip to settle ("
                 + ", ".join(diag)
                 + "). The task was not submitted."
             )
@@ -3695,6 +3775,7 @@ __TAB_CLOSE_BLOCK__
         "__TOOL_MODE__": json.dumps(tool_mode or ""),
         "__TIMEOUT_S__": str(int(max(15, int(timeout)))),
         "__UPLOAD_TIMEOUT_S__": str(float(max(5.0, float(upload_timeout)))),
+        "__UPLOAD_STALL_FAST_FAIL_S__": str(float(resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s))),
         "__DEBUG_UPLOAD__": "True" if debug_upload else "False",
         "__SLOT_ID__": str(int(max(0, int(slot_id)))),
         "__EXTRACT_JS_FN__": extract_fn_literal,
@@ -3903,14 +3984,27 @@ def _ensure_browser_slots_dir(
         return fallback_dir
 
 
+def _slot_lock_name(slot_idx: int, account_index: Optional[int] = None) -> str:
+    if account_index is not None:
+        return f"acct_{int(account_index)}_slot_{int(slot_idx)}.lock"
+    return f"slot_{int(slot_idx)}.lock"
+
+
+def _heavy_lock_name(heavy_idx: int, account_index: Optional[int] = None) -> str:
+    if account_index is not None:
+        return f"acct_{int(account_index)}_heavy_{int(heavy_idx)}.lock"
+    return f"heavy_{int(heavy_idx)}.lock"
+
+
 def _resolve_browser_slot_paths(
     bridge_root: Optional[Union[str, Path]] = None,
     max_slots: Optional[int] = None,
+    account_index: Optional[int] = None,
 ) -> List[Path]:
     k = resolve_max_parallel_tabs(max_slots)
     state_dir = _resolve_browser_harness_lock_path(bridge_root).parent
     slots_dir = state_dir / "browser_slots"
-    return [slots_dir / f"slot_{i}.lock" for i in range(k)]
+    return [slots_dir / _slot_lock_name(i, account_index=account_index) for i in range(k)]
 
 
 @contextlib.contextmanager
@@ -4241,6 +4335,7 @@ def get_browser_slot_pool_status(
     bridge_root: Optional[Union[str, Path]] = None,
     max_slots: Optional[int] = None,
     max_heavy_slots: Optional[int] = None,
+    account_index: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Non-blocking probe of legacy lock, two-tier browser slot locks, and circuit breaker state."""
     configured_k = resolve_max_parallel_tabs(max_slots)
@@ -4257,12 +4352,12 @@ def get_browser_slot_pool_status(
         busy = [
             idx
             for idx in range(configured_k)
-            if _is_flock_held(slots_dir / f"slot_{idx}.lock")
+            if _is_flock_held(slots_dir / _slot_lock_name(idx, account_index=account_index))
         ]
         heavy_busy = [
             h_idx
             for h_idx in range(configured_heavy_k)
-            if _is_flock_held(slots_dir / f"heavy_{h_idx}.lock")
+            if _is_flock_held(slots_dir / _heavy_lock_name(h_idx, account_index=account_index))
         ]
     else:
         busy = []
@@ -4293,6 +4388,7 @@ def _acquire_pool_slot_nb(
     eff_k: int,
     heavy_k: int,
     is_heavy: bool,
+    account_index: Optional[int] = None,
 ) -> Tuple[Optional[Tuple[int, int, Optional[int]]], Optional[str]]:
     """Non-blocking two-tier slot acquire: heavy_0..heavy_{heavy_k-1} FIRST, then slot_0..slot_{eff_k-1}.
 
@@ -4303,7 +4399,7 @@ def _acquire_pool_slot_nb(
 
     if use_heavy_lane:
         for h_idx in range(heavy_k):
-            candidate_h = _try_acquire_nb_lock(slots_dir / f"heavy_{h_idx}.lock")
+            candidate_h = _try_acquire_nb_lock(slots_dir / _heavy_lock_name(h_idx, account_index=account_index))
             if candidate_h is not None:
                 heavy_fd = candidate_h
                 break
@@ -4312,7 +4408,7 @@ def _acquire_pool_slot_nb(
 
     try:
         for s_idx in range(eff_k):
-            slot_fd = _try_acquire_nb_lock(slots_dir / f"slot_{s_idx}.lock")
+            slot_fd = _try_acquire_nb_lock(slots_dir / _slot_lock_name(s_idx, account_index=account_index))
             if slot_fd is not None:
                 return (s_idx, slot_fd, heavy_fd), None
         _release_fd_lock(heavy_fd)
@@ -4332,6 +4428,7 @@ def _browser_harness_slot_pool(
     max_heavy_slots: Optional[int] = None,
     pace_seconds: Optional[float] = None,
     use_circuit_breaker: bool = True,
+    account_index: Optional[int] = None,
 ) -> Iterator[Tuple[int, int]]:
     """Acquire one of K parallel browser slot locks with optional heavy-lane cap, pacer, and circuit breaker."""
     configured_k = resolve_max_parallel_tabs(max_slots)
@@ -4399,6 +4496,7 @@ def _browser_harness_slot_pool(
                 eff_k=eff_k,
                 heavy_k=eff_heavy_k,
                 is_heavy=is_heavy,
+                account_index=account_index,
             )
             if acquired is not None:
                 acquired_slot_idx, acquired_slot_fd, acquired_heavy_fd = acquired
@@ -4499,6 +4597,7 @@ def relay_via_browser_harness(
     assets_out_dir: Optional[Union[str, Path]] = None,
     max_parallel_tabs: Optional[int] = None,
     pace_seconds: Optional[float] = None,
+    upload_stall_fast_fail_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Relay task_text + optional staged attachments via browser-harness persistent CDP daemon."""
     harness_bin = _resolve_browser_harness_bin()
@@ -4567,33 +4666,52 @@ def relay_via_browser_harness(
             + int(max(0.0, float(wait_allow_seconds)))
             + 60,
         )
-        configured_k = resolve_max_parallel_tabs(max_parallel_tabs)
+        account_index = _extract_account_index(target_url if target_url.upper() != "AUTO" else None)
+        eff_max_tabs = max_parallel_tabs
+        eff_max_heavy_tabs: Optional[int] = None
+        if account_index is not None and eff_max_tabs is None:
+            user_cfg = _read_user_guard_config()
+            acct_tabs = _parse_int_opt(user_cfg.get("per_account_max_tabs"))
+            if acct_tabs is not None:
+                eff_max_tabs = _clamp_parallel_tabs(acct_tabs)
+            acct_heavy = _parse_int_opt(user_cfg.get("per_account_max_heavy_tabs"))
+            if acct_heavy is not None:
+                eff_max_heavy_tabs = max(1, acct_heavy)
+        configured_k = resolve_max_parallel_tabs(eff_max_tabs)
         is_heavy = is_heavy_model_request(model, thinking)
         slot_acquired = False
         try:
-            with _browser_harness_slot_pool(
-                bridge_root=bridge_root,
-                max_slots=max_parallel_tabs,
-                wait_timeout=eff_lock_timeout,
-                is_heavy=is_heavy,
-                pace_seconds=pace_seconds,
-            ) as (slot_id, queue_wait_ms):
+            slot_ctx_kwargs: Dict[str, Any] = {
+                "bridge_root": bridge_root,
+                "max_slots": eff_max_tabs,
+                "wait_timeout": eff_lock_timeout,
+                "is_heavy": is_heavy,
+                "pace_seconds": pace_seconds,
+            }
+            if eff_max_heavy_tabs is not None:
+                slot_ctx_kwargs["max_heavy_slots"] = eff_max_heavy_tabs
+            if account_index is not None:
+                slot_ctx_kwargs["account_index"] = account_index
+            with _browser_harness_slot_pool(**slot_ctx_kwargs) as (slot_id, queue_wait_ms):
                 slot_acquired = True
-                script = _build_browser_harness_relay_script(
-                    task_id=task_id,
-                    task_text=task_text,
-                    snapshot_path_str=upload_paths[0] if upload_paths else "",
-                    attachments=upload_paths[1:] if len(upload_paths) > 1 else (),
-                    gemini_url=target_url,
-                    candidates=candidates,
-                    thinking=thinking,
-                    timeout=timeout,
-                    upload_timeout=upload_timeout,
-                    debug_upload=debug_upload,
-                    tool_mode=tool_mode,
-                    assets_out_dir=assets_out_dir,
-                    slot_id=slot_id,
-                )
+                script_kwargs: Dict[str, Any] = {
+                    "task_id": task_id,
+                    "task_text": task_text,
+                    "snapshot_path_str": upload_paths[0] if upload_paths else "",
+                    "attachments": upload_paths[1:] if len(upload_paths) > 1 else (),
+                    "gemini_url": target_url,
+                    "candidates": candidates,
+                    "thinking": thinking,
+                    "timeout": timeout,
+                    "upload_timeout": upload_timeout,
+                    "debug_upload": debug_upload,
+                    "tool_mode": tool_mode,
+                    "assets_out_dir": assets_out_dir,
+                    "slot_id": slot_id,
+                }
+                if upload_stall_fast_fail_s is not None:
+                    script_kwargs["upload_stall_fast_fail_s"] = upload_stall_fast_fail_s
+                script = _build_browser_harness_relay_script(**script_kwargs)
                 started_at = time.monotonic()
                 try:
                     proc = subprocess.run(
@@ -4680,7 +4798,7 @@ def relay_via_browser_harness(
         if not isinstance(latency_s, (int, float)):
             latency_s = max(0.0, time.monotonic() - started_at)
 
-        return {
+        harness_out: Dict[str, Any] = {
             "result_md": result_md,
             "selected_model": str(parsed.get("selected_model") or model),
             "fallback_used": bool(parsed.get("fallback_used", False)),
@@ -4688,11 +4806,15 @@ def relay_via_browser_harness(
             "raw_chars": len(task_text) + attach_chars,
             "result_chars": len(result_md),
             "gemini_account_prefix": str(parsed.get("gemini_account_prefix") or ""),
+            "gemini_url": target_url,
             "browser_reused": True,
             "saved_assets": list(parsed.get("saved_assets") or []),
             "slot_id": slot_id,
             "queue_wait_ms": queue_wait_ms,
         }
+        if account_index is not None:
+            harness_out["account_index"] = account_index
+        return harness_out
     finally:
         cleanup_upload_specs(specs)
         if staging_tmp is not None:
@@ -4737,6 +4859,7 @@ def _build_ego_browser_relay_script(
     tool_mode: str = "",
     upload_timeout: float = 30.0,
     debug_upload: bool = False,
+    upload_stall_fast_fail_s: Optional[float] = None,
 ) -> str:
     template = r"""const fs = await import("node:fs");
 const path = await import("node:path");
@@ -4750,6 +4873,7 @@ const CANDIDATES = __CANDIDATES__;
 const THINKING = __THINKING__;
 const TIMEOUT_S = __TIMEOUT_S__;
 const UPLOAD_TIMEOUT_S = __UPLOAD_TIMEOUT_S__;
+const UPLOAD_STALL_FAST_FAIL_S = __UPLOAD_STALL_FAST_FAIL_S__;
 const DEBUG_UPLOAD = __DEBUG_UPLOAD__;
 const TOOL_MODE = __TOOL_MODE__;
 const EXTRACT_JS_SRC = __EXTRACT_JS_SRC__;
@@ -5134,8 +5258,16 @@ async function uploadAttachments(page, filePaths) {
     );
 
     let lastRes = { settled: false, state: {} };
+    let lastProgressAt = Date.now();
+    let prevCount = -1;
+    let prevMatched = -1;
+    let stalledFastFail = false;
+    const stallMs = Math.max(500, Number(UPLOAD_STALL_FAST_FAIL_S || 12) * 1000);
+    const totalBudgetMs = Math.max(5000, Number(UPLOAD_TIMEOUT_S || 30) * 1000);
     while (Date.now() < deadlineMs) {
-      const sliceMs = Math.min(8000, Math.max(400, deadlineMs - Date.now()));
+      const remTotalMs = Math.max(100, deadlineMs - Date.now());
+      const remStallMs = stallMs < totalBudgetMs ? Math.max(100, lastProgressAt + stallMs - Date.now()) : remTotalMs;
+      const sliceMs = Math.min(8000, remTotalMs, remStallMs);
       const step = await page.evaluate(
         ({ maxSliceMs }) =>
           new Promise((resolve) => {
@@ -5154,9 +5286,24 @@ async function uploadAttachments(page, filePaths) {
           }),
         { maxSliceMs: sliceMs }
       );
-      if (step && step.state) lastRes.state = step.state;
+      if (step && step.state) {
+        lastRes.state = step.state;
+        const cNow = Number(step.state.count || 0);
+        const mNow = Number(step.state.matchedCount || 0);
+        if (cNow > prevCount || mNow > prevMatched) {
+          prevCount = cNow;
+          prevMatched = mNow;
+          lastProgressAt = Date.now();
+        }
+      }
       if (step && !step.pending) {
         lastRes = step;
+        break;
+      }
+      const stNow = lastRes.state || {};
+      const enoughNow = Number(stNow.matchedCount || 0) >= expectedSoFar.length || Number(stNow.count || 0) >= targetCount;
+      if (!enoughNow && stallMs < totalBudgetMs && Date.now() - lastProgressAt >= stallMs) {
+        stalledFastFail = true;
         break;
       }
     }
@@ -5169,7 +5316,7 @@ async function uploadAttachments(page, filePaths) {
     const st = lastRes.state || {};
     if (st.authError) throw new Error("AUTH_ERROR:" + st.authError);
     if (st.errorText) throw new Error("UPLOAD_ERROR:Gemini attachment upload failed: " + st.errorText);
-    return { settled: Boolean(lastRes.settled), state: st };
+    return { settled: Boolean(lastRes.settled), stalled: stalledFastFail, state: st };
   }
 
   const allExpected = filePaths.map((p) => path.basename(String(p)));
@@ -5190,8 +5337,9 @@ async function uploadAttachments(page, filePaths) {
         `preview_count=${res.state.count || 0}`,
         `spinner_count=${res.state.visSpins || 0}`,
       ];
+      const prefix = res.stalled ? "upload_stall: " : "";
       throw new Error(
-        `UPLOAD_ERROR:Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
+        `UPLOAD_ERROR:${prefix}Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
       );
     }
     return;
@@ -5221,8 +5369,9 @@ async function uploadAttachments(page, filePaths) {
       if (DEBUG_UPLOAD && res.state.errorText) {
         diag.push(`alert=${JSON.stringify(res.state.errorText)}`);
       }
+      const prefix = res.stalled ? "upload_stall: " : "";
       throw new Error(
-        `UPLOAD_ERROR:Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
+        `UPLOAD_ERROR:${prefix}Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
       );
     }
     settledCount = Number(res.state.count || targetCount);
@@ -5669,7 +5818,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
       if (s && s.result) return s.result;
       const p = s && typeof s.sample === "function" ? s.sample() : {};
       const quietMs = s ? Date.now() - s.lastChangedAt : 0;
-      if (s && p.count > 0 && p.hasHeader && quietMs >= 3000) {
+      if (s && p.count > 0 && p.hasHeader && !p.stopActive && !p.hasSpinner && quietMs >= 3000) {
         return { status: "done", reason: "deadline_header_quiescent", quiescenceRecovered: true, probe: p };
       }
       return { status: p.stopActive ? "mid_stream_timeout" : "timeout", probe: p };
@@ -5907,6 +6056,7 @@ try {
         "__THINKING__": json.dumps(thinking),
         "__TIMEOUT_S__": str(int(max(15, int(timeout)))),
         "__UPLOAD_TIMEOUT_S__": str(float(max(5.0, float(upload_timeout)))),
+        "__UPLOAD_STALL_FAST_FAIL_S__": str(float(resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s))),
         "__DEBUG_UPLOAD__": "true" if debug_upload else "false",
         "__TOOL_MODE__": json.dumps(tool_mode or ""),
         "__EXTRACT_JS_SRC__": json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip()),
@@ -5937,6 +6087,7 @@ def relay_via_ego_browser(
     tool_mode: str = "",
     upload_timeout: float = 30.0,
     debug_upload: bool = False,
+    upload_stall_fast_fail_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Relay task_text + optional sanitized attachments via ego-browser (ego-lite) Node.js runtime."""
     ego_bin = _resolve_ego_browser_bin()
@@ -5976,19 +6127,22 @@ def relay_via_ego_browser(
         attachments = [str(s["upload_path"]) for s in specs]
         assets_dir_str = str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None else ""
         candidates = _build_harness_model_candidates(model)
-        script = _build_ego_browser_relay_script(
-            task_id=task_id,
-            task_text=task_text,
-            attachments=attachments,
-            assets_out_dir=assets_dir_str,
-            gemini_url=target_url,
-            candidates=candidates,
-            thinking=thinking,
-            timeout=timeout,
-            tool_mode=tool_mode,
-            upload_timeout=upload_timeout,
-            debug_upload=debug_upload,
-        )
+        script_kwargs_ego: Dict[str, Any] = {
+            "task_id": task_id,
+            "task_text": task_text,
+            "attachments": attachments,
+            "assets_out_dir": assets_dir_str,
+            "gemini_url": target_url,
+            "candidates": candidates,
+            "thinking": thinking,
+            "timeout": timeout,
+            "tool_mode": tool_mode,
+            "upload_timeout": upload_timeout,
+            "debug_upload": debug_upload,
+        }
+        if upload_stall_fast_fail_s is not None:
+            script_kwargs_ego["upload_stall_fast_fail_s"] = upload_stall_fast_fail_s
+        script = _build_ego_browser_relay_script(**script_kwargs_ego)
 
         started_at = time.monotonic()
         grace_eligible = int(timeout) >= MIN_STREAM_GRACE_TIMEOUT_SECONDS or _force_stream_grace_enabled()
@@ -6075,7 +6229,11 @@ def relay_via_ego_browser(
             "result_chars": len(result_md),
             "saved_assets": saved_assets,
             "chat_url": str(parsed.get("chat_url") or ""),
+            "gemini_url": target_url,
         }
+        acct_idx = _extract_account_index(target_url)
+        if acct_idx is not None:
+            result["account_index"] = acct_idx
         if isinstance(parsed.get("timing_ms"), dict):
             result["timing_ms"] = parsed["timing_ms"]
         return result
