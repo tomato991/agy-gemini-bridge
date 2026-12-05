@@ -105,8 +105,8 @@ class _IsolatedV211Base(unittest.TestCase):
 class TestV211ConfigAndLockstep(_IsolatedV211Base):
     def test_version_lockstep_and_config_defaults(self) -> None:
         self.assertEqual(autopilot.AUTOPILOT_VERSION, "3.1.0")
-        self.assertEqual(agy_guard.GUARD_VERSION, "3.1.0")
-        self.assertEqual(agy_guard.POLICY_VERSION, "3.1.0-autopilot")
+        self.assertEqual(agy_guard.GUARD_VERSION, "3.2.0")
+        self.assertEqual(agy_guard.POLICY_VERSION, "3.2.0-autopilot")
         self.assertEqual(mcp_server.SERVER_VERSION, "3.1.0")
         self.assertEqual(guard_ops.GUARD_OPS_VERSION, "3.1.0")
         self.assertEqual(dx_ops.DX_OPS_VERSION, "3.1.0")
