@@ -107,5 +107,5 @@
   <text x="873" y="267" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Auto-fallback if offline</text>
 
   <rect x="25" y="308" width="1070" height="44" rx="10" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.3"/>
-  <text x="560" y="334" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0F172A">Quota Separation: AGY keeps only condensed Markdown reports (~6x-15x smaller)  |  Pure-Tokens accounting via bridge-usage</text>
+  <text x="560" y="334" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0F172A">Quota Separation: AGY reads condensed .result.md digests (~14 KB)  |  Pure-Tokens accounting via bridge-usage</text>
 </svg>
