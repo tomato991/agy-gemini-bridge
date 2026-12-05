@@ -33,7 +33,7 @@ import autopilot  # noqa: E402
 import guard_ops  # noqa: E402
 import web_relay  # noqa: E402
 
-DX_OPS_VERSION = "2.11.0"
+DX_OPS_VERSION = "3.0.0"
 
 VALID_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool")
 SETUP_BROWSER_POLICIES = ("auto",) + VALID_BROWSER_POLICIES
@@ -256,6 +256,7 @@ def _check_plugin_and_skills(
     hooks_json_ok = False
     mcp_server_ok = False
     version_mismatch = False
+    symlink_ssot = False
     drifted_files: List[str] = []
     script_hashes: Dict[str, Dict[str, Optional[str]]] = {}
     issues: List[str] = []
@@ -265,6 +266,15 @@ def _check_plugin_and_skills(
     elif not plugin_exists:
         issues.append(f"plugin not mounted at {plugin_dir}")
     else:
+        repo_plugin_dir = repo_root / "plugins" / "agy-gemini-bridge"
+        try:
+            symlink_ssot = bool(
+                plugin_dir.is_symlink()
+                and repo_plugin_dir.exists()
+                and os.path.realpath(str(plugin_dir)) == os.path.realpath(str(repo_plugin_dir))
+            )
+        except OSError:
+            symlink_ssot = False
         try:
             pdata = json.loads(plugin_json_path.read_text(encoding="utf-8"))
             if isinstance(pdata, dict) and pdata.get("name"):
@@ -303,24 +313,28 @@ def _check_plugin_and_skills(
         if not mcp_server_ok and mcp_err:
             issues.append(mcp_err)
 
-        for script_name in ("mcp_server.py", "agy_guard.py"):
-            repo_script = (
-                repo_root / "plugins" / "agy-gemini-bridge" / "scripts" / script_name
-            )
-            mounted_script = plugin_dir / "scripts" / script_name
-            repo_sha = _file_sha256(repo_script) if repo_script.is_file() else None
-            mounted_sha = _file_sha256(mounted_script) if mounted_script.is_file() else None
-            script_hashes[script_name] = {
-                "repo_sha256": repo_sha,
-                "mounted_sha256": mounted_sha,
-            }
-            if repo_sha and mounted_sha and repo_sha != mounted_sha:
-                drifted_files.append(script_name)
-        if drifted_files:
-            issues.append(
-                f"plugin script sha256 drift ({', '.join(drifted_files)}); "
-                "re-run ./install.sh --force"
-            )
+        if not symlink_ssot:
+            check_scripts = ["mcp_server.py", "agy_guard.py"]
+            if (repo_plugin_dir / "scripts" / "mcp_shim.py").is_file() and (
+                plugin_dir / "scripts" / "mcp_shim.py"
+            ).is_file():
+                check_scripts.append("mcp_shim.py")
+            for script_name in check_scripts:
+                repo_script = repo_plugin_dir / "scripts" / script_name
+                mounted_script = plugin_dir / "scripts" / script_name
+                repo_sha = _file_sha256(repo_script) if repo_script.is_file() else None
+                mounted_sha = _file_sha256(mounted_script) if mounted_script.is_file() else None
+                script_hashes[script_name] = {
+                    "repo_sha256": repo_sha,
+                    "mounted_sha256": mounted_sha,
+                }
+                if repo_sha and mounted_sha and repo_sha != mounted_sha:
+                    drifted_files.append(script_name)
+            if drifted_files:
+                issues.append(
+                    f"plugin script sha256 drift ({', '.join(drifted_files)}); "
+                    "re-run ./install.sh --force"
+                )
 
     structural_error = plugin_broken or (
         plugin_exists
@@ -348,6 +362,7 @@ def _check_plugin_and_skills(
             "plugin_dir": str(plugin_dir),
             "exists": plugin_exists,
             "broken_symlink": plugin_broken,
+            "symlink_ssot": symlink_ssot,
             "version": plugin_version,
             "expected_version": DX_OPS_VERSION,
             "version_mismatch": version_mismatch,
@@ -845,6 +860,18 @@ def _resolve_urllib_proxies() -> Tuple[Dict[str, str], Dict[str, str], Optional[
             env_summary[var] = redact_proxy_credentials(val)
 
     proxies = dict(urllib.request.getproxies())
+    try:
+        import network_profile  # type: ignore[import-not-found]
+
+        if hasattr(network_profile, "resolve_proxy_routing"):
+            routed = network_profile.resolve_proxy_routing(env=os.environ, route="gemini")
+            if isinstance(routed, dict):
+                for key in ("http", "https", "all"):
+                    rval = str(routed.get(key) or "").strip()
+                    if rval and key not in proxies:
+                        proxies[key] = rval
+    except ImportError:
+        pass
     all_proxy = str(proxies.get("all") or "").strip()
     if "https" not in proxies and all_proxy.lower().startswith(("http://", "https://")):
         proxies["https"] = all_proxy
@@ -1070,9 +1097,12 @@ def format_setup_human_summary(report: Dict[str, Any]) -> str:
 
 
 def _check_stale_mcp_processes(
-    repo_root: Path, *, proc_root: Optional[Path] = None
+    repo_root: Path,
+    *,
+    proc_root: Optional[Path] = None,
+    active_epoch_file: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Read-only scan of /proc for mcp_server.py processes older than bridge.py/autopilot.py."""
+    """Read-only scan of /proc for stale mcp_server.py processes (recognizing hot-reload mcp_shim.py)."""
     p_root = Path(proc_root) if proc_root is not None else Path("/proc")
     if proc_root is None and not sys.platform.startswith("linux"):
         return {
@@ -1081,7 +1111,7 @@ def _check_stale_mcp_processes(
             "status": "SKIP",
             "detail": f"procfs check skipped on {sys.platform}",
             "remediation": None,
-            "data": {"stale_count": 0, "stale_pids": [], "running_count": 0, "code_mtime": 0.0},
+            "data": {"stale_count": 0, "stale_pids": [], "running_count": 0, "shim_count": 0, "code_mtime": 0.0},
         }
     if not p_root.is_dir() or not (p_root / "stat").is_file():
         return {
@@ -1090,7 +1120,7 @@ def _check_stale_mcp_processes(
             "status": "SKIP",
             "detail": "procfs unavailable for stale MCP check",
             "remediation": None,
-            "data": {"stale_count": 0, "stale_pids": [], "running_count": 0, "code_mtime": 0.0},
+            "data": {"stale_count": 0, "stale_pids": [], "running_count": 0, "shim_count": 0, "code_mtime": 0.0},
         }
 
     btime: Optional[int] = None
@@ -1109,7 +1139,7 @@ def _check_stale_mcp_processes(
             "status": "SKIP",
             "detail": "procfs btime unavailable",
             "remediation": None,
-            "data": {"stale_count": 0, "stale_pids": [], "running_count": 0, "code_mtime": 0.0},
+            "data": {"stale_count": 0, "stale_pids": [], "running_count": 0, "shim_count": 0, "code_mtime": 0.0},
         }
 
     try:
@@ -1131,6 +1161,7 @@ def _check_stale_mcp_processes(
 
     self_pid = os.getpid()
     running_count = 0
+    shim_count = 0
     stale_pids: List[int] = []
     try:
         entries = list(os.scandir(p_root))
@@ -1151,13 +1182,21 @@ def _check_stale_mcp_processes(
         if not raw_cmd:
             continue
         args = [part.decode("utf-8", errors="ignore").strip() for part in raw_cmd.split(b"\x00") if part]
-        if not args:
+        if not args or any("pytest" in os.path.basename(a) for a in args):
+            continue
+        is_shim = any(
+            a == "mcp_shim.py" or a.endswith("/mcp_shim.py") or a.endswith("\\mcp_shim.py")
+            for a in args
+        )
+        if is_shim:
+            shim_count += 1
+            running_count += 1
             continue
         is_mcp = any(
             a == "mcp_server.py" or a.endswith("/mcp_server.py") or a.endswith("\\mcp_server.py")
             for a in args
         )
-        if not is_mcp or any("pytest" in os.path.basename(a) for a in args):
+        if not is_mcp:
             continue
         running_count += 1
         try:
@@ -1178,6 +1217,26 @@ def _check_stale_mcp_processes(
         if code_mtime > 0.0 and proc_start_ts < code_mtime:
             stale_pids.append(pid)
 
+    active_epoch_healthy = False
+    active_epoch_id: Optional[str] = None
+    try:
+        import mcp_worker  # noqa: E402
+        import upgrade_ops  # noqa: E402
+
+        ep_path = (
+            Path(active_epoch_file)
+            if active_epoch_file is not None
+            else upgrade_ops.resolve_xdg_paths()["active_epoch_path"]
+        )
+        ep_data = mcp_worker.read_active_epoch(ep_path)
+        if isinstance(ep_data, dict):
+            active_epoch_id = str(ep_data.get("epoch_id") or "") or None
+            sock_str = str(ep_data.get("sock_path") or "").strip()
+            if sock_str and mcp_worker.ping_worker_sock(Path(sock_str), timeout=0.25):
+                active_epoch_healthy = True
+    except (ImportError, OSError, ValueError):
+        active_epoch_healthy = False
+
     stale_pids.sort()
     if stale_pids:
         pid_preview = ", ".join(str(p) for p in stale_pids[:5])
@@ -1197,19 +1256,34 @@ def _check_stale_mcp_processes(
                 "stale_count": len(stale_pids),
                 "stale_pids": stale_pids,
                 "running_count": running_count,
+                "shim_count": shim_count,
+                "active_epoch_healthy": active_epoch_healthy,
+                "active_epoch_id": active_epoch_id,
                 "code_mtime": code_mtime,
             },
         }
+    if shim_count > 0:
+        epoch_note = (
+            f"active_epoch={active_epoch_id}"
+            if active_epoch_healthy
+            else ("worker=lazy_init" if active_epoch_id is None else f"epoch={active_epoch_id}")
+        )
+        detail = f"no stale MCP processes (hot-reload mcp_shim={shim_count}, {epoch_note})"
+    else:
+        detail = f"no stale mcp_server.py processes (running={running_count})"
     return {
         "id": "stale_mcp",
         "label": "Stale MCP Processes",
         "status": "PASS",
-        "detail": f"no stale mcp_server.py processes (running={running_count})",
+        "detail": detail,
         "remediation": None,
         "data": {
             "stale_count": 0,
             "stale_pids": [],
             "running_count": running_count,
+            "shim_count": shim_count,
+            "active_epoch_healthy": active_epoch_healthy,
+            "active_epoch_id": active_epoch_id,
             "code_mtime": code_mtime,
         },
     }

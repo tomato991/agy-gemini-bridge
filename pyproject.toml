@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agy-gemini-bridge"
+version = "3.0.0"
+description = "AGY CLI background offload autopilot, Zero-Restart Hot-MCP, and parallel patch factory"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.8"
+dependencies = []
+
+[project.scripts]
+agy-bridge = "bridge:main"
+bridge-usage = "upgrade_ops:bridge_usage_main"
+
+[tool.setuptools]
+py-modules = [
+  "analytics",
+  "autopilot",
+  "brain_handoff",
+  "bridge",
+  "dx_ops",
+  "github_mcp",
+  "guard_ops",
+  "mcp_worker",
+  "network_profile",
+  "patch_applier",
+  "patch_factory",
+  "pool_router",
+  "prompt_presets",
+  "relay_daemon",
+  "sanitizer",
+  "upgrade_ops",
+  "usage_report",
+  "web_relay",
+]

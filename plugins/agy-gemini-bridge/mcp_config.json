@@ -4,8 +4,11 @@
       "command": "python3",
       "args": [
         "-B",
-        "${PLUGIN_ROOT}/scripts/mcp_server.py"
+        "${PLUGIN_ROOT}/scripts/mcp_shim.py"
       ],
+      "env": {
+        "AGY_BRIDGE_REPO_ROOT": "${PLUGIN_ROOT}/../.."
+      },
       "tools": {
         "autopilot": {
           "eager": true
