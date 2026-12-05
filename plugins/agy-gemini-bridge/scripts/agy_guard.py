@@ -714,7 +714,9 @@ def _load_guard_config_options() -> Dict[str, Any]:
         "api_pool_enabled": False,
         "api_pool_base_url": "",
         "api_pool_key_env": "AGY_GEMINI_API_KEY",
+        "api_pool_key_env_fallbacks": ["AGY_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
         "api_pool_model": "gemini-2.5-pro",
+        "response_cache_ttl_s": 900,
         "inline_payload_max_bytes": 49152,
         "hybrid_small_file_inline_bytes": 16384,
         "upload_stall_fast_fail_s": 12,
@@ -811,6 +813,16 @@ def _load_guard_config_options() -> Dict[str, Any]:
                 for str_key in ("api_pool_base_url", "api_pool_key_env", "api_pool_model", "reingest_mode"):
                     if isinstance(data.get(str_key), str) and data[str_key].strip():
                         opts[str_key] = data[str_key].strip()
+                if isinstance(data.get("api_pool_key_env_fallbacks"), list):
+                    fb_envs = []
+                    for item in data["api_pool_key_env_fallbacks"]:
+                        if isinstance(item, str) and item.strip() and item.strip() not in fb_envs:
+                            fb_envs.append(item.strip())
+                    if fb_envs:
+                        opts["api_pool_key_env_fallbacks"] = fb_envs
+                parsed_cache_ttl = _to_int(data.get("response_cache_ttl_s"))
+                if parsed_cache_ttl is not None and parsed_cache_ttl >= 0:
+                    opts["response_cache_ttl_s"] = min(86400, parsed_cache_ttl)
                 if isinstance(data.get("predispatch_tiers"), list):
                     tiers = [
                         str(x).strip().lower()

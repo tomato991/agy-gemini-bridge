@@ -136,7 +136,9 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "api_pool_enabled": False,
     "api_pool_base_url": "",
     "api_pool_key_env": "AGY_GEMINI_API_KEY",
+    "api_pool_key_env_fallbacks": ["AGY_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
     "api_pool_model": "gemini-2.5-pro",
+    "response_cache_ttl_s": 900,
     "inline_payload_max_bytes": 49152,
     "hybrid_small_file_inline_bytes": 16384,
     "upload_stall_fast_fail_s": 12,
@@ -797,7 +799,21 @@ def load_autopilot_config() -> Dict[str, Any]:
     cfg["api_pool_enabled"] = bool(cfg.get("api_pool_enabled", False))
     cfg["api_pool_base_url"] = str(cfg.get("api_pool_base_url") or "").strip()
     cfg["api_pool_key_env"] = str(cfg.get("api_pool_key_env") or "AGY_GEMINI_API_KEY").strip() or "AGY_GEMINI_API_KEY"
+    raw_key_fallbacks = cfg.get("api_pool_key_env_fallbacks")
+    clean_key_fallbacks: List[str] = []
+    if isinstance(raw_key_fallbacks, (list, tuple)):
+        for item in raw_key_fallbacks:
+            env_name = str(item or "").strip()
+            if env_name and env_name not in clean_key_fallbacks:
+                clean_key_fallbacks.append(env_name)
+    cfg["api_pool_key_env_fallbacks"] = (
+        clean_key_fallbacks
+        if clean_key_fallbacks
+        else list(DEFAULT_AUTOPILOT_CONFIG["api_pool_key_env_fallbacks"])
+    )
     cfg["api_pool_model"] = str(cfg.get("api_pool_model") or "gemini-2.5-pro").strip() or "gemini-2.5-pro"
+    parsed_cache_ttl = _clamp_int(cfg.get("response_cache_ttl_s"), minimum=0, maximum=86400)
+    cfg["response_cache_ttl_s"] = 900 if parsed_cache_ttl is None else parsed_cache_ttl
 
     cfg["inline_payload_max_bytes"] = _clamp_int(cfg.get("inline_payload_max_bytes"), minimum=1024, maximum=524288) or 49152
     cfg["hybrid_small_file_inline_bytes"] = _clamp_int(cfg.get("hybrid_small_file_inline_bytes"), minimum=1024, maximum=262144) or 16384
@@ -2304,6 +2320,7 @@ def spawn_background_job(
     account_url: Optional[str] = None,
     pool: Optional[str] = None,
     account_index: Optional[int] = None,
+    no_cache: bool = False,
 ) -> Dict[str, Any]:
     """Create a persistent job record and spawn a detached background worker (<5ms)."""
     cfg = load_autopilot_config()
@@ -2400,6 +2417,7 @@ def spawn_background_job(
             "account_url": eff_account_url,
             "pool": eff_pool,
             "account_index": account_index,
+            "no_cache": bool(no_cache),
             "prompt": prompt,
             "prompt_chars": len(prompt),
             "prompt_hash": prompt_hash,
@@ -2440,6 +2458,8 @@ def spawn_background_job(
         "--job-id",
         job_id,
     ]
+    if no_cache:
+        worker_cmd.append("--no-cache")
     env = _build_worker_env(record, job_path)
     try:
         proc = subprocess.Popen(
@@ -2600,6 +2620,8 @@ def wait_job(
                 out["cascade_hops"] = job.get("cascade_hops")
             if job.get("preset") is not None:
                 out["preset"] = job.get("preset")
+            if job.get("response_cache_hit") is not None:
+                out["response_cache_hit"] = bool(job.get("response_cache_hit"))
             if compaction_meta and compaction_meta.get("compacted"):
                 out["reingest_compacted"] = True
                 out["reingest_original_chars"] = compaction_meta.get("original_chars")
@@ -2630,7 +2652,7 @@ def wait_job(
         time.sleep(max(0.01, min(step, remaining)))
 
 
-def _execute_worker_job(job_id: str) -> int:
+def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
     """Internal detached worker entrypoint: executes a queued job via bridge.cmd_run."""
     job_path = _job_file_path(job_id)
     t0 = time.monotonic()
@@ -2771,6 +2793,7 @@ def _execute_worker_job(job_id: str) -> int:
                 cold=False,
                 strict_warm_pool=False,
                 pool_size=None,
+                no_cache=(bool(no_cache) or bool(job.get("no_cache", False))),
                 synthetic=bool(job.get("synthetic", False)),
             )
             res = bridge.cmd_run(ns)
@@ -2846,6 +2869,8 @@ def _execute_worker_job(job_id: str) -> int:
                         rec["reingest_saved_tokens_est"] = int(res["reingest_saved_tokens_est"])
                     except (TypeError, ValueError):
                         pass
+                if "response_cache_hit" in res and res.get("response_cache_hit") is not None:
+                    rec["response_cache_hit"] = bool(res.get("response_cache_hit"))
 
             job = _mutate_job(job_path, _mark_done, fallback_record=job)
             if job.get("status") != "done":
@@ -3241,13 +3266,21 @@ def autopilot_pools(*, bridge_root: Optional[str] = None, allow_live_probe: bool
             api_ok, api_info = False, {"available": False, "error": type(exc).__name__}
     else:
         key_env = str(cfg.get("api_pool_key_env") or "AGY_GEMINI_API_KEY").strip() or "AGY_GEMINI_API_KEY"
-        has_key = bool(os.environ.get(key_env, "").strip())
+        fallback_envs = cfg.get("api_pool_key_env_fallbacks") or DEFAULT_AUTOPILOT_CONFIG["api_pool_key_env_fallbacks"]
+        candidate_envs: List[str] = [key_env]
+        if isinstance(fallback_envs, (list, tuple)):
+            for item in fallback_envs:
+                env_name = str(item or "").strip()
+                if env_name and env_name not in candidate_envs:
+                    candidate_envs.append(env_name)
+        resolved_env = next((e for e in candidate_envs if os.environ.get(e, "").strip()), "")
+        has_key = bool(resolved_env)
         api_enabled = bool(cfg.get("api_pool_enabled", False))
         api_ok = api_enabled and has_key
         api_info = {
             "enabled": api_enabled,
             "available": api_ok,
-            "key_env": key_env,
+            "key_env": resolved_env or key_env,
             "key_present": has_key,
             "model": str(cfg.get("api_pool_model") or "gemini-2.5-pro"),
             "base_url": str(cfg.get("api_pool_base_url") or ""),
@@ -3289,9 +3322,10 @@ def _main(argv: Optional[List[str]] = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_worker = sub.add_parser("_worker")
     p_worker.add_argument("--job-id", required=True)
+    p_worker.add_argument("--no-cache", action="store_true", default=False)
     args = parser.parse_args(argv)
     if args.cmd == "_worker":
-        return _execute_worker_job(args.job_id)
+        return _execute_worker_job(args.job_id, no_cache=bool(args.no_cache))
     return 1
 
 
