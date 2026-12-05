@@ -3404,6 +3404,8 @@ def _wait_ready(max_wait=35.0):
             textLen: ((document.body && document.body.innerText) || '').trim().length,
           };
         })()''')
+        if state is True:
+            return True, ""
         if isinstance(state, dict):
             if state.get("boxVis") and state.get("modeVis"):
                 return True, ""
