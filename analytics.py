@@ -13,6 +13,7 @@ import html
 import json
 import os
 import re
+import stat
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -494,7 +495,7 @@ def record_bridge_run_event(
         try:
             os.chmod(lock_path, 0o600)
         except OSError:
-            pass
+            return sanitized_result
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         try:
             _rotate_funnel_if_needed(funnel_path, max_bytes, max_archives)
@@ -1553,53 +1554,55 @@ def _extract_decision_role(ev: Dict[str, Any]) -> Optional[str]:
 def _summarize_decision_subset(v2_events: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """Aggregate Schema v2 guard_decision & observation counts deduplicated by decision_id."""
     gd_by_id: Dict[str, Dict[str, Any]] = {}
+    other_events: List[Tuple[str, str, Dict[str, Any]]] = []
     for ev in v2_events:
-        if str(ev.get("event") or "").strip() != "guard_decision":
-            continue
-        did = str(ev.get("decision_id") or "").strip()
-        if did and did not in gd_by_id:
-            gd_by_id[did] = ev
+        ev_name = str(ev.get("event") or "").strip()
+        if ev_name == "guard_decision":
+            did = str(ev.get("decision_id") or "").strip()
+            if did and did not in gd_by_id:
+                gd_by_id[did] = ev
+        elif ev_name in ("unknown_width", "prompt_nudge", "would_deny", "deny"):
+            did = str(ev.get("decision_id") or "").strip()
+            other_events.append((ev_name, did, ev))
 
-    candidate_ids: Set[str] = {
-        did for did, ev in gd_by_id.items() if ev.get("candidate") is True
-    }
-    eligible_ids: Set[str] = {
-        did for did, ev in gd_by_id.items() if ev.get("eligible") is True
-    }
-    ineligible_ids: Set[str] = {
-        did for did, ev in gd_by_id.items() if ev.get("eligible") is False
-    }
-
+    candidate_count = 0
+    eligible_count = 0
+    ineligible_count = 0
     ineligible_by_reason: Dict[str, int] = {}
-    for did in sorted(ineligible_ids):
-        reason = str(gd_by_id[did].get("reason") or "unspecified").strip() or "unspecified"
-        ineligible_by_reason[reason] = ineligible_by_reason.get(reason, 0) + 1
-
-    unknown_width_ids: Set[str] = {
-        did for did, ev in gd_by_id.items() if ev.get("unknown_width") is True
-    }
-    nudge_ids: Set[str] = {
-        did for did, ev in gd_by_id.items() if str(ev.get("action") or "").strip() == "nudge"
-    }
-    would_deny_ids: Set[str] = {
-        did for did, ev in gd_by_id.items() if str(ev.get("action") or "").strip() == "would_deny"
-    }
-    deny_ids: Set[str] = {
-        did for did, ev in gd_by_id.items() if str(ev.get("action") or "").strip() == "deny"
-    }
-
+    unknown_width_ids: Set[str] = set()
+    nudge_ids: Set[str] = set()
+    would_deny_ids: Set[str] = set()
+    deny_ids: Set[str] = set()
     by_reason: Dict[str, int] = {r: 0 for r in _CANONICAL_REASONS}
     by_role: Dict[str, int] = {r: 0 for r in _CANONICAL_ROLES}
     bg_skip_reasons: Dict[str, int] = {}
     role_counted_dids: Set[str] = set()
     skip_counted_dids: Set[str] = set()
 
-    for did in sorted(gd_by_id):
-        ev = gd_by_id[did]
+    for did, ev in gd_by_id.items():
+        if ev.get("candidate") is True:
+            candidate_count += 1
+        elig = ev.get("eligible")
+        if elig is True:
+            eligible_count += 1
+        elif elig is False:
+            ineligible_count += 1
+            reason = str(ev.get("reason") or "unspecified").strip() or "unspecified"
+            ineligible_by_reason[reason] = ineligible_by_reason.get(reason, 0) + 1
+        if ev.get("unknown_width") is True:
+            unknown_width_ids.add(did)
+        act = str(ev.get("action") or "").strip()
+        if act == "nudge":
+            nudge_ids.add(did)
+        elif act == "would_deny":
+            would_deny_ids.add(did)
+        elif act == "deny":
+            deny_ids.add(did)
+
         r_cat = _classify_trigger_reason(ev)
         if r_cat is not None:
             by_reason[r_cat] = by_reason.get(r_cat, 0) + 1
-        if str(ev.get("action") or "").strip() in ("nudge", "would_deny", "deny"):
+        if act in ("nudge", "would_deny", "deny"):
             role = _extract_decision_role(ev)
             if role:
                 by_role[role] = by_role.get(role, 0) + 1
@@ -1609,9 +1612,7 @@ def _summarize_decision_subset(v2_events: Sequence[Dict[str, Any]]) -> Dict[str,
             bg_skip_reasons[skip_r] = bg_skip_reasons.get(skip_r, 0) + 1
             skip_counted_dids.add(did)
 
-    for ev in v2_events:
-        ev_name = str(ev.get("event") or "").strip()
-        did = str(ev.get("decision_id") or "").strip()
+    for ev_name, did, ev in other_events:
         obs_key = did if did else f"__eid:{ev.get('event_id')}"
         if ev_name == "unknown_width":
             unknown_width_ids.add(obs_key)
@@ -1634,9 +1635,9 @@ def _summarize_decision_subset(v2_events: Sequence[Dict[str, Any]]) -> Dict[str,
 
     return {
         "total_guard_decisions": len(gd_by_id),
-        "candidate": len(candidate_ids),
-        "eligible": len(eligible_ids),
-        "ineligible": len(ineligible_ids),
+        "candidate": candidate_count,
+        "eligible": eligible_count,
+        "ineligible": ineligible_count,
         "ineligible_by_reason": dict(sorted(ineligible_by_reason.items())),
         "unknown_width": len(unknown_width_ids),
         "nudge": len(nudge_ids),
@@ -2113,6 +2114,445 @@ def _evaluate_guard_readiness(
     }
 
 
+_FUNNEL_CACHE_FILENAME = ".guard_funnel_cache.v1.json"
+_FUNNEL_ROWS_CACHE_FILENAME = ".guard_funnel_cache.v1.rows.json"
+_FUNNEL_CACHE_VERSION = 1
+_FUNNEL_SNAPSHOT_LIMIT = 16
+_FUNNEL_SLIM_KEYS: Tuple[str, ...] = (
+    "schema_version",
+    "event_id",
+    "event",
+    "event_type",
+    "ts",
+    "ts_utc",
+    "date_local",
+    "synthetic",
+    "workspace_hash",
+    "session_hash",
+    "episode_id",
+    "decision_id",
+    "last_decision_id",
+    "trigger_id",
+    "task_id",
+    "audit_id",
+    "candidate",
+    "eligible",
+    "unknown_width",
+    "action",
+    "reason",
+    "intent_tier",
+    "intent_score",
+    "bg_skip_reason",
+    "role",
+    "role_label",
+    "recommended_model",
+    "model",
+    "web_model",
+    "channel",
+    "status",
+    "result",
+    "policy_version",
+    "mode",
+)
+
+
+def _can_write_funnel_cache(t_dir: Path) -> bool:
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    try:
+        prod_dir = (
+            Path.home() / ".local" / "share" / "agy-gemini-bridge" / "telemetry"
+        ).resolve()
+        resolved = t_dir.expanduser().resolve()
+        return resolved != prod_dir and prod_dir not in resolved.parents
+    except OSError:
+        return False
+
+
+def _read_json_dict_safe(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        if not path.is_file():
+            return None
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _collect_funnel_file_stamps(
+    t_dir: Path, max_archives: int
+) -> Tuple[List[Tuple[str, str, int, int, int]], Dict[int, bool]]:
+    suffixes = [f".{k}" for k in range(max_archives, 0, -1)] + [""]
+    archive_exists = {k: False for k in range(1, max_archives + 1)}
+    stamps: List[Tuple[str, str, int, int, int]] = []
+    for suffix in suffixes:
+        fname = f"guard_funnel.jsonl{suffix}"
+        fpath = t_dir / fname
+        try:
+            st = fpath.stat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if suffix:
+            archive_exists[int(suffix[1:])] = True
+        mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+        stamps.append((fname, suffix, int(st.st_ino), int(st.st_size), mtime_ns))
+    return stamps, archive_exists
+
+
+def _parse_funnel_bytes_range(
+    fpath: Path,
+    start_offset: int,
+    *,
+    is_active: bool,
+) -> Tuple[List[Dict[str, Any]], int, bool, int, int, int]:
+    rows: List[Dict[str, Any]] = []
+    offset = start_offset
+    partial_tail = False
+    physical_complete = 0
+    parsed_events = 0
+    malformed_lines = 0
+    slim_keys = _FUNNEL_SLIM_KEYS
+    with open(fpath, "rb") as fh:
+        if start_offset > 0:
+            fh.seek(start_offset)
+        for raw_bytes in fh:
+            if not raw_bytes.strip():
+                if raw_bytes.endswith(b"\n"):
+                    offset += len(raw_bytes)
+                continue
+            raw_line = raw_bytes.decode("utf-8", errors="replace")
+            try:
+                item = json.loads(raw_line)
+            except json.JSONDecodeError:
+                if is_active and not raw_bytes.endswith(b"\n"):
+                    partial_tail = True
+                    break
+                physical_complete += 1
+                malformed_lines += 1
+                offset += len(raw_bytes)
+                continue
+            if not isinstance(item, dict):
+                physical_complete += 1
+                malformed_lines += 1
+                offset += len(raw_bytes)
+                continue
+            physical_complete += 1
+            parsed_events += 1
+            clean_item = _sanitize_obj(item) if _needs_line_sanitize(raw_line) else item
+            rows.append({k: clean_item[k] for k in slim_keys if k in clean_item})
+            offset += len(raw_bytes)
+    return rows, offset, partial_tail, physical_complete, parsed_events, malformed_lines
+
+
+def _build_file_partial_summary(rows: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+    gd = 0
+    elig = 0
+    nudge = 0
+    would_deny = 0
+    deny = 0
+    for ev in rows:
+        if ev.get("event") == "guard_decision":
+            gd += 1
+            if ev.get("eligible") is True:
+                elig += 1
+            act = ev.get("action")
+            if act == "nudge":
+                nudge += 1
+            elif act == "would_deny":
+                would_deny += 1
+            elif act == "deny":
+                deny += 1
+    return {
+        "events": len(rows),
+        "guard_decisions": gd,
+        "eligible": elig,
+        "nudges": nudge,
+        "would_deny": would_deny,
+        "deny": deny,
+    }
+
+
+def _next_episode_maturity_epoch(
+    v2_events: Sequence[Dict[str, Any]], now_epoch: float
+) -> Optional[float]:
+    started: Dict[Tuple[str, int], Optional[float]] = {}
+    collected: Set[Tuple[str, int]] = set()
+    for ev in v2_events:
+        ev_name = str(ev.get("event") or "").strip()
+        if ev_name not in ("bridge_started", "bridge_collected", "stop_audit"):
+            continue
+        raw_ep = ev.get("episode_id")
+        if raw_ep is None or isinstance(raw_ep, bool):
+            continue
+        try:
+            ep_key = (str(ev.get("workspace_hash") or "").strip(), int(raw_ep))
+        except (TypeError, ValueError):
+            continue
+        if ev_name == "bridge_collected":
+            collected.add(ep_key)
+        elif ev_name == "stop_audit":
+            if str(ev.get("result") or ev.get("status") or "").strip().lower() == "collected":
+                collected.add(ep_key)
+        elif ev_name == "bridge_started":
+            dt = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
+            ts_ep = dt.timestamp() if dt is not None else None
+            prev = started.get(ep_key)
+            if ep_key not in started or (ts_ep is not None and (prev is None or ts_ep < prev)):
+                started[ep_key] = ts_ep
+    earliest: Optional[float] = None
+    for ep_key, st_ep in started.items():
+        if ep_key in collected or st_ep is None:
+            continue
+        mat_ep = st_ep + BRIDGE_MATURE_SECONDS
+        if mat_ep > now_epoch and (earliest is None or mat_ep < earliest):
+            earliest = mat_ep
+    return earliest
+
+
+def _read_guard_funnel_cached(
+    t_dir: Path,
+    stamps: Sequence[Tuple[str, str, int, int, int]],
+    archive_exists: Dict[int, bool],
+    max_archives: int,
+    *,
+    window_days: int,
+    include_synthetic: bool,
+    ws_filter: Optional[str],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any], bool]:
+    rows_cache_path = t_dir / _FUNNEL_ROWS_CACHE_FILENAME
+    rows_cache = _read_json_dict_safe(rows_cache_path) if stamps else None
+    rows_files_raw = (
+        rows_cache.get("files")
+        if isinstance(rows_cache, dict)
+        and rows_cache.get("version") == _FUNNEL_CACHE_VERSION
+        and isinstance(rows_cache.get("files"), dict)
+        else {}
+    )
+    by_identity: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    for entry in rows_files_raw.values():
+        if (
+            isinstance(entry, dict)
+            and isinstance(entry.get("ino"), int)
+            and isinstance(entry.get("size"), int)
+            and isinstance(entry.get("mtime_ns"), int)
+            and isinstance(entry.get("offset"), int)
+            and isinstance(entry.get("rows"), list)
+        ):
+            ident = (entry["ino"], entry["size"], entry["mtime_ns"])
+            by_identity[ident] = entry
+
+    rows_dirty = False
+    new_rows_files: Dict[str, Dict[str, Any]] = {}
+    meta_files_summary: Dict[str, Dict[str, Any]] = {}
+
+    def _get_bounds(
+        fname: str,
+        fpath: Path,
+        ident: Tuple[int, int, int],
+        *,
+        incl_synth: bool,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        key = "sample_bounds_all" if incl_synth else "sample_bounds_nonsynth"
+        cand = new_rows_files.get(fname) or by_identity.get(ident)
+        if isinstance(cand, dict):
+            cached_b = cand.get(key)
+            if isinstance(cached_b, list) and len(cached_b) == 2:
+                return cached_b[0], cached_b[1]
+        b0, b1 = _sample_funnel_file_date_bounds(fpath, include_synthetic=incl_synth)
+        if isinstance(cand, dict):
+            cand[key] = [b0, b1]
+        return b0, b1
+
+    hint_cutoff: Optional[str] = None
+    if ws_filter is None and any(archive_exists.values()):
+        for fname, suffix, ino, size, mtime_ns in stamps:
+            if suffix == "":
+                first_d, last_d = _get_bounds(
+                    fname,
+                    t_dir / fname,
+                    (ino, size, mtime_ns),
+                    incl_synth=include_synthetic,
+                )
+                hint_anchor_str = (
+                    max(d for d in (first_d, last_d) if d)
+                    if (first_d or last_d)
+                    else None
+                )
+                if hint_anchor_str:
+                    try:
+                        hint_dt = datetime.strptime(hint_anchor_str, "%Y-%m-%d").date()
+                        hint_cutoff = (
+                            hint_dt - timedelta(days=window_days - 1)
+                        ).strftime("%Y-%m-%d")
+                    except ValueError:
+                        hint_cutoff = None
+                break
+
+    skip_before_date: Optional[str] = None
+    if hint_cutoff and _DATE_RE.match(hint_cutoff):
+        try:
+            c_dt = datetime.strptime(hint_cutoff, "%Y-%m-%d").date()
+            skip_before_date = (c_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+        except ValueError:
+            skip_before_date = None
+
+    has_archive_gap = any(
+        archive_exists[k] and not archive_exists[k - 1]
+        for k in range(2, max_archives + 1)
+    )
+
+    seen_event_ids: Set[str] = set()
+    deduped_events: List[Dict[str, Any]] = []
+    files_read: List[str] = []
+    skipped_older_archives: List[str] = []
+    earliest_skipped_date: Optional[str] = None
+    physical_lines = 0
+    parsed_events = 0
+    malformed_lines = 0
+    duplicate_event_ids = 0
+    partial_tail = False
+
+    for fname, suffix, ino, size, mtime_ns in stamps:
+        fpath = t_dir / fname
+        is_active = suffix == ""
+        ident = (ino, size, mtime_ns)
+
+        if not is_active and skip_before_date is not None:
+            first_d, last_d = _get_bounds(fname, fpath, ident, incl_synth=True)
+            if (
+                first_d is not None
+                and last_d is not None
+                and max(first_d, last_d) < skip_before_date
+            ):
+                skipped_older_archives.append(fname)
+                cand_min = min(first_d, last_d)
+                if earliest_skipped_date is None or cand_min < earliest_skipped_date:
+                    earliest_skipped_date = cand_min
+                cached_skip = by_identity.get(ident)
+                if cached_skip is not None:
+                    new_rows_files[fname] = cached_skip
+                continue
+
+        cached_exact = by_identity.get(ident)
+        if cached_exact is not None:
+            entry = cached_exact
+        else:
+            cached_name = rows_files_raw.get(fname)
+            can_append = (
+                isinstance(cached_name, dict)
+                and cached_name.get("ino") == ino
+                and isinstance(cached_name.get("offset"), int)
+                and isinstance(cached_name.get("size"), int)
+                and isinstance(cached_name.get("rows"), list)
+                and size >= int(cached_name["offset"])
+                and size >= int(cached_name["size"])
+                and (
+                    size > int(cached_name["size"])
+                    or mtime_ns == int(cached_name.get("mtime_ns", -1))
+                )
+            )
+            if can_append:
+                start_offset = int(cached_name["offset"])
+                (
+                    delta_rows,
+                    new_offset,
+                    new_ptail,
+                    delta_phys,
+                    delta_parsed,
+                    delta_malformed,
+                ) = _parse_funnel_bytes_range(fpath, start_offset, is_active=is_active)
+                file_rows = list(cached_name["rows"]) + delta_rows
+                phys_complete = int(cached_name.get("physical_lines_complete", 0)) + delta_phys
+                parsed_cnt = int(cached_name.get("parsed_events", 0)) + delta_parsed
+                malformed_cnt = int(cached_name.get("malformed_lines", 0)) + delta_malformed
+            else:
+                # SAFETY: Inode changed, truncated, or modified in-place -> rebuild from offset 0.
+                (
+                    file_rows,
+                    new_offset,
+                    new_ptail,
+                    phys_complete,
+                    parsed_cnt,
+                    malformed_cnt,
+                ) = _parse_funnel_bytes_range(fpath, 0, is_active=is_active)
+
+            b_all_0, b_all_1 = _sample_funnel_file_date_bounds(fpath, include_synthetic=True)
+            entry = {
+                "ino": ino,
+                "size": size,
+                "mtime_ns": mtime_ns,
+                "offset": new_offset,
+                "partial_tail": new_ptail,
+                "physical_lines_complete": phys_complete,
+                "parsed_events": parsed_cnt,
+                "malformed_lines": malformed_cnt,
+                "sample_bounds_all": [b_all_0, b_all_1],
+                "rows": file_rows,
+            }
+            if is_active:
+                b_ns_0, b_ns_1 = _sample_funnel_file_date_bounds(fpath, include_synthetic=False)
+                entry["sample_bounds_nonsynth"] = [b_ns_0, b_ns_1]
+            rows_dirty = True
+
+        new_rows_files[fname] = entry
+        file_ptail = bool(entry.get("partial_tail", False))
+        file_phys = int(entry.get("physical_lines_complete", 0)) + (1 if file_ptail else 0)
+        file_parsed = int(entry.get("parsed_events", 0))
+        file_malformed = int(entry.get("malformed_lines", 0))
+        bounds_all = entry.get("sample_bounds_all") or [None, None]
+        meta_files_summary[fname] = {
+            "ino": ino,
+            "size": size,
+            "mtime_ns": mtime_ns,
+            "offset": int(entry.get("offset", 0)),
+            "partial_tail": file_ptail,
+            "physical_lines": file_phys,
+            "parsed_events": file_parsed,
+            "malformed_lines": file_malformed,
+            "first_date": bounds_all[0],
+            "last_date": bounds_all[1],
+            "partial_summary": _build_file_partial_summary(entry["rows"]),
+        }
+
+        files_read.append(fname)
+        physical_lines += file_phys
+        parsed_events += file_parsed
+        malformed_lines += file_malformed
+        if file_ptail:
+            partial_tail = True
+
+        for ev in entry["rows"]:
+            eid = str(ev.get("event_id") or "").strip()
+            if eid:
+                if eid in seen_event_ids:
+                    duplicate_event_ids += 1
+                    continue
+                seen_event_ids.add(eid)
+            deduped_events.append(ev)
+
+    if set(new_rows_files.keys()) != set(rows_files_raw.keys()):
+        rows_dirty = True
+
+    read_meta = {
+        "files_read": files_read,
+        "skipped_older_archives": skipped_older_archives,
+        "earliest_skipped_date": earliest_skipped_date,
+        "physical_lines": physical_lines,
+        "parsed_events": parsed_events,
+        "malformed_lines": malformed_lines,
+        "duplicate_event_ids": duplicate_event_ids,
+        "partial_tail": partial_tail,
+        "max_archives": max_archives,
+        "has_archive_3": archive_exists.get(3, False),
+        "has_oldest_archive": archive_exists[max_archives],
+        "has_archive_gap": has_archive_gap,
+    }
+    return deduped_events, read_meta, {"files": new_rows_files, "meta_files": meta_files_summary}, rows_dirty
+
+
 def summarize_guard_funnel(
     telemetry_dir: Path,
     *,
@@ -2125,27 +2565,44 @@ def summarize_guard_funnel(
     window_days = max(1, int(days))
     ws_filter = workspace_hash.strip() if isinstance(workspace_hash, str) and workspace_hash.strip() else None
     now_utc = _utc_now_dt()
+    now_epoch = now_utc.timestamp()
 
-    hint_cutoff: Optional[str] = None
-    if ws_filter is None:
-        max_archives = _resolve_funnel_max_archives()
-        has_any_archive = any((t_dir / f"guard_funnel.jsonl.{k}").is_file() for k in range(1, max_archives + 1))
-        if has_any_archive:
-            active_path = t_dir / "guard_funnel.jsonl"
-            if active_path.is_file():
-                first_d, last_d = _sample_funnel_file_date_bounds(
-                    active_path,
-                    include_synthetic=include_synthetic,
-                )
-                hint_anchor_str = max(d for d in (first_d, last_d) if d) if (first_d or last_d) else None
-                if hint_anchor_str:
-                    try:
-                        hint_dt = datetime.strptime(hint_anchor_str, "%Y-%m-%d").date()
-                        hint_cutoff = (hint_dt - timedelta(days=window_days - 1)).strftime("%Y-%m-%d")
-                    except ValueError:
-                        hint_cutoff = None
+    max_archives = _resolve_funnel_max_archives()
+    stamps, archive_exists = _collect_funnel_file_stamps(t_dir, max_archives)
+    stamp_list = [[fn, ino, sz, mt] for fn, _suf, ino, sz, mt in stamps]
+    q_key = f"{window_days}|{1 if include_synthetic else 0}|{ws_filter or ''}"
+    meta_cache_path = t_dir / _FUNNEL_CACHE_FILENAME
+    meta_cache: Optional[Dict[str, Any]] = _read_json_dict_safe(meta_cache_path) if stamps else None
 
-    deduped_events, read_meta = _read_guard_funnel_files(t_dir, cutoff_date_str=hint_cutoff)
+    if (
+        stamps
+        and isinstance(meta_cache, dict)
+        and meta_cache.get("version") == _FUNNEL_CACHE_VERSION
+        and meta_cache.get("max_archives") == max_archives
+    ):
+        snap = (meta_cache.get("snapshots") or {}).get(q_key)
+        if (
+            isinstance(snap, dict)
+            and snap.get("file_stamps") == stamp_list
+            and isinstance(snap.get("summary"), dict)
+        ):
+            next_mat = snap.get("next_maturity_epoch")
+            mat_valid = next_mat is None or now_epoch < float(next_mat)
+            today_valid = (not snap.get("uses_local_today")) or (
+                snap.get("local_today") == _local_today_str()
+            )
+            if mat_valid and today_valid:
+                return snap["summary"]
+
+    deduped_events, read_meta, cache_bundle, rows_dirty = _read_guard_funnel_cached(
+        t_dir,
+        stamps,
+        archive_exists,
+        max_archives,
+        window_days=window_days,
+        include_synthetic=include_synthetic,
+        ws_filter=ws_filter,
+    )
 
     non_synth_events: List[Dict[str, Any]] = []
     synthetic_excluded = 0
@@ -2314,7 +2771,56 @@ def summarize_guard_funnel(
             now_utc=now_utc,
         ),
     }
-    return _sanitize_obj(result)
+    sanitized_result = _sanitize_obj(result)
+
+    if stamps and _can_write_funnel_cache(t_dir):
+        try:
+            if rows_dirty or not (t_dir / _FUNNEL_ROWS_CACHE_FILENAME).is_file():
+                _atomic_write_text(
+                    t_dir / _FUNNEL_ROWS_CACHE_FILENAME,
+                    json.dumps(
+                        {
+                            "version": _FUNNEL_CACHE_VERSION,
+                            "files": cache_bundle["files"],
+                        },
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ),
+                )
+            existing_snaps = (
+                dict(meta_cache.get("snapshots") or {})
+                if isinstance(meta_cache, dict)
+                and meta_cache.get("version") == _FUNNEL_CACHE_VERSION
+                and meta_cache.get("max_archives") == max_archives
+                and isinstance(meta_cache.get("snapshots"), dict)
+                else {}
+            )
+            existing_snaps[q_key] = {
+                "file_stamps": stamp_list,
+                "next_maturity_epoch": _next_episode_maturity_epoch(v2_events, now_epoch),
+                "uses_local_today": not bool(scoped_dates or file_dates),
+                "local_today": _local_today_str(),
+                "summary": sanitized_result,
+            }
+            while len(existing_snaps) > _FUNNEL_SNAPSHOT_LIMIT:
+                oldest_key = next(iter(existing_snaps))
+                if oldest_key != q_key:
+                    existing_snaps.pop(oldest_key, None)
+                else:
+                    break
+            _atomic_write_json(
+                meta_cache_path,
+                {
+                    "version": _FUNNEL_CACHE_VERSION,
+                    "max_archives": max_archives,
+                    "files": cache_bundle["meta_files"],
+                    "snapshots": existing_snaps,
+                },
+            )
+        except OSError:
+            return sanitized_result
+
+    return sanitized_result
 
 
 def compute_usage_report(

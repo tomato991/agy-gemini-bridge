@@ -29,11 +29,11 @@ if _THIS_DIR not in sys.path:
 import analytics  # noqa: E402
 import autopilot  # noqa: E402
 
-GUARD_OPS_VERSION = "3.0.0"
+GUARD_OPS_VERSION = "3.1.0"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
-DEFAULT_FUNNEL_MAX_BYTES = 15 * 1024 * 1024
-DEFAULT_FUNNEL_MAX_ARCHIVES = 5
+DEFAULT_FUNNEL_MAX_BYTES = analytics.DEFAULT_FUNNEL_MAX_BYTES
+DEFAULT_FUNNEL_MAX_ARCHIVES = analytics.DEFAULT_FUNNEL_MAX_ARCHIVES
 ENV_CACHE_TTL_SECONDS = 120
 VALID_MODES = ("off", "shadow", "advisory", "hybrid", "enforce")
 DEFAULT_MODE = "shadow"
@@ -68,28 +68,8 @@ def guard_cache_dir() -> Path:
     return _home_dir() / ".cache" / "agy-guard"
 
 
-def _resolve_funnel_max_bytes() -> int:
-    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_BYTES", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val > 0:
-                return val
-        except ValueError:
-            pass
-    return DEFAULT_FUNNEL_MAX_BYTES
-
-
-def _resolve_funnel_max_archives() -> int:
-    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_ARCHIVES", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val >= 1:
-                return val
-        except ValueError:
-            pass
-    return DEFAULT_FUNNEL_MAX_ARCHIVES
+_resolve_funnel_max_bytes = analytics._resolve_funnel_max_bytes
+_resolve_funnel_max_archives = analytics._resolve_funnel_max_archives
 
 
 def compute_workspace_hash(workspace_path: Optional[str] = None) -> str:
