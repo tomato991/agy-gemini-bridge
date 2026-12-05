@@ -69,7 +69,7 @@ try:
 except ImportError:
     prompt_presets = None  # type: ignore[assignment]
 
-BRIDGE_VERSION = "3.0.0"
+BRIDGE_VERSION = "3.1.0"
 
 SNAPSHOT_EXCLUDED_DIRS = frozenset({
     ".git",
@@ -159,7 +159,7 @@ GEM_IDLE_PLACEHOLDERS = {
     "05_CONTEXT_EXTRA.txt": "(idle - no extra context attached)\n",
 }
 
-PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v3.0.0)
+PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v3.1.0)
 
 This directory is the shared 7-folder relay bus between local Antigravity (AGY)
 and Gemini web / Gem / local sentinel execution pools.
@@ -6813,11 +6813,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_land.add_argument("--dry-run", action="store_true", default=False, help="Preview merge plan without modifying target repository")
     p_land.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
 
+    p_lint = sub.add_parser("lint", parents=[common], help="Run structural invariant checks (prose budgets, shim cap, hygiene, imports, schemas, version lockstep)")
+    p_lint.add_argument("--repo", default=str(Path(__file__).resolve().parent), help="Target repository root")
+    p_lint.add_argument("--skip-version-lockstep", action="store_true", default=False, help="Skip cross-module version lockstep check")
+    p_lint.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
+
+    p_eval_ctx = sub.add_parser("eval-context", parents=[common], help="Run Poteto 4-step context inventory, leak audit, and blinded ablation")
+    p_eval_ctx.add_argument("--repo", default=str(Path(__file__).resolve().parent), help="Target repository root")
+    p_eval_ctx.add_argument("--replicates", type=int, default=3, help="Replicates per condition (default: 3)")
+    p_eval_ctx.add_argument("--prune-delta", type=float, default=2.0, help="Pre-registered prune delta (default: 2.0)")
+    p_eval_ctx.add_argument("--baseline-ref", default="HEAD~1", help="Git ref for legacy unpruned prose baseline")
+    p_eval_ctx.add_argument("--seed", type=int, default=42, help="Random seed for blind ID assignment")
+    p_eval_ctx.add_argument("--out-md", default=None, help="Optional Markdown scorecard output path")
+    p_eval_ctx.add_argument("--out-json", default=None, help="Optional JSON report output path")
+    p_eval_ctx.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
+
     return parser
 
 
 def _dispatch_lazy_cmd(module_name: str, func_name: str, args: argparse.Namespace) -> Any:
-    """Lazily import a v3.0.0 CLI handler module and invoke its entrypoint."""
+    """Lazily import a CLI handler module and invoke its entrypoint."""
     try:
         mod = importlib.import_module(module_name)
     except ImportError as exc:
@@ -6847,6 +6862,14 @@ def cmd_factory(args: argparse.Namespace) -> Any:
 
 def cmd_land(args: argparse.Namespace) -> Any:
     return _dispatch_lazy_cmd("patch_factory", "cmd_land", args)
+
+
+def cmd_lint(args: argparse.Namespace) -> Any:
+    return _dispatch_lazy_cmd("bridge_lint", "cmd_lint", args)
+
+
+def cmd_eval_context(args: argparse.Namespace) -> Any:
+    return _dispatch_lazy_cmd("eval_context_ablation", "cmd_eval_context", args)
 
 
 def cmd_dx(args: argparse.Namespace) -> Any:
@@ -6912,6 +6935,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "patch-apply": cmd_patch_apply,
         "factory": cmd_factory,
         "land": cmd_land,
+        "lint": cmd_lint,
+        "eval-context": cmd_eval_context,
         "mount": cmd_mount,
         "umount": cmd_umount,
     }

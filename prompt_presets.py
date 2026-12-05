@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lauren Tan (@poteto) Wish-Driven Prompt Harness for agy-gemini-bridge v3.0.0.
+"""Lauren Tan (@poteto) Wish-Driven Prompt Harness for agy-gemini-bridge v3.1.0.
 
 Implements Inverse Pyramid wish presets, a ~78-token strict output contract,
 conversational filler stripping outside code fences, structured re-ingestion

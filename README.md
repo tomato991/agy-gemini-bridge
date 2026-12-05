@@ -1,6 +1,6 @@
 # agy-gemini-bridge
 
-[![Release](https://img.shields.io/badge/release-v3.0.0-blue.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v3.1.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB.svg)](https://www.python.org/)
 [![Platform: Linux | macOS](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)](#reference)
@@ -19,7 +19,13 @@ Reading large files, exploring repositories, or running long RFC iterations insi
 - **Execution Quota (AGY CLI / IDE)**: Surgical edits (`agy-fast-cli`), targeted unit tests, and Git commits.
 - **Context & Reasoning Quota (Multi-Pool Gemini Router: Local `:11435` / Multi-Account Web Gemini / Opt-In HTTP API)**: Whole-repo ingestion, multi-doc planning, blind audits, Deep Research, Canvas drafting, CSV/log analysis, and everyday Q&A — returning only a condensed `03_ARCHIVE/<taskId>/<taskId>.result.md` summary (further compacted on AGY re-ingestion via Poteto-Mode).
 
-### What's New in v3.0.0: Zero-Restart Hot-MCP, Transport Hardening & Parallel Patch Factory
+### What's New in v3.1.0: Poteto Context Diet, Structural Linter, Hot-Path Speedup & Edge-Case Hardening
+
+- **Poteto 4-Step Context Audit & Structural Enforcement (`bridge_lint.py`, `eval_context_ablation.py`, `>=60%` Prose Pruning)**: Pruned resident and reference agent-facing prose by `>60%` (`AGENTS.md` `5.2 KB -> <=1.5 KB`, `SKILL.md` `11.2 KB -> <=3.2 KB`, `MANUAL.md` `37.1 KB -> <=13.5 KB`, `WEB_GEMINI_SETUP_AND_PLAYBOOK.md` `33.3 KB -> <=11.5 KB` English-only) while adding `agy-bridge lint` (7 mechanical invariants: prose byte budgets, `<=120`-LOC `mcp_shim.py`, public repo hygiene, fast-import AST checks, plugin schemas, airgap policy, version lockstep) and `agy-bridge eval-context` (blinded 3-condition ablation & transcript leak audit).
+- **10x-100x Hot-Path Performance (`analytics.py`, `fast_cli.py`, `agy_guard.py`)**: Incremental inode/size/mtime/offset funnel caching (`.guard_funnel_cache.v1.json`) with rotation safety, zero-heavy-import `fast_cli.py` dispatch, and lazy regex compilation (`_LazyRegex`) + early-exit fast-path in `agy_guard.py`.
+- **Transport, Hot-MCP & Patch-Factory Edge-Case Hardening (`web_relay.py`, `relay_daemon.py`, `mcp_shim.py`, `upgrade_ops.py`, `network_profile.py`, `patch_applier.py`, `patch_factory.py`)**: `35.0s` Gemini readiness with one-time soft-reload recovery & structured DOM diagnostics, macOS `<=103`-byte `AF_UNIX` socket fallback with `0o600` perms, partial `Content-Length` pipe read loop, exact UTF-16 surrogate counting, CRLF/BOM preservation, symlink-parent containment, `task_id` ref-injection validation, and guaranteed `try/finally` worktree cleanup.
+
+### Previous Release Highlights (`v3.0.0`): Zero-Restart Hot-MCP, Transport Hardening & Parallel Patch Factory
 
 - **Zero-Restart Hot-MCP & XDG/Symlink Deploy (`mcp_shim.py`, `mcp_worker.py`, `upgrade_ops.py`)**: A frozen `<= 120`-LOC `mcp_shim.py` keeps the AGY `stdio` MCP handshake alive across worker upgrades over per-epoch Unix sockets (`epoch_<id>.sock`), enforces safe-read vs fail-closed mutating EOF fuses (`-32098`), emits `notifications/tools/list_changed` on epoch flips, and pairs with `./install.sh --symlink` + `agy-bridge upgrade [--dry-run] [--skip-pull]` (staged `py_compile`/smoke pre-gate with automatic `PREV_HEAD` rollback).
 - **Transport Hardening (`network_profile.py`, `web_relay.py`, `relay_daemon.py`)**: Unifies Chromium and HTTPS reachability proxy routing while always enforcing `--disable-quic`, injects isolated page-context `ClipboardEvent('paste')` up to `85,000` UTF-16 chars / `96 KiB` UTF-8 with fail-closed `AGY_EOF` canary verification, and consolidates multi-file text uploads into a single `.txt` bundle with `12.0s` stall fallback.
@@ -268,6 +274,8 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
 | `doctor` | DX & Setup | Strictly read-only diagnostics: Python, `PATH`, version lockstep, stale MCPs, `guard.json`, slot pool (`busy=X/6, heavy=Y/4`), channels, Gemini HTTPS (`--offline`, `--workspace`, `--timeout`, `--cdp-url`, `--json`) |
 | `run` / `ask` | Fast Path | Single-process offload (`ask` is an ergonomic alias): `agy-bridge run "Prompt" [--project .] [--files ...]` (`--title`, `--type`, `--diff`, `--from-brain`, `--model`, `--thinking`, `--mode`, `--transport`, `--preset`, `--compact` / `--no-compact`, `--no-cache`, `--account-url`, `--full-stdout`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
 | `presets` | Poteto-Mode | List the 6 wish-driven prompt presets (`wish-plan`, `wish-audit`, `wish-implement`, `wish-debug`, `wish-compress`, `wish-patch`) (`--json`) |
+| `lint` | Context Audit | Enforce 7 structural invariants (prose byte budgets, `mcp_shim.py` cap, hygiene, fast imports, schemas, airgap policy, version lockstep) (`--skip-version-lockstep`, `--json`) |
+| `eval-context` | Context Audit | Run Poteto 4-step inventory, transcript leak audit, and blinded 3-condition context ablation (`--replicates`, `--prune-delta`, `--out-md`, `--out-json`, `--json`) |
 | `upgrade` | Hot-MCP Ops | Staged `git pull --ff-only`, pre-gate checks, per-epoch UDS worker hot-swap & rollback (`--dry-run`, `--skip-pull`, `--json`) |
 | `patch-apply` | Patch Factory | Apply `AGY_PATCH_V1` anchored patch deterministically with anti-lazy-elision gate (`<patch_file_or_dash>`, `--repo`, `--base`, `--dry-run`, `--json`) |
 | `factory` | Patch Factory | Run isolated worktree compile-repair + Octopus pre-merge gate into `refs/bridge/verified/<id>` (`--spec`, `--repo`, `--dry-run`, `--json`) |
@@ -401,7 +409,8 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
 | `analytics.py` / `usage_report.py` | Token attribution, fast PII-screened funnel aggregation (`90 MiB`), slot metrics, Zero-CDN HTML & `bridge-usage` reporting |
 | `sanitizer.py` / `github_mcp.py` / `brain_handoff.py` | Secret/path redaction, GitHub MCP readiness & PR writeback, `<= 24 KiB` Antigravity `HANDOFF.md` extractor |
 | `plugins/agy-gemini-bridge/` | AGY `plugin.json`, `hooks.json`, `mcp_config.json`, `rules/AGENTS.md`, `/bridge` & `/bridge-usage` skills, `agy_guard.py`, `mcp_server.py` |
-| `skills/`, `systemd/`, `assets/`, `bin/`, `conftest.py`, `test_*.py` | Standalone `SKILL.md`/`MANUAL.md`, Linux user units, SVG diagrams, CLI wrappers, pytest telemetry isolation, `319` offline tests |
+| `bridge_lint.py` / `eval_context_ablation.py` | Structural invariant linter (`agy-bridge lint`) and blinded 3-condition context ablation & leak evaluator (`agy-bridge eval-context`) |
+| `skills/`, `systemd/`, `assets/`, `bin/`, `conftest.py`, `test_*.py` | Standalone `SKILL.md`/`MANUAL.md`, Linux user units, SVG diagrams, CLI wrappers, pytest telemetry isolation, offline test suites |
 
 ```bash
 pytest -q                                                # Full offline suite (with conftest.py telemetry isolation)
