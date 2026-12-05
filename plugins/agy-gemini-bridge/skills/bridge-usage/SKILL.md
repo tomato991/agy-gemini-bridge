@@ -1,19 +1,15 @@
 ---
 name: bridge-usage
 description: >-
-  Display AGY-Gemini Bridge usage telemetry right inside AGY CLI (parallel to /usage):
-  invocation counts, Bridge tokens consumed (Web Gemini vs Local :11435), AGY net tokens saved (1x/4x),
-  latency percentiles, and AGY auto-trigger & background-dispatch funnel conversion rates.
+  Display AGY-Gemini Bridge usage telemetry inside AGY CLI (invocations,
+  Bridge tokens, AGY net tokens saved, latency percentiles, and guard funnel).
 ---
 
-# `/bridge-usage` — Bridge Token & Auto-Trigger Telemetry
+# `/bridge-usage` — Bridge Telemetry (v3.1.0)
 
-Immediately call `mcp_agy-gemini-bridge_bridge_usage`:
+Call `mcp_agy-gemini-bridge_bridge_usage`:
 - Default: `days=14`, `format="summary"`.
-- If the user passes `today`, set `today=true`.
-- If the user passes a day count (e.g., `30`, `30d`, `all`), map to `days` (`0` for all-time).
-- If the user passes `json`, set `format="json"`.
-- If the user asks to include smoke/test events, set `include_synthetic=true`.
-- If the user specifies a model or channel, pass `model` or `channel`.
+- Map `today` -> `today=true`; day counts (`30`, `all`) -> `days` (`0` for all-time).
+- Map `json` -> `format="json"`; smoke audit -> `include_synthetic=true`; optional `model`/`channel`.
 
-Present the returned telemetry cleanly without inventing numbers.
+Report returned telemetry verbatim without inventing numbers.

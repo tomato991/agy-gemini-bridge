@@ -2,6 +2,23 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [3.1.0] - 2026-12-05
+
+### Added
+- **Poteto 4-Step Context Audit & Structural Enforcement (`bridge_lint.py`, `eval_context_ablation.py`, `bridge.py`)**:
+  - Added `bridge_lint.py` (`agy-bridge lint [--json] [--skip-version-lockstep]`) mechanically enforcing 7 invariants: `prose_byte_budgets`, `mcp_shim_cap` (`<= 120` lines, valid AST, zero heavy imports), `public_repo_hygiene` (`CJK_HITS=0`, `EMOJI_HITS=0`, `HOST_HITS=0`), `fast_import_hygiene`, `plugin_schema_integrity`, `airgap_policy_contract`, and `version_lockstep`.
+  - Added `eval_context_ablation.py` (`agy-bridge eval-context`) implementing `inventory_agent_text()`, `audit_transcript_leaks()`, and `run_blinded_ablation()` with pre-registered prune threshold, randomized blind IDs, stripped identifiers, and Markdown/JSON scorecards.
+- **Hot-Path Performance (`analytics.py`, `fast_cli.py`, `agy_guard.py`)**:
+  - Incremental rotation-safe funnel caching (`.guard_funnel_cache.v1.json`) keyed by `(st_ino, st_size, st_mtime_ns, offset)`, lightweight `fast_cli.py` subcommand dispatch without importing `bridge.py`, and `_LazyRegex` + early-exit fast-path in `agy_guard.py`.
+- **Edge-Case & Diet Hardening (`web_relay.py`, `relay_daemon.py`, `mcp_shim.py`, `mcp_worker.py`, `upgrade_ops.py`, `network_profile.py`, `patch_applier.py`, `patch_factory.py`)**:
+  - `35.0s` Gemini readiness with one-time reload recovery & structured DOM diagnostics, `<= 103`-byte macOS `AF_UNIX` `safe_uds_sock_path` with `0o600` socket perms, exact `Content-Length` pipe reads in `mcp_shim.py`, UTF-16 surrogate unit counting, CRLF/BOM preservation, symlink-parent containment, `task_id` validation, and `try/finally` worktree cleanup.
+
+### Changed
+- **>= 60% Agent-Facing Prose Pruning**:
+  - Pruned `plugins/agy-gemini-bridge/rules/AGENTS.md` (`5,202 B -> <= 1,500 B`), `skills/agy-gemini-bridge/SKILL.md` (`11,203 B -> <= 3,200 B`), `plugins/agy-gemini-bridge/skills/bridge/SKILL.md` (`3,735 B -> <= 1,600 B`), `skills/agy-gemini-bridge/references/MANUAL.md` (`37,126 B -> <= 13,500 B`), and `WEB_GEMINI_SETUP_AND_PLAYBOOK.md` (`33,344 B -> <= 11,500 B`, translated to English-only).
+- **Version Lockstep (`3.1.0`)**:
+  - Synchronized `3.1.0` across `bridge.py`, `autopilot.py`, `pool_router.py`, `prompt_presets.py`, `plugins/agy-gemini-bridge/plugin.json`, rules, skills, `README.md`, `CHANGELOG.md`, and `assets/*.svg`.
+
 ## [3.0.0] - 2026-12-05
 
 ### Added

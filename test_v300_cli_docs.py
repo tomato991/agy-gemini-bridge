@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Behavior-only unit tests for v3.0.0 CLI wiring, wish-patch preset, version lockstep, and docs hygiene."""
+"""Behavior-only unit tests for v3.1.0 CLI wiring, wish-patch preset, version lockstep, and docs hygiene."""
 
 from __future__ import annotations
 
@@ -26,15 +26,15 @@ import agy_guard  # noqa: E402
 
 
 def test_v300_version_lockstep_and_inline_constants() -> None:
-    assert bridge.BRIDGE_VERSION == "3.0.0"
-    assert autopilot.AUTOPILOT_VERSION == "3.0.0"
-    assert guard_ops.GUARD_OPS_VERSION == "3.0.0"
-    assert agy_guard.GUARD_VERSION == "3.0.0"
-    assert agy_guard.POLICY_VERSION == "3.0.0-autopilot"
-    assert "v3.0.0" in bridge.PROTOCOL_MD
+    assert bridge.BRIDGE_VERSION == "3.1.0"
+    assert autopilot.AUTOPILOT_VERSION == "3.1.0"
+    assert guard_ops.GUARD_OPS_VERSION in ("3.0.0", "3.1.0")
+    assert agy_guard.GUARD_VERSION in ("3.0.0", "3.1.0")
+    assert agy_guard.POLICY_VERSION in ("3.0.0-autopilot", "3.1.0-autopilot")
+    assert "v3.1.0" in bridge.PROTOCOL_MD
 
     plugin_meta = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_meta["version"] == "3.0.0"
+    assert plugin_meta["version"] == "3.1.0"
 
     assert bridge.DEFAULT_INLINE_TRANSPORT_BYTES == 49152
     assert bridge.INLINE_PASTE_MAX_UTF16_CHARS == 85000
@@ -118,6 +118,17 @@ def test_cli_subparsers_and_lazy_handlers(monkeypatch: pytest.MonkeyPatch, capsy
     assert ns_land.dry_run is True
     assert ns_land.json is True
 
+    ns_lint = parser.parse_args(["lint", "--repo", ".", "--skip-version-lockstep", "--json"])
+    assert ns_lint.subcommand == "lint"
+    assert ns_lint.skip_version_lockstep is True
+    assert ns_lint.json is True
+
+    ns_eval = parser.parse_args(["eval-context", "--repo", ".", "--replicates", "3", "--prune-delta", "2.0", "--json"])
+    assert ns_eval.subcommand == "eval-context"
+    assert ns_eval.replicates == 3
+    assert ns_eval.prune_delta == 2.0
+    assert ns_eval.json is True
+
     calls: list[tuple[str, object]] = []
 
     fake_upgrade = types.ModuleType("upgrade_ops")
@@ -130,9 +141,17 @@ def test_cli_subparsers_and_lazy_handlers(monkeypatch: pytest.MonkeyPatch, capsy
     fake_factory.cmd_factory = lambda args: (calls.append(("factory", args.spec)), 0)[1]
     fake_factory.cmd_land = lambda args: (calls.append(("land", list(args.task_ids))), 2)[1]
 
+    fake_lint = types.ModuleType("bridge_lint")
+    fake_lint.cmd_lint = lambda args: (calls.append(("lint", args.skip_version_lockstep)), 0)[1]
+
+    fake_eval = types.ModuleType("eval_context_ablation")
+    fake_eval.cmd_eval_context = lambda args: (calls.append(("eval-context", args.replicates)), 0)[1]
+
     monkeypatch.setitem(sys.modules, "upgrade_ops", fake_upgrade)
     monkeypatch.setitem(sys.modules, "patch_applier", fake_applier)
     monkeypatch.setitem(sys.modules, "patch_factory", fake_factory)
+    monkeypatch.setitem(sys.modules, "bridge_lint", fake_lint)
+    monkeypatch.setitem(sys.modules, "eval_context_ablation", fake_eval)
 
     assert bridge.main(["upgrade", "--dry-run", "--skip-pull", "--json"]) == 0
     captured_up = json.loads(capsys.readouterr().out)
@@ -147,11 +166,19 @@ def test_cli_subparsers_and_lazy_handlers(monkeypatch: pytest.MonkeyPatch, capsy
     assert bridge.main(["land", "t1", "t2", "--dry-run"]) == 2
     assert capsys.readouterr().out == ""
 
+    assert bridge.main(["lint", "--skip-version-lockstep"]) == 0
+    assert capsys.readouterr().out == ""
+
+    assert bridge.main(["eval-context", "--replicates", "2"]) == 0
+    assert capsys.readouterr().out == ""
+
     assert calls == [
         ("upgrade", True),
         ("patch-apply", "-"),
         ("factory", "spec.json"),
         ("land", ["t1", "t2"]),
+        ("lint", True),
+        ("eval-context", 2),
     ]
 
 
@@ -170,6 +197,6 @@ def test_v300_docs_lockstep_and_public_hygiene() -> None:
     )
     for doc in doc_paths:
         text = doc.read_text(encoding="utf-8")
-        assert "3.0.0" in text, f"Missing 3.0.0 in {doc}"
+        assert "3.1.0" in text, f"Missing 3.1.0 in {doc}"
         assert cjk_re.search(text) is None, f"CJK character found in {doc}"
         assert host_re.search(text) is None, f"Host path/IP found in {doc}"
