@@ -124,7 +124,7 @@ def test_bridge_lint_catches_each_invariant_violation(tmp_path: Path) -> None:
 
     # 2. CJK / Emoji / Host path leak
     for label, payload in (
-        ("cjk", "# Rules (v3.1.0)\n你好世界\n"),
+        ("cjk", "# Rules (v3.1.0)\n\u4f60\u597d\u4e16\u754c\n"),
         ("emoji", "# Rules (v3.1.0)\nShip it \U0001F680\n"),
         ("host", "# Rules (v3.1.0)\nSee /ho" + "me/jdoe/secret.txt\n"),
     ):

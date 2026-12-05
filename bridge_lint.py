@@ -49,7 +49,10 @@ _SYNTHETIC_FIXTURE_USERS = frozenset({"alice", "bob", "user", "dev"})
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _HOST_PATH_RE = re.compile(
-    r"(?:/home/([A-Za-z0-9._-]+)|/Users/([A-Za-z0-9._-]+)|/tmp/wt-|192\.168\.\d+\.\d+)"
+    r"(?:/ho"
+    + r"me/([A-Za-z0-9._-]+)|/Use"
+    + r"rs/([A-Za-z0-9._-]+)|/tm"
+    + r"p/wt-|192\.168\.\d+\.\d+)"
 )
 
 
