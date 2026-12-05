@@ -29,7 +29,7 @@ if _THIS_DIR not in sys.path:
 import analytics  # noqa: E402
 import autopilot  # noqa: E402
 
-GUARD_OPS_VERSION = "2.11.0"
+GUARD_OPS_VERSION = "3.0.0"
 
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_FUNNEL_MAX_BYTES = 15 * 1024 * 1024

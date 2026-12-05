@@ -6,7 +6,7 @@ description: >-
   translating/summarizing, principle explanations, code review) AND heavy reading
   (>=3 large files >300 lines), repo-wide architecture exploration, blind code
   audits, external Deep Research, Python-sandbox data analysis, Canvas design/
-  content drafting, and daily intelligence. Offloads via agy-bridge (v2.11.0) Multi-Pool Router
+  content drafting, and daily intelligence. Offloads via agy-bridge (v3.0.0) Zero-Restart Hot-MCP & Multi-Pool Router
   (local :11435 fast-path, multi-account Web /u/{i}/app rotation & model cascade, opt-in HTTP API)
   or Warm Tab Pool (`run`/`ask`/`fanout`/`presets`/`pools`), 06_GEM_SLOTS Gem +
   pull-doc / submit --clipboard / browser-harness or cdp / ego-browser,
@@ -15,7 +15,7 @@ description: >-
   `bridge-usage` / `agy-bridge usage`.
 ---
 
-# AGY <-> Gemini Bridge Skill (`agy-gemini-bridge`, v2.11.0 Multi-Pool Router & Poteto-Mode)
+# AGY <-> Gemini Bridge Skill (`agy-gemini-bridge`, v3.0.0 Hot-MCP, Transport Hardening & Patch Factory)
 
 Use this skill via **`/agy-gemini-bridge`** OR **`/bridge`** (and **`/bridge-usage`**) right inside AGY CLI to control persistent **Background Autopilot** and keep AGY CLI quota lean by automatically offloading **both everyday cognitive/research/writing conversations** and **heavy repo/document tasks** (`< 100K/step`) to Web Gemini or local `:11435`.
 
@@ -197,7 +197,7 @@ Optional flags: `--extra-context <file_path>`, `--max-snapshot-kb <N>`, `--force
 
 #### `--mode auto` Route & Launch Guards
 
-In `v2.11.0`, `pool_router.py` and `select_auto_mode()` combine Multi-Pool Routing (Local `:11435` fast-path for eligible short tasks when `local_llm_auto=true` -> Web Gemini multi-account `/u/{i}/app` rotation -> opt-in `http-api` -> `bundle`) with existing-Chrome-first `browser_policy`:
+In `v3.0.0`, `pool_router.py` and `select_auto_mode()` combine Multi-Pool Routing (Local `:11435` fast-path for eligible short tasks when `local_llm_auto=true` -> Web Gemini multi-account `/u/{i}/app` rotation -> opt-in `http-api` -> `bundle`), `--disable-quic` + `<=85k` synthetic paste + `AGY_EOF` canary transport (`network_profile.py`), and existing-Chrome-first `browser_policy`:
 
 1. `browser-harness` when usable (`daemon_alive` or `chrome_running`, even before `browser_ready`);
 2. `cdp` when Playwright is installed and a reusable endpoint is reachable;
@@ -225,9 +225,9 @@ agy-bridge relay --task-id <taskId> --mode auto \
 
 #### Relay Flag Quick Reference
 
-| Flag | v2.11.0 behavior |
+| Flag | v3.0.0 behavior |
 | :--- | :--- |
-| `--preset <name>` | Apply Poteto-Mode wish preset (`wish-plan`, `wish-audit`, `wish-implement`, `wish-debug`, `wish-compress`). |
+| `--preset <name>` | Apply Poteto-Mode wish preset (`wish-plan`, `wish-audit`, `wish-implement`, `wish-debug`, `wish-compress`, `wish-patch`). |
 | `--compact` / `--no-compact` | Enforce or disable the `~78`-token `OUTPUT CONTRACT (STRICT):` footer. |
 | `--account-url <url>` | Pin an explicit Web Gemini account URL (e.g. `https://gemini.google.com/u/1/app`). |
 | `--full-stdout` | Emit full uncompacted result on stdout (bypass `reingest_mode` digest compaction). |
@@ -243,7 +243,10 @@ agy-bridge relay --task-id <taskId> --mode auto \
 | `--transport <compat|auto|inline|bundle|github-mcp>` | Select data-plane transport (`inline` for `<= 48 KiB` `all-inline` zero-upload, `bundle` / `hybrid-single-bundle` for merged upload, `github-mcp` for pinned GitHub MCP exploration/writeback). |
 | `--writeback <dom|github>` | For `github-mcp`: `dom` (fastest read-only Markdown return) or `github` (isolated `agy-bridge/<taskId>` branch + Draft PR, never `main`). |
 
-### v2.11.0 Fast Path, Multi-Pool Router, Poteto-Mode & 3-Tier Pre-Dispatch (`run` / `presets` / `pools` / `fanout` / `daemon` / `github-mcp`)
+### v3.0.0 Hot-MCP, Transport Hardening, Patch Factory, Multi-Pool & 3-Tier Pre-Dispatch (`upgrade` / `patch-apply` / `factory` / `land` / `run` / `presets` / `pools`)
+
+- **Zero-Restart Hot-MCP & `agy-bridge upgrade`**: `plugins/agy-gemini-bridge/scripts/mcp_shim.py` (`<= 120` LOC) keeps AGY CLI's `stdio` MCP handshake alive across worker hot-swaps via per-epoch Unix sockets (`mcp_worker.py`), emits `notifications/tools/list_changed` on epoch flips, and fails closed (`-32098`) on mutating worker EOF. Run `agy-bridge upgrade [--dry-run] [--skip-pull] [--json]` to pull, run pre-gates, boot a new epoch socket, flip `active_epoch.json`, and gracefully drain the prior worker via `SIGUSR1`.
+- **Dual-End Git Co-Maintenance (`agy-bridge patch-apply`, `factory`, `land`)**: Pair `--preset wish-patch` (`AGY_PATCH_V1` zero-escape anchored diffs) with `agy-bridge patch-apply <file_or_dash> [--repo .] [--base <sha>]` (anti-lazy-elision gate + 3-tier exact/AST/3-way merge), `agy-bridge factory --spec <json>` (`.agy-bridge-policy.toml` private-remote protection + 6 routing gates + detached worktree compile-repair + Octopus pre-merge into `refs/bridge/verified/<id>`), and `agy-bridge land <task_ids...> [--verify-cmd ...]`.
 
 - **Single-process fast path (`agy-bridge run` / `ask`), `presets`, and `pools`**: Accepts an optional positional prompt (`agy-bridge run "Explain this repo" --project .`, auto-generating `--title` when omitted) and runs locally without requiring `rclone` unless `--remote` / `--with-drive` is configured. Combines sanitize + multi-pool route + relay + collect + scoped `00_STATE/LEASES/<taskId>.json` + isolated `04_SNAPSHOTS/_tasks/<taskId>/<repo>/` snapshots in one process. Inlines payloads `<= 48 KiB` (`AGY_BRIDGE_INLINE_BYTES=49152`, `all-inline`) or uses `hybrid-single-bundle` (inlining small text files `<= 16 KiB` and merging larger text into one upload), supports Poteto-Mode `--preset` / `--compact` / `--full-stdout` (`agy-bridge presets` lists presets), and inspects pool readiness via `agy-bridge pools` (`bridge_autopilot(action="pools")`):
 ```bash
@@ -296,7 +299,7 @@ agy-bridge stats
 ```
 - `agy-bridge-telemetry.timer` (`systemd --user`, every 30 min) runs `agy-bridge analytics --refresh` to update `telemetry/latest_report.{json,md}`, `telemetry/x_publish_draft.md`, and the Zero-CDN HTML dashboard (`http://127.0.0.1:8791/agy_bridge_analytics_latest.html` when served locally).
 - Pass `--include-synthetic` (or set `AGY_BRIDGE_SYNTHETIC=1` for synthetic runs) only when explicitly auditing synthetic test runs.
-- **Guard rollout, `hybrid` mode, funnel & scope (`v2.11.0`)**: Run `./install.sh` (or `agy-bridge setup` / `agy-bridge guard install`) once to link `plugins/agy-gemini-bridge` + `skills/agy-gemini-bridge` and initialize `~/.config/agy-gemini-bridge/guard.json` in `advisory` mode with safe `browser_policy`, `existing_attached_bg_dispatch=false`, `local_llm_auto=true`, `compact_output_default=true`, `reingest_mode="structured_digest"`, `predispatch_tiers=["everyday","research","heavy_explicit"]`, and `6`-slot / `4`-heavy / `12`-bg-job concurrency defaults, then run `agy-bridge doctor` and restart or resume the session (`agy -r <id>`). Switch anytime to `hybrid` mode (`agy-bridge guard mode hybrid` / `/bridge hybrid` / `bridge_autopilot(action="hybrid")`) for non-blocking prompt nudges combined with strict `PreToolUse` hard-blocking above `3` large files or `2,000` lines / `100 KiB` (plus `0.5x` soft-budget tracking for `>= 8 KiB` search/command outputs). Guard decisions use the v2.11.0 Smart Trigger Engine (covering pasted stacktraces/CI logs, PR diff reviews, engineering test/script drafting, `>= 2`-file `local_multi_doc`, and zero `everyday` -> `heavy` siphoning), `900s` TTL auto-expiry on `in_progress` locks, `90 MiB` (`6 x 15 MiB`) rotated funnel capacity with unified `.guard_funnel.lock`, and `02_OUTBOX/*.result.md` / `bridge_jobs` (`status`/`collect`/`result`/`get`) / `jobs wait|collect` collection recognition. `analytics.py` and `agy-bridge guard funnel` report `readiness` (counting both `would_deny` and `deny`, plus cross-version collection attribution), `advisory_readiness`, `background_in_flight_audits` (excluded from `uncollected_rate`), and `slot_id` / `queue_wait_ms` / `pool` / `preset` telemetry. Codex and Cursor enforce offload via soft rules without hard `PreToolUse` interception.
+- **Guard rollout, `hybrid` mode, funnel & scope (`v3.0.0`)**: Run `./install.sh` (or `agy-bridge setup` / `agy-bridge guard install`) once to link `plugins/agy-gemini-bridge` + `skills/agy-gemini-bridge` via symlink SSOT and initialize `~/.config/agy-gemini-bridge/guard.json` in `advisory` mode with safe `browser_policy`, `existing_attached_bg_dispatch=false`, `local_llm_auto=true`, `compact_output_default=true`, `reingest_mode="structured_digest"`, `predispatch_tiers=["everyday","research","heavy_explicit"]`, and `6`-slot / `4`-heavy / `12`-bg-job concurrency defaults, then run `agy-bridge doctor` and restart or resume the session (`agy -r <id>`). Switch anytime to `hybrid` mode (`agy-bridge guard mode hybrid` / `/bridge hybrid` / `bridge_autopilot(action="hybrid")`) for non-blocking prompt nudges combined with strict `PreToolUse` hard-blocking above `3` large files or `2,000` lines / `100 KiB` (plus `0.5x` soft-budget tracking for `>= 8 KiB` search/command outputs). Guard decisions use the v3.0.0 Smart Trigger Engine (covering pasted stacktraces/CI logs, PR diff reviews, engineering test/script drafting, `>= 2`-file `local_multi_doc`, and zero `everyday` -> `heavy` siphoning), `900s` TTL auto-expiry on `in_progress` locks, `90 MiB` (`6 x 15 MiB`) rotated funnel capacity with unified `.guard_funnel.lock`, and `02_OUTBOX/*.result.md` / `bridge_jobs` (`status`/`collect`/`result`/`get`) / `jobs wait|collect` collection recognition. `analytics.py` and `agy-bridge guard funnel` report `readiness` (counting both `would_deny` and `deny`, plus cross-version collection attribution), `advisory_readiness`, `background_in_flight_audits` (excluded from `uncollected_rate`), and `slot_id` / `queue_wait_ms` / `pool` / `preset` telemetry. Codex and Cursor enforce offload via soft rules without hard `PreToolUse` interception.
 
 ---
 

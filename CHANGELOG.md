@@ -2,6 +2,23 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [3.0.0] - 2026-12-05
+
+### Added
+- **Zero-Restart Hot-MCP & XDG/Symlink Deploy (`mcp_shim.py`, `mcp_worker.py`, `upgrade_ops.py`, `pyproject.toml`, `install.sh`, `dx_ops.py`)**:
+  - Introduced frozen `<= 120`-line `mcp_shim.py` managing `stdio` MCP handshakes across per-epoch Unix domain sockets (`epoch_<id>.sock`), `notifications/tools/list_changed` epoch-flip notifications, `notifications/cancelled` forwarding, and fail-closed EOF fuses (`SAFE_RETRY_TOOLS` single retry with `flock` stampede protection; `-32098` immediate failure on mutating calls).
+  - Added multi-threaded per-epoch `mcp_worker.py` with `SchemaCompatAdapter` (N-1 backward argument compatibility) and `DrainController` (`SIGUSR1` graceful in-flight drain before socket unlink).
+  - Added XDG directory separation (`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR`), symlink SSOT installation (`./install.sh --symlink`), PEP 621 `pyproject.toml` packaging, and `agy-bridge upgrade [--dry-run] [--skip-pull] [--json]` with `py_compile` + smoke pre-gate and automatic `PREV_HEAD` rollback on failure.
+- **Transport Hardening (`network_profile.py`, `web_relay.py`, `relay_daemon.py`)**:
+  - Unified proxy routing (`AGY_BRIDGE_PROXY_PROFILE`, `AGY_BRIDGE_GEMINI_PROXY`, `AGY_BRIDGE_GITHUB_PROXY`, `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`) across Chromium launch args and reachability probes while always enforcing `--disable-quic`.
+  - Added isolated page-context `ClipboardEvent('paste')` injection up to `85,000` UTF-16 chars / `96 KiB` UTF-8 (`INLINE_PASTE_MAX_UTF16_CHARS`, `INLINE_PASTE_MAX_UTF8_BYTES`) with `16 KB` chunked `Input.insertText` fallback, fail-closed `AGY_EOF` canary verification, single-`.txt` bundle aggregation (`<= 350 KiB`), and `12.0s` upload stall fallback.
+- **Dual-End Git Co-Maintenance & Parallel Patch Factory (`patch_applier.py`, `patch_factory.py`, `github_mcp.py`, `prompt_presets.py`, `bridge.py`)**:
+  - Added `AGY_PATCH_V1` zero-escape anchored patch parser/applier (`agy-bridge patch-apply`) with strict path containment, anti-lazy-elision gate (`LAZY_ELISION_REJECTED`), and 3-tier deterministic apply (exact substring -> AST symbol-scoped whitespace-normalized -> `git show` + `git merge-file -p` 3-way fallback).
+  - Added `PatchFactoryOrchestrator` (`agy-bridge factory --spec ...`) enforcing `.agy-bridge-policy.toml` security tiers (hard-blocking private `*.wd.in` / RFC1918 / `airgap` remotes), 6 quantitative routing gates, compact AST interface stubs (`<= 90 KB`), isolated detached worktree compile-repair loops, Octopus pre-merge batch validation into `refs/bridge/verified/<task_id>`, and `agy-bridge land <task_ids...>`.
+  - Added `"wish-patch"` Poteto-Mode preset in `prompt_presets.py` and `--preset wish-patch` / `_FALLBACK_PRESETS` / CLI subcommands (`upgrade`, `patch-apply`, `factory`, `land`) in `bridge.py`.
+- **Version Lockstep (`3.0.0`)**:
+  - Synchronized version constants and documentation across `bridge.py`, `autopilot.py`, `mcp_server.py`, `relay_daemon.py`, `guard_ops.py`, `dx_ops.py`, `agy_guard.py`, `pool_router.py`, `prompt_presets.py`, `plugins/agy-gemini-bridge/plugin.json`, rules, skills, `README.md`, and `CHANGELOG.md`.
+
 ## [2.11.0] - 2026-12-05
 
 ### Added

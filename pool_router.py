@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-stdlib Multi-Pool Gemini Router for agy-gemini-bridge v2.11.0.
+"""Pure-stdlib Multi-Pool Gemini Router for agy-gemini-bridge v3.0.0.
 
 Routes prompts across three execution pools without eager heavy imports (<5ms):
   1. Local LLM (:11435 OpenAI-compatible endpoint) via TTL-cached health probes
