@@ -3373,37 +3373,90 @@ def _check_auth():
     })()''')
     return state or ""
 
-def _wait_ready(max_wait=20.0):
-    dl = time.monotonic() + max_wait
+def _wait_ready(max_wait=35.0):
+    env_wait = (os.environ.get("AGY_BRIDGE_READY_TIMEOUT_S") or "").strip()
+    if env_wait:
+        try:
+            parsed_wait = float(env_wait)
+            if parsed_wait > 0:
+                max_wait = parsed_wait
+        except Exception:
+            pass
+    started = time.monotonic()
+    dl = started + max_wait
+    reloaded = False
+    box_first_seen_at = None
     while time.monotonic() < dl:
         auth = _check_auth()
         if auth:
             return False, auth
-        ready = _s_js('''(() => {
+        state = _s_js('''(() => {
           const box = document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]');
-          const modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
-          if (!box || !modeBtn) return false;
-          const r1 = box.getBoundingClientRect();
-          const r2 = modeBtn.getBoundingClientRect();
-          return r1.width > 0 && r1.height > 0 && r2.width > 0 && r2.height > 0;
+          const modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]');
+          const r1 = box ? box.getBoundingClientRect() : null;
+          const r2 = modeBtn ? modeBtn.getBoundingClientRect() : null;
+          const boxVis = Boolean(r1 && r1.width > 0 && r1.height > 0);
+          const modeVis = Boolean(r2 && r2.width > 0 && r2.height > 0);
+          return {
+            boxVis,
+            modeVis,
+            readyState: document.readyState || '',
+            textLen: ((document.body && document.body.innerText) || '').trim().length,
+          };
         })()''')
-        if ready:
-            return True, ""
+        if isinstance(state, dict):
+            if state.get("boxVis") and state.get("modeVis"):
+                return True, ""
+            if state.get("boxVis"):
+                if box_first_seen_at is None:
+                    box_first_seen_at = time.monotonic()
+                elif (time.monotonic() - box_first_seen_at) >= 2.0:
+                    return True, ""
+            else:
+                box_first_seen_at = None
+                if (
+                    not reloaded
+                    and (time.monotonic() - started) >= 15.0
+                    and (state.get("readyState") != "complete" or int(state.get("textLen") or 0) < 40)
+                ):
+                    reloaded = True
+                    try:
+                        _s_js("location.reload()")
+                    except Exception:
+                        pass
+                    wait(1.0)
+                    continue
         wait(0.4)
     auth = _check_auth()
     if auth:
         return False, auth
-    signin_vis = _s_js('''(() => {
+    diag = _s_js('''(() => {
       const els = Array.from(document.querySelectorAll('a[href*="accounts.google.com"], button, a'));
-      return els.some(el => {
+      const signinVis = els.some(el => {
         const t = (el.innerText || '').trim().toLowerCase();
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0 && (t === 'sign in' || t === '登录');
       });
+      const box = document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]');
+      const modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]');
+      return {
+        signinVis,
+        url: (location.href || '').slice(0, 120),
+        readyState: document.readyState || 'unknown',
+        hasBox: Boolean(box),
+        hasModeBtn: Boolean(modeBtn),
+      };
     })()''')
-    if signin_vis:
+    if isinstance(diag, dict) and diag.get("signinVis"):
         return False, "signin_required"
-    return False, "timeout_waiting_for_gemini_ready"
+    if isinstance(diag, dict):
+        return False, (
+            f"timeout_waiting_for_gemini_ready(url={diag.get('url', '')},"
+            f"readyState={diag.get('readyState', 'unknown')},"
+            f"hasBox={str(bool(diag.get('hasBox'))).lower()},"
+            f"hasModeBtn={str(bool(diag.get('hasModeBtn'))).lower()})"
+        )
+    return False, "timeout_waiting_for_gemini_ready(url=,readyState=unknown,hasBox=false,hasModeBtn=false)"
 
 def _select_model(cand_list, thinking_lvl):
     cur_label = _s_js('''(() => {
@@ -3877,7 +3930,7 @@ started = time.monotonic()
 try:
     target_url, account_prefix = _infer_target_url(GEMINI_URL)
 __TAB_OPEN_BLOCK__
-    ok_ready, reason = _wait_ready(30.0)
+    ok_ready, reason = _wait_ready()
     if not ok_ready:
         is_auth = any(k in reason for k in ("redirect:", "auth_gate:", "signin_required"))
         _emit({"ok": False, "auth_error": is_auth, "upload_error": False, "error": reason})
@@ -3888,7 +3941,7 @@ __TAB_OPEN_BLOCK__
         while idx < len(CANDIDATES):
             if idx > 0:
                 _s_goto(target_url)
-                ok_r2, r2 = _wait_ready(30.0)
+                ok_r2, r2 = _wait_ready()
                 if not ok_r2:
                     is_auth = any(k in r2 for k in ("redirect:", "auth_gate:", "signin_required"))
                     _emit({"ok": False, "auth_error": is_auth, "upload_error": False, "error": r2})
@@ -5293,9 +5346,13 @@ async function waitOverlayChange(page, wantOpen, maxMs = 1500) {
   } catch (_e) {}
 }
 
-async function waitReady(page, maxWaitMs = 45000) {
-  const deadline = Date.now() + maxWaitMs;
+async function waitReady(page, maxWaitMs = 35000) {
+  const envTimeoutSec = Number(process.env.AGY_BRIDGE_READY_TIMEOUT_S || "");
+  const effectiveWaitMs = Number.isFinite(envTimeoutSec) && envTimeoutSec > 0 ? envTimeoutSec * 1000 : maxWaitMs;
+  const waitStartedAt = Date.now();
+  const deadline = waitStartedAt + effectiveWaitMs;
   let boxFirstSeenAt = 0;
+  let reloaded = false;
   while (Date.now() < deadline) {
     const auth = await checkAuth(page);
     if (auth) return { ok: false, reason: auth };
@@ -5303,7 +5360,7 @@ async function waitReady(page, maxWaitMs = 45000) {
       const box = document.querySelector(
         'rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]'
       );
-      let modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+      let modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]');
       if (!modeBtn) {
         const btns = Array.from(document.querySelectorAll("button"));
         modeBtn = btns.find((b) => {
@@ -5315,26 +5372,60 @@ async function waitReady(page, maxWaitMs = 45000) {
       }
       const boxVis = Boolean(box && box.getBoundingClientRect().width > 0 && box.getBoundingClientRect().height > 0);
       const modeVis = Boolean(modeBtn && modeBtn.getBoundingClientRect().width > 0 && modeBtn.getBoundingClientRect().height > 0);
-      return { boxVis, modeVis };
+      return {
+        boxVis,
+        modeVis,
+        readyState: document.readyState || "",
+        textLen: ((document.body && document.body.innerText) || "").trim().length,
+      };
     });
     if (state.boxVis && state.modeVis) return { ok: true, reason: "" };
     if (state.boxVis) {
       if (!boxFirstSeenAt) boxFirstSeenAt = Date.now();
-      else if (Date.now() - boxFirstSeenAt >= 18000) return { ok: true, reason: "box_ready_mode_picker_deferred" };
+      else if (Date.now() - boxFirstSeenAt >= 2000) return { ok: true, reason: "box_ready_mode_picker_deferred" };
+    } else {
+      boxFirstSeenAt = 0;
+      if (
+        !reloaded &&
+        Date.now() - waitStartedAt >= 15000 &&
+        (state.readyState !== "complete" || state.textLen < 40)
+      ) {
+        reloaded = true;
+        await page.reload({ waitUntil: "commit", timeout: 15000 }).catch(() =>
+          page.evaluate(() => location.reload()).catch(() => {})
+        );
+        await page.waitForTimeout(500);
+        continue;
+      }
     }
     await page.waitForTimeout(150);
   }
   const auth = await checkAuth(page);
   if (auth) return { ok: false, reason: auth };
-  const signinVis = await page.evaluate(() => {
+  const diag = await page.evaluate(() => {
     const els = Array.from(document.querySelectorAll('a[href*="accounts.google.com"], button, a'));
-    return els.some((el) => {
+    const signinVis = els.some((el) => {
       const t = (el.innerText || "").trim().toLowerCase();
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0 && (t === "sign in" || t === "登录");
     });
+    const box = document.querySelector(
+      'rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]'
+    );
+    const modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]');
+    return {
+      signinVis,
+      url: (location.href || "").slice(0, 120),
+      readyState: document.readyState || "unknown",
+      hasBox: Boolean(box),
+      hasModeBtn: Boolean(modeBtn),
+    };
   });
-  return { ok: false, reason: signinVis ? "signin_required" : "timeout_waiting_for_gemini_ready" };
+  if (diag.signinVis) return { ok: false, reason: "signin_required" };
+  return {
+    ok: false,
+    reason: `timeout_waiting_for_gemini_ready(url=${diag.url},readyState=${diag.readyState},hasBox=${diag.hasBox},hasModeBtn=${diag.hasModeBtn})`,
+  };
 }
 
 function modelMatchesLabel(curLabel, targetCand) {

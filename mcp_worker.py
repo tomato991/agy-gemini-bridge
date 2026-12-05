@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Multi-threaded per-epoch Unix-domain-socket MCP worker for agy-gemini-bridge (v3.0.0)."""
+"""Multi-threaded per-epoch Unix-domain-socket MCP worker for agy-gemini-bridge (v3.1.0)."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
+import re
 import signal
 import socket
 import socketserver
@@ -20,6 +22,18 @@ from typing import Any, Dict, Optional, Set, Tuple
 SHIM_PROTO_VERSION = 1
 MAX_UDS_FRAME_BYTES = 16 * 1024 * 1024
 DEFAULT_DRAIN_TIMEOUT_S = 180.0
+
+
+def safe_uds_sock_path(runtime_dir: Path, epoch_id: str) -> Path:
+    """Return a <=95-byte AF_UNIX socket path, falling back to /tmp/ab-<uid> on long dirs."""
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(epoch_id or ""))
+    tag = clean if 0 < len(clean) <= 10 else hashlib.sha256(str(epoch_id or "ep").encode("utf-8")).hexdigest()[:10]
+    fname = f"e_{tag}.sock"
+    cand = Path(runtime_dir) / fname
+    if len(str(cand).encode("utf-8")) <= 95:
+        return cand
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return Path(f"/tmp/ab-{uid}") / fname
 
 
 def _resolve_repo_root(repo_root: Optional[Path] = None) -> Path:
@@ -412,6 +426,14 @@ class WorkerServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         super().__init__(str(self.sock_path), _WorkerRequestHandler)
 
 
+    def server_bind(self) -> None:
+        super().server_bind()
+        try:
+            os.chmod(str(self.sock_path), 0o600)
+        except OSError:
+            pass
+
+
 def serve_worker(
     epoch_id: str,
     sock_path: Path,
@@ -428,6 +450,8 @@ def serve_worker(
     root = _resolve_repo_root(repo_root)
     mcp_mod = _load_mcp_server(root)
     sock = Path(sock_path)
+    if len(str(sock).encode("utf-8")) > 95:
+        sock = safe_uds_sock_path(sock.parent, epoch_id)
     sock.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(str(sock.parent), 0o700)
@@ -468,7 +492,7 @@ def serve_worker(
                 "epoch_id": epoch_id,
                 "sock_path": str(sock),
                 "pid": os.getpid(),
-                "server_version": getattr(mcp_mod, "SERVER_VERSION", "3.0.0"),
+                "server_version": getattr(mcp_mod, "SERVER_VERSION", "3.1.0"),
                 "started_at": time.time(),
             },
         )
