@@ -93,8 +93,8 @@ class GuardV210BaseTestCase(unittest.TestCase):
 
 class TestV210ZombieLockAndTelemetry(GuardV210BaseTestCase):
     def test_versions_and_constants(self) -> None:
-        self.assertEqual(agy_guard.GUARD_VERSION, "2.10.1")
-        self.assertEqual(agy_guard.POLICY_VERSION, "2.10.1-autopilot")
+        self.assertEqual(agy_guard.GUARD_VERSION, "2.11.0")
+        self.assertEqual(agy_guard.POLICY_VERSION, "2.11.0-autopilot")
         self.assertEqual(agy_guard.BRIDGE_IN_PROGRESS_TTL_SECONDS, 900)
         self.assertIn("background_in_flight", agy_guard.VALID_STOP_AUDIT_RESULTS)
         self.assertIn("hybrid", agy_guard.VALID_MODES)

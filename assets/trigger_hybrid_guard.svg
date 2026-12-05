@@ -18,7 +18,7 @@
   </defs>
   <rect x="1" y="1" width="1118" height="448" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
 
-  <text x="28" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">Smart Trigger Engine &amp; Hybrid Guard (v2.10.1)</text>
+  <text x="28" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">Smart Trigger Engine &amp; Hybrid Guard (v2.11.0)</text>
   <text x="28" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Non-blocking intent classification on PreInvocation + deterministic budget enforcement on Read / Search</text>
   <rect x="718" y="18" width="374" height="30" rx="15" fill="#ECFDF5" stroke="#059669" stroke-width="1.3"/>
   <text x="905" y="37" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="700" fill="#047857">24-Prompt Eval: 100% Recall | 0% FP | 0 Siphon</text>

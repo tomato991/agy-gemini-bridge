@@ -1,6 +1,6 @@
 # agy-gemini-bridge
 
-[![Release](https://img.shields.io/badge/release-v2.10.1-blue.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.11.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB.svg)](https://www.python.org/)
 [![Platform: Linux | macOS](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)](#reference)
@@ -17,7 +17,13 @@ Offload heavy repository reading, multi-document planning, blind code audits, de
 Reading large files, exploring repositories, or running long RFC iterations inside an agent session inflates context to hundreds of thousands of tokens per turn. `agy-gemini-bridge` enforces **quota separation**:
 
 - **Execution Quota (AGY CLI / IDE)**: Surgical edits (`agy-fast-cli`), targeted unit tests, and Git commits.
-- **Context & Reasoning Quota (Web Gemini / Local `:11435`)**: Whole-repo ingestion, multi-doc planning, blind audits, Deep Research, Canvas drafting, CSV/log analysis, and everyday Q&A — returning only a condensed `03_ARCHIVE/<taskId>/<taskId>.result.md` summary.
+- **Context & Reasoning Quota (Multi-Pool Gemini Router: Local `:11435` / Multi-Account Web Gemini / Opt-In HTTP API)**: Whole-repo ingestion, multi-doc planning, blind audits, Deep Research, Canvas drafting, CSV/log analysis, and everyday Q&A — returning only a condensed `03_ARCHIVE/<taskId>/<taskId>.result.md` summary (further compacted on AGY re-ingestion via Poteto-Mode).
+
+### What's New in v2.11.0: Multi-Pool Mobilization & Poteto-Mode Presets
+
+- **Multi-Pool Gemini Router (`pool_router.py`, `agy-bridge pools`)**: Automatically routes across **Local `:11435`** (`local_llm_auto: true`, zero cloud tokens via TTL-cached health probes for short `everyday`/`summarize`/`translate`/`wish-compress` prompts), **Web Gemini multi-account `/u/{i}/app` rotation** (`gemini_account_indices` / `gemini_account_urls` with `flock` leases and cooldowns), **model cascade failover** (`4 Neon -> 4 Carbon -> 4 Hydrogen -> Pro -> Thinking -> Fast`), and an **opt-in HTTP API pool**.
+- **Poteto-Mode (`@poteto`) Wish-Driven Presets (`prompt_presets.py`, `agy-bridge presets`)**: Pass `--preset wish-plan|wish-audit|wish-implement|wish-debug|wish-compress` and `--compact` (or `bridge_run(preset=..., compact=...)`) to frame prompts in Inverse Pyramid form, append a `~78`-token `OUTPUT CONTRACT (STRICT):` footer, strip conversational filler outside code fences, and compact oversized outputs on AGY re-ingestion (`reingest_mode: "structured_digest"`, override with `--full-stdout` or `include_full_text=true`).
+- **Smart `<48 KiB` Auto-Inline & 3-Tier `<2ms` Pre-Dispatch**: Payloads `<= 48 KiB` (`49152` bytes) inline directly with zero browser file upload (`all-inline`), while larger multi-file sets inline small files `<= 16 KiB` and merge remaining text into a single upload (`hybrid-single-bundle`). `PreInvocation` uses `<2ms` cached health reads across 3 configurable `predispatch_tiers` (`everyday`, `research`, `heavy_explicit`).
 
 | Benchmark / Snapshot | Baseline -> Current | Measured Outcome |
 | :--- | ---: | :--- |
@@ -56,8 +62,8 @@ You can also run `agy-bridge setup` directly or invoke native MCP `bridge_run` i
 ![System Architecture](assets/architecture.svg)
 
 - **Host Hooks & Native MCP**: 5 lifecycle hooks (`agy_guard.py`) + 4 eager MCP tools (`mcp_server.py`) + `/bridge` / `/bridge-usage` slash commands coexist with agent-initiated offloads (`>= 3` large files `>300` lines) over one atomic dispatch ledger (`session_id + task_fingerprint + context_hash`).
-- **Core Stdlib Engine & 7-Folder Bus**: Pure Python `3.8+` engine (`bridge.py`, `web_relay.py`, `autopilot.py`, `agy_guard.py`, `sanitizer.py`, `dx_ops.py`, `guard_ops.py`, `analytics.py`) writing to `bridge_work` (`00_STATE/`..`06_GEM_SLOTS/`) with `fcntl.flock` locks and secret/path redaction.
-- **Execution Channels Waterfall (`--mode auto`)**: `select_auto_mode()` resolves `browser-harness` -> `cdp` (Playwright `DevToolsActivePort` or `:9222`) -> `ego-browser` (`WarmPoolDaemon`) -> `local-llm` (`127.0.0.1:11435`, `<= 10000` chars, zero cloud tokens) -> `bundle` (offline export), failing closed when `--reuse-existing` or `--no-launch` is set.
+- **Core Stdlib Engine & 7-Folder Bus**: Pure Python `3.8+` engine (`bridge.py`, `pool_router.py`, `prompt_presets.py`, `web_relay.py`, `autopilot.py`, `agy_guard.py`, `sanitizer.py`, `dx_ops.py`, `guard_ops.py`, `analytics.py`) writing to `bridge_work` (`00_STATE/`..`06_GEM_SLOTS/`) with `fcntl.flock` locks and secret/path redaction.
+- **Execution Channels & Multi-Pool Router (`--mode auto`)**: `pool_router.py` + `select_auto_mode()` resolve Local `:11435` (`local_llm_auto=true` for eligible short tasks, zero cloud tokens) -> Web Gemini multi-account `/u/{i}/app` via `browser-harness` / Playwright `cdp` / `ego-browser` (`WarmPoolDaemon`) with model cascade failover -> opt-in `http-api` -> `bundle` (offline export), failing closed when `--reuse-existing` or `--no-launch` is set.
 
 <details>
 <summary>Mermaid Architecture Source & 7-Folder Relay Bus</summary>
@@ -104,7 +110,7 @@ Default bus root: `~/.local/share/agy-gemini-bridge/bridge_work` (override via `
 | `04_SNAPSHOTS/` | `<repo>/` or `_tasks/<taskId>/<repo>/` (isolated parallel `run` / `fanout` snapshots) with `SNAPSHOT.md` & `LATEST_DIFF.patch` |
 | `05_SCHEDULED/` | `SCHEDULED_TEMPLATES.md` for Web Gemini cloud Scheduled Actions |
 | `06_GEM_SLOTS/` | 5 fixed-ID `.txt` slots synced in-place via `rclone copyto` for one-time Gem binding (`02..05` reset on `collect` & `unlock`) |
-| Data-Plane Transports | `--transport inline` (`<= 24 KiB`), `bundle` (single upload, `.md` staged as `.txt`), `github-mcp` (`https://api.githubcopilot.com/mcp/` + `--writeback github` -> `agy-bridge github-pull`) |
+| Data-Plane Transports | `--transport inline` (`<= 48 KiB` `all-inline`), `hybrid-single-bundle` (`<= 16 KiB` small files inlined + single merged upload), `github-mcp` (`https://api.githubcopilot.com/mcp/` + `--writeback github` -> `agy-bridge github-pull`) |
 
 </details>
 
@@ -146,7 +152,7 @@ flowchart TD
 
 - **Deadlock-Free 6-Slot Pool & 12-Job Queue**: Up to `max_parallel_tabs = 6` (`1..8`) concurrent `browser-harness` tabs run in parallel, with heavy tasks (`4 Neon`, `XHigh`, or `4 Carbon` with `High`/`XHigh`) capped at `max_heavy_tabs = 4` (acquiring heavy-first then standard slot to prevent deadlocks). The background queue holds up to `max_concurrent_bg_jobs = 12` (`1..16`), paced globally at `launch_pace_seconds = 1.5` (`0.0..10.0`) with an adaptive circuit breaker (`CIRCUIT_BREAKER_MIN_TABS = 2`, `30s` cooldown on HTTP `429` or `2` errors, recovery after `5` successes or `900s`).
 - **Zero OS Focus Stealing**: `relay_via_browser_harness()` attaches explicit CDP `session_id` handles (`Target.createTarget(..., background=True)` + `Target.attachToTarget(..., flatten=True)` + `Emulation.setFocusEmulationEnabled` + `Page.setWebLifecycleState("active")`), cleaning only its own tab in `finally:` (`AGY_BRIDGE_LEGACY_SINGLE_TAB=1` reverts to legacy single-tab switching). Concurrent tasks isolate snapshots in `04_SNAPSHOTS/_tasks/<taskId>/<repo>/`.
-- **Adaptive Mid-Stream Grace & Fail-Closed Recovery**: All 3 relay wait loops extend active streaming up to `min(360, max(120, timeout))` seconds (`AGY_BRIDGE_STREAM_GRACE_SECONDS`) while the stop button stays active and output grows monotonically within `60s` idle windows, plus file-size compensation (`+60s` per `64 KiB` above `64 KiB`, capped at `900s`). Timeouts preserve `partial_md` (`partial_chars`, `partial_path`, `partial_preview`) in `02_OUTBOX/<taskId>.partial.md` and `.chat_url` sidecars. `bridge_run` fast-fails saturated pools at `15s` (`queued_async`), auto-promotes at `120s` (`promoted_to_async`), and supports opt-in `<2ms` attached-Chrome pre-dispatch (`existing_attached_bg_dispatch=true`).
+- **Adaptive Mid-Stream Grace & Fail-Closed Recovery**: All 3 relay wait loops extend active streaming up to `min(360, max(120, timeout))` seconds (`AGY_BRIDGE_STREAM_GRACE_SECONDS`) while the stop button stays active and output grows monotonically within `60s` idle windows, plus file-size compensation (`+60s` per `64 KiB` above `64 KiB`, capped at `900s`). Timeouts preserve `partial_md` (`partial_chars`, `partial_path`, `partial_preview`) in `02_OUTBOX/<taskId>.partial.md` and `.chat_url` sidecars. `bridge_run` fast-fails saturated pools at `15s` (`queued_async`), auto-promotes at `120s` (`promoted_to_async`), and supports `<2ms` cached 3-tier PreInvocation pre-dispatch (`predispatch_tiers`: `everyday`, `research`, `heavy_explicit`).
 
 <details>
 <summary>Mermaid Parallel Scheduler & Recovery Sequence</summary>
@@ -186,7 +192,7 @@ sequenceDiagram
 | **Deep Plan & Audit** | `4 Neon` / `XHigh` or `High`, `4 Carbon` / `High` or `XHigh`, or any `XHigh` *(UI fallback `XHigh -> Extra High -> High`)* | `360s` | `repo_planning` across `files=[...]`, `architecture`, `blind-audit`, `--files`, `--diff`, deep reviews |
 | **Everyday & Execution** *(default)* | `4 Hydrogen` / `High` (or `4 Neon` at `Low` / `Medium`) | `240s` | Everyday Q&A, comparisons, `open_consult_everyday`, `research`, `content-draft`, `design-canvas`, `data-analysis` |
 | **Lightweight Manual Override** | `4 Carbon` / `Low` | `180s` | Optional manual `--model "4 Carbon"` override for fast conceptual Q&A |
-| **Local Sentinel** | `127.0.0.1:11435` OpenAI-compatible | — | Zero-cloud fallback (`<= 10000` chars, rejects `--attach`) |
+| **Local Sentinel** | `127.0.0.1:11435` OpenAI-compatible (`local_llm_auto=true` default for short `everyday` / `wish-compress`) | — | Zero-cloud fast-path (`<= 6000` auto / `<= 10000` explicit chars, no `--attach`) |
 
 `trigger_sensitivity` presets: `conservative` (explicit / heaviest prompts only), **`balanced`** *(default, precision-first calibration)*, and `proactive` (earlier multi-doc & action triggering while preserving Layer-0 exemptions).
 
@@ -214,21 +220,21 @@ Recommended AGY versions: **`agy >= 1.5.16`** for `~/.agents/skills` (`--legacy-
 
 | MCP Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
-| `mcp_agy-gemini-bridge_bridge_autopilot` | Control Autopilot, guard mode, warm pool, sensitivity & browser policy | `action` (`on`, `off`, `status`, `hybrid`, `enforce`, `advisory`, `sensitivity`, `daemon_start`, `daemon_stop`, `daemon_reset`), `everyday`, `background_dispatch`, `warm_daemon`, `existing_attached_bg_dispatch`, `browser_policy`, `trigger_sensitivity`, `stop_daemon` |
-| `mcp_agy-gemini-bridge_bridge_run` | Offload prompt, files, or diff to Web Gemini or `:11435` | `prompt` *(required)*, `title`, `task_type` (`research`, `architecture`, `blind-audit`, `data-analysis`, `design-canvas`, `content-draft`), `project`, `files`, `diff`, `from_brain`, `model`, `thinking`, `mode`, `transport`, `background`, `reuse_existing`, `no_launch`, `timeout_seconds`, `trigger_id`, `decision_id`, `role` |
-| `mcp_agy-gemini-bridge_bridge_jobs` | Inspect, wait on (`still_running` non-error), or cancel async jobs; export brain handoff | `action` (`list`, `status`, `wait`, `cancel`, `handoff`), `job_id`, `status_filter`, `limit`, `timeout_seconds`, `from_brain`, `project`, `out_path` |
-| `mcp_agy-gemini-bridge_bridge_usage` | Query invocations, token spend, `1x`/`4x` savings & guard funnel | `days` (`14` default, `0` = all-time), `today`, `model`, `channel`, `task_type`, `include_synthetic`, `format` (`summary` \| `json`) |
+| `mcp_agy-gemini-bridge_bridge_autopilot` | Control Autopilot, guard mode, pools, warm pool, sensitivity & browser policy | `action` (`on`, `off`, `status`, `pools`, `hybrid`, `enforce`, `advisory`, `sensitivity`, `daemon_start`, `daemon_stop`, `daemon_reset`), `everyday`, `background_dispatch`, `warm_daemon`, `existing_attached_bg_dispatch`, `browser_policy`, `trigger_sensitivity`, `stop_daemon` |
+| `mcp_agy-gemini-bridge_bridge_run` | Offload prompt, files, or diff to Local `:11435`, Web Gemini, or HTTP API | `prompt` *(required)*, `title`, `task_type` (`research`, `architecture`, `blind-audit`, `data-analysis`, `design-canvas`, `content-draft`), `project`, `files`, `diff`, `from_brain`, `model`, `thinking`, `mode`, `transport`, `preset` (`wish-plan`..`wish-compress`), `compact`, `include_full_text`, `background`, `reuse_existing`, `no_launch`, `timeout_seconds`, `trigger_id`, `decision_id`, `role` |
+| `mcp_agy-gemini-bridge_bridge_jobs` | Inspect, wait on (`still_running` non-error), or cancel async jobs; export brain handoff | `action` (`list`, `status`, `wait`, `cancel`, `handoff`), `job_id`, `status_filter`, `limit`, `timeout_seconds`, `include_full_text`, `from_brain`, `project`, `out_path` |
+| `mcp_agy-gemini-bridge_bridge_usage` | Query invocations, token spend, `1x`/`4x` savings, pools & guard funnel | `days` (`14` default, `0` = all-time), `today`, `model`, `channel`, `task_type`, `include_synthetic`, `format` (`summary` \| `json`) |
 
 - **Stage-0 Attribution & Slash Commands**: `mcp_server.py` auto-backfills missing `trigger_id` (`agent:<first-8-of-ANTIGRAVITY_CONVERSATION_ID>`) and `decision_id` inside `try/except`. Use `/bridge` (or `/agy-gemini-bridge`) for single-call autopilot/offload control and `/bridge-usage` (`today`, `<days>`, `all`, `json`) for terminal telemetry.
-- **5-Hook Lifecycle (`hooks.json` -> `agy_guard.py`)**: `SessionStart` (`3s`, probes channels via zero-`Popen` `libSystem`/`libproc` on macOS into `env_<hash>.json`), `PreInvocation` (`3s`, Smart Trigger + single-I/O pressure nudge), `PreToolUse` (`3s`, deduped read budget + `900s` lock TTL), `PostToolUse` (`3s`, `0.5x` search/command soft budget + `02_OUTBOX`/`03_ARCHIVE`/`jobs` collection), and `Stop` (`4s`, `stop_audit` telemetry).
-- **Telemetry & Funnel Retention (`v2.10.1`)**: `agy-bridge usage`, `agy-bridge analytics` (Zero-CDN HTML dashboard & X-thread export), and `agy-bridge guard funnel` report Pure-Tokens `1x`/`4x` AGY savings, `(agy_pid, starttime)` session attribution, and `6 x 15 MiB = 90 MiB` `.guard_funnel.lock`-synchronized rotation (`.1..5`).
+- **5-Hook Lifecycle (`hooks.json` -> `agy_guard.py`)**: `SessionStart` (`3s`, probes channels via zero-`Popen` `libSystem`/`libproc` on macOS into `env_<hash>.json`), `PreInvocation` (`3s`, Smart Trigger + `<2ms` cached local-health 3-tier pre-dispatch + single-I/O pressure nudge), `PreToolUse` (`3s`, deduped read budget + `900s` lock TTL), `PostToolUse` (`3s`, `0.5x` search/command soft budget + `02_OUTBOX`/`03_ARCHIVE`/`jobs` collection), and `Stop` (`4s`, `stop_audit` telemetry).
+- **Telemetry & Funnel Retention (`v2.11.0`)**: `agy-bridge usage`, `agy-bridge analytics` (Zero-CDN HTML dashboard & X-thread export), and `agy-bridge guard funnel` report Pure-Tokens `1x`/`4x` AGY savings, multi-pool/account/cascade/preset/re-ingest counters, `(agy_pid, starttime)` session attribution, and `6 x 15 MiB = 90 MiB` `.guard_funnel.lock`-synchronized rotation (`.1..5`).
 
 ---
 
 ## Reference
 
 <details>
-<summary><strong>Installation Options & Full CLI Reference (27 Subcommands)</strong></summary>
+<summary><strong>Installation Options & Full CLI Reference (29 Subcommands)</strong></summary>
 
 ```bash
 ./install.sh [OPTIONS]
@@ -252,7 +258,9 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
 | :--- | :--- | :--- |
 | `setup` | DX & Setup | Link plugin/skills, write `guard.json`, init local bus, run `doctor` (`--mode`, `--browser-policy`, `--trigger-sensitivity`, `--with-drive`, `--legacy-skill`, `--offline`, `--dry-run`, `--force`, `--workspace`, `--json`) |
 | `doctor` | DX & Setup | Strictly read-only diagnostics: Python, `PATH`, version lockstep, stale MCPs, `guard.json`, slot pool (`busy=X/6, heavy=Y/4`), channels, Gemini HTTPS (`--offline`, `--workspace`, `--timeout`, `--cdp-url`, `--json`) |
-| `run` / `ask` | Fast Path | Single-process offload (`ask` is an ergonomic alias): `agy-bridge run "Prompt" [--project .] [--files ...]` (`--title`, `--type`, `--diff`, `--from-brain`, `--model`, `--thinking`, `--mode`, `--transport`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
+| `run` / `ask` | Fast Path | Single-process offload (`ask` is an ergonomic alias): `agy-bridge run "Prompt" [--project .] [--files ...]` (`--title`, `--type`, `--diff`, `--from-brain`, `--model`, `--thinking`, `--mode`, `--transport`, `--preset`, `--compact` / `--no-compact`, `--account-url`, `--full-stdout`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
+| `presets` | Poteto-Mode | List the 5 wish-driven prompt presets (`wish-plan`, `wish-audit`, `wish-implement`, `wish-debug`, `wish-compress`) (`--json`) |
+| `pools` | Multi-Pool | Inspect live multi-pool readiness: Local `:11435`, Web Gemini accounts (`/u/{i}/app`), opt-in HTTP API, and `browser-harness` (`--json`) |
 | `fanout` | Fast Path | Parallel batch execution with per-task scoped leases (`--specs`, `--concurrency`, `--mode`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
 | `daemon` | Fast Path | Manage persistent `WarmPoolDaemon` (`start`, `status`, `stop`, `reset`) |
 | `autopilot` | Autopilot | Toggle persistent autopilot (`on`, `off`, `status`, `--mode advisory\|hybrid\|enforce\|shadow`, `--no-warm`, `--stop-daemon`) |
@@ -278,7 +286,7 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
 <details>
 <summary><strong>Configuration Reference (guard.json & Environment Variables)</strong></summary>
 
-`~/.config/agy-gemini-bridge/guard.json` (`v2.10.1` recommended `hybrid` example):
+`~/.config/agy-gemini-bridge/guard.json` (`v2.11.0` recommended `hybrid` + multi-pool + Poteto-Mode example):
 
 ```json
 {
@@ -290,6 +298,17 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
   "background_dispatch": true,
   "auto_warm_daemon": false,
   "existing_attached_bg_dispatch": false,
+  "local_llm_auto": true,
+  "local_llm_url": "http://127.0.0.1:11435/v1/chat/completions",
+  "local_llm_max_chars": 6000,
+  "local_llm_health_ttl_s": 30,
+  "gemini_account_indices": [0, 1],
+  "model_cascade_enabled": true,
+  "api_pool_enabled": false,
+  "compact_output_default": true,
+  "reingest_mode": "structured_digest",
+  "reingest_max_chars": 6000,
+  "predispatch_tiers": ["everyday", "research", "heavy_explicit"],
   "default_everyday_model": "4 Hydrogen",
   "default_everyday_thinking": "High",
   "default_execution_model": "4 Hydrogen",
@@ -326,7 +345,7 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
 | `AGY_BRIDGE_MCP_SYNC_AUTO_PROMOTE` / `AGY_BRIDGE_MCP_SYNC_DIRECT` | Disable auto-promotion (`0`) or run `bridge.cmd_run` directly in-process (`1`) |
 | `AGY_BRIDGE_NO_LAUNCH` / `AGY_BRIDGE_WARM_POOL` | Force `existing-only` with zero spawns (`1`) or disable warm-pool dispatch (`0`) |
 | `AGY_BRIDGE_AUTOPILOT` / `AGY_BRIDGE_EVERYDAY_AUTO` / `AGY_BRIDGE_BG_DISPATCH` / `AGY_BRIDGE_AUTO_WARM` | Override boolean Autopilot flags (`1`/`0`, `true`/`false`) |
-| `AGY_BRIDGE_GEMINI_URL` / `AGY_BRIDGE_INLINE_BYTES` | Override Web Gemini URL and inline payload threshold (`24576` bytes) |
+| `AGY_BRIDGE_GEMINI_URL` / `AGY_BRIDGE_INLINE_BYTES` | Override Web Gemini URL and smart inline payload threshold (`49152` bytes / `48 KiB`) |
 | `AGY_BRIDGE_BROWSER_HARNESS` / `AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT` / `AGY_BRIDGE_EGO_BROWSER` | Override executable or `DevToolsActivePort` discovery paths |
 | `AGY_BRIDGE_RELAY_SOCK` / `AGY_BRIDGE_RELAY_POOL_SIZE` / `AGY_BRIDGE_RELAY_IDLE_TTL` | Override `WarmPoolDaemon` UDS socket, tab pool size, and idle TTL |
 | `AGY_BRIDGE_JOBS_DIR` / `AGY_BRIDGE_CHAT_URL_FILE` | Override jobs directory (`~/.cache/agy-guard/jobs`) and `.chat_url` sidecar path |
@@ -356,7 +375,8 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
 
 | Path | Role |
 | :--- | :--- |
-| `bridge.py` | Core CLI (`27` subcommands), 7-folder bus, `run`/`ask`/`fanout`, snapshot isolation, WAL `sync-worker`, `submit`, `pull-doc`, `collect`, `watch` |
+| `bridge.py` | Core CLI (`29` subcommands), 7-folder bus, `run`/`ask`/`fanout`/`presets`/`pools`, smart `<48 KiB` inline & bundle planner, WAL `sync-worker`, `submit`, `pull-doc`, `collect`, `watch` |
+| `pool_router.py` / `prompt_presets.py` | Multi-Pool Gemini Router (`local-11435`, multi-account `/u/{i}/app` rotation, model cascade, HTTP API) & Poteto-Mode wish presets / filler stripping / re-ingest compaction |
 | `web_relay.py` | `browser-harness` explicit-`session_id` 6-slot/4-heavy scheduler, `1.5s` pacer, circuit breaker, CDP, `ego-browser`, `:11435`, adaptive mid-stream grace & `.chat_url` |
 | `relay_daemon.py` | Persistent `WarmPoolDaemon` UDS server & IPC client (`ping`, `status`, `relay`, `reset`, `shutdown`) |
 | `autopilot.py` | Autopilot toggle, 3-tier `resolve_model_routing` (`360s`/`240s`/`180s`), `12`-slot background job queue, `fcntl.flock` sidecars, `.chat_url` |

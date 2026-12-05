@@ -476,7 +476,7 @@ class GuardOpsTestCase(unittest.TestCase):
         self.assertFalse(tp_light["would_nudge"])
 
     def test_browser_policy_cli_and_guard_install_zero_popen_regression(self) -> None:
-        self.assertEqual(guard_ops.GUARD_OPS_VERSION, "2.10.1")
+        self.assertEqual(guard_ops.GUARD_OPS_VERSION, "2.11.0")
         self.assertEqual(guard_ops.DEFAULT_FUNNEL_MAX_BYTES, 15 * 1024 * 1024)
         self.assertEqual(guard_ops.DEFAULT_FUNNEL_MAX_ARCHIVES, 5)
 

@@ -2,6 +2,26 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [2.11.0] - 2026-12-05
+
+### Added
+- **Multi-Pool Gemini Router (`pool_router.py`, `web_relay.py`, `bridge.py`)**:
+  - Unified pure-stdlib router dispatching across three execution pools without eager heavy imports (`<5ms`): **Local `:11435`** OpenAI-compatible sentinel, **Web Gemini multi-account pool**, and **opt-in HTTP API pool** (`api_pool_enabled`, `api_pool_base_url`, `api_pool_key_env`, `api_pool_model`).
+  - **Local `:11435` Zero-Cloud-Token Fast-Path**: Enabled by default (`local_llm_auto=true`, `local_llm_max_chars=6000`, `local_llm_short_qa_max_chars=2500`, `local_llm_health_ttl_s=30`) with TTL-cached health probes for lightweight `everyday`, `summarize`, `translate`, `commit-msg`, `boilerplate`, `read-digest`, and `wish-compress` prompts when no attachments are present.
+  - **Web Gemini Multi-Account `/u/{i}/app` Rotation & Model Cascade Failover**: Rotates across configured `gemini_account_indices` / `gemini_account_urls` with `fcntl.flock`-safe per-account leases and automatic cooldown/quarantine transitions (`900s` account cooldown, `3600s` auth quarantine, `300s` upload degraded, `180s` timeout cooldown). When a target hits quota/rate limits, `build_model_cascade` fails over across accounts and model tiers (`4 Neon` -> `4 Carbon` -> `4 Hydrogen` -> `Pro` -> `Thinking` -> `Fast` -> optional HTTP API / local fallback).
+  - **Pool Readiness Inspection**: Added `agy-bridge pools` CLI subcommand, `bridge_autopilot(action="pools")` MCP action, and `local_llm_11435` / account checks in `agy-bridge doctor`.
+- **Poteto-Mode (`@poteto`) Wish-Driven Prompt Harness & Re-Ingestion Compaction (`prompt_presets.py`, `bridge.py`, `autopilot.py`, `mcp_server.py`)**:
+  - Added 5 Inverse-Pyramid wish-driven presets (`wish-plan`, `wish-audit`, `wish-implement`, `wish-debug`, `wish-compress`), exposed via `agy-bridge presets`, CLI `--preset` / `--compact` / `--no-compact`, and MCP `bridge_run(preset=..., compact=...)`.
+  - Added a strict `~78`-token `OUTPUT CONTRACT (STRICT):` footer (skipped automatically for `design-canvas` unless an explicit preset is requested), code-fence-aware conversational filler stripping, and mechanical `file:line` + `VERIFY:` output linting.
+  - Added **AGY Re-Ingestion Compaction** (`reingest_mode="structured_digest"`, `reingest_max_chars=6000`, `compact_output_default=true`): oversized results remain archived verbatim on disk while CLI stdout / MCP responses return a structured heading+head+tail digest with archive pointers unless `--full-stdout` or `include_full_text=true` is passed.
+- **Smart `<48 KiB` Auto-Inline & Hybrid-Single-Bundle Attachments (`bridge.py`, `web_relay.py`, `relay_daemon.py`)**:
+  - Raised `DEFAULT_INLINE_TRANSPORT_BYTES` to `49152` (`48 KiB`) and added `plan_bundle_attachments()` (`all-inline` when text attachments fit `<= 48 KiB` with zero browser upload, or `hybrid-single-bundle` inlining small files `<= 16 KiB` and merging larger text files into a single sanitized upload bundle). Added `upload_stall_fast_fail_s=12` fast-fail detection on stalled uploaders.
+- **3-Tier `<2ms` PreInvocation Pre-Dispatch (`agy_guard.py`, `autopilot.py`)**:
+  - Unlocked configurable `predispatch_tiers` (`["everyday", "research", "heavy_explicit"]`) using fast `<2ms` cached local-health checks (`local_llm_health.json`) to pre-dispatch self-contained everyday/research prompts (Local `:11435` or Web Gemini) and explicit existing-file heavy requests safely.
+- **Multi-Pool & Poteto Telemetry (`analytics.py`, `usage_report.py`, `mcp_server.py`, `guard_ops.py`)**:
+  - Tracked `pool`, `account_index`, `cascade_hops`, `preset`, and `reingest_saved_tokens_est` across offload events, MCP response headers, and `agy-bridge usage` / `analytics` reports.
+- **Version Lockstep (`2.11.0`)**: Synchronized version constants and documentation across `bridge.py`, `autopilot.py`, `mcp_server.py`, `relay_daemon.py`, `guard_ops.py`, `dx_ops.py`, `agy_guard.py`, plugin manifests, rules, skills, SVG diagrams, `README.md`, and `CHANGELOG.md`.
+
 ## [2.10.1] - 2026-12-05
 
 ### Added
