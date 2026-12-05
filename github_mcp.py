@@ -29,7 +29,7 @@ _SCP_GITHUB_RE = re.compile(
     re.IGNORECASE,
 )
 _SLUG_RE = re.compile(r"^(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)$")
-_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 class GitHubMCPError(RuntimeError):
     """Fail-closed exception for Phase 3 GitHub MCP data-plane operations."""
@@ -70,12 +70,12 @@ def _validate_task_id(task_id: str) -> str:
     if (
         not value
         or not _TASK_ID_RE.match(value)
+        or value.startswith(("-", "."))
         or ".." in value
-        or value.endswith(".")
-        or value.endswith(".lock")
+        or value.endswith((".", ".lock"))
     ):
         raise GitHubMCPError(
-            f"Invalid task_id {task_id!r}. Use ASCII alphanumerics, '.', '_', or '-' without '..' or '.lock'."
+            f"Invalid task_id {task_id!r}. Must match ^[A-Za-z0-9._-]{{1,64}}$ without '..', '/', leading '-', or '.lock'."
         )
     return value
 

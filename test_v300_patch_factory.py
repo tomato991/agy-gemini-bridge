@@ -747,3 +747,194 @@ def test_cli_entrypoints_smoke(tmp_path: Path) -> None:
         rc3 = cmd_land(argparse.Namespace(task_ids=["missing_ref"], repo=str(repo), verify_cmd=None, dry_run=False, json=True))
     assert rc3 == 1
     assert json.loads(buf3.getvalue())["ok"] is False
+
+
+def test_crlf_utf8_bom_and_no_trailing_newline_preservation(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo, {"init.txt": "ok\n"})
+    (repo / "crlf_bom.py").write_bytes(b"\xef\xbb\xbfdef greet():\r\n    return 'hi'\r\n")
+    (repo / "notrail.py").write_bytes(b"a = 1\nb  =  2")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "add crlf bom and notrail")
+
+    patch_text = (
+        "@@AGY_PATCH_V1 base=HEAD\n"
+        "@@FILE: crlf_bom.py OP=MODIFY\n"
+        "<<<<SEARCH\n"
+        "def greet():\n"
+        "    return 'hi'\n"
+        "====REPLACE\n"
+        "def greet():\n"
+        "    return 'hello'\n"
+        ">>>>END\n"
+        "@@FILE: notrail.py OP=MODIFY\n"
+        "<<<<SEARCH\n"
+        "b = 2\n"
+        "====REPLACE\n"
+        "b = 3\n"
+        ">>>>END\n"
+        "@@END_AGY_PATCH_V1\n"
+    )
+    res = apply_patch_v1(parse_patch_v1(patch_text), repo)
+    assert res["ok"] is True
+    assert res["tiers_used"]["notrail.py"] == "tier2"
+    assert (repo / "crlf_bom.py").read_bytes() == b"\xef\xbb\xbfdef greet():\r\n    return 'hello'\r\n"
+    assert (repo / "notrail.py").read_bytes() == b"a = 1\nb = 3"
+
+
+def test_symlink_parent_escape_rejected_for_create_and_modify(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "victim.py").write_text("secret = 1\n", encoding="utf-8")
+    _init_git_repo(repo, {"a.py": "x = 1\n"})
+    (repo / "sub").mkdir()
+    (repo / "sub" / "link_out").symlink_to(outside)
+
+    create_patch = parse_patch_v1(
+        "@@AGY_PATCH_V1 base=HEAD\n"
+        "@@FILE: sub/link_out/evil.py OP=CREATE\n"
+        "<<<<SEARCH\n====REPLACE\nx = 2\n>>>>END\n"
+        "@@END_AGY_PATCH_V1\n"
+    )
+    with pytest.raises(PatchError, match="PATH_CONTAINMENT_REJECTED"):
+        apply_patch_v1(create_patch, repo)
+    assert not (outside / "evil.py").exists()
+
+    modify_patch = parse_patch_v1(
+        "@@AGY_PATCH_V1 base=HEAD\n"
+        "@@FILE: sub/link_out/victim.py OP=MODIFY\n"
+        "<<<<SEARCH\nsecret = 1\n====REPLACE\nsecret = 2\n>>>>END\n"
+        "@@END_AGY_PATCH_V1\n"
+    )
+    with pytest.raises(PatchError, match="PATH_CONTAINMENT_REJECTED"):
+        apply_patch_v1(modify_patch, repo)
+    assert (outside / "victim.py").read_text(encoding="utf-8") == "secret = 1\n"
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    ["../main", "--flag", "-dash", ".hidden", "a/b", "a..b", "has space", "bad.lock", "a" * 65],
+)
+def test_task_id_ref_injection_rejected(tmp_path: Path, bad_id: str) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo, {"a.py": "x = 1\n"})
+    orch = PatchFactoryOrchestrator(repo, dispatch_fn=lambda *a, **kw: "")
+
+    with pytest.raises(ValueError, match="Invalid task_id"):
+        orch.run_task(bad_id, "p")
+    with pytest.raises(ValueError, match="Invalid task_id"):
+        orch.run_batch(bad_id, [{"task_id": "ok", "prompt": "p"}])
+    with pytest.raises(ValueError, match="Invalid task_id"):
+        orch.run_batch("batch_ok", [{"task_id": bad_id, "prompt": "p"}])
+    with pytest.raises(ValueError, match="Invalid task_id"):
+        land_verified_refs(repo, [bad_id])
+
+
+def test_worktree_zero_leak_on_dispatch_exception_and_verify_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import patch_factory
+
+    repo = tmp_path / "repo"
+    wt_pool = tmp_path / "wt_pool"
+    _init_git_repo(repo, {"a.py": "x = 1\n"})
+
+    def boom_dispatch(prompt: str, **kw: Any) -> str:
+        raise RuntimeError("simulated dispatch crash")
+
+    orch_boom = PatchFactoryOrchestrator(repo, dispatch_fn=boom_dispatch, worktree_base_dir=wt_pool)
+    res_boom = orch_boom.run_task("boom_t1", "fix", max_repair_rounds=0, run_unslop=False)
+    assert res_boom["status"] == "NOT VERIFIED"
+    assert "dispatch_error" in res_boom["last_error"]
+    assert res_boom["worktree"] is None
+    assert list(wt_pool.iterdir()) == []
+    assert _git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+
+    # Timeout in verify_cmd cleans up worktree cleanly unless keep_failed_worktree=True
+    monkeypatch.setattr(patch_factory, "MAX_LOCAL_VERIFY_SECONDS", 0.5)
+    patch_ok = (
+        "@@AGY_PATCH_V1 base=HEAD\n"
+        "@@FILE: a.py OP=MODIFY\n"
+        "<<<<SEARCH\nx = 1\n====REPLACE\nx = 2\n>>>>END\n"
+        "@@END_AGY_PATCH_V1\n"
+    )
+    orch_to = PatchFactoryOrchestrator(repo, dispatch_fn=lambda *a, **kw: patch_ok, worktree_base_dir=wt_pool)
+    res_to = orch_to.run_task(
+        "timeout_t1",
+        "fix",
+        verify_cmd="python3 -c 'import time; time.sleep(5)'",
+        max_repair_rounds=0,
+        run_unslop=False,
+    )
+    assert res_to["status"] == "NOT VERIFIED"
+    assert "exit=124" in res_to["last_error"]
+    assert list(wt_pool.iterdir()) == []
+    assert _git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+
+    # Explicit keep_failed_worktree=True retains worktree for inspection
+    res_keep = orch_to.run_task(
+        "keep_t1",
+        "fix",
+        verify_cmd="python3 -c 'import sys; sys.exit(1)'",
+        max_repair_rounds=0,
+        run_unslop=False,
+        keep_failed_worktree=True,
+    )
+    assert res_keep["status"] == "NOT VERIFIED"
+    assert res_keep["worktree"] is not None
+    assert Path(res_keep["worktree"]).is_dir()
+
+
+def test_run_batch_octopus_worktree_zero_leak_on_verify_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import patch_factory
+
+    repo = tmp_path / "repo"
+    wt_pool = tmp_path / "wt_pool"
+    _init_git_repo(repo, {"a.py": "a = 1\n", "b.py": "b = 1\n"})
+    monkeypatch.setattr(patch_factory, "MAX_LOCAL_VERIFY_SECONDS", 0.5)
+
+    def ok_dispatch(prompt: str, *, slot_hint: Any = None, session_id: Any = None) -> str:
+        target = "a.py" if slot_hint == "s1" else "b.py"
+        var = "a" if slot_hint == "s1" else "b"
+        return (
+            f"@@AGY_PATCH_V1 base=HEAD\n@@FILE: {target} OP=MODIFY\n"
+            f"<<<<SEARCH\n{var} = 1\n====REPLACE\n{var} = 2\n>>>>END\n@@END_AGY_PATCH_V1\n"
+        )
+
+    orch = PatchFactoryOrchestrator(repo, dispatch_fn=ok_dispatch, worktree_base_dir=wt_pool)
+    res = orch.run_batch(
+        "batch_to",
+        [
+            {"task_id": "s1", "prompt": "p1", "write_set": ["a.py"]},
+            {"task_id": "s2", "prompt": "p2", "write_set": ["b.py"]},
+        ],
+        verify_cmd="python3 -c 'import time; time.sleep(5)'",
+        run_unslop=False,
+    )
+    assert res["status"] == "NOT VERIFIED"
+    assert "BATCH_VERIFY_FAILED" in res["reason"]
+    assert list(wt_pool.iterdir()) == []
+    assert _git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+
+
+def test_empty_file_create_and_delete_edge_cases(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo, {"empty_old.txt": ""})
+
+    patch_text = (
+        "@@AGY_PATCH_V1 base=HEAD\n"
+        "@@FILE: empty_a.txt OP=CREATE\n"
+        "<<<<SEARCH\n====REPLACE\n>>>>END\n"
+        "@@FILE: empty_b.txt OP=CREATE\n"
+        "@@FILE: empty_old.txt OP=DELETE\n"
+        "@@END_AGY_PATCH_V1\n"
+    )
+    res = apply_patch_v1(parse_patch_v1(patch_text), repo)
+    assert res["ok"] is True
+    assert res["net_loc"] == 0
+    assert (repo / "empty_a.txt").read_bytes() == b""
+    assert (repo / "empty_b.txt").read_bytes() == b""
+    assert not (repo / "empty_old.txt").exists()
