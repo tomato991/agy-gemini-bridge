@@ -33,8 +33,9 @@ if _THIS_DIR not in sys.path:
 
 import network_profile  # noqa: E402
 import web_relay  # noqa: E402
+from web_relay import STREAM_SETTLE_TRACKER_JS, StreamSettleTracker  # noqa: E402
 
-DAEMON_VERSION = "3.1.0"
+DAEMON_VERSION = "3.2.0"
 TASK_SPACE_NAME = "agy-bridge-warm-pool"
 DEFAULT_RUNTIME_DIR = Path("~/.local/share/agy-gemini-bridge")
 DEFAULT_RELAY_SOCK = DEFAULT_RUNTIME_DIR / "relay.sock"
@@ -359,6 +360,7 @@ const POOL_SIZE = __POOL_SIZE__;
 const DEFAULT_GEMINI_URL = __DEFAULT_GEMINI_URL__;
 const PREWARM_ON_START = __PREWARM_ON_START__;
 const EXTRACT_JS_SRC = __EXTRACT_JS_SRC__;
+const STREAM_SETTLE_JS_SRC = __STREAM_SETTLE_JS_SRC__;
 const INSERT_JS_SRC = __INSERT_JS_SRC__;
 const OPEN_MENU_JS_SRC = __OPEN_MENU_JS_SRC__;
 const CLICK_ITEM_JS_SRC = __CLICK_ITEM_JS_SRC__;
@@ -1319,10 +1321,16 @@ async function saveGeneratedAssets(page, minIndex, outDir) {
 
 async function waitResponseEventDriven(page, initialCount, tid, deadline, firstTokenDeadline, hasFallback, toolMode) {
   await page.evaluate(
-    ({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode }) => {
+    ({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode, settleJsSrc }) => {
       if (window.__agyWaitState && typeof window.__agyWaitState.cleanup === "function") {
         window.__agyWaitState.cleanup();
       }
+      const settleMod = eval("(" + settleJsSrc + ")")();
+      const tracker = settleMod.createStreamSettleTracker({
+        baselineCount: minIdx,
+        minStableHits: 3,
+        minStableSpanMs: 2000,
+      });
       const headerRe = new RegExp(
         "(?:^|\\n)(?:#\\s*)?Result:\\s*" + taskId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:\\s|\\n|$)"
       );
@@ -1370,16 +1378,22 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         let err = false;
         let len = 0;
         let imgCnt = 0;
+        let svgCnt = 0;
         let sig = "";
+        let text = "";
         let hasHeader = false;
         let hasActions = false;
         if (nodes.length > minIdx) {
           const latest = nodes[nodes.length - 1];
+          text = settleMod.extractCleanResponseText(latest);
           const t = (latest.innerText || latest.textContent || "").trim();
-          len = t.length;
+          len = text.length;
           imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length;
-          sig = len + ":" + imgCnt + ":" + t.slice(0, 64) + ":" + t.slice(-80);
-          hasHeader = t.includes("# Result: " + taskId) || headerRe.test(t);
+          svgCnt = Array.from(latest.querySelectorAll("svg[viewBox]")).filter(
+            (sv) => !sv.closest("button, mat-icon, model-thoughts, .thoughts-container")
+          ).length;
+          sig = len + ":" + imgCnt + ":" + svgCnt + ":" + text.slice(0, 64) + ":" + text.slice(-80);
+          hasHeader = text.includes("# Result: " + taskId) || headerRe.test(text);
           const actBtns = Array.from(
             latest.querySelectorAll(
               'button[aria-label*="Copy" i], button[aria-label*="复制"], button[data-test-id="copy-button"], message-actions button, .response-footer button'
@@ -1409,7 +1423,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
             err = true;
           }
         }
-        return { count: nodes.length, stopActive, err, len, imgCnt, sig, hasHeader, hasSpinner, hasActions };
+        return { count: nodes.length, stopActive, err, len, imgCnt, svgCnt, text, sig, hasHeader, hasSpinner, hasActions };
       };
       state.sample = sample;
 
@@ -1438,24 +1452,32 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
           state.lastChangedAt = now;
         }
         const quietMs = now - state.lastChangedAt;
-        const hasEnoughContent = tMode === "create_image" ? p.imgCnt > 0 : p.len > 0 || p.imgCnt > 0;
+        const snap = tracker.update({
+          text: p.text,
+          count: p.count,
+          stopActive: p.stopActive,
+          hasSpinner: p.hasSpinner,
+          imgCnt: p.imgCnt,
+          svgCnt: p.svgCnt,
+          len: p.len,
+          sig: p.sig,
+          now,
+          requireImg: tMode === "create_image",
+        });
         if (canFallback && p.count <= minIdx && now >= firstTokElapsedDeadline) {
           finish({ status: "first_token_stall", probe: p });
           return;
         }
-        if (hasEnoughContent && !p.stopActive && !p.hasSpinner) {
-          const settleNeedMs = p.hasActions ? 150 : 450;
-          if (quietMs >= settleNeedMs) {
-            finish({
-              status: "done",
-              reason: p.hasActions ? "action_bar" : "stop_gone",
-              quiescenceRecovered: false,
-              probe: p,
-            });
-            return;
-          }
+        if (snap.settled) {
+          finish({
+            status: "done",
+            reason: p.hasActions ? "action_bar" : "stream_settle",
+            quiescenceRecovered: false,
+            probe: p,
+          });
+          return;
         }
-        if (p.count > minIdx && !p.hasSpinner && (p.hasHeader || p.len >= 80)) {
+        if (p.count > minIdx && !p.hasSpinner && snap.hasContent && (p.hasHeader || p.len >= 80)) {
           const fallbackQuietMs = p.hasHeader ? 5000 : 10000;
           if (quietMs >= fallbackQuietMs) {
             finish({ status: "done", reason: "quiescence", quiescenceRecovered: true, probe: p });
@@ -1482,6 +1504,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
       firstTokRemainingMs: Math.max(1000, firstTokenDeadline - Date.now()),
       canFallback: hasFallback,
       tMode: toolMode,
+      settleJsSrc: STREAM_SETTLE_JS_SRC,
     }
   );
 
@@ -2053,6 +2076,7 @@ try {
         "__DEFAULT_GEMINI_URL__": json.dumps(default_gemini_url),
         "__PREWARM_ON_START__": "true" if prewarm_on_start else "false",
         "__EXTRACT_JS_SRC__": json.dumps(web_relay.EXTRACT_RESPONSE_MARKDOWN_JS.strip()),
+        "__STREAM_SETTLE_JS_SRC__": json.dumps(STREAM_SETTLE_TRACKER_JS.strip()),
         "__INSERT_JS_SRC__": json.dumps(web_relay.INSERT_TEXT_JS.strip()),
         "__OPEN_MENU_JS_SRC__": json.dumps(web_relay.OPEN_UPLOAD_MENU_JS.strip()),
         "__CLICK_ITEM_JS_SRC__": json.dumps(web_relay.CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip()),
