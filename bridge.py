@@ -14,6 +14,7 @@ Implements the 7-folder Google Drive relay bus:
 from __future__ import annotations
 
 import argparse
+import ast
 import concurrent.futures
 import contextlib
 import fcntl
@@ -46,6 +47,7 @@ if _THIS_DIR not in sys.path:
 
 from sanitizer import (  # noqa: E402
     build_clean_snapshot,
+    compact_tool_stdout,
     is_binary_bytes,
     is_excluded_rel_path,
     parse_file_specs,
@@ -69,7 +71,7 @@ try:
 except ImportError:
     prompt_presets = None  # type: ignore[assignment]
 
-BRIDGE_VERSION = "3.1.0"
+BRIDGE_VERSION = "3.2.0"
 
 SNAPSHOT_EXCLUDED_DIRS = frozenset({
     ".git",
@@ -159,7 +161,7 @@ GEM_IDLE_PLACEHOLDERS = {
     "05_CONTEXT_EXTRA.txt": "(idle - no extra context attached)\n",
 }
 
-PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v3.1.0)
+PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v3.2.0)
 
 This directory is the shared 7-folder relay bus between local Antigravity (AGY)
 and Gemini web / Gem / local sentinel execution pools.
@@ -1839,6 +1841,156 @@ def _relay_via_browser_harness(
     return full_md, res
 
 
+_NEED_FILES_MARKER_RE = re.compile(r"AGY_NEED_FILES\s*:\s*(\[[^\[\]]{0,4096}\])")
+_CLI_LOG_LINE_RE = re.compile(
+    r"(?:FAILED|ERROR|Traceback|AssertionError|panic:|^\$\s+|^(?:INFO|WARN|WARNING|DEBUG|ERROR)\b)",
+    re.MULTILINE,
+)
+
+
+def _looks_like_diff_text(text: str, suffix: str = "") -> bool:
+    if suffix.lower() in (".diff", ".patch"):
+        return True
+    return "diff --git " in text or ("\n--- " in text and "\n+++ " in text and "\n@@ " in text)
+
+
+def _load_extra_context_text(extra_context_arg: str) -> Tuple[str, int]:
+    """Validate, redact, and compact oversized non-diff CLI/log extra-context files."""
+    extra_path = Path(extra_context_arg).expanduser()
+    if not extra_path.is_file():
+        raise BridgeError(f"Extra context file not found: {extra_path}")
+    candidates = [extra_path.name, extra_path.resolve().name]
+    if not extra_path.is_absolute():
+        candidates.append(str(extra_context_arg))
+    for candidate_rel in candidates:
+        excluded, reason = is_excluded_rel_path(candidate_rel)
+        if excluded:
+            raise BridgeError(f"Extra context file rejected by sanitizer ({reason}): {extra_path}")
+    extra_raw = extra_path.read_bytes()
+    if is_binary_bytes(extra_raw):
+        raise BridgeError(f"Extra context file appears binary and is rejected by sanitizer: {extra_path}")
+    extra_text, extra_red = redact_text(extra_raw.decode("utf-8"))
+    is_diff = _looks_like_diff_text(extra_text, extra_path.suffix)
+    if is_diff or extra_path.suffix.lower() in (".log", ".out") or _CLI_LOG_LINE_RE.search(extra_text):
+        extra_text = compact_tool_stdout(extra_text, is_diff=is_diff, max_bytes=8192)
+    return extra_text, extra_red
+
+
+def extract_need_files_marker(text: str) -> List[str]:
+    """Extract passive declarative `AGY_NEED_FILES: [...]` file paths from model output."""
+    if not text or "AGY_NEED_FILES" not in text:
+        return []
+    seen: set = set()
+    extracted: List[str] = []
+    for match in _NEED_FILES_MARKER_RE.finditer(text):
+        raw_arr = match.group(1).strip()
+        parsed: Any = None
+        for loader in (json.loads, ast.literal_eval):
+            try:
+                parsed = loader(raw_arr)
+                break
+            except (ValueError, SyntaxError):
+                parsed = None
+        if not isinstance(parsed, (list, tuple)):
+            inner = raw_arr[1:-1].strip()
+            parsed = [part.strip().strip("\"'`") for part in inner.split(",")] if inner else []
+        for item in parsed:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    extracted.append(cleaned)
+    return extracted
+
+
+def resolve_need_files_safe(
+    requested: Sequence[str],
+    project_dir: Union[str, Path],
+    *,
+    max_files: int = 8,
+    max_total_bytes: int = 262144,
+) -> Tuple[List[Path], List[Dict[str, str]]]:
+    """Validate AGY_NEED_FILES paths against repo-root, .agy-bridge-policy.toml, secrets, and size."""
+    rejected: List[Dict[str, str]] = []
+    root = Path(project_dir).expanduser().resolve()
+    if not root.is_dir():
+        return [], [{"path": str(spec), "reason": "invalid_project_root"} for spec in requested]
+
+    import patch_factory  # noqa: E402
+
+    policy = patch_factory.load_repo_policy(root)
+    if str(policy.get("tier") or "").lower() == "airgap":
+        return [], [{"path": str(spec), "reason": "policy_airgap_blocked"} for spec in requested]
+
+    blocked_globs: List[str] = []
+    policy_path = policy.get("policy_path")
+    if policy_path and Path(str(policy_path)).is_file():
+        parsed_toml = patch_factory._parse_simple_toml(Path(str(policy_path)).read_text(encoding="utf-8"))
+        flat_toml: Dict[str, Any] = {}
+        for k, v in parsed_toml.items():
+            flat_toml.update(v) if isinstance(v, dict) else flat_toml.__setitem__(k, v)
+        if flat_toml.get("auto_file_bundle") is False:
+            return [], [{"path": str(spec), "reason": "policy_auto_bundle_disabled"} for spec in requested]
+        if isinstance(flat_toml.get("blocked_paths"), list):
+            blocked_globs = [str(x).strip() for x in flat_toml["blocked_paths"] if str(x).strip()]
+
+    accepted: List[Path] = []
+    seen_rel: set = set()
+    total_bytes = 0
+    for raw_spec in requested:
+        spec = str(raw_spec or "").strip()
+        if not spec:
+            continue
+        raw_path = Path(spec)
+        if raw_path.is_absolute() or ".." in raw_path.parts:
+            rejected.append({"path": spec, "reason": "path_traversal_or_absolute"})
+            continue
+        candidate = root / raw_path
+        if candidate.is_symlink():
+            rejected.append({"path": spec, "reason": "symlink_blocked"})
+            continue
+        try:
+            resolved = candidate.resolve()
+            rel = resolved.relative_to(root).as_posix()
+        except ValueError:
+            rejected.append({"path": spec, "reason": "outside_project_root"})
+            continue
+        if rel in seen_rel:
+            continue
+        seen_rel.add(rel)
+        excluded, excl_reason = is_excluded_rel_path(rel)
+        if excluded:
+            rejected.append({"path": rel, "reason": excl_reason})
+            continue
+        noise_excl, noise_reason = _is_snapshot_noise_rel_path(rel)
+        if noise_excl:
+            rejected.append({"path": rel, "reason": noise_reason})
+            continue
+        if any(fnmatch.fnmatch(rel, pat) for pat in blocked_globs):
+            rejected.append({"path": rel, "reason": "policy_blocked_path"})
+            continue
+        if not resolved.is_file():
+            rejected.append({"path": rel, "reason": "not_a_regular_file"})
+            continue
+        if len(accepted) >= max_files:
+            rejected.append({"path": rel, "reason": "file_count_limit_exceeded"})
+            continue
+        try:
+            raw_bytes = resolved.read_bytes()
+        except OSError:
+            rejected.append({"path": rel, "reason": "unreadable_file"})
+            continue
+        if is_binary_bytes(raw_bytes):
+            rejected.append({"path": rel, "reason": "binary_content"})
+            continue
+        if total_bytes + len(raw_bytes) > max_total_bytes:
+            rejected.append({"path": rel, "reason": "size_limit_exceeded"})
+            continue
+        accepted.append(resolved)
+        total_bytes += len(raw_bytes)
+    return accepted, rejected
+
+
 def _parse_extra_attachments(attach_arg: Optional[str]) -> List[Path]:
     """Validate comma-separated sanitized attachment paths against secret/binary exclusions."""
     if not attach_arg:
@@ -2766,25 +2918,7 @@ def cmd_pack(args: argparse.Namespace) -> Dict[str, Any]:
 
         extra_context_arg = getattr(args, "extra_context", None)
         if extra_context_arg:
-            extra_path = Path(extra_context_arg).expanduser()
-            if not extra_path.is_file():
-                raise BridgeError(f"Extra context file not found: {extra_path}")
-            candidates_to_check = [extra_path.name, extra_path.resolve().name]
-            if not extra_path.is_absolute():
-                candidates_to_check.append(str(extra_context_arg))
-            for candidate_rel in candidates_to_check:
-                excluded, reason = is_excluded_rel_path(candidate_rel)
-                if excluded:
-                    raise BridgeError(
-                        f"Extra context file rejected by sanitizer ({reason}): {extra_path}"
-                    )
-            extra_raw_bytes = extra_path.read_bytes()
-            if is_binary_bytes(extra_raw_bytes):
-                raise BridgeError(
-                    f"Extra context file appears binary and is rejected by sanitizer: {extra_path}"
-                )
-            raw_extra = extra_raw_bytes.decode("utf-8")
-            extra_text, extra_redactions = redact_text(raw_extra)
+            extra_text, extra_redactions = _load_extra_context_text(extra_context_arg)
             redaction_count += extra_redactions
 
         from_brain_arg = getattr(args, "from_brain", None)
@@ -5351,6 +5485,9 @@ def _execute_fast_run_spec_impl(
     cfg = _read_user_guard_config_raw()
     extra_attachments = _parse_extra_attachments(attach)
     redacted_instructions, redaction_count = redact_text(instructions)
+    if len(redacted_instructions.encode("utf-8")) > 8192 and not _looks_like_diff_text(redacted_instructions):
+        if len(redacted_instructions.splitlines()) >= 10 and _CLI_LOG_LINE_RE.search(redacted_instructions):
+            redacted_instructions = compact_tool_stdout(redacted_instructions, is_diff=False, max_bytes=8192)
     redacted_instructions, eff_preset, eff_compact = _apply_poteto_preset_if_active(
         redacted_instructions,
         preset=preset,
@@ -5385,17 +5522,7 @@ def _execute_fast_run_spec_impl(
             raise BridgeError("--files and --diff require --project <repo_dir>")
 
         if extra_context:
-            extra_path = Path(extra_context).expanduser()
-            if not extra_path.is_file():
-                raise BridgeError(f"Extra context file not found: {extra_path}")
-            for candidate_rel in [extra_path.name, extra_path.resolve().name, *( [str(extra_context)] if not extra_path.is_absolute() else [] )]:
-                excluded, reason = is_excluded_rel_path(candidate_rel)
-                if excluded:
-                    raise BridgeError(f"Extra context file rejected by sanitizer ({reason}): {extra_path}")
-            extra_raw = extra_path.read_bytes()
-            if is_binary_bytes(extra_raw):
-                raise BridgeError(f"Extra context file appears binary and is rejected by sanitizer: {extra_path}")
-            extra_text, extra_red = redact_text(extra_raw.decode("utf-8"))
+            extra_text, extra_red = _load_extra_context_text(extra_context)
             redaction_count += extra_red
     elif project:
         repo_name = Path(project).expanduser().resolve().name
@@ -5756,6 +5883,73 @@ def _execute_fast_run_spec_impl(
 
         cdp_meta: Dict[str, Any] = {}
         relay_started = time.monotonic()
+        def _invoke_channel(
+            cur_text: str,
+            cur_snap: Optional[Path],
+            cur_extras: Sequence[Path],
+            cur_tid: str,
+        ) -> Tuple[str, Dict[str, Any], str, str, Optional[str]]:
+            if selected_mode == "local-llm":
+                res = _relay_via_local_llm(
+                    task_id=cur_tid,
+                    prompt_text=cur_text,
+                    llm_url=llm_url,
+                    llm_model=llm_model,
+                    timeout=timeout,
+                )
+                return res, {}, llm_model, selected_mode, None
+            if selected_mode == "http-api":
+                res, meta = _relay_via_http_api_channel(
+                    task_id=cur_tid,
+                    prompt_text=cur_text,
+                    model=str(model) if model_explicit else None,
+                    cfg=cfg,
+                    timeout=timeout,
+                )
+                return res, meta, str(meta.get("selected_model") or model), selected_mode, None
+            if selected_mode in ("ego-browser", "browser-harness", "cdp"):
+                assets_out_dir_opt: Optional[Path] = (
+                    _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{cur_tid}_assets")
+                    if (selected_mode == "ego-browser" or tool_mode)
+                    else None
+                )
+                return _execute_web_relay_with_failover(
+                    root=root,
+                    task_id=cur_tid,
+                    selected_mode=selected_mode,
+                    task_text=cur_text,
+                    snapshot_path=cur_snap,
+                    extra_attachments=list(cur_extras),
+                    target_model=str(model),
+                    target_thinking=str(thinking),
+                    timeout=timeout,
+                    explicit_gem_url=gem_url,
+                    task_type=task_type,
+                    cfg=cfg,
+                    cdp_url=cdp_url,
+                    llm_url=llm_url,
+                    llm_model=llm_model,
+                    wait_allow_seconds=wait_allow_seconds,
+                    upload_timeout=upload_timeout,
+                    debug_upload=debug_upload,
+                    active_port_file=active_port_file,
+                    tool_mode=tool_mode,
+                    assets_out_dir=assets_out_dir_opt,
+                    use_warm=not cold,
+                    cold=cold,
+                    strict_warm=strict_warm_pool,
+                    pool_size=pool_size,
+                    inline_fallback=False,
+                    prompt_chars=len(cur_text),
+                    has_files_or_diff=bool(files or diff or cur_snap is not None or cur_extras),
+                    allow_cross_pool_fallback=(mode == "auto"),
+                    model_explicit=model_explicit,
+                )
+            raise BridgeError(f"Unsupported run mode: {selected_mode}")
+
+        auto_bundle_hop = 0
+        auto_bundled_files: List[str] = []
+        auto_bundle_rejected: List[Dict[str, str]] = []
         if selected_mode == "bundle":
             copied, clip_tool = _try_copy_clipboard(task_text)
             _write_task_lease(root, task_id, holder="gemini", task_type=task_type, model=model, thinking=thinking, note="Waiting manual bundle submit")
@@ -5782,66 +5976,42 @@ def _execute_fast_run_spec_impl(
             if sync_skipped_reason:
                 bundle_run_out["sync_skipped_reason"] = sync_skipped_reason
             return bundle_run_out
-        elif selected_mode == "local-llm":
-            result_md = _relay_via_local_llm(
-                task_id=task_id,
-                prompt_text=task_text,
-                llm_url=llm_url,
-                llm_model=llm_model,
-                timeout=timeout,
-            )
-            used_model = llm_model
-        elif selected_mode == "http-api":
-            result_md, cdp_meta = _relay_via_http_api_channel(
-                task_id=task_id,
-                prompt_text=task_text,
-                model=str(model) if model_explicit else None,
-                cfg=cfg,
-                timeout=timeout,
-            )
-            used_model = str(cdp_meta.get("selected_model") or model)
-        elif selected_mode in ("ego-browser", "browser-harness", "cdp"):
-            assets_out_dir_opt: Optional[Path] = (
-                _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}_assets")
-                if (selected_mode == "ego-browser" or tool_mode)
-                else None
-            )
-            result_md, cdp_meta, used_model, selected_mode, att_override = _execute_web_relay_with_failover(
-                root=root,
-                task_id=task_id,
-                selected_mode=selected_mode,
-                task_text=task_text,
-                snapshot_path=eff_snapshot,
-                extra_attachments=eff_extras,
-                target_model=str(model),
-                target_thinking=str(thinking),
-                timeout=timeout,
-                explicit_gem_url=gem_url,
-                task_type=task_type,
-                cfg=cfg,
-                cdp_url=cdp_url,
-                llm_url=llm_url,
-                llm_model=llm_model,
-                wait_allow_seconds=wait_allow_seconds,
-                upload_timeout=upload_timeout,
-                debug_upload=debug_upload,
-                active_port_file=active_port_file,
-                tool_mode=tool_mode,
-                assets_out_dir=assets_out_dir_opt,
-                use_warm=not cold,
-                cold=cold,
-                strict_warm=strict_warm_pool,
-                pool_size=pool_size,
-                inline_fallback=False,
-                prompt_chars=prompt_chars,
-                has_files_or_diff=bool(files or diff or eff_snapshot is not None or eff_extras),
-                allow_cross_pool_fallback=(mode == "auto"),
-                model_explicit=model_explicit,
-            )
-            if att_override:
-                attachment_mode = att_override
-        else:
-            raise BridgeError(f"Unsupported run mode: {selected_mode}")
+
+        result_md, cdp_meta, used_model, selected_mode, att_override = _invoke_channel(
+            task_text, eff_snapshot, eff_extras, task_id
+        )
+        if att_override:
+            attachment_mode = att_override
+
+        if os.environ.get("AGY_ENABLE_AUTO_FILE_BUNDLE", "").strip() == "1" and project:
+            requested_need_files = extract_need_files_marker(result_md)
+            if requested_need_files:
+                accepted_need, auto_bundle_rejected = resolve_need_files_safe(requested_need_files, project)
+                if accepted_need:
+                    hop_plan = plan_bundle_attachments(
+                        accepted_need,
+                        extra_text=redacted_instructions,
+                        cfg=cfg,
+                        bundle_dir=Path(bundle_tmp_ctx.name),
+                        task_id=f"{task_id}_hop1",
+                    )
+                    hop_parts = [
+                        redacted_instructions,
+                        "[AGY_AUTO_FILE_BUNDLE]\nProvide final answer using the requested files below.",
+                    ]
+                    if hop_plan.inline_text:
+                        hop_parts.append(hop_plan.inline_text)
+                    hop_text = "\n\n".join(p for p in hop_parts if p).strip()
+                    hop_snap = hop_plan.upload_files[0] if hop_plan.upload_files else None
+                    hop_extras = hop_plan.upload_files[1:] if len(hop_plan.upload_files) > 1 else []
+                    result_md, cdp_meta, used_model, selected_mode, hop_att = _invoke_channel(
+                        hop_text, hop_snap, hop_extras, f"{task_id}_hop1"
+                    )
+                    if hop_att:
+                        attachment_mode = hop_att
+                    auto_bundle_hop = 1
+                    proj_root = Path(project).expanduser().resolve()
+                    auto_bundled_files = [p.relative_to(proj_root).as_posix() for p in accepted_need]
         relay_latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - relay_started), 3))
     except (BridgeTimeoutError, web_relay.WebRelayTimeoutError) as exc:
         _re_raise_with_partial_saved(root, task_id, exc)
@@ -6038,6 +6208,11 @@ def _execute_fast_run_spec_impl(
         out["preset"] = eff_preset
     if eff_compact:
         out["compact"] = True
+    if auto_bundle_hop:
+        out["auto_file_bundle_hop"] = auto_bundle_hop
+        out["auto_bundled_files"] = auto_bundled_files
+    if auto_bundle_rejected:
+        out["auto_bundle_rejected"] = auto_bundle_rejected
     for k in (
         "warm_pool",
         "spa_reset_used",
