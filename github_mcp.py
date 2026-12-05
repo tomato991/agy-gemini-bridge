@@ -29,7 +29,7 @@ _SCP_GITHUB_RE = re.compile(
     re.IGNORECASE,
 )
 _SLUG_RE = re.compile(r"^(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)$")
-_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 class GitHubMCPError(RuntimeError):
     """Fail-closed exception for Phase 3 GitHub MCP data-plane operations."""
@@ -70,12 +70,12 @@ def _validate_task_id(task_id: str) -> str:
     if (
         not value
         or not _TASK_ID_RE.match(value)
+        or value.startswith(("-", "."))
         or ".." in value
-        or value.endswith(".")
-        or value.endswith(".lock")
+        or value.endswith((".", ".lock"))
     ):
         raise GitHubMCPError(
-            f"Invalid task_id {task_id!r}. Use ASCII alphanumerics, '.', '_', or '-' without '..' or '.lock'."
+            f"Invalid task_id {task_id!r}. Must match ^[A-Za-z0-9._-]{{1,64}}$ without '..', '/', leading '-', or '.lock'."
         )
     return value
 
@@ -309,6 +309,7 @@ def verify_github_mcp_eligibility(
     writeback_mode: str = "dom",
     target_files: Sequence[str] = (),
     target_branch: Optional[str] = None,
+    repo_root: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     if writeback_mode not in VALID_WRITEBACK_MODES:
         raise GitHubMCPError(
@@ -316,7 +317,36 @@ def verify_github_mcp_eligibility(
             f"Choose one of: {', '.join(VALID_WRITEBACK_MODES)}."
         )
 
+    from patch_factory import is_remote_blocked_for_github_sync, load_repo_policy
+
+    effective_root = repo_root or repo_info.get("repo_root")
+    policy = load_repo_policy(effective_root)
+    if str(policy.get("tier") or "").lower() == "airgap":
+        raise GitHubMCPError(
+            "Repository policy tier='airgap' forbids GitHub MCP and outbound GitHub sync."
+        )
+    if not policy.get("github_sync_allowed", True):
+        reason = policy.get("github_sync_block_reason") or "Blocked by .agy-bridge-policy.toml."
+        raise GitHubMCPError(f"Anti-exfiltration policy blocked GitHub MCP: {reason}")
+
+    raw_remote_url = str(repo_info.get("remote_url") or "").strip()
+    if raw_remote_url:
+        blocked, reason = is_remote_blocked_for_github_sync(raw_remote_url, policy)
+        if blocked:
+            raise GitHubMCPError(f"Anti-exfiltration policy blocked remote: {reason}")
+
+    if sync_repo:
+        blocked_sync, sync_reason = is_remote_blocked_for_github_sync(str(sync_repo), policy)
+        if blocked_sync:
+            raise GitHubMCPError(f"Anti-exfiltration policy blocked sync_repo: {sync_reason}")
+
     normalized_sync = _normalize_sync_repo(sync_repo)
+    if normalized_sync and policy.get("allowed_github_remotes"):
+        sync_url = f"https://github.com/{normalized_sync}.git"
+        blocked_slug, slug_reason = is_remote_blocked_for_github_sync(sync_url, policy)
+        if blocked_slug:
+            raise GitHubMCPError(f"Anti-exfiltration policy blocked sync_repo: {slug_reason}")
+
     is_github = bool(repo_info.get("is_github"))
     if not is_github and not normalized_sync:
         remote_url = repo_info.get("remote_url") or "none"
@@ -388,6 +418,7 @@ def verify_github_mcp_eligibility(
         "writeback_mode": writeback_mode,
         "writeback_branch": checked_writeback_branch,
         "protected_branches": tuple(sorted(PROTECTED_BRANCHES)),
+        "policy_tier": policy.get("tier"),
     }
 
 def build_github_mcp_prompt(
@@ -725,6 +756,7 @@ def pull_github_writeback(
     remote_name: Optional[str] = None,
     fetch: bool = True,
     checkout: bool = False,
+    worktree_dir: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     clean_task_id = _validate_task_id(task_id)
     writeback_branch = assert_safe_writeback_branch(make_writeback_branch(clean_task_id))
@@ -778,7 +810,30 @@ def pull_github_writeback(
     outbox_content = outbox_proc.stdout if outbox_proc.returncode == 0 else None
 
     checked_out = False
-    if checkout:
+    resolved_worktree: Optional[str] = None
+    if worktree_dir is not None:
+        wt_target = Path(worktree_dir).resolve()
+        if wt_target == repo_root:
+            raise GitHubMCPError(
+                f"worktree_dir ({wt_target}) must be separate from repo_root ({repo_root})."
+            )
+        if (wt_target / ".git").exists():
+            wt_status = _run_git(["status", "--porcelain=v1", "-uall"], wt_target)
+            if wt_status.stdout.strip():
+                raise GitHubMCPError(
+                    f"Cannot update isolated worktree '{wt_target}' with uncommitted changes."
+                )
+            _run_git(["checkout", "-B", writeback_branch, remote_ref], wt_target)
+        else:
+            if wt_target.exists() and any(wt_target.iterdir()):
+                raise GitHubMCPError(
+                    f"Target worktree_dir '{wt_target}' already exists and is not empty."
+                )
+            wt_target.parent.mkdir(parents=True, exist_ok=True)
+            _run_git(["worktree", "add", "-B", writeback_branch, str(wt_target), remote_ref], repo_root)
+        checked_out = True
+        resolved_worktree = str(wt_target)
+    elif checkout:
         if repo_info["is_dirty"]:
             raise GitHubMCPError(
                 f"Cannot checkout '{writeback_branch}' while working tree has uncommitted changes. "
@@ -799,6 +854,7 @@ def pull_github_writeback(
         "writeback_sha": writeback_sha,
         "merge_base": diff_base,
         "checked_out": checked_out,
+        "worktree_dir": resolved_worktree,
         "merged_into_base": False,
         "changed_files": changed_files,
         "changed_paths": changed_paths,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v2.11.0).
+"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v3.1.0).
 
 Exposes native eager tools inside AGY CLI / Antigravity 2.0 (matching official
 swarm / schedule / agy-fast ergonomics):
@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -33,7 +34,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 SERVER_NAME = "agy-gemini-bridge"
-SERVER_VERSION = "2.11.0"
+SERVER_VERSION = "3.1.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({
     "2024-11-05",
@@ -194,23 +195,47 @@ def _resolve_attribution_ids(
     return trigger_id, decision_id, session_hash, offload_id
 
 
+_DISPATCH_CTX = threading.local()
+_ENV_MUTATE_LOCK = threading.RLock()
+
+
 @contextlib.contextmanager
 def _scoped_env(updates: Dict[str, Optional[str]]) -> Iterator[None]:
     """Temporarily apply non-empty env overrides and restore previous os.environ."""
     sentinel = object()
     saved: Dict[str, Any] = {}
-    try:
-        for k, v in updates.items():
-            if v:
-                saved[k] = os.environ.get(k, sentinel)
-                os.environ[k] = v
+    with _ENV_MUTATE_LOCK:
+        try:
+            for k, v in updates.items():
+                if v:
+                    saved[k] = os.environ.get(k, sentinel)
+                    os.environ[k] = v
+            yield
+        finally:
+            for k, prev in saved.items():
+                if prev is sentinel:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = prev
+
+
+@contextlib.contextmanager
+def _scoped_ctx_env(ctx: Optional[Dict[str, Any]]) -> Iterator[None]:
+    """Apply only differing caller context env vars under lock when present."""
+    raw_env = ctx.get("env") if isinstance(ctx, dict) else None
+    if not isinstance(raw_env, dict) or not raw_env:
         yield
-    finally:
-        for k, prev in saved.items():
-            if prev is sentinel:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = prev
+        return
+    diff = {
+        k: v
+        for k, v in raw_env.items()
+        if isinstance(k, str) and isinstance(v, str) and v and os.environ.get(k) != v
+    }
+    if not diff:
+        yield
+        return
+    with _scoped_env(diff):
+        yield
 
 
 def _call_with_supported_kwargs(
@@ -968,7 +993,10 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     )
     mode = str(args.get("mode") or "auto").strip()
     transport = str(args.get("transport") or "auto").strip()
+    ctx = getattr(_DISPATCH_CTX, "current", None) or {}
     project = str(args.get("project") or "").strip() or None
+    if project is None and ctx.get("cwd") and (file_list or diff or transport == "github-mcp"):
+        project = str(ctx["cwd"])
     from_brain = str(args.get("from_brain") or "").strip() or None
     raw_preset = str(args.get("preset") or "").strip() or None
     if raw_preset and raw_preset not in ("wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress"):
@@ -1007,6 +1035,8 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         str(args.get("trigger_id") or "").strip() or None,
         str(args.get("decision_id") or "").strip() or None,
     )
+    if trigger_id == "agent-unknown" and ctx.get("session_id"):
+        trigger_id = f"agent:{str(ctx['session_id'])[:12]}"
     raw_role = str(args.get("role") or "").strip() or model
     is_synthetic = bool(args.get("synthetic", False)) or (os.environ.get("AGY_BRIDGE_SYNTHETIC") == "1")
 
@@ -1075,12 +1105,18 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         except Exception:
             pass
 
-    corr_env = {
+    corr_env: Dict[str, Optional[str]] = {}
+    raw_ctx_env = ctx.get("env")
+    if isinstance(raw_ctx_env, dict):
+        for ek, ev in raw_ctx_env.items():
+            if isinstance(ek, str) and isinstance(ev, str) and ev:
+                corr_env[ek] = ev
+    corr_env.update({
         "AGY_BRIDGE_TRIGGER_ID": trigger_id,
         "AGY_BRIDGE_DECISION_ID": decision_id,
         "AGY_BRIDGE_SESSION_HASH": session_hash,
         "AGY_BRIDGE_OFFLOAD_ID": offload_id,
-    }
+    })
 
     def _spawn_bg(source_label: str) -> Dict[str, Any]:
         with _scoped_env(corr_env):
@@ -1404,12 +1440,16 @@ def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         return json.dumps({"ok": True, "count": len(jobs), "jobs": jobs}, indent=2, ensure_ascii=False), False
 
     if action == "handoff":
+        ctx = getattr(_DISPATCH_CTX, "current", None) or {}
+        handoff_project = str(args.get("project") or "").strip() or (
+            str(ctx["cwd"]) if ctx.get("cwd") else None
+        )
         ns = argparse.Namespace(
             bridge_root=None,
             remote=None,
             no_sync=True,
             from_brain=str(args.get("from_brain") or "latest"),
-            project=str(args.get("project") or "").strip() or None,
+            project=handoff_project,
             max_kb=16,
             brain_turns=6,
             out=str(args.get("out_path") or "").strip() or None,
@@ -1433,7 +1473,35 @@ def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
 
     if action == "wait":
         timeout_s = float(args.get("timeout_seconds") or 120.0)
-        if include_full_text:
+        ctx = getattr(_DISPATCH_CTX, "current", None) or {}
+        cancel_event = ctx.get("cancel_event")
+        if cancel_event is not None and hasattr(cancel_event, "is_set"):
+            deadline = time.monotonic() + max(0.01, timeout_s)
+            res = {"ok": True, "timed_out": True, "status": "running"}
+            while True:
+                if cancel_event.is_set():
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "cancelled": True,
+                            "job_id": job_id,
+                            "error": "Wait cancelled by notifications/cancelled",
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ), True
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                res = _wait_job_with_budget(
+                    autopilot,
+                    job_id,
+                    min(0.25, rem),
+                    include_full_text=include_full_text,
+                )
+                if not (isinstance(res, dict) and res.get("timed_out") and res.get("status") in ("queued", "running")):
+                    break
+        elif include_full_text:
             res = _call_with_supported_kwargs(
                 autopilot.wait_job,
                 {"job_id": job_id, "timeout_s": timeout_s},
@@ -1634,8 +1702,19 @@ def handle_jsonrpc_message(msg: Any) -> Optional[Dict[str, Any]]:
         try:
             # Isolate stray print() calls inside imported bridge modules from MCP stdout
             captured = io.StringIO()
-            with contextlib.redirect_stdout(captured):
-                text, is_error = handler(tool_args)
+            ctx = getattr(_DISPATCH_CTX, "current", None) or {}
+            ctx_cm: Any = (
+                _scoped_ctx_env(ctx)
+                if name in ("autopilot", "usage")
+                or (
+                    name == "jobs"
+                    and str(tool_args.get("action") or "list").strip().lower() != "wait"
+                )
+                else contextlib.nullcontext()
+            )
+            with ctx_cm:
+                with contextlib.redirect_stdout(captured):
+                    text, is_error = handler(tool_args)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -1659,6 +1738,19 @@ def handle_jsonrpc_message(msg: Any) -> Optional[Dict[str, Any]]:
         "id": req_id,
         "error": {"code": -32601, "message": f"Method not found: {method}"},
     }
+
+
+def dispatch_rpc_request(
+    msg: Any,
+    context: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Process one JSON-RPC request with thread-local caller context."""
+    prev_ctx = getattr(_DISPATCH_CTX, "current", None)
+    _DISPATCH_CTX.current = dict(context) if isinstance(context, dict) else {}
+    try:
+        return handle_jsonrpc_message(msg)
+    finally:
+        _DISPATCH_CTX.current = prev_ctx
 
 
 def _read_next_frame(stream: BinaryIO) -> Optional[Tuple[bytes, bool]]:

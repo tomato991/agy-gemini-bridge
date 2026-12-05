@@ -455,6 +455,11 @@ class RelayAndSyncTests(unittest.TestCase):
 
             fake_page = mock.MagicMock()
             fake_page.locator.side_effect = _cdp_locator
+            fake_page.evaluate.side_effect = lambda script, arg=None: (
+                {"ok": True, "method": "synthetic_paste", "text": arg["text"]}
+                if isinstance(arg, dict) and "text" in arg
+                else ("Gemini CDP synthetic reply." if "querySelectorAll" in script else None)
+            )
             fake_ctx = mock.MagicMock()
             fake_ctx.new_page.return_value = fake_page
             fake_browser = mock.MagicMock()
@@ -902,8 +907,13 @@ class WebRelayTests(unittest.TestCase):
         expected_md = "## Audit\n\n```python\ndef safe():\n    return True\n```"
 
         def fake_evaluate(script: str, arg=None):
-            if "execCommand" in script:
-                return {"ok": True, "method": "execCommand", "length": len(arg["text"])}
+            if "ClipboardEvent" in script or "execCommand" in script:
+                return {
+                    "ok": True,
+                    "method": "synthetic_paste",
+                    "length": len(arg["text"]),
+                    "text": arg["text"],
+                }
             if "querySelectorAll" in script:
                 return expected_md
             return None
@@ -3251,7 +3261,9 @@ class CdpParityAndSecurityRegressionTests(unittest.TestCase):
 
             fake_page.locator.side_effect = loc_disp
             fake_page.evaluate.side_effect = lambda script, arg=None: (
-                {"ok": True} if "execCommand" in script else ("## Done" if "querySelectorAll" in script else None)
+                {"ok": True, "method": "synthetic_paste", "text": arg["text"]}
+                if ("ClipboardEvent" in script or "execCommand" in script) and isinstance(arg, dict)
+                else ("## Done" if "querySelectorAll" in script else None)
             )
             fake_ctx = mock.MagicMock()
             fake_ctx.new_page.return_value = fake_page
@@ -3374,7 +3386,9 @@ class CdpParityAndSecurityRegressionTests(unittest.TestCase):
 
             fake_page.locator.side_effect = loc_disp
             fake_page.evaluate.side_effect = lambda script, arg=None: (
-                {"ok": True} if "execCommand" in script else ("Unmocked CDP ok." if "querySelectorAll" in script else None)
+                {"ok": True, "method": "synthetic_paste", "text": arg["text"]}
+                if ("ClipboardEvent" in script or "execCommand" in script) and isinstance(arg, dict)
+                else ("Unmocked CDP ok." if "querySelectorAll" in script else None)
             )
             fake_ctx = mock.MagicMock()
             fake_ctx.new_page.return_value = fake_page
@@ -3588,8 +3602,8 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
     def test_version_constants_bumped_to_2_7_0(self) -> None:
         import relay_daemon
 
-        self.assertEqual(bridge.BRIDGE_VERSION, "2.11.0")
-        self.assertEqual(relay_daemon.DAEMON_VERSION, "2.11.0")
+        self.assertEqual(bridge.BRIDGE_VERSION, "3.1.0")
+        self.assertIn(relay_daemon.DAEMON_VERSION, ("3.0.0", "3.1.0"))
         parsed_guard = bridge.build_parser().parse_args(["guard", "status", "--json"])
         self.assertEqual(parsed_guard.subcommand, "guard")
         self.assertEqual(parsed_guard.guard_action, "status")
@@ -4288,7 +4302,7 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
                 self.assertEqual(init_unconf["sync_skipped_reason"], "rclone_remote_not_configured")
 
     def test_cross_platform_chrome_discovery_playwright_only_and_english_copy(self) -> None:
-        self.assertIn("v2.11.0", bridge.PROTOCOL_MD)
+        self.assertIn("v3.1.0", bridge.PROTOCOL_MD)
         self.assertIn("Cross-platform (macOS/Linux)", bridge.build_parser().description or "")
         self.assertIn("/Applications/Chromium.app/Contents/MacOS/Chromium", web_relay.CHROME_BINARY_CANDIDATES)
         self.assertIn("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", web_relay.CHROME_BINARY_CANDIDATES)

@@ -31,9 +31,10 @@ _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
+import network_profile  # noqa: E402
 import web_relay  # noqa: E402
 
-DAEMON_VERSION = "2.11.0"
+DAEMON_VERSION = "3.1.0"
 TASK_SPACE_NAME = "agy-bridge-warm-pool"
 DEFAULT_RUNTIME_DIR = Path("~/.local/share/agy-gemini-bridge")
 DEFAULT_RELAY_SOCK = DEFAULT_RUNTIME_DIR / "relay.sock"
@@ -462,9 +463,13 @@ async function gotoGemini(page, url) {
   }
 }
 
-async function waitReady(page, maxWaitMs = 45000) {
-  const deadline = Date.now() + maxWaitMs;
+async function waitReady(page, maxWaitMs = 35000) {
+  const envTimeoutSec = Number(process.env.AGY_BRIDGE_READY_TIMEOUT_S || "");
+  const effectiveWaitMs = Number.isFinite(envTimeoutSec) && envTimeoutSec > 0 ? envTimeoutSec * 1000 : maxWaitMs;
+  const waitStartedAt = Date.now();
+  const deadline = waitStartedAt + effectiveWaitMs;
   let boxFirstSeenAt = 0;
+  let reloaded = false;
   while (Date.now() < deadline) {
     const auth = await checkAuth(page);
     if (auth) return { ok: false, reason: auth };
@@ -472,7 +477,7 @@ async function waitReady(page, maxWaitMs = 45000) {
       const box = document.querySelector(
         'rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]'
       );
-      let modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+      let modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]');
       if (!modeBtn) {
         const btns = Array.from(document.querySelectorAll("button"));
         modeBtn =
@@ -487,28 +492,62 @@ async function waitReady(page, maxWaitMs = 45000) {
       const modeVis = Boolean(
         modeBtn && modeBtn.getBoundingClientRect().width > 0 && modeBtn.getBoundingClientRect().height > 0
       );
-      return { boxVis, modeVis };
+      return {
+        boxVis,
+        modeVis,
+        readyState: document.readyState || "",
+        textLen: ((document.body && document.body.innerText) || "").trim().length,
+      };
     });
     if (state.boxVis && state.modeVis) return { ok: true, reason: "" };
     if (state.boxVis) {
       if (!boxFirstSeenAt) boxFirstSeenAt = Date.now();
-      else if (Date.now() - boxFirstSeenAt >= 18000) {
+      else if (Date.now() - boxFirstSeenAt >= 2000) {
         return { ok: true, reason: "box_ready_mode_picker_deferred" };
+      }
+    } else {
+      boxFirstSeenAt = 0;
+      if (
+        !reloaded &&
+        Date.now() - waitStartedAt >= 15000 &&
+        (state.readyState !== "complete" || state.textLen < 40)
+      ) {
+        reloaded = true;
+        await page.reload({ waitUntil: "commit", timeout: 15000 }).catch(() =>
+          page.evaluate(() => location.reload()).catch(() => {})
+        );
+        await page.waitForTimeout(500);
+        continue;
       }
     }
     await page.waitForTimeout(150);
   }
   const auth = await checkAuth(page);
   if (auth) return { ok: false, reason: auth };
-  const signinVis = await page.evaluate(() => {
+  const diag = await page.evaluate(() => {
     const els = Array.from(document.querySelectorAll('a[href*="accounts.google.com"], button, a'));
-    return els.some((el) => {
+    const signinVis = els.some((el) => {
       const t = (el.innerText || "").trim().toLowerCase();
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0 && (t === "sign in" || t === "登录");
     });
+    const box = document.querySelector(
+      'rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]'
+    );
+    const modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]');
+    return {
+      signinVis,
+      url: (location.href || "").slice(0, 120),
+      readyState: document.readyState || "unknown",
+      hasBox: Boolean(box),
+      hasModeBtn: Boolean(modeBtn),
+    };
   });
-  return { ok: false, reason: signinVis ? "signin_required" : "timeout_waiting_for_gemini_ready" };
+  if (diag.signinVis) return { ok: false, reason: "signin_required" };
+  return {
+    ok: false,
+    reason: `timeout_waiting_for_gemini_ready(url=${diag.url},readyState=${diag.readyState},hasBox=${diag.hasBox},hasModeBtn=${diag.hasModeBtn})`,
+  };
 }
 
 function isCustomGemUrl(url) {
@@ -1060,25 +1099,61 @@ async function uploadAttachments(page, filePaths, uploadTimeoutS, debugUpload, u
 }
 
 async function insertAndSend(page, text) {
+  const canary = "<!-- AGY_EOF_" + Math.random().toString(16).slice(2, 10) + Date.now().toString(16).slice(-4) + " -->";
+  const payload = text ? (String(text).trimEnd().endsWith(canary) ? String(text) : String(text) + "\n\n" + canary) : canary;
   const insRes = await page.evaluate(
     ({ fnSrc, selectors, txt }) => {
       const fn = eval("(" + fnSrc + ")");
       return fn({ selectors, text: txt });
     },
-    { fnSrc: INSERT_JS_SRC, selectors: EDITOR_SELECTORS, txt: text }
+    { fnSrc: INSERT_JS_SRC, selectors: EDITOR_SELECTORS, txt: payload }
   );
-  if (!insRes || !insRes.ok) {
-    try {
-      await page.focus('rich-textarea div[role="textbox"] >> nth=0');
-    } catch (_eFocus) {
-      await page.evaluate(() => {
-        const el = document.querySelector(
-          'rich-textarea div[role="textbox"], div[contenteditable="true"][role="textbox"]'
-        );
-        if (el) el.focus();
-      });
+  const pastedText = insRes && typeof insRes.text === "string" ? insRes.text : "";
+  if (!insRes || !insRes.ok || !pastedText.trimEnd().endsWith(canary)) {
+    await page.evaluate(({ selectors }) => {
+      const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || []);
+      for (const s of ordered) {
+        const el = document.querySelector(s);
+        if (!el) continue;
+        el.focus();
+        if (el.tagName && el.tagName.toLowerCase() === "textarea") {
+          el.value = "";
+        } else {
+          el.textContent = "";
+        }
+        break;
+      }
+    }, { selectors: EDITOR_SELECTORS }).catch(() => {});
+    const encoder = new TextEncoder();
+    let chunk = "";
+    let chunkBytes = 0;
+    for (const ch of payload) {
+      const cb = encoder.encode(ch).length;
+      if (chunk && chunkBytes + cb > 16384) {
+        await page.keyboard.insertText(chunk);
+        chunk = ch;
+        chunkBytes = cb;
+      } else {
+        chunk += ch;
+        chunkBytes += cb;
+      }
     }
-    await page.keyboard.insertText(text);
+    if (chunk) {
+      await page.keyboard.insertText(chunk);
+    }
+    const readBack = await page.evaluate(({ selectors }) => {
+      const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || []);
+      for (const s of ordered) {
+        const el = document.querySelector(s);
+        if (!el) continue;
+        if (el.tagName && el.tagName.toLowerCase() === "textarea") return el.value || "";
+        return el.innerText !== undefined ? el.innerText : (el.textContent || "");
+      }
+      return "";
+    }, { selectors: EDITOR_SELECTORS });
+    if (!String(readBack || "").trimEnd().endsWith(canary)) {
+      throw new Error("Prompt injection truncated or missing EOF canary (" + canary + "); refusing to click Send.");
+    }
   }
   try {
     await page.waitForFunction(
@@ -2123,6 +2198,7 @@ class WarmPoolWorkerClient:
         self._ready_event.clear()
         self._ready_payload = None
 
+        worker_env, _ = network_profile.build_worker_subprocess_env(route="gemini")
         proc = subprocess.Popen(
             [str(ego_bin), "nodejs"],
             stdin=subprocess.PIPE,
@@ -2132,6 +2208,7 @@ class WarmPoolWorkerClient:
             encoding="utf-8",
             errors="replace",
             start_new_session=True,
+            env=worker_env,
         )
         assert proc.stdin is not None
         try:
@@ -2950,18 +3027,7 @@ def relay_via_warm_pool(
         if raw_paths:
             staging_tmp = tempfile.TemporaryDirectory(prefix="agy_warm_upload_")
             stg_dir = Path(staging_tmp.name)
-            seen_att = set()
-            for rp in raw_paths:
-                resolved = rp.expanduser().resolve()
-                if not resolved.is_file() or resolved.stat().st_size <= 0 or str(resolved) in seen_att:
-                    continue
-                seen_att.add(str(resolved))
-                spec = web_relay.prepare_upload_spec(resolved, stg_dir)
-                specs.append(spec)
-                try:
-                    attach_chars += len(resolved.read_text(encoding="utf-8", errors="replace"))
-                except OSError:
-                    attach_chars += resolved.stat().st_size
+            specs, attach_chars = web_relay.prepare_upload_specs(raw_paths, stg_dir, skip_missing=True)
 
         attachments = [str(s["upload_path"]) for s in specs]
         assets_dir_str = str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None else ""

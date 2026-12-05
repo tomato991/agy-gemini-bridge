@@ -532,8 +532,9 @@ class TestHarnessAndEgoMidStreamGrace:
                 bridge_root=tmp_path / "bridge",
             )
         candidates_count = len(web_relay._build_harness_model_candidates("4 Neon"))
-        # 240 * candidates + grace(240) + upload(30*2=60) + wait_allow(60) + 60
-        expected_min = 240 * candidates_count + 240 + 60 + 60 + 60
+        # v3.0.0 single-txt bundle merges snap.md + extra.txt into 1 upload:
+        # 240 * candidates + grace(240) + upload(30*1=30) + wait_allow(60) + 60
+        expected_min = 240 * candidates_count + 240 + 30 + 60 + 60
         assert mock_sub.call_args.kwargs["timeout"] >= expected_min
 
 

@@ -19,6 +19,7 @@ import contextlib
 import fcntl
 import fnmatch
 import hashlib
+import importlib
 import inspect
 import json
 import os
@@ -68,7 +69,7 @@ try:
 except ImportError:
     prompt_presets = None  # type: ignore[assignment]
 
-BRIDGE_VERSION = "2.11.0"
+BRIDGE_VERSION = "3.1.0"
 
 SNAPSHOT_EXCLUDED_DIRS = frozenset({
     ".git",
@@ -111,6 +112,8 @@ MIN_UPLOAD_TIMEOUT_SECONDS = 5.0
 MAX_UPLOAD_TIMEOUT_SECONDS = 180.0
 MAX_INLINE_FALLBACK_BYTES = 32768
 DEFAULT_INLINE_TRANSPORT_BYTES = int(os.environ.get("AGY_BRIDGE_INLINE_BYTES", "49152") or 49152)
+INLINE_PASTE_MAX_UTF16_CHARS = 85000
+INLINE_PASTE_MAX_UTF8_BYTES = 96 * 1024
 DEFAULT_HYBRID_SMALL_FILE_BYTES = 16384
 MAX_LOCAL_LLM_PROMPT_CHARS = 10000
 GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
@@ -156,7 +159,7 @@ GEM_IDLE_PLACEHOLDERS = {
     "05_CONTEXT_EXTRA.txt": "(idle - no extra context attached)\n",
 }
 
-PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v2.11.0)
+PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v3.1.0)
 
 This directory is the shared 7-folder relay bus between local Antigravity (AGY)
 and Gemini web / Gem / local sentinel execution pools.
@@ -6433,6 +6436,7 @@ _FALLBACK_PRESETS = (
     {"name": "wish-implement", "summary": "Bounded implementation with mechanical verification"},
     {"name": "wish-debug", "summary": "Root-cause debugging with minimal patch"},
     {"name": "wish-compress", "summary": "Dense technical compression without losing invariants"},
+    {"name": "wish-patch", "summary": "Zero-escape AGY_PATCH_V1 anchored patch output"},
 )
 
 
@@ -6557,7 +6561,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_relay.add_argument("--thinking", default=None, help="Target thinking depth hint (default: High)")
     p_relay.add_argument("--gem-url", default=None, help="Optional custom Gemini Gem URL")
     p_relay.add_argument("--account-url", default=None, help="Explicit Gemini account URL (e.g. https://gemini.google.com/u/1/app)")
-    p_relay.add_argument("--preset", default=None, choices=("wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress"), help="Poteto-Mode prompt preset")
+    p_relay.add_argument("--preset", default=None, choices=("wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress", "wish-patch"), help="Poteto-Mode prompt preset")
     p_relay.add_argument("--compact", dest="compact", action="store_true", default=None, help="Enforce terse Poteto-Mode output contract")
     p_relay.add_argument("--no-compact", dest="compact", action="store_false", help="Disable compact output contract")
     p_relay.add_argument("--full-stdout", action="store_true", default=False, help="Emit full uncompacted output on stdout")
@@ -6600,7 +6604,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_run.add_argument("--thinking", default="High", help="Target thinking depth (default: High)")
         p_run.add_argument("--instructions", default=None, help="Task instructions for Gemini (or pass positional prompt)")
         p_run.add_argument("--mode", default="auto", choices=("auto", "ego-browser", "browser-harness", "cdp", "local-llm", "http-api", "bundle"), help="Relay channel")
-        p_run.add_argument("--preset", default=None, choices=("wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress"), help="Poteto-Mode prompt preset")
+        p_run.add_argument("--preset", default=None, choices=("wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress", "wish-patch"), help="Poteto-Mode prompt preset")
         p_run.add_argument("--compact", dest="compact", action="store_true", default=None, help="Enforce terse Poteto-Mode output contract")
         p_run.add_argument("--no-compact", dest="compact", action="store_false", help="Disable compact output contract")
         p_run.add_argument("--account-url", default=None, help="Explicit Gemini account URL (e.g. https://gemini.google.com/u/1/app)")
@@ -6784,7 +6788,88 @@ def build_parser() -> argparse.ArgumentParser:
     if dx_ops is not None and hasattr(dx_ops, "register_dx_subparsers"):
         dx_ops.register_dx_subparsers(sub, [common])
 
+    p_upgrade = sub.add_parser("upgrade", parents=[common], help="Zero-restart staged upgrade of repo, runtime epoch, and MCP worker")
+    p_upgrade.add_argument("--dry-run", action="store_true", default=False, help="Preview upgrade steps without modifying disk or switching epoch")
+    p_upgrade.add_argument("--skip-pull", action="store_true", default=False, help="Skip git pull --ff-only and validate/hot-swap current tree")
+    p_upgrade.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
+
+    p_patch_apply = sub.add_parser("patch-apply", parents=[common], help="Apply an AGY_PATCH_V1 anchored patch deterministically")
+    p_patch_apply.add_argument("patch_file", help="Path to AGY_PATCH_V1 patch file, or '-' for stdin")
+    p_patch_apply.add_argument("--repo", default=".", help="Target git repository or worktree root (default: .)")
+    p_patch_apply.add_argument("--base", default=None, help="Optional base commit SHA for 3-way fallback merge")
+    p_patch_apply.add_argument("--dry-run", action="store_true", default=False, help="Validate and simulate patch apply without writing files")
+    p_patch_apply.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
+
+    p_factory = sub.add_parser("factory", parents=[common], help="Run parallel patch factory and verification into refs/bridge/verified/<id>")
+    p_factory.add_argument("--spec", required=True, help="Path to factory task/batch spec JSON (or '-' for stdin)")
+    p_factory.add_argument("--repo", default=".", help="Target git repository root (default: .)")
+    p_factory.add_argument("--dry-run", action="store_true", default=False, help="Evaluate factory gates and preview plan without executing")
+    p_factory.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
+
+    p_land = sub.add_parser("land", parents=[common], help="Merge verified refs/bridge/verified/<id> commits into clean repo")
+    p_land.add_argument("task_ids", nargs="+", help="One or more verified task IDs to land")
+    p_land.add_argument("--repo", default=".", help="Target git repository root (default: .)")
+    p_land.add_argument("--verify-cmd", default=None, help="Optional post-merge verification command")
+    p_land.add_argument("--dry-run", action="store_true", default=False, help="Preview merge plan without modifying target repository")
+    p_land.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
+
+    p_lint = sub.add_parser("lint", parents=[common], help="Run structural invariant checks (prose budgets, shim cap, hygiene, imports, schemas, version lockstep)")
+    p_lint.add_argument("--repo", default=str(Path(__file__).resolve().parent), help="Target repository root")
+    p_lint.add_argument("--skip-version-lockstep", action="store_true", default=False, help="Skip cross-module version lockstep check")
+    p_lint.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
+
+    p_eval_ctx = sub.add_parser("eval-context", parents=[common], help="Run Poteto 4-step context inventory, leak audit, and blinded ablation")
+    p_eval_ctx.add_argument("--repo", default=str(Path(__file__).resolve().parent), help="Target repository root")
+    p_eval_ctx.add_argument("--replicates", type=int, default=3, help="Replicates per condition (default: 3)")
+    p_eval_ctx.add_argument("--prune-delta", type=float, default=2.0, help="Pre-registered prune delta (default: 2.0)")
+    p_eval_ctx.add_argument("--baseline-ref", default="HEAD~1", help="Git ref for legacy unpruned prose baseline")
+    p_eval_ctx.add_argument("--seed", type=int, default=42, help="Random seed for blind ID assignment")
+    p_eval_ctx.add_argument("--out-md", default=None, help="Optional Markdown scorecard output path")
+    p_eval_ctx.add_argument("--out-json", default=None, help="Optional JSON report output path")
+    p_eval_ctx.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
+
     return parser
+
+
+def _dispatch_lazy_cmd(module_name: str, func_name: str, args: argparse.Namespace) -> Any:
+    """Lazily import a CLI handler module and invoke its entrypoint."""
+    try:
+        mod = importlib.import_module(module_name)
+    except ImportError as exc:
+        raise BridgeError(f"{module_name} module is not available: {exc}") from exc
+    fn = getattr(mod, func_name, None)
+    if fn is None:
+        raise BridgeError(f"{module_name}.{func_name} is not available")
+    try:
+        return fn(args)
+    except BridgeError:
+        raise
+    except Exception as exc:
+        raise BridgeError(str(exc)) from exc
+
+
+def cmd_upgrade(args: argparse.Namespace) -> Any:
+    return _dispatch_lazy_cmd("upgrade_ops", "cmd_upgrade", args)
+
+
+def cmd_patch_apply(args: argparse.Namespace) -> Any:
+    return _dispatch_lazy_cmd("patch_applier", "cmd_patch_apply", args)
+
+
+def cmd_factory(args: argparse.Namespace) -> Any:
+    return _dispatch_lazy_cmd("patch_factory", "cmd_factory", args)
+
+
+def cmd_land(args: argparse.Namespace) -> Any:
+    return _dispatch_lazy_cmd("patch_factory", "cmd_land", args)
+
+
+def cmd_lint(args: argparse.Namespace) -> Any:
+    return _dispatch_lazy_cmd("bridge_lint", "cmd_lint", args)
+
+
+def cmd_eval_context(args: argparse.Namespace) -> Any:
+    return _dispatch_lazy_cmd("eval_context_ablation", "cmd_eval_context", args)
 
 
 def cmd_dx(args: argparse.Namespace) -> Any:
@@ -6846,11 +6931,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "guard": cmd_guard,
         "setup": cmd_dx,
         "doctor": cmd_dx,
+        "upgrade": cmd_upgrade,
+        "patch-apply": cmd_patch_apply,
+        "factory": cmd_factory,
+        "land": cmd_land,
+        "lint": cmd_lint,
+        "eval-context": cmd_eval_context,
         "mount": cmd_mount,
         "umount": cmd_umount,
     }
     try:
         result = handlers[args.subcommand](args)
+        if isinstance(result, int) and not isinstance(result, bool):
+            return int(result)
         if isinstance(result, str):
             print(result, end="" if result.endswith("\n") else "\n")
         elif (

@@ -10,4 +10,4 @@ done
 
 REPO_DIR="$(cd -P -- "$(dirname -- "${SOURCE}")/.." && pwd)"
 export PYTHONPATH="${REPO_DIR}${PYTHONPATH:+:$PYTHONPATH}"
-exec python3 -m bridge "$@"
+exec python3 -m fast_cli "$@"

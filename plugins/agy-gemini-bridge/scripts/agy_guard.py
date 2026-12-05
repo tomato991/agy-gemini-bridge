@@ -20,8 +20,8 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-GUARD_VERSION = "2.11.0"
-POLICY_VERSION = "2.11.0-autopilot"
+GUARD_VERSION = "3.1.0"
+POLICY_VERSION = "3.1.0-autopilot"
 SCHEMA_VERSION = "1.0.0"
 FUNNEL_SCHEMA_VERSION = 2
 DEFAULT_FUNNEL_MAX_BYTES = 15 * 1024 * 1024
@@ -129,9 +129,68 @@ WHITELIST_TELEMETRY_FILENAMES = frozenset({
     "x_publish_draft.md",
     "baseline_before_bridge.json",
 })
-ARCHIVE_RESULT_RE = re.compile(r"(?:^|/)(?:03_ARCHIVE|02_OUTBOX)/.*\.result\.md$")
 
-WORKER_BRIEF_RE = re.compile(
+
+class _LazyRegex:
+    """Lazy-compiling regex proxy deferring re.compile until first use."""
+
+    __slots__ = ("_pattern", "_flags", "_compiled")
+
+    def __init__(self, pattern: str, flags: int = 0) -> None:
+        self._pattern = pattern
+        self._flags = flags
+        self._compiled: Optional[Any] = None
+
+    def _compile(self) -> Any:
+        compiled = self._compiled
+        if compiled is None:
+            compiled = re.compile(self._pattern, self._flags)
+            self._compiled = compiled
+        return compiled
+
+    @property
+    def pattern(self) -> str:
+        return self._pattern
+
+    @property
+    def flags(self) -> int:
+        if self._compiled is not None:
+            return int(self._compiled.flags)
+        return self._flags | re.UNICODE
+
+    @property
+    def is_compiled(self) -> bool:
+        return self._compiled is not None
+
+    def search(self, *args: Any, **kwargs: Any) -> Any:
+        return self._compile().search(*args, **kwargs)
+
+    def match(self, *args: Any, **kwargs: Any) -> Any:
+        return self._compile().match(*args, **kwargs)
+
+    def fullmatch(self, *args: Any, **kwargs: Any) -> Any:
+        return self._compile().fullmatch(*args, **kwargs)
+
+    def findall(self, *args: Any, **kwargs: Any) -> Any:
+        return self._compile().findall(*args, **kwargs)
+
+    def finditer(self, *args: Any, **kwargs: Any) -> Any:
+        return self._compile().finditer(*args, **kwargs)
+
+    def sub(self, *args: Any, **kwargs: Any) -> Any:
+        return self._compile().sub(*args, **kwargs)
+
+    def subn(self, *args: Any, **kwargs: Any) -> Any:
+        return self._compile().subn(*args, **kwargs)
+
+    def split(self, *args: Any, **kwargs: Any) -> Any:
+        return self._compile().split(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._compile(), name)
+ARCHIVE_RESULT_RE = _LazyRegex(r"(?:^|/)(?:03_ARCHIVE|02_OUTBOX)/.*\.result\.md$")
+
+WORKER_BRIEF_RE = _LazyRegex(
     r"(?:"
     r"^\s*你是[^\n]{0,160}(?:Swarm|swarm)"
     r"|^\s*\[(?:Stage|Worker|Subagent|Daemon)[^\]]{0,240}\]"
@@ -146,28 +205,28 @@ WORKER_BRIEF_RE = re.compile(
     r")",
     re.IGNORECASE | re.MULTILINE,
 )
-AUTOMATED_BANNER_RE = re.compile(
+AUTOMATED_BANNER_RE = _LazyRegex(
     r"(?:^\s*\[agyd\b|^\s*【副手裁决】)",
     re.IGNORECASE,
 )
-OVERRIDE_RE = re.compile(
+OVERRIDE_RE = _LazyRegex(
     r"(?:local-only|(?:不走|不用|不要用|无需用|禁用|关闭|跳过)\s*bridge|"
     r"(?<![A-Za-z])(?:skip|no|disable|without)\s+bridge(?![A-Za-z]))",
     re.IGNORECASE,
 )
 
 # Multi-signal heavy-intent classifier (Layer 0..3)
-CLAUSE_SPLIT_RE = re.compile(
+CLAUSE_SPLIT_RE = _LazyRegex(
     r"[，,。;；!！?？\n]|\.(?=\s|$)|(?:\s+(?:but|however|instead)\s+)|(?:但是|但|不过|而是)",
     re.IGNORECASE,
 )
-NEGATION_CLAUSE_RE = re.compile(
+NEGATION_CLAUSE_RE = _LazyRegex(
     r"(?:不要|无需|不用|不必|(?<![区特差识判鉴类级性告别离分])别(?![人的处离])|禁止|跳过|免于|不做|不进行|不跑|不需要|"
     r"(?<![A-Za-z])(?:no|not|without|skip|avoid|don't|do\s+not|never)(?![A-Za-z]))"
     r"\s*(?:再|去|做|跑|进行|执行|用|do|run|use)?",
     re.IGNORECASE,
 )
-EXPLICIT_LIGHT_PHRASE_RE = re.compile(
+EXPLICIT_LIGHT_PHRASE_RE = _LazyRegex(
     r"(?:"
     r"(?:把|将)?第?\s*\d+\s*行[^\n]{0,20}(?:改|换|删|加)|"
     r"改(?:一下|为|成)\s*[^\n]{0,18}(?:版本号|拼写|错别字|变量名)|"
@@ -183,7 +242,7 @@ EXPLICIT_LIGHT_PHRASE_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-LIGHT_EDIT_ANCHOR_RE = re.compile(
+LIGHT_EDIT_ANCHOR_RE = _LazyRegex(
     r"(?:"
     r"(?:把|将)?第?\s*\d+\s*行[^\n]{0,20}(?:改|换|删|加)|"
     r"第\s*\d+\s*行|"
@@ -200,7 +259,7 @@ LIGHT_EDIT_ANCHOR_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-LOCAL_GIT_ONLY_RE = re.compile(
+LOCAL_GIT_ONLY_RE = _LazyRegex(
     r"^(?:(?:同意|确认|批准|直接|请|现在|先|帮我)[,，\s]*){0,3}"
     r"(?:直接)?(?:git\s+)?"
     r"(?:合并(?:进入|到)?(?:\s*(?!(?:and|then|after|before|audit|review|update|check|explain)\b)[A-Za-z0-9_./-]{1,64})?|"
@@ -209,7 +268,7 @@ LOCAL_GIT_ONLY_RE = re.compile(
     r"(?:\s*(?:分支|branch|main|master|origin)){0,2}[!！。.\s]*$",
     re.IGNORECASE,
 )
-STRONG_HEAVY_RE = re.compile(
+STRONG_HEAVY_RE = _LazyRegex(
     r"(?:"
     r"全库梳理|全库|架构摸底|全仓|盲审|深度调研|大量日志|日志分析|长\s*rfc|rfc\s*起草|"
     r"读\s*3\s*个以上大文件|3\s*个以上[^\n]{0,12}大文件|>=\s*3[^\n]{0,12}大文件|读多个大文件|"
@@ -233,12 +292,12 @@ STRONG_HEAVY_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-DEEP_ACTION_SIGNAL_RE = re.compile(
+DEEP_ACTION_SIGNAL_RE = _LazyRegex(
     r"(?:通读|研读|规划|制定|拆解|梳理|审查|审计|复盘|重构|整合|统筹|"
     r"(?<![A-Za-z])(?:audit|architect|decompose|plan|planning|refactor|reconcile|benchmark)(?![A-Za-z]))",
     re.IGNORECASE,
 )
-ACTION_SIGNAL_RE = re.compile(
+ACTION_SIGNAL_RE = _LazyRegex(
     r"(?:阅读|通读|研读|分析|评估|规划|制定|拆解|整理|梳理|审查|审阅|审计|调研|研究|总结|对比|起草|撰写|设计|排查|诊断|"
     r"修订|评价|自评|反思|优化|完善|思考|核对|验收|对齐|拎出来|拆出|并行启动|实现一套|补全|生成|补充|"
     r"(?<![A-Za-z])(?:read|review|analyze|analyse|evaluate|plan|planning|audit|architect|decompose|"
@@ -246,12 +305,12 @@ ACTION_SIGNAL_RE = re.compile(
     r"inspect|verify|examine|critique|optimize|reconcile|integrate|migrate|prioritize|generate|implement\s+tests)(?![A-Za-z]))",
     re.IGNORECASE,
 )
-WEAK_ACTION_SIGNAL_RE = re.compile(
+WEAK_ACTION_SIGNAL_RE = _LazyRegex(
     r"(?:更新|同步|检查|看(?:一?下|看)|"
     r"(?<![A-Za-z])(?:update|sync|check)(?![A-Za-z]))",
     re.IGNORECASE,
 )
-OBJECT_SIGNAL_RE = re.compile(
+OBJECT_SIGNAL_RE = _LazyRegex(
     r"(?:日志|遥测|文档|架构|设计|代码|项目|方案|长文|推文|thread|报告|指标|源码|规范|"
     r"roadmap|排期|矩阵|路线图|计划|执行规划|"
     r"规则|策略|流程|标准|守则|机制|底层|契合度|依赖|管线|渲染|截图|画面|视觉|"
@@ -262,12 +321,12 @@ OBJECT_SIGNAL_RE = re.compile(
     r"diff|pr|pull\s+request|patch|unit\s+tests?|test\s+suite|scripts?|readme|changelog)(?![A-Za-z]))",
     re.IGNORECASE,
 )
-WEAK_OBJECT_SIGNAL_RE = re.compile(
+WEAK_OBJECT_SIGNAL_RE = _LazyRegex(
     r"(?:现状|进展|进度|模块|系统|产品|接口|"
     r"(?<![A-Za-z])(?:status|progress|modules?|interfaces?)(?![A-Za-z]))",
     re.IGNORECASE,
 )
-DELIVERABLE_SIGNAL_RE = re.compile(
+DELIVERABLE_SIGNAL_RE = _LazyRegex(
     r"(?:"
     r"(?:给出|制定|输出|提供|形成|拆出)[^\n]{0,16}(?:规划|计划|方案|路线图|排期|清单)"
     r"|(?<![A-Za-z])(?:execution\s+plan|implementation\s+plan|action\s+plan|next\s+steps|rollout\s+plan)(?![A-Za-z])"
@@ -279,12 +338,12 @@ _DOC_NOUN_PATTERN = (
     r"现状|进展|规则|策略|模块|产品|"
     r"docs?|documents?|files?|specs?|matrix|schedule|codebase|repo)"
 )
-_SINGLE_FILE_OR_PATH_RE = re.compile(
+_SINGLE_FILE_OR_PATH_RE = _LazyRegex(
     r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+\.(?:md|py|ts|tsx|js|jsx|go|rs|java|cpp|c|h|hpp|json|ya?ml|toml|txt|rst|csv|log)(?![A-Za-z0-9_.-])"
     r"|(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+",
     re.IGNORECASE,
 )
-LOCAL_MULTI_DOC_SIGNAL_RE = re.compile(
+LOCAL_MULTI_DOC_SIGNAL_RE = _LazyRegex(
     r"(?:"
     r"(?<![A-Za-z])(?:this\s+(?:project|repo|repository|codebase)|our\s+(?:project|repo|repository|codebase)|"
     r"repo|repository|codebase)(?![A-Za-z])"
@@ -293,28 +352,28 @@ LOCAL_MULTI_DOC_SIGNAL_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-PLANNING_DOC_MUTATION_RE = re.compile(
+PLANNING_DOC_MUTATION_RE = _LazyRegex(
     r"(?:(?:更新|修订|优化|完善|同步|维护|调整|拆分|整理)[^\n]{0,16}"
     r"(?:roadmap|路线图|排期|矩阵|推进计划|权威文档|架构文档|规则|策略)|"
     r"(?<![A-Za-z])(?:update|revise|sync|refine|split|reorganize)\s+(?:the\s+)?"
     r"(?:[A-Za-z0-9_-]+\s+){0,2}(?:roadmap|schedule|matrix|plan|rules|policy|guidelines)(?![A-Za-z]))",
     re.IGNORECASE,
 )
-STATUS_PHASE_LOOKUP_RE = re.compile(
+STATUS_PHASE_LOOKUP_RE = _LazyRegex(
     r"(?:(?:更新|修订|改|调整)了[^\n]{0,16}(?:吗|没有)|在哪个(?:版本)?阶段)",
     re.IGNORECASE,
 )
-ACTIVE_PLANNING_IMPERATIVE_RE = re.compile(
+ACTIVE_PLANNING_IMPERATIVE_RE = _LazyRegex(
     r"(?:全面更新|制定|规划|输出|拆分|继续优化|深入|审核|审查|审计|重构|起草|撰写|"
     r"(?<![A-Za-z])(?:audit|architect|decompose|plan|planning|draft|write|refactor)(?![A-Za-z]))",
     re.IGNORECASE,
 )
-REPO_PLANNING_DOC_RE = re.compile(
+REPO_PLANNING_DOC_RE = _LazyRegex(
     r"(?:roadmap|排期|矩阵|路线图|文档|架构|代码库|仓库|"
     r"(?<![A-Za-z])(?:docs?|documents?|schedule|matrix|roadmap|architecture|codebase|repo)(?![A-Za-z]))",
     re.IGNORECASE,
 )
-REPO_PLANNING_INTENT_RE = re.compile(
+REPO_PLANNING_INTENT_RE = _LazyRegex(
     r"(?:规划|制定|拆解|执行计划|执行规划|"
     r"(?:给出|制定|输出|提供|形成|拆出)[^\n]{0,16}(?:规划|计划|路线图|排期|清单)|"
     r"(?:更新|修订|优化|完善|同步|调整|推进)[^\n]{0,16}(?:roadmap|路线图|排期|矩阵|推进计划|计划|权威文档)|"
@@ -323,29 +382,29 @@ REPO_PLANNING_INTENT_RE = re.compile(
     r"(?<![A-Za-z])(?:plan|planning|execution\s+plan|implementation\s+plan|action\s+plan|next\s+steps|rollout\s+plan)(?![A-Za-z]))",
     re.IGNORECASE,
 )
-STRONG_PLANNING_AUDIT_RE = re.compile(
+STRONG_PLANNING_AUDIT_RE = _LazyRegex(
     r"(?:"
     r"(?:roadmap|排期|矩阵|路线图|架构|architecture|codebase)[^\n]{0,40}(?:审查|审计|规划|制定|设计|audit|review|plan|planning|architect)"
     r"|(?:审查|审计|规划|制定|设计|audit|review|plan|planning|architect)[^\n]{0,40}(?:roadmap|排期|矩阵|路线图|架构|architecture|codebase)"
     r")",
     re.IGNORECASE,
 )
-WRITING_ACTION_RE = re.compile(
+WRITING_ACTION_RE = _LazyRegex(
     r"(?:写|起草|润色|翻译|改写|撰写|实现一套|补全|生成|补充|"
     r"(?<![A-Za-z])(?:draft|write|polish|translate|rewrite|generate|implement\s+tests)(?![A-Za-z]))",
     re.IGNORECASE,
 )
-NON_EXECUTION_HEAVY_RE = re.compile(
+NON_EXECUTION_HEAVY_RE = _LazyRegex(
     r"(?:审查|审计|全库|全仓|盲审|架构摸底|技术方案|设计文档|架构文档|重构方案|roadmap|排期|矩阵|路线图|"
     r"(?<![A-Za-z])(?:audit|blind\s*audit|blind\s*review|architecture|refactor|migration\s+(?:proposal|plan|doc)|rfc|design\s+doc|codebase|repo-wide)(?![A-Za-z]))",
     re.IGNORECASE,
 )
-EXPLICIT_BRIDGE_REQUEST_RE = re.compile(
+EXPLICIT_BRIDGE_REQUEST_RE = _LazyRegex(
     r"(?:用\s*bridge|走\s*bridge|(?<![A-Za-z])(?:use|via|with)\s+bridge(?![A-Za-z])|(?<![A-Za-z])offload(?![A-Za-z]))",
     re.IGNORECASE,
 )
-_URL_STRIP_FALLBACK_RE = re.compile(r"https?://\S+", re.IGNORECASE)
-_LOCAL_CONTEXT_HINT_FALLBACK_RE = re.compile(
+_URL_STRIP_FALLBACK_RE = _LazyRegex(r"https?://\S+", re.IGNORECASE)
+_LOCAL_CONTEXT_HINT_FALLBACK_RE = _LazyRegex(
     r"(?:"
     r"(?:^|[\s\"'`(])(?:/(?:Users|home|tmp|var|opt|etc)/|\./|\.\./|~/)"
     r"|\b[A-Za-z0-9_./-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte)\b"
@@ -358,7 +417,7 @@ _LOCAL_CONTEXT_HINT_FALLBACK_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-SCOPE_DEPTH_SIGNAL_RE = re.compile(
+SCOPE_DEPTH_SIGNAL_RE = _LazyRegex(
     r"(?:这几个|这些|多个|批量|所有|整个|全量|完整|深入|核心要点|为什么|根因|爆火|趋势|对比|架构图|\d{3,4}\s*(?:字|词)|"
     r"深度|全面|详细|彻底|后续|底层|权威|并行|全局|端到端|"
     r"(?<![A-Za-z])(?:these|multiple|several|entire|whole|full|deep|core\s+points?|"
@@ -367,11 +426,11 @@ SCOPE_DEPTH_SIGNAL_RE = re.compile(
     re.IGNORECASE,
 )
 # Everyday conversation offload signals (research/Q&A, comparison, drafting, summarizing, explaining, brainstorming)
-_SHORT_EVERYDAY_VERBS_RE = re.compile(
+_SHORT_EVERYDAY_VERBS_RE = _LazyRegex(
     r"(?:对比|比较(?!好|多|少|大|小|高|低|快|慢|长|短|稳|难|合|常|明|麻|贵|简|复)|评估|解释|总结|梳理|整理|复盘|调研|润色)(?:一下|下)?",
     re.IGNORECASE,
 )
-EVERYDAY_OFFLOAD_RE = re.compile(
+EVERYDAY_OFFLOAD_RE = _LazyRegex(
     r"(?:"
     r"(?:对比|比较(?!好|多|少|大|小|高|低|快|慢|长|短|稳|难|合|常|明|麻|贵|简|复)|评估|解释|总结|梳理|整理|复盘|调研|润色)(?:一下|下)?|"
     r"优缺点|技术选型|怎么选|选哪个|可行吗|靠谱吗|值不值得|"
@@ -405,7 +464,7 @@ EVERYDAY_OFFLOAD_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-PASTED_LOG_STACK_RE = re.compile(
+PASTED_LOG_STACK_RE = _LazyRegex(
     r"(?:"
     r"Traceback\s*\(most\s+recent\s+call\s+last\):"
     r"|(?:^|\n)\s*File\s+\"[^\"]+\",\s+line\s+\d+"
@@ -418,7 +477,7 @@ PASTED_LOG_STACK_RE = re.compile(
     r")",
     re.MULTILINE,
 )
-TECHNICAL_DOMAIN_RE = re.compile(
+TECHNICAL_DOMAIN_RE = _LazyRegex(
     r"(?:触发|分类器|路由|并发|锁|缓存|内存|性能|延迟|调度|协议|接口|模块|系统|模型|"
     r"数据库|索引|队列|容器|部署|构建|编译|测试|单测|回归|沙箱|权限|安全|兼容|"
     r"重构|迁移|同步|异步|状态机|守护进程|插件|钩子|权重|训练|推理|网格|材质|着色器|"
@@ -430,23 +489,23 @@ TECHNICAL_DOMAIN_RE = re.compile(
     r"shader|mesh|physics|kinematics|simulation|api|cli|sdk|mcp|gpu|cpu|fps|abi|ci|cd)(?![A-Za-z]))",
     re.IGNORECASE,
 )
-OPEN_ENGINEERING_CONSULT_RE = re.compile(
+OPEN_ENGINEERING_CONSULT_RE = _LazyRegex(
     r"(?:建议|思路|方案|做法|取舍|怎么走|如何推进|如何处理|比较|评价|评估|契合|整合|"
     r"(?<![A-Za-z])(?:architect|trade[-\s]?off|approach|strategy|recommend|"
     r"how\s+should\s+(?:we|i)|what\s+do\s+you\s+think)(?![A-Za-z]))",
     re.IGNORECASE,
 )
-_STRUCTURAL_REF_RE = re.compile(
+_STRUCTURAL_REF_RE = _LazyRegex(
     r"`[^`\n]{2,64}`"
     r"|(?:[A-Za-z0-9_.-]{1,40}/)+[A-Za-z0-9_.-]{1,64}"
     r"|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{1,48}\.(?:py|ts|tsx|js|jsx|go|rs|java|cpp|c|h|hpp|json|ya?ml|toml|md|txt|rst|csv|log|sh|html|css)(?![A-Za-z0-9_.-])",
     re.IGNORECASE,
 )
-EVERYDAY_ITERATIVE_REFINEMENT_RE = re.compile(
+EVERYDAY_ITERATIVE_REFINEMENT_RE = _LazyRegex(
     r"(?:另外|前提是|如果改成)[^\n]{6,48}(?:继续优化|细化|怎么|能不能|行不行)",
     re.IGNORECASE,
 )
-TRIVIAL_LOCAL_RE = re.compile(
+TRIVIAL_LOCAL_RE = _LazyRegex(
     r"^\s*(?:"
     r"(?:你好|您好|hi|hello|hey|ok|okay|好的|好|行|嗯|收到|谢谢|感谢|继续|继续吧|重试|再试一次|"
     r"好了|重启了|跑通了|确认|明白|了解|知道了|赞|厉害|棒|"
@@ -461,21 +520,21 @@ TRIVIAL_LOCAL_RE = re.compile(
 )
 HEAVY_INTENT_RE = STRONG_HEAVY_RE
 NEGATION_PREFIX_RE = NEGATION_CLAUSE_RE
-USER_REQUEST_RE = re.compile(
+USER_REQUEST_RE = _LazyRegex(
     r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>",
     re.DOTALL | re.IGNORECASE,
 )
-CONTEXT_SUMMARY_RE = re.compile(
+CONTEXT_SUMMARY_RE = _LazyRegex(
     r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>",
     re.DOTALL | re.IGNORECASE,
 )
 
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_EMAIL_RE = _LazyRegex(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _HOST_PATH_PREFIXES = r"(?:/home|/public|/tmp|/Users|/root|/var|/opt|/mnt|/run/user)"
-_HOST_PATH_RE = re.compile(
+_HOST_PATH_RE = _LazyRegex(
     rf"(?:{_HOST_PATH_PREFIXES}|~)(?:/[^\s\"'`<>|;,)\]]*)+/?|{_HOST_PATH_PREFIXES}/?"
 )
-_DEVTOOLS_WS_RE = re.compile(r"^/devtools/browser/[A-Za-z0-9._-]+$")
+_DEVTOOLS_WS_RE = _LazyRegex(r"^/devtools/browser/[A-Za-z0-9._-]+$")
 
 
 def _utc_now_iso() -> str:
@@ -3845,8 +3904,8 @@ def _extract_read_requests(
     return [(req["norm_path"], req["width"]) for req in requests]
 
 
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
-_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_ENV_ASSIGN_RE = _LazyRegex(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
+_PYTHON_BIN_RE = _LazyRegex(r"^python(?:\d+(?:\.\d+)*)?$")
 _PYTHON_NOARG_FLAGS = frozenset({
     "-B", "-E", "-I", "-O", "-OO", "-P", "-S", "-s", "-u", "-v", "-x", "-q",
 })
@@ -5031,6 +5090,11 @@ def evaluate_hook(
 
     if _is_exempt():
         return _allow_response(platform, event)
+
+    if event == "PreToolUse":
+        tool_name, _args = _extract_tool_call(platform, payload)
+        if tool_name in CMD_TOOLS or tool_name not in READ_TOOLS:
+            return _allow_response(platform, "PreToolUse")
 
     mode = _resolve_mode()
     if mode == "off":

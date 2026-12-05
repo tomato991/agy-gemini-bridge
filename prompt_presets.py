@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lauren Tan (@poteto) Wish-Driven Prompt Harness for agy-gemini-bridge v2.11.0.
+"""Lauren Tan (@poteto) Wish-Driven Prompt Harness for agy-gemini-bridge v3.1.0.
 
 Implements Inverse Pyramid wish presets, a ~78-token strict output contract,
 conversational filler stripping outside code fences, structured re-ingestion
@@ -153,6 +153,30 @@ POTETO_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
         "gate_default": "Include `VERIFY:` checklist confirming zero lost invariants, thresholds, or test gates.",
         "requires_evidence": False,
+    },
+    "wish-patch": {
+        "name": "wish-patch",
+        "default_task_type": "architecture",
+        "description": "Zero-escape AGY_PATCH_V1 anchored patch output contract with anti-lazy-elision enforcement.",
+        "anti_job_default": (
+            "- Do NOT emit lazy elisions (`# ... existing code`, `// ... existing`, `// rest of function`, `/* ... */`, or bare `...` comment placeholders) in `====REPLACE`.\n"
+            "- Do NOT output prose summaries or JSON-escaped diffs outside the `@@AGY_PATCH_V1` envelope.\n"
+            "- Do NOT modify files outside the requested target write-set or `.git/`."
+        ),
+        "directive_heading": "AGY_PATCH_V1 Output Contract (STRICT)",
+        "directive_body": (
+            "Emit ONLY one raw `AGY_PATCH_V1` envelope (or one fenced block) matching this exact grammar:\n"
+            "@@AGY_PATCH_V1 base=<sha_or_HEAD>\n"
+            "@@FILE: <rel_path> OP=CREATE|MODIFY|DELETE\n"
+            "<<<<SEARCH [symbol=<qualname>]\n"
+            "<verbatim original lines; omit SEARCH lines for OP=CREATE>\n"
+            "====REPLACE\n"
+            "<complete verbatim replacement lines; zero lazy elisions>\n"
+            ">>>>END\n"
+            "@@END_AGY_PATCH_V1"
+        ),
+        "gate_default": "Ensure every SEARCH block matches verbatim, REPLACE is complete with zero lazy `# ... existing code` elisions, and end with `VERIFY: <exact test command>`.",
+        "requires_evidence": True,
     },
 }
 
@@ -534,6 +558,11 @@ def lint_evidence_output(
 
     if preset in ("wish-plan", "wish-compress"):
         passed = bool(raw.strip()) and has_verify_line
+    elif preset == "wish-patch":
+        has_envelope = "@@AGY_PATCH_V1" in raw and "@@END_AGY_PATCH_V1" in raw
+        if not has_envelope:
+            warnings.append("Missing AGY_PATCH_V1 envelope markers.")
+        passed = bool(raw.strip()) and has_envelope
     else:
         passed = bool(raw.strip()) and has_file_line and has_verify_line
 
