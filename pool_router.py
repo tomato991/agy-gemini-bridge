@@ -140,7 +140,7 @@ def probe_local_llm_cached(
     *,
     ttl_s: float = DEFAULT_LOCAL_HEALTH_TTL_S,
     allow_live_probe: bool = True,
-    probe_timeout_s: float = 0.15,
+    probe_timeout_s: float = 0.5,
     cache_dir: Optional[Union[str, Path]] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     """Return local LLM health using TTL cache first, probing /v1/models only if stale."""
