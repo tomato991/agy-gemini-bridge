@@ -16,8 +16,9 @@ All notable changes to `agy-gemini-bridge` are documented in this file.
 ### Changed
 - **>= 60% Agent-Facing Prose Pruning**:
   - Pruned `plugins/agy-gemini-bridge/rules/AGENTS.md` (`5,202 B -> <= 1,500 B`), `skills/agy-gemini-bridge/SKILL.md` (`11,203 B -> <= 3,200 B`), `plugins/agy-gemini-bridge/skills/bridge/SKILL.md` (`3,735 B -> <= 1,600 B`), `skills/agy-gemini-bridge/references/MANUAL.md` (`37,126 B -> <= 13,500 B`), and `WEB_GEMINI_SETUP_AND_PLAYBOOK.md` (`33,344 B -> <= 11,500 B`, translated to English-only).
-- **Version Lockstep (`3.1.0`)**:
+- **Version Lockstep & Visual Documentation (`3.1.0`)**:
   - Synchronized `3.1.0` across `bridge.py`, `autopilot.py`, `pool_router.py`, `prompt_presets.py`, `plugins/agy-gemini-bridge/plugin.json`, rules, skills, `README.md`, `CHANGELOG.md`, and `assets/*.svg`.
+  - Added 3 vector SVG architecture, benchmark, and value-pillar diagrams (`assets/hot_mcp_and_patch_factory.svg`, `assets/v310_performance_benchmarks.svg`, `assets/why_agy_bridge_advantages.svg`) and synced `README.md`, `MANUAL.md`, and `WEB_GEMINI_SETUP_AND_PLAYBOOK.md` with measured `v2.11.0 -> v3.1.0` outcomes.
 
 ## [3.0.0] - 2026-12-05
 

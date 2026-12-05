@@ -108,7 +108,13 @@ agy-bridge submit --task-id <taskId> --clipboard && agy-bridge collect --task-id
 # 3. Auto relay & background watch
 agy-bridge relay --task-id <taskId> --mode auto --reuse-existing
 agy-bridge watch --once
+
+# 4. Dual-end Git patch factory (--preset wish-patch)
+agy-bridge factory --spec factory_spec.json --repo .
+agy-bridge land <taskId> --repo . --verify-cmd "pytest -q"
 ```
+
+- **Transport Hardening (`network_profile.py`, `web_relay.py`, v3.1.0)**: Enforces unified proxy routing + `--disable-quic`, `<=85k` UTF-16 (`96 KiB` UTF-8 exact surrogate counting) isolated `ClipboardEvent('paste')` with `16 KB` chunk fallback and fail-closed `AGY_EOF` canary, single-`.txt` bundle aggregation (`<=350 KiB`, `12.0s` stall fallback), and `35.0s` `_wait_ready` with `15s` soft-reload recovery.
 
 ---
 
