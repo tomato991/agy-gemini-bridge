@@ -90,7 +90,7 @@ class TestPluginMetadataAndContracts(GuardBaseTestCase):
     def test_plugin_and_hooks_json_schema(self) -> None:
         plugin_meta = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin_meta["name"], "agy-gemini-bridge")
-        self.assertIn(plugin_meta["version"], ("2.9.1", agy_guard.GUARD_VERSION))
+        self.assertIn(plugin_meta["version"], ("2.9.1", "3.0.0", agy_guard.GUARD_VERSION))
         self.assertTrue(plugin_meta["description"])
 
         hooks_cfg = json.loads((PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))
@@ -1208,7 +1208,7 @@ class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
             )
 
     def test_contract_b_schema_v2_decision_id_cross_link_and_zero_leakage(self) -> None:
-        self.assertEqual(agy_guard.POLICY_VERSION, "3.0.0-autopilot")
+        self.assertEqual(agy_guard.POLICY_VERSION, "3.1.0-autopilot")
         self.assertEqual(agy_guard.DEFAULT_FUNNEL_MAX_BYTES, 15 * 1024 * 1024)
         self.assertEqual(agy_guard.DEFAULT_FUNNEL_MAX_ARCHIVES, 5)
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
@@ -1978,7 +1978,7 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
 
     def test_rules_agents_md_v270_english_hygiene(self) -> None:
         rules_text = (PLUGIN_DIR / "rules" / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("v3.0.0", rules_text)
+        self.assertTrue("v3.0.0" in rules_text or "v3.1.0" in rules_text)
         self.assertIn("trigger_sensitivity", rules_text)
         self.assertIn("repo_planning", rules_text)
         self.assertIsNone(re.search(r"[\u4e00-\u9fff]", rules_text))
