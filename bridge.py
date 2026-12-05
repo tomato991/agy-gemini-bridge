@@ -5849,7 +5849,11 @@ def cmd_pools(args: argparse.Namespace) -> Dict[str, Any]:
     root = resolve_bridge_root(getattr(args, "bridge_root", None))
     cfg = _read_user_guard_config_raw()
     llm_url = str(cfg.get("local_llm_url") or DEFAULT_LLM_URL)
-    if pool_router is not None and hasattr(pool_router, "probe_local_llm_cached"):
+    if (
+        _is_local_llm_reachable.__module__ == __name__
+        and pool_router is not None
+        and hasattr(pool_router, "probe_local_llm_cached")
+    ):
         local_ok, local_info = pool_router.probe_local_llm_cached(
             llm_url,
             ttl_s=float(cfg.get("local_llm_health_ttl_s") or 30.0),

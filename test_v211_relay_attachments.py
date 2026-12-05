@@ -32,6 +32,7 @@ def _isolate_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guard_cfg: di
         (cfg_dir / "guard.json").write_text(json.dumps(guard_cfg), encoding="utf-8")
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("AGY_BRIDGE_TELEMETRY_DIR", str(tmp_path / "telemetry"))
+    monkeypatch.setenv("AGY_BRIDGE_LOCAL_HEALTH_CACHE", str(tmp_path / "local_llm_health.json"))
     monkeypatch.delenv("AGY_BRIDGE_LOCAL_LLM_AUTO", raising=False)
     monkeypatch.delenv("AGY_BRIDGE_BROWSER_POLICY", raising=False)
     monkeypatch.delenv("AGY_BRIDGE_NO_LAUNCH", raising=False)
@@ -391,7 +392,15 @@ def test_presets_pools_cli_compact_reingest_and_http_api(
     with mock.patch.object(bridge, "_is_local_llm_reachable", return_value=False), mock.patch.object(
         bridge.web_relay, "get_browser_harness_status", return_value={"usable": False}
     ):
-        pools_res = _run_cli(["pools", "--bridge-root", str(root), "--no-sync"])
+        if bridge.pool_router is not None and hasattr(bridge.pool_router, "probe_local_llm_cached"):
+            with mock.patch.object(
+                bridge.pool_router,
+                "probe_local_llm_cached",
+                return_value=(False, {"url": bridge.DEFAULT_LLM_URL, "healthy": False}),
+            ):
+                pools_res = _run_cli(["pools", "--bridge-root", str(root), "--no-sync"])
+        else:
+            pools_res = _run_cli(["pools", "--bridge-root", str(root), "--no-sync"])
     assert pools_res["command"] == "pools"
     assert pools_res["local_llm"]["healthy"] is False
 
