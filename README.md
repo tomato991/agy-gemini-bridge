@@ -3,8 +3,8 @@
 [![Release](https://img.shields.io/badge/release-v3.2.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB.svg)](https://www.python.org/)
-[![Platform: Linux | macOS](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)](#reference)
-[![Tests: 426 Offline](https://img.shields.io/badge/tests-426%20offline-brightgreen.svg)](#reference)
+[![Platform: Linux | macOS | Windows](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#reference)
+[![Tests: 478 Offline](https://img.shields.io/badge/tests-478%20offline-brightgreen.svg)](#reference)
 
 Offload heavy repository reading, multi-document planning, blind code audits, deep research, and everyday technical reasoning from **Antigravity (AGY) CLI/IDE** (or terminal coding agents) to **Web Gemini** in your existing Chrome session — or an optional local sentinel on `127.0.0.1:11435` (zero cloud tokens) — and return only a condensed Markdown report (`~14 KB` digest in `~200 KB` core-module self-audits) so your coding agent stays fast and lean.
 
@@ -28,6 +28,9 @@ Reading large files, exploring repositories, or running long RFC iterations insi
 - **Unified `StreamSettleTracker` & Thinking-Flicker Normalization (`web_relay.py`, `relay_daemon.py`)**: Shared across CDP, `browser-harness`, and `WarmPoolDaemon` (`relay_daemon.py` imports directly from `web_relay.py`). Sets `ack = (response_count > baseline_count) or stop_visible`, settles only when `not stop_visible`, `stable_hits >= 3`, and `stable_span_s >= 2.0`, and normalizes `"Show thinking"` collapse/toggle state so thinking-panel flicker triggers neither false resets nor premature settles.
 - **4-Tier DOM/SVG Extraction SSOT & Native File Chooser Upload (`web_relay.py`)**: `EXTRACT_RESPONSE_MARKDOWN_JS` lives in `web_relay.py` as single source of truth (`single_extract_js_ssot`) with 4 tiers: `code-block pre code` -> inline `<svg viewBox>` serialized via `XMLSerializer` into fenced `svg` blocks -> `immersive-entry-chip` / `design-canvas` / `content-draft` card DOM extraction -> text fallback with bare `"SVG"` / `"Code"` sentinel retry. `_upload_playwright_attachments` adds native Playwright `page.expect_file_chooser()` upload fallback with upload chip verification.
 - **Stdlib Log Compaction, Declarative `AGY_NEED_FILES`, Visual Artifact Routing & Lints (`sanitizer.py`, `bridge.py`, `agy_guard.py`, `bridge_lint.py`)**: `compact_tool_stdout(text, *, is_diff=False, max_bytes=8192)` leaves diffs (`is_diff=True`) and `<= 8,192 B` payloads untouched while compacting oversized non-diff CLI logs to head + tail + `FAILED|ERROR|Traceback|AssertionError|panic:` lines (opt-in `AGY_USE_RTK=1`). `extract_need_files_marker` / `resolve_need_files_safe` handle passive `AGY_NEED_FILES: [...]` requests under repo-root/`.agy-bridge-policy.toml`/secret/size validation gated by `AGY_ENABLE_AUTO_FILE_BUNDLE=1` (max `1` hop). `detect_visual_artifact_intent(prompt)` routes diagram/SVG/architecture/illustration requests to `design-canvas`, long sessions (`> 6` turns) emit `REMINDER_DRIFT_HINT` (`<= 180` chars), and `bridge_lint.py` enforces `single_extract_js_ssot` + `mcp_tool_cap_yagni` (`<= 8` MCP tools).
+- **Relay, Pool & 402 Circuit-Breaker Hardening (`web_relay.py`, `pool_router.py`, `relay_daemon.py`, `bridge.py`)**: Adds an automatic HTTP `402` billing cooldown circuit breaker (`billing_cooldown_402`) to prevent repeated failed API fallbacks, fast CDP pre-probing without duplicate TCP probes after `discover_cdp_endpoint`, `Runtime.evaluate` timeout resilience, and clean-room waterfill quota scheduling.
+- **Guard, Swarm CLI & Telemetry Accuracy (`agy_guard.py`, `autopilot.py`, `analytics.py`, `usage_report.py`, `plugins/agy-gemini-bridge/rules/AGENTS.md`)**: Hard-deny read-budget blocks emit concrete `bridge_run(files=...)` templates populated with the session's actual read paths; pre-dispatch skips local telemetry/status/mutation queries more accurately; Swarm workers receive concise CLI offload instructions within the `<= 1,800 B` `AGENTS.md` budget; `bridge_jobs(action="wait", job_ids=[...])` supports multi-job waits in one round-trip; and telemetry fixes restore accurate scenario/model attribution plus `reingest_saved_tokens_est` accounting.
+- **Cross-Platform Packaging, Shared Utilities & MCP Discovery (`_bridge_util.py`, `install.ps1`, `Dockerfile`, `server.json`, `smithery.yaml`, `glama.json`, `llms.txt`, `pyproject.toml`)**: Consolidates shared helpers and cross-platform file locking into `_bridge_util.py`, adds Windows PowerShell installer (`install.ps1`), container image (`Dockerfile`), MCP registry discovery manifests (`server.json`, `smithery.yaml`, `glama.json`, `llms.txt`), `fast_cli.py` `gc` support, and `478` offline tests (`test_v320_invariants.py`, `tests/test_r5_invariants.py`).
 
 ### Previous Release Highlights (`v3.1.0`): Measured Runtime, Context Budget & Hardening Specs
 
@@ -63,7 +66,7 @@ Reading large files, exploring repositories, or running long RFC iterations insi
 | Git Patch Apply & Factory Core | **`0.31 ms`** / **`403`** + **`676`** LOC | Pure stdlib 3-tier apply (`Exact -> AST -> 3-way`) + isolated worktree compile-repair (`<=90 KB` AST stubs) |
 | Agent-Facing Context Footprint | **`1,483 B`** `AGENTS.md` / **`23,145 B`** total | `5` tracked instruction docs (`5,780 B` plugin context) enforced by `7` `bridge_lint.py` invariants |
 | Blinded 9-Run Context Ablation | **`100.00 / 100`** (`B_pruned_domain`) | Objective rubric vs `67.18` (`A_full`, `87,053 B`) and `59.00` (`C_minimal_root`, `269 B`) (`eval-context`) |
-| Isolated Pytest Regression Suite | **`426`** passed in **`49.19s`** | Clean isolated test run (`0` failed, `0` skipped, `7/7` `bridge_lint.py` invariants across `77` files) |
+| Isolated Pytest Regression Suite (`v3.2.0`) | **`478`** passed in **`59.00s`** | Clean isolated test run (`0` failed, `0` skipped, `9/9` `bridge_lint.py` invariants incl. Round 5 property & invariant tests) |
 | Dogfooding Self-Audit Output | **`~14 KB`** digest (`~4K` tokens) | Condensed Markdown report returned after auditing `~200 KB` core modules externally (`~55K` AGY tokens saved) |
 | 24-Prompt Smart Trigger Eval | **`100.0%`** recall / **`0.0%`** FP | Zero everyday-to-heavy misrouting on the `24`-prompt classification benchmark |
 
@@ -82,12 +85,16 @@ Run `agy-bridge usage --days 14` on your own workspace for locally measured tele
 
 ## 60-Second Quickstart
 
-**Prerequisites**: Python `3.8+` (pure stdlib core — zero third-party deps for CLI or local `:11435`), Linux or macOS, and Chrome `147+` with remote debugging enabled (or Playwright / optional `rclone` for Drive).
+**Prerequisites**: Python `3.8+` (pure stdlib core — zero third-party deps for CLI or local `:11435`), Linux, macOS, or Windows (via `install.ps1` / cross-platform lock shim), and Chrome `147+` with remote debugging enabled (or Playwright / Docker / optional `rclone` for Drive).
 
 ```bash
+# Linux / macOS
 git clone https://github.com/tomato991/agy-gemini-bridge.git ~/.local/share/agy-gemini-bridge && cd ~/.local/share/agy-gemini-bridge && ./install.sh
 agy-bridge doctor
 agy-bridge run "Explain this repo" --project .
+
+# Windows (PowerShell)
+.\install.ps1
 ```
 
 You can also run `agy-bridge setup` directly or invoke native MCP `bridge_run` inside AGY. If `~/.local/bin` is not on your `PATH`, `./install.sh` prints the exact `export PATH=...` snippet to add.
@@ -444,7 +451,9 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
 | `sanitizer.py` / `github_mcp.py` / `brain_handoff.py` | Secret/path redaction, `compact_tool_stdout` stdlib log compactor (`> 8192 B` non-diff), GitHub MCP readiness & PR writeback, `<= 24 KiB` Antigravity `HANDOFF.md` extractor |
 | `plugins/agy-gemini-bridge/` | AGY `plugin.json`, `hooks.json`, `mcp_config.json`, `rules/AGENTS.md` (`<= 1,800 B`), `/bridge` & `/bridge-usage` skills, `agy_guard.py` (`detect_visual_artifact_intent`, `REMINDER_DRIFT_HINT`), `mcp_shim.py` (`118` LOC), `mcp_server.py` |
 | `bridge_lint.py` / `eval_context_ablation.py` | Structural invariant linter (`agy-bridge lint`: `single_extract_js_ssot`, `mcp_tool_cap_yagni`, `3.2.0` lockstep) and blinded 3-condition context ablation & leak evaluator (`agy-bridge eval-context`) |
-| `skills/`, `systemd/`, `assets/`, `bin/`, `conftest.py`, `test_*.py` | Standalone `SKILL.md`/`MANUAL.md`, Linux user units, SVG diagrams, CLI wrappers, pytest telemetry isolation, offline test suites |
+| `_bridge_util.py` | Cross-platform file-locking shim (`fcntl`/`msvcrt`), safe `realpath` containment, non-interactive `git` helpers, and deduplicated shared runtime utilities |
+| `install.sh`, `install.ps1`, `Dockerfile`, `server.json`, `smithery.yaml`, `glama.json`, `llms.txt` | Cross-platform installers (Linux/macOS/Windows), container image, MCP registry discovery manifests, and LLM-friendly repo index |
+| `skills/`, `systemd/`, `assets/`, `bin/`, `conftest.py`, `test_*.py`, `tests/` | Standalone `SKILL.md`/`MANUAL.md`, Linux user units, SVG diagrams, CLI wrappers, pytest telemetry isolation, offline test suites (`478` tests incl. `test_v320_invariants.py` & `tests/test_r5_invariants.py`) |
 
 ```bash
 pytest -q                                                # Full offline suite (with conftest.py telemetry isolation)
@@ -453,6 +462,6 @@ agy plugin validate ./plugins/agy-gemini-bridge          # Validate AGY plugin m
 git diff --check                                         # Patch whitespace/hygiene check
 ```
 
-Docs: [Changelog](CHANGELOG.md) · [Skill Quick Reference](skills/agy-gemini-bridge/SKILL.md) · [Detailed Skill Manual](skills/agy-gemini-bridge/references/MANUAL.md) · [Web Gemini Setup & Playbook](WEB_GEMINI_SETUP_AND_PLAYBOOK.md) · **License**: [MIT License](LICENSE) (`Copyright (c) 2026 agy-gemini-bridge contributors`).
+Docs: [Changelog](CHANGELOG.md) · [LLM Index](llms.txt) · [Skill Quick Reference](skills/agy-gemini-bridge/SKILL.md) · [Detailed Skill Manual](skills/agy-gemini-bridge/references/MANUAL.md) · [Web Gemini Setup & Playbook](WEB_GEMINI_SETUP_AND_PLAYBOOK.md) · **License**: [MIT License](LICENSE) (`Copyright (c) 2026 agy-gemini-bridge contributors`).
 
 </details>
