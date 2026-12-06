@@ -2188,6 +2188,24 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
         self.assertEqual(r_cap_one["score"], 2)
         self.assertFalse(r_cap_one["would_nudge"])
 
+        # Short status-check questions must NOT get promoted to heavy_intent_prompt by session_read_pressure
+        r_short_status = agy_guard.classify_prompt_intent(
+            "所有任务都执行完成了吗？指标达到了吗",
+            session_ctx={"cum_read_lines": 1200, "cum_read_bytes": 50000, "large_files_count": 3, "repo_planning_active": True},
+        )
+        self.assertFalse(r_short_status["would_nudge"])
+        self.assertEqual(r_short_status["tier"], "none")
+        self.assertNotIn("session_read_pressure", r_short_status["signals"])
+
+        # Advisory nudge remains intact for substantive prompts while background pre-dispatch is skipped
+        r_adv_keep = agy_guard.classify_prompt_intent(
+            "请深入阅读这几个文档并总结核心要点",
+        )
+        self.assertTrue(r_adv_keep["would_nudge"])
+        self.assertEqual(r_adv_keep["tier"], "heavy")
+        self.assertEqual(r_adv_keep["dispatch_decision"], "nudge_only")
+        self.assertIn(r_adv_keep["bg_skip_reason"], ("session_referential", "existing_chrome_policy"))
+
         r_light_sess = agy_guard.classify_prompt_intent(
             "Fix the typo on line 12 of agy_guard.py",
             session_ctx={"cum_read_lines": 1000, "cum_read_bytes": 50000, "large_files_count": 2, "repo_planning_active": True},
