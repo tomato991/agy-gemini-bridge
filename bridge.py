@@ -3194,7 +3194,7 @@ def _apply_poteto_preset_if_active(
     return "\n".join(parts).strip(), preset, eff_compact
 
 
-_GENERIC_AUTO_LABELS = frozenset({"", "auto", "default"})
+_GENERIC_AUTO_LABELS = frozenset({"", "auto", "default", "\u81ea\u52a8", "\u81ea\u52d5"})
 
 
 def _estimate_reingest_saved_tokens(original_md: str, digest_md: str, saved_chars: int) -> int:

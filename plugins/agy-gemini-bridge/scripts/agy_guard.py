@@ -4437,10 +4437,17 @@ def _handle_pre_tool_use(
                     modified = True
 
         if triggered_info is not None and not should_deny and mode == "advisory":
+            _adv_cwd = str((payload or {}).get("cwd") or (payload or {}).get("workspace") or os.getcwd())
+            _adv_files = _collect_session_offload_files(
+                state,
+                extra_paths=[r["norm_path"] for r in requests if isinstance(r, dict) and r.get("norm_path")],
+                cwd=_adv_cwd,
+            )
+            _adv_cmd = _format_bridge_run_call(_adv_files)
             strong_msg = (
                 f"[agy-guard] Advisory limit reached ({triggered_info[3]}: {len(large_files)} large files, "
                 f"cum={prospective_cum_lines} lines / {prospective_cum_bytes // 1024} KiB). "
-                f"Please offload multi-file reading now via agy-bridge pack -> relay --mode auto -> collect. (decision_id={decision_id})"
+                f"Offload now via {_adv_cmd} (decision_id={decision_id})"
             )
             state["pending_post_nudge"] = {"kind": "advisory_hard", "msg": strong_msg}
             state["carryover_nudge_msg"] = strong_msg
@@ -4494,6 +4501,12 @@ def _handle_pre_tool_use(
             _record_seen_tool_id(state, f"pre:{tool_id}:{suffix}")
             modified = True
 
+        _ret_cwd = str((payload or {}).get("cwd") or (payload or {}).get("workspace") or os.getcwd())
+        _tracked_offload = _collect_session_offload_files(
+            state,
+            extra_paths=[r["norm_path"] for r in requests if isinstance(r, dict) and r.get("norm_path")],
+            cwd=_ret_cwd,
+        )
         return {
             "triggered": triggered_info is not None,
             "info": triggered_info,
@@ -4507,6 +4520,7 @@ def _handle_pre_tool_use(
             "should_deny": should_deny,
             "cum_lines": prospective_cum_lines,
             "cum_bytes": prospective_cum_bytes,
+            "tracked_files": _tracked_offload,
         }, modified
 
     eval_res = _with_session_state(platform, payload, _evaluate)
@@ -4589,21 +4603,112 @@ def _handle_pre_tool_use(
     if not should_deny:
         return _allow_response(platform, "PreToolUse")
 
+    _deny_cwd = str((payload or {}).get("cwd") or (payload or {}).get("workspace") or os.getcwd())
+    _deny_files = list(eval_res.get("tracked_files") or [])
+    if not _deny_files and target_norm:
+        _deny_files = _collect_session_offload_files({}, extra_paths=[target_norm], cwd=_deny_cwd)
+    reason = _format_budget_deny_reason(
+        trig_reason=trig_reason,
+        large_count=large_count,
+        file_lines=file_lines,
+        cum_bytes=int(eval_res.get("cum_bytes", 0) or 0),
+        tracked_files=_deny_files,
+    )
+    return _deny_response(platform, reason)
+
+
+def _collect_session_offload_files(
+    state: Dict[str, Any],
+    *,
+    extra_paths: Sequence[str] = (),
+    cwd: str = "",
+    max_files: int = 6,
+) -> List[str]:
+    """Return up to max_files deduplicated POSIX paths ordered by read line volume descending."""
+    scores: Dict[str, int] = {}
+    order: List[str] = []
+    file_lines = state.get("file_read_lines") if isinstance(state, dict) else None
+    if isinstance(file_lines, dict):
+        for raw_p, cnt in file_lines.items():
+            p = str(raw_p or "").strip()
+            if not p:
+                continue
+            try:
+                val = int(cnt or 0)
+            except (TypeError, ValueError):
+                val = 0
+            scores[p] = max(scores.get(p, 0), val)
+            if p not in order:
+                order.append(p)
+    large_list = state.get("large_files") if isinstance(state, dict) else None
+    if isinstance(large_list, (list, tuple)):
+        for raw_p in large_list:
+            p = str(raw_p or "").strip()
+            if p:
+                scores.setdefault(p, 1)
+                if p not in order:
+                    order.append(p)
+    for raw_p in extra_paths:
+        p = str(raw_p or "").strip()
+        if p:
+            scores.setdefault(p, 0)
+            if p not in order:
+                order.append(p)
+
+    ranked = sorted(order, key=lambda p: (-scores.get(p, 0), order.index(p)))
+    cwd_clean = os.path.normpath(cwd).rstrip("/\\") if cwd else ""
+    cwd_prefix = (cwd_clean.replace("\\", "/") + "/") if cwd_clean and cwd_clean != "/" else ""
+    out: List[str] = []
+    seen: set = set()
+    for raw_p in ranked:
+        norm = raw_p.replace("\\", "/")
+        if cwd_prefix and norm.startswith(cwd_prefix):
+            rel = norm[len(cwd_prefix):]
+        else:
+            rel = norm
+        rel = rel.strip().replace('"', "").replace("\n", "").replace("\r", "")
+        if not rel or rel in seen:
+            continue
+        seen.add(rel)
+        out.append(rel)
+        if len(out) >= max(1, int(max_files)):
+            break
+    return out
+
+
+def _format_bridge_run_call(tracked_files: Sequence[str]) -> str:
+    files_arg = ",".join(str(p) for p in tracked_files if str(p).strip()) or "<file1>,<file2>"
+    return (
+        f'mcp_agy-gemini-bridge_bridge_run(project=".", files="{files_arg}", '
+        'model="4 Neon", thinking="XHigh", prompt="<focused question>")'
+    )
+
+
+def _format_budget_deny_reason(
+    *,
+    trig_reason: str,
+    large_count: int,
+    file_lines: int,
+    cum_bytes: int,
+    tracked_files: Sequence[str],
+) -> str:
+    """Format hard-deny guidance with copy-pasteable bridge_run(files=...) as Option A."""
+    bridge_cmd = _format_bridge_run_call(tracked_files)
     if trig_reason == "cumulative_budget_reached":
-        reason = (
+        prefix = (
             f"[agy-guard] Cumulative context budget reached ({file_lines} lines / "
-            f"{eval_res.get('cum_bytes', 0) // 1024} KiB). Choose Option A: inspect via quick_outline / "
-            "targeted <=150-line slices; or Option B: offload via agy-bridge pack -> relay --mode auto -> collect."
+            f"{cum_bytes // 1024} KiB)."
         )
     else:
-        reason = (
-            f"[agy-guard] Wide read blocked on large file #{large_count} (>300 lines, "
-            f"width >{WIDE_READ_THRESHOLD}). Choose Option A: use quick_outline / rg -n "
-            "and targeted <=150-line slices (StartLine/EndLine or offset/limit <= 150); "
-            "or Option B: offload multi-file analysis via "
-            "agy-bridge pack -> relay --mode auto -> collect."
+        prefix = (
+            f"[agy-guard] Wide read blocked on large file #{large_count} "
+            f"(>300 lines, width >{WIDE_READ_THRESHOLD})."
         )
-    return _deny_response(platform, reason)
+    return (
+        f"{prefix} Choose Option A (recommended): offload in one call via {bridge_cmd}; "
+        "or Option B: inspect via quick_outline and targeted <=150-line slices "
+        "(StartLine/EndLine or offset/limit <= 150)."
+    )
 
 
 def _payload_indicates_bridge_done(payload: Optional[Dict[str, Any]]) -> bool:

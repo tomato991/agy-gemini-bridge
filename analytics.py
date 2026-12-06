@@ -304,9 +304,17 @@ def canonicalize_web_model(raw: Any) -> Tuple[str, Optional[str]]:
         elif first_line in ("carbon", "4 carbon"):
             canonical = "4 Carbon"
     if canonical is None:
-        canonical = raw_clean
+        canonical = " ".join(lines) if lines else " ".join(raw_clean.split())
     raw_if_different: Optional[str] = raw_clean if canonical != raw_clean else None
     return canonical, raw_if_different
+
+
+def _sanitize_md_table_cell(value: Any, *, code: bool = False) -> str:
+    """Collapse newlines/tabs and escape pipes so Markdown table rows never split."""
+    text = " ".join(str(value if value is not None else "").replace("\r\n", "\n").replace("\r", "\n").split())
+    if code:
+        text = text.replace("`", "'")
+    return text.replace("|", r"\|")
 
 
 def normalize_role_label(model_or_role: Any) -> str:
@@ -1872,6 +1880,34 @@ def _summarize_stop_audits(v2_events: Sequence[Dict[str, Any]]) -> Dict[str, Any
     }
 
 
+def _build_rate_readiness_check(
+    *,
+    sample_n: int,
+    min_sample: int,
+    rate: Optional[float],
+    threshold: float,
+    op: str,
+) -> Dict[str, Any]:
+    """Build a readiness rate check preserving passed=False when sample < min_sample."""
+    rate_ok = rate is not None and ((rate >= threshold) if op == ">=" else (rate <= threshold))
+    enough = int(sample_n) >= int(min_sample)
+    passed = enough and rate_ok
+    if passed:
+        status = "PASS"
+    elif not enough and (rate is None or rate_ok):
+        status = "INSUFFICIENT_SAMPLE"
+    else:
+        status = "FAIL"
+    return {
+        "passed": passed,
+        "status": status,
+        "sample_count": int(sample_n),
+        "min_sample": int(min_sample),
+        "actual": rate,
+        "required": f"{op} {threshold}",
+    }
+
+
 def _evaluate_guard_readiness(
     v2_events: Sequence[Dict[str, Any]],
     *,
@@ -1982,29 +2018,25 @@ def _evaluate_guard_readiness(
             "actual": matured_n,
             "required": f">= {READINESS_MIN_MATURED_EPISODES}",
         },
-        "bridge_collection_rate": {
-            "passed": (
-                matured_n >= READINESS_MIN_MATURED_EPISODES
-                and coll_rate is not None
-                and coll_rate >= READINESS_MIN_COLLECTION_RATE
-            ),
-            "actual": coll_rate,
-            "required": f">= {READINESS_MIN_COLLECTION_RATE}",
-        },
+        "bridge_collection_rate": _build_rate_readiness_check(
+            sample_n=matured_n,
+            min_sample=READINESS_MIN_MATURED_EPISODES,
+            rate=coll_rate,
+            threshold=READINESS_MIN_COLLECTION_RATE,
+            op=">=",
+        ),
         "applicable_stop_audits": {
             "passed": app_audits >= READINESS_MIN_APPLICABLE_AUDITS,
             "actual": app_audits,
             "required": f">= {READINESS_MIN_APPLICABLE_AUDITS}",
         },
-        "stop_audit_uncollected_rate": {
-            "passed": (
-                app_audits >= READINESS_MIN_APPLICABLE_AUDITS
-                and uncoll_rate is not None
-                and uncoll_rate <= READINESS_MAX_UNCOLLECTED_RATE
-            ),
-            "actual": uncoll_rate,
-            "required": f"<= {READINESS_MAX_UNCOLLECTED_RATE}",
-        },
+        "stop_audit_uncollected_rate": _build_rate_readiness_check(
+            sample_n=app_audits,
+            min_sample=READINESS_MIN_APPLICABLE_AUDITS,
+            rate=uncoll_rate,
+            threshold=READINESS_MAX_UNCOLLECTED_RATE,
+            op="<=",
+        ),
     }
 
     failed_checks = [k for k, v in checks.items() if not v["passed"]]
@@ -3289,8 +3321,9 @@ def render_markdown(report: Dict[str, Any], *, show_cost: bool = False) -> str:
     by_channel = off.get("by_channel") or {}
     if by_channel:
         for ch, stats in by_channel.items():
+            ch_disp = _sanitize_md_table_cell(ch, code=True)
             lines.append(
-                f"| `{ch}` | {stats['tasks']} | {_fmt_tokens_compact(stats['raw_input_tokens_est'])} | "
+                f"| `{ch_disp}` | {stats['tasks']} | {_fmt_tokens_compact(stats['raw_input_tokens_est'])} | "
                 f"{_fmt_tokens_compact(stats['condensed_result_tokens_est'])} | "
                 f"{_fmt_tokens_compact(stats['direct_tokens_saved_est'])} | "
                 f"{_fmt_tokens_compact(stats['compounded_tokens_saved_est'])} | "
@@ -3314,14 +3347,16 @@ def render_markdown(report: Dict[str, Any], *, show_cost: bool = False) -> str:
         lines.append("| task_type | `(none yet)` | 0 | 0 | 0 | 0.00x | 0.00s |")
     else:
         for tname, stats in by_type.items():
+            t_disp = _sanitize_md_table_cell(tname, code=True)
             lines.append(
-                f"| task_type | `{tname}` | {stats['tasks']} | {_fmt_tokens_compact(stats['direct_tokens_saved_est'])} | "
+                f"| task_type | `{t_disp}` | {stats['tasks']} | {_fmt_tokens_compact(stats['direct_tokens_saved_est'])} | "
                 f"{_fmt_tokens_compact(stats['compounded_tokens_saved_est'])} | "
                 f"{stats['weighted_compression_ratio']:.2f}x | {stats['avg_latency_s']:.2f}s |"
             )
         for mname, stats in by_model.items():
+            m_disp = _sanitize_md_table_cell(mname, code=True)
             lines.append(
-                f"| web_model | `{mname}` | {stats['tasks']} | {_fmt_tokens_compact(stats['direct_tokens_saved_est'])} | "
+                f"| web_model | `{m_disp}` | {stats['tasks']} | {_fmt_tokens_compact(stats['direct_tokens_saved_est'])} | "
                 f"{_fmt_tokens_compact(stats['compounded_tokens_saved_est'])} | "
                 f"{stats['weighted_compression_ratio']:.2f}x | {stats['avg_latency_s']:.2f}s |"
             )
@@ -3387,9 +3422,16 @@ def render_markdown(report: Dict[str, Any], *, show_cost: bool = False) -> str:
         )
         for cname, cinfo in gf_checks.items():
             actual_val = cinfo.get("actual")
-            actual_disp = "N/A" if actual_val is None else str(actual_val)
+            actual_disp = "N/A" if actual_val is None else _sanitize_md_table_cell(actual_val)
+            raw_status = str(cinfo.get("status") or ("PASS" if cinfo.get("passed") else "FAIL"))
+            if raw_status == "INSUFFICIENT_SAMPLE" and cinfo.get("sample_count") is not None and cinfo.get("min_sample") is not None:
+                status_disp = f"INSUFFICIENT_SAMPLE (n={int(cinfo['sample_count'])}/{int(cinfo['min_sample'])})"
+            else:
+                status_disp = _sanitize_md_table_cell(raw_status)
+            req_disp = _sanitize_md_table_cell(cinfo.get("required", ""))
+            c_disp = _sanitize_md_table_cell(cname, code=True)
             lines.append(
-                f"| `{cname}` | {'PASS' if cinfo.get('passed') else 'FAIL'} | {actual_disp} | {cinfo.get('required', '')} |"
+                f"| `{c_disp}` | {status_disp} | {actual_disp} | {req_disp} |"
             )
 
     lines.extend(
