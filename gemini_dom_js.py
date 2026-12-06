@@ -46,9 +46,9 @@ _SHARED_STOP_CORE_JS = r"""
     'div[contenteditable="true"][role="textbox"]',
     'textarea'
   ];
-  const BARRIER_SEL = 'main, chat-window, [role="main"], body, html, nav, aside, bard-sidenav, conversation-list, [class*="sidenav"], [class*="sidebar"]';
-  const SIDEBAR_SEL = 'nav, aside, bard-sidenav, conversation-list, [class*="sidenav"], [class*="sidebar"]';
-  const PREFERRED_COMPOSER_SEL = 'input-area-v2, .input-area-container, [data-test-id="input-area"], form';
+  const BARRIER_SEL = 'main, chat-window, [role="main"], body, html, nav, aside, bard-sidenav, mat-sidenav, conversation-list, .sidenav-with-history-container, [data-test-id="sidenav"], [class*="sidebar"]';
+  const SIDEBAR_SEL = 'nav, aside, bard-sidenav, mat-sidenav, conversation-list, .sidenav-with-history-container, [data-test-id="sidenav"], [class*="sidebar"]';
+  const PREFERRED_COMPOSER_SEL = 'input-area-v2, .input-area-container, [data-test-id="input-area"], .input-area, .text-input-field, form';
   const FALLBACK_COMPOSER_SEL = 'input-area-v2, .input-area-container, [data-test-id="input-area"], rich-textarea, form';
   const STRUCTURAL_STOP_SEL = '[data-test-id="stop-button"], .stop-generating-button';
   const MORE_OPTIONS_RE = /more\s*options|\u66f4\u591a\u9009\u9879|\u66f4\u591a\u9078\u9805/i;
@@ -88,7 +88,7 @@ _SHARED_STOP_CORE_JS = r"""
   function isBarrierNode(node) {
     if (!node) return true;
     const tag = String(node.tagName || "").toUpperCase();
-    if (tag === "MAIN" || tag === "BODY" || tag === "HTML" || tag === "NAV" || tag === "ASIDE" || tag === "BARD-SIDENAV") {
+    if (tag === "MAIN" || tag === "BODY" || tag === "HTML" || tag === "NAV" || tag === "ASIDE" || tag === "BARD-SIDENAV" || tag === "MAT-SIDENAV") {
       return true;
     }
     if (node.matches && node.matches(BARRIER_SEL)) return true;
@@ -100,6 +100,7 @@ _SHARED_STOP_CORE_JS = r"""
     for (const sel of EDITOR_SELECTORS) {
       const nodes = document.querySelectorAll(sel);
       for (const el of nodes) {
+        if (el.classList && el.classList.contains("ql-clipboard")) continue;
         if (el.closest && el.closest(SIDEBAR_SEL)) continue;
         if (isVisibleElement(el)) return el;
       }
@@ -112,10 +113,11 @@ _SHARED_STOP_CORE_JS = r"""
     if (editor.closest && editor.closest(SIDEBAR_SEL)) return null;
     let lowestWithBtn = null;
     let cur = editor.parentElement;
-    for (let hop = 0; cur && hop < 6; hop += 1, cur = cur.parentElement) {
+    for (let hop = 0; cur && hop < 10; hop += 1, cur = cur.parentElement) {
       if (isBarrierNode(cur)) break;
-      if (cur.matches && cur.matches(PREFERRED_COMPOSER_SEL)) return cur;
-      if (!lowestWithBtn && cur.querySelector && cur.querySelector('button, [role="button"]')) {
+      const hasBtns = Boolean(cur.querySelector && cur.querySelector('button, [role="button"]'));
+      if (cur.matches && cur.matches(PREFERRED_COMPOSER_SEL) && hasBtns) return cur;
+      if (!lowestWithBtn && hasBtns) {
         lowestWithBtn = cur;
       }
     }

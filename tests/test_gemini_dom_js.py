@@ -90,15 +90,19 @@ function matchSimple(el, sel) {
   if (s === "button" || s === "textarea" || s === "form" || s === "main" || s === "body" || s === "html" || s === "nav" || s === "aside") {
     return el.tagName === s.toUpperCase();
   }
-  if (s === "bard-sidenav" || s === "conversation-list" || s === "input-area-v2" || s === "rich-textarea" || s === "chat-window" || s === "model-response" || s === "user-query") {
+  if (s === "bard-sidenav" || s === "mat-sidenav" || s === "mat-sidenav-container" || s === "mat-sidenav-content" || s === "conversation-list" || s === "input-area-v2" || s === "rich-textarea" || s === "chat-window" || s === "model-response" || s === "user-query") {
     return el.tagName === s.toUpperCase();
   }
   if (s === ".input-area-container") return el.classList.contains("input-area-container");
+  if (s === ".input-area") return el.classList.contains("input-area");
+  if (s === ".text-input-field") return el.classList.contains("text-input-field");
+  if (s === ".sidenav-with-history-container") return el.classList.contains("sidenav-with-history-container");
   if (s === ".stop-generating-button") return el.classList.contains("stop-generating-button");
   if (s === "button.send-button") return el.tagName === "BUTTON" && el.classList.contains("send-button");
   if (s === '[role="button"]') return el.getAttribute("role") === "button";
   if (s === '[role="main"]') return el.getAttribute("role") === "main";
   if (s === '[data-test-id="input-area"]') return el.getAttribute("data-test-id") === "input-area";
+  if (s === '[data-test-id="sidenav"]') return el.getAttribute("data-test-id") === "sidenav";
   if (s === '[data-test-id="send-button"]') return el.getAttribute("data-test-id") === "send-button";
   if (s === 'button[data-node-type="send-button"]') return el.tagName === "BUTTON" && el.getAttribute("data-node-type") === "send-button";
   if (s === '[data-test-id="stop-button"]') return el.getAttribute("data-test-id") === "stop-button";
@@ -388,3 +392,155 @@ def test_upstream_hard_time_fulfilling_and_lint_duplication_guard(tmp_path: Path
     bad_chk = bridge_lint.check_no_unscoped_send_stop_selectors(bad_repo)
     assert bad_chk["ok"] is False
     assert bad_chk["details"]["hits"]["web_relay.py"] == [1]
+
+
+def test_mat_sidenav_container_9_hop_composer_and_ql_clipboard_ignored() -> None:
+    dom_real_gemini = {
+        "tag": "body",
+        "children": [
+            {
+                "tag": "mat-sidenav-container",
+                "classes": ["mat-sidenav-container"],
+                "children": [
+                    {
+                        "tag": "bard-sidenav",
+                        "children": [
+                            {
+                                "tag": "div",
+                                "classes": ["sidenav-with-history-container"],
+                                "children": [
+                                    {
+                                        "tag": "button",
+                                        "id": "sidebar_more_opts",
+                                        "attrs": {"aria-label": "More options for Gemini Composer Send/Stop Policy"},
+                                        "style": {"pointerEvents": "none"},
+                                        "computedStyle": {"pointerEvents": "none"},
+                                        "rect": {"width": 24, "height": 24},
+                                    },
+                                    {
+                                        "tag": "button",
+                                        "id": "sidebar_stop_active_style",
+                                        "attrs": {"aria-label": "Stop Policy"},
+                                        "rect": {"width": 24, "height": 24},
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "tag": "mat-sidenav-content",
+                        "classes": ["mat-sidenav-content"],
+                        "children": [
+                            {
+                                "tag": "input-area-v2",
+                                "children": [
+                                    {
+                                        "tag": "div",
+                                        "classes": ["input-area"],
+                                        "children": [
+                                            {
+                                                "tag": "fieldset",
+                                                "classes": ["input-area-fieldset"],
+                                                "children": [
+                                                    {
+                                                        "tag": "div",
+                                                        "classes": ["text-input-field"],
+                                                        "children": [
+                                                            {
+                                                                "tag": "div",
+                                                                "classes": ["pre-fullscreen"],
+                                                                "children": [
+                                                                    {
+                                                                        "tag": "div",
+                                                                        "classes": ["text-input-field-main-area"],
+                                                                        "children": [
+                                                                            {
+                                                                                "tag": "div",
+                                                                                "classes": ["text-input-field_textarea-inner"],
+                                                                                "children": [
+                                                                                    {
+                                                                                        "tag": "div",
+                                                                                        "classes": ["textarea-wrapper"],
+                                                                                        "children": [
+                                                                                            {
+                                                                                                "tag": "rich-textarea",
+                                                                                                "children": [
+                                                                                                    {
+                                                                                                        "tag": "div",
+                                                                                                        "classes": ["ql-clipboard"],
+                                                                                                        "attrs": {"contenteditable": "true"},
+                                                                                                        "innerText": "",
+                                                                                                    },
+                                                                                                    {
+                                                                                                        "tag": "div",
+                                                                                                        "classes": ["ql-editor"],
+                                                                                                        "attrs": {"contenteditable": "true", "role": "textbox"},
+                                                                                                        "innerText": "Live 9-hop prompt",
+                                                                                                    },
+                                                                                                ],
+                                                                                            }
+                                                                                        ],
+                                                                                    }
+                                                                                ],
+                                                                            }
+                                                                        ],
+                                                                    }
+                                                                ],
+                                                            },
+                                                            {
+                                                                "tag": "button",
+                                                                "id": "real_send_9hop",
+                                                                "classes": ["send-button"],
+                                                                "attrs": {"data-test-id": "send-button", "aria-label": "Send message"},
+                                                            },
+                                                        ],
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+
+    out = _run_dom_sim(dom_real_gemini)
+    assert out["hasEditor"] is True
+    assert out["compRootTag"] is not None
+    assert out["sendId"] == "real_send_9hop"
+    assert out["clickedSend"] is True
+    assert out["sendClickedCount"] == 1
+    assert out["stopActive"] is False
+    assert out["stopId"] is None
+    assert out["canEnter"] is True
+
+    # Also test when the send button lives outside .text-input-field (in .input-area / input-area-v2 at hop 8-9)
+    dom_outer_send = json.loads(json.dumps(dom_real_gemini))
+    input_area_outer = dom_outer_send["children"][0]["children"][1]["children"][0]["children"][0]
+    ti_field = input_area_outer["children"][0]["children"][0]
+    outer_btn = ti_field["children"].pop()
+    outer_btn["id"] = "outer_input_area_send"
+    input_area_outer["children"].append(outer_btn)
+    out2 = _run_dom_sim(dom_outer_send)
+    assert out2["hasEditor"] is True
+    assert out2["compRootTag"] == "DIV"
+    assert out2["sendId"] == "outer_input_area_send"
+    assert out2["stopActive"] is False
+
+    # And verify buttonless .text-input-field still climbs to input-area-v2 at hop 9
+    dom_9hop = json.loads(json.dumps(dom_real_gemini))
+    input_area_v2 = dom_9hop["children"][0]["children"][1]["children"][0]
+    input_area_div = input_area_v2["children"][0]
+    ti_field2 = input_area_div["children"][0]["children"][0]
+    btn9 = ti_field2["children"].pop()
+    btn9["id"] = "v2_9hop_send"
+    input_area_v2["children"].append(btn9)
+    out3 = _run_dom_sim(dom_9hop)
+    assert out3["hasEditor"] is True
+    assert out3["compRootTag"] == "INPUT-AREA-V2"
+    assert out3["sendId"] == "v2_9hop_send"
+    assert out3["stopActive"] is False
