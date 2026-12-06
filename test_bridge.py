@@ -4926,6 +4926,49 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
         self.assertIn("pickerItemsSeen", ego_js)
         self.assertIn("modelSelectAttempts", ego_js)
 
+    def test_c8_structured_failover_guard_and_status_429(self) -> None:
+        class _CodedErr(Exception):
+            def __init__(self, msg: str, code: int) -> None:
+                super().__init__(msg)
+                self.code = code
+
+        # Structured caller/validation faults NEVER trigger failover or cooldown
+        for exc in (
+            bridge.BridgeError("Error -32602: quota_limit exceeded"),
+            ValueError("rate_limit quota HTTP 429"),
+            TypeError("invalid argument type"),
+            KeyError("missing_key"),
+            _CodedErr("quota exceeded", -32602),
+            _CodedErr("rate_limit", -32601),
+            bridge.BridgeError("Invalid params: arguments for 'run' must be an object"),
+            bridge.BridgeError("Unknown tool: bridge_run"),
+        ):
+            self.assertEqual(
+                bridge._is_failover_eligible_error(exc),
+                (False, ""),
+                f"Expected non-failover for structured fault {exc!r}",
+            )
+
+        # Bare "429" inside compacted logs/byte counts NEVER triggers false rate_limit
+        self.assertEqual(
+            bridge._is_failover_eligible_error(
+                bridge.BridgeError("Relay error while reading compacted log containing 429 bytes")
+            ),
+            (False, ""),
+        )
+
+        # Status-prefixed 429 and explicit rate_limit contexts DO trigger rate_limit failover
+        for exc in (
+            bridge.BridgeError("HTTP 429 Too Many Requests"),
+            bridge.BridgeError("Upstream failed with status=429"),
+            bridge.BridgeError("429 Too Many Requests from Gemini"),
+        ):
+            self.assertEqual(
+                bridge._is_failover_eligible_error(exc),
+                (True, "rate_limit"),
+                f"Expected rate_limit failover for {exc!r}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

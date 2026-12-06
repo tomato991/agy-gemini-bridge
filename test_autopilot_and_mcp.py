@@ -1837,6 +1837,43 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertEqual(res["status"], "running")
         self.assertEqual(spy_read.call_count, 1)
 
+    def test_c8_unknown_tool_returns_dynamic_tools_and_close_match_hint(self) -> None:
+        valid_tools = [t["name"] for t in self.mcp_server.TOOL_DEFINITIONS]
+        resp = self.mcp_server.handle_jsonrpc_message({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {"name": "bridge_run", "arguments": {}},
+        })
+        assert resp is not None
+        self.assertEqual(resp["error"]["code"], -32602)
+        msg = resp["error"]["message"]
+        self.assertIn("Unknown tool: bridge_run", msg)
+        self.assertIn("Did you mean 'run'?", msg)
+        for tname in valid_tools:
+            self.assertIn(tname, msg)
+
+        resp_prefixed = self.mcp_server.handle_jsonrpc_message({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {"name": "mcp_agy-gemini-bridge_bridge_usage", "arguments": {}},
+        })
+        assert resp_prefixed is not None
+        self.assertEqual(resp_prefixed["error"]["code"], -32602)
+        self.assertIn("Did you mean 'usage'?", resp_prefixed["error"]["message"])
+
+        resp_far = self.mcp_server.handle_jsonrpc_message({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {"name": "zzz_totally_unknown", "arguments": {}},
+        })
+        assert resp_far is not None
+        self.assertEqual(resp_far["error"]["code"], -32602)
+        for tname in valid_tools:
+            self.assertIn(tname, resp_far["error"]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()
