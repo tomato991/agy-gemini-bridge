@@ -26,15 +26,15 @@ import agy_guard  # noqa: E402
 
 
 def test_v300_version_lockstep_and_inline_constants() -> None:
-    assert bridge.BRIDGE_VERSION == "3.1.0"
-    assert autopilot.AUTOPILOT_VERSION == "3.1.0"
-    assert guard_ops.GUARD_OPS_VERSION in ("3.0.0", "3.1.0")
-    assert agy_guard.GUARD_VERSION in ("3.0.0", "3.1.0")
-    assert agy_guard.POLICY_VERSION in ("3.0.0-autopilot", "3.1.0-autopilot")
-    assert "v3.1.0" in bridge.PROTOCOL_MD
+    assert bridge.BRIDGE_VERSION == "3.2.0"
+    assert autopilot.AUTOPILOT_VERSION == "3.2.0"
+    assert guard_ops.GUARD_OPS_VERSION == "3.2.0"
+    assert agy_guard.GUARD_VERSION == "3.2.0"
+    assert agy_guard.POLICY_VERSION == "3.2.0-autopilot"
+    assert "v3.2.0" in bridge.PROTOCOL_MD
 
     plugin_meta = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_meta["version"] == "3.1.0"
+    assert plugin_meta["version"] == "3.2.0"
 
     assert bridge.DEFAULT_INLINE_TRANSPORT_BYTES == 49152
     assert bridge.INLINE_PASTE_MAX_UTF16_CHARS == 85000
@@ -197,6 +197,6 @@ def test_v300_docs_lockstep_and_public_hygiene() -> None:
     )
     for doc in doc_paths:
         text = doc.read_text(encoding="utf-8")
-        assert "3.1.0" in text, f"Missing 3.1.0 in {doc}"
+        assert "3.2.0" in text, f"Missing 3.2.0 in {doc}"
         assert cjk_re.search(text) is None, f"CJK character found in {doc}"
         assert host_re.search(text) is None, f"Host path/IP found in {doc}"

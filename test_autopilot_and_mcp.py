@@ -684,8 +684,8 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self._teardown_isolated_env()
 
     def test_browser_policy_normalization_defaults_and_warm_hard_block(self) -> None:
-        self.assertIn(autopilot.AUTOPILOT_VERSION, ("3.0.0", "3.1.0"))
-        self.assertEqual(self.mcp_server.SERVER_VERSION, "3.1.0")
+        self.assertIn(autopilot.AUTOPILOT_VERSION, ("3.0.0", "3.1.0", "3.2.0"))
+        self.assertEqual(self.mcp_server.SERVER_VERSION, "3.2.0")
 
         self.assertEqual(autopilot.normalize_browser_policy("reuse-existing"), "existing-only")
         self.assertEqual(autopilot.normalize_browser_policy("no-launch"), "existing-only")

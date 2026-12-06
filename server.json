@@ -3,7 +3,7 @@
   "name": "io.github.tomato991/agy-gemini-bridge",
   "title": "AGY Gemini Bridge",
   "description": "Zero-dependency MIT Python MCP server (4 lean tools) that offloads heavy reasoning, repo audits, and everyday prompts to Web Gemini or local OpenAI-compatible LLMs.",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "websiteUrl": "https://github.com/tomato991/agy-gemini-bridge",
   "repository": {
     "url": "https://github.com/tomato991/agy-gemini-bridge",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "agy-gemini-bridge",
-      "version": "3.1.0",
+      "version": "3.2.0",
       "runtimeHint": "python3",
       "transport": {
         "type": "stdio"

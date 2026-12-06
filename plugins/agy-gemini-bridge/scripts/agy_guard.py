@@ -39,8 +39,9 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-GUARD_VERSION = "3.1.0"
-POLICY_VERSION = "3.1.0-autopilot"
+GUARD_VERSION = "3.2.0"
+POLICY_VERSION = "3.2.0-autopilot"
+REMINDER_DRIFT_HINT = "[agy-guard] Long session (>6 turns): verify task goal, avoid scope drift, and offload heavy reads/audits via mcp_agy-gemini-bridge_bridge_run."
 SCHEMA_VERSION = "1.0.0"
 FUNNEL_SCHEMA_VERSION = 2
 DEFAULT_FUNNEL_MAX_BYTES = 15 * 1024 * 1024
@@ -554,6 +555,10 @@ _HOST_PATH_RE = _LazyRegex(
     rf"(?:{_HOST_PATH_PREFIXES}|~)(?:/[^\s\"'`<>|;,)\]]*)+/?|{_HOST_PATH_PREFIXES}/?"
 )
 _DEVTOOLS_WS_RE = _LazyRegex(r"^/devtools/browser/[A-Za-z0-9._-]+$")
+VISUAL_ARTIFACT_INTENT_RE = _LazyRegex(
+    r"(?:\b(?:draw|create|generate|design|render|sketch|illustrate|make)\s+(?:a|an|the)?\s*(?:[a-z0-9_-]+\s+){0,3}(?:svg|mermaid|diagram|flowchart|architecture\s+(?:diagram|drawing|chart|visual)|illustration|infographic|wireframe|sequence\s+diagram|block\s+diagram)\b|\b(?:svg|architecture\s+drawing|system\s+diagram|sequence\s+diagram|flowchart|illustration)\b|(?:\u753b|\u7ed8\u5236|\u751f\u6210|\u8bbe\u8ba1)[^\n]{0,14}(?:\u56fe|\u67b6\u6784|\u6d41\u7a0b|\u793a\u610f|\u63d2\u753b|\u77e2\u91cf)|(?:\u67b6\u6784\u56fe|\u6d41\u7a0b\u56fe|\u793a\u610f\u56fe|\u65f6\u5e8f\u56fe|\u72b6\u6001\u56fe|\u77e2\u91cf\u56fe|\u63d2\u753b))",
+    re.IGNORECASE,
+)
 
 
 _GUARD_ROOT_EARLY = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
@@ -1291,6 +1296,8 @@ def _default_state(platform: str) -> Dict[str, Any]:
         "pending_collect_audit": False,
         "seen_tool_ids": [],
         "seen_eval_prompt_hashes": [],
+        "prompt_turns": 0,
+        "last_drift_hint_turn": 0,
     }
 
 
@@ -1378,6 +1385,9 @@ def _normalize_state(raw: Any, platform: str) -> Dict[str, Any]:
         state["seen_eval_prompt_hashes"] = [
             str(x) for x in raw["seen_eval_prompt_hashes"] if isinstance(x, str)
         ][-16:]
+    pt, ldt = _to_int(raw.get("prompt_turns")), _to_int(raw.get("last_drift_hint_turn"))
+    state["prompt_turns"] = pt if (pt is not None and pt >= 0) else 0
+    state["last_drift_hint_turn"] = ldt if (ldt is not None and ldt >= 0) else 0
     return state
 
 
@@ -2158,6 +2168,7 @@ def _build_prompt_nudge_message(
     is_fanout: bool = False,
     is_stacktrace: bool = False,
     bg_pool: Optional[str] = None,
+    task_type: Optional[str] = None,
 ) -> str:
     if tier not in ("heavy", "everyday"):
         return ""
@@ -2199,11 +2210,12 @@ def _build_prompt_nudge_message(
             f'Step 2: Immediately offload via mcp_agy-gemini-bridge_bridge_run(project=".", files=[...], model="{model}", thinking="{thinking}") '
             f"— do NOT read full large files locally.{fanout_note} {policy_note}{dec_suffix}"
         )
-    if execution_writing:
+    if execution_writing or task_type == "design-canvas":
+        t_hint = "design-canvas" if task_type == "design-canvas" else "content-draft"
         return (
             f"[agy-guard] Writing/execution offload candidate detected (recommended: {model} / {thinking}). "
-            f"Call mcp_agy-gemini-bridge_bridge_run(prompt='...', model='{model}', thinking='{thinking}') "
-            f"FIRST before answering locally (or CLI `agy-bridge run --type content-draft --title '...' --model '{model}' --thinking {thinking} --instructions '...'`)."
+            f"Call mcp_agy-gemini-bridge_bridge_run(prompt='...', task_type='{t_hint}', model='{model}', thinking='{thinking}') "
+            f"FIRST before answering locally (or CLI `agy-bridge run --type {t_hint} --title '...' --model '{model}' --thinking {thinking} --instructions '...'`)."
             f"{fanout_note} {policy_note}{dec_suffix}"
         )
     if tier == "heavy":
@@ -2419,6 +2431,17 @@ def _compute_structural_bonus(
     return 0
 
 
+def detect_visual_artifact_intent(prompt: str) -> Optional[str]:
+    """Route diagram/SVG/architecture-drawing/illustration requests to 'design-canvas'."""
+    norm = _normalize_prompt_for_classification(str(prompt or "").strip())
+    if not norm:
+        return None
+    for clause in (c.strip() for c in CLAUSE_SPLIT_RE.split(norm) if c and c.strip()):
+        if VISUAL_ARTIFACT_INTENT_RE.search(clause) and not NEGATION_CLAUSE_RE.search(clause) and not LIGHT_EDIT_ANCHOR_RE.search(clause):
+            return "design-canvas"
+    return None
+
+
 def classify_prompt_intent(
     text: str,
     *,
@@ -2491,6 +2514,8 @@ def classify_prompt_intent(
             )
         )
         is_stacktrace = "pasted_log_stack" in signals
+        visual_tt = "design-canvas" if "visual_artifact" in signals else None
+        resolved_tt = visual_tt or ("content-draft" if execution_writing else ("architecture" if repo_planning else "research"))
         rendered_nudge = (
             _build_prompt_nudge_message(
                 tier=tier,
@@ -2501,6 +2526,7 @@ def classify_prompt_intent(
                 browser_policy=browser_policy,
                 is_fanout=is_fanout,
                 is_stacktrace=is_stacktrace,
+                task_type=visual_tt,
             )
             if would_nudge
             else ""
@@ -2509,6 +2535,7 @@ def classify_prompt_intent(
             "would_nudge": would_nudge,
             "score": score,
             "tier": tier,
+            "task_type": resolved_tt,
             "reason": reason,
             "override": override,
             "signals": signals,
@@ -2896,6 +2923,14 @@ def classify_prompt_intent(
         )
     )
 
+    if detect_visual_artifact_intent(non_negated_text or normalized) and not any_light_anchor:
+        if "visual_artifact" not in best_signals:
+            best_signals.append("visual_artifact")
+        if everyday_enabled:
+            any_everyday = True
+            if best_score < 2:
+                best_score = 2
+
     if (
         best_score >= heavy_threshold
         and not (any_light_anchor and not any_strong)
@@ -3006,25 +3041,31 @@ def _handle_prompt_submit(
 
     def _consume_carryover_and_read_ctx(
         state: Dict[str, Any]
-    ) -> Tuple[Tuple[Optional[str], Dict[str, Any], int], bool]:
+    ) -> Tuple[Tuple[Optional[str], Optional[str], Dict[str, Any], int], bool]:
         ep = int(state.get("episode_id", 1))
         carry: Optional[str] = None
-        modified = False
+        turns = int(state.get("prompt_turns") or 0) + 1
+        state["prompt_turns"] = turns
+        last_drift = int(state.get("last_drift_hint_turn") or 0)
+        drift: Optional[str] = None
+        if turns > 6 and (turns - last_drift) >= 6:
+            state["last_drift_hint_turn"] = turns
+            drift = REMINDER_DRIFT_HINT
         if not is_self_dbg_candidate:
             msg = state.get("carryover_nudge_msg")
             if isinstance(msg, str) and msg.strip():
                 state["carryover_nudge_msg"] = None
                 carry = msg.strip()
-                modified = True
         ctx = {
             "cum_read_lines": int(state.get("cum_read_lines") or 0),
             "cum_read_bytes": int(state.get("cum_read_bytes") or 0),
             "large_files_count": len(state.get("large_files") or []),
             "repo_planning_active": bool(state.get("repo_planning_active", False)),
+            "prompt_turns": turns,
         }
-        return (carry, ctx, ep), modified
+        return (carry, drift, ctx, ep), True
 
-    carryover_msg, session_ctx, ep_id = _with_session_state(
+    carryover_msg, drift_hint_msg, session_ctx, ep_id = _with_session_state(
         platform, payload, _consume_carryover_and_read_ctx
     )
 
@@ -3078,8 +3119,8 @@ def _handle_prompt_submit(
                 payload=payload,
                 platform=platform,
             )
-        if carryover_msg and mode in ("advisory", "hybrid", "enforce"):
-            return _prompt_nudge_response(platform, carryover_msg)
+        if (carryover_msg or drift_hint_msg) and mode in ("advisory", "hybrid", "enforce"):
+            return _prompt_nudge_response(platform, "\n".join(p for p in (carryover_msg, drift_hint_msg) if p))
         return {}
 
     task_key = hashlib.sha256(
@@ -3118,8 +3159,8 @@ def _handle_prompt_submit(
     if late_carryover and not carryover_msg:
         carryover_msg = late_carryover
     if outcome == "dedup":
-        if carryover_msg and mode in ("advisory", "hybrid", "enforce"):
-            return _prompt_nudge_response(platform, carryover_msg)
+        if (carryover_msg or drift_hint_msg) and mode in ("advisory", "hybrid", "enforce"):
+            return _prompt_nudge_response(platform, "\n".join(p for p in (carryover_msg, drift_hint_msg) if p))
         return {}
     if outcome == "override":
         _record_funnel_event(
@@ -3215,7 +3256,8 @@ def _handle_prompt_submit(
                         plan_thinking = str(plan.get("thinking") or bg_thinking)
                         plan_mode = str(plan.get("mode") or "auto")
                         plan_task_type = str(
-                            plan.get("task_type")
+                            ("design-canvas" if intent.get("task_type") == "design-canvas" else plan.get("task_type"))
+                            or intent.get("task_type")
                             or ("content-draft" if intent.get("execution_writing") else "research")
                         )
                         plan_files = plan.get("files") or None
@@ -3383,7 +3425,10 @@ def _handle_prompt_submit(
         is_fanout=is_fanout,
         is_stacktrace=is_stacktrace,
         bg_pool=bg_pool,
+        task_type=str(intent.get("task_type") or "") or None,
     )
+    if drift_hint_msg and mode in ("advisory", "hybrid", "enforce"):
+        msg = f"{msg}\n{drift_hint_msg}"
     if carryover_msg and mode in ("advisory", "hybrid", "enforce"):
         msg = f"{carryover_msg}\n{msg}"
     return _prompt_nudge_response(platform, msg)

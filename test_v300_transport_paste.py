@@ -389,7 +389,7 @@ def test_relay_daemon_v300_worker_env_canary_and_bundle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _isolate_env(tmp_path, monkeypatch)
-    assert relay_daemon.DAEMON_VERSION == "3.1.0"
+    assert relay_daemon.DAEMON_VERSION == "3.2.0"
 
     worker_js = relay_daemon._build_warm_pool_worker_script(
         worker_sock_path=str(tmp_path / "worker.sock"),

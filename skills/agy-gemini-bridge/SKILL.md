@@ -6,7 +6,7 @@ description: >-
   Deep Research, data analysis) via native MCP, Chrome, Warm Pool, or :11435.
 ---
 
-# AGY <-> Gemini Bridge (`agy-gemini-bridge`, v3.1.0)
+# AGY <-> Gemini Bridge (`agy-gemini-bridge`, v3.2.0)
 
 Offload everyday and heavy reasoning from AGY CLI to Local `:11435` or Web Gemini, reading only condensed `03_ARCHIVE/<taskId>/<taskId>.result.md` back into AGY.
 
@@ -30,7 +30,8 @@ Make **one** native MCP call per slash command:
   - `4 Neon` / `XHigh` (`360s`): `repo_planning` (resolve `files=[...]` first), `architecture`, `blind-audit`, `--files`, `--diff`, and final verdicts.
   - `4 Hydrogen` / `High` (`240s`): default for everyday Q&A, comparisons, stacktraces, PR diffs, and writing.
   - `4 Carbon` / `Low` (`180s`): optional fast manual override.
-- **Poteto Presets & Compaction**: Pass `preset` (`wish-plan`, `wish-audit`, `wish-implement`, `wish-debug`, `wish-compress`, `wish-patch`) and `compact=true`; keep `include_full_text=false` unless verbatim output is needed.
+  - `design-canvas`: diagrams, SVGs, illustrations (`<svg viewBox>` + canvas cards).
+- **Poteto Presets & Compaction**: Pass `preset` (`wish-plan`, `wish-audit`, `wish-implement`, `wish-debug`, `wish-compress`, `wish-patch`) and `compact=true` (`include_full_text=false` unless needed); `compact_tool_stdout` trims oversized logs, `>6`-turn sessions emit drift hints, and `AGY_ENABLE_AUTO_FILE_BUNDLE=1` resolves `AGY_NEED_FILES`.
 - **Browsers & Budgets**: Never launch surprise browsers (`browser_policy`: `existing-only` / `existing-first`, configurable `trigger_sensitivity`). Under `hybrid`/`enforce`, stay within `3` large files / `2,000` lines / `100 KiB` (`2+` docs when `repo_planning` is active).
 - **Skip Only For**: Greetings, single-line git/test commands, tiny anchored edits (`<= 1-2` files), Swarm briefs, or `local-only` / `skip bridge`.
 

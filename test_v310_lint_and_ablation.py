@@ -28,28 +28,28 @@ def _create_minimal_clean_repo(root: Path) -> None:
     (root / "assets").mkdir(parents=True)
 
     (root / "plugins/agy-gemini-bridge/rules/AGENTS.md").write_text(
-        "# Rules (v3.1.0)\nHonor running jobs.\n", encoding="utf-8"
+        "# Rules (v3.2.0)\nHonor running jobs.\n", encoding="utf-8"
     )
     (root / "skills/agy-gemini-bridge/SKILL.md").write_text(
-        "# Skill (v3.1.0)\nUse bridge_run.\n", encoding="utf-8"
+        "# Skill (v3.2.0)\nUse bridge_run.\n", encoding="utf-8"
     )
     (root / "plugins/agy-gemini-bridge/skills/bridge/SKILL.md").write_text(
-        "# /bridge (v3.1.0)\nSingle MCP call.\n", encoding="utf-8"
+        "# /bridge (v3.2.0)\nSingle MCP call.\n", encoding="utf-8"
     )
     (root / "plugins/agy-gemini-bridge/scripts/mcp_shim.py").write_text(
         "import json, sys\nprint(json.dumps({'ok': True}))\n", encoding="utf-8"
     )
     (root / "plugins/agy-gemini-bridge/scripts/agy_guard.py").write_text(
-        'GUARD_VERSION = "3.1.0"\n', encoding="utf-8"
+        'GUARD_VERSION = "3.2.0"\n', encoding="utf-8"
     )
     (root / "plugins/agy-gemini-bridge/scripts/mcp_server.py").write_text(
-        'SERVER_VERSION = "3.1.0"\n', encoding="utf-8"
+        'SERVER_VERSION = "3.2.0"\nTOOL_DEFINITIONS = [{"name": "run"}]\n', encoding="utf-8"
     )
     (root / "plugins/agy-gemini-bridge/plugin.json").write_text(
         json.dumps({
             "name": "agy-gemini-bridge",
             "displayName": "AGY Gemini Bridge",
-            "version": "3.1.0",
+            "version": "3.2.0",
             "description": "Bridge plugin",
             "logo": "assets/logo.svg",
             "suggestedPrompts": ["/bridge on"],
@@ -79,7 +79,8 @@ def _create_minimal_clean_repo(root: Path) -> None:
         ("dx_ops.py", "DX_OPS_VERSION"),
         ("relay_daemon.py", "DAEMON_VERSION"),
     ):
-        (root / mod).write_text(f'{const} = "3.1.0"\n', encoding="utf-8")
+        (root / mod).write_text(f'{const} = "3.2.0"\n', encoding="utf-8")
+    (root / "web_relay.py").write_text('EXTRACT_RESPONSE_MARKDOWN_JS = "() => 1"\n', encoding="utf-8")
     (root / "pool_router.py").write_text("import json\n", encoding="utf-8")
     (root / "patch_factory.py").write_text(
         "def load_repo_policy(): return '.agy-bridge-policy.toml', 'airgap'\n", encoding="utf-8"
@@ -87,11 +88,11 @@ def _create_minimal_clean_repo(root: Path) -> None:
     (root / "github_mcp.py").write_text(
         "def gate(): return load_repo_policy() or '.agy-bridge-policy.toml' or 'airgap'\n", encoding="utf-8"
     )
-    (root / "pyproject.toml").write_text('[project]\nversion = "3.1.0"\n', encoding="utf-8")
-    (root / "README.md").write_text("release-v3.1.0\n", encoding="utf-8")
-    (root / "CHANGELOG.md").write_text("## [3.1.0] - 2026-12-05\n", encoding="utf-8")
+    (root / "pyproject.toml").write_text('[project]\nversion = "3.2.0"\n', encoding="utf-8")
+    (root / "README.md").write_text("release-v3.2.0\n", encoding="utf-8")
+    (root / "CHANGELOG.md").write_text("## [3.2.0] - 2026-12-05\n", encoding="utf-8")
     for svg in ("architecture.svg", "parallel_streaming_flow.svg", "trigger_hybrid_guard.svg"):
-        (root / "assets" / svg).write_text("<svg><text>v3.1.0</text></svg>\n", encoding="utf-8")
+        (root / "assets" / svg).write_text("<svg><text>v3.2.0</text></svg>\n", encoding="utf-8")
 
 
 def test_bridge_lint_passes_on_live_repo_skip_lockstep(capsys: pytest.CaptureFixture[str]) -> None:
@@ -99,7 +100,7 @@ def test_bridge_lint_passes_on_live_repo_skip_lockstep(capsys: pytest.CaptureFix
     assert rc == 0
     report = json.loads(capsys.readouterr().out)
     assert report["ok"] is True
-    assert report["summary"]["total_checks"] == 6
+    assert report["summary"]["total_checks"] == 8
     assert report["failures"] == []
 
     rc_cli = bridge.main(["lint", "--repo", str(REPO_ROOT), "--skip-version-lockstep", "--json"])

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-threaded per-epoch Unix-domain-socket MCP worker for agy-gemini-bridge (v3.1.0)."""
+"""Multi-threaded per-epoch Unix-domain-socket MCP worker for agy-gemini-bridge (v3.2.0)."""
 
 from __future__ import annotations
 
@@ -492,7 +492,7 @@ def serve_worker(
                 "epoch_id": epoch_id,
                 "sock_path": str(sock),
                 "pid": os.getpid(),
-                "server_version": getattr(mcp_mod, "SERVER_VERSION", "3.1.0"),
+                "server_version": getattr(mcp_mod, "SERVER_VERSION", "3.2.0"),
                 "started_at": time.time(),
             },
         )

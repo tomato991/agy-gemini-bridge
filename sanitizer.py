@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -230,6 +231,91 @@ def is_binary_bytes(raw: bytes) -> bool:
     except UnicodeDecodeError:
         return True
     return False
+
+
+_FAILURE_LINE_RE = re.compile(r"(?:FAILED|ERROR|Traceback|AssertionError|panic:)")
+
+
+def _fit_utf8_bytes(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    marker = "\n... [truncated to byte budget] ..."
+    keep = max(0, max_bytes - len(marker.encode("utf-8")))
+    return encoded[:keep].decode("utf-8", errors="ignore").rstrip() + marker[:max_bytes]
+
+
+def _select_edge_indices(lines: Sequence[str], indices: Iterable[int], budget: int) -> Tuple[List[int], int]:
+    selected, used, dups, prev = [], 0, 0, None
+    for i in indices:
+        norm = lines[i].strip()
+        if prev is not None and norm == prev and norm:
+            dups += 1
+            continue
+        b = len(lines[i].encode("utf-8")) + 1
+        if (selected and used + b > budget) or b > budget:
+            break
+        selected.append(i)
+        used += b
+        prev = norm
+    return selected, dups
+
+
+def compact_tool_stdout(text: str, *, is_diff: bool = False, max_bytes: int = 8192) -> str:
+    """Compact oversized non-diff CLI/log stdout while retaining head, tail, and failure lines."""
+    if is_diff or not text or max_bytes <= 0 or len(text.encode("utf-8")) <= max_bytes:
+        return text
+    source = text
+    if os.environ.get("AGY_USE_RTK", "").strip() == "1":
+        rtk_bin = shutil.which("rtk")
+        if rtk_bin:
+            try:
+                proc = subprocess.run([rtk_bin], input=source, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False)
+                if proc.returncode == 0 and proc.stdout.strip():
+                    if len(proc.stdout.encode("utf-8")) <= max_bytes:
+                        return proc.stdout
+                    source = proc.stdout
+            except (OSError, subprocess.SubprocessError):
+                pass
+    lines = source.splitlines()
+    if len(lines) <= 2:
+        return _fit_utf8_bytes(source, max_bytes)
+    budget = max(256, int(max_bytes))
+    edge_budget = max(64, int(budget * 0.28))
+    fail_budget = max(64, budget - 2 * edge_budget - 160)
+    head_idx, dups_h = _select_edge_indices(lines, range(len(lines)), edge_budget)
+    head_end = (head_idx[-1] + 1) if head_idx else 0
+    tail_rev, dups_t = _select_edge_indices(lines, range(len(lines) - 1, head_end - 1, -1), edge_budget)
+    tail_idx = list(reversed(tail_rev))
+    tail_start = tail_idx[0] if tail_idx else len(lines)
+    fail_idx, seen_fails, used_fail, dups_f = [], set(), 0, 0
+    for i in range(head_end, tail_start):
+        ln = lines[i]
+        if not _FAILURE_LINE_RE.search(ln):
+            continue
+        norm = ln.strip()
+        if norm in seen_fails:
+            dups_f += 1
+            continue
+        seen_fails.add(norm)
+        b = len(ln.encode("utf-8")) + 1
+        if used_fail + b <= fail_budget:
+            fail_idx.append(i)
+            used_fail += b
+    kept = sorted(set(head_idx + fail_idx + tail_idx))
+    if not kept:
+        return _fit_utf8_bytes(source, max_bytes)
+    dups, out_lines, prev_i = dups_h + dups_t + dups_f, [], -1
+    for idx in kept:
+        if idx - prev_i - 1 > 0:
+            out_lines.append(f"... [{idx - prev_i - 1} lines omitted{f', {dups} duplicate' if dups else ''}] ...")
+            dups = 0
+        out_lines.append(lines[idx])
+        prev_i = idx
+    if len(lines) - 1 - prev_i > 0:
+        out_lines.append(f"... [{len(lines) - 1 - prev_i} lines omitted{f', {dups} duplicate' if dups else ''}] ...")
+    result = "\n".join(out_lines) + ("\n" if source.endswith("\n") else "")
+    return result if len(result.encode("utf-8")) <= max_bytes else _fit_utf8_bytes(result, max_bytes)
 
 
 def redact_text(text: str) -> Tuple[str, int]:

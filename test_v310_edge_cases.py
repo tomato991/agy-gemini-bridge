@@ -178,7 +178,7 @@ def test_mcp_shim_long_runtime_dir_and_chunked_content_length(tmp_path: Path) ->
             pos = body_start + cl_val
 
         by_id = {m.get("id"): m for m in messages}
-        assert by_id[1]["result"]["serverInfo"]["version"] == "3.1.0"
+        assert by_id[1]["result"]["serverInfo"]["version"] == "3.2.0"
         assert "tools" in by_id[2]["result"]
 
         ep = mcp_worker.read_active_epoch(epoch_file)
