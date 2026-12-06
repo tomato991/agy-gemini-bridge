@@ -237,19 +237,62 @@ def _aggregate_group(tasks: Sequence[Dict[str, Any]], key: str) -> Dict[str, Dic
 
     out: Dict[str, Dict[str, Any]] = {}
     for name, items in sorted(buckets.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        cnt = len(items)
         in_tok = sum(int(x.get("raw_input_tokens_est") or 0) for x in items)
         out_tok = sum(int(x.get("condensed_result_tokens_est") or 0) for x in items)
-        saved_4x = sum(int(x.get("compounded_tokens_saved_est") or 0) for x in items)
+        direct_saved = sum(
+            int(
+                x.get("direct_tokens_saved_est")
+                if x.get("direct_tokens_saved_est") is not None
+                else max(0, int(x.get("raw_input_tokens_est") or 0) - int(x.get("condensed_result_tokens_est") or 0))
+            )
+            for x in items
+        )
+        avg_in = round(in_tok / cnt, 1) if cnt > 0 else 0.0
+        comp_ratio = round(in_tok / max(1, out_tok), 2) if out_tok > 0 else 0.0
+        api_cost = round(sum(float(x.get("api_equiv_cost_usd") or 0.0) for x in items), 4)
         lats = [float(x.get("latency_s") or 0.0) for x in items if float(x.get("latency_s") or 0.0) > 0]
         out[name] = {
-            "tasks": len(items),
+            "tasks": cnt,
             "bridge_input_tokens_est": in_tok,
             "bridge_output_tokens_est": out_tok,
             "bridge_total_tokens_est": in_tok + out_tok,
-            "agy_saved_4x_est": saved_4x,
+            "direct_tokens_saved_est": direct_saved,
+            "avg_input_per_task": avg_in,
+            "compression_ratio": comp_ratio,
+            "api_equiv_cost_usd": api_cost,
             "avg_latency_s": round(sum(lats) / len(lats), 3) if lats else 0.0,
         }
     return out
+
+
+def _load_official_agy_snapshot(usage_json_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    path = (
+        Path(usage_json_path).expanduser()
+        if usage_json_path is not None
+        else analytics.DEFAULT_USAGE_JSON_PATH.expanduser()
+    )
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw.get("summary"), dict):
+        return None
+    _gen_at, _bdate, summary, _models = analytics._extract_usage_summary(raw)
+    return {
+        "steps": int(summary.get("steps") or 0),
+        "avg_input_per_step": int(summary.get("avg_input_per_step") or 0),
+        "total_input_tokens": int(summary.get("total_input_tokens") or 0),
+        "uncached_input_tokens": int(summary.get("uncached_input_tokens") or 0),
+        "cache_read_tokens": int(summary.get("cache_read_tokens") or 0),
+        "output_tokens": int(summary.get("output_tokens") or 0),
+        "cache_hit_rate_pct": round(float(summary.get("cache_hit_rate_pct") or 0.0), 2),
+        "mid_zero_steps": int(summary.get("mid_zero_steps") or 0),
+        "mid_zero_rate_pct": round(float(summary.get("mid_zero_rate_pct") or 0.0), 2),
+        "est_cost_usd": round(float(summary.get("est_cost_usd") or 0.0), 4),
+    }
 
 
 def build_usage_report(
@@ -264,6 +307,7 @@ def build_usage_report(
     channel_filter: Optional[str] = None,
     task_type_filter: Optional[str] = None,
     include_uncollected: bool = False,
+    usage_json_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Build consolidated bridge invocation, token consumption, AGY savings, and auto-trigger report."""
     telemetry_dir = analytics.resolve_telemetry_dir(bridge_root)
@@ -379,12 +423,16 @@ def build_usage_report(
             by_preset[preset_name] = by_preset.get(preset_name, 0) + 1
 
     direct_saved = sum(int(t.get("direct_tokens_saved_est") or 0) for t in tasks)
-    compounded_saved = sum(int(t.get("compounded_tokens_saved_est") or 0) for t in tasks)
     large_file_tasks = [t for t in tasks if t.get("scenario") == "large_file_or_diff"]
     large_file_direct_saved = sum(int(t.get("direct_tokens_saved_est") or 0) for t in large_file_tasks)
     telemetry_mismatches = sum(1 for t in tasks if t.get("telemetry_mismatch"))
-    h_usd_4x = round(sum(float(t.get("hydrogen_equiv_usd_4x") or 0.0) for t in tasks), 4)
-    n_usd_4x = round(sum(float(t.get("neon_equiv_usd_4x") or 0.0) for t in tasks), 4)
+    api_equiv_cost_usd = round(sum(float(t.get("api_equiv_cost_usd") or 0.0) for t in tasks), 4)
+    direct_saved_1x_usd = {
+        "hydrogen": round(sum(float(t.get("hydrogen_equiv_usd_1x") or 0.0) for t in tasks), 4),
+        "carbon": round(sum(float(t.get("carbon_equiv_usd_1x") or 0.0) for t in tasks), 4),
+        "neon": round(sum(float(t.get("neon_equiv_usd_1x") or 0.0) for t in tasks), 4),
+        "opus_5_5": round(sum(float(t.get("opus_equiv_usd_1x") or 0.0) for t in tasks), 4),
+    }
     avg_ratio = round(in_tokens / max(1, out_tokens), 2) if out_tokens > 0 else 0.0
 
     lats = sorted(float(t.get("latency_s") or 0.0) for t in tasks if float(t.get("latency_s") or 0.0) > 0)
@@ -419,7 +467,10 @@ def build_usage_report(
                 "bridge_input_tokens_est": 0,
                 "bridge_output_tokens_est": 0,
                 "bridge_total_tokens_est": 0,
-                "agy_saved_4x_est": 0,
+                "direct_tokens_saved_est": 0,
+                "avg_input_per_task": 0.0,
+                "compression_ratio": 0.0,
+                "api_equiv_cost_usd": 0.0,
                 "triggers": 0,
                 "followed": 0,
             },
@@ -430,7 +481,8 @@ def build_usage_report(
         row["bridge_input_tokens_est"] += t_in
         row["bridge_output_tokens_est"] += t_out
         row["bridge_total_tokens_est"] += t_in + t_out
-        row["agy_saved_4x_est"] += int(t.get("compounded_tokens_saved_est") or 0)
+        row["direct_tokens_saved_est"] += int(t.get("direct_tokens_saved_est") or 0)
+        row["api_equiv_cost_usd"] += float(t.get("api_equiv_cost_usd") or 0.0)
 
     for d, cnt in auto_triggers["triggers_by_day"].items():
         row = by_day_map.setdefault(
@@ -441,7 +493,10 @@ def build_usage_report(
                 "bridge_input_tokens_est": 0,
                 "bridge_output_tokens_est": 0,
                 "bridge_total_tokens_est": 0,
-                "agy_saved_4x_est": 0,
+                "direct_tokens_saved_est": 0,
+                "avg_input_per_task": 0.0,
+                "compression_ratio": 0.0,
+                "api_equiv_cost_usd": 0.0,
                 "triggers": 0,
                 "followed": 0,
             },
@@ -451,7 +506,16 @@ def build_usage_report(
         if d in by_day_map:
             by_day_map[d]["followed"] += cnt
 
+    for row in by_day_map.values():
+        n_tasks = int(row["tasks"])
+        b_in = int(row["bridge_input_tokens_est"])
+        b_out = int(row["bridge_output_tokens_est"])
+        row["avg_input_per_task"] = round(b_in / n_tasks, 1) if n_tasks > 0 else 0.0
+        row["compression_ratio"] = round(b_in / max(1, b_out), 2) if b_out > 0 else 0.0
+        row["api_equiv_cost_usd"] = round(float(row["api_equiv_cost_usd"]), 4)
+
     by_day = [by_day_map[k] for k in sorted(by_day_map.keys())]
+    official_snapshot = _load_official_agy_snapshot(usage_json_path)
 
     return {
         "status": "OK",
@@ -500,12 +564,12 @@ def build_usage_report(
         },
         "agy_savings": {
             "direct_tokens_saved_est": direct_saved,
-            "compounded_tokens_saved_est": compounded_saved,
             "large_file_direct_saved_est": large_file_direct_saved,
             "avg_compression_ratio": avg_ratio,
-            "hydrogen_equiv_usd_4x": h_usd_4x,
-            "neon_equiv_usd_4x": n_usd_4x,
+            "api_equiv_cost_usd": api_equiv_cost_usd,
+            "direct_saved_1x_usd": direct_saved_1x_usd,
         },
+        "official_agy_snapshot": official_snapshot,
         "latency": latency_stats,
         "auto_triggers": {
             k: v for k, v in auto_triggers.items() if k not in ("triggers_by_day", "followed_by_day")
@@ -547,12 +611,27 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
         "2. Bridge Token Consumption vs. AGY Offload Proxy (Pure Tokens)",
         f"   Bridge Consumed : {_fmt_tokens(bt['total_tokens_est'])} ({_fmt_int(bt['total_tokens_est'])})  [in: {_fmt_tokens(bt['input_tokens_est'])}, out->AGY: {_fmt_tokens(bt['output_tokens_est'])}]",
         f"   Quota Split     : Web Gemini {_fmt_tokens(bt['web_gemini_tokens_est'])} | Local :11435 (0 cloud) {_fmt_tokens(bt['local_llm_tokens_est'])}",
-        f"   AGY Net Saved   : 1x {_fmt_tokens(sav['direct_tokens_saved_est'])} | 4x {_fmt_tokens(sav['compounded_tokens_saved_est'])} | large-file 1x {_fmt_tokens(sav.get('large_file_direct_saved_est', 0))} (compression {sav['avg_compression_ratio']}x)",
+        f"   Direct Offloaded: 1x {_fmt_tokens(sav['direct_tokens_saved_est'])} | large-file 1x {_fmt_tokens(sav.get('large_file_direct_saved_est', 0))} (compression {sav['avg_compression_ratio']}x)",
         f"   Unclosed/Invalid: {bt.get('invalid_or_unclosed_tasks', 0)} tasks  [in: {_fmt_tokens(bt.get('invalid_or_unclosed_input_est', 0))}, out: {_fmt_tokens(bt.get('invalid_or_unclosed_output_est', 0))}] | mismatches: {inv.get('telemetry_mismatches', 0)}",
     ]
+    snap = report.get("official_agy_snapshot")
+    if isinstance(snap, dict):
+        snap_line = (
+            f"   AGY Official    : {_fmt_int(snap.get('steps', 0))} steps | "
+            f"avg_in={_fmt_tokens(int(snap.get('avg_input_per_step', 0)))}/step | "
+            f"cache_hit={float(snap.get('cache_hit_rate_pct', 0.0)):.2f}% | "
+            f"mid_zero={_fmt_int(snap.get('mid_zero_steps', 0))} ({float(snap.get('mid_zero_rate_pct', 0.0)):.2f}%)"
+        )
+        if show_cost:
+            snap_line += f" | ApiEquiv ~${float(snap.get('est_cost_usd', 0.0)):.2f} (ref only)"
+        lines.append(snap_line)
     if show_cost:
+        d1x = sav.get("direct_saved_1x_usd") or {}
         lines.append(
-            f"   Est. AGY Value  : Hydrogen 4x ~${sav['hydrogen_equiv_usd_4x']:.2f} | Neon 4x ~${sav['neon_equiv_usd_4x']:.2f}"
+            f"   API-Equiv (Ref) : Matched ~${float(sav.get('api_equiv_cost_usd') or 0.0):.4f} "
+            f"| 1x Ref H ~${float(d1x.get('hydrogen') or 0.0):.2f} / C ~${float(d1x.get('carbon') or 0.0):.2f} "
+            f"/ N ~${float(d1x.get('neon') or 0.0):.2f} / O ~${float(d1x.get('opus_5_5') or 0.0):.2f} "
+            "(API-equiv cost is reference weight only)"
         )
     lines.extend([
         "",
@@ -581,25 +660,55 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
                 f"   {name:<30} {row['tasks']:>6} {_fmt_tokens(row['bridge_input_tokens_est']):>10} {_fmt_tokens(row['bridge_output_tokens_est']):>10} {row['avg_latency_s']:>7.2f}s"
             )
 
+    cost_hdr = f" {'ApiEquiv$':>10}" if show_cost else ""
+
     if report["by_channel"]:
-        lines.extend(["", "4. By Channel", f"   {'Channel':<22} {'Tasks':>6} {'BridgeTok':>11} {'AGYSaved4x':>12} {'AvgLat':>8}"])
+        lines.extend([
+            "",
+            "4. By Channel",
+            f"   {'Channel':<20} {'Tasks':>6} {'In':>9} {'Out':>8} {'Total':>9} {'Direct1x':>10} {'Ratio':>7} {'AvgLat':>8}{cost_hdr}",
+        ])
         for name, row in report["by_channel"].items():
+            cost_col = f" ${float(row.get('api_equiv_cost_usd') or 0.0):>8.4f}" if show_cost else ""
             lines.append(
-                f"   {name:<22} {row['tasks']:>6} {_fmt_tokens(row['bridge_total_tokens_est']):>11} {_fmt_tokens(row['agy_saved_4x_est']):>12} {row['avg_latency_s']:>7.2f}s"
+                f"   {name:<20} {row['tasks']:>6} {_fmt_tokens(row['bridge_input_tokens_est']):>9} "
+                f"{_fmt_tokens(row['bridge_output_tokens_est']):>8} {_fmt_tokens(row['bridge_total_tokens_est']):>9} "
+                f"{_fmt_tokens(row['direct_tokens_saved_est']):>10} {float(row.get('compression_ratio') or 0.0):>6.2f}x "
+                f"{float(row.get('avg_latency_s') or 0.0):>7.2f}s{cost_col}"
             )
 
     if report["by_model"]:
-        lines.extend(["", "5. By Model", f"   {'Model':<22} {'Tasks':>6} {'BridgeTok':>11} {'AGYSaved4x':>12} {'AvgLat':>8}"])
+        lines.extend([
+            "",
+            "5. By Model",
+            f"   {'Model':<20} {'Tasks':>6} {'In':>9} {'Out':>8} {'Total':>9} {'Direct1x':>10} {'Ratio':>7} {'AvgLat':>8}{cost_hdr}",
+        ])
         for name, row in report["by_model"].items():
+            cost_col = f" ${float(row.get('api_equiv_cost_usd') or 0.0):>8.4f}" if show_cost else ""
             lines.append(
-                f"   {name:<22} {row['tasks']:>6} {_fmt_tokens(row['bridge_total_tokens_est']):>11} {_fmt_tokens(row['agy_saved_4x_est']):>12} {row['avg_latency_s']:>7.2f}s"
+                f"   {name:<20} {row['tasks']:>6} {_fmt_tokens(row['bridge_input_tokens_est']):>9} "
+                f"{_fmt_tokens(row['bridge_output_tokens_est']):>8} {_fmt_tokens(row['bridge_total_tokens_est']):>9} "
+                f"{_fmt_tokens(row['direct_tokens_saved_est']):>10} {float(row.get('compression_ratio') or 0.0):>6.2f}x "
+                f"{float(row.get('avg_latency_s') or 0.0):>7.2f}s{cost_col}"
             )
 
     if report["by_day"]:
-        lines.extend(["", "6. Daily Trend (Recent)", f"   {'Date':<12} {'Tasks':>6} {'BridgeTok':>11} {'AGYSaved4x':>12} {'Triggers':>9} {'Followed':>9}"])
+        lines.extend([
+            "",
+            "6. Daily Trend (Recent)",
+            f"   {'Date':<12} {'Tasks':>6} {'In':>9} {'Out':>8} {'Total':>9} {'Direct1x':>10} {'Ratio':>7} {'Triggers':>9} {'Followed':>9}{cost_hdr}",
+        ])
         for row in report["by_day"][-14:]:
+            cost_col = f" ${float(row.get('api_equiv_cost_usd') or 0.0):>8.4f}" if show_cost else ""
             lines.append(
-                f"   {row['date']:<12} {row['tasks']:>6} {_fmt_tokens(row['bridge_total_tokens_est']):>11} {_fmt_tokens(row['agy_saved_4x_est']):>12} {row['triggers']:>9} {row['followed']:>9}"
+                f"   {row['date']:<12} {row['tasks']:>6} {_fmt_tokens(row['bridge_input_tokens_est']):>9} "
+                f"{_fmt_tokens(row['bridge_output_tokens_est']):>8} {_fmt_tokens(row['bridge_total_tokens_est']):>9} "
+                f"{_fmt_tokens(row['direct_tokens_saved_est']):>10} {float(row.get('compression_ratio') or 0.0):>6.2f}x "
+                f"{row['triggers']:>9} {row['followed']:>9}{cost_col}"
             )
+
+    if show_cost:
+        lines.append("")
+        lines.append("Note: ApiEquiv$ is API-equivalent reference weight only (0.0 for local-llm).")
 
     return "\n".join(lines) + "\n"

@@ -365,8 +365,9 @@ class TestHiddenTelemetryBugsAndSwarmGuidance(unittest.TestCase):
         by_model = {
             "Neon\n\u9ad8": {
                 "tasks": 3,
+                "raw_input_tokens_est": 223000,
+                "condensed_result_tokens_est": 6600,
                 "direct_tokens_saved_est": 216400,
-                "compounded_tokens_saved_est": 865400,
                 "weighted_compression_ratio": 34.25,
                 "avg_latency_s": 65.61,
             }
@@ -378,8 +379,9 @@ class TestHiddenTelemetryBugsAndSwarmGuidance(unittest.TestCase):
             self.assertNotIn("\r", canon)
             by_model[s] = {
                 "tasks": 1,
+                "raw_input_tokens_est": 200,
+                "condensed_result_tokens_est": 100,
                 "direct_tokens_saved_est": 100,
-                "compounded_tokens_saved_est": 400,
                 "weighted_compression_ratio": 2.0,
                 "avg_latency_s": 10.0,
             }
@@ -394,13 +396,15 @@ class TestHiddenTelemetryBugsAndSwarmGuidance(unittest.TestCase):
             "comparison": {},
             "offload_summary": {
                 "completed_tasks": len(by_model),
-                "by_channel": {"browser\n|harness": {"tasks": 1, "raw_input_tokens_est": 10, "condensed_result_tokens_est": 5, "direct_tokens_saved_est": 5, "compounded_tokens_saved_est": 20, "weighted_compression_ratio": 2.0}},
+                "by_channel": {"browser\n|harness": {"tasks": 1, "raw_input_tokens_est": 10, "condensed_result_tokens_est": 5, "direct_tokens_saved_est": 5, "weighted_compression_ratio": 2.0}},
                 "by_task_type": {},
                 "by_web_model": by_model,
             },
             "guard_funnel": {},
         }
         md = analytics.render_markdown(fake_report)
+        self.assertNotIn("4.0x Compounded", md)
+        self.assertNotIn("compounded_tokens_saved_est", md)
         table_rows = [ln for ln in md.splitlines() if ln.startswith("| web_model |")]
         self.assertEqual(len(table_rows), len(by_model))
         for row in table_rows:
