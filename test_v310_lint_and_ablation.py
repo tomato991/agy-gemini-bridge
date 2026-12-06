@@ -81,6 +81,7 @@ def _create_minimal_clean_repo(root: Path) -> None:
     ):
         (root / mod).write_text(f'{const} = "3.2.0"\n', encoding="utf-8")
     (root / "web_relay.py").write_text('EXTRACT_RESPONSE_MARKDOWN_JS = "() => 1"\n', encoding="utf-8")
+    (root / "gemini_dom_js.py").write_text('COMPOSER_CONTROLS_JS = "() => ({})"\n', encoding="utf-8")
     (root / "pool_router.py").write_text("import json\n", encoding="utf-8")
     (root / "patch_factory.py").write_text(
         "def load_repo_policy(): return '.agy-bridge-policy.toml', 'airgap'\n", encoding="utf-8"
@@ -100,7 +101,7 @@ def test_bridge_lint_passes_on_live_repo_skip_lockstep(capsys: pytest.CaptureFix
     assert rc == 0
     report = json.loads(capsys.readouterr().out)
     assert report["ok"] is True
-    assert report["summary"]["total_checks"] == 8
+    assert report["summary"]["total_checks"] == 9
     assert report["failures"] == []
 
     rc_cli = bridge.main(["lint", "--repo", str(REPO_ROOT), "--skip-version-lockstep", "--json"])
