@@ -15,10 +15,18 @@ All notable changes to `agy-gemini-bridge` are documented in this file.
 - **Visual Artifact Guard, Long-Session Hint & Structural SSOT Lints (`agy_guard.py`, `bridge_lint.py`)**:
   - Added `_LazyRegex`-backed `detect_visual_artifact_intent(prompt)` routing diagram/SVG/architecture/illustration requests to `design-canvas`, plus compact `REMINDER_DRIFT_HINT` (`<= 180` chars) emitted on long sessions (`> 6` turns).
   - Added `single_extract_js_ssot` (banning duplicate `EXTRACT_RESPONSE_MARKDOWN_JS` in `relay_daemon.py`) and `mcp_tool_cap_yagni` (`<= 8` MCP tools, no `tool_lookup` meta-tool bloat) checks to `bridge_lint.py` alongside `3.2.0` lockstep.
+- **Round 5 Packaging, Cross-Platform Utilities, Waterfill Quotas & Discovery (`_bridge_util.py`, `pool_router.py`, `autopilot.py`, `install.ps1`, `Dockerfile`, `server.json`, `smithery.yaml`, `glama.json`, `llms.txt`)**:
+  - Extracted cross-platform file locking, safe `realpath`, non-interactive git, and deduplicated helper utilities into `_bridge_util.py`; wired `fast_cli.py` `gc` and complete `pyproject.toml` `py-modules`.
+  - Added clean-room waterfill quota balancing, multi-job `bridge_jobs(action="wait", job_ids=[...])` support, Swarm worker CLI guidance in `plugins/agy-gemini-bridge/rules/AGENTS.md` within the `<= 1,800 B` budget, Windows PowerShell installer (`install.ps1`), `Dockerfile`, MCP discovery manifests (`server.json`, `smithery.yaml`, `glama.json`), `llms.txt`, and `test_v320_invariants.py` + `tests/test_r5_invariants.py` (`478` offline pytest cases).
+
+### Fixed
+- **Relay, Guard & Telemetry Root-Cause Hardening (`web_relay.py`, `pool_router.py`, `agy_guard.py`, `autopilot.py`, `analytics.py`, `bridge.py`, `usage_report.py`)**:
+  - Added HTTP `402` billing cooldown circuit breaker (`billing_cooldown_402`), fast CDP probe avoiding duplicate TCP pre-probes after `discover_cdp_endpoint`, and `Runtime.evaluate` timeout resilience.
+  - Enriched read-budget hard-deny messages with real tracked file paths for `bridge_run(files=...)`, expanded local-context pre-dispatch skip filters, and fixed telemetry scenario/model/local-llm classification, `reingest_saved_tokens_est` attribution, and `usage_report.py` count conservation.
 
 ### Changed
 - **Version Lockstep (`3.2.0`)**:
-  - Synchronized `3.2.0` across `bridge.py`, `autopilot.py`, `dx_ops.py`, `guard_ops.py`, `mcp_worker.py`, `network_profile.py`, `relay_daemon.py`, `plugins/agy-gemini-bridge/scripts/agy_guard.py`, `mcp_server.py`, `mcp_shim.py` (`118 <= 120` lines), `pyproject.toml`, `plugin.json`, rules, skills, `README.md`, `CHANGELOG.md`, and `assets/*.svg`.
+  - Synchronized `3.2.0` across `bridge.py`, `autopilot.py`, `dx_ops.py`, `guard_ops.py`, `mcp_worker.py`, `network_profile.py`, `relay_daemon.py`, `plugins/agy-gemini-bridge/scripts/agy_guard.py`, `mcp_server.py`, `mcp_shim.py` (`118 <= 120` lines), `pyproject.toml`, `server.json`, `plugin.json`, rules, skills, `README.md`, `CHANGELOG.md`, and `assets/*.svg`.
 
 ## [3.1.0] - 2026-12-05
 
