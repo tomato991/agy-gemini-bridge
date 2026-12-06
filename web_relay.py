@@ -37,6 +37,7 @@ _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
+import gemini_dom_js  # noqa: E402
 import network_profile  # noqa: E402
 
 DEFAULT_CDP_PORT = 9222
@@ -3176,13 +3177,14 @@ def _insert_prompt_fast(page: Any, editor: Any, editor_selectors: Sequence[str],
 
 
 def _is_stop_button_visible(page: Any) -> bool:
-    stop_selectors = (
-        'button[aria-label*="Stop" i]',
-        'button[aria-label*="停止"]',
-        'button[data-test-id="stop-button"]',
-        ".stop-generating-button",
-    )
-    for sel in stop_selectors:
+    try:
+        dom_res = page.evaluate(gemini_dom_js.CHECK_STOP_ACTIVE_JS)
+        if isinstance(dom_res, bool):
+            return dom_res
+    except Exception as eval_exc:
+        # SAFETY: fall back to scoped Playwright locators only if evaluate fails
+        del eval_exc
+    for sel in gemini_dom_js.SCOPED_STOP_SELECTORS:
         try:
             if page.locator(sel).first.is_visible(timeout=150) is True:
                 return True
@@ -3290,12 +3292,7 @@ def relay_via_web_gemini(
         'div[contenteditable="true"]',
         "textarea",
     )
-    send_selectors = (
-        'button[aria-label*="Send" i]',
-        'button[aria-label*="发送"]',
-        'button[data-test-id="send-button"]',
-        "button.send-button",
-    )
+    send_selectors = gemini_dom_js.SCOPED_SEND_SELECTORS
     response_selectors = (
         "model-response .markdown",
         "message-content .markdown",
@@ -3395,28 +3392,42 @@ def relay_via_web_gemini(
                         initial_count = _count_response_elements(page, response_selectors)
 
                         sent = False
-                        for sel in send_selectors:
-                            btn = page.locator(sel).first
-                            try:
-                                if btn.is_visible(timeout=800) is True and btn.is_enabled(timeout=800) is True:
-                                    btn.click()
-                                    sent = True
-                                    break
-                            except Exception:
-                                continue
-                        if not sent:
-                            # Also support standard mocks where is_visible/is_enabled aren't explicitly set to True
+                        dom_click_res: Any = None
+                        try:
+                            dom_click_res = page.evaluate(gemini_dom_js.CLICK_SEND_BUTTON_JS)
+                        except Exception:
+                            dom_click_res = None
+                        if dom_click_res is True:
+                            sent = True
+                        elif not isinstance(dom_click_res, bool):
                             for sel in send_selectors:
                                 btn = page.locator(sel).first
                                 try:
-                                    if bool(btn.is_visible(timeout=500)) and bool(btn.is_enabled(timeout=500)):
+                                    if btn.is_visible(timeout=800) is True and btn.is_enabled(timeout=800) is True:
                                         btn.click()
                                         sent = True
                                         break
                                 except Exception:
                                     continue
+                            if not sent:
+                                # Also support standard mocks where is_visible/is_enabled aren't explicitly set to True
+                                for sel in send_selectors:
+                                    btn = page.locator(sel).first
+                                    try:
+                                        if bool(btn.is_visible(timeout=500)) and bool(btn.is_enabled(timeout=500)):
+                                            btn.click()
+                                            sent = True
+                                            break
+                                    except Exception:
+                                        continue
                         if not sent:
-                            page.keyboard.press("Enter")
+                            can_enter: Any = None
+                            try:
+                                can_enter = page.evaluate(gemini_dom_js.CAN_DISPATCH_ENTER_JS)
+                            except Exception:
+                                can_enter = None
+                            if can_enter is True or (not isinstance(can_enter, bool) and not _is_stop_button_visible(page)):
+                                page.keyboard.press("Enter")
 
                         base_timeout_s = max(15, int(timeout))
                         base_deadline = time.monotonic() + base_timeout_s
@@ -3921,6 +3932,8 @@ def _build_browser_harness_relay_script(
     legacy_single_tab = os.environ.get("AGY_BRIDGE_LEGACY_SINGLE_TAB") == "1"
     extract_fn_literal = json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip())
     stream_settle_js_literal = json.dumps(STREAM_SETTLE_TRACKER_JS.strip())
+    composer_dom_js_literal = json.dumps(gemini_dom_js.COMPOSER_CONTROLS_JS.strip())
+    stop_dom_js_literal = json.dumps(gemini_dom_js.STOP_CONTROLS_JS.strip())
     stream_settle_py_src = "\n".join([
         "_THINKING_TOGGLE_LINE_RE = re.compile(" + json.dumps(_THINKING_TOGGLE_LINE_RE.pattern) + ", re.IGNORECASE)",
         "_BARE_SENTINEL_RE = re.compile(" + json.dumps(_BARE_SENTINEL_RE.pattern) + ", re.IGNORECASE)",
@@ -4102,6 +4115,8 @@ DEBUG_UPLOAD = __DEBUG_UPLOAD__
 SLOT_ID = __SLOT_ID__
 EXTRACT_JS_FN = __EXTRACT_JS_FN__
 STREAM_SETTLE_JS_FN = __STREAM_SETTLE_JS_FN__
+COMPOSER_DOM_JS_FN = __COMPOSER_DOM_JS_FN__
+STOP_DOM_JS_FN = __STOP_DOM_JS_FN__
 OPEN_MENU_JS_FN = __OPEN_MENU_JS_FN__
 CLICK_ITEM_JS_FN = __CLICK_ITEM_JS_FN__
 SCORE_INPUT_JS_FN = __SCORE_INPUT_JS_FN__
@@ -4803,17 +4818,7 @@ def _insert_and_send(text):
                 raise RuntimeError(f"Prompt injection truncated or missing EOF canary ({canary}); refusing to click Send.")
     wait(0.2)
     initial_count = int(_s_js("document.querySelectorAll('model-response').length") or 0)
-    _s_js('''(() => {
-      const sels = ['button[aria-label*="Send message" i]', 'button[aria-label*="Send" i]', 'button[aria-label*="发送"]', 'button[data-test-id="send-button"]', 'button.send-button'];
-      for (const s of sels) {
-        const b = document.querySelector(s);
-        if (b && !b.disabled) {
-          const r = b.getBoundingClientRect();
-          if (r.width > 0 && r.height > 0) { b.click(); return true; }
-        }
-      }
-      return false;
-    })()''')
+    _s_js("(" + COMPOSER_DOM_JS_FN + ")().clickSendButton()")
     dl_sub = time.monotonic() + 5.0
     submitted = False
     while time.monotonic() < dl_sub:
@@ -4822,7 +4827,8 @@ def _insert_and_send(text):
             "const box = document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], textarea');"
             "const empty = !box || !((box.innerText || box.value || '').trim());"
             "const cnt = document.querySelectorAll('model-response').length;"
-            "const stop = !!document.querySelector('button[aria-label*=\"Stop\" i], button[aria-label*=\"停止\"], button[data-test-id=\"stop-button\"]');"
+            "const domMod = (" + STOP_DOM_JS_FN + ")();"
+            "const stop = Boolean(domMod.isStopActive());"
             "return empty || cnt > " + str(initial_count) + " || stop;"
             "})()"
         )
@@ -4831,8 +4837,9 @@ def _insert_and_send(text):
             break
         wait(0.3)
     if not submitted:
-        _s_dispatch_key('rich-textarea div[role="textbox"]', 'Enter', 'keydown')
-        wait(0.5)
+        if _s_js("(" + COMPOSER_DOM_JS_FN + ")().canDispatchEnter()"):
+            _s_dispatch_key('rich-textarea div[role="textbox"]', 'Enter', 'keydown')
+            wait(0.5)
     return initial_count
 
 def _save_generated_assets(min_idx, out_dir):
@@ -5064,9 +5071,9 @@ __TAB_OPEN_BLOCK__
                 probe_expr = (
                     "(() => {"
                     "const settleMod = (" + STREAM_SETTLE_JS_FN + ")();"
+                    "const domMod = (" + STOP_DOM_JS_FN + ")();"
                     "const nodes = document.querySelectorAll('model-response');"
-                    "const stopBtns = Array.from(document.querySelectorAll('button[aria-label*=\"Stop\" i], button[aria-label*=\"停止\"], button[data-test-id=\"stop-button\"], .stop-generating-button'));"
-                    "const stopActive = stopBtns.some(b => { const r = b.getBoundingClientRect(); const s = getComputedStyle(b); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });"
+                    "const stopActive = Boolean(domMod.isStopActive());"
                     "const spinners = Array.from(document.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator'));"
                     "const hasSpinner = spinners.some(sp => { const r = sp.getBoundingClientRect(); const s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });"
                     "let err = false; let sig = ''; let len = 0; let imgCnt = 0; let svgCnt = 0; let normText = '';"
@@ -5085,10 +5092,10 @@ __TAB_OPEN_BLOCK__
                     "  const _tc = (latest.textContent || '');"
                     "  const rawT = _tc.length < 600 ? _tc.trim() : '';"
                     "  const low = rawT.toLowerCase();"
-                    "  if (rawT.length > 0 && rawT.length < 280 && (low.includes('sorry, something went wrong') || low.includes('i encountered an error doing what you asked') || low.includes('could you try again'))) err = true;"
+                    "  if (rawT.length > 0 && rawT.length < 280 && (low.includes('sorry, something went wrong') || low.includes('i encountered an error doing what you asked') || low.includes('could you try again') || low.includes(\"i'm having a hard time fulfilling your request\"))) err = true;"
                     "}"
                     "const alerts = Array.from(document.querySelectorAll('[role=\"alert\"], .error-message'));"
-                    "for (const a of alerts) { const r = a.getBoundingClientRect(); const at = (a.innerText || '').toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes('sorry, something went wrong') || at.includes('encountered an error'))) err = true; }"
+                    "for (const a of alerts) { const r = a.getBoundingClientRect(); const at = (a.innerText || '').toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes('sorry, something went wrong') || at.includes('encountered an error') || at.includes('hard time fulfilling'))) err = true; }"
                     "return {count: nodes.length, stopActive, hasSpinner, err, len, imgCnt, svgCnt, normText, sig, href: (location.href || '')};"
                     "})()"
                 )
@@ -5142,14 +5149,7 @@ __TAB_OPEN_BLOCK__
                 if (t_after - t_before) < 0.05:
                     virtual_sleep_offset += 0.8
             if not upstream_error and not settled:
-                stop_now = _s_js('''(() => {
-                  const stopBtns = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], .stop-generating-button'));
-                  return stopBtns.some(b => {
-                    const r = b.getBoundingClientRect();
-                    const s = getComputedStyle(b);
-                    return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
-                  });
-                })()''')
+                stop_now = _s_js("(" + STOP_DOM_JS_FN + ")().isStopActive()")
                 mid_stream_timeout = True
                 mid_stream_stop_active = bool(stop_now)
             else:
@@ -5291,6 +5291,8 @@ __TAB_CLOSE_BLOCK__
         "__SLOT_ID__": str(int(max(0, int(slot_id)))),
         "__EXTRACT_JS_FN__": extract_fn_literal,
         "__STREAM_SETTLE_JS_FN__": stream_settle_js_literal,
+        "__COMPOSER_DOM_JS_FN__": composer_dom_js_literal,
+        "__STOP_DOM_JS_FN__": stop_dom_js_literal,
         "__STREAM_SETTLE_PY_SRC__": stream_settle_py_src,
         "__OPEN_MENU_JS_FN__": open_menu_fn_literal,
         "__CLICK_ITEM_JS_FN__": click_item_fn_literal,
@@ -6351,6 +6353,7 @@ const DEBUG_UPLOAD = __DEBUG_UPLOAD__;
 const TOOL_MODE = __TOOL_MODE__;
 const EXTRACT_JS_SRC = __EXTRACT_JS_SRC__;
 const STREAM_SETTLE_JS_SRC = __STREAM_SETTLE_JS_SRC__;
+const COMPOSER_DOM_JS_SRC = __COMPOSER_DOM_JS_SRC__;
 const INSERT_JS_SRC = __INSERT_JS_SRC__;
 const OPEN_MENU_JS_SRC = __OPEN_MENU_JS_SRC__;
 const CLICK_ITEM_JS_SRC = __CLICK_ITEM_JS_SRC__;
@@ -7177,48 +7180,33 @@ async function insertAndSend(page, text) {
   }
   try {
     await page.waitForFunction(
-      () => {
-        const sels = [
-          'button[aria-label*="Send message" i]',
-          'button[aria-label*="Send" i]',
-          'button[aria-label*="发送"]',
-          'button[data-test-id="send-button"]',
-          "button.send-button",
-        ];
-        return sels.some((s) => {
-          const b = document.querySelector(s);
-          if (!b || b.disabled) return false;
-          const r = b.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        });
+      ({ domSrc }) => {
+        const domMod = eval("(" + domSrc + ")")();
+        return Boolean(domMod.findSendButton());
       },
-      null,
+      { domSrc: COMPOSER_DOM_JS_SRC },
       { timeout: 800, polling: 30 }
     );
   } catch (_e) {}
   const initialCount = await page.evaluate(() => document.querySelectorAll("model-response").length);
-  const clicked = await page.evaluate(() => {
-    const sels = [
-      'button[aria-label*="Send message" i]',
-      'button[aria-label*="Send" i]',
-      'button[aria-label*="发送"]',
-      'button[data-test-id="send-button"]',
-      "button.send-button",
-    ];
-    for (const s of sels) {
-      const b = document.querySelector(s);
-      if (b && !b.disabled) {
-        const r = b.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0) {
-          b.click();
-          return true;
-        }
-      }
-    }
-    return false;
-  });
+  const clicked = await page.evaluate(
+    ({ domSrc }) => {
+      const domMod = eval("(" + domSrc + ")")();
+      return domMod.clickSendButton();
+    },
+    { domSrc: COMPOSER_DOM_JS_SRC }
+  );
   if (!clicked) {
-    await page.keyboard.press("Enter");
+    const canEnter = await page.evaluate(
+      ({ domSrc }) => {
+        const domMod = eval("(" + domSrc + ")")();
+        return domMod.canDispatchEnter();
+      },
+      { domSrc: COMPOSER_DOM_JS_SRC }
+    );
+    if (canEnter) {
+      await page.keyboard.press("Enter");
+    }
   }
   return initialCount;
 }
@@ -7344,11 +7332,12 @@ async function gotoGemini(page, url) {
 
 async function waitResponseEventDriven(page, initialCount, tid, deadline, firstTokenDeadline, hasFallback, toolMode) {
   await page.evaluate(
-    ({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode, settleJsSrc }) => {
+    ({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode, settleJsSrc, domJsSrc }) => {
       if (window.__agyWaitState && typeof window.__agyWaitState.cleanup === "function") {
         window.__agyWaitState.cleanup();
       }
       const settleMod = eval("(" + settleJsSrc + ")")();
+      const domMod = eval("(" + domJsSrc + ")")();
       const tracker = settleMod.createStreamSettleTracker({
         baselineCount: minIdx,
         minStableHits: 3,
@@ -7383,16 +7372,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
 
       const sample = () => {
         const nodes = document.querySelectorAll("model-response");
-        const stopBtns = Array.from(
-          document.querySelectorAll(
-            'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], .stop-generating-button'
-          )
-        );
-        const stopActive = stopBtns.some((b) => {
-          const r = b.getBoundingClientRect();
-          const s = getComputedStyle(b);
-          return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
-        });
+        const stopActive = Boolean(domMod.isStopActive());
         const spinners = Array.from(document.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner'));
         const hasSpinner = spinners.some((sp) => {
           const r = sp.getBoundingClientRect();
@@ -7434,7 +7414,8 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
             (low.includes("sorry, something went wrong") ||
               low.includes("something went wrong") ||
               low.includes("i encountered an error doing what you asked") ||
-              low.includes("could you try again"))
+              low.includes("could you try again") ||
+              low.includes("i'm having a hard time fulfilling your request"))
           ) {
             err = true;
           }
@@ -7443,7 +7424,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         for (const a of alerts) {
           const r = a.getBoundingClientRect();
           const at = (a.innerText || "").toLowerCase();
-          if (r.width > 0 && at.length < 280 && (at.includes("something went wrong") || at.includes("encountered an error"))) err = true;
+          if (r.width > 0 && at.length < 280 && (at.includes("something went wrong") || at.includes("encountered an error") || at.includes("hard time fulfilling"))) err = true;
         }
         return { count: nodes.length, stopActive, err, len, imgCnt, svgCnt, text, sig, hasHeader, hasSpinner, hasActions };
       };
@@ -7527,6 +7508,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
       canFallback: hasFallback,
       tMode: toolMode,
       settleJsSrc: STREAM_SETTLE_JS_SRC,
+      domJsSrc: COMPOSER_DOM_JS_SRC,
     }
   );
 
@@ -7699,10 +7681,13 @@ try {
       if (waitOut.status === "upstream_error") {
         lastErr = "Upstream Gemini error on model " + pickedName;
       } else if (waitOut.status === "first_token_stall") {
-        await page.evaluate(() => {
-          const b = document.querySelector('button[aria-label*="Stop" i], button[data-test-id="stop-button"]');
-          if (b) b.click();
-        });
+        await page.evaluate(
+          ({ domSrc }) => {
+            const domMod = eval("(" + domSrc + ")")();
+            domMod.clickStopButton();
+          },
+          { domSrc: COMPOSER_DOM_JS_SRC }
+        );
         lastErr = "First-token stall on model " + pickedName + ", cascading to fallback";
       }
 
@@ -7855,6 +7840,7 @@ try {
         "__TOOL_MODE__": json.dumps(tool_mode or ""),
         "__EXTRACT_JS_SRC__": json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip()),
         "__STREAM_SETTLE_JS_SRC__": json.dumps(STREAM_SETTLE_TRACKER_JS.strip()),
+        "__COMPOSER_DOM_JS_SRC__": json.dumps(gemini_dom_js.COMPOSER_CONTROLS_JS.strip()),
         "__INSERT_JS_SRC__": json.dumps(INSERT_TEXT_JS.strip()),
         "__OPEN_MENU_JS_SRC__": json.dumps(OPEN_UPLOAD_MENU_JS.strip()),
         "__CLICK_ITEM_JS_SRC__": json.dumps(CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip()),

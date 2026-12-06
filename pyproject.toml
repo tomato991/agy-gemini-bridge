@@ -26,6 +26,7 @@ py-modules = [
   "dx_ops",
   "eval_context_ablation",
   "fast_cli",
+  "gemini_dom_js",
   "github_mcp",
   "guard_ops",
   "mcp_worker",
