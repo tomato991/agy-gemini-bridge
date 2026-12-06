@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-downtime hot-upgrade and XDG path resolution for agy-gemini-bridge (v3.1.0)."""
+"""Zero-downtime hot-upgrade and XDG path resolution for agy-gemini-bridge (v3.2.0)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import py_compile
+import re
 import signal
 import subprocess
 import sys
@@ -27,8 +28,31 @@ from mcp_worker import (  # noqa: E402
     write_active_epoch_atomic,
 )
 
-UPGRADE_OPS_VERSION = "3.1.0"
+UPGRADE_OPS_VERSION = "3.2.0"
 _PING_BUDGET_S = 0.5
+_SERVER_VERSION_RE = re.compile(r"""^SERVER_VERSION\s*=\s*["']([^"']+)["']""", re.MULTILINE)
+_PYPROJECT_VERSION_RE = re.compile(r"""^version\s*=\s*["']([^"']+)["']""", re.MULTILINE)
+
+
+def _resolve_server_version(repo_root: Path) -> str:
+    """Resolve live server_version from mcp_server.py -> pyproject.toml -> UPGRADE_OPS_VERSION."""
+    mcp_srv = repo_root / "plugins" / "agy-gemini-bridge" / "scripts" / "mcp_server.py"
+    if mcp_srv.is_file():
+        try:
+            m = _SERVER_VERSION_RE.search(mcp_srv.read_text(encoding="utf-8", errors="replace"))
+            if m and m.group(1).strip():
+                return m.group(1).strip()
+        except OSError:
+            pass
+    pyproj = repo_root / "pyproject.toml"
+    if pyproj.is_file():
+        try:
+            m = _PYPROJECT_VERSION_RE.search(pyproj.read_text(encoding="utf-8", errors="replace"))
+            if m and m.group(1).strip():
+                return m.group(1).strip()
+        except OSError:
+            pass
+    return UPGRADE_OPS_VERSION
 
 
 class UpgradeError(Exception):
@@ -287,9 +311,10 @@ def run_upgrade(
     except OSError:
         pass
 
+    server_ver = _resolve_server_version(root)
     write_active_epoch_atomic(active_epoch_path, {
         "epoch_id": epoch_id, "sock_path": str(sock_path), "pid": proc.pid,
-        "git_head": new_head, "prev_head": prev_head, "server_version": UPGRADE_OPS_VERSION, "started_at": time.time(),
+        "git_head": new_head, "prev_head": prev_head, "server_version": server_ver, "started_at": time.time(),
     })
     prev_signaled = _signal_previous_worker(prev_pid) if proc.pid != prev_pid else False
     return _finalize_res({
@@ -298,6 +323,7 @@ def run_upgrade(
         "epoch_id": epoch_id, "sock_path": str(sock_path), "worker_pid": proc.pid,
         "prev_worker_pid": prev_pid, "prev_worker_signaled": prev_signaled,
         "ping_ms": ping_ms, "rolled_back": False, "active_epoch_path": str(active_epoch_path),
+        "server_version": server_ver,
     }, json_output)
 
 
