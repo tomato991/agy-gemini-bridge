@@ -437,6 +437,46 @@ _LOCAL_CONTEXT_HINT_FALLBACK_RE = _LazyRegex(
     r")",
     re.IGNORECASE,
 )
+_MUTATION_INTENT_FALLBACK_RE = _LazyRegex(
+    r"(?:"
+    r"(?<![A-Za-z])(?:edit|modify|fix|patch|refactor|delete|remove|rewrite|update|write\s+(?:to|into)|"
+    r"apply\s+(?:fix|patch|changes?)|commit|push|merge|rebase)\s+(?:the\s+|this\s+)?(?:file|files|code|bug|line|lines|repo|branch|function|class|module)?(?![A-Za-z])"
+    r"|(?:git\s+(?:commit|push|merge|rebase|checkout|reset))"
+    r"|(?:修改|编辑|修复|重构|删除|新增|写入|覆盖|提交|合并|推送|改一下"
+    r"|同意合入|批准.{0,30}合入|(?:^|[，。！\s])合入|暂不合入"
+    r"|打\s*(?:Release\s*)?Tag"
+    r"|优化一下.{0,20}(?:table|表格|排版|可视化|样式|布局|UI|页面)"
+    r"|增加(?:上|新的)|做一个.{0,12}模板"
+    r"|更新\s*(?:readme|文档|结果|矩阵)"
+    r"|拉取到本地|部署激活|立即(?:推进)?执行|执行\s*/compact|拉起.{0,12}Swarm)"
+    r")",
+    re.IGNORECASE,
+)
+_SESSION_REFERENTIAL_FALLBACK_RE = _LazyRegex(
+    r"(?:"
+    r"所有任务都?(?:执行)?完成|指标达到|之前不是让你|同一个矩阵|这几个|上面(?:那个|这些)|"
+    r"刚才|刚刚|效果不错|差距还是很大|验收全绿|继续推进|剩余\s*\d*\s*项|当前进度|"
+    r"下一步行动方案|打包压缩|发到飞书|"
+    r"(?<![A-Za-z])(?:all\s+tasks?\s+(?:done|completed?)|as\s+(?:we\s+)?discussed|"
+    r"above\s+tables?|previous\s+round|same\s+matrix)(?![A-Za-z])"
+    r")",
+    re.IGNORECASE,
+)
+_EXPLICIT_BRIDGE_ORCHESTRATION_FALLBACK_RE = _LazyRegex(
+    r"(?:"
+    r"(?:和|与|联合|叫上|调用)\s*(?:agy\s*)?bridge(?:\s*(?:carbo+n|neon|hydrogen|pro))?|"
+    r"(?:联合|交叉)(?:评审|核对)|红蓝对抗辩论|/compact"
+    r")",
+    re.IGNORECASE,
+)
+_SHORT_STATUS_CHECK_RE = _LazyRegex(
+    r"(?:"
+    r"(?:所有|全部|这些)?(?:任务|作业|工作|测试|构建|合并|执行|指标|目标|阶段|验收).{0,16}"
+    r"(?:完成了?|达标了?|达到了?|通过了?|结束了?|搞定了?|全绿了?)(?:吗|没有)?|"
+    r"(?<![A-Za-z])(?:all\s+tasks?|metrics?|tests?)\s+(?:done|completed?|passed|met)(?![A-Za-z])"
+    r")",
+    re.IGNORECASE,
+)
 SCOPE_DEPTH_SIGNAL_RE = _LazyRegex(
     r"(?:这几个|这些|多个|批量|所有|整个|全量|完整|深入|核心要点|为什么|根因|爆火|趋势|对比|架构图|\d{3,4}\s*(?:字|词)|"
     r"深度|全面|详细|彻底|后续|底层|权威|并行|全局|端到端|"
@@ -2118,6 +2158,18 @@ def _read_local_llm_health_cached_fast(opts: Dict[str, Any]) -> bool:
         return False
 
 
+def _detect_predispatch_semantic_skip_reason(text: str) -> Optional[str]:
+    """Return a skip reason when prompt depends on local edits, session state, or Bridge orchestration."""
+    scan_text = _URL_STRIP_FALLBACK_RE.sub(" ", str(text or ""))
+    if _MUTATION_INTENT_FALLBACK_RE.search(scan_text):
+        return "mutation_intent"
+    if _SESSION_REFERENTIAL_FALLBACK_RE.search(scan_text):
+        return "session_referential"
+    if _EXPLICIT_BRIDGE_ORCHESTRATION_FALLBACK_RE.search(scan_text):
+        return "explicit_bridge_orchestration"
+    return None
+
+
 def _is_safe_for_bg_predispatch_local(
     prompt: str,
     *,
@@ -2143,6 +2195,9 @@ def _is_safe_for_bg_predispatch_local(
         return False, "not_everyday_tier"
     if len(cleaned) > max_chars:
         return False, "exceeds_max_chars"
+    sem_skip = _detect_predispatch_semantic_skip_reason(cleaned)
+    if sem_skip:
+        return False, sem_skip
     scan_text = _URL_STRIP_FALLBACK_RE.sub(" ", cleaned)
     if _LOCAL_CONTEXT_HINT_FALLBACK_RE.search(scan_text):
         return False, "references_local_context"
@@ -2152,6 +2207,8 @@ def _is_safe_for_bg_predispatch_local(
 def _map_bg_skip_reason(raw_reason: str) -> str:
     if raw_reason == "references_local_context":
         return "local_repo_context"
+    if raw_reason in ("mutation_intent", "session_referential", "explicit_bridge_orchestration"):
+        return raw_reason
     return raw_reason or "local_repo_context"
 
 
@@ -2260,6 +2317,13 @@ def _compute_dispatch_preview(
     if not opts.get("background_dispatch", True):
         return "nudge_only", "bg_dispatch_disabled"
 
+    browser_policy = str(opts.get("browser_policy") or "existing-first")
+    sem_skip = _detect_predispatch_semantic_skip_reason(normalized)
+    if sem_skip:
+        if browser_policy in ("existing-only", "existing-first") and not opts.get("existing_attached_bg_dispatch", False):
+            return "nudge_only", "existing_chrome_policy"
+        return "nudge_only", _map_bg_skip_reason(sem_skip)
+
     if opts.get("local_llm_auto", True) and tier == "everyday" and _read_local_llm_health_cached_fast(opts):
         safe_loc, _ = _is_safe_for_bg_predispatch_local(
             normalized,
@@ -2269,7 +2333,6 @@ def _compute_dispatch_preview(
         if safe_loc:
             return "bg_predispatch_eligible", None
 
-    browser_policy = str(opts.get("browser_policy") or "existing-first")
     if browser_policy in ("existing-only", "existing-first"):
         if not opts.get("existing_attached_bg_dispatch", False):
             return "nudge_only", "existing_chrome_policy"
@@ -2777,7 +2840,21 @@ def classify_prompt_intent(
             if structural_bonus >= 1 and "structural_bonus" not in best_signals:
                 best_signals.append("structural_bonus")
 
-        if isinstance(session_ctx, dict) and session_ctx:
+        is_short_status_question = bool(
+            len(normalized) <= 80
+            and (
+                is_status_phase_lookup
+                or (
+                    _SHORT_STATUS_CHECK_RE.search(status_check_text)
+                    and not ACTION_SIGNAL_RE.search(status_check_text)
+                    and not DEEP_ACTION_SIGNAL_RE.search(status_check_text)
+                    and not STRONG_HEAVY_RE.search(status_check_text)
+                    and not ACTIVE_PLANNING_IMPERATIVE_RE.search(status_check_text)
+                )
+            )
+        )
+
+        if isinstance(session_ctx, dict) and session_ctx and not is_short_status_question:
             cum_lines = int(session_ctx.get("cum_read_lines") or 0)
             cum_bytes = int(session_ctx.get("cum_read_bytes") or 0)
             large_files_count = int(session_ctx.get("large_files_count") or 0)
@@ -3236,7 +3313,14 @@ def _handle_prompt_submit(
                     if force_bg:
                         daemon_alive = True
 
-                if hasattr(ap, "evaluate_predispatch_plan"):
+                semantic_skip_reason = _detect_predispatch_semantic_skip_reason(normalized)
+                if semantic_skip_reason:
+                    bg_skip_reason = (
+                        "existing_chrome_policy"
+                        if (is_attached_policy and not opts.get("existing_attached_bg_dispatch", False))
+                        else _map_bg_skip_reason(semantic_skip_reason)
+                    )
+                elif hasattr(ap, "evaluate_predispatch_plan"):
                     cwd_val = _extract_payload_cwd(payload)
                     plan = ap.evaluate_predispatch_plan(
                         normalized,

@@ -341,7 +341,31 @@ _MUTATION_INTENT_RE = re.compile(
     r"(?<![A-Za-z])(?:edit|modify|fix|patch|refactor|delete|remove|rewrite|update|write\s+(?:to|into)|"
     r"apply\s+(?:fix|patch|changes?)|commit|push|merge|rebase)\s+(?:the\s+|this\s+)?(?:file|files|code|bug|line|lines|repo|branch|function|class|module)?(?![A-Za-z])"
     r"|(?:git\s+(?:commit|push|merge|rebase|checkout|reset))"
-    r"|(?:\u4fee\u6539|\u7f16\u8f91|\u4fee\u590d|\u91cd\u6784|\u5220\u9664|\u65b0\u589e|\u5199\u5165|\u8986\u76d6|\u63d0\u4ea4|\u5408\u5e76|\u63a8\u9001|\u6539\u4e00\u4e0b)"
+    r"|(?:\u4fee\u6539|\u7f16\u8f91|\u4fee\u590d|\u91cd\u6784|\u5220\u9664|\u65b0\u589e|\u5199\u5165|\u8986\u76d6|\u63d0\u4ea4|\u5408\u5e76|\u63a8\u9001|\u6539\u4e00\u4e0b"
+    r"|\u540c\u610f\u5408\u5165|\u6279\u51c6.{0,30}\u5408\u5165|(?:^|[\uff0c\u3002\uff01\s])\u5408\u5165|\u6682\u4e0d\u5408\u5165"
+    r"|\u6253\s*(?:Release\s*)?Tag"
+    r"|\u4f18\u5316\u4e00\u4e0b.{0,20}(?:table|\u8868\u683c|\u6392\u7248|\u53ef\u89c6\u5316|\u6837\u5f0f|\u5e03\u5c40|UI|\u9875\u9762)"
+    r"|\u589e\u52a0(?:\u4e0a|\u65b0\u7684)|\u505a\u4e00\u4e2a.{0,12}\u6a21\u677f"
+    r"|\u66f4\u65b0\s*(?:readme|\u6587\u6863|\u7ed3\u679c|\u77e9\u9635)"
+    r"|\u62c9\u53d6\u5230\u672c\u5730|\u90e8\u7f72\u6fc0\u6d3b|\u7acb\u5373(?:\u63a8\u8fdb)?\u6267\u884c|\u6267\u884c\s*/compact|\u62c9\u8d77.{0,12}Swarm)"
+    r")",
+    re.IGNORECASE,
+)
+
+_SESSION_REFERENTIAL_RE = re.compile(
+    r"(?:"
+    r"\u6240\u6709\u4efb\u52a1\u90fd?(?:\u6267\u884c)?\u5b8c\u6210|\u6307\u6807\u8fbe\u5230|\u4e4b\u524d\u4e0d\u662f\u8ba9\u4f60|\u540c\u4e00\u4e2a\u77e9\u9635"
+    r"|\u8fd9\u51e0\u4e2a|\u4e0a\u9762(?:\u90a3\u4e2a|\u8fd9\u4e9b)|\u521a\u624d|\u521a\u521a|\u6548\u679c\u4e0d\u9519|\u5dee\u8ddd\u8fd8\u662f\u5f88\u5927|\u9a8c\u6536\u5168\u7eff"
+    r"|\u7ee7\u7eed\u63a8\u8fdb|\u5269\u4f59\s*\d*\s*\u9879|\u5f53\u524d\u8fdb\u5ea6|\u4e0b\u4e00\u6b65\u884c\u52a8\u65b9\u6848|\u6253\u5305\u538b\u7f29|\u53d1\u5230\u98de\u4e66"
+    r"|(?<![A-Za-z])(?:all\s+tasks?\s+(?:done|completed?)|as\s+(?:we\s+)?discussed|above\s+tables?|previous\s+round|same\s+matrix)(?![A-Za-z])"
+    r")",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_BRIDGE_ORCHESTRATION_RE = re.compile(
+    r"(?:"
+    r"(?:\u548c|\u4e0e|\u8054\u5408|\u53eb\u4e0a|\u8c03\u7528)\s*(?:agy\s*)?bridge(?:\s*(?:carbo+n|neon|hydrogen|pro))?"
+    r"|(?:\u8054\u5408|\u4ea4\u53c9)(?:\u8bc4\u5ba1|\u6838\u5bf9)|\u7ea2\u84dd\u5bf9\u6297\u8fa9\u8bba|/compact"
     r")",
     re.IGNORECASE,
 )
@@ -1244,6 +1268,12 @@ def is_safe_for_background_predispatch(
     if len(text) > max_chars:
         return False, "exceeds_max_chars"
     scan_text = _strip_urls_for_context_scan(text)
+    if _MUTATION_INTENT_RE.search(scan_text):
+        return False, "mutation_intent"
+    if _SESSION_REFERENTIAL_RE.search(scan_text):
+        return False, "session_referential"
+    if _EXPLICIT_BRIDGE_ORCHESTRATION_RE.search(scan_text):
+        return False, "explicit_bridge_orchestration"
     if _LOCAL_CONTEXT_HINT_RE.search(scan_text):
         return False, "references_local_context"
     if _INLINE_SECRET_RE.search(text):
@@ -1320,6 +1350,14 @@ def evaluate_predispatch_plan(
     resolved_files = extract_explicit_existing_files(text, cwd=cwd)
     has_local_hint = bool(_LOCAL_CONTEXT_HINT_RE.search(scan_text))
     has_mutation_intent = bool(_MUTATION_INTENT_RE.search(scan_text))
+    has_session_referential = bool(_SESSION_REFERENTIAL_RE.search(scan_text))
+    has_explicit_bridge_orch = bool(_EXPLICIT_BRIDGE_ORCHESTRATION_RE.search(scan_text))
+    if has_mutation_intent:
+        return {"dispatch": False, "tier": None, "pool": None, "files": resolved_files, "reason": "mutation_intent"}
+    if has_session_referential:
+        return {"dispatch": False, "tier": None, "pool": None, "files": resolved_files, "reason": "session_referential"}
+    if has_explicit_bridge_orch:
+        return {"dispatch": False, "tier": None, "pool": None, "files": resolved_files, "reason": "explicit_bridge_orchestration"}
     compact_default = bool(eff_cfg.get("compact_output_default", True))
     raw_tiers = eff_cfg.get("predispatch_tiers")
     predispatch_tiers = (
@@ -1335,7 +1373,7 @@ def evaluate_predispatch_plan(
     allow_local_heavy = bool(eff_cfg.get("allow_local_heavy_fallback", False))
     eff_task_type = str(task_type or ("content-draft" if execution_writing else "research")).strip()
 
-    # Tier A: Local :11435 Instant Pre-Dispatch (zero files, zero local hints, zero secrets)
+    # Tier A: Local :11435 Instant Pre-Dispatch (zero files, zero local hints, zero secrets, zero mutation/session/orch)
     is_heavy_tier_a = bool(
         repo_planning
         or eff_task_type in PLAN_AUDIT_TASK_TYPES
@@ -1348,6 +1386,9 @@ def evaluate_predispatch_plan(
         and len(text) <= local_max_chars
         and not resolved_files
         and not has_local_hint
+        and not has_mutation_intent
+        and not has_session_referential
+        and not has_explicit_bridge_orch
         and (norm_tier in ("everyday", "research") or allow_local_heavy)
         and not is_heavy_tier_a
     ):
@@ -1391,6 +1432,9 @@ def evaluate_predispatch_plan(
         and len(text) <= bg_max_chars
         and not resolved_files
         and not has_local_hint
+        and not has_mutation_intent
+        and not has_session_referential
+        and not has_explicit_bridge_orch
     ):
         return {
             "dispatch": True,
@@ -1409,7 +1453,8 @@ def evaluate_predispatch_plan(
     # Tier C: Smart Research & Heavy Explicit Pre-Dispatch
     if "research" in predispatch_tiers or "heavy_explicit" in predispatch_tiers:
         if (
-            "research" in predispatch_tiers
+            norm_tier == "research"
+            and "research" in predispatch_tiers
             and not resolved_files
             and not has_local_hint
             and not has_mutation_intent
@@ -1466,8 +1511,6 @@ def evaluate_predispatch_plan(
                     "reason": "heavy_explicit_files_predispatch",
                 }
 
-    if has_mutation_intent:
-        return {"dispatch": False, "tier": None, "pool": None, "files": resolved_files, "reason": "mutation_intent"}
     if has_local_hint:
         return {"dispatch": False, "tier": None, "pool": None, "files": resolved_files, "reason": "references_local_context"}
     if len(text) > bg_max_chars:
@@ -3168,8 +3211,11 @@ def autopilot_status(*, bridge_root: Optional[str] = None) -> Dict[str, Any]:
         rep = usage_report.build_usage_report(Path(canon).expanduser().resolve(), today_only=True)
         today_summary = {
             "completed_tasks": rep["invocations"]["completed_tasks"],
+            "bridge_input_tokens": rep["bridge_tokens"]["input_tokens_est"],
+            "bridge_output_tokens": rep["bridge_tokens"]["output_tokens_est"],
             "bridge_tokens_total": rep["bridge_tokens"]["total_tokens_est"],
-            "agy_saved_4x": rep["agy_savings"]["compounded_tokens_saved_est"],
+            "direct_tokens_saved_1x": rep["agy_savings"].get("direct_tokens_saved_est", 0),
+            "api_equiv_cost_usd": rep["agy_savings"].get("api_equiv_cost_usd", 0.0),
             "auto_triggers": rep["auto_triggers"]["total_triggers"],
             "everyday_triggers": rep["auto_triggers"]["everyday_triggers"],
             "heavy_triggers": rep["auto_triggers"]["heavy_triggers"],
