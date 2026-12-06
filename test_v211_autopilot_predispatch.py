@@ -401,6 +401,173 @@ class TestV211ThreeTierPredispatch(_IsolatedV211Base):
                 self.assertEqual(spy_spawn.call_args.kwargs.get("files"), ["target.py"])
                 self.assertIn("bg-tierc-1", res["injectSteps"][0]["systemMessage"]["systemMessage"])
 
+    def test_v321_blocks_false_positive_predispatch_and_tier_c_leak(self) -> None:
+        # Tier C1 must NOT leak tier="heavy" or tier="none" into research_self_contained_predispatch
+        for leak_tier in ("heavy", "none"):
+            plan_leak = autopilot.evaluate_predispatch_plan(
+                "Compare Raft and Paxos consensus invariants in distributed storage",
+                tier=leak_tier,
+                cwd=str(self.work_dir),
+                local_llm_healthy=False,
+                chrome_ready=True,
+                daemon_alive=True,
+            )
+            self.assertFalse(plan_leak["dispatch"], f"Unexpected Tier C1 leak for tier={leak_tier}: {plan_leak}")
+
+        # Real false-positive prompts from production + /compact + agree-merge must NEVER predispatch
+        false_positive_prompts = (
+            ("p1", "\u6240\u6709\u4efb\u52a1\u90fd\u6267\u884c\u5b8c\u6210\u4e86\u5417\uff1f\u6307\u6807\u8fbe\u5230\u4e86\u5417"),
+            ("p2", "\u4e4b\u524d\u4e0d\u662f\u8ba9\u4f60\u5efa\u7acb\u4e86\u4e00\u4e2a\u6a2a\u5411\u5bf9\u6bd4\u7684benchmark\u77e9\u9635\u7684\u5417\uff1f\u8bf7\u7528\u540c\u4e00\u4e2a\u77e9\u9635\u8fdb\u884c\u591a\u7ade\u4e89\u5bf9\u624b\u5bf9\u6bd4\u5206\u6790"),
+            ("p3", "\u6548\u679c\u4e0d\u9519\uff01\u540c\u610f\u5408\u5165\uff0c\u4f46\u662f\u4eff\u771f\u8f66\u8f86\u81ea\u52a8\u5bfb\u8ff9\u5f62\u5f0f\u8981\u9075\u5faalanelet\u8f66\u9053\u4e2d\u5fc3\u7ebf\uff0c\u8fd9\u4e2a\u4fee\u590d\u4e00\u4e0b\uff0c\u505a\u4e00\u4e2a\u6807\u51c6\u6a21\u677f\uff0c\u8bf7\u4f60\u548cagy bridge carbon high\u8fdb\u884c\u4e0d\u5c11\u4e8e5\u8f6e\u7684\u7ea2\u84dd\u5bf9\u6297\u8fa9\u8bba\uff0c\u7acb\u5373\u63a8\u8fdb\u6267\u884c"),
+            ("p4", "\u5dee\u8ddd\u8fd8\u662f\u5f88\u5927\uff01\u8bf7\u4f60\u548cagy bridge carbon high\u4ea4\u53c9\u6838\u5bf9\u5e76\u8ba8\u8bba\u786e\u8ba4\u74f6\u9888"),
+            ("p5", "\u8bf7\u4f60\u8054\u5408agy bridge carbon high\u4ea4\u53c9\u8bc4\u5ba1\uff0c\u5e76\u5236\u5b9a\u51fa\u4e0b\u4e00\u6b65\u884c\u52a8\u65b9\u6848"),
+            ("p6", "Cross-Competitor Matrix & Verified Benchmarks \u91cc\u9762\u8fd9\u51e0\u4e2atable\u592a\u96be\u770b\u4e86\uff0c\u8bf7\u4f60\u4f18\u5316\u4e00\u4e0b\u8fd9\u51e0\u4e2atable\u7684\u53ef\u89c6\u5316\u6548\u679c"),
+            ("compact_mid", "\u5148\u6267\u884c /compact \u518d\u62c9\u8d77 Swarm \u56e2\u961f\u7ee7\u7eed\u63a8\u8fdb"),
+            ("compact_cmd", "/compact"),
+            ("agree_merge", "\u540c\u610f\u5408\u5165"),
+        )
+        for label, prompt in false_positive_prompts:
+            for loc_ok in (True, False):
+                for t in ("everyday", "research", "heavy"):
+                    plan = autopilot.evaluate_predispatch_plan(
+                        prompt,
+                        tier=t,
+                        cwd=str(self.work_dir),
+                        local_llm_healthy=loc_ok,
+                        chrome_ready=True,
+                        daemon_alive=True,
+                    )
+                    self.assertFalse(
+                        plan["dispatch"],
+                        f"Expected dispatch=False for {label} (local={loc_ok}, tier={t}), got {plan}",
+                    )
+                safe, _reason = autopilot.is_safe_for_background_predispatch(
+                    prompt,
+                    tier="everyday",
+                    browser_policy="warm-pool",
+                    daemon_alive=True,
+                )
+                self.assertFalse(safe, f"Expected is_safe=False for {label}")
+
+        # Full PreInvocation hook check under warm-pool + session_read_pressure=True and local_llm_healthy in (True, False)
+        big_file = self.work_dir / "big_pressure.py"
+        big_file.write_text("x = 1\n" * 700, encoding="utf-8")
+        self._write_guard_json(
+            {
+                "mode": "hybrid",
+                "browser_policy": "warm-pool",
+                "local_llm_auto": True,
+                "background_dispatch": True,
+                "existing_attached_bg_dispatch": False,
+            }
+        )
+        for loc_ok in (True, False):
+            self._write_local_health(healthy=loc_ok, age_s=1.0)
+            with mock.patch.object(autopilot, "probe_warm_daemon", return_value=(True, {"running": True})):
+                with mock.patch.object(
+                    autopilot,
+                    "spawn_background_job",
+                    return_value={"dispatched": True, "job_id": "bg-should-not-spawn"},
+                ) as spy_spawn:
+                    for idx, (label, prompt) in enumerate(false_positive_prompts):
+                        conv_id = f"conv-fp-{loc_ok}-{idx}"
+                        agy_guard.evaluate_hook(
+                            "agy",
+                            "PreToolUse",
+                            {
+                                "conversationId": conv_id,
+                                "cwd": str(self.work_dir),
+                                "toolCall": {"id": f"r-{idx}", "name": "read_file", "args": {"Path": str(big_file)}},
+                            },
+                        )
+                        agy_guard.evaluate_hook(
+                            "agy",
+                            "PreInvocation",
+                            {"conversationId": conv_id, "cwd": str(self.work_dir), "lastUserInput": prompt},
+                        )
+                    self.assertEqual(
+                        spy_spawn.call_count,
+                        0,
+                        f"Unexpected background pre-dispatch (local_llm_healthy={loc_ok}): {spy_spawn.call_args_list}",
+                    )
+
+        # Positive controls: self-contained everyday/research/explicit-file prompts still dispatch
+        with mock.patch.object(autopilot, "probe_warm_daemon", return_value=(True, {"running": True})):
+            self._write_local_health(healthy=True, age_s=1.0)
+            with mock.patch.object(
+                autopilot,
+                "spawn_background_job",
+                return_value={"dispatched": True, "job_id": "bg-ok-1"},
+            ) as spy_ok:
+                res_ok = agy_guard.evaluate_hook(
+                    "agy",
+                    "PreInvocation",
+                    {
+                        "conversationId": "conv-pos-everyday",
+                        "cwd": str(self.work_dir),
+                        "lastUserInput": "\u5e2e\u6211\u5bf9\u6bd4\u4e00\u4e0b Redis \u548c Memcached \u7684\u4f18\u7f3a\u70b9",
+                    },
+                )
+                self.assertEqual(spy_ok.call_count, 1)
+                self.assertIn("bg-ok-1", res_ok["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        plan_ev_web = autopilot.evaluate_predispatch_plan(
+            "\u5e2e\u6211\u5bf9\u6bd4\u4e00\u4e0b Redis \u548c Memcached \u7684\u4f18\u7f3a\u70b9",
+            tier="everyday",
+            cwd=str(self.work_dir),
+            local_llm_healthy=False,
+            chrome_ready=True,
+        )
+        self.assertTrue(plan_ev_web["dispatch"])
+        self.assertEqual(plan_ev_web["pool"], "web-gemini")
+
+        long_research = "Compare Raft and Paxos consensus invariants. " + ("Detail " * 700)
+        plan_res = autopilot.evaluate_predispatch_plan(
+            long_research,
+            tier="research",
+            cwd=str(self.work_dir),
+            local_llm_healthy=False,
+            chrome_ready=True,
+        )
+        self.assertTrue(plan_res["dispatch"])
+        self.assertEqual(plan_res["tier"], "research")
+
+        (self.work_dir / "target.py").write_text("def calc(x):\n    return x + 1\n", encoding="utf-8")
+        plan_exp = autopilot.evaluate_predispatch_plan(
+            "Audit target.py architecture and boundary conditions",
+            tier="heavy",
+            cwd=str(self.work_dir),
+            local_llm_healthy=False,
+            chrome_ready=True,
+        )
+        self.assertTrue(plan_exp["dispatch"])
+        self.assertEqual(plan_exp["tier"], "heavy_explicit")
+        self.assertEqual(plan_exp["files"], ["target.py"])
+
+    def test_autopilot_status_today_summary_metrics_contract(self) -> None:
+        analytics.record_event(
+            self.bridge_root,
+            event_type="collect",
+            task_id="t-v321-stat-1",
+            task_type="research",
+            channel="browser-harness",
+            web_model="4 Hydrogen",
+            raw_input_tokens_est=2000,
+            condensed_result_tokens_est=400,
+            latency_s=3.5,
+            pool="web-gemini",
+            synthetic=False,
+        )
+        with mock.patch.object(autopilot, "probe_warm_daemon", return_value=(False, {})):
+            st = autopilot.autopilot_status(bridge_root=str(self.bridge_root))
+        today = st["today"]
+        self.assertEqual(today["bridge_input_tokens"], 2000)
+        self.assertEqual(today["bridge_output_tokens"], 400)
+        self.assertEqual(today["bridge_tokens_total"], 2400)
+        self.assertIn("direct_tokens_saved_1x", today)
+        self.assertIn("api_equiv_cost_usd", today)
+        self.assertNotIn("agy_saved_4x", today)
+
 
 class TestV211WorkerAndMCPPotetoCompaction(_IsolatedV211Base):
     def test_spawn_and_worker_propagate_preset_compact_and_account_url(self) -> None:

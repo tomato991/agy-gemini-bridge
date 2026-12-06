@@ -190,14 +190,17 @@ class TestRecordEventAndRedaction(unittest.TestCase):
             self.assertNotIn("/tmp/", ev["note"])
             self.assertEqual(ev["compression_ratio"], 51.0)
             self.assertEqual(ev["direct_tokens_saved_est"], 100000)
-            self.assertEqual(ev["compounded_tokens_saved_est"], 400000)
-            # 100k tokens = 0.1M:
-            # hydrogen 1x = 0.1 * 1.5 = 0.15; 4x = 0.1 * (1.5 + 3*0.075) = 0.1725
-            # neon     1x = 0.1 * 3.0 = 0.30; 4x = 0.1 * (3.0 + 3*0.15)  = 0.345
+            self.assertNotIn("compounded_tokens_saved_est", ev)
+            self.assertNotIn("reuse_multiplier", ev)
+            self.assertNotIn("hydrogen_equiv_usd_4x", ev)
+            self.assertNotIn("neon_equiv_usd_4x", ev)
+            # 100k direct saved = 0.1M: hydrogen=0.15, carbon=0.20, neon=0.30, opus=0.40
+            # matched 4 Neon api_equiv_cost = 102000*3/1e6 + 2000*15/1e6 = 0.306 + 0.03 = 0.336
+            self.assertAlmostEqual(ev["api_equiv_cost_usd"], 0.336, places=6)
             self.assertAlmostEqual(ev["hydrogen_equiv_usd_1x"], 0.15, places=6)
-            self.assertAlmostEqual(ev["hydrogen_equiv_usd_4x"], 0.1725, places=6)
+            self.assertAlmostEqual(ev["carbon_equiv_usd_1x"], 0.20, places=6)
             self.assertAlmostEqual(ev["neon_equiv_usd_1x"], 0.30, places=6)
-            self.assertAlmostEqual(ev["neon_equiv_usd_4x"], 0.345, places=6)
+            self.assertAlmostEqual(ev["opus_equiv_usd_1x"], 0.40, places=6)
 
             events_file = Path(td) / "telemetry" / "offload_events.jsonl"
             self.assertTrue(events_file.is_file())
@@ -346,7 +349,10 @@ class TestBaselineAndReport(unittest.TestCase):
             self.assertEqual(off["excluded_synthetic_events"], 1)
             self.assertEqual(off["unique_completed_tasks"], 1)
             self.assertEqual(off["direct_tokens_saved_est"], 50000)
-            self.assertEqual(off["compounded_tokens_saved_est"], 200000)
+            self.assertEqual(off["total_tokens_est"], 54000)
+            self.assertEqual(off["avg_input_per_task"], 52000.0)
+            self.assertAlmostEqual(off["api_equiv_cost_usd"], 0.186, places=4)
+            self.assertNotIn("compounded_tokens_saved_est", off)
             self.assertEqual(off["by_channel"]["cdp"]["tasks"], 1)
 
             report_inc = analytics.build_analytics_report(
@@ -1772,6 +1778,111 @@ class TestV2101FunnelReadinessLockAndSpeed(unittest.TestCase):
             self.assertTrue((t_dir / "guard_funnel.jsonl").is_file())
             self.assertTrue((t_dir / "guard_funnel.jsonl.1").is_file())
             self.assertFalse((t_dir / "guard_funnel.jsonl.6").exists())
+
+    def test_legacy_jsonl_4x_ignored_and_reports_omit_4x_with_pricing_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            t_dir = base / "telemetry"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            u_json = base / "usage_stats_latest.json"
+            u_md = base / "usage_stats_by_day_latest.md"
+            u_json.write_text(json.dumps(_sample_usage_json(f"{today_str}T10:00:00+08:00")), encoding="utf-8")
+            u_md.write_text(
+                _sample_by_day_md(
+                    [(today_str, 1000, 20, 2.0, 10, 200.0, 180000000, 20000000, 1500000, 90.0, 54.75)]
+                ),
+                encoding="utf-8",
+            )
+
+            legacy_events = [
+                {
+                    "schema_version": "1.0.0",
+                    "ts_utc": f"{today_str}T09:00:00Z",
+                    "date_local": today_str,
+                    "event_type": "collect",
+                    "task_id": "legacy_carbon_1",
+                    "task_type": "research",
+                    "channel": "browser-harness",
+                    "web_model": "4 Carbon",
+                    "raw_input_bytes": 40000,
+                    "raw_input_tokens_est": 10000,
+                    "condensed_result_bytes": 4000,
+                    "condensed_result_tokens_est": 1000,
+                    "compounded_tokens_saved_est": 36000,
+                    "reuse_multiplier": 4.0,
+                    "hydrogen_equiv_usd_4x": 9.99,
+                    "neon_equiv_usd_4x": 19.99,
+                    "latency_s": 5.0,
+                    "status": "ok",
+                    "synthetic": False,
+                },
+                {
+                    "schema_version": "1.0.0",
+                    "ts_utc": f"{today_str}T09:05:00Z",
+                    "date_local": today_str,
+                    "event_type": "collect",
+                    "task_id": "legacy_local_1",
+                    "task_type": "research",
+                    "channel": "local-llm",
+                    "web_model": "Qwen3.5-4B",
+                    "raw_input_bytes": 8000,
+                    "raw_input_tokens_est": 2000,
+                    "condensed_result_bytes": 800,
+                    "condensed_result_tokens_est": 200,
+                    "compounded_tokens_saved_est": 7200,
+                    "reuse_multiplier": 4.0,
+                    "latency_s": 1.2,
+                    "status": "ok",
+                    "synthetic": False,
+                },
+            ]
+            (t_dir / "offload_events.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in legacy_events) + "\n",
+                encoding="utf-8",
+            )
+
+            pricing_override = base / "usage_pricing.json"
+            pricing_override.write_text(
+                json.dumps({"gemini-4-carbon": [4.0, 0.20, 20.0]}),
+                encoding="utf-8",
+            )
+            loaded = analytics.load_pricing_rates(pricing_override)
+            self.assertEqual(loaded["carbon"]["uncached_input"], 4.0)
+            self.assertEqual(loaded["carbon"]["output"], 20.0)
+
+            bad_pricing = base / "bad_pricing.json"
+            bad_pricing.write_text("{not-json", encoding="utf-8")
+            fallback_rates = analytics.load_pricing_rates(bad_pricing)
+            self.assertEqual(fallback_rates["carbon"]["uncached_input"], 2.0)
+
+            rep = analytics.build_analytics_report(
+                t_dir,
+                days=14,
+                usage_json_path=u_json,
+                usage_by_day_md_path=u_md,
+            )
+            off = rep["offload_summary"]
+            self.assertEqual(off["unique_completed_tasks"], 2)
+            self.assertEqual(off["direct_tokens_saved_est"], 10800)
+            self.assertEqual(off["avg_input_per_task"], 6000.0)
+            # 4 Carbon: 10000*2/1e6 + 1000*10/1e6 = 0.02 + 0.01 = 0.03; local-llm = 0.0
+            self.assertAlmostEqual(off["api_equiv_cost_usd"], 0.03, places=4)
+            self.assertAlmostEqual(off["by_channel"]["local-llm"]["api_equiv_cost_usd"], 0.0, places=4)
+
+            serialized_rep = json.dumps(rep)
+            for forbidden in ("compounded_tokens_saved_est", "reuse_multiplier", "_4x", "4x"):
+                self.assertNotIn(forbidden, serialized_rep)
+
+            for rendered in (
+                analytics.render_markdown(rep, show_cost=False),
+                analytics.render_markdown(rep, show_cost=True),
+                analytics.render_x_thread(rep),
+                analytics.render_html_dashboard(rep, show_cost=False),
+                analytics.render_html_dashboard(rep, show_cost=True),
+            ):
+                self.assertNotIn("4x", rendered.lower())
+                self.assertNotIn("compounded_tokens_saved_est", rendered)
 
 
 if __name__ == "__main__":

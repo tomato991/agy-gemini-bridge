@@ -840,3 +840,199 @@ def test_response_cache_hit_and_no_cache_flag(
         ])
     assert relay_res["mode"] == "cdp"
     assert relay_res["channel_failover_from"] == "browser-harness"
+
+
+def test_single_account_run_resets_consecutive_errors_and_cdp_failover_resets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    _isolate_home(tmp_path, monkeypatch, guard_cfg={"mode": "hybrid"})
+    root = tmp_path / "bridge_work"
+    _run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+
+    state_path = root / "00_STATE" / "account_pool_state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "updated_at": time.time(),
+                "accounts": {
+                    bridge.DEFAULT_GEMINI_APP_URL: {
+                        "account_index": None,
+                        "account_url": bridge.DEFAULT_GEMINI_APP_URL,
+                        "active_leases": 0,
+                        "active_heavy_leases": 0,
+                        "total_leases": 0,
+                        "consecutive_errors": 24,
+                        "cooldown_until_ts": time.time() + 900.0,
+                        "auth_quarantine_until_ts": 0.0,
+                        "upload_degraded_until_ts": 0.0,
+                        "last_outcome": "timeout",
+                        "last_outcome_ts": time.time(),
+                        "leases": {},
+                        "model_cooldowns": {},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_harness(**kwargs):
+        return {
+            "result_md": f"# Result: {kwargs['task_id']}\n\nSingle-account ok.\n",
+            "selected_model": "4 Carbon",
+            "fallback_used": False,
+            "latency_s": 0.2,
+        }
+
+    with mock.patch.object(bridge.web_relay, "is_browser_harness_available", return_value=True), mock.patch.object(
+        bridge.web_relay, "relay_via_browser_harness", side_effect=fake_harness
+    ):
+        res = _run_cli([
+            "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--mode", "browser-harness", "--model", "4 Carbon", "Single account recovery",
+        ])
+    assert res["selected_model"] == "4 Carbon"
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    acct = persisted["accounts"][bridge.DEFAULT_GEMINI_APP_URL]
+    assert acct["consecutive_errors"] == 0
+    assert acct["cooldown_until_ts"] == 0.0
+    assert acct["last_outcome"] == "ok"
+    assert acct["total_successes"] == 1
+    assert acct["total_leases"] >= 1
+
+    # Now re-dirty errors and verify CDP daemon-failover path also resets consecutive_errors
+    acct["consecutive_errors"] = 5
+    acct["cooldown_until_ts"] = time.time() + 600.0
+    state_path.write_text(json.dumps(persisted), encoding="utf-8")
+
+    fake_pw_pkg = types.SimpleNamespace(sync_api=types.SimpleNamespace(sync_playwright=mock.MagicMock()))
+    with mock.patch.dict(
+        sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_pw_pkg.sync_api}
+    ), mock.patch.object(bridge.web_relay, "is_browser_harness_available", return_value=True), mock.patch.object(
+        bridge.web_relay,
+        "relay_via_browser_harness",
+        side_effect=web_relay.WebRelayError("browser-harness: daemon default didn't come up"),
+    ), mock.patch.object(
+        bridge.web_relay,
+        "discover_cdp_endpoint",
+        return_value={"reachable": True, "browser_ws_url": "ws://127.0.0.1:9222/devtools/browser/test"},
+    ), mock.patch.object(
+        bridge.web_relay,
+        "relay_via_web_gemini",
+        return_value={"result_md": "# Result: cdp_ok\n\nRecovered.\n", "selected_model": "4 Carbon", "latency_s": 0.1},
+    ):
+        res_cdp = _run_cli([
+            "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--mode", "browser-harness", "--model", "4 Carbon", "CDP failover recovery",
+        ])
+    assert res_cdp["channel"] == "cdp"
+    persisted2 = json.loads(state_path.read_text(encoding="utf-8"))
+    acct2 = persisted2["accounts"][bridge.DEFAULT_GEMINI_APP_URL]
+    assert acct2["consecutive_errors"] == 0
+    assert acct2["cooldown_until_ts"] == 0.0
+    assert acct2["last_outcome"] == "ok"
+
+
+def test_cmd_run_upload_error_inline_fallback_skip_budget_and_lease_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_home(
+        tmp_path,
+        monkeypatch,
+        guard_cfg={"mode": "hybrid", "inline_payload_max_bytes": 49152, "model_cascade_enabled": True},
+    )
+    root = tmp_path / "bridge_work"
+    _run_cli(["init", "--bridge-root", str(root), "--no-sync"])
+
+    # A) Oversized (> 49152B) single attachment hits BridgeUploadError:
+    # - does not cascade to 4 Hydrogen on same single account
+    # - reports inline_fallback_skipped(142803B > 49152B)
+    # - clears task lease from gemini -> idle
+    huge_file = tmp_path / "huge.ts"
+    huge_file.write_text("x" * 142803, encoding="utf-8")
+    single_calls: list[dict] = []
+
+    def fail_mount(**kwargs):
+        single_calls.append(kwargs)
+        raise web_relay.WebRelayUploadError(
+            "Could not mount compatible non-image Gemini file upload input (candidates=0, menu_clicked=True)."
+        )
+
+    with mock.patch.object(bridge.web_relay, "is_browser_harness_available", return_value=True), mock.patch.object(
+        bridge.web_relay, "relay_via_browser_harness", side_effect=fail_mount
+    ):
+        err_huge = _run_cli_err([
+            "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--mode", "browser-harness", "--model", "4 Carbon",
+            "--attach", str(huge_file), "Audit huge ts",
+        ])
+    assert len(single_calls) == 1
+    assert "inline_fallback_skipped(" in err_huge["error"]
+    assert "> 49152B)" in err_huge["error"]
+    lease_files = list((root / "00_STATE" / "LEASES").glob("*.json"))
+    assert lease_files
+    for lf in lease_files:
+        lease_data = json.loads(lf.read_text(encoding="utf-8"))
+        assert lease_data["holder"] == "idle"
+        assert "error:" in lease_data["note"]
+
+    # B) Multi-account retry on "Could not mount compatible" classifies as upload_stall and rotates account
+    _isolate_home(
+        tmp_path,
+        monkeypatch,
+        guard_cfg={
+            "mode": "hybrid",
+            "gemini_account_indices": [0, 1],
+            "inline_payload_max_bytes": 49152,
+            "model_cascade_enabled": True,
+        },
+    )
+    seen_urls: list[str] = []
+
+    def multi_mount(**kwargs):
+        seen_urls.append(kwargs["gemini_url"])
+        if "/u/0/" in kwargs["gemini_url"]:
+            raise web_relay.WebRelayUploadError(
+                "Could not mount compatible non-image Gemini file upload input (candidates=0, menu_clicked=True)."
+            )
+        return {
+            "result_md": f"# Result: {kwargs['task_id']}\n\nAcct 1 mounted ok.\n",
+            "selected_model": kwargs["model"],
+            "fallback_used": False,
+            "latency_s": 0.2,
+        }
+
+    with mock.patch.object(bridge.web_relay, "is_browser_harness_available", return_value=True), mock.patch.object(
+        bridge.web_relay, "relay_via_browser_harness", side_effect=multi_mount
+    ):
+        res_multi = _run_cli([
+            "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--mode", "browser-harness", "--model", "4 Carbon",
+            "--attach", str(huge_file), "Multi account mount",
+        ])
+    assert seen_urls == ["https://gemini.google.com/u/0/app", "https://gemini.google.com/u/1/app"]
+    assert res_multi["cascade_hops"] == 1
+
+    # C) Cascade wall-clock budget cap prevents starting Hop 1 after Hop 0 burns full timeout
+    _isolate_home(tmp_path, monkeypatch, guard_cfg={"mode": "hybrid", "model_cascade_enabled": True})
+    clock = {"t": 1000.0}
+    timeout_calls: list[dict] = []
+
+    def slow_timeout(**kwargs):
+        timeout_calls.append(kwargs)
+        clock["t"] += 360.0
+        raise web_relay.WebRelayTimeoutError("Timed out after 360s", task_id=kwargs["task_id"])
+
+    with mock.patch.object(bridge.time, "monotonic", side_effect=lambda: clock["t"]), mock.patch.object(
+        bridge.web_relay, "is_browser_harness_available", return_value=True
+    ), mock.patch.object(bridge.web_relay, "relay_via_browser_harness", side_effect=slow_timeout):
+        err_to = _run_cli_err([
+            "run", "--bridge-root", str(root), "--no-sync", "--synthetic",
+            "--mode", "browser-harness", "--model", "4 Carbon", "--timeout", "360",
+            "Budget capped timeout",
+        ])
+    assert len(timeout_calls) == 1
+    assert "Timed out after 360s" in err_to["error"]

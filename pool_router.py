@@ -454,6 +454,8 @@ def _default_account_entry(account_index: Optional[int], account_url: str) -> Di
         "active_leases": 0,
         "active_heavy_leases": 0,
         "total_leases": 0,
+        "total_successes": 0,
+        "total_errors": 0,
         "consecutive_errors": 0,
         "cooldown_until_ts": 0.0,
         "auth_quarantine_until_ts": 0.0,
@@ -763,6 +765,7 @@ def record_account_outcome(
     model: Optional[str] = None,
     cooldown_s: Optional[float] = None,
     cfg: Optional[Dict[str, Any]] = None,
+    leased: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Record account execution outcome and apply cooldown/quarantine transitions."""
     config = cfg or {}
@@ -773,16 +776,23 @@ def record_account_outcome(
     model_norm = (model or "").strip().lower()
 
     def _apply(entry: Dict[str, Any]) -> Dict[str, Any]:
+        if leased is False or (
+            leased is None
+            and int(entry.get("active_leases", 0) or 0) == 0
+            and not entry.get("leases")
+        ):
+            entry["total_leases"] = int(entry.get("total_leases", 0)) + 1
         if outcome_norm == "ok":
             entry["consecutive_errors"] = 0
+            entry["cooldown_until_ts"] = 0.0
             entry["auth_quarantine_until_ts"] = 0.0
             entry["upload_degraded_until_ts"] = 0.0
+            entry["total_successes"] = int(entry.get("total_successes", 0)) + 1
             if model_norm:
                 mc = entry.get("model_cooldowns")
                 if isinstance(mc, dict):
                     mc.pop(model_norm, None)
             else:
-                entry["cooldown_until_ts"] = 0.0
                 entry["model_cooldowns"] = {}
         elif outcome_norm == "rate_limit":
             cd = float(
@@ -791,6 +801,7 @@ def record_account_outcome(
                 else config.get("account_rate_limit_cooldown_s", DEFAULT_ACCOUNT_COOLDOWN_S)
             )
             entry["consecutive_errors"] = int(entry.get("consecutive_errors", 0)) + 1
+            entry["total_errors"] = int(entry.get("total_errors", 0)) + 1
             if model_norm:
                 mc = entry.setdefault("model_cooldowns", {})
                 if not isinstance(mc, dict):
@@ -802,23 +813,27 @@ def record_account_outcome(
         elif outcome_norm == "auth_missing":
             q_s = float(cooldown_s if cooldown_s is not None else DEFAULT_AUTH_QUARANTINE_S)
             entry["consecutive_errors"] = int(entry.get("consecutive_errors", 0)) + 1
+            entry["total_errors"] = int(entry.get("total_errors", 0)) + 1
             entry["auth_quarantine_until_ts"] = max(
                 float(entry.get("auth_quarantine_until_ts", 0.0)), now + q_s
             )
         elif outcome_norm == "upload_stall":
             u_s = float(cooldown_s if cooldown_s is not None else DEFAULT_UPLOAD_DEGRADED_S)
             entry["consecutive_errors"] = int(entry.get("consecutive_errors", 0)) + 1
+            entry["total_errors"] = int(entry.get("total_errors", 0)) + 1
             entry["upload_degraded_until_ts"] = max(
                 float(entry.get("upload_degraded_until_ts", 0.0)), now + u_s
             )
         elif outcome_norm == "timeout":
             errs = int(entry.get("consecutive_errors", 0)) + 1
             entry["consecutive_errors"] = errs
+            entry["total_errors"] = int(entry.get("total_errors", 0)) + 1
             if errs >= 2:
                 t_cd = float(cooldown_s if cooldown_s is not None else DEFAULT_TIMEOUT_COOLDOWN_S)
                 entry["cooldown_until_ts"] = max(float(entry.get("cooldown_until_ts", 0.0)), now + t_cd)
         else:
             entry["consecutive_errors"] = int(entry.get("consecutive_errors", 0)) + 1
+            entry["total_errors"] = int(entry.get("total_errors", 0)) + 1
         entry["last_outcome"] = outcome_norm
         entry["last_outcome_ts"] = now
         return dict(entry)
@@ -897,6 +912,9 @@ def get_account_pool_status(
         entry["cooldown_remaining_s"] = round(cd_rem, 1)
         entry["auth_quarantine_remaining_s"] = round(auth_rem, 1)
         entry["upload_degraded_remaining_s"] = round(up_rem, 1)
+        entry["total_leases"] = int(entry.get("total_leases", 0))
+        entry["total_successes"] = int(entry.get("total_successes", 0))
+        entry["total_errors"] = int(entry.get("total_errors", 0))
         rows.append(entry)
 
     return {

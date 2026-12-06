@@ -502,10 +502,23 @@ class BridgeUsageTokenAccountingAndCliTests(unittest.TestCase):
         self.assertEqual(rep["bridge_tokens"]["total_tokens_est"], 16500)
         self.assertEqual(rep["bridge_tokens"]["web_gemini_tokens_est"], 14300)
         self.assertEqual(rep["bridge_tokens"]["local_llm_tokens_est"], 2200)
-        # AGY net saved 1x: (10000-1000) + (3000-300) + (2000-200) = 13500; 4x = 54000
+        # AGY net saved 1x: (10000-1000) + (3000-300) + (2000-200) = 13500
         self.assertEqual(rep["agy_savings"]["direct_tokens_saved_est"], 13500)
-        self.assertEqual(rep["agy_savings"]["compounded_tokens_saved_est"], 54000)
+        self.assertNotIn("compounded_tokens_saved_est", rep["agy_savings"])
+        # Task A (4 Neon): 10000*3/1e6 + 1000*15/1e6 = 0.045
+        # Task B (4 Carbon): 3000*2/1e6 + 300*10/1e6 = 0.009
+        # Task C (local-llm): 0.0 => total 0.054
+        self.assertAlmostEqual(rep["agy_savings"]["api_equiv_cost_usd"], 0.054, places=4)
+        self.assertAlmostEqual(rep["agy_savings"]["direct_saved_1x_usd"]["hydrogen"], 0.0203, places=4)
+        self.assertAlmostEqual(rep["agy_savings"]["direct_saved_1x_usd"]["carbon"], 0.027, places=4)
+        self.assertAlmostEqual(rep["agy_savings"]["direct_saved_1x_usd"]["neon"], 0.0405, places=4)
+        self.assertAlmostEqual(rep["agy_savings"]["direct_saved_1x_usd"]["opus_5_5"], 0.054, places=4)
         self.assertAlmostEqual(rep["agy_savings"]["avg_compression_ratio"], 10.0, places=2)
+        self.assertEqual(rep["by_channel"]["local-llm"]["api_equiv_cost_usd"], 0.0)
+        self.assertEqual(rep["by_channel"]["local-llm"]["direct_tokens_saved_est"], 1800)
+        self.assertEqual(rep["by_channel"]["local-llm"]["avg_input_per_task"], 2000.0)
+        self.assertEqual(rep["by_channel"]["local-llm"]["compression_ratio"], 10.0)
+        self.assertNotIn("agy_saved_4x_est", rep["by_channel"]["local-llm"])
 
         # Include synthetic adds Task F
         rep_syn = usage_report.build_usage_report(self.bridge_root, days=14, include_synthetic=True)
@@ -556,6 +569,11 @@ class BridgeUsageTokenAccountingAndCliTests(unittest.TestCase):
         parsed = json.loads(proc_json.stdout)
         self.assertEqual(parsed["command"], "usage")
         self.assertEqual(parsed["bridge_tokens"]["total_tokens_est"], 16500)
+        self.assertNotIn("compounded_tokens_saved_est", proc_json.stdout)
+        self.assertNotIn("4x", proc_json.stdout.lower())
+        self.assertNotIn("4x", proc_txt.stdout.lower())
+        self.assertNotIn("AGYSaved4x", proc_txt.stdout)
+        self.assertIn("Direct1x", proc_txt.stdout)
 
 
 class WarmPoolDaemonRealUdsIpcTests(unittest.TestCase):
@@ -818,8 +836,100 @@ class UsageReportPureTokensAndWindowTests(unittest.TestCase):
             term_pure = usage_report.render_usage_terminal(rep)
             self.assertNotIn("$", term_pure)
             self.assertIn("By Scenario", term_pure)
+            self.assertIn("Direct1x", term_pure)
+            self.assertNotIn("4x", term_pure.lower())
             term_cost = usage_report.render_usage_terminal(rep, show_cost=True)
             self.assertIn("$", term_cost)
+            self.assertIn("ApiEquiv$", term_cost)
+            self.assertIn("reference weight only", term_cost)
+
+    def test_official_agy_snapshot_and_legacy_jsonl_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "bridge_work"
+            t_dir = base / "telemetry"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            today_str = analytics._local_today_str()
+
+            legacy_row = {
+                "schema_version": "1.0.0",
+                "ts_utc": f"{today_str}T10:00:00Z",
+                "date_local": today_str,
+                "event_type": "collect",
+                "task_id": "legacy_u_1",
+                "task_type": "research",
+                "channel": "browser-harness",
+                "web_model": "4 Hydrogen",
+                "raw_input_bytes": 24000,
+                "raw_input_tokens_est": 6000,
+                "condensed_result_bytes": 2400,
+                "condensed_result_tokens_est": 600,
+                "compounded_tokens_saved_est": 21600,
+                "reuse_multiplier": 4.0,
+                "hydrogen_equiv_usd_4x": 99.0,
+                "latency_s": 3.5,
+                "status": "ok",
+                "synthetic": False,
+            }
+            (t_dir / "offload_events.jsonl").write_text(
+                json.dumps(legacy_row) + "\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_TELEMETRY_DIR": str(t_dir)}, clear=False):
+                rep_absent = usage_report.build_usage_report(
+                    root,
+                    days=14,
+                    usage_json_path=base / "missing_usage_stats_latest.json",
+                )
+            self.assertIsNone(rep_absent["official_agy_snapshot"])
+            self.assertEqual(rep_absent["agy_savings"]["direct_tokens_saved_est"], 5400)
+            # 4 Hydrogen: 6000*1.5/1e6 + 600*7.5/1e6 = 0.009 + 0.0045 = 0.0135
+            self.assertAlmostEqual(rep_absent["agy_savings"]["api_equiv_cost_usd"], 0.0135, places=4)
+
+            snap_file = base / "usage_stats_latest.json"
+            snap_file.write_text(
+                json.dumps({
+                    "generated_at": f"{today_str}T10:00:00+08:00",
+                    "summary": {
+                        "steps": 1200,
+                        "avg_input_per_step": 180000,
+                        "total_input_tokens": 216000000,
+                        "uncached_input_tokens": 16000000,
+                        "cache_read_tokens": 200000000,
+                        "output_tokens": 1200000,
+                        "cache_hit_rate_pct": 92.59,
+                        "mid_zero_steps": 30,
+                        "mid_zero_rate_pct": 2.5,
+                        "est_cost_usd": 42.5,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_TELEMETRY_DIR": str(t_dir)}, clear=False):
+                rep_present = usage_report.build_usage_report(
+                    root,
+                    days=14,
+                    usage_json_path=snap_file,
+                )
+            snap = rep_present["official_agy_snapshot"]
+            self.assertIsNotNone(snap)
+            self.assertEqual(snap["steps"], 1200)
+            self.assertEqual(snap["avg_input_per_step"], 180000)
+            self.assertEqual(snap["total_input_tokens"], 216000000)
+            self.assertEqual(snap["uncached_input_tokens"], 16000000)
+            self.assertEqual(snap["cache_read_tokens"], 200000000)
+            self.assertEqual(snap["output_tokens"], 1200000)
+            self.assertAlmostEqual(snap["cache_hit_rate_pct"], 92.59, places=2)
+            self.assertEqual(snap["mid_zero_steps"], 30)
+            self.assertAlmostEqual(snap["mid_zero_rate_pct"], 2.5, places=2)
+            self.assertAlmostEqual(snap["est_cost_usd"], 42.5, places=4)
+
+            term_snap_pure = usage_report.render_usage_terminal(rep_present, show_cost=False)
+            self.assertIn("AGY Official", term_snap_pure)
+            self.assertNotIn("$", term_snap_pure)
+            term_snap_cost = usage_report.render_usage_terminal(rep_present, show_cost=True)
+            self.assertIn("$42.50", term_snap_cost)
 
 
 if __name__ == "__main__":

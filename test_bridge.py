@@ -237,7 +237,7 @@ class BridgeLifecycleTests(unittest.TestCase):
             ])
             task_id = pack_res["taskId"]
             self.assertTrue(task_id.startswith("blind_audit_"))
-            self.assertGreater(pack_res["estimated_saved_tokens"], 4000)
+            self.assertGreaterEqual(pack_res["estimated_saved_tokens"], 500)
             self.assertTrue((root / "01_INBOX" / f"{task_id}.md").is_file())
 
             # Second pack fails while lease is held by gemini.
@@ -1833,7 +1833,7 @@ class SecurityAndReliabilityRegressionTests(unittest.TestCase):
                 context_text=cjk_text,
             )
             import analytics
-            expected = max(500, analytics.estimate_tokens(cjk_text)) * int(analytics.MULTI_TURN_REUSE_FACTOR) + 4000
+            expected = max(500, analytics.estimate_tokens(cjk_text))
             self.assertEqual(est_bridge, expected)
 
     def test_ego_browser_auto_routing_assets_and_macos_clipboard(self) -> None:
@@ -4720,6 +4720,211 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
                     0,
                 )
             self.assertEqual(len(legacy_calls), 1)
+
+    def test_harness_model_selection_drift_and_upload_mount_hardening(self) -> None:
+        import time as _time
+
+        harness_script = web_relay._build_browser_harness_relay_script(
+            task_id="t_carbon_drift",
+            task_text="Check model drift hardening",
+            candidates=["4 Carbon", "4 Hydrogen"],
+            thinking="High",
+        )
+        compile(harness_script, "<harness_carbon_drift>", "exec")
+        prefix_src = harness_script.split("def _upload_attachments", 1)[0]
+
+        # 1) Delayed overlay mount (empty first 2 polls, mounts Carbon on 3rd poll) -> selects 4 Carbon, no drift
+        poll_cnt = {"n": 0}
+        pill_state = {"val": "4 Hydrogen"}
+        clicked_models: list[str] = []
+
+        def fake_js_delayed(expr: str):
+            if "findModeBtn" in expr and "btn.click()" in expr:
+                return True
+            if "findModeBtn" in expr:
+                return pill_state["val"]
+            if "open: vis.length > 0" in expr:
+                poll_cnt["n"] += 1
+                if poll_cnt["n"] < 3:
+                    return {"open": False, "count": 0, "items": []}
+                return {
+                    "open": True,
+                    "count": 2,
+                    "items": [{"txt": "4 Carbon", "disabled": False}, {"txt": "4 Hydrogen", "disabled": False}],
+                }
+            if "const allowBare" in expr:
+                if "4 carbon" in expr:
+                    clicked_models.append("4 Carbon")
+                    pill_state["val"] = "4 Carbon"
+                    return "4 Carbon"
+                return ""
+            if "thinking\\s*level" in expr and "sub.click()" in expr:
+                return True
+            if "thinking\\s*level" in expr:
+                return True
+            if "submenu-container" in expr:
+                return True
+            if "menuitemradio" in expr:
+                return True
+            return True
+
+        ns1: dict = {"js": fake_js_delayed, "wait": lambda _s: None}
+        exec(prefix_src, ns1)
+        diag1: dict = {}
+        idx1, model1 = ns1["_select_model"](["4 Carbon", "4 Hydrogen"], "High", diag_out=diag1)
+        self.assertEqual((idx1, model1), (0, "4 Carbon"))
+        self.assertEqual(clicked_models, ["4 Carbon"])
+        self.assertGreaterEqual(poll_cnt["n"], 3)
+
+        # 2) Already-selected 4 Carbon + High thinking -> never clicks model candidates (no downgrade)
+        clicked_models2: list[str] = []
+        opened_sub_menu = {"reopened": 0}
+
+        def fake_js_already(expr: str):
+            if "findModeBtn" in expr and "btn.click()" in expr:
+                opened_sub_menu["reopened"] += 1
+                return True
+            if "findModeBtn" in expr:
+                return "4 Carbon"
+            if "const allowBare" in expr:
+                clicked_models2.append(expr)
+                return ""
+            if "open: vis.length > 0" in expr:
+                return {"open": True, "count": 1, "items": [{"txt": "Thinking level", "disabled": False}]}
+            if "thinking\\s*level" in expr and "sub.click()" in expr:
+                return True
+            if "thinking\\s*level" in expr:
+                return False
+            if "submenu-container" in expr:
+                return True
+            if "menuitemradio" in expr:
+                return True
+            return True
+
+        ns2: dict = {"js": fake_js_already, "wait": lambda _s: None}
+        exec(prefix_src, ns2)
+        idx2, model2 = ns2["_select_model"](["4 Carbon", "4 Hydrogen"], "High")
+        self.assertEqual((idx2, model2), (0, "4 Carbon"))
+        self.assertEqual(clicked_models2, [])
+        self.assertEqual(opened_sub_menu["reopened"], 1)
+
+        # 3) Empty overlay twice -> retries 4 Carbon 2x, NEVER falls back to 4 Hydrogen, reports truthful pill + diag
+        menu_opens = {"n": 0}
+        fallback_clicks: list[str] = []
+
+        def fake_js_empty_overlay(expr: str):
+            if "findModeBtn" in expr and "btn.click()" in expr:
+                menu_opens["n"] += 1
+                return True
+            if "findModeBtn" in expr:
+                return "4 Hydrogen"
+            if "open: vis.length > 0" in expr:
+                return {"open": False, "count": 0, "items": []}
+            if "const allowBare" in expr:
+                fallback_clicks.append(expr)
+                return ""
+            return True
+
+        clock3 = {"t": 100.0}
+        ns3: dict = {
+            "js": fake_js_empty_overlay,
+            "wait": lambda s: clock3.__setitem__("t", clock3["t"] + float(s)),
+        }
+        exec(prefix_src, ns3)
+        diag3: dict = {}
+        with mock.patch.object(_time, "monotonic", side_effect=lambda: clock3["t"]):
+            idx3, model3 = ns3["_select_model"](["4 Carbon", "4 Hydrogen"], "", diag_out=diag3)
+        self.assertEqual(model3, "4 Hydrogen")
+        self.assertEqual(menu_opens["n"], 2)
+        self.assertEqual(diag3.get("model_select_attempts"), 2)
+        self.assertFalse(any("4 hydrogen" in c for c in fallback_clicks))
+
+        # 4) Disabled 4 Carbon with visible 4 Hydrogen -> fallback allowed, picks 4 Hydrogen with picker_items_seen
+        def fake_js_disabled(expr: str):
+            if "findModeBtn" in expr and "btn.click()" in expr:
+                return True
+            if "findModeBtn" in expr:
+                return "4 Hydrogen"
+            if "open: vis.length > 0" in expr:
+                return {
+                    "open": True,
+                    "count": 2,
+                    "items": [
+                        {"txt": "4 Carbon (Unavailable)", "disabled": True},
+                        {"txt": "4 Hydrogen", "disabled": False},
+                    ],
+                }
+            if "const allowBare" in expr:
+                if "4 hydrogen" in expr:
+                    return "4 Hydrogen"
+                return ""
+            return True
+
+        ns4: dict = {"js": fake_js_disabled, "wait": lambda _s: None}
+        exec(prefix_src, ns4)
+        diag4: dict = {}
+        idx4, model4 = ns4["_select_model"](["4 Carbon", "4 Hydrogen"], "", diag_out=diag4)
+        self.assertEqual((idx4, model4), (1, "4 Hydrogen"))
+        self.assertEqual(diag4.get("picker_items_seen"), ["4 Carbon (Unavailable)", "4 Hydrogen"])
+
+        # 5) SCORE_AND_MARK_FILE_INPUT_JS shadowRoot traversal + _ensure_upload_input hook install/restore
+        self.assertIn("shadowRoot", web_relay.SCORE_AND_MARK_FILE_INPUT_JS)
+        upload_src = harness_script.split("def _insert_and_send", 1)[0]
+        hook_events: list[str] = []
+        open_attempts = {"n": 0}
+
+        def fake_js_upload(expr: str):
+            if "accounts.google.com" in expr and "authSel" in expr:
+                return ""
+            if "matchedCount" in expr:
+                return {"count": 1, "matchedCount": 1, "visSpins": 0, "errorText": "", "authError": "", "urlPath": "/app"}
+            if "__agyOrigInputClick" in expr and "delete window.__agyOrigInputClick" in expr:
+                hook_events.append("restore")
+                return True
+            if "__agyOrigInputClick" in expr:
+                hook_events.append("install")
+                return True
+            if "candidatesSummary" in expr:
+                if open_attempts["n"] >= 2:
+                    return {"found": True, "count": 1, "validCount": 1, "selectedAccept": ".txt", "selectedMultiple": False}
+                return {"found": False, "count": 0, "validCount": 0}
+            if "upload\\s*&\\s*tools" in expr or ("upload" in expr.lower() and "getBoundingClientRect" in expr):
+                open_attempts["n"] += 1
+                return True
+            if "upload files?" in expr.lower():
+                return "Upload files" if open_attempts["n"] >= 2 else ""
+            if ".cdk-overlay-pane" in expr:
+                return open_attempts["n"] >= 2
+            return ""
+
+        clock_u = {"t": 200.0}
+        ns_u: dict = {
+            "js": fake_js_upload,
+            "wait": lambda s: clock_u.__setitem__("t", clock_u["t"] + float(s)),
+            "cdp": lambda method, **kw: (
+                {"root": {"nodeId": 1}} if method == "DOM.getDocument" else {"nodeId": 2}
+            ),
+        }
+        exec(upload_src, ns_u)
+        with mock.patch.object(_time, "monotonic", side_effect=lambda: clock_u["t"]):
+            ns_u["_upload_attachments"](["/tmp/demo.txt"])
+        self.assertEqual(hook_events, ["install", "restore"])
+        self.assertEqual(open_attempts["n"], 2)
+
+        # 6) ego-browser script mirrors modelMatchesLabel word-boundary, 2x retry, and detached click hook
+        ego_js = web_relay._build_ego_browser_relay_script(
+            task_id="t_ego_1",
+            task_text="hi",
+            attachments=[],
+            assets_out_dir="",
+            gemini_url="https://gemini.google.com/app",
+            candidates=["4 Carbon", "4 Hydrogen"],
+            thinking="High",
+            timeout=120,
+        )
+        self.assertIn("__agyOrigInputClick", ego_js)
+        self.assertIn("pickerItemsSeen", ego_js)
+        self.assertIn("modelSelectAttempts", ego_js)
 
 
 if __name__ == "__main__":

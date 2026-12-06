@@ -737,7 +737,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "name": "usage",
         "description": (
             "Query agy-gemini-bridge invocation counts, Bridge tokens consumed (Web Gemini vs Local :11435), "
-            "AGY net tokens saved (1x/4x), latency percentiles, and AGY auto-trigger conversion funnel."
+            "direct 1x input offloaded, compression ratio, official AGY analytics metrics "
+            "(avg input/step, cache hit rate, API-equiv ref), latency percentiles, and AGY auto-trigger conversion funnel."
         ),
         "annotations": {
             "readOnlyHint": True,
@@ -766,7 +767,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "show_cost": {
                     "type": "boolean",
-                    "description": "Include optional legacy USD estimate line in terminal output (default: false, pure-Tokens).",
+                    "description": "Include optional 1x API-equivalent reference USD column/line in terminal output (default: false, pure-Tokens).",
                 },
                 "model": {
                     "type": "string",
