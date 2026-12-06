@@ -117,21 +117,7 @@ def normalize_trigger_sensitivity(raw: Optional[str]) -> str:
     )
 
 
-def _probe_tcp_loopback(port: int, timeout: float = 0.25) -> bool:
-    if not (1 <= port <= 65535):
-        return False
-    sock: Optional[socket.socket] = None
-    try:
-        sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-        return True
-    except OSError:
-        return False
-    finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
+from _bridge_util import _probe_tcp_loopback
 
 
 def _probe_rclone() -> Optional[str]:

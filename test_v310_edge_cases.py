@@ -75,10 +75,13 @@ def test_safe_uds_sock_path_fallback_and_worker_perms(tmp_path: Path) -> None:
         assert len(p.name) <= 17
         assert str(p).startswith("/tmp/ab-")
 
-    # Verify short runtime_dir stays in place with ultra-short filename
-    short_p = mcp_worker.safe_uds_sock_path(tmp_path, "ep_short_v310")
-    assert short_p.parent == tmp_path
-    assert len(str(short_p).encode("utf-8")) <= 95
+    # Verify a genuinely short runtime_dir stays in place with ultra-short filename
+    import tempfile as _tempfile
+    with _tempfile.TemporaryDirectory(dir="/tmp", prefix="ab_") as short_td:
+        short_dir = Path(short_td)
+        short_p = mcp_worker.safe_uds_sock_path(short_dir, "ep_short_v310")
+        assert short_p.parent == short_dir
+        assert len(str(short_p).encode("utf-8")) <= 95
 
     # Verify serve_worker automatically falls back, binds cleanly, and enforces 0o700 dir / 0o600 sock
     long_sock_req = long_dir / "epoch_very_long_macos_untrimmed_socket_name.sock"

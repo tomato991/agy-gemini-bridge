@@ -248,6 +248,41 @@ def _check_fast_import_hygiene(repo_root: Path) -> Dict[str, Any]:
             failures.append(f"fast_import_hygiene: eager top-level imports in {rel}: {sorted(set(bad))}")
         details.append({"path": rel, "ok": not bad, "bad_imports": sorted(set(bad))})
 
+    # Enforce single-definition canonical helpers in _bridge_util.py when present
+    if (repo_root / "_bridge_util.py").is_file():
+        canonical_helpers = frozenset({
+            "_atomic_write_text",
+            "_atomic_write_json",
+            "_is_flock_held",
+            "_pid_alive",
+            "_parse_iso_epoch",
+            "classify_task_scenario",
+            "iter_jsonl",
+            "_extract_account_index",
+            "_probe_tcp_loopback",
+            "_parse_proc_stat_entry",
+            "_parse_proc_cmdline_conversation",
+            "_resolve_agy_ancestor_identity",
+        })
+        skip_parts = {".git", "__pycache__", "bridge_work", "telemetry", ".pytest_cache"}
+        owners: Dict[str, List[str]] = {name: [] for name in canonical_helpers}
+        for py_file in sorted(repo_root.rglob("*.py")):
+            rel_p = py_file.relative_to(repo_root)
+            if set(rel_p.parts) & skip_parts:
+                continue
+            if py_file.name.startswith("test_") or py_file.name == "conftest.py":
+                continue
+            try:
+                py_tree = ast.parse(py_file.read_text(encoding="utf-8", errors="replace"), filename=str(rel_p))
+            except SyntaxError:
+                continue
+            for node in py_tree.body:
+                if isinstance(node, ast.FunctionDef) and node.name in canonical_helpers:
+                    owners[node.name].append(str(rel_p))
+        for fn_name, files in sorted(owners.items()):
+            if len(files) > 1 or (len(files) == 1 and files[0] != "_bridge_util.py"):
+                failures.append(f"fast_import_hygiene: duplicate/misplaced helper {fn_name} in {files}")
+
     return {"name": "fast_import_hygiene", "ok": not failures, "details": details, "failures": failures}
 
 

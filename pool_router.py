@@ -99,25 +99,10 @@ class ExecutionPlan:
     reason: str
 
 
-def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
-    """Atomically write JSON via temporary file + os.replace."""
-    import threading
+import functools as _functools
+from _bridge_util import _atomic_write_json as _shared_atomic_write_json
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(encoded)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+_atomic_write_json = _functools.partial(_shared_atomic_write_json, sort_keys=True, ensure_ascii=True)
 
 
 def _resolve_health_cache_path(cache_dir: Optional[Union[str, Path]] = None) -> Path:
@@ -159,6 +144,47 @@ def _with_health_cache_lock(cache_path: Path, fn: Any) -> Any:
                 pass
 
 
+def probe_local_llm_with_fallbacks(
+    primary_url: str = DEFAULT_LOCAL_LLM_URL,
+    *,
+    fallback_urls: Optional[Sequence[str]] = None,
+    api_key_env: Optional[str] = None,
+    api_key: Optional[str] = None,
+    ttl_s: float = DEFAULT_LOCAL_HEALTH_TTL_S,
+    allow_live_probe: bool = True,
+    probe_timeout_s: float = 0.5,
+    cache_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Probe primary local OpenAI-compatible endpoint, then fallback URLs in order."""
+    candidates: List[str] = []
+    for raw_u in [primary_url, *(fallback_urls or ())]:
+        u = str(raw_u or "").strip().rstrip("/")
+        if u and u not in candidates:
+            candidates.append(u)
+    if not candidates:
+        candidates.append(DEFAULT_LOCAL_LLM_URL)
+    last_info: Dict[str, Any] = {"healthy": False, "llm_url": candidates[0], "reason": "unreachable"}
+    attempts: List[Dict[str, Any]] = []
+    for idx, cand in enumerate(candidates):
+        ok, info = probe_local_llm_cached(
+            cand,
+            ttl_s=ttl_s,
+            allow_live_probe=allow_live_probe,
+            probe_timeout_s=probe_timeout_s,
+            cache_dir=cache_dir,
+            api_key_env=api_key_env,
+            api_key=api_key,
+        )
+        attempts.append({"llm_url": cand, "healthy": ok, "reason": info.get("reason")})
+        last_info = dict(info)
+        if ok:
+            last_info["fallback_index"] = idx
+            last_info["attempts"] = attempts
+            return True, last_info
+    last_info["attempts"] = attempts
+    return False, last_info
+
+
 def probe_local_llm_cached(
     llm_url: str = DEFAULT_LOCAL_LLM_URL,
     *,
@@ -166,6 +192,8 @@ def probe_local_llm_cached(
     allow_live_probe: bool = True,
     probe_timeout_s: float = 0.5,
     cache_dir: Optional[Union[str, Path]] = None,
+    api_key_env: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     """Return local LLM health using TTL cache first, probing /v1/models only if stale."""
     cache_path = _resolve_health_cache_path(cache_dir)
@@ -214,7 +242,10 @@ def probe_local_llm_cached(
     reason = "unreachable"
     models: List[str] = []
     probe_started_at = time.time()
-    req = urllib.request.Request(models_url, method="GET")
+    from _bridge_util import build_local_llm_headers
+
+    probe_headers = build_local_llm_headers(api_key_env, api_key=api_key, content_type_json=False)
+    req = urllib.request.Request(models_url, headers=probe_headers, method="GET")
     try:
         with _loopback_opener().open(req, timeout=float(probe_timeout_s)) as resp:
             status = getattr(resp, "status", 200)
@@ -379,14 +410,7 @@ def is_local_llm_eligible(
     return False, f"task_type_not_local:{task_norm}"
 
 
-def _extract_account_index(url: str) -> Optional[int]:
-    match = re.search(r"/u/(\d+)(?:/|$)", url or "")
-    if not match:
-        return None
-    try:
-        return int(match.group(1))
-    except ValueError:
-        return None
+from _bridge_util import _extract_account_index
 
 
 def resolve_account_urls(cfg: Optional[Dict[str, Any]] = None) -> List[Tuple[Optional[int], str]]:
@@ -1314,12 +1338,25 @@ def select_execution_plan(
         or bool(config.get("model_cascade_enabled", True))
     )
     local_healthy = False
+    local_fallbacks = config.get("local_llm_fallback_urls") or []
+    local_key_env = str(config.get("local_llm_api_key_env") or "").strip() or None
     if need_local_probe:
-        local_healthy, _ = probe_local_llm_cached(
-            local_url,
-            ttl_s=local_ttl,
-            allow_live_probe=allow_live_probe,
-        )
+        if local_fallbacks or local_key_env:
+            local_healthy, local_info = probe_local_llm_with_fallbacks(
+                local_url,
+                fallback_urls=local_fallbacks if isinstance(local_fallbacks, (list, tuple)) else [],
+                api_key_env=local_key_env,
+                ttl_s=local_ttl,
+                allow_live_probe=allow_live_probe,
+            )
+            if local_healthy and local_info.get("llm_url"):
+                local_url = str(local_info["llm_url"])
+        else:
+            local_healthy, _ = probe_local_llm_cached(
+                local_url,
+                ttl_s=local_ttl,
+                allow_live_probe=allow_live_probe,
+            )
 
     api_available, api_info = check_http_api_available(config)
     healthy_accounts = _pick_healthy_accounts(

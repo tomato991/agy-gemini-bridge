@@ -1470,7 +1470,7 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
                     # Now bind a real listening loopback socket and verify DevToolsActivePort discovery
                     srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
                     srv.bind(("127.0.0.1", 0))
-                    srv.listen(1)
+                    srv.listen(8)
                     try:
                         live_port = srv.getsockname()[1]
                         dtp_file = self.fake_home / "DevToolsActivePort"
@@ -1748,13 +1748,13 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertEqual(rec["status"], "error")
         self.assertEqual(rec["partial_chars"], 5000)
         self.assertEqual(len(rec["partial_preview"]), 4000)
-        self.assertEqual(rec["partial_path"], str(partial_file))
+        self.assertEqual(Path(rec["partial_path"]).resolve(), partial_file.resolve())
 
         waited = autopilot.wait_job(job_id, timeout_s=0.2)
         self.assertFalse(waited["ok"])
         self.assertEqual(waited["partial_chars"], 5000)
         self.assertEqual(len(waited["partial_preview"]), 4000)
-        self.assertEqual(waited["partial_path"], str(partial_file))
+        self.assertEqual(Path(waited["partial_path"]).resolve(), partial_file.resolve())
 
     def test_v2101_prune_old_jobs_sidecars_and_wait_stat_cache(self) -> None:
         import fcntl as _fcntl

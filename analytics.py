@@ -240,26 +240,7 @@ def _rotate_funnel_if_needed(
         os.replace(base_str, f"{base_str}.1")
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except Exception:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-        raise
-
-
-def _atomic_write_json(path: Path, payload: Any) -> None:
-    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+from _bridge_util import _atomic_write_json, _atomic_write_text, iter_jsonl as _iter_jsonl_stream
 
 
 def estimate_tokens(text: str) -> int:
@@ -904,29 +885,39 @@ def _load_telemetry_tombstones(telemetry_dir: Path) -> Set[str]:
     return tombstones
 
 
+_EVENTS_READ_CACHE: Dict[str, Tuple[Tuple[int, int, int, int], List[Dict[str, Any]]]] = {}
+_EVENTS_CACHE_MAX_ENTRIES = 8
+
+
 def _read_events(events_path: Path) -> List[Dict[str, Any]]:
-    if not events_path.is_file():
+    try:
+        st = events_path.stat()
+    except OSError:
         return []
+    tomb_path = events_path.parent / "synthetic_tombstones.json"
+    try:
+        tomb_mtime = tomb_path.stat().st_mtime_ns
+    except OSError:
+        tomb_mtime = 0
+    sig = (st.st_ino, st.st_size, st.st_mtime_ns, tomb_mtime)
+    cache_key = str(events_path)
+    cached = _EVENTS_READ_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        return list(cached[1])
     tombstones = _load_telemetry_tombstones(events_path.parent)
     events: List[Dict[str, Any]] = []
-    with open(events_path, "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                item = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(item, dict):
-                sanitized = _sanitize_obj(item)
-                tid = str(sanitized.get("task_id") or "").strip()
-                if tid and tid in tombstones:
-                    sanitized = dict(sanitized)
-                    sanitized["synthetic"] = True
-                    sanitized["synthetic_tombstoned"] = True
-                events.append(sanitized)
-    return events
+    for item in _iter_jsonl_stream(events_path):
+        sanitized = _sanitize_obj(item)
+        tid = str(sanitized.get("task_id") or "").strip()
+        if tid and tid in tombstones:
+            sanitized = dict(sanitized)
+            sanitized["synthetic"] = True
+            sanitized["synthetic_tombstoned"] = True
+        events.append(sanitized)
+    if len(_EVENTS_READ_CACHE) >= _EVENTS_CACHE_MAX_ENTRIES:
+        _EVENTS_READ_CACHE.clear()
+    _EVENTS_READ_CACHE[cache_key] = (sig, events)
+    return list(events)
 
 
 def _aggregate_daily_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -2927,22 +2918,7 @@ def _parse_iso_epoch_analytics(val: Optional[str]) -> Optional[float]:
     return dt.timestamp()
 
 
-def _classify_analytics_scenario(task: Dict[str, Any]) -> str:
-    scope = str(task.get("input_scope") or "").strip().lower()
-    bundle_tok = int(task.get("bundle_tokens_est") or 0)
-    raw_in = int(task.get("raw_input_tokens_est") or 0)
-    raw_bytes = int(task.get("raw_input_bytes") or 0)
-    note = str(task.get("note") or "").lower()
-    if (
-        bundle_tok > 0
-        or scope in ("bundle", "files", "diff", "github-mcp", "files_and_diff")
-        or "transport=bundle" in note
-        or "transport=github-mcp" in note
-        or (raw_in >= 4000 and raw_bytes >= 12000)
-        or (raw_bytes >= 20000)
-    ):
-        return "large_file_or_diff"
-    return "short_deep_analysis_or_design"
+from _bridge_util import classify_task_scenario as _classify_analytics_scenario
 
 
 def build_analytics_report(
