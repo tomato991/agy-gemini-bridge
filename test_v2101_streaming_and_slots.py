@@ -311,7 +311,7 @@ class TestHarnessAndEgoMidStreamGrace:
                 return True
             if "stopActive" in expr and "imgCnt" in expr:
                 return probe_fn(clock["t"])
-            if "stop-generating-button" in expr and "stopBtns.some" in expr:
+            if "isStopActive" in expr and "stopActive" not in expr:
                 return bool(probe_fn(clock["t"]).get("stopActive"))
             if "window.__agyResp =" in expr:
                 return len(extract_text)

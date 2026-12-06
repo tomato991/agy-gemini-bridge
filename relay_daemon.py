@@ -34,6 +34,7 @@ _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
+import gemini_dom_js  # noqa: E402
 import network_profile  # noqa: E402
 import web_relay  # noqa: E402
 from web_relay import STREAM_SETTLE_TRACKER_JS, StreamSettleTracker  # noqa: E402
@@ -328,8 +329,15 @@ const TASK_SPACE_NAME = __TASK_SPACE_NAME__;
 const POOL_SIZE = __POOL_SIZE__;
 const DEFAULT_GEMINI_URL = __DEFAULT_GEMINI_URL__;
 const PREWARM_ON_START = __PREWARM_ON_START__;
+const ENABLE_DROPZONE_UPLOAD = __ENABLE_DROPZONE_UPLOAD__;
+const DROPZONE_MAX_BYTES = __DROPZONE_MAX_BYTES__;
+const DROPZONE_CHUNK_B64_CHARS = __DROPZONE_CHUNK_B64_CHARS__;
 const EXTRACT_JS_SRC = __EXTRACT_JS_SRC__;
 const STREAM_SETTLE_JS_SRC = __STREAM_SETTLE_JS_SRC__;
+const COMPOSER_DOM_JS_SRC = __COMPOSER_DOM_JS_SRC__;
+const DROPZONE_JS_SRC = __DROPZONE_JS_SRC__;
+const TAG_BASELINE_TURNS_JS_SRC = __TAG_BASELINE_TURNS_JS_SRC__;
+const FIND_ACTIVE_TURN_JS_SRC = __FIND_ACTIVE_TURN_JS_SRC__;
 const INSERT_JS_SRC = __INSERT_JS_SRC__;
 const OPEN_MENU_JS_SRC = __OPEN_MENU_JS_SRC__;
 const CLICK_ITEM_JS_SRC = __CLICK_ITEM_JS_SRC__;
@@ -1007,9 +1015,139 @@ async function uploadAttachments(page, filePaths, uploadTimeoutS, debugUpload, u
     return { settled: Boolean(lastRes.settled), stalled: stalledFastFail, state: st };
   }
 
+  async function tryDropzoneAndPaste(fileIdx, fp, expectedSoFar, baselineCount) {
+    if (!ENABLE_DROPZONE_UPLOAD) return { ok: false, info: { skipped: "disabled" } };
+    let fileSize = 0;
+    try {
+      fileSize = fs.statSync(fp).size;
+    } catch (e) {
+      return { ok: false, info: { skipped: "stat_error:" + String(e) } };
+    }
+    if (fileSize > DROPZONE_MAX_BYTES) {
+      return { ok: false, info: { skipped: "oversize", size: fileSize } };
+    }
+    const b64Full = fs.readFileSync(fp).toString("base64");
+    const displayName = path.basename(String(fp));
+    const ext = path.extname(displayName).toLowerCase();
+    const mimeMap = {
+      ".txt": "text/plain",
+      ".md": "text/markdown",
+      ".json": "application/json",
+      ".py": "text/x-python",
+      ".js": "application/javascript",
+      ".ts": "text/plain",
+      ".csv": "text/csv",
+      ".pdf": "application/pdf",
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".webp": "image/webp",
+    };
+    const mimeType = mimeMap[ext] || "text/plain";
+    const uploadKey = "wp_" + fileIdx + "_" + displayName;
+
+    const probeOnce = async () =>
+      await page.evaluate(
+        ({ fnSrc, previewSelectors, errorSelectors, expected }) => {
+          const fn = eval("(" + fnSrc + ")");
+          return fn({ previewSelectors, errorSelectors, expectedNames: expected });
+        },
+        {
+          fnSrc: PROBE_UPLOAD_JS_SRC,
+          previewSelectors: UPLOAD_PREVIEW_SELECTORS,
+          errorSelectors: UPLOAD_ERROR_SELECTORS,
+          expected: expectedSoFar,
+        }
+      );
+
+    const preSt = await probeOnce();
+    let effBaseline = baselineCount;
+    if (preSt && typeof preSt === "object") {
+      effBaseline = Math.max(effBaseline, Number(preSt.count || 0));
+    }
+
+    const pollDz = async (budgetMs) => {
+      const dl = Date.now() + budgetMs;
+      let lastSt = {};
+      while (Date.now() <= dl) {
+        const st = await probeOnce();
+        if (st && typeof st === "object") {
+          lastSt = st;
+          if (st.authError) throw new Error("AUTH_ERROR:" + st.authError);
+          if (st.errorText) throw new Error("UPLOAD_ERROR:Gemini attachment upload failed: " + st.errorText);
+          const cnt = Number(st.count || 0);
+          const spins = Number(st.visSpins || 0);
+          if (cnt > effBaseline && spins === 0) {
+            return { settled: true, state: st };
+          }
+        }
+        await page.waitForTimeout(150);
+      }
+      return { settled: false, state: lastSt };
+    };
+
+    try {
+      for (let off = 0; off === 0 || off < b64Full.length; off += DROPZONE_CHUNK_B64_CHARS) {
+        const chunk = b64Full.slice(off, off + DROPZONE_CHUNK_B64_CHARS);
+        await page.evaluate(
+          ({ fnSrc, key, chunkStr, reset }) => {
+            const dz = eval("(" + fnSrc + ")")();
+            return dz.appendChunk(key, chunkStr, reset);
+          },
+          { fnSrc: DROPZONE_JS_SRC, key: uploadKey, chunkStr: chunk, reset: off === 0 }
+        );
+      }
+      const dropRes = await page.evaluate(
+        ({ fnSrc, key, name, mime }) => {
+          const dz = eval("(" + fnSrc + ")")();
+          return dz.dispatchDrop(key, name, mime);
+        },
+        { fnSrc: DROPZONE_JS_SRC, key: uploadKey, name: displayName, mime: mimeType }
+      );
+      if (dropRes && dropRes.ok) {
+        const dSettle = await pollDz(2000);
+        if (dSettle.settled) return { ok: true, state: dSettle.state };
+      }
+      const pasteRes = await page.evaluate(
+        ({ fnSrc, key, name, mime }) => {
+          const dz = eval("(" + fnSrc + ")")();
+          return dz.dispatchPaste(key, name, mime);
+        },
+        { fnSrc: DROPZONE_JS_SRC, key: uploadKey, name: displayName, mime: mimeType }
+      );
+      if (pasteRes && pasteRes.ok) {
+        const pSettle = await pollDz(1500);
+        if (pSettle.settled) return { ok: true, state: pSettle.state };
+      }
+      return { ok: false, info: { drop: dropRes, paste: pasteRes } };
+    } finally {
+      await page.evaluate(
+        ({ fnSrc, key }) => {
+          const dz = eval("(" + fnSrc + ")")();
+          return dz.clearCache(key);
+        },
+        { fnSrc: DROPZONE_JS_SRC, key: uploadKey }
+      ).catch(() => {});
+    }
+  }
+
   const allExpected = filePaths.map((p) => path.basename(String(p)));
-  const firstProbe = await ensureUploadInput();
-  if (filePaths.length > 1 && firstProbe.selectedMultiple) {
+  let settledCount = 0;
+  let firstProbe = null;
+  let firstHandledByDz = false;
+  try {
+    firstProbe = await ensureUploadInput();
+  } catch (errFirst) {
+    const msgFirst = String(errFirst && errFirst.message ? errFirst.message : errFirst);
+    if (!msgFirst.startsWith("UPLOAD_ERROR:Could not locate compatible")) throw errFirst;
+    const dz0 = await tryDropzoneAndPaste(0, filePaths[0], allExpected.slice(0, 1), 0);
+    if (!dz0.ok) {
+      throw new Error(msgFirst + " [dropzone=" + JSON.stringify(dz0.info || {}) + "]");
+    }
+    settledCount = Number((dz0.state && dz0.state.count) || 1);
+    firstHandledByDz = true;
+  }
+  if (filePaths.length > 1 && firstProbe && firstProbe.selectedMultiple) {
     await page.setInputFiles('input[type="file"][data-agy-idx="0"]', filePaths);
     await page.keyboard.press("Escape").catch(() => {});
     const deadline = Date.now() + Math.max(5, Number(uploadTimeoutS) || 30) * 1000;
@@ -1036,13 +1174,31 @@ async function uploadAttachments(page, filePaths, uploadTimeoutS, debugUpload, u
     return;
   }
 
-  let settledCount = 0;
-  for (let fileIdx = 0; fileIdx < filePaths.length; fileIdx += 1) {
-    const probeInp = fileIdx === 0 ? firstProbe : await ensureUploadInput();
+  if (!firstHandledByDz) {
+    settledCount = 0;
+  }
+  for (let fileIdx = firstHandledByDz ? 1 : 0; fileIdx < filePaths.length; fileIdx += 1) {
+    const expectedSoFar = allExpected.slice(0, fileIdx + 1);
+    let probeInp = null;
+    if (fileIdx === 0 && firstProbe) {
+      probeInp = firstProbe;
+    } else {
+      try {
+        probeInp = await ensureUploadInput();
+      } catch (errStep) {
+        const msgStep = String(errStep && errStep.message ? errStep.message : errStep);
+        if (!msgStep.startsWith("UPLOAD_ERROR:Could not locate compatible")) throw errStep;
+        const dzStep = await tryDropzoneAndPaste(fileIdx, filePaths[fileIdx], expectedSoFar, settledCount);
+        if (!dzStep.ok) {
+          throw new Error(msgStep + " [dropzone=" + JSON.stringify(dzStep.info || {}) + "]");
+        }
+        settledCount = Number((dzStep.state && dzStep.state.count) || Math.max(settledCount + 1, fileIdx + 1));
+        continue;
+      }
+    }
     await page.setInputFiles('input[type="file"][data-agy-idx="0"]', [filePaths[fileIdx]]);
     await page.keyboard.press("Escape").catch(() => {});
 
-    const expectedSoFar = allExpected.slice(0, fileIdx + 1);
     const targetCount = Math.max(settledCount + 1, fileIdx + 1);
     const deadline = Date.now() + Math.max(5, Number(uploadTimeoutS) || 30) * 1000;
     const res = await waitUploadChipSettle(expectedSoFar, targetCount, deadline);
@@ -1128,48 +1284,40 @@ async function insertAndSend(page, text) {
   }
   try {
     await page.waitForFunction(
-      () => {
-        const sels = [
-          'button[aria-label*="Send message" i]',
-          'button[aria-label*="Send" i]',
-          'button[aria-label*="发送"]',
-          'button[data-test-id="send-button"]',
-          "button.send-button",
-        ];
-        return sels.some((s) => {
-          const b = document.querySelector(s);
-          if (!b || b.disabled) return false;
-          const r = b.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        });
+      ({ domSrc }) => {
+        const domMod = eval("(" + domSrc + ")")();
+        return Boolean(domMod.findSendButton());
       },
-      null,
+      { domSrc: COMPOSER_DOM_JS_SRC },
       { timeout: 800, polling: 30 }
     );
   } catch (_e) {}
   const initialCount = await page.evaluate(() => document.querySelectorAll("model-response").length);
-  const clicked = await page.evaluate(() => {
-    const sels = [
-      'button[aria-label*="Send message" i]',
-      'button[aria-label*="Send" i]',
-      'button[aria-label*="发送"]',
-      'button[data-test-id="send-button"]',
-      "button.send-button",
-    ];
-    for (const s of sels) {
-      const b = document.querySelector(s);
-      if (b && !b.disabled) {
-        const r = b.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0) {
-          b.click();
-          return true;
-        }
-      }
-    }
-    return false;
-  });
+  await page.evaluate(
+    ({ fnSrc, selectors }) => {
+      const fn = eval("(" + fnSrc + ")");
+      return fn({ selectors });
+    },
+    { fnSrc: TAG_BASELINE_TURNS_JS_SRC, selectors: RESPONSE_SELECTORS }
+  ).catch(() => {});
+  const clicked = await page.evaluate(
+    ({ domSrc }) => {
+      const domMod = eval("(" + domSrc + ")")();
+      return domMod.clickSendButton();
+    },
+    { domSrc: COMPOSER_DOM_JS_SRC }
+  );
   if (!clicked) {
-    await page.keyboard.press("Enter");
+    const canEnter = await page.evaluate(
+      ({ domSrc }) => {
+        const domMod = eval("(" + domSrc + ")")();
+        return domMod.canDispatchEnter();
+      },
+      { domSrc: COMPOSER_DOM_JS_SRC }
+    );
+    if (canEnter) {
+      await page.keyboard.press("Enter");
+    }
   }
   return initialCount;
 }
@@ -1290,11 +1438,13 @@ async function saveGeneratedAssets(page, minIndex, outDir) {
 
 async function waitResponseEventDriven(page, initialCount, tid, deadline, firstTokenDeadline, hasFallback, toolMode) {
   await page.evaluate(
-    ({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode, settleJsSrc }) => {
+    ({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode, settleJsSrc, domJsSrc, findTurnJsSrc }) => {
       if (window.__agyWaitState && typeof window.__agyWaitState.cleanup === "function") {
         window.__agyWaitState.cleanup();
       }
       const settleMod = eval("(" + settleJsSrc + ")")();
+      const domMod = eval("(" + domJsSrc + ")")();
+      const findTurnFn = eval("(" + findTurnJsSrc + ")");
       const tracker = settleMod.createStreamSettleTracker({
         baselineCount: minIdx,
         minStableHits: 3,
@@ -1313,6 +1463,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         debounceTimer: null,
         heartbeat: null,
         obs: null,
+        obsRoot: null,
         sample: null,
         cleanup: () => {
           if (state.debounceTimer) clearTimeout(state.debounceTimer);
@@ -1321,21 +1472,13 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
           state.debounceTimer = null;
           state.heartbeat = null;
           state.obs = null;
+          state.obsRoot = null;
         },
       };
 
       const sample = () => {
         const nodes = document.querySelectorAll("model-response");
-        const stopBtns = Array.from(
-          document.querySelectorAll(
-            'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], .stop-generating-button'
-          )
-        );
-        const stopActive = stopBtns.some((b) => {
-          const r = b.getBoundingClientRect();
-          const s = getComputedStyle(b);
-          return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
-        });
+        const stopActive = Boolean(domMod.isStopActive());
         const spinners = Array.from(
           document.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner')
         );
@@ -1344,19 +1487,24 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
           const s = getComputedStyle(sp);
           return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
         });
+        const activeTurn = findTurnFn({ selectors: ["model-response"] });
+        const hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== "no_baseline");
+        const latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > minIdx ? nodes[nodes.length - 1] : null);
+        const activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1;
+        const effCount = latest ? Math.max(nodes.length, minIdx + 1) : nodes.length;
         let err = false;
         let len = 0;
         let imgCnt = 0;
         let svgCnt = 0;
         let sig = "";
-        let text = "";
+        let unclosedFence = false;
         let hasHeader = false;
         let hasActions = false;
-        if (nodes.length > minIdx) {
-          const latest = nodes[nodes.length - 1];
-          text = settleMod.extractCleanResponseText(latest);
+        if (latest) {
+          const text = settleMod.extractCleanResponseText(latest);
           const t = (latest.innerText || latest.textContent || "").trim();
           len = text.length;
+          unclosedFence = settleMod.hasUnclosedCodeFence(text);
           imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length;
           svgCnt = Array.from(latest.querySelectorAll("svg[viewBox]")).filter(
             (sv) => !sv.closest("button, mat-icon, model-thoughts, .thoughts-container")
@@ -1379,7 +1527,8 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
             (low.includes("sorry, something went wrong") ||
               low.includes("something went wrong") ||
               low.includes("i encountered an error doing what you asked") ||
-              low.includes("could you try again"))
+              low.includes("could you try again") ||
+              low.includes("i'm having a hard time fulfilling your request"))
           ) {
             err = true;
           }
@@ -1388,11 +1537,11 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         for (const a of alerts) {
           const r = a.getBoundingClientRect();
           const at = (a.innerText || "").toLowerCase();
-          if (r.width > 0 && at.length < 280 && (at.includes("something went wrong") || at.includes("encountered an error"))) {
+          if (r.width > 0 && at.length < 280 && (at.includes("something went wrong") || at.includes("encountered an error") || at.includes("hard time fulfilling"))) {
             err = true;
           }
         }
-        return { count: nodes.length, stopActive, err, len, imgCnt, svgCnt, text, sig, hasHeader, hasSpinner, hasActions };
+        return { count: effCount, activeIdx, stopActive, err, len, imgCnt, svgCnt, sig, unclosedFence, hasHeader, hasSpinner, hasActions };
       };
       state.sample = sample;
 
@@ -1407,8 +1556,25 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         }
       };
 
+      const resolveObsRoot = () =>
+        document.querySelector(".conversation-container, infinite-scroller, main") || document.body;
+
+      const attachObs = () => {
+        if (state.obs) state.obs.disconnect();
+        if (!state.obsRoot || !state.obsRoot.isConnected) {
+          state.obsRoot = resolveObsRoot();
+        }
+        if (state.obsRoot) {
+          state.obs = new MutationObserver(schedule);
+          state.obs.observe(state.obsRoot, { childList: true, subtree: true, characterData: true, attributes: false });
+        }
+      };
+
       const evaluateNow = () => {
         if (state.result) return;
+        if (!state.obsRoot || !state.obsRoot.isConnected) {
+          attachObs();
+        }
         const p = sample();
         state.lastProbe = p;
         const now = Date.now();
@@ -1422,7 +1588,6 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         }
         const quietMs = now - state.lastChangedAt;
         const snap = tracker.update({
-          text: p.text,
           count: p.count,
           stopActive: p.stopActive,
           hasSpinner: p.hasSpinner,
@@ -1430,6 +1595,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
           svgCnt: p.svgCnt,
           len: p.len,
           sig: p.sig,
+          unclosedFence: p.unclosedFence,
           now,
           requireImg: tMode === "create_image",
         });
@@ -1442,6 +1608,8 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
             status: "done",
             reason: p.hasActions ? "action_bar" : "stream_settle",
             quiescenceRecovered: false,
+            possibleTruncation: Boolean(snap.possibleTruncation),
+            stallRecovered: Number(snap.stallRecovered || 0),
             probe: p,
           });
           return;
@@ -1449,7 +1617,14 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         if (p.count > minIdx && !p.hasSpinner && snap.hasContent && (p.hasHeader || p.len >= 80)) {
           const fallbackQuietMs = p.hasHeader ? 5000 : 10000;
           if (quietMs >= fallbackQuietMs) {
-            finish({ status: "done", reason: "quiescence", quiescenceRecovered: true, probe: p });
+            finish({
+              status: "done",
+              reason: "quiescence",
+              quiescenceRecovered: true,
+              possibleTruncation: Boolean(tracker.possibleTruncation),
+              stallRecovered: Number(tracker.stallRecovered || 0),
+              probe: p,
+            });
             return;
           }
         }
@@ -1461,8 +1636,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         state.debounceTimer = setTimeout(evaluateNow, 100);
       };
 
-      state.obs = new MutationObserver(schedule);
-      state.obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+      attachObs();
       state.heartbeat = setInterval(evaluateNow, 250);
       window.__agyWaitState = state;
       evaluateNow();
@@ -1474,6 +1648,8 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
       canFallback: hasFallback,
       tMode: toolMode,
       settleJsSrc: STREAM_SETTLE_JS_SRC,
+      domJsSrc: COMPOSER_DOM_JS_SRC,
+      findTurnJsSrc: FIND_ACTIVE_TURN_JS_SRC,
     }
   );
 
@@ -1669,10 +1845,13 @@ async function handleRelay(params) {
         continue;
       }
       if (waitOut.status === "first_token_stall") {
-        await page.evaluate(() => {
-          const b = document.querySelector('button[aria-label*="Stop" i], button[data-test-id="stop-button"]');
-          if (b) b.click();
-        });
+        await page.evaluate(
+          ({ domSrc }) => {
+            const domMod = eval("(" + domSrc + ")")();
+            domMod.clickStopButton();
+          },
+          { domSrc: COMPOSER_DOM_JS_SRC }
+        );
         lastErr = "First-token stall on model " + pickedName + ", cascading to fallback";
         idx = actualIdx + 1;
         continue;
@@ -1717,15 +1896,16 @@ async function handleRelay(params) {
         };
       }
 
+      const extractMinIdx = (waitOut.probe && typeof waitOut.probe.activeIdx === "number" && waitOut.probe.activeIdx >= 0) ? waitOut.probe.activeIdx : initialCount;
       const tExtractStart = Date.now();
       const resultMd = await page.evaluate(
         ({ fnSrc, selectors, minIdx }) => {
           const fn = eval("(" + fnSrc + ")");
           return (fn({ selectors, minIndex: minIdx }) || "").trim();
         },
-        { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: initialCount }
+        { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: extractMinIdx }
       );
-      const savedAssets = await saveGeneratedAssets(page, initialCount, assetsOutDir);
+      const savedAssets = await saveGeneratedAssets(page, extractMinIdx, assetsOutDir);
       const tExtractEnd = Date.now();
 
       if (!resultMd && !savedAssets.length) {
@@ -1776,6 +1956,8 @@ async function handleRelay(params) {
         model_skipped: Boolean(skipped),
         wait_reason: String(waitOut.reason || ""),
         recovered_on_quiescence: Boolean(waitOut.quiescenceRecovered),
+        possible_truncation: Boolean(waitOut.possibleTruncation),
+        stall_recovered: Number(waitOut.stallRecovered || 0),
         latency_s: Math.round((totalMs / 1000) * 1000) / 1000,
         timing_ms: {
           new_chat_ms: newChatMs,
@@ -2045,8 +2227,15 @@ try {
         "__POOL_SIZE__": str(int(pool_size)),
         "__DEFAULT_GEMINI_URL__": json.dumps(default_gemini_url),
         "__PREWARM_ON_START__": "true" if prewarm_on_start else "false",
+        "__ENABLE_DROPZONE_UPLOAD__": "true" if web_relay._dropzone_upload_enabled() else "false",
+        "__DROPZONE_MAX_BYTES__": str(web_relay.DROPZONE_MAX_BYTES),
+        "__DROPZONE_CHUNK_B64_CHARS__": str(web_relay.DROPZONE_CHUNK_B64_CHARS),
         "__EXTRACT_JS_SRC__": json.dumps(web_relay.EXTRACT_RESPONSE_MARKDOWN_JS.strip()),
         "__STREAM_SETTLE_JS_SRC__": json.dumps(STREAM_SETTLE_TRACKER_JS.strip()),
+        "__COMPOSER_DOM_JS_SRC__": json.dumps(gemini_dom_js.COMPOSER_CONTROLS_JS.strip()),
+        "__DROPZONE_JS_SRC__": json.dumps(gemini_dom_js.DROPZONE_UPLOAD_JS.strip()),
+        "__TAG_BASELINE_TURNS_JS_SRC__": json.dumps(gemini_dom_js.TAG_BASELINE_TURNS_JS.strip()),
+        "__FIND_ACTIVE_TURN_JS_SRC__": json.dumps(gemini_dom_js.FIND_ACTIVE_TURN_JS.strip()),
         "__INSERT_JS_SRC__": json.dumps(web_relay.INSERT_TEXT_JS.strip()),
         "__OPEN_MENU_JS_SRC__": json.dumps(web_relay.OPEN_UPLOAD_MENU_JS.strip()),
         "__CLICK_ITEM_JS_SRC__": json.dumps(web_relay.CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip()),
@@ -3113,6 +3302,8 @@ def relay_via_warm_pool(
             "tab_id": str(resp.get("tab_id") or "p1"),
             "wait_reason": str(resp.get("wait_reason") or ""),
             "recovered_on_quiescence": bool(resp.get("recovered_on_quiescence", False)),
+            "possible_truncation": bool(resp.get("possible_truncation", False)),
+            "stall_recovered": int(resp.get("stall_recovered", 0) or 0),
             "latency_s": round(float(latency_s), 3),
             "raw_chars": len(task_text) + attach_chars,
             "result_chars": len(result_md),

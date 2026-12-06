@@ -605,8 +605,56 @@ def _check_mcp_tool_cap_yagni(repo_root: Path) -> Dict[str, Any]:
     }
 
 
+_UNSCOPED_SEND_STOP_RE = re.compile(
+    r'button\[aria-label\*="(?:Send|Stop|\u53d1\u9001|\u505c\u6b62)'
+    r'|button\[data-test-id="(?:send-button|stop-button)"\]'
+    r'|button\.send-button'
+    r'|\.stop-generating-button'
+)
+
+
+def _check_no_unscoped_send_stop_selectors(repo_root: Path) -> Dict[str, Any]:
+    """Assert web_relay.py & relay_daemon.py delegate Send/Stop controls to gemini_dom_js.py."""
+    failures: List[str] = []
+    dom_path = repo_root / "gemini_dom_js.py"
+    if not dom_path.is_file():
+        failures.append("no_unscoped_send_stop_selectors: missing gemini_dom_js.py")
+    else:
+        try:
+            d_tree = ast.parse(dom_path.read_text(encoding="utf-8"), filename="gemini_dom_js.py")
+            if "COMPOSER_CONTROLS_JS" not in _ast_assigned_names(d_tree):
+                failures.append("no_unscoped_send_stop_selectors: gemini_dom_js.py missing COMPOSER_CONTROLS_JS")
+        except SyntaxError as exc:
+            failures.append(f"no_unscoped_send_stop_selectors: invalid AST in gemini_dom_js.py: {exc}")
+
+    hits: Dict[str, List[int]] = {}
+    for rel in ("web_relay.py", "relay_daemon.py"):
+        fpath = repo_root / rel
+        if not fpath.is_file():
+            continue
+        matched_lines: List[int] = []
+        for lineno, line in enumerate(fpath.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+            if _UNSCOPED_SEND_STOP_RE.search(line):
+                matched_lines.append(lineno)
+        if matched_lines:
+            hits[rel] = matched_lines
+            failures.append(
+                f"no_unscoped_send_stop_selectors: {rel} contains unscoped Send/Stop selectors at lines {matched_lines}"
+            )
+
+    return {
+        "name": "no_unscoped_send_stop_selectors",
+        "ok": not failures,
+        "details": {"hits": hits, "has_ssot": dom_path.is_file()},
+        "failures": failures,
+    }
+
+
+check_no_unscoped_send_stop_selectors = _check_no_unscoped_send_stop_selectors
+
+
 def run_lint(repo_root: Path, *, check_version_lockstep: bool = True) -> Dict[str, Any]:
-    """Run all 9 structural invariant checks on repo_root."""
+    """Run all structural invariant checks on repo_root."""
     root = Path(repo_root).resolve()
     checks = [
         _check_prose_byte_budgets(root),
@@ -617,6 +665,7 @@ def run_lint(repo_root: Path, *, check_version_lockstep: bool = True) -> Dict[st
         _check_airgap_policy_contract(root),
         _check_single_extract_js_ssot(root),
         _check_mcp_tool_cap_yagni(root),
+        _check_no_unscoped_send_stop_selectors(root),
     ]
     if check_version_lockstep:
         checks.append(_check_version_lockstep(root))

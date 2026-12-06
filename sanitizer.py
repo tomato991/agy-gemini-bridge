@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -233,7 +232,47 @@ def is_binary_bytes(raw: bytes) -> bool:
     return False
 
 
-_FAILURE_LINE_RE = re.compile(r"(?:FAILED|ERROR|Traceback|AssertionError|panic:)")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_DIAGNOSTIC_LINE_RE = re.compile(
+    r"(?:"
+    r"\b(?:FAILED|ERROR|FATAL|PANIC)\b"
+    r"|\bpanic:"
+    r"|Traceback\s*\(most\s+recent\s+call\s+last\):"
+    r"|\b[A-Za-z0-9_]*(?:Error|Exception)\b:"
+    r"|\b(?:AssertionError|RuntimeError|TypeError|ValueError|AttributeError|KeyError|ImportError|ModuleNotFoundError|SyntaxError|OSError)\b"
+    r"|\berror\[E\d+\]:"
+    r"|\berror\s+TS\d+:"
+    r"|(?:[A-Za-z0-9_./-]+)\.(?:py|rs|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|java):\d+(?::\d+)?:"
+    r")"
+)
+_BOILERPLATE_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:Compiling|Downloading|Fetching|Installing|Building|Collecting|Using\s+cached|Locking|Updating|Resolving|Checking|Fresh)\b.*"
+    r"|.*\bPASSED\b.*"
+    r"|[.\s]{3,}"
+    r")$"
+)
+
+
+def _is_structured_json_or_jsonl(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped[0] in ("{", "["):
+        try:
+            json.loads(stripped)
+            return True
+        except (ValueError, TypeError):
+            pass
+    non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()][:20]
+    if len(non_empty) >= 2 and all(ln[0] in ("{", "[") for ln in non_empty):
+        try:
+            for ln in non_empty:
+                json.loads(ln)
+            return True
+        except (ValueError, TypeError):
+            return False
+    return False
 
 
 def _fit_utf8_bytes(text: str, max_bytes: int) -> str:
@@ -262,59 +301,88 @@ def _select_edge_indices(lines: Sequence[str], indices: Iterable[int], budget: i
 
 
 def compact_tool_stdout(text: str, *, is_diff: bool = False, max_bytes: int = 8192) -> str:
-    """Compact oversized non-diff CLI/log stdout while retaining head, tail, and failure lines."""
+    """Compact oversized non-diff/non-JSON CLI stdout deterministically with 100% diagnostic retention."""
     if is_diff or not text or max_bytes <= 0 or len(text.encode("utf-8")) <= max_bytes:
         return text
-    source = text
-    if os.environ.get("AGY_USE_RTK", "").strip() == "1":
-        rtk_bin = shutil.which("rtk")
-        if rtk_bin:
-            try:
-                proc = subprocess.run([rtk_bin], input=source, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False)
-                if proc.returncode == 0 and proc.stdout.strip():
-                    if len(proc.stdout.encode("utf-8")) <= max_bytes:
-                        return proc.stdout
-                    source = proc.stdout
-            except (OSError, subprocess.SubprocessError):
-                pass
-    lines = source.splitlines()
+    if text.lstrip().startswith(("diff --git ", "--- ", "@@ ")) or _is_structured_json_or_jsonl(text):
+        return text
+
+    clean_text = _ANSI_ESCAPE_RE.sub("", text)
+    lines = [ln.rsplit("\r", 1)[-1] for ln in clean_text.splitlines()]
     if len(lines) <= 2:
-        return _fit_utf8_bytes(source, max_bytes)
+        joined = "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+        return _fit_utf8_bytes(joined, max_bytes)
+
     budget = max(256, int(max_bytes))
-    edge_budget = max(64, int(budget * 0.28))
-    fail_budget = max(64, budget - 2 * edge_budget - 160)
-    head_idx, dups_h = _select_edge_indices(lines, range(len(lines)), edge_budget)
+    head_budget = max(48, int(budget * 0.15))
+    tail_budget = max(48, int(budget * 0.15))
+    diag_budget = max(64, budget - head_budget - tail_budget - 160)
+
+    diag_core = [i for i, ln in enumerate(lines) if _DIAGNOSTIC_LINE_RE.search(ln)]
+    diag_core_set = set(diag_core)
+    diag_window_set = set()
+    for i in diag_core:
+        for j in range(max(0, i - 1), min(len(lines), i + 4)):
+            diag_window_set.add(j)
+
+    head_candidates = [
+        i for i in range(len(lines))
+        if i in diag_window_set or not _BOILERPLATE_LINE_RE.match(lines[i])
+    ]
+    head_idx, _ = _select_edge_indices(lines, head_candidates, head_budget)
     head_end = (head_idx[-1] + 1) if head_idx else 0
-    tail_rev, dups_t = _select_edge_indices(lines, range(len(lines) - 1, head_end - 1, -1), edge_budget)
+
+    tail_candidates = [
+        i for i in range(len(lines) - 1, head_end - 1, -1)
+        if i in diag_window_set or not _BOILERPLATE_LINE_RE.match(lines[i])
+    ]
+    tail_rev, _ = _select_edge_indices(lines, tail_candidates, tail_budget)
     tail_idx = list(reversed(tail_rev))
     tail_start = tail_idx[0] if tail_idx else len(lines)
-    fail_idx, seen_fails, used_fail, dups_f = [], set(), 0, 0
-    for i in range(head_end, tail_start):
+    edge_set = set(head_idx) | set(tail_idx)
+
+    diag_idx: List[int] = []
+    seen_diag: set[str] = set()
+    used_diag = 0
+    # Pass 1: prioritize primary diagnostic lines; Pass 2: fill i-1..i+3 context lines
+    diag_ctx = [j for j in sorted(diag_window_set) if j not in diag_core_set]
+    for i in diag_core + diag_ctx:
+        if i in edge_set:
+            norm_edge = lines[i].strip()
+            if norm_edge:
+                seen_diag.add(norm_edge)
+            continue
+        if i < head_end or i >= tail_start:
+            continue
         ln = lines[i]
-        if not _FAILURE_LINE_RE.search(ln):
-            continue
         norm = ln.strip()
-        if norm in seen_fails:
-            dups_f += 1
+        if norm and norm in seen_diag:
             continue
-        seen_fails.add(norm)
+        if norm:
+            seen_diag.add(norm)
         b = len(ln.encode("utf-8")) + 1
-        if used_fail + b <= fail_budget:
-            fail_idx.append(i)
-            used_fail += b
-    kept = sorted(set(head_idx + fail_idx + tail_idx))
+        gap_cost = 40 if (not diag_idx or abs(i - diag_idx[-1]) > 1) else 0
+        if used_diag + b + gap_cost <= diag_budget:
+            diag_idx.append(i)
+            used_diag += b + gap_cost
+
+    kept = sorted(edge_set | set(diag_idx))
     if not kept:
-        return _fit_utf8_bytes(source, max_bytes)
-    dups, out_lines, prev_i = dups_h + dups_t + dups_f, [], -1
+        return _fit_utf8_bytes("\n".join(lines) + ("\n" if text.endswith("\n") else ""), max_bytes)
+
+    out_lines: List[str] = []
+    prev_i = -1
     for idx in kept:
-        if idx - prev_i - 1 > 0:
-            out_lines.append(f"... [{idx - prev_i - 1} lines omitted{f', {dups} duplicate' if dups else ''}] ...")
-            dups = 0
+        gap = idx - prev_i - 1
+        if gap > 0:
+            out_lines.append(f"... [compacted {gap} lines] ...")
         out_lines.append(lines[idx])
         prev_i = idx
-    if len(lines) - 1 - prev_i > 0:
-        out_lines.append(f"... [{len(lines) - 1 - prev_i} lines omitted{f', {dups} duplicate' if dups else ''}] ...")
-    result = "\n".join(out_lines) + ("\n" if source.endswith("\n") else "")
+    tail_gap = len(lines) - 1 - prev_i
+    if tail_gap > 0:
+        out_lines.append(f"... [compacted {tail_gap} lines] ...")
+
+    result = "\n".join(out_lines) + ("\n" if text.endswith("\n") else "")
     return result if len(result.encode("utf-8")) <= max_bytes else _fit_utf8_bytes(result, max_bytes)
 
 

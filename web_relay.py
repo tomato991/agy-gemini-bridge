@@ -37,6 +37,7 @@ _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
+import gemini_dom_js  # noqa: E402
 import network_profile  # noqa: E402
 
 DEFAULT_CDP_PORT = 9222
@@ -69,6 +70,17 @@ DEFAULT_UPLOAD_STALL_FAST_FAIL_S = network_profile.UPLOAD_READY_FALLBACK_SECONDS
 MIN_UPLOAD_STALL_FAST_FAIL_S = 0.5
 MAX_UPLOAD_STALL_FAST_FAIL_S = 120.0
 DEFAULT_PASTE_CHUNK_BYTES = 16384
+DROPZONE_MAX_BYTES = gemini_dom_js.DROPZONE_MAX_BYTES
+DROPZONE_CHUNK_B64_CHARS = gemini_dom_js.DROPZONE_CHUNK_B64_CHARS
+
+
+def _dropzone_upload_enabled() -> bool:
+    return os.environ.get("AGY_ENABLE_DROPZONE_UPLOAD", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 CIRCUIT_BREAKER_COOLDOWN_SECONDS = 30.0
 CIRCUIT_BREAKER_DECAY_SECONDS = 900.0
@@ -168,8 +180,29 @@ EXTRACT_RESPONSE_MARKDOWN_JS = r"""
     return BARE_SENTINEL_RE.test(t);
   }
 
+  function isExplicitlyHidden(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.hidden === true) return true;
+    if (node.hasAttribute && node.hasAttribute("hidden")) return true;
+    if (node.getAttribute && String(node.getAttribute("aria-hidden") || "").trim().toLowerCase() === "true") {
+      return true;
+    }
+    if (typeof node.matches === "function" && node.matches('.cdk-visually-hidden, [class*="screen-reader"]')) {
+      return true;
+    }
+    const cs = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
+    if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")) {
+      return true;
+    }
+    if (node.style && (node.style.display === "none" || node.style.visibility === "hidden" || node.style.visibility === "collapse")) {
+      return true;
+    }
+    return false;
+  }
+
   function isThinkingOrChrome(node) {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+    if (isExplicitlyHidden(node)) return true;
     const tag = node.tagName.toLowerCase();
     if (
       tag === "script" ||
@@ -898,6 +931,8 @@ class StreamSettleSnapshot:
         last_growth_at: Optional[float],
         grace_entered: bool,
         grace_stop_gone_at: Optional[float],
+        possible_truncation: bool = False,
+        stall_recovered: int = 0,
     ) -> None:
         self.ack = ack
         self.settled = settled
@@ -908,12 +943,15 @@ class StreamSettleSnapshot:
         self.last_growth_at = last_growth_at
         self.grace_entered = grace_entered
         self.grace_stop_gone_at = grace_stop_gone_at
+        self.possible_truncation = possible_truncation
+        self.stall_recovered = stall_recovered
 
     def __repr__(self) -> str:
         return (
             f"StreamSettleSnapshot(ack={self.ack!r}, settled={self.settled!r}, "
             f"stable_hits={self.stable_hits!r}, stable_span_s={self.stable_span_s!r}, "
-            f"has_content={self.has_content!r})"
+            f"has_content={self.has_content!r}, possible_truncation={self.possible_truncation!r}, "
+            f"stall_recovered={self.stall_recovered!r})"
         )
 
     def __eq__(self, other: object) -> bool:
@@ -931,10 +969,12 @@ class StreamSettleTracker:
         baseline_count: int = 0,
         min_stable_hits: int = 3,
         min_stable_span_s: float = 2.0,
+        fence_stall_span_s: float = 8.0,
     ) -> None:
         self.baseline_count = max(0, int(baseline_count))
         self.min_stable_hits = max(1, int(min_stable_hits))
         self.min_stable_span_s = max(0.0, float(min_stable_span_s))
+        self.fence_stall_span_s = max(self.min_stable_span_s, float(fence_stall_span_s))
         self.ack = False
         self.settled = False
         self.stable_hits = 0
@@ -947,6 +987,9 @@ class StreamSettleTracker:
         self.grace_stop_gone_at: Optional[float] = None
         self._stable_since: Optional[float] = None
         self._last_sig: str = ""
+        self._fence_stall_open = False
+        self.stall_recovered = 0
+        self.possible_truncation = False
 
     def update(
         self,
@@ -959,6 +1002,7 @@ class StreamSettleTracker:
         now: Optional[float] = None,
         require_img: bool = False,
         sig_override: Optional[str] = None,
+        unclosed_fence: Optional[bool] = None,
     ) -> StreamSettleSnapshot:
         t_now = time.monotonic() if now is None else float(now)
         norm = normalize_stream_text(text)
@@ -986,7 +1030,19 @@ class StreamSettleTracker:
         elif self.grace_entered and self.grace_stop_gone_at is None:
             self.grace_stop_gone_at = t_now
 
+        if unclosed_fence is not None:
+            odd_fence = bool(unclosed_fence)
+        else:
+            odd_fence = (len(re.findall(r"(?m)^[ \t]*`{3,}", clean_text)) % 2) == 1
+
         if self.ack and not stop_visible and not has_spinner and has_content:
+            if odd_fence:
+                self._fence_stall_open = True
+            else:
+                if self._fence_stall_open:
+                    self.stall_recovered += 1
+                    self._fence_stall_open = False
+                self.possible_truncation = False
             sig = sig_override if sig_override is not None else f"{cur_len}:{imgs}:{clean_text}"
             if sig == self._last_sig and self._stable_since is not None:
                 self.stable_hits += 1
@@ -996,11 +1052,18 @@ class StreamSettleTracker:
                 self.stable_hits = 1
                 self._stable_since = t_now
                 self.stable_span_s = 0.0
+            eff_span_s = self.fence_stall_span_s if odd_fence else self.min_stable_span_s
             self.settled = (
                 self.stable_hits >= self.min_stable_hits
-                and self.stable_span_s >= self.min_stable_span_s
+                and self.stable_span_s >= eff_span_s
             )
+            if self.settled and odd_fence:
+                self.possible_truncation = True
         else:
+            if not odd_fence and has_content and self._fence_stall_open:
+                self.stall_recovered += 1
+                self._fence_stall_open = False
+                self.possible_truncation = False
             self._last_sig = ""
             self.stable_hits = 0
             self._stable_since = None
@@ -1017,6 +1080,8 @@ class StreamSettleTracker:
             last_growth_at=self.last_growth_at,
             grace_entered=self.grace_entered,
             grace_stop_gone_at=self.grace_stop_gone_at,
+            possible_truncation=self.possible_truncation,
+            stall_recovered=self.stall_recovered,
         )
 
 
@@ -1042,12 +1107,38 @@ STREAM_SETTLE_TRACKER_JS = r"""
     return BARE_SENTINEL_RE.test(norm);
   }
 
+  function isExplicitlyHidden(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.hidden === true) return true;
+    if (node.hasAttribute && node.hasAttribute("hidden")) return true;
+    if (node.getAttribute && String(node.getAttribute("aria-hidden") || "").trim().toLowerCase() === "true") {
+      return true;
+    }
+    if (typeof node.matches === "function" && node.matches('.cdk-visually-hidden, [class*="screen-reader"]')) {
+      return true;
+    }
+    const cs = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
+    if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")) {
+      return true;
+    }
+    if (node.style && (node.style.display === "none" || node.style.visibility === "hidden" || node.style.visibility === "collapse")) {
+      return true;
+    }
+    return false;
+  }
+
+  function hasUnclosedCodeFence(cleanText) {
+    const matches = String(cleanText || "").match(/^[ \t]*`{3,}/gm);
+    return Boolean(matches && (matches.length % 2 === 1));
+  }
+
   function extractCleanResponseText(root) {
     if (!root) return "";
     function walk(node) {
       if (!node) return "";
       if (node.nodeType === 3) return node.nodeValue || "";
       if (node.nodeType !== 1) return "";
+      if (isExplicitlyHidden(node)) return "";
       const tag = node.tagName ? node.tagName.toLowerCase() : "";
       if (
         tag === "script" ||
@@ -1095,6 +1186,7 @@ STREAM_SETTLE_TRACKER_JS = r"""
     const baselineCount = Math.max(0, Number(o.baselineCount || 0));
     const minStableHits = Math.max(1, Number(o.minStableHits || 3));
     const minStableSpanMs = Math.max(0, Number(o.minStableSpanMs !== undefined ? o.minStableSpanMs : 2000));
+    const fenceStallSpanMs = Math.max(minStableSpanMs, Number(o.fenceStallSpanMs !== undefined ? o.fenceStallSpanMs : 8000));
     const tracker = {
       ack: false,
       settled: false,
@@ -1107,6 +1199,9 @@ STREAM_SETTLE_TRACKER_JS = r"""
       lastGrowthAt: 0,
       graceEntered: false,
       graceStopGoneAt: 0,
+      fenceStallOpen: false,
+      stallRecovered: 0,
+      possibleTruncation: false,
       update: function (sample) {
         const p = sample || {};
         const now = Number(p.now !== undefined ? p.now : Date.now());
@@ -1139,7 +1234,17 @@ STREAM_SETTLE_TRACKER_JS = r"""
           tracker.graceStopGoneAt = now;
         }
 
+        const oddFence = p.unclosedFence !== undefined ? Boolean(p.unclosedFence) : hasUnclosedCodeFence(cleanText);
         if (tracker.ack && !stopVisible && !hasSpinner && hasContent) {
+          if (oddFence) {
+            tracker.fenceStallOpen = true;
+          } else {
+            if (tracker.fenceStallOpen) {
+              tracker.stallRecovered += 1;
+              tracker.fenceStallOpen = false;
+            }
+            tracker.possibleTruncation = false;
+          }
           const sig = p.sig !== undefined ? String(p.sig) : (curLen + ":" + imgCnt + ":" + svgCnt + ":" + cleanText);
           if (sig === tracker.lastSig && tracker.stableSince > 0) {
             tracker.stableHits += 1;
@@ -1150,8 +1255,17 @@ STREAM_SETTLE_TRACKER_JS = r"""
             tracker.stableSince = now;
             tracker.stableSpanMs = 0;
           }
-          tracker.settled = tracker.stableHits >= minStableHits && tracker.stableSpanMs >= minStableSpanMs;
+          const effSpanMs = oddFence ? fenceStallSpanMs : minStableSpanMs;
+          tracker.settled = tracker.stableHits >= minStableHits && tracker.stableSpanMs >= effSpanMs;
+          if (tracker.settled && oddFence) {
+            tracker.possibleTruncation = true;
+          }
         } else {
+          if (!oddFence && hasContent && tracker.fenceStallOpen) {
+            tracker.stallRecovered += 1;
+            tracker.fenceStallOpen = false;
+            tracker.possibleTruncation = false;
+          }
           tracker.lastSig = "";
           tracker.stableHits = 0;
           tracker.stableSince = 0;
@@ -1168,6 +1282,8 @@ STREAM_SETTLE_TRACKER_JS = r"""
           lastGrowthAt: tracker.lastGrowthAt,
           graceEntered: tracker.graceEntered,
           graceStopGoneAt: tracker.graceStopGoneAt,
+          possibleTruncation: tracker.possibleTruncation,
+          stallRecovered: tracker.stallRecovered,
         };
       },
     };
@@ -1177,6 +1293,8 @@ STREAM_SETTLE_TRACKER_JS = r"""
   return {
     normalizeThinkingText,
     isBareSentinel,
+    isExplicitlyHidden,
+    hasUnclosedCodeFence,
     extractCleanResponseText,
     createStreamSettleTracker,
   };
@@ -1686,6 +1804,36 @@ def discover_cdp_endpoint(
     return info
 
 
+_GEMINI_EXCLUDED_USAGE_RE = re.compile(r"^/(?:u/\d+/)?usage/?$", re.IGNORECASE)
+_GEMINI_ROUTE_CID_RE = re.compile(r"/app/([A-Za-z0-9_-]+)(?:/|$)")
+
+
+def _parse_gemini_route_parts(url: str) -> Tuple[str, str, Optional[str]]:
+    """Extract (path, canonical_account_id, conversation_id) ignoring query & hash."""
+    try:
+        path = urllib.parse.urlsplit(str(url or "").strip()).path or "/"
+    except ValueError:
+        path = "/"
+    m_acct = _GEMINI_USER_PREFIX_RE.match(path)
+    acct = m_acct.group(1).split("/")[-1] if m_acct else "0"
+    m_cid = _GEMINI_ROUTE_CID_RE.search(path)
+    cid = m_cid.group(1) if m_cid else None
+    return path, acct, cid
+
+
+def classify_gemini_url_transition(start_url: str, current_url: str) -> str:
+    """Classify URL transition as EXCLUDED_ROUTE | ACCOUNT_SWITCH | SAME_CONVERSATION | NAV_HIJACK."""
+    cur_path, cur_acct, cur_cid = _parse_gemini_route_parts(current_url)
+    if _GEMINI_EXCLUDED_USAGE_RE.match(cur_path):
+        return "EXCLUDED_ROUTE"
+    _start_path, start_acct, start_cid = _parse_gemini_route_parts(start_url)
+    if start_acct != cur_acct:
+        return "ACCOUNT_SWITCH"
+    if start_cid is None or start_cid == cur_cid:
+        return "SAME_CONVERSATION"
+    return "NAV_HIJACK"
+
+
 def infer_gemini_route(
     tab_urls: Sequence[str],
     explicit_url: Optional[str] = None,
@@ -1702,6 +1850,8 @@ def infer_gemini_route(
                 f"Explicit Gemini URL must use https://gemini.google.com (got: {raw_explicit})"
             )
         path = parsed.path or "/app"
+        if _GEMINI_EXCLUDED_USAGE_RE.match(path):
+            raise WebRelayError(f"Explicit Gemini URL points to excluded route: {raw_explicit}")
         m_prefix = _GEMINI_USER_PREFIX_RE.match(path)
         prefix = m_prefix.group(1) if m_prefix else ""
         if "/gem/" in path:
@@ -1723,6 +1873,8 @@ def infer_gemini_route(
         except ValueError:
             continue
         if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "gemini.google.com":
+            continue
+        if _GEMINI_EXCLUDED_USAGE_RE.match(parsed.path or ""):
             continue
         m = _GEMINI_APP_PATH_RE.match(parsed.path or "")
         if not m:
@@ -2923,7 +3075,108 @@ def _upload_playwright_attachments(
                 return True
         return False
 
-    def _ensure_upload_input() -> Tuple[Dict[str, Any], bool, bool]:
+    def _try_dropzone_and_paste(
+        file_idx: int,
+        upload_path: Path,
+        display_name: str,
+        expected_so_far: List[str],
+        baseline_cnt: int,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        if not _dropzone_upload_enabled():
+            return False, {"skipped": "disabled"}
+        try:
+            file_size = upload_path.stat().st_size
+        except OSError as exc:
+            return False, {"skipped": f"stat_error:{exc}"}
+        if file_size > DROPZONE_MAX_BYTES:
+            return False, {"skipped": "oversize", "size": file_size}
+
+        raw_bytes = upload_path.read_bytes()
+        b64_full = base64.b64encode(raw_bytes).decode("ascii")
+        mime_type = mimetypes.guess_type(display_name)[0] or "text/plain"
+        upload_key = f"pw_{file_idx}_{display_name}"
+        dz_src = gemini_dom_js.DROPZONE_UPLOAD_JS.strip()
+
+        pre_st = page.evaluate(
+            PROBE_UPLOAD_STATE_JS,
+            {
+                "previewSelectors": list(UPLOAD_PREVIEW_SELECTORS),
+                "errorSelectors": list(UPLOAD_ERROR_SELECTORS),
+                "expectedNames": expected_so_far,
+            },
+        )
+        eff_baseline = baseline_cnt
+        if isinstance(pre_st, dict):
+            eff_baseline = max(eff_baseline, int(pre_st.get("count") or 0))
+
+        def _poll_dz_settle(budget_s: float) -> Tuple[bool, Dict[str, Any]]:
+            dl = time.monotonic() + budget_s
+            last_probe: Dict[str, Any] = {}
+            while time.monotonic() <= dl:
+                st = page.evaluate(
+                    PROBE_UPLOAD_STATE_JS,
+                    {
+                        "previewSelectors": list(UPLOAD_PREVIEW_SELECTORS),
+                        "errorSelectors": list(UPLOAD_ERROR_SELECTORS),
+                        "expectedNames": expected_so_far,
+                    },
+                )
+                if isinstance(st, dict):
+                    last_probe = st
+                    if st.get("authError"):
+                        raise WebRelayAuthError(f"Web Gemini auth redirect during upload ({st['authError']})")
+                    if st.get("errorText"):
+                        raise WebRelayUploadError(f"Gemini attachment upload failed: {st['errorText']}")
+                    cnt = int(st.get("count") or 0)
+                    spins = int(st.get("visSpins") or 0)
+                    if cnt > eff_baseline and spins == 0:
+                        return True, st
+                time.sleep(0.15)
+            return False, last_probe
+
+        try:
+            for offset in range(0, max(1, len(b64_full)), DROPZONE_CHUNK_B64_CHARS):
+                chunk = b64_full[offset : offset + DROPZONE_CHUNK_B64_CHARS]
+                page.evaluate(
+                    "(a) => (" + dz_src + ")().appendChunk(a.key, a.chunk, a.reset)",
+                    {"key": upload_key, "chunk": chunk, "reset": offset == 0},
+                )
+
+            drop_res = page.evaluate(
+                "(a) => (" + dz_src + ")().dispatchDrop(a.key, a.name, a.mime)",
+                {"key": upload_key, "name": display_name, "mime": mime_type},
+            )
+            if isinstance(drop_res, dict) and drop_res.get("ok"):
+                ok_drop, st_drop = _poll_dz_settle(2.0)
+                if ok_drop:
+                    return True, st_drop
+
+            paste_res = page.evaluate(
+                "(a) => (" + dz_src + ")().dispatchPaste(a.key, a.name, a.mime)",
+                {"key": upload_key, "name": display_name, "mime": mime_type},
+            )
+            if isinstance(paste_res, dict) and paste_res.get("ok"):
+                ok_paste, st_paste = _poll_dz_settle(1.5)
+                if ok_paste:
+                    return True, st_paste
+
+            return False, {"drop": drop_res, "paste": paste_res}
+        finally:
+            try:
+                page.evaluate(
+                    "(a) => (" + dz_src + ")().clearCache(a.key)",
+                    {"key": upload_key},
+                )
+            except Exception:
+                # SAFETY: dropzone cache cleanup on finally is best-effort
+                pass
+
+    def _ensure_upload_input(
+        file_idx: int,
+        cur_spec: Dict[str, Any],
+        expected_so_far: List[str],
+        baseline_cnt: int,
+    ) -> Tuple[Dict[str, Any], bool, bool, Optional[Dict[str, Any]]]:
         step_menu_clicked = False
         inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
         if not isinstance(inp, dict) or not inp.get("found"):
@@ -2933,11 +3186,12 @@ def _upload_playwright_attachments(
                 time.sleep(0.35)
                 inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
             if not isinstance(inp, dict) or not inp.get("found"):
-                if _upload_via_file_chooser(Path(spec["upload_path"]), allow_menu_open=False):
+                if _upload_via_file_chooser(Path(cur_spec["upload_path"]), allow_menu_open=False):
                     return (
                         inp if isinstance(inp, dict) else {"found": False, "count": 0},
                         step_menu_clicked or True,
                         True,
+                        None,
                     )
                 deadline_inp = time.monotonic() + 3.0
                 while time.monotonic() < deadline_inp:
@@ -2949,20 +3203,35 @@ def _upload_playwright_attachments(
                     if isinstance(inp, dict) and inp.get("found"):
                         break
                 if (not isinstance(inp, dict) or not inp.get("found")) and clicked:
-                    if _upload_via_file_chooser(Path(spec["upload_path"]), allow_menu_open=True):
+                    if _upload_via_file_chooser(Path(cur_spec["upload_path"]), allow_menu_open=True):
                         return (
                             inp if isinstance(inp, dict) else {"found": False, "count": 0},
                             True,
                             True,
+                            None,
                         )
 
         if not isinstance(inp, dict) or not inp.get("found"):
+            dz_ok, dz_info = _try_dropzone_and_paste(
+                file_idx,
+                Path(cur_spec["upload_path"]),
+                str(cur_spec["display_name"]),
+                expected_so_far,
+                baseline_cnt,
+            )
+            if dz_ok:
+                return (
+                    inp if isinstance(inp, dict) else {"found": False, "count": 0},
+                    step_menu_clicked,
+                    False,
+                    dz_info,
+                )
             cnt = inp.get("count", 0) if isinstance(inp, dict) else 0
             raise WebRelayUploadError(
-                f"Could not locate compatible non-image file upload input (candidates={cnt}, menu_clicked={menu_clicked or step_menu_clicked}). "
+                f"Could not locate compatible non-image file upload input (candidates={cnt}, menu_clicked={menu_clicked or step_menu_clicked}, dropzone={dz_info}). "
                 "The task was not submitted."
             )
-        return inp, step_menu_clicked, False
+        return inp, step_menu_clicked, False, None
 
     menu_clicked = False
     all_expected = [str(s["display_name"]) for s in specs]
@@ -2971,8 +3240,16 @@ def _upload_playwright_attachments(
     stall_fast_fail_s = resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s)
 
     for file_idx, spec in enumerate(specs):
-        probe_inp, step_menu, uploaded_via_chooser = _ensure_upload_input()
+        probe_inp, step_menu, uploaded_via_chooser, dropzone_state = _ensure_upload_input(
+            file_idx,
+            spec,
+            all_expected[: file_idx + 1],
+            settled_count,
+        )
         menu_clicked = menu_clicked or step_menu
+        if dropzone_state is not None:
+            settled_count = int(dropzone_state.get("count") or max(settled_count + 1, file_idx + 1))
+            continue
         if not uploaded_via_chooser:
             # Upload sequentially one file per CDP setFileInputFiles call so single-file
             # Gemini <input type="file"> controls reliably mount every attachment chip.
@@ -3176,13 +3453,14 @@ def _insert_prompt_fast(page: Any, editor: Any, editor_selectors: Sequence[str],
 
 
 def _is_stop_button_visible(page: Any) -> bool:
-    stop_selectors = (
-        'button[aria-label*="Stop" i]',
-        'button[aria-label*="停止"]',
-        'button[data-test-id="stop-button"]',
-        ".stop-generating-button",
-    )
-    for sel in stop_selectors:
+    try:
+        dom_res = page.evaluate(gemini_dom_js.CHECK_STOP_ACTIVE_JS)
+        if isinstance(dom_res, bool):
+            return dom_res
+    except Exception as eval_exc:
+        # SAFETY: fall back to scoped Playwright locators only if evaluate fails
+        del eval_exc
+    for sel in gemini_dom_js.SCOPED_STOP_SELECTORS:
         try:
             if page.locator(sel).first.is_visible(timeout=150) is True:
                 return True
@@ -3290,12 +3568,7 @@ def relay_via_web_gemini(
         'div[contenteditable="true"]',
         "textarea",
     )
-    send_selectors = (
-        'button[aria-label*="Send" i]',
-        'button[aria-label*="发送"]',
-        'button[data-test-id="send-button"]',
-        "button.send-button",
-    )
+    send_selectors = gemini_dom_js.SCOPED_SEND_SELECTORS
     response_selectors = (
         "model-response .markdown",
         "message-content .markdown",
@@ -3395,28 +3668,42 @@ def relay_via_web_gemini(
                         initial_count = _count_response_elements(page, response_selectors)
 
                         sent = False
-                        for sel in send_selectors:
-                            btn = page.locator(sel).first
-                            try:
-                                if btn.is_visible(timeout=800) is True and btn.is_enabled(timeout=800) is True:
-                                    btn.click()
-                                    sent = True
-                                    break
-                            except Exception:
-                                continue
-                        if not sent:
-                            # Also support standard mocks where is_visible/is_enabled aren't explicitly set to True
+                        dom_click_res: Any = None
+                        try:
+                            dom_click_res = page.evaluate(gemini_dom_js.CLICK_SEND_BUTTON_JS)
+                        except Exception:
+                            dom_click_res = None
+                        if dom_click_res is True:
+                            sent = True
+                        elif not isinstance(dom_click_res, bool):
                             for sel in send_selectors:
                                 btn = page.locator(sel).first
                                 try:
-                                    if bool(btn.is_visible(timeout=500)) and bool(btn.is_enabled(timeout=500)):
+                                    if btn.is_visible(timeout=800) is True and btn.is_enabled(timeout=800) is True:
                                         btn.click()
                                         sent = True
                                         break
                                 except Exception:
                                     continue
+                            if not sent:
+                                # Also support standard mocks where is_visible/is_enabled aren't explicitly set to True
+                                for sel in send_selectors:
+                                    btn = page.locator(sel).first
+                                    try:
+                                        if bool(btn.is_visible(timeout=500)) and bool(btn.is_enabled(timeout=500)):
+                                            btn.click()
+                                            sent = True
+                                            break
+                                    except Exception:
+                                        continue
                         if not sent:
-                            page.keyboard.press("Enter")
+                            can_enter: Any = None
+                            try:
+                                can_enter = page.evaluate(gemini_dom_js.CAN_DISPATCH_ENTER_JS)
+                            except Exception:
+                                can_enter = None
+                            if can_enter is True or (not isinstance(can_enter, bool) and not _is_stop_button_visible(page)):
+                                page.keyboard.press("Enter")
 
                         base_timeout_s = max(15, int(timeout))
                         base_deadline = time.monotonic() + base_timeout_s
@@ -3921,6 +4208,11 @@ def _build_browser_harness_relay_script(
     legacy_single_tab = os.environ.get("AGY_BRIDGE_LEGACY_SINGLE_TAB") == "1"
     extract_fn_literal = json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip())
     stream_settle_js_literal = json.dumps(STREAM_SETTLE_TRACKER_JS.strip())
+    composer_dom_js_literal = json.dumps(gemini_dom_js.COMPOSER_CONTROLS_JS.strip())
+    stop_dom_js_literal = json.dumps(gemini_dom_js.STOP_CONTROLS_JS.strip())
+    dropzone_dom_js_literal = json.dumps(gemini_dom_js.DROPZONE_UPLOAD_JS.strip())
+    tag_turns_js_literal = json.dumps(gemini_dom_js.TAG_BASELINE_TURNS_JS.strip())
+    find_turn_js_literal = json.dumps(gemini_dom_js.FIND_ACTIVE_TURN_JS.strip())
     stream_settle_py_src = "\n".join([
         "_THINKING_TOGGLE_LINE_RE = re.compile(" + json.dumps(_THINKING_TOGGLE_LINE_RE.pattern) + ", re.IGNORECASE)",
         "_BARE_SENTINEL_RE = re.compile(" + json.dumps(_BARE_SENTINEL_RE.pattern) + ", re.IGNORECASE)",
@@ -4080,7 +4372,7 @@ def _s_upload(file_paths, selector='input[type="file"][data-agy-idx="0"]'):
         except Exception:
             pass"""
 
-    template = r"""import base64, json, os, re, time
+    template = r"""import base64, json, mimetypes, os, re, time
 from typing import Optional
 
 __STREAM_SETTLE_PY_SRC__
@@ -4100,8 +4392,16 @@ EXTRACT_EVAL_TIMEOUT_S = max(30.0, min(90.0, float(TIMEOUT_S) * 0.25))
 UPLOAD_STALL_FAST_FAIL_S = __UPLOAD_STALL_FAST_FAIL_S__
 DEBUG_UPLOAD = __DEBUG_UPLOAD__
 SLOT_ID = __SLOT_ID__
+ENABLE_DROPZONE_UPLOAD = __ENABLE_DROPZONE_UPLOAD__
+DROPZONE_MAX_BYTES = __DROPZONE_MAX_BYTES__
+DROPZONE_CHUNK_B64_CHARS = __DROPZONE_CHUNK_B64_CHARS__
 EXTRACT_JS_FN = __EXTRACT_JS_FN__
 STREAM_SETTLE_JS_FN = __STREAM_SETTLE_JS_FN__
+COMPOSER_DOM_JS_FN = __COMPOSER_DOM_JS_FN__
+STOP_DOM_JS_FN = __STOP_DOM_JS_FN__
+DROPZONE_UPLOAD_JS_FN = __DROPZONE_UPLOAD_JS_FN__
+TAG_BASELINE_TURNS_JS_FN = __TAG_BASELINE_TURNS_JS_FN__
+FIND_ACTIVE_TURN_JS_FN = __FIND_ACTIVE_TURN_JS_FN__
 OPEN_MENU_JS_FN = __OPEN_MENU_JS_FN__
 CLICK_ITEM_JS_FN = __CLICK_ITEM_JS_FN__
 SCORE_INPUT_JS_FN = __SCORE_INPUT_JS_FN__
@@ -4661,18 +4961,105 @@ def _upload_attachments(file_paths):
             )
         return probe_inp
 
+    def _try_dropzone_and_paste(file_idx, fp, expected_so_far, baseline_cnt):
+        if not ENABLE_DROPZONE_UPLOAD:
+            return False, {"skipped": "disabled"}
+        try:
+            file_size = os.path.getsize(fp)
+        except OSError as exc:
+            return False, {"skipped": f"stat_error:{exc}"}
+        if file_size > DROPZONE_MAX_BYTES:
+            return False, {"skipped": "oversize", "size": file_size}
+
+        with open(fp, "rb") as fh:
+            b64_full = base64.b64encode(fh.read()).decode("ascii")
+        display_name = os.path.basename(fp)
+        mime_type = mimetypes.guess_type(display_name)[0] or "text/plain"
+        upload_key = f"bh_{file_idx}_{display_name}"
+        probe_arg = json.dumps({
+            "previewSelectors": UPLOAD_PREVIEW_SELECTORS,
+            "errorSelectors": UPLOAD_ERROR_SELECTORS,
+            "expectedNames": expected_so_far,
+        })
+        probe_expr = "(" + PROBE_UPLOAD_JS_FN + ")(" + probe_arg + ")"
+        pre_st = _s_js(probe_expr)
+        eff_baseline = baseline_cnt
+        if isinstance(pre_st, dict):
+            eff_baseline = max(eff_baseline, int(pre_st.get("count") or 0))
+
+        def _poll_dz(budget_s):
+            dl = time.monotonic() + budget_s
+            last_probe = {}
+            while time.monotonic() <= dl:
+                st = _s_js(probe_expr)
+                if isinstance(st, dict):
+                    last_probe = st
+                    if st.get("authError"):
+                        raise RuntimeError("AUTH_ERROR:" + str(st.get("authError")))
+                    if st.get("errorText"):
+                        raise RuntimeError("UPLOAD_ERROR:Gemini attachment upload failed: " + str(st.get("errorText")))
+                    cnt = int(st.get("count") or 0)
+                    spins = int(st.get("visSpins") or 0)
+                    if cnt > eff_baseline and spins == 0:
+                        return True, st
+                wait(0.15)
+            return False, last_probe
+
+        try:
+            for offset in range(0, max(1, len(b64_full)), DROPZONE_CHUNK_B64_CHARS):
+                chunk = b64_full[offset : offset + DROPZONE_CHUNK_B64_CHARS]
+                _s_js(
+                    "(" + DROPZONE_UPLOAD_JS_FN + ")().appendChunk("
+                    + json.dumps(upload_key) + "," + json.dumps(chunk) + "," + ("true" if offset == 0 else "false")
+                    + ")"
+                )
+            drop_res = _s_js(
+                "(" + DROPZONE_UPLOAD_JS_FN + ")().dispatchDrop("
+                + json.dumps(upload_key) + "," + json.dumps(display_name) + "," + json.dumps(mime_type)
+                + ")"
+            )
+            if isinstance(drop_res, dict) and drop_res.get("ok"):
+                ok_d, st_d = _poll_dz(2.0)
+                if ok_d:
+                    return True, st_d
+
+            paste_res = _s_js(
+                "(" + DROPZONE_UPLOAD_JS_FN + ")().dispatchPaste("
+                + json.dumps(upload_key) + "," + json.dumps(display_name) + "," + json.dumps(mime_type)
+                + ")"
+            )
+            if isinstance(paste_res, dict) and paste_res.get("ok"):
+                ok_p, st_p = _poll_dz(1.5)
+                if ok_p:
+                    return True, st_p
+            return False, {"drop": drop_res, "paste": paste_res}
+        finally:
+            try:
+                _s_js("(" + DROPZONE_UPLOAD_JS_FN + ")().clearCache(" + json.dumps(upload_key) + ")")
+            except Exception:
+                pass
+
     all_expected = [p.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] for p in file_paths]
     settled_count = 0
 
     for file_idx, fp in enumerate(file_paths):
-        probe_inp = _ensure_upload_input()
+        expected_so_far = all_expected[: file_idx + 1]
+        try:
+            probe_inp = _ensure_upload_input()
+        except RuntimeError as exc_mount:
+            if "UPLOAD_ERROR:Could not mount compatible" not in str(exc_mount):
+                raise
+            dz_ok, dz_st = _try_dropzone_and_paste(file_idx, fp, expected_so_far, settled_count)
+            if dz_ok:
+                settled_count = int(dz_st.get("count") or max(settled_count + 1, file_idx + 1))
+                continue
+            raise RuntimeError(f"{exc_mount} [dropzone={dz_st}]") from exc_mount
         _s_upload([fp])
         _s_js('''(() => {
           const pane = document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role="menu"]');
           if (pane) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
         })()''')
 
-        expected_so_far = all_expected[: file_idx + 1]
         target_count = max(settled_count + 1, file_idx + 1)
         probe_arg = json.dumps({
             "previewSelectors": UPLOAD_PREVIEW_SELECTORS,
@@ -4803,17 +5190,11 @@ def _insert_and_send(text):
                 raise RuntimeError(f"Prompt injection truncated or missing EOF canary ({canary}); refusing to click Send.")
     wait(0.2)
     initial_count = int(_s_js("document.querySelectorAll('model-response').length") or 0)
-    _s_js('''(() => {
-      const sels = ['button[aria-label*="Send message" i]', 'button[aria-label*="Send" i]', 'button[aria-label*="发送"]', 'button[data-test-id="send-button"]', 'button.send-button'];
-      for (const s of sels) {
-        const b = document.querySelector(s);
-        if (b && !b.disabled) {
-          const r = b.getBoundingClientRect();
-          if (r.width > 0 && r.height > 0) { b.click(); return true; }
-        }
-      }
-      return false;
-    })()''')
+    try:
+        _s_js("(" + TAG_BASELINE_TURNS_JS_FN + ")({selectors: ['model-response']})")
+    except Exception:
+        pass
+    _s_js("(" + COMPOSER_DOM_JS_FN + ")().clickSendButton()")
     dl_sub = time.monotonic() + 5.0
     submitted = False
     while time.monotonic() < dl_sub:
@@ -4822,7 +5203,8 @@ def _insert_and_send(text):
             "const box = document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], textarea');"
             "const empty = !box || !((box.innerText || box.value || '').trim());"
             "const cnt = document.querySelectorAll('model-response').length;"
-            "const stop = !!document.querySelector('button[aria-label*=\"Stop\" i], button[aria-label*=\"停止\"], button[data-test-id=\"stop-button\"]');"
+            "const domMod = (" + STOP_DOM_JS_FN + ")();"
+            "const stop = Boolean(domMod.isStopActive());"
             "return empty || cnt > " + str(initial_count) + " || stop;"
             "})()"
         )
@@ -4831,8 +5213,9 @@ def _insert_and_send(text):
             break
         wait(0.3)
     if not submitted:
-        _s_dispatch_key('rich-textarea div[role="textbox"]', 'Enter', 'keydown')
-        wait(0.5)
+        if _s_js("(" + COMPOSER_DOM_JS_FN + ")().canDispatchEnter()"):
+            _s_dispatch_key('rich-textarea div[role="textbox"]', 'Enter', 'keydown')
+            wait(0.5)
     return initial_count
 
 def _save_generated_assets(min_idx, out_dir):
@@ -5045,6 +5428,8 @@ __TAB_OPEN_BLOCK__
             mid_stream_timeout = False
             captured_chat_url = ""
             consecutive_eval_timeouts = 0
+            active_turn_idx = None
+            last_snap = None
             while True:
                 now = time.monotonic()
                 eff_now = now + virtual_sleep_offset
@@ -5064,16 +5449,22 @@ __TAB_OPEN_BLOCK__
                 probe_expr = (
                     "(() => {"
                     "const settleMod = (" + STREAM_SETTLE_JS_FN + ")();"
+                    "const domMod = (" + STOP_DOM_JS_FN + ")();"
+                    "const findTurnFn = (" + FIND_ACTIVE_TURN_JS_FN + ");"
                     "const nodes = document.querySelectorAll('model-response');"
-                    "const stopBtns = Array.from(document.querySelectorAll('button[aria-label*=\"Stop\" i], button[aria-label*=\"停止\"], button[data-test-id=\"stop-button\"], .stop-generating-button'));"
-                    "const stopActive = stopBtns.some(b => { const r = b.getBoundingClientRect(); const s = getComputedStyle(b); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });"
+                    "const stopActive = Boolean(domMod.isStopActive());"
                     "const spinners = Array.from(document.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator'));"
                     "const hasSpinner = spinners.some(sp => { const r = sp.getBoundingClientRect(); const s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });"
-                    "let err = false; let sig = ''; let len = 0; let imgCnt = 0; let svgCnt = 0; let normText = '';"
-                    "if (nodes.length > " + str(initial_count) + ") {"
-                    "  const latest = nodes[nodes.length - 1];"
-                    "  normText = settleMod.extractCleanResponseText(latest);"
-                    "  len = normText.length;"
+                    "const activeTurn = findTurnFn({selectors: ['model-response']});"
+                    "const hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== 'no_baseline');"
+                    "const latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > " + str(initial_count) + " ? nodes[nodes.length - 1] : null);"
+                    "const activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1;"
+                    "const effCount = latest ? Math.max(nodes.length, " + str(initial_count) + " + 1) : nodes.length;"
+                    "let err = false; let sig = ''; let len = 0; let imgCnt = 0; let svgCnt = 0; let unclosedFence = false;"
+                    "if (latest) {"
+                    "  const cleanText = settleMod.extractCleanResponseText(latest);"
+                    "  len = cleanText.length;"
+                    "  unclosedFence = settleMod.hasUnclosedCodeFence(cleanText);"
                     "  imgCnt = Array.from(latest.querySelectorAll('img')).filter(im => {"
                     "    const r = im.getBoundingClientRect();"
                     "    const w = im.naturalWidth || r.width || 0;"
@@ -5081,15 +5472,15 @@ __TAB_OPEN_BLOCK__
                     "    return w >= 150 && h >= 100;"
                     "  }).length;"
                     "  svgCnt = Array.from(latest.querySelectorAll('svg[viewBox]')).filter(sv => !sv.closest('button, mat-icon, model-thoughts, .thoughts-container')).length;"
-                    "  sig = len + ':' + imgCnt + ':' + svgCnt + ':' + normText.slice(-80);"
+                    "  sig = len + ':' + imgCnt + ':' + svgCnt + ':' + cleanText.slice(-80);"
                     "  const _tc = (latest.textContent || '');"
                     "  const rawT = _tc.length < 600 ? _tc.trim() : '';"
                     "  const low = rawT.toLowerCase();"
-                    "  if (rawT.length > 0 && rawT.length < 280 && (low.includes('sorry, something went wrong') || low.includes('i encountered an error doing what you asked') || low.includes('could you try again'))) err = true;"
+                    "  if (rawT.length > 0 && rawT.length < 280 && (low.includes('sorry, something went wrong') || low.includes('i encountered an error doing what you asked') || low.includes('could you try again') || low.includes(\"i'm having a hard time fulfilling your request\"))) err = true;"
                     "}"
                     "const alerts = Array.from(document.querySelectorAll('[role=\"alert\"], .error-message'));"
-                    "for (const a of alerts) { const r = a.getBoundingClientRect(); const at = (a.innerText || '').toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes('sorry, something went wrong') || at.includes('encountered an error'))) err = true; }"
-                    "return {count: nodes.length, stopActive, hasSpinner, err, len, imgCnt, svgCnt, normText, sig, href: (location.href || '')};"
+                    "for (const a of alerts) { const r = a.getBoundingClientRect(); const at = (a.innerText || '').toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes('sorry, something went wrong') || at.includes('encountered an error') || at.includes('hard time fulfilling'))) err = true; }"
+                    "return {count: effCount, activeIdx, stopActive, hasSpinner, err, len, imgCnt, svgCnt, sig, unclosedFence, href: (location.href || '')};"
                     "})()"
                 )
                 try:
@@ -5117,11 +5508,19 @@ __TAB_OPEN_BLOCK__
                 cur_img_cnt = int(probe.get("imgCnt") or 0)
                 cur_svg_cnt = int(probe.get("svgCnt") or 0)
                 cur_sig = str(probe.get("sig") or "")
+                raw_active_idx = probe.get("activeIdx")
+                if isinstance(raw_active_idx, int) and raw_active_idx >= 0:
+                    active_turn_idx = raw_active_idx
                 cur_norm = probe.get("normText")
                 if isinstance(cur_norm, str):
                     tracker_text = cur_norm if cur_norm else ("[svg]" if cur_svg_cnt > 0 else "")
                 else:
                     tracker_text = cur_sig if cur_sig else ("x" * cur_len if cur_len > 0 else "")
+                unclosed_arg = (
+                    bool(probe["unclosedFence"])
+                    if "unclosedFence" in probe
+                    else (None if isinstance(cur_norm, str) else False)
+                )
                 require_img_now = TOOL_MODE == "create_image" and time.monotonic() < img_wait_deadline
                 snap = tracker.update(
                     text=tracker_text,
@@ -5132,7 +5531,9 @@ __TAB_OPEN_BLOCK__
                     now=eff_now,
                     require_img=require_img_now,
                     sig_override=cur_sig or None,
+                    unclosed_fence=unclosed_arg,
                 )
+                last_snap = snap
                 if snap.settled:
                     settled = True
                     break
@@ -5142,21 +5543,15 @@ __TAB_OPEN_BLOCK__
                 if (t_after - t_before) < 0.05:
                     virtual_sleep_offset += 0.8
             if not upstream_error and not settled:
-                stop_now = _s_js('''(() => {
-                  const stopBtns = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], .stop-generating-button'));
-                  return stopBtns.some(b => {
-                    const r = b.getBoundingClientRect();
-                    const s = getComputedStyle(b);
-                    return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
-                  });
-                })()''')
+                stop_now = _s_js("(" + STOP_DOM_JS_FN + ")().isStopActive()")
                 mid_stream_timeout = True
                 mid_stream_stop_active = bool(stop_now)
             else:
                 mid_stream_stop_active = False
 
             def _extract_current_md():
-                extract_arg = json.dumps({"selectors": RESPONSE_SELECTORS, "minIndex": initial_count})
+                eff_min_idx = active_turn_idx if (isinstance(active_turn_idx, int) and active_turn_idx >= 0) else initial_count
+                extract_arg = json.dumps({"selectors": RESPONSE_SELECTORS, "minIndex": eff_min_idx})
                 extract_expr = "(() => { const fn = (" + EXTRACT_JS_FN + "); const md = fn(" + extract_arg + ") || ''; window.__agyResp = md; return md.length; })()"
                 total_len = int(_s_js(extract_expr, _response_timeout=EXTRACT_EVAL_TIMEOUT_S) or 0)
                 if total_len <= 0:
@@ -5249,6 +5644,8 @@ __TAB_OPEN_BLOCK__
                 "gemini_account_prefix": account_prefix,
                 "chat_url": chat_url,
                 "saved_assets": saved_assets,
+                "possible_truncation": bool(getattr(last_snap, "possible_truncation", False)),
+                "stall_recovered": int(getattr(last_snap, "stall_recovered", 0)),
             }
             if model_diag.get("picker_items_seen"):
                 final_result["picker_items_seen"] = model_diag["picker_items_seen"]
@@ -5289,8 +5686,16 @@ __TAB_CLOSE_BLOCK__
         "__UPLOAD_STALL_FAST_FAIL_S__": str(float(resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s))),
         "__DEBUG_UPLOAD__": "True" if debug_upload else "False",
         "__SLOT_ID__": str(int(max(0, int(slot_id)))),
+        "__ENABLE_DROPZONE_UPLOAD__": "True" if _dropzone_upload_enabled() else "False",
+        "__DROPZONE_MAX_BYTES__": str(DROPZONE_MAX_BYTES),
+        "__DROPZONE_CHUNK_B64_CHARS__": str(DROPZONE_CHUNK_B64_CHARS),
         "__EXTRACT_JS_FN__": extract_fn_literal,
         "__STREAM_SETTLE_JS_FN__": stream_settle_js_literal,
+        "__COMPOSER_DOM_JS_FN__": composer_dom_js_literal,
+        "__STOP_DOM_JS_FN__": stop_dom_js_literal,
+        "__DROPZONE_UPLOAD_JS_FN__": dropzone_dom_js_literal,
+        "__TAG_BASELINE_TURNS_JS_FN__": tag_turns_js_literal,
+        "__FIND_ACTIVE_TURN_JS_FN__": find_turn_js_literal,
         "__STREAM_SETTLE_PY_SRC__": stream_settle_py_src,
         "__OPEN_MENU_JS_FN__": open_menu_fn_literal,
         "__CLICK_ITEM_JS_FN__": click_item_fn_literal,
@@ -6283,6 +6688,10 @@ def relay_via_browser_harness(
         }
         if account_index is not None:
             harness_out["account_index"] = account_index
+        if "possible_truncation" in parsed:
+            harness_out["possible_truncation"] = bool(parsed["possible_truncation"])
+        if "stall_recovered" in parsed:
+            harness_out["stall_recovered"] = int(parsed["stall_recovered"] or 0)
         if parsed.get("picker_items_seen"):
             harness_out["picker_items_seen"] = parsed["picker_items_seen"]
         if parsed.get("model_select_attempts") is not None:
@@ -6349,8 +6758,15 @@ const UPLOAD_TIMEOUT_S = __UPLOAD_TIMEOUT_S__;
 const UPLOAD_STALL_FAST_FAIL_S = __UPLOAD_STALL_FAST_FAIL_S__;
 const DEBUG_UPLOAD = __DEBUG_UPLOAD__;
 const TOOL_MODE = __TOOL_MODE__;
+const ENABLE_DROPZONE_UPLOAD = __ENABLE_DROPZONE_UPLOAD__;
+const DROPZONE_MAX_BYTES = __DROPZONE_MAX_BYTES__;
+const DROPZONE_CHUNK_B64_CHARS = __DROPZONE_CHUNK_B64_CHARS__;
 const EXTRACT_JS_SRC = __EXTRACT_JS_SRC__;
 const STREAM_SETTLE_JS_SRC = __STREAM_SETTLE_JS_SRC__;
+const COMPOSER_DOM_JS_SRC = __COMPOSER_DOM_JS_SRC__;
+const DROPZONE_JS_SRC = __DROPZONE_JS_SRC__;
+const TAG_BASELINE_TURNS_JS_SRC = __TAG_BASELINE_TURNS_JS_SRC__;
+const FIND_ACTIVE_TURN_JS_SRC = __FIND_ACTIVE_TURN_JS_SRC__;
 const INSERT_JS_SRC = __INSERT_JS_SRC__;
 const OPEN_MENU_JS_SRC = __OPEN_MENU_JS_SRC__;
 const CLICK_ITEM_JS_SRC = __CLICK_ITEM_JS_SRC__;
@@ -7059,9 +7475,139 @@ async function uploadAttachments(page, filePaths) {
     return { settled: Boolean(lastRes.settled), stalled: stalledFastFail, state: st };
   }
 
+  async function tryDropzoneAndPaste(fileIdx, fp, expectedSoFar, baselineCount) {
+    if (!ENABLE_DROPZONE_UPLOAD) return { ok: false, info: { skipped: "disabled" } };
+    let fileSize = 0;
+    try {
+      fileSize = fs.statSync(fp).size;
+    } catch (e) {
+      return { ok: false, info: { skipped: "stat_error:" + String(e) } };
+    }
+    if (fileSize > DROPZONE_MAX_BYTES) {
+      return { ok: false, info: { skipped: "oversize", size: fileSize } };
+    }
+    const b64Full = fs.readFileSync(fp).toString("base64");
+    const displayName = path.basename(String(fp));
+    const ext = path.extname(displayName).toLowerCase();
+    const mimeMap = {
+      ".txt": "text/plain",
+      ".md": "text/markdown",
+      ".json": "application/json",
+      ".py": "text/x-python",
+      ".js": "application/javascript",
+      ".ts": "text/plain",
+      ".csv": "text/csv",
+      ".pdf": "application/pdf",
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".webp": "image/webp",
+    };
+    const mimeType = mimeMap[ext] || "text/plain";
+    const uploadKey = "ego_" + fileIdx + "_" + displayName;
+
+    const probeOnce = async () =>
+      await page.evaluate(
+        ({ fnSrc, previewSelectors, errorSelectors, expected }) => {
+          const fn = eval("(" + fnSrc + ")");
+          return fn({ previewSelectors, errorSelectors, expectedNames: expected });
+        },
+        {
+          fnSrc: PROBE_UPLOAD_JS_SRC,
+          previewSelectors: UPLOAD_PREVIEW_SELECTORS,
+          errorSelectors: UPLOAD_ERROR_SELECTORS,
+          expected: expectedSoFar,
+        }
+      );
+
+    const preSt = await probeOnce();
+    let effBaseline = baselineCount;
+    if (preSt && typeof preSt === "object") {
+      effBaseline = Math.max(effBaseline, Number(preSt.count || 0));
+    }
+
+    const pollDz = async (budgetMs) => {
+      const dl = Date.now() + budgetMs;
+      let lastSt = {};
+      while (Date.now() <= dl) {
+        const st = await probeOnce();
+        if (st && typeof st === "object") {
+          lastSt = st;
+          if (st.authError) throw new Error("AUTH_ERROR:" + st.authError);
+          if (st.errorText) throw new Error("UPLOAD_ERROR:Gemini attachment upload failed: " + st.errorText);
+          const cnt = Number(st.count || 0);
+          const spins = Number(st.visSpins || 0);
+          if (cnt > effBaseline && spins === 0) {
+            return { settled: true, state: st };
+          }
+        }
+        await page.waitForTimeout(150);
+      }
+      return { settled: false, state: lastSt };
+    };
+
+    try {
+      for (let off = 0; off === 0 || off < b64Full.length; off += DROPZONE_CHUNK_B64_CHARS) {
+        const chunk = b64Full.slice(off, off + DROPZONE_CHUNK_B64_CHARS);
+        await page.evaluate(
+          ({ fnSrc, key, chunkStr, reset }) => {
+            const dz = eval("(" + fnSrc + ")")();
+            return dz.appendChunk(key, chunkStr, reset);
+          },
+          { fnSrc: DROPZONE_JS_SRC, key: uploadKey, chunkStr: chunk, reset: off === 0 }
+        );
+      }
+      const dropRes = await page.evaluate(
+        ({ fnSrc, key, name, mime }) => {
+          const dz = eval("(" + fnSrc + ")")();
+          return dz.dispatchDrop(key, name, mime);
+        },
+        { fnSrc: DROPZONE_JS_SRC, key: uploadKey, name: displayName, mime: mimeType }
+      );
+      if (dropRes && dropRes.ok) {
+        const dSettle = await pollDz(2000);
+        if (dSettle.settled) return { ok: true, state: dSettle.state };
+      }
+      const pasteRes = await page.evaluate(
+        ({ fnSrc, key, name, mime }) => {
+          const dz = eval("(" + fnSrc + ")")();
+          return dz.dispatchPaste(key, name, mime);
+        },
+        { fnSrc: DROPZONE_JS_SRC, key: uploadKey, name: displayName, mime: mimeType }
+      );
+      if (pasteRes && pasteRes.ok) {
+        const pSettle = await pollDz(1500);
+        if (pSettle.settled) return { ok: true, state: pSettle.state };
+      }
+      return { ok: false, info: { drop: dropRes, paste: pasteRes } };
+    } finally {
+      await page.evaluate(
+        ({ fnSrc, key }) => {
+          const dz = eval("(" + fnSrc + ")")();
+          return dz.clearCache(key);
+        },
+        { fnSrc: DROPZONE_JS_SRC, key: uploadKey }
+      ).catch(() => {});
+    }
+  }
+
   const allExpected = filePaths.map((p) => path.basename(String(p)));
-  const firstProbe = await ensureUploadInput();
-  if (filePaths.length > 1 && firstProbe.selectedMultiple) {
+  let settledCount = 0;
+  let firstProbe = null;
+  let firstHandledByDz = false;
+  try {
+    firstProbe = await ensureUploadInput();
+  } catch (errFirst) {
+    const msgFirst = String(errFirst && errFirst.message ? errFirst.message : errFirst);
+    if (!msgFirst.startsWith("UPLOAD_ERROR:Could not mount compatible")) throw errFirst;
+    const dz0 = await tryDropzoneAndPaste(0, filePaths[0], allExpected.slice(0, 1), 0);
+    if (!dz0.ok) {
+      throw new Error(msgFirst + " [dropzone=" + JSON.stringify(dz0.info || {}) + "]");
+    }
+    settledCount = Number((dz0.state && dz0.state.count) || 1);
+    firstHandledByDz = true;
+  }
+  if (filePaths.length > 1 && firstProbe && firstProbe.selectedMultiple) {
     await page.setInputFiles('input[type="file"][data-agy-idx="0"]', filePaths);
     await page.keyboard.press("Escape").catch(() => {});
     const deadline = Date.now() + Math.max(5, Number(UPLOAD_TIMEOUT_S) || 30) * 1000;
@@ -7085,13 +7631,31 @@ async function uploadAttachments(page, filePaths) {
     return;
   }
 
-  let settledCount = 0;
-  for (let fileIdx = 0; fileIdx < filePaths.length; fileIdx += 1) {
-    const probeInp = fileIdx === 0 ? firstProbe : await ensureUploadInput();
+  if (!firstHandledByDz) {
+    settledCount = 0;
+  }
+  for (let fileIdx = firstHandledByDz ? 1 : 0; fileIdx < filePaths.length; fileIdx += 1) {
+    const expectedSoFar = allExpected.slice(0, fileIdx + 1);
+    let probeInp = null;
+    if (fileIdx === 0 && firstProbe) {
+      probeInp = firstProbe;
+    } else {
+      try {
+        probeInp = await ensureUploadInput();
+      } catch (errStep) {
+        const msgStep = String(errStep && errStep.message ? errStep.message : errStep);
+        if (!msgStep.startsWith("UPLOAD_ERROR:Could not mount compatible")) throw errStep;
+        const dzStep = await tryDropzoneAndPaste(fileIdx, filePaths[fileIdx], expectedSoFar, settledCount);
+        if (!dzStep.ok) {
+          throw new Error(msgStep + " [dropzone=" + JSON.stringify(dzStep.info || {}) + "]");
+        }
+        settledCount = Number((dzStep.state && dzStep.state.count) || Math.max(settledCount + 1, fileIdx + 1));
+        continue;
+      }
+    }
     await page.setInputFiles('input[type="file"][data-agy-idx="0"]', [filePaths[fileIdx]]);
     await page.keyboard.press("Escape").catch(() => {});
 
-    const expectedSoFar = allExpected.slice(0, fileIdx + 1);
     const targetCount = Math.max(settledCount + 1, fileIdx + 1);
     const deadline = Date.now() + Math.max(5, Number(UPLOAD_TIMEOUT_S) || 30) * 1000;
     const res = await waitUploadChipSettle(expectedSoFar, targetCount, deadline);
@@ -7177,48 +7741,40 @@ async function insertAndSend(page, text) {
   }
   try {
     await page.waitForFunction(
-      () => {
-        const sels = [
-          'button[aria-label*="Send message" i]',
-          'button[aria-label*="Send" i]',
-          'button[aria-label*="发送"]',
-          'button[data-test-id="send-button"]',
-          "button.send-button",
-        ];
-        return sels.some((s) => {
-          const b = document.querySelector(s);
-          if (!b || b.disabled) return false;
-          const r = b.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        });
+      ({ domSrc }) => {
+        const domMod = eval("(" + domSrc + ")")();
+        return Boolean(domMod.findSendButton());
       },
-      null,
+      { domSrc: COMPOSER_DOM_JS_SRC },
       { timeout: 800, polling: 30 }
     );
   } catch (_e) {}
   const initialCount = await page.evaluate(() => document.querySelectorAll("model-response").length);
-  const clicked = await page.evaluate(() => {
-    const sels = [
-      'button[aria-label*="Send message" i]',
-      'button[aria-label*="Send" i]',
-      'button[aria-label*="发送"]',
-      'button[data-test-id="send-button"]',
-      "button.send-button",
-    ];
-    for (const s of sels) {
-      const b = document.querySelector(s);
-      if (b && !b.disabled) {
-        const r = b.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0) {
-          b.click();
-          return true;
-        }
-      }
-    }
-    return false;
-  });
+  await page.evaluate(
+    ({ fnSrc, selectors }) => {
+      const fn = eval("(" + fnSrc + ")");
+      return fn({ selectors });
+    },
+    { fnSrc: TAG_BASELINE_TURNS_JS_SRC, selectors: RESPONSE_SELECTORS }
+  ).catch(() => {});
+  const clicked = await page.evaluate(
+    ({ domSrc }) => {
+      const domMod = eval("(" + domSrc + ")")();
+      return domMod.clickSendButton();
+    },
+    { domSrc: COMPOSER_DOM_JS_SRC }
+  );
   if (!clicked) {
-    await page.keyboard.press("Enter");
+    const canEnter = await page.evaluate(
+      ({ domSrc }) => {
+        const domMod = eval("(" + domSrc + ")")();
+        return domMod.canDispatchEnter();
+      },
+      { domSrc: COMPOSER_DOM_JS_SRC }
+    );
+    if (canEnter) {
+      await page.keyboard.press("Enter");
+    }
   }
   return initialCount;
 }
@@ -7344,11 +7900,13 @@ async function gotoGemini(page, url) {
 
 async function waitResponseEventDriven(page, initialCount, tid, deadline, firstTokenDeadline, hasFallback, toolMode) {
   await page.evaluate(
-    ({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode, settleJsSrc }) => {
+    ({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode, settleJsSrc, domJsSrc, findTurnJsSrc }) => {
       if (window.__agyWaitState && typeof window.__agyWaitState.cleanup === "function") {
         window.__agyWaitState.cleanup();
       }
       const settleMod = eval("(" + settleJsSrc + ")")();
+      const domMod = eval("(" + domJsSrc + ")")();
+      const findTurnFn = eval("(" + findTurnJsSrc + ")");
       const tracker = settleMod.createStreamSettleTracker({
         baselineCount: minIdx,
         minStableHits: 3,
@@ -7370,6 +7928,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         debounceTimer: null,
         heartbeat: null,
         obs: null,
+        obsRoot: null,
         sample: null,
         cleanup: () => {
           if (state.debounceTimer) clearTimeout(state.debounceTimer);
@@ -7378,40 +7937,37 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
           state.debounceTimer = null;
           state.heartbeat = null;
           state.obs = null;
+          state.obsRoot = null;
         },
       };
 
       const sample = () => {
         const nodes = document.querySelectorAll("model-response");
-        const stopBtns = Array.from(
-          document.querySelectorAll(
-            'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], .stop-generating-button'
-          )
-        );
-        const stopActive = stopBtns.some((b) => {
-          const r = b.getBoundingClientRect();
-          const s = getComputedStyle(b);
-          return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
-        });
+        const stopActive = Boolean(domMod.isStopActive());
         const spinners = Array.from(document.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner'));
         const hasSpinner = spinners.some((sp) => {
           const r = sp.getBoundingClientRect();
           const s = getComputedStyle(sp);
           return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
         });
+        const activeTurn = findTurnFn({ selectors: ["model-response"] });
+        const hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== "no_baseline");
+        const latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > minIdx ? nodes[nodes.length - 1] : null);
+        const activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1;
+        const effCount = latest ? Math.max(nodes.length, minIdx + 1) : nodes.length;
         let err = false;
         let len = 0;
         let imgCnt = 0;
         let svgCnt = 0;
         let sig = "";
-        let text = "";
+        let unclosedFence = false;
         let hasHeader = false;
         let hasActions = false;
-        if (nodes.length > minIdx) {
-          const latest = nodes[nodes.length - 1];
-          text = settleMod.extractCleanResponseText(latest);
+        if (latest) {
+          const text = settleMod.extractCleanResponseText(latest);
           const t = (latest.innerText || latest.textContent || "").trim();
           len = text.length;
+          unclosedFence = settleMod.hasUnclosedCodeFence(text);
           imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length;
           svgCnt = Array.from(latest.querySelectorAll("svg[viewBox]")).filter(
             (sv) => !sv.closest("button, mat-icon, model-thoughts, .thoughts-container")
@@ -7434,7 +7990,8 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
             (low.includes("sorry, something went wrong") ||
               low.includes("something went wrong") ||
               low.includes("i encountered an error doing what you asked") ||
-              low.includes("could you try again"))
+              low.includes("could you try again") ||
+              low.includes("i'm having a hard time fulfilling your request"))
           ) {
             err = true;
           }
@@ -7443,9 +8000,9 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         for (const a of alerts) {
           const r = a.getBoundingClientRect();
           const at = (a.innerText || "").toLowerCase();
-          if (r.width > 0 && at.length < 280 && (at.includes("something went wrong") || at.includes("encountered an error"))) err = true;
+          if (r.width > 0 && at.length < 280 && (at.includes("something went wrong") || at.includes("encountered an error") || at.includes("hard time fulfilling"))) err = true;
         }
-        return { count: nodes.length, stopActive, err, len, imgCnt, svgCnt, text, sig, hasHeader, hasSpinner, hasActions };
+        return { count: effCount, activeIdx, stopActive, err, len, imgCnt, svgCnt, sig, unclosedFence, hasHeader, hasSpinner, hasActions };
       };
       state.sample = sample;
 
@@ -7460,8 +8017,25 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         }
       };
 
+      const resolveObsRoot = () =>
+        document.querySelector(".conversation-container, infinite-scroller, main") || document.body;
+
+      const attachObs = () => {
+        if (state.obs) state.obs.disconnect();
+        if (!state.obsRoot || !state.obsRoot.isConnected) {
+          state.obsRoot = resolveObsRoot();
+        }
+        if (state.obsRoot) {
+          state.obs = new MutationObserver(schedule);
+          state.obs.observe(state.obsRoot, { childList: true, subtree: true, characterData: true, attributes: false });
+        }
+      };
+
       const evaluateNow = () => {
         if (state.result) return;
+        if (!state.obsRoot || !state.obsRoot.isConnected) {
+          attachObs();
+        }
         const p = sample();
         state.lastProbe = p;
         const now = Date.now();
@@ -7475,7 +8049,6 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         }
         const quietMs = now - state.lastChangedAt;
         const snap = tracker.update({
-          text: p.text,
           count: p.count,
           stopActive: p.stopActive,
           hasSpinner: p.hasSpinner,
@@ -7483,6 +8056,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
           svgCnt: p.svgCnt,
           len: p.len,
           sig: p.sig,
+          unclosedFence: p.unclosedFence,
           now,
           requireImg: tMode === "create_image",
         });
@@ -7496,13 +8070,27 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
           return;
         }
         if (snap.settled) {
-          finish({ status: "done", reason: p.hasActions ? "action_bar" : "stream_settle", quiescenceRecovered: false, probe: p });
+          finish({
+            status: "done",
+            reason: p.hasActions ? "action_bar" : "stream_settle",
+            quiescenceRecovered: false,
+            possibleTruncation: Boolean(snap.possibleTruncation),
+            stallRecovered: Number(snap.stallRecovered || 0),
+            probe: p,
+          });
           return;
         }
         if (p.count > minIdx && !p.hasSpinner && snap.hasContent && (p.hasHeader || p.len >= 80)) {
           const fallbackQuietMs = p.hasHeader ? 5000 : 10000;
           if (quietMs >= fallbackQuietMs) {
-            finish({ status: "done", reason: "quiescence", quiescenceRecovered: true, probe: p });
+            finish({
+              status: "done",
+              reason: "quiescence",
+              quiescenceRecovered: true,
+              possibleTruncation: Boolean(tracker.possibleTruncation),
+              stallRecovered: Number(tracker.stallRecovered || 0),
+              probe: p,
+            });
             return;
           }
         }
@@ -7514,8 +8102,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         state.debounceTimer = setTimeout(evaluateNow, 100);
       };
 
-      state.obs = new MutationObserver(schedule);
-      state.obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+      attachObs();
       state.heartbeat = setInterval(evaluateNow, 250);
       window.__agyWaitState = state;
       evaluateNow();
@@ -7527,6 +8114,8 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
       canFallback: hasFallback,
       tMode: toolMode,
       settleJsSrc: STREAM_SETTLE_JS_SRC,
+      domJsSrc: COMPOSER_DOM_JS_SRC,
+      findTurnJsSrc: FIND_ACTIVE_TURN_JS_SRC,
     }
   );
 
@@ -7699,10 +8288,13 @@ try {
       if (waitOut.status === "upstream_error") {
         lastErr = "Upstream Gemini error on model " + pickedName;
       } else if (waitOut.status === "first_token_stall") {
-        await page.evaluate(() => {
-          const b = document.querySelector('button[aria-label*="Stop" i], button[data-test-id="stop-button"]');
-          if (b) b.click();
-        });
+        await page.evaluate(
+          ({ domSrc }) => {
+            const domMod = eval("(" + domSrc + ")")();
+            domMod.clickStopButton();
+          },
+          { domSrc: COMPOSER_DOM_JS_SRC }
+        );
         lastErr = "First-token stall on model " + pickedName + ", cascading to fallback";
       }
 
@@ -7754,15 +8346,16 @@ try {
         break;
       }
 
+      const extractMinIdx = (waitOut.probe && typeof waitOut.probe.activeIdx === "number" && waitOut.probe.activeIdx >= 0) ? waitOut.probe.activeIdx : initialCount;
       const tExtractStart = Date.now();
       const resultMd = await page.evaluate(
         ({ fnSrc, selectors, minIdx }) => {
           const fn = eval("(" + fnSrc + ")");
           return (fn({ selectors, minIndex: minIdx }) || "").trim();
         },
-        { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: initialCount }
+        { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: extractMinIdx }
       );
-      const savedAssets = await saveGeneratedAssets(page, initialCount, ASSETS_OUT_DIR);
+      const savedAssets = await saveGeneratedAssets(page, extractMinIdx, ASSETS_OUT_DIR);
       const tExtractEnd = Date.now();
       if (!resultMd && !savedAssets.length) {
         let chatUrl = "";
@@ -7800,6 +8393,8 @@ try {
         model_skipped: Boolean(skipped),
         wait_reason: String(waitOut.reason || ""),
         recovered_on_quiescence: quiescenceRecovered,
+        possible_truncation: Boolean(waitOut.possibleTruncation),
+        stall_recovered: Number(waitOut.stallRecovered || 0),
         latency_s: Math.round(((Date.now() - started) / 1000) * 1000) / 1000,
         timing_ms: {
           task_open_ms: tOpenEnd - started,
@@ -7853,8 +8448,15 @@ try {
         "__UPLOAD_STALL_FAST_FAIL_S__": str(float(resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s))),
         "__DEBUG_UPLOAD__": "true" if debug_upload else "false",
         "__TOOL_MODE__": json.dumps(tool_mode or ""),
+        "__ENABLE_DROPZONE_UPLOAD__": "true" if _dropzone_upload_enabled() else "false",
+        "__DROPZONE_MAX_BYTES__": str(DROPZONE_MAX_BYTES),
+        "__DROPZONE_CHUNK_B64_CHARS__": str(DROPZONE_CHUNK_B64_CHARS),
         "__EXTRACT_JS_SRC__": json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip()),
         "__STREAM_SETTLE_JS_SRC__": json.dumps(STREAM_SETTLE_TRACKER_JS.strip()),
+        "__COMPOSER_DOM_JS_SRC__": json.dumps(gemini_dom_js.COMPOSER_CONTROLS_JS.strip()),
+        "__DROPZONE_JS_SRC__": json.dumps(gemini_dom_js.DROPZONE_UPLOAD_JS.strip()),
+        "__TAG_BASELINE_TURNS_JS_SRC__": json.dumps(gemini_dom_js.TAG_BASELINE_TURNS_JS.strip()),
+        "__FIND_ACTIVE_TURN_JS_SRC__": json.dumps(gemini_dom_js.FIND_ACTIVE_TURN_JS.strip()),
         "__INSERT_JS_SRC__": json.dumps(INSERT_TEXT_JS.strip()),
         "__OPEN_MENU_JS_SRC__": json.dumps(OPEN_UPLOAD_MENU_JS.strip()),
         "__CLICK_ITEM_JS_SRC__": json.dumps(CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip()),
@@ -8020,6 +8622,10 @@ def relay_via_ego_browser(
         acct_idx = _extract_account_index(target_url)
         if acct_idx is not None:
             result["account_index"] = acct_idx
+        if "possible_truncation" in parsed:
+            result["possible_truncation"] = bool(parsed["possible_truncation"])
+        if "stall_recovered" in parsed:
+            result["stall_recovered"] = int(parsed["stall_recovered"] or 0)
         if parsed.get("picker_items_seen"):
             result["picker_items_seen"] = parsed["picker_items_seen"]
         if parsed.get("model_select_attempts") is not None:
