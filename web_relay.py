@@ -763,42 +763,25 @@ def _is_wsl_env() -> bool:
     return False
 
 
+from _bridge_util import _devtools_active_port_candidates as _shared_devtools_cands
+
+
 def _devtools_active_port_candidates(
     *,
     platform: Optional[str] = None,
     home_dir: Optional[Path] = None,
     wsl_users_root: Optional[Path] = None,
 ) -> List[Path]:
-    plat = platform or sys.platform
-    home = home_dir or Path(os.path.expanduser("~"))
-    if plat == "darwin":
-        app_support = home / "Library" / "Application Support"
-        return [
-            app_support / "Google" / "Chrome" / "DevToolsActivePort",
-            app_support / "Google" / "Chrome Canary" / "DevToolsActivePort",
-            app_support / "Chromium" / "DevToolsActivePort",
-            app_support / "BraveSoftware" / "Brave-Browser" / "DevToolsActivePort",
-        ]
-    cfg = home / ".config"
-    candidates: List[Path] = [
-        cfg / "google-chrome" / "DevToolsActivePort",
-        cfg / "chromium" / "DevToolsActivePort",
-        cfg / "BraveSoftware" / "Brave-Browser" / "DevToolsActivePort",
-        home / "snap" / "chromium" / "common" / "chromium" / "DevToolsActivePort",
+    eff_wsl = wsl_users_root if (wsl_users_root is not None or _is_wsl_env()) else Path("/nonexistent_wsl_root")
+    return [
+        Path(p)
+        for p in _shared_devtools_cands(
+            platform=platform,
+            home_dir=home_dir,
+            wsl_users_root=eff_wsl,
+            include_override=False,
+        )
     ]
-    users_root = wsl_users_root if wsl_users_root is not None else Path("/mnt/c/Users")
-    if (wsl_users_root is not None or _is_wsl_env()) and users_root.is_dir():
-        skip_names = {"public", "default", "default user", "all users"}
-        try:
-            for user_dir in sorted(users_root.iterdir()):
-                if not user_dir.is_dir() or user_dir.name.lower() in skip_names:
-                    continue
-                candidates.append(
-                    user_dir / "AppData" / "Local" / "Google" / "Chrome" / "User Data" / "DevToolsActivePort"
-                )
-        except OSError:
-            pass
-    return candidates
 
 
 def _resolve_active_port_file(active_port_file: Optional[Union[str, Path]] = None) -> Path:
@@ -1405,9 +1388,7 @@ def choose_file_input(candidates: Sequence[Dict[str, Any]]) -> int:
     return best_idx
 
 
-def _loopback_opener() -> urllib.request.OpenerDirector:
-    """Build urllib opener bypassing http_proxy/https_proxy for localhost CDP checks."""
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+from _bridge_util import _loopback_opener, _playwright_available
 
 
 @contextlib.contextmanager
@@ -1494,12 +1475,6 @@ def _find_chrome_binary() -> str:
     )
 
 
-def _playwright_available() -> bool:
-    try:
-        import playwright.sync_api  # noqa: F401
-        return True
-    except ImportError:
-        return False
 
 
 def _iter_chrome_processes() -> List[Tuple[int, List[str]]]:

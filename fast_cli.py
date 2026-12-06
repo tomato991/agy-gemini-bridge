@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _FAST_SUBCOMMANDS = frozenset({
-    "presets", "lint", "eval-context", "upgrade", "patch-apply",
+    "presets", "lint", "gc", "eval-context", "upgrade", "patch-apply",
     "factory", "land", "doctor", "setup", "pools", "guard",
 })
 
@@ -20,6 +20,7 @@ _FLAG_TRUE: Dict[str, Any] = {"action": "store_true", "default": False}
 _SIMPLE_ARGS: Dict[str, Tuple[Tuple[str, Dict[str, Any]], ...]] = {
     "presets": (("--json", _FLAG_TRUE),),
     "pools": (("--json", _FLAG_TRUE),),
+    "gc": (("--archive-days", {"type": float, "default": 7.0}), ("--compact-telemetry", _FLAG_TRUE), ("--dry-run", _FLAG_TRUE), ("--json", _FLAG_TRUE)),
     "upgrade": (("--dry-run", _FLAG_TRUE), ("--skip-pull", _FLAG_TRUE), ("--json", _FLAG_TRUE)),
     "patch-apply": (("patch_file", {}), ("--repo", {"default": "."}), ("--base", {"default": None}), ("--dry-run", _FLAG_TRUE), ("--json", _FLAG_TRUE)),
     "factory": (("--spec", {"required": True}), ("--repo", {"default": "."}), ("--dry-run", _FLAG_TRUE), ("--json", _FLAG_TRUE)),
@@ -68,7 +69,20 @@ def _cmd_pools(args: argparse.Namespace) -> Dict[str, Any]:
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         cfg = {}
     llm_url = str(cfg.get("local_llm_url") or pool_router.DEFAULT_LOCAL_LLM_URL)
-    local_ok, local_info = pool_router.probe_local_llm_cached(llm_url, ttl_s=float(cfg.get("local_llm_health_ttl_s") or 30.0))
+    fallbacks = cfg.get("local_llm_fallback_urls") or []
+    key_env = str(cfg.get("local_llm_api_key_env") or "").strip() or None
+    ttl_val = float(cfg.get("local_llm_health_ttl_s") or 30.0)
+    if (fallbacks or key_env) and hasattr(pool_router, "probe_local_llm_with_fallbacks"):
+        local_ok, local_info = pool_router.probe_local_llm_with_fallbacks(
+            llm_url,
+            fallback_urls=fallbacks if isinstance(fallbacks, (list, tuple)) else [],
+            api_key_env=key_env,
+            ttl_s=ttl_val,
+        )
+        if local_ok and local_info.get("llm_url"):
+            llm_url = str(local_info["llm_url"])
+    else:
+        local_ok, local_info = pool_router.probe_local_llm_cached(llm_url, ttl_s=ttl_val)
     web_accounts = pool_router.get_account_pool_status(root, cfg=cfg)
     api_ok, api_info = pool_router.check_http_api_available(cfg)
     harness_st: Dict[str, Any] = {}
@@ -84,6 +98,18 @@ def _cmd_pools(args: argparse.Namespace) -> Dict[str, Any]:
         "local_llm": {"healthy": bool(local_ok), "url": llm_url, "detail": local_info},
         "web_accounts": web_accounts, "http_api": {"available": bool(api_ok), **api_info}, "browser_harness": harness_st,
     }
+
+
+def _cmd_gc(args: argparse.Namespace) -> Dict[str, Any]:
+    from _bridge_util import gc_bridge_storage
+
+    raw_root = getattr(args, "bridge_root", None) or os.environ.get("AGY_GEMINI_BRIDGE_ROOT", "").strip() or os.environ.get("AGY_BRIDGE_ROOT", "").strip() or "~/.local/share/agy-gemini-bridge/bridge_work"
+    return gc_bridge_storage(
+        Path(raw_root).expanduser().resolve(),
+        archive_days=float(getattr(args, "archive_days", 7.0)),
+        compact_telemetry=bool(getattr(args, "compact_telemetry", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -117,6 +143,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             handler = _cmd_presets
         elif cmd == "pools":
             handler = _cmd_pools
+        elif cmd == "gc":
+            handler = _cmd_gc
         elif cmd == "upgrade":
             handler = importlib.import_module("upgrade_ops").cmd_upgrade
         elif cmd == "patch-apply":

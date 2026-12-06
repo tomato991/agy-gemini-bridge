@@ -8,7 +8,10 @@ dashboards strictly strip personal emails and local host paths (/home/, /public/
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import html
 import json
 import os
@@ -109,12 +112,17 @@ _LINE_SANITIZE_TRIGGERS = (
 )
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _local_today_str() -> str:
-    return datetime.now().astimezone().strftime("%Y-%m-%d")
+from _bridge_util import (
+    _atomic_write_json,
+    _atomic_write_text,
+    _fmt_int,
+    _local_today_str,
+    _resolve_funnel_max_archives,
+    _resolve_funnel_max_bytes,
+    _rotate_funnel_if_needed,
+    _utc_now_iso,
+    iter_jsonl as _iter_jsonl_stream,
+)
 
 
 def _strip_emojis(text: str) -> str:
@@ -190,57 +198,6 @@ def _needs_line_sanitize(raw_line: str) -> bool:
     return False
 
 
-def _resolve_funnel_max_bytes() -> int:
-    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_BYTES", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val > 0:
-                return val
-        except ValueError:
-            pass
-    return DEFAULT_FUNNEL_MAX_BYTES
-
-
-def _resolve_funnel_max_archives() -> int:
-    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_ARCHIVES", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val >= 1:
-                return val
-        except ValueError:
-            pass
-    return DEFAULT_FUNNEL_MAX_ARCHIVES
-
-
-def _rotate_funnel_if_needed(
-    funnel_path: Path,
-    max_bytes: int,
-    max_archives: Optional[int] = None,
-) -> None:
-    try:
-        current_size = funnel_path.stat().st_size
-    except FileNotFoundError:
-        return
-    if current_size < max_bytes:
-        return
-
-    keep_archives = max_archives if max_archives is not None else _resolve_funnel_max_archives()
-    base_str = str(funnel_path)
-    oldest = f"{base_str}.{keep_archives}"
-    if os.path.lexists(oldest):
-        os.unlink(oldest)
-    for idx in range(keep_archives - 1, 0, -1):
-        src = f"{base_str}.{idx}"
-        dst = f"{base_str}.{idx + 1}"
-        if os.path.lexists(src):
-            os.replace(src, dst)
-    if os.path.lexists(base_str):
-        os.replace(base_str, f"{base_str}.1")
-
-
-from _bridge_util import _atomic_write_json, _atomic_write_text, iter_jsonl as _iter_jsonl_stream
 
 
 def estimate_tokens(text: str) -> int:
@@ -2250,12 +2207,13 @@ def _build_file_partial_summary(rows: Sequence[Dict[str, Any]]) -> Dict[str, int
             if ev.get("eligible") is True:
                 elig += 1
             act = ev.get("action")
+            w = 1 + max(0, int(ev.get("suppressed_count") or 0))
             if act == "nudge":
-                nudge += 1
+                nudge += w
             elif act == "would_deny":
-                would_deny += 1
+                would_deny += w
             elif act == "deny":
-                deny += 1
+                deny += w
     return {
         "events": len(rows),
         "guard_decisions": gd,
@@ -3199,10 +3157,6 @@ def build_analytics_report(
     return _sanitize_obj(report)
 
 
-def _fmt_int(val: Optional[float]) -> str:
-    if val is None:
-        return "N/A"
-    return f"{int(round(val)):,}"
 
 
 def _fmt_tokens_compact(val: Optional[float]) -> str:

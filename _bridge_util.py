@@ -12,20 +12,26 @@ Design invariants:
 from __future__ import annotations
 
 import errno
-import fcntl
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt  # type: ignore[import-not-found]
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 import functools
 import json
 import os
 import re
-import tempfile
+import sys
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 PathLike = Union[str, os.PathLike]
 
-_LOCAL_TZ = datetime.now().astimezone().tzinfo
+_LOCAL_TZ: Any = None
 _LARGE_SCOPES = frozenset({"bundle", "files", "diff", "github-mcp", "files_and_diff", "full_inbox"})
 _SENSITIVE_HEADER_KEYS = frozenset({"authorization", "x-api-key", "x-goog-api-key", "cookie", "set-cookie"})
 _COALESCE_TAIL_BYTES = 16384
@@ -42,6 +48,8 @@ def _atomic_write_text(
     fsync: bool = True,
 ) -> None:
     """Write text atomically to `path` via a same-directory temporary file."""
+    import tempfile
+
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     if dir_mode is not None:
@@ -93,30 +101,341 @@ def _atomic_write_json(
     _atomic_write_text(path, text, mode=mode, dir_mode=dir_mode, fsync=fsync)
 
 
-def _is_flock_held(lock_path: PathLike) -> bool:
-    """Return True iff another process currently holds an advisory flock on `lock_path`."""
-    p = Path(lock_path)
-    if not p.exists():
-        return False
-    fd: Optional[int] = None
-    try:
-        fd = os.open(str(p), os.O_RDONLY)
+def is_windows() -> bool:
+    """Return True on native Windows hosts."""
+    return sys.platform == "win32" or os.name == "nt"
+
+
+def flock_exclusive(fd: int, *, nonblocking: bool = False) -> None:
+    """Acquire an advisory exclusive file lock across POSIX (`fcntl`) and Windows (`msvcrt`)."""
+    if fcntl is not None:
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+        fcntl.flock(fd, flags)
+        return
+    if msvcrt is not None:
+        mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
+        pos = os.lseek(fd, 0, os.SEEK_CUR)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                return True
-            # Fallback to write-mode fd if platform rejects LOCK_EX on O_RDONLY
-            os.close(fd)
-            fd = os.open(str(p), os.O_RDWR)
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, mode, 1)
+        finally:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc2:
-                return exc2.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+                os.lseek(fd, pos, os.SEEK_SET)
+            except OSError:
+                pass
+
+
+def flock_unlock(fd: int) -> None:
+    """Release an advisory file lock across POSIX (`fcntl`) and Windows (`msvcrt`)."""
+    if fcntl is not None:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
             pass
+        return
+    if msvcrt is not None:
+        try:
+            pos = os.lseek(fd, 0, os.SEEK_CUR)
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            os.lseek(fd, pos, os.SEEK_SET)
+        except OSError:
+            pass
+
+
+def _utc_now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _local_today_str() -> str:
+    return time.strftime("%Y-%m-%d", time.localtime())
+
+
+def _home_dir() -> Path:
+    return Path(os.path.expanduser("~"))
+
+
+def _ensure_secure_dir(path: PathLike) -> None:
+    p = Path(path)
+    p.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(p, 0o700)
+    except OSError:
+        pass
+
+
+def _fmt_int(val: Optional[float]) -> str:
+    if val is None:
+        return "N/A"
+    return f"{int(round(val)):,}"
+
+
+def _loopback_opener() -> Any:
+    """Build a urllib opener bypassing HTTP(S) proxy env vars for loopback calls."""
+    import urllib.request
+
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _playwright_available() -> bool:
+    try:
+        import playwright.sync_api  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _resolve_funnel_max_bytes(default: int = 15 * 1024 * 1024) -> int:
+    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_BYTES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return default
+
+
+def _resolve_funnel_max_archives(default: int = 5) -> int:
+    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_ARCHIVES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    return default
+
+
+def _rotate_funnel_if_needed(
+    funnel_path: PathLike,
+    max_bytes: int,
+    max_archives: Optional[int] = None,
+) -> None:
+    base_str = str(funnel_path)
+    try:
+        current_size = os.path.getsize(base_str)
+    except FileNotFoundError:
+        return
+    if current_size < max_bytes:
+        return
+    keep_archives = max_archives if max_archives is not None else _resolve_funnel_max_archives()
+    oldest = f"{base_str}.{keep_archives}"
+    if os.path.lexists(oldest):
+        os.unlink(oldest)
+    for idx in range(keep_archives - 1, 0, -1):
+        src = f"{base_str}.{idx}"
+        dst = f"{base_str}.{idx + 1}"
+        if os.path.lexists(src):
+            os.replace(src, dst)
+    if os.path.lexists(base_str):
+        os.replace(base_str, f"{base_str}.1")
+
+
+def _devtools_active_port_candidates(
+    *,
+    platform: Optional[str] = None,
+    home_dir: Optional[PathLike] = None,
+    wsl_users_root: Optional[PathLike] = None,
+    include_override: bool = True,
+) -> List[str]:
+    """Return candidate Chrome/Chromium/Brave/Edge DevToolsActivePort paths on macOS, Linux, WSL2, and Windows."""
+    if include_override:
+        override = os.environ.get("AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT", "").strip()
+        if override:
+            return [os.path.expanduser(override)]
+    plat = platform or sys.platform
+    home = str(home_dir) if home_dir is not None else os.path.expanduser("~")
+    if plat == "darwin":
+        app_support = os.path.join(home, "Library", "Application Support")
+        return [
+            os.path.join(app_support, "Google", "Chrome", "DevToolsActivePort"),
+            os.path.join(app_support, "Google", "Chrome Canary", "DevToolsActivePort"),
+            os.path.join(app_support, "Google", "Chrome Beta", "DevToolsActivePort"),
+            os.path.join(app_support, "Chromium", "DevToolsActivePort"),
+            os.path.join(app_support, "BraveSoftware", "Brave-Browser", "DevToolsActivePort"),
+        ]
+    if plat == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip() or os.path.join(home, "AppData", "Local")
+        return [
+            os.path.join(local_app, "Google", "Chrome", "User Data", "DevToolsActivePort"),
+            os.path.join(local_app, "Google", "Chrome SxS", "User Data", "DevToolsActivePort"),
+            os.path.join(local_app, "Chromium", "User Data", "DevToolsActivePort"),
+            os.path.join(local_app, "Microsoft", "Edge", "User Data", "DevToolsActivePort"),
+            os.path.join(local_app, "BraveSoftware", "Brave-Browser", "User Data", "DevToolsActivePort"),
+        ]
+    cfg = os.path.join(home, ".config")
+    cands = [
+        os.path.join(cfg, "google-chrome", "DevToolsActivePort"),
+        os.path.join(cfg, "google-chrome-beta", "DevToolsActivePort"),
+        os.path.join(cfg, "google-chrome-unstable", "DevToolsActivePort"),
+        os.path.join(cfg, "chromium", "DevToolsActivePort"),
+        os.path.join(home, "snap", "chromium", "common", "chromium", "DevToolsActivePort"),
+        os.path.join(cfg, "BraveSoftware", "Brave-Browser", "DevToolsActivePort"),
+    ]
+    users_root = Path(wsl_users_root) if wsl_users_root is not None else Path("/mnt/c/Users")
+    if users_root.is_dir():
+        skip_names = {"public", "default", "default user", "all users"}
+        try:
+            for user_dir in sorted(users_root.iterdir()):
+                if user_dir.is_dir() and user_dir.name.lower() not in skip_names:
+                    cands.append(
+                        str(user_dir / "AppData" / "Local" / "Google" / "Chrome" / "User Data" / "DevToolsActivePort")
+                    )
+        except OSError:
+            pass
+    return cands
+
+
+_INCOMPRESSIBLE_EXTS = frozenset({
+    ".gz", ".bz2", ".xz", ".zst", ".zip", ".7z",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif",
+    ".mp4", ".mov", ".webm", ".mp3", ".pdf", ".woff2",
+})
+
+
+def gc_bridge_storage(
+    bridge_root: PathLike,
+    *,
+    archive_days: float = 7.0,
+    compact_telemetry: bool = False,
+    telemetry_dir: Optional[PathLike] = None,
+    dry_run: bool = False,
+    min_compress_bytes: int = 1024,
+) -> Dict[str, Any]:
+    """Losslessly gzip aged 03_ARCHIVE text files and optionally coalesce advisory telemetry."""
+    import gzip as _gzip
+    import hashlib
+    import tempfile
+
+    root = Path(bridge_root).resolve()
+    archive_root = root / "03_ARCHIVE"
+    cutoff_ts = time.time() - max(0.0, float(archive_days)) * 86400.0
+    compressed_files = skipped_files = skipped_incompressible = bytes_before = bytes_after = 0
+
+    if archive_root.is_dir():
+        for p in sorted(archive_root.rglob("*")):
+            if not p.is_file() or p.name.endswith(".tmp"):
+                continue
+            if p.suffix.lower() in _INCOMPRESSIBLE_EXTS:
+                skipped_incompressible += 1
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if st.st_mtime > cutoff_ts or st.st_size < min_compress_bytes:
+                skipped_files += 1
+                continue
+            raw = p.read_bytes()
+            gz_bytes = _gzip.compress(raw, compresslevel=9)
+            if len(gz_bytes) >= len(raw):
+                skipped_incompressible += 1
+                continue
+            bytes_before += st.st_size
+            if dry_run:
+                compressed_files += 1
+                bytes_after += len(gz_bytes)
+                continue
+            src_sha = hashlib.sha256(raw).hexdigest()
+            if hashlib.sha256(_gzip.decompress(gz_bytes)).hexdigest() != src_sha:
+                raise RuntimeError(f"gc integrity mismatch for {p}")
+            gz_target = Path(str(p) + ".gz")
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{gz_target.name}.", suffix=".tmp", dir=str(p.parent))
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(gz_bytes)
+                    fh.flush()
+                os.replace(tmp_name, gz_target)
+                os.utime(gz_target, (st.st_atime, st.st_mtime))
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            p.unlink()
+            compressed_files += 1
+            bytes_after += len(gz_bytes)
+
+    telemetry_stats: Dict[str, Any] = {
+        "compacted": False, "rows_before": 0, "rows_after": 0, "bytes_before": 0, "bytes_after": 0,
+    }
+    if compact_telemetry:
+        tdir = Path(telemetry_dir) if telemetry_dir is not None else (root.parent / "telemetry")
+        funnel_path = tdir / "guard_funnel.jsonl"
+        if funnel_path.is_file():
+            t_before = funnel_path.stat().st_size
+            telemetry_stats["bytes_before"] = t_before
+            out_rows: List[Dict[str, Any]] = []
+            last_idx_by_key: Dict[Tuple[Any, ...], Tuple[int, float]] = {}
+            rows_before = 0
+            for obj in iter_jsonl(funnel_path):
+                rows_before += 1
+                if obj.get("action") == "would_deny" and obj.get("reason"):
+                    k = ("would_deny", obj.get("reason"), obj.get("session_hash"), obj.get("event_type"))
+                    ep = _parse_iso_epoch(obj.get("ts") or obj.get("ts_utc")) or 0.0
+                    prev = last_idx_by_key.get(k)
+                    if prev is not None and 0.0 <= (ep - prev[1]) <= 300.0:
+                        target_row = out_rows[prev[0]]
+                        add_n = 1 + int(obj.get("suppressed_count") or 0)
+                        target_row["suppressed_count"] = int(target_row.get("suppressed_count") or 0) + add_n
+                        target_row["last_seen_ts"] = obj.get("last_seen_ts") or obj.get("ts") or obj.get("ts_utc")
+                        continue
+                    last_idx_by_key[k] = (len(out_rows), ep)
+                out_rows.append(obj)
+            encoded = "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in out_rows)
+            enc_bytes = len(encoded.encode("utf-8"))
+            telemetry_stats.update({
+                "compacted": True,
+                "rows_before": rows_before,
+                "rows_after": len(out_rows),
+                "bytes_after": enc_bytes,
+                "bytes_saved": max(0, t_before - enc_bytes),
+            })
+            if not dry_run and enc_bytes < t_before:
+                _atomic_write_text(funnel_path, encoded)
+
+    return {
+        "status": "OK",
+        "command": "gc",
+        "dry_run": bool(dry_run),
+        "archive_days": float(archive_days),
+        "compressed_files": compressed_files,
+        "skipped_files": skipped_files,
+        "skipped_incompressible": skipped_incompressible,
+        "bytes_before": bytes_before,
+        "bytes_after": bytes_after,
+        "bytes_saved": max(0, bytes_before - bytes_after),
+        "compression_ratio": round(bytes_before / max(1, bytes_after), 2) if bytes_before > 0 else 1.0,
+        "telemetry": telemetry_stats,
+    }
+
+
+def _is_flock_held(lock_path: PathLike) -> bool:
+    """Return True iff another process currently holds an advisory flock on `lock_path`."""
+    p = Path(lock_path)
+    if (fcntl is None and msvcrt is None) or not p.exists():
+        return False
+    fd: Optional[int] = None
+    try:
+        open_flags = os.O_RDONLY if fcntl is not None else os.O_RDWR
+        fd = os.open(str(p), open_flags)
+        try:
+            flock_exclusive(fd, nonblocking=True)
+        except OSError as exc:
+            if fcntl is not None and exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                os.close(fd)
+                fd = os.open(str(p), os.O_RDWR)
+                try:
+                    flock_exclusive(fd, nonblocking=True)
+                except OSError as exc2:
+                    return exc2.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+            else:
+                return True
+        flock_unlock(fd)
         return False
     except OSError:
         return False
@@ -149,6 +468,9 @@ def _pid_alive(pid: Any) -> bool:
 
 @functools.lru_cache(maxsize=4096)
 def _parse_iso_epoch_cached(raw: str) -> Optional[float]:
+    global _LOCAL_TZ
+    from datetime import datetime
+
     s = raw.strip()
     if not s:
         return None
@@ -159,6 +481,8 @@ def _parse_iso_epoch_cached(raw: str) -> Optional[float]:
     except ValueError:
         return None
     if dt.tzinfo is None:
+        if _LOCAL_TZ is None:
+            _LOCAL_TZ = datetime.now().astimezone().tzinfo
         dt = dt.replace(tzinfo=_LOCAL_TZ)
     return dt.timestamp()
 
@@ -267,7 +591,7 @@ def append_jsonl_coalesced(
 
     lfd = os.open(str(lpath), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lfd, fcntl.LOCK_EX)
+        flock_exclusive(lfd, nonblocking=False)
         if coalesce_key is not None and window_s > 0 and target.is_file():
             size = target.stat().st_size
             if size > 0:
@@ -328,10 +652,7 @@ def append_jsonl_coalesced(
             fh.flush()
         return False
     finally:
-        try:
-            fcntl.flock(lfd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+        flock_unlock(lfd)
         try:
             os.close(lfd)
         except OSError:

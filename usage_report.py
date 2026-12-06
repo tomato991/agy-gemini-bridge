@@ -20,8 +20,7 @@ READ_BUDGET_REASONS = frozenset({
 })
 
 
-def _fmt_int(val: int) -> str:
-    return f"{int(val):,}"
+from _bridge_util import _fmt_int
 
 
 def _fmt_tokens(val: int) -> str:
@@ -168,18 +167,19 @@ def _summarize_auto_triggers(
         if reason == "override_local_only":
             override_count += 1
         if action in TRIGGER_ACTIONS:
-            total_triggers += 1
-            by_action[action] = by_action.get(action, 0) + 1
-            by_reason[reason] = by_reason.get(reason, 0) + 1
-            triggers_by_day[dstr] = triggers_by_day.get(dstr, 0) + 1
+            w = 1 + max(0, int(dec.get("suppressed_count") or 0))
+            total_triggers += w
+            by_action[action] = by_action.get(action, 0) + w
+            by_reason[reason] = by_reason.get(reason, 0) + w
+            triggers_by_day[dstr] = triggers_by_day.get(dstr, 0) + w
             if bool(dec.get("background_dispatched")):
-                background_dispatched_triggers += 1
+                background_dispatched_triggers += w
             if reason == "everyday_intent_prompt":
-                everyday_triggers += 1
+                everyday_triggers += w
             elif reason == "heavy_intent_prompt":
-                heavy_triggers += 1
+                heavy_triggers += w
             elif reason in READ_BUDGET_REASONS:
-                read_budget_triggers += 1
+                read_budget_triggers += w
             did = str(dec.get("decision_id") or "").strip()
             if did:
                 triggered_decision_ids[did] = dstr

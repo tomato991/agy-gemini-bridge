@@ -122,10 +122,7 @@ def _derive_models_url(llm_url: str) -> str:
     return stripped + "/v1/models"
 
 
-def _loopback_opener() -> Any:
-    import urllib.request
-
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+from _bridge_util import _loopback_opener
 
 
 def _with_health_cache_lock(cache_path: Path, fn: Any) -> Any:
