@@ -420,6 +420,11 @@ def _check_version_lockstep(repo_root: Path) -> Dict[str, Any]:
             if (repo_root / "server.json").is_file()
             else {}
         ),
+        **(
+            {"upgrade_ops.py": _extract_regex_version(repo_root / "upgrade_ops.py", r'^UPGRADE_OPS_VERSION\s*=\s*["\']([^"\']+)["\']')}
+            if (repo_root / "upgrade_ops.py").is_file()
+            else {}
+        ),
         "README.md": _extract_regex_version(repo_root / "README.md", r"release-v(\d+\.\d+\.\d+)"),
         "CHANGELOG.md": _extract_regex_version(repo_root / "CHANGELOG.md", r"^## \[(\d+\.\d+\.\d+)\]"),
         "AGENTS.md": _extract_regex_version(
