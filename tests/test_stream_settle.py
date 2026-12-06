@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -176,3 +177,174 @@ console.log(JSON.stringify({{ ok: true, s3 }}));
     assert proc.returncode == 0, proc.stderr or proc.stdout
     out = json.loads(proc.stdout.strip())
     assert out["ok"] is True
+
+
+def test_python_and_js_code_fence_stall_latch_and_recovery(tmp_path: Path) -> None:
+    # 1) Python StreamSettleTracker: odd fence holds past 2s, recovers cleanly when closed
+    tr_rec = web_relay.StreamSettleTracker(baseline_count=0, min_stable_hits=3, min_stable_span_s=2.0)
+    odd_md = "Intro\n  ```python\nx = 1"
+    s1 = tr_rec.update(text=odd_md, response_count=1, stop_visible=False, now=0.0)
+    s2 = tr_rec.update(text=odd_md, response_count=1, stop_visible=False, now=3.0)
+    s3 = tr_rec.update(text=odd_md, response_count=1, stop_visible=False, now=5.0)
+    assert s3.settled is False, "Unclosed fence must not settle at 5s (<8s latch)"
+
+    closed_md = odd_md + "\n  ```\nDone."
+    s4 = tr_rec.update(text=closed_md, response_count=1, stop_visible=False, now=6.0)
+    assert s4.stall_recovered == 1
+    assert s4.possible_truncation is False
+    s5 = tr_rec.update(text=closed_md, response_count=1, stop_visible=False, now=7.0)
+    s6 = tr_rec.update(text=closed_md, response_count=1, stop_visible=False, now=8.0)
+    assert s6.settled is True
+    assert s6.stall_recovered == 1
+    assert s6.possible_truncation is False
+
+    # 2) Python StreamSettleTracker: still odd past 8.0s settles passively with possible_truncation=True
+    tr_trunc = web_relay.StreamSettleTracker(baseline_count=0, min_stable_hits=3, min_stable_span_s=2.0)
+    t0 = tr_trunc.update(text="x", response_count=1, stop_visible=False, now=10.0, sig_override="s1", unclosed_fence=True)
+    t1 = tr_trunc.update(text="x", response_count=1, stop_visible=False, now=15.0, sig_override="s1", unclosed_fence=True)
+    assert t1.settled is False
+    t2 = tr_trunc.update(text="x", response_count=1, stop_visible=False, now=18.0, sig_override="s1", unclosed_fence=True)
+    assert t2.settled is True
+    assert t2.possible_truncation is True
+    assert t2.stall_recovered == 0
+
+    # 3) JS STREAM_SETTLE_TRACKER_JS parity via Node
+    node_bin = shutil.which("node")
+    assert node_bin, "node binary required"
+    js_probe = tmp_path / "check_fence_latch.mjs"
+    js_probe.write_text(
+        f"""
+const mod = ({web_relay.STREAM_SETTLE_TRACKER_JS.strip()})();
+const trRec = mod.createStreamSettleTracker({{ baselineCount: 0, minStableHits: 3, minStableSpanMs: 2000 }});
+const r1 = trRec.update({{ len: 20, sig: "odd1", unclosedFence: true, count: 1, stopActive: false, now: 1000 }});
+const r2 = trRec.update({{ len: 20, sig: "odd1", unclosedFence: true, count: 1, stopActive: false, now: 6000 }});
+if (r2.settled) throw new Error("JS odd fence settled early at 5s");
+const r3 = trRec.update({{ len: 30, sig: "closed1", unclosedFence: false, count: 1, stopActive: false, now: 7000 }});
+const r4 = trRec.update({{ len: 30, sig: "closed1", unclosedFence: false, count: 1, stopActive: false, now: 8000 }});
+const r5 = trRec.update({{ len: 30, sig: "closed1", unclosedFence: false, count: 1, stopActive: false, now: 9000 }});
+if (!r5.settled || r5.stallRecovered !== 1 || r5.possibleTruncation !== false) {{
+  throw new Error("JS recovery mismatch: " + JSON.stringify(r5));
+}}
+
+const trTrunc = mod.createStreamSettleTracker({{ baselineCount: 0, minStableHits: 3, minStableSpanMs: 2000 }});
+trTrunc.update({{ len: 20, sig: "odd2", unclosedFence: true, count: 1, stopActive: false, now: 1000 }});
+const p2 = trTrunc.update({{ len: 20, sig: "odd2", unclosedFence: true, count: 1, stopActive: false, now: 6000 }});
+if (p2.settled) throw new Error("JS trunc settled at 5s");
+const p3 = trTrunc.update({{ len: 20, sig: "odd2", unclosedFence: true, count: 1, stopActive: false, now: 9000 }});
+if (!p3.settled || p3.possibleTruncation !== true || p3.stallRecovered !== 0) {{
+  throw new Error("JS passive truncation mismatch: " + JSON.stringify(p3));
+}}
+console.log(JSON.stringify({{ ok: true }}));
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([node_bin, str(js_probe)], capture_output=True, text=True, check=True, timeout=10)
+    assert json.loads(proc.stdout.strip()) == {"ok": True}
+
+
+def test_c6_c7_c11_generated_script_contracts_and_harness_truncation_exec() -> None:
+    harness_py = web_relay._build_browser_harness_relay_script(
+        task_id="t_c6_c11",
+        task_text="Ping",
+        candidates=["4 Carbon"],
+        timeout=30,
+    )
+    compile(harness_py, "<harness_c6>", "exec")
+    probe_ret_block = harness_py.split("probe_expr = (", 1)[1].split("return {count:", 1)[1].split("})()", 1)[0]
+    assert "normText" not in probe_ret_block
+    assert "unclosedFence" in probe_ret_block
+    assert "FIND_ACTIVE_TURN_JS_FN" in harness_py
+    assert "TAG_BASELINE_TURNS_JS_FN" in harness_py
+
+    ego_js = web_relay._build_ego_browser_relay_script(
+        task_id="t_ego_c6",
+        task_text="Ping",
+        attachments=[],
+        assets_out_dir="",
+        gemini_url="https://gemini.google.com/app",
+        candidates=["4 Carbon"],
+        thinking="High",
+        timeout=30,
+    )
+    daemon_js = relay_daemon._build_warm_pool_worker_script(
+        worker_sock_path="/tmp/t_c6.sock",
+        task_space_name="test-c6",
+        pool_size=1,
+        default_gemini_url="https://gemini.google.com/app",
+        prewarm_on_start=False,
+    )
+    for script in (ego_js, daemon_js):
+        assert "return { count: effCount, activeIdx, stopActive, err, len, imgCnt, svgCnt, sig, unclosedFence, hasHeader, hasSpinner, hasActions };" in script
+        assert '.conversation-container, infinite-scroller, main' in script
+        assert "attributes: false" in script
+        assert "obsRoot.isConnected" in script
+
+    # End-to-end fake-CDP browser-harness execution proving unclosedFence=True propagates possible_truncation=True
+    clock = {"t": 100.0}
+
+    def fake_js(expr: str):
+        if "authSel" in expr and "accounts.google.com" in expr and "return state" not in expr:
+            return ""
+        if "bard-mode-menu-button" in expr and "getBoundingClientRect" in expr:
+            return True
+        if "cur_label" in expr or "btn.innerText" in expr:
+            return "4 Carbon"
+        if "execCommand" in expr:
+            return True
+        if expr.strip() == "document.querySelectorAll('model-response').length":
+            return 0
+        if "Send message" in expr:
+            return True
+        if "model-response" in expr and "empty ||" in expr:
+            return True
+        if "stopActive" in expr and "imgCnt" in expr:
+            return {
+                "count": 1,
+                "activeIdx": 0,
+                "stopActive": False,
+                "hasSpinner": False,
+                "err": False,
+                "len": 24,
+                "imgCnt": 0,
+                "svgCnt": 0,
+                "sig": "24:0:0:```python\nx=1",
+                "unclosedFence": True,
+                "href": "https://gemini.google.com/app/c_trunc",
+            }
+        if "window.__agyResp =" in expr:
+            return 24
+        if "window.__agyResp.slice(" in expr:
+            return "# Result: t_c6_c11\n```python"
+        if expr.strip() == "location.href":
+            return "https://gemini.google.com/app/c_trunc"
+        return ""
+
+    def fake_cdp(method: str, **params):
+        if method == "Target.createTarget":
+            return {"targetId": "tab_c6"}
+        if method == "Target.attachToTarget":
+            return {"sessionId": "sess_c6"}
+        if method == "Runtime.evaluate":
+            return {"result": {"value": fake_js(params.get("expression", ""))}}
+        return {}
+
+    import io
+    captured = io.StringIO()
+    ns = {
+        "current_tab": lambda: {"targetId": "t0", "url": "https://gemini.google.com/app"},
+        "cdp": fake_cdp,
+        "wait": lambda s: clock.__setitem__("t", clock["t"] + float(s)),
+        "goto_url": lambda *a, **kw: None,
+        "dispatch_key": lambda *a, **kw: None,
+        "upload_file": lambda *a, **kw: None,
+        "print": lambda *a, **kw: captured.write(" ".join(str(x) for x in a) + "\n"),
+    }
+    with mock.patch("time.monotonic", side_effect=lambda: clock["t"]), mock.patch(
+        "time.sleep", side_effect=lambda s: clock.__setitem__("t", clock["t"] + float(s))
+    ):
+        exec(compile(harness_py, "<harness_trunc_exec>", "exec"), ns)
+    res = web_relay._parse_harness_result_stdout(captured.getvalue())
+    assert res is not None and res["ok"] is True
+    assert res["possible_truncation"] is True
+    assert res["stall_recovered"] == 0
+    assert (clock["t"] - 100.0) >= 8.0

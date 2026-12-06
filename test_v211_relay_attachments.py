@@ -1036,3 +1036,174 @@ def test_cmd_run_upload_error_inline_fallback_skip_budget_and_lease_cleanup(
         ])
     assert len(timeout_calls) == 1
     assert "Timed out after 360s" in err_to["error"]
+
+
+def test_c1_playwright_dropzone_paste_fallback_and_strict_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("AGY_ENABLE_DROPZONE_UPLOAD", "1")
+    f_small = tmp_path / "notes.txt"
+    f_small.write_text("hello dropzone upload", encoding="utf-8")
+
+    # 1) Dropzone succeeds when PROBE_UPLOAD_STATE_JS reports chip count 0 -> 1 with visSpins=0
+    calls1: list[str] = []
+    probe_seq1 = iter([
+        {"count": 0, "matchedCount": 0, "visSpins": 0, "errorText": "", "authError": ""},
+        {"count": 1, "matchedCount": 1, "visSpins": 0, "errorText": "", "authError": ""},
+    ])
+
+    def eval_drop_ok(js_src: str, arg=None):
+        del arg
+        if "candidatesSummary" in js_src:
+            return {"found": False, "count": 0}
+        if ").appendChunk(" in js_src:
+            calls1.append("appendChunk")
+            return {"ok": True, "chunks": 1}
+        if ").dispatchDrop(" in js_src:
+            calls1.append("dispatchDrop")
+            return {"ok": True, "stage": "dropzone"}
+        if ").dispatchPaste(" in js_src:
+            calls1.append("dispatchPaste")
+            return {"ok": True, "stage": "paste"}
+        if ").clearCache(" in js_src:
+            calls1.append("clearCache")
+            return True
+        if "matchedCount" in js_src:
+            return next(probe_seq1, {"count": 1, "matchedCount": 1, "visSpins": 0, "errorText": "", "authError": ""})
+        return False
+
+    fake_page1 = mock.MagicMock()
+    fake_page1.expect_file_chooser = None
+    fake_page1.evaluate.side_effect = eval_drop_ok
+    clock1 = {"t": 100.0}
+    with mock.patch.object(web_relay.time, "monotonic", side_effect=lambda: clock1["t"]), mock.patch.object(
+        web_relay.time, "sleep", side_effect=lambda s: clock1.__setitem__("t", clock1["t"] + float(s))
+    ):
+        web_relay._upload_playwright_attachments(
+            fake_page1,
+            [{"upload_path": f_small, "display_name": "notes.txt"}],
+            upload_timeout=10.0,
+        )
+    assert "appendChunk" in calls1 and "dispatchDrop" in calls1 and "clearCache" in calls1
+    assert "dispatchPaste" not in calls1
+
+    # 2) Dropzone doesn't mount chip -> falls back to Paste -> settles -> clearCache runs
+    calls2: list[str] = []
+    clock2 = {"t": 200.0}
+
+    def eval_paste_ok(js_src: str, arg=None):
+        del arg
+        if "candidatesSummary" in js_src:
+            return {"found": False, "count": 0}
+        if ").appendChunk(" in js_src:
+            calls2.append("appendChunk")
+            return {"ok": True, "chunks": 1}
+        if ").dispatchDrop(" in js_src:
+            calls2.append("dispatchDrop")
+            return {"ok": True, "stage": "dropzone"}
+        if ").dispatchPaste(" in js_src:
+            calls2.append("dispatchPaste")
+            return {"ok": True, "stage": "paste"}
+        if ").clearCache(" in js_src:
+            calls2.append("clearCache")
+            return True
+        if "matchedCount" in js_src:
+            if "dispatchPaste" in calls2:
+                return {"count": 1, "matchedCount": 1, "visSpins": 0, "errorText": "", "authError": ""}
+            return {"count": 0, "matchedCount": 0, "visSpins": 0, "errorText": "", "authError": ""}
+        return False
+
+    fake_page2 = mock.MagicMock()
+    fake_page2.expect_file_chooser = None
+    fake_page2.evaluate.side_effect = eval_paste_ok
+    with mock.patch.object(web_relay.time, "monotonic", side_effect=lambda: clock2["t"]), mock.patch.object(
+        web_relay.time, "sleep", side_effect=lambda s: clock2.__setitem__("t", clock2["t"] + float(s))
+    ):
+        web_relay._upload_playwright_attachments(
+            fake_page2,
+            [{"upload_path": f_small, "display_name": "notes.txt"}],
+            upload_timeout=10.0,
+        )
+    assert calls2 == ["appendChunk", "dispatchDrop", "dispatchPaste", "clearCache"]
+
+    # 3) Anti-X4 strict gate: dispatchDrop/dispatchPaste return ok=True, but chip never mounts -> WebRelayUploadError
+    calls3: list[str] = []
+    clock3 = {"t": 300.0}
+
+    def eval_no_chip(js_src: str, arg=None):
+        del arg
+        if "candidatesSummary" in js_src:
+            return {"found": False, "count": 0}
+        if ").appendChunk(" in js_src:
+            calls3.append("appendChunk")
+            return {"ok": True}
+        if ").dispatchDrop(" in js_src:
+            calls3.append("dispatchDrop")
+            return {"ok": True}
+        if ").dispatchPaste(" in js_src:
+            calls3.append("dispatchPaste")
+            return {"ok": True}
+        if ").clearCache(" in js_src:
+            calls3.append("clearCache")
+            return True
+        if "matchedCount" in js_src:
+            return {"count": 0, "matchedCount": 0, "visSpins": 0, "errorText": "", "authError": ""}
+        return False
+
+    fake_page3 = mock.MagicMock()
+    fake_page3.expect_file_chooser = None
+    fake_page3.evaluate.side_effect = eval_no_chip
+    with mock.patch.object(web_relay.time, "monotonic", side_effect=lambda: clock3["t"]), mock.patch.object(
+        web_relay.time, "sleep", side_effect=lambda s: clock3.__setitem__("t", clock3["t"] + float(s))
+    ):
+        with pytest.raises(web_relay.WebRelayUploadError):
+            web_relay._upload_playwright_attachments(
+                fake_page3,
+                [{"upload_path": f_small, "display_name": "notes.txt"}],
+                upload_timeout=10.0,
+            )
+    assert "clearCache" in calls3
+
+    # 4) Oversize (> 4 MiB) file skips dropzone+paste without appendChunk
+    f_big = tmp_path / "big.bin"
+    f_big.write_bytes(b"x" * (web_relay.DROPZONE_MAX_BYTES + 1))
+    calls4: list[str] = []
+    fake_page4 = mock.MagicMock()
+    fake_page4.expect_file_chooser = None
+    fake_page4.evaluate.side_effect = lambda js_src, arg=None: (
+        calls4.append("appendChunk") if ").appendChunk(" in js_src else ({"found": False, "count": 0} if "candidatesSummary" in js_src else False)
+    )
+    clock4 = {"t": 400.0}
+    with mock.patch.object(web_relay.time, "monotonic", side_effect=lambda: clock4["t"]), mock.patch.object(
+        web_relay.time, "sleep", side_effect=lambda s: clock4.__setitem__("t", clock4["t"] + float(s))
+    ):
+        with pytest.raises(web_relay.WebRelayUploadError) as exc_big:
+            web_relay._upload_playwright_attachments(
+                fake_page4,
+                [{"upload_path": f_big, "display_name": "big.bin"}],
+                upload_timeout=10.0,
+            )
+    assert "oversize" in str(exc_big.value)
+    assert calls4 == []
+
+    # 5) Kill-switch AGY_ENABLE_DROPZONE_UPLOAD=0 skips dropzone+paste
+    monkeypatch.setenv("AGY_ENABLE_DROPZONE_UPLOAD", "0")
+    calls5: list[str] = []
+    fake_page5 = mock.MagicMock()
+    fake_page5.expect_file_chooser = None
+    fake_page5.evaluate.side_effect = lambda js_src, arg=None: (
+        calls5.append("appendChunk") if ").appendChunk(" in js_src else ({"found": False, "count": 0} if "candidatesSummary" in js_src else False)
+    )
+    clock5 = {"t": 500.0}
+    with mock.patch.object(web_relay.time, "monotonic", side_effect=lambda: clock5["t"]), mock.patch.object(
+        web_relay.time, "sleep", side_effect=lambda s: clock5.__setitem__("t", clock5["t"] + float(s))
+    ):
+        with pytest.raises(web_relay.WebRelayUploadError) as exc_ks:
+            web_relay._upload_playwright_attachments(
+                fake_page5,
+                [{"upload_path": f_small, "display_name": "notes.txt"}],
+                upload_timeout=10.0,
+            )
+    assert "disabled" in str(exc_ks.value)
+    assert calls5 == []
