@@ -456,6 +456,7 @@ class TestHiddenTelemetryBugsAndSwarmGuidance(unittest.TestCase):
         self.assertTrue(res["ok"], f"bridge_lint failed: {res}")
         lockstep = next(c for c in res["checks"] if c["name"] == "version_lockstep")
         self.assertIn("server.json", str(lockstep))
+        self.assertIn("upgrade_ops.py", str(lockstep))
 
 
 if __name__ == "__main__":

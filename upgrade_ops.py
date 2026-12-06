@@ -27,7 +27,7 @@ from mcp_worker import (  # noqa: E402
     write_active_epoch_atomic,
 )
 
-UPGRADE_OPS_VERSION = "3.1.0"
+UPGRADE_OPS_VERSION = "3.2.0"
 _PING_BUDGET_S = 0.5
 
 
