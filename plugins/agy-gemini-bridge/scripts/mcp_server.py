@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import difflib
 import inspect
 import io
 import json
@@ -1609,10 +1610,23 @@ def handle_jsonrpc_message(msg: Any) -> Optional[Dict[str, Any]]:
         name = str(params.get("name") or "").strip()
         handler = _TOOL_HANDLERS.get(name)
         if handler is None:
+            valid_tools = [str(t.get("name") or "") for t in TOOL_DEFINITIONS if t.get("name")]
+            short_name = name
+            for pfx in ("mcp_agy-gemini-bridge_bridge_", "bridge_"):
+                if short_name.startswith(pfx):
+                    short_name = short_name[len(pfx):]
+                    break
+            close = difflib.get_close_matches(short_name, valid_tools, n=1, cutoff=0.4)
+            if not close and short_name != name:
+                close = difflib.get_close_matches(name, valid_tools, n=1, cutoff=0.4)
+            hint = f" Did you mean '{close[0]}'?" if close else ""
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {"code": -32602, "message": f"Unknown tool: {name}"},
+                "error": {
+                    "code": -32602,
+                    "message": f"Unknown tool: {name}.{hint} Available tools: {', '.join(valid_tools)}",
+                },
             }
         raw_args = params.get("arguments")
         if raw_args is None:

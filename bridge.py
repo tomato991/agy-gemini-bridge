@@ -3753,20 +3753,35 @@ def _failover_from_browser_harness(
     ) from orig_exc
 
 
+_STATUS_429_RE = re.compile(
+    r"(?:http|status|code|error)\s*[:=]?\s*429\b|\b429\s+too\s+many",
+    re.IGNORECASE,
+)
+
+
 def _is_failover_eligible_error(exc: BaseException) -> Tuple[bool, str]:
-    if isinstance(exc, (BridgeTimeoutError, web_relay.WebRelayTimeoutError)):
-        return True, "timeout"
+    if isinstance(exc, (ValueError, TypeError, KeyError)):
+        return False, ""
+    if getattr(exc, "code", None) in (-32600, -32601, -32602):
+        return False, ""
     msg = str(exc or "")
     low = msg.lower()
+    if any(tok in low for tok in ("-32602", "invalid argument", "invalid params", "unknown tool")):
+        return False, ""
+    if isinstance(exc, (BridgeTimeoutError, web_relay.WebRelayTimeoutError)):
+        return True, "timeout"
     if isinstance(exc, web_relay.WebRelayAuthError) or any(
         tok in low for tok in ("auth_missing", "auth_gate", "signin_required", "requires manual login")
     ):
         return True, "auth_missing"
     if "upload_stall" in low or "could not mount compatible" in low:
         return True, "upload_stall"
+    has_status_429 = bool(_STATUS_429_RE.search(msg))
+    relay_msg = msg if has_status_429 else re.sub(r"\b429\b", "", msg)
     if (
-        (hasattr(web_relay, "is_rate_limit_or_challenge_error") and web_relay.is_rate_limit_or_challenge_error(msg))
-        or any(tok in low for tok in ("rate_limit", "rate limit", "quota", "429"))
+        has_status_429
+        or (hasattr(web_relay, "is_rate_limit_or_challenge_error") and web_relay.is_rate_limit_or_challenge_error(relay_msg))
+        or any(tok in low for tok in ("rate_limit", "rate limit", "quota"))
     ):
         return True, "rate_limit"
     return False, ""

@@ -2,6 +2,23 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Composer-Scoped DOM SSOT & Zero-Playwright Regression Matrix (`gemini_dom_js.py`, `tests/test_gemini_dom_js.py`, `bridge_lint.py`)**:
+  - Centralized clean-room composer-scoped Send/Stop selectors (`resolveComposerRoot` up to 10 hops excluding `bard-sidenav`/`mat-sidenav` drawers while avoiding page-wrapping `mat-sidenav-container`/`mat-sidenav-content`, `isButtonEnabled`, multilingual `POSITIVE_SEND_RE`, and `NEGATIVE_SEND_BTN_RE`) plus `check_no_unscoped_send_stop_selectors` in `bridge_lint.py`.
+  - Added bounded `<= 4 MiB` `div[xapfileselectordropzone]` drag-drop and `ClipboardEvent('paste')` upload fallback strictly gated by `PROBE_UPLOAD_STATE_JS` chip settle (`AGY_ENABLE_DROPZONE_UPLOAD`), `isExplicitlyHidden` accessibility-mirror pruning, `O(1)` signature-only delta probes with scoped `MutationObserver` and line-anchored 8s code-fence stall latch, hybrid `WeakSet` + tail-fingerprint turn tracking, and `<1s` Node DOM tests.
+- **Official AGY Analytics Alignment (`analytics.py`, `usage_report.py`, `mcp_server.py`)**:
+  - Removed synthetic `4x` multiplier fields (`compounded_tokens_saved_est`, `reuse_multiplier`, `AGYSaved4x`) while keeping legacy JSONL readers backward-compatible; aligned `PRICING_RATES_PER_1M` (`hydrogen`, `carbon`, `neon`, `opus_5_5`, optional `usage_pricing.json` override) with `api_equiv_cost_usd` (`0.0` for `local-llm`), `avg_input_per_task`, and optional `official_agy_snapshot`.
+- **Dynamic Unknown-Tool Hints & Pure-Python Log Compactor (`mcp_server.py`, `sanitizer.py`)**:
+  - Added `difflib.get_close_matches` tool suggestions and valid `TOOL_DEFINITIONS` listing to MCP `-32602` `Unknown tool` responses.
+  - Replaced `AGY_USE_RTK` subprocess invocation in `compact_tool_stdout` with deterministic pure-Python ANSI/progress stripping, JSON/JSONL/diff pass-through, and diagnostic failure-context retention.
+
+### Fixed
+- **Structured Failover Guard, Pool Reset, Carbon UI & Guard Pre-Dispatch (`bridge.py`, `pool_router.py`, `web_relay.py`, `upgrade_ops.py`, `agy_guard.py`, `autopilot.py`)**:
+  - Guarded `_is_failover_eligible_error` against structured validation/caller faults (`ValueError`/`TypeError`/`KeyError`, `-32600..-32602`, `invalid params`/`unknown tool`) and restricted `429` matching to status-prefixed HTTP/rate-limit contexts so `429` numbers in logs do not trigger false account cooldowns.
+  - Fixed single-account `consecutive_errors` / `cooldown_until_ts` reset on success, `4 Carbon` UI picker polling/retries, upload shadow-DOM/hook mounting with cascade wall-clock budget and `upgrade_ops.py` dynamic `server_version`, and semantic skip guards preventing false-positive zero-context pre-dispatch on session-referential and mutation prompts.
+
 ## [3.2.0] - 2026-12-05
 
 ### Added
