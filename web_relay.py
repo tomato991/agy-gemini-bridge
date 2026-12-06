@@ -3115,14 +3115,6 @@ def relay_via_web_gemini(
             stg_dir = Path(staging_tmp.name)
             specs, attach_chars = prepare_upload_specs(raw_attachments, stg_dir, skip_missing=False)
 
-        if not skip_cdp_probe:
-            tcp_ok, tcp_reason = _probe_cdp_target_tcp(connect_target, timeout=1.0)
-            if not tcp_ok:
-                raise WebRelayError(
-                    f"CDP endpoint {redact_ws_url(connect_target)} is unreachable ({tcp_reason}). "
-                    "Run `agy-bridge browser start` or `agy-bridge browser connect` first."
-                )
-
         with _loopback_no_proxy_env():
             with sync_playwright() as pw:
                 connect_timeout_ms = resolve_cdp_connect_timeout_ms(
