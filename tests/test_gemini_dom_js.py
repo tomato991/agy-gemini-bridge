@@ -544,3 +544,256 @@ def test_mat_sidenav_container_9_hop_composer_and_ql_clipboard_ignored() -> None
     assert out3["compRootTag"] == "INPUT-AREA-V2"
     assert out3["sendId"] == "v2_9hop_send"
     assert out3["stopActive"] is False
+
+
+def test_c9_wave2_zero_playwright_node_dom_matrix() -> None:
+    """Option A (<1s) zero-Playwright Node DOM matrix for C1, C5, C6, and C7."""
+    harness_js = r"""
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const cfg = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(spec, parent) {
+  const attrs = Object.assign({}, spec.attrs || {});
+  const classes = new Set(spec.classes || []);
+  const style = Object.assign({}, spec.style || {});
+  const rect = spec.rect || { width: 32, height: 32 };
+  const listeners = {};
+  const node = {
+    nodeType: spec.nodeType !== undefined ? spec.nodeType : 1,
+    nodeValue: spec.nodeValue !== undefined ? spec.nodeValue : "",
+    tagName: String(spec.tag || "div").toUpperCase(),
+    id: spec.id || "",
+    hidden: Boolean(spec.hidden),
+    disabled: Boolean(spec.disabled),
+    isConnected: spec.isConnected !== false,
+    offsetParent: spec.offsetParent !== undefined ? spec.offsetParent : (parent || {}),
+    innerText: spec.innerText !== undefined ? spec.innerText : undefined,
+    textContent: spec.textContent !== undefined ? spec.textContent : (spec.innerText || ""),
+    value: spec.value !== undefined ? spec.value : "",
+    style,
+    parentElement: parent || null,
+    children: [],
+    childNodes: [],
+    dispatched: [],
+    focused: false,
+    classList: { contains: (c) => classes.has(c) },
+    _classes: classes,
+    getAttribute: (k) => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+    hasAttribute: (k) => Object.prototype.hasOwnProperty.call(attrs, k) && attrs[k] !== null && attrs[k] !== undefined,
+    getBoundingClientRect: () => rect,
+    getClientRects: () => (spec.clientRects !== undefined ? spec.clientRects : (rect.width > 0 && rect.height > 0 ? [rect] : [])),
+    focus: () => { node.focused = true; },
+    addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); },
+    dispatchEvent: (ev) => {
+      node.dispatched.push({ type: ev.type, files: (ev.dataTransfer || ev.clipboardData || {}).files || [] });
+      for (const fn of (listeners[ev.type] || [])) fn(ev);
+      return true;
+    },
+    matches: (selStr) => matchesAny(node, selStr),
+    closest: (selStr) => {
+      let cur = node;
+      while (cur) {
+        if (cur.nodeType === 1 && matchesAny(cur, selStr)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    querySelectorAll: (selStr) => {
+      const out = [];
+      const walk = (cur) => {
+        for (const ch of cur.children || []) {
+          if (ch.nodeType === 1 && matchesAny(ch, selStr)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(node);
+      return out;
+    },
+    querySelector: (selStr) => {
+      const list = node.querySelectorAll(selStr);
+      return list.length ? list[0] : null;
+    },
+  };
+  node._computedStyle = Object.assign(
+    { display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto" },
+    spec.computedStyle || {}
+  );
+  for (const chSpec of (spec.children || spec.childNodes || [])) {
+    if (chSpec.nodeType === 3) {
+      node.childNodes.push({ nodeType: 3, nodeValue: String(chSpec.nodeValue || ""), parentElement: node });
+    } else {
+      const child = makeNode(chSpec, node);
+      node.children.push(child);
+      node.childNodes.push(child);
+    }
+  }
+  return node;
+}
+
+function matchSimple(el, sel) {
+  const s = sel.trim();
+  if (!s || el.nodeType !== 1) return false;
+  if (s.startsWith("#")) return el.id === s.slice(1);
+  if (s === "div[xapfileselectordropzone]") return el.tagName === "DIV" && el.hasAttribute("xapfileselectordropzone");
+  if (s === ".text-input-field") return el.classList.contains("text-input-field");
+  if (s === ".input-area") return el.classList.contains("input-area");
+  if (s === "input-area-v2" || s === "rich-textarea" || s === "model-response" || s === "textarea" || s === "nav" || s === "aside" || s === "bard-sidenav" || s === "mat-sidenav" || s === "conversation-list") {
+    return el.tagName === s.toUpperCase();
+  }
+  if (s === ".cdk-visually-hidden") return el.classList.contains("cdk-visually-hidden");
+  if (s === '[class*="screen-reader"]') {
+    return Array.from(el._classes || []).some((c) => c.includes("screen-reader")) ||
+      String(el.getAttribute("class") || "").includes("screen-reader");
+  }
+  if (s === 'rich-textarea [contenteditable="true"]') return el.getAttribute("contenteditable") === "true" && Boolean(el.closest("rich-textarea"));
+  if (s === 'div.ql-editor[contenteditable="true"]') return el.tagName === "DIV" && el.classList.contains("ql-editor") && el.getAttribute("contenteditable") === "true";
+  if (s === 'div[contenteditable="true"][role="textbox"]') return el.tagName === "DIV" && el.getAttribute("contenteditable") === "true" && el.getAttribute("role") === "textbox";
+  return false;
+}
+
+function matchesAny(el, selStr) {
+  return String(selStr || "").split(",").some((part) => matchSimple(el, part));
+}
+
+global.window = global;
+global.getComputedStyle = (el) => (el && el._computedStyle) || { display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto" };
+global.Blob = class FakeBlob { constructor(parts, opts) { this.parts = parts; this.type = (opts && opts.type) || ""; this.size = parts.reduce((n, p) => n + (p.length || 0), 0); } };
+global.File = class FakeFile extends global.Blob { constructor(parts, name, opts) { super(parts, opts); this.name = name; } };
+global.DataTransfer = class FakeDataTransfer { constructor() { this._files = []; this.items = { add: (f) => this._files.push(f) }; } get files() { return this._files; } };
+global.DragEvent = class FakeDragEvent { constructor(type, opts) { this.type = type; this.dataTransfer = opts && opts.dataTransfer; } };
+global.ClipboardEvent = class FakeClipboardEvent { constructor(type, opts) { this.type = type; this.clipboardData = opts && opts.clipboardData; } };
+
+// 1. C1 Dropzone + Paste + cache cleanup
+const dzDom = makeNode({
+  tag: "body",
+  children: [
+    { tag: "div", id: "dz", attrs: { xapfileselectordropzone: "" } },
+    { tag: "rich-textarea", children: [{ tag: "div", id: "ed", attrs: { contenteditable: "true" }, rect: { width: 200, height: 40 } }] },
+  ],
+}, null);
+global.document = dzDom;
+const dz = eval("(" + cfg.dropzoneJs + ")")();
+const payload = Buffer.from("hello-dropzone", "utf8").toString("base64");
+dz.appendChunk("k1", payload.slice(0, 8), true);
+dz.appendChunk("k1", payload.slice(8), false);
+const dropRes = dz.dispatchDrop("k1", "notes.txt", "text/plain");
+assert.equal(dropRes.ok, true);
+assert.deepEqual(dzDom.querySelector("#dz").dispatched.map((e) => e.type), ["dragenter", "dragover", "drop"]);
+assert.equal(dzDom.querySelector("#dz").dispatched[2].files[0].name, "notes.txt");
+const pasteRes = dz.dispatchPaste("k1", "notes.txt", "text/plain");
+assert.equal(pasteRes.ok, true);
+assert.equal(dzDom.querySelector("#ed").focused, true);
+assert.equal(dzDom.querySelector("#ed").dispatched[0].type, "paste");
+assert.equal(dzDom.querySelector("#ed").dispatched[0].files[0].name, "notes.txt");
+dz.clearCache("k1");
+assert.equal(global.window.__agy_chunks, undefined);
+assert.equal(global.window.__agy_dt_cache, undefined);
+
+// 2. C5 Hidden accessibility mirror filter + opacity/0x0 preservation
+const c5Dom = makeNode({
+  tag: "body",
+  children: [
+    {
+      tag: "model-response",
+      children: [
+        { tag: "div", classes: ["cdk-visually-hidden"], childNodes: [{ nodeType: 3, nodeValue: "Gemini said" }] },
+        { tag: "div", attrs: { "aria-hidden": "true" }, childNodes: [{ nodeType: 3, nodeValue: "a11y mirror" }] },
+        { tag: "span", hidden: true, childNodes: [{ nodeType: 3, nodeValue: "hidden attr" }] },
+        { tag: "div", computedStyle: { display: "none" }, childNodes: [{ nodeType: 3, nodeValue: "display none" }] },
+        { tag: "div", computedStyle: { visibility: "collapse" }, childNodes: [{ nodeType: 3, nodeValue: "collapsed" }] },
+        { tag: "div", classes: ["my-screen-reader-only"], childNodes: [{ nodeType: 3, nodeValue: "sr text" }] },
+        { tag: "div", computedStyle: { opacity: "0" }, childNodes: [{ nodeType: 3, nodeValue: "fade-in kept" }] },
+        {
+          tag: "pre",
+          rect: { width: 0, height: 0 },
+          offsetParent: null,
+          clientRects: [],
+          children: [
+            { tag: "code", rect: { width: 0, height: 0 }, offsetParent: null, clientRects: [], childNodes: [{ nodeType: 3, nodeValue: "print(42)" }] },
+          ],
+        },
+      ],
+    },
+  ],
+}, null);
+global.document = c5Dom;
+const settleMod = eval("(" + cfg.settleJs + ")")();
+const extractedC5 = settleMod.extractCleanResponseText(c5Dom.querySelector("model-response"));
+assert.ok(extractedC5.includes("fade-in kept"), "opacity:0 must not be pruned: " + extractedC5);
+assert.ok(extractedC5.includes("print(42)"), "0x0 pre>code must not be pruned: " + extractedC5);
+for (const forbidden of ["Gemini said", "a11y mirror", "hidden attr", "display none", "collapsed", "sr text"]) {
+  assert.ok(!extractedC5.includes(forbidden), "forbidden hidden text leaked: " + forbidden);
+}
+
+// 3. C6 line-anchored code fence parity
+assert.equal(settleMod.hasUnclosedCodeFence("Intro\n  ```python\nx = 1"), true);
+assert.equal(settleMod.hasUnclosedCodeFence("Intro\n  ```python\nx = 1\n  ```"), false);
+assert.equal(settleMod.hasUnclosedCodeFence("Inline ```foo``` should stay closed"), false);
+
+// 4. C7 Hybrid WeakSet + fingerprint turn identity (2->2 virtualization & in-place regenerate)
+const tagFn = eval("(" + cfg.tagTurnsJs + ")");
+const findFn = eval("(" + cfg.findTurnJs + ")");
+const resp0 = makeNode({ tag: "model-response", innerText: "Turn zero answer" }, null);
+const resp1 = makeNode({ tag: "model-response", innerText: "Turn one answer" }, null);
+const turnRoot = makeNode({ tag: "body" }, null);
+turnRoot.children = [resp0, resp1];
+global.document = turnRoot;
+tagFn({ selectors: ["model-response"] });
+assert.equal(findFn({ selectors: ["model-response"] }).found, false);
+
+// Virtualized 2->2: drop resp0, append resp2
+const resp2 = makeNode({ tag: "model-response", innerText: "Brand new turn two" }, null);
+turnRoot.children = [resp1, resp2];
+const virtRes = findFn({ selectors: ["model-response"] });
+assert.equal(virtRes.found, true);
+assert.equal(virtRes.mode, "new_node");
+assert.equal(virtRes.index, 1);
+
+// In-place regenerate: same node identity as baseline last (resp1), text changed
+turnRoot.children = [resp0, resp1];
+tagFn({ selectors: ["model-response"] });
+resp1.innerText = "Regenerated turn one answer";
+const regenRes = findFn({ selectors: ["model-response"] });
+assert.equal(regenRes.found, true);
+assert.equal(regenRes.mode, "inplace_regen");
+assert.equal(regenRes.index, 1);
+
+console.log(JSON.stringify({ ok: true }));
+"""
+    proc = subprocess.run(
+        ["node", "-e", harness_js],
+        input=json.dumps({
+            "dropzoneJs": gemini_dom_js.DROPZONE_UPLOAD_JS,
+            "settleJs": web_relay.STREAM_SETTLE_TRACKER_JS,
+            "tagTurnsJs": gemini_dom_js.TAG_BASELINE_TURNS_JS,
+            "findTurnJs": gemini_dom_js.FIND_ACTIVE_TURN_JS,
+        }),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert json.loads(proc.stdout.strip()) == {"ok": True}
+
+    # C7 URL transition classifier & /usage exclusion
+    assert web_relay.classify_gemini_url_transition(
+        "https://gemini.google.com/app",
+        "https://gemini.google.com/u/0/app/conv123?pli=1#frag",
+    ) == "SAME_CONVERSATION"
+    assert web_relay.classify_gemini_url_transition(
+        "https://gemini.google.com/u/0/app/conv123",
+        "https://gemini.google.com/u/0/app/conv999",
+    ) == "NAV_HIJACK"
+    assert web_relay.classify_gemini_url_transition(
+        "https://gemini.google.com/u/0/app/conv123",
+        "https://gemini.google.com/u/1/app/conv123",
+    ) == "ACCOUNT_SWITCH"
+    assert web_relay.classify_gemini_url_transition(
+        "https://gemini.google.com/app",
+        "https://gemini.google.com/u/0/usage",
+    ) == "EXCLUDED_ROUTE"
+    assert web_relay.infer_gemini_route(["https://gemini.google.com/u/2/usage"])["source"] == "generic_app"
+    assert web_relay.infer_gemini_route(["https://gemini.google.com/u/2/app/conv1"])["account_prefix"] == "/u/2"
+    with pytest.raises(web_relay.WebRelayError):
+        web_relay.infer_gemini_route([], explicit_url="https://gemini.google.com/u/0/usage")

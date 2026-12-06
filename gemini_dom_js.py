@@ -8,6 +8,9 @@ import json
 import sys
 from typing import Any, Dict, Optional, Sequence, Tuple
 
+DROPZONE_MAX_BYTES = 4 * 1024 * 1024
+DROPZONE_CHUNK_B64_CHARS = 524_288
+
 SCOPED_SEND_SELECTORS: Tuple[str, ...] = (
     'input-area-v2 button[data-test-id="send-button"]',
     '.input-area-container button[data-test-id="send-button"]',
@@ -360,6 +363,224 @@ CLICK_SEND_BUTTON_JS = f"() => ({COMPOSER_CONTROLS_JS.strip()})().clickSendButto
 CLICK_STOP_BUTTON_JS = f"() => ({STOP_CONTROLS_JS.strip()})().clickStopButton()"
 CAN_DISPATCH_ENTER_JS = f"() => ({COMPOSER_CONTROLS_JS.strip()})().canDispatchEnter()"
 
+IS_EXPLICITLY_HIDDEN_JS = r"""
+(el) => {
+  if (!el || el.nodeType !== 1) return false;
+  if (el.hidden === true) return true;
+  if (el.hasAttribute && el.hasAttribute("hidden")) return true;
+  if (el.getAttribute && String(el.getAttribute("aria-hidden") || "").trim().toLowerCase() === "true") {
+    return true;
+  }
+  if (typeof el.matches === "function" && el.matches('.cdk-visually-hidden, [class*="screen-reader"]')) {
+    return true;
+  }
+  const cs = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+  if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")) {
+    return true;
+  }
+  if (el.style && (el.style.display === "none" || el.style.visibility === "hidden" || el.style.visibility === "collapse")) {
+    return true;
+  }
+  return false;
+}
+""".strip()
+
+DROPZONE_UPLOAD_JS = r"""
+() => {
+  function ensureChunks(key, reset) {
+    if (!window.__agy_chunks || typeof window.__agy_chunks !== "object") {
+      window.__agy_chunks = {};
+    }
+    if (reset || !Array.isArray(window.__agy_chunks[key])) {
+      window.__agy_chunks[key] = [];
+    }
+    return window.__agy_chunks[key];
+  }
+
+  function appendChunk(uploadKey, b64Chunk, reset) {
+    const key = String(uploadKey || "default");
+    const arr = ensureChunks(key, Boolean(reset));
+    if (b64Chunk) arr.push(String(b64Chunk));
+    return { ok: true, chunks: arr.length };
+  }
+
+  function buildFile(uploadKey, fileName, mimeType) {
+    const key = String(uploadKey || "default");
+    if (!window.__agy_dt_cache || typeof window.__agy_dt_cache !== "object") {
+      window.__agy_dt_cache = {};
+    }
+    if (window.__agy_dt_cache[key] && window.__agy_dt_cache[key].dt && window.__agy_dt_cache[key].file) {
+      return window.__agy_dt_cache[key];
+    }
+    const chunks = (window.__agy_chunks && Array.isArray(window.__agy_chunks[key])) ? window.__agy_chunks[key] : [];
+    const fullB64 = chunks.join("");
+    if (!fullB64) return null;
+    const bin = atob(fullB64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    const resolvedType = mimeType || "text/plain";
+    const blob = new Blob([bytes], { type: resolvedType });
+    const file = new File([blob], fileName || "upload.txt", { type: resolvedType });
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    if (window.__agy_chunks) delete window.__agy_chunks[key];
+    window.__agy_dt_cache[key] = { dt, file };
+    return window.__agy_dt_cache[key];
+  }
+
+  function makeDragEvent(type, dt) {
+    try {
+      if (typeof DragEvent === "function") {
+        return new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt });
+      }
+    } catch (_e) {}
+    const ev = new Event(type, { bubbles: true, cancelable: true });
+    try {
+      Object.defineProperty(ev, "dataTransfer", { value: dt, configurable: true });
+    } catch (_eDef) {
+      ev.dataTransfer = dt;
+    }
+    return ev;
+  }
+
+  function makePasteEvent(dt) {
+    try {
+      if (typeof ClipboardEvent === "function") {
+        return new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt });
+      }
+    } catch (_e) {}
+    const ev = new Event("paste", { bubbles: true, cancelable: true });
+    try {
+      Object.defineProperty(ev, "clipboardData", { value: dt, configurable: true });
+    } catch (_eDef) {
+      ev.clipboardData = dt;
+    }
+    return ev;
+  }
+
+  function dispatchDrop(uploadKey, fileName, mimeType) {
+    const built = buildFile(uploadKey, fileName, mimeType);
+    if (!built) return { ok: false, reason: "missing_chunks" };
+    const target =
+      document.querySelector("div[xapfileselectordropzone]") ||
+      document.querySelector('.text-input-field, .input-area, input-area-v2');
+    if (!target) return { ok: false, reason: "no_dropzone_target" };
+    target.dispatchEvent(makeDragEvent("dragenter", built.dt));
+    target.dispatchEvent(makeDragEvent("dragover", built.dt));
+    target.dispatchEvent(makeDragEvent("drop", built.dt));
+    return { ok: true, stage: "dropzone", targetTag: String(target.tagName || "") };
+  }
+
+  function dispatchPaste(uploadKey, fileName, mimeType) {
+    const built = buildFile(uploadKey, fileName, mimeType);
+    if (!built) return { ok: false, reason: "missing_chunks" };
+    const sels = [
+      'rich-textarea [contenteditable="true"]',
+      'div.ql-editor[contenteditable="true"]',
+      'div[contenteditable="true"][role="textbox"]',
+      'textarea'
+    ];
+    let editor = null;
+    for (const s of sels) {
+      for (const el of document.querySelectorAll(s)) {
+        if (el.classList && el.classList.contains("ql-clipboard")) continue;
+        if (el.closest && el.closest('nav, aside, bard-sidenav, mat-sidenav, conversation-list')) continue;
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (r && r.width > 0 && r.height > 0) {
+          editor = el;
+          break;
+        }
+      }
+      if (editor) break;
+    }
+    if (!editor) return { ok: false, reason: "no_active_editor" };
+    if (typeof editor.focus === "function") editor.focus();
+    editor.dispatchEvent(makePasteEvent(built.dt));
+    return { ok: true, stage: "paste", targetTag: String(editor.tagName || "") };
+  }
+
+  function clearCache(uploadKey) {
+    if (uploadKey) {
+      const key = String(uploadKey);
+      if (window.__agy_chunks && typeof window.__agy_chunks === "object") {
+        delete window.__agy_chunks[key];
+      }
+      if (window.__agy_dt_cache && typeof window.__agy_dt_cache === "object") {
+        delete window.__agy_dt_cache[key];
+      }
+    }
+    if (!uploadKey || (window.__agy_chunks && Object.keys(window.__agy_chunks).length === 0)) {
+      try { delete window.__agy_chunks; } catch (_e1) { window.__agy_chunks = undefined; }
+    }
+    if (!uploadKey || (window.__agy_dt_cache && Object.keys(window.__agy_dt_cache).length === 0)) {
+      try { delete window.__agy_dt_cache; } catch (_e2) { window.__agy_dt_cache = undefined; }
+    }
+    return true;
+  }
+
+  return { appendChunk, buildFile, dispatchDrop, dispatchPaste, clearCache };
+}
+""".strip()
+
+TAG_BASELINE_TURNS_JS = r"""
+(arg) => {
+  const sels = (arg && arg.selectors) || ["model-response"];
+  let nodes = [];
+  for (const s of sels) {
+    const found = Array.from(document.querySelectorAll(s));
+    if (found.length) {
+      nodes = found;
+      break;
+    }
+  }
+  const fp = (el) => {
+    if (!el) return "";
+    const t = String((el.innerText !== undefined ? el.innerText : el.textContent) || "").trim();
+    return t.length + ":" + t.slice(0, 48) + ":" + t.slice(-48);
+  };
+  const last = nodes.length ? nodes[nodes.length - 1] : null;
+  window.__agyTurnBase = { set: new WeakSet(nodes), last: last, fp: fp(last), count: nodes.length };
+  return { count: nodes.length, fp: window.__agyTurnBase.fp };
+}
+""".strip()
+
+FIND_ACTIVE_TURN_JS = r"""
+(arg) => {
+  const sels = (arg && arg.selectors) || ["model-response"];
+  let nodes = [];
+  for (const s of sels) {
+    const found = Array.from(document.querySelectorAll(s));
+    if (found.length) {
+      nodes = found;
+      break;
+    }
+  }
+  if (!nodes.length) return { found: false, count: 0, index: -1, mode: "none", fp: "" };
+  const fp = (el) => {
+    if (!el) return "";
+    const t = String((el.innerText !== undefined ? el.innerText : el.textContent) || "").trim();
+    return t.length + ":" + t.slice(0, 48) + ":" + t.slice(-48);
+  };
+  const base = window.__agyTurnBase;
+  if (!base || !(base.set instanceof WeakSet)) {
+    const lastIdx = nodes.length - 1;
+    return { found: true, count: nodes.length, index: lastIdx, mode: "no_baseline", fp: fp(nodes[lastIdx]) };
+  }
+  for (let i = nodes.length - 1; i >= 0; i -= 1) {
+    const el = nodes[i];
+    if (!base.set.has(el)) {
+      return { found: true, count: nodes.length, index: i, mode: "new_node", fp: fp(el) };
+    }
+    if (el === base.last && fp(el) !== base.fp) {
+      return { found: true, count: nodes.length, index: i, mode: "inplace_regen", fp: fp(el) };
+    }
+  }
+  return { found: false, count: nodes.length, index: -1, mode: "unchanged", fp: "" };
+}
+""".strip()
+
 EXPORTS: Dict[str, str] = {
     "COMPOSER_CONTROLS_JS": COMPOSER_CONTROLS_JS.strip(),
     "STOP_CONTROLS_JS": STOP_CONTROLS_JS.strip(),
@@ -369,6 +590,10 @@ EXPORTS: Dict[str, str] = {
     "CLICK_SEND_BUTTON_JS": CLICK_SEND_BUTTON_JS,
     "CLICK_STOP_BUTTON_JS": CLICK_STOP_BUTTON_JS,
     "CAN_DISPATCH_ENTER_JS": CAN_DISPATCH_ENTER_JS,
+    "IS_EXPLICITLY_HIDDEN_JS": IS_EXPLICITLY_HIDDEN_JS,
+    "DROPZONE_UPLOAD_JS": DROPZONE_UPLOAD_JS,
+    "TAG_BASELINE_TURNS_JS": TAG_BASELINE_TURNS_JS,
+    "FIND_ACTIVE_TURN_JS": FIND_ACTIVE_TURN_JS,
 }
 
 
