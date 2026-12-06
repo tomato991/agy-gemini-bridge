@@ -1536,6 +1536,7 @@ async function handleRelay(params) {
   const candidates = Array.isArray(params.candidates) && params.candidates.length ? params.candidates : ["4 Neon", "4 Carbon", "4 Hydrogen"];
   const thinking = String(params.thinking || "High");
   const timeoutS = Math.max(15, Number(params.timeout) || 240);
+  const retryTimeoutS = timeoutS < 300 ? 300 : (timeoutS < 900 ? Math.min(900, Math.ceil((timeoutS + 120) / 60) * 60) : timeoutS);
   const uploadTimeoutS = Math.max(5, Number(params.upload_timeout) || 30);
   const uploadStallFastFailS = Math.max(0.5, Number(params.upload_stall_fast_fail_s) || 12);
   const debugUpload = Boolean(params.debug_upload);
@@ -1703,7 +1704,7 @@ async function handleRelay(params) {
           error:
             "Timed out mid-stream while Gemini was still generating (" +
             taskId +
-            "). Retry with --timeout 300; chat_url=" +
+            "). Retry with --timeout " + retryTimeoutS + "; chat_url=" +
             (chatUrl || "<unavailable>") +
             ". If Web Gemini finished in Chrome, recover via `agy-bridge pull-doc --task-id " +
             taskId +
@@ -1744,7 +1745,7 @@ async function handleRelay(params) {
           error:
             "Timed out waiting for Gemini response via warm pool (" +
             taskId +
-            "). Retry with --timeout 300; chat_url=" +
+            "). Retry with --timeout " + retryTimeoutS + "; chat_url=" +
             (chatUrl || "<unavailable>") +
             ". Recover via `agy-bridge pull-doc --task-id " +
             taskId +

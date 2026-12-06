@@ -3390,6 +3390,13 @@ def _relay_via_http_api_channel(
     eff_cfg = cfg if isinstance(cfg, dict) else {}
     avail, info = _check_http_api_pool_status(eff_cfg)
     if not avail:
+        reason = str(info.get("reason") or "")
+        if reason.startswith("billing_cooldown_402"):
+            rem_s = int(round(float(info.get("billing_cooldown_remaining_s") or 0.0)))
+            raise BridgeError(
+                f"HTTP API pool is in billing cooldown after HTTP 402 ({rem_s}s remaining; "
+                f"rotate {info.get('key_env')} or top up prepayment credits)."
+            )
         raise BridgeError(
             "HTTP API pool is disabled or API key env var is unset "
             f"(api_pool_enabled={info.get('enabled')}, key_env={info.get('key_env')})."
@@ -3408,6 +3415,7 @@ def _relay_via_http_api_channel(
             api_key=api_key,
             model=api_model,
             timeout_s=float(timeout),
+            cfg=eff_cfg,
         )
     else:
         raise BridgeError("pool_router module is required for --mode http-api execution")
@@ -3710,6 +3718,7 @@ def _failover_from_browser_harness(
                         llm_url=eff_llm_url,
                         llm_model=eff_llm_model,
                         timeout=timeout,
+                        cfg=cfg,
                     )
                     if inline_fallback_note:
                         res_md = _annotate_inline_fallback_md(res_md, inline_fallback_note)
@@ -3852,9 +3861,37 @@ def _execute_web_relay_with_failover(
         hop_pool, hop_model, hop_thinking = cascade[cascade_idx]
 
         if hop_pool == "http-api":
-            res_md, api_meta = _relay_via_http_api_channel(
-                task_id, cur_task_text, model=hop_model, cfg=cfg, timeout=timeout
-            )
+            try:
+                res_md, api_meta = _relay_via_http_api_channel(
+                    task_id, cur_task_text, model=hop_model, cfg=cfg, timeout=timeout
+                )
+            except Exception as api_exc:
+                err_s = str(api_exc)
+                billing_cls = getattr(pool_router, "HttpApiBillingError", None) if pool_router is not None else None
+                is_billing = bool(billing_cls is not None and isinstance(api_exc, billing_cls)) or bool(
+                    pool_router is not None
+                    and hasattr(pool_router, "is_http_api_billing_error")
+                    and pool_router.is_http_api_billing_error(402 if "402" in err_s else None, err_s)
+                )
+                if is_billing and pool_router is not None and hasattr(pool_router, "trip_http_api_billing_cooldown"):
+                    try:
+                        _, _b_info = _check_http_api_pool_status(cfg)
+                        _k_env = str(_b_info.get("key_env") or "AGY_GEMINI_API_KEY")
+                        pool_router.trip_http_api_billing_cooldown(
+                            cfg,
+                            api_key=os.environ.get(_k_env, "").strip(),
+                            detail=err_s,
+                            status_code=402,
+                        )
+                    except Exception:
+                        pass
+                if is_billing and cascade_idx + 1 < len(cascade):
+                    cascade_idx += 1
+                    cascade_hops += 1
+                    continue
+                if is_billing:
+                    raise BridgeError(f"HTTP API billing exhausted (cooldown active): {err_s}") from None
+                raise
             api_meta["cascade_hops"] = cascade_hops
             if cascade_hops > 0:
                 api_meta["fallback_used"] = True
@@ -3869,6 +3906,7 @@ def _execute_web_relay_with_failover(
                 llm_url=str(cfg.get("local_llm_url") or llm_url or DEFAULT_LLM_URL),
                 llm_model=str(cfg.get("local_llm_model") or hop_model or llm_model),
                 timeout=timeout,
+                cfg=cfg,
             )
             loc_meta: Dict[str, Any] = {
                 "selected_model": str(cfg.get("local_llm_model") or hop_model or llm_model),

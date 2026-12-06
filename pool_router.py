@@ -946,6 +946,140 @@ def _scrub_url_credentials(url: str) -> str:
     return cleaned.rstrip("?&")
 
 
+DEFAULT_HTTP_API_BILLING_COOLDOWN_SECONDS = 21600.0
+_BILLING_EXHAUSTED_TOKENS = (
+    "prepayment credits",
+    "credits are depleted",
+    "credit is depleted",
+    "insufficient credit",
+    "billing disabled",
+    "billing account",
+    "payment required",
+)
+
+
+class HttpApiBillingError(RuntimeError):
+    """Raised when the HTTP API pool rejects a call due to depleted credits / HTTP 402."""
+
+
+def is_http_api_billing_error(status_code: Optional[int], detail: str = "") -> bool:
+    """Return True when an HTTP API error indicates depleted prepayment/billing (e.g. HTTP 402)."""
+    try:
+        if status_code is not None and int(status_code) == 402:
+            return True
+    except (TypeError, ValueError):
+        pass
+    low = str(detail or "").lower()
+    if not low:
+        return False
+    if "http api error 402" in low or '"code": 402' in low or '"code":402' in low:
+        return True
+    return any(tok in low for tok in _BILLING_EXHAUSTED_TOKENS)
+
+
+def _api_key_fingerprint(api_key: str) -> str:
+    secret = (api_key or "").strip()
+    if not secret:
+        return ""
+    import hashlib
+
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:12]
+
+
+def _resolve_http_api_billing_state_path(cfg: Optional[Dict[str, Any]] = None) -> Path:
+    env_override = os.environ.get("AGY_BRIDGE_HTTP_API_STATE", "").strip()
+    if env_override:
+        return Path(env_override)
+    config = cfg if isinstance(cfg, dict) else {}
+    cfg_path = str(config.get("api_pool_billing_state_path") or "").strip()
+    if cfg_path:
+        return Path(cfg_path).expanduser()
+    return Path.home() / ".cache" / "agy-gemini-bridge" / "http_api_billing_state.json"
+
+
+def _resolve_billing_cooldown_seconds(cfg: Optional[Dict[str, Any]] = None) -> float:
+    raw_env = os.environ.get("AGY_BRIDGE_API_BILLING_COOLDOWN_S", "").strip()
+    config = cfg if isinstance(cfg, dict) else {}
+    raw = raw_env or config.get("api_pool_billing_cooldown_seconds")
+    if raw is None or raw == "":
+        return DEFAULT_HTTP_API_BILLING_COOLDOWN_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_HTTP_API_BILLING_COOLDOWN_SECONDS
+
+
+def get_http_api_billing_cooldown(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    api_key: str = "",
+    now_ts: Optional[float] = None,
+) -> Tuple[bool, float, float]:
+    """Return (active, remaining_s, until_ts). Auto-clears on expiry or API key rotation."""
+    path = _resolve_http_api_billing_state_path(cfg)
+    if not path.is_file():
+        return False, 0.0, 0.0
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, 0.0, 0.0
+    if not isinstance(data, dict):
+        return False, 0.0, 0.0
+    try:
+        until_ts = float(data.get("cooldown_until_ts") or 0.0)
+    except (TypeError, ValueError):
+        return False, 0.0, 0.0
+    now = time.time() if now_ts is None else float(now_ts)
+    if until_ts <= now:
+        return False, 0.0, 0.0
+    stored_fp = str(data.get("key_fingerprint") or "")
+    cur_fp = _api_key_fingerprint(api_key)
+    if stored_fp and cur_fp and stored_fp != cur_fp:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False, 0.0, 0.0
+    return True, max(0.0, until_ts - now), until_ts
+
+
+def trip_http_api_billing_cooldown(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    api_key: str = "",
+    detail: str = "",
+    status_code: int = 402,
+) -> float:
+    """Persist a billing cooldown for the current API key fingerprint (never stores raw key)."""
+    cooldown_s = _resolve_billing_cooldown_seconds(cfg)
+    if cooldown_s <= 0.0:
+        return 0.0
+    now = time.time()
+    until_ts = now + cooldown_s
+    path = _resolve_http_api_billing_state_path(cfg)
+    payload = {
+        "status_code": int(status_code),
+        "tripped_at_ts": round(now, 3),
+        "cooldown_until_ts": round(until_ts, 3),
+        "cooldown_seconds": round(cooldown_s, 1),
+        "key_fingerprint": _api_key_fingerprint(api_key),
+        "reason": _redact_error_text(str(detail or ""), api_key)[:240],
+    }
+    try:
+        _atomic_write_json(path, payload)
+    except Exception:
+        pass
+    return until_ts
+
+
+def clear_http_api_billing_cooldown(cfg: Optional[Dict[str, Any]] = None) -> None:
+    """Remove any persisted HTTP API billing cooldown file."""
+    try:
+        _resolve_http_api_billing_state_path(cfg).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def check_http_api_available(cfg: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any]]:
     """Return True only when api_pool_enabled is truthy and a configured key env var is non-empty."""
     config = cfg or {}
@@ -967,10 +1101,13 @@ def check_http_api_available(cfg: Optional[Dict[str, Any]] = None) -> Tuple[bool
             env_candidates.append(env_name)
 
     resolved_key_env = primary_key_env
+    resolved_key_val = ""
     key_present = False
     for env_name in env_candidates:
-        if os.environ.get(env_name, "").strip():
+        cand_val = os.environ.get(env_name, "").strip()
+        if cand_val:
             resolved_key_env = env_name
+            resolved_key_val = cand_val
             key_present = True
             break
 
@@ -980,11 +1117,21 @@ def check_http_api_available(cfg: Optional[Dict[str, Any]] = None) -> Tuple[bool
         raw_base_url = "https://generativelanguage.googleapis.com/v1beta"
     base_url = _scrub_url_credentials(raw_base_url)
 
-    available = enabled and key_present
+    billing_active = False
+    billing_rem_s = 0.0
+    billing_until_ts = 0.0
+    if enabled and key_present:
+        billing_active, billing_rem_s, billing_until_ts = get_http_api_billing_cooldown(
+            config, api_key=resolved_key_val
+        )
+
+    available = enabled and key_present and not billing_active
     if not enabled:
         reason = "api_pool_disabled"
     elif not key_present:
         reason = f"missing_env:{','.join(env_candidates)}"
+    elif billing_active:
+        reason = f"billing_cooldown_402:{int(round(billing_rem_s))}s"
     else:
         reason = "ready"
     return available, {
@@ -996,6 +1143,8 @@ def check_http_api_available(cfg: Optional[Dict[str, Any]] = None) -> Tuple[bool
         "base_url": base_url,
         "model": model,
         "reason": reason,
+        "billing_cooldown_remaining_s": round(billing_rem_s, 1) if billing_active else 0.0,
+        "billing_cooldown_until_ts": round(billing_until_ts, 3) if billing_active else 0.0,
     }
 
 
@@ -1033,6 +1182,7 @@ def relay_via_http_api(
     api_key: str,
     model: str,
     timeout_s: float = 120.0,
+    cfg: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Execute prompt via Gemini REST or OpenAI-compatible HTTP API with key redaction."""
     import urllib.error
@@ -1094,6 +1244,14 @@ def relay_via_http_api(
             pass
         safe_reason = _redact_error_text(str(exc.reason or ""), secret)
         msg = _redact_error_text(f"HTTP API error {exc.code}: {err_detail or safe_reason}", secret)
+        if is_http_api_billing_error(exc.code, err_detail or safe_reason):
+            trip_http_api_billing_cooldown(
+                cfg,
+                api_key=secret,
+                detail=err_detail or safe_reason,
+                status_code=int(getattr(exc, "code", 402) or 402),
+            )
+            raise HttpApiBillingError(msg) from None
         raise RuntimeError(msg) from None
     except Exception as exc:
         msg = _redact_error_text(f"HTTP API request failed ({type(exc).__name__}): {exc}", secret)
