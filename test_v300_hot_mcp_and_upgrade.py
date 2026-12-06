@@ -668,6 +668,59 @@ class HotMcpAndUpgradeTests(unittest.TestCase):
         self.assertTrue(up_json["ok"])
         self.assertTrue(up_json["dry_run"])
 
+    def test_upgrade_ops_version_lockstep_and_dynamic_server_version(self) -> None:
+        mcp_srv_src = (REPO_ROOT / "plugins" / "agy-gemini-bridge" / "scripts" / "mcp_server.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(f'SERVER_VERSION = "{upgrade_ops.UPGRADE_OPS_VERSION}"', mcp_srv_src)
+        self.assertEqual(upgrade_ops.UPGRADE_OPS_VERSION, "3.2.0")
+
+        origin_dir = self.tmp_path / "origin_ver.git"
+        work_dir = self.tmp_path / "repo_ver"
+        subprocess.run(["git", "init", "--bare", str(origin_dir)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(origin_dir), str(work_dir)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work_dir), "config", "user.email", "ci@example.com"], check=True)
+        subprocess.run(["git", "-C", str(work_dir), "config", "user.name", "CI"], check=True)
+        for rel in (
+            "upgrade_ops.py",
+            "mcp_worker.py",
+            "bridge.py",
+            "dx_ops.py",
+            "autopilot.py",
+            "guard_ops.py",
+            "web_relay.py",
+            "analytics.py",
+            "pool_router.py",
+            "_bridge_util.py",
+            "plugins/agy-gemini-bridge/scripts/mcp_server.py",
+            "plugins/agy-gemini-bridge/scripts/mcp_shim.py",
+        ):
+            src_f = REPO_ROOT / rel
+            if src_f.is_file():
+                dst_f = work_dir / rel
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_f, dst_f)
+
+        custom_srv = work_dir / "plugins" / "agy-gemini-bridge" / "scripts" / "mcp_server.py"
+        custom_srv.write_text(
+            custom_srv.read_text(encoding="utf-8").replace('SERVER_VERSION = "3.2.0"', 'SERVER_VERSION = "3.2.9"'),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(work_dir), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work_dir), "commit", "-m", "bump"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work_dir), "push", "origin", "HEAD"], check=True, capture_output=True)
+
+        env = self._isolated_env()
+        env["AGY_BRIDGE_REPO_ROOT"] = str(work_dir)
+        res = upgrade_ops.run_upgrade(work_dir, skip_pull=True, json_output=True, env=env)
+        self.assertTrue(res["ok"], msg=res)
+        self._spawned_pids.append(int(res["worker_pid"]))
+        self.assertEqual(res["server_version"], "3.2.9")
+        epoch_data = mcp_worker.read_active_epoch(self.epoch_file)
+        self.assertIsNotNone(epoch_data)
+        assert epoch_data is not None
+        self.assertEqual(epoch_data.get("server_version"), "3.2.9")
+
 
 if __name__ == "__main__":
     unittest.main()

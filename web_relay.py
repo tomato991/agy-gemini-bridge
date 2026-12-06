@@ -698,10 +698,35 @@ CLICK_UPLOAD_FILES_MENU_ITEM_JS = r"""
 
 SCORE_AND_MARK_FILE_INPUT_JS = r"""
 () => {
-  document.querySelectorAll("input[data-agy-idx]").forEach((el) => el.removeAttribute("data-agy-idx"));
+  const collectInputs = (rootNode, out, seen) => {
+    if (!rootNode || seen.has(rootNode)) return;
+    seen.add(rootNode);
+    if (rootNode.querySelectorAll) {
+      rootNode.querySelectorAll("input[data-agy-idx]").forEach((el) => el.removeAttribute("data-agy-idx"));
+      rootNode.querySelectorAll('input[type="file"]').forEach((el) => out.push(el));
+      rootNode.querySelectorAll("*").forEach((el) => {
+        if (el.shadowRoot) collectInputs(el.shadowRoot, out, seen);
+      });
+    }
+  };
+  const inputs = [];
+  collectInputs(document, inputs, new Set());
+  const hasComposerAncestor = (node) => {
+    let cur = node;
+    while (cur) {
+      if (
+        cur.closest &&
+        cur.closest("rich-textarea, chat-window, .input-area, .input-area-container, [data-test-id*='composer'], form")
+      ) {
+        return true;
+      }
+      const root = cur.getRootNode ? cur.getRootNode() : null;
+      cur = root && root.host ? root.host : null;
+    }
+    return false;
+  };
   const imageTokens = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".heic", ".avif", ".ico", ".tiff"]);
   const textTokens = new Set([".txt", "text/plain", "text/*", ".md", ".csv", ".json", ".pdf", "application/*"]);
-  const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
   let best = null;
   let validCount = 0;
   const summary = [];
@@ -711,9 +736,7 @@ SCORE_AND_MARK_FILE_INPUT_JS = r"""
     const isGeneric = tokens.length === 0 || tokens.includes("*/*");
     const hasText = tokens.some((t) => textTokens.has(t) || t.startsWith("text/"));
     const isImageOnly = tokens.length > 0 && !isGeneric && !hasText && tokens.every((t) => t.startsWith("image/") || imageTokens.has(t));
-    const inComposer = Boolean(
-      el.closest("rich-textarea, chat-window, .input-area, .input-area-container, [data-test-id*='composer'], form")
-    );
+    const inComposer = hasComposerAncestor(el);
     let score = -1;
     if (!el.disabled && !isImageOnly) {
       score = 10;
@@ -2535,56 +2558,108 @@ def _build_thinking_candidates(thinking: str) -> List[str]:
     return [want]
 
 
+def _model_matches_label(label: str, cand: str, *, allow_bare: bool = True) -> bool:
+    """Match a model pill/item label against cand (full match first, optional bare word-boundary)."""
+    low = (label or "").strip().lower()
+    target = (cand or "").strip().lower()
+    if not low or not target:
+        return False
+    if target in low:
+        return True
+    if allow_bare:
+        bare = re.sub(r"^4\s+", "", target).strip()
+        if bare and re.search(rf"(?<![a-z0-9]){re.escape(bare)}(?![a-z0-9])", low):
+            return True
+    return False
+
+
+_MODE_PILL_TEXT_RE = re.compile(
+    r"^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)",
+    re.IGNORECASE,
+)
+_MODEL_SELECT_DIAG_LOCAL = threading.local()
+
+
 def _select_gemini_model(
     page: Any,
     requested_model: str,
     thinking: str = "",
 ) -> Tuple[str, bool]:
-    """Attempt model selection with graceful fallback chain; returns (selected_model, fallback_used)."""
+    """Attempt model selection with overlay polling, 2x primary retry, and post-Escape verify."""
     candidates = _build_model_candidates(requested_model)
     switcher_selectors = (
         'button[data-test-id="bard-mode-menu-button"]',
         "bard-mode-switcher button",
         '[data-test-id*="model-selector"] button',
-        'button[aria-label*="model" i]',
         'button[aria-label*="mode" i]',
+        'button[aria-label*="model" i]',
     )
-    switcher = None
-    current_label = ""
-    for sel in switcher_selectors:
-        loc = page.locator(sel).first
+    menu_item_selectors = (
+        'gem-menu-item[role="menuitemradio"]',
+        '[role="menuitemradio"]',
+        '[role="menuitem"]',
+        '[role="option"]',
+        "button.mat-mdc-menu-item",
+        ".cdk-overlay-pane button",
+    )
+
+    def _find_switcher() -> Tuple[Any, str]:
+        for sel in switcher_selectors:
+            loc = page.locator(sel).first
+            try:
+                if loc.is_visible(timeout=800) is True:
+                    raw_lbl = loc.inner_text()
+                    return loc, (raw_lbl.strip() if isinstance(raw_lbl, str) else "")
+            except Exception:
+                continue
         try:
-            if loc.is_visible(timeout=800) is True:
-                switcher = loc
-                raw_lbl = loc.inner_text()
-                if isinstance(raw_lbl, str):
-                    current_label = raw_lbl.strip()
-                break
+            btns = page.locator("button")
+            cnt = btns.count()
+            if isinstance(cnt, int) and cnt > 0:
+                for bidx in range(min(cnt, 40)):
+                    b = btns.nth(bidx)
+                    try:
+                        if b.is_visible(timeout=150) is not True:
+                            continue
+                        raw_lbl = b.inner_text()
+                        if isinstance(raw_lbl, str) and _MODE_PILL_TEXT_RE.search(raw_lbl.strip()):
+                            return b, raw_lbl.strip()
+                    except Exception:
+                        continue
         except Exception:
-            continue
+            # SAFETY: Playwright fallback button scan is best-effort
+            return None, ""
+        return None, ""
 
-    if switcher is None:
-        return (requested_model or "default", False) if requested_model == "default" else ("default", True)
-
-    selected_model = current_label or "default"
-    fallback_used = False
-    already_selected = bool(current_label and requested_model.lower() in current_label.lower())
-    if not already_selected:
+    def _read_pill(loc: Any) -> str:
         try:
-            switcher.click()
+            raw_lbl = loc.inner_text()
+            return raw_lbl.strip() if isinstance(raw_lbl, str) else ""
         except Exception:
-            return (current_label or "default"), True
+            return ""
 
-        menu_item_selectors = (
-            'gem-menu-item[role="menuitemradio"]',
-            '[role="menuitemradio"]',
-            '[role="menuitem"]',
-            '[role="option"]',
-            "button.mat-mdc-menu-item",
-            ".cdk-overlay-pane button",
-        )
-        matched_model = False
-        for cand in candidates:
+    def _is_disabled(item: Any) -> bool:
+        try:
+            if item.is_disabled() is True:
+                return True
+        except Exception:
+            # SAFETY: mock or transient Playwright locator may not support is_disabled
+            return False
+        try:
+            if str(item.get_attribute("aria-disabled") or "").strip().lower() == "true":
+                return True
+            if "mat-mdc-menu-item-disabled" in str(item.get_attribute("class") or ""):
+                return True
+        except Exception:
+            # SAFETY: transient Playwright attribute probe failure treated as enabled
+            return False
+        return False
+
+    def _poll_visible_items(max_wait_s: float = 2.0, step_s: float = 0.15) -> List[Tuple[Any, str, bool]]:
+        dl = time.monotonic() + max_wait_s
+        while True:
+            found: List[Tuple[Any, str, bool]] = []
+            seen_txt: set = set()
             for msel in menu_item_selectors:
                 locs = page.locator(msel)
                 try:
@@ -2596,54 +2671,142 @@ def _select_gemini_model(
                 for idx in range(cnt):
                     item = locs.nth(idx)
                     try:
-                        if item.is_visible(timeout=300) is not True:
+                        if item.is_visible(timeout=200) is not True:
                             continue
                         txt = item.inner_text()
-                        if not isinstance(txt, str):
+                        if not isinstance(txt, str) or not txt.strip():
                             continue
-                        if cand.lower() in txt.lower():
-                            item.click()
-                            selected_model = cand
-                            fallback_used = cand.lower() != requested_model.lower()
-                            matched_model = True
-                            break
+                        norm_txt = txt.strip()
+                        if norm_txt in seen_txt:
+                            continue
+                        seen_txt.add(norm_txt)
+                        found.append((item, norm_txt, _is_disabled(item)))
                     except Exception:
                         continue
-                if matched_model:
+            if found or time.monotonic() >= dl:
+                return found
+            time.sleep(step_s)
+
+    def _click_candidate(items: List[Tuple[Any, str, bool]], cand: str) -> bool:
+        for allow_bare in (False, True):
+            for item, norm_txt, disabled in items:
+                if disabled:
+                    continue
+                if _model_matches_label(norm_txt, cand, allow_bare=allow_bare):
+                    try:
+                        item.click()
+                        return True
+                    except Exception:
+                        continue
+        return False
+
+    switcher, current_label = _find_switcher()
+    if switcher is None:
+        return (requested_model or "default", False) if requested_model == "default" else ("default", True)
+
+    primary = candidates[0] if candidates else (requested_model or "default")
+    model_already_ok = bool(candidates and current_label and _model_matches_label(current_label, primary))
+    selected_model = primary if model_already_ok else (current_label or "default")
+    fallback_used = False
+    picker_items_seen: List[str] = []
+    model_select_attempts = 0
+    pill_after_model = current_label
+    clicked_thinking = False
+    _MODEL_SELECT_DIAG_LOCAL.last_diag = {}
+
+    if not model_already_ok and candidates:
+        primary_selected = False
+        last_items: List[Tuple[Any, str, bool]] = []
+        for try_round in range(2):
+            model_select_attempts += 1
+            if try_round > 0:
+                try:
+                    page.keyboard.press("Escape")
+                except Exception as esc_exc:
+                    # SAFETY: Escape dismiss before retry is best-effort
+                    del esc_exc
+                time.sleep(0.15)
+            try:
+                switcher.click()
+            except Exception:
+                continue
+            last_items = _poll_visible_items(max_wait_s=2.0, step_s=0.15)
+            if last_items:
+                picker_items_seen = [txt for _, txt, _ in last_items[:12]]
+            if _click_candidate(last_items, primary):
+                time.sleep(0.2)
+                pill_after = _read_pill(switcher)
+                if (not pill_after) or _model_matches_label(pill_after, primary) or pill_after.lower() in ("auto", "default"):
+                    selected_model = primary
+                    pill_after_model = pill_after or primary
+                    primary_selected = True
                     break
-            if matched_model:
-                break
-        if not matched_model:
+        if not primary_selected and last_items:
+            primary_disabled = any(
+                disabled and _model_matches_label(txt, primary) for _, txt, disabled in last_items
+            )
+            primary_present = any(_model_matches_label(txt, primary) for _, txt, _ in last_items)
+            if (not primary_present) or primary_disabled:
+                for cand in candidates[1:]:
+                    if _click_candidate(last_items, cand):
+                        selected_model = cand
+                        fallback_used = cand.lower() != primary.lower()
+                        pill_after_model = _read_pill(switcher) or cand
+                        primary_selected = True
+                        break
+        if not primary_selected:
             fallback_used = True
-    else:
-        selected_model = current_label
 
     thinking_candidates = _build_thinking_candidates(thinking)
     if thinking_candidates:
         try:
             sub_locs = page.locator('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item')
             sub_cnt = sub_locs.count()
+            has_vis_sub = False
+            if isinstance(sub_cnt, int) and sub_cnt > 0:
+                for idx in range(sub_cnt):
+                    try:
+                        if sub_locs.nth(idx).is_visible(timeout=150) is True and "thinking" in (sub_locs.nth(idx).inner_text() or "").lower():
+                            has_vis_sub = True
+                            break
+                    except Exception:
+                        continue
+            if not has_vis_sub:
+                try:
+                    switcher.click()
+                    _poll_visible_items(max_wait_s=1.2, step_s=0.15)
+                except Exception as open_exc:
+                    # SAFETY: menu reopen before thinking selection is best-effort
+                    del open_exc
+                sub_locs = page.locator('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item')
+                sub_cnt = sub_locs.count()
             if isinstance(sub_cnt, int) and sub_cnt > 0:
                 for idx in range(sub_cnt):
                     sub = sub_locs.nth(idx)
                     try:
                         if sub.is_visible(timeout=200) is True and "thinking" in (sub.inner_text() or "").lower():
                             sub.click()
-                            time.sleep(0.2)
+                            dl_sub = time.monotonic() + 1.2
                             t_locs = page.locator(
                                 '.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"]'
                             )
                             t_cnt = t_locs.count()
+                            while (not isinstance(t_cnt, int) or t_cnt <= 0) and time.monotonic() < dl_sub:
+                                time.sleep(0.15)
+                                t_cnt = t_locs.count()
                             if isinstance(t_cnt, int) and t_cnt > 0:
                                 picked_thinking = False
                                 for cand_think in thinking_candidates:
                                     for tidx in range(t_cnt):
                                         titem = t_locs.nth(tidx)
+                                        if _is_disabled(titem):
+                                            continue
                                         lines = (titem.inner_text() or "").strip().splitlines()
                                         ttxt = lines[0].strip().lower() if lines else ""
                                         if ttxt == cand_think:
                                             titem.click()
                                             picked_thinking = True
+                                            clicked_thinking = True
                                             break
                                     if picked_thinking:
                                         break
@@ -2657,6 +2820,41 @@ def _select_gemini_model(
         page.keyboard.press("Escape")
     except Exception:
         pass
+
+    post_label = _read_pill(switcher)
+    should_verify_post = bool(
+        post_label
+        and post_label.lower() not in ("auto", "default")
+        and selected_model != "default"
+        and (clicked_thinking or (post_label != current_label) or (post_label != pill_after_model))
+    )
+    if should_verify_post and not _model_matches_label(post_label, selected_model):
+        try:
+            switcher.click()
+            re_items = _poll_visible_items(max_wait_s=1.5, step_s=0.15)
+            if re_items:
+                picker_items_seen = [txt for _, txt, _ in re_items[:12]]
+            model_select_attempts += 1
+            _click_candidate(re_items, selected_model)
+            time.sleep(0.2)
+            page.keyboard.press("Escape")
+            post_label = _read_pill(switcher)
+        except Exception as re_exc:
+            # SAFETY: post-Escape model verification retry is best-effort
+            del re_exc
+        if post_label and post_label.lower() not in ("auto", "default") and not _model_matches_label(post_label, selected_model):
+            first_line = post_label.splitlines()[0].strip()
+            if first_line:
+                selected_model = first_line
+                fallback_used = selected_model.lower() != primary.lower()
+
+    diag_payload: Dict[str, Any] = {}
+    if picker_items_seen:
+        diag_payload["picker_items_seen"] = picker_items_seen
+    if model_select_attempts:
+        diag_payload["model_select_attempts"] = model_select_attempts
+    _MODEL_SELECT_DIAG_LOCAL.last_diag = diag_payload
+
     return selected_model, fallback_used
 
 
@@ -3175,7 +3373,11 @@ def relay_via_web_gemini(
                                 f"Could not locate Gemini prompt input on {target_url} for task {task_id}"
                             )
 
-                        selected_model, fallback_used = _select_gemini_model(page, model, thinking=thinking)
+                        _MODEL_SELECT_DIAG_LOCAL.last_diag = {}
+                        selected_model, fallback_used = _select_gemini_model(
+                            page, model, thinking=thinking
+                        )
+                        cdp_model_diag = dict(getattr(_MODEL_SELECT_DIAG_LOCAL, "last_diag", None) or {})
                         if specs:
                             up_kwargs: Dict[str, Any] = {
                                 "upload_timeout": upload_timeout,
@@ -3362,6 +3564,10 @@ def relay_via_web_gemini(
                         acct_idx = _extract_account_index(target_url)
                         if acct_idx is not None:
                             res_payload["account_index"] = acct_idx
+                        if cdp_model_diag.get("picker_items_seen"):
+                            res_payload["picker_items_seen"] = cdp_model_diag["picker_items_seen"]
+                        if cdp_model_diag.get("model_select_attempts") is not None:
+                            res_payload["model_select_attempts"] = cdp_model_diag["model_select_attempts"]
                         return res_payload
                     finally:
                         try:
@@ -3816,6 +4022,36 @@ def _s_upload(file_paths, selector='input[type="file"][data-agy-idx="0"]'):
     qres = _s_cdp("DOM.querySelector", nodeId=root_id, selector=selector)
     input_id = qres.get("nodeId") if isinstance(qres, dict) else None
     if not input_id:
+        shadow_eval = _s_cdp(
+            "Runtime.evaluate",
+            expression=(
+                "(() => {"
+                "const sel = " + json.dumps(selector) + ";"
+                "const walk = (root, seen) => {"
+                "  if (!root || seen.has(root)) return null;"
+                "  seen.add(root);"
+                "  if (root.querySelector) { const hit = root.querySelector(sel); if (hit) return hit; }"
+                "  if (root.querySelectorAll) {"
+                "    for (const el of root.querySelectorAll('*')) {"
+                "      if (el.shadowRoot) { const sub = walk(el.shadowRoot, seen); if (sub) return sub; }"
+                "    }"
+                "  }"
+                "  return null;"
+                "};"
+                "return walk(document, new Set());"
+                "})()"
+            ),
+            returnByValue=False,
+        )
+        obj_id = (
+            (shadow_eval.get("result") or {}).get("objectId")
+            if isinstance(shadow_eval, dict)
+            else None
+        )
+        if obj_id:
+            req_res = _s_cdp("DOM.requestNode", objectId=obj_id)
+            input_id = req_res.get("nodeId") if isinstance(req_res, dict) else None
+    if not input_id:
         raise RuntimeError(f"UPLOAD_ERROR:DOM.querySelector found no node for {selector}")
     files_arg = [file_paths] if isinstance(file_paths, str) else list(file_paths)
     return _s_cdp("DOM.setFileInputFiles", nodeId=input_id, files=files_arg)
@@ -4035,78 +4271,252 @@ def _wait_ready(max_wait=35.0):
         )
     return False, "timeout_waiting_for_gemini_ready(url=,readyState=unknown,hasBox=false,hasModeBtn=false)"
 
-def _select_model(cand_list, thinking_lvl):
-    cur_label = _s_js('''(() => {
-      const btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
-      return btn ? (btn.innerText || '').trim() : '';
-    })()''') or ""
-    if cand_list and cur_label and cand_list[0].lower() in cur_label.lower() and not thinking_lvl:
-        return 0, cur_label
-    clicked_btn = _s_js('''(() => {
-      const btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
-      if (!btn) return false;
-      btn.click();
-      return true;
-    })()''')
-    if not clicked_btn:
-        return 0, (cur_label or cand_list[0])
-    wait(0.4)
-    picked_idx = 0
-    picked_name = cur_label or cand_list[0]
-    for idx, cand in enumerate(cand_list):
+def _harness_model_matches(label, cand, allow_bare=True):
+    low = (label or "").strip().lower()
+    target = (cand or "").strip().lower()
+    if not low or not target:
+        return False
+    if target in low:
+        return True
+    if allow_bare:
+        bare = re.sub(r"^4\s+", "", target).strip()
+        if bare and re.search(rf"(?<![a-z0-9]){re.escape(bare)}(?![a-z0-9])", low):
+            return True
+    return False
+
+_MODE_BTN_FINDER_JS = (
+    "const findModeBtn = () => {"
+    "  const sels = ["
+    "    '[data-test-id=\"bard-mode-menu-button\"]',"
+    "    'bard-mode-switcher button',"
+    "    '[data-test-id*=\"model-selector\"] button',"
+    "    'button[aria-label*=\"mode\" i]',"
+    "    'button[aria-label*=\"model\" i]'"
+    "  ];"
+    "  for (const s of sels) {"
+    "    const b = document.querySelector(s);"
+    "    if (b) { const r = b.getBoundingClientRect(); if (r.width > 0 && r.height > 0) return b; }"
+    "  }"
+    "  for (const b of document.querySelectorAll('button')) {"
+    "    const r = b.getBoundingClientRect();"
+    "    if (r.width <= 0 || r.height <= 0) continue;"
+    "    const t = (b.innerText || '').trim();"
+    "    if (/^(?:(?:gemini\\s*)?(?:4\\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\\s|\\n|$)/i.test(t)) return b;"
+    "  }"
+    "  return document.querySelector('[data-test-id=\"bard-mode-menu-button\"]');"
+    "};"
+)
+
+def _select_model(cand_list, thinking_lvl, diag_out=None):
+    def _read_pill():
+        raw = _s_js("(() => { " + _MODE_BTN_FINDER_JS + " const btn = findModeBtn(); return btn ? (btn.innerText || '').trim() : ''; })()")
+        return raw.strip() if isinstance(raw, str) else ""
+
+    def _open_mode_menu():
+        res = _s_js("(() => { " + _MODE_BTN_FINDER_JS + " const btn = findModeBtn(); if (!btn) return false; btn.click(); return true; })()")
+        return bool(res)
+
+    def _poll_overlay_items(max_wait_s=2.0, step_s=0.15):
+        poll_expr = '''(() => {
+          const sels = 'gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button';
+          const items = Array.from(document.querySelectorAll(sels));
+          const vis = [];
+          const seen = new Set();
+          for (const el of items) {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            if (r.width <= 0 || r.height <= 0 || st.display === 'none' || st.visibility === 'hidden') continue;
+            const txt = (el.innerText || el.textContent || '').trim();
+            if (!txt || seen.has(txt)) continue;
+            seen.add(txt);
+            const dis = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('mat-mdc-menu-item-disabled'));
+            vis.push({txt, disabled: dis});
+          }
+          return {open: vis.length > 0, count: vis.length, items: vis.slice(0, 12)};
+        })()'''
+        dl = time.monotonic() + max_wait_s
+        last_items = []
+        while True:
+            res = _s_js(poll_expr)
+            if res is True:
+                return [{"txt": cand_list[0] if cand_list else "", "disabled": False}]
+            if isinstance(res, dict) and res.get("items"):
+                last_items = list(res.get("items") or [])
+                if last_items:
+                    return last_items
+            if time.monotonic() >= dl:
+                return last_items
+            wait(step_s)
+
+    def _click_model_candidate(cand):
         expr = (
             "(() => {"
             "const target = " + json.dumps(cand.lower()) + ";"
+            "const bare = target.replace(/^4\\s+/, '').trim();"
+            "const bareEsc = bare.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');"
+            "const bareRe = bare ? new RegExp('(?:^|[^a-z0-9])' + bareEsc + '(?:$|[^a-z0-9])', 'i') : null;"
             "const items = Array.from(document.querySelectorAll('gem-menu-item[role=\"menuitemradio\"], [role=\"menuitemradio\"], [role=\"menuitem\"], [role=\"option\"], button.mat-mdc-menu-item, .cdk-overlay-pane button'));"
+            "const vis = [];"
             "for (const el of items) {"
             "  const r = el.getBoundingClientRect();"
             "  const st = getComputedStyle(el);"
             "  if (r.width <= 0 || r.height <= 0 || st.display === 'none' || st.visibility === 'hidden') continue;"
-            "  const txt = (el.innerText || el.textContent || '').trim().toLowerCase();"
-            "  if (txt.includes(target)) { el.click(); return (el.innerText || el.textContent || '').trim(); }"
+            "  if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('mat-mdc-menu-item-disabled')) continue;"
+            "  vis.push(el);"
+            "}"
+            "for (const allowBare of [false, true]) {"
+            "  for (const el of vis) {"
+            "    const rawTxt = (el.innerText || el.textContent || '').trim();"
+            "    const low = rawTxt.toLowerCase();"
+            "    const ok = allowBare ? (bareRe && bareRe.test(low)) : low.includes(target);"
+            "    if (ok) { el.click(); return rawTxt; }"
+            "  }"
             "}"
             "return '';"
             "})()"
         )
-        matched = _s_js(expr)
-        if matched:
-            picked_idx = idx
-            picked_name = cand
-            break
+        return _s_js(expr)
+
+    def _dismiss_overlay():
+        _s_js('''(() => {
+          const pane = document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role="menu"]');
+          if (pane) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
+        })()''')
+
+    cur_label = _read_pill()
+    primary = cand_list[0] if cand_list else ""
+    model_already_ok = bool(primary and cur_label and _harness_model_matches(cur_label, primary))
+    picked_idx = 0
+    picked_name = primary if model_already_ok else (cur_label or primary)
+    picker_items_seen = []
+    model_select_attempts = 0
+
+    if not model_already_ok and cand_list:
+        primary_selected = False
+        last_items = []
+        for try_round in range(2):
+            model_select_attempts += 1
+            if try_round > 0:
+                _dismiss_overlay()
+                wait(0.15)
+            if not _open_mode_menu():
+                break
+            last_items = _poll_overlay_items(max_wait_s=2.0, step_s=0.15)
+            if last_items:
+                picker_items_seen = [str(it.get("txt") or "") for it in last_items if isinstance(it, dict)]
+            matched = _click_model_candidate(primary)
+            if matched:
+                wait(0.2)
+                pill_after = _read_pill()
+                if (
+                    (not pill_after)
+                    or _harness_model_matches(pill_after, primary)
+                    or pill_after.lower() in ("auto", "default")
+                ):
+                    picked_idx = 0
+                    picked_name = primary
+                    primary_selected = True
+                    break
+
+        if not primary_selected and last_items:
+            primary_present = any(
+                isinstance(it, dict) and _harness_model_matches(str(it.get("txt") or ""), primary)
+                for it in last_items
+            )
+            primary_disabled = any(
+                isinstance(it, dict) and bool(it.get("disabled")) and _harness_model_matches(str(it.get("txt") or ""), primary)
+                for it in last_items
+            )
+            if (not primary_present) or primary_disabled:
+                for idx, cand in enumerate(cand_list[1:], start=1):
+                    if _click_model_candidate(cand):
+                        picked_idx = idx
+                        picked_name = cand
+                        primary_selected = True
+                        break
+
     if thinking_lvl:
-        wait(0.25)
-        _s_js(r'''(() => {
+        has_menu_open = _s_js('''(() => {
+          const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item'));
+          return items.some(el => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && /thinking\\s*level/i.test((el.innerText || '').trim());
+          });
+        })()''')
+        if not has_menu_open:
+            if _open_mode_menu():
+                _poll_overlay_items(max_wait_s=1.2, step_s=0.15)
+        opened_sub = _s_js(r'''(() => {
           const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item'));
           const sub = items.find(el => /thinking\s*level/i.test((el.innerText || '').trim()));
           if (sub) { sub.click(); return true; }
           return false;
         })()''')
-        wait(0.25)
-        want_t = thinking_lvl.strip().lower()
-        t_cands = ["xhigh", "extra high", "high"] if want_t in ("xhigh", "extra high", "extra-high") else [want_t]
-        t_expr = (
-            "(() => {"
-            "const wants = " + json.dumps(t_cands) + ";"
-            "if (!wants.length || !wants[0]) return false;"
-            "const items = Array.from(document.querySelectorAll('.submenu-container gem-menu-item[role=\"menuitemradio\"], .cdk-overlay-pane [role=\"menuitemradio\"], .cdk-overlay-pane [role=\"menuitem\"], .cdk-overlay-pane [role=\"radio\"], .cdk-overlay-pane button, [data-test-id*=\"thinking\"] button'));"
-            "for (const want of wants) {"
-            "  for (const el of items) {"
-            "    const r = el.getBoundingClientRect();"
-            "    if (r.width <= 0 || r.height <= 0) continue;"
-            "    const firstLine = (el.innerText || el.textContent || '').trim().split('\\n')[0].trim().toLowerCase();"
-            "    const txt = (el.innerText || el.textContent || '').trim().toLowerCase();"
-            "    if (firstLine === want || txt === want || new RegExp('\\\\b' + want + '\\\\b').test(firstLine)) { el.click(); return true; }"
-            "  }"
-            "}"
-            "return false;"
-            "})()"
-        )
-        _s_js(t_expr)
-    _s_js('''(() => {
-      const pane = document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role="menu"]');
-      if (pane) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
-    })()''')
+        if opened_sub:
+            dl_sub = time.monotonic() + 1.2
+            while time.monotonic() < dl_sub:
+                sub_ready = _s_js('''(() => {
+                  const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="radio"]'));
+                  return items.some(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+                })()''')
+                if sub_ready:
+                    break
+                wait(0.15)
+            want_t = thinking_lvl.strip().lower()
+            t_cands = ["xhigh", "extra high", "high"] if want_t in ("xhigh", "extra high", "extra-high") else [want_t]
+            t_expr = (
+                "(() => {"
+                "const wants = " + json.dumps(t_cands) + ";"
+                "if (!wants.length || !wants[0]) return false;"
+                "const items = Array.from(document.querySelectorAll('.submenu-container gem-menu-item[role=\"menuitemradio\"], .cdk-overlay-pane [role=\"menuitemradio\"], .cdk-overlay-pane [role=\"menuitem\"], .cdk-overlay-pane [role=\"radio\"], .cdk-overlay-pane button, [data-test-id*=\"thinking\"] button'));"
+                "for (const want of wants) {"
+                "  for (const el of items) {"
+                "    const r = el.getBoundingClientRect();"
+                "    if (r.width <= 0 || r.height <= 0) continue;"
+                "    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;"
+                "    const firstLine = (el.innerText || el.textContent || '').trim().split('\\n')[0].trim().toLowerCase();"
+                "    const txt = (el.innerText || el.textContent || '').trim().toLowerCase();"
+                "    if (firstLine === want || txt === want || new RegExp('\\\\b' + want + '\\\\b').test(firstLine)) { el.click(); return true; }"
+                "  }"
+                "}"
+                "return false;"
+                "})()"
+            )
+            _s_js(t_expr)
+
+    _dismiss_overlay()
     wait(0.2)
+
+    post_label = _read_pill()
+    if post_label and post_label.lower() not in ("auto", "default") and picked_name:
+        if not _harness_model_matches(post_label, picked_name):
+            if _open_mode_menu():
+                re_items = _poll_overlay_items(max_wait_s=1.5, step_s=0.15)
+                if re_items:
+                    picker_items_seen = [str(it.get("txt") or "") for it in re_items if isinstance(it, dict)]
+                model_select_attempts += 1
+                _click_model_candidate(picked_name)
+                wait(0.2)
+                _dismiss_overlay()
+                wait(0.2)
+                post_label = _read_pill()
+        if post_label and post_label.lower() not in ("auto", "default") and not _harness_model_matches(post_label, picked_name):
+            first_line = post_label.splitlines()[0].strip()
+            if first_line:
+                picked_name = first_line
+                picked_idx = 0
+                for idx, cand in enumerate(cand_list):
+                    if _harness_model_matches(first_line, cand):
+                        picked_idx = idx
+                        picked_name = cand
+                        break
+
+    if isinstance(diag_out, dict):
+        if picker_items_seen:
+            diag_out["picker_items_seen"] = picker_items_seen
+        if model_select_attempts:
+            diag_out["model_select_attempts"] = model_select_attempts
+
     return picked_idx, picked_name
 
 def _enable_tool_mode(mode_name):
@@ -4154,21 +4564,95 @@ def _upload_attachments(file_paths):
 
     def _ensure_upload_input():
         nonlocal menu_clicked
-        probe_inp = _s_js("(" + SCORE_INPUT_JS_FN + ")()") or {}
-        if not probe_inp.get("found"):
-            if _s_js("(" + OPEN_MENU_JS_FN + ")()"):
-                menu_clicked = True
-                wait(0.4)
-                probe_inp = _s_js("(" + SCORE_INPUT_JS_FN + ")()") or {}
-            if not probe_inp.get("found"):
-                dl_inp = time.monotonic() + 5.0
+        raw_probe = _s_js("(" + SCORE_INPUT_JS_FN + ")()")
+        probe_inp = raw_probe if isinstance(raw_probe, dict) else {}
+        if probe_inp.get("found"):
+            return probe_inp
+
+        _install_hook_js = '''(() => {
+          if (window.__agyOrigInputClick) return true;
+          window.__agyOrigInputClick = HTMLInputElement.prototype.click;
+          let host = document.getElementById('__agy_detached_upload_host');
+          if (!host && document.body) {
+            host = document.createElement('div');
+            host.id = '__agy_detached_upload_host';
+            host.style.cssText = 'display:none!important;position:fixed;left:-9999px;width:0;height:0;overflow:hidden;';
+            document.body.appendChild(host);
+          }
+          HTMLInputElement.prototype.click = function() {
+            try {
+              if (this && String(this.type || '').toLowerCase() === 'file') {
+                if (!this.isConnected && host) {
+                  this.setAttribute('data-agy-detached', '1');
+                  host.appendChild(this);
+                }
+                window.__agyCapturedFileInput = this;
+                return;
+              }
+            } catch (_e) {}
+            return window.__agyOrigInputClick.apply(this, arguments);
+          };
+          return true;
+        })()'''
+        _restore_hook_js = '''(() => {
+          try {
+            if (window.__agyOrigInputClick) {
+              HTMLInputElement.prototype.click = window.__agyOrigInputClick;
+              delete window.__agyOrigInputClick;
+            }
+          } catch (_e) {}
+          return true;
+        })()'''
+        _overlay_vis_js = '''(() => {
+          const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .cdk-overlay-pane [role="option"]'));
+          return items.some(el => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+          });
+        })()'''
+        _s_js(_install_hook_js)
+        try:
+            for retry_idx in range(2):
+                if retry_idx > 0:
+                    _s_js('''(() => {
+                      const pane = document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role="menu"]');
+                      if (pane) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
+                    })()''')
+                    wait(0.2)
+                if _s_js("(" + OPEN_MENU_JS_FN + ")()"):
+                    menu_clicked = True
+                    dl_ov = time.monotonic() + 1.5
+                    while time.monotonic() < dl_ov:
+                        raw_p = _s_js("(" + SCORE_INPUT_JS_FN + ")()")
+                        if isinstance(raw_p, dict) and raw_p.get("found"):
+                            probe_inp = raw_p
+                            break
+                        if _s_js(_overlay_vis_js):
+                            break
+                        wait(0.15)
+                if probe_inp.get("found"):
+                    break
+                dl_inp = time.monotonic() + 2.5
+                clicked_item_here = False
                 while time.monotonic() < dl_inp:
                     if _s_js("(" + CLICK_ITEM_JS_FN + ")()"):
                         menu_clicked = True
-                    wait(0.35)
-                    probe_inp = _s_js("(" + SCORE_INPUT_JS_FN + ")()") or {}
-                    if probe_inp.get("found"):
+                        clicked_item_here = True
+                    wait(0.25)
+                    raw_p = _s_js("(" + SCORE_INPUT_JS_FN + ")()")
+                    if isinstance(raw_p, dict) and raw_p.get("found"):
+                        probe_inp = raw_p
                         break
+                    if clicked_item_here and not _s_js(_overlay_vis_js):
+                        break
+                if probe_inp.get("found"):
+                    break
+        finally:
+            try:
+                _s_js(_restore_hook_js)
+            except Exception:
+                pass
 
         if not probe_inp.get("found"):
             raise RuntimeError(
@@ -4524,7 +5008,8 @@ __TAB_OPEN_BLOCK__
                     _emit({"ok": False, "auth_error": is_auth, "upload_error": False, "error": r2})
                     final_result = None
                     break
-            picked_offset, selected_model = _select_model(CANDIDATES[idx:], THINKING)
+            model_diag = {}
+            picked_offset, selected_model = _select_model(CANDIDATES[idx:], THINKING, diag_out=model_diag)
             actual_idx = idx + picked_offset
             fallback_used = actual_idx > 0 or (selected_model.lower() != CANDIDATES[0].lower())
             if TOOL_MODE:
@@ -4765,6 +5250,10 @@ __TAB_OPEN_BLOCK__
                 "chat_url": chat_url,
                 "saved_assets": saved_assets,
             }
+            if model_diag.get("picker_items_seen"):
+                final_result["picker_items_seen"] = model_diag["picker_items_seen"]
+            if model_diag.get("model_select_attempts") is not None:
+                final_result["model_select_attempts"] = model_diag["model_select_attempts"]
             break
 
         if final_result is not None:
@@ -5794,6 +6283,10 @@ def relay_via_browser_harness(
         }
         if account_index is not None:
             harness_out["account_index"] = account_index
+        if parsed.get("picker_items_seen"):
+            harness_out["picker_items_seen"] = parsed["picker_items_seen"]
+        if parsed.get("model_select_attempts") is not None:
+            harness_out["model_select_attempts"] = parsed["model_select_attempts"]
         return harness_out
     finally:
         cleanup_upload_specs(specs)
@@ -5998,24 +6491,161 @@ async function waitReady(page, maxWaitMs = 35000) {
   };
 }
 
-function modelMatchesLabel(curLabel, targetCand) {
+function modelMatchesLabel(curLabel, targetCand, allowBare = true) {
   if (!curLabel || !targetCand) return false;
-  const low = curLabel.toLowerCase();
-  const bare = targetCand.toLowerCase().replace(/^4\s+/, "").trim();
-  return low.includes(targetCand.toLowerCase()) || (bare.length > 0 && low.includes(bare));
+  const low = String(curLabel).trim().toLowerCase();
+  const target = String(targetCand).trim().toLowerCase();
+  if (!low || !target) return false;
+  if (low.includes(target)) return true;
+  if (!allowBare) return false;
+  const bare = target.replace(/^4\s+/, "").trim();
+  if (!bare) return false;
+  const bareEsc = bare.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp("(?:^|[^a-z0-9])" + bareEsc + "(?:$|[^a-z0-9])", "i").test(low);
 }
 
 async function selectModel(page, candList, thinkingLvl, cachedState) {
-  const curLabel = await page.evaluate(() => {
-    let btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
-    if (!btn) {
-      btn = Array.from(document.querySelectorAll("button")).find((b) => {
-        const r = b.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i.test((b.innerText || "").trim());
-      }) || null;
+  const readModePill = async () =>
+    await page.evaluate(() => {
+      const sels = [
+        '[data-test-id="bard-mode-menu-button"]',
+        "bard-mode-switcher button",
+        '[data-test-id*="model-selector"] button',
+        'button[aria-label*="mode" i]',
+        'button[aria-label*="model" i]',
+      ];
+      let btn = null;
+      for (const s of sels) {
+        const cand = document.querySelector(s);
+        if (cand) {
+          const r = cand.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            btn = cand;
+            break;
+          }
+        }
+      }
+      if (!btn) {
+        btn =
+          Array.from(document.querySelectorAll("button")).find((b) => {
+            const r = b.getBoundingClientRect();
+            return (
+              r.width > 0 &&
+              r.height > 0 &&
+              /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i.test(
+                (b.innerText || "").trim()
+              )
+            );
+          }) || null;
+      }
+      if (!btn) btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+      return btn ? (btn.innerText || "").trim() : "";
+    });
+
+  const openModeMenu = async () =>
+    await page.evaluate(() => {
+      const sels = [
+        '[data-test-id="bard-mode-menu-button"]',
+        "bard-mode-switcher button",
+        '[data-test-id*="model-selector"] button',
+        'button[aria-label*="mode" i]',
+        'button[aria-label*="model" i]',
+      ];
+      let btn = null;
+      for (const s of sels) {
+        const cand = document.querySelector(s);
+        if (cand) {
+          const r = cand.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            btn = cand;
+            break;
+          }
+        }
+      }
+      if (!btn) {
+        btn =
+          Array.from(document.querySelectorAll("button")).find((b) => {
+            const r = b.getBoundingClientRect();
+            return (
+              r.width > 0 &&
+              r.height > 0 &&
+              /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i.test(
+                (b.innerText || "").trim()
+              )
+            );
+          }) || null;
+      }
+      if (!btn) btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+      if (!btn) return false;
+      btn.click();
+      return true;
+    });
+
+  const pollOverlayItems = async (maxWaitMs = 2000, stepMs = 150) => {
+    const dl = Date.now() + maxWaitMs;
+    let lastItems = [];
+    while (true) {
+      const res = await page.evaluate(() => {
+        const sels =
+          'gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button';
+        const items = Array.from(document.querySelectorAll(sels));
+        const vis = [];
+        const seen = new Set();
+        for (const el of items) {
+          const r = el.getBoundingClientRect();
+          const st = getComputedStyle(el);
+          if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") continue;
+          const txt = (el.innerText || el.textContent || "").trim();
+          if (!txt || seen.has(txt)) continue;
+          seen.add(txt);
+          const dis = Boolean(
+            el.disabled || el.getAttribute("aria-disabled") === "true" || el.classList.contains("mat-mdc-menu-item-disabled")
+          );
+          vis.push({ txt, disabled: dis });
+        }
+        return vis.slice(0, 12);
+      });
+      if (Array.isArray(res) && res.length > 0) return res;
+      lastItems = Array.isArray(res) ? res : [];
+      if (Date.now() >= dl) return lastItems;
+      await page.waitForTimeout(stepMs);
     }
-    return btn ? (btn.innerText || "").trim() : "";
-  });
+  };
+
+  const clickModelCand = async (targetCand) =>
+    await page.evaluate((targetRaw) => {
+      const target = String(targetRaw || "").trim().toLowerCase();
+      const bare = target.replace(/^4\s+/, "").trim();
+      const bareEsc = bare.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const bareRe = bare ? new RegExp("(?:^|[^a-z0-9])" + bareEsc + "(?:$|[^a-z0-9])", "i") : null;
+      const items = Array.from(
+        document.querySelectorAll(
+          'gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button'
+        )
+      );
+      const vis = [];
+      for (const el of items) {
+        const r = el.getBoundingClientRect();
+        const st = getComputedStyle(el);
+        if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") continue;
+        if (el.disabled || el.getAttribute("aria-disabled") === "true" || el.classList.contains("mat-mdc-menu-item-disabled")) continue;
+        vis.push(el);
+      }
+      for (const allowBare of [false, true]) {
+        for (const el of vis) {
+          const rawTxt = (el.innerText || el.textContent || "").trim();
+          const low = rawTxt.toLowerCase();
+          const ok = allowBare ? (bareRe && bareRe.test(low)) : low.includes(target);
+          if (ok) {
+            el.click();
+            return rawTxt;
+          }
+        }
+      }
+      return "";
+    }, targetCand);
+
+  const curLabel = await readModePill();
   const wantModel = candList[0] || "";
   const wantThink = (thinkingLvl || "").trim().toLowerCase();
   const thinkCands = (wantThink === "xhigh" || wantThink === "extra high" || wantThink === "extra-high")
@@ -6030,66 +6660,71 @@ async function selectModel(page, candList, thinkingLvl, cachedState) {
       (!wantThink || (cachedState.thinking || "").toLowerCase() === wantThink)
   );
   if ((modelAlreadyOk && thinkAlreadyInLabel) || (modelAlreadyOk && cachedOk)) {
-    return { pickedIdx: 0, pickedName: wantModel || curLabel, skipped: true };
+    return { pickedIdx: 0, pickedName: wantModel || curLabel, skipped: true, pickerItemsSeen: [], modelSelectAttempts: 0 };
   }
 
-  const opened = await page.evaluate(() => {
-    let btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
-    if (!btn) {
-      btn = Array.from(document.querySelectorAll("button")).find((b) => {
-        const r = b.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i.test((b.innerText || "").trim());
-      }) || null;
-    }
-    if (!btn) return false;
-    btn.click();
-    return true;
-  });
-  if (!opened) return { pickedIdx: 0, pickedName: curLabel || wantModel || "default", skipped: false };
-  await waitOverlayChange(page, true, 1200);
-
   let pickedIdx = 0;
-  let pickedName = curLabel || wantModel || "default";
-  if (!modelAlreadyOk) {
-    for (let i = 0; i < candList.length; i++) {
-      const cand = candList[i];
-      const matched = await page.evaluate((target) => {
-        const items = Array.from(
-          document.querySelectorAll(
-            'gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button'
-          )
-        );
-        for (const el of items) {
-          const r = el.getBoundingClientRect();
-          const st = getComputedStyle(el);
-          if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") continue;
-          const txt = (el.innerText || el.textContent || "").trim().toLowerCase();
-          if (txt.includes(target)) {
-            el.click();
-            return (el.innerText || el.textContent || "").trim();
-          }
-        }
-        return "";
-      }, cand.toLowerCase());
-      if (matched) {
-        pickedIdx = i;
-        pickedName = cand;
+  let pickedName = modelAlreadyOk ? (wantModel || curLabel) : (curLabel || wantModel || "default");
+  let pickerItemsSeen = [];
+  let modelSelectAttempts = 0;
+
+  if (!modelAlreadyOk && candList.length) {
+    let primarySelected = false;
+    let lastItems = [];
+    for (let tryRound = 0; tryRound < 2; tryRound++) {
+      modelSelectAttempts += 1;
+      if (tryRound > 0) {
+        await page.keyboard.press("Escape").catch(() => {});
+        await page.waitForTimeout(150);
+      }
+      if (!(await openModeMenu())) {
+        if (tryRound === 0) return { pickedIdx: 0, pickedName: curLabel || wantModel || "default", skipped: false, pickerItemsSeen, modelSelectAttempts };
         break;
       }
+      lastItems = await pollOverlayItems(2000, 150);
+      if (lastItems.length) pickerItemsSeen = lastItems.map((it) => it.txt);
+      const matched = await clickModelCand(wantModel);
+      if (matched) {
+        await page.waitForTimeout(200);
+        const pillAfter = await readModePill();
+        if (!pillAfter || modelMatchesLabel(pillAfter, wantModel) || ["auto", "default"].includes(pillAfter.toLowerCase())) {
+          pickedIdx = 0;
+          pickedName = wantModel;
+          primarySelected = true;
+          break;
+        }
+      }
     }
-  } else if (wantModel) {
+    if (!primarySelected && lastItems.length) {
+      const primaryPresent = lastItems.some((it) => modelMatchesLabel(it.txt, wantModel));
+      const primaryDisabled = lastItems.some((it) => it.disabled && modelMatchesLabel(it.txt, wantModel));
+      if (!primaryPresent || primaryDisabled) {
+        for (let i = 1; i < candList.length; i++) {
+          const cand = candList[i];
+          if (await clickModelCand(cand)) {
+            pickedIdx = i;
+            pickedName = cand;
+            primarySelected = true;
+            break;
+          }
+        }
+      }
+    }
+  } else if (wantModel && modelAlreadyOk) {
     pickedName = wantModel;
   }
 
   if (wantThink) {
-    // Reopen mode picker only if selecting a model closed the popover
-    const stillOpen = await page.evaluate(() => Boolean(document.querySelector('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item')));
+    const stillOpen = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item')).some((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && /thinking\s*level/i.test((el.innerText || "").trim());
+      })
+    );
     if (!stillOpen) {
-      await page.evaluate(() => {
-        const btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
-        if (btn) btn.click();
-      });
-      await waitOverlayChange(page, true, 1000);
+      if (await openModeMenu()) {
+        await pollOverlayItems(1200, 150);
+      }
     }
     const openedSub = await page.evaluate(() => {
       const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item'));
@@ -6105,7 +6740,7 @@ async function selectModel(page, candList, thinkingLvl, cachedState) {
         await page.waitForFunction(
           () => Boolean(document.querySelector('.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"]')),
           null,
-          { timeout: 1000, polling: 40 }
+          { timeout: 1200, polling: 60 }
         );
       } catch (_e) {}
       await page.evaluate((wants) => {
@@ -6118,6 +6753,7 @@ async function selectModel(page, candList, thinkingLvl, cachedState) {
           for (const el of items) {
             const r = el.getBoundingClientRect();
             if (r.width <= 0 || r.height <= 0) continue;
+            if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
             const firstLine = (el.innerText || el.textContent || "").trim().split("\n")[0].trim().toLowerCase();
             if (firstLine === want || new RegExp("\\b" + want + "\\b").test(firstLine)) {
               if (el.getAttribute("aria-checked") !== "true") el.click();
@@ -6132,7 +6768,37 @@ async function selectModel(page, candList, thinkingLvl, cachedState) {
 
   await page.keyboard.press("Escape").catch(() => {});
   await waitOverlayChange(page, false, 600);
-  return { pickedIdx, pickedName, skipped: false };
+
+  let postLabel = await readModePill();
+  if (postLabel && !["auto", "default"].includes(postLabel.toLowerCase()) && pickedName && pickedName !== "default") {
+    if (!modelMatchesLabel(postLabel, pickedName)) {
+      if (await openModeMenu()) {
+        const reItems = await pollOverlayItems(1500, 150);
+        if (reItems.length) pickerItemsSeen = reItems.map((it) => it.txt);
+        modelSelectAttempts += 1;
+        await clickModelCand(pickedName);
+        await page.waitForTimeout(200);
+        await page.keyboard.press("Escape").catch(() => {});
+        await waitOverlayChange(page, false, 600);
+        postLabel = await readModePill();
+      }
+    }
+    if (postLabel && !["auto", "default"].includes(postLabel.toLowerCase()) && !modelMatchesLabel(postLabel, pickedName)) {
+      const firstLine = postLabel.split("\n")[0].trim();
+      if (firstLine) {
+        pickedName = firstLine;
+        pickedIdx = 0;
+        for (let i = 0; i < candList.length; i++) {
+          if (modelMatchesLabel(firstLine, candList[i])) {
+            pickedIdx = i;
+            pickedName = candList[i];
+            break;
+          }
+        }
+      }
+    }
+  }
+  return { pickedIdx, pickedName, skipped: false, pickerItemsSeen, modelSelectAttempts };
 }
 
 async function enableToolMode(page, modeName) {
@@ -6181,27 +6847,82 @@ async function uploadAttachments(page, filePaths) {
   let menuClicked = false;
   async function ensureUploadInput() {
     let probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
-    if (!probeInp || !probeInp.found) {
-      const opened = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), OPEN_MENU_JS_SRC);
-      if (opened) {
-        menuClicked = true;
-        await waitOverlayChange(page, true, 1000);
-        probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
+    if (probeInp && probeInp.found) return probeInp;
+    await page.evaluate(() => {
+      if (window.__agyOrigInputClick) return true;
+      window.__agyOrigInputClick = HTMLInputElement.prototype.click;
+      let host = document.getElementById("__agy_detached_upload_host");
+      if (!host && document.body) {
+        host = document.createElement("div");
+        host.id = "__agy_detached_upload_host";
+        host.style.cssText = "display:none!important;position:fixed;left:-9999px;width:0;height:0;overflow:hidden;";
+        document.body.appendChild(host);
       }
-      if (!probeInp || !probeInp.found) {
-        const dlInp = Date.now() + 5000;
-        while (Date.now() < dlInp) {
-          const clickedItem = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), CLICK_ITEM_JS_SRC);
-          if (clickedItem) menuClicked = true;
-          await page.waitForTimeout(120);
+      HTMLInputElement.prototype.click = function () {
+        try {
+          if (this && String(this.type || "").toLowerCase() === "file") {
+            if (!this.isConnected && host) {
+              this.setAttribute("data-agy-detached", "1");
+              host.appendChild(this);
+            }
+            window.__agyCapturedFileInput = this;
+            return;
+          }
+        } catch (_e) {}
+        return window.__agyOrigInputClick.apply(this, arguments);
+      };
+      return true;
+    });
+    try {
+      for (let retryIdx = 0; retryIdx < 2; retryIdx++) {
+        if (retryIdx > 0) {
+          await page.keyboard.press("Escape").catch(() => {});
+          await page.waitForTimeout(200);
+        }
+        const opened = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), OPEN_MENU_JS_SRC);
+        if (opened) {
+          menuClicked = true;
+          await waitOverlayChange(page, true, 1500);
           probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
           if (probeInp && probeInp.found) break;
         }
+        const dlInp = Date.now() + 2500;
+        let clickedItemHere = false;
+        while (Date.now() < dlInp) {
+          const clickedItem = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), CLICK_ITEM_JS_SRC);
+          if (clickedItem) {
+            menuClicked = true;
+            clickedItemHere = true;
+          }
+          await page.waitForTimeout(180);
+          probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
+          if (probeInp && probeInp.found) break;
+          if (clickedItemHere) {
+            const ovVis = await page.evaluate(() =>
+              Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .cdk-overlay-pane [role="option"]')).some((el) => {
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden";
+              })
+            );
+            if (!ovVis) break;
+          }
+        }
+        if (probeInp && probeInp.found) break;
       }
+    } finally {
+      await page.evaluate(() => {
+        try {
+          if (window.__agyOrigInputClick) {
+            HTMLInputElement.prototype.click = window.__agyOrigInputClick;
+            delete window.__agyOrigInputClick;
+          }
+        } catch (_e) {}
+      }).catch(() => {});
     }
     if (!probeInp || !probeInp.found) {
       throw new Error(
-        `UPLOAD_ERROR:Could not locate compatible non-image file upload input (candidates=${probeInp ? probeInp.count : 0}, menu_clicked=${menuClicked}). The task was not submitted.`
+        `UPLOAD_ERROR:Could not mount compatible non-image Gemini file upload input (candidates=${probeInp ? probeInp.count : 0}, menu_clicked=${menuClicked}). The task was not submitted.`
       );
     }
     return probeInp;
@@ -6936,7 +7657,7 @@ try {
         cachedState = null;
       }
       const tModelStart = Date.now();
-      const { pickedIdx, pickedName, skipped } = await selectModel(page, CANDIDATES.slice(idx), THINKING, cachedState);
+      const { pickedIdx, pickedName, skipped, pickerItemsSeen, modelSelectAttempts } = await selectModel(page, CANDIDATES.slice(idx), THINKING, cachedState);
       const tModelEnd = Date.now();
       cachedState = { model: pickedName, thinking: THINKING };
       const actualIdx = idx + pickedIdx;
@@ -7094,6 +7815,8 @@ try {
         saved_assets: savedAssets,
         chat_url: await page.url(),
       };
+      if (Array.isArray(pickerItemsSeen) && pickerItemsSeen.length) finalResult.picker_items_seen = pickerItemsSeen;
+      if (typeof modelSelectAttempts === "number" && modelSelectAttempts > 0) finalResult.model_select_attempts = modelSelectAttempts;
       break;
     }
     if (finalResult !== null) emit(finalResult);
@@ -7297,6 +8020,10 @@ def relay_via_ego_browser(
         acct_idx = _extract_account_index(target_url)
         if acct_idx is not None:
             result["account_index"] = acct_idx
+        if parsed.get("picker_items_seen"):
+            result["picker_items_seen"] = parsed["picker_items_seen"]
+        if parsed.get("model_select_attempts") is not None:
+            result["model_select_attempts"] = parsed["model_select_attempts"]
         if isinstance(parsed.get("timing_ms"), dict):
             result["timing_ms"] = parsed["timing_ms"]
         return result

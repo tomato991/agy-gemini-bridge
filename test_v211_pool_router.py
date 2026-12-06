@@ -739,3 +739,47 @@ def test_cross_session_response_ttl_cache(tmp_path: Path) -> None:
     assert len(cache_files) == 3
     assert pool_router.lookup_response_cache(bus, keys[0], ttl_s=60.0) is None
     assert pool_router.lookup_response_cache(bus, keys[-1], ttl_s=60.0) is not None
+
+
+def test_single_account_timeout_cooldown_cleared_on_ok_with_model(tmp_path: Path) -> None:
+    bus = tmp_path / "bus_single_reset"
+    cfg: Dict[str, Any] = {}
+    url = pool_router.DEFAULT_GEMINI_URL
+
+    t1 = pool_router.record_account_outcome(bus, url, outcome="timeout", model="4 Carbon", cfg=cfg)
+    assert t1["consecutive_errors"] == 1
+    assert t1["cooldown_until_ts"] == 0.0
+    assert t1["total_errors"] == 1
+    assert t1["total_leases"] == 1
+
+    t2 = pool_router.record_account_outcome(bus, url, outcome="timeout", model="4 Carbon", cfg=cfg)
+    assert t2["consecutive_errors"] == 2
+    assert t2["cooldown_until_ts"] > time.time()
+    assert t2["total_errors"] == 2
+    assert t2["total_leases"] == 2
+
+    rec = pool_router.record_account_outcome(bus, url, outcome="ok", model="4 Carbon", cfg=cfg)
+    assert rec["consecutive_errors"] == 0
+    assert rec["cooldown_until_ts"] == 0.0
+    assert rec["total_successes"] == 1
+    assert rec["total_errors"] == 2
+    assert rec["total_leases"] == 3
+
+    status = pool_router.get_account_pool_status(bus, cfg=cfg)
+    row = status["accounts"][0]
+    assert row["status"] == "healthy"
+    assert row["cooldown_remaining_s"] == 0.0
+    assert row["consecutive_errors"] == 0
+    assert row["total_successes"] == 1
+    assert row["total_errors"] == 2
+    assert row["total_leases"] == 3
+
+    # Multi-account explicit leased=True must not double-count total_leases
+    lease = pool_router.acquire_web_account_lease(bus, cfg=cfg)
+    assert lease is not None
+    rec2 = pool_router.record_account_outcome(
+        bus, lease["account_url"], outcome="ok", model="4 Carbon", cfg=cfg, leased=True
+    )
+    pool_router.release_web_account_lease(bus, lease["account_url"], lease_id=lease["lease_id"])
+    assert rec2["total_leases"] == 4
+    assert rec2["total_successes"] == 2

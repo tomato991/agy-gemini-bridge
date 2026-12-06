@@ -741,31 +741,16 @@ def _estimate_saved_tokens(
     *,
     context_text: str = "",
 ) -> int:
-    """Estimate AGY CLI input tokens saved by offloading heavy context to Gemini/local-4B."""
+    """Estimate direct 1x AGY CLI input tokens offloaded to Gemini/local-4B."""
+    del task_type
     mod = _load_analytics()
     if mod is not None and hasattr(mod, "estimate_tokens"):
-        reuse_factor = int(getattr(mod, "MULTI_TURN_REUSE_FACTOR", 4))
         if context_text:
-            base_tokens = max(500, int(mod.estimate_tokens(context_text)))
-        else:
-            context_bytes = max(inbox_bytes, snapshot_bytes + diff_bytes)
-            base_tokens = max(500, int(mod.estimate_tokens("x" * context_bytes)))
-    else:
-        reuse_factor = 4
+            return max(500, int(mod.estimate_tokens(context_text)))
         context_bytes = max(inbox_bytes, snapshot_bytes + diff_bytes)
-        base_tokens = max(500, context_bytes // 4)
-
-    multipliers = {
-        "research": max(reuse_factor, 5),
-        "architecture": max(reuse_factor, 5),
-        "blind-audit": reuse_factor,
-        "data-analysis": reuse_factor,
-        "design-canvas": reuse_factor,
-        "content-draft": reuse_factor,
-        "scheduled-digest": reuse_factor,
-    }
-    mult = multipliers.get(task_type, reuse_factor)
-    return base_tokens * mult + 4000
+        return max(500, int(mod.estimate_tokens("x" * context_bytes)))
+    context_bytes = max(inbox_bytes, snapshot_bytes + diff_bytes)
+    return max(500, context_bytes // 4)
 
 
 def _generate_task_id(task_type: str) -> str:
@@ -1407,6 +1392,30 @@ def _task_lease_path(root: Path, task_id: str) -> Path:
     leases_dir = _ensure_within(root / "00_STATE", root / "00_STATE" / "LEASES")
     leases_dir.mkdir(parents=True, exist_ok=True)
     return _ensure_within(leases_dir, leases_dir / f"{_validate_task_id(task_id)}.json")
+
+
+def _release_task_lease_on_error(
+    root: Path,
+    task_id: str,
+    *,
+    task_type: str,
+    model: str,
+    thinking: str,
+    exc: BaseException,
+) -> None:
+    try:
+        _write_task_lease(
+            root,
+            task_id,
+            holder="idle",
+            task_type=task_type,
+            model=model,
+            thinking=thinking,
+            note=f"error: {str(exc)[:240]}",
+        )
+    except (OSError, BridgeError) as lease_exc:
+        # SAFETY: best-effort lease release on abort must never mask the primary relay error
+        del lease_exc
 
 
 def _write_task_lease(
@@ -3520,15 +3529,19 @@ def _record_account_outcome_compat(
     outcome: str,
     cfg: Dict[str, Any],
     model: str,
+    leased: Optional[bool] = None,
 ) -> None:
     fn = pool_router.record_account_outcome
     kwargs: Dict[str, Any] = {"outcome": outcome, "cfg": cfg}
     if _supports_kwarg(fn, "model"):
         kwargs["model"] = model
+    if leased is not None and _supports_kwarg(fn, "leased"):
+        kwargs["leased"] = leased
     try:
         fn(root, account_url, **kwargs)
     except TypeError:
         kwargs.pop("model", None)
+        kwargs.pop("leased", None)
         fn(root, account_url, **kwargs)
 
 
@@ -3632,10 +3645,11 @@ def _failover_from_browser_harness(
                 meta["gemini_url"] = attempt_url
             if inline_fallback_note:
                 res_md = _annotate_inline_fallback_md(res_md, inline_fallback_note)
-            if leased_url and pool_router is not None and hasattr(pool_router, "record_account_outcome"):
+            outcome_url = leased_url or attempt_url
+            if outcome_url and pool_router is not None and hasattr(pool_router, "record_account_outcome"):
                 try:
                     _record_account_outcome_compat(
-                        root, leased_url, outcome="ok", cfg=cfg, model=str(hop_model)
+                        root, outcome_url, outcome="ok", cfg=cfg, model=str(hop_model), leased=bool(leased_url)
                     )
                 except Exception:
                     pass
@@ -3748,7 +3762,7 @@ def _is_failover_eligible_error(exc: BaseException) -> Tuple[bool, str]:
         tok in low for tok in ("auth_missing", "auth_gate", "signin_required", "requires manual login")
     ):
         return True, "auth_missing"
-    if "upload_stall" in low:
+    if "upload_stall" in low or "could not mount compatible" in low:
         return True, "upload_stall"
     if (
         (hasattr(web_relay, "is_rate_limit_or_challenge_error") and web_relay.is_rate_limit_or_challenge_error(msg))
@@ -3851,19 +3865,55 @@ def _execute_web_relay_with_failover(
         + 2,
     )
     inline_fallback_note: Optional[str] = None
+    inline_skip_note: str = ""
+    hop_errors: List[str] = []
+    cascade_started = time.monotonic()
+    cascade_budget_s = float(max(15, int(timeout)))
+    cascade_deadline = cascade_started + cascade_budget_s
     cur_task_text = task_text
     cur_snapshot = snapshot_path
     cur_extras = list(extra_attachments)
+
+    def _raise_with_hop_context(cur_exc: BaseException) -> None:
+        notes: List[str] = []
+        if inline_skip_note:
+            notes.append(inline_skip_note)
+        if len(hop_errors) > 1:
+            notes.append("prior_hops: " + "; ".join(hop_errors[:-1]))
+        if not notes:
+            raise cur_exc
+        detail = f"{cur_exc} [{' | '.join(notes)}]"
+        if isinstance(cur_exc, BridgeTimeoutError):
+            raise BridgeTimeoutError(
+                detail,
+                partial_md=str(getattr(cur_exc, "partial_md", "") or ""),
+                partial_chars=getattr(cur_exc, "partial_chars", None),
+                chat_url=str(getattr(cur_exc, "chat_url", "") or ""),
+                timeout_s=getattr(cur_exc, "timeout_s", None),
+                task_id=str(getattr(cur_exc, "task_id", "") or task_id),
+            ) from cur_exc
+        if isinstance(cur_exc, web_relay.WebRelayTimeoutError):
+            raise web_relay.WebRelayTimeoutError(
+                detail,
+                partial_md=str(getattr(cur_exc, "partial_md", "") or ""),
+                partial_chars=getattr(cur_exc, "partial_chars", None),
+                chat_url=str(getattr(cur_exc, "chat_url", "") or ""),
+                timeout_s=getattr(cur_exc, "timeout_s", None),
+                task_id=str(getattr(cur_exc, "task_id", "") or task_id),
+            ) from cur_exc
+        raise type(cur_exc)(detail) from cur_exc
 
     for _attempt in range(max_attempts):
         if cascade_idx >= len(cascade):
             break
         hop_pool, hop_model, hop_thinking = cascade[cascade_idx]
+        remaining_budget_s = cascade_deadline - time.monotonic()
+        hop_timeout = int(timeout) if cascade_hops == 0 else max(15, min(int(timeout), int(remaining_budget_s)))
 
         if hop_pool == "http-api":
             try:
                 res_md, api_meta = _relay_via_http_api_channel(
-                    task_id, cur_task_text, model=hop_model, cfg=cfg, timeout=timeout
+                    task_id, cur_task_text, model=hop_model, cfg=cfg, timeout=hop_timeout
                 )
             except Exception as api_exc:
                 err_s = str(api_exc)
@@ -3991,7 +4041,7 @@ def _execute_web_relay_with_failover(
                     gemini_url=str(attempt_url or DEFAULT_GEMINI_APP_URL),
                     model=str(hop_model),
                     thinking=str(hop_thinking),
-                    timeout=timeout,
+                    timeout=hop_timeout,
                     extra_attachments=cur_extras,
                     wait_allow_seconds=wait_allow_seconds,
                     upload_timeout=upload_timeout,
@@ -4010,7 +4060,7 @@ def _execute_web_relay_with_failover(
                     gemini_url=str(attempt_url or web_relay.DEFAULT_GEMINI_URL),
                     model=str(hop_model),
                     thinking=str(hop_thinking),
-                    timeout=timeout,
+                    timeout=hop_timeout,
                     tool_mode=tool_mode,
                     use_warm_pool=use_warm,
                     cold=cold,
@@ -4023,7 +4073,7 @@ def _execute_web_relay_with_failover(
                     task_id=task_id,
                     prompt_text=cur_task_text,
                     cdp_url=cdp_url,
-                    timeout=timeout,
+                    timeout=hop_timeout,
                     model=str(hop_model),
                     thinking=str(hop_thinking),
                     gem_url=attempt_url,
@@ -4046,10 +4096,11 @@ def _execute_web_relay_with_failover(
                 meta["fallback_used"] = True
             if inline_fallback_note:
                 res_md = _annotate_inline_fallback_md(res_md, inline_fallback_note)
-            if leased_url and pool_router is not None and hasattr(pool_router, "record_account_outcome"):
+            outcome_url = leased_url or attempt_url
+            if outcome_url and pool_router is not None and hasattr(pool_router, "record_account_outcome"):
                 try:
                     _record_account_outcome_compat(
-                        root, leased_url, outcome="ok", cfg=cfg, model=str(hop_model)
+                        root, outcome_url, outcome="ok", cfg=cfg, model=str(hop_model), leased=bool(leased_url)
                     )
                 except Exception:
                     pass
@@ -4060,17 +4111,37 @@ def _execute_web_relay_with_failover(
             return res_md, meta, used_model, selected_mode, ("inline_fallback" if inline_fallback_note else "")
         except BridgeUploadError as exc:
             raw_atts = ([cur_snapshot] if cur_snapshot is not None else []) + list(cur_extras)
-            if inline_fallback and raw_atts and not inline_fallback_note:
-                inline_block, safe_name = build_inline_attachment_fallback(raw_atts)
-                cur_task_text = cur_task_text + inline_block
-                cur_snapshot = None
-                cur_extras = []
-                inline_fallback_note = safe_name
-                cascade_hops += 1
-                continue
+            if inline_fallback and raw_atts and not inline_fallback_note and not inline_skip_note:
+                try:
+                    eff_inline_cap = max(512, int(cfg.get("inline_payload_max_bytes") or 49152))
+                except (TypeError, ValueError):
+                    eff_inline_cap = 49152
+                try:
+                    inline_block, safe_name = build_inline_attachment_fallback(raw_atts, max_bytes=eff_inline_cap)
+                    cur_task_text = cur_task_text + inline_block
+                    cur_snapshot = None
+                    cur_extras = []
+                    inline_fallback_note = safe_name
+                    cascade_hops += 1
+                    continue
+                except BridgeError as fb_exc:
+                    total_att_bytes = 0
+                    for p_att in raw_atts:
+                        try:
+                            if p_att is not None and Path(p_att).is_file():
+                                total_att_bytes += Path(p_att).stat().st_size
+                        except OSError:
+                            pass
+                    if len(raw_atts) == 1 and total_att_bytes > eff_inline_cap:
+                        inline_skip_note = f"inline_fallback_skipped({total_att_bytes}B > {eff_inline_cap}B)"
+                    elif len(raw_atts) != 1:
+                        inline_skip_note = f"inline_fallback_skipped(files={len(raw_atts)}, {total_att_bytes}B, cap={eff_inline_cap}B)"
+                    else:
+                        inline_skip_note = f"inline_fallback_skipped({fb_exc})"
+            hop_errors.append(f"[{hop_pool}/{hop_model}] {type(exc).__name__}: {exc}")
             eligible, outcome = _is_failover_eligible_error(exc)
             if not eligible:
-                raise
+                _raise_with_hop_context(exc)
             if attempt_url and pool_router is not None and hasattr(pool_router, "record_account_outcome"):
                 try:
                     _record_account_outcome_compat(
@@ -4079,6 +4150,7 @@ def _execute_web_relay_with_failover(
                         outcome=outcome or "upload_stall",
                         cfg=cfg,
                         model=str(hop_model),
+                        leased=bool(leased_url),
                     )
                 except Exception:
                     pass
@@ -4087,16 +4159,21 @@ def _execute_web_relay_with_failover(
             next_acct = False
             if has_multi_accounts:
                 next_acct = any(u not in tried_urls and u not in dead_urls for _, u in account_urls)
+            if (cascade_deadline - time.monotonic()) < 15.0:
+                _raise_with_hop_context(exc)
             if next_acct:
                 cascade_hops += 1
                 continue
+            if "could not mount compatible" in str(exc).lower():
+                _raise_with_hop_context(exc)
             if cascade_idx + 1 < len(cascade):
                 cascade_idx += 1
                 cascade_hops += 1
                 tried_urls.clear()
                 continue
-            raise
+            _raise_with_hop_context(exc)
         except (BridgeTimeoutError, web_relay.WebRelayTimeoutError, BridgeError, web_relay.WebRelayError) as exc:
+            hop_errors.append(f"[{hop_pool}/{hop_model}] {type(exc).__name__}: {exc}")
             if selected_mode == "browser-harness" and _is_harness_daemon_error(exc):
                 return _failover_from_browser_harness(
                     orig_exc=exc,
@@ -4117,7 +4194,7 @@ def _execute_web_relay_with_failover(
                     cdp_url=cdp_url,
                     llm_url=llm_url,
                     llm_model=llm_model,
-                    timeout=timeout,
+                    timeout=hop_timeout,
                     wait_allow_seconds=wait_allow_seconds,
                     upload_timeout=upload_timeout,
                     debug_upload=debug_upload,
@@ -4129,7 +4206,7 @@ def _execute_web_relay_with_failover(
                 )
             eligible, outcome = _is_failover_eligible_error(exc)
             if not eligible:
-                raise
+                _raise_with_hop_context(exc)
             if attempt_url and pool_router is not None and hasattr(pool_router, "record_account_outcome"):
                 try:
                     _record_account_outcome_compat(
@@ -4138,6 +4215,7 @@ def _execute_web_relay_with_failover(
                         outcome=outcome,
                         cfg=cfg,
                         model=str(hop_model),
+                        leased=bool(leased_url),
                     )
                 except Exception:
                     pass
@@ -4146,6 +4224,8 @@ def _execute_web_relay_with_failover(
                     dead_urls.append(attempt_url)
                 if attempt_url not in tried_urls:
                     tried_urls.append(attempt_url)
+            if (cascade_deadline - time.monotonic()) < 15.0:
+                _raise_with_hop_context(exc)
             if outcome in ("rate_limit", "auth_missing", "upload_stall") and has_multi_accounts:
                 if any(u not in tried_urls and u not in dead_urls for _, u in account_urls):
                     cascade_hops += 1
@@ -4155,7 +4235,7 @@ def _execute_web_relay_with_failover(
                 cascade_hops += 1
                 tried_urls.clear()
                 continue
-            raise
+            _raise_with_hop_context(exc)
         finally:
             if leased_url and pool_router is not None and hasattr(pool_router, "release_web_account_lease"):
                 try:
@@ -4528,6 +4608,16 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
             raise BridgeError(f"Unsupported relay mode: {selected_mode}")
     except (BridgeTimeoutError, web_relay.WebRelayTimeoutError) as exc:
         _re_raise_with_partial_saved(root, task_id, exc)
+    except Exception as exc:
+        _release_task_lease_on_error(
+            root,
+            task_id,
+            task_type=str(inbox_meta.get("task_type") or "research"),
+            model=str(target_model),
+            thinking=str(target_thinking),
+            exc=exc,
+        )
+        raise
     finally:
         if bundle_tmp_ctx is not None:
             try:
@@ -4560,6 +4650,11 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
     relay_note = f"fallback_used={cdp_meta.get('fallback_used', False)}" if cdp_meta else ""
     if cdp_meta and cdp_meta.get("model_mismatch"):
         relay_note = (relay_note + f" ui_model_raw={cdp_meta.get('reported_model_raw', '')}").strip()
+    if cdp_meta and (cdp_meta.get("model_mismatch") or cdp_meta.get("fallback_used")):
+        if cdp_meta.get("picker_items_seen"):
+            relay_note = (relay_note + f" picker_items_seen={cdp_meta.get('picker_items_seen')}").strip()
+        if cdp_meta.get("model_select_attempts") is not None:
+            relay_note = (relay_note + f" model_select_attempts={cdp_meta.get('model_select_attempts')}").strip()
     _record_telemetry_event(
         root,
         event_type="relay",
@@ -6099,7 +6194,7 @@ def _execute_fast_run_spec_impl(
                     cold=cold,
                     strict_warm=strict_warm_pool,
                     pool_size=pool_size,
-                    inline_fallback=False,
+                    inline_fallback=True,
                     prompt_chars=len(cur_text),
                     has_files_or_diff=bool(files or diff or cur_snap is not None or cur_extras),
                     allow_cross_pool_fallback=(mode == "auto"),
@@ -6175,6 +6270,16 @@ def _execute_fast_run_spec_impl(
         relay_latency_s = float(cdp_meta.get("latency_s") or round(max(0.0, time.monotonic() - relay_started), 3))
     except (BridgeTimeoutError, web_relay.WebRelayTimeoutError) as exc:
         _re_raise_with_partial_saved(root, task_id, exc)
+    except Exception as exc:
+        _release_task_lease_on_error(
+            root,
+            task_id,
+            task_type=task_type,
+            model=model,
+            thinking=thinking,
+            exc=exc,
+        )
+        raise
     finally:
         try:
             bundle_tmp_ctx.cleanup()
@@ -6293,6 +6398,11 @@ def _execute_fast_run_spec_impl(
     run_note = f"fast_run transport={prep['transport']} warm={bool(cdp_meta.get('warm_pool'))}"
     if cdp_meta.get("model_mismatch"):
         run_note += f" ui_model_raw={cdp_meta.get('reported_model_raw', '')}"
+    if cdp_meta.get("model_mismatch") or cdp_meta.get("fallback_used"):
+        if cdp_meta.get("picker_items_seen"):
+            run_note += f" picker_items_seen={cdp_meta.get('picker_items_seen')}"
+        if cdp_meta.get("model_select_attempts") is not None:
+            run_note += f" model_select_attempts={cdp_meta.get('model_select_attempts')}"
     _record_telemetry_event(
         root,
         event_type="collect",
@@ -6404,6 +6514,10 @@ def _execute_fast_run_spec_impl(
         "gemini_account_prefix",
         "channel_failover_from",
         "channel_failover_reason",
+        "picker_items_seen",
+        "model_select_attempts",
+        "model_mismatch",
+        "reported_model_raw",
     ):
         if k in cdp_meta:
             out[k] = cdp_meta[k]
