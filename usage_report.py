@@ -48,21 +48,7 @@ def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
     return round(float(d0 + d1), 3)
 
 
-def _parse_iso_epoch(val: Optional[str]) -> Optional[float]:
-    if not val:
-        return None
-    s = str(val).strip()
-    if not s:
-        return None
-    if s.endswith("Z"):
-        s = s[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(s)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
-    return dt.timestamp()
+from _bridge_util import _parse_iso_epoch, classify_task_scenario as _classify_task_scenario
 
 
 def _event_ts_epoch(ev: Dict[str, Any]) -> Optional[float]:
@@ -73,24 +59,6 @@ def _event_ts_epoch(ev: Dict[str, Any]) -> Optional[float]:
             if ep is not None:
                 return ep
     return None
-
-
-def _classify_task_scenario(task: Dict[str, Any]) -> str:
-    scope = str(task.get("input_scope") or "").strip().lower()
-    bundle_tok = int(task.get("bundle_tokens_est") or 0)
-    raw_in = int(task.get("raw_input_tokens_est") or 0)
-    raw_bytes = int(task.get("raw_input_bytes") or 0)
-    note = str(task.get("note") or "").lower()
-    if (
-        bundle_tok > 0
-        or scope in ("bundle", "files", "diff", "github-mcp", "files_and_diff")
-        or "transport=bundle" in note
-        or "transport=github-mcp" in note
-        or (raw_in >= 4000 and raw_bytes >= 12000)
-        or (raw_bytes >= 20000)
-    ):
-        return "large_file_or_diff"
-    return "short_deep_analysis_or_design"
 
 
 def _event_in_window(

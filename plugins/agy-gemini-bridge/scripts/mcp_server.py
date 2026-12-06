@@ -56,85 +56,15 @@ def _resolve_repo_root() -> Path:
 _PROC_ROOT = "/proc"
 
 
-def _parse_proc_stat_entry(stat_path: str) -> Optional[Tuple[str, int, str]]:
-    """Return (comm, ppid, starttime_ticks) from /proc/<pid>/stat or None."""
-    try:
-        with open(stat_path, "r", encoding="utf-8", errors="replace") as fh:
-            raw = fh.read()
-    except OSError:
-        return None
-    lp = raw.find("(")
-    rp = raw.rfind(")")
-    if lp < 0 or rp <= lp:
-        return None
-    comm = raw[lp + 1 : rp]
-    rest = raw[rp + 1 :].split()
-    if len(rest) <= 19:
-        return None
-    try:
-        ppid = int(rest[1])
-    except ValueError:
-        return None
-    starttime = rest[19].strip()
-    if not starttime:
-        return None
-    return comm, ppid, starttime
+if str(_resolve_repo_root()) not in sys.path:
+    sys.path.insert(0, str(_resolve_repo_root()))
+from _bridge_util import (  # noqa: E402
+    _parse_proc_cmdline_conversation,
+    _parse_proc_stat_entry,
+    make_ancestor_resolver as _make_ancestor_resolver,
+)
 
-
-def _parse_proc_cmdline_conversation(cmdline_path: str) -> Optional[str]:
-    """Extract --conversation=<uuid> or --conversation <uuid> from /proc/<pid>/cmdline."""
-    try:
-        with open(cmdline_path, "rb") as fh:
-            raw = fh.read()
-    except OSError:
-        return None
-    if not raw:
-        return None
-    args = [part.decode("utf-8", errors="ignore").strip() for part in raw.split(b"\x00")]
-    for idx, arg in enumerate(args):
-        if not arg:
-            continue
-        if arg.startswith("--conversation="):
-            val = arg.split("=", 1)[1].strip()
-            return val or None
-        if arg == "--conversation" and idx + 1 < len(args):
-            val = args[idx + 1].strip()
-            return val or None
-    return None
-
-
-def _resolve_agy_ancestor_identity(
-    *, proc_root: Optional[str] = None
-) -> Tuple[int, str, Optional[str]]:
-    """Walk up /proc/<pid>/stat up to 6 hops to find nearest `agy*` ancestor."""
-    root = _PROC_ROOT if proc_root is None else proc_root
-    ppid = os.getppid()
-    if not root or not os.path.isdir(root):
-        return ppid, "noproc", None
-
-    cur_pid = ppid
-    direct_info: Optional[Tuple[int, str, Optional[str]]] = None
-    visited = set()
-    for hop in range(6):
-        if cur_pid <= 1 or cur_pid in visited:
-            break
-        visited.add(cur_pid)
-        stat_info = _parse_proc_stat_entry(os.path.join(root, str(cur_pid), "stat"))
-        if stat_info is None:
-            break
-        comm, next_ppid, starttime = stat_info
-        conv_id = _parse_proc_cmdline_conversation(
-            os.path.join(root, str(cur_pid), "cmdline")
-        )
-        if hop == 0:
-            direct_info = (cur_pid, starttime, conv_id)
-        if comm.startswith("agy"):
-            return cur_pid, starttime, conv_id
-        cur_pid = next_ppid
-
-    if direct_info is not None:
-        return direct_info
-    return ppid, "noproc", None
+_resolve_agy_ancestor_identity = _make_ancestor_resolver(lambda: _PROC_ROOT)
 
 
 def _guard_cache_root() -> Path:
@@ -269,31 +199,9 @@ def _is_bridge_cmd_run_monkeypatched(bridge_mod: Any) -> bool:
     return False
 
 
-def _is_flock_held(lock_path: Path) -> bool:
-    if fcntl is None or not lock_path.exists():
-        return False
-    try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError:
-        return False
-    locked = False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-            return False
-        except (BlockingIOError, OSError):
-            return True
-    finally:
-        if locked:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+if str(_resolve_repo_root()) not in sys.path:
+    sys.path.insert(0, str(_resolve_repo_root()))
+from _bridge_util import _is_flock_held  # noqa: E402
 
 
 def _is_heavy_request_compat(
@@ -1376,6 +1284,39 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         final_status = "error"
     else:
         final_status = "complete"
+    result_path = res.get("archived_result") or res.get("result_path") or res.get("outbox_result")
+    body = ""
+    if isinstance(result_path, str) and os.path.isfile(result_path):
+        try:
+            body = Path(result_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            body = ""
+    if not body and isinstance(res.get("result_md"), str):
+        body = res["result_md"]
+    orig_body_len = len(body)
+    body, comp_meta = _compact_reingest_body(
+        autopilot,
+        body,
+        str(result_path) if result_path else None,
+        cfg,
+        include_full_text=include_full_text,
+    )
+    eff_saved_tok: Optional[int] = (
+        int(res["reingest_saved_tokens_est"])
+        if res.get("reingest_saved_tokens_est") is not None
+        else None
+    )
+    if comp_meta and comp_meta.get("compacted"):
+        saved_chars = int(comp_meta.get("saved_chars") or max(0, orig_body_len - len(body)))
+        if saved_chars > 0:
+            if not res.get("reingest_saved_chars"):
+                res = dict(res)
+                res["reingest_saved_chars"] = saved_chars
+            if not eff_saved_tok:
+                eff_saved_tok = max(1, (saved_chars + 3) // 4)
+                res = dict(res)
+                res["reingest_saved_tokens_est"] = eff_saved_tok
+
     _log_correlation(
         final_status,
         task_id=str(task_id) if task_id else None,
@@ -1387,34 +1328,10 @@ def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         pool=str(res["pool"]) if res.get("pool") else None,
         account_index=int(res["account_index"]) if res.get("account_index") is not None else None,
         cascade_hops=int(res["cascade_hops"]) if res.get("cascade_hops") is not None else None,
-        reingest_saved_tokens_est=(
-            int(res["reingest_saved_tokens_est"])
-            if res.get("reingest_saved_tokens_est") is not None
-            else None
-        ),
+        reingest_saved_tokens_est=eff_saved_tok,
         req_preset=preset,
         note=str(res.get("error") or ""),
     )
-
-    result_path = res.get("archived_result") or res.get("result_path") or res.get("outbox_result")
-    body = ""
-    if isinstance(result_path, str) and os.path.isfile(result_path):
-        try:
-            body = Path(result_path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            body = ""
-    if not body and isinstance(res.get("result_md"), str):
-        body = res["result_md"]
-    body, comp_meta = _compact_reingest_body(
-        autopilot,
-        body,
-        str(result_path) if result_path else None,
-        cfg,
-        include_full_text=include_full_text,
-    )
-    if comp_meta and comp_meta.get("compacted") and not res.get("reingest_saved_chars"):
-        res = dict(res)
-        res["reingest_saved_chars"] = comp_meta.get("saved_chars")
     return _format_run_markdown(
         task_id=task_id,
         channel=channel,

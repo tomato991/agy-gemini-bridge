@@ -1596,14 +1596,7 @@ def _find_dedicated_chrome_pids(
     return sorted(matched)
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+from _bridge_util import _is_flock_held, _pid_alive
 
 
 def browser_start(
@@ -2157,18 +2150,7 @@ def _select_gemini_model(
     return selected_model, fallback_used
 
 
-def _extract_account_index(gemini_url: Optional[str]) -> Optional[int]:
-    """Extract numeric /u/<index> account index from a Gemini URL when present."""
-    raw = str(gemini_url or "").strip()
-    if not raw:
-        return None
-    m = re.search(r"/u/(\d+)(?:/|$|\?|#)", raw)
-    if not m:
-        return None
-    try:
-        return int(m.group(1))
-    except (TypeError, ValueError):
-        return None
+from _bridge_util import _extract_account_index
 
 
 def resolve_upload_stall_fast_fail_seconds(explicit: Optional[float] = None) -> float:
@@ -4724,37 +4706,6 @@ def _acquire_launch_pace(
     return wait_s
 
 
-def _is_flock_held(lock_path: Path) -> bool:
-    if fcntl is None or not lock_path.exists():
-        return False
-    try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError:
-        return False
-    locked = False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-            return False
-        except OSError as exc:
-            if isinstance(exc, BlockingIOError) or exc.errno in (
-                errno.EACCES,
-                errno.EAGAIN,
-                errno.EWOULDBLOCK,
-            ):
-                return True
-            return False
-    finally:
-        if locked:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
 
 
 def get_browser_slot_pool_status(

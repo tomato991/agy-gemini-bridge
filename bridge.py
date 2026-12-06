@@ -38,7 +38,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
@@ -312,26 +312,7 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except Exception:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-        raise
-
-
-def _atomic_write_json(path: Path, payload: Any) -> None:
-    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+from _bridge_util import _atomic_write_json, _atomic_write_text
 
 
 def _read_json(path: Path, default: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1237,7 +1218,24 @@ def _relay_via_local_llm(
     llm_url: str,
     llm_model: str,
     timeout: int,
+    cfg: Optional[Mapping[str, Any]] = None,
 ) -> str:
+    from _bridge_util import build_local_llm_headers
+
+    eff_cfg = cfg if isinstance(cfg, Mapping) else {}
+    api_key_env = str(eff_cfg.get("local_llm_api_key_env") or "").strip() or None
+    secret_val = os.environ.get(api_key_env, "").strip() if api_key_env else ""
+    headers = build_local_llm_headers(api_key_env, content_type_json=True)
+
+    candidates: List[str] = []
+    raw_fallbacks = eff_cfg.get("local_llm_fallback_urls") or []
+    for raw_u in [llm_url, *(raw_fallbacks if isinstance(raw_fallbacks, (list, tuple)) else ())]:
+        u = str(raw_u or "").strip()
+        if u and u not in candidates:
+            candidates.append(u)
+    if not candidates:
+        candidates.append(DEFAULT_LLM_URL)
+
     payload = {
         "model": llm_model,
         "messages": [
@@ -1254,20 +1252,34 @@ def _relay_via_local_llm(
         "max_tokens": 2048,
     }
     body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        llm_url,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with _loopback_opener().open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:400]
-        raise BridgeError(f"local-llm HTTP {exc.code}: {err_body}") from exc
-    except Exception as exc:
-        raise BridgeError(f"local-llm request failed ({llm_url}): {exc}") from exc
+
+    def _scrub(msg: str) -> str:
+        return msg.replace(secret_val, "[REDACTED]") if secret_val else msg
+
+    raw = ""
+    errors: List[str] = []
+    for cand_url in candidates:
+        req = urllib.request.Request(
+            cand_url,
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with _loopback_opener().open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            break
+        except urllib.error.HTTPError as exc:
+            try:
+                raw_err = exc.read()
+            except OSError:
+                raw_err = b""
+            err_body = _scrub(raw_err.decode("utf-8", errors="replace")[:400])
+            errors.append(f"local-llm HTTP {exc.code} ({cand_url}): {err_body}")
+        except Exception as exc:
+            errors.append(f"local-llm request failed ({cand_url}): {_scrub(str(exc))}")
+    else:
+        raise BridgeError(" | ".join(errors) if errors else f"local-llm request failed ({llm_url})")
 
     try:
         parsed = json.loads(raw)
@@ -3051,6 +3063,215 @@ def _apply_poteto_preset_if_active(
     return "\n".join(parts).strip(), preset, eff_compact
 
 
+_GENERIC_AUTO_LABELS = frozenset({"", "auto", "default"})
+
+
+def _estimate_reingest_saved_tokens(original_md: str, digest_md: str, saved_chars: int) -> int:
+    """Return conservative estimated tokens saved by AGY re-ingestion compaction."""
+    if saved_chars <= 0:
+        return 0
+    orig_tok = _estimate_text_tokens(original_md)
+    if orig_tok <= 0:
+        return 0
+    dig_tok = _estimate_text_tokens(digest_md)
+    delta = orig_tok - dig_tok
+    if delta <= 0:
+        delta = max(1, (int(saved_chars) + 3) // 4)
+    return min(orig_tok, max(1, delta))
+
+
+def _resolve_effective_used_model(
+    requested_model: Optional[str],
+    reported_model: Optional[str],
+) -> Tuple[str, bool, str]:
+    """Preserve explicit requested model when Web UI returns a generic 'Auto' pill label.
+
+    Returns `(effective_model, model_mismatch, raw_ui_label)`.
+    """
+    req = str(requested_model or "").strip()
+    rep = str(reported_model or "").strip()
+    req_low = req.lower()
+    rep_low = rep.lower()
+
+    if req_low not in _GENERIC_AUTO_LABELS:
+        if rep_low in _GENERIC_AUTO_LABELS:
+            return req, bool(rep), rep
+        if rep_low == req_low:
+            return rep, False, rep
+        return rep, True, rep
+    return (rep or req or "auto"), False, rep
+
+
+def _derive_pool_name(channel: Optional[str]) -> str:
+    ch = str(channel or "").strip().lower()
+    if ch == "local-llm":
+        return "local-llm"
+    if ch == "http-api":
+        return "http-api"
+    if ch == "response-cache":
+        return "response-cache"
+    return "web-gemini"
+
+
+def _telemetry_extra_kwargs(
+    *,
+    channel: str,
+    cdp_meta: Optional[Mapping[str, Any]],
+    preset: Optional[str],
+    reingest_saved_tokens: int,
+    local_tokens: Optional[int] = None,
+) -> Dict[str, Any]:
+    extra: Dict[str, Any] = {"pool": _derive_pool_name(channel)}
+    if reingest_saved_tokens > 0:
+        extra["reingest_saved_tokens_est"] = int(reingest_saved_tokens)
+    if preset:
+        extra["preset"] = str(preset)
+    if local_tokens is not None and channel == "local-llm":
+        extra["local_llm_tokens_est"] = int(local_tokens)
+    if isinstance(cdp_meta, Mapping):
+        if cdp_meta.get("account_index") is not None:
+            try:
+                extra["account_index"] = int(cdp_meta["account_index"])
+            except (TypeError, ValueError):
+                pass
+        if cdp_meta.get("cascade_hops") is not None:
+            try:
+                extra["cascade_hops"] = int(cdp_meta["cascade_hops"])
+            except (TypeError, ValueError):
+                pass
+    return extra
+
+
+def gc_bridge_storage(
+    bridge_root: Path,
+    *,
+    archive_days: float = 7.0,
+    compact_telemetry: bool = False,
+    telemetry_dir: Optional[Path] = None,
+    dry_run: bool = False,
+    min_compress_bytes: int = 1024,
+) -> Dict[str, Any]:
+    """Losslessly gzip-compress aged 03_ARCHIVE files and optionally coalesce telemetry spam.
+
+    Strictly protects active directories (`01_INBOX`, `02_OUTBOX`, `06_GEM_SLOTS`).
+    Every compressed file is written to a temp path, SHA-256 verified against the source,
+    atomically replaced, and only then is the uncompressed source removed.
+    """
+    import gzip as _gzip
+
+    incompressible_exts = frozenset({
+        ".gz", ".bz2", ".xz", ".zst", ".zip", ".7z",
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif",
+        ".mp4", ".mov", ".webm", ".mp3", ".pdf", ".woff2",
+    })
+    root = Path(bridge_root).resolve()
+    archive_root = root / "03_ARCHIVE"
+    cutoff_ts = time.time() - max(0.0, float(archive_days)) * 86400.0
+    compressed_files = 0
+    skipped_files = 0
+    skipped_incompressible = 0
+    bytes_before = 0
+    bytes_after = 0
+
+    if archive_root.is_dir():
+        for p in sorted(archive_root.rglob("*")):
+            if not p.is_file() or p.name.endswith(".tmp"):
+                continue
+            if p.suffix.lower() in incompressible_exts:
+                skipped_incompressible += 1
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if st.st_mtime > cutoff_ts or st.st_size < min_compress_bytes:
+                skipped_files += 1
+                continue
+            raw = p.read_bytes()
+            gz_bytes = _gzip.compress(raw, compresslevel=9)
+            if len(gz_bytes) >= len(raw):
+                skipped_incompressible += 1
+                continue
+            bytes_before += st.st_size
+            if dry_run:
+                compressed_files += 1
+                bytes_after += len(gz_bytes)
+                continue
+            src_sha = hashlib.sha256(raw).hexdigest()
+            if hashlib.sha256(_gzip.decompress(gz_bytes)).hexdigest() != src_sha:
+                raise BridgeError(f"gc integrity mismatch for {p}")
+            gz_target = Path(str(p) + ".gz")
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{gz_target.name}.", suffix=".tmp", dir=str(p.parent))
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(gz_bytes)
+                    fh.flush()
+                os.replace(tmp_name, gz_target)
+                os.utime(gz_target, (st.st_atime, st.st_mtime))
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            p.unlink()
+            compressed_files += 1
+            bytes_after += len(gz_bytes)
+
+    telemetry_stats: Dict[str, Any] = {"compacted": False, "rows_before": 0, "rows_after": 0, "bytes_before": 0, "bytes_after": 0}
+    if compact_telemetry:
+        tdir = Path(telemetry_dir) if telemetry_dir is not None else (root.parent / "telemetry")
+        funnel_path = tdir / "guard_funnel.jsonl"
+        if funnel_path.is_file():
+            from _bridge_util import _parse_iso_epoch, iter_jsonl
+
+            t_before = funnel_path.stat().st_size
+            telemetry_stats["bytes_before"] = t_before
+            out_rows: List[Dict[str, Any]] = []
+            last_idx_by_key: Dict[Tuple[Any, ...], Tuple[int, float]] = {}
+            rows_before = 0
+            for obj in iter_jsonl(funnel_path):
+                rows_before += 1
+                if obj.get("action") == "would_deny" and obj.get("reason"):
+                    k = ("would_deny", obj.get("reason"), obj.get("session_hash"), obj.get("event_type"))
+                    ep = _parse_iso_epoch(obj.get("ts") or obj.get("ts_utc")) or 0.0
+                    prev = last_idx_by_key.get(k)
+                    if prev is not None and 0.0 <= (ep - prev[1]) <= 300.0:
+                        target_row = out_rows[prev[0]]
+                        add_n = 1 + int(obj.get("suppressed_count") or 0)
+                        target_row["suppressed_count"] = int(target_row.get("suppressed_count") or 0) + add_n
+                        target_row["last_seen_ts"] = obj.get("last_seen_ts") or obj.get("ts") or obj.get("ts_utc")
+                        continue
+                    last_idx_by_key[k] = (len(out_rows), ep)
+                out_rows.append(obj)
+            encoded = "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in out_rows)
+            enc_bytes = len(encoded.encode("utf-8"))
+            telemetry_stats.update({
+                "compacted": True,
+                "rows_before": rows_before,
+                "rows_after": len(out_rows),
+                "bytes_after": enc_bytes,
+                "bytes_saved": max(0, t_before - enc_bytes),
+            })
+            if not dry_run and enc_bytes < t_before:
+                _atomic_write_text(funnel_path, encoded)
+
+    return {
+        "status": "OK",
+        "command": "gc",
+        "dry_run": bool(dry_run),
+        "archive_days": float(archive_days),
+        "compressed_files": compressed_files,
+        "skipped_files": skipped_files,
+        "skipped_incompressible": skipped_incompressible,
+        "bytes_before": bytes_before,
+        "bytes_after": bytes_after,
+        "bytes_saved": max(0, bytes_before - bytes_after),
+        "compression_ratio": round(bytes_before / max(1, bytes_after), 2) if bytes_before > 0 else 1.0,
+        "telemetry": telemetry_stats,
+    }
+
+
 def _compact_reingest_if_needed(
     result_md: str,
     *,
@@ -3409,7 +3630,10 @@ def _failover_from_browser_harness(
                     )
                 except Exception:
                     pass
-            used_model = str(meta.get("selected_model") or hop_model)
+            used_model, m_mismatch, m_raw_ui = _resolve_effective_used_model(hop_model, meta.get("selected_model"))
+            if m_mismatch:
+                meta["model_mismatch"] = True
+                meta["reported_model_raw"] = m_raw_ui
             return res_md, meta, used_model, "cdp", att_flag
         except Exception as cdp_exc:
             failover_errors.append(f"cdp: {cdp_exc}")
@@ -3429,7 +3653,10 @@ def _failover_from_browser_harness(
             api_meta["cascade_hops"] = cascade_hops + 1
             if inline_fallback_note:
                 res_md = _annotate_inline_fallback_md(res_md, inline_fallback_note)
-            used_model = str(api_meta.get("selected_model") or hop_model)
+            used_model, m_mismatch, m_raw_ui = _resolve_effective_used_model(hop_model, api_meta.get("selected_model"))
+            if m_mismatch:
+                api_meta["model_mismatch"] = True
+                api_meta["reported_model_raw"] = m_raw_ui
             return res_md, api_meta, used_model, "http-api", att_flag
         except Exception as api_exc:
             failover_errors.append(f"http-api: {api_exc}")
@@ -3787,7 +4014,10 @@ def _execute_web_relay_with_failover(
                     )
                 except Exception:
                     pass
-            used_model = str(meta.get("selected_model") or hop_model)
+            used_model, m_mismatch, m_raw_ui = _resolve_effective_used_model(hop_model, meta.get("selected_model"))
+            if m_mismatch:
+                meta["model_mismatch"] = True
+                meta["reported_model_raw"] = m_raw_ui
             return res_md, meta, used_model, selected_mode, ("inline_fallback" if inline_fallback_note else "")
         except BridgeUploadError as exc:
             raw_atts = ([cur_snapshot] if cur_snapshot is not None else []) + list(cur_extras)
@@ -4198,6 +4428,7 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
                 llm_url=args.llm_url,
                 llm_model=args.llm_model,
                 timeout=args.timeout,
+                cfg=cfg,
             )
             latency_s = round(max(0.0, time.monotonic() - started_at), 3)
             used_model = args.llm_model
@@ -4271,7 +4502,25 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
         _rclone_copyto(str(outbox_path), f"{remote}/02_OUTBOX/{task_id}.result.md")
 
     res_bytes = len(result_md.encode("utf-8"))
+    res_tokens_est = _estimate_text_tokens(result_md)
+    digest_text, reingest_saved_chars = _compact_reingest_if_needed(
+        result_md,
+        result_path=outbox_path,
+        full_stdout=full_stdout,
+        cfg=cfg,
+    )
+    reingest_saved_tokens = _estimate_reingest_saved_tokens(result_md, digest_text, reingest_saved_chars)
     slot_telemetry = _extract_slot_telemetry(cdp_meta)
+    extra_telemetry = _telemetry_extra_kwargs(
+        channel=selected_mode,
+        cdp_meta=cdp_meta,
+        preset=eff_preset,
+        reingest_saved_tokens=reingest_saved_tokens,
+        local_tokens=(raw_tokens_est + res_tokens_est) if selected_mode == "local-llm" else None,
+    )
+    relay_note = f"fallback_used={cdp_meta.get('fallback_used', False)}" if cdp_meta else ""
+    if cdp_meta and cdp_meta.get("model_mismatch"):
+        relay_note = (relay_note + f" ui_model_raw={cdp_meta.get('reported_model_raw', '')}").strip()
     _record_telemetry_event(
         root,
         event_type="relay",
@@ -4284,25 +4533,21 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
         raw_input_bytes=raw_bytes,
         raw_input_tokens_est=raw_tokens_est,
         condensed_result_bytes=res_bytes,
-        condensed_result_tokens_est=_estimate_text_tokens(result_md),
+        condensed_result_tokens_est=res_tokens_est,
         latency_s=latency_s,
         status="ok",
         synthetic=is_synthetic,
-        note=f"fallback_used={cdp_meta.get('fallback_used', False)}" if cdp_meta else "",
+        note=relay_note,
+        reingest_saved_tokens_est=reingest_saved_tokens if reingest_saved_tokens > 0 else None,
+        **{k: v for k, v in extra_telemetry.items() if k != "reingest_saved_tokens_est"},
         **slot_telemetry,
-    )
-
-    digest_text, reingest_saved_chars = _compact_reingest_if_needed(
-        result_md,
-        result_path=outbox_path,
-        full_stdout=full_stdout,
-        cfg=cfg,
     )
 
     payload: Dict[str, Any] = {
         "status": "OK",
         "command": "relay",
         "mode": selected_mode,
+        "pool": _derive_pool_name(selected_mode),
         "taskId": task_id,
         "outbox_path": str(outbox_path),
         "bytes": res_bytes,
@@ -4311,6 +4556,7 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
         "selected_model": used_model,
         "attachment_mode": str(cdp_meta.get("attachment_mode") or attachment_mode) if cdp_meta else attachment_mode,
         "reingest_saved_chars": reingest_saved_chars,
+        "reingest_saved_tokens_est": reingest_saved_tokens,
         "synthetic": is_synthetic,
         "synced": sync,
         "next_step": f"agy-bridge collect --task-id {task_id}",
@@ -5578,6 +5824,15 @@ def _execute_fast_run_spec_impl(
                     manifest["tasks"] = tasks_list
                     _atomic_write_json(manifest_path, manifest)
 
+                display_cached_md, reingest_saved_chars = _compact_reingest_if_needed(
+                    cached_md,
+                    result_path=outbox_result_path,
+                    full_stdout=full_stdout,
+                    cfg=cfg,
+                )
+                reingest_saved_tokens = _estimate_reingest_saved_tokens(
+                    cached_md, display_cached_md, reingest_saved_chars
+                )
                 _record_telemetry_event(
                     root,
                     event_type="collect",
@@ -5603,12 +5858,9 @@ def _execute_fast_run_spec_impl(
                     session_hash=session_hash,
                     offload_id=offload_id,
                     attempt_id=attempt_id,
-                )
-                display_cached_md, reingest_saved_chars = _compact_reingest_if_needed(
-                    cached_md,
-                    result_path=outbox_result_path,
-                    full_stdout=full_stdout,
-                    cfg=cfg,
+                    pool="response-cache",
+                    preset=eff_preset or None,
+                    reingest_saved_tokens_est=reingest_saved_tokens if reingest_saved_tokens > 0 else None,
                 )
                 cache_out: Dict[str, Any] = {
                     "status": "OK",
@@ -5617,6 +5869,7 @@ def _execute_fast_run_spec_impl(
                     "taskId": task_id,
                     "mode": "response-cache",
                     "channel": "response-cache",
+                    "pool": "response-cache",
                     "response_cache_hit": True,
                     "response_cache_key": cache_key,
                     "selected_model": cached_model,
@@ -5637,6 +5890,7 @@ def _execute_fast_run_spec_impl(
                     "bundle_tokens_est": bundle_tokens_est,
                     "input_scope": input_scope,
                     "reingest_saved_chars": reingest_saved_chars,
+                    "reingest_saved_tokens_est": reingest_saved_tokens,
                     "synthetic": is_synthetic,
                     "synced": False,
                     "sync_queued": False,
@@ -5789,6 +6043,7 @@ def _execute_fast_run_spec_impl(
                 llm_url=llm_url,
                 llm_model=llm_model,
                 timeout=timeout,
+                cfg=cfg,
             )
             used_model = llm_model
         elif selected_mode == "http-api":
@@ -5943,7 +6198,26 @@ def _execute_fast_run_spec_impl(
             note="Fast-path completed",
         )
 
+    display_result_md, reingest_saved_chars = _compact_reingest_if_needed(
+        result_md,
+        result_path=outbox_result_path,
+        full_stdout=full_stdout,
+        cfg=cfg,
+    )
+    reingest_saved_tokens = _estimate_reingest_saved_tokens(
+        result_md, display_result_md, reingest_saved_chars
+    )
     slot_telemetry = _extract_slot_telemetry(cdp_meta)
+    extra_telemetry = _telemetry_extra_kwargs(
+        channel=selected_mode,
+        cdp_meta=cdp_meta,
+        preset=eff_preset,
+        reingest_saved_tokens=reingest_saved_tokens,
+        local_tokens=(full_inbox_tokens + output_tokens_est) if selected_mode == "local-llm" else None,
+    )
+    run_note = f"fast_run transport={prep['transport']} warm={bool(cdp_meta.get('warm_pool'))}"
+    if cdp_meta.get("model_mismatch"):
+        run_note += f" ui_model_raw={cdp_meta.get('reported_model_raw', '')}"
     _record_telemetry_event(
         root,
         event_type="collect",
@@ -5960,7 +6234,7 @@ def _execute_fast_run_spec_impl(
         latency_s=relay_latency_s,
         status="ok",
         synthetic=is_synthetic,
-        note=f"fast_run transport={prep['transport']} warm={bool(cdp_meta.get('warm_pool'))}",
+        note=run_note,
         input_scope=input_scope,
         prompt_tokens_est=prompt_tokens_est,
         bundle_tokens_est=bundle_tokens_est,
@@ -5969,6 +6243,8 @@ def _execute_fast_run_spec_impl(
         session_hash=session_hash,
         offload_id=offload_id,
         attempt_id=attempt_id,
+        reingest_saved_tokens_est=reingest_saved_tokens if reingest_saved_tokens > 0 else None,
+        **{k: v for k, v in extra_telemetry.items() if k != "reingest_saved_tokens_est"},
         **slot_telemetry,
     )
 
@@ -5991,13 +6267,6 @@ def _execute_fast_run_spec_impl(
                 elif op["kind"] == "copyto":
                     _rclone_copyto(op["src"], f"{remote}/{op['dst']}")
 
-    display_result_md, reingest_saved_chars = _compact_reingest_if_needed(
-        result_md,
-        result_path=outbox_result_path,
-        full_stdout=full_stdout,
-        cfg=cfg,
-    )
-
     total_wall_s = round(max(0.0, time.monotonic() - total_start), 3)
     out: Dict[str, Any] = {
         "status": "OK",
@@ -6006,6 +6275,7 @@ def _execute_fast_run_spec_impl(
         "taskId": task_id,
         "mode": selected_mode,
         "channel": selected_mode,
+        "pool": _derive_pool_name(selected_mode),
         "transport": prep["transport"],
         "writeback": norm_writeback,
         "attachment_mode": attachment_mode,
@@ -6028,6 +6298,7 @@ def _execute_fast_run_spec_impl(
         "bundle_tokens_est": bundle_tokens_est,
         "input_scope": input_scope,
         "reingest_saved_chars": reingest_saved_chars,
+        "reingest_saved_tokens_est": reingest_saved_tokens,
         "synthetic": is_synthetic,
         "synced": bool(sync and not async_sync),
         "sync_queued": sync_queued,
@@ -6818,6 +7089,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_lint.add_argument("--skip-version-lockstep", action="store_true", default=False, help="Skip cross-module version lockstep check")
     p_lint.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
 
+    p_gc = sub.add_parser("gc", parents=[common], help="Losslessly gzip aged 03_ARCHIVE files and optionally compact repeated advisory telemetry")
+    p_gc.add_argument("--archive-days", type=float, default=7.0, help="Compress 03_ARCHIVE files older than N days (default: 7)")
+    p_gc.add_argument("--compact-telemetry", action="store_true", default=False, help="Also coalesce repeated advisory would_deny rows in guard_funnel.jsonl")
+    p_gc.add_argument("--dry-run", action="store_true", default=False, help="Preview savings without modifying files")
+    p_gc.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
+
     p_eval_ctx = sub.add_parser("eval-context", parents=[common], help="Run Poteto 4-step context inventory, leak audit, and blinded ablation")
     p_eval_ctx.add_argument("--repo", default=str(Path(__file__).resolve().parent), help="Target repository root")
     p_eval_ctx.add_argument("--replicates", type=int, default=3, help="Replicates per condition (default: 3)")
@@ -6866,6 +7143,16 @@ def cmd_land(args: argparse.Namespace) -> Any:
 
 def cmd_lint(args: argparse.Namespace) -> Any:
     return _dispatch_lazy_cmd("bridge_lint", "cmd_lint", args)
+
+
+def cmd_gc(args: argparse.Namespace) -> Dict[str, Any]:
+    root = _resolve_bridge_root(getattr(args, "bridge_root", None))
+    return gc_bridge_storage(
+        root,
+        archive_days=float(getattr(args, "archive_days", 7.0)),
+        compact_telemetry=bool(getattr(args, "compact_telemetry", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
 
 
 def cmd_eval_context(args: argparse.Namespace) -> Any:
@@ -6936,6 +7223,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "factory": cmd_factory,
         "land": cmd_land,
         "lint": cmd_lint,
+        "gc": cmd_gc,
         "eval-context": cmd_eval_context,
         "mount": cmd_mount,
         "umount": cmd_umount,

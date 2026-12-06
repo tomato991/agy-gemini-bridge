@@ -8,13 +8,29 @@ fields, and tracks per-session offload progress in ~/.cache/agy-guard/sessions.
 
 from __future__ import annotations
 
+import os
+import sys
+
+_PRE_READ_STDIN: str | None = None
+if __name__ == "__main__" and len(sys.argv) == 1 and not any(
+    os.environ.get(v) == "1" for v in ("AGY_GUARD_DISABLE_FAST_EXIT",)
+):
+    try:
+        _raw0 = sys.stdin.read()
+        _s0 = _raw0.strip()
+        if not _s0 or _s0 == "{}":
+            sys.stdout.write("{}\n")
+            sys.stdout.flush()
+            sys.exit(0)
+        _PRE_READ_STDIN = _raw0
+    except Exception:
+        pass
+
 import fcntl
 import hashlib
 import json
-import os
 import re
 import shlex
-import sys
 import tempfile
 import time
 import uuid
@@ -1102,85 +1118,17 @@ def _opportunistic_cleanup(now: float) -> None:
             pass
 
 
-def _parse_proc_stat_entry(stat_path: str) -> Optional[Tuple[str, int, str]]:
-    """Return (comm, ppid, starttime_ticks) from /proc/<pid>/stat or None."""
-    try:
-        with open(stat_path, "r", encoding="utf-8", errors="replace") as fh:
-            raw = fh.read()
-    except OSError:
-        return None
-    lp = raw.find("(")
-    rp = raw.rfind(")")
-    if lp < 0 or rp <= lp:
-        return None
-    comm = raw[lp + 1 : rp]
-    rest = raw[rp + 1 :].split()
-    if len(rest) <= 19:
-        return None
-    try:
-        ppid = int(rest[1])
-    except ValueError:
-        return None
-    starttime = rest[19].strip()
-    if not starttime:
-        return None
-    return comm, ppid, starttime
+_GUARD_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+if _GUARD_REPO_ROOT not in sys.path:
+    sys.path.insert(0, _GUARD_REPO_ROOT)
+from _bridge_util import (  # noqa: E402
+    _parse_proc_cmdline_conversation,
+    _parse_proc_stat_entry,
+    _probe_tcp_loopback,
+    make_ancestor_resolver as _make_ancestor_resolver,
+)
 
-
-def _parse_proc_cmdline_conversation(cmdline_path: str) -> Optional[str]:
-    """Extract --conversation=<uuid> or --conversation <uuid> from /proc/<pid>/cmdline."""
-    try:
-        with open(cmdline_path, "rb") as fh:
-            raw = fh.read()
-    except OSError:
-        return None
-    if not raw:
-        return None
-    args = [part.decode("utf-8", errors="ignore").strip() for part in raw.split(b"\x00")]
-    for idx, arg in enumerate(args):
-        if not arg:
-            continue
-        if arg.startswith("--conversation="):
-            val = arg.split("=", 1)[1].strip()
-            return val or None
-        if arg == "--conversation" and idx + 1 < len(args):
-            val = args[idx + 1].strip()
-            return val or None
-    return None
-
-
-def _resolve_agy_ancestor_identity(
-    *, proc_root: Optional[str] = None
-) -> Tuple[int, str, Optional[str]]:
-    """Walk up /proc/<pid>/stat up to 6 hops to find nearest `agy*` ancestor."""
-    root = _PROC_ROOT if proc_root is None else proc_root
-    ppid = os.getppid()
-    if not root or not os.path.isdir(root):
-        return ppid, "noproc", None
-
-    cur_pid = ppid
-    direct_info: Optional[Tuple[int, str, Optional[str]]] = None
-    visited = set()
-    for hop in range(6):
-        if cur_pid <= 1 or cur_pid in visited:
-            break
-        visited.add(cur_pid)
-        stat_info = _parse_proc_stat_entry(os.path.join(root, str(cur_pid), "stat"))
-        if stat_info is None:
-            break
-        comm, next_ppid, starttime = stat_info
-        conv_id = _parse_proc_cmdline_conversation(
-            os.path.join(root, str(cur_pid), "cmdline")
-        )
-        if hop == 0:
-            direct_info = (cur_pid, starttime, conv_id)
-        if comm.startswith("agy"):
-            return cur_pid, starttime, conv_id
-        cur_pid = next_ppid
-
-    if direct_info is not None:
-        return direct_info
-    return ppid, "noproc", None
+_resolve_agy_ancestor_identity = _make_ancestor_resolver(lambda: _PROC_ROOT)
 
 
 def _write_session_map(
@@ -1662,27 +1610,63 @@ def _record_funnel_event(
             else:
                 clean_event[key] = val
 
-        line = json.dumps(clean_event, ensure_ascii=False, separators=(",", ":")) + "\n"
         lock_path = os.path.join(telem_dir, ".guard_funnel.lock")
         max_bytes = _funnel_max_bytes()
 
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        coalesce_win_raw = os.environ.get("AGY_GUARD_COALESCE_WINDOW_S", "60").strip()
         try:
+            coalesce_win = max(0.0, float(coalesce_win_raw))
+        except ValueError:
+            coalesce_win = 60.0
+        can_coalesce = (
+            coalesce_win > 0.0
+            and event_name == "guard_decision"
+            and clean_event.get("action") == "would_deny"
+            and clean_event.get("mode") in ("advisory", "shadow")
+            and bool(clean_event.get("reason"))
+            and bool(sess_hash)
+        )
+        wrote_via_coalescer = False
+        if can_coalesce:
             try:
-                os.chmod(lock_path, 0o600)
-            except OSError:
-                pass
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            try:
+                _repo_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+                if _repo_dir not in sys.path:
+                    sys.path.insert(0, _repo_dir)
+                from _bridge_util import append_jsonl_coalesced as _append_coalesced
+
+                clean_event["ts_epoch"] = time.time()
                 _rotate_funnel_if_needed(telem_path, max_bytes)
-                with open(telem_path, "a", encoding="utf-8") as fh:
-                    fh.write(line)
-                    fh.flush()
-                    os.fsync(fh.fileno())
+                _append_coalesced(
+                    telem_path,
+                    clean_event,
+                    coalesce_key=("would_deny", clean_event.get("reason"), sess_hash),
+                    window_s=coalesce_win,
+                    lock_path=lock_path,
+                )
+                wrote_via_coalescer = True
+            except Exception:
+                wrote_via_coalescer = False
+
+        if not wrote_via_coalescer:
+            line = json.dumps(clean_event, ensure_ascii=False, separators=(",", ":")) + "\n"
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                try:
+                    os.chmod(lock_path, 0o600)
+                except OSError:
+                    pass
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                try:
+                    _rotate_funnel_if_needed(telem_path, max_bytes)
+                    with open(telem_path, "a", encoding="utf-8") as fh:
+                        fh.write(line)
+                        fh.flush()
+                        if os.environ.get("AGY_GUARD_FSYNC", "0") == "1":
+                            os.fsync(fh.fileno())
+                finally:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
             finally:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
+                os.close(lock_fd)
         if event_name in ("guard_decision", "prompt_nudge") and sess_hash:
             dec_id = str(clean_event.get("decision_id") or "").strip() or None
             _write_session_map(
@@ -1695,23 +1679,6 @@ def _record_funnel_event(
         _log_guard_error(str(event.get("platform") or platform), event_name, exc)
 
 
-def _probe_tcp_loopback(port: int, timeout: float = 0.25) -> bool:
-    import socket
-
-    if not (1 <= port <= 65535):
-        return False
-    sock = None
-    try:
-        sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-        return True
-    except OSError:
-        return False
-    finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
 
 
 def _devtools_active_port_candidates() -> List[str]:
@@ -5120,7 +5087,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     event: Optional[str] = None
     try:
         platform, event = _parse_cli_args(sys.argv[1:] if argv is None else argv)
-        raw_stdin = sys.stdin.read()
+        global _PRE_READ_STDIN
+        if argv is None and _PRE_READ_STDIN is not None:
+            raw_stdin = _PRE_READ_STDIN
+            _PRE_READ_STDIN = None
+        else:
+            raw_stdin = sys.stdin.read()
         payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
         if not isinstance(payload, dict):
             raise ValueError("Hook stdin JSON root must be an object")
