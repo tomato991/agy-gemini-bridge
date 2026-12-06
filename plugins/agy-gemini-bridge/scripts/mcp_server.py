@@ -686,7 +686,22 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "job_id": {
                     "type": "string",
-                    "description": "Target background job ID (required for status|wait|cancel).",
+                    "description": "Target background job ID (required for status|cancel, or wait unless job_ids is set).",
+                },
+                "job_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of job IDs for multi-job action='wait' in one round-trip.",
+                },
+                "wait_mode": {
+                    "type": "string",
+                    "enum": ["any", "all"],
+                    "default": "all",
+                    "description": "For multi-job action='wait': return on first completion ('any') or all ('all').",
+                },
+                "prefix": {
+                    "type": "string",
+                    "description": "Optional job ID prefix filter for action='list'.",
                 },
                 "status_filter": {
                     "type": "string",
@@ -1353,6 +1368,7 @@ def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         jobs = autopilot.list_jobs(
             limit=max(1, min(100, int(args.get("limit") or 20))),
             status_filter=args.get("status_filter") or None,
+            prefix=str(args.get("prefix") or "").strip() or None,
         )
         return json.dumps({"ok": True, "count": len(jobs), "jobs": jobs}, indent=2, ensure_ascii=False), False
 
@@ -1374,6 +1390,19 @@ def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         )
         res = bridge.cmd_handoff(ns)
         return json.dumps(res, indent=2, ensure_ascii=False), False
+
+    raw_job_ids = args.get("job_ids")
+    if action == "wait" and isinstance(raw_job_ids, list) and raw_job_ids:
+        timeout_s = float(args.get("timeout_seconds") or 120.0)
+        wait_mode = str(args.get("wait_mode") or "all").strip().lower()
+        include_full_text = bool(args.get("include_full_text", False))
+        multi_res = autopilot.wait_jobs(
+            [str(x) for x in raw_job_ids],
+            wait_mode=wait_mode if wait_mode in ("any", "all") else "all",
+            timeout_s=timeout_s,
+            include_full_text=include_full_text,
+        )
+        return json.dumps(multi_res, indent=2, ensure_ascii=False), (not bool(multi_res.get("ok")))
 
     job_id = str(args.get("job_id") or "").strip()
     if not job_id:

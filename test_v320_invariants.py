@@ -472,3 +472,191 @@ def test_inv_single_definition_core_helpers() -> None:
                 owners[node.name].append(str(rel))
     dups = {k: v for k, v in owners.items() if len(v) > 1 or (len(v) == 1 and v[0] != "_bridge_util.py")}
     assert not dups, f"Duplicate or misplaced canonical helpers: {dups}"
+
+
+# ---------------------------------------------------------------------------
+# Round 3 Clean-Room Invariants (inspired by competitor audit, zero AGPL code)
+# ---------------------------------------------------------------------------
+def test_prop_waterfill_fair_quota_and_line_boundary_trim() -> None:
+    """Max-min water-filling conserves budget, keeps small items intact, and shares headroom +/-1B."""
+    import _bridge_util
+
+    rng = random.Random(2026120603)
+    for _ in range(150):
+        n = rng.randint(1, 20)
+        sizes = [rng.randint(0, 20000) for _ in range(n)]
+        budget = rng.randint(0, sum(sizes) + 500)
+        alloc = _bridge_util.allocate_waterfill_budgets(sizes, budget)
+        assert len(alloc) == n
+        assert all(0 <= a <= s for a, s in zip(alloc, sizes))
+        assert sum(alloc) <= budget
+        if sum(sizes) <= budget:
+            assert alloc == sizes
+        else:
+            assert sum(alloc) == budget
+            fair_floor = budget // n
+            for s, a in zip(sizes, alloc):
+                if s <= fair_floor:
+                    assert a == s, f"Small item starved: size={s}, alloc={a}, floor={fair_floor}"
+            capped = [a for s, a in zip(sizes, alloc) if a < s]
+            if len(capped) >= 2:
+                assert max(capped) - min(capped) <= 1, f"Unfair cap spread: {capped}"
+
+    # Line-boundary trim never splits valid UTF-8 or mid-line when lines fit
+    sample = "\n".join(f"line_{i:03d}_payload_data" for i in range(40)) + "\n"
+    trimmed = _bridge_util.trim_text_at_line_boundary(sample, max_bytes=220)
+    assert len(trimmed.encode("utf-8")) <= 220
+    for ln in trimmed.splitlines():
+        if ln and not ln.startswith("..."):
+            assert ln.endswith("_payload_data"), f"Mid-line slice detected: {ln!r}"
+
+    # Edge case: empty input
+    assert _bridge_util.allocate_waterfill_budgets([], 1000) == []
+
+
+def test_inv_multi_job_wait_any_and_all_semantics() -> None:
+    """wait_jobs supports mode='any' (first terminal) and mode='all' (all terminal) in one call."""
+    import autopilot
+
+    with tempfile.TemporaryDirectory() as td:
+        with mock.patch.object(autopilot, "jobs_dir", return_value=Path(td)):
+            now_ts = time.time()
+            j1, j2, j3 = "bg-test-r3-1", "bg-test-r3-2", "bg-test-r3-3"
+            for jid in (j1, j2, j3):
+                p = Path(td) / f"{jid}.json"
+                p.write_text(json.dumps({
+                    "job_id": jid,
+                    "status": "running",
+                    "pid": os.getpid(),
+                    "created_at_ts": now_ts,
+                }), encoding="utf-8")
+
+            def _finish_later(jid: str, delay: float, status: str = "done") -> None:
+                time.sleep(delay)
+                p = Path(td) / f"{jid}.json"
+                p.write_text(json.dumps({
+                    "job_id": jid,
+                    "status": status,
+                    "pid": os.getpid(),
+                    "created_at_ts": now_ts,
+                    "result_text": f"ok:{jid}",
+                }), encoding="utf-8")
+
+            threads = [
+                threading.Thread(target=_finish_later, args=(j1, 0.03, "done"), daemon=True),
+                threading.Thread(target=_finish_later, args=(j2, 0.14, "done"), daemon=True),
+                threading.Thread(target=_finish_later, args=(j3, 0.18, "error"), daemon=True),
+            ]
+            for th in threads:
+                th.start()
+            try:
+                t0 = time.monotonic()
+                res_any = autopilot.wait_jobs([j1, j2, j3], wait_mode="any", timeout_s=2.0, poll_interval=0.01)
+                dt_any = time.monotonic() - t0
+                assert res_any["ok"] is True
+                assert res_any["wait_mode"] == "any"
+                assert j1 in res_any["completed_ids"]
+                assert dt_any < 0.13, f"wait_mode='any' waited too long: {dt_any:.3f}s"
+
+                res_all = autopilot.wait_jobs([j1, j2, j3], wait_mode="all", timeout_s=2.0, poll_interval=0.01)
+                assert res_all["ok"] is True
+                assert res_all["wait_mode"] == "all"
+                assert res_all["timed_out"] is False
+                assert set(res_all["completed_ids"]) == {j1, j2, j3}
+                assert res_all["jobs"][j3]["status"] == "error"
+            finally:
+                for th in threads:
+                    th.join(timeout=1.0)
+
+
+def test_inv_dead_pid_reconciled_and_prefix_filter() -> None:
+    """list_jobs reconciles dead-PID running records and supports prefix filtering."""
+    import autopilot
+
+    with tempfile.TemporaryDirectory() as td:
+        with mock.patch.object(autopilot, "jobs_dir", return_value=Path(td)):
+            stale_id = "bg-dead-r3-01"
+            other_id = "bg-keep-r3-02"
+            (Path(td) / f"{stale_id}.json").write_text(json.dumps({
+                "job_id": stale_id,
+                "status": "running",
+                "pid": 99999999,
+                "created_at_ts": time.time() - 120.0,
+                "started_at_ts": time.time() - 120.0,
+            }), encoding="utf-8")
+            (Path(td) / f"{other_id}.json").write_text(json.dumps({
+                "job_id": other_id,
+                "status": "done",
+                "pid": os.getpid(),
+                "created_at_ts": time.time(),
+            }), encoding="utf-8")
+
+            only_dead = autopilot.list_jobs(limit=10, prefix="bg-dead-")
+            assert len(only_dead) == 1
+            assert only_dead[0]["job_id"] == stale_id
+            assert only_dead[0]["status"] == "error"
+
+            only_keep = autopilot.list_jobs(limit=10, prefix="bg-keep-")
+            assert [j["job_id"] for j in only_keep] == [other_id]
+
+
+def test_inv_realpath_symlink_escape_rejected() -> None:
+    """resolve_path_safe blocks symlinks pointing outside allowed_roots."""
+    import _bridge_util
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        ws = base / "workspace"
+        outside = base / "outside"
+        ws.mkdir()
+        outside.mkdir()
+        inside_file = ws / "ok.txt"
+        inside_file.write_text("safe", encoding="utf-8")
+        secret_file = outside / "secret.txt"
+        secret_file.write_text("do-not-read", encoding="utf-8")
+
+        escape_link = ws / "escape.txt"
+        escape_link.symlink_to(secret_file)
+
+        assert _bridge_util.resolve_path_safe(inside_file, [ws]) == inside_file.resolve()
+        with pytest.raises(ValueError, match="outside allowed roots"):
+            _bridge_util.resolve_path_safe(escape_link, [ws])
+        with pytest.raises(ValueError, match="outside allowed roots"):
+            _bridge_util.resolve_path_safe(ws / ".." / "outside" / "secret.txt", [ws])
+
+
+def test_inv_git_subprocess_env_non_interactive() -> None:
+    """non_interactive_subprocess_env disables interactive Git credential prompts."""
+    import _bridge_util
+    import github_mcp
+
+    env = _bridge_util.non_interactive_subprocess_env({"PATH": "/usr/bin"})
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["GCM_INTERACTIVE"] == "never"
+
+    captured_env: dict[str, str] = {}
+
+    def _fake_run(cmd, **kwargs):
+        captured_env.update(kwargs.get("env") or {})
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    with mock.patch.object(github_mcp.subprocess, "run", side_effect=_fake_run):
+        res = github_mcp._run_git(["status", "--short"], REPO_ROOT)
+        assert res.returncode == 0
+    assert captured_env.get("GIT_TERMINAL_PROMPT") == "0"
+
+
+def test_inv_stderr_ring_buffer_and_llms_txt() -> None:
+    """tail_ring_buffer bounds UTF-8 bytes cleanly and llms.txt exists within lean budget."""
+    import _bridge_util
+
+    noisy = "alpha\n" * 500 + "FINAL_ERROR_LINE\n"
+    tail = _bridge_util.tail_ring_buffer(noisy, max_bytes=2048)
+    assert len(tail.encode("utf-8")) <= 2048
+    assert "FINAL_ERROR_LINE" in tail
+
+    llms_path = REPO_ROOT / "llms.txt"
+    assert llms_path.is_file()
+    raw_bytes = llms_path.read_bytes()
+    assert 100 <= len(raw_bytes) <= 4096
+    assert b"agy-gemini-bridge" in raw_bytes

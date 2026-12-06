@@ -21,7 +21,7 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 PathLike = Union[str, os.PathLike]
 
@@ -487,6 +487,100 @@ def make_ancestor_resolver(get_proc_root: Any) -> Any:
         eff_root = get_proc_root() if proc_root is None else proc_root
         return _resolve_agy_ancestor_identity(proc_root=eff_root)
     return _bound
+
+
+def allocate_waterfill_budgets(sizes: Sequence[int], total_budget: int) -> List[int]:
+    """Allocate `total_budget` across `sizes` using O(N log N) max-min water-filling.
+
+    Guarantees:
+    - `0 <= alloc[i] <= max(0, sizes[i])` for every item.
+    - `sum(alloc) == min(sum(sizes), max(0, total_budget))`.
+    - Small items (`<= total_budget // n`) always receive 100% of their requested size.
+    - Remaining headroom is split across capped items within +/- 1 unit.
+    """
+    n = len(sizes)
+    if n == 0:
+        return []
+    clean = [max(0, int(s)) for s in sizes]
+    budget = max(0, int(total_budget))
+    if budget == 0:
+        return [0] * n
+    if sum(clean) <= budget:
+        return clean
+
+    alloc = [0] * n
+    order = sorted(range(n), key=lambda i: clean[i])
+    remaining_budget = budget
+    remaining_count = n
+    for pos, idx in enumerate(order):
+        share = remaining_budget // remaining_count
+        if clean[idx] <= share:
+            alloc[idx] = clean[idx]
+            remaining_budget -= clean[idx]
+            remaining_count -= 1
+        else:
+            tail = order[pos:]
+            base = remaining_budget // len(tail)
+            rem = remaining_budget % len(tail)
+            for k, t_idx in enumerate(sorted(tail)):
+                alloc[t_idx] = base + (1 if k < rem else 0)
+            break
+    return alloc
+
+
+def trim_text_at_line_boundary(text: str, max_bytes: int, *, marker: str = "") -> str:
+    """Trim UTF-8 `text` to `<= max_bytes` without slicing mid-codepoint or mid-line when possible."""
+    limit = max(0, int(max_bytes))
+    if limit == 0 or not text:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text
+    mark_bytes = marker.encode("utf-8") if marker else b""
+    keep = limit - len(mark_bytes)
+    if keep <= 0:
+        return mark_bytes[:limit].decode("utf-8", errors="ignore")
+    sliced = raw[:keep]
+    nl = sliced.rfind(b"\n")
+    if nl > 0:
+        sliced = sliced[: nl + 1]
+    body = sliced.decode("utf-8", errors="ignore")
+    return body + marker
+
+
+def resolve_path_safe(candidate: PathLike, allowed_roots: Sequence[PathLike]) -> Path:
+    """Resolve `candidate` via `realpath` and reject any symlink or traversal outside `allowed_roots`."""
+    roots = [os.path.realpath(str(Path(r).expanduser())) for r in allowed_roots if r]
+    if not roots:
+        raise ValueError("allowed_roots must not be empty")
+    real_target = os.path.realpath(str(Path(candidate).expanduser()))
+    for root in roots:
+        try:
+            if os.path.commonpath([root, real_target]) == root:
+                return Path(real_target)
+        except ValueError:
+            continue
+    raise ValueError(f"Path resolves outside allowed roots: {candidate}")
+
+
+def non_interactive_subprocess_env(base_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Return subprocess environment with interactive Git credential prompts disabled."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("GCM_INTERACTIVE", "never")
+    env.setdefault("GIT_ASKPASS", "true")
+    return env
+
+
+def tail_ring_buffer(text: str, max_bytes: int = 2048) -> str:
+    """Keep only the trailing `<= max_bytes` UTF-8 slice for compact error diagnostics."""
+    limit = max(0, int(max_bytes))
+    if limit == 0 or not text:
+        return ""
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= limit:
+        return text
+    return raw[-limit:].decode("utf-8", errors="ignore")
 
 
 def redact_auth_headers(headers: Mapping[str, Any]) -> Dict[str, Any]:

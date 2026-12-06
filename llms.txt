@@ -1,0 +1,27 @@
+# agy-gemini-bridge
+
+> Pure-stdlib MIT Python MCP server, CLI, and pre-flight context guard that offloads heavy reasoning, repo audits, and everyday prompts from local coding agents (Antigravity, Claude Code) to Web Gemini or OpenAI-compatible local LLMs (zero cloud tokens).
+
+## Core Surface (4 Lean MCP Tools)
+- `bridge_run`: Dispatch inline/bundled repo analysis, diff audits, architecture reviews, or everyday prompts (sync or `background=true`). Supports multi-account Web Gemini pools, optional Bearer-authenticated local LLM fallback chains (`local_llm_api_key_env` + `local_llm_fallback_urls`), and `structured_digest` re-ingestion compaction.
+- `bridge_jobs`: Manage async jobs (`list` with `prefix`/`status_filter` + dead-PID reconciliation, `status`, single or multi-ID `wait` with `wait_mode="any"|"all"`, `cancel`, and sanitized `handoff`).
+- `bridge_autopilot`: Control pre-flight read-budget guard mode (`on`/`hybrid`/`enforce`/`advisory`/`off`), browser reuse policy (`existing-only`/`existing-first`/`warm-pool`), trigger sensitivity, bound accounts, and warm-pool daemon.
+- `bridge_usage`: Pure-token telemetry across pools, channels, models, scenarios (`large_file_or_diff` vs `short_deep_analysis_or_design`), latency percentiles (`p50`/`p95`), and guard funnel conversion.
+
+## Key CLI Commands
+- `agy-bridge run --prompt "..." [--project . --files a.py,b.py --diff]`
+- `agy-bridge usage --days 14 [--format json]`
+- `agy-bridge gc --archive-days 7 [--compact-telemetry --dry-run]`
+- `agy-bridge lint [--json]`
+- `agy-bridge doctor` / `agy-bridge upgrade`
+
+## Security & Quality Boundaries
+- License: MIT (`LICENSE`). No inbound public tunnel exposure.
+- Local `.agy-bridge-policy.toml` airgap contract enforced by `bridge_lint.py`.
+- Symlink traversal protection via `realpath`, non-interactive Git env (`GIT_TERMINAL_PROMPT=0`), automatic secret redaction on logs/telemetry, and zero-CJK/zero-emoji/zero-host-path public hygiene checks.
+
+## Docs
+- [README.md](./README.md)
+- [CHANGELOG.md](./CHANGELOG.md)
+- [skills/agy-gemini-bridge/SKILL.md](./skills/agy-gemini-bridge/SKILL.md)
+- [WEB_GEMINI_SETUP_AND_PLAYBOOK.md](./WEB_GEMINI_SETUP_AND_PLAYBOOK.md)
