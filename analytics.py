@@ -27,11 +27,12 @@ ANALYTICS_VERSION = "1.0.0"
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_USAGE_JSON_PATH = Path("~/.gemini/antigravity-cli/usage_stats_latest.json")
 DEFAULT_USAGE_BY_DAY_MD_PATH = Path("~/.gemini/antigravity-cli/usage_stats_by_day_latest.md")
+DEFAULT_USAGE_PRICING_PATH = Path("~/.gemini/antigravity-cli/usage_pricing.json")
 DEFAULT_HTML_OUT_PATH = Path(
     "~/.gemini/antigravity-cli/delivery_reports/agy_bridge_analytics_latest.html"
 )
 
-# Local agy-usage-stats pricing rates (USD per 1M tokens):
+# Official agy-usage-stats pricing rates (USD per 1M tokens):
 # (uncached_input, cache_read_input, output)
 PRICING_RATES_PER_1M: Dict[str, Dict[str, float]] = {
     "hydrogen": {
@@ -39,14 +40,30 @@ PRICING_RATES_PER_1M: Dict[str, Dict[str, float]] = {
         "cache_read_input": 0.075,
         "output": 7.5,
     },
+    "carbon": {
+        "uncached_input": 2.0,
+        "cache_read_input": 0.10,
+        "output": 10.0,
+    },
     "neon": {
         "uncached_input": 3.0,
         "cache_read_input": 0.15,
         "output": 15.0,
     },
+    "opus_5_5": {
+        "uncached_input": 4.0,
+        "cache_read_input": 0.20,
+        "output": 20.0,
+    },
 }
 
-MULTI_TURN_REUSE_FACTOR = 4.0
+_PRICING_KEY_ALIASES: Dict[str, str] = {
+    "gemini-4-hydrogen": "hydrogen",
+    "gemini-4-carbon": "carbon",
+    "gemini-4-neon": "neon",
+    "claude-opus-5-5": "opus_5_5",
+    "opus-5-5": "opus_5_5",
+}
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _HOST_PATH_PREFIXES = r"(?:/home|/public|/tmp|/Users|/root|/var|/opt|/mnt|/run/user)"
@@ -253,22 +270,126 @@ def _guard_pytest_prod_telemetry_write(target_path: Path) -> None:
         )
 
 
-def _compute_cost_equivalents(direct_tokens_saved: int) -> Dict[str, float]:
-    """Compute 1x (direct uncached) and 4x (1 uncached + 3 cache_read turns) USD equivalents."""
+def load_pricing_rates(pricing_path: Optional[Path] = None) -> Dict[str, Dict[str, float]]:
+    """Load default AGY pricing rates with fail-safe override from usage_pricing.json."""
+    rates: Dict[str, Dict[str, float]] = {k: dict(v) for k, v in PRICING_RATES_PER_1M.items()}
+    target = (
+        Path(pricing_path).expanduser()
+        if pricing_path is not None
+        else DEFAULT_USAGE_PRICING_PATH.expanduser()
+    )
+    if not target.is_file():
+        return rates
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return rates
+    if not isinstance(raw, dict):
+        return rates
+    for raw_key, val in raw.items():
+        k_norm = str(raw_key).strip().lower()
+        canonical_key = _PRICING_KEY_ALIASES.get(k_norm, k_norm)
+        parsed: Optional[Dict[str, float]] = None
+        if isinstance(val, (list, tuple)) and len(val) == 3:
+            try:
+                parsed = {
+                    "uncached_input": float(val[0]),
+                    "cache_read_input": float(val[1]),
+                    "output": float(val[2]),
+                }
+            except (TypeError, ValueError):
+                parsed = None
+        elif isinstance(val, dict) and "uncached_input" in val and "output" in val:
+            try:
+                parsed = {
+                    "uncached_input": float(val["uncached_input"]),
+                    "cache_read_input": float(val.get("cache_read_input", val.get("cache_read", 0.0))),
+                    "output": float(val["output"]),
+                }
+            except (TypeError, ValueError):
+                parsed = None
+        if parsed is not None:
+            rates[canonical_key] = parsed
+            if k_norm != canonical_key:
+                rates[k_norm] = dict(parsed)
+    return rates
+
+
+def _match_model_pricing_key(
+    web_model: str,
+    channel: str = "",
+    pool: str = "",
+    pricing_rates: Optional[Dict[str, Dict[str, float]]] = None,
+) -> Optional[str]:
+    ch_low = str(channel or "").strip().lower()
+    pool_low = str(pool or "").strip().lower()
+    wm_low = str(web_model or "").strip().lower()
+    if ch_low in ("local-llm", "local_llm") or pool_low == "local-llm":
+        return None
+    if not wm_low or wm_low in ("auto", "unspecified"):
+        return None
+    if "local" in wm_low or "qwen" in wm_low:
+        return None
+    rates = pricing_rates if pricing_rates is not None else PRICING_RATES_PER_1M
+    if wm_low in rates:
+        return wm_low
+    if wm_low in _PRICING_KEY_ALIASES and _PRICING_KEY_ALIASES[wm_low] in rates:
+        return _PRICING_KEY_ALIASES[wm_low]
+    for token, key in (
+        ("neon", "neon"),
+        ("hydrogen", "hydrogen"),
+        ("carbon", "carbon"),
+        ("opus", "opus_5_5"),
+    ):
+        if token in wm_low and key in rates:
+            return key
+    for candidate in sorted(rates.keys(), key=len, reverse=True):
+        if wm_low.startswith(candidate):
+            return candidate
+    return None
+
+
+def _compute_cost_equivalents(
+    direct_tokens_saved: int,
+    *,
+    raw_input_tokens: int = 0,
+    condensed_result_tokens: int = 0,
+    web_model: str = "",
+    channel: str = "",
+    pool: str = "",
+    pricing_rates: Optional[Dict[str, Dict[str, float]]] = None,
+) -> Dict[str, float]:
+    """Compute 1x direct-input reference equivalents and model-matched API-equiv cost."""
+    rates = pricing_rates if pricing_rates is not None else load_pricing_rates()
     tokens_m = max(0, int(direct_tokens_saved)) / 1_000_000.0
-    h_rates = PRICING_RATES_PER_1M["hydrogen"]
-    n_rates = PRICING_RATES_PER_1M["neon"]
+    h_rates = rates["hydrogen"]
+    c_rates = rates["carbon"]
+    n_rates = rates["neon"]
+    o_rates = rates["opus_5_5"]
+
+    matched_key = _match_model_pricing_key(
+        web_model,
+        channel=channel,
+        pool=pool,
+        pricing_rates=rates,
+    )
+    if matched_key is None or matched_key not in rates:
+        api_equiv_cost = 0.0
+    else:
+        m_rates = rates[matched_key]
+        raw_m = max(0, int(raw_input_tokens)) / 1_000_000.0
+        out_m = max(0, int(condensed_result_tokens)) / 1_000_000.0
+        api_equiv_cost = round(
+            raw_m * m_rates["uncached_input"] + out_m * m_rates["output"],
+            6,
+        )
+
     return {
+        "api_equiv_cost_usd": api_equiv_cost,
         "hydrogen_equiv_usd_1x": round(tokens_m * h_rates["uncached_input"], 6),
-        "hydrogen_equiv_usd_4x": round(
-            tokens_m * (h_rates["uncached_input"] + 3.0 * h_rates["cache_read_input"]),
-            6,
-        ),
+        "carbon_equiv_usd_1x": round(tokens_m * c_rates["uncached_input"], 6),
         "neon_equiv_usd_1x": round(tokens_m * n_rates["uncached_input"], 6),
-        "neon_equiv_usd_4x": round(
-            tokens_m * (n_rates["uncached_input"] + 3.0 * n_rates["cache_read_input"]),
-            6,
-        ),
+        "opus_equiv_usd_1x": round(tokens_m * o_rates["uncached_input"], 6),
     }
 
 
@@ -514,9 +635,17 @@ def record_event(
         round(raw_tokens / max(1, condensed_tokens), 2) if condensed_tokens > 0 else 0.0
     )
     direct_saved = max(0, raw_tokens - condensed_tokens)
-    compounded_saved = int(direct_saved * MULTI_TURN_REUSE_FACTOR)
-    cost_eq = _compute_cost_equivalents(direct_saved)
     canon_web_model, raw_web_model = canonicalize_web_model(web_model)
+    clean_channel = sanitize_telemetry_text(str(channel).strip())
+    clean_pool = sanitize_telemetry_text(str(pool).strip()) if pool is not None else ""
+    cost_eq = _compute_cost_equivalents(
+        direct_saved,
+        raw_input_tokens=raw_tokens,
+        condensed_result_tokens=condensed_tokens,
+        web_model=canon_web_model,
+        channel=clean_channel,
+        pool=clean_pool,
+    )
 
     event: Dict[str, Any] = {
         "schema_version": ANALYTICS_VERSION,
@@ -526,7 +655,7 @@ def record_event(
         "task_id": sanitize_telemetry_text(str(task_id).strip()),
         "task_type": sanitize_telemetry_text(str(task_type).strip()),
         "repo_name": sanitize_repo_name(repo_name),
-        "channel": sanitize_telemetry_text(str(channel).strip()),
+        "channel": clean_channel,
         "web_model": canon_web_model,
         "thinking_level": sanitize_telemetry_text(str(thinking_level).strip()),
         "raw_input_bytes": raw_bytes,
@@ -535,12 +664,11 @@ def record_event(
         "condensed_result_tokens_est": condensed_tokens,
         "compression_ratio": compression_ratio,
         "direct_tokens_saved_est": direct_saved,
-        "compounded_tokens_saved_est": compounded_saved,
-        "reuse_multiplier": MULTI_TURN_REUSE_FACTOR,
+        "api_equiv_cost_usd": cost_eq["api_equiv_cost_usd"],
         "hydrogen_equiv_usd_1x": cost_eq["hydrogen_equiv_usd_1x"],
-        "hydrogen_equiv_usd_4x": cost_eq["hydrogen_equiv_usd_4x"],
+        "carbon_equiv_usd_1x": cost_eq["carbon_equiv_usd_1x"],
         "neon_equiv_usd_1x": cost_eq["neon_equiv_usd_1x"],
-        "neon_equiv_usd_4x": cost_eq["neon_equiv_usd_4x"],
+        "opus_equiv_usd_1x": cost_eq["opus_equiv_usd_1x"],
         "latency_s": lat_s,
         "status": sanitize_telemetry_text(str(status).strip() or "ok"),
         "synthetic": bool(synthetic),
@@ -953,6 +1081,7 @@ def _deduplicate_task_events(
 
     consolidated: List[Dict[str, Any]] = []
     pending_pack_only = 0
+    pricing_rates = load_pricing_rates()
     for tid, group in grouped.items():
         # Sort by stage priority then timestamp so higher lifecycle stage wins metadata.
         sorted_group = sorted(
@@ -1067,11 +1196,24 @@ def _deduplicate_task_events(
             continue
 
         direct_saved = max(0, raw_tokens - condensed_tokens)
-        compounded_saved = int(direct_saved * MULTI_TURN_REUSE_FACTOR)
         compression_ratio = (
             round(raw_tokens / max(1, condensed_tokens), 2) if condensed_tokens > 0 else 0.0
         )
-        cost_eq = _compute_cost_equivalents(direct_saved)
+        eff_channel = channel or "unspecified"
+        eff_model = web_model or "unspecified"
+        eff_pool = pool_val or (
+            "local-llm" if eff_channel.lower() in ("local-llm", "local_llm")
+            else ("http-api" if "http-api" in eff_channel.lower() else ("web-gemini" if eff_channel != "unspecified" else ""))
+        )
+        cost_eq = _compute_cost_equivalents(
+            direct_saved,
+            raw_input_tokens=raw_tokens,
+            condensed_result_tokens=condensed_tokens,
+            web_model=eff_model,
+            channel=eff_channel,
+            pool=eff_pool,
+            pricing_rates=pricing_rates,
+        )
 
         consolidated.append(
             {
@@ -1080,8 +1222,8 @@ def _deduplicate_task_events(
                 "date_local": date_local or _local_today_str(),
                 "task_type": task_type or "unspecified",
                 "repo_name": repo_name,
-                "channel": channel or "unspecified",
-                "web_model": web_model or "unspecified",
+                "channel": eff_channel,
+                "web_model": eff_model,
                 "thinking_level": thinking_level,
                 "raw_input_bytes": raw_bytes,
                 "raw_input_tokens_est": raw_tokens,
@@ -1089,11 +1231,11 @@ def _deduplicate_task_events(
                 "condensed_result_tokens_est": condensed_tokens,
                 "compression_ratio": compression_ratio,
                 "direct_tokens_saved_est": direct_saved,
-                "compounded_tokens_saved_est": compounded_saved,
+                "api_equiv_cost_usd": cost_eq["api_equiv_cost_usd"],
                 "hydrogen_equiv_usd_1x": cost_eq["hydrogen_equiv_usd_1x"],
-                "hydrogen_equiv_usd_4x": cost_eq["hydrogen_equiv_usd_4x"],
+                "carbon_equiv_usd_1x": cost_eq["carbon_equiv_usd_1x"],
                 "neon_equiv_usd_1x": cost_eq["neon_equiv_usd_1x"],
-                "neon_equiv_usd_4x": cost_eq["neon_equiv_usd_4x"],
+                "opus_equiv_usd_1x": cost_eq["opus_equiv_usd_1x"],
                 "latency_s": round(latency_s, 3),
                 "status": status,
                 "telemetry_mismatch": telemetry_mismatch,
@@ -1101,10 +1243,7 @@ def _deduplicate_task_events(
                 "bundle_tokens_est": bundle_tok,
                 "input_scope": input_scope,
                 "note": best_note,
-                "pool": pool_val or (
-                    "local-llm" if channel.lower() in ("local-llm", "local_llm")
-                    else ("http-api" if "http-api" in channel.lower() else ("web-gemini" if channel and channel != "unspecified" else ""))
-                ),
+                "pool": eff_pool,
                 "account_index": account_idx_val,
                 "cascade_hops": cascade_hops_val,
                 "reingest_saved_tokens_est": reingest_saved_val,
@@ -1123,7 +1262,7 @@ def _aggregate_task_bucket(tasks: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     condensed_bytes = sum(int(t["condensed_result_bytes"]) for t in tasks)
     condensed_tokens = sum(int(t["condensed_result_tokens_est"]) for t in tasks)
     direct_saved = sum(int(t["direct_tokens_saved_est"]) for t in tasks)
-    compounded_saved = sum(int(t["compounded_tokens_saved_est"]) for t in tasks)
+    avg_input_per_task = round(raw_tokens / count, 1) if count > 0 else 0.0
     ratios = [float(t["compression_ratio"]) for t in tasks if float(t["compression_ratio"]) > 0]
     avg_ratio = round(sum(ratios) / len(ratios), 2) if ratios else 0.0
     weighted_ratio = (
@@ -1131,27 +1270,30 @@ def _aggregate_task_bucket(tasks: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     )
     latencies = [float(t["latency_s"]) for t in tasks if float(t["latency_s"]) > 0]
     avg_latency = round(sum(latencies) / len(latencies), 2) if latencies else 0.0
-    h_1x = round(sum(float(t["hydrogen_equiv_usd_1x"]) for t in tasks), 4)
-    h_4x = round(sum(float(t["hydrogen_equiv_usd_4x"]) for t in tasks), 4)
-    n_1x = round(sum(float(t["neon_equiv_usd_1x"]) for t in tasks), 4)
-    n_4x = round(sum(float(t["neon_equiv_usd_4x"]) for t in tasks), 4)
+    api_equiv_cost = round(sum(float(t.get("api_equiv_cost_usd") or 0.0) for t in tasks), 4)
+    h_1x = round(sum(float(t.get("hydrogen_equiv_usd_1x") or 0.0) for t in tasks), 4)
+    c_1x = round(sum(float(t.get("carbon_equiv_usd_1x") or 0.0) for t in tasks), 4)
+    n_1x = round(sum(float(t.get("neon_equiv_usd_1x") or 0.0) for t in tasks), 4)
+    o_1x = round(sum(float(t.get("opus_equiv_usd_1x") or 0.0) for t in tasks), 4)
     telemetry_mismatches = sum(1 for t in tasks if t.get("telemetry_mismatch"))
     return {
         "tasks": count,
         "raw_input_bytes": raw_bytes,
         "raw_input_tokens_est": raw_tokens,
+        "avg_input_per_task": avg_input_per_task,
         "condensed_result_bytes": condensed_bytes,
         "condensed_result_tokens_est": condensed_tokens,
+        "total_tokens_est": raw_tokens + condensed_tokens,
         "direct_tokens_saved_est": direct_saved,
-        "compounded_tokens_saved_est": compounded_saved,
         "avg_compression_ratio": avg_ratio,
         "weighted_compression_ratio": weighted_ratio,
         "avg_latency_s": avg_latency,
         "telemetry_mismatches": telemetry_mismatches,
+        "api_equiv_cost_usd": api_equiv_cost,
         "hydrogen_equiv_usd_1x": h_1x,
-        "hydrogen_equiv_usd_4x": h_4x,
+        "carbon_equiv_usd_1x": c_1x,
         "neon_equiv_usd_1x": n_1x,
-        "neon_equiv_usd_4x": n_4x,
+        "opus_equiv_usd_1x": o_1x,
     }
 
 
@@ -3180,8 +3322,7 @@ def build_analytics_report(
         "methodology": {
             "token_estimator": "CJK chars ~1.5 tokens/char; non-CJK ~1 token per 3.6 chars (min 1 if non-empty).",
             "primary_metric": "Pure Tokens: AGY new tokens per 1,000 steps ((Uncached + Output) / 1k steps) + Bridge diverted in/out tokens.",
-            "multi_turn_reuse_factor": MULTI_TURN_REUSE_FACTOR,
-            "pricing_rates_per_1m_usd": PRICING_RATES_PER_1M,
+            "pricing_rates_per_1m_usd": load_pricing_rates(),
             "synthetic_exclusion": "synthetic=True events are excluded by default.",
             "deduplication": "Multi-stage lifecycle events (pack/relay/submit/collect) are consolidated per task_id with paired bytes/tokens.",
         },
@@ -3302,19 +3443,23 @@ def render_markdown(report: Dict[str, Any], *, show_cost: bool = False) -> str:
         f"- **Condensed Summary Returned -> AGY**: `{_fmt_int(off.get('condensed_result_tokens_est'))}` tokens ({_fmt_tokens_compact(off.get('condensed_result_tokens_est'))})",
         f"- **Large-File Offload Direct Proxy (1x)**: `{_fmt_int(off.get('large_file_direct_saved_est', 0))}` tokens ({_fmt_tokens_compact(off.get('large_file_direct_saved_est', 0))})",
         f"- **Direct Tokens Saved (1x)**: `{_fmt_int(off.get('direct_tokens_saved_est'))}` tokens ({_fmt_tokens_compact(off.get('direct_tokens_saved_est'))})",
-        f"- **Compounded Tokens Saved (4.0x multi-turn reuse)**: `{_fmt_int(off.get('compounded_tokens_saved_est'))}` tokens ({_fmt_tokens_compact(off.get('compounded_tokens_saved_est'))})",
         f"- **Weighted Compression Ratio**: `{off.get('weighted_compression_ratio', 0.0):.2f}x` (Mean per-task: `{off.get('avg_compression_ratio', 0.0):.2f}x`)",
     ])
     if show_cost:
         lines.extend([
-            f"- **Hydrogen API Equiv Saved**: `{_fmt_usd(off.get('hydrogen_equiv_usd_1x'), 4)}` (1x uncached) / `{_fmt_usd(off.get('hydrogen_equiv_usd_4x'), 4)}` (4x: 1 uncached + 3 cache-read)",
-            f"- **Neon API Equiv Saved**: `{_fmt_usd(off.get('neon_equiv_usd_1x'), 4)}` (1x uncached) / `{_fmt_usd(off.get('neon_equiv_usd_4x'), 4)}` (4x: 1 uncached + 3 cache-read)",
+            f"- **API Equiv Cost (Matched 1x Reference)**: `{_fmt_usd(off.get('api_equiv_cost_usd'), 4)}` (reference weight only; `0.0` for `local-llm`)",
+            (
+                f"- **1x Uncached Reference**: Hydrogen `{_fmt_usd(off.get('hydrogen_equiv_usd_1x'), 4)}` | "
+                f"Carbon `{_fmt_usd(off.get('carbon_equiv_usd_1x'), 4)}` | "
+                f"Neon `{_fmt_usd(off.get('neon_equiv_usd_1x'), 4)}` | "
+                f"Opus 5.5 `{_fmt_usd(off.get('opus_equiv_usd_1x'), 4)}`"
+            ),
         ])
     lines.extend([
         "",
         "### Breakdown by Channel",
         "",
-        "| Channel | Tasks | Raw Tokens | Condensed | Direct Saved | 4.0x Compounded | Ratio |",
+        "| Channel | Tasks | Raw Tokens | Condensed | Direct Saved | Total Tokens | Ratio |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
 
@@ -3322,12 +3467,17 @@ def render_markdown(report: Dict[str, Any], *, show_cost: bool = False) -> str:
     if by_channel:
         for ch, stats in by_channel.items():
             ch_disp = _sanitize_md_table_cell(ch, code=True)
+            tot_tok = (
+                int(stats["total_tokens_est"])
+                if stats.get("total_tokens_est") is not None
+                else int(stats.get("raw_input_tokens_est") or 0) + int(stats.get("condensed_result_tokens_est") or 0)
+            )
             lines.append(
-                f"| `{ch_disp}` | {stats['tasks']} | {_fmt_tokens_compact(stats['raw_input_tokens_est'])} | "
-                f"{_fmt_tokens_compact(stats['condensed_result_tokens_est'])} | "
-                f"{_fmt_tokens_compact(stats['direct_tokens_saved_est'])} | "
-                f"{_fmt_tokens_compact(stats['compounded_tokens_saved_est'])} | "
-                f"{stats['weighted_compression_ratio']:.2f}x |"
+                f"| `{ch_disp}` | {stats.get('tasks', 0)} | {_fmt_tokens_compact(stats.get('raw_input_tokens_est'))} | "
+                f"{_fmt_tokens_compact(stats.get('condensed_result_tokens_est'))} | "
+                f"{_fmt_tokens_compact(stats.get('direct_tokens_saved_est'))} | "
+                f"{_fmt_tokens_compact(tot_tok)} | "
+                f"{float(stats.get('weighted_compression_ratio') or 0.0):.2f}x |"
             )
     else:
         lines.append("| `(none yet)` | 0 | 0 | 0 | 0 | 0 | 0.00x |")
@@ -3337,7 +3487,7 @@ def render_markdown(report: Dict[str, Any], *, show_cost: bool = False) -> str:
             "",
             "### Breakdown by Task Type & Web Model",
             "",
-            "| Dimension | Name | Tasks | Direct Saved | 4.0x Compounded | Ratio | Avg Latency |",
+            "| Dimension | Name | Tasks | Direct Saved | Total Tokens | Ratio | Avg Latency |",
             "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
@@ -3348,17 +3498,27 @@ def render_markdown(report: Dict[str, Any], *, show_cost: bool = False) -> str:
     else:
         for tname, stats in by_type.items():
             t_disp = _sanitize_md_table_cell(tname, code=True)
+            tot_tok = (
+                int(stats["total_tokens_est"])
+                if stats.get("total_tokens_est") is not None
+                else int(stats.get("raw_input_tokens_est") or 0) + int(stats.get("condensed_result_tokens_est") or 0)
+            )
             lines.append(
-                f"| task_type | `{t_disp}` | {stats['tasks']} | {_fmt_tokens_compact(stats['direct_tokens_saved_est'])} | "
-                f"{_fmt_tokens_compact(stats['compounded_tokens_saved_est'])} | "
-                f"{stats['weighted_compression_ratio']:.2f}x | {stats['avg_latency_s']:.2f}s |"
+                f"| task_type | `{t_disp}` | {stats.get('tasks', 0)} | {_fmt_tokens_compact(stats.get('direct_tokens_saved_est'))} | "
+                f"{_fmt_tokens_compact(tot_tok)} | "
+                f"{float(stats.get('weighted_compression_ratio') or 0.0):.2f}x | {float(stats.get('avg_latency_s') or 0.0):.2f}s |"
             )
         for mname, stats in by_model.items():
             m_disp = _sanitize_md_table_cell(mname, code=True)
+            tot_tok = (
+                int(stats["total_tokens_est"])
+                if stats.get("total_tokens_est") is not None
+                else int(stats.get("raw_input_tokens_est") or 0) + int(stats.get("condensed_result_tokens_est") or 0)
+            )
             lines.append(
-                f"| web_model | `{m_disp}` | {stats['tasks']} | {_fmt_tokens_compact(stats['direct_tokens_saved_est'])} | "
-                f"{_fmt_tokens_compact(stats['compounded_tokens_saved_est'])} | "
-                f"{stats['weighted_compression_ratio']:.2f}x | {stats['avg_latency_s']:.2f}s |"
+                f"| web_model | `{m_disp}` | {stats.get('tasks', 0)} | {_fmt_tokens_compact(stats.get('direct_tokens_saved_est'))} | "
+                f"{_fmt_tokens_compact(tot_tok)} | "
+                f"{float(stats.get('weighted_compression_ratio') or 0.0):.2f}x | {float(stats.get('avg_latency_s') or 0.0):.2f}s |"
             )
 
     gf = r.get("guard_funnel") or {}
@@ -3441,7 +3601,7 @@ def render_markdown(report: Dict[str, Any], *, show_cost: bool = False) -> str:
             "",
             "- **Token Estimator**: Mixed CJK + code estimator (`~1.5` tokens/CJK char, `~1` token per `3.6` non-CJK chars).",
             (
-                "- **Multi-Turn Attribution**: Direct savings `1x = max(0, raw_tokens - condensed_tokens)`; `4.0x` compounded token reuse models 1 uncached prefill + 3 cached reads at `agy-usage-stats` rates (`hydrogen` `$1.5/$0.075/$7.5` per 1M, `neon` `$3.0/$0.15/$15.0` per 1M)."
+                "- **1x Attribution & Pricing Reference**: Direct savings `1x = max(0, raw_tokens - condensed_tokens)`; `api_equiv_cost_usd` uses `agy-usage-stats` 1x rates (`hydrogen` `$1.5/$0.075/$7.5`, `carbon` `$2.0/$0.10/$10.0`, `neon` `$3.0/$0.15/$15.0`, `opus_5_5` `$4.0/$0.20/$20.0` per 1M, `$0` for `local-llm`, reference weight only)."
                 if show_cost
                 else "- **Pure-Token Accounting**: Primary window comparisons use raw tokens (`(U+O)/1K steps`, Bridge in/out tokens, and `large_file_or_diff` 1x proxy); no USD pricing estimates are shown unless `--show-cost` is enabled."
             ),
@@ -3477,10 +3637,10 @@ def render_x_thread(report: Dict[str, Any]) -> str:
     raw_tok = _fmt_tokens_compact(off.get("raw_input_tokens_est"))
     cond_tok = _fmt_tokens_compact(off.get("condensed_result_tokens_est"))
     direct_tok = _fmt_tokens_compact(off.get("direct_tokens_saved_est"))
-    comp_tok = _fmt_tokens_compact(off.get("compounded_tokens_saved_est"))
     ratio = f"{float(off.get('weighted_compression_ratio') or 0.0):.1f}x"
-    h4 = _fmt_usd(off.get("hydrogen_equiv_usd_4x"), 2)
-    n4 = _fmt_usd(off.get("neon_equiv_usd_4x"), 2)
+    api_cost = _fmt_usd(off.get("api_equiv_cost_usd"), 2)
+    h1 = _fmt_usd(off.get("hydrogen_equiv_usd_1x"), 2)
+    n1 = _fmt_usd(off.get("neon_equiv_usd_1x"), 2)
 
     by_channel = off.get("by_channel") or {}
     ch_parts_en = [
@@ -3555,7 +3715,7 @@ def render_x_thread(report: Dict[str, Any]) -> str:
         "",
         f"2/5 解法不是硬砍推理深度，而是把“重阅读、全库摸底、盲审、每日情报”从主编程代理剥离：通过脱敏打包总线（自动剔除 .git/.env/密钥）卸载到独立网页池、云端定时任务和本地零云端消耗 4B 哨兵，只把精炼摘要回收到主会话。",
         "",
-        f"3/5 已完成 {tasks_n} 次真实卸载任务：原始注入 {raw_tok} Tokens，回流精炼结论仅 {cond_tok}（加权压缩比 {ratio}）。单轮直接节省 {direct_tok}，按 4.0x 多轮复用（1 次未命中 + 3 次缓存读取）折算累计节省 {comp_tok} Tokens（等效 Hydrogen {h4} / Neon {n4}）。",
+        f"3/5 已完成 {tasks_n} 次真实卸载任务：原始注入 {raw_tok} Tokens，回流精炼结论仅 {cond_tok}（加权压缩比 {ratio}）。单轮直接节省 {direct_tok} Tokens（1x API 等效参考花销 {api_cost}；1x 等效参考 Hydrogen {h1} / Neon {n1}）。",
         "",
         f"4/5 通道分布与透明口径：{ch_line_cn}。估算器按 CJK ~1.5 tok/字、代码/ASCII ~3.6 字符/tok 计算，全部烟雾测试（synthetic=True）严格隔离，绝不污染实测统计。",
         "",
@@ -3569,9 +3729,9 @@ def render_x_thread(report: Dict[str, Any]) -> str:
         "",
         "2/5 Fix: offload heavy repo exploration, >=3-doc deep reads, blind audits, and daily digests out of the main agent loop via a secret-redacted relay bus to isolated web quota, cloud scheduled runs, and a local 4B GPU sentinel (0 cloud tokens). Return only condensed conclusions.",
         "",
-        f"3/5 Measured offload attribution across {tasks_n} real task(s): {raw_tok} raw tokens -> {cond_tok} condensed ({ratio} compression). Direct savings: {direct_tok} tokens; 4.0x multi-turn cache-aware reuse: {comp_tok} tokens ({h4} Hydrogen / {n4} Neon API-equiv).",
+        f"3/5 Measured offload attribution across {tasks_n} real task(s): {raw_tok} raw tokens -> {cond_tok} condensed ({ratio} compression). Direct 1x savings: {direct_tok} tokens (matched 1x API-equiv ref {api_cost}; 1x Hydrogen {h1} / Neon {n1}).",
         "",
-        f"4/5 Channel mix & methodology: {ch_line_en}. Mixed CJK/code estimator (~1.5 tok/CJK char, ~3.6 chars/tok non-CJK), 4x pricing = 1 uncached + 3 cache-read turns, and synthetic smoke tests are excluded by default.",
+        f"4/5 Channel mix & methodology: {ch_line_en}. Mixed CJK/code estimator (~1.5 tok/CJK char, ~3.6 chars/tok non-CJK), official AGY 1x API-equiv reference pricing ($0 for local-llm), and synthetic smoke tests are excluded by default.",
         "",
         f"5/5 {ba_tweet_en}",
         "",
@@ -3757,10 +3917,10 @@ def _svg_channel_savings_chart(by_channel: Dict[str, Dict[str, Any]]) -> str:
 
     items = list(by_channel.items())
     row_h = 42
-    pad_l, pad_r, pad_t, pad_b = 120, 140, 22, 18
+    pad_l, pad_r, pad_t, pad_b = 120, 175, 22, 18
     height = pad_t + pad_b + row_h * len(items)
     plot_w = width - pad_l - pad_r
-    max_comp = max(max(int(st.get("compounded_tokens_saved_est") or 0) for _, st in items), 1)
+    max_raw = max(max(int(st.get("raw_input_tokens_est") or 0) for _, st in items), 1)
 
     parts: List[str] = [
         f'<svg viewBox="0 0 {width} {height}" width="100%" height="{height}" '
@@ -3770,25 +3930,25 @@ def _svg_channel_savings_chart(by_channel: Dict[str, Dict[str, Any]]) -> str:
 
     for idx, (ch, st) in enumerate(items):
         y = pad_t + idx * row_h
+        raw_tok = int(st.get("raw_input_tokens_est") or 0)
         direct = int(st.get("direct_tokens_saved_est") or 0)
-        comp = int(st.get("compounded_tokens_saved_est") or 0)
-        w_comp = (comp / max_comp) * plot_w
-        w_dir = (direct / max_comp) * plot_w
+        w_raw = (raw_tok / max_raw) * plot_w
+        w_dir = (direct / max_raw) * plot_w
         parts.append(
             f'<text x="{pad_l - 10}" y="{y + 18}" text-anchor="end" fill="#0f172a" '
             f'font-size="12" font-weight="600" font-family="ui-monospace,monospace">{html.escape(ch)}</text>'
         )
         parts.append(
-            f'<rect x="{pad_l}" y="{y + 5}" width="{max(2.0, w_comp):.1f}" height="20" rx="4" '
-            'fill="#bae6fd"><title>4.0x compounded savings</title></rect>'
+            f'<rect x="{pad_l}" y="{y + 5}" width="{max(2.0, w_raw):.1f}" height="20" rx="4" '
+            'fill="#bae6fd"><title>Raw offloaded tokens</title></rect>'
         )
         parts.append(
             f'<rect x="{pad_l}" y="{y + 5}" width="{max(2.0, w_dir):.1f}" height="20" rx="4" '
-            'fill="#0284c7"><title>1x direct savings</title></rect>'
+            'fill="#0284c7"><title>Direct 1x saved</title></rect>'
         )
-        label_txt = f"{_fmt_tokens_compact(direct)} / 4x {_fmt_tokens_compact(comp)} ({st['tasks']}t)"
+        label_txt = f"{_fmt_tokens_compact(direct)} saved / {_fmt_tokens_compact(raw_tok)} raw ({st.get('tasks', 0)}t)"
         parts.append(
-            f'<text x="{pad_l + max(2.0, w_comp) + 8:.1f}" y="{y + 19}" fill="#334155" '
+            f'<text x="{pad_l + max(2.0, w_raw) + 8:.1f}" y="{y + 19}" fill="#334155" '
             f'font-size="11" font-family="ui-monospace,monospace">{html.escape(label_txt)}</text>'
         )
 
@@ -3819,20 +3979,25 @@ def render_html_dashboard(report: Dict[str, Any], *, show_cost: bool = False) ->
     channel_rows_html: List[str] = []
     for ch, st in (off.get("by_channel") or {}).items():
         usd_cells = (
-            f"<td class='num'>{_fmt_usd(st['hydrogen_equiv_usd_4x'], 4)}</td>"
-            f"<td class='num'>{_fmt_usd(st['neon_equiv_usd_4x'], 4)}</td>"
+            f"<td class='num'>{_fmt_usd(st.get('api_equiv_cost_usd'), 4)}</td>"
+            f"<td class='num'>{_fmt_usd(st.get('neon_equiv_usd_1x'), 4)}</td>"
             if show_cost
             else ""
+        )
+        tot_tok = (
+            int(st["total_tokens_est"])
+            if st.get("total_tokens_est") is not None
+            else int(st.get("raw_input_tokens_est") or 0) + int(st.get("condensed_result_tokens_est") or 0)
         )
         channel_rows_html.append(
             "<tr>"
             f"<td><code>{html.escape(ch)}</code></td>"
-            f"<td class='num'>{st['tasks']}</td>"
-            f"<td class='num'>{_fmt_tokens_compact(st['raw_input_tokens_est'])}</td>"
-            f"<td class='num'>{_fmt_tokens_compact(st['condensed_result_tokens_est'])}</td>"
-            f"<td class='num'>{_fmt_tokens_compact(st['direct_tokens_saved_est'])}</td>"
-            f"<td class='num'>{_fmt_tokens_compact(st['compounded_tokens_saved_est'])}</td>"
-            f"<td class='num'>{st['weighted_compression_ratio']:.2f}x</td>"
+            f"<td class='num'>{st.get('tasks', 0)}</td>"
+            f"<td class='num'>{_fmt_tokens_compact(st.get('raw_input_tokens_est'))}</td>"
+            f"<td class='num'>{_fmt_tokens_compact(st.get('condensed_result_tokens_est'))}</td>"
+            f"<td class='num'>{_fmt_tokens_compact(st.get('direct_tokens_saved_est'))}</td>"
+            f"<td class='num'>{_fmt_tokens_compact(tot_tok)}</td>"
+            f"<td class='num'>{float(st.get('weighted_compression_ratio') or 0.0):.2f}x</td>"
             f"{usd_cells}"
             "</tr>"
         )
@@ -3993,14 +4158,14 @@ def render_html_dashboard(report: Dict[str, Any], *, show_cost: bool = False) ->
         <div class="kpi-sub">{int(post.get('days_count') or 0)} post-bridge day(s) | Delta: {html.escape(_fmt_signed_pct(deltas.get('avg_input_per_step_pct_change')))}</div>
       </div>
       <div class="card">
-        <div class="kpi-label">Offload Direct / 4.0x Saved</div>
-        <div class="kpi-val">{html.escape(_fmt_tokens_compact(off.get('direct_tokens_saved_est')))} / {html.escape(_fmt_tokens_compact(off.get('compounded_tokens_saved_est')))}</div>
-        <div class="kpi-sub">{int(off.get('unique_completed_tasks') or 0)} real task(s) | Ratio {float(off.get('weighted_compression_ratio') or 0.0):.2f}x</div>
+        <div class="kpi-label">Direct 1x Offload Saved</div>
+        <div class="kpi-val">{html.escape(_fmt_tokens_compact(off.get('direct_tokens_saved_est')))}</div>
+        <div class="kpi-sub">{int(off.get('unique_completed_tasks') or 0)} real task(s) | Raw {html.escape(_fmt_tokens_compact(off.get('raw_input_tokens_est')))} | Ratio {float(off.get('weighted_compression_ratio') or 0.0):.2f}x</div>
       </div>
       <div class="card">
-        <div class="kpi-label">{"API-Equiv Saved (4x H / N)" if show_cost else "Post New Tokens / 1K Steps (U+O)"}</div>
-        <div class="kpi-val">{html.escape(_fmt_usd(off.get('hydrogen_equiv_usd_4x'), 2) + " / " + _fmt_usd(off.get('neon_equiv_usd_4x'), 2)) if show_cost else html.escape(_fmt_tokens_compact(post.get('new_tokens_per_1k_steps')))}</div>
-        <div class="kpi-sub">{"1x uncached: " + html.escape(_fmt_usd(off.get('hydrogen_equiv_usd_1x'), 2)) + " H / " + html.escape(_fmt_usd(off.get('neon_equiv_usd_1x'), 2)) + " N" if show_cost else "Pre: " + html.escape(_fmt_tokens_compact(pre.get('new_tokens_per_1k_steps'))) + " | Delta: " + html.escape(_fmt_signed_pct(deltas.get('new_tokens_per_1k_steps_pct_change')))}</div>
+        <div class="kpi-label">{"API-Equiv Reference (Matched 1x)" if show_cost else "Post New Tokens / 1K Steps (U+O)"}</div>
+        <div class="kpi-val">{html.escape(_fmt_usd(off.get('api_equiv_cost_usd'), 2)) if show_cost else html.escape(_fmt_tokens_compact(post.get('new_tokens_per_1k_steps')))}</div>
+        <div class="kpi-sub">{"1x uncached: H " + html.escape(_fmt_usd(off.get('hydrogen_equiv_usd_1x'), 2)) + " / C " + html.escape(_fmt_usd(off.get('carbon_equiv_usd_1x'), 2)) + " / N " + html.escape(_fmt_usd(off.get('neon_equiv_usd_1x'), 2)) if show_cost else "Pre: " + html.escape(_fmt_tokens_compact(pre.get('new_tokens_per_1k_steps'))) + " | Delta: " + html.escape(_fmt_signed_pct(deltas.get('new_tokens_per_1k_steps_pct_change')))}</div>
       </div>
     </section>
 
@@ -4012,7 +4177,7 @@ def render_html_dashboard(report: Dict[str, Any], *, show_cost: bool = False) ->
     {"" if not show_cost else f'<section class="card chart-card"><h2>Daily AGY API-Equivalent Cost (USD)</h2>{svg_cost}</section>'}
 
     <section class="card chart-card">
-      <h2>Offload Token Savings by Channel (Direct 1x vs 4.0x Multi-Turn)</h2>
+      <h2>Offload Token Savings by Channel (Raw Offloaded vs Direct 1x Saved)</h2>
       {svg_channel}
     </section>
 
@@ -4039,8 +4204,8 @@ def render_html_dashboard(report: Dict[str, Any], *, show_cost: bool = False) ->
         <thead>
           <tr>
             <th>Channel</th><th class="num">Tasks</th><th class="num">Raw</th><th class="num">Condensed</th>
-            <th class="num">Direct 1x</th><th class="num">Compounded 4x</th><th class="num">Ratio</th>
-            {"" if not show_cost else "<th class='num'>Hydrogen 4x</th><th class='num'>Neon 4x</th>"}
+            <th class="num">Direct 1x</th><th class="num">Total Tokens</th><th class="num">Ratio</th>
+            {"" if not show_cost else "<th class='num'>API Equiv 1x</th><th class='num'>Neon 1x Ref</th>"}
           </tr>
         </thead>
         <tbody>
@@ -4107,7 +4272,7 @@ def render_html_dashboard(report: Dict[str, Any], *, show_cost: bool = False) ->
       <h2>Methodology &amp; Privacy Guarantees</h2>
       <ul class="notes">
         <li>Mixed token estimator: CJK ~1.5 tokens/char; non-CJK ~1 token per 3.6 chars.</li>
-        <li>{"4.0x multi-turn attribution models 1 uncached prefill + 3 cached reads at local agy-usage-stats rates (Hydrogen $1.5/$0.075/$7.5, Neon $3.0/$0.15/$15.0 per 1M)." if show_cost else "Pure-Token accounting: compares AGY (U+O)/1K steps and Bridge in/out tokens directly without USD price estimates."}</li>
+        <li>{"1x API-equivalent reference applies local agy-usage-stats rates (Hydrogen $1.5/$0.075/$7.5, Carbon $2.0/$0.10/$10.0, Neon $3.0/$0.15/$15.0, Opus 5.5 $4.0/$0.20/$20.0 per 1M; $0 for local-llm; reference weight only)." if show_cost else "Pure-Token accounting: compares AGY (U+O)/1K steps and Bridge in/out tokens directly without USD price estimates."}</li>
         <li>Synthetic smoke-test events (<code>synthetic=True</code>) are excluded ({int(off.get('excluded_synthetic_events') or 0)} excluded).</li>
         <li>Zero-CDN self-contained HTML; personal emails, host paths, and emojis are stripped from all telemetry and outputs.</li>
       </ul>
