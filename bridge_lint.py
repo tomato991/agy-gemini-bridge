@@ -415,6 +415,11 @@ def _check_version_lockstep(repo_root: Path) -> Dict[str, Any]:
             r'^GUARD_VERSION\s*=\s*["\']([^"\']+)["\']',
         ),
         "pyproject.toml": _extract_regex_version(repo_root / "pyproject.toml", r'^version\s*=\s*["\']([^"\']+)["\']'),
+        **(
+            {"server.json": _extract_regex_version(repo_root / "server.json", r'"version"\s*:\s*"([^"]+)"')}
+            if (repo_root / "server.json").is_file()
+            else {}
+        ),
         "README.md": _extract_regex_version(repo_root / "README.md", r"release-v(\d+\.\d+\.\d+)"),
         "CHANGELOG.md": _extract_regex_version(repo_root / "CHANGELOG.md", r"^## \[(\d+\.\d+\.\d+)\]"),
         "AGENTS.md": _extract_regex_version(
