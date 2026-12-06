@@ -8,7 +8,10 @@ dashboards strictly strip personal emails and local host paths (/home/, /public/
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import html
 import json
 import os
@@ -109,12 +112,17 @@ _LINE_SANITIZE_TRIGGERS = (
 )
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _local_today_str() -> str:
-    return datetime.now().astimezone().strftime("%Y-%m-%d")
+from _bridge_util import (
+    _atomic_write_json,
+    _atomic_write_text,
+    _fmt_int,
+    _local_today_str,
+    _resolve_funnel_max_archives,
+    _resolve_funnel_max_bytes,
+    _rotate_funnel_if_needed,
+    _utc_now_iso,
+    iter_jsonl as _iter_jsonl_stream,
+)
 
 
 def _strip_emojis(text: str) -> str:
@@ -190,76 +198,6 @@ def _needs_line_sanitize(raw_line: str) -> bool:
     return False
 
 
-def _resolve_funnel_max_bytes() -> int:
-    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_BYTES", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val > 0:
-                return val
-        except ValueError:
-            pass
-    return DEFAULT_FUNNEL_MAX_BYTES
-
-
-def _resolve_funnel_max_archives() -> int:
-    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_ARCHIVES", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val >= 1:
-                return val
-        except ValueError:
-            pass
-    return DEFAULT_FUNNEL_MAX_ARCHIVES
-
-
-def _rotate_funnel_if_needed(
-    funnel_path: Path,
-    max_bytes: int,
-    max_archives: Optional[int] = None,
-) -> None:
-    try:
-        current_size = funnel_path.stat().st_size
-    except FileNotFoundError:
-        return
-    if current_size < max_bytes:
-        return
-
-    keep_archives = max_archives if max_archives is not None else _resolve_funnel_max_archives()
-    base_str = str(funnel_path)
-    oldest = f"{base_str}.{keep_archives}"
-    if os.path.lexists(oldest):
-        os.unlink(oldest)
-    for idx in range(keep_archives - 1, 0, -1):
-        src = f"{base_str}.{idx}"
-        dst = f"{base_str}.{idx + 1}"
-        if os.path.lexists(src):
-            os.replace(src, dst)
-    if os.path.lexists(base_str):
-        os.replace(base_str, f"{base_str}.1")
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except Exception:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-        raise
-
-
-def _atomic_write_json(path: Path, payload: Any) -> None:
-    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 
 def estimate_tokens(text: str) -> int:
@@ -366,9 +304,17 @@ def canonicalize_web_model(raw: Any) -> Tuple[str, Optional[str]]:
         elif first_line in ("carbon", "4 carbon"):
             canonical = "4 Carbon"
     if canonical is None:
-        canonical = raw_clean
+        canonical = " ".join(lines) if lines else " ".join(raw_clean.split())
     raw_if_different: Optional[str] = raw_clean if canonical != raw_clean else None
     return canonical, raw_if_different
+
+
+def _sanitize_md_table_cell(value: Any, *, code: bool = False) -> str:
+    """Collapse newlines/tabs and escape pipes so Markdown table rows never split."""
+    text = " ".join(str(value if value is not None else "").replace("\r\n", "\n").replace("\r", "\n").split())
+    if code:
+        text = text.replace("`", "'")
+    return text.replace("|", r"\|")
 
 
 def normalize_role_label(model_or_role: Any) -> str:
@@ -904,29 +850,39 @@ def _load_telemetry_tombstones(telemetry_dir: Path) -> Set[str]:
     return tombstones
 
 
+_EVENTS_READ_CACHE: Dict[str, Tuple[Tuple[int, int, int, int], List[Dict[str, Any]]]] = {}
+_EVENTS_CACHE_MAX_ENTRIES = 8
+
+
 def _read_events(events_path: Path) -> List[Dict[str, Any]]:
-    if not events_path.is_file():
+    try:
+        st = events_path.stat()
+    except OSError:
         return []
+    tomb_path = events_path.parent / "synthetic_tombstones.json"
+    try:
+        tomb_mtime = tomb_path.stat().st_mtime_ns
+    except OSError:
+        tomb_mtime = 0
+    sig = (st.st_ino, st.st_size, st.st_mtime_ns, tomb_mtime)
+    cache_key = str(events_path)
+    cached = _EVENTS_READ_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        return list(cached[1])
     tombstones = _load_telemetry_tombstones(events_path.parent)
     events: List[Dict[str, Any]] = []
-    with open(events_path, "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                item = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(item, dict):
-                sanitized = _sanitize_obj(item)
-                tid = str(sanitized.get("task_id") or "").strip()
-                if tid and tid in tombstones:
-                    sanitized = dict(sanitized)
-                    sanitized["synthetic"] = True
-                    sanitized["synthetic_tombstoned"] = True
-                events.append(sanitized)
-    return events
+    for item in _iter_jsonl_stream(events_path):
+        sanitized = _sanitize_obj(item)
+        tid = str(sanitized.get("task_id") or "").strip()
+        if tid and tid in tombstones:
+            sanitized = dict(sanitized)
+            sanitized["synthetic"] = True
+            sanitized["synthetic_tombstoned"] = True
+        events.append(sanitized)
+    if len(_EVENTS_READ_CACHE) >= _EVENTS_CACHE_MAX_ENTRIES:
+        _EVENTS_READ_CACHE.clear()
+    _EVENTS_READ_CACHE[cache_key] = (sig, events)
+    return list(events)
 
 
 def _aggregate_daily_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1924,6 +1880,34 @@ def _summarize_stop_audits(v2_events: Sequence[Dict[str, Any]]) -> Dict[str, Any
     }
 
 
+def _build_rate_readiness_check(
+    *,
+    sample_n: int,
+    min_sample: int,
+    rate: Optional[float],
+    threshold: float,
+    op: str,
+) -> Dict[str, Any]:
+    """Build a readiness rate check preserving passed=False when sample < min_sample."""
+    rate_ok = rate is not None and ((rate >= threshold) if op == ">=" else (rate <= threshold))
+    enough = int(sample_n) >= int(min_sample)
+    passed = enough and rate_ok
+    if passed:
+        status = "PASS"
+    elif not enough and (rate is None or rate_ok):
+        status = "INSUFFICIENT_SAMPLE"
+    else:
+        status = "FAIL"
+    return {
+        "passed": passed,
+        "status": status,
+        "sample_count": int(sample_n),
+        "min_sample": int(min_sample),
+        "actual": rate,
+        "required": f"{op} {threshold}",
+    }
+
+
 def _evaluate_guard_readiness(
     v2_events: Sequence[Dict[str, Any]],
     *,
@@ -2034,29 +2018,25 @@ def _evaluate_guard_readiness(
             "actual": matured_n,
             "required": f">= {READINESS_MIN_MATURED_EPISODES}",
         },
-        "bridge_collection_rate": {
-            "passed": (
-                matured_n >= READINESS_MIN_MATURED_EPISODES
-                and coll_rate is not None
-                and coll_rate >= READINESS_MIN_COLLECTION_RATE
-            ),
-            "actual": coll_rate,
-            "required": f">= {READINESS_MIN_COLLECTION_RATE}",
-        },
+        "bridge_collection_rate": _build_rate_readiness_check(
+            sample_n=matured_n,
+            min_sample=READINESS_MIN_MATURED_EPISODES,
+            rate=coll_rate,
+            threshold=READINESS_MIN_COLLECTION_RATE,
+            op=">=",
+        ),
         "applicable_stop_audits": {
             "passed": app_audits >= READINESS_MIN_APPLICABLE_AUDITS,
             "actual": app_audits,
             "required": f">= {READINESS_MIN_APPLICABLE_AUDITS}",
         },
-        "stop_audit_uncollected_rate": {
-            "passed": (
-                app_audits >= READINESS_MIN_APPLICABLE_AUDITS
-                and uncoll_rate is not None
-                and uncoll_rate <= READINESS_MAX_UNCOLLECTED_RATE
-            ),
-            "actual": uncoll_rate,
-            "required": f"<= {READINESS_MAX_UNCOLLECTED_RATE}",
-        },
+        "stop_audit_uncollected_rate": _build_rate_readiness_check(
+            sample_n=app_audits,
+            min_sample=READINESS_MIN_APPLICABLE_AUDITS,
+            rate=uncoll_rate,
+            threshold=READINESS_MAX_UNCOLLECTED_RATE,
+            op="<=",
+        ),
     }
 
     failed_checks = [k for k, v in checks.items() if not v["passed"]]
@@ -2259,12 +2239,13 @@ def _build_file_partial_summary(rows: Sequence[Dict[str, Any]]) -> Dict[str, int
             if ev.get("eligible") is True:
                 elig += 1
             act = ev.get("action")
+            w = 1 + max(0, int(ev.get("suppressed_count") or 0))
             if act == "nudge":
-                nudge += 1
+                nudge += w
             elif act == "would_deny":
-                would_deny += 1
+                would_deny += w
             elif act == "deny":
-                deny += 1
+                deny += w
     return {
         "events": len(rows),
         "guard_decisions": gd,
@@ -2927,22 +2908,7 @@ def _parse_iso_epoch_analytics(val: Optional[str]) -> Optional[float]:
     return dt.timestamp()
 
 
-def _classify_analytics_scenario(task: Dict[str, Any]) -> str:
-    scope = str(task.get("input_scope") or "").strip().lower()
-    bundle_tok = int(task.get("bundle_tokens_est") or 0)
-    raw_in = int(task.get("raw_input_tokens_est") or 0)
-    raw_bytes = int(task.get("raw_input_bytes") or 0)
-    note = str(task.get("note") or "").lower()
-    if (
-        bundle_tok > 0
-        or scope in ("bundle", "files", "diff", "github-mcp", "files_and_diff")
-        or "transport=bundle" in note
-        or "transport=github-mcp" in note
-        or (raw_in >= 4000 and raw_bytes >= 12000)
-        or (raw_bytes >= 20000)
-    ):
-        return "large_file_or_diff"
-    return "short_deep_analysis_or_design"
+from _bridge_util import classify_task_scenario as _classify_analytics_scenario
 
 
 def build_analytics_report(
@@ -3223,10 +3189,6 @@ def build_analytics_report(
     return _sanitize_obj(report)
 
 
-def _fmt_int(val: Optional[float]) -> str:
-    if val is None:
-        return "N/A"
-    return f"{int(round(val)):,}"
 
 
 def _fmt_tokens_compact(val: Optional[float]) -> str:
@@ -3359,8 +3321,9 @@ def render_markdown(report: Dict[str, Any], *, show_cost: bool = False) -> str:
     by_channel = off.get("by_channel") or {}
     if by_channel:
         for ch, stats in by_channel.items():
+            ch_disp = _sanitize_md_table_cell(ch, code=True)
             lines.append(
-                f"| `{ch}` | {stats['tasks']} | {_fmt_tokens_compact(stats['raw_input_tokens_est'])} | "
+                f"| `{ch_disp}` | {stats['tasks']} | {_fmt_tokens_compact(stats['raw_input_tokens_est'])} | "
                 f"{_fmt_tokens_compact(stats['condensed_result_tokens_est'])} | "
                 f"{_fmt_tokens_compact(stats['direct_tokens_saved_est'])} | "
                 f"{_fmt_tokens_compact(stats['compounded_tokens_saved_est'])} | "
@@ -3384,14 +3347,16 @@ def render_markdown(report: Dict[str, Any], *, show_cost: bool = False) -> str:
         lines.append("| task_type | `(none yet)` | 0 | 0 | 0 | 0.00x | 0.00s |")
     else:
         for tname, stats in by_type.items():
+            t_disp = _sanitize_md_table_cell(tname, code=True)
             lines.append(
-                f"| task_type | `{tname}` | {stats['tasks']} | {_fmt_tokens_compact(stats['direct_tokens_saved_est'])} | "
+                f"| task_type | `{t_disp}` | {stats['tasks']} | {_fmt_tokens_compact(stats['direct_tokens_saved_est'])} | "
                 f"{_fmt_tokens_compact(stats['compounded_tokens_saved_est'])} | "
                 f"{stats['weighted_compression_ratio']:.2f}x | {stats['avg_latency_s']:.2f}s |"
             )
         for mname, stats in by_model.items():
+            m_disp = _sanitize_md_table_cell(mname, code=True)
             lines.append(
-                f"| web_model | `{mname}` | {stats['tasks']} | {_fmt_tokens_compact(stats['direct_tokens_saved_est'])} | "
+                f"| web_model | `{m_disp}` | {stats['tasks']} | {_fmt_tokens_compact(stats['direct_tokens_saved_est'])} | "
                 f"{_fmt_tokens_compact(stats['compounded_tokens_saved_est'])} | "
                 f"{stats['weighted_compression_ratio']:.2f}x | {stats['avg_latency_s']:.2f}s |"
             )
@@ -3457,9 +3422,16 @@ def render_markdown(report: Dict[str, Any], *, show_cost: bool = False) -> str:
         )
         for cname, cinfo in gf_checks.items():
             actual_val = cinfo.get("actual")
-            actual_disp = "N/A" if actual_val is None else str(actual_val)
+            actual_disp = "N/A" if actual_val is None else _sanitize_md_table_cell(actual_val)
+            raw_status = str(cinfo.get("status") or ("PASS" if cinfo.get("passed") else "FAIL"))
+            if raw_status == "INSUFFICIENT_SAMPLE" and cinfo.get("sample_count") is not None and cinfo.get("min_sample") is not None:
+                status_disp = f"INSUFFICIENT_SAMPLE (n={int(cinfo['sample_count'])}/{int(cinfo['min_sample'])})"
+            else:
+                status_disp = _sanitize_md_table_cell(raw_status)
+            req_disp = _sanitize_md_table_cell(cinfo.get("required", ""))
+            c_disp = _sanitize_md_table_cell(cname, code=True)
             lines.append(
-                f"| `{cname}` | {'PASS' if cinfo.get('passed') else 'FAIL'} | {actual_disp} | {cinfo.get('required', '')} |"
+                f"| `{c_disp}` | {status_disp} | {actual_disp} | {req_disp} |"
             )
 
     lines.extend(

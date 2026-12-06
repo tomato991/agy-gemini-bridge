@@ -8,13 +8,32 @@ fields, and tracks per-session offload progress in ~/.cache/agy-guard/sessions.
 
 from __future__ import annotations
 
-import fcntl
+import os
+import sys
+
+_PRE_READ_STDIN: str | None = None
+if __name__ == "__main__" and len(sys.argv) == 1 and not any(
+    os.environ.get(v) == "1" for v in ("AGY_GUARD_DISABLE_FAST_EXIT",)
+):
+    try:
+        _raw0 = sys.stdin.read()
+        _s0 = _raw0.strip()
+        if not _s0 or _s0 == "{}":
+            sys.stdout.write("{}\n")
+            sys.stdout.flush()
+            sys.exit(0)
+        _PRE_READ_STDIN = _raw0
+    except Exception:
+        pass
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
-import os
 import re
 import shlex
-import sys
 import tempfile
 import time
 import uuid
@@ -542,12 +561,20 @@ VISUAL_ARTIFACT_INTENT_RE = _LazyRegex(
 )
 
 
-def _utc_now_iso() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-
-def _local_today_str() -> str:
-    return time.strftime("%Y-%m-%d", time.localtime())
+_GUARD_ROOT_EARLY = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+if _GUARD_ROOT_EARLY not in sys.path:
+    sys.path.insert(0, _GUARD_ROOT_EARLY)
+from _bridge_util import (  # noqa: E402
+    _devtools_active_port_candidates,
+    _ensure_secure_dir,
+    _local_today_str,
+    _resolve_funnel_max_archives as _funnel_max_archives,
+    _resolve_funnel_max_bytes as _funnel_max_bytes,
+    _rotate_funnel_if_needed,
+    _utc_now_iso,
+    flock_exclusive as _flock_ex,
+    flock_unlock as _flock_un,
+)
 
 
 def _sanitize_text(text: str) -> str:
@@ -995,12 +1022,6 @@ def _is_exempt() -> bool:
     return False
 
 
-def _ensure_secure_dir(path: str) -> None:
-    os.makedirs(path, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
 
 
 def _opportunistic_cleanup(now: float) -> None:
@@ -1107,85 +1128,17 @@ def _opportunistic_cleanup(now: float) -> None:
             pass
 
 
-def _parse_proc_stat_entry(stat_path: str) -> Optional[Tuple[str, int, str]]:
-    """Return (comm, ppid, starttime_ticks) from /proc/<pid>/stat or None."""
-    try:
-        with open(stat_path, "r", encoding="utf-8", errors="replace") as fh:
-            raw = fh.read()
-    except OSError:
-        return None
-    lp = raw.find("(")
-    rp = raw.rfind(")")
-    if lp < 0 or rp <= lp:
-        return None
-    comm = raw[lp + 1 : rp]
-    rest = raw[rp + 1 :].split()
-    if len(rest) <= 19:
-        return None
-    try:
-        ppid = int(rest[1])
-    except ValueError:
-        return None
-    starttime = rest[19].strip()
-    if not starttime:
-        return None
-    return comm, ppid, starttime
+_GUARD_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+if _GUARD_REPO_ROOT not in sys.path:
+    sys.path.insert(0, _GUARD_REPO_ROOT)
+from _bridge_util import (  # noqa: E402
+    _parse_proc_cmdline_conversation,
+    _parse_proc_stat_entry,
+    _probe_tcp_loopback,
+    make_ancestor_resolver as _make_ancestor_resolver,
+)
 
-
-def _parse_proc_cmdline_conversation(cmdline_path: str) -> Optional[str]:
-    """Extract --conversation=<uuid> or --conversation <uuid> from /proc/<pid>/cmdline."""
-    try:
-        with open(cmdline_path, "rb") as fh:
-            raw = fh.read()
-    except OSError:
-        return None
-    if not raw:
-        return None
-    args = [part.decode("utf-8", errors="ignore").strip() for part in raw.split(b"\x00")]
-    for idx, arg in enumerate(args):
-        if not arg:
-            continue
-        if arg.startswith("--conversation="):
-            val = arg.split("=", 1)[1].strip()
-            return val or None
-        if arg == "--conversation" and idx + 1 < len(args):
-            val = args[idx + 1].strip()
-            return val or None
-    return None
-
-
-def _resolve_agy_ancestor_identity(
-    *, proc_root: Optional[str] = None
-) -> Tuple[int, str, Optional[str]]:
-    """Walk up /proc/<pid>/stat up to 6 hops to find nearest `agy*` ancestor."""
-    root = _PROC_ROOT if proc_root is None else proc_root
-    ppid = os.getppid()
-    if not root or not os.path.isdir(root):
-        return ppid, "noproc", None
-
-    cur_pid = ppid
-    direct_info: Optional[Tuple[int, str, Optional[str]]] = None
-    visited = set()
-    for hop in range(6):
-        if cur_pid <= 1 or cur_pid in visited:
-            break
-        visited.add(cur_pid)
-        stat_info = _parse_proc_stat_entry(os.path.join(root, str(cur_pid), "stat"))
-        if stat_info is None:
-            break
-        comm, next_ppid, starttime = stat_info
-        conv_id = _parse_proc_cmdline_conversation(
-            os.path.join(root, str(cur_pid), "cmdline")
-        )
-        if hop == 0:
-            direct_info = (cur_pid, starttime, conv_id)
-        if comm.startswith("agy"):
-            return cur_pid, starttime, conv_id
-        cur_pid = next_ppid
-
-    if direct_info is not None:
-        return direct_info
-    return ppid, "noproc", None
+_resolve_agy_ancestor_identity = _make_ancestor_resolver(lambda: _PROC_ROOT)
 
 
 def _write_session_map(
@@ -1579,53 +1532,6 @@ def _is_synthetic(payload: Optional[Dict[str, Any]] = None) -> bool:
     return False
 
 
-def _funnel_max_bytes() -> int:
-    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_BYTES", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val > 0:
-                return val
-        except ValueError:
-            pass
-    return DEFAULT_FUNNEL_MAX_BYTES
-
-
-def _funnel_max_archives() -> int:
-    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_ARCHIVES", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val >= 1:
-                return val
-        except ValueError:
-            pass
-    return DEFAULT_FUNNEL_MAX_ARCHIVES
-
-
-def _rotate_funnel_if_needed(
-    telem_path: str,
-    max_bytes: int,
-    max_archives: Optional[int] = None,
-) -> None:
-    try:
-        current_size = os.path.getsize(telem_path)
-    except FileNotFoundError:
-        return
-    if current_size < max_bytes:
-        return
-
-    keep_archives = max_archives if max_archives is not None else _funnel_max_archives()
-    oldest = f"{telem_path}.{keep_archives}"
-    if os.path.lexists(oldest):
-        os.unlink(oldest)
-    for idx in range(keep_archives - 1, 0, -1):
-        src = f"{telem_path}.{idx}"
-        dst = f"{telem_path}.{idx + 1}"
-        if os.path.lexists(src):
-            os.replace(src, dst)
-    if os.path.lexists(telem_path):
-        os.replace(telem_path, f"{telem_path}.1")
 
 
 def _record_funnel_event(
@@ -1672,27 +1578,63 @@ def _record_funnel_event(
             else:
                 clean_event[key] = val
 
-        line = json.dumps(clean_event, ensure_ascii=False, separators=(",", ":")) + "\n"
         lock_path = os.path.join(telem_dir, ".guard_funnel.lock")
         max_bytes = _funnel_max_bytes()
 
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        coalesce_win_raw = os.environ.get("AGY_GUARD_COALESCE_WINDOW_S", "60").strip()
         try:
+            coalesce_win = max(0.0, float(coalesce_win_raw))
+        except ValueError:
+            coalesce_win = 60.0
+        can_coalesce = (
+            coalesce_win > 0.0
+            and event_name == "guard_decision"
+            and clean_event.get("action") == "would_deny"
+            and clean_event.get("mode") in ("advisory", "shadow")
+            and bool(clean_event.get("reason"))
+            and bool(sess_hash)
+        )
+        wrote_via_coalescer = False
+        if can_coalesce:
             try:
-                os.chmod(lock_path, 0o600)
-            except OSError:
-                pass
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            try:
+                _repo_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+                if _repo_dir not in sys.path:
+                    sys.path.insert(0, _repo_dir)
+                from _bridge_util import append_jsonl_coalesced as _append_coalesced
+
+                clean_event["ts_epoch"] = time.time()
                 _rotate_funnel_if_needed(telem_path, max_bytes)
-                with open(telem_path, "a", encoding="utf-8") as fh:
-                    fh.write(line)
-                    fh.flush()
-                    os.fsync(fh.fileno())
+                _append_coalesced(
+                    telem_path,
+                    clean_event,
+                    coalesce_key=("would_deny", clean_event.get("reason"), sess_hash),
+                    window_s=coalesce_win,
+                    lock_path=lock_path,
+                )
+                wrote_via_coalescer = True
+            except Exception:
+                wrote_via_coalescer = False
+
+        if not wrote_via_coalescer:
+            line = json.dumps(clean_event, ensure_ascii=False, separators=(",", ":")) + "\n"
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                try:
+                    os.chmod(lock_path, 0o600)
+                except OSError:
+                    pass
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                try:
+                    _rotate_funnel_if_needed(telem_path, max_bytes)
+                    with open(telem_path, "a", encoding="utf-8") as fh:
+                        fh.write(line)
+                        fh.flush()
+                        if os.environ.get("AGY_GUARD_FSYNC", "0") == "1":
+                            os.fsync(fh.fileno())
+                finally:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
             finally:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
+                os.close(lock_fd)
         if event_name in ("guard_decision", "prompt_nudge") and sess_hash:
             dec_id = str(clean_event.get("decision_id") or "").strip() or None
             _write_session_map(
@@ -1705,59 +1647,8 @@ def _record_funnel_event(
         _log_guard_error(str(event.get("platform") or platform), event_name, exc)
 
 
-def _probe_tcp_loopback(port: int, timeout: float = 0.25) -> bool:
-    import socket
-
-    if not (1 <= port <= 65535):
-        return False
-    sock = None
-    try:
-        sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-        return True
-    except OSError:
-        return False
-    finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
 
 
-def _devtools_active_port_candidates() -> List[str]:
-    override = os.environ.get("AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT", "").strip()
-    if override:
-        return [os.path.expanduser(override)]
-    home = _home_dir()
-    if sys.platform == "darwin":
-        app_support = os.path.join(home, "Library", "Application Support")
-        return [
-            os.path.join(app_support, "Google", "Chrome", "DevToolsActivePort"),
-            os.path.join(app_support, "Google", "Chrome Canary", "DevToolsActivePort"),
-            os.path.join(app_support, "Google", "Chrome Beta", "DevToolsActivePort"),
-            os.path.join(app_support, "Chromium", "DevToolsActivePort"),
-            os.path.join(app_support, "BraveSoftware", "Brave-Browser", "DevToolsActivePort"),
-        ]
-    cfg = os.path.join(home, ".config")
-    cands = [
-        os.path.join(cfg, "google-chrome", "DevToolsActivePort"),
-        os.path.join(cfg, "google-chrome-beta", "DevToolsActivePort"),
-        os.path.join(cfg, "google-chrome-unstable", "DevToolsActivePort"),
-        os.path.join(cfg, "chromium", "DevToolsActivePort"),
-        os.path.join(home, "snap", "chromium", "common", "chromium", "DevToolsActivePort"),
-        os.path.join(cfg, "BraveSoftware", "Brave-Browser", "DevToolsActivePort"),
-    ]
-    if os.path.isdir("/mnt/c/Users"):
-        import glob
-
-        cands.extend(
-            sorted(
-                glob.glob(
-                    "/mnt/c/Users/*/AppData/Local/Google/Chrome/User Data/DevToolsActivePort"
-                )
-            )
-        )
-    return cands
 
 
 def _parse_devtools_active_port_file(target: str) -> Dict[str, Any]:
@@ -3078,8 +2969,6 @@ def classify_prompt_intent(
     )
 
 
-def _has_unnegated_heavy_intent(text: str) -> bool:
-    return bool(classify_prompt_intent(text)["would_nudge"])
 
 
 def _is_bridge_self_debug(text: str) -> bool:
@@ -3942,11 +3831,6 @@ def _extract_read_requests_detailed(
     return requests, parse_issues
 
 
-def _extract_read_requests(
-    tool_name: str, args: Dict[str, Any], cwd: str
-) -> List[Tuple[str, Optional[int]]]:
-    requests, _ = _extract_read_requests_detailed(tool_name, args, cwd)
-    return [(req["norm_path"], req["width"]) for req in requests]
 
 
 _ENV_ASSIGN_RE = _LazyRegex(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
@@ -4553,10 +4437,17 @@ def _handle_pre_tool_use(
                     modified = True
 
         if triggered_info is not None and not should_deny and mode == "advisory":
+            _adv_cwd = str((payload or {}).get("cwd") or (payload or {}).get("workspace") or os.getcwd())
+            _adv_files = _collect_session_offload_files(
+                state,
+                extra_paths=[r["norm_path"] for r in requests if isinstance(r, dict) and r.get("norm_path")],
+                cwd=_adv_cwd,
+            )
+            _adv_cmd = _format_bridge_run_call(_adv_files)
             strong_msg = (
                 f"[agy-guard] Advisory limit reached ({triggered_info[3]}: {len(large_files)} large files, "
                 f"cum={prospective_cum_lines} lines / {prospective_cum_bytes // 1024} KiB). "
-                f"Please offload multi-file reading now via agy-bridge pack -> relay --mode auto -> collect. (decision_id={decision_id})"
+                f"Offload now via {_adv_cmd} (decision_id={decision_id})"
             )
             state["pending_post_nudge"] = {"kind": "advisory_hard", "msg": strong_msg}
             state["carryover_nudge_msg"] = strong_msg
@@ -4610,6 +4501,12 @@ def _handle_pre_tool_use(
             _record_seen_tool_id(state, f"pre:{tool_id}:{suffix}")
             modified = True
 
+        _ret_cwd = str((payload or {}).get("cwd") or (payload or {}).get("workspace") or os.getcwd())
+        _tracked_offload = _collect_session_offload_files(
+            state,
+            extra_paths=[r["norm_path"] for r in requests if isinstance(r, dict) and r.get("norm_path")],
+            cwd=_ret_cwd,
+        )
         return {
             "triggered": triggered_info is not None,
             "info": triggered_info,
@@ -4623,6 +4520,7 @@ def _handle_pre_tool_use(
             "should_deny": should_deny,
             "cum_lines": prospective_cum_lines,
             "cum_bytes": prospective_cum_bytes,
+            "tracked_files": _tracked_offload,
         }, modified
 
     eval_res = _with_session_state(platform, payload, _evaluate)
@@ -4705,21 +4603,112 @@ def _handle_pre_tool_use(
     if not should_deny:
         return _allow_response(platform, "PreToolUse")
 
+    _deny_cwd = str((payload or {}).get("cwd") or (payload or {}).get("workspace") or os.getcwd())
+    _deny_files = list(eval_res.get("tracked_files") or [])
+    if not _deny_files and target_norm:
+        _deny_files = _collect_session_offload_files({}, extra_paths=[target_norm], cwd=_deny_cwd)
+    reason = _format_budget_deny_reason(
+        trig_reason=trig_reason,
+        large_count=large_count,
+        file_lines=file_lines,
+        cum_bytes=int(eval_res.get("cum_bytes", 0) or 0),
+        tracked_files=_deny_files,
+    )
+    return _deny_response(platform, reason)
+
+
+def _collect_session_offload_files(
+    state: Dict[str, Any],
+    *,
+    extra_paths: Sequence[str] = (),
+    cwd: str = "",
+    max_files: int = 6,
+) -> List[str]:
+    """Return up to max_files deduplicated POSIX paths ordered by read line volume descending."""
+    scores: Dict[str, int] = {}
+    order: List[str] = []
+    file_lines = state.get("file_read_lines") if isinstance(state, dict) else None
+    if isinstance(file_lines, dict):
+        for raw_p, cnt in file_lines.items():
+            p = str(raw_p or "").strip()
+            if not p:
+                continue
+            try:
+                val = int(cnt or 0)
+            except (TypeError, ValueError):
+                val = 0
+            scores[p] = max(scores.get(p, 0), val)
+            if p not in order:
+                order.append(p)
+    large_list = state.get("large_files") if isinstance(state, dict) else None
+    if isinstance(large_list, (list, tuple)):
+        for raw_p in large_list:
+            p = str(raw_p or "").strip()
+            if p:
+                scores.setdefault(p, 1)
+                if p not in order:
+                    order.append(p)
+    for raw_p in extra_paths:
+        p = str(raw_p or "").strip()
+        if p:
+            scores.setdefault(p, 0)
+            if p not in order:
+                order.append(p)
+
+    ranked = sorted(order, key=lambda p: (-scores.get(p, 0), order.index(p)))
+    cwd_clean = os.path.normpath(cwd).rstrip("/\\") if cwd else ""
+    cwd_prefix = (cwd_clean.replace("\\", "/") + "/") if cwd_clean and cwd_clean != "/" else ""
+    out: List[str] = []
+    seen: set = set()
+    for raw_p in ranked:
+        norm = raw_p.replace("\\", "/")
+        if cwd_prefix and norm.startswith(cwd_prefix):
+            rel = norm[len(cwd_prefix):]
+        else:
+            rel = norm
+        rel = rel.strip().replace('"', "").replace("\n", "").replace("\r", "")
+        if not rel or rel in seen:
+            continue
+        seen.add(rel)
+        out.append(rel)
+        if len(out) >= max(1, int(max_files)):
+            break
+    return out
+
+
+def _format_bridge_run_call(tracked_files: Sequence[str]) -> str:
+    files_arg = ",".join(str(p) for p in tracked_files if str(p).strip()) or "<file1>,<file2>"
+    return (
+        f'mcp_agy-gemini-bridge_bridge_run(project=".", files="{files_arg}", '
+        'model="4 Neon", thinking="XHigh", prompt="<focused question>")'
+    )
+
+
+def _format_budget_deny_reason(
+    *,
+    trig_reason: str,
+    large_count: int,
+    file_lines: int,
+    cum_bytes: int,
+    tracked_files: Sequence[str],
+) -> str:
+    """Format hard-deny guidance with copy-pasteable bridge_run(files=...) as Option A."""
+    bridge_cmd = _format_bridge_run_call(tracked_files)
     if trig_reason == "cumulative_budget_reached":
-        reason = (
+        prefix = (
             f"[agy-guard] Cumulative context budget reached ({file_lines} lines / "
-            f"{eval_res.get('cum_bytes', 0) // 1024} KiB). Choose Option A: inspect via quick_outline / "
-            "targeted <=150-line slices; or Option B: offload via agy-bridge pack -> relay --mode auto -> collect."
+            f"{cum_bytes // 1024} KiB)."
         )
     else:
-        reason = (
-            f"[agy-guard] Wide read blocked on large file #{large_count} (>300 lines, "
-            f"width >{WIDE_READ_THRESHOLD}). Choose Option A: use quick_outline / rg -n "
-            "and targeted <=150-line slices (StartLine/EndLine or offset/limit <= 150); "
-            "or Option B: offload multi-file analysis via "
-            "agy-bridge pack -> relay --mode auto -> collect."
+        prefix = (
+            f"[agy-guard] Wide read blocked on large file #{large_count} "
+            f"(>300 lines, width >{WIDE_READ_THRESHOLD})."
         )
-    return _deny_response(platform, reason)
+    return (
+        f"{prefix} Choose Option A (recommended): offload in one call via {bridge_cmd}; "
+        "or Option B: inspect via quick_outline and targeted <=150-line slices "
+        "(StartLine/EndLine or offset/limit <= 150)."
+    )
 
 
 def _payload_indicates_bridge_done(payload: Optional[Dict[str, Any]]) -> bool:
@@ -5165,7 +5154,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     event: Optional[str] = None
     try:
         platform, event = _parse_cli_args(sys.argv[1:] if argv is None else argv)
-        raw_stdin = sys.stdin.read()
+        global _PRE_READ_STDIN
+        if argv is None and _PRE_READ_STDIN is not None:
+            raw_stdin = _PRE_READ_STDIN
+            _PRE_READ_STDIN = None
+        else:
+            raw_stdin = sys.stdin.read()
         payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
         if not isinstance(payload, dict):
             raise ValueError("Hook stdin JSON root must be an object")

@@ -51,6 +51,7 @@ HOST_DEVTOOLS_ACTIVE_PORT = (
 DEFAULT_DEVTOOLS_ACTIVE_PORT_FILE = HOST_DEVTOOLS_ACTIVE_PORT
 _ORIG_HOST_DEVTOOLS_ACTIVE_PORT = HOST_DEVTOOLS_ACTIVE_PORT
 DEFAULT_ALLOW_WAIT_SECONDS = 60.0
+DEFAULT_CDP_CONNECT_TIMEOUT_SECONDS = 10.0
 DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS = 2.0
 BROWSER_HARNESS_PATH = Path.home() / ".local" / "share" / "jev-ultrafast" / ".venv" / "bin" / "browser-harness"
 EGO_BROWSER_PATH = Path.home() / ".local" / "bin" / "ego-browser"
@@ -1195,6 +1196,33 @@ class WebRelayTimeoutError(WebRelayError):
         self.task_id = str(task_id or "")
 
 
+def suggested_retry_timeout(current_timeout_s: float) -> int:
+    """Return a monotonic retry --timeout suggestion (>= 300s, never smaller than current)."""
+    try:
+        cur = max(0, int(round(float(current_timeout_s))))
+    except (TypeError, ValueError):
+        return 300
+    if cur < 300:
+        return 300
+    if cur < 900:
+        return min(900, ((cur + 120 + 59) // 60) * 60)
+    return cur
+
+
+def resolve_cdp_connect_timeout_ms(
+    wait_allow_seconds: float,
+    *,
+    allow_pending: bool = False,
+    connect_timeout_s: Optional[float] = None,
+) -> int:
+    """Bound Playwright connect_over_cdp timeout unless an interactive Allow popup is pending."""
+    if connect_timeout_s is not None:
+        return max(1000, int(float(connect_timeout_s) * 1000.0))
+    wait_s = max(1.0, float(wait_allow_seconds))
+    eff_s = wait_s if allow_pending else min(wait_s, DEFAULT_CDP_CONNECT_TIMEOUT_SECONDS)
+    return max(1000, int(eff_s * 1000.0))
+
+
 def _format_timeout_recovery_hint(
     *,
     base_msg: str,
@@ -1208,7 +1236,8 @@ def _format_timeout_recovery_hint(
         parts.append(f"Captured {partial_chars} chars of partial Markdown")
     safe_url = redact_ws_url(chat_url) if chat_url else ""
     parts.append(f"chat_url={safe_url or '<unavailable>'}")
-    parts.append(f"Retry with --timeout 300 (current {int(timeout_s)}s)")
+    sug = suggested_retry_timeout(timeout_s)
+    parts.append(f"Retry with --timeout {sug} (current {int(timeout_s)}s)")
     parts.append(
         f"or recover without rerunning via `agy-bridge pull-doc --task-id {task_id} --latest --collect` "
         f"or Copy + `agy-bridge submit --task-id {task_id} --clipboard && agy-bridge collect --task-id {task_id}`"
@@ -1251,42 +1280,25 @@ def _is_wsl_env() -> bool:
     return False
 
 
+from _bridge_util import _devtools_active_port_candidates as _shared_devtools_cands
+
+
 def _devtools_active_port_candidates(
     *,
     platform: Optional[str] = None,
     home_dir: Optional[Path] = None,
     wsl_users_root: Optional[Path] = None,
 ) -> List[Path]:
-    plat = platform or sys.platform
-    home = home_dir or Path(os.path.expanduser("~"))
-    if plat == "darwin":
-        app_support = home / "Library" / "Application Support"
-        return [
-            app_support / "Google" / "Chrome" / "DevToolsActivePort",
-            app_support / "Google" / "Chrome Canary" / "DevToolsActivePort",
-            app_support / "Chromium" / "DevToolsActivePort",
-            app_support / "BraveSoftware" / "Brave-Browser" / "DevToolsActivePort",
-        ]
-    cfg = home / ".config"
-    candidates: List[Path] = [
-        cfg / "google-chrome" / "DevToolsActivePort",
-        cfg / "chromium" / "DevToolsActivePort",
-        cfg / "BraveSoftware" / "Brave-Browser" / "DevToolsActivePort",
-        home / "snap" / "chromium" / "common" / "chromium" / "DevToolsActivePort",
+    eff_wsl = wsl_users_root if (wsl_users_root is not None or _is_wsl_env()) else Path("/nonexistent_wsl_root")
+    return [
+        Path(p)
+        for p in _shared_devtools_cands(
+            platform=platform,
+            home_dir=home_dir,
+            wsl_users_root=eff_wsl,
+            include_override=False,
+        )
     ]
-    users_root = wsl_users_root if wsl_users_root is not None else Path("/mnt/c/Users")
-    if (wsl_users_root is not None or _is_wsl_env()) and users_root.is_dir():
-        skip_names = {"public", "default", "default user", "all users"}
-        try:
-            for user_dir in sorted(users_root.iterdir()):
-                if not user_dir.is_dir() or user_dir.name.lower() in skip_names:
-                    continue
-                candidates.append(
-                    user_dir / "AppData" / "Local" / "Google" / "Chrome" / "User Data" / "DevToolsActivePort"
-                )
-        except OSError:
-            pass
-    return candidates
 
 
 def _resolve_active_port_file(active_port_file: Optional[Union[str, Path]] = None) -> Path:
@@ -1356,6 +1368,24 @@ def _is_loopback_port_listening(port: int, timeout: float = 0.8) -> bool:
             return True
     except OSError:
         return False
+
+
+def _probe_cdp_target_tcp(target_url: str, timeout: float = 1.0) -> Tuple[bool, str]:
+    """Fast-fail TCP pre-probe for loopback CDP URLs (ws:// or http://) before Playwright connect."""
+    raw = str(target_url or "").strip()
+    if not raw:
+        return False, "empty CDP target URL"
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except Exception:
+        return True, "unparsed_target"
+    host = (parsed.hostname or "").strip().lower()
+    port = parsed.port
+    if host in ("127.0.0.1", "localhost", "::1") and port is not None:
+        if not _is_loopback_port_listening(port, timeout=timeout):
+            return False, f"loopback port {port} is closed/unreachable"
+        return True, f"loopback port {port} listening"
+    return True, "non_loopback_or_no_port"
 
 
 def _probe_cdp_http_status(
@@ -1893,9 +1923,7 @@ def choose_file_input(candidates: Sequence[Dict[str, Any]]) -> int:
     return best_idx
 
 
-def _loopback_opener() -> urllib.request.OpenerDirector:
-    """Build urllib opener bypassing http_proxy/https_proxy for localhost CDP checks."""
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+from _bridge_util import _loopback_opener, _playwright_available
 
 
 @contextlib.contextmanager
@@ -1982,12 +2010,6 @@ def _find_chrome_binary() -> str:
     )
 
 
-def _playwright_available() -> bool:
-    try:
-        import playwright.sync_api  # noqa: F401
-        return True
-    except ImportError:
-        return False
 
 
 def _iter_chrome_processes() -> List[Tuple[int, List[str]]]:
@@ -2084,14 +2106,7 @@ def _find_dedicated_chrome_pids(
     return sorted(matched)
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+from _bridge_util import _is_flock_held, _pid_alive
 
 
 def browser_start(
@@ -2645,18 +2660,7 @@ def _select_gemini_model(
     return selected_model, fallback_used
 
 
-def _extract_account_index(gemini_url: Optional[str]) -> Optional[int]:
-    """Extract numeric /u/<index> account index from a Gemini URL when present."""
-    raw = str(gemini_url or "").strip()
-    if not raw:
-        return None
-    m = re.search(r"/u/(\d+)(?:/|$|\?|#)", raw)
-    if not m:
-        return None
-    try:
-        return int(m.group(1))
-    except (TypeError, ValueError):
-        return None
+from _bridge_util import _extract_account_index
 
 
 def resolve_upload_stall_fast_fail_seconds(explicit: Optional[float] = None) -> float:
@@ -3113,7 +3117,9 @@ def relay_via_web_gemini(
 
         with _loopback_no_proxy_env():
             with sync_playwright() as pw:
-                connect_timeout_ms = max(1000, int(float(wait_allow_seconds) * 1000.0))
+                connect_timeout_ms = resolve_cdp_connect_timeout_ms(
+                    wait_allow_seconds, allow_pending=False
+                )
                 try:
                     browser = pw.chromium.connect_over_cdp(connect_target, timeout=connect_timeout_ms)
                 except TypeError:
@@ -3853,6 +3859,8 @@ THINKING = __THINKING__
 TOOL_MODE = __TOOL_MODE__
 TIMEOUT_S = __TIMEOUT_S__
 UPLOAD_TIMEOUT_S = __UPLOAD_TIMEOUT_S__
+RETRY_TIMEOUT_S = __RETRY_TIMEOUT_S__
+EXTRACT_EVAL_TIMEOUT_S = max(30.0, min(90.0, float(TIMEOUT_S) * 0.25))
 UPLOAD_STALL_FAST_FAIL_S = __UPLOAD_STALL_FAST_FAIL_S__
 DEBUG_UPLOAD = __DEBUG_UPLOAD__
 SLOT_ID = __SLOT_ID__
@@ -4551,6 +4559,7 @@ __TAB_OPEN_BLOCK__
             upstream_error = False
             mid_stream_timeout = False
             captured_chat_url = ""
+            consecutive_eval_timeouts = 0
             while True:
                 now = time.monotonic()
                 eff_now = now + virtual_sleep_offset
@@ -4588,16 +4597,26 @@ __TAB_OPEN_BLOCK__
                     "  }).length;"
                     "  svgCnt = Array.from(latest.querySelectorAll('svg[viewBox]')).filter(sv => !sv.closest('button, mat-icon, model-thoughts, .thoughts-container')).length;"
                     "  sig = len + ':' + imgCnt + ':' + svgCnt + ':' + normText.slice(-80);"
-                    "  const rawT = (latest.innerText || latest.textContent || '').trim();"
+                    "  const _tc = (latest.textContent || '');"
+                    "  const rawT = _tc.length < 600 ? _tc.trim() : '';"
                     "  const low = rawT.toLowerCase();"
-                    "  if (rawT.length < 280 && (low.includes('sorry, something went wrong') || low.includes('i encountered an error doing what you asked') || low.includes('could you try again'))) err = true;"
+                    "  if (rawT.length > 0 && rawT.length < 280 && (low.includes('sorry, something went wrong') || low.includes('i encountered an error doing what you asked') || low.includes('could you try again'))) err = true;"
                     "}"
                     "const alerts = Array.from(document.querySelectorAll('[role=\"alert\"], .error-message'));"
                     "for (const a of alerts) { const r = a.getBoundingClientRect(); const at = (a.innerText || '').toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes('sorry, something went wrong') || at.includes('encountered an error'))) err = true; }"
                     "return {count: nodes.length, stopActive, hasSpinner, err, len, imgCnt, svgCnt, normText, sig, href: (location.href || '')};"
                     "})()"
                 )
-                probe = _s_js(probe_expr) or {}
+                try:
+                    probe = _s_js(probe_expr) or {}
+                    consecutive_eval_timeouts = 0
+                except Exception as _probe_exc:
+                    _pmsg = str(_probe_exc).lower()
+                    if "timed out" in _pmsg and "daemon" in _pmsg and consecutive_eval_timeouts < 2 and time.monotonic() < hard_deadline:
+                        consecutive_eval_timeouts += 1
+                        time.sleep(1.0)
+                        continue
+                    raise
                 if not captured_chat_url:
                     _cur_href = str(probe.get("href") or "").strip()
                     if _CHAT_URL_PATH_RE.search(_cur_href):
@@ -4654,7 +4673,7 @@ __TAB_OPEN_BLOCK__
             def _extract_current_md():
                 extract_arg = json.dumps({"selectors": RESPONSE_SELECTORS, "minIndex": initial_count})
                 extract_expr = "(() => { const fn = (" + EXTRACT_JS_FN + "); const md = fn(" + extract_arg + ") || ''; window.__agyResp = md; return md.length; })()"
-                total_len = int(_s_js(extract_expr) or 0)
+                total_len = int(_s_js(extract_expr, _response_timeout=EXTRACT_EVAL_TIMEOUT_S) or 0)
                 if total_len <= 0:
                     return ""
                 chunks = []
@@ -4705,7 +4724,7 @@ __TAB_OPEN_BLOCK__
                     "chat_url": chat_url,
                     "error": (
                         err_prefix
-                        + "Retry with --timeout 300; chat_url=" + (chat_url or "<unavailable>") + ". "
+                        + "Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=" + (chat_url or "<unavailable>") + ". "
                         "Recover via `agy-bridge pull-doc --task-id " + TASK_ID + " --latest --collect` "
                         "or Copy + `agy-bridge submit --task-id " + TASK_ID + " --clipboard && agy-bridge collect --task-id " + TASK_ID + "`."
                     ),
@@ -4727,7 +4746,7 @@ __TAB_OPEN_BLOCK__
                     "chat_url": chat_url,
                     "error": (
                         "Timed out waiting for Gemini response via browser-harness (" + TASK_ID + "). "
-                        "Retry with --timeout 300; chat_url=" + (chat_url or "<unavailable>") + ". "
+                        "Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=" + (chat_url or "<unavailable>") + ". "
                         "Recover via `agy-bridge pull-doc --task-id " + TASK_ID + " --latest --collect` "
                         "or `agy-bridge submit --task-id " + TASK_ID + " --clipboard && agy-bridge collect --task-id " + TASK_ID + "`."
                     ),
@@ -4776,6 +4795,7 @@ __TAB_CLOSE_BLOCK__
         "__THINKING__": json.dumps(thinking),
         "__TOOL_MODE__": json.dumps(tool_mode or ""),
         "__TIMEOUT_S__": str(int(max(15, int(timeout)))),
+        "__RETRY_TIMEOUT_S__": str(suggested_retry_timeout(timeout)),
         "__UPLOAD_TIMEOUT_S__": str(float(max(5.0, float(upload_timeout)))),
         "__UPLOAD_STALL_FAST_FAIL_S__": str(float(resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s))),
         "__DEBUG_UPLOAD__": "True" if debug_upload else "False",
@@ -5302,37 +5322,6 @@ def _acquire_launch_pace(
     return wait_s
 
 
-def _is_flock_held(lock_path: Path) -> bool:
-    if fcntl is None or not lock_path.exists():
-        return False
-    try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError:
-        return False
-    locked = False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-            return False
-        except OSError as exc:
-            if isinstance(exc, BlockingIOError) or exc.errno in (
-                errno.EACCES,
-                errno.EAGAIN,
-                errno.EWOULDBLOCK,
-            ):
-                return True
-            return False
-    finally:
-        if locked:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
 
 
 def get_browser_slot_pool_status(
@@ -7030,7 +7019,7 @@ try {
           chat_url: chatUrl,
           error:
             errPrefix +
-            "Retry with --timeout 300; chat_url=" +
+            "Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=" +
             (chatUrl || "<unavailable>") +
             ". If Web Gemini finished in Chrome, recover without rerunning via `agy-bridge pull-doc --task-id " +
             TASK_ID +
@@ -7069,7 +7058,7 @@ try {
           error:
             "Timed out waiting for Gemini response via ego-browser (" +
             TASK_ID +
-            "). Retry with --timeout 300; chat_url=" +
+            "). Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=" +
             (chatUrl || "<unavailable>") +
             ". Recover via `agy-bridge pull-doc --task-id " +
             TASK_ID +
@@ -7136,6 +7125,7 @@ try {
         "__CANDIDATES__": json.dumps(candidates),
         "__THINKING__": json.dumps(thinking),
         "__TIMEOUT_S__": str(int(max(15, int(timeout)))),
+        "__RETRY_TIMEOUT_S__": str(suggested_retry_timeout(timeout)),
         "__UPLOAD_TIMEOUT_S__": str(float(max(5.0, float(upload_timeout)))),
         "__UPLOAD_STALL_FAST_FAIL_S__": str(float(resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s))),
         "__DEBUG_UPLOAD__": "true" if debug_upload else "false",

@@ -17,11 +17,15 @@ bridge-usage = "upgrade_ops:bridge_usage_main"
 
 [tool.setuptools]
 py-modules = [
+  "_bridge_util",
   "analytics",
   "autopilot",
   "brain_handoff",
   "bridge",
+  "bridge_lint",
   "dx_ops",
+  "eval_context_ablation",
+  "fast_cli",
   "github_mcp",
   "guard_ops",
   "mcp_worker",

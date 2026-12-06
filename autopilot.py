@@ -122,6 +122,8 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "bg_dispatch_max_chars": 4000,
     "local_llm_auto": True,
     "local_llm_url": "http://127.0.0.1:11435/v1/chat/completions",
+    "local_llm_fallback_urls": [],
+    "local_llm_api_key_env": "",
     "local_llm_model": "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M",
     "local_llm_max_chars": 6000,
     "local_llm_short_qa_max_chars": 2500,
@@ -321,7 +323,15 @@ _LOCAL_CONTEXT_HINT_RE = re.compile(
     r"|\u6211\u4eec(?:\u7684)?(?:\u4ed3\u5e93|\u9879\u76ee|\u4ee3\u7801|\u670d\u52a1|\u540e\u7aef|\u524d\u7aef)"
     r"|(?:\u5e2e\u6211|\u76f4\u63a5)?(?:\u6539|\u4fee\u6539|\u4fee\u590d|\u91cd\u6784|\u5220\u9664|\u65b0\u589e|\u63d0\u4ea4|commit|push)\s*(?:\u4ee3\u7801|\u6587\u4ef6|\u51fd\u6570|bug)"
     r"|(?<![A-Za-z])(?:this\s+(?:repo|project|codebase|file|function|module|branch|diff|error|log)|"
-    r"our\s+(?:repo|codebase|project)|in\s+this\s+directory|git\s+(?:diff|status|log|branch))(?![A-Za-z])"
+    r"our\s+(?:repo|codebase|project)|in\s+this\s+directory|git\s+(?:diff|status|log|branch)|"
+    r"(?:local|recent|our|my|this\s+machine'?s?)\s+(?:telemetry|metrics|usage|logs?|processes?|ports?|upgrade\s+(?:metrics|data|logs?|stats?))|"
+    r"(?:inspect|check|list|show|kill|debug)\s+(?:running\s+)?(?:processes?|ports?|port\s+usage|daemon|local\s+logs?)|"
+    r"on\s+this\s+(?:machine|host|laptop|mac|server))(?![A-Za-z])"
+    r"|\u672c\u673a|\u8c03\u53d6"
+    r"|\u672c\u5730(?:\u65e5\u5fd7|\u9065\u6d4b|\u6570\u636e|\u7528\u91cf|\u7edf\u8ba1|\u6587\u4ef6|\u76ee\u5f55|\u4ed3\u5e93|\u670d\u52a1|\u8fdb\u7a0b|\u7aef\u53e3|\u914d\u7f6e|\u62a5\u9519|\u73af\u5883)"
+    r"|\u5bbf\u4e3b\u673a(?:\u7aef\u53e3|\u8fdb\u7a0b|\u65e5\u5fd7|\u72b6\u6001|\u5185\u5b58|\u91cd\u542f|oom|\u8d44\u6e90)"
+    r"|(?:\u67e5\u770b|\u67e5\u4e00\u4e0b|\u68c0\u67e5|\u7edf\u8ba1|\u6574\u7406|\u6c47\u603b|\u5bfc\u51fa|\u62c9\u53d6|\u6838\u5bf9).{0,16}(?:\u9065\u6d4b|\u7528\u91cf|\u8fdb\u7a0b|\u7aef\u53e3|\u65e5\u5fd7|\u62a5\u9519|\u5347\u7ea7\u540e|\u8fd0\u884c\u6570\u636e|\u7edf\u8ba1\u6570\u636e|\u8017\u65f6)"
+    r"|(?:\u5b8c\u6210|\u521a\u521a|\u6628\u5929|\u4eca\u5929|\u6700\u8fd1).{0,24}\u5347\u7ea7\u540e"
     r")",
     re.IGNORECASE,
 )
@@ -372,12 +382,7 @@ _INLINE_SECRET_RE = re.compile(
 )
 
 
-def _utc_now_iso() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-
-def _home_dir() -> Path:
-    return Path(os.path.expanduser("~"))
+from _bridge_util import _ensure_secure_dir, _home_dir, _utc_now_iso
 
 
 def _repo_root() -> Path:
@@ -399,40 +404,16 @@ def jobs_dir() -> Path:
     return cache_root_dir() / "jobs"
 
 
-def _ensure_secure_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
 
 
-def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
-    _ensure_secure_dir(path.parent)
-    encoded = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd, tmp_path = tempfile.mkstemp(prefix=f".tmp_{path.name}_", dir=str(path.parent))
-    try:
-        try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        view = memoryview(encoded)
-        written = 0
-        while written < len(encoded):
-            written += os.write(fd, view[written:])
-        os.fsync(fd)
-    except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    os.close(fd)
-    os.replace(tmp_path, str(path))
+import functools as _functools
+from _bridge_util import (
+    _atomic_write_json as _shared_atomic_write_json,
+    _is_flock_held,
+    _pid_alive,
+)
+
+_atomic_write_json = _functools.partial(_shared_atomic_write_json, mode=0o600, dir_mode=0o700, fsync=True)
 
 
 def _env_bool_from(env: Optional[Mapping[str, str]], name: str) -> Optional[bool]:
@@ -545,18 +526,6 @@ def effective_no_launch(
     return resolve_browser_policy(cfg=cfg, env=src_env) == "existing-only"
 
 
-def _pid_alive(pid: Optional[int]) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
 
 
 def _clamp_int(
@@ -1676,38 +1645,6 @@ def _resolve_bridge_root_path(bridge_root: Optional[Path] = None) -> Path:
     return _home_dir() / ".local" / "share" / "agy-gemini-bridge" / "bridge_work"
 
 
-def _is_flock_held(lock_path: Path) -> bool:
-    """Read-only non-blocking probe returning True if lock_path exists and is flock-held."""
-    if fcntl is None or not lock_path.exists():
-        return False
-    try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError:
-        return False
-    locked = False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-            return False
-        except OSError as exc:
-            if isinstance(exc, BlockingIOError) or exc.errno in (
-                errno.EACCES,
-                errno.EAGAIN,
-                errno.EWOULDBLOCK,
-            ):
-                return True
-            return False
-    finally:
-        if locked:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
 
 
 def is_browser_harness_lock_busy(bridge_root: Optional[Path] = None) -> bool:
@@ -2057,9 +1994,6 @@ def are_all_browser_slots_busy(
     return all_busy or (eff_heavy and heavy_all_busy)
 
 
-def _reread_job_record(path: Path) -> Optional[Dict[str, Any]]:
-    """Re-read the freshest job record from disk; None if missing/corrupt."""
-    return _read_job_file(path)
 
 
 def _reconcile_job_liveness(job: Dict[str, Any], path: Path) -> Dict[str, Any]:
@@ -2180,6 +2114,7 @@ def list_jobs(
     *,
     limit: int = 20,
     status_filter: Optional[str] = None,
+    prefix: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """List background bridge jobs ordered newest-first (summary view, no huge body)."""
     _reap_spawned_procs()
@@ -2187,12 +2122,15 @@ def list_jobs(
     if not jdir.is_dir():
         return []
     eff_limit = max(1, int(limit))
+    eff_prefix = str(prefix or "").strip()
     entries: List[Tuple[float, Path]] = []
     try:
         with os.scandir(jdir) as it:
             for entry in it:
                 name = entry.name
                 if not name.endswith(".json") or name.startswith("."):
+                    continue
+                if eff_prefix and not name.startswith(eff_prefix):
                     continue
                 try:
                     st = entry.stat()
@@ -2208,6 +2146,8 @@ def list_jobs(
         if not job:
             continue
         job = _reconcile_job_liveness(job, p)
+        if eff_prefix and not str(job.get("job_id") or "").startswith(eff_prefix):
+            continue
         if status_filter and str(job.get("status")) != status_filter:
             continue
         job.pop("result_text", None)
@@ -2513,6 +2453,81 @@ def spawn_background_job(
         "pool": eff_pool,
         "account_url": eff_account_url,
     }
+
+
+_TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled", "not_found"})
+
+
+def wait_jobs(
+    job_ids: Sequence[str],
+    *,
+    wait_mode: str = "all",
+    timeout_s: float = 120.0,
+    poll_interval: float = 0.2,
+    include_full_text: bool = False,
+) -> Dict[str, Any]:
+    """Wait on multiple background bridge jobs in a single round-trip (`any` or `all`)."""
+    clean_ids: List[str] = []
+    for raw_id in job_ids or ():
+        jid = str(raw_id or "").strip()
+        if jid and jid not in clean_ids:
+            clean_ids.append(jid)
+    mode = str(wait_mode or "all").strip().lower()
+    if mode not in ("any", "all"):
+        raise ValueError(f"Invalid wait_mode {wait_mode!r}; expected 'any' or 'all'")
+    if not clean_ids:
+        return {
+            "ok": False,
+            "wait_mode": mode,
+            "timed_out": False,
+            "completed_ids": [],
+            "pending_ids": [],
+            "jobs": {},
+            "error": "job_ids must not be empty",
+        }
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    step = max(0.005, min(2.0, float(poll_interval)))
+    snapshots: Dict[str, Dict[str, Any]] = {}
+
+    while True:
+        completed: List[str] = []
+        pending: List[str] = []
+        for jid in clean_ids:
+            rec = get_job(jid, include_result=include_full_text)
+            if rec is None:
+                snapshots[jid] = {"job_id": jid, "status": "not_found"}
+                completed.append(jid)
+                continue
+            st = str(rec.get("status") or "unknown")
+            snapshots[jid] = rec
+            if st in _TERMINAL_JOB_STATUSES:
+                completed.append(jid)
+            else:
+                pending.append(jid)
+
+        done_any = mode == "any" and bool(completed)
+        done_all = mode == "all" and not pending
+        if done_any or done_all:
+            return {
+                "ok": True,
+                "wait_mode": mode,
+                "timed_out": False,
+                "completed_ids": completed,
+                "pending_ids": pending,
+                "jobs": snapshots,
+            }
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return {
+                "ok": True,
+                "wait_mode": mode,
+                "timed_out": True,
+                "completed_ids": completed,
+                "pending_ids": pending,
+                "jobs": snapshots,
+            }
+        time.sleep(min(step, rem))
 
 
 def wait_job(

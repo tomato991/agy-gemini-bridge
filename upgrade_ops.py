@@ -89,7 +89,7 @@ def _run_pre_gate(repo_root: Path) -> Tuple[bool, str]:
         repo_root / "dx_ops.py",
         repo_root / "plugins" / "agy-gemini-bridge" / "scripts" / "mcp_server.py",
         repo_root / "plugins" / "agy-gemini-bridge" / "scripts" / "mcp_shim.py",
-        *(repo_root / n for n in ("bridge.py", "autopilot.py", "guard_ops.py", "web_relay.py") if (repo_root / n).is_file()),
+        *(repo_root / n for n in ("_bridge_util.py", "bridge.py", "autopilot.py", "guard_ops.py", "web_relay.py") if (repo_root / n).is_file()),
     ]
     with tempfile.TemporaryDirectory(prefix="agy_pycompile_") as tmpdir:
         for idx, path in enumerate(targets):

@@ -45,9 +45,12 @@ def _run_git(
     *,
     check: bool = True,
 ) -> subprocess.CompletedProcess:
+    from _bridge_util import non_interactive_subprocess_env
+
     proc = subprocess.run(
         ["git", *args],
         cwd=str(cwd),
+        env=non_interactive_subprocess_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",

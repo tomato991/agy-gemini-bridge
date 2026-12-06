@@ -20,8 +20,7 @@ READ_BUDGET_REASONS = frozenset({
 })
 
 
-def _fmt_int(val: int) -> str:
-    return f"{int(val):,}"
+from _bridge_util import _fmt_int
 
 
 def _fmt_tokens(val: int) -> str:
@@ -48,21 +47,7 @@ def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
     return round(float(d0 + d1), 3)
 
 
-def _parse_iso_epoch(val: Optional[str]) -> Optional[float]:
-    if not val:
-        return None
-    s = str(val).strip()
-    if not s:
-        return None
-    if s.endswith("Z"):
-        s = s[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(s)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
-    return dt.timestamp()
+from _bridge_util import _parse_iso_epoch, classify_task_scenario as _classify_task_scenario
 
 
 def _event_ts_epoch(ev: Dict[str, Any]) -> Optional[float]:
@@ -73,24 +58,6 @@ def _event_ts_epoch(ev: Dict[str, Any]) -> Optional[float]:
             if ep is not None:
                 return ep
     return None
-
-
-def _classify_task_scenario(task: Dict[str, Any]) -> str:
-    scope = str(task.get("input_scope") or "").strip().lower()
-    bundle_tok = int(task.get("bundle_tokens_est") or 0)
-    raw_in = int(task.get("raw_input_tokens_est") or 0)
-    raw_bytes = int(task.get("raw_input_bytes") or 0)
-    note = str(task.get("note") or "").lower()
-    if (
-        bundle_tok > 0
-        or scope in ("bundle", "files", "diff", "github-mcp", "files_and_diff")
-        or "transport=bundle" in note
-        or "transport=github-mcp" in note
-        or (raw_in >= 4000 and raw_bytes >= 12000)
-        or (raw_bytes >= 20000)
-    ):
-        return "large_file_or_diff"
-    return "short_deep_analysis_or_design"
 
 
 def _event_in_window(
@@ -200,18 +167,19 @@ def _summarize_auto_triggers(
         if reason == "override_local_only":
             override_count += 1
         if action in TRIGGER_ACTIONS:
-            total_triggers += 1
-            by_action[action] = by_action.get(action, 0) + 1
-            by_reason[reason] = by_reason.get(reason, 0) + 1
-            triggers_by_day[dstr] = triggers_by_day.get(dstr, 0) + 1
+            w = 1 + max(0, int(dec.get("suppressed_count") or 0))
+            total_triggers += w
+            by_action[action] = by_action.get(action, 0) + w
+            by_reason[reason] = by_reason.get(reason, 0) + w
+            triggers_by_day[dstr] = triggers_by_day.get(dstr, 0) + w
             if bool(dec.get("background_dispatched")):
-                background_dispatched_triggers += 1
+                background_dispatched_triggers += w
             if reason == "everyday_intent_prompt":
-                everyday_triggers += 1
+                everyday_triggers += w
             elif reason == "heavy_intent_prompt":
-                heavy_triggers += 1
+                heavy_triggers += w
             elif reason in READ_BUDGET_REASONS:
-                read_budget_triggers += 1
+                read_budget_triggers += w
             did = str(dec.get("decision_id") or "").strip()
             if did:
                 triggered_decision_ids[did] = dstr

@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 import queue
@@ -126,33 +129,9 @@ class RelayDaemonTimeoutError(RelayDaemonError, web_relay.WebRelayTimeoutError):
         self.timeout_s = int(timeout_s) if timeout_s is not None else None
         self.task_id = str(task_id or "")
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+from _bridge_util import _pid_alive, _utc_now_iso, make_atomic_text_writer as _make_atomic_text_writer
 
-def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-    try:
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(text)
-                fh.flush()
-                os.fsync(fh.fileno())
-        except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
-        os.replace(tmp, path)
-    except Exception:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-        raise
+_atomic_write_text = _make_atomic_text_writer(0o600, fsync=True)
 
 def resolve_socket_path(sock_path: Optional[Union[str, Path]] = None) -> Path:
     """Resolve the relay daemon Unix Domain Socket path."""
@@ -220,16 +199,6 @@ def _make_worker_socket_path(public_sock: Path) -> Path:
     tmp_dir = Path(tempfile.gettempdir())
     return tmp_dir / f"agy-rw-{os.getpid()}-{uuid.uuid4().hex[:8]}.sock"
 
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
 
 def _pid_matches_relay_daemon(pid: int) -> bool:
     """Verify a PID belongs to relay_daemon.py before sending termination signals."""
@@ -1567,6 +1536,7 @@ async function handleRelay(params) {
   const candidates = Array.isArray(params.candidates) && params.candidates.length ? params.candidates : ["4 Neon", "4 Carbon", "4 Hydrogen"];
   const thinking = String(params.thinking || "High");
   const timeoutS = Math.max(15, Number(params.timeout) || 240);
+  const retryTimeoutS = timeoutS < 300 ? 300 : (timeoutS < 900 ? Math.min(900, Math.ceil((timeoutS + 120) / 60) * 60) : timeoutS);
   const uploadTimeoutS = Math.max(5, Number(params.upload_timeout) || 30);
   const uploadStallFastFailS = Math.max(0.5, Number(params.upload_stall_fast_fail_s) || 12);
   const debugUpload = Boolean(params.debug_upload);
@@ -1734,7 +1704,7 @@ async function handleRelay(params) {
           error:
             "Timed out mid-stream while Gemini was still generating (" +
             taskId +
-            "). Retry with --timeout 300; chat_url=" +
+            "). Retry with --timeout " + retryTimeoutS + "; chat_url=" +
             (chatUrl || "<unavailable>") +
             ". If Web Gemini finished in Chrome, recover via `agy-bridge pull-doc --task-id " +
             taskId +
@@ -1775,7 +1745,7 @@ async function handleRelay(params) {
           error:
             "Timed out waiting for Gemini response via warm pool (" +
             taskId +
-            "). Retry with --timeout 300; chat_url=" +
+            "). Retry with --timeout " + retryTimeoutS + "; chat_url=" +
             (chatUrl || "<unavailable>") +
             ". Recover via `agy-bridge pull-doc --task-id " +
             taskId +

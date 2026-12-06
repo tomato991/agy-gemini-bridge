@@ -483,6 +483,7 @@ class HotMcpAndUpgradeTests(unittest.TestCase):
             "web_relay.py",
             "analytics.py",
             "pool_router.py",
+            "_bridge_util.py",
             "plugins/agy-gemini-bridge/scripts/mcp_server.py",
             "plugins/agy-gemini-bridge/scripts/mcp_shim.py",
         ):

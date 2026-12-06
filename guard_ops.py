@@ -54,8 +54,7 @@ class GuardOpsError(Exception):
     """Controlled operational error raised by guard_ops commands."""
 
 
-def _home_dir() -> Path:
-    return Path(os.path.expanduser("~"))
+from _bridge_util import _home_dir
 
 
 def guard_config_path() -> Path:
