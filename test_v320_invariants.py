@@ -457,6 +457,12 @@ def test_inv_single_definition_core_helpers() -> None:
         "_parse_proc_stat_entry",
         "_parse_proc_cmdline_conversation",
         "_resolve_agy_ancestor_identity",
+        "_utc_now_iso",
+        "_local_today_str",
+        "_loopback_opener",
+        "_playwright_available",
+        "_rotate_funnel_if_needed",
+        "_fmt_int",
     }
     skip = {".git", "__pycache__", "bridge_work", "telemetry", ".pytest_cache"}
     owners: dict[str, list[str]] = {k: [] for k in guarded}
@@ -660,3 +666,170 @@ def test_inv_stderr_ring_buffer_and_llms_txt() -> None:
     raw_bytes = llms_path.read_bytes()
     assert 100 <= len(raw_bytes) <= 4096
     assert b"agy-gemini-bridge" in raw_bytes
+
+
+# ---------------------------------------------------------------------------
+# Round 4 Packaging, Discovery, Cross-Platform & Lossless Counting Invariants
+# ---------------------------------------------------------------------------
+def test_inv_pyproject_py_modules_complete() -> None:
+    """Every root-level prod .py module must be listed in pyproject.toml py-modules."""
+    import re as _re
+
+    pp_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    sec_start = pp_text.find("py-modules")
+    assert sec_start >= 0, "pyproject.toml missing [tool.setuptools] py-modules"
+    bracket_start = pp_text.find("[", sec_start)
+    bracket_end = pp_text.find("]", bracket_start)
+    assert bracket_start >= 0 and bracket_end > bracket_start
+    declared = set(_re.findall(r'"([A-Za-z0-9_]+)"', pp_text[bracket_start:bracket_end]))
+    root_mods = {
+        p.stem
+        for p in REPO_ROOT.glob("*.py")
+        if not p.name.startswith("test_") and p.name not in ("conftest.py", "__init__.py")
+    }
+    missing = sorted(root_mods - declared)
+    assert not missing, f"Root prod modules missing from pyproject.toml py-modules: {missing}"
+
+
+def test_inv_registry_discovery_manifests_valid() -> None:
+    """Discovery/packaging manifests exist, parse cleanly, and remain ASCII-only."""
+    server_json = json.loads((REPO_ROOT / "server.json").read_text(encoding="utf-8"))
+    assert server_json.get("name") == "io.github.tomato991/agy-gemini-bridge"
+    assert isinstance(server_json.get("packages"), list) and server_json["packages"]
+    assert server_json.get("version")
+
+    glama_json = json.loads((REPO_ROOT / "glama.json").read_text(encoding="utf-8"))
+    assert isinstance(glama_json.get("maintainers"), list) and glama_json["maintainers"]
+
+    for rel in ("smithery.yaml", "Dockerfile", "install.ps1", "llms.txt"):
+        p = REPO_ROOT / rel
+        assert p.is_file(), f"Missing manifest: {rel}"
+        raw = p.read_text(encoding="utf-8")
+        assert len(raw.strip()) >= 40
+        assert all(ord(ch) < 128 for ch in raw), f"Non-ASCII character in {rel}"
+
+
+def test_inv_windows_no_fcntl_import_and_lock_fallback() -> None:
+    """Core modules import cleanly and locking degrades safely when POSIX fcntl is absent."""
+    probe = r"""
+import importlib, pathlib, sys, tempfile
+sys.modules["fcntl"] = None
+sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, str(pathlib.Path(sys.argv[1]) / "plugins/agy-gemini-bridge/scripts"))
+for mod_name in (
+    "_bridge_util",
+    "pool_router",
+    "usage_report",
+    "analytics",
+    "autopilot",
+    "fast_cli",
+    "dx_ops",
+    "guard_ops",
+    "bridge",
+    "relay_daemon",
+    "agy_guard",
+):
+    importlib.import_module(mod_name)
+import _bridge_util
+with tempfile.TemporaryDirectory() as td:
+    fp = pathlib.Path(td) / "funnel.jsonl"
+    assert _bridge_util._is_flock_held(pathlib.Path(td) / "x.lock") is False
+    c1 = _bridge_util.append_jsonl_coalesced(
+        fp,
+        {"ts": "2026-12-06T05:00:00Z", "ts_epoch": 1000.0, "action": "would_deny", "reason": "cumulative_budget_reached", "session_hash": "s1"},
+        coalesce_key=("would_deny", "cumulative_budget_reached", "s1"),
+        window_s=60.0,
+    )
+    c2 = _bridge_util.append_jsonl_coalesced(
+        fp,
+        {"ts": "2026-12-06T05:00:05Z", "ts_epoch": 1005.0, "action": "would_deny", "reason": "cumulative_budget_reached", "session_hash": "s1"},
+        coalesce_key=("would_deny", "cumulative_budget_reached", "s1"),
+        window_s=60.0,
+    )
+    assert c1 is False and c2 is True
+print("WIN_NO_FCNTL_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(REPO_ROOT)],
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "WIN_NO_FCNTL_OK" in proc.stdout
+
+
+def test_prop_usage_report_conserves_coalesced_suppressed_count() -> None:
+    """usage_report trigger totals remain identical before and after lossless funnel compaction."""
+    import _bridge_util
+    import usage_report
+
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td) / "telemetry"
+        bw = Path(td) / "bridge_work"
+        tdir.mkdir()
+        bw.mkdir()
+        funnel = tdir / "guard_funnel.jsonl"
+        rows = []
+        for i in range(18):
+            reason = "cumulative_budget_reached" if i % 3 else "large_file_budget_reached"
+            rows.append({
+                "schema_version": 2,
+                "ts": f"2026-12-06T05:00:{i:02d}Z",
+                "ts_utc": f"2026-12-06T05:00:{i:02d}Z",
+                "date_local": "2026-12-06",
+                "event": "guard_decision",
+                "event_type": "guard_decision",
+                "action": "would_deny",
+                "reason": reason,
+                "session_hash": "sess_conserve",
+                "episode_id": 1,
+                "decision_id": f"dec_{i}",
+                "synthetic": False,
+            })
+        funnel.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+        before = usage_report.build_usage_report(tdir, days=0)["auto_triggers"]
+        gc_res = _bridge_util.gc_bridge_storage(
+            bw, archive_days=7, compact_telemetry=True, telemetry_dir=tdir, dry_run=False
+        )
+        assert gc_res["telemetry"]["rows_after"] < gc_res["telemetry"]["rows_before"]
+        after = usage_report.build_usage_report(tdir, days=0)["auto_triggers"]
+
+        assert after["total_triggers"] == before["total_triggers"] == 18
+        assert after["read_budget_triggers"] == before["read_budget_triggers"] == 18
+        assert after["by_action"]["would_deny"] == before["by_action"]["would_deny"] == 18
+        assert after["by_reason"] == before["by_reason"]
+
+
+def test_inv_fast_cli_gc_skips_heavy_bridge_import() -> None:
+    """fast_cli executes `gc --dry-run` cleanly without importing monolithic bridge.py."""
+    probe = r"""
+import json, sys, tempfile
+sys.path.insert(0, sys.argv[1])
+import fast_cli
+with tempfile.TemporaryDirectory() as td:
+    rc = fast_cli.main(["gc", "--dry-run", "--bridge-root", td])
+    assert rc == 0
+    assert "bridge" not in sys.modules, "fast_cli gc eagerly imported bridge.py"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(REPO_ROOT)],
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    parsed = json.loads(proc.stdout)
+    assert parsed["command"] == "gc" and parsed["dry_run"] is True
+
+
+def test_inv_devtools_candidates_cross_platform() -> None:
+    """_devtools_active_port_candidates handles darwin, linux, and win32 cleanly."""
+    import _bridge_util
+
+    with mock.patch.dict(os.environ, {"AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT": "", "LOCALAPPDATA": "C:\\Users\\dev\\AppData\\Local"}):
+        for plat, needle in (("darwin", "Application Support"), ("win32", "User Data"), ("linux", ".config")):
+            with mock.patch.object(_bridge_util.sys, "platform", plat):
+                cands = _bridge_util._devtools_active_port_candidates()
+                assert cands and any(needle in c for c in cands), (plat, cands)

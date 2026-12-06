@@ -63,8 +63,7 @@ class DxOpsError(Exception):
     """Controlled error raised by dx_ops setup/doctor workflows."""
 
 
-def _home_dir() -> Path:
-    return Path(os.path.expanduser("~"))
+from _bridge_util import _home_dir
 
 
 def _resolve_repo_root(repo_root: Optional[Path] = None) -> Path:

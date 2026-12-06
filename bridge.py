@@ -16,7 +16,10 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
-import fcntl
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import fnmatch
 import hashlib
 import importlib
@@ -308,11 +311,14 @@ def _effective_no_launch_from_policy() -> bool:
     return False
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-from _bridge_util import _atomic_write_json, _atomic_write_text
+from _bridge_util import (
+    _atomic_write_json,
+    _atomic_write_text,
+    _loopback_opener,
+    _playwright_available,
+    _utc_now_iso,
+    gc_bridge_storage,
+)
 
 
 def _read_json(path: Path, default: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -999,9 +1005,6 @@ def _parse_inbox_meta(inbox_text: str) -> Dict[str, Any]:
         return {}
 
 
-def _loopback_opener() -> urllib.request.OpenerDirector:
-    """Build urllib opener bypassing http_proxy/https_proxy for localhost calls."""
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _discover_cdp_status(
@@ -1108,12 +1111,6 @@ def _is_local_llm_reachable(llm_url: str, timeout: float = 2.0) -> bool:
         return False
 
 
-def _playwright_available() -> bool:
-    try:
-        import playwright.sync_api  # noqa: F401
-        return True
-    except ImportError:
-        return False
 
 
 def _try_copy_clipboard(text: str) -> Tuple[bool, str]:
@@ -3140,136 +3137,6 @@ def _telemetry_extra_kwargs(
             except (TypeError, ValueError):
                 pass
     return extra
-
-
-def gc_bridge_storage(
-    bridge_root: Path,
-    *,
-    archive_days: float = 7.0,
-    compact_telemetry: bool = False,
-    telemetry_dir: Optional[Path] = None,
-    dry_run: bool = False,
-    min_compress_bytes: int = 1024,
-) -> Dict[str, Any]:
-    """Losslessly gzip-compress aged 03_ARCHIVE files and optionally coalesce telemetry spam.
-
-    Strictly protects active directories (`01_INBOX`, `02_OUTBOX`, `06_GEM_SLOTS`).
-    Every compressed file is written to a temp path, SHA-256 verified against the source,
-    atomically replaced, and only then is the uncompressed source removed.
-    """
-    import gzip as _gzip
-
-    incompressible_exts = frozenset({
-        ".gz", ".bz2", ".xz", ".zst", ".zip", ".7z",
-        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif",
-        ".mp4", ".mov", ".webm", ".mp3", ".pdf", ".woff2",
-    })
-    root = Path(bridge_root).resolve()
-    archive_root = root / "03_ARCHIVE"
-    cutoff_ts = time.time() - max(0.0, float(archive_days)) * 86400.0
-    compressed_files = 0
-    skipped_files = 0
-    skipped_incompressible = 0
-    bytes_before = 0
-    bytes_after = 0
-
-    if archive_root.is_dir():
-        for p in sorted(archive_root.rglob("*")):
-            if not p.is_file() or p.name.endswith(".tmp"):
-                continue
-            if p.suffix.lower() in incompressible_exts:
-                skipped_incompressible += 1
-                continue
-            try:
-                st = p.stat()
-            except OSError:
-                continue
-            if st.st_mtime > cutoff_ts or st.st_size < min_compress_bytes:
-                skipped_files += 1
-                continue
-            raw = p.read_bytes()
-            gz_bytes = _gzip.compress(raw, compresslevel=9)
-            if len(gz_bytes) >= len(raw):
-                skipped_incompressible += 1
-                continue
-            bytes_before += st.st_size
-            if dry_run:
-                compressed_files += 1
-                bytes_after += len(gz_bytes)
-                continue
-            src_sha = hashlib.sha256(raw).hexdigest()
-            if hashlib.sha256(_gzip.decompress(gz_bytes)).hexdigest() != src_sha:
-                raise BridgeError(f"gc integrity mismatch for {p}")
-            gz_target = Path(str(p) + ".gz")
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{gz_target.name}.", suffix=".tmp", dir=str(p.parent))
-            try:
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(gz_bytes)
-                    fh.flush()
-                os.replace(tmp_name, gz_target)
-                os.utime(gz_target, (st.st_atime, st.st_mtime))
-            except BaseException:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
-            p.unlink()
-            compressed_files += 1
-            bytes_after += len(gz_bytes)
-
-    telemetry_stats: Dict[str, Any] = {"compacted": False, "rows_before": 0, "rows_after": 0, "bytes_before": 0, "bytes_after": 0}
-    if compact_telemetry:
-        tdir = Path(telemetry_dir) if telemetry_dir is not None else (root.parent / "telemetry")
-        funnel_path = tdir / "guard_funnel.jsonl"
-        if funnel_path.is_file():
-            from _bridge_util import _parse_iso_epoch, iter_jsonl
-
-            t_before = funnel_path.stat().st_size
-            telemetry_stats["bytes_before"] = t_before
-            out_rows: List[Dict[str, Any]] = []
-            last_idx_by_key: Dict[Tuple[Any, ...], Tuple[int, float]] = {}
-            rows_before = 0
-            for obj in iter_jsonl(funnel_path):
-                rows_before += 1
-                if obj.get("action") == "would_deny" and obj.get("reason"):
-                    k = ("would_deny", obj.get("reason"), obj.get("session_hash"), obj.get("event_type"))
-                    ep = _parse_iso_epoch(obj.get("ts") or obj.get("ts_utc")) or 0.0
-                    prev = last_idx_by_key.get(k)
-                    if prev is not None and 0.0 <= (ep - prev[1]) <= 300.0:
-                        target_row = out_rows[prev[0]]
-                        add_n = 1 + int(obj.get("suppressed_count") or 0)
-                        target_row["suppressed_count"] = int(target_row.get("suppressed_count") or 0) + add_n
-                        target_row["last_seen_ts"] = obj.get("last_seen_ts") or obj.get("ts") or obj.get("ts_utc")
-                        continue
-                    last_idx_by_key[k] = (len(out_rows), ep)
-                out_rows.append(obj)
-            encoded = "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in out_rows)
-            enc_bytes = len(encoded.encode("utf-8"))
-            telemetry_stats.update({
-                "compacted": True,
-                "rows_before": rows_before,
-                "rows_after": len(out_rows),
-                "bytes_after": enc_bytes,
-                "bytes_saved": max(0, t_before - enc_bytes),
-            })
-            if not dry_run and enc_bytes < t_before:
-                _atomic_write_text(funnel_path, encoded)
-
-    return {
-        "status": "OK",
-        "command": "gc",
-        "dry_run": bool(dry_run),
-        "archive_days": float(archive_days),
-        "compressed_files": compressed_files,
-        "skipped_files": skipped_files,
-        "skipped_incompressible": skipped_incompressible,
-        "bytes_before": bytes_before,
-        "bytes_after": bytes_after,
-        "bytes_saved": max(0, bytes_before - bytes_after),
-        "compression_ratio": round(bytes_before / max(1, bytes_after), 2) if bytes_before > 0 else 1.0,
-        "telemetry": telemetry_stats,
-    }
 
 
 def _compact_reingest_if_needed(
@@ -7146,7 +7013,7 @@ def cmd_lint(args: argparse.Namespace) -> Any:
 
 
 def cmd_gc(args: argparse.Namespace) -> Dict[str, Any]:
-    root = _resolve_bridge_root(getattr(args, "bridge_root", None))
+    root = resolve_bridge_root(getattr(args, "bridge_root", None))
     return gc_bridge_storage(
         root,
         archive_days=float(getattr(args, "archive_days", 7.0)),

@@ -1,0 +1,20 @@
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      AGY_GEMINI_BRIDGE_ROOT:
+        type: string
+        description: Optional custom bridge_work directory path.
+      AGY_BRIDGE_BROWSER_POLICY:
+        type: string
+        description: Browser reuse policy (existing-only, existing-first, warm-pool).
+  commandFunction: |-
+    (config) => ({
+      command: "python3",
+      args: ["-B", "plugins/agy-gemini-bridge/scripts/mcp_server.py"],
+      env: {
+        ...(config.AGY_GEMINI_BRIDGE_ROOT ? { AGY_GEMINI_BRIDGE_ROOT: config.AGY_GEMINI_BRIDGE_ROOT } : {}),
+        ...(config.AGY_BRIDGE_BROWSER_POLICY ? { AGY_BRIDGE_BROWSER_POLICY: config.AGY_BRIDGE_BROWSER_POLICY } : {})
+      }
+    })

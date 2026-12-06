@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 import queue
@@ -125,10 +128,7 @@ class RelayDaemonTimeoutError(RelayDaemonError, web_relay.WebRelayTimeoutError):
         self.timeout_s = int(timeout_s) if timeout_s is not None else None
         self.task_id = str(task_id or "")
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-from _bridge_util import _pid_alive, make_atomic_text_writer as _make_atomic_text_writer
+from _bridge_util import _pid_alive, _utc_now_iso, make_atomic_text_writer as _make_atomic_text_writer
 
 _atomic_write_text = _make_atomic_text_writer(0o600, fsync=True)
 

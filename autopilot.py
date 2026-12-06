@@ -374,12 +374,7 @@ _INLINE_SECRET_RE = re.compile(
 )
 
 
-def _utc_now_iso() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-
-def _home_dir() -> Path:
-    return Path(os.path.expanduser("~"))
+from _bridge_util import _ensure_secure_dir, _home_dir, _utc_now_iso
 
 
 def _repo_root() -> Path:
@@ -401,12 +396,6 @@ def jobs_dir() -> Path:
     return cache_root_dir() / "jobs"
 
 
-def _ensure_secure_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
 
 
 import functools as _functools
@@ -1997,9 +1986,6 @@ def are_all_browser_slots_busy(
     return all_busy or (eff_heavy and heavy_all_busy)
 
 
-def _reread_job_record(path: Path) -> Optional[Dict[str, Any]]:
-    """Re-read the freshest job record from disk; None if missing/corrupt."""
-    return _read_job_file(path)
 
 
 def _reconcile_job_liveness(job: Dict[str, Any], path: Path) -> Dict[str, Any]:

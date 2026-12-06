@@ -263,6 +263,12 @@ def _check_fast_import_hygiene(repo_root: Path) -> Dict[str, Any]:
             "_parse_proc_stat_entry",
             "_parse_proc_cmdline_conversation",
             "_resolve_agy_ancestor_identity",
+            "_utc_now_iso",
+            "_local_today_str",
+            "_loopback_opener",
+            "_playwright_available",
+            "_rotate_funnel_if_needed",
+            "_fmt_int",
         })
         skip_parts = {".git", "__pycache__", "bridge_work", "telemetry", ".pytest_cache"}
         owners: Dict[str, List[str]] = {name: [] for name in canonical_helpers}
@@ -282,6 +288,25 @@ def _check_fast_import_hygiene(repo_root: Path) -> Dict[str, Any]:
         for fn_name, files in sorted(owners.items()):
             if len(files) > 1 or (len(files) == 1 and files[0] != "_bridge_util.py"):
                 failures.append(f"fast_import_hygiene: duplicate/misplaced helper {fn_name} in {files}")
+
+    # Enforce pyproject.toml py-modules lists every root-level prod .py module
+    pp_path = repo_root / "pyproject.toml"
+    if pp_path.is_file():
+        pp_txt = pp_path.read_text(encoding="utf-8", errors="replace")
+        sec = pp_txt.find("py-modules")
+        if sec >= 0:
+            lb = pp_txt.find("[", sec)
+            rb = pp_txt.find("]", lb)
+            if lb >= 0 and rb > lb:
+                declared = set(re.findall(r'"([A-Za-z0-9_]+)"', pp_txt[lb:rb]))
+                root_mods = {
+                    p.stem
+                    for p in repo_root.glob("*.py")
+                    if not p.name.startswith("test_") and p.name not in ("conftest.py", "__init__.py")
+                }
+                missing_mods = sorted(root_mods - declared)
+                if missing_mods:
+                    failures.append(f"fast_import_hygiene: pyproject.toml py-modules missing {missing_mods}")
 
     return {"name": "fast_import_hygiene", "ok": not failures, "details": details, "failures": failures}
 

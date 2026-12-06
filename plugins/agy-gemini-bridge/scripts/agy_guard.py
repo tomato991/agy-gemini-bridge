@@ -26,7 +26,10 @@ if __name__ == "__main__" and len(sys.argv) == 1 and not any(
     except Exception:
         pass
 
-import fcntl
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
 import re
@@ -553,12 +556,20 @@ _HOST_PATH_RE = _LazyRegex(
 _DEVTOOLS_WS_RE = _LazyRegex(r"^/devtools/browser/[A-Za-z0-9._-]+$")
 
 
-def _utc_now_iso() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-
-def _local_today_str() -> str:
-    return time.strftime("%Y-%m-%d", time.localtime())
+_GUARD_ROOT_EARLY = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+if _GUARD_ROOT_EARLY not in sys.path:
+    sys.path.insert(0, _GUARD_ROOT_EARLY)
+from _bridge_util import (  # noqa: E402
+    _devtools_active_port_candidates,
+    _ensure_secure_dir,
+    _local_today_str,
+    _resolve_funnel_max_archives as _funnel_max_archives,
+    _resolve_funnel_max_bytes as _funnel_max_bytes,
+    _rotate_funnel_if_needed,
+    _utc_now_iso,
+    flock_exclusive as _flock_ex,
+    flock_unlock as _flock_un,
+)
 
 
 def _sanitize_text(text: str) -> str:
@@ -1006,12 +1017,6 @@ def _is_exempt() -> bool:
     return False
 
 
-def _ensure_secure_dir(path: str) -> None:
-    os.makedirs(path, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
 
 
 def _opportunistic_cleanup(now: float) -> None:
@@ -1517,53 +1522,6 @@ def _is_synthetic(payload: Optional[Dict[str, Any]] = None) -> bool:
     return False
 
 
-def _funnel_max_bytes() -> int:
-    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_BYTES", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val > 0:
-                return val
-        except ValueError:
-            pass
-    return DEFAULT_FUNNEL_MAX_BYTES
-
-
-def _funnel_max_archives() -> int:
-    raw = os.environ.get("AGY_GUARD_FUNNEL_MAX_ARCHIVES", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val >= 1:
-                return val
-        except ValueError:
-            pass
-    return DEFAULT_FUNNEL_MAX_ARCHIVES
-
-
-def _rotate_funnel_if_needed(
-    telem_path: str,
-    max_bytes: int,
-    max_archives: Optional[int] = None,
-) -> None:
-    try:
-        current_size = os.path.getsize(telem_path)
-    except FileNotFoundError:
-        return
-    if current_size < max_bytes:
-        return
-
-    keep_archives = max_archives if max_archives is not None else _funnel_max_archives()
-    oldest = f"{telem_path}.{keep_archives}"
-    if os.path.lexists(oldest):
-        os.unlink(oldest)
-    for idx in range(keep_archives - 1, 0, -1):
-        src = f"{telem_path}.{idx}"
-        dst = f"{telem_path}.{idx + 1}"
-        if os.path.lexists(src):
-            os.replace(src, dst)
-    if os.path.lexists(telem_path):
-        os.replace(telem_path, f"{telem_path}.1")
 
 
 def _record_funnel_event(
@@ -1681,40 +1639,6 @@ def _record_funnel_event(
 
 
 
-def _devtools_active_port_candidates() -> List[str]:
-    override = os.environ.get("AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT", "").strip()
-    if override:
-        return [os.path.expanduser(override)]
-    home = _home_dir()
-    if sys.platform == "darwin":
-        app_support = os.path.join(home, "Library", "Application Support")
-        return [
-            os.path.join(app_support, "Google", "Chrome", "DevToolsActivePort"),
-            os.path.join(app_support, "Google", "Chrome Canary", "DevToolsActivePort"),
-            os.path.join(app_support, "Google", "Chrome Beta", "DevToolsActivePort"),
-            os.path.join(app_support, "Chromium", "DevToolsActivePort"),
-            os.path.join(app_support, "BraveSoftware", "Brave-Browser", "DevToolsActivePort"),
-        ]
-    cfg = os.path.join(home, ".config")
-    cands = [
-        os.path.join(cfg, "google-chrome", "DevToolsActivePort"),
-        os.path.join(cfg, "google-chrome-beta", "DevToolsActivePort"),
-        os.path.join(cfg, "google-chrome-unstable", "DevToolsActivePort"),
-        os.path.join(cfg, "chromium", "DevToolsActivePort"),
-        os.path.join(home, "snap", "chromium", "common", "chromium", "DevToolsActivePort"),
-        os.path.join(cfg, "BraveSoftware", "Brave-Browser", "DevToolsActivePort"),
-    ]
-    if os.path.isdir("/mnt/c/Users"):
-        import glob
-
-        cands.extend(
-            sorted(
-                glob.glob(
-                    "/mnt/c/Users/*/AppData/Local/Google/Chrome/User Data/DevToolsActivePort"
-                )
-            )
-        )
-    return cands
 
 
 def _parse_devtools_active_port_file(target: str) -> Dict[str, Any]:
@@ -3010,8 +2934,6 @@ def classify_prompt_intent(
     )
 
 
-def _has_unnegated_heavy_intent(text: str) -> bool:
-    return bool(classify_prompt_intent(text)["would_nudge"])
 
 
 def _is_bridge_self_debug(text: str) -> bool:
@@ -3864,11 +3786,6 @@ def _extract_read_requests_detailed(
     return requests, parse_issues
 
 
-def _extract_read_requests(
-    tool_name: str, args: Dict[str, Any], cwd: str
-) -> List[Tuple[str, Optional[int]]]:
-    requests, _ = _extract_read_requests_detailed(tool_name, args, cwd)
-    return [(req["norm_path"], req["width"]) for req in requests]
 
 
 _ENV_ASSIGN_RE = _LazyRegex(r"^[A-Za-z_][A-Za-z0-9_]*=.*")

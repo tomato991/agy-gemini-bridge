@@ -291,14 +291,6 @@ def _are_all_browser_slots_busy(
     return False
 
 
-def _is_browser_harness_lock_busy(
-    autopilot_mod: Any,
-    b_root: Path,
-    *,
-    is_heavy: bool = False,
-) -> bool:
-    """Backward-compatible wrapper checking multi-slot availability via _are_all_browser_slots_busy."""
-    return _are_all_browser_slots_busy(autopilot_mod, b_root, is_heavy=is_heavy)
 
 
 def _ensure_payload_chat_url(
