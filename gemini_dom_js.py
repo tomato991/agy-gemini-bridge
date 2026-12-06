@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Clean-room MIT ES2020 DOM primitives for Gemini Web Composer Send/Stop controls."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any, Dict, Optional, Sequence, Tuple
+
+SCOPED_SEND_SELECTORS: Tuple[str, ...] = (
+    'input-area-v2 button[data-test-id="send-button"]',
+    '.input-area-container button[data-test-id="send-button"]',
+    '[data-test-id="input-area"] button[data-test-id="send-button"]',
+    'rich-textarea ~ * button[data-test-id="send-button"]',
+    'form button[data-test-id="send-button"]',
+    'input-area-v2 button.send-button',
+    '.input-area-container button.send-button',
+    '[data-test-id="input-area"] button.send-button',
+    'form button.send-button',
+    'input-area-v2 button[aria-label*="Send message" i]',
+    '.input-area-container button[aria-label*="Send message" i]',
+    '[data-test-id="input-area"] button[aria-label*="Send" i]',
+    'form button[aria-label*="Send" i]',
+)
+
+SCOPED_STOP_SELECTORS: Tuple[str, ...] = (
+    'input-area-v2 button[data-test-id="stop-button"]',
+    '.input-area-container button[data-test-id="stop-button"]',
+    '[data-test-id="input-area"] button[data-test-id="stop-button"]',
+    'form button[data-test-id="stop-button"]',
+    'input-area-v2 .stop-generating-button',
+    '.input-area-container .stop-generating-button',
+    '[data-test-id="input-area"] .stop-generating-button',
+    'form .stop-generating-button',
+    'input-area-v2 button[aria-label*="Stop" i]',
+    '.input-area-container button[aria-label*="Stop" i]',
+    '[data-test-id="input-area"] button[aria-label*="Stop" i]',
+    'form button[aria-label*="Stop" i]',
+)
+
+_SHARED_STOP_CORE_JS = r"""
+  const EDITOR_SELECTORS = [
+    'rich-textarea [contenteditable="true"]',
+    'div.ql-editor[contenteditable="true"]',
+    'div[contenteditable="true"][role="textbox"]',
+    'textarea'
+  ];
+  const BARRIER_SEL = 'main, chat-window, [role="main"], body, html, nav, aside, bard-sidenav, conversation-list, [class*="sidenav"], [class*="sidebar"]';
+  const SIDEBAR_SEL = 'nav, aside, bard-sidenav, conversation-list, [class*="sidenav"], [class*="sidebar"]';
+  const PREFERRED_COMPOSER_SEL = 'input-area-v2, .input-area-container, [data-test-id="input-area"], form';
+  const FALLBACK_COMPOSER_SEL = 'input-area-v2, .input-area-container, [data-test-id="input-area"], rich-textarea, form';
+  const STRUCTURAL_STOP_SEL = '[data-test-id="stop-button"], .stop-generating-button';
+  const MORE_OPTIONS_RE = /more\s*options|\u66f4\u591a\u9009\u9879|\u66f4\u591a\u9078\u9805/i;
+  const STOP_LABEL_RE = /\b(stop|cancel)\b|\u505c\u6b62|\u4e2d\u6b62/i;
+
+  function isButtonEnabled(el) {
+    if (!el || el.isConnected === false) return false;
+    if (el.disabled === true) return false;
+    if (el.hasAttribute && el.hasAttribute("disabled")) return false;
+    if (el.getAttribute && String(el.getAttribute("aria-disabled") || "").trim().toLowerCase() === "true") {
+      return false;
+    }
+    if (el.classList && (el.classList.contains("disabled") || el.classList.contains("mat-mdc-button-disabled"))) {
+      return false;
+    }
+    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (!r || r.width <= 0 || r.height <= 0) return false;
+    const st = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+    if (st) {
+      if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0" || st.pointerEvents === "none") {
+        return false;
+      }
+    }
+    if (el.style && el.style.pointerEvents === "none") return false;
+    return true;
+  }
+
+  function isVisibleElement(el) {
+    if (!el || el.isConnected === false) return false;
+    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (!r || r.width <= 0 || r.height <= 0) return false;
+    const st = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+    if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+    return true;
+  }
+
+  function isBarrierNode(node) {
+    if (!node) return true;
+    const tag = String(node.tagName || "").toUpperCase();
+    if (tag === "MAIN" || tag === "BODY" || tag === "HTML" || tag === "NAV" || tag === "ASIDE" || tag === "BARD-SIDENAV") {
+      return true;
+    }
+    if (node.matches && node.matches(BARRIER_SEL)) return true;
+    if (node.querySelector && node.querySelector("model-response, user-query")) return true;
+    return false;
+  }
+
+  function findActiveEditor() {
+    for (const sel of EDITOR_SELECTORS) {
+      const nodes = document.querySelectorAll(sel);
+      for (const el of nodes) {
+        if (el.closest && el.closest(SIDEBAR_SEL)) continue;
+        if (isVisibleElement(el)) return el;
+      }
+    }
+    return null;
+  }
+
+  function resolveComposerRoot(editor) {
+    if (!editor || editor.isConnected === false) return null;
+    if (editor.closest && editor.closest(SIDEBAR_SEL)) return null;
+    let lowestWithBtn = null;
+    let cur = editor.parentElement;
+    for (let hop = 0; cur && hop < 6; hop += 1, cur = cur.parentElement) {
+      if (isBarrierNode(cur)) break;
+      if (cur.matches && cur.matches(PREFERRED_COMPOSER_SEL)) return cur;
+      if (!lowestWithBtn && cur.querySelector && cur.querySelector('button, [role="button"]')) {
+        lowestWithBtn = cur;
+      }
+    }
+    return lowestWithBtn;
+  }
+
+  function attrBlob(el) {
+    if (!el) return "";
+    const parts = [];
+    if (el.getAttribute) {
+      for (const a of ["aria-label", "mattooltip", "data-tooltip", "title"]) {
+        const v = el.getAttribute(a);
+        if (v) parts.push(String(v).trim());
+      }
+    }
+    return parts.join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function btnLabelBlob(el) {
+    if (!el) return "";
+    const parts = [];
+    const attrs = attrBlob(el);
+    if (attrs) parts.push(attrs);
+    const txt = (el.innerText !== undefined ? el.innerText : el.textContent) || "";
+    if (String(txt).trim()) parts.push(String(txt).trim());
+    return parts.join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function inSidebar(el) {
+    return Boolean(el && el.closest && el.closest(SIDEBAR_SEL));
+  }
+
+  function collectScopedStopCandidates(root) {
+    if (root) {
+      if (inSidebar(root)) return [];
+      return Array.from(root.querySelectorAll('button, [role="button"], ' + STRUCTURAL_STOP_SEL));
+    }
+    const out = [];
+    const seen = new Set();
+    for (const container of document.querySelectorAll(FALLBACK_COMPOSER_SEL)) {
+      if (inSidebar(container)) continue;
+      if (container.querySelector && container.querySelector("model-response, user-query")) continue;
+      for (const el of container.querySelectorAll('button, [role="button"], ' + STRUCTURAL_STOP_SEL)) {
+        if (!seen.has(el)) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+    }
+    return out;
+  }
+
+  function findStopButton(root) {
+    const scope = root || resolveComposerRoot(findActiveEditor());
+    const candidates = collectScopedStopCandidates(scope);
+    for (const el of candidates) {
+      if (inSidebar(el)) continue;
+      if (!isButtonEnabled(el)) continue;
+      const fullBlob = btnLabelBlob(el);
+      if (MORE_OPTIONS_RE.test(fullBlob)) continue;
+      if (el.matches && el.matches(STRUCTURAL_STOP_SEL)) return el;
+      const stopAttrs = attrBlob(el);
+      if (stopAttrs && !MORE_OPTIONS_RE.test(stopAttrs) && STOP_LABEL_RE.test(stopAttrs)) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function clickStopButton(root) {
+    const btn = findStopButton(root);
+    if (!btn) return false;
+    btn.click();
+    return true;
+  }
+
+  function isStopActive(root) {
+    return findStopButton(root) !== null;
+  }
+"""
+
+STOP_CONTROLS_JS = (
+    "() => {\n"
+    + _SHARED_STOP_CORE_JS
+    + """
+  return {
+    isButtonEnabled,
+    resolveComposerRoot,
+    findActiveEditor,
+    findStopButton,
+    clickStopButton,
+    isStopActive
+  };
+}
+"""
+)
+
+_SEND_EXTRAS_JS = r"""
+  const STRUCTURAL_SEND_SEL = 'button.send-button, [data-test-id="send-button"], button[data-node-type="send-button"]';
+  // Matches Send message / submit labels while excluding non-send UI controls.
+  const POSITIVE_SEND_RE = /(?:send message|\bsend\b|\bsubmit\b|\u53d1\u9001|\u63d0\u4ea4|\u50b3\u9001|\u9001\u51fa|\u9001\u4fe1|\ubcf4\ub0b4\uae30|\uc804\uc1a1|\benviar\b|\benvoyer\b|\bsenden\b)/i;
+  const NEGATIVE_SEND_BTN_RE = new RegExp(
+    [
+      "feedback",
+      "more\\s*options",
+      "\\bstop\\b",
+      "\\bpause\\b",
+      "\\bcancel\\b",
+      "\\babort\\b",
+      "\\bmic(?:rophone)?\\b",
+      "\\bvoice\\b",
+      "dictat",
+      "attach",
+      "upload",
+      "\\bfiles?\\b",
+      "\\bimage\\b",
+      "\\bphoto\\b",
+      "\\bcamera\\b",
+      "\\bmenu\\b",
+      "\\bsettings?\\b",
+      "\\bmodel\\b",
+      "\\bcanvas\\b",
+      "\\bresearch\\b",
+      "\\bdelete\\b",
+      "\\bclear\\b",
+      "\\bedit\\b",
+      "\\bcopy\\b",
+      "thumbs",
+      "\\u53cd\\u9988",
+      "\\u66f4\\u591a\\u9009\\u9879",
+      "\\u505c\\u6b62",
+      "\\u6682\\u505c",
+      "\\u53d6\\u6d88",
+      "\\u4e2d\\u6b62",
+      "\\u9ea6\\u514b\\u98ce",
+      "\\u8bed\\u97f3",
+      "\\u9644\\u4ef6",
+      "\\u4e0a\\u4f20",
+      "\\u6587\\u4ef6",
+      "\\u56fe\\u7247",
+      "\\u76f8\\u673a",
+      "\\u83dc\\u5355",
+      "\\u8bbe\\u7f6e",
+      "\\u6a21\\u578b",
+      "\\u753b\\u5e03",
+      "\\u7814\\u7a76",
+      "\\u5220\\u9664",
+      "\\u6e05\\u9664",
+      "\\u7f16\\u8f91",
+      "\\u590d\\u5236",
+      "\\u70b9\\u8d5e",
+      "\\u70b9\\u8e29",
+      "\\u610f\\u898b\\u53cd\\u61c9",
+      "\\u66f4\\u591a\\u9078\\u9805",
+      "\\u66ab\\u505c",
+      "\\u9ea5\\u514b\\u98a8",
+      "\\u8a9e\\u97f3",
+      "\\u4e0a\\u50b3",
+      "\\u6a94\\u6848",
+      "\\u5716\\u7247",
+      "\\u76f8\\u6a5f",
+      "\\u9078\\u55ae",
+      "\\u8a2d\\u5b9a",
+      "\\u756b\\u5e03",
+      "\\u522a\\u9664",
+      "\\u7de8\\u8f2f",
+      "\\u8907\\u88fd",
+      "\\u8b9a"
+    ].join("|"),
+    "i"
+  );
+
+  function findSendButton(root) {
+    const scope = root || resolveComposerRoot(findActiveEditor());
+    if (!scope || inSidebar(scope)) return null;
+    const tier1 = Array.from(scope.querySelectorAll(STRUCTURAL_SEND_SEL));
+    for (const el of tier1) {
+      if (inSidebar(el)) continue;
+      if (!isButtonEnabled(el)) continue;
+      if (NEGATIVE_SEND_BTN_RE.test(btnLabelBlob(el))) continue;
+      return el;
+    }
+    const tier2 = Array.from(scope.querySelectorAll('button, [role="button"]'));
+    for (const el of tier2) {
+      if (inSidebar(el)) continue;
+      if (!isButtonEnabled(el)) continue;
+      const blob = btnLabelBlob(el);
+      if (!blob) continue;
+      if (NEGATIVE_SEND_BTN_RE.test(blob)) continue;
+      if (POSITIVE_SEND_RE.test(blob)) return el;
+    }
+    return null;
+  }
+
+  function clickSendButton(root) {
+    const btn = findSendButton(root);
+    if (!btn) return false;
+    btn.click();
+    return true;
+  }
+
+  function canDispatchEnter() {
+    const ed = findActiveEditor();
+    if (!ed || ed.isConnected === false) return false;
+    const raw = ed.tagName && ed.tagName.toLowerCase() === "textarea"
+      ? (ed.value || "")
+      : (ed.innerText !== undefined ? ed.innerText : (ed.textContent || ""));
+    if (!String(raw).trim()) return false;
+    const root = resolveComposerRoot(ed);
+    if (findStopButton(root) !== null) return false;
+    return true;
+  }
+"""
+
+COMPOSER_CONTROLS_JS = (
+    "() => {\n"
+    + _SHARED_STOP_CORE_JS
+    + _SEND_EXTRAS_JS
+    + """
+  return {
+    isButtonEnabled,
+    resolveComposerRoot,
+    findActiveEditor,
+    btnLabelBlob,
+    findSendButton,
+    findStopButton,
+    clickSendButton,
+    clickStopButton,
+    isStopActive,
+    canDispatchEnter
+  };
+}
+"""
+)
+
+FIND_SEND_BUTTON_JS = f"() => ({COMPOSER_CONTROLS_JS.strip()})().findSendButton()"
+FIND_STOP_BUTTON_JS = f"(arg) => ({STOP_CONTROLS_JS.strip()})().findStopButton(arg && arg.root)"
+CHECK_STOP_ACTIVE_JS = f"() => ({STOP_CONTROLS_JS.strip()})().isStopActive()"
+CLICK_SEND_BUTTON_JS = f"() => ({COMPOSER_CONTROLS_JS.strip()})().clickSendButton()"
+CLICK_STOP_BUTTON_JS = f"() => ({STOP_CONTROLS_JS.strip()})().clickStopButton()"
+CAN_DISPATCH_ENTER_JS = f"() => ({COMPOSER_CONTROLS_JS.strip()})().canDispatchEnter()"
+
+EXPORTS: Dict[str, str] = {
+    "COMPOSER_CONTROLS_JS": COMPOSER_CONTROLS_JS.strip(),
+    "STOP_CONTROLS_JS": STOP_CONTROLS_JS.strip(),
+    "FIND_SEND_BUTTON_JS": FIND_SEND_BUTTON_JS,
+    "FIND_STOP_BUTTON_JS": FIND_STOP_BUTTON_JS,
+    "CHECK_STOP_ACTIVE_JS": CHECK_STOP_ACTIVE_JS,
+    "CLICK_SEND_BUTTON_JS": CLICK_SEND_BUTTON_JS,
+    "CLICK_STOP_BUTTON_JS": CLICK_STOP_BUTTON_JS,
+    "CAN_DISPATCH_ENTER_JS": CAN_DISPATCH_ENTER_JS,
+}
+
+
+def bind_js(fn_expr: str, *args: Any) -> str:
+    """Bind a JS function expression with JSON-serialized arguments for immediate invocation."""
+    src = fn_expr.strip()
+    if not args:
+        return f"({src})()"
+    encoded_args = ", ".join(json.dumps(arg, ensure_ascii=False) for arg in args)
+    return f"({src})({encoded_args})"
+
+
+def export_bundle_json() -> str:
+    """Serialize all exported ES2020 primitives as JSON."""
+    return json.dumps(EXPORTS, indent=2, sort_keys=True)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Export Gemini Composer Send/Stop DOM JS primitives")
+    parser.add_argument("--json", action="store_true", default=False, help="Print exported JS bundle as JSON")
+    args = parser.parse_args(argv)
+    if args.json:
+        print(export_bundle_json())
+    else:
+        print(", ".join(sorted(EXPORTS.keys())))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

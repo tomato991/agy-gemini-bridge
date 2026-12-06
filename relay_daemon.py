@@ -34,6 +34,7 @@ _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
+import gemini_dom_js  # noqa: E402
 import network_profile  # noqa: E402
 import web_relay  # noqa: E402
 from web_relay import STREAM_SETTLE_TRACKER_JS, StreamSettleTracker  # noqa: E402
@@ -330,6 +331,7 @@ const DEFAULT_GEMINI_URL = __DEFAULT_GEMINI_URL__;
 const PREWARM_ON_START = __PREWARM_ON_START__;
 const EXTRACT_JS_SRC = __EXTRACT_JS_SRC__;
 const STREAM_SETTLE_JS_SRC = __STREAM_SETTLE_JS_SRC__;
+const COMPOSER_DOM_JS_SRC = __COMPOSER_DOM_JS_SRC__;
 const INSERT_JS_SRC = __INSERT_JS_SRC__;
 const OPEN_MENU_JS_SRC = __OPEN_MENU_JS_SRC__;
 const CLICK_ITEM_JS_SRC = __CLICK_ITEM_JS_SRC__;
@@ -1128,48 +1130,33 @@ async function insertAndSend(page, text) {
   }
   try {
     await page.waitForFunction(
-      () => {
-        const sels = [
-          'button[aria-label*="Send message" i]',
-          'button[aria-label*="Send" i]',
-          'button[aria-label*="发送"]',
-          'button[data-test-id="send-button"]',
-          "button.send-button",
-        ];
-        return sels.some((s) => {
-          const b = document.querySelector(s);
-          if (!b || b.disabled) return false;
-          const r = b.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        });
+      ({ domSrc }) => {
+        const domMod = eval("(" + domSrc + ")")();
+        return Boolean(domMod.findSendButton());
       },
-      null,
+      { domSrc: COMPOSER_DOM_JS_SRC },
       { timeout: 800, polling: 30 }
     );
   } catch (_e) {}
   const initialCount = await page.evaluate(() => document.querySelectorAll("model-response").length);
-  const clicked = await page.evaluate(() => {
-    const sels = [
-      'button[aria-label*="Send message" i]',
-      'button[aria-label*="Send" i]',
-      'button[aria-label*="发送"]',
-      'button[data-test-id="send-button"]',
-      "button.send-button",
-    ];
-    for (const s of sels) {
-      const b = document.querySelector(s);
-      if (b && !b.disabled) {
-        const r = b.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0) {
-          b.click();
-          return true;
-        }
-      }
-    }
-    return false;
-  });
+  const clicked = await page.evaluate(
+    ({ domSrc }) => {
+      const domMod = eval("(" + domSrc + ")")();
+      return domMod.clickSendButton();
+    },
+    { domSrc: COMPOSER_DOM_JS_SRC }
+  );
   if (!clicked) {
-    await page.keyboard.press("Enter");
+    const canEnter = await page.evaluate(
+      ({ domSrc }) => {
+        const domMod = eval("(" + domSrc + ")")();
+        return domMod.canDispatchEnter();
+      },
+      { domSrc: COMPOSER_DOM_JS_SRC }
+    );
+    if (canEnter) {
+      await page.keyboard.press("Enter");
+    }
   }
   return initialCount;
 }
@@ -1290,11 +1277,12 @@ async function saveGeneratedAssets(page, minIndex, outDir) {
 
 async function waitResponseEventDriven(page, initialCount, tid, deadline, firstTokenDeadline, hasFallback, toolMode) {
   await page.evaluate(
-    ({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode, settleJsSrc }) => {
+    ({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode, settleJsSrc, domJsSrc }) => {
       if (window.__agyWaitState && typeof window.__agyWaitState.cleanup === "function") {
         window.__agyWaitState.cleanup();
       }
       const settleMod = eval("(" + settleJsSrc + ")")();
+      const domMod = eval("(" + domJsSrc + ")")();
       const tracker = settleMod.createStreamSettleTracker({
         baselineCount: minIdx,
         minStableHits: 3,
@@ -1326,16 +1314,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
 
       const sample = () => {
         const nodes = document.querySelectorAll("model-response");
-        const stopBtns = Array.from(
-          document.querySelectorAll(
-            'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], .stop-generating-button'
-          )
-        );
-        const stopActive = stopBtns.some((b) => {
-          const r = b.getBoundingClientRect();
-          const s = getComputedStyle(b);
-          return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
-        });
+        const stopActive = Boolean(domMod.isStopActive());
         const spinners = Array.from(
           document.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner')
         );
@@ -1379,7 +1358,8 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
             (low.includes("sorry, something went wrong") ||
               low.includes("something went wrong") ||
               low.includes("i encountered an error doing what you asked") ||
-              low.includes("could you try again"))
+              low.includes("could you try again") ||
+              low.includes("i'm having a hard time fulfilling your request"))
           ) {
             err = true;
           }
@@ -1388,7 +1368,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
         for (const a of alerts) {
           const r = a.getBoundingClientRect();
           const at = (a.innerText || "").toLowerCase();
-          if (r.width > 0 && at.length < 280 && (at.includes("something went wrong") || at.includes("encountered an error"))) {
+          if (r.width > 0 && at.length < 280 && (at.includes("something went wrong") || at.includes("encountered an error") || at.includes("hard time fulfilling"))) {
             err = true;
           }
         }
@@ -1474,6 +1454,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
       canFallback: hasFallback,
       tMode: toolMode,
       settleJsSrc: STREAM_SETTLE_JS_SRC,
+      domJsSrc: COMPOSER_DOM_JS_SRC,
     }
   );
 
@@ -1669,10 +1650,13 @@ async function handleRelay(params) {
         continue;
       }
       if (waitOut.status === "first_token_stall") {
-        await page.evaluate(() => {
-          const b = document.querySelector('button[aria-label*="Stop" i], button[data-test-id="stop-button"]');
-          if (b) b.click();
-        });
+        await page.evaluate(
+          ({ domSrc }) => {
+            const domMod = eval("(" + domSrc + ")")();
+            domMod.clickStopButton();
+          },
+          { domSrc: COMPOSER_DOM_JS_SRC }
+        );
         lastErr = "First-token stall on model " + pickedName + ", cascading to fallback";
         idx = actualIdx + 1;
         continue;
@@ -2047,6 +2031,7 @@ try {
         "__PREWARM_ON_START__": "true" if prewarm_on_start else "false",
         "__EXTRACT_JS_SRC__": json.dumps(web_relay.EXTRACT_RESPONSE_MARKDOWN_JS.strip()),
         "__STREAM_SETTLE_JS_SRC__": json.dumps(STREAM_SETTLE_TRACKER_JS.strip()),
+        "__COMPOSER_DOM_JS_SRC__": json.dumps(gemini_dom_js.COMPOSER_CONTROLS_JS.strip()),
         "__INSERT_JS_SRC__": json.dumps(web_relay.INSERT_TEXT_JS.strip()),
         "__OPEN_MENU_JS_SRC__": json.dumps(web_relay.OPEN_UPLOAD_MENU_JS.strip()),
         "__CLICK_ITEM_JS_SRC__": json.dumps(web_relay.CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip()),
