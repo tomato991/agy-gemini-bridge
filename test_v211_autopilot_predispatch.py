@@ -643,7 +643,7 @@ class TestV211WorkerAndMCPPotetoCompaction(_IsolatedV211Base):
         run_props = tools["run"]["inputSchema"]["properties"]
         self.assertEqual(
             run_props["preset"]["enum"],
-            ["wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress"],
+            ["wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress", "wish-patch"],
         )
         self.assertIn("compact", run_props)
         self.assertIn("include_full_text", run_props)
