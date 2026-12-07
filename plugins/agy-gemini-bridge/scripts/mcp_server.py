@@ -10,7 +10,7 @@ SERVER_VERSION = "3.2.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"})
 MAX_FRAME_BYTES, _PROC_ROOT, _UNSET = 16 * 1024 * 1024, "/proc", object()
-_VALID_PRESETS = ("wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress")
+_VALID_PRESETS = ("wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress", "wish-patch")
 
 _here = Path(__file__).resolve()
 _REPO_ROOT = _here.parents[3] if len(_here.parents) >= 4 and (_here.parents[3] / "autopilot.py").is_file() else Path(os.path.expanduser("~/.local/share/agy-gemini-bridge")).resolve()
