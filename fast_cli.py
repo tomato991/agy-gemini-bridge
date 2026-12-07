@@ -1,26 +1,39 @@
 #!/usr/bin/env python3
-"""Zero-heavy-import CLI fast-path dispatcher for agy-bridge."""
+"""Zero-heavy-import CLI fast-path and warm UDS worker dispatcher for agy-bridge."""
+from __future__ import annotations
 
 import os, sys
 
-_FAST_SUBCOMMANDS = frozenset({"presets", "lint", "gc", "eval-context", "upgrade", "patch-apply", "factory", "land", "doctor", "setup", "pools", "guard", "status", "stats", "usage"})
-_HELP_TEXT = "usage: agy-bridge [-h] [--bridge-root BRIDGE_ROOT] [--remote REMOTE] [--no-sync]\n  subcommands: init status unlock pack relay run ask fanout daemon sync-worker github-pull handoff usage autopilot jobs submit pull-doc collect stats browser watch analytics mount umount presets pools guard setup doctor upgrade patch-apply factory land lint gc eval-context\nCross-platform (macOS/Linux) AGY <-> Gemini relay & token-reduction bridge\n"
-_T = {"action": "store_true", "default": False}
-_SIMPLE_ARGS = {
+_VERSION = "3.2.0"
+_FAST_SUBCOMMANDS = frozenset("help version --version presets lint gc eval-context upgrade patch-apply factory land doctor setup pools guard status stats usage ask digest jobs fanout swarm-brief".split())
+_HELP_TEXT = (
+    "usage: agy-bridge [-h] [--bridge-root BRIDGE_ROOT] [--remote REMOTE] [--no-sync]\n"
+    "  subcommands: init status unlock pack relay run ask digest fanout swarm-brief daemon sync-worker github-pull handoff usage autopilot jobs submit pull-doc collect stats browser watch analytics mount umount presets pools guard setup doctor upgrade patch-apply factory land lint gc eval-context\n"
+    "Cross-platform (macOS/Linux) AGY <-> Gemini relay & token-reduction bridge\n"
+)
+_T, _N, _F = {"action": "store_true", "default": False}, {"default": None}, {"dest": "files", "action": "append", "nargs": "+", "default": None}
+_UDS_VERBS = frozenset(("ask", "digest", "jobs", "fanout", "swarm-brief"))
+_CMD_SPECS = {
     "presets": (("--json", _T),), "pools": (("--json", _T),), "status": (), "stats": (),
-    "usage": (("--days", {"type": int, "default": 14}), ("--today", _T), ("--since", {"default": None}), ("--until", {"default": None}), ("--show-cost", _T), ("--include-synthetic", _T), ("--include-uncollected", _T), ("--model", {"default": None}), ("--channel", {"default": None}), ("--task-type", {"default": None}), ("--json", _T)),
+    "usage": (("--days", {"type": int, "default": 14}), ("--today", _T), ("--since", _N), ("--until", _N), ("--show-cost", _T), ("--include-synthetic", _T), ("--include-uncollected", _T), ("--model", _N), ("--channel", _N), ("--task-type", _N), ("--json", _T)),
     "gc": (("--archive-days", {"type": float, "default": 7.0}), ("--compact-telemetry", _T), ("--dry-run", _T), ("--json", _T)),
     "upgrade": (("--dry-run", _T), ("--skip-pull", _T), ("--json", _T)),
-    "patch-apply": (("patch_file", {}), ("--repo", {"default": "."}), ("--base", {"default": None}), ("--dry-run", _T), ("--json", _T)),
+    "patch-apply": (("patch_file", {}), ("--repo", {"default": "."}), ("--base", _N), ("--dry-run", _T), ("--json", _T)),
     "factory": (("--spec", {"required": True}), ("--repo", {"default": "."}), ("--dry-run", _T), ("--json", _T)),
-    "land": (("task_ids", {"nargs": "+"}), ("--repo", {"default": "."}), ("--verify-cmd", {"default": None}), ("--dry-run", _T), ("--json", _T)),
+    "land": (("task_ids", {"nargs": "+"}), ("--repo", {"default": "."}), ("--verify-cmd", _N), ("--dry-run", _T), ("--json", _T)),
+    "ask": (("prompt", {"nargs": "?", "default": None}), ("-f", _F), ("--files", _F), ("--diff", _T), ("--bg", {"dest": "bg", **_T}), ("--background", {"dest": "bg", **_T}), ("--preset", _N), ("--model", _N), ("--thinking", _N), ("--timeout", {"type": int, "default": None}), ("--project", _N), ("--type", {"dest": "task_type", "default": None}), ("--mode", _N), ("--transport", _N), ("--compact", {"dest": "compact", "action": "store_true", "default": None}), ("--no-compact", {"dest": "compact", "action": "store_false"}), ("--full-stdout", _T), ("--no-cache", _T)),
+    "digest": (("files", {"nargs": "+"}), ("--bg", _T), ("--refresh", _T), ("--project", _N), ("--model", _N), ("--timeout", {"type": int, "default": None})),
+    "jobs": (("action", {"nargs": "?", "default": "list", "choices": ("list", "status", "wait", "cancel", "handoff")}), ("job_ids", {"nargs": "*"}), ("--job-id", _N), ("--status", {"dest": "status_filter", "default": None}), ("--limit", {"type": int, "default": 20}), ("--timeout", {"type": float, "default": 120.0}), ("--wait-mode", {"default": "all", "choices": ("any", "all")}), ("--include-result", {"dest": "include_full_text", **_T}), ("--include-full-text", {"dest": "include_full_text", **_T})),
+    "fanout": (("--specs", {"required": True}), ("--concurrency", {"type": int, "default": 2}), ("--model", _N), ("--preset", _N), ("--project", _N), ("--timeout", {"type": int, "default": 180})),
+    "swarm-brief": (("-f", _F), ("--files", _F), ("--specs", _N), ("--prompt", _N), ("--model", _N), ("--preset", _N), ("--project", _N), ("--timeout", {"type": int, "default": 180})),
 }
 _MOD_CMDS = {"upgrade": ("upgrade_ops", "cmd_upgrade"), "patch-apply": ("patch_applier", "cmd_patch_apply"), "factory": ("patch_factory", "cmd_factory"), "land": ("patch_factory", "cmd_land")}
-
 def _fallback_bridge(argv) -> int:
+    if "site" not in sys.modules:
+        import site
+        site.main()
     import bridge
     return int(bridge.main(list(argv)))
-
 def _read_json_obj(path, default):
     import contextlib, json
     with contextlib.suppress(OSError, ValueError, TypeError):
@@ -28,16 +41,96 @@ def _read_json_obj(path, default):
             return d
     return dict(default)
 
+def _flatten_csv(raw):
+    return [x.strip() for g in (raw or ()) for it in (g if isinstance(g, (list, tuple)) else (g,)) for x in str(it).split(",") if x.strip()]
+def _read_piped_stdin() -> str:
+    import contextlib, stat
+    if sys.stdin is None or sys.stdin.isatty():
+        return ""
+    if hasattr(sys.stdin, "getvalue"):
+        return sys.stdin.read()
+    with contextlib.suppress(OSError, ValueError):
+        st = os.fstat(sys.stdin.fileno())
+        return sys.stdin.read() if (stat.S_ISFIFO(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_size > 0)) else ""
+    return ""
+def _uds_call(op: str, params: dict, *, no_uds: bool = False, timeout=None):
+    import contextlib, json, socket
+    from pathlib import Path
+    from _bridge_util import uds_read_frame, uds_write_frame
+    if no_uds or os.environ.get("AGY_BRIDGE_NO_UDS", "").strip() == "1":
+        return False, None
+    rt = os.environ.get("AGY_BRIDGE_RUNTIME_DIR") or os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"agy-bridge-{os.getuid() if hasattr(os, 'getuid') else 0}")
+    sp = str(_read_json_obj(Path(os.environ.get("AGY_MCP_ACTIVE_EPOCH_FILE") or os.path.join(rt, "active_epoch.json")), {}).get("sock_path") or "").strip()
+    if not sp or not os.path.exists(sp):
+        return False, None
+    ctx = {"cwd": os.getcwd(), "env": {k: os.environ[k] for k in ("ANTIGRAVITY_SOURCE_METADATA", "ANTIGRAVITY_CONVERSATION_ID", "HOME", "AGY_BRIDGE_ROOT", "AGY_GEMINI_BRIDGE_ROOT") if k in os.environ}, "caller_agy_pid": os.getppid()}
+    with contextlib.suppress(OSError, ValueError, json.JSONDecodeError), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(max(0.2, float(timeout if timeout is not None else (os.environ.get("AGY_MCP_UDS_TIMEOUT") or "300.0"))))
+        s.connect(sp)
+        uds_write_frame(s, {"shim_proto": 1, "control": op, "id": 1, "params": params, "context": ctx})
+        if isinstance((rep := uds_read_frame(s)), dict):
+            if isinstance(rep.get("error"), dict) and rep["error"].get("code") in (-32600, -32601):
+                return False, None
+            return True, rep
+    return False, None
+def _emit_uds_reply(rep: dict, as_json: bool) -> int:
+    import json
+    if "error" in rep:
+        raise RuntimeError(str((rep["error"] or {}).get("message") or rep["error"]))
+    res = rep.get("result")
+    out = res["text"] if (not as_json and isinstance(res, dict) and isinstance(res.get("text"), str)) else (f"[digest path={res.get('digest_path') or res.get('rel_path')} hit={res.get('digest_cache_hit', False)}]\n{res['content']}" if (not as_json and isinstance(res, dict) and isinstance(res.get("content"), str)) else json.dumps(res, indent=2, ensure_ascii=False))
+    print(out, end="" if out.endswith("\n") else "\n")
+    return 0 if (bool(res.get("ok", True)) if isinstance(res, dict) else True) else 1
+def _handle_uds_verb(cmd: str, args, raw_argv) -> int:
+    import hashlib, json
+    from pathlib import Path
+    no_uds, as_json, clean_raw = bool(args.no_uds), bool(args.json), [a for a in raw_argv if a != "--no-uds"]
+    tmo = (args.timeout + 15) if getattr(args, "timeout", None) else None
+    if cmd == "ask":
+        fl, st, pr = _flatten_csv(args.files), _read_piped_stdin().strip(), (args.prompt or "").strip()
+        if not pr and not st:
+            raise ValueError("ask requires a prompt or non-empty piped stdin")
+        pref = bool(st and len(st) <= 6000 and not fl and not args.diff and not args.model)
+        params = {"prompt": pr or st, **({"stdin_text": st} if (pr and st) else {}), **({"files": fl} if fl else {}), **({"prefer_local_llm": True, "task_type": args.task_type or "everyday"} if pref else ({"task_type": args.task_type} if args.task_type else {}))}
+        for ak, pk in (("diff", "diff"), ("bg", "background"), ("preset", "preset"), ("model", "model"), ("thinking", "thinking"), ("project", "project"), ("mode", "mode"), ("transport", "transport"), ("compact", "compact"), ("full_stdout", "include_full_text"), ("no_cache", "no_cache"), ("timeout", "timeout_seconds")):
+            if (v := getattr(args, ak, None)) not in (None, False):
+                params[pk] = v
+        hit, rep = _uds_call("bridge_ask", params, no_uds=no_uds, timeout=tmo)
+        if hit or not st:
+            return _emit_uds_reply(rep, as_json) if hit else _fallback_bridge(clean_raw)
+        fb = ["ask", "--instructions", f"{pr}\n\n```text\n{st}\n```" if pr else st, *(["--prefer-local-llm"] if pref else ()), *(["--type", str(params["task_type"])] if params.get("task_type") else ()), *[x for flg, attr in (("--project", "project"), ("--model", "model"), ("--thinking", "thinking"), ("--preset", "preset"), ("--mode", "mode"), ("--transport", "transport"), ("--timeout", "timeout")) if getattr(args, attr, None) is not None for x in (flg, str(getattr(args, attr)))], *[flg for flg, cond in (("--diff", args.diff), ("--bg", args.bg), ("--full-stdout", args.full_stdout), ("--no-cache", args.no_cache), ("--no-sync", getattr(args, "no_sync", False))) if cond], *(["--files", *fl] if fl else ())]
+        return _fallback_bridge(fb)
+    if cmd == "digest":
+        proj, rels = (Path(args.project).expanduser().resolve() if args.project else Path.cwd()), _flatten_csv(args.files)
+        fhashes = {r: hashlib.sha256((Path(r) if Path(r).is_absolute() else (proj / r)).read_bytes()).hexdigest() for r in rels}
+        params = {"files": rels, "project": str(proj), "file_hashes": fhashes, "refresh": bool(args.refresh), "background": bool(args.bg), **{k: v for k, v in (("model", args.model), ("timeout_seconds", args.timeout)) if v is not None}}
+        hit, rep = _uds_call("bridge_digest", params, no_uds=no_uds, timeout=tmo)
+        return _emit_uds_reply(rep, as_json) if hit else _fallback_bridge(clean_raw)
+    if cmd == "jobs":
+        if getattr(args, "bridge_root", None) or os.environ.get("AGY_BRIDGE_ROOT") or os.environ.get("AGY_GEMINI_BRIDGE_ROOT"):
+            return _fallback_bridge(clean_raw)
+        params = {"action": args.action, "limit": int(args.limit), "timeout_seconds": float(args.timeout), "include_full_text": bool(args.include_full_text), **({"status_filter": args.status_filter} if args.status_filter else {}), **({"job_id": args.job_id or args.job_ids[0]} if (args.job_id or len(args.job_ids) == 1) else ({"job_ids": list(args.job_ids), "wait_mode": args.wait_mode} if len(args.job_ids) > 1 else {}))}
+        hit, rep = _uds_call("bridge_jobs", params, no_uds=no_uds, timeout=max(5.0, float(args.timeout) + 5.0))
+        return _emit_uds_reply(rep, as_json) if hit else _fallback_bridge(["jobs", args.action, "--job-id", args.job_ids[0], *[a for a in clean_raw if a not in ("jobs", args.action, *args.job_ids)]] if (args.job_ids and not args.job_id) else clean_raw)
+    proj = str(Path(args.project).expanduser().resolve()) if args.project else os.getcwd()
+    if args.specs:
+        specs = [{**sp, "prompt": sp.get("prompt") or sp.get("instructions") or "", **({"project": sp.get("project") or proj} if (sp.get("files") or sp.get("diff")) else {})} for sp in json.loads(sys.stdin.read() if args.specs == "-" else Path(args.specs).expanduser().read_text(encoding="utf-8")) if isinstance(sp, dict)]
+    else:
+        if not (fl := _flatten_csv(getattr(args, "files", None))):
+            raise ValueError("swarm-brief requires --files or --specs")
+        pr = args.prompt or "Produce a concise <=2.5KB structural digest (symbols+lines, invariants, traps)."
+        specs = [{"files": [f], "project": proj, "prompt": pr, **({"model": args.model} if args.model else {}), **({"preset": args.preset} if args.preset else {})} for f in fl]
+    hit, rep = _uds_call("bridge_fanout", {"specs": specs}, no_uds=no_uds, timeout=tmo)
+    return _emit_uds_reply(rep, as_json) if hit else _fallback_bridge(clean_raw)
+
 def _cmd_status_or_stats(args, cmd, raw_argv):
     import shutil
     from _bridge_util import resolve_bridge_root
     if not args.no_sync and shutil.which("rclone"):
         return _fallback_bridge(raw_argv)
-    root = resolve_bridge_root(args.bridge_root)
-    for d in ("00_STATE", "01_INBOX", "02_OUTBOX", "03_ARCHIVE", "04_SNAPSHOTS", "05_SCHEDULED", "06_GEM_SLOTS"):
-        (root / d).mkdir(parents=True, exist_ok=True)
-    remote = (args.remote or os.environ.get("AGY_GEMINI_BRIDGE_REMOTE") or "gdrive:AGY_GEMINI_BRIDGE").strip().rstrip("/")
-    lease, manifest = _read_json_obj(root / "00_STATE" / "LEASE.json", {"version": "3.2.0", "holder": "idle", "task_id": None}), _read_json_obj(root / "00_STATE" / "MANIFEST.json", {"version": "3.2.0", "total_tasks": 0, "completed_tasks": 0, "cumulative_estimated_saved_tokens": 0, "tasks": []})
+    root, remote = resolve_bridge_root(args.bridge_root), (args.remote or os.environ.get("AGY_GEMINI_BRIDGE_REMOTE") or "gdrive:AGY_GEMINI_BRIDGE").strip().rstrip("/")
+    [(root / d).mkdir(parents=True, exist_ok=True) for d in ("00_STATE", "01_INBOX", "02_OUTBOX", "03_ARCHIVE", "04_SNAPSHOTS", "05_SCHEDULED", "06_GEM_SLOTS")]
+    lease, manifest = _read_json_obj(root / "00_STATE" / "LEASE.json", {"version": _VERSION, "holder": "idle", "task_id": None}), _read_json_obj(root / "00_STATE" / "MANIFEST.json", {"version": _VERSION, "total_tasks": 0, "completed_tasks": 0, "cumulative_estimated_saved_tokens": 0, "tasks": []})
     if cmd == "status":
         out = {"status": "OK", "command": "status", "bridge_root": str(root), "remote": remote, "synced": False, "lease": lease, "manifest_summary": {k: manifest.get(k, 0) for k in ("total_tasks", "completed_tasks", "cumulative_estimated_saved_tokens")}, "pending_inbox": sorted(p.stem for p in (root / "01_INBOX").glob("*.md")), "pending_outbox": sorted(p.name for p in (root / "02_OUTBOX").glob("*.result.md"))}
         return out if args.no_sync else {**out, "sync_skipped_reason": "rclone_not_installed"}
@@ -63,19 +156,12 @@ def _cmd_usage_or_pools(cmd, args):
         harness_st = importlib.import_module("web_relay").get_browser_harness_status(require_existing_daemon=False)
     return {"status": "OK", "command": "pools", "bridge_root": str(root), "local_llm": {"healthy": bool(local_ok), "url": str(local_info["llm_url"]) if (local_ok and local_info.get("llm_url")) else llm_url, "detail": local_info}, "web_accounts": pr.get_account_pool_status(root, cfg=cfg), "http_api": {"available": bool(api_ok), **api_info}, "browser_harness": harness_st}
 
-def _global_parser(argparse, dflt):
-    p = argparse.ArgumentParser(add_help=False)
-    for flag in ("--bridge-root", "--remote"):
-        p.add_argument(flag, default=dflt)
-    p.add_argument("--no-sync", action="store_true", default=False if dflt is None else dflt)
-    return p
-
 def _scan_argv(raw_argv):
     i, had_flags = 0, False
     while i < len(raw_argv):
         tok = raw_argv[i]
-        if tok in ("-h", "--help"):
-            return "--help", had_flags
+        if tok in ("-h", "--help", "--version"):
+            return ("--help" if tok in ("-h", "--help") else "version"), had_flags
         if tok == "--no-sync" or tok.startswith(("--bridge-root=", "--remote=")):
             had_flags, i = True, i + 1
         elif tok in ("--bridge-root", "--remote"):
@@ -87,8 +173,8 @@ def _scan_argv(raw_argv):
 def main(argv=None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     cmd, had_flags = _scan_argv(raw_argv)
-    if cmd == "--help":
-        return print(_HELP_TEXT, end="") or 0
+    if cmd in ("--help", "help", "version") or (not raw_argv and not cmd):
+        return print(_HELP_TEXT if cmd != "version" else f"agy-bridge {_VERSION}\n", end="") or 0
     if not cmd or cmd not in _FAST_SUBCOMMANDS or (had_flags and cmd == "presets"):
         return _fallback_bridge(raw_argv)
     import argparse, contextlib, importlib, json
@@ -98,28 +184,25 @@ def main(argv=None) -> int:
             if callable(fn := getattr(importlib.import_module("bridge_lint" if cmd == "lint" else "eval_context_ablation"), "main", None)):
                 return int(fn(raw_argv[1:]))
         return _fallback_bridge(raw_argv)
-    common, parser = _global_parser(argparse, argparse.SUPPRESS), argparse.ArgumentParser(prog="agy-bridge", parents=[_global_parser(argparse, None)])
+    _mk = lambda dflt: (p := argparse.ArgumentParser(add_help=False), [p.add_argument(f, default=dflt) for f in ("--bridge-root", "--remote")], p.add_argument("--no-sync", action="store_true", default=False if dflt is None else dflt))[0]
+    common, parser = _mk(argparse.SUPPRESS), argparse.ArgumentParser(prog="agy-bridge", parents=[_mk(None)])
     sub = parser.add_subparsers(dest="subcommand", required=True)
-    if cmd in _SIMPLE_ARGS:
+    if cmd in _CMD_SPECS:
         p = sub.add_parser(cmd, parents=[common])
-        for arg_name, kwargs in _SIMPLE_ARGS[cmd]:
-            p.add_argument(arg_name, **kwargs)
-        simple_map = {"presets": lambda _a: {"status": "OK", "command": "presets", "presets": (ps := list(importlib.import_module("prompt_presets").list_presets())), "count": len(ps)}, "pools": lambda a: _cmd_usage_or_pools("pools", a), "usage": lambda a: _cmd_usage_or_pools("usage", a), "status": lambda a: _cmd_status_or_stats(a, "status", raw_argv), "stats": lambda a: _cmd_status_or_stats(a, "stats", raw_argv), "gc": lambda a: importlib.import_module("_bridge_util").gc_bridge_storage(resolve_bridge_root(a.bridge_root), archive_days=float(a.archive_days), compact_telemetry=bool(a.compact_telemetry), dry_run=bool(a.dry_run))}
-        handler = simple_map[cmd] if cmd in simple_map else getattr(importlib.import_module(_MOD_CMDS[cmd][0]), _MOD_CMDS[cmd][1])
+        [p.add_argument(k, **kw) for k, kw in (*_CMD_SPECS[cmd], *((("--no-uds", _T), ("--json", _T)) if cmd in _UDS_VERBS else ()))]
+        smap = {"presets": lambda _a: {"status": "OK", "command": "presets", "presets": (ps := list(importlib.import_module("prompt_presets").list_presets())), "count": len(ps)}, "pools": lambda a: _cmd_usage_or_pools("pools", a), "usage": lambda a: _cmd_usage_or_pools("usage", a), "status": lambda a: _cmd_status_or_stats(a, "status", raw_argv), "stats": lambda a: _cmd_status_or_stats(a, "stats", raw_argv), "gc": lambda a: importlib.import_module("_bridge_util").gc_bridge_storage(resolve_bridge_root(a.bridge_root), archive_days=float(a.archive_days), compact_telemetry=bool(a.compact_telemetry), dry_run=bool(a.dry_run))}
+        handler = (lambda a: _handle_uds_verb(cmd, a, raw_argv)) if cmd in _UDS_VERBS else (smap[cmd] if cmd in smap else getattr(importlib.import_module(_MOD_CMDS[cmd][0]), _MOD_CMDS[cmd][1]))
     else:
         mod = importlib.import_module("dx_ops" if cmd in ("doctor", "setup") else "guard_ops")
         mod.register_dx_subparsers(sub, [common]) if cmd in ("doctor", "setup") else mod.register_guard_subparser(sub, parents=[common])
         handler = mod.dispatch_dx_args if cmd in ("doctor", "setup") else mod.dispatch_guard_args
-    args = parser.parse_args(raw_argv)
     try:
-        res = handler(args)
+        res = handler(args := parser.parse_args(raw_argv))
         if isinstance(res, int) and not isinstance(res, bool):
             return int(res)
         txt = res if isinstance(res, str) else (res["human_summary"] if isinstance(res, dict) and isinstance(res.get("human_summary"), str) and res["human_summary"].strip() and not getattr(args, "json", False) else json.dumps(res, indent=2, ensure_ascii=False))
         return print(txt, end="" if txt.endswith("\n") else "\n") or 0
     except Exception as exc:
-        print(json.dumps({"status": "ERROR", "error": str(exc)}, indent=2, ensure_ascii=False), file=sys.stderr)
-        return 1
-
+        return print(json.dumps({"status": "ERROR", "error": str(exc)}, indent=2, ensure_ascii=False), file=sys.stderr) or 1
 if __name__ == "__main__":
     raise SystemExit(main())
