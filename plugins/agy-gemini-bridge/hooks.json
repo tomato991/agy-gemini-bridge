@@ -3,14 +3,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python3 -B ./scripts/agy_guard.py --platform agy --event SessionStart",
+        "command": "python3 ./scripts/agy_guard.py --platform agy --event SessionStart",
         "timeout": 3
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 -B ./scripts/agy_guard.py --platform agy --event PreInvocation",
+        "command": "python3 ./scripts/agy_guard.py --platform agy --event PreInvocation",
         "timeout": 3
       }
     ],
@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -B ./scripts/agy_guard.py --platform agy --event PreToolUse",
+            "command": "python3 ./scripts/agy_guard.py --platform agy --event PreToolUse",
             "timeout": 3
           }
         ]
@@ -32,7 +32,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -B ./scripts/agy_guard.py --platform agy --event PostToolUse",
+            "command": "python3 ./scripts/agy_guard.py --platform agy --event PostToolUse",
             "timeout": 3
           }
         ]
@@ -41,7 +41,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python3 -B ./scripts/agy_guard.py --platform agy --event Stop",
+        "command": "python3 ./scripts/agy_guard.py --platform agy --event Stop",
         "timeout": 4
       }
     ]
