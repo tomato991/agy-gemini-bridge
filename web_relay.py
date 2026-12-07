@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64, contextlib, errno, inspect, json, math, mimetypes, os, random, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 try:
     import fcntl
@@ -29,7 +29,14 @@ BROWSER_HARNESS_PATH = _ORIG_BROWSER_HARNESS_PATH = Path.home() / ".local/share/
 EGO_BROWSER_PATH = Path.home() / ".local/bin/ego-browser"
 DEFAULT_MAX_PARALLEL_TABS, MIN_PARALLEL_TABS, MAX_PARALLEL_TABS, DEFAULT_MAX_HEAVY_TABS = 6, 1, 8, 4
 DEFAULT_LAUNCH_PACE_SECONDS, MIN_LAUNCH_PACE_SECONDS, MAX_LAUNCH_PACE_SECONDS = 1.5, 0.0, 10.0
-DEFAULT_STREAM_IDLE_SECONDS, MIN_STREAM_GRACE_TIMEOUT_SECONDS, MAX_STREAM_GRACE_SECONDS = 60.0, 30, 720
+DEFAULT_STREAM_IDLE_SECONDS, MIN_STREAM_GRACE_TIMEOUT_SECONDS, MAX_STREAM_GRACE_SECONDS = 90.0, 30, 720
+DEFAULT_THINKING_GRACE_SECONDS = 180.0
+DEFAULT_WARM_TABS_MAX, MIN_WARM_TABS_MAX, MAX_WARM_TABS_MAX, DEFAULT_WARM_TAB_TTL_S = 2, 0, 8, 1800.0
+BLOCKED_TELEMETRY_URL_PATTERNS = (
+    "*://www.googletagmanager.com/gtm.js*",
+    "*://www.googletagmanager.com/gtag/js*",
+    "*://play.google.com/log*",
+)
 STREAM_READER_LIMIT_BYTES, DEFAULT_PASTE_CHUNK_BYTES = 4 * 1024 * 1024, 16384
 HARNESS_MAX_EVAL_JSON_BYTES = 28672
 HARNESS_DOM_CHUNK_CHARS = 16384
@@ -65,8 +72,9 @@ _MODEL_SELECT_DIAG_LOCAL = threading.local()
 
 _JS_SNIPPETS = {
     "auth": "(() => { const u = (location.href || '').toLowerCase(), authSel = 'input[type=\"password\"], iframe[src*=\"recaptcha\"], iframe[src*=\"turnstile\"], .g-recaptcha, #captcha-form'; if (u.includes('accounts.google.com') || u.includes('/servicelogin') || u.includes('/signin') || u.includes('sorry/index')) return 'redirect:' + location.href; return document.querySelector(authSel) ? ('auth_gate:' + location.href) : ''; })()",
-    "ready_state": "(() => { const b = document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"]'), m = document.querySelector('[data-test-id=\"bard-mode-menu-button\"], button[aria-label*=\"mode\" i]'), v = el => { const r = el ? el.getBoundingClientRect() : null; return Boolean(r && r.width > 0 && r.height > 0); }; return { boxVis: v(b), modeVis: v(m), readyState: document.readyState || '', textLen: ((document.body && document.body.innerText) || '').trim().length }; })()",
-    "ready_diag": "(() => { const signinVis = Array.from(document.querySelectorAll('a[href*=\"accounts.google.com\"], button, a')).some(el => { const t = (el.innerText || '').trim().toLowerCase(), r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (t === 'sign in' || t === '\\u767b\\u5f55'); }); return { signinVis, url: (location.href || '').slice(0, 120), readyState: document.readyState || 'unknown', hasBox: Boolean(document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"]')), hasModeBtn: Boolean(document.querySelector('[data-test-id=\"bard-mode-menu-button\"], button[aria-label*=\"mode\" i]')) }; })()",
+    "ready_state": "(() => { const b = document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"]'), m = document.querySelector('[data-test-id=\"bard-mode-menu-button\"], button[aria-label*=\"mode\" i]'), v = el => { const r = el ? el.getBoundingClientRect() : null; return Boolean(r && r.width > 0 && r.height > 0); }; let pendingBoq = 0; try { const done = new Set(performance.getEntriesByType('resource').map(r => r.name || '')); pendingBoq = Array.from(document.scripts || []).filter(s => s && s.src && s.src.includes('boq-gemini-web-uiserver') && !done.has(s.src)).length; } catch (_e) {} return { boxVis: v(b), modeVis: v(m), readyState: document.readyState || '', textLen: ((document.body && document.body.innerText) || '').trim().length, bodyLen: (document.body && document.body.innerHTML) ? document.body.innerHTML.length : 0, scripts: document.scripts ? document.scripts.length : 0, pendingBoq }; })()",
+    "ready_diag": "(() => { const signinVis = Array.from(document.querySelectorAll('a[href*=\"accounts.google.com\"], button, a')).some(el => { const t = (el.innerText || '').trim().toLowerCase(), r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (t === 'sign in' || t === '\\u767b\\u5f55'); }); let pendingBoq = 0; try { const done = new Set(performance.getEntriesByType('resource').map(r => r.name || '')); pendingBoq = Array.from(document.scripts || []).filter(s => s && s.src && s.src.includes('boq-gemini-web-uiserver') && !done.has(s.src)).length; } catch (_e) {} return { signinVis, url: (location.href || '').slice(0, 120), readyState: document.readyState || 'unknown', hasBox: Boolean(document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"]')), hasModeBtn: Boolean(document.querySelector('[data-test-id=\"bard-mode-menu-button\"], button[aria-label*=\"mode\" i]')), bodyLen: (document.body && document.body.innerHTML) ? document.body.innerHTML.length : 0, scripts: document.scripts ? document.scripts.length : 0, pendingBoq }; })()",
+    "click_new_chat": "(() => { for (const s of ['[data-test-id=\"new-chat-button\"]', 'a[href$=\"/app\"]', 'button[aria-label*=\"New chat\" i]', 'button[aria-label*=\"\\u65b0\\u5bf9\\u8bdd\" i]']) { for (const el of document.querySelectorAll(s)) { const r = el.getBoundingClientRect(), st = getComputedStyle(el); if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && !el.disabled && el.getAttribute('aria-disabled') !== 'true') { el.click(); return true; } } } return false; })()",
     "escape": "(() => { if (document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role=\"menu\"]')) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true})); })()",
     "overlay_vis": "(() => Array.from(document.querySelectorAll('.cdk-overlay-pane [role=\"menuitem\"], .cdk-overlay-pane button, .cdk-overlay-pane [role=\"option\"]')).some(el => { const r = el.getBoundingClientRect(), st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden'; }))()",
     "detached_hook": "(() => { if (window.__agyOrigInputClick) return true; window.__agyOrigInputClick = HTMLInputElement.prototype.click; let host = document.getElementById('__agy_detached_upload_host'); if (!host && document.body) { host = document.createElement('div'); host.id = '__agy_detached_upload_host'; host.style.cssText = 'display:none!important;position:fixed;left:-9999px;width:0;height:0;overflow:hidden;'; document.body.appendChild(host); } HTMLInputElement.prototype.click = function() { try { if (this && String(this.type || '').toLowerCase() === 'file') { if (!this.isConnected && host) { this.setAttribute('data-agy-detached', '1'); host.appendChild(this); } window.__agyCapturedFileInput = this; return; } } catch (_e) {} return window.__agyOrigInputClick.apply(this, arguments); }; return true; })()",
@@ -180,10 +188,10 @@ class StreamSettleTracker:
         self.baseline_count, self.min_stable_hits = max(0, int(baseline_count)), max(1, int(min_stable_hits))
         self.min_stable_span_s = max(0.0, float(min_stable_span_s))
         self.fence_stall_span_s = max(self.min_stable_span_s, float(fence_stall_span_s))
-        self.ack = self.settled = self.grace_entered = self._fence_stall_open = self.possible_truncation = False
+        self.ack = self.settled = self.grace_entered = self._fence_stall_open = self.possible_truncation = self.last_stop_visible = False
         self.stable_hits = self.max_len = self.max_img_count = self.stall_recovered = 0
         self.stable_span_s, self.normalized_text, self._last_clean_text, self._last_sig = 0.0, "", "", ""
-        self.last_growth_at = self.grace_stop_gone_at = self._stable_since = self._last_raw_text = self._last_odd_fence = None
+        self.last_growth_at = self.grace_stop_gone_at = self.last_stop_visible_at = self.thinking_grace_start_at = self._stable_since = self._last_raw_text = self._last_odd_fence = None
 
     def update(self, *, text: str = "", response_count: int = 0, stop_visible: bool = False, has_spinner: bool = False, img_count: int = 0, now: Optional[float] = None, require_img: bool = False, sig_override: Optional[str] = None, unclosed_fence: Optional[bool] = None) -> StreamSettleSnapshot:
         t_now = time.monotonic() if now is None else float(now)
@@ -196,6 +204,11 @@ class StreamSettleTracker:
                 self._last_raw_text, self._last_clean_text, self._last_odd_fence = text, clean, None
         self.normalized_text, cnt, imgs = clean, int(response_count or 0), max(0, int(img_count or 0))
         self.ack = self.ack or cnt > self.baseline_count or stop_visible
+        self.last_stop_visible = bool(stop_visible)
+        if stop_visible:
+            self.last_stop_visible_at = t_now
+            if self.max_len <= 0 and self.max_img_count <= 0 and self.thinking_grace_start_at is None:
+                self.thinking_grace_start_at = t_now
         has_content = (imgs > 0) if require_img else (bool(clean) or imgs > 0)
         if (cur_len := len(clean)) > self.max_len or imgs > self.max_img_count:
             self.max_len, self.max_img_count, self.last_growth_at = max(self.max_len, cur_len), max(self.max_img_count, imgs), t_now
@@ -843,6 +856,126 @@ def _relay_ipc_session(req_payload: Dict[str, Any]) -> Iterator[Tuple[Dict[str, 
             with contextlib.suppress(OSError):
                 p.unlink()
 
+def resolve_warm_tabs_max(explicit: Optional[int] = None) -> int:
+    """Resolve max bridge-owned warm tabs to retain in the reuse pool (0 disables)."""
+    return _resolve_clamped_opt(explicit, "AGY_BRIDGE_WARM_TABS_MAX", "warm_tabs_max", DEFAULT_WARM_TABS_MAX, int, MIN_WARM_TABS_MAX, MAX_WARM_TABS_MAX)
+
+def _warm_tabs_pool_paths(ipc_dir: Optional[Path] = None) -> Tuple[Path, Path]:
+    d = ipc_dir if ipc_dir is not None else _resolve_relay_ipc_dir(create=True)
+    d.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(d, 0o700)
+    return d / "warm_tabs.json", d / "warm_tabs.lock"
+
+def _filter_warm_tabs(raw_tabs: Any, *, live_target_ids: Optional[Sequence[str]] = None, ttl_s: float = DEFAULT_WARM_TAB_TTL_S, now: Optional[float] = None) -> List[Dict[str, Any]]:
+    cur_ts = time.time() if now is None else float(now)
+    live_set = {str(x) for x in live_target_ids if x} if live_target_ids is not None else None
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    if not isinstance(raw_tabs, list):
+        return out
+    for item in raw_tabs:
+        if not isinstance(item, dict) or item.get("owned_by_bridge") is not True:
+            continue
+        tid = str(item.get("targetId") or "").strip()
+        if not tid or tid in seen:
+            continue
+        if live_set is not None and tid not in live_set:
+            continue
+        try:
+            lu = float(item.get("last_used_at") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if lu <= 0.0 or (cur_ts - lu) > float(ttl_s) or lu > cur_ts + 60.0:
+            continue
+        seen.add(tid)
+        acct = item.get("account_idx")
+        acct_val = int(acct) if isinstance(acct, int) and not isinstance(acct, bool) else None
+        out.append({"targetId": tid, "url": str(item.get("url") or ""), "account_idx": acct_val, "last_used_at": lu, "owned_by_bridge": True})
+    return out
+
+def register_warm_tab(target_id: str, *, url: str = DEFAULT_GEMINI_URL, account_idx: Optional[int] = None, live_target_ids: Optional[Sequence[str]] = None, max_tabs: Optional[int] = None, ttl_s: float = DEFAULT_WARM_TAB_TTL_S, ipc_dir: Optional[Path] = None, now: Optional[float] = None, owned_by_bridge: bool = True) -> bool:
+    """Register a bridge-owned clean idle Gemini tab in warm_tabs.json if pool capacity allows."""
+    if not owned_by_bridge or not str(target_id or "").strip():
+        return False
+    cap = resolve_warm_tabs_max(max_tabs)
+    if cap <= 0:
+        return False
+    tid = str(target_id).strip()
+    cur_ts = time.time() if now is None else float(now)
+    pool_path, lock_path = _warm_tabs_pool_paths(ipc_dir)
+    with _exclusive_file_lock(lock_path):
+        existing = _read_json_safe(pool_path)
+        tabs = [t for t in _filter_warm_tabs(existing.get("tabs"), live_target_ids=live_target_ids, ttl_s=ttl_s, now=cur_ts) if t["targetId"] != tid]
+        if len(tabs) >= cap:
+            _atomic_write_private_json(pool_path, {"version": 1, "tabs": tabs})
+            return False
+        eff_acct = account_idx if account_idx is not None else _extract_account_index(url)
+        tabs.append({"targetId": tid, "url": str(url or DEFAULT_GEMINI_URL), "account_idx": eff_acct, "last_used_at": cur_ts, "owned_by_bridge": True})
+        _atomic_write_private_json(pool_path, {"version": 1, "tabs": tabs})
+        return True
+
+def acquire_warm_tab(*, account_idx: Optional[int] = None, live_target_ids: Optional[Sequence[str]] = None, max_tabs: Optional[int] = None, ttl_s: float = DEFAULT_WARM_TAB_TTL_S, ipc_dir: Optional[Path] = None, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """Pop the newest live, unexpired, matching-account bridge-owned warm tab from warm_tabs.json."""
+    if resolve_warm_tabs_max(max_tabs) <= 0:
+        return None
+    cur_ts = time.time() if now is None else float(now)
+    pool_path, lock_path = _warm_tabs_pool_paths(ipc_dir)
+    if not pool_path.is_file():
+        return None
+    with _exclusive_file_lock(lock_path):
+        existing = _read_json_safe(pool_path)
+        raw_tabs = existing.get("tabs") if isinstance(existing.get("tabs"), list) else []
+        tabs = _filter_warm_tabs(raw_tabs, live_target_ids=live_target_ids, ttl_s=ttl_s, now=cur_ts)
+        match_idx = None
+        best_ts = -1.0
+        for idx, item in enumerate(tabs):
+            if item.get("account_idx") == account_idx and float(item.get("last_used_at") or 0.0) >= best_ts:
+                best_ts = float(item.get("last_used_at") or 0.0)
+                match_idx = idx
+        picked = tabs.pop(match_idx) if match_idx is not None else None
+        if picked is not None or len(tabs) != len(raw_tabs):
+            _atomic_write_private_json(pool_path, {"version": 1, "tabs": tabs})
+        return picked
+
+def prune_warm_tabs(*, live_target_ids: Optional[Sequence[str]] = None, ttl_s: float = DEFAULT_WARM_TAB_TTL_S, ipc_dir: Optional[Path] = None, now: Optional[float] = None) -> int:
+    """Prune expired or dead tab entries from warm_tabs.json and return removed count."""
+    cur_ts = time.time() if now is None else float(now)
+    pool_path, lock_path = _warm_tabs_pool_paths(ipc_dir)
+    if not pool_path.is_file():
+        return 0
+    with _exclusive_file_lock(lock_path):
+        raw_tabs = _read_json_safe(pool_path).get("tabs")
+        if not isinstance(raw_tabs, list):
+            return 0
+        kept = _filter_warm_tabs(raw_tabs, live_target_ids=live_target_ids, ttl_s=ttl_s, now=cur_ts)
+        removed = max(0, len(raw_tabs) - len(kept))
+        if removed:
+            _atomic_write_private_json(pool_path, {"version": 1, "tabs": kept})
+        return removed
+
+def should_reload_stalled_tab(state: Optional[Mapping[str, Any]], unchanged_s: float = 0.0, stall_threshold_s: float = 15.0) -> bool:
+    """Return True only when an unhydrated page is genuinely stalled rather than actively loading."""
+    if not isinstance(state, Mapping):
+        return False
+    if bool(state.get("hasBox") or state.get("boxVis")):
+        return False
+    ready_state = str(state.get("readyState") or "").strip().lower()
+    if ready_state not in ("interactive", "loading"):
+        return False
+    try:
+        scripts = int(state.get("scripts") if state.get("scripts") is not None else (state.get("scriptCount") or 0))
+    except (TypeError, ValueError):
+        scripts = 0
+    try:
+        raw_bl = state.get("bodyLen") if state.get("bodyLen") is not None else state.get("bl")
+        body_len = int(raw_bl if raw_bl is not None else 0)
+    except (TypeError, ValueError):
+        body_len = 0
+    if scripts > 12 or body_len > 30000:
+        return False
+    return float(unchanged_s) >= float(stall_threshold_s)
+
 def _chunk_text_utf8(text, max_bytes=DEFAULT_PASTE_CHUNK_BYTES):
     budget = max(256, int(max_bytes))
     if not text or len(text.encode("utf-8")) <= budget:
@@ -874,6 +1007,9 @@ class _BaseTransport:
     def eval_dropzone(self, method, arg):
         call = f"appendChunk({json.dumps(arg['key'])},{json.dumps(arg['chunk'])},{'true' if arg['reset'] else 'false'})" if method == "appendChunk" else (f"clearCache({json.dumps(arg['key'])})" if method == "clearCache" else f"{method}({json.dumps(arg['key'])},{json.dumps(arg['name'])},{json.dumps(arg['mime'])})")
         return self.eval_js(f"({gemini_dom_js.DROPZONE_UPLOAD_JS.strip()})().{call}")
+    def reload(self, *, ignore_cache: bool = False) -> None:
+        del ignore_cache
+        self.eval_js("location.reload()")
     def poll_until(self, fn, max_s, interval_s=0.15):
         dl = time.monotonic() + max_s
         while True:
@@ -887,6 +1023,12 @@ class _PlaywrightTransport(_BaseTransport):
         self.page = page
     def eval_js(self, expr, arg=None, timeout_s=30.0):
         return self.page.evaluate(expr) if arg is None else self.page.evaluate(expr, arg)
+    def reload(self, *, ignore_cache: bool = False) -> None:
+        del ignore_cache
+        with contextlib.suppress(Exception):
+            self.page.reload(wait_until="domcontentloaded", timeout=15000)
+            return
+        self.eval_js("location.reload()")
     call_js = eval_js
     def escape(self):
         with contextlib.suppress(Exception):
@@ -1068,6 +1210,12 @@ class _HarnessTransport(_BaseTransport):
         return bool(self._j("click_model", __TARGET__=cand.lower()))
     def goto(self, url, timeout_s=30.0):
         return self._goto(url) if self.legacy_single_tab else self.cdp("Page.navigate", url=url, _response_timeout=timeout_s)
+    def reload(self, *, ignore_cache: bool = False) -> None:
+        if not self.legacy_single_tab and callable(self._cdp) and self._sid_getter() is not None:
+            with contextlib.suppress(Exception):
+                self.cdp("Page.reload", ignoreCache=bool(ignore_cache), _response_timeout=15.0)
+                return
+        self.eval_js("location.reload()")
     def cdp(self, method, _response_timeout=30.0, **params):
         return self._cdp(method, **params) if self.legacy_single_tab else self._cdp(method, session_id=self._sid_getter(), _response_timeout=_response_timeout, **params)
     def eval_js(self, expr, arg=None, timeout_s=30.0):
@@ -1210,7 +1358,7 @@ class GeminiRelayDriver:
     def __init__(self, transport):
         self.t = transport
 
-    def wait_ready(self, max_wait=35.0, *, timeout_s: Optional[float] = None, ready_timeout_s: Optional[float] = None):
+    def wait_ready(self, max_wait=35.0, *, timeout_s: Optional[float] = None, ready_timeout_s: Optional[float] = None, on_respawn_tab: Optional[Any] = None):
         eff_max_wait = float(max_wait)
         short_override = False
         if ready_timeout_s is not None:
@@ -1223,12 +1371,18 @@ class GeminiRelayDriver:
                     short_override = eff_max_wait < 5.0
         if eff_max_wait < 5.0:
             short_override = True
-        started, reloaded = time.monotonic(), False
+        started, reloads, respawns = time.monotonic(), 0, 0
         sleep_step = min(0.4, max(0.02, eff_max_wait / 5.0)) if eff_max_wait < 2.0 else 0.4
         box_dwell_s = min(2.0, eff_max_wait * 0.5) if eff_max_wait < 4.0 else 2.0
-        def _poll_until(deadline_ts: float, *, allow_blank_reload: bool) -> Optional[Tuple[bool, str]]:
-            nonlocal reloaded
+        def _do_reload() -> None:
+            nonlocal reloads
+            reloads += 1
+            with contextlib.suppress(Exception):
+                self.t.reload(ignore_cache=False)
+        def _poll_until(deadline_ts: float, *, allow_stall_reload: bool, allow_respawn: bool) -> Optional[Tuple[bool, str]]:
             box_seen_at = None
+            last_sig = None
+            last_progress_at = time.monotonic()
             while time.monotonic() < deadline_ts:
                 if auth := self.t.check_auth():
                     return False, auth
@@ -1239,38 +1393,58 @@ class GeminiRelayDriver:
                         return True, ""
                 else:
                     box_seen_at = None
-                    if allow_blank_reload and not reloaded and isinstance(st, dict) and (time.monotonic() - started) >= 15.0 and st.get("readyState") == "complete" and int(st.get("textLen") or 0) < 40:
-                        reloaded = True
-                        with contextlib.suppress(Exception):
-                            self.t.eval_js("location.reload()")
-                        self.t.sleep(1.0)
-                        continue
+                    now_ts = time.monotonic()
+                    if isinstance(st, dict):
+                        cur_sig = (int(st.get("bodyLen") or 0), int(st.get("scripts") or 0), str(st.get("readyState") or ""))
+                        if cur_sig != last_sig:
+                            last_sig, last_progress_at = cur_sig, now_ts
+                        unchanged_s = now_ts - last_progress_at
+                        blank_complete = (now_ts - started) >= 15.0 and st.get("readyState") == "complete" and int(st.get("textLen") or 0) < 40
+                        if allow_stall_reload and reloads == 0 and (blank_complete or should_reload_stalled_tab(st, unchanged_s=unchanged_s, stall_threshold_s=15.0)):
+                            _do_reload()
+                            last_sig, last_progress_at = None, time.monotonic()
+                            self.t.sleep(1.0)
+                            continue
+                        if allow_respawn and callable(on_respawn_tab) and not short_override and reloads >= 1 and respawns == 0 and (now_ts - started) >= 34.0 and should_reload_stalled_tab(st, unchanged_s=unchanged_s, stall_threshold_s=15.0):
+                            return None
                 self.t.sleep(sleep_step)
             return None
-        if (early := _poll_until(started + eff_max_wait, allow_blank_reload=True)) is not None:
+        if (early := _poll_until(started + eff_max_wait, allow_stall_reload=True, allow_respawn=True)) is not None:
             return early
         if auth := self.t.check_auth():
             return False, auth
         d = self.t.eval_js(_JS_SNIPPETS["ready_diag"])
         if isinstance(d, dict) and d.get("signinVis"):
             return False, "signin_required"
-        if not reloaded and isinstance(d, dict) and str(d.get("readyState") or "").lower() in ("loading", "interactive") and not d.get("hasBox"):
-            reloaded = True
-            base_to = float(timeout_s) if timeout_s is not None else eff_max_wait
-            extra_s = min(25.0, max(12.0, base_to * 0.15))
-            if short_override:
-                extra_s = min(extra_s, max(0.05, eff_max_wait))
-            with contextlib.suppress(Exception):
-                self.t.eval_js("location.reload()")
+        base_to = float(timeout_s) if timeout_s is not None else eff_max_wait
+        extra_s = min(25.0, max(12.0, base_to * 0.15))
+        if short_override:
+            extra_s = min(extra_s, max(0.05, eff_max_wait))
+        if reloads == 0 and isinstance(d, dict) and str(d.get("readyState") or "").lower() in ("loading", "interactive") and not d.get("hasBox"):
+            _do_reload()
             reload_dl = time.monotonic() + extra_s
             self.t.sleep(min(1.0, extra_s * 0.25) if extra_s < 5.0 else 1.0)
-            if (retry_res := _poll_until(reload_dl, allow_blank_reload=False)) is not None:
+            if (retry_res := _poll_until(reload_dl, allow_stall_reload=False, allow_respawn=False)) is not None:
                 return retry_res
             if auth := self.t.check_auth():
                 return False, auth
             d = self.t.eval_js(_JS_SNIPPETS["ready_diag"])
+        if callable(on_respawn_tab) and not short_override and respawns == 0 and isinstance(d, dict) and str(d.get("readyState") or "").lower() in ("loading", "interactive") and not d.get("hasBox"):
+            respawns += 1
+            with contextlib.suppress(Exception):
+                on_respawn_tab()
+            respawn_dl = time.monotonic() + max(18.0, extra_s)
+            self.t.sleep(1.0)
+            if (retry2 := _poll_until(respawn_dl, allow_stall_reload=False, allow_respawn=False)) is not None:
+                return retry2
+            if auth := self.t.check_auth():
+                return False, auth
+            d = self.t.eval_js(_JS_SNIPPETS["ready_diag"])
         if isinstance(d, dict):
-            return (False, "signin_required") if d.get("signinVis") else (False, f"timeout_waiting_for_gemini_ready(url={d.get('url', '')},readyState={d.get('readyState', 'unknown')},hasBox={str(bool(d.get('hasBox'))).lower()},hasModeBtn={str(bool(d.get('hasModeBtn'))).lower()})")
+            if d.get("signinVis"):
+                return False, "signin_required"
+            diag_tail = f",bodyLen={int(d.get('bodyLen') or 0)},scripts={int(d.get('scripts') or 0)},pendingBoq={int(d.get('pendingBoq') or 0)},reloads={reloads},respawns={respawns}" if ("bodyLen" in d or reloads or respawns) else ""
+            return False, f"timeout_waiting_for_gemini_ready(url={d.get('url', '')},readyState={d.get('readyState', 'unknown')},hasBox={str(bool(d.get('hasBox'))).lower()},hasModeBtn={str(bool(d.get('hasModeBtn'))).lower()}{diag_tail})"
         return False, "timeout_waiting_for_gemini_ready(url=,readyState=unknown,hasBox=false,hasModeBtn=false)"
 
     def select_model(self, cand_list, thinking="", diag_out=None):
@@ -1517,10 +1691,22 @@ class GeminiRelayDriver:
         return saved
 
     @staticmethod
-    def should_extend_grace(tracker: StreamSettleTracker, eff_now: float, stream_idle_s: float) -> bool:
-        if (tracker.max_len <= 0 and tracker.max_img_count <= 0) or tracker.last_growth_at is None or (eff_now - tracker.last_growth_at) > stream_idle_s:
+    def should_extend_grace(tracker: StreamSettleTracker, eff_now: float, stream_idle_s: float, *, thinking_grace_s: float = DEFAULT_THINKING_GRACE_SECONDS) -> bool:
+        if tracker.max_len <= 0 and tracker.max_img_count <= 0:
+            stop_active = bool(getattr(tracker, "last_stop_visible", False))
+            last_stop_at = getattr(tracker, "last_stop_visible_at", None)
+            stop_recent = stop_active or (last_stop_at is not None and (eff_now - last_stop_at) <= 15.0)
+            if not stop_recent:
+                return False
+            start_at = getattr(tracker, "thinking_grace_start_at", None)
+            if start_at is None:
+                start_at = last_stop_at
+            return start_at is None or (eff_now - start_at) <= float(thinking_grace_s)
+        if tracker.last_growth_at is None or (eff_now - tracker.last_growth_at) > stream_idle_s:
             return False
-        return (tracker.grace_stop_gone_at is None or (eff_now - tracker.grace_stop_gone_at) <= 15.0) if tracker.grace_entered else ((eff_now - tracker.last_growth_at) <= 15.0)
+        if tracker.grace_entered:
+            return tracker.grace_stop_gone_at is None or (eff_now - tracker.grace_stop_gone_at) <= 15.0
+        return True
 
 def _select_gemini_model(page, requested_model, thinking=""):
     _MODEL_SELECT_DIAG_LOCAL.last_diag = {}
@@ -1778,6 +1964,13 @@ def _shared_js_const_pairs(*, js_mode):
 def _build_ego_shared_js_defs() -> str:
     return "\n".join(f"const {k} = {v};" for k, v in _shared_js_const_pairs(js_mode=True)) + "\n" + _EGO_GEMINI_CORE_JS
 
+def compute_cascade_budget_s(timeout_s: int) -> int:
+    """Compute bounded cumulative cascade wall-clock budget across all fallback hops."""
+    t = max(15, int(timeout_s))
+    if t <= 420:
+        return min(max(t + 180, int(t * 1.6)), 600)
+    return t + 180
+
 def _build_browser_harness_relay_script(*, task_id: str, task_text: str, snapshot_path_str: str = "", attachments: Sequence[str] = (), gemini_url: Optional[str] = DEFAULT_GEMINI_URL, candidates: Optional[List[str]] = None, thinking: str = "High", timeout: int = 240, upload_timeout: float = 30.0, debug_upload: bool = False, tool_mode: str = "", assets_out_dir: Optional[Union[str, Path]] = None, slot_id: int = 0, upload_stall_fast_fail_s: Optional[float] = None, req_file: Optional[Union[str, Path]] = None) -> str:
     combined = list(dict.fromkeys(s for item in (snapshot_path_str, *list(attachments)) if (s := (item or "").strip())))
     cand_list, target_gemini = (list(candidates) if candidates else _build_harness_model_candidates("4 Neon")), ((gemini_url or "").strip() or DEFAULT_GEMINI_URL)
@@ -1793,12 +1986,13 @@ def _build_browser_harness_relay_script(*, task_id: str, task_text: str, snapsho
         ("LEGACY_SINGLE_TAB", repr(legacy_single_tab)), ("GEMINI_URL", json.dumps(target_gemini)), ("TASK_ID", json.dumps(task_id)), ("TASK_TEXT", json.dumps("" if spill_req else task_text)),
         ("ATTACHMENTS", json.dumps([] if spill_att else combined)), ("ASSETS_OUT_DIR", json.dumps(assets_dir_str)), ("CANDIDATES", json.dumps([] if spill_req else cand_list)), ("THINKING", json.dumps(thinking)),
         ("THINKING_CANDIDATES", json.dumps(_build_thinking_candidates(thinking))), ("TOOL_MODE", json.dumps(tool_mode or "")), ("TIMEOUT_S", str(int(max(15, int(timeout))))),
+        ("CASCADE_BUDGET_S", str(compute_cascade_budget_s(timeout))), ("STREAM_IDLE_S", str(float(DEFAULT_STREAM_IDLE_SECONDS))),
         ("UPLOAD_TIMEOUT_S", str(float(max(5.0, float(upload_timeout))))), ("RETRY_TIMEOUT_S", str(suggested_retry_timeout(timeout))),
         ("EXTRACT_EVAL_TIMEOUT_S", "max(30.0, min(90.0, float(TIMEOUT_S) * 0.25))"), ("UPLOAD_STALL_FAST_FAIL_S", str(float(resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s)))),
         ("DEBUG_UPLOAD", repr(bool(debug_upload))), ("SLOT_ID", str(int(max(0, int(slot_id))))), ("CHUNK_SIZE", str(HARNESS_PASTE_CHUNK_CHARS)), ("RESULT_PREFIX", "'AGY_RELAY_RESULT_JSON:'"),
         ("RESULT_FILE_PREFIX", "'AGY_RELAY_RESULT_FILE:'"), ("AGY_DOM_JS_SRC", "''"), ("_REPO_DIR", json.dumps(_THIS_DIR)), ("_CHAT_URL_PATH_RE", "re.compile(r'/app/[A-Za-z0-9_-]{6,}')"),
     ] + _shared_js_const_pairs(js_mode=False)
-    header = "\n".join(["import json, os, re, sys, time", "from dataclasses import dataclass", "from pathlib import Path", "from typing import Optional", stream_settle_py_src] + [f"{k} = {v}" for k, v in scalars] + ["if _REPO_DIR not in sys.path:\n    sys.path.insert(0, _REPO_DIR)", "from web_relay import GeminiRelayDriver, _HarnessTransport"])
+    header = "\n".join(["import json, os, re, sys, time", "from dataclasses import dataclass", "from pathlib import Path", "from typing import Optional", stream_settle_py_src] + [f"{k} = {v}" for k, v in scalars] + ["if _REPO_DIR not in sys.path:\n    sys.path.insert(0, _REPO_DIR)", "from web_relay import BLOCKED_TELEMETRY_URL_PATTERNS, GeminiRelayDriver, _HarnessTransport, _JS_SNIPPETS, _extract_account_index, acquire_warm_tab, register_warm_tab, resolve_warm_tabs_max"])
     body = r"""
 _REQ_FILE = (os.environ.get("AGY_RELAY_REQ_FILE") or "").strip()
 if _REQ_FILE and (os.environ.get("AGY_RELAY_IPC_MODE") or "file").strip().lower() != "stdio" and os.path.isfile(_REQ_FILE):
@@ -1857,44 +2051,104 @@ def _s_cdp(m, _response_timeout=30.0, **p): return _driver().t.cdp(m, _response_
 def _s_js(e, _response_timeout=30.0): return _driver().t.eval_js(e, timeout_s=_response_timeout)
 def _s_goto(u, _response_timeout=30.0): return _driver().t.goto(u, timeout_s=_response_timeout)
 # AGY_EOF_ AGY_BRIDGE_READY_TIMEOUT_S location.reload() button[aria-label*="mode" i] timeout_waiting_for_gemini_ready(url= readyState= hasBox= hasModeBtn= create image|生成图片 Page.captureScreenshot upload_stall: The task was not submitted.
-def _wait_ready(max_wait=35.0): return _driver().wait_ready(max_wait=max_wait, timeout_s=TIMEOUT_S)
+def _wait_ready(max_wait=35.0): return _driver().wait_ready(max_wait=max_wait, timeout_s=TIMEOUT_S, on_respawn_tab=globals().get("_harness_respawn_tab"))
 def _select_model(cand_list, thinking_lvl, diag_out=None): pi, pn, _, _ = _driver().select_model(cand_list, thinking=thinking_lvl, diag_out=diag_out); return pi, pn
 def _enable_tool_mode(mode_name): return _driver().enable_tool_mode(mode_name)
 def _upload_attachments(file_paths): return _driver().upload_attachments([{"upload_path": str(fp), "display_name": os.path.basename(str(fp))} for fp in file_paths], upload_timeout=UPLOAD_TIMEOUT_S, debug_upload=DEBUG_UPLOAD, upload_stall_fast_fail_s=UPLOAD_STALL_FAST_FAIL_S)
 def _insert_and_send(text): return _driver().insert_and_send_harness(text)
 def _save_generated_assets(min_idx, out_dir): return _driver().save_generated_assets_harness(min_idx, out_dir)
-tid, started = None, time.monotonic()
+def _harden_session():
+    for _dom in ("Page.enable", "DOM.enable", "Runtime.enable"): _s_cdp(_dom, _response_timeout=15.0)
+    for _m, _kw in (("Emulation.setFocusEmulationEnabled", {"enabled": True}), ("Page.setWebLifecycleState", {"state": "active"}), ("Network.enable", {}), ("Network.setBlockedURLs", {"urls": list(BLOCKED_TELEMETRY_URL_PATTERNS)})):
+        try: cdp(_m, session_id=sid, _response_timeout=10.0, **_kw)
+        except Exception: pass
+def _live_target_ids():
+    try:
+        res = cdp("Target.getTargets", _response_timeout=10.0)
+        if isinstance(res, dict) and isinstance(res.get("targetInfos"), list): return [str(t.get("targetId")) for t in res["targetInfos"] if isinstance(t, dict) and t.get("targetId")]
+    except Exception: pass
+    return None
+def _close_tab_now():
+    global tid, sid
+    for _fn in (lambda: sid is not None and cdp("Target.detachFromTarget", sessionId=sid, _response_timeout=10.0), lambda: tid is not None and cdp("Target.closeTarget", targetId=tid, _response_timeout=10.0)):
+        try: _fn()
+        except Exception: pass
+    sid = None; tid = None
+def _open_fresh_tab():
+    global tid, sid, tab_owned_by_bridge
+    tid = cdp("Target.createTarget", url="about:blank", background=True, _response_timeout=15.0)["targetId"]
+    sid = cdp("Target.attachToTarget", targetId=tid, flatten=True, _response_timeout=15.0)["sessionId"]
+    tab_owned_by_bridge = True
+    _harden_session()
+def _is_clean_chat_ready(want_acct_idx):
+    try:
+        if _driver().t.check_auth(): return False
+        st = _s_js(_JS_SNIPPETS["ready_diag"])
+        if not isinstance(st, dict) or st.get("signinVis") or not st.get("hasBox") or not st.get("hasModeBtn"): return False
+        if bool(_s_js("(" + STOP_DOM_JS_FN + ")().isStopActive()")): return False
+        cur_u = str(st.get("url") or "")
+        if want_acct_idx is not None and _extract_account_index(cur_u) != want_acct_idx: return False
+        if want_acct_idx is None and _extract_account_index(cur_u) is not None: return False
+        return True
+    except Exception: return False
+def _reset_to_new_chat(max_wait_s=4.0):
+    try:
+        if not _s_js(_JS_SNIPPETS["click_new_chat"]): return False
+        dl = time.monotonic() + float(max_wait_s)
+        while time.monotonic() < dl:
+            st = _s_js(_JS_SNIPPETS["ready_state"])
+            cnt = _s_js("document.querySelectorAll('model-response').length")
+            stop_act = bool(_s_js("(" + STOP_DOM_JS_FN + ")().isStopActive()"))
+            if isinstance(st, dict) and st.get("boxVis") and st.get("modeVis") and not stop_act and int(cnt or 0) == 0: return True
+            wait(0.2)
+    except Exception: pass
+    return False
+tid, started, tab_owned_by_bridge, reused_warm_tab, final_result = None, time.monotonic(), False, False, None
+KEEP_OPEN = os.environ.get("AGY_BRIDGE_KEEP_TAB_OPEN", "").strip() == "1"
 try:
     target_url, account_prefix = _infer_target_url(GEMINI_URL)
+    target_acct_idx = _extract_account_index(target_url)
+    def _respawn_tab():
+        _close_tab_now(); _open_fresh_tab(); _s_goto(target_url)
+    globals()["_harness_respawn_tab"] = None if LEGACY_SINGLE_TAB else _respawn_tab
 __TAB_OPEN_BLOCK__
-    _s_goto(target_url); ok_ready, reason = _wait_ready()
+    if not reused_warm_tab:
+        _s_goto(target_url); ok_ready, reason = _wait_ready()
+    else:
+        ok_ready, reason = True, ""
     if not ok_ready: _emit({"ok": False, "auth_error": any(k in reason for k in ("redirect:", "auth_gate:", "signin_required")), "upload_error": False, "error": reason})
     else:
         if AGY_DOM_JS_SRC:
             try: _driver().t._install_agy_dom_chunked(AGY_DOM_JS_SRC)
             except Exception: pass
-        idx, final_result, last_err = 0, None, ""
+        idx, final_result, last_err, hop_attempts, cascade_deadline = 0, None, "", 0, started + float(CASCADE_BUDGET_S)
         while idx < len(CANDIDATES):
             if idx > 0:
+                rem_budget = cascade_deadline - time.monotonic()
+                if rem_budget < 90.0:
+                    last_err = f"{last_err} [cascade_budget_exhausted: remaining={rem_budget:.1f}s < 90.0s, elapsed={time.monotonic() - started:.1f}s/{CASCADE_BUDGET_S}s, hops={hop_attempts}]"
+                    final_result = None; break
                 _s_goto(target_url); ok_r2, r2 = _wait_ready()
                 if not ok_r2: _emit({"ok": False, "auth_error": any(k in r2 for k in ("redirect:", "auth_gate:", "signin_required")), "upload_error": False, "error": r2}); final_result = None; break
                 if AGY_DOM_JS_SRC:
                     try: _driver().t._install_agy_dom_chunked(AGY_DOM_JS_SRC)
                     except Exception: pass
+            hop_attempts += 1
+            hop_timeout_s = int(TIMEOUT_S) if idx == 0 else max(90, min(int(TIMEOUT_S), int(cascade_deadline - time.monotonic())))
             model_diag = {}; picked_offset, selected_model = _select_model(CANDIDATES[idx:], THINKING, diag_out=model_diag)
             actual_idx, fallback_used = idx + picked_offset, (idx + picked_offset) > 0 or (selected_model.lower() != CANDIDATES[0].lower())
             if TOOL_MODE: _enable_tool_mode(TOOL_MODE)
             if ATTACHMENTS: _upload_attachments(ATTACHMENTS)
             initial_count = _insert_and_send(TASK_TEXT)
-            base_deadline, _env_grace = time.monotonic() + TIMEOUT_S, os.environ.get("AGY_BRIDGE_STREAM_GRACE_SECONDS", "").strip()
-            try: grace_cap_s = max(0, min(720, int(float(_env_grace)))) if _env_grace else min(360, max(120, int(TIMEOUT_S)))
-            except Exception: grace_cap_s = min(360, max(120, int(TIMEOUT_S)))
+            base_deadline, _env_grace = time.monotonic() + hop_timeout_s, os.environ.get("AGY_BRIDGE_STREAM_GRACE_SECONDS", "").strip()
+            try: grace_cap_s = max(0, min(720, int(float(_env_grace)))) if _env_grace else min(360, max(120, int(hop_timeout_s)))
+            except Exception: grace_cap_s = min(360, max(120, int(hop_timeout_s)))
             if not (int(TIMEOUT_S) >= 30 or os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower() in ("1", "true", "yes", "on")): grace_cap_s = 0
-            hard_deadline, img_wait_dl, tracker = base_deadline + grace_cap_s, time.monotonic() + min(float(TIMEOUT_S), 90.0), StreamSettleTracker(baseline_count=initial_count, min_stable_hits=3, min_stable_span_s=2.0)
+            hard_deadline, img_wait_dl, tracker = min(cascade_deadline, base_deadline + grace_cap_s), time.monotonic() + min(float(hop_timeout_s), 90.0), StreamSettleTracker(baseline_count=initial_count, min_stable_hits=3, min_stable_span_s=2.0)
             v_off, settled, upstream_error, captured_chat_url, consecutive_eval_timeouts, active_turn_idx, last_snap = 0.0, False, False, "", 0, None, None
             while True:
                 now = time.monotonic(); eff_now = now + v_off
-                if now >= base_deadline and (grace_cap_s <= 0 or now >= hard_deadline or not GeminiRelayDriver.should_extend_grace(tracker, eff_now, 60.0)): break
+                if now >= base_deadline and (grace_cap_s <= 0 or now >= hard_deadline or not GeminiRelayDriver.should_extend_grace(tracker, eff_now, STREAM_IDLE_S)): break
                 probe_expr = ("(() => {const settleMod = (" + STREAM_SETTLE_JS_FN + ")(), domMod = (" + STOP_DOM_JS_FN + ")(), findTurnFn = (" + FIND_ACTIVE_TURN_JS_FN + "), nodes = document.querySelectorAll('model-response'), stopActive = Boolean(domMod.isStopActive());const hasSpinner = Array.from(document.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator')).some(sp => { const r = sp.getBoundingClientRect(), s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });const activeTurn = findTurnFn({selectors: ['model-response']}), hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== 'no_baseline'), latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > " + str(initial_count) + " ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1, effCount = latest ? Math.max(nodes.length, " + str(initial_count) + " + 1) : nodes.length;let err = false, sig = '', len = 0, imgCnt = 0, svgCnt = 0, unclosedFence = false;if (latest) { const cleanText = settleMod.extractCleanResponseText(latest); len = cleanText.length; unclosedFence = settleMod.hasUnclosedCodeFence(cleanText); imgCnt = Array.from(latest.querySelectorAll('img')).filter(im => { const r = im.getBoundingClientRect(); return (im.naturalWidth || r.width || 0) >= 150 && (im.naturalHeight || r.height || 0) >= 100; }).length; svgCnt = Array.from(latest.querySelectorAll('svg[viewBox]')).filter(sv => !sv.closest('button, mat-icon, model-thoughts, .thoughts-container')).length; sig = len + ':' + imgCnt + ':' + svgCnt + ':' + cleanText.slice(-80); const _tc = (latest.textContent || ''), rawT = _tc.length < 600 ? _tc.trim() : '', low = rawT.toLowerCase(); if (rawT.length > 0 && rawT.length < 280 && (low.includes('sorry, something went wrong') || low.includes('i encountered an error doing what you asked') || low.includes('could you try again') || low.includes(\"i'm having a hard time fulfilling your request\"))) err = true; }for (const a of document.querySelectorAll('[role=\"alert\"], .error-message')) { const r = a.getBoundingClientRect(), at = (a.innerText || '').toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes('sorry, something went wrong') || at.includes('encountered an error') || at.includes('hard time fulfilling'))) err = true; }return {count: effCount, activeIdx, stopActive, hasSpinner, err, len, imgCnt, svgCnt, sig, unclosedFence, href: (location.href || '')};})()")
                 try: probe = _s_js(probe_expr) or {}; consecutive_eval_timeouts = 0
                 except Exception as _pe:
@@ -1928,17 +2182,44 @@ __TAB_OPEN_BLOCK__
                 _emit_timeout(f"Timed out mid-stream while Gemini was still generating ({TASK_ID}). " if mid_stop else (f"Timed out before Gemini response settled ({TASK_ID}). " if partial_md else f"Timed out waiting for Gemini response via browser-harness ({TASK_ID}). "), _current_chat_url(), partial_md); final_result = None; break
             result_md, saved_assets, chat_url = _extract_current_md(), _save_generated_assets(initial_count, ASSETS_OUT_DIR) if ASSETS_OUT_DIR else [], _current_chat_url()
             if not result_md and not saved_assets: _emit_timeout(f"Timed out waiting for Gemini response via browser-harness ({TASK_ID}). ", chat_url); final_result = None; break
-            final_result = {"ok": True, "result_md": result_md or f"# Result: {TASK_ID}\n\nGenerated {len(saved_assets)} visual asset(s).\n", "selected_model": selected_model, "fallback_used": fallback_used, "latency_s": round(max(0.0, time.monotonic() - started), 3), "gemini_account_prefix": account_prefix, "chat_url": chat_url, "saved_assets": saved_assets, "possible_truncation": bool(getattr(last_snap, "possible_truncation", False)), "stall_recovered": int(getattr(last_snap, "stall_recovered", 0)), **{k: model_diag[k] for k in ("picker_items_seen", "model_select_attempts") if model_diag.get(k) not in (None, [])}}
+            final_result = {"ok": True, "result_md": result_md or f"# Result: {TASK_ID}\n\nGenerated {len(saved_assets)} visual asset(s).\n", "selected_model": selected_model, "fallback_used": fallback_used, "warm_pool": reused_warm_tab, "spa_reset_used": reused_warm_tab, "latency_s": round(max(0.0, time.monotonic() - started), 3), "gemini_account_prefix": account_prefix, "chat_url": chat_url, "saved_assets": saved_assets, "possible_truncation": bool(getattr(last_snap, "possible_truncation", False)), "stall_recovered": int(getattr(last_snap, "stall_recovered", 0)), **{k: model_diag[k] for k in ("picker_items_seen", "model_select_attempts") if model_diag.get(k) not in (None, [])}}
             break
         if final_result is not None: _emit(final_result)
-        elif last_err and idx >= len(CANDIDATES): _emit({"ok": False, "auth_error": False, "upload_error": False, "error": last_err})
+        elif last_err and (idx >= len(CANDIDATES) or "cascade_budget_exhausted" in last_err): _emit({"ok": False, "auth_error": False, "upload_error": False, "error": last_err})
 except Exception as exc:
     msg = str(exc); _emit({"ok": False, "auth_error": msg.startswith("AUTH_ERROR:"), "upload_error": msg.startswith("UPLOAD_ERROR:"), "error": msg.split(":", 1)[1] if msg.startswith(("AUTH_ERROR:", "UPLOAD_ERROR:")) else msg})
 finally:
 __TAB_CLOSE_BLOCK__
 """
-    tab_open = '    tid = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]; switch_tab(tid); activate_tab(tid)' if legacy_single_tab else '    tid = cdp("Target.createTarget", url="about:blank", background=True, _response_timeout=15.0)["targetId"]; sid = cdp("Target.attachToTarget", targetId=tid, flatten=True, _response_timeout=15.0)["sessionId"]\n    for _dom in ("Page.enable", "DOM.enable", "Runtime.enable"): _s_cdp(_dom, _response_timeout=15.0)\n    for _m, _kw in (("Emulation.setFocusEmulationEnabled", {"enabled": True}), ("Page.setWebLifecycleState", {"state": "active"})):\n        try: cdp(_m, session_id=sid, _response_timeout=10.0, **_kw)\n        except Exception: pass'
-    tab_close = '    if tid is not None:\n        try: close_tab(tid)\n        except Exception: pass' if legacy_single_tab else '    for _fn in (lambda: sid is not None and cdp("Target.detachFromTarget", sessionId=sid, _response_timeout=10.0), lambda: tid is not None and cdp("Target.closeTarget", targetId=tid, _response_timeout=10.0)):\n        try: _fn()\n        except Exception: pass'
+    tab_open_multi = (
+        '    if resolve_warm_tabs_max() > 0 and os.environ.get("AGY_BRIDGE_COLD", "").strip() != "1":\n'
+        '        _live0 = _live_target_ids()\n'
+        '        while _live0 is not None and (_warm_rec := acquire_warm_tab(account_idx=target_acct_idx, live_target_ids=_live0)) is not None:\n'
+        '            try:\n'
+        '                tid = _warm_rec["targetId"]\n'
+        '                sid = cdp("Target.attachToTarget", targetId=tid, flatten=True, _response_timeout=15.0)["sessionId"]\n'
+        '                tab_owned_by_bridge = True\n'
+        '                _harden_session()\n'
+        '                if _is_clean_chat_ready(target_acct_idx) and _reset_to_new_chat(4.0):\n'
+        '                    reused_warm_tab = True\n'
+        '                    break\n'
+        '            except Exception: pass\n'
+        '            _close_tab_now()\n'
+        '    if not reused_warm_tab: _open_fresh_tab()'
+    )
+    tab_close_multi = (
+        '    _pooled_back = False\n'
+        '    if final_result is not None and final_result.get("ok") is True and tab_owned_by_bridge and not KEEP_OPEN and resolve_warm_tabs_max() > 0 and tid is not None and sid is not None:\n'
+        '        _live1 = _live_target_ids()\n'
+        '        if _live1 is not None and tid in _live1 and _reset_to_new_chat(2.0):\n'
+        '            if register_warm_tab(tid, url=target_url, account_idx=target_acct_idx, live_target_ids=_live1, owned_by_bridge=True):\n'
+        '                try: cdp("Target.detachFromTarget", sessionId=sid, _response_timeout=10.0)\n'
+        '                except Exception: pass\n'
+        '                _pooled_back = True\n'
+        '    if not _pooled_back: _close_tab_now()'
+    )
+    tab_open = '    tid = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]; switch_tab(tid); activate_tab(tid)' if legacy_single_tab else tab_open_multi
+    tab_close = '    if tid is not None:\n        try: close_tab(tid)\n        except Exception: pass' if legacy_single_tab else tab_close_multi
     return header + body.replace("__TAB_OPEN_BLOCK__", tab_open).replace("__TAB_CLOSE_BLOCK__", tab_close).replace("__RETRY_TIMEOUT_S__", str(suggested_retry_timeout(timeout)))
 
 def _extract_json_marker(text, marker, expect_type):
@@ -2459,7 +2740,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
     if (envG && Number.isFinite(Number(envG)) && Number(envG) >= 0) graceCapMs = Math.min(720, Math.floor(Number(envG))) * 1000;
     const fg = typeof process !== "undefined" && process.env && process.env.AGY_BRIDGE_FORCE_STREAM_GRACE ? String(process.env.AGY_BRIDGE_FORCE_STREAM_GRACE).trim().toLowerCase() : ""; graceEligible = timeoutS >= 30 || ["1", "true", "yes", "on"].includes(fg); if (!graceEligible) graceCapMs = 0;
   }
-  const hardDeadline = deadline + graceCapMs, streamIdleMs = 60000; let waitRes = null, effectiveDeadline = deadline;
+  const hardDeadline = deadline + graceCapMs, streamIdleMs = 90000; let waitRes = null, effectiveDeadline = deadline;
   while (Date.now() < effectiveDeadline) {
     const sliceMs = Math.min(8000, enableGrace ? Math.max(50, effectiveDeadline - Date.now()) : Math.max(400, effectiveDeadline - Date.now())), step = await waitWindowSlice(page, "__agyWaitState", sliceMs, { status: "timeout", probe: {} });
     if (step && !step.pending) { waitRes = step; break; }
