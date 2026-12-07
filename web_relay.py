@@ -716,9 +716,19 @@ def _build_model_candidates(req):
 def _build_thinking_candidates(t):
     return [] if not (w := (t or "").strip().lower()) else (["xhigh", "extra high", "high"] if w in ("xhigh", "extra high", "extra-high") else [w])
 
+_AUTO_PILL_LABELS = frozenset(("", "auto", "default", "\u81ea\u52a8", "\u81ea\u52d5"))
+
+
 def _model_matches_label(label, cand, *, allow_bare=True):
     low, target = (label or "").strip().lower(), (cand or "").strip().lower()
-    return bool(low and target and (target in low or (allow_bare and (bare := re.sub(r"^4\s+", "", target).strip()) and re.search(rf"(?<![a-z0-9]){re.escape(bare)}(?![a-z0-9])", low))))
+    if not low or not target:
+        return False
+    if low == target or re.search(rf"(?<![a-z0-9]){re.escape(target)}(?![a-z0-9])", low):
+        return True
+    if not allow_bare:
+        return False
+    bare = re.sub(r"^4\s+", "", target).strip()
+    return bool(bare and re.search(rf"(?<![a-z0-9]){re.escape(bare)}(?![a-z0-9])", low))
 
 def _chunk_text_utf8(text, max_bytes=DEFAULT_PASTE_CHUNK_BYTES):
     budget = max(256, int(max_bytes))
@@ -1025,7 +1035,7 @@ class GeminiRelayDriver:
                 if self.t.click_model_candidate(last_items, primary):
                     self.t.sleep(0.2)
                     pa = self.t.read_mode_label(sw)
-                    if (not pa) or _model_matches_label(pa, primary) or pa.lower() in ("auto", "default"):
+                    if (not pa) or _model_matches_label(pa, primary) or pa.strip().lower() in _AUTO_PILL_LABELS:
                         sel_model, pill_after, primary_sel = primary, (pa or primary), True
                         break
             if not primary_sel and last_items and (not any(_model_matches_label(t, primary) for _, t, _ in last_items) or any(d and _model_matches_label(t, primary) for _, t, d in last_items)):
@@ -1041,7 +1051,7 @@ class GeminiRelayDriver:
         if not self.t.is_playwright:
             self.t.sleep(0.2)
         post = self.t.read_mode_label(sw)
-        if post and post.lower() not in ("auto", "default") and sel_model != "default" and (not self.t.is_playwright or clicked_think or post != cur_lbl or post != pill_after) and not _model_matches_label(post, sel_model):
+        if post and post.strip().lower() not in _AUTO_PILL_LABELS and sel_model != "default" and (not self.t.is_playwright or clicked_think or post != cur_lbl or post != pill_after) and not _model_matches_label(post, sel_model):
             with contextlib.suppress(Exception):
                 if (re_items := _open_poll(sel_model, 1.5)) is not None:
                     attempts += 1
@@ -1051,7 +1061,7 @@ class GeminiRelayDriver:
                     if not self.t.is_playwright:
                         self.t.sleep(0.2)
                     post = self.t.read_mode_label(sw)
-            if post and post.lower() not in ("auto", "default") and not _model_matches_label(post, sel_model) and (fl := post.splitlines()[0].strip()):
+            if post and post.strip().lower() not in _AUTO_PILL_LABELS and not _model_matches_label(post, sel_model) and (fl := post.splitlines()[0].strip()):
                 sel_model, fallback_used, picked_idx = fl, fl.lower() != primary.lower(), 0
                 for idx, cand in enumerate(cand_list):
                     if _model_matches_label(fl, cand):

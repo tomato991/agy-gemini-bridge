@@ -29,7 +29,7 @@ LOCAL_CONTEXT_HINT_PATTERN = (
 )
 MUTATION_INTENT_PATTERN = (
     r"(?:(?<![A-Za-z])(?:edit|modify|fix|patch|refactor|delete|remove|rewrite|update|write\s+(?:to|into)|apply\s+(?:fix|patch|changes?)|commit|push|merge|rebase)\s+(?:the\s+|this\s+)?(?:file|files|code|bug|line|lines|repo|branch|function|class|module)?(?![A-Za-z])"
-    r"|(?:git\s+(?:commit|push|merge|rebase|checkout|reset))|(?:\u4fee\u6539|\u7f16\u8f91|\u4fee\u590d|\u91cd\u6784|\u5220\u9664|\u65b0\u589e|\u5199\u5165|\u8986\u76d6|\u63d0\u4ea4|\u5408\u5e76|\u63a8\u9001|\u6539\u4e00\u4e0b|\u540c\u610f\u5408\u5165|\u6279\u51c6.{0,30}\u5408\u5165|(?:^|[\uff0c\u3002\uff01\s])\u5408\u5165|\u6682\u4e0d\u5408\u5165|\u6253\s*(?:Release\s*)?Tag|\u4f18\u5316\u4e00\u4e0b.{0,20}(?:table|\u8868\u683c|\u6392\u7248|\u53ef\u89c6\u5316|\u6837\u5f0f|\u5e03\u5c40|UI|\u9875\u9762)|\u589e\u52a0(?:\u4e0a|\u65b0\u7684)|\u505a\u4e00\u4e2a.{0,12}\u6a21\u677f|\u66f4\u65b0\s*(?:readme|\u6587\u6863|\u7ed3\u679c|\u77e9\u9635)|\u62c9\u53d6\u5230\u672c\u5730|\u90e8\u7f72\u6fc0\u6d3b|\u7acb\u5373(?:\u63a8\u8fdb)?\u6267\u884c|\u6267\u884c\s*/compact|\u62c9\u8d77.{0,12}Swarm))"
+    r"|(?<![A-Za-z])rm\s+-[a-z]*[rf][a-z]*(?![A-Za-z])|(?:git\s+(?:commit|push|merge|rebase|checkout|reset))|(?:\u4fee\u6539|\u7f16\u8f91|\u4fee\u590d|\u91cd\u6784|\u5220\u9664|\u65b0\u589e|\u5199\u5165|\u8986\u76d6|\u63d0\u4ea4|\u5408\u5e76|\u63a8\u9001|\u6539\u4e00\u4e0b|\u540c\u610f\u5408\u5165|\u6279\u51c6.{0,30}\u5408\u5165|(?:^|[\uff0c\u3002\uff01\s])\u5408\u5165|\u6682\u4e0d\u5408\u5165|\u6253\s*(?:Release\s*)?Tag|\u4f18\u5316\u4e00\u4e0b.{0,20}(?:table|\u8868\u683c|\u6392\u7248|\u53ef\u89c6\u5316|\u6837\u5f0f|\u5e03\u5c40|UI|\u9875\u9762)|\u589e\u52a0(?:\u4e0a|\u65b0\u7684)|\u505a\u4e00\u4e2a.{0,12}\u6a21\u677f|\u66f4\u65b0\s*(?:readme|\u6587\u6863|\u7ed3\u679c|\u77e9\u9635)|\u62c9\u53d6\u5230\u672c\u5730|\u90e8\u7f72\u6fc0\u6d3b|\u7acb\u5373(?:\u63a8\u8fdb)?\u6267\u884c|\u6267\u884c\s*/compact|\u62c9\u8d77.{0,12}Swarm))"
 )
 COMPLETION_SIGNAL_PATTERN = r"(?:\u6240\u6709\u4efb\u52a1\u90fd?(?:\u6267\u884c)?\u5b8c\u6210|\u6307\u6807\u8fbe\u5230|\u4e4b\u524d\u4e0d\u662f\u8ba9\u4f60|\u540c\u4e00\u4e2a\u77e9\u9635|\u8fd9\u51e0\u4e2a|\u4e0a\u9762(?:\u90a3\u4e2a|\u8fd9\u4e9b)|\u521a\u624d|\u521a\u521a|\u6548\u679c\u4e0d\u9519|\u5dee\u8ddd\u8fd8\u662f\u5f88\u5927|\u9a8c\u6536\u5168\u7eff|\u7ee7\u7eed\u63a8\u8fdb|\u5269\u4f59\s*\d*\s*\u9879|\u5f53\u524d\u8fdb\u5ea6|\u4e0b\u4e00\u6b65\u884c\u52a8\u65b9\u6848|\u6253\u5305\u538b\u7f29|\u53d1\u5230\u98de\u4e66|(?<![A-Za-z])(?:all\s+tasks?\s+(?:done|completed?)|as\s+(?:we\s+)?discussed|above\s+tables?|previous\s+round|same\s+matrix)(?![A-Za-z]))"
 COLLAB_SIGNAL_PATTERN = r"(?:(?:\u548c|\u4e0e|\u8054\u5408|\u53eb\u4e0a|\u8c03\u7528)\s*(?:agy\s*)?bridge(?:\s*(?:carbo+n|neon|hydrogen|pro))?|(?:\u8054\u5408|\u4ea4\u53c9)(?:\u8bc4\u5ba1|\u6838\u5bf9)|\u7ea2\u84dd\u5bf9\u6297\u8fa9\u8bba|/compact)"
@@ -696,7 +696,7 @@ def is_safe_for_background_predispatch_common(prompt: str, *, tier: str = "every
     if not (text := str(prompt or "").strip()) or tier != "everyday" or len(text) > max_chars:
         return False, ("empty_prompt" if not text else ("not_everyday_tier" if tier != "everyday" else "exceeds_max_chars"))
     rules, url_re, sec_re = _safety_rules()
-    scan = url_re.sub(" ", text)
+    scan = " ".join(url_re.sub(" ", text).split())
     if (hit := next((r for r, p in rules if p.search(scan)), None)):
         return False, hit
     return (False, "possible_inline_secret") if sec_re.search(text) else (True, "eligible")
