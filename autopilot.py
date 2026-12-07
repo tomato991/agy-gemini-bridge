@@ -2,9 +2,9 @@
 """Persistent Background Autopilot & Async Job Manager for agy-gemini-bridge."""
 from __future__ import annotations
 
-import argparse, contextlib, copy, functools, hashlib, inspect, json, os, re, signal, socket, subprocess, sys, time
+import argparse, contextlib, copy, functools, hashlib, inspect, json, os, re, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 try: import fcntl
 except ImportError: fcntl = None  # type: ignore[assignment]
@@ -34,6 +34,9 @@ _GUARD_ONLY_KEYS = frozenset(
 )
 DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {**{k: v for k, v in _GUARD_DEFAULTS.items() if k not in _GUARD_ONLY_KEYS}, "response_cache_ttl_s": 900}
 _SPAWNED_PROCS: List[subprocess.Popen] = []
+_SPAWNED_WORKER_PIDS: Set[int] = set()
+_SPAWNED_WORKER_PIDS_LOCK = threading.Lock()
+_MAX_TRACKED_WORKER_PIDS = 256
 _atomic_write_json = functools.partial(_shared_atomic_write_json, mode=0o600, dir_mode=0o700, fsync=True)
 _TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled", "failed", "not_found"})
 _CORR_FIELDS = (("trigger_id", "AGY_BRIDGE_TRIGGER_ID"), ("decision_id", "AGY_BRIDGE_DECISION_ID"), ("session_hash", "AGY_BRIDGE_SESSION_HASH"), ("offload_id", "AGY_BRIDGE_OFFLOAD_ID"), ("attempt_id", "AGY_BRIDGE_ATTEMPT_ID"))
@@ -80,7 +83,30 @@ def _supports_kw(fn: Any, key: str) -> bool:
         ps = inspect.signature(fn).parameters
         return key in ps or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values())
     return False
+def _track_spawned_worker_pid(pid: int) -> None:
+    if pid <= 0:
+        return
+    with _SPAWNED_WORKER_PIDS_LOCK:
+        while len(_SPAWNED_WORKER_PIDS) >= _MAX_TRACKED_WORKER_PIDS:
+            _SPAWNED_WORKER_PIDS.pop()
+        _SPAWNED_WORKER_PIDS.add(pid)
+def _reap_spawned_workers() -> List[int]:
+    with _SPAWNED_WORKER_PIDS_LOCK:
+        pids = list(_SPAWNED_WORKER_PIDS)
+    reaped: List[int] = []
+    for pid in pids:
+        still_running = False
+        with contextlib.suppress(ChildProcessError, OSError):
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            still_running = (wpid == 0)
+        if not still_running:
+            reaped.append(pid)
+    if reaped:
+        with _SPAWNED_WORKER_PIDS_LOCK:
+            _SPAWNED_WORKER_PIDS.difference_update(reaped)
+    return reaped
 def _reap_spawned_procs() -> None:
+    _reap_spawned_workers()
     if _SPAWNED_PROCS: _SPAWNED_PROCS[:] = [p for p in _SPAWNED_PROCS if _safe_poll(p) is None]
 def _safe_poll(proc: subprocess.Popen) -> Optional[int]:
     try: return proc.poll()
@@ -460,8 +486,23 @@ def _scoped_worker_env(job_record: Mapping[str, Any], job_path: Path) -> Iterato
     try: yield
     finally:
         for k, v in prev.items(): os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+def _proc_stat_state(pid: int, *, proc_root: str = "/proc") -> Optional[str]:
+    with contextlib.suppress(OSError, ValueError):
+        raw = Path(proc_root, str(int(pid)), "stat").read_text(encoding="utf-8", errors="replace")
+        rp = raw.rfind(")")
+        if rp >= 0 and (rest := raw[rp + 1 :].split()):
+            return rest[0].strip()
+    return None
+def pid_alive(pid: Any, start_ticks: Optional[str] = None, *, proc_root: str = "/proc") -> bool:
+    if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
+        return False
+    if not _pid_alive(pid):
+        return False
+    if _proc_stat_state(pid, proc_root=proc_root) == "Z":
+        return False
+    return pid_alive_exact(pid, start_ticks, proc_root=proc_root)
 def _job_pid_alive(pid: Any, start_ticks: Optional[str] = None) -> bool:
-    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and _pid_alive(pid) and pid_alive_exact(pid, start_ticks)
+    return pid_alive(pid, start_ticks)
 def is_browser_harness_lock_busy(bridge_root: Optional[Path] = None) -> bool:
     return _is_flock_held(resolve_bridge_root(bridge_root) / "00_STATE" / "browser_harness.lock")
 
@@ -619,6 +660,7 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
     _ensure_secure_dir(jdir := jobs_dir())
     p_hash, now = hashlib.sha256(f"{task_type}|{em}|{et}|{prompt[:2048]}".encode("utf-8", errors="ignore")).hexdigest()[:16], time.time()
 
+    _reap_spawned_workers()
     with _jobs_dir_lock(jdir):
         _prune_old_jobs()
         active_count = 0
@@ -647,6 +689,7 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
     w_cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "_worker", "--job-id", job_id] + (["--no-cache"] if no_cache else [])
     try:
         proc = subprocess.Popen(w_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, env={**os.environ, **_worker_env_vars(record, job_path)})
+        _track_spawned_worker_pid(proc.pid)
         _SPAWNED_PROCS.append(proc)
         _reap_spawned_procs()
         ticks = proc_start_ticks(proc.pid)
@@ -729,14 +772,37 @@ def _finish_worker_job(job_path: Path, fallback: Dict[str, Any], status: str, el
     job = _mutate_job(job_path, _apply, fallback_record=fallback)
     if job.get("status") == status and corr_status: _emit_worker_correlation(job, status=corr_status, elapsed_ms=elapsed_ms, note=corr_note)
     return job
+def compute_worker_watchdog_s(eff_t: int, mode: str) -> float:
+    if raw_ov := _s(os.environ.get("AGY_BRIDGE_WORKER_WATCHDOG_S")):
+        with contextlib.suppress(ValueError):
+            if (ov := float(raw_ov)) > 0:
+                return max(0.05, ov)
+    if _s(mode).lower() == "local-llm":
+        return max(90.0, float(eff_t) + 60.0)
+    return max(float(eff_t) + 240.0, min(float(MAX_JOB_TIMEOUT_SECONDS) + 120.0, float(eff_t) * 2.0 + 120.0))
+def _start_worker_watchdog(job_path: Path, fallback: Dict[str, Any], t0: float, wd_s: float) -> threading.Timer:
+    def _fire() -> None:
+        with contextlib.suppress(Exception):
+            err_msg = f"worker_watchdog_timeout after {wd_s:.0f}s"
+            _finish_worker_job(job_path, fallback, "error", int(round((time.monotonic() - t0) * 1000)), lambda rec: rec.update({"error": rec.get("error") or err_msg}), corr_status="error", corr_note=err_msg)
+        os._exit(124)
+    timer = threading.Timer(wd_s, _fire)
+    timer.daemon = True
+    timer.start()
+    return timer
 def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
     """Internal detached worker entrypoint: executes a queued job via bridge.cmd_run."""
     job_path, t0, my_ticks = _job_file_path(job_id), time.monotonic(), proc_start_ticks(os.getpid())
     try: job = _mutate_job(job_path, lambda rec: rec.update({"status": "running", "pid": os.getpid(), "pid_start_ticks": my_ticks, "started_at": _utc_now_iso()}) if not _is_terminal_job_status(rec.get("status")) else None)
     except (FileNotFoundError, OSError): return 1
     if _is_terminal_job_status(job.get("status")): return 0
+    wd_timer: Optional[threading.Timer] = None
     with _scoped_worker_env(job, job_path):
         try:
+            init_t = int(job["timeout_seconds"]) if job.get("timeout_seconds") is not None and str(job["timeout_seconds"]).lstrip("-").isdigit() else 180
+            wd_mode = str(job.get("mode") or "auto")
+            wd_s = compute_worker_watchdog_s(init_t, wd_mode)
+            wd_timer = _start_worker_watchdog(job_path, job, t0, wd_s)
             if mock_reply := _s(os.environ.get("AGY_BRIDGE_MOCK_WORKER_REPLY")):
                 if (md := float(os.environ.get("AGY_BRIDGE_MOCK_WORKER_DELAY_S", "0") or "0")) > 0: time.sleep(min(5.0, md))
                 _finish_worker_job(job_path, job, "done", int(round((time.monotonic() - t0) * 1000)), lambda rec: rec.update({"channel": "mock-warm-pool", "task_id": f"mock-{job_id}", "result_text": mock_reply[:MAX_RESULT_STORED_CHARS], "result_preview": mock_reply[:300], "usage_tokens": {"input_est": max(1, len(str(rec.get("prompt") or "")) // 4), "output_est": max(1, len(mock_reply) // 4)}}), corr_status="complete")
@@ -748,6 +814,11 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
             comp_t = compute_volume_aware_timeout(def_t, files=files_arg, project=job.get("project"))
             raw_t = int(job["timeout_seconds"]) if job.get("timeout_seconds") is not None and str(job["timeout_seconds"]).lstrip("-").isdigit() else None
             eff_t = max(10, min(MAX_JOB_TIMEOUT_SECONDS, raw_t if (raw_t is not None and (_s(job.get("timeout_source")).lower() == "explicit" or raw_t > comp_t)) else comp_t))
+            new_wd_s = compute_worker_watchdog_s(eff_t, wd_mode)
+            if abs(new_wd_s - wd_s) > 1.0:
+                wd_timer.cancel()
+                wd_s = new_wd_s
+                wd_timer = _start_worker_watchdog(job_path, job, t0, wd_s)
             res = bridge.cmd_run(argparse.Namespace(
                 bridge_root=job.get("bridge_root"), remote=None, no_sync=True, async_sync=True, type=job.get("task_type") or "research",
                 title=job.get("title") or "Background Bridge Task", project=job.get("project"), files=files_arg, diff=bool(job.get("diff", False)),
@@ -793,6 +864,9 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
             job = _finish_worker_job(job_path, job, "error", elapsed_ms, _fill_err)
             _emit_worker_correlation(job, status="error", elapsed_ms=elapsed_ms, note=job.get("error") or err_msg)
             return 1
+        finally:
+            if wd_timer is not None:
+                wd_timer.cancel()
 
 def _emit_worker_correlation(job: Mapping[str, Any], *, status: str, elapsed_ms: Optional[int] = None, note: str = "") -> None:
     if not (job.get("trigger_id") or job.get("decision_id")): return
