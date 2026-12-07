@@ -1154,6 +1154,8 @@ def resolve_default_timeout_s(model: Optional[str], thinking: Optional[str] = "H
         if lt == "medium":
             return 300
         return 360 if fd else 180
+    if "neon" in lm and lt in ("xhigh", "extra high", "extra-high"):
+        return 420
     is_heavy = ("neon" in lm) or lt in ("xhigh", "extra high", "extra-high")
     if (is_heavy and (lt in ("high", "xhigh", "extra high", "extra-high") or fd)) or (fd and (lt in ("high", "xhigh", "extra high", "extra-high") or "neon" in lm)):
         return 360

@@ -217,7 +217,7 @@ class RoutingAndDefaultsTests(_IsolatedV291EnvMixin, unittest.TestCase):
 
         self.assertEqual(
             autopilot.resolve_model_routing(cfg, model="4 Neon", thinking="XHigh"),
-            ("4 Neon", "XHigh", 360),
+            ("4 Neon", "XHigh", 420),
         )
         self.assertEqual(
             autopilot.resolve_model_routing(cfg, model="4 Neon", thinking="High"),
