@@ -7,10 +7,13 @@ import ast
 import http.server
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -22,6 +25,7 @@ for _p in (str(REPO_ROOT), str(GUARD_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import _bridge_util  # noqa: E402
 import agy_guard  # noqa: E402
 import bridge  # noqa: E402
 import bridge_lint  # noqa: E402
@@ -491,3 +495,149 @@ def test_bridge_lint_v320_ssot_tool_cap_and_lockstep(tmp_path: Path) -> None:
     rep_v = bridge_lint.run_lint(bad_ver, check_version_lockstep=True)
     assert rep_v["ok"] is False
     assert any("version_lockstep" in f for f in rep_v["failures"])
+
+
+def test_g1_uri_userinfo_aws_stripe_truncated_pem_and_globs() -> None:
+    # URI userinfo, AWS ASIA temp key, Stripe live/test keys
+    uri_secret = "https://deploy_user:" + "s3cr3tPassValue99" + "@git.example.com/org/repo.git"
+    aws_temp = "ASIA" + "IOSFODNN7EXAMPLE"
+    stripe_live = "sk_live_" + "1234567890abcdefghijklmn"
+    stripe_rk = "rk_test_" + "abcdefghijklmn1234567890"
+    harmless_url = "https://example.com/path?user=alice"
+    raw = "\n".join([uri_secret, aws_temp, stripe_live, stripe_rk, harmless_url])
+    red, cnt = sanitizer.redact_text(raw)
+    assert cnt >= 4
+    assert "https://[REDACTED]@git.example.com/org/repo.git" in red
+    for leaked in ("s3cr3tPassValue99", aws_temp, stripe_live, stripe_rk):
+        assert leaked not in red
+    assert harmless_url in red
+
+    # Truncated PEM: auto-closes on first non-base64 line without leaking state across calls
+    b64_chunk = "MIIEowIBAAKCAQEAtest1234"
+    trunc_non_b64 = (
+        "-----BEGIN EC " + "PRIVATE KEY-----\n"
+        + f"{b64_chunk}A\n{b64_chunk}B\n"
+        + "INFO: service healthy after key snippet\n"
+    )
+    red_non_b64, cnt_nb = sanitizer.redact_text(trunc_non_b64)
+    assert cnt_nb >= 1
+    assert "[REDACTED_PEM_TRUNCATED]" in red_non_b64
+    assert "INFO: service healthy after key snippet" in red_non_b64
+    assert b64_chunk not in red_non_b64
+
+    # Subsequent call must remain stateless (base64-like line not swallowed!)
+    next_call_out, next_cnt = sanitizer.redact_text("ABCD1234EFGH5678\n")
+    assert next_cnt == 0
+    assert next_call_out == "ABCD1234EFGH5678\n"
+
+    # Truncated PEM: auto-closes after 128 base64 lines and preserves lines >= 129
+    b64_128 = [f"QUFBQUFBQUFBQUFBQUFB{i:04d}" for i in range(128)]
+    b64_after = "AFTER128LINESMARKER"
+    long_trunc = "-----BEGIN RSA " + "PRIVATE KEY-----\n" + "\n".join(b64_128 + [b64_after]) + "\n"
+    red_128, cnt_128 = sanitizer.redact_text(long_trunc)
+    assert cnt_128 >= 1
+    assert "[REDACTED_PEM_TRUNCATED]" in red_128
+    assert b64_128[0] not in red_128
+    assert b64_128[127] not in red_128
+    assert b64_after in red_128
+
+    # Expanded sensitive filename globs
+    for bad_rel in ("certs/id.p12", "certs/app.pfx", "certs/store.jks", ".npmrc", ".pypirc", ".netrc"):
+        excluded, reason = sanitizer.is_excluded_rel_path(bad_rel)
+        assert excluded is True, bad_rel
+        assert "excluded_pattern:" in reason
+
+
+def test_g4_atomic_0600_and_write_secret_excl_0600(tmp_path: Path) -> None:
+    state_p = tmp_path / "sub" / "state.json"
+    _bridge_util.atomic_write_text_0600(state_p, '{"ok": 1}\n')
+    assert state_p.read_text(encoding="utf-8") == '{"ok": 1}\n'
+    assert stat.S_IMODE(state_p.stat().st_mode) == 0o600
+    _bridge_util.atomic_write_text_0600(state_p, '{"ok": 2}\n')
+    assert state_p.read_text(encoding="utf-8") == '{"ok": 2}\n'
+    assert stat.S_IMODE(state_p.stat().st_mode) == 0o600
+    assert [p.name for p in state_p.parent.iterdir()] == ["state.json"]
+
+    sec_p = tmp_path / "secrets" / "api.key"
+    _bridge_util.write_secret_excl_0600(sec_p, "initial-secret\n")
+    assert sec_p.read_text(encoding="utf-8") == "initial-secret\n"
+    assert stat.S_IMODE(sec_p.stat().st_mode) == 0o600
+    with pytest.raises(FileExistsError):
+        _bridge_util.write_secret_excl_0600(sec_p, "overwrite-attempt\n")
+    assert sec_p.read_text(encoding="utf-8") == "initial-secret\n"
+
+
+def test_g6_safe_git_argv_ceiling_env_and_linked_worktree(tmp_path: Path) -> None:
+    argv = _bridge_util.safe_git_argv(["-C", str(tmp_path), "status", "--short"])
+    assert argv[:8] == [
+        "git", "-c", "protocol.ext.allow=never", "-c", "diff.external=", "-c", "core.fsmonitor=false", "-C",
+    ]
+    for bad_flag in ("--pathspec-from-file", "--pathspec-from-file=/etc/passwd", "--output", "--output=/tmp/x"):
+        with pytest.raises(ValueError):
+            _bridge_util.safe_git_argv(["status", bad_flag])
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "ci@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "CI"], check=True)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "--no-gpg-sign", "-m", "init"], check=True, capture_output=True)
+
+    # git_ceiling_env uses parent of realpath(repo_root) so worktrees inside repo_root work cleanly
+    env = _bridge_util.git_ceiling_env(repo)
+    assert env["GIT_CEILING_DIRECTORIES"] == os.path.dirname(os.path.realpath(str(repo)))
+
+    wt = repo / ".worktrees" / "wt1"
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-b", "wt-branch", str(wt)], check=True, capture_output=True)
+    (wt / "app.py").write_text('token = "ghp_1234567890abcdefghijklmnopqrstuv"\n', encoding="utf-8")
+    diff_txt, red_cnt, status_note = sanitizer.collect_git_diff(wt)
+    assert status_note == "ok"
+    assert red_cnt >= 1
+    assert "ghp_1234567890abcdefghijklmnopqrstuv" not in diff_txt
+    assert "[REDACTED_GITHUB_TOKEN]" in diff_txt
+
+
+def test_util_uuid4_rfc4122_and_canonical_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    util_tree = ast.parse((REPO_ROOT / "_bridge_util.py").read_text(encoding="utf-8"))
+    for node in ast.walk(util_tree):
+        if isinstance(node, ast.Import):
+            assert all(a.name != "uuid" for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module != "uuid"
+    seen = set()
+    uuid_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+    for _ in range(100):
+        u = _bridge_util.uuid4_str()
+        assert uuid_re.match(u), u
+        seen.add(u)
+    assert len(seen) == 100
+
+    custom_root = tmp_path / "bw"
+    monkeypatch.setenv("AGY_GEMINI_BRIDGE_ROOT", str(custom_root))
+    assert _bridge_util.resolve_bridge_root() == custom_root.resolve()
+    assert _bridge_util.validate_task_id("task_123-ok.v1") == "task_123-ok.v1"
+    with pytest.raises(ValueError):
+        _bridge_util.validate_task_id("../escape")
+
+    cfg = tmp_path / "guard.json"
+    cfg.write_text('{"mode": "hybrid"}', encoding="utf-8")
+    assert _bridge_util.load_guard_config_file(cfg) == {"mode": "hybrid"}
+    assert _bridge_util.load_guard_config_file(tmp_path / "missing.json") == {}
+
+
+def test_redact_text_200kb_speed_sanity() -> None:
+    block = (
+        "[INFO] 2026-12-06T23:00:00Z step=1 compiling src/worker.cpp -O2 -Wall\n"
+        "DEBUG auth Authorization: Bearer sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd\n"
+        "DEBUG token=ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD aws=AKIAIOSFODNN7EXAMPLE\n"
+    )
+    payload = (block * ((204800 // len(block)) + 1))[:204800]
+    sanitizer.redact_text(payload[:4096])  # warmup
+    t0 = time.perf_counter()
+    red, cnt = sanitizer.redact_text(payload)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert cnt > 0
+    assert "sk-proj-" not in red and "ghp_" not in red and "AKIA" not in red
+    assert elapsed_ms < 25.0, f"redact_text 200KB took {elapsed_ms:.2f}ms (target <25ms)"
