@@ -4970,5 +4970,66 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
             )
 
 
+class Wave2PerfAndIsolationTests(unittest.TestCase):
+    def test_lazy_import_skips_heavy_modules(self) -> None:
+        code = (
+            "import sys, bridge; "
+            "heavy = ('web_relay', 'autopilot', 'brain_handoff', 'github_mcp', 'guard_ops', "
+            "'relay_daemon', 'usage_report', 'pool_router', 'prompt_presets', 'sanitizer'); "
+            "loaded = [m for m in heavy if m in sys.modules]; "
+            "assert not loaded, loaded"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", code],
+            cwd=str(Path(__file__).resolve().parent),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+    def test_fast_cli_help_and_offline_status_skip_bridge_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code = (
+                "import sys, fast_cli; "
+                f"assert fast_cli.main(['--help']) == 0; "
+                f"assert fast_cli.main(['--bridge-root', {tmp!r}, '--no-sync', 'status']) == 0; "
+                "assert 'bridge' not in sys.modules"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", code],
+                cwd=str(Path(__file__).resolve().parent),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+    def test_try_copy_clipboard_ignores_child_holding_pipes(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "bin"
+            fake_bin.mkdir()
+            fake_xclip = fake_bin / "xclip"
+            fake_xclip.write_text(
+                "#!/bin/sh\n"
+                "cat >/dev/null\n"
+                "(sleep 2) &\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_xclip.chmod(0o755)
+            t0 = time.monotonic()
+            with mock.patch.dict(os.environ, {"DISPLAY": ":99", "PATH": f"{fake_bin}:/usr/bin:/bin"}), mock.patch.object(
+                sys, "platform", "linux"
+            ):
+                ok, tool = bridge._try_copy_clipboard("payload")
+            elapsed = time.monotonic() - t0
+            self.assertTrue(ok)
+            self.assertEqual(tool, "xclip")
+            self.assertLess(elapsed, 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()
