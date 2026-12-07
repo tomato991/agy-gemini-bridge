@@ -193,7 +193,7 @@ class StreamSettleTracker:
         self.stable_span_s, self.normalized_text, self._last_clean_text, self._last_sig = 0.0, "", "", ""
         self.last_growth_at = self.grace_stop_gone_at = self.last_stop_visible_at = self.thinking_grace_start_at = self._stable_since = self._last_raw_text = self._last_odd_fence = None
 
-    def update(self, *, text: str = "", response_count: int = 0, stop_visible: bool = False, has_spinner: bool = False, img_count: int = 0, now: Optional[float] = None, require_img: bool = False, sig_override: Optional[str] = None, unclosed_fence: Optional[bool] = None) -> StreamSettleSnapshot:
+    def update(self, *, text: str = "", response_count: int = 0, stop_visible: bool = False, has_spinner: bool = False, img_count: int = 0, now: Optional[float] = None, require_img: bool = False, sig_override: Optional[str] = None, unclosed_fence: Optional[bool] = None, text_len_override: Optional[int] = None) -> StreamSettleSnapshot:
         t_now = time.monotonic() if now is None else float(now)
         if type(text) is str and text == self._last_raw_text:
             clean, odd_cached = self._last_clean_text, self._last_odd_fence
@@ -207,11 +207,11 @@ class StreamSettleTracker:
         self.last_stop_visible = bool(stop_visible)
         if stop_visible:
             self.last_stop_visible_at = t_now
-            if self.max_len <= 0 and self.max_img_count <= 0 and self.thinking_grace_start_at is None:
-                self.thinking_grace_start_at = t_now
-        has_content = (imgs > 0) if require_img else (bool(clean) or imgs > 0)
-        if (cur_len := len(clean)) > self.max_len or imgs > self.max_img_count:
-            self.max_len, self.max_img_count, self.last_growth_at = max(self.max_len, cur_len), max(self.max_img_count, imgs), t_now
+        eff_len = max(0, int(text_len_override)) if text_len_override is not None else len(clean)
+        has_content = (imgs > 0) if require_img else (eff_len > 0 or bool(clean) or imgs > 0)
+        if eff_len > self.max_len or imgs > self.max_img_count:
+            self.max_len, self.max_img_count, self.last_growth_at = max(self.max_len, eff_len), max(self.max_img_count, imgs), t_now
+            self.thinking_grace_start_at = None
         if stop_visible or has_spinner:
             self.grace_entered = self.grace_entered or self.max_len > 0 or self.max_img_count > 0 or self.last_growth_at is not None
             self.grace_stop_gone_at = None
@@ -236,7 +236,7 @@ class StreamSettleTracker:
                 self._fence_stall_open = True
             else:
                 self.possible_truncation = False
-            sig = sig_override if sig_override is not None else (cur_len, imgs, clean)
+            sig = sig_override if sig_override is not None else (eff_len, imgs, clean)
             if sig == self._last_sig and self._stable_since is not None:
                 self.stable_hits, self.stable_span_s = self.stable_hits + 1, max(0.0, t_now - self._stable_since)
             else:
@@ -894,6 +894,127 @@ def _filter_warm_tabs(raw_tabs: Any, *, live_target_ids: Optional[Sequence[str]]
         out.append({"targetId": tid, "url": str(item.get("url") or ""), "account_idx": acct_val, "last_used_at": lu, "owned_by_bridge": True})
     return out
 
+def _filter_in_use_tabs(raw_in_use: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_in_use, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    for item in raw_in_use:
+        if not isinstance(item, dict):
+            continue
+        tid = str(item.get("targetId") or "").strip()
+        if not tid or tid in seen:
+            continue
+        seen.add(tid)
+        out.append(dict(item, targetId=tid))
+    return out
+
+def _write_warm_pool(pool_path: Path, tabs: List[Dict[str, Any]], in_use: List[Dict[str, Any]]) -> None:
+    payload: Dict[str, Any] = {"version": 1, "tabs": tabs}
+    if in_use:
+        payload["in_use"] = in_use
+    _atomic_write_private_json(pool_path, payload)
+
+def _is_recorded_pid_dead(pid: Any, is_pid_alive: Optional[Any] = None) -> bool:
+    # INVARIANT: only confirm dead when pid is a valid positive int and definitively not alive.
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if is_pid_alive is not None:
+        try:
+            return not bool(is_pid_alive(pid))
+        except ProcessLookupError:
+            return True
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        return False
+
+def mark_warm_tab_in_use(target_id: str, *, pid: Optional[int] = None, ipc_dir: Optional[Path] = None, now: Optional[float] = None) -> bool:
+    """Record a bridge-owned tab targetId as actively in use by pid in warm_tabs.json."""
+    tid = str(target_id or "").strip()
+    if not tid or isinstance(pid, bool):
+        return False
+    try:
+        eff_pid = os.getpid() if pid is None else int(pid)
+    except (TypeError, ValueError):
+        return False
+    if eff_pid <= 0:
+        return False
+    cur_ts = time.time() if now is None else float(now)
+    pool_path, lock_path = _warm_tabs_pool_paths(ipc_dir)
+    with _exclusive_file_lock(lock_path):
+        existing = _read_json_safe(pool_path)
+        tabs = existing.get("tabs") if isinstance(existing.get("tabs"), list) else []
+        in_use = [e for e in _filter_in_use_tabs(existing.get("in_use")) if e["targetId"] != tid]
+        in_use.append({"targetId": tid, "pid": eff_pid, "started_at": cur_ts, "owned_by_bridge": True})
+        _write_warm_pool(pool_path, tabs, in_use)
+        return True
+
+def unmark_warm_tab_in_use(target_id: str, *, ipc_dir: Optional[Path] = None) -> bool:
+    """Remove a targetId from warm_tabs.json in_use tracking."""
+    tid = str(target_id or "").strip()
+    if not tid:
+        return False
+    pool_path, lock_path = _warm_tabs_pool_paths(ipc_dir)
+    if not pool_path.is_file():
+        return False
+    with _exclusive_file_lock(lock_path):
+        existing = _read_json_safe(pool_path)
+        raw_in_use = existing.get("in_use")
+        if not isinstance(raw_in_use, list):
+            return False
+        kept = [e for e in raw_in_use if isinstance(e, dict) and str(e.get("targetId") or "").strip() != tid]
+        if len(kept) == len(raw_in_use):
+            return False
+        tabs = existing.get("tabs") if isinstance(existing.get("tabs"), list) else []
+        _write_warm_pool(pool_path, tabs, kept)
+        return True
+
+def collect_dead_bridge_orphan_tabs(*, live_target_ids: Optional[Sequence[str]], ipc_dir: Optional[Path] = None, is_pid_alive: Optional[Any] = None) -> List[str]:
+    """Return live bridge-owned in-use targetIds whose owning PID is confirmed dead and not in active tabs."""
+    if live_target_ids is None:
+        return []
+    live_set = {str(x) for x in live_target_ids if x}
+    pool_path, lock_path = _warm_tabs_pool_paths(ipc_dir)
+    if not pool_path.is_file():
+        return []
+    with _exclusive_file_lock(lock_path):
+        existing = _read_json_safe(pool_path)
+        raw_in_use = existing.get("in_use")
+        if not isinstance(raw_in_use, list) or not raw_in_use:
+            return []
+        raw_tabs = existing.get("tabs") if isinstance(existing.get("tabs"), list) else []
+        active_tab_ids = {str(t.get("targetId") or "").strip() for t in raw_tabs if isinstance(t, dict) and t.get("targetId")}
+        orphans: List[str] = []
+        kept_in_use: List[Dict[str, Any]] = []
+        changed = False
+        for item in raw_in_use:
+            if not isinstance(item, dict):
+                changed = True
+                continue
+            tid = str(item.get("targetId") or "").strip()
+            if not tid:
+                changed = True
+                continue
+            owned = item.get("owned_by_bridge") is True
+            dead = _is_recorded_pid_dead(item.get("pid"), is_pid_alive=is_pid_alive)
+            if owned and tid not in active_tab_ids and dead:
+                changed = True
+                if tid in live_set and tid not in orphans:
+                    orphans.append(tid)
+                continue
+            kept_in_use.append(item)
+        if changed:
+            _write_warm_pool(pool_path, raw_tabs, kept_in_use)
+        return orphans
+
 def register_warm_tab(target_id: str, *, url: str = DEFAULT_GEMINI_URL, account_idx: Optional[int] = None, live_target_ids: Optional[Sequence[str]] = None, max_tabs: Optional[int] = None, ttl_s: float = DEFAULT_WARM_TAB_TTL_S, ipc_dir: Optional[Path] = None, now: Optional[float] = None, owned_by_bridge: bool = True) -> bool:
     """Register a bridge-owned clean idle Gemini tab in warm_tabs.json if pool capacity allows."""
     if not owned_by_bridge or not str(target_id or "").strip():
@@ -907,12 +1028,14 @@ def register_warm_tab(target_id: str, *, url: str = DEFAULT_GEMINI_URL, account_
     with _exclusive_file_lock(lock_path):
         existing = _read_json_safe(pool_path)
         tabs = [t for t in _filter_warm_tabs(existing.get("tabs"), live_target_ids=live_target_ids, ttl_s=ttl_s, now=cur_ts) if t["targetId"] != tid]
+        in_use = _filter_in_use_tabs(existing.get("in_use"))
         if len(tabs) >= cap:
-            _atomic_write_private_json(pool_path, {"version": 1, "tabs": tabs})
+            _write_warm_pool(pool_path, tabs, in_use)
             return False
         eff_acct = account_idx if account_idx is not None else _extract_account_index(url)
         tabs.append({"targetId": tid, "url": str(url or DEFAULT_GEMINI_URL), "account_idx": eff_acct, "last_used_at": cur_ts, "owned_by_bridge": True})
-        _atomic_write_private_json(pool_path, {"version": 1, "tabs": tabs})
+        in_use = [e for e in in_use if e["targetId"] != tid]
+        _write_warm_pool(pool_path, tabs, in_use)
         return True
 
 def acquire_warm_tab(*, account_idx: Optional[int] = None, live_target_ids: Optional[Sequence[str]] = None, max_tabs: Optional[int] = None, ttl_s: float = DEFAULT_WARM_TAB_TTL_S, ipc_dir: Optional[Path] = None, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
@@ -927,6 +1050,7 @@ def acquire_warm_tab(*, account_idx: Optional[int] = None, live_target_ids: Opti
         existing = _read_json_safe(pool_path)
         raw_tabs = existing.get("tabs") if isinstance(existing.get("tabs"), list) else []
         tabs = _filter_warm_tabs(raw_tabs, live_target_ids=live_target_ids, ttl_s=ttl_s, now=cur_ts)
+        in_use = _filter_in_use_tabs(existing.get("in_use"))
         match_idx = None
         best_ts = -1.0
         for idx, item in enumerate(tabs):
@@ -935,7 +1059,7 @@ def acquire_warm_tab(*, account_idx: Optional[int] = None, live_target_ids: Opti
                 match_idx = idx
         picked = tabs.pop(match_idx) if match_idx is not None else None
         if picked is not None or len(tabs) != len(raw_tabs):
-            _atomic_write_private_json(pool_path, {"version": 1, "tabs": tabs})
+            _write_warm_pool(pool_path, tabs, in_use)
         return picked
 
 def prune_warm_tabs(*, live_target_ids: Optional[Sequence[str]] = None, ttl_s: float = DEFAULT_WARM_TAB_TTL_S, ipc_dir: Optional[Path] = None, now: Optional[float] = None) -> int:
@@ -945,13 +1069,14 @@ def prune_warm_tabs(*, live_target_ids: Optional[Sequence[str]] = None, ttl_s: f
     if not pool_path.is_file():
         return 0
     with _exclusive_file_lock(lock_path):
-        raw_tabs = _read_json_safe(pool_path).get("tabs")
+        existing = _read_json_safe(pool_path)
+        raw_tabs = existing.get("tabs")
         if not isinstance(raw_tabs, list):
             return 0
         kept = _filter_warm_tabs(raw_tabs, live_target_ids=live_target_ids, ttl_s=ttl_s, now=cur_ts)
         removed = max(0, len(raw_tabs) - len(kept))
         if removed:
-            _atomic_write_private_json(pool_path, {"version": 1, "tabs": kept})
+            _write_warm_pool(pool_path, kept, _filter_in_use_tabs(existing.get("in_use")))
         return removed
 
 def should_reload_stalled_tab(state: Optional[Mapping[str, Any]], unchanged_s: float = 0.0, stall_threshold_s: float = 15.0) -> bool:
@@ -1700,8 +1825,10 @@ class GeminiRelayDriver:
                 return False
             start_at = getattr(tracker, "thinking_grace_start_at", None)
             if start_at is None:
-                start_at = last_stop_at
-            return start_at is None or (eff_now - start_at) <= float(thinking_grace_s)
+                start_at = float(eff_now)
+                tracker.thinking_grace_start_at = start_at
+                tracker.grace_entered = True
+            return (eff_now - start_at) <= float(thinking_grace_s)
         if tracker.last_growth_at is None or (eff_now - tracker.last_growth_at) > stream_idle_s:
             return False
         if tracker.grace_entered:
@@ -2061,7 +2188,7 @@ def _build_browser_harness_relay_script(*, task_id: str, task_text: str, snapsho
         ("DEBUG_UPLOAD", repr(bool(debug_upload))), ("SLOT_ID", str(int(max(0, int(slot_id))))), ("CHUNK_SIZE", str(HARNESS_PASTE_CHUNK_CHARS)), ("RESULT_PREFIX", "'AGY_RELAY_RESULT_JSON:'"),
         ("RESULT_FILE_PREFIX", "'AGY_RELAY_RESULT_FILE:'"), ("AGY_DOM_JS_SRC", "''"), ("_REPO_DIR", json.dumps(_THIS_DIR)), ("_CHAT_URL_PATH_RE", "re.compile(r'/app/[A-Za-z0-9_-]{6,}')"),
     ] + _shared_js_const_pairs(js_mode=False)
-    header = "\n".join(["import json, os, re, sys, time", "from dataclasses import dataclass", "from pathlib import Path", "from typing import Optional", stream_settle_py_src] + [f"{k} = {v}" for k, v in scalars] + ["if _REPO_DIR not in sys.path:\n    sys.path.insert(0, _REPO_DIR)", "from web_relay import BLOCKED_TELEMETRY_URL_PATTERNS, GeminiRelayDriver, _HarnessTransport, _JS_SNIPPETS, _extract_account_index, acquire_warm_tab, is_upstream_soft_error_text, register_warm_tab, resolve_warm_tabs_max, should_retry_unsubmitted_blank"])
+    header = "\n".join(["import json, os, re, sys, time", "from dataclasses import dataclass", "from pathlib import Path", "from typing import Optional", stream_settle_py_src] + [f"{k} = {v}" for k, v in scalars] + ["if _REPO_DIR not in sys.path:\n    sys.path.insert(0, _REPO_DIR)", "from web_relay import BLOCKED_TELEMETRY_URL_PATTERNS, GeminiRelayDriver, _HarnessTransport, _JS_SNIPPETS, _extract_account_index, acquire_warm_tab, collect_dead_bridge_orphan_tabs, is_upstream_soft_error_text, mark_warm_tab_in_use, register_warm_tab, resolve_warm_tabs_max, should_retry_unsubmitted_blank, unmark_warm_tab_in_use"])
     body = r"""
 _REQ_FILE = (os.environ.get("AGY_RELAY_REQ_FILE") or "").strip()
 if _REQ_FILE and (os.environ.get("AGY_RELAY_IPC_MODE") or "file").strip().lower() != "stdio" and os.path.isfile(_REQ_FILE):
@@ -2139,13 +2266,20 @@ def _live_target_ids():
     return None
 def _close_tab_now():
     global tid, sid
+    _closed_tid = tid
     for _fn in (lambda: sid is not None and cdp("Target.detachFromTarget", sessionId=sid, _response_timeout=10.0), lambda: tid is not None and cdp("Target.closeTarget", targetId=tid, _response_timeout=10.0)):
         try: _fn()
         except Exception: pass
-    sid = None; tid = None
+    if _closed_tid is not None:
+        try: unmark_warm_tab_in_use(_closed_tid)
+        except Exception: pass
+    sid = None
+    tid = None
 def _open_fresh_tab():
     global tid, sid, tab_owned_by_bridge
     tid = cdp("Target.createTarget", url="about:blank", background=True, _response_timeout=15.0)["targetId"]
+    try: mark_warm_tab_in_use(tid)
+    except Exception: pass
     sid = cdp("Target.attachToTarget", targetId=tid, flatten=True, _response_timeout=15.0)["sessionId"]
     tab_owned_by_bridge = True
     _harden_session()
@@ -2232,8 +2366,16 @@ __TAB_OPEN_BLOCK__
                 if probe.get("err"): upstream_error, last_err = True, "Upstream Gemini error on model " + str(selected_model); break
                 cur_len, cur_img_cnt, cur_svg_cnt, cur_sig = int(probe.get("len") or 0), int(probe.get("imgCnt") or 0), int(probe.get("svgCnt") or 0), str(probe.get("sig") or "")
                 if isinstance(probe.get("activeIdx"), int) and probe["activeIdx"] >= 0: active_turn_idx = probe["activeIdx"]
-                cur_norm = probe.get("normText"); tracker_text = (cur_norm or ("[svg]" if cur_svg_cnt > 0 else "")) if isinstance(cur_norm, str) else (cur_sig or ("x" * cur_len if cur_len > 0 else ""))
-                last_snap = tracker.update(text=tracker_text, response_count=int(probe.get("count") or 0), stop_visible=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), img_count=cur_img_cnt, now=eff_now, require_img=(TOOL_MODE == "create_image" and time.monotonic() < img_wait_dl), sig_override=cur_sig or None, unclosed_fence=bool(probe["unclosedFence"]) if "unclosedFence" in probe else (None if isinstance(cur_norm, str) else False))
+                cur_norm = probe.get("normText")
+                if isinstance(cur_norm, str):
+                    tracker_text = cur_norm or ("[svg]" if cur_svg_cnt > 0 else "")
+                    len_ovr = None
+                    sig_ovr = cur_sig or None
+                else:
+                    tracker_text = "[svg]" if (cur_len == 0 and cur_svg_cnt > 0) else ""
+                    len_ovr = cur_len
+                    sig_ovr = cur_sig if (cur_len > 0 or cur_img_cnt > 0 or cur_svg_cnt > 0) else None
+                last_snap = tracker.update(text=tracker_text, response_count=int(probe.get("count") or 0), stop_visible=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), img_count=cur_img_cnt, now=eff_now, require_img=(TOOL_MODE == "create_image" and time.monotonic() < img_wait_dl), sig_override=sig_ovr, unclosed_fence=bool(probe["unclosedFence"]) if "unclosedFence" in probe else (None if isinstance(cur_norm, str) else False), text_len_override=len_ovr)
                 if last_snap.settled: settled = True; break
                 _blank_act = should_retry_unsubmitted_blank(elapsed_since_send_s=eff_now - send_started_at, href_or_path=str(probe.get("href") or ""), response_count=int(probe.get("count") or 0), initial_count=initial_count, stop_active=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), response_len=cur_len, submit_retry_used=submit_retry_used)
                 if _blank_act == "retry_send":
@@ -2295,11 +2437,20 @@ finally:
 __TAB_CLOSE_BLOCK__
 """
     tab_open_multi = (
+        '    _live0 = _live_target_ids()\n'
+        '    if _live0 is not None:\n'
+        '        try:\n'
+        '            for _orphan_tid in collect_dead_bridge_orphan_tabs(live_target_ids=_live0):\n'
+        '                try: cdp("Target.closeTarget", targetId=_orphan_tid, _response_timeout=10.0)\n'
+        '                except Exception: pass\n'
+        '        except Exception: pass\n'
+        '        _live0 = _live_target_ids() or _live0\n'
         '    if resolve_warm_tabs_max() > 0 and os.environ.get("AGY_BRIDGE_COLD", "").strip() != "1":\n'
-        '        _live0 = _live_target_ids()\n'
         '        while _live0 is not None and (_warm_rec := acquire_warm_tab(account_idx=target_acct_idx, live_target_ids=_live0)) is not None:\n'
         '            try:\n'
         '                tid = _warm_rec["targetId"]\n'
+        '                try: mark_warm_tab_in_use(tid)\n'
+        '                except Exception: pass\n'
         '                sid = cdp("Target.attachToTarget", targetId=tid, flatten=True, _response_timeout=15.0)["sessionId"]\n'
         '                tab_owned_by_bridge = True\n'
         '                _harden_session()\n'
@@ -2316,6 +2467,8 @@ __TAB_CLOSE_BLOCK__
         '        _live1 = _live_target_ids()\n'
         '        if _live1 is not None and tid in _live1 and _reset_to_new_chat(4.0):\n'
         '            if register_warm_tab(tid, url=target_url, account_idx=target_acct_idx, live_target_ids=_live1, owned_by_bridge=True):\n'
+        '                try: unmark_warm_tab_in_use(tid)\n'
+        '                except Exception: pass\n'
         '                try: cdp("Target.detachFromTarget", sessionId=sid, _response_timeout=10.0)\n'
         '                except Exception: pass\n'
         '                _pooled_back = True\n'

@@ -762,7 +762,7 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
                 "result_md": "Legacy keys body",
             }
 
-        # 1. Under existing-only: reuse_existing/no_launch auto-forced True; heavy Neon XHigh task defaults timeout=360
+        # 1. Under existing-only: reuse_existing/no_launch auto-forced True; heavy Neon XHigh task defaults timeout=420
         autopilot.save_guard_config_patch({"browser_policy": "existing-only"})
         with mock.patch.object(bridge, "cmd_run", side_effect=_fake_cmd_run_legacy_keys):
             out_txt, is_err = self.mcp_server._handle_run_tool({
@@ -777,7 +777,7 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertNotIn("elapsed_ms=None", out_txt)
         self.assertTrue(captured_ns[-1].reuse_existing)
         self.assertTrue(captured_ns[-1].no_launch)
-        self.assertEqual(captured_ns[-1].timeout, 360)
+        self.assertEqual(captured_ns[-1].timeout, 420)
 
         # 2. Everyday task defaults model="4 Hydrogen", thinking="High", timeout=240; omitted elapsed_ms & total_wall_s falls back to monotonic timer (never None)
         def _fake_cmd_run_no_timing(ns: argparse.Namespace) -> Dict[str, Any]:
@@ -801,10 +801,10 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertTrue(captured_ns[-1].reuse_existing)
         self.assertFalse(captured_ns[-1].no_launch)
 
-        # 3. Model "4 Neon" alone (defaults to XHigh) triggers 360s default timeout
+        # 3. Model "4 Neon" alone (defaults to XHigh) triggers 420s default timeout
         with mock.patch.object(bridge, "cmd_run", side_effect=_fake_cmd_run_no_timing):
             self.mcp_server._handle_run_tool({"prompt": "Deep question", "model": "4 Neon"})
-        self.assertEqual(captured_ns[-1].timeout, 360)
+        self.assertEqual(captured_ns[-1].timeout, 420)
 
         # 4. jobs(action="wait") defaults timeout_seconds to 120.0
         with mock.patch.object(autopilot, "wait_job", return_value={"ok": True, "result_text": "done"}) as spy_wait:
@@ -1143,10 +1143,10 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
             return {"status": "OK", "task_id": "t-route", "channel": "cdp", "result_md": "OK"}
 
         mcp_cases = [
-            ({"prompt": "Plan module", "task_type": "architecture"}, "4 Neon", "XHigh", 360),
-            ({"prompt": "Review diff", "task_type": "blind-audit"}, "4 Neon", "XHigh", 360),
-            ({"prompt": "Check file", "task_type": "research", "files": "a.py"}, "4 Neon", "XHigh", 360),
-            ({"prompt": "Check git diff", "task_type": "research", "diff": True}, "4 Neon", "XHigh", 360),
+            ({"prompt": "Plan module", "task_type": "architecture"}, "4 Neon", "XHigh", 420),
+            ({"prompt": "Review diff", "task_type": "blind-audit"}, "4 Neon", "XHigh", 420),
+            ({"prompt": "Check file", "task_type": "research", "files": "a.py"}, "4 Neon", "XHigh", 420),
+            ({"prompt": "Check git diff", "task_type": "research", "diff": True}, "4 Neon", "XHigh", 420),
             ({"prompt": "Draft release post", "task_type": "content-draft"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Sketch UI flow", "task_type": "design-canvas"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Analyze CSV", "task_type": "data-analysis"}, "4 Hydrogen", "High", 240),
@@ -1167,9 +1167,9 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         fake_proc.pid = 888888
         fake_proc.poll.return_value = 0
         bg_cases = [
-            ({"prompt": "Arch plan", "task_type": "architecture"}, "4 Neon", "XHigh", 360),
-            ({"prompt": "Blind audit", "task_type": "blind-audit"}, "4 Neon", "XHigh", 360),
-            ({"prompt": "Files audit", "task_type": "research", "files": ["a.py"]}, "4 Neon", "XHigh", 360),
+            ({"prompt": "Arch plan", "task_type": "architecture"}, "4 Neon", "XHigh", 420),
+            ({"prompt": "Blind audit", "task_type": "blind-audit"}, "4 Neon", "XHigh", 420),
+            ({"prompt": "Files audit", "task_type": "research", "files": ["a.py"]}, "4 Neon", "XHigh", 420),
             ({"prompt": "Draft blog", "task_type": "content-draft"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Design card", "task_type": "design-canvas"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Data crunch", "task_type": "data-analysis"}, "4 Hydrogen", "High", 240),

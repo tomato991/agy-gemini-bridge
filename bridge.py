@@ -18,7 +18,7 @@ if (_THIS_DIR := str(Path(__file__).resolve().parent)) not in sys.path:
 from _bridge_util import (_atomic_write_json, _atomic_write_text, _loopback_opener, _playwright_available, _run_git, _utc_now_iso, _validate_task_id as _util_validate_task_id, allocate_waterfill_budgets, fcntl, gc_bridge_storage, load_guard_config_file, load_guard_config_normalized, normalize_browser_policy as _util_norm_bp, probe_chrome_devtools_fast, resolve_bridge_root as _util_resolve_bridge_root, resolve_path_safe, trim_text_at_line_boundary, uuid4_hex)
 
 _LAZY_MODS = frozenset("autopilot brain_handoff dx_ops github_mcp guard_ops pool_router prompt_presets relay_daemon usage_report web_relay".split())
-_LAZY_SAN = frozenset("build_clean_snapshot compact_tool_stdout is_binary_bytes is_excluded_rel_path parse_file_specs redact_text".split())
+_LAZY_SAN = frozenset("SnapshotResult build_clean_snapshot compact_tool_stdout is_binary_bytes is_excluded_rel_path parse_file_specs redact_text".split())
 _OPTIONAL_MODS = frozenset(("pool_router", "prompt_presets", "dx_ops"))
 
 def __getattr__(name: str) -> Any:
@@ -40,7 +40,8 @@ def __getattr__(name: str) -> Any:
 _mod = lambda name: globals()[name] if name in globals() else __getattr__(name)
 
 BRIDGE_VERSION = "3.2.0"
-SNAPSHOT_EXCLUDED_DIRS = frozenset(".git __pycache__ .pytest_cache .mypy_cache .ruff_cache node_modules .venv venv build dist bridge_work telemetry".split())
+SNAPSHOT_EXCLUDED_DIRS = frozenset(".git .cache .local .conda .cargo .npm .rustup .gradle .m2 target __pycache__ .pytest_cache .mypy_cache .ruff_cache node_modules .venv venv build dist bridge_work telemetry".split())
+_BROAD_UNSCOPED_ROOT_PATHS = ("/tmp", "/var", "/var/tmp", "/usr", "/opt", "/etc", "/proc", "/sys", "/dev", "/home")
 SNAPSHOT_EXCLUDED_FILE_NAMES = frozenset(("relay.log", "relay.start.lock"))
 SNAPSHOT_EXCLUDED_FILE_GLOBS = ("*.bak", "*.bak*", "*.pyc", "*.pyo")
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
@@ -922,11 +923,42 @@ def _is_snapshot_noise_rel_path(rel_path: str) -> Tuple[bool, str]:
         return True, f"excluded_noise_file:{parts[-1]}"
     return (True, f"excluded_noise_pattern:{pat}") if (pat := next((g for g in SNAPSHOT_EXCLUDED_FILE_GLOBS if fnmatch.fnmatch(low, g)), None)) else (False, "")
 
-def _build_project_snapshot(*, project_dir: Path, snapshots_root: Path, file_specs: Optional[Sequence[str]] = None, include_diff: bool = False, max_snapshot_kb: int = 512):
+def _is_broad_unscoped_root(rproj: Path) -> bool:
+    try:
+        rp = Path(rproj).expanduser().resolve()
+    except OSError:
+        return False
+    if rp.parent == rp:
+        return True
+    for raw in _BROAD_UNSCOPED_ROOT_PATHS:
+        with contextlib.suppress(OSError):
+            if rp == Path(raw).resolve():
+                return True
+    with contextlib.suppress(RuntimeError, OSError):
+        if rp == Path.home().resolve() and not (rp / ".git").exists():
+            return True
+    return False
+
+def _resolve_snapshot_walk_limits(max_walk_entries: Optional[int], max_walk_seconds: Optional[float]) -> Tuple[int, float]:
+    me = 25000
+    if max_walk_entries is not None:
+        me = max(1, int(max_walk_entries))
+    elif raw_e := os.environ.get("AGY_BRIDGE_SNAPSHOT_MAX_ENTRIES", "").strip():
+        with contextlib.suppress(ValueError):
+            me = max(1, int(raw_e))
+    ms = 10.0
+    if max_walk_seconds is not None:
+        ms = max(0.0, float(max_walk_seconds))
+    elif raw_s := os.environ.get("AGY_BRIDGE_SNAPSHOT_MAX_WALK_S", "").strip():
+        with contextlib.suppress(ValueError):
+            ms = max(0.0, float(raw_s))
+    return me, ms
+
+def _build_project_snapshot(*, project_dir: Path, snapshots_root: Path, file_specs: Optional[Sequence[str]] = None, include_diff: bool = False, max_snapshot_kb: int = 512, max_walk_entries: Optional[int] = None, max_walk_seconds: Optional[float] = None):
     build_snap, parse_specs, is_excl = _mod("build_clean_snapshot"), _mod("parse_file_specs"), _mod("is_excluded_rel_path")
     if not (rproj := Path(project_dir).expanduser().resolve()).is_dir():
         return build_snap(project_dir=project_dir, snapshots_root=snapshots_root, file_specs=file_specs, include_diff=include_diff, max_snapshot_kb=max_snapshot_kb)
-    excl_rec, excl_roots, kept = [], [], []
+    excl_rec, excl_roots, kept, truncated_reason = [], [], [], ""
     if pspecs := parse_specs(file_specs):
         for spec in pspecs:
             try:
@@ -935,19 +967,50 @@ def _build_project_snapshot(*, project_dir: Path, snapshots_root: Path, file_spe
                 excl_rec.append({"path": rel, "reason": nr}) if ne else kept.append(spec)
             except ValueError:
                 kept.append(spec)
+    elif not include_diff and _is_broad_unscoped_root(rproj):
+        return _mod("SnapshotResult")(
+            repo_name=rproj.name or rproj.anchor or "root",
+            snapshot_dir=None,
+            snapshot_md_path=None,
+            diff_path=None,
+            meta_path=None,
+            included_files=[],
+            excluded_files=[{"path": ".", "reason": "broad_unscoped_root_skipped"}],
+            omitted_budget_files=[],
+            redaction_count=0,
+            snapshot_bytes=0,
+            diff_bytes=0,
+            snapshot_text="",
+            diff_text="",
+        )
     else:
         rsnaps = Path(snapshots_root).expanduser().resolve()
         skip_r = [c for c in (rsnaps, rsnaps.parent) if c != rproj and (c == rproj or str(c).startswith(str(rproj) + os.sep))]
+        max_entries, max_secs = _resolve_snapshot_walk_limits(max_walk_entries, max_walk_seconds)
+        walk_entries, walk_t0 = 0, time.monotonic()
         for dirpath, dirnames, filenames in os.walk(rproj, followlinks=False):
+            if time.monotonic() - walk_t0 >= max_secs:
+                truncated_reason = f"walk_time_cap:{max_secs:.2f}s"
+                break
             cur, kdirs = Path(dirpath), []
             for d in sorted(dirnames):
+                walk_entries += 1
                 if d in SNAPSHOT_EXCLUDED_DIRS:
                     excl_roots.append(dp := cur / d)
                     excl_rec.append({"path": dp.relative_to(rproj).as_posix(), "reason": f"excluded_dir:{d}"})
                 elif not any((dr := (cur / d).resolve()) == sr or sr in dr.parents for sr in skip_r):
                     kdirs.append(d)
-            dirnames[:] = kdirs
+                if walk_entries >= max_entries:
+                    truncated_reason = f"walk_entry_cap:{max_entries}"
+                    break
+            dirnames[:] = [] if truncated_reason else kdirs
+            if truncated_reason:
+                break
             for fname in sorted(filenames):
+                if time.monotonic() - walk_t0 >= max_secs:
+                    truncated_reason = f"walk_time_cap:{max_secs:.2f}s"
+                    break
+                walk_entries += 1
                 rel = (fp := cur / fname).relative_to(rproj).as_posix()
                 if fp.is_symlink():
                     excl_rec.append({"path": rel, "reason": "symlink_skipped"})
@@ -955,26 +1018,45 @@ def _build_project_snapshot(*, project_dir: Path, snapshots_root: Path, file_spe
                     excl_rec.append({"path": rel, "reason": bad})
                 else:
                     kept.append(rel)
+                if walk_entries >= max_entries:
+                    truncated_reason = f"walk_entry_cap:{max_entries}"
+                    break
+            if truncated_reason:
+                break
         kept.sort()
     res = build_snap(project_dir=rproj, snapshots_root=snapshots_root, file_specs=(kept or ["."]), include_diff=include_diff, max_snapshot_kb=max_snapshot_kb, exclude_roots=excl_roots or None)
     if not kept:
         res.excluded_files = [it for it in res.excluded_files if it.get("path") != "."]
+    if truncated_reason:
+        excl_rec.append({"path": ".", "reason": f"snapshot_walk_truncated:{truncated_reason}"})
+        note = f"\n> Note: Snapshot walk truncated ({truncated_reason}); pass explicit files=... for targeted inspection.\n"
+        res.snapshot_text = res.snapshot_text.rstrip() + "\n" + note
+        res.snapshot_bytes = len(res.snapshot_text.encode("utf-8"))
+        if res.snapshot_md_path and res.snapshot_md_path.is_file():
+            _atomic_write_text(res.snapshot_md_path, res.snapshot_text)
     if excl_rec:
         res.excluded_files.extend(excl_rec)
         if res.meta_path and res.meta_path.is_file():
             with contextlib.suppress(Exception):
                 if isinstance(meta := json.loads(res.meta_path.read_text(encoding="utf-8")), dict):
                     meta["excluded_files_count"], meta["excluded_files"] = len(res.excluded_files), res.excluded_files[:200]
+                    if truncated_reason:
+                        meta["walk_truncated"] = truncated_reason
                     _atomic_write_text(res.meta_path, json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
     return res
 
 def _load_context_bundle_inputs(root: Path, snapshots_root: Path, *, project: Optional[str], files: Optional[Sequence[str]], diff: bool, max_snapshot_kb: int, extra_context: Optional[str], from_brain: Optional[str], brain_max_kb: int, brain_turns: int, need_snapshot: bool = True) -> Dict[str, Any]:
     del root
-    snap_res, repo_name, snap_txt, diff_txt, extra_txt, snap_b, diff_b, red_c = None, None, "", "", "", 0, 0, 0
+    snap_res, repo_name, snap_txt, diff_txt, extra_txt, snap_b, diff_b, red_c, snap_note = None, None, "", "", "", 0, 0, 0, ""
     if need_snapshot:
         if project:
-            snap_res = _build_project_snapshot(project_dir=Path(project), snapshots_root=snapshots_root, file_specs=list(files) if files else None, include_diff=bool(diff), max_snapshot_kb=int(max_snapshot_kb))
-            repo_name, snap_txt, diff_txt, snap_b, diff_b, red_c = snap_res.repo_name, snap_res.snapshot_text, snap_res.diff_text, snap_res.snapshot_bytes, snap_res.diff_bytes, snap_res.redaction_count
+            rproj = Path(project).expanduser().resolve()
+            if not files and not diff and _is_broad_unscoped_root(rproj):
+                repo_name = rproj.name or rproj.anchor or "root"
+                snap_note = f"Snapshot skipped for broad unscoped root ({rproj}); pass files=... or diff=True to scope."
+            else:
+                snap_res = _build_project_snapshot(project_dir=Path(project), snapshots_root=snapshots_root, file_specs=list(files) if files else None, include_diff=bool(diff), max_snapshot_kb=int(max_snapshot_kb))
+                repo_name, snap_txt, diff_txt, snap_b, diff_b, red_c = snap_res.repo_name, snap_res.snapshot_text, snap_res.diff_text, snap_res.snapshot_bytes, snap_res.diff_bytes, snap_res.redaction_count
         elif files or diff:
             raise BridgeError("--files and --diff require --project <repo_dir>")
         if extra_context:
@@ -989,7 +1071,7 @@ def _load_context_bundle_inputs(root: Path, snapshots_root: Path, *, project: Op
         except bh_mod.BrainHandoffError as exc:
             raise BridgeError(f"Brain handoff failed: {exc}") from exc
         extra_txt, red_c = (f"{extra_txt.rstrip()}\n\n{bh['handoff_md']}".strip() if extra_txt.strip() else bh["handoff_md"]), red_c + int(bh.get("redaction_count") or 0)
-    return {"snapshot_res": snap_res, "repo_name": repo_name, "snapshot_text": snap_txt, "diff_text": diff_txt, "extra_text": extra_txt, "snapshot_bytes": snap_b, "diff_bytes": diff_b, "redaction_count": red_c}
+    return {"snapshot_res": snap_res, "repo_name": repo_name, "snapshot_text": snap_txt, "diff_text": diff_txt, "extra_text": extra_txt, "snapshot_bytes": snap_b, "diff_bytes": diff_b, "redaction_count": red_c, "snapshot_note": snap_note}
 
 def cmd_pack(args: argparse.Namespace) -> Dict[str, Any]:
     root, remote, sync, skip_r = _bus_ctx(args)
@@ -1154,6 +1236,8 @@ def resolve_default_timeout_s(model: Optional[str], thinking: Optional[str] = "H
         if lt == "medium":
             return 300
         return 360 if fd else 180
+    if "neon" in lm and lt in ("xhigh", "extra high", "extra-high"):
+        return 420
     is_heavy = ("neon" in lm) or lt in ("xhigh", "extra high", "extra-high")
     if (is_heavy and (lt in ("high", "xhigh", "extra high", "extra-high") or fd)) or (fd and (lt in ("high", "xhigh", "extra high", "extra-high") or "neon" in lm)):
         return 360

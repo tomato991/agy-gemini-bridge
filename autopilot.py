@@ -2,15 +2,15 @@
 """Persistent Background Autopilot & Async Job Manager for agy-gemini-bridge."""
 from __future__ import annotations
 
-import argparse, contextlib, copy, functools, hashlib, inspect, json, os, re, signal, socket, subprocess, sys, time
+import argparse, contextlib, copy, functools, hashlib, inspect, json, os, re, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 try: import fcntl
 except ImportError: fcntl = None  # type: ignore[assignment]
 from _bridge_util import (
     _GUARD_DEFAULTS, _atomic_write_json as _shared_atomic_write_json, _clamp, _dedup_strs, _ensure_secure_dir,
-    _env_flag, _home_dir, _is_flock_held, _pid_alive, _probe_tcp_loopback, _safety_rules, _utc_now_iso,
+    _env_flag, _home_dir, _is_flock_held, _pid_alive, _probe_tcp_loopback, _run_git, _safety_rules, _utc_now_iso,
     is_safe_for_background_predispatch_common, load_guard_config_file, load_guard_config_normalized,
     normalize_browser_policy, normalize_trigger_sensitivity, pid_alive_exact, probe_chrome_devtools_fast,
     proc_start_ticks, resolve_bridge_root, resolve_max_heavy_tabs, resolve_max_parallel_tabs, resolve_path_safe, uuid4_hex,
@@ -34,6 +34,9 @@ _GUARD_ONLY_KEYS = frozenset(
 )
 DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {**{k: v for k, v in _GUARD_DEFAULTS.items() if k not in _GUARD_ONLY_KEYS}, "response_cache_ttl_s": 900}
 _SPAWNED_PROCS: List[subprocess.Popen] = []
+_SPAWNED_WORKER_PIDS: Set[int] = set()
+_SPAWNED_WORKER_PIDS_LOCK = threading.Lock()
+_MAX_TRACKED_WORKER_PIDS = 256
 _atomic_write_json = functools.partial(_shared_atomic_write_json, mode=0o600, dir_mode=0o700, fsync=True)
 _TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled", "failed", "not_found"})
 _CORR_FIELDS = (("trigger_id", "AGY_BRIDGE_TRIGGER_ID"), ("decision_id", "AGY_BRIDGE_DECISION_ID"), ("session_hash", "AGY_BRIDGE_SESSION_HASH"), ("offload_id", "AGY_BRIDGE_OFFLOAD_ID"), ("attempt_id", "AGY_BRIDGE_ATTEMPT_ID"))
@@ -49,10 +52,26 @@ _RESEARCH_AUDIT_INTENT_RE = re.compile(
     r"|(?:\u5ba1\u8ba1|\u5206\u6790|\u67b6\u6784|\u6392\u67e5|\u5bf9\u6bd4|\u8bc4\u5ba1|\u6478\u5e95|\u7814\u7a76|\u6839\u56e0|\u603b\u7ed3|\u89e3\u91ca))",
     re.I,
 )
+_SOURCE_FILE_SUFFIX_RE = re.compile(rf"\.(?:{_EXTS}|txt|rst)$", re.I)
+_WISH_PATCH_TEST_REFACTOR_RE = re.compile(
+    r"(?:(?<![A-Za-z])(?:write\s+(?:new\s+|unit\s+)?tests?|add\s+(?:unit\s+)?tests?|unit\s+tests?|test\s+suite|refactor(?:ing)?|unified\s+diff|AGY_PATCH_V1)(?![A-Za-z])"
+    r"|(?:\u65b0\u589e\u5355\u6d4b|\u8865\u5168\u6d4b\u8bd5|\u8865\u5145\u5355\u6d4b|\u6dfb\u52a0\u6d4b\u8bd5|\u5199\u5355\u6d4b|\u5355\u5143\u6d4b\u8bd5|\u91cd\u6784))",
+    re.I,
+)
+_WISH_PATCH_DOC_RE = re.compile(
+    r"(?:(?<![A-Za-z])(?:draft\s+docs?|write\s+docs?|update\s+readme|documentation)(?![A-Za-z])"
+    r"|(?:\u751f\u6210\u6587\u6863|\u8865\u5168\u6587\u6863|\u64b0\u5199\u6587\u6863|\u66f4\u65b0\u6587\u6863))",
+    re.I,
+)
 _REPO_ROOT = Path(__file__).resolve().parent
 def guard_config_path() -> Path: return _home_dir() / ".config" / "agy-gemini-bridge" / "guard.json"
 def cache_root_dir() -> Path: return _home_dir() / ".cache" / "agy-guard"
-def jobs_dir() -> Path: return Path(d).expanduser().resolve() if (d := _s(os.environ.get("AGY_BRIDGE_JOBS_DIR"))) else cache_root_dir() / "jobs"
+def jobs_dir() -> Path:
+    if d := _s(os.environ.get("AGY_BRIDGE_JOBS_DIR")):
+        return Path(d).expanduser().resolve()
+    if cd := _s(os.environ.get("AGY_BRIDGE_CACHE_DIR")):
+        return Path(cd).expanduser().resolve() / "jobs"
+    return cache_root_dir() / "jobs"
 def _env_bool(name: str) -> Optional[bool]: return _env_flag(os.environ, name)
 def _clamp_int(raw: Any, *, minimum: int, maximum: int) -> Optional[int]: return _clamp(raw, int, minimum, maximum)
 def _clamp_float(raw: Any, *, minimum: float, maximum: float) -> Optional[float]: return _clamp(raw, float, minimum, maximum)
@@ -64,7 +83,30 @@ def _supports_kw(fn: Any, key: str) -> bool:
         ps = inspect.signature(fn).parameters
         return key in ps or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values())
     return False
+def _track_spawned_worker_pid(pid: int) -> None:
+    if pid <= 0:
+        return
+    with _SPAWNED_WORKER_PIDS_LOCK:
+        while len(_SPAWNED_WORKER_PIDS) >= _MAX_TRACKED_WORKER_PIDS:
+            _SPAWNED_WORKER_PIDS.pop()
+        _SPAWNED_WORKER_PIDS.add(pid)
+def _reap_spawned_workers() -> List[int]:
+    with _SPAWNED_WORKER_PIDS_LOCK:
+        pids = list(_SPAWNED_WORKER_PIDS)
+    reaped: List[int] = []
+    for pid in pids:
+        still_running = False
+        with contextlib.suppress(ChildProcessError, OSError):
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            still_running = (wpid == 0)
+        if not still_running:
+            reaped.append(pid)
+    if reaped:
+        with _SPAWNED_WORKER_PIDS_LOCK:
+            _SPAWNED_WORKER_PIDS.difference_update(reaped)
+    return reaped
 def _reap_spawned_procs() -> None:
+    _reap_spawned_workers()
     if _SPAWNED_PROCS: _SPAWNED_PROCS[:] = [p for p in _SPAWNED_PROCS if _safe_poll(p) is None]
 def _safe_poll(proc: subprocess.Popen) -> Optional[int]:
     try: return proc.poll()
@@ -288,6 +330,55 @@ def _plan(dispatch: bool, reason: str, files: Sequence[str] = (), *vals: Any, ex
         out.update(zip(("tier", "pool", "mode", "model", "thinking", "task_type", "preset", "compact"), vals))
         if extra: out.update(extra)
     return out
+def detect_wish_patch_intent(prompt: str, files: Sequence[str] = ()) -> bool:
+    """Return True when prompt requests refactoring, unit-test generation, or doc drafting over >=1 resolved file."""
+    if not files or not (text := _s(prompt)):
+        return False
+    return bool(_WISH_PATCH_TEST_REFACTOR_RE.search(text) or _WISH_PATCH_DOC_RE.search(text))
+
+def _resolve_dirty_git_files(cwd: Optional[str], max_files: int = 3, max_total_bytes: int = 262144, timeout_s: float = 0.25) -> List[str]:
+    if not cwd or max_files <= 0 or max_total_bytes <= 0:
+        return []
+    try:
+        base_dir = Path(_s(cwd)).expanduser().resolve()
+    except OSError:
+        return []
+    if not base_dir.is_dir():
+        return []
+    git_root = next((p for p in (base_dir, *base_dir.parents) if (p / ".git").exists()), None)
+    if git_root is None:
+        return []
+    try:
+        proc = _run_git(git_root, ["status", "--porcelain", "--untracked-files=no"], timeout=max(0.05, float(timeout_s)))
+    except Exception:
+        return []
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    resolved, seen, total_bytes = [], set(), 0
+    for ln in proc.stdout.splitlines():
+        if len(ln) < 4:
+            continue
+        xy, raw_p = ln[:2], ln[3:].strip()
+        if "D" in xy or xy in ("??", "!!") or not any(c in ("M", "A", "R", "C") for c in xy):
+            continue
+        if "R" in xy and " -> " in raw_p:
+            raw_p = raw_p.split(" -> ", 1)[1].strip()
+        tok = raw_p.strip("\"")
+        if not tok or not _SOURCE_FILE_SUFFIX_RE.search(tok):
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            full = resolve_path_safe(git_root / tok, (git_root,))
+            rel = full.relative_to(base_dir).as_posix()
+            if rel and rel != "." and rel not in seen and not _SENSITIVE_FILE_BASENAME_RE.search(full.name) and full.is_file() and os.access(str(full), os.R_OK):
+                sz = int(full.stat().st_size)
+                if 0 < sz <= max_total_bytes and total_bytes + sz <= max_total_bytes:
+                    seen.add(rel)
+                    resolved.append(rel)
+                    total_bytes += sz
+                    if len(resolved) >= max_files:
+                        break
+    return resolved
+
 def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optional[str] = None, cfg: Optional[Mapping[str, Any]] = None, local_llm_healthy: bool = False, chrome_ready: bool = False, daemon_alive: bool = False, repo_planning: bool = False, execution_writing: bool = False, task_type: Optional[str] = None, model: Optional[str] = None, thinking: Optional[str] = None) -> Dict[str, Any]:
     """Evaluate 3-tier background pre-dispatch plan with zero live network sockets."""
     eff_cfg, text = ({**DEFAULT_AUTOPILOT_CONFIG, **dict(cfg)} if cfg is not None else load_autopilot_config()), _s(prompt)
@@ -300,7 +391,11 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
     tiers = [t.lower() for t in _dedup_strs(eff_cfg.get("predispatch_tiers")) if t.lower() in VALID_PREDISPATCH_TIERS] or list(VALID_PREDISPATCH_TIERS)
     norm_tier, eff_tt, allow_lh = _s(tier or "everyday").lower(), _s(task_type or ("content-draft" if execution_writing else "research")), bool(eff_cfg.get("allow_local_heavy_fallback", False))
     has_mut = bool(_SAFETY_R4[0][1].search(scan_text))
+    wp_test_ref = bool(_WISH_PATCH_TEST_REFACTOR_RE.search(scan_text))
+    wp_doc = bool(_WISH_PATCH_DOC_RE.search(scan_text))
     strong_research = bool(repo_planning or _s(task_type).lower() in ("research", "architecture", "blind-audit") or _RESEARCH_AUDIT_INTENT_RE.search(scan_text))
+    if not files and norm_tier in ("heavy", "heavy_explicit") and (strong_research or wp_test_ref or wp_doc) and cwd:
+        files = _resolve_dirty_git_files(cwd, max_files=3, timeout_s=0.25)
     if has_mut and not files and not strong_research:
         return _plan(False, "mutation_intent", files)
     if has_mut and eff_tt not in ("research", "architecture", "blind-audit"):
@@ -321,13 +416,26 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
     if norm_tier == "research" and "research" in tiers and not files and not has_local and len(text) <= 12000:
         rm, rt, rtt = str(model or (eff_cfg.get("default_heavy_model") if repo_planning else ev_m) or "4 Hydrogen"), str(thinking or (eff_cfg.get("default_heavy_thinking") if repo_planning else ev_t) or "High"), ("architecture" if (repo_planning or eff_tt == "architecture") else eff_tt)
         return _plan(True, "research_self_contained_predispatch", (), "research", "web-gemini", "auto", rm, rt, rtt, "wish-plan" if rtt == "architecture" else None, compact, extra=mut_extra)
-    if "heavy_explicit" in tiers and files:
+    if "heavy_explicit" in tiers and files and norm_tier != "none":
         r_set, r_names = set(files), {Path(f).name for f in files}
         if not [mf for m in _LOCAL_CONTEXT_FILE_EXT_RE.finditer(scan_text) if (mf := m.group(0).strip().lstrip("./")) not in r_set and Path(mf).name not in r_names and _SENSITIVE_FILE_BASENAME_RE.search(Path(mf).name)]:
-            htt = str(task_type or ("architecture" if repo_planning else "research"))
-            if has_mut and htt not in ("research", "architecture", "blind-audit"): htt = "architecture" if repo_planning else "research"
-            hm, ht = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), str(thinking or eff_cfg.get("default_heavy_thinking") or "XHigh")
-            return _plan(True, "heavy_explicit_files_predispatch", files, "heavy_explicit", "web-gemini", "auto", hm, ht, htt, "wish-audit" if htt == "blind-audit" else None, compact, extra=mut_extra)
+            is_wp = detect_wish_patch_intent(text, files) and _s(task_type).lower() != "blind-audit"
+            if is_wp:
+                htt = str(task_type or ("content-draft" if (wp_doc and not wp_test_ref) else "architecture"))
+                hm, ht, hpreset = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), str(thinking or "High"), "wish-patch"
+                hrsn = "heavy_wish_patch_predispatch"
+            else:
+                htt = str(task_type or ("architecture" if repo_planning else "research"))
+                if has_mut and htt not in ("research", "architecture", "blind-audit"): htt = "architecture" if repo_planning else "research"
+                hm, ht = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), str(thinking or eff_cfg.get("default_heavy_thinking") or "XHigh")
+                hpreset, hrsn = ("wish-audit" if htt == "blind-audit" else None), "heavy_explicit_files_predispatch"
+            wp_extra = ({"read_only_scoped": True} if (is_wp and has_mut) else mut_extra)
+            return _plan(True, hrsn, files, "heavy_explicit", "web-gemini", "auto", hm, ht, htt, hpreset, compact, extra=wp_extra)
+    if "heavy_explicit" in tiers and norm_tier == "heavy" and not files and not has_local and strong_research and 12 <= len(text) <= 12000:
+        htt = str(task_type or ("architecture" if repo_planning else "research"))
+        if has_mut and htt not in ("research", "architecture", "blind-audit"): htt = "architecture" if repo_planning else "research"
+        hm, ht = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), str(thinking or eff_cfg.get("default_heavy_thinking") or "XHigh")
+        return _plan(True, "heavy_self_contained_predispatch", (), "heavy_explicit", "web-gemini", "auto", hm, ht, htt, "wish-audit" if htt == "blind-audit" else None, compact, extra=mut_extra)
     return _plan(False, "references_local_context" if has_local else ("exceeds_max_chars" if len(text) > bg_max else "not_eligible"), files)
 
 def _job_file_path(job_id: str) -> Path:
@@ -378,8 +486,23 @@ def _scoped_worker_env(job_record: Mapping[str, Any], job_path: Path) -> Iterato
     try: yield
     finally:
         for k, v in prev.items(): os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+def _proc_stat_state(pid: int, *, proc_root: str = "/proc") -> Optional[str]:
+    with contextlib.suppress(OSError, ValueError):
+        raw = Path(proc_root, str(int(pid)), "stat").read_text(encoding="utf-8", errors="replace")
+        rp = raw.rfind(")")
+        if rp >= 0 and (rest := raw[rp + 1 :].split()):
+            return rest[0].strip()
+    return None
+def pid_alive(pid: Any, start_ticks: Optional[str] = None, *, proc_root: str = "/proc") -> bool:
+    if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
+        return False
+    if not _pid_alive(pid):
+        return False
+    if _proc_stat_state(pid, proc_root=proc_root) == "Z":
+        return False
+    return pid_alive_exact(pid, start_ticks, proc_root=proc_root)
 def _job_pid_alive(pid: Any, start_ticks: Optional[str] = None) -> bool:
-    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and _pid_alive(pid) and pid_alive_exact(pid, start_ticks)
+    return pid_alive(pid, start_ticks)
 def is_browser_harness_lock_busy(bridge_root: Optional[Path] = None) -> bool:
     return _is_flock_held(resolve_bridge_root(bridge_root) / "00_STATE" / "browser_harness.lock")
 
@@ -537,6 +660,7 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
     _ensure_secure_dir(jdir := jobs_dir())
     p_hash, now = hashlib.sha256(f"{task_type}|{em}|{et}|{prompt[:2048]}".encode("utf-8", errors="ignore")).hexdigest()[:16], time.time()
 
+    _reap_spawned_workers()
     with _jobs_dir_lock(jdir):
         _prune_old_jobs()
         active_count = 0
@@ -565,6 +689,7 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
     w_cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "_worker", "--job-id", job_id] + (["--no-cache"] if no_cache else [])
     try:
         proc = subprocess.Popen(w_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, env={**os.environ, **_worker_env_vars(record, job_path)})
+        _track_spawned_worker_pid(proc.pid)
         _SPAWNED_PROCS.append(proc)
         _reap_spawned_procs()
         ticks = proc_start_ticks(proc.pid)
@@ -647,14 +772,37 @@ def _finish_worker_job(job_path: Path, fallback: Dict[str, Any], status: str, el
     job = _mutate_job(job_path, _apply, fallback_record=fallback)
     if job.get("status") == status and corr_status: _emit_worker_correlation(job, status=corr_status, elapsed_ms=elapsed_ms, note=corr_note)
     return job
+def compute_worker_watchdog_s(eff_t: int, mode: str) -> float:
+    if raw_ov := _s(os.environ.get("AGY_BRIDGE_WORKER_WATCHDOG_S")):
+        with contextlib.suppress(ValueError):
+            if (ov := float(raw_ov)) > 0:
+                return max(0.05, ov)
+    if _s(mode).lower() == "local-llm":
+        return max(90.0, float(eff_t) + 60.0)
+    return max(float(eff_t) + 240.0, min(float(MAX_JOB_TIMEOUT_SECONDS) + 120.0, float(eff_t) * 2.0 + 120.0))
+def _start_worker_watchdog(job_path: Path, fallback: Dict[str, Any], t0: float, wd_s: float) -> threading.Timer:
+    def _fire() -> None:
+        with contextlib.suppress(Exception):
+            err_msg = f"worker_watchdog_timeout after {wd_s:.0f}s"
+            _finish_worker_job(job_path, fallback, "error", int(round((time.monotonic() - t0) * 1000)), lambda rec: rec.update({"error": rec.get("error") or err_msg}), corr_status="error", corr_note=err_msg)
+        os._exit(124)
+    timer = threading.Timer(wd_s, _fire)
+    timer.daemon = True
+    timer.start()
+    return timer
 def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
     """Internal detached worker entrypoint: executes a queued job via bridge.cmd_run."""
     job_path, t0, my_ticks = _job_file_path(job_id), time.monotonic(), proc_start_ticks(os.getpid())
     try: job = _mutate_job(job_path, lambda rec: rec.update({"status": "running", "pid": os.getpid(), "pid_start_ticks": my_ticks, "started_at": _utc_now_iso()}) if not _is_terminal_job_status(rec.get("status")) else None)
     except (FileNotFoundError, OSError): return 1
     if _is_terminal_job_status(job.get("status")): return 0
+    wd_timer: Optional[threading.Timer] = None
     with _scoped_worker_env(job, job_path):
         try:
+            init_t = int(job["timeout_seconds"]) if job.get("timeout_seconds") is not None and str(job["timeout_seconds"]).lstrip("-").isdigit() else 180
+            wd_mode = str(job.get("mode") or "auto")
+            wd_s = compute_worker_watchdog_s(init_t, wd_mode)
+            wd_timer = _start_worker_watchdog(job_path, job, t0, wd_s)
             if mock_reply := _s(os.environ.get("AGY_BRIDGE_MOCK_WORKER_REPLY")):
                 if (md := float(os.environ.get("AGY_BRIDGE_MOCK_WORKER_DELAY_S", "0") or "0")) > 0: time.sleep(min(5.0, md))
                 _finish_worker_job(job_path, job, "done", int(round((time.monotonic() - t0) * 1000)), lambda rec: rec.update({"channel": "mock-warm-pool", "task_id": f"mock-{job_id}", "result_text": mock_reply[:MAX_RESULT_STORED_CHARS], "result_preview": mock_reply[:300], "usage_tokens": {"input_est": max(1, len(str(rec.get("prompt") or "")) // 4), "output_est": max(1, len(mock_reply) // 4)}}), corr_status="complete")
@@ -666,6 +814,11 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
             comp_t = compute_volume_aware_timeout(def_t, files=files_arg, project=job.get("project"))
             raw_t = int(job["timeout_seconds"]) if job.get("timeout_seconds") is not None and str(job["timeout_seconds"]).lstrip("-").isdigit() else None
             eff_t = max(10, min(MAX_JOB_TIMEOUT_SECONDS, raw_t if (raw_t is not None and (_s(job.get("timeout_source")).lower() == "explicit" or raw_t > comp_t)) else comp_t))
+            new_wd_s = compute_worker_watchdog_s(eff_t, wd_mode)
+            if abs(new_wd_s - wd_s) > 1.0:
+                wd_timer.cancel()
+                wd_s = new_wd_s
+                wd_timer = _start_worker_watchdog(job_path, job, t0, wd_s)
             res = bridge.cmd_run(argparse.Namespace(
                 bridge_root=job.get("bridge_root"), remote=None, no_sync=True, async_sync=True, type=job.get("task_type") or "research",
                 title=job.get("title") or "Background Bridge Task", project=job.get("project"), files=files_arg, diff=bool(job.get("diff", False)),
@@ -711,6 +864,9 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
             job = _finish_worker_job(job_path, job, "error", elapsed_ms, _fill_err)
             _emit_worker_correlation(job, status="error", elapsed_ms=elapsed_ms, note=job.get("error") or err_msg)
             return 1
+        finally:
+            if wd_timer is not None:
+                wd_timer.cancel()
 
 def _emit_worker_correlation(job: Mapping[str, Any], *, status: str, elapsed_ms: Optional[int] = None, note: str = "") -> None:
     if not (job.get("trigger_id") or job.get("decision_id")): return

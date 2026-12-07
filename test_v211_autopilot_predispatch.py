@@ -402,8 +402,8 @@ class TestV211ThreeTierPredispatch(_IsolatedV211Base):
                 self.assertIn("bg-tierc-1", res["injectSteps"][0]["systemMessage"]["systemMessage"])
 
     def test_v321_blocks_false_positive_predispatch_and_tier_c_leak(self) -> None:
-        # Tier C1 must NOT leak tier="heavy" or tier="none" into research_self_contained_predispatch
-        for leak_tier in ("heavy", "none"):
+        # Tier C1 must NOT leak tier="none"; self-contained tier="heavy" comparison unlocks under A2-v2
+        for leak_tier in ("none",):
             plan_leak = autopilot.evaluate_predispatch_plan(
                 "Compare Raft and Paxos consensus invariants in distributed storage",
                 tier=leak_tier,
@@ -413,6 +413,16 @@ class TestV211ThreeTierPredispatch(_IsolatedV211Base):
                 daemon_alive=True,
             )
             self.assertFalse(plan_leak["dispatch"], f"Unexpected Tier C1 leak for tier={leak_tier}: {plan_leak}")
+        plan_heavy_sc = autopilot.evaluate_predispatch_plan(
+            "Compare Raft and Paxos consensus invariants in distributed storage",
+            tier="heavy",
+            cwd=str(self.work_dir),
+            local_llm_healthy=False,
+            chrome_ready=True,
+            daemon_alive=True,
+        )
+        self.assertTrue(plan_heavy_sc["dispatch"], f"Expected self-contained tier=heavy dispatch: {plan_heavy_sc}")
+        self.assertEqual(plan_heavy_sc["tier"], "heavy_explicit")
 
         # Real false-positive prompts from production + /compact + agree-merge must NEVER predispatch
         false_positive_prompts = (
@@ -633,7 +643,7 @@ class TestV211WorkerAndMCPPotetoCompaction(_IsolatedV211Base):
         run_props = tools["run"]["inputSchema"]["properties"]
         self.assertEqual(
             run_props["preset"]["enum"],
-            ["wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress"],
+            ["wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress", "wish-patch"],
         )
         self.assertIn("compact", run_props)
         self.assertIn("include_full_text", run_props)
