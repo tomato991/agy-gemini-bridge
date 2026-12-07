@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Frozen <=120-LOC stdlib stdio-to-UDS MCP shim for agy-gemini-bridge (v3.2.0)."""
 from __future__ import annotations
-import fcntl, hashlib, json, os, pathlib, re, socket, struct, subprocess, sys, threading, time, uuid
+import fcntl, hashlib, json, os, pathlib, re, socket, struct, subprocess, sys, threading, time
 SAFE_RETRY_TOOLS = frozenset({"tools/list", "bridge_status", "bridge_doctor", "bridge_autopilot", "bridge_usage", "bridge_jobs_peek"})
-PROTO_VERS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
-SESSION_ID = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or uuid.uuid4().hex[:12]
+PROTO_VERS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"})
+def _u4():
+    b = bytearray(os.urandom(16)); b[6] = (b[6] & 0x0F) | 0x40; b[8] = (b[8] & 0x3F) | 0x80; return b.hex()
+SESSION_ID = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or _u4()[:12]
 _CTX_ENV = {k: v for k, v in os.environ.items() if k.startswith(("AGY_", "XDG_", "HTTP_", "HTTPS_", "ALL_", "NO_", "http_", "https_", "all_", "no_")) or k in ("HOME", "ANTIGRAVITY_CONVERSATION_ID")}
 _STDOUT_LOCK, _STATE = threading.Lock(), {"use_cl": False, "init": False}
 def safe_uds_sock_path(runtime_dir: pathlib.Path, epoch_id: str) -> pathlib.Path:
@@ -12,14 +14,11 @@ def safe_uds_sock_path(runtime_dir: pathlib.Path, epoch_id: str) -> pathlib.Path
     fname = f"e_{tag}.sock"; cand = pathlib.Path(runtime_dir) / fname; return cand if len(str(cand).encode("utf-8")) <= 95 else pathlib.Path(f"/tmp/ab-{os.getuid() if hasattr(os, 'getuid') else 0}") / fname
 def _read_exact(inp, n):
     buf = bytearray()
-    while len(buf) < n:
-        ch = inp.read(n - len(buf))
-        if not ch: break
-        buf.extend(ch)
+    while len(buf) < n and (ch := inp.read(n - len(buf))): buf.extend(ch)
     return bytes(buf)
 def _read_epoch(ep_file):
     try:
-        with open(ep_file, "r", encoding="utf-8") as fh: d = json.load(fh); return d if isinstance(d, dict) else {}
+        with open(ep_file, "r", encoding="utf-8") as fh: return d if isinstance((d := json.load(fh)), dict) else {}
     except (OSError, ValueError): return {}
 def _uds_exchange(sock_path, env_msg, timeout=None):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -40,7 +39,7 @@ def _ensure_worker(ep_file, lock_path, rt_dir, prev_sock=None):
             if not (cur.get("sock_path") and cur.get("sock_path") != prev_sock and os.path.exists(cur["sock_path"])):
                 env_r, cand = os.environ.get("AGY_BRIDGE_REPO_ROOT", "").strip(), os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", ".."))
                 root = env_r if (env_r and os.path.isfile(os.path.join(env_r, "mcp_worker.py"))) else (cand if os.path.isfile(os.path.join(cand, "mcp_worker.py")) else os.path.expanduser("~/.local/share/agy-gemini-bridge"))
-                eid = f"shim-{int(time.time())}-{uuid.uuid4().hex[:6]}"; sp = safe_uds_sock_path(pathlib.Path(rt_dir), eid)
+                eid = f"shim-{int(time.time())}-{_u4()[:6]}"; sp = safe_uds_sock_path(pathlib.Path(rt_dir), eid)
                 try: sp.parent.mkdir(parents=True, exist_ok=True); os.chmod(str(sp.parent), 0o700)
                 except OSError: pass
                 subprocess.Popen([sys.executable, "-B", os.path.join(root, "mcp_worker.py"), "--epoch", eid, "--sock", str(sp), "--active-epoch-file", ep_file, "--repo-root", root, "--write-active-epoch"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -64,8 +63,7 @@ def _dispatch(msg, rt_dir, ep_file, lock_path):
     m, p, ctx = msg.get("method"), msg.get("params") or {}, {"cwd": os.getcwd(), "session_id": SESSION_ID, "env": _CTX_ENV}
     if m == "notifications/cancelled":
         try:
-            sp = _read_epoch(ep_file).get("sock_path")
-            if sp: _uds_exchange(sp, {"shim_proto": 1, "control": "cancel", "session_id": SESSION_ID, "cancel_rpc_id": p.get("requestId"), "context": ctx, "rpc": msg}, 2.0)
+            if (sp := _read_epoch(ep_file).get("sock_path")): _uds_exchange(sp, {"shim_proto": 1, "control": "cancel", "session_id": SESSION_ID, "cancel_rpc_id": p.get("requestId"), "context": ctx, "rpc": msg}, 2.0)
         except OSError: pass
         return
     ep = _read_epoch(ep_file)
@@ -85,8 +83,7 @@ def _dispatch(msg, rt_dir, ep_file, lock_path):
             return
 def _watch_epoch(ep_file):
     poll, last_mt, last_ep = max(0.05, float(os.environ.get("AGY_MCP_EPOCH_POLL_SEC") or "2.0")), None, _read_epoch(ep_file).get("epoch_id")
-    while True:
-        time.sleep(poll)
+    while not time.sleep(poll):
         try: mt = os.stat(ep_file).st_mtime_ns
         except OSError: continue
         if mt != last_mt:
