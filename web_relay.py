@@ -2,7 +2,7 @@
 """Isolated Chrome CDP lifecycle and Web Gemini relay for agy-gemini-bridge."""
 from __future__ import annotations
 
-import base64, contextlib, errno, inspect, json, math, mimetypes, os, random, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import base64, contextlib, errno, inspect, json, math, mimetypes, os, random, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
@@ -31,6 +31,12 @@ DEFAULT_MAX_PARALLEL_TABS, MIN_PARALLEL_TABS, MAX_PARALLEL_TABS, DEFAULT_MAX_HEA
 DEFAULT_LAUNCH_PACE_SECONDS, MIN_LAUNCH_PACE_SECONDS, MAX_LAUNCH_PACE_SECONDS = 1.5, 0.0, 10.0
 DEFAULT_STREAM_IDLE_SECONDS, MIN_STREAM_GRACE_TIMEOUT_SECONDS, MAX_STREAM_GRACE_SECONDS = 60.0, 30, 720
 STREAM_READER_LIMIT_BYTES, DEFAULT_PASTE_CHUNK_BYTES = 4 * 1024 * 1024, 16384
+HARNESS_MAX_EVAL_JSON_BYTES = 28672
+HARNESS_DOM_CHUNK_CHARS = 16384
+HARNESS_PASTE_CHUNK_CHARS = 12288
+HARNESS_DROPZONE_CHUNK_B64_CHARS = 24576
+HARNESS_EXTRACT_CHUNK_U16 = 24576
+RELAY_IPC_SWEEP_MAX_AGE_S = 600.0
 DEFAULT_UPLOAD_STALL_FAST_FAIL_S = network_profile.UPLOAD_READY_FALLBACK_SECONDS
 MIN_UPLOAD_STALL_FAST_FAIL_S, MAX_UPLOAD_STALL_FAST_FAIL_S = 0.5, 120.0
 CIRCUIT_BREAKER_COOLDOWN_SECONDS, CIRCUIT_BREAKER_DECAY_SECONDS, CIRCUIT_BREAKER_RECOVERY_STREAK, CIRCUIT_BREAKER_MIN_TABS = 30.0, 900.0, 5, 2
@@ -730,6 +736,113 @@ def _model_matches_label(label, cand, *, allow_bare=True):
     bare = re.sub(r"^4\s+", "", target).strip()
     return bool(bare and re.search(rf"(?<![a-z0-9]){re.escape(bare)}(?![a-z0-9])", low))
 
+def _split_safe_eval_chunks(text: str, max_json_bytes: int = HARNESS_MAX_EVAL_JSON_BYTES) -> List[str]:
+    """Split text into JSON-escaped byte-budgeted chunks without splitting UTF-16 surrogate pairs."""
+    if not text:
+        return [""]
+    budget = max(32, int(max_json_bytes))
+    if len(text) * 12 + 2 <= budget or len(json.dumps(text)) <= budget:
+        return [text]
+    chunks, buf, cur, i, n = [], [], 2, 0, len(text)
+    while i < n:
+        ch = text[i]
+        o = ord(ch)
+        if 0xD800 <= o <= 0xDBFF and i + 1 < n and 0xDC00 <= ord(text[i + 1]) <= 0xDFFF:
+            unit = text[i : i + 2]
+            ulen = len(json.dumps(unit)) - 2
+            step = 2
+        else:
+            unit = ch
+            ulen = 1 if (32 <= o <= 126 and o not in (34, 92)) else (len(json.dumps(unit)) - 2)
+            step = 1
+        if buf and cur + ulen > budget:
+            chunks.append("".join(buf))
+            buf, cur = [unit], 2 + ulen
+        else:
+            buf.append(unit)
+            cur += ulen
+        i += step
+    if buf:
+        chunks.append("".join(buf))
+    return chunks or [""]
+
+def _resolve_relay_ipc_dir(*, create: bool = True) -> Path:
+    """Return user-private directory for browser-harness temp IPC files (mode 0o700)."""
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    run_user = Path(f"/run/user/{uid}") if uid is not None else None
+    if run_user is not None and run_user.is_dir() and os.access(run_user, os.W_OK | os.X_OK):
+        ipc_dir = run_user / "agy-bridge"
+    else:
+        ipc_dir = Path(tempfile.gettempdir()) / (f"agy-bridge-{uid}" if uid is not None else "agy-bridge")
+    if create:
+        ipc_dir.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(ipc_dir, 0o700)
+    return ipc_dir
+
+def _sweep_stale_relay_ipc_files(max_age_s: float = RELAY_IPC_SWEEP_MAX_AGE_S, ipc_dir: Optional[Path] = None) -> int:
+    """Lazily remove stale relay IPC temp files older than max_age_s."""
+    target_dir = ipc_dir if ipc_dir is not None else _resolve_relay_ipc_dir(create=False)
+    if not target_dir.is_dir():
+        return 0
+    cutoff, removed = time.time() - max(0.0, float(max_age_s)), 0
+    with contextlib.suppress(OSError):
+        for entry in target_dir.iterdir():
+            if not entry.name.startswith(("agy_relay_req_", "agy_relay_res_", ".agy_relay_")):
+                continue
+            with contextlib.suppress(OSError):
+                st = entry.lstat()
+                if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                    entry.unlink()
+                    removed += 1
+    return removed
+
+def _create_private_ipc_file(prefix: str, suffix: str = ".json", ipc_dir: Optional[Path] = None) -> Path:
+    """Create a unique 0o600 temp file using O_CREAT|O_EXCL semantics via mkstemp."""
+    target_dir = ipc_dir if ipc_dir is not None else _resolve_relay_ipc_dir(create=True)
+    fd, path_str = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=str(target_dir))
+    os.close(fd)
+    with contextlib.suppress(OSError):
+        os.chmod(path_str, 0o600)
+    return Path(path_str)
+
+def _atomic_write_private_json(target: Path, payload: Any) -> None:
+    """Atomically write JSON with 0o600 permissions, fsync, and os.replace."""
+    raw = json.dumps(payload, ensure_ascii=False)
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_str, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_str, target)
+        with contextlib.suppress(OSError):
+            os.chmod(target, 0o600)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_str)
+        raise
+
+@contextlib.contextmanager
+def _relay_ipc_session(req_payload: Dict[str, Any]) -> Iterator[Tuple[Dict[str, str], Optional[Path]]]:
+    """Manage per-call 0o600 request and result temp files when file IPC mode is active."""
+    if os.environ.get("AGY_RELAY_IPC_MODE", "file").strip().lower() == "stdio":
+        yield {}, None
+        return
+    with contextlib.suppress(Exception):
+        _sweep_stale_relay_ipc_files()
+    req_path = _create_private_ipc_file("agy_relay_req_")
+    res_path = _create_private_ipc_file("agy_relay_res_")
+    try:
+        _atomic_write_private_json(req_path, req_payload)
+        yield {"AGY_RELAY_REQ_FILE": str(req_path), "AGY_RELAY_RESULT_FILE": str(res_path)}, req_path
+    finally:
+        for p in (req_path, res_path):
+            with contextlib.suppress(OSError):
+                p.unlink()
+
 def _chunk_text_utf8(text, max_bytes=DEFAULT_PASTE_CHUNK_BYTES):
     budget = max(256, int(max_bytes))
     if not text or len(text.encode("utf-8")) <= budget:
@@ -866,6 +979,65 @@ class _PlaywrightTransport(_BaseTransport):
             if isinstance(inp := self.call_js(SCORE_AND_MARK_FILE_INPUT_JS), dict) and inp.get("found"):
                 break
         return (inp if isinstance(inp, dict) else {"found": False, "count": 0}), mc, False
+    def eval_dropzone(self, method, arg):
+        if method == "appendChunk":
+            chunk = str(arg.get("chunk") or "")
+            if len(chunk) > HARNESS_DROPZONE_CHUNK_B64_CHARS:
+                res = None
+                for off in range(0, len(chunk), HARNESS_DROPZONE_CHUNK_B64_CHARS):
+                    res = super().eval_dropzone("appendChunk", {"key": arg["key"], "chunk": chunk[off : off + HARNESS_DROPZONE_CHUNK_B64_CHARS], "reset": bool(arg.get("reset")) and off == 0})
+                return res
+        return super().eval_dropzone(method, arg)
+    def _install_agy_dom_chunked(self, dom_js_src: Optional[str] = None, *, chunk_chars: int = HARNESS_DOM_CHUNK_CHARS) -> bool:
+        if self.eval_js("Boolean(window.__agyDom && window.__agyDom.__v === 1)"):
+            return True
+        src = (dom_js_src if dom_js_src is not None else gemini_dom_js.AGY_DOM_JS).strip()
+        if not src:
+            return False
+        if len(json.dumps(src)) <= 24576:
+            return bool(self.eval_js("({ s }) => (window.__agyDom && window.__agyDom.__v === 1) ? true : Boolean(eval('(' + s + ')')(null))", {"s": src}))
+        chunks = _split_safe_eval_chunks(src, max_json_bytes=min(HARNESS_DOM_CHUNK_CHARS, max(256, int(chunk_chars))))
+        try:
+            self.eval_js("window.__agyDomChunks = []")
+            for ch in chunks:
+                self.eval_js("(c) => { (window.__agyDomChunks = window.__agyDomChunks || []).push(c); return window.__agyDomChunks.length; }", ch)
+            return bool(self.eval_js("(() => { if (window.__agyDom && window.__agyDom.__v === 1) return true; const src = (window.__agyDomChunks || []).join(''); delete window.__agyDomChunks; return src ? Boolean(eval('(' + src + ')')(null)) : false; })()"))
+        finally:
+            with contextlib.suppress(Exception):
+                self.eval_js("delete window.__agyDomChunks")
+    def extract_markdown_chunked(self, extract_js_fn: str, selectors: Sequence[str], min_index: int = 0, *, timeout_s: float = 30.0, chunk_u16: int = HARNESS_EXTRACT_CHUNK_U16, eval_fn: Optional[Any] = None) -> Dict[str, Any]:
+        ev = eval_fn or (lambda expr: self.eval_js(expr, timeout_s=timeout_s))
+        init_expr = "(() => { const md = (" + extract_js_fn + ")(" + json.dumps({"selectors": list(selectors), "minIndex": int(min_index)}) + ") || ''; window.__agyExtractBuf = window.__agyResp = md; return md.length; })()"
+        try:
+            raw_tot = ev(init_expr)
+            total = int(raw_tot.get("total") or 0) if isinstance(raw_tot, dict) else int(raw_tot or 0)
+            if total <= 0:
+                return {"total": 0, "chunks": [], "text": ""}
+            chunks, off, step_u16 = [], 0, max(2, int(chunk_u16))
+            while off < total:
+                slice_expr = (
+                    f"(() => {{ const b = window.__agyExtractBuf || window.__agyResp || ''; const off = {off}, maxU16 = {step_u16}, maxJson = 40960; "
+                    "let e = off, jb = 2; "
+                    "while (e < b.length && (e - off) < maxU16) { const c = b.charCodeAt(e); const st = (c >= 0xD800 && c <= 0xDBFF) ? 2 : 1; "
+                    "const add = (c < 0x20 || c === 0x22 || c === 0x5C) ? 6 : (c >= 0x80 ? (st === 2 ? 12 : 6) : 1); "
+                    "if (e > off && jb + add > maxJson) break; jb += add; e += st; } "
+                    "if (e < b.length) { const prev = b.charCodeAt(e - 1); if (prev >= 0xD800 && prev <= 0xDBFF) e -= 1; } "
+                    "if (e <= off && off < b.length) { const c0 = b.charCodeAt(off); e = Math.min(b.length, off + ((c0 >= 0xD800 && c0 <= 0xDBFF) ? 2 : 1)); } "
+                    "return {total: b.length, text: window.__agyResp.slice(off, e), next: e}; })()"
+                )
+                res = self.eval_js(slice_expr, timeout_s=timeout_s)
+                if isinstance(res, dict):
+                    chunk = str(res.get("text") or "")
+                    nxt = int(res.get("next") or 0)
+                else:
+                    chunk = str(res or "")
+                    nxt = off + step_u16
+                chunks.append(chunk)
+                off = nxt if nxt > off else (off + max(1, len(chunk)))
+            return {"total": total, "chunks": chunks, "text": "".join(chunks)}
+        finally:
+            with contextlib.suppress(Exception):
+                self.eval_js("delete window.__agyExtractBuf; delete window.__agyResp")
     def set_input_files(self, paths, selector='input[type="file"][data-agy-idx="0"]'):
         self.page.locator(selector).first.set_input_files(list(paths))
     def eval_dropzone(self, method, arg):
@@ -954,6 +1126,65 @@ class _HarnessTransport(_BaseTransport):
             with contextlib.suppress(Exception):
                 self._j("detached_restore")
         return inp, mc, False
+    def eval_dropzone(self, method, arg):
+        if method == "appendChunk":
+            chunk = str(arg.get("chunk") or "")
+            if len(chunk) > HARNESS_DROPZONE_CHUNK_B64_CHARS:
+                res = None
+                for off in range(0, len(chunk), HARNESS_DROPZONE_CHUNK_B64_CHARS):
+                    res = super().eval_dropzone("appendChunk", {"key": arg["key"], "chunk": chunk[off : off + HARNESS_DROPZONE_CHUNK_B64_CHARS], "reset": bool(arg.get("reset")) and off == 0})
+                return res
+        return super().eval_dropzone(method, arg)
+    def _install_agy_dom_chunked(self, dom_js_src: Optional[str] = None, *, chunk_chars: int = HARNESS_DOM_CHUNK_CHARS) -> bool:
+        if self.eval_js("Boolean(window.__agyDom && window.__agyDom.__v === 1)"):
+            return True
+        src = (dom_js_src if dom_js_src is not None else gemini_dom_js.AGY_DOM_JS).strip()
+        if not src:
+            return False
+        if len(json.dumps(src)) <= 24576:
+            return bool(self.eval_js("({ s }) => (window.__agyDom && window.__agyDom.__v === 1) ? true : Boolean(eval('(' + s + ')')(null))", {"s": src}))
+        chunks = _split_safe_eval_chunks(src, max_json_bytes=min(HARNESS_DOM_CHUNK_CHARS, max(256, int(chunk_chars))))
+        try:
+            self.eval_js("window.__agyDomChunks = []")
+            for ch in chunks:
+                self.eval_js("(c) => { (window.__agyDomChunks = window.__agyDomChunks || []).push(c); return window.__agyDomChunks.length; }", ch)
+            return bool(self.eval_js("(() => { if (window.__agyDom && window.__agyDom.__v === 1) return true; const src = (window.__agyDomChunks || []).join(''); delete window.__agyDomChunks; return src ? Boolean(eval('(' + src + ')')(null)) : false; })()"))
+        finally:
+            with contextlib.suppress(Exception):
+                self.eval_js("delete window.__agyDomChunks")
+    def extract_markdown_chunked(self, extract_js_fn: str, selectors: Sequence[str], min_index: int = 0, *, timeout_s: float = 30.0, chunk_u16: int = HARNESS_EXTRACT_CHUNK_U16, eval_fn: Optional[Any] = None) -> Dict[str, Any]:
+        ev = eval_fn or (lambda expr: self.eval_js(expr, timeout_s=timeout_s))
+        init_expr = "(() => { const md = (" + extract_js_fn + ")(" + json.dumps({"selectors": list(selectors), "minIndex": int(min_index)}) + ") || ''; window.__agyExtractBuf = window.__agyResp = md; return md.length; })()"
+        try:
+            raw_tot = ev(init_expr)
+            total = int(raw_tot.get("total") or 0) if isinstance(raw_tot, dict) else int(raw_tot or 0)
+            if total <= 0:
+                return {"total": 0, "chunks": [], "text": ""}
+            chunks, off, step_u16 = [], 0, max(2, int(chunk_u16))
+            while off < total:
+                slice_expr = (
+                    f"(() => {{ const b = window.__agyExtractBuf || window.__agyResp || ''; const off = {off}, maxU16 = {step_u16}, maxJson = 40960; "
+                    "let e = off, jb = 2; "
+                    "while (e < b.length && (e - off) < maxU16) { const c = b.charCodeAt(e); const st = (c >= 0xD800 && c <= 0xDBFF) ? 2 : 1; "
+                    "const add = (c < 0x20 || c === 0x22 || c === 0x5C) ? 6 : (c >= 0x80 ? (st === 2 ? 12 : 6) : 1); "
+                    "if (e > off && jb + add > maxJson) break; jb += add; e += st; } "
+                    "if (e < b.length) { const prev = b.charCodeAt(e - 1); if (prev >= 0xD800 && prev <= 0xDBFF) e -= 1; } "
+                    "if (e <= off && off < b.length) { const c0 = b.charCodeAt(off); e = Math.min(b.length, off + ((c0 >= 0xD800 && c0 <= 0xDBFF) ? 2 : 1)); } "
+                    "return {total: b.length, text: window.__agyResp.slice(off, e), next: e}; })()"
+                )
+                res = self.eval_js(slice_expr, timeout_s=timeout_s)
+                if isinstance(res, dict):
+                    chunk = str(res.get("text") or "")
+                    nxt = int(res.get("next") or 0)
+                else:
+                    chunk = str(res or "")
+                    nxt = off + step_u16
+                chunks.append(chunk)
+                off = nxt if nxt > off else (off + max(1, len(chunk)))
+            return {"total": total, "chunks": chunks, "text": "".join(chunks)}
+        finally:
+            with contextlib.suppress(Exception):
+                self.eval_js("delete window.__agyExtractBuf; delete window.__agyResp")
     def set_input_files(self, paths, selector='input[type="file"][data-agy-idx="0"]'):
         items = [paths] if isinstance(paths, str) else list(paths)
         if self.legacy_single_tab and callable(self._upload_fn):
@@ -979,31 +1210,66 @@ class GeminiRelayDriver:
     def __init__(self, transport):
         self.t = transport
 
-    def wait_ready(self, max_wait=35.0):
-        with contextlib.suppress(Exception):
-            if float(os.environ.get("AGY_BRIDGE_READY_TIMEOUT_S", "").strip()) > 0:
-                max_wait = float(os.environ["AGY_BRIDGE_READY_TIMEOUT_S"])
-        started, reloaded, box_seen_at = time.monotonic(), False, None
-        while time.monotonic() < started + max_wait:
-            if auth := self.t.check_auth():
-                return False, auth
-            if (st := self.t.eval_js(_JS_SNIPPETS["ready_state"])) is True or (isinstance(st, dict) and st.get("boxVis") and st.get("modeVis")):
-                return True, ""
-            if isinstance(st, dict) and st.get("boxVis"):
-                if (time.monotonic() - (box_seen_at := box_seen_at or time.monotonic())) >= 2.0:
+    def wait_ready(self, max_wait=35.0, *, timeout_s: Optional[float] = None, ready_timeout_s: Optional[float] = None):
+        eff_max_wait = float(max_wait)
+        short_override = False
+        if ready_timeout_s is not None:
+            eff_max_wait = max(0.05, float(ready_timeout_s))
+            short_override = eff_max_wait < 5.0
+        else:
+            with contextlib.suppress(Exception):
+                if float(os.environ.get("AGY_BRIDGE_READY_TIMEOUT_S", "").strip()) > 0:
+                    eff_max_wait = float(os.environ["AGY_BRIDGE_READY_TIMEOUT_S"])
+                    short_override = eff_max_wait < 5.0
+        if eff_max_wait < 5.0:
+            short_override = True
+        started, reloaded = time.monotonic(), False
+        sleep_step = min(0.4, max(0.02, eff_max_wait / 5.0)) if eff_max_wait < 2.0 else 0.4
+        box_dwell_s = min(2.0, eff_max_wait * 0.5) if eff_max_wait < 4.0 else 2.0
+        def _poll_until(deadline_ts: float, *, allow_blank_reload: bool) -> Optional[Tuple[bool, str]]:
+            nonlocal reloaded
+            box_seen_at = None
+            while time.monotonic() < deadline_ts:
+                if auth := self.t.check_auth():
+                    return False, auth
+                if (st := self.t.eval_js(_JS_SNIPPETS["ready_state"])) is True or (isinstance(st, dict) and st.get("boxVis") and st.get("modeVis")):
                     return True, ""
-            else:
-                box_seen_at = None
-                if not reloaded and isinstance(st, dict) and (time.monotonic() - started) >= 15.0 and (st.get("readyState") != "complete" or int(st.get("textLen") or 0) < 40):
-                    reloaded = True
-                    with contextlib.suppress(Exception):
-                        self.t.eval_js("location.reload()")
-                    self.t.sleep(1.0)
-                    continue
-            self.t.sleep(0.4)
+                if isinstance(st, dict) and st.get("boxVis"):
+                    if (time.monotonic() - (box_seen_at := box_seen_at or time.monotonic())) >= box_dwell_s:
+                        return True, ""
+                else:
+                    box_seen_at = None
+                    if allow_blank_reload and not reloaded and isinstance(st, dict) and (time.monotonic() - started) >= 15.0 and st.get("readyState") == "complete" and int(st.get("textLen") or 0) < 40:
+                        reloaded = True
+                        with contextlib.suppress(Exception):
+                            self.t.eval_js("location.reload()")
+                        self.t.sleep(1.0)
+                        continue
+                self.t.sleep(sleep_step)
+            return None
+        if (early := _poll_until(started + eff_max_wait, allow_blank_reload=True)) is not None:
+            return early
         if auth := self.t.check_auth():
             return False, auth
-        if isinstance(d := self.t.eval_js(_JS_SNIPPETS["ready_diag"]), dict):
+        d = self.t.eval_js(_JS_SNIPPETS["ready_diag"])
+        if isinstance(d, dict) and d.get("signinVis"):
+            return False, "signin_required"
+        if not reloaded and isinstance(d, dict) and str(d.get("readyState") or "").lower() in ("loading", "interactive") and not d.get("hasBox"):
+            reloaded = True
+            base_to = float(timeout_s) if timeout_s is not None else eff_max_wait
+            extra_s = min(25.0, max(12.0, base_to * 0.15))
+            if short_override:
+                extra_s = min(extra_s, max(0.05, eff_max_wait))
+            with contextlib.suppress(Exception):
+                self.t.eval_js("location.reload()")
+            reload_dl = time.monotonic() + extra_s
+            self.t.sleep(min(1.0, extra_s * 0.25) if extra_s < 5.0 else 1.0)
+            if (retry_res := _poll_until(reload_dl, allow_blank_reload=False)) is not None:
+                return retry_res
+            if auth := self.t.check_auth():
+                return False, auth
+            d = self.t.eval_js(_JS_SNIPPETS["ready_diag"])
+        if isinstance(d, dict):
             return (False, "signin_required") if d.get("signinVis") else (False, f"timeout_waiting_for_gemini_ready(url={d.get('url', '')},readyState={d.get('readyState', 'unknown')},hasBox={str(bool(d.get('hasBox'))).lower()},hasModeBtn={str(bool(d.get('hasModeBtn'))).lower()})")
         return False, "timeout_waiting_for_gemini_ready(url=,readyState=unknown,hasBox=false,hasModeBtn=false)"
 
@@ -1105,9 +1371,10 @@ class GeminiRelayDriver:
         b64, mime = base64.b64encode(up_path.read_bytes()).decode("ascii"), mimetypes.guess_type(display_name)[0] or "text/plain"
         ukey, pre = f"{'pw' if self.t.is_playwright else 'bh'}_{file_idx}_{display_name}", self._probe_upload(expected)
         eff_base = max(base_cnt, int(pre.get("count") or 0) if isinstance(pre, dict) else 0)
+        dz_chunk_chars = DROPZONE_CHUNK_B64_CHARS if self.t.is_playwright else min(DROPZONE_CHUNK_B64_CHARS, HARNESS_DROPZONE_CHUNK_B64_CHARS)
         try:
-            for off in range(0, max(1, len(b64)), DROPZONE_CHUNK_B64_CHARS):
-                self.t.eval_dropzone("appendChunk", {"key": ukey, "chunk": b64[off : off + DROPZONE_CHUNK_B64_CHARS], "reset": off == 0})
+            for off in range(0, max(1, len(b64)), dz_chunk_chars):
+                self.t.eval_dropzone("appendChunk", {"key": ukey, "chunk": b64[off : off + dz_chunk_chars], "reset": off == 0})
             res_map = {}
             for kname, meth, bud in (("drop", "dispatchDrop", 2.0), ("paste", "dispatchPaste", 1.5)):
                 res_map[kname] = r = self.t.eval_dropzone(meth, {"key": ukey, "name": display_name, "mime": mime})
@@ -1174,13 +1441,41 @@ class GeminiRelayDriver:
     def insert_and_send_harness(self, text):
         canary = f"<!-- AGY_EOF_{int(time.time() * 1000) & 0xffffffff:08x} -->"
         payload = text if text.rstrip().endswith(canary) else (f"{text}\n\n{canary}" if text else canary)
-        ins = self.t.call_js(INSERT_TEXT_JS, {"selectors": list(DEFAULT_EDITOR_SELECTORS), "text": payload})
-        if ins is not True and not (isinstance(ins, dict) and ins.get("ok") and str(ins.get("text") or "").rstrip().endswith(canary)):
+        if len(json.dumps(payload)) <= 24576:
+            ins = self.t.call_js(INSERT_TEXT_JS, {"selectors": list(DEFAULT_EDITOR_SELECTORS), "text": payload})
+        else:
+            ins = None
+            try:
+                self.t.eval_js("window.__agyPromptChunks = []")
+                for ch in _split_safe_eval_chunks(payload, max_json_bytes=HARNESS_MAX_EVAL_JSON_BYTES):
+                    self.t.eval_js("(c) => { (window.__agyPromptChunks = window.__agyPromptChunks || []).push(c); return window.__agyPromptChunks.length; }", ch)
+                ins = self.t.eval_js(
+                    "(a) => { const txt = (window.__agyPromptChunks || []).join(''); delete window.__agyPromptChunks; "
+                    f"const r = ({INSERT_TEXT_JS.strip()})({{selectors: a.selectors, text: txt}}); "
+                    "const t = (r && typeof r.text === 'string') ? r.text : ''; "
+                    "return r && typeof r === 'object' ? {ok: Boolean(r.ok), method: r.method || '', length: t.length, tail: t.slice(-256)} : r; }",
+                    {"selectors": list(DEFAULT_EDITOR_SELECTORS)},
+                )
+            finally:
+                with contextlib.suppress(Exception):
+                    self.t.eval_js("delete window.__agyPromptChunks")
+        ins_tail = str((ins.get("tail") if isinstance(ins, dict) and "tail" in ins else ins.get("text")) or "") if isinstance(ins, dict) else ""
+        if ins is not True and not (isinstance(ins, dict) and ins.get("ok") and ins_tail.rstrip().endswith(canary)):
             self.t.call_js(CLEAR_EDITOR_JS, {"selectors": list(DEFAULT_EDITOR_SELECTORS)})
-            for ch in _chunk_text_utf8(payload, 16384):
+            for ch in _split_safe_eval_chunks(payload, max_json_bytes=16384):
                 self.t.cdp("Input.insertText", text=ch)
-            read_res = self.t.call_js(READ_EDITOR_TEXT_JS, {"selectors": list(DEFAULT_EDITOR_SELECTORS)})
-            if not str((read_res.get("text") if isinstance(read_res, dict) else read_res) or "").rstrip().endswith(canary):
+            if len(json.dumps(payload)) <= 24576:
+                read_res = self.t.call_js(READ_EDITOR_TEXT_JS, {"selectors": list(DEFAULT_EDITOR_SELECTORS)})
+                read_tail = str((read_res.get("text") if isinstance(read_res, dict) else read_res) or "")
+            else:
+                read_res = self.t.eval_js(
+                    f"(a) => {{ const r = ({READ_EDITOR_TEXT_JS.strip()})(a); "
+                    "const t = (r && typeof r.text === 'string') ? r.text : (typeof r === 'string' ? r : ''); "
+                    "return {found: Boolean(r && r.found !== false), length: t.length, tail: t.slice(-256)}; }",
+                    {"selectors": list(DEFAULT_EDITOR_SELECTORS)},
+                )
+                read_tail = str((read_res.get("tail") if isinstance(read_res, dict) else read_res) or "")
+            if not read_tail.rstrip().endswith(canary):
                 raise RuntimeError(f"Prompt injection truncated or missing EOF canary ({canary}); refusing to click Send.")
         self.t.sleep(0.2)
         initial_count = int(self.t.eval_js("document.querySelectorAll('model-response').length") or 0)
@@ -1468,7 +1763,7 @@ def _shared_js_const_pairs(*, js_mode):
     s, dz_on = ("_SRC" if js_mode else "_FN"), os.environ.get("AGY_ENABLE_DROPZONE_UPLOAD", "1").strip().lower() not in ("0", "false", "no", "off")
     raw = [
         ("ENABLE_DROPZONE_UPLOAD", ("true" if js_mode else "True") if dz_on else ("false" if js_mode else "False")),
-        ("DROPZONE_MAX_BYTES", str(DROPZONE_MAX_BYTES)), ("DROPZONE_CHUNK_B64_CHARS", str(DROPZONE_CHUNK_B64_CHARS)),
+        ("DROPZONE_MAX_BYTES", str(DROPZONE_MAX_BYTES)), ("DROPZONE_CHUNK_B64_CHARS", str(DROPZONE_CHUNK_B64_CHARS if js_mode else min(DROPZONE_CHUNK_B64_CHARS, HARNESS_DROPZONE_CHUNK_B64_CHARS))),
         ("EXTRACT_JS" + s, EXTRACT_RESPONSE_MARKDOWN_JS.strip()), ("STREAM_SETTLE_JS" + s, STREAM_SETTLE_TRACKER_JS.strip()),
         ("COMPOSER_DOM_JS" + s, gemini_dom_js.COMPOSER_CONTROLS_JS.strip()), ("DROPZONE_JS_SRC" if js_mode else "DROPZONE_UPLOAD_JS_FN", gemini_dom_js.DROPZONE_UPLOAD_JS.strip()),
         ("TAG_BASELINE_TURNS_JS" + s, gemini_dom_js.TAG_BASELINE_TURNS_JS.strip()), ("FIND_ACTIVE_TURN_JS" + s, gemini_dom_js.FIND_ACTIVE_TURN_JS.strip()),
@@ -1483,26 +1778,35 @@ def _shared_js_const_pairs(*, js_mode):
 def _build_ego_shared_js_defs() -> str:
     return "\n".join(f"const {k} = {v};" for k, v in _shared_js_const_pairs(js_mode=True)) + "\n" + _EGO_GEMINI_CORE_JS
 
-def _build_browser_harness_relay_script(*, task_id: str, task_text: str, snapshot_path_str: str = "", attachments: Sequence[str] = (), gemini_url: Optional[str] = DEFAULT_GEMINI_URL, candidates: Optional[List[str]] = None, thinking: str = "High", timeout: int = 240, upload_timeout: float = 30.0, debug_upload: bool = False, tool_mode: str = "", assets_out_dir: Optional[Union[str, Path]] = None, slot_id: int = 0, upload_stall_fast_fail_s: Optional[float] = None) -> str:
+def _build_browser_harness_relay_script(*, task_id: str, task_text: str, snapshot_path_str: str = "", attachments: Sequence[str] = (), gemini_url: Optional[str] = DEFAULT_GEMINI_URL, candidates: Optional[List[str]] = None, thinking: str = "High", timeout: int = 240, upload_timeout: float = 30.0, debug_upload: bool = False, tool_mode: str = "", assets_out_dir: Optional[Union[str, Path]] = None, slot_id: int = 0, upload_stall_fast_fail_s: Optional[float] = None, req_file: Optional[Union[str, Path]] = None) -> str:
     combined = list(dict.fromkeys(s for item in (snapshot_path_str, *list(attachments)) if (s := (item or "").strip())))
     cand_list, target_gemini = (list(candidates) if candidates else _build_harness_model_candidates("4 Neon")), ((gemini_url or "").strip() or DEFAULT_GEMINI_URL)
     assets_dir_str = str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None and str(assets_out_dir).strip() else ""
     legacy_single_tab = os.environ.get("AGY_BRIDGE_LEGACY_SINGLE_TAB") == "1"
+    spill_req = req_file is not None
+    spill_att = spill_req and len(json.dumps(combined)) > 4096
     snap_src = inspect.getsource(StreamSettleSnapshot)
     if not snap_src.lstrip().startswith("@dataclass"):
         snap_src = "@dataclass\n" + snap_src
     stream_settle_py_src = "\n".join([f"_THINKING_TOGGLE_LINE_RE = re.compile({json.dumps(_THINKING_TOGGLE_LINE_RE.pattern)}, re.I)", f"_BARE_SENTINEL_RE = re.compile({json.dumps(_BARE_SENTINEL_RE.pattern)}, re.I)", f"_MULTI_NL_RE = re.compile({json.dumps(_MULTI_NL_RE.pattern)})", f"_FENCE_RE = re.compile({json.dumps(_FENCE_RE.pattern)})", *(inspect.getsource(o) for o in (normalize_stream_text, is_bare_extraction_sentinel, _has_odd_fence)), snap_src, inspect.getsource(StreamSettleTracker)])
     scalars = [
-        ("LEGACY_SINGLE_TAB", repr(legacy_single_tab)), ("GEMINI_URL", json.dumps(target_gemini)), ("TASK_ID", json.dumps(task_id)), ("TASK_TEXT", json.dumps(task_text)),
-        ("ATTACHMENTS", json.dumps(combined)), ("ASSETS_OUT_DIR", json.dumps(assets_dir_str)), ("CANDIDATES", json.dumps(cand_list)), ("THINKING", json.dumps(thinking)),
+        ("LEGACY_SINGLE_TAB", repr(legacy_single_tab)), ("GEMINI_URL", json.dumps(target_gemini)), ("TASK_ID", json.dumps(task_id)), ("TASK_TEXT", json.dumps("" if spill_req else task_text)),
+        ("ATTACHMENTS", json.dumps([] if spill_att else combined)), ("ASSETS_OUT_DIR", json.dumps(assets_dir_str)), ("CANDIDATES", json.dumps([] if spill_req else cand_list)), ("THINKING", json.dumps(thinking)),
         ("THINKING_CANDIDATES", json.dumps(_build_thinking_candidates(thinking))), ("TOOL_MODE", json.dumps(tool_mode or "")), ("TIMEOUT_S", str(int(max(15, int(timeout))))),
         ("UPLOAD_TIMEOUT_S", str(float(max(5.0, float(upload_timeout))))), ("RETRY_TIMEOUT_S", str(suggested_retry_timeout(timeout))),
         ("EXTRACT_EVAL_TIMEOUT_S", "max(30.0, min(90.0, float(TIMEOUT_S) * 0.25))"), ("UPLOAD_STALL_FAST_FAIL_S", str(float(resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s)))),
-        ("DEBUG_UPLOAD", repr(bool(debug_upload))), ("SLOT_ID", str(int(max(0, int(slot_id))))), ("CHUNK_SIZE", "20480"), ("RESULT_PREFIX", "'AGY_RELAY_RESULT_JSON:'"),
-        ("_REPO_DIR", json.dumps(_THIS_DIR)), ("_CHAT_URL_PATH_RE", "re.compile(r'/app/[A-Za-z0-9_-]{6,}')"),
+        ("DEBUG_UPLOAD", repr(bool(debug_upload))), ("SLOT_ID", str(int(max(0, int(slot_id))))), ("CHUNK_SIZE", str(HARNESS_PASTE_CHUNK_CHARS)), ("RESULT_PREFIX", "'AGY_RELAY_RESULT_JSON:'"),
+        ("RESULT_FILE_PREFIX", "'AGY_RELAY_RESULT_FILE:'"), ("AGY_DOM_JS_SRC", "''"), ("_REPO_DIR", json.dumps(_THIS_DIR)), ("_CHAT_URL_PATH_RE", "re.compile(r'/app/[A-Za-z0-9_-]{6,}')"),
     ] + _shared_js_const_pairs(js_mode=False)
     header = "\n".join(["import json, os, re, sys, time", "from dataclasses import dataclass", "from pathlib import Path", "from typing import Optional", stream_settle_py_src] + [f"{k} = {v}" for k, v in scalars] + ["if _REPO_DIR not in sys.path:\n    sys.path.insert(0, _REPO_DIR)", "from web_relay import GeminiRelayDriver, _HarnessTransport"])
     body = r"""
+_REQ_FILE = (os.environ.get("AGY_RELAY_REQ_FILE") or "").strip()
+if _REQ_FILE and (os.environ.get("AGY_RELAY_IPC_MODE") or "file").strip().lower() != "stdio" and os.path.isfile(_REQ_FILE):
+    _req_data = json.loads(Path(_REQ_FILE).read_text(encoding="utf-8"))
+    TASK_TEXT = str(_req_data.get("task_text", TASK_TEXT))
+    ATTACHMENTS = list(_req_data.get("attachments", ATTACHMENTS))
+    CANDIDATES = list(_req_data.get("candidates", CANDIDATES))
+    AGY_DOM_JS_SRC = str(_req_data.get("agy_dom_js", AGY_DOM_JS_SRC))
 def _persist_chat_url(url_val):
     target = (os.environ.get("AGY_BRIDGE_CHAT_URL_FILE") or "").strip()
     if not target or not url_val: return
@@ -1515,9 +1819,26 @@ def _persist_chat_url(url_val):
         if os.path.exists(tmp_p): os.unlink(tmp_p)
 def _emit(payload):
     raw_json = json.dumps(payload, ensure_ascii=False)
-    if (rf := (os.environ.get("AGY_BRIDGE_RESULT_FILE") or "").strip()) and len(raw_json.encode("utf-8")) > 49152:
-        try: Path(rf).write_text(raw_json, encoding="utf-8"); print(RESULT_PREFIX + json.dumps({"ok": True, "result_file": rf}), flush=True); return
-        except Exception: pass
+    ipc_mode = (os.environ.get("AGY_RELAY_IPC_MODE") or "file").strip().lower()
+    rf = (os.environ.get("AGY_RELAY_RESULT_FILE") or os.environ.get("AGY_BRIDGE_RESULT_FILE") or "").strip()
+    if rf and ipc_mode != "stdio":
+        tmp_p = f"{rf}.{os.getpid()}.tmp"
+        try:
+            if os.path.dirname(rf): os.makedirs(os.path.dirname(rf), exist_ok=True)
+            fd = os.open(tmp_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(raw_json)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_p, rf)
+            try: os.chmod(rf, 0o600)
+            except Exception: pass
+            print(RESULT_FILE_PREFIX + rf, flush=True)
+            return
+        except Exception:
+            try:
+                if os.path.exists(tmp_p): os.unlink(tmp_p)
+            except Exception: pass
     print(RESULT_PREFIX + raw_json, flush=True)
 def _emit_timeout(err_prefix, chat_url, partial_md=""): _emit({"ok": False, "auth_error": False, "upload_error": False, "timeout_error": True, "partial_md": partial_md, "partial_chars": len(partial_md), "chat_url": chat_url, "error": f"{err_prefix}Retry with --timeout __RETRY_TIMEOUT_S__; chat_url={chat_url or '<unavailable>'}. Recover via `agy-bridge pull-doc --task-id {TASK_ID} --latest --collect` or Copy + `agy-bridge submit --task-id {TASK_ID} --clipboard && agy-bridge collect --task-id {TASK_ID}`."})
 def _infer_target_url(raw_url):
@@ -1536,7 +1857,7 @@ def _s_cdp(m, _response_timeout=30.0, **p): return _driver().t.cdp(m, _response_
 def _s_js(e, _response_timeout=30.0): return _driver().t.eval_js(e, timeout_s=_response_timeout)
 def _s_goto(u, _response_timeout=30.0): return _driver().t.goto(u, timeout_s=_response_timeout)
 # AGY_EOF_ AGY_BRIDGE_READY_TIMEOUT_S location.reload() button[aria-label*="mode" i] timeout_waiting_for_gemini_ready(url= readyState= hasBox= hasModeBtn= create image|生成图片 Page.captureScreenshot upload_stall: The task was not submitted.
-def _wait_ready(max_wait=35.0): return _driver().wait_ready(max_wait=max_wait)
+def _wait_ready(max_wait=35.0): return _driver().wait_ready(max_wait=max_wait, timeout_s=TIMEOUT_S)
 def _select_model(cand_list, thinking_lvl, diag_out=None): pi, pn, _, _ = _driver().select_model(cand_list, thinking=thinking_lvl, diag_out=diag_out); return pi, pn
 def _enable_tool_mode(mode_name): return _driver().enable_tool_mode(mode_name)
 def _upload_attachments(file_paths): return _driver().upload_attachments([{"upload_path": str(fp), "display_name": os.path.basename(str(fp))} for fp in file_paths], upload_timeout=UPLOAD_TIMEOUT_S, debug_upload=DEBUG_UPLOAD, upload_stall_fast_fail_s=UPLOAD_STALL_FAST_FAIL_S)
@@ -1549,11 +1870,17 @@ __TAB_OPEN_BLOCK__
     _s_goto(target_url); ok_ready, reason = _wait_ready()
     if not ok_ready: _emit({"ok": False, "auth_error": any(k in reason for k in ("redirect:", "auth_gate:", "signin_required")), "upload_error": False, "error": reason})
     else:
+        if AGY_DOM_JS_SRC:
+            try: _driver().t._install_agy_dom_chunked(AGY_DOM_JS_SRC)
+            except Exception: pass
         idx, final_result, last_err = 0, None, ""
         while idx < len(CANDIDATES):
             if idx > 0:
                 _s_goto(target_url); ok_r2, r2 = _wait_ready()
                 if not ok_r2: _emit({"ok": False, "auth_error": any(k in r2 for k in ("redirect:", "auth_gate:", "signin_required")), "upload_error": False, "error": r2}); final_result = None; break
+                if AGY_DOM_JS_SRC:
+                    try: _driver().t._install_agy_dom_chunked(AGY_DOM_JS_SRC)
+                    except Exception: pass
             model_diag = {}; picked_offset, selected_model = _select_model(CANDIDATES[idx:], THINKING, diag_out=model_diag)
             actual_idx, fallback_used = idx + picked_offset, (idx + picked_offset) > 0 or (selected_model.lower() != CANDIDATES[0].lower())
             if TOOL_MODE: _enable_tool_mode(TOOL_MODE)
@@ -1585,11 +1912,8 @@ __TAB_OPEN_BLOCK__
             mid_timeout, mid_stop = (True, bool(_s_js("(" + STOP_DOM_JS_FN + ")().isStopActive()"))) if (not upstream_error and not settled) else (False, False)
             def _extract_current_md():
                 eff_min = active_turn_idx if (isinstance(active_turn_idx, int) and active_turn_idx >= 0) else initial_count
-                if (tl := int(_s_js("(() => { const md = (" + EXTRACT_JS_FN + ")(" + json.dumps({"selectors": RESPONSE_SELECTORS, "minIndex": eff_min}) + ") || ''; window.__agyResp = md; return md.length; })()", _response_timeout=EXTRACT_EVAL_TIMEOUT_S) or 0)) <= 0: return ""
-                chunks = [_s_js(f"window.__agyResp.slice({off}, {off + CHUNK_SIZE})") or "" for off in range(0, tl, CHUNK_SIZE)]
-                try: _s_js("delete window.__agyResp")
-                except Exception: pass
-                return "".join(chunks).strip()
+                res = _driver().t.extract_markdown_chunked(EXTRACT_JS_FN, RESPONSE_SELECTORS, eff_min, timeout_s=EXTRACT_EVAL_TIMEOUT_S, eval_fn=lambda expr: _s_js(expr, _response_timeout=EXTRACT_EVAL_TIMEOUT_S))
+                return str(res.get("text") or "").strip()
             def _current_chat_url():
                 try: _u = str(_s_js("location.href") or "").strip()
                 except Exception: _u = ""
@@ -1626,11 +1950,20 @@ def _extract_json_marker(text, marker, expect_type):
     return None
 
 def _parse_harness_result_stdout(stdout):
-    if isinstance(parsed := _extract_json_marker(stdout, "AGY_RELAY_RESULT_JSON:", dict), dict):
-        with contextlib.suppress(json.JSONDecodeError, OSError):
-            if isinstance(rf := parsed.get("result_file"), str) and os.path.isfile(rf) and isinstance(full := json.loads(Path(rf).read_text(encoding="utf-8", errors="replace")), dict):
-                return full
-        return parsed
+    for line in reversed((stdout or "").splitlines()):
+        st = line.strip()
+        if (idx := st.find("AGY_RELAY_RESULT_FILE:")) >= 0:
+            rf = st[idx + len("AGY_RELAY_RESULT_FILE:") :].strip()
+            with contextlib.suppress(json.JSONDecodeError, OSError):
+                if rf and os.path.isfile(rf) and isinstance(full := json.loads(Path(rf).read_text(encoding="utf-8", errors="replace")), dict):
+                    return full
+        if (idx := st.find("AGY_RELAY_RESULT_JSON:")) >= 0:
+            with contextlib.suppress(json.JSONDecodeError):
+                if isinstance(parsed := json.loads(st[idx + len("AGY_RELAY_RESULT_JSON:") :].strip()), dict):
+                    with contextlib.suppress(json.JSONDecodeError, OSError):
+                        if isinstance(rf := parsed.get("result_file"), str) and os.path.isfile(rf) and isinstance(full := json.loads(Path(rf).read_text(encoding="utf-8", errors="replace")), dict):
+                            return full
+                    return parsed
     return None
 
 def _read_user_guard_config():
@@ -1927,8 +2260,11 @@ def relay_via_browser_harness(task_id: str, task_text: str, *, snapshot_path: Op
         try:
             with _browser_harness_slot_pool(bridge_root=bridge_root, max_slots=eff_tabs, wait_timeout=eff_lock_to, is_heavy=is_heavy_model_request(model, thinking), pace_seconds=pace_seconds, **({"max_heavy_slots": eff_heavy} if eff_heavy is not None else {}), **({"account_index": acct_idx} if acct_idx is not None else {})) as (slot_id, queue_wait_ms):
                 slot_acq = True
-                sc_kw = {"task_id": task_id, "task_text": task_text, "snapshot_path_str": upload_paths[0] if upload_paths else "", "attachments": upload_paths[1:], "gemini_url": target_url, "candidates": candidates, "thinking": thinking, "timeout": timeout, "upload_timeout": upload_timeout, "debug_upload": debug_upload, "tool_mode": tool_mode, "assets_out_dir": assets_out_dir, "slot_id": slot_id, **({"upload_stall_fast_fail_s": upload_stall_fast_fail_s} if upload_stall_fast_fail_s is not None else {})}
-                out, _ = _run_subprocess_relay("browser-harness", [str(hbin)], lambda: _build_browser_harness_relay_script(**sc_kw), sub_timeout, detect_display_env(), task_id, task_text, attach_chars, model, target_url, timeout, redact_err=True)
+                req_payload = {"task_id": task_id, "task_text": task_text, "attachments": upload_paths, "candidates": candidates, "agy_dom_js": gemini_dom_js.AGY_DOM_JS.strip()}
+                with _relay_ipc_session(req_payload) as (ipc_env, req_path):
+                    sc_kw = {"task_id": task_id, "task_text": task_text, "snapshot_path_str": upload_paths[0] if upload_paths else "", "attachments": upload_paths[1:], "gemini_url": target_url, "candidates": candidates, "thinking": thinking, "timeout": timeout, "upload_timeout": upload_timeout, "debug_upload": debug_upload, "tool_mode": tool_mode, "assets_out_dir": assets_out_dir, "slot_id": slot_id, "req_file": req_path, **({"upload_stall_fast_fail_s": upload_stall_fast_fail_s} if upload_stall_fast_fail_s is not None else {})}
+                    run_env = {**detect_display_env(), **ipc_env}
+                    out, _ = _run_subprocess_relay("browser-harness", [str(hbin)], lambda: _build_browser_harness_relay_script(**sc_kw), sub_timeout, run_env, task_id, task_text, attach_chars, model, target_url, timeout, redact_err=True)
         except WebRelayAuthError:
             raise
         except WebRelayError as exc:
