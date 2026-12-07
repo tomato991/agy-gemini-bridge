@@ -11,6 +11,26 @@ DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"})
 MAX_FRAME_BYTES, _PROC_ROOT, _UNSET = 16 * 1024 * 1024, "/proc", object()
 _VALID_PRESETS = ("wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress", "wish-patch")
+_SAFE_SOURCE_RE = re.compile(r"^[a-z0-9_.-]{1,40}\Z")
+
+def _resolve_run_source(args: Dict[str, Any], default: str) -> str:
+    raw = args.get("source")
+    if isinstance(raw, str) and _SAFE_SOURCE_RE.fullmatch(cand := raw.strip()):
+        return cand
+    return default
+
+def _cap_mcp_wait_seconds(raw_timeout: Any) -> float:
+    req = float(raw_timeout or 120.0)
+    raw_cap = os.environ.get("AGY_BRIDGE_MCP_WAIT_CAP_S", "").strip()
+    if not raw_cap:
+        ctx_env = (getattr(_DISPATCH_CTX, "current", None) or {}).get("env")
+        if isinstance(ctx_env, dict):
+            raw_cap = str(ctx_env.get("AGY_BRIDGE_MCP_WAIT_CAP_S") or "").strip()
+    cap = 120.0
+    if raw_cap:
+        with contextlib.suppress(TypeError, ValueError):
+            cap = max(0.05, min(600.0, float(raw_cap)))
+    return min(req, cap)
 
 _here = Path(__file__).resolve()
 _REPO_ROOT = _here.parents[3] if len(_here.parents) >= 4 and (_here.parents[3] / "autopilot.py").is_file() else Path(os.path.expanduser("~/.local/share/agy-gemini-bridge")).resolve()
@@ -364,7 +384,7 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
             return _call_supported(autopilot.spawn_background_job, {**{k: p[k] for k in ("prompt", "title", "task_type", "model", "thinking", "mode", "transport", "project", "files", "diff", "from_brain", "reuse_existing", "no_launch", "trigger_id", "decision_id")}, "source": src, "synthetic": p["is_synthetic"], "timeout_seconds": p["explicit_timeout_s"], "role": eff_role}, {k: p[k] for k in ("session_hash", "offload_id", "preset", "compact", "no_cache")})
 
     if bool(args.get("background", False)):
-        ok = bool((res := _spawn_bg("mcp_background")).get("dispatched", False))
+        ok = bool((res := _spawn_bg(_resolve_run_source(args, "mcp_background"))).get("dispatched", False))
         _log_correlation("start" if ok else "error", task_id=_s(res, "job_id") or None, note="" if ok else _s(res, "error", _s(res, "reason", "dispatch_failed")))
         return _json_resp(res, is_error=not ok)
 
@@ -374,7 +394,7 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
         with _scoped_ctx_env(p["ctx"]):
             b_root = resolve_bridge_root(None)
         if _wait_slots(autopilot, b_root, _is_heavy_compat(autopilot, p["model"], p["thinking"]), _env_num("AGY_BRIDGE_LOCK_FAST_FAIL_S", 15.0, 0.0)):
-            if not bool((q := _spawn_bg("mcp_run")).get("dispatched", False)):
+            if not bool((q := _spawn_bg(_resolve_run_source(args, "mcp_run"))).get("dispatched", False)):
                 _log_correlation("error", note=_s(q, "error", _s(q, "reason", "browser_busy_spawn_failed")))
                 return _json_resp(q, is_error=True)
             _log_correlation("start", task_id=(jid := str(q["job_id"])), note="queued_async:browser_busy")
@@ -405,7 +425,7 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
                     )
             budget = min(float(p["timeout_s"]), eff_budget)
             def _promote():
-                if not bool((pr := _spawn_bg("mcp_run")).get("dispatched", False)):
+                if not bool((pr := _spawn_bg(_resolve_run_source(args, "mcp_run"))).get("dispatched", False)):
                     _log_correlation("error", note=_s(pr, "error", _s(pr, "reason", "auto_promote_spawn_failed")))
                     return _json_resp(pr, is_error=True)
                 _log_correlation("start", task_id=(jid := str(pr["job_id"])))
@@ -461,7 +481,7 @@ def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         return _json_resp(bridge.cmd_handoff(argparse.Namespace(bridge_root=None, remote=None, no_sync=True, from_brain=_s(args, "from_brain", "latest"), project=_s(args, "project") or (str(ctx["cwd"]) if ctx.get("cwd") else None), max_kb=16, brain_turns=6, out=_s(args, "out_path") or None, synthetic=False)))
     if act == "wait" and isinstance(jids := args.get("job_ids"), list) and jids:
         wm = _s(args, "wait_mode", "all").lower()
-        return _json_resp(mr := autopilot.wait_jobs([str(x) for x in jids], wait_mode=wm if wm in ("any", "all") else "all", timeout_s=float(args.get("timeout_seconds") or 120.0), include_full_text=bool(args.get("include_full_text", False))), not bool(mr.get("ok")))
+        return _json_resp(mr := autopilot.wait_jobs([str(x) for x in jids], wait_mode=wm if wm in ("any", "all") else "all", timeout_s=_cap_mcp_wait_seconds(args.get("timeout_seconds")), include_full_text=bool(args.get("include_full_text", False))), not bool(mr.get("ok")))
     if not (jid := _s(args, "job_id")):
         return _fmt_err(f"Missing required parameter 'job_id' for action='{act}'", "Pass job_id='...' or call jobs(action='list')."), True
     inc = bool(args.get("include_full_text", False))
@@ -471,7 +491,7 @@ def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         return _json_resp(res := autopilot.cancel_job(jid), not bool(res.get("ok")))
     if act != "wait":
         return _fmt_err(f"Unknown jobs action: {act!r}", "Valid actions: list, status, wait, cancel, handoff."), True
-    tmo, cev = float(args.get("timeout_seconds") or 120.0), (getattr(_DISPATCH_CTX, "current", None) or {}).get("cancel_event")
+    tmo, cev = _cap_mcp_wait_seconds(args.get("timeout_seconds")), (getattr(_DISPATCH_CTX, "current", None) or {}).get("cancel_event")
     if cev is not None and hasattr(cev, "is_set"):
         dl, res = time.monotonic() + max(0.01, tmo), {"ok": True, "timed_out": True, "status": "running"}
         while not cev.is_set() and (rem := dl - time.monotonic()) > 0:
