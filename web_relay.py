@@ -39,6 +39,7 @@ if _THIS_DIR not in sys.path:
 
 import gemini_dom_js  # noqa: E402
 import network_profile  # noqa: E402
+import _bridge_util  # noqa: E402
 
 DEFAULT_CDP_PORT = 9222
 DEFAULT_CDP_URL = f"http://127.0.0.1:{DEFAULT_CDP_PORT}"
@@ -143,443 +144,208 @@ CHROME_BINARY_CANDIDATES = (
     "brave-browser",
 )
 
-EXTRACT_RESPONSE_MARKDOWN_JS = r"""
-(arg) => {
-  const selectors = Array.isArray(arg) ? arg : ((arg && arg.selectors) || []);
-  const minIndex = (!Array.isArray(arg) && arg && typeof arg.minIndex === "number") ? arg.minIndex : 0;
-  function findTarget(sels) {
-    for (const sel of sels) {
-      const nodes = document.querySelectorAll(sel);
-      if (nodes && nodes.length > minIndex) {
-        return nodes[nodes.length - 1];
-      }
-    }
-    return null;
-  }
-
-  const root = findTarget(selectors);
-  if (!root) return "";
-
+_JS_THINKING_CORE = r"""
   const THINKING_LINE_RE = /^(?:show|hide)\s+thinking(?:\s*(?:process|steps))?(?:\s*[⌄^▾▴▼▲›»]+)?$/i;
   const BARE_SENTINEL_RE = /^(?:svg|code|show\s+thinking|hide\s+thinking|thinking|loading)\.?$/i;
-
   function normalizeTextLines(raw) {
     if (!raw) return "";
-    const lines = String(raw).replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
     const kept = [];
-    for (const ln of lines) {
-      if (THINKING_LINE_RE.test(ln.trim())) continue;
-      kept.push(ln.replace(/\s+$/, ""));
+    for (const ln of String(raw).replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n")) {
+      if (!THINKING_LINE_RE.test(ln.trim())) kept.push(ln.replace(/\s+$/, ""));
     }
     return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
   }
-
-  function isBareSentinel(txt) {
-    const t = normalizeTextLines(txt);
-    if (!t) return true;
-    return BARE_SENTINEL_RE.test(t);
-  }
-
+  function isBareSentinel(txt) { const t = normalizeTextLines(txt); return !t || BARE_SENTINEL_RE.test(t); }
   function isExplicitlyHidden(node) {
     if (!node || node.nodeType !== 1) return false;
-    if (node.hidden === true) return true;
-    if (node.hasAttribute && node.hasAttribute("hidden")) return true;
-    if (node.getAttribute && String(node.getAttribute("aria-hidden") || "").trim().toLowerCase() === "true") {
-      return true;
-    }
-    if (typeof node.matches === "function" && node.matches('.cdk-visually-hidden, [class*="screen-reader"]')) {
-      return true;
-    }
+    if (node.hidden === true || (node.hasAttribute && node.hasAttribute("hidden"))) return true;
+    if (node.getAttribute && String(node.getAttribute("aria-hidden") || "").trim().toLowerCase() === "true") return true;
+    if (typeof node.matches === "function" && node.matches('.cdk-visually-hidden, [class*="screen-reader"]')) return true;
     const cs = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
-    if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")) {
-      return true;
-    }
-    if (node.style && (node.style.display === "none" || node.style.visibility === "hidden" || node.style.visibility === "collapse")) {
-      return true;
-    }
-    return false;
+    if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")) return true;
+    return Boolean(node.style && (node.style.display === "none" || node.style.visibility === "hidden" || node.style.visibility === "collapse"));
   }
-
-  function isThinkingOrChrome(node) {
-    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+  const CHROME_TAGS = new Set(["script", "style", "button", "uploader-file-preview", "sources-list", "model-response-disclaimers", "tts-control-v2", "message-actions", "model-thoughts", "mat-icon"]);
+  const CHROME_CLASSES = ["code-block-decoration", "buttons", "thoughts-container", "thoughts-wrapper", "thinking-toggle", "mat-icon"];
+  function isChromeNode(node) {
+    if (!node || node.nodeType !== 1) return false;
     if (isExplicitlyHidden(node)) return true;
-    const tag = node.tagName.toLowerCase();
-    if (
-      tag === "script" ||
-      tag === "style" ||
-      tag === "button" ||
-      tag === "uploader-file-preview" ||
-      tag === "sources-list" ||
-      tag === "model-response-disclaimers" ||
-      tag === "tts-control-v2" ||
-      tag === "message-actions" ||
-      tag === "model-thoughts" ||
-      tag === "mat-icon"
-    ) {
-      return true;
-    }
-    if (
-      node.classList &&
-      (node.classList.contains("code-block-decoration") ||
-        node.classList.contains("buttons") ||
-        node.classList.contains("thoughts-container") ||
-        node.classList.contains("thoughts-wrapper") ||
-        node.classList.contains("thinking-toggle") ||
-        node.classList.contains("mat-icon"))
-    ) {
-      return true;
-    }
-    const dtid = (node.getAttribute("data-test-id") || "").toLowerCase();
+    const tag = node.tagName ? node.tagName.toLowerCase() : "";
+    if (CHROME_TAGS.has(tag)) return true;
+    if (node.classList && CHROME_CLASSES.some((c) => node.classList.contains(c))) return true;
+    const dtid = (node.getAttribute && (node.getAttribute("data-test-id") || "")).toLowerCase();
     if (dtid.includes("thought")) return true;
-    const aria = (node.getAttribute("aria-label") || "").toLowerCase();
-    if (aria === "show thinking" || aria === "hide thinking") return true;
-    return false;
+    const aria = (node.getAttribute && (node.getAttribute("aria-label") || "")).toLowerCase();
+    return aria === "show thinking" || aria === "hide thinking";
   }
+"""
 
+EXTRACT_RESPONSE_MARKDOWN_JS = "(arg) => {\n  const selectors = Array.isArray(arg) ? arg : ((arg && arg.selectors) || []);\n  const minIndex = (!Array.isArray(arg) && arg && typeof arg.minIndex === \"number\") ? arg.minIndex : 0;\n  let root = null;\n  for (const sel of selectors) { const nodes = document.querySelectorAll(sel); if (nodes && nodes.length > minIndex) { root = nodes[nodes.length - 1]; break; } }\n  if (!root) return \"\";\n" + _JS_THINKING_CORE + r"""
+  const isThinkingOrChrome = isChromeNode;
   function isCardContainer(node) {
-    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
-    const tag = node.tagName.toLowerCase();
-    if (tag === "immersive-entry-chip" || tag === "design-canvas" || tag === "content-draft") {
-      return true;
-    }
-    if (
-      node.classList &&
-      (node.classList.contains("immersive-entry-chip") ||
-        node.classList.contains("design-canvas") ||
-        node.classList.contains("content-draft"))
-    ) {
-      return true;
-    }
-    const dtid = (node.getAttribute("data-test-id") || "").toLowerCase();
-    return (
-      dtid.includes("immersive-entry-chip") ||
-      dtid.includes("design-canvas") ||
-      dtid.includes("content-draft")
-    );
+    if (!node || node.nodeType !== 1) return false;
+    const tag = node.tagName.toLowerCase(), dtid = (node.getAttribute("data-test-id") || "").toLowerCase(), cards = ["immersive-entry-chip", "design-canvas", "content-draft"];
+    return cards.includes(tag) || (node.classList && cards.some((c) => node.classList.contains(c))) || cards.some((c) => dtid.includes(c));
   }
-
   function isContentSvg(svgEl) {
-    if (!svgEl || svgEl.nodeType !== Node.ELEMENT_NODE || svgEl.tagName.toLowerCase() !== "svg") {
-      return false;
-    }
-    if (!svgEl.hasAttribute("viewBox") || !(svgEl.getAttribute("viewBox") || "").trim()) {
-      return false;
-    }
-    if (svgEl.closest("button, [role='button'], mat-icon, .mat-icon, message-actions, tts-control-v2, model-thoughts, .thoughts-container, .code-block-decoration, .buttons, mat-spinner, .spinner")) {
-      return false;
-    }
-    const hasShapes = (svgEl.children && svgEl.children.length > 0) || Boolean((svgEl.innerHTML || "").trim());
-    if (!hasShapes) return false;
-    try {
-      const r = svgEl.getBoundingClientRect();
-      if (r && r.width > 0 && r.height > 0 && r.width <= 24 && r.height <= 24) {
-        if (svgEl.getAttribute("aria-hidden") === "true" || svgEl.closest(".icon, [class*='icon']")) {
-          return false;
-        }
-      }
-    } catch (_eRect) {}
+    if (!svgEl || svgEl.nodeType !== 1 || svgEl.tagName.toLowerCase() !== "svg" || !svgEl.hasAttribute("viewBox") || !(svgEl.getAttribute("viewBox") || "").trim()) return false;
+    if (svgEl.closest("button, [role='button'], mat-icon, .mat-icon, message-actions, tts-control-v2, model-thoughts, .thoughts-container, .code-block-decoration, .buttons, mat-spinner, .spinner")) return false;
+    if (!((svgEl.children && svgEl.children.length > 0) || Boolean((svgEl.innerHTML || "").trim()))) return false;
+    try { const r = svgEl.getBoundingClientRect(); if (r && r.width > 0 && r.height > 0 && r.width <= 24 && r.height <= 24 && (svgEl.getAttribute("aria-hidden") === "true" || svgEl.closest(".icon, [class*='icon']"))) return false; } catch (_e) {}
     return true;
   }
-
   function serializeSvg(svgEl) {
-    try {
-      const xml = new XMLSerializer().serializeToString(svgEl).trim();
-      return xml ? "\n```svg\n" + xml + "\n```\n\n" : "";
-    } catch (_eSer) {
-      return "";
-    }
+    try { const xml = new XMLSerializer().serializeToString(svgEl).trim(); return xml ? "\n```svg\n" + xml + "\n```\n\n" : ""; } catch (_e) { return ""; }
   }
-
   function extractCodeLang(preEl, codeEl) {
-    const cls = ((codeEl && codeEl.className) || (preEl && preEl.className) || "").toString();
-    const m = cls.match(/language-([a-zA-Z0-9_+-]+)/);
+    const m = (((codeEl && codeEl.className) || (preEl && preEl.className) || "").toString()).match(/language-([a-zA-Z0-9_+-]+)/);
     if (m) return m[1];
-    const block = preEl ? preEl.closest("code-block") : null;
-    if (block) {
-      const header = block.querySelector(".code-block-decoration span, [data-test-id='code-lang']");
-      if (header && header.innerText) {
-        const cand = header.innerText.trim().split(/\s+/)[0].toLowerCase();
-        if (cand && /^[a-z0-9_+-]+$/.test(cand) && cand !== "copy" && cand !== "code") {
-          return cand;
-        }
-      }
-    }
-    return "";
+    const block = preEl ? preEl.closest("code-block") : null, header = block ? block.querySelector(".code-block-decoration span, [data-test-id='code-lang']") : null;
+    const cand = header && header.innerText ? header.innerText.trim().split(/\s+/)[0].toLowerCase() : "";
+    return (cand && /^[a-z0-9_+-]+$/.test(cand) && cand !== "copy" && cand !== "code") ? cand : "";
   }
-
   function renderCodeBlock(preEl, codeEl) {
-    const targetCode = codeEl || preEl;
-    if (!targetCode) return "";
+    const targetCode = codeEl || preEl; if (!targetCode) return "";
     const lang = extractCodeLang(preEl || targetCode, codeEl || preEl);
-    let codeText = (targetCode.innerText !== undefined ? targetCode.innerText : targetCode.textContent) || "";
-    codeText = codeText.replace(/\r\n/g, "\n").replace(/\n+$/, "");
-    if (!codeText.trim()) return "";
-    return "\n```" + lang + "\n" + codeText + "\n```\n\n";
+    const codeText = ((targetCode.innerText !== undefined ? targetCode.innerText : targetCode.textContent) || "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
+    return codeText.trim() ? "\n```" + lang + "\n" + codeText + "\n```\n\n" : "";
   }
-
   function renderInline(node) {
     if (!node) return "";
-    if (node.nodeType === Node.TEXT_NODE) {
-      return node.nodeValue || "";
-    }
-    if (node.nodeType !== Node.ELEMENT_NODE || isThinkingOrChrome(node)) {
-      return "";
-    }
+    if (node.nodeType === 3) return node.nodeValue || "";
+    if (node.nodeType !== 1 || isThinkingOrChrome(node)) return "";
     const tag = node.tagName.toLowerCase();
     if (tag === "br") return "\n";
     if (tag === "svg") return isContentSvg(node) ? serializeSvg(node) : "";
-    if (tag === "code" && !node.closest("pre")) {
-      const txt = (node.textContent || "").replace(/`/g, "\\`");
-      return "`" + txt + "`";
-    }
-    if (tag === "strong" || tag === "b") {
-      const inner = Array.from(node.childNodes).map(renderInline).join("");
-      return inner ? "**" + inner + "**" : "";
-    }
-    if (tag === "em" || tag === "i") {
-      const inner = Array.from(node.childNodes).map(renderInline).join("");
-      return inner ? "*" + inner + "*" : "";
-    }
-    if (tag === "a") {
-      const href = node.getAttribute("href") || "";
-      const inner = Array.from(node.childNodes).map(renderInline).join("").trim();
-      return href ? "[" + (inner || href) + "](" + href + ")" : inner;
-    }
-    return Array.from(node.childNodes).map(renderInline).join("");
+    if (tag === "code" && !node.closest("pre")) return "`" + (node.textContent || "").replace(/`/g, "\\`") + "`";
+    const children = () => Array.from(node.childNodes).map(renderInline).join("");
+    if (tag === "strong" || tag === "b") { const inner = children(); return inner ? "**" + inner + "**" : ""; }
+    if (tag === "em" || tag === "i") { const inner = children(); return inner ? "*" + inner + "*" : ""; }
+    if (tag === "a") { const href = node.getAttribute("href") || "", inner = children().trim(); return href ? "[" + (inner || href) + "](" + href + ")" : inner; }
+    return children();
   }
-
   function renderCard(cardNode, listDepth) {
     const titleEl = cardNode.querySelector(".title, .card-title, .chip-title, [data-test-id*='title'], h1, h2, h3, h4");
     let title = titleEl ? normalizeTextLines(titleEl.innerText || titleEl.textContent || "") : "";
-    if (isBareSentinel(title) || /^open$/i.test(title)) {
-      title = "";
-    }
+    if (isBareSentinel(title) || /^open$/i.test(title)) title = "";
     const parts = [];
     for (const child of cardNode.childNodes) {
       if (titleEl && child === titleEl) continue;
-      const chunk = renderBlock(child, listDepth);
-      if (chunk && chunk.trim()) parts.push(chunk);
+      const chunk = renderBlock(child, listDepth); if (chunk && chunk.trim()) parts.push(chunk);
     }
-    let body = normalizeTextLines(parts.join(""));
-    if (!body) {
-      const attrBody = cardNode.getAttribute("data-content") || cardNode.getAttribute("data-markdown") || "";
-      body = normalizeTextLines(attrBody);
-    }
-    if (isBareSentinel(body)) {
-      body = "";
-    }
-    if (!body) {
-      return title && !isBareSentinel(title) ? "\n### " + title + "\n\n" : "";
-    }
-    if (title) {
-      return "\n### " + title + "\n\n" + body + "\n\n";
-    }
-    return "\n" + body + "\n\n";
+    let body = normalizeTextLines(parts.join("")) || normalizeTextLines(cardNode.getAttribute("data-content") || cardNode.getAttribute("data-markdown") || "");
+    if (isBareSentinel(body)) body = "";
+    if (!body) return title && !isBareSentinel(title) ? "\n### " + title + "\n\n" : "";
+    return title ? "\n### " + title + "\n\n" + body + "\n\n" : "\n" + body + "\n\n";
   }
-
   function renderBlock(node, listDepth) {
     if (!node) return "";
-    if (node.nodeType === Node.TEXT_NODE) {
-      return node.nodeValue || "";
-    }
-    if (node.nodeType !== Node.ELEMENT_NODE || isThinkingOrChrome(node)) {
-      return "";
-    }
+    if (node.nodeType === 3) return node.nodeValue || "";
+    if (node.nodeType !== 1 || isThinkingOrChrome(node)) return "";
     const tag = node.tagName.toLowerCase();
-    if (tag === "code-block") {
-      const preEl = node.querySelector("pre");
-      const codeEl = node.querySelector("pre code") || preEl;
-      if (codeEl) {
-        return renderCodeBlock(preEl || node, codeEl);
-      }
-    }
-    if (tag === "pre") {
-      return renderCodeBlock(node, node.querySelector("code") || node);
-    }
-    if (tag === "svg") {
-      return isContentSvg(node) ? serializeSvg(node) : "";
-    }
-    if (isCardContainer(node)) {
-      return renderCard(node, listDepth);
-    }
-    if (/^h[1-6]$/.test(tag)) {
-      const level = parseInt(tag.slice(1), 10);
-      const txt = Array.from(node.childNodes).map(renderInline).join("").trim();
-      return txt ? "\n" + "#".repeat(level) + " " + txt + "\n\n" : "";
-    }
-    if (tag === "p") {
-      const txt = Array.from(node.childNodes).map(renderInline).join("").trim();
-      return txt ? txt + "\n\n" : "";
-    }
-    if (tag === "blockquote") {
-      const inner = Array.from(node.childNodes).map((c) => renderBlock(c, listDepth)).join("").trim();
-      if (!inner) return "";
-      return inner.split("\n").map((line) => "> " + line).join("\n") + "\n\n";
-    }
+    if (tag === "code-block") { const preEl = node.querySelector("pre"), codeEl = node.querySelector("pre code") || preEl; if (codeEl) return renderCodeBlock(preEl || node, codeEl); }
+    if (tag === "pre") return renderCodeBlock(node, node.querySelector("code") || node);
+    if (tag === "svg") return isContentSvg(node) ? serializeSvg(node) : "";
+    if (isCardContainer(node)) return renderCard(node, listDepth);
+    if (/^h[1-6]$/.test(tag)) { const txt = Array.from(node.childNodes).map(renderInline).join("").trim(); return txt ? "\n" + "#".repeat(parseInt(tag.slice(1), 10)) + " " + txt + "\n\n" : ""; }
+    if (tag === "p") { const txt = Array.from(node.childNodes).map(renderInline).join("").trim(); return txt ? txt + "\n\n" : ""; }
+    if (tag === "blockquote") { const inner = Array.from(node.childNodes).map((c) => renderBlock(c, listDepth)).join("").trim(); return inner ? inner.split("\n").map((l) => "> " + l).join("\n") + "\n\n" : ""; }
     if (tag === "ul" || tag === "ol") {
-      const items = [];
-      let idx = 1;
+      const items = []; let idx = 1;
       for (const child of node.children) {
         if (child.tagName && child.tagName.toLowerCase() === "li") {
-          const prefix = tag === "ol" ? (idx++) + ". " : "- ";
-          const indent = "  ".repeat(listDepth);
-          const itemParts = [];
+          const prefix = tag === "ol" ? (idx++) + ". " : "- ", indent = "  ".repeat(listDepth), itemParts = [];
           for (const gc of child.childNodes) {
-            const gtag = gc.nodeType === Node.ELEMENT_NODE ? gc.tagName.toLowerCase() : "";
-            if (gtag === "ul" || gtag === "ol") {
-              itemParts.push("\n" + renderBlock(gc, listDepth + 1).replace(/\n+$/, ""));
-            } else if (gtag === "pre" || gtag === "p" || gtag === "code-block" || gtag === "svg") {
-              itemParts.push(renderBlock(gc, listDepth).trim());
-            } else {
-              itemParts.push(renderInline(gc));
-            }
+            const gtag = gc.nodeType === 1 ? gc.tagName.toLowerCase() : "";
+            if (gtag === "ul" || gtag === "ol") itemParts.push("\n" + renderBlock(gc, listDepth + 1).replace(/\n+$/, ""));
+            else if (gtag === "pre" || gtag === "p" || gtag === "code-block" || gtag === "svg") itemParts.push(renderBlock(gc, listDepth).trim());
+            else itemParts.push(renderInline(gc));
           }
-          const body = itemParts.join("").trim();
-          if (body) items.push(indent + prefix + body);
+          const body = itemParts.join("").trim(); if (body) items.push(indent + prefix + body);
         }
       }
       return items.length ? items.join("\n") + "\n\n" : "";
     }
     if (tag === "table") {
-      const rows = Array.from(node.querySelectorAll("tr"));
-      if (!rows.length) return "";
+      const rows = Array.from(node.querySelectorAll("tr")); if (!rows.length) return "";
       const lines = [];
       rows.forEach((tr, rIdx) => {
-        const cells = Array.from(tr.querySelectorAll("th, td")).map((td) =>
-          (td.innerText || td.textContent || "").replace(/\s+/g, " ").trim().replace(/\|/g, "\\|")
-        );
-        if (cells.length) {
-          lines.push("| " + cells.join(" | ") + " |");
-          if (rIdx === 0) {
-            lines.push("| " + cells.map(() => "---").join(" | ") + " |");
-          }
-        }
+        const cells = Array.from(tr.querySelectorAll("th, td")).map((td) => (td.innerText || td.textContent || "").replace(/\s+/g, " ").trim().replace(/\|/g, "\\|"));
+        if (cells.length) { lines.push("| " + cells.join(" | ") + " |"); if (rIdx === 0) lines.push("| " + cells.map(() => "---").join(" | ") + " |"); }
       });
       return lines.length ? "\n" + lines.join("\n") + "\n\n" : "";
     }
-    if (tag === "hr") {
-      return "\n---\n\n";
-    }
+    if (tag === "hr") return "\n---\n\n";
     return Array.from(node.childNodes).map((c) => renderBlock(c, listDepth)).join("");
   }
-
-  function extractCleanFallbackText(node) {
-    if (!node) return "";
-    if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || "";
-    if (node.nodeType !== Node.ELEMENT_NODE || isThinkingOrChrome(node)) return "";
-    return Array.from(node.childNodes).map(extractCleanFallbackText).join(" ");
-  }
-
+  function extractCleanFallbackText(node) { return !node ? "" : (node.nodeType === 3 ? (node.nodeValue || "") : (node.nodeType !== 1 || isThinkingOrChrome(node) ? "" : Array.from(node.childNodes).map(extractCleanFallbackText).join(" "))); }
   let out = normalizeTextLines(renderBlock(root, 0));
-  if (!out) {
-    const cleanText = normalizeTextLines(extractCleanFallbackText(root));
-    const rawText = normalizeTextLines(root.innerText !== undefined ? root.innerText : (root.textContent || ""));
-    out = cleanText || rawText;
-  }
-  if (isBareSentinel(out)) {
-    return "";
-  }
-  return out;
+  if (!out) out = normalizeTextLines(extractCleanFallbackText(root)) || normalizeTextLines(root.innerText !== undefined ? root.innerText : (root.textContent || ""));
+  return isBareSentinel(out) ? "" : out;
 }
 """
 
 DEFAULT_EDITOR_SELECTORS = (
-    "rich-textarea .ql-editor",
-    ".ql-editor",
-    'rich-textarea div[role="textbox"]',
-    'rich-textarea div[contenteditable="true"]',
-    'div[contenteditable="true"][role="textbox"]',
-    'div[contenteditable="true"]',
-    "textarea",
+    "rich-textarea .ql-editor", ".ql-editor", 'rich-textarea div[role="textbox"]',
+    'rich-textarea div[contenteditable="true"]', 'div[contenteditable="true"][role="textbox"]',
+    'div[contenteditable="true"]', "textarea",
 )
 
-SYNTHETIC_PASTE_JS = r"""
-({selectors, text}) => {
-  const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(
-    Array.isArray(selectors) ? selectors : []
-  );
-  let el = null;
-  for (const sel of ordered) {
-    const found = document.querySelector(sel);
-    if (found) {
-      el = found;
-      break;
-    }
-  }
-  if (!el) return {ok: false, reason: "no_element", text: ""};
-  el.focus();
-  try {
-    if (el.tagName && el.tagName.toLowerCase() === "textarea") {
-      const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value");
-      if (proto && proto.set) {
-        proto.set.call(el, text);
-      } else {
-        el.value = text;
-      }
-      el.dispatchEvent(new Event("input", {bubbles: true}));
-      el.dispatchEvent(new Event("change", {bubbles: true}));
-      const val = el.value || "";
-      return {ok: Boolean(val.trim()), method: "textarea_value", length: val.length, text: val};
-    }
-    const sel = window.getSelection();
-    if (sel) {
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      sel.removeAllRanges();
-      sel.addRange(range);
-    }
-    try {
-      document.execCommand("delete", false, null);
-    } catch (_eDel) {}
-    const dt = new DataTransfer();
-    dt.setData("text/plain", text);
-    const pasteEvt = new ClipboardEvent("paste", {
-      bubbles: true,
-      cancelable: true,
-      clipboardData: dt,
-    });
-    el.dispatchEvent(pasteEvt);
-    const cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");
-    return {
-      ok: Boolean(cur.trim()),
-      method: "synthetic_paste",
-      length: cur.length,
-      text: cur,
-    };
-  } catch (err) {
-    return {ok: false, reason: String(err), text: ""};
-  }
-}
-"""
+def _build_paste_js(with_fallback: bool) -> str:
+    fb = (
+        '    let cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");\n'
+        '    if (!cur.trim()) {\n'
+        '      let inserted = false;\n'
+        '      try { inserted = document.execCommand("insertText", false, text); } catch (_eExec) {}\n'
+        '      cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");\n'
+        '      if (inserted && cur.trim()) methodUsed = "execCommand";\n'
+        '      else if (!cur.trim()) {\n'
+        '        el.textContent = text;\n'
+        '        el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "insertText", data: text}));\n'
+        '        cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");\n'
+        '        methodUsed = "dom_fallback";\n'
+        '      }\n'
+        '    }\n'
+        if with_fallback
+        else '    const cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");\n'
+    )
+    return (
+        '({selectors, text}) => {\n'
+        '  const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(Array.isArray(selectors) ? selectors : []);\n'
+        '  let el = null;\n'
+        '  for (const sel of ordered) { const found = document.querySelector(sel); if (found) { el = found; break; } }\n'
+        '  if (!el) return {ok: false, reason: "no_element", text: ""};\n'
+        '  el.focus();\n'
+        '  let methodUsed = "synthetic_paste";\n'
+        '  try {\n'
+        '    if (el.tagName && el.tagName.toLowerCase() === "textarea") {\n'
+        '      const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value");\n'
+        '      if (proto && proto.set) proto.set.call(el, text); else el.value = text;\n'
+        '      el.dispatchEvent(new Event("input", {bubbles: true})); el.dispatchEvent(new Event("change", {bubbles: true}));\n'
+        '      const val = el.value || "";\n'
+        '      return {ok: Boolean(val.trim()), method: "textarea_value", length: val.length, text: val};\n'
+        '    }\n'
+        '    const sel = window.getSelection();\n'
+        '    if (sel) { const r = document.createRange(); r.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(r); }\n'
+        '    try { document.execCommand("delete", false, null); } catch (_eDel) {}\n'
+        '    try { const dt = new DataTransfer(); dt.setData("text/plain", text); el.dispatchEvent(new ClipboardEvent("paste", {bubbles: true, cancelable: true, clipboardData: dt})); } catch (_ePaste) {}\n'
+        + fb +
+        '    return {ok: Boolean(cur.trim()), method: methodUsed, length: cur.length, text: cur};\n'
+        '  } catch (err) { return {ok: false, reason: String(err), text: ""}; }\n'
+        '}\n'
+    )
+
+SYNTHETIC_PASTE_JS = _build_paste_js(False)
+INSERT_TEXT_JS = _build_paste_js(True)
 
 CLEAR_EDITOR_JS = r"""
 ({selectors}) => {
-  const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(
-    Array.isArray(selectors) ? selectors : []
-  );
-  for (const sel of ordered) {
-    const el = document.querySelector(sel);
-    if (!el) continue;
-    el.focus();
-    if (el.tagName && el.tagName.toLowerCase() === "textarea") {
-      el.value = "";
-      el.dispatchEvent(new Event("input", {bubbles: true}));
-      return true;
-    }
-    const winSel = window.getSelection();
-    if (winSel) {
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      winSel.removeAllRanges();
-      winSel.addRange(range);
-    }
-    try {
-      document.execCommand("delete", false, null);
-    } catch (_eDel) {}
-    if ((el.innerText || el.textContent || "").length > 0) {
-      el.textContent = "";
-      el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "deleteContentBackward", data: ""}));
-    }
+  for (const sel of ["rich-textarea .ql-editor", ".ql-editor"].concat(Array.isArray(selectors) ? selectors : [])) {
+    const el = document.querySelector(sel); if (!el) continue; el.focus();
+    if (el.tagName && el.tagName.toLowerCase() === "textarea") { el.value = ""; el.dispatchEvent(new Event("input", {bubbles: true})); return true; }
+    const winSel = window.getSelection(); if (winSel) { const range = document.createRange(); range.selectNodeContents(el); winSel.removeAllRanges(); winSel.addRange(range); }
+    try { document.execCommand("delete", false, null); } catch (_eDel) {}
+    if ((el.innerText || el.textContent || "").length > 0) { el.textContent = ""; el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "deleteContentBackward", data: ""})); }
     return true;
   }
   return false;
@@ -588,142 +354,31 @@ CLEAR_EDITOR_JS = r"""
 
 READ_EDITOR_TEXT_JS = r"""
 ({selectors}) => {
-  const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(
-    Array.isArray(selectors) ? selectors : []
-  );
-  for (const sel of ordered) {
-    const el = document.querySelector(sel);
-    if (!el) continue;
-    if (el.tagName && el.tagName.toLowerCase() === "textarea") {
-      return {found: true, text: el.value || ""};
-    }
-    return {
-      found: true,
-      text: el.innerText !== undefined ? el.innerText : (el.textContent || ""),
-    };
+  for (const sel of ["rich-textarea .ql-editor", ".ql-editor"].concat(Array.isArray(selectors) ? selectors : [])) {
+    const el = document.querySelector(sel); if (!el) continue;
+    return {found: true, text: (el.tagName && el.tagName.toLowerCase() === "textarea") ? (el.value || "") : (el.innerText !== undefined ? el.innerText : (el.textContent || ""))};
   }
   return {found: false, text: ""};
 }
 """
 
-INSERT_TEXT_JS = r"""
-({selectors, text}) => {
-  const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(
-    Array.isArray(selectors) ? selectors : []
-  );
-  let el = null;
-  for (const sel of ordered) {
-    const found = document.querySelector(sel);
-    if (found) {
-      el = found;
-      break;
-    }
-  }
-  if (!el) return {ok: false, reason: "no_element", text: ""};
-  el.focus();
-  let methodUsed = "synthetic_paste";
-  try {
-    if (el.tagName && el.tagName.toLowerCase() === "textarea") {
-      const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value");
-      if (proto && proto.set) {
-        proto.set.call(el, text);
-      } else {
-        el.value = text;
-      }
-      el.dispatchEvent(new Event("input", {bubbles: true}));
-      el.dispatchEvent(new Event("change", {bubbles: true}));
-      const val = el.value || "";
-      return {ok: Boolean(val.trim()), method: "textarea_value", length: val.length, text: val};
-    }
-    const sel = window.getSelection();
-    if (sel) {
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      sel.removeAllRanges();
-      sel.addRange(range);
-    }
-    try {
-      document.execCommand("delete", false, null);
-    } catch (_eDel) {}
-    try {
-      const dt = new DataTransfer();
-      dt.setData("text/plain", text);
-      const pasteEvt = new ClipboardEvent("paste", {
-        bubbles: true,
-        cancelable: true,
-        clipboardData: dt,
-      });
-      el.dispatchEvent(pasteEvt);
-    } catch (_ePaste) {}
-    let cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");
-    if (!cur.trim()) {
-      let inserted = false;
-      try {
-        inserted = document.execCommand("insertText", false, text);
-      } catch (_eExec) {
-        inserted = false;
-      }
-      cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");
-      if (inserted && cur.trim()) {
-        methodUsed = "execCommand";
-      } else if (!cur.trim()) {
-        el.textContent = text;
-        el.dispatchEvent(new InputEvent("input", {
-          bubbles: true,
-          inputType: "insertText",
-          data: text,
-        }));
-        cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");
-        methodUsed = "dom_fallback";
-      }
-    }
-    return {
-      ok: Boolean(cur.trim()),
-      method: methodUsed,
-      length: cur.length,
-      text: cur,
-    };
-  } catch (err) {
-    return {ok: false, reason: String(err), text: ""};
-  }
-}
-"""
-
-
 OPEN_UPLOAD_MENU_JS = r"""
 () => {
-  const els = Array.from(document.querySelectorAll('button, [role="button"]'));
-  const vis = els.filter((el) => {
-    const r = el.getBoundingClientRect();
-    const st = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && !el.disabled;
-  });
-  const btn =
-    vis.find((el) => /upload\s*&\s*tools/i.test((el.getAttribute("aria-label") || "") + " " + (el.innerText || ""))) ||
-    vis.find((el) => /upload|add files|上传|添加/i.test((el.getAttribute("aria-label") || "") + " " + (el.innerText || ""))) ||
-    document.querySelector('[data-test-id*="upload"] button, button[data-test-id*="upload"]');
-  if (btn) {
-    btn.click();
-    return true;
-  }
+  const vis = Array.from(document.querySelectorAll('button, [role="button"]')).filter((el) => { const r = el.getBoundingClientRect(), st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && !el.disabled; });
+  const label = (el) => (el.getAttribute("aria-label") || "") + " " + (el.innerText || "");
+  const btn = vis.find((el) => /upload\s*&\s*tools/i.test(label(el))) || vis.find((el) => /upload|add files|\u4e0a\u4f20|\u6dfb\u52a0/i.test(label(el))) || document.querySelector('[data-test-id*="upload"] button, button[data-test-id*="upload"]');
+  if (btn) { btn.click(); return true; }
   return false;
 }
 """
 
 CLICK_UPLOAD_FILES_MENU_ITEM_JS = r"""
 () => {
-  const items = Array.from(
-    document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .cdk-overlay-pane [role="option"]')
-  );
-  for (const el of items) {
-    const r = el.getBoundingClientRect();
-    const st = getComputedStyle(el);
+  for (const el of document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .cdk-overlay-pane [role="option"]')) {
+    const r = el.getBoundingClientRect(), st = getComputedStyle(el);
     if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") continue;
     const txt = (el.innerText || el.getAttribute("aria-label") || "").trim();
-    if (/upload files?|from computer|upload from computer|上传文件|从计算机上传/i.test(txt)) {
-      el.click();
-      return txt || "clicked";
-    }
+    if (/upload files?|from computer|upload from computer|\u4e0a\u4f20\u6587\u4ef6|\u4ece\u8ba1\u7b97\u673a\u4e0a\u4f20/i.test(txt)) { el.click(); return txt || "clicked"; }
   }
   return "";
 }
@@ -731,155 +386,60 @@ CLICK_UPLOAD_FILES_MENU_ITEM_JS = r"""
 
 SCORE_AND_MARK_FILE_INPUT_JS = r"""
 () => {
-  const collectInputs = (rootNode, out, seen) => {
+  const inputs = [], seen = new Set();
+  const collectInputs = (rootNode) => {
     if (!rootNode || seen.has(rootNode)) return;
     seen.add(rootNode);
     if (rootNode.querySelectorAll) {
       rootNode.querySelectorAll("input[data-agy-idx]").forEach((el) => el.removeAttribute("data-agy-idx"));
-      rootNode.querySelectorAll('input[type="file"]').forEach((el) => out.push(el));
-      rootNode.querySelectorAll("*").forEach((el) => {
-        if (el.shadowRoot) collectInputs(el.shadowRoot, out, seen);
-      });
+      rootNode.querySelectorAll('input[type="file"]').forEach((el) => inputs.push(el));
+      rootNode.querySelectorAll("*").forEach((el) => { if (el.shadowRoot) collectInputs(el.shadowRoot); });
     }
   };
-  const inputs = [];
-  collectInputs(document, inputs, new Set());
-  const hasComposerAncestor = (node) => {
-    let cur = node;
-    while (cur) {
-      if (
-        cur.closest &&
-        cur.closest("rich-textarea, chat-window, .input-area, .input-area-container, [data-test-id*='composer'], form")
-      ) {
-        return true;
-      }
-      const root = cur.getRootNode ? cur.getRootNode() : null;
-      cur = root && root.host ? root.host : null;
-    }
-    return false;
-  };
-  const imageTokens = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".heic", ".avif", ".ico", ".tiff"]);
-  const textTokens = new Set([".txt", "text/plain", "text/*", ".md", ".csv", ".json", ".pdf", "application/*"]);
-  let best = null;
-  let validCount = 0;
-  const summary = [];
+  collectInputs(document);
+  const hasComposerAncestor = (node) => { for (let cur = node; cur; cur = (cur.getRootNode && cur.getRootNode().host) || null) if (cur.closest && cur.closest("rich-textarea, chat-window, .input-area, .input-area-container, [data-test-id*='composer'], form")) return true; return false; };
+  const imageTokens = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".heic", ".avif", ".ico", ".tiff"]), textTokens = new Set([".txt", "text/plain", "text/*", ".md", ".csv", ".json", ".pdf", "application/*"]);
+  let best = null, validCount = 0; const summary = [];
   inputs.forEach((el, idx) => {
-    const acceptRaw = (el.getAttribute("accept") || "").trim();
-    const tokens = acceptRaw.toLowerCase().split(",").map((s) => s.trim()).filter(Boolean);
-    const isGeneric = tokens.length === 0 || tokens.includes("*/*");
-    const hasText = tokens.some((t) => textTokens.has(t) || t.startsWith("text/"));
-    const isImageOnly = tokens.length > 0 && !isGeneric && !hasText && tokens.every((t) => t.startsWith("image/") || imageTokens.has(t));
-    const inComposer = hasComposerAncestor(el);
+    const acceptRaw = (el.getAttribute("accept") || "").trim(), tokens = acceptRaw.toLowerCase().split(",").map((s) => s.trim()).filter(Boolean);
+    const isGeneric = tokens.length === 0 || tokens.includes("*/*"), hasText = tokens.some((t) => textTokens.has(t) || t.startsWith("text/"));
+    const isImageOnly = tokens.length > 0 && !isGeneric && !hasText && tokens.every((t) => t.startsWith("image/") || imageTokens.has(t)), inComposer = hasComposerAncestor(el);
     let score = -1;
     if (!el.disabled && !isImageOnly) {
-      score = 10;
-      if (tokens.includes(".txt") || tokens.includes("text/plain") || tokens.includes("text/*")) {
-        score += 50;
-      } else if (isGeneric) {
-        score += 30;
-      }
-      if (inComposer) score += 25;
-      if (((el.className || "").toString()).includes("hidden-file-input")) score += 10;
-      if (el.multiple) score += 5;
+      score = 10 + (tokens.includes(".txt") || tokens.includes("text/plain") || tokens.includes("text/*") ? 50 : (isGeneric ? 30 : 0));
+      if (inComposer) score += 25; if (((el.className || "").toString()).includes("hidden-file-input")) score += 10; if (el.multiple) score += 5;
     }
     summary.push({ idx, accept: acceptRaw, disabled: Boolean(el.disabled), multiple: Boolean(el.multiple), inComposer, score });
-    if (score >= 0) {
-      validCount += 1;
-      if (!best || score > best.score) {
-        best = { el, score, accept: acceptRaw, inComposer };
-      }
-    }
+    if (score >= 0) { validCount += 1; if (!best || score > best.score) best = { el, score, accept: acceptRaw, inComposer }; }
   });
-  if (best) {
-    best.el.setAttribute("data-agy-idx", "0");
-  }
-  return {
-    found: Boolean(best),
-    count: inputs.length,
-    validCount,
-    selectedAccept: best ? best.accept : "",
-    selectedInComposer: best ? best.inComposer : false,
-    selectedMultiple: best ? Boolean(best.el.multiple) : false,
-    candidatesSummary: summary.slice(0, 6),
-  };
+  if (best) best.el.setAttribute("data-agy-idx", "0");
+  return { found: Boolean(best), count: inputs.length, validCount, selectedAccept: best ? best.accept : "", selectedInComposer: best ? best.inComposer : false, selectedMultiple: best ? Boolean(best.el.multiple) : false, candidatesSummary: summary.slice(0, 6) };
 }
 """
 
 PROBE_UPLOAD_STATE_JS = r"""
 (arg) => {
-  const previewSelectors = (arg && arg.previewSelectors) || ["uploader-file-preview"];
-  const errorSelectors = (arg && arg.errorSelectors) || ["[role='alert']"];
-  const expectedNames = ((arg && arg.expectedNames) || []).map((n) => String(n || "").toLowerCase()).filter(Boolean);
-
-  const u = (location.href || "").toLowerCase();
+  const previewSelectors = (arg && arg.previewSelectors) || ["uploader-file-preview"], errorSelectors = (arg && arg.errorSelectors) || ["[role='alert']"], expectedNames = ((arg && arg.expectedNames) || []).map((n) => String(n || "").toLowerCase()).filter(Boolean), u = (location.href || "").toLowerCase();
   let authError = "";
-  if (u.includes("accounts.google.com") || u.includes("/servicelogin") || u.includes("/signin") || u.includes("sorry/index")) {
-    authError = "redirect:" + (location.pathname || "/");
-  } else if (document.querySelector('input[type="password"], iframe[src*="recaptcha"], iframe[src*="turnstile"], .g-recaptcha, #captcha-form')) {
-    authError = "auth_gate:" + (location.pathname || "/");
-  }
-
-  const box = document.querySelector(
-    'rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea'
-  );
+  if (u.includes("accounts.google.com") || u.includes("/servicelogin") || u.includes("/signin") || u.includes("sorry/index")) authError = "redirect:" + (location.pathname || "/");
+  else if (document.querySelector('input[type="password"], iframe[src*="recaptcha"], iframe[src*="turnstile"], .g-recaptcha, #captcha-form')) authError = "auth_gate:" + (location.pathname || "/");
+  const vis = (el) => { const r = el.getBoundingClientRect(), st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden"; };
+  const box = document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
   const hasComposer = Boolean(box && box.getBoundingClientRect().width > 0 && box.getBoundingClientRect().height > 0);
-
   let errorText = "";
   for (const esel of errorSelectors) {
-    const errs = Array.from(document.querySelectorAll(esel));
-    for (const el of errs) {
-      const r = el.getBoundingClientRect();
-      const st = getComputedStyle(el);
-      if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") continue;
-      const t = (el.innerText || el.textContent || "").trim();
-      if (t) {
-        errorText = t.slice(0, 200);
-        break;
-      }
-    }
+    for (const el of document.querySelectorAll(esel)) { if (vis(el)) { const t = (el.innerText || el.textContent || "").trim(); if (t) { errorText = t.slice(0, 200); break; } } }
     if (errorText) break;
   }
-
   const chipSet = new Set();
-  for (const sel of previewSelectors) {
-    try {
-      document.querySelectorAll(sel).forEach((el) => {
-        const r = el.getBoundingClientRect();
-        const st = getComputedStyle(el);
-        if (r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden") {
-          chipSet.add(el);
-        }
-      });
-    } catch (_e) {}
-  }
-  const chips = Array.from(chipSet);
-  const chipTexts = chips.map((el) => (el.innerText || el.textContent || el.getAttribute("aria-label") || "").toLowerCase());
-  let matchedCount = 0;
-  for (const name of expectedNames) {
-    if (chipTexts.some((t) => t.includes(name))) matchedCount += 1;
-  }
-
-  const spinSels = "mat-spinner, mat-progress-spinner, [role='progressbar'], .spinner";
-  const spinSet = new Set();
-  for (const chip of chips) {
-    chip.querySelectorAll(spinSels).forEach((s) => spinSet.add(s));
-  }
+  for (const sel of previewSelectors) { try { document.querySelectorAll(sel).forEach((el) => { if (vis(el)) chipSet.add(el); }); } catch (_e) {} }
+  const chips = Array.from(chipSet), chipTexts = chips.map((el) => (el.innerText || el.textContent || el.getAttribute("aria-label") || "").toLowerCase());
+  const matchedCount = expectedNames.filter((name) => chipTexts.some((t) => t.includes(name))).length;
+  const spinSels = "mat-spinner, mat-progress-spinner, [role='progressbar'], .spinner", spinSet = new Set();
+  for (const chip of chips) chip.querySelectorAll(spinSels).forEach((s) => spinSet.add(s));
   document.querySelectorAll("uploader-file-preview mat-spinner, uploader-file-preview mat-progress-spinner, uploader-file-preview [role='progressbar'], uploader-file-preview .spinner").forEach((s) => spinSet.add(s));
-  const visSpins = Array.from(spinSet).filter((el) => {
-    const s = getComputedStyle(el);
-    const r = el.getBoundingClientRect();
-    return s.display !== "none" && s.visibility !== "hidden" && s.opacity !== "0" && r.width > 0 && r.height > 0;
-  }).length;
-
-  return {
-    count: chips.length,
-    matchedCount,
-    visSpins,
-    errorText,
-    authError,
-    hasComposer,
-    urlPath: location.pathname || "/",
-  };
+  const visSpins = Array.from(spinSet).filter((el) => vis(el) && getComputedStyle(el).opacity !== "0").length;
+  return { count: chips.length, matchedCount, visSpins, errorText, authError, hasComposer, urlPath: location.pathname || "/" };
 }
 """
 
@@ -892,72 +452,80 @@ _BARE_SENTINEL_RE = re.compile(
     r"^(?:svg|code|show\s+thinking|hide\s+thinking|thinking|loading)\.?$",
     re.IGNORECASE,
 )
+_MULTI_NL_RE = re.compile(r"\n{3,}")
+_FENCE_RE = re.compile(r"(?m)^[ \t]*`{3,}")
 
 
 def normalize_stream_text(text: Optional[str]) -> str:
     """Normalize streamed response text by stripping thinking-toggle collapse chrome."""
     if not text:
         return ""
-    raw = str(text).replace("\r\n", "\n").replace("\r", "\n")
-    kept: List[str] = []
-    for line in raw.split("\n"):
-        if _THINKING_TOGGLE_LINE_RE.match(line.strip()):
-            continue
-        kept.append(line.rstrip())
-    collapsed = "\n".join(kept).strip()
-    return re.sub(r"\n{3,}", "\n\n", collapsed)
+    raw = str(text)
+    if "\r" in raw:
+        raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    if (
+        " \n" not in raw
+        and "\t\n" not in raw
+        and "hink" not in raw
+        and "HINK" not in raw
+        and "\x0b" not in raw
+        and "\x0c" not in raw
+        and raw.isascii()
+    ):
+        collapsed = raw.strip()
+    else:
+        has_think = "thinking" in raw.lower()
+        if has_think:
+            kept = [
+                line.rstrip()
+                for line in raw.split("\n")
+                if not (line.lstrip()[:1] in "sShH" and _THINKING_TOGGLE_LINE_RE.match(line.strip()))
+            ]
+            collapsed = "\n".join(kept).strip()
+        else:
+            collapsed = "\n".join(map(str.rstrip, raw.split("\n"))).strip()
+    return _MULTI_NL_RE.sub("\n\n", collapsed) if "\n\n\n" in collapsed else collapsed
 
 
-def is_bare_extraction_sentinel(text: Optional[str]) -> bool:
+def is_bare_extraction_sentinel(text: Optional[str], *, _already_normalized: bool = False) -> bool:
     """Return True if text is only a bare UI placeholder label such as 'SVG' or 'Code'."""
-    norm = normalize_stream_text(text).strip()
-    if not norm:
+    norm = str(text or "").strip() if _already_normalized else normalize_stream_text(text).strip()
+    if not norm or len(norm) > 48:
         return False
     return bool(_BARE_SENTINEL_RE.match(norm))
+
+
+def _has_odd_fence(text: str) -> bool:
+    """Return True if text has an odd number of Markdown code-fence delimiters."""
+    pos = text.find("```")
+    if pos < 0:
+        return False
+    count, n = 0, len(text)
+    while pos >= 0:
+        ls = text.rfind("\n", 0, pos) + 1
+        if pos == ls or text[ls:pos].strip(" \t") == "":
+            count += 1
+        end = pos + 3
+        while end < n and text[end] == "`":
+            end += 1
+        pos = text.find("```", end)
+    return (count % 2) == 1
 
 
 class StreamSettleSnapshot:
     """Immutable-style snapshot returned by StreamSettleTracker.update()."""
 
-    def __init__(
-        self,
-        *,
-        ack: bool,
-        settled: bool,
-        stable_hits: int,
-        stable_span_s: float,
-        has_content: bool,
-        normalized_text: str,
-        last_growth_at: Optional[float],
-        grace_entered: bool,
-        grace_stop_gone_at: Optional[float],
-        possible_truncation: bool = False,
-        stall_recovered: int = 0,
-    ) -> None:
-        self.ack = ack
-        self.settled = settled
-        self.stable_hits = stable_hits
-        self.stable_span_s = stable_span_s
-        self.has_content = has_content
-        self.normalized_text = normalized_text
-        self.last_growth_at = last_growth_at
-        self.grace_entered = grace_entered
-        self.grace_stop_gone_at = grace_stop_gone_at
-        self.possible_truncation = possible_truncation
-        self.stall_recovered = stall_recovered
+    def __init__(self, *, ack: bool, settled: bool, stable_hits: int, stable_span_s: float, has_content: bool, normalized_text: str, last_growth_at: Optional[float], grace_entered: bool, grace_stop_gone_at: Optional[float], possible_truncation: bool = False, stall_recovered: int = 0) -> None:
+        self.ack, self.settled, self.stable_hits, self.stable_span_s = ack, settled, stable_hits, stable_span_s
+        self.has_content, self.normalized_text, self.last_growth_at = has_content, normalized_text, last_growth_at
+        self.grace_entered, self.grace_stop_gone_at = grace_entered, grace_stop_gone_at
+        self.possible_truncation, self.stall_recovered = possible_truncation, stall_recovered
 
     def __repr__(self) -> str:
-        return (
-            f"StreamSettleSnapshot(ack={self.ack!r}, settled={self.settled!r}, "
-            f"stable_hits={self.stable_hits!r}, stable_span_s={self.stable_span_s!r}, "
-            f"has_content={self.has_content!r}, possible_truncation={self.possible_truncation!r}, "
-            f"stall_recovered={self.stall_recovered!r})"
-        )
+        return f"StreamSettleSnapshot(ack={self.ack!r}, settled={self.settled!r}, stable_hits={self.stable_hits!r}, stable_span_s={self.stable_span_s!r}, has_content={self.has_content!r}, possible_truncation={self.possible_truncation!r}, stall_recovered={self.stall_recovered!r})"
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, StreamSettleSnapshot):
-            return NotImplemented
-        return self.__dict__ == other.__dict__
+        return self.__dict__ == other.__dict__ if isinstance(other, StreamSettleSnapshot) else NotImplemented
 
 
 class StreamSettleTracker:
@@ -986,7 +554,10 @@ class StreamSettleTracker:
         self.grace_entered = False
         self.grace_stop_gone_at: Optional[float] = None
         self._stable_since: Optional[float] = None
-        self._last_sig: str = ""
+        self._last_sig: Any = ""
+        self._last_raw_text: Optional[str] = None
+        self._last_clean_text: str = ""
+        self._last_odd_fence: Optional[bool] = None
         self._fence_stall_open = False
         self.stall_recovered = 0
         self.possible_truncation = False
@@ -1005,9 +576,17 @@ class StreamSettleTracker:
         unclosed_fence: Optional[bool] = None,
     ) -> StreamSettleSnapshot:
         t_now = time.monotonic() if now is None else float(now)
-        norm = normalize_stream_text(text)
-        sentinel = is_bare_extraction_sentinel(norm)
-        clean_text = "" if sentinel else norm
+        if type(text) is str and text == self._last_raw_text:
+            clean_text = self._last_clean_text
+            cached_odd_fence = self._last_odd_fence
+        else:
+            norm = normalize_stream_text(text)
+            clean_text = "" if (len(norm) <= 48 and is_bare_extraction_sentinel(norm, _already_normalized=True)) else norm
+            cached_odd_fence = None
+            if type(text) is str:
+                self._last_raw_text = text
+                self._last_clean_text = clean_text
+                self._last_odd_fence = None
         self.normalized_text = clean_text
 
         cnt = int(response_count or 0)
@@ -1030,12 +609,19 @@ class StreamSettleTracker:
         elif self.grace_entered and self.grace_stop_gone_at is None:
             self.grace_stop_gone_at = t_now
 
+        in_settle_phase = self.ack and not stop_visible and not has_spinner and has_content
         if unclosed_fence is not None:
             odd_fence = bool(unclosed_fence)
+        elif in_settle_phase or (self._fence_stall_open and has_content):
+            if cached_odd_fence is None:
+                cached_odd_fence = _has_odd_fence(clean_text)
+                if type(text) is str and text == self._last_raw_text:
+                    self._last_odd_fence = cached_odd_fence
+            odd_fence = cached_odd_fence
         else:
-            odd_fence = (len(re.findall(r"(?m)^[ \t]*`{3,}", clean_text)) % 2) == 1
+            odd_fence = False
 
-        if self.ack and not stop_visible and not has_spinner and has_content:
+        if in_settle_phase:
             if odd_fence:
                 self._fence_stall_open = True
             else:
@@ -1043,7 +629,7 @@ class StreamSettleTracker:
                     self.stall_recovered += 1
                     self._fence_stall_open = False
                 self.possible_truncation = False
-            sig = sig_override if sig_override is not None else f"{cur_len}:{imgs}:{clean_text}"
+            sig: Any = sig_override if sig_override is not None else (cur_len, imgs, clean_text)
             if sig == self._last_sig and self._stable_since is not None:
                 self.stable_hits += 1
                 self.stable_span_s = max(0.0, t_now - self._stable_since)
@@ -1085,219 +671,75 @@ class StreamSettleTracker:
         )
 
 
-STREAM_SETTLE_TRACKER_JS = r"""
-() => {
-  const THINKING_LINE_RE = /^(?:show|hide)\s+thinking(?:\s*(?:process|steps))?(?:\s*[⌄^▾▴▼▲›»]+)?$/i;
-  const BARE_SENTINEL_RE = /^(?:svg|code|show\s+thinking|hide\s+thinking|thinking|loading)\.?$/i;
-
-  function normalizeThinkingText(raw) {
-    if (!raw) return "";
-    const lines = String(raw).replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-    const kept = [];
-    for (const ln of lines) {
-      if (THINKING_LINE_RE.test(ln.trim())) continue;
-      kept.push(ln.replace(/\s+$/, ""));
-    }
-    return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
-  }
-
-  function isBareSentinel(raw) {
-    const norm = normalizeThinkingText(raw);
-    if (!norm) return true;
-    return BARE_SENTINEL_RE.test(norm);
-  }
-
-  function isExplicitlyHidden(node) {
-    if (!node || node.nodeType !== 1) return false;
-    if (node.hidden === true) return true;
-    if (node.hasAttribute && node.hasAttribute("hidden")) return true;
-    if (node.getAttribute && String(node.getAttribute("aria-hidden") || "").trim().toLowerCase() === "true") {
-      return true;
-    }
-    if (typeof node.matches === "function" && node.matches('.cdk-visually-hidden, [class*="screen-reader"]')) {
-      return true;
-    }
-    const cs = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
-    if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")) {
-      return true;
-    }
-    if (node.style && (node.style.display === "none" || node.style.visibility === "hidden" || node.style.visibility === "collapse")) {
-      return true;
-    }
-    return false;
-  }
-
+STREAM_SETTLE_TRACKER_JS = "() => {\n" + _JS_THINKING_CORE + r"""
+  const normalizeThinkingText = normalizeTextLines;
   function hasUnclosedCodeFence(cleanText) {
     const matches = String(cleanText || "").match(/^[ \t]*`{3,}/gm);
     return Boolean(matches && (matches.length % 2 === 1));
   }
-
   function extractCleanResponseText(root) {
     if (!root) return "";
     function walk(node) {
       if (!node) return "";
       if (node.nodeType === 3) return node.nodeValue || "";
-      if (node.nodeType !== 1) return "";
-      if (isExplicitlyHidden(node)) return "";
+      if (node.nodeType !== 1 || isChromeNode(node)) return "";
       const tag = node.tagName ? node.tagName.toLowerCase() : "";
-      if (
-        tag === "script" ||
-        tag === "style" ||
-        tag === "button" ||
-        tag === "uploader-file-preview" ||
-        tag === "sources-list" ||
-        tag === "model-response-disclaimers" ||
-        tag === "tts-control-v2" ||
-        tag === "message-actions" ||
-        tag === "model-thoughts" ||
-        tag === "mat-icon"
-      ) {
-        return "";
-      }
-      if (
-        node.classList &&
-        (node.classList.contains("code-block-decoration") ||
-          node.classList.contains("buttons") ||
-          node.classList.contains("thoughts-container") ||
-          node.classList.contains("thoughts-wrapper") ||
-          node.classList.contains("thinking-toggle") ||
-          node.classList.contains("mat-icon"))
-      ) {
-        return "";
-      }
-      const dtid = (node.getAttribute && (node.getAttribute("data-test-id") || "")).toLowerCase();
-      if (dtid.includes("thought")) return "";
-      const aria = (node.getAttribute && (node.getAttribute("aria-label") || "")).toLowerCase();
-      if (aria === "show thinking" || aria === "hide thinking") return "";
-      if (tag === "svg" && node.hasAttribute && node.hasAttribute("viewBox")) {
-        return "[svg:" + (node.innerHTML ? node.innerHTML.length : 0) + "]";
-      }
-      const sep = (tag === "p" || tag === "div" || tag === "li" || tag === "pre") ? "\n" : "";
-      return Array.from(node.childNodes).map(walk).join(sep);
+      if (tag === "svg" && node.hasAttribute && node.hasAttribute("viewBox")) return "[svg:" + (node.innerHTML ? node.innerHTML.length : 0) + "]";
+      return Array.from(node.childNodes).map(walk).join((tag === "p" || tag === "div" || tag === "li" || tag === "pre") ? "\n" : "");
     }
     const walked = normalizeThinkingText(walk(root));
     if (walked) return BARE_SENTINEL_RE.test(walked) ? "" : walked;
     const raw = normalizeThinkingText(root.innerText !== undefined ? root.innerText : (root.textContent || ""));
     return (!raw || BARE_SENTINEL_RE.test(raw)) ? "" : raw;
   }
-
   function createStreamSettleTracker(opts) {
-    const o = opts || {};
-    const baselineCount = Math.max(0, Number(o.baselineCount || 0));
+    const o = opts || {}, baselineCount = Math.max(0, Number(o.baselineCount || 0));
     const minStableHits = Math.max(1, Number(o.minStableHits || 3));
     const minStableSpanMs = Math.max(0, Number(o.minStableSpanMs !== undefined ? o.minStableSpanMs : 2000));
     const fenceStallSpanMs = Math.max(minStableSpanMs, Number(o.fenceStallSpanMs !== undefined ? o.fenceStallSpanMs : 8000));
     const tracker = {
-      ack: false,
-      settled: false,
-      stableHits: 0,
-      stableSpanMs: 0,
-      stableSince: 0,
-      lastSig: "",
-      maxLen: 0,
-      maxImgCnt: 0,
-      lastGrowthAt: 0,
-      graceEntered: false,
-      graceStopGoneAt: 0,
-      fenceStallOpen: false,
-      stallRecovered: 0,
-      possibleTruncation: false,
+      ack: false, settled: false, stableHits: 0, stableSpanMs: 0, stableSince: 0, lastSig: "",
+      maxLen: 0, maxImgCnt: 0, lastGrowthAt: 0, graceEntered: false, graceStopGoneAt: 0,
+      fenceStallOpen: false, stallRecovered: 0, possibleTruncation: false,
       update: function (sample) {
-        const p = sample || {};
-        const now = Number(p.now !== undefined ? p.now : Date.now());
-        const count = Number(p.count || 0);
-        const stopVisible = Boolean(p.stopActive || p.stopVisible);
-        const hasSpinner = Boolean(p.hasSpinner);
-        const imgCnt = Math.max(0, Number(p.imgCnt || p.imgCount || 0));
-        const svgCnt = Math.max(0, Number(p.svgCnt || 0));
-        const requireImg = Boolean(p.requireImg);
-        const normText = normalizeThinkingText(p.text || "");
-        const sentinel = normText ? BARE_SENTINEL_RE.test(normText) : false;
-        const cleanText = sentinel ? "" : normText;
-        const curLen = cleanText ? cleanText.length : (sentinel ? 0 : Number(p.len || 0));
-
-        if (count > baselineCount || stopVisible) {
-          tracker.ack = true;
-        }
-        const hasContent = requireImg ? (imgCnt > 0) : (curLen > 0 || imgCnt > 0 || svgCnt > 0);
+        const p = sample || {}, now = Number(p.now !== undefined ? p.now : Date.now());
+        const count = Number(p.count || 0), stopVisible = Boolean(p.stopActive || p.stopVisible), hasSpinner = Boolean(p.hasSpinner);
+        const imgCnt = Math.max(0, Number(p.imgCnt || p.imgCount || 0)), svgCnt = Math.max(0, Number(p.svgCnt || 0));
+        const normText = normalizeThinkingText(p.text || ""), sentinel = normText ? BARE_SENTINEL_RE.test(normText) : false;
+        const cleanText = sentinel ? "" : normText, curLen = cleanText ? cleanText.length : (sentinel ? 0 : Number(p.len || 0));
+        if (count > baselineCount || stopVisible) tracker.ack = true;
+        const hasContent = p.requireImg ? (imgCnt > 0) : (curLen > 0 || imgCnt > 0 || svgCnt > 0);
         if (curLen > tracker.maxLen || imgCnt > tracker.maxImgCnt) {
-          tracker.maxLen = Math.max(tracker.maxLen, curLen);
-          tracker.maxImgCnt = Math.max(tracker.maxImgCnt, imgCnt);
-          tracker.lastGrowthAt = now;
+          tracker.maxLen = Math.max(tracker.maxLen, curLen); tracker.maxImgCnt = Math.max(tracker.maxImgCnt, imgCnt); tracker.lastGrowthAt = now;
         }
         if (stopVisible || hasSpinner) {
-          if (tracker.maxLen > 0 || tracker.maxImgCnt > 0 || tracker.lastGrowthAt > 0) {
-            tracker.graceEntered = true;
-          }
+          if (tracker.maxLen > 0 || tracker.maxImgCnt > 0 || tracker.lastGrowthAt > 0) tracker.graceEntered = true;
           tracker.graceStopGoneAt = 0;
-        } else if (tracker.graceEntered && !tracker.graceStopGoneAt) {
-          tracker.graceStopGoneAt = now;
-        }
-
+        } else if (tracker.graceEntered && !tracker.graceStopGoneAt) tracker.graceStopGoneAt = now;
         const oddFence = p.unclosedFence !== undefined ? Boolean(p.unclosedFence) : hasUnclosedCodeFence(cleanText);
         if (tracker.ack && !stopVisible && !hasSpinner && hasContent) {
-          if (oddFence) {
-            tracker.fenceStallOpen = true;
-          } else {
-            if (tracker.fenceStallOpen) {
-              tracker.stallRecovered += 1;
-              tracker.fenceStallOpen = false;
-            }
-            tracker.possibleTruncation = false;
-          }
+          if (oddFence) tracker.fenceStallOpen = true;
+          else { if (tracker.fenceStallOpen) { tracker.stallRecovered += 1; tracker.fenceStallOpen = false; } tracker.possibleTruncation = false; }
           const sig = p.sig !== undefined ? String(p.sig) : (curLen + ":" + imgCnt + ":" + svgCnt + ":" + cleanText);
           if (sig === tracker.lastSig && tracker.stableSince > 0) {
-            tracker.stableHits += 1;
-            tracker.stableSpanMs = Math.max(0, now - tracker.stableSince);
-          } else {
-            tracker.lastSig = sig;
-            tracker.stableHits = 1;
-            tracker.stableSince = now;
-            tracker.stableSpanMs = 0;
-          }
-          const effSpanMs = oddFence ? fenceStallSpanMs : minStableSpanMs;
-          tracker.settled = tracker.stableHits >= minStableHits && tracker.stableSpanMs >= effSpanMs;
-          if (tracker.settled && oddFence) {
-            tracker.possibleTruncation = true;
-          }
+            tracker.stableHits += 1; tracker.stableSpanMs = Math.max(0, now - tracker.stableSince);
+          } else { tracker.lastSig = sig; tracker.stableHits = 1; tracker.stableSince = now; tracker.stableSpanMs = 0; }
+          tracker.settled = tracker.stableHits >= minStableHits && tracker.stableSpanMs >= (oddFence ? fenceStallSpanMs : minStableSpanMs);
+          if (tracker.settled && oddFence) tracker.possibleTruncation = true;
         } else {
-          if (!oddFence && hasContent && tracker.fenceStallOpen) {
-            tracker.stallRecovered += 1;
-            tracker.fenceStallOpen = false;
-            tracker.possibleTruncation = false;
-          }
-          tracker.lastSig = "";
-          tracker.stableHits = 0;
-          tracker.stableSince = 0;
-          tracker.stableSpanMs = 0;
-          tracker.settled = false;
+          if (!oddFence && hasContent && tracker.fenceStallOpen) { tracker.stallRecovered += 1; tracker.fenceStallOpen = false; tracker.possibleTruncation = false; }
+          tracker.lastSig = ""; tracker.stableHits = 0; tracker.stableSince = 0; tracker.stableSpanMs = 0; tracker.settled = false;
         }
         return {
-          ack: tracker.ack,
-          settled: tracker.settled,
-          stableHits: tracker.stableHits,
-          stableSpanMs: tracker.stableSpanMs,
-          hasContent: hasContent,
-          normalizedText: cleanText,
-          lastGrowthAt: tracker.lastGrowthAt,
-          graceEntered: tracker.graceEntered,
-          graceStopGoneAt: tracker.graceStopGoneAt,
-          possibleTruncation: tracker.possibleTruncation,
-          stallRecovered: tracker.stallRecovered,
+          ack: tracker.ack, settled: tracker.settled, stableHits: tracker.stableHits, stableSpanMs: tracker.stableSpanMs,
+          hasContent, normalizedText: cleanText, lastGrowthAt: tracker.lastGrowthAt, graceEntered: tracker.graceEntered,
+          graceStopGoneAt: tracker.graceStopGoneAt, possibleTruncation: tracker.possibleTruncation, stallRecovered: tracker.stallRecovered,
         };
       },
     };
     return tracker;
   }
-
-  return {
-    normalizeThinkingText,
-    isBareSentinel,
-    isExplicitlyHidden,
-    hasUnclosedCodeFence,
-    extractCleanResponseText,
-    createStreamSettleTracker,
-  };
+  return { normalizeThinkingText, isBareSentinel, isExplicitlyHidden, hasUnclosedCodeFence, extractCleanResponseText, createStreamSettleTracker };
 }
 """
 
@@ -1317,21 +759,10 @@ class WebRelayUploadError(WebRelayError):
 class WebRelayTimeoutError(WebRelayError):
     """Raised when a Web Gemini relay times out (optionally carrying partial generated Markdown)."""
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        partial_md: str = "",
-        partial_chars: Optional[int] = None,
-        chat_url: str = "",
-        timeout_s: Optional[int] = None,
-        task_id: str = "",
-    ) -> None:
+    def __init__(self, message: str, *, partial_md: str = "", partial_chars: Optional[int] = None, chat_url: str = "", timeout_s: Optional[int] = None, task_id: str = "") -> None:
         super().__init__(message)
         self.partial_md = str(partial_md or "")
-        self.partial_chars = (
-            int(partial_chars) if partial_chars is not None else len(self.partial_md)
-        )
+        self.partial_chars = int(partial_chars) if partial_chars is not None else len(self.partial_md)
         self.chat_url = str(chat_url or "")
         self.timeout_s = int(timeout_s) if timeout_s is not None else None
         self.task_id = str(task_id or "")
@@ -1345,51 +776,33 @@ def suggested_retry_timeout(current_timeout_s: float) -> int:
         return 300
     if cur < 300:
         return 300
-    if cur < 900:
-        return min(900, ((cur + 120 + 59) // 60) * 60)
-    return cur
+    return min(900, ((cur + 179) // 60) * 60) if cur < 900 else cur
 
 
-def resolve_cdp_connect_timeout_ms(
-    wait_allow_seconds: float,
-    *,
-    allow_pending: bool = False,
-    connect_timeout_s: Optional[float] = None,
-) -> int:
+def resolve_cdp_connect_timeout_ms(wait_allow_seconds: float, *, allow_pending: bool = False, connect_timeout_s: Optional[float] = None) -> int:
     """Bound Playwright connect_over_cdp timeout unless an interactive Allow popup is pending."""
     if connect_timeout_s is not None:
         return max(1000, int(float(connect_timeout_s) * 1000.0))
     wait_s = max(1.0, float(wait_allow_seconds))
-    eff_s = wait_s if allow_pending else min(wait_s, DEFAULT_CDP_CONNECT_TIMEOUT_SECONDS)
-    return max(1000, int(eff_s * 1000.0))
+    return max(1000, int((wait_s if allow_pending else min(wait_s, DEFAULT_CDP_CONNECT_TIMEOUT_SECONDS)) * 1000.0))
 
 
-def _format_timeout_recovery_hint(
-    *,
-    base_msg: str,
-    task_id: str,
-    timeout_s: int,
-    chat_url: str = "",
-    partial_chars: int = 0,
-) -> str:
+def _format_timeout_recovery_hint(*, base_msg: str, task_id: str, timeout_s: int, chat_url: str = "", partial_chars: int = 0) -> str:
     parts = [base_msg.rstrip(".")]
     if partial_chars > 0:
         parts.append(f"Captured {partial_chars} chars of partial Markdown")
     safe_url = redact_ws_url(chat_url) if chat_url else ""
-    parts.append(f"chat_url={safe_url or '<unavailable>'}")
-    sug = suggested_retry_timeout(timeout_s)
-    parts.append(f"Retry with --timeout {sug} (current {int(timeout_s)}s)")
-    parts.append(
-        f"or recover without rerunning via `agy-bridge pull-doc --task-id {task_id} --latest --collect` "
-        f"or Copy + `agy-bridge submit --task-id {task_id} --clipboard && agy-bridge collect --task-id {task_id}`"
-    )
+    parts.extend([
+        f"chat_url={safe_url or '<unavailable>'}",
+        f"Retry with --timeout {suggested_retry_timeout(timeout_s)} (current {int(timeout_s)}s)",
+        f"or recover without rerunning via `agy-bridge pull-doc --task-id {task_id} --latest --collect` or Copy + `agy-bridge submit --task-id {task_id} --clipboard && agy-bridge collect --task-id {task_id}`",
+    ])
     return ". ".join(parts) + "."
 
 
 @dataclass(frozen=True)
 class DevToolsActivePort:
     """Validated Chrome DevToolsActivePort descriptor."""
-
     port: int
     ws_path: str
 
@@ -1404,9 +817,7 @@ class DevToolsActivePort:
 
 def redact_ws_url(url: Optional[str]) -> Optional[str]:
     """Mask browser WebSocket capability UUIDs so they never appear in logs or status JSON."""
-    if url is None:
-        return None
-    return _DEVTOOLS_REDACT_RE.sub(r"\1<redacted>", str(url))
+    return None if url is None else _DEVTOOLS_REDACT_RE.sub(r"\1<redacted>", str(url))
 
 
 def _is_wsl_env() -> bool:
@@ -1414,32 +825,17 @@ def _is_wsl_env() -> bool:
         return True
     try:
         proc_ver = Path("/proc/version")
-        if proc_ver.is_file():
-            return "microsoft" in proc_ver.read_text(encoding="utf-8", errors="replace").lower()
+        return proc_ver.is_file() and "microsoft" in proc_ver.read_text(encoding="utf-8", errors="replace").lower()
     except OSError:
-        pass
-    return False
+        return False
 
 
 from _bridge_util import _devtools_active_port_candidates as _shared_devtools_cands
 
 
-def _devtools_active_port_candidates(
-    *,
-    platform: Optional[str] = None,
-    home_dir: Optional[Path] = None,
-    wsl_users_root: Optional[Path] = None,
-) -> List[Path]:
+def _devtools_active_port_candidates(*, platform: Optional[str] = None, home_dir: Optional[Path] = None, wsl_users_root: Optional[Path] = None) -> List[Path]:
     eff_wsl = wsl_users_root if (wsl_users_root is not None or _is_wsl_env()) else Path("/nonexistent_wsl_root")
-    return [
-        Path(p)
-        for p in _shared_devtools_cands(
-            platform=platform,
-            home_dir=home_dir,
-            wsl_users_root=eff_wsl,
-            include_override=False,
-        )
-    ]
+    return [Path(p) for p in _shared_devtools_cands(platform=platform, home_dir=home_dir, wsl_users_root=eff_wsl, include_override=False)]
 
 
 def _resolve_active_port_file(active_port_file: Optional[Union[str, Path]] = None) -> Path:
@@ -1452,15 +848,10 @@ def _resolve_active_port_file(active_port_file: Optional[Union[str, Path]] = Non
     primary = Path(HOST_DEVTOOLS_ACTIVE_PORT).expanduser()
     if primary.is_file():
         return primary
-    for cand in _devtools_active_port_candidates():
-        if cand.is_file():
-            return cand
-    return primary
+    return next((c for c in _devtools_active_port_candidates() if c.is_file()), primary)
 
 
-def read_devtools_active_port(
-    path: Optional[Union[str, Path]] = None,
-) -> Optional[DevToolsActivePort]:
+def read_devtools_active_port(path: Optional[Union[str, Path]] = None) -> Optional[DevToolsActivePort]:
     """Parse and strictly validate Chrome's DevToolsActivePort file."""
     target = _resolve_active_port_file(path)
     try:
@@ -1472,28 +863,19 @@ def read_devtools_active_port(
         raw = raw_bytes.decode("utf-8", errors="strict")
     except (OSError, UnicodeDecodeError):
         return None
-
     lines = raw.split("\n")
     if lines and lines[-1] == "":
         lines = lines[:-1]
     if len(lines) != 2:
         return None
-
-    port_str, ws_path = lines[0], lines[1]
+    port_str, ws_path = lines
     if not port_str or port_str != port_str.strip() or not port_str.isdigit():
         return None
-    try:
-        port = int(port_str)
-    except ValueError:
-        return None
-    if not (1 <= port <= 65535):
-        return None
-
-    if not ws_path or ws_path != ws_path.strip() or any(ch.isspace() for ch in ws_path):
+    port = int(port_str)
+    if not (1 <= port <= 65535) or not ws_path or ws_path != ws_path.strip() or any(ch.isspace() for ch in ws_path):
         return None
     if not ws_path.startswith("/devtools/browser/") or not _DEVTOOLS_WS_RE.match(ws_path):
         return None
-
     return DevToolsActivePort(port=port, ws_path=ws_path)
 
 
@@ -1520,28 +902,20 @@ def _probe_cdp_target_tcp(target_url: str, timeout: float = 1.0) -> Tuple[bool, 
         parsed = urllib.parse.urlparse(raw)
     except Exception:
         return True, "unparsed_target"
-    host = (parsed.hostname or "").strip().lower()
-    port = parsed.port
+    host, port = (parsed.hostname or "").strip().lower(), parsed.port
     if host in ("127.0.0.1", "localhost", "::1") and port is not None:
-        if not _is_loopback_port_listening(port, timeout=timeout):
-            return False, f"loopback port {port} is closed/unreachable"
-        return True, f"loopback port {port} listening"
+        return (True, f"loopback port {port} listening") if _is_loopback_port_listening(port, timeout=timeout) else (False, f"loopback port {port} is closed/unreachable")
     return True, "non_loopback_or_no_port"
 
 
-def _probe_cdp_http_status(
-    cdp_url: str,
-    timeout: float = DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS,
-) -> Tuple[Optional[int], Optional[Dict[str, Any]], str]:
+def _probe_cdp_http_status(cdp_url: str, timeout: float = DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS) -> Tuple[Optional[int], Optional[Dict[str, Any]], str]:
     url = cdp_url.rstrip("/") + "/json/version"
-    req = urllib.request.Request(url, method="GET")
     try:
-        with _loopback_opener().open(req, timeout=timeout) as resp:
+        with _loopback_opener().open(urllib.request.Request(url, method="GET"), timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
             if not (200 <= status < 300):
                 return status, None, f"HTTP {status} from {url}"
-            raw = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(raw)
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
             return status, (data if isinstance(data, dict) else {"raw": data}), ""
     except urllib.error.HTTPError as exc:
         return exc.code, None, f"HTTP {exc.code}: {exc.reason}"
@@ -1551,118 +925,42 @@ def _probe_cdp_http_status(
 
 def _fetch_cdp_version(cdp_url: str, timeout: float = 2.0) -> Optional[Dict[str, Any]]:
     status, data, _ = _probe_cdp_http_status(cdp_url, timeout=timeout)
-    if status is not None and 200 <= status < 300:
-        return data
-    return None
+    return data if (status is not None and 200 <= status < 300) else None
 
 
 _ORIG_FETCH_CDP_VERSION = _fetch_cdp_version
 
 
-def _discover_cdp_endpoint_with_version(
-    cdp_url: str = DEFAULT_CDP_URL,
-    active_port_file: Optional[Path] = None,
-    timeout: float = DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS,
-    allow_remote: bool = False,
-) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+def _cdp_disc_res(state: str, *, reachable: bool = False, ws_url: Optional[str] = None, redacted: Optional[str] = None, source: Optional[str] = None, port: Optional[int] = None, detail: str = "", ver: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    return ({"state": state, "reachable": reachable, "browser_ws_url": ws_url, "redacted_ws_url": redacted, "source": source, "port": port, "detail": detail}, ver)
+
+
+def _discover_cdp_endpoint_with_version(cdp_url: str = DEFAULT_CDP_URL, active_port_file: Optional[Path] = None, timeout: float = DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS, allow_remote: bool = False) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     try:
         parsed = urllib.parse.urlsplit((cdp_url or "").strip())
     except ValueError as exc:
-        return (
-            {
-                "state": "invalid_endpoint",
-                "reachable": False,
-                "browser_ws_url": None,
-                "redacted_ws_url": None,
-                "source": None,
-                "port": None,
-                "detail": f"Invalid CDP URL: {exc}",
-            },
-            None,
-        )
-
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
+        return _cdp_disc_res("invalid_endpoint", detail=f"Invalid CDP URL: {exc}")
+    scheme, host = (parsed.scheme or "").lower(), (parsed.hostname or "").lower()
     if scheme not in ("http", "https", "ws", "wss") or not host:
-        return (
-            {
-                "state": "invalid_endpoint",
-                "reachable": False,
-                "browser_ws_url": None,
-                "redacted_ws_url": None,
-                "source": None,
-                "port": None,
-                "detail": f"Unsupported or malformed CDP URL scheme: {redact_ws_url(cdp_url)}",
-            },
-            None,
-        )
-
+        return _cdp_disc_res("invalid_endpoint", detail=f"Unsupported or malformed CDP URL scheme: {redact_ws_url(cdp_url)}")
     if not allow_remote and host not in _LOOPBACK_HOSTS:
-        return (
-            {
-                "state": "invalid_endpoint",
-                "reachable": False,
-                "browser_ws_url": None,
-                "redacted_ws_url": None,
-                "source": None,
-                "port": parsed.port,
-                "detail": f"Refusing non-loopback CDP endpoint host: {host}",
-            },
-            None,
-        )
+        return _cdp_disc_res("invalid_endpoint", port=parsed.port, detail=f"Refusing non-loopback CDP endpoint host: {host}")
 
     if scheme in ("ws", "wss"):
         ws_port = parsed.port
         if ws_port is None or not (1 <= ws_port <= 65535):
-            return (
-                {
-                    "state": "invalid_endpoint",
-                    "reachable": False,
-                    "browser_ws_url": None,
-                    "redacted_ws_url": redact_ws_url(cdp_url),
-                    "source": "explicit_ws",
-                    "port": ws_port,
-                    "detail": "Explicit WebSocket CDP URL must specify a valid port",
-                },
-                None,
-            )
-        listening = (
-            True
-            if (allow_remote and host not in _LOOPBACK_HOSTS)
-            else _is_loopback_port_listening(ws_port, timeout=min(0.8, max(0.2, float(timeout))))
-        )
+            return _cdp_disc_res("invalid_endpoint", redacted=redact_ws_url(cdp_url), source="explicit_ws", port=ws_port, detail="Explicit WebSocket CDP URL must specify a valid port")
+        listening = True if (allow_remote and host not in _LOOPBACK_HOSTS) else _is_loopback_port_listening(ws_port, timeout=min(0.8, max(0.2, float(timeout))))
+        clean_cdp = cdp_url.strip()
         if listening:
-            return (
-                {
-                    "state": "ws_available",
-                    "reachable": True,
-                    "browser_ws_url": cdp_url.strip(),
-                    "redacted_ws_url": redact_ws_url(cdp_url.strip()),
-                    "source": "explicit_ws",
-                    "port": ws_port,
-                    "detail": "",
-                },
-                None,
-            )
-        return (
-            {
-                "state": "unreachable",
-                "reachable": False,
-                "browser_ws_url": None,
-                "redacted_ws_url": redact_ws_url(cdp_url.strip()),
-                "source": "explicit_ws",
-                "port": ws_port,
-                "detail": f"Explicit WebSocket port {ws_port} is not listening",
-            },
-            None,
-        )
+            return _cdp_disc_res("ws_available", reachable=True, ws_url=clean_cdp, redacted=redact_ws_url(clean_cdp), source="explicit_ws", port=ws_port)
+        return _cdp_disc_res("unreachable", redacted=redact_ws_url(clean_cdp), source="explicit_ws", port=ws_port, detail=f"Explicit WebSocket port {ws_port} is not listening")
 
     http_port = parsed.port or (443 if scheme == "https" else 80)
     if _fetch_cdp_version is not _ORIG_FETCH_CDP_VERSION:
-        ver = _fetch_cdp_version(cdp_url, timeout=timeout)
-        http_status: Optional[int] = 200 if ver is not None else None
-        http_data = ver
-        http_err = "" if ver is not None else "CDP HTTP endpoint unavailable"
+        http_data = _fetch_cdp_version(cdp_url, timeout=timeout)
+        http_status: Optional[int] = 200 if http_data is not None else None
+        http_err = "" if http_data is not None else "CDP HTTP endpoint unavailable"
     else:
         http_status, http_data, http_err = _probe_cdp_http_status(cdp_url, timeout=timeout)
 
@@ -1675,133 +973,30 @@ def _discover_cdp_endpoint_with_version(
                 ws_parsed = urllib.parse.urlsplit(cand_ws)
             except ValueError:
                 ws_parsed = None
-            if (
-                ws_parsed is None
-                or ws_parsed.scheme.lower() not in ("ws", "wss")
-                or not ws_parsed.hostname
-                or (not allow_remote and ws_parsed.hostname.lower() not in _LOOPBACK_HOSTS)
-            ):
-                return (
-                    {
-                        "state": "invalid_endpoint",
-                        "reachable": False,
-                        "browser_ws_url": None,
-                        "redacted_ws_url": None,
-                        "source": "http_json_version",
-                        "port": http_port,
-                        "detail": "Refusing non-loopback or invalid webSocketDebuggerUrl from /json/version",
-                    },
-                    None,
-                )
+            if ws_parsed is None or ws_parsed.scheme.lower() not in ("ws", "wss") or not ws_parsed.hostname or (not allow_remote and ws_parsed.hostname.lower() not in _LOOPBACK_HOSTS):
+                return _cdp_disc_res("invalid_endpoint", source="http_json_version", port=http_port, detail="Refusing non-loopback or invalid webSocketDebuggerUrl from /json/version")
             clean_ws = cand_ws
-        return (
-            {
-                "state": "http_ok",
-                "reachable": True,
-                "browser_ws_url": clean_ws,
-                "redacted_ws_url": redact_ws_url(clean_ws),
-                "source": "http_json_version",
-                "port": http_port,
-                "detail": "",
-            },
-            http_data,
-        )
+        return _cdp_disc_res("http_ok", reachable=True, ws_url=clean_ws, redacted=redact_ws_url(clean_ws), source="http_json_version", port=http_port, ver=http_data)
 
     if http_status == 403:
-        return (
-            {
-                "state": "permission_blocked",
-                "reachable": False,
-                "browser_ws_url": None,
-                "redacted_ws_url": None,
-                "source": "http_json_version",
-                "port": http_port,
-                "detail": "permission_blocked: Chrome Allow popup pending",
-            },
-            None,
-        )
+        return _cdp_disc_res("permission_blocked", source="http_json_version", port=http_port, detail="permission_blocked: Chrome Allow popup pending")
 
     dtp_path = _resolve_active_port_file(active_port_file)
     dtp = read_devtools_active_port(dtp_path)
     if dtp is not None:
         if _is_loopback_port_listening(dtp.port, timeout=min(0.8, max(0.2, float(timeout)))):
-            msg = (
-                "HTTP /json/version returned 404; discovered live DevToolsActivePort"
-                if http_status == 404
-                else "Discovered live DevToolsActivePort"
-            )
-            return (
-                {
-                    "state": "ws_available",
-                    "reachable": True,
-                    "browser_ws_url": dtp.browser_ws_url,
-                    "redacted_ws_url": dtp.redacted_ws_url,
-                    "source": "DevToolsActivePort",
-                    "port": dtp.port,
-                    "detail": msg,
-                },
-                None,
-            )
-        return (
-            {
-                "state": "stale",
-                "reachable": False,
-                "browser_ws_url": None,
-                "redacted_ws_url": dtp.redacted_ws_url,
-                "source": "DevToolsActivePort",
-                "port": dtp.port,
-                "detail": f"DevToolsActivePort port {dtp.port} is not listening (stale)",
-            },
-            None,
-        )
-
+            msg = "HTTP /json/version returned 404; discovered live DevToolsActivePort" if http_status == 404 else "Discovered live DevToolsActivePort"
+            return _cdp_disc_res("ws_available", reachable=True, ws_url=dtp.browser_ws_url, redacted=dtp.redacted_ws_url, source="DevToolsActivePort", port=dtp.port, detail=msg)
+        return _cdp_disc_res("stale", redacted=dtp.redacted_ws_url, source="DevToolsActivePort", port=dtp.port, detail=f"DevToolsActivePort port {dtp.port} is not listening (stale)")
     if dtp_path.exists():
-        return (
-            {
-                "state": "invalid_endpoint",
-                "reachable": False,
-                "browser_ws_url": None,
-                "redacted_ws_url": None,
-                "source": "DevToolsActivePort",
-                "port": http_port,
-                "detail": "DevToolsActivePort exists but failed validation",
-            },
-            None,
-        )
-
-    detail = (
-        f"HTTP 404 at {cdp_url}/json/version and no DevToolsActivePort"
-        if http_status == 404
-        else (http_err or f"CDP endpoint {cdp_url} unreachable")
-    )
-    return (
-        {
-            "state": "unreachable",
-            "reachable": False,
-            "browser_ws_url": None,
-            "redacted_ws_url": None,
-            "source": None,
-            "port": http_port,
-            "detail": detail,
-        },
-        None,
-    )
+        return _cdp_disc_res("invalid_endpoint", source="DevToolsActivePort", port=http_port, detail="DevToolsActivePort exists but failed validation")
+    detail = f"HTTP 404 at {cdp_url}/json/version and no DevToolsActivePort" if http_status == 404 else (http_err or f"CDP endpoint {cdp_url} unreachable")
+    return _cdp_disc_res("unreachable", port=http_port, detail=detail)
 
 
-def discover_cdp_endpoint(
-    cdp_url: str = DEFAULT_CDP_URL,
-    active_port_file: Optional[Path] = None,
-    timeout: float = DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS,
-    allow_remote: bool = False,
-) -> Dict[str, Any]:
+def discover_cdp_endpoint(cdp_url: str = DEFAULT_CDP_URL, active_port_file: Optional[Path] = None, timeout: float = DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS, allow_remote: bool = False) -> Dict[str, Any]:
     """Discover an existing Chrome CDP HTTP or DevToolsActivePort WebSocket endpoint safely."""
-    info, _ = _discover_cdp_endpoint_with_version(
-        cdp_url=cdp_url,
-        active_port_file=active_port_file,
-        timeout=timeout,
-        allow_remote=allow_remote,
-    )
-    return info
+    return _discover_cdp_endpoint_with_version(cdp_url=cdp_url, active_port_file=active_port_file, timeout=timeout, allow_remote=allow_remote)[0]
 
 
 _GEMINI_EXCLUDED_USAGE_RE = re.compile(r"^/(?:u/\d+/)?usage/?$", re.IGNORECASE)
@@ -1814,11 +1009,8 @@ def _parse_gemini_route_parts(url: str) -> Tuple[str, str, Optional[str]]:
         path = urllib.parse.urlsplit(str(url or "").strip()).path or "/"
     except ValueError:
         path = "/"
-    m_acct = _GEMINI_USER_PREFIX_RE.match(path)
-    acct = m_acct.group(1).split("/")[-1] if m_acct else "0"
-    m_cid = _GEMINI_ROUTE_CID_RE.search(path)
-    cid = m_cid.group(1) if m_cid else None
-    return path, acct, cid
+    m_acct, m_cid = _GEMINI_USER_PREFIX_RE.match(path), _GEMINI_ROUTE_CID_RE.search(path)
+    return path, (m_acct.group(1).split("/")[-1] if m_acct else "0"), (m_cid.group(1) if m_cid else None)
 
 
 def classify_gemini_url_transition(start_url: str, current_url: str) -> str:
@@ -1826,18 +1018,13 @@ def classify_gemini_url_transition(start_url: str, current_url: str) -> str:
     cur_path, cur_acct, cur_cid = _parse_gemini_route_parts(current_url)
     if _GEMINI_EXCLUDED_USAGE_RE.match(cur_path):
         return "EXCLUDED_ROUTE"
-    _start_path, start_acct, start_cid = _parse_gemini_route_parts(start_url)
+    _, start_acct, start_cid = _parse_gemini_route_parts(start_url)
     if start_acct != cur_acct:
         return "ACCOUNT_SWITCH"
-    if start_cid is None or start_cid == cur_cid:
-        return "SAME_CONVERSATION"
-    return "NAV_HIJACK"
+    return "SAME_CONVERSATION" if (start_cid is None or start_cid == cur_cid) else "NAV_HIJACK"
 
 
-def infer_gemini_route(
-    tab_urls: Sequence[str],
-    explicit_url: Optional[str] = None,
-) -> Dict[str, Any]:
+def infer_gemini_route(tab_urls: Sequence[str], explicit_url: Optional[str] = None) -> Dict[str, Any]:
     """Infer clean Gemini app URL and /u/<n> account prefix without copying conversation IDs."""
     if explicit_url is not None and str(explicit_url).strip() and str(explicit_url).strip().upper() != "AUTO":
         raw_explicit = str(explicit_url).strip()
@@ -1846,24 +1033,14 @@ def infer_gemini_route(
         except ValueError as exc:
             raise WebRelayError(f"Invalid explicit Gemini URL: {exc}") from exc
         if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "gemini.google.com":
-            raise WebRelayError(
-                f"Explicit Gemini URL must use https://gemini.google.com (got: {raw_explicit})"
-            )
+            raise WebRelayError(f"Explicit Gemini URL must use https://gemini.google.com (got: {raw_explicit})")
         path = parsed.path or "/app"
         if _GEMINI_EXCLUDED_USAGE_RE.match(path):
             raise WebRelayError(f"Explicit Gemini URL points to excluded route: {raw_explicit}")
         m_prefix = _GEMINI_USER_PREFIX_RE.match(path)
         prefix = m_prefix.group(1) if m_prefix else ""
-        if "/gem/" in path:
-            clean_url = f"https://gemini.google.com{path}"
-        else:
-            clean_url = f"https://gemini.google.com{prefix}/app"
-        return {
-            "origin": "https://gemini.google.com",
-            "account_prefix": prefix,
-            "clean_url": clean_url,
-            "source": "explicit",
-        }
+        clean_url = f"https://gemini.google.com{path}" if "/gem/" in path else f"https://gemini.google.com{prefix}/app"
+        return {"origin": "https://gemini.google.com", "account_prefix": prefix, "clean_url": clean_url, "source": "explicit"}
 
     for raw_url in tab_urls:
         if not isinstance(raw_url, str) or not raw_url.strip():
@@ -1872,88 +1049,45 @@ def infer_gemini_route(
             parsed = urllib.parse.urlsplit(raw_url.strip())
         except ValueError:
             continue
-        if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "gemini.google.com":
-            continue
-        if _GEMINI_EXCLUDED_USAGE_RE.match(parsed.path or ""):
+        if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "gemini.google.com" or _GEMINI_EXCLUDED_USAGE_RE.match(parsed.path or ""):
             continue
         m = _GEMINI_APP_PATH_RE.match(parsed.path or "")
-        if not m:
-            continue
-        prefix = m.group("prefix") or ""
-        return {
-            "origin": "https://gemini.google.com",
-            "account_prefix": prefix,
-            "clean_url": f"https://gemini.google.com{prefix}/app",
-            "source": "existing_tab",
-        }
-
-    return {
-        "origin": "https://gemini.google.com",
-        "account_prefix": "",
-        "clean_url": DEFAULT_GEMINI_URL,
-        "source": "generic_app",
-    }
+        if m:
+            prefix = m.group("prefix") or ""
+            return {"origin": "https://gemini.google.com", "account_prefix": prefix, "clean_url": f"https://gemini.google.com{prefix}/app", "source": "existing_tab"}
+    return {"origin": "https://gemini.google.com", "account_prefix": "", "clean_url": DEFAULT_GEMINI_URL, "source": "generic_app"}
 
 
 def prepare_upload_spec(source_path: Path, staging_dir: Path) -> Dict[str, Any]:
     """Prepare a Gemini-compatible upload spec, staging .md/.markdown files as UTF-8 .txt copies."""
-    src = Path(source_path).expanduser().resolve()
-    stg = Path(staging_dir).expanduser().resolve()
+    src, stg = Path(source_path).expanduser().resolve(), Path(staging_dir).expanduser().resolve()
     if not src.is_file() or src.stat().st_size <= 0:
         raise WebRelayUploadError(f"Attachment file missing or empty: {src.name}")
-
     stg.mkdir(parents=True, exist_ok=True)
     if src.suffix.lower() in {".md", ".markdown"}:
-        stem_up = src.stem.upper()
-        if stem_up == "SNAPSHOT" or "code_snapshot" in src.stem.lower():
-            base_name = "agy-code-snapshot"
-        else:
-            cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", src.stem).strip("-")
-            base_name = cleaned or "agy-attachment"
-        candidate_name = f"{base_name}.txt"
-        dest = (stg / candidate_name).resolve()
-        counter = 2
+        base_name = "agy-code-snapshot" if (src.stem.upper() == "SNAPSHOT" or "code_snapshot" in src.stem.lower()) else (re.sub(r"[^A-Za-z0-9._-]+", "-", src.stem).strip("-") or "agy-attachment")
+        dest, counter = (stg / f"{base_name}.txt").resolve(), 2
         while dest.exists():
-            candidate_name = f"{base_name}-{counter}.txt"
-            dest = (stg / candidate_name).resolve()
-            counter += 1
+            dest, counter = (stg / f"{base_name}-{counter}.txt").resolve(), counter + 1
         try:
             dest.relative_to(stg)
         except ValueError as exc:
             raise WebRelayUploadError("Staged upload path escaped staging directory") from exc
-        content = src.read_text(encoding="utf-8", errors="replace")
-        dest.write_text(content, encoding="utf-8")
-        return {
-            "source_path": str(src),
-            "upload_path": str(dest),
-            "display_name": dest.name,
-            "mime_type": "text/plain",
-            "is_temp_copy": True,
-        }
-
-    guessed, _ = mimetypes.guess_type(src.name)
-    mime_type = guessed or "text/plain"
-    return {
-        "source_path": str(src),
-        "upload_path": str(src),
-        "display_name": src.name,
-        "mime_type": mime_type,
-        "is_temp_copy": False,
-    }
+        dest.write_text(src.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+        return {"source_path": str(src), "upload_path": str(dest), "display_name": dest.name, "mime_type": "text/plain", "is_temp_copy": True}
+    return {"source_path": str(src), "upload_path": str(src), "display_name": src.name, "mime_type": mimetypes.guess_type(src.name)[0] or "text/plain", "is_temp_copy": False}
 
 
 _BUNDLE_BINARY_EXTS = frozenset({
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".tiff", ".svg", ".heic", ".avif",
     ".pdf", ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".glb", ".gltf", ".usdc", ".usda",
-    ".bin", ".exe", ".dll", ".so", ".dylib", ".pyc", ".whl", ".mp3", ".mp4", ".wav", ".ogg",
-    ".woff", ".woff2", ".ttf", ".otf",
+    ".bin", ".exe", ".dll", ".so", ".dylib", ".pyc", ".whl", ".mp3", ".mp4", ".wav", ".ogg", ".woff", ".woff2", ".ttf", ".otf",
 })
 _BUNDLE_TEXT_EXTS = frozenset({
     ".txt", ".md", ".markdown", ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
     ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".csv", ".tsv",
     ".xml", ".html", ".htm", ".css", ".scss", ".sh", ".bash", ".zsh", ".sql", ".rs", ".go",
-    ".java", ".kt", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".log", ".diff", ".patch",
-    ".rst", ".tex",
+    ".java", ".kt", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".log", ".diff", ".patch", ".rst", ".tex",
 })
 
 
@@ -1965,30 +1099,19 @@ def _is_text_attachment(path: Path) -> bool:
         return True
     try:
         sample = path.read_bytes()[:4096]
-    except OSError:
-        return False
-    if b"\x00" in sample:
-        return False
-    try:
+        if b"\x00" in sample:
+            return False
         sample.decode("utf-8")
         return True
-    except UnicodeDecodeError:
+    except (OSError, UnicodeDecodeError):
         return False
 
 
-def prepare_upload_specs(
-    file_paths: Sequence[Path],
-    staging_dir: Path,
-    *,
-    skip_missing: bool = True,
-) -> Tuple[List[Dict[str, Any]], int]:
+def prepare_upload_specs(file_paths: Sequence[Path], staging_dir: Path, *, skip_missing: bool = True) -> Tuple[List[Dict[str, Any]], int]:
     """Stage attachments and aggregate multiple text files into a single agy_context_bundle.txt."""
     stg = Path(staging_dir).expanduser().resolve()
     stg.mkdir(parents=True, exist_ok=True)
-    unique_paths: List[Path] = []
-    seen = set()
-    attach_chars = 0
-
+    unique_paths, seen, attach_chars = [], set(), 0
     for raw_p in file_paths:
         if raw_p is None:
             continue
@@ -2000,57 +1123,33 @@ def prepare_upload_specs(
             if skip_missing:
                 continue
             raise WebRelayUploadError(f"Attachment file missing or empty: {resolved.name}")
-        seen.add(key)
-        unique_paths.append(resolved)
+        seen.add(key); unique_paths.append(resolved)
         try:
             attach_chars += len(resolved.read_text(encoding="utf-8", errors="replace"))
         except OSError:
             attach_chars += resolved.stat().st_size
-
     if not unique_paths:
         return [], 0
-
     text_paths = [p for p in unique_paths if _is_text_attachment(p)]
     non_text_paths = [p for p in unique_paths if not _is_text_attachment(p)]
-
     specs: List[Dict[str, Any]] = []
     if len(text_paths) > 1:
         try:
             bundle_path = network_profile.build_single_txt_bundle(text_paths, stg)
-            specs.append({
-                "source_path": str(text_paths[0]),
-                "source_paths": [str(p) for p in text_paths],
-                "upload_path": str(bundle_path),
-                "display_name": bundle_path.name,
-                "mime_type": "text/plain",
-                "is_temp_copy": True,
-                "is_bundle": True,
-            })
+            specs.append({"source_path": str(text_paths[0]), "source_paths": [str(p) for p in text_paths], "upload_path": str(bundle_path), "display_name": bundle_path.name, "mime_type": "text/plain", "is_temp_copy": True, "is_bundle": True})
+            text_paths = []
         except ValueError:
-            for tp in text_paths:
-                specs.append(prepare_upload_spec(tp, stg))
-    else:
-        for tp in text_paths:
-            specs.append(prepare_upload_spec(tp, stg))
-
-    for bp in non_text_paths:
-        specs.append(prepare_upload_spec(bp, stg))
-
+            pass
+    specs.extend(prepare_upload_spec(tp, stg) for tp in (*text_paths, *non_text_paths))
     return specs, attach_chars
 
 
 def cleanup_upload_specs(specs: Sequence[Dict[str, Any]]) -> None:
     """Remove any temporary staged upload copies without modifying original source files."""
     for spec in specs:
-        if not isinstance(spec, dict) or not spec.get("is_temp_copy"):
-            continue
-        raw_path = spec.get("upload_path")
-        if not raw_path:
-            continue
-        try:
-            Path(str(raw_path)).unlink(missing_ok=True)
-        except OSError:
-            pass
+        if isinstance(spec, dict) and spec.get("is_temp_copy") and spec.get("upload_path"):
+            with contextlib.suppress(OSError):
+                Path(str(spec["upload_path"])).unlink(missing_ok=True)
 
 
 def score_file_input(attrs: Dict[str, Any]) -> int:
@@ -2060,41 +1159,26 @@ def score_file_input(attrs: Dict[str, Any]) -> int:
     input_type = str(attrs.get("type") or "file").strip().lower()
     if input_type and input_type != "file":
         return -1
-
-    accept_raw = str(attrs.get("accept") or "").strip().lower()
-    tokens = [tok.strip() for tok in accept_raw.split(",") if tok.strip()]
+    tokens = [tok.strip() for tok in str(attrs.get("accept") or "").strip().lower().split(",") if tok.strip()]
     is_generic = (not tokens) or ("*/*" in tokens)
     has_text = any(tok in _TEXT_OR_DOC_TOKENS or tok.startswith("text/") for tok in tokens)
-    is_image_only = bool(tokens) and not is_generic and not has_text and all(
-        tok.startswith("image/") or tok in _IMAGE_ONLY_TOKENS for tok in tokens
-    )
-    if is_image_only:
+    if tokens and not is_generic and not has_text and all(tok.startswith("image/") or tok in _IMAGE_ONLY_TOKENS for tok in tokens):
         return -1
-
-    score = 10
-    if any(tok in {".txt", "text/plain", "text/*"} for tok in tokens):
-        score += 50
-    elif is_generic:
-        score += 30
+    score = 10 + (50 if any(tok in {".txt", "text/plain", "text/*"} for tok in tokens) else (30 if is_generic else 0))
     if attrs.get("in_composer") or attrs.get("inside_composer"):
         score += 25
-    cls_val = str(attrs.get("class_name") or attrs.get("class") or "")
-    if "hidden-file-input" in cls_val:
+    if "hidden-file-input" in str(attrs.get("class_name") or attrs.get("class") or ""):
         score += 10
-    if attrs.get("multiple"):
-        score += 5
-    return score
+    return score + (5 if attrs.get("multiple") else 0)
 
 
 def choose_file_input(candidates: Sequence[Dict[str, Any]]) -> int:
     """Return index of best compatible file input candidate, or -1 if none qualify."""
-    best_idx = -1
-    best_score = -1
+    best_idx, best_score = -1, -1
     for idx, cand in enumerate(candidates):
         sc = score_file_input(cand)
-        if sc >= 0 and sc > best_score:
-            best_score = sc
-            best_idx = idx
+        if sc > best_score:
+            best_score, best_idx = sc, idx
     return best_idx
 
 
@@ -2104,22 +1188,21 @@ from _bridge_util import _loopback_opener, _playwright_available
 @contextlib.contextmanager
 def _loopback_no_proxy_env() -> Iterator[None]:
     """Ensure 127.0.0.1 and localhost bypass proxy during Playwright CDP connect."""
-    saved: Dict[str, Optional[str]] = {}
-    for key in ("NO_PROXY", "no_proxy"):
-        saved[key] = os.environ.get(key)
-        existing = [p.strip() for p in (saved[key] or "").split(",") if p.strip()]
+    saved = {k: os.environ.get(k) for k in ("NO_PROXY", "no_proxy")}
+    for k, orig in saved.items():
+        existing = [p.strip() for p in (orig or "").split(",") if p.strip()]
         for host in ("127.0.0.1", "localhost"):
             if host not in existing:
                 existing.append(host)
-        os.environ[key] = ",".join(existing)
+        os.environ[k] = ",".join(existing)
     try:
         yield
     finally:
-        for key, orig in saved.items():
+        for k, orig in saved.items():
             if orig is None:
-                os.environ.pop(key, None)
+                os.environ.pop(k, None)
             else:
-                os.environ[key] = orig
+                os.environ[k] = orig
 
 
 def detect_display_env() -> Dict[str, str]:
@@ -2127,30 +1210,20 @@ def detect_display_env() -> Dict[str, str]:
     env = os.environ.copy()
     if not env.get("DISPLAY"):
         x11_dir = Path("/tmp/.X11-unix")
-        x1_socket = x11_dir / "X1"
-        if x1_socket.exists():
+        if (x11_dir / "X1").exists():
             env["DISPLAY"] = ":1"
         elif x11_dir.is_dir():
-            sockets: List[Tuple[int, Path]] = []
             try:
-                for entry in x11_dir.iterdir():
-                    if entry.name.startswith("X") and entry.name[1:].isdigit():
-                        sockets.append((int(entry.name[1:]), entry))
+                sockets = sorted((int(e.name[1:]) for e in x11_dir.iterdir() if e.name.startswith("X") and e.name[1:].isdigit()))
+                if sockets:
+                    env["DISPLAY"] = f":{sockets[0]}"
             except OSError:
-                sockets = []
-            if sockets:
-                sockets.sort(key=lambda item: item[0])
-                env["DISPLAY"] = f":{sockets[0][0]}"
-
+                pass
     if not env.get("XAUTHORITY"):
-        candidates: List[Path] = []
-        if hasattr(os, "getuid"):
-            candidates.append(Path(f"/run/user/{os.getuid()}/gdm/Xauthority"))
-        try:
-            candidates.append(Path.home() / ".Xauthority")
-        except RuntimeError:
-            pass
-        for cand in candidates:
+        cands: List[Path] = [Path(f"/run/user/{os.getuid()}/gdm/Xauthority")] if hasattr(os, "getuid") else []
+        with contextlib.suppress(RuntimeError):
+            cands.append(Path.home() / ".Xauthority")
+        for cand in cands:
             try:
                 if cand.is_file():
                     env["XAUTHORITY"] = str(cand)
@@ -2161,11 +1234,7 @@ def detect_display_env() -> Dict[str, str]:
 
 
 def _ensure_profile_dir(profile_dir: Optional[Union[str, Path]] = None) -> Path:
-    prof = (
-        Path(profile_dir).expanduser().resolve()
-        if profile_dir is not None
-        else DEFAULT_CHROME_PROFILE_DIR.expanduser().resolve()
-    )
+    prof = (Path(profile_dir) if profile_dir is not None else DEFAULT_CHROME_PROFILE_DIR).expanduser().resolve()
     prof.mkdir(parents=True, exist_ok=True)
     os.chmod(prof, 0o700)
     return prof
@@ -2176,15 +1245,9 @@ def _find_chrome_binary() -> str:
         if os.path.isabs(cand):
             if os.path.isfile(cand) and os.access(cand, os.X_OK):
                 return cand
-        else:
-            found = shutil.which(cand)
-            if found:
-                return found
-    raise WebRelayError(
-        "Google Chrome binary not found (checked /opt/google/chrome/chrome and google-chrome in PATH)."
-    )
-
-
+        elif (found := shutil.which(cand)):
+            return found
+    raise WebRelayError("Google Chrome binary not found (checked /opt/google/chrome/chrome and google-chrome in PATH).")
 
 
 def _iter_chrome_processes() -> List[Tuple[int, List[str]]]:
@@ -2194,78 +1257,48 @@ def _iter_chrome_processes() -> List[Tuple[int, List[str]]]:
         for entry in proc_root.iterdir():
             if not entry.name.isdigit():
                 continue
-            pid = int(entry.name)
-            cmdline_path = entry / "cmdline"
             try:
-                raw = cmdline_path.read_bytes()
+                raw = (entry / "cmdline").read_bytes()
             except OSError:
                 continue
-            if not raw:
-                continue
             args = [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
-            if not args:
-                continue
-            exe_name = os.path.basename(args[0]).lower()
-            if "chrome" in exe_name or "chromium" in exe_name:
-                results.append((pid, args))
+            if args and any(tok in os.path.basename(args[0]).lower() for tok in ("chrome", "chromium")):
+                results.append((int(entry.name), args))
         return results
-
-    # macOS / BSD fallback where /proc does not exist
     try:
-        proc = subprocess.run(
-            ["ps", "-ax", "-o", "pid=,command="],
-            capture_output=True,
-            text=True,
-            timeout=3.0,
-            check=False,
-        )
+        proc = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True, timeout=3.0, check=False)
         if proc.returncode != 0:
             return results
         for line in (proc.stdout or "").splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            parts = stripped.split(None, 1)
+            parts = line.strip().split(None, 1)
             if len(parts) != 2 or not parts[0].isdigit():
                 continue
-            pid = int(parts[0])
-            cmd_str = parts[1].strip()
             try:
-                args = shlex.split(cmd_str)
+                args = shlex.split(parts[1].strip())
             except ValueError:
-                args = cmd_str.split()
-            if not args:
-                continue
-            exe_name = os.path.basename(args[0]).lower()
-            if "chrome" in exe_name or "chromium" in exe_name:
-                results.append((pid, args))
+                args = parts[1].strip().split()
+            if args and any(tok in os.path.basename(args[0]).lower() for tok in ("chrome", "chromium")):
+                results.append((int(parts[0]), args))
     except Exception:
         return results
     return results
 
 
-def _find_dedicated_chrome_pids(
-    profile_dir: Path,
-    port: Optional[int] = None,
-    root_only: bool = False,
-) -> List[int]:
+def _find_dedicated_chrome_pids(profile_dir: Path, port: Optional[int] = None, root_only: bool = False) -> List[int]:
     target_prof = str(profile_dir.expanduser().resolve())
     matched: List[int] = []
     for pid, args in _iter_chrome_processes():
         if root_only and any(a.startswith("--type=") for a in args):
             continue
-        arg_profile: Optional[str] = None
-        arg_port: Optional[int] = None
+        arg_profile, arg_port = None, None
         for idx, arg in enumerate(args):
             if arg.startswith("--user-data-dir="):
                 arg_profile = arg.split("=", 1)[1]
             elif arg == "--user-data-dir" and idx + 1 < len(args):
                 arg_profile = args[idx + 1]
             elif arg.startswith("--remote-debugging-port="):
-                try:
+                with contextlib.suppress(ValueError):
                     arg_port = int(arg.split("=", 1)[1])
-                except ValueError:
-                    pass
         if not arg_profile:
             continue
         try:
@@ -2274,9 +1307,8 @@ def _find_dedicated_chrome_pids(
             norm_arg_prof = arg_profile
         if norm_arg_prof != target_prof:
             continue
-        if port is not None and not any(a.startswith("--type=") for a in args):
-            if arg_port is not None and arg_port != port:
-                continue
+        if port is not None and not any(a.startswith("--type=") for a in args) and arg_port is not None and arg_port != port:
+            continue
         matched.append(pid)
     return sorted(matched)
 
@@ -2284,405 +1316,159 @@ def _find_dedicated_chrome_pids(
 from _bridge_util import _is_flock_held, _pid_alive
 
 
-def browser_start(
-    port: int = DEFAULT_CDP_PORT,
-    profile_dir: Optional[Union[str, Path]] = None,
-    url: str = DEFAULT_GEMINI_URL,
-    headless: bool = False,
-) -> Dict[str, Any]:
+def browser_start(port: int = DEFAULT_CDP_PORT, profile_dir: Optional[Union[str, Path]] = None, url: str = DEFAULT_GEMINI_URL, headless: bool = False) -> Dict[str, Any]:
     """Launch isolated Google Chrome detached on 127.0.0.1:<port> or reuse idempotently."""
     prof = _ensure_profile_dir(profile_dir)
     cdp_url = f"http://127.0.0.1:{int(port)}"
-    existing_version = _fetch_cdp_version(cdp_url, timeout=1.5)
-    if existing_version is not None:
+    if (existing_version := _fetch_cdp_version(cdp_url, timeout=1.5)) is not None:
         pids = _find_dedicated_chrome_pids(prof, port=port, root_only=True)
-        return {
-            "status": "OK",
-            "command": "browser_start",
-            "action": "reused",
-            "already_running": True,
-            "pid": pids[0] if pids else None,
-            "cdp_url": cdp_url,
-            "port": int(port),
-            "profile_dir": str(prof),
-            "headless": headless,
-            "version": existing_version,
-        }
-
-    chrome_bin = _find_chrome_binary()
-    env = detect_display_env()
+        return {"status": "OK", "command": "browser_start", "action": "reused", "already_running": True, "pid": pids[0] if pids else None, "cdp_url": cdp_url, "port": int(port), "profile_dir": str(prof), "headless": headless, "version": existing_version}
+    chrome_bin, env = _find_chrome_binary(), detect_display_env()
     if sys.platform != "darwin" and not headless and not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
-        raise WebRelayError(
-            "No DISPLAY or WAYLAND_DISPLAY detected (and /tmp/.X11-unix/X* absent). "
-            "Pass --headless or start an X11 desktop session first."
-        )
-
-    base_flags = [
-        f"--remote-debugging-port={int(port)}",
-        "--remote-debugging-address=127.0.0.1",
-        f"--user-data-dir={prof}",
-        "--no-first-run",
-        "--no-default-browser-check",
-    ]
+        raise WebRelayError("No DISPLAY or WAYLAND_DISPLAY detected (and /tmp/.X11-unix/X* absent). Pass --headless or start an X11 desktop session first.")
+    base_flags = [f"--remote-debugging-port={int(port)}", "--remote-debugging-address=127.0.0.1", f"--user-data-dir={prof}", "--no-first-run", "--no-default-browser-check"]
     if headless:
         base_flags.append("--headless=new")
-    cmd = [chrome_bin, *network_profile.build_chromium_launch_args(base_flags, env=env)]
-    if url:
-        cmd.append(url)
-
+    cmd = [chrome_bin, *network_profile.build_chromium_launch_args(base_flags, env=env)] + ([url] if url else [])
     log_path = prof / "chrome_cdp.log"
     with open(log_path, "ab") as log_fh:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            env=env,
-            start_new_session=True,
-            close_fds=True,
-        )
-
-    deadline = time.monotonic() + 8.0
-    version_info: Optional[Dict[str, Any]] = None
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT, env=env, start_new_session=True, close_fds=True)
+    deadline, version_info = time.monotonic() + 8.0, None
     while time.monotonic() < deadline:
-        version_info = _fetch_cdp_version(cdp_url, timeout=1.0)
-        if version_info is not None:
+        if (version_info := _fetch_cdp_version(cdp_url, timeout=1.0)) is not None:
             break
-        rc = proc.poll()
-        if rc is not None:
+        if (rc := proc.poll()) is not None:
             tail = ""
-            try:
+            with contextlib.suppress(OSError):
                 tail = log_path.read_text(encoding="utf-8", errors="replace")[-500:].strip()
-            except OSError:
-                pass
-            raise WebRelayError(
-                f"Chrome exited prematurely (code {rc}) before CDP opened on {cdp_url}: {tail}"
-            )
+            raise WebRelayError(f"Chrome exited prematurely (code {rc}) before CDP opened on {cdp_url}: {tail}")
         time.sleep(0.25)
-
     if version_info is None:
-        raise WebRelayError(
-            f"Timed out after 8s waiting for Chrome CDP endpoint at {cdp_url} (see {log_path})."
-        )
-
-    return {
-        "status": "OK",
-        "command": "browser_start",
-        "action": "started",
-        "already_running": False,
-        "pid": proc.pid,
-        "cdp_url": cdp_url,
-        "port": int(port),
-        "profile_dir": str(prof),
-        "headless": headless,
-        "display": env.get("DISPLAY"),
-        "version": version_info,
-    }
+        raise WebRelayError(f"Timed out after 8s waiting for Chrome CDP endpoint at {cdp_url} (see {log_path}).")
+    return {"status": "OK", "command": "browser_start", "action": "started", "already_running": False, "pid": proc.pid, "cdp_url": cdp_url, "port": int(port), "profile_dir": str(prof), "headless": headless, "display": env.get("DISPLAY"), "version": version_info}
 
 
-def browser_stop(
-    port: int = DEFAULT_CDP_PORT,
-    profile_dir: Optional[Union[str, Path]] = None,
-) -> Dict[str, Any]:
+def browser_stop(port: int = DEFAULT_CDP_PORT, profile_dir: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
     """Terminate ONLY the dedicated agy-gemini-bridge Chrome profile process."""
-    prof = (
-        Path(profile_dir).expanduser().resolve()
-        if profile_dir is not None
-        else DEFAULT_CHROME_PROFILE_DIR.expanduser().resolve()
-    )
-    main_chrome_profile = (Path.home() / ".config" / "google-chrome").resolve()
-    if prof == main_chrome_profile:
+    prof = (Path(profile_dir) if profile_dir is not None else DEFAULT_CHROME_PROFILE_DIR).expanduser().resolve()
+    if prof == (Path.home() / ".config" / "google-chrome").resolve():
         raise WebRelayError("Refusing to stop user's main Chrome profile (~/.config/google-chrome).")
-
-    root_pids = _find_dedicated_chrome_pids(prof, port=port, root_only=True)
-    all_pids = _find_dedicated_chrome_pids(prof, port=None, root_only=False)
-    target_pids = root_pids or all_pids
+    target_pids = _find_dedicated_chrome_pids(prof, port=port, root_only=True) or _find_dedicated_chrome_pids(prof, port=None, root_only=False)
     if not target_pids:
-        return {
-            "status": "OK",
-            "command": "browser_stop",
-            "was_running": False,
-            "stopped_pids": [],
-            "port": int(port),
-            "profile_dir": str(prof),
-        }
-
+        return {"status": "OK", "command": "browser_stop", "was_running": False, "stopped_pids": [], "port": int(port), "profile_dir": str(prof)}
     stopped: List[int] = []
     for pid in target_pids:
-        try:
+        with contextlib.suppress(ProcessLookupError):
             os.kill(pid, signal.SIGTERM)
             stopped.append(pid)
-        except ProcessLookupError:
-            continue
-
     deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        remaining = _find_dedicated_chrome_pids(prof, port=None, root_only=False)
-        if not remaining:
-            break
+    while time.monotonic() < deadline and _find_dedicated_chrome_pids(prof, port=None, root_only=False):
         time.sleep(0.2)
-
-    remaining = _find_dedicated_chrome_pids(prof, port=None, root_only=False)
-    for pid in remaining:
-        try:
+    for pid in _find_dedicated_chrome_pids(prof, port=None, root_only=False):
+        with contextlib.suppress(ProcessLookupError):
             os.kill(pid, signal.SIGKILL)
             if pid not in stopped:
                 stopped.append(pid)
-        except ProcessLookupError:
-            continue
+    return {"status": "OK", "command": "browser_stop", "was_running": True, "stopped_pids": sorted(stopped), "port": int(port), "profile_dir": str(prof)}
 
-    return {
-        "status": "OK",
-        "command": "browser_stop",
-        "was_running": True,
-        "stopped_pids": sorted(stopped),
-        "port": int(port),
-        "profile_dir": str(prof),
-    }
+
+def _pw_any_visible(page: Any, selectors: Sequence[str], timeout_ms: int = 300) -> Optional[str]:
+    for sel in selectors:
+        try:
+            if page.locator(sel).first.is_visible(timeout=timeout_ms) is True:
+                return sel
+        except Exception:
+            continue
+    return None
 
 
 def _check_auth_or_captcha(page: Any) -> Optional[str]:
     """Return diagnostic reason if page shows login redirect or anti-bot gate, else None."""
     raw_url = getattr(page, "url", None)
     url = raw_url if isinstance(raw_url, str) else ""
-    lower_url = url.lower()
-    if any(tok in lower_url for tok in ("accounts.google.com", "/servicelogin", "/signin", "sorry/index")):
+    if any(tok in url.lower() for tok in ("accounts.google.com", "/servicelogin", "/signin", "sorry/index")):
         return f"redirected_to_auth:{url}"
-
-    auth_selectors = (
-        'input[type="password"]',
-        'iframe[src*="recaptcha"]',
-        'iframe[src*="turnstile"]',
-        ".g-recaptcha",
-        "#captcha-form",
-    )
-    for sel in auth_selectors:
-        try:
-            loc = page.locator(sel).first
-            if loc.is_visible(timeout=300) is True:
-                return f"auth_or_captcha_selector:{sel}"
-        except Exception:
-            continue
-
-    signin_selectors = (
-        'a[href*="accounts.google.com"]',
-        'button:has-text("Sign in")',
-        'a:has-text("Sign in")',
-        'button:has-text("登录")',
-        'a:has-text("登录")',
-    )
-    editor_visible = False
-    for sel in ('rich-textarea div[contenteditable="true"]', 'div[contenteditable="true"][role="textbox"]'):
-        try:
-            if page.locator(sel).first.is_visible(timeout=300) is True:
-                editor_visible = True
-                break
-        except Exception:
-            continue
-    if not editor_visible:
-        for sel in signin_selectors:
-            try:
-                if page.locator(sel).first.is_visible(timeout=300) is True:
-                    return f"signin_button_visible:{sel}"
-            except Exception:
-                continue
+    if (hit := _pw_any_visible(page, ('input[type="password"]', 'iframe[src*="recaptcha"]', 'iframe[src*="turnstile"]', ".g-recaptcha", "#captcha-form"))):
+        return f"auth_or_captcha_selector:{hit}"
+    if not _pw_any_visible(page, ('rich-textarea div[contenteditable="true"]', 'div[contenteditable="true"][role="textbox"]')):
+        if (shit := _pw_any_visible(page, ('a[href*="accounts.google.com"]', 'button:has-text("Sign in")', 'a:has-text("Sign in")', 'button:has-text("登录")', 'a:has-text("登录")'))):
+            return f"signin_button_visible:{shit}"
     return None
 
 
-def browser_status(
-    cdp_url: str = DEFAULT_CDP_URL,
-    profile_dir: Optional[Union[str, Path]] = None,
-    active_port_file: Optional[Path] = None,
-) -> Dict[str, Any]:
+def browser_status(cdp_url: str = DEFAULT_CDP_URL, profile_dir: Optional[Union[str, Path]] = None, active_port_file: Optional[Path] = None) -> Dict[str, Any]:
     """Inspect CDP endpoint, DevToolsActivePort, browser-harness, and Gemini status without hanging."""
-    prof = (
-        Path(profile_dir).expanduser().resolve()
-        if profile_dir is not None
-        else DEFAULT_CHROME_PROFILE_DIR.expanduser().resolve()
-    )
+    prof = (Path(profile_dir) if profile_dir is not None else DEFAULT_CHROME_PROFILE_DIR).expanduser().resolve()
     host_dtp = _resolve_active_port_file(active_port_file)
-    existing_chrome, cdp_version = _discover_cdp_endpoint_with_version(
-        cdp_url=cdp_url,
-        active_port_file=host_dtp,
-        timeout=DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS,
-    )
+    existing_chrome, cdp_version = _discover_cdp_endpoint_with_version(cdp_url=cdp_url, active_port_file=host_dtp, timeout=DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS)
     cdp_reachable = bool(cdp_version is not None or existing_chrome.get("reachable"))
     harness_bin = _resolve_browser_harness_bin()
     harness = harness_bin or BROWSER_HARNESS_PATH.expanduser()
-    harness_exists = harness.exists()
-    harness_exec = harness.is_file() and os.access(harness, os.X_OK)
-    harness_status = get_browser_harness_status(require_existing_daemon=False)
-    pw_avail = _playwright_available()
+    harness_exists, harness_exec = harness.exists(), harness.is_file() and os.access(harness, os.X_OK)
+    harness_status, pw_avail = get_browser_harness_status(require_existing_daemon=False), _playwright_available()
     dedicated_pids = _find_dedicated_chrome_pids(prof, root_only=True)
-
-    gemini_logged_in = False
-    login_required = False
-    gemini_login_checked = False
+    gemini_logged_in = login_required = gemini_login_checked = False
     check_error: Optional[str] = None
 
-    # Only run Playwright page probe when HTTP /json/version is 200 OK (dedicated Chrome or explicit 9222).
-    # Never open a short-timeout WebSocket probe on Chrome 147+ default profile (would trigger & abandon Allow popup).
     if existing_chrome.get("state") == "http_ok" and cdp_version is not None and pw_avail:
         try:
             from playwright.sync_api import sync_playwright
-
-            with _loopback_no_proxy_env():
-                with sync_playwright() as pw:
-                    browser = pw.chromium.connect_over_cdp(cdp_url, timeout=2000)
+            with _loopback_no_proxy_env(), sync_playwright() as pw:
+                browser = pw.chromium.connect_over_cdp(cdp_url, timeout=2000)
+                try:
+                    page = (browser.contexts[0] if browser.contexts else browser.new_context()).new_page()
                     try:
-                        context = browser.contexts[0] if browser.contexts else browser.new_context()
-                        page = context.new_page()
-                        try:
-                            page.goto(DEFAULT_GEMINI_URL, wait_until="domcontentloaded", timeout=15000)
-                            auth_reason = _check_auth_or_captcha(page)
-                            if auth_reason:
-                                login_required = True
-                                gemini_logged_in = False
-                                gemini_login_checked = True
-                                check_error = auth_reason
-                            else:
-                                editor_found = False
-                                for sel in (
-                                    'rich-textarea div[contenteditable="true"]',
-                                    'div[contenteditable="true"][role="textbox"]',
-                                    'div[contenteditable="true"]',
-                                    "textarea",
-                                ):
-                                    try:
-                                        page.locator(sel).first.wait_for(state="visible", timeout=4000)
-                                        editor_found = True
-                                        break
-                                    except Exception:
-                                        continue
-                                gemini_logged_in = editor_found
-                                login_required = not editor_found
-                                gemini_login_checked = True
-                        finally:
-                            try:
-                                page.close()
-                            except Exception:
-                                pass
+                        page.goto(DEFAULT_GEMINI_URL, wait_until="domcontentloaded", timeout=15000)
+                        if (auth_reason := _check_auth_or_captcha(page)):
+                            login_required, gemini_logged_in, gemini_login_checked, check_error = True, False, True, auth_reason
+                        else:
+                            editor_found = False
+                            for sel in ('rich-textarea div[contenteditable="true"]', 'div[contenteditable="true"][role="textbox"]', 'div[contenteditable="true"]', "textarea"):
+                                try:
+                                    page.locator(sel).first.wait_for(state="visible", timeout=4000); editor_found = True; break
+                                except Exception:
+                                    continue
+                            gemini_logged_in, login_required, gemini_login_checked = editor_found, not editor_found, True
                     finally:
-                        try:
-                            browser.close()
-                        except Exception:
-                            pass
+                        with contextlib.suppress(Exception): page.close()
+                finally:
+                    with contextlib.suppress(Exception): browser.close()
         except Exception as exc:
             check_error = redact_ws_url(str(exc))
 
-    if gemini_login_checked:
-        gemini_login_state = "logged_in" if gemini_logged_in else "login_required"
-    else:
-        gemini_login_state = "unprobed_existing_chrome"
-
+    gemini_login_state = ("logged_in" if gemini_logged_in else "login_required") if gemini_login_checked else "unprobed_existing_chrome"
     ego_bin = _resolve_ego_browser_bin()
-    ego_exists = bool(ego_bin and ego_bin.exists())
-    ego_exec = bool(ego_bin and ego_bin.is_file() and os.access(ego_bin, os.X_OK))
-
-    ready_for_relay = bool(
-        harness_status.get("ready_for_relay")
-        if "ready_for_relay" in harness_status
-        else harness_status.get("browser_ready")
-    )
-    harness_installed = bool(harness_status.get("installed"))
-    authorization_required = bool(
-        not ready_for_relay
-        and (
-            existing_chrome.get("state") == "permission_blocked"
-            or harness_status.get("permission_blocked")
-            or (
-                harness_installed
-                and existing_chrome.get("state") == "ws_available"
-                and not harness_status.get("browser_ready")
-            )
-        )
-    )
+    ego_exists, ego_exec = bool(ego_bin and ego_bin.exists()), bool(ego_bin and ego_bin.is_file() and os.access(ego_bin, os.X_OK))
+    ready_for_relay = bool(harness_status.get("ready_for_relay") if "ready_for_relay" in harness_status else harness_status.get("browser_ready"))
+    authorization_required = bool(not ready_for_relay and (existing_chrome.get("state") == "permission_blocked" or harness_status.get("permission_blocked") or (harness_status.get("installed") and existing_chrome.get("state") == "ws_available" and not harness_status.get("browser_ready"))))
 
     if authorization_required:
-        recommended_action = "Run: agy-bridge browser connect --wait-allow 60"
-        next_action = recommended_action
+        next_action = recommended_action = "Run: agy-bridge browser connect --wait-allow 60"
     elif ready_for_relay:
-        recommended_action = (
-            "Ready for automated relay (existing Chrome): "
-            "agy-bridge relay --task-id <taskId> --mode auto "
-            "(or agy-bridge run \"Smoke\" --reuse-existing --no-launch)"
-        )
-        next_action = recommended_action
+        next_action = recommended_action = 'Ready for automated relay (existing Chrome): agy-bridge relay --task-id <taskId> --mode auto (or agy-bridge run "Smoke" --reuse-existing --no-launch)'
     elif not cdp_reachable:
-        next_action = (
-            "Run: agy-bridge browser start (or use --mode ego-browser)"
-            if ego_exec
-            else "Run: agy-bridge browser start"
-        )
-        if harness_status.get("needs_connect"):
-            recommended_action = "Run: agy-bridge browser connect --wait-allow 60"
-        elif ego_exec:
-            recommended_action = (
-                "Ready via Ego Lite: agy-bridge relay --task-id <taskId> --mode auto "
-                "(or --mode ego-browser); or run agy-bridge browser start for Chrome CDP"
-            )
-        else:
-            recommended_action = next_action
+        next_action = "Run: agy-bridge browser start (or use --mode ego-browser)" if ego_exec else "Run: agy-bridge browser start"
+        recommended_action = "Run: agy-bridge browser connect --wait-allow 60" if harness_status.get("needs_connect") else ("Ready via Ego Lite: agy-bridge relay --task-id <taskId> --mode auto (or --mode ego-browser); or run agy-bridge browser start for Chrome CDP" if ego_exec else next_action)
     elif not pw_avail:
-        next_action = "Install python playwright (`pip install playwright`) or use: agy-bridge relay --mode bundle"
-        recommended_action = next_action
-    elif existing_chrome.get("state") == "ws_available" and not harness_installed:
-        next_action = (
-            "Existing Chrome DevToolsActivePort detected (Playwright CDP mode): "
-            "run `agy-bridge run \"Hello\" --reuse-existing` (click Allow in Chrome when prompted), "
-            "or run `agy-bridge browser start` for an isolated :9222 Chrome profile"
-        )
-        recommended_action = next_action
+        next_action = recommended_action = "Install python playwright (`pip install playwright`) or use: agy-bridge relay --mode bundle"
+    elif existing_chrome.get("state") == "ws_available" and not harness_status.get("installed"):
+        next_action = recommended_action = 'Existing Chrome DevToolsActivePort detected (Playwright CDP mode): run `agy-bridge run "Hello" --reuse-existing` (click Allow in Chrome when prompted), or run `agy-bridge browser start` for an isolated :9222 Chrome profile'
     elif login_required or not gemini_logged_in:
-        next_action = (
-            "Log into https://gemini.google.com/app once in the dedicated Chrome window "
-            "(~/.config/agy-gemini-bridge/chrome-profile)"
-        )
-        recommended_action = next_action
+        next_action = recommended_action = "Log into https://gemini.google.com/app once in the dedicated Chrome window (~/.config/agy-gemini-bridge/chrome-profile)"
     else:
-        next_action = "Ready for automated relay: agy-bridge relay --task-id <taskId> --mode cdp"
-        recommended_action = next_action
+        next_action = recommended_action = "Ready for automated relay: agy-bridge relay --task-id <taskId> --mode cdp"
 
     return {
-        "status": "OK",
-        "command": "browser_status",
-        "cdp_url": cdp_url,
-        "cdp_reachable": cdp_reachable,
-        "cdp_version": cdp_version,
-        "profile_dir": str(prof),
-        "dedicated_pids": dedicated_pids,
-        "host_devtools_active_port": {
-            "path": str(host_dtp),
-            "exists": host_dtp.exists(),
-        },
-        "existing_chrome": {
-            "state": existing_chrome.get("state"),
-            "reachable": existing_chrome.get("reachable"),
-            "redacted_ws_url": existing_chrome.get("redacted_ws_url"),
-            "source": existing_chrome.get("source"),
-            "port": existing_chrome.get("port"),
-            "detail": existing_chrome.get("detail"),
-        },
-        "browser_harness": {
-            "path": str(harness),
-            "exists": harness_exists,
-            "executable": harness_exec,
-        },
+        "status": "OK", "command": "browser_status", "cdp_url": cdp_url, "cdp_reachable": cdp_reachable, "cdp_version": cdp_version,
+        "profile_dir": str(prof), "dedicated_pids": dedicated_pids,
+        "host_devtools_active_port": {"path": str(host_dtp), "exists": host_dtp.exists()},
+        "existing_chrome": {k: existing_chrome.get(k) for k in ("state", "reachable", "redacted_ws_url", "source", "port", "detail")},
+        "browser_harness": {"path": str(harness), "exists": harness_exists, "executable": harness_exec},
         "browser_harness_status": harness_status,
-        "ego_browser": {
-            "path": str(ego_bin or EGO_BROWSER_PATH),
-            "exists": ego_exists,
-            "executable": ego_exec,
-        },
-        "playwright_available": pw_avail,
-        "gemini_logged_in": gemini_logged_in,
-        "gemini_login_checked": gemini_login_checked,
-        "gemini_login_state": gemini_login_state,
-        "login_required": login_required,
-        "authorization_required": authorization_required,
-        "check_error": check_error,
-        "next_action": next_action,
-        "recommended_action": recommended_action,
+        "ego_browser": {"path": str(ego_bin or EGO_BROWSER_PATH), "exists": ego_exists, "executable": ego_exec},
+        "playwright_available": pw_avail, "gemini_logged_in": gemini_logged_in, "gemini_login_checked": gemini_login_checked,
+        "gemini_login_state": gemini_login_state, "login_required": login_required, "authorization_required": authorization_required,
+        "check_error": check_error, "next_action": next_action, "recommended_action": recommended_action,
     }
 
 
@@ -2732,87 +1518,58 @@ _MODE_PILL_TEXT_RE = re.compile(
 _MODEL_SELECT_DIAG_LOCAL = threading.local()
 
 
-def _select_gemini_model(
-    page: Any,
-    requested_model: str,
-    thinking: str = "",
-) -> Tuple[str, bool]:
+def _pw_is_visible(loc: Any, timeout_ms: int = 200) -> bool:
+    try:
+        return loc.is_visible(timeout=timeout_ms) is True
+    except Exception:
+        return False
+
+
+def _pw_read_text(loc: Any) -> str:
+    try:
+        raw = loc.inner_text()
+        return raw.strip() if isinstance(raw, str) else ""
+    except Exception:
+        return ""
+
+
+def _pw_escape(page: Any) -> None:
+    with contextlib.suppress(Exception):
+        page.keyboard.press("Escape")
+
+
+def _select_gemini_model(page: Any, requested_model: str, thinking: str = "") -> Tuple[str, bool]:
     """Attempt model selection with overlay polling, 2x primary retry, and post-Escape verify."""
     candidates = _build_model_candidates(requested_model)
-    switcher_selectors = (
-        'button[data-test-id="bard-mode-menu-button"]',
-        "bard-mode-switcher button",
-        '[data-test-id*="model-selector"] button',
-        'button[aria-label*="mode" i]',
-        'button[aria-label*="model" i]',
-    )
-    menu_item_selectors = (
-        'gem-menu-item[role="menuitemradio"]',
-        '[role="menuitemradio"]',
-        '[role="menuitem"]',
-        '[role="option"]',
-        "button.mat-mdc-menu-item",
-        ".cdk-overlay-pane button",
-    )
+    switcher_sel = ('button[data-test-id="bard-mode-menu-button"]', "bard-mode-switcher button", '[data-test-id*="model-selector"] button', 'button[aria-label*="mode" i]', 'button[aria-label*="model" i]')
+    menu_item_sel = ('gem-menu-item[role="menuitemradio"]', '[role="menuitemradio"]', '[role="menuitem"]', '[role="option"]', "button.mat-mdc-menu-item", ".cdk-overlay-pane button")
 
     def _find_switcher() -> Tuple[Any, str]:
-        for sel in switcher_selectors:
-            loc = page.locator(sel).first
-            try:
-                if loc.is_visible(timeout=800) is True:
-                    raw_lbl = loc.inner_text()
-                    return loc, (raw_lbl.strip() if isinstance(raw_lbl, str) else "")
-            except Exception:
-                continue
-        try:
+        for sel in switcher_sel:
+            if _pw_is_visible(loc := page.locator(sel).first, 800):
+                return loc, _pw_read_text(loc)
+        with contextlib.suppress(Exception):
             btns = page.locator("button")
-            cnt = btns.count()
-            if isinstance(cnt, int) and cnt > 0:
+            if isinstance(cnt := btns.count(), int) and cnt > 0:
                 for bidx in range(min(cnt, 40)):
                     b = btns.nth(bidx)
-                    try:
-                        if b.is_visible(timeout=150) is not True:
-                            continue
-                        raw_lbl = b.inner_text()
-                        if isinstance(raw_lbl, str) and _MODE_PILL_TEXT_RE.search(raw_lbl.strip()):
-                            return b, raw_lbl.strip()
-                    except Exception:
-                        continue
-        except Exception:
-            # SAFETY: Playwright fallback button scan is best-effort
-            return None, ""
+                    if _pw_is_visible(b, 150) and _MODE_PILL_TEXT_RE.search(lbl := _pw_read_text(b)):
+                        return b, lbl
         return None, ""
-
-    def _read_pill(loc: Any) -> str:
-        try:
-            raw_lbl = loc.inner_text()
-            return raw_lbl.strip() if isinstance(raw_lbl, str) else ""
-        except Exception:
-            return ""
 
     def _is_disabled(item: Any) -> bool:
         try:
             if item.is_disabled() is True:
                 return True
+            return str(item.get_attribute("aria-disabled") or "").strip().lower() == "true" or "mat-mdc-menu-item-disabled" in str(item.get_attribute("class") or "")
         except Exception:
-            # SAFETY: mock or transient Playwright locator may not support is_disabled
             return False
-        try:
-            if str(item.get_attribute("aria-disabled") or "").strip().lower() == "true":
-                return True
-            if "mat-mdc-menu-item-disabled" in str(item.get_attribute("class") or ""):
-                return True
-        except Exception:
-            # SAFETY: transient Playwright attribute probe failure treated as enabled
-            return False
-        return False
 
-    def _poll_visible_items(max_wait_s: float = 2.0, step_s: float = 0.15) -> List[Tuple[Any, str, bool]]:
+    def _poll_visible_items(max_wait_s: float = 2.0) -> List[Tuple[Any, str, bool]]:
         dl = time.monotonic() + max_wait_s
         while True:
-            found: List[Tuple[Any, str, bool]] = []
-            seen_txt: set = set()
-            for msel in menu_item_selectors:
+            found, seen = [], set()
+            for msel in menu_item_sel:
                 locs = page.locator(msel)
                 try:
                     cnt = locs.count()
@@ -2822,29 +1579,17 @@ def _select_gemini_model(
                     continue
                 for idx in range(cnt):
                     item = locs.nth(idx)
-                    try:
-                        if item.is_visible(timeout=200) is not True:
-                            continue
-                        txt = item.inner_text()
-                        if not isinstance(txt, str) or not txt.strip():
-                            continue
-                        norm_txt = txt.strip()
-                        if norm_txt in seen_txt:
-                            continue
-                        seen_txt.add(norm_txt)
-                        found.append((item, norm_txt, _is_disabled(item)))
-                    except Exception:
-                        continue
+                    if _pw_is_visible(item, 200) and (txt := _pw_read_text(item)) and txt not in seen:
+                        seen.add(txt)
+                        found.append((item, txt, _is_disabled(item)))
             if found or time.monotonic() >= dl:
                 return found
-            time.sleep(step_s)
+            time.sleep(0.15)
 
     def _click_candidate(items: List[Tuple[Any, str, bool]], cand: str) -> bool:
         for allow_bare in (False, True):
             for item, norm_txt, disabled in items:
-                if disabled:
-                    continue
-                if _model_matches_label(norm_txt, cand, allow_bare=allow_bare):
+                if not disabled and _model_matches_label(norm_txt, cand, allow_bare=allow_bare):
                     try:
                         item.click()
                         return True
@@ -2857,148 +1602,90 @@ def _select_gemini_model(
         return (requested_model or "default", False) if requested_model == "default" else ("default", True)
 
     primary = candidates[0] if candidates else (requested_model or "default")
-    model_already_ok = bool(candidates and current_label and _model_matches_label(current_label, primary))
-    selected_model = primary if model_already_ok else (current_label or "default")
-    fallback_used = False
-    picker_items_seen: List[str] = []
-    model_select_attempts = 0
-    pill_after_model = current_label
-    clicked_thinking = False
+    model_ok = bool(candidates and current_label and _model_matches_label(current_label, primary))
+    selected_model = primary if model_ok else (current_label or "default")
+    fallback_used, picker_items_seen, model_select_attempts = False, [], 0
+    pill_after_model, clicked_thinking = current_label, False
     _MODEL_SELECT_DIAG_LOCAL.last_diag = {}
 
-    if not model_already_ok and candidates:
-        primary_selected = False
-        last_items: List[Tuple[Any, str, bool]] = []
+    if not model_ok and candidates:
+        primary_selected, last_items = False, []
         for try_round in range(2):
             model_select_attempts += 1
             if try_round > 0:
-                try:
-                    page.keyboard.press("Escape")
-                except Exception as esc_exc:
-                    # SAFETY: Escape dismiss before retry is best-effort
-                    del esc_exc
+                _pw_escape(page)
                 time.sleep(0.15)
             try:
                 switcher.click()
             except Exception:
                 continue
-            last_items = _poll_visible_items(max_wait_s=2.0, step_s=0.15)
-            if last_items:
+            if last_items := _poll_visible_items(2.0):
                 picker_items_seen = [txt for _, txt, _ in last_items[:12]]
             if _click_candidate(last_items, primary):
                 time.sleep(0.2)
-                pill_after = _read_pill(switcher)
+                pill_after = _pw_read_text(switcher)
                 if (not pill_after) or _model_matches_label(pill_after, primary) or pill_after.lower() in ("auto", "default"):
-                    selected_model = primary
-                    pill_after_model = pill_after or primary
-                    primary_selected = True
+                    selected_model, pill_after_model, primary_selected = primary, (pill_after or primary), True
                     break
         if not primary_selected and last_items:
-            primary_disabled = any(
-                disabled and _model_matches_label(txt, primary) for _, txt, disabled in last_items
-            )
-            primary_present = any(_model_matches_label(txt, primary) for _, txt, _ in last_items)
-            if (not primary_present) or primary_disabled:
+            if not any(_model_matches_label(t, primary) for _, t, _ in last_items) or any(d and _model_matches_label(t, primary) for _, t, d in last_items):
                 for cand in candidates[1:]:
                     if _click_candidate(last_items, cand):
-                        selected_model = cand
-                        fallback_used = cand.lower() != primary.lower()
-                        pill_after_model = _read_pill(switcher) or cand
-                        primary_selected = True
+                        selected_model, fallback_used, primary_selected = cand, cand.lower() != primary.lower(), True
+                        pill_after_model = _pw_read_text(switcher) or cand
                         break
         if not primary_selected:
             fallback_used = True
 
-    thinking_candidates = _build_thinking_candidates(thinking)
-    if thinking_candidates:
-        try:
-            sub_locs = page.locator('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item')
+    if thinking_candidates := _build_thinking_candidates(thinking):
+        with contextlib.suppress(Exception):
+            sub_sel = '.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item'
+            sub_locs = page.locator(sub_sel)
             sub_cnt = sub_locs.count()
-            has_vis_sub = False
-            if isinstance(sub_cnt, int) and sub_cnt > 0:
-                for idx in range(sub_cnt):
-                    try:
-                        if sub_locs.nth(idx).is_visible(timeout=150) is True and "thinking" in (sub_locs.nth(idx).inner_text() or "").lower():
-                            has_vis_sub = True
-                            break
-                    except Exception:
-                        continue
-            if not has_vis_sub:
-                try:
+            if not (isinstance(sub_cnt, int) and any(_pw_is_visible(sub_locs.nth(i), 150) and "thinking" in _pw_read_text(sub_locs.nth(i)).lower() for i in range(max(0, sub_cnt)))):
+                with contextlib.suppress(Exception):
                     switcher.click()
-                    _poll_visible_items(max_wait_s=1.2, step_s=0.15)
-                except Exception as open_exc:
-                    # SAFETY: menu reopen before thinking selection is best-effort
-                    del open_exc
-                sub_locs = page.locator('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item')
+                    _poll_visible_items(1.2)
+                sub_locs = page.locator(sub_sel)
                 sub_cnt = sub_locs.count()
-            if isinstance(sub_cnt, int) and sub_cnt > 0:
+            if isinstance(sub_cnt, int):
                 for idx in range(sub_cnt):
                     sub = sub_locs.nth(idx)
-                    try:
-                        if sub.is_visible(timeout=200) is True and "thinking" in (sub.inner_text() or "").lower():
-                            sub.click()
-                            dl_sub = time.monotonic() + 1.2
-                            t_locs = page.locator(
-                                '.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"]'
-                            )
+                    if _pw_is_visible(sub, 200) and "thinking" in _pw_read_text(sub).lower():
+                        sub.click()
+                        dl_sub = time.monotonic() + 1.2
+                        t_locs = page.locator('.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"]')
+                        t_cnt = t_locs.count()
+                        while (not isinstance(t_cnt, int) or t_cnt <= 0) and time.monotonic() < dl_sub:
+                            time.sleep(0.15)
                             t_cnt = t_locs.count()
-                            while (not isinstance(t_cnt, int) or t_cnt <= 0) and time.monotonic() < dl_sub:
-                                time.sleep(0.15)
-                                t_cnt = t_locs.count()
-                            if isinstance(t_cnt, int) and t_cnt > 0:
-                                picked_thinking = False
-                                for cand_think in thinking_candidates:
-                                    for tidx in range(t_cnt):
-                                        titem = t_locs.nth(tidx)
-                                        if _is_disabled(titem):
-                                            continue
-                                        lines = (titem.inner_text() or "").strip().splitlines()
-                                        ttxt = lines[0].strip().lower() if lines else ""
-                                        if ttxt == cand_think:
-                                            titem.click()
-                                            picked_thinking = True
-                                            clicked_thinking = True
-                                            break
-                                    if picked_thinking:
+                        if isinstance(t_cnt, int) and t_cnt > 0:
+                            for cand_think in thinking_candidates:
+                                for tidx in range(t_cnt):
+                                    titem = t_locs.nth(tidx)
+                                    if not _is_disabled(titem) and (lines := _pw_read_text(titem).splitlines()) and lines[0].strip().lower() == cand_think:
+                                        titem.click()
+                                        clicked_thinking = True
                                         break
-                            break
-                    except Exception:
-                        continue
-        except Exception:
-            pass
+                                if clicked_thinking:
+                                    break
+                        break
 
-    try:
-        page.keyboard.press("Escape")
-    except Exception:
-        pass
-
-    post_label = _read_pill(switcher)
-    should_verify_post = bool(
-        post_label
-        and post_label.lower() not in ("auto", "default")
-        and selected_model != "default"
-        and (clicked_thinking or (post_label != current_label) or (post_label != pill_after_model))
-    )
-    if should_verify_post and not _model_matches_label(post_label, selected_model):
-        try:
+    _pw_escape(page)
+    post_label = _pw_read_text(switcher)
+    should_verify = bool(post_label and post_label.lower() not in ("auto", "default") and selected_model != "default" and (clicked_thinking or post_label != current_label or post_label != pill_after_model))
+    if should_verify and not _model_matches_label(post_label, selected_model):
+        with contextlib.suppress(Exception):
             switcher.click()
-            re_items = _poll_visible_items(max_wait_s=1.5, step_s=0.15)
-            if re_items:
+            if re_items := _poll_visible_items(1.5):
                 picker_items_seen = [txt for _, txt, _ in re_items[:12]]
             model_select_attempts += 1
             _click_candidate(re_items, selected_model)
             time.sleep(0.2)
-            page.keyboard.press("Escape")
-            post_label = _read_pill(switcher)
-        except Exception as re_exc:
-            # SAFETY: post-Escape model verification retry is best-effort
-            del re_exc
-        if post_label and post_label.lower() not in ("auto", "default") and not _model_matches_label(post_label, selected_model):
-            first_line = post_label.splitlines()[0].strip()
-            if first_line:
-                selected_model = first_line
-                fallback_used = selected_model.lower() != primary.lower()
+            _pw_escape(page)
+            post_label = _pw_read_text(switcher)
+        if post_label and post_label.lower() not in ("auto", "default") and not _model_matches_label(post_label, selected_model) and (fl := post_label.splitlines()[0].strip()):
+            selected_model, fallback_used = fl, fl.lower() != primary.lower()
 
     diag_payload: Dict[str, Any] = {}
     if picker_items_seen:
@@ -3006,7 +1693,6 @@ def _select_gemini_model(
     if model_select_attempts:
         diag_payload["model_select_attempts"] = model_select_attempts
     _MODEL_SELECT_DIAG_LOCAL.last_diag = diag_payload
-
     return selected_model, fallback_used
 
 
@@ -3015,33 +1701,26 @@ from _bridge_util import _extract_account_index
 
 def resolve_upload_stall_fast_fail_seconds(explicit: Optional[float] = None) -> float:
     """Resolve upload stall fast-fail budget: explicit > env > guard.json > default (12.0s)."""
-    val = _parse_float_opt(explicit)
-    if val is not None:
-        return max(MIN_UPLOAD_STALL_FAST_FAIL_S, min(MAX_UPLOAD_STALL_FAST_FAIL_S, float(val)))
-    env_val = _parse_float_opt(os.environ.get("AGY_BRIDGE_UPLOAD_STALL_FAST_FAIL_S"))
-    if env_val is not None:
-        return max(MIN_UPLOAD_STALL_FAST_FAIL_S, min(MAX_UPLOAD_STALL_FAST_FAIL_S, float(env_val)))
-    cfg = _read_user_guard_config()
-    cfg_val = _parse_float_opt(cfg.get("upload_stall_fast_fail_s"))
-    if cfg_val is not None:
-        return max(MIN_UPLOAD_STALL_FAST_FAIL_S, min(MAX_UPLOAD_STALL_FAST_FAIL_S, float(cfg_val)))
-    return DEFAULT_UPLOAD_STALL_FAST_FAIL_S
+    return _resolve_clamped_opt(explicit, "AGY_BRIDGE_UPLOAD_STALL_FAST_FAIL_S", "upload_stall_fast_fail_s", DEFAULT_UPLOAD_STALL_FAST_FAIL_S, _parse_float_opt, lambda v: max(MIN_UPLOAD_STALL_FAST_FAIL_S, min(MAX_UPLOAD_STALL_FAST_FAIL_S, float(v))))
 
 
-def _upload_playwright_attachments(
-    page: Any,
-    specs: Sequence[Dict[str, Any]],
-    *,
-    upload_timeout: float = 30.0,
-    debug_upload: bool = False,
-    upload_stall_fast_fail_s: Optional[float] = None,
-) -> None:
+def _pw_probe_upload(page: Any, expected_names: Sequence[str]) -> Any:
+    return page.evaluate(PROBE_UPLOAD_STATE_JS, {"previewSelectors": list(UPLOAD_PREVIEW_SELECTORS), "errorSelectors": list(UPLOAD_ERROR_SELECTORS), "expectedNames": list(expected_names)})
+
+
+def _check_pw_upload_probe(st: Any) -> None:
+    if isinstance(st, dict):
+        if st.get("authError"):
+            raise WebRelayAuthError(f"Web Gemini auth redirect during upload ({st['authError']})")
+        if st.get("errorText"):
+            raise WebRelayUploadError(f"Gemini attachment upload failed: {st['errorText']}")
+
+
+def _upload_playwright_attachments(page: Any, specs: Sequence[Dict[str, Any]], *, upload_timeout: float = 30.0, debug_upload: bool = False, upload_stall_fast_fail_s: Optional[float] = None) -> None:
     """Upload staged attachments via Playwright CDP with input scoring & preview settle state machine."""
     if not specs:
         return
-
-    auth_reason = _check_auth_or_captcha(page)
-    if auth_reason:
+    if auth_reason := _check_auth_or_captcha(page):
         raise WebRelayAuthError(f"Web Gemini auth redirect before upload ({auth_reason})")
 
     def _upload_via_file_chooser(upload_path: Path, *, allow_menu_open: bool = True) -> bool:
@@ -3049,19 +1728,16 @@ def _upload_playwright_attachments(
         if not callable(expect_fc):
             return False
 
-        class _NoChooserTrigger(Exception):
-            pass
-
         def _try_trigger(js_trigger: str, timeout_ms: int) -> bool:
             try:
                 with expect_fc(timeout=timeout_ms) as fc_info:
                     if not page.evaluate(js_trigger):
-                        raise _NoChooserTrigger()
+                        return False
                 fc_val = getattr(fc_info, "value", None)
                 if fc_val is not None and callable(getattr(fc_val, "set_files", None)):
                     fc_val.set_files([str(upload_path)])
                     return True
-            except (_NoChooserTrigger, Exception):
+            except Exception:
                 return False
             return False
 
@@ -3071,17 +1747,10 @@ def _upload_playwright_attachments(
             if _try_trigger(OPEN_UPLOAD_MENU_JS, 1500):
                 return True
             time.sleep(0.35)
-            if _try_trigger(CLICK_UPLOAD_FILES_MENU_ITEM_JS, 3500):
-                return True
+            return _try_trigger(CLICK_UPLOAD_FILES_MENU_ITEM_JS, 3500)
         return False
 
-    def _try_dropzone_and_paste(
-        file_idx: int,
-        upload_path: Path,
-        display_name: str,
-        expected_so_far: List[str],
-        baseline_cnt: int,
-    ) -> Tuple[bool, Dict[str, Any]]:
+    def _try_dropzone_and_paste(file_idx: int, upload_path: Path, display_name: str, expected_so_far: List[str], baseline_cnt: int) -> Tuple[bool, Dict[str, Any]]:
         if not _dropzone_upload_enabled():
             return False, {"skipped": "disabled"}
         try:
@@ -3090,271 +1759,131 @@ def _upload_playwright_attachments(
             return False, {"skipped": f"stat_error:{exc}"}
         if file_size > DROPZONE_MAX_BYTES:
             return False, {"skipped": "oversize", "size": file_size}
-
-        raw_bytes = upload_path.read_bytes()
-        b64_full = base64.b64encode(raw_bytes).decode("ascii")
+        b64_full = base64.b64encode(upload_path.read_bytes()).decode("ascii")
         mime_type = mimetypes.guess_type(display_name)[0] or "text/plain"
-        upload_key = f"pw_{file_idx}_{display_name}"
-        dz_src = gemini_dom_js.DROPZONE_UPLOAD_JS.strip()
-
-        pre_st = page.evaluate(
-            PROBE_UPLOAD_STATE_JS,
-            {
-                "previewSelectors": list(UPLOAD_PREVIEW_SELECTORS),
-                "errorSelectors": list(UPLOAD_ERROR_SELECTORS),
-                "expectedNames": expected_so_far,
-            },
-        )
-        eff_baseline = baseline_cnt
-        if isinstance(pre_st, dict):
-            eff_baseline = max(eff_baseline, int(pre_st.get("count") or 0))
+        upload_key, dz_src = f"pw_{file_idx}_{display_name}", gemini_dom_js.DROPZONE_UPLOAD_JS.strip()
+        pre_st = _pw_probe_upload(page, expected_so_far)
+        eff_baseline = max(baseline_cnt, int(pre_st.get("count") or 0) if isinstance(pre_st, dict) else 0)
 
         def _poll_dz_settle(budget_s: float) -> Tuple[bool, Dict[str, Any]]:
-            dl = time.monotonic() + budget_s
-            last_probe: Dict[str, Any] = {}
+            dl, last_probe = time.monotonic() + budget_s, {}
             while time.monotonic() <= dl:
-                st = page.evaluate(
-                    PROBE_UPLOAD_STATE_JS,
-                    {
-                        "previewSelectors": list(UPLOAD_PREVIEW_SELECTORS),
-                        "errorSelectors": list(UPLOAD_ERROR_SELECTORS),
-                        "expectedNames": expected_so_far,
-                    },
-                )
+                st = _pw_probe_upload(page, expected_so_far)
                 if isinstance(st, dict):
                     last_probe = st
-                    if st.get("authError"):
-                        raise WebRelayAuthError(f"Web Gemini auth redirect during upload ({st['authError']})")
-                    if st.get("errorText"):
-                        raise WebRelayUploadError(f"Gemini attachment upload failed: {st['errorText']}")
-                    cnt = int(st.get("count") or 0)
-                    spins = int(st.get("visSpins") or 0)
-                    if cnt > eff_baseline and spins == 0:
+                    _check_pw_upload_probe(st)
+                    if int(st.get("count") or 0) > eff_baseline and int(st.get("visSpins") or 0) == 0:
                         return True, st
                 time.sleep(0.15)
             return False, last_probe
 
         try:
-            for offset in range(0, max(1, len(b64_full)), DROPZONE_CHUNK_B64_CHARS):
-                chunk = b64_full[offset : offset + DROPZONE_CHUNK_B64_CHARS]
-                page.evaluate(
-                    "(a) => (" + dz_src + ")().appendChunk(a.key, a.chunk, a.reset)",
-                    {"key": upload_key, "chunk": chunk, "reset": offset == 0},
-                )
-
-            drop_res = page.evaluate(
-                "(a) => (" + dz_src + ")().dispatchDrop(a.key, a.name, a.mime)",
-                {"key": upload_key, "name": display_name, "mime": mime_type},
-            )
-            if isinstance(drop_res, dict) and drop_res.get("ok"):
-                ok_drop, st_drop = _poll_dz_settle(2.0)
-                if ok_drop:
-                    return True, st_drop
-
-            paste_res = page.evaluate(
-                "(a) => (" + dz_src + ")().dispatchPaste(a.key, a.name, a.mime)",
-                {"key": upload_key, "name": display_name, "mime": mime_type},
-            )
-            if isinstance(paste_res, dict) and paste_res.get("ok"):
-                ok_paste, st_paste = _poll_dz_settle(1.5)
-                if ok_paste:
-                    return True, st_paste
-
-            return False, {"drop": drop_res, "paste": paste_res}
+            for off in range(0, max(1, len(b64_full)), DROPZONE_CHUNK_B64_CHARS):
+                page.evaluate("(a) => (" + dz_src + ")().appendChunk(a.key, a.chunk, a.reset)", {"key": upload_key, "chunk": b64_full[off : off + DROPZONE_CHUNK_B64_CHARS], "reset": off == 0})
+            res_map: Dict[str, Any] = {}
+            for key_name, method, budget_s in (("drop", "dispatchDrop", 2.0), ("paste", "dispatchPaste", 1.5)):
+                r = page.evaluate(f"(a) => ({dz_src})().{method}(a.key, a.name, a.mime)", {"key": upload_key, "name": display_name, "mime": mime_type})
+                res_map[key_name] = r
+                if isinstance(r, dict) and r.get("ok"):
+                    ok_s, st_s = _poll_dz_settle(budget_s)
+                    if ok_s:
+                        return True, st_s
+            return False, res_map
         finally:
-            try:
-                page.evaluate(
-                    "(a) => (" + dz_src + ")().clearCache(a.key)",
-                    {"key": upload_key},
-                )
-            except Exception:
-                # SAFETY: dropzone cache cleanup on finally is best-effort
-                pass
+            with contextlib.suppress(Exception):
+                page.evaluate("(a) => (" + dz_src + ")().clearCache(a.key)", {"key": upload_key})
 
-    def _ensure_upload_input(
-        file_idx: int,
-        cur_spec: Dict[str, Any],
-        expected_so_far: List[str],
-        baseline_cnt: int,
-    ) -> Tuple[Dict[str, Any], bool, bool, Optional[Dict[str, Any]]]:
-        step_menu_clicked = False
+    def _ensure_upload_input(file_idx: int, cur_spec: Dict[str, Any], expected_so_far: List[str], baseline_cnt: int) -> Tuple[Dict[str, Any], bool, bool, Optional[Dict[str, Any]]]:
+        step_menu, up_path = False, Path(cur_spec["upload_path"])
         inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
         if not isinstance(inp, dict) or not inp.get("found"):
             clicked = bool(page.evaluate(OPEN_UPLOAD_MENU_JS))
             if clicked:
-                step_menu_clicked = True
+                step_menu = True
                 time.sleep(0.35)
                 inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
             if not isinstance(inp, dict) or not inp.get("found"):
-                if _upload_via_file_chooser(Path(cur_spec["upload_path"]), allow_menu_open=False):
-                    return (
-                        inp if isinstance(inp, dict) else {"found": False, "count": 0},
-                        step_menu_clicked or True,
-                        True,
-                        None,
-                    )
-                deadline_inp = time.monotonic() + 3.0
-                while time.monotonic() < deadline_inp:
-                    item_clicked = page.evaluate(CLICK_UPLOAD_FILES_MENU_ITEM_JS)
-                    if item_clicked:
-                        step_menu_clicked = True
+                if _upload_via_file_chooser(up_path, allow_menu_open=False):
+                    return (inp if isinstance(inp, dict) else {"found": False, "count": 0}), True, True, None
+                dl_inp = time.monotonic() + 3.0
+                while time.monotonic() < dl_inp:
+                    if page.evaluate(CLICK_UPLOAD_FILES_MENU_ITEM_JS):
+                        step_menu = True
                     time.sleep(0.35)
                     inp = page.evaluate(SCORE_AND_MARK_FILE_INPUT_JS)
                     if isinstance(inp, dict) and inp.get("found"):
                         break
-                if (not isinstance(inp, dict) or not inp.get("found")) and clicked:
-                    if _upload_via_file_chooser(Path(cur_spec["upload_path"]), allow_menu_open=True):
-                        return (
-                            inp if isinstance(inp, dict) else {"found": False, "count": 0},
-                            True,
-                            True,
-                            None,
-                        )
-
+                if (not isinstance(inp, dict) or not inp.get("found")) and clicked and _upload_via_file_chooser(up_path, allow_menu_open=True):
+                    return (inp if isinstance(inp, dict) else {"found": False, "count": 0}), True, True, None
         if not isinstance(inp, dict) or not inp.get("found"):
-            dz_ok, dz_info = _try_dropzone_and_paste(
-                file_idx,
-                Path(cur_spec["upload_path"]),
-                str(cur_spec["display_name"]),
-                expected_so_far,
-                baseline_cnt,
-            )
+            dz_ok, dz_info = _try_dropzone_and_paste(file_idx, up_path, str(cur_spec["display_name"]), expected_so_far, baseline_cnt)
             if dz_ok:
-                return (
-                    inp if isinstance(inp, dict) else {"found": False, "count": 0},
-                    step_menu_clicked,
-                    False,
-                    dz_info,
-                )
+                return (inp if isinstance(inp, dict) else {"found": False, "count": 0}), step_menu, False, dz_info
             cnt = inp.get("count", 0) if isinstance(inp, dict) else 0
-            raise WebRelayUploadError(
-                f"Could not locate compatible non-image file upload input (candidates={cnt}, menu_clicked={menu_clicked or step_menu_clicked}, dropzone={dz_info}). "
-                "The task was not submitted."
-            )
-        return inp, step_menu_clicked, False, None
+            raise WebRelayUploadError(f"Could not locate compatible non-image file upload input (candidates={cnt}, menu_clicked={menu_clicked or step_menu}, dropzone={dz_info}). The task was not submitted.")
+        return inp, step_menu, False, None
 
-    menu_clicked = False
-    all_expected = [str(s["display_name"]) for s in specs]
-    settled_count = 0
-    eff_upload_timeout = max(5.0, float(upload_timeout))
-    stall_fast_fail_s = resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s)
-
+    menu_clicked, all_expected, settled_count = False, [str(s["display_name"]) for s in specs], 0
+    eff_upload_timeout, stall_fast_fail_s = max(5.0, float(upload_timeout)), resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s)
     for file_idx, spec in enumerate(specs):
-        probe_inp, step_menu, uploaded_via_chooser, dropzone_state = _ensure_upload_input(
-            file_idx,
-            spec,
-            all_expected[: file_idx + 1],
-            settled_count,
-        )
+        expected_so_far = all_expected[: file_idx + 1]
+        probe_inp, step_menu, via_chooser, dz_state = _ensure_upload_input(file_idx, spec, expected_so_far, settled_count)
         menu_clicked = menu_clicked or step_menu
-        if dropzone_state is not None:
-            settled_count = int(dropzone_state.get("count") or max(settled_count + 1, file_idx + 1))
+        if dz_state is not None:
+            settled_count = int(dz_state.get("count") or max(settled_count + 1, file_idx + 1))
             continue
-        if not uploaded_via_chooser:
-            # Upload sequentially one file per CDP setFileInputFiles call so single-file
-            # Gemini <input type="file"> controls reliably mount every attachment chip.
+        if not via_chooser:
             try:
                 page.locator('input[type="file"][data-agy-idx="0"]').first.set_input_files([str(spec["upload_path"])])
-            except Exception as exc_set_files:
+            except Exception as exc_sf:
                 if not _upload_via_file_chooser(Path(spec["upload_path"]), allow_menu_open=True):
-                    raise WebRelayUploadError(
-                        f"Failed setting upload files and native file chooser fallback did not trigger: {exc_set_files}"
-                    ) from exc_set_files
-        try:
-            page.keyboard.press("Escape")
-        except Exception:
-            pass
-
-        expected_so_far = all_expected[: file_idx + 1]
-        target_count = max(settled_count + 1, file_idx + 1)
-        now_start = time.monotonic()
-        deadline = now_start + eff_upload_timeout
-        last_progress_at = now_start
-        prev_cnt = settled_count
-        prev_matched = 0
-        stable_polls = 0
-        last_st: Dict[str, Any] = {}
-        file_settled = False
-        stalled_fast_fail = False
+                    raise WebRelayUploadError(f"Failed setting upload files and native file chooser fallback did not trigger: {exc_sf}") from exc_sf
+        _pw_escape(page)
+        target_count, now_start = max(settled_count + 1, file_idx + 1), time.monotonic()
+        deadline, last_progress_at = now_start + eff_upload_timeout, now_start
+        prev_cnt, prev_matched, stable_polls, last_st, file_settled, stalled_fast_fail = settled_count, 0, 0, {}, False, False
         while time.monotonic() < deadline:
-            st = page.evaluate(
-                PROBE_UPLOAD_STATE_JS,
-                {
-                    "previewSelectors": list(UPLOAD_PREVIEW_SELECTORS),
-                    "errorSelectors": list(UPLOAD_ERROR_SELECTORS),
-                    "expectedNames": expected_so_far,
-                },
-            )
-            if isinstance(st, dict):
+            if isinstance(st := _pw_probe_upload(page, expected_so_far), dict):
                 last_st = st
-                if st.get("authError"):
-                    raise WebRelayAuthError(f"Web Gemini auth redirect during upload ({st['authError']})")
-                if st.get("errorText"):
-                    raise WebRelayUploadError(f"Gemini attachment upload failed: {st['errorText']}")
-                count = int(st.get("count") or 0)
-                matched = int(st.get("matchedCount") or 0)
-                vis_spins = int(st.get("visSpins") or 0)
-                if count > prev_cnt or matched > prev_matched:
-                    prev_cnt = max(prev_cnt, count)
-                    prev_matched = max(prev_matched, matched)
-                    last_progress_at = time.monotonic()
-                enough = matched >= len(expected_so_far) or count >= target_count
-                if enough and count > 0 and vis_spins == 0:
+                _check_pw_upload_probe(st)
+                cnt, matched, spins = int(st.get("count") or 0), int(st.get("matchedCount") or 0), int(st.get("visSpins") or 0)
+                if cnt > prev_cnt or matched > prev_matched:
+                    prev_cnt, prev_matched, last_progress_at = max(prev_cnt, cnt), max(prev_matched, matched), time.monotonic()
+                enough = matched >= len(expected_so_far) or cnt >= target_count
+                if enough and cnt > 0 and spins == 0:
                     stable_polls += 1
                     if stable_polls >= 2:
-                        settled_count = count
-                        file_settled = True
+                        settled_count, file_settled = cnt, True
                         break
                 else:
                     stable_polls = 0
-                if (
-                    not enough
-                    and stall_fast_fail_s < eff_upload_timeout
-                    and (time.monotonic() - last_progress_at) >= stall_fast_fail_s
-                ):
+                if not enough and stall_fast_fail_s < eff_upload_timeout and (time.monotonic() - last_progress_at) >= stall_fast_fail_s:
                     stalled_fast_fail = True
                     break
             time.sleep(0.4)
-
         if not file_settled:
-            diag_parts = [
-                f"path={last_st.get('urlPath', '/')}",
-                f"accept={probe_inp.get('selectedAccept', '')!r}",
-                f"multiple={bool(probe_inp.get('selectedMultiple'))}",
-                f"file_index={file_idx + 1}/{len(specs)}",
-                f"candidates={probe_inp.get('count', 0)}",
-                f"menu_clicked={menu_clicked}",
-                f"preview_count={last_st.get('count', 0)}",
-                f"spinner_count={last_st.get('visSpins', 0)}",
-            ]
+            diag_parts = [f"path={last_st.get('urlPath', '/')}", f"accept={probe_inp.get('selectedAccept', '')!r}", f"multiple={bool(probe_inp.get('selectedMultiple'))}", f"file_index={file_idx + 1}/{len(specs)}", f"candidates={probe_inp.get('count', 0)}", f"menu_clicked={menu_clicked}", f"preview_count={last_st.get('count', 0)}", f"spinner_count={last_st.get('visSpins', 0)}"]
             if debug_upload and last_st.get("errorText"):
                 diag_parts.append(f"alert={last_st['errorText']!r}")
-            prefix = "upload_stall: " if stalled_fast_fail else ""
-            raise WebRelayUploadError(
-                f"{prefix}Timed out waiting for uploader-file-preview chip to settle ({', '.join(diag_parts)}). "
-                "The task was not submitted."
-            )
+            raise WebRelayUploadError(f"{'upload_stall: ' if stalled_fast_fail else ''}Timed out waiting for uploader-file-preview chip to settle ({', '.join(diag_parts)}). The task was not submitted.")
 
 
 def _chunk_text_utf8(text: str, max_bytes: int = DEFAULT_PASTE_CHUNK_BYTES) -> List[str]:
     """Split text into chunks strictly <= max_bytes in UTF-8 without breaking codepoints."""
     budget = max(256, int(max_bytes))
-    if not text:
-        return [""]
-    if len(text.encode("utf-8")) <= budget:
-        return [text]
+    if not text or len(text.encode("utf-8")) <= budget:
+        return [text] if text else [""]
     chunks: List[str] = []
     buf: List[str] = []
     cur_bytes = 0
     for ch in text:
-        ch_bytes = len(ch.encode("utf-8"))
-        if buf and cur_bytes + ch_bytes > budget:
+        cb = len(ch.encode("utf-8"))
+        if buf and cur_bytes + cb > budget:
             chunks.append("".join(buf))
-            buf = [ch]
-            cur_bytes = ch_bytes
+            buf, cur_bytes = [ch], cb
         else:
             buf.append(ch)
-            cur_bytes += ch_bytes
+            cur_bytes += cb
     if buf:
         chunks.append("".join(buf))
     return chunks
@@ -3363,12 +1892,8 @@ def _chunk_text_utf8(text: str, max_bytes: int = DEFAULT_PASTE_CHUNK_BYTES) -> L
 def _extract_editor_text(page: Any, editor_selectors: Sequence[str]) -> str:
     res = page.evaluate(READ_EDITOR_TEXT_JS, {"selectors": list(editor_selectors)})
     if isinstance(res, dict):
-        if not res.get("found", True):
-            return ""
-        return str(res.get("text") or "")
-    if isinstance(res, str):
-        return res
-    return ""
+        return "" if not res.get("found", True) else str(res.get("text") or "")
+    return res if isinstance(res, str) else ""
 
 
 def inject_prompt_paste(
@@ -3382,68 +1907,30 @@ def inject_prompt_paste(
     """Inject prompt via isolated page-context synthetic paste with 16KB insertText fallback and EOF canary."""
     canary = network_profile.make_eof_canary(canary_nonce)
     raw_prompt = str(prompt_text or "")
-    if raw_prompt.rstrip().endswith(canary):
-        payload = raw_prompt
-    elif raw_prompt:
-        payload = f"{raw_prompt}\n\n{canary}"
-    else:
-        payload = canary
-
+    payload = raw_prompt if raw_prompt.rstrip().endswith(canary) else (f"{raw_prompt}\n\n{canary}" if raw_prompt else canary)
     selectors_list = list(editor_selectors)
     paste_res: Any = None
-    try:
+    with contextlib.suppress(Exception):
         paste_res = page.evaluate(SYNTHETIC_PASTE_JS, {"selectors": selectors_list, "text": payload})
-    except Exception:
-        paste_res = None
-
     if isinstance(paste_res, dict) and paste_res.get("ok") is True:
-        editor_text = paste_res.get("text") if isinstance(paste_res.get("text"), str) else _extract_editor_text(page, selectors_list)
-        if network_profile.verify_eof_canary(editor_text, canary):
-            return {
-                "ok": True,
-                "method": str(paste_res.get("method") or "synthetic_paste"),
-                "canary": canary,
-                "canary_verified": True,
-                "chunks": 1,
-                "utf16_chars": network_profile.utf16_len(payload),
-                "utf8_bytes": len(payload.encode("utf-8")),
-            }
+        ed_txt = paste_res.get("text") if isinstance(paste_res.get("text"), str) else _extract_editor_text(page, selectors_list)
+        if network_profile.verify_eof_canary(ed_txt, canary):
+            return {"ok": True, "method": str(paste_res.get("method") or "synthetic_paste"), "canary": canary, "canary_verified": True, "chunks": 1, "utf16_chars": network_profile.utf16_len(payload), "utf8_bytes": len(payload.encode("utf-8"))}
 
-    try:
+    with contextlib.suppress(Exception):
         page.evaluate(CLEAR_EDITOR_JS, {"selectors": selectors_list})
-    except Exception:
-        pass
-
-    chunks = _chunk_text_utf8(payload, max_bytes=chunk_bytes)
     keyboard = getattr(page, "keyboard", None)
     if keyboard is None:
-        raise WebRelayError(
-            f"Prompt injection failed synthetic paste and page exposes no keyboard for chunked Input.insertText ({canary})."
-        )
+        raise WebRelayError(f"Prompt injection failed synthetic paste and page exposes no keyboard for chunked Input.insertText ({canary}).")
     insert_fn = getattr(keyboard, "insert_text", None) or getattr(keyboard, "insertText", None)
     if not callable(insert_fn):
-        raise WebRelayError(
-            f"Prompt injection failed synthetic paste and keyboard exposes no insert_text ({canary})."
-        )
-
+        raise WebRelayError(f"Prompt injection failed synthetic paste and keyboard exposes no insert_text ({canary}).")
+    chunks = _chunk_text_utf8(payload, max_bytes=chunk_bytes)
     for chunk in chunks:
         insert_fn(chunk)
-
-    read_back = _extract_editor_text(page, selectors_list)
-    if not network_profile.verify_eof_canary(read_back, canary):
-        raise WebRelayError(
-            f"Prompt injection truncated or missing EOF canary ({canary}); refusing to click Send."
-        )
-
-    return {
-        "ok": True,
-        "method": "chunked_insert_text",
-        "canary": canary,
-        "canary_verified": True,
-        "chunks": len(chunks),
-        "utf16_chars": network_profile.utf16_len(payload),
-        "utf8_bytes": len(payload.encode("utf-8")),
-    }
+    if not network_profile.verify_eof_canary(_extract_editor_text(page, selectors_list), canary):
+        raise WebRelayError(f"Prompt injection truncated or missing EOF canary ({canary}); refusing to click Send.")
+    return {"ok": True, "method": "chunked_insert_text", "canary": canary, "canary_verified": True, "chunks": len(chunks), "utf16_chars": network_profile.utf16_len(payload), "utf8_bytes": len(payload.encode("utf-8"))}
 
 
 def _insert_prompt_fast(page: Any, editor: Any, editor_selectors: Sequence[str], prompt_text: str) -> None:
@@ -3453,65 +1940,55 @@ def _insert_prompt_fast(page: Any, editor: Any, editor_selectors: Sequence[str],
 
 
 def _is_stop_button_visible(page: Any) -> bool:
-    try:
-        dom_res = page.evaluate(gemini_dom_js.CHECK_STOP_ACTIVE_JS)
-        if isinstance(dom_res, bool):
+    with contextlib.suppress(Exception):
+        if isinstance(dom_res := page.evaluate(gemini_dom_js.CHECK_STOP_ACTIVE_JS), bool):
             return dom_res
-    except Exception as eval_exc:
-        # SAFETY: fall back to scoped Playwright locators only if evaluate fails
-        del eval_exc
-    for sel in gemini_dom_js.SCOPED_STOP_SELECTORS:
-        try:
-            if page.locator(sel).first.is_visible(timeout=150) is True:
-                return True
-        except Exception:
-            continue
-    return False
+    return any(_pw_is_visible(page.locator(sel).first, 150) for sel in gemini_dom_js.SCOPED_STOP_SELECTORS)
 
 
 def _count_response_elements(page: Any, response_selectors: Sequence[str]) -> int:
     counts: List[int] = []
     for sel in response_selectors:
-        locs = page.locator(sel)
-        try:
-            cnt = locs.count()
+        with contextlib.suppress(Exception):
+            cnt = page.locator(sel).count()
             if isinstance(cnt, int) and cnt > 0:
                 counts.append(cnt)
-        except Exception:
-            continue
     return max(counts) if counts else 0
 
 
-def _extract_latest_response_markdown(
-    page: Any,
-    response_selectors: Sequence[str],
-    min_index: int = 0,
-) -> str:
-    try:
-        md = page.evaluate(
-            EXTRACT_RESPONSE_MARKDOWN_JS,
-            {"selectors": list(response_selectors), "minIndex": int(min_index)},
-        )
-        if isinstance(md, str):
-            norm_md = normalize_stream_text(md)
-            if norm_md and not is_bare_extraction_sentinel(norm_md):
-                return norm_md
-    except Exception:
-        pass
-
+def _extract_latest_response_markdown(page: Any, response_selectors: Sequence[str], min_index: int = 0) -> str:
+    with contextlib.suppress(Exception):
+        md = page.evaluate(EXTRACT_RESPONSE_MARKDOWN_JS, {"selectors": list(response_selectors), "minIndex": int(min_index)})
+        if isinstance(md, str) and (norm := normalize_stream_text(md)) and not is_bare_extraction_sentinel(norm, _already_normalized=True):
+            return norm
     for sel in response_selectors:
-        locs = page.locator(sel)
-        try:
+        with contextlib.suppress(Exception):
+            locs = page.locator(sel)
             cnt = locs.count()
             if isinstance(cnt, int) and cnt > min_index:
                 txt = locs.nth(cnt - 1).inner_text()
-                if isinstance(txt, str):
-                    norm_txt = normalize_stream_text(txt)
-                    if norm_txt and not is_bare_extraction_sentinel(norm_txt):
-                        return norm_txt
-        except Exception:
-            continue
+                if isinstance(txt, str) and (norm := normalize_stream_text(txt)) and not is_bare_extraction_sentinel(norm, _already_normalized=True):
+                    return norm
     return ""
+
+
+def _pw_collect_tab_urls(browser: Any) -> List[str]:
+    urls: List[str] = []
+    with contextlib.suppress(Exception):
+        for ctx in getattr(browser, "contexts", []) or []:
+            for pg in getattr(ctx, "pages", []) or []:
+                u = getattr(pg, "url", None)
+                if isinstance(u, str) and u:
+                    urls.append(u)
+    return urls
+
+
+def _raise_cdp_timeout(task_id: str, timeout: int, page: Any, base_msg: str, partial_md: str = "") -> None:
+    chat_url = ""
+    with contextlib.suppress(Exception):
+        chat_url = redact_ws_url(str(getattr(page, "url", "") or "").strip()) or ""
+    err_msg = _format_timeout_recovery_hint(base_msg=base_msg, task_id=task_id, timeout_s=int(timeout), chat_url=chat_url, partial_chars=len(partial_md))
+    raise WebRelayTimeoutError(err_msg, partial_md=partial_md, partial_chars=len(partial_md), chat_url=chat_url, timeout_s=int(timeout), task_id=task_id)
 
 
 def relay_via_web_gemini(
@@ -3542,471 +2019,194 @@ def relay_via_web_gemini(
     connect_target = cdp_url
     browser_reused = str(connect_target).strip().lower().startswith(("ws://", "wss://"))
     if not skip_cdp_probe:
-        disc = discover_cdp_endpoint(
-            cdp_url=cdp_url,
-            active_port_file=active_port_file,
-            timeout=DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS,
-        )
+        disc = discover_cdp_endpoint(cdp_url=cdp_url, active_port_file=active_port_file, timeout=DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS)
         if disc.get("state") == "permission_blocked":
-            raise WebRelayAuthError(
-                f"Chrome remote-debugging Allow popup is pending ({disc.get('detail')}). "
-                f"Run `agy-bridge browser connect --wait-allow {int(max(1.0, wait_allow_seconds))}` and click Allow."
-            )
+            raise WebRelayAuthError(f"Chrome remote-debugging Allow popup is pending ({disc.get('detail')}). Run `agy-bridge browser connect --wait-allow {int(max(1.0, wait_allow_seconds))}` and click Allow.")
         if not disc.get("reachable"):
-            raise WebRelayError(
-                f"CDP endpoint {cdp_url} is not reachable ({disc.get('detail')}). "
-                "Run `agy-bridge browser start` or `agy-bridge browser connect` first."
-            )
+            raise WebRelayError(f"CDP endpoint {cdp_url} is not reachable ({disc.get('detail')}). Run `agy-bridge browser start` or `agy-bridge browser connect` first.")
         connect_target = disc.get("browser_ws_url") or cdp_url
         browser_reused = disc.get("source") in ("DevToolsActivePort", "explicit_ws")
 
     started_at = time.monotonic()
-
-    editor_selectors = (
-        'rich-textarea div[contenteditable="true"]',
-        'div[contenteditable="true"][role="textbox"]',
-        'div[contenteditable="true"]',
-        "textarea",
-    )
-    send_selectors = gemini_dom_js.SCOPED_SEND_SELECTORS
-    response_selectors = (
-        "model-response .markdown",
-        "message-content .markdown",
-        "model-response",
-        '[data-message-author-role="model"]',
-    )
-
-    staging_tmp: Optional[tempfile.TemporaryDirectory[str]] = None
-    specs: List[Dict[str, Any]] = []
-    attach_chars = 0
+    editor_selectors = ('rich-textarea div[contenteditable="true"]', 'div[contenteditable="true"][role="textbox"]', 'div[contenteditable="true"]', "textarea")
+    response_selectors = ("model-response .markdown", "message-content .markdown", "model-response", '[data-message-author-role="model"]')
     raw_attachments = [Path(p) for p in attachments if p is not None]
-    try:
-        if raw_attachments:
-            staging_tmp = tempfile.TemporaryDirectory(prefix="agy_cdp_upload_")
-            stg_dir = Path(staging_tmp.name)
-            specs, attach_chars = prepare_upload_specs(raw_attachments, stg_dir, skip_missing=False)
-
-        with _loopback_no_proxy_env():
-            with sync_playwright() as pw:
-                connect_timeout_ms = resolve_cdp_connect_timeout_ms(
-                    wait_allow_seconds, allow_pending=False
-                )
-                try:
-                    browser = pw.chromium.connect_over_cdp(connect_target, timeout=connect_timeout_ms)
-                except TypeError:
-                    browser = pw.chromium.connect_over_cdp(connect_target)
-                try:
-                    open_tab_urls: List[str] = []
-                    try:
-                        for ctx in getattr(browser, "contexts", []) or []:
-                            for pg in getattr(ctx, "pages", []) or []:
-                                u = getattr(pg, "url", None)
-                                if isinstance(u, str) and u:
-                                    open_tab_urls.append(u)
-                    except Exception:
-                        open_tab_urls = []
-
-                    explicit_for_route = gem_url
-                    if (
-                        explicit_for_route is not None
-                        and explicit_for_route.strip().rstrip("/") == DEFAULT_GEMINI_URL
-                    ):
-                        explicit_for_route = None
-                    route = infer_gemini_route(open_tab_urls, explicit_url=explicit_for_route)
-                    target_url = route["clean_url"]
-
-                    context = browser.contexts[0] if browser.contexts else browser.new_context()
-                    page = context.new_page()
-                    try:
-                        page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
-
-                        auth_reason = _check_auth_or_captcha(page)
-                        if auth_reason:
-                            raise WebRelayAuthError(
-                                f"Web Gemini requires manual login or verification ({auth_reason}). "
-                                "Log into https://gemini.google.com/app in Chrome once."
-                            )
-
-                        editor = None
-                        for sel in editor_selectors:
-                            loc = page.locator(sel).first
-                            try:
-                                loc.wait_for(state="visible", timeout=5000)
-                                editor = loc
-                                break
-                            except Exception:
-                                continue
-                        if editor is None:
-                            post_auth = _check_auth_or_captcha(page)
-                            if post_auth:
-                                raise WebRelayAuthError(
-                                    f"Web Gemini login/CAPTCHA gate detected ({post_auth})."
-                                )
-                            raise WebRelayError(
-                                f"Could not locate Gemini prompt input on {target_url} for task {task_id}"
-                            )
-
-                        _MODEL_SELECT_DIAG_LOCAL.last_diag = {}
-                        selected_model, fallback_used = _select_gemini_model(
-                            page, model, thinking=thinking
-                        )
-                        cdp_model_diag = dict(getattr(_MODEL_SELECT_DIAG_LOCAL, "last_diag", None) or {})
-                        if specs:
-                            up_kwargs: Dict[str, Any] = {
-                                "upload_timeout": upload_timeout,
-                                "debug_upload": debug_upload,
-                            }
-                            if upload_stall_fast_fail_s is not None:
-                                up_kwargs["upload_stall_fast_fail_s"] = upload_stall_fast_fail_s
-                            _upload_playwright_attachments(
-                                page,
-                                specs,
-                                **up_kwargs,
-                            )
-                        _insert_prompt_fast(page, editor, editor_selectors, prompt_text)
-
-                        initial_count = _count_response_elements(page, response_selectors)
-
-                        sent = False
-                        dom_click_res: Any = None
-                        try:
-                            dom_click_res = page.evaluate(gemini_dom_js.CLICK_SEND_BUTTON_JS)
-                        except Exception:
-                            dom_click_res = None
-                        if dom_click_res is True:
-                            sent = True
-                        elif not isinstance(dom_click_res, bool):
-                            for sel in send_selectors:
-                                btn = page.locator(sel).first
-                                try:
-                                    if btn.is_visible(timeout=800) is True and btn.is_enabled(timeout=800) is True:
-                                        btn.click()
-                                        sent = True
-                                        break
-                                except Exception:
-                                    continue
-                            if not sent:
-                                # Also support standard mocks where is_visible/is_enabled aren't explicitly set to True
-                                for sel in send_selectors:
-                                    btn = page.locator(sel).first
-                                    try:
-                                        if bool(btn.is_visible(timeout=500)) and bool(btn.is_enabled(timeout=500)):
-                                            btn.click()
-                                            sent = True
-                                            break
-                                    except Exception:
-                                        continue
-                        if not sent:
-                            can_enter: Any = None
-                            try:
-                                can_enter = page.evaluate(gemini_dom_js.CAN_DISPATCH_ENTER_JS)
-                            except Exception:
-                                can_enter = None
-                            if can_enter is True or (not isinstance(can_enter, bool) and not _is_stop_button_visible(page)):
-                                page.keyboard.press("Enter")
-
-                        base_timeout_s = max(15, int(timeout))
-                        base_deadline = time.monotonic() + base_timeout_s
-                        grace_eligible = int(timeout) >= MIN_STREAM_GRACE_TIMEOUT_SECONDS or _force_stream_grace_enabled()
-                        grace_cap_s = resolve_stream_grace_seconds(int(timeout)) if grace_eligible else 0
-                        hard_deadline = base_deadline + grace_cap_s
-                        stream_idle_s = DEFAULT_STREAM_IDLE_SECONDS
-                        tracker = StreamSettleTracker(
-                            baseline_count=initial_count,
-                            min_stable_hits=3,
-                            min_stable_span_s=2.0,
-                        )
-                        last_md = ""
-                        virtual_sleep_offset = 0.0
-                        timed_out = True
-                        while True:
-                            now = time.monotonic()
-                            eff_now = now + virtual_sleep_offset
-                            if now >= base_deadline:
-                                if not grace_eligible or grace_cap_s <= 0 or now >= hard_deadline:
-                                    break
-                                if (
-                                    tracker.max_len <= 0
-                                    or tracker.last_growth_at is None
-                                    or (eff_now - tracker.last_growth_at) > stream_idle_s
-                                ):
-                                    break
-                                if not tracker.grace_entered:
-                                    break
-                                if (
-                                    tracker.grace_stop_gone_at is not None
-                                    and (eff_now - tracker.grace_stop_gone_at) > 15.0
-                                ):
-                                    break
-                            stop_active = _is_stop_button_visible(page)
-                            current_md = _extract_latest_response_markdown(
-                                page,
-                                response_selectors,
-                                min_index=initial_count,
-                            )
-                            obs_count = _count_response_elements(page, response_selectors)
-                            if current_md and obs_count <= initial_count:
-                                obs_count = initial_count + 1
-                            snap = tracker.update(
-                                text=current_md,
-                                response_count=obs_count,
-                                stop_visible=stop_active,
-                                now=eff_now,
-                            )
-                            if snap.normalized_text:
-                                last_md = snap.normalized_text
-                            elif not current_md:
-                                last_md = ""
-                            if snap.settled:
-                                timed_out = False
-                                break
-                            t_before = time.monotonic()
-                            time.sleep(1.0)
-                            t_after = time.monotonic()
-                            if (t_after - t_before) < 0.1:
-                                virtual_sleep_offset += 1.0
-
-                        if timed_out:
-                            stop_still_active = _is_stop_button_visible(page)
-                            partial_md = (
-                                _extract_latest_response_markdown(
-                                    page,
-                                    response_selectors,
-                                    min_index=initial_count,
-                                )
-                                or last_md
-                                or ""
-                            ).strip()
-                            chat_url = ""
-                            try:
-                                chat_url = redact_ws_url(str(getattr(page, "url", "") or "").strip()) or ""
-                            except Exception:
-                                chat_url = ""
-                            if stop_still_active:
-                                base_msg = f"Timed out mid-stream while Gemini was still generating ({task_id})"
-                            elif partial_md:
-                                base_msg = f"Timed out before Gemini response settled ({task_id})"
-                            else:
-                                base_msg = f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})"
-                            err_msg = _format_timeout_recovery_hint(
-                                base_msg=base_msg,
-                                task_id=task_id,
-                                timeout_s=int(timeout),
-                                chat_url=chat_url,
-                                partial_chars=len(partial_md),
-                            )
-                            raise WebRelayTimeoutError(
-                                err_msg,
-                                partial_md=partial_md,
-                                partial_chars=len(partial_md),
-                                chat_url=chat_url,
-                                timeout_s=int(timeout),
-                                task_id=task_id,
-                            )
-
-                        if not last_md:
-                            partial_md = (
-                                _extract_latest_response_markdown(
-                                    page,
-                                    response_selectors,
-                                    min_index=initial_count,
-                                )
-                                or ""
-                            ).strip()
-                            if not partial_md:
-                                chat_url = ""
-                                try:
-                                    chat_url = redact_ws_url(str(getattr(page, "url", "") or "").strip()) or ""
-                                except Exception:
-                                    chat_url = ""
-                                err_msg = _format_timeout_recovery_hint(
-                                    base_msg=f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})",
-                                    task_id=task_id,
-                                    timeout_s=int(timeout),
-                                    chat_url=chat_url,
-                                    partial_chars=0,
-                                )
-                                raise WebRelayTimeoutError(
-                                    err_msg,
-                                    partial_md="",
-                                    partial_chars=0,
-                                    chat_url=chat_url,
-                                    timeout_s=int(timeout),
-                                    task_id=task_id,
-                                )
-                            last_md = partial_md
-
-                        latency_s = max(0.0, time.monotonic() - started_at)
-                        res_payload: Dict[str, Any] = {
-                            "result_md": last_md,
-                            "selected_model": selected_model,
-                            "fallback_used": fallback_used,
-                            "latency_s": round(latency_s, 3),
-                            "raw_chars": len(prompt_text) + attach_chars,
-                            "result_chars": len(last_md),
-                            "gemini_account_prefix": route["account_prefix"],
-                            "gemini_url": target_url,
-                            "browser_reused": browser_reused,
-                        }
-                        acct_idx = _extract_account_index(target_url)
-                        if acct_idx is not None:
-                            res_payload["account_index"] = acct_idx
-                        if cdp_model_diag.get("picker_items_seen"):
-                            res_payload["picker_items_seen"] = cdp_model_diag["picker_items_seen"]
-                        if cdp_model_diag.get("model_select_attempts") is not None:
-                            res_payload["model_select_attempts"] = cdp_model_diag["model_select_attempts"]
-                        return res_payload
-                    finally:
-                        try:
-                            page.close()
-                        except Exception:
-                            pass
-                finally:
-                    # Playwright connect_over_cdp().close() detaches the client WebSocket without closing Chrome.
-                    try:
-                        browser.close()
-                    except Exception:
-                        pass
-    finally:
-        cleanup_upload_specs(specs)
-        if staging_tmp is not None:
+    with _stage_relay_attachments("agy_cdp_upload_", None, raw_attachments, skip_missing=False) as (specs, attach_chars):
+        with _loopback_no_proxy_env(), sync_playwright() as pw:
+            connect_timeout_ms = resolve_cdp_connect_timeout_ms(wait_allow_seconds, allow_pending=False)
             try:
-                staging_tmp.cleanup()
-            except Exception:
-                pass
+                browser = pw.chromium.connect_over_cdp(connect_target, timeout=connect_timeout_ms)
+            except TypeError:
+                browser = pw.chromium.connect_over_cdp(connect_target)
+            try:
+                explicit_route = None if (gem_url is not None and gem_url.strip().rstrip("/") == DEFAULT_GEMINI_URL) else gem_url
+                route = infer_gemini_route(_pw_collect_tab_urls(browser), explicit_url=explicit_route)
+                target_url = route["clean_url"]
+                page = (browser.contexts[0] if browser.contexts else browser.new_context()).new_page()
+                try:
+                    page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                    if auth_reason := _check_auth_or_captcha(page):
+                        raise WebRelayAuthError(f"Web Gemini requires manual login or verification ({auth_reason}). Log into https://gemini.google.com/app in Chrome once.")
+                    editor = None
+                    for sel in editor_selectors:
+                        loc = page.locator(sel).first
+                        with contextlib.suppress(Exception):
+                            loc.wait_for(state="visible", timeout=5000)
+                            editor = loc
+                            break
+                    if editor is None:
+                        if post_auth := _check_auth_or_captcha(page):
+                            raise WebRelayAuthError(f"Web Gemini login/CAPTCHA gate detected ({post_auth}).")
+                        raise WebRelayError(f"Could not locate Gemini prompt input on {target_url} for task {task_id}")
+
+                    _MODEL_SELECT_DIAG_LOCAL.last_diag = {}
+                    selected_model, fallback_used = _select_gemini_model(page, model, thinking=thinking)
+                    cdp_model_diag = dict(getattr(_MODEL_SELECT_DIAG_LOCAL, "last_diag", None) or {})
+                    if specs:
+                        up_kwargs: Dict[str, Any] = {"upload_timeout": upload_timeout, "debug_upload": debug_upload}
+                        if upload_stall_fast_fail_s is not None:
+                            up_kwargs["upload_stall_fast_fail_s"] = upload_stall_fast_fail_s
+                        _upload_playwright_attachments(page, specs, **up_kwargs)
+                    _insert_prompt_fast(page, editor, editor_selectors, prompt_text)
+                    initial_count = _count_response_elements(page, response_selectors)
+
+                    sent, dom_click_res = False, None
+                    with contextlib.suppress(Exception):
+                        dom_click_res = page.evaluate(gemini_dom_js.CLICK_SEND_BUTTON_JS)
+                    if dom_click_res is True:
+                        sent = True
+                    elif not isinstance(dom_click_res, bool):
+                        for strict in (True, False):
+                            for sel in gemini_dom_js.SCOPED_SEND_SELECTORS:
+                                btn = page.locator(sel).first
+                                with contextlib.suppress(Exception):
+                                    vis, en = btn.is_visible(timeout=800 if strict else 500), btn.is_enabled(timeout=800 if strict else 500)
+                                    if (vis is True and en is True) if strict else (bool(vis) and bool(en)):
+                                        btn.click(); sent = True; break
+                            if sent:
+                                break
+                    if not sent:
+                        can_enter: Any = None
+                        with contextlib.suppress(Exception):
+                            can_enter = page.evaluate(gemini_dom_js.CAN_DISPATCH_ENTER_JS)
+                        if can_enter is True or (not isinstance(can_enter, bool) and not _is_stop_button_visible(page)):
+                            page.keyboard.press("Enter")
+
+                    base_deadline = time.monotonic() + max(15, int(timeout))
+                    grace_eligible = int(timeout) >= MIN_STREAM_GRACE_TIMEOUT_SECONDS or _force_stream_grace_enabled()
+                    grace_cap_s = resolve_stream_grace_seconds(int(timeout)) if grace_eligible else 0
+                    hard_deadline, stream_idle_s = base_deadline + grace_cap_s, DEFAULT_STREAM_IDLE_SECONDS
+                    tracker = StreamSettleTracker(baseline_count=initial_count, min_stable_hits=3, min_stable_span_s=2.0)
+                    last_md, virtual_sleep_offset, timed_out = "", 0.0, True
+                    while True:
+                        now = time.monotonic(); eff_now = now + virtual_sleep_offset
+                        if now >= base_deadline:
+                            if not grace_eligible or grace_cap_s <= 0 or now >= hard_deadline: break
+                            if tracker.max_len <= 0 or tracker.last_growth_at is None or (eff_now - tracker.last_growth_at) > stream_idle_s: break
+                            if not tracker.grace_entered or (tracker.grace_stop_gone_at is not None and (eff_now - tracker.grace_stop_gone_at) > 15.0): break
+                        stop_active = _is_stop_button_visible(page)
+                        current_md = _extract_latest_response_markdown(page, response_selectors, min_index=initial_count)
+                        obs_count = _count_response_elements(page, response_selectors)
+                        if current_md and obs_count <= initial_count:
+                            obs_count = initial_count + 1
+                        snap = tracker.update(text=current_md, response_count=obs_count, stop_visible=stop_active, now=eff_now)
+                        if snap.normalized_text: last_md = snap.normalized_text
+                        elif not current_md: last_md = ""
+                        if snap.settled: timed_out = False; break
+                        t_before = time.monotonic()
+                        time.sleep(1.0)
+                        if (time.monotonic() - t_before) < 0.1:
+                            virtual_sleep_offset += 1.0
+
+                    if timed_out:
+                        stop_still_active = _is_stop_button_visible(page)
+                        partial_md = (_extract_latest_response_markdown(page, response_selectors, min_index=initial_count) or last_md or "").strip()
+                        base_msg = f"Timed out mid-stream while Gemini was still generating ({task_id})" if stop_still_active else (f"Timed out before Gemini response settled ({task_id})" if partial_md else f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})")
+                        _raise_cdp_timeout(task_id, timeout, page, base_msg, partial_md)
+
+                    if not last_md:
+                        if not (last_md := (_extract_latest_response_markdown(page, response_selectors, min_index=initial_count) or "").strip()):
+                            _raise_cdp_timeout(task_id, timeout, page, f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})")
+
+                    return _finalize_relay_meta({
+                        "result_md": last_md, "selected_model": selected_model, "fallback_used": fallback_used,
+                        "latency_s": round(max(0.0, time.monotonic() - started_at), 3),
+                        "raw_chars": len(prompt_text) + attach_chars, "result_chars": len(last_md),
+                        "gemini_account_prefix": route["account_prefix"], "gemini_url": target_url, "browser_reused": browser_reused,
+                    }, cdp_model_diag, target_url)
+                finally:
+                    with contextlib.suppress(Exception):
+                        page.close()
+            finally:
+                with contextlib.suppress(Exception):
+                    browser.close()
 
 
 _ORIG_BROWSER_HARNESS_PATH = BROWSER_HARNESS_PATH
 
 
-def _resolve_browser_harness_bin() -> Optional[Path]:
-    env_bin = os.environ.get("AGY_BRIDGE_BROWSER_HARNESS", "").strip()
+def _resolve_tool_bin(env_var: str, configured_path: Path, orig_path: Path, cmd_name: str) -> Optional[Path]:
+    env_bin = os.environ.get(env_var, "").strip()
     if env_bin:
         cand = Path(env_bin).expanduser()
         return cand if cand.is_file() and os.access(cand, os.X_OK) else None
-    if BROWSER_HARNESS_PATH != _ORIG_BROWSER_HARNESS_PATH:
-        cand = BROWSER_HARNESS_PATH.expanduser()
+    if configured_path != orig_path:
+        cand = configured_path.expanduser()
         return cand if cand.is_file() and os.access(cand, os.X_OK) else None
-    which_bin = shutil.which("browser-harness")
-    if which_bin:
+    if which_bin := shutil.which(cmd_name):
         cand = Path(which_bin)
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand
-    cand = BROWSER_HARNESS_PATH.expanduser()
+    cand = configured_path.expanduser()
     return cand if cand.is_file() and os.access(cand, os.X_OK) else None
+
+
+def _resolve_browser_harness_bin() -> Optional[Path]:
+    return _resolve_tool_bin("AGY_BRIDGE_BROWSER_HARNESS", BROWSER_HARNESS_PATH, _ORIG_BROWSER_HARNESS_PATH, "browser-harness")
+
+
+def _harness_status_payload(*, installed: bool, daemon_alive: bool = False, tab_attached: bool = False, ready_for_relay: bool = False, chrome_running: bool = False, permission_blocked: bool = False, usable: bool = False, needs_connect: bool = False, detail: str = "") -> Dict[str, Any]:
+    return {
+        "installed": installed, "daemon_alive": daemon_alive, "tab_attached": tab_attached,
+        "ready_for_relay": ready_for_relay, "browser_ready": ready_for_relay, "chrome_running": chrome_running,
+        "permission_blocked": permission_blocked, "usable": usable, "needs_connect": needs_connect, "detail": detail,
+    }
 
 
 def get_browser_harness_status(require_existing_daemon: bool = False) -> Dict[str, Any]:
     """Return 3-state status for browser-harness (installed/daemon/browser_ready/chrome_running)."""
     harness_bin = _resolve_browser_harness_bin()
     if harness_bin is None:
-        return {
-            "installed": False,
-            "daemon_alive": False,
-            "tab_attached": False,
-            "ready_for_relay": False,
-            "browser_ready": False,
-            "chrome_running": False,
-            "permission_blocked": False,
-            "usable": False,
-            "needs_connect": False,
-            "detail": "browser-harness binary not found",
-        }
-    cmd = [str(harness_bin), "doctor", "--json"]
-    if require_existing_daemon:
-        cmd.append("--require-existing-daemon")
+        return _harness_status_payload(installed=False, detail="browser-harness binary not found")
+    cmd = [str(harness_bin), "doctor", "--json"] + (["--require-existing-daemon"] if require_existing_daemon else [])
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=4.0,
-            check=False,
-        )
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4.0, check=False)
     except Exception as exc:
-        return {
-            "installed": True,
-            "daemon_alive": False,
-            "tab_attached": False,
-            "ready_for_relay": False,
-            "browser_ready": False,
-            "chrome_running": False,
-            "permission_blocked": False,
-            "usable": False,
-            "needs_connect": False,
-            "detail": str(exc)[:300],
-        }
+        return _harness_status_payload(installed=True, detail=str(exc)[:300])
 
-    raw_out = (proc.stdout or "").strip()
     data: Optional[Dict[str, Any]] = None
-    if raw_out:
-        try:
-            parsed = json.loads(raw_out)
-            if isinstance(parsed, dict):
+    if raw_out := (proc.stdout or "").strip():
+        with contextlib.suppress(Exception):
+            if isinstance(parsed := json.loads(raw_out), dict):
                 data = parsed
-        except Exception:
-            data = None
-
     if data is None:
         detail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()[:300]
-        return {
-            "installed": True,
-            "daemon_alive": False,
-            "tab_attached": False,
-            "ready_for_relay": False,
-            "browser_ready": False,
-            "chrome_running": False,
-            "permission_blocked": False,
-            "usable": False,
-            "needs_connect": False,
-            "detail": detail or "browser-harness doctor produced no JSON",
-        }
+        return _harness_status_payload(installed=True, detail=detail or "browser-harness doctor produced no JSON")
 
     daemon_info = data.get("daemon") if isinstance(data.get("daemon"), dict) else {}
-    daemon_alive = bool(daemon_info.get("alive"))
-    tab_attached = bool(daemon_info.get("browser_ready"))
-    chrome_running = bool(data.get("chrome_running"))
+    daemon_alive, tab_attached, chrome_running = bool(daemon_info.get("alive")), bool(daemon_info.get("browser_ready")), bool(data.get("chrome_running"))
     detail = str(data.get("detail") or (proc.stderr or "").strip() or "")[:300]
-    permission_blocked = bool(
-        data.get("permission_blocked")
-        or ("403" in detail)
-        or ("allow" in detail.lower() and "permission" in detail.lower())
-    )
-    ready_for_relay = bool(
-        tab_attached
-        or (
-            daemon_alive
-            and chrome_running
-            and not permission_blocked
-            and "awaiting" not in detail.lower()
-        )
-    )
-    browser_ready = ready_for_relay
+    permission_blocked = bool(data.get("permission_blocked") or ("403" in detail) or ("allow" in detail.lower() and "permission" in detail.lower()))
+    ready_for_relay = bool(tab_attached or (daemon_alive and chrome_running and not permission_blocked and "awaiting" not in detail.lower()))
     usable = bool(daemon_alive or chrome_running)
-    needs_connect = bool(usable and not ready_for_relay)
     if not detail:
-        detail = (
-            f"daemon_alive={daemon_alive}, tab_attached={tab_attached}, "
-            f"ready_for_relay={ready_for_relay}, chrome_running={chrome_running}"
-        )
-    return {
-        "installed": True,
-        "daemon_alive": daemon_alive,
-        "tab_attached": tab_attached,
-        "ready_for_relay": ready_for_relay,
-        "browser_ready": browser_ready,
-        "chrome_running": chrome_running,
-        "permission_blocked": permission_blocked,
-        "usable": usable,
-        "needs_connect": needs_connect,
-        "detail": detail,
-    }
+        detail = f"daemon_alive={daemon_alive}, tab_attached={tab_attached}, ready_for_relay={ready_for_relay}, chrome_running={chrome_running}"
+    return _harness_status_payload(installed=True, daemon_alive=daemon_alive, tab_attached=tab_attached, ready_for_relay=ready_for_relay, chrome_running=chrome_running, permission_blocked=permission_blocked, usable=usable, needs_connect=bool(usable and not ready_for_relay), detail=detail)
 
 
 def is_browser_harness_available() -> bool:
     """Return True if browser-harness is usable (daemon_alive or chrome_running), even before first Allow."""
-    st = get_browser_harness_status(require_existing_daemon=False)
-    return bool(st.get("usable"))
+    return bool(get_browser_harness_status(require_existing_daemon=False).get("usable"))
 
 
 def _sanitize_tab_url_for_output(raw_url: str) -> str:
@@ -4014,166 +2214,102 @@ def _sanitize_tab_url_for_output(raw_url: str) -> str:
         parsed = urllib.parse.urlsplit((raw_url or "").strip())
     except ValueError:
         return ""
-    if not parsed.scheme or not parsed.netloc:
-        return ""
-    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if (parsed.scheme and parsed.netloc) else ""
 
 
-def browser_connect(
-    wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS,
-    cdp_url: Optional[str] = None,
-    active_port_file: Optional[Path] = None,
-) -> Dict[str, Any]:
+def browser_connect(wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS, cdp_url: Optional[str] = None, active_port_file: Optional[Path] = None) -> Dict[str, Any]:
     """Establish persistent connection to existing Chrome, waiting cleanly for user Allow click."""
-    wait_s = max(1.0, float(wait_allow_seconds))
-    probe_url = cdp_url or DEFAULT_CDP_URL
-    disc = discover_cdp_endpoint(
-        cdp_url=probe_url,
-        active_port_file=active_port_file,
-        timeout=DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS,
-    )
-
-    print(
-        f"Chrome may show an 'Allow remote debugging?' popup.\n"
-        f"Keep running and click Allow in Chrome; daemon will retain persistent connection.\n"
-        f"Waiting up to {int(wait_s)}s...",
-        file=sys.stderr,
-        flush=True,
-    )
+    wait_s, probe_url = max(1.0, float(wait_allow_seconds)), cdp_url or DEFAULT_CDP_URL
+    disc = discover_cdp_endpoint(cdp_url=probe_url, active_port_file=active_port_file, timeout=DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS)
+    print(f"Chrome may show an 'Allow remote debugging?' popup.\nKeep running and click Allow in Chrome; daemon will retain persistent connection.\nWaiting up to {int(wait_s)}s...", file=sys.stderr, flush=True)
 
     harness_bin = _resolve_browser_harness_bin()
     if harness_bin is not None:
-        connect_script = (
-            "import json\n"
-            "t = list_tabs(include_chrome=False)\n"
-            'print("AGY_CONNECT_TABS:" + json.dumps([x.get("url", "") for x in t], ensure_ascii=False), flush=True)\n'
-        )
-        sub_timeout = wait_s + 15.0
+        connect_script = "import json\nt = list_tabs(include_chrome=False)\nprint(\"AGY_CONNECT_TABS:\" + json.dumps([x.get(\"url\", \"\") for x in t], ensure_ascii=False), flush=True)\n"
         try:
-            proc = subprocess.run(
-                [str(harness_bin)],
-                input=connect_script,
-                capture_output=True,
-                text=True,
-                timeout=sub_timeout,
-                check=False,
-                env=detect_display_env(),
-            )
+            proc = subprocess.run([str(harness_bin)], input=connect_script, capture_output=True, text=True, timeout=wait_s + 15.0, check=False, env=detect_display_env())
         except subprocess.TimeoutExpired as exc:
-            raise WebRelayAuthError(
-                f"Timed out after {int(wait_s)}s waiting for Chrome Allow authorization via browser-harness. "
-                f"Re-run `agy-bridge browser connect --wait-allow {int(wait_s)}` and click Allow in Chrome."
-            ) from exc
+            raise WebRelayAuthError(f"Timed out after {int(wait_s)}s waiting for Chrome Allow authorization via browser-harness. Re-run `agy-bridge browser connect --wait-allow {int(wait_s)}` and click Allow in Chrome.") from exc
         except OSError as exc:
             raise WebRelayError(f"Failed to run browser-harness connect: {exc}") from exc
-
         tab_urls: Optional[List[str]] = None
         for line in reversed((proc.stdout or "").splitlines()):
             s = line.strip()
-            idx = s.find("AGY_CONNECT_TABS:")
-            if idx >= 0:
-                try:
-                    parsed = json.loads(s[idx + len("AGY_CONNECT_TABS:") :].strip())
-                    if isinstance(parsed, list):
+            if (idx := s.find("AGY_CONNECT_TABS:")) >= 0:
+                with contextlib.suppress(json.JSONDecodeError):
+                    if isinstance(parsed := json.loads(s[idx + len("AGY_CONNECT_TABS:") :].strip()), list):
                         tab_urls = [str(u) for u in parsed]
                         break
-                except json.JSONDecodeError:
-                    continue
-
         if tab_urls is None or proc.returncode != 0:
             err_msg = redact_ws_url((proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()) or ""
-            low = err_msg.lower()
-            if any(tok in low for tok in ("403", "allow", "permission", "timeout", "timed out", "unauthorized")):
-                raise WebRelayAuthError(
-                    f"Chrome authorization pending or denied ({err_msg[-300:]}). "
-                    f"Re-run `agy-bridge browser connect --wait-allow {int(wait_s)}` and click Allow."
-                )
+            if any(tok in err_msg.lower() for tok in ("403", "allow", "permission", "timeout", "timed out", "unauthorized")):
+                raise WebRelayAuthError(f"Chrome authorization pending or denied ({err_msg[-300:]}). Re-run `agy-bridge browser connect --wait-allow {int(wait_s)}` and click Allow.")
             raise WebRelayError(f"browser-harness connect failed: {err_msg[-300:]}")
-
-        gemini_tabs = [
-            _sanitize_tab_url_for_output(u)
-            for u in tab_urls
-            if infer_gemini_route([u])["source"] == "existing_tab"
-        ]
+        gemini_tabs = [_sanitize_tab_url_for_output(u) for u in tab_urls if infer_gemini_route([u])["source"] == "existing_tab"]
         st = get_browser_harness_status(require_existing_daemon=False)
-        return {
-            "status": "OK",
-            "command": "browser_connect",
-            "channel": "browser-harness",
-            "browser_ready": bool(st.get("browser_ready", True) or tab_urls is not None),
-            "endpoint": disc.get("redacted_ws_url") or redact_ws_url(probe_url),
-            "gemini_tabs": gemini_tabs,
-            "tab_count": len(tab_urls),
-            "recommended_action": "Ready for automated relay: agy-bridge relay --task-id <taskId> --mode auto",
-        }
+        return {"status": "OK", "command": "browser_connect", "channel": "browser-harness", "browser_ready": bool(st.get("browser_ready", True) or tab_urls is not None), "endpoint": disc.get("redacted_ws_url") or redact_ws_url(probe_url), "gemini_tabs": gemini_tabs, "tab_count": len(tab_urls), "recommended_action": "Ready for automated relay: agy-bridge relay --task-id <taskId> --mode auto"}
 
-    ws_target = disc.get("browser_ws_url") or (probe_url if disc.get("reachable") else None)
+    ws_target = disc.get("browser_ws_url") or (probe_url if (disc.get("reachable") or disc.get("state") == "permission_blocked") else None)
     if not ws_target:
-        if disc.get("state") == "permission_blocked":
-            ws_target = probe_url
-        else:
-            raise WebRelayError(
-                f"No existing Chrome CDP endpoint found ({disc.get('detail')}). "
-                "Start Chrome or run `agy-bridge browser start`."
-            )
-
+        raise WebRelayError(f"No existing Chrome CDP endpoint found ({disc.get('detail')}). Start Chrome or run `agy-bridge browser start`.")
     if not _playwright_available():
         raise WebRelayError("Neither browser-harness nor Playwright is installed; cannot connect to Chrome.")
-
     from playwright.sync_api import sync_playwright
-
-    tab_urls_pw: List[str] = []
     try:
-        with _loopback_no_proxy_env():
-            with sync_playwright() as pw:
-                browser = pw.chromium.connect_over_cdp(ws_target, timeout=wait_s * 1000.0)
-                try:
-                    for ctx in getattr(browser, "contexts", []) or []:
-                        for pg in getattr(ctx, "pages", []) or []:
-                            u = getattr(pg, "url", None)
-                            if isinstance(u, str) and u:
-                                tab_urls_pw.append(u)
-                finally:
-                    try:
-                        browser.close()
-                    except Exception:
-                        pass
+        with _loopback_no_proxy_env(), sync_playwright() as pw:
+            browser = pw.chromium.connect_over_cdp(ws_target, timeout=wait_s * 1000.0)
+            try:
+                tab_urls_pw = _pw_collect_tab_urls(browser)
+            finally:
+                with contextlib.suppress(Exception):
+                    browser.close()
     except Exception as exc:
         err_clean = redact_ws_url(str(exc)) or str(exc)
-        raise WebRelayAuthError(
-            f"Failed or timed out waiting {int(wait_s)}s for Chrome CDP authorization ({err_clean}). "
-            f"Re-run `agy-bridge browser connect --wait-allow {int(wait_s)}` and click Allow in Chrome."
-        ) from exc
-
-    gemini_tabs_pw = [
-        _sanitize_tab_url_for_output(u)
-        for u in tab_urls_pw
-        if infer_gemini_route([u])["source"] == "existing_tab"
-    ]
-    return {
-        "status": "OK",
-        "command": "browser_connect",
-        "channel": "cdp",
-        "browser_ready": True,
-        "endpoint": disc.get("redacted_ws_url") or redact_ws_url(ws_target),
-        "gemini_tabs": gemini_tabs_pw,
-        "tab_count": len(tab_urls_pw),
-        "recommended_action": "Ready for automated relay: agy-bridge relay --task-id <taskId> --mode cdp --reuse-existing",
-    }
+        raise WebRelayAuthError(f"Failed or timed out waiting {int(wait_s)}s for Chrome CDP authorization ({err_clean}). Re-run `agy-bridge browser connect --wait-allow {int(wait_s)}` and click Allow in Chrome.") from exc
+    gemini_tabs_pw = [_sanitize_tab_url_for_output(u) for u in tab_urls_pw if infer_gemini_route([u])["source"] == "existing_tab"]
+    return {"status": "OK", "command": "browser_connect", "channel": "cdp", "browser_ready": True, "endpoint": disc.get("redacted_ws_url") or redact_ws_url(ws_target), "gemini_tabs": gemini_tabs_pw, "tab_count": len(tab_urls_pw), "recommended_action": "Ready for automated relay: agy-bridge relay --task-id <taskId> --mode cdp --reuse-existing"}
 
 
 def _build_harness_model_candidates(requested_model: str) -> List[str]:
-    ordered: List[str] = []
-    seen = set()
+    ordered, seen = [], set()
     for item in (requested_model, "4 Carbon", "4 Hydrogen"):
-        norm = (item or "").strip()
-        if not norm:
-            continue
-        key = norm.lower()
-        if key not in seen:
-            seen.add(key)
+        if (norm := (item or "").strip()) and norm.lower() not in seen:
+            seen.add(norm.lower())
             ordered.append(norm)
     return ordered
+
+
+def _shared_js_const_pairs(*, js_mode: bool) -> List[Tuple[str, str]]:
+    """Return shared JS source snippets and selector lists formatted for Python harness or Node runner."""
+    sfx = "_SRC" if js_mode else "_FN"
+    dz_key = "DROPZONE_JS_SRC" if js_mode else "DROPZONE_UPLOAD_JS_FN"
+    pairs = [
+        ("ENABLE_DROPZONE_UPLOAD", ("true" if js_mode else "True") if _dropzone_upload_enabled() else ("false" if js_mode else "False")),
+        ("DROPZONE_MAX_BYTES", str(DROPZONE_MAX_BYTES)),
+        ("DROPZONE_CHUNK_B64_CHARS", str(DROPZONE_CHUNK_B64_CHARS)),
+        ("EXTRACT_JS" + sfx, json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip())),
+        ("STREAM_SETTLE_JS" + sfx, json.dumps(STREAM_SETTLE_TRACKER_JS.strip())),
+        ("COMPOSER_DOM_JS" + sfx, json.dumps(gemini_dom_js.COMPOSER_CONTROLS_JS.strip())),
+        (dz_key, json.dumps(gemini_dom_js.DROPZONE_UPLOAD_JS.strip())),
+        ("TAG_BASELINE_TURNS_JS" + sfx, json.dumps(gemini_dom_js.TAG_BASELINE_TURNS_JS.strip())),
+        ("FIND_ACTIVE_TURN_JS" + sfx, json.dumps(gemini_dom_js.FIND_ACTIVE_TURN_JS.strip())),
+        ("INSERT_JS" + sfx, json.dumps(INSERT_TEXT_JS.strip())),
+        ("OPEN_MENU_JS" + sfx, json.dumps(OPEN_UPLOAD_MENU_JS.strip())),
+        ("CLICK_ITEM_JS" + sfx, json.dumps(CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip())),
+        ("SCORE_INPUT_JS" + sfx, json.dumps(SCORE_AND_MARK_FILE_INPUT_JS.strip())),
+        ("PROBE_UPLOAD_JS" + sfx, json.dumps(PROBE_UPLOAD_STATE_JS.strip())),
+        ("UPLOAD_PREVIEW_SELECTORS", json.dumps(list(UPLOAD_PREVIEW_SELECTORS))),
+        ("UPLOAD_ERROR_SELECTORS", json.dumps(list(UPLOAD_ERROR_SELECTORS))),
+        ("RESPONSE_SELECTORS", json.dumps(["model-response .markdown", "message-content .markdown", "model-response", '[data-message-author-role="model"]'])),
+        ("EDITOR_SELECTORS", json.dumps(list(DEFAULT_EDITOR_SELECTORS))),
+    ]
+    if not js_mode:
+        pairs.extend([
+            ("STOP_DOM_JS_FN", json.dumps(gemini_dom_js.STOP_CONTROLS_JS.strip())),
+            ("CLEAR_EDITOR_JS_FN", json.dumps(CLEAR_EDITOR_JS.strip())),
+            ("READ_EDITOR_JS_FN", json.dumps(READ_EDITOR_TEXT_JS.strip())),
+        ])
+    return pairs
 
 
 def _build_browser_harness_relay_script(
@@ -4194,253 +2330,57 @@ def _build_browser_harness_relay_script(
     upload_stall_fast_fail_s: Optional[float] = None,
 ) -> str:
     combined_attachments: List[str] = []
-    for item in [snapshot_path_str, *list(attachments)]:
-        s = (item or "").strip()
-        if s and s not in combined_attachments:
+    for item in (snapshot_path_str, *list(attachments)):
+        if (s := (item or "").strip()) and s not in combined_attachments:
             combined_attachments.append(s)
     cand_list = list(candidates) if candidates else _build_harness_model_candidates("4 Neon")
     target_gemini = (gemini_url or "").strip() or DEFAULT_GEMINI_URL
-    assets_dir_str = (
-        str(Path(assets_out_dir).expanduser().resolve())
-        if assets_out_dir is not None and str(assets_out_dir).strip()
-        else ""
-    )
+    assets_dir_str = str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None and str(assets_out_dir).strip() else ""
     legacy_single_tab = os.environ.get("AGY_BRIDGE_LEGACY_SINGLE_TAB") == "1"
-    extract_fn_literal = json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip())
-    stream_settle_js_literal = json.dumps(STREAM_SETTLE_TRACKER_JS.strip())
-    composer_dom_js_literal = json.dumps(gemini_dom_js.COMPOSER_CONTROLS_JS.strip())
-    stop_dom_js_literal = json.dumps(gemini_dom_js.STOP_CONTROLS_JS.strip())
-    dropzone_dom_js_literal = json.dumps(gemini_dom_js.DROPZONE_UPLOAD_JS.strip())
-    tag_turns_js_literal = json.dumps(gemini_dom_js.TAG_BASELINE_TURNS_JS.strip())
-    find_turn_js_literal = json.dumps(gemini_dom_js.FIND_ACTIVE_TURN_JS.strip())
     stream_settle_py_src = "\n".join([
         "_THINKING_TOGGLE_LINE_RE = re.compile(" + json.dumps(_THINKING_TOGGLE_LINE_RE.pattern) + ", re.IGNORECASE)",
         "_BARE_SENTINEL_RE = re.compile(" + json.dumps(_BARE_SENTINEL_RE.pattern) + ", re.IGNORECASE)",
-        inspect.getsource(normalize_stream_text),
-        inspect.getsource(is_bare_extraction_sentinel),
-        inspect.getsource(StreamSettleSnapshot),
-        inspect.getsource(StreamSettleTracker),
+        "_MULTI_NL_RE = re.compile(" + json.dumps(_MULTI_NL_RE.pattern) + ")",
+        "_FENCE_RE = re.compile(" + json.dumps(_FENCE_RE.pattern) + ")",
+        *(inspect.getsource(obj) for obj in (normalize_stream_text, is_bare_extraction_sentinel, _has_odd_fence, StreamSettleSnapshot, StreamSettleTracker)),
     ])
-    open_menu_fn_literal = json.dumps(OPEN_UPLOAD_MENU_JS.strip())
-    click_item_fn_literal = json.dumps(CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip())
-    score_input_fn_literal = json.dumps(SCORE_AND_MARK_FILE_INPUT_JS.strip())
-    probe_upload_fn_literal = json.dumps(PROBE_UPLOAD_STATE_JS.strip())
-
-    if legacy_single_tab:
-        tab_helpers_block = r"""sid = None
-
-def _s_cdp(method, _response_timeout=30.0, **params):
-    return cdp(method, **params)
-
-def _s_js(expression, _response_timeout=30.0):
-    return js(expression)
-
-def _s_goto(url, _response_timeout=30.0):
-    return goto_url(url)
-
-def _s_dispatch_key(selector, key="Enter", event="keydown"):
-    return dispatch_key(selector, key, event)
-
-def _s_upload(file_paths, selector='input[type="file"][data-agy-idx="0"]'):
-    items = [file_paths] if isinstance(file_paths, str) else list(file_paths)
-    for fp in items:
-        upload_file(selector, fp)
-"""
-        tab_open_block = r"""    tid = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]
-    switch_tab(tid)
-    activate_tab(tid)
-    _s_goto(target_url)"""
-        tab_close_block = r"""    if tid is not None:
-        try:
-            close_tab(tid)
-        except Exception:
-            pass"""
-    else:
-        tab_helpers_block = r"""sid = None
-
-def _s_cdp(method, _response_timeout=30.0, **params):
-    return cdp(method, session_id=sid, _response_timeout=_response_timeout, **params)
-
-def _s_js(expression, _response_timeout=30.0):
-    if sid is None and "js" in globals() and callable(globals()["js"]):
-        return globals()["js"](expression)
-    res = _s_cdp(
-        "Runtime.evaluate",
-        expression=expression,
-        returnByValue=True,
-        awaitPromise=True,
-        _response_timeout=_response_timeout,
-    )
-    if isinstance(res, dict):
-        details = res.get("exceptionDetails")
-        inner = res.get("result")
-        if details or (isinstance(inner, dict) and inner.get("subtype") == "error"):
-            desc = ""
-            if isinstance(inner, dict):
-                desc = str(inner.get("description") or "")
-            if not desc and isinstance(details, dict):
-                exc = details.get("exception")
-                if isinstance(exc, dict):
-                    desc = str(exc.get("description") or exc.get("value") or exc.get("className") or "")
-                if not desc:
-                    desc = str(details.get("text") or "")
-            raise RuntimeError(f"JavaScript evaluation failed: {desc or 'Runtime.evaluate error'}")
-        if isinstance(inner, dict):
-            if "value" in inner:
-                return inner["value"]
-            if "unserializableValue" in inner:
-                return inner["unserializableValue"]
-            return None
-        if "value" in res:
-            return res["value"]
-    return res
-
-def _s_goto(url, _response_timeout=30.0):
-    return _s_cdp("Page.navigate", url=url, _response_timeout=_response_timeout)
-
-def _s_dispatch_key(selector, key="Enter", event="keydown"):
-    kc_map = {"Enter": 13, "Tab": 9, "Escape": 27, "Backspace": 8, " ": 32}
-    kc = kc_map.get(key, ord(key) if len(key) == 1 else 0)
-    _s_js(
-        f"(()=>{{const e=document.querySelector({json.dumps(selector)});"
-        f"if(e){{e.focus();e.dispatchEvent(new KeyboardEvent({json.dumps(event)},{{key:{json.dumps(key)},code:{json.dumps(key)},keyCode:{kc},which:{kc},bubbles:true}}));}}}})()"
-    )
-
-def _s_upload(file_paths, selector='input[type="file"][data-agy-idx="0"]'):
-    doc = _s_cdp("DOM.getDocument", depth=-1)
-    root_id = (doc.get("root") or {}).get("nodeId") if isinstance(doc, dict) else None
-    if not root_id:
-        raise RuntimeError("UPLOAD_ERROR:DOM.getDocument returned no root nodeId")
-    qres = _s_cdp("DOM.querySelector", nodeId=root_id, selector=selector)
-    input_id = qres.get("nodeId") if isinstance(qres, dict) else None
-    if not input_id:
-        shadow_eval = _s_cdp(
-            "Runtime.evaluate",
-            expression=(
-                "(() => {"
-                "const sel = " + json.dumps(selector) + ";"
-                "const walk = (root, seen) => {"
-                "  if (!root || seen.has(root)) return null;"
-                "  seen.add(root);"
-                "  if (root.querySelector) { const hit = root.querySelector(sel); if (hit) return hit; }"
-                "  if (root.querySelectorAll) {"
-                "    for (const el of root.querySelectorAll('*')) {"
-                "      if (el.shadowRoot) { const sub = walk(el.shadowRoot, seen); if (sub) return sub; }"
-                "    }"
-                "  }"
-                "  return null;"
-                "};"
-                "return walk(document, new Set());"
-                "})()"
-            ),
-            returnByValue=False,
-        )
-        obj_id = (
-            (shadow_eval.get("result") or {}).get("objectId")
-            if isinstance(shadow_eval, dict)
-            else None
-        )
-        if obj_id:
-            req_res = _s_cdp("DOM.requestNode", objectId=obj_id)
-            input_id = req_res.get("nodeId") if isinstance(req_res, dict) else None
-    if not input_id:
-        raise RuntimeError(f"UPLOAD_ERROR:DOM.querySelector found no node for {selector}")
-    files_arg = [file_paths] if isinstance(file_paths, str) else list(file_paths)
-    return _s_cdp("DOM.setFileInputFiles", nodeId=input_id, files=files_arg)
-"""
-        tab_open_block = r"""    tid = cdp("Target.createTarget", url="about:blank", background=True, _response_timeout=15.0)["targetId"]
-    sid = cdp("Target.attachToTarget", targetId=tid, flatten=True, _response_timeout=15.0)["sessionId"]
-    for _dom in ("Page.enable", "DOM.enable", "Runtime.enable"):
-        _s_cdp(_dom, _response_timeout=15.0)
-    try:
-        cdp("Emulation.setFocusEmulationEnabled", session_id=sid, enabled=True, _response_timeout=10.0)
-    except Exception:
-        pass
-    try:
-        cdp("Page.setWebLifecycleState", session_id=sid, state="active", _response_timeout=10.0)
-    except Exception:
-        pass
-    _s_goto(target_url)"""
-        tab_close_block = r"""    if sid is not None:
-        try:
-            cdp("Target.detachFromTarget", sessionId=sid, _response_timeout=10.0)
-        except Exception:
-            pass
-    if tid is not None:
-        try:
-            cdp("Target.closeTarget", targetId=tid, _response_timeout=10.0)
-        except Exception:
-            pass"""
-
-    template = r"""import base64, json, mimetypes, os, re, time
-from typing import Optional
-
-__STREAM_SETTLE_PY_SRC__
-
-GEMINI_URL = __GEMINI_URL__
-TASK_ID = __TASK_ID__
-TASK_TEXT = __TASK_TEXT__
-ATTACHMENTS = __ATTACHMENTS__
-ASSETS_OUT_DIR = __ASSETS_OUT_DIR__
-CANDIDATES = __CANDIDATES__
-THINKING = __THINKING__
-TOOL_MODE = __TOOL_MODE__
-TIMEOUT_S = __TIMEOUT_S__
-UPLOAD_TIMEOUT_S = __UPLOAD_TIMEOUT_S__
-RETRY_TIMEOUT_S = __RETRY_TIMEOUT_S__
-EXTRACT_EVAL_TIMEOUT_S = max(30.0, min(90.0, float(TIMEOUT_S) * 0.25))
-UPLOAD_STALL_FAST_FAIL_S = __UPLOAD_STALL_FAST_FAIL_S__
-DEBUG_UPLOAD = __DEBUG_UPLOAD__
-SLOT_ID = __SLOT_ID__
-ENABLE_DROPZONE_UPLOAD = __ENABLE_DROPZONE_UPLOAD__
-DROPZONE_MAX_BYTES = __DROPZONE_MAX_BYTES__
-DROPZONE_CHUNK_B64_CHARS = __DROPZONE_CHUNK_B64_CHARS__
-EXTRACT_JS_FN = __EXTRACT_JS_FN__
-STREAM_SETTLE_JS_FN = __STREAM_SETTLE_JS_FN__
-COMPOSER_DOM_JS_FN = __COMPOSER_DOM_JS_FN__
-STOP_DOM_JS_FN = __STOP_DOM_JS_FN__
-DROPZONE_UPLOAD_JS_FN = __DROPZONE_UPLOAD_JS_FN__
-TAG_BASELINE_TURNS_JS_FN = __TAG_BASELINE_TURNS_JS_FN__
-FIND_ACTIVE_TURN_JS_FN = __FIND_ACTIVE_TURN_JS_FN__
-OPEN_MENU_JS_FN = __OPEN_MENU_JS_FN__
-CLICK_ITEM_JS_FN = __CLICK_ITEM_JS_FN__
-SCORE_INPUT_JS_FN = __SCORE_INPUT_JS_FN__
-PROBE_UPLOAD_JS_FN = __PROBE_UPLOAD_JS_FN__
-UPLOAD_PREVIEW_SELECTORS = __UPLOAD_PREVIEW_SELECTORS__
-UPLOAD_ERROR_SELECTORS = __UPLOAD_ERROR_SELECTORS__
-RESPONSE_SELECTORS = [
-    "model-response .markdown",
-    "message-content .markdown",
-    "model-response",
-    '[data-message-author-role="model"]',
-]
-CHUNK_SIZE = 20480
-RESULT_PREFIX = "AGY_RELAY_RESULT_JSON:"
-_CHAT_URL_PATH_RE = re.compile(r"/app/[A-Za-z0-9_-]{6,}")
-
+    scalars = [
+        ("LEGACY_SINGLE_TAB", repr(legacy_single_tab)), ("GEMINI_URL", json.dumps(target_gemini)),
+        ("TASK_ID", json.dumps(task_id)), ("TASK_TEXT", json.dumps(task_text)),
+        ("ATTACHMENTS", json.dumps(combined_attachments)), ("ASSETS_OUT_DIR", json.dumps(assets_dir_str)),
+        ("CANDIDATES", json.dumps(cand_list)), ("THINKING", json.dumps(thinking)), ("TOOL_MODE", json.dumps(tool_mode or "")),
+        ("TIMEOUT_S", str(int(max(15, int(timeout))))), ("UPLOAD_TIMEOUT_S", str(float(max(5.0, float(upload_timeout))))),
+        ("RETRY_TIMEOUT_S", str(suggested_retry_timeout(timeout))),
+        ("EXTRACT_EVAL_TIMEOUT_S", "max(30.0, min(90.0, float(TIMEOUT_S) * 0.25))"),
+        ("UPLOAD_STALL_FAST_FAIL_S", str(float(resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s)))),
+        ("DEBUG_UPLOAD", repr(bool(debug_upload))), ("SLOT_ID", str(int(max(0, int(slot_id))))),
+        ("CHUNK_SIZE", "20480"), ("RESULT_PREFIX", "'AGY_RELAY_RESULT_JSON:'"),
+        ("_CHAT_URL_PATH_RE", "re.compile(r'/app/[A-Za-z0-9_-]{6,}')"),
+    ] + _shared_js_const_pairs(js_mode=False)
+    header = "\n".join(["import base64, json, mimetypes, os, re, time", "from typing import Optional", stream_settle_py_src] + [f"{k} = {v}" for k, v in scalars])
+    body = r"""
 def _persist_chat_url(url_val):
     target = (os.environ.get("AGY_BRIDGE_CHAT_URL_FILE") or "").strip()
-    if not target or not url_val:
-        return
+    if not target or not url_val: return
     tmp_p = f"{target}.{os.getpid()}.tmp"
     try:
-        parent = os.path.dirname(target)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
+        if os.path.dirname(target): os.makedirs(os.path.dirname(target), exist_ok=True)
         with open(tmp_p, "w", encoding="utf-8") as fh:
-            fh.write(str(url_val).strip() + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+            fh.write(str(url_val).strip() + "\n"); fh.flush(); os.fsync(fh.fileno())
         os.replace(tmp_p, target)
     except Exception:
         try:
-            if os.path.exists(tmp_p):
-                os.unlink(tmp_p)
-        except Exception:
-            pass
+            if os.path.exists(tmp_p): os.unlink(tmp_p)
+        except Exception: pass
 
-def _emit(payload):
-    print(RESULT_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
+def _emit(payload): print(RESULT_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
+
+def _emit_timeout(err_prefix, chat_url, partial_md=""):
+    _emit({
+        "ok": False, "auth_error": False, "upload_error": False, "timeout_error": True,
+        "partial_md": partial_md, "partial_chars": len(partial_md), "chat_url": chat_url,
+        "error": f"{err_prefix}Retry with --timeout __RETRY_TIMEOUT_S__; chat_url={chat_url or '<unavailable>'}. Recover via `agy-bridge pull-doc --task-id {TASK_ID} --latest --collect` or Copy + `agy-bridge submit --task-id {TASK_ID} --clipboard && agy-bridge collect --task-id {TASK_ID}`.",
+    })
 
 def _infer_target_url(raw_url):
     req = (raw_url or "").strip()
@@ -4448,1265 +2388,463 @@ def _infer_target_url(raw_url):
         m_p = re.match(r"^https://gemini\.google\.com(/u/\d+)?(?:/|$)", req)
         return req, ((m_p.group(1) or "") if m_p else "")
     tab_urls = []
-    try:
-        for t in list_tabs(include_chrome=False):
-            if isinstance(t, dict) and t.get("url"):
-                tab_urls.append(str(t.get("url")))
-    except Exception:
-        pass
-    try:
-        cur = current_tab()
-        if isinstance(cur, dict) and cur.get("url"):
-            tab_urls.append(str(cur.get("url")))
-    except Exception:
-        pass
+    for getter in (lambda: [t.get("url") for t in list_tabs(include_chrome=False) if isinstance(t, dict)], lambda: [(current_tab() or {}).get("url")]):
+        try: tab_urls.extend(str(u) for u in getter() if u)
+        except Exception: pass
     for u in tab_urls:
-        clean = u.split("?", 1)[0].split("#", 1)[0]
-        m = re.match(r"^https://gemini\.google\.com(?P<prefix>/u/\d+)?/app(?:/.*)?$", clean)
-        if m:
-            prefix = m.group("prefix") or ""
-            return f"https://gemini.google.com{prefix}/app", prefix
+        if (m := re.match(r"^https://gemini\.google\.com(?P<prefix>/u/\d+)?/app(?:/.*)?$", u.split("?", 1)[0].split("#", 1)[0])):
+            return f"https://gemini.google.com{m.group('prefix') or ''}/app", m.group("prefix") or ""
     return "https://gemini.google.com/app", ""
 
-__TAB_HELPERS_BLOCK__
+sid = None
+
+def _s_cdp(method, _response_timeout=30.0, **params):
+    return cdp(method, **params) if LEGACY_SINGLE_TAB else cdp(method, session_id=sid, _response_timeout=_response_timeout, **params)
+
+def _s_js(expression, _response_timeout=30.0):
+    if LEGACY_SINGLE_TAB: return js(expression)
+    if sid is None and "js" in globals() and callable(globals()["js"]): return globals()["js"](expression)
+    res = _s_cdp("Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True, _response_timeout=_response_timeout)
+    if isinstance(res, dict):
+        details, inner = res.get("exceptionDetails"), res.get("result")
+        if details or (isinstance(inner, dict) and inner.get("subtype") == "error"):
+            exc = details.get("exception") if isinstance(details, dict) else None
+            desc = (inner.get("description") if isinstance(inner, dict) else "") or ((exc.get("description") or exc.get("value") or exc.get("className") or "") if isinstance(exc, dict) else "") or (str(details.get("text") or "") if isinstance(details, dict) else "")
+            raise RuntimeError(f"JavaScript evaluation failed: {desc or 'Runtime.evaluate error'}")
+        if isinstance(inner, dict): return inner.get("value", inner.get("unserializableValue"))
+        if "value" in res: return res["value"]
+    return res
+
+def _call_js(fn_src, arg=None, _response_timeout=30.0):
+    return _s_js(f"({fn_src})({'' if arg is None else json.dumps(arg)})", _response_timeout=_response_timeout)
+
+def _s_goto(url, _response_timeout=30.0):
+    return goto_url(url) if LEGACY_SINGLE_TAB else _s_cdp("Page.navigate", url=url, _response_timeout=_response_timeout)
+
+def _s_dispatch_key(selector, key="Enter", event="keydown"):
+    if LEGACY_SINGLE_TAB: return dispatch_key(selector, key, event)
+    kc = {"Enter": 13, "Tab": 9, "Escape": 27, "Backspace": 8, " ": 32}.get(key, ord(key) if len(key) == 1 else 0)
+    _s_js(f"(()=>{{const e=document.querySelector({json.dumps(selector)});if(e){{e.focus();e.dispatchEvent(new KeyboardEvent({json.dumps(event)},{{key:{json.dumps(key)},code:{json.dumps(key)},keyCode:{kc},which:{kc},bubbles:true}}));}}}})()")
+
+def _s_upload(file_paths, selector='input[type="file"][data-agy-idx="0"]'):
+    items = [file_paths] if isinstance(file_paths, str) else list(file_paths)
+    if LEGACY_SINGLE_TAB:
+        for fp in items: upload_file(selector, fp)
+        return
+    doc = _s_cdp("DOM.getDocument", depth=-1)
+    root_id = (doc.get("root") or {}).get("nodeId") if isinstance(doc, dict) else None
+    if not root_id: raise RuntimeError("UPLOAD_ERROR:DOM.getDocument returned no root nodeId")
+    qres = _s_cdp("DOM.querySelector", nodeId=root_id, selector=selector)
+    input_id = qres.get("nodeId") if isinstance(qres, dict) else None
+    if not input_id:
+        sh = _s_cdp("Runtime.evaluate", expression=("(() => {const sel = " + json.dumps(selector) + ";const walk = (root, seen) => {if (!root || seen.has(root)) return null; seen.add(root); if (root.querySelector) { const hit = root.querySelector(sel); if (hit) return hit; } if (root.querySelectorAll) { for (const el of root.querySelectorAll('*')) { if (el.shadowRoot) { const sub = walk(el.shadowRoot, seen); if (sub) return sub; } } } return null;}; return walk(document, new Set());})()"), returnByValue=False)
+        if (obj_id := (sh.get("result") or {}).get("objectId") if isinstance(sh, dict) else None):
+            input_id = (_s_cdp("DOM.requestNode", objectId=obj_id) or {}).get("nodeId")
+    if not input_id: raise RuntimeError(f"UPLOAD_ERROR:DOM.querySelector found no node for {selector}")
+    return _s_cdp("DOM.setFileInputFiles", nodeId=input_id, files=items)
+
+_ESCAPE_JS = '''(() => { const p = document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role="menu"]'); if (p) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true})); })()'''
 
 def _check_auth():
-    state = _s_js('''(() => {
-      const u = (location.href || '').toLowerCase();
-      if (u.includes('accounts.google.com') || u.includes('/servicelogin') || u.includes('/signin') || u.includes('sorry/index')) {
-        return 'redirect:' + location.href;
-      }
-      const authSel = 'input[type="password"], iframe[src*="recaptcha"], iframe[src*="turnstile"], .g-recaptcha, #captcha-form';
-      if (document.querySelector(authSel)) {
-        return 'auth_gate:' + location.href;
-      }
-      return '';
-    })()''')
-    return state or ""
+    return _s_js('''(() => { const u = (location.href || '').toLowerCase(); if (u.includes('accounts.google.com') || u.includes('/servicelogin') || u.includes('/signin') || u.includes('sorry/index')) return 'redirect:' + location.href; const authSel = 'input[type="password"], iframe[src*="recaptcha"], iframe[src*="turnstile"], .g-recaptcha, #captcha-form'; return document.querySelector(authSel) ? ('auth_gate:' + location.href) : ''; })()''') or ""
 
 def _wait_ready(max_wait=35.0):
-    env_wait = (os.environ.get("AGY_BRIDGE_READY_TIMEOUT_S") or "").strip()
-    if env_wait:
+    if (env_wait := (os.environ.get("AGY_BRIDGE_READY_TIMEOUT_S") or "").strip()):
         try:
-            parsed_wait = float(env_wait)
-            if parsed_wait > 0:
-                max_wait = parsed_wait
-        except Exception:
-            pass
-    started = time.monotonic()
+            if float(env_wait) > 0: max_wait = float(env_wait)
+        except Exception: pass
+    started, reloaded, box_first_seen_at = time.monotonic(), False, None
     dl = started + max_wait
-    reloaded = False
-    box_first_seen_at = None
     while time.monotonic() < dl:
-        auth = _check_auth()
-        if auth:
-            return False, auth
-        state = _s_js('''(() => {
-          const box = document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]');
-          const modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]');
-          const r1 = box ? box.getBoundingClientRect() : null;
-          const r2 = modeBtn ? modeBtn.getBoundingClientRect() : null;
-          const boxVis = Boolean(r1 && r1.width > 0 && r1.height > 0);
-          const modeVis = Boolean(r2 && r2.width > 0 && r2.height > 0);
-          return {
-            boxVis,
-            modeVis,
-            readyState: document.readyState || '',
-            textLen: ((document.body && document.body.innerText) || '').trim().length,
-          };
-        })()''')
-        if state is True:
-            return True, ""
+        if (auth := _check_auth()): return False, auth
+        state = _s_js('''(() => { const box = document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]'), modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]'), vis = el => { const r = el ? el.getBoundingClientRect() : null; return Boolean(r && r.width > 0 && r.height > 0); }; return { boxVis: vis(box), modeVis: vis(modeBtn), readyState: document.readyState || '', textLen: ((document.body && document.body.innerText) || '').trim().length }; })()''')
+        if state is True: return True, ""
         if isinstance(state, dict):
-            if state.get("boxVis") and state.get("modeVis"):
-                return True, ""
+            if state.get("boxVis") and state.get("modeVis"): return True, ""
             if state.get("boxVis"):
-                if box_first_seen_at is None:
-                    box_first_seen_at = time.monotonic()
-                elif (time.monotonic() - box_first_seen_at) >= 2.0:
-                    return True, ""
+                if box_first_seen_at is None: box_first_seen_at = time.monotonic()
+                elif (time.monotonic() - box_first_seen_at) >= 2.0: return True, ""
             else:
                 box_first_seen_at = None
-                if (
-                    not reloaded
-                    and (time.monotonic() - started) >= 15.0
-                    and (state.get("readyState") != "complete" or int(state.get("textLen") or 0) < 40)
-                ):
+                if not reloaded and (time.monotonic() - started) >= 15.0 and (state.get("readyState") != "complete" or int(state.get("textLen") or 0) < 40):
                     reloaded = True
-                    try:
-                        _s_js("location.reload()")
-                    except Exception:
-                        pass
-                    wait(1.0)
-                    continue
+                    try: _s_js("location.reload()")
+                    except Exception: pass
+                    wait(1.0); continue
         wait(0.4)
-    auth = _check_auth()
-    if auth:
-        return False, auth
-    diag = _s_js('''(() => {
-      const els = Array.from(document.querySelectorAll('a[href*="accounts.google.com"], button, a'));
-      const signinVis = els.some(el => {
-        const t = (el.innerText || '').trim().toLowerCase();
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && (t === 'sign in' || t === '登录');
-      });
-      const box = document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]');
-      const modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]');
-      return {
-        signinVis,
-        url: (location.href || '').slice(0, 120),
-        readyState: document.readyState || 'unknown',
-        hasBox: Boolean(box),
-        hasModeBtn: Boolean(modeBtn),
-      };
-    })()''')
-    if isinstance(diag, dict) and diag.get("signinVis"):
-        return False, "signin_required"
-    if isinstance(diag, dict):
-        return False, (
-            f"timeout_waiting_for_gemini_ready(url={diag.get('url', '')},"
-            f"readyState={diag.get('readyState', 'unknown')},"
-            f"hasBox={str(bool(diag.get('hasBox'))).lower()},"
-            f"hasModeBtn={str(bool(diag.get('hasModeBtn'))).lower()})"
-        )
+    if (auth := _check_auth()): return False, auth
+    diag = _s_js('''(() => { const signinVis = Array.from(document.querySelectorAll('a[href*="accounts.google.com"], button, a')).some(el => { const t = (el.innerText || '').trim().toLowerCase(), r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (t === 'sign in' || t === '登录'); }); return { signinVis, url: (location.href || '').slice(0, 120), readyState: document.readyState || 'unknown', hasBox: Boolean(document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]')), hasModeBtn: Boolean(document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]')) }; })()''')
+    if isinstance(diag, dict): return (False, "signin_required") if diag.get("signinVis") else (False, f"timeout_waiting_for_gemini_ready(url={diag.get('url', '')},readyState={diag.get('readyState', 'unknown')},hasBox={str(bool(diag.get('hasBox'))).lower()},hasModeBtn={str(bool(diag.get('hasModeBtn'))).lower()})")
     return False, "timeout_waiting_for_gemini_ready(url=,readyState=unknown,hasBox=false,hasModeBtn=false)"
 
 def _harness_model_matches(label, cand, allow_bare=True):
-    low = (label or "").strip().lower()
-    target = (cand or "").strip().lower()
-    if not low or not target:
-        return False
-    if target in low:
-        return True
-    if allow_bare:
-        bare = re.sub(r"^4\s+", "", target).strip()
-        if bare and re.search(rf"(?<![a-z0-9]){re.escape(bare)}(?![a-z0-9])", low):
-            return True
-    return False
+    low, target = (label or "").strip().lower(), (cand or "").strip().lower()
+    if not low or not target: return False
+    if target in low: return True
+    bare = re.sub(r"^4\s+", "", target).strip() if allow_bare else ""
+    return bool(bare and re.search(rf"(?<![a-z0-9]){re.escape(bare)}(?![a-z0-9])", low))
 
-_MODE_BTN_FINDER_JS = (
-    "const findModeBtn = () => {"
-    "  const sels = ["
-    "    '[data-test-id=\"bard-mode-menu-button\"]',"
-    "    'bard-mode-switcher button',"
-    "    '[data-test-id*=\"model-selector\"] button',"
-    "    'button[aria-label*=\"mode\" i]',"
-    "    'button[aria-label*=\"model\" i]'"
-    "  ];"
-    "  for (const s of sels) {"
-    "    const b = document.querySelector(s);"
-    "    if (b) { const r = b.getBoundingClientRect(); if (r.width > 0 && r.height > 0) return b; }"
-    "  }"
-    "  for (const b of document.querySelectorAll('button')) {"
-    "    const r = b.getBoundingClientRect();"
-    "    if (r.width <= 0 || r.height <= 0) continue;"
-    "    const t = (b.innerText || '').trim();"
-    "    if (/^(?:(?:gemini\\s*)?(?:4\\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\\s|\\n|$)/i.test(t)) return b;"
-    "  }"
-    "  return document.querySelector('[data-test-id=\"bard-mode-menu-button\"]');"
-    "};"
-)
+_MODE_BTN_FINDER_JS = r'''const findModeBtn = () => { for (const s of ['[data-test-id="bard-mode-menu-button"]', 'bard-mode-switcher button', '[data-test-id*="model-selector"] button', 'button[aria-label*="mode" i]', 'button[aria-label*="model" i]']) { const b = document.querySelector(s); if (b) { const r = b.getBoundingClientRect(); if (r.width > 0 && r.height > 0) return b; } } for (const b of document.querySelectorAll('button')) { const r = b.getBoundingClientRect(); if (r.width > 0 && r.height > 0 && /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i.test((b.innerText || '').trim())) return b; } return document.querySelector('[data-test-id="bard-mode-menu-button"]'); };'''
 
 def _select_model(cand_list, thinking_lvl, diag_out=None):
     def _read_pill():
         raw = _s_js("(() => { " + _MODE_BTN_FINDER_JS + " const btn = findModeBtn(); return btn ? (btn.innerText || '').trim() : ''; })()")
         return raw.strip() if isinstance(raw, str) else ""
-
     def _open_mode_menu():
-        res = _s_js("(() => { " + _MODE_BTN_FINDER_JS + " const btn = findModeBtn(); if (!btn) return false; btn.click(); return true; })()")
-        return bool(res)
-
-    def _poll_overlay_items(max_wait_s=2.0, step_s=0.15):
-        poll_expr = '''(() => {
-          const sels = 'gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button';
-          const items = Array.from(document.querySelectorAll(sels));
-          const vis = [];
-          const seen = new Set();
-          for (const el of items) {
-            const r = el.getBoundingClientRect();
-            const st = getComputedStyle(el);
-            if (r.width <= 0 || r.height <= 0 || st.display === 'none' || st.visibility === 'hidden') continue;
-            const txt = (el.innerText || el.textContent || '').trim();
-            if (!txt || seen.has(txt)) continue;
-            seen.add(txt);
-            const dis = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('mat-mdc-menu-item-disabled'));
-            vis.push({txt, disabled: dis});
-          }
-          return {open: vis.length > 0, count: vis.length, items: vis.slice(0, 12)};
-        })()'''
+        return bool(_s_js("(() => { " + _MODE_BTN_FINDER_JS + " const btn = findModeBtn(); if (!btn) return false; btn.click(); return true; })()"))
+    def _poll_overlay_items(max_wait_s=2.0):
+        poll_expr = '''(() => { const vis = [], seen = new Set(); for (const el of document.querySelectorAll('gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button')) { const r = el.getBoundingClientRect(), st = getComputedStyle(el), txt = (el.innerText || el.textContent || '').trim(); if (r.width <= 0 || r.height <= 0 || st.display === 'none' || st.visibility === 'hidden' || !txt || seen.has(txt)) continue; seen.add(txt); vis.push({txt, disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('mat-mdc-menu-item-disabled'))}); } return {open: vis.length > 0, count: vis.length, items: vis.slice(0, 12)}; })()'''
         dl = time.monotonic() + max_wait_s
-        last_items = []
         while True:
             res = _s_js(poll_expr)
-            if res is True:
-                return [{"txt": cand_list[0] if cand_list else "", "disabled": False}]
-            if isinstance(res, dict) and res.get("items"):
-                last_items = list(res.get("items") or [])
-                if last_items:
-                    return last_items
-            if time.monotonic() >= dl:
-                return last_items
-            wait(step_s)
-
+            if res is True: return [{"txt": cand_list[0] if cand_list else "", "disabled": False}]
+            if isinstance(res, dict) and res.get("items"): return list(res["items"])
+            if time.monotonic() >= dl: return []
+            wait(0.15)
     def _click_model_candidate(cand):
-        expr = (
-            "(() => {"
-            "const target = " + json.dumps(cand.lower()) + ";"
-            "const bare = target.replace(/^4\\s+/, '').trim();"
-            "const bareEsc = bare.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');"
-            "const bareRe = bare ? new RegExp('(?:^|[^a-z0-9])' + bareEsc + '(?:$|[^a-z0-9])', 'i') : null;"
-            "const items = Array.from(document.querySelectorAll('gem-menu-item[role=\"menuitemradio\"], [role=\"menuitemradio\"], [role=\"menuitem\"], [role=\"option\"], button.mat-mdc-menu-item, .cdk-overlay-pane button'));"
-            "const vis = [];"
-            "for (const el of items) {"
-            "  const r = el.getBoundingClientRect();"
-            "  const st = getComputedStyle(el);"
-            "  if (r.width <= 0 || r.height <= 0 || st.display === 'none' || st.visibility === 'hidden') continue;"
-            "  if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('mat-mdc-menu-item-disabled')) continue;"
-            "  vis.push(el);"
-            "}"
-            "for (const allowBare of [false, true]) {"
-            "  for (const el of vis) {"
-            "    const rawTxt = (el.innerText || el.textContent || '').trim();"
-            "    const low = rawTxt.toLowerCase();"
-            "    const ok = allowBare ? (bareRe && bareRe.test(low)) : low.includes(target);"
-            "    if (ok) { el.click(); return rawTxt; }"
-            "  }"
-            "}"
-            "return '';"
-            "})()"
-        )
-        return _s_js(expr)
+        return _s_js(r'''(() => { const target = ''' + json.dumps(cand.lower()) + r'''; const bare = target.replace(/^4\s+/, '').trim(), bareRe = bare ? new RegExp('(?:^|[^a-z0-9])' + bare.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?:$|[^a-z0-9])', 'i') : null; const vis = Array.from(document.querySelectorAll('gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button')).filter(el => { const r = el.getBoundingClientRect(), st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && !el.classList.contains('mat-mdc-menu-item-disabled'); }); for (const allowBare of [false, true]) for (const el of vis) { const rawTxt = (el.innerText || el.textContent || '').trim(), low = rawTxt.toLowerCase(); if (allowBare ? (bareRe && bareRe.test(low)) : low.includes(target)) { el.click(); return rawTxt; } } return ''; })()''')
 
-    def _dismiss_overlay():
-        _s_js('''(() => {
-          const pane = document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role="menu"]');
-          if (pane) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
-        })()''')
-
-    cur_label = _read_pill()
-    primary = cand_list[0] if cand_list else ""
-    model_already_ok = bool(primary and cur_label and _harness_model_matches(cur_label, primary))
-    picked_idx = 0
-    picked_name = primary if model_already_ok else (cur_label or primary)
-    picker_items_seen = []
-    model_select_attempts = 0
-
-    if not model_already_ok and cand_list:
-        primary_selected = False
-        last_items = []
+    cur_label, primary = _read_pill(), (cand_list[0] if cand_list else "")
+    model_ok = bool(primary and cur_label and _harness_model_matches(cur_label, primary))
+    picked_idx, picked_name, picker_items_seen, model_select_attempts = 0, (primary if model_ok else (cur_label or primary)), [], 0
+    if not model_ok and cand_list:
+        primary_selected, last_items = False, []
         for try_round in range(2):
             model_select_attempts += 1
-            if try_round > 0:
-                _dismiss_overlay()
-                wait(0.15)
-            if not _open_mode_menu():
-                break
-            last_items = _poll_overlay_items(max_wait_s=2.0, step_s=0.15)
-            if last_items:
-                picker_items_seen = [str(it.get("txt") or "") for it in last_items if isinstance(it, dict)]
-            matched = _click_model_candidate(primary)
-            if matched:
-                wait(0.2)
-                pill_after = _read_pill()
-                if (
-                    (not pill_after)
-                    or _harness_model_matches(pill_after, primary)
-                    or pill_after.lower() in ("auto", "default")
-                ):
-                    picked_idx = 0
-                    picked_name = primary
-                    primary_selected = True
-                    break
-
+            if try_round > 0: _s_js(_ESCAPE_JS); wait(0.15)
+            if not _open_mode_menu(): break
+            if (last_items := _poll_overlay_items(2.0)): picker_items_seen = [str(it.get("txt") or "") for it in last_items if isinstance(it, dict)]
+            if _click_model_candidate(primary):
+                wait(0.2); pill_after = _read_pill()
+                if (not pill_after) or _harness_model_matches(pill_after, primary) or pill_after.lower() in ("auto", "default"): picked_idx, picked_name, primary_selected = 0, primary, True; break
         if not primary_selected and last_items:
-            primary_present = any(
-                isinstance(it, dict) and _harness_model_matches(str(it.get("txt") or ""), primary)
-                for it in last_items
-            )
-            primary_disabled = any(
-                isinstance(it, dict) and bool(it.get("disabled")) and _harness_model_matches(str(it.get("txt") or ""), primary)
-                for it in last_items
-            )
-            if (not primary_present) or primary_disabled:
+            if not any(isinstance(it, dict) and _harness_model_matches(str(it.get("txt") or ""), primary) for it in last_items) or any(isinstance(it, dict) and bool(it.get("disabled")) and _harness_model_matches(str(it.get("txt") or ""), primary) for it in last_items):
                 for idx, cand in enumerate(cand_list[1:], start=1):
-                    if _click_model_candidate(cand):
-                        picked_idx = idx
-                        picked_name = cand
-                        primary_selected = True
-                        break
-
+                    if _click_model_candidate(cand): picked_idx, picked_name = idx, cand; break
     if thinking_lvl:
-        has_menu_open = _s_js('''(() => {
-          const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item'));
-          return items.some(el => {
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 && /thinking\\s*level/i.test((el.innerText || '').trim());
-          });
-        })()''')
-        if not has_menu_open:
-            if _open_mode_menu():
-                _poll_overlay_items(max_wait_s=1.2, step_s=0.15)
-        opened_sub = _s_js(r'''(() => {
-          const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item'));
-          const sub = items.find(el => /thinking\s*level/i.test((el.innerText || '').trim()));
-          if (sub) { sub.click(); return true; }
-          return false;
-        })()''')
-        if opened_sub:
+        if not _s_js(r'''(() => Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item')).some(el => el.getBoundingClientRect().width > 0 && /thinking\s*level/i.test((el.innerText || '').trim())))()'''):
+            if _open_mode_menu(): _poll_overlay_items(1.2)
+        if _s_js(r'''(() => { const sub = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item')).find(el => /thinking\s*level/i.test((el.innerText || '').trim())); if (sub) { sub.click(); return true; } return false; })()'''):
             dl_sub = time.monotonic() + 1.2
             while time.monotonic() < dl_sub:
-                sub_ready = _s_js('''(() => {
-                  const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="radio"]'));
-                  return items.some(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
-                })()''')
-                if sub_ready:
-                    break
+                if _s_js('''(() => Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="radio"]')).some(el => el.getBoundingClientRect().width > 0))()'''): break
                 wait(0.15)
             want_t = thinking_lvl.strip().lower()
             t_cands = ["xhigh", "extra high", "high"] if want_t in ("xhigh", "extra high", "extra-high") else [want_t]
-            t_expr = (
-                "(() => {"
-                "const wants = " + json.dumps(t_cands) + ";"
-                "if (!wants.length || !wants[0]) return false;"
-                "const items = Array.from(document.querySelectorAll('.submenu-container gem-menu-item[role=\"menuitemradio\"], .cdk-overlay-pane [role=\"menuitemradio\"], .cdk-overlay-pane [role=\"menuitem\"], .cdk-overlay-pane [role=\"radio\"], .cdk-overlay-pane button, [data-test-id*=\"thinking\"] button'));"
-                "for (const want of wants) {"
-                "  for (const el of items) {"
-                "    const r = el.getBoundingClientRect();"
-                "    if (r.width <= 0 || r.height <= 0) continue;"
-                "    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;"
-                "    const firstLine = (el.innerText || el.textContent || '').trim().split('\\n')[0].trim().toLowerCase();"
-                "    const txt = (el.innerText || el.textContent || '').trim().toLowerCase();"
-                "    if (firstLine === want || txt === want || new RegExp('\\\\b' + want + '\\\\b').test(firstLine)) { el.click(); return true; }"
-                "  }"
-                "}"
-                "return false;"
-                "})()"
-            )
-            _s_js(t_expr)
-
-    _dismiss_overlay()
-    wait(0.2)
-
-    post_label = _read_pill()
+            _s_js('''(() => { const wants = ''' + json.dumps(t_cands) + '''; if (!wants.length || !wants[0]) return false; for (const want of wants) for (const el of document.querySelectorAll('.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="radio"], .cdk-overlay-pane button, [data-test-id*="thinking"] button')) { const r = el.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0 || el.disabled || el.getAttribute('aria-disabled') === 'true') continue; const fl = (el.innerText || el.textContent || '').trim().split('\\n')[0].trim().toLowerCase(), txt = (el.innerText || el.textContent || '').trim().toLowerCase(); if (fl === want || txt === want || new RegExp('\\\\b' + want + '\\\\b').test(fl)) { el.click(); return true; } } return false; })()''')
+    _s_js(_ESCAPE_JS); wait(0.2); post_label = _read_pill()
     if post_label and post_label.lower() not in ("auto", "default") and picked_name:
-        if not _harness_model_matches(post_label, picked_name):
-            if _open_mode_menu():
-                re_items = _poll_overlay_items(max_wait_s=1.5, step_s=0.15)
-                if re_items:
-                    picker_items_seen = [str(it.get("txt") or "") for it in re_items if isinstance(it, dict)]
-                model_select_attempts += 1
-                _click_model_candidate(picked_name)
-                wait(0.2)
-                _dismiss_overlay()
-                wait(0.2)
-                post_label = _read_pill()
-        if post_label and post_label.lower() not in ("auto", "default") and not _harness_model_matches(post_label, picked_name):
-            first_line = post_label.splitlines()[0].strip()
-            if first_line:
-                picked_name = first_line
-                picked_idx = 0
-                for idx, cand in enumerate(cand_list):
-                    if _harness_model_matches(first_line, cand):
-                        picked_idx = idx
-                        picked_name = cand
-                        break
-
+        if not _harness_model_matches(post_label, picked_name) and _open_mode_menu():
+            if (re_items := _poll_overlay_items(1.5)): picker_items_seen = [str(it.get("txt") or "") for it in re_items if isinstance(it, dict)]
+            model_select_attempts += 1; _click_model_candidate(picked_name); wait(0.2); _s_js(_ESCAPE_JS); wait(0.2); post_label = _read_pill()
+        if post_label and post_label.lower() not in ("auto", "default") and not _harness_model_matches(post_label, picked_name) and (first_line := post_label.splitlines()[0].strip()):
+            picked_name, picked_idx = first_line, 0
+            for idx, cand in enumerate(cand_list):
+                if _harness_model_matches(first_line, cand): picked_idx, picked_name = idx, cand; break
     if isinstance(diag_out, dict):
-        if picker_items_seen:
-            diag_out["picker_items_seen"] = picker_items_seen
-        if model_select_attempts:
-            diag_out["model_select_attempts"] = model_select_attempts
-
+        if picker_items_seen: diag_out["picker_items_seen"] = picker_items_seen
+        if model_select_attempts: diag_out["model_select_attempts"] = model_select_attempts
     return picked_idx, picked_name
 
 def _enable_tool_mode(mode_name):
-    if not mode_name:
-        return
-    pattern = "create image|生成图片" if mode_name == "create_image" else str(mode_name)
-    opened = _s_js('''(() => {
-      const btn = document.querySelector('button[aria-label*="Upload & tools" i], button[aria-label*="上传和工具"], button[aria-label*="Tools" i]');
-      if (!btn) return false;
-      btn.click();
-      return true;
-    })()''')
-    if not opened:
-        return
+    if not mode_name: return
+    pat = "create image|生成图片" if mode_name == "create_image" else str(mode_name)
+    if not _s_js('''(() => { const btn = document.querySelector('button[aria-label*="Upload & tools" i], button[aria-label*="上传和工具"], button[aria-label*="Tools" i]'); if (!btn) return false; btn.click(); return true; })()'''): return
     wait(0.4)
-    click_expr = (
-        "(() => {"
-        "const re = new RegExp(" + json.dumps(pattern) + ", 'i');"
-        "const items = Array.from(document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role=\"menuitem\"], .cdk-overlay-pane [role=\"option\"]'));"
-        "for (const el of items) {"
-        "  const r = el.getBoundingClientRect();"
-        "  const st = getComputedStyle(el);"
-        "  if (r.width <= 0 || r.height <= 0 || st.display === 'none' || st.visibility === 'hidden') continue;"
-        "  const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();"
-        "  if (re.test(txt)) { el.click(); return true; }"
-        "}"
-        "return false;"
-        "})()"
-    )
-    clicked = _s_js(click_expr)
-    if not clicked:
-        _s_js('''(() => {
-          document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
-        })()''')
+    if not _s_js('''(() => { const re = new RegExp(''' + json.dumps(pat) + ''', 'i'); for (const el of document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"]')) { const r = el.getBoundingClientRect(), st = getComputedStyle(el); if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && re.test((el.innerText || el.getAttribute('aria-label') || '').trim())) { el.click(); return true; } } return false; })()'''):
+        _s_js("(() => { document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true})); })()")
     wait(0.3)
 
 def _upload_attachments(file_paths):
-    if not file_paths:
-        return
-    auth0 = _check_auth()
-    if auth0:
-        raise RuntimeError("AUTH_ERROR:" + auth0)
-
+    if not file_paths: return
+    if (auth0 := _check_auth()): raise RuntimeError("AUTH_ERROR:" + auth0)
     menu_clicked = False
+    def _probe_up(expected): return _call_js(PROBE_UPLOAD_JS_FN, {"previewSelectors": UPLOAD_PREVIEW_SELECTORS, "errorSelectors": UPLOAD_ERROR_SELECTORS, "expectedNames": expected})
 
     def _ensure_upload_input():
         nonlocal menu_clicked
-        raw_probe = _s_js("(" + SCORE_INPUT_JS_FN + ")()")
+        raw_probe = _call_js(SCORE_INPUT_JS_FN)
         probe_inp = raw_probe if isinstance(raw_probe, dict) else {}
-        if probe_inp.get("found"):
-            return probe_inp
-
-        _install_hook_js = '''(() => {
-          if (window.__agyOrigInputClick) return true;
-          window.__agyOrigInputClick = HTMLInputElement.prototype.click;
-          let host = document.getElementById('__agy_detached_upload_host');
-          if (!host && document.body) {
-            host = document.createElement('div');
-            host.id = '__agy_detached_upload_host';
-            host.style.cssText = 'display:none!important;position:fixed;left:-9999px;width:0;height:0;overflow:hidden;';
-            document.body.appendChild(host);
-          }
-          HTMLInputElement.prototype.click = function() {
-            try {
-              if (this && String(this.type || '').toLowerCase() === 'file') {
-                if (!this.isConnected && host) {
-                  this.setAttribute('data-agy-detached', '1');
-                  host.appendChild(this);
-                }
-                window.__agyCapturedFileInput = this;
-                return;
-              }
-            } catch (_e) {}
-            return window.__agyOrigInputClick.apply(this, arguments);
-          };
-          return true;
-        })()'''
-        _restore_hook_js = '''(() => {
-          try {
-            if (window.__agyOrigInputClick) {
-              HTMLInputElement.prototype.click = window.__agyOrigInputClick;
-              delete window.__agyOrigInputClick;
-            }
-          } catch (_e) {}
-          return true;
-        })()'''
-        _overlay_vis_js = '''(() => {
-          const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .cdk-overlay-pane [role="option"]'));
-          return items.some(el => {
-            const r = el.getBoundingClientRect();
-            const st = getComputedStyle(el);
-            return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
-          });
-        })()'''
-        _s_js(_install_hook_js)
+        if probe_inp.get("found"): return probe_inp
+        _overlay_vis_js = '''(() => Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .cdk-overlay-pane [role="option"]')).some(el => { const r = el.getBoundingClientRect(), st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden'; }))()'''
+        _s_js("(() => { if (window.__agyOrigInputClick) return true; window.__agyOrigInputClick = HTMLInputElement.prototype.click; let host = document.getElementById('__agy_detached_upload_host'); if (!host && document.body) { host = document.createElement('div'); host.id = '__agy_detached_upload_host'; host.style.cssText = 'display:none!important;position:fixed;left:-9999px;width:0;height:0;overflow:hidden;'; document.body.appendChild(host); } HTMLInputElement.prototype.click = function() { try { if (this && String(this.type || '').toLowerCase() === 'file') { if (!this.isConnected && host) { this.setAttribute('data-agy-detached', '1'); host.appendChild(this); } window.__agyCapturedFileInput = this; return; } } catch (_e) {} return window.__agyOrigInputClick.apply(this, arguments); }; return true; })()")
         try:
             for retry_idx in range(2):
-                if retry_idx > 0:
-                    _s_js('''(() => {
-                      const pane = document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role="menu"]');
-                      if (pane) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
-                    })()''')
-                    wait(0.2)
-                if _s_js("(" + OPEN_MENU_JS_FN + ")()"):
-                    menu_clicked = True
-                    dl_ov = time.monotonic() + 1.5
+                if retry_idx > 0: _s_js(_ESCAPE_JS); wait(0.2)
+                if _call_js(OPEN_MENU_JS_FN):
+                    menu_clicked = True; dl_ov = time.monotonic() + 1.5
                     while time.monotonic() < dl_ov:
-                        raw_p = _s_js("(" + SCORE_INPUT_JS_FN + ")()")
-                        if isinstance(raw_p, dict) and raw_p.get("found"):
-                            probe_inp = raw_p
-                            break
-                        if _s_js(_overlay_vis_js):
-                            break
+                        raw_p = _call_js(SCORE_INPUT_JS_FN)
+                        if isinstance(raw_p, dict) and raw_p.get("found"): probe_inp = raw_p; break
+                        if _s_js(_overlay_vis_js): break
                         wait(0.15)
-                if probe_inp.get("found"):
-                    break
-                dl_inp = time.monotonic() + 2.5
-                clicked_item_here = False
+                if probe_inp.get("found"): break
+                dl_inp, clicked_item_here = time.monotonic() + 2.5, False
                 while time.monotonic() < dl_inp:
-                    if _s_js("(" + CLICK_ITEM_JS_FN + ")()"):
-                        menu_clicked = True
-                        clicked_item_here = True
+                    if _call_js(CLICK_ITEM_JS_FN): menu_clicked, clicked_item_here = True, True
                     wait(0.25)
-                    raw_p = _s_js("(" + SCORE_INPUT_JS_FN + ")()")
-                    if isinstance(raw_p, dict) and raw_p.get("found"):
-                        probe_inp = raw_p
-                        break
-                    if clicked_item_here and not _s_js(_overlay_vis_js):
-                        break
-                if probe_inp.get("found"):
-                    break
+                    raw_p = _call_js(SCORE_INPUT_JS_FN)
+                    if isinstance(raw_p, dict) and raw_p.get("found"): probe_inp = raw_p; break
+                    if clicked_item_here and not _s_js(_overlay_vis_js): break
+                if probe_inp.get("found"): break
         finally:
-            try:
-                _s_js(_restore_hook_js)
-            except Exception:
-                pass
-
+            try: _s_js("(() => { try { if (window.__agyOrigInputClick) { HTMLInputElement.prototype.click = window.__agyOrigInputClick; delete window.__agyOrigInputClick; } } catch (_e) {} return true; })()")
+            except Exception: pass
         if not probe_inp.get("found"):
-            raise RuntimeError(
-                "UPLOAD_ERROR:Could not mount compatible non-image Gemini file upload input "
-                f"(candidates={probe_inp.get('count', 0)}, menu_clicked={menu_clicked}). The task was not submitted."
-            )
+            raise RuntimeError(f"UPLOAD_ERROR:Could not mount compatible non-image Gemini file upload input (candidates={probe_inp.get('count', 0)}, menu_clicked={menu_clicked}). The task was not submitted.")
         return probe_inp
 
     def _try_dropzone_and_paste(file_idx, fp, expected_so_far, baseline_cnt):
-        if not ENABLE_DROPZONE_UPLOAD:
-            return False, {"skipped": "disabled"}
-        try:
-            file_size = os.path.getsize(fp)
-        except OSError as exc:
-            return False, {"skipped": f"stat_error:{exc}"}
-        if file_size > DROPZONE_MAX_BYTES:
-            return False, {"skipped": "oversize", "size": file_size}
-
-        with open(fp, "rb") as fh:
-            b64_full = base64.b64encode(fh.read()).decode("ascii")
-        display_name = os.path.basename(fp)
-        mime_type = mimetypes.guess_type(display_name)[0] or "text/plain"
-        upload_key = f"bh_{file_idx}_{display_name}"
-        probe_arg = json.dumps({
-            "previewSelectors": UPLOAD_PREVIEW_SELECTORS,
-            "errorSelectors": UPLOAD_ERROR_SELECTORS,
-            "expectedNames": expected_so_far,
-        })
-        probe_expr = "(" + PROBE_UPLOAD_JS_FN + ")(" + probe_arg + ")"
-        pre_st = _s_js(probe_expr)
-        eff_baseline = baseline_cnt
-        if isinstance(pre_st, dict):
-            eff_baseline = max(eff_baseline, int(pre_st.get("count") or 0))
-
+        if not ENABLE_DROPZONE_UPLOAD: return False, {"skipped": "disabled"}
+        try: file_size = os.path.getsize(fp)
+        except OSError as exc: return False, {"skipped": f"stat_error:{exc}"}
+        if file_size > DROPZONE_MAX_BYTES: return False, {"skipped": "oversize", "size": file_size}
+        with open(fp, "rb") as fh: b64_full = base64.b64encode(fh.read()).decode("ascii")
+        display_name = os.path.basename(fp); mime_type = mimetypes.guess_type(display_name)[0] or "text/plain"; upload_key = f"bh_{file_idx}_{display_name}"
+        pre_st = _probe_up(expected_so_far)
+        eff_baseline = max(baseline_cnt, int(pre_st.get("count") or 0) if isinstance(pre_st, dict) else 0)
         def _poll_dz(budget_s):
-            dl = time.monotonic() + budget_s
-            last_probe = {}
+            dl, last_probe = time.monotonic() + budget_s, {}
             while time.monotonic() <= dl:
-                st = _s_js(probe_expr)
+                st = _probe_up(expected_so_far)
                 if isinstance(st, dict):
                     last_probe = st
-                    if st.get("authError"):
-                        raise RuntimeError("AUTH_ERROR:" + str(st.get("authError")))
-                    if st.get("errorText"):
-                        raise RuntimeError("UPLOAD_ERROR:Gemini attachment upload failed: " + str(st.get("errorText")))
-                    cnt = int(st.get("count") or 0)
-                    spins = int(st.get("visSpins") or 0)
-                    if cnt > eff_baseline and spins == 0:
-                        return True, st
+                    if st.get("authError"): raise RuntimeError("AUTH_ERROR:" + str(st.get("authError")))
+                    if st.get("errorText"): raise RuntimeError("UPLOAD_ERROR:Gemini attachment upload failed: " + str(st.get("errorText")))
+                    if int(st.get("count") or 0) > eff_baseline and int(st.get("visSpins") or 0) == 0: return True, st
                 wait(0.15)
             return False, last_probe
-
         try:
             for offset in range(0, max(1, len(b64_full)), DROPZONE_CHUNK_B64_CHARS):
-                chunk = b64_full[offset : offset + DROPZONE_CHUNK_B64_CHARS]
-                _s_js(
-                    "(" + DROPZONE_UPLOAD_JS_FN + ")().appendChunk("
-                    + json.dumps(upload_key) + "," + json.dumps(chunk) + "," + ("true" if offset == 0 else "false")
-                    + ")"
-                )
-            drop_res = _s_js(
-                "(" + DROPZONE_UPLOAD_JS_FN + ")().dispatchDrop("
-                + json.dumps(upload_key) + "," + json.dumps(display_name) + "," + json.dumps(mime_type)
-                + ")"
-            )
-            if isinstance(drop_res, dict) and drop_res.get("ok"):
-                ok_d, st_d = _poll_dz(2.0)
-                if ok_d:
-                    return True, st_d
-
-            paste_res = _s_js(
-                "(" + DROPZONE_UPLOAD_JS_FN + ")().dispatchPaste("
-                + json.dumps(upload_key) + "," + json.dumps(display_name) + "," + json.dumps(mime_type)
-                + ")"
-            )
-            if isinstance(paste_res, dict) and paste_res.get("ok"):
-                ok_p, st_p = _poll_dz(1.5)
-                if ok_p:
-                    return True, st_p
+                _s_js(f"({DROPZONE_UPLOAD_JS_FN})().appendChunk({json.dumps(upload_key)},{json.dumps(b64_full[offset:offset+DROPZONE_CHUNK_B64_CHARS])},{'true' if offset == 0 else 'false'})")
+            for method_name, wait_s in (("dispatchDrop", 2.0), ("dispatchPaste", 1.5)):
+                res = _s_js(f"({DROPZONE_UPLOAD_JS_FN})().{method_name}({json.dumps(upload_key)},{json.dumps(display_name)},{json.dumps(mime_type)})")
+                if method_name == "dispatchDrop": drop_res = res
+                else: paste_res = res
+                if isinstance(res, dict) and res.get("ok"):
+                    ok_s, st_s = _poll_dz(wait_s)
+                    if ok_s: return True, st_s
             return False, {"drop": drop_res, "paste": paste_res}
         finally:
-            try:
-                _s_js("(" + DROPZONE_UPLOAD_JS_FN + ")().clearCache(" + json.dumps(upload_key) + ")")
-            except Exception:
-                pass
+            try: _s_js(f"({DROPZONE_UPLOAD_JS_FN})().clearCache({json.dumps(upload_key)})")
+            except Exception: pass
 
-    all_expected = [p.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] for p in file_paths]
-    settled_count = 0
-
+    all_expected, settled_count = [p.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] for p in file_paths], 0
     for file_idx, fp in enumerate(file_paths):
         expected_so_far = all_expected[: file_idx + 1]
-        try:
-            probe_inp = _ensure_upload_input()
+        try: probe_inp = _ensure_upload_input()
         except RuntimeError as exc_mount:
-            if "UPLOAD_ERROR:Could not mount compatible" not in str(exc_mount):
-                raise
+            if "UPLOAD_ERROR:Could not mount compatible" not in str(exc_mount): raise
             dz_ok, dz_st = _try_dropzone_and_paste(file_idx, fp, expected_so_far, settled_count)
-            if dz_ok:
-                settled_count = int(dz_st.get("count") or max(settled_count + 1, file_idx + 1))
-                continue
+            if dz_ok: settled_count = int(dz_st.get("count") or max(settled_count + 1, file_idx + 1)); continue
             raise RuntimeError(f"{exc_mount} [dropzone={dz_st}]") from exc_mount
-        _s_upload([fp])
-        _s_js('''(() => {
-          const pane = document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role="menu"]');
-          if (pane) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true}));
-        })()''')
-
-        target_count = max(settled_count + 1, file_idx + 1)
-        probe_arg = json.dumps({
-            "previewSelectors": UPLOAD_PREVIEW_SELECTORS,
-            "errorSelectors": UPLOAD_ERROR_SELECTORS,
-            "expectedNames": expected_so_far,
-        })
-        probe_expr = "(" + PROBE_UPLOAD_JS_FN + ")(" + probe_arg + ")"
-        eff_upload_s = max(5.0, float(UPLOAD_TIMEOUT_S))
-        stall_s = float(UPLOAD_STALL_FAST_FAIL_S)
-        now_start = time.monotonic()
-        dl_chip = now_start + eff_upload_s
-        last_progress_at = now_start
-        prev_cnt = settled_count
-        prev_matched = 0
-        stable_polls = 0
-        last_st = {}
-        file_settled = False
-        stalled_fast_fail = False
+        _s_upload([fp]); _s_js(_ESCAPE_JS)
+        target_count, eff_upload_s, stall_s = max(settled_count + 1, file_idx + 1), max(5.0, float(UPLOAD_TIMEOUT_S)), float(UPLOAD_STALL_FAST_FAIL_S)
+        now_start = time.monotonic(); dl_chip, last_progress_at = now_start + eff_upload_s, now_start
+        prev_cnt, prev_matched, stable_polls, last_st, file_settled, stalled_fast_fail = settled_count, 0, 0, {}, False, False
         while time.monotonic() < dl_chip:
-            st = _s_js(probe_expr)
-            if isinstance(st, dict):
+            if isinstance(st := _probe_up(expected_so_far), dict):
                 last_st = st
-                if st.get("authError"):
-                    raise RuntimeError("AUTH_ERROR:" + str(st.get("authError")))
-                if st.get("errorText"):
-                    raise RuntimeError("UPLOAD_ERROR:Gemini attachment upload failed: " + str(st.get("errorText")))
-                cnt = int(st.get("count") or 0)
-                matched = int(st.get("matchedCount") or 0)
-                spins = int(st.get("visSpins") or 0)
+                if st.get("authError"): raise RuntimeError("AUTH_ERROR:" + str(st.get("authError")))
+                if st.get("errorText"): raise RuntimeError("UPLOAD_ERROR:Gemini attachment upload failed: " + str(st.get("errorText")))
+                cnt, matched, spins = int(st.get("count") or 0), int(st.get("matchedCount") or 0), int(st.get("visSpins") or 0)
                 if cnt > prev_cnt or matched > prev_matched:
-                    prev_cnt = max(prev_cnt, cnt)
-                    prev_matched = max(prev_matched, matched)
-                    last_progress_at = time.monotonic()
+                    prev_cnt, prev_matched, last_progress_at = max(prev_cnt, cnt), max(prev_matched, matched), time.monotonic()
                 enough = matched >= len(expected_so_far) or cnt >= target_count
                 if enough and cnt > 0 and spins == 0:
                     stable_polls += 1
-                    if stable_polls >= 2:
-                        settled_count = cnt
-                        file_settled = True
-                        break
-                else:
-                    stable_polls = 0
-                if not enough and stall_s < eff_upload_s and (time.monotonic() - last_progress_at) >= stall_s:
-                    stalled_fast_fail = True
-                    break
+                    if stable_polls >= 2: settled_count, file_settled = cnt, True; break
+                else: stable_polls = 0
+                if not enough and stall_s < eff_upload_s and (time.monotonic() - last_progress_at) >= stall_s: stalled_fast_fail = True; break
             wait(0.4)
-
         if not file_settled:
-            diag = [
-                f"path={last_st.get('urlPath', '/')}",
-                f"accept={probe_inp.get('selectedAccept', '')!r}",
-                f"multiple={bool(probe_inp.get('selectedMultiple'))}",
-                f"file_index={file_idx + 1}/{len(file_paths)}",
-                f"candidates={probe_inp.get('count', 0)}",
-                f"menu_clicked={menu_clicked}",
-                f"preview_count={last_st.get('count', 0)}",
-                f"spinner_count={last_st.get('visSpins', 0)}",
-            ]
-            if DEBUG_UPLOAD and last_st.get("errorText"):
-                diag.append(f"alert={last_st.get('errorText')!r}")
-            prefix = "upload_stall: " if stalled_fast_fail else ""
-            raise RuntimeError(
-                "UPLOAD_ERROR:" + prefix + "Timed out waiting for uploader-file-preview chip to settle ("
-                + ", ".join(diag)
-                + "). The task was not submitted."
-            )
+            diag = [f"path={last_st.get('urlPath', '/')}", f"accept={probe_inp.get('selectedAccept', '')!r}", f"multiple={bool(probe_inp.get('selectedMultiple'))}", f"file_index={file_idx + 1}/{len(file_paths)}", f"candidates={probe_inp.get('count', 0)}", f"menu_clicked={menu_clicked}", f"preview_count={last_st.get('count', 0)}", f"spinner_count={last_st.get('visSpins', 0)}"]
+            if DEBUG_UPLOAD and last_st.get("errorText"): diag.append(f"alert={last_st.get('errorText')!r}")
+            raise RuntimeError(f"UPLOAD_ERROR:{'upload_stall: ' if stalled_fast_fail else ''}Timed out waiting for uploader-file-preview chip to settle ({', '.join(diag)}). The task was not submitted.")
 
 def _insert_and_send(text):
     canary = f"<!-- AGY_EOF_{int(time.time() * 1000) & 0xffffffff:08x} -->"
     payload = text if text.rstrip().endswith(canary) else (f"{text}\n\n{canary}" if text else canary)
-    ins_expr = (
-        "(() => {"
-        "const txt = " + json.dumps(payload) + ";"
-        "const sels = ['rich-textarea .ql-editor', '.ql-editor', 'rich-textarea div[role=\"textbox\"]', 'rich-textarea div[contenteditable=\"true\"]', 'div[contenteditable=\"true\"][role=\"textbox\"]', 'textarea'];"
-        "let el = null;"
-        "for (const s of sels) { const f = document.querySelector(s); if (f) { el = f; break; } }"
-        "if (!el) return {ok: false, text: ''};"
-        "el.focus();"
-        "if (el.tagName.toLowerCase() === 'textarea') { el.value = txt; el.dispatchEvent(new Event('input', {bubbles: true})); return {ok: true, text: el.value || ''}; }"
-        "const sel = window.getSelection();"
-        "if (sel) { const r = document.createRange(); r.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(r); }"
-        "try { document.execCommand('delete', false, null); } catch (_e) {}"
-        "try {"
-        "  const dt = new DataTransfer(); dt.setData('text/plain', txt);"
-        "  el.dispatchEvent(new ClipboardEvent('paste', {bubbles: true, cancelable: true, clipboardData: dt}));"
-        "} catch (_ePaste) {}"
-        "let cur = el.innerText !== undefined ? el.innerText : (el.textContent || '');"
-        "if (!cur.trim()) {"
-        "  try { document.execCommand('insertText', false, txt); } catch (_eExec) {}"
-        "  cur = el.innerText !== undefined ? el.innerText : (el.textContent || '');"
-        "}"
-        "return {ok: Boolean(cur.trim()), text: cur};"
-        "})()"
-    )
-    ins_res = _s_js(ins_expr)
-    if ins_res is True:
-        pass
-    else:
+    ins_res = _call_js(INSERT_JS_FN, {"selectors": EDITOR_SELECTORS, "text": payload})
+    if ins_res is not True:
         cur_txt = str(ins_res.get("text") or "") if isinstance(ins_res, dict) else ""
         if not (isinstance(ins_res, dict) and ins_res.get("ok") and cur_txt.rstrip().endswith(canary)):
-            _s_js(
-                "(() => {"
-                "const sels = ['rich-textarea .ql-editor', '.ql-editor', 'rich-textarea div[role=\"textbox\"]', 'rich-textarea div[contenteditable=\"true\"]', 'textarea'];"
-                "for (const s of sels) { const el = document.querySelector(s); if (!el) continue; el.focus(); if (el.tagName.toLowerCase() === 'textarea') { el.value = ''; } else { el.textContent = ''; } break; }"
-                "})()"
-            )
-            chunk_buf = []
-            chunk_bytes = 0
+            _call_js(CLEAR_EDITOR_JS_FN, {"selectors": EDITOR_SELECTORS})
+            chunk_buf, chunk_bytes = [], 0
             for ch in payload:
                 cb = len(ch.encode("utf-8"))
-                if chunk_buf and chunk_bytes + cb > 16384:
-                    _s_cdp("Input.insertText", text="".join(chunk_buf))
-                    chunk_buf = [ch]
-                    chunk_bytes = cb
-                else:
-                    chunk_buf.append(ch)
-                    chunk_bytes += cb
-            if chunk_buf:
-                _s_cdp("Input.insertText", text="".join(chunk_buf))
-            read_txt = str(_s_js(
-                "(() => {"
-                "const sels = ['rich-textarea .ql-editor', '.ql-editor', 'rich-textarea div[role=\"textbox\"]', 'rich-textarea div[contenteditable=\"true\"]', 'textarea'];"
-                "for (const s of sels) { const el = document.querySelector(s); if (el) return el.tagName.toLowerCase() === 'textarea' ? (el.value || '') : (el.innerText !== undefined ? el.innerText : (el.textContent || '')); }"
-                "return '';"
-                "})()"
-            ) or "")
-            if not read_txt.rstrip().endswith(canary):
+                if chunk_buf and chunk_bytes + cb > 16384: _s_cdp("Input.insertText", text="".join(chunk_buf)); chunk_buf, chunk_bytes = [ch], cb
+                else: chunk_buf.append(ch); chunk_bytes += cb
+            if chunk_buf: _s_cdp("Input.insertText", text="".join(chunk_buf))
+            read_res = _call_js(READ_EDITOR_JS_FN, {"selectors": EDITOR_SELECTORS})
+            if not str((read_res.get("text") if isinstance(read_res, dict) else read_res) or "").rstrip().endswith(canary):
                 raise RuntimeError(f"Prompt injection truncated or missing EOF canary ({canary}); refusing to click Send.")
     wait(0.2)
     initial_count = int(_s_js("document.querySelectorAll('model-response').length") or 0)
-    try:
-        _s_js("(" + TAG_BASELINE_TURNS_JS_FN + ")({selectors: ['model-response']})")
-    except Exception:
-        pass
+    try: _call_js(TAG_BASELINE_TURNS_JS_FN, {"selectors": ["model-response"]})
+    except Exception: pass
     _s_js("(" + COMPOSER_DOM_JS_FN + ")().clickSendButton()")
-    dl_sub = time.monotonic() + 5.0
-    submitted = False
+    dl_sub, submitted = time.monotonic() + 5.0, False
+    sub_expr = '''(() => { const box = document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], textarea'); return !box || !((box.innerText || box.value || '').trim()) || document.querySelectorAll('model-response').length > ''' + str(initial_count) + ''' || Boolean((''' + STOP_DOM_JS_FN + ''')().isStopActive()); })()'''
     while time.monotonic() < dl_sub:
-        sub_expr = (
-            "(() => {"
-            "const box = document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], textarea');"
-            "const empty = !box || !((box.innerText || box.value || '').trim());"
-            "const cnt = document.querySelectorAll('model-response').length;"
-            "const domMod = (" + STOP_DOM_JS_FN + ")();"
-            "const stop = Boolean(domMod.isStopActive());"
-            "return empty || cnt > " + str(initial_count) + " || stop;"
-            "})()"
-        )
-        if _s_js(sub_expr):
-            submitted = True
-            break
+        if _s_js(sub_expr): submitted = True; break
         wait(0.3)
-    if not submitted:
-        if _s_js("(" + COMPOSER_DOM_JS_FN + ")().canDispatchEnter()"):
-            _s_dispatch_key('rich-textarea div[role="textbox"]', 'Enter', 'keydown')
-            wait(0.5)
+    if not submitted and _s_js("(" + COMPOSER_DOM_JS_FN + ")().canDispatchEnter()"):
+        _s_dispatch_key('rich-textarea div[role="textbox"]', 'Enter', 'keydown'); wait(0.5)
     return initial_count
 
 def _save_generated_assets(min_idx, out_dir):
-    if not out_dir:
-        return []
-    find_expr = (
-        "(() => {"
-        "const nodes = document.querySelectorAll('model-response');"
-        "if (!nodes || nodes.length <= " + str(int(min_idx)) + ") return [];"
-        "const latest = nodes[nodes.length - 1];"
-        "const found = [];"
-        "const seen = new Set();"
-        "for (const img of latest.querySelectorAll('img')) {"
-        "  const src = img.currentSrc || img.src || '';"
-        "  if (!src || seen.has(src)) continue;"
-        "  const r = img.getBoundingClientRect();"
-        "  const w = img.naturalWidth || r.width || 0;"
-        "  const h = img.naturalHeight || r.height || 0;"
-        "  if (w < 150 || h < 100) continue;"
-        "  seen.add(src);"
-        "  found.push({src, alt: img.alt || '', w, h});"
-        "}"
-        "return found;"
-        "})()"
-    )
-    imgs = _s_js(find_expr) or []
-    if not imgs:
-        return []
-    os.makedirs(out_dir, exist_ok=True)
-    saved = []
-
+    if not out_dir: return []
+    imgs = _s_js(f"(() => {{ const nodes = document.querySelectorAll('model-response'); if (!nodes || nodes.length <= {int(min_idx)}) return []; const found = [], seen = new Set(); for (const img of nodes[nodes.length - 1].querySelectorAll('img')) {{ const src = img.currentSrc || img.src || ''; if (!src || seen.has(src)) continue; const r = img.getBoundingClientRect(), w = img.naturalWidth || r.width || 0, h = img.naturalHeight || r.height || 0; if (w >= 150 && h >= 100) {{ seen.add(src); found.push({{src, alt: img.alt || '', w, h}}); }} }} return found; }})()") or []
+    if not imgs: return []
+    os.makedirs(out_dir, exist_ok=True); saved = []
     def _write_data_url(data_url, dest_path):
-        if isinstance(data_url, str) and "," in data_url:
-            b64_part = data_url.split(",", 1)[1].strip()
-            if b64_part:
-                raw = base64.b64decode(b64_part)
-                if raw:
-                    with open(dest_path, "wb") as fh:
-                        fh.write(raw)
-                    return True
+        if isinstance(data_url, str) and "," in data_url and (b64 := data_url.split(",", 1)[1].strip()) and (raw := base64.b64decode(b64)):
+            with open(dest_path, "wb") as fh: fh.write(raw)
+            return True
         return False
-
     for i, item in enumerate(imgs):
         src = str(item.get("src") or "") if isinstance(item, dict) else ""
-        if not src:
-            continue
-        num = f"{i + 1:02d}"
-        ext = ".png"
-        if src.startswith("data:image/jpeg"):
-            ext = ".jpg"
-        elif src.startswith("data:image/webp"):
-            ext = ".webp"
-        dest = os.path.join(out_dir, f"gemini_asset_{num}{ext}")
-
-        # 1) Direct data:image/ URL decode
+        if not src: continue
+        dest = os.path.join(out_dir, f"gemini_asset_{i + 1:02d}{'.jpg' if src.startswith('data:image/jpeg') else ('.webp' if src.startswith('data:image/webp') else '.png')}")
         if src.startswith("data:image/"):
             try:
-                if _write_data_url(src, dest):
-                    saved.append(dest)
-                    continue
-            except Exception:
-                pass
-
-        # 2) Async CDP Runtime.evaluate fetch -> Blob -> FileReader.readAsDataURL
-        fetch_expr = (
-            "(async () => {"
-            "try {"
-            "  const u = " + json.dumps(src) + ";"
-            "  const r = await fetch(u, u.startsWith('blob:') ? {} : {credentials: 'include'});"
-            "  if (!r.ok) return '';"
-            "  const blob = await r.blob();"
-            "  return await new Promise((resolve) => {"
-            "    const fr = new FileReader();"
-            "    fr.onloadend = () => resolve(typeof fr.result === 'string' ? fr.result : '');"
-            "    fr.onerror = () => resolve('');"
-            "    fr.readAsDataURL(blob);"
-            "  });"
-            "} catch (_e) { return ''; }"
-            "})()"
-        )
+                if _write_data_url(src, dest): saved.append(dest); continue
+            except Exception: pass
         try:
-            eval_res = _s_cdp("Runtime.evaluate", expression=fetch_expr, awaitPromise=True, returnByValue=True)
-            data_url = ""
-            if isinstance(eval_res, dict):
-                inner = eval_res.get("result")
-                if isinstance(inner, dict):
-                    data_url = str(inner.get("value") or "")
-                else:
-                    data_url = str(eval_res.get("value") or "")
-            elif isinstance(eval_res, str):
-                data_url = eval_res
-            if _write_data_url(data_url, dest):
-                saved.append(dest)
-                continue
-        except Exception:
-            pass
-
-        # 3) Canvas drawImage -> toDataURL('image/png')
-        canvas_expr = (
-            "(() => {"
-            "try {"
-            "  const u = " + json.dumps(src) + ";"
-            "  const im = Array.from(document.querySelectorAll('model-response img')).find(x => (x.currentSrc || x.src || '') === u);"
-            "  if (!im || !im.naturalWidth || !im.naturalHeight) return '';"
-            "  const c = document.createElement('canvas');"
-            "  c.width = im.naturalWidth;"
-            "  c.height = im.naturalHeight;"
-            "  c.getContext('2d').drawImage(im, 0, 0);"
-            "  return c.toDataURL('image/png');"
-            "} catch (_e) { return ''; }"
-            "})()"
-        )
+            er = _s_cdp("Runtime.evaluate", expression="(async () => { try { const u = " + json.dumps(src) + "; const r = await fetch(u, u.startsWith('blob:') ? {} : {credentials: 'include'}); if (!r.ok) return ''; const blob = await r.blob(); return await new Promise(res => { const fr = new FileReader(); fr.onloadend = () => res(typeof fr.result === 'string' ? fr.result : ''); fr.onerror = () => res(''); fr.readAsDataURL(blob); }); } catch (_e) { return ''; } })()", awaitPromise=True, returnByValue=True)
+            du = ((er.get("result") or {}).get("value") if isinstance(er, dict) and isinstance(er.get("result"), dict) else (er.get("value") if isinstance(er, dict) else er)) or ""
+            if _write_data_url(str(du), dest): saved.append(dest); continue
+        except Exception: pass
         try:
-            c_url = _s_js(canvas_expr) or ""
-            if _write_data_url(c_url, dest):
-                saved.append(dest)
-                continue
-        except Exception:
-            pass
-
-        # 4) Scroll centered & capture clipped element screenshot via CDP
-        rect_expr = (
-            "(() => {"
-            "  const u = " + json.dumps(src) + ";"
-            "  const im = Array.from(document.querySelectorAll('model-response img')).find(x => (x.currentSrc || x.src || '') === u);"
-            "  if (!im) return null;"
-            "  im.scrollIntoView({block: 'center', inline: 'center'});"
-            "  const r = im.getBoundingClientRect();"
-            "  if (!r || r.width < 10 || r.height < 10) return null;"
-            "  return {x: Math.max(0, r.x), y: Math.max(0, r.y), width: r.width, height: r.height};"
-            "})()"
-        )
+            if _write_data_url(_s_js("(() => { try { const u = " + json.dumps(src) + "; const im = Array.from(document.querySelectorAll('model-response img')).find(x => (x.currentSrc || x.src || '') === u); if (!im || !im.naturalWidth || !im.naturalHeight) return ''; const c = document.createElement('canvas'); c.width = im.naturalWidth; c.height = im.naturalHeight; c.getContext('2d').drawImage(im, 0, 0); return c.toDataURL('image/png'); } catch (_e) { return ''; } })()") or "", dest):
+                saved.append(dest); continue
+        except Exception: pass
         try:
-            r = _s_js(rect_expr)
+            r = _s_js("(() => { const u = " + json.dumps(src) + "; const im = Array.from(document.querySelectorAll('model-response img')).find(x => (x.currentSrc || x.src || '') === u); if (!im) return null; im.scrollIntoView({block: 'center', inline: 'center'}); const r = im.getBoundingClientRect(); return (!r || r.width < 10 || r.height < 10) ? null : {x: Math.max(0, r.x), y: Math.max(0, r.y), width: r.width, height: r.height}; })()")
             if isinstance(r, dict) and float(r.get("width") or 0) > 0 and float(r.get("height") or 0) > 0:
                 wait(0.15)
-                shot = _s_cdp(
-                    "Page.captureScreenshot",
-                    format="png",
-                    clip={"x": r["x"], "y": r["y"], "width": r["width"], "height": r["height"], "scale": 1},
-                )
-                b64_shot = shot.get("data", "") if isinstance(shot, dict) else ""
-                if b64_shot:
-                    raw_shot = base64.b64decode(b64_shot)
-                    if raw_shot:
-                        with open(dest, "wb") as fh:
-                            fh.write(raw_shot)
-                        saved.append(dest)
-                        continue
-        except Exception:
-            pass
+                shot = _s_cdp("Page.captureScreenshot", format="png", clip={"x": r["x"], "y": r["y"], "width": r["width"], "height": r["height"], "scale": 1})
+                if isinstance(shot, dict) and shot.get("data") and (raw_shot := base64.b64decode(shot.get("data", ""))):
+                    with open(dest, "wb") as fh: fh.write(raw_shot)
+                    saved.append(dest)
+        except Exception: pass
     return saved
 
-tid = None
-started = time.monotonic()
+tid = None; started = time.monotonic()
 try:
     target_url, account_prefix = _infer_target_url(GEMINI_URL)
 __TAB_OPEN_BLOCK__
+    _s_goto(target_url)
     ok_ready, reason = _wait_ready()
-    if not ok_ready:
-        is_auth = any(k in reason for k in ("redirect:", "auth_gate:", "signin_required"))
-        _emit({"ok": False, "auth_error": is_auth, "upload_error": False, "error": reason})
+    if not ok_ready: _emit({"ok": False, "auth_error": any(k in reason for k in ("redirect:", "auth_gate:", "signin_required")), "upload_error": False, "error": reason})
     else:
-        idx = 0
-        final_result = None
-        last_err = ""
+        idx, final_result, last_err = 0, None, ""
         while idx < len(CANDIDATES):
             if idx > 0:
-                _s_goto(target_url)
-                ok_r2, r2 = _wait_ready()
-                if not ok_r2:
-                    is_auth = any(k in r2 for k in ("redirect:", "auth_gate:", "signin_required"))
-                    _emit({"ok": False, "auth_error": is_auth, "upload_error": False, "error": r2})
-                    final_result = None
-                    break
-            model_diag = {}
-            picked_offset, selected_model = _select_model(CANDIDATES[idx:], THINKING, diag_out=model_diag)
-            actual_idx = idx + picked_offset
-            fallback_used = actual_idx > 0 or (selected_model.lower() != CANDIDATES[0].lower())
-            if TOOL_MODE:
-                _enable_tool_mode(TOOL_MODE)
-            if ATTACHMENTS:
-                _upload_attachments(ATTACHMENTS)
+                _s_goto(target_url); ok_r2, r2 = _wait_ready()
+                if not ok_r2: _emit({"ok": False, "auth_error": any(k in r2 for k in ("redirect:", "auth_gate:", "signin_required")), "upload_error": False, "error": r2}); final_result = None; break
+            model_diag = {}; picked_offset, selected_model = _select_model(CANDIDATES[idx:], THINKING, diag_out=model_diag)
+            actual_idx = idx + picked_offset; fallback_used = actual_idx > 0 or (selected_model.lower() != CANDIDATES[0].lower())
+            if TOOL_MODE: _enable_tool_mode(TOOL_MODE)
+            if ATTACHMENTS: _upload_attachments(ATTACHMENTS)
             initial_count = _insert_and_send(TASK_TEXT)
 
-            base_deadline = time.monotonic() + TIMEOUT_S
-            _env_grace = os.environ.get("AGY_BRIDGE_STREAM_GRACE_SECONDS", "").strip()
-            if _env_grace:
-                try:
-                    grace_cap_s = max(0, min(720, int(float(_env_grace))))
-                except Exception:
-                    grace_cap_s = min(360, max(120, int(TIMEOUT_S)))
-            else:
-                grace_cap_s = min(360, max(120, int(TIMEOUT_S)))
-            _force_grace = os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower() in ("1", "true", "yes", "on")
-            grace_eligible = int(TIMEOUT_S) >= 30 or _force_grace
-            if not grace_eligible:
-                grace_cap_s = 0
-            hard_deadline = base_deadline + grace_cap_s
-            stream_idle_s = 60.0
-            img_wait_deadline = time.monotonic() + min(float(TIMEOUT_S), 90.0)
-            tracker = StreamSettleTracker(
-                baseline_count=initial_count,
-                min_stable_hits=3,
-                min_stable_span_s=2.0,
-            )
-            virtual_sleep_offset = 0.0
-            settled = False
-            upstream_error = False
-            mid_stream_timeout = False
-            captured_chat_url = ""
-            consecutive_eval_timeouts = 0
-            active_turn_idx = None
-            last_snap = None
+            base_deadline = time.monotonic() + TIMEOUT_S; _env_grace = os.environ.get("AGY_BRIDGE_STREAM_GRACE_SECONDS", "").strip()
+            try: grace_cap_s = max(0, min(720, int(float(_env_grace)))) if _env_grace else min(360, max(120, int(TIMEOUT_S)))
+            except Exception: grace_cap_s = min(360, max(120, int(TIMEOUT_S)))
+            grace_eligible = int(TIMEOUT_S) >= 30 or os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower() in ("1", "true", "yes", "on")
+            if not grace_eligible: grace_cap_s = 0
+            hard_deadline, stream_idle_s, img_wait_deadline = base_deadline + grace_cap_s, 60.0, time.monotonic() + min(float(TIMEOUT_S), 90.0)
+            tracker = StreamSettleTracker(baseline_count=initial_count, min_stable_hits=3, min_stable_span_s=2.0)
+            virtual_sleep_offset, settled, upstream_error, mid_stream_timeout = 0.0, False, False, False
+            captured_chat_url, consecutive_eval_timeouts, active_turn_idx, last_snap = "", 0, None, None
             while True:
-                now = time.monotonic()
-                eff_now = now + virtual_sleep_offset
+                now = time.monotonic(); eff_now = now + virtual_sleep_offset
                 if now >= base_deadline:
-                    if not grace_eligible or grace_cap_s <= 0 or now >= hard_deadline:
-                        break
-                    if (
-                        (tracker.max_len <= 0 and tracker.max_img_count <= 0)
-                        or tracker.last_growth_at is None
-                        or (eff_now - tracker.last_growth_at) > stream_idle_s
-                    ):
-                        break
-                    if not tracker.grace_entered:
-                        break
-                    if tracker.grace_stop_gone_at is not None and (eff_now - tracker.grace_stop_gone_at) > 15.0:
-                        break
+                    if not grace_eligible or grace_cap_s <= 0 or now >= hard_deadline: break
+                    if (tracker.max_len <= 0 and tracker.max_img_count <= 0) or tracker.last_growth_at is None or (eff_now - tracker.last_growth_at) > stream_idle_s: break
+                    if not tracker.grace_entered or (tracker.grace_stop_gone_at is not None and (eff_now - tracker.grace_stop_gone_at) > 15.0): break
                 probe_expr = (
-                    "(() => {"
-                    "const settleMod = (" + STREAM_SETTLE_JS_FN + ")();"
-                    "const domMod = (" + STOP_DOM_JS_FN + ")();"
-                    "const findTurnFn = (" + FIND_ACTIVE_TURN_JS_FN + ");"
-                    "const nodes = document.querySelectorAll('model-response');"
-                    "const stopActive = Boolean(domMod.isStopActive());"
-                    "const spinners = Array.from(document.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator'));"
-                    "const hasSpinner = spinners.some(sp => { const r = sp.getBoundingClientRect(); const s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });"
-                    "const activeTurn = findTurnFn({selectors: ['model-response']});"
-                    "const hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== 'no_baseline');"
-                    "const latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > " + str(initial_count) + " ? nodes[nodes.length - 1] : null);"
-                    "const activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1;"
-                    "const effCount = latest ? Math.max(nodes.length, " + str(initial_count) + " + 1) : nodes.length;"
-                    "let err = false; let sig = ''; let len = 0; let imgCnt = 0; let svgCnt = 0; let unclosedFence = false;"
-                    "if (latest) {"
-                    "  const cleanText = settleMod.extractCleanResponseText(latest);"
-                    "  len = cleanText.length;"
-                    "  unclosedFence = settleMod.hasUnclosedCodeFence(cleanText);"
-                    "  imgCnt = Array.from(latest.querySelectorAll('img')).filter(im => {"
-                    "    const r = im.getBoundingClientRect();"
-                    "    const w = im.naturalWidth || r.width || 0;"
-                    "    const h = im.naturalHeight || r.height || 0;"
-                    "    return w >= 150 && h >= 100;"
-                    "  }).length;"
-                    "  svgCnt = Array.from(latest.querySelectorAll('svg[viewBox]')).filter(sv => !sv.closest('button, mat-icon, model-thoughts, .thoughts-container')).length;"
-                    "  sig = len + ':' + imgCnt + ':' + svgCnt + ':' + cleanText.slice(-80);"
-                    "  const _tc = (latest.textContent || '');"
-                    "  const rawT = _tc.length < 600 ? _tc.trim() : '';"
-                    "  const low = rawT.toLowerCase();"
-                    "  if (rawT.length > 0 && rawT.length < 280 && (low.includes('sorry, something went wrong') || low.includes('i encountered an error doing what you asked') || low.includes('could you try again') || low.includes(\"i'm having a hard time fulfilling your request\"))) err = true;"
-                    "}"
-                    "const alerts = Array.from(document.querySelectorAll('[role=\"alert\"], .error-message'));"
-                    "for (const a of alerts) { const r = a.getBoundingClientRect(); const at = (a.innerText || '').toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes('sorry, something went wrong') || at.includes('encountered an error') || at.includes('hard time fulfilling'))) err = true; }"
-                    "return {count: effCount, activeIdx, stopActive, hasSpinner, err, len, imgCnt, svgCnt, sig, unclosedFence, href: (location.href || '')};"
-                    "})()"
+                    "(() => {const settleMod = (" + STREAM_SETTLE_JS_FN + ")(), domMod = (" + STOP_DOM_JS_FN + ")(), findTurnFn = (" + FIND_ACTIVE_TURN_JS_FN + "), nodes = document.querySelectorAll('model-response'), stopActive = Boolean(domMod.isStopActive());"
+                    "const hasSpinner = Array.from(document.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator')).some(sp => { const r = sp.getBoundingClientRect(), s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });"
+                    "const activeTurn = findTurnFn({selectors: ['model-response']}), hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== 'no_baseline'), latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > " + str(initial_count) + " ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1, effCount = latest ? Math.max(nodes.length, " + str(initial_count) + " + 1) : nodes.length;"
+                    "let err = false, sig = '', len = 0, imgCnt = 0, svgCnt = 0, unclosedFence = false;"
+                    '''if (latest) { const cleanText = settleMod.extractCleanResponseText(latest); len = cleanText.length; unclosedFence = settleMod.hasUnclosedCodeFence(cleanText); imgCnt = Array.from(latest.querySelectorAll('img')).filter(im => { const r = im.getBoundingClientRect(); return (im.naturalWidth || r.width || 0) >= 150 && (im.naturalHeight || r.height || 0) >= 100; }).length; svgCnt = Array.from(latest.querySelectorAll('svg[viewBox]')).filter(sv => !sv.closest('button, mat-icon, model-thoughts, .thoughts-container')).length; sig = len + ':' + imgCnt + ':' + svgCnt + ':' + cleanText.slice(-80); const _tc = (latest.textContent || ''), rawT = _tc.length < 600 ? _tc.trim() : '', low = rawT.toLowerCase(); if (rawT.length > 0 && rawT.length < 280 && (low.includes('sorry, something went wrong') || low.includes('i encountered an error doing what you asked') || low.includes('could you try again') || low.includes("i'm having a hard time fulfilling your request"))) err = true; }'''
+                    '''for (const a of document.querySelectorAll('[role="alert"], .error-message')) { const r = a.getBoundingClientRect(), at = (a.innerText || '').toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes('sorry, something went wrong') || at.includes('encountered an error') || at.includes('hard time fulfilling'))) err = true; }'''
+                    "return {count: effCount, activeIdx, stopActive, hasSpinner, err, len, imgCnt, svgCnt, sig, unclosedFence, href: (location.href || '')};})()"
                 )
-                try:
-                    probe = _s_js(probe_expr) or {}
-                    consecutive_eval_timeouts = 0
-                except Exception as _probe_exc:
-                    _pmsg = str(_probe_exc).lower()
-                    if "timed out" in _pmsg and "daemon" in _pmsg and consecutive_eval_timeouts < 2 and time.monotonic() < hard_deadline:
-                        consecutive_eval_timeouts += 1
-                        time.sleep(1.0)
-                        continue
+                try: probe = _s_js(probe_expr) or {}; consecutive_eval_timeouts = 0
+                except Exception as _pe:
+                    if "timed out" in str(_pe).lower() and "daemon" in str(_pe).lower() and consecutive_eval_timeouts < 2 and time.monotonic() < hard_deadline:
+                        consecutive_eval_timeouts += 1; time.sleep(1.0); continue
                     raise
-                if not captured_chat_url:
-                    _cur_href = str(probe.get("href") or "").strip()
-                    if _CHAT_URL_PATH_RE.search(_cur_href):
-                        captured_chat_url = _cur_href
-                        _persist_chat_url(captured_chat_url)
-                if probe.get("err"):
-                    upstream_error = True
-                    last_err = "Upstream Gemini error on model " + str(selected_model)
-                    break
-                stop_active = bool(probe.get("stopActive"))
-                has_spinner = bool(probe.get("hasSpinner"))
-                cur_len = int(probe.get("len") or 0)
-                cur_img_cnt = int(probe.get("imgCnt") or 0)
-                cur_svg_cnt = int(probe.get("svgCnt") or 0)
-                cur_sig = str(probe.get("sig") or "")
-                raw_active_idx = probe.get("activeIdx")
-                if isinstance(raw_active_idx, int) and raw_active_idx >= 0:
-                    active_turn_idx = raw_active_idx
+                if not captured_chat_url and _CHAT_URL_PATH_RE.search(_cur_href := str(probe.get("href") or "").strip()):
+                    captured_chat_url = _cur_href; _persist_chat_url(captured_chat_url)
+                if probe.get("err"): upstream_error, last_err = True, "Upstream Gemini error on model " + str(selected_model); break
+                cur_len, cur_img_cnt, cur_svg_cnt, cur_sig = int(probe.get("len") or 0), int(probe.get("imgCnt") or 0), int(probe.get("svgCnt") or 0), str(probe.get("sig") or "")
+                if isinstance(probe.get("activeIdx"), int) and probe["activeIdx"] >= 0: active_turn_idx = probe["activeIdx"]
                 cur_norm = probe.get("normText")
-                if isinstance(cur_norm, str):
-                    tracker_text = cur_norm if cur_norm else ("[svg]" if cur_svg_cnt > 0 else "")
-                else:
-                    tracker_text = cur_sig if cur_sig else ("x" * cur_len if cur_len > 0 else "")
-                unclosed_arg = (
-                    bool(probe["unclosedFence"])
-                    if "unclosedFence" in probe
-                    else (None if isinstance(cur_norm, str) else False)
-                )
-                require_img_now = TOOL_MODE == "create_image" and time.monotonic() < img_wait_deadline
-                snap = tracker.update(
-                    text=tracker_text,
-                    response_count=int(probe.get("count") or 0),
-                    stop_visible=stop_active,
-                    has_spinner=has_spinner,
-                    img_count=cur_img_cnt,
-                    now=eff_now,
-                    require_img=require_img_now,
-                    sig_override=cur_sig or None,
-                    unclosed_fence=unclosed_arg,
-                )
+                tracker_text = (cur_norm or ("[svg]" if cur_svg_cnt > 0 else "")) if isinstance(cur_norm, str) else (cur_sig or ("x" * cur_len if cur_len > 0 else ""))
+                snap = tracker.update(text=tracker_text, response_count=int(probe.get("count") or 0), stop_visible=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), img_count=cur_img_cnt, now=eff_now, require_img=(TOOL_MODE == "create_image" and time.monotonic() < img_wait_deadline), sig_override=cur_sig or None, unclosed_fence=bool(probe["unclosedFence"]) if "unclosedFence" in probe else (None if isinstance(cur_norm, str) else False))
                 last_snap = snap
-                if snap.settled:
-                    settled = True
-                    break
-                t_before = time.monotonic()
-                wait(0.8)
-                t_after = time.monotonic()
-                if (t_after - t_before) < 0.05:
-                    virtual_sleep_offset += 0.8
-            if not upstream_error and not settled:
-                stop_now = _s_js("(" + STOP_DOM_JS_FN + ")().isStopActive()")
-                mid_stream_timeout = True
-                mid_stream_stop_active = bool(stop_now)
-            else:
-                mid_stream_stop_active = False
+                if snap.settled: settled = True; break
+                t_before = time.monotonic(); wait(0.8)
+                if (time.monotonic() - t_before) < 0.05: virtual_sleep_offset += 0.8
+            mid_stream_timeout, mid_stream_stop_active = (True, bool(_s_js("(" + STOP_DOM_JS_FN + ")().isStopActive()"))) if (not upstream_error and not settled) else (False, False)
 
             def _extract_current_md():
-                eff_min_idx = active_turn_idx if (isinstance(active_turn_idx, int) and active_turn_idx >= 0) else initial_count
-                extract_arg = json.dumps({"selectors": RESPONSE_SELECTORS, "minIndex": eff_min_idx})
-                extract_expr = "(() => { const fn = (" + EXTRACT_JS_FN + "); const md = fn(" + extract_arg + ") || ''; window.__agyResp = md; return md.length; })()"
-                total_len = int(_s_js(extract_expr, _response_timeout=EXTRACT_EVAL_TIMEOUT_S) or 0)
-                if total_len <= 0:
-                    return ""
-                chunks = []
-                for off in range(0, total_len, CHUNK_SIZE):
-                    chunks.append(_s_js("window.__agyResp.slice(" + str(off) + ", " + str(off + CHUNK_SIZE) + ")") or "")
-                try:
-                    _s_js("delete window.__agyResp")
-                except Exception:
-                    pass
+                eff_min = active_turn_idx if (isinstance(active_turn_idx, int) and active_turn_idx >= 0) else initial_count
+                total_len = int(_s_js("(() => { const md = (" + EXTRACT_JS_FN + ")(" + json.dumps({"selectors": RESPONSE_SELECTORS, "minIndex": eff_min}) + ") || ''; window.__agyResp = md; return md.length; })()", _response_timeout=EXTRACT_EVAL_TIMEOUT_S) or 0)
+                if total_len <= 0: return ""
+                chunks = [_s_js(f"window.__agyResp.slice({off}, {off + CHUNK_SIZE})") or "" for off in range(0, total_len, CHUNK_SIZE)]
+                try: _s_js("delete window.__agyResp")
+                except Exception: pass
                 return "".join(chunks).strip()
 
             def _current_chat_url():
-                try:
-                    _u = str(_s_js("location.href") or "").strip()
-                except Exception:
-                    _u = ""
+                try: _u = str(_s_js("location.href") or "").strip()
+                except Exception: _u = ""
                 if _CHAT_URL_PATH_RE.search(_u):
-                    if not captured_chat_url:
-                        _persist_chat_url(_u)
+                    if not captured_chat_url: _persist_chat_url(_u)
                     return _u
-                if captured_chat_url:
-                    return captured_chat_url
-                return _u
+                return captured_chat_url or _u
 
-            if upstream_error:
-                idx = actual_idx + 1
-                continue
+            if upstream_error: idx = actual_idx + 1; continue
             if mid_stream_timeout:
-                partial_md = ""
-                try:
-                    partial_md = _extract_current_md()
-                except Exception:
-                    partial_md = ""
-                chat_url = _current_chat_url()
-                if mid_stream_stop_active:
-                    err_prefix = "Timed out mid-stream while Gemini was still generating (" + TASK_ID + "). "
-                elif partial_md:
-                    err_prefix = "Timed out before Gemini response settled (" + TASK_ID + "). "
-                else:
-                    err_prefix = "Timed out waiting for Gemini response via browser-harness (" + TASK_ID + "). "
-                _emit({
-                    "ok": False,
-                    "auth_error": False,
-                    "upload_error": False,
-                    "timeout_error": True,
-                    "partial_md": partial_md,
-                    "partial_chars": len(partial_md),
-                    "chat_url": chat_url,
-                    "error": (
-                        err_prefix
-                        + "Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=" + (chat_url or "<unavailable>") + ". "
-                        "Recover via `agy-bridge pull-doc --task-id " + TASK_ID + " --latest --collect` "
-                        "or Copy + `agy-bridge submit --task-id " + TASK_ID + " --clipboard && agy-bridge collect --task-id " + TASK_ID + "`."
-                    ),
-                })
-                final_result = None
-                break
+                try: partial_md = _extract_current_md()
+                except Exception: partial_md = ""
+                err_prefix = f"Timed out mid-stream while Gemini was still generating ({TASK_ID}). " if mid_stream_stop_active else (f"Timed out before Gemini response settled ({TASK_ID}). " if partial_md else f"Timed out waiting for Gemini response via browser-harness ({TASK_ID}). ")
+                _emit_timeout(err_prefix, _current_chat_url(), partial_md); final_result = None; break
 
-            result_md = _extract_current_md()
-            saved_assets = _save_generated_assets(initial_count, ASSETS_OUT_DIR) if ASSETS_OUT_DIR else []
-            chat_url = _current_chat_url()
-            if not result_md and not saved_assets:
-                _emit({
-                    "ok": False,
-                    "auth_error": False,
-                    "upload_error": False,
-                    "timeout_error": True,
-                    "partial_md": "",
-                    "partial_chars": 0,
-                    "chat_url": chat_url,
-                    "error": (
-                        "Timed out waiting for Gemini response via browser-harness (" + TASK_ID + "). "
-                        "Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=" + (chat_url or "<unavailable>") + ". "
-                        "Recover via `agy-bridge pull-doc --task-id " + TASK_ID + " --latest --collect` "
-                        "or `agy-bridge submit --task-id " + TASK_ID + " --clipboard && agy-bridge collect --task-id " + TASK_ID + "`."
-                    ),
-                })
-                final_result = None
-                break
-            if not result_md and saved_assets:
-                result_md = f"# Result: {TASK_ID}\n\nGenerated {len(saved_assets)} visual asset(s).\n"
-            final_result = {
-                "ok": True,
-                "result_md": result_md,
-                "selected_model": selected_model,
-                "fallback_used": fallback_used,
-                "latency_s": round(max(0.0, time.monotonic() - started), 3),
-                "gemini_account_prefix": account_prefix,
-                "chat_url": chat_url,
-                "saved_assets": saved_assets,
-                "possible_truncation": bool(getattr(last_snap, "possible_truncation", False)),
-                "stall_recovered": int(getattr(last_snap, "stall_recovered", 0)),
-            }
-            if model_diag.get("picker_items_seen"):
-                final_result["picker_items_seen"] = model_diag["picker_items_seen"]
-            if model_diag.get("model_select_attempts") is not None:
-                final_result["model_select_attempts"] = model_diag["model_select_attempts"]
+            result_md = _extract_current_md(); saved_assets = _save_generated_assets(initial_count, ASSETS_OUT_DIR) if ASSETS_OUT_DIR else []; chat_url = _current_chat_url()
+            if not result_md and not saved_assets: _emit_timeout(f"Timed out waiting for Gemini response via browser-harness ({TASK_ID}). ", chat_url); final_result = None; break
+            if not result_md and saved_assets: result_md = f"# Result: {TASK_ID}\n\nGenerated {len(saved_assets)} visual asset(s).\n"
+            final_result = {"ok": True, "result_md": result_md, "selected_model": selected_model, "fallback_used": fallback_used, "latency_s": round(max(0.0, time.monotonic() - started), 3), "gemini_account_prefix": account_prefix, "chat_url": chat_url, "saved_assets": saved_assets, "possible_truncation": bool(getattr(last_snap, "possible_truncation", False)), "stall_recovered": int(getattr(last_snap, "stall_recovered", 0))}
+            if model_diag.get("picker_items_seen"): final_result["picker_items_seen"] = model_diag["picker_items_seen"]
+            if model_diag.get("model_select_attempts") is not None: final_result["model_select_attempts"] = model_diag["model_select_attempts"]
             break
-
-        if final_result is not None:
-            _emit(final_result)
-        elif last_err and idx >= len(CANDIDATES):
-            _emit({"ok": False, "auth_error": False, "upload_error": False, "error": last_err})
+        if final_result is not None: _emit(final_result)
+        elif last_err and idx >= len(CANDIDATES): _emit({"ok": False, "auth_error": False, "upload_error": False, "error": last_err})
 except Exception as exc:
     msg = str(exc)
-    if msg.startswith("AUTH_ERROR:"):
-        _emit({"ok": False, "auth_error": True, "upload_error": False, "error": msg[len("AUTH_ERROR:"):]})
-    elif msg.startswith("UPLOAD_ERROR:"):
-        _emit({"ok": False, "auth_error": False, "upload_error": True, "error": msg[len("UPLOAD_ERROR:"):]})
-    else:
-        _emit({"ok": False, "auth_error": False, "upload_error": False, "error": msg})
+    if msg.startswith("AUTH_ERROR:"): _emit({"ok": False, "auth_error": True, "upload_error": False, "error": msg[len("AUTH_ERROR:"):]})
+    elif msg.startswith("UPLOAD_ERROR:"): _emit({"ok": False, "auth_error": False, "upload_error": True, "error": msg[len("UPLOAD_ERROR:"):]})
+    else: _emit({"ok": False, "auth_error": False, "upload_error": False, "error": msg})
 finally:
 __TAB_CLOSE_BLOCK__
 """
-    replacements = {
-        "__TAB_HELPERS_BLOCK__": tab_helpers_block,
-        "__TAB_OPEN_BLOCK__": tab_open_block,
-        "__TAB_CLOSE_BLOCK__": tab_close_block,
-        "__GEMINI_URL__": json.dumps(target_gemini),
-        "__TASK_ID__": json.dumps(task_id),
-        "__TASK_TEXT__": json.dumps(task_text),
-        "__ATTACHMENTS__": json.dumps(combined_attachments),
-        "__ASSETS_OUT_DIR__": json.dumps(assets_dir_str),
-        "__CANDIDATES__": json.dumps(cand_list),
-        "__THINKING__": json.dumps(thinking),
-        "__TOOL_MODE__": json.dumps(tool_mode or ""),
-        "__TIMEOUT_S__": str(int(max(15, int(timeout)))),
-        "__RETRY_TIMEOUT_S__": str(suggested_retry_timeout(timeout)),
-        "__UPLOAD_TIMEOUT_S__": str(float(max(5.0, float(upload_timeout)))),
-        "__UPLOAD_STALL_FAST_FAIL_S__": str(float(resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s))),
-        "__DEBUG_UPLOAD__": "True" if debug_upload else "False",
-        "__SLOT_ID__": str(int(max(0, int(slot_id)))),
-        "__ENABLE_DROPZONE_UPLOAD__": "True" if _dropzone_upload_enabled() else "False",
-        "__DROPZONE_MAX_BYTES__": str(DROPZONE_MAX_BYTES),
-        "__DROPZONE_CHUNK_B64_CHARS__": str(DROPZONE_CHUNK_B64_CHARS),
-        "__EXTRACT_JS_FN__": extract_fn_literal,
-        "__STREAM_SETTLE_JS_FN__": stream_settle_js_literal,
-        "__COMPOSER_DOM_JS_FN__": composer_dom_js_literal,
-        "__STOP_DOM_JS_FN__": stop_dom_js_literal,
-        "__DROPZONE_UPLOAD_JS_FN__": dropzone_dom_js_literal,
-        "__TAG_BASELINE_TURNS_JS_FN__": tag_turns_js_literal,
-        "__FIND_ACTIVE_TURN_JS_FN__": find_turn_js_literal,
-        "__STREAM_SETTLE_PY_SRC__": stream_settle_py_src,
-        "__OPEN_MENU_JS_FN__": open_menu_fn_literal,
-        "__CLICK_ITEM_JS_FN__": click_item_fn_literal,
-        "__SCORE_INPUT_JS_FN__": score_input_fn_literal,
-        "__PROBE_UPLOAD_JS_FN__": probe_upload_fn_literal,
-        "__UPLOAD_PREVIEW_SELECTORS__": json.dumps(list(UPLOAD_PREVIEW_SELECTORS)),
-        "__UPLOAD_ERROR_SELECTORS__": json.dumps(list(UPLOAD_ERROR_SELECTORS)),
-    }
-    for key, val in replacements.items():
-        template = template.replace(key, val)
-    return template
+    tab_open = (
+        '    tid = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]\n    switch_tab(tid); activate_tab(tid)'
+        if legacy_single_tab
+        else '    tid = cdp("Target.createTarget", url="about:blank", background=True, _response_timeout=15.0)["targetId"]\n    sid = cdp("Target.attachToTarget", targetId=tid, flatten=True, _response_timeout=15.0)["sessionId"]\n    for _dom in ("Page.enable", "DOM.enable", "Runtime.enable"): _s_cdp(_dom, _response_timeout=15.0)\n    for _m, _kw in (("Emulation.setFocusEmulationEnabled", {"enabled": True}), ("Page.setWebLifecycleState", {"state": "active"})):\n        try: cdp(_m, session_id=sid, _response_timeout=10.0, **_kw)\n        except Exception: pass'
+    )
+    tab_close = (
+        '    if tid is not None:\n        try: close_tab(tid)\n        except Exception: pass'
+        if legacy_single_tab
+        else '    for _fn in (lambda: sid is not None and cdp("Target.detachFromTarget", sessionId=sid, _response_timeout=10.0), lambda: tid is not None and cdp("Target.closeTarget", targetId=tid, _response_timeout=10.0)):\n        try: _fn()\n        except Exception: pass'
+    )
+    return header + body.replace("__TAB_OPEN_BLOCK__", tab_open).replace("__TAB_CLOSE_BLOCK__", tab_close).replace("__RETRY_TIMEOUT_S__", str(suggested_retry_timeout(timeout)))
 
 
 def _parse_harness_result_stdout(stdout: str) -> Optional[Dict[str, Any]]:
@@ -5734,8 +2872,7 @@ def _parse_int_opt(raw: Any) -> Optional[int]:
         return None
     if isinstance(raw, int):
         return raw
-    s = str(raw).strip()
-    if not s:
+    if not (s := str(raw).strip()):
         return None
     try:
         return int(s)
@@ -5749,16 +2886,13 @@ def _parse_float_opt(raw: Any) -> Optional[float]:
     if isinstance(raw, (int, float)):
         val = float(raw)
     else:
-        s = str(raw).strip()
-        if not s:
+        if not (s := str(raw).strip()):
             return None
         try:
             val = float(s)
         except (TypeError, ValueError):
             return None
-    if not math.isfinite(val):
-        return None
-    return val
+    return val if math.isfinite(val) else None
 
 
 def _clamp_launch_pace(value: float) -> float:
@@ -5766,131 +2900,61 @@ def _clamp_launch_pace(value: float) -> float:
 
 
 def _read_user_guard_config() -> Dict[str, Any]:
-    try:
-        guard_path = Path(os.path.expanduser("~")) / ".config" / "agy-gemini-bridge" / "guard.json"
-        if guard_path.is_file():
-            raw = json.loads(guard_path.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(raw, dict):
-                return raw
-    except Exception:
-        pass
-    return {}
+    return _bridge_util.load_guard_config_file()
+
+
+def _resolve_clamped_opt(explicit: Any, env_var: str, cfg_key: str, default_val: Any, parse_fn: Any, clamp_fn: Any) -> Any:
+    for raw in (explicit, os.environ.get(env_var), _read_user_guard_config().get(cfg_key)):
+        if (val := parse_fn(raw)) is not None:
+            return clamp_fn(val)
+    return default_val
 
 
 def resolve_max_parallel_tabs(explicit: Optional[int] = None) -> int:
     """Resolve max parallel browser tabs: explicit > env > guard.json > default (6), clamped [1, 8]."""
-    val = _parse_int_opt(explicit)
-    if val is not None:
-        return _clamp_parallel_tabs(val)
-
-    env_val = _parse_int_opt(os.environ.get("AGY_BRIDGE_MAX_PARALLEL_TABS"))
-    if env_val is not None:
-        return _clamp_parallel_tabs(env_val)
-
-    cfg_val = _parse_int_opt(_read_user_guard_config().get("max_parallel_tabs"))
-    if cfg_val is not None:
-        return _clamp_parallel_tabs(cfg_val)
-
-    return DEFAULT_MAX_PARALLEL_TABS
+    return _resolve_clamped_opt(explicit, "AGY_BRIDGE_MAX_PARALLEL_TABS", "max_parallel_tabs", DEFAULT_MAX_PARALLEL_TABS, _parse_int_opt, _clamp_parallel_tabs)
 
 
-def resolve_max_heavy_tabs(
-    explicit: Optional[int] = None,
-    max_parallel_tabs: Optional[int] = None,
-) -> int:
+def resolve_max_heavy_tabs(explicit: Optional[int] = None, max_parallel_tabs: Optional[int] = None) -> int:
     """Resolve max concurrent heavy tabs: explicit > env > guard.json > min(4, max_k), clamped [1, max_k]."""
     max_k = resolve_max_parallel_tabs(max_parallel_tabs)
-    default_heavy = min(DEFAULT_MAX_HEAVY_TABS, max_k)
-
-    def _clamp_heavy(v: int) -> int:
-        return max(MIN_PARALLEL_TABS, min(max_k, v))
-
-    val = _parse_int_opt(explicit)
-    if val is not None:
-        return _clamp_heavy(val)
-
-    env_val = _parse_int_opt(os.environ.get("AGY_BRIDGE_MAX_HEAVY_TABS"))
-    if env_val is not None:
-        return _clamp_heavy(env_val)
-
-    cfg_val = _parse_int_opt(_read_user_guard_config().get("max_heavy_tabs"))
-    if cfg_val is not None:
-        return _clamp_heavy(cfg_val)
-
-    return default_heavy
+    return _resolve_clamped_opt(explicit, "AGY_BRIDGE_MAX_HEAVY_TABS", "max_heavy_tabs", min(DEFAULT_MAX_HEAVY_TABS, max_k), _parse_int_opt, lambda v: max(MIN_PARALLEL_TABS, min(max_k, v)))
 
 
 def resolve_launch_pace_seconds(explicit: Optional[float] = None) -> float:
     """Resolve global cross-process launch pace seconds: explicit > env > guard.json > 1.5, clamped [0.0, 10.0]."""
-    val = _parse_float_opt(explicit)
-    if val is not None:
-        return _clamp_launch_pace(val)
-
-    env_val = _parse_float_opt(os.environ.get("AGY_BRIDGE_LAUNCH_PACE_SECONDS"))
-    if env_val is not None:
-        return _clamp_launch_pace(env_val)
-
-    cfg_val = _parse_float_opt(_read_user_guard_config().get("launch_pace_seconds"))
-    if cfg_val is not None:
-        return _clamp_launch_pace(cfg_val)
-
-    return DEFAULT_LAUNCH_PACE_SECONDS
+    return _resolve_clamped_opt(explicit, "AGY_BRIDGE_LAUNCH_PACE_SECONDS", "launch_pace_seconds", DEFAULT_LAUNCH_PACE_SECONDS, _parse_float_opt, _clamp_launch_pace)
 
 
 def resolve_stream_grace_seconds(timeout: int) -> int:
     """Resolve max mid-stream grace extension seconds above base timeout."""
-    raw = os.environ.get("AGY_BRIDGE_STREAM_GRACE_SECONDS", "").strip()
-    if raw:
-        try:
-            val = int(float(raw))
-            return max(0, min(MAX_STREAM_GRACE_SECONDS, val))
-        except (TypeError, ValueError):
-            pass
+    if raw := os.environ.get("AGY_BRIDGE_STREAM_GRACE_SECONDS", "").strip():
+        with contextlib.suppress(TypeError, ValueError):
+            return max(0, min(MAX_STREAM_GRACE_SECONDS, int(float(raw))))
     return min(360, max(120, int(timeout)))
 
 
 def _force_stream_grace_enabled() -> bool:
-    raw = os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    return os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def is_heavy_model_request(model: Optional[str], thinking: Optional[str] = None) -> bool:
     """Return True for heavy requests: Neon models, XHigh thinking, or Carbon High/XHigh."""
-    model_low = str(model or "").strip().lower()
-    think_low = str(thinking or "").strip().lower()
+    model_low, think_low = str(model or "").strip().lower(), str(thinking or "").strip().lower()
     is_xhigh = think_low in ("xhigh", "extra high", "extra-high")
-    if "neon" in model_low:
-        return True
-    if is_xhigh:
-        return True
-    if "carbon" in model_low and (think_low == "high" or is_xhigh):
-        return True
-    return False
+    return ("neon" in model_low) or is_xhigh or ("carbon" in model_low and think_low == "high")
 
 
-def _resolve_browser_harness_lock_path(
-    bridge_root: Optional[Union[str, Path]] = None,
-) -> Path:
-    if bridge_root is not None and str(bridge_root).strip():
-        return Path(bridge_root).expanduser().resolve() / "00_STATE" / "browser_harness.lock"
-    env_root = (
-        os.environ.get("AGY_GEMINI_BRIDGE_ROOT", "").strip()
-        or os.environ.get("AGY_BRIDGE_ROOT", "").strip()
-    )
-    if env_root:
-        return Path(env_root).expanduser().resolve() / "00_STATE" / "browser_harness.lock"
-    return (
-        Path(os.path.expanduser("~"))
-        / ".local"
-        / "state"
-        / "agy-gemini-bridge"
-        / "browser_harness.lock"
-    )
+def _resolve_browser_harness_lock_path(bridge_root: Optional[Union[str, Path]] = None) -> Path:
+    root = str(bridge_root).strip() if bridge_root is not None else ""
+    env_root = os.environ.get("AGY_GEMINI_BRIDGE_ROOT", "").strip() or os.environ.get("AGY_BRIDGE_ROOT", "").strip()
+    base = root or env_root
+    if base:
+        return Path(base).expanduser().resolve() / "00_STATE" / "browser_harness.lock"
+    return Path(os.path.expanduser("~")) / ".local" / "state" / "agy-gemini-bridge" / "browser_harness.lock"
 
 
-def _ensure_browser_slots_dir(
-    bridge_root: Optional[Union[str, Path]] = None,
-) -> Path:
+def _ensure_browser_slots_dir(bridge_root: Optional[Union[str, Path]] = None) -> Path:
     slots_dir = _resolve_browser_harness_lock_path(bridge_root).parent / "browser_slots"
     try:
         slots_dir.mkdir(parents=True, exist_ok=True)
@@ -5903,25 +2967,16 @@ def _ensure_browser_slots_dir(
 
 
 def _slot_lock_name(slot_idx: int, account_index: Optional[int] = None) -> str:
-    if account_index is not None:
-        return f"acct_{int(account_index)}_slot_{int(slot_idx)}.lock"
-    return f"slot_{int(slot_idx)}.lock"
+    return f"acct_{int(account_index)}_slot_{int(slot_idx)}.lock" if account_index is not None else f"slot_{int(slot_idx)}.lock"
 
 
 def _heavy_lock_name(heavy_idx: int, account_index: Optional[int] = None) -> str:
-    if account_index is not None:
-        return f"acct_{int(account_index)}_heavy_{int(heavy_idx)}.lock"
-    return f"heavy_{int(heavy_idx)}.lock"
+    return f"acct_{int(account_index)}_heavy_{int(heavy_idx)}.lock" if account_index is not None else f"heavy_{int(heavy_idx)}.lock"
 
 
-def _resolve_browser_slot_paths(
-    bridge_root: Optional[Union[str, Path]] = None,
-    max_slots: Optional[int] = None,
-    account_index: Optional[int] = None,
-) -> List[Path]:
+def _resolve_browser_slot_paths(bridge_root: Optional[Union[str, Path]] = None, max_slots: Optional[int] = None, account_index: Optional[int] = None) -> List[Path]:
     k = resolve_max_parallel_tabs(max_slots)
-    state_dir = _resolve_browser_harness_lock_path(bridge_root).parent
-    slots_dir = state_dir / "browser_slots"
+    slots_dir = _resolve_browser_harness_lock_path(bridge_root).parent / "browser_slots"
     return [slots_dir / _slot_lock_name(i, account_index=account_index) for i in range(k)]
 
 
@@ -5936,14 +2991,7 @@ def _exclusive_file_lock(lock_path: Path) -> Iterator[int]:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield fd
     finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        _release_fd_lock(fd)
 
 
 def _try_acquire_nb_lock(lock_path: Path) -> Optional[int]:
@@ -5955,22 +3003,14 @@ def _try_acquire_nb_lock(lock_path: Path) -> Optional[int]:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return fd
     except OSError as exc:
-        try:
+        with contextlib.suppress(OSError):
             os.close(fd)
-        except OSError:
-            pass
-        if isinstance(exc, BlockingIOError) or exc.errno in (
-            errno.EACCES,
-            errno.EAGAIN,
-            errno.EWOULDBLOCK,
-        ):
+        if isinstance(exc, BlockingIOError) or exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
             return None
         raise
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             os.close(fd)
-        except OSError:
-            pass
         raise
 
 
@@ -5978,64 +3018,37 @@ def _release_fd_lock(fd: Optional[int]) -> None:
     if fd is None or fd < 0:
         return
     if fcntl is not None:
-        try:
+        with contextlib.suppress(OSError):
             fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-    try:
+    with contextlib.suppress(OSError):
         os.close(fd)
-    except OSError:
-        pass
 
 
 def _read_json_safe(path: Path) -> Dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
-        data = json.loads(raw)
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
 def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(str(tmp_path), str(path))
-    except Exception:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
-        raise
+    _bridge_util._atomic_write_json(path, payload, indent=2, sort_keys=True, ensure_ascii=True, fsync=False)
 
 
 def is_rate_limit_or_challenge_error(error_msg: str) -> bool:
     """Detect HTTP 429, rate-limit, or anti-bot challenge signatures in error text."""
     text = str(error_msg or "")
-    if not text:
-        return False
-    return any(pat.search(text) for pat in _RATE_LIMIT_PATTERNS)
+    return bool(text) and any(pat.search(text) for pat in _RATE_LIMIT_PATTERNS)
 
 
 def _default_cb_state() -> Dict[str, Any]:
-    return {
-        "effective_max_tabs": None,
-        "cooldown_until_ts": 0.0,
-        "consecutive_errors": 0,
-        "consecutive_successes": 0,
-        "last_trip_ts": 0.0,
-        "last_error": "",
-    }
+    return {"effective_max_tabs": None, "cooldown_until_ts": 0.0, "consecutive_errors": 0, "consecutive_successes": 0, "last_trip_ts": 0.0, "last_error": ""}
 
 
-def _find_existing_browser_slots_dir(
-    bridge_root: Optional[Union[str, Path]] = None,
-) -> Optional[Path]:
+def _find_existing_browser_slots_dir(bridge_root: Optional[Union[str, Path]] = None) -> Optional[Path]:
     """Return existing browser_slots dir without creating any directories or lock files."""
     primary = _resolve_browser_harness_lock_path(bridge_root).parent / "browser_slots"
     if primary.is_dir():
@@ -6047,175 +3060,91 @@ def _find_existing_browser_slots_dir(
     return None
 
 
-def get_effective_parallel_tabs(
-    bridge_root: Optional[Union[str, Path]],
-    configured_max: int,
-) -> Tuple[int, float]:
+def get_effective_parallel_tabs(bridge_root: Optional[Union[str, Path]], configured_max: int) -> Tuple[int, float]:
     """Read adaptive effective tab cap and remaining cooldown seconds (fail-safe, read-only when absent)."""
     configured = max(MIN_PARALLEL_TABS, int(configured_max))
     try:
         slots_dir = _find_existing_browser_slots_dir(bridge_root)
-        if slots_dir is None:
+        if slots_dir is None or not (state_path := slots_dir / "circuit_breaker.json").is_file():
             return configured, 0.0
-        state_path = slots_dir / "circuit_breaker.json"
-        if not state_path.is_file():
-            return configured, 0.0
-        lock_path = slots_dir / "circuit_breaker.lock"
-        with _exclusive_file_lock(lock_path):
-            state = _read_json_safe(state_path)
-            if not state:
+        with _exclusive_file_lock(slots_dir / "circuit_breaker.lock"):
+            if not (state := _read_json_safe(state_path)):
                 return configured, 0.0
-
-            now = time.time()
             cooldown_until = float(state.get("cooldown_until_ts") or 0.0)
-            if not math.isfinite(cooldown_until):
-                cooldown_until = 0.0
-            remaining_cooldown = max(0.0, cooldown_until - now)
-
+            remaining = max(0.0, (cooldown_until if math.isfinite(cooldown_until) else 0.0) - time.time())
             raw_eff = state.get("effective_max_tabs")
-            if raw_eff is None:
-                eff_k = configured
-            else:
-                eff_k = max(MIN_PARALLEL_TABS, min(configured, int(raw_eff)))
-            return eff_k, remaining_cooldown
+            eff_k = configured if raw_eff is None else max(MIN_PARALLEL_TABS, min(configured, int(raw_eff)))
+            return eff_k, remaining
     except Exception:
         return configured, 0.0
 
 
-def record_browser_slot_failure(
-    bridge_root: Optional[Union[str, Path]],
-    configured_max: int,
-    error_msg: str = "",
-) -> Dict[str, Any]:
+def record_browser_slot_failure(bridge_root: Optional[Union[str, Path]], configured_max: int, error_msg: str = "") -> Dict[str, Any]:
     """Record a browser relay failure; step down concurrency and set cooldown on trip."""
     configured = max(MIN_PARALLEL_TABS, int(configured_max))
     slots_dir = _ensure_browser_slots_dir(bridge_root)
-    lock_path = slots_dir / "circuit_breaker.lock"
     state_path = slots_dir / "circuit_breaker.json"
-
-    with _exclusive_file_lock(lock_path):
-        state = _default_cb_state()
-        state.update(_read_json_safe(state_path))
-
+    with _exclusive_file_lock(slots_dir / "circuit_breaker.lock"):
+        state = {**_default_cb_state(), **_read_json_safe(state_path)}
         now = time.time()
-        try:
-            prev_err = int(state.get("consecutive_errors") or 0)
-        except (TypeError, ValueError):
-            prev_err = 0
-        consec_err = prev_err + 1
-        state["consecutive_errors"] = consec_err
-        state["consecutive_successes"] = 0
-        state["last_error"] = str(error_msg or "")[:500]
-
+        consec_err = (_parse_int_opt(state.get("consecutive_errors")) or 0) + 1
+        state.update({"consecutive_errors": consec_err, "consecutive_successes": 0, "last_error": str(error_msg or "")[:500]})
         if is_rate_limit_or_challenge_error(error_msg) or consec_err >= 2:
-            raw_cur = state.get("effective_max_tabs")
-            try:
-                cur = configured if raw_cur is None else min(configured, max(MIN_PARALLEL_TABS, int(raw_cur)))
-            except (TypeError, ValueError):
-                cur = configured
-            reduced = min(configured, max(CIRCUIT_BREAKER_MIN_TABS, cur // 2))
-            state["effective_max_tabs"] = reduced
-            state["cooldown_until_ts"] = now + CIRCUIT_BREAKER_COOLDOWN_SECONDS
-            state["last_trip_ts"] = now
-
+            raw_cur = _parse_int_opt(state.get("effective_max_tabs"))
+            cur = configured if raw_cur is None else min(configured, max(MIN_PARALLEL_TABS, raw_cur))
+            state.update({
+                "effective_max_tabs": min(configured, max(CIRCUIT_BREAKER_MIN_TABS, cur // 2)),
+                "cooldown_until_ts": now + CIRCUIT_BREAKER_COOLDOWN_SECONDS,
+                "last_trip_ts": now,
+            })
         _write_json_atomic(state_path, state)
         return dict(state)
 
 
-def record_browser_slot_success(
-    bridge_root: Optional[Union[str, Path]],
-    configured_max: int,
-) -> Dict[str, Any]:
+def record_browser_slot_success(bridge_root: Optional[Union[str, Path]], configured_max: int) -> Dict[str, Any]:
     """Record a browser relay success; gradually step capacity back up to full."""
     configured = max(MIN_PARALLEL_TABS, int(configured_max))
     slots_dir = _ensure_browser_slots_dir(bridge_root)
-    lock_path = slots_dir / "circuit_breaker.lock"
     state_path = slots_dir / "circuit_breaker.json"
-
-    with _exclusive_file_lock(lock_path):
-        state = _default_cb_state()
-        state.update(_read_json_safe(state_path))
-
+    with _exclusive_file_lock(slots_dir / "circuit_breaker.lock"):
+        state = {**_default_cb_state(), **_read_json_safe(state_path)}
         now = time.time()
-        state["consecutive_errors"] = 0
-        try:
-            prev_ok = int(state.get("consecutive_successes") or 0)
-        except (TypeError, ValueError):
-            prev_ok = 0
-        consec_ok = prev_ok + 1
-        state["consecutive_successes"] = consec_ok
-
-        raw_eff = state.get("effective_max_tabs")
-        if raw_eff is not None:
-            try:
-                cur_eff = max(MIN_PARALLEL_TABS, min(configured, int(raw_eff)))
-            except (TypeError, ValueError):
-                cur_eff = configured
-            try:
-                last_trip = float(state.get("last_trip_ts") or 0.0)
-            except (TypeError, ValueError):
-                last_trip = 0.0
-            elapsed_since_trip = (now - last_trip) if last_trip > 0.0 else 0.0
-
-            if (
-                consec_ok >= CIRCUIT_BREAKER_RECOVERY_STREAK
-                or elapsed_since_trip >= CIRCUIT_BREAKER_DECAY_SECONDS
-            ):
+        consec_ok = (_parse_int_opt(state.get("consecutive_successes")) or 0) + 1
+        state.update({"consecutive_errors": 0, "consecutive_successes": consec_ok})
+        if (raw_eff := state.get("effective_max_tabs")) is not None:
+            cur_eff = max(MIN_PARALLEL_TABS, min(configured, _parse_int_opt(raw_eff) or configured))
+            last_trip = _parse_float_opt(state.get("last_trip_ts")) or 0.0
+            elapsed = (now - last_trip) if last_trip > 0.0 else 0.0
+            if consec_ok >= CIRCUIT_BREAKER_RECOVERY_STREAK or elapsed >= CIRCUIT_BREAKER_DECAY_SECONDS:
                 next_eff = min(configured, cur_eff + 1)
                 state["consecutive_successes"] = 0
                 if next_eff >= configured:
-                    state["effective_max_tabs"] = None
-                    state["cooldown_until_ts"] = 0.0
+                    state.update({"effective_max_tabs": None, "cooldown_until_ts": 0.0})
                 else:
                     state["effective_max_tabs"] = next_eff
-
         _write_json_atomic(state_path, state)
         return dict(state)
 
 
-def _acquire_launch_pace(
-    slots_dir: Path,
-    pace_seconds: float,
-    max_jitter: float = 0.3,
-) -> float:
+def _acquire_launch_pace(slots_dir: Path, pace_seconds: float, max_jitter: float = 0.3) -> float:
     """Reserve next launch timestamp under lock, then sleep outside lock."""
     if pace_seconds <= 0.0:
         return 0.0
-
-    lock_path = slots_dir / "launch_pacer.lock"
     state_path = slots_dir / "launch_pacer.json"
-
-    with _exclusive_file_lock(lock_path):
+    with _exclusive_file_lock(slots_dir / "launch_pacer.lock"):
         now = time.time()
-        state = _read_json_safe(state_path)
-        try:
-            last_launch_ts = float(state.get("last_launch_ts") or 0.0)
-        except (TypeError, ValueError):
-            last_launch_ts = 0.0
-
-        if (
-            not math.isfinite(last_launch_ts)
-            or last_launch_ts <= 0.0
-            or last_launch_ts > now + MAX_LAUNCH_PACE_SECONDS * 8
-        ):
-            base_wait = 0.0
-            base_reserved = now
+        last_launch_ts = _parse_float_opt(_read_json_safe(state_path).get("last_launch_ts")) or 0.0
+        if last_launch_ts <= 0.0 or last_launch_ts > now + MAX_LAUNCH_PACE_SECONDS * 8:
+            base_wait, base_reserved = 0.0, now
         else:
-            base_wait = max(0.0, last_launch_ts + pace_seconds - now)
-            base_reserved = max(now, last_launch_ts + pace_seconds)
-
+            base_wait, base_reserved = max(0.0, last_launch_ts + pace_seconds - now), max(now, last_launch_ts + pace_seconds)
         jitter_cap = max(0.0, min(float(max_jitter), float(pace_seconds) * 0.25))
         jitter = random.uniform(0.0, jitter_cap) if jitter_cap > 0.0 else 0.0
         wait_s = base_wait + jitter
-        reserved_ts = base_reserved + jitter
-
-        _write_json_atomic(state_path, {"last_launch_ts": reserved_ts})
-
+        _write_json_atomic(state_path, {"last_launch_ts": base_reserved + jitter})
     if wait_s > 0.0:
         time.sleep(wait_s)
     return wait_s
-
-
 
 
 def get_browser_slot_pool_status(
@@ -6227,76 +3156,34 @@ def get_browser_slot_pool_status(
     """Non-blocking probe of legacy lock, two-tier browser slot locks, and circuit breaker state."""
     configured_k = resolve_max_parallel_tabs(max_slots)
     eff_k, cooldown_remaining_s = get_effective_parallel_tabs(bridge_root, configured_k)
-    configured_heavy_k = resolve_max_heavy_tabs(
-        explicit=max_heavy_slots,
-        max_parallel_tabs=configured_k,
-    )
-    eff_heavy_k = min(configured_heavy_k, eff_k)
-
+    eff_heavy_k = min(resolve_max_heavy_tabs(explicit=max_heavy_slots, max_parallel_tabs=configured_k), eff_k)
     legacy_held = _is_flock_held(_resolve_browser_harness_lock_path(bridge_root))
     slots_dir = _find_existing_browser_slots_dir(bridge_root)
-    if slots_dir is not None:
-        busy = [
-            idx
-            for idx in range(configured_k)
-            if _is_flock_held(slots_dir / _slot_lock_name(idx, account_index=account_index))
-        ]
-        heavy_busy = [
-            h_idx
-            for h_idx in range(configured_heavy_k)
-            if _is_flock_held(slots_dir / _heavy_lock_name(h_idx, account_index=account_index))
-        ]
-    else:
-        busy = []
-        heavy_busy = []
-
-    free_slots = 0 if legacy_held else max(0, eff_k - len(busy))
-    heavy_free_slots = 0 if legacy_held else max(0, eff_heavy_k - len(heavy_busy))
-
+    busy = [i for i in range(configured_k) if _is_flock_held(slots_dir / _slot_lock_name(i, account_index=account_index))] if slots_dir is not None else []
+    heavy_busy = [h for h in range(eff_heavy_k) if _is_flock_held(slots_dir / _heavy_lock_name(h, account_index=account_index))] if slots_dir is not None else []
     return {
-        "max_slots": configured_k,
-        "busy_slots": len(busy),
-        "free_slots": free_slots,
-        "busy_slot_ids": busy,
-        "legacy_lock_held": legacy_held,
-        "all_busy": legacy_held or (len(busy) >= eff_k),
-        "max_heavy_slots": eff_heavy_k,
-        "heavy_busy_slots": len(heavy_busy),
-        "heavy_free_slots": heavy_free_slots,
-        "heavy_busy_slot_ids": heavy_busy,
-        "heavy_all_busy": legacy_held or (len(heavy_busy) >= eff_heavy_k),
-        "effective_max_slots": eff_k,
-        "cooldown_remaining_s": round(cooldown_remaining_s, 3),
+        "max_slots": configured_k, "busy_slots": len(busy), "free_slots": 0 if legacy_held else max(0, eff_k - len(busy)),
+        "busy_slot_ids": busy, "legacy_lock_held": legacy_held, "all_busy": legacy_held or len(busy) >= eff_k,
+        "max_heavy_slots": eff_heavy_k, "heavy_busy_slots": len(heavy_busy),
+        "heavy_free_slots": 0 if legacy_held else max(0, eff_heavy_k - len(heavy_busy)),
+        "heavy_busy_slot_ids": heavy_busy, "heavy_all_busy": legacy_held or len(heavy_busy) >= eff_heavy_k,
+        "effective_max_slots": eff_k, "cooldown_remaining_s": round(cooldown_remaining_s, 3),
     }
 
 
-def _acquire_pool_slot_nb(
-    slots_dir: Path,
-    eff_k: int,
-    heavy_k: int,
-    is_heavy: bool,
-    account_index: Optional[int] = None,
-) -> Tuple[Optional[Tuple[int, int, Optional[int]]], Optional[str]]:
-    """Non-blocking two-tier slot acquire: heavy_0..heavy_{heavy_k-1} FIRST, then slot_0..slot_{eff_k-1}.
-
-    If no standard slot is free, immediately releases any acquired heavy fd before returning.
-    """
-    use_heavy_lane = bool(is_heavy) and (heavy_k < eff_k)
+def _acquire_pool_slot_nb(slots_dir: Path, eff_k: int, heavy_k: int, is_heavy: bool, account_index: Optional[int] = None) -> Tuple[Optional[Tuple[int, int, Optional[int]]], Optional[str]]:
+    """Non-blocking two-tier slot acquire: heavy_0..heavy_{heavy_k-1} FIRST, then slot_0..slot_{eff_k-1}."""
     heavy_fd: Optional[int] = None
-
-    if use_heavy_lane:
+    if bool(is_heavy) and heavy_k < eff_k:
         for h_idx in range(heavy_k):
-            candidate_h = _try_acquire_nb_lock(slots_dir / _heavy_lock_name(h_idx, account_index=account_index))
-            if candidate_h is not None:
-                heavy_fd = candidate_h
+            if (cand := _try_acquire_nb_lock(slots_dir / _heavy_lock_name(h_idx, account_index=account_index))) is not None:
+                heavy_fd = cand
                 break
         if heavy_fd is None:
             return None, "heavy"
-
     try:
         for s_idx in range(eff_k):
-            slot_fd = _try_acquire_nb_lock(slots_dir / _slot_lock_name(s_idx, account_index=account_index))
-            if slot_fd is not None:
+            if (slot_fd := _try_acquire_nb_lock(slots_dir / _slot_lock_name(s_idx, account_index=account_index))) is not None:
                 return (s_idx, slot_fd, heavy_fd), None
         _release_fd_lock(heavy_fd)
         return None, "slot"
@@ -6319,111 +3206,64 @@ def _browser_harness_slot_pool(
 ) -> Iterator[Tuple[int, int]]:
     """Acquire one of K parallel browser slot locks with optional heavy-lane cap, pacer, and circuit breaker."""
     configured_k = resolve_max_parallel_tabs(max_slots)
-    configured_heavy_k = resolve_max_heavy_tabs(
-        explicit=max_heavy_slots,
-        max_parallel_tabs=configured_k,
-    )
+    configured_heavy_k = resolve_max_heavy_tabs(explicit=max_heavy_slots, max_parallel_tabs=configured_k)
     resolved_pace = resolve_launch_pace_seconds(explicit=pace_seconds)
     legacy_single = (configured_k == 1) or (os.environ.get("AGY_BRIDGE_LEGACY_SINGLE_TAB") == "1")
+    t0 = time.monotonic()
+    deadline = t0 + max(0.0, float(wait_timeout))
+
+    def _wait_cooldown() -> int:
+        if not use_circuit_breaker:
+            return configured_k
+        while True:
+            eff_k, cooldown_s = get_effective_parallel_tabs(bridge_root, configured_k)
+            if cooldown_s <= 0.0:
+                return eff_k
+            if (rem := deadline - time.monotonic()) <= 0.0:
+                raise WebRelayError(f"Timed out after {float(wait_timeout):.1f}s waiting for circuit breaker cooldown ({cooldown_s:.1f}s remaining)")
+            time.sleep(min(0.25, cooldown_s, rem))
+
     if legacy_single:
-        lock_path = _resolve_browser_harness_lock_path(bridge_root)
-        t0 = time.monotonic()
-        deadline = t0 + max(0.0, float(wait_timeout))
-        if use_circuit_breaker:
-            while True:
-                _, cooldown_s = get_effective_parallel_tabs(bridge_root, configured_k)
-                if cooldown_s <= 0.0:
-                    break
-                rem_timeout = deadline - time.monotonic()
-                if rem_timeout <= 0.0:
-                    raise WebRelayError(
-                        f"Timed out after {float(wait_timeout):.1f}s waiting for circuit breaker cooldown "
-                        f"({cooldown_s:.1f}s remaining)"
-                    )
-                time.sleep(min(0.25, cooldown_s, rem_timeout))
-        rem_wait = max(0.0, deadline - time.monotonic())
-        with _browser_harness_mutex(lock_path, wait_timeout=rem_wait):
+        _wait_cooldown()
+        with _browser_harness_mutex(_resolve_browser_harness_lock_path(bridge_root), wait_timeout=max(0.0, deadline - time.monotonic())):
             if resolved_pace > 0.0:
                 _acquire_launch_pace(_ensure_browser_slots_dir(bridge_root), pace_seconds=resolved_pace)
-            queue_wait_ms = int(round(max(0.0, time.monotonic() - t0) * 1000.0))
-            yield (0, queue_wait_ms)
+            yield (0, int(round(max(0.0, time.monotonic() - t0) * 1000.0)))
         return
-
     if fcntl is None:
         yield (0, 0)
         return
 
     slots_dir = _ensure_browser_slots_dir(bridge_root)
-    t0 = time.monotonic()
-    deadline = t0 + max(0.0, float(wait_timeout))
-    acquired_slot_idx: Optional[int] = None
     acquired_slot_fd: Optional[int] = None
     acquired_heavy_fd: Optional[int] = None
-
     try:
         while True:
-            if use_circuit_breaker:
-                eff_k, cooldown_s = get_effective_parallel_tabs(bridge_root, configured_k)
-            else:
-                eff_k, cooldown_s = configured_k, 0.0
+            eff_k = _wait_cooldown()
             eff_heavy_k = min(configured_heavy_k, eff_k)
-
-            if cooldown_s > 0.0:
-                rem_timeout = deadline - time.monotonic()
-                if rem_timeout <= 0.0:
-                    raise WebRelayError(
-                        f"Timed out after {float(wait_timeout):.1f}s waiting for circuit breaker cooldown "
-                        f"({cooldown_s:.1f}s remaining; eff_k={eff_k})"
-                    )
-                time.sleep(min(0.25, cooldown_s, rem_timeout))
-                continue
-
-            acquired, miss_reason = _acquire_pool_slot_nb(
-                slots_dir=slots_dir,
-                eff_k=eff_k,
-                heavy_k=eff_heavy_k,
-                is_heavy=is_heavy,
-                account_index=account_index,
-            )
+            acquired, miss_reason = _acquire_pool_slot_nb(slots_dir=slots_dir, eff_k=eff_k, heavy_k=eff_heavy_k, is_heavy=is_heavy, account_index=account_index)
             if acquired is not None:
                 acquired_slot_idx, acquired_slot_fd, acquired_heavy_fd = acquired
                 break
-
-            rem_timeout = deadline - time.monotonic()
-            if rem_timeout <= 0.0:
+            if (rem := deadline - time.monotonic()) <= 0.0:
                 if miss_reason == "heavy":
-                    raise WebRelayError(
-                        f"Timed out after {float(wait_timeout):.1f}s waiting for heavy browser-harness slot pool: "
-                        f"all {eff_heavy_k} heavy slots are busy (eff_k={eff_k}, {slots_dir}); "
-                        "wait for an active heavy relay to finish or retry shortly."
-                    )
-                raise WebRelayError(
-                    f"Timed out after {float(wait_timeout):.1f}s waiting for browser-harness slot pool: "
-                    f"all {eff_k} parallel slots are busy ({slots_dir}); "
-                    "wait for an active relay to finish or retry shortly."
-                )
-            time.sleep(min(0.05, rem_timeout))
-
+                    raise WebRelayError(f"Timed out after {float(wait_timeout):.1f}s waiting for heavy browser-harness slot pool: all {eff_heavy_k} heavy slots are busy (eff_k={eff_k}, {slots_dir}); wait for an active heavy relay to finish or retry shortly.")
+                raise WebRelayError(f"Timed out after {float(wait_timeout):.1f}s waiting for browser-harness slot pool: all {eff_k} parallel slots are busy ({slots_dir}); wait for an active relay to finish or retry shortly.")
+            time.sleep(min(0.05, rem))
         if resolved_pace > 0.0:
             _acquire_launch_pace(slots_dir, pace_seconds=resolved_pace)
-
-        queue_wait_ms = int(round(max(0.0, time.monotonic() - t0) * 1000.0))
-        yield (acquired_slot_idx, queue_wait_ms)
+        yield (acquired_slot_idx, int(round(max(0.0, time.monotonic() - t0) * 1000.0)))
     finally:
         _release_fd_lock(acquired_slot_fd)
         _release_fd_lock(acquired_heavy_fd)
 
 
 @contextlib.contextmanager
-def _browser_harness_mutex(
-    lock_path: Path,
-    wait_timeout: float = 120.0,
-) -> Iterator[None]:
+def _browser_harness_mutex(lock_path: Path, wait_timeout: float = 120.0) -> Iterator[None]:
     """Serialize browser-harness invocations across processes and threads via fcntl.flock."""
     if fcntl is None:
         yield
         return
-
     chosen_path = lock_path
     try:
         chosen_path.parent.mkdir(parents=True, exist_ok=True)
@@ -6433,9 +3273,7 @@ def _browser_harness_mutex(
         chosen_path = Path(tempfile.gettempdir()) / f"agy_browser_harness_{uid}.lock"
         chosen_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(chosen_path), os.O_CREAT | os.O_RDWR, 0o600)
-
-    locked = False
-    deadline = time.monotonic() + max(0.0, float(wait_timeout))
+    locked, deadline = False, time.monotonic() + max(0.0, float(wait_timeout))
     try:
         while True:
             try:
@@ -6446,23 +3284,68 @@ def _browser_harness_mutex(
                 if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
                     raise
                 if time.monotonic() >= deadline:
-                    raise WebRelayError(
-                        f"Timed out after {float(wait_timeout):.1f}s waiting for browser-harness "
-                        f"concurrency lock ({chosen_path}); another relay is currently using Chrome. "
-                        "Wait for the active relay to finish or retry shortly."
-                    ) from exc
+                    raise WebRelayError(f"Timed out after {float(wait_timeout):.1f}s waiting for browser-harness concurrency lock ({chosen_path}); another relay is currently using Chrome. Wait for the active relay to finish or retry shortly.") from exc
                 time.sleep(0.05)
         yield
     finally:
         if locked:
-            try:
+            with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
+        with contextlib.suppress(OSError):
             os.close(fd)
-        except OSError:
-            pass
+
+
+@contextlib.contextmanager
+def _stage_relay_attachments(prefix: str, snapshot_path: Optional[Path], extra_attachments: Sequence[Path], *, skip_missing: bool = True) -> Iterator[Tuple[List[Dict[str, Any]], int]]:
+    raw_paths = ([Path(snapshot_path)] if snapshot_path is not None else []) + [Path(p) for p in extra_attachments if p is not None]
+    staging_tmp: Optional[tempfile.TemporaryDirectory[str]] = None
+    specs: List[Dict[str, Any]] = []
+    attach_chars = 0
+    try:
+        if raw_paths:
+            staging_tmp = tempfile.TemporaryDirectory(prefix=prefix)
+            specs, attach_chars = prepare_upload_specs(raw_paths, Path(staging_tmp.name), skip_missing=skip_missing)
+        yield specs, attach_chars
+    finally:
+        cleanup_upload_specs(specs)
+        if staging_tmp is not None:
+            with contextlib.suppress(Exception):
+                staging_tmp.cleanup()
+
+
+def _raise_parsed_relay_error(parsed: Dict[str, Any], task_id: str, timeout: int, label: str, *, redact_err: bool = False) -> None:
+    raw_err = str(parsed.get("error") or f"{label} relay failed ({task_id})")
+    err_msg = (redact_ws_url(raw_err) or "") if redact_err else raw_err
+    if parsed.get("auth_error"):
+        raise WebRelayAuthError(err_msg)
+    if parsed.get("upload_error"):
+        raise WebRelayUploadError(err_msg)
+    if parsed.get("timeout_error") or "timed out" in err_msg.lower():
+        partial_md = str(parsed.get("partial_md") or "").strip()
+        partial_chars = int(parsed.get("partial_chars") or len(partial_md))
+        chat_url = redact_ws_url(str(parsed.get("chat_url") or "")) or ""
+        if "--timeout 300" not in err_msg or "pull-doc" not in err_msg or "submit --clipboard" not in err_msg:
+            err_msg = _format_timeout_recovery_hint(base_msg=err_msg, task_id=task_id, timeout_s=int(timeout), chat_url=chat_url, partial_chars=partial_chars)
+        raise WebRelayTimeoutError(err_msg, partial_md=partial_md, partial_chars=partial_chars, chat_url=chat_url, timeout_s=int(timeout), task_id=task_id)
+    raise WebRelayError(err_msg)
+
+
+def _raise_subproc_timeout(exc: subprocess.TimeoutExpired, runner_name: str, sub_timeout: int, task_id: str, timeout: int) -> None:
+    err_msg = _format_timeout_recovery_hint(base_msg=f"{runner_name} subprocess timed out after {sub_timeout}s ({task_id})", task_id=task_id, timeout_s=int(timeout))
+    raise WebRelayTimeoutError(err_msg, partial_md="", partial_chars=0, chat_url="", timeout_s=int(timeout), task_id=task_id) from exc
+
+
+def _finalize_relay_meta(out: Dict[str, Any], parsed: Dict[str, Any], target_url: str) -> Dict[str, Any]:
+    if (acct_idx := _extract_account_index(target_url)) is not None:
+        out["account_index"] = acct_idx
+    for key, conv in (("possible_truncation", bool), ("stall_recovered", lambda v: int(v or 0))):
+        if key in parsed:
+            out[key] = conv(parsed[key])
+    if parsed.get("picker_items_seen"):
+        out["picker_items_seen"] = parsed["picker_items_seen"]
+    if parsed.get("model_select_attempts") is not None:
+        out["model_select_attempts"] = parsed["model_select_attempts"]
+    return out
 
 
 def relay_via_browser_harness(
@@ -6487,81 +3370,32 @@ def relay_via_browser_harness(
     upload_stall_fast_fail_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Relay task_text + optional staged attachments via browser-harness persistent CDP daemon."""
-    harness_bin = _resolve_browser_harness_bin()
-    if harness_bin is None:
-        raise WebRelayError(
-            "browser-harness binary is not installed or executable; check PATH or AGY_BRIDGE_BROWSER_HARNESS"
-        )
-
+    if (harness_bin := _resolve_browser_harness_bin()) is None:
+        raise WebRelayError("browser-harness binary is not installed or executable; check PATH or AGY_BRIDGE_BROWSER_HARNESS")
     target_url = (gemini_url or "").strip() or DEFAULT_GEMINI_URL
     if target_url.upper() != "AUTO":
-        # Validate explicit URL scheme & domain cleanly
         infer_gemini_route([], explicit_url=target_url)
 
-    raw_paths: List[Path] = []
-    if snapshot_path is not None:
-        raw_paths.append(Path(snapshot_path))
-    for p in extra_attachments:
-        if p is not None:
-            raw_paths.append(Path(p))
-
-    staging_tmp: Optional[tempfile.TemporaryDirectory[str]] = None
-    specs: List[Dict[str, Any]] = []
-    attach_chars = 0
-    try:
-        if raw_paths:
-            staging_tmp = tempfile.TemporaryDirectory(prefix="agy_harness_upload_")
-            stg_dir = Path(staging_tmp.name)
-            specs, attach_chars = prepare_upload_specs(raw_paths, stg_dir, skip_missing=True)
-
+    with _stage_relay_attachments("agy_harness_upload_", snapshot_path, extra_attachments) as (specs, attach_chars):
         upload_paths = [str(s["upload_path"]) for s in specs]
         candidates = _build_harness_model_candidates(model)
-
-        eff_lock_timeout = (
-            float(lock_timeout)
-            if lock_timeout is not None
-            else float(
-                os.environ.get("AGY_BRIDGE_HARNESS_LOCK_TIMEOUT", "").strip()
-                or max(30.0, min(float(timeout), 300.0))
-            )
-        )
+        eff_lock_timeout = float(lock_timeout) if lock_timeout is not None else float(os.environ.get("AGY_BRIDGE_HARNESS_LOCK_TIMEOUT", "").strip() or max(30.0, min(float(timeout), 300.0)))
         grace_eligible = int(timeout) >= MIN_STREAM_GRACE_TIMEOUT_SECONDS or _force_stream_grace_enabled()
         grace_cap_s = resolve_stream_grace_seconds(int(timeout)) if grace_eligible else 0
-        upload_budget_s = (
-            int(math.ceil(max(5.0, float(upload_timeout)) * max(1, len(upload_paths))))
-            if upload_paths
-            else 0
-        )
-        sub_timeout = max(
-            60,
-            int(timeout) * max(1, len(candidates))
-            + int(grace_cap_s)
-            + upload_budget_s
-            + int(max(0.0, float(wait_allow_seconds)))
-            + 60,
-        )
+        upload_budget_s = int(math.ceil(max(5.0, float(upload_timeout)) * max(1, len(upload_paths)))) if upload_paths else 0
+        sub_timeout = max(60, int(timeout) * max(1, len(candidates)) + int(grace_cap_s) + upload_budget_s + int(max(0.0, float(wait_allow_seconds))) + 60)
         account_index = _extract_account_index(target_url if target_url.upper() != "AUTO" else None)
-        eff_max_tabs = max_parallel_tabs
-        eff_max_heavy_tabs: Optional[int] = None
+        eff_max_tabs, eff_max_heavy_tabs = max_parallel_tabs, None
         if account_index is not None and eff_max_tabs is None:
             user_cfg = _read_user_guard_config()
-            acct_tabs = _parse_int_opt(user_cfg.get("per_account_max_tabs"))
-            if acct_tabs is not None:
+            if (acct_tabs := _parse_int_opt(user_cfg.get("per_account_max_tabs"))) is not None:
                 eff_max_tabs = _clamp_parallel_tabs(acct_tabs)
-            acct_heavy = _parse_int_opt(user_cfg.get("per_account_max_heavy_tabs"))
-            if acct_heavy is not None:
+            if (acct_heavy := _parse_int_opt(user_cfg.get("per_account_max_heavy_tabs"))) is not None:
                 eff_max_heavy_tabs = max(1, acct_heavy)
         configured_k = resolve_max_parallel_tabs(eff_max_tabs)
-        is_heavy = is_heavy_model_request(model, thinking)
         slot_acquired = False
         try:
-            slot_ctx_kwargs: Dict[str, Any] = {
-                "bridge_root": bridge_root,
-                "max_slots": eff_max_tabs,
-                "wait_timeout": eff_lock_timeout,
-                "is_heavy": is_heavy,
-                "pace_seconds": pace_seconds,
-            }
+            slot_ctx_kwargs: Dict[str, Any] = {"bridge_root": bridge_root, "max_slots": eff_max_tabs, "wait_timeout": eff_lock_timeout, "is_heavy": is_heavy_model_request(model, thinking), "pace_seconds": pace_seconds}
             if eff_max_heavy_tabs is not None:
                 slot_ctx_kwargs["max_heavy_slots"] = eff_max_heavy_tabs
             if account_index is not None:
@@ -6569,48 +3403,18 @@ def relay_via_browser_harness(
             with _browser_harness_slot_pool(**slot_ctx_kwargs) as (slot_id, queue_wait_ms):
                 slot_acquired = True
                 script_kwargs: Dict[str, Any] = {
-                    "task_id": task_id,
-                    "task_text": task_text,
-                    "snapshot_path_str": upload_paths[0] if upload_paths else "",
-                    "attachments": upload_paths[1:] if len(upload_paths) > 1 else (),
-                    "gemini_url": target_url,
-                    "candidates": candidates,
-                    "thinking": thinking,
-                    "timeout": timeout,
-                    "upload_timeout": upload_timeout,
-                    "debug_upload": debug_upload,
-                    "tool_mode": tool_mode,
-                    "assets_out_dir": assets_out_dir,
-                    "slot_id": slot_id,
+                    "task_id": task_id, "task_text": task_text, "snapshot_path_str": upload_paths[0] if upload_paths else "",
+                    "attachments": upload_paths[1:] if len(upload_paths) > 1 else (), "gemini_url": target_url, "candidates": candidates,
+                    "thinking": thinking, "timeout": timeout, "upload_timeout": upload_timeout, "debug_upload": debug_upload,
+                    "tool_mode": tool_mode, "assets_out_dir": assets_out_dir, "slot_id": slot_id,
                 }
                 if upload_stall_fast_fail_s is not None:
                     script_kwargs["upload_stall_fast_fail_s"] = upload_stall_fast_fail_s
-                script = _build_browser_harness_relay_script(**script_kwargs)
                 started_at = time.monotonic()
                 try:
-                    proc = subprocess.run(
-                        [str(harness_bin)],
-                        input=script,
-                        capture_output=True,
-                        text=True,
-                        timeout=sub_timeout,
-                        check=False,
-                        env=detect_display_env(),
-                    )
+                    proc = subprocess.run([str(harness_bin)], input=_build_browser_harness_relay_script(**script_kwargs), capture_output=True, text=True, timeout=sub_timeout, check=False, env=detect_display_env())
                 except subprocess.TimeoutExpired as exc:
-                    err_msg = _format_timeout_recovery_hint(
-                        base_msg=f"browser-harness subprocess timed out after {sub_timeout}s ({task_id})",
-                        task_id=task_id,
-                        timeout_s=int(timeout),
-                    )
-                    raise WebRelayTimeoutError(
-                        err_msg,
-                        partial_md="",
-                        partial_chars=0,
-                        chat_url="",
-                        timeout_s=int(timeout),
-                        task_id=task_id,
-                    ) from exc
+                    _raise_subproc_timeout(exc, "browser-harness", sub_timeout, task_id, timeout)
                 except OSError as exc:
                     raise WebRelayError(f"Failed to execute browser-harness: {exc}") from exc
 
@@ -6618,35 +3422,8 @@ def relay_via_browser_harness(
             if parsed is None:
                 err_detail = redact_ws_url((proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()) or ""
                 raise WebRelayError(f"browser-harness relay failed ({task_id}): {err_detail[-400:]}")
-
             if not parsed.get("ok"):
-                err_msg = redact_ws_url(str(parsed.get("error") or f"browser-harness relay failed ({task_id})")) or ""
-                if parsed.get("auth_error"):
-                    raise WebRelayAuthError(err_msg)
-                if parsed.get("upload_error"):
-                    raise WebRelayUploadError(err_msg)
-                if parsed.get("timeout_error") or "timed out" in err_msg.lower():
-                    partial_md = str(parsed.get("partial_md") or "").strip()
-                    partial_chars = int(parsed.get("partial_chars") or len(partial_md))
-                    chat_url = redact_ws_url(str(parsed.get("chat_url") or "")) or ""
-                    if "--timeout 300" not in err_msg or "pull-doc" not in err_msg or "submit --clipboard" not in err_msg:
-                        err_msg = _format_timeout_recovery_hint(
-                            base_msg=err_msg,
-                            task_id=task_id,
-                            timeout_s=int(timeout),
-                            chat_url=chat_url,
-                            partial_chars=partial_chars,
-                        )
-                    raise WebRelayTimeoutError(
-                        err_msg,
-                        partial_md=partial_md,
-                        partial_chars=partial_chars,
-                        chat_url=chat_url,
-                        timeout_s=int(timeout),
-                        task_id=task_id,
-                    )
-                raise WebRelayError(err_msg)
-
+                _raise_parsed_relay_error(parsed, task_id, timeout, "browser-harness", redact_err=True)
             saved_assets = [str(p) for p in (parsed.get("saved_assets") or []) if str(p).strip()]
             result_md = str(parsed.get("result_md") or "").strip()
             if not result_md and not saved_assets:
@@ -6657,75 +3434,395 @@ def relay_via_browser_harness(
             raise
         except WebRelayError as exc:
             if slot_acquired:
-                try:
+                with contextlib.suppress(Exception):
                     record_browser_slot_failure(bridge_root, configured_k, str(exc))
-                except Exception:
-                    pass
             raise
-
-        try:
+        with contextlib.suppress(Exception):
             record_browser_slot_success(bridge_root, configured_k)
-        except Exception:
-            pass
 
-        latency_s = parsed.get("latency_s")
-        if not isinstance(latency_s, (int, float)):
-            latency_s = max(0.0, time.monotonic() - started_at)
-
-        harness_out: Dict[str, Any] = {
-            "result_md": result_md,
-            "selected_model": str(parsed.get("selected_model") or model),
-            "fallback_used": bool(parsed.get("fallback_used", False)),
-            "latency_s": round(float(latency_s), 3),
-            "raw_chars": len(task_text) + attach_chars,
-            "result_chars": len(result_md),
-            "gemini_account_prefix": str(parsed.get("gemini_account_prefix") or ""),
-            "gemini_url": target_url,
-            "browser_reused": True,
-            "saved_assets": list(parsed.get("saved_assets") or []),
-            "slot_id": slot_id,
-            "queue_wait_ms": queue_wait_ms,
+        latency_s = parsed.get("latency_s") if isinstance(parsed.get("latency_s"), (int, float)) else max(0.0, time.monotonic() - started_at)
+        out: Dict[str, Any] = {
+            "result_md": result_md, "selected_model": str(parsed.get("selected_model") or model), "fallback_used": bool(parsed.get("fallback_used", False)),
+            "latency_s": round(float(latency_s), 3), "raw_chars": len(task_text) + attach_chars, "result_chars": len(result_md),
+            "gemini_account_prefix": str(parsed.get("gemini_account_prefix") or ""), "gemini_url": target_url,
+            "browser_reused": True, "saved_assets": list(parsed.get("saved_assets") or []), "slot_id": slot_id, "queue_wait_ms": queue_wait_ms,
         }
-        if account_index is not None:
-            harness_out["account_index"] = account_index
-        if "possible_truncation" in parsed:
-            harness_out["possible_truncation"] = bool(parsed["possible_truncation"])
-        if "stall_recovered" in parsed:
-            harness_out["stall_recovered"] = int(parsed["stall_recovered"] or 0)
-        if parsed.get("picker_items_seen"):
-            harness_out["picker_items_seen"] = parsed["picker_items_seen"]
-        if parsed.get("model_select_attempts") is not None:
-            harness_out["model_select_attempts"] = parsed["model_select_attempts"]
-        return harness_out
-    finally:
-        cleanup_upload_specs(specs)
-        if staging_tmp is not None:
-            try:
-                staging_tmp.cleanup()
-            except Exception:
-                pass
+        return _finalize_relay_meta(out, parsed, target_url)
 
 
 def _resolve_ego_browser_bin() -> Optional[Path]:
-    env_bin = os.environ.get("AGY_BRIDGE_EGO_BROWSER", "").strip()
-    if env_bin:
-        cand = Path(env_bin).expanduser()
-        return cand if cand.is_file() and os.access(cand, os.X_OK) else None
-    which_bin = shutil.which("ego-browser")
-    if which_bin:
-        cand = Path(which_bin)
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-    try:
-        cand = EGO_BROWSER_PATH.expanduser()
-    except RuntimeError:
-        return None
-    return cand if cand.is_file() and os.access(cand, os.X_OK) else None
+    with contextlib.suppress(RuntimeError):
+        return _resolve_tool_bin("AGY_BRIDGE_EGO_BROWSER", EGO_BROWSER_PATH, EGO_BROWSER_PATH, "ego-browser")
+    return None
 
 
 def is_ego_browser_available() -> bool:
     """Return True if ego-browser (ego-lite) CLI binary is installed and executable."""
     return _resolve_ego_browser_bin() is not None
+
+
+_EGO_GEMINI_CORE_JS = r"""
+async function checkAuth(page) {
+  return await page.evaluate(() => {
+    const u = (location.href || "").toLowerCase();
+    if (u.includes("accounts.google.com") || u.includes("/servicelogin") || u.includes("/signin") || u.includes("sorry/index")) return "redirect:" + location.href;
+    return document.querySelector('input[type="password"], iframe[src*="recaptcha"], iframe[src*="turnstile"], .g-recaptcha, #captcha-form') ? "auth_gate:" + location.href : "";
+  });
+}
+async function waitOverlayChange(page, wantOpen, maxMs = 1500) {
+  await page.waitForFunction(({ open }) => open ? Boolean(document.querySelector('.cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')) : !document.querySelector(".cdk-overlay-pane"), { open: Boolean(wantOpen) }, { timeout: maxMs, polling: 50 }).catch(() => {});
+}
+async function waitWindowSlice(page, stateKey, maxSliceMs, timeoutRes) {
+  return await page.evaluate(({ k, ms, tRes }) => new Promise((resolve) => {
+    const s = window[k]; if (!s) return resolve(tRes); if (s.result) return resolve(s.result);
+    const done = (p) => { clearTimeout(t); resolve(p); }, t = setTimeout(() => {
+      if (s.notify === done) s.notify = null; const p = s.lastProbe || s.lastSt || {};
+      resolve({ pending: true, state: s.lastSt || p, probe: p, stopActive: Boolean(p.stopActive), hasSpinner: Boolean(p.hasSpinner), lastGrowthAt: s.lastGrowthAt || 0, graceEntered: Boolean(s.graceEntered), graceStopGoneAt: s.graceStopGoneAt || 0 });
+    }, ms);
+    s.notify = done;
+  }), { k: stateKey, ms: maxSliceMs, tRes: timeoutRes });
+}
+async function gotoGemini(page, url) {
+  try { await page.goto(url, { waitUntil: "commit", timeout: 45000 }); }
+  catch (err) { if (!String(err && err.message ? err.message : err).includes("navigation committed")) throw err; }
+}
+async function waitReady(page, maxWaitMs = 35000) {
+  const envSec = Number(process.env.AGY_BRIDGE_READY_TIMEOUT_S || ""), startAt = Date.now(), deadline = startAt + (Number.isFinite(envSec) && envSec > 0 ? envSec * 1000 : maxWaitMs);
+  let boxFirstSeenAt = 0, reloaded = false;
+  while (Date.now() < deadline) {
+    const auth = await checkAuth(page); if (auth) return { ok: false, reason: auth };
+    const st = await page.evaluate(() => {
+      const vis = (el) => { const r = el && el.getBoundingClientRect(); return Boolean(r && r.width > 0 && r.height > 0); };
+      const box = document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]');
+      const modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]') || Array.from(document.querySelectorAll("button")).find((b) => vis(b) && /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i.test((b.innerText || "").trim())) || null;
+      return { boxVis: vis(box), modeVis: vis(modeBtn), readyState: document.readyState || "", textLen: ((document.body && document.body.innerText) || "").trim().length };
+    });
+    if (st.boxVis && st.modeVis) return { ok: true, reason: "" };
+    if (st.boxVis) { if (!boxFirstSeenAt) boxFirstSeenAt = Date.now(); else if (Date.now() - boxFirstSeenAt >= 2000) return { ok: true, reason: "box_ready_mode_picker_deferred" }; }
+    else { boxFirstSeenAt = 0; if (!reloaded && Date.now() - startAt >= 15000 && (st.readyState !== "complete" || st.textLen < 40)) { reloaded = true; await page.reload({ waitUntil: "commit", timeout: 15000 }).catch(() => page.evaluate(() => location.reload()).catch(() => {})); await page.waitForTimeout(500); continue; } }
+    await page.waitForTimeout(150);
+  }
+  const auth = await checkAuth(page); if (auth) return { ok: false, reason: auth };
+  const diag = await page.evaluate(() => {
+    const signinVis = Array.from(document.querySelectorAll('a[href*="accounts.google.com"], button, a')).some((el) => { const t = (el.innerText || "").trim().toLowerCase(), r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (t === "sign in" || t === "\u767b\u5f55"); });
+    return { signinVis, url: (location.href || "").slice(0, 120), readyState: document.readyState || "unknown", hasBox: Boolean(document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]')), hasModeBtn: Boolean(document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]')) };
+  });
+  return diag.signinVis ? { ok: false, reason: "signin_required" } : { ok: false, reason: `timeout_waiting_for_gemini_ready(url=${diag.url},readyState=${diag.readyState},hasBox=${diag.hasBox},hasModeBtn=${diag.hasModeBtn})` };
+}
+function modelMatchesLabel(curLabel, targetCand, allowBare = true) {
+  const low = String(curLabel || "").trim().toLowerCase(), target = String(targetCand || "").trim().toLowerCase();
+  if (!low || !target) return false; if (low.includes(target)) return true;
+  const bare = allowBare ? target.replace(/^4\s+/, "").trim() : "";
+  return Boolean(bare && new RegExp("(?:^|[^a-z0-9])" + bare.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:$|[^a-z0-9])", "i").test(low));
+}
+async function selectModel(page, candList, thinkingLvl, cachedState) {
+  const modeBtnAction = (click) => page.evaluate(({ click }) => {
+    let btn = ['[data-test-id="bard-mode-menu-button"]', "bard-mode-switcher button", '[data-test-id*="model-selector"] button', 'button[aria-label*="mode" i]', 'button[aria-label*="model" i]'].map((s) => document.querySelector(s)).find((c) => c && c.getBoundingClientRect().width > 0 && c.getBoundingClientRect().height > 0) || null;
+    if (!btn) btn = Array.from(document.querySelectorAll("button")).find((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i.test((b.innerText || "").trim()); }) || document.querySelector('[data-test-id="bard-mode-menu-button"]');
+    if (!btn) return click ? false : ""; if (click) { btn.click(); return true; } return (btn.innerText || "").trim();
+  }, { click });
+  const readPill = () => modeBtnAction(false), openMenu = () => modeBtnAction(true);
+  const pollItems = async (maxWaitMs = 2000) => {
+    const dl = Date.now() + maxWaitMs;
+    while (true) {
+      const res = await page.evaluate(() => {
+        const vis = [], seen = new Set();
+        for (const el of document.querySelectorAll('gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button')) {
+          const r = el.getBoundingClientRect(), st = getComputedStyle(el), txt = (el.innerText || el.textContent || "").trim();
+          if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden" || !txt || seen.has(txt)) continue;
+          seen.add(txt); vis.push({ txt, disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true" || el.classList.contains("mat-mdc-menu-item-disabled")) });
+        }
+        return vis.slice(0, 12);
+      });
+      if ((Array.isArray(res) && res.length) || Date.now() >= dl) return Array.isArray(res) ? res : [];
+      await page.waitForTimeout(150);
+    }
+  };
+  const clickCand = (targetRaw) => page.evaluate(({ targetRaw }) => {
+    const target = String(targetRaw || "").trim().toLowerCase(), bare = target.replace(/^4\s+/, "").trim(), bareRe = bare ? new RegExp("(?:^|[^a-z0-9])" + bare.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:$|[^a-z0-9])", "i") : null;
+    const vis = Array.from(document.querySelectorAll('gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button')).filter((el) => { const r = el.getBoundingClientRect(), st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && !el.disabled && el.getAttribute("aria-disabled") !== "true" && !el.classList.contains("mat-mdc-menu-item-disabled"); });
+    for (const allowBare of [false, true]) for (const el of vis) { const rawTxt = (el.innerText || el.textContent || "").trim(), low = rawTxt.toLowerCase(); if (allowBare ? (bareRe && bareRe.test(low)) : low.includes(target)) { el.click(); return rawTxt; } }
+    return "";
+  }, { targetRaw });
+  const curLabel = await readPill(), wantModel = candList[0] || "", wantThink = (thinkingLvl || "").trim().toLowerCase(), thinkCands = ["xhigh", "extra high", "extra-high"].includes(wantThink) ? ["xhigh", "extra high", "high"] : (wantThink ? [wantThink] : []);
+  const modelOk = modelMatchesLabel(curLabel, wantModel), thinkOk = !thinkCands.length || thinkCands.some((t) => new RegExp("\\b" + t + "\\b", "i").test(curLabel || "")), cachedOk = Boolean(cachedState && cachedState.model && modelMatchesLabel(cachedState.model, wantModel) && (!wantThink || (cachedState.thinking || "").toLowerCase() === wantThink));
+  if (modelOk && (thinkOk || cachedOk)) return { pickedIdx: 0, pickedName: wantModel || curLabel, skipped: true, pickerItemsSeen: [], modelSelectAttempts: 0 };
+  let pickedIdx = 0, pickedName = modelOk ? (wantModel || curLabel) : (curLabel || wantModel || "default"), pickerItemsSeen = [], modelSelectAttempts = 0;
+  if (!modelOk && candList.length) {
+    let primaryOk = false, lastItems = [];
+    for (let r = 0; r < 2; r += 1) {
+      modelSelectAttempts += 1; if (r > 0) { await page.keyboard.press("Escape").catch(() => {}); await page.waitForTimeout(150); }
+      if (!(await openMenu())) { if (r === 0) return { pickedIdx: 0, pickedName: curLabel || wantModel || "default", skipped: false, pickerItemsSeen, modelSelectAttempts }; break; }
+      lastItems = await pollItems(2000); if (lastItems.length) pickerItemsSeen = lastItems.map((it) => it.txt);
+      if (await clickCand(wantModel)) { await page.waitForTimeout(200); const pa = await readPill(); if (!pa || modelMatchesLabel(pa, wantModel) || ["auto", "default"].includes(pa.toLowerCase())) { pickedIdx = 0; pickedName = wantModel; primaryOk = true; break; } }
+    }
+    if (!primaryOk && lastItems.length && (!lastItems.some((it) => modelMatchesLabel(it.txt, wantModel)) || lastItems.some((it) => it.disabled && modelMatchesLabel(it.txt, wantModel)))) for (let i = 1; i < candList.length; i += 1) if (await clickCand(candList[i])) { pickedIdx = i; pickedName = candList[i]; break; }
+  } else if (wantModel && modelOk) pickedName = wantModel;
+  if (wantThink) {
+    if (!(await page.evaluate(() => Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item')).some((el) => el.getBoundingClientRect().width > 0 && /thinking\s*level/i.test((el.innerText || "").trim())))) && (await openMenu())) await pollItems(1200);
+    if (await page.evaluate(() => { const sub = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item')).find((el) => /thinking\s*level/i.test((el.innerText || "").trim())); if (sub) { sub.click(); return true; } return false; })) {
+      await page.waitForFunction(() => Boolean(document.querySelector('.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"]')), {}, { timeout: 1200, polling: 60 }).catch(() => {});
+      await page.evaluate(({ wants }) => {
+        for (const want of wants) for (const el of document.querySelectorAll('.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="radio"], .cdk-overlay-pane button')) {
+          const r = el.getBoundingClientRect(), fl = (el.innerText || el.textContent || "").trim().split("\n")[0].trim().toLowerCase();
+          if (r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute("aria-disabled") !== "true" && (fl === want || new RegExp("\\b" + want + "\\b").test(fl))) { if (el.getAttribute("aria-checked") !== "true") el.click(); return true; }
+        }
+        return false;
+      }, { wants: thinkCands });
+    }
+  }
+  await page.keyboard.press("Escape").catch(() => {}); await waitOverlayChange(page, false, 600); let postLabel = await readPill();
+  if (postLabel && !["auto", "default"].includes(postLabel.toLowerCase()) && pickedName && pickedName !== "default") {
+    if (!modelMatchesLabel(postLabel, pickedName) && (await openMenu())) {
+      const reItems = await pollItems(1500); if (reItems.length) pickerItemsSeen = reItems.map((it) => it.txt);
+      modelSelectAttempts += 1; await clickCand(pickedName); await page.waitForTimeout(200); await page.keyboard.press("Escape").catch(() => {}); await waitOverlayChange(page, false, 600); postLabel = await readPill();
+    }
+    if (postLabel && !["auto", "default"].includes(postLabel.toLowerCase()) && !modelMatchesLabel(postLabel, pickedName)) {
+      const fl = postLabel.split("\n")[0].trim(); if (fl) { pickedName = fl; pickedIdx = 0; for (let i = 0; i < candList.length; i += 1) if (modelMatchesLabel(fl, candList[i])) { pickedIdx = i; pickedName = candList[i]; break; } }
+    }
+  }
+  return { pickedIdx, pickedName, skipped: false, pickerItemsSeen, modelSelectAttempts };
+}
+async function enableToolMode(page, modeName) {
+  if (!modeName) return;
+  const pattern = modeName === "create_image" ? "create image|\u751f\u6210\u56fe\u7247" : modeName;
+  if (!(await page.evaluate(() => { const b = document.querySelector('button[aria-label*="Upload & tools" i], button[aria-label*="\u4e0a\u4f20\u548c\u5de5\u5177"], button[aria-label*="Tools" i]'); if (!b) return false; b.click(); return true; }))) await page.click('button[aria-label="Upload & tools"]', { label: "Open Upload & tools menu" }).catch(() => {});
+  await page.waitForTimeout(500);
+  if (!(await page.evaluate(({ pat }) => { const re = new RegExp(pat, "i"); for (const el of document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"]')) if (el.getBoundingClientRect().width > 0 && re.test((el.innerText || el.getAttribute("aria-label") || "").trim())) { el.click(); return true; } return false; }, { pat: pattern }))) await page.keyboard.press("Escape").catch(() => {});
+  await page.waitForTimeout(400);
+}
+async function uploadAttachments(page, filePaths, uploadTimeoutS = 30, debugUpload = false, uploadStallFastFailS = 12, uploadKeyPrefix = "ego_", mountErrVerb = "mount") {
+  if (!filePaths || !filePaths.length) return;
+  const auth0 = await checkAuth(page); if (auth0) throw new Error("AUTH_ERROR:" + auth0);
+  let menuClicked = false; const evalFn = (fnSrc, arg) => page.evaluate(({ s, a }) => eval("(" + s + ")")(a), { s: fnSrc, a: arg }), mountErrPrefix = `UPLOAD_ERROR:Could not ${mountErrVerb} compatible`;
+  async function ensureUploadInput() {
+    let probeInp = await evalFn(SCORE_INPUT_JS_SRC); if (probeInp && probeInp.found) return probeInp;
+    await page.evaluate(() => {
+      if (window.__agyOrigInputClick) return true; window.__agyOrigInputClick = HTMLInputElement.prototype.click;
+      let host = document.getElementById("__agy_detached_upload_host");
+      if (!host && document.body) { host = document.createElement("div"); host.id = "__agy_detached_upload_host"; host.style.cssText = "display:none!important;position:fixed;left:-9999px;width:0;height:0;overflow:hidden;"; document.body.appendChild(host); }
+      HTMLInputElement.prototype.click = function () { try { if (this && String(this.type || "").toLowerCase() === "file") { if (!this.isConnected && host) { this.setAttribute("data-agy-detached", "1"); host.appendChild(this); } window.__agyCapturedFileInput = this; return; } } catch (_e) {} return window.__agyOrigInputClick.apply(this, arguments); };
+      return true;
+    });
+    try {
+      for (let r = 0; r < 2; r += 1) {
+        if (r > 0) { await page.keyboard.press("Escape").catch(() => {}); await page.waitForTimeout(200); }
+        if (await evalFn(OPEN_MENU_JS_SRC)) { menuClicked = true; await waitOverlayChange(page, true, 1500); probeInp = await evalFn(SCORE_INPUT_JS_SRC); if (probeInp && probeInp.found) break; }
+        const dlInp = Date.now() + 2500; let clickedItem = false;
+        while (Date.now() < dlInp) {
+          if (await evalFn(CLICK_ITEM_JS_SRC)) { menuClicked = true; clickedItem = true; }
+          await page.waitForTimeout(180); probeInp = await evalFn(SCORE_INPUT_JS_SRC); if (probeInp && probeInp.found) break;
+          if (clickedItem && !(await page.evaluate(() => Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .cdk-overlay-pane [role="option"]')).some((el) => { const rc = el.getBoundingClientRect(), st = getComputedStyle(el); return rc.width > 0 && rc.height > 0 && st.display !== "none" && st.visibility !== "hidden"; })))) break;
+        }
+        if (probeInp && probeInp.found) break;
+      }
+    } finally { await page.evaluate(() => { try { if (window.__agyOrigInputClick) { HTMLInputElement.prototype.click = window.__agyOrigInputClick; delete window.__agyOrigInputClick; } } catch (_e) {} }).catch(() => {}); }
+    if (!probeInp || !probeInp.found) throw new Error(`${mountErrPrefix} non-image Gemini file upload input (candidates=${probeInp ? probeInp.count : 0}, menu_clicked=${menuClicked}). The task was not submitted.`);
+    return probeInp;
+  }
+  async function waitUploadChipSettle(expectedSoFar, targetCount, deadlineMs) {
+    await page.evaluate(({ fnSrc, previewSelectors, errorSelectors, expected, wantCnt }) => {
+      if (window.__agyUpState && typeof window.__agyUpState.cleanup === "function") window.__agyUpState.cleanup();
+      const probe = eval("(" + fnSrc + ")"), state = { result: null, notify: null, lastSt: {}, settleTimer: null, heartbeat: null, obs: null, cleanup: () => { if (state.settleTimer) clearTimeout(state.settleTimer); if (state.heartbeat) clearInterval(state.heartbeat); if (state.obs) state.obs.disconnect(); state.settleTimer = state.heartbeat = state.obs = null; } };
+      const finish = (ok) => { if (state.result) return; state.result = { settled: ok, state: state.lastSt }; state.cleanup(); if (typeof state.notify === "function") { const cb = state.notify; state.notify = null; cb(state.result); } };
+      const check = () => {
+        if (state.result) return; const st = probe({ previewSelectors, errorSelectors, expectedNames: expected });
+        if (st && typeof st === "object") {
+          state.lastSt = st; if (st.authError || st.errorText) { finish(false); return; }
+          const cnt = Number(st.count || 0), matched = Number(st.matchedCount || 0), spins = Number(st.visSpins || 0);
+          if ((matched >= expected.length || cnt >= wantCnt) && cnt > 0 && spins === 0) { if (!state.settleTimer) state.settleTimer = setTimeout(() => finish(true), 120); }
+          else if (state.settleTimer) { clearTimeout(state.settleTimer); state.settleTimer = null; }
+        }
+      };
+      state.obs = new MutationObserver(check); state.obs.observe(document.body, { childList: true, subtree: true, attributes: true });
+      state.heartbeat = setInterval(check, 200); window.__agyUpState = state; check();
+    }, { fnSrc: PROBE_UPLOAD_JS_SRC, previewSelectors: UPLOAD_PREVIEW_SELECTORS, errorSelectors: UPLOAD_ERROR_SELECTORS, expected: expectedSoFar, wantCnt: targetCount });
+    let lastRes = { settled: false, state: {} }, lastGrowth = Date.now(), prevC = -1, prevM = -1, stalled = false;
+    const stallMs = Math.max(500, Number(uploadStallFastFailS || 12) * 1000), totalMs = Math.max(5000, Number(uploadTimeoutS || 30) * 1000);
+    while (Date.now() < deadlineMs) {
+      const remTotal = Math.max(100, deadlineMs - Date.now()), remStall = stallMs < totalMs ? Math.max(100, lastGrowth + stallMs - Date.now()) : remTotal;
+      const step = await waitWindowSlice(page, "__agyUpState", Math.min(8000, remTotal, remStall), { settled: false, state: {} });
+      if (step && step.state) { lastRes.state = step.state; const cN = Number(step.state.count || 0), mN = Number(step.state.matchedCount || 0); if (cN > prevC || mN > prevM) { prevC = cN; prevM = mN; lastGrowth = Date.now(); } }
+      if (step && !step.pending) { lastRes = step; break; }
+      const sn = lastRes.state || {}; if (!(Number(sn.matchedCount || 0) >= expectedSoFar.length || Number(sn.count || 0) >= targetCount) && stallMs < totalMs && Date.now() - lastGrowth >= stallMs) { stalled = true; break; }
+    }
+    await page.evaluate(() => { if (window.__agyUpState && typeof window.__agyUpState.cleanup === "function") window.__agyUpState.cleanup(); window.__agyUpState = null; }).catch(() => {});
+    const st = lastRes.state || {}; if (st.authError) throw new Error("AUTH_ERROR:" + st.authError); if (st.errorText) throw new Error("UPLOAD_ERROR:Gemini attachment upload failed: " + st.errorText);
+    return { settled: Boolean(lastRes.settled), stalled, state: st };
+  }
+  async function tryDropzoneAndPaste(fileIdx, fp, expectedSoFar, baselineCount) {
+    if (!ENABLE_DROPZONE_UPLOAD) return { ok: false, info: { skipped: "disabled" } };
+    let fileSize = 0; try { fileSize = fs.statSync(fp).size; } catch (e) { return { ok: false, info: { skipped: "stat_error:" + String(e) } }; }
+    if (fileSize > DROPZONE_MAX_BYTES) return { ok: false, info: { skipped: "oversize", size: fileSize } };
+    const b64Full = fs.readFileSync(fp).toString("base64"), displayName = path.basename(String(fp)), ext = path.extname(displayName).toLowerCase();
+    const mimeType = ({ ".txt": "text/plain", ".md": "text/markdown", ".json": "application/json", ".py": "text/x-python", ".js": "application/javascript", ".ts": "text/plain", ".csv": "text/csv", ".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp" })[ext] || "text/plain";
+    const uploadKey = uploadKeyPrefix + fileIdx + "_" + displayName, probeOnce = () => evalFn(PROBE_UPLOAD_JS_SRC, { previewSelectors: UPLOAD_PREVIEW_SELECTORS, errorSelectors: UPLOAD_ERROR_SELECTORS, expectedNames: expectedSoFar });
+    const preSt = await probeOnce(), effBaseline = Math.max(baselineCount, Number((preSt && typeof preSt === "object" && preSt.count) || 0)), dzCall = (m, args) => page.evaluate(({ fnSrc, m, args }) => eval("(" + fnSrc + ")")()[m](...args), { fnSrc: DROPZONE_JS_SRC, m, args });
+    const pollDz = async (budgetMs) => {
+      const dl = Date.now() + budgetMs; let lastSt = {};
+      while (Date.now() <= dl) {
+        const st = await probeOnce(); if (st && typeof st === "object") { lastSt = st; if (st.authError) throw new Error("AUTH_ERROR:" + st.authError); if (st.errorText) throw new Error("UPLOAD_ERROR:Gemini attachment upload failed: " + st.errorText); if (Number(st.count || 0) > effBaseline && Number(st.visSpins || 0) === 0) return { settled: true, state: st }; }
+        await page.waitForTimeout(150);
+      }
+      return { settled: false, state: lastSt };
+    };
+    try {
+      for (let off = 0; off === 0 || off < b64Full.length; off += DROPZONE_CHUNK_B64_CHARS) await dzCall("appendChunk", [uploadKey, b64Full.slice(off, off + DROPZONE_CHUNK_B64_CHARS), off === 0]);
+      const dropRes = await dzCall("dispatchDrop", [uploadKey, displayName, mimeType]); if (dropRes && dropRes.ok) { const ds = await pollDz(2000); if (ds.settled) return { ok: true, state: ds.state }; }
+      const pasteRes = await dzCall("dispatchPaste", [uploadKey, displayName, mimeType]); if (pasteRes && pasteRes.ok) { const ps = await pollDz(1500); if (ps.settled) return { ok: true, state: ps.state }; }
+      return { ok: false, info: { drop: dropRes, paste: pasteRes } };
+    } finally { await dzCall("clearCache", [uploadKey]).catch(() => {}); }
+  }
+  const throwChipTimeout = (probe, res, fileLabel, batchMode) => {
+    const diag = [`path=${res.state.urlPath || "/"}`, `accept=${JSON.stringify((probe && probe.selectedAccept) || "")}`, `multiple=${batchMode ? "true" : Boolean(probe && probe.selectedMultiple)}`, `file_index=${fileLabel}`, `candidates=${(probe && probe.count) || 0}`, `menu_clicked=${menuClicked}`, `preview_count=${res.state.count || 0}`, `spinner_count=${res.state.visSpins || 0}`];
+    if (debugUpload && res.state.errorText) diag.push(`alert=${JSON.stringify(res.state.errorText)}`);
+    throw new Error(`UPLOAD_ERROR:${res.stalled ? "upload_stall: " : ""}Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`);
+  };
+  const allExpected = filePaths.map((p) => path.basename(String(p))); let settledCount = 0, firstProbe = null, firstHandledByDz = false;
+  try { firstProbe = await ensureUploadInput(); }
+  catch (errFirst) {
+    const msgFirst = String(errFirst && errFirst.message ? errFirst.message : errFirst); if (!msgFirst.startsWith(mountErrPrefix)) throw errFirst;
+    const dz0 = await tryDropzoneAndPaste(0, filePaths[0], allExpected.slice(0, 1), 0); if (!dz0.ok) throw new Error(msgFirst + " [dropzone=" + JSON.stringify(dz0.info || {}) + "]");
+    settledCount = Number((dz0.state && dz0.state.count) || 1); firstHandledByDz = true;
+  }
+  const budgetMs = Math.max(5, Number(uploadTimeoutS) || 30) * 1000;
+  if (filePaths.length > 1 && firstProbe && firstProbe.selectedMultiple) {
+    await page.setInputFiles('input[type="file"][data-agy-idx="0"]', filePaths); await page.keyboard.press("Escape").catch(() => {});
+    const res = await waitUploadChipSettle(allExpected, allExpected.length, Date.now() + budgetMs); if (!res.settled) throwChipTimeout(firstProbe, res, `batch/${filePaths.length}`, true); return;
+  }
+  for (let fileIdx = firstHandledByDz ? 1 : 0; fileIdx < filePaths.length; fileIdx += 1) {
+    const expectedSoFar = allExpected.slice(0, fileIdx + 1); let probeInp = (fileIdx === 0 && firstProbe) ? firstProbe : null;
+    if (!probeInp) {
+      try { probeInp = await ensureUploadInput(); }
+      catch (errStep) {
+        const msgStep = String(errStep && errStep.message ? errStep.message : errStep); if (!msgStep.startsWith(mountErrPrefix)) throw errStep;
+        const dzStep = await tryDropzoneAndPaste(fileIdx, filePaths[fileIdx], expectedSoFar, settledCount); if (!dzStep.ok) throw new Error(msgStep + " [dropzone=" + JSON.stringify(dzStep.info || {}) + "]");
+        settledCount = Number((dzStep.state && dzStep.state.count) || Math.max(settledCount + 1, fileIdx + 1)); continue;
+      }
+    }
+    await page.setInputFiles('input[type="file"][data-agy-idx="0"]', [filePaths[fileIdx]]); await page.keyboard.press("Escape").catch(() => {});
+    const targetCount = Math.max(settledCount + 1, fileIdx + 1), res = await waitUploadChipSettle(expectedSoFar, targetCount, Date.now() + budgetMs);
+    if (!res.settled) throwChipTimeout(probeInp, res, `${fileIdx + 1}/${filePaths.length}`, false); settledCount = Number(res.state.count || targetCount);
+  }
+}
+async function insertAndSend(page, text) {
+  const canary = "<!-- AGY_EOF_" + Math.random().toString(16).slice(2, 10) + Date.now().toString(16).slice(-4) + " -->";
+  const payload = text ? (String(text).trimEnd().endsWith(canary) ? String(text) : String(text) + "\n\n" + canary) : canary;
+  const insRes = await page.evaluate(({ fnSrc, selectors, txt }) => eval("(" + fnSrc + ")")({ selectors, text: txt }), { fnSrc: INSERT_JS_SRC, selectors: EDITOR_SELECTORS, txt: payload });
+  if (!insRes || !insRes.ok || !String(insRes.text || "").trimEnd().endsWith(canary)) {
+    await page.evaluate(({ selectors }) => { for (const s of ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || [])) { const el = document.querySelector(s); if (el) { el.focus(); if (el.tagName && el.tagName.toLowerCase() === "textarea") el.value = ""; else el.textContent = ""; break; } } }, { selectors: EDITOR_SELECTORS }).catch(() => {});
+    const encoder = new TextEncoder(); let chunk = "", chunkBytes = 0;
+    for (const ch of payload) { const cb = encoder.encode(ch).length; if (chunk && chunkBytes + cb > 16384) { await page.keyboard.insertText(chunk); chunk = ch; chunkBytes = cb; } else { chunk += ch; chunkBytes += cb; } }
+    if (chunk) await page.keyboard.insertText(chunk);
+    const readBack = await page.evaluate(({ selectors }) => { for (const s of ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || [])) { const el = document.querySelector(s); if (el) return (el.tagName && el.tagName.toLowerCase() === "textarea") ? (el.value || "") : (el.innerText !== undefined ? el.innerText : (el.textContent || "")); } return ""; }, { selectors: EDITOR_SELECTORS });
+    if (!String(readBack || "").trimEnd().endsWith(canary)) throw new Error("Prompt injection truncated or missing EOF canary (" + canary + "); refusing to click Send.");
+  }
+  await page.waitForFunction(({ domSrc }) => Boolean(eval("(" + domSrc + ")")().findSendButton()), { domSrc: COMPOSER_DOM_JS_SRC }, { timeout: 800, polling: 30 }).catch(() => {});
+  const initialCount = await page.evaluate(() => document.querySelectorAll("model-response").length);
+  await page.evaluate(({ fnSrc, selectors }) => eval("(" + fnSrc + ")")({ selectors }), { fnSrc: TAG_BASELINE_TURNS_JS_SRC, selectors: RESPONSE_SELECTORS }).catch(() => {});
+  if (!(await page.evaluate(({ domSrc }) => eval("(" + domSrc + ")")().clickSendButton(), { domSrc: COMPOSER_DOM_JS_SRC }))) {
+    if (await page.evaluate(({ domSrc }) => eval("(" + domSrc + ")")().canDispatchEnter(), { domSrc: COMPOSER_DOM_JS_SRC })) await page.keyboard.press("Enter");
+  }
+  return initialCount;
+}
+async function saveGeneratedAssets(page, minIndex, outDir) {
+  if (!outDir) return [];
+  const imgs = await page.evaluate(({ idx }) => {
+    const nodes = document.querySelectorAll("model-response"), found = [], seen = new Set(); if (!nodes || nodes.length <= idx) return [];
+    for (const img of nodes[nodes.length - 1].querySelectorAll("img")) { const src = img.currentSrc || img.src || ""; if (!src || seen.has(src)) continue; const w = img.naturalWidth || img.getBoundingClientRect().width || 0, h = img.naturalHeight || img.getBoundingClientRect().height || 0; if (w >= 150 && h >= 100) { seen.add(src); found.push({ src, alt: img.alt || "", w, h }); } }
+    return found;
+  }, { idx: minIndex });
+  if (!imgs.length) return []; fs.mkdirSync(outDir, { recursive: true });
+  const saved = [], writeB64 = (dest, b64) => { fs.writeFileSync(dest, Buffer.from(b64, "base64")); return fs.existsSync(dest) && fs.statSync(dest).size > 200; };
+  for (let i = 0; i < imgs.length; i += 1) {
+    const item = imgs[i], dest = path.join(outDir, `gemini_asset_${String(i + 1).padStart(2, "0")}${item.src.startsWith("data:image/jpeg") ? ".jpg" : (item.src.startsWith("data:image/webp") ? ".webp" : ".png")}`);
+    try {
+      if (item.src.startsWith("data:image/")) { fs.writeFileSync(dest, Buffer.from(item.src.split(",")[1] || "", "base64")); saved.push(dest); continue; }
+      let fetched = false;
+      if (!item.src.startsWith("blob:")) try { const resp = await page.fetch(item.src, { saveAs: dest, timeout: 25000 }); if (resp && resp.ok && fs.existsSync(dest) && fs.statSync(dest).size > 200) { saved.push(dest); fetched = true; } } catch (_e) {}
+      if (!fetched && item.src.startsWith("blob:")) try { const cUrl = await page.evaluate(({ imgUrl }) => { const im = Array.from(document.querySelectorAll("model-response img")).find((x) => (x.currentSrc || x.src || "") === imgUrl); if (!im || !im.naturalWidth || !im.naturalHeight) return ""; const c = document.createElement("canvas"); c.width = im.naturalWidth; c.height = im.naturalHeight; c.getContext("2d").drawImage(im, 0, 0); return c.toDataURL("image/png"); }, { imgUrl: item.src }); if (cUrl && cUrl.includes(",") && writeB64(dest, cUrl.split(",")[1])) { saved.push(dest); fetched = true; } } catch (_eC) {}
+      if (!fetched && i === 0) try { if (await page.evaluate(() => Boolean(document.querySelector('model-response button[aria-label="Download full size image"]')))) { const dlP = page.waitForEvent("download", { timeout: 20000 }); await page.click('model-response button[aria-label="Download full size image"]', { label: "Download full size generated image" }); await (await dlP).saveAs(dest); if (fs.existsSync(dest) && fs.statSync(dest).size > 200) { saved.push(dest); fetched = true; } } } catch (_eD) {}
+      if (!fetched) { const dataUrl = await page.evaluate(async ({ imgUrl }) => { try { const r = await fetch(imgUrl, imgUrl.startsWith("blob:") ? {} : { credentials: "include" }); if (!r.ok) return ""; const blob = await r.blob(); return await new Promise((resolve) => { const fr = new FileReader(); fr.onloadend = () => resolve(typeof fr.result === "string" ? fr.result : ""); fr.readAsDataURL(blob); }); } catch (_e) { return ""; } }, { imgUrl: item.src }); if (dataUrl && dataUrl.includes(",") && writeB64(dest, dataUrl.split(",")[1])) saved.push(dest); }
+    } catch (_err) {}
+  }
+  return saved;
+}
+async function waitResponseEventDriven(page, initialCount, tid, deadline, firstTokenDeadline, hasFallback, toolMode, timeoutS = 240, enableGrace = true) {
+  await page.evaluate(({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode, settleJsSrc, domJsSrc, findTurnJsSrc }) => {
+    if (window.__agyWaitState && typeof window.__agyWaitState.cleanup === "function") window.__agyWaitState.cleanup();
+    const settleMod = eval("(" + settleJsSrc + ")")(), domMod = eval("(" + domJsSrc + ")")(), findTurnFn = eval("(" + findTurnJsSrc + ")");
+    const tracker = settleMod.createStreamSettleTracker({ baselineCount: minIdx, minStableHits: 3, minStableSpanMs: 2000 }), headerRe = new RegExp("(?:^|\\n)(?:#\\s*)?Result:\\s*" + taskId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:\\s|\\n|$)"), firstTokElapsedDeadline = Date.now() + Math.max(5000, firstTokRemainingMs);
+    const state = { result: null, notify: null, lastSig: "", lastLen: 0, lastImgCnt: 0, lastGrowthAt: 0, graceEntered: false, graceStopGoneAt: 0, lastChangedAt: Date.now(), lastProbe: {}, debounceTimer: null, heartbeat: null, obs: null, obsRoot: null, sample: null, cleanup: () => { if (state.debounceTimer) clearTimeout(state.debounceTimer); if (state.heartbeat) clearInterval(state.heartbeat); if (state.obs) state.obs.disconnect(); state.debounceTimer = state.heartbeat = state.obs = state.obsRoot = null; } };
+    const sample = () => {
+      const nodes = document.querySelectorAll("model-response"), stopActive = Boolean(domMod.isStopActive());
+      const hasSpinner = Array.from(document.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner')).some((sp) => { const r = sp.getBoundingClientRect(), s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden"; });
+      const activeTurn = findTurnFn({ selectors: ["model-response"] }), hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== "no_baseline");
+      const latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > minIdx ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1, effCount = latest ? Math.max(nodes.length, minIdx + 1) : nodes.length;
+      let err = false, len = 0, imgCnt = 0, svgCnt = 0, sig = "", unclosedFence = false, hasHeader = false, hasActions = false;
+      if (latest) {
+        const text = settleMod.extractCleanResponseText(latest), t = (latest.innerText || latest.textContent || "").trim(), low = t.toLowerCase();
+        len = text.length; unclosedFence = settleMod.hasUnclosedCodeFence(text);
+        imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length;
+        svgCnt = Array.from(latest.querySelectorAll("svg[viewBox]")).filter((sv) => !sv.closest("button, mat-icon, model-thoughts, .thoughts-container")).length;
+        sig = len + ":" + imgCnt + ":" + svgCnt + ":" + text.slice(0, 64) + ":" + text.slice(-80);
+        hasHeader = text.includes("# Result: " + taskId) || headerRe.test(text);
+        hasActions = Array.from(latest.querySelectorAll('button[aria-label*="Copy" i], button[aria-label*="\u590d\u5236"], button[data-test-id="copy-button"], message-actions button, .response-footer button')).some((b) => { const r = b.getBoundingClientRect(), s = getComputedStyle(b); return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden"; });
+        if (t.length < 280 && (low.includes("sorry, something went wrong") || low.includes("something went wrong") || low.includes("i encountered an error doing what you asked") || low.includes("could you try again") || low.includes("i'm having a hard time fulfilling your request"))) err = true;
+      }
+      for (const a of document.querySelectorAll('[role="alert"], .error-message')) { const r = a.getBoundingClientRect(), at = (a.innerText || "").toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes("something went wrong") || at.includes("encountered an error") || at.includes("hard time fulfilling"))) err = true; }
+      return { count: effCount, activeIdx, stopActive, err, len, imgCnt, svgCnt, sig, unclosedFence, hasHeader, hasSpinner, hasActions };
+    };
+    state.sample = sample;
+    const finish = (p) => { if (state.result) return; state.result = p; state.cleanup(); if (typeof state.notify === "function") { const cb = state.notify; state.notify = null; cb(p); } };
+    const attachObs = () => { if (state.obs) state.obs.disconnect(); if (!state.obsRoot || !state.obsRoot.isConnected) state.obsRoot = document.querySelector(".conversation-container, infinite-scroller, main") || document.body; if (state.obsRoot) { state.obs = new MutationObserver(schedule); state.obs.observe(state.obsRoot, { childList: true, subtree: true, characterData: true, attributes: false }); } };
+    const evaluateNow = () => {
+      if (state.result) return; if (!state.obsRoot || !state.obsRoot.isConnected) attachObs();
+      const p = sample(); state.lastProbe = p; const now = Date.now();
+      if (p.err) { finish({ status: "upstream_error", probe: p }); return; }
+      if (p.sig !== state.lastSig) { state.lastSig = p.sig; state.lastChangedAt = now; }
+      const quietMs = now - state.lastChangedAt, snap = tracker.update({ count: p.count, stopActive: p.stopActive, hasSpinner: p.hasSpinner, imgCnt: p.imgCnt, svgCnt: p.svgCnt, len: p.len, sig: p.sig, unclosedFence: p.unclosedFence, now, requireImg: tMode === "create_image" });
+      state.lastLen = tracker.maxLen; state.lastImgCnt = tracker.maxImgCnt; state.lastGrowthAt = tracker.lastGrowthAt; state.graceEntered = tracker.graceEntered; state.graceStopGoneAt = tracker.graceStopGoneAt;
+      if (canFallback && p.count <= minIdx && now >= firstTokElapsedDeadline) { finish({ status: "first_token_stall", probe: p }); return; }
+      if (snap.settled) { finish({ status: "done", reason: p.hasActions ? "action_bar" : "stream_settle", quiescenceRecovered: false, possibleTruncation: Boolean(snap.possibleTruncation), stallRecovered: Number(snap.stallRecovered || 0), probe: p }); return; }
+      if (p.count > minIdx && !p.hasSpinner && snap.hasContent && (p.hasHeader || p.len >= 80) && quietMs >= (p.hasHeader ? 5000 : 10000)) finish({ status: "done", reason: "quiescence", quiescenceRecovered: true, possibleTruncation: Boolean(tracker.possibleTruncation), stallRecovered: Number(tracker.stallRecovered || 0), probe: p });
+    };
+    const schedule = () => { if (!state.result) { if (state.debounceTimer) clearTimeout(state.debounceTimer); state.debounceTimer = setTimeout(evaluateNow, 100); } };
+    attachObs(); state.heartbeat = setInterval(evaluateNow, 250); window.__agyWaitState = state; evaluateNow();
+  }, { minIdx: initialCount, tid, firstTokRemainingMs: Math.max(1000, firstTokenDeadline - Date.now()), canFallback: hasFallback, tMode: toolMode, settleJsSrc: STREAM_SETTLE_JS_SRC, domJsSrc: COMPOSER_DOM_JS_SRC, findTurnJsSrc: FIND_ACTIVE_TURN_JS_SRC });
+
+  let graceCapMs = 0, graceEligible = false;
+  if (enableGrace) {
+    const envG = typeof process !== "undefined" && process.env && process.env.AGY_BRIDGE_STREAM_GRACE_SECONDS ? String(process.env.AGY_BRIDGE_STREAM_GRACE_SECONDS).trim() : "";
+    graceCapMs = Math.min(360, Math.max(120, timeoutS)) * 1000;
+    if (envG && Number.isFinite(Number(envG)) && Number(envG) >= 0) graceCapMs = Math.min(720, Math.floor(Number(envG))) * 1000;
+    const fg = typeof process !== "undefined" && process.env && process.env.AGY_BRIDGE_FORCE_STREAM_GRACE ? String(process.env.AGY_BRIDGE_FORCE_STREAM_GRACE).trim().toLowerCase() : "";
+    graceEligible = timeoutS >= 30 || ["1", "true", "yes", "on"].includes(fg); if (!graceEligible) graceCapMs = 0;
+  }
+  const hardDeadline = deadline + graceCapMs, streamIdleMs = 60000; let waitRes = null, effectiveDeadline = deadline;
+  while (Date.now() < effectiveDeadline) {
+    const sliceMs = Math.min(8000, enableGrace ? Math.max(50, effectiveDeadline - Date.now()) : Math.max(400, effectiveDeadline - Date.now()));
+    const step = await waitWindowSlice(page, "__agyWaitState", sliceMs, { status: "timeout", probe: {} });
+    if (step && !step.pending) { waitRes = step; break; }
+    if (enableGrace && Date.now() >= deadline && graceEligible && graceCapMs > 0 && Date.now() < hardDeadline) {
+      const now = Date.now(), p = (step && step.probe) || {}, lg = Number((step && step.lastGrowthAt) || 0), hasContent = toolMode === "create_image" ? Number(p.imgCnt || 0) > 0 : Number(p.len || 0) > 0 || Number(p.imgCnt || 0) > 0, settling = Boolean(step && step.graceEntered) && (!step.graceStopGoneAt || now - step.graceStopGoneAt <= 15000);
+      if (hasContent && lg > 0 && now - lg <= streamIdleMs && (Boolean((step && step.stopActive) || p.stopActive) || Boolean((step && step.hasSpinner) || p.hasSpinner) || settling)) effectiveDeadline = Math.min(hardDeadline, now + 8000);
+    }
+  }
+  if (!waitRes) waitRes = await page.evaluate(() => {
+    const s = window.__agyWaitState; if (s && s.result) return s.result;
+    const p = s && typeof s.sample === "function" ? s.sample() : {}, quietMs = s ? Date.now() - s.lastChangedAt : 0;
+    if (s && p.count > 0 && p.hasHeader && !p.stopActive && !p.hasSpinner && quietMs >= 3000) return { status: "done", reason: "deadline_header_quiescent", quiescenceRecovered: true, probe: p };
+    return { status: p.stopActive ? "mid_stream_timeout" : "timeout", probe: p };
+  }).catch(() => ({ status: "timeout", probe: {} }));
+  await page.evaluate(() => { if (window.__agyWaitState && typeof window.__agyWaitState.cleanup === "function") window.__agyWaitState.cleanup(); window.__agyWaitState = null; }).catch(() => {});
+  return waitRes || { status: "timeout", probe: {} };
+}
+"""
+
+
+def _build_ego_shared_js_defs() -> str:
+    """Emit shared JS source constants and selector tables for Ego Node.js runners."""
+    return "\n".join(f"const {k} = {v};" for k, v in _shared_js_const_pairs(js_mode=True))
 
 
 def _build_ego_browser_relay_script(
@@ -6743,1672 +3840,72 @@ def _build_ego_browser_relay_script(
     debug_upload: bool = False,
     upload_stall_fast_fail_s: Optional[float] = None,
 ) -> str:
-    template = r"""const fs = await import("node:fs");
-const path = await import("node:path");
-
-const GEMINI_URL = __GEMINI_URL__;
-const TASK_ID = __TASK_ID__;
-const TASK_TEXT = __TASK_TEXT__;
-const ATTACHMENTS = __ATTACHMENTS__;
-const ASSETS_OUT_DIR = __ASSETS_OUT_DIR__;
-const CANDIDATES = __CANDIDATES__;
-const THINKING = __THINKING__;
-const TIMEOUT_S = __TIMEOUT_S__;
-const UPLOAD_TIMEOUT_S = __UPLOAD_TIMEOUT_S__;
-const UPLOAD_STALL_FAST_FAIL_S = __UPLOAD_STALL_FAST_FAIL_S__;
-const DEBUG_UPLOAD = __DEBUG_UPLOAD__;
-const TOOL_MODE = __TOOL_MODE__;
-const ENABLE_DROPZONE_UPLOAD = __ENABLE_DROPZONE_UPLOAD__;
-const DROPZONE_MAX_BYTES = __DROPZONE_MAX_BYTES__;
-const DROPZONE_CHUNK_B64_CHARS = __DROPZONE_CHUNK_B64_CHARS__;
-const EXTRACT_JS_SRC = __EXTRACT_JS_SRC__;
-const STREAM_SETTLE_JS_SRC = __STREAM_SETTLE_JS_SRC__;
-const COMPOSER_DOM_JS_SRC = __COMPOSER_DOM_JS_SRC__;
-const DROPZONE_JS_SRC = __DROPZONE_JS_SRC__;
-const TAG_BASELINE_TURNS_JS_SRC = __TAG_BASELINE_TURNS_JS_SRC__;
-const FIND_ACTIVE_TURN_JS_SRC = __FIND_ACTIVE_TURN_JS_SRC__;
-const INSERT_JS_SRC = __INSERT_JS_SRC__;
-const OPEN_MENU_JS_SRC = __OPEN_MENU_JS_SRC__;
-const CLICK_ITEM_JS_SRC = __CLICK_ITEM_JS_SRC__;
-const SCORE_INPUT_JS_SRC = __SCORE_INPUT_JS_SRC__;
-const PROBE_UPLOAD_JS_SRC = __PROBE_UPLOAD_JS_SRC__;
-const UPLOAD_PREVIEW_SELECTORS = __UPLOAD_PREVIEW_SELECTORS__;
-const UPLOAD_ERROR_SELECTORS = __UPLOAD_ERROR_SELECTORS__;
-const RESULT_PREFIX = "AGY_RELAY_RESULT_JSON:";
-const RESPONSE_SELECTORS = [
-  "model-response .markdown",
-  "message-content .markdown",
-  "model-response",
-  '[data-message-author-role="model"]',
-];
-const EDITOR_SELECTORS = [
-  'rich-textarea div[role="textbox"]',
-  'rich-textarea div[contenteditable="true"]',
-  'div[contenteditable="true"][role="textbox"]',
-  "textarea",
-];
-
-function emit(payload) {
-  console.log(RESULT_PREFIX + JSON.stringify(payload));
-}
-
-async function checkAuth(page) {
-  return await page.evaluate(() => {
-    const u = (location.href || "").toLowerCase();
-    if (
-      u.includes("accounts.google.com") ||
-      u.includes("/servicelogin") ||
-      u.includes("/signin") ||
-      u.includes("sorry/index")
-    ) {
-      return "redirect:" + location.href;
-    }
-    const authSel =
-      'input[type="password"], iframe[src*="recaptcha"], iframe[src*="turnstile"], .g-recaptcha, #captcha-form';
-    if (document.querySelector(authSel)) {
-      return "auth_gate:" + location.href;
-    }
-    return "";
-  });
-}
-
-async function waitOverlayChange(page, wantOpen, maxMs = 1500) {
-  try {
-    await page.waitForFunction(
-      (open) => {
-        const pane = document.querySelector('.cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button');
-        return open ? Boolean(pane) : !document.querySelector(".cdk-overlay-pane");
-      },
-      wantOpen,
-      { timeout: maxMs, polling: 50 }
-    );
-  } catch (_e) {}
-}
-
-async function waitReady(page, maxWaitMs = 35000) {
-  const envTimeoutSec = Number(process.env.AGY_BRIDGE_READY_TIMEOUT_S || "");
-  const effectiveWaitMs = Number.isFinite(envTimeoutSec) && envTimeoutSec > 0 ? envTimeoutSec * 1000 : maxWaitMs;
-  const waitStartedAt = Date.now();
-  const deadline = waitStartedAt + effectiveWaitMs;
-  let boxFirstSeenAt = 0;
-  let reloaded = false;
-  while (Date.now() < deadline) {
-    const auth = await checkAuth(page);
-    if (auth) return { ok: false, reason: auth };
-    const state = await page.evaluate(() => {
-      const box = document.querySelector(
-        'rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]'
-      );
-      let modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]');
-      if (!modeBtn) {
-        const btns = Array.from(document.querySelectorAll("button"));
-        modeBtn = btns.find((b) => {
-          const r = b.getBoundingClientRect();
-          if (r.width <= 0 || r.height <= 0) return false;
-          const t = (b.innerText || "").trim();
-          return /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i.test(t);
-        }) || null;
-      }
-      const boxVis = Boolean(box && box.getBoundingClientRect().width > 0 && box.getBoundingClientRect().height > 0);
-      const modeVis = Boolean(modeBtn && modeBtn.getBoundingClientRect().width > 0 && modeBtn.getBoundingClientRect().height > 0);
-      return {
-        boxVis,
-        modeVis,
-        readyState: document.readyState || "",
-        textLen: ((document.body && document.body.innerText) || "").trim().length,
-      };
-    });
-    if (state.boxVis && state.modeVis) return { ok: true, reason: "" };
-    if (state.boxVis) {
-      if (!boxFirstSeenAt) boxFirstSeenAt = Date.now();
-      else if (Date.now() - boxFirstSeenAt >= 2000) return { ok: true, reason: "box_ready_mode_picker_deferred" };
-    } else {
-      boxFirstSeenAt = 0;
-      if (
-        !reloaded &&
-        Date.now() - waitStartedAt >= 15000 &&
-        (state.readyState !== "complete" || state.textLen < 40)
-      ) {
-        reloaded = true;
-        await page.reload({ waitUntil: "commit", timeout: 15000 }).catch(() =>
-          page.evaluate(() => location.reload()).catch(() => {})
-        );
-        await page.waitForTimeout(500);
-        continue;
-      }
-    }
-    await page.waitForTimeout(150);
-  }
-  const auth = await checkAuth(page);
-  if (auth) return { ok: false, reason: auth };
-  const diag = await page.evaluate(() => {
-    const els = Array.from(document.querySelectorAll('a[href*="accounts.google.com"], button, a'));
-    const signinVis = els.some((el) => {
-      const t = (el.innerText || "").trim().toLowerCase();
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0 && (t === "sign in" || t === "登录");
-    });
-    const box = document.querySelector(
-      'rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]'
-    );
-    const modeBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]');
-    return {
-      signinVis,
-      url: (location.href || "").slice(0, 120),
-      readyState: document.readyState || "unknown",
-      hasBox: Boolean(box),
-      hasModeBtn: Boolean(modeBtn),
-    };
-  });
-  if (diag.signinVis) return { ok: false, reason: "signin_required" };
-  return {
-    ok: false,
-    reason: `timeout_waiting_for_gemini_ready(url=${diag.url},readyState=${diag.readyState},hasBox=${diag.hasBox},hasModeBtn=${diag.hasModeBtn})`,
-  };
-}
-
-function modelMatchesLabel(curLabel, targetCand, allowBare = true) {
-  if (!curLabel || !targetCand) return false;
-  const low = String(curLabel).trim().toLowerCase();
-  const target = String(targetCand).trim().toLowerCase();
-  if (!low || !target) return false;
-  if (low.includes(target)) return true;
-  if (!allowBare) return false;
-  const bare = target.replace(/^4\s+/, "").trim();
-  if (!bare) return false;
-  const bareEsc = bare.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp("(?:^|[^a-z0-9])" + bareEsc + "(?:$|[^a-z0-9])", "i").test(low);
-}
-
-async function selectModel(page, candList, thinkingLvl, cachedState) {
-  const readModePill = async () =>
-    await page.evaluate(() => {
-      const sels = [
-        '[data-test-id="bard-mode-menu-button"]',
-        "bard-mode-switcher button",
-        '[data-test-id*="model-selector"] button',
-        'button[aria-label*="mode" i]',
-        'button[aria-label*="model" i]',
-      ];
-      let btn = null;
-      for (const s of sels) {
-        const cand = document.querySelector(s);
-        if (cand) {
-          const r = cand.getBoundingClientRect();
-          if (r.width > 0 && r.height > 0) {
-            btn = cand;
-            break;
-          }
-        }
-      }
-      if (!btn) {
-        btn =
-          Array.from(document.querySelectorAll("button")).find((b) => {
-            const r = b.getBoundingClientRect();
-            return (
-              r.width > 0 &&
-              r.height > 0 &&
-              /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i.test(
-                (b.innerText || "").trim()
-              )
-            );
-          }) || null;
-      }
-      if (!btn) btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
-      return btn ? (btn.innerText || "").trim() : "";
-    });
-
-  const openModeMenu = async () =>
-    await page.evaluate(() => {
-      const sels = [
-        '[data-test-id="bard-mode-menu-button"]',
-        "bard-mode-switcher button",
-        '[data-test-id*="model-selector"] button',
-        'button[aria-label*="mode" i]',
-        'button[aria-label*="model" i]',
-      ];
-      let btn = null;
-      for (const s of sels) {
-        const cand = document.querySelector(s);
-        if (cand) {
-          const r = cand.getBoundingClientRect();
-          if (r.width > 0 && r.height > 0) {
-            btn = cand;
-            break;
-          }
-        }
-      }
-      if (!btn) {
-        btn =
-          Array.from(document.querySelectorAll("button")).find((b) => {
-            const r = b.getBoundingClientRect();
-            return (
-              r.width > 0 &&
-              r.height > 0 &&
-              /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i.test(
-                (b.innerText || "").trim()
-              )
-            );
-          }) || null;
-      }
-      if (!btn) btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
-      if (!btn) return false;
-      btn.click();
-      return true;
-    });
-
-  const pollOverlayItems = async (maxWaitMs = 2000, stepMs = 150) => {
-    const dl = Date.now() + maxWaitMs;
-    let lastItems = [];
-    while (true) {
-      const res = await page.evaluate(() => {
-        const sels =
-          'gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button';
-        const items = Array.from(document.querySelectorAll(sels));
-        const vis = [];
-        const seen = new Set();
-        for (const el of items) {
-          const r = el.getBoundingClientRect();
-          const st = getComputedStyle(el);
-          if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") continue;
-          const txt = (el.innerText || el.textContent || "").trim();
-          if (!txt || seen.has(txt)) continue;
-          seen.add(txt);
-          const dis = Boolean(
-            el.disabled || el.getAttribute("aria-disabled") === "true" || el.classList.contains("mat-mdc-menu-item-disabled")
-          );
-          vis.push({ txt, disabled: dis });
-        }
-        return vis.slice(0, 12);
-      });
-      if (Array.isArray(res) && res.length > 0) return res;
-      lastItems = Array.isArray(res) ? res : [];
-      if (Date.now() >= dl) return lastItems;
-      await page.waitForTimeout(stepMs);
-    }
-  };
-
-  const clickModelCand = async (targetCand) =>
-    await page.evaluate((targetRaw) => {
-      const target = String(targetRaw || "").trim().toLowerCase();
-      const bare = target.replace(/^4\s+/, "").trim();
-      const bareEsc = bare.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const bareRe = bare ? new RegExp("(?:^|[^a-z0-9])" + bareEsc + "(?:$|[^a-z0-9])", "i") : null;
-      const items = Array.from(
-        document.querySelectorAll(
-          'gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button'
-        )
-      );
-      const vis = [];
-      for (const el of items) {
-        const r = el.getBoundingClientRect();
-        const st = getComputedStyle(el);
-        if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") continue;
-        if (el.disabled || el.getAttribute("aria-disabled") === "true" || el.classList.contains("mat-mdc-menu-item-disabled")) continue;
-        vis.push(el);
-      }
-      for (const allowBare of [false, true]) {
-        for (const el of vis) {
-          const rawTxt = (el.innerText || el.textContent || "").trim();
-          const low = rawTxt.toLowerCase();
-          const ok = allowBare ? (bareRe && bareRe.test(low)) : low.includes(target);
-          if (ok) {
-            el.click();
-            return rawTxt;
-          }
-        }
-      }
-      return "";
-    }, targetCand);
-
-  const curLabel = await readModePill();
-  const wantModel = candList[0] || "";
-  const wantThink = (thinkingLvl || "").trim().toLowerCase();
-  const thinkCands = (wantThink === "xhigh" || wantThink === "extra high" || wantThink === "extra-high")
-    ? ["xhigh", "extra high", "high"]
-    : (wantThink ? [wantThink] : []);
-  const modelAlreadyOk = modelMatchesLabel(curLabel, wantModel);
-  const thinkAlreadyInLabel = !thinkCands.length || thinkCands.some((t) => new RegExp("\\b" + t + "\\b", "i").test(curLabel || ""));
-  const cachedOk = Boolean(
-    cachedState &&
-      cachedState.model &&
-      modelMatchesLabel(cachedState.model, wantModel) &&
-      (!wantThink || (cachedState.thinking || "").toLowerCase() === wantThink)
-  );
-  if ((modelAlreadyOk && thinkAlreadyInLabel) || (modelAlreadyOk && cachedOk)) {
-    return { pickedIdx: 0, pickedName: wantModel || curLabel, skipped: true, pickerItemsSeen: [], modelSelectAttempts: 0 };
-  }
-
-  let pickedIdx = 0;
-  let pickedName = modelAlreadyOk ? (wantModel || curLabel) : (curLabel || wantModel || "default");
-  let pickerItemsSeen = [];
-  let modelSelectAttempts = 0;
-
-  if (!modelAlreadyOk && candList.length) {
-    let primarySelected = false;
-    let lastItems = [];
-    for (let tryRound = 0; tryRound < 2; tryRound++) {
-      modelSelectAttempts += 1;
-      if (tryRound > 0) {
-        await page.keyboard.press("Escape").catch(() => {});
-        await page.waitForTimeout(150);
-      }
-      if (!(await openModeMenu())) {
-        if (tryRound === 0) return { pickedIdx: 0, pickedName: curLabel || wantModel || "default", skipped: false, pickerItemsSeen, modelSelectAttempts };
-        break;
-      }
-      lastItems = await pollOverlayItems(2000, 150);
-      if (lastItems.length) pickerItemsSeen = lastItems.map((it) => it.txt);
-      const matched = await clickModelCand(wantModel);
-      if (matched) {
-        await page.waitForTimeout(200);
-        const pillAfter = await readModePill();
-        if (!pillAfter || modelMatchesLabel(pillAfter, wantModel) || ["auto", "default"].includes(pillAfter.toLowerCase())) {
-          pickedIdx = 0;
-          pickedName = wantModel;
-          primarySelected = true;
-          break;
-        }
-      }
-    }
-    if (!primarySelected && lastItems.length) {
-      const primaryPresent = lastItems.some((it) => modelMatchesLabel(it.txt, wantModel));
-      const primaryDisabled = lastItems.some((it) => it.disabled && modelMatchesLabel(it.txt, wantModel));
-      if (!primaryPresent || primaryDisabled) {
-        for (let i = 1; i < candList.length; i++) {
-          const cand = candList[i];
-          if (await clickModelCand(cand)) {
-            pickedIdx = i;
-            pickedName = cand;
-            primarySelected = true;
-            break;
-          }
-        }
-      }
-    }
-  } else if (wantModel && modelAlreadyOk) {
-    pickedName = wantModel;
-  }
-
-  if (wantThink) {
-    const stillOpen = await page.evaluate(() =>
-      Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item')).some((el) => {
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && /thinking\s*level/i.test((el.innerText || "").trim());
-      })
-    );
-    if (!stillOpen) {
-      if (await openModeMenu()) {
-        await pollOverlayItems(1200, 150);
-      }
-    }
-    const openedSub = await page.evaluate(() => {
-      const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item'));
-      const sub = items.find((el) => /thinking\s*level/i.test((el.innerText || "").trim()));
-      if (sub) {
-        sub.click();
-        return true;
-      }
-      return false;
-    });
-    if (openedSub) {
-      try {
-        await page.waitForFunction(
-          () => Boolean(document.querySelector('.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"]')),
-          null,
-          { timeout: 1200, polling: 60 }
-        );
-      } catch (_e) {}
-      await page.evaluate((wants) => {
-        const items = Array.from(
-          document.querySelectorAll(
-            '.submenu-container gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="radio"], .cdk-overlay-pane button'
-          )
-        );
-        for (const want of wants) {
-          for (const el of items) {
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0) continue;
-            if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
-            const firstLine = (el.innerText || el.textContent || "").trim().split("\n")[0].trim().toLowerCase();
-            if (firstLine === want || new RegExp("\\b" + want + "\\b").test(firstLine)) {
-              if (el.getAttribute("aria-checked") !== "true") el.click();
-              return true;
-            }
-          }
-        }
-        return false;
-      }, thinkCands);
-    }
-  }
-
-  await page.keyboard.press("Escape").catch(() => {});
-  await waitOverlayChange(page, false, 600);
-
-  let postLabel = await readModePill();
-  if (postLabel && !["auto", "default"].includes(postLabel.toLowerCase()) && pickedName && pickedName !== "default") {
-    if (!modelMatchesLabel(postLabel, pickedName)) {
-      if (await openModeMenu()) {
-        const reItems = await pollOverlayItems(1500, 150);
-        if (reItems.length) pickerItemsSeen = reItems.map((it) => it.txt);
-        modelSelectAttempts += 1;
-        await clickModelCand(pickedName);
-        await page.waitForTimeout(200);
-        await page.keyboard.press("Escape").catch(() => {});
-        await waitOverlayChange(page, false, 600);
-        postLabel = await readModePill();
-      }
-    }
-    if (postLabel && !["auto", "default"].includes(postLabel.toLowerCase()) && !modelMatchesLabel(postLabel, pickedName)) {
-      const firstLine = postLabel.split("\n")[0].trim();
-      if (firstLine) {
-        pickedName = firstLine;
-        pickedIdx = 0;
-        for (let i = 0; i < candList.length; i++) {
-          if (modelMatchesLabel(firstLine, candList[i])) {
-            pickedIdx = i;
-            pickedName = candList[i];
-            break;
-          }
-        }
-      }
-    }
-  }
-  return { pickedIdx, pickedName, skipped: false, pickerItemsSeen, modelSelectAttempts };
-}
-
-async function enableToolMode(page, modeName) {
-  if (!modeName) return;
-  const pattern = modeName === "create_image" ? "create image|生成图片" : modeName;
-  const openedTools = await page.evaluate(() => {
-    const btn = document.querySelector(
-      'button[aria-label*="Upload & tools" i], button[aria-label*="上传和工具"], button[aria-label*="Tools" i]'
-    );
-    if (!btn) return false;
-    btn.click();
-    return true;
-  });
-  if (!openedTools) {
-    try {
-      await page.click('button[aria-label="Upload & tools"]', { label: "Open Upload & tools menu" });
-    } catch (_e) {}
-  }
-  await page.waitForTimeout(500);
-  const clicked = await page.evaluate((pat) => {
-    const re = new RegExp(pat, "i");
-    const items = Array.from(
-      document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"]')
-    );
-    for (const el of items) {
-      const r = el.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) continue;
-      if (re.test((el.innerText || el.getAttribute("aria-label") || "").trim())) {
-        el.click();
-        return true;
-      }
-    }
-    return false;
-  }, pattern);
-  if (!clicked) {
-    await page.keyboard.press("Escape").catch(() => {});
-  }
-  await page.waitForTimeout(400);
-}
-
-async function uploadAttachments(page, filePaths) {
-  if (!filePaths || !filePaths.length) return;
-  const auth0 = await checkAuth(page);
-  if (auth0) throw new Error("AUTH_ERROR:" + auth0);
-
-  let menuClicked = false;
-  async function ensureUploadInput() {
-    let probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
-    if (probeInp && probeInp.found) return probeInp;
-    await page.evaluate(() => {
-      if (window.__agyOrigInputClick) return true;
-      window.__agyOrigInputClick = HTMLInputElement.prototype.click;
-      let host = document.getElementById("__agy_detached_upload_host");
-      if (!host && document.body) {
-        host = document.createElement("div");
-        host.id = "__agy_detached_upload_host";
-        host.style.cssText = "display:none!important;position:fixed;left:-9999px;width:0;height:0;overflow:hidden;";
-        document.body.appendChild(host);
-      }
-      HTMLInputElement.prototype.click = function () {
-        try {
-          if (this && String(this.type || "").toLowerCase() === "file") {
-            if (!this.isConnected && host) {
-              this.setAttribute("data-agy-detached", "1");
-              host.appendChild(this);
-            }
-            window.__agyCapturedFileInput = this;
-            return;
-          }
-        } catch (_e) {}
-        return window.__agyOrigInputClick.apply(this, arguments);
-      };
-      return true;
-    });
-    try {
-      for (let retryIdx = 0; retryIdx < 2; retryIdx++) {
-        if (retryIdx > 0) {
-          await page.keyboard.press("Escape").catch(() => {});
-          await page.waitForTimeout(200);
-        }
-        const opened = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), OPEN_MENU_JS_SRC);
-        if (opened) {
-          menuClicked = true;
-          await waitOverlayChange(page, true, 1500);
-          probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
-          if (probeInp && probeInp.found) break;
-        }
-        const dlInp = Date.now() + 2500;
-        let clickedItemHere = false;
-        while (Date.now() < dlInp) {
-          const clickedItem = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), CLICK_ITEM_JS_SRC);
-          if (clickedItem) {
-            menuClicked = true;
-            clickedItemHere = true;
-          }
-          await page.waitForTimeout(180);
-          probeInp = await page.evaluate((fnSrc) => eval("(" + fnSrc + ")")(), SCORE_INPUT_JS_SRC);
-          if (probeInp && probeInp.found) break;
-          if (clickedItemHere) {
-            const ovVis = await page.evaluate(() =>
-              Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .cdk-overlay-pane [role="option"]')).some((el) => {
-                const r = el.getBoundingClientRect();
-                const st = getComputedStyle(el);
-                return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden";
-              })
-            );
-            if (!ovVis) break;
-          }
-        }
-        if (probeInp && probeInp.found) break;
-      }
-    } finally {
-      await page.evaluate(() => {
-        try {
-          if (window.__agyOrigInputClick) {
-            HTMLInputElement.prototype.click = window.__agyOrigInputClick;
-            delete window.__agyOrigInputClick;
-          }
-        } catch (_e) {}
-      }).catch(() => {});
-    }
-    if (!probeInp || !probeInp.found) {
-      throw new Error(
-        `UPLOAD_ERROR:Could not mount compatible non-image Gemini file upload input (candidates=${probeInp ? probeInp.count : 0}, menu_clicked=${menuClicked}). The task was not submitted.`
-      );
-    }
-    return probeInp;
-  }
-
-  async function waitUploadChipSettle(expectedSoFar, targetCount, deadlineMs) {
-    await page.evaluate(
-      ({ fnSrc, previewSelectors, errorSelectors, expected, wantCnt }) => {
-        if (window.__agyUpState && typeof window.__agyUpState.cleanup === "function") {
-          window.__agyUpState.cleanup();
-        }
-        const probe = eval("(" + fnSrc + ")");
-        const state = {
-          result: null,
-          notify: null,
-          lastSt: {},
-          settleTimer: null,
-          heartbeat: null,
-          obs: null,
-          cleanup: () => {
-            if (state.settleTimer) clearTimeout(state.settleTimer);
-            if (state.heartbeat) clearInterval(state.heartbeat);
-            if (state.obs) state.obs.disconnect();
-            state.settleTimer = null;
-            state.heartbeat = null;
-            state.obs = null;
-          },
-        };
-        const finish = (ok) => {
-          if (state.result) return;
-          state.result = { settled: ok, state: state.lastSt };
-          state.cleanup();
-          if (typeof state.notify === "function") {
-            const cb = state.notify;
-            state.notify = null;
-            cb(state.result);
-          }
-        };
-        const check = () => {
-          if (state.result) return;
-          const st = probe({ previewSelectors, errorSelectors, expectedNames: expected });
-          if (st && typeof st === "object") {
-            state.lastSt = st;
-            if (st.authError || st.errorText) {
-              finish(false);
-              return;
-            }
-            const cnt = Number(st.count || 0);
-            const matched = Number(st.matchedCount || 0);
-            const spins = Number(st.visSpins || 0);
-            const enough = matched >= expected.length || cnt >= wantCnt;
-            if (enough && cnt > 0 && spins === 0) {
-              if (!state.settleTimer) state.settleTimer = setTimeout(() => finish(true), 120);
-            } else if (state.settleTimer) {
-              clearTimeout(state.settleTimer);
-              state.settleTimer = null;
-            }
-          }
-        };
-        state.obs = new MutationObserver(() => check());
-        state.obs.observe(document.body, { childList: true, subtree: true, attributes: true });
-        state.heartbeat = setInterval(check, 200);
-        window.__agyUpState = state;
-        check();
-      },
-      {
-        fnSrc: PROBE_UPLOAD_JS_SRC,
-        previewSelectors: UPLOAD_PREVIEW_SELECTORS,
-        errorSelectors: UPLOAD_ERROR_SELECTORS,
-        expected: expectedSoFar,
-        wantCnt: targetCount,
-      }
-    );
-
-    let lastRes = { settled: false, state: {} };
-    let lastProgressAt = Date.now();
-    let prevCount = -1;
-    let prevMatched = -1;
-    let stalledFastFail = false;
-    const stallMs = Math.max(500, Number(UPLOAD_STALL_FAST_FAIL_S || 12) * 1000);
-    const totalBudgetMs = Math.max(5000, Number(UPLOAD_TIMEOUT_S || 30) * 1000);
-    while (Date.now() < deadlineMs) {
-      const remTotalMs = Math.max(100, deadlineMs - Date.now());
-      const remStallMs = stallMs < totalBudgetMs ? Math.max(100, lastProgressAt + stallMs - Date.now()) : remTotalMs;
-      const sliceMs = Math.min(8000, remTotalMs, remStallMs);
-      const step = await page.evaluate(
-        ({ maxSliceMs }) =>
-          new Promise((resolve) => {
-            const s = window.__agyUpState;
-            if (!s) return resolve({ settled: false, state: {} });
-            if (s.result) return resolve(s.result);
-            const t = setTimeout(() => {
-              if (s.notify === done) s.notify = null;
-              resolve({ pending: true, state: s.lastSt });
-            }, maxSliceMs);
-            const done = (payload) => {
-              clearTimeout(t);
-              resolve(payload);
-            };
-            s.notify = done;
-          }),
-        { maxSliceMs: sliceMs }
-      );
-      if (step && step.state) {
-        lastRes.state = step.state;
-        const cNow = Number(step.state.count || 0);
-        const mNow = Number(step.state.matchedCount || 0);
-        if (cNow > prevCount || mNow > prevMatched) {
-          prevCount = cNow;
-          prevMatched = mNow;
-          lastProgressAt = Date.now();
-        }
-      }
-      if (step && !step.pending) {
-        lastRes = step;
-        break;
-      }
-      const stNow = lastRes.state || {};
-      const enoughNow = Number(stNow.matchedCount || 0) >= expectedSoFar.length || Number(stNow.count || 0) >= targetCount;
-      if (!enoughNow && stallMs < totalBudgetMs && Date.now() - lastProgressAt >= stallMs) {
-        stalledFastFail = true;
-        break;
-      }
-    }
-    await page.evaluate(() => {
-      if (window.__agyUpState && typeof window.__agyUpState.cleanup === "function") {
-        window.__agyUpState.cleanup();
-      }
-      window.__agyUpState = null;
-    }).catch(() => {});
-    const st = lastRes.state || {};
-    if (st.authError) throw new Error("AUTH_ERROR:" + st.authError);
-    if (st.errorText) throw new Error("UPLOAD_ERROR:Gemini attachment upload failed: " + st.errorText);
-    return { settled: Boolean(lastRes.settled), stalled: stalledFastFail, state: st };
-  }
-
-  async function tryDropzoneAndPaste(fileIdx, fp, expectedSoFar, baselineCount) {
-    if (!ENABLE_DROPZONE_UPLOAD) return { ok: false, info: { skipped: "disabled" } };
-    let fileSize = 0;
-    try {
-      fileSize = fs.statSync(fp).size;
-    } catch (e) {
-      return { ok: false, info: { skipped: "stat_error:" + String(e) } };
-    }
-    if (fileSize > DROPZONE_MAX_BYTES) {
-      return { ok: false, info: { skipped: "oversize", size: fileSize } };
-    }
-    const b64Full = fs.readFileSync(fp).toString("base64");
-    const displayName = path.basename(String(fp));
-    const ext = path.extname(displayName).toLowerCase();
-    const mimeMap = {
-      ".txt": "text/plain",
-      ".md": "text/markdown",
-      ".json": "application/json",
-      ".py": "text/x-python",
-      ".js": "application/javascript",
-      ".ts": "text/plain",
-      ".csv": "text/csv",
-      ".pdf": "application/pdf",
-      ".png": "image/png",
-      ".jpg": "image/jpeg",
-      ".jpeg": "image/jpeg",
-      ".webp": "image/webp",
-    };
-    const mimeType = mimeMap[ext] || "text/plain";
-    const uploadKey = "ego_" + fileIdx + "_" + displayName;
-
-    const probeOnce = async () =>
-      await page.evaluate(
-        ({ fnSrc, previewSelectors, errorSelectors, expected }) => {
-          const fn = eval("(" + fnSrc + ")");
-          return fn({ previewSelectors, errorSelectors, expectedNames: expected });
-        },
-        {
-          fnSrc: PROBE_UPLOAD_JS_SRC,
-          previewSelectors: UPLOAD_PREVIEW_SELECTORS,
-          errorSelectors: UPLOAD_ERROR_SELECTORS,
-          expected: expectedSoFar,
-        }
-      );
-
-    const preSt = await probeOnce();
-    let effBaseline = baselineCount;
-    if (preSt && typeof preSt === "object") {
-      effBaseline = Math.max(effBaseline, Number(preSt.count || 0));
-    }
-
-    const pollDz = async (budgetMs) => {
-      const dl = Date.now() + budgetMs;
-      let lastSt = {};
-      while (Date.now() <= dl) {
-        const st = await probeOnce();
-        if (st && typeof st === "object") {
-          lastSt = st;
-          if (st.authError) throw new Error("AUTH_ERROR:" + st.authError);
-          if (st.errorText) throw new Error("UPLOAD_ERROR:Gemini attachment upload failed: " + st.errorText);
-          const cnt = Number(st.count || 0);
-          const spins = Number(st.visSpins || 0);
-          if (cnt > effBaseline && spins === 0) {
-            return { settled: true, state: st };
-          }
-        }
-        await page.waitForTimeout(150);
-      }
-      return { settled: false, state: lastSt };
-    };
-
-    try {
-      for (let off = 0; off === 0 || off < b64Full.length; off += DROPZONE_CHUNK_B64_CHARS) {
-        const chunk = b64Full.slice(off, off + DROPZONE_CHUNK_B64_CHARS);
-        await page.evaluate(
-          ({ fnSrc, key, chunkStr, reset }) => {
-            const dz = eval("(" + fnSrc + ")")();
-            return dz.appendChunk(key, chunkStr, reset);
-          },
-          { fnSrc: DROPZONE_JS_SRC, key: uploadKey, chunkStr: chunk, reset: off === 0 }
-        );
-      }
-      const dropRes = await page.evaluate(
-        ({ fnSrc, key, name, mime }) => {
-          const dz = eval("(" + fnSrc + ")")();
-          return dz.dispatchDrop(key, name, mime);
-        },
-        { fnSrc: DROPZONE_JS_SRC, key: uploadKey, name: displayName, mime: mimeType }
-      );
-      if (dropRes && dropRes.ok) {
-        const dSettle = await pollDz(2000);
-        if (dSettle.settled) return { ok: true, state: dSettle.state };
-      }
-      const pasteRes = await page.evaluate(
-        ({ fnSrc, key, name, mime }) => {
-          const dz = eval("(" + fnSrc + ")")();
-          return dz.dispatchPaste(key, name, mime);
-        },
-        { fnSrc: DROPZONE_JS_SRC, key: uploadKey, name: displayName, mime: mimeType }
-      );
-      if (pasteRes && pasteRes.ok) {
-        const pSettle = await pollDz(1500);
-        if (pSettle.settled) return { ok: true, state: pSettle.state };
-      }
-      return { ok: false, info: { drop: dropRes, paste: pasteRes } };
-    } finally {
-      await page.evaluate(
-        ({ fnSrc, key }) => {
-          const dz = eval("(" + fnSrc + ")")();
-          return dz.clearCache(key);
-        },
-        { fnSrc: DROPZONE_JS_SRC, key: uploadKey }
-      ).catch(() => {});
-    }
-  }
-
-  const allExpected = filePaths.map((p) => path.basename(String(p)));
-  let settledCount = 0;
-  let firstProbe = null;
-  let firstHandledByDz = false;
-  try {
-    firstProbe = await ensureUploadInput();
-  } catch (errFirst) {
-    const msgFirst = String(errFirst && errFirst.message ? errFirst.message : errFirst);
-    if (!msgFirst.startsWith("UPLOAD_ERROR:Could not mount compatible")) throw errFirst;
-    const dz0 = await tryDropzoneAndPaste(0, filePaths[0], allExpected.slice(0, 1), 0);
-    if (!dz0.ok) {
-      throw new Error(msgFirst + " [dropzone=" + JSON.stringify(dz0.info || {}) + "]");
-    }
-    settledCount = Number((dz0.state && dz0.state.count) || 1);
-    firstHandledByDz = true;
-  }
-  if (filePaths.length > 1 && firstProbe && firstProbe.selectedMultiple) {
-    await page.setInputFiles('input[type="file"][data-agy-idx="0"]', filePaths);
-    await page.keyboard.press("Escape").catch(() => {});
-    const deadline = Date.now() + Math.max(5, Number(UPLOAD_TIMEOUT_S) || 30) * 1000;
-    const res = await waitUploadChipSettle(allExpected, allExpected.length, deadline);
-    if (!res.settled) {
-      const diag = [
-        `path=${res.state.urlPath || "/"}`,
-        `accept=${JSON.stringify(firstProbe.selectedAccept || "")}`,
-        `multiple=true`,
-        `file_index=batch/${filePaths.length}`,
-        `candidates=${firstProbe.count || 0}`,
-        `menu_clicked=${menuClicked}`,
-        `preview_count=${res.state.count || 0}`,
-        `spinner_count=${res.state.visSpins || 0}`,
-      ];
-      const prefix = res.stalled ? "upload_stall: " : "";
-      throw new Error(
-        `UPLOAD_ERROR:${prefix}Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
-      );
-    }
-    return;
-  }
-
-  if (!firstHandledByDz) {
-    settledCount = 0;
-  }
-  for (let fileIdx = firstHandledByDz ? 1 : 0; fileIdx < filePaths.length; fileIdx += 1) {
-    const expectedSoFar = allExpected.slice(0, fileIdx + 1);
-    let probeInp = null;
-    if (fileIdx === 0 && firstProbe) {
-      probeInp = firstProbe;
-    } else {
-      try {
-        probeInp = await ensureUploadInput();
-      } catch (errStep) {
-        const msgStep = String(errStep && errStep.message ? errStep.message : errStep);
-        if (!msgStep.startsWith("UPLOAD_ERROR:Could not mount compatible")) throw errStep;
-        const dzStep = await tryDropzoneAndPaste(fileIdx, filePaths[fileIdx], expectedSoFar, settledCount);
-        if (!dzStep.ok) {
-          throw new Error(msgStep + " [dropzone=" + JSON.stringify(dzStep.info || {}) + "]");
-        }
-        settledCount = Number((dzStep.state && dzStep.state.count) || Math.max(settledCount + 1, fileIdx + 1));
-        continue;
-      }
-    }
-    await page.setInputFiles('input[type="file"][data-agy-idx="0"]', [filePaths[fileIdx]]);
-    await page.keyboard.press("Escape").catch(() => {});
-
-    const targetCount = Math.max(settledCount + 1, fileIdx + 1);
-    const deadline = Date.now() + Math.max(5, Number(UPLOAD_TIMEOUT_S) || 30) * 1000;
-    const res = await waitUploadChipSettle(expectedSoFar, targetCount, deadline);
-    if (!res.settled) {
-      const diag = [
-        `path=${res.state.urlPath || "/"}`,
-        `accept=${JSON.stringify(probeInp.selectedAccept || "")}`,
-        `multiple=${Boolean(probeInp.selectedMultiple)}`,
-        `file_index=${fileIdx + 1}/${filePaths.length}`,
-        `candidates=${probeInp.count || 0}`,
-        `menu_clicked=${menuClicked}`,
-        `preview_count=${res.state.count || 0}`,
-        `spinner_count=${res.state.visSpins || 0}`,
-      ];
-      if (DEBUG_UPLOAD && res.state.errorText) {
-        diag.push(`alert=${JSON.stringify(res.state.errorText)}`);
-      }
-      const prefix = res.stalled ? "upload_stall: " : "";
-      throw new Error(
-        `UPLOAD_ERROR:${prefix}Timed out waiting for uploader-file-preview chip to settle (${diag.join(", ")}). The task was not submitted.`
-      );
-    }
-    settledCount = Number(res.state.count || targetCount);
-  }
-}
-
-async function insertAndSend(page, text) {
-  const canary = "<!-- AGY_EOF_" + Math.random().toString(16).slice(2, 10) + Date.now().toString(16).slice(-4) + " -->";
-  const payload = text ? (String(text).trimEnd().endsWith(canary) ? String(text) : String(text) + "\n\n" + canary) : canary;
-  const insRes = await page.evaluate(
-    ({ fnSrc, selectors, txt }) => {
-      const fn = eval("(" + fnSrc + ")");
-      return fn({ selectors, text: txt });
-    },
-    { fnSrc: INSERT_JS_SRC, selectors: EDITOR_SELECTORS, txt: payload }
-  );
-  const pastedText = insRes && typeof insRes.text === "string" ? insRes.text : "";
-  if (!insRes || !insRes.ok || !pastedText.trimEnd().endsWith(canary)) {
-    await page.evaluate(({ selectors }) => {
-      const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || []);
-      for (const s of ordered) {
-        const el = document.querySelector(s);
-        if (!el) continue;
-        el.focus();
-        if (el.tagName && el.tagName.toLowerCase() === "textarea") {
-          el.value = "";
-        } else {
-          el.textContent = "";
-        }
-        break;
-      }
-    }, { selectors: EDITOR_SELECTORS }).catch(() => {});
-    const encoder = new TextEncoder();
-    let chunk = "";
-    let chunkBytes = 0;
-    for (const ch of payload) {
-      const cb = encoder.encode(ch).length;
-      if (chunk && chunkBytes + cb > 16384) {
-        await page.keyboard.insertText(chunk);
-        chunk = ch;
-        chunkBytes = cb;
-      } else {
-        chunk += ch;
-        chunkBytes += cb;
-      }
-    }
-    if (chunk) {
-      await page.keyboard.insertText(chunk);
-    }
-    const readBack = await page.evaluate(({ selectors }) => {
-      const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || []);
-      for (const s of ordered) {
-        const el = document.querySelector(s);
-        if (!el) continue;
-        if (el.tagName && el.tagName.toLowerCase() === "textarea") return el.value || "";
-        return el.innerText !== undefined ? el.innerText : (el.textContent || "");
-      }
-      return "";
-    }, { selectors: EDITOR_SELECTORS });
-    if (!String(readBack || "").trimEnd().endsWith(canary)) {
-      throw new Error("Prompt injection truncated or missing EOF canary (" + canary + "); refusing to click Send.");
-    }
-  }
-  try {
-    await page.waitForFunction(
-      ({ domSrc }) => {
-        const domMod = eval("(" + domSrc + ")")();
-        return Boolean(domMod.findSendButton());
-      },
-      { domSrc: COMPOSER_DOM_JS_SRC },
-      { timeout: 800, polling: 30 }
-    );
-  } catch (_e) {}
-  const initialCount = await page.evaluate(() => document.querySelectorAll("model-response").length);
-  await page.evaluate(
-    ({ fnSrc, selectors }) => {
-      const fn = eval("(" + fnSrc + ")");
-      return fn({ selectors });
-    },
-    { fnSrc: TAG_BASELINE_TURNS_JS_SRC, selectors: RESPONSE_SELECTORS }
-  ).catch(() => {});
-  const clicked = await page.evaluate(
-    ({ domSrc }) => {
-      const domMod = eval("(" + domSrc + ")")();
-      return domMod.clickSendButton();
-    },
-    { domSrc: COMPOSER_DOM_JS_SRC }
-  );
-  if (!clicked) {
-    const canEnter = await page.evaluate(
-      ({ domSrc }) => {
-        const domMod = eval("(" + domSrc + ")")();
-        return domMod.canDispatchEnter();
-      },
-      { domSrc: COMPOSER_DOM_JS_SRC }
-    );
-    if (canEnter) {
-      await page.keyboard.press("Enter");
-    }
-  }
-  return initialCount;
-}
-
-async function saveGeneratedAssets(page, minIndex, outDir) {
-  if (!outDir) return [];
-  const imgs = await page.evaluate((idx) => {
-    const nodes = document.querySelectorAll("model-response");
-    if (!nodes || nodes.length <= idx) return [];
-    const latest = nodes[nodes.length - 1];
-    const found = [];
-    const seen = new Set();
-    for (const img of latest.querySelectorAll("img")) {
-      const src = img.currentSrc || img.src || "";
-      if (!src || seen.has(src)) continue;
-      const w = img.naturalWidth || img.getBoundingClientRect().width || 0;
-      const h = img.naturalHeight || img.getBoundingClientRect().height || 0;
-      if (w < 150 || h < 100) continue;
-      seen.add(src);
-      found.push({ src, alt: img.alt || "", w, h });
-    }
-    return found;
-  }, minIndex);
-
-  if (!imgs.length) return [];
-  fs.mkdirSync(outDir, { recursive: true });
-  const saved = [];
-  for (let i = 0; i < imgs.length; i++) {
-    const item = imgs[i];
-    const num = String(i + 1).padStart(2, "0");
-    let ext = ".png";
-    if (item.src.startsWith("data:image/jpeg")) ext = ".jpg";
-    else if (item.src.startsWith("data:image/webp")) ext = ".webp";
-    const dest = path.join(outDir, `gemini_asset_${num}${ext}`);
-    try {
-      if (item.src.startsWith("data:image/")) {
-        const b64 = item.src.split(",")[1] || "";
-        fs.writeFileSync(dest, Buffer.from(b64, "base64"));
-        saved.push(dest);
-      } else {
-        let fetched = false;
-        if (!item.src.startsWith("blob:")) {
-          try {
-            const resp = await page.fetch(item.src, { saveAs: dest, timeout: 25000 });
-            if (resp && resp.ok && fs.existsSync(dest) && fs.statSync(dest).size > 200) {
-              saved.push(dest);
-              fetched = true;
-            }
-          } catch (_e) {}
-        }
-        if (!fetched && item.src.startsWith("blob:")) {
-          try {
-            const cUrl = await page.evaluate((u) => {
-              const im = Array.from(document.querySelectorAll("model-response img")).find((x) => (x.currentSrc || x.src || "") === u);
-              if (!im || !im.naturalWidth || !im.naturalHeight) return "";
-              const c = document.createElement("canvas");
-              c.width = im.naturalWidth;
-              c.height = im.naturalHeight;
-              c.getContext("2d").drawImage(im, 0, 0);
-              return c.toDataURL("image/png");
-            }, item.src);
-            if (cUrl && cUrl.includes(",")) {
-              fs.writeFileSync(dest, Buffer.from(cUrl.split(",")[1], "base64"));
-              if (fs.statSync(dest).size > 200) {
-                saved.push(dest);
-                fetched = true;
-              }
-            }
-          } catch (_eCanvas) {}
-        }
-        if (!fetched) {
-          try {
-            const dlBtn = await page.evaluate(() => Boolean(document.querySelector('model-response button[aria-label="Download full size image"]')));
-            if (dlBtn && i === 0) {
-              const dlPromise = page.waitForEvent("download", { timeout: 20000 });
-              await page.click('model-response button[aria-label="Download full size image"]', { label: "Download full size generated image" });
-              const dl = await dlPromise;
-              await dl.saveAs(dest);
-              if (fs.existsSync(dest) && fs.statSync(dest).size > 200) {
-                saved.push(dest);
-                fetched = true;
-              }
-            }
-          } catch (_eDl) {}
-        }
-        if (!fetched) {
-          const dataUrl = await page.evaluate(async (u) => {
-            try {
-              const r = await fetch(u, u.startsWith("blob:") ? {} : { credentials: "include" });
-              if (!r.ok) return "";
-              const blob = await r.blob();
-              return await new Promise((resolve) => {
-                const fr = new FileReader();
-                fr.onloadend = () => resolve(typeof fr.result === "string" ? fr.result : "");
-                fr.readAsDataURL(blob);
-              });
-            } catch (_e) {
-              return "";
-            }
-          }, item.src);
-          if (dataUrl && dataUrl.includes(",")) {
-            const b64 = dataUrl.split(",")[1];
-            fs.writeFileSync(dest, Buffer.from(b64, "base64"));
-            if (fs.statSync(dest).size > 200) saved.push(dest);
-          }
-        }
-      }
-    } catch (_err) {}
-  }
-  return saved;
-}
-
-async function gotoGemini(page, url) {
-  try {
-    await page.goto(url, { waitUntil: "commit", timeout: 45000 });
-  } catch (err) {
-    const msg = String(err && err.message ? err.message : err);
-    if (!msg.includes("navigation committed")) {
-      throw err;
-    }
-  }
-}
-
-async function waitResponseEventDriven(page, initialCount, tid, deadline, firstTokenDeadline, hasFallback, toolMode) {
-  await page.evaluate(
-    ({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode, settleJsSrc, domJsSrc, findTurnJsSrc }) => {
-      if (window.__agyWaitState && typeof window.__agyWaitState.cleanup === "function") {
-        window.__agyWaitState.cleanup();
-      }
-      const settleMod = eval("(" + settleJsSrc + ")")();
-      const domMod = eval("(" + domJsSrc + ")")();
-      const findTurnFn = eval("(" + findTurnJsSrc + ")");
-      const tracker = settleMod.createStreamSettleTracker({
-        baselineCount: minIdx,
-        minStableHits: 3,
-        minStableSpanMs: 2000,
-      });
-      const headerRe = new RegExp("(?:^|\\n)(?:#\\s*)?Result:\\s*" + taskId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:\\s|\\n|$)");
-      const firstTokElapsedDeadline = Date.now() + Math.max(5000, firstTokRemainingMs);
-      const state = {
-        result: null,
-        notify: null,
-        lastSig: "",
-        lastLen: 0,
-        lastImgCnt: 0,
-        lastGrowthAt: 0,
-        graceEntered: false,
-        graceStopGoneAt: 0,
-        lastChangedAt: Date.now(),
-        lastProbe: {},
-        debounceTimer: null,
-        heartbeat: null,
-        obs: null,
-        obsRoot: null,
-        sample: null,
-        cleanup: () => {
-          if (state.debounceTimer) clearTimeout(state.debounceTimer);
-          if (state.heartbeat) clearInterval(state.heartbeat);
-          if (state.obs) state.obs.disconnect();
-          state.debounceTimer = null;
-          state.heartbeat = null;
-          state.obs = null;
-          state.obsRoot = null;
-        },
-      };
-
-      const sample = () => {
-        const nodes = document.querySelectorAll("model-response");
-        const stopActive = Boolean(domMod.isStopActive());
-        const spinners = Array.from(document.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner'));
-        const hasSpinner = spinners.some((sp) => {
-          const r = sp.getBoundingClientRect();
-          const s = getComputedStyle(sp);
-          return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
-        });
-        const activeTurn = findTurnFn({ selectors: ["model-response"] });
-        const hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== "no_baseline");
-        const latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > minIdx ? nodes[nodes.length - 1] : null);
-        const activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1;
-        const effCount = latest ? Math.max(nodes.length, minIdx + 1) : nodes.length;
-        let err = false;
-        let len = 0;
-        let imgCnt = 0;
-        let svgCnt = 0;
-        let sig = "";
-        let unclosedFence = false;
-        let hasHeader = false;
-        let hasActions = false;
-        if (latest) {
-          const text = settleMod.extractCleanResponseText(latest);
-          const t = (latest.innerText || latest.textContent || "").trim();
-          len = text.length;
-          unclosedFence = settleMod.hasUnclosedCodeFence(text);
-          imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length;
-          svgCnt = Array.from(latest.querySelectorAll("svg[viewBox]")).filter(
-            (sv) => !sv.closest("button, mat-icon, model-thoughts, .thoughts-container")
-          ).length;
-          sig = len + ":" + imgCnt + ":" + svgCnt + ":" + text.slice(0, 64) + ":" + text.slice(-80);
-          hasHeader = text.includes("# Result: " + taskId) || headerRe.test(text);
-          const actBtns = Array.from(
-            latest.querySelectorAll(
-              'button[aria-label*="Copy" i], button[aria-label*="复制"], button[data-test-id="copy-button"], message-actions button, .response-footer button'
-            )
-          );
-          hasActions = actBtns.some((b) => {
-            const r = b.getBoundingClientRect();
-            const s = getComputedStyle(b);
-            return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
-          });
-          const low = t.toLowerCase();
-          if (
-            t.length < 280 &&
-            (low.includes("sorry, something went wrong") ||
-              low.includes("something went wrong") ||
-              low.includes("i encountered an error doing what you asked") ||
-              low.includes("could you try again") ||
-              low.includes("i'm having a hard time fulfilling your request"))
-          ) {
-            err = true;
-          }
-        }
-        const alerts = Array.from(document.querySelectorAll('[role="alert"], .error-message'));
-        for (const a of alerts) {
-          const r = a.getBoundingClientRect();
-          const at = (a.innerText || "").toLowerCase();
-          if (r.width > 0 && at.length < 280 && (at.includes("something went wrong") || at.includes("encountered an error") || at.includes("hard time fulfilling"))) err = true;
-        }
-        return { count: effCount, activeIdx, stopActive, err, len, imgCnt, svgCnt, sig, unclosedFence, hasHeader, hasSpinner, hasActions };
-      };
-      state.sample = sample;
-
-      const finish = (payload) => {
-        if (state.result) return;
-        state.result = payload;
-        state.cleanup();
-        if (typeof state.notify === "function") {
-          const cb = state.notify;
-          state.notify = null;
-          cb(payload);
-        }
-      };
-
-      const resolveObsRoot = () =>
-        document.querySelector(".conversation-container, infinite-scroller, main") || document.body;
-
-      const attachObs = () => {
-        if (state.obs) state.obs.disconnect();
-        if (!state.obsRoot || !state.obsRoot.isConnected) {
-          state.obsRoot = resolveObsRoot();
-        }
-        if (state.obsRoot) {
-          state.obs = new MutationObserver(schedule);
-          state.obs.observe(state.obsRoot, { childList: true, subtree: true, characterData: true, attributes: false });
-        }
-      };
-
-      const evaluateNow = () => {
-        if (state.result) return;
-        if (!state.obsRoot || !state.obsRoot.isConnected) {
-          attachObs();
-        }
-        const p = sample();
-        state.lastProbe = p;
-        const now = Date.now();
-        if (p.err) {
-          finish({ status: "upstream_error", probe: p });
-          return;
-        }
-        if (p.sig !== state.lastSig) {
-          state.lastSig = p.sig;
-          state.lastChangedAt = now;
-        }
-        const quietMs = now - state.lastChangedAt;
-        const snap = tracker.update({
-          count: p.count,
-          stopActive: p.stopActive,
-          hasSpinner: p.hasSpinner,
-          imgCnt: p.imgCnt,
-          svgCnt: p.svgCnt,
-          len: p.len,
-          sig: p.sig,
-          unclosedFence: p.unclosedFence,
-          now,
-          requireImg: tMode === "create_image",
-        });
-        state.lastLen = tracker.maxLen;
-        state.lastImgCnt = tracker.maxImgCnt;
-        state.lastGrowthAt = tracker.lastGrowthAt;
-        state.graceEntered = tracker.graceEntered;
-        state.graceStopGoneAt = tracker.graceStopGoneAt;
-        if (canFallback && p.count <= minIdx && now >= firstTokElapsedDeadline) {
-          finish({ status: "first_token_stall", probe: p });
-          return;
-        }
-        if (snap.settled) {
-          finish({
-            status: "done",
-            reason: p.hasActions ? "action_bar" : "stream_settle",
-            quiescenceRecovered: false,
-            possibleTruncation: Boolean(snap.possibleTruncation),
-            stallRecovered: Number(snap.stallRecovered || 0),
-            probe: p,
-          });
-          return;
-        }
-        if (p.count > minIdx && !p.hasSpinner && snap.hasContent && (p.hasHeader || p.len >= 80)) {
-          const fallbackQuietMs = p.hasHeader ? 5000 : 10000;
-          if (quietMs >= fallbackQuietMs) {
-            finish({
-              status: "done",
-              reason: "quiescence",
-              quiescenceRecovered: true,
-              possibleTruncation: Boolean(tracker.possibleTruncation),
-              stallRecovered: Number(tracker.stallRecovered || 0),
-              probe: p,
-            });
-            return;
-          }
-        }
-      };
-
-      const schedule = () => {
-        if (state.result) return;
-        if (state.debounceTimer) clearTimeout(state.debounceTimer);
-        state.debounceTimer = setTimeout(evaluateNow, 100);
-      };
-
-      attachObs();
-      state.heartbeat = setInterval(evaluateNow, 250);
-      window.__agyWaitState = state;
-      evaluateNow();
-    },
-    {
-      minIdx: initialCount,
-      tid,
-      firstTokRemainingMs: Math.max(1000, firstTokenDeadline - Date.now()),
-      canFallback: hasFallback,
-      tMode: toolMode,
-      settleJsSrc: STREAM_SETTLE_JS_SRC,
-      domJsSrc: COMPOSER_DOM_JS_SRC,
-      findTurnJsSrc: FIND_ACTIVE_TURN_JS_SRC,
-    }
-  );
-
-  const envGraceRaw =
-    typeof process !== "undefined" && process.env && process.env.AGY_BRIDGE_STREAM_GRACE_SECONDS
-      ? String(process.env.AGY_BRIDGE_STREAM_GRACE_SECONDS).trim()
-      : "";
-  let graceCapMs = Math.min(360, Math.max(120, TIMEOUT_S)) * 1000;
-  if (envGraceRaw) {
-    const parsedGrace = Number(envGraceRaw);
-    if (Number.isFinite(parsedGrace) && parsedGrace >= 0) {
-      graceCapMs = Math.min(720, Math.floor(parsedGrace)) * 1000;
-    }
-  }
-  const forceGraceRaw =
-    typeof process !== "undefined" && process.env && process.env.AGY_BRIDGE_FORCE_STREAM_GRACE
-      ? String(process.env.AGY_BRIDGE_FORCE_STREAM_GRACE).trim().toLowerCase()
-      : "";
-  const forceGrace = ["1", "true", "yes", "on"].includes(forceGraceRaw);
-  const graceEligible = TIMEOUT_S >= 30 || forceGrace;
-  if (!graceEligible) graceCapMs = 0;
-  const hardDeadline = deadline + graceCapMs;
-  const streamIdleMs = 60000;
-
-  let waitRes = null;
-  let effectiveDeadline = deadline;
-  while (Date.now() < effectiveDeadline) {
-    const sliceMs = Math.min(8000, Math.max(50, effectiveDeadline - Date.now()));
-    const step = await page.evaluate(
-      ({ maxSliceMs }) =>
-        new Promise((resolve) => {
-          const s = window.__agyWaitState;
-          if (!s) return resolve({ status: "timeout", probe: {} });
-          if (s.result) return resolve(s.result);
-          const t = setTimeout(() => {
-            if (s.notify === done) s.notify = null;
-            const p = s.lastProbe || {};
-            resolve({
-              pending: true,
-              probe: p,
-              stopActive: Boolean(p.stopActive),
-              hasSpinner: Boolean(p.hasSpinner),
-              lastGrowthAt: s.lastGrowthAt || 0,
-              graceEntered: Boolean(s.graceEntered),
-              graceStopGoneAt: s.graceStopGoneAt || 0,
-            });
-          }, maxSliceMs);
-          const done = (payload) => {
-            clearTimeout(t);
-            resolve(payload);
-          };
-          s.notify = done;
-        }),
-      { maxSliceMs: sliceMs }
-    );
-    if (step && !step.pending) {
-      waitRes = step;
-      break;
-    }
-    const now = Date.now();
-    if (now >= deadline && graceEligible && graceCapMs > 0 && now < hardDeadline) {
-      const p = (step && step.probe) || {};
-      const lastGrowthAt = Number((step && step.lastGrowthAt) || 0);
-      const hasContent =
-        toolMode === "create_image" ? Number(p.imgCnt || 0) > 0 : Number(p.len || 0) > 0 || Number(p.imgCnt || 0) > 0;
-      const recentlyGrew = lastGrowthAt > 0 && now - lastGrowthAt <= streamIdleMs;
-      const stopActive = Boolean((step && step.stopActive) || p.stopActive);
-      const hasSpinner = Boolean((step && step.hasSpinner) || p.hasSpinner);
-      const settlingFromGrace =
-        Boolean(step && step.graceEntered) && (!step.graceStopGoneAt || now - step.graceStopGoneAt <= 15000);
-      if (hasContent && recentlyGrew && (stopActive || hasSpinner || settlingFromGrace)) {
-        effectiveDeadline = Math.min(hardDeadline, now + 8000);
-      }
-    }
-  }
-
-  if (!waitRes) {
-    waitRes = await page.evaluate(() => {
-      const s = window.__agyWaitState;
-      if (s && s.result) return s.result;
-      const p = s && typeof s.sample === "function" ? s.sample() : {};
-      const quietMs = s ? Date.now() - s.lastChangedAt : 0;
-      if (s && p.count > 0 && p.hasHeader && !p.stopActive && !p.hasSpinner && quietMs >= 3000) {
-        return { status: "done", reason: "deadline_header_quiescent", quiescenceRecovered: true, probe: p };
-      }
-      return { status: p.stopActive ? "mid_stream_timeout" : "timeout", probe: p };
-    }).catch(() => ({ status: "timeout", probe: {} }));
-  }
-
-  await page.evaluate(() => {
-    if (window.__agyWaitState && typeof window.__agyWaitState.cleanup === "function") {
-      window.__agyWaitState.cleanup();
-    }
-    window.__agyWaitState = null;
-  }).catch(() => {});
-  return waitRes || { status: "timeout", probe: {} };
-}
-
-const started = Date.now();
-let task = null;
+    cfg_defs = "\n".join([
+        'const fs = await import("node:fs"); const path = await import("node:path");',
+        f"const GEMINI_URL = {json.dumps(gemini_url)}, TASK_ID = {json.dumps(task_id)}, TASK_TEXT = {json.dumps(task_text)}, ATTACHMENTS = {json.dumps(list(attachments))};",
+        f"const ASSETS_OUT_DIR = {json.dumps(assets_out_dir)}, CANDIDATES = {json.dumps(candidates)}, THINKING = {json.dumps(thinking)}, TOOL_MODE = {json.dumps(tool_mode or '')};",
+        f"const TIMEOUT_S = {int(max(15, int(timeout)))}, UPLOAD_TIMEOUT_S = {float(max(5.0, float(upload_timeout)))}, UPLOAD_STALL_FAST_FAIL_S = {float(resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s))}, DEBUG_UPLOAD = {'true' if debug_upload else 'false'};",
+        'const RESULT_PREFIX = "AGY_RELAY_RESULT_JSON:";',
+        _build_ego_shared_js_defs(),
+        _EGO_GEMINI_CORE_JS,
+    ])
+    runner = r"""
+function emit(payload) { console.log(RESULT_PREFIX + JSON.stringify(payload)); }
+const started = Date.now(); let task = null;
 try {
   task = await taskSpace("agy-bridge relay " + TASK_ID);
-  const tOpenEnd = Date.now();
-  const page = task.page("p1");
-  const tGotoStart = Date.now();
+  const tOpenEnd = Date.now(), page = task.page("p1"), tGotoStart = Date.now();
   await gotoGemini(page, GEMINI_URL);
-  const tGotoEnd = Date.now();
-  const r0 = await waitReady(page, 45000);
-  const tReadyEnd = Date.now();
-  if (!r0.ok) {
-    const isAuth = ["redirect:", "auth_gate:", "signin_required"].some((k) => r0.reason.includes(k));
-    emit({ ok: false, auth_error: isAuth, error: r0.reason });
-  } else {
-    let idx = 0;
-    let finalResult = null;
-    let lastErr = "";
-    let cachedState = null;
+  const tGotoEnd = Date.now(), r0 = await waitReady(page, 45000), tReadyEnd = Date.now();
+  if (!r0.ok) emit({ ok: false, auth_error: ["redirect:", "auth_gate:", "signin_required"].some((k) => r0.reason.includes(k)), error: r0.reason });
+  else {
+    let idx = 0, finalResult = null, lastErr = "", cachedState = null;
     while (idx < CANDIDATES.length) {
       if (idx > 0) {
-        await gotoGemini(page, GEMINI_URL);
-        const rNext = await waitReady(page, 45000);
-        if (!rNext.ok) {
-          const isAuth = ["redirect:", "auth_gate:", "signin_required"].some((k) => rNext.reason.includes(k));
-          emit({ ok: false, auth_error: isAuth, error: rNext.reason });
-          finalResult = null;
-          break;
-        }
+        await gotoGemini(page, GEMINI_URL); const rNext = await waitReady(page, 45000);
+        if (!rNext.ok) { emit({ ok: false, auth_error: ["redirect:", "auth_gate:", "signin_required"].some((k) => rNext.reason.includes(k)), error: rNext.reason }); finalResult = null; break; }
         cachedState = null;
       }
-      const tModelStart = Date.now();
-      const { pickedIdx, pickedName, skipped, pickerItemsSeen, modelSelectAttempts } = await selectModel(page, CANDIDATES.slice(idx), THINKING, cachedState);
-      const tModelEnd = Date.now();
+      const tModelStart = Date.now(), { pickedIdx, pickedName, skipped, pickerItemsSeen, modelSelectAttempts } = await selectModel(page, CANDIDATES.slice(idx), THINKING, cachedState), tModelEnd = Date.now();
       cachedState = { model: pickedName, thinking: THINKING };
-      const actualIdx = idx + pickedIdx;
-      const fallbackUsed = actualIdx > 0 || pickedName.toLowerCase() !== CANDIDATES[0].toLowerCase();
+      const actualIdx = idx + pickedIdx, fallbackUsed = actualIdx > 0 || pickedName.toLowerCase() !== CANDIDATES[0].toLowerCase();
       if (TOOL_MODE) await enableToolMode(page, TOOL_MODE);
-      const tUploadStart = Date.now();
-      if (ATTACHMENTS.length) await uploadAttachments(page, ATTACHMENTS);
-      const tUploadEnd = Date.now();
-      const tSendStart = Date.now();
-      const initialCount = await insertAndSend(page, TASK_TEXT);
-      // Keep direct single-arg probe signature verification intact for unit contract checks:
+      const tUploadStart = Date.now(); if (ATTACHMENTS.length) await uploadAttachments(page, ATTACHMENTS, UPLOAD_TIMEOUT_S, DEBUG_UPLOAD, UPLOAD_STALL_FAST_FAIL_S, "ego_", "mount");
+      const tUploadEnd = Date.now(), initialCount = await insertAndSend(page, TASK_TEXT);
       await page.evaluate(({ minIdx, tid }) => ({ minIdx, tid }), { minIdx: initialCount, tid: TASK_ID }).catch(() => {});
-      const tSendEnd = Date.now();
-
-      const attemptStart = Date.now();
-      const deadline = attemptStart + TIMEOUT_S * 1000;
-      const hasFallback = actualIdx + 1 < CANDIDATES.length;
+      const tSendEnd = Date.now(), attemptStart = Date.now(), deadline = attemptStart + TIMEOUT_S * 1000, hasFallback = actualIdx + 1 < CANDIDATES.length;
       const isSlowTier = /xhigh/i.test(THINKING || "") || /neon/i.test(pickedName || CANDIDATES[0] || "");
-      const firstTokenLimitMs = isSlowTier
-        ? Math.max(150000, Math.floor(TIMEOUT_S * 600))
-        : Math.min(60000, Math.floor(TIMEOUT_S * 450));
-      const firstTokenDeadline = attemptStart + firstTokenLimitMs;
-
-      const waitOut = await waitResponseEventDriven(
-        page,
-        initialCount,
-        TASK_ID,
-        deadline,
-        firstTokenDeadline,
-        hasFallback,
-        TOOL_MODE
-      );
-      const tLlmEnd = Date.now();
-
-      let upstreamError = waitOut.status === "upstream_error" || waitOut.status === "first_token_stall";
-      const midStreamTimeout = waitOut.status === "mid_stream_timeout" || waitOut.status === "timeout";
-      const quiescenceRecovered = Boolean(waitOut.quiescenceRecovered);
-
-      if (waitOut.status === "upstream_error") {
-        lastErr = "Upstream Gemini error on model " + pickedName;
-      } else if (waitOut.status === "first_token_stall") {
-        await page.evaluate(
-          ({ domSrc }) => {
-            const domMod = eval("(" + domSrc + ")")();
-            domMod.clickStopButton();
-          },
-          { domSrc: COMPOSER_DOM_JS_SRC }
-        );
-        lastErr = "First-token stall on model " + pickedName + ", cascading to fallback";
+      const firstTokenLimitMs = isSlowTier ? Math.max(150000, Math.floor(TIMEOUT_S * 600)) : Math.min(60000, Math.floor(TIMEOUT_S * 450));
+      const waitOut = await waitResponseEventDriven(page, initialCount, TASK_ID, deadline, attemptStart + firstTokenLimitMs, hasFallback, TOOL_MODE, TIMEOUT_S, true), tLlmEnd = Date.now();
+      if (waitOut.status === "upstream_error" || waitOut.status === "first_token_stall") {
+        if (waitOut.status === "first_token_stall") { await page.evaluate(({ domSrc }) => eval("(" + domSrc + ")")().clickStopButton(), { domSrc: COMPOSER_DOM_JS_SRC }); lastErr = "First-token stall on model " + pickedName + ", cascading to fallback"; }
+        else lastErr = "Upstream Gemini error on model " + pickedName;
+        idx = actualIdx + 1; continue;
       }
-
-      if (upstreamError) {
-        idx = actualIdx + 1;
-        continue;
+      if (waitOut.status === "mid_stream_timeout" || waitOut.status === "timeout") {
+        let partialMd = "", chatUrl = "";
+        try { partialMd = await page.evaluate(({ fnSrc, selectors, minIdx }) => (eval("(" + fnSrc + ")")({ selectors, minIndex: minIdx }) || "").trim(), { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: initialCount }); } catch (_e) {}
+        try { chatUrl = await Promise.resolve(page.url()).catch(() => ""); } catch (_e) {}
+        const errPrefix = waitOut.status === "mid_stream_timeout" ? `Timed out mid-stream while Gemini was still generating (${TASK_ID}). ` : (partialMd ? `Timed out before Gemini response settled (${TASK_ID}). ` : `Timed out waiting for Gemini response via ego-browser (${TASK_ID}). `);
+        emit({ ok: false, auth_error: false, timeout_error: true, partial_md: partialMd, partial_chars: partialMd.length, chat_url: chatUrl, error: `${errPrefix}Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=${chatUrl || "<unavailable>"}. If Web Gemini finished in Chrome, recover without rerunning via \`agy-bridge pull-doc --task-id ${TASK_ID} --latest --collect\` or Copy + \`agy-bridge submit --task-id ${TASK_ID} --clipboard && agy-bridge collect --task-id ${TASK_ID}\`.` });
+        finalResult = null; break;
       }
-      if (midStreamTimeout) {
-        let partialMd = "";
-        try {
-          partialMd = await page.evaluate(
-            ({ fnSrc, selectors, minIdx }) => {
-              const fn = eval("(" + fnSrc + ")");
-              return (fn({ selectors, minIndex: minIdx }) || "").trim();
-            },
-            { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: initialCount }
-          );
-        } catch (_e) {}
-        let chatUrl = "";
-        try {
-          chatUrl = await Promise.resolve(page.url()).catch(() => "");
-        } catch (_e) {}
-        const errPrefix =
-          waitOut.status === "mid_stream_timeout"
-            ? "Timed out mid-stream while Gemini was still generating (" + TASK_ID + "). "
-            : partialMd
-              ? "Timed out before Gemini response settled (" + TASK_ID + "). "
-              : "Timed out waiting for Gemini response via ego-browser (" + TASK_ID + "). ";
-        emit({
-          ok: false,
-          auth_error: false,
-          timeout_error: true,
-          partial_md: partialMd,
-          partial_chars: partialMd.length,
-          chat_url: chatUrl,
-          error:
-            errPrefix +
-            "Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=" +
-            (chatUrl || "<unavailable>") +
-            ". If Web Gemini finished in Chrome, recover without rerunning via `agy-bridge pull-doc --task-id " +
-            TASK_ID +
-            " --latest --collect` or Copy + `agy-bridge submit --task-id " +
-            TASK_ID +
-            " --clipboard && agy-bridge collect --task-id " +
-            TASK_ID +
-            "`.",
-        });
-        finalResult = null;
-        break;
-      }
-
-      const extractMinIdx = (waitOut.probe && typeof waitOut.probe.activeIdx === "number" && waitOut.probe.activeIdx >= 0) ? waitOut.probe.activeIdx : initialCount;
-      const tExtractStart = Date.now();
-      const resultMd = await page.evaluate(
-        ({ fnSrc, selectors, minIdx }) => {
-          const fn = eval("(" + fnSrc + ")");
-          return (fn({ selectors, minIndex: minIdx }) || "").trim();
-        },
-        { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: extractMinIdx }
-      );
-      const savedAssets = await saveGeneratedAssets(page, extractMinIdx, ASSETS_OUT_DIR);
-      const tExtractEnd = Date.now();
+      const extractMinIdx = (waitOut.probe && typeof waitOut.probe.activeIdx === "number" && waitOut.probe.activeIdx >= 0) ? waitOut.probe.activeIdx : initialCount, tExtractStart = Date.now();
+      const resultMd = await page.evaluate(({ fnSrc, selectors, minIdx }) => (eval("(" + fnSrc + ")")({ selectors, minIndex: minIdx }) || "").trim(), { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: extractMinIdx });
+      const savedAssets = await saveGeneratedAssets(page, extractMinIdx, ASSETS_OUT_DIR), tExtractEnd = Date.now();
       if (!resultMd && !savedAssets.length) {
-        let chatUrl = "";
-        try {
-          chatUrl = await Promise.resolve(page.url()).catch(() => "");
-        } catch (_e) {}
-        emit({
-          ok: false,
-          auth_error: false,
-          timeout_error: true,
-          partial_md: "",
-          partial_chars: 0,
-          chat_url: chatUrl,
-          error:
-            "Timed out waiting for Gemini response via ego-browser (" +
-            TASK_ID +
-            "). Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=" +
-            (chatUrl || "<unavailable>") +
-            ". Recover via `agy-bridge pull-doc --task-id " +
-            TASK_ID +
-            " --latest --collect` or `agy-bridge submit --task-id " +
-            TASK_ID +
-            " --clipboard && agy-bridge collect --task-id " +
-            TASK_ID +
-            "`.",
-        });
-        finalResult = null;
-        break;
+        let chatUrl = ""; try { chatUrl = await Promise.resolve(page.url()).catch(() => ""); } catch (_e) {}
+        emit({ ok: false, auth_error: false, timeout_error: true, partial_md: "", partial_chars: 0, chat_url: chatUrl, error: `Timed out waiting for Gemini response via ego-browser (${TASK_ID}). Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=${chatUrl || "<unavailable>"}. Recover via \`agy-bridge pull-doc --task-id ${TASK_ID} --latest --collect\` or \`agy-bridge submit --task-id ${TASK_ID} --clipboard && agy-bridge collect --task-id ${TASK_ID}\`.` });
+        finalResult = null; break;
       }
       finalResult = {
-        ok: true,
-        result_md: resultMd || ("# Result: " + TASK_ID + "\n\nGenerated " + savedAssets.length + " visual asset(s).\n"),
-        selected_model: pickedName,
-        fallback_used: fallbackUsed,
-        model_skipped: Boolean(skipped),
-        wait_reason: String(waitOut.reason || ""),
-        recovered_on_quiescence: quiescenceRecovered,
-        possible_truncation: Boolean(waitOut.possibleTruncation),
-        stall_recovered: Number(waitOut.stallRecovered || 0),
+        ok: true, result_md: resultMd || ("# Result: " + TASK_ID + "\n\nGenerated " + savedAssets.length + " visual asset(s).\n"),
+        selected_model: pickedName, fallback_used: fallbackUsed, model_skipped: Boolean(skipped),
+        wait_reason: String(waitOut.reason || ""), recovered_on_quiescence: Boolean(waitOut.quiescenceRecovered),
+        possible_truncation: Boolean(waitOut.possibleTruncation), stall_recovered: Number(waitOut.stallRecovered || 0),
         latency_s: Math.round(((Date.now() - started) / 1000) * 1000) / 1000,
-        timing_ms: {
-          task_open_ms: tOpenEnd - started,
-          goto_ms: tGotoEnd - tGotoStart,
-          ready_ms: tReadyEnd - tGotoEnd,
-          model_ms: tModelEnd - tModelStart,
-          upload_ms: tUploadEnd - tUploadStart,
-          send_ms: tSendEnd - tUploadEnd,
-          llm_and_wait_ms: tLlmEnd - attemptStart,
-          extract_ms: tExtractEnd - tExtractStart,
-          total_ms: tExtractEnd - started,
-        },
-        saved_assets: savedAssets,
-        chat_url: await page.url(),
+        timing_ms: { task_open_ms: tOpenEnd - started, goto_ms: tGotoEnd - tGotoStart, ready_ms: tReadyEnd - tGotoEnd, model_ms: tModelEnd - tModelStart, upload_ms: tUploadEnd - tUploadStart, send_ms: tSendEnd - tUploadEnd, llm_and_wait_ms: tLlmEnd - attemptStart, extract_ms: tExtractEnd - tExtractStart, total_ms: tExtractEnd - started },
+        saved_assets: savedAssets, chat_url: await page.url(),
       };
       if (Array.isArray(pickerItemsSeen) && pickerItemsSeen.length) finalResult.picker_items_seen = pickerItemsSeen;
       if (typeof modelSelectAttempts === "number" && modelSelectAttempts > 0) finalResult.model_select_attempts = modelSelectAttempts;
@@ -8419,55 +3916,14 @@ try {
   }
 } catch (err) {
   const msg = String(err && err.message ? err.message : err);
-  if (msg.startsWith("AUTH_ERROR:")) {
-    emit({ ok: false, auth_error: true, upload_error: false, error: msg.slice("AUTH_ERROR:".length) });
-  } else if (msg.startsWith("UPLOAD_ERROR:")) {
-    emit({ ok: false, auth_error: false, upload_error: true, error: msg.slice("UPLOAD_ERROR:".length) });
-  } else {
-    emit({ ok: false, auth_error: false, upload_error: false, error: msg });
-  }
+  if (msg.startsWith("AUTH_ERROR:")) emit({ ok: false, auth_error: true, upload_error: false, error: msg.slice("AUTH_ERROR:".length) });
+  else if (msg.startsWith("UPLOAD_ERROR:")) emit({ ok: false, auth_error: false, upload_error: true, error: msg.slice("UPLOAD_ERROR:".length) });
+  else emit({ ok: false, auth_error: false, upload_error: false, error: msg });
 } finally {
-  if (task) {
-    try {
-      await task.finish({ keep: [] });
-    } catch (_e) {}
-  }
+  if (task) { try { await task.finish({ keep: [] }); } catch (_e) {} }
 }
-"""
-    replacements = {
-        "__GEMINI_URL__": json.dumps(gemini_url),
-        "__TASK_ID__": json.dumps(task_id),
-        "__TASK_TEXT__": json.dumps(task_text),
-        "__ATTACHMENTS__": json.dumps(list(attachments)),
-        "__ASSETS_OUT_DIR__": json.dumps(assets_out_dir),
-        "__CANDIDATES__": json.dumps(candidates),
-        "__THINKING__": json.dumps(thinking),
-        "__TIMEOUT_S__": str(int(max(15, int(timeout)))),
-        "__RETRY_TIMEOUT_S__": str(suggested_retry_timeout(timeout)),
-        "__UPLOAD_TIMEOUT_S__": str(float(max(5.0, float(upload_timeout)))),
-        "__UPLOAD_STALL_FAST_FAIL_S__": str(float(resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s))),
-        "__DEBUG_UPLOAD__": "true" if debug_upload else "false",
-        "__TOOL_MODE__": json.dumps(tool_mode or ""),
-        "__ENABLE_DROPZONE_UPLOAD__": "true" if _dropzone_upload_enabled() else "false",
-        "__DROPZONE_MAX_BYTES__": str(DROPZONE_MAX_BYTES),
-        "__DROPZONE_CHUNK_B64_CHARS__": str(DROPZONE_CHUNK_B64_CHARS),
-        "__EXTRACT_JS_SRC__": json.dumps(EXTRACT_RESPONSE_MARKDOWN_JS.strip()),
-        "__STREAM_SETTLE_JS_SRC__": json.dumps(STREAM_SETTLE_TRACKER_JS.strip()),
-        "__COMPOSER_DOM_JS_SRC__": json.dumps(gemini_dom_js.COMPOSER_CONTROLS_JS.strip()),
-        "__DROPZONE_JS_SRC__": json.dumps(gemini_dom_js.DROPZONE_UPLOAD_JS.strip()),
-        "__TAG_BASELINE_TURNS_JS_SRC__": json.dumps(gemini_dom_js.TAG_BASELINE_TURNS_JS.strip()),
-        "__FIND_ACTIVE_TURN_JS_SRC__": json.dumps(gemini_dom_js.FIND_ACTIVE_TURN_JS.strip()),
-        "__INSERT_JS_SRC__": json.dumps(INSERT_TEXT_JS.strip()),
-        "__OPEN_MENU_JS_SRC__": json.dumps(OPEN_UPLOAD_MENU_JS.strip()),
-        "__CLICK_ITEM_JS_SRC__": json.dumps(CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip()),
-        "__SCORE_INPUT_JS_SRC__": json.dumps(SCORE_AND_MARK_FILE_INPUT_JS.strip()),
-        "__PROBE_UPLOAD_JS_SRC__": json.dumps(PROBE_UPLOAD_STATE_JS.strip()),
-        "__UPLOAD_PREVIEW_SELECTORS__": json.dumps(list(UPLOAD_PREVIEW_SELECTORS)),
-        "__UPLOAD_ERROR_SELECTORS__": json.dumps(list(UPLOAD_ERROR_SELECTORS)),
-    }
-    for key, val in replacements.items():
-        template = template.replace(key, val)
-    return template
+""".replace("__RETRY_TIMEOUT_S__", str(suggested_retry_timeout(timeout)))
+    return cfg_defs + runner
 
 
 def relay_via_ego_browser(
@@ -8487,156 +3943,51 @@ def relay_via_ego_browser(
     upload_stall_fast_fail_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Relay task_text + optional sanitized attachments via ego-browser (ego-lite) Node.js runtime."""
-    ego_bin = _resolve_ego_browser_bin()
-    if ego_bin is None:
-        raise WebRelayError(
-            "ego-browser binary is not installed or executable; check PATH or AGY_BRIDGE_EGO_BROWSER"
-        )
-
+    if (ego_bin := _resolve_ego_browser_bin()) is None:
+        raise WebRelayError("ego-browser binary is not installed or executable; check PATH or AGY_BRIDGE_EGO_BROWSER")
     target_url = (gemini_url or "").strip() or DEFAULT_GEMINI_URL
-    raw_paths: List[Path] = []
-    if snapshot_path is not None:
-        raw_paths.append(Path(snapshot_path))
-    for p in extra_attachments:
-        if p is not None:
-            raw_paths.append(Path(p))
-
-    staging_tmp: Optional[tempfile.TemporaryDirectory[str]] = None
-    specs: List[Dict[str, Any]] = []
-    attach_chars = 0
-    try:
-        if raw_paths:
-            staging_tmp = tempfile.TemporaryDirectory(prefix="agy_ego_upload_")
-            stg_dir = Path(staging_tmp.name)
-            specs, attach_chars = prepare_upload_specs(raw_paths, stg_dir, skip_missing=True)
-
+    with _stage_relay_attachments("agy_ego_upload_", snapshot_path, extra_attachments) as (specs, attach_chars):
         attachments = [str(s["upload_path"]) for s in specs]
-        assets_dir_str = str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None else ""
         candidates = _build_harness_model_candidates(model)
-        script_kwargs_ego: Dict[str, Any] = {
-            "task_id": task_id,
-            "task_text": task_text,
-            "attachments": attachments,
-            "assets_out_dir": assets_dir_str,
-            "gemini_url": target_url,
-            "candidates": candidates,
-            "thinking": thinking,
-            "timeout": timeout,
-            "tool_mode": tool_mode,
-            "upload_timeout": upload_timeout,
-            "debug_upload": debug_upload,
+        script_kwargs: Dict[str, Any] = {
+            "task_id": task_id, "task_text": task_text, "attachments": attachments,
+            "assets_out_dir": str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None else "",
+            "gemini_url": target_url, "candidates": candidates, "thinking": thinking, "timeout": timeout,
+            "tool_mode": tool_mode, "upload_timeout": upload_timeout, "debug_upload": debug_upload,
         }
         if upload_stall_fast_fail_s is not None:
-            script_kwargs_ego["upload_stall_fast_fail_s"] = upload_stall_fast_fail_s
-        script = _build_ego_browser_relay_script(**script_kwargs_ego)
-
+            script_kwargs["upload_stall_fast_fail_s"] = upload_stall_fast_fail_s
+        script = _build_ego_browser_relay_script(**script_kwargs)
         started_at = time.monotonic()
         grace_eligible = int(timeout) >= MIN_STREAM_GRACE_TIMEOUT_SECONDS or _force_stream_grace_enabled()
         grace_cap_s = resolve_stream_grace_seconds(int(timeout)) if grace_eligible else 0
         sub_timeout = max(90, int(timeout) * max(2, len(candidates)) + int(grace_cap_s) + 60)
         ego_env, _ = network_profile.build_worker_subprocess_env(route="gemini")
         try:
-            proc = subprocess.run(
-                [str(ego_bin), "nodejs"],
-                input=script,
-                capture_output=True,
-                text=True,
-                timeout=sub_timeout,
-                check=False,
-                env=ego_env,
-            )
+            proc = subprocess.run([str(ego_bin), "nodejs"], input=script, capture_output=True, text=True, timeout=sub_timeout, check=False, env=ego_env)
         except subprocess.TimeoutExpired as exc:
-            err_msg = _format_timeout_recovery_hint(
-                base_msg=f"ego-browser subprocess timed out after {sub_timeout}s ({task_id})",
-                task_id=task_id,
-                timeout_s=int(timeout),
-            )
-            raise WebRelayTimeoutError(
-                err_msg,
-                partial_md="",
-                partial_chars=0,
-                chat_url="",
-                timeout_s=int(timeout),
-                task_id=task_id,
-            ) from exc
+            _raise_subproc_timeout(exc, "ego-browser", sub_timeout, task_id, timeout)
         except OSError as exc:
             raise WebRelayError(f"Failed to execute ego-browser: {exc}") from exc
 
-        combined_out = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
-        parsed = _parse_harness_result_stdout(combined_out)
+        parsed = _parse_harness_result_stdout("\n".join(part for part in (proc.stdout, proc.stderr) if part))
         if parsed is None:
             err_detail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
             raise WebRelayError(f"ego-browser relay failed ({task_id}): {err_detail[-500:]}")
-
         if not parsed.get("ok"):
-            err_msg = str(parsed.get("error") or f"ego-browser relay failed ({task_id})")
-            if parsed.get("auth_error"):
-                raise WebRelayAuthError(err_msg)
-            if parsed.get("upload_error"):
-                raise WebRelayUploadError(err_msg)
-            if parsed.get("timeout_error") or "timed out" in err_msg.lower():
-                partial_md = str(parsed.get("partial_md") or "").strip()
-                partial_chars = int(parsed.get("partial_chars") or len(partial_md))
-                chat_url = redact_ws_url(str(parsed.get("chat_url") or "")) or ""
-                if "--timeout 300" not in err_msg or "pull-doc" not in err_msg or "submit --clipboard" not in err_msg:
-                    err_msg = _format_timeout_recovery_hint(
-                        base_msg=err_msg,
-                        task_id=task_id,
-                        timeout_s=int(timeout),
-                        chat_url=chat_url,
-                        partial_chars=partial_chars,
-                    )
-                raise WebRelayTimeoutError(
-                    err_msg,
-                    partial_md=partial_md,
-                    partial_chars=partial_chars,
-                    chat_url=chat_url,
-                    timeout_s=int(timeout),
-                    task_id=task_id,
-                )
-            raise WebRelayError(err_msg)
-
+            _raise_parsed_relay_error(parsed, task_id, timeout, "ego-browser")
         result_md = str(parsed.get("result_md") or "").strip()
         saved_assets = [str(p) for p in (parsed.get("saved_assets") or []) if str(p).strip()]
         if not result_md and not saved_assets:
             raise WebRelayError(f"ego-browser returned empty result ({task_id})")
-
-        latency_s = parsed.get("latency_s")
-        if not isinstance(latency_s, (int, float)):
-            latency_s = max(0.0, time.monotonic() - started_at)
-
-        result = {
-            "result_md": result_md,
-            "selected_model": str(parsed.get("selected_model") or model),
-            "fallback_used": bool(parsed.get("fallback_used", False)),
-            "model_skipped": bool(parsed.get("model_skipped", False)),
-            "wait_reason": str(parsed.get("wait_reason") or ""),
-            "recovered_on_quiescence": bool(parsed.get("recovered_on_quiescence", False)),
-            "latency_s": round(float(latency_s), 3),
-            "raw_chars": len(task_text) + attach_chars,
-            "result_chars": len(result_md),
-            "saved_assets": saved_assets,
-            "chat_url": str(parsed.get("chat_url") or ""),
-            "gemini_url": target_url,
-        }
-        acct_idx = _extract_account_index(target_url)
-        if acct_idx is not None:
-            result["account_index"] = acct_idx
-        if "possible_truncation" in parsed:
-            result["possible_truncation"] = bool(parsed["possible_truncation"])
-        if "stall_recovered" in parsed:
-            result["stall_recovered"] = int(parsed["stall_recovered"] or 0)
-        if parsed.get("picker_items_seen"):
-            result["picker_items_seen"] = parsed["picker_items_seen"]
-        if parsed.get("model_select_attempts") is not None:
-            result["model_select_attempts"] = parsed["model_select_attempts"]
+        latency_s = parsed.get("latency_s") if isinstance(parsed.get("latency_s"), (int, float)) else max(0.0, time.monotonic() - started_at)
+        result = _finalize_relay_meta({
+            "result_md": result_md, "selected_model": str(parsed.get("selected_model") or model),
+            "fallback_used": bool(parsed.get("fallback_used", False)), "model_skipped": bool(parsed.get("model_skipped", False)),
+            "wait_reason": str(parsed.get("wait_reason") or ""), "recovered_on_quiescence": bool(parsed.get("recovered_on_quiescence", False)),
+            "latency_s": round(float(latency_s), 3), "raw_chars": len(task_text) + attach_chars, "result_chars": len(result_md),
+            "saved_assets": saved_assets, "chat_url": str(parsed.get("chat_url") or ""), "gemini_url": target_url,
+        }, parsed, target_url)
         if isinstance(parsed.get("timing_ms"), dict):
             result["timing_ms"] = parsed["timing_ms"]
         return result
-    finally:
-        cleanup_upload_specs(specs)
-        if staging_tmp is not None:
-            try:
-                staging_tmp.cleanup()
-            except Exception:
-                pass
