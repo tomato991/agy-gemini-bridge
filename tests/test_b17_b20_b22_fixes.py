@@ -239,7 +239,7 @@ def test_b17_predispatch_delegates_mutation_and_uses_scoped_prompt(
         assert not rec_c2["prompt"].startswith("Read-only analysis")
 
         # 2) Composite read+mutation prompt (A2, non-wish-patch) dispatches with scoped read-only framing
-        a2_prompt = "Analyze pool_router.py architecture and fix the timeout bug"
+        a2_prompt = "Analyze pool_router.py architecture and edit the file to add logging"
         res_a2 = agy_guard.evaluate_hook(
             "agy",
             "PreInvocation",
