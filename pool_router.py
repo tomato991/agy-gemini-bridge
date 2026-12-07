@@ -896,3 +896,34 @@ def update_swarm_digest_index(root_cid, rel_paths, digest_rel_path, root=None, f
         return _with_lock(str(idx_dir / ".swarm_digests.lock"), _mut)
     except OSError:
         return None
+
+
+def resolve_adaptive_sync_budget_s(
+    base_budget_s: float = 120.0,
+    *,
+    task_type: str = "",
+    model: str = "",
+    thinking: str = "",
+    heavy_busy: int = 0,
+    max_heavy: int = 4,
+    prompt_chars: int = 0,
+    explicit_override: bool = False,
+) -> float:
+    """Tighten sync-to-async promotion budget to 60s before AGY cache TTL when heavy slots are congested or heavy blind-audit runs."""
+    _ = prompt_chars
+    base = max(0.01, float(base_budget_s))
+    if explicit_override:
+        return base
+    lm = str(model or "").strip().lower()
+    lt = str(thinking or "").strip().lower()
+    is_carbon_heavy = "carbon" in lm and (
+        lt in ("high", "xhigh")
+        or "high" in lm
+        or (not lt and "low" not in lm and "medium" not in lm)
+    )
+    is_heavy_model = ("neon" in lm) or ("xhigh" in lm) or (lt == "xhigh") or is_carbon_heavy
+    congested = int(heavy_busy) >= max(1, int(max_heavy) - 1)
+    heavy_audit = (str(task_type or "").strip().lower() == "blind-audit") and is_heavy_model
+    if congested or heavy_audit:
+        return min(base, 60.0)
+    return base

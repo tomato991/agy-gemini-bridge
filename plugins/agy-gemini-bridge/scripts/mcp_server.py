@@ -23,6 +23,9 @@ _resolve_agy_ancestor_identity = _make_ancestor_resolver(lambda: _PROC_ROOT)
 _DISPATCH_CTX, _ENV_MUTATE_LOCK = threading.local(), threading.RLock()
 _INFLIGHT_LOCK, _INFLIGHT = threading.Lock(), {}
 _LOCAL_HEALTH_LOCK, _LOCAL_HEALTH_INFLIGHT = threading.Lock(), False
+_KEEPWARM_LOCK = threading.Lock()
+_KEEPWARM_STOP: Optional[threading.Event] = None
+_KEEPWARM_THREAD: Optional[threading.Thread] = None
 _BG_DIGEST_EXEC = None
 _STDOUT_STATE = {"lock": threading.Lock(), "count": 0, "orig": None, "tl": threading.local()}
 _s = lambda d, k, df="": str(d.get(k) or df).strip()
@@ -377,7 +380,30 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
             _log_correlation("start", task_id=(jid := str(q["job_id"])), note="queued_async:browser_busy")
             return _json_resp({"ok": True, "status": "queued_async", "reason": "browser_busy", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}')"})
         if os.environ.get("AGY_BRIDGE_MCP_SYNC_AUTO_PROMOTE", "1") == "1":
-            budget = min(float(p["timeout_s"]), _env_num("AGY_BRIDGE_MCP_SYNC_BUDGET_S", 120.0, 0.01))
+            raw_ovr = (os.environ.get("AGY_BRIDGE_MCP_SYNC_BUDGET_S") or os.environ.get("AGY_BRIDGE_SYNC_BUDGET_S") or "").strip()
+            base_budget = _env_num("AGY_BRIDGE_MCP_SYNC_BUDGET_S", _env_num("AGY_BRIDGE_SYNC_BUDGET_S", 120.0, 0.01), 0.01)
+            eff_budget = base_budget
+            if not raw_ovr:
+                h_busy, h_max = 0, int(p["cfg"].get("max_heavy_tabs") or 4)
+                with contextlib.suppress(Exception):
+                    if callable(sfn := getattr(autopilot, "get_browser_slot_pool_status", None)):
+                        sst = sfn(bridge_root=b_root, max_slots=p["cfg"].get("max_parallel_tabs"), max_heavy_slots=h_max)
+                        if isinstance(sst, dict):
+                            h_busy = int(sst.get("heavy_busy_slots") or 0)
+                            h_max = int(sst.get("max_heavy_slots") or h_max)
+                with contextlib.suppress(Exception):
+                    import pool_router
+                    eff_budget = pool_router.resolve_adaptive_sync_budget_s(
+                        base_budget,
+                        task_type=str(p["task_type"]),
+                        model=str(p["model"]),
+                        thinking=str(p["thinking"]),
+                        heavy_busy=h_busy,
+                        max_heavy=h_max,
+                        prompt_chars=len(p["prompt"]),
+                        explicit_override=False,
+                    )
+            budget = min(float(p["timeout_s"]), eff_budget)
             def _promote():
                 if not bool((pr := _spawn_bg("mcp_run")).get("dispatched", False)):
                     _log_correlation("error", note=_s(pr, "error", _s(pr, "reason", "auto_promote_spawn_failed")))
@@ -509,6 +535,41 @@ def maybe_refresh_local_llm_health_async(ctx=None, *, force: bool = False, stale
                 _LOCAL_HEALTH_INFLIGHT = False
     threading.Thread(target=_probe_bg, daemon=True, name="agy-local-llm-health").start()
     return True
+
+def _start_local_llm_health_keepwarm(stop_event: threading.Event, interval_s: float = 120.0, *, ctx: Optional[Dict[str, Any]] = None) -> Optional[threading.Thread]:
+    """Start daemon thread periodically refreshing local_llm_health.json until stop_event is set."""
+    if os.environ.get("AGY_BRIDGE_DISABLE_HEALTH_KEEPWARM", "").strip().lower() in ("1", "true", "on", "yes"):
+        return None
+    eff_interval = max(0.01, float(interval_s))
+    env_snap = {k: os.environ[k] for k in ("AGY_BRIDGE_LOCAL_HEALTH_CACHE", "HOME", "AGY_BRIDGE_ROOT", "AGY_GEMINI_BRIDGE_ROOT") if os.environ.get(k)}
+    ctx_env = {**env_snap, **(ctx.get("env") if isinstance(ctx, dict) and isinstance(ctx.get("env"), dict) else {})}
+    ctx_snap = {**(dict(ctx) if isinstance(ctx, dict) else {}), "env": ctx_env}
+
+    def _keepwarm_loop() -> None:
+        while not stop_event.wait(eff_interval):
+            with contextlib.suppress(Exception), _scoped_ctx_env(ctx_snap):
+                from _bridge_util import load_guard_config_file
+                import pool_router
+                cfg = load_guard_config_file()
+                if cfg.get("local_llm_auto") is False:
+                    continue
+                llm_url = str(cfg.get("local_llm_url") or pool_router.DEFAULT_LOCAL_LLM_URL).strip() or pool_router.DEFAULT_LOCAL_LLM_URL
+                eff_ttl = float(cfg.get("local_llm_health_ttl_s") or 180.0)
+                pool_router.probe_local_llm_cached(llm_url=llm_url, ttl_s=eff_ttl, allow_live_probe=True, probe_timeout_s=0.5, force_probe=True)
+
+    t = threading.Thread(target=_keepwarm_loop, daemon=True, name="agy-local-llm-health-keepwarm")
+    t.start()
+    return t
+
+def _ensure_local_llm_health_keepwarm(ctx: Optional[Dict[str, Any]] = None, interval_s: float = 120.0) -> Optional[threading.Thread]:
+    global _KEEPWARM_STOP, _KEEPWARM_THREAD
+    with _KEEPWARM_LOCK:
+        if _KEEPWARM_THREAD is not None and _KEEPWARM_THREAD.is_alive():
+            return _KEEPWARM_THREAD
+        ev = threading.Event()
+        if (t := _start_local_llm_health_keepwarm(ev, interval_s=interval_s, ctx=ctx)) is not None:
+            _KEEPWARM_STOP, _KEEPWARM_THREAD = ev, t
+        return t
 
 def _get_bg_digest_executor():
     global _BG_DIGEST_EXEC
@@ -725,6 +786,7 @@ def handle_jsonrpc_message(msg: Any) -> Optional[Dict[str, Any]]:
         return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": _fmt_err(f"Tool error ({type(exc).__name__}): {exc}")}], "isError": True}}
 
 def dispatch_rpc_request(msg: Any, context: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    _ensure_local_llm_health_keepwarm(ctx=context)
     prev, _DISPATCH_CTX.current = getattr(_DISPATCH_CTX, "current", None), dict(context) if isinstance(context, dict) else {}
     try:
         return handle_jsonrpc_message(msg)
@@ -754,16 +816,23 @@ def _write_frame(stream, payload, use_cl):
 
 def serve_stdio(in_stream: Optional[BinaryIO] = None, out_stream: Optional[BinaryIO] = None) -> int:
     maybe_refresh_local_llm_health_async(force=True)
+    stop_kw = threading.Event()
+    kw_thread = _start_local_llm_health_keepwarm(stop_kw)
     inp, out = in_stream or sys.stdin.buffer, out_stream or sys.stdout.buffer
-    while (frame := _read_next_frame(inp)) is not None:
-        try:
-            msg = json.loads(frame[0].decode("utf-8"))
-        except Exception:
-            _write_frame(out, _rpc_err(None, -32700, "Parse error"), frame[1])
-            continue
-        if (reply := handle_jsonrpc_message(msg)) is not None:
-            _write_frame(out, reply, frame[1])
-    return 0
+    try:
+        while (frame := _read_next_frame(inp)) is not None:
+            try:
+                msg = json.loads(frame[0].decode("utf-8"))
+            except Exception:
+                _write_frame(out, _rpc_err(None, -32700, "Parse error"), frame[1])
+                continue
+            if (reply := handle_jsonrpc_message(msg)) is not None:
+                _write_frame(out, reply, frame[1])
+        return 0
+    finally:
+        stop_kw.set()
+        if kw_thread is not None:
+            kw_thread.join(timeout=0.5)
 
 if __name__ == "__main__":
     raise SystemExit(serve_stdio())
