@@ -1,73 +1,91 @@
-"""Zero-dependency stdlib primitives shared across agy-gemini-bridge modules.
-
-Design invariants:
-- Imports ONLY Python standard library modules (no internal repo imports) so
-  hot entrypoints (`agy_guard.py`, `mcp_server.py`, `fast_cli.py`, `pool_router.py`)
-  stay free of circular imports and eager startup bloat.
-- Every file mutation uses same-directory temp file + atomic `os.replace`.
-- JSONL reading (`iter_jsonl`) and tail coalescing (`append_jsonl_coalesced`)
-  operate in O(1) memory regardless of total file size.
-"""
-
+"""Zero-dependency stdlib primitives shared across agy-gemini-bridge modules."""
 from __future__ import annotations
 
-import contextlib
-import errno
-import functools
-import json
-import os
-import re
-import sys
-import time
+import contextlib, errno, functools, json, os, re, sys, time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 fcntl = msvcrt = None  # type: ignore[assignment]
-with contextlib.suppress(ImportError):
-    import fcntl  # type: ignore[import-not-found,no-redef]
-if fcntl is None:
-    with contextlib.suppress(ImportError):
-        import msvcrt  # type: ignore[import-not-found,no-redef]
+for _m in ("fcntl", "msvcrt"):
+    if fcntl is None:
+        with contextlib.suppress(ImportError):
+            globals()[_m] = __import__(_m)
 
 PathLike = Union[str, os.PathLike]
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
-
 _LOCAL_TZ: Any = None
 _LARGE_SCOPES = frozenset({"bundle", "files", "diff", "github-mcp", "files_and_diff", "full_inbox"})
-_COALESCE_TAIL_BYTES = 16384
-_COALESCE_MAX_TAIL_LINES = 16
-_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-_ACCOUNT_INDEX_RE = re.compile(r"/u/(\d+)(?:/|$|\?|#)")
-_INCOMPRESSIBLE_EXTS = frozenset({
-    ".gz", ".bz2", ".xz", ".zst", ".zip", ".7z", ".png", ".jpg", ".jpeg",
-    ".webp", ".gif", ".avif", ".mp4", ".mov", ".webm", ".mp3", ".pdf", ".woff2",
-})
-_GIT_SAFE_PREFIX = (
-    "git", "-c", "protocol.ext.allow=never", "-c", "diff.external=", "-c", "core.fsmonitor=false",
+_INCOMP_EXTS = frozenset(".gz .bz2 .xz .zst .zip .7z .png .jpg .jpeg .webp .gif .avif .mp4 .mov .webm .mp3 .pdf .woff2".split())
+_GIT_SAFE = ("git", "-c", "protocol.ext.allow=never", "-c", "diff.external=", "-c", "core.fsmonitor=false")
+_BP_ALIASES = {"existing-only": "existing-only", "reuse-existing": "existing-only", "no-launch": "existing-only", "existing-first": "existing-first", "auto": "existing-first", "warm-pool": "warm-pool", "warmpool": "warm-pool"}
+_TS_ALIASES = {"conservative": "conservative", "low": "conservative", "strict": "conservative", "balanced": "balanced", "default": "balanced", "medium": "balanced", "normal": "balanced", "proactive": "proactive", "high": "proactive", "aggressive": "proactive"}
+_EXTS = r"py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte"
+LOCAL_CONTEXT_HINT_PATTERN = (
+    rf"(?:(?:^|[\s\"'`(])(?:/(?:Users|home|tmp|var|opt|etc)/|\./|\.\./|~/)|\b[A-Za-z0-9_./-]+\.(?:{_EXTS})\b"
+    r"|\u5f53\u524d(?:\u4ed3\u5e93|\u9879\u76ee|\u76ee\u5f55|\u4ee3\u7801|\u5206\u652f|\u6587\u4ef6|\u62a5\u9519|\u65e5\u5fd7)|\u8fd9\u4e2a(?:\u4ed3\u5e93|\u9879\u76ee|\u6587\u4ef6|\u51fd\u6570|\u7c7b|\u6a21\u5757|\u63a5\u53e3|\u811a\u672c|\u62a5\u9519|\u65e5\u5fd7)"
+    r"|\u6211\u4eec(?:\u7684)?(?:\u4ed3\u5e93|\u9879\u76ee|\u4ee3\u7801|\u670d\u52a1|\u540e\u7aef|\u524d\u7aef)|(?:\u5e2e\u6211|\u76f4\u63a5)?(?:\u6539|\u4fee\u6539|\u4fee\u590d|\u91cd\u6784|\u5220\u9664|\u65b0\u589e|\u63d0\u4ea4|commit|push)\s*(?:\u4ee3\u7801|\u6587\u4ef6|\u51fd\u6570|bug)"
+    r"|(?<![A-Za-z])(?:this\s+(?:repo|project|codebase|file|function|module|branch|diff|error|log)|our\s+(?:repo|codebase|project)|in\s+this\s+directory|git\s+(?:diff|status|log|branch)|(?:local|recent|our|my|this\s+machine'?s?)\s+(?:telemetry|metrics|usage|logs?|processes?|ports?|upgrade\s+(?:metrics|data|logs?|stats?))|(?:inspect|check|list|show|kill|debug)\s+(?:running\s+)?(?:processes?|ports?|port\s+usage|daemon|local\s+logs?)|on\s+this\s+(?:machine|host|laptop|mac|server))(?![A-Za-z])"
+    r"|\u672c\u673a|\u8c03\u53d6|\u672c\u5730(?:\u65e5\u5fd7|\u9065\u6d4b|\u6570\u636e|\u7528\u91cf|\u7edf\u8ba1|\u6587\u4ef6|\u76ee\u5f55|\u4ed3\u5e93|\u670d\u52a1|\u8fdb\u7a0b|\u7aef\u53e3|\u914d\u7f6e|\u62a5\u9519|\u73af\u5883)|\u5bbf\u4e3b\u673a(?:\u7aef\u53e3|\u8fdb\u7a0b|\u65e5\u5fd7|\u72b6\u6001|\u5185\u5b58|\u91cd\u542f|oom|\u8d44\u6e90)|(?:\u67e5\u770b|\u67e5\u4e00\u4e0b|\u68c0\u67e5|\u7edf\u8ba1|\u6574\u7406|\u6c47\u603b|\u5bfc\u51fa|\u62c9\u53d6|\u6838\u5bf9).{0,16}(?:\u9065\u6d4b|\u7528\u91cf|\u8fdb\u7a0b|\u7aef\u53e3|\u65e5\u5fd7|\u62a5\u9519|\u5347\u7ea7\u540e|\u8fd0\u884c\u6570\u636e|\u7edf\u8ba1\u6570\u636e|\u8017\u65f6)|(?:\u5b8c\u6210|\u521a\u521a|\u6628\u5929|\u4eca\u5929|\u6700\u8fd1).{0,24}\u5347\u7ea7\u540e)"
 )
+MUTATION_INTENT_PATTERN = (
+    r"(?:(?<![A-Za-z])(?:edit|modify|fix|patch|refactor|delete|remove|rewrite|update|write\s+(?:to|into)|apply\s+(?:fix|patch|changes?)|commit|push|merge|rebase)\s+(?:the\s+|this\s+)?(?:file|files|code|bug|line|lines|repo|branch|function|class|module)?(?![A-Za-z])"
+    r"|(?:git\s+(?:commit|push|merge|rebase|checkout|reset))|(?:\u4fee\u6539|\u7f16\u8f91|\u4fee\u590d|\u91cd\u6784|\u5220\u9664|\u65b0\u589e|\u5199\u5165|\u8986\u76d6|\u63d0\u4ea4|\u5408\u5e76|\u63a8\u9001|\u6539\u4e00\u4e0b|\u540c\u610f\u5408\u5165|\u6279\u51c6.{0,30}\u5408\u5165|(?:^|[\uff0c\u3002\uff01\s])\u5408\u5165|\u6682\u4e0d\u5408\u5165|\u6253\s*(?:Release\s*)?Tag|\u4f18\u5316\u4e00\u4e0b.{0,20}(?:table|\u8868\u683c|\u6392\u7248|\u53ef\u89c6\u5316|\u6837\u5f0f|\u5e03\u5c40|UI|\u9875\u9762)|\u589e\u52a0(?:\u4e0a|\u65b0\u7684)|\u505a\u4e00\u4e2a.{0,12}\u6a21\u677f|\u66f4\u65b0\s*(?:readme|\u6587\u6863|\u7ed3\u679c|\u77e9\u9635)|\u62c9\u53d6\u5230\u672c\u5730|\u90e8\u7f72\u6fc0\u6d3b|\u7acb\u5373(?:\u63a8\u8fdb)?\u6267\u884c|\u6267\u884c\s*/compact|\u62c9\u8d77.{0,12}Swarm))"
+)
+COMPLETION_SIGNAL_PATTERN = r"(?:\u6240\u6709\u4efb\u52a1\u90fd?(?:\u6267\u884c)?\u5b8c\u6210|\u6307\u6807\u8fbe\u5230|\u4e4b\u524d\u4e0d\u662f\u8ba9\u4f60|\u540c\u4e00\u4e2a\u77e9\u9635|\u8fd9\u51e0\u4e2a|\u4e0a\u9762(?:\u90a3\u4e2a|\u8fd9\u4e9b)|\u521a\u624d|\u521a\u521a|\u6548\u679c\u4e0d\u9519|\u5dee\u8ddd\u8fd8\u662f\u5f88\u5927|\u9a8c\u6536\u5168\u7eff|\u7ee7\u7eed\u63a8\u8fdb|\u5269\u4f59\s*\d*\s*\u9879|\u5f53\u524d\u8fdb\u5ea6|\u4e0b\u4e00\u6b65\u884c\u52a8\u65b9\u6848|\u6253\u5305\u538b\u7f29|\u53d1\u5230\u98de\u4e66|(?<![A-Za-z])(?:all\s+tasks?\s+(?:done|completed?)|as\s+(?:we\s+)?discussed|above\s+tables?|previous\s+round|same\s+matrix)(?![A-Za-z]))"
+COLLAB_SIGNAL_PATTERN = r"(?:(?:\u548c|\u4e0e|\u8054\u5408|\u53eb\u4e0a|\u8c03\u7528)\s*(?:agy\s*)?bridge(?:\s*(?:carbo+n|neon|hydrogen|pro))?|(?:\u8054\u5408|\u4ea4\u53c9)(?:\u8bc4\u5ba1|\u6838\u5bf9)|\u7ea2\u84dd\u5bf9\u6297\u8fa9\u8bba|/compact)"
+_GUARD_DEFAULTS: Dict[str, Any] = {
+    "autopilot": True, "mode": "advisory", "browser_policy": "existing-first", "trigger_sensitivity": "balanced",
+    "everyday_auto": True, "background_dispatch": True, "auto_warm_daemon": False, "existing_attached_bg_dispatch": False,
+    "warn_once_deny": False, "default_everyday_model": "4 Hydrogen", "default_everyday_thinking": "High",
+    "default_execution_model": "4 Hydrogen", "default_execution_thinking": "High", "default_engineering_model": None,
+    "default_engineering_thinking": None, "default_heavy_model": "4 Neon", "default_heavy_thinking": "XHigh",
+    "max_parallel_tabs": 6, "max_concurrent_bg_jobs": 12, "max_heavy_tabs": 4, "launch_pace_seconds": 1.5,
+    "bg_dispatch_max_chars": 4000, "local_llm_auto": True, "local_llm_url": "http://127.0.0.1:11435/v1/chat/completions",
+    "local_llm_fallback_urls": [], "local_llm_api_key_env": "", "local_llm_model": "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M",
+    "local_llm_max_chars": 6000, "local_llm_short_qa_max_chars": 2500, "local_llm_health_ttl_s": 30,
+    "gemini_account_indices": [], "gemini_account_urls": [], "per_account_max_tabs": 3, "per_account_max_heavy_tabs": 2,
+    "account_rate_limit_cooldown_s": 900, "model_cascade_enabled": True, "allow_local_heavy_fallback": False,
+    "api_pool_enabled": False, "api_pool_base_url": "", "api_pool_key_env": "AGY_GEMINI_API_KEY",
+    "api_pool_key_env_fallbacks": ["AGY_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"], "api_pool_model": "gemini-2.5-pro",
+    "response_cache_ttl_s": 3600, "inline_payload_max_bytes": 49152, "hybrid_small_file_inline_bytes": 16384,
+    "upload_stall_fast_fail_s": 12, "reingest_max_chars": 6000, "reingest_mode": "structured_digest",
+    "compact_output_default": True, "predispatch_tiers": ["everyday", "research", "heavy_explicit"],
+    "cum_lines_soft": 1200, "cum_lines_hard": 2000, "cum_bytes_soft": 61440, "cum_bytes_hard": 102400,
+    "per_file_slice_promote_lines": 400, "extra_whitelist_segments": (),
+    "swarm_brief_inject": True, "swarm_brief_max_chars": 360, "swarm_pre_offload_hint": True, "subagent_pool_budget": True,
+}
+_INT_CLAMP = {
+    "max_concurrent_bg_jobs": (1, 16), "bg_dispatch_max_chars": (256, 16000), "local_llm_max_chars": (256, 32000),
+    "local_llm_short_qa_max_chars": (128, 16000), "local_llm_health_ttl_s": (1, 3600), "per_account_max_tabs": (1, 8),
+    "account_rate_limit_cooldown_s": (10, 86400), "inline_payload_max_bytes": (1024, 524288),
+    "hybrid_small_file_inline_bytes": (1024, 262144), "upload_stall_fast_fail_s": (2, 120),
+    "swarm_brief_max_chars": (80, 2000), "response_cache_ttl_s": (0, 86400), "reingest_max_chars": (500, 100000),
+}
+_ENV_BOOLS = (("AGY_BRIDGE_AUTOPILOT", "autopilot"), ("AGY_BRIDGE_EVERYDAY_AUTO", "everyday_auto"), ("AGY_BRIDGE_BG_DISPATCH", "background_dispatch"), ("AGY_BRIDGE_AUTO_WARM", "auto_warm_daemon"), ("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH", "existing_attached_bg_dispatch"), ("AGY_BRIDGE_LOCAL_LLM_AUTO", "local_llm_auto"), ("AGY_BRIDGE_COMPACT_OUTPUT", "compact_output_default"))
+_DTP_PATHS = {"darwin": ("Library/Application Support", ("Google/Chrome", "Google/Chrome Canary", "Google/Chrome Beta", "Chromium", "BraveSoftware/Brave-Browser"), "DevToolsActivePort"), "win32": ("AppData/Local", ("Google/Chrome", "Google/Chrome SxS", "Chromium", "Microsoft/Edge", "BraveSoftware/Brave-Browser"), "User Data/DevToolsActivePort")}
 
 def uuid4_hex() -> str:
-    """Return 32-char RFC-4122 v4 hex UUID using os.urandom (avoids slow `import uuid`)."""
     b = bytearray(os.urandom(16))
-    b[6] = (b[6] & 0x0F) | 0x40
-    b[8] = (b[8] & 0x3F) | 0x80
+    b[6], b[8] = (b[6] & 0x0F) | 0x40, (b[8] & 0x3F) | 0x80
     return b.hex()
 
 def uuid4_str() -> str:
-    """Return canonical dashed RFC-4122 v4 UUID string without importing `uuid`."""
     h = uuid4_hex()
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
 
-def _open_excl_0600(path: PathLike) -> int:
-    fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    if hasattr(os, "fchmod"):
-        with contextlib.suppress(OSError):
-            os.fchmod(fd, 0o600)
-    return fd
+def _jsonl_bytes(obj): return (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+def _utc_now_iso() -> str: return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _local_today_str() -> str: return time.strftime("%Y-%m-%d", time.localtime())
+def _home_dir() -> Path: return Path(os.path.expanduser("~"))
+def _fmt_int(val: Optional[float]) -> str: return "N/A" if val is None else f"{int(round(val)):,}"
+def _env_flag(env, name): return True if (r := str(env.get(name) or "").strip().lower()) in ("1", "true", "on", "yes") else (False if r in ("0", "false", "off", "no") else None)
 
-def _write_and_close_fd(fd: int, data: bytes, unlink_path: str, fsync: bool = False) -> None:
-    closed = False
+def _write_excl(path, data, mode=0o600, fsync=False):
+    fd, closed = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), False
     try:
+        with contextlib.suppress(OSError):
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as fh:
             closed = True
             fh.write(data)
@@ -79,465 +97,439 @@ def _write_and_close_fd(fd: int, data: bytes, unlink_path: str, fsync: bool = Fa
             with contextlib.suppress(OSError):
                 os.close(fd)
         with contextlib.suppress(OSError):
-            os.unlink(unlink_path)
+            os.unlink(str(path))
         raise
 
-def _atomic_write_bytes(
-    path: PathLike, data: bytes, mode: Optional[int] = None, *,
-    dir_mode: Optional[int] = None, fsync: bool = True, mtime: Optional[Tuple[float, float]] = None,
-) -> None:
+def _atomic_write_bytes(path: PathLike, data: bytes, mode: Optional[int] = None, *, dir_mode: Optional[int] = None, fsync: bool = True, mtime: Optional[Tuple[float, float]] = None) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     if dir_mode is not None:
         with contextlib.suppress(OSError):
             os.chmod(target.parent, dir_mode)
-    tmp_path, fd = "", None
+    tmp = None
     for _ in range(16):
         cand = str(target.parent / f".{target.name}.{os.getpid()}.{uuid4_hex()[:8]}.tmp")
-        try:
-            fd, tmp_path = _open_excl_0600(cand), cand
+        with contextlib.suppress(FileExistsError):
+            _write_excl(cand, data, 0o600 if mode is None else mode, fsync=fsync)
+            tmp = cand
             break
-        except FileExistsError:
-            continue
-    if fd is None:
+    if tmp is None:
         raise FileExistsError(f"Unable to allocate unique temp file for {target}")
-    if mode is not None and mode != 0o600:
-        with contextlib.suppress(OSError):
-            os.chmod(tmp_path, mode)
-    _write_and_close_fd(fd, data, tmp_path, fsync=fsync)
     try:
         if mtime is not None:
-            os.utime(tmp_path, mtime)
-        os.replace(tmp_path, target)
+            os.utime(tmp, mtime)
+        os.replace(tmp, target)
     except BaseException:
         with contextlib.suppress(OSError):
-            os.unlink(tmp_path)
+            os.unlink(tmp)
         raise
 
-def _atomic_write_text(
-    path: PathLike, content: str, mode: Optional[int] = None, *,
-    dir_mode: Optional[int] = None, encoding: str = "utf-8", fsync: bool = True,
-) -> None:
-    """Write text atomically to `path` via a same-directory temporary file."""
+def _atomic_write_text(path: PathLike, content: str, mode: Optional[int] = None, *, dir_mode: Optional[int] = None, encoding: str = "utf-8", fsync: bool = True) -> None:
     _atomic_write_bytes(path, content.encode(encoding), mode=mode, dir_mode=dir_mode, fsync=fsync)
 
 def atomic_write_text_0600(path: PathLike, content: str, fsync: bool = False, *, encoding: str = "utf-8") -> None:
-    """Write UTF-8 text atomically via O_CREAT|O_EXCL 0o600 sibling tempfile."""
     _atomic_write_bytes(path, content.encode(encoding), mode=0o600, fsync=fsync)
 
 def write_secret_excl_0600(path: PathLike, content: str, *, encoding: str = "utf-8") -> None:
-    """Create initial secret file fail-closed with O_CREAT|O_EXCL (0o600); raises FileExistsError if present."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    _write_and_close_fd(_open_excl_0600(target), content.encode(encoding), str(target), fsync=False)
+    t = Path(path)
+    t.parent.mkdir(parents=True, exist_ok=True)
+    _write_excl(t, content.encode(encoding), 0o600)
 
 def make_atomic_text_writer(default_mode: Optional[int] = 0o600, *, fsync: bool = True):
-    """Return an `_atomic_write_text`-compatible callable supporting optional positional `mode`."""
-    def _writer(path: PathLike, text: str, mode: Optional[int] = default_mode) -> None:
-        _atomic_write_text(path, text, mode=mode, fsync=fsync)
-    return _writer
+    return lambda path, text, mode=default_mode: _atomic_write_text(path, text, mode=mode, fsync=fsync)
 
-def _atomic_write_json(
-    path: PathLike, payload: Any, *, indent: Optional[int] = 2, ensure_ascii: bool = False,
-    sort_keys: bool = False, mode: Optional[int] = None, dir_mode: Optional[int] = None, fsync: bool = True,
-) -> None:
-    """Serialize `payload` as UTF-8 JSON and replace `path` atomically."""
-    _atomic_write_text(
-        path, json.dumps(payload, indent=indent, ensure_ascii=ensure_ascii, sort_keys=sort_keys) + "\n",
-        mode=mode, dir_mode=dir_mode, fsync=fsync,
-    )
+def _atomic_write_json(path: PathLike, payload: Any, *, indent: Optional[int] = 2, ensure_ascii: bool = False, sort_keys: bool = False, mode: Optional[int] = None, dir_mode: Optional[int] = None, fsync: bool = True) -> None:
+    _atomic_write_bytes(path, (json.dumps(payload, indent=indent, ensure_ascii=ensure_ascii, sort_keys=sort_keys) + "\n").encode("utf-8"), mode=mode, dir_mode=dir_mode, fsync=fsync)
 
-def flock_exclusive(fd: int, *, nonblocking: bool = False) -> None:
-    """Acquire an advisory exclusive file lock across POSIX (`fcntl`) and Windows (`msvcrt`)."""
+def _flock_op(fd, op):
     if fcntl is not None:
-        fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        fcntl.flock(fd, op)
     elif msvcrt is not None:
         pos = os.lseek(fd, 0, os.SEEK_CUR)
         try:
             os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK, 1)
+            msvcrt.locking(fd, op, 1)
         finally:
             with contextlib.suppress(OSError):
                 os.lseek(fd, pos, os.SEEK_SET)
 
-def flock_unlock(fd: int) -> None:
-    """Release an advisory file lock across POSIX (`fcntl`) and Windows (`msvcrt`)."""
+def flock_exclusive(fd: int, *, nonblocking: bool = False) -> None:
     if fcntl is not None:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        _flock_op(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
     elif msvcrt is not None:
-        with contextlib.suppress(OSError):
-            pos = os.lseek(fd, 0, os.SEEK_CUR)
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            os.lseek(fd, pos, os.SEEK_SET)
+        _flock_op(fd, msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK)
 
-def _utc_now_iso() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-def _local_today_str() -> str:
-    return time.strftime("%Y-%m-%d", time.localtime())
-
-def _home_dir() -> Path:
-    return Path(os.path.expanduser("~"))
+def flock_unlock(fd: int) -> None:
+    with contextlib.suppress(OSError):
+        if fcntl is not None:
+            _flock_op(fd, fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            _flock_op(fd, msvcrt.LK_UNLCK)
 
 def resolve_bridge_root(explicit: Optional[PathLike] = None) -> Path:
-    """Resolve canonical bridge_work directory from explicit arg, env, or default."""
-    raw = (
-        (str(explicit).strip() if explicit is not None else "")
-        or os.environ.get("AGY_GEMINI_BRIDGE_ROOT", "").strip()
-        or os.environ.get("AGY_BRIDGE_ROOT", "").strip()
-        or str(DEFAULT_BRIDGE_ROOT)
-    )
-    return Path(raw).expanduser().resolve()
+    return Path((str(explicit).strip() if explicit is not None else "") or os.environ.get("AGY_GEMINI_BRIDGE_ROOT", "").strip() or os.environ.get("AGY_BRIDGE_ROOT", "").strip() or str(DEFAULT_BRIDGE_ROOT)).expanduser().resolve()
 
 def load_guard_config_file(path: Optional[PathLike] = None) -> Dict[str, Any]:
-    """Read guard.json safely as a raw dict (returns {} on missing/corrupt file)."""
-    cfg_path = Path(path) if path is not None else (_home_dir() / ".config" / "agy-gemini-bridge" / "guard.json")
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError, TypeError):
-        return {}
+    p = Path(path) if path is not None else (_home_dir() / ".config/agy-gemini-bridge/guard.json")
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        if p.is_file() and isinstance(d := json.loads(p.read_text(encoding="utf-8")), dict):
+            return d
+    return {}
+
+def _clamp(raw, conv, lo, hi):
+    if raw is not None and not isinstance(raw, bool):
+        with contextlib.suppress(TypeError, ValueError):
+            if (v := conv(str(raw).strip()) if isinstance(raw, str) else conv(raw)) == v and v not in (float("inf"), float("-inf")):
+                return max(lo, min(hi, v))
+    return None
+
+def _norm_enum(raw, aliases, valid, label, default, strict):
+    if (c := str(raw or "").strip().lower().replace("_", "-")) in aliases:
+        return aliases[c]
+    if strict:
+        raise ValueError(f"Invalid {label} {raw!r}; expected one of: {', '.join(valid)}")
+    return default
+
+def normalize_browser_policy(raw: Any, *, default: str = "existing-first", strict: bool = False, allow_auto: bool = False) -> str:
+    c = str(raw or "").strip().lower().replace("_", "-")
+    return "auto" if allow_auto and c in ("", "auto") else _norm_enum(raw, _BP_ALIASES, ("existing-only", "existing-first", "warm-pool"), "browser_policy", default, strict)
+
+def normalize_trigger_sensitivity(raw: Any, *, default: str = "balanced", strict: bool = False) -> str:
+    return _norm_enum(raw, _TS_ALIASES, ("conservative", "balanced", "proactive"), "trigger_sensitivity", default, strict)
+
+def _tab_bound(explicit, ek, ck, lo, hi, default, cfg, env):
+    se, sc = (os.environ if env is None else env), (cfg if isinstance(cfg, Mapping) else load_guard_config_file())
+    return next((v for r in (explicit, se.get(ek), sc.get(ck)) if (v := _clamp(r, int, lo, hi)) is not None), default)
+
+def resolve_max_parallel_tabs(explicit: Optional[int] = None, *, cfg: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None) -> int:
+    return _tab_bound(explicit, "AGY_BRIDGE_MAX_PARALLEL_TABS", "max_parallel_tabs", 1, 8, 6, cfg, env)
+
+def resolve_max_heavy_tabs(explicit: Optional[int] = None, *, max_slots: Optional[int] = None, cfg: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None) -> int:
+    se, sc = (os.environ if env is None else env), (cfg if isinstance(cfg, Mapping) else load_guard_config_file())
+    cap = resolve_max_parallel_tabs(explicit=max_slots, cfg=sc, env=se)
+    return _tab_bound(explicit, "AGY_BRIDGE_MAX_HEAVY_TABS", "max_heavy_tabs", 1, cap, max(1, min(cap, 4)), sc, se)
+
+def _dedup_strs(seq): return list(dict.fromkeys(s for x in (seq or ()) if isinstance(x, str) and (s := x.strip())))
+
+def load_guard_config_normalized(path: Optional[PathLike] = None, *, env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """Load and normalize guard.json with all canonical autopilot/guard/swarm defaults."""
+    se, raw = (os.environ if env is None else env), load_guard_config_file(path)
+    cfg = {k: (list(v) if isinstance(v, list) else v) for k, v in _GUARD_DEFAULTS.items()}
+    cfg.update({k: v for k, v in raw.items() if k in cfg and v is not None})
+    if isinstance(th := raw.get("thresholds"), dict):
+        cfg.update({tk: tv for tk in ("cum_lines_soft", "cum_lines_hard", "cum_bytes_soft", "cum_bytes_hard", "per_file_slice_promote_lines") if (tv := _clamp(th.get(tk), int, 1, 10_000_000)) is not None})
+    cfg["browser_policy"] = pol = "existing-only" if _env_flag(se, "AGY_BRIDGE_NO_LAUNCH") is True else normalize_browser_policy(str(se.get("AGY_BRIDGE_BROWSER_POLICY") or "").strip() or raw.get("browser_policy"))
+    cfg["trigger_sensitivity"] = normalize_trigger_sensitivity(str(se.get("AGY_BRIDGE_TRIGGER_SENSITIVITY") or "").strip() or raw.get("trigger_sensitivity"))
+    cfg["auto_warm_daemon"] = bool(raw["auto_warm_daemon"]) if raw.get("auto_warm_daemon") is not None else (pol == "warm-pool")
+    for k, dv in _GUARD_DEFAULTS.items():
+        if isinstance(dv, bool):
+            cfg[k] = bool(cfg.get(k, dv))
+    for ek, ck in _ENV_BOOLS:
+        if (ev := _env_flag(se, ek)) is not None:
+            cfg[ck] = ev
+    if pol == "existing-only" or _env_flag(se, "AGY_BRIDGE_NO_LAUNCH") is True:
+        cfg["auto_warm_daemon"] = False
+    if (em := str(se.get("AGY_BRIDGE_GUARD_MODE") or "").strip().lower()) in ("off", "shadow", "advisory", "hybrid", "enforce"):
+        cfg["mode"] = em
+    cfg["max_parallel_tabs"] = resolve_max_parallel_tabs(cfg=raw, env=se)
+    cfg["max_heavy_tabs"] = resolve_max_heavy_tabs(max_slots=cfg["max_parallel_tabs"], cfg=raw, env=se)
+    cfg["launch_pace_seconds"] = v if (v := _clamp(se.get("AGY_BRIDGE_LAUNCH_PACE_SECONDS") or raw.get("launch_pace_seconds"), float, 0.0, 10.0)) is not None else 1.5
+    cfg["reingest_max_chars"] = se.get("AGY_BRIDGE_REINGEST_MAX_CHARS") or cfg.get("reingest_max_chars")
+    for ck, (mn, mx) in _INT_CLAMP.items():
+        cfg[ck] = v if (v := _clamp(cfg.get(ck), int, mn, mx)) is not None else _GUARD_DEFAULTS[ck]
+    cfg["per_account_max_heavy_tabs"] = _clamp(cfg.get("per_account_max_heavy_tabs"), int, 1, cfg["per_account_max_tabs"]) or min(2, cfg["per_account_max_tabs"])
+    rm = str(se.get("AGY_BRIDGE_REINGEST_MODE") or cfg.get("reingest_mode") or "structured_digest").strip().lower()
+    cfg["reingest_mode"] = rm if rm in ("structured_digest", "truncate", "full") else "structured_digest"
+    for ek, ck in (("AGY_BRIDGE_LLM_URL", "local_llm_url"), ("AGY_BRIDGE_LLM_MODEL", "local_llm_model")):
+        cfg[ck] = str(se.get(ek) or cfg.get(ck) or _GUARD_DEFAULTS[ck]).strip()
+    cfg["gemini_account_indices"] = list(dict.fromkeys(int(x) for x in (raw.get("gemini_account_indices") or []) if _clamp(x, int, 0, 999) is not None))
+    cfg["gemini_account_urls"] = _dedup_strs(raw.get("gemini_account_urls"))
+    cfg["api_pool_key_env_fallbacks"] = _dedup_strs(cfg.get("api_pool_key_env_fallbacks")) or list(_GUARD_DEFAULTS["api_pool_key_env_fallbacks"])
+    cfg["predispatch_tiers"] = [t.lower() for t in _dedup_strs(cfg.get("predispatch_tiers")) if t.lower() in ("everyday", "research", "heavy_explicit")] or list(_GUARD_DEFAULTS["predispatch_tiers"])
+    cfg["extra_whitelist_segments"] = tuple(_dedup_strs(raw.get("extra_whitelist_segments")))
+    return cfg
 
 def validate_task_id(task_id: str) -> str:
-    """Validate task_id against strict allowlist to block traversal and path anomalies."""
-    if not isinstance(task_id, str) or not task_id:
-        raise ValueError("Invalid task_id: must be a non-empty string")
-    if ".." in task_id or "/" in task_id or "\\" in task_id:
-        raise ValueError(f"Invalid task_id (path traversal rejected): {task_id!r}")
-    if not _TASK_ID_RE.match(task_id):
-        raise ValueError(f"Invalid task_id {task_id!r}: must match ^[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}}$")
+    if not isinstance(task_id, str) or not task_id or ".." in task_id or "/" in task_id or "\\" in task_id or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", task_id):
+        raise ValueError(f"Invalid task_id: {task_id!r}")
     return task_id
 
+def _validate_task_id(task_id: str) -> str:
+    validate_task_id(value := str(task_id or "").strip())
+    if len(value) > 64 or value.startswith(("-", ".")) or value.endswith((".", ".lock")):
+        raise ValueError(f"Invalid task_id {task_id!r}: must match ^[A-Za-z0-9._-]{{1,64}}$")
+    return value
+
 def safe_git_argv(args: Sequence[str]) -> List[str]:
-    """Prepend hardened git -c flags and reject --pathspec-from-file / --output flags."""
-    out = list(_GIT_SAFE_PREFIX)
-    items = list(args[1:] if args and args[0] == "git" else args)
-    skip_next, subcmd_pos = False, None
-    for arg in items:
-        s = str(arg)
-        if s == "--pathspec-from-file" or s.startswith("--pathspec-from-file=") or s == "--output" or s.startswith("--output="):
+    out, skip, sub = list(_GIT_SAFE), False, None
+    for s in (str(a) for a in (args[1:] if args and args[0] == "git" else args)):
+        if s in ("--pathspec-from-file", "--output") or s.startswith(("--pathspec-from-file=", "--output=")):
             raise ValueError(f"Disallowed git flag: {s!r}")
-        if skip_next:
-            skip_next = False
-        elif subcmd_pos is None:
+        if skip:
+            skip = False
+        elif sub is None:
             if s in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
-                skip_next = True
+                skip = True
             elif not s.startswith("-"):
-                subcmd_pos = (s, len(out))
+                sub = (s, len(out))
         out.append(s)
-    # Neutralize `diff.external=` empty-command failure when running `git diff`.
-    if subcmd_pos is not None and subcmd_pos[0] == "diff" and "--no-ext-diff" not in out[subcmd_pos[1] + 1 :]:
-        out.insert(subcmd_pos[1] + 1, "--no-ext-diff")
+    if sub is not None and sub[0] == "diff" and "--no-ext-diff" not in out[sub[1] + 1 :]:
+        out.insert(sub[1] + 1, "--no-ext-diff")
     return out
 
 def git_ceiling_env(repo_root: PathLike, base_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
-    """Return env with GIT_CEILING_DIRECTORIES set to parent of realpath(repo_root)."""
     env = dict(os.environ if base_env is None else base_env)
     env["GIT_CEILING_DIRECTORIES"] = os.path.dirname(os.path.realpath(str(repo_root)))
     return env
 
-def _ensure_secure_dir(path: PathLike) -> None:
-    p = Path(path)
-    p.mkdir(parents=True, exist_ok=True)
+def _run_git(cwd: PathLike, args: Sequence[str], timeout: float = 10.0, check: bool = False) -> Any:
+    import subprocess
+    proc = subprocess.run(safe_git_argv(args), cwd=str(cwd), env=git_ceiling_env(cwd, non_interactive_subprocess_env()), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed in {cwd}: {(proc.stderr or proc.stdout).strip() or f'exit {proc.returncode}'}")
+    return proc
+
+def _ensure_secure_dir(path):
+    (p := Path(path)).mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         os.chmod(p, 0o700)
 
-def _fmt_int(val: Optional[float]) -> str:
-    return "N/A" if val is None else f"{int(round(val)):,}"
-
-def _loopback_opener() -> Any:
-    """Build a urllib opener bypassing HTTP(S) proxy env vars for loopback calls."""
+def _loopback_opener():
     import urllib.request
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-def _playwright_available() -> bool:
+def _playwright_available():
     try:
         import playwright.sync_api  # noqa: F401
         return True
     except ImportError:
         return False
 
-def _env_pos_int(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    if raw:
-        with contextlib.suppress(ValueError):
-            if int(raw) >= 1:
-                return int(raw)
-    return default
+def _resolve_funnel_max_bytes(default=15 * 1024 * 1024): return _clamp(os.environ.get("AGY_GUARD_FUNNEL_MAX_BYTES"), int, 1, 1 << 30) or default
+def _resolve_funnel_max_archives(default=5): return _clamp(os.environ.get("AGY_GUARD_FUNNEL_MAX_ARCHIVES"), int, 1, 1 << 30) or default
 
-def _resolve_funnel_max_bytes(default: int = 15 * 1024 * 1024) -> int:
-    return _env_pos_int("AGY_GUARD_FUNNEL_MAX_BYTES", default)
-
-def _resolve_funnel_max_archives(default: int = 5) -> int:
-    return _env_pos_int("AGY_GUARD_FUNNEL_MAX_ARCHIVES", default)
-
-def _rotate_funnel_if_needed(funnel_path: PathLike, max_bytes: int, max_archives: Optional[int] = None) -> None:
-    base_str = str(funnel_path)
+def _rotate_funnel_if_needed(funnel_path, max_bytes, max_archives=None):
+    base = str(funnel_path)
     with contextlib.suppress(FileNotFoundError):
-        if os.path.getsize(base_str) < max_bytes:
-            return
-        keep = max_archives if max_archives is not None else _resolve_funnel_max_archives()
-        if os.path.lexists(f"{base_str}.{keep}"):
-            os.unlink(f"{base_str}.{keep}")
-        for idx in range(keep - 1, 0, -1):
-            if os.path.lexists(f"{base_str}.{idx}"):
-                os.replace(f"{base_str}.{idx}", f"{base_str}.{idx + 1}")
-        if os.path.lexists(base_str):
-            os.replace(base_str, f"{base_str}.1")
+        if os.path.getsize(base) >= max_bytes:
+            keep = max_archives if max_archives is not None else _resolve_funnel_max_archives()
+            for src, dst in [(f"{base}.{i}", f"{base}.{i + 1}") for i in range(keep - 1, 0, -1)] + [(base, f"{base}.1")]:
+                if os.path.lexists(src):
+                    os.replace(src, dst)
 
-def _devtools_active_port_candidates(
-    *, platform: Optional[str] = None, home_dir: Optional[PathLike] = None,
-    wsl_users_root: Optional[PathLike] = None, include_override: bool = True,
-) -> List[str]:
-    """Return candidate Chrome/Chromium/Brave/Edge DevToolsActivePort paths on macOS, Linux, WSL2, and Windows."""
-    if include_override and os.environ.get("AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT", "").strip():
-        return [os.path.expanduser(os.environ["AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT"].strip())]
+def _devtools_active_port_candidates(*, platform: Optional[str] = None, home_dir: Optional[PathLike] = None, wsl_users_root: Optional[PathLike] = None, include_override: bool = True) -> List[str]:
+    if include_override and (ovr := os.environ.get("AGY_BRIDGE_DEVTOOLS_ACTIVE_PORT", "").strip()):
+        return [os.path.expanduser(ovr)]
     plat, home = (platform or sys.platform), (str(home_dir) if home_dir is not None else os.path.expanduser("~"))
-    if plat == "darwin":
-        base = os.path.join(home, "Library", "Application Support")
-        return [os.path.join(base, *r, "DevToolsActivePort") for r in (("Google", "Chrome"), ("Google", "Chrome Canary"), ("Google", "Chrome Beta"), ("Chromium",), ("BraveSoftware", "Brave-Browser"))]
-    if plat == "win32":
-        base = os.environ.get("LOCALAPPDATA", "").strip() or os.path.join(home, "AppData", "Local")
-        return [os.path.join(base, *r, "User Data", "DevToolsActivePort") for r in (("Google", "Chrome"), ("Google", "Chrome SxS"), ("Chromium",), ("Microsoft", "Edge"), ("BraveSoftware", "Brave-Browser"))]
+    if plat in _DTP_PATHS:
+        sub, vendors, leaf = _DTP_PATHS[plat]
+        base = (os.environ.get("LOCALAPPDATA", "").strip() if plat == "win32" else "") or os.path.join(home, sub)
+        return [os.path.join(base, v, leaf) for v in vendors]
     cfg = os.path.join(home, ".config")
-    cands = [os.path.join(cfg, *p, "DevToolsActivePort") for p in (("google-chrome",), ("google-chrome-beta",), ("google-chrome-unstable",), ("chromium",), ("BraveSoftware", "Brave-Browser"))]
-    cands.insert(4, os.path.join(home, "snap", "chromium", "common", "chromium", "DevToolsActivePort"))
+    cands = [os.path.join(cfg, v, "DevToolsActivePort") for v in ("google-chrome", "google-chrome-beta", "google-chrome-unstable", "chromium", "BraveSoftware/Brave-Browser")]
+    cands.insert(4, os.path.join(home, "snap/chromium/common/chromium/DevToolsActivePort"))
     users_root = Path(wsl_users_root) if wsl_users_root is not None else Path("/mnt/c/Users")
     if users_root.is_dir():
         with contextlib.suppress(OSError):
-            cands.extend(
-                str(u / "AppData" / "Local" / "Google" / "Chrome" / "User Data" / "DevToolsActivePort")
-                for u in sorted(users_root.iterdir())
-                if u.is_dir() and u.name.lower() not in {"public", "default", "default user", "all users"}
-            )
+            cands.extend(str(u / "AppData/Local/Google/Chrome/User Data/DevToolsActivePort") for u in sorted(users_root.iterdir()) if u.is_dir() and u.name.lower() not in {"public", "default", "default user", "all users"})
     return cands
 
-def _compact_funnel_jsonl(funnel_path: Path, dry_run: bool) -> Dict[str, Any]:
+def parse_devtools_active_port(path: PathLike) -> Optional[Tuple[int, str]]:
+    with contextlib.suppress(OSError, UnicodeDecodeError, ValueError):
+        p = Path(path)
+        if p.is_file() and (raw := p.read_bytes()) and len(raw) <= 4096 and b"\r" not in raw and b"\x00" not in raw:
+            txt = raw.decode("utf-8", errors="strict")
+            lines = (txt[:-1] if txt.endswith("\n") else txt).split("\n")
+            if len(lines) == 2 and (ps := lines[0]).isdigit() and 1 <= (port := int(ps)) <= 65535 and (ws := lines[1]) == ws.strip() and not any(c.isspace() for c in ws) and re.match(r"^/devtools/browser/[A-Za-z0-9._-]+$", ws):
+                return port, ws
+    return None
+
+def _dtp_res(present=False, valid=False, reachable=False, state="unreachable", source=None, port=None, ws_path=None):
+    return {"present": present, "valid": valid, "reachable": reachable, "state": state, "source": source, "port": port, "ws_path": ws_path}
+
+def probe_chrome_devtools_fast(port_file: Optional[PathLike] = None, timeout: float = 0.25, *, cdp_url: Optional[str] = None, check_cdp_port: bool = True) -> Dict[str, Any]:
+    eff_t = max(0.002, float(timeout))
+    if port_file is not None:
+        if not Path(port_file).is_file():
+            return _dtp_res()
+        if not (parsed := parse_devtools_active_port(port_file)):
+            return _dtp_res(True, False, False, "invalid_endpoint", "DevToolsActivePort")
+        ok = _probe_tcp_loopback(parsed[0], timeout=eff_t)
+        return _dtp_res(True, True, ok, "ws_available" if ok else "stale", "DevToolsActivePort", parsed[0], parsed[1])
+    deadline, tcp_port = time.monotonic() + eff_t, None
+    if check_cdp_port:
+        tcp_port = int(rp) if (rp := os.environ.get("AGY_BRIDGE_CDP_PORT", "").strip()).isdigit() and 1 <= int(rp) <= 65535 else 9222
+        if cdp_url and (m := re.match(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)", str(cdp_url).strip(), re.I)) and 1 <= int(m.group(1)) <= 65535:
+            tcp_port = int(m.group(1))
+        if (rem := deadline - time.monotonic()) > 0 and _probe_tcp_loopback(tcp_port, timeout=max(0.002, min(eff_t, rem))):
+            return _dtp_res(False, True, True, "tcp_ok", "cdp_tcp", tcp_port)
+    first_present = None
+    for cand in _devtools_active_port_candidates():
+        if (rem := deadline - time.monotonic()) <= 0:
+            break
+        if os.path.isfile(cand):
+            r = probe_chrome_devtools_fast(cand, timeout=max(0.002, min(eff_t, rem)))
+            if r["valid"] and r["reachable"]:
+                return r
+            first_present = first_present or r
+    return first_present or _dtp_res(port=tcp_port)
+
+def _compact_funnel_jsonl(funnel_path, dry_run):
     t_before, out_rows, last_idx, rows_before = funnel_path.stat().st_size, [], {}, 0
     for obj in iter_jsonl(funnel_path):
         rows_before += 1
         if obj.get("action") == "would_deny" and obj.get("reason"):
-            k = ("would_deny", obj.get("reason"), obj.get("session_hash"), obj.get("event_type"))
-            ep = _parse_iso_epoch(obj.get("ts") or obj.get("ts_utc")) or 0.0
-            prev = last_idx.get(k)
-            if prev is not None and 0.0 <= (ep - prev[1]) <= 300.0:
+            k, ep = ("would_deny", obj.get("reason"), obj.get("session_hash"), obj.get("event_type")), (_parse_iso_epoch(obj.get("ts") or obj.get("ts_utc")) or 0.0)
+            if (prev := last_idx.get(k)) is not None and 0.0 <= (ep - prev[1]) <= 300.0:
                 row = out_rows[prev[0]]
                 row["suppressed_count"] = int(row.get("suppressed_count") or 0) + 1 + int(obj.get("suppressed_count") or 0)
                 row["last_seen_ts"] = obj.get("last_seen_ts") or obj.get("ts") or obj.get("ts_utc")
                 continue
             last_idx[k] = (len(out_rows), ep)
         out_rows.append(obj)
-    encoded = "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in out_rows)
-    enc_bytes = len(encoded.encode("utf-8"))
-    if not dry_run and enc_bytes < t_before:
-        _atomic_write_text(funnel_path, encoded)
-    return {
-        "compacted": True, "rows_before": rows_before, "rows_after": len(out_rows),
-        "bytes_before": t_before, "bytes_after": enc_bytes, "bytes_saved": max(0, t_before - enc_bytes),
-    }
+    enc = b"".join(_jsonl_bytes(r) for r in out_rows)
+    if not dry_run and len(enc) < t_before:
+        _atomic_write_bytes(funnel_path, enc)
+    return {"compacted": True, "rows_before": rows_before, "rows_after": len(out_rows), "bytes_before": t_before, "bytes_after": len(enc), "bytes_saved": max(0, t_before - len(enc))}
 
-def gc_bridge_storage(
-    bridge_root: PathLike, *, archive_days: float = 7.0, compact_telemetry: bool = False,
-    telemetry_dir: Optional[PathLike] = None, dry_run: bool = False, min_compress_bytes: int = 1024,
-) -> Dict[str, Any]:
-    """Losslessly gzip aged 03_ARCHIVE text files and optionally coalesce advisory telemetry."""
-    import gzip as _gzip
-    import hashlib
-
+def gc_bridge_storage(bridge_root: PathLike, *, archive_days: float = 7.0, compact_telemetry: bool = False, telemetry_dir: Optional[PathLike] = None, dry_run: bool = False, min_compress_bytes: int = 1024) -> Dict[str, Any]:
+    import gzip as _gzip, hashlib
     root = Path(bridge_root).resolve()
-    archive_root, cutoff_ts = root / "03_ARCHIVE", time.time() - max(0.0, float(archive_days)) * 86400.0
-    comp_n = skip_n = incomp_n = b_before = b_after = 0
-    if archive_root.is_dir():
-        for p in sorted(archive_root.rglob("*")):
-            if not p.is_file() or p.name.endswith(".tmp"):
-                continue
-            if p.suffix.lower() in _INCOMPRESSIBLE_EXTS:
-                incomp_n += 1
-                continue
-            try:
-                st = p.stat()
-            except OSError:
-                continue
-            if st.st_mtime > cutoff_ts or st.st_size < min_compress_bytes:
+    arch, cutoff, comp_n, skip_n, incomp_n, b0, b1 = root / "03_ARCHIVE", time.time() - max(0.0, float(archive_days)) * 86400.0, 0, 0, 0, 0, 0
+    for p in (sorted(arch.rglob("*")) if arch.is_dir() else ()):
+        if not p.is_file() or p.name.endswith(".tmp"):
+            continue
+        if p.suffix.lower() in _INCOMP_EXTS:
+            incomp_n += 1
+            continue
+        with contextlib.suppress(OSError):
+            st = p.stat()
+            if st.st_mtime > cutoff or st.st_size < min_compress_bytes:
                 skip_n += 1
-                continue
-            raw = p.read_bytes()
-            gz_bytes = _gzip.compress(raw, compresslevel=9)
-            if len(gz_bytes) >= len(raw):
+            elif len(gz := _gzip.compress(raw := p.read_bytes(), compresslevel=9)) >= len(raw):
                 incomp_n += 1
-                continue
-            b_before += st.st_size
-            if not dry_run:
-                if hashlib.sha256(_gzip.decompress(gz_bytes)).hexdigest() != hashlib.sha256(raw).hexdigest():
-                    raise RuntimeError(f"gc integrity mismatch for {p}")
-                _atomic_write_bytes(Path(f"{p}.gz"), gz_bytes, fsync=False, mtime=(st.st_atime, st.st_mtime))
-                p.unlink()
-            comp_n, b_after = comp_n + 1, b_after + len(gz_bytes)
-
-    funnel_path = (Path(telemetry_dir) if telemetry_dir is not None else (root.parent / "telemetry")) / "guard_funnel.jsonl"
-    t_stats = _compact_funnel_jsonl(funnel_path, dry_run) if (compact_telemetry and funnel_path.is_file()) else {
-        "compacted": False, "rows_before": 0, "rows_after": 0, "bytes_before": 0, "bytes_after": 0,
-    }
-    return {
-        "status": "OK", "command": "gc", "dry_run": bool(dry_run), "archive_days": float(archive_days),
-        "compressed_files": comp_n, "skipped_files": skip_n, "skipped_incompressible": incomp_n,
-        "bytes_before": b_before, "bytes_after": b_after, "bytes_saved": max(0, b_before - b_after),
-        "compression_ratio": round(b_before / max(1, b_after), 2) if b_before > 0 else 1.0, "telemetry": t_stats,
-    }
+            else:
+                b0 += st.st_size
+                if not dry_run:
+                    if hashlib.sha256(_gzip.decompress(gz)).hexdigest() != hashlib.sha256(raw).hexdigest():
+                        raise RuntimeError(f"gc integrity mismatch for {p}")
+                    _atomic_write_bytes(Path(f"{p}.gz"), gz, fsync=False, mtime=(st.st_atime, st.st_mtime))
+                    p.unlink()
+                comp_n, b1 = comp_n + 1, b1 + len(gz)
+    fpath = (Path(telemetry_dir) if telemetry_dir is not None else (root.parent / "telemetry")) / "guard_funnel.jsonl"
+    t_stats = _compact_funnel_jsonl(fpath, dry_run) if (compact_telemetry and fpath.is_file()) else {"compacted": False, "rows_before": 0, "rows_after": 0, "bytes_before": 0, "bytes_after": 0}
+    return {"status": "OK", "command": "gc", "dry_run": bool(dry_run), "archive_days": float(archive_days), "compressed_files": comp_n, "skipped_files": skip_n, "skipped_incompressible": incomp_n, "bytes_before": b0, "bytes_after": b1, "bytes_saved": max(0, b0 - b1), "compression_ratio": round(b0 / max(1, b1), 2) if b0 > 0 else 1.0, "telemetry": t_stats}
 
 def _is_flock_held(lock_path: PathLike) -> bool:
-    """Return True iff another process currently holds an advisory flock on `lock_path`."""
     p = Path(lock_path)
     if (fcntl is None and msvcrt is None) or not p.exists():
         return False
-    fd: Optional[int] = None
-    try:
-        fd = os.open(str(p), os.O_RDONLY if fcntl is not None else os.O_RDWR)
+    for flags in ((os.O_RDONLY, os.O_RDWR) if fcntl is not None else (os.O_RDWR,)):
+        fd = None
         try:
+            fd = os.open(str(p), flags)
             flock_exclusive(fd, nonblocking=True)
+            flock_unlock(fd)
+            return False
         except OSError as exc:
             if fcntl is None or exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
                 return True
-            os.close(fd)
-            fd = os.open(str(p), os.O_RDWR)
-            try:
-                flock_exclusive(fd, nonblocking=True)
-            except OSError as exc2:
-                return exc2.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
-        flock_unlock(fd)
-        return False
-    except OSError:
-        return False
-    finally:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        finally:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+    return False
 
 def _pid_alive(pid: Any) -> bool:
-    """Return True if positive integer `pid` corresponds to an existing OS process."""
     try:
-        p = int(pid)
-        if p <= 0:
-            return False
-        os.kill(p, 0)
-        return True
+        return (p := int(pid)) > 0 and (os.kill(p, 0) is None or True)
     except (TypeError, ValueError):
         return False
     except OSError as exc:
         return isinstance(exc, PermissionError)
 
-@functools.lru_cache(maxsize=4096)
-def _parse_iso_epoch_cached(raw: str) -> Optional[float]:
-    global _LOCAL_TZ
-    from datetime import datetime
-
-    s = raw.strip()
-    if not s:
-        return None
-    try:
-        dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        if _LOCAL_TZ is None:
-            _LOCAL_TZ = datetime.now().astimezone().tzinfo
-        dt = dt.replace(tzinfo=_LOCAL_TZ)
-    return dt.timestamp()
-
-def _parse_iso_epoch(val: Any) -> Optional[float]:
-    """Parse an ISO-8601 timestamp string into POSIX epoch seconds (LRU cached)."""
-    return _parse_iso_epoch_cached(str(val)) if val else None
-
-def classify_task_scenario(task: Mapping[str, Any]) -> str:
-    """Classify an offload task into `large_file_or_diff` vs `short_deep_analysis_or_design`."""
-    scope = str(task.get("input_scope") or "").strip().lower()
-    raw_in, raw_bytes = int(task.get("raw_input_tokens_est") or 0), int(task.get("raw_input_bytes") or 0)
-    note = str(task.get("note") or "").lower()
-    if (
-        scope in _LARGE_SCOPES or "transport=bundle" in note or "transport=github-mcp" in note
-        or (raw_in >= 4000 and raw_bytes >= 12000) or raw_bytes >= 20000
-    ):
-        return "large_file_or_diff"
-    if scope == "prompt_only":
-        return "short_deep_analysis_or_design"
-    return "large_file_or_diff" if int(task.get("bundle_tokens_est") or 0) > 0 else "short_deep_analysis_or_design"
-
-def iter_jsonl(path: PathLike) -> Iterator[Dict[str, Any]]:
-    """Stream JSON objects line-by-line in O(1) memory, skipping corrupt/non-dict lines."""
-    p = Path(path)
-    if not p.is_file():
-        return
-    with contextlib.suppress(OSError), p.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if line.strip():
-                with contextlib.suppress(ValueError):
-                    obj = json.loads(line)
-                    if isinstance(obj, dict):
-                        yield obj
-
-def _row_epoch(row: Mapping[str, Any]) -> Optional[float]:
-    raw_ep = row.get("ts_epoch")
-    if isinstance(raw_ep, (int, float)):
-        return float(raw_ep)
-    for k in ("ts_utc", "ts"):
-        ep = _parse_iso_epoch(row.get(k))
-        if ep is not None:
-            return ep
+def proc_start_ticks(pid: Any, *, proc_root: str = "/proc") -> Optional[str]:
+    with contextlib.suppress(TypeError, ValueError):
+        if not isinstance(pid, bool) and (p := int(pid)) > 0 and (info := _parse_proc_stat_entry(os.path.join(proc_root, str(p), "stat"))):
+            return info[2]
     return None
 
-def _row_matches_key(row: Mapping[str, Any], key: Tuple[Any, ...]) -> bool:
-    if len(key) == 3:
-        return row.get("action") == key[0] and row.get("reason") == key[1] and row.get("session_hash") == key[2]
-    sig = row.get("_coalesce_key")
-    return isinstance(sig, list) and tuple(sig) == key
+def pid_alive_exact(pid: Any, expected_start_ticks: Optional[str] = None, *, proc_root: str = "/proc") -> bool:
+    if not _pid_alive(pid):
+        return False
+    if expected_start_ticks and str(expected_start_ticks).strip() and (cur := proc_start_ticks(pid, proc_root=proc_root)) is not None:
+        return cur == str(expected_start_ticks).strip()
+    return True
 
-def append_jsonl_coalesced(
-    path: PathLike, event: Dict[str, Any], *, coalesce_key: Optional[Tuple[Any, ...]] = None,
-    window_s: float = 60.0, lock_path: Optional[PathLike] = None, max_tail_lines: int = _COALESCE_MAX_TAIL_LINES,
-) -> bool:
-    """Append `event` to JSONL `path`, coalescing repeats within a bounded O(1) EOF tail window."""
+@functools.lru_cache(maxsize=4096)
+def _parse_iso_epoch_cached(raw):
+    global _LOCAL_TZ
+    from datetime import datetime
+    if (s := raw.strip()):
+        with contextlib.suppress(ValueError):
+            dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
+            if dt.tzinfo is None:
+                _LOCAL_TZ = _LOCAL_TZ or datetime.now().astimezone().tzinfo
+                dt = dt.replace(tzinfo=_LOCAL_TZ)
+            return dt.timestamp()
+    return None
+
+def _parse_iso_epoch(val: Any) -> Optional[float]: return _parse_iso_epoch_cached(str(val)) if val else None
+
+def classify_task_scenario(task: Mapping[str, Any]) -> str:
+    scope, raw_in, raw_b, note = str(task.get("input_scope") or "").strip().lower(), int(task.get("raw_input_tokens_est") or 0), int(task.get("raw_input_bytes") or 0), str(task.get("note") or "").lower()
+    if scope in _LARGE_SCOPES or "transport=bundle" in note or "transport=github-mcp" in note or (raw_in >= 4000 and raw_b >= 12000) or raw_b >= 20000:
+        return "large_file_or_diff"
+    return "short_deep_analysis_or_design" if (scope == "prompt_only" or int(task.get("bundle_tokens_est") or 0) <= 0) else "large_file_or_diff"
+
+def iter_jsonl(path: PathLike) -> Iterator[Dict[str, Any]]:
+    if (p := Path(path)).is_file():
+        with contextlib.suppress(OSError), p.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.strip():
+                    with contextlib.suppress(ValueError):
+                        if isinstance(obj := json.loads(line), dict):
+                            yield obj
+
+def _row_epoch(row):
+    return float(ep) if isinstance(ep := row.get("ts_epoch"), (int, float)) else next((t for k in ("ts_utc", "ts") if (t := _parse_iso_epoch(row.get(k))) is not None), None)
+
+def append_jsonl_coalesced(path: PathLike, event: Dict[str, Any], *, coalesce_key: Optional[Tuple[Any, ...]] = None, window_s: float = 60.0, lock_path: Optional[PathLike] = None, max_tail_lines: int = 16) -> bool:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     lpath = Path(lock_path) if lock_path is not None else target.parent / f".{target.name}.lock"
     ev_ep, lfd = (_row_epoch(event) or time.time()), os.open(str(lpath), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         flock_exclusive(lfd, nonblocking=False)
-        if coalesce_key is not None and window_s > 0 and target.is_file() and target.stat().st_size > 0:
-            read_from = max(0, target.stat().st_size - _COALESCE_TAIL_BYTES)
+        if coalesce_key is not None and window_s > 0 and target.is_file() and (sz := target.stat().st_size) > 0:
+            read_from = max(0, sz - 16384)
             with target.open("r+b") as fh:
                 fh.seek(read_from)
-                chunk, prefix_len = fh.read(), 0
+                chunk, plen = fh.read(), 0
                 if read_from > 0:
                     nl = chunk.find(b"\n")
-                    prefix_len, chunk = ((nl + 1, chunk[nl + 1 :]) if nl >= 0 else (0, b""))
-                raw_lines = chunk.splitlines(keepends=True) if chunk else []
-                for idx in range(len(raw_lines) - 1, max(0, len(raw_lines) - max(1, int(max_tail_lines))) - 1, -1):
-                    if not raw_lines[idx].strip():
-                        continue
-                    try:
-                        obj = json.loads(raw_lines[idx].decode("utf-8", errors="replace"))
-                    except ValueError:
-                        continue
-                    if not isinstance(obj, dict) or not _row_matches_key(obj, coalesce_key):
-                        continue
-                    row_ep = _row_epoch(obj)
-                    if row_ep is not None and 0.0 <= (ev_ep - row_ep) <= window_s:
-                        obj["suppressed_count"] = int(obj.get("suppressed_count") or 0) + 1
-                        obj["last_seen_ts"] = event.get("ts") or event.get("ts_utc")
-                        raw_lines[idx] = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-                        new_tail, write_pos = b"".join(raw_lines), read_from + prefix_len
-                        fh.seek(write_pos)
-                        fh.write(new_tail)
-                        fh.truncate(write_pos + len(new_tail))
-                        fh.flush()
-                        return True
-        out_event = dict(event)
+                    plen, chunk = (nl + 1, chunk[nl + 1 :]) if nl >= 0 else (0, b"")
+                lines = chunk.splitlines(keepends=True) if chunk else []
+                for idx in range(len(lines) - 1, max(0, len(lines) - max(1, int(max_tail_lines))) - 1, -1):
+                    if lines[idx].strip():
+                        with contextlib.suppress(ValueError):
+                            obj = json.loads(lines[idx].decode("utf-8", errors="replace"))
+                            match = isinstance(obj, dict) and ((obj.get("action"), obj.get("reason"), obj.get("session_hash")) == coalesce_key if len(coalesce_key) == 3 else (isinstance(sig := obj.get("_coalesce_key"), list) and tuple(sig) == coalesce_key))
+                            if match and (rp := _row_epoch(obj)) is not None and 0.0 <= (ev_ep - rp) <= window_s:
+                                obj["suppressed_count"] = int(obj.get("suppressed_count") or 0) + 1
+                                obj["last_seen_ts"] = event.get("ts") or event.get("ts_utc")
+                                lines[idx] = _jsonl_bytes(obj)
+                                tail, wpos = b"".join(lines), read_from + plen
+                                fh.seek(wpos)
+                                fh.write(tail)
+                                fh.truncate(wpos + len(tail))
+                                fh.flush()
+                                return True
+        out = dict(event)
         if coalesce_key is not None and len(coalesce_key) != 3:
-            out_event["_coalesce_key"] = list(coalesce_key)
+            out["_coalesce_key"] = list(coalesce_key)
         with target.open("ab") as fh:
-            fh.write((json.dumps(out_event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+            fh.write(_jsonl_bytes(out))
             fh.flush()
         return False
     finally:
@@ -545,131 +537,91 @@ def append_jsonl_coalesced(
         with contextlib.suppress(OSError):
             os.close(lfd)
 
-def build_local_llm_headers(
-    api_key_env: Optional[str] = None, *, api_key: Optional[str] = None,
-    content_type_json: bool = True, extra_headers: Optional[Mapping[str, str]] = None,
-) -> Dict[str, str]:
-    """Construct HTTP headers for local OpenAI-compatible endpoints without persisting secrets."""
-    headers: Dict[str, str] = {"Content-Type": "application/json"} if content_type_json else {}
-    headers.update({str(k): str(v) for k, v in (extra_headers or {}).items() if k and v is not None})
-    secret = (api_key or "").strip() or (os.environ.get(str(api_key_env).strip(), "").strip() if api_key_env and str(api_key_env).strip() else "")
-    if secret:
-        headers["Authorization"] = f"Bearer {secret}"
-    return headers
+def build_local_llm_headers(api_key_env: Optional[str] = None, *, api_key: Optional[str] = None, content_type_json: bool = True, extra_headers: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    h = {"Content-Type": "application/json"} if content_type_json else {}
+    h.update({str(k): str(v) for k, v in (extra_headers or {}).items() if k and v is not None})
+    if sec := (api_key or "").strip() or (os.environ.get(str(api_key_env).strip(), "").strip() if api_key_env and str(api_key_env).strip() else ""):
+        h["Authorization"] = f"Bearer {sec}"
+    return h
 
-def _extract_account_index(url: Any) -> Optional[int]:
-    """Extract numeric `/u/<index>` Google account index from a Gemini URL when present."""
-    m = _ACCOUNT_INDEX_RE.search(str(url or "").strip())
-    return int(m.group(1)) if m else None
+def _extract_account_index(url):
+    return int(m.group(1)) if (m := re.search(r"/u/(\d+)(?:/|$|\?|#)", str(url or "").strip())) else None
 
-def _probe_tcp_loopback(port: int, timeout: float = 0.25) -> bool:
-    """Return True if a TCP loopback socket accepts connections on `127.0.0.1:<port>`."""
+def _probe_tcp_loopback(port, timeout=0.25):
     import socket
-
-    if not (1 <= port <= 65535):
-        return False
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+    if 1 <= port <= 65535:
+        with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), timeout=timeout):
             return True
-    except OSError:
-        return False
+    return False
 
-def _parse_proc_stat_entry(stat_path: str) -> Optional[Tuple[str, int, str]]:
-    """Return `(comm, ppid, starttime_ticks)` from `/proc/<pid>/stat` or None."""
-    try:
+def _parse_proc_stat_entry(stat_path):
+    with contextlib.suppress(OSError, ValueError):
         raw = Path(stat_path).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    lp, rp = raw.find("("), raw.rfind(")")
-    rest = raw[rp + 1 :].split() if lp >= 0 and rp > lp else []
-    if len(rest) <= 19:
-        return None
-    with contextlib.suppress(ValueError):
-        if rest[19].strip():
+        lp, rp = raw.find("("), raw.rfind(")")
+        rest = raw[rp + 1 :].split() if lp >= 0 and rp > lp else []
+        if len(rest) > 19 and rest[19].strip():
             return raw[lp + 1 : rp], int(rest[1]), rest[19].strip()
     return None
 
-def _parse_proc_cmdline_conversation(cmdline_path: str) -> Optional[str]:
-    """Extract `--conversation=<uuid>` or `--conversation <uuid>` from `/proc/<pid>/cmdline`."""
-    try:
-        raw = Path(cmdline_path).read_bytes()
-    except OSError:
-        return None
-    args = [part.decode("utf-8", errors="ignore").strip() for part in raw.split(b"\x00")] if raw else []
-    for idx, arg in enumerate(args):
-        if arg.startswith("--conversation="):
-            return arg.split("=", 1)[1].strip() or None
-        if arg == "--conversation" and idx + 1 < len(args):
-            return args[idx + 1].strip() or None
+def _parse_proc_cmdline_conversation(cmdline_path):
+    with contextlib.suppress(OSError):
+        args = [p.decode("utf-8", errors="ignore").strip() for p in Path(cmdline_path).read_bytes().split(b"\x00")]
+        for i, a in enumerate(args):
+            if a.startswith("--conversation="):
+                return a.split("=", 1)[1].strip() or None
+            if a == "--conversation" and i + 1 < len(args):
+                return args[i + 1].strip() or None
     return None
 
-def _resolve_agy_ancestor_identity(*, proc_root: Optional[str] = "/proc") -> Tuple[int, str, Optional[str]]:
-    """Walk up `/proc/<pid>/stat` up to 6 hops to find nearest `agy*` ancestor."""
+def _resolve_agy_ancestor_identity(*, proc_root="/proc"):
     root, ppid = ("/proc" if proc_root is None else proc_root), os.getppid()
     if not root or not os.path.isdir(root):
         return ppid, "noproc", None
-    cur_pid, direct_info, visited = ppid, None, set()
+    cur, direct, seen = ppid, None, set()
     for hop in range(6):
-        if cur_pid <= 1 or cur_pid in visited:
+        if cur <= 1 or cur in seen or (st := _parse_proc_stat_entry(os.path.join(root, str(cur), "stat"))) is None:
             break
-        visited.add(cur_pid)
-        stat_info = _parse_proc_stat_entry(os.path.join(root, str(cur_pid), "stat"))
-        if stat_info is None:
-            break
-        comm, next_ppid, starttime = stat_info
-        conv_id = _parse_proc_cmdline_conversation(os.path.join(root, str(cur_pid), "cmdline"))
+        seen.add(cur)
+        cid = _parse_proc_cmdline_conversation(os.path.join(root, str(cur), "cmdline"))
         if hop == 0:
-            direct_info = (cur_pid, starttime, conv_id)
-        if comm.startswith("agy"):
-            return cur_pid, starttime, conv_id
-        cur_pid = next_ppid
-    return direct_info if direct_info is not None else (ppid, "noproc", None)
+            direct = (cur, st[2], cid)
+        if st[0].startswith("agy"):
+            return cur, st[2], cid
+        cur = st[1]
+    return direct if direct is not None else (ppid, "noproc", None)
 
 def make_ancestor_resolver(get_proc_root: Any) -> Any:
-    """Bind `_resolve_agy_ancestor_identity` to a module-level `_PROC_ROOT` getter for testability."""
-    def _bound(*, proc_root: Optional[str] = None) -> Tuple[int, str, Optional[str]]:
-        return _resolve_agy_ancestor_identity(proc_root=get_proc_root() if proc_root is None else proc_root)
-    return _bound
+    return lambda *, proc_root=None: _resolve_agy_ancestor_identity(proc_root=get_proc_root() if proc_root is None else proc_root)
 
 def allocate_waterfill_budgets(sizes: Sequence[int], total_budget: int) -> List[int]:
-    """Allocate `total_budget` across `sizes` using O(N log N) max-min water-filling."""
     n, clean, budget = len(sizes), [max(0, int(s)) for s in sizes], max(0, int(total_budget))
-    if n == 0 or budget == 0:
-        return [0] * n
-    if sum(clean) <= budget:
-        return clean
+    if n == 0 or budget == 0 or sum(clean) <= budget:
+        return [0] * n if (n == 0 or budget == 0) else clean
     alloc, order, rem_b, rem_c = [0] * n, sorted(range(n), key=lambda i: clean[i]), budget, n
     for pos, idx in enumerate(order):
         if clean[idx] <= rem_b // rem_c:
             alloc[idx], rem_b, rem_c = clean[idx], rem_b - clean[idx], rem_c - 1
         else:
-            tail = order[pos:]
-            base, rem = divmod(rem_b, len(tail))
+            base, rem = divmod(rem_b, len(tail := order[pos:]))
             for k, t_idx in enumerate(sorted(tail)):
                 alloc[t_idx] = base + (1 if k < rem else 0)
             break
     return alloc
 
 def trim_text_at_line_boundary(text: str, max_bytes: int, *, marker: str = "") -> str:
-    """Trim UTF-8 `text` to `<= max_bytes` without slicing mid-codepoint or mid-line when possible."""
     limit = max(0, int(max_bytes))
     if limit == 0 or not text:
         return ""
-    raw = text.encode("utf-8")
-    if len(raw) <= limit:
+    if len(raw := text.encode("utf-8")) <= limit:
         return text
-    mark_bytes = marker.encode("utf-8") if marker else b""
-    keep = limit - len(mark_bytes)
-    if keep <= 0:
-        return mark_bytes[:limit].decode("utf-8", errors="ignore")
-    sliced = raw[:keep]
-    nl = sliced.rfind(b"\n")
+    mark_b = marker.encode("utf-8") if marker else b""
+    if (keep := limit - len(mark_b)) <= 0:
+        return mark_b[:limit].decode("utf-8", errors="ignore")
+    nl = (sliced := raw[:keep]).rfind(b"\n")
     return (sliced[: nl + 1] if nl > 0 else sliced).decode("utf-8", errors="ignore") + marker
 
 def resolve_path_safe(candidate: PathLike, allowed_roots: Sequence[PathLike]) -> Path:
-    """Resolve `candidate` via `realpath` and reject any symlink or traversal outside `allowed_roots`."""
-    roots = [os.path.realpath(str(Path(r).expanduser())) for r in allowed_roots if r]
-    if not roots:
+    if not (roots := [os.path.realpath(str(Path(r).expanduser())) for r in allowed_roots if r]):
         raise ValueError("allowed_roots must not be empty")
     real_target = os.path.realpath(str(Path(candidate).expanduser()))
     for root in roots:
@@ -679,7 +631,6 @@ def resolve_path_safe(candidate: PathLike, allowed_roots: Sequence[PathLike]) ->
     raise ValueError(f"Path resolves outside allowed roots: {candidate}")
 
 def non_interactive_subprocess_env(base_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
-    """Return subprocess environment with interactive Git credential prompts disabled."""
     env = dict(os.environ if base_env is None else base_env)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env.setdefault("GCM_INTERACTIVE", "never")
@@ -687,9 +638,65 @@ def non_interactive_subprocess_env(base_env: Optional[Mapping[str, str]] = None)
     return env
 
 def tail_ring_buffer(text: str, max_bytes: int = 2048) -> str:
-    """Keep only the trailing `<= max_bytes` UTF-8 slice for compact error diagnostics."""
     limit = max(0, int(max_bytes))
-    if limit == 0 or not text:
-        return ""
-    raw = text.encode("utf-8", errors="replace")
-    return text if len(raw) <= limit else raw[-limit:].decode("utf-8", errors="ignore")
+    return "" if (limit == 0 or not text) else (text if len(raw := text.encode("utf-8", errors="replace")) <= limit else raw[-limit:].decode("utf-8", errors="ignore"))
+
+def safe_uds_sock_path(runtime_dir: PathLike, epoch_id: str) -> Path:
+    import hashlib
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(epoch_id or ""))
+    tag = clean if 0 < len(clean) <= 10 else hashlib.sha256(str(epoch_id or "ep").encode("utf-8")).hexdigest()[:10]
+    cand = Path(runtime_dir) / f"e_{tag}.sock"
+    return cand if len(str(cand).encode("utf-8")) <= 95 else Path(f"/tmp/ab-{os.getuid() if hasattr(os, 'getuid') else 0}") / f"e_{tag}.sock"
+
+def uds_write_frame(sock: Any, obj: Any, max_bytes: int = 16_777_216) -> None:
+    import struct
+    if len(raw := _jsonl_bytes(obj)[:-1]) > max_bytes:
+        raise ValueError(f"UDS frame exceeds {max_bytes} bytes")
+    sock.sendall(struct.pack("!I", len(raw)) + raw)
+
+def _recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        with contextlib.suppress(OSError):
+            if (chunk := sock.recv(n - len(buf))):
+                buf.extend(chunk)
+                continue
+        return None
+    return bytes(buf)
+
+def uds_read_frame(sock: Any, max_bytes: int = 16_777_216) -> Optional[Dict[str, Any]]:
+    import struct
+    if (hdr := _recv_exact(sock, 4)) is None:
+        return None
+    (length,) = struct.unpack("!I", hdr)
+    if 0 < length <= max_bytes and (body := _recv_exact(sock, length)) is not None:
+        with contextlib.suppress(UnicodeDecodeError, ValueError):
+            return p if isinstance(p := json.loads(body.decode("utf-8")), dict) else None
+    return None
+
+def parse_antigravity_source_metadata(env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    src, meta = (os.environ if env is None else env), {}
+    with contextlib.suppress(ValueError, TypeError):
+        if (raw := str(src.get("ANTIGRAVITY_SOURCE_METADATA") or "").strip()) and isinstance(d := json.loads(raw), dict):
+            meta = d
+    tcid = meta.get("tool", {}).get("conversationId") if isinstance(meta.get("tool"), dict) else None
+    cid = str(meta.get("conversationId") or tcid or src.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip() or None
+    rcid = str(meta.get("rootConversationId") or "").strip() or None
+    is_child = bool(cid and rcid and cid != rcid)
+    return {"conversation_id": cid, "root_conversation_id": rcid, "is_child": is_child, "caller_kind": "child" if is_child else ("root" if (cid and rcid and cid == rcid) else ("standalone" if cid else "unknown"))}
+
+def normalize_ws_lower(text: Any) -> str: return " ".join(str(text or "").split()).lower()
+
+@functools.lru_cache(maxsize=1)
+def _safety_rules():
+    sec = r"(?:AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|sk-[A-Za-z0-9_-]{20,}|1//[0-9A-Za-z_-]{20,}|-----BEGIN\s+[A-Z0-9 ]+PRIVATE\s+KEY-----|(?:api[_-]?key|secret|token|password|passwd)\s*[:=]\s*['\"]?[A-Za-z0-9._/+=-]{12,})"
+    return (("mutation_intent", re.compile(MUTATION_INTENT_PATTERN, re.I)), ("session_referential", re.compile(COMPLETION_SIGNAL_PATTERN, re.I)), ("explicit_bridge_orchestration", re.compile(COLLAB_SIGNAL_PATTERN, re.I)), ("references_local_context", re.compile(LOCAL_CONTEXT_HINT_PATTERN, re.I))), re.compile(r"https?://\S+", re.I), re.compile(sec, re.I)
+
+def is_safe_for_background_predispatch_common(prompt: str, *, tier: str = "everyday", max_chars: int = 4000) -> Tuple[bool, str]:
+    if not (text := str(prompt or "").strip()) or tier != "everyday" or len(text) > max_chars:
+        return False, ("empty_prompt" if not text else ("not_everyday_tier" if tier != "everyday" else "exceeds_max_chars"))
+    rules, url_re, sec_re = _safety_rules()
+    scan = url_re.sub(" ", text)
+    if (hit := next((r for r, p in rules if p.search(scan)), None)):
+        return False, hit
+    return (False, "possible_inline_secret") if sec_re.search(text) else (True, "eligible")

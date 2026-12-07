@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Clean repository snapshot sanitizer and secret redactor for AGY <-> Gemini Bridge."""
-
 from __future__ import annotations
 
 import contextlib
@@ -9,89 +8,92 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
+from _bridge_util import _atomic_write_json, _atomic_write_text, _run_git, trim_text_at_line_boundary
 
-from _bridge_util import _atomic_write_text, git_ceiling_env, safe_git_argv
-
-HARD_EXCLUDED_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__", "build", "dist"})
-HARD_EXCLUDED_FILE_GLOBS = (
-    ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", ".npmrc", ".pypirc", ".netrc",
-    "*adc*.json", "*rclone.conf*", "*token*", "*.gguf", "*.safetensors", "*.pt", "*.bin",
+HARD_EXCLUDED_DIRS = frozenset(".git node_modules .venv venv __pycache__ build dist".split())
+HARD_EXCLUDED_FILE_GLOBS = tuple(
+    ".env .env.* *.pem *.key *.p12 *.pfx *.jks .npmrc .pypirc .netrc "
+    "*adc*.json *rclone.conf* *token* *.gguf *.safetensors *.pt *.bin".split()
 )
-BINARY_EXTENSIONS = frozenset(".a .avi .bmp .bz2 .ckpt .class .dat .db .dll .dmg .dylib .eot .exe .flac .gif .gz .ico .iso .jar .jpeg .jpg .mkv .mov .mp3 .mp4 .o .obj .onnx .otf .pdf .png .pth .pyc .pyo .rar .so .sqlite .sqlite3 .tar .tgz .ttf .wav .webm .webp .whl .woff .woff2 .xz .zip .7z".split())
-
-_IDENT_CHARS = frozenset("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
-_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----")
-_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,64}PRIVATE KEY-----")
-_PEM_B64_RE = re.compile(r"^[A-Za-z0-9+/=]{1,256}$")
-_BEARER_FAST_RE = re.compile(r"(?i)(bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
-_AUTH_PREFIX_RE = re.compile(r"(?i)authorization\s*[:=]\s*['\"]?$")
-_URI_USERINFO_RE = re.compile(r"://[^/\s:@]{1,256}:[^/\s@]{1,256}@")
-
-# Literal-prefix token patterns unlock C FASTSEARCH while _subn_wb enforces word boundaries.
-_TOKEN_RULES: Tuple[Tuple[Tuple[str, ...], re.Pattern, str], ...] = (
-    (("AIza",), re.compile(r"AIza[0-9A-Za-z\-_]{20,}\b"), "[REDACTED_GOOGLE_API_KEY]"),
-    (("1//",), re.compile(r"1//[0-9A-Za-z\-_]{20,}\b"), "<REDACTED_GOOGLE_REFRESH_TOKEN>"),
-    (("ya29.",), re.compile(r"ya29\.[0-9A-Za-z\-_]{15,}\b"), "[REDACTED_OAUTH_ACCESS_TOKEN]"),
-    (("GOCSPX-",), re.compile(r"GOCSPX-[0-9A-Za-z\-_]{12,}\b"), "[REDACTED_OAUTH_CLIENT_SECRET]"),
-    (("ghp_", "gho_", "ghu_", "ghs_", "ghr_"), re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}\b"), "[REDACTED_GITHUB_TOKEN]"),
-    (("github_pat_",), re.compile(r"github_pat_[A-Za-z0-9_]{20,}\b"), "[REDACTED_GITHUB_PAT]"),
-    (("sk-",), re.compile(r"sk-[A-Za-z0-9\-_]{16,}\b"), "[REDACTED_API_KEY]"),
-    (("AKIA",), re.compile(r"AKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_ACCESS_KEY]"),
-    (("ASIA",), re.compile(r"ASIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_ACCESS_KEY]"),
-    (("sk_live_", "sk_test_", "rk_live_", "rk_test_"), re.compile(r"[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\b"), "[REDACTED_STRIPE_KEY]"),
-    (("hf_",), re.compile(r"hf_[A-Za-z0-9]{20,}\b"), "[REDACTED_HF_TOKEN]"),
-    (("xox",), re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}\b"), "[REDACTED_SLACK_TOKEN]"),
-    (("eyJ",), re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\b"), "[REDACTED_JWT]"),
+BINARY_EXTENSIONS = frozenset(
+    ".a .avi .bmp .bz2 .ckpt .class .dat .db .dll .dmg .dylib .eot .exe .flac .gif .gz .ico .iso "
+    ".jar .jpeg .jpg .mkv .mov .mp3 .mp4 .o .obj .onnx .otf .pdf .png .pth .pyc .pyo .rar .so "
+    ".sqlite .sqlite3 .tar .tgz .ttf .wav .webm .webp .whl .woff .woff2 .xz .zip .7z".split()
 )
+_IDENT = frozenset("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
+_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----"
+    r"(?:[^\r\n]*?(?P<end1>-----END [A-Z0-9 ]{0,64}PRIVATE KEY-----)"
+    r"|(?:(?:\r?\n[ \t]*[A-Za-z0-9+/=]{1,256}[ \t]*(?=\r?\n|$)){0,128}"
+    r"(?:\r?\n[^\r\n]*?(?P<end2>-----END [A-Z0-9 ]{0,64}PRIVATE KEY-----)|)))"
+)
+_BEARER_RE = re.compile(r"(?i)(bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
+_AUTH_PFX_RE = re.compile(r"(?i)authorization\s*[:=]\s*['\"]?$")
+_URI_USER_RE = re.compile(r"://[^/\s:@]{1,256}:[^/\s@]{1,256}@")
+_TOKEN_RULES = tuple((h, re.compile(p), r) for h, p, r in (
+    (("AIza",), r"AIza[0-9A-Za-z\-_]{20,}\b", "[REDACTED_GOOGLE_API_KEY]"),
+    (("1//",), r"1//[0-9A-Za-z\-_]{20,}\b", "<REDACTED_GOOGLE_REFRESH_TOKEN>"),
+    (("ya29.",), r"ya29\.[0-9A-Za-z\-_]{15,}\b", "[REDACTED_OAUTH_ACCESS_TOKEN]"),
+    (("GOCSPX-",), r"GOCSPX-[0-9A-Za-z\-_]{12,}\b", "[REDACTED_OAUTH_CLIENT_SECRET]"),
+    (("ghp_", "gho_", "ghu_", "ghs_", "ghr_"), r"gh[pousr]_[A-Za-z0-9]{20,}\b", "[REDACTED_GITHUB_TOKEN]"),
+    (("github_pat_",), r"github_pat_[A-Za-z0-9_]{20,}\b", "[REDACTED_GITHUB_PAT]"),
+    (("sk-",), r"sk-[A-Za-z0-9\-_]{16,}\b", "[REDACTED_API_KEY]"),
+    (("AKIA",), r"AKIA[0-9A-Z]{16}\b", "[REDACTED_AWS_ACCESS_KEY]"),
+    (("ASIA",), r"ASIA[0-9A-Z]{16}\b", "[REDACTED_AWS_ACCESS_KEY]"),
+    (("sk_live_", "sk_test_", "rk_live_", "rk_test_"), r"[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\b", "[REDACTED_STRIPE_KEY]"),
+    (("hf_",), r"hf_[A-Za-z0-9]{20,}\b", "[REDACTED_HF_TOKEN]"),
+    (("xox",), r"xox[baprs]-[A-Za-z0-9\-]{10,}\b", "[REDACTED_SLACK_TOKEN]"),
+    (("eyJ",), r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\b", "[REDACTED_JWT]"),
+))
 _KV_HINTS = ("_token", "_secret", "_key", "apikey", "password", "passwd")
-_KV_SECRET_RE = re.compile(
-    r"(?i)(?P<kw>refresh_token|access_token|id_token|client_secret|api_key|apikey"
-    r"|secret_key|private_key|auth_token|aws_secret_access_key|password|passwd)"
+_KV_RE = re.compile(
+    r"(?i)(?P<kw>refresh_token|access_token|id_token|client_secret|api_key|apikey|"
+    r"secret_key|private_key|auth_token|aws_secret_access_key|password|passwd)"
     r"""(?:(?P<jsep>"?\s*:\s*")(?P<jval>[^"\n]{6,})(?P<jend>")|(?P<gsep>\s*[:=]\s*['"]?)(?P<gval>[^\s'"\n#,;]{6,})(?P<gend>['"]?))"""
 )
-_SAFE_VALUE_SKIP = frozenset({"none", "null", "true", "false", "undefined", "optional", "string", "str", "bytes", "secret", "token"})
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_SAFE_VALS = frozenset("none null true false undefined optional string str bytes secret token".split())
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _DIAG_EXT_RE = re.compile(r"\.(?:py|rs|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|java):\d+")
-_DIAGNOSTIC_LINE_RE = re.compile(
-    r"(?:\b(?:FAILED|ERROR|FATAL|PANIC)\b|\bpanic:|Traceback\s*\(most\s+recent\s+call\s+last\):"
-    r"|(?:Error|Exception)\b:|\b(?:AssertionError|RuntimeError|TypeError|ValueError|AttributeError|KeyError|ImportError|ModuleNotFoundError|SyntaxError|OSError)\b"
-    r"|\berror\[E\d+\]:|\berror\s+TS\d+:|[A-Za-z0-9_./-]\.(?:py|rs|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|java):\d+(?::\d+)?:)"
+_DIAG_RE = re.compile(
+    r"(?:\b(?:FAILED|ERROR|FATAL|PANIC)\b|\bpanic:|Traceback\s*\(most\s+recent\s+call\s+last\):|"
+    r"(?:Error|Exception)\b:|\b(?:AssertionError|RuntimeError|TypeError|ValueError|AttributeError|"
+    r"KeyError|ImportError|ModuleNotFoundError|SyntaxError|OSError)\b|\berror\[E\d+\]:|\berror\s+TS\d+:|"
+    r"[A-Za-z0-9_./-]\.(?:py|rs|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|java):\d+(?::\d+)?:)"
 )
-_BOILERPLATE_LINE_RE = re.compile(
-    r"^\s*(?:(?:Compiling|Downloading|Fetching|Installing|Building|Collecting|Using\s+cached|Locking|Updating|Resolving|Checking|Fresh)\b.*|.*\bPASSED\b.*|[.\s]{3,})$"
+_BOILER_RE = re.compile(
+    r"^\s*(?:(?:Compiling|Downloading|Fetching|Installing|Building|Collecting|Using\s+cached|"
+    r"Locking|Updating|Resolving|Checking|Fresh)\b.*|.*\bPASSED\b.*|[.\s]{3,})$"
 )
+_DIAG_FAST = tuple("Error ERROR FAILED Exception error FATAL PANIC panic: Traceback".split())
 
-def _is_within_dir(child: Path, parent: Path) -> bool:
+
+def _within(child: Path, parent: Path) -> bool:
     with contextlib.suppress(ValueError):
         child.resolve().relative_to(parent.resolve())
         return True
     return False
 
+
 def is_excluded_rel_path(rel_path: str) -> Tuple[bool, str]:
-    """Return (excluded, reason) for a repository-relative path."""
-    norm = rel_path.replace("\\", "/").strip()
+    norm = rel_path.replace("\\", "/").strip().lstrip("/")
     while norm.startswith("./"):
-        norm = norm[2:]
-    norm = norm.lstrip("/")
+        norm = norm[2:].lstrip("/")
     if not norm:
         return True, "empty_path"
     parts = [p for p in norm.split("/") if p]
-    bad_dir = next((p for p in parts if p in HARD_EXCLUDED_DIRS), None)
-    if bad_dir:
-        return True, f"excluded_dir:{bad_dir}"
-    lower_name = parts[-1].lower()
-    bad_glob = next((g for g in HARD_EXCLUDED_FILE_GLOBS if fnmatch.fnmatch(lower_name, g.lower())), None)
-    if bad_glob:
-        return True, f"excluded_pattern:{bad_glob}"
-    ext = Path(lower_name).suffix
+    if bad_d := next((p for p in parts if p in HARD_EXCLUDED_DIRS), None):
+        return True, f"excluded_dir:{bad_d}"
+    low = parts[-1].lower()
+    if bad_g := next((g for g in HARD_EXCLUDED_FILE_GLOBS if fnmatch.fnmatch(low, g)), None):
+        return True, f"excluded_pattern:{bad_g}"
+    ext = Path(low).suffix
     return (True, f"binary_extension:{ext}") if ext in BINARY_EXTENSIONS else (False, "")
 
+
 def is_binary_bytes(raw: bytes) -> bool:
-    """Detect binary content via NUL bytes or UTF-8 decode failure."""
     if not raw or b"\x00" in raw[:8192]:
         return bool(raw)
     with contextlib.suppress(UnicodeDecodeError):
@@ -99,210 +101,147 @@ def is_binary_bytes(raw: bytes) -> bool:
         return False
     return True
 
-def _is_structured_json_or_jsonl(text: str) -> bool:
-    s = text.strip()
-    if s and s[0] in ("{", "["):
+
+def _is_json_text(text: str) -> bool:
+    if (s := text.strip()) and s[0] in ("{", "["):
         with contextlib.suppress(ValueError, TypeError):
             json.loads(s)
             return True
-    non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()][:20]
-    if len(non_empty) >= 2 and all(ln[0] in ("{", "[") for ln in non_empty):
+    rows = [ln.strip() for ln in text.splitlines() if ln.strip()][:20]
+    if len(rows) >= 2 and all(ln[0] in ("{", "[") for ln in rows):
         with contextlib.suppress(ValueError, TypeError):
-            return all(json.loads(ln) is not None or True for ln in non_empty)
+            for ln in rows:
+                json.loads(ln)
+            return True
     return False
 
-def _fit_utf8_bytes(text: str, max_bytes: int) -> str:
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    marker = "\n... [truncated to byte budget] ..."
-    keep = max(0, max_bytes - len(marker.encode("utf-8")))
-    return encoded[:keep].decode("utf-8", errors="ignore").rstrip() + marker[:max_bytes]
 
-def _select_edge_indices(lines: Sequence[str], indices: Iterable[int], budget: int) -> Tuple[List[int], int]:
-    selected, used, dups, prev = [], 0, 0, None
-    for i in indices:
+def _pick_edges(lines: List[str], seq, budget: int) -> List[int]:
+    sel, used, prev = [], 0, None
+    for i in seq:
         norm = lines[i].strip()
-        if prev is not None and norm == prev and norm:
-            dups += 1
+        if norm and norm == prev:
             continue
         b = len(lines[i].encode("utf-8")) + 1
-        if (selected and used + b > budget) or b > budget:
+        if (sel and used + b > budget) or b > budget:
             break
-        selected.append(i)
-        used += b
-        prev = norm
-    return selected, dups
+        sel.append(i)
+        used, prev = used + b, norm
+    return sel
+
 
 def compact_tool_stdout(text: str, *, is_diff: bool = False, max_bytes: int = 8192) -> str:
-    """Compact oversized non-diff/non-JSON CLI stdout deterministically with 100% diagnostic retention."""
-    if is_diff or not text or max_bytes <= 0 or len(text.encode("utf-8")) <= max_bytes:
+    """Compact oversized non-diff/non-JSON CLI stdout deterministically with diagnostic retention."""
+    if is_diff or not text or max_bytes <= 0 or len(text.encode("utf-8")) <= max_bytes or text.lstrip().startswith(("diff --git ", "--- ", "@@ ")) or _is_json_text(text):
         return text
-    if text.lstrip().startswith(("diff --git ", "--- ", "@@ ")) or _is_structured_json_or_jsonl(text):
-        return text
-    clean_text = _ANSI_ESCAPE_RE.sub("", text) if "\x1b" in text else text
-    lines = [ln.rsplit("\r", 1)[-1] for ln in clean_text.splitlines()] if "\r" in clean_text else clean_text.splitlines()
-    if len(lines) <= 2:
-        return _fit_utf8_bytes("\n".join(lines) + ("\n" if text.endswith("\n") else ""), max_bytes)
-    budget = max(256, int(max_bytes))
-    head_budget = tail_budget = max(48, int(budget * 0.15))
-    diag_budget = max(64, budget - head_budget - tail_budget - 160)
-    diag_core = [
-        i for i, ln in enumerate(lines)
-        if ("Error" in ln or "ERROR" in ln or "FAILED" in ln or "Exception" in ln or "error" in ln
-            or "FATAL" in ln or "PANIC" in ln or "panic:" in ln or "Traceback" in ln
-            or ("." in ln and ":" in ln and _DIAG_EXT_RE.search(ln))) and _DIAGNOSTIC_LINE_RE.search(ln)
-    ]
-    diag_core_set, diag_win = set(diag_core), set()
-    for i in diag_core:
-        diag_win.update(range(max(0, i - 1), min(len(lines), i + 4)))
-    cands = lambda seq: (i for i in seq if i in diag_win or not _BOILERPLATE_LINE_RE.match(lines[i]))
-    head_idx, _ = _select_edge_indices(lines, cands(range(len(lines))), head_budget)
-    head_end = (head_idx[-1] + 1) if head_idx else 0
-    tail_rev, _ = _select_edge_indices(lines, cands(range(len(lines) - 1, head_end - 1, -1)), tail_budget)
-    tail_idx = list(reversed(tail_rev))
-    tail_start, edge_set = (tail_idx[0] if tail_idx else len(lines)), set(head_idx) | set(tail_idx)
-    diag_idx, seen_diag, used_diag = [], {lines[i].strip() for i in edge_set if lines[i].strip()}, 0
-    for i in diag_core + [j for j in sorted(diag_win) if j not in diag_core_set]:
-        norm = lines[i].strip()
-        if i in edge_set or i < head_end or i >= tail_start or (norm and norm in seen_diag):
-            continue
-        if norm:
-            seen_diag.add(norm)
-        b = len(lines[i].encode("utf-8")) + 1
-        gap = 40 if (not diag_idx or abs(i - diag_idx[-1]) > 1) else 0
-        if used_diag + b + gap <= diag_budget:
-            diag_idx.append(i)
-            used_diag += b + gap
-    kept = sorted(edge_set | set(diag_idx))
-    if not kept:
-        return _fit_utf8_bytes("\n".join(lines) + ("\n" if text.endswith("\n") else ""), max_bytes)
-    out_lines, prev_i = [], -1
-    for idx in [*kept, len(lines)]:
-        if idx - prev_i - 1 > 0:
-            out_lines.append(f"... [compacted {idx - prev_i - 1} lines] ...")
-        if idx < len(lines):
-            out_lines.append(lines[idx])
-        prev_i = idx
-    result = "\n".join(out_lines) + ("\n" if text.endswith("\n") else "")
-    return result if len(result.encode("utf-8")) <= max_bytes else _fit_utf8_bytes(result, max_bytes)
+    clean = _ANSI_RE.sub("", text) if "\x1b" in text else text
+    lines = [ln.rsplit("\r", 1)[-1] for ln in clean.splitlines()] if "\r" in clean else clean.splitlines()
+    nl, raw_res = ("\n" if text.endswith("\n") else ""), "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+    if len(lines) > 2:
+        hb = tb = max(48, int((budget := max(256, int(max_bytes))) * 0.15))
+        db = max(64, budget - hb - tb - 160)
+        d_core = [i for i, ln in enumerate(lines) if (any(k in ln for k in _DIAG_FAST) or ("." in ln and ":" in ln and _DIAG_EXT_RE.search(ln))) and _DIAG_RE.search(ln)]
+        d_win = {j for i in d_core for j in range(max(0, i - 1), min(len(lines), i + 4))}
+        elig = [i for i in range(len(lines)) if i in d_win or not _BOILER_RE.match(lines[i])]
+        h_idx = _pick_edges(lines, elig, hb)
+        h_end = (h_idx[-1] + 1) if h_idx else 0
+        t_idx = list(reversed(_pick_edges(lines, (i for i in reversed(elig) if i >= h_end), tb)))
+        t_start, edge = (t_idx[0] if t_idx else len(lines)), set(h_idx) | set(t_idx)
+        d_idx, seen, used = [], {lines[i].strip() for i in edge if lines[i].strip()}, 0
+        for i in list(dict.fromkeys([*d_core, *sorted(d_win)])):
+            norm = lines[i].strip()
+            if i not in edge and h_end <= i < t_start and not (norm and norm in seen):
+                if norm:
+                    seen.add(norm)
+                b = len(lines[i].encode("utf-8")) + 1
+                gap = 40 if (not d_idx or abs(i - d_idx[-1]) > 1) else 0
+                if used + b + gap <= db:
+                    d_idx.append(i)
+                    used += b + gap
+        if kept := sorted(edge | set(d_idx)):
+            out, prev = [], -1
+            for idx in (*kept, len(lines)):
+                if idx - prev - 1 > 0:
+                    out.append(f"... [compacted {idx - prev - 1} lines] ...")
+                if idx < len(lines):
+                    out.append(lines[idx])
+                prev = idx
+            raw_res = "\n".join(out) + nl
+    return raw_res if len(raw_res.encode("utf-8")) <= max_bytes else trim_text_at_line_boundary(raw_res, max_bytes, marker="\n... [truncated to byte budget] ...")
 
-def _redact_pem_lines(text: str) -> Tuple[str, int]:
-    """Per-call stateful line-sliced PEM redactor with 128-line / non-base64 auto-close."""
-    out, count, in_pem, pem_lines, pem_prefix, last_eol = [], 0, False, 0, "", ""
-    for line in text.splitlines(keepends=True):
-        eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
-        body = line[: len(line) - len(eol)] if eol else line
-        if in_pem:
-            m_end = _PEM_END_RE.search(body)
-            if m_end is not None:
-                out.append(f"{pem_prefix}[REDACTED_PRIVATE_KEY]{body[m_end.end():]}{eol}")
-                count, in_pem = count + 1, False
-                continue
-            if pem_lines < 128 and _PEM_B64_RE.match(body.strip()):
-                pem_lines, last_eol = pem_lines + 1, eol
-                continue
-            nl = last_eol or "\n"
-            out.append(f"{pem_prefix}[REDACTED_PEM_TRUNCATED]{nl}")
-            count, in_pem = count + 1, False
-        while True:
-            m_beg = _PEM_BEGIN_RE.search(body)
-            if m_beg is None:
-                out.append(f"{body}{eol}")
-                break
-            m_end = _PEM_END_RE.search(body, m_beg.end())
-            if m_end is not None:
-                rest = body[m_end.end():]
-                out.append(f"{body[:m_beg.start()]}[REDACTED_PRIVATE_KEY]{'' if rest else eol}")
-                count, body = count + 1, rest
-                if body:
-                    continue
-                break
-            pem_prefix, in_pem, pem_lines, last_eol = body[:m_beg.start()], True, 0, eol
-            break
-    if in_pem:
-        out.append(f"{pem_prefix}[REDACTED_PEM_TRUNCATED]{last_eol}")
-        count += 1
-    return "".join(out), count
 
-def _subn_wb(pat: re.Pattern, rep: str, text: str) -> Tuple[str, int]:
+def _wb_sub(pat: re.Pattern, rep: str, src: str) -> Tuple[str, int]:
     hits = 0
+
     def _cb(m: re.Match) -> str:
         nonlocal hits
-        if m.start() > 0 and text[m.start() - 1] in _IDENT_CHARS:
+        if m.start() > 0 and src[m.start() - 1] in _IDENT:
             return m.group(0)
         hits += 1
         return rep
-    return pat.sub(_cb, text), hits
+
+    return pat.sub(_cb, src), hits
+
 
 def redact_text(text: str) -> Tuple[str, int]:
-    """Redact accidental bearer tokens, API keys, URI userinfo, refresh_tokens, and private keys."""
+    """Redact bearer tokens, API keys, URI userinfo, refresh_tokens, and private keys."""
     if not text:
         return text, 0
-    total, current = 0, text
-    if "-----BEGIN " in current:
-        current, n = _redact_pem_lines(current)
-        total += n
-    low = current.lower()
+    count, cur = 0, text
+    if "-----BEGIN " in cur:
+        cur, n = _PEM_RE.subn(lambda m: "[REDACTED_PRIVATE_KEY]" if (m.group("end1") or m.group("end2")) else "[REDACTED_PEM_TRUNCATED]", cur)
+        count += n
+    low = cur.lower()
     if "bearer" in low:
-        def _bearer_cb(m: re.Match) -> str:
-            nonlocal total
-            pos, tok = m.start(), m.group(2)
-            if (len(tok) >= 12 and (pos == 0 or current[pos - 1] not in _IDENT_CHARS)) or _AUTH_PREFIX_RE.search(current, max(0, pos - 32), pos):
-                total += 1
-                return f"{m.group(1)}[REDACTED_BEARER_TOKEN]"
-            return m.group(0)
-        current = _BEARER_FAST_RE.sub(_bearer_cb, current)
+        def _b_cb(m: re.Match) -> str:
+            nonlocal count
+            ok = (len(m.group(2)) >= 12 and (m.start() == 0 or cur[m.start() - 1] not in _IDENT)) or _AUTH_PFX_RE.search(cur, max(0, m.start() - 32), m.start())
+            if not ok:
+                return m.group(0)
+            count += 1
+            return f"{m.group(1)}[REDACTED_BEARER_TOKEN]"
+        cur = _BEARER_RE.sub(_b_cb, cur)
     for hints, pat, rep in _TOKEN_RULES:
-        if any(h in current for h in hints):
-            current, n = _subn_wb(pat, rep, current)
-            total += n
-    if "://" in current and "@" in current:
-        current, n = _URI_USERINFO_RE.subn("://[REDACTED]@", current)
-        total += n
+        if any(h in cur for h in hints):
+            cur, n = _wb_sub(pat, rep, cur)
+            count += n
+    if "://" in cur and "@" in cur:
+        cur, n = _URI_USER_RE.subn("://[REDACTED]@", cur)
+        count += n
     if any(h in low for h in _KV_HINTS):
-        def _kv_replace(m: re.Match) -> str:
-            nonlocal total
-            # Walk left up to 129 identifier chars (zero backtracking on non-secret keys).
-            pos, limit = m.start() - 1, max(-1, m.start() - 130)
-            while pos > limit and current[pos] in _IDENT_CHARS:
+        def _kv_cb(m: re.Match) -> str:
+            nonlocal count
+            pos, lim = m.start() - 1, max(-1, m.start() - 130)
+            while pos > lim and cur[pos] in _IDENT:
                 pos -= 1
-            if m.start() - 1 - pos > 128:
-                return m.group(0)
             sep, val, end = (m.group("jsep"), m.group("jval"), m.group("jend")) if m.group("jsep") is not None else (m.group("gsep"), m.group("gval"), m.group("gend"))
-            if val.startswith(("[REDACTED", "<REDACTED")) or val.lower() in _SAFE_VALUE_SKIP:
+            if m.start() - 1 - pos > 128 or val.startswith(("[REDACTED", "<REDACTED")) or val.lower() in _SAFE_VALS:
                 return m.group(0)
-            total += 1
+            count += 1
             return f"{m.group('kw')}{sep}[REDACTED]{end}"
-        current = _KV_SECRET_RE.sub(_kv_replace, current)
-    return current, total
+        cur = _KV_RE.sub(_kv_cb, cur)
+    return cur, count
+
 
 def parse_file_specs(file_args: Optional[Sequence[str]]) -> List[str]:
-    """Normalize --files arguments supporting CSV strings and repeated flags."""
     return [part.strip() for item in (file_args or ()) for part in str(item).split(",") if part.strip()]
 
+
 def collect_git_diff(project_dir: Path, max_bytes: int = 131072) -> Tuple[str, int, str]:
-    """Capture sanitized git status + diff without reading .git/ objects directly."""
-    env = git_ceiling_env(project_dir)
     try:
-        chk = subprocess.run(safe_git_argv(["-C", str(project_dir), "rev-parse", "--is-inside-work-tree"]), capture_output=True, text=True, timeout=10, env=env)
+        chk = _run_git(project_dir, ["rev-parse", "--is-inside-work-tree"], timeout=10)
         if chk.returncode != 0 or chk.stdout.strip().lower() != "true":
             return "", 0, "not_a_git_repo"
-    except (OSError, subprocess.SubprocessError) as exc:
+    except Exception as exc:
         return "", 0, f"git_unavailable:{exc}"
-    sections: List[str] = []
-    for label, gargs in (("STATUS", ["status", "--short"]), ("UNSTAGED DIFF", ["diff", "--no-ext-diff", "--no-color"]), ("STAGED DIFF", ["diff", "--no-ext-diff", "--cached", "--no-color"])):
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            proc = subprocess.run(safe_git_argv(["-C", str(project_dir), *gargs]), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, env=env)
-            if proc.stdout.strip():
-                sections.append(f"=== {label} ===\n{proc.stdout.strip()}")
-    if not sections:
+    secs = [f"=== {lbl} ===\n{out}" for lbl, args in (("STATUS", ["status", "--short"]), ("UNSTAGED DIFF", ["diff", "--no-color"]), ("STAGED DIFF", ["diff", "--cached", "--no-color"])) if (out := _run_git(project_dir, args, timeout=15).stdout.strip())]
+    if not secs:
         return "", 0, "clean_working_tree"
-    redacted, count = redact_text("\n\n".join(sections) + "\n")
-    encoded = redacted.encode("utf-8")
-    if len(encoded) > max_bytes:
-        redacted = f"{encoded[:max_bytes].decode('utf-8', errors='ignore')}\n\n[DIFF TRUNCATED AT {max_bytes} BYTES OUT OF {len(encoded)} BYTES]\n"
-    return redacted, count, "ok"
+    red, cnt = redact_text("\n\n".join(secs) + "\n")
+    if len(enc := red.encode("utf-8")) > max_bytes:
+        red = f"{enc[:max_bytes].decode('utf-8', errors='ignore')}\n\n[DIFF TRUNCATED AT {max_bytes} BYTES OUT OF {len(enc)} BYTES]\n"
+    return red, cnt, "ok"
+
 
 @dataclass
 class SnapshotResult:
@@ -320,97 +259,86 @@ class SnapshotResult:
     snapshot_text: str = ""
     diff_text: str = ""
 
-def _discover_candidate_files(
-    project_dir: Path, explicit_files: Sequence[str], excluded_records: List[Dict[str, str]], exclude_roots: Optional[Sequence[Path]] = None,
-) -> List[Path]:
-    """Return sorted repository files subject to hard exclusions."""
-    resolved_excl = [p.resolve() for p in (exclude_roots or ())]
-    is_excl = lambda p: any(p == r or _is_within_dir(p, r) for r in resolved_excl)
-    candidates: List[Path] = []
-    if explicit_files:
-        seen = set()
-        for spec in explicit_files:
-            resolved = Path(spec).resolve() if Path(spec).is_absolute() else (project_dir / spec).resolve()
-            if not _is_within_dir(resolved, project_dir):
-                excluded_records.append({"path": spec, "reason": "outside_project_root"})
-                continue
-            rel = resolved.relative_to(project_dir).as_posix()
-            excluded, reason = (True, "excluded_bridge_dir") if is_excl(resolved) else is_excluded_rel_path(rel)
-            if excluded or not resolved.is_file():
-                excluded_records.append({"path": rel, "reason": reason if excluded else "not_a_regular_file"})
-            elif rel not in seen:
-                seen.add(rel)
-                candidates.append(resolved)
-    else:
-        for root, dirs, files in os.walk(project_dir, followlinks=False):
+
+def _discover_files(proj: Path, specs: List[str], excl: List[Dict[str, str]], excl_roots: Sequence[Path]) -> List[Path]:
+    er, cands, seen = [p.resolve() for p in excl_roots], [], set()
+    is_ex = lambda p: any(p == r or _within(p, r) for r in er)
+    for item in specs:
+        res = Path(item).resolve() if Path(item).is_absolute() else (proj / item).resolve()
+        if not _within(res, proj):
+            excl.append({"path": item, "reason": "outside_project_root"})
+            continue
+        rel = res.relative_to(proj).as_posix()
+        ex, rsn = (True, "excluded_bridge_dir") if is_ex(res) else is_excluded_rel_path(rel)
+        if ex or not res.is_file():
+            excl.append({"path": rel, "reason": rsn if ex else "not_a_regular_file"})
+        elif rel not in seen:
+            seen.add(rel)
+            cands.append(res)
+    if not specs:
+        for root, dirs, files in os.walk(proj, followlinks=False):
             rp = Path(root)
-            dirs[:] = [d for d in sorted(dirs) if d not in HARD_EXCLUDED_DIRS and not is_excl((rp / d).resolve())]
-            for fname in sorted(files):
-                fpath = rp / fname
-                rel = fpath.relative_to(project_dir).as_posix()
-                excluded, reason = (True, "symlink_skipped") if fpath.is_symlink() else is_excluded_rel_path(rel)
-                (excluded_records.append({"path": rel, "reason": reason}) if excluded else candidates.append(fpath))
-    return sorted(candidates, key=lambda p: p.relative_to(project_dir).as_posix())
+            dirs[:] = [d for d in sorted(dirs) if d not in HARD_EXCLUDED_DIRS and not is_ex((rp / d).resolve())]
+            for fn in sorted(files):
+                fp = rp / fn
+                rel = fp.relative_to(proj).as_posix()
+                ex, rsn = (True, "symlink_skipped") if fp.is_symlink() else is_excluded_rel_path(rel)
+                if ex:
+                    excl.append({"path": rel, "reason": rsn})
+                else:
+                    cands.append(fp)
+    return sorted(cands, key=lambda p: p.relative_to(proj).as_posix())
+
 
 def build_clean_snapshot(
-    project_dir: Path, snapshots_root: Path, file_specs: Optional[Sequence[str]] = None,
-    include_diff: bool = False, max_snapshot_kb: int = 512, exclude_roots: Optional[Sequence[Path]] = None,
+    project_dir: Path,
+    snapshots_root: Path,
+    file_specs: Optional[Sequence[str]] = None,
+    include_diff: bool = False,
+    max_snapshot_kb: int = 512,
+    exclude_roots: Optional[Sequence[Path]] = None,
 ) -> SnapshotResult:
-    """Build sanitized snapshot files under 04_SNAPSHOTS/<repo>/."""
-    resolved_project = project_dir.resolve()
-    if not resolved_project.is_dir():
-        raise FileNotFoundError(f"Project directory not found: {resolved_project}")
-    repo_name = re.sub(r"[^A-Za-z0-9._-]+", "_", resolved_project.name).strip("_") or "repo"
-    snapshot_dir = snapshots_root / repo_name
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
-    max_bytes, excluded_records = max(4, int(max_snapshot_kb)) * 1024, []
-    auto_excl = [p for p in (snapshots_root.resolve(), snapshots_root.parent.resolve()) if p != resolved_project and _is_within_dir(p, resolved_project)] + list(exclude_roots or ())
-    candidates = _discover_candidate_files(resolved_project, parse_file_specs(file_specs), excluded_records, exclude_roots=auto_excl)
-    diff_text, diff_redactions, diff_status = collect_git_diff(resolved_project, max_bytes=max(8192, max_bytes // 3)) if include_diff else ("", 0, "not_requested")
-    diff_path = (snapshot_dir / "LATEST_DIFF.patch") if diff_text else None
-    if diff_path is not None:
-        _atomic_write_text(diff_path, diff_text)
-    rem_budget = max(2048, max_bytes - len(diff_text.encode("utf-8")))
-    included, omitted, blocks, total_red = [], [], [], diff_redactions
-    sections = [f"# Sanitized Repository Snapshot: {repo_name}", "", f"- Max Snapshot Budget: {max_snapshot_kb} KB ({max_bytes} bytes)", f"- Git Diff Status: {diff_status}", ""]
-    used_bytes = len("\n".join(sections).encode("utf-8"))
-    for fpath in candidates:
-        rel = fpath.relative_to(resolved_project).as_posix()
+    if not (proj := project_dir.resolve()).is_dir():
+        raise FileNotFoundError(f"Project directory not found: {proj}")
+    repo = re.sub(r"[^A-Za-z0-9._-]+", "_", proj.name).strip("_") or "repo"
+    (sdir := snapshots_root / repo).mkdir(parents=True, exist_ok=True)
+    max_b, excl_rec = max(4, int(max_snapshot_kb)) * 1024, []
+    er = [p for p in (snapshots_root.resolve(), snapshots_root.parent.resolve()) if p != proj and _within(p, proj)]
+    cands = _discover_files(proj, parse_file_specs(file_specs), excl_rec, er + list(exclude_roots or ()))
+    diff_txt, diff_red, diff_st = collect_git_diff(proj, max_bytes=max(8192, max_b // 3)) if include_diff else ("", 0, "not_requested")
+    if diff_p := (sdir / "LATEST_DIFF.patch") if diff_txt else None:
+        _atomic_write_text(diff_p, diff_txt)
+    rem_b, inc, omit, blocks, tot_red = max(2048, max_b - len(diff_txt.encode("utf-8"))), [], [], [], diff_red
+    secs = [f"# Sanitized Repository Snapshot: {repo}", "", f"- Max Snapshot Budget: {max_snapshot_kb} KB ({max_b} bytes)", f"- Git Diff Status: {diff_st}", ""]
+    used = len("\n".join(secs).encode("utf-8"))
+    for fp in cands:
+        rel = fp.relative_to(proj).as_posix()
         try:
-            raw = fpath.read_bytes()
+            raw = fp.read_bytes()
         except OSError as exc:
-            excluded_records.append({"path": rel, "reason": f"read_error:{exc}"})
+            excl_rec.append({"path": rel, "reason": f"read_error:{exc}"})
             continue
         if is_binary_bytes(raw):
-            excluded_records.append({"path": rel, "reason": "binary_content"})
+            excl_rec.append({"path": rel, "reason": "binary_content"})
             continue
-        redacted, rcount = redact_text(raw.decode("utf-8"))
-        total_red += rcount
-        block = f"## File: `{rel}`\n\n```\n{redacted}\n```\n"
-        b_bytes = len(block.encode("utf-8"))
-        if used_bytes + b_bytes > rem_budget:
-            avail = rem_budget - used_bytes - 160
-            if avail > 256 and not included:
-                block = f"## File: `{rel}` (truncated to snapshot budget)\n\n```\n{redacted.encode('utf-8')[:avail].decode('utf-8', errors='ignore')}\n```\n"
-                b_bytes = len(block.encode("utf-8"))
+        red, rc = redact_text(raw.decode("utf-8"))
+        tot_red += rc
+        blk = f"## File: `{rel}`\n\n```\n{red}\n```\n"
+        if used + (bb := len(blk.encode("utf-8"))) > rem_b:
+            if (avail := rem_b - used - 160) > 256 and not inc:
+                blk = f"## File: `{rel}` (truncated to snapshot budget)\n\n```\n{trim_text_at_line_boundary(red, avail)}\n```\n"
+                bb = len(blk.encode("utf-8"))
             else:
-                omitted.append(rel)
+                omit.append(rel)
                 continue
-        blocks.append(block)
-        included.append(rel)
-        used_bytes += b_bytes
-    sections.extend([f"- Included Files ({len(included)}):", *(f"  - `{r}`" for r in included)])
-    if omitted:
-        sections.extend([f"- Omitted Due To Budget ({len(omitted)}):", *(f"  - `{r}`" for r in omitted[:30])])
-    snapshot_text, extra_red = redact_text("\n".join([*sections, "", *blocks]).rstrip() + "\n")
-    total_red += extra_red
-    snap_md, meta_p = snapshot_dir / "SNAPSHOT.md", snapshot_dir / "SNAPSHOT_META.json"
-    _atomic_write_text(snap_md, snapshot_text)
-    snap_b, diff_b = len(snapshot_text.encode("utf-8")), len(diff_text.encode("utf-8"))
-    meta = {
-        "repo": repo_name, "max_snapshot_kb": max_snapshot_kb, "included_files": included, "excluded_files_count": len(excluded_records),
-        "excluded_files": excluded_records[:200], "omitted_budget_files": omitted, "redaction_count": total_red,
-        "snapshot_bytes": snap_b, "diff_bytes": diff_b, "diff_status": diff_status, "snapshot_sha256": hashlib.sha256(snapshot_text.encode("utf-8")).hexdigest(),
-    }
-    _atomic_write_text(meta_p, json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
-    return SnapshotResult(repo_name, snapshot_dir, snap_md, diff_path, meta_p, included, excluded_records, omitted, total_red, snap_b, diff_b, snapshot_text, diff_text)
+        blocks.append(blk)
+        inc.append(rel)
+        used += bb
+    secs.extend([f"- Included Files ({len(inc)}):", *(f"  - `{r}`" for r in inc)] + ([f"- Omitted Due To Budget ({len(omit)}):", *(f"  - `{r}`" for r in omit[:30])] if omit else []))
+    snap_txt, ex_red = redact_text("\n".join([*secs, "", *blocks]).rstrip() + "\n")
+    tot_red += ex_red
+    snap_md, meta_p = sdir / "SNAPSHOT.md", sdir / "SNAPSHOT_META.json"
+    _atomic_write_text(snap_md, snap_txt)
+    sb, db = len(snap_txt.encode("utf-8")), len(diff_txt.encode("utf-8"))
+    _atomic_write_json(meta_p, {"repo": repo, "max_snapshot_kb": max_snapshot_kb, "included_files": inc, "excluded_files_count": len(excl_rec), "excluded_files": excl_rec[:200], "omitted_budget_files": omit, "redaction_count": tot_red, "snapshot_bytes": sb, "diff_bytes": db, "diff_status": diff_st, "snapshot_sha256": hashlib.sha256(snap_txt.encode("utf-8")).hexdigest()})
+    return SnapshotResult(repo, sdir, snap_md, diff_p, meta_p, inc, excl_rec, omit, tot_red, sb, db, snap_txt, diff_txt)
