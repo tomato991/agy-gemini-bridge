@@ -68,6 +68,8 @@ class GuardBaseTestCase(unittest.TestCase):
         for exempt_var in agy_guard.EXEMPT_ENV_VARS:
             os.environ.pop(exempt_var, None)
         os.environ.pop("AGY_GUARD_ROOT_SESSION", None)
+        os.environ.pop("ANTIGRAVITY_SOURCE_METADATA", None)
+        os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
 
     def tearDown(self) -> None:
         os.environ.clear()
@@ -115,9 +117,9 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
         files = [_write_lines_file(self.work_dir / f"big_{i}.py", 350) for i in range(5)]
 
-        # AGY <=200 and 201..220 gray-zone slices
+        # AGY <=150 slices
         for idx, fpath in enumerate(files):
-            end_line = 150 if idx < 2 else (200 if idx == 2 else 220)
+            end_line = 100 if idx < 2 else (130 if idx == 2 else 150)
             res = agy_guard.evaluate_hook(
                 "agy",
                 "PreToolUse",
@@ -132,7 +134,7 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
             )
             self.assertEqual(res, {"decision": "allow"})
 
-        # Claude Read with offset/limit <= 220
+        # Claude Read with offset/limit <= 150
         res_c = agy_guard.evaluate_hook(
             "claude",
             "PreToolUse",
@@ -140,7 +142,7 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
                 "session_id": "claude-slice",
                 "cwd": str(self.work_dir),
                 "tool_name": "Read",
-                "tool_input": {"file_path": str(files[0]), "offset": 1, "limit": 220},
+                "tool_input": {"file_path": str(files[0]), "offset": 1, "limit": 150},
             },
         )
         self.assertEqual(
@@ -153,12 +155,12 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
             },
         )
 
-        # mcp_agy-fast_fast_read_slices batch of <=150-line slices
+        # mcp_agy-fast_fast_read_slices batch of <=150-line slices in fresh session (5 * 150 = 750 < 900)
         res_fast = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
             {
-                "conversationId": "conv-slice",
+                "conversationId": "conv-slice-batch",
                 "cwd": str(self.work_dir),
                 "toolCall": {
                     "name": "mcp_agy-fast_fast_read_slices",
@@ -198,25 +200,33 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
         f2 = _write_lines_file(self.work_dir / "dup2.py", 320)
 
         for _ in range(4):
-            for target in (f1, f2):
-                res = agy_guard.evaluate_hook(
-                    "agy",
-                    "PreToolUse",
-                    {
-                        "conversationId": "conv-dup",
-                        "cwd": str(self.work_dir),
-                        "toolCall": {"name": "read_file", "args": {"Path": str(target)}},
-                    },
-                )
-                self.assertEqual(res, {"decision": "allow"})
+            res = agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {
+                    "conversationId": "conv-dup",
+                    "cwd": str(self.work_dir),
+                    "toolCall": {"name": "read_file", "args": {"Path": str(f1)}},
+                },
+            )
+            self.assertEqual(res, {"decision": "allow"})
+        res2 = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {
+                "conversationId": "conv-dup",
+                "cwd": str(self.work_dir),
+                "toolCall": {"name": "read_file", "args": {"Path": str(f2)}},
+            },
+        )
+        self.assertEqual(res2.get("decision"), "deny")
 
     def test_third_large_file_shadow_vs_enforce_strict_platform_contracts(self) -> None:
         f1 = _write_lines_file(self.work_dir / "m1.py", 320)
         f2 = _write_lines_file(self.work_dir / "m2.py", 320)
-        f3 = _write_lines_file(self.work_dir / "m3.py", 320)
 
-        # 1) Default shadow mode -> logs would_deny, still returns allow
-        for fpath in (f1, f2, f3):
+        # 1) Default shadow mode -> logs would_deny on #2, still returns allow
+        for fpath in (f1, f2):
             res = agy_guard.evaluate_hook(
                 "agy",
                 "PreToolUse",
@@ -231,12 +241,12 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
         events = self._funnel_events()
         decision_events = [e for e in events if e.get("event") == "guard_decision"]
         would_deny_events = [e for e in events if e.get("event") == "would_deny"]
-        self.assertEqual(len(decision_events), 3)
+        self.assertEqual(len(decision_events), 2)
         self.assertEqual(len(would_deny_events), 1)
         self.assertEqual(would_deny_events[0]["decision"], "would_deny")
         self.assertEqual(would_deny_events[0]["mode"], "shadow")
         self.assertFalse(would_deny_events[0]["synthetic"])
-        self.assertEqual(would_deny_events[0]["decision_id"], decision_events[2]["decision_id"])
+        self.assertEqual(would_deny_events[0]["decision_id"], decision_events[1]["decision_id"])
         serialized = "\n".join(json.dumps(e) for e in events)
         self.assertNotIn(str(self.work_dir), serialized)
         self.assertNotIn(str(self.home_dir), serialized)
@@ -246,40 +256,39 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
         cfg_dir.mkdir(parents=True, exist_ok=True)
         (cfg_dir / "guard.json").write_text('{"mode": "enforce"}\n', encoding="utf-8")
 
-        for fpath in (f1, f2):
-            self.assertEqual(
-                agy_guard.evaluate_hook(
-                    "agy",
-                    "PreToolUse",
-                    {
-                        "conversationId": "conv-enforce-agy",
-                        "cwd": str(self.work_dir),
-                        "toolCall": {"name": "read_file", "args": {"Path": str(fpath)}},
-                    },
-                ),
-                {"decision": "allow"},
-            )
+        self.assertEqual(
+            agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {
+                    "conversationId": "conv-enforce-agy",
+                    "cwd": str(self.work_dir),
+                    "toolCall": {"name": "read_file", "args": {"Path": str(f1)}},
+                },
+            ),
+            {"decision": "allow"},
+        )
         deny_agy = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
             {
                 "conversationId": "conv-enforce-agy",
                 "cwd": str(self.work_dir),
-                "toolCall": {"name": "read_file", "args": {"Path": str(f3), "StartLine": 1, "EndLine": 221}},
+                "toolCall": {"name": "read_file", "args": {"Path": str(f2), "StartLine": 1, "EndLine": 151}},
             },
         )
         self.assertEqual(deny_agy["decision"], "deny")
         self.assertIn("reason", deny_agy)
         self.assertNotIn("hookSpecificOutput", deny_agy)
 
-        # Retrying blocked f3 wide-read stays denied; slicing <=150 is allowed
+        # Retrying blocked f2 wide-read stays denied; slicing <=150 is allowed
         retry_deny = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
             {
                 "conversationId": "conv-enforce-agy",
                 "cwd": str(self.work_dir),
-                "toolCall": {"name": "read_file", "args": {"Path": str(f3)}},
+                "toolCall": {"name": "read_file", "args": {"Path": str(f2)}},
             },
         )
         self.assertEqual(retry_deny["decision"], "deny")
@@ -289,24 +298,23 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
             {
                 "conversationId": "conv-enforce-agy",
                 "cwd": str(self.work_dir),
-                "toolCall": {"name": "read_file", "args": {"Path": str(f3), "StartLine": 1, "EndLine": 150}},
+                "toolCall": {"name": "read_file", "args": {"Path": str(f2), "StartLine": 1, "EndLine": 150}},
             },
         )
         self.assertEqual(slice_allow, {"decision": "allow"})
 
         # 3) Enforce mode -> Claude strict hookSpecificOutput schema
-        for fpath in (f1, f2):
-            res_c = agy_guard.evaluate_hook(
-                "claude",
-                "PreToolUse",
-                {
-                    "session_id": "claude-enforce",
-                    "cwd": str(self.work_dir),
-                    "tool_name": "Read",
-                    "tool_input": {"file_path": str(fpath)},
-                },
-            )
-            self.assertEqual(res_c["hookSpecificOutput"]["permissionDecision"], "allow")
+        res_c = agy_guard.evaluate_hook(
+            "claude",
+            "PreToolUse",
+            {
+                "session_id": "claude-enforce",
+                "cwd": str(self.work_dir),
+                "tool_name": "Read",
+                "tool_input": {"file_path": str(f1)},
+            },
+        )
+        self.assertEqual(res_c["hookSpecificOutput"]["permissionDecision"], "allow")
         deny_claude = agy_guard.evaluate_hook(
             "claude",
             "PreToolUse",
@@ -314,7 +322,7 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
                 "session_id": "claude-enforce",
                 "cwd": str(self.work_dir),
                 "tool_name": "Read",
-                "tool_input": {"file_path": str(f3), "offset": 1, "limit": 250},
+                "tool_input": {"file_path": str(f2), "offset": 1, "limit": 250},
             },
         )
         self.assertNotIn("decision", deny_claude)
@@ -358,8 +366,7 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
         # Narrowed telemetry whitelist: arbitrary files under telemetry/ or backup names are NOT whitelisted
         non_wl_1 = _write_lines_file(self.work_dir / "telemetry" / "x.jsonl", 350)
         non_wl_2 = _write_lines_file(self.work_dir / "guard_funnel_backup.jsonl", 350)
-        non_wl_3 = _write_lines_file(self.work_dir / "telemetry" / "other.py", 350)
-        for idx, nwp in enumerate((non_wl_1, non_wl_2, non_wl_3)):
+        for idx, nwp in enumerate((non_wl_1, non_wl_2)):
             res = agy_guard.evaluate_hook(
                 "agy",
                 "PreToolUse",
@@ -369,20 +376,18 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
                     "toolCall": {"name": "read_file", "args": {"Path": str(nwp)}},
                 },
             )
-            self.assertEqual(res["decision"], "deny" if idx == 2 else "allow")
+            self.assertEqual(res["decision"], "deny" if idx == 1 else "allow")
 
         # Bridge pack -> collect resets episode budget cleanly (no permanent bypass)
         f1 = _write_lines_file(self.work_dir / "t1.py", 330)
         f2 = _write_lines_file(self.work_dir / "t2.py", 330)
-        f3 = _write_lines_file(self.work_dir / "t3.py", 330)
         conv = {"conversationId": "conv-bridge", "cwd": str(self.work_dir)}
 
-        for fp in (f1, f2):
-            agy_guard.evaluate_hook(
-                "agy",
-                "PreToolUse",
-                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(fp)}}},
-            )
+        agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f1)}}},
+        )
 
         self.assertEqual(
             agy_guard.evaluate_hook(
@@ -406,7 +411,7 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
             agy_guard.evaluate_hook(
                 "agy",
                 "PreToolUse",
-                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f3)}}},
+                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f2)}}},
             )["decision"],
             "deny",
         )
@@ -423,7 +428,7 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
             agy_guard.evaluate_hook(
                 "agy",
                 "PreToolUse",
-                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f3)}}},
+                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f2)}}},
             ),
             {"decision": "allow"},
         )
@@ -441,35 +446,28 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
         stop_events = [e for e in self._funnel_events() if e.get("status") == "pack_or_relay_uncollected"]
         self.assertEqual(stop_events, [])
 
-        # Next episode still enforces the 2-large-file budget on 3 new large files
+        # Next episode still enforces the 1-large-file budget on 2 new large files
         n1 = _write_lines_file(self.work_dir / "ep2_1.py", 330)
         n2 = _write_lines_file(self.work_dir / "ep2_2.py", 330)
-        n3 = _write_lines_file(self.work_dir / "ep2_3.py", 330)
         self.assertEqual(
             agy_guard.evaluate_hook("agy", "PreToolUse", {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(n1)}}}),
             {"decision": "allow"},
         )
         self.assertEqual(
-            agy_guard.evaluate_hook("agy", "PreToolUse", {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(n2)}}}),
-            {"decision": "allow"},
-        )
-        self.assertEqual(
-            agy_guard.evaluate_hook("agy", "PreToolUse", {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(n3)}}})["decision"],
+            agy_guard.evaluate_hook("agy", "PreToolUse", {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(n2)}}})["decision"],
             "deny",
         )
 
         # Reading 03_ARCHIVE/*.result.md also resets episode budget and stays whitelisted
         f4 = _write_lines_file(self.work_dir / "t4.py", 330)
         f5 = _write_lines_file(self.work_dir / "t5.py", 330)
-        f6 = _write_lines_file(self.work_dir / "t6.py", 330)
         res_file = _write_lines_file(self.work_dir / "03_ARCHIVE" / "t_1" / "t_1.result.md", 350)
         conv2 = {"conversationId": "conv-arch", "cwd": str(self.work_dir)}
-        for fp in (f1, f2):
-            agy_guard.evaluate_hook(
-                "agy",
-                "PreToolUse",
-                {**conv2, "toolCall": {"name": "read_file", "args": {"Path": str(fp)}}},
-            )
+        agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {**conv2, "toolCall": {"name": "read_file", "args": {"Path": str(f1)}}},
+        )
         self.assertEqual(
             agy_guard.evaluate_hook(
                 "agy",
@@ -478,7 +476,7 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
             ),
             {"decision": "allow"},
         )
-        # f4, f5 allowed in new episode, f6 denied
+        # f4 allowed in new episode, f5 denied
         self.assertEqual(
             agy_guard.evaluate_hook(
                 "agy",
@@ -492,14 +490,6 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
                 "agy",
                 "PreToolUse",
                 {**conv2, "toolCall": {"name": "read_file", "args": {"Path": str(f5)}}},
-            ),
-            {"decision": "allow"},
-        )
-        self.assertEqual(
-            agy_guard.evaluate_hook(
-                "agy",
-                "PreToolUse",
-                {**conv2, "toolCall": {"name": "read_file", "args": {"Path": str(f6)}}},
             )["decision"],
             "deny",
         )
@@ -620,8 +610,7 @@ class TestPromptsSessionStartStopAndSafety(GuardBaseTestCase):
         env["AGY_BRIDGE_GUARD_MODE"] = "enforce"
         f1 = _write_lines_file(self.work_dir / "sub1.py", 320)
         f2 = _write_lines_file(self.work_dir / "sub2.py", 320)
-        f3 = _write_lines_file(self.work_dir / "sub3.py", 320)
-        for idx, fp in enumerate((f1, f2, f3)):
+        for idx, fp in enumerate((f1, f2)):
             p = subprocess.run(
                 ["python3", "-B", str(GUARD_SCRIPT), "--platform", "agy"],
                 input=json.dumps(
@@ -639,7 +628,7 @@ class TestPromptsSessionStartStopAndSafety(GuardBaseTestCase):
             )
             self.assertEqual(p.returncode, 0)
             res = json.loads(p.stdout)
-            self.assertEqual(res["decision"], "deny" if idx == 2 else "allow")
+            self.assertEqual(res["decision"], "deny" if idx == 1 else "allow")
 
         # 3) Exemption env var
         env_exempt = dict(env, AGY_DISABLE_BRIDGE_GUARD_HOOK="1")
@@ -649,7 +638,7 @@ class TestPromptsSessionStartStopAndSafety(GuardBaseTestCase):
                 {
                     "conversationId": "sub-ev",
                     "cwd": str(self.work_dir),
-                    "toolCall": {"name": "read_file", "args": {"Path": str(f3)}},
+                    "toolCall": {"name": "read_file", "args": {"Path": str(f2)}},
                 }
             ),
             text=True,
@@ -751,7 +740,7 @@ class TestKiroAuditGoldenFixtures(GuardBaseTestCase):
         )
         self.assertEqual(res_outlines, {"decision": "allow"})
 
-        # 2) Overlapping ranges on same file merge: [1, 120] + [80, 200] -> [1, 200] (<=220) allowed
+        # 2) Overlapping ranges on same file merge: [1, 100] + [60, 140] -> [1, 140] (<=150) allowed
         res_overlap = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
@@ -761,21 +750,20 @@ class TestKiroAuditGoldenFixtures(GuardBaseTestCase):
                     "name": "mcp_agy-fast_fast_read_slices",
                     "args": {
                         "slices": [
-                            {"path": str(f1), "ranges": [[1, 120], [80, 200]]},
-                            {"path": str(f2), "ranges": [[1, 100]]},
-                            {"path": str(f2), "ranges": [[50, 150]]},
+                            {"path": str(f1), "ranges": [[1, 100], [60, 140]]},
+                            {"path": str(f2), "ranges": [[1, 80]]},
+                            {"path": str(f2), "ranges": [[50, 120]]},
                         ],
-                        "lineRanges": [f"{f3}:1-100,120-200"],
+                        "lineRanges": [f"{f3}:1-70,80-150"],
                     },
                 },
             },
         )
         self.assertEqual(res_overlap, {"decision": "allow"})
 
-        # 3) Lazy call_mcp_tool unwrap (Arguments as JSON string) with wide merged_total > 220
-        # f1: [1, 130] + [140, 260] -> merged_total=251 > 220 (counted as #1)
-        # f2: lineRanges 1-130,140-260 -> merged_total=251 > 220 (counted as #2)
-        # f3: wide -> #3 -> DENIED!
+        # 3) Lazy call_mcp_tool unwrap (Arguments as JSON string) with wide merged_total > 150
+        # f1: [1, 90] + [100, 180] -> merged_total=171 > 150 (counted as #1)
+        # f2: lineRanges 1-90,100-180 -> merged_total=171 > 150 (counted as #2 -> DENIED!)
         res_lazy_allow = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
@@ -788,10 +776,9 @@ class TestKiroAuditGoldenFixtures(GuardBaseTestCase):
                         "Arguments": json.dumps(
                             {
                                 "slices": [
-                                    {"path": str(f1), "ranges": [[1, 130], [140, 260]]},
+                                    {"path": str(f1), "ranges": [[1, 90], [100, 180]]},
                                     {"path": str(f1), "ranges": [[1, 50]]},
                                 ],
-                                "lineRanges": [f"{f2}:1-130,140-260"],
                             }
                         ),
                     },
@@ -810,7 +797,7 @@ class TestKiroAuditGoldenFixtures(GuardBaseTestCase):
                     "args": {
                         "ToolName": "fast_read_slices",
                         "Arguments": {
-                            "lineRanges": [f"{f3}:1-120,130-250"],
+                            "lineRanges": [f"{f2}:1-90,100-180"],
                         },
                     },
                 },
@@ -830,9 +817,8 @@ class TestKiroAuditGoldenFixtures(GuardBaseTestCase):
                     "args": {
                         "slices": [
                             {"path": str(f1), "ranges": []},
-                            {"path": str(f2), "ranges": [[50, 10]]},
                         ],
-                        "lineRanges": [f"{f3}:bad-range"],
+                        "lineRanges": [f"{f2}:bad-range"],
                     },
                 },
             },
@@ -841,22 +827,20 @@ class TestKiroAuditGoldenFixtures(GuardBaseTestCase):
         statuses = {e.get("status") for e in events}
         self.assertIn("unknown_width", statuses)
         self.assertIn("parse_error", statuses)
-        # All 3 files had unknown width (>300 lines), so 3rd triggered deny
+        # Both files had unknown width (>300 lines), so 2nd triggered deny
         self.assertTrue(any(e.get("decision") == "deny" for e in events))
 
     def test_post_tool_failure_signals_and_command_spoofing_protection(self) -> None:
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
         f1 = _write_lines_file(self.work_dir / "sp1.py", 330)
         f2 = _write_lines_file(self.work_dir / "sp2.py", 330)
-        f3 = _write_lines_file(self.work_dir / "sp3.py", 330)
         conv = {"conversationId": "conv-spoof", "cwd": str(self.work_dir)}
 
-        for fp in (f1, f2):
-            agy_guard.evaluate_hook(
-                "agy",
-                "PreToolUse",
-                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(fp)}}},
-            )
+        agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f1)}}},
+        )
 
         # Spoofed command strings must NOT transition state
         spoof_cmds = [
@@ -876,7 +860,7 @@ class TestKiroAuditGoldenFixtures(GuardBaseTestCase):
             agy_guard.evaluate_hook(
                 "agy",
                 "PreToolUse",
-                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f3)}}},
+                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f2)}}},
             )["decision"],
             "deny",
         )
@@ -904,7 +888,7 @@ class TestKiroAuditGoldenFixtures(GuardBaseTestCase):
             agy_guard.evaluate_hook(
                 "agy",
                 "PreToolUse",
-                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f3)}}},
+                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f2)}}},
             )["decision"],
             "deny",
         )
@@ -926,7 +910,7 @@ class TestKiroAuditGoldenFixtures(GuardBaseTestCase):
             agy_guard.evaluate_hook(
                 "agy",
                 "PreToolUse",
-                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f3)}}},
+                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f2)}}},
             ),
             {"decision": "allow"},
         )
@@ -963,7 +947,7 @@ class TestKiroAuditGoldenFixtures(GuardBaseTestCase):
         f3 = _write_lines_file(self.work_dir / "hl_3.py", 340)
 
         conv = {"conversationId": "conv-inode", "cwd": str(self.work_dir)}
-        # Relative path, symlink, and hardlink to same file count as 1 large file
+        # Relative path, symlink, and hardlink to same file count as 1 large file; f2 -> #2 denied
         for candidate in ("hl_base.py", str(sym_f1), str(hard_f1), str(real_f1)):
             self.assertEqual(
                 agy_guard.evaluate_hook(
@@ -973,20 +957,11 @@ class TestKiroAuditGoldenFixtures(GuardBaseTestCase):
                 ),
                 {"decision": "allow"},
             )
-        # f2 -> 2nd large file (allowed), f3 -> 3rd large file (denied)
         self.assertEqual(
             agy_guard.evaluate_hook(
                 "agy",
                 "PreToolUse",
                 {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f2)}}},
-            ),
-            {"decision": "allow"},
-        )
-        self.assertEqual(
-            agy_guard.evaluate_hook(
-                "agy",
-                "PreToolUse",
-                {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f3)}}},
             )["decision"],
             "deny",
         )
@@ -1105,17 +1080,13 @@ class TestKiroAuditGoldenFixtures(GuardBaseTestCase):
             ),
             {},
         )
-        files = [_write_lines_file(self.work_dir / f"dbg_{i}.py", 330) for i in range(3)]
+        files = [_write_lines_file(self.work_dir / f"dbg_{i}.py", 330) for i in range(2)]
         self.assertEqual(
             agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_dbg, "toolCall": {"name": "read_file", "args": {"Path": str(files[0])}}}),
             {"decision": "allow"},
         )
         self.assertEqual(
-            agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_dbg, "toolCall": {"name": "read_file", "args": {"Path": str(files[1])}}}),
-            {"decision": "allow"},
-        )
-        self.assertEqual(
-            agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_dbg, "toolCall": {"name": "read_file", "args": {"Path": str(files[2])}}})["decision"],
+            agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_dbg, "toolCall": {"name": "read_file", "args": {"Path": str(files[1])}}})["decision"],
             "deny",
         )
 
@@ -1251,8 +1222,8 @@ class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
             {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f_small)}}},
         )
 
-        # 5) 3 large files + duplicate toolCall.id -> f1, f2 (below_threshold, eligible=True), f3 (deny + decision_id match)
-        for idx, fp in enumerate((f1, f2, f3)):
+        # 5) 2 large files + duplicate toolCall.id -> f1 (below_threshold, eligible=True), f2 (deny + decision_id match)
+        for idx, fp in enumerate((f1, f2)):
             tid = f"tc-v2-{idx}"
             agy_guard.evaluate_hook(
                 "agy",
@@ -1275,7 +1246,7 @@ class TestObservabilitySchemaV2Contracts(GuardBaseTestCase):
         agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
-            {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f3)}}},
+            {**conv, "toolCall": {"name": "read_file", "args": {"Path": str(f2)}}},
         )
         agy_guard.evaluate_hook(
             "agy",
@@ -1506,10 +1477,10 @@ class TestGuardV240Upgrades(GuardBaseTestCase):
 
     def test_advisory_mode_gradual_nudge_and_warn_once_deny(self) -> None:
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "advisory"
-        files = [_write_lines_file(self.work_dir / f"adv_{i}.py", 320) for i in range(3)]
+        files = [_write_lines_file(self.work_dir / f"adv_{i}.py", 320) for i in range(2)]
         conv = {"conversationId": "conv-adv", "cwd": str(self.work_dir)}
 
-        # File #1: allow, no post nudge yet
+        # File #1: PreToolUse allows, PostToolUse delivers soft advisory nudge (len(lf) == eff_lim - 1)
         self.assertEqual(
             agy_guard.evaluate_hook(
                 "agy",
@@ -1518,38 +1489,20 @@ class TestGuardV240Upgrades(GuardBaseTestCase):
             ),
             {"decision": "allow"},
         )
-        self.assertEqual(
-            agy_guard.evaluate_hook(
-                "agy",
-                "PostToolUse",
-                {**conv, "toolCall": {"id": "t1", "name": "read_file", "args": {"Path": str(files[0])}}},
-            ),
-            {},
-        )
-
-        # File #2: PreToolUse allows, PostToolUse delivers soft advisory nudge
-        self.assertEqual(
-            agy_guard.evaluate_hook(
-                "agy",
-                "PreToolUse",
-                {**conv, "toolCall": {"id": "t2", "name": "read_file", "args": {"Path": str(files[1])}}},
-            ),
-            {"decision": "allow"},
-        )
-        post2 = agy_guard.evaluate_hook(
+        post1 = agy_guard.evaluate_hook(
             "agy",
             "PostToolUse",
-            {**conv, "toolCall": {"id": "t2", "name": "read_file", "args": {"Path": str(files[1])}}},
+            {**conv, "toolCall": {"id": "t1", "name": "read_file", "args": {"Path": str(files[0])}}},
         )
-        self.assertIn("injectSteps", post2)
+        self.assertIn("injectSteps", post1)
 
-        # File #3: advisory logs would_deny + still allows by default, carryover queued
-        pre3 = agy_guard.evaluate_hook(
+        # File #2: advisory logs would_deny + still allows by default, carryover queued
+        pre2 = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
-            {**conv, "toolCall": {"id": "t3", "name": "read_file", "args": {"Path": str(files[2])}}},
+            {**conv, "toolCall": {"id": "t2", "name": "read_file", "args": {"Path": str(files[1])}}},
         )
-        self.assertEqual(pre3, {"decision": "allow"})
+        self.assertEqual(pre2, {"decision": "allow"})
         next_turn = agy_guard.evaluate_hook(
             "agy",
             "PreInvocation",
@@ -1560,8 +1513,8 @@ class TestGuardV240Upgrades(GuardBaseTestCase):
     def test_cumulative_budget_medium_files_slices_and_minified_json(self) -> None:
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
 
-        # 1) 8 medium 250-line files = 2000 lines -> hits cumulative hard limit
-        med_files = [_write_lines_file(self.work_dir / f"med_{i}.py", 250) for i in range(8)]
+        # 1) 4 medium 250-line files = 1000 lines -> hits 900-line cumulative hard limit on #4
+        med_files = [_write_lines_file(self.work_dir / f"med_{i}.py", 250) for i in range(4)]
         for idx, fp in enumerate(med_files):
             res = agy_guard.evaluate_hook(
                 "agy",
@@ -1572,15 +1525,15 @@ class TestGuardV240Upgrades(GuardBaseTestCase):
                     "toolCall": {"id": f"m{idx}", "name": "read_file", "args": {"Path": str(fp)}},
                 },
             )
-            if idx < 7:
+            if idx < 3:
                 self.assertEqual(res, {"decision": "allow"})
             else:
                 self.assertEqual(res.get("decision"), "deny")
                 self.assertIn("Cumulative context budget", res.get("reason", ""))
 
-        # 2) Repeated <=150-line slices on one 800-line file (>= 400 lines) promotes into large_files
+        # 2) Repeated <=150-line slices on one 800-line file (>= 220 lines) promotes into large_files
         big_single = _write_lines_file(self.work_dir / "big_single.py", 800)
-        for idx, (s, e) in enumerate(((1, 150), (151, 300), (301, 450))):
+        for idx, (s, e) in enumerate(((1, 150), (151, 300))):
             self.assertEqual(
                 agy_guard.evaluate_hook(
                     "agy",
@@ -1597,35 +1550,22 @@ class TestGuardV240Upgrades(GuardBaseTestCase):
                 ),
                 {"decision": "allow"},
             )
-        # Adding 2 more distinct wide >300-line files triggers #3 deny because big_single promoted
+        # Next distinct wide >300-line file triggers #2 deny because big_single promoted
         other1 = _write_lines_file(self.work_dir / "other1.py", 320)
-        other2 = _write_lines_file(self.work_dir / "other2.py", 320)
-        self.assertEqual(
-            agy_guard.evaluate_hook(
-                "agy",
-                "PreToolUse",
-                {
-                    "conversationId": "conv-promote",
-                    "cwd": str(self.work_dir),
-                    "toolCall": {"id": "sp3", "name": "read_file", "args": {"Path": str(other1)}},
-                },
-            ),
-            {"decision": "allow"},
-        )
         res_block = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
             {
                 "conversationId": "conv-promote",
                 "cwd": str(self.work_dir),
-                "toolCall": {"id": "sp4", "name": "read_file", "args": {"Path": str(other2)}},
+                "toolCall": {"id": "sp3", "name": "read_file", "args": {"Path": str(other1)}},
             },
         )
         self.assertEqual(res_block.get("decision"), "deny")
 
-        # 3) Minified 120KB single-line JSON triggers CUM_BYTES_HARD_LIMIT
-        big_json = self.work_dir / "minified_120k.json"
-        big_json.write_text('{"data":"' + ("x" * (120 * 1024)) + '"}', encoding="utf-8")
+        # 3) Minified 60KB single-line JSON triggers 45 KiB CUM_BYTES_HARD_LIMIT
+        big_json = self.work_dir / "minified_60k.json"
+        big_json.write_text('{"data":"' + ("x" * (60 * 1024)) + '"}', encoding="utf-8")
         res_json = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
@@ -1894,8 +1834,8 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
     def test_pretooluse_dedup_single_file_and_repo_planning_two_doc_budget(self) -> None:
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
 
-        # 1) Repeated reads of the exact same 1500-line file 3 times do not trigger multi-file budget
-        single_big = _write_lines_file(self.work_dir / "single_1500.md", 1500)
+        # 1) Repeated reads of the exact same 700-line file 3 times do not trigger multi-file or cumulative budget
+        single_big = _write_lines_file(self.work_dir / "single_700.md", 700)
         conv_single = {"conversationId": "conv-single-dedup", "cwd": str(self.work_dir)}
         for idx in range(3):
             res = agy_guard.evaluate_hook(
@@ -1908,9 +1848,9 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
             )
             self.assertEqual(res, {"decision": "allow"}, f"Unexpected block on repeat #{idx + 1} of same file")
 
-        # 2) Under repo_planning episode, 2 substantial docs (1500 lines each) trip on doc #2
-        doc1 = _write_lines_file(self.work_dir / "roadmap.md", 1500)
-        doc2 = _write_lines_file(self.work_dir / "schedule_matrix.md", 1500)
+        # 2) Under repo_planning episode, 2 substantial docs (700 lines each) trip on doc #2
+        doc1 = _write_lines_file(self.work_dir / "roadmap.md", 700)
+        doc2 = _write_lines_file(self.work_dir / "schedule_matrix.md", 700)
         conv_rp = {"conversationId": "conv-repo-plan", "cwd": str(self.work_dir)}
         pre_res = agy_guard.evaluate_hook(
             "agy",
@@ -1944,7 +1884,7 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
         )
         self.assertEqual(deny_doc2.get("decision"), "deny")
 
-        # Collecting resets repo_planning_active back to normal 3-file threshold
+        # Collecting resets episode budget and repo_planning_active
         agy_guard.evaluate_hook(
             "agy",
             "PostToolUse",
@@ -1972,8 +1912,8 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
                 "agy",
                 "PreToolUse",
                 {**conv_rp, "toolCall": {"id": "rp-post-2", "name": "read_file", "args": {"Path": str(small_b)}}},
-            ),
-            {"decision": "allow"},
+            ).get("decision"),
+            "deny",
         )
 
     def test_rules_agents_md_v270_english_hygiene(self) -> None:
@@ -2322,7 +2262,7 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
             self.assertEqual(json.loads(p.stdout), {"decision": "allow"})
 
         # call_mcp_tool wrapping read_file must NOT fast-allow past budget enforcement
-        files = [_write_lines_file(self.work_dir / f"mcp_big_{i}.py", 320) for i in range(3)]
+        files = [_write_lines_file(self.work_dir / f"mcp_big_{i}.py", 320) for i in range(2)]
         for idx, fp in enumerate(files):
             p = subprocess.run(
                 ["python3", str(GUARD_SCRIPT), "--platform", "agy", "--event", "PreToolUse"],
@@ -2334,7 +2274,7 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
                 text=True, capture_output=True, env=env, check=False,
             )
             self.assertEqual(p.returncode, 0)
-            self.assertEqual(json.loads(p.stdout)["decision"], "deny" if idx == 2 else "allow")
+            self.assertEqual(json.loads(p.stdout)["decision"], "deny" if idx == 1 else "allow")
 
         # Generated UUIDs in guard_funnel.jsonl strictly conform to RFC-4122 v4
         agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "uuid-check", "cwd": str(self.work_dir)})
