@@ -714,11 +714,18 @@ def _job_file_path(job_id: str) -> Path:
 
 
 def _read_job_file(path: Path) -> Optional[Dict[str, Any]]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
+    for attempt in range(3):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (json.JSONDecodeError, ValueError):
+            if attempt < 2 and path.exists():
+                time.sleep(0.005)
+                continue
+            return None
+        except Exception:
+            return None
+    return None
 
 
 def _is_terminal_job_status(status: Any) -> bool: return str(status or "") in _TERMINAL_JOB_STATUSES
