@@ -249,7 +249,7 @@ TOOL_DEFINITIONS = [
         "compact": _prop("boolean", "Apply compact output contract.", default=True), "include_full_text": _prop("boolean", "Return full verbatim output.", default=False),
         "no_cache": _prop("boolean", "Bypass TTL response cache.", default=False), "background": _prop("boolean", "Dispatch detached background job."),
         "reuse_existing": _prop("boolean", "Reuse existing Chrome/Web Gemini tab."), "no_launch": _prop("boolean", "Never launch new browser."),
-        "timeout_seconds": _prop("integer", "Timeout in seconds (default 360 for 4 Neon/XHigh/files up to 900s, 240 for 4 Hydrogen High, 180 for 4 Carbon Low)."),
+        "timeout_seconds": _prop("integer", "Timeout in seconds (default 420 for 4 Carbon High/XHigh, 360 for 4 Neon/XHigh/files up to 900s, 240 for 4 Hydrogen High, 180 for 4 Carbon Low)."),
         "trigger_id": _prop("string", "Optional trigger correlation ID."), "decision_id": _prop("string", "Optional decision correlation ID."),
         "role": _prop("string", "Optional target role label."), "toolSummary": _prop("string", "Optional brief 2-5 word summary."),
     }, ["prompt"]),

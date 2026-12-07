@@ -225,11 +225,11 @@ class RoutingAndDefaultsTests(_IsolatedV291EnvMixin, unittest.TestCase):
         )
         self.assertEqual(
             autopilot.resolve_model_routing(cfg, model="4 Carbon", thinking="High"),
-            ("4 Carbon", "High", 360),
+            ("4 Carbon", "High", 420),
         )
         self.assertEqual(
             autopilot.resolve_model_routing(cfg, model="4 Carbon", thinking="XHigh"),
-            ("4 Carbon", "XHigh", 360),
+            ("4 Carbon", "XHigh", 420),
         )
         self.assertEqual(
             autopilot.resolve_model_routing(cfg, model="4 Hydrogen", thinking="High"),

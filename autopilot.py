@@ -133,7 +133,16 @@ def resolve_model_routing(cfg: Mapping[str, Any], *, task_type: str = "research"
     em = rm or tm
     et = rt or (str(cfg.get("default_heavy_thinking") or "XHigh") if "neon" in rm.lower() else (str(cfg.get("default_execution_thinking") or "High") if "hydrogen" in rm.lower() else ("Low" if "carbon" in rm.lower() else tt)) if rm else tt)
     lm, lt, fd = em.lower(), et.lower(), bool(files or diff)
-    if (is_heavy_request(em, et) and (lt in ("high", "xhigh") or fd)) or (fd and (lt in ("high", "xhigh") or "neon" in lm or "carbon" in lm)):
+    bridge_mod = _try_import("bridge")
+    if bridge_mod is not None and hasattr(bridge_mod, "resolve_default_timeout_s"):
+        return em, et, int(bridge_mod.resolve_default_timeout_s(em, et, files_or_diff=fd, is_heavy_task=is_pa, is_exec_task=is_ex))
+    if "carbon" in lm:
+        if lt in ("high", "xhigh", "extra high", "extra-high"):
+            return em, et, 420
+        if lt == "medium":
+            return em, et, 300
+        return em, et, (360 if fd else 180)
+    if (is_heavy_request(em, et) and (lt in ("high", "xhigh") or fd)) or (fd and (lt in ("high", "xhigh") or "neon" in lm)):
         return em, et, 360
     return em, et, (240 if (is_pa or is_ex or "neon" in lm or "hydrogen" in lm) else 180)
 @contextlib.contextmanager

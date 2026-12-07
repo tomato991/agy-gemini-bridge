@@ -1153,7 +1153,7 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
             ({"prompt": "What is CAP theorem?", "task_type": "research"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Write helper", "model": "4 Hydrogen"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Manual carbon check", "model": "4 Carbon"}, "4 Carbon", "Low", 180),
-            ({"prompt": "Quick deep check", "model": "4 Carbon", "thinking": "XHigh"}, "4 Carbon", "XHigh", 360),
+            ({"prompt": "Quick deep check", "model": "4 Carbon", "thinking": "XHigh"}, "4 Carbon", "XHigh", 420),
         ]
         with mock.patch.object(bridge, "cmd_run", side_effect=_fake_cmd_run):
             for payload, exp_model, exp_thinking, exp_timeout in mcp_cases:
@@ -1177,7 +1177,7 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
             ({"prompt": "Hook everyday", "source": "autopilot_hook"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Explicit hydro", "model": "4 Hydrogen"}, "4 Hydrogen", "High", 240),
             ({"prompt": "Explicit carbon", "model": "4 Carbon"}, "4 Carbon", "Low", 180),
-            ({"prompt": "Explicit xhigh", "model": "4 Carbon", "thinking": "XHigh"}, "4 Carbon", "XHigh", 360),
+            ({"prompt": "Explicit xhigh", "model": "4 Carbon", "thinking": "XHigh"}, "4 Carbon", "XHigh", 420),
         ]
         with mock.patch("subprocess.Popen", return_value=fake_proc):
             for idx, (kwargs, exp_model, exp_thinking, exp_timeout) in enumerate(bg_cases):
@@ -1703,7 +1703,7 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
             rc2 = autopilot._execute_worker_job(explicit_id)
         self.assertEqual(rc1, 0)
         self.assertEqual(rc2, 0)
-        self.assertEqual(captured_ns[0].timeout, 480)
+        self.assertEqual(captured_ns[0].timeout, 540)
         self.assertEqual(captured_ns[0].files, ["big_input.py"])
         self.assertEqual(captured_ns[1].timeout, 750)
 

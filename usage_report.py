@@ -2,16 +2,54 @@
 """CLI usage, token accounting, and AGY auto-trigger reporting (`bridge-usage` / `agy-bridge usage`)."""
 from __future__ import annotations
 
+import bisect
+import contextlib
+import hashlib
+import json
+import os
+import re
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import analytics
-from _bridge_util import _fmt_int, _parse_iso_epoch, classify_task_scenario as _classify_task_scenario
+from _bridge_util import _atomic_write_bytes, _fmt_int, _parse_iso_epoch, classify_task_scenario as _classify_task_scenario
 
 LOCAL_LLM_CHANNELS = frozenset({"local-llm", "local_llm"})
 TRIGGER_ACTIONS = frozenset({"nudge", "would_deny", "deny"})
 READ_BUDGET_REASONS = frozenset({"large_file_budget_reached", "cumulative_budget_soft", "cumulative_budget_reached"})
+
+_TX_CACHE_VERSION = 1
+_TX_TAIL_CHUNK_BYTES = 262144
+_TX_PREFIX_CHUNK_BYTES = 4194304
+_TX_MAX_CACHE_ENTRIES = 1500
+_TX_DIR_TTL_S = 2.0
+_TX_FULL_STAT_DIR_LIMIT = 256
+_ISO_FRAC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})\.(\d+)(.*)$")
+_CLI_LOG_DATE_RE = re.compile(r"^cli-(20\d{2})(\d{2})(\d{2})_")
+_APPLY_AUTH_RE = re.compile(
+    rb"[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?[^\r\n]*?applyAuthResult:\s*email=([^\s,;\]\r\n]+)"
+)
+_CREATED_AT_BYTES_RE = re.compile(rb'"created_at"\s*:\s*"([^"]+)"')
+_DEFAULT_TX_PRICING: Dict[str, Tuple[float, float, float]] = {
+    "gemini-4-neon": (3.00, 0.15, 15.00),
+    "gemini-4-hydrogen": (1.50, 0.075, 7.50),
+    "gemini-4-carbon": (2.00, 0.10, 10.00),
+    "gemini-4-argon": (2.00, 0.10, 12.00),
+    "gemini-3.8-flash": (0.30, 0.03, 1.20),
+    "gemini-3": (1.25, 0.125, 5.00),
+    "model_tier_flash_lite": (0.10, 0.01, 0.40),
+    "claude-opus-5-5": (4.00, 0.20, 20.00),
+    "claude-opus": (15.00, 1.50, 75.00),
+    "claude-sonnet": (3.00, 0.30, 15.00),
+    "gpt-5": (2.50, 0.25, 10.00),
+}
+_MEM_TX_DISK_CACHE: Dict[str, Tuple[Optional[Tuple[int, int, int, int]], Dict[str, Any]]] = {}
+_MEM_TX_DIR_CACHE: Dict[str, Tuple[float, int, int, List[Tuple[str, os.stat_result]]]] = {}
+_MEM_TL_CACHE: Dict[str, Tuple[Tuple[Any, ...], List[Tuple[float, str]], List[float], str]] = {}
+_MEM_PRICE_CACHE: Dict[str, Tuple[Optional[Tuple[int, int, int, int]], Dict[str, Tuple[float, float, float]]]] = {}
+_MEM_SNAP_CACHE: Dict[Tuple[Any, ...], Tuple[Tuple[Tuple[str, Tuple[int, int, int, int]], ...], Dict[str, Any]]] = {}
 
 
 def _fmt_tokens(val: Any) -> str:
@@ -31,33 +69,786 @@ def _ug(grp: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     }
 
 
-def _load_official_agy_snapshot(usage_json_path: Optional[Path] = None, *, direct_saved: int = 0) -> Optional[Dict[str, Any]]:
-    path = Path(usage_json_path).expanduser() if usage_json_path is not None else analytics.DEFAULT_USAGE_JSON_PATH.expanduser()
-    raw = analytics._read_json_cached(path)
-    if not isinstance(raw, dict) or not isinstance(raw.get("summary"), dict):
+def _safe_int(val: Any) -> int:
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _stat_tuple(st: os.stat_result) -> Tuple[int, int, int, int]:
+    return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+
+
+def _path_stat_tuple(path: Path) -> Optional[Tuple[int, int, int, int]]:
+    try:
+        return _stat_tuple(path.stat())
+    except OSError:
         return None
-    _ga, _bd, s, _m = analytics._extract_usage_summary(raw)
+
+
+def _parse_iso_utc_epoch(ts: str) -> Optional[float]:
+    """Parse ISO-8601 timestamp matching agy-usage-stats UTC fallback and 6-digit microseconds."""
+    s = (ts or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    m = _ISO_FRAC_RE.match(s)
+    if m:
+        s = f"{m.group(1)}.{(m.group(2) + '000000')[:6]}{m.group(3)}"
+    try:
+        parsed = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _local_midnight_epoch(days_ago: int = 0) -> float:
+    now_local = datetime.now().astimezone()
+    target = (now_local - timedelta(days=max(0, int(days_ago)))).replace(hour=0, minute=0, second=0, microsecond=0)
+    return target.timestamp()
+
+
+def _tx_cache_path() -> Path:
+    return Path(os.path.expanduser("~")) / ".cache" / "agy-gemini-bridge" / "official_transcript_cache.v1.json"
+
+
+def _load_tx_cache(cache_path: Path, tl_hash: str) -> Dict[str, Dict[str, Any]]:
+    cp_str = str(cache_path)
+    sig = _path_stat_tuple(cache_path)
+    if sig is None:
+        _MEM_TX_DISK_CACHE.pop(cp_str, None)
+        return {}
+    mem = _MEM_TX_DISK_CACHE.get(cp_str)
+    if mem is not None and mem[0] == sig:
+        payload = mem[1]
+        if payload.get("version") == _TX_CACHE_VERSION and payload.get("tl_hash") == tl_hash:
+            return payload.get("entries") or {}
+        return {}
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and raw.get("version") == _TX_CACHE_VERSION and isinstance(raw.get("entries"), dict):
+            _MEM_TX_DISK_CACHE[cp_str] = (sig, raw)
+            if raw.get("tl_hash") == tl_hash:
+                return raw["entries"]
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        pass
+    return {}
+
+
+def _save_tx_cache(cache_path: Path, tl_hash: str, entries: Dict[str, Dict[str, Any]]) -> None:
+    if len(entries) > _TX_MAX_CACHE_ENTRIES:
+        ordered = sorted(
+            entries.items(),
+            key=lambda kv: int((kv[1].get("sig") or (0, 0, 0, 0))[3]),
+            reverse=True,
+        )[:_TX_MAX_CACHE_ENTRIES]
+        entries = dict(ordered)
+    payload = {"version": _TX_CACHE_VERSION, "tl_hash": tl_hash, "entries": entries}
+    data = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    with contextlib.suppress(OSError):
+        _atomic_write_bytes(cache_path, data, mode=0o600, dir_mode=0o700, fsync=False)
+        sig = _path_stat_tuple(cache_path)
+        _MEM_TX_DISK_CACHE[str(cache_path)] = (sig, payload)
+
+
+def _load_tx_pricing(cli_home: Optional[Path]) -> Dict[str, Tuple[float, float, float]]:
+    pricing_path = (cli_home / "usage_pricing.json") if cli_home is not None else analytics.DEFAULT_USAGE_PRICING_PATH.expanduser()
+    key = str(pricing_path)
+    sig = _path_stat_tuple(pricing_path)
+    hit = _MEM_PRICE_CACHE.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    pricing = dict(_DEFAULT_TX_PRICING)
+    if sig is not None:
+        with contextlib.suppress(OSError, UnicodeDecodeError, ValueError, TypeError):
+            raw = json.loads(pricing_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if isinstance(v, list) and len(v) == 3:
+                        pricing[str(k)] = (float(v[0]), float(v[1]), float(v[2]))
+    _MEM_PRICE_CACHE[key] = (sig, pricing)
+    return pricing
+
+
+def _match_tx_pricing(model: str, pricing: Dict[str, Tuple[float, float, float]]) -> Optional[Tuple[float, float, float]]:
+    if model in pricing:
+        return pricing[model]
+    ml = model.lower()
+    if ml in pricing:
+        return pricing[ml]
+    for prefix in sorted(pricing.keys(), key=len, reverse=True):
+        if model.startswith(prefix) or ml.startswith(prefix.lower()):
+            return pricing[prefix]
+    return None
+
+
+def _scan_auth_log_bytes(path: Path, st: os.stat_result, local_tz: Any) -> List[Tuple[float, str]]:
+    m_fn = _CLI_LOG_DATE_RE.match(path.name)
+    if m_fn:
+        fn_year, fn_month, base_year, base_month = int(m_fn.group(1)), int(m_fn.group(2)), 0, 0
+    else:
+        mdt = datetime.fromtimestamp(st.st_mtime, tz=local_tz)
+        fn_year, fn_month, base_year, base_month = None, None, mdt.year, mdt.month
+    out: List[Tuple[float, str]] = []
+    with contextlib.suppress(OSError), path.open("rb") as fh:
+        for ln in fh:
+            if b"applyAuthResult" not in ln:
+                continue
+            m = _APPLY_AUTH_RE.search(ln)
+            if not m:
+                continue
+            mo, dy, hr, mn, sc = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5))
+            us_b = m.group(6)
+            mic = int((us_b.decode("ascii") + "000000")[:6]) if us_b else 0
+            email = m.group(7).decode("utf-8", errors="ignore").strip()
+            if not email:
+                continue
+            if fn_year is not None and fn_month is not None:
+                yr = fn_year + (1 if (fn_month == 12 and mo == 1) else 0)
+            else:
+                yr = base_year - (1 if (base_month == 1 and mo == 12) else 0)
+            with contextlib.suppress(ValueError):
+                out.append((datetime(yr, mo, dy, hr, mn, sc, mic, tzinfo=local_tz).timestamp(), email))
+    return out
+
+
+def _load_account_timeline(cli_home: Optional[Path]) -> Tuple[List[Tuple[float, str]], List[float], str]:
+    """Load compressed account timeline matching agy-usage-stats without scanning unchanged old cli logs."""
+    if cli_home is None:
+        return [], [], ""
+    cp = cli_home / "account_timeline_cache.json"
+    log_dir = cli_home / "log"
+    cli_log = cli_home / "cli.log"
+    manual_tl = cli_home / "account_timeline.jsonl"
+    cp_sig = _path_stat_tuple(cp)
+    ld_sig = _path_stat_tuple(log_dir)
+    cl_sig = _path_stat_tuple(cli_log)
+    mt_sig = _path_stat_tuple(manual_tl)
+    if cp_sig is None and ld_sig is None and cl_sig is None and mt_sig is None:
+        return [], [], ""
+    state_sig = (cp_sig, ld_sig, cl_sig, mt_sig)
+    ck = str(cli_home)
+    mem = _MEM_TL_CACHE.get(ck)
+    if mem is not None and mem[0] == state_sig:
+        return mem[1], mem[2], mem[3]
+
+    raw_evs: List[Tuple[float, str]] = []
+    c_files: Dict[str, Any] = {}
+    c_mtime = 0.0
+    if cp_sig is not None:
+        with contextlib.suppress(OSError, UnicodeDecodeError, ValueError, TypeError):
+            raw = json.loads(cp.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("files"), dict):
+                c_files = raw["files"]
+                c_mtime = cp.stat().st_mtime
+                for v in c_files.values():
+                    if isinstance(v, dict) and isinstance(v.get("e"), list):
+                        for ev in v["e"]:
+                            if isinstance(ev, list) and len(ev) == 2:
+                                raw_evs.append((float(ev[0]), str(ev[1])))
+
+    local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+    seen_inodes: Set[Tuple[int, int]] = set()
+    candidates: List[Tuple[Path, os.stat_result]] = []
+    if ld_sig is not None:
+        with contextlib.suppress(OSError), os.scandir(log_dir) as it:
+            for ent in it:
+                if ent.name.startswith("cli-") and ent.name.endswith(".log"):
+                    with contextlib.suppress(OSError):
+                        st = ent.stat()
+                        ik = (st.st_dev, st.st_ino)
+                        if ik not in seen_inodes:
+                            seen_inodes.add(ik)
+                            if st.st_mtime > c_mtime or ent.path not in c_files:
+                                candidates.append((Path(ent.path), st))
+    if cl_sig is not None:
+        with contextlib.suppress(OSError):
+            st = cli_log.stat()
+            ik = (st.st_dev, st.st_ino)
+            if ik not in seen_inodes and (st.st_mtime > c_mtime or str(cli_log) not in c_files):
+                seen_inodes.add(ik)
+                candidates.append((cli_log, st))
+    for p, st in candidates:
+        raw_evs.extend(_scan_auth_log_bytes(p, st, local_tz))
+
+    if mt_sig is not None:
+        with contextlib.suppress(OSError), manual_tl.open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                with contextlib.suppress(ValueError, TypeError):
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        acct = str(obj.get("account") or obj.get("email") or "").strip()
+                        tv = obj.get("ts")
+                        ep = float(tv) if isinstance(tv, (int, float)) else (_parse_iso_utc_epoch(tv) if isinstance(tv, str) else None)
+                        if acct and ep is not None:
+                            raw_evs.append((ep, acct))
+
+    raw_evs.sort(key=lambda item: item[0])
+    compressed: List[Tuple[float, str]] = []
+    for ep, email in raw_evs:
+        if compressed and compressed[-1][1] == email:
+            continue
+        compressed.append((ep, email))
+    epochs = [x[0] for x in compressed]
+    h_payload = json.dumps([[round(ep, 6), acct] for ep, acct in compressed], separators=(",", ":"), ensure_ascii=False)
+    tl_hash = hashlib.sha256(h_payload.encode("utf-8")).hexdigest()[:16] if compressed else ""
+    _MEM_TL_CACHE[ck] = (state_sig, compressed, epochs, tl_hash)
+    return compressed, epochs, tl_hash
+
+
+def _resolve_acct(ep: Optional[float], tl: List[Tuple[float, str]], tl_ep: List[float]) -> str:
+    if ep is None or not tl_ep:
+        return "(unknown)"
+    idx = bisect.bisect_right(tl_ep, ep) - 1
+    return tl[idx][1] if idx >= 0 else "(unknown)"
+
+
+def _parse_planner_line(ln: bytes, tl: List[Tuple[float, str]], tl_ep: List[float]) -> Optional[Tuple[Optional[float], str, str, int, int, int]]:
+    if b'"PLANNER_RESPONSE"' not in ln:
+        return None
+    try:
+        d = json.loads(ln)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(d, dict) or d.get("type") != "PLANNER_RESPONSE":
+        return None
+    inp, cr, out = _safe_int(d.get("input_tokens")), _safe_int(d.get("cache_read_tokens")), _safe_int(d.get("output_tokens"))
+    if inp + cr + out == 0:
+        return None
+    model = str(d.get("model") or "").strip() or "(legacy-unknown)"
+    ep = _parse_iso_utc_epoch(str(d.get("created_at") or ""))
+    acct = _resolve_acct(ep, tl, tl_ep)
+    return ep, acct, model, inp, cr, out
+
+
+def _match_body_spans(
+    body: bytes,
+    has_legacy: bool,
+    m_bytes: List[bytes],
+    tl: List[Tuple[float, str]],
+    tl_ep: List[float],
+    need: Set[Tuple[str, str]],
+    found: Set[Tuple[str, str]],
+) -> None:
+    need_search = [b'"PLANNER_RESPONSE"'] if has_legacy else m_bytes
+    cand_spans: Set[Tuple[int, int]] = set()
+    for pat in need_search:
+        spos = 0
+        while (idx := body.find(pat, spos)) != -1:
+            ls = body.rfind(b"\n", 0, idx) + 1
+            le = body.find(b"\n", idx)
+            if le == -1:
+                le = len(body)
+            cand_spans.add((ls, le))
+            spos = le + 1
+    for ls, le in sorted(cand_spans, reverse=True):
+        parsed = _parse_planner_line(body[ls:le], tl, tl_ep)
+        if parsed is None:
+            continue
+        _ep, acct, model, _i, _c, _o = parsed
+        sk = (acct, model)
+        if sk in need:
+            found.add(sk)
+            if len(found) == len(need):
+                break
+
+
+def _scan_prefix_for_ambig(
+    fh: Any,
+    pos_end: int,
+    need: Set[Tuple[str, str]],
+    tl: List[Tuple[float, str]],
+    tl_ep: List[float],
+) -> Set[Tuple[str, str]]:
+    found: Set[Tuple[str, str]] = set()
+    need_models = {m for _, m in need}
+    has_legacy = "(legacy-unknown)" in need_models
+    m_bytes = [m.encode("utf-8") for m in need_models if m != "(legacy-unknown)"]
+    head_end = min(pos_end, 65536)
+    if head_end > 0:
+        fh.seek(0)
+        hbuf = fh.read(head_end)
+        if pos_end > head_end:
+            lnl = hbuf.rfind(b"\n")
+            hbuf = hbuf[:lnl] if lnl != -1 else b""
+        if hbuf and b'"PLANNER_RESPONSE"' in hbuf and (has_legacy or any(mb in hbuf for mb in m_bytes)):
+            _match_body_spans(hbuf, has_legacy, m_bytes, tl, tl_ep, need, found)
+            if len(found) == len(need):
+                return found
+
+    min_acct_map: Dict[str, float] = {}
+    for ep_t, em_t in tl:
+        if em_t not in min_acct_map:
+            min_acct_map[em_t] = ep_t
+
+    def _can_stop_by_acct(buf: bytes) -> bool:
+        rem_need = need - found
+        if not rem_need or not min_acct_map:
+            return False
+        rem_accts = {a for a, _m in rem_need}
+        if "(unknown)" in rem_accts or not all(a in min_acct_map for a in rem_accts):
+            return False
+        cutoff = min(min_acct_map[a] for a in rem_accts) - 60.0
+        tail_slice = buf[max(0, len(buf) - 8192) :]
+        m_ts = _CREATED_AT_BYTES_RE.search(tail_slice) or _CREATED_AT_BYTES_RE.search(buf[:8192])
+        if not m_ts:
+            return False
+        ep_chk = _parse_iso_utc_epoch(m_ts.group(1).decode("ascii", "ignore"))
+        return ep_chk is not None and ep_chk < cutoff
+
+    ppos = pos_end
+    prem = b""
+    min_pos = (len(hbuf) + 1) if (pos_end > head_end and hbuf) else 0
+    while ppos > min_pos and len(found) < len(need):
+        pstart = max(min_pos, ppos - _TX_PREFIX_CHUNK_BYTES)
+        fh.seek(pstart)
+        pbuf = fh.read(ppos - pstart) + prem
+        ppos = pstart
+        if b'"PLANNER_RESPONSE"' not in pbuf or (not has_legacy and not any(mb in pbuf for mb in m_bytes)):
+            if _can_stop_by_acct(pbuf):
+                break
+            if pstart > min_pos:
+                fnl = pbuf.find(b"\n")
+                prem = pbuf[:fnl] if fnl != -1 else pbuf
+            else:
+                prem = b""
+            continue
+        if pstart > min_pos:
+            fnl = pbuf.find(b"\n")
+            if fnl == -1:
+                prem = pbuf
+                continue
+            prem = pbuf[:fnl]
+            body = pbuf[fnl + 1 :]
+        else:
+            prem = b""
+            body = pbuf
+        _match_body_spans(body, has_legacy, m_bytes, tl, tl_ep, need, found)
+        if len(found) < len(need) and _can_stop_by_acct(body):
+            break
+    return found
+
+
+def _first_ts_in_lines(seq: Any) -> Optional[float]:
+    for ln in seq:
+        if b'"created_at"' not in ln:
+            continue
+        m = _CREATED_AT_BYTES_RE.search(ln)
+        if m:
+            ep = _parse_iso_utc_epoch(m.group(1).decode("ascii", "ignore"))
+            if ep is not None:
+                return ep
+    return None
+
+
+def _parse_transcript_window(
+    path: str,
+    size: int,
+    since_ts: Optional[float],
+    tl: List[Tuple[float, str]],
+    tl_ep: List[float],
+) -> Tuple[float, List[List[Any]]]:
+    """Parse transcript file using backward tail-seek when safe, falling back to forward scan."""
+    events: List[List[Any]] = []
+    seen: Set[Tuple[str, str]] = set()
+    ambig: List[Tuple[int, Tuple[str, str]]] = []
+    fallback_forward = since_ts is None or size <= _TX_TAIL_CHUNK_BYTES
+
+    with open(path, "rb") as fh:
+        pos = size
+        chunks: List[List[bytes]] = []
+        if not fallback_forward and since_ts is not None:
+            rem = b""
+            prev_chunk_min: Optional[float] = None
+            while pos > 0:
+                start = max(0, pos - _TX_TAIL_CHUNK_BYTES)
+                fh.seek(start)
+                buf = fh.read(pos - start) + rem
+                pos = start
+                lines = buf.splitlines()
+                if start > 0:
+                    if len(lines) <= 1:
+                        rem = buf
+                        continue
+                    rem = lines[0]
+                    lines = lines[1:]
+                else:
+                    rem = b""
+                chunks.append(lines)
+                first_ln_ep = _first_ts_in_lines(lines)
+                last_ln_ep = _first_ts_in_lines(reversed(lines)) if first_ln_ep is not None else None
+                if first_ln_ep is None or last_ln_ep is None or last_ln_ep < first_ln_ep - 5.0:
+                    fallback_forward = True
+                    break
+                c_min, c_max = min(first_ln_ep, last_ln_ep), max(first_ln_ep, last_ln_ep)
+                if prev_chunk_min is not None and c_max > prev_chunk_min + 5.0:
+                    fallback_forward = True
+                    break
+                prev_chunk_min = c_min
+                if c_max < since_ts - 60.0 and c_min < since_ts - 60.0:
+                    if pos > 0:
+                        fh.seek(0)
+                        head_bytes = fh.read(min(pos, 8192))
+                        hm = _CREATED_AT_BYTES_RE.search(head_bytes)
+                        first_ep = _parse_iso_utc_epoch(hm.group(1).decode("ascii", "ignore")) if hm else None
+                        if first_ep is None or first_ep > c_max + 5.0:
+                            fallback_forward = True
+                    break
+
+        if fallback_forward:
+            fh.seek(0)
+            pos = 0
+            chunks = [fh.read().splitlines()]
+        else:
+            chunks.reverse()
+
+        for lines in chunks:
+            for ln in lines:
+                parsed = _parse_planner_line(ln, tl, tl_ep)
+                if parsed is None:
+                    continue
+                ep, acct, model, inp, cr, out = parsed
+                sk = (acct, model)
+                first = sk not in seen
+                seen.add(sk)
+                zf = 0
+                if cr == 0 and inp > 0:
+                    zf = 1 if first else 2
+                    if pos > 0 and first and ep is not None and (since_ts is None or ep >= since_ts):
+                        ambig.append((len(events), sk))
+                events.append([ep, model, inp, cr, out, zf])
+
+        if ambig and pos > 0:
+            found = _scan_prefix_for_ambig(fh, pos, {sk for _, sk in ambig}, tl, tl_ep)
+            for ev_i, sk in ambig:
+                if sk in found:
+                    events[ev_i][5] = 2
+
+    if pos == 0:
+        min_ts = 0.0
+    else:
+        valid_eps = [float(e[0]) for e in events if e[0] is not None]
+        min_ts = min(valid_eps) if valid_eps else float(since_ts or 0.0)
+        if since_ts is not None and min_ts > since_ts:
+            min_ts = float(since_ts)
+    return min_ts, events
+
+
+def _list_transcript_files(brain_dir: Path, since_ts: Optional[float]) -> Tuple[int, List[Tuple[str, os.stat_result]]]:
+    """List transcript files under brain_dir filtered by st_mtime >= since_ts."""
+    b_str = str(brain_dir)
+    try:
+        b_st = brain_dir.stat()
+    except OSError:
+        return -1, []
+    b_mtime_ns = int(b_st.st_mtime_ns)
+    now_mono = time.monotonic()
+    mem_dir = _MEM_TX_DIR_CACHE.get(b_str)
+    if (
+        mem_dir is not None
+        and mem_dir[1] == b_mtime_ns
+        and mem_dir[2] > _TX_FULL_STAT_DIR_LIMIT
+        and (now_mono - mem_dir[0]) < _TX_DIR_TTL_S
+        and since_ts is not None
+    ):
+        cached_active = mem_dir[3]
+        earliest_tracked = cached_active[0][1].st_mtime if cached_active else None
+        # Only reuse short dir cache if cached list covers the requested since_ts window
+        if cached_active and (earliest_tracked is None or since_ts >= earliest_tracked or len(cached_active) == mem_dir[2]):
+            hits: List[Tuple[str, os.stat_result]] = []
+            for p_str, _old_st in cached_active:
+                with contextlib.suppress(OSError):
+                    st = os.stat(p_str)
+                    if st.st_mtime >= since_ts:
+                        hits.append((p_str, st))
+            return mem_dir[2], hits
+
+    total_dirs = 0
+    hits = []
+    recent_24h: List[Tuple[str, os.stat_result]] = []
+    recent_cutoff = (since_ts - 3600.0) if since_ts is not None else None
+    try:
+        with os.scandir(b_str) as it:
+            for ent in it:
+                if not ent.is_dir(follow_symlinks=False):
+                    continue
+                total_dirs += 1
+                p_str = ent.path + "/.system_generated/logs/transcript.jsonl"
+                try:
+                    st = os.stat(p_str)
+                except OSError:
+                    continue
+                if since_ts is None or st.st_mtime >= since_ts:
+                    hits.append((p_str, st))
+                if recent_cutoff is not None and st.st_mtime >= recent_cutoff:
+                    recent_24h.append((p_str, st))
+    except OSError:
+        return -1, []
+
+    if total_dirs > _TX_FULL_STAT_DIR_LIMIT and recent_cutoff is not None:
+        recent_24h.sort(key=lambda item: item[1].st_mtime)
+        _MEM_TX_DIR_CACHE[b_str] = (now_mono, b_mtime_ns, total_dirs, recent_24h)
+    return total_dirs, hits
+
+
+def _summarize_transcript_window(
+    brain_dir: Path,
+    *,
+    since_ts: Optional[float],
+    until_ts: Optional[float],
+) -> Optional[Dict[str, Any]]:
+    """Aggregate official AGY metrics over [since_ts, until_ts) directly from transcript.jsonl."""
+    total_dirs, items = _list_transcript_files(brain_dir, since_ts)
+    if total_dirs < 0:
+        return None
+    if total_dirs == 0 and not items:
+        return None
+
+    cli_home = brain_dir.parent if brain_dir.name == "brain" else None
+    tl, tl_ep, tl_hash = _load_account_timeline(cli_home)
+    pricing = _load_tx_pricing(cli_home)
+    sig_tuple = tuple(sorted((p, _stat_tuple(st)) for p, st in items))
+    snap_key = (str(brain_dir), since_ts, until_ts, tl_hash)
+    mem_snap = _MEM_SNAP_CACHE.get(snap_key)
+    if mem_snap is not None and mem_snap[0] == sig_tuple:
+        return dict(mem_snap[1])
+
+    cache_path = _tx_cache_path()
+    cache_entries = _load_tx_cache(cache_path, tl_hash)
+    cache_dirty = False
+    new_entries = dict(cache_entries)
+
+    steps = cold_zero_steps = mid_zero_steps = mid_zero_input = cache_read = uncached_input = output_toks = 0
+    model_buckets: Dict[str, List[int]] = {}
+    has_window = since_ts is not None or until_ts is not None
+
+    for p_str, st in items:
+        sig = list(_stat_tuple(st))
+        cached = cache_entries.get(p_str)
+        events: Optional[List[List[Any]]] = None
+        if (
+            isinstance(cached, dict)
+            and cached.get("sig") == sig
+            and isinstance(cached.get("events"), list)
+        ):
+            c_min = float(cached.get("min_ts") or 0.0)
+            if c_min == 0.0 or (since_ts is not None and since_ts >= c_min):
+                events = cached["events"]
+        if events is None:
+            min_ts, events = _parse_transcript_window(p_str, int(st.st_size), since_ts, tl, tl_ep)
+            new_entries[p_str] = {"sig": sig, "min_ts": min_ts, "events": events}
+            cache_dirty = True
+
+        for ev in events:
+            ep, model, inp, cr, out, zf = ev
+            if has_window:
+                if ep is None:
+                    continue
+                if since_ts is not None and ep < since_ts:
+                    continue
+                if until_ts is not None and ep >= until_ts:
+                    continue
+            steps += 1
+            cache_read += cr
+            uncached_input += inp
+            output_toks += out
+            if zf == 1:
+                cold_zero_steps += 1
+            elif zf == 2:
+                mid_zero_steps += 1
+                mid_zero_input += inp
+            mb = model_buckets.get(model)
+            if mb is None:
+                model_buckets[model] = [inp, cr, out]
+            else:
+                mb[0] += inp
+                mb[1] += cr
+                mb[2] += out
+
+    if cache_dirty:
+        _save_tx_cache(cache_path, tl_hash, new_entries)
+
+    total_cost = 0.0
+    for model, (m_inp, m_cr, m_out) in model_buckets.items():
+        price = _match_tx_pricing(model, pricing)
+        if price is not None:
+            p_in, p_cr, p_out = price
+            total_cost += (m_inp * p_in + m_cr * p_cr + m_out * p_out) / 1_000_000.0
+
+    tot_in = uncached_input + cache_read
+    res = {
+        "steps": steps,
+        "avg_input_per_step": round(tot_in / steps) if steps > 0 else 0,
+        "total_input_tokens": tot_in,
+        "uncached_input_tokens": uncached_input,
+        "cache_read_tokens": cache_read,
+        "output_tokens": output_toks,
+        "cold_zero_steps": cold_zero_steps,
+        "mid_zero_steps": mid_zero_steps,
+        "mid_zero_input_tokens": mid_zero_input,
+        "cache_hit_rate_pct": round((100.0 * cache_read / tot_in) if tot_in > 0 else 0.0, 2),
+        "mid_zero_rate_pct": round((100.0 * mid_zero_steps / steps) if steps > 0 else 0.0, 2),
+        "est_cost_usd": round(total_cost, 4),
+    }
+    if len(_MEM_SNAP_CACHE) >= 32:
+        _MEM_SNAP_CACHE.clear()
+    _MEM_SNAP_CACHE[snap_key] = (sig_tuple, res)
+    return dict(res)
+
+
+def _format_official_snapshot(
+    s: Dict[str, Any],
+    *,
+    direct_saved: int,
+    window_label: str,
+    window_matched: bool,
+    from_transcripts: bool,
+) -> Dict[str, Any]:
     unc, out_t = int(s.get("uncached_input_tokens") or 0), int(s.get("output_tokens") or 0)
     tot_fresh, mid_z_in = unc + out_t, int(s.get("mid_zero_input_tokens") or 0)
     snap: Dict[str, Any] = {
         **{k: int(s.get(k) or 0) for k in ("steps", "avg_input_per_step", "total_input_tokens", "uncached_input_tokens", "cache_read_tokens", "output_tokens", "mid_zero_steps")},
         **{k: round(float(s.get(k) or 0.0), d) for k, d in (("cache_hit_rate_pct", 2), ("mid_zero_rate_pct", 2), ("est_cost_usd", 4))},
+        "window_label": window_label,
+        "window_matched": bool(window_matched),
     }
     if tot_fresh > 0:
         snap["total_fresh_tokens"] = tot_fresh
         snap["direct_saved_share_of_total_fresh_pct"] = round(100.0 * direct_saved / tot_fresh, 3)
-        if mid_z_in > 0:
+        if mid_z_in > 0 or from_transcripts:
             non_mid = max(0, tot_fresh - mid_z_in)
             snap["mid_zero_input_tokens"], snap["non_mid_zero_fresh_tokens"] = mid_z_in, non_mid
             if non_mid > 0:
                 snap["direct_saved_share_of_non_mid_zero_fresh_pct"] = round(100.0 * direct_saved / non_mid, 3)
+    elif from_transcripts:
+        snap["total_fresh_tokens"] = 0
+        snap["mid_zero_input_tokens"] = 0
+        snap["non_mid_zero_fresh_tokens"] = 0
     return snap
+
+
+def _resolve_snapshot_window(
+    *,
+    since_ts: Optional[float],
+    until_ts: Optional[float],
+    hours: Optional[float],
+    today_only: bool,
+    days: int,
+) -> Tuple[Optional[float], Optional[float], str, bool]:
+    if hours is not None:
+        hrs = float(hours)
+        eff_since = since_ts if since_ts is not None else ((until_ts if until_ts is not None else time.time()) - hrs * 3600.0)
+        return eff_since, until_ts, f"{hrs:g}h", False
+    if since_ts is not None or until_ts is not None:
+        return since_ts, until_ts, "custom", False
+    if today_only:
+        return _local_midnight_epoch(0), None, "today", False
+    if int(days) <= 0:
+        return None, None, "all", False
+    if int(days) != 14:
+        return _local_midnight_epoch(int(days) - 1), None, f"{int(days)}d", False
+    return _local_midnight_epoch(13), None, "14d", True
+
+
+def _snapshot_from_json_file(
+    path: Path,
+    *,
+    direct_saved: int,
+    hours: Optional[float],
+    today_only: bool,
+    since_ts: Optional[float],
+    until_ts: Optional[float],
+    days: int,
+) -> Optional[Dict[str, Any]]:
+    raw = analytics._read_json_cached(path)
+    if not isinstance(raw, dict) or not isinstance(raw.get("summary"), dict):
+        return None
+    _ga, _bd, s, _m = analytics._extract_usage_summary(raw)
+    raw_days = raw.get("days_filter")
+    raw_since = raw.get("since_ts")
+    raw_until = raw.get("until_ts")
+    ref_days = int(raw_days) if isinstance(raw_days, (int, float)) and int(raw_days) > 0 else 14
+    no_sub_bounds = hours is None and not today_only and since_ts is None and until_ts is None
+    days_match = (raw_days is None and int(days) == 14) or (raw_days is not None and int(raw_days) == int(days))
+    matched = bool(no_sub_bounds and raw_since is None and raw_until is None and days_match)
+    if matched:
+        w_lbl = f"{int(days)}d" if int(days) > 0 else "all"
+    else:
+        w_lbl = f"{ref_days}d ref"
+    return _format_official_snapshot(s, direct_saved=direct_saved, window_label=w_lbl, window_matched=matched, from_transcripts=False)
+
+
+def _load_official_agy_snapshot(
+    usage_json_path: Optional[Path] = None,
+    *,
+    direct_saved: int = 0,
+    since_ts: Optional[float] = None,
+    until_ts: Optional[float] = None,
+    hours: Optional[float] = None,
+    today_only: bool = False,
+    days: int = 14,
+    brain_dir: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Load official AGY usage stats matched to the requested window or fallback with honest mismatch labeling."""
+    if usage_json_path is not None:
+        return _snapshot_from_json_file(
+            Path(usage_json_path).expanduser(),
+            direct_saved=direct_saved,
+            hours=hours,
+            today_only=today_only,
+            since_ts=since_ts,
+            until_ts=until_ts,
+            days=days,
+        )
+
+    default_json = analytics.DEFAULT_USAGE_JSON_PATH.expanduser()
+    is_default_14d = hours is None and not today_only and since_ts is None and until_ts is None and int(days) == 14
+
+    if is_default_14d and brain_dir is None:
+        raw = analytics._read_json_cached(default_json)
+        if isinstance(raw, dict) and isinstance(raw.get("summary"), dict):
+            if raw.get("days_filter") == 14 and raw.get("since_ts") is None and raw.get("until_ts") is None:
+                _ga, _bd, s, _m = analytics._extract_usage_summary(raw)
+                return _format_official_snapshot(s, direct_saved=direct_saved, window_label="14d", window_matched=True, from_transcripts=False)
+
+    eff_since, eff_until, w_lbl, _ = _resolve_snapshot_window(
+        since_ts=since_ts,
+        until_ts=until_ts,
+        hours=hours,
+        today_only=today_only,
+        days=days,
+    )
+
+    target_brain = Path(brain_dir).expanduser() if brain_dir is not None else (Path(os.path.expanduser("~")) / ".gemini" / "antigravity-cli" / "brain")
+    tx_sum = _summarize_transcript_window(target_brain, since_ts=eff_since, until_ts=eff_until)
+    if tx_sum is not None:
+        return _format_official_snapshot(tx_sum, direct_saved=direct_saved, window_label=w_lbl, window_matched=True, from_transcripts=True)
+
+    if brain_dir is None:
+        return _snapshot_from_json_file(
+            default_json,
+            direct_saved=direct_saved,
+            hours=hours,
+            today_only=today_only,
+            since_ts=since_ts,
+            until_ts=until_ts,
+            days=days,
+        )
+    return None
 
 
 def build_usage_report(
     bridge_root: Path, *, days: int = 14, today_only: bool = False, since_iso: Optional[str] = None, until_iso: Optional[str] = None,
     hours: Optional[float] = None, include_synthetic: bool = False, model_filter: Optional[str] = None, channel_filter: Optional[str] = None,
     task_type_filter: Optional[str] = None, include_uncollected: bool = False, usage_json_path: Optional[Path] = None,
+    brain_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Build consolidated bridge invocation, token consumption, AGY savings, and auto-trigger report."""
     t_dir, today_str = analytics.resolve_telemetry_dir(bridge_root), analytics._local_today_str()
@@ -109,7 +900,16 @@ def build_usage_report(
         "status": "OK", "command": "usage", "telemetry_dir": str(t_dir),
         "window": {"days": 1 if today_only else int(days), "hours": hrs, "today_only": bool(today_only), "since_date": since_date, "until_date": until_date, "since_iso": since_iso, "until_iso": until_iso, "include_synthetic": bool(include_synthetic), "synthetic_events_excluded": off["synth_excl"]},
         "invocations": off["invocations"], "bridge_tokens": off["bridge_tokens"], "pools_and_compression": pc,
-        "agy_savings": sav, "official_agy_snapshot": _load_official_agy_snapshot(usage_json_path, direct_saved=int(sav["direct_tokens_saved_est"])),
+        "agy_savings": sav, "official_agy_snapshot": _load_official_agy_snapshot(
+            usage_json_path,
+            direct_saved=int(sav["direct_tokens_saved_est"]),
+            since_ts=since_ts,
+            until_ts=until_ts,
+            hours=hrs,
+            today_only=bool(today_only),
+            days=int(days),
+            brain_dir=brain_dir,
+        ),
         "latency": off["latency"], "auto_triggers": {k: v for k, v in auto_trig.items() if k not in ("triggers_by_day", "followed_by_day")},
         "utilization": utilization,
         "by_scenario": _ug(grps["by_scenario"]), "by_channel": _ug(grps["by_channel"]), "by_model": _ug(grps["by_web_model"]),
@@ -137,11 +937,19 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
         f"   Unclosed/Invalid: {bt.get('invalid_or_unclosed_tasks', 0)} tasks  [in: {_ft(bt.get('invalid_or_unclosed_input_est', 0))}, out: {_ft(bt.get('invalid_or_unclosed_output_est', 0))}] | mismatches: {inv.get('telemetry_mismatches', 0)}",
     ]
     if isinstance((snap := report.get("official_agy_snapshot")), dict):
+        w_lbl = str(snap.get("window_label") or "").strip()
+        if not snap.get("window_matched", True):
+            ref_lbl = w_lbl if w_lbl.endswith("ref") else (f"{w_lbl} ref" if w_lbl else "ref")
+            hdr = f"AGY Official (vs {ref_lbl}, mismatched window)"
+        elif w_lbl:
+            hdr = f"AGY Official ({w_lbl})"
+        else:
+            hdr = "AGY Official"
         ex = "".join([
             *(f" | {lbl}={float(snap[k]):.3f}%" for lbl, k in (("saved/fresh", "direct_saved_share_of_total_fresh_pct"), ("saved/non_mid_z", "direct_saved_share_of_non_mid_zero_fresh_pct")) if snap.get(k) is not None),
             *([f" | ApiEquiv ~${float(snap.get('est_cost_usd', 0.0)):.2f} (ref only)"] if show_cost else []),
         ])
-        lines.append(f"   AGY Official    : {_fmt_int(snap.get('steps', 0))} steps | avg_in={_ft(snap.get('avg_input_per_step'))}/step | cache_hit={float(snap.get('cache_hit_rate_pct', 0.0)):.2f}% | mid_zero={_fmt_int(snap.get('mid_zero_steps', 0))} ({float(snap.get('mid_zero_rate_pct', 0.0)):.2f}%){ex}")
+        lines.append(f"   {hdr:<16}: {_fmt_int(snap.get('steps', 0))} steps | avg_in={_ft(snap.get('avg_input_per_step'))}/step | cache_hit={float(snap.get('cache_hit_rate_pct', 0.0)):.2f}% | mid_zero={_fmt_int(snap.get('mid_zero_steps', 0))} ({float(snap.get('mid_zero_rate_pct', 0.0)):.2f}%){ex}")
     if show_cost and (d1x := sav.get("direct_saved_1x_usd") or {}):
         lines.append(f"   API-Equiv (Ref) : Matched ~${float(sav.get('api_equiv_cost_usd') or 0.0):.4f} | 1x Ref H ~${float(d1x.get('hydrogen') or 0.0):.2f} / C ~${float(d1x.get('carbon') or 0.0):.2f} / N ~${float(d1x.get('neon') or 0.0):.2f} / O ~${float(d1x.get('opus_5_5') or 0.0):.2f} (API-equiv cost is reference weight only)")
     lines.extend(["", "3. AGY Auto-Trigger Funnel (Guard Hooks)", f"   Guard Checks    : {_fmt_int(trig['total_guard_checks'])}  | Auto-Triggers: {_fmt_int(trig['total_triggers'])} (everyday={trig['everyday_triggers']}, heavy={trig['heavy_triggers']}, read-budget={trig['read_budget_triggers']}, bg-dispatched={trig.get('background_dispatched_triggers', 0)})", f"   Auto-Offloads   : followed={trig['triggers_followed']} / {trig['distinct_triggered_episodes']} episodes ({trig['conversion_rate_pct']}%) | started={trig['episodes_started']} collected={trig['episodes_collected']} | overrides={trig['override_local_only_count']}"])
