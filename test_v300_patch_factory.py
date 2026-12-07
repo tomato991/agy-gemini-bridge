@@ -7,6 +7,8 @@ import argparse
 import ast
 import io
 import json
+import os
+import stat
 import subprocess
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -16,8 +18,11 @@ import pytest
 
 import github_mcp
 from patch_applier import (
+    FilePatch,
     LazyElisionError,
+    PatchEnvelope,
     PatchError,
+    PatchHunk,
     apply_patch_v1,
     cmd_patch_apply,
     parse_patch_v1,
@@ -938,3 +943,61 @@ def test_empty_file_create_and_delete_edge_cases(tmp_path: Path) -> None:
     assert (repo / "empty_a.txt").read_bytes() == b""
     assert (repo / "empty_b.txt").read_bytes() == b""
     assert not (repo / "empty_old.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "bad_rel",
+    [
+        "evil\x00.py",
+        "sub/evil.txt:stream",
+        "C:evil.py",
+        "trailing_dot.",
+        "dir./file.py",
+        "trailing_space ",
+        "dir /file.py",
+    ],
+)
+def test_g2_path_guards_reject_nul_ads_and_trailing_dot_space(tmp_path: Path, bad_rel: str) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo, {"a.py": "x = 1\n"})
+    env = PatchEnvelope(base="HEAD", files=[FilePatch(path=bad_rel, op="CREATE", hunks=[PatchHunk("", "x = 2\n")])])
+    with pytest.raises(PatchError, match="PATH_CONTAINMENT_REJECTED"):
+        apply_patch_v1(env, repo)
+
+
+def test_g2_hardlink_rejected_and_mode_preserved_with_suid_stripped(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _init_git_repo(repo, {"run.sh": "#!/bin/sh\necho old\n"})
+
+    # 1. Hardlink target (st_nlink > 1) must fail closed on MODIFY and DELETE
+    linked = repo / "linked.py"
+    external_secret = outside / "secret.py"
+    external_secret.write_text("secret = 1\n", encoding="utf-8")
+    os.link(external_secret, linked)
+    mod_link = parse_patch_v1(
+        "@@AGY_PATCH_V1 base=HEAD\n@@FILE: linked.py OP=MODIFY\n"
+        "<<<<SEARCH\nsecret = 1\n====REPLACE\nsecret = 2\n>>>>END\n@@END_AGY_PATCH_V1\n"
+    )
+    with pytest.raises(PatchError, match="hardlink"):
+        apply_patch_v1(mod_link, repo)
+    assert external_secret.read_text(encoding="utf-8") == "secret = 1\n"
+
+    del_link = parse_patch_v1("@@AGY_PATCH_V1 base=HEAD\n@@FILE: linked.py OP=DELETE\n@@END_AGY_PATCH_V1\n")
+    with pytest.raises(PatchError, match="hardlink"):
+        apply_patch_v1(del_link, repo)
+    assert linked.exists()
+
+    # 2. Atomic write preserves 0o755 POSIX bits while explicitly stripping SUID/SGID/sticky
+    script = repo / "run.sh"
+    os.chmod(script, 0o4755)
+    assert (os.stat(script).st_mode & 0o7777) == 0o4755
+    mod_script = parse_patch_v1(
+        "@@AGY_PATCH_V1 base=HEAD\n@@FILE: run.sh OP=MODIFY\n"
+        "<<<<SEARCH\necho old\n====REPLACE\necho new\n>>>>END\n@@END_AGY_PATCH_V1\n"
+    )
+    res = apply_patch_v1(mod_script, repo)
+    assert res["ok"] is True
+    assert (os.stat(script).st_mode & 0o7777) == 0o0755
+    assert "echo new" in script.read_text(encoding="utf-8")
