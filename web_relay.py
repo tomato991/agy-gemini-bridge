@@ -207,11 +207,10 @@ class StreamSettleTracker:
         self.last_stop_visible = bool(stop_visible)
         if stop_visible:
             self.last_stop_visible_at = t_now
-            if self.max_len <= 0 and self.max_img_count <= 0 and self.thinking_grace_start_at is None:
-                self.thinking_grace_start_at = t_now
         has_content = (imgs > 0) if require_img else (bool(clean) or imgs > 0)
         if (cur_len := len(clean)) > self.max_len or imgs > self.max_img_count:
             self.max_len, self.max_img_count, self.last_growth_at = max(self.max_len, cur_len), max(self.max_img_count, imgs), t_now
+            self.thinking_grace_start_at = None
         if stop_visible or has_spinner:
             self.grace_entered = self.grace_entered or self.max_len > 0 or self.max_img_count > 0 or self.last_growth_at is not None
             self.grace_stop_gone_at = None
@@ -1700,8 +1699,10 @@ class GeminiRelayDriver:
                 return False
             start_at = getattr(tracker, "thinking_grace_start_at", None)
             if start_at is None:
-                start_at = last_stop_at
-            return start_at is None or (eff_now - start_at) <= float(thinking_grace_s)
+                start_at = float(eff_now)
+                tracker.thinking_grace_start_at = start_at
+                tracker.grace_entered = True
+            return (eff_now - start_at) <= float(thinking_grace_s)
         if tracker.last_growth_at is None or (eff_now - tracker.last_growth_at) > stream_idle_s:
             return False
         if tracker.grace_entered:

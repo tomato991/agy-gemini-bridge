@@ -372,7 +372,7 @@ def test_b11_should_extend_grace_thinking_and_idle_pause() -> None:
     assert web_relay.GeminiRelayDriver.should_extend_grace(tr_think, 100.0, 90.0, thinking_grace_s=180.0) is True
     tr_think.update(text="Show thinking", response_count=1, stop_visible=True, now=185.0)
     assert web_relay.GeminiRelayDriver.should_extend_grace(tr_think, 185.0, 90.0, thinking_grace_s=180.0) is True
-    assert web_relay.GeminiRelayDriver.should_extend_grace(tr_think, 195.0, 90.0, thinking_grace_s=180.0) is False
+    assert web_relay.GeminiRelayDriver.should_extend_grace(tr_think, 285.0, 90.0, thinking_grace_s=180.0) is False
 
     # 2) max_len=0, stop_visible=False -> False immediately
     tr_idle = web_relay.StreamSettleTracker(baseline_count=0)
