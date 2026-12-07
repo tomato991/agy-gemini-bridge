@@ -12,7 +12,7 @@ DEFAULT_GEMINI_URL, DEFAULT_INLINE_PAYLOAD_MAX_BYTES, DEFAULT_REINGEST_MAX_CHARS
 DEFAULT_ACCOUNT_COOLDOWN_S, DEFAULT_AUTH_QUARANTINE_S, DEFAULT_UPLOAD_DEGRADED_S, DEFAULT_TIMEOUT_COOLDOWN_S, DEFAULT_LEASE_TTL_S = 900, 3600, 300, 180, 1800.0
 DEFAULT_API_KEY_ENV_FALLBACKS = ("AGY_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
 DEFAULT_RESPONSE_CACHE_TTL_S, DEFAULT_RESPONSE_CACHE_MAX_ENTRIES, DEFAULT_HTTP_API_BILLING_COOLDOWN_SECONDS = 3600.0, 64, 21600.0
-DEFAULT_M2_MAX_BG_WEB_TABS, DEFAULT_M2_BG_QUEUE_MAX, DEFAULT_LOCAL_DIGEST_MAX_CHARS = 2, 4, 24576
+DEFAULT_M2_MAX_BG_WEB_TABS, DEFAULT_M2_BG_QUEUE_MAX, DEFAULT_LOCAL_DIGEST_MAX_CHARS = 2, 4, 9600
 LOCAL_FAST_TASK_TYPES = ("everyday", "summarize", "translate", "commit-msg", "boilerplate", "read-digest", "wish-compress")
 
 _EXPLICIT_LOCAL, _WEB_CHS = frozenset({"local", "local-llm", "qwen3.5-4b"}), frozenset({"browser-harness", "cdp", "ego-browser", "bundle"})
@@ -782,24 +782,33 @@ def generate_local_4b_digest(rel_path, code_text, *, endpoint="http://127.0.0.1:
     if not ok:
         return None
     import urllib.error, urllib.request
-    excerpt = _excerpt_code_for_4b(code_text)
     models = info.get("models") if isinstance(info, dict) else None
     eff_model = str(model or c.get("local_llm_model") or (models[0] if isinstance(models, list) and models else "") or DEFAULT_LOCAL_LLM_MODEL).strip() or DEFAULT_LOCAL_LLM_MODEL
     ke = str(c.get("local_llm_api_key_env") or "").strip() or None
     hdrs = _bu().build_local_llm_headers(ke, content_type_json=True)
     sys_p = "You are a concise structural code summarizer. Summarize purpose, public symbols, state/invariants, cross-module dependencies, and edge-case traps strictly from the actual code excerpt. NEVER invent or estimate line numbers (deterministic line numbers are provided separately by the scanner)."
-    usr_p = f"File: {rel_path}\nProduce a concise <=1.5KB structural digest from the actual code below. Do NOT invent line numbers.\n\n```\n{excerpt}\n```"
-    body = json.dumps({"model": eff_model, "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}], "temperature": 0.2, "max_tokens": 768}).encode("utf-8")
-    req = urllib.request.Request(chat_url, data=body, headers=hdrs, method="POST")
-    try:
-        with (globals().get("_loopback_opener") or _bu()._loopback_opener)().open(req, timeout=float(timeout_s)) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        if exc.code >= 500:
-            mark_local_llm_unhealthy(chat_url, reason=f"http_{exc.code}", ttl_s=ttl)
-        return None
-    except Exception as exc:
-        mark_local_llm_unhealthy(chat_url, reason=f"digest_err:{type(exc).__name__}", ttl_s=ttl)
+    opener = (globals().get("_loopback_opener") or _bu()._loopback_opener)()
+    lim = int(c.get("local_digest_max_chars") or DEFAULT_LOCAL_DIGEST_MAX_CHARS)
+    raw = None
+    for attempt_lim in (lim, max(2048, lim // 2)):
+        ex = _excerpt_code_for_4b(code_text, max_chars=attempt_lim)
+        usr_p = f"File: {rel_path}\nProduce a concise <=1.5KB structural digest from the actual code below. Do NOT invent line numbers.\n\n```\n{ex}\n```"
+        body = json.dumps({"model": eff_model, "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}], "temperature": 0.2, "max_tokens": 512}).encode("utf-8")
+        req = urllib.request.Request(chat_url, data=body, headers=hdrs, method="POST")
+        try:
+            with opener.open(req, timeout=float(timeout_s)) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400 and attempt_lim > 2048:
+                continue
+            if exc.code >= 500:
+                mark_local_llm_unhealthy(chat_url, reason=f"http_{exc.code}", ttl_s=ttl)
+            return None
+        except Exception as exc:
+            mark_local_llm_unhealthy(chat_url, reason=f"digest_err:{type(exc).__name__}", ttl_s=ttl)
+            return None
+    if raw is None:
         return None
     try:
         content = str(json.loads(raw)["choices"][0]["message"]["content"] or "").strip()
