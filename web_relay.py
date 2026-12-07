@@ -74,7 +74,7 @@ _JS_SNIPPETS = {
     "auth": "(() => { const u = (location.href || '').toLowerCase(), authSel = 'input[type=\"password\"], iframe[src*=\"recaptcha\"], iframe[src*=\"turnstile\"], .g-recaptcha, #captcha-form'; if (u.includes('accounts.google.com') || u.includes('/servicelogin') || u.includes('/signin') || u.includes('sorry/index')) return 'redirect:' + location.href; return document.querySelector(authSel) ? ('auth_gate:' + location.href) : ''; })()",
     "ready_state": "(() => { const b = document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"]'), m = document.querySelector('[data-test-id=\"bard-mode-menu-button\"], button[aria-label*=\"mode\" i]'), v = el => { const r = el ? el.getBoundingClientRect() : null; return Boolean(r && r.width > 0 && r.height > 0); }; let pendingBoq = 0; try { const done = new Set(performance.getEntriesByType('resource').map(r => r.name || '')); pendingBoq = Array.from(document.scripts || []).filter(s => s && s.src && s.src.includes('boq-gemini-web-uiserver') && !done.has(s.src)).length; } catch (_e) {} return { boxVis: v(b), modeVis: v(m), readyState: document.readyState || '', textLen: ((document.body && document.body.innerText) || '').trim().length, bodyLen: (document.body && document.body.innerHTML) ? document.body.innerHTML.length : 0, scripts: document.scripts ? document.scripts.length : 0, pendingBoq }; })()",
     "ready_diag": "(() => { const signinVis = Array.from(document.querySelectorAll('a[href*=\"accounts.google.com\"], button, a')).some(el => { const t = (el.innerText || '').trim().toLowerCase(), r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (t === 'sign in' || t === '\\u767b\\u5f55'); }); let pendingBoq = 0; try { const done = new Set(performance.getEntriesByType('resource').map(r => r.name || '')); pendingBoq = Array.from(document.scripts || []).filter(s => s && s.src && s.src.includes('boq-gemini-web-uiserver') && !done.has(s.src)).length; } catch (_e) {} return { signinVis, url: (location.href || '').slice(0, 120), readyState: document.readyState || 'unknown', hasBox: Boolean(document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"]')), hasModeBtn: Boolean(document.querySelector('[data-test-id=\"bard-mode-menu-button\"], button[aria-label*=\"mode\" i]')), bodyLen: (document.body && document.body.innerHTML) ? document.body.innerHTML.length : 0, scripts: document.scripts ? document.scripts.length : 0, pendingBoq }; })()",
-    "click_new_chat": "(() => { for (const s of ['[data-test-id=\"new-chat-button\"]', 'a[href$=\"/app\"]', 'button[aria-label*=\"New chat\" i]', 'button[aria-label*=\"\\u65b0\\u5bf9\\u8bdd\" i]']) { for (const el of document.querySelectorAll(s)) { const r = el.getBoundingClientRect(), st = getComputedStyle(el); if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && !el.disabled && el.getAttribute('aria-disabled') !== 'true') { el.click(); return true; } } } return false; })()",
+    "click_new_chat": "(() => { for (const s of ['[data-test-id=\"new-chat-button\"] a', '[data-test-id=\"new-chat-button\"] button', 'a[href$=\"/app\"]', 'a[aria-label*=\"New chat\" i]', 'a[aria-label*=\"\\u65b0\\u5bf9\\u8bdd\" i]', 'button[aria-label*=\"New chat\" i]', 'button[aria-label*=\"\\u65b0\\u5bf9\\u8bdd\" i]', '[data-test-id=\"new-chat-button\"]']) { for (const el of document.querySelectorAll(s)) { const tgt = el.matches('a, button') ? el : (el.querySelector('a, button') || el); const r = tgt.getBoundingClientRect(), st = getComputedStyle(tgt); if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && !tgt.disabled && tgt.getAttribute('aria-disabled') !== 'true') { tgt.click(); return true; } } } return false; })()",
     "escape": "(() => { if (document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role=\"menu\"]')) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true})); })()",
     "overlay_vis": "(() => Array.from(document.querySelectorAll('.cdk-overlay-pane [role=\"menuitem\"], .cdk-overlay-pane button, .cdk-overlay-pane [role=\"option\"]')).some(el => { const r = el.getBoundingClientRect(), st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden'; }))()",
     "detached_hook": "(() => { if (window.__agyOrigInputClick) return true; window.__agyOrigInputClick = HTMLInputElement.prototype.click; let host = document.getElementById('__agy_detached_upload_host'); if (!host && document.body) { host = document.createElement('div'); host.id = '__agy_detached_upload_host'; host.style.cssText = 'display:none!important;position:fixed;left:-9999px;width:0;height:0;overflow:hidden;'; document.body.appendChild(host); } HTMLInputElement.prototype.click = function() { try { if (this && String(this.type || '').toLowerCase() === 'file') { if (!this.isConnected && host) { this.setAttribute('data-agy-detached', '1'); host.appendChild(this); } window.__agyCapturedFileInput = this; return; } } catch (_e) {} return window.__agyOrigInputClick.apply(this, arguments); }; return true; })()",
@@ -2088,18 +2088,21 @@ def _is_clean_chat_ready(want_acct_idx):
         if bool(_s_js("(" + STOP_DOM_JS_FN + ")().isStopActive()")): return False
         cur_u = str(st.get("url") or "")
         if want_acct_idx is not None and _extract_account_index(cur_u) != want_acct_idx: return False
-        if want_acct_idx is None and _extract_account_index(cur_u) is not None: return False
         return True
     except Exception: return False
 def _reset_to_new_chat(max_wait_s=4.0):
     try:
-        if not _s_js(_JS_SNIPPETS["click_new_chat"]): return False
-        dl = time.monotonic() + float(max_wait_s)
-        while time.monotonic() < dl:
+        def _is_empty_ready():
             st = _s_js(_JS_SNIPPETS["ready_state"])
             cnt = _s_js("document.querySelectorAll('model-response').length")
             stop_act = bool(_s_js("(" + STOP_DOM_JS_FN + ")().isStopActive()"))
-            if isinstance(st, dict) and st.get("boxVis") and st.get("modeVis") and not stop_act and int(cnt or 0) == 0: return True
+            return isinstance(st, dict) and st.get("boxVis") and st.get("modeVis") and not stop_act and int(cnt or 0) == 0
+        cur_path = str(_s_js("location.pathname || ''") or "").rstrip("/")
+        if cur_path.endswith("/app") and _is_empty_ready(): return True
+        if not _s_js(_JS_SNIPPETS["click_new_chat"]): return False
+        dl = time.monotonic() + float(max_wait_s)
+        while time.monotonic() < dl:
+            if _is_empty_ready(): return True
             wait(0.2)
     except Exception: pass
     return False
@@ -2209,9 +2212,9 @@ __TAB_CLOSE_BLOCK__
     )
     tab_close_multi = (
         '    _pooled_back = False\n'
-        '    if final_result is not None and final_result.get("ok") is True and tab_owned_by_bridge and not KEEP_OPEN and resolve_warm_tabs_max() > 0 and tid is not None and sid is not None:\n'
+        '    if final_result is not None and final_result.get("ok") is True and tab_owned_by_bridge and not KEEP_OPEN and os.environ.get("AGY_BRIDGE_COLD", "").strip() != "1" and resolve_warm_tabs_max() > 0 and tid is not None and sid is not None:\n'
         '        _live1 = _live_target_ids()\n'
-        '        if _live1 is not None and tid in _live1 and _reset_to_new_chat(2.0):\n'
+        '        if _live1 is not None and tid in _live1 and _reset_to_new_chat(4.0):\n'
         '            if register_warm_tab(tid, url=target_url, account_idx=target_acct_idx, live_target_ids=_live1, owned_by_bridge=True):\n'
         '                try: cdp("Target.detachFromTarget", sessionId=sid, _response_timeout=10.0)\n'
         '                except Exception: pass\n'

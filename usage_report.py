@@ -697,6 +697,8 @@ def _summarize_transcript_window(
         "mid_zero_rate_pct": round((100.0 * mid_zero_steps / steps) if steps > 0 else 0.0, 2),
         "est_cost_usd": round(total_cost, 4),
     }
+    if len(_MEM_SNAP_CACHE) >= 32:
+        _MEM_SNAP_CACHE.clear()
     _MEM_SNAP_CACHE[snap_key] = (sig_tuple, res)
     return dict(res)
 
