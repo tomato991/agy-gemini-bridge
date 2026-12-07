@@ -22,6 +22,7 @@ from _bridge_util import _is_flock_held, make_ancestor_resolver as _make_ancesto
 _resolve_agy_ancestor_identity = _make_ancestor_resolver(lambda: _PROC_ROOT)
 _DISPATCH_CTX, _ENV_MUTATE_LOCK = threading.local(), threading.RLock()
 _INFLIGHT_LOCK, _INFLIGHT = threading.Lock(), {}
+_LOCAL_HEALTH_LOCK, _LOCAL_HEALTH_INFLIGHT = threading.Lock(), False
 _BG_DIGEST_EXEC = None
 _STDOUT_STATE = {"lock": threading.Lock(), "count": 0, "orig": None, "tl": threading.local()}
 _s = lambda d, k, df="": str(d.get(k) or df).strip()
@@ -469,6 +470,46 @@ def _handle_usage_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     rep = usage_report.build_usage_report(resolve_bridge_root(None), days=int(args["days"]) if args.get("days") is not None else 14, today_only=bool(args.get("today", False)), since_iso=args.get("since") or None, until_iso=args.get("until") or None, include_synthetic=bool(args.get("include_synthetic", False)), model_filter=args.get("model") or None, channel_filter=args.get("channel") or None, task_type_filter=args.get("task_type") or None)
     return _json_resp(rep) if _s(args, "format", "summary").lower() == "json" else (usage_report.render_usage_terminal(rep, show_cost=bool(args.get("show_cost", False))), False)
 
+def maybe_refresh_local_llm_health_async(ctx=None, *, force: bool = False, stale_after_s: float = 150.0, ttl_s: float = 180.0) -> bool:
+    """Trigger non-blocking background :11435 health probe on startup or when cache is older than 150s."""
+    global _LOCAL_HEALTH_INFLIGHT
+    with _LOCAL_HEALTH_LOCK:
+        if _LOCAL_HEALTH_INFLIGHT:
+            return False
+    try:
+        with _scoped_ctx_env(ctx):
+            from _bridge_util import load_guard_config_file
+            import pool_router
+            cfg = load_guard_config_file()
+            if cfg.get("local_llm_auto") is False:
+                return False
+            llm_url = str(cfg.get("local_llm_url") or pool_router.DEFAULT_LOCAL_LLM_URL).strip() or pool_router.DEFAULT_LOCAL_LLM_URL
+            eff_ttl = float(cfg.get("local_llm_health_ttl_s") or ttl_s or 180.0)
+            if not force:
+                _, info = pool_router.probe_local_llm_cached(llm_url=llm_url, ttl_s=float(stale_after_s), allow_live_probe=False)
+                if isinstance(info, dict) and info.get("cached") and float(info.get("age_s") or 0.0) <= float(stale_after_s):
+                    return False
+            env_snap = {k: os.environ[k] for k in ("AGY_BRIDGE_LOCAL_HEALTH_CACHE", "HOME", "AGY_BRIDGE_ROOT", "AGY_GEMINI_BRIDGE_ROOT") if os.environ.get(k)}
+    except Exception:
+        return False
+    with _LOCAL_HEALTH_LOCK:
+        if _LOCAL_HEALTH_INFLIGHT:
+            return False
+        _LOCAL_HEALTH_INFLIGHT = True
+    ctx_env = {**env_snap, **(ctx.get("env") if isinstance(ctx, dict) and isinstance(ctx.get("env"), dict) else {})}
+    ctx_snap = {**(dict(ctx) if isinstance(ctx, dict) else {}), "env": ctx_env}
+    def _probe_bg():
+        global _LOCAL_HEALTH_INFLIGHT
+        try:
+            with contextlib.suppress(Exception), _scoped_ctx_env(ctx_snap):
+                import pool_router
+                pool_router.probe_local_llm_cached(llm_url=llm_url, ttl_s=eff_ttl, allow_live_probe=True, probe_timeout_s=0.5, force_probe=True)
+        finally:
+            with _LOCAL_HEALTH_LOCK:
+                _LOCAL_HEALTH_INFLIGHT = False
+    threading.Thread(target=_probe_bg, daemon=True, name="agy-local-llm-health").start()
+    return True
+
 def _get_bg_digest_executor():
     global _BG_DIGEST_EXEC
     with _INFLIGHT_LOCK:
@@ -477,9 +518,53 @@ def _get_bg_digest_executor():
             _BG_DIGEST_EXEC = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="agy-m2-digest")
         return _BG_DIGEST_EXEC
 
-def _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schema_ver, params, ctx):
+def _extract_per_file_digest_section(full_md: str, rel_path: str) -> str:
+    txt = str(full_md or "").strip()
+    if not txt:
+        return txt
+    bn, lines = Path(rel_path).name, txt.splitlines()
+    hdr_re, cap, lvl = re.compile(r"^\s*(#{1,4})\s+(.+?)\s*$"), [], None
+    for ln in lines:
+        if m := hdr_re.match(ln):
+            cur_lvl, title = len(m.group(1)), m.group(2).strip()
+            if lvl is None:
+                if rel_path in title or (bn and bn in title):
+                    lvl = cur_lvl
+                    cap.append(ln)
+            elif cur_lvl <= lvl:
+                break
+            else:
+                cap.append(ln)
+        elif lvl is not None:
+            cap.append(ln)
+    sec = "\n".join(cap).strip()
+    return f"# Result: {rel_path}\n{sec}" if (sec and len(sec.splitlines()) >= 2) else txt
+
+def _ensure_per_file_digest_entries(pool_router, b_root, key, rel_p, txt, rels, fhashes, rcid, schema_ver, meta, *, per_file=False, refresh=False):
+    idx_paths = {}
+    if len(rels) > 1 and (per_file or len(rels) <= 4):
+        for rp in rels:
+            if sha := fhashes.get(rp):
+                sf_key = pool_router.compute_digest_key({rp: sha}, schema_ver=schema_ver)
+                sf_rel = f"04_SNAPSHOTS/digests/{sf_key[:16]}.md"
+                idx_paths[rp] = sf_rel
+                if refresh or pool_router.read_file_digest(sf_key, root=b_root) is None:
+                    pool_router.write_file_digest(sf_key, _extract_per_file_digest_section(txt, rp), meta={**meta, "files": [rp], "file_hashes": {rp: sha}, "schema_ver": schema_ver, "parent_digest_key": key}, root=b_root)
+    elif len(rels) == 1:
+        idx_paths[rels[0]] = rel_p
+    if rcid and rels:
+        pool_router.update_swarm_digest_index(rcid, rels, idx_paths or rel_p, root=b_root, file_hashes=fhashes)
+    return idx_paths
+
+def _persist_digest_artifacts(pool_router, b_root, key, rel_p, txt, rels, fhashes, rcid, schema_ver, meta, *, per_file=False, refresh=False):
+    full_meta = {**meta, "files": rels, **({"file_hashes": fhashes} if fhashes else {}), "schema_ver": schema_ver}
+    if not (md_p := pool_router.write_file_digest(key, txt, meta=full_meta, root=b_root)):
+        return None, {}
+    return md_p, _ensure_per_file_digest_entries(pool_router, b_root, key, rel_p, txt, rels, fhashes, rcid, schema_ver, meta, per_file=per_file, refresh=refresh)
+
+def _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schema_ver, params, ctx, fhashes=None):
     abs_p, src = str(b_root / rel_p), _s(params, "source")
-    prefer_local = bool(params.get("prefer_local_llm", True))
+    prefer_local, per_file, hashes = bool(params.get("prefer_local_llm", True)), bool(params.get("per_file", False)), dict(fhashes or {})
     claimed, reason = pool_router.claim_bg_digest_slot(key)
     if not claimed:
         is_dup = reason == "deduplicated"
@@ -490,6 +575,7 @@ def _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schem
                 from _bridge_util import load_guard_config_file
                 cfg = load_guard_config_file()
                 max_tabs = int(params.get("m2_max_bg_web_tabs") or cfg.get("m2_max_bg_web_tabs") or pool_router.DEFAULT_M2_MAX_BG_WEB_TABS)
+                wrote_local = False
                 if prefer_local and len(rels) == 1:
                     rp0 = rels[0]
                     fp = Path(rp0) if Path(rp0).is_absolute() else ((Path(proj) / rp0) if proj else Path(rp0))
@@ -500,8 +586,8 @@ def _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schem
                             t0 = time.monotonic()
                             loc_md = pool_router.generate_local_4b_digest(rp0, raw_txt, endpoint=ep, timeout_s=float(params.get("timeout_seconds") or 45.0), model=_s(params, "model") or None, cfg=cfg)
                             if loc_md:
-                                md_p = pool_router.write_file_digest(key, loc_md, meta={"files": rels, "schema_ver": schema_ver, "tier": "tier1_4b", "channel": "local-llm", "source": src or "m2_hook"}, root=b_root)
-                                md_p and rcid and rels and pool_router.update_swarm_digest_index(rcid, rels, rel_p, root=b_root)
+                                md_p, _ = _persist_digest_artifacts(pool_router, b_root, key, rel_p, loc_md, rels, hashes, rcid, schema_ver, {"tier": "tier1_4b", "channel": "local-llm", "source": src or "m2_hook"}, per_file=per_file)
+                                wrote_local = bool(md_p)
                                 with contextlib.suppress(Exception):
                                     import analytics
                                     ex = raw_txt[:24576]
@@ -516,13 +602,13 @@ def _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schem
                                         latency_s=max(0.0, time.monotonic() - t0), status="ok", pool="local-llm",
                                         caller_kind="swarm_predigest", digest_cache_hit=False, via_uds_cli=True,
                                     )
-                    return
-                if (len(rels) > 1 or not prefer_local) and pool_router.try_acquire_bg_web_tab(max_tabs=max_tabs):
+                    if wrote_local:
+                        return
+                if (not wrote_local) and pool_router.try_acquire_bg_web_tab(max_tabs=max_tabs):
                     try:
                         txt, err = _handle_run_tool({**params, "files": rels, "project": proj or None, "prompt": params.get("prompt") or "Produce a concise <=2.5KB structural file digest (public symbols + line spans, invariants, cross-module calls, traps).", "compact": True, "background": False}, ctx=ctx)
                         if not err and txt:
-                            md_p = pool_router.write_file_digest(key, txt, meta={"files": rels, "schema_ver": schema_ver, "tier": "tier2_web", "source": src or "m2_hook"}, root=b_root)
-                            md_p and rcid and rels and pool_router.update_swarm_digest_index(rcid, rels, rel_p, root=b_root)
+                            _persist_digest_artifacts(pool_router, b_root, key, rel_p, txt, rels, hashes, rcid, schema_ver, {"tier": "tier2_web", "source": src or "m2_hook"}, per_file=per_file)
                     finally:
                         pool_router.release_bg_web_tab()
         except Exception as exc:  # SAFETY: background M2 digest is best-effort and fails open
@@ -555,27 +641,27 @@ def _handle_uds_op(op, params, ctx):
             b_root = resolve_bridge_root(None)
         proj, rf = _s(params, "project") or _s(ctx, "cwd"), params.get("files")
         rels = [x.strip() for x in rf.split(",") if x.strip()] if isinstance(rf, str) else [str(x).strip() for x in (rf or ()) if str(x).strip()]
-        fhashes = dict(params.get("file_hashes") or ctx.get("file_hashes") or {})
-        for r in (rels if (not fhashes and proj) else ()):
-            if (fp := Path(proj) / r).is_file():
-                fhashes[r] = hashlib.sha256(fp.read_bytes()).hexdigest()
-        schema_ver = _s(params, "schema_ver", "v1")
+        fhashes = {str(k).strip(): str(v).strip().lower() for k, v in (params.get("file_hashes") or ctx.get("file_hashes") or {}).items() if str(k).strip() and str(v).strip()}
+        if proj:
+            for r in rels:
+                if r not in fhashes and (fp := Path(proj) / r).is_file():
+                    fhashes[r] = hashlib.sha256(fp.read_bytes()).hexdigest()
+        schema_ver, per_file = _s(params, "schema_ver", "v1"), bool(params.get("per_file", False))
         key, rcid = pool_router.compute_digest_key(fhashes or {r: "" for r in rels}, schema_ver=schema_ver), _resolve_caller_meta(ctx).get("root_conversation_id") or ""
-        rel_p = f"04_SNAPSHOTS/digests/{key[:16]}.md"
-        if not bool(params.get("refresh") or params.get("no_cache")) and (hit := pool_router.read_file_digest(key, root=b_root)):
-            rcid and rels and pool_router.update_swarm_digest_index(rcid, rels, hit["rel_path"], root=b_root)
+        rel_p, refresh = f"04_SNAPSHOTS/digests/{key[:16]}.md", bool(params.get("refresh") or params.get("no_cache"))
+        if not refresh and (hit := pool_router.read_file_digest(key, root=b_root)):
+            _ensure_per_file_digest_entries(pool_router, b_root, key, hit["rel_path"], hit["content"], rels, fhashes, rcid, schema_ver, dict(hit.get("meta") or {}), per_file=per_file, refresh=False)
             if bool(params.get("background", False)):
                 return {"ok": True, "queued": False, "deduplicated": False, "cached": True, "digest_key": key, "digest_cache_hit": True, "coalesced_waiter": False, **{k: hit[k] for k in ("key", "digest_path", "rel_path", "content", "meta")}}
             return {"ok": True, "digest_cache_hit": True, "coalesced_waiter": False, **{k: hit[k] for k in ("key", "digest_path", "rel_path", "content", "meta")}}
         if bool(params.get("background", False)):
-            return _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schema_ver, params, ctx)
+            return _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schema_ver, params, ctx, fhashes=fhashes)
         def _build():
             txt, err = _handle_run_tool({**params, "files": rels, "project": proj or None, "prompt": params.get("prompt") or "Produce a concise <=2.5KB structural file digest (public symbols + line spans, invariants, cross-module calls, traps).", "compact": True, "background": False}, ctx=ctx)
             if err:
                 return {"ok": False, "error": txt}
-            md_p = pool_router.write_file_digest(key, txt, meta={"files": rels, "schema_ver": schema_ver}, root=b_root)
-            md_p and rcid and rels and pool_router.update_swarm_digest_index(rcid, rels, rel_p, root=b_root)
-            return {"ok": True, "digest_cache_hit": False, "key": key, "digest_path": str(md_p) if md_p else None, "rel_path": rel_p, "content": txt}
+            md_p, idx_paths = _persist_digest_artifacts(pool_router, b_root, key, rel_p, txt, rels, fhashes, rcid, schema_ver, {}, per_file=per_file, refresh=refresh)
+            return {"ok": True, "digest_cache_hit": False, "key": key, "digest_path": str(md_p) if md_p else None, "rel_path": rel_p, "content": txt, **({"per_file_digests": idx_paths} if idx_paths else {})}
         res, waited = _run_single_flight(f"digest:{key}", float(params.get("timeout_seconds") or 180.0), _build)
         if waited and (hit2 := pool_router.read_file_digest(key, root=b_root)):
             return {"ok": True, "digest_cache_hit": True, "coalesced_waiter": True, **{k: hit2[k] for k in ("key", "digest_path", "rel_path", "content", "meta")}}
@@ -601,15 +687,18 @@ def handle_jsonrpc_message(msg: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(params := ({} if msg.get("params") is None else msg.get("params")), dict):
         return _rpc_err(rid, -32602, "Invalid params: expected object")
     if method == "initialize":
+        maybe_refresh_local_llm_health_async(ctx=getattr(_DISPATCH_CTX, "current", None) or {}, force=True)
         req = _s(params, "protocolVersion")
         return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": req if req in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION, "capabilities": {"tools": {}}, "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}}}
     if method in _STATIC_RPC:
         return {"jsonrpc": "2.0", "id": rid, "result": _STATIC_RPC[method]}
     if (method.startswith("uds/") and method[4:] in _UDS_METHODS) or method in _UDS_METHODS:
+        maybe_refresh_local_llm_health_async(ctx=getattr(_DISPATCH_CTX, "current", None) or {}, force=False)
         with _isolate_stdout():
             return {"jsonrpc": "2.0", "id": rid, "result": _handle_uds_op(method[4:] if method.startswith("uds/") else method, params, getattr(_DISPATCH_CTX, "current", None) or {})}
     if method != "tools/call":
         return _rpc_err(rid, -32601, f"Method not found: {method}")
+    maybe_refresh_local_llm_health_async(ctx=getattr(_DISPATCH_CTX, "current", None) or {}, force=False)
     if (handler := _TOOL_HANDLERS.get(name := _s(params, "name"))) is None:
         vtools = [str(t.get("name") or "") for t in TOOL_DEFINITIONS if t.get("name")]
         short = next((name[len(p):] for p in ("mcp_agy-gemini-bridge_bridge_", "bridge_") if name.startswith(p)), name)
@@ -664,6 +753,7 @@ def _write_frame(stream, payload, use_cl):
     stream.flush()
 
 def serve_stdio(in_stream: Optional[BinaryIO] = None, out_stream: Optional[BinaryIO] = None) -> int:
+    maybe_refresh_local_llm_health_async(force=True)
     inp, out = in_stream or sys.stdin.buffer, out_stream or sys.stdout.buffer
     while (frame := _read_next_frame(inp)) is not None:
         try:
