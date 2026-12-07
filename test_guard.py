@@ -2287,6 +2287,63 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
             self.assertEqual(r_ev["recommended_model"], "4 Hydrogen", ev_q)
             self.assertEqual(r_ev["recommended_thinking"], "High", ev_q)
 
+    def test_fast_exit_non_read_pretool_uuid_and_hooks_no_dash_b(self) -> None:
+        hooks_cfg = json.loads((PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))["agy-gemini-bridge-guard"]
+        for ev_name, entries in hooks_cfg.items():
+            for entry in entries:
+                cmd = entry.get("command") or entry["hooks"][0]["command"]
+                self.assertNotIn(" -B ", cmd, f"Unexpected -B in hooks.json {ev_name}")
+
+        env = dict(os.environ, AGY_BRIDGE_GUARD_MODE="enforce")
+        # Empty / {} fast-exit for PreInvocation and PreToolUse on both platforms
+        for plat, ev, expected in (
+            ("agy", "PreInvocation", {}),
+            ("claude", "PreInvocation", {}),
+            ("agy", "PreToolUse", {"decision": "allow"}),
+            ("claude", "PreToolUse", {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}),
+        ):
+            p = subprocess.run(
+                ["python3", str(GUARD_SCRIPT), "--platform", plat, "--event", ev],
+                input="{}", text=True, capture_output=True, env=env, check=False,
+            )
+            self.assertEqual(p.returncode, 0)
+            self.assertEqual(json.loads(p.stdout), expected)
+
+        # PreToolUse non-read tools fast-allow, including call_mcp_tool wrapping non-read tool
+        for payload in (
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}},
+            {"toolCall": {"name": "call_mcp_tool", "args": {"ToolName": "grep_search", "Arguments": "{}"}}},
+        ):
+            p = subprocess.run(
+                ["python3", str(GUARD_SCRIPT), "--platform", "agy", "--event", "PreToolUse"],
+                input=json.dumps(payload), text=True, capture_output=True, env=env, check=False,
+            )
+            self.assertEqual(p.returncode, 0)
+            self.assertEqual(json.loads(p.stdout), {"decision": "allow"})
+
+        # call_mcp_tool wrapping read_file must NOT fast-allow past budget enforcement
+        files = [_write_lines_file(self.work_dir / f"mcp_big_{i}.py", 320) for i in range(3)]
+        for idx, fp in enumerate(files):
+            p = subprocess.run(
+                ["python3", str(GUARD_SCRIPT), "--platform", "agy", "--event", "PreToolUse"],
+                input=json.dumps({
+                    "conversationId": "mcp-read-fast-check",
+                    "cwd": str(self.work_dir),
+                    "toolCall": {"name": "call_mcp_tool", "args": {"ToolName": "read_file", "Arguments": json.dumps({"Path": str(fp)})}},
+                }),
+                text=True, capture_output=True, env=env, check=False,
+            )
+            self.assertEqual(p.returncode, 0)
+            self.assertEqual(json.loads(p.stdout)["decision"], "deny" if idx == 2 else "allow")
+
+        # Generated UUIDs in guard_funnel.jsonl strictly conform to RFC-4122 v4
+        agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "uuid-check", "cwd": str(self.work_dir)})
+        rows = self._funnel_events()
+        self.assertTrue(rows)
+        uuid_v4_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        for r in rows:
+            self.assertRegex(r["event_id"], uuid_v4_re)
+
 
 if __name__ == "__main__":
     unittest.main()
