@@ -1718,6 +1718,7 @@ def _execute_fast_run_spec_impl(**sp: Any) -> Dict[str, Any]:
     extra_atts, (red_instr, red_cnt) = _parse_extra_attachments(sp.get("attach")), _mod("redact_text")(sp["instructions"])
     if len(red_instr.encode("utf-8")) > 8192 and not _looks_like_diff_text(red_instr) and len(red_instr.splitlines()) >= 10 and _CLI_LOG_LINE_RE.search(red_instr):
         red_instr = _mod("compact_tool_stdout")(red_instr, is_diff=False, max_bytes=8192)
+    user_instr = red_instr
     red_instr, eff_preset, eff_compact = _apply_poteto_preset_if_active(red_instr, preset=sp.get("preset"), compact=sp.get("compact"), task_type=task_type, cfg=cfg)
     ctx = _load_context_bundle_inputs(root, task_snap_root or (root / "04_SNAPSHOTS"), project=project, files=files, diff=diff, max_snapshot_kb=sp.get("max_snapshot_kb", 512), extra_context=sp.get("extra_context"), from_brain=sp.get("from_brain"), brain_max_kb=sp.get("brain_max_kb", 16), brain_turns=sp.get("brain_turns", 6), need_snapshot=(norm_t != "github-mcp"))
     red_cnt += ctx["redaction_count"]
@@ -1726,7 +1727,7 @@ def _execute_fast_run_spec_impl(**sp: Any) -> Dict[str, Any]:
     est_saved = _estimate_saved_tokens(snap_b, diff_b, len(_build_inbox_document(**doc_kw, estimated_saved_tokens=0).encode("utf-8")), task_type)
     prompt_text = _build_inbox_document(**doc_kw, estimated_saved_tokens=est_saved)
     inbox_meta = {"task_id": task_id, "task_type": task_type, "title": title, "model": model, "thinking": thinking, "repo": repo_name, "estimated_saved_tokens": est_saved, "synthetic": is_synthetic, "packed_at": _utc_now_iso()}
-    raw_b, full_tok, prompt_tok = len(prompt_text.encode("utf-8")), _estimate_text_tokens(prompt_text), _estimate_text_tokens(red_instr)
+    raw_b, full_tok, prompt_tok = len(prompt_text.encode("utf-8")), _estimate_text_tokens(prompt_text), _estimate_text_tokens(user_instr)
     bun_tok, in_scope = max(0, full_tok - prompt_tok), ("full_inbox" if (snap_b > 0 or diff_b > 0 or extra_txt) else "prompt_only")
     try:
         cache_ttl_s = float(900 if cfg.get("response_cache_ttl_s", 900) is None else cfg.get("response_cache_ttl_s", 900))

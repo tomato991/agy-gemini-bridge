@@ -358,7 +358,7 @@ def _check_no_unscoped_send_stop_selectors(root: Path, ctx: Optional[_LintCache]
 
 def _check_no_python_semicolons(root: Path, ctx: Optional[_LintCache] = None) -> Dict[str, Any]:
     """Count Python statement semicolons (`tokenize.OP == ';'`) across tracked prod `.py` files."""
-    ctx, enforced, by_file = ctx or _LintCache(root), os.environ.get("AGY_LINT_NO_SEMICOLONS") == "1", {}
+    ctx, enforced, by_file = ctx or _LintCache(root), os.environ.get("AGY_LINT_NO_SEMICOLONS") != "0", {}
     for rel in _prod_py(root, ctx):
         if (txt := ctx.text(rel)) and ";" in txt:
             with contextlib.suppress(tokenize.TokenError):
@@ -395,7 +395,8 @@ def run_lint(repo_root: Path, *, check_version_lockstep: bool = True, check_semi
     checks = [fn(root, ctx) for fn in _CHECKS]
     if check_version_lockstep:
         checks.append(_check_version_lockstep(root, ctx))
-    enforce_semi = (os.environ.get("AGY_LINT_NO_SEMICOLONS") == "1") if check_semicolons is None else bool(check_semicolons)
+    env_semi = os.environ.get("AGY_LINT_NO_SEMICOLONS")
+    enforce_semi = bool(check_semicolons) if check_semicolons is not None else ((env_semi == "1") if env_semi in ("0", "1") else bool(check_version_lockstep))
     if enforce_semi:
         checks.append(_check_no_python_semicolons(root, ctx))
     failures = [f for c in checks for f in (c.get("failures") or ())]
