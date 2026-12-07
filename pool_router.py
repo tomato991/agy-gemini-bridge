@@ -12,6 +12,7 @@ DEFAULT_GEMINI_URL, DEFAULT_INLINE_PAYLOAD_MAX_BYTES, DEFAULT_REINGEST_MAX_CHARS
 DEFAULT_ACCOUNT_COOLDOWN_S, DEFAULT_AUTH_QUARANTINE_S, DEFAULT_UPLOAD_DEGRADED_S, DEFAULT_TIMEOUT_COOLDOWN_S, DEFAULT_LEASE_TTL_S = 900, 3600, 300, 180, 1800.0
 DEFAULT_API_KEY_ENV_FALLBACKS = ("AGY_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
 DEFAULT_RESPONSE_CACHE_TTL_S, DEFAULT_RESPONSE_CACHE_MAX_ENTRIES, DEFAULT_HTTP_API_BILLING_COOLDOWN_SECONDS = 3600.0, 64, 21600.0
+DEFAULT_M2_MAX_BG_WEB_TABS, DEFAULT_M2_BG_QUEUE_MAX, DEFAULT_LOCAL_DIGEST_MAX_CHARS = 2, 4, 24576
 LOCAL_FAST_TASK_TYPES = ("everyday", "summarize", "translate", "commit-msg", "boilerplate", "read-digest", "wish-compress")
 
 _EXPLICIT_LOCAL, _WEB_CHS = frozenset({"local", "local-llm", "qwen3.5-4b"}), frozenset({"browser-harness", "cdp", "ego-browser", "bundle"})
@@ -26,6 +27,7 @@ _OUTCOME_CD = {"auth_missing": ("auth_quarantine_until_ts", float(DEFAULT_AUTH_Q
 _BLK_CD, _ALL_CD = ("cooldown_until_ts", "auth_quarantine_until_ts"), ("cooldown_until_ts", "auth_quarantine_until_ts", "upload_degraded_until_ts")
 _TIER_DEF = {"heavy": ("4 Neon", "XHigh"), "execution": ("4 Hydrogen", "High"), "everyday": ("4 Hydrogen", "High")}
 _STAT_LOCK, _STAT_CACHE = _thread.allocate_lock(), {}
+_BG_DIGEST_LOCK, _BG_WEB_ACTIVE, _BG_DIGEST_INFLIGHT = _thread.allocate_lock(), 0, {}
 _BU_MOD = None
 _SELF_PID_TICKS: Optional[Tuple[int, Optional[int]]] = None
 
@@ -708,8 +710,102 @@ def store_response_cache(bridge_root, cache_key, *, result_md, meta=None, ttl_s=
         return None
 
 def compute_digest_key(file_hashes, schema_ver="v1"):
+    """Return deterministic SHA-256 cache key for normalized (path, sha256) file hashes and schema version."""
     items = sorted((str(k).strip(), str(v).strip().lower()) for k, v in file_hashes.items()) if isinstance(file_hashes, dict) else sorted((str(x[0]).strip(), str(x[1]).strip().lower()) if isinstance(x, (tuple, list)) and len(x) >= 2 else ("", str(x).strip().lower()) for x in (file_hashes or ()))
     return _sha(json.dumps({"schema_ver": str(schema_ver or "v1"), "files": items}, sort_keys=True, ensure_ascii=True, separators=(",", ":")))
+
+def claim_bg_digest_slot(digest_key, *, max_queue=DEFAULT_M2_BG_QUEUE_MAX, active_workers=DEFAULT_M2_MAX_BG_WEB_TABS, stale_s=300.0):
+    """Claim a singleflight background digest slot; rejects duplicates or queue overflow (> active_workers + max_queue)."""
+    key = str(digest_key or "").strip()
+    if not key:
+        return False, "empty_key"
+    now, cap = time.monotonic(), max(1, int(active_workers)) + max(0, int(max_queue))
+    with _BG_DIGEST_LOCK:
+        for k in [ik for ik, ts in _BG_DIGEST_INFLIGHT.items() if (now - ts) > float(stale_s)]:
+            _BG_DIGEST_INFLIGHT.pop(k, None)
+        if key in _BG_DIGEST_INFLIGHT:
+            return False, "deduplicated"
+        if len(_BG_DIGEST_INFLIGHT) >= cap:
+            return False, "queue_full"
+        _BG_DIGEST_INFLIGHT[key] = now
+        return True, "claimed"
+
+def release_bg_digest_slot(digest_key):
+    """Release an in-flight background digest singleflight slot."""
+    key = str(digest_key or "").strip()
+    if not key:
+        return
+    with _BG_DIGEST_LOCK:
+        _BG_DIGEST_INFLIGHT.pop(key, None)
+
+def try_acquire_bg_web_tab(*, max_tabs=DEFAULT_M2_MAX_BG_WEB_TABS):
+    """Acquire a bounded background Web Gemini digest tab slot (default 2 of 6, reserving 4 for M1/M3)."""
+    global _BG_WEB_ACTIVE
+    cap = max(0, int(max_tabs))
+    with _BG_DIGEST_LOCK:
+        if _BG_WEB_ACTIVE >= cap:
+            return False
+        _BG_WEB_ACTIVE += 1
+        return True
+
+def release_bg_web_tab():
+    """Release a background Web Gemini digest tab slot."""
+    global _BG_WEB_ACTIVE
+    with _BG_DIGEST_LOCK:
+        _BG_WEB_ACTIVE = max(0, _BG_WEB_ACTIVE - 1)
+
+def get_bg_digest_gate_state():
+    """Return snapshot of background digest singleflight and Web tab concurrency gate."""
+    with _BG_DIGEST_LOCK:
+        return {"active_web_tabs": _BG_WEB_ACTIVE, "inflight_count": len(_BG_DIGEST_INFLIGHT), "inflight_keys": list(_BG_DIGEST_INFLIGHT.keys())}
+
+def _excerpt_code_for_4b(code_text, max_chars=DEFAULT_LOCAL_DIGEST_MAX_CHARS):
+    txt = str(code_text or "")
+    if len(txt) <= max_chars:
+        return txt
+    head_lim, tail_lim = int(max_chars * 0.65), max(1024, max_chars - int(max_chars * 0.65) - 64)
+    head_end = txt.rfind("\n", 0, head_lim)
+    head = txt[:head_end if head_end > 0 else head_lim]
+    tail_start = txt.find("\n", max(0, len(txt) - tail_lim))
+    tail = txt[(tail_start + 1) if tail_start >= 0 else max(0, len(txt) - tail_lim):]
+    return f"{head}\n# ... [middle excerpt omitted; {len(txt)} chars total] ...\n{tail}"
+
+def generate_local_4b_digest(rel_path, code_text, *, endpoint="http://127.0.0.1:11435", timeout_s=15.0, model=None, cfg=None):
+    """Generate a Tier-1 structural digest via local :11435 4B using actual code excerpts; circuit-breaks when unhealthy."""
+    if not str(code_text or "").strip():
+        return None
+    ep = str(endpoint or "http://127.0.0.1:11435").strip().rstrip("/") or "http://127.0.0.1:11435"
+    chat_url = ep if ep.endswith("/v1/chat/completions") else (f"{ep}/chat/completions" if ep.endswith("/v1") else f"{ep}/v1/chat/completions")
+    c = cfg if isinstance(cfg, dict) else {}
+    ttl = float(c.get("local_llm_health_ttl_s", DEFAULT_LOCAL_HEALTH_TTL_S) or DEFAULT_LOCAL_HEALTH_TTL_S)
+    ok, info = probe_local_llm_cached(chat_url, ttl_s=ttl, allow_live_probe=True, probe_timeout_s=0.5)
+    if not ok:
+        return None
+    import urllib.error, urllib.request
+    excerpt = _excerpt_code_for_4b(code_text)
+    models = info.get("models") if isinstance(info, dict) else None
+    eff_model = str(model or c.get("local_llm_model") or (models[0] if isinstance(models, list) and models else "") or DEFAULT_LOCAL_LLM_MODEL).strip() or DEFAULT_LOCAL_LLM_MODEL
+    ke = str(c.get("local_llm_api_key_env") or "").strip() or None
+    hdrs = _bu().build_local_llm_headers(ke, content_type_json=True)
+    sys_p = "You are a concise structural code summarizer. Summarize purpose, public symbols, state/invariants, cross-module dependencies, and edge-case traps strictly from the actual code excerpt. NEVER invent or estimate line numbers (deterministic line numbers are provided separately by the scanner)."
+    usr_p = f"File: {rel_path}\nProduce a concise <=1.5KB structural digest from the actual code below. Do NOT invent line numbers.\n\n```\n{excerpt}\n```"
+    body = json.dumps({"model": eff_model, "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}], "temperature": 0.2, "max_tokens": 768}).encode("utf-8")
+    req = urllib.request.Request(chat_url, data=body, headers=hdrs, method="POST")
+    try:
+        with (globals().get("_loopback_opener") or _bu()._loopback_opener)().open(req, timeout=float(timeout_s)) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code >= 500:
+            mark_local_llm_unhealthy(chat_url, reason=f"http_{exc.code}", ttl_s=ttl)
+        return None
+    except Exception as exc:
+        mark_local_llm_unhealthy(chat_url, reason=f"digest_err:{type(exc).__name__}", ttl_s=ttl)
+        return None
+    try:
+        content = str(json.loads(raw)["choices"][0]["message"]["content"] or "").strip()
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+    return content or None
 
 def read_file_digest(key, root=None):
     if not (k := _vkey(key)):

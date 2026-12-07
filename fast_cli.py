@@ -15,7 +15,7 @@ _T, _N, _F = {"action": "store_true", "default": False}, {"default": None}, {"de
 _UDS_VERBS = frozenset(("ask", "digest", "jobs", "fanout", "swarm-brief"))
 _CMD_SPECS = {
     "presets": (("--json", _T),), "pools": (("--json", _T),), "status": (), "stats": (),
-    "usage": (("--days", {"type": int, "default": 14}), ("--today", _T), ("--since", _N), ("--until", _N), ("--show-cost", _T), ("--include-synthetic", _T), ("--include-uncollected", _T), ("--model", _N), ("--channel", _N), ("--task-type", _N), ("--json", _T)),
+    "usage": (("--days", {"type": int, "default": 14}), ("--hours", {"type": float, "default": None}), ("--window", _N), ("--today", _T), ("--since", _N), ("--until", _N), ("--show-cost", _T), ("--include-synthetic", _T), ("--include-uncollected", _T), ("--model", _N), ("--channel", _N), ("--task-type", _N), ("--json", _T)),
     "gc": (("--archive-days", {"type": float, "default": 7.0}), ("--compact-telemetry", _T), ("--dry-run", _T), ("--json", _T)),
     "upgrade": (("--dry-run", _T), ("--skip-pull", _T), ("--json", _T)),
     "patch-apply": (("patch_file", {}), ("--repo", {"default": "."}), ("--base", _N), ("--dry-run", _T), ("--json", _T)),
@@ -140,13 +140,41 @@ def _cmd_status_or_stats(args, cmd, raw_argv):
         b["count"], b["estimated_saved_tokens"] = b["count"] + 1, b["estimated_saved_tokens"] + int(t.get("estimated_saved_tokens") or 0)
     return {"status": "OK", "command": "stats", "bridge_root": str(root), "remote": remote, "total_tasks": len(tasks), "completed_tasks": sum(1 for t in tasks if t.get("status") == "completed"), "cumulative_estimated_saved_tokens": sum(int(t.get("estimated_saved_tokens") or 0) for t in tasks), "by_type": by_type, "active_lease": lease, "recent_tasks": tasks[-10:]}
 
+def _parse_usage_window(days_arg, hours_arg, window_arg):
+    days = int(days_arg)
+    if hours_arg is not None:
+        if (hrs := float(hours_arg)) <= 0.0:
+            raise ValueError("--hours must be > 0")
+        return days, hrs
+    if not window_arg:
+        return days, None
+    w = str(window_arg).strip().lower()
+    try:
+        if w.endswith("h"):
+            hrs = float(w[:-1])
+        elif w.endswith("m"):
+            hrs = float(w[:-1]) / 60.0
+        elif w.endswith("d"):
+            dv = float(w[:-1])
+            if dv >= 1.0 and dv.is_integer():
+                return int(dv), None
+            hrs = dv * 24.0
+        else:
+            hrs = float(w)
+    except ValueError as exc:
+        raise ValueError(f"Invalid --window {window_arg!r}; expected e.g. 1h, 24h, 7d") from exc
+    if hrs <= 0.0:
+        raise ValueError("--window must be > 0")
+    return days, hrs
+
 def _cmd_usage_or_pools(cmd, args):
     import contextlib, importlib
     from _bridge_util import load_guard_config_file, resolve_bridge_root
     root = resolve_bridge_root(args.bridge_root)
     if cmd == "usage":
         ur = importlib.import_module("usage_report")
-        rep = ur.build_usage_report(root, days=int(args.days), today_only=bool(args.today), since_iso=args.since, until_iso=args.until, include_synthetic=bool(args.include_synthetic), model_filter=args.model, channel_filter=args.channel, task_type_filter=args.task_type, include_uncollected=bool(args.include_uncollected))
+        days, hours = _parse_usage_window(args.days, args.hours, args.window)
+        rep = ur.build_usage_report(root, days=days, today_only=bool(args.today), since_iso=args.since, until_iso=args.until, hours=hours, include_synthetic=bool(args.include_synthetic), model_filter=args.model, channel_filter=args.channel, task_type_filter=args.task_type, include_uncollected=bool(args.include_uncollected))
         return rep if args.json else ur.render_usage_terminal(rep, show_cost=bool(args.show_cost))
     pr, cfg = importlib.import_module("pool_router"), load_guard_config_file()
     llm_url, fallbacks, key_env, ttl = str(cfg.get("local_llm_url") or pr.DEFAULT_LOCAL_LLM_URL), (cfg.get("local_llm_fallback_urls") or []), (str(cfg.get("local_llm_api_key_env") or "").strip() or None), float(cfg.get("local_llm_health_ttl_s") or 30.0)

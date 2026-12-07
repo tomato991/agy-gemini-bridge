@@ -63,6 +63,7 @@ _SP_RAW_EVS = frozenset(("unknown_width", "prompt_nudge", "would_deny", "deny", 
 _SP_UETS = frozenset(("guard_decision", "bridge_started", "bridge_collected", "stop_audit"))
 _SP_KEEP = frozenset(("event", "event_type", "ts", "ts_utc", "event_id", "decision_id", "last_decision_id", "trigger_id", "task_id", "audit_id", "episode_id", "mode", "policy_version", "date_local", "session_hash", "session_key", "conversation_hash", "candidate", "eligible", "unknown_width", "action", "reason", "intent_tier", "intent_score", "bg_skip_reason", "role", "role_label", "recommended_model", "model", "web_model", "status", "result", "suppressed_count", "background_dispatched", "schema_version"))
 _SA_RES_IDX = {"collected": 0, "pack_or_relay_uncollected": 1, "background_in_flight": 2, "not_applicable": 3}
+_SW_EV_IDX = {"swarm_s1_injected": 0, "swarm_digest_predispatched": 3, "readonly_role_redirected": 4, "m1_failopen_retry": 5, "subagent_denied_to_bridge": 6, "b8_stale_reset": 7}
 _INT_OPT = frozenset(("elapsed_ms", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms"))
 _BR_OPT = ("trigger_id", "decision_id", "task_id", "channel", "note", "pool", "preset", "caller_kind", "root_session_hash", "worker_session_hash", "elapsed_ms", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms")
 _EV_OPT = ("pool", "preset", "caller_kind", "root_session_hash", "worker_session_hash", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms", "digest_cache_hit", "coalesced_waiter", "via_uds_cli")
@@ -78,7 +79,7 @@ _HTML_TPL = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" /><title
 _METH_BASE = {"token_estimator": "CJK ~1.5 tok/char; ASCII ~1 tok/3.6 chars.", "primary_metric": "Pure Tokens: AGY (U+O)/1k steps + Bridge diverted.", "synthetic_exclusion": "synthetic=True excluded.", "deduplication": "Multi-stage lifecycle events consolidated per task_id."}
 
 _FUNNEL_CACHE_FILE, _FUNNEL_BUCKETS_FILE, _FUNNEL_ROWS_FILE = ".guard_funnel_cache.v1.json", ".guard_funnel_cache.v1.buckets.json", ".guard_funnel_cache.v1.rows.json"
-_FUNNEL_CACHE_VERSION, _FUNNEL_SNAPSHOT_LIMIT = 5, 16
+_FUNNEL_CACHE_VERSION, _FUNNEL_SNAPSHOT_LIMIT = 6, 16
 _CACHES: dict = {k: {} for k in ("snap", "uday", "ev", "off", "json", "price", "md")}
 _VALID_DATES: set = set()
 _DEFAULT_TOMBSTONES: set = {"handoff_conv-test-1234"}
@@ -436,7 +437,7 @@ def _summarize_offload_shared(events_path: Path, *, days: int, today_only=False,
     for ev in exec_ev:
         if (tid := _s(ev, "task_id")) and tid not in realized: unclosed[tid].append(ev)
 
-    loc_tok = web_tok = reing = hops = d_web = d_reuse = d_hits = coal = uds = 0
+    loc_tok = web_tok = reing = hops = d_web = d_reuse = d_hits = coal = uds = web_tasks = loc_tasks = 0
     by_acct, by_preset, base_day = collections.Counter(), collections.Counter(), {}
     for t in tasks:
         if with_scenarios or usage_mode: t["scenario"] = _classify_analytics_scenario(t)
@@ -446,9 +447,14 @@ def _summarize_offload_shared(events_path: Path, *, days: int, today_only=False,
         d_hits, coal, uds = d_hits + t["digest_cache_hit"], coal + t["coalesced_waiter"], uds + t["via_uds_cli"]
         if is_reuse: d_reuse += dsaved
         else: d_web += dsaved
-        if ch_l in _LOCAL_CH or pool_l == "local-llm": loc_tok += loc_exp or tok
+        if ch_l in _LOCAL_CH or pool_l == "local-llm":
+            loc_tok += loc_exp or tok
+            loc_tasks += 1
         else:
-            if not is_reuse: web_tok += tok
+            if not is_reuse:
+                web_tok += tok
+                if pool_l == "web-gemini":
+                    web_tasks += 1
             loc_tok += loc_exp
         reing, hops = reing + t["reingest_saved_tokens_est"], hops + t["cascade_hops"]
         if (ai := t["account_index"]) is not None: by_acct[f"u/{ai}"] += 1
@@ -466,7 +472,7 @@ def _summarize_offload_shared(events_path: Path, *, days: int, today_only=False,
         "anchor": anchor_str, "cutoff": cutoff_str, "w_days": w_days, "synth_excl": synth_excl, "base_day": base_day, "groups": grps, "totals": tot,
         "invocations": {"total_raw_events": win_n, "completed_tasks": len(tasks), "pending_pack_only": pending, "handoff_count": by_etype.get("handoff", 0), "fast_run_count": fast_runs, "warm_pool_hits": warm_hits, "digest_cache_hits": d_hits, "coalesced_waiters": coal, "uds_cli_tasks": uds, "telemetry_mismatches": tot["telemetry_mismatches"], "by_event_type": dict(by_etype)},
         "bridge_tokens": {"input_tokens_est": rt, "output_tokens_est": ct, "total_tokens_est": tt, "web_gemini_tokens_est": web_tok, "local_llm_tokens_est": loc_tok, "bridge_output_reingested_est": ct, "reingest_saved_tokens_est": reing, "invalid_or_unclosed_tasks": len(unclosed), "invalid_or_unclosed_input_est": sum(max(_gi(e, "raw_input_tokens_est") for e in g) for g in unclosed.values()), "invalid_or_unclosed_output_est": sum(max(_gi(e, "condensed_result_tokens_est") for e in g) for g in unclosed.values())},
-        "pools_and_compression": {"local_llm_tokens_est": loc_tok, "web_gemini_tokens_est": web_tok, "reingest_saved_tokens_est": reing, "cascade_hops_total": hops, "by_pool": grps["by_pool"], "by_account": dict(by_acct), "by_preset": dict(by_preset)},
+        "pools_and_compression": {"local_llm_tokens_est": loc_tok, "web_gemini_tokens_est": web_tok, "web_gemini_tasks": web_tasks, "local_llm_tasks": loc_tasks, "reingest_saved_tokens_est": reing, "cascade_hops_total": hops, "by_pool": grps["by_pool"], "by_account": dict(by_acct), "by_preset": dict(by_preset)},
         "agy_savings": {"direct_tokens_saved_est": d_web + d_reuse, "direct_web_saved_tokens": d_web, "digest_reuse_saved_tokens": d_reuse, "large_file_direct_saved_est": sum(t["direct_tokens_saved_est"] for t in tasks if t.get("scenario") == "large_file_or_diff"), "avg_compression_ratio": tot["weighted_compression_ratio"], "api_equiv_cost_usd": tot["api_equiv_cost_usd"], "direct_saved_1x_usd": {k: tot[f"{k.split('_')[0]}_equiv_usd_1x"] for k in _M4}},
         "latency": {"samples": len(lats), "avg_s": tot["avg_latency_s"], "p50_s": _percentile(lats, 50), "p95_s": _percentile(lats, 95), "min_s": round(lats[0], 3) if lats else 0.0, "max_s": round(lats[-1], 3) if lats else 0.0},
     }
@@ -656,6 +662,20 @@ def _trig_reason(ev):
         return "near_miss"
     return None
 
+def _digest_inline_counts(ev):
+    t0_c, ca_c = ev.get("tier0_count"), ev.get("cached_count")
+    if isinstance(t0_c, int) or isinstance(ca_c, int):
+        return max(0, int(t0_c or 0)), max(0, int(ca_c or 0))
+    if ev.get("cached") is True:
+        return 0, 1
+    tr = ev.get("tier") or ev.get("digest_tier") or ev.get("source") or ev.get("kind") or ev.get("reason") or ""
+    ts = tr.strip().lower() if type(tr) is str else str(tr).strip().lower()
+    return (0, 1) if ("cached" in ts or "tier1" in ts or "tier2" in ts or "hit" in ts) else (1, 0)
+
+def _swarm_adoption_dict(sw):
+    s = list(sw or ()) + [0] * 8
+    return {"swarm_s1_injected": s[0], "swarm_digest_inlined": s[1] + s[2], "swarm_digest_inlined_tier0_map": s[1], "swarm_digest_inlined_cached": s[2], "swarm_digest_predispatched": s[3], "readonly_role_redirected": s[4], "m1_failopen_retry": s[5], "subagent_denied_to_bridge": s[6], "b8_stale_reset": s[7]}
+
 def _ingest_ev(buckets, sp_map, ev, *, leg, ev_raw, bulk_sa=True, bk_cache=None):
     g = ev.get
     syn = 1 if g("synthetic") is True else 0
@@ -693,7 +713,7 @@ def _ingest_ev(buckets, sp_map, ev, *, leg, ev_raw, bulk_sa=True, bk_cache=None)
         bkey = f"{d_str}\x1f{syn}\x1f{ws}\x1f{mode}\x1f{pv}"
         b = buckets.get(bkey)
         if b is None:
-            b = buckets[bkey] = {**_ZERO_BKT, "sa": [0, 0, 0, 0, 0], "ev": {}, "ep": {}, "inelig_r": {}}
+            b = buckets[bkey] = {**_ZERO_BKT, "sa": [0, 0, 0, 0, 0], "sw": [0, 0, 0, 0, 0, 0, 0, 0], "ev": {}, "ep": {}, "inelig_r": {}}
         if ck is not None and bk_cache is not None and _is_date(d_str):
             bk_cache[:] = [ck, d_str, udate, ws, bkey, b]
 
@@ -772,6 +792,14 @@ def _ingest_ev(buckets, sp_map, ev, *, leg, ev_raw, bulk_sa=True, bk_cache=None)
     if not leg and ev_raw == "soft_nudge" and u_et == "soft_nudge" and not did:
         b["sn"] += 1
         return d_str, syn
+    if (sw_i := _SW_EV_IDX.get(ev_raw or u_et)) is not None:
+        b["sw"][sw_i] += 1
+        return d_str, syn
+    if (ev_raw or u_et) == "swarm_digest_inlined":
+        t0_n, ca_n = _digest_inline_counts(ev)
+        b["sw"][1] += t0_n
+        b["sw"][2] += ca_n
+        return d_str, syn
     if ev_raw in _SP_RAW_EVS or u_et in _SP_UETS or did:
         ts_v, keep = g("ts"), _SP_KEEP
         sp = {k: v for k, v in ev.items() if k in keep and v is not None and v != "" and not (k in ("unknown_width", "background_dispatched") and v is False) and not (k == "schema_version" and not leg) and not (k == "ts_utc" and v == ts_v) and not (k == "event_type" and v == raw_ev_o)}
@@ -810,7 +838,7 @@ def _reconstruct_sp(sp, dstr, syn, ws, mode, pv):
     return res
 
 def _scan_inode(fpath: Path, dev: int, ino: int, size: int, mtime_ns: int, is_active: bool, *, seen_eids, seen_aids, base=None):
-    buckets = {bk: {**b, "sa": list(b["sa"]), "ev": dict(b["ev"]), "ep": {ek: [list(p) for p in ep] for ek, ep in b["ep"].items()}, "inelig_r": dict(b["inelig_r"])} for bk, b in base["buckets"].items()} if base else {}
+    buckets = {bk: {**b, "sa": list(b["sa"]), "sw": list(b.get("sw") or [0] * 8), "ev": dict(b["ev"]), "ep": {ek: [list(p) for p in ep] for ek, ep in b["ep"].items()}, "inelig_r": dict(b["inelig_r"])} for bk, b in base["buckets"].items()} if base else {}
     sp_map = ({bk: list(v) for bk, v in (base["sp_map"] if base.get("sp_map") is not None else _unpack(base.get("sp_z"), True)).items()}) if base else {}
     own_eids = _unpack(base.get("eids_z")) if base else set()
     own_aids = _unpack(base.get("aids_z")) if base else set()
@@ -1111,7 +1139,7 @@ def _evaluate_readiness(pv_dec, pv_br, pv_sa, *, active_pv, pv_dates, soft_nudge
     failed, pf = [k for k, v in checks.items() if not v["passed"]], [k for k, v in prag.items() if not v["passed"]]
     return {"status": "READY_FOR_REVIEW" if (active_pv is not None and not failed) else "INSUFFICIENT_DATA", "human_review_required": True, "auto_enforce_allowed": False, "policy_version": active_pv, "coverage_days": cov_days, "active_days": act_days, "checks": checks, "failed_checks": failed, "advisory_readiness": {"shadow_to_advisory": "READY_FOR_ADVISORY", "advisory_to_enforce": "READY_FOR_PRAGMATIC_ENFORCE" if not pf else "COLLECTING", "checks": prag, "failed_checks": pf}}
 
-_new_aday = lambda: {**dict.fromkeys(("checks", "ov", "stop_unc", "tot", "ev", "hv", "rb", "bg"), 0), "by_r": {}, "by_a": {}, "st": {}, "co": {}, "td": {}, "te": {}}
+_new_aday = lambda: {**dict.fromkeys(("checks", "ov", "stop_unc", "tot", "ev", "hv", "rb", "bg", "br_ok", "br_err"), 0), "sw": [0] * 8, "by_r": {}, "by_a": {}, "st": {}, "co": {}, "td": {}, "te": {}}
 
 def _fold_auto_sp(d, sp, eff_d, ws=""):
     et, ud = (_s(sp, "event_type") or _s(sp, "event")).lower(), _s(sp, "_ud") or _udate(sp) or eff_d
@@ -1130,6 +1158,15 @@ def _fold_auto_sp(d, sp, eff_d, ws=""):
             d["te"][ep_k] = ud
     elif et in ("bridge_started", "bridge_collected"): d["st" if et == "bridge_started" else "co"][ep_k] = _s(sp, "last_decision_id")
     elif et == "stop_audit" and _s(sp, "status") == "pack_or_relay_uncollected": d["stop_unc"] += 1
+    elif et == "bridge_run":
+        st = _s(sp, "status", "start").lower()
+        if st in ("complete", "ok"): d["br_ok"] += 1
+        elif st == "error": d["br_err"] += 1
+    elif (sw_i := _SW_EV_IDX.get(et)) is not None: d["sw"][sw_i] += 1
+    elif et == "swarm_digest_inlined":
+        t0_n, ca_n = _digest_inline_counts(sp)
+        d["sw"][1] += t0_n
+        d["sw"][2] += ca_n
 
 def _build_usage_daily(ordered_entries):
     days = {}
@@ -1139,6 +1176,8 @@ def _build_usage_daily(ordered_entries):
             dstr, syn_s, ws, _m, _pv = bkey.split("\x1f", 4)
             d = days.setdefault(f"{dstr}|{syn_s}", _new_aday())
             d["checks"], d["ov"], d["stop_unc"] = d["checks"] + b["gd_n"] + b["leg_gd"], d["ov"] + b["ov"] + b["leg_ov"], d["stop_unc"] + b["sa"][4]
+            bsw, dsw = b.get("sw") or (), d["sw"]
+            for i in range(min(len(bsw), 8)): dsw[i] += bsw[i]
             for sp in (sp_map.get(bkey) or ()):
                 _fold_auto_sp(d, sp, dstr, ws)
     return days
@@ -1226,6 +1265,13 @@ def summarize_guard_funnel(telemetry_dir: Path, *, days: int = 14, include_synth
     pv_soft = sum(b["sn"] for _, b in pv_bts) + sum(1 for ev in pv_sp if _s(ev, "event") == "soft_nudge" or (_s(ev, "event") == "guard_decision" and _s(ev, "action") == "nudge"))
     _, br_pv, sa_pv, _, _ = _summarize_slice([x[1] for x in pv_bts], pv_sp, now_utc, cross_ev=sp_v2)
     el, ca = dec_all["eligible"], dec_all["candidate"]
+    sw_tot = [0] * 8
+    for b in win_b:
+        bsw = b.get("sw") or ()
+        for i in range(min(len(bsw), 8)): sw_tot[i] += bsw[i]
+    byst = runs_sum["by_status"]
+    br_ok, br_err = int(byst.get("complete", 0)) + int(byst.get("ok", 0)), int(byst.get("error", 0))
+    err_rate = round(100.0 * br_err / max(1, br_ok + br_err), 2) if (br_ok + br_err) > 0 else 0.0
     result = {
         "schema_version": 2, "window_days": window_days, "cutoff_date": cutoff_str, "anchor_date": anchor_str, "workspace_hash": ws_filter, "include_synthetic": bool(include_synthetic), "synthetic_included": bool(include_synthetic),
         "ingestion": {**{k: rm[k] for k in ("files_read", "physical_lines", "parsed_events", "malformed_lines", "duplicate_event_ids", "partial_tail")}, "legacy_events": sum(b["leg"] for b in win_b), "synthetic_excluded": synth_excl, "synthetic_included": bool(include_synthetic), "unique_events": sum(b["n"] for b in win_b), "coverage_start": cov0, "coverage_end": cov1, "window_incomplete_due_to_rotation": win_inc},
@@ -1234,6 +1280,7 @@ def summarize_guard_funnel(telemetry_dir: Path, *, days: int = 14, include_synth
         "conversion": {**{f"{k}_rate": round(dec_all[k] / d, 6) if d > 0 else None for k, d in (("would_deny", el), ("deny", el), ("unknown_width", ca), ("nudge", el))}, "conversion_rate_pct": runs_sum["conversion_rate_pct"]},
         "by_reason": dict(dec_all["by_reason"]), "by_role": dict(runs_sum["combined_by_role"]), "bg_skip_reasons": dict(dec_all["bg_skip_reasons"]), "conversion_rate_pct": runs_sum["conversion_rate_pct"],
         "bridge_runs": {k: runs_sum[k] for k in ("total_runs", "by_status", "by_role", "nudges_total", "converted_nudges", "conversion_rate_pct")}, "bridge": br_all, "stop_audit": sa_all,
+        "swarm_adoption": _swarm_adoption_dict(sw_tot), "bridge_error_rate_pct": err_rate,
         "readiness": _evaluate_readiness(dec_by_p.get(apv) or _summarize_slice((), (), now_utc, need_ops=False)[0], br_pv, sa_pv, active_pv=apv, pv_dates={d for d, b in pv_bts if d and b["n"] > b["leg"]}, soft_nudges=pv_soft, malformed_lines=rm["malformed_lines"], win_inc=win_inc),
     }
     if stamps:
@@ -1252,7 +1299,7 @@ def summarize_guard_funnel_auto_triggers(telemetry_dir: Path, *, today_only: boo
     t_dir, eff_today, day_entries = Path(telemetry_dir).expanduser().resolve(), today_str or _local_today_str(), []
     if since_ts is not None or until_ts is not None:
         by_day = {}
-        for ev in _read_guard_funnel_files(t_dir)[0]:
+        for ev in _read_guard_funnel_files(t_dir, cutoff_date_str=since_date)[0]:
             if (not include_synthetic and bool(ev.get("synthetic"))) or (ep := _ev_ep(ev)) is None or (since_ts is not None and ep < since_ts) or (until_ts is not None and ep >= until_ts): continue
             _fold_auto_sp(by_day.setdefault(ed := _udate(ev) or eff_today, _new_aday()), ev, ed)
         day_entries = list(by_day.items())
@@ -1271,7 +1318,9 @@ def summarize_guard_funnel_auto_triggers(telemetry_dir: Path, *, today_only: boo
 
     acc, trig_day, foll_day = _new_aday(), {}, {}
     for eff_d, d in day_entries:
-        for k in ("checks", "tot", "ev", "hv", "rb", "bg", "ov", "stop_unc"): acc[k] += d[k]
+        for k in ("checks", "tot", "ev", "hv", "rb", "bg", "ov", "stop_unc", "br_ok", "br_err"): acc[k] += d.get(k, 0)
+        dsw = d.get("sw") or ()
+        for i in range(min(len(dsw), 8)): acc["sw"][i] += dsw[i]
         for k in ("by_r", "by_a"):
             for sk, sv in d[k].items(): acc[k][sk] = acc[k].get(sk, 0) + sv
         for k in ("st", "co"): acc[k].update(d[k])
@@ -1283,9 +1332,10 @@ def summarize_guard_funnel_auto_triggers(telemetry_dir: Path, *, today_only: boo
         if ep_k not in followed and (td := (acc["td"].get(ldid) if (ldid and ldid in acc["td"]) else acc["te"].get(ep_k))) is not None:
             followed.add(ep_k)
             foll_day[td] = foll_day.get(td, 0) + 1
-    dist_ep, foll_n = len(acc["te"]), len(followed)
+    dist_ep, foll_n, br_ok, br_err = len(acc["te"]), len(followed), acc["br_ok"], acc["br_err"]
     denom = dist_ep if dist_ep > 0 else acc["tot"]
-    return {"total_guard_checks": acc["checks"], "total_triggers": acc["tot"], "distinct_triggered_episodes": dist_ep, "everyday_triggers": acc["ev"], "heavy_triggers": acc["hv"], "read_budget_triggers": acc["rb"], "background_dispatched_triggers": acc["bg"], "override_local_only_count": acc["ov"], "by_reason": acc["by_r"], "by_action": acc["by_a"], "episodes_started": len(acc["st"]), "episodes_collected": len(acc["co"]), "triggers_followed": foll_n, "conversion_rate_pct": min(100.0, round(100.0 * foll_n / denom, 1) if denom > 0 else 0.0), "stop_uncollected_count": acc["stop_unc"], "triggers_by_day": trig_day, "followed_by_day": foll_day}
+    err_rate = round(100.0 * br_err / max(1, br_ok + br_err), 2) if (br_ok + br_err) > 0 else 0.0
+    return {"total_guard_checks": acc["checks"], "total_triggers": acc["tot"], "distinct_triggered_episodes": dist_ep, "everyday_triggers": acc["ev"], "heavy_triggers": acc["hv"], "read_budget_triggers": acc["rb"], "background_dispatched_triggers": acc["bg"], "override_local_only_count": acc["ov"], "by_reason": acc["by_r"], "by_action": acc["by_a"], "episodes_started": len(acc["st"]), "episodes_collected": len(acc["co"]), "triggers_followed": foll_n, "conversion_rate_pct": min(100.0, round(100.0 * foll_n / denom, 1) if denom > 0 else 0.0), "stop_uncollected_count": acc["stop_unc"], "triggers_by_day": trig_day, "followed_by_day": foll_day, "swarm_adoption": _swarm_adoption_dict(acc["sw"]), "bridge_runs_completed": br_ok, "bridge_runs_errored": br_err, "bridge_error_rate_pct": err_rate}
 
 def compute_usage_report(telemetry_dir: Path, *, days: int = 14, include_synthetic: bool = False, include_uncollected: bool = False, workspace_hash: Optional[str] = None) -> Dict[str, Any]:
     """Compute unified trigger-observability and offload usage summary from telemetry_dir or bridge_root."""
