@@ -165,6 +165,8 @@ _REGEX_SPECS = (
     ("_LOG_FAILURE_RE", r"(?:Traceback\s*\(most\s+recent\s+call\s+last\):|\bFAILED\b|AssertionError|ERROR:|error\[E|exit code|non-zero|Segmentation fault|Exception:)", 0),
     ("_CMD_CRASH_RE", r"(?:exited with code -?[1-9]\d*|exit code[: ]+-?[1-9]\d*|Traceback \(most recent call last\):|^FAILED\s+)", re.M),
     ("_HOT_SECRET_RE", r"(?:^|/)(?:\.env(?:\.|$)|id_rsa|credentials|.*secret.*|.*token.*|.*\.(?:pem|key|p12|pfx|crt|bin|pyc|so|dylib|dll))$", re.I),
+    ("_CD_DIR_RE", r'(?:^|[;&|]\s*|\n\s*)(?:cd|pushd)\s+(?:"([^"\n]+)"|\'([^\'\n]+)\'|([^\s;&|"\'\n]+))', 0),
+    ("_GIT_C_RE", r'\bgit\s+-C\s+(?:"([^"\n]+)"|\'([^\'\n]+)\'|([^\s;&|"\'\n]+))', 0),
 )
 for _rn, _rp, _rf in _REGEX_SPECS:
     globals()[_rn] = _LazyRegex(_rp, _rf)
@@ -244,6 +246,14 @@ def _extract_payload_cwd(payload):
         return os.path.realpath(os.path.expanduser(cwd or os.getcwd() or "/"))
     except OSError:
         return cwd or "/"
+
+def _has_explicit_payload_cwd(payload):
+    if not isinstance(payload, dict):
+        return False
+    if _s(payload.get("cwd")):
+        return True
+    ws = payload.get("workspacePaths")
+    return isinstance(ws, list) and bool(ws and _s(ws[0]))
 
 def _env_cache_path(cwd=""): return _j(_cache_root(), f"env_{_sha256_short(_extract_payload_cwd({'cwd': cwd} if cwd else None), 12)}.json")
 
@@ -342,7 +352,7 @@ def _eff_bridge_ttl_s(cfg=None):
     raw_ttl = ov if (ov is not None and 5 <= ov <= 900) else (_to_int((cfg or {}).get("bridge_in_progress_ttl_s")) or int(BRIDGE_IN_PROGRESS_ACTIVE_TTL_SECONDS))
     return min(float(BRIDGE_IN_PROGRESS_TTL_SECONDS), float(max(5, min(900, raw_ttl))))
 
-_ST_BASE = {"version": 3, "cum_read_lines": 0, "cum_read_bytes": 0, "budget_soft_nudged": False, "pending_post_nudge": None, "carryover_nudge_msg": None, "soft_warned_episode": 0, "override_local_only": False, "repo_planning_active": False, "bridge_status": "idle", "bridge_started_at": None, "bridge_in_flight_bg": False, "episode_id": 1, "last_collected_at": None, "last_decision_id": None, "pending_collect_audit": False, "prompt_turns": 0, "last_drift_hint_turn": 0, "last_drift_hint_episode": 0, "m1_primed_at": None, "m1_primed_budget": 0, "last_hot_predigest_at": None, "last_stop_audit_at": None, "last_stop_audit_diff_hash": None, "last_stop_audit_surfaced_hash": None, "last_stop_audit_cwd": None, "last_stop_audit_session_hash": None, "last_log_compress_at": None, "last_log_compress_sha": None, "last_log_compress_surfaced_sha": None, "last_log_compress_cwd": None, "last_log_compress_session_hash": None, "explicit_root": False}
+_ST_BASE = {"version": 3, "cum_read_lines": 0, "cum_read_bytes": 0, "budget_soft_nudged": False, "pending_post_nudge": None, "carryover_nudge_msg": None, "soft_warned_episode": 0, "override_local_only": False, "repo_planning_active": False, "bridge_status": "idle", "bridge_started_at": None, "bridge_in_flight_bg": False, "episode_id": 1, "last_collected_at": None, "last_decision_id": None, "pending_collect_audit": False, "prompt_turns": 0, "last_drift_hint_turn": 0, "last_drift_hint_episode": 0, "m1_primed_at": None, "m1_primed_budget": 0, "last_hot_predigest_at": None, "last_stop_audit_at": None, "last_stop_audit_diff_hash": None, "last_stop_audit_surfaced_hash": None, "last_stop_audit_cwd": None, "last_stop_audit_session_hash": None, "last_log_compress_at": None, "last_log_compress_sha": None, "last_log_compress_surfaced_sha": None, "last_log_compress_cwd": None, "last_log_compress_session_hash": None, "last_cwd": None, "last_git_cwd": None, "explicit_root": False}
 _ST_LIST_CAPS = (("large_files", 0), ("large_file_ids", 0), ("nudged_tasks", -1), ("seen_tool_ids", MAX_SEEN_TOOL_IDS), ("seen_eval_prompt_hashes", 16))
 _ST_SCALARS = (("cum_read_lines", "i"), ("cum_read_bytes", "i"), ("soft_warned_episode", "i"), ("prompt_turns", "i"), ("last_drift_hint_turn", "i"), ("last_drift_hint_episode", "i"), ("m1_primed_budget", "i"), ("budget_soft_nudged", "b"), ("override_local_only", "b"), ("repo_planning_active", "b"), ("bridge_in_flight_bg", "b"), ("pending_collect_audit", "b"), ("explicit_root", "b"), ("bridge_started_at", "f"), ("last_collected_at", "f"), ("m1_primed_at", "f"), ("last_hot_predigest_at", "f"), ("last_stop_audit_at", "f"), ("last_log_compress_at", "f"))
 
@@ -377,7 +387,7 @@ def _normalize_state(raw, platform):
     st["episode_id"] = ep if (ep is not None and (ep >= 1 or (ep == 0 and st["bridge_status"] == "in_progress"))) else 1
     if isinstance(ldi := raw.get("last_decision_id"), str) and ldi.strip():
         st["last_decision_id"] = ldi.strip()
-    for hk, cap in (("last_stop_audit_diff_hash", 64), ("last_stop_audit_surfaced_hash", 64), ("last_stop_audit_cwd", 512), ("last_stop_audit_session_hash", 64), ("last_log_compress_sha", 64), ("last_log_compress_surfaced_sha", 64), ("last_log_compress_cwd", 512), ("last_log_compress_session_hash", 64)):
+    for hk, cap in (("last_stop_audit_diff_hash", 64), ("last_stop_audit_surfaced_hash", 64), ("last_stop_audit_cwd", 512), ("last_stop_audit_session_hash", 64), ("last_log_compress_sha", 64), ("last_log_compress_surfaced_sha", 64), ("last_log_compress_cwd", 512), ("last_log_compress_session_hash", 64), ("last_cwd", 512), ("last_git_cwd", 512)):
         if isinstance(hv := raw.get(hk), str) and hv.strip():
             st[hk] = hv.strip()[:cap]
     return st
@@ -602,8 +612,18 @@ def _handle_session_start(plat, payload=None, *, opts=None, mode=None):
         atype = _s(payload.get("agentType") or payload.get("agent_type")).lower()
         is_child_atype = bool(atype and atype not in ("main", "root", "coordinator", "primary", "default"))
         mcid = parse_antigravity_source_metadata().get("conversation_id")
-        if pcid and not pparent and not sub_flag and not is_child_atype and not (prcid and prcid != pcid) and ((mcid and pcid == mcid) or not _resolve_session_map_parent(pcid)):
-            _with_session_state(plat, payload, lambda st: (None, False if st.get("explicit_root") else (st.__setitem__("explicit_root", True) or True)))
+        mark_root = bool(pcid and not pparent and not sub_flag and not is_child_atype and not (prcid and prcid != pcid) and ((mcid and pcid == mcid) or not _resolve_session_map_parent(pcid)))
+        exp_cwd = _has_explicit_payload_cwd(payload)
+        obs_cwd, obs_git = _compute_observed_cwds(cwd, explicit_cwd=exp_cwd)
+        if mark_root or ((pcid or exp_cwd) and (obs_cwd or obs_git)):
+            def _ss_upd(st):
+                mod = False
+                if mark_root and not st.get("explicit_root"):
+                    st["explicit_root"], mod = True, True
+                if _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd):
+                    mod = True
+                return None, mod
+            _with_session_state(plat, payload, _ss_upd)
     opts, mode = opts or _load_guard_config_options(), mode or _resolve_mode()
     _refresh_local_llm_health_if_stale(opts)
     if opts.get("autopilot", True) and mode != "off":
@@ -903,17 +923,21 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
     bp, sens = str(opts.get("browser_policy") or "existing-first"), str(opts.get("trigger_sensitivity") or DEFAULT_TRIGGER_SENSITIVITY)
     _pe = lambda ev, ep, did, it, **kw: _emit(ev, plat, mode, payload, episode_id=ep, decision_id=did, recommended_model=it.get("recommended_model"), recommended_thinking=it.get("recommended_thinking"), browser_policy=bp, **kw)
     _dec = lambda ep, did, it, **kw: _pe("guard_decision", ep, did, it, unknown_width=False, intent_score=it["score"], matched_signals=it["signals"], trigger_sensitivity=sens, **kw)
+    sub_cwd, exp_sub_cwd = _extract_payload_cwd(payload), _has_explicit_payload_cwd(payload)
+    obs_cwd, obs_git = _compute_observed_cwds(sub_cwd, explicit_cwd=exp_sub_cwd)
     if _rx_has("OVERRIDE_RE", pre_norm, pre_low):
         intent = classify_prompt_intent(raw, _opts=opts)
         def _mark_ov(st):
             ch = not (st["override_local_only"] and not st["repo_planning_active"])
             if ch:
                 st["override_local_only"], st["repo_planning_active"] = True, False
-            return int(st["episode_id"]), ch
+            obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_sub_cwd)
+            return int(st["episode_id"]), (ch or obs_m)
         _dec(_with_session_state(plat, payload, _mark_ov), _uuid4_str(), {**intent, "score": 0}, action="none", reason="override_local_only", candidate=True, eligible=False, bg_skip_reason=intent.get("bg_skip_reason"))
         return {}
     is_sdbg = _is_self_debug(pre_norm, pre_low)
     def _consume_ctx(st):
+        _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_sub_cwd)
         st["prompt_turns"] = turns = int(st["prompt_turns"]) + 1
         ep_cur = int(st["episode_id"])
         drift = REMINDER_DRIFT_HINT if (turns > 6 and (turns - int(st["last_drift_hint_turn"])) >= 6 and int(st.get("last_drift_hint_episode") or 0) != ep_cur) else None
@@ -921,7 +945,6 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
             st["last_drift_hint_turn"], st["last_drift_hint_episode"] = turns, ep_cur
         carry = None if is_sdbg else (_s(st.pop("carryover_nudge_msg", None)) or None)
         if not is_sdbg:
-            sub_cwd = _extract_payload_cwd(payload)
             for hint in (_find_completed_stop_audit_hint(st, cwd=sub_cwd), _find_completed_log_compress_hint(st, cwd=sub_cwd)):
                 if hint:
                     carry = "\n".join(p for p in (carry, hint) if p)
@@ -1379,16 +1402,117 @@ def _run_git_bounded(cwd, args, timeout=0.4):
         return subprocess.run(["git", "-c", "protocol.ext.allow=never", "-c", "diff.external=", "-c", "core.fsmonitor=false", "-C", cwd, *args], capture_output=True, text=True, timeout=timeout, check=False)
     return None
 
-def _has_git_root(cwd):
-    cur = os.path.abspath(cwd)
+def _find_git_root_dir(path, cwd=None):
+    p = _s(path)
+    if not p:
+        return None
+    exp = os.path.expanduser(p)
+    if not os.path.isabs(exp):
+        if not cwd:
+            return None
+        exp = os.path.join(os.path.expanduser(cwd), exp)
+    try:
+        cur = os.path.realpath(exp)
+    except OSError:
+        cur = os.path.abspath(exp)
+    if not os.path.isdir(cur):
+        for _ in range(4):
+            parent = os.path.dirname(cur)
+            if not parent or parent == cur:
+                break
+            cur = parent
+            if os.path.isdir(cur):
+                break
+        if not os.path.isdir(cur):
+            return None
     for _ in range(8):
         if os.path.exists(os.path.join(cur, ".git")):
-            return True
+            return cur
         parent = os.path.dirname(cur)
         if not parent or parent == cur or parent in ("/", "/tmp", "/var/tmp", "/dev/shm"):
             break
         cur = parent
-    return False
+    return None
+
+def _has_git_root(cwd):
+    return bool(cwd and os.path.isdir(cwd) and _find_git_root_dir(cwd))
+
+def _extract_tool_paths_and_cds(args):
+    if not isinstance(args, dict) or not args:
+        return (), ()
+    cd_dirs, paths = [], []
+    for k in ("cwd", "Cwd"):
+        if (v := _s(args.get(k))):
+            cd_dirs.append(v)
+    if (cmd := _s(args.get("CommandLine") or args.get("command"))):
+        for rx in (_CD_DIR_RE, _GIT_C_RE):
+            for m in rx.finditer(cmd):
+                if (d := (m.group(1) or m.group(2) or m.group(3) or "").strip()):
+                    cd_dirs.append(d)
+    for k in ("project", "root", "path", "Path", "file_path", "AbsolutePath", "file", "TargetFile", "SearchPath", "SearchDirectory", "DirectoryPath", "search_path", "directory"):
+        if (v := _s(args.get(k))):
+            paths.append(v)
+    if isinstance(fl := args.get("files"), str) and fl.strip():
+        paths.extend(x.strip() for x in fl.split(",") if x.strip())
+    elif isinstance(fl, list):
+        paths.extend(_s(x) for x in fl if _s(x))
+    if isinstance(pl := args.get("paths"), list):
+        paths.extend(_s(x) for x in pl if _s(x))
+    for k in ("outlines", "slices", "lineRanges"):
+        if isinstance(lst := args.get(k), list):
+            for ent in lst:
+                if k == "lineRanges" and isinstance(ent, str) and ":" in ent:
+                    if (rp := ent.rsplit(":", 1)[0].strip()):
+                        paths.append(rp)
+                elif isinstance(ent, str) and ent.strip():
+                    paths.append(ent.strip())
+                elif (rp := _pick_path(ent)):
+                    paths.append(rp)
+    return tuple(paths), tuple(cd_dirs)
+
+def _compute_observed_cwds(base_cwd, *, explicit_cwd=False, cd_dirs=(), candidate_paths=()):
+    obs_cwd, obs_git = None, None
+    if base_cwd and os.path.isdir(base_cwd):
+        try:
+            bc = os.path.realpath(base_cwd)
+        except OSError:
+            bc = os.path.abspath(base_cwd)
+        if explicit_cwd or bc != "/":
+            obs_cwd = bc
+        if (gr := _find_git_root_dir(bc)):
+            obs_git = gr
+    for d in cd_dirs:
+        if d.startswith(("http://", "https://", "-")):
+            continue
+        exp = os.path.expanduser(d)
+        if not os.path.isabs(exp):
+            if not base_cwd:
+                continue
+            exp = os.path.join(os.path.expanduser(base_cwd), exp)
+        if os.path.isdir(exp):
+            try:
+                dr = os.path.realpath(exp)
+            except OSError:
+                dr = os.path.abspath(exp)
+            if obs_cwd is None:
+                obs_cwd = dr
+            if (gr := _find_git_root_dir(dr)):
+                obs_git = gr
+    for p in candidate_paths:
+        if p.startswith(("http://", "https://", "-")):
+            continue
+        if (gr := _find_git_root_dir(p, cwd=base_cwd)):
+            obs_git = gr
+    return obs_cwd, obs_git
+
+def _apply_observed_cwds(st, obs_cwd, obs_git, *, explicit_cwd=False):
+    mod = False
+    if obs_cwd and (explicit_cwd or not st.get("last_cwd")):
+        if st.get("last_cwd") != obs_cwd:
+            st["last_cwd"], mod = obs_cwd, True
+    if obs_git and st.get("last_git_cwd") != obs_git:
+        st["last_git_cwd"], mod = obs_git, True
+    return mod
 
 def _predigest_dirty_hot_files(plat, cwd, cfg, payload, mode, *, deadline=None):
     if not (cfg.get("p1_hot_file_predigest", True) and cfg.get("m2_predigest_inline", True)) or not cwd or not os.path.isdir(cwd):
@@ -1991,10 +2115,14 @@ def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
         return _allow_response(plat, "PreToolUse")
     cfg = opts or _load_guard_config_options()
     extra_wl = cfg["extra_whitelist_segments"]
-    reqs, parse_issues = _extract_read_requests_detailed(tname, args, _extract_payload_cwd(payload))
+    base_cwd, exp_cwd = _extract_payload_cwd(payload), _has_explicit_payload_cwd(payload)
+    reqs, parse_issues = _extract_read_requests_detailed(tname, args, base_cwd)
     u_issues = list(dict.fromkeys(parse_issues))
     if not reqs and not u_issues:
         return _allow_response(plat, "PreToolUse")
+    rpaths = [r["norm_path"] for r in reqs if r.get("norm_path")]
+    c_paths, cd_dirs = _extract_tool_paths_and_cds(args)
+    obs_cwd, obs_git = _compute_observed_cwds(base_cwd, explicit_cwd=exp_cwd, cd_dirs=cd_dirs, candidate_paths=tuple(rpaths) + c_paths)
     tid, dec_id, has_unk = _extract_tool_use_id(payload), _uuid4_str(), bool(u_issues)
     def _emit_all(ep, out):
         _emit("guard_decision", plat, mode, payload, episode_id=ep, decision_id=dec_id, candidate=out.get("cand", False), eligible=out.get("elig", False), unknown_width=out.get("unk", False), action=out.get("act", "none"), reason=out.get("rsn", "below_threshold"), tool=tname, cum_read_lines=out.get("cln"), cum_read_bytes=out.get("cby"))
@@ -2008,21 +2136,34 @@ def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
         _emit_all(ep_id, {"cand": True, "unk": True, "rsn": "unknown_width"})
         return _allow_response(plat, "PreToolUse")
     if not u_issues and all(_is_whitelisted_path(r["norm_path"], extra_wl) for r in reqs):
-        if any((not r["is_outline"]) and _is_archive_result_path(r["norm_path"]) for r in reqs):
-            _with_session_state(plat, payload, lambda st: (None, False) if (tid and f"pre:{tid}:allow" in st["seen_tool_ids"]) else (None, (_seen_add(st, f"pre:{tid}:allow") or True) if _maybe_reset_archive(st, reqs) or tid else False) if tid else (None, _maybe_reset_archive(st, reqs)))
+        is_arch = any((not r["is_outline"]) and _is_archive_result_path(r["norm_path"]) for r in reqs)
+        if is_arch or obs_git or (exp_cwd and obs_cwd and not os.path.isfile(_j(_sessions_dir(), _session_key_filename(plat, payload)))):
+            def _wl_upd(st):
+                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
+                if not is_arch:
+                    return None, obs_m
+                if tid and f"pre:{tid}:allow" in st["seen_tool_ids"]:
+                    return None, obs_m
+                am = _maybe_reset_archive(st, reqs)
+                if tid:
+                    _seen_add(st, f"pre:{tid}:allow")
+                    return None, True
+                return None, (am or obs_m)
+            _with_session_state(plat, payload, _wl_upd)
         return _allow_response(plat, "PreToolUse")
     ev_cwd = str((payload or {}).get("cwd") or (payload or {}).get("workspace") or os.getcwd())
     rcid, ccid, is_child, pcid = _resolve_caller_depth(payload)
     child_cap = cfg.get("subagent_read_cap") if is_child else None
     pool_on = bool(cfg.get("subagent_pool_budget", True) and is_child and (not pcid or pcid == ccid or bool((payload or {}).get("rootConversationId"))))
     eff_ttl = _eff_bridge_ttl_s(cfg)
-    rpaths, vols_cache, out = [r["norm_path"] for r in reqs if r.get("norm_path")], [], {}
+    vols_cache, out = [], {}
     def _eval(st):
         out["ep"] = ep = st["episode_id"]
+        obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
         if tid and ((da := f"pre:{tid}:allow" in st["seen_tool_ids"]) or f"pre:{tid}:deny" in st["seen_tool_ids"]):
             out.update(logged=True, trig=(not da), deny=(not da), info=((len(st["large_files"]) + 1, 0, "", "large_file_budget_reached") if not da else None))
-            return False
-        mod = _maybe_reset_archive(st, reqs)
+            return obs_m
+        mod = _maybe_reset_archive(st, reqs) or obs_m
         out["ep"] = ep = st["episode_id"] if mod else ep
         if st["override_local_only"] or (st["bridge_status"] == "in_progress" and (sa := st["bridge_started_at"]) is not None and 0.0 <= (time.time() - float(sa)) <= eff_ttl):
             out.update(cand=True, unk=has_unk, rsn=("override_local_only" if st["override_local_only"] else "bridge_in_progress"))
@@ -2184,6 +2325,14 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
     cmd_act = _classify_bridge_command(cmd) if (tname in CMD_TOOLS and not is_mcp_bridge) else ""
     cfg = opts or _load_guard_config_options()
     spawns_budget = int(cfg.get("m1_spawns_per_bridge") or 2)
+    base_cwd, exp_cwd = _extract_payload_cwd(payload), _has_explicit_payload_cwd(payload)
+    c_paths, cd_dirs = _extract_tool_paths_and_cds(args)
+    obs_cwd, obs_git = _compute_observed_cwds(base_cwd, explicit_cwd=exp_cwd, cd_dirs=cd_dirs, candidate_paths=c_paths)
+    cwd_flushed = [False]
+    def _flush_cwd():
+        if not cwd_flushed[0] and (obs_git or (obs_cwd and (exp_cwd or os.path.isfile(_j(_sessions_dir(), _session_key_filename(plat, payload)))))):
+            _with_session_state(plat, payload, lambda st: (None, _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)))
+            cwd_flushed[0] = True
     if tname in CMD_TOOLS and not is_mcp_bridge and not cmd_act and cfg.get("p1_log_compress_enabled", True):
         texts, _ = _gather_texts_dicts(payload)
         raw_out = "\n".join(texts)
@@ -2192,8 +2341,10 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
         if obytes > 4096 and cmd_failed:
             log_sha = _sha256_short(raw_out, 16)
             def _update_log(st):
+                cwd_flushed[0] = True
+                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
                 if tid and f"post_log:{tid}" in st["seen_tool_ids"]:
-                    return None, False
+                    return None, obs_m
                 st["cum_read_bytes"] = st["cum_read_bytes"] + obytes
                 if tid:
                     _seen_add(st, f"post_log:{tid}")
@@ -2204,15 +2355,14 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                 excerpt = (raw_out[:2000] + "\n...[truncated]...\n" + raw_out[-13980:]) if len(raw_out) > 16000 else raw_out
                 safe_excerpt = _redact_log_excerpt(excerpt)
                 route_mode = "local-llm" if len(safe_excerpt) <= 9600 else "auto"
-                cwd = _extract_payload_cwd(payload)
-                ctx = _build_uds_ctx(cwd, payload)
-                params = {"prompt": f"Compress this command failure/traceback log into root cause, failing test/symbol, file:line, and minimal fix direction (<=600 chars).\n\n```text\n{safe_excerpt}\n```", "mode": route_mode, "thinking": "High", "task_type": "research", "background": True, "compact": True, "project": cwd, "source": "log_compress"}
+                ctx = _build_uds_ctx(base_cwd, payload)
+                params = {"prompt": f"Compress this command failure/traceback log into root cause, failing test/symbol, file:line, and minimal fix direction (<=600 chars).\n\n```text\n{safe_excerpt}\n```", "mode": route_mode, "thinking": "High", "task_type": "research", "background": True, "compact": True, "timeout_seconds": (60 if route_mode == "local-llm" else 120), "source": "log_compress"}
                 if route_mode == "auto":
                     params["model"] = "4 Hydrogen"
                 uds_sent = _fire_and_forget_uds_frames([{"shim_proto": 1, "control": "bridge_ask", "id": 1, "params": params, "context": ctx, "ctx": ctx}])
                 if uds_sent <= 0:
                     return {}
-                cwd_real, sh = os.path.realpath(cwd) if cwd else "", _resolve_job_session_hash(plat, payload)
+                cwd_real, sh = os.path.realpath(base_cwd) if base_cwd else "", _resolve_job_session_hash(plat, payload)
                 def _mark_lc(st):
                     _seen_add(st, f"logsha:{log_sha}")
                     st.update(last_log_compress_at=time.time(), last_log_compress_sha=log_sha, last_log_compress_surfaced_sha=None, last_log_compress_cwd=cwd_real or None, last_log_compress_session_hash=sh or None)
@@ -2224,8 +2374,10 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
     if not _post_tool_succeeded(payload, via_mcp=is_mcp_bridge):
         if is_mcp_bridge or (cmd_act and cmd_act != "collect"):
             def _reset_on_err(st):
+                cwd_flushed[0] = True
+                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
                 if tid and f"post_err:{tid}" in st["seen_tool_ids"]:
-                    return None, False
+                    return None, obs_m
                 had_lock = st["bridge_status"] == "in_progress"
                 st.update(bridge_status="idle", bridge_started_at=None, bridge_in_flight_bg=False)
                 st["m1_recent_bridge_outcomes"] = (list(st.get("m1_recent_bridge_outcomes") or []) + [False])[-8:]
@@ -2234,26 +2386,29 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                 return (int(st["episode_id"]), had_lock), True
             if (er := _with_session_state(plat, payload, _reset_on_err)) is not None:
                 _emit("b8_stale_reset", plat, mode, payload, event_type="b8_stale_reset", episode_id=er[0], via_mcp=is_mcp_bridge, had_in_progress=er[1], status="error_reset")
+        _flush_cwd()
         return {}
     emit_nudge = lambda ep, ldi, kind, msg: (_emit("soft_nudge", plat, mode, payload, event_type="post_tool_use", episode_id=ep, last_decision_id=ldi, kind=kind, action="nudge", status="ok"), _hook_msg_response(plat, "PostToolUse", msg))[1]
     if tname in CMD_TOOLS or via_mcp:
         if (act := (mcp_act or "") if via_mcp else cmd_act):
             is_bg_s = bool(is_bg or ("--bg" in cmd))
             def _update_cmd(st):
+                cwd_flushed[0] = True
+                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
                 if tid and f"post:{tid}" in st["seen_tool_ids"]:
-                    return None, False
+                    return None, obs_m
                 st["m1_primed_at"], st["m1_primed_budget"] = time.time(), spawns_budget
                 if act in ("run_collect", "collect"):
                     st["m1_recent_bridge_outcomes"] = (list(st.get("m1_recent_bridge_outcomes") or []) + [True])[-8:]
                     cep, ldi = _reset_episode(st, from_cmd=True)
                     return (("bridge_run_collected" if act == "run_collect" else "bridge_collected", cep, ldi), True) if not tid else (_seen_add(st, f"post:{tid}") or ("bridge_run_collected" if act == "run_collect" else "bridge_collected", cep, ldi), True)
                 if act != "start":
-                    return None, False
+                    return None, obs_m
                 if st["bridge_status"] == "in_progress":
                     ch = bool(is_bg_s and not st["bridge_in_flight_bg"])
                     if ch:
                         st["bridge_in_flight_bg"], st["bridge_started_at"] = True, time.time()
-                    return (None, True) if (tid and not _seen_add(st, f"post:{tid}")) else (None, ch)
+                    return (None, True) if (tid and not _seen_add(st, f"post:{tid}")) else (None, ch or obs_m)
                 st.update(bridge_status="in_progress", bridge_started_at=time.time(), bridge_in_flight_bg=is_bg_s, pending_post_nudge=None, carryover_nudge_msg=None)
                 if tid:
                     _seen_add(st, f"post:{tid}")
@@ -2270,8 +2425,10 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
         if (obytes > 8192) if is_search else (obytes >= 8192):
             csoft, chard, added = int(cfg["cum_bytes_soft"]), int(cfg["cum_bytes_hard"]), (obytes if is_search else int(obytes * 0.5))
             def _update_search(st):
+                cwd_flushed[0] = True
+                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
                 if tid and f"post_search:{tid}" in st["seen_tool_ids"]:
-                    return None, False
+                    return None, obs_m
                 st["cum_read_bytes"] = nb = st["cum_read_bytes"] + added
                 if tid:
                     _seen_add(st, f"post_search:{tid}")
@@ -2292,16 +2449,19 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                 return None, True
             if (nr := _with_session_state(plat, payload, _update_search)):
                 return emit_nudge(nr[1], nr[2], "search_output_budget", nr[0])
+        _flush_cwd()
         return {}
     if tname in READ_TOOLS:
-        reqs, _ = _extract_read_requests_detailed(tname, args, _extract_payload_cwd(payload))
+        reqs, _ = _extract_read_requests_detailed(tname, args, base_cwd)
         if any((not r["is_outline"]) and _is_archive_result_path(r["norm_path"]) for r in reqs):
-            _with_session_state(plat, payload, lambda st: (False, False) if ((tid and f"post:{tid}" in st["seen_tool_ids"]) or (st["bridge_status"] != "in_progress" and not st["large_files"] and not st["large_file_ids"] and st["cum_read_lines"] <= 0)) else ((_reset_episode(st, from_cmd=False), _seen_add(st, f"post:{tid}") if tid else None), True))
+            _with_session_state(plat, payload, lambda st: (cwd_flushed.__setitem__(0, True), False)[1] if ((tid and f"post:{tid}" in st["seen_tool_ids"]) or (st["bridge_status"] != "in_progress" and not st["large_files"] and not st["large_file_ids"] and st["cum_read_lines"] <= 0)) else ((_apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd), _reset_episode(st, from_cmd=False), _seen_add(st, f"post:{tid}") if tid else None, cwd_flushed.__setitem__(0, True)), True))
+            _flush_cwd()
             return {}
         extra_wl = cfg["extra_whitelist_segments"]
         def _post_read_update(st):
+            cwd_flushed[0] = True
             ep, ldi = int(st["episode_id"]), (st["last_decision_id"] if isinstance(st["last_decision_id"], str) else None)
-            mod, nudge = False, None
+            mod, nudge = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd), None
             if st["bridge_status"] == "in_progress" and not st["override_local_only"] and not (tid and f"post_read:{tid}" in st["seen_tool_ids"]) and (not tid or f"pre_ip:{tid}" in st["seen_tool_ids"] or f"pre:{tid}:allow" not in st["seen_tool_ids"]):
                 if (vols := _compute_req_vols(reqs, st, extra_wl)):
                     frl = dict(st["file_read_lines"])
@@ -2328,31 +2488,68 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
             return nudge, mod
         if (c := _with_session_state(plat, payload, _post_read_update)):
             return emit_nudge(c[2], c[3], c[0], c[1])
+    _flush_cwd()
     return {}
 
+def _find_stop_session_payload(plat, payload):
+    sdir = _sessions_dir()
+    sp = _j(sdir, _session_key_filename(plat, payload))
+    if os.path.isfile(sp):
+        return payload, sp
+    if not isinstance(payload, dict) or _has_explicit_payload_cwd(payload):
+        return payload, None
+    cid = _s(os.environ.get("AGY_GUARD_ROOT_SESSION") or payload.get("conversationId") or payload.get("session_id"))
+    if not cid or not os.path.isdir(sdir):
+        return payload, None
+    safe_cid = re.sub(r"[^A-Za-z0-9_-]+", "_", cid).strip("_")[:32] or "default"
+    pfx = f"{plat}_{safe_cid}_"
+    best_m, best_p = -1.0, None
+    with contextlib.suppress(OSError), os.scandir(sdir) as it:
+        for e in it:
+            if e.name.endswith(".json") and e.name.startswith(pfx):
+                with contextlib.suppress(OSError):
+                    if (mt := e.stat().st_mtime) > best_m:
+                        best_m, best_p = mt, e.path
+    if not best_p:
+        return payload, None
+    with contextlib.suppress(Exception), open(best_p, "r", encoding="utf-8") as fh:
+        if isinstance(raw := json.load(fh), dict):
+            for c in (raw.get("last_cwd"), raw.get("last_git_cwd"), "/"):
+                if isinstance(c, str) and c.strip():
+                    cand = {**payload, "cwd": c.strip()}
+                    if _j(sdir, _session_key_filename(plat, cand)) == best_p:
+                        return cand, best_p
+    return payload, None
+
 def _handle_stop(plat, payload, mode):
-    if not os.path.isfile(_j(_sessions_dir(), _session_key_filename(plat, payload))):
-        ar, ep, lc = "not_applicable", None, 0
+    eff_payload, sp = _find_stop_session_payload(plat, payload)
+    if not sp:
+        ar, ep, lc, last_git_cwd, last_cwd = "not_applicable", None, 0, None, None
     else:
         def _inspect(st):
-            e, n = int(st["episode_id"]), len(st["large_files"])
+            e, n, lg, lc_d = int(st["episode_id"]), len(st["large_files"]), st.get("last_git_cwd"), st.get("last_cwd")
             if st["bridge_status"] == "in_progress":
                 if st["bridge_in_flight_bg"] and (sa := st["bridge_started_at"]) is not None and 0.0 <= (time.time() - float(sa)) <= _eff_bridge_ttl_s():
-                    return ("background_in_flight", e, n), False
-                return ("pack_or_relay_uncollected", e, n), bool(st.update(bridge_status="idle", bridge_started_at=None, bridge_in_flight_bg=False) or True)
+                    return ("background_in_flight", e, n, lg, lc_d), False
+                return ("pack_or_relay_uncollected", e, n, lg, lc_d), bool(st.update(bridge_status="idle", bridge_started_at=None, bridge_in_flight_bg=False) or True)
             if st["pending_collect_audit"]:
                 st["pending_collect_audit"] = False
-                return ("collected", e, n), True
-            return ("not_applicable", e, n), False
-        ar, ep, lc = _with_session_state(plat, payload, _inspect)
-    _emit("stop_audit", plat, mode, payload, episode_id=ep, audit_id=_uuid4_str(), result=ar, status=ar, large_files_count=lc)
+                return ("collected", e, n, lg, lc_d), True
+            return ("not_applicable", e, n, lg, lc_d), False
+        ar, ep, lc, last_git_cwd, last_cwd = _with_session_state(plat, eff_payload, _inspect)
+    _emit("stop_audit", plat, mode, eff_payload, episode_id=ep, audit_id=_uuid4_str(), result=ar, status=ar, large_files_count=lc)
     opts = _load_guard_config_options()
-    cwd = _extract_payload_cwd(payload)
+    cwd, has_exp = _extract_payload_cwd(payload), _has_explicit_payload_cwd(payload)
+    if not has_exp or not cwd or not _has_git_root(cwd):
+        if last_git_cwd and os.path.isdir(last_git_cwd) and _has_git_root(last_git_cwd):
+            cwd = last_git_cwd
+        elif (not has_exp or not cwd or not os.path.isdir(cwd)) and last_cwd and os.path.isdir(last_cwd):
+            cwd = last_cwd
     if opts.get("autopilot", True) and mode != "off":
         stop_dl = time.monotonic() + 1.2
-        _predigest_dirty_hot_files(plat, cwd, opts, payload, mode, deadline=stop_dl)
+        _predigest_dirty_hot_files(plat, cwd, opts, eff_payload, mode, deadline=stop_dl)
         if time.monotonic() < stop_dl:
-            _maybe_dispatch_stop_blind_audit(plat, cwd, opts, payload, mode, deadline=stop_dl)
+            _maybe_dispatch_stop_blind_audit(plat, cwd, opts, eff_payload, mode, deadline=stop_dl)
     return {}
 
 def evaluate_hook(platform: str, event: str | None, payload: dict) -> dict:
