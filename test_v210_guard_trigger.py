@@ -560,7 +560,7 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
             {"decision": "allow"},
         )
 
-        # 40 KiB search output -> 0.5x = 20 KiB (< 30 KiB soft limit); two calls reach >= 30 KiB soft limit -> soft_nudge
+        # 40 KiB search output -> 1.0x (>8 KiB SEARCH_TOOLS) crosses 30 KiB soft limit immediately -> soft_nudge
         big_out = "x" * (40 * 1024)
         res1 = agy_guard.evaluate_hook(
             "agy",
@@ -571,7 +571,7 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
                 "tool_response": {"output": big_out},
             },
         )
-        self.assertEqual(res1, {})
+        self.assertIn("injectSteps", res1)
         # Duplicate tool_id must not double-count
         agy_guard.evaluate_hook(
             "agy",
@@ -582,7 +582,7 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
                 "tool_response": {"output": big_out},
             },
         )
-        self.assertEqual(self._load_state("agy", "conv-search-budget")["cum_read_bytes"], 20 * 1024)
+        self.assertEqual(self._load_state("agy", "conv-search-budget")["cum_read_bytes"], 40 * 1024)
 
         res2 = agy_guard.evaluate_hook(
             "agy",
@@ -593,8 +593,8 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
                 "tool_response": {"output": big_out},
             },
         )
-        self.assertIn("injectSteps", res2)
-        self.assertEqual(self._load_state("agy", "conv-search-budget")["cum_read_bytes"], 40 * 1024)
+        self.assertEqual(res2, {})
+        self.assertEqual(self._load_state("agy", "conv-search-budget")["cum_read_bytes"], 60 * 1024)
 
     def test_existing_attached_bg_dispatch_and_engineering_model_config(self) -> None:
         cfg_dir = self.home_dir / ".config" / "agy-gemini-bridge"

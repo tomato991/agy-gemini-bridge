@@ -34,11 +34,31 @@
             "timeout": 3
           }
         ]
+      },
+      {
+        "matcher": "search_web",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/agy_guard.py --platform agy --event PreToolUse",
+            "timeout": 3
+          }
+        ]
       }
     ],
     "PostToolUse": [
       {
         "matcher": "run_command|read_file|mcp_agy-fast_fast_read_slices|call_mcp_tool|mcp_agy-gemini-bridge_bridge_run|mcp_agy-gemini-bridge_bridge_jobs",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/agy_guard.py --platform agy --event PostToolUse",
+            "timeout": 3
+          }
+        ]
+      },
+      {
+        "matcher": "search_web|mcp_agy-fast_fast_batch_search|grep_search",
         "hooks": [
           {
             "type": "command",
