@@ -20,7 +20,13 @@ def _resolve_run_source(args: Dict[str, Any], default: str) -> str:
     return default
 
 def _cap_mcp_wait_seconds(raw_timeout: Any) -> float:
-    req = float(raw_timeout or 120.0)
+    if raw_timeout is None or (isinstance(raw_timeout, str) and not raw_timeout.strip()):
+        req = 120.0
+    else:
+        try:
+            req = max(0.0, float(raw_timeout))
+        except (TypeError, ValueError):
+            req = 120.0
     raw_cap = os.environ.get("AGY_BRIDGE_MCP_WAIT_CAP_S", "").strip()
     if not raw_cap:
         ctx_env = (getattr(_DISPATCH_CTX, "current", None) or {}).get("env")

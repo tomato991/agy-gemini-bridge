@@ -63,7 +63,12 @@ _WISH_PATCH_DOC_RE = re.compile(
 _REPO_ROOT = Path(__file__).resolve().parent
 def guard_config_path() -> Path: return _home_dir() / ".config" / "agy-gemini-bridge" / "guard.json"
 def cache_root_dir() -> Path: return _home_dir() / ".cache" / "agy-guard"
-def jobs_dir() -> Path: return Path(d).expanduser().resolve() if (d := _s(os.environ.get("AGY_BRIDGE_JOBS_DIR"))) else cache_root_dir() / "jobs"
+def jobs_dir() -> Path:
+    if d := _s(os.environ.get("AGY_BRIDGE_JOBS_DIR")):
+        return Path(d).expanduser().resolve()
+    if cd := _s(os.environ.get("AGY_BRIDGE_CACHE_DIR")):
+        return Path(cd).expanduser().resolve() / "jobs"
+    return cache_root_dir() / "jobs"
 def _env_bool(name: str) -> Optional[bool]: return _env_flag(os.environ, name)
 def _clamp_int(raw: Any, *, minimum: int, maximum: int) -> Optional[int]: return _clamp(raw, int, minimum, maximum)
 def _clamp_float(raw: Any, *, minimum: float, maximum: float) -> Optional[float]: return _clamp(raw, float, minimum, maximum)
@@ -398,7 +403,8 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
                 if has_mut and htt not in ("research", "architecture", "blind-audit"): htt = "architecture" if repo_planning else "research"
                 hm, ht = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), str(thinking or eff_cfg.get("default_heavy_thinking") or "XHigh")
                 hpreset, hrsn = ("wish-audit" if htt == "blind-audit" else None), "heavy_explicit_files_predispatch"
-            return _plan(True, hrsn, files, "heavy_explicit", "web-gemini", "auto", hm, ht, htt, hpreset, compact, extra=mut_extra)
+            wp_extra = ({"read_only_scoped": True} if (is_wp and has_mut) else mut_extra)
+            return _plan(True, hrsn, files, "heavy_explicit", "web-gemini", "auto", hm, ht, htt, hpreset, compact, extra=wp_extra)
     if "heavy_explicit" in tiers and norm_tier == "heavy" and not files and not has_local and strong_research and 12 <= len(text) <= 12000:
         htt = str(task_type or ("architecture" if repo_planning else "research"))
         if has_mut and htt not in ("research", "architecture", "blind-audit"): htt = "architecture" if repo_planning else "research"

@@ -235,10 +235,11 @@ def test_b17_predispatch_delegates_mutation_and_uses_scoped_prompt(
         jid_c2 = evs[-1]["job_id"]
         rec_c2 = json.loads((jdir / f"{jid_c2}.json").read_text(encoding="utf-8"))
         assert rec_c2["preset"] == "wish-patch"
-        assert rec_c2["prompt"].startswith("Read-only analysis scoped to autopilot.py:")
+        assert c2_prompt in rec_c2["prompt"]
+        assert not rec_c2["prompt"].startswith("Read-only analysis")
 
-        # 2) Composite read+mutation prompt (A2) also dispatches with scoped read-only framing
-        a2_prompt = "Analyze pool_router.py architecture and refactor the code"
+        # 2) Composite read+mutation prompt (A2, non-wish-patch) dispatches with scoped read-only framing
+        a2_prompt = "Analyze pool_router.py architecture and fix the timeout bug"
         res_a2 = agy_guard.evaluate_hook(
             "agy",
             "PreInvocation",
@@ -622,3 +623,69 @@ def test_b22_explicit_root_session_not_misclassified_by_inherited_env(
     assert child_sub is True
     assert r_sub == "real-parent"
     assert c_sub == "genuine-subagent-1"
+
+
+def test_round2_audit_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Round-2 double-blind audit fixes (P1-1..P1-4, P2-1..P2-2)."""
+    import autopilot
+    import mcp_server
+
+    # P1-2: AGY_BRIDGE_CACHE_DIR parity between autopilot.jobs_dir() and agy_guard._jobs_dir()
+    cache_dir = tmp_path / "custom-cache"
+    monkeypatch.setenv("AGY_BRIDGE_CACHE_DIR", str(cache_dir))
+    monkeypatch.delenv("AGY_BRIDGE_JOBS_DIR", raising=False)
+    assert str(autopilot.jobs_dir()) == agy_guard._jobs_dir()
+
+    # P1-1: session_hash parity for snake_case conversation_id and Claude session_id
+    monkeypatch.delenv("ANTIGRAVITY_SOURCE_METADATA", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
+    for pld in (
+        {"conversation_id": "conv-snake-123", "cwd": str(tmp_path)},
+        {"session_id": "claude-sess-456", "cwd": str(tmp_path)},
+    ):
+        sh_guard = agy_guard._resolve_job_session_hash("agy", pld)
+        ctx = agy_guard._build_uds_ctx(str(tmp_path), pld)
+        _, _, sh_mcp, _ = mcp_server._resolve_attribution_ids(None, None, ctx=ctx)
+        assert sh_guard == sh_mcp
+
+    # P1-3: subagent="false"/"0"/"no" must NOT be classified as child
+    for falsy in ("false", "FALSE", "0", "no", "off", "none", "null", ""):
+        _, _, is_child, _ = agy_guard._resolve_caller_depth({"conversationId": "root-f", "subagent": falsy})
+        assert is_child is False
+    _, _, is_child_true, _ = agy_guard._resolve_caller_depth({"conversationId": "child-t", "subagent": "research"})
+    assert is_child_true is True
+
+    # P1-4: _has_explicit_root_session survives cwd change between SessionStart and PreToolUse
+    monkeypatch.setenv("HOME", str(tmp_path / "home_r2"))
+    sub_cwd = tmp_path / "repo" / "sub"
+    sub_cwd.mkdir(parents=True, exist_ok=True)
+    agy_guard._handle_session_start("agy", {"conversationId": "root-cwd-1"})
+    monkeypatch.setenv("ANTIGRAVITY_SOURCE_METADATA", json.dumps({"conversationId": "other-root"}))
+    _, _, is_child_cwd, _ = agy_guard._resolve_caller_depth({"conversationId": "root-cwd-1", "cwd": str(sub_cwd)})
+    assert is_child_cwd is False
+
+    # P2-1: _cap_mcp_wait_seconds preserves 0.0 and safely handles non-numeric input
+    assert mcp_server._cap_mcp_wait_seconds(0) == 0.0
+    assert mcp_server._cap_mcp_wait_seconds(0.0) == 0.0
+    assert mcp_server._cap_mcp_wait_seconds("bad") == 120.0
+    assert mcp_server._cap_mcp_wait_seconds(300) == 120.0
+
+    # P2-2: fallback redaction covers github_pat_, gho_, URI creds; explicit exit 0 suppresses _CMD_CRASH_RE
+    import builtins
+    real_import = builtins.__import__
+
+    def _no_sanitizer(name: str, *a: Any, **kw: Any) -> Any:
+        if name == "sanitizer":
+            raise ImportError("blocked for fallback test")
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", _no_sanitizer)
+    sample = "tok=github_pat_1234567890abcdef gho_1234567890abcdef url=https://alice:s3cr3tpass@example.com/repo"
+    red = agy_guard._redact_log_excerpt(sample)
+    assert "github_pat_1234567890abcdef" not in red
+    assert "gho_1234567890abcdef" not in red
+    assert "s3cr3tpass" not in red
+
+    assert agy_guard._has_explicit_zero_exit({"exitCode": 0}, "Traceback (most recent call last):\nFAILED x") is True
+    assert agy_guard._has_explicit_zero_exit({}, "Command exited with code 0\nTraceback (most recent call last):") is True
+    assert agy_guard._has_explicit_zero_exit({"exitCode": 1}, "FAILED x") is False

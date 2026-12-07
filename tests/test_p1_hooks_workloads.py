@@ -401,7 +401,7 @@ def test_c3_stop_blind_audit_diff_threshold_dedup_cooldown_and_carryover(p1_env:
         # Large diff (>=150 lines) triggers async blind-audit once
         _write_lines(tracked, 220, prefix="big_edit")
         agy_guard.evaluate_hook("agy", "Stop", conv)
-        frames = srv.wait_for(1, timeout=1.0)
+        frames = srv.wait_for(2, timeout=1.5)
         audit_frames = [f for f in frames if f.get("control") == "bridge_ask"]
         assert len(audit_frames) == 1
         params = audit_frames[0]["params"]

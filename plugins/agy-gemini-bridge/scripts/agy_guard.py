@@ -598,7 +598,7 @@ def _handle_session_start(plat, payload=None, *, opts=None, mode=None):
         pcid = _s(payload.get("conversationId") or payload.get("session_id") or payload.get("conversation_id"))
         prcid = _s(payload.get("rootConversationId") or payload.get("root_conversation_id"))
         pparent = _s(payload.get("parentConversationId") or payload.get("parent_conversation_id") or payload.get("parentSessionId") or payload.get("parent_session_id"))
-        sub_flag = payload.get("subagent") in (True, 1, "1", "true", "yes") or payload.get("isSubagent") in (True, 1, "1", "true", "yes") or payload.get("is_subagent") in (True, 1, "1", "true", "yes") or (isinstance(payload.get("subagent"), (str, dict)) and bool(payload.get("subagent")))
+        sub_flag = _is_subagent_payload_flag(payload)
         atype = _s(payload.get("agentType") or payload.get("agent_type")).lower()
         is_child_atype = bool(atype and atype not in ("main", "root", "coordinator", "primary", "default"))
         mcid = parse_antigravity_source_metadata().get("conversation_id")
@@ -1344,8 +1344,11 @@ def _resolve_hot_mcp_sock():
 
 def _build_uds_ctx(cwd, payload):
     env_ctx = {k: os.environ[k] for k in ("ANTIGRAVITY_SOURCE_METADATA", "ANTIGRAVITY_CONVERSATION_ID", "HOME", "AGY_BRIDGE_ROOT", "AGY_GEMINI_BRIDGE_ROOT", "AGY_BRIDGE_JOBS_DIR", "AGY_BRIDGE_CACHE_DIR") if k in os.environ}
-    if "ANTIGRAVITY_SOURCE_METADATA" not in env_ctx and isinstance(payload, dict) and (payload.get("conversationId") or payload.get("rootConversationId")):
-        env_ctx["ANTIGRAVITY_SOURCE_METADATA"] = json.dumps({k: v for k, v in (("conversationId", payload.get("conversationId")), ("rootConversationId", payload.get("rootConversationId"))) if v})
+    if "ANTIGRAVITY_SOURCE_METADATA" not in env_ctx and isinstance(payload, dict):
+        cid = _s(payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id"))
+        rcid = _s(payload.get("rootConversationId") or payload.get("root_conversation_id"))
+        if cid or rcid:
+            env_ctx["ANTIGRAVITY_SOURCE_METADATA"] = json.dumps({k: v for k, v in (("conversationId", cid), ("rootConversationId", rcid)) if v})
     return {"cwd": cwd, "env": env_ctx, "caller_agy_pid": os.getppid()}
 
 def _fire_and_forget_uds_frames(frames, sock_path="", timeout=0.015):
@@ -1774,6 +1777,19 @@ def _resolve_session_map_parent(pcid):
                         return par
     return None
 
+def _is_subagent_payload_flag(p):
+    if not isinstance(p, dict):
+        return False
+    for k in ("subagent", "isSubagent", "is_subagent"):
+        v = p.get(k)
+        if v is True or (isinstance(v, int) and not isinstance(v, bool) and v == 1):
+            return True
+        if isinstance(v, str) and v.strip().lower() not in ("", "0", "false", "no", "off", "none", "null"):
+            return True
+        if isinstance(v, dict) and bool(v):
+            return True
+    return False
+
 def _has_explicit_root_session(pcid, payload):
     if not pcid or not os.path.isdir(sdir := _sessions_dir()):
         return False
@@ -1784,16 +1800,15 @@ def _has_explicit_root_session(pcid, payload):
             with contextlib.suppress(Exception), open(sp, "r", encoding="utf-8") as fh:
                 if isinstance(d := json.load(fh), dict) and d.get("explicit_root") is True:
                     return True
-    if "cwd" not in p and "workspacePaths" not in p:
-        cid_key = _s(os.environ.get("AGY_GUARD_ROOT_SESSION") or pcid)
-        safe_cid = re.sub(r"[^A-Za-z0-9_-]+", "_", cid_key).strip("_")[:32] or "default"
-        pfxs = (f"agy_{safe_cid}_", f"claude_{safe_cid}_")
-        with contextlib.suppress(OSError), os.scandir(sdir) as it:
-            for e in it:
-                if e.name.endswith(".json") and e.name.startswith(pfxs):
-                    with contextlib.suppress(Exception), open(e.path, "r", encoding="utf-8") as fh:
-                        if isinstance(d := json.load(fh), dict) and d.get("explicit_root") is True:
-                            return True
+    cid_key = _s(os.environ.get("AGY_GUARD_ROOT_SESSION") or pcid)
+    safe_cid = re.sub(r"[^A-Za-z0-9_-]+", "_", cid_key).strip("_")[:32] or "default"
+    pfxs = (f"agy_{safe_cid}_", f"claude_{safe_cid}_")
+    with contextlib.suppress(OSError), os.scandir(sdir) as it:
+        for e in it:
+            if e.name.endswith(".json") and e.name.startswith(pfxs):
+                with contextlib.suppress(Exception), open(e.path, "r", encoding="utf-8") as fh:
+                    if isinstance(d := json.load(fh), dict) and d.get("explicit_root") is True:
+                        return True
     return False
 
 def _resolve_caller_depth(payload):
@@ -1801,7 +1816,7 @@ def _resolve_caller_depth(payload):
     pcid = _s(p.get("conversationId") or p.get("session_id") or p.get("conversation_id"))
     prcid = _s(p.get("rootConversationId") or p.get("root_conversation_id"))
     pparent = _s(p.get("parentConversationId") or p.get("parent_conversation_id") or p.get("parentSessionId") or p.get("parent_session_id"))
-    sub_flag = p.get("subagent") in (True, 1, "1", "true", "yes") or p.get("isSubagent") in (True, 1, "1", "true", "yes") or p.get("is_subagent") in (True, 1, "1", "true", "yes") or (isinstance(p.get("subagent"), (str, dict)) and bool(p.get("subagent")))
+    sub_flag = _is_subagent_payload_flag(p)
     atype = _s(p.get("agentType") or p.get("agent_type")).lower()
     is_child_atype = bool(atype and atype not in ("main", "root", "coordinator", "primary", "default"))
     meta = parse_antigravity_source_metadata()
@@ -2146,8 +2161,19 @@ def _redact_log_excerpt(text):
     if cur is None:
         cur = re.sub(r"-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----.*?-----END [A-Z0-9 ]{0,64}PRIVATE KEY-----", "[REDACTED_PRIVATE_KEY]", text, flags=re.S)
         cur = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1[REDACTED_BEARER_TOKEN]", cur)
-        cur = re.sub(r"\b(?:sk-|ghp_|AIza|AKIA)[A-Za-z0-9._-]{8,}", "[REDACTED_TOKEN]", cur)
+        cur = re.sub(r"(://)[^/\s:@]+:[^/\s@]+@", r"\1[REDACTED_CREDS]@", cur)
+        cur = re.sub(r"\b(?:sk-|github_pat_|gh[pours]_|AIza|AKIA)[A-Za-z0-9._-]{8,}", "[REDACTED_TOKEN]", cur)
     return re.sub(r"\bglpat-[A-Za-z0-9._-]{8,}", "[REDACTED_GITLAB_TOKEN]", cur)
+
+def _has_explicit_zero_exit(payload, raw_out):
+    if isinstance(payload, dict):
+        dicts = [payload] + [v for k in ("tool_response", "toolResponse", "result", "response") if isinstance(v := payload.get(k), dict)]
+        for d in dicts:
+            for k in ("exitCode", "exit_code", "returncode", "return_code"):
+                v = d.get(k)
+                if isinstance(v, int) and not isinstance(v, bool):
+                    return v == 0
+    return bool(re.search(r"(?:^|\n)Command exited with code 0\b", raw_out or ""))
 
 def _handle_post_tool_use(plat, payload, mode, *, opts=None):
     tname, args = _extract_tool_call(payload)
@@ -2162,7 +2188,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
         texts, _ = _gather_texts_dicts(payload)
         raw_out = "\n".join(texts)
         obytes = len(raw_out.encode("utf-8", errors="ignore"))
-        cmd_failed = (not _post_tool_succeeded(payload, via_mcp=False)) or bool(_CMD_CRASH_RE.search(raw_out))
+        cmd_failed = (not _post_tool_succeeded(payload, via_mcp=False)) or ((not _has_explicit_zero_exit(payload, raw_out)) and bool(_CMD_CRASH_RE.search(raw_out)))
         if obytes > 4096 and cmd_failed:
             log_sha = _sha256_short(raw_out, 16)
             def _update_log(st):
