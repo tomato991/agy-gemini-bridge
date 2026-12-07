@@ -67,6 +67,8 @@ class GuardV210BaseTestCase(unittest.TestCase):
             "AGY_DISABLE_BRIDGE_GUARD_HOOK",
             "AGY_BRIDGE_INTERNAL_CALL",
             "AGY_CICD_WATCHDOG_ACTIVE",
+            "ANTIGRAVITY_SOURCE_METADATA",
+            "ANTIGRAVITY_CONVERSATION_ID",
         ):
             os.environ.pop(k, None)
 
@@ -512,10 +514,9 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
         self.assertNotIn("or probe with quick_outline + <=150-line slices", msg)
         self.assertNotIn("Probe structure first with quick_outline", msg)
 
-        # File 1 allow, File 2 soft nudge, File 3 hard deny
+        # File 1 allow + soft nudge, File 2 hard deny
         f1 = _write_lines_file(self.work_dir / "hy1.py", 330)
         f2 = _write_lines_file(self.work_dir / "hy2.py", 330)
-        f3 = _write_lines_file(self.work_dir / "hy3.py", 330)
         self.assertEqual(
             agy_guard.evaluate_hook(
                 "agy",
@@ -524,26 +525,18 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
             ),
             {"decision": "allow"},
         )
-        self.assertEqual(
-            agy_guard.evaluate_hook(
-                "agy",
-                "PreToolUse",
-                {**conv, "toolCall": {"id": "h2", "name": "read_file", "args": {"Path": str(f2)}}},
-            ),
-            {"decision": "allow"},
-        )
-        post2 = agy_guard.evaluate_hook(
+        post1 = agy_guard.evaluate_hook(
             "agy",
             "PostToolUse",
-            {**conv, "toolCall": {"id": "h2", "name": "read_file", "args": {"Path": str(f2)}}},
+            {**conv, "toolCall": {"id": "h1", "name": "read_file", "args": {"Path": str(f1)}}},
         )
-        self.assertIn("injectSteps", post2)
-        pre3 = agy_guard.evaluate_hook(
+        self.assertIn("injectSteps", post1)
+        pre2 = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
-            {**conv, "toolCall": {"id": "h3", "name": "read_file", "args": {"Path": str(f3)}}},
+            {**conv, "toolCall": {"id": "h2", "name": "read_file", "args": {"Path": str(f2)}}},
         )
-        self.assertEqual(pre3.get("decision"), "deny")
+        self.assertEqual(pre2.get("decision"), "deny")
 
     def test_search_and_bash_large_output_soft_budget(self) -> None:
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "hybrid"
@@ -567,8 +560,8 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
             {"decision": "allow"},
         )
 
-        # 70 KiB search output -> 0.5x = 35 KiB; two calls reach >= 60 KiB soft limit -> soft_nudge
-        big_out = "x" * (70 * 1024)
+        # 40 KiB search output -> 0.5x = 20 KiB (< 30 KiB soft limit); two calls reach >= 30 KiB soft limit -> soft_nudge
+        big_out = "x" * (40 * 1024)
         res1 = agy_guard.evaluate_hook(
             "agy",
             "PostToolUse",
@@ -589,7 +582,7 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
                 "tool_response": {"output": big_out},
             },
         )
-        self.assertEqual(self._load_state("agy", "conv-search-budget")["cum_read_bytes"], 35 * 1024)
+        self.assertEqual(self._load_state("agy", "conv-search-budget")["cum_read_bytes"], 20 * 1024)
 
         res2 = agy_guard.evaluate_hook(
             "agy",
@@ -601,7 +594,7 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
             },
         )
         self.assertIn("injectSteps", res2)
-        self.assertEqual(self._load_state("agy", "conv-search-budget")["cum_read_bytes"], 70 * 1024)
+        self.assertEqual(self._load_state("agy", "conv-search-budget")["cum_read_bytes"], 40 * 1024)
 
     def test_existing_attached_bg_dispatch_and_engineering_model_config(self) -> None:
         cfg_dir = self.home_dir / ".config" / "agy-gemini-bridge"

@@ -157,12 +157,10 @@ def test_gate1_b8_error_reset_zero_leaked_reads(isolated_env: Dict[str, Path], m
 
     f1 = _write_py(repo / "f1.py", 350)
     f2 = _write_py(repo / "f2.py", 350)
-    f3 = _write_py(repo / "f3.py", 350)
     assert _pre_read(f1, repo, cid=cid, rcid=cid, tid="r1")["decision"] == "allow"
-    assert _pre_read(f2, repo, cid=cid, rcid=cid, tid="r2")["decision"] == "allow"
 
     _post_bridge(repo, cid=cid, rcid=cid, tid="br-start", ok=True, bg=True)
-    assert _pre_read(f3, repo, cid=cid, rcid=cid, tid="r3")["decision"] == "allow"
+    assert _pre_read(f2, repo, cid=cid, rcid=cid, tid="r3")["decision"] == "allow"
 
     _post_bridge(repo, cid=cid, rcid=cid, tid="br-err", ok=False, bg=True, err_text="timeout_waiting_for_gemini_ready")
     sfiles = _session_files(cdir)
@@ -172,7 +170,7 @@ def test_gate1_b8_error_reset_zero_leaked_reads(isolated_env: Dict[str, Path], m
     assert st["bridge_started_at"] is None
     assert st["bridge_in_flight_bg"] is False
     assert any(ev.get("event") == "b8_stale_reset" and ev.get("status") == "error_reset" for ev in _read_funnel(tdir))
-    assert _pre_read(f3, repo, cid=cid, rcid=cid, tid="r4")["decision"] == "deny"
+    assert _pre_read(f2, repo, cid=cid, rcid=cid, tid="r4")["decision"] == "deny"
 
 
 def test_gate1_b8_stale_91s_ttl_expired_and_negative_clock_jump(isolated_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,9 +178,8 @@ def test_gate1_b8_stale_91s_ttl_expired_and_negative_clock_jump(isolated_env: Di
     cid = "coord-b8-ttl"
     _set_meta(monkeypatch, cid, cid)
 
-    files = [_write_py(repo / f"ttl_{i}.py", 350) for i in range(4)]
+    files = [_write_py(repo / f"ttl_{i}.py", 350) for i in range(3)]
     assert _pre_read(files[0], repo, cid=cid, rcid=cid, tid="t1")["decision"] == "allow"
-    assert _pre_read(files[1], repo, cid=cid, rcid=cid, tid="t2")["decision"] == "allow"
 
     sfiles = _session_files(cdir)
     assert len(sfiles) == 1
@@ -191,7 +188,7 @@ def test_gate1_b8_stale_91s_ttl_expired_and_negative_clock_jump(isolated_env: Di
     st = json.loads(sfiles[0].read_text(encoding="utf-8"))
     st.update(bridge_status="in_progress", bridge_started_at=time.time() - 91.0, bridge_in_flight_bg=True)
     sfiles[0].write_text(json.dumps(st), encoding="utf-8")
-    assert _pre_read(files[2], repo, cid=cid, rcid=cid, tid="t3")["decision"] == "deny"
+    assert _pre_read(files[1], repo, cid=cid, rcid=cid, tid="t3")["decision"] == "deny"
     st_after = json.loads(sfiles[0].read_text(encoding="utf-8"))
     assert st_after["bridge_status"] == "idle"
     assert any(ev.get("event") == "b8_stale_reset" and ev.get("status") == "ttl_expired" for ev in _read_funnel(tdir))
@@ -199,7 +196,7 @@ def test_gate1_b8_stale_91s_ttl_expired_and_negative_clock_jump(isolated_env: Di
     # Negative clock jump: bridge_started_at = now + 120s -> clamped safely, no infinite lock
     st_after.update(bridge_status="in_progress", bridge_started_at=time.time() + 120.0, bridge_in_flight_bg=True)
     sfiles[0].write_text(json.dumps(st_after), encoding="utf-8")
-    assert _pre_read(files[3], repo, cid=cid, rcid=cid, tid="t4")["decision"] == "deny"
+    assert _pre_read(files[2], repo, cid=cid, rcid=cid, tid="t4")["decision"] == "deny"
     assert json.loads(sfiles[0].read_text(encoding="utf-8"))["bridge_status"] == "idle"
 
 
@@ -238,33 +235,35 @@ def test_gate1_m1_failopen_retry_and_write_role_guards(isolated_env: Dict[str, P
 def test_gate1_m1_attempt_priming_and_circuit_breaker_threshold(isolated_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
     repo, tdir, cdir = isolated_env["repo"], isolated_env["telemetry"], isolated_env["cache"]
 
-    # Attempt-based priming: failed bridge_run still grants m1_primed_budget
+    # Failed bridge_run does NOT grant m1_primed_budget; successful bridge_run primes budget=2
     cid_prime = "coord-m1-prime"
     _set_meta(monkeypatch, cid_prime, cid_prime)
     _post_bridge(repo, cid=cid_prime, rcid=cid_prime, tid="bp-err", ok=False, err_text="timeout_waiting_for_gemini_ready")
+    assert json.loads(_session_files(cdir)[0].read_text(encoding="utf-8"))["m1_primed_budget"] == 0
+    assert _swarm_add(repo, "audit-sec", "Audit security boundaries of foo.py", cid=cid_prime, tid="p-err")["decision"] == "deny"
+    _post_bridge(repo, cid=cid_prime, rcid=cid_prime, tid="bp-ok", ok=True)
     p1 = _swarm_add(repo, "audit-sec", "Audit security boundaries of foo.py", cid=cid_prime, tid="p-1")
     assert p1["decision"] == "allow"
     assert not any(ev.get("event") == "m1_failopen_retry" for ev in _read_funnel(tdir))
-    assert json.loads(_session_files(cdir)[0].read_text(encoding="utf-8"))["m1_primed_budget"] == 3
+    assert json.loads(_session_files(cdir)[0].read_text(encoding="utf-8"))["m1_primed_budget"] == 1
 
-    # Circuit breaker: 4 outcomes (<5) do NOT trip once 4 primed spawns are spent; 5th outcome (>40% fail) trips
+    # Circuit breaker: 4 outcomes (<5) do NOT trip once 2 primed spawns are spent; 5th outcome (>40% fail) trips
     cid_cb = "coord-m1-cb"
     _set_meta(monkeypatch, cid_cb, cid_cb)
     before_cb = set(_session_files(cdir))
     for idx, ok in enumerate((False, False, True, True)):
         _post_bridge(repo, cid=cid_cb, rcid=cid_cb, tid=f"cb-br-{idx}", ok=ok)
-    for idx in range(4):
+    for idx in range(2):
         assert _swarm_add(repo, f"thinker-{idx}", "Analyze foo.py", cid=cid_cb, tid=f"cb-sp-{idx}")["decision"] == "allow"
     # Budget now exhausted and len(outcomes)==4 < 5 -> denies next unprimed role
     assert _swarm_add(repo, "review-a", "Review foo.py", cid=cid_cb, tid="cb-deny-4")["decision"] == "deny"
 
-    # One more failed bridge_run -> 5 outcomes (3/5 = 60% > 40%) -> auto-downgrades M1 to allow
+    # One more failed bridge_run -> 5 outcomes (3/5 = 60% > 40%) -> auto-downgrades M1 to allow (error does not prime)
     _post_bridge(repo, cid=cid_cb, rcid=cid_cb, tid="cb-br-4", ok=False, err_text="timeout_waiting_for_gemini_ready")
-    # Exhaust/skip budget check: circuit breaker runs before m1_primed_budget and leaves m1_primed_budget untouched at 4
     assert _swarm_add(repo, "review-b", "Review foo.py", cid=cid_cb, tid="cb-allow-5")["decision"] == "allow"
     cb_files = set(_session_files(cdir)) - before_cb
     assert len(cb_files) == 1
-    assert json.loads(next(iter(cb_files)).read_text(encoding="utf-8"))["m1_primed_budget"] == 4
+    assert json.loads(next(iter(cb_files)).read_text(encoding="utf-8"))["m1_primed_budget"] == 0
 
 
 def test_gate1_m1_invoke_subagent_research_vs_flash(isolated_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
