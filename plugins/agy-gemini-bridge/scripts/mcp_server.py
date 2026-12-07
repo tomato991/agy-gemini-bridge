@@ -498,7 +498,7 @@ def _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schem
                         if (raw_txt.count("\n") + 1) <= 2500 or len(raw_txt) <= 24576:
                             ep = str(cfg.get("local_llm_url") or "http://127.0.0.1:11435").strip() or "http://127.0.0.1:11435"
                             t0 = time.monotonic()
-                            loc_md = pool_router.generate_local_4b_digest(rp0, raw_txt, endpoint=ep, timeout_s=float(params.get("timeout_seconds") or 15.0), model=_s(params, "model") or None, cfg=cfg)
+                            loc_md = pool_router.generate_local_4b_digest(rp0, raw_txt, endpoint=ep, timeout_s=float(params.get("timeout_seconds") or 45.0), model=_s(params, "model") or None, cfg=cfg)
                             if loc_md:
                                 md_p = pool_router.write_file_digest(key, loc_md, meta={"files": rels, "schema_ver": schema_ver, "tier": "tier1_4b", "channel": "local-llm", "source": src or "m2_hook"}, root=b_root)
                                 md_p and rcid and rels and pool_router.update_swarm_digest_index(rcid, rels, rel_p, root=b_root)
