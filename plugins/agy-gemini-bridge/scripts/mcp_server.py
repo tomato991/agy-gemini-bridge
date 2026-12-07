@@ -1,79 +1,100 @@
 #!/usr/bin/env python3
-"""Zero-dependency Python 3 stdio MCP server for agy-gemini-bridge (v3.2.0).
-
-Exposes 4 eager tools (autopilot, run, jobs, usage) over NDJSON and
-Content-Length JSON-RPC 2.0 stdio with isolated library stdout.
-"""
+"""Zero-dependency Python 3 stdio/UDS MCP server for agy-gemini-bridge (v3.2.0)."""
 from __future__ import annotations
-
-import argparse
-import contextlib
-import difflib
-import inspect
-import io
-import json
-import os
-import re
-import sys
-import threading
-import time
+import argparse, contextlib, difflib, hashlib, inspect, io, json, os, re, sys, threading, time
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Dict, Optional, Tuple
 
 SERVER_NAME = "agy-gemini-bridge"
 SERVER_VERSION = "3.2.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"})
 MAX_FRAME_BYTES, _PROC_ROOT, _UNSET = 16 * 1024 * 1024, "/proc", object()
-_VALID_PRESETS = frozenset({"wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress"})
+_VALID_PRESETS = ("wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress")
 
-
-def _resolve_repo_root() -> Path:
-    here = Path(__file__).resolve()
-    if len(here.parents) >= 4 and (here.parents[3] / "autopilot.py").is_file():
-        return here.parents[3]
-    return Path(os.path.expanduser("~/.local/share/agy-gemini-bridge")).resolve()
-
-
-_REPO_ROOT = _resolve_repo_root()
+_here = Path(__file__).resolve()
+_REPO_ROOT = _here.parents[3] if len(_here.parents) >= 4 and (_here.parents[3] / "autopilot.py").is_file() else Path(os.path.expanduser("~/.local/share/agy-gemini-bridge")).resolve()
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from _bridge_util import _is_flock_held, make_ancestor_resolver as _make_ancestor_resolver, resolve_bridge_root, uuid4_hex  # noqa: E402
+from _bridge_util import _is_flock_held, make_ancestor_resolver as _make_ancestor_resolver, parse_antigravity_source_metadata, proc_start_ticks, resolve_bridge_root, uuid4_hex  # noqa: E402
 
 _resolve_agy_ancestor_identity = _make_ancestor_resolver(lambda: _PROC_ROOT)
 _DISPATCH_CTX, _ENV_MUTATE_LOCK = threading.local(), threading.RLock()
+_INFLIGHT_LOCK, _INFLIGHT = threading.Lock(), {}
+_STDOUT_STATE = {"lock": threading.Lock(), "count": 0, "orig": None, "tl": threading.local()}
+_s = lambda d, k, df="": str(d.get(k) or df).strip()
 
-
-def _guard_cache_root() -> Path:
-    override = str(os.environ.get("AGY_GUARD_CACHE_DIR") or "").strip()
-    return Path(os.path.expanduser(override)) if override else Path(os.path.expanduser("~")) / ".cache" / "agy-guard"
-
-def _resolve_attribution_ids(explicit_trigger_id: Optional[str], explicit_decision_id: Optional[str]) -> Tuple[str, str, Optional[str], str]:
-    """Resolve (trigger_id, decision_id, session_hash, offload_id) without cross-talk."""
-    trigger_id = str(explicit_trigger_id or "").strip() or None
-    decision_id = str(explicit_decision_id or "").strip() or None
-    session_hash, offload_id = None, uuid4_hex()[:16]
-    agy_pid, starttime, proc_conv_id = _resolve_agy_ancestor_identity()
-    safe_start = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(starttime or "noproc")) or "noproc"
-    smap_path = _guard_cache_root() / "session_map" / f"{int(agy_pid)}_{safe_start}.json"
-    with contextlib.suppress(Exception):
-        smap = json.loads(smap_path.read_text(encoding="utf-8")) if smap_path.is_file() else None
-        if isinstance(smap, dict):
-            raw_sh = str(smap.get("session_hash") or "").strip()
-            if raw_sh:
-                session_hash, trigger_id = raw_sh, trigger_id or f"agent:{raw_sh[:12]}"
-            if decision_id is None:
-                updated_ts = float(smap.get("updated_ts") or 0.0) if smap.get("updated_ts") is not None else 0.0
-                if updated_ts > 0.0 and (time.time() - updated_ts) <= 300.0:
-                    decision_id = str(smap.get("latest_decision_id") or "").strip() or None
-    if trigger_id is None and (conv := proc_conv_id or str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()):
-        trigger_id = f"agent:{conv[:8]}"
-    return trigger_id or "agent-unknown", decision_id or uuid4_hex()[:16], session_hash, offload_id
+class _TLStdout:
+    def __init__(self, orig, tl):
+        self._orig, self._tl = orig, tl
+    def write(self, s):
+        return (getattr(self._tl, "sink", None) or self._orig).write(s)
+    def flush(self):
+        (getattr(self._tl, "sink", None) or self._orig).flush()
+    def __getattr__(self, n):
+        return getattr(getattr(self._tl, "sink", None) or self._orig, n)
 
 @contextlib.contextmanager
-def _scoped_env(updates: Dict[str, Optional[str]]) -> Iterator[None]:
-    """Temporarily apply non-empty env overrides and restore previous os.environ."""
+def _isolate_stdout():
+    st = _STDOUT_STATE
+    with st["lock"]:
+        if st["count"] == 0:
+            st["orig"] = sys.stdout
+            sys.stdout = _TLStdout(st["orig"], st["tl"])
+        st["count"] += 1
+    st["tl"].sink = io.StringIO()
+    try:
+        yield
+    finally:
+        st["tl"].sink = None
+        with st["lock"]:
+            st["count"] -= 1
+            if st["count"] == 0:
+                sys.stdout, st["orig"] = st["orig"], None
+
+def _guard_cache_root():
+    return Path(os.path.expanduser(ov)) if (ov := str(os.environ.get("AGY_GUARD_CACHE_DIR") or "").strip()) else Path(os.path.expanduser("~")) / ".cache" / "agy-guard"
+
+def _apply_smap(pid, st, trig, dec, sh):
+    sdir = _guard_cache_root() / "session_map"
+    with contextlib.suppress(Exception):
+        sst = re.sub(r"[^A-Za-z0-9_.-]+", "_", str((proc_start_ticks(pid) if st is None else st) or "noproc")) or "noproc"
+        cand = sdir / f"{int(pid)}_{sst}.json"
+        if not cand.is_file() and sst == "noproc" and sdir.is_dir():
+            cand = next(iter(sorted(sdir.glob(f"{int(pid)}_*.json"))), cand)
+        if cand.is_file() and isinstance(sm := json.loads(cand.read_text(encoding="utf-8")), dict):
+            if rsh := _s(sm, "session_hash"):
+                sh, trig = sh or rsh, trig or f"agent:{rsh[:12]}"
+            if dec is None and float(sm.get("updated_ts") or 0) > 0 and (time.time() - float(sm["updated_ts"])) <= 300.0:
+                dec = _s(sm, "latest_decision_id") or None
+    return trig, dec, sh
+
+def _resolve_caller_meta(ctx):
+    env = ctx.get("env") if (isinstance(ctx, dict) and isinstance(ctx.get("env"), dict)) else {}
+    meta = parse_antigravity_source_metadata(env) if env else {"conversation_id": None, "root_conversation_id": None, "caller_kind": "unknown"}
+    cid, rcid = meta.get("conversation_id"), meta.get("root_conversation_id")
+    return {"conversation_id": cid, "root_conversation_id": rcid, "caller_kind": "swarm_worker" if meta.get("is_child") else ("coordinator" if meta.get("caller_kind") == "root" else meta.get("caller_kind")), "root_session_hash": hashlib.sha256(rcid.encode()).hexdigest()[:16] if rcid else None}
+
+def _resolve_attribution_ids(explicit_trigger_id: Optional[str], explicit_decision_id: Optional[str], ctx: Optional[Dict[str, Any]] = None) -> Tuple[str, str, Optional[str], str]:
+    trig, dec, sh, off = str(explicit_trigger_id or "").strip() or None, str(explicit_decision_id or "").strip() or None, None, uuid4_hex()[:16]
+    if isinstance(ctx, dict) and ctx:
+        cenv = ctx.get("env") if isinstance(ctx.get("env"), dict) else {}
+        if cenv.get("ANTIGRAVITY_SOURCE_METADATA") and (cid := parse_antigravity_source_metadata(cenv).get("conversation_id")):
+            trig, sh = trig or f"agent:{cid[:8]}", hashlib.sha256(cid.encode()).hexdigest()[:16]
+        if not trig and (cid2 := str(cenv.get("ANTIGRAVITY_CONVERSATION_ID") or ctx.get("session_id") or "").strip()):
+            trig, sh = f"agent:{cid2[:8]}", sh or hashlib.sha256(cid2.encode()).hexdigest()[:16]
+        if cpid := ctx.get("caller_agy_pid"):
+            trig, dec, sh = _apply_smap(cpid, None, trig, dec, sh)
+        return trig or "agent-unknown", dec or uuid4_hex()[:16], sh, off
+    apid, st, pconv = _resolve_agy_ancestor_identity()
+    trig, dec, sh = _apply_smap(apid, st, trig, dec, sh)
+    if trig is None and (conv := pconv or str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()):
+        trig = f"agent:{conv[:8]}"
+    return trig or "agent-unknown", dec or uuid4_hex()[:16], sh, off
+
+@contextlib.contextmanager
+def _scoped_env(updates):
     sentinel, saved = object(), {}
     with _ENV_MUTATE_LOCK:
         try:
@@ -86,703 +107,500 @@ def _scoped_env(updates: Dict[str, Optional[str]]) -> Iterator[None]:
                 os.environ.pop(k, None) if prev is sentinel else os.environ.__setitem__(k, prev)
 
 @contextlib.contextmanager
-def _scoped_ctx_env(ctx: Optional[Dict[str, Any]]) -> Iterator[None]:
-    raw_env = ctx.get("env") if isinstance(ctx, dict) else None
-    diff = {k: v for k, v in raw_env.items() if isinstance(k, str) and isinstance(v, str) and v and os.environ.get(k) != v} if isinstance(raw_env, dict) else {}
+def _scoped_ctx_env(ctx):
+    raw = ctx.get("env") if isinstance(ctx, dict) else None
+    diff = {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v and os.environ.get(k) != v} if isinstance(raw, dict) else {}
     with (_scoped_env(diff) if diff else contextlib.nullcontext()):
         yield
 
-def _call_with_supported_kwargs(fn: Any, base_kwargs: Dict[str, Any], extra_kwargs: Dict[str, Any]) -> Any:
-    """Invoke fn passing extra_kwargs only for parameters accepted by signature."""
-    call_kwargs = dict(base_kwargs)
+def _call_supported(fn, base, extra):
+    kw = dict(base)
     with contextlib.suppress(TypeError, ValueError):
-        params = inspect.signature(fn).parameters
-        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        for key, val in extra_kwargs.items():
-            if val is not None and (has_varkw or key in params):
-                call_kwargs[key] = val
-    return fn(**call_kwargs)
+        ps = inspect.signature(fn).parameters
+        vk = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values())
+        kw.update({k: v for k, v in extra.items() if v is not None and (vk or k in ps)})
+    return fn(**kw)
 
-def _is_bridge_cmd_run_monkeypatched(bridge_mod: Any) -> bool:
-    fn = getattr(bridge_mod, "cmd_run", None)
-    return fn is not None and (type(fn).__module__.startswith("unittest.mock") or hasattr(fn, "assert_called") or getattr(fn, "__module__", None) != getattr(bridge_mod, "__name__", "bridge") or getattr(fn, "__name__", None) != "cmd_run")
-
-def _is_heavy_request_compat(autopilot_mod: Any, model: Optional[str], thinking: Optional[str]) -> bool:
-    heavy_fn = getattr(autopilot_mod, "is_heavy_request", None)
-    if callable(heavy_fn):
-        with contextlib.suppress(Exception):
-            return bool(heavy_fn(model, thinking))
-    low_m, low_t = str(model or "").strip().lower(), str(thinking or "").strip().lower()
-    return ("neon" in low_m) or (low_t == "xhigh") or ("carbon" in low_m and low_t in ("high", "xhigh"))
-
-def _env_num(env_key: str, default: float, lo: float, hi: Optional[float] = None) -> float:
+def _run_single_flight(fkey, timeout_s, fn):
+    if not fkey:
+        return fn(), False
+    now = time.monotonic()
+    with _INFLIGHT_LOCK:
+        for k in [ik for ik, (_, ts, _) in _INFLIGHT.items() if (now - ts) > 300.0]:
+            _INFLIGHT.pop(k, None)
+        if (hit := _INFLIGHT.get(fkey)) is not None:
+            ev, _, box = hit
+            leader = False
+        else:
+            ev, box, leader = threading.Event(), {}, True
+            _INFLIGHT[fkey] = (ev, now, box)
+    if not leader:
+        return (box["val"], True) if (ev.wait(timeout=max(0.05, min(float(timeout_s or 180.0), 180.0))) and box.get("ok")) else (fn(), False)
     try:
-        raw = os.environ.get(env_key, "").strip()
-        val = float(raw) if raw else default
-        return max(lo, min(hi, val) if hi is not None else val)
-    except (TypeError, ValueError):
-        return default
+        box["val"] = res = fn()
+        box["ok"] = True
+        return res, False
+    finally:
+        with _INFLIGHT_LOCK:
+            _INFLIGHT.get(fkey, (None,))[0] is ev and _INFLIGHT.pop(fkey, None)
+        ev.set()
 
-def _are_all_browser_slots_busy(
-    autopilot_mod: Any, b_root: Path, *, is_heavy: bool = False, model: Optional[str] = None, thinking: Optional[str] = None,
-) -> bool:
-    """Non-blocking probe returning True only when legacy lock is held or all K slots (or heavy pool) are busy."""
-    eff_heavy = bool(is_heavy) or (_is_heavy_request_compat(autopilot_mod, model, thinking) if (model is not None or thinking is not None) else False)
+def _is_heavy_compat(ap, model, thinking):
+    if callable(fn := getattr(ap, "is_heavy_request", None)):
+        with contextlib.suppress(Exception):
+            return bool(fn(model, thinking))
+    lm, lt = str(model or "").strip().lower(), str(thinking or "").strip().lower()
+    return ("neon" in lm) or (lt == "xhigh") or ("carbon" in lm and lt in ("high", "xhigh"))
+
+def _env_num(ek, df, lo, hi=None):
+    with contextlib.suppress(TypeError, ValueError):
+        val = float(raw) if (raw := os.environ.get(ek, "").strip()) else df
+        return max(lo, min(hi, val) if hi is not None else val)
+    return df
+
+def _are_all_browser_slots_busy(ap_mod: Any, b_root: Path, *, is_heavy: bool = False, model: Optional[str] = None, thinking: Optional[str] = None) -> bool:
+    eff_h = bool(is_heavy) or (_is_heavy_compat(ap_mod, model, thinking) if (model is not None or thinking is not None) else False)
     for attr in ("are_all_browser_slots_busy", "is_browser_harness_lock_busy"):
-        fn = getattr(autopilot_mod, attr, None)
-        if callable(fn):
-            try:
-                if attr == "are_all_browser_slots_busy":
-                    params = inspect.signature(fn).parameters
-                    if "is_heavy" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                        return bool(fn(b_root, is_heavy=eff_heavy))
-                return bool(fn(b_root))
-            except TypeError:
-                with contextlib.suppress(Exception):
+        if callable(fn := getattr(ap_mod, attr, None)):
+            with contextlib.suppress(Exception):
+                if attr == "are_all_browser_slots_busy" and ("is_heavy" in (ps := inspect.signature(fn).parameters) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values())):
+                    return bool(fn(b_root, is_heavy=eff_h))
+                try:
+                    return bool(fn(b_root))
+                except TypeError:
                     return bool(fn())
-            except Exception:
-                pass
-    state_dir = b_root / "00_STATE"
-    if _is_flock_held(state_dir / "browser_harness.lock"):
+    sdir = b_root / "00_STATE"
+    if _is_flock_held(sdir / "browser_harness.lock"):
         return True
-    slots_dir = state_dir / "browser_slots"
-    if not slots_dir.is_dir():
+    if not (slots := sdir / "browser_slots").is_dir():
         return False
     k = int(_env_num("AGY_BRIDGE_MAX_PARALLEL_TABS", 6, 1, 8))
-    if all(_is_flock_held(slots_dir / f"slot_{i}.lock") for i in range(k)):
-        return True
-    if eff_heavy:
-        h = int(_env_num("AGY_BRIDGE_MAX_HEAVY_TABS", min(k, 4), 1, k))
-        return all(_is_flock_held(slots_dir / f"heavy_{i}.lock") for i in range(h))
-    return False
+    return all(_is_flock_held(slots / f"slot_{i}.lock") for i in range(k)) or (eff_h and all(_is_flock_held(slots / f"heavy_{i}.lock") for i in range(int(_env_num("AGY_BRIDGE_MAX_HEAVY_TABS", min(k, 4), 1, k)))))
 
-
-def _ensure_payload_chat_url(autopilot_mod: Any, job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Ensure wait/error payloads surface chat_url (including from .chat_url sidecar) when present."""
-    out = dict(payload)
-    if not str(out.get("chat_url") or "").strip() and job_id:
+def _ensure_chat_url(ap, jid, pld):
+    out = dict(pld)
+    if not _s(out, "chat_url") and jid:
         with contextlib.suppress(Exception):
-            sc_fn, jp_fn = getattr(autopilot_mod, "_read_chat_url_sidecar", None), getattr(autopilot_mod, "_job_file_path", None)
-            if callable(sc_fn) and callable(jp_fn) and (sc_url := str(sc_fn(jp_fn(job_id)) or "").strip()):
-                out["chat_url"] = sc_url
-    chat_url = str(out.get("chat_url") or "").strip()
-    if chat_url and not bool(out.get("ok")):
-        err_val = out.get("error")
-        if isinstance(err_val, str) and err_val.strip():
-            if chat_url not in err_val:
-                out["error"] = f"{err_val} (chat_url={chat_url})"
-        elif err_val is None or not str(err_val).strip():
-            out["error"] = f"Job {job_id} failed (chat_url={chat_url})"
+            if callable(sc := getattr(ap, "_read_chat_url_sidecar", None)) and callable(jp := getattr(ap, "_job_file_path", None)) and (u := str(sc(jp(jid)) or "").strip()):
+                out["chat_url"] = u
+    if (cu := _s(out, "chat_url")) and not bool(out.get("ok")):
+        ev = out.get("error")
+        out["error"] = (f"{ev} (chat_url={cu})" if cu not in ev else ev) if (isinstance(ev, str) and ev.strip()) else f"Job {jid} failed (chat_url={cu})"
     return out
 
-def _wait_job_with_budget(autopilot_mod: Any, job_id: str, timeout_budget_s: float, *, include_full_text: bool = False) -> Dict[str, Any]:
-    """Call autopilot.wait_job honoring its timeout and include_full_text parameters."""
-    budget = max(0.01, float(timeout_budget_s))
+def _wait_job_budget(ap, jid, budget_s, *, include_full_text=False):
+    b = max(0.01, float(budget_s))
     with contextlib.suppress(TypeError, ValueError):
-        params = inspect.signature(autopilot_mod.wait_job).parameters
-        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        kwargs: Dict[str, Any] = {}
-        if "timeout_s" in params or has_varkw:
-            kwargs["timeout_s"] = budget
-        elif "timeout_seconds" in params:
-            kwargs["timeout_seconds"] = budget
-        if include_full_text and ("include_full_text" in params or has_varkw):
-            kwargs["include_full_text"] = True
-        if kwargs:
-            return autopilot_mod.wait_job(job_id, **kwargs)
-    return autopilot_mod.wait_job(job_id, timeout_s=budget)
+        ps = inspect.signature(ap.wait_job).parameters
+        vk = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values())
+        return ap.wait_job(jid, **{"timeout_s" if ("timeout_s" in ps or vk) else "timeout_seconds": b, **({"include_full_text": True} if (include_full_text and ("include_full_text" in ps or vk)) else {})})
+    return ap.wait_job(jid, timeout_s=b)
 
-def _compact_reingest_body(autopilot_mod: Any, body: str, result_path: Optional[str], cfg: Dict[str, Any], *, include_full_text: bool = False) -> Tuple[str, Optional[Dict[str, Any]]]:
-    """Apply re-ingestion compaction when oversized and include_full_text is False."""
+def _compact_reingest_body(ap, body, rp, cfg, *, include_full_text=False):
     if include_full_text or not body:
         return body, None
-    rmode = str(cfg.get("reingest_mode") or "structured_digest").strip().lower()
-    try:
+    rmode, rmax = _s(cfg, "reingest_mode", "structured_digest").lower(), 6000
+    with contextlib.suppress(TypeError, ValueError):
         rmax = max(500, int(cfg.get("reingest_max_chars") or 6000))
-    except (TypeError, ValueError):
-        rmax = 6000
     if rmode == "full" or len(body) <= rmax:
         return body, None
-    compact_fn = getattr(autopilot_mod, "compact_result_for_reingest", None)
-    if callable(compact_fn):
+    if callable(fn := getattr(ap, "compact_result_for_reingest", None)):
         with contextlib.suppress(Exception):
-            comp = compact_fn(body, result_path=str(result_path) if result_path else None, max_chars=rmax, mode=rmode)
-            if isinstance(comp, dict) and isinstance(comp.get("text"), str):
+            if isinstance(comp := fn(body, result_path=str(rp) if rp else None, max_chars=rmax, mode=rmode), dict) and isinstance(comp.get("text"), str):
                 return comp["text"], comp
-    pointer = f"\n\n[Full output archived at {result_path}]" if result_path else "\n\n[Output truncated]"
-    comp_text = body[: max(200, rmax - len(pointer))].rstrip() + pointer
-    return comp_text, {"compacted": True, "original_chars": len(body), "compacted_chars": len(comp_text), "saved_chars": max(0, len(body) - len(comp_text))}
+    ptr = f"\n\n[Full output archived at {rp}]" if rp else "\n\n[Output truncated]"
+    ct = body[:max(200, rmax - len(ptr))].rstrip() + ptr
+    return ct, {"compacted": True, "original_chars": len(body), "compacted_chars": len(ct), "saved_chars": max(0, len(body) - len(ct))}
 
-def _format_header_extras(raw_res: Dict[str, Any], result_path: Any, *, include_account: bool = True) -> List[str]:
-    extras = [f"{lk}={val}" for rk, lk in (("pool", "pool"), ("account_index", "account"), ("preset", "preset"), ("slot_id", "slot"), ("queue_wait_ms", "queue_wait_ms"), ("reingest_saved_chars", "reingest_saved_chars")) if (include_account or rk in ("pool", "reingest_saved_chars")) and (val := raw_res.get(rk)) is not None and (rk in ("account_index", "slot_id", "queue_wait_ms") or val)]
-    if raw_res.get("response_cache_hit"):
-        extras.append("response_cache_hit=true")
-    if raw_res.get("chat_url"):
-        extras.append(f"chat_url={raw_res['chat_url']}")
-    if result_path:
-        extras.append(f"archive={result_path}")
-    return extras
+def _fmt_md(head0, rp, body, raw, inc_acct=True):
+    extras = [f"{lk}={val}" for rk, lk in (("pool", "pool"), ("account_index", "account"), ("preset", "preset"), ("slot_id", "slot"), ("queue_wait_ms", "queue_wait_ms"), ("reingest_saved_chars", "reingest_saved_chars")) if (inc_acct or rk in ("pool", "reingest_saved_chars")) and (val := raw.get(rk)) is not None and (rk in ("account_index", "slot_id", "queue_wait_ms") or val)]
+    extras += [f"{fl}=true" for fl in ("response_cache_hit", "coalesced_waiter") if raw.get(fl)] + ([f"chat_url={raw['chat_url']}"] if raw.get("chat_url") else []) + ([f"archive={rp}"] if rp else [])
+    head = " ".join([head0, *extras])
+    return f"{head}\n\n{body}" if body else f"{head}\n\n{json.dumps(raw, indent=2, ensure_ascii=False)}"
 
-def _format_run_markdown(*, task_id: Any, channel: Any, used_model: Any, thinking: Any, elapsed_ms: Any, result_path: Any, body: str, raw_res: Dict[str, Any]) -> str:
-    head = " ".join([f"[agy-bridge] task_id={task_id} channel={channel} model={used_model} thinking={thinking} elapsed_ms={elapsed_ms}", *_format_header_extras(raw_res, result_path)])
-    return f"{head}\n\n{body}" if body else f"{head}\n\n{json.dumps(raw_res, indent=2, ensure_ascii=False)}"
-
-def _prop(ptype: str, desc: str, *, enum: Optional[Sequence[str]] = None, default: Any = _UNSET, items: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    out: Dict[str, Any] = {"type": ptype, "description": desc}
-    if enum is not None: out["enum"] = list(enum)
-    if items is not None: out["items"] = items
-    if default is not _UNSET: out["default"] = default
-    return out
-
-def _ann(read_only: bool, idempotent: bool, open_world: bool) -> Dict[str, bool]:
-    return {"readOnlyHint": read_only, "destructiveHint": False, "idempotentHint": idempotent, "openWorldHint": open_world}
-
-def _schema(props: Dict[str, Any], required: Optional[List[str]] = None) -> Dict[str, Any]:
-    return {"type": "object", "properties": props, **({"required": required} if required is not None else {})}
-
-def _format_tool_error(msg: str, hint: str = "Verify arguments via tools/list or check jobs(action='list').") -> str:
-    text = str(msg or "").strip()
-    return text if (not text or text.startswith("{") or "Hint:" in text) else f"{' '.join(text.splitlines()).strip()}\nHint: {' '.join(hint.splitlines()).strip()}"
-
-def _json_resp(data: Any, *, is_error: bool = False) -> Tuple[str, bool]:
-    return json.dumps(data, indent=2, ensure_ascii=False), is_error
-
-def _read_text_quiet(path: Any) -> str:
+_prop = lambda t, d, *, enum=None, default=_UNSET, items=None: {"type": t, "description": d, **({"enum": list(enum)} if enum is not None else {}), **({"items": items} if items is not None else {}), **({"default": default} if default is not _UNSET else {})}
+_tool = lambda name, desc, ro, idem, ow, props, req=None: {"name": name, "description": desc, "annotations": {"readOnlyHint": ro, "destructiveHint": False, "idempotentHint": idem, "openWorldHint": ow}, "inputSchema": {"type": "object", "properties": props, **({"required": req} if req is not None else {})}}
+_fmt_err = lambda msg, hint="Verify arguments via tools/list or check jobs(action='list').": t if (not (t := str(msg or "").strip()) or t.startswith("{") or "Hint:" in t) else f"{' '.join(t.splitlines()).strip()}\nHint: {' '.join(hint.splitlines()).strip()}"
+_json_resp = lambda data, is_error=False: (json.dumps(data, indent=2, ensure_ascii=False), is_error)
+_opt_int = lambda v, rf=False: (int(round(float(v)) if rf else int(v)) if v is not None else None)
+def _read_quiet(path):
     if isinstance(path, str) and os.path.isfile(path):
         with contextlib.suppress(OSError):
             return Path(path).read_text(encoding="utf-8", errors="replace")
     return ""
 
-def _opt_int(val: Any, *, round_float: bool = False) -> Optional[int]:
-    if val is None:
-        return None
-    try:
-        return int(round(float(val)) if round_float else int(val))
-    except (TypeError, ValueError):
-        return None
-
-
-TOOL_DEFINITIONS: List[Dict[str, Any]] = [
-    {
-        "name": "autopilot",
-        "description": (
-            "Control persistent background AGY-Gemini Bridge Autopilot (just like /swarm or /schedule). "
-            "Use action='on' to turn ON background auto-triggering, everyday auto-offload, and pre-warmed "
-            "Warm Ego Lite Tab Pool daemon; 'hybrid' for advisory prompts + strict read-budget hard-blocking; "
-            "'enforce' for strict read-budget hard-blocking; 'off' to disable; "
-            "'status' for live daemon/job/today snapshot; 'pools' for live multi-pool readiness; "
-            "'daemon_start'|'daemon_stop'|'daemon_reset' for pool control."
-        ),
-        "annotations": _ann(False, True, False),
-        "inputSchema": _schema({
-            "action": _prop("string", "Autopilot or multi-pool control action.", enum=("on", "off", "status", "pools", "hybrid", "enforce", "advisory", "sensitivity", "daemon_start", "daemon_stop", "daemon_reset")),
-            "everyday": _prop("boolean", "Enable everyday conversation auto-triggering (default true on 'on')."),
-            "background_dispatch": _prop("boolean", "Enable speculative background pre-dispatch of pure everyday prompts when warm pool is alive."),
-            "warm_daemon": _prop("boolean", "Pre-warm persistent Warm Ego Lite Tab Pool daemon in background (default false unless browser_policy='warm-pool')."),
-            "existing_attached_bg_dispatch": _prop("boolean", "Opt-in background pre-dispatch when reusing an already-attached Chrome session (default false)."),
-            "browser_policy": _prop("string", "Browser reuse/launch policy: existing-only (never launch), existing-first (default), or warm-pool.", enum=("existing-only", "existing-first", "warm-pool")),
-            "trigger_sensitivity": _prop("string", "Trigger classifier sensitivity: 'conservative' (fewer nudges, higher threshold), 'balanced' (default), or 'proactive' (catches multi-doc/planning prompts earlier).", enum=("conservative", "balanced", "proactive")),
-            "stop_daemon": _prop("boolean", "When action='off', also stop the WarmPoolDaemon process."),
-            "toolSummary": _prop("string", "Optional brief 2-5 word summary for host UI."),
-        }, ["action"]),
-    },
-    {
-        "name": "run",
-        "description": (
-            "Offload an everyday Q&A/comparison/drafting prompt OR heavy repo/file analysis to Web Gemini "
-            "(Warm Ego Lite Tab Pool / Chrome / GitHub MCP) or local :11435 to save AGY tokens. "
-            "Set background=true to dispatch non-blockingly and get a job_id immediately. "
-            "Heavy requests (4 Neon, XHigh, or 4 Carbon High/XHigh) contend for heavy slots; "
-            "if heavy_free_slots == 0 while standard slots are free, switch non-critical prompts to "
-            "4 Hydrogen (High) or pass background=true."
-        ),
-        "annotations": _ann(True, False, True),
-        "inputSchema": _schema({
-            "prompt": _prop("string", "Task instructions or question to offload to Web Gemini / local :11435."),
-            "title": _prop("string", "Short descriptive title (default derived from prompt)."),
-            "task_type": _prop("string", "Offload task category (default: research).", enum=("research", "architecture", "blind-audit", "data-analysis", "design-canvas", "content-draft")),
-            "project": _prop("string", "Optional local git repo/project directory when passing files, diff, or github-mcp."),
-            "files": _prop("string", "Optional comma-separated relative file paths under project."),
-            "diff": _prop("boolean", "Include sanitized git diff from project."),
-            "from_brain": _prop("string", "Optional Antigravity brain session ID or 'latest' to attach <=24 KiB sanitized handoff."),
-            "model": _prop("string", "Target Web Gemini model: '4 Hydrogen' (+ thinking='High') is the built-in default for everyday doc/comparison/explanation/Q&A ('research' without 'files'/'diff') AND writing/execution ('content-draft', 'design-canvas', 'data-analysis'); '4 Neon' (+ thinking='XHigh') for deep planning, architecture, heavy files/diff audits, and concise final review verdicts; '4 Carbon' (+ thinking='Low') is an optional manual override."),
-            "thinking": _prop("string", "Thinking level hint: 'Low', 'Medium', 'High', or 'XHigh' (recommended: 'High' with '4 Hydrogen' as the built-in default for everyday Q&A/doc/comparison and writing/execution, 'XHigh' with '4 Neon' for deep planning/audits/concise verdicts, 'Low' with optional manual '4 Carbon' override)."),
-            "mode": _prop("string", "Execution channel (default: auto).", enum=("auto", "ego-browser", "browser-harness", "cdp", "local-llm", "http-api", "bundle")),
-            "transport": _prop("string", "Data-plane transport (default: auto).", enum=("auto", "inline", "bundle", "github-mcp")),
-            "preset": _prop("string", "Optional Poteto-Mode wish-driven prompt preset.", enum=("wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress")),
-            "compact": _prop("boolean", "Apply compact output contract to reduce token output (default: true).", default=True),
-            "include_full_text": _prop("boolean", "Return full verbatim output in MCP response even if larger than reingest_max_chars (default: false; full output is always archived on disk).", default=False),
-            "no_cache": _prop("boolean", "Bypass cross-session TTL response cache and force fresh execution (default: false).", default=False),
-            "background": _prop("boolean", "If true, dispatch detached background job and return job_id immediately."),
-            "reuse_existing": _prop("boolean", "Reuse an already-open Chrome/Web Gemini tab instead of launching a new browser (auto-enabled by browser_policy='existing-only')."),
-            "no_launch": _prop("boolean", "Never launch a new browser or WarmPoolDaemon; fail closed if no existing browser is available."),
-            "timeout_seconds": _prop("integer", "Execution timeout in seconds (default: 360 for 4 Neon, 4 Carbon High/XHigh, XHigh thinking, or files/diff with High/Neon/Carbon, auto-scaling +60s per 64 KiB beyond 64 KiB up to 900s; 240 for standard 4 Hydrogen High / execution / everyday tasks; 180 for manual 4 Carbon Low overrides)."),
-            "trigger_id": _prop("string", "Optional trigger correlation identifier from guard hook."),
-            "decision_id": _prop("string", "Optional guard_decision correlation identifier."),
-            "role": _prop("string", "Optional explicit target role label (4 Neon | 4 Hydrogen | 4 Carbon)."),
-            "toolSummary": _prop("string", "Optional brief 2-5 word summary for host UI."),
-        }, ["prompt"]),
-    },
-    {
-        "name": "jobs",
-        "description": (
-            "Manage background autopilot & async bridge jobs (like manage_task): "
-            "action='wait' blocks briefly until a background job (including PreInvocation auto-dispatched jobs) finishes and returns its Markdown answer; "
-            "'list' lists recent/active jobs; 'status' checks one job; 'cancel' stops a running job; 'handoff' writes a sanitized HANDOFF.md."
-        ),
-        "annotations": _ann(False, True, False),
-        "inputSchema": _schema({
-            "action": _prop("string", "Job or handoff action.", enum=("list", "status", "wait", "cancel", "handoff")),
-            "job_id": _prop("string", "Target background job ID (required for status|cancel, or wait unless job_ids is set)."),
-            "job_ids": _prop("array", "Optional list of job IDs for multi-job action='wait' in one round-trip.", items={"type": "string"}),
-            "wait_mode": _prop("string", "For multi-job action='wait': return on first completion ('any') or all ('all').", enum=("any", "all"), default="all"),
-            "prefix": _prop("string", "Optional job ID prefix filter for action='list'."),
-            "status_filter": _prop("string", "Optional status filter for action='list'.", enum=("queued", "running", "done", "error", "cancelled")),
-            "limit": _prop("integer", "Max jobs to return for action='list' (default: 20)."),
-            "timeout_seconds": _prop("number", "Max seconds to wait for action='wait' (default: 120)."),
-            "include_full_text": _prop("boolean", "For action='wait'|'status': return full verbatim result_text without re-ingestion compaction (default: false).", default=False),
-            "from_brain": _prop("string", "For action='handoff': conversation ID or 'latest' (default: latest)."),
-            "project": _prop("string", "For action='handoff': optional repository path for git status/diff stat."),
-            "out_path": _prop("string", "For action='handoff': optional file path to write HANDOFF.md."),
-            "toolSummary": _prop("string", "Optional brief 2-5 word summary for host UI."),
-        }, ["action"]),
-    },
-    {
-        "name": "usage",
-        "description": (
-            "Query agy-gemini-bridge invocation counts, Bridge tokens consumed (Web Gemini vs Local :11435), "
-            "direct 1x input offloaded, compression ratio, official AGY analytics metrics "
-            "(avg input/step, cache hit rate, API-equiv ref), latency percentiles, and AGY auto-trigger conversion funnel."
-        ),
-        "annotations": _ann(True, True, False),
-        "inputSchema": _schema({
-            "days": _prop("integer", "Lookback window in days (0 = all-time, default: 14)."),
-            "today": _prop("boolean", "If true, show only today's usage and auto-triggers."),
-            "since": _prop("string", "Optional ISO-8601 start timestamp (inclusive) for exact-clock matching."),
-            "until": _prop("string", "Optional ISO-8601 end timestamp (exclusive) for exact-clock matching."),
-            "show_cost": _prop("boolean", "Include optional 1x API-equivalent reference USD column/line in terminal output (default: false, pure-Tokens)."),
-            "model": _prop("string", "Optional model substring filter (e.g. '4 Neon', '4 Carbon')."),
-            "channel": _prop("string", "Optional channel filter (e.g. 'ego-browser', 'local-llm', 'github-mcp')."),
-            "task_type": _prop("string", "Optional task type filter."),
-            "include_synthetic": _prop("boolean", "Include synthetic test/smoke events (default: false)."),
-            "format": _prop("string", "Output format: human-readable terminal table ('summary', default) or structured JSON ('json').", enum=("summary", "json")),
-            "toolSummary": _prop("string", "Optional brief 2-5 word summary for host UI."),
-        }),
-    },
+TOOL_DEFINITIONS = [
+    _tool("autopilot", "Control persistent AGY-Gemini Bridge Autopilot ('on'|'hybrid'|'enforce'|'off'|'status'|'pools'|'advisory'|'sensitivity'|'daemon_start'|'daemon_stop'|'daemon_reset').", False, True, False, {
+        "action": _prop("string", "Autopilot or multi-pool control action.", enum=("on", "off", "status", "pools", "hybrid", "enforce", "advisory", "sensitivity", "daemon_start", "daemon_stop", "daemon_reset")),
+        "everyday": _prop("boolean", "Enable everyday auto-triggering."), "background_dispatch": _prop("boolean", "Enable speculative background pre-dispatch."),
+        "warm_daemon": _prop("boolean", "Pre-warm Warm Ego Lite Tab Pool daemon."), "existing_attached_bg_dispatch": _prop("boolean", "Opt-in background pre-dispatch on existing Chrome."),
+        "browser_policy": _prop("string", "Browser reuse/launch policy.", enum=("existing-only", "existing-first", "warm-pool")),
+        "trigger_sensitivity": _prop("string", "Trigger classifier sensitivity.", enum=("conservative", "balanced", "proactive")),
+        "stop_daemon": _prop("boolean", "When action='off', also stop WarmPoolDaemon."), "toolSummary": _prop("string", "Optional brief 2-5 word summary."),
+    }, ["action"]),
+    _tool("run", "Offload everyday Q&A or heavy repo/file analysis to Web Gemini or local :11435 to save AGY tokens. Set background=true for async job_id. If heavy_free_slots == 0 while standard slots are free, switch non-critical prompts to 4 Hydrogen (High) or pass background=true.", True, False, True, {
+        "prompt": _prop("string", "Task instructions or question to offload."), "title": _prop("string", "Short descriptive title."),
+        "task_type": _prop("string", "Offload task category.", enum=("research", "architecture", "blind-audit", "data-analysis", "design-canvas", "content-draft")),
+        "project": _prop("string", "Local git repo/project directory."), "files": _prop("string", "Comma-separated relative file paths."), "diff": _prop("boolean", "Include sanitized git diff."),
+        "from_brain": _prop("string", "Antigravity brain session ID or 'latest'."), "model": _prop("string", "Target model ('4 Hydrogen', '4 Neon', '4 Carbon')."),
+        "thinking": _prop("string", "Thinking level ('Low', 'Medium', 'High', 'XHigh')."), "mode": _prop("string", "Execution channel.", enum=("auto", "ego-browser", "browser-harness", "cdp", "local-llm", "http-api", "bundle")),
+        "transport": _prop("string", "Data-plane transport.", enum=("auto", "inline", "bundle", "github-mcp")), "preset": _prop("string", "Poteto-Mode preset.", enum=_VALID_PRESETS),
+        "compact": _prop("boolean", "Apply compact output contract.", default=True), "include_full_text": _prop("boolean", "Return full verbatim output.", default=False),
+        "no_cache": _prop("boolean", "Bypass TTL response cache.", default=False), "background": _prop("boolean", "Dispatch detached background job."),
+        "reuse_existing": _prop("boolean", "Reuse existing Chrome/Web Gemini tab."), "no_launch": _prop("boolean", "Never launch new browser."),
+        "timeout_seconds": _prop("integer", "Timeout in seconds (default 360 for 4 Neon/XHigh/files up to 900s, 240 for 4 Hydrogen High, 180 for 4 Carbon Low)."),
+        "trigger_id": _prop("string", "Optional trigger correlation ID."), "decision_id": _prop("string", "Optional decision correlation ID."),
+        "role": _prop("string", "Optional target role label."), "toolSummary": _prop("string", "Optional brief 2-5 word summary."),
+    }, ["prompt"]),
+    _tool("jobs", "Manage background autopilot & async bridge jobs ('list'|'status'|'wait'|'cancel'|'handoff').", False, True, False, {
+        "action": _prop("string", "Job or handoff action.", enum=("list", "status", "wait", "cancel", "handoff")),
+        "job_id": _prop("string", "Target job ID."), "job_ids": _prop("array", "List of job IDs for multi-job wait.", items={"type": "string"}),
+        "wait_mode": _prop("string", "Return on 'any' or 'all'.", enum=("any", "all"), default="all"), "prefix": _prop("string", "Job ID prefix filter."),
+        "status_filter": _prop("string", "Status filter.", enum=("queued", "running", "done", "error", "cancelled")), "limit": _prop("integer", "Max jobs for list (default 20)."),
+        "timeout_seconds": _prop("number", "Max seconds to wait for action='wait' (default: 120)."),
+        "include_full_text": _prop("boolean", "Return full verbatim result_text.", default=False), "from_brain": _prop("string", "Conversation ID or 'latest'."),
+        "project": _prop("string", "Repo path for handoff."), "out_path": _prop("string", "Output file path for HANDOFF.md."), "toolSummary": _prop("string", "Optional brief 2-5 word summary."),
+    }, ["action"]),
+    _tool("usage", "Query agy-gemini-bridge invocation counts, token savings, compression ratio, latency, and auto-trigger funnel.", True, True, False, {
+        "days": _prop("integer", "Lookback window in days (default: 14)."), "today": _prop("boolean", "Show only today."),
+        "since": _prop("string", "ISO-8601 start timestamp."), "until": _prop("string", "ISO-8601 end timestamp."),
+        "show_cost": _prop("boolean", "Include 1x API-equiv USD column."), "model": _prop("string", "Model filter."), "channel": _prop("string", "Channel filter."),
+        "task_type": _prop("string", "Task type filter."), "include_synthetic": _prop("boolean", "Include synthetic events."),
+        "format": _prop("string", "Output format ('summary' or 'json').", enum=("summary", "json")), "toolSummary": _prop("string", "Optional brief 2-5 word summary."),
+    }),
 ]
 
-
 def _handle_autopilot_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
-    import autopilot  # noqa: E402
-
-    action = str(args.get("action") or "status").strip().lower()
-    if action in ("on", "hybrid", "enforce", "advisory"):
-        raw_warm, raw_att = args.get("warm_daemon"), args.get("existing_attached_bg_dispatch")
-        return _json_resp(_call_with_supported_kwargs(
-            autopilot.autopilot_enable,
-            {"mode": action if action in ("enforce", "hybrid") else "advisory", "everyday": bool(args.get("everyday", True)), "background_dispatch": bool(args.get("background_dispatch", True)), "warm_daemon": (bool(raw_warm) if raw_warm is not None else None), "browser_policy": args.get("browser_policy"), "trigger_sensitivity": args.get("trigger_sensitivity")},
-            {"existing_attached_bg_dispatch": (bool(raw_att) if raw_att is not None else None)},
-        ))
-    if action == "sensitivity":
-        raw_sens = args.get("trigger_sensitivity")
-        if not raw_sens:
-            return _format_tool_error("Missing required parameter: 'trigger_sensitivity'", "Pass trigger_sensitivity='conservative'|'balanced'|'proactive'."), True
+    import autopilot
+    act = _s(args, "action", "status").lower()
+    if act in ("on", "hybrid", "enforce", "advisory"):
+        rw, ra = args.get("warm_daemon"), args.get("existing_attached_bg_dispatch")
+        return _json_resp(_call_supported(autopilot.autopilot_enable, {"mode": act if act in ("enforce", "hybrid") else "advisory", "everyday": bool(args.get("everyday", True)), "background_dispatch": bool(args.get("background_dispatch", True)), "warm_daemon": (bool(rw) if rw is not None else None), "browser_policy": args.get("browser_policy"), "trigger_sensitivity": args.get("trigger_sensitivity")}, {"existing_attached_bg_dispatch": (bool(ra) if ra is not None else None)}))
+    if act == "sensitivity":
+        if not (rs := args.get("trigger_sensitivity")):
+            return _fmt_err("Missing required parameter: 'trigger_sensitivity'", "Pass trigger_sensitivity='conservative'|'balanced'|'proactive'."), True
         try:
-            norm_sens = autopilot.normalize_trigger_sensitivity(raw_sens, strict=True)
+            ns = autopilot.normalize_trigger_sensitivity(rs, strict=True)
         except ValueError as exc:
-            return _format_tool_error(str(exc), "Use trigger_sensitivity='conservative'|'balanced'|'proactive'."), True
-        saved = autopilot.save_guard_config_patch({"trigger_sensitivity": norm_sens})
-        return _json_resp({"ok": True, "trigger_sensitivity": autopilot.resolve_trigger_sensitivity(cfg=saved), "guard_config_path": str(autopilot.guard_config_path())})
-    if action == "off":
-        return _json_resp(autopilot.autopilot_disable(stop_daemon=bool(args.get("stop_daemon", False))))
-    if action == "status":
-        return _json_resp(autopilot.autopilot_status())
-    if action == "pools":
-        fn = getattr(autopilot, "autopilot_pools", None)
-        return _json_resp(fn() if callable(fn) else {"ok": True, "status": autopilot.autopilot_status()})
-    if action == "daemon_start":
-        return _json_resp(autopilot.trigger_background_warm_daemon(force=True))
-    if action in ("daemon_stop", "daemon_reset"):
-        import relay_daemon  # noqa: E402
-        return _json_resp(getattr(relay_daemon, action)())
-    return _format_tool_error(f"Unknown autopilot action: {action!r}", "Valid actions: on, off, status, pools, hybrid, enforce, advisory, sensitivity, daemon_start, daemon_stop, daemon_reset."), True
+            return _fmt_err(str(exc), "Use trigger_sensitivity='conservative'|'balanced'|'proactive'."), True
+        return _json_resp({"ok": True, "trigger_sensitivity": autopilot.resolve_trigger_sensitivity(cfg=autopilot.save_guard_config_patch({"trigger_sensitivity": ns})), "guard_config_path": str(autopilot.guard_config_path())})
+    if act in ("daemon_stop", "daemon_reset"):
+        import relay_daemon
+        return _json_resp(getattr(relay_daemon, act)())
+    handlers = {"off": lambda: autopilot.autopilot_disable(stop_daemon=bool(args.get("stop_daemon", False))), "status": autopilot.autopilot_status, "pools": lambda: fn() if callable(fn := getattr(autopilot, "autopilot_pools", None)) else {"ok": True, "status": autopilot.autopilot_status()}, "daemon_start": lambda: autopilot.trigger_background_warm_daemon(force=True)}
+    return _json_resp(handlers[act]()) if act in handlers else (_fmt_err(f"Unknown autopilot action: {act!r}", "Valid actions: on, off, status, pools, hybrid, enforce, advisory, sensitivity, daemon_start, daemon_stop, daemon_reset."), True)
 
-
-def _parse_run_args(args: Dict[str, Any], bridge_mod: Any, autopilot_mod: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    prompt = str(args.get("prompt") or "").strip()
-    if not prompt:
-        return None, _format_tool_error("Missing required parameter: 'prompt'", "Pass prompt='...' to run.")
-    raw_preset = str(args.get("preset") or "").strip() or None
-    if raw_preset and raw_preset not in _VALID_PRESETS:
-        return None, _format_tool_error(f"Invalid preset {raw_preset!r}; expected one of {', '.join(sorted(_VALID_PRESETS))}", "Pick a valid preset or omit preset.")
-    task_type = str(args.get("task_type") or "research").strip()
-    if task_type not in bridge_mod.TASK_TYPES:
-        task_type = "research"
-    raw_files = args.get("files")
-    file_list = [p.strip() for p in raw_files.split(",") if p.strip()] if (isinstance(raw_files, str) and raw_files.strip()) else ([str(p).strip() for p in raw_files if str(p).strip()] if isinstance(raw_files, list) else None)
-    cfg, diff = autopilot_mod.load_autopilot_config(), bool(args.get("diff", False))
-    model, thinking, default_tmo = autopilot_mod.resolve_model_routing(cfg, task_type=task_type, files=file_list, diff=diff, model=str(args.get("model") or "").strip() or None, thinking=str(args.get("thinking") or "").strip() or None, source="mcp_run")
-    mode, transport = str(args.get("mode") or "auto").strip(), str(args.get("transport") or "auto").strip()
-    ctx = getattr(_DISPATCH_CTX, "current", None) or {}
-    project = str(args.get("project") or "").strip() or (str(ctx["cwd"]) if ctx.get("cwd") and (file_list or diff or transport == "github-mcp") else None)
-    vol_fn = getattr(autopilot_mod, "compute_volume_aware_timeout", None)
-    eff_tmo = int(vol_fn(default_tmo, files=file_list, project=project)) if callable(vol_fn) else int(default_tmo)
-    explicit_tmo = max(10, min(900, int(args["timeout_seconds"]))) if args.get("timeout_seconds") is not None else None
-    policy_nl = autopilot_mod.effective_no_launch(cfg=cfg)
-    raw_nl, raw_reuse = args.get("no_launch"), args.get("reuse_existing")
-    no_launch = (bool(raw_nl) or policy_nl) if raw_nl is not None else policy_nl
-    trig, dec, sh, off = _resolve_attribution_ids(str(args.get("trigger_id") or "").strip() or None, str(args.get("decision_id") or "").strip() or None)
-    if trig == "agent-unknown" and ctx.get("session_id"):
-        trig = f"agent:{str(ctx['session_id'])[:12]}"
+def _parse_run_args(args, b_mod, ap_mod, ctx=None):
+    if not (prompt := _s(args, "prompt")):
+        return None, _fmt_err("Missing required parameter: 'prompt'", "Pass prompt='...' to run.")
+    if (preset := _s(args, "preset") or None) and preset not in _VALID_PRESETS:
+        return None, _fmt_err(f"Invalid preset {preset!r}; expected one of {', '.join(_VALID_PRESETS)}", "Pick a valid preset or omit preset.")
+    tt, rf = (t if (t := _s(args, "task_type", "research")) in b_mod.TASK_TYPES else "research"), args.get("files")
+    fl = [x.strip() for x in rf.split(",") if x.strip()] if (isinstance(rf, str) and rf.strip()) else ([str(x).strip() for x in rf if str(x).strip()] if isinstance(rf, list) else None)
+    ctx = ctx if ctx is not None else (getattr(_DISPATCH_CTX, "current", None) or {})
+    with _scoped_ctx_env(ctx):
+        cfg = ap_mod.load_autopilot_config()
+    diff = bool(args.get("diff", False))
+    m, th, def_tmo = ap_mod.resolve_model_routing(cfg, task_type=tt, files=fl, diff=diff, model=_s(args, "model") or None, thinking=_s(args, "thinking") or None, source="mcp_run")
+    mode, tr = _s(args, "mode", "auto"), _s(args, "transport", "auto")
+    proj = _s(args, "project") or (str(ctx["cwd"]) if ctx.get("cwd") and (fl or diff or tr == "github-mcp") else None)
+    eff_tmo = int(vfn(def_tmo, files=fl, project=proj)) if callable(vfn := getattr(ap_mod, "compute_volume_aware_timeout", None)) else int(def_tmo)
+    exp_tmo = max(10, min(900, int(args["timeout_seconds"]))) if args.get("timeout_seconds") is not None else None
+    pol_nl, rnl, rre = ap_mod.effective_no_launch(cfg=cfg), args.get("no_launch"), args.get("reuse_existing")
+    nl = (bool(rnl) or pol_nl) if rnl is not None else pol_nl
+    trig, dec, sh, off = _resolve_attribution_ids(_s(args, "trigger_id") or None, _s(args, "decision_id") or None, ctx=ctx)
     return {
-        "prompt": prompt, "title": str(args.get("title") or "").strip() or prompt.splitlines()[0][:64].strip() or "Bridge Task",
-        "task_type": task_type, "files": file_list, "diff": diff, "cfg": cfg, "model": model, "thinking": thinking, "mode": mode, "transport": transport,
-        "project": project, "from_brain": str(args.get("from_brain") or "").strip() or None, "preset": raw_preset,
-        "compact": bool(args["compact"]) if args.get("compact") is not None else bool(cfg.get("compact_output_default", True)),
+        "prompt": prompt, "title": _s(args, "title") or prompt.splitlines()[0][:64].strip() or "Bridge Task",
+        "task_type": tt, "files": fl, "diff": diff, "cfg": cfg, "model": m, "thinking": th, "mode": mode, "transport": tr, "project": proj,
+        "from_brain": _s(args, "from_brain") or None, "preset": preset, "compact": bool(args["compact"]) if args.get("compact") is not None else bool(cfg.get("compact_output_default", True)),
         "include_full_text": bool(args.get("include_full_text", False)), "no_cache": bool(args.get("no_cache", False)),
-        "explicit_timeout_s": explicit_tmo, "timeout_s": explicit_tmo if explicit_tmo is not None else max(10, min(900, eff_tmo)),
-        "no_launch": no_launch, "reuse_existing": (bool(raw_reuse) or no_launch) if raw_reuse is not None else no_launch,
+        "explicit_timeout_s": exp_tmo, "timeout_s": exp_tmo if exp_tmo is not None else max(10, min(900, eff_tmo)),
+        "no_launch": nl, "reuse_existing": (bool(rre) or nl) if rre is not None else nl,
         "trigger_id": trig, "decision_id": dec, "session_hash": sh, "offload_id": off, "ctx": ctx,
-        "is_synthetic": bool(args.get("synthetic", False)) or (os.environ.get("AGY_BRIDGE_SYNTHETIC") == "1"),
+        "caller_meta": _resolve_caller_meta(ctx), "is_synthetic": bool(args.get("synthetic", False)) or (os.environ.get("AGY_BRIDGE_SYNTHETIC") == "1"),
     }, None
 
+def _make_run_ns(p, b_mod):
+    return argparse.Namespace(bridge_root=None, remote=None, no_sync=True, type=p["task_type"], title=p["title"], project=p["project"], files=p["files"], diff=p["diff"], extra_context=None, from_brain=p["from_brain"], brain_max_kb=16, brain_turns=6, max_snapshot_kb=512, model=p["model"], thinking=p["thinking"], instructions=p["prompt"], mode=p["mode"], transport=p["transport"], writeback="dom", git_remote=None, sync_repo=None, allow_dirty=False, attach=None, tool_mode="", timeout=p["timeout_s"], cdp_url=b_mod.DEFAULT_CDP_URL, llm_url=str(p["cfg"].get("local_llm_url") or b_mod.DEFAULT_LLM_URL), llm_model=str(p["cfg"].get("local_llm_model") or b_mod.DEFAULT_LLM_MODEL), gem_url=None, account_url=None, preset=p["preset"], compact=p["compact"], full_stdout=p["include_full_text"], reuse_existing=p["reuse_existing"], no_launch=p["no_launch"], attach_existing=False, wait_allow=b_mod.DEFAULT_WAIT_ALLOW_SECONDS, devtools_active_port_file=None, upload_timeout=b_mod.DEFAULT_UPLOAD_TIMEOUT_SECONDS, debug_upload=False, gem_slots=False, async_sync=True, cold=False, strict_warm_pool=False, pool_size=None, no_cache=p["no_cache"], synthetic=p["is_synthetic"], trigger_id=p["trigger_id"], decision_id=p["decision_id"], session_hash=p["session_hash"], offload_id=p["offload_id"])
 
-def _build_run_namespace(p: Dict[str, Any], bridge_mod: Any) -> argparse.Namespace:
-    return argparse.Namespace(
-        bridge_root=None, remote=None, no_sync=True, type=p["task_type"], title=p["title"], project=p["project"],
-        files=p["files"], diff=p["diff"], extra_context=None, from_brain=p["from_brain"], brain_max_kb=16, brain_turns=6,
-        max_snapshot_kb=512, model=p["model"], thinking=p["thinking"], instructions=p["prompt"], mode=p["mode"],
-        transport=p["transport"], writeback="dom", git_remote=None, sync_repo=None, allow_dirty=False, attach=None,
-        tool_mode="", timeout=p["timeout_s"], cdp_url=bridge_mod.DEFAULT_CDP_URL,
-        llm_url=str(p["cfg"].get("local_llm_url") or bridge_mod.DEFAULT_LLM_URL),
-        llm_model=str(p["cfg"].get("local_llm_model") or bridge_mod.DEFAULT_LLM_MODEL),
-        gem_url=None, account_url=None, preset=p["preset"], compact=p["compact"], full_stdout=p["include_full_text"],
-        reuse_existing=p["reuse_existing"], no_launch=p["no_launch"], attach_existing=False,
-        wait_allow=bridge_mod.DEFAULT_WAIT_ALLOW_SECONDS, devtools_active_port_file=None,
-        upload_timeout=bridge_mod.DEFAULT_UPLOAD_TIMEOUT_SECONDS, debug_upload=False, gem_slots=False, async_sync=True,
-        cold=False, strict_warm_pool=False, pool_size=None, no_cache=p["no_cache"], synthetic=p["is_synthetic"],
-        trigger_id=p["trigger_id"], decision_id=p["decision_id"], session_hash=p["session_hash"], offload_id=p["offload_id"],
-    )
+def _wait_slots(ap, b_root, is_h, lock_ff):
+    if not _are_all_browser_slots_busy(ap, b_root, is_heavy=is_h):
+        return False
+    dl, ps = time.monotonic() + lock_ff, (min(0.5, max(0.01, lock_ff / 3.0)) if lock_ff > 0 else 0.0)
+    while time.monotonic() < dl:
+        time.sleep(min(ps, max(0.005, dl - time.monotonic())))
+        if not _are_all_browser_slots_busy(ap, b_root, is_heavy=is_h):
+            return False
+    return _are_all_browser_slots_busy(ap, b_root, is_heavy=is_h)
 
-
-def _still_running_payload(job_id: str, res: Dict[str, Any]) -> Tuple[str, bool]:
-    st_str = str(res.get("status"))
-    still: Dict[str, Any] = {"ok": True, "timed_out": True, "job_id": job_id, "status": "still_running", "job_status": st_str, "hint": f"Job {job_id} is still {st_str}. Call jobs(action='wait', job_id='{job_id}') again to continue waiting."}
-    for k in ("model", "thinking", "chat_url"):
-        if res.get(k) is not None and (k != "chat_url" or res[k]):
-            still[k] = res[k]
-    return _json_resp(still)
-
-
-def _handle_run_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
-    import autopilot  # noqa: E402
-    import bridge  # noqa: E402
-
-    p, err = _parse_run_args(args, bridge, autopilot)
+def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Tuple[str, bool]:
+    import autopilot, bridge
+    p, err = _parse_run_args(args, bridge, autopilot, ctx=ctx)
     if err is not None or p is None:
         return err or "Invalid run arguments", True
     try:
-        import analytics as _analytics  # noqa: E402
-        eff_role = _analytics.normalize_role_label(str(args.get("role") or "").strip() or p["model"])
+        import analytics as _analytics
+        eff_role = _analytics.normalize_role_label(_s(args, "role") or p["model"])
     except Exception:
-        _analytics, eff_role = None, str(args.get("role") or "").strip() or p["model"]  # type: ignore[assignment]
+        _analytics, eff_role = None, _s(args, "role") or p["model"]
 
-    def _log_correlation(status: str, *, task_id: Optional[str] = None, channel: Optional[str] = None, used_model: Optional[str] = None, elapsed_ms: Optional[int] = None, slot_id: Optional[int] = None, queue_wait_ms: Optional[int] = None, pool: Optional[str] = None, account_index: Optional[int] = None, cascade_hops: Optional[int] = None, reingest_saved_tokens_est: Optional[int] = None, req_preset: Optional[str] = None, note: str = "") -> None:
+    def _log_correlation(status, *, task_id=None, channel=None, used_model=None, elapsed_ms=None, reingest_saved_tokens_est=None, note="", extra=None):
         if _analytics is None:
             return
-        with contextlib.suppress(Exception):
-            opt_fields: Dict[str, Any] = {"session_hash": p["session_hash"], "offload_id": p["offload_id"], "slot_id": slot_id, "queue_wait_ms": queue_wait_ms}
-            for k, v in (("pool", pool), ("account_index", account_index), ("cascade_hops", cascade_hops), ("reingest_saved_tokens_est", reingest_saved_tokens_est), ("preset", req_preset)):
-                if v is not None:
-                    opt_fields[k] = v
-            _call_with_supported_kwargs(_analytics.record_bridge_run_event, {
-                "bridge_root": resolve_bridge_root(None), "status": status, "role": _analytics.normalize_role_label(args.get("role") or used_model or p["model"]),
-                "model": str(used_model or p["model"] or ""), "thinking": p["thinking"], "task_type": p["task_type"], "task_id": task_id,
-                "channel": channel, "trigger_id": p["trigger_id"], "decision_id": p["decision_id"], "elapsed_ms": elapsed_ms, "synthetic": p["is_synthetic"], "note": note,
-            }, opt_fields)
+        with contextlib.suppress(Exception), _scoped_ctx_env(p["ctx"]):
+            cm = p["caller_meta"]
+            opt = {"session_hash": p["session_hash"], "offload_id": p["offload_id"], "caller_kind": cm.get("caller_kind"), "root_session_hash": cm.get("root_session_hash"), "reingest_saved_tokens_est": reingest_saved_tokens_est, **(extra or {})}
+            _call_supported(_analytics.record_bridge_run_event, {"bridge_root": resolve_bridge_root(None), "status": status, "role": _analytics.normalize_role_label(args.get("role") or used_model or p["model"]), "model": str(used_model or p["model"] or ""), "thinking": p["thinking"], "task_type": p["task_type"], "task_id": task_id, "channel": channel, "trigger_id": p["trigger_id"], "decision_id": p["decision_id"], "elapsed_ms": elapsed_ms, "synthetic": p["is_synthetic"], "note": note}, {k: v for k, v in opt.items() if v is not None})
 
-    raw_ctx_env = p["ctx"].get("env")
-    corr_env: Dict[str, Optional[str]] = {k: v for k, v in raw_ctx_env.items() if isinstance(k, str) and isinstance(v, str) and v} if isinstance(raw_ctx_env, dict) else {}
-    corr_env.update({"AGY_BRIDGE_TRIGGER_ID": p["trigger_id"], "AGY_BRIDGE_DECISION_ID": p["decision_id"], "AGY_BRIDGE_SESSION_HASH": p["session_hash"], "AGY_BRIDGE_OFFLOAD_ID": p["offload_id"]})
-
-    def _spawn_bg(source_label: str) -> Dict[str, Any]:
+    raw_ce = p["ctx"].get("env")
+    corr_env = {**({k: v for k, v in raw_ce.items() if isinstance(k, str) and isinstance(v, str) and v} if isinstance(raw_ce, dict) else {}), "AGY_BRIDGE_TRIGGER_ID": p["trigger_id"], "AGY_BRIDGE_DECISION_ID": p["decision_id"], "AGY_BRIDGE_SESSION_HASH": p["session_hash"], "AGY_BRIDGE_OFFLOAD_ID": p["offload_id"]}
+    def _spawn_bg(src):
         with _scoped_env(corr_env):
-            return _call_with_supported_kwargs(autopilot.spawn_background_job, {
-                "prompt": p["prompt"], "title": p["title"], "task_type": p["task_type"], "model": p["model"], "thinking": p["thinking"], "mode": p["mode"],
-                "transport": p["transport"], "project": p["project"], "files": p["files"], "diff": p["diff"], "from_brain": p["from_brain"], "source": source_label,
-                "synthetic": p["is_synthetic"], "timeout_seconds": p["explicit_timeout_s"], "reuse_existing": p["reuse_existing"], "no_launch": p["no_launch"],
-                "trigger_id": p["trigger_id"], "decision_id": p["decision_id"], "role": eff_role,
-            }, {"session_hash": p["session_hash"], "offload_id": p["offload_id"], "preset": p["preset"], "compact": p["compact"], "no_cache": p["no_cache"]})
+            return _call_supported(autopilot.spawn_background_job, {**{k: p[k] for k in ("prompt", "title", "task_type", "model", "thinking", "mode", "transport", "project", "files", "diff", "from_brain", "reuse_existing", "no_launch", "trigger_id", "decision_id")}, "source": src, "synthetic": p["is_synthetic"], "timeout_seconds": p["explicit_timeout_s"], "role": eff_role}, {k: p[k] for k in ("session_hash", "offload_id", "preset", "compact", "no_cache")})
 
     if bool(args.get("background", False)):
-        res = _spawn_bg("mcp_background")
-        ok = bool(res.get("dispatched", False))
-        _log_correlation("start" if ok else "error", task_id=str(res.get("job_id") or "") or None, note="" if ok else str(res.get("error") or res.get("reason") or "dispatch_failed"))
+        ok = bool((res := _spawn_bg("mcp_background")).get("dispatched", False))
+        _log_correlation("start" if ok else "error", task_id=_s(res, "job_id") or None, note="" if ok else _s(res, "error", _s(res, "reason", "dispatch_failed")))
         return _json_resp(res, is_error=not ok)
 
-    if not _is_bridge_cmd_run_monkeypatched(bridge) and os.environ.get("AGY_BRIDGE_MCP_SYNC_DIRECT", "") != "1":
-        b_root, is_heavy_req = resolve_bridge_root(None), _is_heavy_request_compat(autopilot, p["model"], p["thinking"])
-        lock_ff = _env_num("AGY_BRIDGE_LOCK_FAST_FAIL_S", 15.0, 0.0)
-        if _are_all_browser_slots_busy(autopilot, b_root, is_heavy=is_heavy_req):
-            deadline, poll_s = time.monotonic() + lock_ff, (min(0.5, max(0.01, lock_ff / 3.0)) if lock_ff > 0 else 0.0)
-            while time.monotonic() < deadline:
-                time.sleep(min(poll_s, max(0.005, deadline - time.monotonic())))
-                if not _are_all_browser_slots_busy(autopilot, b_root, is_heavy=is_heavy_req):
-                    break
-            if _are_all_browser_slots_busy(autopilot, b_root, is_heavy=is_heavy_req):
-                q_res = _spawn_bg("mcp_run")
-                if not bool(q_res.get("dispatched", False)):
-                    _log_correlation("error", note=str(q_res.get("error") or q_res.get("reason") or "browser_busy_spawn_failed"))
-                    return _json_resp(q_res, is_error=True)
-                jid = str(q_res["job_id"])
-                _log_correlation("start", task_id=jid, note="queued_async:browser_busy")
-                return _json_resp({"ok": True, "status": "queued_async", "reason": "browser_busy", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}')"})
-
+    fn = getattr(bridge, "cmd_run", None)
+    patched = fn is not None and (type(fn).__module__.startswith("unittest.mock") or hasattr(fn, "assert_called") or getattr(fn, "__module__", None) != getattr(bridge, "__name__", "bridge") or getattr(fn, "__name__", None) != "cmd_run")
+    if not patched and os.environ.get("AGY_BRIDGE_MCP_SYNC_DIRECT", "") != "1":
+        with _scoped_ctx_env(p["ctx"]):
+            b_root = resolve_bridge_root(None)
+        if _wait_slots(autopilot, b_root, _is_heavy_compat(autopilot, p["model"], p["thinking"]), _env_num("AGY_BRIDGE_LOCK_FAST_FAIL_S", 15.0, 0.0)):
+            if not bool((q := _spawn_bg("mcp_run")).get("dispatched", False)):
+                _log_correlation("error", note=_s(q, "error", _s(q, "reason", "browser_busy_spawn_failed")))
+                return _json_resp(q, is_error=True)
+            _log_correlation("start", task_id=(jid := str(q["job_id"])), note="queued_async:browser_busy")
+            return _json_resp({"ok": True, "status": "queued_async", "reason": "browser_busy", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}')"})
         if os.environ.get("AGY_BRIDGE_MCP_SYNC_AUTO_PROMOTE", "1") == "1":
             budget = min(float(p["timeout_s"]), _env_num("AGY_BRIDGE_MCP_SYNC_BUDGET_S", 120.0, 0.01))
-            p_res = _spawn_bg("mcp_run")
-            if not bool(p_res.get("dispatched", False)):
-                _log_correlation("error", note=str(p_res.get("error") or p_res.get("reason") or "auto_promote_spawn_failed"))
-                return _json_resp(p_res, is_error=True)
-            jid = str(p_res["job_id"])
-            _log_correlation("start", task_id=jid)
-            w_res = _wait_job_with_budget(autopilot, jid, budget, include_full_text=p["include_full_text"])
-            if isinstance(w_res, dict):
-                w_res = _ensure_payload_chat_url(autopilot, jid, w_res)
-            if w_res.get("timed_out"):
-                prom = {"ok": True, "status": "promoted_to_async", "reason": "sync_budget_exceeded", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}')"}
-                if w_res.get("chat_url"):
-                    prom["chat_url"] = w_res["chat_url"]
-                return _json_resp(prom)
-            if w_res.get("ok"):
-                rp = w_res.get("result_path")
-                body = _read_text_quiet(rp) or (w_res["result_text"] if isinstance(w_res.get("result_text"), str) else "")
-                body, comp_meta = _compact_reingest_body(autopilot, body, str(rp) if rp else None, p["cfg"], include_full_text=p["include_full_text"])
-                if comp_meta and comp_meta.get("compacted") and not w_res.get("reingest_saved_chars"):
-                    w_res = {**w_res, "reingest_saved_chars": comp_meta.get("saved_chars")}
-                return _format_run_markdown(task_id=w_res.get("task_id") or jid, channel=w_res.get("channel"), used_model=w_res.get("model") or p["model"], thinking=w_res.get("thinking") or p["thinking"], elapsed_ms=w_res.get("elapsed_ms"), result_path=rp, body=body, raw_res=w_res), False
-            return _json_resp(w_res, is_error=True)
+            def _promote():
+                if not bool((pr := _spawn_bg("mcp_run")).get("dispatched", False)):
+                    _log_correlation("error", note=_s(pr, "error", _s(pr, "reason", "auto_promote_spawn_failed")))
+                    return _json_resp(pr, is_error=True)
+                _log_correlation("start", task_id=(jid := str(pr["job_id"])))
+                wr = _ensure_chat_url(autopilot, jid, wr) if isinstance(wr := _wait_job_budget(autopilot, jid, budget, include_full_text=p["include_full_text"]), dict) else wr
+                if wr.get("timed_out"):
+                    return _json_resp({"ok": True, "status": "promoted_to_async", "reason": "sync_budget_exceeded", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}')", **({"chat_url": wr["chat_url"]} if wr.get("chat_url") else {})})
+                if wr.get("ok"):
+                    rp = wr.get("result_path")
+                    body, cmeta = _compact_reingest_body(autopilot, _read_quiet(rp) or (wr["result_text"] if isinstance(wr.get("result_text"), str) else ""), str(rp) if rp else None, p["cfg"], include_full_text=p["include_full_text"])
+                    if cmeta and cmeta.get("compacted") and not wr.get("reingest_saved_chars"):
+                        wr = {**wr, "reingest_saved_chars": cmeta.get("saved_chars")}
+                    return _fmt_md(f"[agy-bridge] task_id={wr.get('task_id') or jid} channel={wr.get('channel')} model={wr.get('model') or p['model']} thinking={wr.get('thinking') or p['thinking']} elapsed_ms={wr.get('elapsed_ms')}", rp, body, wr), False
+                return _json_resp(wr, is_error=True)
+            fk = None if (p["no_cache"] or p["files"] or p["diff"]) else f"run:{hashlib.sha256((' '.join(p['prompt'].split()) + '|' + p['task_type'] + '|' + str(p['model']) + '|' + str(p['preset'] or '')).encode()).hexdigest()[:16]}"
+            return _run_single_flight(fk, p["timeout_s"], _promote)[0]
 
     _log_correlation("start")
     t0 = time.monotonic()
     try:
         with _scoped_env(corr_env):
-            res = bridge.cmd_run(_build_run_namespace(p, bridge))
+            res = bridge.cmd_run(_make_run_ns(p, bridge))
     except BaseException as exc:
         _log_correlation("error", elapsed_ms=int(round(max(0.0, time.monotonic() - t0) * 1000)), note=f"{type(exc).__name__}: {exc}")
         raise
     wall_ms = int(round(max(0.0, time.monotonic() - t0) * 1000))
-    task_id, channel, used_model = res.get("task_id") or res.get("taskId"), res.get("channel") or res.get("mode"), res.get("selected_model") or p["model"]
-    elapsed_ms = _opt_int(res.get("elapsed_ms"), round_float=True)
-    if elapsed_ms is None and res.get("total_wall_s") is not None:
+    tid, ch, um = res.get("task_id") or res.get("taskId"), res.get("channel") or res.get("mode"), res.get("selected_model") or p["model"]
+    ems = _opt_int(res.get("elapsed_ms"), True)
+    if ems is None and res.get("total_wall_s") is not None:
         with contextlib.suppress(TypeError, ValueError):
-            elapsed_ms = int(round(float(res["total_wall_s"]) * 1000.0))
-    elapsed_ms = wall_ms if elapsed_ms is None else elapsed_ms
-    raw_status = str(res.get("status") or "OK").strip().upper()
-    final_status = "partial" if "PARTIAL" in raw_status else ("error" if (raw_status in ("ERROR", "FAIL", "FAILED") or res.get("error")) else "complete")
-    result_path = res.get("archived_result") or res.get("result_path") or res.get("outbox_result")
-    body = _read_text_quiet(result_path) or (res["result_md"] if isinstance(res.get("result_md"), str) else "")
-    orig_len = len(body)
-    body, comp_meta = _compact_reingest_body(autopilot, body, str(result_path) if result_path else None, p["cfg"], include_full_text=p["include_full_text"])
-    eff_saved_tok = int(res["reingest_saved_tokens_est"]) if res.get("reingest_saved_tokens_est") is not None else None
-    if comp_meta and comp_meta.get("compacted"):
-        saved_chars = int(comp_meta.get("saved_chars") or max(0, orig_len - len(body)))
-        if saved_chars > 0:
-            res = dict(res)
-            res.setdefault("reingest_saved_chars", saved_chars)
-            if not eff_saved_tok:
-                eff_saved_tok = max(1, (saved_chars + 3) // 4)
-                res["reingest_saved_tokens_est"] = eff_saved_tok
-    _log_correlation(
-        final_status, task_id=str(task_id) if task_id else None, channel=str(channel) if channel else None, used_model=str(used_model) if used_model else None,
-        elapsed_ms=elapsed_ms, slot_id=_opt_int(res.get("slot_id")), queue_wait_ms=_opt_int(res.get("queue_wait_ms"), round_float=True),
-        pool=str(res["pool"]) if res.get("pool") else None, account_index=_opt_int(res.get("account_index")), cascade_hops=_opt_int(res.get("cascade_hops")),
-        reingest_saved_tokens_est=eff_saved_tok, req_preset=p["preset"], note=str(res.get("error") or ""),
-    )
-    return _format_run_markdown(task_id=task_id, channel=channel, used_model=used_model, thinking=p["thinking"], elapsed_ms=elapsed_ms, result_path=result_path, body=body, raw_res=res), False
-
+            ems = int(round(float(res["total_wall_s"]) * 1000.0))
+    ems, rs = (wall_ms if ems is None else ems), _s(res, "status", "OK").upper()
+    fst = "partial" if "PARTIAL" in rs else ("error" if (rs in ("ERROR", "FAIL", "FAILED") or res.get("error")) else "complete")
+    rp = res.get("archived_result") or res.get("result_path") or res.get("outbox_result")
+    raw_body = _read_quiet(rp) or (res["result_md"] if isinstance(res.get("result_md"), str) else "")
+    body, cmeta = _compact_reingest_body(autopilot, raw_body, str(rp) if rp else None, p["cfg"], include_full_text=p["include_full_text"])
+    eff_tok = int(res["reingest_saved_tokens_est"]) if res.get("reingest_saved_tokens_est") is not None else None
+    if cmeta and cmeta.get("compacted") and (sc := int(cmeta.get("saved_chars") or max(0, len(raw_body) - len(body)))) > 0:
+        res = {**res, "reingest_saved_chars": res.get("reingest_saved_chars") or sc}
+        if not eff_tok:
+            eff_tok = res["reingest_saved_tokens_est"] = max(1, (sc + 3) // 4)
+    _log_correlation(fst, task_id=str(tid) if tid else None, channel=str(ch) if ch else None, used_model=str(um) if um else None, elapsed_ms=ems, reingest_saved_tokens_est=eff_tok, note=str(res.get("error") or ""), extra={"slot_id": _opt_int(res.get("slot_id")), "queue_wait_ms": _opt_int(res.get("queue_wait_ms"), True), "pool": str(res["pool"]) if res.get("pool") else None, "account_index": _opt_int(res.get("account_index")), "cascade_hops": _opt_int(res.get("cascade_hops")), "preset": p["preset"]})
+    return _fmt_md(f"[agy-bridge] task_id={tid} channel={ch} model={um} thinking={p['thinking']} elapsed_ms={ems}", rp, body, res), False
 
 def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
-    import autopilot  # noqa: E402
-
-    action = str(args.get("action") or "list").strip().lower()
-    if action == "list":
-        jobs = autopilot.list_jobs(limit=max(1, min(100, int(args.get("limit") or 20))), status_filter=args.get("status_filter") or None, prefix=str(args.get("prefix") or "").strip() or None)
+    import autopilot
+    act = _s(args, "action", "list").lower()
+    if act == "list":
+        jobs = autopilot.list_jobs(limit=max(1, min(100, int(args.get("limit") or 20))), status_filter=args.get("status_filter") or None, prefix=_s(args, "prefix") or None)
         return _json_resp({"ok": True, "count": len(jobs), "jobs": jobs})
-    if action == "handoff":
-        import bridge  # noqa: E402
+    if act == "handoff":
+        import bridge
         ctx = getattr(_DISPATCH_CTX, "current", None) or {}
-        proj = str(args.get("project") or "").strip() or (str(ctx["cwd"]) if ctx.get("cwd") else None)
-        return _json_resp(bridge.cmd_handoff(argparse.Namespace(bridge_root=None, remote=None, no_sync=True, from_brain=str(args.get("from_brain") or "latest"), project=proj, max_kb=16, brain_turns=6, out=str(args.get("out_path") or "").strip() or None, synthetic=False)))
-
-    raw_job_ids = args.get("job_ids")
-    if action == "wait" and isinstance(raw_job_ids, list) and raw_job_ids:
-        wm = str(args.get("wait_mode") or "all").strip().lower()
-        multi_res = autopilot.wait_jobs([str(x) for x in raw_job_ids], wait_mode=wm if wm in ("any", "all") else "all", timeout_s=float(args.get("timeout_seconds") or 120.0), include_full_text=bool(args.get("include_full_text", False)))
-        return _json_resp(multi_res, is_error=not bool(multi_res.get("ok")))
-
-    job_id = str(args.get("job_id") or "").strip()
-    if not job_id:
-        return _format_tool_error(f"Missing required parameter 'job_id' for action='{action}'", "Pass job_id='...' or call jobs(action='list')."), True
-    include_full_text = bool(args.get("include_full_text", False))
-    if action == "status":
-        job = autopilot.get_job(job_id, include_result=include_full_text)
-        return _json_resp({"ok": True, "job": job}) if job is not None else (_format_tool_error(f"Job not found: {job_id}", "Call jobs(action='list') to inspect active and recent job IDs."), True)
-    if action == "cancel":
-        res = autopilot.cancel_job(job_id)
-        return _json_resp(res, is_error=not bool(res.get("ok")))
-    if action != "wait":
-        return _format_tool_error(f"Unknown jobs action: {action!r}", "Valid actions: list, status, wait, cancel, handoff."), True
-
-    timeout_s, cancel_ev = float(args.get("timeout_seconds") or 120.0), (getattr(_DISPATCH_CTX, "current", None) or {}).get("cancel_event")
-    if cancel_ev is not None and hasattr(cancel_ev, "is_set"):
-        deadline, res = time.monotonic() + max(0.01, timeout_s), {"ok": True, "timed_out": True, "status": "running"}
-        while not cancel_ev.is_set() and (rem := deadline - time.monotonic()) > 0:
-            res = _wait_job_with_budget(autopilot, job_id, min(0.25, rem), include_full_text=include_full_text)
-            if not (isinstance(res, dict) and res.get("timed_out") and res.get("status") in ("queued", "running")):
+        return _json_resp(bridge.cmd_handoff(argparse.Namespace(bridge_root=None, remote=None, no_sync=True, from_brain=_s(args, "from_brain", "latest"), project=_s(args, "project") or (str(ctx["cwd"]) if ctx.get("cwd") else None), max_kb=16, brain_turns=6, out=_s(args, "out_path") or None, synthetic=False)))
+    if act == "wait" and isinstance(jids := args.get("job_ids"), list) and jids:
+        wm = _s(args, "wait_mode", "all").lower()
+        return _json_resp(mr := autopilot.wait_jobs([str(x) for x in jids], wait_mode=wm if wm in ("any", "all") else "all", timeout_s=float(args.get("timeout_seconds") or 120.0), include_full_text=bool(args.get("include_full_text", False))), not bool(mr.get("ok")))
+    if not (jid := _s(args, "job_id")):
+        return _fmt_err(f"Missing required parameter 'job_id' for action='{act}'", "Pass job_id='...' or call jobs(action='list')."), True
+    inc = bool(args.get("include_full_text", False))
+    if act == "status":
+        return _json_resp({"ok": True, "job": job}) if (job := autopilot.get_job(jid, include_result=inc)) is not None else (_fmt_err(f"Job not found: {jid}", "Call jobs(action='list') to inspect active and recent job IDs."), True)
+    if act == "cancel":
+        return _json_resp(res := autopilot.cancel_job(jid), not bool(res.get("ok")))
+    if act != "wait":
+        return _fmt_err(f"Unknown jobs action: {act!r}", "Valid actions: list, status, wait, cancel, handoff."), True
+    tmo, cev = float(args.get("timeout_seconds") or 120.0), (getattr(_DISPATCH_CTX, "current", None) or {}).get("cancel_event")
+    if cev is not None and hasattr(cev, "is_set"):
+        dl, res = time.monotonic() + max(0.01, tmo), {"ok": True, "timed_out": True, "status": "running"}
+        while not cev.is_set() and (rem := dl - time.monotonic()) > 0:
+            if not (isinstance(res := _wait_job_budget(autopilot, jid, min(0.25, rem), include_full_text=inc), dict) and res.get("timed_out") and res.get("status") in ("queued", "running")):
                 break
-        if cancel_ev.is_set():
-            return _json_resp({"ok": False, "cancelled": True, "job_id": job_id, "error": "Wait cancelled by notifications/cancelled"}, is_error=True)
-    elif include_full_text:
-        res = _call_with_supported_kwargs(autopilot.wait_job, {"job_id": job_id, "timeout_s": timeout_s}, {"include_full_text": True})
+        if cev.is_set():
+            return _json_resp({"ok": False, "cancelled": True, "job_id": jid, "error": "Wait cancelled by notifications/cancelled"}, True)
     else:
-        res = autopilot.wait_job(job_id, timeout_s=timeout_s)
-
+        res = _call_supported(autopilot.wait_job, {"job_id": jid, "timeout_s": tmo}, {"include_full_text": True}) if inc else autopilot.wait_job(jid, timeout_s=tmo)
     if isinstance(res, dict):
-        res = _ensure_payload_chat_url(autopilot, job_id, res)
+        res = _ensure_chat_url(autopilot, jid, res)
     if isinstance(res, dict) and res.get("timed_out") is True and res.get("status") in ("queued", "running"):
-        return _still_running_payload(job_id, res)
+        return _json_resp({"ok": True, "timed_out": True, "job_id": jid, "status": "still_running", "job_status": str(res.get("status")), "hint": f"Job {jid} is still {res.get('status')}. Call jobs(action='wait', job_id='{jid}') again to continue waiting.", **{k: res[k] for k in ("model", "thinking", "chat_url") if res.get(k) is not None and (k != "chat_url" or res[k])}})
     if res.get("ok") and isinstance(res.get("result_text"), str) and res["result_text"].strip():
-        body, comp_meta = _compact_reingest_body(autopilot, res["result_text"], str(res.get("result_path")) if res.get("result_path") else None, autopilot.load_autopilot_config(), include_full_text=include_full_text)
-        res_hdr = {**res, "reingest_saved_chars": res.get("reingest_saved_chars") or (comp_meta.get("saved_chars") if comp_meta else None)}
-        head = " ".join([f"[agy-bridge autopilot job={job_id}] status=done channel={res.get('channel')} model={res.get('model')} thinking={res.get('thinking')} elapsed_ms={res.get('elapsed_ms')}", *_format_header_extras(res_hdr, res.get("result_path"), include_account=False)])
-        return f"{head}\n\n{body}", False
-    return _json_resp(res, is_error=not bool(res.get("ok")))
-
+        body, cmeta = _compact_reingest_body(autopilot, res["result_text"], str(res.get("result_path")) if res.get("result_path") else None, autopilot.load_autopilot_config(), include_full_text=inc)
+        rh = {**res, "reingest_saved_chars": res.get("reingest_saved_chars") or (cmeta.get("saved_chars") if cmeta else None)}
+        return _fmt_md(f"[agy-bridge autopilot job={jid}] status=done channel={res.get('channel')} model={res.get('model')} thinking={res.get('thinking')} elapsed_ms={res.get('elapsed_ms')}", res.get("result_path"), body, rh, False), False
+    return _json_resp(res, not bool(res.get("ok")))
 
 def _handle_usage_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
-    import usage_report  # noqa: E402
+    import usage_report
+    rep = usage_report.build_usage_report(resolve_bridge_root(None), days=int(args["days"]) if args.get("days") is not None else 14, today_only=bool(args.get("today", False)), since_iso=args.get("since") or None, until_iso=args.get("until") or None, include_synthetic=bool(args.get("include_synthetic", False)), model_filter=args.get("model") or None, channel_filter=args.get("channel") or None, task_type_filter=args.get("task_type") or None)
+    return _json_resp(rep) if _s(args, "format", "summary").lower() == "json" else (usage_report.render_usage_terminal(rep, show_cost=bool(args.get("show_cost", False))), False)
 
-    rep = usage_report.build_usage_report(
-        resolve_bridge_root(None), days=int(args["days"]) if args.get("days") is not None else 14, today_only=bool(args.get("today", False)),
-        since_iso=args.get("since") or None, until_iso=args.get("until") or None, include_synthetic=bool(args.get("include_synthetic", False)),
-        model_filter=args.get("model") or None, channel_filter=args.get("channel") or None, task_type_filter=args.get("task_type") or None,
-    )
-    return _json_resp(rep) if str(args.get("format") or "summary").strip().lower() == "json" else (usage_report.render_usage_terminal(rep, show_cost=bool(args.get("show_cost", False))), False)
-
+def _handle_uds_op(op, params, ctx):
+    if op == "bridge_jobs":
+        txt, err = _handle_jobs_tool(params)
+        return {"ok": not err, "text": txt}
+    if op == "bridge_ask":
+        pa = dict(params)
+        if not pa.get("project") and ctx.get("cwd") and (pa.get("files") or pa.get("diff")):
+            pa["project"] = str(ctx["cwd"])
+        if st := str(pa.pop("stdin_text", "") or ctx.get("stdin_text") or "").strip():
+            pa["prompt"] = f"{pr}\n\n```text\n{st}\n```" if (pr := _s(pa, "prompt")) else st
+        pa.setdefault("compact", True)
+        txt, err = _handle_run_tool(pa, ctx=ctx)
+        return {"ok": not err, "text": txt}
+    if op == "bridge_digest":
+        import pool_router
+        with _scoped_ctx_env(ctx):
+            b_root = resolve_bridge_root(None)
+        proj, rf = _s(params, "project") or _s(ctx, "cwd"), params.get("files")
+        rels = [x.strip() for x in rf.split(",") if x.strip()] if isinstance(rf, str) else [str(x).strip() for x in (rf or ()) if str(x).strip()]
+        fhashes = dict(params.get("file_hashes") or ctx.get("file_hashes") or {})
+        for r in (rels if (not fhashes and proj) else ()):
+            if (fp := Path(proj) / r).is_file():
+                fhashes[r] = hashlib.sha256(fp.read_bytes()).hexdigest()
+        key, rcid = pool_router.compute_digest_key(fhashes or {r: "" for r in rels}, schema_ver=_s(params, "schema_ver", "v1")), _resolve_caller_meta(ctx).get("root_conversation_id") or ""
+        if not bool(params.get("refresh") or params.get("no_cache")) and (hit := pool_router.read_file_digest(key, root=b_root)):
+            rcid and rels and pool_router.update_swarm_digest_index(rcid, rels, hit["rel_path"], root=b_root)
+            return {"ok": True, "digest_cache_hit": True, "coalesced_waiter": False, **{k: hit[k] for k in ("key", "digest_path", "rel_path", "content", "meta")}}
+        def _build():
+            txt, err = _handle_run_tool({**params, "files": rels, "project": proj or None, "prompt": params.get("prompt") or "Produce a concise <=2.5KB structural file digest (public symbols + line spans, invariants, cross-module calls, traps).", "compact": True, "background": False}, ctx=ctx)
+            if err:
+                return {"ok": False, "error": txt}
+            md_p = pool_router.write_file_digest(key, txt, meta={"files": rels, "schema_ver": _s(params, "schema_ver", "v1")}, root=b_root)
+            rel_p = f"04_SNAPSHOTS/digests/{key[:16]}.md"
+            md_p and rcid and rels and pool_router.update_swarm_digest_index(rcid, rels, rel_p, root=b_root)
+            return {"ok": True, "digest_cache_hit": False, "key": key, "digest_path": str(md_p) if md_p else None, "rel_path": rel_p, "content": txt}
+        res, waited = _run_single_flight(f"digest:{key}", float(params.get("timeout_seconds") or 180.0), _build)
+        if waited and (hit2 := pool_router.read_file_digest(key, root=b_root)):
+            return {"ok": True, "digest_cache_hit": True, "coalesced_waiter": True, **{k: hit2[k] for k in ("key", "digest_path", "rel_path", "content", "meta")}}
+        return {**res, "coalesced_waiter": waited} if isinstance(res, dict) else {"ok": False, "error": "digest_failed"}
+    if op == "bridge_fanout":
+        rows = [json.loads(t) if t.strip().startswith("{") else {"ok": not e, "text": t} for sp in (params.get("specs") if isinstance(params.get("specs"), list) else ()) if isinstance(sp, dict) for t, e in [_handle_run_tool({**sp, "background": True}, ctx=ctx)]]
+        return {"ok": bool(rows), "job_ids": [r["job_id"] for r in rows if r.get("job_id")], "jobs": rows}
+    return {"ok": False, "error": f"Unknown UDS op: {op}"}
 
 _TOOL_HANDLERS = {"autopilot": _handle_autopilot_tool, "run": _handle_run_tool, "jobs": _handle_jobs_tool, "usage": _handle_usage_tool}
-_STATIC_RPC_METHODS: Dict[str, Dict[str, Any]] = {"ping": {}, "tools/list": {"tools": TOOL_DEFINITIONS}, "resources/list": {"resources": []}, "resources/templates/list": {"resourceTemplates": []}, "prompts/list": {"prompts": []}}
-
-
-def _rpc_err(req_id: Any, code: int, message: str) -> Dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
-
+_STATIC_RPC = {"ping": {}, "tools/list": {"tools": TOOL_DEFINITIONS}, "resources/list": {"resources": []}, "resources/templates/list": {"resourceTemplates": []}, "prompts/list": {"prompts": []}}
+_UDS_METHODS = frozenset({"bridge_ask", "bridge_digest", "bridge_jobs", "bridge_fanout"})
+_rpc_err = lambda rid, code, msg: {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": msg}}
 
 def handle_jsonrpc_message(msg: Any) -> Optional[Dict[str, Any]]:
-    """Process one parsed JSON-RPC 2.0 message and return response dict (or None for notifications)."""
     if not isinstance(msg, dict):
         return _rpc_err(None, -32600, "Invalid Request: expected JSON object")
     if "id" not in msg:
         return None
-    req_id, method = msg.get("id"), msg.get("method")
+    rid, method = msg.get("id"), msg.get("method")
     if not isinstance(method, str) or not method:
-        return _rpc_err(req_id, -32600, "Invalid Request: missing method")
-    params = {} if msg.get("params") is None else msg.get("params")
-    if not isinstance(params, dict):
-        return _rpc_err(req_id, -32602, "Invalid params: expected object")
+        return _rpc_err(rid, -32600, "Invalid Request: missing method")
+    if not isinstance(params := ({} if msg.get("params") is None else msg.get("params")), dict):
+        return _rpc_err(rid, -32602, "Invalid params: expected object")
     if method == "initialize":
-        requested = str(params.get("protocolVersion") or "").strip()
-        proto = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": proto, "capabilities": {"tools": {}}, "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}}}
-    if method in _STATIC_RPC_METHODS:
-        return {"jsonrpc": "2.0", "id": req_id, "result": _STATIC_RPC_METHODS[method]}
+        req = _s(params, "protocolVersion")
+        return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": req if req in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION, "capabilities": {"tools": {}}, "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}}}
+    if method in _STATIC_RPC:
+        return {"jsonrpc": "2.0", "id": rid, "result": _STATIC_RPC[method]}
+    if (method.startswith("uds/") and method[4:] in _UDS_METHODS) or method in _UDS_METHODS:
+        with _isolate_stdout():
+            return {"jsonrpc": "2.0", "id": rid, "result": _handle_uds_op(method[4:] if method.startswith("uds/") else method, params, getattr(_DISPATCH_CTX, "current", None) or {})}
     if method != "tools/call":
-        return _rpc_err(req_id, -32601, f"Method not found: {method}")
-
-    name = str(params.get("name") or "").strip()
-    handler = _TOOL_HANDLERS.get(name)
-    if handler is None:
-        valid_tools = [str(t.get("name") or "") for t in TOOL_DEFINITIONS if t.get("name")]
+        return _rpc_err(rid, -32601, f"Method not found: {method}")
+    if (handler := _TOOL_HANDLERS.get(name := _s(params, "name"))) is None:
+        vtools = [str(t.get("name") or "") for t in TOOL_DEFINITIONS if t.get("name")]
         short = next((name[len(p):] for p in ("mcp_agy-gemini-bridge_bridge_", "bridge_") if name.startswith(p)), name)
-        close = difflib.get_close_matches(short, valid_tools, n=1, cutoff=0.4) or (difflib.get_close_matches(name, valid_tools, n=1, cutoff=0.4) if short != name else [])
-        did_you = f" Did you mean '{close[0]}'?" if close else ""
-        return _rpc_err(req_id, -32602, f"Unknown tool: {name}.{did_you} Hint: Available tools: {', '.join(valid_tools)}")
-
-    raw_args = params.get("arguments")
-    if raw_args is None:
-        tool_args: Dict[str, Any] = {}
-    elif isinstance(raw_args, dict):
-        tool_args = raw_args
-    elif isinstance(raw_args, str) and raw_args.strip().startswith("{"):
+        close = difflib.get_close_matches(short, vtools, n=1, cutoff=0.4) or (difflib.get_close_matches(name, vtools, n=1, cutoff=0.4) if short != name else [])
+        return _rpc_err(rid, -32602, f"Unknown tool: {name}.{f' Did you mean {close[0]!r}?' if close else ''} Hint: Available tools: {', '.join(vtools)}")
+    ra = params.get("arguments")
+    if ra is None or isinstance(ra, dict):
+        targs = ra or {}
+    elif isinstance(ra, str) and ra.strip().startswith("{"):
         try:
-            parsed = json.loads(raw_args)
-            if not isinstance(parsed, dict):
+            if not isinstance(targs := json.loads(ra), dict):
                 raise ValueError("must be JSON object")
-            tool_args = parsed
         except Exception as exc:
-            return _rpc_err(req_id, -32602, f"Invalid arguments JSON: {exc}")
+            return _rpc_err(rid, -32602, f"Invalid arguments JSON: {exc}")
     else:
-        return _rpc_err(req_id, -32602, f"Invalid params: arguments for '{name}' must be an object")
-
+        return _rpc_err(rid, -32602, f"Invalid params: arguments for '{name}' must be an object")
     try:
         ctx = getattr(_DISPATCH_CTX, "current", None) or {}
-        use_ctx = name in ("autopilot", "usage") or (name == "jobs" and str(tool_args.get("action") or "list").strip().lower() != "wait")
-        with (_scoped_ctx_env(ctx) if use_ctx else contextlib.nullcontext()), contextlib.redirect_stdout(io.StringIO()):
-            text, is_error = handler(tool_args)
-        out_text = _format_tool_error(str(text)) if is_error else str(text)
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": out_text}], "isError": bool(is_error)}}
+        use_ctx = name in ("autopilot", "usage") or (name == "jobs" and _s(targs, "action", "list").lower() != "wait")
+        with (_scoped_ctx_env(ctx) if use_ctx else contextlib.nullcontext()), _isolate_stdout():
+            text, is_err = handler(targs, ctx=ctx) if name == "run" else handler(targs)
+        return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": _fmt_err(str(text)) if is_err else str(text)}], "isError": bool(is_err)}}
     except BaseException as exc:
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": _format_tool_error(f"Tool error ({type(exc).__name__}): {exc}")}], "isError": True}}
-
+        return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": _fmt_err(f"Tool error ({type(exc).__name__}): {exc}")}], "isError": True}}
 
 def dispatch_rpc_request(msg: Any, context: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-    """Process one JSON-RPC request with thread-local caller context."""
-    prev_ctx = getattr(_DISPATCH_CTX, "current", None)
-    _DISPATCH_CTX.current = dict(context) if isinstance(context, dict) else {}
+    prev, _DISPATCH_CTX.current = getattr(_DISPATCH_CTX, "current", None), dict(context) if isinstance(context, dict) else {}
     try:
         return handle_jsonrpc_message(msg)
     finally:
-        _DISPATCH_CTX.current = prev_ctx
+        _DISPATCH_CTX.current = prev
 
-def _read_next_frame(stream: BinaryIO) -> Optional[Tuple[bytes, bool]]:
-    """Read one JSON-RPC message supporting both Content-Length and NDJSON framing."""
+def _read_next_frame(stream):
     while (line := stream.readline()):
-        stripped = line.strip()
-        if not stripped:
+        if not (s := line.strip()):
             continue
-        if stripped.lower().startswith(b"content-length:"):
+        if s.lower().startswith(b"content-length:"):
             try:
-                content_length = int(stripped.split(b":", 1)[1].strip())
+                cl = int(s.split(b":", 1)[1].strip())
             except ValueError:
                 return (b"{}", True)
-            if content_length < 0 or content_length > MAX_FRAME_BYTES:
+            if cl < 0 or cl > MAX_FRAME_BYTES:
                 return None
             while (hdr := stream.readline()) and hdr not in (b"\r\n", b"\n"):
                 pass
-            body = stream.read(content_length)
-            return (body, True) if body else None
-        return (stripped, False)
-    return None
+            return (body, True) if (body := stream.read(cl)) else None
+        return (s, False)
 
-def _write_frame(stream: BinaryIO, payload: Dict[str, Any], use_content_length: bool) -> None:
+def _write_frame(stream, payload, use_cl):
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    stream.write((f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw) if use_content_length else (raw + b"\n"))
+    stream.write((f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw) if use_cl else (raw + b"\n"))
     stream.flush()
 
 def serve_stdio(in_stream: Optional[BinaryIO] = None, out_stream: Optional[BinaryIO] = None) -> int:
     inp, out = in_stream or sys.stdin.buffer, out_stream or sys.stdout.buffer
     while (frame := _read_next_frame(inp)) is not None:
-        raw_bytes, use_cl = frame
         try:
-            msg = json.loads(raw_bytes.decode("utf-8"))
+            msg = json.loads(frame[0].decode("utf-8"))
         except Exception:
-            _write_frame(out, _rpc_err(None, -32700, "Parse error"), use_cl)
+            _write_frame(out, _rpc_err(None, -32700, "Parse error"), frame[1])
             continue
         if (reply := handle_jsonrpc_message(msg)) is not None:
-            _write_frame(out, reply, use_cl)
+            _write_frame(out, reply, frame[1])
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(serve_stdio())
