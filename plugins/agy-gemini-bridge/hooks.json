@@ -24,6 +24,16 @@
             "timeout": 3
           }
         ]
+      },
+      {
+        "matcher": "swarm|invoke_subagent|run_workflow",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/agy_guard.py --platform agy --event PreToolUse",
+            "timeout": 3
+          }
+        ]
       }
     ],
     "PostToolUse": [
