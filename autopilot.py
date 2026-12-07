@@ -43,6 +43,12 @@ _EXPLICIT_FILE_TOKEN_RE = re.compile(rf"(?:(?<=^)|(?<=[\s\"'`(,;]))(?:(?:\./)?[A
 _SENSITIVE_FILE_BASENAME_RE = re.compile(r"(?:^\.env(?:\.|$)|\.pem$|\.key$|\.p12$|\.pfx$|id_rsa|id_ed25519|\.netrc$|secrets?\.|credentials?\.)", re.I)
 _SAFETY_R4, _URL_STRIP_RE, _INLINE_SECRET_RE = _safety_rules()
 _LOCAL_CONTEXT_HINT_RE = _SAFETY_R4[3][1]
+_BARE_SESSION_REF_RE = re.compile(r"^(?:\u7ee7\u7eed(?:\u6267\u884c|\u5427)?|continue|go\s+on|proceed|resume)[.!?~\s]*$", re.I)
+_RESEARCH_AUDIT_INTENT_RE = re.compile(
+    r"(?:(?<![A-Za-z])(?:research|audit|analy[sz]e|analysis|architect(?:ure)?|blind-audit|review|inspect|investigate|diagnos(?:e|is)|compar(?:e|ison)|benchmark|invariants?|root\s+cause|explain|summar(?:y|ize))(?![A-Za-z])"
+    r"|(?:\u5ba1\u8ba1|\u5206\u6790|\u67b6\u6784|\u6392\u67e5|\u5bf9\u6bd4|\u8bc4\u5ba1|\u6478\u5e95|\u7814\u7a76|\u6839\u56e0|\u603b\u7ed3|\u89e3\u91ca))",
+    re.I,
+)
 _REPO_ROOT = Path(__file__).resolve().parent
 def guard_config_path() -> Path: return _home_dir() / ".config" / "agy-gemini-bridge" / "guard.json"
 def cache_root_dir() -> Path: return _home_dir() / ".cache" / "agy-guard"
@@ -225,7 +231,7 @@ def read_local_llm_health_cached(cfg: Optional[Mapping[str, Any]] = None) -> Tup
     """Read cached local :11435 health strictly from disk via pool_router (ZERO live network sockets)."""
     eff_cfg = cfg if cfg is not None else load_autopilot_config()
     llm_url = _s(eff_cfg.get("local_llm_url") or DEFAULT_AUTOPILOT_CONFIG["local_llm_url"])
-    ttl_s = float(_clamp(eff_cfg.get("local_llm_health_ttl_s", 30), float, 1.0, 3600.0) or 30.0)
+    ttl_s = float(_clamp(eff_cfg.get("local_llm_health_ttl_s", 180), float, 1.0, 3600.0) or 180.0)
     if (pr := _try_import("pool_router")) is not None and hasattr(pr, "probe_local_llm_cached"):
         with contextlib.suppress(Exception):
             return pr.probe_local_llm_cached(llm_url=llm_url, ttl_s=ttl_s, allow_live_probe=False)
@@ -274,11 +280,13 @@ def is_safe_for_background_predispatch(prompt: str, *, tier: str, max_chars: int
     if (normalize_browser_policy(browser_policy) if browser_policy is not None else resolve_browser_policy(cfg=cfg)) != "warm-pool":
         eff_att = bool(existing_attached_bg_dispatch) if existing_attached_bg_dispatch is not None else (eb if (eb := _env_bool("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH")) is not None else bool((cfg if cfg is not None else load_autopilot_config()).get("existing_attached_bg_dispatch", False)))
         if not eff_att: return False, "existing_chrome_policy"
-        return (True, "eligible") if probe_existing_chrome_ready(timeout_s=0.01, cfg=cfg)[0] else (False, "existing_chrome_not_ready")
+        return (True, "eligible") if probe_existing_chrome_ready(timeout_s=0.05, cfg=cfg)[0] else (False, "existing_chrome_not_ready")
     return (False, "daemon_not_running") if (daemon_alive is False or (daemon_alive is None and not probe_warm_daemon(want_status=False, timeout_s=0.06)[0])) else (True, "eligible")
-def _plan(dispatch: bool, reason: str, files: Sequence[str] = (), *vals: Any) -> Dict[str, Any]:
+def _plan(dispatch: bool, reason: str, files: Sequence[str] = (), *vals: Any, extra: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     out: Dict[str, Any] = {"dispatch": dispatch, "tier": vals[0] if vals else None, "pool": vals[1] if vals else None, "files": list(files), "reason": reason}
-    if dispatch: out.update(zip(("tier", "pool", "mode", "model", "thinking", "task_type", "preset", "compact"), vals))
+    if dispatch:
+        out.update(zip(("tier", "pool", "mode", "model", "thinking", "task_type", "preset", "compact"), vals))
+        if extra: out.update(extra)
     return out
 def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optional[str] = None, cfg: Optional[Mapping[str, Any]] = None, local_llm_healthy: bool = False, chrome_ready: bool = False, daemon_alive: bool = False, repo_planning: bool = False, execution_writing: bool = False, task_type: Optional[str] = None, model: Optional[str] = None, thinking: Optional[str] = None) -> Dict[str, Any]:
     """Evaluate 3-tier background pre-dispatch plan with zero live network sockets."""
@@ -286,14 +294,22 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
     if bad := next((r for c, r in ((not text, "empty_prompt"), (not eff_cfg.get("autopilot", True), "autopilot_off"), (not eff_cfg.get("background_dispatch", True), "bg_dispatch_disabled"), (bool(_INLINE_SECRET_RE.search(text)), "possible_inline_secret")) if c), None):
         return _plan(False, bad)
     scan_text, files = _URL_STRIP_RE.sub(" ", text), extract_explicit_existing_files(text, cwd=cwd)
-    if hit := next((r for r, p in _SAFETY_R4[:3] if p.search(scan_text)), None): return _plan(False, hit, files)
+    if hit := next((r for r, p in _SAFETY_R4[1:3] if p.search(scan_text)), None): return _plan(False, hit, files)
+    if _BARE_SESSION_REF_RE.match(scan_text.strip()): return _plan(False, "session_referential", files)
     has_local, compact = bool(_LOCAL_CONTEXT_HINT_RE.search(scan_text)), bool(eff_cfg.get("compact_output_default", True))
     tiers = [t.lower() for t in _dedup_strs(eff_cfg.get("predispatch_tiers")) if t.lower() in VALID_PREDISPATCH_TIERS] or list(VALID_PREDISPATCH_TIERS)
     norm_tier, eff_tt, allow_lh = _s(tier or "everyday").lower(), _s(task_type or ("content-draft" if execution_writing else "research")), bool(eff_cfg.get("allow_local_heavy_fallback", False))
+    has_mut = bool(_SAFETY_R4[0][1].search(scan_text))
+    strong_research = bool(repo_planning or _s(task_type).lower() in ("research", "architecture", "blind-audit") or _RESEARCH_AUDIT_INTENT_RE.search(scan_text))
+    if has_mut and not files and not strong_research:
+        return _plan(False, "mutation_intent", files)
+    if has_mut and eff_tt not in ("research", "architecture", "blind-audit"):
+        eff_tt = "architecture" if repo_planning else "research"
+    mut_extra = {"read_only_scoped": True, "prompt": f"Read-only analysis scoped to {', '.join(files)}: {text}" if files else f"Read-only analysis: {text}"} if has_mut else None
     heavy_a = bool(repo_planning or eff_tt in PLAN_AUDIT_TASK_TYPES or norm_tier == "heavy_explicit" or (norm_tier == "heavy" and not allow_lh))
 
     if bool(eff_cfg.get("local_llm_auto", True)) and local_llm_healthy and len(text) <= int(eff_cfg.get("local_llm_max_chars", 6000) or 6000) and not files and not has_local and (norm_tier in ("everyday", "research") or allow_lh) and not heavy_a:
-        return _plan(True, "local_llm_fast_predispatch", (), "local", "local-llm", "local-llm", str(eff_cfg.get("local_llm_model") or DEFAULT_AUTOPILOT_CONFIG["local_llm_model"]), "Low", "research", None, compact)
+        return _plan(True, "local_llm_fast_predispatch", (), "local", "local-llm", "local-llm", str(eff_cfg.get("local_llm_model") or DEFAULT_AUTOPILOT_CONFIG["local_llm_model"]), "Low", "research", None, compact, extra=mut_extra)
     if not (chrome_ready or daemon_alive):
         return _plan(False, "references_local_context" if (has_local and not files) else ("daemon_not_running" if resolve_browser_policy(cfg=eff_cfg) == "warm-pool" else ("existing_chrome_not_ready" if eff_cfg.get("existing_attached_bg_dispatch", False) else "existing_chrome_policy")))
 
@@ -301,15 +317,17 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
     ev_t = str(thinking or eff_cfg.get("default_execution_thinking" if execution_writing else "default_everyday_thinking") or "High")
     bg_max = int(eff_cfg.get("bg_dispatch_max_chars", 4000) or 4000)
     if norm_tier == "everyday" and "everyday" in tiers and len(text) <= bg_max and not files and not has_local:
-        return _plan(True, "everyday_web_predispatch", (), "everyday", "web-gemini", "auto", ev_m, ev_t, eff_tt, None, compact)
+        return _plan(True, "everyday_web_predispatch", (), "everyday", "web-gemini", "auto", ev_m, ev_t, eff_tt, None, compact, extra=mut_extra)
     if norm_tier == "research" and "research" in tiers and not files and not has_local and len(text) <= 12000:
         rm, rt, rtt = str(model or (eff_cfg.get("default_heavy_model") if repo_planning else ev_m) or "4 Hydrogen"), str(thinking or (eff_cfg.get("default_heavy_thinking") if repo_planning else ev_t) or "High"), ("architecture" if (repo_planning or eff_tt == "architecture") else eff_tt)
-        return _plan(True, "research_self_contained_predispatch", (), "research", "web-gemini", "auto", rm, rt, rtt, "wish-plan" if rtt == "architecture" else None, compact)
+        return _plan(True, "research_self_contained_predispatch", (), "research", "web-gemini", "auto", rm, rt, rtt, "wish-plan" if rtt == "architecture" else None, compact, extra=mut_extra)
     if "heavy_explicit" in tiers and files:
         r_set, r_names = set(files), {Path(f).name for f in files}
-        if not [mf for m in _LOCAL_CONTEXT_FILE_EXT_RE.finditer(scan_text) if (mf := m.group(0).strip().lstrip("./")) not in r_set and Path(mf).name not in r_names]:
-            hm, ht, htt = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), str(thinking or eff_cfg.get("default_heavy_thinking") or "XHigh"), str(task_type or ("architecture" if repo_planning else "research"))
-            return _plan(True, "heavy_explicit_files_predispatch", files, "heavy_explicit", "web-gemini", "auto", hm, ht, htt, "wish-audit" if htt == "blind-audit" else None, compact)
+        if not [mf for m in _LOCAL_CONTEXT_FILE_EXT_RE.finditer(scan_text) if (mf := m.group(0).strip().lstrip("./")) not in r_set and Path(mf).name not in r_names and _SENSITIVE_FILE_BASENAME_RE.search(Path(mf).name)]:
+            htt = str(task_type or ("architecture" if repo_planning else "research"))
+            if has_mut and htt not in ("research", "architecture", "blind-audit"): htt = "architecture" if repo_planning else "research"
+            hm, ht = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), str(thinking or eff_cfg.get("default_heavy_thinking") or "XHigh")
+            return _plan(True, "heavy_explicit_files_predispatch", files, "heavy_explicit", "web-gemini", "auto", hm, ht, htt, "wish-audit" if htt == "blind-audit" else None, compact, extra=mut_extra)
     return _plan(False, "references_local_context" if has_local else ("exceeds_max_chars" if len(text) > bg_max else "not_eligible"), files)
 
 def _job_file_path(job_id: str) -> Path:
@@ -394,7 +412,7 @@ def _is_fn_monkeypatched(mod: Any, attr: str, expected_mod: str) -> bool:
     fn = getattr(mod, attr, None)
     return fn is not None and (type(fn).__module__.startswith("unittest.mock") or hasattr(fn, "assert_called") or getattr(fn, "__module__", None) != expected_mod or getattr(fn, "__name__", None) != attr)
 
-def probe_existing_chrome_ready(timeout_s: float = 0.01, cfg: Optional[Mapping[str, Any]] = None, *, bridge_root: Optional[Path] = None, cdp_url: Optional[str] = None) -> Tuple[bool, Dict[str, Any]]:
+def probe_existing_chrome_ready(timeout_s: float = 0.05, cfg: Optional[Mapping[str, Any]] = None, *, bridge_root: Optional[Path] = None, cdp_url: Optional[str] = None) -> Tuple[bool, Dict[str, Any]]:
     """Fast fail-closed check for an attached Chrome DevTools port + free non-heavy slot."""
     eff_t = max(0.002, min(1.0, float(timeout_s)))
     try:
@@ -757,7 +775,7 @@ def _safe_pr(pr: Any, attr: str, fallback: Any, *args: Any, **kwargs: Any) -> An
 def autopilot_pools(*, bridge_root: Optional[str] = None, allow_live_probe: bool = True) -> Dict[str, Any]:
     """Return live multi-pool readiness: Local :11435, Web Gemini accounts, HTTP API, Warm Pool."""
     cfg, b_root, pr = load_autopilot_config(), resolve_bridge_root(Path(bridge_root) if bridge_root else None), _try_import("pool_router")
-    llm_url, ttl_s = _s(cfg.get("local_llm_url") or DEFAULT_AUTOPILOT_CONFIG["local_llm_url"]), float(cfg.get("local_llm_health_ttl_s", 30) or 30)
+    llm_url, ttl_s = _s(cfg.get("local_llm_url") or DEFAULT_AUTOPILOT_CONFIG["local_llm_url"]), float(cfg.get("local_llm_health_ttl_s", 180) or 180)
     local_ok, local_info = _safe_pr(pr, "probe_local_llm_cached", lambda exc: (False, {"healthy": False, "error": type(exc).__name__} if exc else {"healthy": False}), llm_url=llm_url, ttl_s=ttl_s, allow_live_probe=allow_live_probe)
     accts = _safe_pr(pr, "get_account_pool_status", lambda exc: {"error": type(exc).__name__ if exc else "pool_router_unavailable", "accounts": []}, b_root, cfg=cfg)
     api_ok, api_info = _safe_pr(pr, "check_http_api_available", lambda exc: (False, {"available": False, "error": type(exc).__name__ if exc else "pool_router_unavailable"}), cfg=cfg)
