@@ -53,6 +53,9 @@ _GUARD_DEFAULTS: Dict[str, Any] = {
     "cum_lines_soft": 1200, "cum_lines_hard": 2000, "cum_bytes_soft": 61440, "cum_bytes_hard": 102400,
     "per_file_slice_promote_lines": 400, "extra_whitelist_segments": (),
     "swarm_brief_inject": True, "swarm_brief_max_chars": 360, "swarm_pre_offload_hint": True, "subagent_pool_budget": True,
+    "m1_readonly_redirect": True, "m2_predigest_inline": True, "m2_max_bg_web_tabs": 2, "m2_inline_max_chars": 1800,
+    "subagent_read_cap": [1, 400, 25600], "m1_failopen_window_s": 300, "m1_primed_ttl_s": 1800, "m1_spawns_per_bridge": 4,
+    "bridge_in_progress_ttl_s": 90,
 }
 _INT_CLAMP = {
     "max_concurrent_bg_jobs": (1, 16), "bg_dispatch_max_chars": (256, 16000), "local_llm_max_chars": (256, 32000),
@@ -60,6 +63,8 @@ _INT_CLAMP = {
     "account_rate_limit_cooldown_s": (10, 86400), "inline_payload_max_bytes": (1024, 524288),
     "hybrid_small_file_inline_bytes": (1024, 262144), "upload_stall_fast_fail_s": (2, 120),
     "swarm_brief_max_chars": (80, 2000), "response_cache_ttl_s": (0, 86400), "reingest_max_chars": (500, 100000),
+    "m2_max_bg_web_tabs": (0, 4), "m2_inline_max_chars": (360, 3200), "m1_failopen_window_s": (0, 86400),
+    "m1_primed_ttl_s": (0, 86400), "m1_spawns_per_bridge": (1, 32), "bridge_in_progress_ttl_s": (5, 900),
 }
 _ENV_BOOLS = (("AGY_BRIDGE_AUTOPILOT", "autopilot"), ("AGY_BRIDGE_EVERYDAY_AUTO", "everyday_auto"), ("AGY_BRIDGE_BG_DISPATCH", "background_dispatch"), ("AGY_BRIDGE_AUTO_WARM", "auto_warm_daemon"), ("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH", "existing_attached_bg_dispatch"), ("AGY_BRIDGE_LOCAL_LLM_AUTO", "local_llm_auto"), ("AGY_BRIDGE_COMPACT_OUTPUT", "compact_output_default"))
 _DTP_PATHS = {"darwin": ("Library/Application Support", ("Google/Chrome", "Google/Chrome Canary", "Google/Chrome Beta", "Chromium", "BraveSoftware/Brave-Browser"), "DevToolsActivePort"), "win32": ("AppData/Local", ("Google/Chrome", "Google/Chrome SxS", "Chromium", "Microsoft/Edge", "BraveSoftware/Brave-Browser"), "User Data/DevToolsActivePort")}
@@ -247,6 +252,12 @@ def load_guard_config_normalized(path: Optional[PathLike] = None, *, env: Option
     cfg["api_pool_key_env_fallbacks"] = _dedup_strs(cfg.get("api_pool_key_env_fallbacks")) or list(_GUARD_DEFAULTS["api_pool_key_env_fallbacks"])
     cfg["predispatch_tiers"] = [t.lower() for t in _dedup_strs(cfg.get("predispatch_tiers")) if t.lower() in ("everyday", "research", "heavy_explicit")] or list(_GUARD_DEFAULTS["predispatch_tiers"])
     cfg["extra_whitelist_segments"] = tuple(_dedup_strs(raw.get("extra_whitelist_segments")))
+    cap_raw, cap_def = cfg.get("subagent_read_cap"), _GUARD_DEFAULTS["subagent_read_cap"]
+    if isinstance(cap_raw, (list, tuple)) and len(cap_raw) == 3:
+        bounds = ((1, 20), (50, 50000), (1024, 5_000_000))
+        cfg["subagent_read_cap"] = [v if (v := _clamp(cap_raw[i], int, bounds[i][0], bounds[i][1])) is not None else cap_def[i] for i in range(3)]
+    else:
+        cfg["subagent_read_cap"] = list(cap_def)
     return cfg
 
 def validate_task_id(task_id: str) -> str:
@@ -700,3 +711,63 @@ def is_safe_for_background_predispatch_common(prompt: str, *, tier: str = "every
     if (hit := next((r for r, p in rules if p.search(scan)), None)):
         return False, hit
     return (False, "possible_inline_secret") if sec_re.search(text) else (True, "eligible")
+
+_TIER0_LANG_PATTERNS = {
+    ".py": rb"^(?:async[ \t]+def|def|class)[ \t]+([A-Za-z_][A-Za-z0-9_]*)",
+    ".js": rb"^(?:export[ \t]+(?:default[ \t]+)?)?(?:async[ \t]+)?(?:function\*?|class|interface|type|enum)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)|^(?:export[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*=[ \t]*(?:async[ \t]+)?(?:\([^)\n]*\)[ \t]*=>|function\b)",
+    ".go": rb"^(?:func[ \t]+(?:\([^)\n]+\)[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)|type[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+(?:struct|interface))",
+    ".rs": rb"^(?:pub(?:\([^)\n]+\))?[ \t]+)?(?:async[ \t]+)?(?:unsafe[ \t]+)?(?:fn|struct|enum|trait|impl(?:<[^>\n]+>)?|mod)[ \t]+([A-Za-z_][A-Za-z0-9_]*)",
+    ".c": rb"^(?:template[ \t]*<[^>\n]*>[ \t]*)?(?:class|struct|enum(?:[ \t]+class)?|namespace)[ \t]+([A-Za-z_][A-Za-z0-9_]*)|^(?:static[ \t]+|inline[ \t]+|virtual[ \t]+|explicit[ \t]+|constexpr[ \t]+)*(?:[A-Za-z_][A-Za-z0-9_:<>~*&]*[ \t]+){1,3}([A-Za-z_~][A-Za-z0-9_]*)[ \t]*\([^;\n]{0,120}\)[ \t]*(?:const|noexcept|override|final)?[ \t]*\{",
+    ".md": rb"^#{1,4}[ \t]+([^\r\n]+)",
+}
+_TIER0_EXT_FAMILY = {
+    ".py": ".py", ".ts": ".js", ".tsx": ".js", ".js": ".js", ".jsx": ".js", ".mjs": ".js",
+    ".go": ".go", ".rs": ".rs", ".c": ".c", ".cc": ".c", ".cpp": ".c", ".h": ".c", ".hpp": ".c", ".md": ".md",
+}
+
+@functools.lru_cache(maxsize=8)
+def _tier0_regex(fam: str):
+    pat = _TIER0_LANG_PATTERNS.get(fam)
+    return re.compile(pat, re.M) if pat else None
+
+def _scan_tier0_hits(raw: bytes, pat: Any, is_md: bool) -> List[Tuple[str, int]]:
+    prev, ln, hits = 0, 1, []
+    for m in pat.finditer(raw):
+        st = m.start()
+        ln += raw.count(b"\n", prev, st)
+        prev = st
+        grp = next((g for g in m.groups() if g is not None), b"")
+        name = grp.decode("utf-8", errors="replace").strip()
+        if is_md:
+            name = "_".join(name.rstrip("#").strip().split())[:32]
+        if name:
+            hits.append((name, ln))
+    return hits
+
+def build_tier0_file_map(path: PathLike, rel_label: str, max_symbols: int = 12) -> Tuple[int, str, str]:
+    """O(N) incremental byte-regex cross-language file map returning (line_count, sha256_hex, compact_map_str)."""
+    import hashlib
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return 0, "", ""
+    sha = hashlib.sha256(raw).hexdigest()
+    lc = 0 if not raw else (raw.count(b"\n") + (0 if raw.endswith(b"\n") else 1))
+    fam = _TIER0_EXT_FAMILY.get(os.path.splitext(str(rel_label or path))[1].lower())
+    cap = max(1, int(max_symbols))
+    hits: List[Tuple[str, int]] = []
+    if fam and (pat := _tier0_regex(fam)) is not None and raw:
+        hits = _scan_tier0_hits(raw, pat, fam == ".md")
+        if fam == ".py" and len(hits) <= 2 and lc >= 40:
+            sub_hits = _scan_tier0_hits(raw, re.compile(rb"^[ \t]{2,4}(?:async[ \t]+def|def)[ \t]+([A-Za-z_][A-Za-z0-9_]*)", re.M), False)
+            if sub_hits:
+                hits = sorted(hits + sub_hits, key=lambda it: it[1])
+    if hits:
+        spans = [(hits[i][0], hits[i][1], max(hits[i][1], (hits[i + 1][1] - 1) if (i + 1 < len(hits)) else lc)) for i in range(len(hits))]
+        if len(spans) > cap:
+            keep = sorted(sorted(range(len(spans)), key=lambda i: (-(spans[i][2] - spans[i][1]), spans[i][1]))[:cap])
+            spans = [spans[i] for i in keep]
+        body = ", ".join(f"{nm}:L{s}-L{e}" for nm, s, e in spans)
+    else:
+        body = f"L1-L{max(1, lc)}"
+    return lc, sha, f"{rel_label} ({lc}L): {body}"
