@@ -10,7 +10,7 @@ try: import fcntl
 except ImportError: fcntl = None  # type: ignore[assignment]
 from _bridge_util import (
     _GUARD_DEFAULTS, _atomic_write_json as _shared_atomic_write_json, _clamp, _dedup_strs, _ensure_secure_dir,
-    _env_flag, _home_dir, _is_flock_held, _pid_alive, _probe_tcp_loopback, _safety_rules, _utc_now_iso,
+    _env_flag, _home_dir, _is_flock_held, _pid_alive, _probe_tcp_loopback, _run_git, _safety_rules, _utc_now_iso,
     is_safe_for_background_predispatch_common, load_guard_config_file, load_guard_config_normalized,
     normalize_browser_policy, normalize_trigger_sensitivity, pid_alive_exact, probe_chrome_devtools_fast,
     proc_start_ticks, resolve_bridge_root, resolve_max_heavy_tabs, resolve_max_parallel_tabs, resolve_path_safe, uuid4_hex,
@@ -47,6 +47,17 @@ _BARE_SESSION_REF_RE = re.compile(r"^(?:\u7ee7\u7eed(?:\u6267\u884c|\u5427)?|con
 _RESEARCH_AUDIT_INTENT_RE = re.compile(
     r"(?:(?<![A-Za-z])(?:research|audit|analy[sz]e|analysis|architect(?:ure)?|blind-audit|review|inspect|investigate|diagnos(?:e|is)|compar(?:e|ison)|benchmark|invariants?|root\s+cause|explain|summar(?:y|ize))(?![A-Za-z])"
     r"|(?:\u5ba1\u8ba1|\u5206\u6790|\u67b6\u6784|\u6392\u67e5|\u5bf9\u6bd4|\u8bc4\u5ba1|\u6478\u5e95|\u7814\u7a76|\u6839\u56e0|\u603b\u7ed3|\u89e3\u91ca))",
+    re.I,
+)
+_SOURCE_FILE_SUFFIX_RE = re.compile(rf"\.(?:{_EXTS}|txt|rst)$", re.I)
+_WISH_PATCH_TEST_REFACTOR_RE = re.compile(
+    r"(?:(?<![A-Za-z])(?:write\s+(?:new\s+|unit\s+)?tests?|add\s+(?:unit\s+)?tests?|unit\s+tests?|test\s+suite|refactor(?:ing)?|unified\s+diff|AGY_PATCH_V1)(?![A-Za-z])"
+    r"|(?:\u65b0\u589e\u5355\u6d4b|\u8865\u5168\u6d4b\u8bd5|\u8865\u5145\u5355\u6d4b|\u6dfb\u52a0\u6d4b\u8bd5|\u5199\u5355\u6d4b|\u5355\u5143\u6d4b\u8bd5|\u91cd\u6784))",
+    re.I,
+)
+_WISH_PATCH_DOC_RE = re.compile(
+    r"(?:(?<![A-Za-z])(?:draft\s+docs?|write\s+docs?|update\s+readme|documentation)(?![A-Za-z])"
+    r"|(?:\u751f\u6210\u6587\u6863|\u8865\u5168\u6587\u6863|\u64b0\u5199\u6587\u6863|\u66f4\u65b0\u6587\u6863))",
     re.I,
 )
 _REPO_ROOT = Path(__file__).resolve().parent
@@ -288,6 +299,55 @@ def _plan(dispatch: bool, reason: str, files: Sequence[str] = (), *vals: Any, ex
         out.update(zip(("tier", "pool", "mode", "model", "thinking", "task_type", "preset", "compact"), vals))
         if extra: out.update(extra)
     return out
+def detect_wish_patch_intent(prompt: str, files: Sequence[str] = ()) -> bool:
+    """Return True when prompt requests refactoring, unit-test generation, or doc drafting over >=1 resolved file."""
+    if not files or not (text := _s(prompt)):
+        return False
+    return bool(_WISH_PATCH_TEST_REFACTOR_RE.search(text) or _WISH_PATCH_DOC_RE.search(text))
+
+def _resolve_dirty_git_files(cwd: Optional[str], max_files: int = 3, max_total_bytes: int = 262144, timeout_s: float = 0.25) -> List[str]:
+    if not cwd or max_files <= 0 or max_total_bytes <= 0:
+        return []
+    try:
+        base_dir = Path(_s(cwd)).expanduser().resolve()
+    except OSError:
+        return []
+    if not base_dir.is_dir():
+        return []
+    git_root = next((p for p in (base_dir, *base_dir.parents) if (p / ".git").exists()), None)
+    if git_root is None:
+        return []
+    try:
+        proc = _run_git(git_root, ["status", "--porcelain", "--untracked-files=no"], timeout=max(0.05, float(timeout_s)))
+    except Exception:
+        return []
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    resolved, seen, total_bytes = [], set(), 0
+    for ln in proc.stdout.splitlines():
+        if len(ln) < 4:
+            continue
+        xy, raw_p = ln[:2], ln[3:].strip()
+        if "D" in xy or xy in ("??", "!!") or not any(c in ("M", "A", "R", "C") for c in xy):
+            continue
+        if "R" in xy and " -> " in raw_p:
+            raw_p = raw_p.split(" -> ", 1)[1].strip()
+        tok = raw_p.strip("\"")
+        if not tok or not _SOURCE_FILE_SUFFIX_RE.search(tok):
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            full = resolve_path_safe(git_root / tok, (git_root,))
+            rel = full.relative_to(base_dir).as_posix()
+            if rel and rel != "." and rel not in seen and not _SENSITIVE_FILE_BASENAME_RE.search(full.name) and full.is_file() and os.access(str(full), os.R_OK):
+                sz = int(full.stat().st_size)
+                if 0 < sz <= max_total_bytes and total_bytes + sz <= max_total_bytes:
+                    seen.add(rel)
+                    resolved.append(rel)
+                    total_bytes += sz
+                    if len(resolved) >= max_files:
+                        break
+    return resolved
+
 def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optional[str] = None, cfg: Optional[Mapping[str, Any]] = None, local_llm_healthy: bool = False, chrome_ready: bool = False, daemon_alive: bool = False, repo_planning: bool = False, execution_writing: bool = False, task_type: Optional[str] = None, model: Optional[str] = None, thinking: Optional[str] = None) -> Dict[str, Any]:
     """Evaluate 3-tier background pre-dispatch plan with zero live network sockets."""
     eff_cfg, text = ({**DEFAULT_AUTOPILOT_CONFIG, **dict(cfg)} if cfg is not None else load_autopilot_config()), _s(prompt)
@@ -300,7 +360,11 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
     tiers = [t.lower() for t in _dedup_strs(eff_cfg.get("predispatch_tiers")) if t.lower() in VALID_PREDISPATCH_TIERS] or list(VALID_PREDISPATCH_TIERS)
     norm_tier, eff_tt, allow_lh = _s(tier or "everyday").lower(), _s(task_type or ("content-draft" if execution_writing else "research")), bool(eff_cfg.get("allow_local_heavy_fallback", False))
     has_mut = bool(_SAFETY_R4[0][1].search(scan_text))
+    wp_test_ref = bool(_WISH_PATCH_TEST_REFACTOR_RE.search(scan_text))
+    wp_doc = bool(_WISH_PATCH_DOC_RE.search(scan_text))
     strong_research = bool(repo_planning or _s(task_type).lower() in ("research", "architecture", "blind-audit") or _RESEARCH_AUDIT_INTENT_RE.search(scan_text))
+    if not files and norm_tier in ("heavy", "heavy_explicit") and (strong_research or wp_test_ref or wp_doc) and cwd:
+        files = _resolve_dirty_git_files(cwd, max_files=3, timeout_s=0.25)
     if has_mut and not files and not strong_research:
         return _plan(False, "mutation_intent", files)
     if has_mut and eff_tt not in ("research", "architecture", "blind-audit"):
@@ -321,13 +385,25 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
     if norm_tier == "research" and "research" in tiers and not files and not has_local and len(text) <= 12000:
         rm, rt, rtt = str(model or (eff_cfg.get("default_heavy_model") if repo_planning else ev_m) or "4 Hydrogen"), str(thinking or (eff_cfg.get("default_heavy_thinking") if repo_planning else ev_t) or "High"), ("architecture" if (repo_planning or eff_tt == "architecture") else eff_tt)
         return _plan(True, "research_self_contained_predispatch", (), "research", "web-gemini", "auto", rm, rt, rtt, "wish-plan" if rtt == "architecture" else None, compact, extra=mut_extra)
-    if "heavy_explicit" in tiers and files:
+    if "heavy_explicit" in tiers and files and norm_tier != "none":
         r_set, r_names = set(files), {Path(f).name for f in files}
         if not [mf for m in _LOCAL_CONTEXT_FILE_EXT_RE.finditer(scan_text) if (mf := m.group(0).strip().lstrip("./")) not in r_set and Path(mf).name not in r_names and _SENSITIVE_FILE_BASENAME_RE.search(Path(mf).name)]:
-            htt = str(task_type or ("architecture" if repo_planning else "research"))
-            if has_mut and htt not in ("research", "architecture", "blind-audit"): htt = "architecture" if repo_planning else "research"
-            hm, ht = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), str(thinking or eff_cfg.get("default_heavy_thinking") or "XHigh")
-            return _plan(True, "heavy_explicit_files_predispatch", files, "heavy_explicit", "web-gemini", "auto", hm, ht, htt, "wish-audit" if htt == "blind-audit" else None, compact, extra=mut_extra)
+            is_wp = detect_wish_patch_intent(text, files) and _s(task_type).lower() != "blind-audit"
+            if is_wp:
+                htt = str(task_type or ("content-draft" if (wp_doc and not wp_test_ref) else "architecture"))
+                hm, ht, hpreset = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), str(thinking or "High"), "wish-patch"
+                hrsn = "heavy_wish_patch_predispatch"
+            else:
+                htt = str(task_type or ("architecture" if repo_planning else "research"))
+                if has_mut and htt not in ("research", "architecture", "blind-audit"): htt = "architecture" if repo_planning else "research"
+                hm, ht = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), str(thinking or eff_cfg.get("default_heavy_thinking") or "XHigh")
+                hpreset, hrsn = ("wish-audit" if htt == "blind-audit" else None), "heavy_explicit_files_predispatch"
+            return _plan(True, hrsn, files, "heavy_explicit", "web-gemini", "auto", hm, ht, htt, hpreset, compact, extra=mut_extra)
+    if "heavy_explicit" in tiers and norm_tier == "heavy" and not files and not has_local and strong_research and 12 <= len(text) <= 12000:
+        htt = str(task_type or ("architecture" if repo_planning else "research"))
+        if has_mut and htt not in ("research", "architecture", "blind-audit"): htt = "architecture" if repo_planning else "research"
+        hm, ht = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), str(thinking or eff_cfg.get("default_heavy_thinking") or "XHigh")
+        return _plan(True, "heavy_self_contained_predispatch", (), "heavy_explicit", "web-gemini", "auto", hm, ht, htt, "wish-audit" if htt == "blind-audit" else None, compact, extra=mut_extra)
     return _plan(False, "references_local_context" if has_local else ("exceeds_max_chars" if len(text) > bg_max else "not_eligible"), files)
 
 def _job_file_path(job_id: str) -> Path:
