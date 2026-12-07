@@ -81,7 +81,7 @@ BRIDGE_VERSION = "3.2.0"
 
 SNAPSHOT_EXCLUDED_DIRS = frozenset({
     ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-    "node_modules", ".venv", "venv", "build", "dist",
+    "node_modules", ".venv", "venv", "build", "dist", "bridge_work", "telemetry",
 })
 SNAPSHOT_EXCLUDED_FILE_NAMES = frozenset({"relay.log", "relay.start.lock"})
 SNAPSHOT_EXCLUDED_FILE_GLOBS = ("*.bak", "*.bak*", "*.pyc", "*.pyo")
