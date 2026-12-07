@@ -152,8 +152,8 @@ class TestPythonPlaywrightMidStreamGrace:
                     "task_grace_stall", "Analyze", model="4 Neon", thinking="High", timeout=15
                 )
 
-        # Must fail right after stream_idle_s (60s), well before hard_deadline (15 + 300 = 315s)
-        assert 60.0 <= clock["t"] < 70.0
+        # Must fail right after stream_idle_s (90s), well before hard_deadline (15 + 300 = 315s)
+        assert 90.0 <= clock["t"] < 100.0
         assert exc_info.value.partial_md == "## Partial Stalled Draft\nStopped mid-sentence."
         assert exc_info.value.chat_url == "https://gemini.google.com/app/v2101_stalled"
 
@@ -175,7 +175,7 @@ class TestPythonPlaywrightMidStreamGrace:
         ), mock.patch.object(
             web_relay, "_count_response_elements", return_value=0
         ), mock.patch.object(
-            web_relay, "_is_stop_button_visible", return_value=True
+            web_relay, "_is_stop_button_visible", return_value=False
         ), mock.patch.object(
             web_relay, "_extract_latest_response_markdown", return_value=""
         ), mock.patch.object(
@@ -188,6 +188,32 @@ class TestPythonPlaywrightMidStreamGrace:
 
         assert clock["t"] == 15.0
         assert exc_info.value.partial_md == ""
+
+        # When stop_visible=True with empty text (extended thinking), B11 grace extends up to hard_dl (15 + 120 = 135s)
+        clock["t"] = 0.0
+        with mock.patch.dict(
+            sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api}
+        ), mock.patch.object(
+            web_relay, "_fetch_cdp_version", return_value={"Browser": "Chrome/131.0"}
+        ), mock.patch.object(
+            web_relay, "_select_gemini_model", return_value=("4 Carbon", False)
+        ), mock.patch.object(
+            web_relay, "_insert_prompt_fast", return_value=None
+        ), mock.patch.object(
+            web_relay, "_count_response_elements", return_value=0
+        ), mock.patch.object(
+            web_relay, "_is_stop_button_visible", return_value=True
+        ), mock.patch.object(
+            web_relay, "_extract_latest_response_markdown", return_value=""
+        ), mock.patch.object(
+            web_relay.time, "monotonic", side_effect=lambda: clock["t"]
+        ), mock.patch.object(
+            web_relay.time, "sleep", side_effect=lambda sec: clock.__setitem__("t", clock["t"] + float(sec))
+        ):
+            with pytest.raises(web_relay.WebRelayTimeoutError):
+                web_relay.relay_via_web_gemini("task_thinking_empty", "Analyze", timeout=15)
+
+        assert clock["t"] == 135.0
 
     def test_unsettled_partial_with_stop_false_raises_timeout_not_ok(
         self, monkeypatch: pytest.MonkeyPatch
@@ -264,8 +290,8 @@ class TestPythonPlaywrightMidStreamGrace:
             with pytest.raises(web_relay.WebRelayTimeoutError) as exc_info:
                 web_relay.relay_via_web_gemini("task_oscillate", "Analyze", timeout=15)
 
-        # Must time out at ~60s idle from t=0 rather than extending to 315s hard_deadline
-        assert 60.0 <= clock["t"] < 70.0
+        # Must time out at ~90s idle from t=0 rather than extending to 315s hard_deadline
+        assert 90.0 <= clock["t"] < 100.0
         assert "Partial body " in exc_info.value.partial_md
 
 
@@ -420,7 +446,7 @@ class TestHarnessAndEgoMidStreamGrace:
         assert parsed["ok"] is False
         assert parsed["timeout_error"] is True
         assert parsed["partial_md"] == partial
-        assert 60.0 <= elapsed < 70.0
+        assert 90.0 <= elapsed < 100.0
 
     def test_harness_cdp_loop_unsettled_with_stop_false_emits_timeout_error(
         self, monkeypatch: pytest.MonkeyPatch

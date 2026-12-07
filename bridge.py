@@ -1138,6 +1138,30 @@ _CHANNEL_ADAPTERS = {
 }
 
 _STATUS_429_RE = re.compile(r"(?:http|status|code|error)\s*[:=]?\s*429\b|\b429\s+too\s+many", re.IGNORECASE)
+_NON_RETRYABLE_AUTH_TOKENS = ("signin_required", "captcha", "challenge", "access_denied")
+
+def resolve_default_timeout_s(model: Optional[str], thinking: Optional[str] = "High", *, files_or_diff: bool = False, is_heavy_task: bool = False, is_exec_task: bool = False) -> int:
+    """Return authoritative default timeout (seconds) for a model and thinking level."""
+    lm = str(model or "").strip().lower()
+    lt = str(thinking or "").strip().lower()
+    fd = bool(files_or_diff)
+    if "carbon" in lm:
+        if lt in ("high", "xhigh", "extra high", "extra-high"):
+            return 420
+        if lt == "medium":
+            return 300
+        return 360 if fd else 180
+    is_heavy = ("neon" in lm) or lt in ("xhigh", "extra high", "extra-high")
+    if (is_heavy and (lt in ("high", "xhigh", "extra high", "extra-high") or fd)) or (fd and (lt in ("high", "xhigh", "extra high", "extra-high") or "neon" in lm)):
+        return 360
+    return 240 if (is_heavy_task or is_exec_task or "neon" in lm or "hydrogen" in lm) else 180
+
+def compute_cascade_budget_s(timeout_s: int) -> int:
+    """Compute bounded cumulative wall-clock cascade budget across all fallback hops."""
+    t = max(15, int(timeout_s))
+    if t <= 420:
+        return min(max(t + 180, int(t * 1.6)), 600)
+    return t + 180
 
 def _is_failover_eligible_error(exc: BaseException) -> Tuple[bool, str]:
     if isinstance(exc, (ValueError, TypeError, KeyError)) or getattr(exc, "code", None) in (-32600, -32601, -32602):
@@ -1163,10 +1187,16 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
         cascade = [("web", str(target_model), str(target_thinking)), *((("web", m, str(target_thinking)) for m in ("4 Carbon", "4 Hydrogen") if m.lower() != str(target_model).strip().lower()) if casc_en else ())]
     tried_urls, dead_urls, hop_errors, cascade_hops, cascade_idx = [], [], [], 0, 0
     max_att = min(16, sum(1 if h[0] in ("http-api", "local-llm") else max(1, len(account_urls)) for h in cascade) + 2)
-    inline_fb_note, inline_skip_note, deadline = None, "", time.monotonic() + float(max(15, int(timeout)))
+    base_timeout_s = max(15, int(timeout))
+    cascade_budget_s = compute_cascade_budget_s(base_timeout_s)
+    cascade_start = time.monotonic()
+    inline_fb_note, inline_skip_note = None, ""
+    cascade_deadline = cascade_start + float(cascade_budget_s)
+    single_timeout_deadline = cascade_start + float(base_timeout_s)
     cur_text, cur_snap, cur_extras = task_text, snapshot_path, list(extra_attachments)
-    def _raise_ctx(ce: BaseException) -> None:
-        if not (notes := ([inline_skip_note] if inline_skip_note else []) + (["prior_hops: " + "; ".join(hop_errors[:-1])] if len(hop_errors) > 1 else [])):
+    def _raise_ctx(ce: BaseException, *, extra_note: str = "") -> None:
+        notes = ([extra_note] if extra_note else []) + ([inline_skip_note] if inline_skip_note else []) + (["prior_hops: " + "; ".join(hop_errors[:-1])] if len(hop_errors) > 1 else [])
+        if not notes:
             raise ce
         det = f"{ce} [{' | '.join(notes)}]"
         if isinstance(ce, (BridgeTimeoutError, wr.WebRelayTimeoutError)):
@@ -1175,6 +1205,9 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
     def _adv(exc: BaseException, *, is_up: bool, hop_p: str, hop_m: str, att_u: Optional[str], lsd_u: Optional[str]) -> None:
         nonlocal cascade_idx, cascade_hops
         hop_errors.append(f"[{hop_p}/{hop_m}] {type(exc).__name__}: {exc}")
+        low_msg = str(exc or "").lower()
+        if any(tok in low_msg for tok in _NON_RETRYABLE_AUTH_TOKENS):
+            _raise_ctx(exc)
         elig, outc = _is_failover_eligible_error(exc)
         if not elig:
             _raise_ctx(exc)
@@ -1183,12 +1216,16 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
                 _record_account_outcome_compat(root, att_u, outcome=(outc or "upload_stall") if is_up else outc, cfg=cfg, model=str(hop_m), leased=bool(lsd_u))
         att_u and (not is_up and outc == "auth_missing" and att_u not in dead_urls) and dead_urls.append(att_u)
         att_u and att_u not in tried_urls and tried_urls.append(att_u)
-        if (deadline - time.monotonic()) < 15.0:
+        now_ts = time.monotonic()
+        if outc == "timeout" and now_ts >= single_timeout_deadline:
             _raise_ctx(exc)
+        rem_s = cascade_deadline - now_ts
+        if rem_s < 90.0:
+            _raise_ctx(exc, extra_note=f"cascade_budget_exhausted(remaining={rem_s:.1f}s < 90.0s, elapsed={max(0.0, now_ts - cascade_start):.1f}s/{cascade_budget_s}s, hops={len(hop_errors)})")
         if has_multi and (is_up or outc in ("rate_limit", "auth_missing", "upload_stall")) and any(u not in tried_urls and u not in dead_urls for _, u in account_urls):
             cascade_hops += 1
             return
-        if (is_up and "could not mount compatible" in str(exc).lower()) or cascade_idx + 1 >= len(cascade):
+        if (is_up and "could not mount compatible" in low_msg) or cascade_idx + 1 >= len(cascade):
             _raise_ctx(exc)
         cascade_idx, cascade_hops = cascade_idx + 1, cascade_hops + 1
         tried_urls.clear()
@@ -1226,7 +1263,14 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
         if cascade_idx >= len(cascade):
             break
         hop_pool, hop_m, hop_th = cascade[cascade_idx]
-        hop_tmo = int(timeout) if cascade_hops == 0 else max(15, min(int(timeout), int(deadline - time.monotonic())))
+        if cascade_hops == 0:
+            hop_tmo = base_timeout_s
+        else:
+            rem_s = cascade_deadline - time.monotonic()
+            if rem_s < 90.0:
+                prior = hop_errors[-1] if hop_errors else f"no remaining cascade budget ({rem_s:.1f}s)"
+                raise BridgeError(f"{prior} [cascade_budget_exhausted: remaining={rem_s:.1f}s < 90.0s, elapsed={max(0.0, time.monotonic() - cascade_start):.1f}s/{cascade_budget_s}s, hops={len(hop_errors)}]")
+            hop_tmo = max(90, min(base_timeout_s, int(rem_s)))
         if hop_pool == "http-api":
             try:
                 rmd, am = _CHANNEL_ADAPTERS["http-api"](task_id=task_id, task_text=cur_text, model=hop_m, cfg=cfg, timeout=hop_tmo)
@@ -1238,20 +1282,22 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
                     with contextlib.suppress(Exception):
                         pr.trip_http_api_billing_cooldown(cfg, api_key=os.environ.get(str(_check_http_api_pool_status(cfg)[1].get("key_env") or "AGY_GEMINI_API_KEY"), "").strip(), detail=str(aexc), status_code=402)
                 if is_bill and cascade_idx + 1 < len(cascade):
-                    cascade_idx, cascade_hops = cascade_idx + 1, cascade_hops + 1
-                    continue
+                    hop_errors.append(f"[{hop_pool}/{hop_m}] {type(aexc).__name__}: {aexc}")
+                    if (cascade_deadline - time.monotonic()) >= 90.0:
+                        cascade_idx, cascade_hops = cascade_idx + 1, cascade_hops + 1
+                        continue
                 if is_bill:
                     raise BridgeError(f"HTTP API billing exhausted (cooldown active): {aexc}") from None
                 raise
         if hop_pool == "local-llm":
             llm_m = str(cfg.get("local_llm_model") or hop_m or llm_model)
-            return _relay_via_local_llm(task_id=task_id, prompt_text=cur_text, llm_url=str(cfg.get("local_llm_url") or llm_url or DEFAULT_LLM_URL), llm_model=llm_m, timeout=timeout, cfg=cfg), {"selected_model": llm_m, "fallback_used": True, "cascade_hops": cascade_hops}, llm_m, "local-llm", ("inline_fallback" if inline_fb_note else "")
+            return _relay_via_local_llm(task_id=task_id, prompt_text=cur_text, llm_url=str(cfg.get("local_llm_url") or llm_url or DEFAULT_LLM_URL), llm_model=llm_m, timeout=hop_tmo, cfg=cfg), {"selected_model": llm_m, "fallback_used": True, "cascade_hops": cascade_hops}, llm_m, "local-llm", ("inline_fallback" if inline_fb_note else "")
         leased_url = leased_id = leased_idx = None
         excl = tuple(dict.fromkeys([*tried_urls, *dead_urls]))
         if has_multi and pr and hasattr(pr, "acquire_web_account_lease"):
             if lease := _acquire_account_lease_compat(root, is_heavy=is_heavy, has_attachments=has_atts, cfg=cfg, exclude_urls=excl, model=str(hop_m)):
                 leased_url, leased_idx, leased_id = (str(lease.get("account_url") or "").strip() or None), lease.get("account_index"), (str(lease["lease_id"]) if lease.get("lease_id") else None)
-            elif cascade_idx + 1 < len(cascade):
+            elif cascade_idx + 1 < len(cascade) and (cascade_deadline - time.monotonic()) >= 90.0:
                 cascade_idx, cascade_hops = cascade_idx + 1, cascade_hops + 1
                 tried_urls.clear()
                 continue
@@ -1797,6 +1843,8 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
     rt, pol_nl = getattr(args, "title", None), _effective_no_launch_from_policy()
     reuse_ex = bool(getattr(args, "reuse_existing", False) or getattr(args, "attach_existing", False) or pol_nl)
     spec = {sk: getattr(args, ak, dflt) for sk, ak, dflt in _RUN_SPEC_KEYS}
+    if not getattr(args, "timeout_explicit", False):
+        spec["timeout"] = resolve_default_timeout_s(spec.get("model"), spec.get("thinking"), files_or_diff=bool(files or spec.get("diff")), is_heavy_task=spec.get("task_type") in ("architecture", "blind-audit"), is_exec_task=spec.get("task_type") in ("content-draft", "design-canvas", "data-analysis"))
     spec.update({"root": root, "remote": remote, "sync": sync, "files": files, "instructions": instr, "title": (str(rt).strip() if (rt is not None and str(rt).strip()) else _auto_title_from_prompt(_mod("redact_text")(instr)[0], max_len=48)), "gem_url": getattr(args, "account_url", None) or getattr(args, "gem_url", None), "reuse_existing": reuse_ex, "no_launch": bool(getattr(args, "no_launch", False) or reuse_ex or pol_nl), "active_port_file": Path(r).expanduser() if (r := getattr(args, "devtools_active_port_file", None)) else None, "sync_skipped_reason": skip_r, **_extract_correlation_kwargs(args)})
     return _execute_fast_run_spec(**spec)
 
@@ -1944,7 +1992,7 @@ _ST, _SF, _N = {"action": "store_true", "default": False}, {"action": "store_tru
 _CORR = ("--trigger-id", "--decision-id", "--session-hash", "--offload-id", "--attempt-id")
 _REPO_DEFAULT = str(Path(__file__).resolve().parent)
 _MODES, _PRESETS = ("auto", "ego-browser", "browser-harness", "cdp", "local-llm", "http-api", "bundle"), ("wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress", "wish-patch")
-_SHARED_RELAY_OPTS = (("--mode", {"default": "auto", "choices": _MODES}), f"--cdp-url={DEFAULT_CDP_URL}", f"--llm-url={DEFAULT_LLM_URL}", f"--llm-model={DEFAULT_LLM_MODEL}", "--gem-url", "--account-url", ("--preset", {"default": None, "choices": _PRESETS}), ("--compact", {"dest": "compact", "action": "store_true", "default": None}), ("--no-compact", {"dest": "compact", "action": "store_false"}), "--full-stdout!", "--attach", "--tool-mode=[|create_image]", "--timeout:int=180", "--reuse-existing!", "--no-launch!", "--attach-existing!", f"--wait-allow:float={DEFAULT_WAIT_ALLOW_SECONDS}", "--devtools-active-port-file", f"--upload-timeout:float={DEFAULT_UPLOAD_TIMEOUT_SECONDS}", "--debug-upload!", "--writeback=dom[dom|github]", "--project", "--sync-repo", "--allow-dirty!", "--cold!", "--strict-warm-pool!", "--no-cache!", "--synthetic?")
+_SHARED_RELAY_OPTS = (("--mode", {"default": "auto", "choices": _MODES}), f"--cdp-url={DEFAULT_CDP_URL}", f"--llm-url={DEFAULT_LLM_URL}", f"--llm-model={DEFAULT_LLM_MODEL}", "--gem-url", "--account-url", ("--preset", {"default": None, "choices": _PRESETS}), ("--compact", {"dest": "compact", "action": "store_true", "default": None}), ("--no-compact", {"dest": "compact", "action": "store_false"}), "--full-stdout!", "--attach", "--tool-mode=[|create_image]", ("--timeout", {"type": int, "action": "track_explicit", "default": 180}), "--reuse-existing!", "--no-launch!", "--attach-existing!", f"--wait-allow:float={DEFAULT_WAIT_ALLOW_SECONDS}", "--devtools-active-port-file", f"--upload-timeout:float={DEFAULT_UPLOAD_TIMEOUT_SECONDS}", "--debug-upload!", "--writeback=dom[dom|github]", "--project", "--sync-repo", "--allow-dirty!", "--cold!", "--strict-warm-pool!", "--no-cache!", "--synthetic?")
 _F_OPT = {"dest": "files", "action": "append", "nargs": "+", "default": None}
 
 _CLI_SPECS = (
