@@ -146,8 +146,21 @@ class HotMcpAndUpgradeTests(unittest.TestCase):
             )
             init_reply = _read_ndjson_line(proc)
             self.assertEqual(init_reply["id"], 1)
+            self.assertEqual(init_reply["result"]["protocolVersion"], "2025-03-26")
             self.assertEqual(init_reply["result"]["capabilities"]["tools"]["listChanged"], True)
             self.assertEqual(init_reply["result"]["serverInfo"]["version"], "3.2.0")
+
+            _send_ndjson(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25"},
+                },
+            )
+            init_g3 = _read_ndjson_line(proc)
+            self.assertEqual(init_g3["result"]["protocolVersion"], "2025-11-25")
 
             _send_ndjson(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
             time.sleep(0.08)

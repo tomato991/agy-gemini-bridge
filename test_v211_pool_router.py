@@ -783,3 +783,113 @@ def test_single_account_timeout_cooldown_cleared_on_ok_with_model(tmp_path: Path
     pool_router.release_web_account_lease(bus, lease["account_url"], lease_id=lease["lease_id"])
     assert rec2["total_leases"] == 4
     assert rec2["total_successes"] == 2
+
+
+def test_zero_byte_crash_tear_recovery_and_stat_cache_ino_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    bus = tmp_path / "bus_crash_tear"
+    state_dir = bus / "00_STATE"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    pool_file = state_dir / "account_pool_state.json"
+    pool_file.write_bytes(b"")
+
+    health_file = tmp_path / "local_llm_health.json"
+    health_file.write_bytes(b"")
+    monkeypatch.setenv("AGY_BRIDGE_LOCAL_HEALTH_CACHE", str(health_file))
+
+    billing_file = tmp_path / "http_api_billing_state.json"
+    billing_file.write_bytes(b"")
+    monkeypatch.setenv("AGY_BRIDGE_HTTP_API_STATE", str(billing_file))
+
+    cfg = {"gemini_account_indices": [0, 1]}
+    status = pool_router.get_account_pool_status(bus, cfg=cfg)
+    assert status["total_accounts"] == 2
+    assert status["healthy_accounts"] == 2
+    assert status["active_leases"] == 0
+
+    lease = pool_router.acquire_web_account_lease(bus, cfg=cfg)
+    assert lease is not None and lease["account_index"] == 0
+    pool_router.release_web_account_lease(bus, lease["account_url"], lease_id=lease["lease_id"])
+
+    healthy, _ = pool_router.probe_local_llm_cached(allow_live_probe=False)
+    assert healthy is False
+    assert pool_router.get_http_api_billing_cooldown(cfg) == (False, 0.0, 0.0)
+
+    # Anti-ABA st_ino invalidation: identical st_mtime_ns and st_size, different st_ino
+    now = time.time()
+    p_true = json.dumps(
+        {
+            "healthy": True,
+            "llm_url": pool_router.DEFAULT_LOCAL_LLM_URL,
+            "checked_at": int(now),
+            "expires_at": int(now) + 120,
+        }
+    )
+    p_false = json.dumps(
+        {
+            "healthy": False,
+            "llm_url": pool_router.DEFAULT_LOCAL_LLM_URL,
+            "checked_at": int(now),
+            "expires_at": int(now) + 120,
+        }
+    )
+    if len(p_false) < len(p_true):
+        p_false = p_false + (" " * (len(p_true) - len(p_false)))
+    elif len(p_true) < len(p_false):
+        p_true = p_true + (" " * (len(p_false) - len(p_true)))
+    assert len(p_true.encode("utf-8")) == len(p_false.encode("utf-8"))
+
+    health_file.write_text(p_true, encoding="utf-8")
+    st0 = os.stat(health_file)
+    plan1 = pool_router.select_execution_plan(
+        prompt="Explain GIL briefly.", task_type="research", bridge_root=bus, cfg=cfg, allow_live_probe=False
+    )
+    assert plan1.primary.pool == "local-llm"
+
+    tmp_health = tmp_path / "local_llm_health.json.aba_tmp"
+    tmp_health.write_text(p_false, encoding="utf-8")
+    os.utime(tmp_health, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+    os.replace(tmp_health, health_file)
+    st1 = os.stat(health_file)
+    assert st1.st_ino != st0.st_ino
+    assert st1.st_mtime_ns == st0.st_mtime_ns
+    assert st1.st_size == st0.st_size
+
+    plan2 = pool_router.select_execution_plan(
+        prompt="Explain GIL briefly.", task_type="research", bridge_root=bus, cfg=cfg, allow_live_probe=False
+    )
+    assert plan2.primary.pool == "web-gemini"
+
+    # Anti-ABA st_ino invalidation for account_pool_state.json
+    u0 = "https://gemini.google.com/u/0/app"
+    base_state = json.dumps({"version": 1, "accounts": {u0: {"cooldown_until_ts": 0000000000.0}}})
+    cool_state = json.dumps({"version": 1, "accounts": {u0: {"cooldown_until_ts": float(int(now) + 900)}}})
+    if len(base_state) < len(cool_state):
+        base_state = base_state + (" " * (len(cool_state) - len(base_state)))
+    elif len(cool_state) < len(base_state):
+        cool_state = cool_state + (" " * (len(base_state) - len(cool_state)))
+    assert len(base_state) == len(cool_state)
+
+    pool_file.write_text(base_state, encoding="utf-8")
+    ps0 = os.stat(pool_file)
+    plan_a0 = pool_router.select_execution_plan(
+        prompt="Audit module boundaries", task_type="architecture", bridge_root=bus, cfg=cfg, allow_live_probe=False
+    )
+    assert plan_a0.primary.account_index == 0
+
+    tmp_pool = state_dir / "account_pool_state.json.aba_tmp"
+    tmp_pool.write_text(cool_state, encoding="utf-8")
+    os.utime(tmp_pool, ns=(ps0.st_atime_ns, ps0.st_mtime_ns))
+    os.replace(tmp_pool, pool_file)
+    ps1 = os.stat(pool_file)
+    assert ps1.st_ino != ps0.st_ino
+    assert ps1.st_mtime_ns == ps0.st_mtime_ns
+    assert ps1.st_size == ps0.st_size
+
+    plan_a1 = pool_router.select_execution_plan(
+        prompt="Audit module boundaries", task_type="architecture", bridge_root=bus, cfg=cfg, allow_live_probe=False
+    )
+    assert plan_a1.primary.account_index == 1
