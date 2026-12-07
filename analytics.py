@@ -66,9 +66,9 @@ _SA_RES_IDX = {"collected": 0, "pack_or_relay_uncollected": 1, "background_in_fl
 _SW_EV_IDX = {"swarm_s1_injected": 0, "swarm_digest_predispatched": 3, "readonly_role_redirected": 4, "m1_failopen_retry": 5, "subagent_denied_to_bridge": 6, "b8_stale_reset": 7}
 _INT_OPT = frozenset(("elapsed_ms", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms"))
 _BR_OPT = ("trigger_id", "decision_id", "task_id", "channel", "note", "pool", "preset", "caller_kind", "root_session_hash", "worker_session_hash", "elapsed_ms", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms")
-_EV_OPT = ("pool", "preset", "caller_kind", "root_session_hash", "worker_session_hash", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms", "digest_cache_hit", "coalesced_waiter", "via_uds_cli")
+_EV_OPT = ("pool", "preset", "caller_kind", "root_session_hash", "worker_session_hash", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms", "digest_cache_hit", "coalesced_waiter", "via_uds_cli", "warm_pool")
 _TASK_STR = ("web_model", "thinking_level", "task_type", "date_local", "pool", "preset", "caller_kind", "root_session_hash", "worker_session_hash")
-_TASK_INT, _TASK_BOOL = ("cascade_hops", "reingest_saved_tokens_est", "local_llm_tokens_est"), ("digest_cache_hit", "coalesced_waiter", "via_uds_cli")
+_TASK_INT, _TASK_BOOL = ("cascade_hops", "reingest_saved_tokens_est", "local_llm_tokens_est"), ("digest_cache_hit", "coalesced_waiter", "via_uds_cli", "warm_pool")
 _ZERO_BDAY = {"tasks": 0, "bridge_input_tokens_est": 0, "bridge_output_tokens_est": 0, "bridge_total_tokens_est": 0, "direct_tokens_saved_est": 0, "avg_input_per_task": 0.0, "compression_ratio": 0.0, "api_equiv_cost_usd": 0.0, "triggers": 0, "followed": 0}
 _ZERO_BKT = {"n": 0, "leg": 0, "gd_n": 0, "cand": 0, "elig": 0, "inelig": 0, "nm": 0, "ov": 0, "leg_gd": 0, "leg_ov": 0, "sn": 0, "sa": [0, 0, 0, 0, 0], "ts0": "", "ts1": "", "rts1": ""}
 _PRICING_NOTE = "1x API-equivalent reference uses agy-usage-stats rates (Hydrogen $1.5/$0.075/$7.5, Carbon $2.0/$0.10/$10.0, Neon $3.0/$0.15/$15.0, Opus 5.5 $4.0/$0.20/$20.0 per 1M; $0 for local-llm; reference weight only)."
@@ -261,7 +261,7 @@ def record_bridge_run_event(bridge_root: Optional[Path] = None, *, status: str, 
     ev = {"schema_version": 2, "event_id": uuid4_str(), "ts": now_iso, "ts_utc": now_iso, "date_local": _local_today_str(), "event": "bridge_run", "event_type": "bridge_run", "status": _stext(status or "start").lower() or "start", "role": normalize_role_label(role or model), "model": _stext(model), "thinking": _stext(thinking), "task_type": _stext(task_type), "synthetic": bool(synthetic)}
     return _append_rec(t_dir, "guard_funnel.jsonl", ev, {**{k: kw[k] for k in _BR_OPT}, "last_decision_id": decision_id}, rotate=True)
 
-def record_event(bridge_root: Path, *, event_type: str, task_id: str, task_type: str = "", repo_name: str = "", channel: str = "", web_model: str = "", thinking_level: str = "", raw_input_bytes: int = 0, raw_input_tokens_est: int = 0, condensed_result_bytes: int = 0, condensed_result_tokens_est: int = 0, latency_s: float = 0.0, status: str = "ok", synthetic: bool = False, note: str = "", trigger_id: Optional[str] = None, decision_id: Optional[str] = None, role: Optional[str] = None, input_scope: str = "", prompt_tokens_est: int = 0, bundle_tokens_est: int = 0, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, slot_id: Optional[int] = None, queue_wait_ms: Optional[int] = None, local_llm_tokens_est: Optional[int] = None, pool: Optional[str] = None, account_index: Optional[int] = None, cascade_hops: Optional[int] = None, reingest_saved_tokens_est: Optional[int] = None, preset: Optional[str] = None, caller_kind: Optional[str] = None, root_session_hash: Optional[str] = None, worker_session_hash: Optional[str] = None, digest_cache_hit: Optional[bool] = None, coalesced_waiter: Optional[bool] = None, via_uds_cli: Optional[bool] = None) -> Dict[str, Any]:
+def record_event(bridge_root: Path, *, event_type: str, task_id: str, task_type: str = "", repo_name: str = "", channel: str = "", web_model: str = "", thinking_level: str = "", raw_input_bytes: int = 0, raw_input_tokens_est: int = 0, condensed_result_bytes: int = 0, condensed_result_tokens_est: int = 0, latency_s: float = 0.0, status: str = "ok", synthetic: bool = False, note: str = "", trigger_id: Optional[str] = None, decision_id: Optional[str] = None, role: Optional[str] = None, input_scope: str = "", prompt_tokens_est: int = 0, bundle_tokens_est: int = 0, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, slot_id: Optional[int] = None, queue_wait_ms: Optional[int] = None, local_llm_tokens_est: Optional[int] = None, pool: Optional[str] = None, account_index: Optional[int] = None, cascade_hops: Optional[int] = None, reingest_saved_tokens_est: Optional[int] = None, preset: Optional[str] = None, caller_kind: Optional[str] = None, root_session_hash: Optional[str] = None, worker_session_hash: Optional[str] = None, digest_cache_hit: Optional[bool] = None, coalesced_waiter: Optional[bool] = None, via_uds_cli: Optional[bool] = None, warm_pool: Optional[bool] = None, warm_hit: Optional[bool] = None) -> Dict[str, Any]:
     """Append an anonymized offload telemetry event atomically to offload_events.jsonl."""
     kw = locals()
     rb, rt, cb, ct = max(0, int(raw_input_bytes)), max(0, int(raw_input_tokens_est)), max(0, int(condensed_result_bytes)), max(0, int(condensed_result_tokens_est))
@@ -270,6 +270,8 @@ def record_event(bridge_root: Path, *, event_type: str, task_id: str, task_type:
     if rm: ev["web_model_raw"] = rm
     if role is not None and str(role).strip(): ev["role"] = normalize_role_label(role)
     ex = {"input_scope": input_scope or None, "prompt_tokens_est": prompt_tokens_est or None, "bundle_tokens_est": bundle_tokens_est or None, **{k: kw[k] for k in _EV_OPT}, **{k: os.environ.get(f"AGY_BRIDGE_{k.upper()}") if kw[k] is None else kw[k] for k in ("trigger_id", "decision_id", "session_hash", "offload_id", "attempt_id")}}
+    if warm_pool is None and warm_hit is not None:
+        ex["warm_pool"] = bool(warm_hit)
     return _append_rec(resolve_telemetry_dir(bridge_root), "offload_events.jsonl", ev, ex)
 
 record_offload_event = record_event
@@ -428,7 +430,8 @@ def _summarize_offload_shared(events_path: Path, *, days: int, today_only=False,
             if (et := _s(ev, "event_type", "unknown").lower()) != "handoff": exec_ev.append(ev)
             by_etype[et] += 1
             note = str(ev.get("note") or "")
-            warm_hits, fast_runs = warm_hits + int("warm=True" in note or _s(ev, "channel") == "ego-browser-warm"), fast_runs + int("fast_run" in note)
+            is_warm = (_s(ev, "status", "ok") == "ok") and (bool(ev.get("warm_pool")) or bool(ev.get("warm_hit")) or ("warm=True" in note) or (_s(ev, "channel") == "ego-browser-warm"))
+            warm_hits, fast_runs = warm_hits + int(is_warm), fast_runs + int("fast_run" in note)
 
     tasks, pending = _deduplicate_task_events(exec_ev, include_uncollected=include_uncollected)
     for fk, fv in (("web_model", model_filter), ("channel", channel_filter), ("task_type", task_type_filter)):

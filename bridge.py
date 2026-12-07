@@ -1050,10 +1050,13 @@ _derive_pool_name = lambda ch: c if (c := str(ch or "").strip().lower()) in ("lo
 
 def _telemetry_extra_kwargs(*, channel: str, cdp_meta: Optional[Mapping[str, Any]], preset: Optional[str], reingest_saved_tokens: int, local_tokens: Optional[int] = None) -> Dict[str, Any]:
     extra: Dict[str, Any] = {"pool": _derive_pool_name(channel), **({"reingest_saved_tokens_est": int(reingest_saved_tokens)} if reingest_saved_tokens > 0 else {}), **({"preset": str(preset)} if preset else {}), **({"local_llm_tokens_est": int(local_tokens)} if (local_tokens is not None and channel == "local-llm") else {})}
-    for k in (("account_index", "cascade_hops") if isinstance(cdp_meta, Mapping) else ()):
-        if cdp_meta.get(k) is not None:
-            with contextlib.suppress(TypeError, ValueError):
-                extra[k] = int(cdp_meta[k])
+    if isinstance(cdp_meta, Mapping):
+        for k in ("account_index", "cascade_hops"):
+            if cdp_meta.get(k) is not None:
+                with contextlib.suppress(TypeError, ValueError):
+                    extra[k] = int(cdp_meta[k])
+        if "warm_pool" in cdp_meta or "warm_hit" in cdp_meta:
+            extra["warm_pool"] = bool(cdp_meta.get("warm_pool") or cdp_meta.get("warm_hit"))
     return extra
 
 def _compact_reingest_if_needed(result_md: str, *, result_path: Path, full_stdout: bool, cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, int]:
@@ -1170,7 +1173,7 @@ def _is_failover_eligible_error(exc: BaseException) -> Tuple[bool, str]:
     low = msg.lower()
     if any(t in low for t in ("-32602", "invalid argument", "invalid params", "unknown tool")):
         return False, ""
-    for cond, tag in ((isinstance(exc, (BridgeTimeoutError, wr.WebRelayTimeoutError)), "timeout"), (isinstance(exc, wr.WebRelayAuthError) or any(t in low for t in ("auth_missing", "auth_gate", "signin_required", "requires manual login")), "auth_missing"), ("upload_stall" in low or "could not mount compatible" in low, "upload_stall"), (bool(_STATUS_429_RE.search(msg)) or (hasattr(wr, "is_rate_limit_or_challenge_error") and wr.is_rate_limit_or_challenge_error(re.sub(r"\b429\b", "", msg))) or any(t in low for t in ("rate_limit", "rate limit", "quota")), "rate_limit")):
+    for cond, tag in ((isinstance(exc, (BridgeTimeoutError, wr.WebRelayTimeoutError)), "timeout"), (isinstance(exc, wr.WebRelayAuthError) or any(t in low for t in ("auth_missing", "auth_gate", "signin_required", "requires manual login")), "auth_missing"), ("upload_stall" in low or "could not mount compatible" in low, "upload_stall"), (bool(_STATUS_429_RE.search(msg)) or (hasattr(wr, "is_rate_limit_or_challenge_error") and wr.is_rate_limit_or_challenge_error(re.sub(r"\b429\b", "", msg))) or any(t in low for t in ("rate_limit", "rate limit", "quota")), "rate_limit"), ("submit_not_accepted" in low, "submit_not_accepted"), (any(t in low for t in ("upstream gemini", "upstream_error", "soft error")), "upstream_error")):
         if cond:
             return True, tag
     return False, ""
@@ -1222,7 +1225,7 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
         rem_s = cascade_deadline - now_ts
         if rem_s < 90.0:
             _raise_ctx(exc, extra_note=f"cascade_budget_exhausted(remaining={rem_s:.1f}s < 90.0s, elapsed={max(0.0, now_ts - cascade_start):.1f}s/{cascade_budget_s}s, hops={len(hop_errors)})")
-        if has_multi and (is_up or outc in ("rate_limit", "auth_missing", "upload_stall")) and any(u not in tried_urls and u not in dead_urls for _, u in account_urls):
+        if has_multi and (is_up or outc in ("rate_limit", "auth_missing", "upload_stall", "upstream_error", "submit_not_accepted")) and any(u not in tried_urls and u not in dead_urls for _, u in account_urls):
             cascade_hops += 1
             return
         if (is_up and "could not mount compatible" in low_msg) or cascade_idx + 1 >= len(cascade):
@@ -1502,7 +1505,7 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
     digest_text, r_chars = _compact_reingest_if_needed(result_md, result_path=op, full_stdout=bool(getattr(args, "full_stdout", False)), cfg=cfg)
     r_tok = _estimate_reingest_saved_tokens(result_md, digest_text, r_chars)
     extra_tel, slot_tel = _tel_extra_and_slots(sel_mode, cdp_meta, eff_preset, r_tok, (raw_tok + res_tok) if sel_mode == "local-llm" else None)
-    _record_telemetry_event(root, event_type="relay", task_id=task_id, task_type=tt, repo_name=str(inbox_meta.get("repo") or ""), channel=sel_mode, web_model=used_model, thinking_level=t_think, raw_input_bytes=raw_b, raw_input_tokens_est=raw_tok, condensed_result_bytes=res_b, condensed_result_tokens_est=res_tok, latency_s=res["latency_s"], status="ok", synthetic=is_synth, note=(_format_relay_note(f"fallback_used={cdp_meta.get('fallback_used', False)}", cdp_meta) if cdp_meta else ""), reingest_saved_tokens_est=r_tok if r_tok > 0 else None, **extra_tel, **slot_tel)
+    _record_telemetry_event(root, event_type="relay", task_id=task_id, task_type=tt, repo_name=str(inbox_meta.get("repo") or ""), channel=sel_mode, web_model=used_model, thinking_level=t_think, raw_input_bytes=raw_b, raw_input_tokens_est=raw_tok, condensed_result_bytes=res_b, condensed_result_tokens_est=res_tok, latency_s=res["latency_s"], status="ok", synthetic=is_synth, note=(_format_relay_note(f"fallback_used={cdp_meta.get('fallback_used', False)} warm={bool(cdp_meta.get('warm_pool') or cdp_meta.get('warm_hit'))}", cdp_meta) if cdp_meta else ""), reingest_saved_tokens_est=r_tok if r_tok > 0 else None, **extra_tel, **slot_tel)
     payload: Dict[str, Any] = {"status": "OK", "command": "relay", "mode": sel_mode, "pool": _derive_pool_name(sel_mode), "taskId": task_id, "outbox_path": str(op), "bytes": res_b, "sha256": sha, "latency_s": res["latency_s"], "selected_model": used_model, "attachment_mode": str(cdp_meta.get("attachment_mode") or res["att_mode"]) if cdp_meta else res["att_mode"], "reingest_saved_chars": r_chars, "reingest_saved_tokens_est": r_tok, "synthetic": is_synth, "synced": sync, "next_step": f"agy-bridge collect --task-id {task_id}", **({"browser_reused": bool(cdp_meta.get("browser_reused", sel_mode in ("browser-harness", "cdp"))) if cdp_meta else (sel_mode in ("browser-harness", "cdp"))} if sel_mode in ("browser-harness", "cdp", "ego-browser") else {})}
     return _with_skip(_finish_relay_payload(payload, cdp_meta, keys=_RELAY_META_KEYS, slot_tel=slot_tel, eff_preset=eff_preset, eff_compact=eff_compact, r_chars=r_chars, r_tok=r_tok, digest_text=digest_text, debug_upload=bool(getattr(args, "debug_upload", False))), skip_r)
 
@@ -1809,7 +1812,7 @@ def _execute_fast_run_spec_impl(**sp: Any) -> Dict[str, Any]:
                 pr.store_response_cache(root, cache_key, result_md=result_md, meta={"selected_model": used_model, "channel": sel_mode, "task_type": task_type, "preset": eff_preset or ""}, ttl_s=cache_ttl_s)
         with _bridge_state_lock(root):
             _write_task_lease(root, task_id, holder="idle", task_type=task_type, model=used_model, thinking=thinking, note="Fast-path completed")
-        note_s = _format_relay_note(f"fast_run transport={tr_used} warm={bool(cdp_meta.get('warm_pool'))}", cdp_meta)
+        note_s = _format_relay_note(f"fast_run transport={tr_used} warm={bool(cdp_meta.get('warm_pool') or cdp_meta.get('warm_hit'))}", cdp_meta)
     out_tok = _estimate_text_tokens(result_md)
     disp_md, r_chars = _compact_reingest_if_needed(result_md, result_path=out_res, full_stdout=bool(sp.get("full_stdout")), cfg=cfg)
     r_tok = _estimate_reingest_saved_tokens(result_md, disp_md, r_chars)
