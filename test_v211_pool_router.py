@@ -68,8 +68,8 @@ def test_constants_and_dataclasses() -> None:
     assert pool_router.DEFAULT_LOCAL_LLM_URL == "http://127.0.0.1:11435/v1/chat/completions"
     assert pool_router.DEFAULT_LOCAL_LLM_MODEL == "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M"
     assert pool_router.DEFAULT_LOCAL_LLM_MAX_CHARS == 6000
-    assert pool_router.DEFAULT_LOCAL_SHORT_QA_MAX_CHARS == 2500
-    assert pool_router.DEFAULT_LOCAL_HEALTH_TTL_S == 30.0
+    assert pool_router.DEFAULT_LOCAL_SHORT_QA_MAX_CHARS == 3500
+    assert pool_router.DEFAULT_LOCAL_HEALTH_TTL_S == 180.0
     assert pool_router.DEFAULT_GEMINI_URL == "https://gemini.google.com/app"
     assert pool_router.DEFAULT_INLINE_PAYLOAD_MAX_BYTES == 49152
     assert pool_router.DEFAULT_REINGEST_MAX_CHARS == 6000
@@ -187,7 +187,7 @@ def test_is_local_llm_eligible() -> None:
     ok_short, _ = pool_router.is_local_llm_eligible("What is HTTP 429?", task_type="research")
     assert ok_short is True
 
-    ok_long_res, reason = pool_router.is_local_llm_eligible("x" * 2600, task_type="research")
+    ok_long_res, reason = pool_router.is_local_llm_eligible("x" * 3600, task_type="research")
     assert ok_long_res is False
     assert "short_qa" in reason
 

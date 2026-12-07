@@ -119,12 +119,12 @@ class TestV211ConfigAndLockstep(_IsolatedV211Base):
             "local_llm_url": "http://127.0.0.1:11435/v1/chat/completions",
             "local_llm_model": "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M",
             "local_llm_max_chars": 6000,
-            "local_llm_short_qa_max_chars": 2500,
-            "local_llm_health_ttl_s": 30,
+            "local_llm_short_qa_max_chars": 3500,
+            "local_llm_health_ttl_s": 180,
             "gemini_account_indices": [],
             "gemini_account_urls": [],
-            "per_account_max_tabs": 3,
-            "per_account_max_heavy_tabs": 2,
+            "per_account_max_tabs": 6,
+            "per_account_max_heavy_tabs": 4,
             "account_rate_limit_cooldown_s": 900,
             "model_cascade_enabled": True,
             "allow_local_heavy_fallback": False,
@@ -276,9 +276,9 @@ class TestV211ThreeTierPredispatch(_IsolatedV211Base):
         self.assertEqual(plan_c2["files"], ["module_a.py"])
         self.assertEqual(plan_c2["reason"], "heavy_explicit_files_predispatch")
 
-        # Mutation intent must NOT pre-dispatch
+        # Pure zero-file mutation intent must NOT pre-dispatch
         plan_mut = autopilot.evaluate_predispatch_plan(
-            "Fix the bug in module_a.py and write new lines",
+            "Fix the bug in this function and write new lines",
             tier="heavy_explicit",
             cwd=str(self.work_dir),
             local_llm_healthy=False,

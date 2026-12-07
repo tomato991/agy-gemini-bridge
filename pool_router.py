@@ -7,13 +7,16 @@ from pathlib import Path
 from typing import Any, Optional, Tuple
 
 DEFAULT_LOCAL_LLM_URL, DEFAULT_LOCAL_LLM_MODEL = "http://127.0.0.1:11435/v1/chat/completions", "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M"
-DEFAULT_LOCAL_LLM_MAX_CHARS, DEFAULT_LOCAL_SHORT_QA_MAX_CHARS, DEFAULT_LOCAL_HEALTH_TTL_S = 6000, 2500, 30.0
+DEFAULT_LOCAL_LLM_MAX_CHARS, DEFAULT_LOCAL_SHORT_QA_MAX_CHARS, DEFAULT_LOCAL_HEALTH_TTL_S = 6000, 3500, 180.0
 DEFAULT_GEMINI_URL, DEFAULT_INLINE_PAYLOAD_MAX_BYTES, DEFAULT_REINGEST_MAX_CHARS = "https://gemini.google.com/app", 49152, 6000
 DEFAULT_ACCOUNT_COOLDOWN_S, DEFAULT_AUTH_QUARANTINE_S, DEFAULT_UPLOAD_DEGRADED_S, DEFAULT_TIMEOUT_COOLDOWN_S, DEFAULT_LEASE_TTL_S = 900, 3600, 300, 180, 1800.0
 DEFAULT_API_KEY_ENV_FALLBACKS = ("AGY_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
 DEFAULT_RESPONSE_CACHE_TTL_S, DEFAULT_RESPONSE_CACHE_MAX_ENTRIES, DEFAULT_HTTP_API_BILLING_COOLDOWN_SECONDS = 3600.0, 64, 21600.0
 DEFAULT_M2_MAX_BG_WEB_TABS, DEFAULT_M2_BG_QUEUE_MAX, DEFAULT_LOCAL_DIGEST_MAX_CHARS = 2, 4, 9600
+DEFAULT_LOCAL_SMALL_FILE_MAX_BYTES = 8192
 LOCAL_FAST_TASK_TYPES = ("everyday", "summarize", "translate", "commit-msg", "boilerplate", "read-digest", "wish-compress")
+_SMALL_FILE_LOCAL_TASK_TYPES = frozenset({"digest", "read-digest", "summarize", "log-compress", "wish-compress", "commit-msg"})
+_BINARY_FILE_EXTS = frozenset(".gz .bz2 .xz .zst .zip .7z .png .jpg .jpeg .webp .gif .avif .mp4 .mov .webm .mp3 .pdf .woff2 .pyc .pyo .so .o .a .dll .exe .bin".split())
 
 _EXPLICIT_LOCAL, _WEB_CHS = frozenset({"local", "local-llm", "qwen3.5-4b"}), frozenset({"browser-harness", "cdp", "ego-browser", "bundle"})
 _HEAVY_TASKS, _EXEC_TASKS = frozenset({"architecture", "blind-audit"}), frozenset({"content-draft", "design-canvas", "data-analysis"})
@@ -194,9 +197,9 @@ def probe_local_llm_with_fallbacks(primary_url=DEFAULT_LOCAL_LLM_URL, *, fallbac
             return True, {**last, "fallback_index": idx, "attempts": atts}
     return False, {**last, "attempts": atts}
 
-def probe_local_llm_cached(llm_url=DEFAULT_LOCAL_LLM_URL, *, ttl_s=DEFAULT_LOCAL_HEALTH_TTL_S, allow_live_probe=True, probe_timeout_s=0.5, cache_dir=None, api_key_env=None, api_key=None):
+def probe_local_llm_cached(llm_url=DEFAULT_LOCAL_LLM_URL, *, ttl_s=DEFAULT_LOCAL_HEALTH_TTL_S, allow_live_probe=True, probe_timeout_s=0.5, cache_dir=None, api_key_env=None, api_key=None, force_probe=False):
     cp, now, nu, ttl = _cache_file("AGY_BRIDGE_LOCAL_HEALTH_CACHE", "local_llm_health.json", cache_dir), time.time(), (llm_url or DEFAULT_LOCAL_LLM_URL).strip().rstrip("/"), max(0.0, float(ttl_s))
-    if (raw := _read_stat_json(cp)) is not None:
+    if not force_probe and (raw := _read_stat_json(cp)) is not None:
         try:
             d, exp = now - float(raw.get("checked_at", 0.0)), raw.get("expires_at")
             if _s(raw, "llm_url").rstrip("/") == nu and 0.0 <= d <= ttl and (exp is None or now <= float(exp)):
@@ -228,7 +231,27 @@ def probe_local_llm_cached(llm_url=DEFAULT_LOCAL_LLM_URL, *, ttl_s=DEFAULT_LOCAL
 def mark_local_llm_unhealthy(llm_url=DEFAULT_LOCAL_LLM_URL, *, reason="error", ttl_s=DEFAULT_LOCAL_HEALTH_TTL_S, cache_dir=None):
     _write_health(_cache_file("AGY_BRIDGE_LOCAL_HEALTH_CACHE", "local_llm_health.json", cache_dir), _hrec((llm_url or DEFAULT_LOCAL_LLM_URL).strip().rstrip("/"), False, str(reason or "error"), max(0.0, float(ttl_s)), []))
 
-def is_local_llm_eligible(prompt, *, task_type="research", files=None, diff=False, has_attachments=False, total_attachment_bytes=0, explicit_model=None, cfg=None):
+def _is_small_text_file(raw_path, max_bytes=DEFAULT_LOCAL_SMALL_FILE_MAX_BYTES, project=None):
+    try:
+        p = Path(str(raw_path)).expanduser()
+        if not p.is_absolute() and project:
+            p = Path(str(project)).expanduser() / p
+        if not p.is_file():
+            return False, "has_files"
+        sz = int(p.stat().st_size)
+        if sz > int(max_bytes):
+            return False, f"file_too_large:{sz}>{int(max_bytes)}"
+        if p.suffix.lower() in _BINARY_FILE_EXTS:
+            return False, "binary_file"
+        raw = p.read_bytes()[: int(max_bytes)]
+        if b"\x00" in raw:
+            return False, "binary_file"
+        raw.decode("utf-8")
+        return True, "ok"
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False, "binary_file"
+
+def is_local_llm_eligible(prompt, *, task_type="research", files=None, diff=False, has_attachments=False, total_attachment_bytes=0, explicit_model=None, cfg=None, project=None):
     c = cfg or {}
     em = explicit_model.strip().lower() if type(explicit_model) is str else (str(explicit_model).strip().lower() if explicit_model else "")
     if em:
@@ -239,8 +262,6 @@ def is_local_llm_eligible(prompt, *, task_type="research", files=None, diff=Fals
             return False, f"explicit_non_local_model:{explicit_model}"
     else:
         exp = False
-    if files:
-        return False, "has_files"
     if diff:
         return False, "has_diff"
     if has_attachments or (total_attachment_bytes and int(total_attachment_bytes) > 0):
@@ -254,6 +275,15 @@ def is_local_llm_eligible(prompt, *, task_type="research", files=None, diff=Fals
     tn = task_type.strip().lower() if type(task_type) is str else ((str(task_type or "research").strip().lower()) or "research")
     if not exp and tn in _HEAVY_TASKS:
         return False, f"heavy_task_rejected:{tn}"
+    if files:
+        fl = [files] if isinstance(files, (str, os.PathLike)) else list(files)
+        if len(fl) != 1 or (not exp and tn not in _SMALL_FILE_LOCAL_TASK_TYPES):
+            return False, "has_files"
+        sf_max = int(c.get("local_llm_small_file_max_bytes", DEFAULT_LOCAL_SMALL_FILE_MAX_BYTES) or DEFAULT_LOCAL_SMALL_FILE_MAX_BYTES)
+        f_ok, f_rsn = _is_small_text_file(fl[0], max_bytes=sf_max, project=project)
+        if not f_ok:
+            return False, f_rsn
+        return True, ("explicit_local_model" if exp else f"local_small_file:{tn}")
     if exp or tn in LOCAL_FAST_TASK_TYPES:
         return True, ("explicit_local_model" if exp else f"local_fast_task:{tn}")
     if tn == "research":
@@ -338,7 +368,7 @@ def _acct_lock(br, fn, fsync=True):
             _save_json(sp, st, fsync=fsync, sort_keys=fsync, indent=(2 if fsync else None))
         return res
     return _with_lock(lp, _run)
-def _rank_accts(cands, accts, now, excl, mn, has_att, max_t=3, max_h=2, is_heavy=False):
+def _rank_accts(cands, accts, now, excl, mn, has_att, max_t=6, max_h=4, is_heavy=False):
     clean, deg = [], []
     for oidx, (idx, url) in enumerate(cands):
         if excl and url in excl:
@@ -361,8 +391,9 @@ def acquire_web_account_lease(bridge_root, *, is_heavy=False, has_attachments=Fa
     excl = {str(u).strip().rstrip("/") for u in exclude_urls if str(u).strip()} if exclude_urls else set()
     if bridge_root is None:
         return next(({"account_index": i, "account_url": u, "lease_id": f"ephemeral_{os.urandom(4).hex()}"} for i, u in cands if u not in excl), None)
-    mt = int(c.get("per_account_max_tabs", 3) or 0)
-    mh = int(c.get("per_account_max_heavy_tabs", 2) or 0)
+    raw_mt, raw_mh = c.get("per_account_max_tabs"), c.get("per_account_max_heavy_tabs")
+    mt = int((raw_mt if raw_mt is not None else c.get("max_parallel_tabs", 6)) or 0)
+    mh = int((raw_mh if raw_mh is not None else c.get("max_heavy_tabs", 4)) or 0)
     ttl = max(1.0, float(c.get("account_lease_ttl_s", DEFAULT_LEASE_TTL_S) or 0))
     mn = model.strip().lower() if type(model) is str else (str(model).strip().lower() if model else "")
     def _mut(st):
@@ -632,7 +663,7 @@ def select_execution_plan(*, prompt, task_type="research", files=None, diff=Fals
     def_m = str(c.get(f"default_{tk}_model") or td_m).strip() or td_m
     def_t = str(c.get(f"default_{tk}_thinking") or td_t).strip() or td_t
     cm, ct = (model or def_m).strip(), (thinking or def_t).strip()
-    elig_loc, elig_r = is_local_llm_eligible(ptxt, task_type=tn, files=fl, diff=diff, has_attachments=has_att, total_attachment_bytes=total_attachment_bytes, explicit_model=model, cfg=c)
+    elig_loc, elig_r = is_local_llm_eligible(ptxt, task_type=tn, files=fl, diff=diff, has_attachments=bool(total_attachment_bytes > 0), total_attachment_bytes=total_attachment_bytes, explicit_model=model, cfg=c)
     fbs, ke = c.get("local_llm_fallback_urls") or [], str(c.get("local_llm_api_key_env") or "").strip() or None
     loc_ok = probe_local_llm_with_fallbacks(loc_u, fallback_urls=fbs if isinstance(fbs, (list, tuple)) else [], api_key_env=ke, ttl_s=loc_ttl, allow_live_probe=allow_live_probe)[0] if (mn == "local-llm" or elig_loc or bool(c.get("model_cascade_enabled", True))) else False
     api_ok, api_info = check_http_api_available(c)
@@ -836,16 +867,29 @@ def write_file_digest(key, content, meta=None, root=None):
     _save_json(ddir / f"{k[:16]}.meta.json", {"key": k, "created_at": time.time(), **(dict(meta) if isinstance(meta, dict) else {})}, fsync=False, sort_keys=False, indent=None)
     return md_p
 
-def update_swarm_digest_index(root_cid, rel_paths, digest_rel_path, root=None):
+def update_swarm_digest_index(root_cid, rel_paths, digest_rel_path, root=None, file_hashes=None):
     base, r_hash = (Path(root) if root is not None else _bu().resolve_bridge_root(None)), _sha(str(root_cid or "default"))[:16]
     idx_dir, paths = base / "00_STATE" / "swarm_digests", ([rel_paths] if isinstance(rel_paths, str) else [str(p) for p in (rel_paths or ()) if str(p).strip()])
+    fhashes = {str(k).strip(): str(v).strip().lower() for k, v in file_hashes.items()} if isinstance(file_hashes, dict) else {}
+    dmap = {str(k).strip(): str(v).strip() for k, v in digest_rel_path.items()} if isinstance(digest_rel_path, dict) else {}
+    def_drp = "" if isinstance(digest_rel_path, dict) else str(digest_rel_path)
     idx_p = idx_dir / f"{r_hash}.json"
     def _mut():
         raw = _read_json(idx_p) or {"version": 1, "root_cid": str(root_cid or ""), "updated_at": 0.0, "files": {}}
         files, now = raw.setdefault("files", {}) if isinstance(raw.get("files"), dict) else {}, time.time()
         raw["files"], raw["updated_at"] = files, now
         for rp in paths:
-            files[rp] = {"digest_rel_path": str(digest_rel_path), "updated_at": now}
+            drp = dmap.get(rp) or dmap.get(os.path.basename(rp)) or def_drp
+            if not drp:
+                continue
+            prev_ent = files.get(rp) if isinstance(files.get(rp), dict) else {}
+            sha = fhashes.get(rp) or fhashes.get(os.path.basename(rp)) or ""
+            ent = {"digest_rel_path": drp, "updated_at": now}
+            if sha:
+                ent["file_sha256"] = sha
+            elif isinstance(prev_ent.get("file_sha256"), str) and prev_ent.get("digest_rel_path") == drp:
+                ent["file_sha256"] = prev_ent["file_sha256"]
+            files[rp] = ent
         _save_json(idx_p, raw, fsync=False, sort_keys=False, indent=None)
         return idx_p
     try:
