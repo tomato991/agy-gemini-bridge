@@ -57,14 +57,15 @@ from _bridge_util import (  # noqa: E402
     is_safe_for_background_predispatch_common, load_guard_config_file, load_guard_config_normalized,
     make_ancestor_resolver as _make_ancestor_resolver, normalize_trigger_sensitivity as _normalize_trigger_sensitivity,
     normalize_ws_lower, parse_antigravity_source_metadata, parse_devtools_active_port,
-    probe_chrome_devtools_fast, resolve_bridge_root as _util_bridge_root, uuid4_str as _uuid4_str,
+    probe_chrome_devtools_fast, resolve_bridge_root as _util_bridge_root, trim_text_at_line_boundary,
+    uds_write_frame, uuid4_str as _uuid4_str, build_tier0_file_map,
 )
 
 GUARD_VERSION = "3.2.0"
 POLICY_VERSION = "3.2.0-autopilot"
 SCHEMA_VERSION, FUNNEL_SCHEMA_VERSION = "1.0.0", 2
 REMINDER_DRIFT_HINT = "[agy-guard] Long session (>6 turns): verify task goal, avoid scope drift, and offload heavy reads/audits via mcp_agy-gemini-bridge_bridge_run."
-DEFAULT_FUNNEL_MAX_BYTES, DEFAULT_FUNNEL_MAX_ARCHIVES, BRIDGE_IN_PROGRESS_TTL_SECONDS = 15 * 1024 * 1024, 5, 900
+DEFAULT_FUNNEL_MAX_BYTES, DEFAULT_FUNNEL_MAX_ARCHIVES, BRIDGE_IN_PROGRESS_TTL_SECONDS, BRIDGE_IN_PROGRESS_ACTIVE_TTL_SECONDS = 15 * 1024 * 1024, 5, 900, 90.0
 VALID_DECISION_ACTIONS = ("none", "nudge", "would_deny", "deny")
 VALID_DECISION_REASONS = frozenset({"heavy_intent_prompt", "everyday_intent_prompt", "below_threshold", "sliced_within_budget", "large_file_budget_reached", "cumulative_budget_soft", "cumulative_budget_reached", "unknown_width", "bridge_in_progress", "override_local_only", "whitelisted"})
 VALID_STOP_AUDIT_RESULTS = ("collected", "pack_or_relay_uncollected", "background_in_flight", "not_applicable")
@@ -153,6 +154,9 @@ _REGEX_SPECS = (
     ("_PYTHON_BIN_RE", r"^python(?:\d+(?:\.\d+)*)?$", 0),
     ("_FANOUT_RE", r"\u5e76\u884c|fanout|\u591a(?:\u4e2a|\u79cd)(?:\u65b9\u6848|\u65b9\u5411|\u601d\u8def|\u9009\u9879)|(?:multi-?option|parallel)", re.I),
     ("_REL_FILE_RE", r"(?<![A-Za-z0-9_./:-])(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte)(?![A-Za-z0-9_.-])", 0),
+    ("_M1_SWARM_ROLE_RE", r"^(?:planner|forensic|audit|thinker|design|review)(?:[-_]|$)", re.I),
+    ("_M1_WRITE_EXEC_RE", r"(?:\[local-exec\]|\b(?:edit|patch|implement|modify|fix|write|refactor|pytest|unittest|commit|cmake|cargo|npm\s+test|make)\b|\u4fee\u6539|\u7f16\u8f91|\u7f16\u5199|\u63d0\u4ea4|\u91cd\u6784\u5b9e\u73b0)", re.I),
+    ("_M1_SUBAGENT_EXEC_RE", r"(?:\[local-exec\]|\b(?:pytest|git\s+bisect|ps\s+aux|systemctl|sqlite3|run_command)\b|(?:^|\s)ss\s+-)", re.I),
 )
 for _rn, _rp, _rf in _REGEX_SPECS:
     globals()[_rn] = _LazyRegex(_rp, _rf)
@@ -315,12 +319,17 @@ def _to_int(val):
             return int(val)
     return None
 
-_ST_BASE = {"version": 3, "cum_read_lines": 0, "cum_read_bytes": 0, "budget_soft_nudged": False, "pending_post_nudge": None, "carryover_nudge_msg": None, "soft_warned_episode": 0, "override_local_only": False, "repo_planning_active": False, "bridge_status": "idle", "bridge_started_at": None, "bridge_in_flight_bg": False, "episode_id": 1, "last_collected_at": None, "last_decision_id": None, "pending_collect_audit": False, "prompt_turns": 0, "last_drift_hint_turn": 0}
+def _eff_bridge_ttl_s(cfg=None):
+    ov = _to_int(os.environ.get("AGY_BRIDGE_IN_PROGRESS_TTL_S"))
+    raw_ttl = ov if (ov is not None and 5 <= ov <= 900) else (_to_int((cfg or {}).get("bridge_in_progress_ttl_s")) or int(BRIDGE_IN_PROGRESS_ACTIVE_TTL_SECONDS))
+    return min(float(BRIDGE_IN_PROGRESS_TTL_SECONDS), float(max(5, min(900, raw_ttl))))
+
+_ST_BASE = {"version": 3, "cum_read_lines": 0, "cum_read_bytes": 0, "budget_soft_nudged": False, "pending_post_nudge": None, "carryover_nudge_msg": None, "soft_warned_episode": 0, "override_local_only": False, "repo_planning_active": False, "bridge_status": "idle", "bridge_started_at": None, "bridge_in_flight_bg": False, "episode_id": 1, "last_collected_at": None, "last_decision_id": None, "pending_collect_audit": False, "prompt_turns": 0, "last_drift_hint_turn": 0, "m1_primed_at": None, "m1_primed_budget": 0}
 _ST_LIST_CAPS = (("large_files", 0), ("large_file_ids", 0), ("nudged_tasks", -1), ("seen_tool_ids", MAX_SEEN_TOOL_IDS), ("seen_eval_prompt_hashes", 16))
-_ST_SCALARS = (("cum_read_lines", "i"), ("cum_read_bytes", "i"), ("soft_warned_episode", "i"), ("prompt_turns", "i"), ("last_drift_hint_turn", "i"), ("budget_soft_nudged", "b"), ("override_local_only", "b"), ("repo_planning_active", "b"), ("bridge_in_flight_bg", "b"), ("pending_collect_audit", "b"), ("bridge_started_at", "f"), ("last_collected_at", "f"))
+_ST_SCALARS = (("cum_read_lines", "i"), ("cum_read_bytes", "i"), ("soft_warned_episode", "i"), ("prompt_turns", "i"), ("last_drift_hint_turn", "i"), ("m1_primed_budget", "i"), ("budget_soft_nudged", "b"), ("override_local_only", "b"), ("repo_planning_active", "b"), ("bridge_in_flight_bg", "b"), ("pending_collect_audit", "b"), ("bridge_started_at", "f"), ("last_collected_at", "f"), ("m1_primed_at", "f"))
 
 def _normalize_state(raw, platform):
-    st = {**_ST_BASE, "platform": platform, "updated_at": time.time(), "large_files": [], "large_file_ids": [], "file_read_lines": {}, "nudged_tasks": [], "seen_tool_ids": [], "seen_eval_prompt_hashes": []}
+    st = {**_ST_BASE, "platform": platform, "updated_at": time.time(), "large_files": [], "large_file_ids": [], "file_read_lines": {}, "nudged_tasks": [], "seen_tool_ids": [], "seen_eval_prompt_hashes": [], "m1_recent_bridge_outcomes": [], "m1_denied_sigs": {}}
     if not isinstance(raw, dict):
         return st
     for k, cap in _ST_LIST_CAPS:
@@ -337,6 +346,10 @@ def _normalize_state(raw, platform):
             st[k] = float(v)
     if isinstance(frl := raw.get("file_read_lines"), dict):
         st["file_read_lines"] = {k[:24]: iv for k, v in list(frl.items())[-MAX_TRACKED_FILES:] if isinstance(k, str) and k and (iv := _to_int(v)) is not None and iv >= 0}
+    if isinstance(rbo := raw.get("m1_recent_bridge_outcomes"), list):
+        st["m1_recent_bridge_outcomes"] = [bool(x) for x in rbo if isinstance(x, bool)][-8:]
+    if isinstance(mds := raw.get("m1_denied_sigs"), dict):
+        st["m1_denied_sigs"] = {str(k)[:96]: float(v) for k, v in list(mds.items())[-32:] if isinstance(k, str) and k and isinstance(v, (int, float)) and not isinstance(v, bool)}
     if isinstance(ppn := raw.get("pending_post_nudge"), dict) and _s(ppn.get("msg")):
         st["pending_post_nudge"] = {"kind": str(ppn.get("kind") or "soft"), "msg": ppn["msg"][:800]}
     if isinstance(cn := raw.get("carryover_nudge_msg"), str) and cn.strip():
@@ -350,6 +363,7 @@ def _normalize_state(raw, platform):
 
 def _fit_state_size(state):
     state["updated_at"], state["seen_tool_ids"], state["seen_eval_prompt_hashes"] = time.time(), state["seen_tool_ids"][-MAX_SEEN_TOOL_IDS:], state["seen_eval_prompt_hashes"][-16:]
+    state["m1_recent_bridge_outcomes"] = list(state.get("m1_recent_bridge_outcomes") or [])[-8:]
     enc = lambda: json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     for fc, nc, sc in ((MAX_TRACKED_FILES, None, None), (16, 20, 16)):
         if len(frl := state["file_read_lines"]) > fc:
@@ -363,7 +377,8 @@ def _fit_state_size(state):
         lf, li = lf[len(lf) // 2:], li[len(li) // 2:]
         state["large_files"], state["large_file_ids"] = lf, li
     if len(raw) > MAX_SESSION_BYTES:
-        state.update(large_files=lf[-3:], large_file_ids=li[-3:], nudged_tasks=state["nudged_tasks"][-5:], seen_tool_ids=state["seen_tool_ids"][-8:], pending_post_nudge=None, carryover_nudge_msg=None)
+        mds = dict(list((state.get("m1_denied_sigs") or {}).items())[-8:])
+        state.update(large_files=lf[-3:], large_file_ids=li[-3:], nudged_tasks=state["nudged_tasks"][-5:], seen_tool_ids=state["seen_tool_ids"][-8:], pending_post_nudge=None, carryover_nudge_msg=None, m1_denied_sigs=mds)
         raw = enc()
     return raw
 
@@ -1053,7 +1068,7 @@ def _classify_bridge_command(cmd):
             continue
         si = next((idx for idx, t in enumerate(rest) if not t.startswith("-")), -1)
         sub = rest[si] if si >= 0 else ""
-        if sub in ("run", "ask", "fanout"):
+        if sub in ("run", "ask", "fanout", "digest"):
             return "run_collect"
         if sub == "collect" or (sub == "pull-doc" and "--collect" in rest) or (sub == "jobs" and next((t for t in rest[si + 1:] if not t.startswith("-")), "") in ("wait", "collect")):
             return "collect"
@@ -1088,10 +1103,11 @@ def _post_tool_succeeded(payload, *, via_mcp=False):
     if err(payload) or any(err(d) for d in rdicts):
         return False
     done_ok = lambda t: "# Result:" in t or "[agy-bridge autopilot job=" in t
-    if via_mcp and not (done_ok("\n".join(texts)) or any(_s(d.get("status")).lower() in ("done", "completed") for d in [payload, *rdicts])) and any(d.get("ok") is False or d.get("timed_out") is True for d in [payload, *rdicts]):
-        return False
+    if via_mcp and not (done_ok("\n".join(texts)) or any(_s(d.get("status")).lower() in ("done", "completed") for d in [payload, *rdicts])):
+        if any(d.get("ok") is False or d.get("timed_out") is True or _s(d.get("status")).lower() in ("error", "failed", "timeout", "timed_out") or (isinstance(d.get("job"), dict) and _s(d["job"].get("status")).lower() in ("error", "failed", "timeout", "timed_out")) for d in [payload, *rdicts]):
+            return False
     for txt in texts:
-        if ((m := re.search(r"Command exited with code\s+(-?\d+)", txt)) and int(m.group(1)) != 0) or (not done_ok(txt) and ((st := txt.lstrip()).startswith(("Error:", "BridgeError:", "BridgeTimeoutError:", "Traceback (most recent call last):")) or (via_mcp and not re.search(r'"status"\s*:\s*"(?:done|completed)"', st, re.I) and re.search(r'"ok"\s*:\s*false\b|"timed_out"\s*:\s*true\b', st)))):
+        if ((m := re.search(r"Command exited with code\s+(-?\d+)", txt)) and int(m.group(1)) != 0) or (not done_ok(txt) and ((st := txt.lstrip()).startswith(("Error:", "BridgeError:", "BridgeTimeoutError:", "Tool error (", "Traceback (most recent call last):")) or (via_mcp and not re.search(r'"status"\s*:\s*"(?:done|completed)"', st, re.I) and re.search(r'"ok"\s*:\s*false\b|"timed_out"\s*:\s*true\b|"status"\s*:\s*"(?:error|failed|timeout|timed_out)"', st, re.I)))):
             return False
     return True
 
@@ -1144,22 +1160,219 @@ def _lookup_swarm_digests(payload, rel_files):
                 refs.append(dp)
     return refs[:3]
 
-def _handle_dispatch_pre(plat, payload, tname, args, cfg):
+def _compute_digest_key_local(rel_path, file_sha256):
+    return hashlib.sha256(json.dumps({"schema_ver": "v1", "files": [[str(rel_path).strip(), str(file_sha256).strip().lower()]]}, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+def _read_cached_digest_summary(b_root, rel_path, file_sha256):
+    for cand_rel in (rel_path, os.path.basename(rel_path)):
+        if not cand_rel:
+            continue
+        k = _compute_digest_key_local(cand_rel, file_sha256)
+        dp_rel = f"04_SNAPSHOTS/digests/{k[:16]}.md"
+        fp = os.path.join(str(b_root), dp_rel)
+        if os.path.isfile(fp):
+            with contextlib.suppress(OSError), open(fp, "rb") as fh:
+                txt = fh.read(4096).decode("utf-8", errors="replace")
+            lines = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith("# Result:")]
+            summary = " ".join(lines)[:220].strip()
+            if summary:
+                return dp_rel, _sanitize_text(summary)
+    return None, ""
+
+def _fire_and_forget_uds_digest(cwd, missed, payload):
+    rt = os.environ.get("AGY_BRIDGE_RUNTIME_DIR") or os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"agy-bridge-{os.getuid() if hasattr(os, 'getuid') else 0}")
+    ep_path = os.environ.get("AGY_MCP_ACTIVE_EPOCH_FILE") or os.path.join(rt, "active_epoch.json")
+    if not os.path.isfile(ep_path):
+        return False
+    sock_path = ""
+    with contextlib.suppress(Exception), open(ep_path, "r", encoding="utf-8") as fh:
+        if isinstance(ep := json.load(fh), dict):
+            sock_path = _s(ep.get("sock_path"))
+    if not sock_path or not os.path.exists(sock_path):
+        return False
+    import socket
+    env_ctx = {k: os.environ[k] for k in ("ANTIGRAVITY_SOURCE_METADATA", "ANTIGRAVITY_CONVERSATION_ID", "HOME", "AGY_BRIDGE_ROOT", "AGY_GEMINI_BRIDGE_ROOT") if k in os.environ}
+    if "ANTIGRAVITY_SOURCE_METADATA" not in env_ctx and isinstance(payload, dict) and (payload.get("conversationId") or payload.get("rootConversationId")):
+        env_ctx["ANTIGRAVITY_SOURCE_METADATA"] = json.dumps({k: v for k, v in (("conversationId", payload.get("conversationId")), ("rootConversationId", payload.get("rootConversationId"))) if v})
+    ctx = {"cwd": cwd, "env": env_ctx, "caller_agy_pid": os.getppid()}
+    frame = {"shim_proto": 1, "control": "bridge_digest", "id": 1, "params": {"files": [r for r, _ in missed], "file_hashes": {r: s for r, s in missed}, "project": cwd, "background": True, "prefer_local_llm": True, "source": "m2_hook"}, "context": ctx, "ctx": ctx}
+    with contextlib.suppress(OSError, ValueError), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(0.015)
+        s.connect(sock_path)
+        uds_write_frame(s, frame)
+        return True
+    return False
+
+def _match_m1_readonly_role(tname, args):
+    if tname == "swarm":
+        if _s(args.get("action")).lower() != "add":
+            return None, "", ""
+        wname = _s(args.get("name")).lower()
+        if wname in ("monitor", "narrator") or wname.endswith(("-monitor", "-narrator", "_monitor", "_narrator")):
+            return None, "", ""
+        if not _M1_SWARM_ROLE_RE.match(wname) or _s(args.get("workspace")).lower() in ("share", "branch"):
+            return None, "", ""
+        brief = _s(args.get("brief"))
+        if _M1_WRITE_EXEC_RE.search(brief):
+            return None, "", ""
+        return f"swarm:{wname}", brief, wname
+    if tname == "invoke_subagent":
+        if _s(args.get("TypeName") or args.get("typeName") or args.get("type_name")).lower() != "research":
+            return None, "", ""
+        if _s(args.get("Model") or args.get("model")).lower() in ("flash", "flash_lite", "flash-lite"):
+            return None, "", ""
+        prompt = _s(args.get("Prompt") or args.get("prompt"))
+        if _M1_SUBAGENT_EXEC_RE.search(prompt):
+            return None, "", ""
+        return "subagent:research", prompt, "research"
+    return None, "", ""
+
+def _format_m1_deny_reason(tname, wname, raw_txt, args):
+    tasks_txt = [str(t) for t in args["tasks"]] if isinstance(args.get("tasks"), list) else []
+    rels = _extract_repo_rel_paths([raw_txt] + tasks_txt)[:6]
+    files_s = ",".join(rels) if rels else "<files>"
+    p_ex = " ".join(raw_txt.split())[:140].replace('"', "'") or "<focused question>"
+    return f'[agy-guard M1] Read-only role {wname!r} ({tname}) redirected: offload heavy reading/planning/audits FIRST via mcp_agy-gemini-bridge_bridge_run(project=".", files="{files_s}", model="4 Neon", thinking="XHigh", background=true, prompt="{p_ex}"). Escape hatch: add [local-exec] to brief/Prompt if local execution is strictly required, or retry once if bridge is unavailable.'
+
+def _build_swarm_m2_footer(plat, payload, mode, args, cfg):
+    brief, wname = args.get("brief"), _s(args.get("name")).lower()
+    if _s(args.get("action")).lower() != "add" or not isinstance(brief, str) or "[agy-bridge-worker]" in brief or wname in ("monitor", "narrator") or wname.endswith(("-monitor", "-narrator", "_monitor", "_narrator")):
+        return None
+    t0 = time.monotonic()
+    tasks_txt = [str(t) for t in args["tasks"]] if isinstance(args.get("tasks"), list) else []
+    raw_rels = _extract_repo_rel_paths([brief] + tasks_txt)
+    refs = _lookup_swarm_digests(payload, raw_rels)
+    b_root = _util_bridge_root()
+    legacy_unbacked = bool(refs) and not any(os.path.isfile(os.path.join(str(b_root), dp)) for dp in refs)
+    if not legacy_unbacked and cfg.get("m2_predigest_inline", True) and raw_rels:
+        cwd = _extract_payload_cwd(payload)
+        scanned = []
+        for rel in raw_rels[:8]:
+            if (time.monotonic() - t0) > 0.065:
+                break
+            norm_rel = rel.replace("\\", "/")
+            if norm_rel.startswith(("/", "~", "..")) or "/tmp/" in norm_rel or ".." in norm_rel.split("/"):
+                continue
+            real_fp = os.path.realpath(os.path.join(cwd, norm_rel))
+            with contextlib.suppress(ValueError, OSError):
+                if os.path.commonpath([cwd, real_fp]) == cwd and os.path.isfile(real_fp) and os.path.getsize(real_fp) <= 2_000_000:
+                    lc, sha, tier0_map = build_tier0_file_map(real_fp, norm_rel, max_symbols=12)
+                    if lc > 0 and sha:
+                        scanned.append((norm_rel, real_fp, lc, sha, tier0_map))
+        ge_250 = [x for x in scanned if x[2] >= 250]
+        ge_150 = [x for x in scanned if x[2] >= 150]
+        selected = (ge_250 if ge_250 else (ge_150 if len(ge_150) >= 2 else []))[:5]
+        if selected and (time.monotonic() - t0) <= 0.065:
+            entries, missed, cached_refs, cached_n, tier0_n = [], [], [], 0, 0
+            for rel, _fp, _lc, sha, tier0_map in selected:
+                dp_rel, summary = _read_cached_digest_summary(b_root, rel, sha)
+                if dp_rel and summary:
+                    cached_n += 1
+                    cached_refs.append(dp_rel)
+                    entries.append(f"- {tier0_map} | Digest: {summary}")
+                else:
+                    tier0_n += 1
+                    entries.append(f"- {tier0_map}")
+                    missed.append((rel, sha))
+            hdr = "\n\n[agy-bridge-worker] VERIFIED FILE MAP \u2014 skip full read_file; use ranged read_file(StartLine, EndLine) ONLY on target spans below.\n"
+            max_ch = max(360, min(3200, int(cfg.get("m2_inline_max_chars") or 1800)))
+            body_lines, cur_len = [], len(hdr)
+            for ent in entries:
+                if cur_len + len(ent) + 1 <= max_ch:
+                    body_lines.append(ent)
+                    cur_len += len(ent) + 1
+            if not body_lines and entries:
+                body_lines.append(trim_text_at_line_boundary(entries[0], max(80, max_ch - len(hdr))))
+            footer = hdr + "\n".join(body_lines)
+            if len(footer) > max_ch:
+                footer = footer[:max_ch]
+            tier_lbl = "cached" if cached_n > 0 else "tier0_map"
+            _emit("swarm_digest_inlined", plat, mode, payload, event_type="swarm_digest_inlined", tier=tier_lbl, cached_count=cached_n, tier0_count=tier0_n, files=[x[0] for x in selected], status="ok")
+            if missed and (time.monotonic() - t0) <= 0.065 and _fire_and_forget_uds_digest(cwd, missed, payload):
+                _emit("swarm_digest_predispatched", plat, mode, payload, event_type="swarm_digest_predispatched", files=[r for r, _ in missed], status="ok")
+            _emit("swarm_s1_injected", plat, mode, payload, event_type="swarm_s1_injected", tier="m2_map", worker_name=wname, status="ok")
+            return footer
+    mc = max(120, min(360, int(cfg.get("swarm_brief_max_chars") or 360)))
+    ft = '\n\n[agy-bridge-worker] Heavy reads (>=2 files >300L), audits, logs & multi-file diffs MUST offload via warm UDS CLI (0 MCP needed): `agy-bridge digest f1 f2`, `agy-bridge ask -f f1,f2 "..."` (--bg + `agy-bridge jobs wait <id>`), or `<cmd> | agy-bridge ask "..."` (4B <=6K).'
+    for _ in range(len(refs)):
+        if len(cand := f"{ft}\nDigests: {', '.join(refs)}") <= mc:
+            ft = cand
+            break
+        refs.pop()
+    _emit("swarm_s1_injected", plat, mode, payload, event_type="swarm_s1_injected", tier="s1_footer", worker_name=wname, status="ok")
+    return ft[:mc]
+
+def _resolve_caller_depth(payload):
+    pcid = _s((payload or {}).get("conversationId") or (payload or {}).get("session_id"))
+    prcid = _s((payload or {}).get("rootConversationId"))
+    meta = parse_antigravity_source_metadata()
+    if prcid:
+        rcid, ccid = prcid, (pcid or meta.get("conversation_id"))
+    elif pcid and meta.get("conversation_id") and pcid != meta.get("conversation_id"):
+        rcid, ccid = None, pcid
+    else:
+        rcid, ccid = meta.get("root_conversation_id"), (meta.get("conversation_id") or pcid or None)
+    return rcid, ccid, bool(rcid and ccid and rcid != ccid), pcid
+
+def _handle_dispatch_pre(plat, payload, tname, args, cfg, *, mode="shadow"):
     with contextlib.suppress(Exception):
+        _, _, is_child, _ = _resolve_caller_depth(payload)
+        if not is_child and mode in ("hybrid", "enforce") and cfg.get("m1_readonly_redirect", True):
+            role_sig, raw_txt, wname = _match_m1_readonly_role(tname, args)
+            if role_sig:
+                tid, now, m1_out = _extract_tool_use_id(payload), time.time(), {}
+                def _eval_m1(st):
+                    ep = int(st["episode_id"])
+                    m1_out["ep"] = ep
+                    if tid and f"m1:{tid}:deny" in st["seen_tool_ids"]:
+                        m1_out["action"] = "deny_cached"
+                        return False
+                    if tid and f"m1:{tid}:allow" in st["seen_tool_ids"]:
+                        m1_out["action"] = "allow_cached"
+                        return False
+                    outcomes = list(st.get("m1_recent_bridge_outcomes") or [])
+                    if len(outcomes) >= 5 and (sum(1 for x in outcomes if not x) / len(outcomes)) > 0.40:
+                        m1_out["action"] = "circuit_breaker"
+                        if tid:
+                            _seen_add(st, f"m1:{tid}:allow")
+                        return bool(tid)
+                    pa, pb = st.get("m1_primed_at"), int(st.get("m1_primed_budget") or 0)
+                    pttl = float(cfg.get("m1_primed_ttl_s") if cfg.get("m1_primed_ttl_s") is not None else 1800)
+                    if pa is not None and 0.0 <= (now - float(pa)) <= pttl and pb > 0:
+                        st["m1_primed_budget"] = pb - 1
+                        m1_out["action"] = "primed_allow"
+                        if tid:
+                            _seen_add(st, f"m1:{tid}:allow")
+                        return True
+                    sig_key, sigs_map = f"{ep}:{role_sig}", st["m1_denied_sigs"]
+                    fwin = float(cfg.get("m1_failopen_window_s") if cfg.get("m1_failopen_window_s") is not None else 300)
+                    prev_ts = sigs_map.get(sig_key)
+                    if prev_ts is not None and 0.0 <= (now - float(prev_ts)) <= fwin:
+                        m1_out["action"] = "failopen_retry"
+                        if tid:
+                            _seen_add(st, f"m1:{tid}:allow")
+                        return bool(tid)
+                    sigs_map[sig_key] = now
+                    if len(sigs_map) > 32:
+                        for old_k, _ in sorted(sigs_map.items(), key=lambda kv: kv[1])[:-32]:
+                            sigs_map.pop(old_k, None)
+                    m1_out["action"] = "deny"
+                    if tid:
+                        _seen_add(st, f"m1:{tid}:deny")
+                    return True
+                _with_session_state(plat, payload, lambda st: (None, _eval_m1(st)))
+                act, ep = m1_out.get("action"), m1_out.get("ep", 1)
+                if act in ("deny", "deny_cached"):
+                    if act == "deny":
+                        _emit("readonly_role_redirected", plat, mode, payload, event_type="readonly_role_redirected", episode_id=ep, role_sig=role_sig, tool=tname, action="deny", decision="deny", status="deny")
+                    return _deny_response(plat, _format_m1_deny_reason(tname, wname, raw_txt, args))
+                if act == "failopen_retry":
+                    _emit("m1_failopen_retry", plat, mode, payload, event_type="m1_failopen_retry", episode_id=ep, role_sig=role_sig, tool=tname, action="allow", status="failopen")
         if plat != "agy" or not cfg.get("swarm_brief_inject", True):
             return _allow_response(plat, "PreToolUse")
         if tname == "swarm":
-            brief, wname = args.get("brief"), _s(args.get("name")).lower()
-            if _s(args.get("action")).lower() == "add" and isinstance(brief, str) and "[agy-bridge-worker]" not in brief and wname not in ("monitor", "narrator") and not wname.endswith(("-monitor", "-narrator", "_monitor", "_narrator")):
-                refs = _lookup_swarm_digests(payload, _extract_repo_rel_paths([brief] + ([str(t) for t in args["tasks"]] if isinstance(args.get("tasks"), list) else [])))
-                mc = max(120, min(360, int(cfg.get("swarm_brief_max_chars") or 360)))
-                ft = '\n\n[agy-bridge-worker] Heavy reads (>=2 files >300L), audits, logs & multi-file diffs MUST offload via warm UDS CLI (0 MCP needed): `agy-bridge digest f1 f2`, `agy-bridge ask -f f1,f2 "..."` (--bg + `agy-bridge jobs wait <id>`), or `<cmd> | agy-bridge ask "..."` (4B <=6K).'
-                for _ in range(len(refs)):
-                    if len(cand := f"{ft}\nDigests: {', '.join(refs)}") <= mc:
-                        ft = cand
-                        break
-                    refs.pop()
-                return {"decision": "allow", "overwrite": {"brief": f"{brief}{ft[:mc]}"}}
+            if (ft := _build_swarm_m2_footer(plat, payload, mode, args, cfg)) is not None:
+                return {"decision": "allow", "overwrite": {"brief": f"{args.get('brief')}{ft}"}}
         elif tname == "invoke_subagent":
             pr, mlow = args.get("Prompt"), _s(args.get("Model") or args.get("model")).lower()
             if isinstance(pr, str) and pr and "[agy-bridge-worker]" not in pr and mlow not in ("flash", "flash_lite", "flash-lite") and (len(pr) > 800 or len(_extract_repo_rel_paths([pr], allow_abs=True)) >= 2):
@@ -1167,9 +1380,13 @@ def _handle_dispatch_pre(plat, payload, tname, args, cfg):
                 return {"decision": "allow", "overwrite": {"Prompt": f"{pr}{rem[:220]}"}}
     return _allow_response(plat, "PreToolUse")
 
-def _apply_budget(st, req_vols, requests, cfg, mode, *, scale=1):
+def _apply_budget(st, req_vols, requests, cfg, mode, *, scale=1, child_cap=None):
     pln, pby, frl, lf, li = st["cum_read_lines"], st["cum_read_bytes"], dict(st["file_read_lines"]), list(st["large_files"]), list(st["large_file_ids"])
-    eff_lim, trig, any300 = scale * (2 if st["repo_planning_active"] else LARGE_FILE_COUNT_LIMIT), None, False
+    if child_cap is not None and scale == 1:
+        eff_lim, eff_cln, eff_cby = max(1, int(child_cap[0])) + 1, int(child_cap[1]), int(child_cap[2])
+    else:
+        eff_lim, eff_cln, eff_cby = scale * (2 if st["repo_planning_active"] else LARGE_FILE_COUNT_LIMIT), scale * cfg["cum_lines_hard"], scale * cfg["cum_bytes_hard"]
+    trig, any300 = None, False
     for req, al, dl, db in req_vols:
         np, di, w, fh = req["norm_path"], req["dev_ino"], req["width"], _sha256_short(req["norm_path"], 12)
         pfl = frl.get(fh, 0)
@@ -1185,7 +1402,7 @@ def _apply_budget(st, req_vols, requests, cfg, mode, *, scale=1):
                 lf.append(np)
                 if di and di not in li:
                     li.append(di)
-    if trig is None and (pln >= scale * cfg["cum_lines_hard"] or pby >= scale * cfg["cum_bytes_hard"]):
+    if trig is None and (pln >= eff_cln or pby >= eff_cby):
         trig = (len(lf), pln, req_vols[-1][0]["norm_path"] if req_vols else requests[0]["norm_path"], "cumulative_budget_reached")
     return trig, lf, li, pln, pby, frl, any300
 
@@ -1208,17 +1425,18 @@ def _compute_req_vols(reqs, st, extra_wl):
         vols.append((req, al, dl, db))
     return vols
 
-def _pre_nudge_msg(kind, lfc, eff_lim, pln, pby, cfg, dec_id, trig_r, st, rpaths, ev_cwd):
+def _pre_nudge_msg(kind, lfc, eff_lim, pln, pby, cfg, dec_id, trig_r, st, rpaths, ev_cwd, *, cum_lines_hard=None):
+    clh = cum_lines_hard if cum_lines_hard is not None else cfg["cum_lines_hard"]
     if kind == "advisory_hard":
         return f"[agy-guard] Advisory limit reached ({trig_r}: {lfc} large files, cum={pln} lines / {pby // 1024} KiB). Offload now via {_format_bridge_run_call(_collect_session_offload_files(st, extra_paths=rpaths, cwd=ev_cwd))} (decision_id={dec_id})"
     if kind == "advisory_soft":
         return f'[agy-guard] Advisory: read {lfc}/{eff_lim} large files (cum={pln} lines / {pby // 1024} KiB). Prefer quick_outline + <=150-line slices, or offload via mcp_agy-gemini-bridge_bridge_run(project=".", files=[...], model="4 Neon", thinking="XHigh") or agy-bridge pack -> relay --mode auto -> collect. (decision_id={dec_id})'
-    return f"[agy-guard] Warning: {lfc}/{eff_lim} large files read (cum={pln}/{cfg['cum_lines_hard']} lines). Next wide read or budget limit will block; switch to <=150-line slices or offload via bridge_run / agy-bridge pack -> relay --mode auto -> collect. (decision_id={dec_id})"
+    return f"[agy-guard] Warning: {lfc}/{eff_lim} large files read (cum={pln}/{clh} lines). Next wide read or budget limit will block; switch to <=150-line slices or offload via bridge_run / agy-bridge pack -> relay --mode auto -> collect. (decision_id={dec_id})"
 
 def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
     tname, args = _extract_tool_call(payload)
     if tname in _DISPATCH_TOOL_NAMES:
-        return _handle_dispatch_pre(plat, payload, tname, args, opts or _load_guard_config_options())
+        return _handle_dispatch_pre(plat, payload, tname, args, opts or _load_guard_config_options(), mode=mode)
     if tname in CMD_TOOLS or tname not in READ_TOOLS:
         return _allow_response(plat, "PreToolUse")
     cfg = opts or _load_guard_config_options()
@@ -1243,10 +1461,11 @@ def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
         if any((not r["is_outline"]) and _is_archive_result_path(r["norm_path"]) for r in reqs):
             _with_session_state(plat, payload, lambda st: (None, False) if (tid and f"pre:{tid}:allow" in st["seen_tool_ids"]) else (None, (_seen_add(st, f"pre:{tid}:allow") or True) if _maybe_reset_archive(st, reqs) or tid else False) if tid else (None, _maybe_reset_archive(st, reqs)))
         return _allow_response(plat, "PreToolUse")
-    ev_cwd, meta = str((payload or {}).get("cwd") or (payload or {}).get("workspace") or os.getcwd()), parse_antigravity_source_metadata()
-    pcid, rcid = _s((payload or {}).get("conversationId") or (payload or {}).get("session_id")), _s((payload or {}).get("rootConversationId")) or meta.get("root_conversation_id")
-    ccid = meta.get("conversation_id") or pcid or None
-    pool_on = bool(cfg.get("subagent_pool_budget", True) and rcid and ccid and rcid != ccid and (not pcid or pcid == ccid or bool((payload or {}).get("rootConversationId"))))
+    ev_cwd = str((payload or {}).get("cwd") or (payload or {}).get("workspace") or os.getcwd())
+    rcid, ccid, is_child, pcid = _resolve_caller_depth(payload)
+    child_cap = cfg.get("subagent_read_cap") if is_child else None
+    pool_on = bool(cfg.get("subagent_pool_budget", True) and is_child and (not pcid or pcid == ccid or bool((payload or {}).get("rootConversationId"))))
+    eff_ttl = _eff_bridge_ttl_s(cfg)
     rpaths, vols_cache, out = [r["norm_path"] for r in reqs if r.get("norm_path")], [], {}
     def _eval(st):
         out["ep"] = ep = st["episode_id"]
@@ -1255,28 +1474,37 @@ def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
             return False
         mod = _maybe_reset_archive(st, reqs)
         out["ep"] = ep = st["episode_id"] if mod else ep
-        if st["override_local_only"] or (st["bridge_status"] == "in_progress" and (sa := st["bridge_started_at"]) is not None and (time.time() - float(sa)) <= BRIDGE_IN_PROGRESS_TTL_SECONDS):
+        if st["override_local_only"] or (st["bridge_status"] == "in_progress" and (sa := st["bridge_started_at"]) is not None and 0.0 <= (time.time() - float(sa)) <= eff_ttl):
             out.update(cand=True, unk=has_unk, rsn=("override_local_only" if st["override_local_only"] else "bridge_in_progress"))
             return (_seen_add(st, f"pre:{tid}:allow") or True) if tid else mod
         if st["bridge_status"] == "in_progress":
             st.update(bridge_status="idle", bridge_started_at=None, bridge_in_flight_bg=False)
+            out["b8_ttl_expired"] = True
             mod = True
         all_sl = (not has_unk) and all(r["is_outline"] or _is_whitelisted_path(r["norm_path"], extra_wl) or (r["width"] is not None and 1 <= r["width"] <= WIDE_READ_THRESHOLD) for r in reqs)
         vols_cache.extend(vols := _compute_req_vols(reqs, st, extra_wl))
-        trig, lf, li, pln, pby, frl, any300 = _apply_budget(st, vols, reqs, cfg, mode, scale=1)
-        eff_lim = 2 if st["repo_planning_active"] else LARGE_FILE_COUNT_LIMIT
+        trig, lf, li, pln, pby, frl, any300 = _apply_budget(st, vols, reqs, cfg, mode, scale=1, child_cap=child_cap)
+        if child_cap is not None:
+            eff_lim = max(1, int(child_cap[0])) + 1
+            eff_cln_hard = int(child_cap[1])
+            eff_cln_soft = min(cfg["cum_lines_soft"], max(1, int(eff_cln_hard * 0.625)))
+            eff_cby_soft = min(cfg["cum_bytes_soft"], max(1024, int(int(child_cap[2]) * 0.64)))
+        else:
+            eff_lim = 2 if st["repo_planning_active"] else LARGE_FILE_COUNT_LIMIT
+            eff_cln_hard = cfg["cum_lines_hard"]
+            eff_cln_soft, eff_cby_soft = cfg["cum_lines_soft"], cfg["cum_bytes_soft"]
         s_deny = bool(trig is not None and (mode in ("enforce", "hybrid") or (mode == "advisory" and cfg["warn_once_deny"] and st["soft_warned_episode"] != ep)))
         if trig is not None and mode == "advisory" and s_deny:
             st["soft_warned_episode"], mod = ep, True
         if not s_deny:
             st.update(large_files=lf, large_file_ids=li, **({"cum_read_lines": pln, "cum_read_bytes": pby, "file_read_lines": frl} if vols else {}))
             mod = mod or bool(vols)
-        soft_t = trig is None and not st["budget_soft_nudged"] and (len(lf) == (eff_lim - 1) or pln >= cfg["cum_lines_soft"] or pby >= cfg["cum_bytes_soft"])
+        soft_t = trig is None and not st["budget_soft_nudged"] and (len(lf) == (eff_lim - 1) or pln >= eff_cln_soft or pby >= eff_cby_soft)
         if (soft_t and mode in _ACTIVE_MODES) or (trig is not None and not s_deny and mode == "advisory"):
             knd = "advisory_hard" if (trig is not None and not s_deny) else "soft_budget"
             if knd == "soft_budget":
                 st["budget_soft_nudged"] = True
-            mtxt = _pre_nudge_msg("advisory_hard" if knd == "advisory_hard" else ("advisory_soft" if mode == "advisory" else "warn_soft"), len(lf), eff_lim, pln, pby, cfg, dec_id, trig[3] if trig else "", st, rpaths, ev_cwd)
+            mtxt = _pre_nudge_msg("advisory_hard" if knd == "advisory_hard" else ("advisory_soft" if mode == "advisory" else "warn_soft"), len(lf), eff_lim, pln, pby, cfg, dec_id, trig[3] if trig else "", st, rpaths, ev_cwd, cum_lines_hard=eff_cln_hard)
             st["pending_post_nudge"], st["carryover_nudge_msg"], mod = {"kind": knd, "msg": mtxt}, mtxt, True
         if all_sl and trig is None and not soft_t:
             out.update(rsn="sliced_within_budget", cln=pln, cby=pby)
@@ -1290,6 +1518,8 @@ def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
         out.update(trig=(trig is not None), info=trig, deny=s_deny, cand=cand, elig=elig, unk=has_unk, act=act, rsn=rsn, cln=pln, cby=pby, tf=_collect_session_offload_files(st, extra_paths=rpaths, cwd=ev_cwd))
         return mod
     _with_session_state(plat, payload, lambda st: (None, _eval(st)))
+    if out.get("b8_ttl_expired"):
+        _emit("b8_stale_reset", plat, mode, payload, event_type="b8_stale_reset", episode_id=out["ep"], status="ttl_expired")
     if pool_on and vols_cache and not out.get("logged") and out.get("rsn") not in ("override_local_only", "bridge_in_progress"):
         def _eval_pool(pst):
             pt, plf, pli, pln, pby, pfrl, _ = _apply_budget(pst, vols_cache, reqs, cfg, mode, scale=2)
@@ -1309,6 +1539,8 @@ def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
     dec = "deny" if out.get("deny") else "would_deny"
     if not out.get("logged"):
         _emit(dec, plat, mode, payload, event_type="pre_tool_use", episode_id=ep, decision_id=dec_id, action=dec, reason=trig_r, decision=dec, tool=tname, large_files_count=lc, file_lines=fl, file_hash=_sha256_short(tnorm, 12), status=dec)
+        if out.get("deny") and is_child:
+            _emit("subagent_denied_to_bridge", plat, mode, payload, event_type="subagent_denied_to_bridge", episode_id=ep, decision_id=dec_id, reason=trig_r, tool=tname, large_files_count=lc, cum_read_lines=out.get("cln"), cum_read_bytes=out.get("cby"), status="deny")
     if not out.get("deny"):
         return _allow_response(plat, "PreToolUse")
     return _deny_response(plat, _format_budget_deny_reason(trig_reason=trig_r, large_count=lc, file_lines=fl, cum_bytes=int(out.get("cby") or 0), tracked_files=list(out.get("tf") or []) or (_collect_session_offload_files({}, extra_paths=[tnorm], cwd=ev_cwd) if tnorm else [])))
@@ -1368,17 +1600,35 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
     tname, args = _extract_tool_call(payload)
     mcp_act, is_bg = _classify_bridge_mcp_call(tname, args, payload=payload)
     via_mcp = mcp_act is not None
-    if not _post_tool_succeeded(payload, via_mcp=via_mcp):
-        return {}
+    is_mcp_bridge = via_mcp or (tname in BRIDGE_MCP_TOOLS) or (tname == "call_mcp_tool" and "agy-gemini-bridge" in _s(args.get("ServerName") or args.get("serverName")))
     tid, cmd = _extract_tool_use_id(payload), _s(args.get("CommandLine") or args.get("command"))
+    cmd_act = _classify_bridge_command(cmd) if (tname in CMD_TOOLS and not is_mcp_bridge) else ""
+    cfg = opts or _load_guard_config_options()
+    spawns_budget = int(cfg.get("m1_spawns_per_bridge") or 4)
+    if not _post_tool_succeeded(payload, via_mcp=is_mcp_bridge):
+        if is_mcp_bridge or (cmd_act and cmd_act != "collect"):
+            def _reset_on_err(st):
+                if tid and f"post_err:{tid}" in st["seen_tool_ids"]:
+                    return None, False
+                had_lock = st["bridge_status"] == "in_progress"
+                st.update(bridge_status="idle", bridge_started_at=None, bridge_in_flight_bg=False, m1_primed_at=time.time(), m1_primed_budget=spawns_budget)
+                st["m1_recent_bridge_outcomes"] = (list(st.get("m1_recent_bridge_outcomes") or []) + [False])[-8:]
+                if tid:
+                    _seen_add(st, f"post_err:{tid}")
+                return (int(st["episode_id"]), had_lock), True
+            if (er := _with_session_state(plat, payload, _reset_on_err)) is not None:
+                _emit("b8_stale_reset", plat, mode, payload, event_type="b8_stale_reset", episode_id=er[0], via_mcp=is_mcp_bridge, had_in_progress=er[1], status="error_reset")
+        return {}
     emit_nudge = lambda ep, ldi, kind, msg: (_emit("soft_nudge", plat, mode, payload, event_type="post_tool_use", episode_id=ep, last_decision_id=ldi, kind=kind, action="nudge", status="ok"), _hook_msg_response(plat, "PostToolUse", msg))[1]
     if tname in CMD_TOOLS or via_mcp:
-        if (act := (mcp_act or "") if via_mcp else _classify_bridge_command(cmd)):
+        if (act := (mcp_act or "") if via_mcp else cmd_act):
             is_bg_s = bool(is_bg or ("--bg" in cmd))
             def _update_cmd(st):
                 if tid and f"post:{tid}" in st["seen_tool_ids"]:
                     return None, False
+                st["m1_primed_at"], st["m1_primed_budget"] = time.time(), spawns_budget
                 if act in ("run_collect", "collect"):
+                    st["m1_recent_bridge_outcomes"] = (list(st.get("m1_recent_bridge_outcomes") or []) + [True])[-8:]
                     cep, ldi = _reset_episode(st, from_cmd=True)
                     return (("bridge_run_collected" if act == "run_collect" else "bridge_collected", cep, ldi), True) if not tid else (_seen_add(st, f"post:{tid}") or ("bridge_run_collected" if act == "run_collect" else "bridge_collected", cep, ldi), True)
                 if act != "start":
@@ -1400,7 +1650,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
     if tname in SEARCH_TOOLS or is_rcmd:
         texts, _ = _gather_texts_dicts(payload)
         if (obytes := sum(len(t.encode("utf-8", errors="ignore")) for t in texts)) >= 8192:
-            csoft, added = int((opts or _load_guard_config_options())["cum_bytes_soft"]), int(obytes * 0.5)
+            csoft, added = int(cfg["cum_bytes_soft"]), int(obytes * 0.5)
             def _update_search(st):
                 if tid and f"post_search:{tid}" in st["seen_tool_ids"]:
                     return None, False
@@ -1431,7 +1681,7 @@ def _handle_stop(plat, payload, mode):
         def _inspect(st):
             e, n = int(st["episode_id"]), len(st["large_files"])
             if st["bridge_status"] == "in_progress":
-                if st["bridge_in_flight_bg"] and (sa := st["bridge_started_at"]) is not None and (time.time() - float(sa)) <= BRIDGE_IN_PROGRESS_TTL_SECONDS:
+                if st["bridge_in_flight_bg"] and (sa := st["bridge_started_at"]) is not None and 0.0 <= (time.time() - float(sa)) <= _eff_bridge_ttl_s():
                     return ("background_in_flight", e, n), False
                 return ("pack_or_relay_uncollected", e, n), bool(st.update(bridge_status="idle", bridge_started_at=None, bridge_in_flight_bg=False) or True)
             if st["pending_collect_audit"]:
