@@ -1865,6 +1865,8 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
                     _raise_cdp_timeout(task_id, timeout, page, f"Timed out mid-stream while Gemini was still generating ({task_id})" if _is_stop_button_visible(page) else (f"Timed out before Gemini response settled ({task_id})" if partial else f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})"), partial)
                 if not last_md and not (last_md := (_extract_latest_response_markdown(page, _RESPONSE_SELECTORS, min_index=initial_count) or "").strip()):
                     _raise_cdp_timeout(task_id, timeout, page, f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})")
+                if is_upstream_soft_error_text(last_md):
+                    raise WebRelayError(f"Upstream Gemini soft error via cdp ({task_id}): {last_md[:200]}")
                 return _finalize_relay_meta({"result_md": last_md, "selected_model": selected_model, "fallback_used": fallback_used, "latency_s": round(max(0.0, time.monotonic() - started_at), 3), "raw_chars": len(prompt_text) + attach_chars, "result_chars": len(last_md), "gemini_account_prefix": route["account_prefix"], "gemini_url": target_url, "browser_reused": browser_reused}, cdp_model_diag, target_url)
             finally:
                 with contextlib.suppress(Exception):
@@ -1942,6 +1944,72 @@ def browser_connect(wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS, cdp_
         raise WebRelayAuthError(f"Failed or timed out waiting {int(wait_s)}s for Chrome CDP authorization ({redact_ws_url(str(exc)) or exc}). Re-run `agy-bridge browser connect --wait-allow {int(wait_s)}` and click Allow in Chrome.") from exc
     return {"status": "OK", "command": "browser_connect", "channel": "cdp", "browser_ready": True, "endpoint": disc.get("redacted_ws_url") or redact_ws_url(ws_target), "gemini_tabs": _clean_urls(tabs), "tab_count": len(tabs), "recommended_action": "Ready for automated relay: agy-bridge relay --task-id <taskId> --mode cdp --reuse-existing"}
 
+_UPSTREAM_SOFT_ERROR_PHRASES: Tuple[str, ...] = (
+    "sorry, something went wrong",
+    "i encountered an error doing what you asked",
+    "could you try again",
+    "i'm having a hard time fulfilling your request",
+    "i seem to be encountering an error",
+    "can i try something else for you",
+    "there was an error generating",
+    "an error occurred while generating",
+    "i'm not able to help with that right now",
+    "unable to process your request",
+)
+_UPSTREAM_ALERT_ERROR_PHRASES: Tuple[str, ...] = (
+    "sorry, something went wrong",
+    "something went wrong",
+    "encountered an error",
+    "encountering an error",
+    "hard time fulfilling",
+    "error generating",
+    "unable to process your request",
+    "not able to help with that",
+)
+_SOFT_ERROR_HEADER_LINE_RE = re.compile(r"(?m)^\s{0,3}#{1,6}(?:\s+[^\n]*)?$")
+
+
+def is_upstream_soft_error_text(text: str) -> bool:
+    """Return True iff short response text matches a known Gemini upstream soft-error refusal."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    stripped = _SOFT_ERROR_HEADER_LINE_RE.sub("", text)
+    stripped = re.sub(r"(?m)^\s*>\s?", "", stripped).strip()
+    if not (0 < len(stripped) < 280):
+        return False
+    low = stripped.lower()
+    return any(p in low for p in _UPSTREAM_SOFT_ERROR_PHRASES)
+
+
+def should_retry_unsubmitted_blank(
+    *,
+    elapsed_since_send_s: float,
+    href_or_path: str,
+    response_count: int,
+    initial_count: int,
+    stop_active: bool,
+    has_spinner: bool,
+    response_len: int,
+    submit_retry_used: bool,
+    editor_has_text: Optional[bool] = None,
+) -> str:
+    """Return 'retry_send', 'fast_fail', or 'none' for a bare /app turn stuck after Send."""
+    if stop_active or has_spinner or int(response_count) > int(initial_count) or int(response_len) > 0:
+        return "none"
+    raw = str(href_or_path or "").strip()
+    path = urllib.parse.urlsplit(raw).path if "://" in raw else raw.split("?", 1)[0].split("#", 1)[0]
+    if not path.rstrip("/").endswith("/app"):
+        return "none"
+    elapsed = float(elapsed_since_send_s)
+    if elapsed < 75.0:
+        return "none"
+    if submit_retry_used:
+        return "fast_fail" if elapsed >= 95.0 else "none"
+    if editor_has_text is False:
+        return "fast_fail"
+    return "retry_send"
+
+
 def _build_harness_model_candidates(req):
     return list(dict.fromkeys(n for it in (req, "4 Carbon", "4 Hydrogen") if (n := (it or "").strip())))
 
@@ -1956,6 +2024,7 @@ def _shared_js_const_pairs(*, js_mode):
         ("INSERT_JS" + s, INSERT_TEXT_JS.strip()), ("OPEN_MENU_JS" + s, OPEN_UPLOAD_MENU_JS.strip()),
         ("CLICK_ITEM_JS" + s, CLICK_UPLOAD_FILES_MENU_ITEM_JS.strip()), ("SCORE_INPUT_JS" + s, SCORE_AND_MARK_FILE_INPUT_JS.strip()),
         ("PROBE_UPLOAD_JS" + s, PROBE_UPLOAD_STATE_JS.strip()),
+        ("SOFT_ERROR_PHRASES", list(_UPSTREAM_SOFT_ERROR_PHRASES)), ("ALERT_ERROR_PHRASES", list(_UPSTREAM_ALERT_ERROR_PHRASES)),
         ("UPLOAD_PREVIEW_SELECTORS", list(UPLOAD_PREVIEW_SELECTORS)), ("UPLOAD_ERROR_SELECTORS", list(UPLOAD_ERROR_SELECTORS)),
         ("RESPONSE_SELECTORS", list(_RESPONSE_SELECTORS)), ("EDITOR_SELECTORS", list(DEFAULT_EDITOR_SELECTORS)),
     ] + ([("AGY_DOM_JS_SRC", gemini_dom_js.AGY_DOM_JS.strip())] if js_mode else [("STOP_DOM_JS_FN", gemini_dom_js.STOP_CONTROLS_JS.strip()), ("CLEAR_EDITOR_JS_FN", CLEAR_EDITOR_JS.strip()), ("READ_EDITOR_JS_FN", READ_EDITOR_TEXT_JS.strip())])
@@ -1992,7 +2061,7 @@ def _build_browser_harness_relay_script(*, task_id: str, task_text: str, snapsho
         ("DEBUG_UPLOAD", repr(bool(debug_upload))), ("SLOT_ID", str(int(max(0, int(slot_id))))), ("CHUNK_SIZE", str(HARNESS_PASTE_CHUNK_CHARS)), ("RESULT_PREFIX", "'AGY_RELAY_RESULT_JSON:'"),
         ("RESULT_FILE_PREFIX", "'AGY_RELAY_RESULT_FILE:'"), ("AGY_DOM_JS_SRC", "''"), ("_REPO_DIR", json.dumps(_THIS_DIR)), ("_CHAT_URL_PATH_RE", "re.compile(r'/app/[A-Za-z0-9_-]{6,}')"),
     ] + _shared_js_const_pairs(js_mode=False)
-    header = "\n".join(["import json, os, re, sys, time", "from dataclasses import dataclass", "from pathlib import Path", "from typing import Optional", stream_settle_py_src] + [f"{k} = {v}" for k, v in scalars] + ["if _REPO_DIR not in sys.path:\n    sys.path.insert(0, _REPO_DIR)", "from web_relay import BLOCKED_TELEMETRY_URL_PATTERNS, GeminiRelayDriver, _HarnessTransport, _JS_SNIPPETS, _extract_account_index, acquire_warm_tab, register_warm_tab, resolve_warm_tabs_max"])
+    header = "\n".join(["import json, os, re, sys, time", "from dataclasses import dataclass", "from pathlib import Path", "from typing import Optional", stream_settle_py_src] + [f"{k} = {v}" for k, v in scalars] + ["if _REPO_DIR not in sys.path:\n    sys.path.insert(0, _REPO_DIR)", "from web_relay import BLOCKED_TELEMETRY_URL_PATTERNS, GeminiRelayDriver, _HarnessTransport, _JS_SNIPPETS, _extract_account_index, acquire_warm_tab, is_upstream_soft_error_text, register_warm_tab, resolve_warm_tabs_max, should_retry_unsubmitted_blank"])
     body = r"""
 _REQ_FILE = (os.environ.get("AGY_RELAY_REQ_FILE") or "").strip()
 if _REQ_FILE and (os.environ.get("AGY_RELAY_IPC_MODE") or "file").strip().lower() != "stdio" and os.path.isfile(_REQ_FILE):
@@ -2143,6 +2212,8 @@ __TAB_OPEN_BLOCK__
             if TOOL_MODE: _enable_tool_mode(TOOL_MODE)
             if ATTACHMENTS: _upload_attachments(ATTACHMENTS)
             initial_count = _insert_and_send(TASK_TEXT)
+            send_started_at = time.monotonic()
+            submit_retry_used = False
             base_deadline, _env_grace = time.monotonic() + hop_timeout_s, os.environ.get("AGY_BRIDGE_STREAM_GRACE_SECONDS", "").strip()
             try: grace_cap_s = max(0, min(720, int(float(_env_grace)))) if _env_grace else min(360, max(120, int(hop_timeout_s)))
             except Exception: grace_cap_s = min(360, max(120, int(hop_timeout_s)))
@@ -2152,7 +2223,7 @@ __TAB_OPEN_BLOCK__
             while True:
                 now = time.monotonic(); eff_now = now + v_off
                 if now >= base_deadline and (grace_cap_s <= 0 or now >= hard_deadline or not GeminiRelayDriver.should_extend_grace(tracker, eff_now, STREAM_IDLE_S)): break
-                probe_expr = ("(() => {const settleMod = (" + STREAM_SETTLE_JS_FN + ")(), domMod = (" + STOP_DOM_JS_FN + ")(), findTurnFn = (" + FIND_ACTIVE_TURN_JS_FN + "), nodes = document.querySelectorAll('model-response'), stopActive = Boolean(domMod.isStopActive());const hasSpinner = Array.from(document.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator')).some(sp => { const r = sp.getBoundingClientRect(), s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });const activeTurn = findTurnFn({selectors: ['model-response']}), hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== 'no_baseline'), latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > " + str(initial_count) + " ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1, effCount = latest ? Math.max(nodes.length, " + str(initial_count) + " + 1) : nodes.length;let err = false, sig = '', len = 0, imgCnt = 0, svgCnt = 0, unclosedFence = false;if (latest) { const cleanText = settleMod.extractCleanResponseText(latest); len = cleanText.length; unclosedFence = settleMod.hasUnclosedCodeFence(cleanText); imgCnt = Array.from(latest.querySelectorAll('img')).filter(im => { const r = im.getBoundingClientRect(); return (im.naturalWidth || r.width || 0) >= 150 && (im.naturalHeight || r.height || 0) >= 100; }).length; svgCnt = Array.from(latest.querySelectorAll('svg[viewBox]')).filter(sv => !sv.closest('button, mat-icon, model-thoughts, .thoughts-container')).length; sig = len + ':' + imgCnt + ':' + svgCnt + ':' + cleanText.slice(-80); const _tc = (latest.textContent || ''), rawT = _tc.length < 600 ? _tc.trim() : '', low = rawT.toLowerCase(); if (rawT.length > 0 && rawT.length < 280 && (low.includes('sorry, something went wrong') || low.includes('i encountered an error doing what you asked') || low.includes('could you try again') || low.includes(\"i'm having a hard time fulfilling your request\"))) err = true; }for (const a of document.querySelectorAll('[role=\"alert\"], .error-message')) { const r = a.getBoundingClientRect(), at = (a.innerText || '').toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes('sorry, something went wrong') || at.includes('encountered an error') || at.includes('hard time fulfilling'))) err = true; }return {count: effCount, activeIdx, stopActive, hasSpinner, err, len, imgCnt, svgCnt, sig, unclosedFence, href: (location.href || '')};})()")
+                probe_expr = ("(() => {const settleMod = (" + STREAM_SETTLE_JS_FN + ")(), domMod = (" + STOP_DOM_JS_FN + ")(), findTurnFn = (" + FIND_ACTIVE_TURN_JS_FN + "), nodes = document.querySelectorAll('model-response'), stopActive = Boolean(domMod.isStopActive());const hasSpinner = Array.from(document.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator')).some(sp => { const r = sp.getBoundingClientRect(), s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });const activeTurn = findTurnFn({selectors: ['model-response']}), hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== 'no_baseline'), latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > " + str(initial_count) + " ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1, effCount = latest ? Math.max(nodes.length, " + str(initial_count) + " + 1) : nodes.length;const _errP = " + json.dumps(SOFT_ERROR_PHRASES) + ", _alertP = " + json.dumps(ALERT_ERROR_PHRASES) + ";let err = false, sig = '', len = 0, imgCnt = 0, svgCnt = 0, unclosedFence = false;if (latest) { const cleanText = settleMod.extractCleanResponseText(latest); len = cleanText.length; unclosedFence = settleMod.hasUnclosedCodeFence(cleanText); imgCnt = Array.from(latest.querySelectorAll('img')).filter(im => { const r = im.getBoundingClientRect(); return (im.naturalWidth || r.width || 0) >= 150 && (im.naturalHeight || r.height || 0) >= 100; }).length; svgCnt = Array.from(latest.querySelectorAll('svg[viewBox]')).filter(sv => !sv.closest('button, mat-icon, model-thoughts, .thoughts-container')).length; sig = len + ':' + imgCnt + ':' + svgCnt + ':' + cleanText.slice(-80); const _tc = (latest.textContent || ''), rawT = _tc.length < 600 ? _tc.trim() : '', _isSoft = (s) => s.length > 0 && s.length < 280 && _errP.some(p => s.includes(p)); if (_isSoft(cleanText.trim().toLowerCase()) || _isSoft(rawT.toLowerCase())) err = true; }for (const a of document.querySelectorAll('[role=\"alert\"], .error-message')) { const r = a.getBoundingClientRect(), at = (a.innerText || '').trim().toLowerCase(); if (r.width > 0 && at.length > 0 && at.length < 280 && _alertP.some(p => at.includes(p))) err = true; }return {count: effCount, activeIdx, stopActive, hasSpinner, err, len, imgCnt, svgCnt, sig, unclosedFence, href: (location.href || '')};})()")
                 try: probe = _s_js(probe_expr) or {}; consecutive_eval_timeouts = 0
                 except Exception as _pe:
                     if "timed out" in str(_pe).lower() and "daemon" in str(_pe).lower() and consecutive_eval_timeouts < 2 and time.monotonic() < hard_deadline: consecutive_eval_timeouts += 1; time.sleep(1.0); continue
@@ -2164,6 +2235,31 @@ __TAB_OPEN_BLOCK__
                 cur_norm = probe.get("normText"); tracker_text = (cur_norm or ("[svg]" if cur_svg_cnt > 0 else "")) if isinstance(cur_norm, str) else (cur_sig or ("x" * cur_len if cur_len > 0 else ""))
                 last_snap = tracker.update(text=tracker_text, response_count=int(probe.get("count") or 0), stop_visible=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), img_count=cur_img_cnt, now=eff_now, require_img=(TOOL_MODE == "create_image" and time.monotonic() < img_wait_dl), sig_override=cur_sig or None, unclosed_fence=bool(probe["unclosedFence"]) if "unclosedFence" in probe else (None if isinstance(cur_norm, str) else False))
                 if last_snap.settled: settled = True; break
+                _blank_act = should_retry_unsubmitted_blank(elapsed_since_send_s=eff_now - send_started_at, href_or_path=str(probe.get("href") or ""), response_count=int(probe.get("count") or 0), initial_count=initial_count, stop_active=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), response_len=cur_len, submit_retry_used=submit_retry_used)
+                if _blank_act == "retry_send":
+                    _ed_has = False
+                    try:
+                        _ed_res = _s_js(f"(() => {{ const r = ({READ_EDITOR_JS_FN})({{selectors: {json.dumps(list(EDITOR_SELECTORS))}}}); const t = (r && typeof r.text === 'string') ? r.text : (typeof r === 'string' ? r : ''); return {{found: Boolean(r && r.found !== false), hasText: Boolean(t.trim())}}; }})()")
+                        if isinstance(_ed_res, dict):
+                            _ed_has = bool(_ed_res.get("hasText")) if "hasText" in _ed_res else bool(str(_ed_res.get("text") or "").strip())
+                        elif isinstance(_ed_res, str):
+                            _ed_has = bool(_ed_res.strip())
+                    except Exception:
+                        _ed_has = False
+                    _blank_act = should_retry_unsubmitted_blank(elapsed_since_send_s=eff_now - send_started_at, href_or_path=str(probe.get("href") or ""), response_count=int(probe.get("count") or 0), initial_count=initial_count, stop_active=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), response_len=cur_len, submit_retry_used=submit_retry_used, editor_has_text=_ed_has)
+                    if _blank_act == "retry_send":
+                        try:
+                            _clicked = bool(_s_js("(" + COMPOSER_DOM_JS_FN + ")().clickSendButton()"))
+                            if not _clicked and _s_js("(" + COMPOSER_DOM_JS_FN + ")().canDispatchEnter()"):
+                                _driver().t.dispatch_key('rich-textarea div[role="textbox"]', "Enter", "keydown")
+                        except Exception:
+                            pass
+                        submit_retry_used = True
+                        base_deadline = min(hard_deadline, max(base_deadline, send_started_at + 96.0))
+                if _blank_act == "fast_fail":
+                    upstream_error = True
+                    last_err = f"submit_not_accepted on model {selected_model} (stuck on bare /app after {eff_now - send_started_at:.1f}s)"
+                    break
                 t0 = time.monotonic(); wait(0.8)
                 if (time.monotonic() - t0) < 0.05: v_off += 0.8
             mid_timeout, mid_stop = (True, bool(_s_js("(" + STOP_DOM_JS_FN + ")().isStopActive()"))) if (not upstream_error and not settled) else (False, False)
@@ -2185,6 +2281,10 @@ __TAB_OPEN_BLOCK__
                 _emit_timeout(f"Timed out mid-stream while Gemini was still generating ({TASK_ID}). " if mid_stop else (f"Timed out before Gemini response settled ({TASK_ID}). " if partial_md else f"Timed out waiting for Gemini response via browser-harness ({TASK_ID}). "), _current_chat_url(), partial_md); final_result = None; break
             result_md, saved_assets, chat_url = _extract_current_md(), _save_generated_assets(initial_count, ASSETS_OUT_DIR) if ASSETS_OUT_DIR else [], _current_chat_url()
             if not result_md and not saved_assets: _emit_timeout(f"Timed out waiting for Gemini response via browser-harness ({TASK_ID}). ", chat_url); final_result = None; break
+            if not saved_assets and is_upstream_soft_error_text(result_md):
+                last_err = "Upstream Gemini error on model " + str(selected_model)
+                idx = actual_idx + 1
+                continue
             final_result = {"ok": True, "result_md": result_md or f"# Result: {TASK_ID}\n\nGenerated {len(saved_assets)} visual asset(s).\n", "selected_model": selected_model, "fallback_used": fallback_used, "warm_pool": reused_warm_tab, "spa_reset_used": reused_warm_tab, "latency_s": round(max(0.0, time.monotonic() - started), 3), "gemini_account_prefix": account_prefix, "chat_url": chat_url, "saved_assets": saved_assets, "possible_truncation": bool(getattr(last_snap, "possible_truncation", False)), "stall_recovered": int(getattr(last_snap, "stall_recovered", 0)), **{k: model_diag[k] for k in ("picker_items_seen", "model_select_attempts") if model_diag.get(k) not in (None, [])}}
             break
         if final_result is not None: _emit(final_result)
@@ -2499,9 +2599,15 @@ def _raise_parsed_relay_error(parsed, task_id, timeout, label, *, redact_err=Fal
 def _finalize_relay_meta(out, parsed, target_url):
     if (acct_idx := _extract_account_index(target_url)) is not None:
         out["account_index"] = acct_idx
-    for k, fn in (("possible_truncation", bool), ("stall_recovered", lambda v: int(v or 0))):
+    for k, fn in (("possible_truncation", bool), ("stall_recovered", lambda v: int(v or 0)), ("spa_reset_used", bool)):
         if k in parsed:
             out[k] = fn(parsed[k])
+    if "warm_pool" in parsed or "warm_hit" in parsed:
+        warm_v = bool(parsed.get("warm_pool") if "warm_pool" in parsed else parsed.get("warm_hit"))
+        out["warm_pool"] = warm_v
+        out["warm_hit"] = warm_v
+    if parsed.get("chat_url"):
+        out["chat_url"] = str(parsed["chat_url"])
     for k in ("picker_items_seen", "model_select_attempts"):
         if parsed.get(k) not in (None, []):
             out[k] = parsed[k]
@@ -2523,6 +2629,8 @@ def _run_subprocess_relay(runner, cmd, script_builder, sub_timeout, env, task_id
     saved_assets, result_md = [str(p) for p in (parsed.get("saved_assets") or []) if str(p).strip()], str(parsed.get("result_md") or "").strip()
     if not result_md and not saved_assets:
         raise WebRelayError(f"{runner} returned empty result ({task_id})")
+    if not saved_assets and is_upstream_soft_error_text(result_md):
+        raise WebRelayError(f"Upstream Gemini soft error via {runner} ({task_id}): {result_md[:200]}")
     eff_md = result_md or f"# Result: {task_id}\n\nGenerated {len(saved_assets)} visual asset(s)."
     lat = parsed.get("latency_s") if isinstance(parsed.get("latency_s"), (int, float)) else max(0.0, time.monotonic() - started_at)
     return _finalize_relay_meta({"result_md": eff_md, "selected_model": str(parsed.get("selected_model") or model), "fallback_used": bool(parsed.get("fallback_used", False)), "latency_s": round(float(lat), 3), "raw_chars": len(raw_text) + attach_chars, "result_chars": len(eff_md), "gemini_account_prefix": str(parsed.get("gemini_account_prefix") or ""), "gemini_url": target_url, "saved_assets": saved_assets}, parsed, target_url), parsed
@@ -2707,7 +2815,7 @@ async function saveGeneratedAssets(page, minIndex, outDir) {
   return saved;
 }
 async function waitResponseEventDriven(page, initialCount, tid, deadline, firstTokenDeadline, hasFallback, toolMode, timeoutS = 240, enableGrace = true) {
-  await page.evaluate(({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode, settleJsSrc, domJsSrc, findTurnJsSrc }) => {
+  await page.evaluate(({ minIdx, tid: taskId, firstTokRemainingMs, canFallback, tMode, settleJsSrc, domJsSrc, findTurnJsSrc, softErrPhrases, alertErrPhrases }) => {
     if (window.__agyWaitState && typeof window.__agyWaitState.cleanup === "function") window.__agyWaitState.cleanup();
     const settleMod = eval("(" + settleJsSrc + ")")(), domMod = eval("(" + domJsSrc + ")")(), findTurnFn = eval("(" + findTurnJsSrc + ")");
     const tracker = settleMod.createStreamSettleTracker({ baselineCount: minIdx, minStableHits: 3, minStableSpanMs: 2000 }), headerRe = new RegExp("(?:^|\\n)(?:#\\s*)?Result:\\s*" + taskId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:\\s|\\n|$)"), firstTokElapsedDeadline = Date.now() + Math.max(5000, firstTokRemainingMs);
@@ -2716,11 +2824,12 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
       const nodes = document.querySelectorAll("model-response"), stopActive = Boolean(domMod.isStopActive()), hasSpinner = Array.from(document.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner')).some((sp) => { const r = sp.getBoundingClientRect(), s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden"; }), activeTurn = findTurnFn({ selectors: ["model-response"] }), hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== "no_baseline"), latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > minIdx ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1, effCount = latest ? Math.max(nodes.length, minIdx + 1) : nodes.length;
       let err = false, len = 0, imgCnt = 0, svgCnt = 0, sig = "", unclosedFence = false, hasHeader = false, hasActions = false;
       if (latest) {
-        const text = settleMod.extractCleanResponseText(latest), t = (latest.innerText || latest.textContent || "").trim(), low = t.toLowerCase(); len = text.length; unclosedFence = settleMod.hasUnclosedCodeFence(text); imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length; svgCnt = Array.from(latest.querySelectorAll("svg[viewBox]")).filter((sv) => !sv.closest("button, mat-icon, model-thoughts, .thoughts-container")).length; sig = len + ":" + imgCnt + ":" + svgCnt + ":" + text.slice(0, 64) + ":" + text.slice(-80); hasHeader = text.includes("# Result: " + taskId) || headerRe.test(text);
+        const text = settleMod.extractCleanResponseText(latest), t = (latest.innerText || latest.textContent || "").trim(), low = t.toLowerCase(), cleanLow = text.trim().toLowerCase(); len = text.length; unclosedFence = settleMod.hasUnclosedCodeFence(text); imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length; svgCnt = Array.from(latest.querySelectorAll("svg[viewBox]")).filter((sv) => !sv.closest("button, mat-icon, model-thoughts, .thoughts-container")).length; sig = len + ":" + imgCnt + ":" + svgCnt + ":" + text.slice(0, 64) + ":" + text.slice(-80); hasHeader = text.includes("# Result: " + taskId) || headerRe.test(text);
         hasActions = Array.from(latest.querySelectorAll('button[aria-label*="Copy" i], button[aria-label*="\u590d\u5236"], button[data-test-id="copy-button"], message-actions button, .response-footer button')).some((b) => { const r = b.getBoundingClientRect(), s = getComputedStyle(b); return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden"; });
-        if (t.length < 280 && (low.includes("sorry, something went wrong") || low.includes("something went wrong") || low.includes("i encountered an error doing what you asked") || low.includes("could you try again") || low.includes("i'm having a hard time fulfilling your request"))) err = true;
+        const isSoft = (s) => s.length > 0 && s.length < 280 && (softErrPhrases.some((p) => s.includes(p)) || s.includes("something went wrong"));
+        if (isSoft(cleanLow) || isSoft(low)) err = true;
       }
-      for (const a of document.querySelectorAll('[role="alert"], .error-message')) { const r = a.getBoundingClientRect(), at = (a.innerText || "").toLowerCase(); if (r.width > 0 && at.length < 280 && (at.includes("something went wrong") || at.includes("encountered an error") || at.includes("hard time fulfilling"))) err = true; }
+      for (const a of document.querySelectorAll('[role="alert"], .error-message')) { const r = a.getBoundingClientRect(), at = (a.innerText || "").trim().toLowerCase(); if (r.width > 0 && at.length > 0 && at.length < 280 && alertErrPhrases.some((p) => at.includes(p))) err = true; }
       return { count: effCount, activeIdx, stopActive, err, len, imgCnt, svgCnt, sig, unclosedFence, hasHeader, hasSpinner, hasActions };
     };
     state.sample = sample; const finish = (p) => { if (state.result) return; state.result = p; state.cleanup(); if (typeof state.notify === "function") { const cb = state.notify; state.notify = null; cb(p); } };
@@ -2736,7 +2845,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
     };
     const schedule = () => { if (!state.result) { if (state.debounceTimer) clearTimeout(state.debounceTimer); state.debounceTimer = setTimeout(evaluateNow, 100); } };
     attachObs(); state.heartbeat = setInterval(evaluateNow, 250); window.__agyWaitState = state; evaluateNow();
-  }, { minIdx: initialCount, tid, firstTokRemainingMs: Math.max(1000, firstTokenDeadline - Date.now()), canFallback: hasFallback, tMode: toolMode, settleJsSrc: STREAM_SETTLE_JS_SRC, domJsSrc: COMPOSER_DOM_JS_SRC, findTurnJsSrc: FIND_ACTIVE_TURN_JS_SRC });
+  }, { minIdx: initialCount, tid, firstTokRemainingMs: Math.max(1000, firstTokenDeadline - Date.now()), canFallback: hasFallback, tMode: toolMode, settleJsSrc: STREAM_SETTLE_JS_SRC, domJsSrc: COMPOSER_DOM_JS_SRC, findTurnJsSrc: FIND_ACTIVE_TURN_JS_SRC, softErrPhrases: SOFT_ERROR_PHRASES, alertErrPhrases: ALERT_ERROR_PHRASES });
   let graceCapMs = 0, graceEligible = false;
   if (enableGrace) {
     const envG = typeof process !== "undefined" && process.env && process.env.AGY_BRIDGE_STREAM_GRACE_SECONDS ? String(process.env.AGY_BRIDGE_STREAM_GRACE_SECONDS).trim() : ""; graceCapMs = Math.min(360, Math.max(120, timeoutS)) * 1000;
@@ -2765,6 +2874,12 @@ def _build_ego_browser_relay_script(*, task_id: str, task_text: str, attachments
         _build_ego_shared_js_defs(),
     ])
     runner = r"""
+function isSoftErrResult(md) {
+  const s = String(md || "").replace(/^\s{0,3}#{1,6}(?:\s+[^\n]*)?$/gm, "").replace(/^\s*>\s?/gm, "").trim();
+  if (!(s.length > 0 && s.length < 280)) return false;
+  const low = s.toLowerCase();
+  return SOFT_ERROR_PHRASES.some((p) => low.includes(p));
+}
 function emit(payload) { console.log(RESULT_PREFIX + JSON.stringify(payload)); }
 const started = Date.now(); let task = null;
 try {
@@ -2791,6 +2906,7 @@ try {
       }
       const extractMinIdx = (waitOut.probe && typeof waitOut.probe.activeIdx === "number" && waitOut.probe.activeIdx >= 0) ? waitOut.probe.activeIdx : initialCount, tExtractStart = Date.now(), resultMd = await page.evaluate(({ fnSrc, selectors, minIdx }) => (eval("(" + fnSrc + ")")({ selectors, minIndex: minIdx }) || "").trim(), { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: extractMinIdx }), savedAssets = await saveGeneratedAssets(page, extractMinIdx, ASSETS_OUT_DIR), tExtractEnd = Date.now();
       if (!resultMd && !savedAssets.length) { let chatUrl = ""; try { chatUrl = await Promise.resolve(page.url()).catch(() => ""); } catch (_e) {} emit({ ok: false, auth_error: false, timeout_error: true, partial_md: "", partial_chars: 0, chat_url: chatUrl, error: `Timed out waiting for Gemini response via ego-browser (${TASK_ID}). Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=${chatUrl || "<unavailable>"}. Recover via \`agy-bridge pull-doc --task-id ${TASK_ID} --latest --collect\` or \`agy-bridge submit --task-id ${TASK_ID} --clipboard && agy-bridge collect --task-id ${TASK_ID}\`.` }); finalResult = null; break; }
+      if (!savedAssets.length && isSoftErrResult(resultMd)) { lastErr = "Upstream Gemini error on model " + pickedName; idx = actualIdx + 1; continue; }
       finalResult = { ok: true, result_md: resultMd || ("# Result: " + TASK_ID + "\n\nGenerated " + savedAssets.length + " visual asset(s).\n"), selected_model: pickedName, fallback_used: fallbackUsed, model_skipped: Boolean(skipped), wait_reason: String(waitOut.reason || ""), recovered_on_quiescence: Boolean(waitOut.quiescenceRecovered), possible_truncation: Boolean(waitOut.possibleTruncation), stall_recovered: Number(waitOut.stallRecovered || 0), latency_s: Math.round(((Date.now() - started) / 1000) * 1000) / 1000, timing_ms: { task_open_ms: tOpenEnd - started, goto_ms: tGotoEnd - tGotoStart, ready_ms: tReadyEnd - tGotoEnd, model_ms: tModelEnd - tModelStart, upload_ms: tUploadEnd - tUploadStart, send_ms: tSendEnd - tUploadEnd, llm_and_wait_ms: tLlmEnd - attemptStart, extract_ms: tExtractEnd - tExtractStart, total_ms: tExtractEnd - started }, saved_assets: savedAssets, chat_url: await page.url() };
       if (Array.isArray(pickerItemsSeen) && pickerItemsSeen.length) finalResult.picker_items_seen = pickerItemsSeen; if (typeof modelSelectAttempts === "number" && modelSelectAttempts > 0) finalResult.model_select_attempts = modelSelectAttempts; break;
     }
