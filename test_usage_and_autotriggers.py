@@ -931,6 +931,131 @@ class UsageReportPureTokensAndWindowTests(unittest.TestCase):
             term_snap_cost = usage_report.render_usage_terminal(rep_present, show_cost=True)
             self.assertIn("$42.50", term_snap_cost)
 
+    def test_funnel_partial_tail_and_rotated_inode_draining(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "bridge_work"
+            t_dir = base / "telemetry"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            today_str = analytics._local_today_str()
+            funnel = t_dir / "guard_funnel.jsonl"
+            stale_rows = t_dir / ".guard_funnel_cache.v1.rows.json"
+            stale_rows.write_text("[]", encoding="utf-8")
+
+            ev1 = {
+                "schema_version": 2, "event_id": "e1", "ts": f"{today_str}T09:00:00Z", "ts_utc": f"{today_str}T09:00:00Z",
+                "date_local": today_str, "event": "guard_decision", "event_type": "guard_decision",
+                "decision_id": "d1", "episode_id": 1, "workspace_hash": "ws_a", "mode": "shadow",
+                "policy_version": "v2", "candidate": True, "eligible": True, "action": "nudge",
+                "reason": "everyday_intent_prompt", "synthetic": False,
+            }
+            ev2 = {
+                "schema_version": 2, "event_id": "e2", "ts": f"{today_str}T09:01:00Z", "ts_utc": f"{today_str}T09:01:00Z",
+                "date_local": today_str, "event": "guard_decision", "event_type": "guard_decision",
+                "decision_id": "d2", "episode_id": 1, "workspace_hash": "ws_a", "mode": "shadow",
+                "policy_version": "v2", "candidate": True, "eligible": True, "action": "none",
+                "reason": "below_threshold", "synthetic": False,
+            }
+            ev3 = {
+                "schema_version": 2, "event_id": "e3", "ts": f"{today_str}T09:02:00Z", "ts_utc": f"{today_str}T09:02:00Z",
+                "date_local": today_str, "event": "guard_decision", "event_type": "guard_decision",
+                "decision_id": "d3", "episode_id": 1, "workspace_hash": "ws_a", "mode": "shadow",
+                "policy_version": "v2", "candidate": True, "eligible": True, "action": "would_deny",
+                "reason": "heavy_intent_prompt", "synthetic": False,
+            }
+            ev3_full = json.dumps(ev3)
+            partial_prefix = ev3_full[: len(ev3_full) // 2]
+            funnel.write_text(json.dumps(ev1) + "\n" + json.dumps(ev2) + "\n" + partial_prefix, encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_TELEMETRY_DIR": str(t_dir)}, clear=False):
+                rep1 = usage_report.build_usage_report(root, days=14)
+                gf1 = analytics.summarize_guard_funnel(t_dir, days=14)
+            self.assertEqual(rep1["auto_triggers"]["total_guard_checks"], 2)
+            self.assertEqual(rep1["auto_triggers"]["total_triggers"], 1)
+            self.assertTrue(gf1["ingestion"]["partial_tail"])
+            self.assertEqual(gf1["decisions"]["total_guard_decisions"], 2)
+            self.assertFalse(stale_rows.exists())
+            self.assertTrue((t_dir / ".guard_funnel_cache.v1.json").is_file())
+
+            # Complete the partial line, append a follow-up on the old inode, rotate to .1, and start a fresh inode.
+            ev_started = {
+                "schema_version": 2, "event_id": "e3s", "ts": f"{today_str}T09:02:30Z", "ts_utc": f"{today_str}T09:02:30Z",
+                "date_local": today_str, "event": "bridge_started", "event_type": "bridge_started",
+                "last_decision_id": "d3", "episode_id": 1, "workspace_hash": "ws_a", "mode": "shadow",
+                "policy_version": "v2", "synthetic": False,
+            }
+            with open(funnel, "a", encoding="utf-8") as fh:
+                fh.write(ev3_full[len(ev3_full) // 2 :] + "\n" + json.dumps(ev_started) + "\n")
+            rot1 = t_dir / "guard_funnel.jsonl.1"
+            funnel.rename(rot1)
+
+            ev4 = {
+                "schema_version": 2, "event_id": "e4", "ts": f"{today_str}T09:03:00Z", "ts_utc": f"{today_str}T09:03:00Z",
+                "date_local": today_str, "event": "guard_decision", "event_type": "guard_decision",
+                "decision_id": "d4", "episode_id": 2, "workspace_hash": "ws_a", "mode": "shadow",
+                "policy_version": "v2", "candidate": True, "eligible": True, "action": "deny",
+                "reason": "large_file_budget_reached", "synthetic": False,
+            }
+            funnel.write_text(json.dumps(ev4) + "\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_TELEMETRY_DIR": str(t_dir)}, clear=False):
+                rep2 = usage_report.build_usage_report(root, days=14)
+                gf2 = analytics.summarize_guard_funnel(t_dir, days=14)
+            self.assertEqual(rep2["auto_triggers"]["total_guard_checks"], 4)
+            self.assertEqual(rep2["auto_triggers"]["total_triggers"], 3)
+            self.assertEqual(rep2["auto_triggers"]["triggers_followed"], 1)
+            self.assertFalse(gf2["ingestion"]["partial_tail"])
+            self.assertEqual(gf2["decisions"]["total_guard_decisions"], 4)
+            self.assertEqual(gf2["decisions"]["deny"], 1)
+
+    def test_usage_report_warm_cache_hit_speed_and_raw_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "bridge_work"
+            t_dir = base / "telemetry"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            today_str = analytics._local_today_str()
+            lines_arch = []
+            lines_act = []
+            for idx in range(1200):
+                is_trig = idx % 10 == 0
+                ev = {
+                    "schema_version": 2, "event_id": f"ev_{idx}", "ts": f"{today_str}T10:{(idx // 60) % 60:02d}:{idx % 60:02d}Z",
+                    "ts_utc": f"{today_str}T10:{(idx // 60) % 60:02d}:{idx % 60:02d}Z", "date_local": today_str,
+                    "event": "guard_decision", "event_type": "guard_decision", "decision_id": f"dec_{idx}",
+                    "episode_id": (idx // 20) + 1, "workspace_hash": "ws_perf", "mode": "shadow", "policy_version": "v2",
+                    "candidate": True, "eligible": True, "action": "nudge" if is_trig else "none",
+                    "reason": "everyday_intent_prompt" if is_trig else "below_threshold",
+                    "synthetic": (idx % 37 == 0),
+                }
+                (lines_arch if idx < 700 else lines_act).append(json.dumps(ev))
+            (t_dir / "guard_funnel.jsonl.1").write_text("\n".join(lines_arch) + "\n", encoding="utf-8")
+            (t_dir / "guard_funnel.jsonl").write_text("\n".join(lines_act) + "\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_TELEMETRY_DIR": str(t_dir)}, clear=False):
+                t0 = time.perf_counter()
+                cold = usage_report.build_usage_report(root, days=14)
+                cold_ms = (time.perf_counter() - t0) * 1000.0
+                warm_times = []
+                warm = None
+                for _ in range(5):
+                    t1 = time.perf_counter()
+                    warm = usage_report.build_usage_report(root, days=14)
+                    warm_times.append((time.perf_counter() - t1) * 1000.0)
+                raw_fallback = usage_report.build_usage_report(
+                    root,
+                    since_iso="2000-01-01T00:00:00Z",
+                    until_iso="2099-01-01T00:00:00Z",
+                )
+            assert warm is not None
+            self.assertEqual(warm["auto_triggers"], cold["auto_triggers"])
+            self.assertEqual(warm["auto_triggers"], raw_fallback["auto_triggers"])
+            self.assertFalse((t_dir / ".guard_funnel_cache.v1.rows.json").exists())
+            cache_meta = t_dir / ".guard_funnel_cache.v1.json"
+            self.assertTrue(cache_meta.is_file())
+            self.assertLess(cache_meta.stat().st_size, 100_000)
+            self.assertGreater(cold_ms / max(0.01, min(warm_times)), 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

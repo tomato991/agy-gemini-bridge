@@ -189,6 +189,8 @@ def test_exports_node_syntax_cli_and_bind_js() -> None:
     bound = gemini_dom_js.bind_js(gemini_dom_js.FIND_STOP_BUTTON_JS, {"root": None})
     assert bound.startswith("((")
     assert '{"root": null}' in bound
+    assert gemini_dom_js.export_bundle_json() == bundle_proc.stdout.strip()
+    assert gemini_dom_js.export_bundle_json() is gemini_dom_js.export_bundle_json()
 
 
 def test_sidebar_more_options_stop_trap_and_disabled_buttons_rejected() -> None:

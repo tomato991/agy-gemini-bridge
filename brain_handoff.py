@@ -1,427 +1,143 @@
 #!/usr/bin/env python3
-"""Sanitized, size-bounded Antigravity brain session handoff extractor.
-
-Reads compact session context (recent user turns, latest compaction summary,
-non-excluded Markdown artifacts, and optional redacted git status/diff stat)
-from `~/.gemini/antigravity-cli/brain/<id>` or `~/.gemini/antigravity/brain/<id>`
-without loading huge `transcript_full.jsonl` files or leaking secrets/host paths.
-"""
-
+"""Sanitized, size-bounded Antigravity brain session handoff extractor."""
 from __future__ import annotations
 
-import json
-import os
-import re
-import subprocess
+import contextlib, json, os, re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
-
+from _bridge_util import _run_git
 from sanitizer import is_binary_bytes, is_excluded_rel_path, redact_text
 
-DEFAULT_HANDOFF_MAX_BYTES = 16384
-HARD_HANDOFF_MAX_BYTES = 24576
-DEFAULT_TAIL_READ_BYTES = 524288  # 512 KiB bounded tail window on transcript.jsonl
-DEFAULT_RECENT_TURNS = 6
-
+DEFAULT_HANDOFF_MAX_BYTES, HARD_HANDOFF_MAX_BYTES, DEFAULT_TAIL_READ_BYTES, DEFAULT_RECENT_TURNS = 16384, 24576, 524288, 6
 _CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-_HOST_ABS_PATH_RE = re.compile(
-    r"(?:(?:/home|/Users|/tmp|/var|/opt|/etc|/root|/public)/[^\s`'\")\]>}]+|[A-Za-z]:\\[^\s`'\")\]>}]+)"
-)
-_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", re.IGNORECASE)
-_SUMMARY_RE = re.compile(r"<summary>\s*([\s\S]*?)\s*</summary>", re.IGNORECASE)
-
+_HOST_ABS_PATH_RE = re.compile(r"(?:(?:/home|/Users|/tmp|/var|/opt|/etc|/root|/public)/[^\s`'\")\]>}]+|[A-Za-z]:\\[^\s`'\")\]>}]+)")
+_USER_REQ_RE, _SUMMARY_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", re.I), re.compile(r"<summary>\s*([\s\S]*?)\s*</summary>", re.I)
+_EXTRACT_KEYS = ("text", "content", "message", "prompt", "userInput", "response", "parts", "items")
 
 class BrainHandoffError(RuntimeError):
     """Fail-closed exception for brain handoff extraction errors."""
 
-
-def _is_excluded(rel_path: str) -> bool:
-    res = is_excluded_rel_path(rel_path)
-    return bool(res[0]) if isinstance(res, tuple) else bool(res)
-
-
-def _validate_conversation_id(conv_id: str) -> str:
-    clean = (conv_id or "").strip()
-    if not clean:
-        raise BrainHandoffError("Conversation ID must not be empty.")
-    if clean.lower() == "latest":
-        return "latest"
-    if not _CONV_ID_RE.match(clean) or ".." in clean or "/" in clean or "\\" in clean:
-        raise BrainHandoffError(
-            f"Invalid conversation ID {conv_id!r}. Use 'latest' or a plain alphanumeric/UUID folder name."
-        )
-    return clean
-
-
 def default_brain_roots() -> List[Path]:
-    env_roots = os.environ.get("AGY_BRAIN_ROOTS", "").strip()
-    if env_roots:
-        return [Path(p).expanduser().resolve() for p in env_roots.split(os.pathsep) if p.strip()]
-    return [
-        Path("~/.gemini/antigravity-cli/brain").expanduser().resolve(),
-        Path("~/.gemini/antigravity/brain").expanduser().resolve(),
-    ]
+    env_r = os.environ.get("AGY_BRAIN_ROOTS", "").strip()
+    return [Path(p).expanduser().resolve() for p in (env_r.split(os.pathsep) if env_r else ("~/.gemini/antigravity-cli/brain", "~/.gemini/antigravity/brain")) if p.strip()]
 
+def _activity_mtime(bd: Path) -> float:
+    with contextlib.suppress(OSError):
+        if (tp := bd / ".system_generated/logs/transcript.jsonl").is_file():
+            return tp.stat().st_mtime
+        return max([bd.stat().st_mtime, *(c.stat().st_mtime for c in bd.iterdir() if c.is_file() and c.suffix.lower() == ".md")])
+    return 0.0
 
-def _transcript_path(brain_dir: Path) -> Path:
-    return brain_dir / ".system_generated" / "logs" / "transcript.jsonl"
-
-
-def _dir_activity_mtime(brain_dir: Path) -> float:
-    tpath = _transcript_path(brain_dir)
-    if tpath.is_file():
-        try:
-            return tpath.stat().st_mtime
-        except OSError:
-            pass
-    best = 0.0
-    try:
-        best = brain_dir.stat().st_mtime
-        for child in brain_dir.iterdir():
-            if child.is_file() and child.suffix.lower() == ".md":
-                best = max(best, child.stat().st_mtime)
-    except OSError:
-        pass
-    return best
-
-
-def resolve_brain_dir(
-    conv_id: str,
-    *,
-    search_roots: Optional[Sequence[Union[str, Path]]] = None,
-) -> Tuple[str, Path]:
-    clean = _validate_conversation_id(conv_id)
-    roots = (
-        [Path(r).expanduser().resolve() for r in search_roots]
-        if search_roots is not None
-        else default_brain_roots()
-    )
-
-    if clean == "latest":
-        best_pair: Optional[Tuple[float, str, Path]] = None
+def resolve_brain_dir(conv_id: str, *, search_roots: Optional[Sequence[Union[str, Path]]] = None) -> Tuple[str, Path]:
+    """Resolve 'latest' or a named brain session directory within search_roots."""
+    if not (clean := (conv_id or "").strip()):
+        raise BrainHandoffError("Conversation ID must not be empty.")
+    if clean.lower() != "latest" and (not _CONV_ID_RE.match(clean) or ".." in clean or "/" in clean or "\\" in clean):
+        raise BrainHandoffError(f"Invalid conversation ID {conv_id!r}.")
+    roots = [Path(r).expanduser().resolve() for r in search_roots] if search_roots is not None else default_brain_roots()
+    if clean.lower() == "latest":
+        cands = []
         for root in roots:
-            if not root.is_dir():
-                continue
-            try:
-                entries = list(root.iterdir())
-            except OSError:
-                continue
-            for child in entries:
-                if not child.is_dir() or child.name.startswith("."):
-                    continue
-                if not _CONV_ID_RE.match(child.name):
-                    continue
-                tpath = _transcript_path(child)
-                has_md = any(
-                    f.is_file() and f.suffix.lower() == ".md"
-                    for f in child.iterdir()
-                ) if not tpath.is_file() else True
-                if not tpath.is_file() and not has_md:
-                    continue
-                mtime = _dir_activity_mtime(child)
-                if best_pair is None or mtime > best_pair[0]:
-                    best_pair = (mtime, child.name, child.resolve())
-        if best_pair is None:
-            raise BrainHandoffError(
-                f"No Antigravity brain sessions found under: {', '.join(str(r) for r in roots)}"
-            )
-        return best_pair[1], best_pair[2]
-
+            if root.is_dir():
+                with contextlib.suppress(OSError):
+                    cands.extend((_activity_mtime(c), c.name, c.resolve()) for c in root.iterdir() if c.is_dir() and not c.name.startswith(".") and _CONV_ID_RE.match(c.name) and ((c / ".system_generated/logs/transcript.jsonl").is_file() or any(f.is_file() and f.suffix.lower() == ".md" for f in c.iterdir())))
+        if not cands:
+            raise BrainHandoffError(f"No Antigravity brain sessions found under: {', '.join(str(r) for r in roots)}")
+        best = max(cands, key=lambda x: x[0])
+        return best[1], best[2]
     for root in roots:
-        if not root.is_dir():
-            continue
-        candidate = (root / clean).resolve()
-        try:
-            candidate.relative_to(root)
-        except ValueError:
-            continue
-        if candidate.is_dir():
-            return clean, candidate
+        if root.is_dir():
+            cand = (root / clean).resolve()
+            with contextlib.suppress(ValueError):
+                cand.relative_to(root)
+                if cand.is_dir():
+                    return clean, cand
+    raise BrainHandoffError(f"Conversation directory {clean!r} not found.")
 
-    raise BrainHandoffError(
-        f"Conversation directory {clean!r} not found under: {', '.join(str(r) for r in roots)}"
-    )
-
-
-def _read_tail_jsonl_records(
-    transcript_path: Path,
-    *,
-    tail_bytes: int = DEFAULT_TAIL_READ_BYTES,
-) -> List[Dict[str, Any]]:
-    if not transcript_path.is_file():
-        return []
-    size = transcript_path.stat().st_size
-    start_offset = max(0, size - max(8192, int(tail_bytes)))
-    with open(transcript_path, "rb") as fh:
-        if start_offset > 0:
-            fh.seek(start_offset)
-            # Discard partial first line when seeking mid-file.
-            fh.readline()
-        raw = fh.read()
-    records: List[Dict[str, Any]] = []
-    for line in raw.decode("utf-8", errors="replace").splitlines():
-        s = line.strip()
-        if not s or not s.startswith("{"):
-            continue
-        try:
-            obj = json.loads(s)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            records.append(obj)
-    return records
-
-
-def _extract_strings_from_obj(obj: Any, *, max_depth: int = 4) -> List[str]:
-    out: List[str] = []
+def _extract_strings(obj: Any, max_depth: int = 4) -> List[str]:
     if max_depth < 0 or obj is None:
-        return out
+        return []
     if isinstance(obj, str):
-        if obj.strip():
-            out.append(obj)
-        return out
+        return [obj] if obj.strip() else []
     if isinstance(obj, list):
-        for item in obj[:20]:
-            out.extend(_extract_strings_from_obj(item, max_depth=max_depth - 1))
-        return out
-    if isinstance(obj, dict):
-        for key in ("text", "content", "message", "prompt", "userInput", "response", "parts", "items"):
-            if key in obj:
-                out.extend(_extract_strings_from_obj(obj[key], max_depth=max_depth - 1))
-    return out
-
+        return [s for item in obj[:20] for s in _extract_strings(item, max_depth - 1)]
+    return [s for k in _EXTRACT_KEYS if k in obj for s in _extract_strings(obj[k], max_depth - 1)] if isinstance(obj, dict) else []
 
 def _sanitize_block(text: str) -> Tuple[str, int]:
-    redacted, count = redact_text(text)
-    redacted = _HOST_ABS_PATH_RE.sub("<REDACTED_HOST_PATH>", redacted)
-    return redacted, count
+    red, cnt = redact_text(text)
+    return _HOST_ABS_PATH_RE.sub("<REDACTED_HOST_PATH>", red), cnt
 
+def _trunc(text: str, max_b: int, suffix: str = "\n\n[... truncated to fit handoff budget ...]\n") -> str:
+    enc = text.encode("utf-8")
+    return text if len(enc) <= max_b else enc[: max(0, max_b - len(suffix.encode("utf-8")))].decode("utf-8", errors="ignore").rstrip() + suffix
 
-def _extract_turns_and_checkpoint(
-    records: Sequence[Dict[str, Any]],
-    *,
-    max_turns: int = DEFAULT_RECENT_TURNS,
-) -> Tuple[List[str], str, str]:
-    user_turns: List[str] = []
-    latest_checkpoint = ""
-    latest_assistant = ""
-
-    for rec in records:
-        rec_type = str(rec.get("type") or rec.get("role") or rec.get("kind") or "").lower()
-        blobs = _extract_strings_from_obj(rec)
-        joined = "\n".join(blobs)
-        if not joined.strip():
-            continue
-
-        if "<summary>" in joined and "</summary>" in joined:
-            m_sum = _SUMMARY_RE.search(joined)
-            if m_sum and m_sum.group(1).strip():
-                latest_checkpoint = m_sum.group(1).strip()
-
-        req_matches = _USER_REQ_RE.findall(joined)
-        if req_matches:
-            for req in req_matches:
-                clean = req.strip()
-                if clean and (not user_turns or user_turns[-1] != clean):
-                    user_turns.append(clean)
-            continue
-
-        if rec_type in ("user", "user_input", "human", "user_message"):
-            clean = joined.strip()
-            if clean and not clean.startswith("<CONTEXT_SUMMARY>") and (not user_turns or user_turns[-1] != clean):
-                user_turns.append(clean)
-        elif rec_type in ("assistant", "model", "planner_response", "response"):
-            clean = joined.strip()
-            if clean and len(clean) >= 20 and not clean.startswith("{"):
-                latest_assistant = clean
-
-    return user_turns[-max(1, int(max_turns)) :], latest_checkpoint, latest_assistant
-
-
-def _collect_brain_artifacts(brain_dir: Path, *, max_artifacts: int = 5) -> List[Dict[str, Any]]:
-    md_files: List[Path] = []
-    try:
-        for child in brain_dir.iterdir():
-            if not child.is_file() or child.name.startswith("."):
-                continue
-            if child.suffix.lower() not in (".md", ".txt"):
-                continue
-            if _is_excluded(child.name):
-                continue
-            md_files.append(child)
-    except OSError:
-        return []
-
-    md_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    artifacts: List[Dict[str, Any]] = []
-    for fpath in md_files[:max_artifacts]:
-        try:
-            raw = fpath.read_bytes()
-        except OSError:
-            continue
-        if is_binary_bytes(raw[:4096]):
-            continue
-        text = raw.decode("utf-8", errors="replace").strip()
-        artifacts.append({"name": fpath.name, "size": len(raw), "text": text})
-    return artifacts
-
-
-def _collect_git_handoff_status(project_dir: Optional[Union[str, Path]]) -> str:
-    if not project_dir:
+def _collect_git_status(project_dir: Optional[Union[str, Path]]) -> str:
+    if not project_dir or not (p := Path(project_dir).expanduser().resolve()).is_dir():
         return ""
-    p = Path(project_dir).expanduser().resolve()
-    if not p.is_dir():
-        return ""
-    try:
-        branch_p = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=str(p),
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if branch_p.returncode != 0:
+    with contextlib.suppress(Exception):
+        if (br := _run_git(p, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=5)).returncode != 0:
             return ""
-        status_p = subprocess.run(
-            ["git", "status", "--short"],
-            cwd=str(p),
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        diff_p = subprocess.run(
-            ["git", "diff", "--stat"],
-            cwd=str(p),
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except Exception:
-        return ""
+        st = ["?? [EXCLUDED_SENSITIVE_FILE]" if is_excluded_rel_path(ln[3:].strip() if len(ln) > 3 else ln.strip())[0] else ln for ln in (_run_git(p, ["status", "--short"], timeout=5).stdout or "").splitlines() if ln.strip()]
+        df = (_run_git(p, ["diff", "--stat"], timeout=5).stdout or "").strip()
+        return "\n".join([f"- Branch: `{(br.stdout or '').strip()}`", *(("- Working Tree (`git status --short`):", "```text\n" + "\n".join(st[:40]) + "\n```") if st else ()), *(("- Diff Stat (`git diff --stat`):", "```text\n" + "\n".join(df.splitlines()[:30]) + "\n```") if df else ())])
+    return ""
 
-    status_lines: List[str] = []
-    for ln in (status_p.stdout or "").splitlines():
-        if not ln.strip():
-            continue
-        rel = ln[3:].strip() if len(ln) > 3 else ln.strip()
-        if _is_excluded(rel):
-            status_lines.append(f"?? [EXCLUDED_SENSITIVE_FILE]")
-        else:
-            status_lines.append(ln)
-
-    parts = [f"- Branch: `{(branch_p.stdout or '').strip()}`"]
-    if status_lines:
-        parts.append("- Working Tree (`git status --short`):")
-        parts.append("```text\n" + "\n".join(status_lines[:40]) + "\n```")
-    if (diff_p.stdout or "").strip():
-        parts.append("- Diff Stat (`git diff --stat`):")
-        parts.append("```text\n" + "\n".join((diff_p.stdout or "").strip().splitlines()[:30]) + "\n```")
-    return "\n".join(parts)
-
-
-def _truncate_utf8(text: str, max_bytes: int, suffix: str = "\n\n[... truncated to fit handoff budget ...]\n") -> str:
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    suffix_bytes = suffix.encode("utf-8")
-    keep = max(0, max_bytes - len(suffix_bytes))
-    trimmed = encoded[:keep].decode("utf-8", errors="ignore").rstrip()
-    return trimmed + suffix
-
-
-def build_brain_handoff(
-    conv_id: str,
-    *,
-    project_dir: Optional[Union[str, Path]] = None,
-    max_bytes: int = DEFAULT_HANDOFF_MAX_BYTES,
-    max_turns: int = DEFAULT_RECENT_TURNS,
-    search_roots: Optional[Sequence[Union[str, Path]]] = None,
-) -> Dict[str, Any]:
+def build_brain_handoff(conv_id: str, *, project_dir: Optional[Union[str, Path]] = None, max_bytes: int = DEFAULT_HANDOFF_MAX_BYTES, max_turns: int = DEFAULT_RECENT_TURNS, search_roots: Optional[Sequence[Union[str, Path]]] = None) -> Dict[str, Any]:
     """Build a redacted, <=24 KiB Markdown handoff packet from a local Antigravity brain session."""
-    capped_bytes = max(2048, min(HARD_HANDOFF_MAX_BYTES, int(max_bytes)))
-    resolved_id, brain_dir = resolve_brain_dir(conv_id, search_roots=search_roots)
-
-    tpath = _transcript_path(brain_dir)
-    records = _read_tail_jsonl_records(tpath)
-    raw_turns, raw_checkpoint, raw_assistant = _extract_turns_and_checkpoint(records, max_turns=max_turns)
-    artifacts = _collect_brain_artifacts(brain_dir)
-    git_section = _collect_git_handoff_status(project_dir)
-
-    total_redactions = 0
-    sections: List[str] = [
-        f"## Antigravity Session Handoff (`{resolved_id}`)",
-        "",
-        f"- Source Transcript: `transcript.jsonl` (tail-windowed; `transcript_full.jsonl` intentionally excluded)",
-        f"- Hard Budget: `<= {capped_bytes}` bytes (redacted via `sanitizer.py`)",
-        "",
-    ]
-
-    if git_section:
-        clean_git, c_git = _sanitize_block(git_section)
-        total_redactions += c_git
-        sections.extend(["### Workspace Git State", clean_git, ""])
-
+    capped, (resolved_id, brain_dir), records = max(2048, min(HARD_HANDOFF_MAX_BYTES, int(max_bytes))), resolve_brain_dir(conv_id, search_roots=search_roots), []
+    if (tp := brain_dir / ".system_generated/logs/transcript.jsonl").is_file():
+        off = max(0, tp.stat().st_size - max(8192, DEFAULT_TAIL_READ_BYTES))
+        with open(tp, "rb") as fh:
+            if off > 0:
+                fh.seek(off)
+                fh.readline()
+            raw_b = fh.read()
+        for ln in raw_b.decode("utf-8", errors="replace").splitlines():
+            if (s := ln.strip()).startswith("{"):
+                with contextlib.suppress(json.JSONDecodeError):
+                    if isinstance(obj := json.loads(s), dict):
+                        records.append(obj)
+    turns, ckpt, asst = [], "", ""
+    for rec in records:
+        rt = str(rec.get("type") or rec.get("role") or rec.get("kind") or "").lower()
+        if not (joined := "\n".join(_extract_strings(rec))).strip():
+            continue
+        if "<summary>" in joined and "</summary>" in joined and (ms := _SUMMARY_RE.search(joined)) and ms.group(1).strip():
+            ckpt = ms.group(1).strip()
+        if reqs := [r.strip() for r in _USER_REQ_RE.findall(joined) if r.strip()]:
+            for r in reqs:
+                if not turns or turns[-1] != r:
+                    turns.append(r)
+        elif rt in ("user", "user_input", "human", "user_message") and not (cl := joined.strip()).startswith("<CONTEXT_SUMMARY>"):
+            if not turns or turns[-1] != cl:
+                turns.append(cl)
+        elif rt in ("assistant", "model", "planner_response", "response") and len(cl := joined.strip()) >= 20 and not cl.startswith("{"):
+            asst = cl
+    raw_turns, artifacts = turns[-max(1, int(max_turns)) :], []
+    with contextlib.suppress(OSError):
+        for fp in sorted((c for c in brain_dir.iterdir() if c.is_file() and not c.name.startswith(".") and c.suffix.lower() in (".md", ".txt") and not is_excluded_rel_path(c.name)[0]), key=lambda p: p.stat().st_mtime, reverse=True)[:5]:
+            with contextlib.suppress(OSError):
+                if not is_binary_bytes((rb := fp.read_bytes())[:4096]):
+                    artifacts.append({"name": fp.name, "size": len(rb), "text": rb.decode("utf-8", errors="replace").strip()})
+    total_red, sections = 0, [f"## Antigravity Session Handoff (`{resolved_id}`)", "", "- Source Transcript: `transcript.jsonl` (tail-windowed; `transcript_full.jsonl` intentionally excluded)", f"- Hard Budget: `<= {capped}` bytes (redacted via `sanitizer.py`)", ""]
+    def _add(title: str, body: str) -> None:
+        nonlocal total_red
+        cl, c = _sanitize_block(body)
+        total_red += c
+        sections.extend([title, cl, ""])
+    if gs := _collect_git_status(project_dir):
+        _add("### Workspace Git State", gs)
     if raw_turns:
-        sections.append(f"### Recent User Requests (last {len(raw_turns)})")
-        for idx, turn in enumerate(raw_turns, start=1):
-            clean_t, c_t = _sanitize_block(turn)
-            total_redactions += c_t
-            compact = clean_t[:800] + ("..." if len(clean_t) > 800 else "")
-            sections.append(f"{idx}. {compact.replace(chr(10), ' ')}")
-        sections.append("")
-
-    if raw_checkpoint:
-        clean_cp, c_cp = _sanitize_block(raw_checkpoint)
-        total_redactions += c_cp
-        cp_budget = max(1500, capped_bytes // 2)
-        sections.extend([
-            "### Latest Session Checkpoint Summary",
-            _truncate_utf8(clean_cp, cp_budget, "\n[... checkpoint trimmed ...]"),
-            "",
-        ])
-    elif raw_assistant:
-        clean_asst, c_asst = _sanitize_block(raw_assistant)
-        total_redactions += c_asst
-        sections.extend([
-            "### Latest Assistant Progress Note",
-            _truncate_utf8(clean_asst, 2500, "\n[... progress note trimmed ...]"),
-            "",
-        ])
-
-    included_artifacts: List[str] = []
+        _add(f"### Recent User Requests (last {len(raw_turns)})", "\n".join(f"{i}. {(t[:800] + ('...' if len(t) > 800 else '')).replace(chr(10), ' ')}" for i, t in enumerate(raw_turns, 1)))
+    if ckpt or asst:
+        hd, src, lim, tr = ("### Latest Session Checkpoint Summary", ckpt, max(1500, capped // 2), "\n[... checkpoint trimmed ...]") if ckpt else ("### Latest Assistant Progress Note", asst, 2500, "\n[... progress note trimmed ...]")
+        _add(hd, _trunc(src, lim, tr))
     if artifacts:
-        sections.append("### Session Artifacts")
-        for art in artifacts:
-            included_artifacts.append(art["name"])
-            sections.append(f"- `{art['name']}` ({art['size']} bytes)")
-        # Include a concise excerpt of the newest Markdown artifact if budget allows
-        newest = artifacts[0]
-        if newest["text"]:
-            clean_art, c_art = _sanitize_block(newest["text"])
-            total_redactions += c_art
-            sections.extend([
-                "",
-                f"#### Excerpt: `{newest['name']}`",
-                _truncate_utf8(clean_art, min(3500, capped_bytes // 3), "\n[... artifact excerpt trimmed ...]"),
-            ])
-        sections.append("")
-
-    raw_md = "\n".join(sections).strip() + "\n"
-    final_md, extra_red = _sanitize_block(raw_md)
-    total_redactions += extra_red
-    final_md = _truncate_utf8(final_md, capped_bytes)
-
-    return {
-        "conversation_id": resolved_id,
-        "brain_dir": str(brain_dir),
-        "handoff_md": final_md,
-        "bytes": len(final_md.encode("utf-8")),
-        "max_bytes": capped_bytes,
-        "redaction_count": total_redactions,
-        "turns_included": len(raw_turns),
-        "artifacts_included": included_artifacts,
-        "has_checkpoint": bool(raw_checkpoint),
-    }
+        sections.extend(["### Session Artifacts", *(f"- `{a['name']}` ({a['size']} bytes)" for a in artifacts)])
+        if artifacts[0]["text"]:
+            _add(f"\n#### Excerpt: `{artifacts[0]['name']}`", _trunc(artifacts[0]["text"], min(3500, capped // 3), "\n[... artifact excerpt trimmed ...]"))
+        else:
+            sections.append("")
+    final_md, extra_red = _sanitize_block("\n".join(sections).strip() + "\n")
+    final_md = _trunc(final_md, capped)
+    return {"conversation_id": resolved_id, "brain_dir": str(brain_dir), "handoff_md": final_md, "bytes": len(final_md.encode("utf-8")), "max_bytes": capped, "redaction_count": total_red + extra_red, "turns_included": len(raw_turns), "artifacts_included": [a["name"] for a in artifacts], "has_checkpoint": bool(ckpt)}

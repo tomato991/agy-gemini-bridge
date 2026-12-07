@@ -1874,6 +1874,43 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         for tname in valid_tools:
             self.assertIn(tname, resp_far["error"]["message"])
 
+    def test_g3_protocol_2025_11_25_and_error_hint_formatting(self) -> None:
+        init_resp = self.mcp_server.handle_jsonrpc_message({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "agy-cli", "version": "3.2.0"}},
+        })
+        assert init_resp is not None
+        self.assertEqual(init_resp["result"]["protocolVersion"], "2025-11-25")
+
+        unk_resp = self.mcp_server.handle_jsonrpc_message({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {"name": "bridge_run", "arguments": {}},
+        })
+        assert unk_resp is not None
+        self.assertIn("Did you mean 'run'?", unk_resp["error"]["message"])
+        self.assertIn("Hint:", unk_resp["error"]["message"])
+
+        for req_id, tool_name, tool_args in (
+            (202, "run", {}),
+            (203, "jobs", {"action": "status"}),
+            (204, "autopilot", {"action": "bogus"}),
+        ):
+            resp = self.mcp_server.handle_jsonrpc_message({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": tool_args},
+            })
+            assert resp is not None
+            self.assertTrue(resp["result"]["isError"])
+            err_text = resp["result"]["content"][0]["text"]
+            hint_lines = [ln for ln in err_text.splitlines() if ln.startswith("Hint:")]
+            self.assertEqual(len(hint_lines), 1, f"Expected single-line Hint in {err_text!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

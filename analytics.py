@@ -2,4336 +2,1481 @@
 """Telemetry, Before/After AGY token-saving attribution, and X/HTML exporters.
 
 All persisted telemetry, frozen baselines, reports, X thread drafts, and HTML
-dashboards strictly strip personal emails and local host paths (/home/, /public/,
-/tmp/) and contain zero emojis.
+dashboards strip personal emails and local host paths and contain zero emojis.
 """
-
 from __future__ import annotations
 
-try:
-    import fcntl  # type: ignore[import-not-found]
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
-import html
-import json
-import os
-import re
-import stat
-import uuid
+import base64, collections, contextlib, functools, hashlib, html, json, math, os, re, stat, zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+fcntl = None  # type: ignore[assignment]
+with contextlib.suppress(ImportError):
+    import fcntl  # type: ignore[no-redef]
+
+from _bridge_util import (
+    _atomic_write_json, _atomic_write_text, _fmt_int, _local_today_str, _parse_iso_epoch,
+    _resolve_funnel_max_archives, _resolve_funnel_max_bytes, _rotate_funnel_if_needed,
+    _utc_now_iso, classify_task_scenario as _classify_analytics_scenario, uuid4_str,
+)
 
 ANALYTICS_VERSION = "1.0.0"
-
 DEFAULT_BRIDGE_ROOT = Path("~/.local/share/agy-gemini-bridge/bridge_work")
 DEFAULT_USAGE_JSON_PATH = Path("~/.gemini/antigravity-cli/usage_stats_latest.json")
 DEFAULT_USAGE_BY_DAY_MD_PATH = Path("~/.gemini/antigravity-cli/usage_stats_by_day_latest.md")
 DEFAULT_USAGE_PRICING_PATH = Path("~/.gemini/antigravity-cli/usage_pricing.json")
-DEFAULT_HTML_OUT_PATH = Path(
-    "~/.gemini/antigravity-cli/delivery_reports/agy_bridge_analytics_latest.html"
-)
+DEFAULT_HTML_OUT_PATH = Path("~/.gemini/antigravity-cli/delivery_reports/agy_bridge_analytics_latest.html")
 
-# Official agy-usage-stats pricing rates (USD per 1M tokens):
-# (uncached_input, cache_read_input, output)
 PRICING_RATES_PER_1M: Dict[str, Dict[str, float]] = {
-    "hydrogen": {
-        "uncached_input": 1.5,
-        "cache_read_input": 0.075,
-        "output": 7.5,
-    },
-    "carbon": {
-        "uncached_input": 2.0,
-        "cache_read_input": 0.10,
-        "output": 10.0,
-    },
-    "neon": {
-        "uncached_input": 3.0,
-        "cache_read_input": 0.15,
-        "output": 15.0,
-    },
-    "opus_5_5": {
-        "uncached_input": 4.0,
-        "cache_read_input": 0.20,
-        "output": 20.0,
-    },
+    "hydrogen": {"uncached_input": 1.5, "cache_read_input": 0.075, "output": 7.5},
+    "carbon": {"uncached_input": 2.0, "cache_read_input": 0.10, "output": 10.0},
+    "neon": {"uncached_input": 3.0, "cache_read_input": 0.15, "output": 15.0},
+    "opus_5_5": {"uncached_input": 4.0, "cache_read_input": 0.20, "output": 20.0},
 }
-
-_PRICING_KEY_ALIASES: Dict[str, str] = {
-    "gemini-4-hydrogen": "hydrogen",
-    "gemini-4-carbon": "carbon",
-    "gemini-4-neon": "neon",
-    "claude-opus-5-5": "opus_5_5",
-    "opus-5-5": "opus_5_5",
-}
-
+_M4 = ("hydrogen", "carbon", "neon", "opus_5_5")
+_PRICING_ALIASES = {"gemini-4-hydrogen": "hydrogen", "gemini-4-carbon": "carbon", "gemini-4-neon": "neon", "claude-opus-5-5": "opus_5_5", "opus-5-5": "opus_5_5"}
+_EQUIV_KEYS = ("api_equiv_cost_usd", "hydrogen_equiv_usd_1x", "carbon_equiv_usd_1x", "neon_equiv_usd_1x", "opus_equiv_usd_1x")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_HOST_PATH_PREFIXES = r"(?:/home|/public|/tmp|/Users|/root|/var|/opt|/mnt|/run/user)"
-_HOST_PATH_RE = re.compile(
-    rf"(?:{_HOST_PATH_PREFIXES}|~)(?:/[^\s\"'`<>|;,)\]]*)+/?|{_HOST_PATH_PREFIXES}/?"
-)
-_REPO_HOST_PREFIX_RE = re.compile(
-    r"^(?:/home/[^/]+|/Users/[^/]+|/run/user/[^/]+|/root|/public|/tmp|/var|/opt|/mnt|~)(?:/|$)"
-)
-_CJK_CHAR_RE = re.compile(
-    r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]"
-)
-_EMOJI_RE = re.compile(
-    "["
-    "\U0001F300-\U0001FAFF"
-    "\U00002600-\U000027BF"
-    "\U0001F1E6-\U0001F1FF"
-    "\U0000FE0F"
-    "]",
-    flags=re.UNICODE,
-)
+_HOST_PFX = r"(?:/home|/public|/tmp|/Users|/root|/var|/opt|/mnt|/run/user)"
+_HOST_PATH_RE = re.compile(rf"(?:{_HOST_PFX}|~)(?:/[^\s\"'`<>|;,)\]]*)+/?|{_HOST_PFX}/?")
+_REPO_PFX_RE = re.compile(r"^(?:/home/[^/]+|/Users/[^/]+|/run/user/[^/]+|/root|/public|/tmp|/var|/opt|/mnt|~)(?:/|$)")
+_CJK_RE = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]")
+_EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF\U0000FE0F]", flags=re.UNICODE)
+_DATE_RE, _JSON_DECODE = re.compile(r"^\d{4}-\d{2}-\d{2}$"), json.JSONDecoder().decode
 
-# Subtotal row regex for usage_stats_by_day_latest.md:
-# | **2026-12-02** | **当日小计** | **7,437** | **190 (2.6%) / 冷233** | **223.0K** | ... |
-_SUBTOTAL_MARKER = "当日小计"
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_STAGE_PRIO = {"collect": 4, "submit": 3, "relay": 2, "pack": 1}
+_RUN_PRIO = {"complete": 4, "ok": 4, "partial": 3, "error": 2, "start": 1, "queued": 1}
+READINESS_MIN_COVERAGE_DAYS, READINESS_MIN_ACTIVE_DAYS, READINESS_MIN_ELIGIBLE, READINESS_MIN_WOULD_DENY = 14, 7, 100, 30
+READINESS_MAX_UNKNOWN_WIDTH_RATE, READINESS_MIN_MATURED_EPISODES, READINESS_MIN_COLLECTION_RATE = 0.01, 30, 0.98
+READINESS_MIN_APPLICABLE_AUDITS, READINESS_MAX_UNCOLLECTED_RATE, BRIDGE_MATURE_SECONDS = 30, 0.02, 120.0
+DEFAULT_FUNNEL_MAX_BYTES, DEFAULT_FUNNEL_MAX_ARCHIVES = 15 * 1024 * 1024, 5
 
-_LIFECYCLE_STAGE_PRIORITY: Dict[str, int] = {
-    "collect": 4,
-    "submit": 3,
-    "relay": 2,
-    "pack": 1,
-}
+_SAN_TRIGS = ("@", "/home", "/Users", "/public", "/tmp", "/root", "/var", "/opt", "/mnt", "/run/user", "~/", "\\u", "\\/")
+_SAN_TRIG_RE = re.compile(r"@|/home|/Users|/public|/tmp|/root|/var|/opt|/mnt|/run/user|~/|\\u|\\/")
+_CANON_REASONS, _CANON_ROLES = ("read-budget", "heavy", "everyday", "near_miss"), ("4 Neon", "4 Hydrogen", "4 Carbon")
+_RB_REASONS = frozenset({"large_file_budget_reached", "cumulative_budget_soft", "cumulative_budget_reached", "read-budget", "read_budget"})
+_USAGE_RB_REASONS = frozenset({"large_file_budget_reached", "cumulative_budget_soft", "cumulative_budget_reached"})
+_TRIG_ACTS, _LOCAL_CH = frozenset({"nudge", "would_deny", "deny"}), frozenset({"local-llm", "local_llm"})
+_WEB_MAP = {"neon\n\u9ad8": "4 Neon", "neon": "4 Neon", "4 neon": "4 Neon", "hydrogen\n\u9ad8": "4 Hydrogen", "hydrogen": "4 Hydrogen", "4 hydrogen": "4 Hydrogen", "carbon\n\u4f4e": "4 Carbon", "carbon": "4 Carbon", "4 carbon": "4 Carbon", "\u81ea\u52a8": "auto", "auto": "auto"}
+_SP_RAW_EVS = frozenset(("unknown_width", "prompt_nudge", "would_deny", "deny", "bridge_started", "bridge_collected", "bridge_run", "guard_decision", "soft_nudge", "stop_audit"))
+_SP_UETS = frozenset(("guard_decision", "bridge_started", "bridge_collected", "stop_audit"))
+_SP_KEEP = frozenset(("event", "event_type", "ts", "ts_utc", "event_id", "decision_id", "last_decision_id", "trigger_id", "task_id", "audit_id", "episode_id", "mode", "policy_version", "date_local", "session_hash", "session_key", "conversation_hash", "candidate", "eligible", "unknown_width", "action", "reason", "intent_tier", "intent_score", "bg_skip_reason", "role", "role_label", "recommended_model", "model", "web_model", "status", "result", "suppressed_count", "background_dispatched", "schema_version"))
+_SA_RES_IDX = {"collected": 0, "pack_or_relay_uncollected": 1, "background_in_flight": 2, "not_applicable": 3}
+_SW_EV_IDX = {"swarm_s1_injected": 0, "swarm_digest_predispatched": 3, "readonly_role_redirected": 4, "m1_failopen_retry": 5, "subagent_denied_to_bridge": 6, "b8_stale_reset": 7}
+_INT_OPT = frozenset(("elapsed_ms", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms"))
+_BR_OPT = ("trigger_id", "decision_id", "task_id", "channel", "note", "pool", "preset", "caller_kind", "root_session_hash", "worker_session_hash", "elapsed_ms", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms")
+_EV_OPT = ("pool", "preset", "caller_kind", "root_session_hash", "worker_session_hash", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms", "digest_cache_hit", "coalesced_waiter", "via_uds_cli")
+_TASK_STR = ("web_model", "thinking_level", "task_type", "date_local", "pool", "preset", "caller_kind", "root_session_hash", "worker_session_hash")
+_TASK_INT, _TASK_BOOL = ("cascade_hops", "reingest_saved_tokens_est", "local_llm_tokens_est"), ("digest_cache_hit", "coalesced_waiter", "via_uds_cli")
+_ZERO_BDAY = {"tasks": 0, "bridge_input_tokens_est": 0, "bridge_output_tokens_est": 0, "bridge_total_tokens_est": 0, "direct_tokens_saved_est": 0, "avg_input_per_task": 0.0, "compression_ratio": 0.0, "api_equiv_cost_usd": 0.0, "triggers": 0, "followed": 0}
+_ZERO_BKT = {"n": 0, "leg": 0, "gd_n": 0, "cand": 0, "elig": 0, "inelig": 0, "nm": 0, "ov": 0, "leg_gd": 0, "leg_ov": 0, "sn": 0, "sa": [0, 0, 0, 0, 0], "ts0": "", "ts1": "", "rts1": ""}
+_PRICING_NOTE = "1x API-equivalent reference uses agy-usage-stats rates (Hydrogen $1.5/$0.075/$7.5, Carbon $2.0/$0.10/$10.0, Neon $3.0/$0.15/$15.0, Opus 5.5 $4.0/$0.20/$20.0 per 1M; $0 for local-llm; reference weight only)."
+_HTML_CSS = ":root{--bg:#f1f5f9;--card:#fff;--ink:#0f172a;--muted:#475569;--bd:#cbd5e1}*{box-sizing:border-box}body{margin:0;padding:24px;background:var(--bg);color:var(--ink);font-family:system-ui,sans-serif}.wrap{max-width:1120px;margin:0 auto}.banner{padding:12px 16px;border-radius:8px;border-left:4px solid #d97706;background:#fef3c7;margin-bottom:20px}.banner-ok{border-color:#16a34a;background:#dcfce7}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin-bottom:20px}.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:16px;margin-bottom:18px}.kpi-val{font-size:1.5rem;font-weight:700;font-family:monospace}table{width:100%;border-collapse:collapse;font-size:.88rem}th,td{padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:left}.num{text-align:right;font-family:monospace}.muted{color:var(--muted);text-align:center}"
+_MD_TPL = "# AGY <-> Gemini Bridge Report (v{ver})\n\n- **Generated**: `{gen}` | **Baseline**: `{b_date}` (frozen={b_frozen}) | **Window**: `{cutoff}..{anchor}` ({w_days}d)\n- **Status**: `{st_code}` -- {banner}\n\n## 1. Frozen Pre-Bridge AGY Baseline\n\n{base_tbl}\n\n## 2. Before vs After AGY Comparison\n\n{ba_tbl}\n\n## 3. Offloaded Task Attribution (Pure Tokens)\n\n{off_bullets}{cost_line}\n\n### By Channel\n\n{ch_tbl}\n\n### By Task Type & Web Model\n\n{dim_tbl}{caller_sec}\n\n## 4. Guard Funnel & Readiness\n\n- **Readiness**: `{gf_st}` (policy=`{gf_pv}`, cov=`{gf_cov}d`, active=`{gf_act}d`, phys={gf_phys}, uniq={gf_uniq})\n\n{gf_tbl}\n\n- **Reasons**: {reasons} | **Roles**: {roles}\n- **Background Skip Reasons**: {skips}{chk_sec}\n\n## 5. Methodology & Privacy\n\n- **Accounting**: {meth} Synthetic excluded; PII/paths/emojis stripped.\n"
+_X_TPL = "# X / Twitter Thread (CN & EN)\n\n- Generated: `{gen}` | `{sample}`\n> {ban}\n\n## 中文版 Thread\n1/5 {t1}\n2/5 脱敏总线卸载至隔离网页池、云端与本地4B。\n3/5 {t3}\n4/5 {ch}\n5/5 {ba}\n\n## English Thread\n1/5 {t1}\n2/5 Offload heavy reads via secret-redacted relay + local 4B (0 cloud tokens).\n3/5 {t3}\n4/5 Channels: {ch}. synthetic=True isolated.\n5/5 {ba}\n"
+_HTML_TPL = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" /><title>AGY-Gemini Bridge v{ver}</title><style>{css}</style></head><body><div class="wrap"><h1>AGY &lt;-&gt; Gemini Bridge Dashboard (v{ver})</h1><div class="banner {ban_cls}"><strong>[{st_code}]:</strong> {banner}</div>{kpis}{sec_in}{sec_cost}{sec_ch}{sec_ba}{sec_ch_t}<section class="card"><h2>Guard Funnel &amp; Readiness</h2><div class="banner {gf_cls}"><strong>Readiness [{gf_st}]:</strong> Policy <code>{gf_pv}</code></div>{gf_kpis}{md_t}<br />{ck_t}</section><section class="card"><h2>Methodology</h2>{meth}</section></div></body></html>'
+_METH_BASE = {"token_estimator": "CJK ~1.5 tok/char; ASCII ~1 tok/3.6 chars.", "primary_metric": "Pure Tokens: AGY (U+O)/1k steps + Bridge diverted.", "synthetic_exclusion": "synthetic=True excluded.", "deduplication": "Multi-stage lifecycle events consolidated per task_id."}
 
-READINESS_MIN_COVERAGE_DAYS = 14
-READINESS_MIN_ACTIVE_DAYS = 7
-READINESS_MIN_ELIGIBLE = 100
-READINESS_MIN_WOULD_DENY = 30
-READINESS_MAX_UNKNOWN_WIDTH_RATE = 0.01
-READINESS_MIN_MATURED_EPISODES = 30
-READINESS_MIN_COLLECTION_RATE = 0.98
-READINESS_MIN_APPLICABLE_AUDITS = 30
-READINESS_MAX_UNCOLLECTED_RATE = 0.02
-BRIDGE_MATURE_SECONDS = 120.0
-DEFAULT_FUNNEL_MAX_BYTES = 15 * 1024 * 1024
-DEFAULT_FUNNEL_MAX_ARCHIVES = 5
+_FUNNEL_CACHE_FILE, _FUNNEL_BUCKETS_FILE, _FUNNEL_ROWS_FILE = ".guard_funnel_cache.v1.json", ".guard_funnel_cache.v1.buckets.json", ".guard_funnel_cache.v1.rows.json"
+_FUNNEL_CACHE_VERSION, _FUNNEL_SNAPSHOT_LIMIT = 6, 16
+_CACHES: dict = {k: {} for k in ("snap", "uday", "ev", "off", "json", "price", "md")}
+_VALID_DATES: set = set()
+_DEFAULT_TOMBSTONES: set = {"handoff_conv-test-1234"}
 
-_UTC_Z_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-_LINE_SANITIZE_TRIGGERS = (
-    "@",
-    "/home",
-    "/Users",
-    "/public",
-    "/tmp",
-    "/root",
-    "/var",
-    "/opt",
-    "/mnt",
-    "/run/user",
-    "~/",
-    "\\u",
-    "\\/",
-)
+_s = lambda d, k, default="": str(d.get(k) or default).strip()
+_gi = lambda d, k: int(d.get(k) or 0)
+_stext = lambda v: sanitize_telemetry_text(str(v or "").strip())
+_ev_ep = lambda ev: next((ep for k in ("ts_utc", "ts") if (v := ev.get(k)) and (ep := _parse_iso_epoch(str(v))) is not None), None)
+_udate = lambda ev: next((v[:10] for k in ("date_local", "ts_utc") if len(v := _s(ev, k)) >= 10), "")
+def _role(ev):
+    for k in ("role", "role_label", "recommended_model", "model", "web_model"):
+        v = ev.get(k)
+        if v:
+            vs = v.strip() if type(v) is str else str(v).strip()
+            if vs:
+                return normalize_role_label(vs)
+    return None
 
+def _to_int(v):
+    if v is None or isinstance(v, bool): return None
+    with contextlib.suppress(TypeError, ValueError): return int(v)
+    return None
 
-from _bridge_util import (
-    _atomic_write_json,
-    _atomic_write_text,
-    _fmt_int,
-    _local_today_str,
-    _resolve_funnel_max_archives,
-    _resolve_funnel_max_bytes,
-    _rotate_funnel_if_needed,
-    _utc_now_iso,
-    iter_jsonl as _iter_jsonl_stream,
-)
+def _cset(name, key, val, cap=32):
+    c = _CACHES[name]
+    if len(c) >= cap: c.clear()
+    c[key] = val
+    return val
 
+def _stat_sig(path: Path):
+    with contextlib.suppress(OSError):
+        st = path.stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    return None
 
-def _strip_emojis(text: str) -> str:
-    return _EMOJI_RE.sub("", text)
+def _is_date(s):
+    if type(s) is not str or len(s) != 10: return False
+    if s in _VALID_DATES: return True
+    if _DATE_RE.match(s):
+        if len(_VALID_DATES) < 1024: _VALID_DATES.add(s)
+        return True
+    return False
 
+def _is_pytest_prod(target: Path):
+    if not os.environ.get("PYTEST_CURRENT_TEST"): return False
+    with contextlib.suppress(OSError):
+        prod = (Path.home() / ".local" / "share" / "agy-gemini-bridge" / "telemetry").resolve()
+        res = target.expanduser().resolve()
+        return res == prod or prod in res.parents
+    return False
+
+def _window_bounds(dates, days, fallback=None):
+    fb, ds = fallback or _local_today_str(), [d for d in dates if d]
+    anc, w_days = (max(ds) if ds else fb), max(1, int(days))
+    try: dt = datetime.strptime(anc, "%Y-%m-%d").date()
+    except ValueError: dt, anc = (d := datetime.strptime(fb, "%Y-%m-%d").date()), d.strftime("%Y-%m-%d")
+    return anc, (dt - timedelta(days=w_days - 1)).strftime("%Y-%m-%d"), w_days
 
 def sanitize_telemetry_text(text: str) -> str:
-    """Strip personal emails, host paths (/home/, /public/, /tmp/), and emojis."""
-    if not text:
-        return ""
-    cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", str(text))
-    cleaned = _HOST_PATH_RE.sub("[REDACTED_PATH]", cleaned)
-    cleaned = _strip_emojis(cleaned)
-    return cleaned
+    """Strip personal emails, host paths, and emojis."""
+    return _EMOJI_RE.sub("", _HOST_PATH_RE.sub("[REDACTED_PATH]", _EMAIL_RE.sub("[REDACTED_EMAIL]", str(text)))) if text else ""
 
-
+@functools.lru_cache(maxsize=256)
 def sanitize_repo_name(repo_name: str) -> str:
     """Return an anonymized basename-only repository identifier."""
-    if not repo_name:
-        return ""
-    raw = str(repo_name).strip().replace("\\", "/")
-    raw = _EMAIL_RE.sub("", raw)
-    raw = _strip_emojis(raw).strip()
-    if not raw:
-        return ""
-    prefix_match = _REPO_HOST_PREFIX_RE.match(raw)
-    if prefix_match:
-        remainder = raw[prefix_match.end() :]
-    else:
-        remainder = _HOST_PATH_RE.sub("", raw)
-    remainder = _HOST_PATH_RE.sub("", remainder)
-    parts = [p for p in remainder.split("/") if p and p not in (".", "..")]
-    base = parts[-1] if parts else ""
-    base = _EMAIL_RE.sub("", base)
-    base = _strip_emojis(base).strip()
-    if not base or base.lower() in {
-        "home",
-        "users",
-        "public",
-        "tmp",
-        "root",
-        "var",
-        "opt",
-        "mnt",
-        "run",
-        "~",
-    }:
-        return "unknown"
-    return base
+    if not repo_name or not (raw := _EMOJI_RE.sub("", _EMAIL_RE.sub("", str(repo_name).strip().replace("\\", "/"))).strip()): return ""
+    m = _REPO_PFX_RE.match(raw)
+    parts = [p for p in _HOST_PATH_RE.sub("", raw[m.end():] if m else _HOST_PATH_RE.sub("", raw)).split("/") if p and p not in (".", "..")]
+    base = _EMOJI_RE.sub("", _EMAIL_RE.sub("", parts[-1] if parts else "")).strip()
+    return "unknown" if (not base or base.lower() in {"home", "users", "public", "tmp", "root", "var", "opt", "mnt", "run", "~"}) else base
 
-
-def _sanitize_obj(obj: Any) -> Any:
-    """Recursively sanitize all strings in a JSON-compatible structure."""
-    if isinstance(obj, str):
-        return sanitize_telemetry_text(obj)
-    if isinstance(obj, list):
-        return [_sanitize_obj(item) for item in obj]
-    if isinstance(obj, dict):
-        return {
-            sanitize_telemetry_text(str(k)): _sanitize_obj(v)
-            for k, v in obj.items()
-        }
+def _sanitize_obj(obj):
+    if isinstance(obj, str): return sanitize_telemetry_text(obj)
+    if isinstance(obj, list): return [_sanitize_obj(i) for i in obj]
+    if isinstance(obj, dict): return {sanitize_telemetry_text(str(k)): _sanitize_obj(v) for k, v in obj.items()}
     return obj
-
 
 def _needs_line_sanitize(raw_line: str) -> bool:
     """Return True only when a raw JSONL line may contain emails, host paths, or emojis."""
-    for token in _LINE_SANITIZE_TRIGGERS:
-        if token in raw_line:
-            return True
-    if not raw_line.isascii() and _EMOJI_RE.search(raw_line) is not None:
-        return True
-    return False
-
-
-
+    return any(t in raw_line for t in _SAN_TRIGS) or (not raw_line.isascii() and _EMOJI_RE.search(raw_line) is not None)
 
 def estimate_tokens(text: str) -> int:
-    """Estimate token count for mixed CJK + ASCII/code text.
-
-    CJK characters average ~1.5 tokens/char; non-CJK characters average ~1 token
-    per 3.6 chars. Non-empty input always returns at least 1.
-    """
-    if not text:
-        return 0
-    cjk_count = len(_CJK_CHAR_RE.findall(text))
-    non_cjk_count = len(text) - cjk_count
-    est = int(round(cjk_count * 1.5 + non_cjk_count / 3.6))
-    return max(1, est)
-
+    """Estimate token count for mixed CJK (~1.5/char) + non-CJK (~1/3.6 chars)."""
+    return 0 if not text else max(1, int(round((c := len(_CJK_RE.findall(text))) * 1.5 + (len(text) - c) / 3.6)))
 
 def resolve_canonical_bridge_root(cli_root: Optional[Union[str, Path]] = None) -> Path:
-    """Resolve canonical bridge_work root: cli_root > AGY_GEMINI_BRIDGE_ROOT > AGY_BRIDGE_ROOT > default."""
-    if cli_root is not None and str(cli_root).strip():
-        return Path(str(cli_root).strip()).expanduser().resolve()
-    for env_key in ("AGY_GEMINI_BRIDGE_ROOT", "AGY_BRIDGE_ROOT"):
-        env_val = os.environ.get(env_key, "").strip()
-        if env_val:
-            return Path(env_val).expanduser().resolve()
-    return DEFAULT_BRIDGE_ROOT.expanduser().resolve()
-
+    """Resolve canonical bridge_work root."""
+    raw = str(cli_root).strip() if cli_root is not None and str(cli_root).strip() else (os.environ.get("AGY_GEMINI_BRIDGE_ROOT", "").strip() or os.environ.get("AGY_BRIDGE_ROOT", "").strip())
+    return Path(raw).expanduser().resolve() if raw else DEFAULT_BRIDGE_ROOT.expanduser().resolve()
 
 def resolve_telemetry_dir(bridge_root: Path) -> Path:
-    """Resolve the telemetry directory from AGY_BRIDGE_TELEMETRY_DIR or bridge_root."""
-    env_val = os.environ.get("AGY_BRIDGE_TELEMETRY_DIR", "").strip()
-    if env_val:
-        return Path(env_val).expanduser().resolve()
-    root_path = Path(bridge_root).expanduser().resolve()
-    default_root = DEFAULT_BRIDGE_ROOT.expanduser().resolve()
-    if root_path == default_root:
-        default_env = os.environ.get("AGY_BRIDGE_DEFAULT_TELEMETRY_DIR", "").strip()
-        if default_env:
-            return Path(default_env).expanduser().resolve()
-    return root_path.parent / "telemetry"
+    """Resolve telemetry directory from AGY_BRIDGE_TELEMETRY_DIR or bridge_root."""
+    if (ev := os.environ.get("AGY_BRIDGE_TELEMETRY_DIR", "").strip()): return Path(ev).expanduser().resolve()
+    rp = Path(bridge_root).expanduser().resolve()
+    return Path(de).expanduser().resolve() if (rp == DEFAULT_BRIDGE_ROOT.expanduser().resolve() and (de := os.environ.get("AGY_BRIDGE_DEFAULT_TELEMETRY_DIR", "").strip())) else (rp.parent / "telemetry")
 
+def _read_json_dict_safe(path: Path):
+    with contextlib.suppress(OSError, UnicodeDecodeError, ValueError):
+        if path.is_file() and isinstance(d := json.loads(path.read_text(encoding="utf-8")), dict): return d
+    return None
 
-def _guard_pytest_prod_telemetry_write(target_path: Path) -> None:
-    """Fail closed if pytest attempts to write inside the production telemetry directory."""
-    if not os.environ.get("PYTEST_CURRENT_TEST"):
-        return
-    prod_telemetry_dir = (
-        Path.home() / ".local" / "share" / "agy-gemini-bridge" / "telemetry"
-    ).resolve()
-    resolved_target = Path(target_path).expanduser().resolve()
-    if resolved_target == prod_telemetry_dir or prod_telemetry_dir in resolved_target.parents:
-        raise RuntimeError(
-            "Refusing to write production telemetry during pytest; redirect via tmp_path or AGY_BRIDGE_TELEMETRY_DIR"
-        )
-
+def _read_json_cached(path: Path, *, sanitize=False):
+    if (sig := _stat_sig(path)) is None: return None
+    if (hit := _CACHES["json"].get(ck := (str(path), sanitize))) is not None and hit[0] == sig: return hit[1]
+    if (data := _read_json_dict_safe(path)) is not None and sanitize: data = _sanitize_obj(data)
+    return _cset("json", ck, (sig, data))[1]
 
 def load_pricing_rates(pricing_path: Optional[Path] = None) -> Dict[str, Dict[str, float]]:
     """Load default AGY pricing rates with fail-safe override from usage_pricing.json."""
-    rates: Dict[str, Dict[str, float]] = {k: dict(v) for k, v in PRICING_RATES_PER_1M.items()}
-    target = (
-        Path(pricing_path).expanduser()
-        if pricing_path is not None
-        else DEFAULT_USAGE_PRICING_PATH.expanduser()
-    )
-    if not target.is_file():
-        return rates
-    try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return rates
-    if not isinstance(raw, dict):
-        return rates
-    for raw_key, val in raw.items():
-        k_norm = str(raw_key).strip().lower()
-        canonical_key = _PRICING_KEY_ALIASES.get(k_norm, k_norm)
-        parsed: Optional[Dict[str, float]] = None
-        if isinstance(val, (list, tuple)) and len(val) == 3:
-            try:
-                parsed = {
-                    "uncached_input": float(val[0]),
-                    "cache_read_input": float(val[1]),
-                    "output": float(val[2]),
-                }
-            except (TypeError, ValueError):
-                parsed = None
-        elif isinstance(val, dict) and "uncached_input" in val and "output" in val:
-            try:
-                parsed = {
-                    "uncached_input": float(val["uncached_input"]),
-                    "cache_read_input": float(val.get("cache_read_input", val.get("cache_read", 0.0))),
-                    "output": float(val["output"]),
-                }
-            except (TypeError, ValueError):
-                parsed = None
-        if parsed is not None:
-            rates[canonical_key] = parsed
-            if k_norm != canonical_key:
-                rates[k_norm] = dict(parsed)
-    return rates
+    target = Path(pricing_path).expanduser() if pricing_path is not None else DEFAULT_USAGE_PRICING_PATH.expanduser()
+    sig = _stat_sig(target)
+    if (hit := _CACHES["price"].get(str(target))) is not None and hit[0] == sig: return {k: dict(v) for k, v in hit[1].items()}
+    rates = {k: dict(v) for k, v in PRICING_RATES_PER_1M.items()}
+    if isinstance((raw := _read_json_dict_safe(target)), dict):
+        for rk, val in raw.items():
+            kn, p = str(rk).strip().lower(), None
+            cn = _PRICING_ALIASES.get(kn, kn)
+            with contextlib.suppress(TypeError, ValueError):
+                if isinstance(val, (list, tuple)) and len(val) == 3: p = {"uncached_input": float(val[0]), "cache_read_input": float(val[1]), "output": float(val[2])}
+                elif isinstance(val, dict) and "uncached_input" in val and "output" in val: p = {"uncached_input": float(val["uncached_input"]), "cache_read_input": float(val.get("cache_read_input", val.get("cache_read", 0.0))), "output": float(val["output"])}
+            if p is not None:
+                rates[cn] = p
+                if kn != cn: rates[kn] = dict(p)
+    _cset("price", str(target), (sig, rates), 16)
+    return {k: dict(v) for k, v in rates.items()}
 
-
-def _match_model_pricing_key(
-    web_model: str,
-    channel: str = "",
-    pool: str = "",
-    pricing_rates: Optional[Dict[str, Dict[str, float]]] = None,
-) -> Optional[str]:
-    ch_low = str(channel or "").strip().lower()
-    pool_low = str(pool or "").strip().lower()
-    wm_low = str(web_model or "").strip().lower()
-    if ch_low in ("local-llm", "local_llm") or pool_low == "local-llm":
-        return None
-    if not wm_low or wm_low in ("auto", "unspecified"):
-        return None
-    if "local" in wm_low or "qwen" in wm_low:
-        return None
-    rates = pricing_rates if pricing_rates is not None else PRICING_RATES_PER_1M
-    if wm_low in rates:
-        return wm_low
-    if wm_low in _PRICING_KEY_ALIASES and _PRICING_KEY_ALIASES[wm_low] in rates:
-        return _PRICING_KEY_ALIASES[wm_low]
-    for token, key in (
-        ("neon", "neon"),
-        ("hydrogen", "hydrogen"),
-        ("carbon", "carbon"),
-        ("opus", "opus_5_5"),
-    ):
-        if token in wm_low and key in rates:
-            return key
-    for candidate in sorted(rates.keys(), key=len, reverse=True):
-        if wm_low.startswith(candidate):
-            return candidate
-    return None
-
-
-def _compute_cost_equivalents(
-    direct_tokens_saved: int,
-    *,
-    raw_input_tokens: int = 0,
-    condensed_result_tokens: int = 0,
-    web_model: str = "",
-    channel: str = "",
-    pool: str = "",
-    pricing_rates: Optional[Dict[str, Dict[str, float]]] = None,
-) -> Dict[str, float]:
-    """Compute 1x direct-input reference equivalents and model-matched API-equiv cost."""
-    rates = pricing_rates if pricing_rates is not None else load_pricing_rates()
-    tokens_m = max(0, int(direct_tokens_saved)) / 1_000_000.0
-    h_rates = rates["hydrogen"]
-    c_rates = rates["carbon"]
-    n_rates = rates["neon"]
-    o_rates = rates["opus_5_5"]
-
-    matched_key = _match_model_pricing_key(
-        web_model,
-        channel=channel,
-        pool=pool,
-        pricing_rates=rates,
-    )
-    if matched_key is None or matched_key not in rates:
-        api_equiv_cost = 0.0
-    else:
-        m_rates = rates[matched_key]
-        raw_m = max(0, int(raw_input_tokens)) / 1_000_000.0
-        out_m = max(0, int(condensed_result_tokens)) / 1_000_000.0
-        api_equiv_cost = round(
-            raw_m * m_rates["uncached_input"] + out_m * m_rates["output"],
-            6,
-        )
-
-    return {
-        "api_equiv_cost_usd": api_equiv_cost,
-        "hydrogen_equiv_usd_1x": round(tokens_m * h_rates["uncached_input"], 6),
-        "carbon_equiv_usd_1x": round(tokens_m * c_rates["uncached_input"], 6),
-        "neon_equiv_usd_1x": round(tokens_m * n_rates["uncached_input"], 6),
-        "opus_equiv_usd_1x": round(tokens_m * o_rates["uncached_input"], 6),
-    }
-
-
-_WEB_MODEL_CANONICAL_MAP: Dict[str, str] = {
-    "neon\n\u9ad8": "4 Neon",
-    "neon": "4 Neon",
-    "4 neon": "4 Neon",
-    "hydrogen\n\u9ad8": "4 Hydrogen",
-    "hydrogen": "4 Hydrogen",
-    "4 hydrogen": "4 Hydrogen",
-    "carbon\n\u4f4e": "4 Carbon",
-    "carbon": "4 Carbon",
-    "4 carbon": "4 Carbon",
-    "\u81ea\u52a8": "auto",
-    "auto": "auto",
-}
-
+def _compute_cost(dsav, *, raw_in=0, cond_out=0, wm="", ch="", pool="", rates=None):
+    rts, ch_l, p_l, wm_l = (rates or load_pricing_rates()), ch.strip().lower(), pool.strip().lower(), wm.strip().lower()
+    mk = None if (ch_l in _LOCAL_CH or p_l == "local-llm" or not wm_l or wm_l in ("auto", "unspecified") or "local" in wm_l or "qwen" in wm_l) else (wm_l if wm_l in rts else (_PRICING_ALIASES.get(wm_l) or next((k for k in _M4 if k.split("_")[0] in wm_l), None) or next((c for c in sorted(rts, key=len, reverse=True) if wm_l.startswith(c)), None)))
+    mr, tm = rts.get(mk or ""), max(0, int(dsav)) / 1e6
+    return {"api_equiv_cost_usd": round(max(0, raw_in) / 1e6 * mr["uncached_input"] + max(0, cond_out) / 1e6 * mr["output"], 6) if mr else 0.0, **{f"{k.split('_')[0]}_equiv_usd_1x": round(tm * rts[k]["uncached_input"], 6) for k in _M4}}
 
 def canonicalize_web_model(raw: Any) -> Tuple[str, Optional[str]]:
     """Normalize web_model strings to canonical labels and preserve differing raw value."""
-    raw_clean = sanitize_telemetry_text(str(raw if raw is not None else "").strip())
-    if not raw_clean:
-        return "", None
-    lines = [part.strip() for part in raw_clean.replace("\r\n", "\n").splitlines() if part.strip()]
-    norm_key = "\n".join(lines).lower()
-    canonical = _WEB_MODEL_CANONICAL_MAP.get(norm_key)
-    if canonical is None and lines:
-        first_line = lines[0].lower()
-        if first_line in ("neon", "4 neon"):
-            canonical = "4 Neon"
-        elif first_line in ("hydrogen", "4 hydrogen"):
-            canonical = "4 Hydrogen"
-        elif first_line in ("carbon", "4 carbon"):
-            canonical = "4 Carbon"
-    if canonical is None:
-        canonical = " ".join(lines) if lines else " ".join(raw_clean.split())
-    raw_if_different: Optional[str] = raw_clean if canonical != raw_clean else None
-    return canonical, raw_if_different
-
-
-def _sanitize_md_table_cell(value: Any, *, code: bool = False) -> str:
-    """Collapse newlines/tabs and escape pipes so Markdown table rows never split."""
-    text = " ".join(str(value if value is not None else "").replace("\r\n", "\n").replace("\r", "\n").split())
-    if code:
-        text = text.replace("`", "'")
-    return text.replace("|", r"\|")
-
+    if not (rc := _stext(raw)): return "", None
+    lines = [p.strip() for p in rc.replace("\r\n", "\n").splitlines() if p.strip()]
+    canon = _WEB_MAP.get("\n".join(lines).lower()) or (lines and _WEB_MAP.get(lines[0].lower())) or (" ".join(lines) if lines else " ".join(rc.split()))
+    return canon, (rc if canon != rc else None)
 
 def normalize_role_label(model_or_role: Any) -> str:
     """Normalize model or role label to canonical 3-tier role name when recognizable."""
-    raw = sanitize_telemetry_text(str(model_or_role or "").strip())
-    if not raw:
-        return "unspecified"
+    if not (raw := _stext(model_or_role)): return "unspecified"
     low = raw.lower()
-    if low in ("auto", "\u81ea\u52a8"):
-        return "auto"
-    if "neon" in low:
-        return "4 Neon"
-    if "hydrogen" in low:
-        return "4 Hydrogen"
-    if "carbon" in low:
-        return "4 Carbon"
-    return raw
+    return "auto" if low in ("auto", "\u81ea\u52a8") else next((lbl for tok, lbl in (("neon", "4 Neon"), ("hydrogen", "4 Hydrogen"), ("carbon", "4 Carbon")) if tok in low), raw)
 
-
-def _attach_slot_telemetry(
-    event: Dict[str, Any],
-    *,
-    slot_id: Optional[int] = None,
-    queue_wait_ms: Optional[int] = None,
-) -> None:
-    """Attach optional non-negative slot_id and queue_wait_ms fields when provided."""
-    for key, val in (("slot_id", slot_id), ("queue_wait_ms", queue_wait_ms)):
-        if val is not None and not isinstance(val, bool):
-            try:
-                event[key] = max(0, int(val))
-            except (TypeError, ValueError):
-                pass
-
-
-def record_bridge_run_event(
-    bridge_root: Optional[Path] = None,
-    *,
-    status: str,
-    role: str = "",
-    model: str = "",
-    thinking: str = "",
-    task_type: str = "",
-    task_id: Optional[str] = None,
-    channel: Optional[str] = None,
-    trigger_id: Optional[str] = None,
-    decision_id: Optional[str] = None,
-    elapsed_ms: Optional[int] = None,
-    slot_id: Optional[int] = None,
-    queue_wait_ms: Optional[int] = None,
-    local_llm_tokens_est: Optional[int] = None,
-    pool: Optional[str] = None,
-    account_index: Optional[int] = None,
-    cascade_hops: Optional[int] = None,
-    reingest_saved_tokens_est: Optional[int] = None,
-    preset: Optional[str] = None,
-    synthetic: bool = False,
-    note: str = "",
-) -> Dict[str, Any]:
-    """Append a Schema v2 bridge_run correlation event atomically to guard_funnel.jsonl."""
-    root = bridge_root if bridge_root is not None else resolve_canonical_bridge_root()
-    telemetry_dir = resolve_telemetry_dir(root)
-    funnel_path = telemetry_dir / "guard_funnel.jsonl"
-    _guard_pytest_prod_telemetry_write(funnel_path)
-    telemetry_dir.mkdir(parents=True, exist_ok=True)
-    now_iso = _utc_now_iso()
-    norm_role = normalize_role_label(role or model)
-    clean_status = sanitize_telemetry_text(str(status or "start").strip().lower()) or "start"
-
-    event: Dict[str, Any] = {
-        "schema_version": 2,
-        "event_id": str(uuid.uuid4()),
-        "ts": now_iso,
-        "ts_utc": now_iso,
-        "date_local": _local_today_str(),
-        "event": "bridge_run",
-        "event_type": "bridge_run",
-        "status": clean_status,
-        "role": norm_role,
-        "model": sanitize_telemetry_text(str(model or "").strip()),
-        "thinking": sanitize_telemetry_text(str(thinking or "").strip()),
-        "task_type": sanitize_telemetry_text(str(task_type or "").strip()),
-        "synthetic": bool(synthetic),
-    }
-    if trigger_id is not None and str(trigger_id).strip():
-        event["trigger_id"] = sanitize_telemetry_text(str(trigger_id).strip())
-    if decision_id is not None and str(decision_id).strip():
-        clean_did = sanitize_telemetry_text(str(decision_id).strip())
-        event["decision_id"] = clean_did
-        event["last_decision_id"] = clean_did
-    if task_id is not None and str(task_id).strip():
-        event["task_id"] = sanitize_telemetry_text(str(task_id).strip())
-    if channel is not None and str(channel).strip():
-        event["channel"] = sanitize_telemetry_text(str(channel).strip())
-    if elapsed_ms is not None:
-        try:
-            event["elapsed_ms"] = max(0, int(elapsed_ms))
-        except (TypeError, ValueError):
-            pass
-    if note and str(note).strip():
-        event["note"] = sanitize_telemetry_text(str(note).strip())
-    if pool is not None and str(pool).strip():
-        event["pool"] = sanitize_telemetry_text(str(pool).strip())
-    if preset is not None and str(preset).strip():
-        event["preset"] = sanitize_telemetry_text(str(preset).strip())
-    for opt_int_key, opt_int_val in (
-        ("local_llm_tokens_est", local_llm_tokens_est),
-        ("account_index", account_index),
-        ("cascade_hops", cascade_hops),
-        ("reingest_saved_tokens_est", reingest_saved_tokens_est),
-    ):
-        if opt_int_val is not None:
-            try:
-                event[opt_int_key] = max(0, int(opt_int_val))
-            except (TypeError, ValueError):
-                pass
-    _attach_slot_telemetry(event, slot_id=slot_id, queue_wait_ms=queue_wait_ms)
-
-    line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
-    lock_path = telemetry_dir / ".guard_funnel.lock"
-    max_bytes = _resolve_funnel_max_bytes()
-    max_archives = _resolve_funnel_max_archives()
-    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+def _append_rec(t_dir: Path, filename: str, ev: dict, extras: dict, *, rotate=False):
+    for k, v in extras.items():
+        if isinstance(v, bool): ev[k] = v
+        elif k in _INT_OPT:
+            if (iv := _to_int(v)) is not None: ev[k] = max(0, iv)
+        elif isinstance(v, int): ev[k] = max(0, v)
+        elif v is not None and str(v).strip(): ev[k] = _stext(v)
+    target = t_dir / filename
+    if _is_pytest_prod(target): raise RuntimeError("Refusing to write production telemetry during pytest; redirect via tmp_path or AGY_BRIDGE_TELEMETRY_DIR")
+    t_dir.mkdir(parents=True, exist_ok=True)
+    line, lfd = json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n", (os.open(str(t_dir / ".guard_funnel.lock"), os.O_CREAT | os.O_RDWR, 0o600) if rotate else None)
     try:
-        try:
-            os.chmod(lock_path, 0o600)
-        except OSError:
-            return sanitized_result
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        try:
-            _rotate_funnel_if_needed(funnel_path, max_bytes, max_archives)
-            with open(funnel_path, "a", encoding="utf-8") as fh:
-                fh.write(line)
-                fh.flush()
-                os.fsync(fh.fileno())
-        finally:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-    finally:
-        os.close(lock_fd)
-    return event
-
-
-def record_event(
-    bridge_root: Path,
-    *,
-    event_type: str,
-    task_id: str,
-    task_type: str = "",
-    repo_name: str = "",
-    channel: str = "",
-    web_model: str = "",
-    thinking_level: str = "",
-    raw_input_bytes: int = 0,
-    raw_input_tokens_est: int = 0,
-    condensed_result_bytes: int = 0,
-    condensed_result_tokens_est: int = 0,
-    latency_s: float = 0.0,
-    status: str = "ok",
-    synthetic: bool = False,
-    note: str = "",
-    trigger_id: Optional[str] = None,
-    decision_id: Optional[str] = None,
-    role: Optional[str] = None,
-    input_scope: str = "",
-    prompt_tokens_est: int = 0,
-    bundle_tokens_est: int = 0,
-    session_hash: Optional[str] = None,
-    offload_id: Optional[str] = None,
-    attempt_id: Optional[str] = None,
-    slot_id: Optional[int] = None,
-    queue_wait_ms: Optional[int] = None,
-    local_llm_tokens_est: Optional[int] = None,
-    pool: Optional[str] = None,
-    account_index: Optional[int] = None,
-    cascade_hops: Optional[int] = None,
-    reingest_saved_tokens_est: Optional[int] = None,
-    preset: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Append an anonymized offload telemetry event atomically to offload_events.jsonl."""
-    telemetry_dir = resolve_telemetry_dir(bridge_root)
-    events_path = telemetry_dir / "offload_events.jsonl"
-    _guard_pytest_prod_telemetry_write(events_path)
-    telemetry_dir.mkdir(parents=True, exist_ok=True)
-
-    raw_bytes = max(0, int(raw_input_bytes))
-    raw_tokens = max(0, int(raw_input_tokens_est))
-    condensed_bytes = max(0, int(condensed_result_bytes))
-    condensed_tokens = max(0, int(condensed_result_tokens_est))
-    prompt_tok = max(0, int(prompt_tokens_est))
-    bundle_tok = max(0, int(bundle_tokens_est))
-    lat_s = round(max(0.0, float(latency_s)), 3)
-    telemetry_mismatch = bool(
-        (raw_bytes > 0 and raw_tokens == 0)
-        or (raw_bytes > 4096 and raw_bytes > max(1, raw_tokens) * 20)
-    )
-
-    compression_ratio = (
-        round(raw_tokens / max(1, condensed_tokens), 2) if condensed_tokens > 0 else 0.0
-    )
-    direct_saved = max(0, raw_tokens - condensed_tokens)
-    canon_web_model, raw_web_model = canonicalize_web_model(web_model)
-    clean_channel = sanitize_telemetry_text(str(channel).strip())
-    clean_pool = sanitize_telemetry_text(str(pool).strip()) if pool is not None else ""
-    cost_eq = _compute_cost_equivalents(
-        direct_saved,
-        raw_input_tokens=raw_tokens,
-        condensed_result_tokens=condensed_tokens,
-        web_model=canon_web_model,
-        channel=clean_channel,
-        pool=clean_pool,
-    )
-
-    event: Dict[str, Any] = {
-        "schema_version": ANALYTICS_VERSION,
-        "ts_utc": _utc_now_iso(),
-        "date_local": _local_today_str(),
-        "event_type": sanitize_telemetry_text(str(event_type).strip()),
-        "task_id": sanitize_telemetry_text(str(task_id).strip()),
-        "task_type": sanitize_telemetry_text(str(task_type).strip()),
-        "repo_name": sanitize_repo_name(repo_name),
-        "channel": clean_channel,
-        "web_model": canon_web_model,
-        "thinking_level": sanitize_telemetry_text(str(thinking_level).strip()),
-        "raw_input_bytes": raw_bytes,
-        "raw_input_tokens_est": raw_tokens,
-        "condensed_result_bytes": condensed_bytes,
-        "condensed_result_tokens_est": condensed_tokens,
-        "compression_ratio": compression_ratio,
-        "direct_tokens_saved_est": direct_saved,
-        "api_equiv_cost_usd": cost_eq["api_equiv_cost_usd"],
-        "hydrogen_equiv_usd_1x": cost_eq["hydrogen_equiv_usd_1x"],
-        "carbon_equiv_usd_1x": cost_eq["carbon_equiv_usd_1x"],
-        "neon_equiv_usd_1x": cost_eq["neon_equiv_usd_1x"],
-        "opus_equiv_usd_1x": cost_eq["opus_equiv_usd_1x"],
-        "latency_s": lat_s,
-        "status": sanitize_telemetry_text(str(status).strip() or "ok"),
-        "synthetic": bool(synthetic),
-        "note": sanitize_telemetry_text(str(note).strip()),
-        "telemetry_mismatch": telemetry_mismatch,
-    }
-    if raw_web_model:
-        event["web_model_raw"] = raw_web_model
-    if input_scope:
-        event["input_scope"] = sanitize_telemetry_text(str(input_scope).strip())
-    if prompt_tok > 0:
-        event["prompt_tokens_est"] = prompt_tok
-    if bundle_tok > 0:
-        event["bundle_tokens_est"] = bundle_tok
-    for field_name, raw_val, env_name in (
-        ("trigger_id", trigger_id, "AGY_BRIDGE_TRIGGER_ID"),
-        ("decision_id", decision_id, "AGY_BRIDGE_DECISION_ID"),
-        ("session_hash", session_hash, "AGY_BRIDGE_SESSION_HASH"),
-        ("offload_id", offload_id, "AGY_BRIDGE_OFFLOAD_ID"),
-        ("attempt_id", attempt_id, "AGY_BRIDGE_ATTEMPT_ID"),
-    ):
-        resolved_val = os.environ.get(env_name) if raw_val is None else raw_val
-        if resolved_val is not None:
-            cleaned_val = sanitize_telemetry_text(str(resolved_val).strip())
-            if cleaned_val:
-                event[field_name] = cleaned_val
-    if role is not None and str(role).strip():
-        event["role"] = normalize_role_label(role)
-    if pool is not None and str(pool).strip():
-        event["pool"] = sanitize_telemetry_text(str(pool).strip())
-    if preset is not None and str(preset).strip():
-        event["preset"] = sanitize_telemetry_text(str(preset).strip())
-    for opt_int_key, opt_int_val in (
-        ("local_llm_tokens_est", local_llm_tokens_est),
-        ("account_index", account_index),
-        ("cascade_hops", cascade_hops),
-        ("reingest_saved_tokens_est", reingest_saved_tokens_est),
-    ):
-        if opt_int_val is not None:
-            try:
-                event[opt_int_key] = max(0, int(opt_int_val))
-            except (TypeError, ValueError):
-                pass
-    _attach_slot_telemetry(event, slot_id=slot_id, queue_wait_ms=queue_wait_ms)
-
-    line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
-    with open(events_path, "a", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
+        if lfd is not None:
+            try: os.chmod(t_dir / ".guard_funnel.lock", 0o600)
+            except OSError: return ev
+            if fcntl: fcntl.flock(lfd, fcntl.LOCK_EX)
+            _rotate_funnel_if_needed(target, _resolve_funnel_max_bytes(), _resolve_funnel_max_archives())
+        with open(target, "a", encoding="utf-8") as fh:
+            if lfd is None and fcntl: fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             fh.write(line)
             fh.flush()
             os.fsync(fh.fileno())
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            if lfd is None and fcntl: fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        if lfd is not None:
+            if fcntl: fcntl.flock(lfd, fcntl.LOCK_UN)
+            os.close(lfd)
+    return ev
 
-    return event
+def record_bridge_run_event(bridge_root: Optional[Path] = None, *, status: str, role: str = "", model: str = "", thinking: str = "", task_type: str = "", task_id: Optional[str] = None, channel: Optional[str] = None, trigger_id: Optional[str] = None, decision_id: Optional[str] = None, elapsed_ms: Optional[int] = None, slot_id: Optional[int] = None, queue_wait_ms: Optional[int] = None, local_llm_tokens_est: Optional[int] = None, pool: Optional[str] = None, account_index: Optional[int] = None, cascade_hops: Optional[int] = None, reingest_saved_tokens_est: Optional[int] = None, preset: Optional[str] = None, caller_kind: Optional[str] = None, root_session_hash: Optional[str] = None, worker_session_hash: Optional[str] = None, synthetic: bool = False, note: str = "") -> Dict[str, Any]:
+    """Append a Schema v2 bridge_run correlation event atomically to guard_funnel.jsonl."""
+    kw = locals()
+    t_dir, now_iso = resolve_telemetry_dir(bridge_root if bridge_root is not None else resolve_canonical_bridge_root()), _utc_now_iso()
+    ev = {"schema_version": 2, "event_id": uuid4_str(), "ts": now_iso, "ts_utc": now_iso, "date_local": _local_today_str(), "event": "bridge_run", "event_type": "bridge_run", "status": _stext(status or "start").lower() or "start", "role": normalize_role_label(role or model), "model": _stext(model), "thinking": _stext(thinking), "task_type": _stext(task_type), "synthetic": bool(synthetic)}
+    return _append_rec(t_dir, "guard_funnel.jsonl", ev, {**{k: kw[k] for k in _BR_OPT}, "last_decision_id": decision_id}, rotate=True)
 
+def record_event(bridge_root: Path, *, event_type: str, task_id: str, task_type: str = "", repo_name: str = "", channel: str = "", web_model: str = "", thinking_level: str = "", raw_input_bytes: int = 0, raw_input_tokens_est: int = 0, condensed_result_bytes: int = 0, condensed_result_tokens_est: int = 0, latency_s: float = 0.0, status: str = "ok", synthetic: bool = False, note: str = "", trigger_id: Optional[str] = None, decision_id: Optional[str] = None, role: Optional[str] = None, input_scope: str = "", prompt_tokens_est: int = 0, bundle_tokens_est: int = 0, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, slot_id: Optional[int] = None, queue_wait_ms: Optional[int] = None, local_llm_tokens_est: Optional[int] = None, pool: Optional[str] = None, account_index: Optional[int] = None, cascade_hops: Optional[int] = None, reingest_saved_tokens_est: Optional[int] = None, preset: Optional[str] = None, caller_kind: Optional[str] = None, root_session_hash: Optional[str] = None, worker_session_hash: Optional[str] = None, digest_cache_hit: Optional[bool] = None, coalesced_waiter: Optional[bool] = None, via_uds_cli: Optional[bool] = None) -> Dict[str, Any]:
+    """Append an anonymized offload telemetry event atomically to offload_events.jsonl."""
+    kw = locals()
+    rb, rt, cb, ct = max(0, int(raw_input_bytes)), max(0, int(raw_input_tokens_est)), max(0, int(condensed_result_bytes)), max(0, int(condensed_result_tokens_est))
+    dsav, (cm, rm), c_ch = max(0, rt - ct), canonicalize_web_model(web_model), _stext(channel)
+    ev = {"schema_version": ANALYTICS_VERSION, "ts_utc": _utc_now_iso(), "date_local": _local_today_str(), "event_type": _stext(event_type), "task_id": _stext(task_id), "task_type": _stext(task_type), "repo_name": sanitize_repo_name(repo_name), "channel": c_ch, "web_model": cm, "thinking_level": _stext(thinking_level), "raw_input_bytes": rb, "raw_input_tokens_est": rt, "condensed_result_bytes": cb, "condensed_result_tokens_est": ct, "compression_ratio": round(rt / max(1, ct), 2) if ct > 0 else 0.0, "direct_tokens_saved_est": dsav, **_compute_cost(dsav, raw_in=rt, cond_out=ct, wm=cm, ch=c_ch, pool=_stext(pool)), "latency_s": round(max(0.0, float(latency_s)), 3), "status": _stext(status or "ok") or "ok", "synthetic": bool(synthetic), "note": _stext(note), "telemetry_mismatch": bool((rb > 0 and rt == 0) or (rb > 4096 and rb > max(1, rt) * 20))}
+    if rm: ev["web_model_raw"] = rm
+    if role is not None and str(role).strip(): ev["role"] = normalize_role_label(role)
+    ex = {"input_scope": input_scope or None, "prompt_tokens_est": prompt_tokens_est or None, "bundle_tokens_est": bundle_tokens_est or None, **{k: kw[k] for k in _EV_OPT}, **{k: os.environ.get(f"AGY_BRIDGE_{k.upper()}") if kw[k] is None else kw[k] for k in ("trigger_id", "decision_id", "session_hash", "offload_id", "attempt_id")}}
+    return _append_rec(resolve_telemetry_dir(bridge_root), "offload_events.jsonl", ev, ex)
 
 record_offload_event = record_event
 
-
-def _parse_int_cell(cell: str) -> int:
-    cleaned = cell.replace("*", "").replace(",", "").strip()
-    m = re.search(r"-?\d+", cleaned)
-    return int(m.group(0)) if m else 0
-
-
-def _parse_float_cell(cell: str) -> float:
-    cleaned = cell.replace("*", "").replace(",", "").replace("$", "").replace("%", "").strip()
-    m = re.search(r"-?\d+(?:\.\d+)?", cleaned)
-    return float(m.group(0)) if m else 0.0
-
-
-def _parse_scaled_tokens(cell: str) -> int:
-    cleaned = cell.replace("*", "").replace(",", "").strip().upper()
-    m = re.search(r"(-?\d+(?:\.\d+)?)\s*([KMB]?)", cleaned)
-    if not m:
-        return 0
-    val = float(m.group(1))
-    unit = m.group(2)
-    scale = {"": 1.0, "K": 1_000.0, "M": 1_000_000.0, "B": 1_000_000_000.0}.get(unit, 1.0)
-    return int(round(val * scale))
-
-
-def _parse_cache_drop_cell(cell: str) -> Tuple[int, float, int]:
-    """Parse cell like '**190 (2.6%) / 冷233**' -> (mid_zero, mid_rate_pct, cold_zero)."""
-    cleaned = cell.replace("*", "").replace(",", "").strip()
-    m = re.search(
-        r"(\d+)\s*\(\s*([\d.]+)%\s*\)\s*/\s*[^\d]*(\d+)",
-        cleaned,
-    )
-    if m:
-        return int(m.group(1)), float(m.group(2)), int(m.group(3))
-    nums = re.findall(r"\d+(?:\.\d+)?", cleaned)
-    mid_zero = int(float(nums[0])) if len(nums) >= 1 else 0
-    mid_rate = float(nums[1]) if len(nums) >= 2 else 0.0
-    cold_zero = int(float(nums[2])) if len(nums) >= 3 else 0
-    return mid_zero, mid_rate, cold_zero
-
+def _pnum(cell, as_f=False):
+    m = re.search(r"-?\d+(?:\.\d+)?" if as_f else r"-?\d+", cell.replace("*", "").replace(",", "").replace("$", "").replace("%", "").strip())
+    return (float(m.group(0)) if as_f else int(m.group(0))) if m else (0.0 if as_f else 0)
 
 def parse_usage_by_day_markdown(md_path: Path) -> List[Dict[str, Any]]:
-    """Parse daily subtotal rows ('当日小计') from usage_stats_by_day_latest.md."""
-    if not md_path.is_file():
-        return []
-    text = md_path.read_text(encoding="utf-8", errors="replace")
-    rows: List[Dict[str, Any]] = []
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line.startswith("|") or _SUBTOTAL_MARKER not in line:
-            continue
-        cells = [c.strip() for c in line.strip("|").split("|")]
-        if len(cells) < 10:
-            continue
-        date_str = cells[0].replace("*", "").strip()
-        if not _DATE_RE.match(date_str):
-            continue
-        steps = _parse_int_cell(cells[2])
-        mid_zero_steps, mid_zero_rate_pct, cold_zero_steps = _parse_cache_drop_cell(cells[3])
-        avg_input_per_step = _parse_scaled_tokens(cells[4])
-        cache_read_tokens = _parse_int_cell(cells[5])
-        uncached_input_tokens = _parse_int_cell(cells[6])
-        output_tokens = _parse_int_cell(cells[7])
-        cache_hit_rate_pct = _parse_float_cell(cells[8])
-        est_cost_usd = round(_parse_float_cell(cells[9]), 2)
-        total_input_tokens = cache_read_tokens + uncached_input_tokens
-        if avg_input_per_step <= 0 and steps > 0 and total_input_tokens > 0:
-            avg_input_per_step = int(round(total_input_tokens / steps))
-        rows.append(
-            {
-                "date": date_str,
-                "steps": steps,
-                "mid_zero_steps": mid_zero_steps,
-                "mid_zero_rate_pct": round(mid_zero_rate_pct, 2),
-                "cold_zero_steps": cold_zero_steps,
-                "avg_input_per_step": avg_input_per_step,
-                "cache_read_tokens": cache_read_tokens,
-                "uncached_input_tokens": uncached_input_tokens,
-                "total_input_tokens": total_input_tokens,
-                "output_tokens": output_tokens,
-                "cache_hit_rate_pct": round(cache_hit_rate_pct, 2),
-                "est_cost_usd": est_cost_usd,
-            }
-        )
-    by_date: Dict[str, Dict[str, Any]] = {r["date"]: r for r in rows}
-    return [by_date[d] for d in sorted(by_date.keys())]
+    """Parse daily subtotal rows from usage_stats_by_day_latest.md."""
+    if (sig := _stat_sig(md_path)) is None: return []
+    if (hit := _CACHES["md"].get(str(md_path))) is not None and hit[0] == sig: return [dict(r) for r in hit[1]]
+    by_date = {}
+    for line in md_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not (s := line.strip()).startswith("|") or "当日小计" not in s or len(cells := [c.strip() for c in s.strip("|").split("|")]) < 10 or not _DATE_RE.match(dstr := cells[0].replace("*", "").strip()): continue
+        steps, cd = int(_pnum(cells[2])), cells[3].replace("*", "").replace(",", "").strip()
+        m, nums = re.search(r"(\d+)\s*\(\s*([\d.]+)%\s*\)\s*/\s*[^\d]*(\d+)", cd), re.findall(r"\d+(?:\.\d+)?", cd)
+        mz, mp, cz = (int(m.group(1)), float(m.group(2)), int(m.group(3))) if m else (int(float(nums[0])) if nums else 0, float(nums[1]) if len(nums) > 1 else 0.0, int(float(nums[2])) if len(nums) > 2 else 0)
+        ms = re.search(r"(-?\d+(?:\.\d+)?)\s*([KMB]?)", cells[4].replace("*", "").replace(",", "").strip().upper())
+        avg_in, (cr, unc, out_t) = (int(round(float(ms.group(1)) * {"": 1.0, "K": 1e3, "M": 1e6, "B": 1e9}.get(ms.group(2), 1.0))) if ms else 0), (int(_pnum(c)) for c in cells[5:8])
+        tot_in = cr + unc
+        by_date[dstr] = {"date": dstr, "steps": steps, "mid_zero_steps": mz, "mid_zero_rate_pct": round(mp, 2), "cold_zero_steps": cz, "avg_input_per_step": avg_in if (avg_in > 0 or steps <= 0 or tot_in <= 0) else int(round(tot_in / steps)), "cache_read_tokens": cr, "uncached_input_tokens": unc, "total_input_tokens": tot_in, "output_tokens": out_t, "cache_hit_rate_pct": round(float(_pnum(cells[8], True)), 2), "est_cost_usd": round(float(_pnum(cells[9], True)), 2)}
+    rows = [by_date[d] for d in sorted(by_date)]
+    _cset("md", str(md_path), (sig, rows), 16)
+    return [dict(r) for r in rows]
 
+def _extract_usage_summary(usage_data):
+    gen_at, src = _s(usage_data, "generated_at"), (usage_data.get("summary") if isinstance(usage_data.get("summary"), dict) else {})
+    bdate = gen_at[:10] if len(gen_at) >= 10 and _DATE_RE.match(gen_at[:10]) else _local_today_str()
+    sm = {k: _gi(src, k) for k in ("steps", "avg_input_per_step", "total_input_tokens", "uncached_input_tokens", "cache_read_tokens", "output_tokens", "cold_zero_steps", "mid_zero_steps")}
+    if sm["total_input_tokens"] <= 0: sm["total_input_tokens"] = sm["uncached_input_tokens"] + sm["cache_read_tokens"]
+    if not sm["avg_input_per_step"] and sm["steps"] > 0: sm["avg_input_per_step"] = int(round(sm["total_input_tokens"] / sm["steps"]))
+    sm["mid_zero_input_tokens"] = int(src.get("mid_zero_input_tokens") or src.get("mid_zero_uncached_tokens") or 0)
+    for rk, nd in (("cache_hit_rate_pct", 2), ("mid_zero_rate_pct", 2), ("est_cost_usd", 4), ("cache_drop_waste_usd", 4)): sm[rk] = round(float(src.get(rk) or 0.0), nd)
+    models = [{"model": mn, **{k: _gi(r, k) for k in ("steps", "avg_input_per_step", "total_input_tokens")}, **{k: round(float(r.get(k) or 0.0), nd) for k, nd in (("cache_hit_rate_pct", 2), ("est_cost_usd", 4), ("cache_drop_waste_usd", 4))}} for r in (usage_data.get("rows") or []) if isinstance(r, dict) and (mn := _stext(r.get("model")))]
+    return gen_at, bdate, sm, models
 
-def _extract_usage_summary(usage_data: Dict[str, Any]) -> Tuple[str, str, Dict[str, Any], List[Dict[str, Any]]]:
-    """Extract anonymized summary and model rows from usage_stats_latest.json."""
-    generated_at = str(usage_data.get("generated_at") or "").strip()
-    baseline_date = generated_at[:10] if len(generated_at) >= 10 and _DATE_RE.match(generated_at[:10]) else _local_today_str()
-    raw_summary = usage_data.get("summary")
-    summary_src = raw_summary if isinstance(raw_summary, dict) else {}
+def _agg_daily_rows(rows):
+    s = {k: sum(_gi(r, k) for r in rows) for k in ("steps", "cache_read_tokens", "uncached_input_tokens", "output_tokens", "mid_zero_steps", "cold_zero_steps")}
+    dc, steps, cr, unc, out = len(rows), s["steps"], s["cache_read_tokens"], s["uncached_input_tokens"], s["output_tokens"]
+    tot_in, cost, tot_new = sum(int(r.get("total_input_tokens") or (_gi(r, "cache_read_tokens") + _gi(r, "uncached_input_tokens"))) for r in rows), round(sum(float(r.get("est_cost_usd") or 0.0) for r in rows), 2), unc + out
+    _r = lambda n, d=1: round(n / steps, d) if steps > 0 else None
+    return {"days_count": dc, "dates": [str(r.get("date") or "") for r in rows], "total_steps": steps, "avg_daily_steps": round(steps / dc, 1) if dc > 0 else None, "total_input_tokens": tot_in, "total_cache_read_tokens": cr, "total_uncached_input_tokens": unc, "total_output_tokens": out, "total_new_tokens": tot_new, "new_tokens_per_1k_steps": _r(1e3 * tot_new), "uncached_per_1k_steps": _r(1e3 * unc), "output_per_1k_steps": _r(1e3 * out), "avg_input_per_step": _r(tot_in), "cache_hit_rate_pct": round(100.0 * cr / tot_in, 2) if tot_in > 0 else None, "total_cost_usd": cost, "avg_daily_cost_usd": round(cost / dc, 2) if dc > 0 else None, "total_mid_zero_steps": s["mid_zero_steps"], "total_cold_zero_steps": s["cold_zero_steps"], "mid_zero_rate_pct": _r(100.0 * s["mid_zero_steps"], 2)}
 
-    steps = int(summary_src.get("steps") or 0)
-    total_input = int(summary_src.get("total_input_tokens") or 0)
-    uncached_input = int(summary_src.get("uncached_input_tokens") or 0)
-    cache_read = int(summary_src.get("cache_read_tokens") or 0)
-    if total_input <= 0 and (uncached_input > 0 or cache_read > 0):
-        total_input = uncached_input + cache_read
-    avg_input = int(summary_src.get("avg_input_per_step") or (round(total_input / steps) if steps > 0 else 0))
+def _build_baseline(json_p: Path, md_p: Path, *, frozen_at_utc, use_cache=True):
+    ud = (_read_json_cached(json_p) if use_cache else _read_json_dict_safe(json_p)) or {}
+    gen_at, b_date, sm, models = _extract_usage_summary(ud)
+    daily = parse_usage_by_day_markdown(md_p)
+    if not gen_at and daily: b_date = daily[-1]["date"]
+    if sm["steps"] == 0 and daily:
+        agg = _agg_daily_rows(daily)
+        sm.update({sk: agg[ak] or 0 for sk, ak in (("steps", "total_steps"), ("total_input_tokens", "total_input_tokens"), ("uncached_input_tokens", "total_uncached_input_tokens"), ("cache_read_tokens", "total_cache_read_tokens"), ("output_tokens", "total_output_tokens"), ("cold_zero_steps", "total_cold_zero_steps"), ("mid_zero_steps", "total_mid_zero_steps"), ("cache_hit_rate_pct", "cache_hit_rate_pct"), ("mid_zero_rate_pct", "mid_zero_rate_pct"))})
+        sm["avg_input_per_step"], sm["est_cost_usd"] = int(round(agg["avg_input_per_step"] or 0)), round(agg["total_cost_usd"], 4)
+    return {"schema_version": ANALYTICS_VERSION, "frozen_at_utc": frozen_at_utc, "baseline_date": b_date, "generated_at": sanitize_telemetry_text(gen_at), "timezone": _stext(ud.get("timezone") or "UTC+08:00"), "days_filter": int(ud.get("days_filter") or len(daily) or 14), "scanned_files": _gi(ud, "scanned_files"), "active_sessions": _gi(ud, "active_sessions"), "summary": sm, "models_summary": models, "daily_totals": daily, "daily_count": len(daily)}
 
-    summary: Dict[str, Any] = {
-        "steps": steps,
-        "avg_input_per_step": avg_input,
-        "total_input_tokens": total_input,
-        "uncached_input_tokens": uncached_input,
-        "cache_read_tokens": cache_read,
-        "output_tokens": int(summary_src.get("output_tokens") or 0),
-        "cache_hit_rate_pct": round(float(summary_src.get("cache_hit_rate_pct") or 0.0), 2),
-        "est_cost_usd": round(float(summary_src.get("est_cost_usd") or 0.0), 4),
-        "cache_drop_waste_usd": round(float(summary_src.get("cache_drop_waste_usd") or 0.0), 4),
-        "cold_zero_steps": int(summary_src.get("cold_zero_steps") or 0),
-        "mid_zero_steps": int(summary_src.get("mid_zero_steps") or 0),
-        "mid_zero_rate_pct": round(float(summary_src.get("mid_zero_rate_pct") or 0.0), 2),
-    }
-
-    models_summary: List[Dict[str, Any]] = []
-    for row in usage_data.get("rows") or []:
-        if not isinstance(row, dict):
-            continue
-        model_name = sanitize_telemetry_text(str(row.get("model") or "").strip())
-        if not model_name:
-            continue
-        models_summary.append(
-            {
-                "model": model_name,
-                "steps": int(row.get("steps") or 0),
-                "avg_input_per_step": int(row.get("avg_input_per_step") or 0),
-                "total_input_tokens": int(row.get("total_input_tokens") or 0),
-                "cache_hit_rate_pct": round(float(row.get("cache_hit_rate_pct") or 0.0), 2),
-                "est_cost_usd": round(float(row.get("est_cost_usd") or 0.0), 4),
-                "cache_drop_waste_usd": round(float(row.get("cache_drop_waste_usd") or 0.0), 4),
-            }
-        )
-
-    return generated_at, baseline_date, summary, models_summary
-
-
-def _resolve_usage_paths(
-    usage_json_path: Optional[Path],
-    usage_by_day_md_path: Optional[Path],
-) -> Tuple[Path, Path]:
-    json_p = (
-        Path(usage_json_path).expanduser()
-        if usage_json_path is not None
-        else DEFAULT_USAGE_JSON_PATH.expanduser()
-    )
-    md_p = (
-        Path(usage_by_day_md_path).expanduser()
-        if usage_by_day_md_path is not None
-        else DEFAULT_USAGE_BY_DAY_MD_PATH.expanduser()
-    )
-    return json_p, md_p
-
-
-def freeze_baseline(
-    telemetry_dir: Path,
-    *,
-    usage_json_path: Optional[Path] = None,
-    usage_by_day_md_path: Optional[Path] = None,
-    force: bool = False,
-) -> Dict[str, Any]:
+def freeze_baseline(telemetry_dir: Path, *, usage_json_path: Optional[Path] = None, usage_by_day_md_path: Optional[Path] = None, force: bool = False) -> Dict[str, Any]:
     """Freeze anonymized pre-bridge AGY usage baseline into baseline_before_bridge.json."""
     t_dir = Path(telemetry_dir).expanduser().resolve()
     t_dir.mkdir(parents=True, exist_ok=True)
-    baseline_path = t_dir / "baseline_before_bridge.json"
-
-    if baseline_path.is_file() and not force:
-        with open(baseline_path, "r", encoding="utf-8") as fh:
-            existing = json.load(fh)
-        if isinstance(existing, dict):
-            return _sanitize_obj(existing)
-
-    json_p, md_p = _resolve_usage_paths(usage_json_path, usage_by_day_md_path)
-
-    usage_data: Dict[str, Any] = {}
-    if json_p.is_file():
-        with open(json_p, "r", encoding="utf-8") as fh:
-            loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                usage_data = loaded
-
-    generated_at, baseline_date, summary, models_summary = _extract_usage_summary(usage_data)
-    daily_totals = parse_usage_by_day_markdown(md_p)
-    if not generated_at and daily_totals:
-        baseline_date = daily_totals[-1]["date"]
-
-    # If summary wasn't populated from JSON, derive it from daily_totals
-    if summary["steps"] == 0 and daily_totals:
-        agg = _aggregate_daily_rows(daily_totals)
-        summary.update(
-            {
-                "steps": agg["total_steps"],
-                "avg_input_per_step": int(round(agg["avg_input_per_step"] or 0)),
-                "total_input_tokens": agg["total_input_tokens"],
-                "uncached_input_tokens": agg["total_uncached_input_tokens"],
-                "cache_read_tokens": agg["total_cache_read_tokens"],
-                "output_tokens": agg["total_output_tokens"],
-                "cache_hit_rate_pct": agg["cache_hit_rate_pct"] or 0.0,
-                "est_cost_usd": round(agg["total_cost_usd"], 4),
-                "cold_zero_steps": agg["total_cold_zero_steps"],
-                "mid_zero_steps": agg["total_mid_zero_steps"],
-                "mid_zero_rate_pct": agg["mid_zero_rate_pct"] or 0.0,
-            }
-        )
-
-    baseline: Dict[str, Any] = {
-        "schema_version": ANALYTICS_VERSION,
-        "frozen_at_utc": _utc_now_iso(),
-        "baseline_date": baseline_date,
-        "generated_at": sanitize_telemetry_text(generated_at),
-        "timezone": sanitize_telemetry_text(str(usage_data.get("timezone") or "UTC+08:00")),
-        "days_filter": int(usage_data.get("days_filter") or len(daily_totals) or 14),
-        "scanned_files": int(usage_data.get("scanned_files") or 0),
-        "active_sessions": int(usage_data.get("active_sessions") or 0),
-        "summary": summary,
-        "models_summary": models_summary,
-        "daily_totals": daily_totals,
-        "daily_count": len(daily_totals),
-    }
-    baseline = _sanitize_obj(baseline)
-    _atomic_write_json(baseline_path, baseline)
+    b_path = t_dir / "baseline_before_bridge.json"
+    if not force and (ex := _read_json_cached(b_path, sanitize=True)) is not None: return dict(ex)
+    jp, mp = (Path(usage_json_path).expanduser() if usage_json_path is not None else DEFAULT_USAGE_JSON_PATH.expanduser()), (Path(usage_by_day_md_path).expanduser() if usage_by_day_md_path is not None else DEFAULT_USAGE_BY_DAY_MD_PATH.expanduser())
+    baseline = _build_baseline(jp, mp, frozen_at_utc=_utc_now_iso(), use_cache=False)
+    _atomic_write_json(b_path, baseline)
     return baseline
 
+def _read_events(events_path: Path):
+    if (st_sig := _stat_sig(events_path)) is None: return []
+    sig = (st_sig, _stat_sig(events_path.parent / "tombstones.json"))
+    if (cached := _CACHES["ev"].get(str(events_path))) is not None and cached[0] == sig: return list(cached[1])
+    tombstones = set(_DEFAULT_TOMBSTONES)
+    if (loaded := _read_json_dict_safe(events_path.parent / "tombstones.json")) and isinstance(loaded.get("synthetic_task_ids"), list):
+        tombstones.update(tid for item in loaded["synthetic_task_ids"] if (tid := _stext(item)))
+    events = []
+    with open(events_path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            if not raw_line.strip(): continue
+            with contextlib.suppress(json.JSONDecodeError):
+                if isinstance(item := json.loads(raw_line), dict):
+                    san = _sanitize_obj(item) if _needs_line_sanitize(raw_line) else item
+                    if _s(san, "task_id") in tombstones: san = {**san, "synthetic": True, "synthetic_tombstoned": True}
+                    events.append(san)
+    return list(_cset("ev", str(events_path), (sig, events), 8)[1])
 
-_DEFAULT_TOMBSTONE_TASK_IDS: Set[str] = {"handoff_conv-test-1234"}
-
-
-def _load_telemetry_tombstones(telemetry_dir: Path) -> Set[str]:
-    """Load built-in and sidecar tombstones.json synthetic task_id exclusions."""
-    tombstones: Set[str] = set(_DEFAULT_TOMBSTONE_TASK_IDS)
-    tomb_path = Path(telemetry_dir) / "tombstones.json"
-    if not tomb_path.is_file():
-        return tombstones
-    try:
-        loaded = json.loads(tomb_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return tombstones
-    if isinstance(loaded, dict):
-        raw_ids = loaded.get("synthetic_task_ids")
-        if isinstance(raw_ids, list):
-            for item in raw_ids:
-                tid = sanitize_telemetry_text(str(item or "").strip())
-                if tid:
-                    tombstones.add(tid)
-    return tombstones
-
-
-_EVENTS_READ_CACHE: Dict[str, Tuple[Tuple[int, int, int, int], List[Dict[str, Any]]]] = {}
-_EVENTS_CACHE_MAX_ENTRIES = 8
-
-
-def _read_events(events_path: Path) -> List[Dict[str, Any]]:
-    try:
-        st = events_path.stat()
-    except OSError:
-        return []
-    tomb_path = events_path.parent / "synthetic_tombstones.json"
-    try:
-        tomb_mtime = tomb_path.stat().st_mtime_ns
-    except OSError:
-        tomb_mtime = 0
-    sig = (st.st_ino, st.st_size, st.st_mtime_ns, tomb_mtime)
-    cache_key = str(events_path)
-    cached = _EVENTS_READ_CACHE.get(cache_key)
-    if cached is not None and cached[0] == sig:
-        return list(cached[1])
-    tombstones = _load_telemetry_tombstones(events_path.parent)
-    events: List[Dict[str, Any]] = []
-    for item in _iter_jsonl_stream(events_path):
-        sanitized = _sanitize_obj(item)
-        tid = str(sanitized.get("task_id") or "").strip()
-        if tid and tid in tombstones:
-            sanitized = dict(sanitized)
-            sanitized["synthetic"] = True
-            sanitized["synthetic_tombstoned"] = True
-        events.append(sanitized)
-    if len(_EVENTS_READ_CACHE) >= _EVENTS_CACHE_MAX_ENTRIES:
-        _EVENTS_READ_CACHE.clear()
-    _EVENTS_READ_CACHE[cache_key] = (sig, events)
-    return list(events)
-
-
-def _aggregate_daily_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    days_count = len(rows)
-    total_steps = sum(int(r.get("steps") or 0) for r in rows)
-    total_cache_read = sum(int(r.get("cache_read_tokens") or 0) for r in rows)
-    total_uncached = sum(int(r.get("uncached_input_tokens") or 0) for r in rows)
-    total_input = sum(
-        int(r.get("total_input_tokens") or (int(r.get("cache_read_tokens") or 0) + int(r.get("uncached_input_tokens") or 0)))
-        for r in rows
-    )
-    total_output = sum(int(r.get("output_tokens") or 0) for r in rows)
-    total_cost = round(sum(float(r.get("est_cost_usd") or 0.0) for r in rows), 2)
-    total_mid_zero = sum(int(r.get("mid_zero_steps") or 0) for r in rows)
-    total_cold_zero = sum(int(r.get("cold_zero_steps") or 0) for r in rows)
-
-    total_new_tokens = total_uncached + total_output
-    avg_input = round(total_input / total_steps, 1) if total_steps > 0 else None
-    new_tokens_per_1k_steps = round(1000.0 * total_new_tokens / total_steps, 1) if total_steps > 0 else None
-    uncached_per_1k_steps = round(1000.0 * total_uncached / total_steps, 1) if total_steps > 0 else None
-    output_per_1k_steps = round(1000.0 * total_output / total_steps, 1) if total_steps > 0 else None
-    avg_daily_cost = round(total_cost / days_count, 2) if days_count > 0 else None
-    avg_daily_steps = round(total_steps / days_count, 1) if days_count > 0 else None
-    cache_hit = round(100.0 * total_cache_read / total_input, 2) if total_input > 0 else None
-    mid_zero_rate = round(100.0 * total_mid_zero / total_steps, 2) if total_steps > 0 else None
-
-    return {
-        "days_count": days_count,
-        "dates": [str(r.get("date") or "") for r in rows],
-        "total_steps": total_steps,
-        "avg_daily_steps": avg_daily_steps,
-        "total_input_tokens": total_input,
-        "total_cache_read_tokens": total_cache_read,
-        "total_uncached_input_tokens": total_uncached,
-        "total_output_tokens": total_output,
-        "total_new_tokens": total_new_tokens,
-        "new_tokens_per_1k_steps": new_tokens_per_1k_steps,
-        "uncached_per_1k_steps": uncached_per_1k_steps,
-        "output_per_1k_steps": output_per_1k_steps,
-        "avg_input_per_step": avg_input,
-        "cache_hit_rate_pct": cache_hit,
-        "total_cost_usd": total_cost,
-        "avg_daily_cost_usd": avg_daily_cost,
-        "total_mid_zero_steps": total_mid_zero,
-        "total_cold_zero_steps": total_cold_zero,
-        "mid_zero_rate_pct": mid_zero_rate,
-    }
-
-
-def _deduplicate_task_events(
-    events: Sequence[Dict[str, Any]],
-    *,
-    include_uncollected: bool = False,
-) -> Tuple[List[Dict[str, Any]], int]:
-    """Consolidate multi-stage events (pack->relay->submit->collect) per task_id.
-
-    Prevents double-counting token savings when multiple lifecycle stages emit
-    events for the same task_id.
-    """
-    grouped: Dict[str, List[Dict[str, Any]]] = {}
-    anonymous_idx = 0
-    for ev in events:
-        tid = str(ev.get("task_id") or "").strip()
-        if not tid:
-            anonymous_idx += 1
-            tid = f"__anon_{anonymous_idx}"
-        grouped.setdefault(tid, []).append(ev)
-
-    consolidated: List[Dict[str, Any]] = []
-    pending_pack_only = 0
-    pricing_rates = load_pricing_rates()
-    for tid, group in grouped.items():
-        # Sort by stage priority then timestamp so higher lifecycle stage wins metadata.
-        sorted_group = sorted(
-            group,
-            key=lambda e: (
-                _LIFECYCLE_STAGE_PRIORITY.get(str(e.get("event_type") or "").lower(), 0),
-                str(e.get("ts_utc") or ""),
-            ),
-        )
-        best = sorted_group[-1]
-
-        # Pair raw_bytes & raw_tokens from the stage with consistent/largest valid input scope
-        # rather than taking disconnected maxes across stages.
-        def _raw_pair_key(e: Dict[str, Any]) -> Tuple[int, int, int, int]:
-            rb = int(e.get("raw_input_bytes") or 0)
-            rt = int(e.get("raw_input_tokens_est") or 0)
-            consistent = 1 if (rt > 0 and (rb == 0 or rb <= rt * 20)) else 0
-            st_prio = _LIFECYCLE_STAGE_PRIORITY.get(str(e.get("event_type") or "").lower(), 0)
-            return (consistent, rt, st_prio, rb)
-
-        raw_ev = max(group, key=_raw_pair_key)
-        raw_bytes = int(raw_ev.get("raw_input_bytes") or 0)
-        raw_tokens = int(raw_ev.get("raw_input_tokens_est") or 0)
-        telemetry_mismatch = bool(
-            (raw_bytes > 0 and raw_tokens == 0)
-            or (raw_bytes > 4096 and raw_bytes > max(1, raw_tokens) * 20)
-        )
-        prompt_tok = int(raw_ev.get("prompt_tokens_est") or 0)
-        bundle_tok = int(raw_ev.get("bundle_tokens_est") or 0)
-        input_scope = str(raw_ev.get("input_scope") or "").strip()
-        best_note = str(best.get("note") or raw_ev.get("note") or "").strip()
-
-        # Prefer latest non-zero condensed result from highest stage
-        condensed_bytes = 0
-        condensed_tokens = 0
-        for e in sorted_group:
-            cb = int(e.get("condensed_result_bytes") or 0)
-            ct = int(e.get("condensed_result_tokens_est") or 0)
-            if cb > 0:
-                condensed_bytes = cb
-            if ct > 0:
-                condensed_tokens = ct
-
-        channel = ""
-        web_model = ""
-        thinking_level = ""
-        task_type = ""
-        repo_name = ""
-        date_local = ""
-        latency_s = 0.0
-        pool_val = ""
-        preset_val = ""
-        account_idx_val: Optional[int] = None
-        cascade_hops_val = 0
-        reingest_saved_val = 0
-        local_llm_tok_val = 0
-        generic_channels = ("", "manual", "pack", "unspecified")
-        for e in sorted_group:
-            ch_val = str(e.get("channel") or "").strip()
-            if ch_val and (not channel or channel in generic_channels or ch_val not in generic_channels):
-                channel = ch_val
-            if e.get("web_model"):
-                web_model = str(e["web_model"])
-            if e.get("thinking_level"):
-                thinking_level = str(e["thinking_level"])
-            if e.get("task_type"):
-                task_type = str(e["task_type"])
-            if e.get("repo_name"):
-                repo_name = sanitize_repo_name(str(e["repo_name"]))
-            if e.get("date_local"):
-                date_local = str(e["date_local"])
-            lat = float(e.get("latency_s") or 0.0)
-            if lat > 0.0:
-                latency_s = lat
-            if e.get("pool"):
-                pool_val = str(e["pool"]).strip()
-            if e.get("preset"):
-                preset_val = str(e["preset"]).strip()
-            if e.get("account_index") is not None:
-                try:
-                    account_idx_val = int(e["account_index"])
-                except (TypeError, ValueError):
-                    pass
-            if e.get("cascade_hops") is not None:
-                try:
-                    cascade_hops_val = max(cascade_hops_val, int(e["cascade_hops"]))
-                except (TypeError, ValueError):
-                    pass
-            if e.get("reingest_saved_tokens_est") is not None:
-                try:
-                    reingest_saved_val = max(reingest_saved_val, int(e["reingest_saved_tokens_est"]))
-                except (TypeError, ValueError):
-                    pass
-            if e.get("local_llm_tokens_est") is not None:
-                try:
-                    local_llm_tok_val = max(local_llm_tok_val, int(e["local_llm_tokens_est"]))
-                except (TypeError, ValueError):
-                    pass
-
-        event_types_seen = {str(e.get("event_type") or "").lower() for e in group}
-        status = str(best.get("status") or "ok")
-        if include_uncollected:
-            has_realized_stage = (
-                bool(event_types_seen & {"collect", "submit", "relay"})
-                or condensed_tokens > 0
-            )
-        else:
-            has_realized_stage = "collect" in event_types_seen
-        is_realized = status == "ok" and has_realized_stage
-        if not is_realized:
-            pending_pack_only += 1
+def _deduplicate_task_events(events, *, include_uncollected=False):
+    grouped = collections.defaultdict(list)
+    for idx, ev in enumerate(events): grouped[_s(ev, "task_id") or f"__anon_{idx}"].append(ev)
+    out, pending, rates, gch = [], 0, load_pricing_rates(), ("", "manual", "pack", "unspecified")
+    _rk = lambda e: (int(_gi(e, "raw_input_tokens_est") > 0 and (_gi(e, "raw_input_bytes") == 0 or _gi(e, "raw_input_bytes") <= _gi(e, "raw_input_tokens_est") * 20)), _gi(e, "raw_input_tokens_est"), _STAGE_PRIO.get(_s(e, "event_type").lower(), 0), _gi(e, "raw_input_bytes"))
+    for tid, grp in grouped.items():
+        sg = sorted(grp, key=lambda e: (_STAGE_PRIO.get(_s(e, "event_type").lower(), 0), _s(e, "ts_utc")))
+        best, raw_ev = sg[-1], max(grp, key=_rk)
+        rb, rt = _gi(raw_ev, "raw_input_bytes"), _gi(raw_ev, "raw_input_tokens_est")
+        rec = {"task_id": "" if tid.startswith("__anon_") else tid, "event_type": _s(best, "event_type"), "repo_name": "", "channel": "", "raw_input_bytes": rb, "raw_input_tokens_est": rt, "condensed_result_bytes": 0, "condensed_result_tokens_est": 0, "latency_s": 0.0, "account_index": None, "prompt_tokens_est": _gi(raw_ev, "prompt_tokens_est"), "bundle_tokens_est": _gi(raw_ev, "bundle_tokens_est"), "input_scope": _s(raw_ev, "input_scope"), "note": _s(best, "note") or _s(raw_ev, "note"), **{k: "" for k in _TASK_STR}, **{k: 0 for k in _TASK_INT}, **{k: False for k in _TASK_BOOL}}
+        for e in sg:
+            for ck in ("condensed_result_bytes", "condensed_result_tokens_est"):
+                if (x := _gi(e, ck)) > 0: rec[ck] = x
+            if (cv := _s(e, "channel")) and (not rec["channel"] or rec["channel"] in gch or cv not in gch): rec["channel"] = cv
+            if e.get("repo_name"): rec["repo_name"] = sanitize_repo_name(str(e["repo_name"]))
+            if (lat := float(e.get("latency_s") or 0.0)) > 0.0: rec["latency_s"] = round(lat, 3)
+            if (ai := _to_int(e.get("account_index"))) is not None: rec["account_index"] = ai
+            for k in _TASK_STR:
+                if e.get(k): rec[k] = str(e[k]).strip()
+            for k in _TASK_INT:
+                if (x := _to_int(e.get(k))) is not None: rec[k] = max(rec[k], x)
+            for k in _TASK_BOOL:
+                if e.get(k): rec[k] = True
+        evs, status, ct = {_s(e, "event_type").lower() for e in grp}, _s(best, "status", "ok"), rec["condensed_result_tokens_est"]
+        if not (status == "ok" and ((bool(evs & {"collect", "submit", "relay"}) or ct > 0) if include_uncollected else ("collect" in evs))):
+            pending += 1
             continue
+        dsav, eff_ch, eff_wm = max(0, rt - ct), rec["channel"] or "unspecified", rec["web_model"] or "unspecified"
+        eff_pool = rec["pool"] or ("local-llm" if eff_ch.lower() in _LOCAL_CH else ("http-api" if "http-api" in eff_ch.lower() else ("response-cache" if eff_ch.lower() == "response-cache" else ("web-gemini" if eff_ch != "unspecified" else ""))))
+        rec.update({"channel": eff_ch, "web_model": eff_wm, "pool": eff_pool, "date_local": rec["date_local"] or _local_today_str(), "task_type": rec["task_type"] or "unspecified", "status": status, "compression_ratio": round(rt / max(1, ct), 2) if ct > 0 else 0.0, "direct_tokens_saved_est": dsav, "telemetry_mismatch": bool((rb > 0 and rt == 0) or (rb > 4096 and rb > max(1, rt) * 20)), **_compute_cost(dsav, raw_in=rt, cond_out=ct, wm=eff_wm, ch=eff_ch, pool=eff_pool, rates=rates)})
+        out.append(rec)
+    return out, pending
 
-        direct_saved = max(0, raw_tokens - condensed_tokens)
-        compression_ratio = (
-            round(raw_tokens / max(1, condensed_tokens), 2) if condensed_tokens > 0 else 0.0
-        )
-        eff_channel = channel or "unspecified"
-        eff_model = web_model or "unspecified"
-        eff_pool = pool_val or (
-            "local-llm" if eff_channel.lower() in ("local-llm", "local_llm")
-            else ("http-api" if "http-api" in eff_channel.lower() else ("web-gemini" if eff_channel != "unspecified" else ""))
-        )
-        cost_eq = _compute_cost_equivalents(
-            direct_saved,
-            raw_input_tokens=raw_tokens,
-            condensed_result_tokens=condensed_tokens,
-            web_model=eff_model,
-            channel=eff_channel,
-            pool=eff_pool,
-            pricing_rates=pricing_rates,
-        )
+def _percentile(vals, pct):
+    if not vals: return 0.0
+    k = (len(vals) - 1) * (pct / 100.0)
+    f, c = math.floor(k), math.ceil(k)
+    return round(float(vals[int(k)] if f == c else vals[f] * (c - k) + vals[c] * (k - f)), 3)
 
-        consolidated.append(
-            {
-                "task_id": "" if tid.startswith("__anon_") else tid,
-                "event_type": str(best.get("event_type") or ""),
-                "date_local": date_local or _local_today_str(),
-                "task_type": task_type or "unspecified",
-                "repo_name": repo_name,
-                "channel": eff_channel,
-                "web_model": eff_model,
-                "thinking_level": thinking_level,
-                "raw_input_bytes": raw_bytes,
-                "raw_input_tokens_est": raw_tokens,
-                "condensed_result_bytes": condensed_bytes,
-                "condensed_result_tokens_est": condensed_tokens,
-                "compression_ratio": compression_ratio,
-                "direct_tokens_saved_est": direct_saved,
-                "api_equiv_cost_usd": cost_eq["api_equiv_cost_usd"],
-                "hydrogen_equiv_usd_1x": cost_eq["hydrogen_equiv_usd_1x"],
-                "carbon_equiv_usd_1x": cost_eq["carbon_equiv_usd_1x"],
-                "neon_equiv_usd_1x": cost_eq["neon_equiv_usd_1x"],
-                "opus_equiv_usd_1x": cost_eq["opus_equiv_usd_1x"],
-                "latency_s": round(latency_s, 3),
-                "status": status,
-                "telemetry_mismatch": telemetry_mismatch,
-                "prompt_tokens_est": prompt_tok,
-                "bundle_tokens_est": bundle_tok,
-                "input_scope": input_scope,
-                "note": best_note,
-                "pool": eff_pool,
-                "account_index": account_idx_val,
-                "cascade_hops": cascade_hops_val,
-                "reingest_saved_tokens_est": reingest_saved_val,
-                "local_llm_tokens_est": local_llm_tok_val,
-                "preset": preset_val,
-            }
-        )
+def _agg_bucket(tasks):
+    s = {k: sum(t[k] for t in tasks) for k in ("raw_input_bytes", "raw_input_tokens_est", "condensed_result_bytes", "condensed_result_tokens_est", "direct_tokens_saved_est")}
+    cnt, rt, ct = len(tasks), s["raw_input_tokens_est"], s["condensed_result_tokens_est"]
+    rats, lats = [t["compression_ratio"] for t in tasks if t["compression_ratio"] > 0], [t["latency_s"] for t in tasks if t["latency_s"] > 0]
+    return {"tasks": cnt, **s, "avg_input_per_task": round(rt / cnt, 1) if cnt > 0 else 0.0, "total_tokens_est": rt + ct, "avg_compression_ratio": round(sum(rats) / len(rats), 2) if rats else 0.0, "weighted_compression_ratio": round(rt / max(1, ct), 2) if ct > 0 else 0.0, "avg_latency_s": round(sum(lats) / len(lats), 3) if lats else 0.0, "telemetry_mismatches": sum(1 for t in tasks if t["telemetry_mismatch"]), **{k: round(sum(t[k] for t in tasks), 4) for k in _EQUIV_KEYS}}
 
-    return consolidated, pending_pack_only
+def _group_by(tasks, key, *, sort_key=False):
+    b = collections.defaultdict(list)
+    for t in tasks: b[_s(t, key, "unspecified")].append(t)
+    agg = {k: _agg_bucket(v) for k, v in b.items()}
+    return {k: agg[k] for k in sorted(agg)} if sort_key else dict(sorted(agg.items(), key=lambda kv: (-kv[1]["direct_tokens_saved_est"], -kv[1]["tasks"], kv[0])))
 
+def _summarize_offload_shared(events_path: Path, *, days: int, today_only=False, today_str=None, since_date=None, since_ts=None, until_ts=None, include_synthetic=False, include_uncollected=False, model_filter=None, channel_filter=None, task_type_filter=None, extra_dates=(), with_scenarios=False, usage_mode=False):
+    eff_today = today_str or _local_today_str()
+    ckey = (str(events_path), _stat_sig(events_path), _stat_sig(events_path.parent / "tombstones.json"), _stat_sig(DEFAULT_USAGE_PRICING_PATH.expanduser()), days, today_only, eff_today, since_date, since_ts, until_ts, include_synthetic, include_uncollected, model_filter, channel_filter, task_type_filter, tuple(extra_dates), with_scenarios, usage_mode)
+    if (hit := _CACHES["off"].get(ckey)) is not None: return hit
 
-def _aggregate_task_bucket(tasks: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    count = len(tasks)
-    raw_bytes = sum(int(t["raw_input_bytes"]) for t in tasks)
-    raw_tokens = sum(int(t["raw_input_tokens_est"]) for t in tasks)
-    condensed_bytes = sum(int(t["condensed_result_bytes"]) for t in tasks)
-    condensed_tokens = sum(int(t["condensed_result_tokens_est"]) for t in tasks)
-    direct_saved = sum(int(t["direct_tokens_saved_est"]) for t in tasks)
-    avg_input_per_task = round(raw_tokens / count, 1) if count > 0 else 0.0
-    ratios = [float(t["compression_ratio"]) for t in tasks if float(t["compression_ratio"]) > 0]
-    avg_ratio = round(sum(ratios) / len(ratios), 2) if ratios else 0.0
-    weighted_ratio = (
-        round(raw_tokens / max(1, condensed_tokens), 2) if condensed_tokens > 0 else 0.0
-    )
-    latencies = [float(t["latency_s"]) for t in tasks if float(t["latency_s"]) > 0]
-    avg_latency = round(sum(latencies) / len(latencies), 2) if latencies else 0.0
-    api_equiv_cost = round(sum(float(t.get("api_equiv_cost_usd") or 0.0) for t in tasks), 4)
-    h_1x = round(sum(float(t.get("hydrogen_equiv_usd_1x") or 0.0) for t in tasks), 4)
-    c_1x = round(sum(float(t.get("carbon_equiv_usd_1x") or 0.0) for t in tasks), 4)
-    n_1x = round(sum(float(t.get("neon_equiv_usd_1x") or 0.0) for t in tasks), 4)
-    o_1x = round(sum(float(t.get("opus_equiv_usd_1x") or 0.0) for t in tasks), 4)
-    telemetry_mismatches = sum(1 for t in tasks if t.get("telemetry_mismatch"))
-    return {
-        "tasks": count,
-        "raw_input_bytes": raw_bytes,
-        "raw_input_tokens_est": raw_tokens,
-        "avg_input_per_task": avg_input_per_task,
-        "condensed_result_bytes": condensed_bytes,
-        "condensed_result_tokens_est": condensed_tokens,
-        "total_tokens_est": raw_tokens + condensed_tokens,
-        "direct_tokens_saved_est": direct_saved,
-        "avg_compression_ratio": avg_ratio,
-        "weighted_compression_ratio": weighted_ratio,
-        "avg_latency_s": avg_latency,
-        "telemetry_mismatches": telemetry_mismatches,
-        "api_equiv_cost_usd": api_equiv_cost,
-        "hydrogen_equiv_usd_1x": h_1x,
-        "carbon_equiv_usd_1x": c_1x,
-        "neon_equiv_usd_1x": n_1x,
-        "opus_equiv_usd_1x": o_1x,
-    }
+    raw_ev, has_ts = _read_events(events_path), (since_ts is not None or until_ts is not None)
+    anchor_str, cutoff_str, w_days = ("", "", max(0, int(days))) if usage_mode else _window_bounds(list(extra_dates) + [str(e.get("date_local") or "") for e in raw_ev if include_synthetic or not e.get("synthetic")], days, eff_today)
+    win_n, synth_excl, by_etype, warm_hits, fast_runs, exec_ev = 0, 0, collections.Counter(), 0, 0, []
+    for ev in raw_ev:
+        if has_ts:
+            ep = _ev_ep(ev)
+            in_w = ep is not None and (since_ts is None or ep >= since_ts) and (until_ts is None or ep < until_ts)
+        elif usage_mode:
+            ds = _udate(ev) or eff_today
+            in_w = (ds == eff_today) if today_only else (not since_date or ds >= since_date)
+        else: in_w = not ev.get("date_local") or str(ev["date_local"]) >= cutoff_str
+        if not include_synthetic and ev.get("synthetic"):
+            if in_w or not usage_mode: synth_excl += 1
+        elif in_w:
+            win_n += 1
+            if (et := _s(ev, "event_type", "unknown").lower()) != "handoff": exec_ev.append(ev)
+            by_etype[et] += 1
+            note = str(ev.get("note") or "")
+            warm_hits, fast_runs = warm_hits + int("warm=True" in note or _s(ev, "channel") == "ego-browser-warm"), fast_runs + int("fast_run" in note)
 
+    tasks, pending = _deduplicate_task_events(exec_ev, include_uncollected=include_uncollected)
+    for fk, fv in (("web_model", model_filter), ("channel", channel_filter), ("task_type", task_type_filter)):
+        if fv: tasks = [t for t in tasks if fv.strip().lower() in t[fk].lower()]
+    realized, unclosed = {t["task_id"] for t in tasks if t["task_id"]}, collections.defaultdict(list)
+    for ev in exec_ev:
+        if (tid := _s(ev, "task_id")) and tid not in realized: unclosed[tid].append(ev)
 
-def _group_tasks_by(tasks: Sequence[Dict[str, Any]], key: str, sort_by_key: bool = False) -> Dict[str, Dict[str, Any]]:
-    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    loc_tok = web_tok = reing = hops = d_web = d_reuse = d_hits = coal = uds = web_tasks = loc_tasks = 0
+    by_acct, by_preset, base_day = collections.Counter(), collections.Counter(), {}
     for t in tasks:
-        val = str(t.get(key) or "unspecified")
-        buckets.setdefault(val, []).append(t)
-    aggregated = {k: _aggregate_task_bucket(v) for k, v in buckets.items()}
-    if sort_by_key:
-        return {k: aggregated[k] for k in sorted(aggregated.keys())}
-    return dict(
-        sorted(
-            aggregated.items(),
-            key=lambda kv: (-kv[1]["direct_tokens_saved_est"], -kv[1]["tasks"], kv[0]),
-        )
-    )
+        if with_scenarios or usage_mode: t["scenario"] = _classify_analytics_scenario(t)
+        tin, tout, loc_exp, dsaved = t["raw_input_tokens_est"], t["condensed_result_tokens_est"], t["local_llm_tokens_est"], t["direct_tokens_saved_est"]
+        tok, ch_l, pool_l = tin + tout, t["channel"].lower(), t["pool"].lower()
+        is_reuse = t["digest_cache_hit"] or t["coalesced_waiter"] or ch_l == "response-cache" or pool_l == "response-cache"
+        d_hits, coal, uds = d_hits + t["digest_cache_hit"], coal + t["coalesced_waiter"], uds + t["via_uds_cli"]
+        if is_reuse: d_reuse += dsaved
+        else: d_web += dsaved
+        if ch_l in _LOCAL_CH or pool_l == "local-llm":
+            loc_tok += loc_exp or tok
+            loc_tasks += 1
+        else:
+            if not is_reuse:
+                web_tok += tok
+                if pool_l == "web-gemini":
+                    web_tasks += 1
+            loc_tok += loc_exp
+        reing, hops = reing + t["reingest_saved_tokens_est"], hops + t["cascade_hops"]
+        if (ai := t["account_index"]) is not None: by_acct[f"u/{ai}"] += 1
+        if (pr := t["preset"]): by_preset[pr] += 1
+        if usage_mode:
+            row = base_day.setdefault(d := t["date_local"] or eff_today, {**_ZERO_BDAY, "date": d})
+            for rk, dv in (("tasks", 1), ("bridge_input_tokens_est", tin), ("bridge_output_tokens_est", tout), ("bridge_total_tokens_est", tok), ("direct_tokens_saved_est", dsaved), ("api_equiv_cost_usd", t["api_equiv_cost_usd"])): row[rk] += dv
 
+    tot, lats = _agg_bucket(tasks), sorted(t["latency_s"] for t in tasks if t["latency_s"] > 0)
+    grps = {gk: _group_by(tasks, gf, sort_key=(gk == "by_date")) for gk, gf in (("by_channel", "channel"), ("by_task_type", "task_type"), ("by_web_model", "web_model"), ("by_date", "date_local"), ("by_pool", "pool"))}
+    if with_scenarios or usage_mode: grps["by_scenario"] = _group_by(tasks, "scenario")
+    grps["by_caller_kind"] = _group_by(tasks, "caller_kind") if any(t["caller_kind"] for t in tasks) else {}
+    rt, ct, tt = tot["raw_input_tokens_est"], tot["condensed_result_tokens_est"], tot["total_tokens_est"]
+    res = {
+        "anchor": anchor_str, "cutoff": cutoff_str, "w_days": w_days, "synth_excl": synth_excl, "base_day": base_day, "groups": grps, "totals": tot,
+        "invocations": {"total_raw_events": win_n, "completed_tasks": len(tasks), "pending_pack_only": pending, "handoff_count": by_etype.get("handoff", 0), "fast_run_count": fast_runs, "warm_pool_hits": warm_hits, "digest_cache_hits": d_hits, "coalesced_waiters": coal, "uds_cli_tasks": uds, "telemetry_mismatches": tot["telemetry_mismatches"], "by_event_type": dict(by_etype)},
+        "bridge_tokens": {"input_tokens_est": rt, "output_tokens_est": ct, "total_tokens_est": tt, "web_gemini_tokens_est": web_tok, "local_llm_tokens_est": loc_tok, "bridge_output_reingested_est": ct, "reingest_saved_tokens_est": reing, "invalid_or_unclosed_tasks": len(unclosed), "invalid_or_unclosed_input_est": sum(max(_gi(e, "raw_input_tokens_est") for e in g) for g in unclosed.values()), "invalid_or_unclosed_output_est": sum(max(_gi(e, "condensed_result_tokens_est") for e in g) for g in unclosed.values())},
+        "pools_and_compression": {"local_llm_tokens_est": loc_tok, "web_gemini_tokens_est": web_tok, "web_gemini_tasks": web_tasks, "local_llm_tasks": loc_tasks, "reingest_saved_tokens_est": reing, "cascade_hops_total": hops, "by_pool": grps["by_pool"], "by_account": dict(by_acct), "by_preset": dict(by_preset)},
+        "agy_savings": {"direct_tokens_saved_est": d_web + d_reuse, "direct_web_saved_tokens": d_web, "digest_reuse_saved_tokens": d_reuse, "large_file_direct_saved_est": sum(t["direct_tokens_saved_est"] for t in tasks if t.get("scenario") == "large_file_or_diff"), "avg_compression_ratio": tot["weighted_compression_ratio"], "api_equiv_cost_usd": tot["api_equiv_cost_usd"], "direct_saved_1x_usd": {k: tot[f"{k.split('_')[0]}_equiv_usd_1x"] for k in _M4}},
+        "latency": {"samples": len(lats), "avg_s": tot["avg_latency_s"], "p50_s": _percentile(lats, 50), "p95_s": _percentile(lats, 95), "min_s": round(lats[0], 3) if lats else 0.0, "max_s": round(lats[-1], 3) if lats else 0.0},
+    }
+    return _cset("off", ckey, res)
 
-def _pct_delta(after: Optional[float], before: Optional[float]) -> Optional[float]:
-    if after is None or before is None or before == 0:
-        return None
-    return round(100.0 * (after - before) / before, 2)
+def _summarize_offload_window(events_path: Path, *, days: int, include_synthetic=False, include_uncollected=False, extra_dates=(), since_ts=None, until_ts=None, with_scenarios=False):
+    res = _summarize_offload_shared(events_path, days=days, include_synthetic=include_synthetic, include_uncollected=include_uncollected, extra_dates=extra_dates, since_ts=since_ts, until_ts=until_ts, with_scenarios=with_scenarios)
+    inv, sav, grps = res["invocations"], res["agy_savings"], res["groups"]
+    off = {"raw_event_count": inv["total_raw_events"], "excluded_synthetic_events": res["synth_excl"], "include_synthetic": bool(include_synthetic), "unique_completed_tasks": inv["completed_tasks"], "pending_pack_tasks": inv["pending_pack_only"], **res["totals"], "direct_web_saved_tokens": sav["direct_web_saved_tokens"], "digest_reuse_saved_tokens": sav["digest_reuse_saved_tokens"], "digest_cache_hits": inv["digest_cache_hits"], "coalesced_waiters": inv["coalesced_waiters"], "uds_cli_tasks": inv["uds_cli_tasks"], **{k: grps[k] for k in ("by_channel", "by_task_type", "by_web_model", "by_date")}}
+    if grps["by_caller_kind"]: off["by_caller_kind"] = grps["by_caller_kind"]
+    if with_scenarios: off["large_file_direct_saved_est"], off["by_scenario"] = sav["large_file_direct_saved_est"], grps["by_scenario"]
+    return off, res["anchor"], res["cutoff"], res["w_days"]
 
-
-def _abs_delta(after: Optional[float], before: Optional[float], digits: int = 2) -> Optional[float]:
-    if after is None or before is None:
-        return None
-    return round(after - before, digits)
-
-
-def _utc_now_dt() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def _parse_ts_utc(raw: Any) -> Optional[datetime]:
-    if not raw or not isinstance(raw, str):
-        return None
+def _parse_ts(raw):
+    if not raw or type(raw) is not str: return None
     s = raw.strip()
-    if not s:
-        return None
-    if s.endswith("Z"):
-        s = s[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(s)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+    if not s: return None
+    if len(s) == 20 and s[10] == "T" and s[19] == "Z" and s[4] == "-" and s[7] == "-":
+        with contextlib.suppress(ValueError):
+            return datetime(int(s[:4]), int(s[5:7]), int(s[8:10]), int(s[11:13]), int(s[14:16]), int(s[17:19]), tzinfo=timezone.utc)
+    with contextlib.suppress(ValueError):
+        dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return None
+
+def _is_legacy(ev):
+    sv = ev.get("schema_version")
+    if type(sv) is int:
+        maj = sv
+    elif type(sv) is float:
+        maj = int(sv)
+    elif type(sv) is str and (m := re.match(r"^\s*(\d+)", sv)):
+        maj = int(m.group(1))
     else:
-        dt = dt.astimezone(timezone.utc)
-    return dt
-
-
-def _parse_schema_major(schema_ver: Any) -> int:
-    if schema_ver is None or isinstance(schema_ver, bool):
-        return 0
-    if isinstance(schema_ver, (int, float)):
-        return int(schema_ver)
-    if isinstance(schema_ver, str):
-        m = re.match(r"^\s*(\d+)", schema_ver)
-        if m:
-            return int(m.group(1))
-    return 0
-
-
-def _is_legacy_guard_event(ev: Dict[str, Any]) -> bool:
-    """Return True if event predates Schema v2 or violates v2 event_id/guard_decision contract."""
-    if _parse_schema_major(ev.get("schema_version")) < 2:
+        maj = 0
+    if maj < 2:
         return True
-    if not str(ev.get("event_id") or "").strip():
+    eid, en = ev.get("event_id"), ev.get("event")
+    if not (eid.strip() if type(eid) is str else str(eid or "").strip()):
         return True
-    ev_name = str(ev.get("event") or "").strip()
-    if not ev_name:
+    ens = en.strip() if type(en) is str else str(en or "").strip()
+    if not ens:
         return True
-    if ev_name == "guard_decision":
-        if not str(ev.get("decision_id") or "").strip():
+    if ens == "guard_decision":
+        did = ev.get("decision_id")
+        if not (did.strip() if type(did) is str else str(did or "").strip()):
             return True
-        if not isinstance(ev.get("eligible"), bool):
-            return True
-        if not isinstance(ev.get("candidate"), bool):
-            return True
+        return type(ev.get("eligible")) is not bool or type(ev.get("candidate")) is not bool
     return False
 
-
-def _extract_event_date_str(ev: Dict[str, Any], dt_utc: Optional[datetime]) -> str:
-    raw_date = str(ev.get("date_local") or "").strip()
-    if _DATE_RE.match(raw_date):
-        return raw_date
-    if dt_utc is not None:
-        return dt_utc.strftime("%Y-%m-%d")
-    return ""
-
-
-def _policy_version_sort_key(ver: str) -> Tuple[Tuple[Tuple[int, Any], ...], str]:
-    tokens = re.findall(r"\d+|[A-Za-z]+", ver or "")
-    parsed = tuple((0, int(t)) if t.isdigit() else (1, t.lower()) for t in tokens)
-    return parsed, ver
-
-
-def _extract_raw_date_from_line(
-    raw_line: str,
-    *,
-    include_synthetic: bool = True,
-) -> Optional[str]:
-    stripped = raw_line.strip()
-    if not stripped:
+def _sample_bounds(fpath: Path, *, include_synthetic=True):
+    def _ld(ln):
+        with contextlib.suppress(json.JSONDecodeError):
+            if ln.strip() and type(o := _JSON_DECODE(ln.strip())) is dict and (include_synthetic or o.get("synthetic") is not True):
+                return o["date_local"] if _is_date(o.get("date_local")) else (dt.strftime("%Y-%m-%d") if (dt := _parse_ts(o.get("ts") or o.get("ts_utc"))) is not None else None)
         return None
-    try:
-        obj = json.loads(stripped)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(obj, dict):
-        return None
-    if not include_synthetic and obj.get("synthetic") is True:
-        return None
-    raw_d = str(obj.get("date_local") or "").strip()
-    if _DATE_RE.match(raw_d):
-        return raw_d
-    dt_utc = _parse_ts_utc(obj.get("ts") or obj.get("ts_utc"))
-    if dt_utc is not None:
-        return dt_utc.strftime("%Y-%m-%d")
-    return None
-
-
-def _sample_funnel_file_date_bounds(
-    fpath: Path,
-    *,
-    include_synthetic: bool = True,
-) -> Tuple[Optional[str], Optional[str]]:
-    """Sample first and last valid event date from a JSONL file without reading the full file."""
-    try:
-        size = fpath.stat().st_size
-    except OSError:
-        return None, None
-    if size <= 0:
-        return None, None
-    chunk_bytes = 8192
-    first_date: Optional[str] = None
-    last_date: Optional[str] = None
-    try:
+    with contextlib.suppress(OSError):
+        if (sz := fpath.stat().st_size) <= 0: return None, None
         with open(fpath, "rb") as fh:
-            head_raw = fh.read(chunk_bytes).decode("utf-8", errors="replace")
-            head_lines = head_raw.splitlines()
-            if size > chunk_bytes and len(head_lines) > 1:
-                head_lines = head_lines[:-1]
-            for line in head_lines:
-                d = _extract_raw_date_from_line(line, include_synthetic=include_synthetic)
-                if d is not None:
-                    first_date = d
-                    break
-
-            if size <= chunk_bytes:
-                for line in reversed(head_lines):
-                    d = _extract_raw_date_from_line(line, include_synthetic=include_synthetic)
-                    if d is not None:
-                        last_date = d
-                        break
+            hl = fh.read(8192).decode("utf-8", errors="replace").splitlines()
+            fd = next((d for ln in (hl[:-1] if sz > 8192 and len(hl) > 1 else hl) if (d := _ld(ln)) is not None), None)
+            if sz <= 8192: tl = reversed(hl)
             else:
-                offset = max(0, size - chunk_bytes)
-                fh.seek(offset)
-                tail_raw = fh.read(chunk_bytes).decode("utf-8", errors="replace")
-                tail_lines = tail_raw.splitlines()
-                if offset > 0 and len(tail_lines) > 1:
-                    tail_lines = tail_lines[1:]
-                for line in reversed(tail_lines):
-                    d = _extract_raw_date_from_line(line, include_synthetic=include_synthetic)
-                    if d is not None:
-                        last_date = d
-                        break
-    except OSError:
-        return None, None
-    return first_date, last_date
+                fh.seek(off := max(0, sz - 8192))
+                tl_r = fh.read(8192).decode("utf-8", errors="replace").splitlines()
+                tl = reversed(tl_r[1:] if off > 0 and len(tl_r) > 1 else tl_r)
+            return fd, next((d for ln in tl if (d := _ld(ln)) is not None), None)
+    return None, None
 
-
-def _read_guard_funnel_files(
-    telemetry_dir: Path,
-    *,
-    cutoff_date_str: Optional[str] = None,
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Read guard_funnel.jsonl and rotated archives .1..N with cross-file event_id dedup."""
-    max_archives = _resolve_funnel_max_archives()
-    suffixes = [f".{k}" for k in range(max_archives, 0, -1)] + [""]
-    archive_exists = {
-        k: (telemetry_dir / f"guard_funnel.jsonl.{k}").is_file()
-        for k in range(1, max_archives + 1)
-    }
-    has_archive_gap = any(
-        archive_exists[k] and not archive_exists[k - 1]
-        for k in range(2, max_archives + 1)
-    )
-
-    skip_before_date: Optional[str] = None
-    if cutoff_date_str and _DATE_RE.match(cutoff_date_str):
-        try:
-            c_dt = datetime.strptime(cutoff_date_str, "%Y-%m-%d").date()
-            skip_before_date = (c_dt - timedelta(days=1)).strftime("%Y-%m-%d")
-        except ValueError:
-            skip_before_date = None
-
-    seen_event_ids: Set[str] = set()
-    deduped_events: List[Dict[str, Any]] = []
-    files_read: List[str] = []
-    skipped_older_archives: List[str] = []
-    earliest_skipped_date: Optional[str] = None
-    physical_lines = 0
-    parsed_events = 0
-    malformed_lines = 0
-    duplicate_event_ids = 0
-    partial_tail = False
-
-    for suffix in suffixes:
-        fname = f"guard_funnel.jsonl{suffix}"
-        fpath = telemetry_dir / fname
-        if not fpath.is_file():
-            continue
-        is_active = suffix == ""
-        if not is_active and skip_before_date is not None:
-            first_d, last_d = _sample_funnel_file_date_bounds(fpath)
-            if first_d is not None and last_d is not None and max(first_d, last_d) < skip_before_date:
-                skipped_older_archives.append(fname)
-                cand_min = min(first_d, last_d)
-                if earliest_skipped_date is None or cand_min < earliest_skipped_date:
-                    earliest_skipped_date = cand_min
-                continue
-        files_read.append(fname)
-        with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
-            for raw_line in fh:
-                if not raw_line.strip():
-                    continue
-                physical_lines += 1
-                try:
-                    item = json.loads(raw_line)
-                except json.JSONDecodeError:
-                    if is_active and not raw_line.endswith("\n"):
-                        partial_tail = True
-                    else:
-                        malformed_lines += 1
-                    continue
-                if not isinstance(item, dict):
-                    malformed_lines += 1
-                    continue
-                parsed_events += 1
-                clean_item = _sanitize_obj(item) if _needs_line_sanitize(raw_line) else item
-                eid = str(clean_item.get("event_id") or "").strip()
-                if eid:
-                    if eid in seen_event_ids:
-                        duplicate_event_ids += 1
-                        continue
-                    seen_event_ids.add(eid)
-                deduped_events.append(clean_item)
-
-    meta = {
-        "files_read": files_read,
-        "skipped_older_archives": skipped_older_archives,
-        "earliest_skipped_date": earliest_skipped_date,
-        "physical_lines": physical_lines,
-        "parsed_events": parsed_events,
-        "malformed_lines": malformed_lines,
-        "duplicate_event_ids": duplicate_event_ids,
-        "partial_tail": partial_tail,
-        "max_archives": max_archives,
-        "has_archive_3": archive_exists.get(3, False),
-        "has_oldest_archive": archive_exists[max_archives],
-        "has_archive_gap": has_archive_gap,
-    }
-    return deduped_events, meta
-
-
-def _summarize_observations(events: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, int]]:
-    obs_buckets: Dict[str, Dict[str, Any]] = {}
-    for ev in events:
-        ev_name = str(ev.get("event") or ev.get("event_type") or "unknown").strip() or "unknown"
-        bucket = obs_buckets.setdefault(
-            ev_name,
-            {"events": 0, "decision_ids": set(), "episode_keys": set()},
-        )
-        bucket["events"] += 1
-        did = str(ev.get("decision_id") or "").strip()
-        if did:
-            bucket["decision_ids"].add(did)
-        raw_ep = ev.get("episode_id")
-        if raw_ep is not None and not isinstance(raw_ep, bool):
-            try:
-                ep_id = int(raw_ep)
-                ws_h = str(ev.get("workspace_hash") or "").strip()
-                bucket["episode_keys"].add((ws_h, ep_id))
-            except (TypeError, ValueError):
-                pass
-    return {
-        k: {
-            "events": v["events"],
-            "distinct_decision_id": len(v["decision_ids"]),
-            "distinct_episode_id": len(v["episode_keys"]),
-        }
-        for k, v in sorted(obs_buckets.items())
-    }
-
-
-_CANONICAL_REASONS = ("read-budget", "heavy", "everyday", "near_miss")
-_CANONICAL_ROLES = ("4 Neon", "4 Hydrogen", "4 Carbon")
-_READ_BUDGET_REASONS = frozenset({
-    "large_file_budget_reached",
-    "cumulative_budget_soft",
-    "cumulative_budget_reached",
-    "read-budget",
-    "read_budget",
-})
-_BRIDGE_RUN_STATUS_PRIORITY = {
-    "complete": 4,
-    "ok": 4,
-    "partial": 3,
-    "error": 2,
-    "start": 1,
-    "queued": 1,
-}
-
-
-def _classify_trigger_reason(ev: Dict[str, Any]) -> Optional[str]:
-    reason = str(ev.get("reason") or "").strip().lower()
-    action = str(ev.get("action") or "").strip().lower()
-    tier = str(ev.get("intent_tier") or "").strip().lower()
-    if reason in _READ_BUDGET_REASONS:
-        return "read-budget"
-    if reason in ("heavy_intent_prompt", "heavy", "repo_planning"):
-        return "heavy"
-    if reason in ("everyday_intent_prompt", "everyday"):
-        return "everyday"
-    if action in ("nudge", "would_deny", "deny"):
-        return "everyday" if tier == "everyday" else "heavy"
-    if reason == "near_miss":
-        return "near_miss"
-    if action == "none" and reason in ("below_threshold", "unknown_width"):
-        raw_score = ev.get("intent_score")
-        try:
-            score_val = (
-                int(raw_score)
-                if raw_score is not None and not isinstance(raw_score, bool)
-                else 0
-            )
-        except (TypeError, ValueError):
-            score_val = 0
-        if score_val > 0 or ev.get("candidate") is True or ev.get("eligible") is True:
-            return "near_miss"
+def _skip_before(cutoff):
+    if not cutoff or not _DATE_RE.match(cutoff): return None
+    with contextlib.suppress(ValueError): return (datetime.strptime(cutoff, "%Y-%m-%d").date() - timedelta(days=1)).strftime("%Y-%m-%d")
     return None
 
-
-def _extract_decision_role(ev: Dict[str, Any]) -> Optional[str]:
-    for key in ("role", "role_label", "recommended_model", "model", "web_model"):
-        val = str(ev.get(key) or "").strip()
-        if val:
-            return normalize_role_label(val)
-    return None
-
-
-def _summarize_decision_subset(v2_events: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Aggregate Schema v2 guard_decision & observation counts deduplicated by decision_id."""
-    gd_by_id: Dict[str, Dict[str, Any]] = {}
-    other_events: List[Tuple[str, str, Dict[str, Any]]] = []
-    for ev in v2_events:
-        ev_name = str(ev.get("event") or "").strip()
-        if ev_name == "guard_decision":
-            did = str(ev.get("decision_id") or "").strip()
-            if did and did not in gd_by_id:
-                gd_by_id[did] = ev
-        elif ev_name in ("unknown_width", "prompt_nudge", "would_deny", "deny"):
-            did = str(ev.get("decision_id") or "").strip()
-            other_events.append((ev_name, did, ev))
-
-    candidate_count = 0
-    eligible_count = 0
-    ineligible_count = 0
-    ineligible_by_reason: Dict[str, int] = {}
-    unknown_width_ids: Set[str] = set()
-    nudge_ids: Set[str] = set()
-    would_deny_ids: Set[str] = set()
-    deny_ids: Set[str] = set()
-    by_reason: Dict[str, int] = {r: 0 for r in _CANONICAL_REASONS}
-    by_role: Dict[str, int] = {r: 0 for r in _CANONICAL_ROLES}
-    bg_skip_reasons: Dict[str, int] = {}
-    role_counted_dids: Set[str] = set()
-    skip_counted_dids: Set[str] = set()
-
-    for did, ev in gd_by_id.items():
-        if ev.get("candidate") is True:
-            candidate_count += 1
-        elig = ev.get("eligible")
-        if elig is True:
-            eligible_count += 1
-        elif elig is False:
-            ineligible_count += 1
-            reason = str(ev.get("reason") or "unspecified").strip() or "unspecified"
-            ineligible_by_reason[reason] = ineligible_by_reason.get(reason, 0) + 1
-        if ev.get("unknown_width") is True:
-            unknown_width_ids.add(did)
-        act = str(ev.get("action") or "").strip()
-        if act == "nudge":
-            nudge_ids.add(did)
-        elif act == "would_deny":
-            would_deny_ids.add(did)
-        elif act == "deny":
-            deny_ids.add(did)
-
-        r_cat = _classify_trigger_reason(ev)
-        if r_cat is not None:
-            by_reason[r_cat] = by_reason.get(r_cat, 0) + 1
-        if act in ("nudge", "would_deny", "deny"):
-            role = _extract_decision_role(ev)
-            if role:
-                by_role[role] = by_role.get(role, 0) + 1
-                role_counted_dids.add(did)
-        skip_r = str(ev.get("bg_skip_reason") or "").strip()
-        if skip_r:
-            bg_skip_reasons[skip_r] = bg_skip_reasons.get(skip_r, 0) + 1
-            skip_counted_dids.add(did)
-
-    for ev_name, did, ev in other_events:
-        obs_key = did if did else f"__eid:{ev.get('event_id')}"
-        if ev_name == "unknown_width":
-            unknown_width_ids.add(obs_key)
-        elif ev_name == "prompt_nudge":
-            nudge_ids.add(obs_key)
-            if did not in skip_counted_dids:
-                skip_r = str(ev.get("bg_skip_reason") or "").strip()
-                if skip_r:
-                    bg_skip_reasons[skip_r] = bg_skip_reasons.get(skip_r, 0) + 1
-                    skip_counted_dids.add(obs_key)
-            if did not in role_counted_dids:
-                role = _extract_decision_role(ev)
-                if role:
-                    by_role[role] = by_role.get(role, 0) + 1
-                    role_counted_dids.add(obs_key)
-        elif ev_name == "would_deny":
-            would_deny_ids.add(obs_key)
-        elif ev_name == "deny":
-            deny_ids.add(obs_key)
-
-    return {
-        "total_guard_decisions": len(gd_by_id),
-        "candidate": candidate_count,
-        "eligible": eligible_count,
-        "ineligible": ineligible_count,
-        "ineligible_by_reason": dict(sorted(ineligible_by_reason.items())),
-        "unknown_width": len(unknown_width_ids),
-        "nudge": len(nudge_ids),
-        "would_deny": len(would_deny_ids),
-        "deny": len(deny_ids),
-        "by_reason": by_reason,
-        "by_role": by_role,
-        "bg_skip_reasons": dict(sorted(bg_skip_reasons.items())),
-        "_role_counted_dids": sorted(role_counted_dids),
-    }
-
-
-def _compute_conversion(dec: Dict[str, Any]) -> Dict[str, Optional[float]]:
-    eligible = int(dec.get("eligible") or 0)
-    candidate = int(dec.get("candidate") or 0)
-    return {
-        "would_deny_rate": round(int(dec.get("would_deny") or 0) / eligible, 6) if eligible > 0 else None,
-        "deny_rate": round(int(dec.get("deny") or 0) / eligible, 6) if eligible > 0 else None,
-        "unknown_width_rate": round(int(dec.get("unknown_width") or 0) / candidate, 6) if candidate > 0 else None,
-        "nudge_rate": round(int(dec.get("nudge") or 0) / eligible, 6) if eligible > 0 else None,
-    }
-
-
-def _summarize_bridge_episodes(
-    v2_events: Sequence[Dict[str, Any]],
-    now_utc: datetime,
-    *,
-    cross_version_events: Optional[Sequence[Dict[str, Any]]] = None,
-) -> Dict[str, Any]:
-    started_ts_by_ep: Dict[Tuple[str, int], Optional[datetime]] = {}
-    started_sess_by_ep: Dict[Tuple[str, int], str] = {}
-    collected_eps: Set[Tuple[str, int]] = set()
-    stop_collected_candidates: List[Tuple[Tuple[str, int], Optional[datetime], str]] = []
-
-    def _parse_ep_key(ev: Dict[str, Any]) -> Optional[Tuple[str, int]]:
-        raw_ep = ev.get("episode_id")
-        if raw_ep is None or isinstance(raw_ep, bool):
-            return None
-        try:
-            ep_id = int(raw_ep)
-        except (TypeError, ValueError):
-            return None
-        ws_h = str(ev.get("workspace_hash") or "").strip()
-        return (ws_h, ep_id)
-
-    for ev in v2_events:
-        ev_name = str(ev.get("event") or "").strip()
-        if ev_name == "bridge_started":
-            ep_key = _parse_ep_key(ev)
-            if ep_key is None:
-                continue
-            ts = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
-            prev = started_ts_by_ep.get(ep_key)
-            if ep_key not in started_ts_by_ep or (ts is not None and (prev is None or ts < prev)):
-                started_ts_by_ep[ep_key] = ts
-                sess_h = str(ev.get("session_hash") or "").strip()
-                if sess_h:
-                    started_sess_by_ep[ep_key] = sess_h
-        elif ev_name == "bridge_collected":
-            ep_key = _parse_ep_key(ev)
-            if ep_key is not None:
-                collected_eps.add(ep_key)
-        elif ev_name == "stop_audit":
-            result = str(ev.get("result") or ev.get("status") or "").strip().lower()
-            if result == "collected":
-                ep_key = _parse_ep_key(ev)
-                if ep_key is not None:
-                    ev_ts = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
-                    ev_sess = str(ev.get("session_hash") or "").strip()
-                    stop_collected_candidates.append((ep_key, ev_ts, ev_sess))
-
-    def _matches_started(ep_key: Tuple[str, int], ev_ts: Optional[datetime], ev_sess: str) -> bool:
-        if ep_key not in started_ts_by_ep:
-            return False
-        st_sess = started_sess_by_ep.get(ep_key, "")
-        if st_sess and ev_sess and st_sess != ev_sess:
-            return False
-        st_ts = started_ts_by_ep[ep_key]
-        if st_ts is not None and ev_ts is not None and ev_ts < st_ts - timedelta(seconds=5):
-            return False
-        return True
-
-    for ep_key, ev_ts, ev_sess in stop_collected_candidates:
-        if _matches_started(ep_key, ev_ts, ev_sess):
-            collected_eps.add(ep_key)
-
-    if cross_version_events is not None and started_ts_by_ep:
-        for ev in cross_version_events:
-            ev_name = str(ev.get("event") or "").strip()
-            if ev_name == "bridge_collected":
-                pass
-            elif ev_name == "stop_audit":
-                if str(ev.get("result") or ev.get("status") or "").strip().lower() != "collected":
-                    continue
-            else:
-                continue
-            ep_key = _parse_ep_key(ev)
-            if ep_key is None or ep_key in collected_eps:
-                continue
-            ev_ts = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
-            ev_sess = str(ev.get("session_hash") or "").strip()
-            if _matches_started(ep_key, ev_ts, ev_sess):
-                collected_eps.add(ep_key)
-
-    matured_eps: Set[Tuple[str, int]] = set()
-    for ep_key, st_ts in started_ts_by_ep.items():
-        if ep_key in collected_eps:
-            matured_eps.add(ep_key)
-        elif st_ts is not None and (now_utc - st_ts).total_seconds() >= BRIDGE_MATURE_SECONDS:
-            matured_eps.add(ep_key)
-
-    matured_count = len(matured_eps)
-    collected_matured = len(matured_eps & collected_eps)
-    return {
-        "started_episodes": len(started_ts_by_ep),
-        "matured_started_episodes": matured_count,
-        "collected_episodes": len(collected_eps),
-        "collection_rate": round(collected_matured / matured_count, 6) if matured_count > 0 else None,
-    }
-
-
-def _summarize_bridge_runs(
-    v2_events: Sequence[Dict[str, Any]],
-    decisions_all: Dict[str, Any],
-) -> Dict[str, Any]:
-    """Summarize correlated bridge_run lifecycle events and nudge -> bridge_run conversion."""
-    triggered_dids: Set[str] = set()
-    trigger_id_to_did: Dict[str, str] = {}
-    ep_to_dids: Dict[Tuple[str, int], Set[str]] = {}
-    for ev in v2_events:
-        ev_name = str(ev.get("event") or "").strip()
-        action = str(ev.get("action") or "").strip()
-        is_nudge_ev = (
-            (ev_name == "guard_decision" and action in ("nudge", "would_deny", "deny"))
-            or ev_name == "prompt_nudge"
-        )
-        if not is_nudge_ev:
-            continue
-        did = str(ev.get("decision_id") or "").strip()
-        nudge_key = did if did else f"__eid:{ev.get('event_id')}"
-        triggered_dids.add(nudge_key)
-        trig_id = str(ev.get("trigger_id") or "").strip()
-        if trig_id:
-            trigger_id_to_did[trig_id] = nudge_key
-        raw_ep = ev.get("episode_id")
-        if raw_ep is not None and not isinstance(raw_ep, bool):
-            try:
-                ep_key = (str(ev.get("workspace_hash") or "").strip(), int(raw_ep))
-                ep_to_dids.setdefault(ep_key, set()).add(nudge_key)
-            except (TypeError, ValueError):
-                pass
-
-    raw_runs: List[Dict[str, Any]] = []
-    converted_nudge_keys: Set[str] = set()
-    for ev in v2_events:
-        ev_name = str(ev.get("event") or ev.get("event_type") or "").strip()
-        if ev_name not in ("bridge_run", "bridge_started", "bridge_collected"):
-            continue
-        did = str(ev.get("decision_id") or ev.get("last_decision_id") or "").strip()
-        trig_id = str(ev.get("trigger_id") or "").strip()
-        if did and did in triggered_dids:
-            converted_nudge_keys.add(did)
-        elif trig_id and trig_id in trigger_id_to_did:
-            converted_nudge_keys.add(trigger_id_to_did[trig_id])
-        else:
-            raw_ep = ev.get("episode_id")
-            if raw_ep is not None and not isinstance(raw_ep, bool):
-                try:
-                    ep_key = (str(ev.get("workspace_hash") or "").strip(), int(raw_ep))
-                    if ep_key in ep_to_dids:
-                        converted_nudge_keys.update(ep_to_dids[ep_key])
-                except (TypeError, ValueError):
-                    pass
-        if ev_name == "bridge_run":
-            raw_runs.append(ev)
-
-    # Deduplicate bridge_run lifecycle events belonging to one logical run
-    # (e.g., start -> complete/partial/error sharing task_id, trigger_id, or decision_id).
-    run_groups: Dict[str, Dict[str, Any]] = {}
-    dec_only_start_keys: Dict[str, str] = {}
-    for ev in raw_runs:
-        trig_id = str(ev.get("trigger_id") or "").strip()
-        task_id = str(ev.get("task_id") or "").strip()
-        did = str(ev.get("decision_id") or ev.get("last_decision_id") or "").strip()
-        eid = str(ev.get("event_id") or "").strip()
-        status = str(ev.get("status") or "start").strip().lower() or "start"
-
-        if trig_id:
-            rkey = f"trig:{trig_id}"
-        elif task_id:
-            rkey = f"task:{task_id}"
-        elif did:
-            rkey = f"dec:{did}"
-        else:
-            rkey = f"ev:{eid}"
-
-        if did and rkey.startswith(("task:", "trig:")) and did in dec_only_start_keys:
-            old_key = dec_only_start_keys.pop(did)
-            existing = run_groups.pop(old_key, None)
-            if existing is not None and rkey not in run_groups:
-                run_groups[rkey] = existing
-
-        cur = run_groups.get(rkey)
-        if cur is None:
-            run_groups[rkey] = dict(ev)
-            if did and rkey.startswith("dec:") and status in ("start", "queued"):
-                dec_only_start_keys[did] = rkey
-        else:
-            cur_st = str(cur.get("status") or "start").strip().lower()
-            cur_p = _BRIDGE_RUN_STATUS_PRIORITY.get(cur_st, 0)
-            new_p = _BRIDGE_RUN_STATUS_PRIORITY.get(status, 0)
-            if new_p >= cur_p:
-                merged = dict(cur)
-                merged.update({k: v for k, v in ev.items() if v not in (None, "")})
-                run_groups[rkey] = merged
-            else:
-                for k in ("role", "model", "task_id", "channel", "trigger_id", "decision_id"):
-                    if not cur.get(k) and ev.get(k):
-                        cur[k] = ev[k]
-
-    by_status: Dict[str, int] = {}
-    runs_by_role: Dict[str, int] = {r: 0 for r in _CANONICAL_ROLES}
-    role_counted_dids = set(decisions_all.get("_role_counted_dids") or [])
-    combined_by_role: Dict[str, int] = dict(decisions_all.get("by_role") or {r: 0 for r in _CANONICAL_ROLES})
-
-    for ev in run_groups.values():
-        st = str(ev.get("status") or "start").strip().lower() or "start"
-        by_status[st] = by_status.get(st, 0) + 1
-        role = _extract_decision_role(ev)
-        if role:
-            runs_by_role[role] = runs_by_role.get(role, 0) + 1
-            did = str(ev.get("decision_id") or ev.get("last_decision_id") or "").strip()
-            if not did or did not in role_counted_dids:
-                combined_by_role[role] = combined_by_role.get(role, 0) + 1
-                if did:
-                    role_counted_dids.add(did)
-
-    nudges_total = len(triggered_dids)
-    converted_nudges = min(nudges_total, len(converted_nudge_keys)) if nudges_total > 0 else 0
-    conversion_rate_pct = round(100.0 * converted_nudges / nudges_total, 1) if nudges_total > 0 else 0.0
-
-    return {
-        "total_runs": len(run_groups),
-        "by_status": dict(sorted(by_status.items())),
-        "by_role": runs_by_role,
-        "combined_by_role": combined_by_role,
-        "nudges_total": nudges_total,
-        "converted_nudges": converted_nudges,
-        "conversion_rate_pct": conversion_rate_pct,
-    }
-
-
-def _summarize_stop_audits(v2_events: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    collected_ids: Set[str] = set()
-    uncollected_ids: Set[str] = set()
-    in_flight_ids: Set[str] = set()
-    not_applicable_ids: Set[str] = set()
-    for ev in v2_events:
-        if str(ev.get("event") or "").strip() != "stop_audit":
-            continue
-        aid = str(ev.get("audit_id") or ev.get("event_id") or "").strip()
-        if not aid:
-            continue
-        result = str(ev.get("result") or ev.get("status") or "").strip().lower()
-        if result == "collected":
-            collected_ids.add(aid)
-        elif result == "pack_or_relay_uncollected":
-            uncollected_ids.add(aid)
-        elif result == "background_in_flight":
-            in_flight_ids.add(aid)
-        elif result == "not_applicable":
-            not_applicable_ids.add(aid)
-
-    applicable_ids = collected_ids | uncollected_ids
-    applicable_count = len(applicable_ids)
-    uncollected_count = len(uncollected_ids)
-    in_flight_only_ids = in_flight_ids - applicable_ids
-    return {
-        "applicable_audits": applicable_count,
-        "pack_or_relay_uncollected": uncollected_count,
-        "background_in_flight_audits": len(in_flight_only_ids),
-        "not_applicable_audits": len(not_applicable_ids),
-        "uncollected_rate": round(uncollected_count / applicable_count, 6) if applicable_count > 0 else None,
-    }
-
-
-def _build_rate_readiness_check(
-    *,
-    sample_n: int,
-    min_sample: int,
-    rate: Optional[float],
-    threshold: float,
-    op: str,
-) -> Dict[str, Any]:
-    """Build a readiness rate check preserving passed=False when sample < min_sample."""
-    rate_ok = rate is not None and ((rate >= threshold) if op == ">=" else (rate <= threshold))
-    enough = int(sample_n) >= int(min_sample)
-    passed = enough and rate_ok
-    if passed:
-        status = "PASS"
-    elif not enough and (rate is None or rate_ok):
-        status = "INSUFFICIENT_SAMPLE"
-    else:
-        status = "FAIL"
-    return {
-        "passed": passed,
-        "status": status,
-        "sample_count": int(sample_n),
-        "min_sample": int(min_sample),
-        "actual": rate,
-        "required": f"{op} {threshold}",
-    }
-
-
-def _evaluate_guard_readiness(
-    v2_events: Sequence[Dict[str, Any]],
-    *,
-    malformed_lines: int,
-    window_incomplete_due_to_rotation: bool,
-    now_utc: datetime,
-) -> Dict[str, Any]:
-    """Evaluate readiness on the latest compatible policy_version (never auto-enforces)."""
-    version_latest_ts: Dict[str, str] = {}
-    for ev in v2_events:
-        pv = str(ev.get("policy_version") or "").strip()
-        if not pv:
-            continue
-        ts_val = str(ev.get("ts") or ev.get("ts_utc") or ev.get("date_local") or "")
-        if pv not in version_latest_ts or ts_val > version_latest_ts[pv]:
-            version_latest_ts[pv] = ts_val
-
-    active_pv: Optional[str] = None
-    if version_latest_ts:
-        active_pv = max(
-            version_latest_ts.keys(),
-            key=lambda pv: (_policy_version_sort_key(pv), version_latest_ts[pv]),
-        )
-
-    pv_events = (
-        [ev for ev in v2_events if str(ev.get("policy_version") or "").strip() == active_pv]
-        if active_pv is not None
-        else []
-    )
-
-    pv_dates: Set[str] = set()
-    for ev in pv_events:
-        dt_utc = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
-        d_str = _extract_event_date_str(ev, dt_utc)
-        if d_str:
-            pv_dates.add(d_str)
-
-    if pv_dates:
-        min_d = datetime.strptime(min(pv_dates), "%Y-%m-%d").date()
-        max_d = datetime.strptime(max(pv_dates), "%Y-%m-%d").date()
-        coverage_days = (max_d - min_d).days + 1
-    else:
-        coverage_days = 0
-    active_days = len(pv_dates)
-
-    pv_dec = _summarize_decision_subset(pv_events)
-    pv_conv = _compute_conversion(pv_dec)
-    pv_bridge = _summarize_bridge_episodes(
-        pv_events,
-        now_utc,
-        cross_version_events=v2_events,
-    )
-    pv_stop = _summarize_stop_audits(pv_events)
-
-    eligible_n = pv_dec["eligible"]
-    would_deny_n = pv_dec["would_deny"]
-    deny_n = int(pv_dec.get("deny", 0))
-    effective_deny_n = would_deny_n + deny_n
-    candidate_n = pv_dec["candidate"]
-    uw_rate = pv_conv["unknown_width_rate"]
-    matured_n = pv_bridge["matured_started_episodes"]
-    coll_rate = pv_bridge["collection_rate"]
-    app_audits = pv_stop["applicable_audits"]
-    uncoll_rate = pv_stop["uncollected_rate"]
-
-    checks: Dict[str, Dict[str, Any]] = {
-        "coverage_days": {
-            "passed": coverage_days >= READINESS_MIN_COVERAGE_DAYS,
-            "actual": coverage_days,
-            "required": f">= {READINESS_MIN_COVERAGE_DAYS}",
-        },
-        "rotation_window_complete": {
-            "passed": not window_incomplete_due_to_rotation,
-            "actual": not window_incomplete_due_to_rotation,
-            "required": "True",
-        },
-        "active_days": {
-            "passed": active_days >= READINESS_MIN_ACTIVE_DAYS,
-            "actual": active_days,
-            "required": f">= {READINESS_MIN_ACTIVE_DAYS}",
-        },
-        "eligible_decisions": {
-            "passed": eligible_n >= READINESS_MIN_ELIGIBLE,
-            "actual": eligible_n,
-            "required": f">= {READINESS_MIN_ELIGIBLE}",
-        },
-        "would_deny_decisions": {
-            "passed": effective_deny_n >= READINESS_MIN_WOULD_DENY,
-            "actual": effective_deny_n,
-            "required": f">= {READINESS_MIN_WOULD_DENY}",
-        },
-        "unknown_width_rate": {
-            "passed": (
-                candidate_n > 0
-                and uw_rate is not None
-                and uw_rate <= READINESS_MAX_UNKNOWN_WIDTH_RATE
-            ),
-            "actual": uw_rate,
-            "required": f"<= {READINESS_MAX_UNKNOWN_WIDTH_RATE}",
-        },
-        "malformed_lines": {
-            "passed": malformed_lines == 0,
-            "actual": malformed_lines,
-            "required": "== 0",
-        },
-        "matured_started_episodes": {
-            "passed": matured_n >= READINESS_MIN_MATURED_EPISODES,
-            "actual": matured_n,
-            "required": f">= {READINESS_MIN_MATURED_EPISODES}",
-        },
-        "bridge_collection_rate": _build_rate_readiness_check(
-            sample_n=matured_n,
-            min_sample=READINESS_MIN_MATURED_EPISODES,
-            rate=coll_rate,
-            threshold=READINESS_MIN_COLLECTION_RATE,
-            op=">=",
-        ),
-        "applicable_stop_audits": {
-            "passed": app_audits >= READINESS_MIN_APPLICABLE_AUDITS,
-            "actual": app_audits,
-            "required": f">= {READINESS_MIN_APPLICABLE_AUDITS}",
-        },
-        "stop_audit_uncollected_rate": _build_rate_readiness_check(
-            sample_n=app_audits,
-            min_sample=READINESS_MIN_APPLICABLE_AUDITS,
-            rate=uncoll_rate,
-            threshold=READINESS_MAX_UNCOLLECTED_RATE,
-            op="<=",
-        ),
-    }
-
-    failed_checks = [k for k, v in checks.items() if not v["passed"]]
-    all_passed = active_pv is not None and not failed_checks
-
-    soft_nudges = sum(
-        1
-        for ev in pv_events
-        if str(ev.get("event") or "") == "soft_nudge"
-        or (
-            str(ev.get("event") or "") == "guard_decision"
-            and str(ev.get("action") or "") == "nudge"
-        )
-    )
-    pragmatic_checks = {
-        "active_days_gte_5": {"passed": active_days >= 5, "actual": active_days, "required": ">= 5"},
-        "eligible_gte_20": {"passed": eligible_n >= 20, "actual": eligible_n, "required": ">= 20"},
-        "signal_hits_gte_5": {
-            "passed": (effective_deny_n + soft_nudges) >= 5,
-            "actual": effective_deny_n + soft_nudges,
-            "required": ">= 5",
-        },
-        "collected_episodes_gte_3": {
-            "passed": pv_bridge["collected_episodes"] >= 3,
-            "actual": pv_bridge["collected_episodes"],
-            "required": ">= 3",
-        },
-        "unknown_width_lte_0_15": {
-            "passed": (uw_rate is None) or (uw_rate <= 0.15),
-            "actual": uw_rate,
-            "required": "<= 0.15",
-        },
-        "malformed_lines_eq_0": {"passed": malformed_lines == 0, "actual": malformed_lines, "required": "== 0"},
-    }
-    pragmatic_failed = [k for k, v in pragmatic_checks.items() if not v["passed"]]
-    advisory_readiness = {
-        "shadow_to_advisory": "READY_FOR_ADVISORY",
-        "advisory_to_enforce": (
-            "READY_FOR_PRAGMATIC_ENFORCE" if not pragmatic_failed else "COLLECTING"
-        ),
-        "checks": pragmatic_checks,
-        "failed_checks": pragmatic_failed,
-    }
-
-    return {
-        "status": "READY_FOR_REVIEW" if all_passed else "INSUFFICIENT_DATA",
-        "human_review_required": True,
-        "auto_enforce_allowed": False,
-        "policy_version": active_pv,
-        "coverage_days": coverage_days,
-        "active_days": active_days,
-        "checks": checks,
-        "failed_checks": failed_checks,
-        "advisory_readiness": advisory_readiness,
-    }
-
-
-_FUNNEL_CACHE_FILENAME = ".guard_funnel_cache.v1.json"
-_FUNNEL_ROWS_CACHE_FILENAME = ".guard_funnel_cache.v1.rows.json"
-_FUNNEL_CACHE_VERSION = 1
-_FUNNEL_SNAPSHOT_LIMIT = 16
-_FUNNEL_SLIM_KEYS: Tuple[str, ...] = (
-    "schema_version",
-    "event_id",
-    "event",
-    "event_type",
-    "ts",
-    "ts_utc",
-    "date_local",
-    "synthetic",
-    "workspace_hash",
-    "session_hash",
-    "episode_id",
-    "decision_id",
-    "last_decision_id",
-    "trigger_id",
-    "task_id",
-    "audit_id",
-    "candidate",
-    "eligible",
-    "unknown_width",
-    "action",
-    "reason",
-    "intent_tier",
-    "intent_score",
-    "bg_skip_reason",
-    "role",
-    "role_label",
-    "recommended_model",
-    "model",
-    "web_model",
-    "channel",
-    "status",
-    "result",
-    "policy_version",
-    "mode",
-)
-
-
-def _can_write_funnel_cache(t_dir: Path) -> bool:
-    if not os.environ.get("PYTEST_CURRENT_TEST"):
-        return True
-    try:
-        prod_dir = (
-            Path.home() / ".local" / "share" / "agy-gemini-bridge" / "telemetry"
-        ).resolve()
-        resolved = t_dir.expanduser().resolve()
-        return resolved != prod_dir and prod_dir not in resolved.parents
-    except OSError:
-        return False
-
-
-def _read_json_dict_safe(path: Path) -> Optional[Dict[str, Any]]:
-    try:
-        if not path.is_file():
-            return None
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else None
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        return None
-
-
-def _collect_funnel_file_stamps(
-    t_dir: Path, max_archives: int
-) -> Tuple[List[Tuple[str, str, int, int, int]], Dict[int, bool]]:
-    suffixes = [f".{k}" for k in range(max_archives, 0, -1)] + [""]
-    archive_exists = {k: False for k in range(1, max_archives + 1)}
-    stamps: List[Tuple[str, str, int, int, int]] = []
-    for suffix in suffixes:
-        fname = f"guard_funnel.jsonl{suffix}"
-        fpath = t_dir / fname
-        try:
-            st = fpath.stat()
-        except OSError:
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            continue
-        if suffix:
-            archive_exists[int(suffix[1:])] = True
-        mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
-        stamps.append((fname, suffix, int(st.st_ino), int(st.st_size), mtime_ns))
-    return stamps, archive_exists
-
-
-def _parse_funnel_bytes_range(
-    fpath: Path,
-    start_offset: int,
-    *,
-    is_active: bool,
-) -> Tuple[List[Dict[str, Any]], int, bool, int, int, int]:
-    rows: List[Dict[str, Any]] = []
-    offset = start_offset
-    partial_tail = False
-    physical_complete = 0
-    parsed_events = 0
-    malformed_lines = 0
-    slim_keys = _FUNNEL_SLIM_KEYS
+def _boundary_sha1(fpath: Path, offset: int):
+    if offset <= 0: return hashlib.sha1(b"").hexdigest(), hashlib.sha1(b"").hexdigest()
     with open(fpath, "rb") as fh:
-        if start_offset > 0:
-            fh.seek(start_offset)
-        for raw_bytes in fh:
-            if not raw_bytes.strip():
-                if raw_bytes.endswith(b"\n"):
-                    offset += len(raw_bytes)
+        head = hashlib.sha1(fh.read(min(256, offset))).hexdigest()
+        if (ts := max(0, offset - 256)) > 0: fh.seek(ts)
+        return head, hashlib.sha1(fh.read(offset - ts)).hexdigest()
+
+def _iter_lines(fpath: Path, start_offset: int, *, is_active: bool):
+    offset = start_offset
+    with open(fpath, "rb") as fh:
+        if offset > 0: fh.seek(offset)
+        data = fh.read()
+    if not data: return
+    ptail = is_active and not data.endswith(b"\n")
+    chunk = (data[:(nl + 1)] if (nl := data.rfind(b"\n")) >= 0 else b"") if ptail else data
+    if chunk:
+        txt = chunk.decode("utf-8", errors="replace")
+        trigs = []
+        if "@" in txt:
+            trigs.append("@")
+        if "/" in txt:
+            for t in ("/home", "/Users", "/public", "/tmp", "/root", "/var", "/opt", "/mnt", "/run/user", "~/"):
+                if t in txt:
+                    trigs.append(t)
+        if "\\" in txt:
+            for t in ("\\u", "\\/"):
+                if t in txt:
+                    trigs.append(t)
+        has_trig = bool(trigs)
+        san_re = re.compile("|".join(map(re.escape, trigs))) if has_trig else None
+        has_na, fast_off = (not txt.isascii()), (b"\r" not in chunk)
+        dec, em_re = _JSON_DECODE, _EMOJI_RE
+        for rl in txt.splitlines():
+            offset += (len(rl) + 1) if (fast_off or rl.isascii()) else (len(rl.encode("utf-8")) + 1)
+            if not rl or rl.isspace(): continue
+            try: item = dec(rl)
+            except json.JSONDecodeError: item = None
+            if type(item) is not dict:
+                yield None, offset, True, False
                 continue
-            raw_line = raw_bytes.decode("utf-8", errors="replace")
-            try:
-                item = json.loads(raw_line)
-            except json.JSONDecodeError:
-                if is_active and not raw_bytes.endswith(b"\n"):
-                    partial_tail = True
-                    break
-                physical_complete += 1
-                malformed_lines += 1
-                offset += len(raw_bytes)
+            if (has_trig and san_re.search(rl) is not None) or (has_na and not rl.isascii() and em_re.search(rl) is not None): item = _sanitize_obj(item)
+            yield item, offset, False, False
+    if ptail: yield None, offset, False, True
+
+def _collect_stamps(t_dir: Path, max_arch: int):
+    arch_ex, stamps = {k: False for k in range(1, max_arch + 1)}, []
+    for suf in [f".{k}" for k in range(max_arch, 0, -1)] + [""]:
+        with contextlib.suppress(OSError):
+            st = (t_dir / (fn := f"guard_funnel.jsonl{suf}")).stat()
+            if stat.S_ISREG(st.st_mode):
+                if suf: arch_ex[int(suf[1:])] = True
+                stamps.append((fn, suf, int(st.st_dev), int(st.st_ino), int(st.st_size), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), 0 if suf else 1))
+    return stamps, arch_ex
+
+def _funnel_rm(files_read, skipped, earliest, phys, parsed, mal, dups, ptail, max_arch, arch_ex):
+    return {"files_read": files_read, "skipped_older_archives": skipped, "earliest_skipped_date": earliest, "physical_lines": phys, "parsed_events": parsed, "malformed_lines": mal, "duplicate_event_ids": dups, "partial_tail": ptail, "max_archives": max_arch, "has_archive_3": arch_ex.get(3, False), "has_oldest_archive": arch_ex[max_arch], "has_archive_gap": any(arch_ex[k] and not arch_ex[k - 1] for k in range(2, max_arch + 1)), "last_dup_eids": dups}
+
+def _read_guard_funnel_files(telemetry_dir: Path, *, cutoff_date_str: Optional[str] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Read guard_funnel.jsonl and rotated archives .1..N with cross-file event_id dedup."""
+    max_arch, skip_b = _resolve_funnel_max_archives(), _skip_before(cutoff_date_str)
+    stamps, arch_ex = _collect_stamps(telemetry_dir, max_arch)
+    seen_eids, deduped, files_read, skipped, earliest, phys, parsed, mal, dups, ptail = set(), [], [], [], None, 0, 0, 0, 0, False
+    for fn, _s_, _dv, _ino, _sz, _mt, ia in stamps:
+        if not ia and skip_b is not None:
+            fd, ld = _sample_bounds(telemetry_dir / fn)
+            if fd is not None and ld is not None and max(fd, ld) < skip_b:
+                skipped.append(fn)
+                earliest = min(fd, ld) if (earliest is None or min(fd, ld) < earliest) else earliest
                 continue
-            if not isinstance(item, dict):
-                physical_complete += 1
-                malformed_lines += 1
-                offset += len(raw_bytes)
-                continue
-            physical_complete += 1
-            parsed_events += 1
-            clean_item = _sanitize_obj(item) if _needs_line_sanitize(raw_line) else item
-            rows.append({k: clean_item[k] for k in slim_keys if k in clean_item})
-            offset += len(raw_bytes)
-    return rows, offset, partial_tail, physical_complete, parsed_events, malformed_lines
-
-
-def _build_file_partial_summary(rows: Sequence[Dict[str, Any]]) -> Dict[str, int]:
-    gd = 0
-    elig = 0
-    nudge = 0
-    would_deny = 0
-    deny = 0
-    for ev in rows:
-        if ev.get("event") == "guard_decision":
-            gd += 1
-            if ev.get("eligible") is True:
-                elig += 1
-            act = ev.get("action")
-            w = 1 + max(0, int(ev.get("suppressed_count") or 0))
-            if act == "nudge":
-                nudge += w
-            elif act == "would_deny":
-                would_deny += w
-            elif act == "deny":
-                deny += w
-    return {
-        "events": len(rows),
-        "guard_decisions": gd,
-        "eligible": elig,
-        "nudges": nudge,
-        "would_deny": would_deny,
-        "deny": deny,
-    }
-
-
-def _next_episode_maturity_epoch(
-    v2_events: Sequence[Dict[str, Any]], now_epoch: float
-) -> Optional[float]:
-    started: Dict[Tuple[str, int], Optional[float]] = {}
-    collected: Set[Tuple[str, int]] = set()
-    for ev in v2_events:
-        ev_name = str(ev.get("event") or "").strip()
-        if ev_name not in ("bridge_started", "bridge_collected", "stop_audit"):
-            continue
-        raw_ep = ev.get("episode_id")
-        if raw_ep is None or isinstance(raw_ep, bool):
-            continue
-        try:
-            ep_key = (str(ev.get("workspace_hash") or "").strip(), int(raw_ep))
-        except (TypeError, ValueError):
-            continue
-        if ev_name == "bridge_collected":
-            collected.add(ep_key)
-        elif ev_name == "stop_audit":
-            if str(ev.get("result") or ev.get("status") or "").strip().lower() == "collected":
-                collected.add(ep_key)
-        elif ev_name == "bridge_started":
-            dt = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
-            ts_ep = dt.timestamp() if dt is not None else None
-            prev = started.get(ep_key)
-            if ep_key not in started or (ts_ep is not None and (prev is None or ts_ep < prev)):
-                started[ep_key] = ts_ep
-    earliest: Optional[float] = None
-    for ep_key, st_ep in started.items():
-        if ep_key in collected or st_ep is None:
-            continue
-        mat_ep = st_ep + BRIDGE_MATURE_SECONDS
-        if mat_ep > now_epoch and (earliest is None or mat_ep < earliest):
-            earliest = mat_ep
-    return earliest
-
-
-def _read_guard_funnel_cached(
-    t_dir: Path,
-    stamps: Sequence[Tuple[str, str, int, int, int]],
-    archive_exists: Dict[int, bool],
-    max_archives: int,
-    *,
-    window_days: int,
-    include_synthetic: bool,
-    ws_filter: Optional[str],
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any], bool]:
-    rows_cache_path = t_dir / _FUNNEL_ROWS_CACHE_FILENAME
-    rows_cache = _read_json_dict_safe(rows_cache_path) if stamps else None
-    rows_files_raw = (
-        rows_cache.get("files")
-        if isinstance(rows_cache, dict)
-        and rows_cache.get("version") == _FUNNEL_CACHE_VERSION
-        and isinstance(rows_cache.get("files"), dict)
-        else {}
-    )
-    by_identity: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
-    for entry in rows_files_raw.values():
-        if (
-            isinstance(entry, dict)
-            and isinstance(entry.get("ino"), int)
-            and isinstance(entry.get("size"), int)
-            and isinstance(entry.get("mtime_ns"), int)
-            and isinstance(entry.get("offset"), int)
-            and isinstance(entry.get("rows"), list)
-        ):
-            ident = (entry["ino"], entry["size"], entry["mtime_ns"])
-            by_identity[ident] = entry
-
-    rows_dirty = False
-    new_rows_files: Dict[str, Dict[str, Any]] = {}
-    meta_files_summary: Dict[str, Dict[str, Any]] = {}
-
-    def _get_bounds(
-        fname: str,
-        fpath: Path,
-        ident: Tuple[int, int, int],
-        *,
-        incl_synth: bool,
-    ) -> Tuple[Optional[str], Optional[str]]:
-        key = "sample_bounds_all" if incl_synth else "sample_bounds_nonsynth"
-        cand = new_rows_files.get(fname) or by_identity.get(ident)
-        if isinstance(cand, dict):
-            cached_b = cand.get(key)
-            if isinstance(cached_b, list) and len(cached_b) == 2:
-                return cached_b[0], cached_b[1]
-        b0, b1 = _sample_funnel_file_date_bounds(fpath, include_synthetic=incl_synth)
-        if isinstance(cand, dict):
-            cand[key] = [b0, b1]
-        return b0, b1
-
-    hint_cutoff: Optional[str] = None
-    if ws_filter is None and any(archive_exists.values()):
-        for fname, suffix, ino, size, mtime_ns in stamps:
-            if suffix == "":
-                first_d, last_d = _get_bounds(
-                    fname,
-                    t_dir / fname,
-                    (ino, size, mtime_ns),
-                    incl_synth=include_synthetic,
-                )
-                hint_anchor_str = (
-                    max(d for d in (first_d, last_d) if d)
-                    if (first_d or last_d)
-                    else None
-                )
-                if hint_anchor_str:
-                    try:
-                        hint_dt = datetime.strptime(hint_anchor_str, "%Y-%m-%d").date()
-                        hint_cutoff = (
-                            hint_dt - timedelta(days=window_days - 1)
-                        ).strftime("%Y-%m-%d")
-                    except ValueError:
-                        hint_cutoff = None
+        files_read.append(fn)
+        for clean, _off, is_mal, is_pt in _iter_lines(telemetry_dir / fn, 0, is_active=bool(ia)):
+            phys += 1
+            if is_pt:
+                ptail = True
                 break
-
-    skip_before_date: Optional[str] = None
-    if hint_cutoff and _DATE_RE.match(hint_cutoff):
-        try:
-            c_dt = datetime.strptime(hint_cutoff, "%Y-%m-%d").date()
-            skip_before_date = (c_dt - timedelta(days=1)).strftime("%Y-%m-%d")
-        except ValueError:
-            skip_before_date = None
-
-    has_archive_gap = any(
-        archive_exists[k] and not archive_exists[k - 1]
-        for k in range(2, max_archives + 1)
-    )
-
-    seen_event_ids: Set[str] = set()
-    deduped_events: List[Dict[str, Any]] = []
-    files_read: List[str] = []
-    skipped_older_archives: List[str] = []
-    earliest_skipped_date: Optional[str] = None
-    physical_lines = 0
-    parsed_events = 0
-    malformed_lines = 0
-    duplicate_event_ids = 0
-    partial_tail = False
-
-    for fname, suffix, ino, size, mtime_ns in stamps:
-        fpath = t_dir / fname
-        is_active = suffix == ""
-        ident = (ino, size, mtime_ns)
-
-        if not is_active and skip_before_date is not None:
-            first_d, last_d = _get_bounds(fname, fpath, ident, incl_synth=True)
-            if (
-                first_d is not None
-                and last_d is not None
-                and max(first_d, last_d) < skip_before_date
-            ):
-                skipped_older_archives.append(fname)
-                cand_min = min(first_d, last_d)
-                if earliest_skipped_date is None or cand_min < earliest_skipped_date:
-                    earliest_skipped_date = cand_min
-                cached_skip = by_identity.get(ident)
-                if cached_skip is not None:
-                    new_rows_files[fname] = cached_skip
+            if is_mal or clean is None:
+                mal += 1
                 continue
-
-        cached_exact = by_identity.get(ident)
-        if cached_exact is not None:
-            entry = cached_exact
-        else:
-            cached_name = rows_files_raw.get(fname)
-            can_append = (
-                isinstance(cached_name, dict)
-                and cached_name.get("ino") == ino
-                and isinstance(cached_name.get("offset"), int)
-                and isinstance(cached_name.get("size"), int)
-                and isinstance(cached_name.get("rows"), list)
-                and size >= int(cached_name["offset"])
-                and size >= int(cached_name["size"])
-                and (
-                    size > int(cached_name["size"])
-                    or mtime_ns == int(cached_name.get("mtime_ns", -1))
-                )
-            )
-            if can_append:
-                start_offset = int(cached_name["offset"])
-                (
-                    delta_rows,
-                    new_offset,
-                    new_ptail,
-                    delta_phys,
-                    delta_parsed,
-                    delta_malformed,
-                ) = _parse_funnel_bytes_range(fpath, start_offset, is_active=is_active)
-                file_rows = list(cached_name["rows"]) + delta_rows
-                phys_complete = int(cached_name.get("physical_lines_complete", 0)) + delta_phys
-                parsed_cnt = int(cached_name.get("parsed_events", 0)) + delta_parsed
-                malformed_cnt = int(cached_name.get("malformed_lines", 0)) + delta_malformed
-            else:
-                # SAFETY: Inode changed, truncated, or modified in-place -> rebuild from offset 0.
-                (
-                    file_rows,
-                    new_offset,
-                    new_ptail,
-                    phys_complete,
-                    parsed_cnt,
-                    malformed_cnt,
-                ) = _parse_funnel_bytes_range(fpath, 0, is_active=is_active)
-
-            b_all_0, b_all_1 = _sample_funnel_file_date_bounds(fpath, include_synthetic=True)
-            entry = {
-                "ino": ino,
-                "size": size,
-                "mtime_ns": mtime_ns,
-                "offset": new_offset,
-                "partial_tail": new_ptail,
-                "physical_lines_complete": phys_complete,
-                "parsed_events": parsed_cnt,
-                "malformed_lines": malformed_cnt,
-                "sample_bounds_all": [b_all_0, b_all_1],
-                "rows": file_rows,
-            }
-            if is_active:
-                b_ns_0, b_ns_1 = _sample_funnel_file_date_bounds(fpath, include_synthetic=False)
-                entry["sample_bounds_nonsynth"] = [b_ns_0, b_ns_1]
-            rows_dirty = True
-
-        new_rows_files[fname] = entry
-        file_ptail = bool(entry.get("partial_tail", False))
-        file_phys = int(entry.get("physical_lines_complete", 0)) + (1 if file_ptail else 0)
-        file_parsed = int(entry.get("parsed_events", 0))
-        file_malformed = int(entry.get("malformed_lines", 0))
-        bounds_all = entry.get("sample_bounds_all") or [None, None]
-        meta_files_summary[fname] = {
-            "ino": ino,
-            "size": size,
-            "mtime_ns": mtime_ns,
-            "offset": int(entry.get("offset", 0)),
-            "partial_tail": file_ptail,
-            "physical_lines": file_phys,
-            "parsed_events": file_parsed,
-            "malformed_lines": file_malformed,
-            "first_date": bounds_all[0],
-            "last_date": bounds_all[1],
-            "partial_summary": _build_file_partial_summary(entry["rows"]),
-        }
-
-        files_read.append(fname)
-        physical_lines += file_phys
-        parsed_events += file_parsed
-        malformed_lines += file_malformed
-        if file_ptail:
-            partial_tail = True
-
-        for ev in entry["rows"]:
-            eid = str(ev.get("event_id") or "").strip()
-            if eid:
-                if eid in seen_event_ids:
-                    duplicate_event_ids += 1
+            parsed += 1
+            if (eid := _s(clean, "event_id")):
+                if eid in seen_eids:
+                    dups += 1
                     continue
-                seen_event_ids.add(eid)
-            deduped_events.append(ev)
+                seen_eids.add(eid)
+            deduped.append(clean)
+    return deduped, _funnel_rm(files_read, skipped, earliest, phys, parsed, mal, dups, ptail, max_arch, arch_ex)
 
-    if set(new_rows_files.keys()) != set(rows_files_raw.keys()):
-        rows_dirty = True
+def _ep_tuple(ev):
+    r, ws = ev.get("episode_id"), ev.get("workspace_hash")
+    wss = ws.strip() if type(ws) is str else str(ws or "").strip()
+    if type(r) is int:
+        return (wss, r)
+    if r is None or isinstance(r, bool):
+        return None
+    with contextlib.suppress(TypeError, ValueError):
+        return (wss, int(r))
+    return None
 
-    read_meta = {
-        "files_read": files_read,
-        "skipped_older_archives": skipped_older_archives,
-        "earliest_skipped_date": earliest_skipped_date,
-        "physical_lines": physical_lines,
-        "parsed_events": parsed_events,
-        "malformed_lines": malformed_lines,
-        "duplicate_event_ids": duplicate_event_ids,
-        "partial_tail": partial_tail,
-        "max_archives": max_archives,
-        "has_archive_3": archive_exists.get(3, False),
-        "has_oldest_archive": archive_exists[max_archives],
-        "has_archive_gap": has_archive_gap,
-    }
-    return deduped_events, read_meta, {"files": new_rows_files, "meta_files": meta_files_summary}, rows_dirty
+def _trig_reason(ev):
+    rsn_o, act_o, tier_o = ev.get("reason"), ev.get("action"), ev.get("intent_tier")
+    rsn = rsn_o.strip().lower() if type(rsn_o) is str else str(rsn_o or "").strip().lower()
+    act = act_o.strip().lower() if type(act_o) is str else str(act_o or "").strip().lower()
+    if rsn in _RB_REASONS:
+        return "read-budget"
+    if rsn in ("heavy_intent_prompt", "heavy", "repo_planning"):
+        return "heavy"
+    if rsn in ("everyday_intent_prompt", "everyday"):
+        return "everyday"
+    if act in _TRIG_ACTS:
+        tier = tier_o.strip().lower() if type(tier_o) is str else str(tier_o or "").strip().lower()
+        return "everyday" if tier == "everyday" else "heavy"
+    if rsn == "near_miss" or (act == "none" and rsn in ("below_threshold", "unknown_width") and ((_to_int(ev.get("intent_score")) or 0) > 0 or ev.get("candidate") is True or ev.get("eligible") is True)):
+        return "near_miss"
+    return None
 
+def _digest_inline_counts(ev):
+    t0_c, ca_c = ev.get("tier0_count"), ev.get("cached_count")
+    if isinstance(t0_c, int) or isinstance(ca_c, int):
+        return max(0, int(t0_c or 0)), max(0, int(ca_c or 0))
+    if ev.get("cached") is True:
+        return 0, 1
+    tr = ev.get("tier") or ev.get("digest_tier") or ev.get("source") or ev.get("kind") or ev.get("reason") or ""
+    ts = tr.strip().lower() if type(tr) is str else str(tr).strip().lower()
+    return (0, 1) if ("cached" in ts or "tier1" in ts or "tier2" in ts or "hit" in ts) else (1, 0)
 
-def summarize_guard_funnel(
-    telemetry_dir: Path,
-    *,
-    days: int = 14,
-    include_synthetic: bool = False,
-    workspace_hash: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Read, deduplicate, aggregate, and evaluate readiness for guard_funnel.jsonl (+ .1..5)."""
-    t_dir = Path(telemetry_dir).expanduser().resolve()
-    window_days = max(1, int(days))
-    ws_filter = workspace_hash.strip() if isinstance(workspace_hash, str) and workspace_hash.strip() else None
-    now_utc = _utc_now_dt()
-    now_epoch = now_utc.timestamp()
+def _swarm_adoption_dict(sw):
+    s = list(sw or ()) + [0] * 8
+    return {"swarm_s1_injected": s[0], "swarm_digest_inlined": s[1] + s[2], "swarm_digest_inlined_tier0_map": s[1], "swarm_digest_inlined_cached": s[2], "swarm_digest_predispatched": s[3], "readonly_role_redirected": s[4], "m1_failopen_retry": s[5], "subagent_denied_to_bridge": s[6], "b8_stale_reset": s[7]}
 
-    max_archives = _resolve_funnel_max_archives()
-    stamps, archive_exists = _collect_funnel_file_stamps(t_dir, max_archives)
-    stamp_list = [[fn, ino, sz, mt] for fn, _suf, ino, sz, mt in stamps]
-    q_key = f"{window_days}|{1 if include_synthetic else 0}|{ws_filter or ''}"
-    meta_cache_path = t_dir / _FUNNEL_CACHE_FILENAME
-    meta_cache: Optional[Dict[str, Any]] = _read_json_dict_safe(meta_cache_path) if stamps else None
-
-    if (
-        stamps
-        and isinstance(meta_cache, dict)
-        and meta_cache.get("version") == _FUNNEL_CACHE_VERSION
-        and meta_cache.get("max_archives") == max_archives
-    ):
-        snap = (meta_cache.get("snapshots") or {}).get(q_key)
-        if (
-            isinstance(snap, dict)
-            and snap.get("file_stamps") == stamp_list
-            and isinstance(snap.get("summary"), dict)
-        ):
-            next_mat = snap.get("next_maturity_epoch")
-            mat_valid = next_mat is None or now_epoch < float(next_mat)
-            today_valid = (not snap.get("uses_local_today")) or (
-                snap.get("local_today") == _local_today_str()
-            )
-            if mat_valid and today_valid:
-                return snap["summary"]
-
-    deduped_events, read_meta, cache_bundle, rows_dirty = _read_guard_funnel_cached(
-        t_dir,
-        stamps,
-        archive_exists,
-        max_archives,
-        window_days=window_days,
-        include_synthetic=include_synthetic,
-        ws_filter=ws_filter,
-    )
-
-    non_synth_events: List[Dict[str, Any]] = []
-    synthetic_excluded = 0
-    for ev in deduped_events:
-        if ev.get("synthetic") is True and not include_synthetic:
-            synthetic_excluded += 1
-            continue
-        non_synth_events.append(ev)
-
-    file_dates: List[str] = []
-    for ev in non_synth_events:
-        raw_d = ev.get("date_local")
-        if isinstance(raw_d, str) and len(raw_d) == 10 and _DATE_RE.match(raw_d):
-            file_dates.append(raw_d)
-        else:
-            dt_utc = _parse_ts_utc(ev.get("ts") or ev.get("ts_utc"))
-            d_str = _extract_event_date_str(ev, dt_utc)
-            if d_str:
-                file_dates.append(d_str)
-
-    if ws_filter is not None:
-        scoped_events = [
-            ev for ev in non_synth_events
-            if str(ev.get("workspace_hash") or "").strip() == ws_filter
-        ]
+def _ingest_ev(buckets, sp_map, ev, *, leg, ev_raw, bulk_sa=True, bk_cache=None):
+    g = ev.get
+    syn = 1 if g("synthetic") is True else 0
+    ws_r, mode_r, pv_r = g("workspace_hash"), g("mode"), g("policy_version")
+    raw_d, raw_ts = g("date_local"), (g("ts") or g("ts_utc"))
+    iso_fast = type(raw_ts) is str and len(raw_ts) == 20 and raw_ts[10] == "T" and raw_ts[19] == "Z"
+    ts_d = raw_ts[:10] if iso_fast else None
+    ck = (raw_d, ts_d, syn, ws_r, mode_r, pv_r) if iso_fast else None
+    if ck is not None and bk_cache is not None and bk_cache[0] == ck:
+        _, d_str, udate, ws, bkey, b = bk_cache
+        nts = raw_ts
     else:
-        scoped_events = non_synth_events
-
-    scoped_dates: List[str] = []
-    scoped_ts_strs: List[str] = []
-    parsed_scoped: List[Tuple[Dict[str, Any], Optional[datetime], str]] = []
-    for ev in scoped_events:
-        raw_d = ev.get("date_local")
-        raw_ts_in = ev.get("ts") or ev.get("ts_utc")
-        if (
-            isinstance(raw_d, str)
-            and len(raw_d) == 10
-            and _DATE_RE.match(raw_d)
-            and isinstance(raw_ts_in, str)
-            and _UTC_Z_TS_RE.match(raw_ts_in)
-        ):
-            d_str = raw_d
-            dt_utc = None
-            raw_ts = raw_ts_in
+        ws = ws_r.strip() if type(ws_r) is str else str(ws_r or "").strip()
+        mode = (mode_r.strip() if type(mode_r) is str else str(mode_r or "unknown").strip()) or "unknown"
+        pv = pv_r.strip() if type(pv_r) is str else str(pv_r or "").strip()
+        if type(raw_d) is str and raw_d in _VALID_DATES:
+            d_str = udate = raw_d
+            if iso_fast and (ts_d == raw_d or _is_date(ts_d)):
+                nts = raw_ts
+            else:
+                dt = _parse_ts(raw_ts)
+                nts = dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt else str(raw_ts or raw_d or "").strip()
+        elif iso_fast and _is_date(ts_d):
+            nts = raw_ts
+            d_str = ts_d
+            udate = (raw_d.strip()[:10] if type(raw_d) is str and len(raw_d.strip()) >= 10 else "") or d_str
         else:
-            dt_utc = _parse_ts_utc(raw_ts_in)
-            d_str = _extract_event_date_str(ev, dt_utc)
-            raw_ts = (
-                dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-                if dt_utc is not None
-                else str(raw_ts_in or d_str or "").strip()
-            )
-        if d_str:
-            scoped_dates.append(d_str)
-        if raw_ts:
-            scoped_ts_strs.append(raw_ts)
-        parsed_scoped.append((ev, dt_utc, d_str))
+            dt = _parse_ts(raw_ts)
+            nts = dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt else str(raw_ts or raw_d or "").strip()
+            if _is_date(raw_d):
+                d_str = udate = raw_d
+            else:
+                d_str = nts[:10] if len(nts) >= 10 and _is_date(nts[:10]) else ""
+                udate = _udate(ev)
+        bkey = f"{d_str}\x1f{syn}\x1f{ws}\x1f{mode}\x1f{pv}"
+        b = buckets.get(bkey)
+        if b is None:
+            b = buckets[bkey] = {**_ZERO_BKT, "sa": [0, 0, 0, 0, 0], "sw": [0, 0, 0, 0, 0, 0, 0, 0], "ev": {}, "ep": {}, "inelig_r": {}}
+        if ck is not None and bk_cache is not None and _is_date(d_str):
+            bk_cache[:] = [ck, d_str, udate, ws, bkey, b]
 
-    anchor_candidates = scoped_dates or file_dates
-    anchor_date_str = max(anchor_candidates) if anchor_candidates else _local_today_str()
-    try:
-        anchor_dt = datetime.strptime(anchor_date_str, "%Y-%m-%d").date()
-    except ValueError:
-        anchor_dt = datetime.strptime(_local_today_str(), "%Y-%m-%d").date()
-        anchor_date_str = anchor_dt.strftime("%Y-%m-%d")
-    cutoff_date_str = (anchor_dt - timedelta(days=window_days - 1)).strftime("%Y-%m-%d")
+    b["n"] += 1
+    if leg:
+        b["leg"] += 1
+    else:
+        rts = raw_ts if type(raw_ts) is str else str(raw_ts or d_str or "")
+        if rts > b["rts1"]:
+            b["rts1"] = rts
+    if nts:
+        if not b["ts0"] or nts < b["ts0"]:
+            b["ts0"] = nts
+        if nts > b["ts1"]:
+            b["ts1"] = nts
+    raw_ev_o, raw_et_o = g("event"), g("event_type")
+    ev_name = ev_raw or ((raw_et_o.strip() if type(raw_et_o) is str else str(raw_et_o or "unknown").strip()) or "unknown")
+    b_ev = b["ev"]
+    b_ev[ev_name] = b_ev.get(ev_name, 0) + 1
+    raw_ep = g("episode_id")
+    ep_t = (ws, raw_ep) if type(raw_ep) is int else (None if raw_ep is None else _ep_tuple(ev))
+    if ep_t is not None:
+        ep_l = b["ep"].setdefault(ev_name, [])
+        if not (ep_l and ep_l[-1][1] == ep_t[1] and ep_l[-1][0] == ep_t[0]):
+            pair = [ep_t[0], ep_t[1]]
+            if pair not in ep_l:
+                ep_l.append(pair)
 
-    earliest_dates = list(file_dates)
-    if read_meta.get("earliest_skipped_date"):
-        earliest_dates.append(str(read_meta["earliest_skipped_date"]))
-    file_earliest_date = min(earliest_dates) if earliest_dates else None
-    window_incomplete_due_to_rotation = bool(read_meta["has_archive_gap"]) or (
-        bool(read_meta["has_oldest_archive"])
-        and (file_earliest_date is None or file_earliest_date > cutoff_date_str)
-    )
+    did_o = g("decision_id")
+    did = did_o.strip() if type(did_o) is str else str(did_o or "").strip()
+    if not leg and ev_raw == "stop_audit" and not did:
+        res_o = g("result") or g("status")
+        res_l = res_o.strip().lower() if type(res_o) is str else str(res_o or "").strip().lower()
+        if bulk_sa:
+            if (sa_idx := _SA_RES_IDX.get(res_l)) is not None:
+                b["sa"][sa_idx] += 1
+            if (raw_et_o is None or raw_et_o == "stop_audit" or (type(raw_et_o) is str and raw_et_o.strip().lower() == "stop_audit")) and g("status") == "pack_or_relay_uncollected":
+                b["sa"][4] += 1
+        if res_l == "collected" and ep_t is not None:
+            sp_sa = {"event": "stop_audit", "event_id": g("event_id"), "result": "collected", "episode_id": ep_t[1], "_sa_ep": 1}
+            if (ts_v := g("ts") or g("ts_utc")):
+                sp_sa["ts"] = ts_v
+            if (sh_v := g("session_hash")):
+                sp_sa["session_hash"] = sh_v
+            sp_map.setdefault(bkey, []).append(sp_sa)
+        return d_str, syn
 
-    window_events: List[Dict[str, Any]] = []
-    for ev, _dt_utc, d_str in parsed_scoped:
-        if not d_str or d_str >= cutoff_date_str:
-            window_events.append(ev)
+    act_o, rsn_o = g("action"), g("reason")
+    act = act_o.strip() if type(act_o) is str else str(act_o or "").strip()
+    rsn_l = (rsn_o.strip().lower() if type(rsn_o) is str else str(rsn_o or "below_threshold").strip().lower()) or "below_threshold"
+    if not leg and ev_raw == "guard_decision" and act not in _TRIG_ACTS and g("unknown_width") is not True and not (g("bg_skip_reason") or "").strip():
+        b["gd_n"] += 1
+        cb, eb = g("candidate"), g("eligible")
+        if cb is True:
+            b["cand"] += 1
+        if eb is True:
+            b["elig"] += 1
+        elif eb is False:
+            b["inelig"] += 1
+            ir = (rsn_o.strip() if type(rsn_o) is str else str(rsn_o or "unspecified").strip()) or "unspecified"
+            b["inelig_r"][ir] = b["inelig_r"].get(ir, 0) + 1
+        if act == "none" and rsn_l in ("below_threshold", "unknown_width"):
+            if cb is True or eb is True or (type(g("intent_score")) is int and ev["intent_score"] > 0) or ((_to_int(g("intent_score")) or 0) > 0):
+                b["nm"] += 1
+        elif _trig_reason(ev) == "near_miss":
+            b["nm"] += 1
+        if rsn_l == "override_local_only":
+            b["ov"] += 1
+        return d_str, syn
+    u_et = ev_name.lower() if (raw_et_o is raw_ev_o or raw_et_o is None) else ((raw_et_o.strip().lower() if type(raw_et_o) is str else str(raw_et_o or ev_name).strip().lower()) or ev_name.lower())
+    if leg and u_et == "guard_decision" and act.lower() not in _TRIG_ACTS and not did:
+        b["leg_gd"] += 1
+        if rsn_l == "override_local_only":
+            b["leg_ov"] += 1
+        return d_str, syn
+    if not leg and ev_raw == "soft_nudge" and u_et == "soft_nudge" and not did:
+        b["sn"] += 1
+        return d_str, syn
+    if (sw_i := _SW_EV_IDX.get(ev_raw or u_et)) is not None:
+        b["sw"][sw_i] += 1
+        return d_str, syn
+    if (ev_raw or u_et) == "swarm_digest_inlined":
+        t0_n, ca_n = _digest_inline_counts(ev)
+        b["sw"][1] += t0_n
+        b["sw"][2] += ca_n
+        return d_str, syn
+    if ev_raw in _SP_RAW_EVS or u_et in _SP_UETS or did:
+        ts_v, keep = g("ts"), _SP_KEEP
+        sp = {k: v for k, v in ev.items() if k in keep and v is not None and v != "" and not (k in ("unknown_width", "background_dispatched") and v is False) and not (k == "schema_version" and not leg) and not (k == "ts_utc" and v == ts_v) and not (k == "event_type" and v == raw_ev_o)}
+        if udate and udate != d_str:
+            sp["_ud"] = udate
+        if leg:
+            sp["_leg"] = 1
+        sp_map.setdefault(bkey, []).append(sp)
+    return d_str, syn
 
-    legacy_events = 0
-    v2_events: List[Dict[str, Any]] = []
-    for ev in window_events:
-        if _is_legacy_guard_event(ev):
-            legacy_events += 1
-        else:
-            v2_events.append(ev)
+def _unpack(raw, is_json=False):
+    if not raw: return {} if is_json else set()
+    dec = zlib.decompress(base64.b64decode(raw)).decode("utf-8")
+    return json.loads(dec) if is_json else set(dec.splitlines())
 
-    decisions_all = _summarize_decision_subset(v2_events)
-    bridge_runs_summary = _summarize_bridge_runs(v2_events, decisions_all)
-    decisions_all.pop("_role_counted_dids", None)
+_pack = lambda obj, is_json=False: base64.b64encode(zlib.compress((json.dumps(obj, separators=(",", ":"), ensure_ascii=False) if is_json else "\n".join(obj)).encode("utf-8"), 1)).decode("ascii")
 
-    by_mode_buckets: Dict[str, List[Dict[str, Any]]] = {}
-    by_pv_buckets: Dict[str, List[Dict[str, Any]]] = {}
-    for ev in v2_events:
-        mode_k = str(ev.get("mode") or "unknown").strip() or "unknown"
-        pv_k = str(ev.get("policy_version") or "unknown").strip() or "unknown"
-        by_mode_buckets.setdefault(mode_k, []).append(ev)
-        by_pv_buckets.setdefault(pv_k, []).append(ev)
+def _reconstruct_sp(sp, dstr, syn, ws, mode, pv):
+    res = sp.copy()
+    if ws and "workspace_hash" not in res:
+        res["workspace_hash"] = ws
+    if "synthetic" not in res:
+        res["synthetic"] = bool(syn)
+    if "schema_version" not in res:
+        res["schema_version"] = 2
+    if dstr and "date_local" not in res:
+        res["date_local"] = dstr
+    if mode and "mode" not in res:
+        res["mode"] = mode
+    if pv and "policy_version" not in res:
+        res["policy_version"] = pv
+    if "ts" in res and "ts_utc" not in res:
+        res["ts_utc"] = res["ts"]
+    if "event" in res and "event_type" not in res:
+        res["event_type"] = res["event"]
+    return res
 
-    decisions_by_mode: Dict[str, Dict[str, Any]] = {}
-    for m, evs in sorted(by_mode_buckets.items()):
-        sub = _summarize_decision_subset(evs)
-        sub.pop("_role_counted_dids", None)
-        decisions_by_mode[m] = sub
-    decisions_by_pv: Dict[str, Dict[str, Any]] = {}
-    for pv, evs in sorted(by_pv_buckets.items()):
-        sub = _summarize_decision_subset(evs)
-        sub.pop("_role_counted_dids", None)
-        decisions_by_pv[pv] = sub
-
-    coverage_start = min(scoped_ts_strs) if scoped_ts_strs else None
-    coverage_end = max(scoped_ts_strs) if scoped_ts_strs else None
-    conversion_dict = _compute_conversion(decisions_all)
-    conversion_dict["conversion_rate_pct"] = bridge_runs_summary["conversion_rate_pct"]
-
-    result: Dict[str, Any] = {
-        "schema_version": 2,
-        "window_days": window_days,
-        "cutoff_date": cutoff_date_str,
-        "anchor_date": anchor_date_str,
-        "workspace_hash": ws_filter,
-        "include_synthetic": bool(include_synthetic),
-        "synthetic_included": bool(include_synthetic),
-        "ingestion": {
-            "files_read": read_meta["files_read"],
-            "physical_lines": read_meta["physical_lines"],
-            "parsed_events": read_meta["parsed_events"],
-            "malformed_lines": read_meta["malformed_lines"],
-            "legacy_events": legacy_events,
-            "synthetic_excluded": synthetic_excluded,
-            "synthetic_included": bool(include_synthetic),
-            "duplicate_event_ids": read_meta["duplicate_event_ids"],
-            "unique_events": len(window_events),
-            "partial_tail": read_meta["partial_tail"],
-            "coverage_start": coverage_start,
-            "coverage_end": coverage_end,
-            "window_incomplete_due_to_rotation": window_incomplete_due_to_rotation,
-        },
-        "observations": _summarize_observations(window_events),
-        "decisions": {
-            **decisions_all,
-            "by_mode": decisions_by_mode,
-            "by_policy_version": decisions_by_pv,
-        },
-        "conversion": conversion_dict,
-        "by_reason": dict(decisions_all["by_reason"]),
-        "by_role": dict(bridge_runs_summary["combined_by_role"]),
-        "bg_skip_reasons": dict(decisions_all["bg_skip_reasons"]),
-        "conversion_rate_pct": bridge_runs_summary["conversion_rate_pct"],
-        "bridge_runs": {
-            "total_runs": bridge_runs_summary["total_runs"],
-            "by_status": bridge_runs_summary["by_status"],
-            "by_role": bridge_runs_summary["by_role"],
-            "nudges_total": bridge_runs_summary["nudges_total"],
-            "converted_nudges": bridge_runs_summary["converted_nudges"],
-            "conversion_rate_pct": bridge_runs_summary["conversion_rate_pct"],
-        },
-        "bridge": _summarize_bridge_episodes(v2_events, now_utc),
-        "stop_audit": _summarize_stop_audits(v2_events),
-        "readiness": _evaluate_guard_readiness(
-            v2_events,
-            malformed_lines=read_meta["malformed_lines"],
-            window_incomplete_due_to_rotation=window_incomplete_due_to_rotation,
-            now_utc=now_utc,
-        ),
-    }
-    sanitized_result = _sanitize_obj(result)
-
-    if stamps and _can_write_funnel_cache(t_dir):
-        try:
-            if rows_dirty or not (t_dir / _FUNNEL_ROWS_CACHE_FILENAME).is_file():
-                _atomic_write_text(
-                    t_dir / _FUNNEL_ROWS_CACHE_FILENAME,
-                    json.dumps(
-                        {
-                            "version": _FUNNEL_CACHE_VERSION,
-                            "files": cache_bundle["files"],
-                        },
-                        separators=(",", ":"),
-                        ensure_ascii=False,
-                    ),
-                )
-            existing_snaps = (
-                dict(meta_cache.get("snapshots") or {})
-                if isinstance(meta_cache, dict)
-                and meta_cache.get("version") == _FUNNEL_CACHE_VERSION
-                and meta_cache.get("max_archives") == max_archives
-                and isinstance(meta_cache.get("snapshots"), dict)
-                else {}
-            )
-            existing_snaps[q_key] = {
-                "file_stamps": stamp_list,
-                "next_maturity_epoch": _next_episode_maturity_epoch(v2_events, now_epoch),
-                "uses_local_today": not bool(scoped_dates or file_dates),
-                "local_today": _local_today_str(),
-                "summary": sanitized_result,
-            }
-            while len(existing_snaps) > _FUNNEL_SNAPSHOT_LIMIT:
-                oldest_key = next(iter(existing_snaps))
-                if oldest_key != q_key:
-                    existing_snaps.pop(oldest_key, None)
+def _scan_inode(fpath: Path, dev: int, ino: int, size: int, mtime_ns: int, is_active: bool, *, seen_eids, seen_aids, base=None):
+    buckets = {bk: {**b, "sa": list(b["sa"]), "sw": list(b.get("sw") or [0] * 8), "ev": dict(b["ev"]), "ep": {ek: [list(p) for p in ep] for ek, ep in b["ep"].items()}, "inelig_r": dict(b["inelig_r"])} for bk, b in base["buckets"].items()} if base else {}
+    sp_map = ({bk: list(v) for bk, v in (base["sp_map"] if base.get("sp_map") is not None else _unpack(base.get("sp_z"), True)).items()}) if base else {}
+    own_eids = _unpack(base.get("eids_z")) if base else set()
+    own_aids = _unpack(base.get("aids_z")) if base else set()
+    phys, parsed, mal, dups, offset, ptail = (base["phys"], base["parsed"], base["mal"], 0, base["offset"], False) if base else (0, 0, 0, 0, 0, False)
+    (fa, la), (fns, lns) = (base["b_all"] if base else (None, None)), (base.get("b_ns") or (None, None) if base else (None, None))
+    bk_cache: list = [None]
+    with open(fpath, "rb") as fh:
+        if offset > 0:
+            fh.seek(offset)
+        data = fh.read()
+    if data:
+        ptail = is_active and not data.endswith(b"\n")
+        chunk = (data[:(nl + 1)] if (nl := data.rfind(b"\n")) >= 0 else b"") if ptail else data
+        if chunk:
+            txt = chunk.decode("utf-8", errors="replace")
+            trigs = []
+            if "@" in txt:
+                trigs.append("@")
+            if "/" in txt:
+                for t in ("/home", "/Users", "/public", "/tmp", "/root", "/var", "/opt", "/mnt", "/run/user", "~/"):
+                    if t in txt:
+                        trigs.append(t)
+            if "\\" in txt:
+                for t in ("\\u", "\\/"):
+                    if t in txt:
+                        trigs.append(t)
+            has_trig = bool(trigs)
+            san_re = re.compile("|".join(map(re.escape, trigs))) if has_trig else None
+            has_na, fast_off = (not txt.isascii()), (b"\r" not in chunk)
+            dec, em_re = _JSON_DECODE, _EMOJI_RE
+            for rl in txt.splitlines():
+                offset += (len(rl) + 1) if (fast_off or rl.isascii()) else (len(rl.encode("utf-8")) + 1)
+                if not rl or rl.isspace():
+                    continue
+                phys += 1
+                try:
+                    clean = dec(rl)
+                except json.JSONDecodeError:
+                    mal += 1
+                    continue
+                if type(clean) is not dict:
+                    mal += 1
+                    continue
+                if (has_trig and san_re.search(rl) is not None) or (has_na and not rl.isascii() and em_re.search(rl) is not None):
+                    clean = _sanitize_obj(clean)
+                parsed += 1
+                eid_o = clean.get("event_id")
+                eid = eid_o.strip() if type(eid_o) is str else str(eid_o or "").strip()
+                if eid:
+                    if eid in seen_eids:
+                        dups += 1
+                        continue
+                    seen_eids.add(eid)
+                    own_eids.add(eid)
+                ev_o = clean.get("event")
+                ev_raw = ev_o.strip() if type(ev_o) is str else str(ev_o or "").strip()
+                sv = clean.get("schema_version")
+                maj = sv if type(sv) is int else (int(sv) if type(sv) is float else (int(m.group(1)) if type(sv) is str and (m := re.match(r"^\s*(\d+)", sv)) else 0))
+                if maj < 2 or not eid or not ev_raw:
+                    leg = True
+                elif ev_raw == "guard_decision":
+                    did_c = clean.get("decision_id")
+                    leg = (not (did_c.strip() if type(did_c) is str else str(did_c or "").strip())) or (type(clean.get("eligible")) is not bool) or (type(clean.get("candidate")) is not bool)
                 else:
-                    break
-            _atomic_write_json(
-                meta_cache_path,
-                {
-                    "version": _FUNNEL_CACHE_VERSION,
-                    "max_archives": max_archives,
-                    "files": cache_bundle["meta_files"],
-                    "snapshots": existing_snaps,
-                },
-            )
-        except OSError:
-            return sanitized_result
+                    leg = False
+                bulk_sa = True
+                if not leg and ev_raw == "stop_audit" and not clean.get("decision_id"):
+                    aid_o = clean.get("audit_id") or eid
+                    aid = aid_o.strip() if type(aid_o) is str else str(aid_o or "").strip()
+                    if aid:
+                        if aid in seen_aids:
+                            bulk_sa = False
+                        else:
+                            seen_aids.add(aid)
+                            own_aids.add(aid)
+                d_str, syn = _ingest_ev(buckets, sp_map, clean, leg=leg, ev_raw=ev_raw, bulk_sa=bulk_sa, bk_cache=bk_cache)
+                if d_str:
+                    fa, la = (fa or d_str), d_str
+                    if not syn:
+                        fns, lns = (fns or d_str), d_str
+    h_sha, t_sha = _boundary_sha1(fpath, offset)
+    entry = {"dev": dev, "ino": ino, "size": size, "mtime_ns": mtime_ns, "offset": offset, "partial_tail": ptail, "head_sha1": h_sha, "tail_sha1": t_sha, "phys": phys, "parsed": parsed, "mal": mal, "b_all": [fa, la], "eids_z": _pack(own_eids), "aids_z": _pack(own_aids) if own_aids else "", "buckets": buckets, "sp_map": sp_map}
+    if is_active:
+        entry["b_ns"] = [fns, lns]
+    return entry, dups
 
-    return sanitized_result
+def _load_or_update_inodes(t_dir: Path, stamps, arch_ex, max_arch: int, b_cache, *, window_days: int, include_synthetic: bool, ws_filter, apply_skip_older=True):
+    _bnds = lambda c, bk, fp, inc_s: tuple(c[bk]) if (isinstance(c, dict) and isinstance(c.get(bk), list) and len(c[bk]) == 2) else _sample_bounds(fp, include_synthetic=inc_s)
+    valid = isinstance(b_cache, dict) and b_cache.get("version") == _FUNNEL_CACHE_VERSION and isinstance(b_cache.get("inodes"), dict)
+    c_inodes, skip_b = (b_cache["inodes"] if valid else {}), None
+    if apply_skip_older and ws_filter is None and any(arch_ex.values()):
+        for fn, suf, dev, ino, _sz, _mt, _ia in stamps:
+            if suf == "":
+                fd, ld = _bnds(c_inodes.get(f"{dev}:{ino}"), "b_all" if include_synthetic else "b_ns", t_dir / fn, include_synthetic)
+                if (anc := max(d for d in (fd, ld) if d) if (fd or ld) else None): skip_b = _skip_before((datetime.strptime(anc, "%Y-%m-%d").date() - timedelta(days=window_days - 1)).strftime("%Y-%m-%d")) if _is_date(anc) else None
+                break
+    read_stamps, skipped, earliest, new_inodes, dirty = [], [], None, {}, not valid
+    for sr in stamps:
+        fn, _s_, dev, ino, _sz, _mt, ia = sr
+        ik = f"{dev}:{ino}"
+        if not ia and skip_b is not None:
+            fd, ld = _bnds(c_inodes.get(ik), "b_all", t_dir / fn, True)
+            if fd and ld and max(fd, ld) < skip_b:
+                skipped.append(fn)
+                earliest = min(fd, ld) if (earliest is None or min(fd, ld) < earliest) else earliest
+                if ik in c_inodes: new_inodes[ik] = c_inodes[ik]
+                continue
+        read_stamps.append(sr)
 
+    def _run_pass(use_cache):
+        se, sa, ps, ord_e, dups = set(), set(), [], [], (int(b_cache.get("last_dup_eids", 0)) if use_cache else 0)
+        for fn, _s_, dev, ino, sz, mt, ia in read_stamps:
+            ik, is_act, ce = f"{dev}:{ino}", bool(ia), (c_inodes.get(f"{dev}:{ino}") if use_cache else None)
+            same_id = isinstance(ce, dict) and (ce.get("dev"), ce.get("ino"), ce.get("prev_sig")) == (dev, ino, ps)
+            if same_id and (ce.get("size"), ce.get("mtime_ns")) == (sz, mt) and (is_act or not ce.get("partial_tail")):
+                ent = ce
+                se.update(_unpack(ce.get("eids_z")))
+                if ce.get("aids_z"):
+                    sa.update(_unpack(ce["aids_z"]))
+            else:
+                if use_cache:
+                    if not (same_id and isinstance(ce.get("offset"), int) and isinstance(ce.get("size"), int) and sz >= ce["offset"] and sz >= ce["size"] and (sz > ce["size"] or mt == ce.get("mtime_ns", -1) or (not is_act and ce.get("partial_tail"))) and ce.get("head_sha1") and ce.get("tail_sha1") and _boundary_sha1(t_dir / fn, ce["offset"]) == (ce["head_sha1"], ce["tail_sha1"])): return [], 0, True
+                    se.update(_unpack(ce.get("eids_z")))
+                    if ce.get("aids_z"):
+                        sa.update(_unpack(ce["aids_z"]))
+                ent, d_add = _scan_inode(t_dir / fn, dev, ino, sz, mt, is_act, seen_eids=se, seen_aids=sa, base=ce if use_cache else None)
+                ent["prev_sig"], dups = [list(x) for x in ps], dups + d_add
+            new_inodes[ik] = ent
+            ord_e.append(ent)
+            ps.append([dev, ino, ent["offset"]])
+        return ord_e, dups, False
 
-def compute_usage_report(
-    telemetry_dir: Path,
-    *,
-    days: int = 14,
-    include_synthetic: bool = False,
-    include_uncollected: bool = False,
-    workspace_hash: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Compute unified trigger-observability and offload usage summary from telemetry_dir or bridge_root."""
-    candidate = Path(telemetry_dir).expanduser().resolve()
-    if (
-        not (candidate / "guard_funnel.jsonl").is_file()
-        and not (candidate / "offload_events.jsonl").is_file()
-        and (candidate / "telemetry").is_dir()
-    ):
-        t_dir = (candidate / "telemetry").resolve()
-    else:
-        t_dir = candidate
+    ordered, dup_eids, need_rb = _run_pass(valid)
+    if need_rb:
+        new_inodes.clear()
+        ordered, dup_eids, _ = _run_pass(False)
+        dirty = True
+    if set(new_inodes) != set(c_inodes) or any(e is not c_inodes.get(ik) for ik, e in new_inodes.items()): dirty = True
+    rm = _funnel_rm([r[0] for r in read_stamps], skipped, earliest, sum(e["phys"] + int(e["partial_tail"]) for e in ordered), sum(e["parsed"] for e in ordered), sum(e["mal"] for e in ordered), dup_eids, any(e["partial_tail"] for e in ordered), max_arch, arch_ex)
+    return ordered, rm, new_inodes, dirty
 
-    window_days = max(1, int(days))
-    guard_funnel = summarize_guard_funnel(
-        t_dir,
-        days=window_days,
-        include_synthetic=include_synthetic,
-        workspace_hash=workspace_hash,
-    )
+def _summarize_slice(bkts, sp_v2, now_utc, *, cross_ev=(), need_ops=True, need_runs=False):
+    seen_gd, started_ts, started_sess, collected, stop_cands, raw_runs = set(), {}, {}, set(), [], []
+    sets, act_sets = collections.defaultdict(set), collections.defaultdict(set)
+    trig_dids, trig_id_to_did, ep_to_dids, conv_keys, role_dids, skip_dids = set(), {}, collections.defaultdict(set), set(), set(), set()
+    cand = elig = inelig = gd_cnt = 0
+    inelig_r, by_reason, by_role, bg_skips = collections.Counter(), {r: 0 for r in _CANON_REASONS}, {r: 0 for r in _CANON_ROLES}, collections.Counter()
 
-    events_path = t_dir / "offload_events.jsonl"
-    raw_events = _read_events(events_path)
-    synthetic_excluded = sum(1 for e in raw_events if e.get("synthetic") is True) if not include_synthetic else 0
-    filtered_events = (
-        list(raw_events)
-        if include_synthetic
-        else [e for e in raw_events if not e.get("synthetic")]
-    )
-    observed_dates = [str(e.get("date_local") or "") for e in filtered_events if e.get("date_local")]
-    anchor_str = max(observed_dates) if observed_dates else _local_today_str()
-    try:
-        anchor_dt = datetime.strptime(anchor_str, "%Y-%m-%d").date()
-    except ValueError:
-        anchor_dt = datetime.strptime(_local_today_str(), "%Y-%m-%d").date()
-    cutoff_str = (anchor_dt - timedelta(days=window_days - 1)).strftime("%Y-%m-%d")
-    window_events = [
-        e for e in filtered_events
-        if not e.get("date_local") or str(e["date_local"]) >= cutoff_str
-    ]
-    realized_tasks, pending_pack_only = _deduplicate_task_events(
-        window_events,
-        include_uncollected=include_uncollected,
-    )
-    offload_totals = _aggregate_task_bucket(realized_tasks)
-    offload_summary: Dict[str, Any] = {
-        "raw_event_count": len(window_events),
-        "excluded_synthetic_events": synthetic_excluded,
-        "include_synthetic": bool(include_synthetic),
-        "unique_completed_tasks": offload_totals["tasks"],
-        "pending_pack_tasks": pending_pack_only,
-        **offload_totals,
-        "by_channel": _group_tasks_by(realized_tasks, "channel"),
-        "by_task_type": _group_tasks_by(realized_tasks, "task_type"),
-        "by_web_model": _group_tasks_by(realized_tasks, "web_model"),
-        "by_date": _group_tasks_by(realized_tasks, "date_local", sort_by_key=True),
+    for ev in sp_v2:
+        g = ev.get
+        en_o, did_o, act_o = g("event"), g("decision_id"), g("action")
+        en = en_o.strip() if type(en_o) is str else str(en_o or "").strip()
+        did = did_o.strip() if type(did_o) is str else str(did_o or "").strip()
+        act = act_o.strip() if type(act_o) is str else str(act_o or "").strip()
+        ok, is_trig = did or f"__eid:{g('event_id')}", (en == "guard_decision" and act in _TRIG_ACTS)
+        if en == "guard_decision" and did and did not in seen_gd:
+            seen_gd.add(did)
+            gd_cnt += 1
+            if g("candidate") is True:
+                cand += 1
+            if (el := g("eligible")) is True:
+                elig += 1
+            elif el is False:
+                inelig += 1
+                ir_o = g("reason")
+                ir = (ir_o.strip() if type(ir_o) is str else str(ir_o or "unspecified").strip()) or "unspecified"
+                inelig_r[ir] += 1
+            if g("unknown_width") is True:
+                act_sets["unknown_width"].add(did)
+            if (rc := _trig_reason(ev)) is not None:
+                by_reason[rc] += 1
+        elif en in ("unknown_width", "would_deny", "deny"):
+            act_sets[en].add(ok)
+        if is_trig or en == "prompt_nudge":
+            act_sets[act if is_trig else "nudge"].add(ok)
+            if (role := _role(ev)) and (is_trig or did not in role_dids):
+                by_role[role] = by_role.get(role, 0) + 1
+                role_dids.add(did if is_trig else ok)
+        sr_o = g("bg_skip_reason")
+        if (sr := sr_o.strip() if type(sr_o) is str else str(sr_o or "").strip()) and ((is_trig or en == "prompt_nudge") and did not in skip_dids or (en == "guard_decision" and did)):
+            bg_skips[sr] += 1
+            skip_dids.add((did if is_trig else ok) if (is_trig or en == "prompt_nudge") else did)
+        if not need_ops:
+            continue
+
+        ek = _ep_tuple(ev)
+        res_o = g("result") or g("status")
+        res_s = res_o.strip().lower() if type(res_o) is str else str(res_o or "").strip().lower()
+        if en == "stop_audit" and not g("_sa_ep") and res_s in ("collected", "pack_or_relay_uncollected", "background_in_flight", "not_applicable"):
+            aid_o = g("audit_id") or g("event_id")
+            if (aid := aid_o.strip() if type(aid_o) is str else str(aid_o or "").strip()):
+                sets[res_s].add(aid)
+        if ek is not None:
+            ts_e = _parse_ts(g("ts") or g("ts_utc"))
+            sh_o = g("session_hash")
+            sh = sh_o.strip() if type(sh_o) is str else str(sh_o or "").strip()
+            if en == "bridge_started" and (ek not in started_ts or (ts_e is not None and (started_ts[ek] is None or ts_e < started_ts[ek]))):
+                started_ts[ek] = ts_e
+                if sh:
+                    started_sess[ek] = sh
+            elif en == "bridge_collected":
+                collected.add(ek)
+            elif en == "stop_audit" and res_s == "collected":
+                stop_cands.append((ek, ts_e, sh))
+        if need_runs:
+            if is_trig or en == "prompt_nudge":
+                trig_dids.add(ok)
+                tid_o = g("trigger_id")
+                if (tid := tid_o.strip() if type(tid_o) is str else str(tid_o or "").strip()):
+                    trig_id_to_did[tid] = ok
+                if ek is not None:
+                    ep_to_dids[ek].add(ok)
+            elif en in ("bridge_run", "bridge_started", "bridge_collected"):
+                ld_o, tid_o = g("last_decision_id"), g("trigger_id")
+                d_id = did or (ld_o.strip() if type(ld_o) is str else str(ld_o or "").strip())
+                t_id = tid_o.strip() if type(tid_o) is str else str(tid_o or "").strip()
+                if d_id in trig_dids:
+                    conv_keys.add(d_id)
+                elif t_id in trig_id_to_did:
+                    conv_keys.add(trig_id_to_did[t_id])
+                elif ek in ep_to_dids:
+                    conv_keys.update(ep_to_dids[ek])
+                if en == "bridge_run":
+                    raw_runs.append(ev)
+
+    gd_n = nm = sa_c = sa_u = sa_bg = sa_na = 0
+    for b in bkts:
+        gd_n, cand, elig, inelig, nm = gd_n + b["gd_n"], cand + b["cand"], elig + b["elig"], inelig + b["inelig"], nm + b["nm"]
+        sa = b["sa"]
+        sa_c, sa_u, sa_bg, sa_na = sa_c + sa[0], sa_u + sa[1], sa_bg + sa[2], sa_na + sa[3]
+        inelig_r.update(b["inelig_r"])
+    by_reason["near_miss"] += nm
+    dec = {"total_guard_decisions": gd_cnt + gd_n, "candidate": cand, "eligible": elig, "ineligible": inelig, "ineligible_by_reason": dict(sorted(inelig_r.items())), **{k: len(act_sets[k]) for k in ("unknown_width", "nudge", "would_deny", "deny")}, "by_reason": by_reason, "by_role": by_role, "bg_skip_reasons": dict(sorted(bg_skips.items()))}
+    if not need_ops: return dec, None, None, None, None
+
+    if started_ts:
+        for ev in cross_ev:
+            en = _s(ev, "event")
+            if (en == "bridge_collected" or (en == "stop_audit" and (_s(ev, "result") or _s(ev, "status")).lower() == "collected")) and (ek := _ep_tuple(ev)) is not None and ek not in collected:
+                stop_cands.append((ek, _parse_ts(ev.get("ts") or ev.get("ts_utc")), _s(ev, "session_hash")))
+        for ek, ets, esess in stop_cands:
+            if ek in started_ts and ek not in collected and not ((ss := started_sess.get(ek, "")) and esess and ss != esess) and not (started_ts[ek] is not None and ets is not None and ets < started_ts[ek] - timedelta(seconds=5)): collected.add(ek)
+    matured = {ek for ek, sts in started_ts.items() if ek in collected or (sts is not None and (now_utc - sts).total_seconds() >= BRIDGE_MATURE_SECONDS)}
+    mc, now_ep = len(matured), now_utc.timestamp()
+    next_mat = min((m for ek, st in started_ts.items() if ek not in collected and st is not None and (m := st.timestamp() + BRIDGE_MATURE_SECONDS) > now_ep), default=None)
+    br = {"started_episodes": len(started_ts), "matured_started_episodes": mc, "collected_episodes": len(collected), "collection_rate": round(len(matured & collected) / mc, 6) if mc > 0 else None}
+    app_ids = sets["collected"] | sets["pack_or_relay_uncollected"]
+    app_n, unc_n = len(app_ids) + sa_c + sa_u, len(sets["pack_or_relay_uncollected"]) + sa_u
+    sa = {"applicable_audits": app_n, "pack_or_relay_uncollected": unc_n, "background_in_flight_audits": len(sets["background_in_flight"] - app_ids) + sa_bg, "not_applicable_audits": len(sets["not_applicable"]) + sa_na, "uncollected_rate": round(unc_n / app_n, 6) if app_n > 0 else None}
+
+    runs_out = None
+    if need_runs:
+        rg, ds = {}, {}
+        for ev in raw_runs:
+            tid, task_id, did, st = _s(ev, "trigger_id"), _s(ev, "task_id"), _s(ev, "decision_id") or _s(ev, "last_decision_id"), _s(ev, "status", "start").lower()
+            rkey = f"trig:{tid}" if tid else (f"task:{task_id}" if task_id else (f"dec:{did}" if did else f"ev:{_s(ev, 'event_id')}"))
+            if did and rkey.startswith(("task:", "trig:")) and did in ds and (old := rg.pop(ds.pop(did), None)) is not None and rkey not in rg: rg[rkey] = old
+            if (cur := rg.get(rkey)) is None:
+                rg[rkey] = dict(ev)
+                if did and rkey[:4] == "dec:" and st in ("start", "queued"): ds[did] = rkey
+            else:
+                keep_new = _RUN_PRIO.get(st, 0) >= _RUN_PRIO.get(_s(cur, "status", "start").lower(), 0)
+                for k, v in ev.items():
+                    if v not in (None, "") and (keep_new or k not in cur or cur[k] in (None, "")): cur[k] = v
+        byst, rbr, crole = collections.Counter(), {r: 0 for r in _CANON_ROLES}, dict(by_role)
+        for ev in rg.values():
+            byst[_s(ev, "status", "start").lower()] += 1
+            if (role := _role(ev)):
+                rbr[role] = rbr.get(role, 0) + 1
+                if not (did := _s(ev, "decision_id") or _s(ev, "last_decision_id")) or did not in role_dids:
+                    crole[role] = crole.get(role, 0) + 1
+                    if did: role_dids.add(did)
+        nt, cn = len(trig_dids), min(len(trig_dids), len(conv_keys)) if trig_dids else 0
+        runs_out = {"total_runs": len(rg), "by_status": dict(sorted(byst.items())), "by_role": rbr, "combined_by_role": crole, "nudges_total": nt, "converted_nudges": cn, "conversion_rate_pct": round(100.0 * cn / nt, 1) if nt > 0 else 0.0}
+    return dec, br, sa, runs_out, next_mat
+
+def _build_rate_readiness_check(*, sample_n: int, min_sample: int, rate: Optional[float], threshold: float, op: str) -> Dict[str, Any]:
+    """Build a readiness rate check preserving passed=False when sample < min_sample."""
+    rate_ok, enough = rate is not None and ((rate >= threshold) if op == ">=" else (rate <= threshold)), int(sample_n) >= int(min_sample)
+    passed = enough and rate_ok
+    return {"passed": passed, "status": "PASS" if passed else ("INSUFFICIENT_SAMPLE" if (not enough and (rate is None or rate_ok)) else "FAIL"), "sample_count": int(sample_n), "min_sample": int(min_sample), "actual": rate, "required": f"{op} {threshold}"}
+
+def _evaluate_readiness(pv_dec, pv_br, pv_sa, *, active_pv, pv_dates, soft_nudges, malformed_lines, win_inc):
+    el_n, cand_n, eff_deny = pv_dec["eligible"], pv_dec["candidate"], pv_dec["would_deny"] + int(pv_dec.get("deny", 0))
+    uw_rate, mat_n, app_aud = (round(int(pv_dec.get("unknown_width") or 0) / cand_n, 6) if cand_n > 0 else None), pv_br["matured_started_episodes"], pv_sa["applicable_audits"]
+    d_objs = sorted(datetime.strptime(d, "%Y-%m-%d").date() for d in pv_dates if _DATE_RE.match(d))
+    cov_days, act_days = ((d_objs[-1] - d_objs[0]).days + 1 if d_objs else 0), len(pv_dates)
+    _ge = lambda sp: {k: {"passed": v >= thr, "actual": v, "required": f">= {thr}"} for k, v, thr in sp}
+    checks = _ge((("coverage_days", cov_days, READINESS_MIN_COVERAGE_DAYS), ("active_days", act_days, READINESS_MIN_ACTIVE_DAYS), ("eligible_decisions", el_n, READINESS_MIN_ELIGIBLE), ("would_deny_decisions", eff_deny, READINESS_MIN_WOULD_DENY), ("matured_started_episodes", mat_n, READINESS_MIN_MATURED_EPISODES), ("applicable_stop_audits", app_aud, READINESS_MIN_APPLICABLE_AUDITS)))
+    checks["rotation_window_complete"] = {"passed": not win_inc, "actual": not win_inc, "required": "True"}
+    checks["unknown_width_rate"] = {"passed": cand_n > 0 and uw_rate is not None and uw_rate <= READINESS_MAX_UNKNOWN_WIDTH_RATE, "actual": uw_rate, "required": f"<= {READINESS_MAX_UNKNOWN_WIDTH_RATE}"}
+    checks["malformed_lines"] = {"passed": malformed_lines == 0, "actual": malformed_lines, "required": "== 0"}
+    checks["bridge_collection_rate"] = _build_rate_readiness_check(sample_n=mat_n, min_sample=READINESS_MIN_MATURED_EPISODES, rate=pv_br["collection_rate"], threshold=READINESS_MIN_COLLECTION_RATE, op=">=")
+    checks["stop_audit_uncollected_rate"] = _build_rate_readiness_check(sample_n=app_aud, min_sample=READINESS_MIN_APPLICABLE_AUDITS, rate=pv_sa["uncollected_rate"], threshold=READINESS_MAX_UNCOLLECTED_RATE, op="<=")
+    prag = _ge((("active_days_gte_5", act_days, 5), ("eligible_gte_20", el_n, 20), ("signal_hits_gte_5", eff_deny + soft_nudges, 5), ("collected_episodes_gte_3", pv_br["collected_episodes"], 3)))
+    prag["unknown_width_lte_0_15"] = {"passed": uw_rate is None or uw_rate <= 0.15, "actual": uw_rate, "required": "<= 0.15"}
+    prag["malformed_lines_eq_0"] = {"passed": malformed_lines == 0, "actual": malformed_lines, "required": "== 0"}
+    failed, pf = [k for k, v in checks.items() if not v["passed"]], [k for k, v in prag.items() if not v["passed"]]
+    return {"status": "READY_FOR_REVIEW" if (active_pv is not None and not failed) else "INSUFFICIENT_DATA", "human_review_required": True, "auto_enforce_allowed": False, "policy_version": active_pv, "coverage_days": cov_days, "active_days": act_days, "checks": checks, "failed_checks": failed, "advisory_readiness": {"shadow_to_advisory": "READY_FOR_ADVISORY", "advisory_to_enforce": "READY_FOR_PRAGMATIC_ENFORCE" if not pf else "COLLECTING", "checks": prag, "failed_checks": pf}}
+
+_new_aday = lambda: {**dict.fromkeys(("checks", "ov", "stop_unc", "tot", "ev", "hv", "rb", "bg", "br_ok", "br_err"), 0), "sw": [0] * 8, "by_r": {}, "by_a": {}, "st": {}, "co": {}, "td": {}, "te": {}}
+
+def _fold_auto_sp(d, sp, eff_d, ws=""):
+    et, ud = (_s(sp, "event_type") or _s(sp, "event")).lower(), _s(sp, "_ud") or _udate(sp) or eff_d
+    ep_k = f"{_s(sp, 'session_hash') or _s(sp, 'session_key') or _s(sp, 'conversation_hash') or _s(sp, 'workspace_hash') or ws}\x1f{sp.get('episode_id') or 1}"
+    if et == "guard_decision":
+        d["checks"] += 1
+        act, rsn = _s(sp, "action", "none").lower(), _s(sp, "reason", "below_threshold").lower()
+        d["ov"] += int(rsn == "override_local_only")
+        if act in _TRIG_ACTS:
+            w = 1 + max(0, _gi(sp, "suppressed_count"))
+            d["tot"], d["by_a"][act], d["by_r"][rsn] = d["tot"] + w, d["by_a"].get(act, 0) + w, d["by_r"].get(rsn, 0) + w
+            if sp.get("background_dispatched"): d["bg"] += w
+            rk = "ev" if rsn == "everyday_intent_prompt" else ("hv" if rsn == "heavy_intent_prompt" else ("rb" if rsn in _USAGE_RB_REASONS else ""))
+            if rk: d[rk] += w
+            if (did := _s(sp, "decision_id")): d["td"][did] = ud
+            d["te"][ep_k] = ud
+    elif et in ("bridge_started", "bridge_collected"): d["st" if et == "bridge_started" else "co"][ep_k] = _s(sp, "last_decision_id")
+    elif et == "stop_audit" and _s(sp, "status") == "pack_or_relay_uncollected": d["stop_unc"] += 1
+    elif et == "bridge_run":
+        st = _s(sp, "status", "start").lower()
+        if st in ("complete", "ok"): d["br_ok"] += 1
+        elif st == "error": d["br_err"] += 1
+    elif (sw_i := _SW_EV_IDX.get(et)) is not None: d["sw"][sw_i] += 1
+    elif et == "swarm_digest_inlined":
+        t0_n, ca_n = _digest_inline_counts(sp)
+        d["sw"][1] += t0_n
+        d["sw"][2] += ca_n
+
+def _build_usage_daily(ordered_entries):
+    days = {}
+    for entry in ordered_entries:
+        sp_map = entry["sp_map"] if entry.get("sp_map") is not None else _unpack(entry.get("sp_z"), True)
+        for bkey, b in entry["buckets"].items():
+            dstr, syn_s, ws, _m, _pv = bkey.split("\x1f", 4)
+            d = days.setdefault(f"{dstr}|{syn_s}", _new_aday())
+            d["checks"], d["ov"], d["stop_unc"] = d["checks"] + b["gd_n"] + b["leg_gd"], d["ov"] + b["ov"] + b["leg_ov"], d["stop_unc"] + b["sa"][4]
+            bsw, dsw = b.get("sw") or (), d["sw"]
+            for i in range(min(len(bsw), 8)): dsw[i] += bsw[i]
+            for sp in (sp_map.get(bkey) or ()):
+                _fold_auto_sp(d, sp, dstr, ws)
+    return days
+
+def _load_funnel_meta(t_dir: Path, max_arch: int):
+    cp = t_dir / _FUNNEL_CACHE_FILE
+    mc = _read_json_dict_safe(cp)
+    return (mc if (isinstance(mc, dict) and mc.get("version") == _FUNNEL_CACHE_VERSION and mc.get("max_archives") == max_arch) else None), _stat_sig(cp)
+
+def _save_funnel_caches(t_dir: Path, max_arch: int, snaps, usage_daily, new_inodes=None, dup_eids=0):
+    if _is_pytest_prod(t_dir): return
+    with contextlib.suppress(OSError):
+        if (old_r := t_dir / _FUNNEL_ROWS_FILE).is_file(): old_r.unlink()
+        _atomic_write_text(t_dir / _FUNNEL_CACHE_FILE, json.dumps({"version": _FUNNEL_CACHE_VERSION, "max_archives": max_arch, "snapshots": snaps, **({"usage_daily": usage_daily} if usage_daily is not None else {})}, separators=(",", ":"), ensure_ascii=False), fsync=False)
+        if new_inodes is not None:
+            di = {ik: {**{k: v for k, v in e.items() if k != "sp_map"}, **({"sp_z": _pack(e["sp_map"], True)} if e.get("sp_map") else {})} for ik, e in new_inodes.items()}
+            _atomic_write_text(t_dir / _FUNNEL_BUCKETS_FILE, json.dumps({"version": _FUNNEL_CACHE_VERSION, "last_dup_eids": dup_eids, "inodes": di}, separators=(",", ":"), ensure_ascii=False), fsync=False)
+
+def summarize_guard_funnel(telemetry_dir: Path, *, days: int = 14, include_synthetic: bool = False, workspace_hash: Optional[str] = None) -> Dict[str, Any]:
+    """Read, deduplicate, aggregate, and evaluate readiness for guard_funnel.jsonl (+ .1..5)."""
+    t_dir, window_days = Path(telemetry_dir).expanduser().resolve(), max(1, int(days))
+    ws_filter = _stext(workspace_hash) if isinstance(workspace_hash, str) and workspace_hash.strip() else None
+    now_utc, max_arch = datetime.now(timezone.utc), _resolve_funnel_max_archives()
+    now_ep, (stamps, arch_ex) = now_utc.timestamp(), _collect_stamps(t_dir, max_arch)
+    stamp_list, q_key = [[fn, ino, sz, mt] for fn, _s_, _dv, ino, sz, mt, _ia in stamps], f"{window_days}|{1 if include_synthetic else 0}|{ws_filter or ''}"
+    _fresh = lambda nmat, ut, lt: (nmat is None or now_ep < float(nmat)) and ((not ut) or lt == _local_today_str())
+    meta_sig = _stat_sig(t_dir / _FUNNEL_CACHE_FILE) if stamps else None
+    if stamps and meta_sig is not None and (mem := _CACHES["snap"].get((str(t_dir), q_key))) is not None and mem[1] == meta_sig and mem[0] == stamp_list and _fresh(mem[2], mem[3], mem[4]): return mem[5]
+    meta_cache, meta_sig = _load_funnel_meta(t_dir, max_arch) if stamps else (None, None)
+    if meta_cache and isinstance(snap := (meta_cache.get("snapshots") or {}).get(q_key), dict) and snap.get("file_stamps") == stamp_list and isinstance(snap.get("summary"), dict) and _fresh(nmat := snap.get("next_maturity_epoch"), snap.get("uses_local_today"), snap.get("local_today")):
+        return _cset("snap", (str(t_dir), q_key), (stamp_list, meta_sig, float(nmat) if nmat is not None else None, bool(snap.get("uses_local_today")), str(snap.get("local_today") or ""), snap["summary"]))[5]
+
+    ordered_entries, rm, new_inodes, dirty = _load_or_update_inodes(t_dir, stamps, arch_ex, max_arch, _read_json_dict_safe(t_dir / _FUNNEL_BUCKETS_FILE) if stamps else None, window_days=window_days, include_synthetic=include_synthetic, ws_filter=ws_filter)
+    fdates, sdates = [], []
+    for e in ordered_entries:
+        for bk in e["buckets"]:
+            dstr, syn_s, ws, _, _ = bk.split("\x1f", 4)
+            if dstr and (include_synthetic or not int(syn_s)):
+                fdates.append(dstr)
+                if ws_filter is None or ws == ws_filter: sdates.append(dstr)
+    anchor_str, cutoff_str, window_days = _window_bounds(sdates or fdates, window_days)
+    earliest_list = fdates + ([str(rm["earliest_skipped_date"])] if rm.get("earliest_skipped_date") else [])
+    win_inc = bool(rm["has_archive_gap"]) or (bool(rm["has_oldest_archive"]) and ((not earliest_list) or min(earliest_list) > cutoff_str))
+
+    win_b, synth_excl, cov0, cov1 = [], 0, None, None
+    obs_cnt, obs_dids, obs_eps, obs_gd, sp_v2, by_m, by_p, by_m_dec, by_p_dec, pv_lat = collections.Counter(), collections.defaultdict(set), collections.defaultdict(set), 0, [], {}, {}, {}, {}, {}
+    for entry in ordered_entries:
+        sp_map = entry["sp_map"] if entry.get("sp_map") is not None else _unpack(entry.get("sp_z"), True)
+        for bkey, b in entry["buckets"].items():
+            dstr, syn_s, ws, mode, pv = bkey.split("\x1f", 4)
+            if int(syn_s) and not include_synthetic: synth_excl += b["n"]
+            elif ws_filter is None or ws == ws_filter:
+                if b["ts0"] and (cov0 is None or b["ts0"] < cov0): cov0 = b["ts0"]
+                if b["ts1"] and (cov1 is None or b["ts1"] > cov1): cov1 = b["ts1"]
+                if dstr and dstr < cutoff_str: continue
+                win_b.append(b)
+                obs_cnt.update(b["ev"])
+                for en, ep_l in b["ep"].items(): obs_eps[en].update(map(tuple, ep_l))
+                obs_gd += b["gd_n"]
+                b_sps, b_dec = [], []
+                for sp in (sp_map.get(bkey) or ()):
+                    en = (sp.get("event") or sp.get("event_type") or "unknown")
+                    if not sp.get("_sa_ep") and (did := sp.get("decision_id")):
+                        obs_dids[en].add(str(did).strip())
+                    if not sp.get("_leg") and ("schema_version" not in sp or not _is_legacy(sp)):
+                        rev = _reconstruct_sp(sp, dstr, int(syn_s), ws, mode, pv)
+                        sp_v2.append(rev)
+                        b_sps.append(rev)
+                        if en in ("guard_decision", "unknown_width", "would_deny", "deny", "prompt_nudge"):
+                            b_dec.append(rev)
+                if b_sps:
+                    by_p.setdefault(pv or "unknown", []).extend(b_sps)
+                if b_dec:
+                    by_m_dec.setdefault(mode, ([], []))[1].extend(b_dec)
+                    by_p_dec.setdefault(pv or "unknown", ([], []))[1].extend(b_dec)
+                if b["n"] > b["leg"]:
+                    by_m_dec.setdefault(mode, ([], []))[0].append((dstr, b))
+                    by_p_dec.setdefault(pv or "unknown", ([], []))[0].append((dstr, b))
+                    if pv and (pv not in pv_lat or b["rts1"] > pv_lat[pv]): pv_lat[pv] = b["rts1"]
+
+    dec_all, br_all, sa_all, runs_sum, next_mat = _summarize_slice(win_b, sp_v2, now_utc, need_runs=True)
+    dec_by_m, dec_by_p = {m: _summarize_slice([x[1] for x in bts], sps, now_utc, need_ops=False)[0] for m, (bts, sps) in sorted(by_m_dec.items())}, {p: _summarize_slice([x[1] for x in bts], sps, now_utc, need_ops=False)[0] for p, (bts, sps) in sorted(by_p_dec.items())}
+    apv = max(pv_lat, key=lambda pv: (tuple((0, int(t)) if t.isdigit() else (1, t.lower()) for t in re.findall(r"\d+|[A-Za-z]+", pv or "")), pv, pv_lat[pv])) if pv_lat else None
+    pv_bts, pv_sp = (by_p_dec.get(apv, ((), ()))[0], by_p.get(apv, ())) if apv is not None else ((), ())
+    pv_soft = sum(b["sn"] for _, b in pv_bts) + sum(1 for ev in pv_sp if _s(ev, "event") == "soft_nudge" or (_s(ev, "event") == "guard_decision" and _s(ev, "action") == "nudge"))
+    _, br_pv, sa_pv, _, _ = _summarize_slice([x[1] for x in pv_bts], pv_sp, now_utc, cross_ev=sp_v2)
+    el, ca = dec_all["eligible"], dec_all["candidate"]
+    sw_tot = [0] * 8
+    for b in win_b:
+        bsw = b.get("sw") or ()
+        for i in range(min(len(bsw), 8)): sw_tot[i] += bsw[i]
+    byst = runs_sum["by_status"]
+    br_ok, br_err = int(byst.get("complete", 0)) + int(byst.get("ok", 0)), int(byst.get("error", 0))
+    err_rate = round(100.0 * br_err / max(1, br_ok + br_err), 2) if (br_ok + br_err) > 0 else 0.0
+    result = {
+        "schema_version": 2, "window_days": window_days, "cutoff_date": cutoff_str, "anchor_date": anchor_str, "workspace_hash": ws_filter, "include_synthetic": bool(include_synthetic), "synthetic_included": bool(include_synthetic),
+        "ingestion": {**{k: rm[k] for k in ("files_read", "physical_lines", "parsed_events", "malformed_lines", "duplicate_event_ids", "partial_tail")}, "legacy_events": sum(b["leg"] for b in win_b), "synthetic_excluded": synth_excl, "synthetic_included": bool(include_synthetic), "unique_events": sum(b["n"] for b in win_b), "coverage_start": cov0, "coverage_end": cov1, "window_incomplete_due_to_rotation": win_inc},
+        "observations": {en: {"events": cnt, "distinct_decision_id": len(obs_dids.get(en, ())) + (obs_gd if en == "guard_decision" else 0), "distinct_episode_id": len(obs_eps.get(en, ()))} for en, cnt in sorted(obs_cnt.items())},
+        "decisions": {**dec_all, "by_mode": dec_by_m, "by_policy_version": dec_by_p},
+        "conversion": {**{f"{k}_rate": round(dec_all[k] / d, 6) if d > 0 else None for k, d in (("would_deny", el), ("deny", el), ("unknown_width", ca), ("nudge", el))}, "conversion_rate_pct": runs_sum["conversion_rate_pct"]},
+        "by_reason": dict(dec_all["by_reason"]), "by_role": dict(runs_sum["combined_by_role"]), "bg_skip_reasons": dict(dec_all["bg_skip_reasons"]), "conversion_rate_pct": runs_sum["conversion_rate_pct"],
+        "bridge_runs": {k: runs_sum[k] for k in ("total_runs", "by_status", "by_role", "nudges_total", "converted_nudges", "conversion_rate_pct")}, "bridge": br_all, "stop_audit": sa_all,
+        "swarm_adoption": _swarm_adoption_dict(sw_tot), "bridge_error_rate_pct": err_rate,
+        "readiness": _evaluate_readiness(dec_by_p.get(apv) or _summarize_slice((), (), now_utc, need_ops=False)[0], br_pv, sa_pv, active_pv=apv, pv_dates={d for d, b in pv_bts if d and b["n"] > b["leg"]}, soft_nudges=pv_soft, malformed_lines=rm["malformed_lines"], win_inc=win_inc),
     }
+    if stamps:
+        snaps = dict(meta_cache.get("snapshots") or {}) if (meta_cache and isinstance(meta_cache.get("snapshots"), dict)) else {}
+        snaps[q_key] = {"file_stamps": stamp_list, "next_maturity_epoch": next_mat, "uses_local_today": not bool(sdates or fdates), "local_today": _local_today_str(), "summary": result}
+        while len(snaps) > _FUNNEL_SNAPSHOT_LIMIT and (k0 := next(iter(snaps))) != q_key: snaps.pop(k0, None)
+        usage_daily = meta_cache.get("usage_daily") if meta_cache else None
+        if not rm["skipped_older_archives"] and (dirty or not isinstance(usage_daily, dict) or usage_daily.get("file_stamps") != stamp_list):
+            usage_daily = _cset("uday", str(t_dir), (stamp_list, {"file_stamps": stamp_list, "days": _build_usage_daily(ordered_entries)}))[1]
+        _save_funnel_caches(t_dir, max_arch, snaps, usage_daily, new_inodes if dirty else None, rm["duplicate_event_ids"])
+        if (cst2 := _stat_sig(t_dir / _FUNNEL_CACHE_FILE)) is not None: _cset("snap", (str(t_dir), q_key), (stamp_list, cst2, next_mat, not bool(sdates or fdates), _local_today_str(), result))
+    return result
 
-    by_role = dict(guard_funnel.get("by_role") or {r: 0 for r in _CANONICAL_ROLES})
+def summarize_guard_funnel_auto_triggers(telemetry_dir: Path, *, today_only: bool = False, today_str: str = "", since_date: Optional[str] = None, include_synthetic: bool = False, since_ts: Optional[float] = None, until_ts: Optional[float] = None) -> Dict[str, Any]:
+    """Day-granularity (or [since_ts, until_ts) exact) auto-trigger summary over the unified funnel bucket cache."""
+    t_dir, eff_today, day_entries = Path(telemetry_dir).expanduser().resolve(), today_str or _local_today_str(), []
+    if since_ts is not None or until_ts is not None:
+        by_day = {}
+        for ev in _read_guard_funnel_files(t_dir, cutoff_date_str=since_date)[0]:
+            if (not include_synthetic and bool(ev.get("synthetic"))) or (ep := _ev_ep(ev)) is None or (since_ts is not None and ep < since_ts) or (until_ts is not None and ep >= until_ts): continue
+            _fold_auto_sp(by_day.setdefault(ed := _udate(ev) or eff_today, _new_aday()), ev, ed)
+        day_entries = list(by_day.items())
+    elif (stamps_res := _collect_stamps(t_dir, max_arch := _resolve_funnel_max_archives()))[0]:
+        stamps, arch_ex = stamps_res
+        stamp_list, mem = [[fn, ino, sz, mt] for fn, _s_, _dv, ino, sz, mt, _ia in stamps], _CACHES["uday"].get(str(t_dir))
+        usage_daily = mem[1] if (mem is not None and mem[0] == stamp_list) else None
+        meta_cache = _load_funnel_meta(t_dir, max_arch)[0] if usage_daily is None else None
+        if usage_daily is None and meta_cache and isinstance(ud := meta_cache.get("usage_daily"), dict) and ud.get("file_stamps") == stamp_list:
+            usage_daily = _cset("uday", str(t_dir), (stamp_list, ud))[1]
+        if usage_daily is None:
+            ordered, rm, new_inodes, dirty = _load_or_update_inodes(t_dir, stamps, arch_ex, max_arch, _read_json_dict_safe(t_dir / _FUNNEL_BUCKETS_FILE), window_days=36500, include_synthetic=include_synthetic, ws_filter=None, apply_skip_older=False)
+            usage_daily = _cset("uday", str(t_dir), (stamp_list, {"file_stamps": stamp_list, "days": _build_usage_daily(ordered)}))[1]
+            _save_funnel_caches(t_dir, max_arch, dict(meta_cache.get("snapshots") or {}) if (meta_cache and isinstance(meta_cache.get("snapshots"), dict)) else {}, usage_daily, new_inodes if dirty else None, rm["duplicate_event_ids"])
+        day_entries = [(dstr or eff_today, d) for dk, d in usage_daily["days"].items() for dstr, syn_s in (dk.split("|", 1),) if not ((int(syn_s) and not include_synthetic) or (today_only and (dstr or eff_today) != eff_today) or (not today_only and since_date and (dstr or eff_today) < since_date))]
+
+    acc, trig_day, foll_day = _new_aday(), {}, {}
+    for eff_d, d in day_entries:
+        for k in ("checks", "tot", "ev", "hv", "rb", "bg", "ov", "stop_unc", "br_ok", "br_err"): acc[k] += d.get(k, 0)
+        dsw = d.get("sw") or ()
+        for i in range(min(len(dsw), 8)): acc["sw"][i] += dsw[i]
+        for k in ("by_r", "by_a"):
+            for sk, sv in d[k].items(): acc[k][sk] = acc[k].get(sk, 0) + sv
+        for k in ("st", "co"): acc[k].update(d[k])
+        if d["tot"]: trig_day[eff_d] = trig_day.get(eff_d, 0) + d["tot"]
+        for did, ud in d["td"].items(): acc["td"][did] = ud or eff_d
+        for ek, ud in d["te"].items(): acc["te"][ek] = ud or eff_d
+    followed = set()
+    for ep_k, ldid in list(acc["st"].items()) + list(acc["co"].items()):
+        if ep_k not in followed and (td := (acc["td"].get(ldid) if (ldid and ldid in acc["td"]) else acc["te"].get(ep_k))) is not None:
+            followed.add(ep_k)
+            foll_day[td] = foll_day.get(td, 0) + 1
+    dist_ep, foll_n, br_ok, br_err = len(acc["te"]), len(followed), acc["br_ok"], acc["br_err"]
+    denom = dist_ep if dist_ep > 0 else acc["tot"]
+    err_rate = round(100.0 * br_err / max(1, br_ok + br_err), 2) if (br_ok + br_err) > 0 else 0.0
+    return {"total_guard_checks": acc["checks"], "total_triggers": acc["tot"], "distinct_triggered_episodes": dist_ep, "everyday_triggers": acc["ev"], "heavy_triggers": acc["hv"], "read_budget_triggers": acc["rb"], "background_dispatched_triggers": acc["bg"], "override_local_only_count": acc["ov"], "by_reason": acc["by_r"], "by_action": acc["by_a"], "episodes_started": len(acc["st"]), "episodes_collected": len(acc["co"]), "triggers_followed": foll_n, "conversion_rate_pct": min(100.0, round(100.0 * foll_n / denom, 1) if denom > 0 else 0.0), "stop_uncollected_count": acc["stop_unc"], "triggers_by_day": trig_day, "followed_by_day": foll_day, "swarm_adoption": _swarm_adoption_dict(acc["sw"]), "bridge_runs_completed": br_ok, "bridge_runs_errored": br_err, "bridge_error_rate_pct": err_rate}
+
+def compute_usage_report(telemetry_dir: Path, *, days: int = 14, include_synthetic: bool = False, include_uncollected: bool = False, workspace_hash: Optional[str] = None) -> Dict[str, Any]:
+    """Compute unified trigger-observability and offload usage summary from telemetry_dir or bridge_root."""
+    cand, w_days = Path(telemetry_dir).expanduser().resolve(), max(1, int(days))
+    t_dir = (cand / "telemetry").resolve() if (not (cand / "guard_funnel.jsonl").is_file() and not (cand / "offload_events.jsonl").is_file() and (cand / "telemetry").is_dir()) else cand
+    gf = summarize_guard_funnel(t_dir, days=w_days, include_synthetic=include_synthetic, workspace_hash=workspace_hash)
+    offload, anchor_str, cutoff_str, _ = _summarize_offload_window(t_dir / "offload_events.jsonl", days=w_days, include_synthetic=include_synthetic, include_uncollected=include_uncollected)
+    by_role = dict(gf.get("by_role") or {r: 0 for r in _CANON_ROLES})
     if sum(by_role.values()) == 0:
-        for model_name, stats in offload_summary["by_web_model"].items():
-            if model_name and model_name != "unspecified":
-                norm_r = normalize_role_label(model_name)
-                by_role[norm_r] = by_role.get(norm_r, 0) + int(stats.get("tasks") or 0)
+        for mn, st in offload["by_web_model"].items():
+            if mn and mn != "unspecified":
+                nr = normalize_role_label(mn)
+                by_role[nr] = by_role.get(nr, 0) + _gi(st, "tasks")
+    return {"schema_version": ANALYTICS_VERSION, "window_days": w_days, "cutoff_date": cutoff_str, "anchor_date": anchor_str, "include_synthetic": bool(include_synthetic), "by_reason": dict(gf["by_reason"]), "by_role": by_role, "bg_skip_reasons": dict(gf["bg_skip_reasons"]), "conversion_rate_pct": gf["conversion_rate_pct"], "bridge_runs": dict(gf["bridge_runs"]), "guard_funnel": gf, "offload_summary": offload}
 
-    return _sanitize_obj({
-        "schema_version": ANALYTICS_VERSION,
-        "window_days": window_days,
-        "cutoff_date": cutoff_str,
-        "anchor_date": anchor_str,
-        "include_synthetic": bool(include_synthetic),
-        "by_reason": dict(guard_funnel["by_reason"]),
-        "by_role": by_role,
-        "bg_skip_reasons": dict(guard_funnel["bg_skip_reasons"]),
-        "conversion_rate_pct": guard_funnel["conversion_rate_pct"],
-        "bridge_runs": dict(guard_funnel["bridge_runs"]),
-        "guard_funnel": guard_funnel,
-        "offload_summary": offload_summary,
-    })
-
-
-def _parse_iso_epoch_analytics(val: Optional[str]) -> Optional[float]:
-    if not val:
-        return None
-    s = str(val).strip()
-    if not s:
-        return None
-    if s.endswith("Z"):
-        s = s[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(s)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
-    return dt.timestamp()
-
-
-from _bridge_util import classify_task_scenario as _classify_analytics_scenario
-
-
-def build_analytics_report(
-    telemetry_dir: Path,
-    *,
-    days: int = 14,
-    since_iso: Optional[str] = None,
-    until_iso: Optional[str] = None,
-    complete_days_only: bool = False,
-    include_synthetic: bool = False,
-    include_uncollected: bool = False,
-    usage_json_path: Optional[Path] = None,
-    usage_by_day_md_path: Optional[Path] = None,
-) -> Dict[str, Any]:
+def build_analytics_report(telemetry_dir: Path, *, days: int = 14, since_iso: Optional[str] = None, until_iso: Optional[str] = None, complete_days_only: bool = False, include_synthetic: bool = False, include_uncollected: bool = False, usage_json_path: Optional[Path] = None, usage_by_day_md_path: Optional[Path] = None) -> Dict[str, Any]:
     """Build Before/After AGY + offload attribution report dictionary."""
     t_dir = Path(telemetry_dir).expanduser().resolve()
-    baseline_path = t_dir / "baseline_before_bridge.json"
-    events_path = t_dir / "offload_events.jsonl"
+    json_p, md_p = (Path(usage_json_path).expanduser() if usage_json_path is not None else DEFAULT_USAGE_JSON_PATH.expanduser()), (Path(usage_by_day_md_path).expanduser() if usage_by_day_md_path is not None else DEFAULT_USAGE_BY_DAY_MD_PATH.expanduser())
+    loaded_b = _read_json_cached(t_dir / "baseline_before_bridge.json", sanitize=True)
+    baseline_frozen, baseline = (loaded_b is not None), (loaded_b if loaded_b is not None else _build_baseline(json_p, md_p, frozen_at_utc=None))
+    b_date = _stext(baseline.get("baseline_date") or _local_today_str())
+    daily_map = {str(r["date"]): r for r in (baseline.get("daily_totals") or []) if isinstance(r, dict) and r.get("date")}
+    for r in parse_usage_by_day_markdown(md_p):
+        if not (baseline_frozen and str(r["date"]) <= b_date): daily_map[str(r["date"])] = r
+    all_daily = [daily_map[d] for d in sorted(daily_map)]
+    offload, anchor_str, cutoff_str, w_days = _summarize_offload_window(t_dir / "offload_events.jsonl", days=days, include_synthetic=include_synthetic, include_uncollected=include_uncollected, extra_dates=[r["date"] for r in all_daily], since_ts=_parse_iso_epoch(since_iso), until_ts=_parse_iso_epoch(until_iso), with_scenarios=True)
+    today_str = _local_today_str()
+    win_daily = [r for r in all_daily if str(r["date"]) >= cutoff_str]
+    inc_excl = [str(r["date"]) for r in win_daily if complete_days_only and str(r.get("date") or "") == today_str]
+    if complete_days_only: win_daily = [r for r in win_daily if str(r.get("date") or "") != today_str]
+    pre_rows, post_rows = [r for r in win_daily if str(r["date"]) <= b_date], [r for r in win_daily if str(r["date"]) > b_date]
+    pre_agg, post_agg = _agg_daily_rows(pre_rows), _agg_daily_rows(post_rows)
+    post_n = post_agg["days_count"]
+    comp_st, samp_ok, banner = ("baseline_only", False, f"BASELINE ONLY (0 post-bridge days after {b_date}; >=3 days required).") if post_n == 0 else (("early_post_bridge", False, f"EARLY SAMPLE ({post_n} post-bridge day(s) after {b_date}; <3 days minimum).") if post_n < 3 else ("comparable", True, f"COMPARABLE WINDOW ({pre_agg['days_count']} pre-bridge vs {post_n} post-bridge days after {b_date})."))
+    deltas = {ok: (None if ((a := post_agg[sk]) is None or (b := pre_agg[sk]) is None or (ip and b == 0)) else round((100.0 * (a - b) / b) if ip else (a - b), nd)) for ok, sk, nd, ip in (("avg_input_per_step_delta", "avg_input_per_step", 1, False), ("avg_input_per_step_pct_change", "avg_input_per_step", 2, True), ("new_tokens_per_1k_steps_delta", "new_tokens_per_1k_steps", 1, False), ("new_tokens_per_1k_steps_pct_change", "new_tokens_per_1k_steps", 2, True), ("avg_daily_cost_delta_usd", "avg_daily_cost_usd", 2, False), ("avg_daily_cost_pct_change", "avg_daily_cost_usd", 2, True), ("cache_hit_rate_delta_pct_pts", "cache_hit_rate_pct", 2, False), ("mid_zero_rate_delta_pct_pts", "mid_zero_rate_pct", 2, False))}
+    gf = summarize_guard_funnel(t_dir, days=w_days, include_synthetic=include_synthetic)
+    return {"schema_version": ANALYTICS_VERSION, "generated_at_utc": _utc_now_iso(), "window_days": w_days, "since_iso": sanitize_telemetry_text(since_iso) if since_iso else None, "until_iso": sanitize_telemetry_text(until_iso) if until_iso else None, "complete_days_only": bool(complete_days_only), "incomplete_days_excluded": inc_excl, "cutoff_date": cutoff_str, "anchor_date": anchor_str, "baseline_frozen": baseline_frozen, "baseline_date": b_date, "baseline_summary": baseline.get("summary") or {}, "comparison_status": comp_st, "sample_sufficient": samp_ok, "honest_status_banner": banner, "before_after": {"pre_bridge_days": pre_rows, "post_bridge_days": post_rows, "pre_bridge_summary": pre_agg, "post_bridge_summary": post_agg, "deltas": deltas, "window_daily_series": [{**r, "phase": "post" if str(r["date"]) > b_date else "pre"} for r in win_daily]}, "offload_summary": offload, "guard_funnel": gf, "trigger_observability": {k: dict(gf.get(k) or {}) if isinstance(gf.get(k), dict) else gf.get(k, 0.0) for k in ("by_reason", "by_role", "bg_skip_reasons", "conversion_rate_pct", "bridge_runs")}, "methodology": {**_METH_BASE, "pricing_rates_per_1m_usd": load_pricing_rates()}}
 
-    json_p, md_p = _resolve_usage_paths(usage_json_path, usage_by_day_md_path)
-
-    # Load frozen baseline if present, otherwise read usage stats in memory (read-only)
-    baseline: Dict[str, Any] = {}
-    baseline_frozen = False
-    if baseline_path.is_file():
-        with open(baseline_path, "r", encoding="utf-8") as fh:
-            loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                baseline = _sanitize_obj(loaded)
-                baseline_frozen = True
-    if not baseline:
-        usage_data: Dict[str, Any] = {}
-        if json_p.is_file():
-            with open(json_p, "r", encoding="utf-8") as fh:
-                loaded_u = json.load(fh)
-                if isinstance(loaded_u, dict):
-                    usage_data = loaded_u
-        gen_at, b_date, summary, models_summary = _extract_usage_summary(usage_data)
-        daily_from_md = parse_usage_by_day_markdown(md_p)
-        if not gen_at and daily_from_md:
-            b_date = daily_from_md[-1]["date"]
-        if summary["steps"] == 0 and daily_from_md:
-            agg = _aggregate_daily_rows(daily_from_md)
-            summary.update(
-                {
-                    "steps": agg["total_steps"],
-                    "avg_input_per_step": int(round(agg["avg_input_per_step"] or 0)),
-                    "total_input_tokens": agg["total_input_tokens"],
-                    "uncached_input_tokens": agg["total_uncached_input_tokens"],
-                    "cache_read_tokens": agg["total_cache_read_tokens"],
-                    "output_tokens": agg["total_output_tokens"],
-                    "cache_hit_rate_pct": agg["cache_hit_rate_pct"] or 0.0,
-                    "est_cost_usd": round(agg["total_cost_usd"], 4),
-                    "cold_zero_steps": agg["total_cold_zero_steps"],
-                    "mid_zero_steps": agg["total_mid_zero_steps"],
-                    "mid_zero_rate_pct": agg["mid_zero_rate_pct"] or 0.0,
-                }
-            )
-        baseline = _sanitize_obj(
-            {
-                "schema_version": ANALYTICS_VERSION,
-                "frozen_at_utc": None,
-                "baseline_date": b_date,
-                "generated_at": gen_at,
-                "timezone": str(usage_data.get("timezone") or "UTC+08:00"),
-                "days_filter": int(usage_data.get("days_filter") or len(daily_from_md) or 14),
-                "summary": summary,
-                "models_summary": models_summary,
-                "daily_totals": daily_from_md,
-                "daily_count": len(daily_from_md),
-            }
-        )
-
-    baseline_date = str(baseline.get("baseline_date") or _local_today_str())
-
-    # Merge baseline daily totals with live usage_stats_by_day_latest.md.
-    # When baseline_frozen is True, rows with date <= baseline_date remain immutable.
-    daily_map: Dict[str, Dict[str, Any]] = {}
-    for row in baseline.get("daily_totals") or []:
-        if isinstance(row, dict) and row.get("date"):
-            daily_map[str(row["date"])] = row
-    live_daily = parse_usage_by_day_markdown(md_p)
-    for row in live_daily:
-        row_date = str(row["date"])
-        if baseline_frozen and row_date <= baseline_date:
-            continue
-        daily_map[row_date] = row
-
-    all_daily_rows = [daily_map[d] for d in sorted(daily_map.keys())]
-
-    # Read and filter offload events
-    raw_events = _read_events(events_path)
-    synthetic_count = sum(1 for e in raw_events if e.get("synthetic") is True)
-    filtered_events = (
-        list(raw_events)
-        if include_synthetic
-        else [e for e in raw_events if not e.get("synthetic")]
-    )
-
-    # Determine window cutoff anchored on latest observed date
-    observed_dates = [r["date"] for r in all_daily_rows] + [
-        str(e.get("date_local") or "") for e in filtered_events if e.get("date_local")
-    ]
-    anchor_date_str = max(observed_dates) if observed_dates else _local_today_str()
-    try:
-        anchor_dt = datetime.strptime(anchor_date_str, "%Y-%m-%d").date()
-    except ValueError:
-        anchor_dt = datetime.strptime(_local_today_str(), "%Y-%m-%d").date()
-
-    window_days = max(1, int(days))
-    cutoff_date_str = (anchor_dt - timedelta(days=window_days - 1)).strftime("%Y-%m-%d")
-    since_ts = _parse_iso_epoch_analytics(since_iso)
-    until_ts = _parse_iso_epoch_analytics(until_iso)
-    today_local_str = _local_today_str()
-
-    window_daily_rows = [r for r in all_daily_rows if str(r["date"]) >= cutoff_date_str]
-    incomplete_days_excluded: List[str] = []
-    if complete_days_only:
-        filtered_daily: List[Dict[str, Any]] = []
-        for r in window_daily_rows:
-            d = str(r.get("date") or "")
-            if d == today_local_str:
-                incomplete_days_excluded.append(d)
-            else:
-                filtered_daily.append(r)
-        window_daily_rows = filtered_daily
-
-    if since_ts is not None or until_ts is not None:
-        window_events = []
-        for e in filtered_events:
-            ep = _parse_iso_epoch_analytics(str(e.get("ts_utc") or e.get("ts") or ""))
-            if ep is None:
-                continue
-            if since_ts is not None and ep < since_ts:
-                continue
-            if until_ts is not None and ep >= until_ts:
-                continue
-            window_events.append(e)
-    else:
-        window_events = [
-            e for e in filtered_events
-            if not e.get("date_local") or str(e["date_local"]) >= cutoff_date_str
-        ]
-
-    realized_tasks, pending_pack_only = _deduplicate_task_events(
-        window_events,
-        include_uncollected=include_uncollected,
-    )
-    for t in realized_tasks:
-        t["scenario"] = _classify_analytics_scenario(t)
-    offload_totals = _aggregate_task_bucket(realized_tasks)
-    large_file_tasks = [t for t in realized_tasks if t.get("scenario") == "large_file_or_diff"]
-    large_file_direct_saved = sum(int(t.get("direct_tokens_saved_est") or 0) for t in large_file_tasks)
-    offload_summary: Dict[str, Any] = {
-        "raw_event_count": len(window_events),
-        "excluded_synthetic_events": 0 if include_synthetic else synthetic_count,
-        "include_synthetic": bool(include_synthetic),
-        "unique_completed_tasks": offload_totals["tasks"],
-        "pending_pack_tasks": pending_pack_only,
-        "large_file_direct_saved_est": large_file_direct_saved,
-        **offload_totals,
-        "by_scenario": _group_tasks_by(realized_tasks, "scenario"),
-        "by_channel": _group_tasks_by(realized_tasks, "channel"),
-        "by_task_type": _group_tasks_by(realized_tasks, "task_type"),
-        "by_web_model": _group_tasks_by(realized_tasks, "web_model"),
-        "by_date": _group_tasks_by(realized_tasks, "date_local", sort_by_key=True),
-    }
-
-    pre_bridge_rows = [r for r in window_daily_rows if str(r["date"]) <= baseline_date]
-    post_bridge_rows = [r for r in window_daily_rows if str(r["date"]) > baseline_date]
-    # Also retain window-scoped daily series for chart rendering
-    pre_agg = _aggregate_daily_rows(pre_bridge_rows)
-    post_agg = _aggregate_daily_rows(post_bridge_rows)
-
-    post_days_count = post_agg["days_count"]
-    if post_days_count == 0:
-        comparison_status = "baseline_only"
-        sample_sufficient = False
-        honest_banner = (
-            f"BASELINE ONLY (0 post-bridge days after {baseline_date}; >=3 days required for before/after claims). "
-            "No post-bridge daily averages or deltas are fabricated."
-        )
-    elif post_days_count < 3:
-        comparison_status = "early_post_bridge"
-        sample_sufficient = False
-        honest_banner = (
-            f"EARLY SAMPLE ({post_days_count} post-bridge day(s) after {baseline_date}; <3 days minimum). "
-            "Treat post-bridge daily deltas as preliminary."
-        )
-    else:
-        comparison_status = "comparable"
-        sample_sufficient = True
-        honest_banner = (
-            f"COMPARABLE WINDOW ({pre_agg['days_count']} pre-bridge days vs {post_days_count} post-bridge days after {baseline_date})."
-        )
-
-    deltas: Dict[str, Optional[float]] = {
-        "avg_input_per_step_delta": _abs_delta(
-            post_agg["avg_input_per_step"], pre_agg["avg_input_per_step"], 1
-        ),
-        "avg_input_per_step_pct_change": _pct_delta(
-            post_agg["avg_input_per_step"], pre_agg["avg_input_per_step"]
-        ),
-        "new_tokens_per_1k_steps_delta": _abs_delta(
-            post_agg["new_tokens_per_1k_steps"], pre_agg["new_tokens_per_1k_steps"], 1
-        ),
-        "new_tokens_per_1k_steps_pct_change": _pct_delta(
-            post_agg["new_tokens_per_1k_steps"], pre_agg["new_tokens_per_1k_steps"]
-        ),
-        "avg_daily_cost_delta_usd": _abs_delta(
-            post_agg["avg_daily_cost_usd"], pre_agg["avg_daily_cost_usd"], 2
-        ),
-        "avg_daily_cost_pct_change": _pct_delta(
-            post_agg["avg_daily_cost_usd"], pre_agg["avg_daily_cost_usd"]
-        ),
-        "cache_hit_rate_delta_pct_pts": _abs_delta(
-            post_agg["cache_hit_rate_pct"], pre_agg["cache_hit_rate_pct"], 2
-        ),
-        "mid_zero_rate_delta_pct_pts": _abs_delta(
-            post_agg["mid_zero_rate_pct"], pre_agg["mid_zero_rate_pct"], 2
-        ),
-    }
-
-    guard_funnel = summarize_guard_funnel(
-        t_dir,
-        days=window_days,
-        include_synthetic=include_synthetic,
-    )
-
-    report: Dict[str, Any] = {
-        "schema_version": ANALYTICS_VERSION,
-        "generated_at_utc": _utc_now_iso(),
-        "window_days": window_days,
-        "since_iso": since_iso,
-        "until_iso": until_iso,
-        "complete_days_only": bool(complete_days_only),
-        "incomplete_days_excluded": incomplete_days_excluded,
-        "cutoff_date": cutoff_date_str,
-        "anchor_date": anchor_date_str,
-        "baseline_frozen": baseline_frozen,
-        "baseline_date": baseline_date,
-        "baseline_summary": baseline.get("summary") or {},
-        "comparison_status": comparison_status,
-        "sample_sufficient": sample_sufficient,
-        "honest_status_banner": honest_banner,
-        "before_after": {
-            "pre_bridge_days": pre_bridge_rows,
-            "post_bridge_days": post_bridge_rows,
-            "pre_bridge_summary": pre_agg,
-            "post_bridge_summary": post_agg,
-            "deltas": deltas,
-            "window_daily_series": [
-                {
-                    **row,
-                    "phase": "post" if str(row["date"]) > baseline_date else "pre",
-                }
-                for row in window_daily_rows
-            ],
-        },
-        "offload_summary": offload_summary,
-        "guard_funnel": guard_funnel,
-        "trigger_observability": {
-            "by_reason": dict(guard_funnel.get("by_reason") or {}),
-            "by_role": dict(guard_funnel.get("by_role") or {}),
-            "bg_skip_reasons": dict(guard_funnel.get("bg_skip_reasons") or {}),
-            "conversion_rate_pct": guard_funnel.get("conversion_rate_pct", 0.0),
-            "bridge_runs": dict(guard_funnel.get("bridge_runs") or {}),
-        },
-        "methodology": {
-            "token_estimator": "CJK chars ~1.5 tokens/char; non-CJK ~1 token per 3.6 chars (min 1 if non-empty).",
-            "primary_metric": "Pure Tokens: AGY new tokens per 1,000 steps ((Uncached + Output) / 1k steps) + Bridge diverted in/out tokens.",
-            "pricing_rates_per_1m_usd": load_pricing_rates(),
-            "synthetic_exclusion": "synthetic=True events are excluded by default.",
-            "deduplication": "Multi-stage lifecycle events (pack/relay/submit/collect) are consolidated per task_id with paired bytes/tokens.",
-        },
-    }
-    return _sanitize_obj(report)
-
-
-
-
-def _fmt_tokens_compact(val: Optional[float]) -> str:
-    if val is None:
-        return "N/A"
+def _ftok(val):
+    if val is None: return "N/A"
     v = float(val)
-    if abs(v) >= 1_000_000_000:
-        return f"{v / 1_000_000_000:.2f}B"
-    if abs(v) >= 1_000_000:
-        return f"{v / 1_000_000:.2f}M"
-    if abs(v) >= 1_000:
-        return f"{v / 1_000:.1f}K"
-    return f"{int(round(v))}"
+    for th, sf in ((1e9, "B"), (1e6, "M")):
+        if abs(v) >= th: return f"{v / th:.2f}{sf}"
+    return f"{v / 1e3:.1f}K" if abs(v) >= 1e3 else f"{int(round(v))}"
 
+def _fv(val, code):
+    if val is None: return "N/A"
+    if code in ("i", "t"): return _fmt_int(val) if code == "i" else _ftok(val)
+    v = float(val)
+    return {"$": f"${v:,.2f}", "$4": f"${v:,.4f}", "%": f"{v:.2f}%", "p": f"{v * 100.0:.2f}%", "+%": f"{v:+.2f}%", "+p": f"{v:+.2f}pp"}[code]
 
-def _fmt_usd(val: Optional[float], digits: int = 2) -> str:
-    if val is None:
-        return "N/A"
-    return f"${float(val):,.{digits}f}"
+_he = lambda val: "N/A" if val is None else html.escape(str(val), quote=True)
+_cell = lambda val, code=False: (" ".join(str(val or "").split()).replace("`", "'") if code else " ".join(str(val or "").split())).replace("|", r"\|")
 
+def _tbl(headers, rows, *, md=True, num_from=1, empty_msg=""):
+    if md: return "\n".join(["| " + " | ".join(headers) + " |", "| " + " | ".join([":---"] + ["---:" for _ in headers[1:]]) + " |", *("| " + " | ".join(r) + " |" for r in rows)])
+    if not rows: return f"<table><tbody><tr><td colspan='{len(headers)}' class='muted'>{empty_msg}</td></tr></tbody></table>"
+    cls = ' class="num"'
+    th = "".join(f"<th{cls if i >= num_from else ''}>{h}</th>" for i, h in enumerate(headers))
+    body = "".join("<tr>" + "".join(f"<td{cls if i >= num_from else ''}>{f'<code>{_he(c)}</code>' if i == 0 else _he(c)}</td>" for i, c in enumerate(r)) + "</tr>" for r in rows)
+    return f"<table><thead><tr>{th}</tr></thead><tbody>{body}</tbody></table>"
 
-def _fmt_pct(val: Optional[float]) -> str:
-    if val is None:
-        return "N/A"
-    return f"{float(val):.2f}%"
+def _svg_chart(kind, data, baseline_date=""):
+    _w = lambda h, b: f'<svg viewBox="0 0 760 {h}" width="100%" height="{h}" role="img"><rect width="760" height="{h}" rx="10" fill="#fff" stroke="#e2e8f0"/>{b}</svg>'
+    if kind == "channel":
+        if not (items := list((data or {}).items())): return _w(120, '<text x="380" y="60" text-anchor="middle" fill="#64748b">No offload events</text>')
+        mx = max(max(_gi(s, "raw_input_tokens_est") for _, s in items), 1)
+        return _w(40 + 42 * len(items), "".join(f'<text x="110" y="{(y := 22 + i * 42) + 18}" text-anchor="end" font-size="12">{html.escape(ch)}</text><rect x="120" y="{y + 5}" width="{(wr := max(2.0, (_gi(s, "raw_input_tokens_est") / mx) * 465)):.1f}" height="20" rx="4" fill="#bae6fd"/><rect x="120" y="{y + 5}" width="{max(2.0, (_gi(s, "direct_tokens_saved_est") / mx) * 465):.1f}" height="20" rx="4" fill="#0284c7"/><text x="{128 + wr:.1f}" y="{y + 19}" font-size="11">{html.escape(_ftok(s.get("direct_tokens_saved_est")) + "/" + _ftok(s.get("raw_input_tokens_est")))}</text>' for i, (ch, s) in enumerate(items)))
+    is_in, h = (kind == "input"), (260 if kind == "input" else 230)
+    if not (rows := data or ()): return _w(h, f'<text x="380" y="{h // 2}" text-anchor="middle" fill="#64748b">No daily rows</text>')
+    pw, ph, n = 678, h - 72, len(rows)
+    vals = [(float(r.get("avg_input_per_step") or 0) / 1e3) if is_in else float(r.get("est_cost_usd") or 0.0) for r in rows]
+    mv, sx, bw = max(max(vals), 50.0 if is_in else 10.0) * 1.15, pw / max(1, n), max(10.0, min(34.0, (pw / max(1, n)) * 0.62))
+    parts, pts = [f'<line x1="58" y1="{(y := 26 + ph * (1.0 - f)):.1f}" x2="736" y2="{y:.1f}" stroke="#e2e8f0"/><text x="50" y="{y + 4:.1f}" text-anchor="end" font-size="11">{f"{mv * f:.0f}K" if is_in else f"${mv * f:.0f}"}</text>' for f in (0.0, 0.25, 0.5, 0.75, 1.0)], []
+    for idx, r in enumerate(rows):
+        cx, bh, post = 58 + sx * (idx + 0.5), (vals[idx] / mv) * ph if mv > 0 else 0.0, str(r.get("date") or "") > baseline_date
+        by, fill = 26 + ph - bh, ("#059669" if post else "#3b82f6") if is_in else ("#10b981" if post else "#6366f1")
+        parts.append(f'<rect x="{cx - bw / 2.0:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{max(1.0, bh):.1f}" rx="3" fill="{fill}"><title>{html.escape(str(r.get("date")))}</title></rect>')
+        pts.append(f"{cx:.1f},{by:.1f}")
+        if n <= 16 or idx % 2 == 0 or idx == n - 1: parts.append(f'<text x="{cx:.1f}" y="{44 + ph}" text-anchor="middle" font-size="10">{html.escape(str(r.get("date") or "")[-5:])}</text>')
+    if is_in and len(pts) >= 2: parts.append(f'<polyline fill="none" stroke="#1e293b" stroke-width="2" points="{" ".join(pts)}"/>')
+    return _w(h, "".join(parts))
 
-
-def _fmt_signed_pct(val: Optional[float]) -> str:
-    if val is None:
-        return "N/A"
-    return f"{float(val):+.2f}%"
-
-
-def _fmt_signed_pp(val: Optional[float]) -> str:
-    if val is None:
-        return "N/A"
-    return f"{float(val):+.2f}pp"
-
-
-def _fmt_rate_pct(val: Optional[float]) -> str:
-    if val is None:
-        return "N/A"
-    return f"{float(val) * 100.0:.2f}%"
-
-
-def _html_esc(val: Any) -> str:
-    if val is None:
-        return "N/A"
-    return html.escape(str(val), quote=True)
-
+def _report_view_model(report, *, show_cost=False):
+    r = _sanitize_obj(report)
+    bs, ba, off, gf = r.get("baseline_summary") or {}, r.get("before_after") or {}, r.get("offload_summary") or {}, r.get("guard_funnel") or {}
+    pre, post, dlt = ba.get("pre_bridge_summary") or {}, ba.get("post_bridge_summary") or {}, ba.get("deltas") or {}
+    gi, gd, gc, gb, gs, gr, br_r = (gf.get(k) or {} for k in ("ingestion", "decisions", "conversion", "bridge", "stop_audit", "readiness", "bridge_runs"))
+    _st = lambda d: int(d["total_tokens_est"]) if d.get("total_tokens_est") is not None else _gi(d, "raw_input_tokens_est") + _gi(d, "condensed_result_tokens_est")
+    _ratio = lambda d: f"{float(d.get('weighted_compression_ratio') or 0.0):.2f}x"
+    ch_rows = [[k, str(st.get("tasks", 0)), _ftok(st.get("raw_input_tokens_est")), _ftok(st.get("condensed_result_tokens_est")), _ftok(st.get("direct_tokens_saved_est")), _ftok(_st(st)), _ratio(st), *([_fv(st.get("api_equiv_cost_usd"), "$4"), _fv(st.get("neon_equiv_usd_1x"), "$4")] if show_cost else [])] for k, st in (off.get("by_channel") or {}).items()]
+    dim_rows = [[pfx, f"`{_cell(k, True)}`", str(st.get("tasks", 0)), _ftok(st.get("direct_tokens_saved_est")), _ftok(_st(st)), _ratio(st), f"{float(st.get('avg_latency_s') or 0.0):.2f}s"] for pfx, kf in (("task_type", "by_task_type"), ("web_model", "by_web_model")) for k, st in (off.get(kf) or {}).items()] or [["task_type", "`(none yet)`", "0", "0", "0", "0.00x", "0.00s"]]
+    ba_spec = (("Measured Days", "days_count", "i", "", ""), ("Total Steps", "total_steps", "i", "", ""), ("Avg Input / Step", "avg_input_per_step", "t", "avg_input_per_step_pct_change", "+%"), ("New Tokens / 1K Steps (U+O)", "new_tokens_per_1k_steps", "t", "new_tokens_per_1k_steps_pct_change", "+%"), *(("Avg Daily Cost", "avg_daily_cost_usd", "$", "avg_daily_cost_pct_change", "+%"),) * int(show_cost), ("Cache Hit Rate", "cache_hit_rate_pct", "%", "cache_hit_rate_delta_pct_pts", "+p"), ("Mid-Session Cache-Drop Rate", "mid_zero_rate_pct", "%", "mid_zero_rate_delta_pct_pts", "+p"))
+    bs_spec = (("Total AGY Steps", "steps", "i"), ("Avg Input / Step", "avg_input_per_step", "t"), ("Total Input", "total_input_tokens", "t"), ("Uncached Input", "uncached_input_tokens", "t"), ("Cache Read", "cache_read_tokens", "t"), ("Output", "output_tokens", "t"), ("Cache Hit Rate", "cache_hit_rate_pct", "%"), *(("Baseline Cost", "est_cost_usd", "$"), ("Cache-Drop Waste", "cache_drop_waste_usd", "$")) * int(show_cost))
+    chk_items = [(cn, f"INSUFFICIENT_SAMPLE (n={int(ci['sample_count'])}/{int(ci['min_sample'])})" if (str(ci.get("status") or ("PASS" if ci.get("passed") else "FAIL")) == "INSUFFICIENT_SAMPLE" and ci.get("sample_count") is not None and ci.get("min_sample") is not None) else str(ci.get("status") or ("PASS" if ci.get("passed") else "FAIL")), bool(ci.get("passed")), "N/A" if ci.get("actual") is None else str(ci.get("actual")), str(ci.get("required") or "")) for cn, ci in (gr.get("checks") or {}).items()]
+    uw_p, wd_p, dn_p, br_p, sa_p = _fv(gc.get("unknown_width_rate"), "p"), _fv(gc.get("would_deny_rate"), "p"), _fv(gc.get("deny_rate"), "p"), _fv(gb.get("collection_rate"), "p"), _fv(gs.get("uncollected_rate"), "p")
+    gf_rows = [*((lbl, _fmt_int(gd.get(k, 0)), "--" if rk is None else _fv(gc.get(rk), "p")) for lbl, k, rk in (("Candidate", "candidate", None), ("Eligible", "eligible", None), ("Unknown Width", "unknown_width", "unknown_width_rate"), ("Prompt Nudge", "nudge", "nudge_rate"), ("Would Deny", "would_deny", "would_deny_rate"), ("Deny", "deny", "deny_rate"))), ("Bridge Episodes", f"{_gi(gb, 'collected_episodes')} / {_gi(gb, 'matured_started_episodes')} / {_gi(gb, 'started_episodes')}", br_p), ("Stop Audits", f"{_gi(gs, 'pack_or_relay_uncollected')} / {_gi(gs, 'applicable_audits')}", sa_p), ("Nudge -> bridge_run Conversion", f"{_gi(br_r, 'converted_nudges')} / {_gi(br_r, 'nudges_total')}", f"{float(gf.get('conversion_rate_pct') or 0.0):.1f}%")]
+    kpis = [("Baseline Input/Step", _ftok(bs.get("avg_input_per_step")), f"{_fmt_int(bs.get('steps'))} steps"), ("Post Input/Step", _ftok(post.get("avg_input_per_step")) if _gi(post, "days_count") > 0 else "Pending", _fv(dlt.get("avg_input_per_step_pct_change"), "+%")), ("Direct 1x Saved", _ftok(off.get("direct_tokens_saved_est")), f"{_gi(off, 'unique_completed_tasks')} tasks"), ("API-Equiv (1x)", _fv(off.get("api_equiv_cost_usd"), "$"), _fv(off.get("neon_equiv_usd_1x"), "$")) if show_cost else ("Post New/1K (U+O)", _ftok(post.get("new_tokens_per_1k_steps")), _fv(dlt.get("new_tokens_per_1k_steps_pct_change"), "+%"))]
+    gf_kpis = [("Eligible / Candidate", f"{_fmt_int(gd.get('eligible', 0))} / {_fmt_int(gd.get('candidate', 0))}", f"uw={uw_p}"), ("Would-Deny / Deny", f"{wd_p} / {dn_p}", f"deny={_gi(gd, 'deny')}"), ("Bridge Collection", br_p, f"{_gi(gb, 'collected_episodes')}/{_gi(gb, 'matured_started_episodes')}"), ("Stop-Audit Uncollected", sa_p, f"{_gi(gs, 'pack_or_relay_uncollected')}/{_gi(gs, 'applicable_audits')}")]
+    return {"ver": str(r.get("schema_version") or ANALYTICS_VERSION), "gen": str(r.get("generated_at_utc") or ""), "b_date": str(r.get("baseline_date") or ""), "b_frozen": bool(r.get("baseline_frozen", False)), "cutoff": str(r.get("cutoff_date") or ""), "anchor": str(r.get("anchor_date") or ""), "w_days": int(r.get("window_days") or 14), "st_code": str(r.get("comparison_status") or "baseline_only"), "suff": bool(r.get("sample_sufficient")), "banner": str(r.get("honest_status_banner") or ""), "bs": bs, "pre": pre, "post": post, "dlt": dlt, "series": ba.get("window_daily_series") or [], "off": off, "gf": gf, "gd": gd, "gf_st": gr.get("status") or "INSUFFICIENT_DATA", "gf_pv": gr.get("policy_version") or "N/A", "gf_cov": gr.get("coverage_days", 0), "gf_act": gr.get("active_days", 0), "gf_phys": gi.get("physical_lines", 0), "gf_uniq": gi.get("unique_events", 0), "kpis": kpis, "gf_kpis": gf_kpis, "base_rows": [(l, _fv(bs.get(k), kd)) for l, k, kd in bs_spec], "ba_rows": [(l, _fv(pre.get(k), kd), _fv(post.get(k), kd), _fv(dlt.get(dk), dc) if dk else "--") for l, k, kd, dk, dc in ba_spec], "ch_rows": ch_rows, "chk_items": chk_items, "gf_rows": gf_rows, "dim_rows": dim_rows, "caller_rows": [[f"`{_cell(ck, True)}`", str(st.get("tasks", 0)), _ftok(st.get("direct_tokens_saved_est")), _ftok(_st(st)), _ratio(st)] for ck, st in (off.get("by_caller_kind") or {}).items()]}
 
 def render_markdown(report: Dict[str, Any], *, show_cost: bool = False) -> str:
     """Render an anonymized, emoji-free Markdown analytics report (pure-Tokens default)."""
-    r = _sanitize_obj(report)
-    b_sum = r.get("baseline_summary") or {}
-    ba = r.get("before_after") or {}
-    pre = ba.get("pre_bridge_summary") or {}
-    post = ba.get("post_bridge_summary") or {}
-    deltas = ba.get("deltas") or {}
-    off = r.get("offload_summary") or {}
-
-    lines: List[str] = [
-        f"# AGY <-> Gemini Bridge Token-Saving & Telemetry Report (v{r.get('schema_version', ANALYTICS_VERSION)})",
-        "",
-        f"- **Generated (UTC)**: `{r.get('generated_at_utc', '')}`",
-        f"- **Baseline Freeze Date**: `{r.get('baseline_date', '')}` (frozen={r.get('baseline_frozen', False)})",
-        f"- **Analysis Window**: `{r.get('cutoff_date', '')}` to `{r.get('anchor_date', '')}` ({r.get('window_days', 14)} days)",
-        f"- **Status**: `{r.get('comparison_status', 'baseline_only')}` -- {r.get('honest_status_banner', '')}",
-        "",
-        "## 1. Frozen Pre-Bridge AGY Baseline",
-        "",
-        "| Metric | Value |",
-        "| :--- | ---: |",
-        f"| Total AGY Steps | {_fmt_int(b_sum.get('steps'))} |",
-        f"| Avg Input Tokens / Step | {_fmt_tokens_compact(b_sum.get('avg_input_per_step'))} ({_fmt_int(b_sum.get('avg_input_per_step'))}) |",
-        f"| Total Input Tokens | {_fmt_tokens_compact(b_sum.get('total_input_tokens'))} |",
-        f"| Uncached Input Tokens | {_fmt_tokens_compact(b_sum.get('uncached_input_tokens'))} |",
-        f"| Cache Read Tokens | {_fmt_tokens_compact(b_sum.get('cache_read_tokens'))} |",
-        f"| Output Tokens | {_fmt_tokens_compact(b_sum.get('output_tokens'))} |",
-        f"| Prompt Cache Hit Rate | {_fmt_pct(b_sum.get('cache_hit_rate_pct'))} |",
-    ]
-    if show_cost:
-        lines.extend([
-            f"| API Equiv Cost (Baseline Window) | {_fmt_usd(b_sum.get('est_cost_usd'))} |",
-            f"| Cache-Drop Waste (API Equiv) | {_fmt_usd(b_sum.get('cache_drop_waste_usd'))} |",
-        ])
-
-    lines.extend([
-        "",
-        "## 2. Before vs After AGY Comparison (Pure Tokens)",
-        "",
-        "| Metric | Pre-Bridge (`<= baseline_date`) | Post-Bridge (`> baseline_date`) | Delta |",
-        "| :--- | ---: | ---: | ---: |",
-        f"| Measured Days | {_fmt_int(pre.get('days_count'))} | {_fmt_int(post.get('days_count'))} | -- |",
-        f"| Total Steps | {_fmt_int(pre.get('total_steps'))} | {_fmt_int(post.get('total_steps'))} | -- |",
-        f"| Avg Input / Step | {_fmt_tokens_compact(pre.get('avg_input_per_step'))} | {_fmt_tokens_compact(post.get('avg_input_per_step'))} | {_fmt_signed_pct(deltas.get('avg_input_per_step_pct_change'))} |",
-        f"| New Tokens / 1K Steps `(U+O)` | {_fmt_tokens_compact(pre.get('new_tokens_per_1k_steps'))} | {_fmt_tokens_compact(post.get('new_tokens_per_1k_steps'))} | {_fmt_signed_pct(deltas.get('new_tokens_per_1k_steps_pct_change'))} |",
-    ])
-    if show_cost:
-        lines.append(
-            f"| Avg Daily API-Equiv Cost | {_fmt_usd(pre.get('avg_daily_cost_usd'))} | {_fmt_usd(post.get('avg_daily_cost_usd'))} | {_fmt_signed_pct(deltas.get('avg_daily_cost_pct_change'))} |"
-        )
-    lines.extend([
-        f"| Cache Hit Rate | {_fmt_pct(pre.get('cache_hit_rate_pct'))} | {_fmt_pct(post.get('cache_hit_rate_pct'))} | {_fmt_signed_pp(deltas.get('cache_hit_rate_delta_pct_pts'))} |",
-        f"| Mid-Session Cache-Drop Rate | {_fmt_pct(pre.get('mid_zero_rate_pct'))} | {_fmt_pct(post.get('mid_zero_rate_pct'))} | {_fmt_signed_pp(deltas.get('mid_zero_rate_delta_pct_pts'))} |",
-        "",
-        "## 3. Offloaded Task Attribution (Non-Synthetic, Pure Tokens)",
-        "",
-        f"- **Completed Unique Tasks**: `{off.get('unique_completed_tasks', 0)}` (Pending pack-only: `{off.get('pending_pack_tasks', 0)}`, Raw events: `{off.get('raw_event_count', 0)}`, Excluded synthetic events: `{off.get('excluded_synthetic_events', 0)}`, Telemetry mismatches: `{off.get('telemetry_mismatches', 0)}`)",
-        f"- **Raw Context Offloaded**: `{_fmt_int(off.get('raw_input_tokens_est'))}` tokens ({_fmt_tokens_compact(off.get('raw_input_tokens_est'))})",
-        f"- **Condensed Summary Returned -> AGY**: `{_fmt_int(off.get('condensed_result_tokens_est'))}` tokens ({_fmt_tokens_compact(off.get('condensed_result_tokens_est'))})",
-        f"- **Large-File Offload Direct Proxy (1x)**: `{_fmt_int(off.get('large_file_direct_saved_est', 0))}` tokens ({_fmt_tokens_compact(off.get('large_file_direct_saved_est', 0))})",
-        f"- **Direct Tokens Saved (1x)**: `{_fmt_int(off.get('direct_tokens_saved_est'))}` tokens ({_fmt_tokens_compact(off.get('direct_tokens_saved_est'))})",
-        f"- **Weighted Compression Ratio**: `{off.get('weighted_compression_ratio', 0.0):.2f}x` (Mean per-task: `{off.get('avg_compression_ratio', 0.0):.2f}x`)",
-    ])
-    if show_cost:
-        lines.extend([
-            f"- **API Equiv Cost (Matched 1x Reference)**: `{_fmt_usd(off.get('api_equiv_cost_usd'), 4)}` (reference weight only; `0.0` for `local-llm`)",
-            (
-                f"- **1x Uncached Reference**: Hydrogen `{_fmt_usd(off.get('hydrogen_equiv_usd_1x'), 4)}` | "
-                f"Carbon `{_fmt_usd(off.get('carbon_equiv_usd_1x'), 4)}` | "
-                f"Neon `{_fmt_usd(off.get('neon_equiv_usd_1x'), 4)}` | "
-                f"Opus 5.5 `{_fmt_usd(off.get('opus_equiv_usd_1x'), 4)}`"
-            ),
-        ])
-    lines.extend([
-        "",
-        "### Breakdown by Channel",
-        "",
-        "| Channel | Tasks | Raw Tokens | Condensed | Direct Saved | Total Tokens | Ratio |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ])
-
-    by_channel = off.get("by_channel") or {}
-    if by_channel:
-        for ch, stats in by_channel.items():
-            ch_disp = _sanitize_md_table_cell(ch, code=True)
-            tot_tok = (
-                int(stats["total_tokens_est"])
-                if stats.get("total_tokens_est") is not None
-                else int(stats.get("raw_input_tokens_est") or 0) + int(stats.get("condensed_result_tokens_est") or 0)
-            )
-            lines.append(
-                f"| `{ch_disp}` | {stats.get('tasks', 0)} | {_fmt_tokens_compact(stats.get('raw_input_tokens_est'))} | "
-                f"{_fmt_tokens_compact(stats.get('condensed_result_tokens_est'))} | "
-                f"{_fmt_tokens_compact(stats.get('direct_tokens_saved_est'))} | "
-                f"{_fmt_tokens_compact(tot_tok)} | "
-                f"{float(stats.get('weighted_compression_ratio') or 0.0):.2f}x |"
-            )
-    else:
-        lines.append("| `(none yet)` | 0 | 0 | 0 | 0 | 0 | 0.00x |")
-
-    lines.extend(
-        [
-            "",
-            "### Breakdown by Task Type & Web Model",
-            "",
-            "| Dimension | Name | Tasks | Direct Saved | Total Tokens | Ratio | Avg Latency |",
-            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
-        ]
-    )
-    by_type = off.get("by_task_type") or {}
-    by_model = off.get("by_web_model") or {}
-    if not by_type and not by_model:
-        lines.append("| task_type | `(none yet)` | 0 | 0 | 0 | 0.00x | 0.00s |")
-    else:
-        for tname, stats in by_type.items():
-            t_disp = _sanitize_md_table_cell(tname, code=True)
-            tot_tok = (
-                int(stats["total_tokens_est"])
-                if stats.get("total_tokens_est") is not None
-                else int(stats.get("raw_input_tokens_est") or 0) + int(stats.get("condensed_result_tokens_est") or 0)
-            )
-            lines.append(
-                f"| task_type | `{t_disp}` | {stats.get('tasks', 0)} | {_fmt_tokens_compact(stats.get('direct_tokens_saved_est'))} | "
-                f"{_fmt_tokens_compact(tot_tok)} | "
-                f"{float(stats.get('weighted_compression_ratio') or 0.0):.2f}x | {float(stats.get('avg_latency_s') or 0.0):.2f}s |"
-            )
-        for mname, stats in by_model.items():
-            m_disp = _sanitize_md_table_cell(mname, code=True)
-            tot_tok = (
-                int(stats["total_tokens_est"])
-                if stats.get("total_tokens_est") is not None
-                else int(stats.get("raw_input_tokens_est") or 0) + int(stats.get("condensed_result_tokens_est") or 0)
-            )
-            lines.append(
-                f"| web_model | `{m_disp}` | {stats.get('tasks', 0)} | {_fmt_tokens_compact(stats.get('direct_tokens_saved_est'))} | "
-                f"{_fmt_tokens_compact(tot_tok)} | "
-                f"{float(stats.get('weighted_compression_ratio') or 0.0):.2f}x | {float(stats.get('avg_latency_s') or 0.0):.2f}s |"
-            )
-
-    gf = r.get("guard_funnel") or {}
-    gf_ing = gf.get("ingestion") or {}
-    gf_dec = gf.get("decisions") or {}
-    gf_conv = gf.get("conversion") or {}
-    gf_br = gf.get("bridge") or {}
-    gf_sa = gf.get("stop_audit") or {}
-    gf_rd = gf.get("readiness") or {}
-    gf_checks = gf_rd.get("checks") or {}
-
-    lines.extend(
-        [
-            "",
-            "## 4. Guard Funnel & Readiness",
-            "",
-            f"- **Readiness Status**: `{gf_rd.get('status') or 'INSUFFICIENT_DATA'}` (policy_version=`{gf_rd.get('policy_version') if gf_rd.get('policy_version') is not None else 'N/A'}`, human_review_required=`{bool(gf_rd.get('human_review_required', True))}`, auto_enforce_allowed=`{bool(gf_rd.get('auto_enforce_allowed', False))}`)",
-            f"- **Coverage Window**: `{gf_ing.get('coverage_start') or 'N/A'}` to `{gf_ing.get('coverage_end') or 'N/A'}` (coverage_days=`{gf_rd.get('coverage_days', 0)}`, active_days=`{gf_rd.get('active_days', 0)}`, rotation_incomplete=`{bool(gf_ing.get('window_incomplete_due_to_rotation', False))}`)",
-            f"- **Ingestion**: physical=`{gf_ing.get('physical_lines', 0)}`, parsed=`{gf_ing.get('parsed_events', 0)}`, unique=`{gf_ing.get('unique_events', 0)}`, legacy=`{gf_ing.get('legacy_events', 0)}`, malformed=`{gf_ing.get('malformed_lines', 0)}`, duplicate_event_ids=`{gf_ing.get('duplicate_event_ids', 0)}`, synthetic_excluded=`{gf_ing.get('synthetic_excluded', 0)}`, partial_tail=`{bool(gf_ing.get('partial_tail', False))}`",
-            "",
-            "| Funnel Metric | Count | Rate |",
-            "| :--- | ---: | ---: |",
-            f"| Candidate Decisions | {_fmt_int(gf_dec.get('candidate', 0))} | -- |",
-            f"| Eligible Decisions (v2 guard_decision) | {_fmt_int(gf_dec.get('eligible', 0))} | -- |",
-            f"| Unknown Width | {_fmt_int(gf_dec.get('unknown_width', 0))} | {_fmt_rate_pct(gf_conv.get('unknown_width_rate'))} |",
-            f"| Prompt Nudge | {_fmt_int(gf_dec.get('nudge', 0))} | {_fmt_rate_pct(gf_conv.get('nudge_rate'))} |",
-            f"| Would Deny (Shadow) | {_fmt_int(gf_dec.get('would_deny', 0))} | {_fmt_rate_pct(gf_conv.get('would_deny_rate'))} |",
-            f"| Deny (Enforce) | {_fmt_int(gf_dec.get('deny', 0))} | {_fmt_rate_pct(gf_conv.get('deny_rate'))} |",
-            f"| Bridge Episodes (collected / matured / started) | {int(gf_br.get('collected_episodes') or 0)} / {int(gf_br.get('matured_started_episodes') or 0)} / {int(gf_br.get('started_episodes') or 0)} | {_fmt_rate_pct(gf_br.get('collection_rate'))} |",
-            f"| Stop Audits (uncollected / applicable) | {int(gf_sa.get('pack_or_relay_uncollected') or 0)} / {int(gf_sa.get('applicable_audits') or 0)} | {_fmt_rate_pct(gf_sa.get('uncollected_rate'))} |",
-            f"| Nudge -> bridge_run Conversion | {int((gf.get('bridge_runs') or {}).get('converted_nudges') or 0)} / {int((gf.get('bridge_runs') or {}).get('nudges_total') or 0)} | {float(gf.get('conversion_rate_pct') or 0.0):.1f}% |",
-        ]
-    )
-
-    gf_reasons = gf.get("by_reason") or {}
-    gf_roles = gf.get("by_role") or {}
-    gf_skips = gf.get("bg_skip_reasons") or {}
-    lines.extend(
-        [
-            "",
-            f"- **Trigger Reasons**: `read-budget={_fmt_int(gf_reasons.get('read-budget', 0))}`, `heavy={_fmt_int(gf_reasons.get('heavy', 0))}`, `everyday={_fmt_int(gf_reasons.get('everyday', 0))}`, `near_miss={_fmt_int(gf_reasons.get('near_miss', 0))}`",
-            f"- **Role Distribution**: `4 Neon={_fmt_int(gf_roles.get('4 Neon', 0))}`, `4 Hydrogen={_fmt_int(gf_roles.get('4 Hydrogen', 0))}`, `4 Carbon={_fmt_int(gf_roles.get('4 Carbon', 0))}`",
-            "- **Background Skip Reasons**: "
-            + (
-                ", ".join(f"`{k}={v}`" for k, v in sorted(gf_skips.items()))
-                if gf_skips
-                else "`(none)`"
-            ),
-        ]
-    )
-
-    if gf_checks:
-        lines.extend(
-            [
-                "",
-                "### Readiness Gate Checks",
-                "",
-                "| Check | Pass | Actual | Required |",
-                "| :--- | :---: | ---: | ---: |",
-            ]
-        )
-        for cname, cinfo in gf_checks.items():
-            actual_val = cinfo.get("actual")
-            actual_disp = "N/A" if actual_val is None else _sanitize_md_table_cell(actual_val)
-            raw_status = str(cinfo.get("status") or ("PASS" if cinfo.get("passed") else "FAIL"))
-            if raw_status == "INSUFFICIENT_SAMPLE" and cinfo.get("sample_count") is not None and cinfo.get("min_sample") is not None:
-                status_disp = f"INSUFFICIENT_SAMPLE (n={int(cinfo['sample_count'])}/{int(cinfo['min_sample'])})"
-            else:
-                status_disp = _sanitize_md_table_cell(raw_status)
-            req_disp = _sanitize_md_table_cell(cinfo.get("required", ""))
-            c_disp = _sanitize_md_table_cell(cname, code=True)
-            lines.append(
-                f"| `{c_disp}` | {status_disp} | {actual_disp} | {req_disp} |"
-            )
-
-    lines.extend(
-        [
-            "",
-            "## 5. Transparent Methodology & Privacy",
-            "",
-            "- **Token Estimator**: Mixed CJK + code estimator (`~1.5` tokens/CJK char, `~1` token per `3.6` non-CJK chars).",
-            (
-                "- **1x Attribution & Pricing Reference**: Direct savings `1x = max(0, raw_tokens - condensed_tokens)`; `api_equiv_cost_usd` uses `agy-usage-stats` 1x rates (`hydrogen` `$1.5/$0.075/$7.5`, `carbon` `$2.0/$0.10/$10.0`, `neon` `$3.0/$0.15/$15.0`, `opus_5_5` `$4.0/$0.20/$20.0` per 1M, `$0` for `local-llm`, reference weight only)."
-                if show_cost
-                else "- **Pure-Token Accounting**: Primary window comparisons use raw tokens (`(U+O)/1K steps`, Bridge in/out tokens, and `large_file_or_diff` 1x proxy); no USD pricing estimates are shown unless `--show-cost` is enabled."
-            ),
-            "- **Synthetic Isolation**: Smoke tests (`synthetic=True`) are excluded from all publication metrics.",
-            "- **Anonymization**: Personal emails, local host filesystem paths, and emojis are stripped prior to persistence and export.",
-            "",
-        ]
-    )
-    return sanitize_telemetry_text("\n".join(lines))
-
+    v = _report_view_model(report, show_cost=show_cost)
+    off, gf = v["off"], v["gf"]
+    ch_md = [[f"`{_cell(r[0], True)}`", *r[1:7]] for r in v["ch_rows"]] or [["`(none yet)`", "0", "0", "0", "0", "0", "0.00x"]]
+    bullets = "\n".join([f"- **Tasks**: `{off.get('unique_completed_tasks', 0)}` (Pending: `{off.get('pending_pack_tasks', 0)}`, Raw: `{off.get('raw_event_count', 0)}`, SynthExcl: `{off.get('excluded_synthetic_events', 0)}`)", *(f"- **{lbl}**: `{_fmt_int(off.get(k, 0))}` ({_ftok(off.get(k, 0))})" for lbl, k in (("Raw Offloaded", "raw_input_tokens_est"), ("Condensed -> AGY", "condensed_result_tokens_est"), ("Large-File 1x", "large_file_direct_saved_est"))), f"- **Direct Saved (1x)**: `{_fmt_int(off.get('direct_tokens_saved_est'))}` ({_ftok(off.get('direct_tokens_saved_est'))}; web_direct={_ftok(off.get('direct_web_saved_tokens', off.get('direct_tokens_saved_est')))}, digest_reuse={_ftok(off.get('digest_reuse_saved_tokens', 0))}) | Ratio `{off.get('weighted_compression_ratio', 0.0):.2f}x`"])
+    cost_line = f"\n- **API Equiv (1x Ref)**: `{_fv(off.get('api_equiv_cost_usd'), '$4')}` | H `{_fv(off.get('hydrogen_equiv_usd_1x'), '$4')}` N `{_fv(off.get('neon_equiv_usd_1x'), '$4')}`" if show_cost else ""
+    caller_sec = ("\n\n### By Caller Kind\n\n" + _tbl(("CallerKind", "Tasks", "Direct1x", "Total", "Ratio"), v["caller_rows"])) if v["caller_rows"] else ""
+    chk_sec = ("\n\n### Readiness Gate Checks\n\n" + _tbl(("Check", "Pass", "Actual", "Required"), [[f"`{_cell(cn, True)}`", _cell(rd), _cell(ac), _cell(rq)] for cn, rd, _p, ac, rq in v["chk_items"]])) if v["chk_items"] else ""
+    return sanitize_telemetry_text(_MD_TPL.format_map({**v, "base_tbl": _tbl(("Metric", "Value"), v["base_rows"]), "ba_tbl": _tbl(("Metric", "Pre", "Post", "Delta"), v["ba_rows"]), "off_bullets": bullets, "cost_line": cost_line, "ch_tbl": _tbl(("Channel", "Tasks", "Raw", "Cond", "Direct1x", "Total", "Ratio"), ch_md), "dim_tbl": _tbl(("Dim", "Name", "Tasks", "Direct1x", "Total", "Ratio", "Lat"), v["dim_rows"]), "caller_sec": caller_sec, "gf_tbl": _tbl(("Metric", "Count", "Rate"), v["gf_rows"]), "reasons": ", ".join(f"`{k}={_fmt_int((gf.get('by_reason') or {}).get(k, 0))}`" for k in _CANON_REASONS), "roles": ", ".join(f"`{k}={_fmt_int((gf.get('by_role') or {}).get(k, 0))}`" for k in _CANON_ROLES), "skips": ", ".join(f"`{k}={val}`" for k, val in sorted((gf.get("bg_skip_reasons") or {}).items())) or "`(none)`", "chk_sec": chk_sec, "meth": _PRICING_NOTE if show_cost else "Pure Tokens ((U+O)/1K steps and Bridge in/out); no USD estimates without --show-cost."}))
 
 def render_x_thread(report: Dict[str, Any]) -> str:
     """Render CN & EN X/Twitter publishable thread drafts (0 emojis, 0 PII/paths)."""
-    r = _sanitize_obj(report)
-    b_sum = r.get("baseline_summary") or {}
-    ba = r.get("before_after") or {}
-    pre = ba.get("pre_bridge_summary") or {}
-    post = ba.get("post_bridge_summary") or {}
-    deltas = ba.get("deltas") or {}
-    off = r.get("offload_summary") or {}
-
-    post_days = int(post.get("days_count") or 0)
-    sample_sufficient = bool(r.get("sample_sufficient"))
-    baseline_date = r.get("baseline_date", "")
-
-    b_steps = _fmt_int(b_sum.get("steps"))
-    b_avg = _fmt_tokens_compact(b_sum.get("avg_input_per_step"))
-    b_hit = _fmt_pct(b_sum.get("cache_hit_rate_pct"))
-    b_cost = _fmt_usd(b_sum.get("est_cost_usd"))
-    b_waste = _fmt_usd(b_sum.get("cache_drop_waste_usd"))
-
-    tasks_n = int(off.get("unique_completed_tasks") or 0)
-    raw_tok = _fmt_tokens_compact(off.get("raw_input_tokens_est"))
-    cond_tok = _fmt_tokens_compact(off.get("condensed_result_tokens_est"))
-    direct_tok = _fmt_tokens_compact(off.get("direct_tokens_saved_est"))
-    ratio = f"{float(off.get('weighted_compression_ratio') or 0.0):.1f}x"
-    api_cost = _fmt_usd(off.get("api_equiv_cost_usd"), 2)
-    h1 = _fmt_usd(off.get("hydrogen_equiv_usd_1x"), 2)
-    n1 = _fmt_usd(off.get("neon_equiv_usd_1x"), 2)
-
-    by_channel = off.get("by_channel") or {}
-    ch_parts_en = [
-        f"{ch}: {st['tasks']} tasks ({_fmt_tokens_compact(st['direct_tokens_saved_est'])} direct)"
-        for ch, st in list(by_channel.items())[:4]
-    ]
-    ch_line_en = "; ".join(ch_parts_en) if ch_parts_en else "no non-synthetic offload tasks recorded yet"
-    ch_parts_cn = [
-        f"{ch}: {st['tasks']}次 ({_fmt_tokens_compact(st['direct_tokens_saved_est'])}直省)"
-        for ch, st in list(by_channel.items())[:4]
-    ]
-    ch_line_cn = "; ".join(ch_parts_cn) if ch_parts_cn else "暂未记录非合成卸载任务"
-
-    if not sample_sufficient:
-        banner_en = (
-            f"[HONEST STATUS BANNER] Post-bridge sample = {post_days} day(s) (< 3 days minimum after {baseline_date}). "
-            "Publish ONLY measured pre-bridge baseline and per-task offload compression; do NOT claim post-bridge daily average reductions yet."
-        )
-        banner_cn = (
-            f"[诚实状态横幅] Bridge 上线后实测天数 = {post_days} 天（不足 3 天样本门槛，基线冻结日 {baseline_date}）。"
-            "当前仅可发布真实基线与已实测卸载压缩比，严禁提前宣称日均输入降幅。"
-        )
-        ba_tweet_en = (
-            f"Before/After status ({baseline_date}): Pre-bridge baseline spans {pre.get('days_count', 0)} days "
-            f"({_fmt_tokens_compact(pre.get('avg_input_per_step'))}/step, {_fmt_usd(pre.get('avg_daily_cost_usd'))}/day). "
-            f"Post-bridge window currently has {post_days} day(s) -- waiting for >=3 days of live telemetry before claiming daily delta."
-        )
-        ba_tweet_cn = (
-            f"Before/After 进度（基线日 {baseline_date}）：上线前 {pre.get('days_count', 0)} 天均输入 "
-            f"{_fmt_tokens_compact(pre.get('avg_input_per_step'))}/步、日均等效 {_fmt_usd(pre.get('avg_daily_cost_usd'))}。"
-            f"上线后目前仅积累 {post_days} 天（需 >=3 天才给出前后对比降幅，绝不编造数据）。"
-        )
-    else:
-        banner_en = (
-            f"[STATUS: COMPARABLE] {pre.get('days_count', 0)} pre-bridge days vs {post_days} post-bridge days after {baseline_date}."
-        )
-        banner_cn = (
-            f"[状态：可对比] 上线前 {pre.get('days_count', 0)} 天 vs 上线后 {post_days} 天（基线日 {baseline_date}）。"
-        )
-        ba_tweet_en = (
-            f"Measured Before/After ({pre.get('days_count', 0)}d vs {post_days}d): "
-            f"avg input/step {_fmt_tokens_compact(pre.get('avg_input_per_step'))} -> {_fmt_tokens_compact(post.get('avg_input_per_step'))} "
-            f"({_fmt_signed_pct(deltas.get('avg_input_per_step_pct_change'))}); "
-            f"daily API-equiv cost {_fmt_usd(pre.get('avg_daily_cost_usd'))} -> {_fmt_usd(post.get('avg_daily_cost_usd'))} "
-            f"({_fmt_signed_pct(deltas.get('avg_daily_cost_pct_change'))})."
-        )
-        ba_tweet_cn = (
-            f"Before/After 实测（前 {pre.get('days_count', 0)} 天 vs 后 {post_days} 天）："
-            f"均输入/步 {_fmt_tokens_compact(pre.get('avg_input_per_step'))} -> {_fmt_tokens_compact(post.get('avg_input_per_step'))}"
-            f"（{_fmt_signed_pct(deltas.get('avg_input_per_step_pct_change'))}）；"
-            f"日均等效花销 {_fmt_usd(pre.get('avg_daily_cost_usd'))} -> {_fmt_usd(post.get('avg_daily_cost_usd'))}"
-            f"（{_fmt_signed_pct(deltas.get('avg_daily_cost_pct_change'))}）。"
-        )
-
-    lines = [
-        "# X / Twitter Publishable Thread Draft (CN & EN)",
-        "",
-        f"- **Generated (UTC)**: `{r.get('generated_at_utc', '')}`",
-        f"- **Sample Sufficiency**: `{'OK' if sample_sufficient else 'WAIT (<3 post-bridge days)'}`",
-        "",
-        "## Honest Status Banner",
-        "",
-        f"> {banner_cn}",
-        ">",
-        f"> {banner_en}",
-        "",
-        "---",
-        "",
-        "## 中文版 Thread（可直接发布）",
-        "",
-        f"1/5 我们统计了近 {r.get('window_days', 14)} 天本地 Coding Agent CLI 的真实日志：共 {b_steps} 步，步均输入高达 {b_avg} Tokens，虽然缓存命中率 {b_hit}，但 API 等效花销仍达 {b_cost}（其中冷启/中途掉缓存浪费 {b_waste}）。上下文膨胀才是隐形吞金兽。",
-        "",
-        f"2/5 解法不是硬砍推理深度，而是把“重阅读、全库摸底、盲审、每日情报”从主编程代理剥离：通过脱敏打包总线（自动剔除 .git/.env/密钥）卸载到独立网页池、云端定时任务和本地零云端消耗 4B 哨兵，只把精炼摘要回收到主会话。",
-        "",
-        f"3/5 已完成 {tasks_n} 次真实卸载任务：原始注入 {raw_tok} Tokens，回流精炼结论仅 {cond_tok}（加权压缩比 {ratio}）。单轮直接节省 {direct_tok} Tokens（1x API 等效参考花销 {api_cost}；1x 等效参考 Hydrogen {h1} / Neon {n1}）。",
-        "",
-        f"4/5 通道分布与透明口径：{ch_line_cn}。估算器按 CJK ~1.5 tok/字、代码/ASCII ~3.6 字符/tok 计算，全部烟雾测试（synthetic=True）严格隔离，绝不污染实测统计。",
-        "",
-        f"5/5 {ba_tweet_cn}",
-        "",
-        "---",
-        "",
-        "## English Thread (Publish-Ready)",
-        "",
-        f"1/5 Audited {r.get('window_days', 14)} days of local coding-agent CLI logs: {b_steps} steps averaging {b_avg} input tokens/step. Even at {b_hit} prompt-cache hit rate, API-equiv spend reached {b_cost} ({b_waste} from cache drops/cold starts). Context bloat is the real tax.",
-        "",
-        "2/5 Fix: offload heavy repo exploration, >=3-doc deep reads, blind audits, and daily digests out of the main agent loop via a secret-redacted relay bus to isolated web quota, cloud scheduled runs, and a local 4B GPU sentinel (0 cloud tokens). Return only condensed conclusions.",
-        "",
-        f"3/5 Measured offload attribution across {tasks_n} real task(s): {raw_tok} raw tokens -> {cond_tok} condensed ({ratio} compression). Direct 1x savings: {direct_tok} tokens (matched 1x API-equiv ref {api_cost}; 1x Hydrogen {h1} / Neon {n1}).",
-        "",
-        f"4/5 Channel mix & methodology: {ch_line_en}. Mixed CJK/code estimator (~1.5 tok/CJK char, ~3.6 chars/tok non-CJK), official AGY 1x API-equiv reference pricing ($0 for local-llm), and synthetic smoke tests are excluded by default.",
-        "",
-        f"5/5 {ba_tweet_en}",
-        "",
-    ]
-    return sanitize_telemetry_text("\n".join(lines))
-
-
-def _svg_bar_line_chart(
-    rows: Sequence[Dict[str, Any]],
-    baseline_date: str,
-) -> str:
-    """Render inline SVG bar+trendline chart for daily avg_input_per_step (K tokens)."""
-    width, height = 760, 260
-    pad_l, pad_r, pad_t, pad_b = 58, 24, 28, 48
-    plot_w = width - pad_l - pad_r
-    plot_h = height - pad_t - pad_b
-
-    if not rows:
-        return (
-            f'<svg viewBox="0 0 {width} {height}" width="100%" height="{height}" '
-            'role="img" aria-label="Daily avg input per step empty chart">'
-            f'<rect x="0" y="0" width="{width}" height="{height}" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>'
-            f'<text x="{width // 2}" y="{height // 2}" text-anchor="middle" fill="#64748b" '
-            'font-size="13" font-family="system-ui,sans-serif">No daily usage rows available yet</text>'
-            "</svg>"
-        )
-
-    vals_k = [float(r.get("avg_input_per_step") or 0) / 1000.0 for r in rows]
-    max_val = max(max(vals_k), 50.0) * 1.15
-    n = len(rows)
-    step_x = plot_w / max(1, n)
-    bar_w = max(10.0, min(34.0, step_x * 0.62))
-
-    parts: List[str] = [
-        f'<svg viewBox="0 0 {width} {height}" width="100%" height="{height}" '
-        'role="img" aria-label="Daily avg input tokens per step chart">',
-        f'<rect x="0" y="0" width="{width}" height="{height}" rx="10" fill="#ffffff" stroke="#e2e8f0"/>',
-    ]
-
-    # Horizontal gridlines
-    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-        y = pad_t + plot_h * (1.0 - frac)
-        val_label = f"{max_val * frac:.0f}K"
-        parts.append(
-            f'<line x1="{pad_l}" y1="{y:.1f}" x2="{width - pad_r}" y2="{y:.1f}" '
-            'stroke="#e2e8f0" stroke-width="1"/>'
-        )
-        parts.append(
-            f'<text x="{pad_l - 8}" y="{y + 4:.1f}" text-anchor="end" fill="#64748b" '
-            f'font-size="11" font-family="ui-monospace,monospace">{val_label}</text>'
-        )
-
-    line_points: List[str] = []
-    cutoff_drawn = False
-    for idx, r in enumerate(rows):
-        v_k = vals_k[idx]
-        cx = pad_l + step_x * (idx + 0.5)
-        bar_h = (v_k / max_val) * plot_h if max_val > 0 else 0.0
-        bx = cx - bar_w / 2.0
-        by = pad_t + plot_h - bar_h
-        is_post = str(r.get("date") or "") > baseline_date
-        fill = "#059669" if is_post else "#3b82f6"
-        date_lbl = str(r.get("date") or "")[-5:]
-        tip = html.escape(
-            f"{r.get('date')}: {v_k:.1f}K/step, {int(r.get('steps') or 0):,} steps ({'post' if is_post else 'pre'})"
-        )
-        parts.append(
-            f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{max(1.0, bar_h):.1f}" '
-            f'rx="3" fill="{fill}" fill-opacity="0.82"><title>{tip}</title></rect>'
-        )
-        line_points.append(f"{cx:.1f},{by:.1f}")
-
-        if is_post and not cutoff_drawn and idx > 0:
-            cutoff_x = pad_l + step_x * idx
-            parts.append(
-                f'<line x1="{cutoff_x:.1f}" y1="{pad_t}" x2="{cutoff_x:.1f}" y2="{pad_t + plot_h}" '
-                'stroke="#dc2626" stroke-width="1.5" stroke-dasharray="4 3"/>'
-            )
-            parts.append(
-                f'<text x="{cutoff_x + 4:.1f}" y="{pad_t + 12}" fill="#dc2626" '
-                'font-size="10" font-family="system-ui,sans-serif">Bridge Cutoff</text>'
-            )
-            cutoff_drawn = True
-
-        if n <= 16 or idx % 2 == 0 or idx == n - 1:
-            parts.append(
-                f'<text x="{cx:.1f}" y="{pad_t + plot_h + 18}" text-anchor="middle" fill="#475569" '
-                f'font-size="10" font-family="ui-monospace,monospace">{html.escape(date_lbl)}</text>'
-            )
-
-    if len(line_points) >= 2:
-        parts.append(
-            f'<polyline fill="none" stroke="#1e293b" stroke-width="2" points="{" ".join(line_points)}"/>'
-        )
-
-    # Legend
-    parts.append(
-        f'<rect x="{pad_l}" y="8" width="10" height="10" rx="2" fill="#3b82f6"/>'
-        f'<text x="{pad_l + 14}" y="17" fill="#334155" font-size="11" font-family="system-ui,sans-serif">Pre-Bridge</text>'
-        f'<rect x="{pad_l + 92}" y="8" width="10" height="10" rx="2" fill="#059669"/>'
-        f'<text x="{pad_l + 106}" y="17" fill="#334155" font-size="11" font-family="system-ui,sans-serif">Post-Bridge</text>'
-    )
-    parts.append("</svg>")
-    return "".join(parts)
-
-
-def _svg_daily_cost_chart(rows: Sequence[Dict[str, Any]], baseline_date: str) -> str:
-    """Render inline SVG bar chart for daily API-equivalent cost (USD)."""
-    width, height = 760, 230
-    pad_l, pad_r, pad_t, pad_b = 58, 24, 24, 46
-    plot_w = width - pad_l - pad_r
-    plot_h = height - pad_t - pad_b
-
-    if not rows:
-        return (
-            f'<svg viewBox="0 0 {width} {height}" width="100%" height="{height}" '
-            'role="img" aria-label="Daily API-equivalent cost empty chart">'
-            f'<rect x="0" y="0" width="{width}" height="{height}" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>'
-            f'<text x="{width // 2}" y="{height // 2}" text-anchor="middle" fill="#64748b" '
-            'font-size="13" font-family="system-ui,sans-serif">No daily cost rows available yet</text>'
-            "</svg>"
-        )
-
-    costs = [float(r.get("est_cost_usd") or 0.0) for r in rows]
-    max_val = max(max(costs), 10.0) * 1.15
-    n = len(rows)
-    step_x = plot_w / max(1, n)
-    bar_w = max(10.0, min(34.0, step_x * 0.62))
-
-    parts: List[str] = [
-        f'<svg viewBox="0 0 {width} {height}" width="100%" height="{height}" '
-        'role="img" aria-label="Daily API-equivalent cost chart">',
-        f'<rect x="0" y="0" width="{width}" height="{height}" rx="10" fill="#ffffff" stroke="#e2e8f0"/>',
-    ]
-
-    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-        y = pad_t + plot_h * (1.0 - frac)
-        parts.append(
-            f'<line x1="{pad_l}" y1="{y:.1f}" x2="{width - pad_r}" y2="{y:.1f}" stroke="#e2e8f0" stroke-width="1"/>'
-        )
-        parts.append(
-            f'<text x="{pad_l - 8}" y="{y + 4:.1f}" text-anchor="end" fill="#64748b" '
-            f'font-size="11" font-family="ui-monospace,monospace">${max_val * frac:.0f}</text>'
-        )
-
-    for idx, r in enumerate(rows):
-        c = costs[idx]
-        cx = pad_l + step_x * (idx + 0.5)
-        bar_h = (c / max_val) * plot_h if max_val > 0 else 0.0
-        bx = cx - bar_w / 2.0
-        by = pad_t + plot_h - bar_h
-        is_post = str(r.get("date") or "") > baseline_date
-        fill = "#10b981" if is_post else "#6366f1"
-        tip = html.escape(f"{r.get('date')}: ${c:,.2f}")
-        parts.append(
-            f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{max(1.0, bar_h):.1f}" '
-            f'rx="3" fill="{fill}" fill-opacity="0.86"><title>{tip}</title></rect>'
-        )
-        if n <= 16 or idx % 2 == 0 or idx == n - 1:
-            lbl = str(r.get("date") or "")[-5:]
-            parts.append(
-                f'<text x="{cx:.1f}" y="{pad_t + plot_h + 18}" text-anchor="middle" fill="#475569" '
-                f'font-size="10" font-family="ui-monospace,monospace">{html.escape(lbl)}</text>'
-            )
-
-    parts.append("</svg>")
-    return "".join(parts)
-
-
-def _svg_channel_savings_chart(by_channel: Dict[str, Dict[str, Any]]) -> str:
-    """Render horizontal inline SVG bar chart for offload savings by channel."""
-    width = 760
-    if not by_channel:
-        height = 120
-        return (
-            f'<svg viewBox="0 0 {width} {height}" width="100%" height="{height}" '
-            'role="img" aria-label="Offload channel savings empty chart">'
-            f'<rect x="0" y="0" width="{width}" height="{height}" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>'
-            f'<text x="{width // 2}" y="{height // 2}" text-anchor="middle" fill="#64748b" '
-            'font-size="13" font-family="system-ui,sans-serif">No non-synthetic offload events recorded yet</text>'
-            "</svg>"
-        )
-
-    items = list(by_channel.items())
-    row_h = 42
-    pad_l, pad_r, pad_t, pad_b = 120, 175, 22, 18
-    height = pad_t + pad_b + row_h * len(items)
-    plot_w = width - pad_l - pad_r
-    max_raw = max(max(int(st.get("raw_input_tokens_est") or 0) for _, st in items), 1)
-
-    parts: List[str] = [
-        f'<svg viewBox="0 0 {width} {height}" width="100%" height="{height}" '
-        'role="img" aria-label="Offload token savings by channel chart">',
-        f'<rect x="0" y="0" width="{width}" height="{height}" rx="10" fill="#ffffff" stroke="#e2e8f0"/>',
-    ]
-
-    for idx, (ch, st) in enumerate(items):
-        y = pad_t + idx * row_h
-        raw_tok = int(st.get("raw_input_tokens_est") or 0)
-        direct = int(st.get("direct_tokens_saved_est") or 0)
-        w_raw = (raw_tok / max_raw) * plot_w
-        w_dir = (direct / max_raw) * plot_w
-        parts.append(
-            f'<text x="{pad_l - 10}" y="{y + 18}" text-anchor="end" fill="#0f172a" '
-            f'font-size="12" font-weight="600" font-family="ui-monospace,monospace">{html.escape(ch)}</text>'
-        )
-        parts.append(
-            f'<rect x="{pad_l}" y="{y + 5}" width="{max(2.0, w_raw):.1f}" height="20" rx="4" '
-            'fill="#bae6fd"><title>Raw offloaded tokens</title></rect>'
-        )
-        parts.append(
-            f'<rect x="{pad_l}" y="{y + 5}" width="{max(2.0, w_dir):.1f}" height="20" rx="4" '
-            'fill="#0284c7"><title>Direct 1x saved</title></rect>'
-        )
-        label_txt = f"{_fmt_tokens_compact(direct)} saved / {_fmt_tokens_compact(raw_tok)} raw ({st.get('tasks', 0)}t)"
-        parts.append(
-            f'<text x="{pad_l + max(2.0, w_raw) + 8:.1f}" y="{y + 19}" fill="#334155" '
-            f'font-size="11" font-family="ui-monospace,monospace">{html.escape(label_txt)}</text>'
-        )
-
-    parts.append("</svg>")
-    return "".join(parts)
-
+    v = _report_view_model(report)
+    bs, pre, post, dlt, off, pd, suff, bd = v["bs"], v["pre"], v["post"], v["dlt"], v["off"], _gi(v["post"], "days_count"), v["suff"], v["b_date"]
+    ch = "; ".join(f"{c}: {s['tasks']} ({_ftok(s['direct_tokens_saved_est'])})" for c, s in list((off.get("by_channel") or {}).items())[:4]) or "none"
+    pa, qa, pc, qc = _ftok(pre.get("avg_input_per_step")), _ftok(post.get("avg_input_per_step")), _fv(pre.get("avg_daily_cost_usd"), "$"), _fv(post.get("avg_daily_cost_usd"), "$")
+    ban = f"[STATUS: COMPARABLE] {pre.get('days_count', 0)}d vs {pd}d after {bd}." if suff else f"[HONEST STATUS BANNER] Post-bridge={pd}d (<3d after {bd}); baseline & offload compression only."
+    ba = f"Before/After: {pa}->{qa}/step ({_fv(dlt.get('avg_input_per_step_pct_change'), '+%')}); {pc}->{qc}/day." if suff else f"Before/After ({bd}): pre {pre.get('days_count', 0)}d ({pa}/step); post {pd}d (<3d)."
+    t1 = f"{v['w_days']}d CLI: {_fmt_int(bs.get('steps'))} steps @ {_ftok(bs.get('avg_input_per_step'))}/step, {_fv(bs.get('cache_hit_rate_pct'), '%')} hit, {_fv(bs.get('est_cost_usd'), '$')}"
+    t3 = f"{_gi(off, 'unique_completed_tasks')} tasks: {_ftok(off.get('raw_input_tokens_est'))}->{_ftok(off.get('condensed_result_tokens_est'))} ({float(off.get('weighted_compression_ratio') or 0.0):.1f}x), saved {_ftok(off.get('direct_tokens_saved_est'))} (ref {_fv(off.get('api_equiv_cost_usd'), '$')})"
+    return sanitize_telemetry_text(_X_TPL.format_map({"gen": v["gen"], "sample": "OK" if suff else "WAIT", "ban": ban, "t1": t1, "t3": t3, "ch": ch, "ba": ba}))
 
 def render_html_dashboard(report: Dict[str, Any], *, show_cost: bool = False) -> str:
     """Render a self-contained Zero-CDN HTML dashboard with inline SVG charts (pure-Tokens default)."""
-    r = _sanitize_obj(report)
-    ver = str(r.get("schema_version") or ANALYTICS_VERSION)
-    b_sum = r.get("baseline_summary") or {}
-    ba = r.get("before_after") or {}
-    pre = ba.get("pre_bridge_summary") or {}
-    post = ba.get("post_bridge_summary") or {}
-    deltas = ba.get("deltas") or {}
-    off = r.get("offload_summary") or {}
-    series = ba.get("window_daily_series") or []
-    baseline_date = str(r.get("baseline_date") or "")
+    v = _report_view_model(report, show_cost=show_cost)
+    ch_h = ("Channel", "Tasks", "Raw", "Condensed", "Direct 1x", "Total", "Ratio", *(("API1x", "Neon1x") if show_cost else ()))
+    _cards = lambda items: '<section class="grid">' + "".join(f'<div class="card"><div>{l}</div><div class="kpi-val">{_he(val)}</div><div>{_he(s)}</div></div>' for l, val, s in items) + "</section>"
+    _sec = lambda t, b: f'<section class="card"><h2>{t}</h2>{b}</section>'
+    ctx = {"ver": _he(v["ver"]), "css": _HTML_CSS, "ban_cls": "banner-ok" if v["st_code"] == "comparable" else "", "st_code": _he(v["st_code"]), "banner": _he(v["banner"]), "kpis": _cards(v["kpis"]), "sec_in": _sec("Daily Avg Input / Step", _svg_chart("input", v["series"], v["b_date"])), "sec_cost": _sec("Daily Cost (USD)", _svg_chart("cost", v["series"], v["b_date"])) if show_cost else "", "sec_ch": _sec("Offload by Channel", _svg_chart("channel", v["off"].get("by_channel") or {})), "sec_ba": _sec("Before vs After", _tbl(("Metric", "Pre", "Post", "Delta"), [r for r in v["ba_rows"] if r[0] != "Mid-Session Cache-Drop Rate"], md=False)), "sec_ch_t": _sec("Channel Attribution", _tbl(ch_h, v["ch_rows"], md=False, empty_msg="No offload events.")), "gf_cls": "banner-ok" if v["gf_st"] == "READY_FOR_REVIEW" else "", "gf_st": _he(v["gf_st"]), "gf_pv": _he(v["gf_pv"]), "gf_kpis": _cards(v["gf_kpis"]), "md_t": _tbl(("Mode", "Candidate", "Eligible", "UnknownWidth", "Nudge", "WouldDeny", "Deny"), [[mn, *(str(_gi(ms, k)) for k in ("candidate", "eligible", "unknown_width", "nudge", "would_deny", "deny"))] for mn, ms in (v["gd"].get("by_mode") or {}).items()], md=False, empty_msg="No guard decisions."), "ck_t": _tbl(("Check", "Result", "Actual", "Required"), [[cn, "PASS" if p else "FAIL", None if ac == "N/A" else ac, rq] for cn, _rd, p, ac, rq in v["chk_items"]], md=False, num_from=2, empty_msg="No readiness checks."), "meth": _PRICING_NOTE if show_cost else "Pure-Token accounting; synthetic=True excluded; PII/paths/emojis stripped."}
+    return sanitize_telemetry_text(_HTML_TPL.format_map(ctx))
 
-    status_code = str(r.get("comparison_status") or "baseline_only")
-    banner_class = "banner-ok" if status_code == "comparable" else "banner-warn"
-
-    svg_input = _svg_bar_line_chart(series, baseline_date)
-    svg_cost = _svg_daily_cost_chart(series, baseline_date) if show_cost else ""
-    svg_channel = _svg_channel_savings_chart(off.get("by_channel") or {})
-
-    channel_rows_html: List[str] = []
-    for ch, st in (off.get("by_channel") or {}).items():
-        usd_cells = (
-            f"<td class='num'>{_fmt_usd(st.get('api_equiv_cost_usd'), 4)}</td>"
-            f"<td class='num'>{_fmt_usd(st.get('neon_equiv_usd_1x'), 4)}</td>"
-            if show_cost
-            else ""
-        )
-        tot_tok = (
-            int(st["total_tokens_est"])
-            if st.get("total_tokens_est") is not None
-            else int(st.get("raw_input_tokens_est") or 0) + int(st.get("condensed_result_tokens_est") or 0)
-        )
-        channel_rows_html.append(
-            "<tr>"
-            f"<td><code>{html.escape(ch)}</code></td>"
-            f"<td class='num'>{st.get('tasks', 0)}</td>"
-            f"<td class='num'>{_fmt_tokens_compact(st.get('raw_input_tokens_est'))}</td>"
-            f"<td class='num'>{_fmt_tokens_compact(st.get('condensed_result_tokens_est'))}</td>"
-            f"<td class='num'>{_fmt_tokens_compact(st.get('direct_tokens_saved_est'))}</td>"
-            f"<td class='num'>{_fmt_tokens_compact(tot_tok)}</td>"
-            f"<td class='num'>{float(st.get('weighted_compression_ratio') or 0.0):.2f}x</td>"
-            f"{usd_cells}"
-            "</tr>"
-        )
-    if not channel_rows_html:
-        colspan = 9 if show_cost else 7
-        channel_rows_html.append(
-            f"<tr><td colspan='{colspan}' class='muted'>No non-synthetic offload events recorded yet.</td></tr>"
-        )
-
-    post_avg_display = (
-        _fmt_tokens_compact(post.get("avg_input_per_step"))
-        if int(post.get("days_count") or 0) > 0
-        else "Pending (&gt;=1d)"
-    )
-
-    gf = r.get("guard_funnel") or {}
-    gf_ing = gf.get("ingestion") or {}
-    gf_dec = gf.get("decisions") or {}
-    gf_conv = gf.get("conversion") or {}
-    gf_br = gf.get("bridge") or {}
-    gf_sa = gf.get("stop_audit") or {}
-    gf_rd = gf.get("readiness") or {}
-    gf_checks = gf_rd.get("checks") or {}
-    gf_status = str(gf_rd.get("status") or "INSUFFICIENT_DATA")
-    gf_badge_class = "banner-ok" if gf_status == "READY_FOR_REVIEW" else "banner-warn"
-
-    gf_check_rows_html: List[str] = []
-    for cname, cinfo in gf_checks.items():
-        passed = bool(cinfo.get("passed"))
-        actual_val = cinfo.get("actual")
-        gf_check_rows_html.append(
-            "<tr>"
-            f"<td><code>{_html_esc(cname)}</code></td>"
-            f"<td>{'PASS' if passed else 'FAIL'}</td>"
-            f"<td class='num'>{_html_esc(actual_val)}</td>"
-            f"<td class='num'>{_html_esc(cinfo.get('required'))}</td>"
-            "</tr>"
-        )
-    if not gf_check_rows_html:
-        gf_check_rows_html.append(
-            "<tr><td colspan='4' class='muted'>No guard_funnel.jsonl telemetry ingested yet.</td></tr>"
-        )
-
-    gf_mode_rows_html: List[str] = []
-    for m_name, m_stats in (gf_dec.get("by_mode") or {}).items():
-        gf_mode_rows_html.append(
-            "<tr>"
-            f"<td><code>{_html_esc(m_name)}</code></td>"
-            f"<td class='num'>{int(m_stats.get('candidate') or 0)}</td>"
-            f"<td class='num'>{int(m_stats.get('eligible') or 0)}</td>"
-            f"<td class='num'>{int(m_stats.get('unknown_width') or 0)}</td>"
-            f"<td class='num'>{int(m_stats.get('nudge') or 0)}</td>"
-            f"<td class='num'>{int(m_stats.get('would_deny') or 0)}</td>"
-            f"<td class='num'>{int(m_stats.get('deny') or 0)}</td>"
-            "</tr>"
-        )
-    if not gf_mode_rows_html:
-        gf_mode_rows_html.append(
-            "<tr><td colspan='7' class='muted'>No Schema v2 guard decisions recorded yet.</td></tr>"
-        )
-
-    page = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AGY-Gemini Bridge Analytics v{html.escape(ver)} ({html.escape(baseline_date)})</title>
-  <style>
-    :root {{
-      --bg: #f1f5f9;
-      --card: #ffffff;
-      --ink: #0f172a;
-      --muted: #475569;
-      --border: #cbd5e1;
-      --accent: #0284c7;
-      --warn-bg: #fef3c7;
-      --warn-bd: #d97706;
-      --warn-ink: #78350f;
-      --ok-bg: #dcfce7;
-      --ok-bd: #16a34a;
-      --ok-ink: #14532d;
-    }}
-    * {{ box-sizing: border-box; }}
-    body {{
-      margin: 0;
-      padding: 24px;
-      background: var(--bg);
-      color: var(--ink);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      line-height: 1.5;
-    }}
-    .wrap {{ max-width: 1120px; margin: 0 auto; }}
-    header {{
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: baseline;
-      gap: 12px;
-      margin-bottom: 16px;
-    }}
-    h1 {{ margin: 0; font-size: 1.5rem; letter-spacing: -0.01em; }}
-    .meta {{ color: var(--muted); font-size: 0.875rem; font-family: ui-monospace, monospace; }}
-    .banner {{
-      padding: 12px 16px;
-      border-radius: 8px;
-      border-left: 4px solid;
-      margin-bottom: 20px;
-      font-size: 0.92rem;
-    }}
-    .banner-warn {{ background: var(--warn-bg); border-color: var(--warn-bd); color: var(--warn-ink); }}
-    .banner-ok {{ background: var(--ok-bg); border-color: var(--ok-bd); color: var(--ok-ink); }}
-    .grid {{
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 14px;
-      margin-bottom: 20px;
-    }}
-    .card {{
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 16px;
-    }}
-    .kpi-label {{ font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }}
-    .kpi-val {{ font-size: 1.55rem; font-weight: 700; margin: 4px 0; font-family: ui-monospace, monospace; }}
-    .kpi-sub {{ font-size: 0.82rem; color: var(--muted); }}
-    h2 {{ font-size: 1.08rem; margin: 0 0 10px 0; }}
-    .chart-card {{ margin-bottom: 18px; }}
-    table {{ width: 100%; border-collapse: collapse; font-size: 0.88rem; }}
-    th, td {{ padding: 8px 10px; border-bottom: 1px solid #e2e8f0; text-align: left; }}
-    th {{ background: #f8fafc; color: var(--muted); font-weight: 600; }}
-    .num {{ text-align: right; font-family: ui-monospace, monospace; }}
-    .muted {{ color: var(--muted); text-align: center; }}
-    code {{ background: #f1f5f9; padding: 2px 5px; border-radius: 4px; font-size: 0.84rem; }}
-    ul.notes {{ margin: 8px 0 0 18px; color: var(--muted); font-size: 0.87rem; }}
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <header>
-      <h1>AGY &lt;-&gt; Gemini Bridge Token-Saving Dashboard (v{html.escape(ver)})</h1>
-      <div class="meta">Baseline: {html.escape(baseline_date)} | Generated: {html.escape(str(r.get('generated_at_utc', '')))}</div>
-    </header>
-
-    <div class="banner {banner_class}">
-      <strong>Status [{html.escape(status_code)}]:</strong> {html.escape(str(r.get('honest_status_banner', '')))}
-    </div>
-
-    <section class="grid">
-      <div class="card">
-        <div class="kpi-label">Frozen Baseline Avg Input / Step</div>
-        <div class="kpi-val">{html.escape(_fmt_tokens_compact(b_sum.get('avg_input_per_step')))}</div>
-        <div class="kpi-sub">{html.escape(_fmt_int(b_sum.get('steps')))} steps | Cache hit {html.escape(_fmt_pct(b_sum.get('cache_hit_rate_pct')))}</div>
-      </div>
-      <div class="card">
-        <div class="kpi-label">Post-Bridge Avg Input / Step</div>
-        <div class="kpi-val">{post_avg_display}</div>
-        <div class="kpi-sub">{int(post.get('days_count') or 0)} post-bridge day(s) | Delta: {html.escape(_fmt_signed_pct(deltas.get('avg_input_per_step_pct_change')))}</div>
-      </div>
-      <div class="card">
-        <div class="kpi-label">Direct 1x Offload Saved</div>
-        <div class="kpi-val">{html.escape(_fmt_tokens_compact(off.get('direct_tokens_saved_est')))}</div>
-        <div class="kpi-sub">{int(off.get('unique_completed_tasks') or 0)} real task(s) | Raw {html.escape(_fmt_tokens_compact(off.get('raw_input_tokens_est')))} | Ratio {float(off.get('weighted_compression_ratio') or 0.0):.2f}x</div>
-      </div>
-      <div class="card">
-        <div class="kpi-label">{"API-Equiv Reference (Matched 1x)" if show_cost else "Post New Tokens / 1K Steps (U+O)"}</div>
-        <div class="kpi-val">{html.escape(_fmt_usd(off.get('api_equiv_cost_usd'), 2)) if show_cost else html.escape(_fmt_tokens_compact(post.get('new_tokens_per_1k_steps')))}</div>
-        <div class="kpi-sub">{"1x uncached: H " + html.escape(_fmt_usd(off.get('hydrogen_equiv_usd_1x'), 2)) + " / C " + html.escape(_fmt_usd(off.get('carbon_equiv_usd_1x'), 2)) + " / N " + html.escape(_fmt_usd(off.get('neon_equiv_usd_1x'), 2)) if show_cost else "Pre: " + html.escape(_fmt_tokens_compact(pre.get('new_tokens_per_1k_steps'))) + " | Delta: " + html.escape(_fmt_signed_pct(deltas.get('new_tokens_per_1k_steps_pct_change')))}</div>
-      </div>
-    </section>
-
-    <section class="card chart-card">
-      <h2>Daily Avg Input Tokens / Step (Pre-Bridge vs Post-Bridge)</h2>
-      {svg_input}
-    </section>
-
-    {"" if not show_cost else f'<section class="card chart-card"><h2>Daily AGY API-Equivalent Cost (USD)</h2>{svg_cost}</section>'}
-
-    <section class="card chart-card">
-      <h2>Offload Token Savings by Channel (Raw Offloaded vs Direct 1x Saved)</h2>
-      {svg_channel}
-    </section>
-
-    <section class="card chart-card">
-      <h2>Before vs After AGY Comparison</h2>
-      <table>
-        <thead>
-          <tr><th>Metric</th><th class="num">Pre-Bridge</th><th class="num">Post-Bridge</th><th class="num">Delta</th></tr>
-        </thead>
-        <tbody>
-          <tr><td>Measured Days</td><td class="num">{int(pre.get('days_count') or 0)}</td><td class="num">{int(post.get('days_count') or 0)}</td><td class="num">--</td></tr>
-          <tr><td>Total Steps</td><td class="num">{html.escape(_fmt_int(pre.get('total_steps')))}</td><td class="num">{html.escape(_fmt_int(post.get('total_steps')))}</td><td class="num">--</td></tr>
-          <tr><td>Avg Input / Step</td><td class="num">{html.escape(_fmt_tokens_compact(pre.get('avg_input_per_step')))}</td><td class="num">{html.escape(_fmt_tokens_compact(post.get('avg_input_per_step')))}</td><td class="num">{html.escape(_fmt_signed_pct(deltas.get('avg_input_per_step_pct_change')))}</td></tr>
-          <tr><td>New Tokens / 1K Steps (U+O)</td><td class="num">{html.escape(_fmt_tokens_compact(pre.get('new_tokens_per_1k_steps')))}</td><td class="num">{html.escape(_fmt_tokens_compact(post.get('new_tokens_per_1k_steps')))}</td><td class="num">{html.escape(_fmt_signed_pct(deltas.get('new_tokens_per_1k_steps_pct_change')))}</td></tr>
-          {"" if not show_cost else f"<tr><td>Avg Daily Cost</td><td class='num'>{html.escape(_fmt_usd(pre.get('avg_daily_cost_usd')))}</td><td class='num'>{html.escape(_fmt_usd(post.get('avg_daily_cost_usd')))}</td><td class='num'>{html.escape(_fmt_signed_pct(deltas.get('avg_daily_cost_pct_change')))}</td></tr>"}
-          <tr><td>Cache Hit Rate</td><td class="num">{html.escape(_fmt_pct(pre.get('cache_hit_rate_pct')))}</td><td class="num">{html.escape(_fmt_pct(post.get('cache_hit_rate_pct')))}</td><td class="num">{html.escape(_fmt_signed_pp(deltas.get('cache_hit_rate_delta_pct_pts')))}</td></tr>
-        </tbody>
-      </table>
-    </section>
-
-    <section class="card chart-card">
-      <h2>Offload Attribution by Channel (Non-Synthetic)</h2>
-      <table>
-        <thead>
-          <tr>
-            <th>Channel</th><th class="num">Tasks</th><th class="num">Raw</th><th class="num">Condensed</th>
-            <th class="num">Direct 1x</th><th class="num">Total Tokens</th><th class="num">Ratio</th>
-            {"" if not show_cost else "<th class='num'>API Equiv 1x</th><th class='num'>Neon 1x Ref</th>"}
-          </tr>
-        </thead>
-        <tbody>
-          {"".join(channel_rows_html)}
-        </tbody>
-      </table>
-    </section>
-
-    <section class="card chart-card">
-      <h2>Guard Funnel &amp; Readiness</h2>
-      <div class="banner {gf_badge_class}">
-        <strong>Readiness [{_html_esc(gf_status)}]:</strong>
-        Policy <code>{_html_esc(gf_rd.get('policy_version'))}</code> |
-        Coverage: {int(gf_rd.get('coverage_days') or 0)}d ({int(gf_rd.get('active_days') or 0)} active) |
-        Human review required: {_html_esc(bool(gf_rd.get('human_review_required', True)))} |
-        Auto enforce allowed: {_html_esc(bool(gf_rd.get('auto_enforce_allowed', False)))}
-      </div>
-      <div class="grid">
-        <div class="card">
-          <div class="kpi-label">Eligible / Candidate (v2)</div>
-          <div class="kpi-val">{_html_esc(_fmt_int(gf_dec.get('eligible', 0)))} / {_html_esc(_fmt_int(gf_dec.get('candidate', 0)))}</div>
-          <div class="kpi-sub">Legacy events: {int(gf_ing.get('legacy_events') or 0)} | Malformed: {int(gf_ing.get('malformed_lines') or 0)}</div>
-        </div>
-        <div class="card">
-          <div class="kpi-label">Would-Deny / Deny Rate</div>
-          <div class="kpi-val">{_html_esc(_fmt_rate_pct(gf_conv.get('would_deny_rate')))} / {_html_esc(_fmt_rate_pct(gf_conv.get('deny_rate')))}</div>
-          <div class="kpi-sub">would_deny={int(gf_dec.get('would_deny') or 0)} | deny={int(gf_dec.get('deny') or 0)} | unknown_width={_html_esc(_fmt_rate_pct(gf_conv.get('unknown_width_rate')))}</div>
-        </div>
-        <div class="card">
-          <div class="kpi-label">Bridge Collection Rate</div>
-          <div class="kpi-val">{_html_esc(_fmt_rate_pct(gf_br.get('collection_rate')))}</div>
-          <div class="kpi-sub">{int(gf_br.get('collected_episodes') or 0)} collected / {int(gf_br.get('matured_started_episodes') or 0)} matured ({int(gf_br.get('started_episodes') or 0)} started)</div>
-        </div>
-        <div class="card">
-          <div class="kpi-label">Stop-Audit Uncollected Rate</div>
-          <div class="kpi-val">{_html_esc(_fmt_rate_pct(gf_sa.get('uncollected_rate')))}</div>
-          <div class="kpi-sub">{int(gf_sa.get('pack_or_relay_uncollected') or 0)} uncollected / {int(gf_sa.get('applicable_audits') or 0)} applicable (bg_in_flight={int(gf_sa.get('background_in_flight_audits') or 0)})</div>
-        </div>
-      </div>
-      <table>
-        <thead>
-          <tr><th>Mode</th><th class="num">Candidate</th><th class="num">Eligible</th><th class="num">Unknown Width</th><th class="num">Nudge</th><th class="num">Would Deny</th><th class="num">Deny</th></tr>
-        </thead>
-        <tbody>
-          {"".join(gf_mode_rows_html)}
-        </tbody>
-      </table>
-      <br />
-      <table>
-        <thead>
-          <tr><th>Readiness Check</th><th>Result</th><th class="num">Actual</th><th class="num">Required</th></tr>
-        </thead>
-        <tbody>
-          {"".join(gf_check_rows_html)}
-        </tbody>
-      </table>
-      <ul class="notes">
-        <li>Ingestion: physical={int(gf_ing.get('physical_lines') or 0)}, parsed={int(gf_ing.get('parsed_events') or 0)}, unique={int(gf_ing.get('unique_events') or 0)}, duplicate_event_ids={int(gf_ing.get('duplicate_event_ids') or 0)}, synthetic_excluded={int(gf_ing.get('synthetic_excluded') or 0)}, partial_tail={_html_esc(bool(gf_ing.get('partial_tail', False)))}, rotation_incomplete={_html_esc(bool(gf_ing.get('window_incomplete_due_to_rotation', False)))}.</li>
-        <li>Coverage: <code>{_html_esc(gf_ing.get('coverage_start'))}</code> to <code>{_html_esc(gf_ing.get('coverage_end'))}</code>.</li>
-      </ul>
-    </section>
-
-    <section class="card">
-      <h2>Methodology &amp; Privacy Guarantees</h2>
-      <ul class="notes">
-        <li>Mixed token estimator: CJK ~1.5 tokens/char; non-CJK ~1 token per 3.6 chars.</li>
-        <li>{"1x API-equivalent reference applies local agy-usage-stats rates (Hydrogen $1.5/$0.075/$7.5, Carbon $2.0/$0.10/$10.0, Neon $3.0/$0.15/$15.0, Opus 5.5 $4.0/$0.20/$20.0 per 1M; $0 for local-llm; reference weight only)." if show_cost else "Pure-Token accounting: compares AGY (U+O)/1K steps and Bridge in/out tokens directly without USD price estimates."}</li>
-        <li>Synthetic smoke-test events (<code>synthetic=True</code>) are excluded ({int(off.get('excluded_synthetic_events') or 0)} excluded).</li>
-        <li>Zero-CDN self-contained HTML; personal emails, host paths, and emojis are stripped from all telemetry and outputs.</li>
-      </ul>
-    </section>
-  </div>
-</body>
-</html>
-"""
-    return sanitize_telemetry_text(page)
-
-
-def refresh_analytics_outputs(
-    telemetry_dir: Path,
-    *,
-    days: int = 14,
-    html_out_path: Optional[Path] = None,
-    usage_json_path: Optional[Path] = None,
-    usage_by_day_md_path: Optional[Path] = None,
-) -> Dict[str, Any]:
+def refresh_analytics_outputs(telemetry_dir: Path, *, days: int = 14, html_out_path: Optional[Path] = None, usage_json_path: Optional[Path] = None, usage_by_day_md_path: Optional[Path] = None) -> Dict[str, Any]:
     """Freeze baseline if absent, build report, and atomically write all outputs."""
     t_dir = Path(telemetry_dir).expanduser().resolve()
     t_dir.mkdir(parents=True, exist_ok=True)
-    freeze_baseline(
-        t_dir,
-        usage_json_path=usage_json_path,
-        usage_by_day_md_path=usage_by_day_md_path,
-        force=False,
-    )
-    report = build_analytics_report(
-        t_dir,
-        days=days,
-        include_synthetic=False,
-        usage_json_path=usage_json_path,
-        usage_by_day_md_path=usage_by_day_md_path,
-    )
-
-    json_out = t_dir / "latest_report.json"
-    md_out = t_dir / "latest_report.md"
-    x_out = t_dir / "x_publish_draft.md"
-    html_target = (
-        Path(html_out_path).expanduser().resolve()
-        if html_out_path is not None
-        else DEFAULT_HTML_OUT_PATH.expanduser().resolve()
-    )
-
-    _atomic_write_json(json_out, report)
-    _atomic_write_text(md_out, render_markdown(report))
-    _atomic_write_text(x_out, render_x_thread(report))
-    _atomic_write_text(html_target, render_html_dashboard(report))
-
-    return {
-        "ok": True,
-        "baseline_date": report.get("baseline_date"),
-        "comparison_status": report.get("comparison_status"),
-        "outputs": {
-            "latest_report_json": str(json_out),
-            "latest_report_md": str(md_out),
-            "x_publish_draft_md": str(x_out),
-            "html_dashboard": str(html_target),
-        },
-        "report": report,
-    }
+    freeze_baseline(t_dir, usage_json_path=usage_json_path, usage_by_day_md_path=usage_by_day_md_path, force=False)
+    report = build_analytics_report(t_dir, days=days, include_synthetic=False, usage_json_path=usage_json_path, usage_by_day_md_path=usage_by_day_md_path)
+    html_t = Path(html_out_path).expanduser().resolve() if html_out_path is not None else DEFAULT_HTML_OUT_PATH.expanduser().resolve()
+    outs = {"latest_report_json": (t_dir / "latest_report.json", None), "latest_report_md": (t_dir / "latest_report.md", render_markdown), "x_publish_draft_md": (t_dir / "x_publish_draft.md", render_x_thread), "html_dashboard": (html_t, render_html_dashboard)}
+    for p, fn in outs.values(): _atomic_write_json(p, report) if fn is None else _atomic_write_text(p, fn(report))
+    return {"ok": True, "baseline_date": report.get("baseline_date"), "comparison_status": report.get("comparison_status"), "outputs": {k: str(p) for k, (p, _) in outs.items()}, "report": report}
