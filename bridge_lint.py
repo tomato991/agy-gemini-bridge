@@ -34,18 +34,29 @@ _CANON_RE = re.compile(r"\ndef (?:" + "|".join(sorted(_CANONICAL)) + r")\s*\(")
 _FAST_FORBID_RE = re.compile(
     r"^[ \t]*(?:from\s+(?:web_relay|playwright|urllib)\b|import\s+[^\n]*(?:web_relay|playwright|urllib\.request))", re.M
 )
-_SSOT_REF_RE = re.compile(r"(?<![.\w])" + _SSOT_SYM + r"\b")
+_SSOT_ASSIGN_RE = re.compile(r"\b" + _SSOT_SYM + r"\s*[:=]")
 _SSOT_TOP_RE = re.compile(r"^" + _SSOT_SYM + r"\s*(?::[^=\n]+)?=", re.M)
 _TOOLS_BLK_RE = re.compile(r"^(?:TOOL_DEFINITIONS|MCP_TOOLS)(?:\s*:[^=\n]+)?\s*=\s*[\[\(].*?^[\]\)]", re.M | re.S)
 _CJK_RE, _EMOJI_RE = re.compile(r"[\u4e00-\u9fff]"), re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
 _CJK_OR_EMOJI_RE = re.compile(r"[\u4e00-\u9fff\U0001F300-\U0001FAFF\u2600-\u27BF]")
 _HOST_PFX = ("/ho" + "me/", "/Use" + "rs/", "/tm" + "p/wt-", "192.168.")
 _HOST_RE = re.compile(r"(?:/ho" + r"me/([A-Za-z0-9._-]+)|/Use" + r"rs/([A-Za-z0-9._-]+)|/tm" + r"p/wt-|192\.168\.\d+\.\d+)")
+_UNSCOPED_LITS = (
+    'button[aria-label*="Send', 'button[aria-label*="Stop', 'button[aria-label*="\u53d1\u9001', 'button[aria-label*="\u505c\u6b62',
+    'button[data-test-id="send-button"]', 'button[data-test-id="stop-button"]', 'button.send-button', '.stop-generating-button',
+)
 _UNSCOPED_SS_RE = re.compile(
     r'button\[aria-label\*="(?:Send|Stop|\u53d1\u9001|\u505c\u6b62)'
     r'|button\[data-test-id="(?:send-button|stop-button)"\]|button\.send-button|\.stop-generating-button'
 )
 _BLOAT_RE = re.compile(r"\bdef\s+tool_lookup\b|[\"']tool_lookup[\"']")
+_PY_NONCODE_RE = re.compile(
+    r'(?xs)"""(?:[^"\\]+|\\.|"(?!""))*"""'
+    r"|\x27\x27\x27(?:[^\x27\\]+|\\.|\x27(?!\x27\x27))*\x27\x27\x27"
+    r'|"(?:[^"\\\n]+|\\.)*"'
+    r"|\x27(?:[^\x27\\\n]+|\\.)*\x27"
+    r"|\#[^\n]*"
+)
 _TAG_RE, _JSON_VER = r"v(\d+\.\d+\.\d+)", r'"version"\s*:\s*"([^"]+)"'
 _VERSION_SPECS = (
     ("BRIDGE_VERSION", "bridge.py", "code"), ("AUTOPILOT_VERSION", "autopilot.py", "code"),
@@ -67,11 +78,15 @@ class _LintCache:
     """Per-run cache of repo texts, ASTs, and file list."""
 
     def __init__(self, root: Path) -> None:
-        self.root, self.texts, self.asts, self._files = root, {}, {}, None
+        self.root, self._root_s, self.texts, self.asts, self._rels, self._files, self._prod = root, str(root), {}, {}, None, None, None
 
     def text(self, rel: str) -> Optional[str]:
-        if rel not in self.texts and (p := self.root / rel).is_file():
-            self.texts[rel] = p.read_text(encoding="utf-8", errors="replace")
+        if rel not in self.texts:
+            try:
+                with open(os.path.join(self._root_s, rel), "rb") as fh:
+                    self.texts[rel] = fh.read().decode("utf-8", errors="replace")
+            except OSError:
+                return None
         return self.texts.get(rel)
 
     def ast(self, rel: str):
@@ -82,18 +97,31 @@ class _LintCache:
                 self.asts[rel] = (None, exc)
         return self.asts.get(rel, (None, None))
 
+    def rels(self) -> List[str]:
+        if self._rels is None:
+            if os.path.exists(os.path.join(self._root_s, ".git")):
+                p = subprocess.run(["git", "-C", self._root_s, "ls-files"], capture_output=True, text=True, check=False)
+                if p.returncode == 0:
+                    rs = self._root_s
+                    self._rels = sorted(
+                        r for ln in p.stdout.splitlines()
+                        if (r := ln.strip()) and os.path.splitext(r)[1] in HYGIENE_EXTS and os.path.isfile(os.path.join(rs, r))
+                    )
+                    return self._rels
+            rl = len(self._root_s.rstrip(os.sep)) + 1
+            out = []
+            for dp, dns, fns in os.walk(self._root_s):
+                dns[:] = [d for d in dns if d not in _SKIP_DIRS]
+                pre = dp[rl:] + "/" if len(dp) > rl else ""
+                for fn in fns:
+                    if os.path.splitext(fn)[1] in HYGIENE_EXTS:
+                        out.append(pre + fn)
+            self._rels = sorted(out)
+        return self._rels
+
     def files(self) -> List[Path]:
         if self._files is None:
-            if (self.root / ".git").exists():
-                p = subprocess.run(["git", "-C", str(self.root), "ls-files"], capture_output=True, text=True, check=False)
-                if p.returncode == 0:
-                    self._files = sorted(q for r in p.stdout.splitlines() if r.strip() and (q := self.root / r.strip()).is_file() and q.suffix in HYGIENE_EXTS)
-                    return self._files
-            self._files = sorted(
-                Path(dp, fn) for dp, dns, fns in os.walk(self.root)
-                if not dns.__setitem__(slice(None), [d for d in dns if d not in _SKIP_DIRS])
-                for fn in fns if Path(fn).suffix in HYGIENE_EXTS
-            )
+            self._files = [self.root / r for r in self.rels()]
         return self._files
 
 
@@ -163,11 +191,13 @@ def _has_top_forbid(txt: str) -> bool:
 
 
 def _prod_py(root: Path, ctx: _LintCache) -> List[str]:
-    return [
-        rel for p in ctx.files()
-        if p.suffix == ".py" and not p.name.startswith("test_") and p.name != "conftest.py"
-        and not (rel := p.relative_to(root).as_posix()).startswith("tests/")
-    ]
+    if ctx._prod is None:
+        ctx._prod = [
+            r for r in ctx.rels()
+            if r.endswith(".py") and not r.startswith("tests/")
+            and not (bn := r.rsplit("/", 1)[-1]).startswith("test_") and bn != "conftest.py"
+        ]
+    return ctx._prod
 
 
 def _check_prose_byte_budgets(root: Path, _ctx: Optional[_LintCache] = None) -> Dict[str, Any]:
@@ -186,26 +216,43 @@ def _check_mcp_shim_cap(root: Path, ctx: Optional[_LintCache] = None) -> Dict[st
     if (lines := len(text.splitlines())) > MCP_SHIM_MAX_LINES:
         out.append(f"mcp_shim_cap: {MCP_SHIM_REL} has {lines} lines (limit <= {MCP_SHIM_MAX_LINES})")
     if (tree := _ast_or_err(ctx, MCP_SHIM_REL, "mcp_shim_cap", out)) is not None:
-        if bad := _bad_imports(tree, MCP_SHIM_FORBIDDEN):
+        if ("bridge" in text or "autopilot" in text or "web_relay" in text or "playwright" in text) and (bad := _bad_imports(tree, MCP_SHIM_FORBIDDEN)):
             out.append(f"mcp_shim_cap: forbidden imports in {MCP_SHIM_REL}: {bad}")
     return _res("mcp_shim_cap", out)
 
 
 def _check_public_repo_hygiene(root: Path, ctx: Optional[_LintCache] = None) -> Dict[str, Any]:
     ctx = ctx or _LintCache(root)
-    files, cjk, emoji, host = ctx.files(), [], [], []
-    for p in files:
-        rel, txt = p.relative_to(root).as_posix(), ctx.text(p.relative_to(root).as_posix()) or ""
-        if not txt.isascii() and _CJK_OR_EMOJI_RE.search(txt):
-            if _EMOJI_RE.search(txt):
-                emoji.append(rel)
-            if not (p.suffix == ".py" and rel in _CJK_EXEMPT) and _CJK_RE.search(txt):
-                cjk.append(rel)
-        if any(px in txt for px in _HOST_PFX):
-            is_t = p.suffix == ".py" and p.name.startswith("test_")
-            host.extend(f"{rel}:{m.group(0)}" for m in _HOST_RE.finditer(txt) if not (is_t and (m.group(1) or m.group(2)) in _SYNTH_USERS))
+    rels, cjk, emoji, host = ctx.rels(), [], [], []
+    p0, p1, p2, p3 = _HOST_PFX
+    for rel in rels:
+        txt = ctx.text(rel) or ""
+        is_py = rel.endswith(".py")
+        if not txt.isascii():
+            if is_py and rel in _CJK_EXEMPT:
+                if _EMOJI_RE.search(txt):
+                    emoji.append(rel)
+            elif (m := _CJK_OR_EMOJI_RE.search(txt)):
+                pos = m.start()
+                if _EMOJI_RE.search(txt, pos):
+                    emoji.append(rel)
+                if _CJK_RE.search(txt, pos):
+                    cjk.append(rel)
+        if p0 in txt or p1 in txt or p2 in txt or p3 in txt:
+            is_t = is_py and rel.rsplit("/", 1)[-1].startswith("test_")
+            seen_ln = set()
+            for px in _HOST_PFX:
+                pos = txt.find(px)
+                while pos >= 0:
+                    ls = txt.rfind("\n", 0, pos) + 1
+                    if ls not in seen_ln:
+                        seen_ln.add(ls)
+                        le = txt.find("\n", pos)
+                        line = txt[ls:] if le < 0 else txt[ls:le]
+                        host.extend(f"{rel}:{m.group(0)}" for m in _HOST_RE.finditer(line) if not (is_t and (m.group(1) or m.group(2)) in _SYNTH_USERS))
+                    pos = txt.find(px, pos + len(px))
     out = [f"public_repo_hygiene: {t}={len(h)} in {h[:5]}" for t, h in (("CJK_HITS", cjk), ("EMOJI_HITS", emoji), ("HOST_HITS", host)) if h]
-    return _res("public_repo_hygiene", out, details={"scanned_files": len(files), "cjk_hits": len(cjk), "emoji_hits": len(emoji), "host_hits": len(host)})
+    return _res("public_repo_hygiene", out, details={"scanned_files": len(rels), "cjk_hits": len(cjk), "emoji_hits": len(emoji), "host_hits": len(host)})
 
 
 def _check_fast_import_hygiene(root: Path, ctx: Optional[_LintCache] = None) -> Dict[str, Any]:
@@ -222,7 +269,7 @@ def _check_fast_import_hygiene(root: Path, ctx: Optional[_LintCache] = None) -> 
                 out.extend(f"fast_import_hygiene: duplicate/misplaced helper {n.name} in {[rel]}" for n in pt.body if isinstance(n, ast.FunctionDef) and n.name in _CANONICAL)
     pp = ctx.text("pyproject.toml") or ""
     if (sec := pp.find("py-modules")) >= 0 and (lb := pp.find("[", sec)) >= 0 and (rb := pp.find("]", lb)) > lb:
-        top = {p.stem for p in root.glob("*.py") if not p.name.startswith("test_") and p.name not in ("conftest.py", "__init__.py")}
+        top = {e.name[:-3] for e in os.scandir(ctx._root_s) if e.name.endswith(".py") and not e.name.startswith("test_") and e.name not in ("conftest.py", "__init__.py")}
         if missing := sorted(top - set(re.findall(r'"([A-Za-z0-9_]+)"', pp[lb:rb]))):
             out.append(f"fast_import_hygiene: pyproject.toml py-modules missing {missing}")
     return _res("fast_import_hygiene", out)
@@ -301,7 +348,7 @@ def _check_single_extract_js_ssot(root: Path, ctx: Optional[_LintCache] = None) 
     ctx, out = ctx or _LintCache(root), []
     if (r_txt := ctx.text("relay_daemon.py")) is None:
         out.append("single_extract_js_ssot: missing relay_daemon.py")
-    elif _SSOT_REF_RE.search(r_txt) and (rt := _ast_or_err(ctx, "relay_daemon.py", "single_extract_js_ssot", out)) and _SSOT_SYM in _assigned(rt):
+    elif _SSOT_SYM in r_txt and _SSOT_ASSIGN_RE.search(r_txt) and (rt := _ast_or_err(ctx, "relay_daemon.py", "single_extract_js_ssot", out)) and _SSOT_SYM in _assigned(rt):
         out.append(f"single_extract_js_ssot: relay_daemon.py redefines {_SSOT_SYM}")
     if (w_txt := ctx.text("web_relay.py")) is not None:
         fast_ok = len(w_txt) > 50_000 and (m := _SSOT_TOP_RE.search(w_txt)) and w_txt[:m.start()].count('"""') % 2 == 0 and w_txt[:m.start()].count("'''") % 2 == 0
@@ -346,10 +393,12 @@ def _check_mcp_tool_cap_yagni(root: Path, ctx: Optional[_LintCache] = None) -> D
 
 def _check_no_unscoped_send_stop_selectors(root: Path, ctx: Optional[_LintCache] = None) -> Dict[str, Any]:
     ctx, out, hits = ctx or _LintCache(root), [], {}
-    if (dt := _ast_or_err(ctx, "gemini_dom_js.py", "no_unscoped_send_stop_selectors", out)) and "COMPOSER_CONTROLS_JS" not in _assigned(dt, top=True):
+    if (d_txt := ctx.text("gemini_dom_js.py")) is None:
+        out.append("no_unscoped_send_stop_selectors: missing gemini_dom_js.py")
+    elif not ("\nCOMPOSER_CONTROLS_JS =" in d_txt or d_txt.startswith("COMPOSER_CONTROLS_JS =")) and (dt := _ast_or_err(ctx, "gemini_dom_js.py", "no_unscoped_send_stop_selectors", out)) and "COMPOSER_CONTROLS_JS" not in _assigned(dt, top=True):
         out.append("no_unscoped_send_stop_selectors: gemini_dom_js.py missing COMPOSER_CONTROLS_JS")
     for rel in ("web_relay.py", "relay_daemon.py"):
-        if (txt := ctx.text(rel)) is not None and _UNSCOPED_SS_RE.search(txt):
+        if (txt := ctx.text(rel)) is not None and any(lit in txt for lit in _UNSCOPED_LITS) and _UNSCOPED_SS_RE.search(txt):
             lines = [i for i, ln in enumerate(txt.splitlines(), 1) if _UNSCOPED_SS_RE.search(ln)]
             hits[rel] = lines
             out.append(f"no_unscoped_send_stop_selectors: {rel} contains unscoped Send/Stop selectors at lines {lines}")
@@ -360,7 +409,7 @@ def _check_no_python_semicolons(root: Path, ctx: Optional[_LintCache] = None) ->
     """Count Python statement semicolons (`tokenize.OP == ';'`) across tracked prod `.py` files."""
     ctx, enforced, by_file = ctx or _LintCache(root), os.environ.get("AGY_LINT_NO_SEMICOLONS") != "0", {}
     for rel in _prod_py(root, ctx):
-        if (txt := ctx.text(rel)) and ";" in txt:
+        if (txt := ctx.text(rel)) and ";" in txt and ";" in _PY_NONCODE_RE.sub("", txt):
             with contextlib.suppress(tokenize.TokenError):
                 if cnt := sum(1 for t in tokenize.generate_tokens(io.StringIO(txt).readline) if t.type == tokenize.OP and t.string == ";"):
                     by_file[rel] = cnt

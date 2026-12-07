@@ -56,7 +56,7 @@ _KV_RE = re.compile(
 )
 _SAFE_VALS = frozenset("none null true false undefined optional string str bytes secret token".split())
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_DIAG_EXT_RE = re.compile(r"\.(?:py|rs|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|java):\d+")
+_DIAG_EXT_RE = re.compile(r"\.(?:py|rs|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|java):\d+(?::\d+)?:")
 _DIAG_RE = re.compile(
     r"(?:\b(?:FAILED|ERROR|FATAL|PANIC)\b|\bpanic:|Traceback\s*\(most\s+recent\s+call\s+last\):|"
     r"(?:Error|Exception)\b:|\b(?:AssertionError|RuntimeError|TypeError|ValueError|AttributeError|"
@@ -67,7 +67,6 @@ _BOILER_RE = re.compile(
     r"^\s*(?:(?:Compiling|Downloading|Fetching|Installing|Building|Collecting|Using\s+cached|"
     r"Locking|Updating|Resolving|Checking|Fresh)\b.*|.*\bPASSED\b.*|[.\s]{3,})$"
 )
-_DIAG_FAST = tuple("Error ERROR FAILED Exception error FATAL PANIC panic: Traceback".split())
 
 
 def _within(child: Path, parent: Path) -> bool:
@@ -103,12 +102,24 @@ def is_binary_bytes(raw: bytes) -> bool:
 
 
 def _is_json_text(text: str) -> bool:
-    if (s := text.strip()) and s[0] in ("{", "["):
+    s = text.strip()
+    if s and s[0] in ("{", "["):
         with contextlib.suppress(ValueError, TypeError):
             json.loads(s)
             return True
-    rows = [ln.strip() for ln in text.splitlines() if ln.strip()][:20]
-    if len(rows) >= 2 and all(ln[0] in ("{", "[") for ln in rows):
+    rows: List[str] = []
+    pos, n = 0, len(text)
+    while pos < n and len(rows) < 20:
+        nl = text.find("\n", pos)
+        ln = (text[pos:] if nl < 0 else text[pos:nl]).strip()
+        if ln:
+            if ln[0] not in ("{", "["):
+                return False
+            rows.append(ln)
+        if nl < 0:
+            break
+        pos = nl + 1
+    if len(rows) >= 2:
         with contextlib.suppress(ValueError, TypeError):
             for ln in rows:
                 json.loads(ln)
@@ -132,41 +143,57 @@ def _pick_edges(lines: List[str], seq, budget: int) -> List[int]:
 
 def compact_tool_stdout(text: str, *, is_diff: bool = False, max_bytes: int = 8192) -> str:
     """Compact oversized non-diff/non-JSON CLI stdout deterministically with diagnostic retention."""
-    if is_diff or not text or max_bytes <= 0 or len(text.encode("utf-8")) <= max_bytes or text.lstrip().startswith(("diff --git ", "--- ", "@@ ")) or _is_json_text(text):
+    if is_diff or not text or max_bytes <= 0 or (len(text) <= max_bytes and len(text.encode("utf-8")) <= max_bytes) or text.lstrip().startswith(("diff --git ", "--- ", "@@ ")) or _is_json_text(text):
         return text
     clean = _ANSI_RE.sub("", text) if "\x1b" in text else text
-    lines = [ln.rsplit("\r", 1)[-1] for ln in clean.splitlines()] if "\r" in clean else clean.splitlines()
-    nl, raw_res = ("\n" if text.endswith("\n") else ""), "\n".join(lines) + ("\n" if text.endswith("\n") else "")
-    if len(lines) > 2:
-        hb = tb = max(48, int((budget := max(256, int(max_bytes))) * 0.15))
-        db = max(64, budget - hb - tb - 160)
-        d_core = [i for i, ln in enumerate(lines) if (any(k in ln for k in _DIAG_FAST) or ("." in ln and ":" in ln and _DIAG_EXT_RE.search(ln))) and _DIAG_RE.search(ln)]
-        d_win = {j for i in d_core for j in range(max(0, i - 1), min(len(lines), i + 4))}
-        elig = [i for i in range(len(lines)) if i in d_win or not _BOILER_RE.match(lines[i])]
-        h_idx = _pick_edges(lines, elig, hb)
-        h_end = (h_idx[-1] + 1) if h_idx else 0
-        t_idx = list(reversed(_pick_edges(lines, (i for i in reversed(elig) if i >= h_end), tb)))
-        t_start, edge = (t_idx[0] if t_idx else len(lines)), set(h_idx) | set(t_idx)
-        d_idx, seen, used = [], {lines[i].strip() for i in edge if lines[i].strip()}, 0
-        for i in list(dict.fromkeys([*d_core, *sorted(d_win)])):
+    lines = [ln.rsplit("\r", 1)[-1] if "\r" in ln else ln for ln in clean.splitlines()] if "\r" in clean else clean.splitlines()
+    nl, n_lines = ("\n" if text.endswith("\n") else ""), len(lines)
+    if n_lines <= 2:
+        raw_res = "\n".join(lines) + nl
+        return raw_res if len(raw_res.encode("utf-8")) <= max_bytes else trim_text_at_line_boundary(raw_res, max_bytes, marker="\n... [truncated to byte budget] ...")
+    budget = max(256, int(max_bytes))
+    hb = tb = max(48, int(budget * 0.15))
+    db = max(64, budget - hb - tb - 160)
+    d_core = [
+        i for i, ln in enumerate(lines)
+        if ("Error" in ln or "ERROR" in ln or "FAILED" in ln or "Exception" in ln or "error" in ln
+            or "FATAL" in ln or "PANIC" in ln or "panic:" in ln or "Traceback" in ln
+            or ("." in ln and ":" in ln and _DIAG_EXT_RE.search(ln))) and _DIAG_RE.search(ln)
+    ]
+    d_core_set, d_win = set(d_core), set()
+    for i in d_core:
+        d_win.update(range(max(0, i - 1), min(n_lines, i + 4)))
+    cands = lambda seq: (i for i in seq if i in d_win or not _BOILER_RE.match(lines[i]))
+    h_idx = _pick_edges(lines, cands(range(n_lines)), hb)
+    h_end = (h_idx[-1] + 1) if h_idx else 0
+    t_idx = list(reversed(_pick_edges(lines, cands(range(n_lines - 1, h_end - 1, -1)), tb)))
+    t_start, edge = (t_idx[0] if t_idx else n_lines), set(h_idx) | set(t_idx)
+    d_idx, seen, used = [], {lines[i].strip() for i in edge if lines[i].strip()}, 0
+    for seq in (d_core, (j for j in sorted(d_win) if j not in d_core_set)):
+        for i in seq:
+            if i in edge or i < h_end or i >= t_start:
+                continue
             norm = lines[i].strip()
-            if i not in edge and h_end <= i < t_start and not (norm and norm in seen):
-                if norm:
-                    seen.add(norm)
-                b = len(lines[i].encode("utf-8")) + 1
-                gap = 40 if (not d_idx or abs(i - d_idx[-1]) > 1) else 0
-                if used + b + gap <= db:
-                    d_idx.append(i)
-                    used += b + gap
-        if kept := sorted(edge | set(d_idx)):
-            out, prev = [], -1
-            for idx in (*kept, len(lines)):
-                if idx - prev - 1 > 0:
-                    out.append(f"... [compacted {idx - prev - 1} lines] ...")
-                if idx < len(lines):
-                    out.append(lines[idx])
-                prev = idx
-            raw_res = "\n".join(out) + nl
+            if norm:
+                if norm in seen:
+                    continue
+                seen.add(norm)
+            b = len(lines[i].encode("utf-8")) + 1
+            gap = 40 if (not d_idx or abs(i - d_idx[-1]) > 1) else 0
+            if used + b + gap <= db:
+                d_idx.append(i)
+                used += b + gap
+    if not (kept := sorted(edge | set(d_idx))):
+        raw_res = "\n".join(lines) + nl
+        return raw_res if len(raw_res.encode("utf-8")) <= max_bytes else trim_text_at_line_boundary(raw_res, max_bytes, marker="\n... [truncated to byte budget] ...")
+    out, prev = [], -1
+    for idx in (*kept, n_lines):
+        if idx - prev - 1 > 0:
+            out.append(f"... [compacted {idx - prev - 1} lines] ...")
+        if idx < n_lines:
+            out.append(lines[idx])
+        prev = idx
+    raw_res = "\n".join(out) + nl
     return raw_res if len(raw_res.encode("utf-8")) <= max_bytes else trim_text_at_line_boundary(raw_res, max_bytes, marker="\n... [truncated to byte budget] ...")
 
 

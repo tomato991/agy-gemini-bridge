@@ -26,10 +26,24 @@ _OUTCOME_CD = {"auth_missing": ("auth_quarantine_until_ts", float(DEFAULT_AUTH_Q
 _BLK_CD, _ALL_CD = ("cooldown_until_ts", "auth_quarantine_until_ts"), ("cooldown_until_ts", "auth_quarantine_until_ts", "upload_degraded_until_ts")
 _TIER_DEF = {"heavy": ("4 Neon", "XHigh"), "execution": ("4 Hydrogen", "High"), "everyday": ("4 Hydrogen", "High")}
 _STAT_LOCK, _STAT_CACHE = _thread.allocate_lock(), {}
+_BU_MOD = None
+_SELF_PID_TICKS: Optional[Tuple[int, Optional[int]]] = None
+
 
 def _bu():
-    import _bridge_util
-    return _bridge_util
+    global _BU_MOD
+    if _BU_MOD is None:
+        import _bridge_util
+        _BU_MOD = _bridge_util
+    return _BU_MOD
+
+
+def _self_start_ticks() -> Optional[int]:
+    global _SELF_PID_TICKS
+    pid = os.getpid()
+    if _SELF_PID_TICKS is None or _SELF_PID_TICKS[0] != pid:
+        _SELF_PID_TICKS = (pid, _bu().proc_start_ticks(pid))
+    return _SELF_PID_TICKS[1]
 def __getattr__(name: str) -> Any:
     if name == "_loopback_opener":
         return _bu()._loopback_opener
@@ -67,7 +81,8 @@ def _sha(raw):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 def _read_json(p):
     try:
-        raw = Path(p).read_text(encoding="utf-8")
+        with open(p, "r", encoding="utf-8") as fh:
+            raw = fh.read()
         return d if (raw.strip() and isinstance(d := json.loads(raw), dict)) else None
     except (OSError, ValueError, TypeError):
         return None
@@ -94,19 +109,54 @@ def _read_stat_json(p):
     return data
 def _with_lock(lp, fn):
     bu = _bu()
-    os.makedirs(os.path.dirname(lp) or ".", exist_ok=True)
-    with open(lp, "a+", encoding="utf-8") as fh:
+    try:
+        fh = open(lp, "a+", encoding="utf-8")
+    except FileNotFoundError:
+        os.makedirs(os.path.dirname(lp) or ".", exist_ok=True)
+        fh = open(lp, "a+", encoding="utf-8")
+    with fh:
         bu.flock_exclusive(fh.fileno())
         try:
             return fn()
         finally:
             bu.flock_unlock(fh.fileno())
 def _save_json(p, data, *, fsync=True, sort_keys=True, indent=2):
-    _bu()._atomic_write_json(p, data, indent=indent, sort_keys=sort_keys, ensure_ascii=True, fsync=fsync)
+    if fsync:
+        _bu()._atomic_write_json(p, data, indent=indent, sort_keys=sort_keys, ensure_ascii=True, fsync=True)
+        return
+    raw = json.dumps(data, indent=indent, sort_keys=sort_keys, ensure_ascii=True).encode("utf-8")
+    p_s = str(p)
+    tmp = f"{p_s}.tmp.{os.getpid()}.{_thread.get_ident()}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileNotFoundError:
+        os.makedirs(os.path.dirname(p_s) or ".", exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        mv, pos, n = memoryview(raw), 0, len(raw)
+        while pos < n:
+            pos += os.write(fd, mv[pos:])
+    finally:
+        os.close(fd)
+    os.replace(tmp, p_s)
     with _STAT_LOCK:
         _STAT_CACHE.pop(str(p), None)
 def _cache_file(ek, fn, bdir=None, cpath=""):
-    return ov if (ov := os.environ.get(ek, "").strip()) else (os.path.expanduser(cpath) if cpath else os.path.join(str(bdir or Path.home() / ".cache/agy-gemini-bridge"), fn))
+    ov = os.environ.get(ek)
+    if ov and (ovs := ov.strip()):
+        return ovs
+    if cpath:
+        return os.path.expanduser(cpath)
+    if bdir is not None:
+        return os.path.join(str(bdir), fn)
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    return f"{home}/.cache/agy-gemini-bridge/{fn}" if os.sep == "/" else os.path.join(home, ".cache", "agy-gemini-bridge", fn)
 def _models_url(u):
     s = (u or DEFAULT_LOCAL_LLM_URL).strip().rstrip("/")
     return (s[:-20] + "/v1/models") if s.endswith("/v1/chat/completions") else (s + ("/models" if s.endswith("/v1") else "/v1/models"))
@@ -129,12 +179,15 @@ def _write_health(cp, rec, t0=None):
         return None
 
 def probe_local_llm_with_fallbacks(primary_url=DEFAULT_LOCAL_LLM_URL, *, fallback_urls=None, api_key_env=None, api_key=None, ttl_s=DEFAULT_LOCAL_HEALTH_TTL_S, allow_live_probe=True, probe_timeout_s=0.5, cache_dir=None):
-    cands = list(dict.fromkeys(u for r in [primary_url, *(fallback_urls or ())] if (u := str(r or "").strip().rstrip("/")))) or [DEFAULT_LOCAL_LLM_URL]
+    if not fallback_urls:
+        cands = [str(primary_url or "").strip().rstrip("/") or DEFAULT_LOCAL_LLM_URL]
+    else:
+        cands = list(dict.fromkeys(u for r in [primary_url, *fallback_urls] if (u := str(r or "").strip().rstrip("/")))) or [DEFAULT_LOCAL_LLM_URL]
     last, atts = {"healthy": False, "llm_url": cands[0], "reason": "unreachable"}, []
     for idx, cand in enumerate(cands):
         ok, info = probe_local_llm_cached(cand, ttl_s=ttl_s, allow_live_probe=allow_live_probe, probe_timeout_s=probe_timeout_s, cache_dir=cache_dir, api_key_env=api_key_env, api_key=api_key)
         atts.append({"llm_url": cand, "healthy": ok, "reason": info.get("reason")})
-        last = dict(info)
+        last = info
         if ok:
             return True, {**last, "fallback_index": idx, "attempts": atts}
     return False, {**last, "attempts": atts}
@@ -174,25 +227,49 @@ def mark_local_llm_unhealthy(llm_url=DEFAULT_LOCAL_LLM_URL, *, reason="error", t
     _write_health(_cache_file("AGY_BRIDGE_LOCAL_HEALTH_CACHE", "local_llm_health.json", cache_dir), _hrec((llm_url or DEFAULT_LOCAL_LLM_URL).strip().rstrip("/"), False, str(reason or "error"), max(0.0, float(ttl_s)), []))
 
 def is_local_llm_eligible(prompt, *, task_type="research", files=None, diff=False, has_attachments=False, total_attachment_bytes=0, explicit_model=None, cfg=None):
-    c, txt, em = cfg or {}, prompt or "", (explicit_model or "").strip().lower()
-    exp = bool(em and (em in _EXPLICIT_LOCAL or em == _s(c, "local_llm_model", DEFAULT_LOCAL_LLM_MODEL).lower()))
-    mx, tn = _i(c, "local_llm_max_chars", DEFAULT_LOCAL_LLM_MAX_CHARS), (task_type or "research").strip().lower()
-    for bad, msg in ((em and not exp, f"explicit_non_local_model:{explicit_model}"), (files, "has_files"), (diff, "has_diff"), (has_attachments or int(total_attachment_bytes or 0) > 0, "has_attachments"), (len(txt) > mx, f"prompt_too_long:{len(txt)}>{mx}"), (not bool(c.get("local_llm_auto", True)) and not exp, "local_llm_auto_disabled"), (tn in _HEAVY_TASKS and not exp, f"heavy_task_rejected:{tn}")):
-        if bad:
-            return False, msg
+    c = cfg or {}
+    em = explicit_model.strip().lower() if type(explicit_model) is str else (str(explicit_model).strip().lower() if explicit_model else "")
+    if em:
+        lm_v = c.get("local_llm_model")
+        lm = (lm_v.strip().lower() if type(lm_v) is str else str(lm_v or DEFAULT_LOCAL_LLM_MODEL).strip().lower()) or DEFAULT_LOCAL_LLM_MODEL.lower()
+        exp = em in _EXPLICIT_LOCAL or em == lm
+        if not exp:
+            return False, f"explicit_non_local_model:{explicit_model}"
+    else:
+        exp = False
+    if files:
+        return False, "has_files"
+    if diff:
+        return False, "has_diff"
+    if has_attachments or (total_attachment_bytes and int(total_attachment_bytes) > 0):
+        return False, "has_attachments"
+    n_txt = len(prompt or "")
+    mx = int(c.get("local_llm_max_chars", DEFAULT_LOCAL_LLM_MAX_CHARS) or 0)
+    if n_txt > mx:
+        return False, f"prompt_too_long:{n_txt}>{mx}"
+    if not exp and not c.get("local_llm_auto", True):
+        return False, "local_llm_auto_disabled"
+    tn = task_type.strip().lower() if type(task_type) is str else ((str(task_type or "research").strip().lower()) or "research")
+    if not exp and tn in _HEAVY_TASKS:
+        return False, f"heavy_task_rejected:{tn}"
     if exp or tn in LOCAL_FAST_TASK_TYPES:
         return True, ("explicit_local_model" if exp else f"local_fast_task:{tn}")
     if tn == "research":
-        return (True, "short_research_qa") if len(txt) <= (sq := _i(c, "local_llm_short_qa_max_chars", DEFAULT_LOCAL_SHORT_QA_MAX_CHARS)) else (False, f"research_exceeds_short_qa:{len(txt)}>{sq}")
+        sq = int(c.get("local_llm_short_qa_max_chars", DEFAULT_LOCAL_SHORT_QA_MAX_CHARS) or 0)
+        return (True, "short_research_qa") if n_txt <= sq else (False, f"research_exceeds_short_qa:{n_txt}>{sq}")
     return False, f"task_type_not_local:{tn}"
 
 def resolve_account_urls(cfg=None):
-    c, res, seen, ex = cfg or {}, [], set(), _bu()._extract_account_index
-    for raw in _csv(c.get("gemini_account_urls")):
+    c = cfg or {}
+    raw_urls, raw_idxs = c.get("gemini_account_urls"), c.get("gemini_account_indices")
+    if not raw_urls and not raw_idxs:
+        return [(None, DEFAULT_GEMINI_URL)]
+    res, seen, ex = [], set(), _bu()._extract_account_index
+    for raw in _csv(raw_urls):
         if (u := raw.rstrip("/")) and u not in seen:
             seen.add(u)
             res.append((ex(u), u))
-    for ri in _csv(c.get("gemini_account_indices")):
+    for ri in _csv(raw_idxs):
         try:
             if (idx := int(ri)) >= 0 and (u := f"https://gemini.google.com/u/{idx}/app") not in seen:
                 seen.add(u)
@@ -202,30 +279,53 @@ def resolve_account_urls(cfg=None):
     return res or [(None, DEFAULT_GEMINI_URL)]
 
 def _acct_def(idx, url):
-    return {"account_index": idx, "account_url": url, "last_outcome": "none", "leases": {}, "model_cooldowns": {}, **dict.fromkeys(("active_leases", "active_heavy_leases", "total_leases", "total_successes", "total_errors", "consecutive_errors"), 0), **dict.fromkeys((*_ALL_CD, "last_outcome_ts"), 0.0)}
+    return {
+        "account_index": idx, "account_url": url, "last_outcome": "none", "leases": {}, "model_cooldowns": {},
+        "active_leases": 0, "active_heavy_leases": 0, "total_leases": 0, "total_successes": 0, "total_errors": 0, "consecutive_errors": 0,
+        "cooldown_until_ts": 0.0, "auth_quarantine_until_ts": 0.0, "upload_degraded_until_ts": 0.0, "last_outcome_ts": 0.0,
+    }
 def _recount(e):
     ls = e["leases"]
     e["active_leases"], e["active_heavy_leases"] = len(ls), sum(1 for v in ls.values() if isinstance(v, dict) and v.get("heavy"))
     return e["active_leases"], e["active_heavy_leases"]
 def _reap(e, now, ttl=DEFAULT_LEASE_TTL_S):
     dirty, alive = False, _bu().pid_alive_exact
+    self_pid, self_ticks = os.getpid(), _self_start_ticks()
     if isinstance(ls := e.get("leases"), dict):
-        prev = (e.get("active_leases"), e.get("active_heavy_leases"))
-        for k in (dead := [k for k, v in ls.items() if not isinstance(v, dict) or float(v.get("ts") or 0) <= 0 or max(0.0, now - float(v["ts"])) >= ttl or (type(p := v.get("pid")) is int and p > 0 and not alive(p, v.get("start_ticks")))]):
-            ls.pop(k, None)
-        dirty = (_recount(e) != prev) or bool(dead)
+        if ls:
+            prev = (e.get("active_leases"), e.get("active_heavy_leases"))
+            dead = [
+                k for k, v in ls.items()
+                if not isinstance(v, dict)
+                or float(v.get("ts") or 0) <= 0
+                or max(0.0, now - float(v["ts"])) >= ttl
+                or (
+                    type(p := v.get("pid")) is int
+                    and p > 0
+                    and not (p == self_pid and v.get("start_ticks") == self_ticks)
+                    and not alive(p, v.get("start_ticks"))
+                )
+            ]
+            for k in dead:
+                ls.pop(k, None)
+            dirty = (_recount(e) != prev) or bool(dead)
+        elif e.get("active_leases") or e.get("active_heavy_leases"):
+            e["active_leases"], e["active_heavy_leases"], dirty = 0, 0, True
     else:
         e["leases"], e["active_leases"], e["active_heavy_leases"], dirty = {}, 0, 0, True
     if isinstance(mc := e.get("model_cooldowns"), dict):
-        for k in (exp := [mk for mk, mv in mc.items() if float(mv or 0) <= now]):
-            mc.pop(k, None)
-        dirty = dirty or bool(exp)
+        if mc:
+            exp = [mk for mk, mv in mc.items() if float(mv or 0) <= now]
+            for k in exp:
+                mc.pop(k, None)
+            dirty = dirty or bool(exp)
     elif mc is not None:
         e["model_cooldowns"], dirty = {}, True
     return dirty
 def _acct_lock(br, fn, fsync=True):
-    sdir = os.path.join(str(br), "00_STATE")
-    sp = os.path.join(sdir, "account_pool_state.json")
+    sdir = f"{br}/00_STATE" if os.sep == "/" else os.path.join(str(br), "00_STATE")
+    sp = f"{sdir}/account_pool_state.json" if os.sep == "/" else os.path.join(sdir, "account_pool_state.json")
+    lp = f"{sdir}/.account_pool.lock" if os.sep == "/" else os.path.join(sdir, ".account_pool.lock")
     def _run():
         raw = _read_json(sp)
         st = raw if (raw and isinstance(raw.get("accounts"), dict)) else {"version": 1, "updated_at": 0.0, "accounts": {}}
@@ -235,39 +335,53 @@ def _acct_lock(br, fn, fsync=True):
             # INV-10: Ephemeral PID+start_ticks leases skip fsync for speed; 0-byte/truncated tears recover to {}.
             _save_json(sp, st, fsync=fsync, sort_keys=fsync, indent=(2 if fsync else None))
         return res
-    return _with_lock(os.path.join(sdir, ".account_pool.lock"), _run)
+    return _with_lock(lp, _run)
 def _rank_accts(cands, accts, now, excl, mn, has_att, max_t=3, max_h=2, is_heavy=False):
     clean, deg = [], []
     for oidx, (idx, url) in enumerate(cands):
-        if url in excl:
+        if excl and url in excl:
             continue
-        if not isinstance(r := accts.get(url), dict):
+        r = accts.get(url)
+        if not isinstance(r, dict):
             clean.append(((0, 0, 0, 0, oidx), idx, url))
-        elif not (any(_f(r, k) > now for k in _BLK_CD) or (mn and isinstance(mc := r.get("model_cooldowns"), dict) and _f(mc, mn) > now)):
-            a, h = _i(r, "active_leases"), _i(r, "active_heavy_leases")
-            (deg if (has_att and _f(r, "upload_degraded_until_ts") > now) else clean).append(((int(a >= max_t or (is_heavy and h >= max_h)), a, h, _i(r, "total_leases"), oidx), idx, url))
+        else:
+            if float(r.get("cooldown_until_ts") or 0) > now or float(r.get("auth_quarantine_until_ts") or 0) > now:
+                continue
+            if mn and isinstance(mc := r.get("model_cooldowns"), dict) and float(mc.get(mn) or 0) > now:
+                continue
+            a, h = int(r.get("active_leases") or 0), int(r.get("active_heavy_leases") or 0)
+            row = ((int(a >= max_t or (is_heavy and h >= max_h)), a, h, int(r.get("total_leases") or 0), oidx), idx, url)
+            (deg if (has_att and float(r.get("upload_degraded_until_ts") or 0) > now) else clean).append(row)
     return clean or deg
 
 def acquire_web_account_lease(bridge_root, *, is_heavy=False, has_attachments=False, model=None, cfg=None, exclude_urls=()):
-    c, cands, excl = cfg or {}, resolve_account_urls(cfg), {str(u).strip().rstrip("/") for u in (exclude_urls or ()) if str(u).strip()}
+    c, cands = cfg or {}, resolve_account_urls(cfg)
+    excl = {str(u).strip().rstrip("/") for u in exclude_urls if str(u).strip()} if exclude_urls else set()
     if bridge_root is None:
         return next(({"account_index": i, "account_url": u, "lease_id": f"ephemeral_{os.urandom(4).hex()}"} for i, u in cands if u not in excl), None)
-    mt, mh, ttl, mn = _i(c, "per_account_max_tabs", 3), _i(c, "per_account_max_heavy_tabs", 2), max(1.0, _f(c, "account_lease_ttl_s", DEFAULT_LEASE_TTL_S)), (model or "").strip().lower()
+    mt = int(c.get("per_account_max_tabs", 3) or 0)
+    mh = int(c.get("per_account_max_heavy_tabs", 2) or 0)
+    ttl = max(1.0, float(c.get("account_lease_ttl_s", DEFAULT_LEASE_TTL_S) or 0))
+    mn = model.strip().lower() if type(model) is str else (str(model).strip().lower() if model else "")
     def _mut(st):
         now, accts = time.time(), st.setdefault("accounts", {})
         reaped = any(_reap(e, now, ttl) for e in accts.values() if isinstance(e, dict))
         for idx, url in cands:
-            if url not in excl and not isinstance(accts.get(url), dict):
+            if (not excl or url not in excl) and not isinstance(accts.get(url), dict):
                 accts[url] = _acct_def(idx, url)
         if not (pool := _rank_accts(cands, accts, now, excl, mn, has_attachments, mt, mh, is_heavy)):
             return None, reaped
-        _, c_idx, c_url = min(pool, key=lambda it: it[0])
-        ch = accts.setdefault(c_url, _acct_def(c_idx, c_url))
+        _, c_idx, c_url = pool[0] if len(pool) == 1 else min(pool, key=lambda it: it[0])
+        ch = accts.get(c_url)
+        if not isinstance(ch, dict):
+            ch = accts[c_url] = _acct_def(c_idx, c_url)
         ch["account_index"], ch["account_url"], pid, lid = c_idx, c_url, os.getpid(), f"lease_{int(now * 1000)}_{os.urandom(4).hex()}"
-        ls = ch.setdefault("leases", {}) if isinstance(ch.get("leases"), dict) else {}
-        ch["leases"], ls[lid] = ls, {"pid": pid, "start_ticks": _bu().proc_start_ticks(pid), "ts": now, "heavy": bool(is_heavy)}
+        ls = ch.get("leases")
+        if not isinstance(ls, dict):
+            ls = ch["leases"] = {}
+        ls[lid] = {"pid": pid, "start_ticks": _self_start_ticks(), "ts": now, "heavy": bool(is_heavy)}
         _recount(ch)
-        ch["total_leases"] = _i(ch, "total_leases") + 1
+        ch["total_leases"] = int(ch.get("total_leases") or 0) + 1
         return {"account_index": c_idx, "account_url": c_url, "lease_id": lid}, True
     try:
         return _acct_lock(bridge_root, _mut, False)
@@ -332,7 +446,7 @@ def record_account_outcome(bridge_root, account_url, *, outcome="ok", model=None
 def get_account_pool_status(bridge_root, *, cfg=None):
     c, cands, now = cfg or {}, resolve_account_urls(cfg), time.time()
     ttl = max(1.0, _f(c, "account_lease_ttl_s", DEFAULT_LEASE_TTL_S))
-    disk = _read_stat_json(os.path.join(str(bridge_root), "00_STATE", "account_pool_state.json")) if bridge_root is not None else None
+    disk = _read_stat_json(f"{bridge_root}/00_STATE/account_pool_state.json" if os.sep == "/" else os.path.join(str(bridge_root), "00_STATE", "account_pool_state.json")) if bridge_root is not None else None
     raw_a = disk.get("accounts", {}) if (isinstance(disk, dict) and isinstance(disk.get("accounts"), dict)) else {}
     rows, hn, ta, th = [], 0, 0, 0
     for idx, url in cands:
@@ -409,15 +523,25 @@ def clear_http_api_billing_cooldown(cfg=None):
         _STAT_CACHE.pop(p, None)
 
 def check_http_api_available(cfg=None):
-    c, p_env = cfg or {}, _s(cfg or {}, "api_pool_key_env", "AGY_GEMINI_API_KEY")
-    enabled, cands = bool(c.get("api_pool_enabled")), list(dict.fromkeys(e for e in [p_env, *(_csv(c.get("api_pool_key_env_fallbacks")) or list(DEFAULT_API_KEY_ENV_FALLBACKS))] if e))
-    res_env, res_val = next(((e, v) for e in cands if (v := os.environ.get(e, "").strip())), (p_env, ""))
-    model = _s(c, "api_pool_model", "gemini-2.5-pro")
-    raw_u = _s(c, "api_pool_base_url") or ("https://generativelanguage.googleapis.com/v1beta" if model.lower().startswith("gemini") else "")
+    c = cfg or {}
+    enabled = bool(c.get("api_pool_enabled"))
+    p_env = str(c.get("api_pool_key_env") or "AGY_GEMINI_API_KEY").strip() or "AGY_GEMINI_API_KEY"
+    fb_raw = c.get("api_pool_key_env_fallbacks")
+    if fb_raw is None and p_env == "AGY_GEMINI_API_KEY":
+        cands = list(DEFAULT_API_KEY_ENV_FALLBACKS)
+    else:
+        cands = list(dict.fromkeys(e for e in [p_env, *(_csv(fb_raw) or list(DEFAULT_API_KEY_ENV_FALLBACKS))] if e))
+    res_env, res_val = p_env, ""
+    for e in cands:
+        if (v := os.environ.get(e, "").strip()):
+            res_env, res_val = e, v
+            break
+    model = str(c.get("api_pool_model") or "gemini-2.5-pro").strip() or "gemini-2.5-pro"
+    raw_u = str(c.get("api_pool_base_url") or "").strip() or ("https://generativelanguage.googleapis.com/v1beta" if model.lower().startswith("gemini") else "")
     ba, br, bu = get_http_api_billing_cooldown(c, api_key=res_val) if (enabled and res_val) else (False, 0.0, 0.0)
     avail = enabled and bool(res_val) and not ba
     rsn = "ready" if avail else ("api_pool_disabled" if not enabled else (f"missing_env:{','.join(cands)}" if not res_val else f"billing_cooldown_402:{int(round(br))}s"))
-    return avail, {"available": avail, "enabled": enabled, "key_env": res_env, "checked_envs": cands, "key_present": bool(res_val), "base_url": _scrub_url_credentials(raw_u), "model": model, "reason": rsn, "billing_cooldown_remaining_s": round(br, 1) if ba else 0.0, "billing_cooldown_until_ts": round(bu, 3) if ba else 0.0}
+    return avail, {"available": avail, "enabled": enabled, "key_env": res_env, "checked_envs": cands, "key_present": bool(res_val), "base_url": _scrub_url_credentials(raw_u) if raw_u else "", "model": model, "reason": rsn, "billing_cooldown_remaining_s": round(br, 1) if ba else 0.0, "billing_cooldown_until_ts": round(bu, 3) if ba else 0.0}
 
 def _redact_error_text(text, secret):
     if text and secret:
@@ -464,22 +588,24 @@ def relay_via_http_api(prompt, *, base_url, api_key, model, timeout_s=120.0, cfg
     return text
 
 def build_model_cascade(primary_model, primary_thinking, *, task_type="research", has_files_or_diff=False, has_attachments=False, prompt_chars=0, local_healthy=False, api_available=False, primary_pool=None, cfg=None):
-    c, lm, am = cfg or {}, _s(cfg or {}, "local_llm_model", DEFAULT_LOCAL_LLM_MODEL), _s(cfg or {}, "api_pool_model", "gemini-2.5-pro")
+    c = cfg or {}
+    lm = str(c.get("local_llm_model") or DEFAULT_LOCAL_LLM_MODEL).strip() or DEFAULT_LOCAL_LLM_MODEL
+    am = str(c.get("api_pool_model") or "gemini-2.5-pro").strip() or "gemini-2.5-pro"
     tn, pm, pt = (task_type or "research").strip().lower(), (primary_model or "4 Hydrogen").strip(), (primary_thinking or "High").strip()
     pm_l, po = pm.lower(), (primary_pool or "").strip().lower()
     ep = po if po in ("local-llm", "http-api", "web-gemini") else ("local-llm" if (pm_l in _EXPLICIT_LOCAL or pm_l == lm.lower()) else ("http-api" if (pm_l.startswith("gemini-") and api_available) else "web-gemini"))
     raw = [("local-llm", lm if pm_l in ("local", "local-llm") else pm, pt or "Low") if ep == "local-llm" else (ep, pm, pt)]
-    if not bool(c.get("model_cascade_enabled", True)):
+    if not c.get("model_cascade_enabled", True):
         return raw
     if ep in ("local-llm", "http-api"):
-        m0, t0 = (_s(c, "default_everyday_model", "4 Hydrogen"), _s(c, "default_everyday_thinking", "High")) if ep == "local-llm" else ("4 Hydrogen", "High")
-        raw.extend([("web-gemini", m0, t0), ("web-gemini", "4 Carbon", "High"), ("web-gemini", "Pro", "High"), *( [("web-gemini", "Fast", "Low")] if ep == "local-llm" else [])])
+        m0 = (str(c.get("default_everyday_model") or "4 Hydrogen").strip(), str(c.get("default_everyday_thinking") or "High").strip()) if ep == "local-llm" else ("4 Hydrogen", "High")
+        raw.extend([("web-gemini", m0[0], m0[1]), ("web-gemini", "4 Carbon", "High"), ("web-gemini", "Pro", "High"), *( [("web-gemini", "Fast", "Low")] if ep == "local-llm" else [])])
     else:
         si = next((i for i, (m, _) in enumerate(_CASCADE_WEB) if m.lower() == pm_l), None)
         raw.extend(("web-gemini", m, t) for m, t in (_CASCADE_WEB[si + 1:] if si is not None else _CASCADE_WEB))
     if ep != "http-api" and api_available:
         raw.append(("http-api", am, "High"))
-    if ep != "local-llm" and local_healthy and not (has_files_or_diff or has_attachments) and prompt_chars <= _i(c, "local_llm_max_chars", DEFAULT_LOCAL_LLM_MAX_CHARS) and (bool(c.get("allow_local_heavy_fallback")) or tn not in _HEAVY_TASKS):
+    if ep != "local-llm" and local_healthy and not (has_files_or_diff or has_attachments) and prompt_chars <= int(c.get("local_llm_max_chars", DEFAULT_LOCAL_LLM_MAX_CHARS) or 0) and (bool(c.get("allow_local_heavy_fallback")) or tn not in _HEAVY_TASKS):
         raw.append(("local-llm", lm, "Low"))
     dedup, seen = [], set()
     for p_n, m_n, t_l in raw:
@@ -494,17 +620,22 @@ def _tgt(pn, ch, m, t, tn, in_max, ai=None, au=None):
 def select_execution_plan(*, prompt, task_type="research", files=None, diff=False, total_attachment_bytes=0, model=None, thinking=None, mode="auto", source="cli", bridge_root=None, cfg=None, allow_live_probe=True):
     c, fl = cfg or {}, list(files) if files else []
     has_att, ptxt, tn, mn = bool(fl or diff or total_attachment_bytes > 0), prompt or "", (task_type or "research").strip().lower(), (mode or "auto").strip().lower()
-    in_max, re_max = _i(c, "inline_payload_max_bytes", DEFAULT_INLINE_PAYLOAD_MAX_BYTES), _i(c, "reingest_max_chars", DEFAULT_REINGEST_MAX_CHARS)
-    loc_m, loc_u, loc_ttl = _s(c, "local_llm_model", DEFAULT_LOCAL_LLM_MODEL), _s(c, "local_llm_url", DEFAULT_LOCAL_LLM_URL), _f(c, "local_llm_health_ttl_s", DEFAULT_LOCAL_HEALTH_TTL_S)
+    in_max = int(c.get("inline_payload_max_bytes", DEFAULT_INLINE_PAYLOAD_MAX_BYTES) or 0)
+    re_max = int(c.get("reingest_max_chars", DEFAULT_REINGEST_MAX_CHARS) or 0)
+    loc_m = str(c.get("local_llm_model") or DEFAULT_LOCAL_LLM_MODEL).strip() or DEFAULT_LOCAL_LLM_MODEL
+    loc_u = str(c.get("local_llm_url") or DEFAULT_LOCAL_LLM_URL).strip() or DEFAULT_LOCAL_LLM_URL
+    loc_ttl = float(c.get("local_llm_health_ttl_s", DEFAULT_LOCAL_HEALTH_TTL_S) or 0)
     att_mode, tk = ("none" if not has_att else ("all-inline" if total_attachment_bytes <= in_max else "hybrid-single-bundle")), ("heavy" if tn in _HEAVY_TASKS else ("execution" if tn in _EXEC_TASKS else "everyday"))
-    def_m, def_t = _s(c, f"default_{tk}_model", _TIER_DEF[tk][0]), _s(c, f"default_{tk}_thinking", _TIER_DEF[tk][1])
+    td_m, td_t = _TIER_DEF[tk]
+    def_m = str(c.get(f"default_{tk}_model") or td_m).strip() or td_m
+    def_t = str(c.get(f"default_{tk}_thinking") or td_t).strip() or td_t
     cm, ct = (model or def_m).strip(), (thinking or def_t).strip()
     elig_loc, elig_r = is_local_llm_eligible(ptxt, task_type=tn, files=fl, diff=diff, has_attachments=has_att, total_attachment_bytes=total_attachment_bytes, explicit_model=model, cfg=c)
-    fbs, ke = c.get("local_llm_fallback_urls") or [], _s(c, "local_llm_api_key_env") or None
+    fbs, ke = c.get("local_llm_fallback_urls") or [], str(c.get("local_llm_api_key_env") or "").strip() or None
     loc_ok = probe_local_llm_with_fallbacks(loc_u, fallback_urls=fbs if isinstance(fbs, (list, tuple)) else [], api_key_env=ke, ttl_s=loc_ttl, allow_live_probe=allow_live_probe)[0] if (mn == "local-llm" or elig_loc or bool(c.get("model_cascade_enabled", True))) else False
     api_ok, api_info = check_http_api_available(c)
     cands = resolve_account_urls(c)
-    disk = _read_stat_json(os.path.join(str(bridge_root), "00_STATE", "account_pool_state.json")) if bridge_root is not None else None
+    disk = _read_stat_json(f"{bridge_root}/00_STATE/account_pool_state.json" if os.sep == "/" else os.path.join(str(bridge_root), "00_STATE", "account_pool_state.json")) if bridge_root is not None else None
     raw_a = disk.get("accounts", {}) if (isinstance(disk, dict) and isinstance(disk.get("accounts"), dict)) else {}
     h_accts = [(it[1], it[2]) for it in sorted(chosen, key=lambda x: x[0])] if (raw_a and (chosen := _rank_accts(cands, raw_a, time.time(), set(), cm.lower(), att_mode == "hybrid-single-bundle"))) else cands
     p_idx, p_url = h_accts[0]
