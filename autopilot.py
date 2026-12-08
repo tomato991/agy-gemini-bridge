@@ -12,8 +12,9 @@ from _bridge_util import (
     _GUARD_DEFAULTS, _atomic_write_json as _shared_atomic_write_json, _clamp, _dedup_strs, _ensure_secure_dir,
     _env_flag, _home_dir, _is_flock_held, _pid_alive, _probe_tcp_loopback, _run_git, _safety_rules, _utc_now_iso,
     is_safe_for_background_predispatch_common, load_guard_config_file, load_guard_config_normalized,
-    normalize_browser_policy, normalize_trigger_sensitivity, pid_alive_exact, probe_chrome_devtools_fast,
-    proc_start_ticks, resolve_bridge_root, resolve_max_heavy_tabs, resolve_max_parallel_tabs, resolve_path_safe, uuid4_hex,
+    normalize_browser_policy, normalize_trigger_sensitivity, parse_antigravity_source_metadata, pid_alive_exact,
+    probe_chrome_devtools_fast, proc_start_ticks, resolve_bridge_root, resolve_max_heavy_tabs,
+    resolve_max_parallel_tabs, resolve_path_safe, uuid4_hex,
 )
 
 AUTOPILOT_VERSION = "3.2.0"
@@ -40,7 +41,7 @@ _SPAWNED_WORKER_PIDS_LOCK = threading.Lock()
 _MAX_TRACKED_WORKER_PIDS = 256
 _atomic_write_json = functools.partial(_shared_atomic_write_json, mode=0o600, dir_mode=0o700, fsync=True)
 _TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled", "failed", "not_found"})
-_CORR_FIELDS = (("trigger_id", "AGY_BRIDGE_TRIGGER_ID"), ("decision_id", "AGY_BRIDGE_DECISION_ID"), ("session_hash", "AGY_BRIDGE_SESSION_HASH"), ("offload_id", "AGY_BRIDGE_OFFLOAD_ID"), ("attempt_id", "AGY_BRIDGE_ATTEMPT_ID"), ("source", "AGY_BRIDGE_SOURCE"))
+_CORR_FIELDS = (("trigger_id", "AGY_BRIDGE_TRIGGER_ID"), ("decision_id", "AGY_BRIDGE_DECISION_ID"), ("session_hash", "AGY_BRIDGE_SESSION_HASH"), ("offload_id", "AGY_BRIDGE_OFFLOAD_ID"), ("attempt_id", "AGY_BRIDGE_ATTEMPT_ID"), ("source", "AGY_BRIDGE_SOURCE"), ("agy_session_id", "AGY_BRIDGE_AGY_SESSION_ID"), ("root_session_hash", "AGY_BRIDGE_ROOT_SESSION_HASH"))
 _EXTS = r"py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte"
 _LOCAL_CONTEXT_FILE_EXT_RE = re.compile(rf"\b[A-Za-z0-9_./-]+\.(?:{_EXTS})\b", re.I)
 _EXPLICIT_FILE_TOKEN_RE = re.compile(rf"(?:(?<=^)|(?<=[\s\"'`(,;]))(?:(?:\./)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:{_EXTS}|txt|rst))(?=$|[\s\"'`),;:!?])", re.I)
@@ -739,7 +740,7 @@ def cancel_job(job_id: str) -> Dict[str, Any]:
     updated = _mutate_job(p, lambda rec: rec.update({"status": "cancelled", "finished_at": _utc_now_iso(), "finished_at_ts": time.time(), "error": "Cancelled by user/agent."}) if not _is_terminal_job_status(rec.get("status")) else None, fallback_record=job)
     return {"ok": True, "job_id": job_id, "status": fs, "already_terminal": True} if (fs := str(updated.get("status") or "")) != "cancelled" else {"ok": True, "job_id": job_id, "status": "cancelled", "killed_pid": pid if killed else None}
 
-def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", task_type: str = "research", model: Optional[str] = None, thinking: Optional[str] = None, mode: str = "auto", transport: str = "auto", project: Optional[str] = None, files: Optional[List[str]] = None, diff: bool = False, from_brain: Optional[str] = None, source: str = "mcp_background", bridge_root: Optional[str] = None, synthetic: bool = False, timeout_seconds: Optional[int] = None, reuse_existing: Optional[bool] = None, no_launch: Optional[bool] = None, dedup_window_s: float = DEDUP_WINDOW_SECONDS, trigger_id: Optional[str] = None, decision_id: Optional[str] = None, role: Optional[str] = None, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, preset: Optional[str] = None, compact: Optional[bool] = None, account_url: Optional[str] = None, pool: Optional[str] = None, account_index: Optional[int] = None, no_cache: bool = False, timeout_explicit: Optional[bool] = None, model_explicit: Optional[bool] = None, thinking_explicit: Optional[bool] = None, caller_kind: Optional[str] = None) -> Dict[str, Any]:
+def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", task_type: str = "research", model: Optional[str] = None, thinking: Optional[str] = None, mode: str = "auto", transport: str = "auto", project: Optional[str] = None, files: Optional[List[str]] = None, diff: bool = False, from_brain: Optional[str] = None, source: str = "mcp_background", bridge_root: Optional[str] = None, synthetic: bool = False, timeout_seconds: Optional[int] = None, reuse_existing: Optional[bool] = None, no_launch: Optional[bool] = None, dedup_window_s: float = DEDUP_WINDOW_SECONDS, trigger_id: Optional[str] = None, decision_id: Optional[str] = None, role: Optional[str] = None, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, preset: Optional[str] = None, compact: Optional[bool] = None, account_url: Optional[str] = None, pool: Optional[str] = None, account_index: Optional[int] = None, no_cache: bool = False, timeout_explicit: Optional[bool] = None, model_explicit: Optional[bool] = None, thinking_explicit: Optional[bool] = None, caller_kind: Optional[str] = None, agy_session_id: Optional[str] = None, root_session_hash: Optional[str] = None, artifact_content_sha256: Optional[str] = None, consumed_by_agy: Optional[bool] = None) -> Dict[str, Any]:
     """Create a persistent job record and spawn a detached background worker (<5ms)."""
     cfg = load_autopilot_config()
     em, et, def_t = resolve_model_routing(cfg, task_type=task_type, files=files, diff=diff, model=model, thinking=thinking, source=source)
@@ -774,8 +775,15 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
             "prompt_hash": p_hash, "created_at": _utc_now_iso(), "created_at_ts": now,
             **dict.fromkeys(("started_at", "finished_at", "finished_at_ts", "elapsed_ms", "pid", "pid_start_ticks", "task_id", "channel", "result_path", "result_preview", "result_text", "usage_tokens", "error")),
         }
-        for k, v in (("trigger_id", trigger_id), ("decision_id", decision_id), ("role", role), ("session_hash", session_hash), ("offload_id", offload_id), ("attempt_id", attempt_id), ("caller_kind", caller_kind)):
+        src_meta = parse_antigravity_source_metadata()
+        eff_agy_sid = _s(agy_session_id) or _s(os.environ.get("AGY_BRIDGE_AGY_SESSION_ID")) or _s(src_meta.get("conversation_id")) or _s(src_meta.get("root_conversation_id")) or _s(root_session_hash) or _s(session_hash)
+        eff_art_sha = _s(artifact_content_sha256) or hashlib.sha256(f"{task_type}|{prompt}".encode("utf-8", errors="ignore")).hexdigest()
+        is_sc = (_s(caller_kind).lower() == "swarm_sidecar") or _s(source).lower().startswith("swarm_sidecar")
+        eff_cons: Optional[bool] = False if is_sc else (consumed_by_agy if isinstance(consumed_by_agy, bool) else None)
+        for k, v in (("trigger_id", trigger_id), ("decision_id", decision_id), ("role", role), ("session_hash", session_hash), ("offload_id", offload_id), ("attempt_id", attempt_id), ("caller_kind", caller_kind), ("agy_session_id", eff_agy_sid), ("root_session_hash", root_session_hash), ("artifact_content_sha256", eff_art_sha)):
             if _s(v): record[k] = _s(v)
+        if eff_cons is not None:
+            record["consumed_by_agy"] = eff_cons
         _atomic_write_json(job_path, record)
 
     w_cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "_worker", "--job-id", job_id] + (["--no-cache"] if no_cache else [])
@@ -841,7 +849,7 @@ def wait_job(job_id: str, *, timeout_s: float = 120.0, poll_interval: float = 0.
                     cmeta = compact_result_for_reingest(raw_txt, result_path=str(rpath) if rpath else None, max_chars=rmax, mode=rm)
                     out_txt = cmeta["text"]
             out: Dict[str, Any] = {"ok": status == "done", "job_id": job_id, "status": status, "result_text": out_txt, **{k: job.get(k) for k in ("task_id", "channel", "model", "thinking", "elapsed_ms", "result_path", "usage_tokens", "chat_url", "error")}}
-            for k in ("pool", "account_index", "cascade_hops", "preset", "partial_chars", "partial_path", "partial_preview"):
+            for k in ("pool", "account_index", "cascade_hops", "preset", "partial_chars", "partial_path", "partial_preview", "source", "caller_kind", "agy_session_id", "root_session_hash", "session_hash", "artifact_content_sha256", "bridge_root"):
                 if (v := job.get(k)) is not None and (k not in ("partial_path", "partial_preview") or v): out[k] = v
             if job.get("response_cache_hit") is not None: out["response_cache_hit"] = bool(job["response_cache_hit"])
             if cmeta and cmeta.get("compacted"):
@@ -912,6 +920,8 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
                 wd_timer.cancel()
                 wd_s = new_wd_s
                 wd_timer = _start_worker_watchdog(job_path, job, t0, wd_s)
+            is_sc = (_s(job.get("caller_kind")).lower() == "swarm_sidecar") or _s(job.get("source")).lower().startswith("swarm_sidecar")
+            job_cons = False if is_sc else (job["consumed_by_agy"] if isinstance(job.get("consumed_by_agy"), bool) else False)
             res = bridge.cmd_run(argparse.Namespace(
                 bridge_root=job.get("bridge_root"), remote=None, no_sync=True, async_sync=True, type=job.get("task_type") or "research",
                 title=job.get("title") or "Background Bridge Task", project=job.get("project"), files=files_arg, diff=bool(job.get("diff", False)),
@@ -928,6 +938,8 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
                 decision_id=_s(job.get("decision_id")) or None, trigger_id=_s(job.get("trigger_id")) or None,
                 session_hash=_s(job.get("session_hash")) or None, offload_id=_s(job.get("offload_id")) or None,
                 attempt_id=_s(job.get("attempt_id")) or None, caller_kind=_s(job.get("caller_kind")) or None,
+                agy_session_id=_s(job.get("agy_session_id")) or None, root_session_hash=_s(job.get("root_session_hash")) or None,
+                artifact_content_sha256=_s(job.get("artifact_content_sha256")) or None, consumed_by_agy=job_cons,
             ))
             elapsed_ms, rpath = int(round((time.monotonic() - t0) * 1000)), res.get("archived_result") or res.get("result_path") or res.get("outbox_result")
             rtext = (Path(rpath).read_text(encoding="utf-8", errors="replace") if isinstance(rpath, str) and os.path.isfile(rpath) else "") or next((res[k] for k in ("result_md", "reply_preview", "bundle_instructions") if isinstance(res.get(k), str)), "")
