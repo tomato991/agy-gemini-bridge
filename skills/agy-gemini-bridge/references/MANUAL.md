@@ -62,7 +62,7 @@ agy-bridge pack --type blind-audit --title "Audit diff" --project <repo> \
 Return channels:
 1. **Export to Docs (`pull-doc`)**: Click **Export to Docs** in Web Gemini, then run `agy-bridge pull-doc --task-id <taskId> --latest --collect` (filters `application/vnd.google-apps.document` and verifies `# Result: <taskId>` unless `--allow-unmatched-header`).
 2. **Copy (`submit`)**: Click **Copy**, then run `agy-bridge submit --task-id <taskId> --clipboard` (or `--file -`) followed by `agy-bridge collect --task-id <taskId>`.
-3. **`browser-harness`**: Background CDP `session_id` tab (`max_parallel_tabs=4`, `max_heavy_tabs=2`, `launch_pace_seconds=3.0`, `warm_tabs_max=4` to reuse warm tabs, `AGY_BRIDGE_LEGACY_SINGLE_TAB=1` fallback); closes only its owned tab in `finally:`. Above ~4 tabs/acct hits `/sorry`; scale `6..8+` slots via `gemini_account_indices`/`gemini_account_urls`.
+3. **`browser-harness`**: Background CDP `session_id` tab (`max_parallel_tabs=4` [`1..12`], `max_heavy_tabs=2`, `launch_pace_seconds=3.0`, `warm_tabs_max=4` [`0..12`], `AGY_BRIDGE_LEGACY_SINGLE_TAB=1` fallback); closes only owned tab in `finally:`. Scaling `6..10` tabs/acct requires unified residential egress + warm-tab reuse + `>=3.0s` pacing (no `AGY_BRIDGE_COLD=1` bursts) or `gemini_account_indices`; `/sorry`/`429` halves `effective_max_tabs` (isolated from local CDP timeouts via `is_local_cdp_error`). Uses O(1) Quill `<p>` `replaceChildren` fast paste & TrustedHTML-safe `<p><br></p>` clear.
 4. **`cdp`**: Direct Chrome `DevToolsActivePort` (including HTTP `404` on `/json/version`; `403` maps to pending Allow) or isolated `:9222`.
 5. **`ego-browser`**: Standalone Ego Lite runtime (optional `--tool-mode create_image`; incompatible with `--reuse-existing`/`--no-launch`).
 6. **`local-llm`**: `http://127.0.0.1:11435/v1/chat/completions` (`<= 10,000` chars, no `--attach`).
@@ -92,7 +92,7 @@ agy-bridge guard test-prompt "Audit architecture across 4 modules"
 agy-bridge guard funnel --since 14d
 ```
 
-- `guard.json` defaults: `mode="advisory"` (switchable to `hybrid` for non-blocking `PreInvocation` nudges + strict `PreToolUse` hard-blocking above `3` large files / `2,000` lines / `100 KiB`, `180L` or `>=3` slice promotion, `0.5x` soft-budget on `>= 8 KiB` command outputs, `900s` `in_progress` TTL), `browser_policy="existing-first"`, `trigger_sensitivity="balanced"`, `local_llm_auto=true`, `compact_output_default=true`, `reingest_mode="structured_digest"`, `max_parallel_tabs=4`, `max_heavy_tabs=2`, `per_account_max_tabs=4`, `per_account_max_heavy_tabs=2`, `launch_pace_seconds=3.0`, `warm_tabs_max=4`. `bridge-usage` also reports `Wall-Clock Occ.` (`1-tab`, `total-tabs`) and `Lane Occupancy` (`Heavy-Lane` vs `Fast-Lane`).
+- `guard.json` defaults: `mode="advisory"` (switchable to `hybrid` for non-blocking `PreInvocation` nudges + strict `PreToolUse` hard-blocking above `3` large files / `2,000` lines / `100 KiB`, `180L` or `>=3` slice promotion, `0.5x` soft-budget on `>= 8 KiB` command outputs, `900s` `in_progress` TTL), `browser_policy="existing-first"`, `trigger_sensitivity="balanced"`, `local_llm_auto=true`, `compact_output_default=true`, `reingest_mode="structured_digest"`, `max_parallel_tabs=4` (`1..12`), `max_heavy_tabs=2`, `per_account_max_tabs=4` (`1..12`), `per_account_max_heavy_tabs=2`, `launch_pace_seconds=3.0`, `warm_tabs_max=4` (`0..12`). `bridge-usage` also reports `Wall-Clock Occ.` (`1-tab`, `total-tabs`) and `Lane Occupancy` (`Heavy-Lane` vs `Fast-Lane`).
 
 ### Mandatory Red Lines
 

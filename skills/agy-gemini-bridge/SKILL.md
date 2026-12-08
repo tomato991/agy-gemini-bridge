@@ -29,7 +29,7 @@ Offload reasoning to Local `:11435` or Web Gemini, reading only condensed `03_AR
   - Fast Lane (`4 Hydrogen` / `High`, `240s`, `2` reserved / `4` elastic): `digest`, `read-digest`, `log-compress` (`4501..16000` chars/overflow), `<400L` `stop_blind_audit`, lightweight non-`repo_planning` `research` pre-dispatch, fallback.
   - `design-canvas`: diagrams/SVGs (`<svg viewBox>` + canvas cards).
 - **Presets & Compaction**: `preset` (`wish-plan|wish-audit|wish-implement|wish-debug|wish-compress|wish-patch`), `compact=true`; `compact_tool_stdout`, `>6`-turn drift hints, `AGY_ENABLE_AUTO_FILE_BUNDLE=1` (`AGY_NEED_FILES`).
-- **Safe Concurrency & Budgets**: Single-account defaults `max_parallel_tabs=4`, `max_heavy_tabs=2`, `launch_pace_seconds=3.0`, `warm_tabs_max=4` (reuse warm tabs); scale `6..8+` tabs via `gemini_account_indices`/`gemini_account_urls` (`per_account_max_tabs=4`, `per_account_max_heavy_tabs=2`). Keep `browser_policy` (`existing-only`/`existing-first`) and read budget (`3` large files / `2,000` lines / `100 KiB`; `180L` or `>=3` slices promote).
+- **Safe Concurrency & Budgets**: Defaults `4 / 2 / 3.0s / warm=4` (`max_parallel_tabs` & `per_account_max_tabs` `1..12`, `warm_tabs_max` `0..12`); scale `6..10` tabs via warm reuse + unified egress + `>=3.0s` pace (no `AGY_BRIDGE_COLD=1`), or `gemini_account_indices`; `/sorry`/`429` halves `effective_max_tabs`. Keep `browser_policy` & read budget (`3` files / `2,000L` / `100 KiB`; `180L`/`>=3` slices promote).
 - **Skip Only**: Greetings, 1-line git/test cmds, tiny `<=1-2`-file edits, Swarm briefs, `local-only`/`skip bridge`.
 
 ## 3. Deep Reference
