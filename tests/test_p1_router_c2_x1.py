@@ -228,10 +228,22 @@ def test_x1_adaptive_sync_budget_and_mcp_promotion(
         )
         == 120.0
     )
-    # Congested heavy slots tighten to 60.0s
+    # Congested heavy slots tighten to 60.0s (max_heavy=4 -> >=3, max_heavy=2 -> >=2)
     assert (
         pool_router.resolve_adaptive_sync_budget_s(
             120.0, task_type="research", model="4 Hydrogen", heavy_busy=3, max_heavy=4
+        )
+        == 60.0
+    )
+    assert (
+        pool_router.resolve_adaptive_sync_budget_s(
+            120.0, task_type="research", model="4 Hydrogen", heavy_busy=1, max_heavy=2
+        )
+        == 120.0
+    )
+    assert (
+        pool_router.resolve_adaptive_sync_budget_s(
+            120.0, task_type="research", model="4 Hydrogen", heavy_busy=2, max_heavy=2
         )
         == 60.0
     )
