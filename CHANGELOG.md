@@ -2,9 +2,18 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
-## [Unreleased]
+## [Unreleased] - 2026-12-08
 
 ### Added
+- **Wave 3 Two-Lane Model Routing & Elastic Fast-Lane Allocation (`autopilot.py`, `pool_router.py`, `bridge.py`)**:
+  - Routed Heavy Lane (`4 Neon` / `XHigh`, `360s`–`900s`, `max_heavy_tabs = 2` per account) for `architecture`, `blind-audit` (`>=400L`), `repo_planning`, `--files`/`--diff`, and multi-file deep analysis, while dedicating Fast Lane (`4 Hydrogen` / `High`, `240s`, `2` reserved / up to `4` elastic slots) to `digest`, `read-digest`, `log-compress` (`4501..16000` chars or local overflow), M2 `hot_file_predigest` (`>8 KiB`), `<400L` `stop_blind_audit`, lightweight non-`repo_planning` `research` pre-dispatch, and fallback (`4 Carbon` retired from automatic defaults/cascades).
+- **Local `:11435` Context Overflow Guard & Transparent Failover (`pool_router.py`, `bridge.py`)**:
+  - Added `DEFAULT_LOCAL_SMALL_FILE_MAX_BYTES = 8192`, conservative `1800`-token input pre-check for `n_ctx=4096`, and `BridgeContextOverflowError` transparent `--mode auto` failover to Web `4 Hydrogen / High` without marking `:11435` unhealthy.
+- **Guard Wave 3 Upgrades (`plugins/agy-gemini-bridge/hooks.json`, `plugins/agy-gemini-bridge/scripts/agy_guard.py`)**:
+  - Expanded `PostToolUse` matcher to cover `mcp_agy-fast_fast_run_checks` / `fast_run_checks` with `log_compress` routing (`<=4500` chars local / `4501..16000` Web `4 Hydrogen`).
+  - Added post-commit `stop_blind_audit` (`<=900s` fresh-commit fallback, `>=50L`, secret-filtered diff scoping, `<400L` -> `4 Hydrogen` / `>=400L` -> `4 Neon`), `PreInvocation` inline `<=1200`-char redacted completed-job excerpt surfacing, tightened per-file slice promotion (`180` lines or `>=3` slices), and M2 multi-file pre-digest + warm UDS CLI guidance.
+- **Wall-Clock & Lane Occupancy KPIs (`analytics.py`, `usage_report.py`)**:
+  - Added `Wall-Clock Occ.` (`1-tab`, `total-tabs`) and `Lane Occupancy` (`Heavy-Lane` vs `Fast-Lane`) metrics to `bridge-usage` alongside legacy JSON keys.
 - **Composer-Scoped DOM SSOT & Zero-Playwright Regression Matrix (`gemini_dom_js.py`, `tests/test_gemini_dom_js.py`, `bridge_lint.py`)**:
   - Centralized clean-room composer-scoped Send/Stop selectors (`resolveComposerRoot` up to 10 hops excluding `bard-sidenav`/`mat-sidenav` drawers while avoiding page-wrapping `mat-sidenav-container`/`mat-sidenav-content`, `isButtonEnabled`, multilingual `POSITIVE_SEND_RE`, and `NEGATIVE_SEND_BTN_RE`) plus `check_no_unscoped_send_stop_selectors` in `bridge_lint.py`.
   - Added bounded `<= 4 MiB` `div[xapfileselectordropzone]` drag-drop and `ClipboardEvent('paste')` upload fallback strictly gated by `PROBE_UPLOAD_STATE_JS` chip settle (`AGY_ENABLE_DROPZONE_UPLOAD`), `isExplicitlyHidden` accessibility-mirror pruning, `O(1)` signature-only delta probes with scoped `MutationObserver` and line-anchored 8s code-fence stall latch, hybrid `WeakSet` + tail-fingerprint turn tracking, and `<1s` Node DOM tests.
@@ -14,7 +23,14 @@ All notable changes to `agy-gemini-bridge` are documented in this file.
   - Added `difflib.get_close_matches` tool suggestions and valid `TOOL_DEFINITIONS` listing to MCP `-32602` `Unknown tool` responses.
   - Replaced `AGY_USE_RTK` subprocess invocation in `compact_tool_stdout` with deterministic pure-Python ANSI/progress stripping, JSON/JSONL/diff pass-through, and diagnostic failure-context retention.
 
+### Changed
+- **Single-Account Anti-Rate-Limit Safe Defaults & Multi-Account Scaling (`web_relay.py`, `pool_router.py`, `autopilot.py`, `_bridge_util.py`, `dx_ops.py`, `guard_ops.py`)**:
+  - Tightened single-account defaults to `max_parallel_tabs = 4` (`1..8`, `AGY_BRIDGE_MAX_PARALLEL_TABS`), `max_heavy_tabs = 2` (`1..max_parallel_tabs`, `AGY_BRIDGE_MAX_HEAVY_TABS`), `per_account_max_tabs = 4`, `per_account_max_heavy_tabs = 2`, `launch_pace_seconds = 3.0` (`0.0..10.0`, `AGY_BRIDGE_LAUNCH_PACE_SECONDS`), and `warm_tabs_max = 4` (`0..8`, `AGY_BRIDGE_WARM_TABS_MAX`) to prefer warm-tab reuse and avoid `/sorry` / upstream rejections above ~4 concurrent tabs per account.
+  - Scale horizontally to `6..8+` parallel slots via `gemini_account_indices` / `gemini_account_urls` (`per_account_max_tabs = 4`, `per_account_max_heavy_tabs = 2` per account).
+
 ### Fixed
+- **HTTP 402 Billing Cooldown Isolation (`bridge.py`, `pool_router.py`)**:
+  - Added pre-socket & pre-hop skip when HTTP API pool is in 402 cooldown while preserving primary `browser-harness` errors (`last_non_billing_exc`) so 402 cooldown never masks transport/timeout diagnostics.
 - **Structured Failover Guard, Pool Reset, Carbon UI & Guard Pre-Dispatch (`bridge.py`, `pool_router.py`, `web_relay.py`, `upgrade_ops.py`, `agy_guard.py`, `autopilot.py`)**:
   - Guarded `_is_failover_eligible_error` against structured validation/caller faults (`ValueError`/`TypeError`/`KeyError`, `-32600..-32602`, `invalid params`/`unknown tool`) and restricted `429` matching to status-prefixed HTTP/rate-limit contexts so `429` numbers in logs do not trigger false account cooldowns.
   - Fixed single-account `consecutive_errors` / `cooldown_until_ts` reset on success, `4 Carbon` UI picker polling/retries, upload shadow-DOM/hook mounting with cascade wall-clock budget and `upgrade_ops.py` dynamic `server_version`, and semantic skip guards preventing false-positive zero-context pre-dispatch on session-referential and mutation prompts.
