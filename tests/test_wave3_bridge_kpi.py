@@ -738,7 +738,7 @@ def test_part_c_wall_clock_occupancy_lane_split_and_cache_exclusion(
     assert ut["local4b_wall_clock_occupancy_pct"] == 25.0
 
     rendered = usage_report.render_usage_terminal(rep)
-    assert "Pool Utilization:" in rendered
+    assert "Slot Load       :" in rendered
     assert "Wall-Clock Occ." in rendered
     assert "1-tab=" in rendered and "total-tabs=" in rendered
     assert "Heavy-Lane=" in rendered and "Fast-Lane=" in rendered
