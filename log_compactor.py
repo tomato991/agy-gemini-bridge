@@ -113,11 +113,17 @@ def _detect_framework(tool: str, combined: str) -> str:
 def _join_bounded(lines: List[str], max_chars: int) -> str:
     out: List[str] = []
     total = 0
+    marker = " ... [compacted] ... "
     for ln in lines:
         add = len(ln) + (1 if out else 0)
         if total + add > max_chars:
             rem = max_chars - total - (1 if out else 0)
-            if rem > 40:
+            if rem > 60:
+                avail = rem - len(marker)
+                head_len = avail // 2
+                tail_len = avail - head_len
+                out.append(ln[:head_len] + marker + ln[-tail_len:])
+            elif rem > 40:
                 out.append(ln[: rem - 16] + "... [compacted]")
             break
         out.append(ln)
