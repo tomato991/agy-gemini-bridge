@@ -954,7 +954,8 @@ def resolve_adaptive_sync_budget_s(
         or (not lt and "low" not in lm and "medium" not in lm)
     )
     is_heavy_model = ("neon" in lm) or ("xhigh" in lm) or (lt == "xhigh") or is_carbon_heavy
-    congested = int(heavy_busy) >= max(1, int(max_heavy) - 1)
+    mh = max(1, int(max_heavy))
+    congested = int(heavy_busy) >= (mh if mh <= 2 else mh - 1)
     heavy_audit = (str(task_type or "").strip().lower() == "blind-audit") and is_heavy_model
     if congested or heavy_audit:
         return min(base, 60.0)
