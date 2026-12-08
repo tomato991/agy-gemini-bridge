@@ -2335,6 +2335,8 @@ _CLI_SPECS = (
     ("gc", "Losslessly gzip aged 03_ARCHIVE files and optionally compact repeated advisory telemetry", ("--archive-days:float=7.0", "--compact-telemetry!", "--dry-run!", "--json!")),
     ("eval-context", "Run Poteto 4-step context inventory, leak audit, and blinded ablation", (f"--repo={_REPO_DEFAULT}", "--replicates:int=3", "--prune-delta:float=2.0", "--baseline-ref=HEAD~1", "--seed:int=42", "--out-md", "--out-json", "--json!")),
     ("sidecar", "Manage out-of-band Swarm Sidecar co-processor (start | stop | status | once)", (("action", {"nargs": "?", "default": "status", "choices": ("start", "stop", "status", "once")}), "--foreground!", "--interval:float", "--timeout:float", "--dry-run!", "--json!")),
+    ("gateway", "agy-bridge gateway {up,stop,status,pair,pause-writes} (loopback Remote MCP + OAuth 2.1)", (("cli_args", {"nargs": "REMAINDER", "default": []}),)),
+    ("collab", "agy-bridge collab {start,report,finish,list,render,wt} (SQLite WAL sessions & .worktrees)", (("cli_args", {"nargs": "REMAINDER", "default": []}),)),
 )
 
 def _parse_opt(spec: Any, track_cls: Any = None) -> Tuple[str, Dict[str, Any]]:
@@ -2342,6 +2344,9 @@ def _parse_opt(spec: Any, track_cls: Any = None) -> Tuple[str, Dict[str, Any]]:
         nm, kw = spec
         if kw.get("action") == "track_explicit" and track_cls is not None:
             kw = {**kw, "action": track_cls}
+        elif kw.get("nargs") == "REMAINDER":
+            import argparse
+            kw = {**kw, "nargs": argparse.REMAINDER}
         return nm, kw
     if spec.endswith(("!", "?")):
         return spec[:-1], (_ST if spec.endswith("!") else _SF)
@@ -2481,6 +2486,21 @@ cmd_eval_context = functools.partial(_dispatch_lazy_cmd, "eval_context_ablation"
 cmd_dx = functools.partial(_dispatch_lazy_cmd, "dx_ops", "dispatch_dx_args")
 cmd_gc = lambda args: gc_bridge_storage(resolve_bridge_root(getattr(args, "bridge_root", None)), archive_days=float(getattr(args, "archive_days", 7.0)), compact_telemetry=bool(getattr(args, "compact_telemetry", False)), dry_run=bool(getattr(args, "dry_run", False)))
 
+def _call_module_cli_main(module_name: str, sub_argv: Sequence[str]) -> int:
+    try:
+        mod = importlib.import_module(module_name)
+    except ImportError as exc:
+        raise BridgeError(f"{module_name} module is not available: {exc}") from exc
+    if not callable(fn := getattr(mod, "cli_main", None)):
+        raise BridgeError(f"{module_name}.cli_main is not available")
+    try:
+        rc = fn(list(sub_argv))
+        return 0 if rc is None else int(rc)
+    except BridgeError:
+        raise
+    except Exception as exc:
+        raise BridgeError(str(exc)) from exc
+
 def cmd_sidecar(args: argparse.Namespace) -> int:
     sub_argv: List[str] = [str(getattr(args, "action", None) or "status")]
     if (br := getattr(args, "bridge_root", None)) is not None and str(br).strip():
@@ -2495,18 +2515,13 @@ def cmd_sidecar(args: argparse.Namespace) -> int:
         sub_argv.append("--dry-run")
     if getattr(args, "json", False):
         sub_argv.append("--json")
-    try:
-        mod = importlib.import_module("swarm_sidecar")
-    except ImportError as exc:
-        raise BridgeError(f"swarm_sidecar module is not available: {exc}") from exc
-    if not callable(fn := getattr(mod, "cli_main", None)):
-        raise BridgeError("swarm_sidecar.cli_main is not available")
-    try:
-        return int(fn(sub_argv))
-    except BridgeError:
-        raise
-    except Exception as exc:
-        raise BridgeError(str(exc)) from exc
+    return _call_module_cli_main("swarm_sidecar", sub_argv)
+
+def cmd_gateway(args: argparse.Namespace) -> int:
+    return _call_module_cli_main("remote_mcp_gateway", getattr(args, "cli_args", None) or ())
+
+def cmd_collab(args: argparse.Namespace) -> int:
+    return _call_module_cli_main("collab_sessions", getattr(args, "cli_args", None) or ())
 
 def _flatten_csv(raw: Optional[Sequence[Any]]) -> Optional[List[str]]:
     if not raw:
