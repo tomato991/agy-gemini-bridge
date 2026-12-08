@@ -54,7 +54,7 @@ Reading large files, exploring repositories, or running long RFC iterations insi
 
 ### Previous Release Highlights (`v2.11.0`): Multi-Pool Mobilization & Poteto-Mode Presets
 
-- **Multi-Pool Gemini Router (`pool_router.py`, `agy-bridge pools`)**: Automatically routes across **Local `:11435`** (`local_llm_auto: true`, zero cloud tokens via TTL-cached health probes for short `everyday`/`summarize`/`translate`/`wish-compress` prompts), **Web Gemini multi-account `/u/{i}/app` rotation** (`gemini_account_indices` / `gemini_account_urls` with `flock` + crash-safe PID/TTL lease reaping and per-`(account, model)` cooldowns), **intra-pool `browser-harness -> cdp -> http-api` + model cascade failover** (`4 Neon -> 4 Carbon -> 4 Hydrogen -> Pro -> Thinking -> Fast`), an **opt-in HTTP API pool** (`AGY_GEMINI_API_KEY -> GEMINI_API_KEY -> GOOGLE_API_KEY` env fallback chain), and a **cross-session TTL response cache** (`response_cache_ttl_s: 900`, bypass with `--no-cache` or `no_cache=True`).
+- **Multi-Pool Gemini Router (`pool_router.py`, `agy-bridge pools`)**: Automatically routes across **Local `:11435`** (`local_llm_auto: true`, zero cloud tokens via TTL-cached health probes for short `everyday`/`summarize`/`translate`/`wish-compress` prompts), **Web Gemini multi-account `/u/{i}/app` rotation** (`gemini_account_indices` / `gemini_account_urls` with `flock` + crash-safe PID/TTL lease reaping and per-`(account, model)` cooldowns), **intra-pool `browser-harness -> cdp -> http-api` + model cascade failover** (`4 Neon -> 4 Hydrogen -> Pro -> Thinking -> Fast`), an **opt-in HTTP API pool** (`AGY_GEMINI_API_KEY -> GEMINI_API_KEY -> GOOGLE_API_KEY` env fallback chain), and a **cross-session TTL response cache** (`response_cache_ttl_s: 900`, bypass with `--no-cache` or `no_cache=True`).
 - **Poteto-Mode (`@poteto`) Wish-Driven Presets (`prompt_presets.py`, `agy-bridge presets`)**: Pass `--preset wish-plan|wish-audit|wish-implement|wish-debug|wish-compress` and `--compact` (or `bridge_run(preset=..., compact=...)`) to frame prompts in Inverse Pyramid form, append a `~78`-token `OUTPUT CONTRACT (STRICT):` footer, strip conversational filler outside code fences, and compact oversized outputs on AGY re-ingestion (`reingest_mode: "structured_digest"`, override with `--full-stdout` or `include_full_text=true`).
 - **Smart `<48 KiB` Auto-Inline & 3-Tier `<2ms` Pre-Dispatch**: Payloads `<= 48 KiB` (`49152` bytes) inline directly with zero browser file upload (`all-inline`), while larger multi-file sets inline small files `<= 16 KiB` and merge remaining text into a single upload (`hybrid-single-bundle`). `PreInvocation` uses `<2ms` cached health reads across 3 configurable `predispatch_tiers` (`everyday`, `research`, `heavy_explicit`).
 
@@ -193,7 +193,7 @@ flowchart TD
     SCORE --> SENS{"Apply trigger_sensitivity & Session Read Pressure"}
     SENS -- "Below Threshold / Light Edit Anchor" --> SKIP
     SENS -- "Heavy (planning / audit / diff)" --> TIER1["Tier 1: 4 Neon / XHigh (360s) + Strict Doc Budget"]
-    SENS -- "Everyday / Execution / Q&A" --> TIER2["Tier 2: 4 Hydrogen / High (240s, Zero Heavy Siphoning)"]
+    SENS -- "Everyday / Execution / Q&A" --> TIER2["Tier 2: 4 Neon / XHigh (360s Default; 4 Hydrogen / High Fallback)"]
     TIER1 --> GUARD{"PreToolUse in hybrid / enforce"}
     TIER2 --> GUARD
     GUARD -- "<= 3 Large Files & <= 2000 Lines / 100 KiB" --> ALLOW["Allow Read (+0.5x Soft Budget on >=8 KiB Search/Cmd)"]
@@ -208,7 +208,7 @@ flowchart TD
 
 ![Multi-Tab Parallel Relay and Mid-Stream Grace](assets/parallel_streaming_flow.svg)
 
-- **Deadlock-Free 6-Slot Pool & 12-Job Queue**: Up to `max_parallel_tabs = 6` (`1..8`) concurrent `browser-harness` tabs run in parallel, with heavy tasks (`4 Neon`, `XHigh`, or `4 Carbon` with `High`/`XHigh`) capped at `max_heavy_tabs = 4` (acquiring heavy-first then standard slot to prevent deadlocks). The background queue holds up to `max_concurrent_bg_jobs = 12` (`1..16`), paced globally at `launch_pace_seconds = 1.5` (`0.0..10.0`) with an adaptive circuit breaker (`CIRCUIT_BREAKER_MIN_TABS = 2`, `30s` cooldown on HTTP `429` or `2` errors, recovery after `5` successes or `900s`).
+- **Deadlock-Free 6-Slot Pool & 12-Job Queue**: Up to `max_parallel_tabs = 6` (`1..8`) concurrent `browser-harness` tabs run in parallel, with heavy tasks (`4 Neon` or `XHigh`) capped at `max_heavy_tabs = 4` (acquiring heavy-first then standard slot to prevent deadlocks). The background queue holds up to `max_concurrent_bg_jobs = 12` (`1..16`), paced globally at `launch_pace_seconds = 1.5` (`0.0..10.0`) with an adaptive circuit breaker (`CIRCUIT_BREAKER_MIN_TABS = 2`, `30s` cooldown on HTTP `429` or `2` errors, recovery after `5` successes or `900s`).
 - **Zero OS Focus Stealing**: `relay_via_browser_harness()` attaches explicit CDP `session_id` handles (`Target.createTarget(..., background=True)` + `Target.attachToTarget(..., flatten=True)` + `Emulation.setFocusEmulationEnabled` + `Page.setWebLifecycleState("active")`), cleaning only its own tab in `finally:` (`AGY_BRIDGE_LEGACY_SINGLE_TAB=1` reverts to legacy single-tab switching). Concurrent tasks isolate snapshots in `04_SNAPSHOTS/_tasks/<taskId>/<repo>/`.
 - **Adaptive Mid-Stream Grace & Fail-Closed Recovery**: All 3 relay wait loops extend active streaming up to `min(360, max(120, timeout))` seconds (`AGY_BRIDGE_STREAM_GRACE_SECONDS`) while the stop button stays active and output grows monotonically within `60s` idle windows, plus file-size compensation (`+60s` per `64 KiB` above `64 KiB`, capped at `900s`). Timeouts preserve `partial_md` (`partial_chars`, `partial_path`, `partial_preview`) in `02_OUTBOX/<taskId>.partial.md` and `.chat_url` sidecars. `bridge_run` fast-fails saturated pools at `15s` (`queued_async`), auto-promotes at `120s` (`promoted_to_async`), and supports `<2ms` cached 3-tier PreInvocation pre-dispatch (`predispatch_tiers`: `everyday`, `research`, `heavy_explicit`).
 
@@ -247,9 +247,9 @@ sequenceDiagram
 
 | Tier | Model & Thinking | Default Timeout | Scope |
 | :--- | :--- | ---: | :--- |
-| **Deep Plan & Audit** | `4 Neon` / `XHigh` or `High`, `4 Carbon` / `High` or `XHigh`, or any `XHigh` *(UI fallback `XHigh -> Extra High -> High`)* | `360s` | `repo_planning` across `files=[...]`, `architecture`, `blind-audit`, `--files`, `--diff`, deep reviews |
-| **Everyday & Execution** *(default)* | `4 Hydrogen` / `High` (or `4 Neon` at `Low` / `Medium`) | `240s` | Everyday Q&A, comparisons, `open_consult_everyday`, `research`, `content-draft`, `design-canvas`, `data-analysis` |
-| **Lightweight Manual Override** | `4 Carbon` / `Low` | `180s` | Optional manual `--model "4 Carbon"` override for fast conceptual Q&A |
+| **Deep Plan & Audit** *(default)* | `4 Neon` / `XHigh` *(UI fallback `XHigh -> Extra High -> High`)* | `360s` | `repo_planning` across `files=[...]`, `architecture`, `blind-audit`, `--files`, `--diff`, deep reviews |
+| **Everyday & Execution** *(default)* | `4 Neon` / `XHigh` | `360s` | Everyday Q&A, comparisons, `open_consult_everyday`, `research`, `content-draft`, `design-canvas`, `data-analysis` |
+| **Fast Fallback / Manual Override** | `4 Hydrogen` / `High` (or `4 Neon` at `Low` / `Medium`) | `240s` | Optional `--model "4 Hydrogen"` fallback/override (`4 Carbon` retired) |
 | **Local Sentinel** | `127.0.0.1:11435` OpenAI-compatible (`local_llm_auto=true` default for short `everyday` / `wish-compress`) | — | Zero-cloud fast-path (`<= 6000` auto / `<= 10000` explicit chars, no `--attach`) |
 
 `trigger_sensitivity` presets: `conservative` (explicit / heaviest prompts only), **`balanced`** *(default, precision-first calibration)*, and `proactive` (earlier multi-doc & action triggering while preserving Layer-0 exemptions).
@@ -261,11 +261,11 @@ sequenceDiagram
 flowchart LR
     REQ["Classified Task + Attachments"] --> HEAVY{"Heavy: repo_planning, blind-audit, files/diff, or XHigh?"}
     HEAVY -- "Yes" --> T1["4 Neon / XHigh (360s, Heavy Slot Cap 4)"]
-    HEAVY -- "No" --> MAN{"Manual --model 4 Carbon?"}
-    MAN -- "Yes" --> T3["4 Carbon / Low (180s, Standard Slot)"]
+    HEAVY -- "No" --> MAN{"Manual --model 4 Hydrogen?"}
+    MAN -- "Yes" --> T3["4 Hydrogen / High (240s Fallback)"]
     MAN -- "No" --> LOC{"Local-Only or <=10K Offline Fallback?"}
     LOC -- "Yes" --> T4["Local 4B :11435 (0 Cloud Tokens)"]
-    LOC -- "No" --> T2["4 Hydrogen / High (240s Default)"]
+    LOC -- "No" --> T2["4 Neon / XHigh (360s Default)"]
 ```
 
 </details>
@@ -377,10 +377,10 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
   "reingest_mode": "structured_digest",
   "reingest_max_chars": 6000,
   "predispatch_tiers": ["everyday", "research", "heavy_explicit"],
-  "default_everyday_model": "4 Hydrogen",
-  "default_everyday_thinking": "High",
-  "default_execution_model": "4 Hydrogen",
-  "default_execution_thinking": "High",
+  "default_everyday_model": "4 Neon",
+  "default_everyday_thinking": "XHigh",
+  "default_execution_model": "4 Neon",
+  "default_execution_thinking": "XHigh",
   "default_heavy_model": "4 Neon",
   "default_heavy_thinking": "XHigh",
   "max_parallel_tabs": 6,

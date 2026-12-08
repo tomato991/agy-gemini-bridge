@@ -231,7 +231,8 @@ def test_b24a_log_compress_omits_project_sets_timeouts_and_surfaces_hint(guard_e
 
     p_web = frames[1]["params"]
     assert p_web["mode"] == "auto"
-    assert p_web["model"] == "4 Hydrogen"
+    assert p_web["model"] == "4 Neon"
+    assert p_web["thinking"] == "XHigh"
     assert p_web["source"] == "log_compress"
     assert "project" not in p_web
     assert p_web.get("timeout_seconds") == 120
