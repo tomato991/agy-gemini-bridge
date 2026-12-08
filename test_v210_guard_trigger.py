@@ -414,7 +414,8 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
                 if tier == "heavy":
                     siphoned += 1
                 self.assertEqual(tier, "everyday", f"Expected everyday for {name}, got {r}")
-                self.assertEqual(r["recommended_model"], "4 Hydrogen", name)
+                self.assertEqual(r["recommended_model"], "4 Neon", name)
+                self.assertEqual(r["recommended_thinking"], "XHigh", name)
                 exact += 1
             elif expect == "heavy":
                 self.assertEqual(tier, "heavy", f"Expected heavy for {name}, got {r}")

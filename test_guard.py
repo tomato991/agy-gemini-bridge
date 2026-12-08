@@ -1710,18 +1710,18 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
         self.assertTrue(c_write["would_nudge"])
         self.assertEqual(c_write["tier"], "everyday")
         self.assertTrue(c_write["execution_writing"])
-        self.assertEqual(c_write["recommended_model"], "4 Hydrogen")
-        self.assertEqual(c_write["recommended_thinking"], "High")
-        self.assertIn("4 Hydrogen", c_write["rendered_nudge"])
+        self.assertEqual(c_write["recommended_model"], "4 Neon")
+        self.assertEqual(c_write["recommended_thinking"], "XHigh")
+        self.assertIn("4 Neon", c_write["rendered_nudge"])
 
-        c_qa = agy_guard.classify_prompt_intent("Explain how HTTP/3 QUIC works")
+        c_qa = agy_guard.classify_prompt_intent("Compare SQLite vs DuckDB for local analytics workloads")
         self.assertTrue(c_qa["would_nudge"])
         self.assertEqual(c_qa["tier"], "everyday")
         self.assertFalse(c_qa["execution_writing"])
-        self.assertEqual(c_qa["recommended_model"], "4 Hydrogen")
-        self.assertEqual(c_qa["recommended_thinking"], "High")
-        self.assertIn("4 Hydrogen", c_qa["rendered_nudge"])
-        self.assertIn("High", c_qa["rendered_nudge"])
+        self.assertEqual(c_qa["recommended_model"], "4 Neon")
+        self.assertEqual(c_qa["recommended_thinking"], "XHigh")
+        self.assertIn("4 Neon", c_qa["rendered_nudge"])
+        self.assertIn("XHigh", c_qa["rendered_nudge"])
 
         # Conservative: raises heavy threshold to >=4 and disables inferred everyday triggers
         c_cons_ev = agy_guard.classify_prompt_intent("Compare SQLite vs DuckDB", sensitivity="conservative")
@@ -2055,15 +2055,15 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
             self.assertEqual(r_s["recommended_model"], "4 Neon", strong_p)
             self.assertEqual(r_s["recommended_thinking"], "XHigh", strong_p)
 
-        # 7) Structural bonus & open_consult_everyday (routes base=1 to 4 Hydrogen / High; promotes base=2 -> 3)
+        # 7) Structural bonus & open_consult_everyday (routes base=1 to 4 Neon / XHigh; promotes base=2 -> 3)
         r_consult = agy_guard.classify_prompt_intent(
             "这套触发器策略在精度和召回率上应该怎么取舍比较好？"
         )
         self.assertTrue(r_consult["would_nudge"])
         self.assertEqual(r_consult["tier"], "everyday")
         self.assertEqual(r_consult["score"], 2)
-        self.assertEqual(r_consult["recommended_model"], "4 Hydrogen")
-        self.assertEqual(r_consult["recommended_thinking"], "High")
+        self.assertEqual(r_consult["recommended_model"], "4 Neon")
+        self.assertEqual(r_consult["recommended_thinking"], "XHigh")
         self.assertIn("structural_bonus", r_consult["signals"])
         self.assertIn("open_consult_everyday", r_consult["signals"])
 
@@ -2214,7 +2214,7 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
         self.assertEqual(r_active["tier"], "heavy")
         self.assertTrue(r_active["repo_planning"])
 
-        # 4) Unlocked everyday consulting levers -> 4 Hydrogen / High
+        # 4) Unlocked everyday consulting levers -> 4 Neon / XHigh
         for ev_q in (
             "有没有办法大致计算一下当前单次调用的上下文开销？",
             "根因是什么？怎么定位？",
@@ -2224,8 +2224,8 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
             r_ev = agy_guard.classify_prompt_intent(ev_q)
             self.assertTrue(r_ev["would_nudge"], f"Missed everyday consult: {ev_q}")
             self.assertEqual(r_ev["tier"], "everyday", ev_q)
-            self.assertEqual(r_ev["recommended_model"], "4 Hydrogen", ev_q)
-            self.assertEqual(r_ev["recommended_thinking"], "High", ev_q)
+            self.assertEqual(r_ev["recommended_model"], "4 Neon", ev_q)
+            self.assertEqual(r_ev["recommended_thinking"], "XHigh", ev_q)
 
     def test_fast_exit_non_read_pretool_uuid_and_hooks_no_dash_b(self) -> None:
         hooks_cfg = json.loads((PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))["agy-gemini-bridge-guard"]
@@ -2283,6 +2283,49 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
         uuid_v4_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
         for r in rows:
             self.assertRegex(r["event_id"], uuid_v4_re)
+
+    def test_default_neon_xhigh_guard_recommendations_and_mcp_schema(self) -> None:
+        opts = agy_guard._load_guard_config_options()
+        for prefix in ("everyday", "execution", "heavy"):
+            self.assertEqual(opts[f"default_{prefix}_model"], "4 Neon")
+            self.assertEqual(opts[f"default_{prefix}_thinking"], "XHigh")
+
+        for prompt in (
+            "Compare Redis vs SQLite for ephemeral rate limiting",
+            "Draft a concise changelog note for this release",
+            "Audit architecture across the whole repository",
+        ):
+            res = agy_guard.classify_prompt_intent(prompt)
+            self.assertTrue(res["would_nudge"], prompt)
+            self.assertEqual(res["recommended_model"], "4 Neon", prompt)
+            self.assertEqual(res["recommended_thinking"], "XHigh", prompt)
+            self.assertNotIn("4 Carbon", res["rendered_nudge"])
+
+        os.environ["AGY_BRIDGE_GUARD_MODE"] = "hybrid"
+        ws_res = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {
+                "conversationId": "conv-web-search-neon",
+                "cwd": str(self.work_dir),
+                "toolCall": {
+                    "id": "ws-1",
+                    "name": "search_web",
+                    "args": {"query": "WebSocket backpressure benchmarks across Linux epoll and io_uring"},
+                },
+            },
+        )
+        self.assertIn("injectSteps", ws_res)
+        ws_msg = ws_res["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn('model="4 Neon", thinking="XHigh"', ws_msg)
+
+        import mcp_server  # noqa: E402
+
+        run_tool = next(t for t in mcp_server.TOOL_DEFINITIONS if t["name"] == "run")
+        run_props = run_tool["inputSchema"]["properties"]
+        self.assertIn("4 Neon", run_props["model"]["description"])
+        self.assertNotIn("4 Carbon", run_props["model"]["description"])
+        self.assertNotIn("4 Carbon", run_props["timeout_seconds"]["description"])
 
 
 if __name__ == "__main__":
