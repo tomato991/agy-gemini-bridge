@@ -706,3 +706,98 @@ def test_w3_prompt_submit_defers_shadow_exempt_and_enforces_log_compress_gates(
     assert "lc-match-rel" in msg
     assert "Root cause: assertion failed in mod.py:12" in msg
     assert "LEAKED_OTHER_SESSION" not in msg
+
+
+def test_w3_fast_checks_zero_failed_override_root_commit_and_excerpt_containment(
+    w3_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, jdir, broot, rt, tmp = w3_env["repo"], w3_env["jobs"], w3_env["bridge_root"], w3_env["rt"], w3_env["tmp"]
+    conv = {"conversationId": "conv-w3-micro", "cwd": str(repo)}
+
+    # 1) "Checks: 3 passed, 0 failed" >4 KiB MUST NOT dispatch log_compress
+    pass_out = "Checks: 3 passed, 0 failed\n" + ("x" * 5000)
+    with _UdsCaptureServer(rt / "zero_fail.sock", rt / "active_epoch.json") as srv:
+        r_ok = agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {
+                **conv,
+                "toolCall": {"id": "frc-0f", "name": "mcp_agy-fast_fast_run_checks", "args": {"checks": ["pytest"]}},
+                "tool_response": {"text": pass_out},
+            },
+        )
+        assert r_ok == {}
+        time.sleep(0.05)
+        assert srv.frames == []
+
+    # 2) override_local_only=True suppresses log_compress even on real failure
+    conv_ov = {"conversationId": "conv-w3-ov-lc", "cwd": str(repo)}
+    agy_guard.evaluate_hook("agy", "PreInvocation", {**conv_ov, "lastUserInput": "local-only skip bridge"})
+    with _UdsCaptureServer(rt / "ov_lc.sock", rt / "active_epoch.json") as srv:
+        r_ov = agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {
+                **conv_ov,
+                "toolCall": {"id": "frc-ov", "name": "mcp_agy-fast_fast_run_checks", "args": {"checks": ["pytest"]}},
+                "tool_response": {"exitCode": 1, "output": "Checks: 1 failed\n" + ("E" * 4700)},
+            },
+        )
+        assert r_ov == {}
+        time.sleep(0.05)
+        assert srv.frames == []
+
+    # 3) Root commit (no HEAD~1) with >=50L + binary file triggers stop_blind_audit from subdir cwd
+    _init_git_repo(repo)
+    sub = repo / "sub"
+    _write_py(sub / "root_mod.py", 70, prefix="rt")
+    (sub / "blob.bin").write_bytes(b"\x00\x01\x02\xff" * 64)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "root commit")
+
+    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "root_stop.sock", rt / "active_epoch.json") as srv:
+        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
+        agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-w3-root-stop", "cwd": str(sub)})
+        asks = [f for f in srv.wait_for(1, timeout=1.5) if f.get("control") == "bridge_ask"]
+        assert len(asks) == 1
+        assert asks[0]["params"]["project"] == str(repo.resolve())
+        assert "sub/root_mod.py" in (asks[0]["params"].get("files") or [])
+        assert "sub/blob.bin" not in (asks[0]["params"].get("files") or [])
+
+    # 4) Relative traversal result_path is blocked; valid result_path body is sanitized
+    outside_f = tmp / "outside_secret.md"
+    outside_f.write_text("# Result: outside\nSHOULD_NOT_LEAK\n", encoding="utf-8")
+    conv_cont = {"conversationId": "conv-w3-cont", "cwd": str(repo)}
+    sh_c = hashlib.sha256(conv_cont["conversationId"].encode("utf-8")).hexdigest()[:16]
+    with _UdsCaptureServer(rt / "cont_lc.sock", rt / "active_epoch.json") as srv:
+        agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {
+                **conv_cont,
+                "toolCall": {"id": "frc-c1", "name": "mcp_agy-fast_fast_run_checks", "args": {"checks": ["pytest"]}},
+                "tool_response": {"exitCode": 1, "output": "Checks: 1 failed\n" + ("C" * 4700)},
+            },
+        )
+        srv.wait_for(1, timeout=1.5)
+    rel_trav = os.path.relpath(outside_f, broot)
+    (jdir / "lc-trav.json").write_text(
+        json.dumps(
+            {
+                "job_id": "lc-trav-1",
+                "source": "log_compress",
+                "status": "done",
+                "project": None,
+                "session_hash": sh_c,
+                "result_path": rel_trav,
+                "result_preview": "# Result: trav\n\nSafe body from /home/alice/secret.py",
+                "created_at_ts": time.time(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    pre_c = agy_guard.evaluate_hook("agy", "PreInvocation", {**conv_cont, "lastUserInput": "status"})
+    msg_c = pre_c["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "SHOULD_NOT_LEAK" not in msg_c
+    assert "[REDACTED_PATH]" in msg_c
+    assert "/home/alice" not in msg_c
