@@ -48,7 +48,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "run_command|read_file|mcp_agy-fast_fast_read_slices|call_mcp_tool|mcp_agy-gemini-bridge_bridge_run|mcp_agy-gemini-bridge_bridge_jobs",
+        "matcher": "run_command|mcp_agy-fast_fast_run_checks|read_file|mcp_agy-fast_fast_read_slices|call_mcp_tool|mcp_agy-gemini-bridge_bridge_run|mcp_agy-gemini-bridge_bridge_jobs",
         "hooks": [
           {
             "type": "command",

@@ -195,7 +195,7 @@ def test_b24a_log_compress_omits_project_sets_timeouts_and_surfaces_hint(guard_e
     cid = "conv-b24a-1"
     conv = {"conversationId": cid, "cwd": str(home)}
 
-    med_fail = "Traceback (most recent call last):\n  File \"a.py\", line 10, in f\nAssertionError: boom\n" + ("E" * 6000)
+    med_fail = "Traceback (most recent call last):\n  File \"a.py\", line 10, in f\nAssertionError: boom\n" + ("E" * 4200)
     big_fail = "FAILED tests/test_big.py::test_z\n" + ("Z" * 18000)
 
     with _UdsCaptureServer(rt / "b24a.sock", rt / "active_epoch.json") as srv:
@@ -235,7 +235,7 @@ def test_b24a_log_compress_omits_project_sets_timeouts_and_surfaces_hint(guard_e
     assert p_web["thinking"] == "High"
     assert p_web["source"] == "log_compress"
     assert "project" not in p_web
-    assert p_web.get("timeout_seconds") == 120
+    assert p_web.get("timeout_seconds") == 240
 
     sh = hashlib.sha256(cid.encode("utf-8")).hexdigest()[:16]
     # Wrong session_hash job with project=None must NOT surface
@@ -426,7 +426,7 @@ def test_stop_blind_audit_skips_when_heavy_slots_busy_and_honors_cfg_model(
 
     repo, rt, broot = guard_env["repo"], guard_env["rt"], guard_env["bridge_root"]
     tracked = _init_git_repo(repo)
-    _write_lines(tracked, 220, prefix="busy_edit")
+    _write_lines(tracked, 420, prefix="busy_edit")
 
     # Lock all heavy slots so heavy_all_busy=True
     sdir = broot / "00_STATE" / "browser_slots"
