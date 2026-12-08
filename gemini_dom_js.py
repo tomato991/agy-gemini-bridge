@@ -347,7 +347,7 @@ PROBE_UPLOAD_STATE_JS = r"""(arg) => {
 
 _AGY_DOM_EXTRAS_JS = r"""
   const THINKING_LINE_RE = /^(?:show|hide)\s+thinking(?:\s*(?:process|steps))?(?:\s*[⌄^▾▴▼▲›»]+)?$/i;
-  const BARE_SENTINEL_RE = /^(?:svg|code|show\s+thinking|hide\s+thinking|thinking|loading)\.?$/i;
+  const BARE_SENTINEL_RE = /^(?:svg|code|gemini\s+said|show\s+thinking|hide\s+thinking|thinking|loading)\.?$/i;
   const CHROME_TAGS = new Set(["script", "style", "button", "uploader-file-preview", "sources-list", "model-response-disclaimers", "tts-control-v2", "message-actions", "model-thoughts", "mat-icon"]);
   const CHROME_CLASSES = ["code-block-decoration", "buttons", "thoughts-container", "thoughts-wrapper", "thinking-toggle", "mat-icon"];
   const MODE_BTN_SELS = ['[data-test-id="bard-mode-menu-button"]', "bard-mode-switcher button", '[data-test-id*="model-selector"] button', 'button[aria-label*="mode" i]', 'button[aria-label*="model" i]'];
@@ -355,6 +355,7 @@ _AGY_DOM_EXTRAS_JS = r"""
   const MODE_PILL_RE = /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i;
   const normalizeLines = (raw) => { if (!raw) return ""; const kept = []; for (const ln of String(raw).replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n")) if (!THINKING_LINE_RE.test(ln.trim())) kept.push(ln.replace(/\s+$/, "")); return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim(); };
   const isBareSentinel = (txt) => { const t = normalizeLines(txt); return !t || BARE_SENTINEL_RE.test(t); };
+  const readStrippedInnerText = (node) => { if (!node) return ""; if (typeof node.matches === "function" && node.matches(".cdk-visually-hidden")) return ""; if (typeof node.querySelector === "function" && node.querySelector(".cdk-visually-hidden") && typeof node.cloneNode === "function") { const cl = node.cloneNode(true); if (cl && typeof cl.querySelectorAll === "function") cl.querySelectorAll(".cdk-visually-hidden").forEach((el) => { if (el.parentNode && el.parentNode.removeChild) el.parentNode.removeChild(el); else if (el.remove) el.remove(); }); return cl.innerText !== undefined ? cl.innerText : (cl.textContent || ""); } return node.innerText !== undefined ? node.innerText : (node.textContent || ""); };
   const isChromeNode = (node) => { if (!node || node.nodeType !== 1 || isExplicitlyHidden(node)) return Boolean(node && node.nodeType === 1); const tag = node.tagName ? node.tagName.toLowerCase() : ""; if (CHROME_TAGS.has(tag) || (node.classList && CHROME_CLASSES.some((c) => node.classList.contains(c)))) return true; const dtid = (node.getAttribute && (node.getAttribute("data-test-id") || "")).toLowerCase(), aria = (node.getAttribute && (node.getAttribute("aria-label") || "")).toLowerCase(); return dtid.includes("thought") || aria === "show thinking" || aria === "hide thinking"; };
   const checkAuth = () => { const u = (location.href || "").toLowerCase(); if (u.includes("accounts.google.com") || u.includes("/servicelogin") || u.includes("/signin") || u.includes("sorry/index")) return "redirect:" + location.href; return document.querySelector('input[type="password"], iframe[src*="recaptcha"], iframe[src*="turnstile"], .g-recaptcha, #captcha-form') ? "auth_gate:" + location.href : ""; };
   const findModeBtn = () => { for (const s of MODE_BTN_SELS) { const el = document.querySelector(s); if (el && isVisibleElement(el)) return el; } return Array.from(document.querySelectorAll("button")).find((b) => isVisibleElement(b) && MODE_PILL_RE.test((b.innerText || "").trim())) || document.querySelector('[data-test-id="bard-mode-menu-button"]'); };
@@ -420,7 +421,7 @@ _AGY_DOM_EXTRAS_JS = r"""
       if (tag === "hr") return "\n---\n\n";
       return Array.from(n.childNodes).map((c) => rBlock(c, d)).join("");
     };
-    let out = normalizeLines(rBlock(root, 0)) || normalizeLines(root.innerText !== undefined ? root.innerText : (root.textContent || ""));
+    let out = normalizeLines(rBlock(root, 0)) || normalizeLines(readStrippedInnerText(root));
     return isBareSentinel(out) ? "" : out;
   };
   const collectAssets = (arg) => {
@@ -431,12 +432,13 @@ _AGY_DOM_EXTRAS_JS = r"""
   };
   const settleCheck = (arg) => {
     const a = arg || {}, minIdx = Number(a.minIndex || a.baselineCount || 0), tid = String(a.taskId || a.tid || ""), nodes = document.querySelectorAll("model-response"), stopActive = isStopActive();
-    const hasSpinner = Array.from(document.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner')).some((sp) => isVisibleElement(sp));
     const activeTurn = findActiveTurn({ selectors: ["model-response"] }), hasTag = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== "no_baseline");
     const latest = hasTag ? nodes[activeTurn.index] : (nodes.length > minIdx ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTag ? activeTurn.index : (nodes.length - 1)) : -1, count = latest ? Math.max(nodes.length, minIdx + 1) : nodes.length;
+    const _spinScope = latest || document.querySelector("chat-window, .conversation-container, infinite-scroller, main") || document;
+    const hasSpinner = Array.from(_spinScope.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner')).some((sp) => !(sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role="navigation"], [role="banner"], .sidenav-with-history-container')) && isVisibleElement(sp));
     let err = false, len = 0, imgCnt = 0, svgCnt = 0, sig = "", unclosedFence = false, hasHeader = false, hasActions = false, cleanText = "";
     if (latest) {
-      cleanText = normalizeLines(latest.innerText !== undefined ? latest.innerText : (latest.textContent || "")); if (BARE_SENTINEL_RE.test(cleanText)) cleanText = "";
+      cleanText = normalizeLines(readStrippedInnerText(latest)); if (BARE_SENTINEL_RE.test(cleanText)) cleanText = "";
       const low = cleanText.toLowerCase(), fm = cleanText.match(/^[ \t]*`{3,}/gm); len = cleanText.length; unclosedFence = Boolean(fm && (fm.length % 2 === 1));
       imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length;
       svgCnt = Array.from(latest.querySelectorAll("svg[viewBox]")).filter((sv) => !sv.closest("button, mat-icon, model-thoughts, .thoughts-container")).length;
