@@ -1077,8 +1077,8 @@ def build_usage_report(
     accts = max(len(gcfg.get("gemini_account_urls") or ()), len(gcfg.get("gemini_account_indices") or ()), len(pc.get("by_account") or ()), 1)
     web_t, loc_t = int(pc.get("web_gemini_tasks") or 0), int(pc.get("local_llm_tasks") or 0)
     web_cap, loc_cap, sw_a = 100.0 * accts * win_h, 600.0 * win_h, auto_trig.get("swarm_adoption") or {}
-    total_slots = max(1, int(gcfg.get("max_parallel_tabs") or 6)) * accts
-    heavy_slots = max(1, min(total_slots, int(gcfg.get("max_heavy_tabs") or 4) * accts))
+    total_slots = max(1, int(gcfg.get("max_parallel_tabs") or 4)) * accts
+    heavy_slots = max(1, min(total_slots, int(gcfg.get("max_heavy_tabs") or 2) * accts))
     fast_slots = max(0, total_slots - heavy_slots)
     win_s = max(1e-6, win_h * 3600.0)
     web_lat_s = float(pc.get("web_gemini_latency_s") or 0.0)

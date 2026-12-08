@@ -754,3 +754,12 @@ def test_part_c_wall_clock_occupancy_lane_split_and_cache_exclusion(
     rep0 = usage_report.build_usage_report(env["bridge_root"], hours=1, usage_json_path=tmp_path / "missing.json")
     assert rep0["utilization"]["web_fast_slots"] == 0
     assert rep0["utilization"]["web_fast_occupancy_pct"] == 0.0
+
+    # Omitted-key fallback in usage_report uses single-account defaults (4 total, 2 heavy, 2 fast)
+    env["guard_cfg"].write_text(json.dumps({"gemini_account_indices": [0]}), encoding="utf-8")
+    for cache_dict in analytics._CACHES.values():
+        cache_dict.clear()
+    rep_def = usage_report.build_usage_report(env["bridge_root"], hours=1, usage_json_path=tmp_path / "missing.json")
+    assert rep_def["utilization"]["web_total_slots"] == 4
+    assert rep_def["utilization"]["web_heavy_slots"] == 2
+    assert rep_def["utilization"]["web_fast_slots"] == 2

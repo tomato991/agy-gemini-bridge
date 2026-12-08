@@ -100,11 +100,11 @@ class QueueAndConfigTests(_IsolatedV290EnvMixin, unittest.TestCase):
 
     def test_defaults_clamping_and_guard_ops_surface(self) -> None:
         cfg = autopilot.load_autopilot_config()
-        self.assertEqual(cfg["max_parallel_tabs"], 6)
+        self.assertEqual(cfg["max_parallel_tabs"], 4)
         self.assertEqual(cfg["max_concurrent_bg_jobs"], 12)
 
         st_default = guard_ops.guard_status(workspace=str(self.ws_dir))
-        self.assertEqual(st_default["max_parallel_tabs"], 6)
+        self.assertEqual(st_default["max_parallel_tabs"], 4)
         self.assertEqual(st_default["max_concurrent_bg_jobs"], 12)
         self.assertEqual(st_default["max_parallel_tabs_source"], "default")
 
@@ -141,23 +141,23 @@ class QueueAndConfigTests(_IsolatedV290EnvMixin, unittest.TestCase):
         slots_dir = self.bridge_root / "00_STATE" / "browser_slots"
         # Read-only probe when nothing exists must not create lock files
         st0 = autopilot.get_browser_slot_pool_status(self.bridge_root)
-        self.assertEqual(st0["max_slots"], 6)
+        self.assertEqual(st0["max_slots"], 4)
         self.assertEqual(st0["busy_slots"], 0)
-        self.assertEqual(st0["free_slots"], 6)
+        self.assertEqual(st0["free_slots"], 4)
         self.assertEqual(st0["busy_slot_ids"], [])
         self.assertFalse(st0["legacy_lock_held"])
         self.assertFalse(st0["all_busy"])
         self.assertFalse(autopilot.are_all_browser_slots_busy(self.bridge_root))
         self.assertFalse(slots_dir.exists())
 
-        # Lock 1 of 6 slots -> all_busy is False, free_slots == 5
+        # Lock 1 of 4 slots -> all_busy is False, free_slots == 3
         slots_dir.mkdir(parents=True, exist_ok=True)
         fd0 = os.open(str(slots_dir / "slot_0.lock"), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(fd0, fcntl.LOCK_EX)
             st1 = autopilot.get_browser_slot_pool_status(self.bridge_root)
             self.assertEqual(st1["busy_slots"], 1)
-            self.assertEqual(st1["free_slots"], 5)
+            self.assertEqual(st1["free_slots"], 3)
             self.assertEqual(st1["busy_slot_ids"], [0])
             self.assertFalse(st1["all_busy"])
             self.assertFalse(autopilot.are_all_browser_slots_busy(self.bridge_root))
@@ -508,14 +508,14 @@ class McpMultiSlotAndDoctorTests(_IsolatedV290EnvMixin, unittest.TestCase):
 
         guard_chk = rep["checks_by_id"]["guard_config"]
         browser_chk = rep["checks_by_id"]["browser_channels"]
-        self.assertIn("parallel_tabs=6 (busy=1/6, heavy=0/4)", guard_chk["detail"])
+        self.assertIn("parallel_tabs=4 (busy=1/4, heavy=0/2)", guard_chk["detail"])
         self.assertIn("max_bg_jobs=12", guard_chk["detail"])
-        self.assertIn("parallel_tabs=6 (busy=1/6, heavy=0/4)", browser_chk["detail"])
-        self.assertEqual(guard_chk["data"]["max_parallel_tabs"], 6)
+        self.assertIn("parallel_tabs=4 (busy=1/4, heavy=0/2)", browser_chk["detail"])
+        self.assertEqual(guard_chk["data"]["max_parallel_tabs"], 4)
         self.assertEqual(guard_chk["data"]["max_concurrent_bg_jobs"], 12)
 
         human = dx_ops.format_doctor_human_summary(rep)
-        self.assertIn("parallel_tabs=6 (busy=1/6, heavy=0/4)", human)
+        self.assertIn("parallel_tabs=4 (busy=1/4, heavy=0/2)", human)
         self.assertIn("max_bg_jobs=12", human)
 
 

@@ -410,7 +410,7 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
             base_budget = _env_num("AGY_BRIDGE_MCP_SYNC_BUDGET_S", _env_num("AGY_BRIDGE_SYNC_BUDGET_S", 120.0, 0.01), 0.01)
             eff_budget = base_budget
             if not raw_ovr:
-                h_busy, h_max = 0, int(p["cfg"].get("max_heavy_tabs") or 4)
+                h_busy, h_max = 0, int(p["cfg"].get("max_heavy_tabs") or 2)
                 with contextlib.suppress(Exception):
                     if callable(sfn := getattr(autopilot, "get_browser_slot_pool_status", None)):
                         sst = sfn(bridge_root=b_root, max_slots=p["cfg"].get("max_parallel_tabs"), max_heavy_slots=h_max)

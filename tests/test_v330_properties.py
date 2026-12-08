@@ -1199,7 +1199,7 @@ def test_inv1_b5_relay_daemon_framing_and_grace(monkeypatch: pytest.MonkeyPatch)
     for k in ("AGY_BRIDGE_MAX_PARALLEL_TABS",):
         monkeypatch.delenv(k, raising=False)
     with mock.patch.object(_bridge_util, "load_guard_config_normalized", return_value=_bridge_util._GUARD_DEFAULTS):
-        assert web_relay.resolve_max_parallel_tabs() == 6
+        assert web_relay.resolve_max_parallel_tabs() == 4
 
     # Adaptive mid-stream grace
     tr = web_relay.StreamSettleTracker(baseline_count=0)
