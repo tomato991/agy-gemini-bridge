@@ -339,35 +339,36 @@ def test_p1_preemption_pacing_and_zero_cold_storm(tmp_path: Path, monkeypatch: p
     assert spawn_log[0]["thinking"] == "High"
     assert spawn_log[0]["caller_kind"] == "swarm_sidecar"
 
-    # Tick at t0 + 4.0s: P1 pacing (<8s) blocks second P1, AND P1 queued blocks P2.
+    # Tick at t0 + 4.0s: P1 Web pacing (<25s) blocks second P1, AND P1 queued blocks P2.
     r2 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 4.0)
     assert r2["dispatched"] is None
-    assert r2["governor"]["next_p1_in_s"] == pytest.approx(4.0, abs=0.05)
+    assert r2["governor"]["next_p1_in_s"] == pytest.approx(21.0, abs=0.05)
+    assert "next_p1_local_in_s" in r2["governor"]
 
-    # Mark first P1 job done and tick at t0 + 9.0s (>=8s pacing): second P1 dispatches, P2 still waits.
+    # Mark first P1 job done and tick at t0 + 26.0s (>=25s Web pacing): second P1 dispatches, P2 still waits.
     store[r1["dispatched"]["job_id"]]["status"] = "done"
     store[r1["dispatched"]["job_id"]]["result_text"] = "Audit findings: clean."
-    r3 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 9.0)
+    r3 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 26.0)
     assert r3["dispatched"] is not None
     assert r3["dispatched"]["priority"] == "P1"
     assert r3["dispatched"]["kind"] == "audit"
     assert r3["p1_queued"] == 0
 
     # While second P1 is still running (p1_inflight == 1), P2 must NOT dispatch.
-    r4 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 18.0)
+    r4 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 52.0)
     assert r4["dispatched"] is None
     assert r4["skipped_reason"] == "p1_preempts_p2"
 
     # Once second P1 finishes and p0_active == 0, P2 dispatches.
     store[r3["dispatched"]["job_id"]]["status"] = "done"
     store[r3["dispatched"]["job_id"]]["result_text"] = "Audit 2 clean."
-    r5 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 19.0)
+    r5 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 53.0)
     assert r5["dispatched"] is not None
     assert r5["dispatched"]["priority"] == "P2"
     assert r5["dispatched"]["kind"] == "digest"
     assert r5["dispatched"]["source"] == "swarm_sidecar_digest"
 
-    # Add another >250L hot file; verify P2 pacing (>= 20s since last_p2_at = t0 + 19.0).
+    # Add another >250L hot file; verify P2 pacing (>= 30s since last_p2_at = t0 + 53.0).
     hot2 = hot_repo / "big_two.py"
     hot2.write_text("\n".join(f"def other_{i}():\n    return {i}" for i in range(140)) + "\n", encoding="utf-8")
     with tx.open("a", encoding="utf-8") as fh:
@@ -383,11 +384,11 @@ def test_p1_preemption_pacing_and_zero_cold_storm(tmp_path: Path, monkeypatch: p
     store[r5["dispatched"]["job_id"]]["status"] = "done"
     store[r5["dispatched"]["job_id"]]["result_text"] = "# Digest big_module.py\nSymbols: fn_0..fn_139"
 
-    r6 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 30.0)
+    r6 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 68.0)
     assert r6["dispatched"] is None
     assert r6["skipped_reason"] == "p2_pacing"
 
-    r7 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 40.0)
+    r7 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 84.0)
     assert r7["dispatched"] is not None
     assert r7["dispatched"]["priority"] == "P2"
 
@@ -427,6 +428,7 @@ def test_producer1_diff_ranking_redaction_cooldown_postcommit_and_harvest(tmp_pa
     call0 = spawn_log[0]
     assert call0["files"][0] == "src/core.py"
     assert ".env" not in call0["files"]
+    assert call0["diff"] is True
     assert "sk-test1234567890abcdef123456" not in call0["prompt"]
     assert "[REDACTED_API_KEY]" in call0["prompt"]
 
@@ -462,6 +464,7 @@ def test_producer1_diff_ranking_redaction_cooldown_postcommit_and_harvest(tmp_pa
     r_pc = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 620.0)
     assert r_pc["dispatched"] is not None
     assert r_pc["dispatched"]["kind"] == "audit"
+    assert spawn_log[-1]["diff"] is False
 
     status = swarm_sidecar.get_sidecar_status(b_root)
     assert status["recent_audits_count"] == 1
@@ -517,12 +520,16 @@ def test_producer2_transcript_tailer_truncation_step_output_and_coordinator_skip
 
     # Append non-failing exit 0 command: offset advances without triggering.
     with worker_tx.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"type": "GENERIC", "content": "Command exited with code 0\n" + ("ok\n" * 2000)}) + "\n")
+        fh.write(json.dumps({"type": "GENERIC", "content": "Command exited with code 0\n" + ("ok\n" * 4000)}) + "\n")
     r2 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 2.0)
     assert r2["dispatched"] is None
 
-    # Truncate transcript file (< previous offset) and write a huge >4500c failure -> resets offset and routes to Web!
-    huge_fail = "[FAIL (exit 2)]\n" + ("Z" * 5000)
+    # Truncate transcript file (< previous offset) and write a massive >6000c compacted failure -> resets offset and routes to Web!
+    huge_fail = "[FAIL (exit 2)]\n" + "\n".join(
+        f"FAILED tests/test_mod_{i}.py::test_case_{i} - AssertionError: mismatch {i} != {i + 1}"
+        for i in range(110)
+    )
+    assert len(huge_fail) > 6500
     worker_tx.write_text(
         json.dumps({"type": "SYSTEM_MESSAGE", "content": "<swarm_worker>w</swarm_worker>"}) + "\n"
         + json.dumps({"type": "GENERIC", "content": huge_fail}) + "\n",

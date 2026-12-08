@@ -16,8 +16,10 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+import log_compactor
 from _bridge_util import (
     _atomic_write_json,
+    _atomic_write_text,
     _ensure_secure_dir,
     _env_flag,
     _home_dir,
@@ -49,11 +51,21 @@ WORKTREE_COOLDOWN_S = 300.0
 RECENT_SESSION_MAX_AGE_S = 1800.0
 RECENT_COMMIT_MAX_AGE_S = 900.0
 MAX_DIFF_BYTES = 32768
+MAX_STAGED_DIFF_BYTES = 49152
+MAX_INLINE_DIFF_BYTES = 10240
+MAX_AUDIT_PROMPT_CHARS = 12000
+STAGED_DIFF_MAX_FILES = 30
 MAX_TRANSCRIPTS_SCAN = 16
 MAX_TRANSCRIPT_READ_BYTES = 524288
 MAX_STEP_OUTPUT_BYTES = 24576
 LOG_COMPRESS_MIN_BYTES = 4096
-LOG_LOCAL_MAX_CHARS = 4500
+LOG_OFFLINE_MAX_CHARS = 1500
+LOG_LOCAL_MAX_CHARS = 6000
+LOG_COMPACT_MAX_CHARS = 12000
+WEB_LOG_CONV_COOLDOWN_S = 180.0
+P1_WEB_MIN_PACE_S = 25.0
+P1_LOCAL_MIN_PACE_S = 5.0
+P2_WEB_MIN_PACE_S = 30.0
 HOT_FILE_MIN_LINES = 250
 HOT_FILE_MIN_READS = 2
 HOT_FILE_MAX_BYTES = 2097152
@@ -139,12 +151,14 @@ def _default_state() -> Dict[str, Any]:
         "running": False,
         "last_tick_at": None,
         "last_p1_at": None,
+        "last_p1_local_at": None,
         "last_p2_at": None,
         "governor": {},
-        "counts": {"p1_audit": 0, "p1_log": 0, "p2_digest": 0, "skipped": 0},
+        "counts": {"p1_audit": 0, "p1_log": 0, "p1_log_offline": 0, "p2_digest": 0, "skipped": 0},
         "transcript_offsets": {},
         "worktree_hashes": {},
         "log_hashes": {},
+        "web_log_conv_ts": {},
         "hot_reads": {},
         "active_jobs": {},
         "queue": [],
@@ -155,7 +169,7 @@ def _normalize_state(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     st = _default_state()
     if not isinstance(raw, Mapping):
         return st
-    for key in ("updated_at", "last_tick_at", "last_p1_at", "last_p2_at"):
+    for key in ("updated_at", "last_tick_at", "last_p1_at", "last_p1_local_at", "last_p2_at"):
         if key in raw:
             st[key] = raw[key]
     st["running"] = bool(raw.get("running", False))
@@ -163,9 +177,9 @@ def _normalize_state(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
         st["governor"] = dict(raw["governor"])
     raw_counts = raw.get("counts")
     if isinstance(raw_counts, Mapping):
-        for ck in ("p1_audit", "p1_log", "p2_digest", "skipped"):
+        for ck in ("p1_audit", "p1_log", "p1_log_offline", "p2_digest", "skipped"):
             st["counts"][ck] = max(0, int(raw_counts.get(ck) or 0))
-    for dk in ("transcript_offsets", "worktree_hashes", "log_hashes", "hot_reads", "active_jobs"):
+    for dk in ("transcript_offsets", "worktree_hashes", "log_hashes", "web_log_conv_ts", "hot_reads", "active_jobs"):
         if isinstance(raw.get(dk), Mapping):
             st[dk] = dict(raw[dk])
     if isinstance(raw.get("queue"), list):
@@ -267,7 +281,7 @@ def get_sidecar_status(bridge_root: Optional[Path] = None) -> Dict[str, Any]:
         "state_path": str(sdir / "state.json"),
         "last_tick_at": _opt_float(st.get("last_tick_at")),
         "governor": dict(st.get("governor") or {}),
-        "counts": dict(st.get("counts") or {"p1_audit": 0, "p1_log": 0, "p2_digest": 0, "skipped": 0}),
+        "counts": dict(st.get("counts") or {"p1_audit": 0, "p1_log": 0, "p1_log_offline": 0, "p2_digest": 0, "skipped": 0}),
         "recent_audits_count": _count_meta_files(sdir / "audits"),
         "recent_logs_count": _count_meta_files(sdir / "logs"),
     }
@@ -330,11 +344,16 @@ def evaluate_governor(
     st = _normalize_state(state) if state is not None else _load_state(b_root)
 
     pace_base = float(eff_cfg.get("launch_pace_seconds") or 3.0)
-    p1_pace = max(8.0, pace_base)
-    p2_pace = max(20.0, pace_base * 2.0)
+    p1_pace = max(P1_WEB_MIN_PACE_S, pace_base * 5.0)
+    p1_local_pace = P1_LOCAL_MIN_PACE_S
+    p2_pace = max(P2_WEB_MIN_PACE_S, pace_base * 2.0)
     last_p1 = _opt_float(st.get("last_p1_at"))
+    last_p1_local = _opt_float(st.get("last_p1_local_at"))
     last_p2 = _opt_float(st.get("last_p2_at"))
     next_p1_in_s = 0.0 if last_p1 is None else round(max(0.0, p1_pace - max(0.0, eff_now - last_p1)), 3)
+    next_p1_local_in_s = (
+        0.0 if last_p1_local is None else round(max(0.0, p1_local_pace - max(0.0, eff_now - last_p1_local)), 3)
+    )
     next_p2_in_s = 0.0 if last_p2 is None else round(max(0.0, p2_pace - max(0.0, eff_now - last_p2)), 3)
 
     max_tabs = resolve_max_parallel_tabs(cfg=eff_cfg, env=os.environ)
@@ -387,6 +406,7 @@ def evaluate_governor(
             "p0_active": int(p0_active),
             "sidecar_active": int(sidecar_web_active),
             "next_p1_in_s": float(next_p1_in_s),
+            "next_p1_local_in_s": float(next_p1_local_in_s),
             "next_p2_in_s": float(next_p2_in_s),
         }
 
@@ -466,13 +486,13 @@ def evaluate_governor(
     return _result(True, "ok", local_allowed, local_reason)
 
 
-def _prune_archive_dir(adir: Path, max_entries: int = ARCHIVE_MAX_ENTRIES) -> None:
+def _prune_archive_dir(adir: Path, max_entries: int = ARCHIVE_MAX_ENTRIES, *, ext: str = ".meta.json") -> None:
     if not adir.is_dir():
         return
     entries: List[Tuple[float, Path]] = []
     with contextlib.suppress(OSError), os.scandir(adir) as it:
         for ent in it:
-            if ent.name.endswith(".meta.json") and not ent.name.startswith("."):
+            if ent.name.endswith(ext) and not ent.name.startswith("."):
                 with contextlib.suppress(OSError):
                     entries.append((ent.stat().st_mtime, Path(ent.path)))
     if len(entries) <= max_entries:
@@ -481,6 +501,11 @@ def _prune_archive_dir(adir: Path, max_entries: int = ARCHIVE_MAX_ENTRIES) -> No
     for _, old_p in entries[: len(entries) - max_entries]:
         with contextlib.suppress(OSError):
             old_p.unlink()
+        if ext == ".meta.json":
+            sib_md = old_p.with_name(old_p.name[: -len(ext)] + ".md")
+            with contextlib.suppress(OSError):
+                if sib_md.is_file():
+                    sib_md.unlink()
 
 
 def _extract_result_summary(job: Mapping[str, Any], max_chars: int = 800) -> str:
@@ -679,6 +704,62 @@ def _parse_worktree_porcelain(stdout: str) -> List[str]:
     return out
 
 
+def _is_verified_git_worktree(cand_path: str) -> Optional[str]:
+    if not cand_path or not os.path.isdir(cand_path):
+        return None
+    real_cand = os.path.realpath(cand_path)
+    top = _run_git(real_cand, ["rev-parse", "--show-toplevel"], timeout=1.0)
+    if top.returncode != 0 or not top.stdout.strip():
+        return None
+    if os.path.realpath(top.stdout.strip()) != real_cand:
+        return None
+    return real_cand
+
+
+def _parse_active_sessions_worktrees(md_path: Path, base_dir: Path) -> List[str]:
+    if not md_path.is_file():
+        return []
+    raw = ""
+    with contextlib.suppress(OSError), open(md_path, "rb") as fh:
+        raw = fh.read(262144).decode("utf-8", errors="replace")
+    if not raw:
+        return []
+    cands: List[str] = []
+    saw_active = False
+    in_active = False
+    for raw_ln in raw.splitlines():
+        ln = raw_ln.strip()
+        low = ln.lower()
+        if low.startswith("## "):
+            if low == "## active":
+                saw_active = True
+                in_active = True
+            elif in_active:
+                break
+            continue
+        if saw_active and not in_active:
+            continue
+        if not ln.startswith("|"):
+            continue
+        if re.match(r"^\|\s*:?-{2,}", ln):
+            continue
+        tokens: List[str] = []
+        for span in re.findall(r"`([^`]+)`", ln):
+            tokens.extend(part.strip() for part in span.split("<br>") if part.strip())
+        if not tokens:
+            for cell in ln.split("|")[1:-1]:
+                tokens.extend(part.strip() for part in cell.split("<br>") if part.strip())
+        for tok in tokens:
+            if tok == "-" or ("/" not in tok and "\\" not in tok and not tok.startswith(".")):
+                continue
+            p = Path(tok)
+            if not p.is_absolute():
+                p = base_dir / p
+            if p.is_dir():
+                cands.append(str(p))
+    return cands
+
+
 def _discover_active_worktrees(eff_now: float) -> List[str]:
     sdir = _sessions_dir()
     seed_cwds: List[Tuple[float, str]] = []
@@ -701,26 +782,71 @@ def _discover_active_worktrees(eff_now: float) -> List[str]:
 
     discovered: List[str] = []
     seen: set = set()
+    checked_roots: set = set()
+
+    def _add_verified(raw_wt: str, *, preverified: bool = False) -> bool:
+        if len(discovered) >= MAX_WORKTREES_SCAN:
+            return False
+        real_wt = os.path.realpath(raw_wt) if (preverified and os.path.isdir(raw_wt)) else _is_verified_git_worktree(raw_wt)
+        if real_wt and real_wt not in seen:
+            seen.add(real_wt)
+            discovered.append(real_wt)
+            return True
+        return False
+
+    def _scan_root_extras(root_dir: str) -> None:
+        if len(discovered) >= MAX_WORKTREES_SCAN or not os.path.isdir(root_dir):
+            return
+        real_root = os.path.realpath(root_dir)
+        if real_root in checked_roots:
+            return
+        checked_roots.add(real_root)
+        wt_sub = Path(real_root) / ".worktrees"
+        if wt_sub.is_dir():
+            sub_ents: List[Tuple[float, str]] = []
+            with contextlib.suppress(OSError), os.scandir(wt_sub) as it:
+                for ent in it:
+                    if not ent.name.startswith(".") and ent.is_dir(follow_symlinks=False):
+                        with contextlib.suppress(OSError):
+                            sub_ents.append((ent.stat().st_mtime, ent.path))
+            sub_ents.sort(key=lambda item: item[0], reverse=True)
+            for _, sub_p in sub_ents:
+                _add_verified(sub_p)
+                if len(discovered) >= MAX_WORKTREES_SCAN:
+                    return
+        as_md = Path(real_root) / "ACTIVE_SESSIONS.md"
+        for cand in _parse_active_sessions_worktrees(as_md, Path(real_root)):
+            _add_verified(cand)
+            if len(discovered) >= MAX_WORKTREES_SCAN:
+                return
+
     for _, cwd in seed_cwds:
         if len(discovered) >= MAX_WORKTREES_SCAN:
             break
-        wt_cands: List[str] = []
+        porcelain_wts: List[str] = []
         proc = _run_git(cwd, ["worktree", "list", "--porcelain"], timeout=1.5)
         if proc.returncode == 0 and proc.stdout:
-            wt_cands.extend(_parse_worktree_porcelain(proc.stdout))
+            porcelain_wts.extend(_parse_worktree_porcelain(proc.stdout))
         else:
             top = _run_git(cwd, ["rev-parse", "--show-toplevel"], timeout=1.0)
             if top.returncode == 0 and top.stdout.strip():
-                wt_cands.append(top.stdout.strip())
-        for raw_wt in wt_cands:
-            if not os.path.isdir(raw_wt):
-                continue
-            real_wt = os.path.realpath(raw_wt)
-            if real_wt not in seen:
-                seen.add(real_wt)
-                discovered.append(real_wt)
-                if len(discovered) >= MAX_WORKTREES_SCAN:
-                    break
+                porcelain_wts.append(top.stdout.strip())
+        for raw_wt in porcelain_wts:
+            _add_verified(raw_wt, preverified=True)
+            if len(discovered) >= MAX_WORKTREES_SCAN:
+                break
+        for root_cand in (cwd, *(porcelain_wts[:1])):
+            _scan_root_extras(root_cand)
+            if len(discovered) >= MAX_WORKTREES_SCAN:
+                break
+
+    ov_as = str(os.environ.get("AGY_ACTIVE_SESSIONS_PATH") or "").strip()
+    if ov_as and len(discovered) < MAX_WORKTREES_SCAN:
+        as_p = Path(ov_as).expanduser().resolve()
+        for cand in _parse_active_sessions_worktrees(as_p, as_p.parent):
+            _add_verified(cand)
+            if len(discovered) >= MAX_WORKTREES_SCAN:
+                break
     return discovered
 
 
@@ -793,6 +919,9 @@ def _resolve_git_common_dir(wt_real: str) -> str:
 def _produce_worktree_audits(
     state: Dict[str, Any],
     eff_now: float,
+    *,
+    bridge_root: Optional[Path] = None,
+    dry_run: bool = False,
 ) -> List[Dict[str, Any]]:
     items: List[Dict[str, Any]] = []
     wt_hashes = state.get("worktree_hashes") if isinstance(state.get("worktree_hashes"), dict) else {}
@@ -848,11 +977,11 @@ def _produce_worktree_audits(
 
         if is_post_commit:
             dcmd = ["show", "--format=", "HEAD", "--", *scoped] if use_show else ["diff", "HEAD~1", "HEAD", "--", *scoped]
-            diff_txt = _git_bounded_stdout(wt_real, dcmd, max_bytes=MAX_DIFF_BYTES, timeout_s=2.0)
+            diff_txt = _git_bounded_stdout(wt_real, dcmd, max_bytes=MAX_STAGED_DIFF_BYTES, timeout_s=2.0)
             diff_sha = head_sha
         else:
             dcmd = [*diff_cmd_base, "--", *scoped]
-            diff_txt = _git_bounded_stdout(wt_real, dcmd, max_bytes=MAX_DIFF_BYTES, timeout_s=2.0)
+            diff_txt = _git_bounded_stdout(wt_real, dcmd, max_bytes=MAX_STAGED_DIFF_BYTES, timeout_s=2.0)
             diff_sha = hashlib.sha256(f"{r_num.stdout}\n{diff_txt}".encode("utf-8", errors="ignore")).hexdigest()
 
         if not diff_txt.strip():
@@ -861,13 +990,46 @@ def _produce_worktree_audits(
             continue
 
         safe_diff = san.redact_text(diff_txt)[0] if (san is not None and hasattr(san, "redact_text")) else diff_txt
+        safe_diff_bytes = len(safe_diff.encode("utf-8", errors="ignore"))
+        staged_note = ""
+        if safe_diff_bytes > MAX_INLINE_DIFF_BYTES:
+            slug = _safe_slug(Path(wt_real).name, "repo")
+            staged_name = f"{slug}_{diff_sha[:12]}.diff"
+            if bridge_root is not None and not dry_run:
+                staged_dir = _state_dir(bridge_root) / "staged_diffs"
+                _ensure_secure_dir(staged_dir)
+                _atomic_write_text(
+                    staged_dir / staged_name,
+                    safe_diff,
+                    mode=0o600,
+                    dir_mode=0o700,
+                    fsync=False,
+                )
+                _prune_archive_dir(staged_dir, STAGED_DIFF_MAX_FILES, ext=".diff")
+            inline_diff = trim_text_at_line_boundary(
+                safe_diff,
+                MAX_INLINE_DIFF_BYTES,
+                marker="\n... [inline diff truncated at 10KiB] ...",
+            )
+            staged_note = f"Staged full diff ({safe_diff_bytes}B): staged_diffs/{staged_name}\n"
+        else:
+            inline_diff = safe_diff
+
         common_dir = _resolve_git_common_dir(wt_real)
         label = f"commit {head_sha[:12]}" if is_post_commit else "uncommitted diff"
         prompt = (
             f"Blind-audit {label} ({changed} changed lines) for correctness regressions, "
             f"edge cases, concurrency hazards, and missing tests.\n"
-            f"Ranked files: {', '.join(scoped[:8])}\n\n```diff\n{safe_diff}\n```"
+            f"Ranked files: {', '.join(scoped[:8])}\n"
+            f"{staged_note}\n"
+            f"```diff\n{inline_diff}\n```"
         )
+        if len(prompt) > MAX_AUDIT_PROMPT_CHARS:
+            prompt = trim_text_at_line_boundary(
+                prompt,
+                MAX_AUDIT_PROMPT_CHARS,
+                marker="\n... [prompt truncated] ...\n```",
+            )
         items.append(
             {
                 "priority": 1,
@@ -877,6 +1039,8 @@ def _produce_worktree_audits(
                 "git_common_dir": common_dir,
                 "diff_sha": diff_sha,
                 "files": existing_ranked[:8],
+                "is_post_commit": is_post_commit,
+                "pass_diff": not is_post_commit,
                 "prompt": prompt,
                 "title": f"Sidecar Blind-Audit: {Path(wt_real).name}",
                 "created_at_ts": eff_now,
@@ -926,11 +1090,90 @@ def _read_step_output(conv_dir: Path, step_index: Any) -> str:
     return ""
 
 
+def _record_bounded_ts(ts_map: Dict[str, Any], key: str, ts_val: float, max_entries: int = 256) -> None:
+    if not key:
+        return
+    ts_map[key] = ts_val
+    if len(ts_map) > max_entries:
+        oldest = sorted(ts_map.items(), key=lambda kv: float(kv[1] or 0.0))[: len(ts_map) - max_entries]
+        for ok_k, _ in oldest:
+            ts_map.pop(ok_k, None)
+
+
+def _web_log_cooldown_ok(web_conv_ts: Mapping[str, Any], conv_id: str, eff_now: float) -> bool:
+    if not conv_id:
+        return True
+    last_ts = _opt_float(web_conv_ts.get(conv_id))
+    if last_ts is None:
+        return True
+    delta = eff_now - last_ts
+    return delta >= WEB_LOG_CONV_COOLDOWN_S or delta < 0.0
+
+
+def _archive_offline_log(
+    b_root: Optional[Path],
+    state: Dict[str, Any],
+    *,
+    conv_id: str,
+    osha: str,
+    summary: str,
+    framework: str,
+    orig_chars: int,
+    comp_chars: int,
+    eff_now: float,
+    dry_run: bool,
+) -> str:
+    slug = _safe_slug(conv_id[:16] if conv_id else "worker", "worker", 16)
+    rec_id = f"{slug}_{osha[:12]}"
+    if dry_run or b_root is None:
+        return rec_id
+
+    ldir = _state_dir(b_root) / "logs"
+    _ensure_secure_dir(ldir)
+    md_path = ldir / f"{rec_id}.md"
+    md_body = (
+        "# Offline Compacted Log Summary\n\n"
+        f"- Framework: {framework}\n"
+        f"- Conversation: {conv_id}\n"
+        f"- Original chars: {orig_chars}\n"
+        f"- Compacted chars: {comp_chars}\n\n"
+        f"```text\n{summary}\n```\n"
+    )
+    _atomic_write_text(md_path, md_body, mode=0o600, dir_mode=0o700, fsync=False)
+    _atomic_write_json(
+        ldir / f"{rec_id}.meta.json",
+        {
+            "id": rec_id,
+            "job_id": "offline-compact",
+            "conv_id": conv_id,
+            "output_sha": osha,
+            "result_path": str(md_path),
+            "summary": trim_text_at_line_boundary(summary, 800).rstrip(),
+            "framework": framework,
+            "compacted_offline": True,
+            "created_at": _utc_now_iso(),
+            "created_at_ts": eff_now,
+        },
+        mode=0o600,
+        dir_mode=0o700,
+        fsync=False,
+    )
+    _prune_archive_dir(ldir, ARCHIVE_MAX_ENTRIES)
+    lh_map = state.setdefault("log_hashes", {})
+    _record_bounded_ts(lh_map, osha, eff_now, max_entries=256)
+    counts = state.setdefault("counts", {})
+    counts["p1_log_offline"] = int(counts.get("p1_log_offline") or 0) + 1
+    return rec_id
+
+
 def _scan_transcripts(
     state: Dict[str, Any],
     eff_now: float,
     *,
     dry_run: bool = False,
+    bridge_root: Optional[Path] = None,
+    gov: Optional[Mapping[str, Any]] = None,
+    offline_out: Optional[List[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     bdir = _brain_dir()
     if not bdir.is_dir():
@@ -1043,6 +1286,12 @@ def _scan_transcripts(
                 pending_logs.append((log_text, conv_id))
 
         is_coordinator = has_swarm_tool and not has_worker_hdr
+        web_conv_ts = state.get("web_log_conv_ts") if isinstance(state.get("web_log_conv_ts"), Mapping) else {}
+        queued_web_cids: set = {
+            str(it.get("conv_id") or "")
+            for it in (state.get("queue") or ())
+            if isinstance(it, Mapping) and it.get("kind") == "log" and not it.get("prefer_local")
+        }
         if not is_coordinator:
             for log_text, cid in pending_logs:
                 osha = hashlib.sha256(log_text.encode("utf-8", errors="replace")).hexdigest()
@@ -1050,23 +1299,80 @@ def _scan_transcripts(
                     continue
                 seen_log_shas.add(osha)
                 safe_log = san.redact_text(log_text)[0] if (san is not None and hasattr(san, "redact_text")) else log_text
-                log_items.append(
-                    {
-                        "priority": 1,
-                        "kind": "log",
-                        "dedupe_key": f"log:{osha}",
-                        "conv_id": cid,
-                        "output_sha": osha,
-                        "log_chars": len(safe_log),
-                        "prefer_local": len(safe_log) <= LOG_LOCAL_MAX_CHARS,
-                        "prompt": (
-                            f"Compress this failing command log ({len(safe_log)} chars) into root cause, "
-                            f"failing file/line symbols, and minimal fix hypothesis.\n\n```text\n{safe_log}\n```"
-                        ),
-                        "title": f"Sidecar Log Compress: {cid[:12]}",
-                        "created_at_ts": eff_now,
-                    }
-                )
+                comp = log_compactor.compact_command_output(safe_log, exit_code=1, max_chars=LOG_COMPACT_MAX_CHARS)
+                comp_summary = str(comp.get("summary") or "")
+                comp_chars = int(comp.get("compacted_chars") or len(comp_summary))
+                comp_fw = str(comp.get("framework") or "generic")
+                orig_chars = int(comp.get("original_chars") or len(safe_log))
+
+                route_local = LOG_OFFLINE_MAX_CHARS < comp_chars <= LOG_LOCAL_MAX_CHARS
+                route_web = comp_chars > LOG_LOCAL_MAX_CHARS
+                local_ok = True if gov is None else bool(gov.get("local_allowed"))
+                web_ok = True if gov is None else bool(gov.get("web_allowed"))
+
+                if route_local and local_ok:
+                    log_items.append(
+                        {
+                            "priority": 1,
+                            "kind": "log",
+                            "dedupe_key": f"log:{osha}",
+                            "conv_id": cid,
+                            "output_sha": osha,
+                            "log_chars": comp_chars,
+                            "framework": comp_fw,
+                            "prefer_local": True,
+                            "local_only": True,
+                            "prompt": (
+                                f"Compress this failing {comp_fw} command log ({comp_chars} chars, compacted from {orig_chars}) "
+                                f"into root cause, failing file/line symbols, and minimal fix hypothesis.\n\n"
+                                f"```text\n{comp_summary}\n```"
+                            ),
+                            "title": f"Sidecar Log Compress: {cid[:12]}",
+                            "created_at_ts": eff_now,
+                        }
+                    )
+                elif route_web and web_ok and cid not in queued_web_cids and _web_log_cooldown_ok(web_conv_ts, cid, eff_now):
+                    queued_web_cids.add(cid)
+                    web_excerpt = (
+                        trim_text_at_line_boundary(comp_summary, 10000)
+                        if len(comp_summary) > 10000
+                        else comp_summary
+                    )
+                    log_items.append(
+                        {
+                            "priority": 1,
+                            "kind": "log",
+                            "dedupe_key": f"log:{osha}",
+                            "conv_id": cid,
+                            "output_sha": osha,
+                            "log_chars": len(web_excerpt),
+                            "framework": comp_fw,
+                            "prefer_local": False,
+                            "local_only": False,
+                            "prompt": (
+                                f"Compress this massive failing {comp_fw} log ({len(web_excerpt)} chars, compacted from {orig_chars}) "
+                                f"into root cause, failing file/line symbols, and minimal fix hypothesis.\n\n"
+                                f"```text\n{web_excerpt}\n```"
+                            ),
+                            "title": f"Sidecar Log Compress: {cid[:12]}",
+                            "created_at_ts": eff_now,
+                        }
+                    )
+                else:
+                    rec_id = _archive_offline_log(
+                        bridge_root,
+                        state,
+                        conv_id=cid,
+                        osha=osha,
+                        summary=comp_summary,
+                        framework=comp_fw,
+                        orig_chars=orig_chars,
+                        comp_chars=comp_chars,
+                        eff_now=eff_now,
+                        dry_run=dry_run,
+                    )
+                    if offline_out is not None:
+                        offline_out.append(rec_id)
 
         new_offsets[conv_id] = {
             "inode": int(fst.st_ino),
@@ -1241,7 +1547,7 @@ def _dispatch_sidecar_job(
         mode=mode,
         project=item.get("worktree") or item.get("project"),
         files=list(item.get("files") or ()) or None,
-        diff=False,
+        diff=bool(item.get("pass_diff", False)),
         source=source,
         bridge_root=str(b_root),
         reuse_existing=True,
@@ -1286,6 +1592,8 @@ def _can_dispatch_item(
     *,
     p1_inflight: int,
     p1_queued: int,
+    web_log_conv_ts: Optional[Mapping[str, Any]] = None,
+    eff_now: Optional[float] = None,
 ) -> Tuple[bool, bool, str]:
     """Return (allowed, use_local, reason) for a queued sidecar item."""
     prio = int(item.get("priority") or 2)
@@ -1293,7 +1601,15 @@ def _can_dispatch_item(
     if prio == 1:
         if kind == "log" and bool(item.get("prefer_local")):
             if gov.get("local_allowed"):
+                if float(gov.get("next_p1_local_in_s") or 0.0) > 0.0:
+                    return False, False, "p1_local_pacing"
                 return True, True, "local_allowed"
+            if bool(item.get("local_only")):
+                return False, False, str(gov.get("local_reason") or "local_llm_unhealthy")
+        if kind == "log" and web_log_conv_ts is not None and eff_now is not None:
+            cid = str(item.get("conv_id") or "")
+            if not _web_log_cooldown_ok(web_log_conv_ts, cid, eff_now):
+                return False, False, "web_log_conv_cooldown"
         if not gov.get("web_allowed"):
             return False, False, str(gov.get("web_reason") or "web_paused")
         if float(gov.get("next_p1_in_s") or 0.0) > 0.0:
@@ -1325,8 +1641,16 @@ def _run_once_unlocked(
     harvested = _harvest_active_jobs(b_root, state, eff_now, dry_run=dry_run)
     gov = evaluate_governor(b_root, eff_cfg, now=eff_now, state=state)
 
-    p1_audits = _produce_worktree_audits(state, eff_now)
-    p1_logs, hot_reads_snap = _scan_transcripts(state, eff_now, dry_run=dry_run)
+    p1_audits = _produce_worktree_audits(state, eff_now, bridge_root=b_root, dry_run=dry_run)
+    offline_logs: List[str] = []
+    p1_logs, hot_reads_snap = _scan_transcripts(
+        state,
+        eff_now,
+        dry_run=dry_run,
+        bridge_root=b_root,
+        gov=gov,
+        offline_out=offline_logs,
+    )
     p2_digests = _produce_hot_digests(b_root, hot_reads_snap, eff_now)
 
     active_jobs = state.get("active_jobs") if isinstance(state.get("active_jobs"), dict) else {}
@@ -1346,8 +1670,16 @@ def _run_once_unlocked(
     chosen_idx: Optional[int] = None
     chosen_local = False
     first_block_reason: Optional[str] = None
+    web_conv_ts = state.get("web_log_conv_ts") if isinstance(state.get("web_log_conv_ts"), Mapping) else {}
     for idx, item in enumerate(queue):
-        ok, use_local, rsn = _can_dispatch_item(item, gov, p1_inflight=p1_inflight, p1_queued=p1_queued)
+        ok, use_local, rsn = _can_dispatch_item(
+            item,
+            gov,
+            p1_inflight=p1_inflight,
+            p1_queued=p1_queued,
+            web_log_conv_ts=web_conv_ts,
+            eff_now=eff_now,
+        )
         if ok:
             chosen_idx = idx
             chosen_local = use_local
@@ -1413,14 +1745,19 @@ def _run_once_unlocked(
                     state["counts"]["p1_log"] = int(state["counts"].get("p1_log") or 0) + 1
                     osha = str(item.get("output_sha") or "")
                     if osha:
-                        lh_map = state.setdefault("log_hashes", {})
-                        lh_map[osha] = eff_now
-                        if len(lh_map) > 256:
-                            oldest_l = sorted(lh_map.items(), key=lambda kv: float(kv[1] or 0.0))[: len(lh_map) - 256]
-                            for ok_sha, _ in oldest_l:
-                                lh_map.pop(ok_sha, None)
-                    if not chosen_local:
+                        _record_bounded_ts(state.setdefault("log_hashes", {}), osha, eff_now, max_entries=256)
+                    if chosen_local:
+                        state["last_p1_local_at"] = eff_now
+                    else:
                         state["last_p1_at"] = eff_now
+                        cid = str(item.get("conv_id") or "")
+                        if cid:
+                            _record_bounded_ts(
+                                state.setdefault("web_log_conv_ts", {}),
+                                cid,
+                                eff_now,
+                                max_entries=128,
+                            )
                 else:
                     state["counts"]["p2_digest"] = int(state["counts"].get("p2_digest") or 0) + 1
                     state["last_p2_at"] = eff_now
@@ -1460,7 +1797,12 @@ def _run_once_unlocked(
         "state_path": str(state_path),
         "governor": gov,
         "harvested": harvested,
-        "produced": {"p1_audit": len(p1_audits), "p1_log": len(p1_logs), "p2_digest": len(p2_digests)},
+        "produced": {
+            "p1_audit": len(p1_audits),
+            "p1_log": len(p1_logs),
+            "p1_log_offline": len(offline_logs),
+            "p2_digest": len(p2_digests),
+        },
         "queue_len": len(queue),
         "p1_queued": sum(1 for it in queue if int(it.get("priority") or 2) == 1),
         "p2_queued": sum(1 for it in queue if int(it.get("priority") or 2) == 2),
