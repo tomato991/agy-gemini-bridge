@@ -190,7 +190,9 @@ def _install_collab_fallback_if_missing(monkeypatch: pytest.MonkeyPatch) -> None
         session_id: Optional[str] = None,
         board_path: Optional[Path] = None,
     ) -> Dict[str, Any]:
-        sid = session_id or f"ses_{os.urandom(6).hex()}"
+        sid = session_id or f"s_{os.urandom(6).hex()}"
+        if not re.fullmatch(r"s_[a-zA-Z0-9_-]{4,64}", sid):
+            raise CollabError(f"Invalid session_id {sid!r}; expected ^s_[a-zA-Z0-9_-]{{4,64}}$")
         with db_lock:
             conn = _ensure_db(Path(db_path))
             try:
@@ -941,7 +943,7 @@ def test_12_concurrent_sessions_parallel_worktree_e2e(tmp_path: Path, monkeypatc
                 srv.port,
                 srv.token,
                 "session_sync",
-                {"action": "start", "session_id": f"ses-{task}", "objective": f"Run {task}"},
+                {"action": "start", "session_id": f"s_{task}", "objective": f"Run {task}"},
                 session_id=sid,
                 req_id=2,
             )
@@ -952,7 +954,7 @@ def test_12_concurrent_sessions_parallel_worktree_e2e(tmp_path: Path, monkeypatc
                 srv.port,
                 srv.token,
                 "wt_manage",
-                {"action": "create", "task": task, "session_id": f"ses-{task}"},
+                {"action": "create", "task": task, "session_id": f"s_{task}"},
                 session_id=sid,
                 req_id=3,
             )
@@ -1014,7 +1016,7 @@ def test_12_concurrent_sessions_parallel_worktree_e2e(tmp_path: Path, monkeypatc
                 srv.port,
                 srv.token,
                 "session_sync",
-                {"action": "report", "session_id": f"ses-{task}", "summary": f"Completed {task}"},
+                {"action": "report", "session_id": f"s_{task}", "summary": f"Completed {task}"},
                 session_id=sid,
                 req_id=7,
             )
@@ -1025,7 +1027,7 @@ def test_12_concurrent_sessions_parallel_worktree_e2e(tmp_path: Path, monkeypatc
                 srv.port,
                 srv.token,
                 "session_sync",
-                {"action": "finish", "session_id": f"ses-{task}", "summary": "done"},
+                {"action": "finish", "session_id": f"s_{task}", "summary": "done"},
                 session_id=sid,
                 req_id=8,
             )
