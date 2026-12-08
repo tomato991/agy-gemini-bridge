@@ -1050,7 +1050,7 @@ def _safe_sidecar_status(bridge_root: Path) -> Dict[str, Any]:
         "state_path": "",
         "last_tick_at": "",
         "governor": {},
-        "counts": {"p1_audit": 0, "p1_log": 0, "p2_digest": 0, "skipped": 0},
+        "counts": {"p1_audit": 0, "p1_log": 0, "p1_log_offline": 0, "p2_digest": 0, "skipped": 0},
         "recent_audits_count": 0,
         "recent_logs_count": 0,
     }
@@ -1185,6 +1185,24 @@ def _build_sidecar_summary(
         else:
             paused_reason = "none"
     by_src = ev_sum["by_source"]
+    raw_counts = sc_status.get("counts") if isinstance(sc_status.get("counts"), dict) else {}
+    state_counts: Dict[str, Any] = {
+        "p1_audit": _safe_int(raw_counts.get("p1_audit")),
+        "p1_log": _safe_int(raw_counts.get("p1_log")),
+        "p1_log_offline": _safe_int(raw_counts.get("p1_log_offline")),
+        "p2_digest": _safe_int(raw_counts.get("p2_digest")),
+        "skipped": _safe_int(raw_counts.get("skipped")),
+    }
+    for ck, cv in raw_counts.items():
+        if ck not in state_counts:
+            state_counts[ck] = cv
+    win_total = sum(int(by_src.get(k) or 0) for k in _SIDECAR_SOURCES)
+    st_active_total = state_counts["p1_audit"] + state_counts["p1_log"] + state_counts["p2_digest"]
+    used_state_fallback = bool(win_total == 0 and st_active_total > 0)
+    eff_audit = state_counts["p1_audit"] if used_state_fallback else int(by_src["swarm_sidecar_audit"])
+    eff_log = state_counts["p1_log"] if used_state_fallback else int(by_src["swarm_sidecar_log"])
+    eff_digest = state_counts["p2_digest"] if used_state_fallback else int(by_src["swarm_sidecar_digest"])
+    offline_log = state_counts["p1_log_offline"]
     running = bool(sc_status.get("running", False))
     return {
         "running": running,
@@ -1194,15 +1212,24 @@ def _build_sidecar_summary(
         "last_tick_at": str(sc_status.get("last_tick_at") or ""),
         "paused_reason": paused_reason,
         "governor": gov,
-        "state_counts": sc_status.get("counts") if isinstance(sc_status.get("counts"), dict) else {},
+        "state_counts": state_counts,
+        "lifetime_counts": {
+            "audit": state_counts["p1_audit"],
+            "log": state_counts["p1_log"],
+            "offline_log": offline_log,
+            "digest": state_counts["p2_digest"],
+            "skipped": state_counts["skipped"],
+        },
+        "counts_source": "state_counts" if used_state_fallback else "offload_events",
         "recent_audits_count": int(sc_status.get("recent_audits_count") or 0),
         "recent_logs_count": int(sc_status.get("recent_logs_count") or 0),
         "events_total": int(ev_sum["total_events"]),
         "caller_kind_tasks": max(int(ev_sum["caller_kind_tasks"]), int(caller_kind_offload_tasks)),
         "by_source": by_src,
-        "audit_events": int(by_src["swarm_sidecar_audit"]),
-        "log_events": int(by_src["swarm_sidecar_log"]),
-        "digest_events": int(by_src["swarm_sidecar_digest"]),
+        "audit_events": eff_audit,
+        "log_events": eff_log,
+        "offline_log_events": offline_log,
+        "digest_events": eff_digest,
     }
 
 
@@ -1364,8 +1391,11 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
             au_n = int(sc.get("audit_events", by_src.get("swarm_sidecar_audit", 0)) or 0)
             lg_n = int(sc.get("log_events", by_src.get("swarm_sidecar_log", 0)) or 0)
             dg_n = int(sc.get("digest_events", by_src.get("swarm_sidecar_digest", 0)) or 0)
+            off_n = int(sc.get("offline_log_events") or (sc.get("state_counts") or {}).get("p1_log_offline") or 0)
+            off_sfx = f" offline_log={off_n}" if off_n > 0 else ""
+            src_sfx = "lifetime; " if sc.get("counts_source") == "state_counts" else ""
             prsn = str(sc.get("paused_reason") or "none")
-            lines.append(f"   Swarm Sidecar   : state={sc_state} | audit={au_n} log={lg_n} digest={dg_n} (paused_reason={prsn})")
+            lines.append(f"   Swarm Sidecar   : state={sc_state} | audit={au_n} log={lg_n} digest={dg_n}{off_sfx} ({src_sfx}paused_reason={prsn})")
     if report.get("by_scenario"):
         lines.extend(["", "3b. By Scenario (Matched Pure-Tokens)", f"   {'Scenario':<30} {'Tasks':>6} {'BridgeIn':>10} {'Out->AGY':>10} {'AvgLat':>8}", *(f"   {nm:<30} {r['tasks']:>6} {_ft(r['bridge_input_tokens_est']):>10} {_ft(r['bridge_output_tokens_est']):>10} {r['avg_latency_s']:>7.2f}s" for nm, r in report["by_scenario"].items())])
     cost_hdr = f" {'ApiEquiv$':>10}" if show_cost else ""

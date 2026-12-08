@@ -29,6 +29,7 @@ py-modules = [
   "gemini_dom_js",
   "github_mcp",
   "guard_ops",
+  "log_compactor",
   "mcp_worker",
   "network_profile",
   "patch_applier",

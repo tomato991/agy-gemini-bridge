@@ -5,6 +5,11 @@ All notable changes to `agy-gemini-bridge` are documented in this file.
 ## [Unreleased] - 2026-12-08
 
 ### Added
+- **Wave 5.1 Zero-LLM Log Compactor, Gentler Sidecar Pacing, Worktree Interop & Patch Verify (`log_compactor.py`, `swarm_sidecar.py`, `patch_applier.py`, `bridge.py`, `analytics.py`, `autopilot.py`, `usage_report.py`, `pyproject.toml`)**:
+  - Added deterministic zero-LLM framework-aware `log_compactor.py` (adapted from MIT-licensed `mingzi206-gh/GemBridge` v0.8.0) cutting noisy Web `p1_log` traffic and registered `log_compactor` in `pyproject.toml`.
+  - Tuned Web Swarm Sidecar pacing to gentler limits (`25s` P1 / `30s` P2, `180s` per-conv Web log cooldown, `<=10 KiB` inline audit diff cap) and added `.worktrees/` + `ACTIVE_SESSIONS.md` worktree interoperability.
+  - Wired `patch-apply --verify` (`--verify-timeout`, `--no-rollback`, `--no-compact-verify`) in `bridge.py` for atomic post-apply verification & rollback-on-fail.
+  - Propagated `source` through `autopilot.py` (`AGY_BRIDGE_SOURCE`) and `bridge.py` into `analytics.record_event` / `offload_events.jsonl` and `record_bridge_run_event`, and updated `usage_report.py` to report `Swarm Sidecar` `by_source` plus `state.json` counts (`p1_audit`, `p1_log`, `p1_log_offline`, `p2_digest`) with zero warm-cache regression.
 - **Wave 5 Out-of-Band Swarm Sidecar & Systemd Service (`swarm_sidecar.py`, `bin/agy-bridge`, `fast_cli.py`, `bridge.py`, `usage_report.py`, `deploy/agy-bridge-sidecar.service`)**:
   - Added `agy-bridge sidecar {start,stop,status,once}` fast-path CLI dispatch, `pyproject.toml` module registration, `usage_report` sidecar status + source attribution (`swarm_sidecar_audit`, `swarm_sidecar_log`, `swarm_sidecar_digest`, `caller_kind="swarm_sidecar"`), and `Swarm Sidecar` summary line under `3d. Utilization & Swarm Adoption`.
   - Implemented 3 opportunistic producers: **P1** Active Worktree Incremental Diff Blind-Audit (`>=60` lines or new `HEAD`, archived to `00_STATE/swarm_sidecar/audits/`, surfaced once per session in `agy_guard` `PreInvocation`), **P1** Worker Failed-Command Log Compression (`>4 KiB` read-only tail of `transcript.jsonl` + step `output.txt`, routed Local `<=4500c` / Web `4 Hydrogen` `>4500c`), and **P2** Idle-Only Hot-File Rolling Digest Pre-Warming (`>=2` reads of `>250L` files when `free_slots >= 2 & P0 == 0 & P1 == 0`).
