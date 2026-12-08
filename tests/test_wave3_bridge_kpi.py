@@ -121,8 +121,11 @@ def _setup_isolated_env(
         usage_report._MEM_TL_CACHE,
         usage_report._MEM_PRICE_CACHE,
         usage_report._MEM_SNAP_CACHE,
+        usage_report._MEM_SESS_ALIAS_CACHE,
+        usage_report._MEM_SIDECAR_SUM_CACHE,
     ):
         cache_dict.clear()
+    usage_report._MEM_W8_METRICS_CACHE.clear()
     return {"home": home, "bridge_root": broot, "telemetry": tdir, "guard_cfg": cfg_path}
 
 
