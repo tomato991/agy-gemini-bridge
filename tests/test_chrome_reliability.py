@@ -502,7 +502,7 @@ def test_b12_compute_cascade_budget_and_failover_caps(
                 allow_cross_pool_fallback=False,
             )
 
-    assert seen_hops == [("4 Neon", 360), ("4 Carbon", 226)]
+    assert seen_hops == [("4 Neon", 360), ("4 Hydrogen", 226)]
     assert "cascade_budget_exhausted" in str(exc_info.value)
     assert "hops=2" in str(exc_info.value)
 

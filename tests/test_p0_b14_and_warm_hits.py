@@ -259,7 +259,8 @@ def test_b14_python_defense_in_depth_rejects_soft_error_and_prevents_ok_telemetr
     assert rc != 0
     err_out = capsys.readouterr().err
     assert "soft error" in err_out
-    assert "4 Carbon" in err_out
+    assert "4 Hydrogen" in err_out
+    assert "4 Carbon" not in err_out
 
     events_file = t_dir / "offload_events.jsonl"
     if events_file.is_file():
