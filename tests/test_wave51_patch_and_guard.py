@@ -364,13 +364,31 @@ def test_patch_applier_cli_verify_flags(tmp_path: Path) -> None:
 def test_guard_log_compress_precompaction_tiers_and_offline_skip(
     guard_env: Dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo, tdir, rt = guard_env["repo"], guard_env["telemetry"], guard_env["rt"]
+    home, repo, tdir, rt = guard_env["home"], guard_env["repo"], guard_env["telemetry"], guard_env["rt"]
     _install_stub_log_compactor(tmp_path, monkeypatch)
     conv = {"conversationId": "conv-w51-lc", "cwd": str(repo)}
 
     noisy_short = ("NOISE: collecting...\n" * 300) + "FAILED tests/test_x.py::test_short\nAssertionError: bad value\n"
     noisy_mid = ("NOISE: compiling...\n" * 300) + "FAILED tests/test_mid.py::test_m\n" + ("M" * 2000)
     noisy_big = ("NOISE: verbose...\n" * 300) + "FAILED tests/test_big.py::test_b\n" + ("B" * 5000)
+
+    # Default (p1_log_compress_precompact=False): legacy UDS dispatch parity even with log_compactor importable
+    legacy_log = ("NOISE: legacy...\n" * 300) + "FAILED tests/test_leg.py::test_leg\n"
+    with _UdsCaptureServer(rt / "w51_legacy.sock", rt / "active_epoch.json") as srv_leg:
+        r_leg = agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {**conv, "toolCall": {"id": "c-leg", "name": "run_command", "args": {"CommandLine": "pytest"}}, "tool_response": {"exitCode": 1, "output": legacy_log}},
+        )
+        assert "injectSteps" in r_leg
+        frames_leg = srv_leg.wait_for(1, timeout=1.0)
+        assert len(frames_leg) == 1
+        assert frames_leg[0]["params"]["mode"] == "auto"
+
+    # Opt-in (p1_log_compress_precompact=True): 3-tier pre-compaction
+    cfg_path = home / ".config" / "agy-gemini-bridge" / "guard.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps({"p1_log_compress_precompact": True}), encoding="utf-8")
 
     with _UdsCaptureServer(rt / "w51.sock", rt / "active_epoch.json") as srv:
         r_off = agy_guard.evaluate_hook(
@@ -409,7 +427,7 @@ def test_guard_log_compress_precompaction_tiers_and_offline_skip(
 
     evs = _read_funnel(tdir)
     assert any(e.get("event") == "log_compress_compacted_offline" and e.get("uds_dispatched") is False for e in evs)
-    assert sum(1 for e in evs if e.get("event") == "log_compress_dispatched") == 2
+    assert sum(1 for e in evs if e.get("event") == "log_compress_dispatched") == 3
 
 
 def test_guard_fanout_hint_uses_dynamic_tab_limits(guard_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:

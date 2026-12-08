@@ -284,6 +284,7 @@ def _load_guard_config_options():
     cfg["p1_stop_blind_audit"] = bool(raw.get("p1_stop_blind_audit", True))
     cfg["p1_stop_audit_min_lines"] = max(1, _to_int(raw.get("p1_stop_audit_min_lines")) or 50)
     cfg["p1_log_compress_enabled"] = bool(raw.get("p1_log_compress_enabled", True))
+    cfg["p1_log_compress_precompact"] = bool(raw.get("p1_log_compress_precompact", False))
     for k, dv in (("default_everyday_model", "4 Neon"), ("default_everyday_thinking", "XHigh"), ("default_heavy_model", "4 Neon"), ("default_heavy_thinking", "XHigh")):
         if not raw.get(k):
             cfg[k] = dv
@@ -3039,26 +3040,27 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
             if lr and lr[1]:
                 excerpt = (raw_out[:2000] + "\n...[truncated]...\n" + raw_out[-13980:]) if len(raw_out) > 16000 else raw_out
                 safe_excerpt = _redact_log_excerpt(excerpt)
-                comp_res = None
-                with contextlib.suppress(Exception):
-                    import log_compactor  # type: ignore
-                    comp_fn = getattr(log_compactor, "compact_command_output", None)
-                    if callable(comp_fn):
-                        comp_res = comp_fn(safe_excerpt, exit_code=1, max_chars=16000)
-                if isinstance(comp_res, dict):
-                    comp_sum = _s(comp_res.get("summary"))
-                    if comp_res.get("compacted") and comp_sum and len(comp_sum) <= 1200:
-                        cwd_real, sh = os.path.realpath(base_cwd) if base_cwd else "", _resolve_job_session_hash(plat, payload)
-                        comp_fw = _s(comp_res.get("framework")) or "generic"
-                        lc_msg = f"[agy-guard] Command failure log ({obytes // 1024} KiB -> {len(comp_sum)} chars, {comp_fw}) compacted offline (sha={log_sha}):\n{comp_sum}"
-                        def _mark_lc_offline(st):
-                            st.update(last_log_compress_at=time.time(), last_log_compress_sha=log_sha, last_log_compress_surfaced_sha=log_sha, last_log_compress_cwd=cwd_real or None, last_log_compress_session_hash=sh or None)
-                            return None, True
-                        _with_session_state(plat, payload, _mark_lc_offline)
-                        _emit("log_compress_compacted_offline", plat, mode, payload, episode_id=lr[0], bytes=obytes, original_chars=int(comp_res.get("original_chars") or len(safe_excerpt)), compacted_chars=len(comp_sum), saved_pct=float(comp_res.get("saved_pct") or 0.0), framework=comp_fw, log_sha256=log_sha, uds_dispatched=False, status="ok")
-                        return _hook_msg_response(plat, "PostToolUse", lc_msg)
-                    if comp_res.get("compacted") and comp_sum and len(comp_sum) < len(safe_excerpt):
-                        safe_excerpt = comp_sum
+                if cfg.get("p1_log_compress_precompact", False):
+                    comp_res = None
+                    with contextlib.suppress(Exception):
+                        import log_compactor  # type: ignore
+                        comp_fn = getattr(log_compactor, "compact_command_output", None)
+                        if callable(comp_fn):
+                            comp_res = comp_fn(safe_excerpt, exit_code=1, max_chars=16000)
+                    if isinstance(comp_res, dict):
+                        comp_sum = _s(comp_res.get("summary"))
+                        if comp_res.get("compacted") and comp_sum and len(comp_sum) <= 1200:
+                            cwd_real, sh = os.path.realpath(base_cwd) if base_cwd else "", _resolve_job_session_hash(plat, payload)
+                            comp_fw = _s(comp_res.get("framework")) or "generic"
+                            lc_msg = f"[agy-guard] Command failure log ({obytes // 1024} KiB -> {len(comp_sum)} chars, {comp_fw}) compacted offline (sha={log_sha}):\n{comp_sum}"
+                            def _mark_lc_offline(st):
+                                st.update(last_log_compress_at=time.time(), last_log_compress_sha=log_sha, last_log_compress_surfaced_sha=log_sha, last_log_compress_cwd=cwd_real or None, last_log_compress_session_hash=sh or None)
+                                return None, True
+                            _with_session_state(plat, payload, _mark_lc_offline)
+                            _emit("log_compress_compacted_offline", plat, mode, payload, episode_id=lr[0], bytes=obytes, original_chars=int(comp_res.get("original_chars") or len(safe_excerpt)), compacted_chars=len(comp_sum), saved_pct=float(comp_res.get("saved_pct") or 0.0), framework=comp_fw, log_sha256=log_sha, uds_dispatched=False, status="ok")
+                            return _hook_msg_response(plat, "PostToolUse", lc_msg)
+                        if comp_res.get("compacted") and comp_sum and len(comp_sum) < len(safe_excerpt):
+                            safe_excerpt = comp_sum
                 route_mode = "local-llm" if len(safe_excerpt) <= 4500 else "auto"
                 ctx = _build_uds_ctx(base_cwd, payload)
                 params = {"prompt": f"Compress this command failure/traceback log into root cause, failing test/symbol, file:line, and minimal fix direction (<=600 chars).\n\n```text\n{safe_excerpt}\n```", "mode": route_mode, "thinking": "High", "task_type": "log-compress", "background": True, "compact": True, "timeout_seconds": (60 if route_mode == "local-llm" else 240), "source": "log_compress"}
