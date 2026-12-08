@@ -95,13 +95,15 @@ SKIP_DYNAMIC_STATE_FILES = frozenset({
 SKIP_DYNAMIC_STATE_SEGS = (
     "/.gemini/",
     "/antigravity-cli/",
+    "/.gemini/antigravity-cli/brain/",
+    "/.system_generated/",
     "/00_STATE/",
     "/02_OUTBOX/",
     "/03_ARCHIVE/",
     "/04_SNAPSHOTS/",
     "/.cache/",
-    "/brain/",
-    "/telemetry/",
+    "/agy-gemini-bridge/telemetry/",
+    "/bridge_work/telemetry/",
     "/.local/state/",
 )
 
@@ -646,6 +648,7 @@ def _harvest_active_jobs(
         elif src == "swarm_sidecar_log" or meta.get("kind") == "log":
             conv_id = str(meta.get("conv_id") or "")
             osha = str(meta.get("output_sha") or hashlib.sha256(jid.encode("utf-8")).hexdigest())
+            task_id = str(job.get("task_id") or meta.get("task_id") or "")
             slug = _safe_slug(conv_id[:16] if conv_id else "worker", "worker", 16)
             rec_id = f"{slug}_{osha[:12]}"
             harvested["logs"].append(rec_id)
@@ -657,8 +660,10 @@ def _harvest_active_jobs(
                     {
                         "id": rec_id,
                         "job_id": jid,
+                        "task_id": task_id,
                         "conv_id": conv_id,
                         "output_sha": osha,
+                        "artifact_content_sha256": osha,
                         "result_path": rpath,
                         "summary": summary,
                         "created_at": _utc_now_iso(),
@@ -1546,6 +1551,36 @@ def _is_digest_cached_on_disk(b_root: Path, rel_path: str, file_sha: str) -> boo
     return False
 
 
+def _digest_cooldown_active(dhist: Mapping[str, Any], norm_key: str, eff_now: float) -> bool:
+    prev_d = dhist.get(norm_key)
+    if not isinstance(prev_d, Mapping):
+        return False
+    last_disp = _opt_float(prev_d.get("last_dispatched_at"))
+    last_sha = str(prev_d.get("last_sha") or "")
+    return bool(
+        last_disp is not None
+        and (last_disp > 0.0 or last_sha)
+        and 0.0 <= (eff_now - last_disp) < DIGEST_FILE_COOLDOWN_S
+    )
+
+
+def _stale_digest_reason(item: Mapping[str, Any]) -> Optional[str]:
+    if str(item.get("kind") or "") != "digest":
+        return None
+    fp = str(item.get("full_path") or "").strip()
+    want_sha = str(item.get("file_sha256") or "").strip().lower()
+    if not fp or not want_sha:
+        return None
+    cur_sha = ""
+    with contextlib.suppress(OSError):
+        cur_sha = hashlib.sha256(Path(fp).read_bytes()).hexdigest().lower()
+    if not cur_sha:
+        return "missing_digest_file"
+    if cur_sha != want_sha:
+        return "stale_digest_sha"
+    return None
+
+
 def _produce_hot_digests(
     b_root: Path,
     hot_reads: Mapping[str, Any],
@@ -1573,6 +1608,8 @@ def _produce_hot_digests(
             norm_key = real_p.as_posix()
             if _is_dynamic_state_path(norm_key):
                 continue
+            if _digest_cooldown_active(dhist, norm_key, eff_now):
+                continue
             st_res = real_p.stat()
             sz = int(st_res.st_size)
             if sz <= 0 or sz > HOT_FILE_MAX_BYTES:
@@ -1596,8 +1633,6 @@ def _produce_hot_digests(
             prev_d = dhist.get(norm_key) if isinstance(dhist.get(norm_key), Mapping) else {}
             last_disp = _opt_float(prev_d.get("last_dispatched_at"))
             last_sha = str(prev_d.get("last_sha") or "")
-            if last_disp is not None and (last_disp > 0.0 or last_sha) and 0.0 <= (eff_now - last_disp) < DIGEST_FILE_COOLDOWN_S:
-                continue
             first_sha = str(prev_d.get("first_seen_sha") or "")
             first_at = _opt_float(prev_d.get("first_seen_at"))
             mtime_age = eff_now - float(st_res.st_mtime)
@@ -1661,6 +1696,9 @@ def _dispatch_sidecar_job(
     os.environ.pop("AGY_BRIDGE_COLD", None)
     if _is_missing_audit_project(item):
         return {"dispatched": False, "dropped": True, "reason": "deleted_worktree"}
+    stale_rsn = _stale_digest_reason(item)
+    if stale_rsn:
+        return {"dispatched": False, "dropped": True, "reason": stale_rsn}
     ap = _try_mod("autopilot")
     if ap is None or not hasattr(ap, "spawn_background_job"):
         return {"dispatched": False, "reason": "autopilot_unavailable"}
@@ -1724,6 +1762,7 @@ def _merge_queue(
     }
     merged: List[Dict[str, Any]] = []
     seen: set = set()
+    digest_idx_by_path: Dict[str, int] = {}
     for src in (existing_queue, new_items):
         for raw in src:
             if not isinstance(raw, Mapping):
@@ -1734,6 +1773,17 @@ def _merge_queue(
             cts = _opt_float(raw.get("created_at_ts")) or eff_now
             if (eff_now - cts) > QUEUE_TTL_S:
                 continue
+            if str(raw.get("kind") or "") == "digest":
+                fp_norm = str(raw.get("full_path") or "").replace("\\", "/").strip()
+                if fp_norm and fp_norm in digest_idx_by_path:
+                    rep_idx = digest_idx_by_path[fp_norm]
+                    old_dk = str(merged[rep_idx].get("dedupe_key") or "")
+                    seen.discard(old_dk)
+                    seen.add(dk)
+                    merged[rep_idx] = dict(raw)
+                    continue
+                if fp_norm:
+                    digest_idx_by_path[fp_norm] = len(merged)
             seen.add(dk)
             merged.append(dict(raw))
     merged.sort(key=lambda it: (int(it.get("priority") or 9), float(it.get("created_at_ts") or 0.0)))
@@ -1747,6 +1797,7 @@ def _can_dispatch_item(
     p1_inflight: int,
     p1_queued: int,
     web_log_conv_ts: Optional[Mapping[str, Any]] = None,
+    digest_history: Optional[Mapping[str, Any]] = None,
     eff_now: Optional[float] = None,
 ) -> Tuple[bool, bool, str]:
     """Return (allowed, use_local, reason) for a queued sidecar item."""
@@ -1771,6 +1822,10 @@ def _can_dispatch_item(
         return True, False, "web_allowed"
 
     # P2 runs strictly when idle: web_allowed & p0_active == 0 & p1_inflight == 0 & p1_queued == 0.
+    if kind == "digest" and digest_history is not None and eff_now is not None:
+        fp_key = str(item.get("full_path") or "").strip()
+        if fp_key and _digest_cooldown_active(digest_history, fp_key, eff_now):
+            return False, False, "digest_file_cooldown"
     if not gov.get("web_allowed"):
         return False, False, str(gov.get("web_reason") or "web_paused")
     if int(gov.get("p0_active") or 0) > 0:
@@ -1833,6 +1888,7 @@ def _run_once_unlocked(
             p1_inflight=p1_inflight,
             p1_queued=p1_queued,
             web_log_conv_ts=web_conv_ts,
+            digest_history=dhist,
             eff_now=eff_now,
         )
         if ok:
@@ -1845,8 +1901,11 @@ def _run_once_unlocked(
     if chosen_idx is not None:
         item = queue[chosen_idx]
         if dry_run:
+            stale_rsn = _stale_digest_reason(item)
             if _is_missing_audit_project(item):
                 skipped_reason = "deleted_worktree"
+            elif stale_rsn:
+                skipped_reason = stale_rsn
             else:
                 dispatched_info = {
                     "dry_run": True,

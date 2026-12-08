@@ -224,7 +224,8 @@ def test_dynamic_state_blacklist_rejects_and_prunes_hot_reads(
         dyn_root / "03_ARCHIVE" / "old.json",
         dyn_root / "04_SNAPSHOTS" / "snap.json",
         dyn_root / ".cache" / "sess.json",
-        dyn_root / "brain" / "conv1" / "meta.json",
+        dyn_root / ".gemini" / "antigravity-cli" / "brain" / "conv1" / "meta.json",
+        dyn_root / "bridge_work" / "telemetry" / "metrics_cache.json",
         dyn_root / "telemetry" / "guard_funnel.jsonl",
         dyn_root / ".local" / "state" / "health.json",
         dyn_root / "logs" / "worker.log",
@@ -240,18 +241,24 @@ def test_dynamic_state_blacklist_rejects_and_prunes_hot_reads(
         fp.write_text(big_json, encoding="utf-8")
         os.utime(fp, (t0 - 120.0, t0 - 120.0))
 
-    # Create one legitimate >250L code file and one stale expired code file.
+    # Create legitimate >250L code files (including src/telemetry/metrics.py and brain/planner.py) and one stale code file.
     repo = tmp_path / "real_repo"
     _make_git_repo(
         repo,
         files={
             "pkg/real_mod.py": _big_py("real"),
+            "src/telemetry/metrics.py": _big_py("metrics"),
+            "brain/planner.py": _big_py("planner"),
             "pkg/ancient_mod.py": _big_py("ancient"),
         },
     )
     real_mod = repo / "pkg" / "real_mod.py"
+    telem_mod = repo / "src" / "telemetry" / "metrics.py"
+    brain_mod = repo / "brain" / "planner.py"
     ancient_mod = repo / "pkg" / "ancient_mod.py"
     os.utime(real_mod, (t0 - 120.0, t0 - 120.0))
+    os.utime(telem_mod, (t0 - 120.0, t0 - 120.0))
+    os.utime(brain_mod, (t0 - 120.0, t0 - 120.0))
     os.utime(ancient_mod, (t0 - 120.0, t0 - 120.0))
 
     # Pre-pollute state.json with dynamic state entries and an ancient hot_read.
@@ -269,11 +276,11 @@ def test_dynamic_state_blacklist_rejects_and_prunes_hot_reads(
     }
     (sdir / "state.json").write_text(json.dumps(pre_state), encoding="utf-8")
 
-    # Transcript reads all dynamic files twice and real_mod twice.
+    # Transcript reads all dynamic files twice and legitimate source files twice.
     tx = brain_dir / "worker-dyn" / ".system_generated" / "logs" / "transcript.jsonl"
     tx.parent.mkdir(parents=True)
     tool_calls: List[Dict[str, Any]] = []
-    for fp in dyn_files + [real_mod]:
+    for fp in dyn_files + [real_mod, telem_mod, brain_mod]:
         tool_calls.append({"name": "read_file", "args": {"Path": str(fp)}})
         tool_calls.append({"name": "read_file", "args": {"Path": str(fp)}})
     tx.write_text(
@@ -291,11 +298,13 @@ def test_dynamic_state_blacklist_rejects_and_prunes_hot_reads(
     assert res["dispatched"] is not None
     assert res["dispatched"]["kind"] == "digest"
     assert len(spawn_log) == 1
-    assert spawn_log[0]["files"] == ["pkg/real_mod.py"]
+    assert res["produced"]["p2_digest"] == 3
 
     persisted = json.loads((sdir / "state.json").read_text(encoding="utf-8"))
     hot = persisted["hot_reads"]
-    assert list(hot.keys()) == [str(real_mod)]
+    assert set(hot.keys()) == {str(real_mod), str(telem_mod), str(brain_mod)}
+    queued_files = {it["rel_path"] for it in persisted["queue"]} | set(spawn_log[0]["files"])
+    assert queued_files == {"pkg/real_mod.py", "src/telemetry/metrics.py", "brain/planner.py"}
 
     # Defense-in-depth: dry_run with polluted pre-existing hot_reads and missing brain_dir still produces 0 digests.
     polluted_state = {
@@ -610,3 +619,168 @@ def test_consumption_attribution_metadata_for_audit_digest_and_dispatch(
     assert dig_rec["meta"]["task_id"] == "task-digest-99"
     assert dig_rec["meta"]["file_sha256"] == mod_sha
     assert dig_rec["meta"]["artifact_content_sha256"] == mod_sha
+
+    # Verify log harvest metadata carries task_id and artifact_content_sha256.
+    log_sha = hashlib.sha256(b"log-payload").hexdigest()
+    store["bg-log-meta"] = {
+        "job_id": "bg-log-meta",
+        "task_id": "task-log-77",
+        "status": "done",
+        "result_text": "Root cause: AssertionError",
+    }
+    st_cur = json.loads((sdir / "state.json").read_text(encoding="utf-8"))
+    st_cur.setdefault("active_jobs", {})["bg-log-meta"] = {
+        "job_id": "bg-log-meta",
+        "kind": "log",
+        "source": "swarm_sidecar_log",
+        "conv_id": "worker-attr",
+        "output_sha": log_sha,
+        "dispatched_at": t0,
+    }
+    (sdir / "state.json").write_text(json.dumps(st_cur), encoding="utf-8")
+    r_log = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 6.0)
+    assert len(r_log["harvested"]["logs"]) == 1
+    log_metas = list((sdir / "logs").glob("*.meta.json"))
+    assert len(log_metas) == 1
+    lmeta = json.loads(log_metas[0].read_text(encoding="utf-8"))
+    assert lmeta["task_id"] == "task-log-77"
+    assert lmeta["artifact_content_sha256"] == log_sha
+
+
+def test_stale_queued_digest_replacement_dispatch_rehash_drop_and_cooldown_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b_root = tmp_path / "bridge_work"
+    brain_dir = tmp_path / "brain"
+    monkeypatch.setenv("AGY_GUARD_SESSIONS_DIR", str(tmp_path / "empty_sessions"))
+    monkeypatch.setenv("AGY_BRAIN_DIR", str(brain_dir))
+
+    # Case A: stale queued sha1 is replaced in queue by newer settled sha2 for same full_path.
+    repo = tmp_path / "q_repo"
+    _make_git_repo(repo, files={"src/target.py": _big_py("v2")})
+    target_p = repo / "src" / "target.py"
+    t0 = time.time()
+    os.utime(target_p, (t0 - 120.0, t0 - 120.0))
+    norm_target = Path(os.path.realpath(str(target_p))).as_posix()
+    sha2 = hashlib.sha256(target_p.read_bytes()).hexdigest()
+    stale_sha1 = "0" * 64
+
+    tx = brain_dir / "worker-q" / ".system_generated" / "logs" / "transcript.jsonl"
+    tx.parent.mkdir(parents=True)
+    tx.write_text(
+        json.dumps({"type": "SYSTEM_MESSAGE", "content": "<swarm_worker>w</swarm_worker>"})
+        + "\n"
+        + json.dumps({
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [
+                {"name": "read_file", "args": {"Path": str(target_p)}},
+                {"name": "read_file", "args": {"Path": str(target_p)}},
+            ],
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+
+    sdir = b_root / "00_STATE" / "swarm_sidecar"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "state.json").write_text(
+        json.dumps({
+            "version": 1,
+            "queue": [
+                {
+                    "priority": 2,
+                    "kind": "digest",
+                    "dedupe_key": f"digest:src/target.py:{stale_sha1}",
+                    "project": str(repo),
+                    "rel_path": "src/target.py",
+                    "full_path": norm_target,
+                    "file_sha256": stale_sha1,
+                    "root_cid": "worker-q",
+                    "files": ["src/target.py"],
+                    "prompt": "stale",
+                    "title": "Sidecar Digest: target.py",
+                    "created_at_ts": t0 - 10.0,
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    spawn_log: List[Dict[str, Any]] = []
+    _patch_clean_env(monkeypatch, tmp_path, spawn_log=spawn_log)
+    r_rep = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0)
+    assert r_rep["dispatched"] is not None
+    assert r_rep["queue_len"] == 0
+    assert len(spawn_log) == 1
+    assert spawn_log[0]["artifact_content_sha256"] == sha2
+
+    # Case B: queued digest whose file mutated (and new sha is still debouncing) is dropped at dispatch.
+    tx.write_text("", encoding="utf-8")
+    mut_p = repo / "src" / "mutated.py"
+    mut_p.write_text(_big_py("m2"), encoding="utf-8")
+    os.utime(mut_p, (t0 + 40.0, t0 + 40.0))
+    norm_mut = Path(os.path.realpath(str(mut_p))).as_posix()
+    (sdir / "state.json").write_text(
+        json.dumps({
+            "version": 1,
+            "queue": [
+                {
+                    "priority": 2,
+                    "kind": "digest",
+                    "dedupe_key": f"digest:src/mutated.py:{stale_sha1}",
+                    "project": str(repo),
+                    "rel_path": "src/mutated.py",
+                    "full_path": norm_mut,
+                    "file_sha256": stale_sha1,
+                    "root_cid": "worker-q",
+                    "files": ["src/mutated.py"],
+                    "prompt": "stale",
+                    "title": "Sidecar Digest: mutated.py",
+                    "created_at_ts": t0 + 35.0,
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    r_drop = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 40.0)
+    assert r_drop["dispatched"] is None
+    assert r_drop["skipped_reason"] == "stale_digest_sha"
+    assert r_drop["queue_len"] == 0
+    assert len(spawn_log) == 1
+
+    # Case C: queued digest item blocked by digest_history 1800s cooldown in _can_dispatch_item.
+    mut_sha2 = hashlib.sha256(mut_p.read_bytes()).hexdigest()
+    (sdir / "state.json").write_text(
+        json.dumps({
+            "version": 1,
+            "digest_history": {
+                norm_mut: {
+                    "last_dispatched_at": t0 + 100.0,
+                    "last_sha": stale_sha1,
+                    "first_seen_sha": mut_sha2,
+                    "first_seen_at": t0 + 40.0,
+                }
+            },
+            "queue": [
+                {
+                    "priority": 2,
+                    "kind": "digest",
+                    "dedupe_key": f"digest:src/mutated.py:{mut_sha2}",
+                    "project": str(repo),
+                    "rel_path": "src/mutated.py",
+                    "full_path": norm_mut,
+                    "file_sha256": mut_sha2,
+                    "root_cid": "worker-q",
+                    "files": ["src/mutated.py"],
+                    "prompt": "fresh",
+                    "title": "Sidecar Digest: mutated.py",
+                    "created_at_ts": t0 + 150.0,
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    r_cd = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 200.0)
+    assert r_cd["dispatched"] is None
+    assert r_cd["skipped_reason"] == "digest_file_cooldown"
+    assert len(spawn_log) == 1
