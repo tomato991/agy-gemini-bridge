@@ -5,6 +5,15 @@ All notable changes to `agy-gemini-bridge` are documented in this file.
 ## [Unreleased] - 2026-12-08
 
 ### Added
+- **Wave 5 Out-of-Band Swarm Sidecar & Systemd Service (`swarm_sidecar.py`, `bin/agy-bridge`, `fast_cli.py`, `bridge.py`, `usage_report.py`, `deploy/agy-bridge-sidecar.service`)**:
+  - Added `agy-bridge sidecar {start,stop,status,once}` fast-path CLI dispatch, `pyproject.toml` module registration, `usage_report` sidecar status + source attribution (`swarm_sidecar_audit`, `swarm_sidecar_log`, `swarm_sidecar_digest`, `caller_kind="swarm_sidecar"`), and `Swarm Sidecar` summary line under `3d. Utilization & Swarm Adoption`.
+  - Implemented 3 opportunistic producers: **P1** Active Worktree Incremental Diff Blind-Audit (`>=60` lines or new `HEAD`, archived to `00_STATE/swarm_sidecar/audits/`, surfaced once per session in `agy_guard` `PreInvocation`), **P1** Worker Failed-Command Log Compression (`>4 KiB` read-only tail of `transcript.jsonl` + step `output.txt`, routed Local `<=4500c` / Web `4 Hydrogen` `>4500c`), and **P2** Idle-Only Hot-File Rolling Digest Pre-Warming (`>=2` reads of `>250L` files when `free_slots >= 2 & P0 == 0 & P1 == 0`).
+  - Added fail-closed Anti-Rate-Limit Governor splitting `web_allowed` vs `local_allowed`, pausing globally on `mode=off`/`autopilot=false`/`sidecar_enabled=false`, pausing Web on Chrome unreachable/`legacy_lock_held`/`free_slots < 2`/account cooldowns, enforcing `>=8s` P1 & `>=20s` P2 pacing, forcing `reuse_existing=True` + `no_launch=True`, stripping `AGY_BRIDGE_COLD`, and using `4 Hydrogen / High` (0 heavy slots).
+  - Added portable systemd `--user` unit template `deploy/agy-bridge-sidecar.service` (`%h/.local/bin/agy-bridge sidecar start --foreground --interval 5`, `AGY_BRIDGE_NO_LAUNCH=1`).
+- **Wave 4 Worktree-Safe M2 Pre-Digest, Dynamic Slot Borrow & Code-First Stop Blind-Audit (`agy_guard.py`)**:
+  - Resolved `/tmp/*-wt-*` worktree paths sharing `git_common_dir` and mentioned repo dirs in `_build_swarm_m2_footer` (`<80ms` p95) while rejecting unrelated paths and secrets.
+  - Added token-threshold M2 routing (`<=1800`-tok files to Local `:11435` when healthy, `>1800`-tok to Web `4 Hydrogen / High`), dynamic P0-preserving slot borrow (`min(3, free_slots - 1)` when `heavy_busy == 0`, preserving `>=1` P0 slot), and locked `m2_inflight.json` `(rel, sha)` deduplication.
+  - Upgraded post-commit `stop_blind_audit` to rank source/test files ahead of docs (`README`/`CHANGELOG`), guarantee real `git diff HEAD~1 HEAD` inclusion (or emit `stop_blind_audit_skipped` on empty diff), and avoid `rem2` starvation.
 - **Wave 3 Two-Lane Model Routing & Elastic Fast-Lane Allocation (`autopilot.py`, `pool_router.py`, `bridge.py`)**:
   - Routed Heavy Lane (`4 Neon` / `XHigh`, `360s`–`900s`, `max_heavy_tabs = 2` per account) for `architecture`, `blind-audit` (`>=400L`), `repo_planning`, `--files`/`--diff`, and multi-file deep analysis, while dedicating Fast Lane (`4 Hydrogen` / `High`, `240s`, `2` reserved / up to `4` elastic slots) to `digest`, `read-digest`, `log-compress` (`4501..16000` chars or local overflow), M2 `hot_file_predigest` (`>8 KiB`), `<400L` `stop_blind_audit`, lightweight non-`repo_planning` `research` pre-dispatch, and fallback (`4 Carbon` retired from automatic defaults/cascades).
 - **Local `:11435` Context Overflow Guard & Transparent Failover (`pool_router.py`, `bridge.py`)**:
@@ -34,6 +43,8 @@ All notable changes to `agy-gemini-bridge` are documented in this file.
 - **Structured Failover Guard, Pool Reset, Carbon UI & Guard Pre-Dispatch (`bridge.py`, `pool_router.py`, `web_relay.py`, `upgrade_ops.py`, `agy_guard.py`, `autopilot.py`)**:
   - Guarded `_is_failover_eligible_error` against structured validation/caller faults (`ValueError`/`TypeError`/`KeyError`, `-32600..-32602`, `invalid params`/`unknown tool`) and restricted `429` matching to status-prefixed HTTP/rate-limit contexts so `429` numbers in logs do not trigger false account cooldowns.
   - Fixed single-account `consecutive_errors` / `cooldown_until_ts` reset on success, `4 Carbon` UI picker polling/retries, upload shadow-DOM/hook mounting with cascade wall-clock budget and `upgrade_ops.py` dynamic `server_version`, and semantic skip guards preventing false-positive zero-context pre-dispatch on session-referential and mutation prompts.
+- **Wave 4 Worker, Watchdog, UDS Context & Hot-MCP Fixes (`agy_guard.py`, `autopilot.py`, `mcp_server.py`)**:
+  - Fixed `_build_uds_ctx` ancestor PID resolution, `autopilot._reap_spawned_workers` `waitpid` vs `Popen.poll()` race, `_start_worker_watchdog` bounded non-blocking lock (`timeout_s=2.0`) before `os._exit(124)`, and `mcp_server` single-flight key `(thinking, mode, compact)` + env lookups inside `_scoped_ctx_env`.
 
 ## [3.2.0] - 2026-12-05
 

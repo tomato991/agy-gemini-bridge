@@ -23,6 +23,12 @@ Reading large files, exploring repositories, or running long RFC iterations insi
 3. **Dual-End Git Co-Maintenance (`AGY_PATCH_V1` Patch Factory)**: `patch_factory.py` (`676` LOC pure stdlib) enforces `.agy-bridge-policy.toml` private-remote hard-blocks (`*.wd.in`, RFC1918, `airgap`), 6 routing gates, `<=90 KB` AST interface stubs, isolated worktree compile-repair loops, and Octopus batch pre-merge verification before publishing `refs/bridge/verified/<id>` for `agy-bridge land`. `patch_applier.py` (`403` LOC pure stdlib) applies diffs in `0.31 ms` across 3 tiers (`Exact` -> `AST` -> `git merge-file`) with `LAZY_ELISION_REJECTED`, CRLF/BOM preservation, and symlink-parent containment.
 4. **Ablation-Proven Context Diet & Sub-Millisecond Hot Paths**: Blinded 9-run (`3x3`) context ablation (`eval_context_ablation.py`) scored pruned domain docs `100.00 / 100` (`KEEP B_pruned_domain`) vs `67.18` (`A_full`, `87,053 B`) and `59.00` (`C_minimal_root`, `269 B`) within a `<= 1,800 B` resident `AGENTS.md` and `<= 3,500 B` `SKILL.md` budget enforced by `9` `bridge_lint.py` invariants (`single_extract_js_ssot`, `mcp_tool_cap_yagni` `<= 8` tools, zero CJK/Emoji/host paths, and `3.2.0` lockstep). Incremental funnel caching scans `8.59 MB` of logs in `0.53 ms` warm (`66.9 ms` CLI end-to-end), `fast_cli.py` dispatches `presets` in `37.92 ms`, and lazy `agy_guard.py` regexes cold-import in `25.49 ms` (`12.18 ms` cached).
 
+### Wave 4 & Wave 5: Continuous Web Swarm Co-Processor (Unreleased)
+
+- **Wave 4 Worktree-Safe M2 Pre-Digest, Dynamic Borrow & Code-First Stop Blind-Audit (`agy_guard.py`, `autopilot.py`, `mcp_server.py`)**: `_build_swarm_m2_footer` now resolves sibling worktrees (`/tmp/*-wt-*` sharing `git_common_dir`) and mentioned repo dirs while rejecting unrelated paths/secrets; `_fire_and_forget_uds_digest` routes `<=1800`-tok files to Local `:11435` (when healthy) and `>1800`-tok files to Web `4 Hydrogen / High`, dynamically borrows up to `min(3, free_slots - 1)` slots when `heavy_busy == 0` (preserving `>=1` P0 slot), and deduplicates `(rel, sha)` via locked `m2_inflight.json`. Post-commit `stop_blind_audit` ranks source/test files ahead of docs, guarantees `git diff HEAD~1 HEAD` (or emits `stop_blind_audit_skipped` on empty diff), and avoids `rem2` starvation. Fixed `_build_uds_ctx` ancestor PID, `autopilot._reap_spawned_workers` `waitpid` vs `Popen.poll()` race, `_start_worker_watchdog` bounded `timeout_s=2.0` lock before `os._exit(124)`, and `mcp_server` single-flight key `(thinking, mode, compact)` + env lookups inside `_scoped_ctx_env`.
+- **Wave 5 Out-of-Band Swarm Sidecar (`swarm_sidecar.py`, `agy-bridge sidecar`, `usage_report.py`, `deploy/agy-bridge-sidecar.service`)**: Runs continuously out-of-band with **P1** Active Worktree Incremental Diff Blind-Audit (`>=60` lines or new `HEAD`, archived under `00_STATE/swarm_sidecar/audits/`, surfaced once per session in `agy_guard` `PreInvocation`), **P1** Worker Failed-Command Log Compression (`>4 KiB` read-only tail of `transcript.jsonl` + step `output.txt`, routed Local `<=4500c` / Web `4 Hydrogen` `>4500c`), and **P2** Idle-Only Hot-File Rolling Digest Pre-Warming (`>=2` reads of `>250L` files when `free_slots >= 2 & P0 == 0 & P1 == 0`). A fail-closed Anti-Rate-Limit Governor splits `web_allowed` vs `local_allowed`, pauses globally on `mode=off`/`autopilot=false`/`sidecar_enabled=false`, pauses Web on Chrome unreachable/`legacy_lock_held`/`free_slots < 2`/account cooldowns, enforces `>=8s` P1 & `>=20s` P2 pacing, forces `reuse_existing=True` + `no_launch=True`, strips `AGY_BRIDGE_COLD`, and runs solely on `4 Hydrogen / High` (0 heavy slots). Manage via `agy-bridge sidecar {start,stop,status,once}` or install the user unit:
+  `mkdir -p ~/.config/systemd/user && cp deploy/agy-bridge-sidecar.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now agy-bridge-sidecar.service`.
+
 ### Wave 3 & Safe Single-Account Concurrency Updates (Unreleased)
 
 - **Two-Lane Model Routing & Retired `4 Carbon` (`autopilot.py`, `pool_router.py`, `bridge.py`)**: Dedicated **Heavy Lane** (`4 Neon` / `XHigh`, `360s`–`900s`, up to `max_heavy_tabs=2` per account) handles `architecture`, `blind-audit` (`>=400L`), `repo_planning`, `--files`/`--diff`, and multi-file deep analysis. Dedicated **Fast Lane** (`4 Hydrogen` / `High`, `240s`, `2` reserved / up to `4` elastic slots) handles `digest`, `read-digest`, `log-compress` (`4501..16000` chars or local overflow), M2 `hot_file_predigest` (`>8 KiB`), `<400L` `stop_blind_audit`, lightweight non-`repo_planning` `research` pre-dispatch, and cascade fallback (`4 Carbon` retired from automatic defaults and cascades).
@@ -297,7 +303,7 @@ Recommended AGY versions: **`agy >= 1.5.16`** for `~/.agents/skills` (`--legacy-
 ## Reference
 
 <details>
-<summary><strong>Installation Options & Full CLI Reference (35 Subcommands)</strong></summary>
+<summary><strong>Installation Options & Full CLI Reference (36 Subcommands)</strong></summary>
 
 ```bash
 ./install.sh [OPTIONS]
@@ -334,6 +340,7 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
 | `pools` | Multi-Pool | Inspect live multi-pool readiness: Local `:11435`, Web Gemini accounts (`/u/{i}/app`), opt-in HTTP API, and `browser-harness` (`--json`) |
 | `fanout` | Fast Path | Parallel batch execution with per-task scoped leases (`--specs`, `--concurrency`, `--mode`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
 | `daemon` | Fast Path | Manage persistent `WarmPoolDaemon` (`start`, `status`, `stop`, `reset`) |
+| `sidecar` | Sidecar | Manage out-of-band Swarm Sidecar co-processor (`start`, `stop`, `status`, `once`, `--foreground`, `--interval`, `--dry-run`, `--json`) |
 | `autopilot` | Autopilot | Toggle persistent autopilot (`on`, `off`, `status`, `--mode advisory\|hybrid\|enforce\|shadow`, `--no-warm`, `--stop-daemon`) |
 | `jobs` | Autopilot | Inspect, wait on, or cancel async background jobs (`list`, `status`, `wait`, `cancel`, `--job-id`, `--timeout`) |
 | `handoff` | Session Bridge | Extract sanitized `<= 24 KiB` `HANDOFF.md` from Antigravity brain session (`--from-brain`, `--project`, `--out`) |
@@ -452,7 +459,8 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
 
 | Path | Role |
 | :--- | :--- |
-| `bridge.py` / `fast_cli.py` | Core CLI (`35` subcommands), fast zero-`bridge.py` dispatcher, 7-folder bus, `run`/`ask`/`fanout`/`presets`/`pools`/`upgrade`/`patch-apply`/`factory`/`land`/`lint`/`eval-context`, smart inline & bundle planner, WAL `sync-worker`, `submit`, `pull-doc`, `collect`, `watch` |
+| `bridge.py` / `fast_cli.py` | Core CLI (`36` subcommands), fast zero-`bridge.py` dispatcher, 7-folder bus, `run`/`ask`/`fanout`/`presets`/`pools`/`upgrade`/`patch-apply`/`factory`/`land`/`lint`/`eval-context`/`sidecar`, smart inline & bundle planner, WAL `sync-worker`, `submit`, `pull-doc`, `collect`, `watch` |
+| `swarm_sidecar.py` / `deploy/` | Out-of-band Swarm Sidecar (`start`, `stop`, `status`, `once`), P1 worktree audit & failed-log compression, P2 hot-file digest pre-warming, fail-closed Governor, and `deploy/agy-bridge-sidecar.service` systemd user template |
 | `mcp_worker.py` / `upgrade_ops.py` | Per-epoch UDS worker (`SchemaCompatAdapter`, `DrainController`, `0o600` UDS, macOS `<=103`-byte fallback) and staged XDG/epoch `agy-bridge upgrade` orchestrator |
 | `network_profile.py` | Unified proxy table, `--disable-quic` Chrome launch args, `<=85k` UTF-16 synthetic paste + `AGY_EOF` canary, and single-`.txt` bundle helpers |
 | `patch_applier.py` / `patch_factory.py` | `AGY_PATCH_V1` 3-tier anchored applier (`403` LOC), `.agy-bridge-policy.toml` security gate, parallel worktree factory (`676` LOC) & `agy-bridge land` |

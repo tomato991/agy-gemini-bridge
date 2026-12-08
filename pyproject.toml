@@ -37,6 +37,7 @@ py-modules = [
   "prompt_presets",
   "relay_daemon",
   "sanitizer",
+  "swarm_sidecar",
   "upgrade_ops",
   "usage_report",
   "web_relay",
