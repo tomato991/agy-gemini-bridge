@@ -698,6 +698,67 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
                     ]
                     self.assertGreaterEqual(len(decisions), 1)
 
+    def test_benchmark_local_imperative_no_nudge_and_execution_model_no_carbon_resurrection(self) -> None:
+        cfg_dir = self.home_dir / ".config" / "agy-gemini-bridge"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path = cfg_dir / "guard.json"
+
+        for prompt in ("我们自己的benchmark测试呢立即执行", "马上跑一下我们的benchmark测试", "跑一下benchmark"):
+            res = agy_guard.classify_prompt_intent(
+                prompt,
+                session_ctx={"cum_read_lines": 700, "cum_read_bytes": 40000, "large_files_count": 1},
+            )
+            self.assertFalse(res["would_nudge"], (prompt, res))
+
+        # Legacy default_engineering_model="4 Carbon" must NEVER resurrect 4 Carbon
+        cfg_path.write_text(
+            json.dumps({
+                "mode": "hybrid",
+                "default_execution_model": "4 Neon",
+                "default_execution_thinking": "XHigh",
+                "default_engineering_model": "4 Carbon",
+                "default_engineering_thinking": "High",
+            }),
+            encoding="utf-8",
+        )
+        r_exec = agy_guard.classify_prompt_intent("给 MeshDecimator.cpp 生成一套完整的边界单元测试")
+        self.assertEqual((r_exec["recommended_model"], r_exec["recommended_thinking"]), ("4 Neon", "XHigh"))
+
+        cfg_path.write_text(
+            json.dumps({
+                "mode": "hybrid",
+                "default_engineering_model": "4 Carbon",
+                "default_engineering_thinking": "High",
+            }),
+            encoding="utf-8",
+        )
+        r_legacy = agy_guard.classify_prompt_intent("给 MeshDecimator.cpp 生成一套完整的边界单元测试")
+        self.assertEqual((r_legacy["recommended_model"], r_legacy["recommended_thinking"]), ("4 Neon", "XHigh"))
+
+        # Everyday PreInvocation fast lane uses 4 Hydrogen / High when attached Chrome is ready
+        import autopilot
+
+        cfg_path.write_text(
+            json.dumps({
+                "mode": "hybrid",
+                "browser_policy": "existing-only",
+                "existing_attached_bg_dispatch": True,
+                "local_llm_auto": False,
+            }),
+            encoding="utf-8",
+        )
+        with mock.patch.object(autopilot, "probe_existing_chrome_ready", return_value=(True, {"ready": True, "port": 9222}), create=True):
+            with mock.patch.object(autopilot, "spawn_background_job", return_value={"dispatched": True, "job_id": "job-fast-h"}, create=True) as spy_fast:
+                res_ev = agy_guard.evaluate_hook(
+                    "agy",
+                    "PreInvocation",
+                    {"conversationId": "fast-h-1", "cwd": str(self.work_dir), "lastUserInput": "Compare SQLite vs DuckDB for local analytics"},
+                )
+                self.assertEqual(spy_fast.call_count, 1)
+                self.assertEqual(spy_fast.call_args.kwargs.get("model"), "4 Hydrogen")
+                self.assertEqual(spy_fast.call_args.kwargs.get("thinking"), "High")
+                self.assertIn("4 Hydrogen / High", res_ev["injectSteps"][0]["systemMessage"]["systemMessage"])
+
 
 if __name__ == "__main__":
     unittest.main()

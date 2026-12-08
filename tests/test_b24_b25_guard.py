@@ -231,8 +231,8 @@ def test_b24a_log_compress_omits_project_sets_timeouts_and_surfaces_hint(guard_e
 
     p_web = frames[1]["params"]
     assert p_web["mode"] == "auto"
-    assert p_web["model"] == "4 Neon"
-    assert p_web["thinking"] == "XHigh"
+    assert p_web["model"] == "4 Hydrogen"
+    assert p_web["thinking"] == "High"
     assert p_web["source"] == "log_compress"
     assert "project" not in p_web
     assert p_web.get("timeout_seconds") == 120
@@ -398,3 +398,77 @@ def test_b25_deleted_last_git_cwd_gracefully_skips(guard_env: Dict[str, Path]) -
     shutil.rmtree(repo)
     res = agy_guard.evaluate_hook("agy", "Stop", {"conversationId": cid, "cwd": str(home)})
     assert res == {}
+
+
+def test_b26_posttooluse_archive_result_read_on_idle_session_does_not_crash(guard_env: Dict[str, Path]) -> None:
+    home, broot = guard_env["home"], guard_env["bridge_root"]
+    arch_file = broot / "03_ARCHIVE" / "t_idle" / "t_idle.result.md"
+    arch_file.parent.mkdir(parents=True, exist_ok=True)
+    arch_file.write_text("# Result\nOK\n", encoding="utf-8")
+
+    res = agy_guard.evaluate_hook(
+        "agy",
+        "PostToolUse",
+        {
+            "conversationId": "conv-b26-idle",
+            "cwd": str(home),
+            "toolCall": {"id": "rd-arch-idle", "name": "read_file", "args": {"Path": str(arch_file)}},
+            "tool_response": {"output": "# Result\nOK\n"},
+        },
+    )
+    assert res == {}
+
+
+def test_stop_blind_audit_skips_when_heavy_slots_busy_and_honors_cfg_model(
+    guard_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import autopilot  # noqa: E402
+
+    repo, rt, broot = guard_env["repo"], guard_env["rt"], guard_env["bridge_root"]
+    tracked = _init_git_repo(repo)
+    _write_lines(tracked, 220, prefix="busy_edit")
+
+    # Lock all heavy slots so heavy_all_busy=True
+    sdir = broot / "00_STATE" / "browser_slots"
+    sdir.mkdir(parents=True, exist_ok=True)
+    import fcntl as _fcntl
+
+    locks = []
+    try:
+        for i in range(4):
+            fd = os.open(str(sdir / f"heavy_{i}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            locks.append(fd)
+        with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "b_heavy.sock", rt / "active_epoch.json") as srv:
+            monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
+            dispatched = agy_guard._maybe_dispatch_stop_blind_audit(
+                "agy",
+                str(repo),
+                {"p1_stop_blind_audit": True, "autopilot": True, "default_heavy_model": "4 Neon", "default_heavy_thinking": "XHigh"},
+                {"conversationId": "conv-stop-busy", "cwd": str(repo)},
+                "hybrid",
+            )
+            assert dispatched is False
+            time.sleep(0.05)
+            assert len(srv.frames) == 0
+    finally:
+        for fd in locks:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+            os.close(fd)
+
+    # Once heavy slots are free, dispatch succeeds and reads cfg default_heavy_model/thinking
+    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "b_free.sock", rt / "active_epoch.json") as srv:
+        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
+        dispatched_ok = agy_guard._maybe_dispatch_stop_blind_audit(
+            "agy",
+            str(repo),
+            {"p1_stop_blind_audit": True, "autopilot": True, "default_heavy_model": "4 Neon", "default_heavy_thinking": "XHigh"},
+            {"conversationId": "conv-stop-free", "cwd": str(repo)},
+            "hybrid",
+        )
+        assert dispatched_ok is True
+        frames = srv.wait_for(1, timeout=1.5)
+        assert len(frames) == 1
+        assert frames[0]["params"]["model"] == "4 Neon"
+        assert frames[0]["params"]["thinking"] == "XHigh"
+        assert autopilot.are_all_browser_slots_busy(is_heavy=True) is False

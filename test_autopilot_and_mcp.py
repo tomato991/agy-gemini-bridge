@@ -1915,7 +1915,13 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
             m, th, tmo = autopilot.resolve_model_routing({}, task_type=tt)
             self.assertEqual((m, th, tmo), ("4 Neon", "XHigh", 420), tt)
         self.assertEqual(autopilot.resolve_model_routing({}, model="4 Hydrogen"), ("4 Hydrogen", "High", 240))
-        for tier, extra in (("everyday", {}), ("research", {}), ("everyday", {"execution_writing": True}), ("heavy", {"repo_planning": True})):
+        for tier, extra, expected in (
+            ("everyday", {}, ("4 Hydrogen", "High")),
+            ("research", {}, ("4 Neon", "XHigh")),
+            ("everyday", {"execution_writing": True}, ("4 Hydrogen", "High")),
+            ("heavy", {"repo_planning": True}, ("4 Neon", "XHigh")),
+            ("everyday", {"model": "4 Neon"}, ("4 Neon", "XHigh")),
+        ):
             plan = autopilot.evaluate_predispatch_plan(
                 "Analyze trade-offs of distributed consensus protocols in detail.",
                 tier=tier,
@@ -1924,7 +1930,7 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
                 **extra,
             )
             self.assertTrue(plan["dispatch"], (tier, extra, plan))
-            self.assertEqual((plan["model"], plan["thinking"]), ("4 Neon", "XHigh"), (tier, extra))
+            self.assertEqual((plan["model"], plan["thinking"]), expected, (tier, extra))
         plan_h = autopilot.evaluate_predispatch_plan(
             "Explain TCP vs UDP.",
             tier="everyday",
@@ -1933,6 +1939,127 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
             model="4 Hydrogen",
         )
         self.assertEqual((plan_h["model"], plan_h["thinking"]), ("4 Hydrogen", "High"))
+
+    def test_b27_worker_forwards_explicit_flags_and_correlation_ids(self) -> None:
+        import bridge  # noqa: E402
+
+        fake_proc = mock.MagicMock(pid=777791)
+        fake_proc.poll.return_value = 0
+        with mock.patch("subprocess.Popen", return_value=fake_proc):
+            disp_exp = autopilot.spawn_background_job(
+                prompt="Explain TCP vs UDP.",
+                model="4 Hydrogen",
+                thinking=None,
+                timeout_seconds=321,
+                pool="web-gemini",
+                source="autopilot_hook",
+                decision_id="dec-b27-1",
+                trigger_id="trig-b27-1",
+                session_hash="sess-b27-1",
+                offload_id="off-b27-1",
+                attempt_id="att-b27-1",
+                caller_kind="coordinator",
+                dedup_window_s=0,
+            )
+            disp_def = autopilot.spawn_background_job(
+                prompt="Audit consensus edge cases",
+                model=None,
+                thinking=None,
+                dedup_window_s=0,
+            )
+        self.assertTrue(disp_exp["dispatched"])
+        self.assertTrue(disp_def["dispatched"])
+
+        rec_exp = autopilot.get_job(disp_exp["job_id"])
+        rec_def = autopilot.get_job(disp_def["job_id"])
+        assert rec_exp is not None and rec_def is not None
+        self.assertTrue(rec_exp["model_explicit"])
+        self.assertFalse(rec_exp["thinking_explicit"])
+        self.assertEqual(rec_exp["caller_kind"], "coordinator")
+        self.assertEqual(rec_exp["timeout_source"], "explicit")
+        self.assertFalse(rec_def["model_explicit"])
+        self.assertFalse(rec_def["thinking_explicit"])
+
+        seen_ns: List[argparse.Namespace] = []
+
+        def _fake_cmd_run(ns: argparse.Namespace) -> Dict[str, Any]:
+            seen_ns.append(ns)
+            return {"status": "OK", "task_id": "t-b27", "channel": "cdp", "result_md": "OK"}
+
+        with mock.patch.object(bridge, "cmd_run", side_effect=_fake_cmd_run):
+            rc1 = autopilot._execute_worker_job(disp_exp["job_id"])
+            rc2 = autopilot._execute_worker_job(disp_def["job_id"])
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+
+        ns1, ns2 = seen_ns[0], seen_ns[1]
+        self.assertTrue(ns1.timeout_explicit)
+        self.assertEqual(ns1.timeout, 321)
+        self.assertTrue(ns1.model_explicit)
+        self.assertFalse(ns1.thinking_explicit)
+        self.assertEqual(ns1.pool, "web-gemini")
+        self.assertEqual(ns1.source, "autopilot_hook")
+        self.assertEqual(ns1.caller_kind, "coordinator")
+        self.assertEqual(
+            bridge._extract_correlation_kwargs(ns1),
+            {
+                "trigger_id": "trig-b27-1",
+                "decision_id": "dec-b27-1",
+                "session_hash": "sess-b27-1",
+                "offload_id": "off-b27-1",
+                "attempt_id": "att-b27-1",
+            },
+        )
+        self.assertTrue(ns2.timeout_explicit)
+        self.assertFalse(ns2.model_explicit)
+        self.assertFalse(ns2.thinking_explicit)
+        self.assertEqual(ns2.source, "mcp_background")
+        self.assertEqual(bridge._extract_correlation_kwargs(ns2), {})
+
+    def test_b32_probe_existing_chrome_ready_uses_effective_max_slots_and_is_heavy(self) -> None:
+        import web_relay  # noqa: E402
+
+        with mock.patch.object(
+            web_relay,
+            "discover_cdp_endpoint",
+            return_value={"reachable": True, "state": "http_ok", "source": "http_json_version", "port": 9222},
+        ):
+            with mock.patch.object(
+                autopilot,
+                "get_browser_slot_summary",
+                return_value={
+                    "max_slots": 6,
+                    "effective_max_slots": 2,
+                    "busy_slots": 2,
+                    "free_slots": 0,
+                    "all_busy": False,
+                    "heavy_all_busy": False,
+                    "legacy_lock_held": False,
+                },
+            ):
+                ok_eff, info_eff = autopilot.probe_existing_chrome_ready(timeout_s=0.05)
+                self.assertFalse(ok_eff)
+                self.assertEqual(info_eff["reason"], "no_free_browser_slot")
+                self.assertEqual(info_eff["max_parallel_tabs"], 2)
+
+            with mock.patch.object(
+                autopilot,
+                "get_browser_slot_summary",
+                return_value={
+                    "max_slots": 6,
+                    "effective_max_slots": 4,
+                    "busy_slots": 1,
+                    "free_slots": 3,
+                    "all_busy": False,
+                    "heavy_all_busy": True,
+                    "legacy_lock_held": False,
+                },
+            ):
+                ok_light, _ = autopilot.probe_existing_chrome_ready(timeout_s=0.05, is_heavy=False)
+                ok_heavy, info_heavy = autopilot.probe_existing_chrome_ready(timeout_s=0.05, is_heavy=True)
+                self.assertTrue(ok_light)
+                self.assertFalse(ok_heavy)
+                self.assertEqual(info_heavy["reason"], "no_free_browser_slot")
 
 
 if __name__ == "__main__":
