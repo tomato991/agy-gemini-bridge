@@ -33,14 +33,14 @@ def test_resolve_max_parallel_tabs_priority_and_clamping(tmp_path: Path, monkeyp
     monkeypatch.delenv("AGY_BRIDGE_MAX_PARALLEL_TABS", raising=False)
 
     # Default when neither explicit, env, nor guard.json exists
-    assert web_relay.DEFAULT_MAX_PARALLEL_TABS == 6
+    assert web_relay.DEFAULT_MAX_PARALLEL_TABS == 4
     assert web_relay.MIN_PARALLEL_TABS == 1
     assert web_relay.MAX_PARALLEL_TABS == 8
-    assert web_relay.resolve_max_parallel_tabs() == 6
+    assert web_relay.resolve_max_parallel_tabs() == 4
 
     # guard.json fallback + malformed guard.json safety
     guard_file.write_text("{not-valid-json", encoding="utf-8")
-    assert web_relay.resolve_max_parallel_tabs() == 6
+    assert web_relay.resolve_max_parallel_tabs() == 4
 
     guard_file.write_text(json.dumps({"max_parallel_tabs": 5}), encoding="utf-8")
     assert web_relay.resolve_max_parallel_tabs() == 5
@@ -166,7 +166,10 @@ def test_slot_pool_saturation_queues_and_times_out(tmp_path: Path) -> None:
             assert "all 2 parallel slots are busy" in str(exc_info.value)
 
 
-def test_get_browser_slot_pool_status_probes(tmp_path: Path) -> None:
+def test_get_browser_slot_pool_status_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "fake_home"))
+    monkeypatch.delenv("AGY_BRIDGE_MAX_PARALLEL_TABS", raising=False)
+    monkeypatch.delenv("AGY_BRIDGE_MAX_HEAVY_TABS", raising=False)
     bridge_root = tmp_path / "bridge"
 
     st0 = web_relay.get_browser_slot_pool_status(bridge_root=bridge_root, max_slots=3)
@@ -177,9 +180,9 @@ def test_get_browser_slot_pool_status_probes(tmp_path: Path) -> None:
         "busy_slot_ids": [],
         "legacy_lock_held": False,
         "all_busy": False,
-        "max_heavy_slots": 3,
+        "max_heavy_slots": 2,
         "heavy_busy_slots": 0,
-        "heavy_free_slots": 3,
+        "heavy_free_slots": 2,
         "heavy_busy_slot_ids": [],
         "heavy_all_busy": False,
         "effective_max_slots": 3,
@@ -385,7 +388,11 @@ def test_generated_relay_script_executes_focus_free_cdp_and_closes_on_error(
     assert any(m == "Target.closeTarget" and p.get("targetId") == "bg-tab-err" for m, p in err_cdp_calls)
 
 
-def test_relay_via_browser_harness_parallel_returns_slot_metadata(tmp_path: Path) -> None:
+def test_relay_via_browser_harness_parallel_returns_slot_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "fake_home"))
+    monkeypatch.setenv("AGY_BRIDGE_MAX_HEAVY_TABS", "3")
     bridge_root = tmp_path / "bridge"
     fake_harness = tmp_path / "browser-harness"
     fake_harness.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")

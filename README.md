@@ -23,6 +23,13 @@ Reading large files, exploring repositories, or running long RFC iterations insi
 3. **Dual-End Git Co-Maintenance (`AGY_PATCH_V1` Patch Factory)**: `patch_factory.py` (`676` LOC pure stdlib) enforces `.agy-bridge-policy.toml` private-remote hard-blocks (`*.wd.in`, RFC1918, `airgap`), 6 routing gates, `<=90 KB` AST interface stubs, isolated worktree compile-repair loops, and Octopus batch pre-merge verification before publishing `refs/bridge/verified/<id>` for `agy-bridge land`. `patch_applier.py` (`403` LOC pure stdlib) applies diffs in `0.31 ms` across 3 tiers (`Exact` -> `AST` -> `git merge-file`) with `LAZY_ELISION_REJECTED`, CRLF/BOM preservation, and symlink-parent containment.
 4. **Ablation-Proven Context Diet & Sub-Millisecond Hot Paths**: Blinded 9-run (`3x3`) context ablation (`eval_context_ablation.py`) scored pruned domain docs `100.00 / 100` (`KEEP B_pruned_domain`) vs `67.18` (`A_full`, `87,053 B`) and `59.00` (`C_minimal_root`, `269 B`) within a `<= 1,800 B` resident `AGENTS.md` and `<= 3,500 B` `SKILL.md` budget enforced by `9` `bridge_lint.py` invariants (`single_extract_js_ssot`, `mcp_tool_cap_yagni` `<= 8` tools, zero CJK/Emoji/host paths, and `3.2.0` lockstep). Incremental funnel caching scans `8.59 MB` of logs in `0.53 ms` warm (`66.9 ms` CLI end-to-end), `fast_cli.py` dispatches `presets` in `37.92 ms`, and lazy `agy_guard.py` regexes cold-import in `25.49 ms` (`12.18 ms` cached).
 
+### Wave 3 & Safe Single-Account Concurrency Updates (Unreleased)
+
+- **Two-Lane Model Routing & Retired `4 Carbon` (`autopilot.py`, `pool_router.py`, `bridge.py`)**: Dedicated **Heavy Lane** (`4 Neon` / `XHigh`, `360s`–`900s`, up to `max_heavy_tabs=2` per account) handles `architecture`, `blind-audit` (`>=400L`), `repo_planning`, `--files`/`--diff`, and multi-file deep analysis. Dedicated **Fast Lane** (`4 Hydrogen` / `High`, `240s`, `2` reserved / up to `4` elastic slots) handles `digest`, `read-digest`, `log-compress` (`4501..16000` chars or local overflow), M2 `hot_file_predigest` (`>8 KiB`), `<400L` `stop_blind_audit`, lightweight non-`repo_planning` `research` pre-dispatch, and cascade fallback (`4 Carbon` retired from automatic defaults and cascades).
+- **Single-Account Anti-Rate-Limit Safe Defaults & Multi-Account Scaling (`web_relay.py`, `pool_router.py`, `autopilot.py`, `_bridge_util.py`)**: Tightened per-account defaults to `max_parallel_tabs = 4` (`1..8`), `max_heavy_tabs = 2` (`1..max_parallel_tabs`), `per_account_max_tabs = 4`, `per_account_max_heavy_tabs = 2`, `launch_pace_seconds = 3.0` (`0.0..10.0`), and `warm_tabs_max = 4` (`0..8`, preferring warm-tab reuse over cold `/app` loads). Single-account Web Gemini empirically hits upstream rejections / `/sorry` above ~4 concurrent tabs; scale horizontally to `6..8+` parallel slots via `gemini_account_indices` / `gemini_account_urls`.
+- **Local `:11435` Context Overflow Guard & HTTP 402 Isolation (`pool_router.py`, `bridge.py`)**: Added `DEFAULT_LOCAL_SMALL_FILE_MAX_BYTES = 8192`, conservative `1800`-token input pre-check for `n_ctx=4096`, and `BridgeContextOverflowError` transparent `--mode auto` failover to Web `4 Hydrogen / High` without marking `:11435` unhealthy. HTTP 402 billing cooldown skips `http-api` pre-socket and pre-hop while preserving primary `browser-harness` errors (`last_non_billing_exc`).
+- **Guard Wave 3 & Wall-Clock / Lane Occupancy KPIs (`agy_guard.py`, `hooks.json`, `analytics.py`, `usage_report.py`)**: `PostToolUse` now covers `mcp_agy-fast_fast_run_checks` / `fast_run_checks` with `log_compress` routing (`<=4500` chars local / `4501..16000` Web `4 Hydrogen`); `Stop` adds `<=900s` fresh-commit fallback (`>=50L`, secret-filtered diff, `<400L` -> `4 Hydrogen` / `>=400L` -> `4 Neon`); `PreInvocation` surfaces `<=1200`-char redacted completed-job excerpts; per-file slice promotion tightens to `180` lines or `>=3` slices; M2 injects pre-digest maps + warm UDS CLI hints; `bridge-usage` adds `Wall-Clock Occ.` (`1-tab`, `total-tabs`) and `Lane Occupancy` (`Heavy-Lane` vs `Fast-Lane`) alongside legacy JSON keys.
+
 ### Recent Reliability & Official Telemetry Updates (Post-`v3.2.0` Unreleased)
 
 - **Official AGY Analytics Alignment (`analytics.py`, `usage_report.py`, `mcp_server.py`)**: Removed the synthetic `4x` multiplier (`compounded_tokens_saved_est`, `AGYSaved4x`) across events, JSON/Markdown/X-thread/HTML/SVG reports, and CLI tables while staying 100% backward-compatible with legacy JSONL rows. Aligned `PRICING_RATES_PER_1M` (`hydrogen`, `carbon`, `neon`, `opus_5_5`, optional `usage_pricing.json` override), added `api_equiv_cost_usd` (`0.0` for `local-llm`), `avg_input_per_task`, and optional `official_agy_snapshot` integration.
@@ -145,7 +152,7 @@ flowchart LR
     end
 
     subgraph CHAN["Execution Channels (--mode auto)"]
-        CH1["1. browser-harness (6-Slot CDP session_id)"]
+        CH1["1. browser-harness (4-Slot Two-Lane CDP session_id)"]
         CH2["2. Playwright CDP (DevToolsActivePort / :9222)"]
         CH3["3. ego-browser (WarmPoolDaemon UDS)"]
         CH4["4. Local 4B Sentinel (:11435 <= 10K chars)"]
@@ -178,9 +185,9 @@ Default bus root: `~/.local/share/agy-gemini-bridge/bridge_work` (override via `
 
 ![Smart Trigger Engine and Hybrid Guard](assets/trigger_hybrid_guard.svg)
 
-- **Guard Modes (`advisory` | `hybrid` | `enforce` | `shadow` | `off`)**: Recommended `mode="hybrid"` pairs non-blocking `PreInvocation` role-aware nudges with strict `PreToolUse` hard-blocking once cumulative reads exceed `3` large files or `2,000` lines / `100 KiB` (soft warning at `1,200` lines / `60 KiB`, per-file slice promotion at `400` lines).
+- **Guard Modes (`advisory` | `hybrid` | `enforce` | `shadow` | `off`)**: Recommended `mode="hybrid"` pairs non-blocking `PreInvocation` role-aware nudges with strict `PreToolUse` hard-blocking once cumulative reads exceed `3` large files or `2,000` lines / `100 KiB` (soft warning at `1,200` lines / `60 KiB`, per-file slice promotion at `180` lines or `>= 3` slices).
 - **4-Layer Classifier (`100.0%` recall, `0.0%` FP)**: Unwraps `<USER_REQUEST>` & blockquotes, skips Layer-0 exemptions (worker briefs, trivial acks, slash commands, local git-only clauses), requires `>= 2` distinct files for `local_multi_doc`, eliminates `everyday -> heavy` siphoning, and detects pasted stacktraces/CI logs (`PASTED_LOG_STACK_RE`), PR/`git diff` reviews, and engineering test/script drafting.
-- **Budget & Lifecycle Hardening**: Deduplicates normalized read paths across `read_file`, `Read`, `mcp_agy-fast_fast_read_slices`, and `view_file`; tracks `0.5x` soft-budget on `>= 8 KiB` search/command outputs; auto-expires zombie `in_progress` locks after `900s` TTL; ignores `"Error:"` substrings inside valid Markdown bodies; classifies `background_in_flight` cleanly in `Stop` audits; and deduplicates repeated non-nudged `PreInvocation` telemetry per episode.
+- **Budget, Log Compression & Post-Commit Audit Hardening**: Deduplicates normalized read paths across `read_file`, `Read`, `mcp_agy-fast_fast_read_slices`, and `view_file`; covers `mcp_agy-fast_fast_run_checks` / `fast_run_checks` in `PostToolUse` (`log_compress`: `<=4500` chars local / `4501..16000` Web `4 Hydrogen`); tracks `0.5x` soft-budget on `>= 8 KiB` search/command outputs; auto-expires zombie `in_progress` locks after `900s` TTL; runs `stop_blind_audit` (`>=50L`, `<=900s` fresh-commit fallback with secret-filtered diff scoping, `<400L` -> `4 Hydrogen` / `>=400L` -> `4 Neon`); surfaces `<=1200`-char redacted completed-job excerpts in `PreInvocation`; and pairs M2 pre-digest maps (`>8 KiB` / `>=150L`) with warm UDS CLI hints.
 
 <details>
 <summary>Mermaid Trigger & Hybrid Guard Flowchart</summary>
@@ -192,8 +199,8 @@ flowchart TD
     L0 -- "No" --> SCORE["Clause Split + 4-Layer Scoring (Stacktraces, PR Diffs, >=2 Docs)"]
     SCORE --> SENS{"Apply trigger_sensitivity & Session Read Pressure"}
     SENS -- "Below Threshold / Light Edit Anchor" --> SKIP
-    SENS -- "Heavy (planning / audit / diff)" --> TIER1["Tier 1: 4 Neon / XHigh (360s) + Strict Doc Budget"]
-    SENS -- "Everyday / Execution / Q&A" --> TIER2["Tier 2: 4 Neon / XHigh (360s Default; 4 Hydrogen / High Fallback)"]
+    SENS -- "Heavy (planning / audit / diff)" --> TIER1["Heavy Lane: 4 Neon / XHigh (360s-900s, Cap 2)"]
+    SENS -- "Fast / Everyday / Utility" --> TIER2["Fast Lane: 4 Hydrogen / High (240s, 2 Reserved / 4 Elastic)"]
     TIER1 --> GUARD{"PreToolUse in hybrid / enforce"}
     TIER2 --> GUARD
     GUARD -- "<= 3 Large Files & <= 2000 Lines / 100 KiB" --> ALLOW["Allow Read (+0.5x Soft Budget on >=8 KiB Search/Cmd)"]
@@ -208,7 +215,7 @@ flowchart TD
 
 ![Multi-Tab Parallel Relay and Mid-Stream Grace](assets/parallel_streaming_flow.svg)
 
-- **Deadlock-Free 6-Slot Pool & 12-Job Queue**: Up to `max_parallel_tabs = 6` (`1..8`) concurrent `browser-harness` tabs run in parallel, with heavy tasks (`4 Neon` or `XHigh`) capped at `max_heavy_tabs = 4` (acquiring heavy-first then standard slot to prevent deadlocks). The background queue holds up to `max_concurrent_bg_jobs = 12` (`1..16`), paced globally at `launch_pace_seconds = 1.5` (`0.0..10.0`) with an adaptive circuit breaker (`CIRCUIT_BREAKER_MIN_TABS = 2`, `30s` cooldown on HTTP `429` or `2` errors, recovery after `5` successes or `900s`).
+- **Deadlock-Free 4-Slot Two-Lane Pool & Multi-Account Scaling**: Single-account safe defaults cap concurrency at `max_parallel_tabs = 4` (`1..8`, `AGY_BRIDGE_MAX_PARALLEL_TABS`) and `max_heavy_tabs = 2` (`1..max_parallel_tabs`, `AGY_BRIDGE_MAX_HEAVY_TABS`) — keeping Heavy Lane (`4 Neon` or `XHigh`) at `2` slots while reserving `2` dedicated Fast Lane slots (which elastically borrow up to all `4` slots when the heavy lane is idle). Per-account defaults mirror these limits (`per_account_max_tabs = 4`, `per_account_max_heavy_tabs = 2`), paced at `launch_pace_seconds = 3.0` (`0.0..10.0`, `AGY_BRIDGE_LAUNCH_PACE_SECONDS`) with `warm_tabs_max = 4` (`0..8`, `AGY_BRIDGE_WARM_TABS_MAX`) to reuse warm tabs instead of frequent cold `/app` loads. Empirically, single-account Web Gemini hits upstream rejections / `/sorry` above ~4 concurrent tabs; scale horizontally to `6..8+` parallel slots via `gemini_account_indices` / `gemini_account_urls`. The background queue holds up to `max_concurrent_bg_jobs = 12` (`1..16`) with an adaptive circuit breaker (`CIRCUIT_BREAKER_MIN_TABS = 2`, `30s` cooldown on HTTP `429` or `2` errors, recovery after `5` successes or `900s`).
 - **Zero OS Focus Stealing**: `relay_via_browser_harness()` attaches explicit CDP `session_id` handles (`Target.createTarget(..., background=True)` + `Target.attachToTarget(..., flatten=True)` + `Emulation.setFocusEmulationEnabled` + `Page.setWebLifecycleState("active")`), cleaning only its own tab in `finally:` (`AGY_BRIDGE_LEGACY_SINGLE_TAB=1` reverts to legacy single-tab switching). Concurrent tasks isolate snapshots in `04_SNAPSHOTS/_tasks/<taskId>/<repo>/`.
 - **Adaptive Mid-Stream Grace & Fail-Closed Recovery**: All 3 relay wait loops extend active streaming up to `min(360, max(120, timeout))` seconds (`AGY_BRIDGE_STREAM_GRACE_SECONDS`) while the stop button stays active and output grows monotonically within `60s` idle windows, plus file-size compensation (`+60s` per `64 KiB` above `64 KiB`, capped at `900s`). Timeouts preserve `partial_md` (`partial_chars`, `partial_path`, `partial_preview`) in `02_OUTBOX/<taskId>.partial.md` and `.chat_url` sidecars. `bridge_run` fast-fails saturated pools at `15s` (`queued_async`), auto-promotes at `120s` (`promoted_to_async`), and supports `<2ms` cached 3-tier PreInvocation pre-dispatch (`predispatch_tiers`: `everyday`, `research`, `heavy_explicit`).
 
@@ -218,14 +225,14 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     participant A as AGY / MCP Server
-    participant P as Slot Pool (6 Slots / 4 Heavy)
+    participant P as Slot Pool (4 Slots / 2 Heavy)
     participant C as Chrome CDP (session_id)
     participant B as 02_OUTBOX & 03_ARCHIVE
 
     A->>P: bridge_run (15s Fast-Fail Pre-Check)
     alt Slots Saturated > 15s
         P-->>A: Return queued_async + job_id
-    else Slot Acquired (1.5s Pacer)
+    else Slot Acquired (3.0s Pacer)
         P->>C: Target.createTarget(background=True) + attachToTarget(flatten=True)
         C-->>P: Persist early .chat_url sidecar
         alt Normal Stream Completion (20 KiB DOM Chunks)
@@ -241,16 +248,16 @@ sequenceDiagram
 
 ---
 
-## 3-Tier Model Routing and Quota Offload
+## Two-Lane Model Routing and Quota Offload
 
-![3-Tier Model Routing and Quota Separation](assets/routing_quota_matrix.svg)
+![Two-Lane Model Routing and Quota Separation](assets/routing_quota_matrix.svg)
 
-| Tier | Model & Thinking | Default Timeout | Scope |
+| Lane / Tier | Model & Thinking | Default Timeout | Scope & Concurrency |
 | :--- | :--- | ---: | :--- |
-| **Deep Plan & Audit** *(default)* | `4 Neon` / `XHigh` *(UI fallback `XHigh -> Extra High -> High`)* | `360s` | `repo_planning` across `files=[...]`, `architecture`, `blind-audit`, `--files`, `--diff`, deep reviews |
-| **Everyday & Execution** *(default)* | `4 Neon` / `XHigh` | `360s` | Everyday Q&A, comparisons, `open_consult_everyday`, `research`, `content-draft`, `design-canvas`, `data-analysis` |
-| **Fast Fallback / Manual Override** | `4 Hydrogen` / `High` (or `4 Neon` at `Low` / `Medium`) | `240s` | Optional `--model "4 Hydrogen"` fallback/override (`4 Carbon` retired) |
-| **Local Sentinel** | `127.0.0.1:11435` OpenAI-compatible (`local_llm_auto=true` default for short `everyday` / `wish-compress`) | — | Zero-cloud fast-path (`<= 6000` auto / `<= 10000` explicit chars, no `--attach`) |
+| **Heavy Lane** *(deep plan & audit)* | `4 Neon` / `XHigh` *(UI fallback `XHigh -> Extra High -> High`)* | `360s`–`900s` | `repo_planning` (`files=[...]`), `architecture`, `blind-audit` (`>=400L`), `--files`, `--diff`, multi-file deep analysis (`max_heavy_tabs=2` / account) |
+| **Fast Lane** *(dedicated & elastic)* | `4 Hydrogen` / `High` | `240s` | `digest`, `read-digest`, `log-compress` (`4501..16000` chars or `:11435` overflow), M2 `hot_file_predigest` (`>8 KiB`), `<400L` `stop_blind_audit`, lightweight non-`repo_planning` `research` pre-dispatch, and fallback (`2` reserved / up to `4` elastic slots; `4 Carbon` retired) |
+| **Local Sentinel** | `127.0.0.1:11435` OpenAI-compatible (`local_llm_auto=true`) | `30s`–`60s` | Zero-cloud fast-path (`<= 6000` auto / `<= 10000` explicit chars, `<= 1800`-token pre-check for `n_ctx=4096`, `DEFAULT_LOCAL_SMALL_FILE_MAX_BYTES = 8192`); `BridgeContextOverflowError` transparently fails over in `--mode auto` to Web `4 Hydrogen / High` without marking `:11435` unhealthy |
+| **HTTP API Pool** *(opt-in fallback)* | `api_pool_enabled` (`gemini-2.5-pro`) | `120s` | Pre-socket & pre-hop skip during HTTP `402` billing cooldown; preserves primary `browser-harness` errors (`last_non_billing_exc`) |
 
 `trigger_sensitivity` presets: `conservative` (explicit / heaviest prompts only), **`balanced`** *(default, precision-first calibration)*, and `proactive` (earlier multi-doc & action triggering while preserving Layer-0 exemptions).
 
@@ -259,13 +266,11 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    REQ["Classified Task + Attachments"] --> HEAVY{"Heavy: repo_planning, blind-audit, files/diff, or XHigh?"}
-    HEAVY -- "Yes" --> T1["4 Neon / XHigh (360s, Heavy Slot Cap 4)"]
-    HEAVY -- "No" --> MAN{"Manual --model 4 Hydrogen?"}
-    MAN -- "Yes" --> T3["4 Hydrogen / High (240s Fallback)"]
-    MAN -- "No" --> LOC{"Local-Only or <=10K Offline Fallback?"}
-    LOC -- "Yes" --> T4["Local 4B :11435 (0 Cloud Tokens)"]
-    LOC -- "No" --> T2["4 Neon / XHigh (360s Default)"]
+    REQ["Classified Task + Attachments"] --> HEAVY{"Heavy: repo_planning, architecture, blind-audit >=400L, files/diff?"}
+    HEAVY -- "Yes" --> T1["Heavy Lane: 4 Neon / XHigh (360s-900s, Cap 2/acct)"]
+    HEAVY -- "No" --> LOC{"Local :11435 Eligible (<=1800 tok, <=8 KiB small file)?"}
+    LOC -- "Yes" --> T4["Local 4B :11435 (Overflow -> Web 4 Hydrogen)"]
+    LOC -- "No" --> T2["Fast Lane: 4 Hydrogen / High (240s, 2 Reserved / 4 Elastic)"]
 ```
 
 </details>
@@ -284,8 +289,8 @@ Recommended AGY versions: **`agy >= 1.5.16`** for `~/.agents/skills` (`--legacy-
 | `mcp_agy-gemini-bridge_bridge_usage` | Query invocations, token spend, direct `1x` offload & official AGY analytics, pools & guard funnel | `days` (`14` default, `0` = all-time), `today`, `model`, `channel`, `task_type`, `include_synthetic`, `format` (`summary` \| `json`) |
 
 - **Stage-0 Attribution & Slash Commands**: `mcp_server.py` auto-backfills missing `trigger_id` (`agent:<first-8-of-ANTIGRAVITY_CONVERSATION_ID>`) and `decision_id` inside `try/except`. Use `/bridge` (or `/agy-gemini-bridge`) for single-call autopilot/offload control and `/bridge-usage` (`today`, `<days>`, `all`, `json`) for terminal telemetry.
-- **5-Hook Lifecycle (`hooks.json` -> `agy_guard.py`)**: `SessionStart` (`3s`, probes channels via zero-`Popen` `libSystem`/`libproc` on macOS into `env_<hash>.json`), `PreInvocation` (`3s`, Smart Trigger + `detect_visual_artifact_intent` routing diagrams/SVGs/illustrations to `design-canvas` + `<2ms` cached local-health 3-tier pre-dispatch + `REMINDER_DRIFT_HINT` `<= 180`-char long-session reminder on `> 6` turns), `PreToolUse` (`3s`, deduped read budget + `900s` lock TTL), `PostToolUse` (`3s`, `0.5x` search/command soft budget + `02_OUTBOX`/`03_ARCHIVE`/`jobs` collection), and `Stop` (`4s`, `stop_audit` telemetry).
-- **Telemetry & Funnel Retention (`v3.2.0`)**: `agy-bridge usage`, `agy-bridge analytics` (Zero-CDN HTML dashboard & X-thread export), and `agy-bridge guard funnel` report Pure-Tokens `1x` direct offload & official AGY analytics alignment, multi-pool/account/cascade/preset/re-ingest counters, `(agy_pid, starttime)` session attribution, incremental `.guard_funnel_cache.v1.json` caching (`0.53 ms` warm scan on `8.59 MB` logs), and `6 x 15 MiB = 90 MiB` `.guard_funnel.lock`-synchronized rotation (`.1..5`).
+- **5-Hook Lifecycle (`hooks.json` -> `agy_guard.py`)**: `SessionStart` (`3s`, probes channels via zero-`Popen` `libSystem`/`libproc` on macOS into `env_<hash>.json`), `PreInvocation` (`3s`, Smart Trigger + `detect_visual_artifact_intent` + `<2ms` cached 3-tier pre-dispatch + `<=1200`-char redacted completed-job excerpt surfacing + `REMINDER_DRIFT_HINT` on `> 6` turns), `PreToolUse` (`3s`, deduped read budget + `180`-line / `>=3`-slice promotion + `900s` lock TTL), `PostToolUse` (`3s`, `run_command` & `mcp_agy-fast_fast_run_checks` / `fast_run_checks` `log_compress` routing + `0.5x` soft budget + `02_OUTBOX`/`03_ARCHIVE`/`jobs` collection), and `Stop` (`4s`, `stop_audit` telemetry + `stop_blind_audit` with `<=900s` fresh-commit fallback `>=50L`).
+- **Telemetry & Funnel Retention (`v3.2.0`)**: `agy-bridge usage`, `agy-bridge analytics` (Zero-CDN HTML dashboard & X-thread export), and `agy-bridge guard funnel` report Pure-Tokens `1x` direct offload & official AGY analytics alignment, `Wall-Clock Occ.` (`1-tab`, `total-tabs`) & `Lane Occupancy` (`Heavy-Lane` vs `Fast-Lane`) KPIs alongside legacy JSON keys, multi-pool/account/cascade/preset/re-ingest counters, `(agy_pid, starttime)` session attribution, incremental `.guard_funnel_cache.v1.json` caching (`0.53 ms` warm scan on `8.59 MB` logs), and `6 x 15 MiB = 90 MiB` `.guard_funnel.lock`-synchronized rotation (`.1..5`).
 
 ---
 
@@ -317,7 +322,7 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
 | Command | Category | Purpose & Key Flags |
 | :--- | :--- | :--- |
 | `setup` | DX & Setup | Link plugin/skills, write `guard.json`, init local bus, run `doctor` (`--mode`, `--browser-policy`, `--trigger-sensitivity`, `--with-drive`, `--legacy-skill`, `--offline`, `--dry-run`, `--force`, `--workspace`, `--json`) |
-| `doctor` | DX & Setup | Strictly read-only diagnostics: Python, `PATH`, version lockstep, stale MCPs, `guard.json`, slot pool (`busy=X/6, heavy=Y/4`), channels, Gemini HTTPS (`--offline`, `--workspace`, `--timeout`, `--cdp-url`, `--json`) |
+| `doctor` | DX & Setup | Strictly read-only diagnostics: Python, `PATH`, version lockstep, stale MCPs, `guard.json`, slot pool (`busy=X/4, heavy=Y/2`), channels, Gemini HTTPS (`--offline`, `--workspace`, `--timeout`, `--cdp-url`, `--json`) |
 | `run` / `ask` | Fast Path | Single-process offload (`ask` is an ergonomic alias): `agy-bridge run "Prompt" [--project .] [--files ...]` (`--title`, `--type`, `--diff`, `--from-brain`, `--model`, `--thinking`, `--mode`, `--transport`, `--preset`, `--compact` / `--no-compact`, `--no-cache`, `--account-url`, `--full-stdout`, `--reuse-existing`, `--no-launch`, `--timeout`, `--synthetic`) |
 | `presets` | Poteto-Mode | List the 6 wish-driven prompt presets (`wish-plan`, `wish-audit`, `wish-implement`, `wish-debug`, `wish-compress`, `wish-patch`) (`--json`) |
 | `lint` | Context Audit | Enforce 9 structural invariants (prose byte budgets, `mcp_shim.py` cap, hygiene, fast imports, schemas, airgap policy, `single_extract_js_ssot`, `mcp_tool_cap_yagni`, version lockstep) (`--skip-version-lockstep`, `--json`) |
@@ -383,10 +388,13 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
   "default_execution_thinking": "XHigh",
   "default_heavy_model": "4 Neon",
   "default_heavy_thinking": "XHigh",
-  "max_parallel_tabs": 6,
-  "max_heavy_tabs": 4,
+  "max_parallel_tabs": 4,
+  "max_heavy_tabs": 2,
+  "per_account_max_tabs": 4,
+  "per_account_max_heavy_tabs": 2,
   "max_concurrent_bg_jobs": 12,
-  "launch_pace_seconds": 1.5,
+  "launch_pace_seconds": 3.0,
+  "warm_tabs_max": 4,
   "bg_dispatch_max_chars": 4000,
   "warn_once_deny": false,
   "extra_whitelist_segments": [],
@@ -395,7 +403,7 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
     "cum_lines_hard": 2000,
     "cum_bytes_soft": 61440,
     "cum_bytes_hard": 102400,
-    "per_file_slice_promote_lines": 400
+    "per_file_slice_promote_lines": 180
   }
 }
 ```
@@ -406,7 +414,7 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
 | `AGY_GEMINI_BRIDGE_REMOTE` | Override `rclone` remote (default `gdrive:AGY_GEMINI_BRIDGE`) |
 | `AGY_BRIDGE_TELEMETRY_DIR` / `AGY_BRIDGE_DEFAULT_TELEMETRY_DIR` | Override telemetry directory or fallback path |
 | `AGY_BRIDGE_GUARD_MODE` / `AGY_BRIDGE_BROWSER_POLICY` / `AGY_BRIDGE_TRIGGER_SENSITIVITY` | Override `guard.json` `mode`, `browser_policy`, or `trigger_sensitivity` |
-| `AGY_BRIDGE_MAX_PARALLEL_TABS` / `AGY_BRIDGE_MAX_HEAVY_TABS` / `AGY_BRIDGE_LAUNCH_PACE_SECONDS` | Override slot pool (`1..8`, `6`), heavy cap (`4`), and global launch pacer (`1.5s`) |
+| `AGY_BRIDGE_MAX_PARALLEL_TABS` / `AGY_BRIDGE_MAX_HEAVY_TABS` / `AGY_BRIDGE_LAUNCH_PACE_SECONDS` / `AGY_BRIDGE_WARM_TABS_MAX` | Override slot pool (`1..8`, `4`), heavy cap (`1..max_parallel_tabs`, `2`), global launch pacer (`0.0..10.0`, `3.0s`), and warm tab pool (`0..8`, `4`) |
 | `AGY_BRIDGE_STREAM_GRACE_SECONDS` / `AGY_BRIDGE_HARNESS_LOCK_TIMEOUT` | Override adaptive mid-stream grace (`min(360, max(120, timeout))`) and slot lock timeout |
 | `AGY_BRIDGE_LEGACY_SINGLE_TAB` | Set `1` to revert `browser-harness` to legacy single-tab switching |
 | `AGY_BRIDGE_LOCK_FAST_FAIL_S` / `AGY_BRIDGE_MCP_SYNC_BUDGET_S` | Override `bridge_run` busy-slot fast-fail (`15s`) and sync auto-promote budget (`120s`) |
@@ -449,7 +457,7 @@ Global flags before or after subcommands: `--bridge-root <dir>`, `--remote <rclo
 | `network_profile.py` | Unified proxy table, `--disable-quic` Chrome launch args, `<=85k` UTF-16 synthetic paste + `AGY_EOF` canary, and single-`.txt` bundle helpers |
 | `patch_applier.py` / `patch_factory.py` | `AGY_PATCH_V1` 3-tier anchored applier (`403` LOC), `.agy-bridge-policy.toml` security gate, parallel worktree factory (`676` LOC) & `agy-bridge land` |
 | `pool_router.py` / `prompt_presets.py` | Multi-Pool Gemini Router (`local-11435`, multi-account `/u/{i}/app` rotation, model cascade, HTTP API) & Poteto-Mode wish presets / filler stripping / re-ingest compaction |
-| `web_relay.py` / `gemini_dom_js.py` | `browser-harness` explicit-`session_id` 6-slot/4-heavy scheduler, `1.5s` pacer, circuit breaker, CDP, `ego-browser`, `:11435`, unified `StreamSettleTracker` (8s code-fence stall latch), `EXTRACT_RESPONSE_MARKDOWN_JS` 4-tier DOM/SVG SSOT, `gemini_dom_js.py` composer-scoped Send/Stop, dropzone/paste fallback, hidden-mirror filter, signature-only delta probes, hybrid `WeakSet` turn identity & `.chat_url` |
+| `web_relay.py` / `gemini_dom_js.py` | `browser-harness` explicit-`session_id` 4-slot/2-heavy two-lane scheduler, `3.0s` pacer, `warm_tabs_max=4`, circuit breaker, CDP, `ego-browser`, `:11435`, unified `StreamSettleTracker` (8s code-fence stall latch), `EXTRACT_RESPONSE_MARKDOWN_JS` 4-tier DOM/SVG SSOT, `gemini_dom_js.py` composer-scoped Send/Stop, dropzone/paste fallback, hidden-mirror filter, signature-only delta probes, hybrid `WeakSet` turn identity & `.chat_url` |
 | `relay_daemon.py` | Persistent `WarmPoolDaemon` UDS server & IPC client importing `StreamSettleTracker` + `EXTRACT_RESPONSE_MARKDOWN_JS` from `web_relay` (`ping`, `status`, `relay`, `reset`, `shutdown`) |
 | `autopilot.py` | Autopilot toggle, 3-tier `resolve_model_routing` (`360s`/`240s`/`180s`), `12`-slot background job queue, `fcntl.flock` sidecars, `.chat_url` |
 | `dx_ops.py` / `guard_ops.py` | Cross-platform `setup`, read-only `doctor` (stale MCP & slot probes), and `guard` CLI ops (`status`, `funnel`, `mode`, `test-prompt`, `reset-env`) |

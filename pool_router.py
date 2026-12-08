@@ -386,7 +386,7 @@ def _acct_lock(br, fn, fsync=True):
             _save_json(sp, st, fsync=fsync, sort_keys=fsync, indent=(2 if fsync else None))
         return res
     return _with_lock(lp, _run)
-def _rank_accts(cands, accts, now, excl, mn, has_att, max_t=6, max_h=4, is_heavy=False):
+def _rank_accts(cands, accts, now, excl, mn, has_att, max_t=4, max_h=2, is_heavy=False):
     clean, deg = [], []
     for oidx, (idx, url) in enumerate(cands):
         if excl and url in excl:
@@ -410,8 +410,8 @@ def acquire_web_account_lease(bridge_root, *, is_heavy=False, has_attachments=Fa
     if bridge_root is None:
         return next(({"account_index": i, "account_url": u, "lease_id": f"ephemeral_{os.urandom(4).hex()}"} for i, u in cands if u not in excl), None)
     raw_mt, raw_mh = c.get("per_account_max_tabs"), c.get("per_account_max_heavy_tabs")
-    mt = int((raw_mt if raw_mt is not None else c.get("max_parallel_tabs", 6)) or 0)
-    mh = int((raw_mh if raw_mh is not None else c.get("max_heavy_tabs", 4)) or 0)
+    mt = int((raw_mt if raw_mt is not None else c.get("max_parallel_tabs", 4)) or 0)
+    mh = int((raw_mh if raw_mh is not None else c.get("max_heavy_tabs", 2)) or 0)
     ttl = max(1.0, float(c.get("account_lease_ttl_s", DEFAULT_LEASE_TTL_S) or 0))
     mn = model.strip().lower() if type(model) is str else (str(model).strip().lower() if model else "")
     def _mut(st):
@@ -937,7 +937,7 @@ def resolve_adaptive_sync_budget_s(
     model: str = "",
     thinking: str = "",
     heavy_busy: int = 0,
-    max_heavy: int = 4,
+    max_heavy: int = 2,
     prompt_chars: int = 0,
     explicit_override: bool = False,
 ) -> float:
@@ -954,7 +954,8 @@ def resolve_adaptive_sync_budget_s(
         or (not lt and "low" not in lm and "medium" not in lm)
     )
     is_heavy_model = ("neon" in lm) or ("xhigh" in lm) or (lt == "xhigh") or is_carbon_heavy
-    congested = int(heavy_busy) >= max(1, int(max_heavy) - 1)
+    mh = max(1, int(max_heavy))
+    congested = int(heavy_busy) >= (mh if mh <= 2 else mh - 1)
     heavy_audit = (str(task_type or "").strip().lower() == "blind-audit") and is_heavy_model
     if congested or heavy_audit:
         return min(base, 60.0)

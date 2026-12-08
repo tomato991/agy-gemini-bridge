@@ -75,21 +75,21 @@ def test_config_precedence_clamping_and_heavy_model_detection(
     ):
         monkeypatch.delenv(var, raising=False)
 
-    assert web_relay.DEFAULT_MAX_PARALLEL_TABS == 6
-    assert web_relay.DEFAULT_MAX_HEAVY_TABS == 4
-    assert web_relay.DEFAULT_LAUNCH_PACE_SECONDS == 1.5
+    assert web_relay.DEFAULT_MAX_PARALLEL_TABS == 4
+    assert web_relay.DEFAULT_MAX_HEAVY_TABS == 2
+    assert web_relay.DEFAULT_LAUNCH_PACE_SECONDS == 3.0
     assert web_relay.MIN_LAUNCH_PACE_SECONDS == 0.0
     assert web_relay.MAX_LAUNCH_PACE_SECONDS == 10.0
 
-    assert web_relay.resolve_max_parallel_tabs() == 6
-    assert web_relay.resolve_max_heavy_tabs() == 4
-    assert web_relay.resolve_launch_pace_seconds() == 1.5
+    assert web_relay.resolve_max_parallel_tabs() == 4
+    assert web_relay.resolve_max_heavy_tabs() == 2
+    assert web_relay.resolve_launch_pace_seconds() == 3.0
 
     # guard.json fallback + malformed safety
     guard_file.write_text("{bad-json", encoding="utf-8")
-    assert web_relay.resolve_max_parallel_tabs() == 6
-    assert web_relay.resolve_max_heavy_tabs() == 4
-    assert web_relay.resolve_launch_pace_seconds() == 1.5
+    assert web_relay.resolve_max_parallel_tabs() == 4
+    assert web_relay.resolve_max_heavy_tabs() == 2
+    assert web_relay.resolve_launch_pace_seconds() == 3.0
 
     guard_file.write_text(
         json.dumps(
@@ -150,29 +150,29 @@ def test_heavy_lane_isolation_leaves_fast_slots_available(
     q: multiprocessing.Queue = ctx.Queue()
     workers: List[multiprocessing.Process] = []
 
-    for _ in range(4):
+    for _ in range(2):
         p = ctx.Process(target=_mp_hold_slot, args=(str(tmp_path), True, 0.8, 0.0, q))
         p.start()
         workers.append(p)
 
     try:
-        acquired_heavy = [q.get(timeout=5.0) for _ in range(4)]
+        acquired_heavy = [q.get(timeout=5.0) for _ in range(2)]
         assert all(item[0] == "ok" for item in acquired_heavy), acquired_heavy
 
         status = web_relay.get_browser_slot_pool_status(tmp_path)
-        assert status["max_slots"] == 6
-        assert status["busy_slots"] == 4
+        assert status["max_slots"] == 4
+        assert status["busy_slots"] == 2
         assert status["free_slots"] == 2
-        assert status["max_heavy_slots"] == 4
-        assert status["heavy_busy_slots"] == 4
+        assert status["max_heavy_slots"] == 2
+        assert status["heavy_busy_slots"] == 2
         assert status["heavy_free_slots"] == 0
-        assert status["heavy_busy_slot_ids"] == [0, 1, 2, 3]
+        assert status["heavy_busy_slot_ids"] == [0, 1]
         assert status["heavy_all_busy"] is True
         assert status["all_busy"] is False
-        assert status["effective_max_slots"] == 6
+        assert status["effective_max_slots"] == 4
         assert status["cooldown_remaining_s"] == 0.0
 
-        # 5th heavy request times out quickly with WebRelayError (never steals the 2 fast slots)
+        # 3rd heavy request times out quickly with WebRelayError (never steals the 2 fast slots)
         with pytest.raises(web_relay.WebRelayError):
             with web_relay._browser_harness_slot_pool(
                 bridge_root=tmp_path,
@@ -188,16 +188,16 @@ def test_heavy_lane_isolation_leaves_fast_slots_available(
             is_heavy=False,
             pace_seconds=0.0,
             wait_timeout=0.5,
-        ) as (slot_5, _):
-            assert slot_5 in (4, 5)
+        ) as (slot_3, _):
+            assert slot_3 in (2, 3)
             with web_relay._browser_harness_slot_pool(
                 bridge_root=tmp_path,
                 is_heavy=False,
                 pace_seconds=0.0,
                 wait_timeout=0.5,
-            ) as (slot_6, _):
-                assert slot_6 in (4, 5)
-                assert slot_6 != slot_5
+            ) as (slot_4, _):
+                assert slot_4 in (2, 3)
+                assert slot_4 != slot_3
     finally:
         for p in workers:
             p.join(timeout=5.0)
