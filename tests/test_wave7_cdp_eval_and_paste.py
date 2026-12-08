@@ -8,6 +8,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest import mock
@@ -43,35 +45,67 @@ const fs = require("node:fs");
 const cfg = JSON.parse(fs.readFileSync(0, "utf8"));
 const execCalls = [];
 const dispatched = [];
+const replaceCalls = [];
+
+function serializeNode(n) {
+  if (!n) return "";
+  if (n.nodeType === 3) return String(n.textContent || "");
+  const tag = String(n.tagName || "").toLowerCase();
+  if (tag === "br") return "<br>";
+  const inner = (n.children && n.children.length) ? n.children.map(serializeNode).join("") : String(n._text || "");
+  return "<" + tag + ">" + inner + "</" + tag + ">";
+}
+
+function makeDomNode(tag) {
+  const node = {
+    nodeType: 1,
+    tagName: String(tag || "div").toUpperCase(),
+    children: [],
+    _text: "",
+    appendChild: (ch) => { node.children.push(ch); return ch; },
+  };
+  Object.defineProperty(node, "textContent", {
+    get: () => node.children.length ? node.children.map((c) => c.textContent || "").join("") : node._text,
+    set: (v) => { node.children = []; node._text = String(v); },
+  });
+  return node;
+}
 
 function makeEl(kind) {
   let _text = cfg.initialText || "";
-  let _html = cfg.initialHtml || "";
+  let _children = [];
   let _val = cfg.initialValue || "";
   const classes = new Set(kind === "ql" ? ["ql-editor"] : []);
   const el = {
     tagName: kind === "textarea" ? "TEXTAREA" : "DIV",
     classList: { contains: (c) => classes.has(c) },
     focus: () => {},
+    replaceChildren: (...nodes) => {
+      replaceCalls.push(nodes.map((n) => String((n && n.tagName) || "")));
+      _children = nodes;
+      _text = nodes.map((n) => (n && n.textContent) || "").join("\n");
+    },
     dispatchEvent: (ev) => {
       dispatched.push({ type: ev.type, inputType: ev.inputType || "", bubbles: Boolean(ev.bubbles) });
       if (ev.type === "paste" && !cfg.rejectPaste && ev.clipboardData) {
+        _children = [];
         _text = ev.clipboardData.getData("text/plain");
       }
       return true;
     },
   };
+  Object.defineProperty(el, "children", { get: () => _children });
   Object.defineProperty(el, "textContent", {
     get: () => _text,
-    set: (v) => { _text = String(v); },
+    set: (v) => { _children = []; _text = String(v); },
   });
   Object.defineProperty(el, "innerText", {
     get: () => _text,
-    set: (v) => { _text = String(v); },
+    set: (v) => { _children = []; _text = String(v); },
   });
   Object.defineProperty(el, "innerHTML", {
-    get: () => _html,
-    set: (v) => { _html = String(v); _text = ""; },
+    get: () => _children.length ? _children.map(serializeNode).join("") : (cfg.initialHtml || ""),
+    set: () => { throw new TypeError("TrustedHTML"); },
   });
   Object.defineProperty(el, "value", {
     get: () => _val,
@@ -87,11 +121,12 @@ global.window = {
 };
 global.document = {
   querySelector: (sel) => {
-    if (cfg.kind === "ql" && sel === ".ql-editor") return el;
+    if (cfg.kind === "ql" && (sel === ".ql-editor" || sel === "rich-textarea .ql-editor")) return el;
     if (cfg.kind === "plain" && sel === 'div[contenteditable="true"]') return el;
     if (cfg.kind === "textarea" && sel === "textarea") return el;
     return null;
   },
+  createElement: (tag) => makeDomNode(tag),
   createRange: () => ({ selectNodeContents: () => {} }),
   execCommand: (cmd, _ui, val) => {
     execCalls.push({ cmd, val });
@@ -109,15 +144,22 @@ global.DataTransfer = class DataTransfer {
 };
 global.ClipboardEvent = class ClipboardEvent extends global.Event {};
 
+let res;
+if (cfg.chunks) {
+  global.window.__agyPromptChunks = cfg.chunks.slice();
+}
 const fn = eval("(" + cfg.fnSrc + ")");
-const res = fn({ selectors: cfg.selectors || ['div[contenteditable="true"]', "textarea"], text: cfg.text });
+res = fn(cfg.fnArg !== undefined ? cfg.fnArg : { selectors: cfg.selectors || ['div[contenteditable="true"]', "textarea"], text: cfg.text });
 process.stdout.write(JSON.stringify({
   res,
   execCalls,
   dispatched,
+  replaceCalls,
+  childTags: el.children.map((c) => c.tagName),
   finalText: el.textContent,
   finalHtml: el.innerHTML,
   finalValue: el.value,
+  chunksRemaining: Boolean(global.window.__agyPromptChunks),
 }));
 """
 
@@ -128,27 +170,44 @@ def test_wave7_paste_and_clear_js_fast_quill_and_legacy_contracts() -> None:
     assert "execCommand" in gemini_dom_js.INSERT_TEXT_JS
     assert "ClipboardEvent" in gemini_dom_js.SYNTHETIC_PASTE_JS
     assert "DataTransfer" in gemini_dom_js.SYNTHETIC_PASTE_JS
+    assert "dom_text_fast" not in gemini_dom_js.SYNTHETIC_PASTE_JS
+    assert "innerHTML" not in gemini_dom_js.CLEAR_EDITOR_JS
     assert "deleteContentBackward" in gemini_dom_js.CLEAR_EDITOR_JS
 
-    # .ql-editor single-line and multiline use O(1) dom_text_fast and skip execCommand/ClipboardEvent
+    # INSERT_TEXT_JS on .ql-editor wraps text in <p> via replaceChildren (preserving newlines)
     for sample in ("short line", "line1\nline2", "x" * 700):
-        for fn_src in (gemini_dom_js.INSERT_TEXT_JS, gemini_dom_js.SYNTHETIC_PASTE_JS):
-            out = _run_node_json(
-                _PASTE_AND_CLEAR_NODE_HARNESS,
-                {"kind": "ql", "fnSrc": fn_src, "text": sample},
-            )
-            assert out["res"]["ok"] is True
-            assert out["res"]["method"] == "dom_text_fast"
-            assert out["res"]["text"] == sample
-            assert out["execCalls"] == []
-            assert any(ev["type"] == "input" and ev["inputType"] == "insertText" for ev in out["dispatched"])
+        out = _run_node_json(
+            _PASTE_AND_CLEAR_NODE_HARNESS,
+            {"kind": "ql", "fnSrc": gemini_dom_js.INSERT_TEXT_JS, "text": sample},
+        )
+        assert out["res"]["ok"] is True
+        assert out["res"]["method"] == "dom_text_fast"
+        assert out["res"]["text"] == sample
+        assert out["execCalls"] == []
+        assert out["childTags"] == ["P"]
+        assert out["replaceCalls"] == [["P"]]
+        assert out["finalHtml"] == f"<p>{sample}</p>"
+        assert any(ev["type"] == "input" and ev["inputType"] == "insertFromPaste" for ev in out["dispatched"])
 
-    # Non-Quill short single-line preserves synthetic_paste -> execCommand fallback contract
-    out_plain = _run_node_json(
-        _PASTE_AND_CLEAR_NODE_HARNESS,
-        {"kind": "plain", "fnSrc": gemini_dom_js.INSERT_TEXT_JS, "text": "hello"},
-    )
-    assert out_plain["res"] == {"ok": True, "method": "synthetic_paste", "length": 5, "text": "hello"}
+    # SYNTHETIC_PASTE_JS on .ql-editor stays on pure ClipboardEvent("paste") contract (no dom_text_fast)
+    for sample in ("short line", "line1\nline2"):
+        out_syn = _run_node_json(
+            _PASTE_AND_CLEAR_NODE_HARNESS,
+            {"kind": "ql", "fnSrc": gemini_dom_js.SYNTHETIC_PASTE_JS, "text": sample},
+        )
+        assert out_syn["res"]["ok"] is True
+        assert out_syn["res"]["method"] == "synthetic_paste"
+        assert out_syn["res"]["text"] == sample
+        assert out_syn["replaceCalls"] == []
+        assert any(ev["type"] == "paste" for ev in out_syn["dispatched"])
+
+    # Non-Quill short and multiline preserve synthetic_paste -> execCommand fallback contract
+    for sample in ("hello", "a\nb"):
+        out_plain = _run_node_json(
+            _PASTE_AND_CLEAR_NODE_HARNESS,
+            {"kind": "plain", "fnSrc": gemini_dom_js.INSERT_TEXT_JS, "text": sample},
+        )
+        assert out_plain["res"] == {"ok": True, "method": "synthetic_paste", "length": len(sample), "text": sample}
 
     out_exec = _run_node_json(
         _PASTE_AND_CLEAR_NODE_HARNESS,
@@ -157,13 +216,6 @@ def test_wave7_paste_and_clear_js_fast_quill_and_legacy_contracts() -> None:
     assert out_exec["res"] == {"ok": True, "method": "execCommand", "length": 5, "text": "hello"}
     assert out_exec["execCalls"][-1] == {"cmd": "insertText", "val": "hello"}
 
-    # Non-Quill multiline/long also routes to dom_text_fast
-    out_plain_ml = _run_node_json(
-        _PASTE_AND_CLEAR_NODE_HARNESS,
-        {"kind": "plain", "fnSrc": gemini_dom_js.INSERT_TEXT_JS, "text": "a\nb"},
-    )
-    assert out_plain_ml["res"]["method"] == "dom_text_fast"
-
     # Textarea branch remains intact
     out_ta = _run_node_json(
         _PASTE_AND_CLEAR_NODE_HARNESS,
@@ -171,13 +223,15 @@ def test_wave7_paste_and_clear_js_fast_quill_and_legacy_contracts() -> None:
     )
     assert out_ta["res"] == {"ok": True, "method": "textarea_value", "length": 7, "text": "ta-text"}
 
-    # CLEAR_EDITOR_JS fast-clears .ql-editor without execCommand("delete")
+    # CLEAR_EDITOR_JS fast-clears .ql-editor via replaceChildren(<p><br></p>) without innerHTML or execCommand("delete")
     out_clr_ql = _run_node_json(
         _PASTE_AND_CLEAR_NODE_HARNESS,
         {"kind": "ql", "fnSrc": gemini_dom_js.CLEAR_EDITOR_JS, "initialText": "stale"},
     )
     assert out_clr_ql["res"] is True
     assert out_clr_ql["finalHtml"] == "<p><br></p>"
+    assert out_clr_ql["childTags"] == ["P"]
+    assert out_clr_ql["replaceCalls"] == [["P"]]
     assert out_clr_ql["execCalls"] == []
     assert any(ev["inputType"] == "deleteContentBackward" for ev in out_clr_ql["dispatched"])
 
@@ -202,6 +256,7 @@ class _FakeInsertTransport:
         self.chunks: List[str] = []
         self.chunks_deleted = False
         self.send_clicked = False
+        self.p_insert_node_runs: List[Dict[str, Any]] = []
 
     def sleep(self, _s: float) -> None:
         return None
@@ -243,7 +298,7 @@ class _FakeInsertTransport:
             self.chunks = []
             self.chunks_deleted = True
             return True
-        if "window.__agyPromptChunks" in expr and "INSERT_TEXT_JS" not in expr and "createElement(\"p\")" not in expr:
+        if "window.__agyPromptChunks" in expr and "synthetic_paste" in expr:
             joined = "".join(self.chunks)
             self.chunks = []
             self.chunks_deleted = True
@@ -251,15 +306,22 @@ class _FakeInsertTransport:
                 self.editor_text = joined
                 return {"ok": True, "method": "dom_text_fast", "length": len(joined), "tail": joined[-256:]}
             return {"ok": False, "method": "dom_text_fast", "length": 0, "tail": ""}
-        if 'document.createElement("p")' in expr and "insertFromPaste" in expr:
-            if "window.__agyPromptChunks" in expr:
-                txt = "".join(self.chunks)
+        if 'document.createElement("p")' in expr and "insertFromPaste" in expr and "synthetic_paste" not in expr:
+            out = _run_node_json(
+                _PASTE_AND_CLEAR_NODE_HARNESS,
+                {
+                    "kind": "ql",
+                    "fnSrc": expr,
+                    "fnArg": arg or {},
+                    "chunks": list(self.chunks) if "window.__agyPromptChunks" in expr else None,
+                },
+            )
+            self.p_insert_node_runs.append(out)
+            if "window.__agyPromptChunks" in expr and not out["chunksRemaining"]:
                 self.chunks = []
                 self.chunks_deleted = True
-            else:
-                txt = str((arg or {}).get("text") or "")
-            self.editor_text = txt
-            return True
+            self.editor_text = out["finalText"]
+            return out["res"]
         if expr == gemini_dom_js.READ_EDITOR_TEXT_JS or "READ_EDITOR_TEXT_JS" in expr or "found:" in expr:
             out_txt = self.editor_text if self.read_text is None else self.read_text
             if "tail:" in expr:
@@ -278,21 +340,27 @@ class _FakeInsertTransport:
 
 
 def test_wave7_insert_and_send_harness_avoids_input_insert_text_for_multiline_or_long() -> None:
-    # 1) Multiline fallback avoids Input.insertText and retries single-<p> DOM insertion
+    # 1) Multiline fallback avoids Input.insertText and executes single-<p> DOM insertion in Node.js
     tr_ml = _FakeInsertTransport(primary_ok=False)
     drv_ml = web_relay.GeminiRelayDriver(tr_ml)
     drv_ml.insert_and_send_harness("hello\nworld")
     assert not any(m == "Input.insertText" for m, _ in tr_ml.cdp_calls)
-    assert any('document.createElement("p")' in e and "insertFromPaste" in e for e in tr_ml.eval_calls)
+    assert len(tr_ml.p_insert_node_runs) == 1
+    assert tr_ml.p_insert_node_runs[0]["res"] is True
+    assert tr_ml.p_insert_node_runs[0]["childTags"] == ["P"]
+    assert "hello\nworld" in tr_ml.p_insert_node_runs[0]["finalText"]
     assert tr_ml.send_clicked is True
 
-    # 2) Large >24KB payload fallback stages via __agyPromptChunks, uses single-<p> DOM, cleans up chunks, never calls Input.insertText
+    # 2) Large >24KB payload fallback stages via __agyPromptChunks, executes single-<p> DOM in Node.js, cleans up chunks, never calls Input.insertText
     big_text = ("A" * 100 + "\n") * 300
     tr_big = _FakeInsertTransport(primary_ok=False)
     drv_big = web_relay.GeminiRelayDriver(tr_big)
     drv_big.insert_and_send_harness(big_text)
     assert not any(m == "Input.insertText" for m, _ in tr_big.cdp_calls)
-    assert any('document.createElement("p")' in e and "window.__agyPromptChunks" in e for e in tr_big.eval_calls)
+    assert len(tr_big.p_insert_node_runs) == 1
+    assert tr_big.p_insert_node_runs[0]["res"] is True
+    assert tr_big.p_insert_node_runs[0]["childTags"] == ["P"]
+    assert tr_big.p_insert_node_runs[0]["finalText"].startswith(big_text)
     assert tr_big.chunks_deleted is True
     assert tr_big.send_clicked is True
 
@@ -330,14 +398,32 @@ def test_wave7_local_cdp_error_and_rate_limit_circuit_breaker(
     challenge_msgs = (
         "redirect:https://www.google.com/sorry/index?continue=https://gemini.google.com",
         "HTTP 302 to /sorry?q=abc",
+        "HTTP 429",
+        "HTTP/2 429",
+        "status=429",
+        "code: 429",
         "429 Too Many Requests",
+        "429 rate limit",
+        "429 error",
+        "429",
+        "Upstream failed: 429",
+        "too many requests",
         "auth_gate:captcha detected",
+        "Verify you are human",
+        "Unusual traffic detected",
+        "Something went wrong",
     )
     for msg in challenge_msgs:
-        assert web_relay.is_rate_limit_or_challenge_error(msg) is True
+        assert web_relay.is_rate_limit_or_challenge_error(msg) is True, msg
         assert web_relay.is_local_cdp_error(msg) is False
 
-    assert web_relay.is_rate_limit_or_challenge_error("sorry_not_a_match") is False
+    for neg in (
+        "sorry_not_a_match",
+        "bodyLen=429",
+        "Captured 429 chars of partial Markdown",
+        "Auth check 429",
+    ):
+        assert web_relay.is_rate_limit_or_challenge_error(neg) is False, neg
     assert "submit_not_accepted" in web_relay._CB_EXCLUDED_ERROR_TOKENS
 
     broot = tmp_path / "cb_bus"
@@ -368,16 +454,24 @@ def test_wave7_local_cdp_error_and_rate_limit_circuit_breaker(
                 web_relay.relay_via_browser_harness("t_w7_local", "hi", bridge_root=broot, max_parallel_tabs=6, pace_seconds=0.0)
     assert web_relay.get_effective_parallel_tabs(broot, 6) == (6, 0.0)
 
-    with mock.patch.object(
-        web_relay.subprocess,
-        "run",
-        return_value=_cp({"ok": False, "error": "redirect:https://www.google.com/sorry/index"}),
+    for tag, err_str in (
+        ("sorry", "redirect:https://www.google.com/sorry/index"),
+        ("captcha", "auth_gate:captcha detected"),
     ):
-        with pytest.raises(web_relay.WebRelayError):
-            web_relay.relay_via_browser_harness("t_w7_sorry", "hi", bridge_root=broot, max_parallel_tabs=6, pace_seconds=0.0)
-    eff, cd = web_relay.get_effective_parallel_tabs(broot, 6)
-    assert eff == 3
-    assert cd > 0.0
+        sub_root = tmp_path / f"cb_auth_{tag}"
+        with mock.patch.object(
+            web_relay.subprocess,
+            "run",
+            return_value=_cp({"ok": False, "auth_error": True, "error": err_str}),
+        ):
+            with pytest.raises(web_relay.WebRelayAuthError):
+                web_relay.relay_via_browser_harness(
+                    f"t_w7_{tag}", "hi", bridge_root=sub_root, max_parallel_tabs=6, pace_seconds=0.0
+                )
+        eff, cd = web_relay.get_effective_parallel_tabs(sub_root, 6)
+        assert eff == 3 and cd > 0.0
+        cb_data = json.loads((sub_root / "00_STATE" / "browser_slots" / "circuit_breaker.json").read_text(encoding="utf-8"))
+        assert cb_data["effective_max_tabs"] == 3
 
 
 def test_wave7_loopback_no_proxy_env_strips_and_restores(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -412,6 +506,56 @@ def test_wave7_loopback_no_proxy_env_strips_and_restores(monkeypatch: pytest.Mon
     assert os.environ["HTTP_PROXY"] == "http://127.0.0.1:7890"
     assert "HTTPS_PROXY" not in os.environ
 
+    # Overlapping out-of-order thread exit: A enters, B enters, A exits BEFORE B, then B exits
+    a_entered = threading.Event()
+    b_entered = threading.Event()
+    a_exited = threading.Event()
+    allow_b_exit = threading.Event()
+    thread_errors: List[str] = []
+
+    def _worker_a() -> None:
+        try:
+            with web_relay._loopback_no_proxy_env():
+                if "HTTP_PROXY" in os.environ or "127.0.0.1" not in os.environ.get("NO_PROXY", ""):
+                    thread_errors.append("worker_a_missing_stripped_env")
+                a_entered.set()
+                assert b_entered.wait(timeout=5.0)
+        except Exception as exc:
+            thread_errors.append(f"worker_a:{exc}")
+        finally:
+            a_exited.set()
+
+    def _worker_b() -> None:
+        try:
+            assert a_entered.wait(timeout=5.0)
+            with web_relay._loopback_no_proxy_env():
+                b_entered.set()
+                assert a_exited.wait(timeout=5.0)
+                # After Thread A exited, Thread B must still observe stripped proxy env
+                if "HTTP_PROXY" in os.environ or "127.0.0.1" not in os.environ.get("NO_PROXY", ""):
+                    thread_errors.append("worker_b_premature_restore_after_a_exit")
+                assert allow_b_exit.wait(timeout=5.0)
+        except Exception as exc:
+            thread_errors.append(f"worker_b:{exc}")
+
+    ta = threading.Thread(target=_worker_a)
+    tb = threading.Thread(target=_worker_b)
+    ta.start()
+    tb.start()
+    assert a_exited.wait(timeout=5.0)
+    ta.join(timeout=5.0)
+    assert "HTTP_PROXY" not in os.environ
+    allow_b_exit.set()
+    tb.join(timeout=5.0)
+    assert not thread_errors, thread_errors
+    assert os.environ["NO_PROXY"] == "corp.internal"
+    assert "no_proxy" not in os.environ
+    for idx, key in enumerate(proxy_keys):
+        if idx % 2 == 0:
+            assert os.environ[key] == f"http://127.0.0.1:{7890 + idx}"
+        else:
+            assert key not in os.environ
+
 
 def test_wave7_detached_hook_and_harness_script_invariants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hook_check_js = r"""
@@ -421,6 +565,7 @@ const origInputClick = function() { return "orig_input_click"; };
 const origHtmlClick = function() { return "orig_html_click"; };
 const origShowPicker = function() { return "orig_show_picker"; };
 const origShowOpen = async function() { return ["orig_handle"]; };
+const detached2 = { tagName: "INPUT", type: "file", isConnected: false, setAttribute: () => {} };
 
 function HTMLInputElement() {}
 HTMLInputElement.prototype.click = origInputClick;
@@ -462,15 +607,23 @@ const capturedAfterHtmlClick = global.window.__agyCapturedFileInput === detached
 global.window.__agyCapturedFileInput = null;
 HTMLInputElement.prototype.showPicker.call(detachedFileInput);
 const capturedAfterShowPicker = global.window.__agyCapturedFileInput === detachedFileInput;
-const openRes = global.window.showOpenFilePicker();
+// Simulate host removal; cap(el) must dynamically re-create #__agy_detached_upload_host
+bodyChildren.length = 0;
+HTMLInputElement.prototype.click.call(detached2);
+const hostRecreated = Boolean(document.getElementById("__agy_detached_upload_host"));
+const openRes = global.window.showOpenFilePicker().then(
+  () => ({ rejected: false }),
+  (err) => ({ rejected: true, name: err && err.name, message: err && err.message })
+);
 
 eval(cfg.restore);
-Promise.resolve(openRes).then((picked) => {
+Promise.resolve(openRes).then((pickerOutcome) => {
   process.stdout.write(JSON.stringify({
     capturedAfterInputClick,
     capturedAfterHtmlClick,
     capturedAfterShowPicker,
-    picked,
+    hostRecreated,
+    pickerOutcome,
     restoredInputClick: HTMLInputElement.prototype.click === origInputClick,
     restoredHtmlClick: HTMLElement.prototype.click === origHtmlClick,
     restoredShowPicker: HTMLInputElement.prototype.showPicker === origShowPicker,
@@ -490,7 +643,8 @@ Promise.resolve(openRes).then((picked) => {
         "capturedAfterInputClick": True,
         "capturedAfterHtmlClick": True,
         "capturedAfterShowPicker": True,
-        "picked": [],
+        "hostRecreated": True,
+        "pickerOutcome": {"rejected": True, "name": "AbortError", "message": "Blocked by bridge"},
         "restoredInputClick": True,
         "restoredHtmlClick": True,
         "restoredShowPicker": True,
@@ -623,6 +777,7 @@ Promise.resolve(openRes).then((picked) => {
     parsed_2 = web_relay._parse_harness_result_stdout("\n".join(emitted_2))
     assert parsed_2 is not None
     assert parsed_2["timeout_error"] is True
+    assert parsed_2["error"].startswith("Timed out mid-stream while Gemini was still generating")
     assert parsed_2["chat_url"] == "https://gemini.google.com/app/chat123456"
 
     # Case 3: Outer except emits captured_chat_url and _close_tab_now unmarks when _live_target_ids confirms target is gone
@@ -686,3 +841,71 @@ Promise.resolve(openRes).then((picked) => {
     assert "unexpected_probe_crash" in parsed_3["error"]
     # Already unmarked because _live_target_ids returned [] confirming tab-gone is absent
     assert web_relay.unmark_warm_tab_in_use("tab-gone", ipc_dir=ipc_dir) is False
+
+
+def test_wave7_six_way_concurrent_slot_pool_staggered_pacing_and_auth_halving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broot = tmp_path / "six_way"
+    pace_s = 0.04
+    barrier = threading.Barrier(6, timeout=10.0)
+    mu = threading.Lock()
+    slots: List[int] = []
+    acq_times: List[float] = []
+    state = {"active": 0, "peak": 0}
+    errors: List[str] = []
+
+    def _worker(idx: int) -> None:
+        try:
+            with web_relay._browser_harness_slot_pool(
+                bridge_root=broot,
+                max_slots=6,
+                max_heavy_slots=2,
+                is_heavy=(idx < 2),
+                wait_timeout=10.0,
+                pace_seconds=pace_s,
+            ) as (slot_id, _wait_ms):
+                now = time.monotonic()
+                with mu:
+                    slots.append(slot_id)
+                    acq_times.append(now)
+                    state["active"] += 1
+                    state["peak"] = max(state["peak"], state["active"])
+                barrier.wait()
+                with mu:
+                    state["active"] -= 1
+        except Exception as exc:
+            errors.append(f"worker_{idx}:{exc}")
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+
+    assert not errors, errors
+    assert len(slots) == 6
+    assert set(slots) == {0, 1, 2, 3, 4, 5}
+    assert state["peak"] == 6
+    acq_sorted = sorted(acq_times)
+    assert acq_sorted[-1] - acq_sorted[0] >= pace_s * 3.5
+
+    fake_harness = tmp_path / "browser-harness"
+    fake_harness.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_harness.chmod(0o755)
+    monkeypatch.setenv("AGY_BRIDGE_BROWSER_HARNESS", str(fake_harness))
+    cp_sorry = subprocess.CompletedProcess(
+        [str(fake_harness)],
+        0,
+        stdout="AGY_RELAY_RESULT_JSON:" + json.dumps({"ok": False, "auth_error": True, "error": "redirect:https://www.google.com/sorry/index"}) + "\n",
+        stderr="",
+    )
+    with mock.patch.object(web_relay.subprocess, "run", return_value=cp_sorry):
+        with pytest.raises(web_relay.WebRelayAuthError):
+            web_relay.relay_via_browser_harness(
+                "t_w7_six_sorry", "hi", bridge_root=broot, max_parallel_tabs=6, pace_seconds=0.0
+            )
+    eff, cd = web_relay.get_effective_parallel_tabs(broot, 6)
+    assert eff == 3 and cd > 0.0
+    cb_data = json.loads((broot / "00_STATE" / "browser_slots" / "circuit_breaker.json").read_text(encoding="utf-8"))
+    assert cb_data["effective_max_tabs"] == 3
