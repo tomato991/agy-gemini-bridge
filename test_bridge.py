@@ -868,13 +868,13 @@ class WebRelayTests(unittest.TestCase):
         switcher_loc.is_visible.return_value = True
         switcher_loc.inner_text.return_value = "Fast"
 
-        menu_item_carbon = mock.MagicMock()
-        menu_item_carbon.is_visible.return_value = True
-        menu_item_carbon.inner_text.return_value = "4 Carbon"
+        menu_item_hydrogen = mock.MagicMock()
+        menu_item_hydrogen.is_visible.return_value = True
+        menu_item_hydrogen.inner_text.return_value = "4 Hydrogen"
 
         menu_locs = mock.MagicMock()
         menu_locs.count.return_value = 1
-        menu_locs.nth.return_value = menu_item_carbon
+        menu_locs.nth.return_value = menu_item_hydrogen
 
         editor_loc = mock.MagicMock()
         editor_loc.wait_for.return_value = None
@@ -950,10 +950,10 @@ class WebRelayTests(unittest.TestCase):
                 thinking="High",
             )
 
-        self.assertEqual(res["selected_model"], "4 Carbon")
+        self.assertEqual(res["selected_model"], "4 Hydrogen")
         self.assertTrue(res["fallback_used"])
         self.assertIn("```python\ndef safe():", res["result_md"])
-        menu_item_carbon.click.assert_called_once()
+        menu_item_hydrogen.click.assert_called_once()
         send_loc.click.assert_called_once()
         fake_page.close.assert_called_once()
 
@@ -5029,6 +5029,80 @@ class Wave2PerfAndIsolationTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(tool, "xclip")
             self.assertLess(elapsed, 1.0)
+
+    def test_neon_xhigh_defaults_and_no_carbon_in_cascades(self) -> None:
+        import autopilot  # noqa: E402
+        import guard_ops  # noqa: E402
+        import relay_daemon  # noqa: E402
+
+        parser = bridge.build_parser()
+        for argv in (
+            ["run", "Explain TCP"],
+            ["ask", "Explain TCP"],
+            ["pack", "--type", "research", "--title", "T", "--instructions", "Check"],
+            ["fanout", "--specs", "specs.json"],
+        ):
+            ns = parser.parse_args(argv)
+            self.assertEqual((ns.model, ns.thinking), ("4 Neon", "XHigh"), argv)
+
+        self.assertEqual(bridge.resolve_default_timeout_s("4 Neon"), 420)
+        self.assertEqual(bridge.resolve_default_timeout_s("4 Hydrogen"), 240)
+        self.assertNotIn("4 Carbon", web_relay.MODEL_FALLBACK_CHAIN)
+        self.assertEqual(web_relay.MODEL_FALLBACK_CHAIN, ("4 Neon", "4 Hydrogen", "Pro", "Thinking", "Fast"))
+        self.assertEqual(web_relay._build_harness_model_candidates("4 Neon"), ["4 Neon", "4 Hydrogen"])
+
+        rd_src = Path(relay_daemon.__file__).read_text(encoding="utf-8")
+        self.assertIn('["4 Neon", "4 Hydrogen"]', rd_src)
+        self.assertNotIn('["4 Neon", "4 Carbon", "4 Hydrogen"]', rd_src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bridge_work"
+            src_file = Path(tmp) / "sample.py"
+            src_file.write_text("def x():\n    return 1\n", encoding="utf-8")
+            with mock.patch.object(autopilot, "spawn_background_job", return_value={"dispatched": True}) as spy_bg:
+                bridge.main(["run", "--bridge-root", str(root), "--no-sync", "--bg", "Quick check"])
+                self.assertEqual((spy_bg.call_args.kwargs["model"], spy_bg.call_args.kwargs["thinking"]), ("4 Neon", "XHigh"))
+                bridge.main(["run", "--bridge-root", str(root), "--no-sync", "--bg", "--model", "4 Hydrogen", "Quick check"])
+                self.assertEqual((spy_bg.call_args.kwargs["model"], spy_bg.call_args.kwargs["thinking"]), ("4 Hydrogen", "High"))
+
+            seen_models: List[Tuple[str, str]] = []
+
+            def fake_harness(**kw):
+                seen_models.append((kw["model"], kw["thinking"]))
+                if kw["model"] == "4 Neon":
+                    raise web_relay.WebRelayTimeoutError("timeout", task_id=kw["task_id"])
+                return {"result_md": "# Result\n\nok\n", "selected_model": kw["model"], "latency_s": 0.1}
+
+            pr_no_casc = type("PRNoCasc", (), {
+                "compute_digest_key": staticmethod(bridge.pool_router.compute_digest_key),
+                "read_file_digest": staticmethod(bridge.pool_router.read_file_digest),
+                "write_file_digest": staticmethod(bridge.pool_router.write_file_digest),
+                "resolve_account_urls": staticmethod(lambda _c=None: [(None, web_relay.DEFAULT_GEMINI_URL)]),
+            })()
+            with mock.patch.object(web_relay, "is_browser_harness_available", return_value=True), mock.patch.object(
+                web_relay, "relay_via_browser_harness", side_effect=fake_harness
+            ), mock.patch.object(bridge, "pool_router", pr_no_casc):
+                rc = bridge.main([
+                    "digest", "--bridge-root", str(root), "--no-sync", "--refresh",
+                    "--project", str(tmp), "sample.py",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_models, [("4 Neon", "XHigh"), ("4 Hydrogen", "XHigh")])
+            self.assertTrue(all(m != "4 Carbon" for m, _ in seen_models))
+
+            fake_guard_repo = Path(tmp) / "fake_guard_repo"
+            fake_scripts = fake_guard_repo / "plugins" / "agy-gemini-bridge" / "scripts"
+            fake_scripts.mkdir(parents=True)
+            (fake_scripts / "agy_guard.py").write_text(
+                "def classify_prompt_intent(_prompt, **_kw):\n"
+                "    return {'would_nudge': True, 'tier': 'everyday', 'signals': []}\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(
+                guard_ops, "load_guard_config_normalized", return_value={"trigger_sensitivity": "balanced"}
+            ):
+                res = guard_ops.guard_test_prompt("Explain TCP", repo_root=fake_guard_repo)
+        self.assertEqual((res["recommended_model"], res["recommended_thinking"]), ("4 Neon", "XHigh"))
 
 
 if __name__ == "__main__":
