@@ -969,5 +969,6 @@ def test_neon_xhigh_blocks_local_4b_cascade_and_sets_420s_timeout() -> None:
 
     assert pool_router._tgt("web-gemini", "auto", "4 Neon", "XHigh", "research", 49152).timeout_s == 420
     assert pool_router._tgt("web-gemini", "auto", "4 Hydrogen", "XHigh", "research", 49152).timeout_s == 420
-    assert pool_router._tgt("web-gemini", "auto", "4 Hydrogen", "High", "research", 49152).timeout_s == 180
+    assert pool_router._tgt("web-gemini", "auto", "4 Hydrogen", "High", "research", 49152).timeout_s == 240
+    assert pool_router._tgt("web-gemini", "auto", "Pro", "High", "research", 49152).timeout_s == 180
     assert pool_router._tgt("web-gemini", "auto", "4 Hydrogen", "High", "blind-audit", 49152).timeout_s == 240

@@ -23,6 +23,7 @@ VALID_PREDISPATCH_TIERS, VALID_REINGEST_MODES = ("everyday", "research", "heavy_
 JOB_TTL_SECONDS, MAX_JOB_FILES, MAX_RESULT_STORED_CHARS = 86400, 200, 65536
 WARM_DEBOUNCE_SECONDS, DEDUP_WINDOW_SECONDS, MAX_JOB_TIMEOUT_SECONDS = 15.0, 45.0, 900
 PLAN_AUDIT_TASK_TYPES, EXECUTION_TASK_TYPES = ("architecture", "blind-audit"), ("content-draft", "design-canvas", "data-analysis")
+FAST_UTILITY_TASK_TYPES = ("log-compress", "digest", "read-digest")
 DEFAULT_MAX_PARALLEL_TABS, MIN_PARALLEL_TABS, MAX_PARALLEL_TABS = 6, 1, 8
 DEFAULT_MAX_CONCURRENT_BG_JOBS, MIN_CONCURRENT_BG_JOBS, MAX_CONCURRENT_BG_JOBS = 12, 1, 16
 DEFAULT_MAX_HEAVY_TABS, MIN_HEAVY_TABS = 4, 1
@@ -46,7 +47,11 @@ _EXPLICIT_FILE_TOKEN_RE = re.compile(rf"(?:(?<=^)|(?<=[\s\"'`(,;]))(?:(?:\./)?[A
 _SENSITIVE_FILE_BASENAME_RE = re.compile(r"(?:^\.env(?:\.|$)|\.pem$|\.key$|\.p12$|\.pfx$|id_rsa|id_ed25519|\.netrc$|secrets?\.|credentials?\.)", re.I)
 _SAFETY_R4, _URL_STRIP_RE, _INLINE_SECRET_RE = _safety_rules()
 _LOCAL_CONTEXT_HINT_RE = _SAFETY_R4[3][1]
-_LOCAL_IMPERATIVE_CONTEXT_RE = re.compile(r"(?:\u7acb\u5373\u6267\u884c|\u9a6c\u4e0a\u8dd1|\u8dd1\u4e00\u4e0b|\u6211\u4eec\u81ea\u5df1\u7684)", re.I)
+_LOCAL_IMPERATIVE_CONTEXT_RE = re.compile(
+    r"(?:\u7acb\u5373\u6267\u884c|\u9a6c\u4e0a\u8dd1|\u8dd1\u4e00\u4e0b|\u6211\u4eec\u81ea\u5df1\u7684"
+    r"|(?<![A-Za-z])(?:run\s+(?:the\s+|all\s+|our\s+|unit\s+|local\s+)?(?:tests?|pytest|jest|vitest)|execute\s+(?:the\s+|local\s+)?tests?)(?![A-Za-z]))",
+    re.I,
+)
 _BARE_SESSION_REF_RE = re.compile(r"^(?:\u7ee7\u7eed(?:\u6267\u884c|\u5427)?|continue|go\s+on|proceed|resume)[.!?~\s]*$", re.I)
 _RESEARCH_AUDIT_INTENT_RE = re.compile(
     r"(?:(?<![A-Za-z])(?:research|audit|analy[sz]e|analysis|architect(?:ure)?|blind-audit|review|inspect|investigate|diagnos(?:e|is)|compar(?:e|ison)|invariants?|root\s+cause|explain|summar(?:y|ize))(?![A-Za-z])"
@@ -175,13 +180,18 @@ def compute_volume_aware_timeout(base_timeout_s: int, *, files: Optional[Sequenc
     return base if total_bytes <= 65536 else max(10, min(MAX_JOB_TIMEOUT_SECONDS, base + ((total_bytes - 1) // 65536) * 60))
 def resolve_model_routing(cfg: Mapping[str, Any], *, task_type: str = "research", files: Optional[Sequence[str]] = None, diff: bool = False, model: Optional[str] = None, thinking: Optional[str] = None, source: str = "mcp_background") -> Tuple[str, str, int]:
     """Resolve (model, thinking, default_timeout_s) from task tier and explicit overrides."""
-    is_pa, is_ex = (pa := bool(files or diff or task_type in PLAN_AUDIT_TASK_TYPES)), (not pa) and (task_type in EXECUTION_TASK_TYPES)
+    is_fast_util = _s(task_type).lower() in FAST_UTILITY_TASK_TYPES
+    is_pa = (not is_fast_util) and bool(files or diff or task_type in PLAN_AUDIT_TASK_TYPES)
+    is_ex = (not is_fast_util) and (not is_pa) and (task_type in EXECUTION_TASK_TYPES)
     tk = "heavy" if is_pa else ("execution" if is_ex else "everyday")
-    tm, tt = str(cfg.get(f"default_{tk}_model") or "4 Neon"), str(cfg.get(f"default_{tk}_thinking") or "XHigh")
+    tm = "4 Hydrogen" if is_fast_util else str(cfg.get(f"default_{tk}_model") or "4 Neon")
+    tt = "High" if is_fast_util else str(cfg.get(f"default_{tk}_thinking") or "XHigh")
     rm, rt = _s(model), _s(thinking)
     em = rm or tm
     et = rt or (str(cfg.get("default_heavy_thinking") or "XHigh") if "neon" in rm.lower() else ("High" if "hydrogen" in rm.lower() else ("Low" if "carbon" in rm.lower() else tt)) if rm else tt)
     lm, lt, fd = em.lower(), et.lower(), bool(files or diff)
+    if is_fast_util and ("carbon" not in lm) and not is_heavy_request(em, et):
+        return em, et, 240
     bridge_mod = _try_import("bridge")
     if bridge_mod is not None and hasattr(bridge_mod, "resolve_default_timeout_s"):
         return em, et, int(bridge_mod.resolve_default_timeout_s(em, et, files_or_diff=fd, is_heavy_task=is_pa, is_exec_task=is_ex))
@@ -319,13 +329,23 @@ def compact_result_for_reingest(result_text: str, result_path: Optional[str] = N
     ptr = f"\n\n[Full output archived at {result_path}]" if result_path else "\n\n[Output truncated for re-ingestion]"
     comp = raw[: max(200, max_chars - len(ptr))].rstrip() + ptr
     return {"text": comp, "compacted": True, "original_chars": orig_len, "compacted_chars": len(comp), "saved_chars": max(0, orig_len - len(comp)), "headings": [], "filler_chars_removed": 0}
+def _resolve_existing_attached_bg_dispatch(eff_pol: str, *, explicit: Optional[bool] = None, cfg: Optional[Mapping[str, Any]] = None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    if (eb := _env_bool("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH")) is not None:
+        return eb
+    raw_cfg = cfg if cfg is not None else load_guard_config_file(guard_config_path())
+    raw_att = raw_cfg.get("existing_attached_bg_dispatch")
+    return bool(raw_att) if raw_att is not None else (eff_pol == "existing-first")
+
 def is_safe_for_background_predispatch(prompt: str, *, tier: str, max_chars: int = 4000, browser_policy: Optional[str] = None, daemon_alive: Optional[bool] = None, existing_attached_bg_dispatch: Optional[bool] = None, cfg: Optional[Mapping[str, Any]] = None) -> Tuple[bool, str]:
     ok, reason = is_safe_for_background_predispatch_common(prompt, tier=tier, max_chars=max_chars)
     if not ok: return False, reason
     if _LOCAL_IMPERATIVE_CONTEXT_RE.search(_URL_STRIP_RE.sub(" ", str(prompt or ""))): return False, "references_local_context"
-    if (normalize_browser_policy(browser_policy) if browser_policy is not None else resolve_browser_policy(cfg=cfg)) != "warm-pool":
-        eff_att = bool(existing_attached_bg_dispatch) if existing_attached_bg_dispatch is not None else (eb if (eb := _env_bool("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH")) is not None else bool((cfg if cfg is not None else load_autopilot_config()).get("existing_attached_bg_dispatch", False)))
-        if not eff_att: return False, "existing_chrome_policy"
+    eff_pol = normalize_browser_policy(browser_policy) if browser_policy is not None else resolve_browser_policy(cfg=cfg)
+    if eff_pol != "warm-pool":
+        if not _resolve_existing_attached_bg_dispatch(eff_pol, explicit=existing_attached_bg_dispatch, cfg=cfg):
+            return False, "existing_chrome_policy"
         return (True, "eligible") if probe_existing_chrome_ready(timeout_s=0.05, cfg=cfg)[0] else (False, "existing_chrome_not_ready")
     return (False, "daemon_not_running") if (daemon_alive is False or (daemon_alive is None and not probe_warm_daemon(want_status=False, timeout_s=0.06)[0])) else (True, "eligible")
 def _plan(dispatch: bool, reason: str, files: Sequence[str] = (), *vals: Any, extra: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
@@ -340,7 +360,15 @@ def detect_wish_patch_intent(prompt: str, files: Sequence[str] = ()) -> bool:
         return False
     return bool(_WISH_PATCH_TEST_REFACTOR_RE.search(text) or _WISH_PATCH_DOC_RE.search(text))
 
-def _resolve_dirty_git_files(cwd: Optional[str], max_files: int = 3, max_total_bytes: int = 262144, timeout_s: float = 0.25) -> List[str]:
+def _resolve_git_repo_paths(
+    cwd: Optional[str],
+    git_args: Sequence[str],
+    extract_tok: Callable[[str], Optional[str]],
+    *,
+    max_files: int,
+    max_total_bytes: int,
+    timeout_s: float,
+) -> List[str]:
     if not cwd or max_files <= 0 or max_total_bytes <= 0:
         return []
     try:
@@ -353,27 +381,25 @@ def _resolve_dirty_git_files(cwd: Optional[str], max_files: int = 3, max_total_b
     if git_root is None:
         return []
     try:
-        proc = _run_git(git_root, ["status", "--porcelain", "--untracked-files=no"], timeout=max(0.05, float(timeout_s)))
+        proc = _run_git(git_root, git_args, timeout=max(0.01, float(timeout_s)))
     except Exception:
         return []
     if proc.returncode != 0 or not proc.stdout:
         return []
     resolved, seen, total_bytes = [], set(), 0
     for ln in proc.stdout.splitlines():
-        if len(ln) < 4:
-            continue
-        xy, raw_p = ln[:2], ln[3:].strip()
-        if "D" in xy or xy in ("??", "!!") or not any(c in ("M", "A", "R", "C") for c in xy):
-            continue
-        if "R" in xy and " -> " in raw_p:
-            raw_p = raw_p.split(" -> ", 1)[1].strip()
-        tok = raw_p.strip("\"")
+        tok = extract_tok(ln)
         if not tok or not _SOURCE_FILE_SUFFIX_RE.search(tok):
             continue
         with contextlib.suppress(OSError, ValueError):
             full = resolve_path_safe(git_root / tok, (git_root,))
             rel = full.relative_to(base_dir).as_posix()
-            if rel and rel != "." and rel not in seen and not _SENSITIVE_FILE_BASENAME_RE.search(full.name) and full.is_file() and os.access(str(full), os.R_OK):
+            if (
+                rel and rel != "." and rel not in seen
+                and not _SENSITIVE_FILE_BASENAME_RE.search(full.name)
+                and not full.name.endswith((".lock", "-lock.json", "-lock.yaml"))
+                and full.is_file() and os.access(str(full), os.R_OK)
+            ):
                 sz = int(full.stat().st_size)
                 if 0 < sz <= max_total_bytes and total_bytes + sz <= max_total_bytes:
                     seen.add(rel)
@@ -383,15 +409,34 @@ def _resolve_dirty_git_files(cwd: Optional[str], max_files: int = 3, max_total_b
                         break
     return resolved
 
+def _resolve_dirty_git_files(cwd: Optional[str], max_files: int = 3, max_total_bytes: int = 262144, timeout_s: float = 0.25) -> List[str]:
+    def _dirty_tok(ln: str) -> Optional[str]:
+        if len(ln) < 4:
+            return None
+        xy, raw_p = ln[:2], ln[3:].strip()
+        if "D" in xy or xy in ("??", "!!") or not any(c in ("M", "A", "R", "C") for c in xy):
+            return None
+        if "R" in xy and " -> " in raw_p:
+            raw_p = raw_p.split(" -> ", 1)[1].strip()
+        return raw_p.strip("\"") or None
+    return _resolve_git_repo_paths(cwd, ["status", "--porcelain", "--untracked-files=no"], _dirty_tok, max_files=max_files, max_total_bytes=max_total_bytes, timeout_s=timeout_s)
+
+def _resolve_recent_repo_files(cwd: Optional[str], max_files: int = 3, max_total_bytes: int = 262144, timeout_s: float = 0.20) -> List[str]:
+    """Resolve up to max_files recent committed source files from git log without failing on non-git dirs."""
+    return _resolve_git_repo_paths(cwd, ["log", "-n", "3", "--name-only", "--pretty=format:"], lambda ln: ln.strip().strip("\"") or None, max_files=max_files, max_total_bytes=max_total_bytes, timeout_s=timeout_s)
+
 def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optional[str] = None, cfg: Optional[Mapping[str, Any]] = None, local_llm_healthy: bool = False, chrome_ready: bool = False, daemon_alive: bool = False, repo_planning: bool = False, execution_writing: bool = False, task_type: Optional[str] = None, model: Optional[str] = None, thinking: Optional[str] = None) -> Dict[str, Any]:
     """Evaluate 3-tier background pre-dispatch plan with zero live network sockets."""
     eff_cfg, text = ({**DEFAULT_AUTOPILOT_CONFIG, **dict(cfg)} if cfg is not None else load_autopilot_config()), _s(prompt)
+    if cfg is None or "existing_attached_bg_dispatch" not in cfg:
+        eff_cfg["existing_attached_bg_dispatch"] = _resolve_existing_attached_bg_dispatch(resolve_browser_policy(cfg=eff_cfg), cfg=cfg)
     if bad := next((r for c, r in ((not text, "empty_prompt"), (not eff_cfg.get("autopilot", True), "autopilot_off"), (not eff_cfg.get("background_dispatch", True), "bg_dispatch_disabled"), (bool(_INLINE_SECRET_RE.search(text)), "possible_inline_secret")) if c), None):
         return _plan(False, bad)
     scan_text, files = _URL_STRIP_RE.sub(" ", text), extract_explicit_existing_files(text, cwd=cwd)
     if hit := next((r for r, p in _SAFETY_R4[1:3] if p.search(scan_text)), None): return _plan(False, hit, files)
     if _BARE_SESSION_REF_RE.match(scan_text.strip()): return _plan(False, "session_referential", files)
-    has_local, compact = bool(_LOCAL_CONTEXT_HINT_RE.search(scan_text) or _LOCAL_IMPERATIVE_CONTEXT_RE.search(scan_text)), bool(eff_cfg.get("compact_output_default", True))
+    has_imp_local = bool(_LOCAL_IMPERATIVE_CONTEXT_RE.search(scan_text))
+    has_local, compact = bool(_LOCAL_CONTEXT_HINT_RE.search(scan_text) or has_imp_local), bool(eff_cfg.get("compact_output_default", True))
     tiers = [t.lower() for t in _dedup_strs(eff_cfg.get("predispatch_tiers")) if t.lower() in VALID_PREDISPATCH_TIERS] or list(VALID_PREDISPATCH_TIERS)
     norm_tier, eff_tt, allow_lh = _s(tier or "everyday").lower(), _s(task_type or ("content-draft" if execution_writing else "research")), bool(eff_cfg.get("allow_local_heavy_fallback", False))
     has_mut = bool(_SAFETY_R4[0][1].search(scan_text))
@@ -399,7 +444,7 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
     wp_doc = bool(_WISH_PATCH_DOC_RE.search(scan_text))
     strong_research = bool(repo_planning or _s(task_type).lower() in ("research", "architecture", "blind-audit") or _RESEARCH_AUDIT_INTENT_RE.search(scan_text))
     if not files and norm_tier in ("heavy", "heavy_explicit") and (strong_research or wp_test_ref or wp_doc) and cwd:
-        files = _resolve_dirty_git_files(cwd, max_files=3, timeout_s=0.25)
+        files = _resolve_dirty_git_files(cwd, max_files=3, timeout_s=0.25) or _resolve_recent_repo_files(cwd, max_files=3, timeout_s=0.20)
     if has_mut and not files and not strong_research:
         return _plan(False, "mutation_intent", files)
     if has_mut and eff_tt not in ("research", "architecture", "blind-audit"):
@@ -410,7 +455,8 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
     if bool(eff_cfg.get("local_llm_auto", True)) and local_llm_healthy and len(text) <= int(eff_cfg.get("local_llm_max_chars", 6000) or 6000) and not files and not has_local and (norm_tier in ("everyday", "research") or allow_lh) and not heavy_a:
         return _plan(True, "local_llm_fast_predispatch", (), "local", "local-llm", "local-llm", str(eff_cfg.get("local_llm_model") or DEFAULT_AUTOPILOT_CONFIG["local_llm_model"]), "Low", "research", None, compact, extra=mut_extra)
     if not (chrome_ready or daemon_alive):
-        return _plan(False, "references_local_context" if (has_local and not files) else ("daemon_not_running" if resolve_browser_policy(cfg=eff_cfg) == "warm-pool" else ("existing_chrome_not_ready" if eff_cfg.get("existing_attached_bg_dispatch", False) else "existing_chrome_policy")))
+        local_block = (has_imp_local or (norm_tier != "heavy" and has_local)) and not files
+        return _plan(False, "references_local_context" if local_block else ("daemon_not_running" if resolve_browser_policy(cfg=eff_cfg) == "warm-pool" else ("existing_chrome_not_ready" if eff_cfg.get("existing_attached_bg_dispatch", False) else "existing_chrome_policy")))
 
     def _pre_think(cfg_val: Any) -> str:
         return str(thinking or ("High" if (model and "hydrogen" in model.lower()) else (cfg_val or "XHigh")))
@@ -422,7 +468,12 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
         fast_t = ev_t if (model or repo_planning) else str(thinking or "High")
         return _plan(True, "everyday_web_predispatch", (), "everyday", "web-gemini", "auto", fast_m, fast_t, eff_tt, None, compact, extra=mut_extra)
     if norm_tier == "research" and "research" in tiers and not files and not has_local and len(text) <= 12000:
-        rm, rt, rtt = str(model or (eff_cfg.get("default_heavy_model") if repo_planning else ev_m) or "4 Neon"), _pre_think(eff_cfg.get("default_heavy_thinking") if repo_planning else ev_t), ("architecture" if (repo_planning or eff_tt == "architecture") else eff_tt)
+        if model or repo_planning:
+            rm = str(model or (eff_cfg.get("default_heavy_model") if repo_planning else ev_m) or "4 Neon")
+            rt = _pre_think(eff_cfg.get("default_heavy_thinking") if repo_planning else ev_t)
+        else:
+            rm, rt = "4 Hydrogen", str(thinking or "High")
+        rtt = "architecture" if (repo_planning or eff_tt == "architecture") else eff_tt
         return _plan(True, "research_self_contained_predispatch", (), "research", "web-gemini", "auto", rm, rt, rtt, "wish-plan" if rtt == "architecture" else None, compact, extra=mut_extra)
     if "heavy_explicit" in tiers and files and norm_tier != "none":
         r_set, r_names = set(files), {Path(f).name for f in files}
@@ -439,7 +490,7 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
                 hpreset, hrsn = ("wish-audit" if htt == "blind-audit" else None), "heavy_explicit_files_predispatch"
             wp_extra = ({"read_only_scoped": True} if (is_wp and has_mut) else mut_extra)
             return _plan(True, hrsn, files, "heavy_explicit", "web-gemini", "auto", hm, ht, htt, hpreset, compact, extra=wp_extra)
-    if "heavy_explicit" in tiers and norm_tier == "heavy" and not files and not has_local and not has_mut and strong_research and 12 <= len(text) <= 12000:
+    if "heavy_explicit" in tiers and norm_tier == "heavy" and not files and not has_imp_local and not has_mut and strong_research and 12 <= len(text) <= 12000:
         htt = str(task_type or ("architecture" if repo_planning else "research"))
         if has_mut and htt not in ("research", "architecture", "blind-audit"): htt = "architecture" if repo_planning else "research"
         hm, ht = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), _pre_think(eff_cfg.get("default_heavy_thinking"))
@@ -900,7 +951,8 @@ def autopilot_enable(*, mode: str = "advisory", everyday: bool = True, backgroun
     """Enable persistent background Bridge Autopilot (equivalent to `/bridge on`)."""
     eff_mode, raw_cfg = (mode if mode in ("advisory", "hybrid", "enforce", "shadow") else "advisory"), load_guard_config_file(guard_config_path())
     p_pol, p_sens = normalize_browser_policy(browser_policy if browser_policy is not None else raw_cfg.get("browser_policy")), normalize_trigger_sensitivity(trigger_sensitivity if trigger_sensitivity is not None else raw_cfg.get("trigger_sensitivity"))
-    p_warm, p_att = (False if p_pol == "existing-only" else (bool(warm_daemon) if warm_daemon is not None else p_pol == "warm-pool")), (bool(existing_attached_bg_dispatch) if existing_attached_bg_dispatch is not None else bool(raw_cfg.get("existing_attached_bg_dispatch", False)))
+    p_warm = False if p_pol == "existing-only" else (bool(warm_daemon) if warm_daemon is not None else p_pol == "warm-pool")
+    p_att = bool(existing_attached_bg_dispatch) if existing_attached_bg_dispatch is not None else (bool(raw_cfg["existing_attached_bg_dispatch"]) if raw_cfg.get("existing_attached_bg_dispatch") is not None else (p_pol == "existing-first"))
     saved = save_guard_config_patch({"autopilot": True, "mode": eff_mode, "browser_policy": p_pol, "trigger_sensitivity": p_sens, "everyday_auto": bool(everyday), "background_dispatch": bool(background_dispatch), "auto_warm_daemon": bool(p_warm), **({"existing_attached_bg_dispatch": p_att} if existing_attached_bg_dispatch is not None else {})})
     r_pol, r_sens = resolve_browser_policy(cfg=saved, env=os.environ), resolve_trigger_sensitivity(cfg=saved, env=os.environ)
     r_att = eb if (eb := _env_bool("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH")) is not None else bool(saved.get("existing_attached_bg_dispatch", p_att))

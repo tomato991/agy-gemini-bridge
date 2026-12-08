@@ -16,6 +16,7 @@ DEFAULT_M2_MAX_BG_WEB_TABS, DEFAULT_M2_BG_QUEUE_MAX, DEFAULT_LOCAL_DIGEST_MAX_CH
 DEFAULT_LOCAL_SMALL_FILE_MAX_BYTES = 8192
 LOCAL_FAST_TASK_TYPES = ("everyday", "summarize", "translate", "commit-msg", "boilerplate", "read-digest", "wish-compress")
 _SMALL_FILE_LOCAL_TASK_TYPES = frozenset({"digest", "read-digest", "summarize", "log-compress", "wish-compress", "commit-msg"})
+_FAST_WEB_TASK_TYPES = frozenset({"digest", "read-digest", "log-compress"})
 _BINARY_FILE_EXTS = frozenset(".gz .bz2 .xz .zst .zip .7z .png .jpg .jpeg .webp .gif .avif .mp4 .mov .webm .mp3 .pdf .woff2 .pyc .pyo .so .o .a .dll .exe .bin".split())
 
 _EXPLICIT_LOCAL, _WEB_CHS = frozenset({"local", "local-llm", "qwen3.5-4b"}), frozenset({"browser-harness", "cdp", "ego-browser", "bundle"})
@@ -23,6 +24,7 @@ _HEAVY_TASKS, _EXEC_TASKS = frozenset({"architecture", "blind-audit"}), frozense
 _CASCADE_WEB = (("4 Neon", "XHigh"), ("4 Hydrogen", "High"), ("Pro", "High"), ("Thinking", "High"), ("Fast", "Low"))
 _SENSITIVE_QK = frozenset({"key", "api_key", "apikey", "token", "access_token", "secret", "password", "auth", "x-goog-api-key"})
 _BILLING_TOKS = ("prepayment credits", "credits are depleted", "credit is depleted", "insufficient credit", "billing disabled", "billing account", "payment required")
+_LOCAL_CTX_OVERFLOW_TOKS = ("exceed_context_size", "context_length_exceeded", "maximum context length", "context size", "n_ctx")
 _SAFE_KEY_RE, _URL_USER_RE = re.compile(r"^[a-f0-9]{16,128}$"), re.compile(r"(https?://)[^\s/@]+@", re.I)
 _URL_QP_RE = re.compile(r"([?&](?:api_?key|key|token|access_token|secret|password|auth|x-goog-api-key)=)[^&\s\"']+", re.I)
 _ERR_PFX = ("Error:", "ERROR:", "BridgeError:", "RuntimeError:", "WebRelayError:", "HTTP API error ", "HTTP API request failed")
@@ -251,6 +253,16 @@ def _is_small_text_file(raw_path, max_bytes=DEFAULT_LOCAL_SMALL_FILE_MAX_BYTES, 
     except (OSError, UnicodeDecodeError, ValueError):
         return False, "binary_file"
 
+def is_local_llm_context_overflow(status_code: Optional[int], detail: str = "") -> bool:
+    if status_code is not None:
+        try:
+            if int(status_code) != 400:
+                return False
+        except (TypeError, ValueError):
+            return False
+    low = str(detail or "").lower()
+    return bool(low) and any(t in low for t in _LOCAL_CTX_OVERFLOW_TOKS)
+
 def is_local_llm_eligible(prompt, *, task_type="research", files=None, diff=False, has_attachments=False, total_attachment_bytes=0, explicit_model=None, cfg=None, project=None):
     c = cfg or {}
     em = explicit_model.strip().lower() if type(explicit_model) is str else (str(explicit_model).strip().lower() if explicit_model else "")
@@ -266,10 +278,16 @@ def is_local_llm_eligible(prompt, *, task_type="research", files=None, diff=Fals
         return False, "has_diff"
     if has_attachments or (total_attachment_bytes and int(total_attachment_bytes) > 0):
         return False, "has_attachments"
-    n_txt = len(prompt or "")
+    ptxt = prompt or ""
+    n_txt = len(ptxt)
     mx = int(c.get("local_llm_max_chars", DEFAULT_LOCAL_LLM_MAX_CHARS) or 0)
     if n_txt > mx:
         return False, f"prompt_too_long:{n_txt}>{mx}"
+    if ptxt:
+        est_tokens = max(n_txt // 4, int(len(ptxt.encode("utf-8")) * 0.35))
+        max_in_tok = int(c.get("local_llm_max_input_tokens", 1800) or 1800)
+        if est_tokens > max_in_tok:
+            return False, "prompt_tokens_exceed_local_ctx"
     if not exp and not c.get("local_llm_auto", True):
         return False, "local_llm_auto_disabled"
     tn = task_type.strip().lower() if type(task_type) is str else ((str(task_type or "research").strip().lower()) or "research")
@@ -284,7 +302,7 @@ def is_local_llm_eligible(prompt, *, task_type="research", files=None, diff=Fals
         if not f_ok:
             return False, f_rsn
         return True, ("explicit_local_model" if exp else f"local_small_file:{tn}")
-    if exp or tn in LOCAL_FAST_TASK_TYPES:
+    if exp or tn in LOCAL_FAST_TASK_TYPES or tn in _FAST_WEB_TASK_TYPES:
         return True, ("explicit_local_model" if exp else f"local_fast_task:{tn}")
     if tn == "research":
         sq = int(c.get("local_llm_short_qa_max_chars", DEFAULT_LOCAL_SHORT_QA_MAX_CHARS) or 0)
@@ -588,6 +606,9 @@ def relay_via_http_api(prompt, *, base_url, api_key, model, timeout_s=120.0, cfg
     import urllib.error, urllib.request
     if not (sec := (api_key or "").strip()):
         raise RuntimeError("HTTP API relay requires a non-empty api_key")
+    ba, br, _ = get_http_api_billing_cooldown(cfg, api_key=sec)
+    if ba:
+        raise HttpApiBillingError(f"HTTP API billing cooldown active ({int(round(br))}s remaining)")
     tb = (base_url or "https://generativelanguage.googleapis.com/v1beta").strip().rstrip("/")
     is_gem = "generativelanguage.googleapis.com" in tb.lower() or ":generatecontent" in tb.lower()
     ep = (tb if ":generatecontent" in tb.lower() else f"{tb}{'' if ('/v1beta' in tb or '/v1' in tb) else '/v1beta'}/models/{model}:generateContent") if is_gem else (tb if tb.endswith("/chat/completions") else f"{tb}{'' if tb.endswith('/v1') else '/v1'}/chat/completions")
@@ -631,9 +652,11 @@ def build_model_cascade(primary_model, primary_thinking, *, task_type="research"
     raw = [("local-llm", lm if pm_l in ("local", "local-llm") else pm, pt or "Low") if ep == "local-llm" else (ep, pm, pt)]
     if not c.get("model_cascade_enabled", True):
         return raw
-    if ep in ("local-llm", "http-api"):
-        m0 = (str(c.get("default_everyday_model") or "4 Neon").strip(), str(c.get("default_everyday_thinking") or "XHigh").strip()) if ep == "local-llm" else ("4 Neon", "XHigh")
-        raw.extend([("web-gemini", m0[0], m0[1]), ("web-gemini", "4 Hydrogen", "High"), ("web-gemini", "Pro", "High"), *( [("web-gemini", "Fast", "Low")] if ep == "local-llm" else [])])
+    if ep == "local-llm":
+        m0 = (str(c.get("default_everyday_model") or "4 Neon").strip(), str(c.get("default_everyday_thinking") or "XHigh").strip())
+        raw.extend([("web-gemini", "4 Hydrogen", "High"), ("web-gemini", m0[0], m0[1]), ("web-gemini", "Pro", "High"), ("web-gemini", "Fast", "Low")])
+    elif ep == "http-api":
+        raw.extend([("web-gemini", "4 Neon", "XHigh"), ("web-gemini", "4 Hydrogen", "High"), ("web-gemini", "Pro", "High")])
     else:
         si = next((i for i, (m, _) in enumerate(_CASCADE_WEB) if m.lower() == pm_l), None)
         raw.extend(("web-gemini", m, t) for m, t in (_CASCADE_WEB[si + 1:] if si is not None else _CASCADE_WEB))
@@ -650,8 +673,10 @@ def build_model_cascade(primary_model, primary_thinking, *, task_type="research"
     return dedup
 
 def _tgt(pn, ch, m, t, tn, in_max, ai=None, au=None):
-    is_neon_xh = ("neon" in str(m or "").lower()) or (str(t or "").strip().lower() in ("xhigh", "extra high", "extra-high"))
-    return RouteTarget(pn, ch, m, t, au, ai, 30 if pn == "local-llm" else (120 if pn == "http-api" else (420 if is_neon_xh else (240 if tn in _HEAVY_TASKS else 180))), in_max)
+    m_low = str(m or "").lower()
+    is_neon_xh = ("neon" in m_low) or (str(t or "").strip().lower() in ("xhigh", "extra high", "extra-high"))
+    is_fast_240 = (tn in _HEAVY_TASKS) or (tn in _FAST_WEB_TASK_TYPES) or ("hydrogen" in m_low)
+    return RouteTarget(pn, ch, m, t, au, ai, 30 if pn == "local-llm" else (120 if pn == "http-api" else (420 if is_neon_xh else (240 if is_fast_240 else 180))), in_max)
 
 def select_execution_plan(*, prompt, task_type="research", files=None, diff=False, total_attachment_bytes=0, model=None, thinking=None, mode="auto", source="cli", bridge_root=None, cfg=None, allow_live_probe=True):
     c, fl = cfg or {}, list(files) if files else []
@@ -662,9 +687,12 @@ def select_execution_plan(*, prompt, task_type="research", files=None, diff=Fals
     loc_u = str(c.get("local_llm_url") or DEFAULT_LOCAL_LLM_URL).strip() or DEFAULT_LOCAL_LLM_URL
     loc_ttl = float(c.get("local_llm_health_ttl_s", DEFAULT_LOCAL_HEALTH_TTL_S) or 0)
     att_mode, tk = ("none" if not has_att else ("all-inline" if total_attachment_bytes <= in_max else "hybrid-single-bundle")), ("heavy" if tn in _HEAVY_TASKS else ("execution" if tn in _EXEC_TASKS else "everyday"))
-    td_m, td_t = _TIER_DEF[tk]
-    def_m = str(c.get(f"default_{tk}_model") or td_m).strip() or td_m
-    def_t = str(c.get(f"default_{tk}_thinking") or td_t).strip() or td_t
+    if (model is None or not str(model).strip()) and tn in _FAST_WEB_TASK_TYPES:
+        def_m, def_t = "4 Hydrogen", "High"
+    else:
+        td_m, td_t = _TIER_DEF[tk]
+        def_m = str(c.get(f"default_{tk}_model") or td_m).strip() or td_m
+        def_t = str(c.get(f"default_{tk}_thinking") or td_t).strip() or td_t
     cm = (model or def_m).strip()
     ct = (thinking or ("High" if (model and "hydrogen" in model.lower()) else def_t)).strip()
     elig_loc, elig_r = is_local_llm_eligible(ptxt, task_type=tn, files=fl, diff=diff, has_attachments=bool(total_attachment_bytes > 0), total_attachment_bytes=total_attachment_bytes, explicit_model=model, cfg=c)
