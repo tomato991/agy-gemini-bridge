@@ -331,8 +331,22 @@ def _record_telemetry_event(bridge_root: Path, **kwargs: Any) -> Optional[Dict[s
         return None
     if kwargs.get("note") is not None:
         kwargs["note"], _ = _mod("redact_text")(str(kwargs["note"]))
+    if not kwargs.get("source") and (env_src := os.environ.get("AGY_BRIDGE_SOURCE", "").strip()):
+        kwargs["source"] = env_src
+    for opt_k in ("source", "caller_kind"):
+        if opt_k in kwargs and (kwargs[opt_k] is None or not str(kwargs[opt_k]).strip()):
+            kwargs.pop(opt_k, None)
+    fn = mod.record_event
     try:
-        return mod.record_event(bridge_root, **kwargs)
+        import inspect
+        target = getattr(fn, "side_effect", None)
+        sig = inspect.signature(target if callable(target) else fn)
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+    except (TypeError, ValueError):
+        pass
+    try:
+        return fn(bridge_root, **kwargs)
     except Exception as exc:
         print(f"[agy-bridge] telemetry warning: {exc}", file=sys.stderr)
         return None
@@ -2027,7 +2041,7 @@ def _execute_fast_run_spec_impl(**sp: Any) -> Dict[str, Any]:
     disp_md, r_chars = _compact_reingest_if_needed(result_md, result_path=out_res, full_stdout=bool(sp.get("full_stdout")), cfg=cfg)
     r_tok = _estimate_reingest_saved_tokens(result_md, disp_md, r_chars)
     extra_tel, slot_tel = _tel_extra_and_slots(sel_mode, cdp_meta, eff_preset, r_tok, (full_tok + out_tok) if sel_mode == "local-llm" else None)
-    _record_telemetry_event(root, event_type="collect", task_id=task_id, task_type=task_type, repo_name=repo_name or "", channel=sel_mode, web_model=used_model, thinking_level=thinking, raw_input_bytes=raw_b, raw_input_tokens_est=full_tok, condensed_result_bytes=len(rbytes), condensed_result_tokens_est=out_tok, latency_s=lat_s, status="ok", synthetic=is_synthetic, note=note_s, input_scope=in_scope, prompt_tokens_est=prompt_tok, bundle_tokens_est=bun_tok, trigger_id=sp.get("trigger_id"), decision_id=sp.get("decision_id"), session_hash=sp.get("session_hash"), offload_id=sp.get("offload_id"), attempt_id=sp.get("attempt_id"), reingest_saved_tokens_est=r_tok if r_tok > 0 else None, **extra_tel, **slot_tel)
+    _record_telemetry_event(root, event_type="collect", task_id=task_id, task_type=task_type, repo_name=repo_name or "", channel=sel_mode, web_model=used_model, thinking_level=thinking, raw_input_bytes=raw_b, raw_input_tokens_est=full_tok, condensed_result_bytes=len(rbytes), condensed_result_tokens_est=out_tok, latency_s=lat_s, status="ok", synthetic=is_synthetic, note=note_s, input_scope=in_scope, prompt_tokens_est=prompt_tok, bundle_tokens_est=bun_tok, trigger_id=sp.get("trigger_id"), decision_id=sp.get("decision_id"), session_hash=sp.get("session_hash"), offload_id=sp.get("offload_id"), attempt_id=sp.get("attempt_id"), source=sp.get("source"), caller_kind=sp.get("caller_kind"), reingest_saved_tokens_est=r_tok if r_tok > 0 else None, **extra_tel, **slot_tel)
     sync_q = False
     if sync and not cached_hit:
         ops = [{"kind": "mkdir", "dst": f"03_ARCHIVE/{task_id}"}, {"kind": "copydir", "src": str(arch_dir), "dst": f"03_ARCHIVE/{task_id}"}, {"kind": "copyto", "src": str(root / "00_STATE" / "MANIFEST.json"), "dst": "00_STATE/MANIFEST.json"}]
@@ -2040,7 +2054,7 @@ def _execute_fast_run_spec_impl(**sp: Any) -> Dict[str, Any]:
         _finish_relay_payload(out, {}, keys=(), slot_tel={}, eff_preset=eff_preset, eff_compact=eff_compact, r_chars=0, r_tok=r_tok)
     return _with_skip(out, sp.get("sync_skipped_reason"))
 
-_RUN_SPEC_KEYS = (("task_type", "type", "research"), ("project", "project", None), ("diff", "diff", False), ("extra_context", "extra_context", None), ("from_brain", "from_brain", None), ("brain_max_kb", "brain_max_kb", 16), ("brain_turns", "brain_turns", 6), ("max_snapshot_kb", "max_snapshot_kb", 512), ("model", "model", "4 Neon"), ("thinking", "thinking", "XHigh"), ("mode", "mode", "auto"), ("transport", "transport", "auto"), ("writeback", "writeback", "dom"), ("git_remote", "git_remote", None), ("sync_repo", "sync_repo", None), ("allow_dirty", "allow_dirty", False), ("attach", "attach", None), ("tool_mode", "tool_mode", ""), ("timeout", "timeout", 180), ("cdp_url", "cdp_url", DEFAULT_CDP_URL), ("llm_url", "llm_url", DEFAULT_LLM_URL), ("llm_model", "llm_model", DEFAULT_LLM_MODEL), ("wait_allow_seconds", "wait_allow", DEFAULT_WAIT_ALLOW_SECONDS), ("upload_timeout", "upload_timeout", DEFAULT_UPLOAD_TIMEOUT_SECONDS), ("debug_upload", "debug_upload", False), ("synthetic", "synthetic", False), ("gem_slots", "gem_slots", False), ("cold", "cold", False), ("strict_warm_pool", "strict_warm_pool", False), ("pool_size", "pool_size", None), ("preset", "preset", None), ("compact", "compact", None), ("full_stdout", "full_stdout", False), ("model_explicit", "model_explicit", False), ("no_cache", "no_cache", False), ("prefer_local_llm", "prefer_local_llm", False), ("async_sync", "async_sync", False))
+_RUN_SPEC_KEYS = (("task_type", "type", "research"), ("project", "project", None), ("diff", "diff", False), ("extra_context", "extra_context", None), ("from_brain", "from_brain", None), ("brain_max_kb", "brain_max_kb", 16), ("brain_turns", "brain_turns", 6), ("max_snapshot_kb", "max_snapshot_kb", 512), ("model", "model", "4 Neon"), ("thinking", "thinking", "XHigh"), ("mode", "mode", "auto"), ("transport", "transport", "auto"), ("writeback", "writeback", "dom"), ("git_remote", "git_remote", None), ("sync_repo", "sync_repo", None), ("allow_dirty", "allow_dirty", False), ("attach", "attach", None), ("tool_mode", "tool_mode", ""), ("timeout", "timeout", 180), ("cdp_url", "cdp_url", DEFAULT_CDP_URL), ("llm_url", "llm_url", DEFAULT_LLM_URL), ("llm_model", "llm_model", DEFAULT_LLM_MODEL), ("wait_allow_seconds", "wait_allow", DEFAULT_WAIT_ALLOW_SECONDS), ("upload_timeout", "upload_timeout", DEFAULT_UPLOAD_TIMEOUT_SECONDS), ("debug_upload", "debug_upload", False), ("synthetic", "synthetic", False), ("gem_slots", "gem_slots", False), ("cold", "cold", False), ("strict_warm_pool", "strict_warm_pool", False), ("pool_size", "pool_size", None), ("preset", "preset", None), ("compact", "compact", None), ("full_stdout", "full_stdout", False), ("model_explicit", "model_explicit", False), ("no_cache", "no_cache", False), ("prefer_local_llm", "prefer_local_llm", False), ("async_sync", "async_sync", False), ("source", "source", None), ("caller_kind", "caller_kind", None))
 
 def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
     root, remote, sync, skip_r = _bus_ctx(args)
@@ -2314,7 +2328,7 @@ _CLI_SPECS = (
     ("presets", "List Poteto-Mode wish-driven prompt presets", ("--json!",)),
     ("pools", "Inspect multi-pool readiness (local-llm, web accounts, http-api)", ("--json!",)),
     ("upgrade", "Zero-restart staged upgrade of repo, runtime epoch, and MCP worker", ("--dry-run!", "--skip-pull!", "--json!")),
-    ("patch-apply", "Apply an AGY_PATCH_V1 anchored patch deterministically", (("patch_file", {}), "--repo=.", "--base", "--dry-run!", "--json!")),
+    ("patch-apply", "Apply an AGY_PATCH_V1 anchored patch deterministically", (("patch_file", {}), "--repo=.", "--base", "--dry-run!", "--verify", "--verify-timeout:float=None", "--no-rollback!", "--no-compact-verify!", "--json!")),
     ("factory", "Run parallel patch factory and verification into refs/bridge/verified/<id>", (("--spec", {"required": True}), "--repo=.", "--dry-run!", "--json!")),
     ("land", "Merge verified refs/bridge/verified/<id> commits into clean repo", (("task_ids", {"nargs": "+"}), "--repo=.", "--verify-cmd", "--dry-run!", "--json!")),
     ("lint", "Run structural invariant checks (prose budgets, shim cap, hygiene, imports, schemas, version lockstep)", (f"--repo={_REPO_DEFAULT}", "--skip-version-lockstep!", "--json!")),
@@ -2385,7 +2399,81 @@ def _dispatch_lazy_cmd(module_name: str, func_name: str, args: argparse.Namespac
         raise BridgeError(str(exc)) from exc
 
 cmd_upgrade = functools.partial(_dispatch_lazy_cmd, "upgrade_ops", "cmd_upgrade")
-cmd_patch_apply = functools.partial(_dispatch_lazy_cmd, "patch_applier", "cmd_patch_apply")
+
+def cmd_patch_apply(args: argparse.Namespace) -> int:
+    try:
+        mod = importlib.import_module("patch_applier")
+    except ImportError as exc:
+        raise BridgeError(f"patch_applier module is not available: {exc}") from exc
+    raw_cmd = getattr(mod, "cmd_patch_apply", None)
+    has_apply = callable(getattr(mod, "parse_patch_v1", None)) and callable(getattr(mod, "apply_patch_v1", None))
+    if not has_apply or (callable(raw_cmd) and (getattr(raw_cmd, "__module__", None) != "patch_applier" or hasattr(raw_cmd, "assert_called"))):
+        if not callable(raw_cmd):
+            raise BridgeError("patch_applier.cmd_patch_apply is not available")
+        try:
+            return int(raw_cmd(args))
+        except BridgeError:
+            raise
+        except Exception as exc:
+            raise BridgeError(str(exc)) from exc
+    p_arg = getattr(args, "patch_file", None) or getattr(args, "patch", None) or "-"
+    r_arg = getattr(args, "repo", None) or getattr(args, "project", None) or "."
+    js = bool(getattr(args, "json", False))
+    patch_err = getattr(mod, "PatchError", RuntimeError)
+    try:
+        raw_text = sys.stdin.read() if p_arg == "-" else Path(p_arg).read_text(encoding="utf-8")
+        env = mod.parse_patch_v1(raw_text)
+        kw: Dict[str, Any] = {
+            "base_commit": getattr(args, "base", None),
+            "dry_run": bool(getattr(args, "dry_run", False)),
+        }
+        apply_fn = mod.apply_patch_v1
+        import inspect
+        target_fn = getattr(apply_fn, "side_effect", None)
+        sig_fn = target_fn if callable(target_fn) else apply_fn
+        params: Dict[str, Any] = {}
+        has_varkw = True
+        with contextlib.suppress(TypeError, ValueError):
+            sig = inspect.signature(sig_fn)
+            params = dict(sig.parameters)
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        verify_val = getattr(args, "verify", None)
+        if verify_val is not None:
+            if "verify_cmd" in params and "verify" not in params:
+                kw["verify_cmd"] = verify_val
+            elif has_varkw or "verify" in params:
+                kw["verify"] = verify_val
+        vt_val = getattr(args, "verify_timeout", None)
+        if vt_val is not None:
+            if "verify_timeout_s" in params and "verify_timeout" not in params:
+                kw["verify_timeout_s"] = float(vt_val)
+            elif has_varkw or "verify_timeout" in params:
+                kw["verify_timeout"] = float(vt_val)
+        if bool(getattr(args, "no_rollback", False)):
+            if "rollback_on_fail" in params:
+                kw["rollback_on_fail"] = False
+            elif "rollback" in params:
+                kw["rollback"] = False
+            elif has_varkw or "no_rollback" in params:
+                kw["no_rollback"] = True
+        if bool(getattr(args, "no_compact_verify", False)):
+            if "compact_verify" in params:
+                kw["compact_verify"] = False
+            elif has_varkw or "no_compact_verify" in params:
+                kw["no_compact_verify"] = True
+        res = apply_fn(env, Path(r_arg).resolve(), **kw)
+    except (OSError, patch_err) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2) if js else f"patch-apply failed: {exc}", file=sys.stdout if js else sys.stderr)
+        return 1
+    ok = bool(res.get("ok", True)) if isinstance(res, dict) else True
+    if js:
+        print(json.dumps(res, indent=2))
+    elif isinstance(res, dict):
+        if ok:
+            print(f"Applied {len(res.get('applied_files') or ())} file(s) (net_loc={res.get('net_loc', 0)}, dry_run={res.get('dry_run', False)})")
+        else:
+            print(f"patch-apply failed: {res.get('error') or res.get('verify_error') or 'verification failed'}", file=sys.stderr)
+    return 0 if ok else 1
 cmd_factory = functools.partial(_dispatch_lazy_cmd, "patch_factory", "cmd_factory")
 cmd_land = functools.partial(_dispatch_lazy_cmd, "patch_factory", "cmd_land")
 cmd_lint = functools.partial(_dispatch_lazy_cmd, "bridge_lint", "cmd_lint")

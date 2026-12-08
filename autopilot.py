@@ -40,7 +40,7 @@ _SPAWNED_WORKER_PIDS_LOCK = threading.Lock()
 _MAX_TRACKED_WORKER_PIDS = 256
 _atomic_write_json = functools.partial(_shared_atomic_write_json, mode=0o600, dir_mode=0o700, fsync=True)
 _TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled", "failed", "not_found"})
-_CORR_FIELDS = (("trigger_id", "AGY_BRIDGE_TRIGGER_ID"), ("decision_id", "AGY_BRIDGE_DECISION_ID"), ("session_hash", "AGY_BRIDGE_SESSION_HASH"), ("offload_id", "AGY_BRIDGE_OFFLOAD_ID"), ("attempt_id", "AGY_BRIDGE_ATTEMPT_ID"))
+_CORR_FIELDS = (("trigger_id", "AGY_BRIDGE_TRIGGER_ID"), ("decision_id", "AGY_BRIDGE_DECISION_ID"), ("session_hash", "AGY_BRIDGE_SESSION_HASH"), ("offload_id", "AGY_BRIDGE_OFFLOAD_ID"), ("attempt_id", "AGY_BRIDGE_ATTEMPT_ID"), ("source", "AGY_BRIDGE_SOURCE"))
 _EXTS = r"py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte"
 _LOCAL_CONTEXT_FILE_EXT_RE = re.compile(rf"\b[A-Za-z0-9_./-]+\.(?:{_EXTS})\b", re.I)
 _EXPLICIT_FILE_TOKEN_RE = re.compile(rf"(?:(?<=^)|(?<=[\s\"'`(,;]))(?:(?:\./)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:{_EXTS}|txt|rst))(?=$|[\s\"'`),;:!?])", re.I)
@@ -978,7 +978,7 @@ def _emit_worker_correlation(job: Mapping[str, Any], *, status: str, elapsed_ms:
         if (analytics := _try_import("analytics")) is None: return
         b_root = Path(str(job["bridge_root"])).expanduser().resolve() if job.get("bridge_root") else None
         kw: Dict[str, Any] = {"status": status, "role": str(job.get("role") or job.get("model") or ""), "elapsed_ms": elapsed_ms, "synthetic": bool(job.get("synthetic", False)) or (_env_bool("AGY_BRIDGE_SYNTHETIC") is True), "note": note, **{k: str(job.get(k) or "") for k in ("model", "thinking", "task_type")}, **{k: str(job.get(k) or "") or None for k in ("task_id", "channel", "trigger_id", "decision_id")}}
-        for k, fn in (("slot_id", int), ("queue_wait_ms", lambda v: int(round(float(v)))), ("pool", str), ("preset", str), ("account_index", int), ("cascade_hops", int), ("reingest_saved_tokens_est", int)):
+        for k, fn in (("slot_id", int), ("queue_wait_ms", lambda v: int(round(float(v)))), ("pool", str), ("preset", str), ("account_index", int), ("cascade_hops", int), ("reingest_saved_tokens_est", int), ("source", str), ("caller_kind", str)):
             if job.get(k) is not None and _supports_kw(analytics.record_bridge_run_event, k): kw[k] = fn(job[k])
         analytics.record_bridge_run_event(b_root, **kw)
 
