@@ -117,7 +117,7 @@ _REGEX_SPECS = (
     ("LIGHT_EDIT_ANCHOR_RE", r"(?:(?:\u628a|\u5c06)?\u7b2c?\s*\d+\s*\u884c[^\n]{0,20}(?:\u6539|\u6362|\u5220|\u52a0)|\u7b2c\s*\d+\s*\u884c|\u6539(?:\u4e00\u4e0b|\u4e3a|\u6210)\s*[^\n]{0,18}(?:\u7248\u672c\u53f7|\u62fc\u5199|\u9519\u522b\u5b57|\u53d8\u91cf\u540d)|\u6539\u8fd9(?:\u4e00|\u4e2a)\u51fd\u6570|\u53ea\u6539(?:\u8fd9|\u90a3)?(?:\u4e00|1)(?:\u5904|\u884c|\u4e2a\u6587\u4ef6)|\u5c0f\u6539\u4e00\u4e0b|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{1,80}\.[A-Za-z]{1,6}:\d{1,7}(?:-\d{1,7})?|(?<![A-Za-z])(?:fix\s+(?:a\s+|the\s+)?typo|on\s+line\s+\d{1,7}|lines?\s+\d{1,7}(?:\s*[-\u2013]\s*\d{1,7})?|bump\s+version|rename\s+(?:this|the)\s+(?:var|function|symbol)|single[-\s]{0,4}line\s+fix|one-?liner|quick\s+fix|hotfix\s+line)(?![A-Za-z]))", re.I),
     ("LOCAL_GIT_ONLY_RE", r"^(?:(?:\u540c\u610f|\u786e\u8ba4|\u6279\u51c6|\u76f4\u63a5|\u8bf7|\u73b0\u5728|\u5148|\u5e2e\u6211)[,\uff0c\s]*){0,3}(?:\u76f4\u63a5)?(?:git\s+)?(?:\u5408\u5e76(?:\u8fdb\u5165|\u5230)?(?:\s*(?!(?:and|then|after|before|audit|review|update|check|explain)\b)[A-Za-z0-9_./-]{1,64})?|(?:merge|cherry-pick|rebase|push|checkout|pull)(?:\s+(?:-b\s+)?(?!(?:and|then|after|before|audit|review|update|check|explain)\b)[A-Za-z0-9_./-]{1,64}){0,2}(?:\s+(?:into|to)\s+[A-Za-z0-9_./-]{1,64})?)(?:\s*(?:\u5206\u652f|branch|main|master|origin)){0,2}[!\uff01\u3002.\s]*$", re.I),
     ("STRONG_HEAVY_RE", r"(?:\u5168\u5e93\u68b3\u7406|\u5168\u5e93|\u67b6\u6784\u6478\u5e95|\u5168\u4ed3|\u76f2\u5ba1|\u6df1\u5ea6\u8c03\u7814|\u5927\u91cf\u65e5\u5fd7|\u65e5\u5fd7\u5206\u6790|\u957f\s*rfc|rfc\s*\u8d77\u8349|\u8bfb\s*3\s*\u4e2a\u4ee5\u4e0a\u5927\u6587\u4ef6|3\s*\u4e2a\u4ee5\u4e0a[^\n]{0,12}\u5927\u6587\u4ef6|>=\s*3[^\n]{0,12}\u5927\u6587\u4ef6|\u8bfb\u591a\u4e2a\u5927\u6587\u4ef6|(?:\u5199|\u8d77\u8349|\u64b0\u5199|\u8f93\u51fa|\u751f\u6210)[^\n]{0,24}(?:\u957f\u6587|\u6df1\u5ea6(?:\u6587\u7ae0|\u5206\u6790|\u62a5\u544a)|thread|\u63a8\u6587(?:\u4e32)?|\u6280\u672f\u65b9\u6848|\u8bbe\u8ba1\u6587\u6863|\u67b6\u6784\u6587\u6863|\u91cd\u6784\u65b9\u6848|prd|rfc)|\u914d(?:\u4e00\u5f20|\u4e0a)?\u67b6\u6784\u56fe|(?:\u5168\u9762|\u6df1\u5165|\u6df1\u5ea6|\u7cfb\u7edf|\u6574\u4f53|\u5b8c\u6574|\u5f7b\u5e95)(?:\u5ba1\u67e5|\u5ba1\u9605|\u68b3\u7406|\u9605\u8bfb|\u5206\u6790|\u8bc4\u4f30|\u91cd\u6784|\u66f4\u65b0|\u4fee\u8ba2|\u590d\u76d8|\u601d\u8003|\u8bca\u65ad)|\u6df1\u5165(?:\u5e95\u5c42|\u6e90\u7801|\u4ee3\u7801|\u7cfb\u7edf|\u67b6\u6784|\u5256\u6790|\u6392\u67e5)|(?:\u5951\u5408\u5ea6|\u67b6\u6784\u5bf9\u9f50|\u6280\u672f\u503a\u52a1|\u53ef\u884c\u6027)(?:\u5206\u6790|\u8bc4\u4f30|\u7814\u7a76|\u8c03\u7814)|(?:\u6df1\u5165|\u4ed4\u7ec6|\u5b8c\u6574)(?:\u9605\u8bfb|\u7814\u8bfb)[^\n]{0,16}(?:\u6587\u6863|\u4ee3\u7801|\u6e90\u7801|\u62a5\u544a|\u89c4\u8303)|\u8c03\u7814(?:\u4e00\u4e0b)?[^\n]{0,24}(?:\u9879\u76ee|\u5de5\u5177|\u6846\u67b6|\u65b9\u6848|\u7ade\u54c1|github|cli|\u8d8b\u52bf|trending)|(?<![A-Za-z])(?:repo-wide|codebase\s+overview|blind\s*audit|blind\s*review|deep\s*research|log\s+analysis|draft\s*rfc|canvas|multiple\s+large\s+files|read\s+3\+|(?:draft|write)\s+(?:a\s+|an\s+)?(?:\d{3,4}[-\s]*word|long[-\s]*form|comprehensive|complete|full)\s+(?:x\s+)?(?:article|thread|post|spec|proposal|design\s+doc|rfc|guide)|(?:review|audit)\s+(?:the\s+)?(?:entire|whole|full)\s+(?:architecture|codebase|repo|project|design)|(?:write|draft)\s+(?:a\s+|an\s+)?(?:refactor|architecture|migration)\s+(?:proposal|plan|doc)|(?:inspect|audit|review)\s+(?:the\s+)?(?:3d\s+)?(?:rendered?\s+)?(?:visual\s+)?(?:plates?|renders?|screenshots?|scenes?|mesh(?:es)?|outputs?))(?![A-Za-z]))", re.I),
-    ("DEEP_ACTION_SIGNAL_RE", r"(?:\u901a\u8bfb|\u7814\u8bfb|\u89c4\u5212|\u5236\u5b9a|\u62c6\u89e3|\u68b3\u7406|\u5ba1\u67e5|\u5ba1\u8ba1|\u590d\u76d8|\u91cd\u6784|\u6574\u5408|\u7edf\u7b79|(?<![A-Za-z])(?:audit|architect|decompose|plan|planning|refactor|reconcile|benchmark)(?![A-Za-z]))", re.I),
+    ("DEEP_ACTION_SIGNAL_RE", r"(?:\u901a\u8bfb|\u7814\u8bfb|\u89c4\u5212|\u5236\u5b9a|\u62c6\u89e3|\u68b3\u7406|\u5ba1\u67e5|\u5ba1\u8ba1|\u590d\u76d8|\u91cd\u6784|\u6574\u5408|\u7edf\u7b79|(?<![A-Za-z])(?:audit|architect|decompose|plan|planning|refactor|reconcile)(?![A-Za-z]))", re.I),
     ("ACTION_SIGNAL_RE", r"(?:\u9605\u8bfb|\u901a\u8bfb|\u7814\u8bfb|\u5206\u6790|\u8bc4\u4f30|\u89c4\u5212|\u5236\u5b9a|\u62c6\u89e3|\u6574\u7406|\u68b3\u7406|\u5ba1\u67e5|\u5ba1\u9605|\u5ba1\u8ba1|\u8c03\u7814|\u7814\u7a76|\u603b\u7ed3|\u5bf9\u6bd4|\u8d77\u8349|\u64b0\u5199|\u8bbe\u8ba1|\u6392\u67e5|\u8bca\u65ad|\u4fee\u8ba2|\u8bc4\u4ef7|\u81ea\u8bc4|\u53cd\u601d|\u4f18\u5316|\u5b8c\u5584|\u601d\u8003|\u6838\u5bf9|\u9a8c\u6536|\u5bf9\u9f50|\u62ce\u51fa\u6765|\u62c6\u51fa|\u5e76\u884c\u542f\u52a8|\u5b9e\u73b0\u4e00\u5957|\u8865\u5168|\u751f\u6210|\u8865\u5145|(?<![A-Za-z])(?:read|review|analyze|analyse|evaluate|plan|planning|audit|architect|decompose|investigate|research|compare|comparing|summarize|summarise|synthesize|diagnose|draft|write|inspect|verify|examine|critique|optimize|reconcile|integrate|migrate|prioritize|generate|implement\s+tests)(?![A-Za-z]))", re.I),
     ("WEAK_ACTION_SIGNAL_RE", r"(?:\u66f4\u65b0|\u540c\u6b65|\u68c0\u67e5|\u770b(?:\u4e00?\u4e0b|\u770b)|(?<![A-Za-z])(?:update|sync|check)(?![A-Za-z]))", re.I),
     ("OBJECT_SIGNAL_RE", r"(?:\u65e5\u5fd7|\u9065\u6d4b|\u6587\u6863|\u67b6\u6784|\u8bbe\u8ba1|\u4ee3\u7801|\u9879\u76ee|\u65b9\u6848|\u957f\u6587|\u63a8\u6587|thread|\u62a5\u544a|\u6307\u6807|\u6e90\u7801|\u89c4\u8303|roadmap|\u6392\u671f|\u77e9\u9635|\u8def\u7ebf\u56fe|\u8ba1\u5212|\u6267\u884c\u89c4\u5212|\u89c4\u5219|\u7b56\u7565|\u6d41\u7a0b|\u6807\u51c6|\u5b88\u5219|\u673a\u5236|\u5e95\u5c42|\u5951\u5408\u5ea6|\u4f9d\u8d56|\u7ba1\u7ebf|\u6e32\u67d3|\u622a\u56fe|\u753b\u9762|\u89c6\u89c9|\u53d8\u66f4|\u6539\u52a8|\u8865\u4e01|\u5355\u6d4b|\u5355\u5143\u6d4b\u8bd5|\u6d4b\u8bd5\u7528\u4f8b|\u811a\u672c|(?<![A-Za-z])(?:logs?|telemetry|docs?|documents?|architecture|codebase|repos?|projects?|proposals?|articles?|threads?|specs?|metrics|traces?|csv|schedule|matrix|roadmap|rules?|polic(?:y|ies)|guidelines?|workflows?|pipelines?|plates?|renders?|screenshots?|visuals?|meshes?|scenes?|artifacts?|benchmarks?|diff|pr|pull\s+request|patch|unit\s+tests?|test\s+suite|scripts?|readme|changelog)(?![A-Za-z]))", re.I),
@@ -180,7 +180,7 @@ _GATE_RAW = {
     "LIGHT_EDIT_ANCHOR_RE": ("\u5c0f\u6539\u4e00\u4e0b", "\u884c|\u7248\u672c\u53f7|\u62fc\u5199|\u9519\u522b\u5b57|\u53d8\u91cf\u540d|\u51fd\u6570|\u53ea\u6539|typo|line|bump|rename|one-liner|oneliner|quick fix|hotfix|:", ""),
     "EXPLICIT_LIGHT_PHRASE_RE": ("\u5c0f\u6539\u4e00\u4e0b", "\u884c|\u7248\u672c\u53f7|\u62fc\u5199|\u9519\u522b\u5b57|\u53d8\u91cf\u540d|\u51fd\u6570|\u53ea\u6539|typo|line|bump|rename|one-liner|oneliner|quick fix|hotfix", ""),
     "STRONG_HEAVY_RE": ("\u5168\u5e93\u68b3\u7406|\u5168\u5e93|\u67b6\u6784\u6478\u5e95|\u5168\u4ed3|\u76f2\u5ba1|\u6df1\u5ea6\u8c03\u7814|\u5927\u91cf\u65e5\u5fd7|\u65e5\u5fd7\u5206\u6790|\u8bfb\u591a\u4e2a\u5927\u6587\u4ef6|\u6df1\u5165\u5e95\u5c42|\u6df1\u5165\u6e90\u7801|\u6df1\u5165\u4ee3\u7801", "rfc|prd|\u5927\u6587\u4ef6|\u5199|\u8d77\u8349|\u64b0\u5199|\u8f93\u51fa|\u751f\u6210|\u67b6\u6784\u56fe|\u5168\u9762|\u6df1\u5165|\u6df1\u5ea6|\u7cfb\u7edf|\u6574\u4f53|\u5b8c\u6574|\u5f7b\u5e95|\u5951\u5408\u5ea6|\u67b6\u6784\u5bf9\u9f50|\u6280\u672f\u503a\u52a1|\u53ef\u884c\u6027|\u8c03\u7814|repo-wide|codebase|blind|deep|log |canvas|multiple|read 3+|draft|write|review|audit|inspect", ""),
-    "DEEP_ACTION_SIGNAL_RE": ("\u901a\u8bfb|\u7814\u8bfb|\u89c4\u5212|\u5236\u5b9a|\u62c6\u89e3|\u68b3\u7406|\u5ba1\u67e5|\u5ba1\u8ba1|\u590d\u76d8|\u91cd\u6784|\u6574\u5408|\u7edf\u7b79", "audit|architect|decompose|plan|refactor|reconcile|benchmark", "audit|architect|decompose|plan|planning|refactor|reconcile|benchmark"),
+    "DEEP_ACTION_SIGNAL_RE": ("\u901a\u8bfb|\u7814\u8bfb|\u89c4\u5212|\u5236\u5b9a|\u62c6\u89e3|\u68b3\u7406|\u5ba1\u67e5|\u5ba1\u8ba1|\u590d\u76d8|\u91cd\u6784|\u6574\u5408|\u7edf\u7b79", "audit|architect|decompose|plan|refactor|reconcile", "audit|architect|decompose|plan|planning|refactor|reconcile"),
     "ACTION_SIGNAL_RE": ("\u9605\u8bfb|\u901a\u8bfb|\u7814\u8bfb|\u5206\u6790|\u8bc4\u4f30|\u89c4\u5212|\u5236\u5b9a|\u62c6\u89e3|\u6574\u7406|\u68b3\u7406|\u5ba1\u67e5|\u5ba1\u9605|\u5ba1\u8ba1|\u8c03\u7814|\u7814\u7a76|\u603b\u7ed3|\u5bf9\u6bd4|\u8d77\u8349|\u64b0\u5199|\u8bbe\u8ba1|\u6392\u67e5|\u8bca\u65ad|\u4fee\u8ba2|\u8bc4\u4ef7|\u81ea\u8bc4|\u53cd\u601d|\u4f18\u5316|\u5b8c\u5584|\u601d\u8003|\u6838\u5bf9|\u9a8c\u6536|\u5bf9\u9f50|\u62ce\u51fa\u6765|\u62c6\u51fa|\u5e76\u884c\u542f\u52a8|\u5b9e\u73b0\u4e00\u5957|\u8865\u5168|\u751f\u6210|\u8865\u5145", "read|review|analy|evaluat|plan|audit|architect|decompose|investigat|research|compar|summar|synthesiz|diagnos|draft|write|inspect|verify|examin|critique|optimiz|reconcil|integrat|migrat|prioritiz|generat|implement", "read|review|analyze|analyse|evaluate|plan|planning|audit|architect|decompose|investigate|research|compare|comparing|summarize|summarise|synthesize|diagnose|draft|write|inspect|verify|examine|critique|optimize|reconcile|integrate|migrate|prioritize|generate"),
     "WEAK_ACTION_SIGNAL_RE": ("\u66f4\u65b0|\u540c\u6b65|\u68c0\u67e5", "\u770b|update|sync|check", "update|sync|check"),
     "OBJECT_SIGNAL_RE": ("\u65e5\u5fd7|\u9065\u6d4b|\u6587\u6863|\u67b6\u6784|\u8bbe\u8ba1|\u4ee3\u7801|\u9879\u76ee|\u65b9\u6848|\u957f\u6587|\u63a8\u6587|\u62a5\u544a|\u6307\u6807|\u6e90\u7801|\u89c4\u8303|\u6392\u671f|\u77e9\u9635|\u8def\u7ebf\u56fe|\u8ba1\u5212|\u6267\u884c\u89c4\u5212|\u89c4\u5219|\u7b56\u7565|\u6d41\u7a0b|\u6807\u51c6|\u5b88\u5219|\u673a\u5236|\u5e95\u5c42|\u5951\u5408\u5ea6|\u4f9d\u8d56|\u7ba1\u7ebf|\u6e32\u67d3|\u622a\u56fe|\u753b\u9762|\u89c6\u89c9|\u53d8\u66f4|\u6539\u52a8|\u8865\u4e01|\u5355\u6d4b|\u5355\u5143\u6d4b\u8bd5|\u6d4b\u8bd5\u7528\u4f8b|\u811a\u672c", "thread|roadmap|log|telemetry|doc|architect|codebase|repo|project|propos|article|spec|metric|trace|csv|schedul|matrix|rule|polic|guidelin|workflow|pipelin|plate|render|screenshot|visual|mesh|scene|artifact|benchmark|diff|pr|pull|patch|unit|test|script|readme|changelog", "log|logs|telemetry|doc|docs|document|documents|architecture|codebase|repo|repos|project|projects|proposal|proposals|article|articles|thread|threads|spec|specs|metrics|traces|csv|schedule|matrix|roadmap|rule|rules|policy|policies|guideline|guidelines|workflow|workflows|pipeline|pipelines|plate|plates|render|renders|screenshot|screenshots|visual|visuals|mesh|meshes|scene|scenes|artifact|artifacts|benchmark|benchmarks|diff|pr|patch|script|scripts|readme|changelog"),
@@ -278,9 +278,16 @@ def _load_guard_config_options():
     cfg["p1_stop_blind_audit"] = bool(raw.get("p1_stop_blind_audit", True))
     cfg["p1_stop_audit_min_lines"] = max(1, _to_int(raw.get("p1_stop_audit_min_lines")) or 150)
     cfg["p1_log_compress_enabled"] = bool(raw.get("p1_log_compress_enabled", True))
-    for k, dv in (("default_everyday_model", "4 Neon"), ("default_everyday_thinking", "XHigh"), ("default_execution_model", "4 Neon"), ("default_execution_thinking", "XHigh"), ("default_heavy_model", "4 Neon"), ("default_heavy_thinking", "XHigh")):
+    for k, dv in (("default_everyday_model", "4 Neon"), ("default_everyday_thinking", "XHigh"), ("default_heavy_model", "4 Neon"), ("default_heavy_thinking", "XHigh")):
         if not raw.get(k):
             cfg[k] = dv
+    eng_is_carbon = "carbon" in str(raw.get("default_engineering_model") or "").lower()
+    if eng_is_carbon:
+        cfg["default_engineering_model"] = None
+        cfg["default_engineering_thinking"] = None
+    for exec_k, eng_k, dv in (("default_execution_model", "default_engineering_model", "4 Neon"), ("default_execution_thinking", "default_engineering_thinking", "XHigh")):
+        if not raw.get(exec_k):
+            cfg[exec_k] = raw[eng_k] if (raw.get(eng_k) and not eng_is_carbon) else dv
     return cfg
 
 def _resolve_mode():
@@ -660,9 +667,13 @@ def _read_local_llm_health_cached_fast(opts):
                     return 0 <= (time.time() - (float(tv) if tv is not None else os.path.getmtime(cp))) <= ttl_v and (exp is None or time.time() <= float(exp)) and bool(d.get("healthy", False))
     return False
 
+_LOCAL_IMPERATIVE_CONTEXT_RE = re.compile(r"(?:\u7acb\u5373\u6267\u884c|\u9a6c\u4e0a\u8dd1|\u8dd1\u4e00\u4e0b|\u6211\u4eec\u81ea\u5df1\u7684)", re.I)
+
 def _check_bg_safety(text, low, max_chars=4000):
     if not (s := _s(text)) or len(s) > max_chars:
         return False, ("empty_prompt" if not s else "exceeds_max_chars")
+    if _LOCAL_IMPERATIVE_CONTEXT_RE.search(s):
+        return False, "references_local_context"
     if not any(c in low for c in _SEMANTIC_CUES):
         return True, None
     ok, rsn = is_safe_for_background_predispatch_common(s, tier="everyday", max_chars=max_chars)
@@ -771,9 +782,13 @@ def _build_intent_res(opts, eff_sens, norm, low, words=None, *, wn=False, sc=0, 
     if wn:
         if rp or (tier == "heavy" and not ew):
             rm, rt = "4 Neon", "XHigh"
+        elif ew:
+            eng_m = opts.get("default_engineering_model")
+            eng_is_c = bool(eng_m and "carbon" in str(eng_m).lower())
+            rm = str(opts.get("default_execution_model") or (None if eng_is_c else eng_m) or opts.get("default_everyday_model") or "4 Neon")
+            rt = str(opts.get("default_execution_thinking") or (None if eng_is_c else opts.get("default_engineering_thinking")) or opts.get("default_everyday_thinking") or "XHigh")
         else:
-            gk = "engineering" if ew else "everyday"
-            rm, rt = str(opts.get(f"default_{gk}_model") or opts.get("default_everyday_model") or "4 Neon"), str(opts.get(f"default_{gk}_thinking") or opts.get("default_everyday_thinking") or "XHigh")
+            rm, rt = str(opts.get("default_everyday_model") or "4 Neon"), str(opts.get("default_everyday_thinking") or "XHigh")
     disp, sr = _compute_dispatch_preview(normalized=norm, low_norm=low, would_nudge=wn, tier=tier, repo_planning=rp, worker_exempt=wx, override=ov, signals=sigs, opts=opts)
     vtt = "design-canvas" if "visual_artifact" in sigs else None
     msg = _build_prompt_nudge_message(tier=tier, repo_planning=rp, execution_writing=ew, recommended_model=rm, recommended_thinking=rt, browser_policy=bp, is_fanout=_rx_has("_FANOUT_RE", norm, low, words), is_stacktrace=("pasted_log_stack" in sigs), task_type=vtt) if wn else ""
@@ -896,7 +911,9 @@ def _try_bg_predispatch(opts, mode, intent, normalized, payload, rec_m, rec_t, i
         d_ok = (ap.probe_warm_daemon(timeout_s=0.06)[0] or fbg) if bp not in ("existing-only", "existing-first") else False
         if (s_rsn := _check_bg_safety(normalized, normalize_ws_lower(normalized), 1_000_000)[1]) in ("explicit_bridge_orchestration", "possible_inline_secret", "inline_secret"):
             return skip(s_rsn, True)
-        plan = ap.evaluate_predispatch_plan(normalized, tier=str(intent.get("tier") or "everyday"), cwd=(cwd_v := _extract_payload_cwd(payload)), cfg=opts, local_llm_healthy=loc_ok, chrome_ready=c_ok, daemon_alive=d_ok, repo_planning=is_rp, execution_writing=bool(intent.get("execution_writing")), model=rec_m, thinking=rec_t)
+        pass_m = None if (str(intent.get("tier") or "everyday") == "everyday" and not is_rp and rec_m == str(opts.get("default_everyday_model") or "4 Neon")) else rec_m
+        pass_t = None if pass_m is None else rec_t
+        plan = ap.evaluate_predispatch_plan(normalized, tier=str(intent.get("tier") or "everyday"), cwd=(cwd_v := _extract_payload_cwd(payload)), cfg=opts, local_llm_healthy=loc_ok, chrome_ready=c_ok, daemon_alive=d_ok, repo_planning=is_rp, execution_writing=bool(intent.get("execution_writing")), model=pass_m, thinking=pass_t)
         if plan.get("dispatch"):
             pm, pt = str(plan.get("model") or bg_m), str(plan.get("thinking") or bg_t)
             ptt = str(("design-canvas" if intent.get("task_type") == "design-canvas" else plan.get("task_type")) or intent.get("task_type") or ("content-draft" if intent.get("execution_writing") else "research"))
@@ -1668,6 +1685,18 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
         return False
     if not probe_chrome_devtools_fast(timeout=0.03, check_cdp_port=True).get("reachable"):
         return False
+    heavy_busy = False
+    with contextlib.suppress(Exception):
+        import autopilot as ap  # type: ignore
+        max_tabs = int(cfg.get("max_parallel_tabs") or 6)
+        max_heavy = int(cfg.get("max_heavy_tabs") or 4)
+        if ap._is_fn_monkeypatched(ap, "are_all_browser_slots_busy", "autopilot"):
+            heavy_busy = bool(ap.are_all_browser_slots_busy(max_slots=max_tabs, is_heavy=True, max_heavy_slots=max_heavy))
+        else:
+            slots = ap.get_browser_slot_summary(max_slots=max_tabs, max_heavy_slots=max_heavy)
+            heavy_busy = isinstance(slots, dict) and (bool(slots.get("legacy_lock_held")) or bool(slots.get("all_busy")) or bool(slots.get("heavy_all_busy")))
+    if heavy_busy:
+        return False
     now = time.time()
     last_at, last_hash = _with_session_state(plat, payload, lambda st: ((st.get("last_stop_audit_at"), st.get("last_stop_audit_diff_hash")), False))
     if last_at is not None and 0.0 <= (now - float(last_at)) < 600.0:
@@ -1699,7 +1728,8 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
         return False
     cwd_real, sh = os.path.realpath(cwd), _resolve_job_session_hash(plat, payload)
     ctx = _build_uds_ctx(cwd, payload)
-    frame = {"shim_proto": 1, "control": "bridge_ask", "id": 1, "params": {"prompt": "Blind-audit the current git diff for correctness regressions, edge cases, concurrency hazards, and missing tests.", "background": True, "diff": True, "model": "4 Neon", "thinking": "XHigh", "task_type": "blind-audit", "compact": True, "project": cwd, "source": "stop_blind_audit"}, "context": ctx, "ctx": ctx}
+    hm, ht = str(cfg.get("default_heavy_model") or "4 Neon"), str(cfg.get("default_heavy_thinking") or "XHigh")
+    frame = {"shim_proto": 1, "control": "bridge_ask", "id": 1, "params": {"prompt": "Blind-audit the current git diff for correctness regressions, edge cases, concurrency hazards, and missing tests.", "background": True, "diff": True, "model": hm, "thinking": ht, "task_type": "blind-audit", "compact": True, "project": cwd, "source": "stop_blind_audit"}, "context": ctx, "ctx": ctx}
     if not _fire_and_forget_uds_frames([frame], sock_path=sp):
         return False
     ep = _with_session_state(plat, payload, lambda st: (st.update(last_stop_audit_diff_hash=diff_sha, last_stop_audit_at=time.time(), last_stop_audit_surfaced_hash=None, last_stop_audit_cwd=cwd_real, last_stop_audit_session_hash=sh or None) or int(st["episode_id"]), True))
@@ -2361,8 +2391,8 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                 ctx = _build_uds_ctx(base_cwd, payload)
                 params = {"prompt": f"Compress this command failure/traceback log into root cause, failing test/symbol, file:line, and minimal fix direction (<=600 chars).\n\n```text\n{safe_excerpt}\n```", "mode": route_mode, "thinking": "High", "task_type": "research", "background": True, "compact": True, "timeout_seconds": (60 if route_mode == "local-llm" else 120), "source": "log_compress"}
                 if route_mode == "auto":
-                    params["model"] = str(cfg.get("default_heavy_model") or "4 Neon")
-                    params["thinking"] = str(cfg.get("default_heavy_thinking") or "XHigh")
+                    params["model"] = "4 Hydrogen"
+                    params["thinking"] = "High"
                 uds_sent = _fire_and_forget_uds_frames([{"shim_proto": 1, "control": "bridge_ask", "id": 1, "params": params, "context": ctx, "ctx": ctx}])
                 if uds_sent <= 0:
                     return {}
@@ -2458,7 +2488,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
     if tname in READ_TOOLS:
         reqs, _ = _extract_read_requests_detailed(tname, args, base_cwd)
         if any((not r["is_outline"]) and _is_archive_result_path(r["norm_path"]) for r in reqs):
-            _with_session_state(plat, payload, lambda st: (cwd_flushed.__setitem__(0, True), False)[1] if ((tid and f"post:{tid}" in st["seen_tool_ids"]) or (st["bridge_status"] != "in_progress" and not st["large_files"] and not st["large_file_ids"] and st["cum_read_lines"] <= 0)) else ((_apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd), _reset_episode(st, from_cmd=False), _seen_add(st, f"post:{tid}") if tid else None, cwd_flushed.__setitem__(0, True)), True))
+            _with_session_state(plat, payload, lambda st: (cwd_flushed.__setitem__(0, True), (None, False))[1] if ((tid and f"post:{tid}" in st["seen_tool_ids"]) or (st["bridge_status"] != "in_progress" and not st["large_files"] and not st["large_file_ids"] and st["cum_read_lines"] <= 0)) else ((_apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd), _reset_episode(st, from_cmd=False), _seen_add(st, f"post:{tid}") if tid else None, cwd_flushed.__setitem__(0, True)), True))
             _flush_cwd()
             return {}
         extra_wl = cfg["extra_whitelist_segments"]

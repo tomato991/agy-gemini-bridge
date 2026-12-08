@@ -639,7 +639,8 @@ def build_model_cascade(primary_model, primary_thinking, *, task_type="research"
         raw.extend(("web-gemini", m, t) for m, t in (_CASCADE_WEB[si + 1:] if si is not None else _CASCADE_WEB))
     if ep != "http-api" and api_available:
         raw.append(("http-api", am, "High"))
-    if ep != "local-llm" and local_healthy and not (has_files_or_diff or has_attachments) and prompt_chars <= int(c.get("local_llm_max_chars", DEFAULT_LOCAL_LLM_MAX_CHARS) or 0) and (bool(c.get("allow_local_heavy_fallback")) or tn not in _HEAVY_TASKS):
+    is_heavy_req = ("neon" in pm_l) or (pt.lower() in ("xhigh", "extra high", "extra-high"))
+    if ep != "local-llm" and local_healthy and not (has_files_or_diff or has_attachments) and prompt_chars <= int(c.get("local_llm_max_chars", DEFAULT_LOCAL_LLM_MAX_CHARS) or 0) and (bool(c.get("allow_local_heavy_fallback")) or (tn not in _HEAVY_TASKS and not is_heavy_req)):
         raw.append(("local-llm", lm, "Low"))
     dedup, seen = [], set()
     for p_n, m_n, t_l in raw:
@@ -649,7 +650,8 @@ def build_model_cascade(primary_model, primary_thinking, *, task_type="research"
     return dedup
 
 def _tgt(pn, ch, m, t, tn, in_max, ai=None, au=None):
-    return RouteTarget(pn, ch, m, t, au, ai, 30 if pn == "local-llm" else (120 if pn == "http-api" else (240 if tn in _HEAVY_TASKS else 180)), in_max)
+    is_neon_xh = ("neon" in str(m or "").lower()) or (str(t or "").strip().lower() in ("xhigh", "extra high", "extra-high"))
+    return RouteTarget(pn, ch, m, t, au, ai, 30 if pn == "local-llm" else (120 if pn == "http-api" else (420 if is_neon_xh else (240 if tn in _HEAVY_TASKS else 180))), in_max)
 
 def select_execution_plan(*, prompt, task_type="research", files=None, diff=False, total_attachment_bytes=0, model=None, thinking=None, mode="auto", source="cli", bridge_root=None, cfg=None, allow_live_probe=True):
     c, fl = cfg or {}, list(files) if files else []

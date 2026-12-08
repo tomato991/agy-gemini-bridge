@@ -937,3 +937,37 @@ def test_default_neon_xhigh_and_no_carbon_in_cascades() -> None:
                 cfg={},
             )
             assert all(m != "4 Carbon" for _, m, _ in casc), (primary_pool, primary_model, casc)
+
+
+def test_neon_xhigh_blocks_local_4b_cascade_and_sets_420s_timeout() -> None:
+    casc_neon_res = pool_router.build_model_cascade(
+        "4 Neon",
+        "XHigh",
+        task_type="research",
+        local_healthy=True,
+        cfg={"allow_local_heavy_fallback": False},
+    )
+    assert all(p != "local-llm" for p, _, _ in casc_neon_res), casc_neon_res
+
+    casc_xhigh_res = pool_router.build_model_cascade(
+        "4 Hydrogen",
+        "XHigh",
+        task_type="research",
+        local_healthy=True,
+        cfg={"allow_local_heavy_fallback": False},
+    )
+    assert all(p != "local-llm" for p, _, _ in casc_xhigh_res), casc_xhigh_res
+
+    casc_allowed = pool_router.build_model_cascade(
+        "4 Neon",
+        "XHigh",
+        task_type="research",
+        local_healthy=True,
+        cfg={"allow_local_heavy_fallback": True},
+    )
+    assert any(p == "local-llm" for p, _, _ in casc_allowed), casc_allowed
+
+    assert pool_router._tgt("web-gemini", "auto", "4 Neon", "XHigh", "research", 49152).timeout_s == 420
+    assert pool_router._tgt("web-gemini", "auto", "4 Hydrogen", "XHigh", "research", 49152).timeout_s == 420
+    assert pool_router._tgt("web-gemini", "auto", "4 Hydrogen", "High", "research", 49152).timeout_s == 180
+    assert pool_router._tgt("web-gemini", "auto", "4 Hydrogen", "High", "blind-audit", 49152).timeout_s == 240

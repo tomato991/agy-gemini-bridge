@@ -499,7 +499,7 @@ def test_c4_run_command_failure_log_compression_routing_and_dedup(p1_env: Dict[s
         time.sleep(0.05)
         assert len(srv.frames) == 1
 
-        # >9.6 KiB failure -> routes to mode="auto" (4 Neon XHigh), excerpt capped at 16000 chars
+        # >9.6 KiB failure -> routes to mode="auto" (4 Hydrogen High fast lane), excerpt capped at 16000 chars
         big_fail = "FAILED tests/test_big.py::test_z\n" + ("Z" * 18000)
         r_big = agy_guard.evaluate_hook(
             "agy",
@@ -511,8 +511,9 @@ def test_c4_run_command_failure_log_compression_routing_and_dedup(p1_env: Dict[s
         assert len(frames_2) == 2
         p2 = frames_2[1]["params"]
         assert p2["mode"] == "auto"
-        assert p2["model"] == "4 Neon"
-        assert p2["thinking"] == "XHigh"
+        assert p2["model"] == "4 Hydrogen"
+        assert p2["thinking"] == "High"
+        assert p2["timeout_seconds"] == 120
         assert len(p2["prompt"]) < 16500
 
     assert len([ev for ev in _read_funnel(tdir) if ev.get("event") == "log_compress_dispatched"]) == 2
