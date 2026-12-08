@@ -88,7 +88,8 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, P
     for cache_dict in (
         usage_report._MEM_TX_DISK_CACHE,
         usage_report._MEM_TX_DIR_CACHE,
-        usage_report._MEM_TX_HOT_CACHE,
+        usage_report._MEM_TX_PARSED,
+        usage_report._MEM_SETTLED_AGG_CACHE,
         usage_report._MEM_TL_CACHE,
         usage_report._MEM_PRICE_CACHE,
         usage_report._MEM_SNAP_CACHE,
