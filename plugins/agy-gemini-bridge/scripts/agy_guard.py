@@ -2302,7 +2302,7 @@ _DIR_STOPWORDS = frozenset({
     "module", "modules", "subdir", "directory", "dir", "repo", "codebase", "safely", "first",
 })
 
-def _resolve_m2_file_entry(raw_rel, cwd_real, cwd_wt_root, cwd_common_dir):
+def _resolve_m2_file_entry(raw_rel, cwd_real, get_cwd_git):
     norm_rel = raw_rel.strip().replace("\\", "/")
     if not norm_rel or norm_rel.startswith("~") or "://" in norm_rel or ".." in norm_rel.split("/") or _HOT_SECRET_RE.search(norm_rel):
         return None
@@ -2314,11 +2314,9 @@ def _resolve_m2_file_entry(raw_rel, cwd_real, cwd_wt_root, cwd_common_dir):
         with contextlib.suppress(ValueError):
             in_cwd = os.path.commonpath([cwd_real, real_fp]) == cwd_real
         if in_cwd:
-            proj_root = cwd_wt_root or cwd_real
-            with contextlib.suppress(ValueError):
-                if os.path.commonpath([proj_root, real_fp]) != proj_root:
-                    proj_root = cwd_real
+            proj_root = cwd_real
         else:
+            _cwd_wt_root, cwd_common_dir = get_cwd_git()
             if not cwd_common_dir:
                 return None
             wt_root, cand_common = _resolve_git_worktree_common_dir(real_fp)
@@ -2341,19 +2339,16 @@ def _resolve_m2_file_entry(raw_rel, cwd_real, cwd_wt_root, cwd_common_dir):
                 return None
         except ValueError:
             return None
-        proj_root = cwd_wt_root or cwd_real
-        with contextlib.suppress(ValueError):
-            if os.path.commonpath([proj_root, real_fp]) != proj_root:
-                proj_root = cwd_real
+        proj_root = cwd_real
         rel_out = os.path.relpath(real_fp, proj_root).replace("\\", "/")
     if not rel_out or rel_out.startswith("..") or _HOT_SECRET_RE.search(rel_out) or any(seg in f"/{rel_out}" for seg in _HOT_SKIP_SEGS):
         return None
     return rel_out, real_fp, proj_root
 
-def _extract_repo_dir_candidates(texts, cwd_real, cwd_wt_root, cwd_common_dir, extra_roots=()):
+def _extract_repo_dir_candidates(texts, cwd_real, get_cwd_git, extra_roots=()):
     out, seen_dirs, seen_toks = [], set(), set()
     roots = [cwd_real]
-    for r in (cwd_wt_root, *extra_roots):
+    for r in extra_roots:
         if r and r not in roots:
             roots.append(r)
     for txt in texts:
@@ -2378,16 +2373,17 @@ def _extract_repo_dir_candidates(texts, cwd_real, cwd_wt_root, cwd_common_dir, e
                 with contextlib.suppress(ValueError):
                     in_cwd = os.path.commonpath([cwd_real, real_d]) == cwd_real
                 if in_cwd:
-                    pr = cwd_wt_root or cwd_real
-                    if real_d == pr:
+                    if real_d == cwd_real:
                         continue
                     seen_dirs.add(real_d)
-                    out.append((real_d, pr))
-                elif cwd_common_dir:
-                    wt_root, cand_common = _resolve_git_worktree_common_dir(real_d)
-                    if wt_root and cand_common == cwd_common_dir and real_d != wt_root:
-                        seen_dirs.add(real_d)
-                        out.append((real_d, wt_root))
+                    out.append((real_d, cwd_real))
+                else:
+                    _cwd_wt_root, cwd_common_dir = get_cwd_git()
+                    if cwd_common_dir:
+                        wt_root, cand_common = _resolve_git_worktree_common_dir(real_d)
+                        if wt_root and cand_common == cwd_common_dir and real_d != wt_root:
+                            seen_dirs.add(real_d)
+                            out.append((real_d, wt_root))
             else:
                 rel_d = tok[2:] if tok.startswith("./") else tok
                 cands = [rel_d]
@@ -2475,7 +2471,11 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
     if not legacy_unbacked and cfg.get("m2_predigest_inline", True):
         cwd = _extract_payload_cwd(payload)
         cwd_real = os.path.realpath(cwd) if cwd else ""
-        cwd_wt_root, cwd_common_dir = _resolve_git_worktree_common_dir(cwd_real) if cwd_real else (None, None)
+        git_cache = [None]
+        def _get_cwd_git():
+            if git_cache[0] is None:
+                git_cache[0] = _resolve_git_worktree_common_dir(cwd_real) if cwd_real else (None, None)
+            return git_cache[0]
         meta_src = parse_antigravity_source_metadata()
         rcid = meta_src.get("root_conversation_id") or meta_src.get("conversation_id") or (_s(payload.get("rootConversationId") or payload.get("conversationId")) if isinstance(payload, dict) else "")
         scanned, seen_fps, extra_roots = [], set(), []
@@ -2483,7 +2483,7 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
         for rel in raw_rels[:8]:
             if time.monotonic() >= m2_deadline:
                 break
-            if (resolved := _resolve_m2_file_entry(rel, cwd_real, cwd_wt_root, cwd_common_dir)) is None:
+            if (resolved := _resolve_m2_file_entry(rel, cwd_real, _get_cwd_git)) is None:
                 continue
             norm_rel, real_fp, proj_root = resolved
             if real_fp in seen_fps:
@@ -2496,15 +2496,15 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
                         if proj_root not in extra_roots:
                             extra_roots.append(proj_root)
                         scanned.append((norm_rel, real_fp, lc, sha, tier0_map, fsz, proj_root))
-        if len(scanned) < 5 and time.monotonic() < m2_deadline and cwd_real:
-            dir_cands = _extract_repo_dir_candidates([text] + tasks_txt, cwd_real, cwd_wt_root, cwd_common_dir, extra_roots=extra_roots)
+        if not scanned and not raw_rels and time.monotonic() < m2_deadline and cwd_real:
+            dir_cands = _extract_repo_dir_candidates([text] + tasks_txt, cwd_real, _get_cwd_git, extra_roots=extra_roots)
             if dir_cands:
                 scanned.extend(_scan_dir_fallback_files(dir_cands, seen_fps, m2_deadline))
         ge_250 = [x for x in scanned if x[2] >= 250]
         ge_150 = [x for x in scanned if x[2] >= 150]
         total_bytes = sum(x[5] for x in scanned)
         selected = (ge_250 if ge_250 else (ge_150 if len(ge_150) >= 2 else (scanned if (len(scanned) >= 2 or total_bytes >= 16384) else [])))[:5]
-        if selected and (time.monotonic() - t0) <= 0.085:
+        if selected:
             entries, missed, cached_refs, cached_n, tier0_n = [], [], [], 0, 0
             for rel, _fp, _lc, sha, tier0_map, fsz, proj_root in selected:
                 dp_rel, summary = _read_cached_digest_summary(b_root, rel, sha, root_cid=rcid)
