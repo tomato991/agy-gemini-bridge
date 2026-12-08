@@ -88,6 +88,21 @@ class BridgeError(RuntimeError):
 class BridgeUploadError(BridgeError):
     """Attachment upload failure raised before prompt submission."""
 
+class BridgeContextOverflowError(BridgeError):
+    """Local LLM prompt exceeded the configured context window."""
+
+def _is_local_llm_context_overflow(status_code: Optional[int], body: str = "") -> bool:
+    if (pr := _mod("pool_router")) is not None and hasattr(pr, "is_local_llm_context_overflow"):
+        return bool(pr.is_local_llm_context_overflow(status_code, body))
+    try:
+        st_ok = status_code is None or int(status_code) == 400
+    except (TypeError, ValueError):
+        return False
+    if not st_ok:
+        return False
+    low = str(body or "").lower()
+    return any(tok in low for tok in ("exceed_context_size", "context_length_exceeded", "maximum context length", "context size", "n_ctx"))
+
 class BridgeTimeoutError(BridgeError):
     """Timeout failure optionally carrying partial generated Markdown and chat_url."""
     def __init__(self, message: str, *, partial_md: str = "", partial_chars: Optional[int] = None, chat_url: str = "", timeout_s: Optional[int] = None, task_id: str = "") -> None:
@@ -437,7 +452,10 @@ def _relay_via_local_llm(task_id: str, prompt_text: str, llm_url: str, llm_model
             rb = b""
             with contextlib.suppress(OSError):
                 rb = exc.read()
-            errs.append(f"local-llm HTTP {exc.code} ({cu}): {scrub(rb.decode('utf-8', errors='replace')[:400])}")
+            decoded_body = rb.decode("utf-8", errors="replace")
+            if _is_local_llm_context_overflow(getattr(exc, "code", None), decoded_body):
+                raise BridgeContextOverflowError(f"local-llm context overflow HTTP {exc.code} ({cu}): {scrub(decoded_body[:400])}") from None
+            errs.append(f"local-llm HTTP {exc.code} ({cu}): {scrub(decoded_body[:400])}")
         except Exception as exc:
             errs.append(f"local-llm request failed ({cu}): {scrub(str(exc))}")
     else:
@@ -1296,6 +1314,7 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
     else:
         cascade = [("web", str(target_model), str(target_thinking)), *((("web", m, str(target_thinking)) for m in ("4 Hydrogen",) if m.lower() != str(target_model).strip().lower()) if casc_en else ())]
     tried_urls, dead_urls, hop_errors, cascade_hops, cascade_idx = [], [], [], 0, 0
+    last_non_billing_exc: Optional[BaseException] = None
     max_att = min(16, sum(1 if h[0] in ("http-api", "local-llm") else max(1, len(account_urls)) for h in cascade) + 2)
     base_timeout_s = max(15, int(timeout))
     cascade_budget_s = compute_cascade_budget_s(base_timeout_s)
@@ -1304,8 +1323,11 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
     cascade_deadline = cascade_start + float(cascade_budget_s)
     single_timeout_deadline = cascade_start + float(base_timeout_s)
     cur_text, cur_snap, cur_extras = task_text, snapshot_path, list(extra_attachments)
-    def _raise_ctx(ce: BaseException, *, extra_note: str = "") -> None:
-        notes = ([extra_note] if extra_note else []) + ([inline_skip_note] if inline_skip_note else []) + (["prior_hops: " + "; ".join(hop_errors[:-1])] if len(hop_errors) > 1 else [])
+    def _raise_ctx(ce: BaseException, *, extra_note: str = "", extra_prior: Optional[str] = None) -> None:
+        priors = list(hop_errors[:-1]) if len(hop_errors) > 1 else []
+        if extra_prior:
+            priors.append(extra_prior)
+        notes = ([extra_note] if extra_note else []) + ([inline_skip_note] if inline_skip_note else []) + (["prior_hops: " + "; ".join(priors)] if priors else [])
         if not notes:
             raise ce
         det = f"{ce} [{' | '.join(notes)}]"
@@ -1358,8 +1380,19 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
                     else:
                         rmd, meta = _CHANNEL_ADAPTERS["cdp"](task_id=task_id, task_text=cur_text, snapshot_path=cur_snap, extra_attachments=cur_extras, cdp_url=cdp_url, timeout=hop_tmo, model=hop_m, thinking=hop_th, attempt_url=att_u, wait_allow_seconds=wait_allow_seconds, upload_timeout=upload_timeout, debug_upload=debug_upload, active_port_file=active_port_file)
                     return _finalize_channel_result(res_md=rmd, meta=meta, hop_model=hop_m, channel="cdp", cascade_hops=cascade_hops + 1, root=root, cfg=cfg, inline_fallback_note=inline_fb_note, acct_idx=a_idx, attempt_url=att_u, leased_url=lsd_u, failover_from="browser-harness", failover_reason=rsn, record_outcome=True, force_fallback=True)
-                if ch == "http-api" and _check_http_api_pool_status(cfg)[0]:
-                    rmd, am = _CHANNEL_ADAPTERS["http-api"](task_id=task_id, task_text=cur_text, model=hop_m, cfg=cfg, timeout=hop_tmo)
+                if ch == "http-api":
+                    avail, info = _check_http_api_pool_status(cfg)
+                    if not avail:
+                        continue
+                    try:
+                        rmd, am = _CHANNEL_ADAPTERS["http-api"](task_id=task_id, task_text=cur_text, model=hop_m, cfg=cfg, timeout=hop_tmo)
+                    except Exception as aexc:
+                        bcls = getattr(pr, "HttpApiBillingError", None) if pr else None
+                        is_bill = bool(bcls and isinstance(aexc, bcls)) or bool(pr and hasattr(pr, "is_http_api_billing_error") and pr.is_http_api_billing_error(402 if "402" in str(aexc) else None, str(aexc)))
+                        if is_bill and pr and hasattr(pr, "trip_http_api_billing_cooldown"):
+                            with contextlib.suppress(Exception):
+                                pr.trip_http_api_billing_cooldown(cfg, api_key=os.environ.get(str(info.get("key_env") or "AGY_GEMINI_API_KEY"), "").strip(), detail=str(aexc), status_code=402)
+                        raise
                     return _finalize_channel_result(res_md=rmd, meta=am, hop_model=hop_m, channel="http-api", cascade_hops=cascade_hops + 1, root=root, cfg=cfg, inline_fallback_note=inline_fb_note, failover_from="browser-harness", failover_reason=rsn, force_fallback=True)
                 if ch == "local-llm" and not has_atts and not has_files_or_diff:
                     elig = pr.is_local_llm_eligible(cur_text, task_type=task_type, files=None, diff=False, explicit_model=fb_m, cfg=cfg)[0] if (pr and hasattr(pr, "is_local_llm_eligible")) else (len(cur_text) <= int(cfg.get("local_llm_max_chars") or MAX_LOCAL_LLM_PROMPT_CHARS) and task_type not in ("architecture", "blind-audit"))
@@ -1382,6 +1415,21 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
                 raise BridgeError(f"{prior} [cascade_budget_exhausted: remaining={rem_s:.1f}s < 90.0s, elapsed={max(0.0, time.monotonic() - cascade_start):.1f}s/{cascade_budget_s}s, hops={len(hop_errors)}]")
             hop_tmo = max(90, min(base_timeout_s, int(rem_s)))
         if hop_pool == "http-api":
+            avail, info = _check_http_api_pool_status(cfg)
+            if not avail:
+                if cascade_idx + 1 < len(cascade):
+                    hop_errors.append(f"[{hop_pool}/{hop_m}] skipped: {info.get('reason') or 'unavailable'}")
+                    if (cascade_deadline - time.monotonic()) >= 90.0:
+                        cascade_idx, cascade_hops = cascade_idx + 1, cascade_hops + 1
+                        continue
+                    rem_s = cascade_deadline - time.monotonic()
+                    if last_non_billing_exc is not None:
+                        _raise_ctx(last_non_billing_exc, extra_note=f"cascade_budget_exhausted(remaining={rem_s:.1f}s < 90.0s, elapsed={max(0.0, time.monotonic() - cascade_start):.1f}s/{cascade_budget_s}s, hops={len(hop_errors)})")
+                if last_non_billing_exc is not None:
+                    _raise_ctx(last_non_billing_exc)
+                if str(info.get("reason") or "").startswith("billing_cooldown_402"):
+                    raise BridgeError(f"HTTP API pool is in billing cooldown after HTTP 402 ({int(round(float(info.get('billing_cooldown_remaining_s') or 0.0)))}s remaining; rotate {info.get('key_env')} or top up prepayment credits).")
+                raise BridgeError(f"HTTP API pool is disabled or API key env var is unset (api_pool_enabled={info.get('enabled')}, key_env={info.get('key_env')}).")
             try:
                 rmd, am = _CHANNEL_ADAPTERS["http-api"](task_id=task_id, task_text=cur_text, model=hop_m, cfg=cfg, timeout=hop_tmo)
                 return rmd, {**am, "cascade_hops": cascade_hops, **({"fallback_used": True} if cascade_hops > 0 else {})}, str(am.get("selected_model") or hop_m), "http-api", ("inline_fallback" if inline_fb_note else "")
@@ -1390,18 +1438,29 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
                 is_bill = bool(bcls and isinstance(aexc, bcls)) or bool(pr and hasattr(pr, "is_http_api_billing_error") and pr.is_http_api_billing_error(402 if "402" in str(aexc) else None, str(aexc)))
                 if is_bill and pr and hasattr(pr, "trip_http_api_billing_cooldown"):
                     with contextlib.suppress(Exception):
-                        pr.trip_http_api_billing_cooldown(cfg, api_key=os.environ.get(str(_check_http_api_pool_status(cfg)[1].get("key_env") or "AGY_GEMINI_API_KEY"), "").strip(), detail=str(aexc), status_code=402)
-                if is_bill and cascade_idx + 1 < len(cascade):
+                        pr.trip_http_api_billing_cooldown(cfg, api_key=os.environ.get(str(info.get("key_env") or "AGY_GEMINI_API_KEY"), "").strip(), detail=str(aexc), status_code=402)
+                if is_bill and cascade_idx + 1 < len(cascade) and (cascade_deadline - time.monotonic()) >= 90.0:
                     hop_errors.append(f"[{hop_pool}/{hop_m}] {type(aexc).__name__}: {aexc}")
-                    if (cascade_deadline - time.monotonic()) >= 90.0:
-                        cascade_idx, cascade_hops = cascade_idx + 1, cascade_hops + 1
-                        continue
+                    cascade_idx, cascade_hops = cascade_idx + 1, cascade_hops + 1
+                    continue
                 if is_bill:
+                    if last_non_billing_exc is not None:
+                        _raise_ctx(last_non_billing_exc, extra_prior=f"[{hop_pool}/{hop_m}] {type(aexc).__name__}: {aexc}")
                     raise BridgeError(f"HTTP API billing exhausted (cooldown active): {aexc}") from None
                 raise
         if hop_pool == "local-llm":
             llm_m = str(cfg.get("local_llm_model") or hop_m or llm_model)
-            return _relay_via_local_llm(task_id=task_id, prompt_text=cur_text, llm_url=str(cfg.get("local_llm_url") or llm_url or DEFAULT_LLM_URL), llm_model=llm_m, timeout=hop_tmo, cfg=cfg), {"selected_model": llm_m, "fallback_used": True, "cascade_hops": cascade_hops}, llm_m, "local-llm", ("inline_fallback" if inline_fb_note else "")
+            try:
+                return _relay_via_local_llm(task_id=task_id, prompt_text=cur_text, llm_url=str(cfg.get("local_llm_url") or llm_url or DEFAULT_LLM_URL), llm_model=llm_m, timeout=hop_tmo, cfg=cfg), {"selected_model": llm_m, "fallback_used": True, "cascade_hops": cascade_hops}, llm_m, "local-llm", ("inline_fallback" if inline_fb_note else "")
+            except BridgeContextOverflowError as lex:
+                hop_errors.append(f"[{hop_pool}/{llm_m}] {type(lex).__name__}: {lex}")
+                if cascade_idx + 1 < len(cascade):
+                    if (cascade_deadline - time.monotonic()) >= 90.0:
+                        cascade_idx, cascade_hops = cascade_idx + 1, cascade_hops + 1
+                        continue
+                    rem_s = cascade_deadline - time.monotonic()
+                    _raise_ctx(lex, extra_note=f"cascade_budget_exhausted(remaining={rem_s:.1f}s < 90.0s, elapsed={max(0.0, time.monotonic() - cascade_start):.1f}s/{cascade_budget_s}s, hops={len(hop_errors)})")
+                _raise_ctx(lex)
         leased_url = leased_id = leased_idx = None
         excl = tuple(dict.fromkeys([*tried_urls, *dead_urls]))
         if has_multi and pr and hasattr(pr, "acquire_web_account_lease"):
@@ -1423,6 +1482,7 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
             res_md, meta = adapter(task_id=task_id, task_text=cur_text, snapshot_path=cur_snap, extra_attachments=cur_extras, attempt_url=attempt_url, model=str(hop_m), thinking=str(hop_th), timeout=hop_tmo, wait_allow_seconds=wait_allow_seconds, upload_timeout=upload_timeout, debug_upload=debug_upload, root=root, tool_mode=tool_mode, assets_out_dir=assets_out_dir, use_warm=use_warm, cold=cold, strict_warm=strict_warm, pool_size=pool_size, cdp_url=cdp_url, active_port_file=active_port_file)
             return _finalize_channel_result(res_md=res_md, meta=meta, hop_model=hop_m, channel=selected_mode, cascade_hops=cascade_hops, root=root, cfg=cfg, inline_fallback_note=inline_fb_note, acct_idx=acct_idx, attempt_url=attempt_url, leased_url=leased_url, record_outcome=True)
         except BridgeUploadError as exc:
+            last_non_billing_exc = exc
             if inline_fb_note is None and not inline_skip_note and inline_fallback and (raw_a := ([cur_snap] if cur_snap is not None else []) + list(cur_extras)):
                 try:
                     eff_cap = max(512, int(cfg.get("inline_payload_max_bytes") or 49152))
@@ -1437,6 +1497,7 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
                     inline_skip_note = f"inline_fallback_skipped({tot}B > {eff_cap}B)" if len(raw_a) == 1 and tot > eff_cap else (f"inline_fallback_skipped(files={len(raw_a)}, {tot}B, cap={eff_cap}B)" if len(raw_a) != 1 else f"inline_fallback_skipped({fb_exc})")
             _adv(exc, is_up=True, hop_p=hop_pool, hop_m=hop_m, att_u=attempt_url, lsd_u=leased_url)
         except (BridgeTimeoutError, wr.WebRelayTimeoutError, BridgeError, wr.WebRelayError) as exc:
+            last_non_billing_exc = exc
             if selected_mode == "browser-harness" and _is_harness_daemon_error(exc):
                 return _harness_fallback(exc, str(hop_m), str(hop_th), attempt_url, acct_idx, leased_url, hop_tmo)
             _adv(exc, is_up=False, hop_p=hop_pool, hop_m=hop_m, att_u=attempt_url, lsd_u=leased_url)
@@ -1446,10 +1507,15 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
                     _release_account_lease_compat(root, leased_url, is_heavy=is_heavy, lease_id=leased_id)
     raise BridgeError(f"All cascade attempts exhausted for task {task_id}")
 
-def select_auto_mode(*, cdp_url: str = DEFAULT_CDP_URL, llm_url: str = DEFAULT_LLM_URL, prompt_chars: int = 0, reuse_existing: bool = False, no_launch: bool = False, has_attach: bool = False, active_port_file: Optional[Path] = None, task_type: str = "research", model: Optional[str] = None, cfg: Optional[Dict[str, Any]] = None, local_llm_auto: Optional[bool] = None) -> Tuple[str, str]:
+def select_auto_mode(*, cdp_url: str = DEFAULT_CDP_URL, llm_url: str = DEFAULT_LLM_URL, prompt_chars: int = 0, prompt_tokens: Optional[int] = None, reuse_existing: bool = False, no_launch: bool = False, has_attach: bool = False, active_port_file: Optional[Path] = None, task_type: str = "research", model: Optional[str] = None, cfg: Optional[Dict[str, Any]] = None, local_llm_auto: Optional[bool] = None) -> Tuple[str, str]:
     eff_cfg, wr, pr = (cfg if isinstance(cfg, dict) else {}), _mod("web_relay"), _mod("pool_router")
     want_loc = bool(local_llm_auto) if local_llm_auto is not None else (bool(eff_cfg.get("local_llm_auto", False)) if cfg is not None else False)
-    if want_loc and not has_attach:
+    try:
+        max_tok = int(eff_cfg.get("local_llm_max_input_tokens") or 1800)
+    except (TypeError, ValueError):
+        max_tok = 1800
+    tok_over = prompt_tokens is not None and int(prompt_tokens) > max_tok
+    if want_loc and not has_attach and not tok_over:
         eff_u = str(eff_cfg.get("local_llm_url") or llm_url or DEFAULT_LLM_URL)
         try:
             max_c = int(eff_cfg.get("local_llm_max_chars") or 6000)
@@ -1476,9 +1542,9 @@ def select_auto_mode(*, cdp_url: str = DEFAULT_CDP_URL, llm_url: str = DEFAULT_L
     llm_m = str(eff_cfg.get("local_llm_model") or DEFAULT_LLM_MODEL).strip().lower()
     non_local_m = bool(raw_m) and raw_m not in ("local", "local-llm", "qwen3.5-4b", llm_m)
     heavy_tt = str(task_type or "research").strip().lower() in ("architecture", "blind-audit")
-    if not has_attach and not non_local_m and not heavy_tt and prompt_chars <= MAX_LOCAL_LLM_PROMPT_CHARS and _is_local_llm_reachable(llm_url):
+    if not has_attach and not non_local_m and not heavy_tt and not tok_over and (local_llm_auto is not False) and prompt_chars <= MAX_LOCAL_LLM_PROMPT_CHARS and _is_local_llm_reachable(llm_url):
         return "local-llm", "compact_prompt_local_llm"
-    return ("bundle", "browser_channels_unavailable_with_attachments" if has_attach else ("cdp_unavailable_and_prompt_exceeds_max_local_llm_chars" if prompt_chars > MAX_LOCAL_LLM_PROMPT_CHARS else ("browser_channels_unavailable_for_explicit_model_or_heavy_task" if (non_local_m or heavy_tt) else "cdp_and_local_llm_unavailable")))
+    return ("bundle", "browser_channels_unavailable_with_attachments" if has_attach else ("cdp_unavailable_and_prompt_exceeds_max_local_llm_chars" if (prompt_chars > MAX_LOCAL_LLM_PROMPT_CHARS or tok_over) else ("browser_channels_unavailable_for_explicit_model_or_heavy_task" if (non_local_m or heavy_tt) else "cdp_and_local_llm_unavailable")))
 
 def _annotate_inline_fallback_md(result_md: str, safe_name: str) -> str:
     note, lines = f"> Note: attachment `{safe_name}` delivered via `inline_fallback`.\n\n", result_md.splitlines(keepends=True)
@@ -1533,7 +1599,7 @@ def _run_relay_pipeline(c: Dict[str, Any]) -> Dict[str, Any]:
         raise BridgeError("Argument conflict: --mode ego-browser cannot be combined with --no-launch or --reuse-existing" + (" (browser_policy='existing-only' is active)" if _effective_no_launch_from_policy() else ""))
     em_auto = None if (c.get("prefer_local_llm") and not c["model_explicit"]) else (str(c["model"]) if (c["model_explicit"] or str(c["model"]).strip().lower() not in ("", "4 neon")) else None)
     eff_tt = "everyday" if (c.get("prefer_local_llm") and not c["model_explicit"] and c["task_type"] == "research") else c["task_type"]
-    sel_mode, auto_r = select_auto_mode(cdp_url=c["cdp_url"], llm_url=c["llm_url"], prompt_chars=len(c["prompt_text"]), reuse_existing=c["reuse_existing"], no_launch=c["no_launch"], has_attach=bool(c["extra_atts"] or c["has_files_or_diff"]), active_port_file=c["ap_file"], task_type=eff_tt, model=em_auto, cfg=(None if c["explicit_nl_check"] else c["cfg"]), local_llm_auto=(None if c["explicit_nl_check"] else (True if c.get("prefer_local_llm") else _effective_local_llm_auto(c["cfg"])))) if mode == "auto" else (mode, "")
+    sel_mode, auto_r = select_auto_mode(cdp_url=c["cdp_url"], llm_url=c["llm_url"], prompt_chars=len(c["prompt_text"]), prompt_tokens=_estimate_text_tokens(c["prompt_text"]), reuse_existing=c["reuse_existing"], no_launch=c["no_launch"], has_attach=bool(c["extra_atts"] or c["has_files_or_diff"]), active_port_file=c["ap_file"], task_type=eff_tt, model=em_auto, cfg=(None if c["explicit_nl_check"] else c["cfg"]), local_llm_auto=(None if c["explicit_nl_check"] else (True if c.get("prefer_local_llm") else _effective_local_llm_auto(c["cfg"])))) if mode == "auto" else (mode, "")
     started_at, tmp_ctx = time.monotonic(), None
     try:
         if sel_mode in ("browser-harness", "ego-browser", "cdp") or not c["prefer_gem_slots"]:
@@ -1553,8 +1619,36 @@ def _run_relay_pipeline(c: Dict[str, Any]) -> Dict[str, Any]:
             if sel_mode == "local-llm":
                 if cex:
                     raise BridgeError("--mode local-llm does not support --attach")
-                rmd, meta = _CHANNEL_ADAPTERS["local-llm"](task_id=ctid, task_text=ct, llm_url=c["llm_url"], llm_model=c["llm_model"], timeout=c["timeout"], cfg=c["cfg"])
-                return rmd, meta, c["llm_model"], sel_mode, None
+                try:
+                    rmd, meta = _CHANNEL_ADAPTERS["local-llm"](task_id=ctid, task_text=ct, llm_url=c["llm_url"], llm_model=c["llm_model"], timeout=c["timeout"], cfg=c["cfg"])
+                    return rmd, meta, c["llm_model"], sel_mode, None
+                except BridgeContextOverflowError:
+                    if mode != "auto":
+                        raise
+                    nonlocal tmp_ctx
+                    eff_cfg = None if c["explicit_nl_check"] else c["cfg"]
+                    raw_m = str(c["model"] or "").strip().lower()
+                    llm_m = str((c["cfg"] or {}).get("local_llm_model") or c["llm_model"] or DEFAULT_LLM_MODEL).strip().lower()
+                    non_loc_exp = bool(c["model_explicit"]) and bool(raw_m) and raw_m not in ("local", "local-llm", "qwen3.5-4b", llm_m)
+                    fb_model = str(c["model"]) if non_loc_exp else "4 Hydrogen"
+                    fb_think = str(c["thinking"]) if non_loc_exp else "High"
+                    fb_mode, fb_reason = select_auto_mode(cdp_url=c["cdp_url"], llm_url=c["llm_url"], prompt_chars=len(ct), prompt_tokens=_estimate_text_tokens(ct), reuse_existing=c["reuse_existing"], no_launch=c["no_launch"], has_attach=bool(cs is not None or cex or c["extra_atts"] or c["has_files_or_diff"]), active_port_file=c["ap_file"], task_type=c["task_type"], model=fb_model, cfg=eff_cfg, local_llm_auto=False)
+                    if fb_mode not in ("browser-harness", "ego-browser", "cdp"):
+                        raise BridgeError(f"local-llm context overflow and no web channel available ({fb_reason})")
+                    fb_text, fb_snap, fb_extras, fb_att = ct, cs, list(cex), None
+                    if tmp_ctx is None:
+                        tmp_ctx = tempfile.TemporaryDirectory(prefix=c.get("tmp_prefix", "agy_relay_"))
+                        prep = _prepare_browser_relay_payload(root=root, task_id=ctid, prompt_text=ct, inbox_meta=c["inbox_meta"], extra_attachments=(list(cex) if cex else c["extra_atts"]), transport=c["transport"], project_dir=c["project"], files=c["files"], instructions_override=c.get("instr_override"), writeback_mode=c["writeback"], sync_repo=c["sync_repo"], allow_dirty=c["allow_dirty"], bundle_tmp_dir=Path(tmp_ctx.name), snapshots_root=c["snapshots_root"], prefer_gem_slots=c["prefer_gem_slots"], cfg=c["cfg"])
+                        fb_snap = None if (not c["prefer_gem_slots"] and prep["transport"] in ("inline", "github-mcp")) else (prep["snapshot_path"] or (c.get("snap_file") if (not c["prefer_gem_slots"] and c["transport"] == "bundle") else None))
+                        fb_extras, fb_text, fb_att = prep["extra_attachments"], prep["task_text"], prep["attachment_mode"]
+                    aod = _bus_file(root, "02_OUTBOX", f"{ctid}_assets") if (fb_mode == "ego-browser" or c["tool_mode"]) else None
+                    w_md, w_meta, w_used_m, w_ch, w_att_ovr = _execute_web_relay_with_failover(root=root, task_id=ctid, selected_mode=fb_mode, task_text=fb_text, snapshot_path=fb_snap, extra_attachments=list(fb_extras), target_model=fb_model, target_thinking=fb_think, timeout=c["timeout"], explicit_gem_url=c["gem_url"], task_type=c["task_type"], cfg=c["cfg"], cdp_url=c["cdp_url"], llm_url=c["llm_url"], llm_model=c["llm_model"], wait_allow_seconds=c["wait_allow"], upload_timeout=c["upload_to"], debug_upload=c["debug_upload"], active_port_file=c["ap_file"], tool_mode=c["tool_mode"], assets_out_dir=aod, use_warm=c["use_warm"], cold=c["cold"], strict_warm=c["strict_warm"], pool_size=c["pool_size"], inline_fallback=c["inline_fallback"], prompt_chars=len(fb_text), has_files_or_diff=bool(c["has_files_or_diff"] or fb_snap is not None or fb_extras), allow_cross_pool_fallback=True, model_explicit=non_loc_exp)
+                    w_meta = dict(w_meta or {})
+                    w_meta["channel_failover_from"] = "local-llm"
+                    w_meta["channel_failover_reason"] = "local_llm_context_overflow"
+                    w_meta["fallback_used"] = True
+                    w_meta["cascade_hops"] = max(1, int(w_meta.get("cascade_hops") or 0))
+                    return w_md, w_meta, w_used_m, w_ch, (w_att_ovr or fb_att)
             if sel_mode == "http-api":
                 rmd, meta = _CHANNEL_ADAPTERS["http-api"](task_id=ctid, task_text=ct, model=(str(c["model"]) if (c["model_explicit"] or c["prefer_gem_slots"]) else None), cfg=c["cfg"], timeout=c["timeout"])
                 return rmd, meta, str(meta.get("selected_model") or c["model"]), sel_mode, None
