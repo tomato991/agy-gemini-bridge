@@ -1077,10 +1077,28 @@ def build_usage_report(
     accts = max(len(gcfg.get("gemini_account_urls") or ()), len(gcfg.get("gemini_account_indices") or ()), len(pc.get("by_account") or ()), 1)
     web_t, loc_t = int(pc.get("web_gemini_tasks") or 0), int(pc.get("local_llm_tasks") or 0)
     web_cap, loc_cap, sw_a = 100.0 * accts * win_h, 600.0 * win_h, auto_trig.get("swarm_adoption") or {}
+    total_slots = max(1, int(gcfg.get("max_parallel_tabs") or 6)) * accts
+    heavy_slots = max(1, min(total_slots, int(gcfg.get("max_heavy_tabs") or 4) * accts))
+    fast_slots = max(0, total_slots - heavy_slots)
+    win_s = max(1e-6, win_h * 3600.0)
+    web_lat_s = float(pc.get("web_gemini_latency_s") or 0.0)
+    heavy_t, heavy_lat_s = int(pc.get("web_heavy_tasks") or 0), float(pc.get("web_heavy_latency_s") or 0.0)
+    fast_t, fast_lat_s = int(pc.get("web_fast_tasks") or 0), float(pc.get("web_fast_latency_s") or 0.0)
+    loc_lat_s = float(pc.get("local_llm_latency_s") or 0.0)
     utilization = {
-        "window_hours": round(win_h, 3), "accounts": accts,
+        "window_hours": round(win_h, 3), "window_seconds": round(win_s, 3), "accounts": accts,
+        "web_total_slots": total_slots, "web_heavy_slots": heavy_slots, "web_fast_slots": fast_slots,
         "web_gemini_tasks": web_t, "web_pool_capacity_tasks": round(web_cap, 1), "web_pool_utilization_pct": round(100.0 * web_t / max(1e-6, web_cap), 3),
+        "web_gemini_latency_s": round(web_lat_s, 3),
+        "web_wall_clock_occupancy_1tab_pct": round(100.0 * web_lat_s / win_s, 3),
+        "web_wall_clock_occupancy_total_tabs_pct": round(100.0 * web_lat_s / (win_s * total_slots), 3),
+        "web_heavy_tasks": heavy_t, "web_heavy_latency_s": round(heavy_lat_s, 3),
+        "web_heavy_occupancy_pct": round(100.0 * heavy_lat_s / (win_s * heavy_slots), 3),
+        "web_fast_tasks": fast_t, "web_fast_latency_s": round(fast_lat_s, 3),
+        "web_fast_occupancy_pct": round(100.0 * fast_lat_s / (win_s * fast_slots), 3) if fast_slots > 0 else 0.0,
         "local4b_tasks": loc_t, "local4b_capacity_tasks": round(loc_cap, 1), "local4b_utilization_pct": round(100.0 * loc_t / max(1e-6, loc_cap), 3),
+        "local4b_latency_s": round(loc_lat_s, 3),
+        "local4b_wall_clock_occupancy_pct": round(100.0 * loc_lat_s / win_s, 3),
         "bridge_error_rate_pct": float(auto_trig.get("bridge_error_rate_pct") or 0.0),
         "bridge_runs_completed": int(auto_trig.get("bridge_runs_completed") or 0), "bridge_runs_errored": int(auto_trig.get("bridge_runs_errored") or 0),
         "m1_readonly_redirected": int(sw_a.get("readonly_role_redirected") or 0), "m1_failopen_retry": int(sw_a.get("m1_failopen_retry") or 0),
@@ -1154,6 +1172,8 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
         lines.extend([
             "", "3d. Utilization & Swarm Adoption",
             f"   Pool Utilization: Web Gemini {float(ut.get('web_pool_utilization_pct') or 0.0):.3f}% ({ut.get('web_gemini_tasks', 0)}/{ut.get('web_pool_capacity_tasks', 0)} tasks, accounts={ut.get('accounts', 1)}, window={ut.get('window_hours', 0)}h) | Local :11435 {float(ut.get('local4b_utilization_pct') or 0.0):.3f}% ({ut.get('local4b_tasks', 0)}/{ut.get('local4b_capacity_tasks', 0)} tasks) | err_rate={float(ut.get('bridge_error_rate_pct') or 0.0):.2f}%",
+            f"   Wall-Clock Occ. : Web 1-tab={float(ut.get('web_wall_clock_occupancy_1tab_pct') or 0.0):.3f}%, total-tabs={float(ut.get('web_wall_clock_occupancy_total_tabs_pct') or 0.0):.3f}% ({float(ut.get('web_gemini_latency_s') or 0.0):.1f}s / {int(ut.get('web_total_slots') or 1)} slots) | Local :11435={float(ut.get('local4b_wall_clock_occupancy_pct') or 0.0):.3f}% ({float(ut.get('local4b_latency_s') or 0.0):.1f}s)",
+            f"   Lane Occupancy  : Heavy-Lane={float(ut.get('web_heavy_occupancy_pct') or 0.0):.3f}% ({ut.get('web_heavy_tasks', 0)} tasks, {float(ut.get('web_heavy_latency_s') or 0.0):.1f}s/{ut.get('web_heavy_slots', 0)} slots) | Fast-Lane={float(ut.get('web_fast_occupancy_pct') or 0.0):.3f}% ({ut.get('web_fast_tasks', 0)} tasks, {float(ut.get('web_fast_latency_s') or 0.0):.1f}s/{ut.get('web_fast_slots', 0)} slots)",
             f"   Swarm Adoption  : S1={ut.get('swarm_s1_injected', 0)} | M1 redir={ut.get('m1_readonly_redirected', 0)} failopen={ut.get('m1_failopen_retry', 0)} | M2 inlined={ut.get('m2_digest_inlined', 0)} (tier0={ut.get('m2_digest_inlined_tier0_map', 0)}, cached={ut.get('m2_digest_inlined_cached', 0)}) predisp={ut.get('m2_digest_predispatched', 0)} | M3 subagent_deny={ut.get('m3_subagent_denied', 0)} | B8 reset={ut.get('b8_stale_reset', 0)} | worker_cli={ut.get('worker_cli_offloads', 0)}",
             f"   Direct vs Reuse : web-direct {_ft(ut.get('direct_web_saved_tokens', 0))} | digest-reuse {_ft(ut.get('digest_reuse_saved_tokens', 0))} | m2-inlined={ut.get('m2_digest_inlined', 0)}",
         ])

@@ -446,6 +446,8 @@ def _summarize_offload_shared(events_path: Path, *, days: int, today_only=False,
         if (tid := _s(ev, "task_id")) and tid not in realized: unclosed[tid].append(ev)
 
     loc_tok = web_tok = reing = hops = d_web = d_reuse = d_hits = coal = uds = web_tasks = loc_tasks = 0
+    web_heavy_tasks = web_fast_tasks = 0
+    web_lat_s = loc_lat_s = web_heavy_lat_s = web_fast_lat_s = 0.0
     by_acct, by_preset, base_day = collections.Counter(), collections.Counter(), {}
     for t in tasks:
         if with_scenarios or usage_mode: t["scenario"] = _classify_analytics_scenario(t)
@@ -458,11 +460,22 @@ def _summarize_offload_shared(events_path: Path, *, days: int, today_only=False,
         if ch_l in _LOCAL_CH or pool_l == "local-llm":
             loc_tok += loc_exp or tok
             loc_tasks += 1
+            if not is_reuse:
+                loc_lat_s += max(0.0, float(t["latency_s"]))
         else:
             if not is_reuse:
                 web_tok += tok
                 if pool_l == "web-gemini":
                     web_tasks += 1
+                    lat_val = max(0.0, float(t["latency_s"]))
+                    web_lat_s += lat_val
+                    wm_l, tl_l = t["web_model"].lower(), t["thinking_level"].lower()
+                    if "neon" in wm_l or "carbon" in wm_l or tl_l in ("xhigh", "extra high", "extra-high"):
+                        web_heavy_tasks += 1
+                        web_heavy_lat_s += lat_val
+                    else:
+                        web_fast_tasks += 1
+                        web_fast_lat_s += lat_val
             loc_tok += loc_exp
         reing, hops = reing + t["reingest_saved_tokens_est"], hops + t["cascade_hops"]
         if (ai := t["account_index"]) is not None: by_acct[f"u/{ai}"] += 1
@@ -480,7 +493,12 @@ def _summarize_offload_shared(events_path: Path, *, days: int, today_only=False,
         "anchor": anchor_str, "cutoff": cutoff_str, "w_days": w_days, "synth_excl": synth_excl, "base_day": base_day, "groups": grps, "totals": tot,
         "invocations": {"total_raw_events": win_n, "completed_tasks": len(tasks), "pending_pack_only": pending, "handoff_count": by_etype.get("handoff", 0), "fast_run_count": fast_runs, "warm_pool_hits": warm_hits, "digest_cache_hits": d_hits, "coalesced_waiters": coal, "uds_cli_tasks": uds, "telemetry_mismatches": tot["telemetry_mismatches"], "by_event_type": dict(by_etype)},
         "bridge_tokens": {"input_tokens_est": rt, "output_tokens_est": ct, "total_tokens_est": tt, "web_gemini_tokens_est": web_tok, "local_llm_tokens_est": loc_tok, "bridge_output_reingested_est": ct, "reingest_saved_tokens_est": reing, "invalid_or_unclosed_tasks": len(unclosed), "invalid_or_unclosed_input_est": sum(max(_gi(e, "raw_input_tokens_est") for e in g) for g in unclosed.values()), "invalid_or_unclosed_output_est": sum(max(_gi(e, "condensed_result_tokens_est") for e in g) for g in unclosed.values())},
-        "pools_and_compression": {"local_llm_tokens_est": loc_tok, "web_gemini_tokens_est": web_tok, "web_gemini_tasks": web_tasks, "local_llm_tasks": loc_tasks, "reingest_saved_tokens_est": reing, "cascade_hops_total": hops, "by_pool": grps["by_pool"], "by_account": dict(by_acct), "by_preset": dict(by_preset)},
+        "pools_and_compression": {
+            "local_llm_tokens_est": loc_tok, "web_gemini_tokens_est": web_tok, "web_gemini_tasks": web_tasks, "local_llm_tasks": loc_tasks,
+            "web_gemini_latency_s": round(web_lat_s, 3), "web_heavy_tasks": web_heavy_tasks, "web_heavy_latency_s": round(web_heavy_lat_s, 3),
+            "web_fast_tasks": web_fast_tasks, "web_fast_latency_s": round(web_fast_lat_s, 3), "local_llm_latency_s": round(loc_lat_s, 3),
+            "reingest_saved_tokens_est": reing, "cascade_hops_total": hops, "by_pool": grps["by_pool"], "by_account": dict(by_acct), "by_preset": dict(by_preset),
+        },
         "agy_savings": {"direct_tokens_saved_est": d_web + d_reuse, "direct_web_saved_tokens": d_web, "digest_reuse_saved_tokens": d_reuse, "large_file_direct_saved_est": sum(t["direct_tokens_saved_est"] for t in tasks if t.get("scenario") == "large_file_or_diff"), "avg_compression_ratio": tot["weighted_compression_ratio"], "api_equiv_cost_usd": tot["api_equiv_cost_usd"], "direct_saved_1x_usd": {k: tot[f"{k.split('_')[0]}_equiv_usd_1x"] for k in _M4}},
         "latency": {"samples": len(lats), "avg_s": tot["avg_latency_s"], "p50_s": _percentile(lats, 50), "p95_s": _percentile(lats, 95), "min_s": round(lats[0], 3) if lats else 0.0, "max_s": round(lats[-1], 3) if lats else 0.0},
     }
