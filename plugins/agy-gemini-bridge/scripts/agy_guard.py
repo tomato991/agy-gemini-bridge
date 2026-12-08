@@ -168,6 +168,8 @@ _REGEX_SPECS = (
     ("_CD_DIR_RE", r'(?:^|[;&|]\s*|\n\s*)(?:cd|pushd)\s+(?:"([^"\n]+)"|\'([^\'\n]+)\'|([^\s;&|"\'\n]+))', 0),
     ("_GIT_C_RE", r'\bgit\s+-C\s+(?:"([^"\n]+)"|\'([^\'\n]+)\'|([^\s;&|"\'\n]+))', 0),
     ("_LOCAL_IMPERATIVE_CONTEXT_RE", r"(?:\u7acb\u5373\u6267\u884c|\u9a6c\u4e0a\u8dd1|\u8dd1\u4e00\u4e0b|\u6211\u4eec\u81ea\u5df1\u7684)", re.I),
+    ("_GIT_BRACE_RENAME_RE", r"\{([^{}]*?)\s*=>\s*([^{}]*?)\}", 0),
+    ("_FAST_CHECKS_FAIL_RE", r"(?:^|\n)Checks:[^\n]*\bfailed\b", re.I),
 )
 for _rn, _rp, _rf in _REGEX_SPECS:
     globals()[_rn] = _LazyRegex(_rp, _rf)
@@ -977,40 +979,55 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
         drift = REMINDER_DRIFT_HINT if (turns > 6 and (turns - int(st["last_drift_hint_turn"])) >= 6 and int(st.get("last_drift_hint_episode") or 0) != ep_cur) else None
         if drift:
             st["last_drift_hint_turn"], st["last_drift_hint_episode"] = turns, ep_cur
-        carry = None if is_sdbg else (_s(st.pop("carryover_nudge_msg", None)) or None)
-        if not is_sdbg:
-            for hint in (_find_completed_stop_audit_hint(st, cwd=sub_cwd), _find_completed_log_compress_hint(st, cwd=sub_cwd), _find_completed_bg_job_hint(st, cwd=sub_cwd)):
-                if hint:
-                    carry = "\n".join(p for p in (carry, hint) if p)
-        return (carry, drift, {"cum_read_lines": st["cum_read_lines"], "cum_read_bytes": st["cum_read_bytes"], "large_files_count": len(st["large_files"]), "repo_planning_active": st["repo_planning_active"], "prompt_turns": turns}, ep_cur), True
-    carry_msg, drift_msg, sctx, ep_id = _with_session_state(plat, payload, _consume_ctx)
+        return (drift, {"cum_read_lines": st["cum_read_lines"], "cum_read_bytes": st["cum_read_bytes"], "large_files_count": len(st["large_files"]), "repo_planning_active": st["repo_planning_active"], "prompt_turns": turns}, ep_cur), True
+    drift_msg, sctx, ep_id = _with_session_state(plat, payload, _consume_ctx)
     intent = classify_prompt_intent(raw, session_ctx=sctx, _opts=opts)
     norm = _s(intent.get("normalized_text")) or pre_norm
     if intent.get("worker_exempt") or _rx_has("WORKER_BRIEF_RE", norm) or (is_sdbg and not intent["would_nudge"]):
         return {}
+    def _consume_carry_hints(st):
+        if st["override_local_only"] or mode not in _ACTIVE_MODES:
+            return None, False
+        carry = _s(st.pop("carryover_nudge_msg", None)) or None
+        changed = carry is not None
+        sa_hint = _find_completed_stop_audit_hint(st, cwd=sub_cwd)
+        lc_hint = _find_completed_log_compress_hint(st, cwd=sub_cwd)
+        bg_hint = _find_completed_bg_job_hint(st, cwd=sub_cwd)
+        if lc_hint and carry and carry.startswith("[agy-guard] Large command failure log (") and "queued for async compression" in carry:
+            carry = None
+        for hint in (sa_hint, lc_hint, bg_hint):
+            if hint:
+                carry = "\n".join(p for p in (carry, hint) if p)
+                changed = True
+        return carry, changed
     send_extras = lambda c: _hook_msg_response(plat, "UserPromptSubmit", "\n".join(p for p in (c, drift_msg) if p)) if ((c or drift_msg) and mode in _ACTIVE_MODES) else {}
     if not intent["would_nudge"]:
         ek = _sha256_short(f"{ep_id}:{norm[:512]}", 16)
-        if _with_session_state(plat, payload, lambda st: (False, False) if ek in st["seen_eval_prompt_hashes"] else (st.__setitem__("seen_eval_prompt_hashes", (st["seen_eval_prompt_hashes"] + [ek])[-16:]) or True, True)):
+        def _on_below(st):
+            is_new = ek not in st["seen_eval_prompt_hashes"]
+            if is_new:
+                st["seen_eval_prompt_hashes"] = (st["seen_eval_prompt_hashes"] + [ek])[-16:]
+            c_msg, c_mod = _consume_carry_hints(st)
+            return (is_new, c_msg), (is_new or c_mod)
+        is_new_ek, carry_msg = _with_session_state(plat, payload, _on_below)
+        if is_new_ek:
             _dec(ep_id, _uuid4_str(), intent, action="none", reason="below_threshold", candidate=False, eligible=False, bg_skip_reason=intent.get("bg_skip_reason"))
         return send_extras(carry_msg)
     tkey, did, is_rp = _sha256_short(norm[:512], 16), _uuid4_str(), bool(intent.get("repo_planning"))
     def _maybe_nudge(st):
-        ep_in, lc, mod = int(st["episode_id"]), None, False
-        if carry_msg is None and is_sdbg and (raw_c := _s(st.get("carryover_nudge_msg"))):
-            lc, st["carryover_nudge_msg"], mod = raw_c, None, True
+        ep_in = int(st["episode_id"])
         if st["override_local_only"]:
-            return ("override", ep_in, lc), mod
+            return ("override", ep_in, None), False
+        c_msg, c_mod = _consume_carry_hints(st)
         if tkey in (nudged := st["nudged_tasks"]):
             if is_rp and not st["repo_planning_active"]:
-                st["repo_planning_active"], mod = True, True
-            return ("dedup", ep_in, lc), mod
+                st["repo_planning_active"], c_mod = True, True
+            return ("dedup", ep_in, c_msg), c_mod
         st["nudged_tasks"], st["last_decision_id"] = (nudged + [tkey])[-50:], did
         if is_rp:
             st["repo_planning_active"] = True
-        return ("nudge", ep_in, lc), True
-    outcome, ep_id, late_carry = _with_session_state(plat, payload, _maybe_nudge)
-    carry_msg = carry_msg or late_carry
+        return ("nudge", ep_in, c_msg), True
+    outcome, ep_id, carry_msg = _with_session_state(plat, payload, _maybe_nudge)
     if outcome != "nudge":
         if outcome == "override":
             _dec(ep_id, did, intent, action="none", reason="override_local_only", candidate=True, eligible=False, bg_skip_reason="override_local_only")
@@ -1236,18 +1253,24 @@ def _gather_texts_dicts(payload):
             texts.append(resp)
     return texts, dicts
 
-def _post_tool_succeeded(payload, *, via_mcp=False):
+def _post_tool_succeeded(payload, *, via_mcp=False, is_cmd_tool=False):
     err = lambda d: bool(d.get("error") or d.get("is_error") is True or d.get("isError") is True or any((v := _to_int(d.get(k))) is not None and v != 0 for k in ("exitCode", "returncode", "exit_code")))
     texts, rdicts = _gather_texts_dicts(payload)
     if err(payload) or any(err(d) for d in rdicts):
         return False
-    done_ok = lambda t: "# Result:" in t or "[agy-bridge autopilot job=" in t
-    if via_mcp and not (done_ok("\n".join(texts)) or any(_s(d.get("status")).lower() in ("done", "completed") for d in [payload, *rdicts])):
+    done_ok = (lambda _t: False) if is_cmd_tool else (lambda t: "# Result:" in t or "[agy-bridge autopilot job=" in t)
+    if (via_mcp or is_cmd_tool) and (is_cmd_tool or not (done_ok("\n".join(texts)) or any(_s(d.get("status")).lower() in ("done", "completed") for d in [payload, *rdicts]))):
         if any(d.get("ok") is False or d.get("timed_out") is True or _s(d.get("status")).lower() in ("error", "failed", "timeout", "timed_out") or (isinstance(d.get("job"), dict) and _s(d["job"].get("status")).lower() in ("error", "failed", "timeout", "timed_out")) for d in [payload, *rdicts]):
             return False
     for txt in texts:
-        if ((m := re.search(r"Command exited with code\s+(-?\d+)", txt)) and int(m.group(1)) != 0) or (not done_ok(txt) and ((st := txt.lstrip()).startswith(("Error:", "BridgeError:", "BridgeTimeoutError:", "Tool error (", "Traceback (most recent call last):")) or (via_mcp and not re.search(r'"status"\s*:\s*"(?:done|completed)"', st, re.I) and re.search(r'"ok"\s*:\s*false\b|"timed_out"\s*:\s*true\b|"status"\s*:\s*"(?:error|failed|timeout|timed_out)"', st, re.I)))):
+        if ((m := re.search(r"Command exited with code\s+(-?\d+)", txt)) and int(m.group(1)) != 0):
             return False
+        if is_cmd_tool and _FAST_CHECKS_FAIL_RE.search(txt):
+            return False
+        if not done_ok(txt):
+            st = txt.lstrip()
+            if st.startswith(("Error:", "BridgeError:", "BridgeTimeoutError:", "Tool error (", "Traceback (most recent call last):")) or ((via_mcp or is_cmd_tool) and not re.search(r'"status"\s*:\s*"(?:done|completed)"', st, re.I) and re.search(r'"ok"\s*:\s*false\b|"timed_out"\s*:\s*true\b|"status"\s*:\s*"(?:error|failed|timeout|timed_out)"', st, re.I)):
+                return False
     return True
 
 def _reset_episode(st, *, from_cmd=False):
@@ -1743,13 +1766,29 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
         if pc_changed < min_lines:
             return False
         changed, post_commit_sha = pc_changed, head_sha
+        git_root = _find_git_root_dir(cwd) or cwd
+        git_root_real = os.path.realpath(git_root)
+        proj_str = cwd if os.path.realpath(cwd) == git_root_real else git_root_real
+        proj_real = os.path.realpath(proj_str)
         for ln in r_pc.stdout.splitlines():
             cols = ln.split("\t", 2)
-            if len(cols) >= 3 and (fp_rel := cols[2].strip()):
-                if " => " in fp_rel:
-                    fp_rel = fp_rel.split(" => ", 1)[1].rstrip("}")
-                if fp_rel and os.path.isfile(os.path.join(cwd, fp_rel)):
-                    pc_files.append(fp_rel)
+            if len(cols) >= 3 and (fp_rel := cols[2].strip().strip('"').replace("\\", "/")):
+                if "{" in fp_rel and "=>" in fp_rel:
+                    fp_rel = _GIT_BRACE_RENAME_RE.sub(r"\2", fp_rel)
+                elif " => " in fp_rel:
+                    fp_rel = fp_rel.split(" => ", 1)[1]
+                while "//" in fp_rel:
+                    fp_rel = fp_rel.replace("//", "/")
+                fp_rel = fp_rel.lstrip("/")
+                if fp_rel and not _HOT_SECRET_RE.search(fp_rel):
+                    fp_full = os.path.realpath(os.path.join(git_root_real, fp_rel))
+                    if fp_full.startswith(git_root_real + os.sep) and os.path.isfile(fp_full):
+                        rel_clean = os.path.relpath(fp_full, proj_real).replace("\\", "/")
+                        if rel_clean and not rel_clean.startswith("..") and not _HOT_SECRET_RE.search(rel_clean):
+                            pc_files.append(rel_clean)
+    else:
+        proj_str = cwd
+        proj_real = os.path.realpath(cwd)
     is_heavy = changed >= 400
     slots_busy = False
     with contextlib.suppress(Exception):
@@ -1770,7 +1809,7 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
         diff_sha = post_commit_sha
         pc_diff_prefix = _read_git_diff_prefix(cwd, ["diff", "HEAD~1", "HEAD"], max_bytes=32768, timeout=min(0.3, rem2))
         safe_pc = _redact_log_excerpt(pc_diff_prefix)
-        ask_params = {"prompt": f"Blind-audit recent commit {post_commit_sha[:12]} (`git diff HEAD~1 HEAD`) for correctness regressions, edge cases, concurrency hazards, and missing tests.\n\n```diff\n{safe_pc}\n```" if safe_pc else f"Blind-audit recent commit {post_commit_sha[:12]} (`git diff HEAD~1 HEAD`) for correctness regressions, edge cases, concurrency hazards, and missing tests.", "background": True, "diff": False, "task_type": "blind-audit", "compact": True, "project": cwd, "source": "stop_blind_audit"}
+        ask_params = {"prompt": f"Blind-audit recent commit {post_commit_sha[:12]} (`git diff HEAD~1 HEAD`) for correctness regressions, edge cases, concurrency hazards, and missing tests.\n\n```diff\n{safe_pc}\n```" if safe_pc else f"Blind-audit recent commit {post_commit_sha[:12]} (`git diff HEAD~1 HEAD`) for correctness regressions, edge cases, concurrency hazards, and missing tests.", "background": True, "diff": False, "task_type": "blind-audit", "compact": True, "project": proj_str, "source": "stop_blind_audit"}
         if pc_files:
             ask_params["files"] = pc_files[:8]
     else:
@@ -1779,9 +1818,9 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
         diff_sha = hashlib.sha256(raw_sig.encode("utf-8", errors="ignore")).hexdigest()
         if last_hash and last_hash == diff_sha:
             return False
-        ask_params = {"prompt": "Blind-audit the current git diff for correctness regressions, edge cases, concurrency hazards, and missing tests.", "background": True, "diff": True, "task_type": "blind-audit", "compact": True, "project": cwd, "source": "stop_blind_audit"}
-    cwd_real, sh = os.path.realpath(cwd), _resolve_job_session_hash(plat, payload)
-    ctx = _build_uds_ctx(cwd, payload)
+        ask_params = {"prompt": "Blind-audit the current git diff for correctness regressions, edge cases, concurrency hazards, and missing tests.", "background": True, "diff": True, "task_type": "blind-audit", "compact": True, "project": proj_str, "source": "stop_blind_audit"}
+    sh = _resolve_job_session_hash(plat, payload)
+    ctx = _build_uds_ctx(proj_str, payload)
     if is_heavy:
         aud_m, aud_t = str(cfg.get("default_heavy_model") or "4 Neon"), str(cfg.get("default_heavy_thinking") or "XHigh")
     else:
@@ -1790,7 +1829,7 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
     frame = {"shim_proto": 1, "control": "bridge_ask", "id": 1, "params": ask_params, "context": ctx, "ctx": ctx}
     if not _fire_and_forget_uds_frames([frame], sock_path=sp):
         return False
-    ep = _with_session_state(plat, payload, lambda st: (st.update(last_stop_audit_diff_hash=diff_sha, last_stop_audit_at=time.time(), last_stop_audit_surfaced_hash=None, last_stop_audit_cwd=cwd_real, last_stop_audit_session_hash=sh or None) or int(st["episode_id"]), True))
+    ep = _with_session_state(plat, payload, lambda st: (st.update(last_stop_audit_diff_hash=diff_sha, last_stop_audit_at=time.time(), last_stop_audit_surfaced_hash=None, last_stop_audit_cwd=proj_real, last_stop_audit_session_hash=sh or None) or int(st["episode_id"]), True))
     _emit("stop_blind_audit_dispatched", plat, mode, payload, episode_id=ep, changed_lines=changed, diff_sha256=diff_sha[:16], model=aud_m, thinking=aud_t, post_commit=bool(post_commit_sha), status="ok")
     return True
 
@@ -1798,10 +1837,13 @@ def _read_completed_job_excerpt(job, expected_cwd="", max_chars=1200):
     rpath = _s(job.get("result_path"))
     raw = ""
     if rpath:
-        cand_p = rpath if os.path.isabs(rpath) else (os.path.join(expected_cwd, rpath) if expected_cwd else rpath)
-        if os.path.isfile(cand_p):
-            with contextlib.suppress(OSError), open(cand_p, "rb") as fh:
-                raw = fh.read(8192).decode("utf-8", errors="replace")
+        cand_paths = [rpath] if os.path.isabs(rpath) else ([os.path.join(expected_cwd, rpath)] if expected_cwd else []) + [os.path.join(str(_util_bridge_root()), rpath), rpath]
+        for cand_p in cand_paths:
+            if os.path.isfile(cand_p):
+                with contextlib.suppress(OSError), open(cand_p, "rb") as fh:
+                    raw = fh.read(8192).decode("utf-8", errors="replace")
+                if raw:
+                    break
     if not raw:
         raw = _s(job.get("result_preview") or job.get("result_text"))
     if not raw:
@@ -1840,7 +1882,7 @@ def _find_completed_job_hint(st, *, cwd=None, hash_key, at_key, surfaced_key, cw
                 with contextlib.suppress(OSError):
                     if not (exact_id_match and cands and e.path == cands[0][1]):
                         cands.append((e.stat().st_mtime, e.path))
-    for _, jp in sorted(cands, reverse=True)[:12]:
+    for _, jp in sorted(cands, reverse=True)[:40]:
         with contextlib.suppress(Exception), open(jp, "r", encoding="utf-8") as fh:
             job = json.load(fh)
         if not (isinstance(job, dict) and matcher(job, hval) and _s(job.get("status")).lower() == "done"):
@@ -1854,8 +1896,12 @@ def _find_completed_job_hint(st, *, cwd=None, hash_key, at_key, surfaced_key, cw
         if expected_cwd and (jproj := _s(job.get("project"))):
             if os.path.realpath(os.path.expanduser(expected_cwd)) != os.path.realpath(os.path.expanduser(jproj)):
                 continue
-        if expected_sh and (jsh := _s(job.get("session_hash"))):
-            if expected_sh != jsh:
+        if expected_sh:
+            jsh = _s(job.get("session_hash"))
+            if not expected_cwd or (_s(job.get("source")) == "log_compress" and not _s(job.get("project"))):
+                if not jsh or jsh != expected_sh:
+                    continue
+            elif jsh and jsh != expected_sh:
                 continue
         if (jid := _s(job.get("job_id"))):
             st[surfaced_key] = hval
@@ -2191,7 +2237,7 @@ def _apply_budget(st, req_vols, requests, cfg, mode, *, scale=1, child_cap=None)
         pln, pby, frl[fh] = pln + adl, pby + adb, (min(al, pfl + adl) if al > 0 else (pfl + adl))
         if w is not None and w >= 1 and adl > 0:
             fsc[fh] = psc + 1
-        if al > LARGE_FILE_LINE_THRESHOLD and ((w is None or w > WIDE_READ_THRESHOLD) or frl[fh] >= cfg["per_file_slice_promote_lines"] or (fsc.get(fh, 0) >= 2 and frl[fh] >= WIDE_READ_THRESHOLD)):
+        if al > LARGE_FILE_LINE_THRESHOLD and ((w is None or w > WIDE_READ_THRESHOLD) or frl[fh] >= cfg["per_file_slice_promote_lines"] or fsc.get(fh, 0) >= 3):
             any300 = True
             if np not in lf and not (di and di in li):
                 if len(lf) + 1 >= eff_lim:
@@ -2482,13 +2528,14 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
         if not cwd_flushed[0] and (obs_git or (obs_cwd and (exp_cwd or os.path.isfile(_j(_sessions_dir(), _session_key_filename(plat, payload)))))):
             _with_session_state(plat, payload, lambda st: (None, _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)))
             cwd_flushed[0] = True
-    if tname in CMD_TOOLS and not is_mcp_bridge and not cmd_act and cfg.get("p1_log_compress_enabled", True):
+    if tname in CMD_TOOLS and not is_mcp_bridge and not cmd_act and cfg.get("p1_log_compress_enabled", True) and cfg.get("autopilot", True) and mode in _ACTIVE_MODES:
         texts, _ = _gather_texts_dicts(payload)
         raw_out = "\n".join(texts)
         obytes = len(raw_out.encode("utf-8", errors="ignore"))
-        cmd_failed = (not _post_tool_succeeded(payload, via_mcp=(tname == "mcp_agy-fast_fast_run_checks"))) or ((not _has_explicit_zero_exit(payload, raw_out)) and bool(_CMD_CRASH_RE.search(raw_out)))
+        cmd_failed = (not _post_tool_succeeded(payload, via_mcp=(tname == "mcp_agy-fast_fast_run_checks"), is_cmd_tool=True)) or ((not _has_explicit_zero_exit(payload, raw_out)) and bool(_CMD_CRASH_RE.search(raw_out)))
         if obytes > 4096 and cmd_failed:
             log_sha = _sha256_short(raw_out, 16)
+            lc_key = f"logsha:{log_sha}"
             def _update_log(st):
                 cwd_flushed[0] = True
                 obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
@@ -2497,7 +2544,9 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                 st["cum_read_bytes"] = st["cum_read_bytes"] + obytes
                 if tid:
                     _seen_add(st, f"post_log:{tid}")
-                should_disp = f"logsha:{log_sha}" not in st["seen_tool_ids"]
+                should_disp = lc_key not in st["seen_tool_ids"]
+                if should_disp:
+                    _seen_add(st, lc_key)
                 return (int(st["episode_id"]), should_disp), True
             lr = _with_session_state(plat, payload, _update_log)
             if lr and lr[1]:
@@ -2511,15 +2560,24 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                     params["thinking"] = "High"
                 uds_sent = _fire_and_forget_uds_frames([{"shim_proto": 1, "control": "bridge_ask", "id": 1, "params": params, "context": ctx, "ctx": ctx}])
                 if uds_sent <= 0:
+                    def _rollback_lc(st):
+                        s = st.get("seen_tool_ids")
+                        if isinstance(s, list) and lc_key in s:
+                            st["seen_tool_ids"] = [x for x in s if x != lc_key]
+                            return None, True
+                        return None, False
+                    _with_session_state(plat, payload, _rollback_lc)
                     return {}
                 cwd_real, sh = os.path.realpath(base_cwd) if base_cwd else "", _resolve_job_session_hash(plat, payload)
+                lc_msg = f"[agy-guard] Large command failure log ({obytes // 1024} KiB) queued for async compression via {route_mode} (sha={log_sha})."
                 def _mark_lc(st):
-                    _seen_add(st, f"logsha:{log_sha}")
                     st.update(last_log_compress_at=time.time(), last_log_compress_sha=log_sha, last_log_compress_surfaced_sha=None, last_log_compress_cwd=cwd_real or None, last_log_compress_session_hash=sh or None)
+                    if not _s(st.get("carryover_nudge_msg")):
+                        st["carryover_nudge_msg"] = lc_msg
                     return None, True
                 _with_session_state(plat, payload, _mark_lc)
                 _emit("log_compress_dispatched", plat, mode, payload, episode_id=lr[0], bytes=obytes, chars=len(safe_excerpt), route_mode=route_mode, log_sha256=log_sha, uds_dispatched=True, status="ok")
-                return _hook_msg_response(plat, "PostToolUse", f"[agy-guard] Large command failure log ({obytes // 1024} KiB) queued for async compression via {route_mode} (sha={log_sha}).")
+                return _hook_msg_response(plat, "PostToolUse", lc_msg)
             return {}
     if not _post_tool_succeeded(payload, via_mcp=is_mcp_bridge):
         if is_mcp_bridge or (cmd_act and cmd_act != "collect"):

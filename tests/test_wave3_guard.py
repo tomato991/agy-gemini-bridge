@@ -320,9 +320,10 @@ def test_w3_m2_footer_cached_path_cli_guidance_and_fast_slot_uds(w3_env: Dict[st
 
 def test_w3_multi_slice_promotion_and_single_slice_unblocked(w3_env: Dict[str, Path]) -> None:
     assert agy_guard.PER_FILE_SLICE_PROMOTE_LINES == 180
-    repo, cdir = w3_env["repo"], w3_env["cache"]
+    repo, cdir, home = w3_env["repo"], w3_env["cache"], w3_env["home"]
     f1 = _write_py(repo / "slice_1.py", 350, prefix="s1")
     f2 = _write_py(repo / "slice_2.py", 350, prefix="s2")
+    f3 = _write_py(repo / "slice_3.py", 350, prefix="s3")
 
     # Single <=150L slice per >300L file stays unblocked and is NOT promoted
     conv_single = {"conversationId": "conv-w3-single", "cwd": str(repo)}
@@ -330,17 +331,38 @@ def test_w3_multi_slice_promotion_and_single_slice_unblocked(w3_env: Dict[str, P
     assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_single, "toolCall": {"id": "ss-2", "name": "read_file", "args": {"Path": str(f2), "StartLine": 1, "EndLine": 150}}})["decision"] == "allow"
     assert _session_state(cdir, "agy", conv_single)["large_files"] == []
 
-    # >=2 slices of same >300L file totaling >=150L (<180L!) promotes into large_files
+    # 2 slices < 180L do NOT prematurely bypass per_file_slice_promote_lines, while >=180L promotes
     conv_multi = {"conversationId": "conv-w3-multi", "cwd": str(repo)}
     assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_multi, "toolCall": {"id": "ms-1", "name": "read_file", "args": {"Path": str(f1), "StartLine": 1, "EndLine": 80}}})["decision"] == "allow"
     assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_multi, "toolCall": {"id": "ms-2", "name": "read_file", "args": {"Path": str(f1), "StartLine": 81, "EndLine": 155}}})["decision"] == "allow"
-    st_m = _session_state(cdir, "agy", conv_multi)
-    assert str(f1.resolve()) in st_m["large_files"]
+    assert _session_state(cdir, "agy", conv_multi)["large_files"] == []
+    assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_multi, "toolCall": {"id": "ms-3", "name": "read_file", "args": {"Path": str(f1), "StartLine": 156, "EndLine": 185}}})["decision"] == "allow"
+    assert str(f1.resolve()) in _session_state(cdir, "agy", conv_multi)["large_files"]
 
-    # 2nd slice on 2nd >300L file totaling >=150L hits large_file_budget_reached -> deny
-    assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_multi, "toolCall": {"id": "ms-3", "name": "read_file", "args": {"Path": str(f2), "StartLine": 1, "EndLine": 80}}})["decision"] == "allow"
-    r_deny = agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_multi, "toolCall": {"id": "ms-4", "name": "read_file", "args": {"Path": str(f2), "StartLine": 81, "EndLine": 155}}})
+    # >=2 slices of 2nd >300L file totaling >=180L hits large_file_budget_reached -> deny
+    assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_multi, "toolCall": {"id": "ms-4", "name": "read_file", "args": {"Path": str(f2), "StartLine": 1, "EndLine": 100}}})["decision"] == "allow"
+    r_deny = agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_multi, "toolCall": {"id": "ms-5", "name": "read_file", "args": {"Path": str(f2), "StartLine": 101, "EndLine": 185}}})
     assert r_deny["decision"] == "deny"
+
+    # 3+ small slices (<180L total) still promote via fsc >= 3
+    conv_3s = {"conversationId": "conv-w3-3slices", "cwd": str(repo)}
+    for idx, (s, e) in enumerate(((1, 40), (80, 119), (160, 199)), 1):
+        assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_3s, "toolCall": {"id": f"s3-{idx}", "name": "read_file", "args": {"Path": str(f3), "StartLine": s, "EndLine": e}}})["decision"] == "allow"
+    assert str(f3.resolve()) in _session_state(cdir, "agy", conv_3s)["large_files"]
+
+    # Custom guard.json per_file_slice_promote_lines=250 is respected (2 slices at 200L stay unpromoted; 250L promotes)
+    cfg_p = home / ".config" / "agy-gemini-bridge" / "guard.json"
+    cfg_p.parent.mkdir(parents=True, exist_ok=True)
+    cfg_p.write_text(json.dumps({"mode": "hybrid", "per_file_slice_promote_lines": 250}), encoding="utf-8")
+    try:
+        conv_cust = {"conversationId": "conv-w3-cust250", "cwd": str(repo)}
+        assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_cust, "toolCall": {"id": "c-1", "name": "read_file", "args": {"Path": str(f1), "StartLine": 1, "EndLine": 100}}})["decision"] == "allow"
+        assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_cust, "toolCall": {"id": "c-2", "name": "read_file", "args": {"Path": str(f1), "StartLine": 101, "EndLine": 200}}})["decision"] == "allow"
+        assert _session_state(cdir, "agy", conv_cust)["large_files"] == []
+        assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_cust, "toolCall": {"id": "c-3", "name": "read_file", "args": {"Path": str(f1), "StartLine": 201, "EndLine": 255}}})["decision"] == "allow"
+        assert str(f1.resolve()) in _session_state(cdir, "agy", conv_cust)["large_files"]
+    finally:
+        cfg_p.unlink(missing_ok=True)
 
     # file_slice_counts remains bounded when > MAX_TRACKED_FILES files are sliced
     conv_cap = {"conversationId": "conv-w3-cap", "cwd": str(repo)}
@@ -555,3 +577,132 @@ def test_w3_hot_file_predigest_uses_fast_web_model_params(w3_env: Dict[str, Path
         assert frames[0]["params"]["model"] == "4 Hydrogen"
         assert frames[0]["params"]["thinking"] == "High"
         assert frames[0]["params"]["prefer_local_llm"] is True
+
+
+def test_w3_stop_audit_subdir_brace_rename_and_secret_filter(w3_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, rt = w3_env["repo"], w3_env["rt"]
+    _init_git_repo(repo)
+    old_f = _write_py(repo / "src" / "pkg" / "old_mod.py", 80, prefix="ren")
+    sub_dir = repo / "src" / "pkg"
+    _git(repo, "add", "src/pkg/old_mod.py")
+    _git(repo, "commit", "-m", "initial")
+
+    # Fresh commit with brace rename + secret .env file while Stop cwd is a subdirectory
+    _git(repo, "mv", "src/pkg/old_mod.py", "src/pkg/new_mod.py")
+    _write_py(repo / "src" / "pkg" / "new_mod.py", 120, prefix="ren2")
+    (repo / ".env").write_text("\n".join(f"SECRET_{i}=val_{i}" for i in range(60)) + "\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "rename mod and add env")
+
+    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "stop_ren.sock", rt / "active_epoch.json") as srv:
+        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
+        agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-w3-ren", "cwd": str(sub_dir)})
+        asks = [f for f in srv.wait_for(1, timeout=1.5) if f.get("control") == "bridge_ask"]
+        assert len(asks) == 1
+        p = asks[0]["params"]
+        assert p["project"] == str(repo.resolve())
+        assert "src/pkg/new_mod.py" in (p.get("files") or [])
+        assert ".env" not in (p.get("files") or [])
+        assert not any("{" in f or "=>" in f for f in (p.get("files") or []))
+
+
+def test_w3_prompt_submit_defers_shadow_exempt_and_enforces_log_compress_gates(
+    w3_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, jdir, broot, rt = w3_env["repo"], w3_env["jobs"], w3_env["bridge_root"], w3_env["rt"]
+    conv = {"conversationId": "conv-w3-p12-p14", "cwd": str(repo)}
+
+    # 1) shadow mode does NOT dispatch log_compress even on failing large check
+    monkeypatch.setenv("AGY_BRIDGE_GUARD_MODE", "shadow")
+    fail_out = "# Result: test_report\nChecks: 1/2 failed\n" + ("F" * 4700)
+    with _UdsCaptureServer(rt / "p14_shadow.sock", rt / "active_epoch.json") as srv:
+        r_sh = agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {
+                **conv,
+                "toolCall": {"id": "frc-sh", "name": "mcp_agy-fast_fast_run_checks", "args": {"checks": ["pytest"]}},
+                "tool_response": {"text": fail_out},
+            },
+        )
+        assert r_sh == {}
+        time.sleep(0.05)
+        assert srv.frames == []
+
+    # 2) hybrid mode: UDS failure does NOT poison logsha dedup; retry with UDS succeeds even with "# Result:" in stdout
+    monkeypatch.setenv("AGY_BRIDGE_GUARD_MODE", "hybrid")
+    (rt / "active_epoch.json").unlink(missing_ok=True)
+    r_nou = agy_guard.evaluate_hook(
+        "agy",
+        "PostToolUse",
+        {
+            **conv,
+            "toolCall": {"id": "frc-nou", "name": "mcp_agy-fast_fast_run_checks", "args": {"checks": ["pytest"]}},
+            "tool_response": {"text": fail_out},
+        },
+    )
+    assert r_nou == {}
+    with _UdsCaptureServer(rt / "p14_ok.sock", rt / "active_epoch.json") as srv:
+        r_ok = agy_guard.evaluate_hook(
+            "agy",
+            "PostToolUse",
+            {
+                **conv,
+                "toolCall": {"id": "frc-ok", "name": "mcp_agy-fast_fast_run_checks", "args": {"checks": ["pytest"]}},
+                "tool_response": {"text": fail_out},
+            },
+        )
+        assert "injectSteps" in r_ok
+        assert len(srv.wait_for(1, timeout=1.5)) == 1
+
+    # 3) Write >15 unrelated jobs + cross-session log_compress job without session_hash + matching job with relative result_path
+    rel_res = "03_ARCHIVE/w3_rel_lc.result.md"
+    (broot / rel_res).parent.mkdir(parents=True, exist_ok=True)
+    (broot / rel_res).write_text("# Result: lc\n\nRoot cause: assertion failed in mod.py:12\n", encoding="utf-8")
+    now_t = time.time()
+    sh = hashlib.sha256(conv["conversationId"].encode("utf-8")).hexdigest()[:16]
+    (jdir / "lc-match.json").write_text(
+        json.dumps(
+            {
+                "job_id": "lc-match-rel",
+                "source": "log_compress",
+                "status": "done",
+                "project": None,
+                "session_hash": sh,
+                "result_path": rel_res,
+                "created_at_ts": now_t,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (jdir / "lc-leak-nosession.json").write_text(
+        json.dumps(
+            {
+                "job_id": "lc-leak-nosession",
+                "source": "log_compress",
+                "status": "done",
+                "project": None,
+                "result_preview": "LEAKED_OTHER_SESSION",
+                "created_at_ts": now_t + 1.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    for i in range(18):
+        (jdir / f"other-{i}.json").write_text(
+            json.dumps({"job_id": f"other-{i}", "source": "other", "status": "done", "created_at_ts": now_t + 2.0 + i}),
+            encoding="utf-8",
+        )
+
+    # shadow mode & worker_exempt prompt must NOT pop carryover or mark job surfaced
+    monkeypatch.setenv("AGY_BRIDGE_GUARD_MODE", "shadow")
+    assert agy_guard.evaluate_hook("agy", "PreInvocation", {**conv, "lastUserInput": "check status"}) == {}
+    monkeypatch.setenv("AGY_BRIDGE_GUARD_MODE", "hybrid")
+    assert agy_guard.evaluate_hook("agy", "PreInvocation", {**conv, "lastUserInput": "You are this swarm's worker. Check status."}) == {}
+
+    # Active non-exempt prompt surfaces matching job (>12 jobs deep) via relative result_path and blocks leak
+    pre_act = agy_guard.evaluate_hook("agy", "PreInvocation", {**conv, "lastUserInput": "check status"})
+    msg = pre_act["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "lc-match-rel" in msg
+    assert "Root cause: assertion failed in mod.py:12" in msg
+    assert "LEAKED_OTHER_SESSION" not in msg
