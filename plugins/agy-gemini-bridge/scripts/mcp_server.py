@@ -340,6 +340,9 @@ def _parse_run_args(args, b_mod, ap_mod, ctx=None):
     pol_nl, rnl, rre = ap_mod.effective_no_launch(cfg=cfg), args.get("no_launch"), args.get("reuse_existing")
     nl = (bool(rnl) or pol_nl) if rnl is not None else pol_nl
     trig, dec, sh, off = _resolve_attribution_ids(_s(args, "trigger_id") or None, _s(args, "decision_id") or None, ctx=ctx)
+    cm = _resolve_caller_meta(ctx)
+    agy_sid = _s(args, "agy_session_id") or cm.get("conversation_id") or cm.get("root_conversation_id") or cm.get("root_session_hash") or sh
+    art_sha = _s(args, "artifact_content_sha256") or hashlib.sha256(f"{tt}|{prompt}".encode("utf-8", errors="ignore")).hexdigest()
     return {
         "prompt": prompt, "title": _s(args, "title") or prompt.splitlines()[0][:64].strip() or "Bridge Task",
         "task_type": tt, "files": fl, "diff": diff, "cfg": cfg, "model": m, "thinking": th, "mode": mode, "transport": tr, "project": proj,
@@ -348,11 +351,45 @@ def _parse_run_args(args, b_mod, ap_mod, ctx=None):
         "explicit_timeout_s": exp_tmo, "timeout_s": exp_tmo if exp_tmo is not None else max(10, min(900, eff_tmo)),
         "no_launch": nl, "reuse_existing": (bool(rre) or nl) if rre is not None else nl,
         "trigger_id": trig, "decision_id": dec, "session_hash": sh, "offload_id": off, "ctx": ctx,
-        "caller_meta": _resolve_caller_meta(ctx), "is_synthetic": bool(args.get("synthetic", False)) or (os.environ.get("AGY_BRIDGE_SYNTHETIC") == "1"),
+        "caller_meta": cm, "agy_session_id": agy_sid, "artifact_content_sha256": art_sha,
+        "source": _resolve_run_source(args, "") or None,
+        "is_synthetic": bool(args.get("synthetic", False)) or (os.environ.get("AGY_BRIDGE_SYNTHETIC") == "1"),
     }, None
 
 def _make_run_ns(p, b_mod):
-    return argparse.Namespace(bridge_root=None, remote=None, no_sync=True, type=p["task_type"], title=p["title"], project=p["project"], files=p["files"], diff=p["diff"], extra_context=None, from_brain=p["from_brain"], brain_max_kb=16, brain_turns=6, max_snapshot_kb=512, model=p["model"], thinking=p["thinking"], instructions=p["prompt"], mode=p["mode"], transport=p["transport"], writeback="dom", git_remote=None, sync_repo=None, allow_dirty=False, attach=None, tool_mode="", timeout=p["timeout_s"], cdp_url=b_mod.DEFAULT_CDP_URL, llm_url=str(p["cfg"].get("local_llm_url") or b_mod.DEFAULT_LLM_URL), llm_model=str(p["cfg"].get("local_llm_model") or b_mod.DEFAULT_LLM_MODEL), gem_url=None, account_url=None, preset=p["preset"], compact=p["compact"], full_stdout=p["include_full_text"], reuse_existing=p["reuse_existing"], no_launch=p["no_launch"], attach_existing=False, wait_allow=b_mod.DEFAULT_WAIT_ALLOW_SECONDS, devtools_active_port_file=None, upload_timeout=b_mod.DEFAULT_UPLOAD_TIMEOUT_SECONDS, debug_upload=False, gem_slots=False, async_sync=True, cold=False, strict_warm_pool=False, pool_size=None, no_cache=p["no_cache"], synthetic=p["is_synthetic"], trigger_id=p["trigger_id"], decision_id=p["decision_id"], session_hash=p["session_hash"], offload_id=p["offload_id"])
+    cm = p.get("caller_meta") or {}
+    ck = cm.get("caller_kind")
+    src = p.get("source")
+    is_sc = (str(ck or "").strip().lower() == "swarm_sidecar") or str(src or "").strip().lower().startswith("swarm_sidecar")
+    return argparse.Namespace(bridge_root=None, remote=None, no_sync=True, type=p["task_type"], title=p["title"], project=p["project"], files=p["files"], diff=p["diff"], extra_context=None, from_brain=p["from_brain"], brain_max_kb=16, brain_turns=6, max_snapshot_kb=512, model=p["model"], thinking=p["thinking"], instructions=p["prompt"], mode=p["mode"], transport=p["transport"], writeback="dom", git_remote=None, sync_repo=None, allow_dirty=False, attach=None, tool_mode="", timeout=p["timeout_s"], cdp_url=b_mod.DEFAULT_CDP_URL, llm_url=str(p["cfg"].get("local_llm_url") or b_mod.DEFAULT_LLM_URL), llm_model=str(p["cfg"].get("local_llm_model") or b_mod.DEFAULT_LLM_MODEL), gem_url=None, account_url=None, preset=p["preset"], compact=p["compact"], full_stdout=p["include_full_text"], reuse_existing=p["reuse_existing"], no_launch=p["no_launch"], attach_existing=False, wait_allow=b_mod.DEFAULT_WAIT_ALLOW_SECONDS, devtools_active_port_file=None, upload_timeout=b_mod.DEFAULT_UPLOAD_TIMEOUT_SECONDS, debug_upload=False, gem_slots=False, async_sync=True, cold=False, strict_warm_pool=False, pool_size=None, no_cache=p["no_cache"], synthetic=p["is_synthetic"], trigger_id=p["trigger_id"], decision_id=p["decision_id"], session_hash=p["session_hash"], offload_id=p["offload_id"], source=src, caller_kind=ck, root_session_hash=cm.get("root_session_hash"), agy_session_id=p.get("agy_session_id"), artifact_content_sha256=p.get("artifact_content_sha256"), consumed_by_agy=(False if is_sc else True))
+
+def _record_consume_event_mcp(*, task_id: Optional[str], task_type: str = "", channel: str = "", web_model: str = "", thinking_level: str = "", synthetic: bool = False, session_hash: Optional[str] = None, root_session_hash: Optional[str] = None, agy_session_id: Optional[str] = None, artifact_content_sha256: Optional[str] = None, source: Optional[str] = None, caller_kind: Optional[str] = None, bridge_root: Optional[str] = None) -> None:
+    tid = str(task_id or "").strip()
+    if not tid:
+        return
+    with contextlib.suppress(Exception):
+        import analytics as _analytics
+        is_sc = (str(caller_kind or "").strip().lower() == "swarm_sidecar") or str(source or "").strip().lower().startswith("swarm_sidecar")
+        eff_cons = False if is_sc else True
+        eff_cts = None if is_sc else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        eff_sid = str(agy_session_id or "").strip() or str(root_session_hash or "").strip() or str(session_hash or "").strip() or None
+        b_root = Path(str(bridge_root)).expanduser().resolve() if bridge_root else resolve_bridge_root(None)
+        _call_supported(
+            _analytics.record_event,
+            {
+                "bridge_root": b_root, "event_type": "consume", "task_id": tid, "task_type": task_type,
+                "channel": channel, "web_model": web_model, "thinking_level": thinking_level,
+                "status": "ok", "synthetic": bool(synthetic),
+            },
+            {
+                k: v for k, v in (
+                    ("session_hash", session_hash), ("root_session_hash", root_session_hash),
+                    ("agy_session_id", eff_sid), ("artifact_content_sha256", artifact_content_sha256),
+                    ("source", source), ("caller_kind", caller_kind),
+                    ("consumed_by_agy", eff_cons), ("consumed_ts_utc", eff_cts),
+                ) if v is not None
+            },
+        )
 
 def _wait_slots(ap, b_root, is_h, lock_ff):
     if not _are_all_browser_slots_busy(ap, b_root, is_heavy=is_h):
@@ -384,10 +421,15 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
             _call_supported(_analytics.record_bridge_run_event, {"bridge_root": resolve_bridge_root(None), "status": status, "role": _analytics.normalize_role_label(args.get("role") or used_model or p["model"]), "model": str(used_model or p["model"] or ""), "thinking": p["thinking"], "task_type": p["task_type"], "task_id": task_id, "channel": channel, "trigger_id": p["trigger_id"], "decision_id": p["decision_id"], "elapsed_ms": elapsed_ms, "synthetic": p["is_synthetic"], "note": note}, {k: v for k, v in opt.items() if v is not None})
 
     raw_ce = p["ctx"].get("env")
-    corr_env = {**({k: v for k, v in raw_ce.items() if isinstance(k, str) and isinstance(v, str) and v} if isinstance(raw_ce, dict) else {}), "AGY_BRIDGE_TRIGGER_ID": p["trigger_id"], "AGY_BRIDGE_DECISION_ID": p["decision_id"], "AGY_BRIDGE_SESSION_HASH": p["session_hash"], "AGY_BRIDGE_OFFLOAD_ID": p["offload_id"]}
+    corr_env = {**({k: v for k, v in raw_ce.items() if isinstance(k, str) and isinstance(v, str) and v} if isinstance(raw_ce, dict) else {}), "AGY_BRIDGE_TRIGGER_ID": p["trigger_id"], "AGY_BRIDGE_DECISION_ID": p["decision_id"], "AGY_BRIDGE_SESSION_HASH": p["session_hash"], "AGY_BRIDGE_OFFLOAD_ID": p["offload_id"], **({"AGY_BRIDGE_AGY_SESSION_ID": str(p["agy_session_id"])} if p.get("agy_session_id") else {})}
     def _spawn_bg(src):
         with _scoped_env(corr_env):
-            return _call_supported(autopilot.spawn_background_job, {**{k: p[k] for k in ("prompt", "title", "task_type", "model", "thinking", "mode", "transport", "project", "files", "diff", "from_brain", "reuse_existing", "no_launch", "trigger_id", "decision_id")}, "source": src, "synthetic": p["is_synthetic"], "timeout_seconds": p["explicit_timeout_s"], "role": eff_role}, {k: p[k] for k in ("session_hash", "offload_id", "preset", "compact", "no_cache")})
+            extra_kw = {k: v for k, v in ((k, p.get(k)) for k in ("session_hash", "offload_id", "preset", "compact", "no_cache", "agy_session_id", "artifact_content_sha256")) if v is not None}
+            if (ck_v := p["caller_meta"].get("caller_kind")):
+                extra_kw["caller_kind"] = ck_v
+            if (rsh_v := p["caller_meta"].get("root_session_hash")):
+                extra_kw["root_session_hash"] = rsh_v
+            return _call_supported(autopilot.spawn_background_job, {**{k: p[k] for k in ("prompt", "title", "task_type", "model", "thinking", "mode", "transport", "project", "files", "diff", "from_brain", "reuse_existing", "no_launch", "trigger_id", "decision_id")}, "source": src, "synthetic": p["is_synthetic"], "timeout_seconds": p["explicit_timeout_s"], "role": eff_role}, extra_kw)
 
     if bool(args.get("background", False)):
         ok = bool((res := _spawn_bg(_resolve_run_source(args, "mcp_background"))).get("dispatched", False))
@@ -447,6 +489,18 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
                         body, cmeta = _compact_reingest_body(autopilot, _read_quiet(rp) or (wr["result_text"] if isinstance(wr.get("result_text"), str) else ""), str(rp) if rp else None, p["cfg"], include_full_text=p["include_full_text"])
                         if cmeta and cmeta.get("compacted") and not wr.get("reingest_saved_chars"):
                             wr = {**wr, "reingest_saved_chars": cmeta.get("saved_chars")}
+                        with _scoped_ctx_env(p["ctx"]):
+                            _record_consume_event_mcp(
+                                task_id=str(wr.get("task_id") or jid), task_type=p["task_type"],
+                                channel=str(wr.get("channel") or ""), web_model=str(wr.get("model") or p["model"]),
+                                thinking_level=str(wr.get("thinking") or p["thinking"]), synthetic=p["is_synthetic"],
+                                session_hash=p["session_hash"], root_session_hash=p["caller_meta"].get("root_session_hash"),
+                                agy_session_id=wr.get("agy_session_id") or p.get("agy_session_id"),
+                                artifact_content_sha256=wr.get("artifact_content_sha256") or p.get("artifact_content_sha256"),
+                                source=wr.get("source") or _resolve_run_source(args, "mcp_run"),
+                                caller_kind=wr.get("caller_kind") or p["caller_meta"].get("caller_kind"),
+                                bridge_root=wr.get("bridge_root"),
+                            )
                         return _fmt_md(f"[agy-bridge] task_id={wr.get('task_id') or jid} channel={wr.get('channel')} model={wr.get('model') or p['model']} thinking={wr.get('thinking') or p['thinking']} elapsed_ms={wr.get('elapsed_ms')}", rp, body, wr), False
                     return _json_resp(wr, is_error=True)
                 fk_raw = f"{' '.join(p['prompt'].split())}|{p['task_type']}|{p['model']}|{p['thinking']}|{p['mode']}|{int(bool(p['compact']))}|{p['preset'] or ''}"
@@ -492,7 +546,19 @@ def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
         return _json_resp(bridge.cmd_handoff(argparse.Namespace(bridge_root=None, remote=None, no_sync=True, from_brain=_s(args, "from_brain", "latest"), project=_s(args, "project") or (str(ctx["cwd"]) if ctx.get("cwd") else None), max_kb=16, brain_turns=6, out=_s(args, "out_path") or None, synthetic=False)))
     if act == "wait" and isinstance(jids := args.get("job_ids"), list) and jids:
         wm = _s(args, "wait_mode", "all").lower()
-        return _json_resp(mr := autopilot.wait_jobs([str(x) for x in jids], wait_mode=wm if wm in ("any", "all") else "all", timeout_s=_cap_mcp_wait_seconds(args.get("timeout_seconds")), include_full_text=bool(args.get("include_full_text", False))), not bool(mr.get("ok")))
+        mr = autopilot.wait_jobs([str(x) for x in jids], wait_mode=wm if wm in ("any", "all") else "all", timeout_s=_cap_mcp_wait_seconds(args.get("timeout_seconds")), include_full_text=bool(args.get("include_full_text", False)))
+        if isinstance(mr, dict) and mr.get("ok") and isinstance(mr.get("jobs"), dict):
+            for cjid, crec in mr["jobs"].items():
+                if isinstance(crec, dict) and crec.get("ok") and crec.get("task_id"):
+                    _record_consume_event_mcp(
+                        task_id=str(crec.get("task_id") or cjid), task_type=str(crec.get("task_type") or ""),
+                        channel=str(crec.get("channel") or ""), web_model=str(crec.get("model") or ""),
+                        thinking_level=str(crec.get("thinking") or ""), session_hash=crec.get("session_hash"),
+                        root_session_hash=crec.get("root_session_hash"), agy_session_id=crec.get("agy_session_id"),
+                        artifact_content_sha256=crec.get("artifact_content_sha256"), source=crec.get("source"),
+                        caller_kind=crec.get("caller_kind"), bridge_root=crec.get("bridge_root"),
+                    )
+        return _json_resp(mr, not bool(mr.get("ok")))
     if not (jid := _s(args, "job_id")):
         return _fmt_err(f"Missing required parameter 'job_id' for action='{act}'", "Pass job_id='...' or call jobs(action='list')."), True
     inc = bool(args.get("include_full_text", False))
@@ -517,6 +583,14 @@ def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     if isinstance(res, dict) and res.get("timed_out") is True and res.get("status") in ("queued", "running"):
         return _json_resp({"ok": True, "timed_out": True, "job_id": jid, "status": "still_running", "job_status": str(res.get("status")), "hint": f"Job {jid} is still {res.get('status')}. Call jobs(action='wait', job_id='{jid}') again to continue waiting.", **{k: res[k] for k in ("model", "thinking", "chat_url") if res.get(k) is not None and (k != "chat_url" or res[k])}})
     if res.get("ok") and isinstance(res.get("result_text"), str) and res["result_text"].strip():
+        _record_consume_event_mcp(
+            task_id=str(res.get("task_id") or jid), task_type=str(res.get("task_type") or ""),
+            channel=str(res.get("channel") or ""), web_model=str(res.get("model") or ""),
+            thinking_level=str(res.get("thinking") or ""), session_hash=res.get("session_hash"),
+            root_session_hash=res.get("root_session_hash"), agy_session_id=res.get("agy_session_id"),
+            artifact_content_sha256=res.get("artifact_content_sha256"), source=res.get("source"),
+            caller_kind=res.get("caller_kind"), bridge_root=res.get("bridge_root"),
+        )
         body, cmeta = _compact_reingest_body(autopilot, res["result_text"], str(res.get("result_path")) if res.get("result_path") else None, autopilot.load_autopilot_config(), include_full_text=inc)
         rh = {**res, "reingest_saved_chars": res.get("reingest_saved_chars") or (cmeta.get("saved_chars") if cmeta else None)}
         return _fmt_md(f"[agy-bridge autopilot job={jid}] status=done channel={res.get('channel')} model={res.get('model')} thinking={res.get('thinking')} elapsed_ms={res.get('elapsed_ms')}", res.get("result_path"), body, rh, False), False
@@ -685,16 +759,37 @@ def _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schem
                                 with contextlib.suppress(Exception):
                                     import analytics
                                     ex = raw_txt[:24576]
-                                    analytics.record_event(
-                                        b_root, event_type="collect", task_id=f"m2_{key[:12]}_{int(time.time() * 1000)}",
-                                        task_type="digest", repo_name=Path(proj).name if proj else "", channel="local-llm",
-                                        web_model=str(cfg.get("local_llm_model") or pool_router.DEFAULT_LOCAL_LLM_MODEL),
-                                        thinking_level="Low", raw_input_bytes=len(ex.encode("utf-8", errors="replace")),
-                                        raw_input_tokens_est=analytics.estimate_tokens(ex),
-                                        condensed_result_bytes=len(loc_md.encode("utf-8", errors="replace")),
-                                        condensed_result_tokens_est=analytics.estimate_tokens(loc_md),
-                                        latency_s=max(0.0, time.monotonic() - t0), status="ok", pool="local-llm",
-                                        caller_kind="swarm_predigest", digest_cache_hit=False, via_uds_cli=True,
+                                    cm = _resolve_caller_meta(ctx)
+                                    agy_sid = rcid or cm.get("conversation_id") or cm.get("root_session_hash") or ""
+                                    art_sha = hashes.get(rp0) or hashlib.sha256(raw_txt.encode("utf-8", errors="replace")).hexdigest()
+                                    is_sc = src.lower().startswith("swarm_sidecar")
+                                    eff_cts = None if is_sc else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                                    _call_supported(
+                                        analytics.record_event,
+                                        {
+                                            "bridge_root": b_root, "event_type": "collect",
+                                            "task_id": f"m2_{key[:12]}_{int(time.time() * 1000)}",
+                                            "task_type": "digest", "repo_name": Path(proj).name if proj else "",
+                                            "channel": "local-llm",
+                                            "web_model": str(cfg.get("local_llm_model") or pool_router.DEFAULT_LOCAL_LLM_MODEL),
+                                            "thinking_level": "Low",
+                                            "raw_input_bytes": len(ex.encode("utf-8", errors="replace")),
+                                            "raw_input_tokens_est": analytics.estimate_tokens(ex),
+                                            "condensed_result_bytes": len(loc_md.encode("utf-8", errors="replace")),
+                                            "condensed_result_tokens_est": analytics.estimate_tokens(loc_md),
+                                            "latency_s": max(0.0, time.monotonic() - t0), "status": "ok", "pool": "local-llm",
+                                            "caller_kind": "swarm_predigest", "digest_cache_hit": False, "via_uds_cli": True,
+                                        },
+                                        {
+                                            k: v for k, v in (
+                                                ("source", src or "m2_hook"),
+                                                ("agy_session_id", agy_sid or None),
+                                                ("root_session_hash", cm.get("root_session_hash")),
+                                                ("artifact_content_sha256", art_sha),
+                                                ("consumed_by_agy", False if is_sc else True),
+                                                ("consumed_ts_utc", eff_cts),
+                                            ) if v is not None
+                                        },
                                     )
                     if wrote_local:
                         return

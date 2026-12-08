@@ -997,20 +997,32 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
         return {}
     def _consume_carry_hints(st):
         if st["override_local_only"] or mode not in _ACTIVE_MODES:
-            return None, False
+            return None, [], False
         carry = _s(st.pop("carryover_nudge_msg", None)) or None
         changed = carry is not None
-        sa_hint = _find_completed_stop_audit_hint(st, cwd=sub_cwd)
-        sc_hint = _find_completed_sidecar_audit_hint(st, cwd=sub_cwd)
-        lc_hint = _find_completed_log_compress_hint(st, cwd=sub_cwd)
-        bg_hint = _find_completed_bg_job_hint(st, cwd=sub_cwd)
+        consumed = []
+        sa_hint = _find_completed_stop_audit_hint(st, cwd=sub_cwd, consumed_out=consumed)
+        sc_hint = _find_completed_sidecar_audit_hint(st, cwd=sub_cwd, consumed_out=consumed)
+        lc_hint = _find_completed_log_compress_hint(st, cwd=sub_cwd, consumed_out=consumed)
+        bg_hint = _find_completed_bg_job_hint(st, cwd=sub_cwd, consumed_out=consumed)
         if lc_hint and carry and carry.startswith("[agy-guard] Large command failure log (") and "queued for async compression" in carry:
             carry = None
         for hint in (sa_hint, sc_hint, lc_hint, bg_hint):
             if hint:
                 carry = "\n".join(p for p in (carry, hint) if p)
                 changed = True
-        return carry, changed
+        return carry, consumed, changed
+    def _emit_consumed_recs(recs, ep_val):
+        if not recs:
+            return
+        agy_sid = _resolve_agy_session_id_guard(payload)
+        for rec in recs:
+            r_out = dict(rec)
+            if not r_out.get("agy_session_id") and agy_sid:
+                r_out["agy_session_id"] = agy_sid
+            if r_out.get("result_path"):
+                r_out["result_path"] = _rel_bridge_result_path(r_out["result_path"])
+            _emit("bridge_result_consumed", plat, mode, payload, episode_id=ep_val, **r_out, status="ok")
     send_extras = lambda c: _hook_msg_response(plat, "UserPromptSubmit", "\n".join(p for p in (c, drift_msg) if p)) if ((c or drift_msg) and mode in _ACTIVE_MODES) else {}
     if not intent["would_nudge"]:
         ek = _sha256_short(f"{ep_id}:{norm[:512]}", 16)
@@ -1018,9 +1030,10 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
             is_new = ek not in st["seen_eval_prompt_hashes"]
             if is_new:
                 st["seen_eval_prompt_hashes"] = (st["seen_eval_prompt_hashes"] + [ek])[-16:]
-            c_msg, c_mod = _consume_carry_hints(st)
-            return (is_new, c_msg), (is_new or c_mod)
-        is_new_ek, carry_msg = _with_session_state(plat, payload, _on_below)
+            c_msg, c_recs, c_mod = _consume_carry_hints(st)
+            return (is_new, c_msg, c_recs), (is_new or c_mod)
+        is_new_ek, carry_msg, consumed_recs = _with_session_state(plat, payload, _on_below)
+        _emit_consumed_recs(consumed_recs, ep_id)
         if is_new_ek:
             _dec(ep_id, _uuid4_str(), intent, action="none", reason="below_threshold", candidate=False, eligible=False, bg_skip_reason=intent.get("bg_skip_reason"))
         return send_extras(carry_msg)
@@ -1028,17 +1041,19 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
     def _maybe_nudge(st):
         ep_in = int(st["episode_id"])
         if st["override_local_only"]:
-            return ("override", ep_in, None), False
-        c_msg, c_mod = _consume_carry_hints(st)
+            return ("override", ep_in, None, []), False
+        c_msg, c_recs, c_mod = _consume_carry_hints(st)
         if tkey in (nudged := st["nudged_tasks"]):
             if is_rp and not st["repo_planning_active"]:
                 st["repo_planning_active"], c_mod = True, True
-            return ("dedup", ep_in, c_msg), c_mod
+            return ("dedup", ep_in, c_msg, c_recs), c_mod
         st["nudged_tasks"], st["last_decision_id"] = (nudged + [tkey])[-50:], did
         if is_rp:
             st["repo_planning_active"] = True
-        return ("nudge", ep_in, c_msg), True
-    outcome, ep_id, carry_msg = _with_session_state(plat, payload, _maybe_nudge)
+        return ("nudge", ep_in, c_msg, c_recs), True
+    outcome, ep_id, carry_msg, consumed_recs = _with_session_state(plat, payload, _maybe_nudge)
+    if outcome != "override":
+        _emit_consumed_recs(consumed_recs, ep_id)
     if outcome != "nudge":
         if outcome == "override":
             _dec(ep_id, did, intent, action="none", reason="override_local_only", candidate=True, eligible=False, bg_skip_reason="override_local_only")
@@ -1291,8 +1306,26 @@ def _reset_episode(st, *, from_cmd=False):
         st["pending_collect_audit"] = True
     return ep, ldi if isinstance(ldi, str) else None
 
-def _maybe_reset_archive(st, reqs):
+def _collect_archive_consumed(st, reqs, arch_out):
+    added = False
+    for r in reqs:
+        if r["is_outline"] or not _is_archive_result_path(r["norm_path"]):
+            continue
+        rp_rel = _rel_bridge_result_path(r["norm_path"])
+        base = os.path.basename(rp_rel)
+        tid_stem = base[:-len(".result.md")] if base.endswith(".result.md") else os.path.splitext(base)[0]
+        mark = f"arch_cons:{tid_stem}"
+        if tid_stem and mark not in st["seen_tool_ids"]:
+            _seen_add(st, mark)
+            added = True
+            if arch_out is not None:
+                arch_out.append({"source_kind": "archive_read", "task_id": tid_stem, "result_path": rp_rel, "episode_id": int(st["episode_id"])})
+    return added
+
+def _maybe_reset_archive(st, reqs, arch_out=None):
     if any(not r["is_outline"] and _is_archive_result_path(r["norm_path"]) for r in reqs) and (st["bridge_status"] == "in_progress" or st["large_files"] or st["large_file_ids"] or st["cum_read_lines"] > 0):
+        if arch_out is not None:
+            _collect_archive_consumed(st, reqs, arch_out)
         _reset_episode(st, from_cmd=False)
         return True
     return False
@@ -1886,6 +1919,27 @@ def _read_git_diff_prefix(cwd, diff_args, max_bytes=65536, timeout=0.3):
                     with contextlib.suppress(Exception):
                         proc.wait(timeout=0.05)
 
+def _resolve_agy_session_id_guard(payload=None):
+    if (env_sid := _s(os.environ.get("AGY_BRIDGE_AGY_SESSION_ID"))):
+        return env_sid
+    if isinstance(payload, dict):
+        if (cid := _s(payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or payload.get("rootConversationId") or payload.get("root_conversation_id"))):
+            return cid
+    meta = parse_antigravity_source_metadata()
+    return _s(meta.get("conversation_id") or meta.get("root_conversation_id"))
+
+def _rel_bridge_result_path(p_str):
+    s = _s(p_str).replace("\\", "/")
+    if not s:
+        return ""
+    for seg in ("02_OUTBOX/", "03_ARCHIVE/", "04_SNAPSHOTS/"):
+        if (idx := s.find(seg)) >= 0:
+            return s[idx:]
+    b_real = os.path.realpath(str(_util_bridge_root())).replace("\\", "/").rstrip("/") + "/"
+    if s.startswith(b_real):
+        return s[len(b_real):]
+    return os.path.basename(s) if s.startswith(("/", "~")) else s
+
 def _resolve_job_session_hash(plat, payload):
     cid = ""
     if "ANTIGRAVITY_SOURCE_METADATA" in os.environ:
@@ -2118,7 +2172,7 @@ def _read_completed_job_excerpt(job, expected_cwd="", max_chars=1200):
         return rpath, ""
     return rpath, trim_text_at_line_boundary(body, max_chars).rstrip()
 
-def _find_completed_job_hint(st, *, cwd=None, hash_key, at_key, surfaced_key, cwd_key, sh_key, matcher, msg_fn, exact_id_match=False):
+def _find_completed_job_hint(st, *, cwd=None, hash_key, at_key, surfaced_key, cwd_key, sh_key, matcher, msg_fn, exact_id_match=False, source_kind="", consumed_out=None):
     hval = _s(st.get(hash_key))
     if not hval or _s(st.get(surfaced_key)) == hval:
         return None
@@ -2164,6 +2218,16 @@ def _find_completed_job_hint(st, *, cwd=None, hash_key, at_key, surfaced_key, cw
         if (jid := _s(job.get("job_id"))):
             st[surfaced_key] = hval
             rpath, excerpt = _read_completed_job_excerpt(job, expected_cwd=expected_cwd, max_chars=1200)
+            if consumed_out is not None:
+                fsha = _s(job.get("artifact_content_sha256")) or ("" if exact_id_match else hval)
+                consumed_out.append({
+                    "source_kind": source_kind,
+                    "task_id": _s(job.get("task_id")),
+                    "job_id": jid,
+                    "result_path": _s(rpath),
+                    "file_sha": fsha,
+                    "agy_session_id": _s(job.get("agy_session_id")),
+                })
             return msg_fn(jid, rpath, excerpt)
     return None
 
@@ -2173,7 +2237,7 @@ def _format_completed_job_msg(prefix, jid, rpath, excerpt, action_hint):
         return f"[agy-guard] {prefix} (job_id={jid}{loc}):\n{excerpt}"
     return f'[agy-guard] {prefix} (job_id={jid}{loc}): {action_hint} via mcp_agy-gemini-bridge_bridge_jobs(action="wait", job_id="{jid}").'
 
-def _find_completed_stop_audit_hint(st, cwd=None):
+def _find_completed_stop_audit_hint(st, cwd=None, consumed_out=None):
     return _find_completed_job_hint(
         st,
         cwd=cwd,
@@ -2184,9 +2248,11 @@ def _find_completed_stop_audit_hint(st, cwd=None):
         sh_key="last_stop_audit_session_hash",
         matcher=lambda j, _hv: j.get("task_type") == "blind-audit" and _s(j.get("source")) != "log_compress",
         msg_fn=lambda jid, rpath, excerpt: _format_completed_job_msg("Async blind-audit completed", jid, rpath, excerpt, "collect findings"),
+        source_kind="stop_audit",
+        consumed_out=consumed_out,
     )
 
-def _find_completed_log_compress_hint(st, cwd=None):
+def _find_completed_log_compress_hint(st, cwd=None, consumed_out=None):
     return _find_completed_job_hint(
         st,
         cwd=cwd,
@@ -2197,9 +2263,11 @@ def _find_completed_log_compress_hint(st, cwd=None):
         sh_key="last_log_compress_session_hash",
         matcher=lambda j, _hv: _s(j.get("source")) == "log_compress",
         msg_fn=lambda jid, rpath, excerpt: _format_completed_job_msg("Async log-compression completed", jid, rpath, excerpt, "collect summary"),
+        source_kind="log_compress",
+        consumed_out=consumed_out,
     )
 
-def _find_completed_bg_job_hint(st, cwd=None):
+def _find_completed_bg_job_hint(st, cwd=None, consumed_out=None):
     return _find_completed_job_hint(
         st,
         cwd=cwd,
@@ -2211,9 +2279,11 @@ def _find_completed_bg_job_hint(st, cwd=None):
         matcher=lambda j, hv: _s(j.get("job_id")) == hv,
         msg_fn=lambda jid, rpath, excerpt: _format_completed_job_msg("Background bridge job completed", jid, rpath, excerpt, "collect result"),
         exact_id_match=True,
+        source_kind="bg_job",
+        consumed_out=consumed_out,
     )
 
-def _find_completed_sidecar_audit_hint(st, cwd=None):
+def _find_completed_sidecar_audit_hint(st, cwd=None, consumed_out=None):
     audits_dir = _j(str(_util_bridge_root()), "00_STATE", "swarm_sidecar", "audits")
     if not os.path.isdir(audits_dir):
         return None
@@ -2236,7 +2306,7 @@ def _find_completed_sidecar_audit_hint(st, cwd=None):
                     cands.append((e.stat().st_mtime, e.path))
     last_id = _s(st.get("last_sidecar_audit_id"))
     for _, mp in sorted(cands, reverse=True)[:16]:
-        if (time.monotonic() - t0) > 0.0045:
+        if (time.monotonic() - t0) > 0.0012:
             break
         with contextlib.suppress(Exception), open(mp, "rb") as fh:
             meta = json.loads(fh.read(65536).decode("utf-8", errors="replace"))
@@ -2267,6 +2337,15 @@ def _find_completed_sidecar_audit_hint(st, cwd=None):
             continue
         st["last_sidecar_audit_id"] = aid[:64]
         jid = _s(meta.get("job_id")) or aid
+        if consumed_out is not None:
+            consumed_out.append({
+                "source_kind": "sidecar_audit",
+                "task_id": _s(meta.get("task_id")) or aid,
+                "job_id": jid,
+                "result_path": _s(rpath),
+                "file_sha": _s(meta.get("diff_sha") or meta.get("file_sha") or meta.get("artifact_content_sha256")),
+                "agy_session_id": _s(meta.get("agy_session_id")),
+            })
         loc = f", result_path={rpath}" if rpath else ""
         return f"[agy-guard] Sidecar incremental blind-audit completed (audit_id={aid}, job_id={jid}{loc}):\n{excerpt}"
     return None
@@ -2457,6 +2536,27 @@ def _scan_dir_fallback_files(dir_entries, existing_fps, deadline):
             out.append((rel_out, real_fp, lc, sha, tier0_map, fsz, proj_root))
     return out
 
+def _read_digest_ref_meta(b_root, dp_rel, rel_path, file_sha):
+    b_real = os.path.realpath(str(b_root))
+    dkey, tid = "", ""
+    if dp_rel.endswith(".md"):
+        mp = os.path.realpath(os.path.join(b_real, dp_rel[:-3] + ".meta.json"))
+        if mp.startswith(b_real + os.sep) and os.path.isfile(mp):
+            with contextlib.suppress(Exception), open(mp, "rb") as fh:
+                md = json.loads(fh.read(65536).decode("utf-8", errors="replace"))
+            if isinstance(md, dict):
+                dkey = _s(md.get("key") or md.get("digest_key"))
+                tid = _s(md.get("task_id"))
+    if not dkey and file_sha:
+        want_sha = _s(file_sha).lower()
+        for cand_rel in (rel_path, os.path.basename(rel_path)):
+            if cand_rel:
+                ck = _compute_digest_key_local(cand_rel, want_sha)
+                if dp_rel == f"04_SNAPSHOTS/digests/{ck[:16]}.md":
+                    dkey = ck
+                    break
+    return dkey, tid
+
 def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm"):
     if tool_name == "invoke_subagent":
         text = args.get("Prompt") if isinstance(args.get("Prompt"), str) else args.get("prompt")
@@ -2512,12 +2612,16 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
         total_bytes = sum(x[5] for x in scanned)
         selected = (ge_250 if ge_250 else (ge_150 if len(ge_150) >= 2 else (scanned if (len(scanned) >= 2 or total_bytes >= 16384) else [])))[:5]
         if selected:
-            entries, missed, cached_refs, cached_n, tier0_n = [], [], [], 0, 0
+            entries, missed, cached_refs, d_keys, c_shas, d_tids, cached_n, tier0_n = [], [], [], [], [], [], 0, 0
             for rel, _fp, _lc, sha, tier0_map, fsz, proj_root in selected:
                 dp_rel, summary = _read_cached_digest_summary(b_root, rel, sha, root_cid=rcid)
                 if dp_rel and summary:
                     cached_n += 1
                     cached_refs.append(dp_rel)
+                    dk_i, tid_i = _read_digest_ref_meta(b_root, dp_rel, rel, sha)
+                    d_keys.append(dk_i)
+                    c_shas.append(_s(sha))
+                    d_tids.append(tid_i)
                     entries.append(f"- {tier0_map} [{dp_rel}] | Digest: {summary}")
                 else:
                     tier0_n += 1
@@ -2536,7 +2640,8 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
             if len(footer) > max_ch:
                 footer = footer[:max_ch]
             tier_lbl = "cached" if cached_n > 0 else "tier0_map"
-            _emit("swarm_digest_inlined", plat, mode, payload, event_type="swarm_digest_inlined", tier=tier_lbl, cached_count=cached_n, tier0_count=tier0_n, files=[x[0] for x in selected], status="ok")
+            agy_sid = _resolve_agy_session_id_guard(payload) or _s(rcid)
+            _emit("swarm_digest_inlined", plat, mode, payload, event_type="swarm_digest_inlined", tier=tier_lbl, cached_count=cached_n, tier0_count=tier0_n, files=[x[0] for x in selected], digest_keys=d_keys, result_paths=cached_refs, file_shas=c_shas, task_ids=d_tids, agy_session_id=agy_sid, status="ok")
             max_tabs = _compute_m2_bg_web_tabs(cfg, b_root=b_root)
             if missed and (time.monotonic() - t0) <= 1.5 and _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=max_tabs, cfg=cfg):
                 _emit("swarm_digest_predispatched", plat, mode, payload, event_type="swarm_digest_predispatched", files=[r for r, *_ in missed[:max(0, max_tabs)]], status="ok")
@@ -2819,32 +2924,38 @@ def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
     if not u_issues and all(_is_whitelisted_path(r["norm_path"], extra_wl) for r in reqs):
         is_arch = any((not r["is_outline"]) and _is_archive_result_path(r["norm_path"]) for r in reqs)
         if is_arch or obs_git or (exp_cwd and obs_cwd and not os.path.isfile(_j(_sessions_dir(), _session_key_filename(plat, payload)))):
+            arch_recs = []
             def _wl_upd(st):
                 obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
                 if not is_arch:
                     return None, obs_m
                 if tid and f"pre:{tid}:allow" in st["seen_tool_ids"]:
                     return None, obs_m
-                am = _maybe_reset_archive(st, reqs)
+                am = _maybe_reset_archive(st, reqs, arch_out=arch_recs)
+                cm = _collect_archive_consumed(st, reqs, arch_recs) if not am else False
                 if tid:
                     _seen_add(st, f"pre:{tid}:allow")
                     return None, True
-                return None, (am or obs_m)
+                return None, (am or cm or obs_m)
             _with_session_state(plat, payload, _wl_upd)
+            if arch_recs:
+                agy_sid = _resolve_agy_session_id_guard(payload)
+                for rec in arch_recs:
+                    _emit("bridge_result_consumed", plat, mode, payload, episode_id=rec["episode_id"], source_kind="archive_read", task_id=rec["task_id"], result_path=rec["result_path"], agy_session_id=agy_sid, status="ok")
         return _allow_response(plat, "PreToolUse")
     ev_cwd = str((payload or {}).get("cwd") or (payload or {}).get("workspace") or os.getcwd())
     rcid, ccid, is_child, pcid = _resolve_caller_depth(payload)
     child_cap = cfg.get("subagent_read_cap") if is_child else None
     pool_on = bool(cfg.get("subagent_pool_budget", True) and is_child and (not pcid or pcid == ccid or bool((payload or {}).get("rootConversationId"))))
     eff_ttl = _eff_bridge_ttl_s(cfg)
-    vols_cache, out = [], {}
+    vols_cache, out, arch_eval_recs = [], {}, []
     def _eval(st):
         out["ep"] = ep = st["episode_id"]
         obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
         if tid and ((da := f"pre:{tid}:allow" in st["seen_tool_ids"]) or f"pre:{tid}:deny" in st["seen_tool_ids"]):
             out.update(logged=True, trig=(not da), deny=(not da), info=((len(st["large_files"]) + 1, 0, "", "large_file_budget_reached") if not da else None))
             return obs_m
-        mod = _maybe_reset_archive(st, reqs) or obs_m
+        mod = _maybe_reset_archive(st, reqs, arch_out=arch_eval_recs) or obs_m
         out["ep"] = ep = st["episode_id"] if mod else ep
         if st["override_local_only"] or (st["bridge_status"] == "in_progress" and (sa := st["bridge_started_at"]) is not None and 0.0 <= (time.time() - float(sa)) <= eff_ttl):
             out.update(cand=True, unk=has_unk, rsn=("override_local_only" if st["override_local_only"] else "bridge_in_progress"))
@@ -2895,6 +3006,10 @@ def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
         out.update(trig=(trig is not None), info=trig, deny=s_deny, cand=cand, elig=elig, unk=has_unk, act=act, rsn=rsn, cln=pln, cby=pby, tf=_collect_session_offload_files(st, extra_paths=rpaths, cwd=ev_cwd))
         return mod
     _with_session_state(plat, payload, lambda st: (None, _eval(st)))
+    if arch_eval_recs:
+        agy_sid = _resolve_agy_session_id_guard(payload)
+        for rec in arch_eval_recs:
+            _emit("bridge_result_consumed", plat, mode, payload, episode_id=rec["episode_id"], source_kind="archive_read", task_id=rec["task_id"], result_path=rec["result_path"], agy_session_id=agy_sid, status="ok")
     if out.get("b8_ttl_expired"):
         _emit("b8_stale_reset", plat, mode, payload, event_type="b8_stale_reset", episode_id=out["ep"], status="ttl_expired")
     if pool_on and vols_cache and not out.get("logged") and out.get("rsn") not in ("override_local_only", "bridge_in_progress"):
@@ -3171,7 +3286,27 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
     if tname in READ_TOOLS:
         reqs, _ = _extract_read_requests_detailed(tname, args, base_cwd)
         if any((not r["is_outline"]) and _is_archive_result_path(r["norm_path"]) for r in reqs):
-            _with_session_state(plat, payload, lambda st: (cwd_flushed.__setitem__(0, True), (None, False))[1] if ((tid and f"post:{tid}" in st["seen_tool_ids"]) or (st["bridge_status"] != "in_progress" and not st["large_files"] and not st["large_file_ids"] and st["cum_read_lines"] <= 0)) else ((_apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd), _reset_episode(st, from_cmd=False), _seen_add(st, f"post:{tid}") if tid else None, cwd_flushed.__setitem__(0, True)), True))
+            arch_post_recs = []
+            def _post_arch(st):
+                cwd_flushed[0] = True
+                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
+                if tid and f"post:{tid}" in st["seen_tool_ids"]:
+                    return None, obs_m
+                cm = _collect_archive_consumed(st, reqs, arch_post_recs)
+                if st["bridge_status"] != "in_progress" and not st["large_files"] and not st["large_file_ids"] and st["cum_read_lines"] <= 0:
+                    if tid:
+                        _seen_add(st, f"post:{tid}")
+                        return None, True
+                    return None, (cm or obs_m)
+                _reset_episode(st, from_cmd=False)
+                if tid:
+                    _seen_add(st, f"post:{tid}")
+                return None, True
+            _with_session_state(plat, payload, _post_arch)
+            if arch_post_recs:
+                agy_sid = _resolve_agy_session_id_guard(payload)
+                for rec in arch_post_recs:
+                    _emit("bridge_result_consumed", plat, mode, payload, episode_id=rec["episode_id"], source_kind="archive_read", task_id=rec["task_id"], result_path=rec["result_path"], agy_session_id=agy_sid, status="ok")
             _flush_cwd()
             return {}
         extra_wl = cfg["extra_whitelist_segments"]
