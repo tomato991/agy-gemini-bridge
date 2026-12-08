@@ -5,9 +5,9 @@ All notable changes to `agy-gemini-bridge` are documented in this file.
 ## [Unreleased] - 2026-12-08
 
 ### Added
-- **Wave 6 Embedded Reverse-MCP Gateway & Parallel Worktree Collaboration (`remote_mcp_gateway.py`, `collab_sessions.py`, `bin/agy-bridge`, `fast_cli.py`, `bridge.py`, `swarm_sidecar.py`, `pyproject.toml`)**:
-  - Wired lazy zero-`bridge.py`-import CLI dispatch for `agy-bridge gateway {up,stop,status,pair,pause-writes}` and `agy-bridge collab {start,report,finish,list,render,wt}` in `bin/agy-bridge`, `fast_cli.py` (exit-2 on missing module), and `bridge.py`, and registered `collab_sessions` & `remote_mcp_gateway` in `pyproject.toml` (`version = "3.2.0"`, `dependencies = []`).
-  - Documented Wave 6 pure-stdlib loopback `127.0.0.1` Remote MCP + OAuth 2.1 PKCE / pairing codes + 10 safe tools and SQLite WAL `ACTIVE_SESSIONS.md` + `.worktrees/<task>` manager with MIT attribution to `mingzi206-gh/GemBridge` v0.8.0.
+- **Wave 6 Parallel Worktree Collaboration & Sidecar Worktree Guard (`collab_sessions.py`, `bin/agy-bridge`, `fast_cli.py`, `bridge.py`, `swarm_sidecar.py`, `pyproject.toml`)**:
+  - Wired lazy zero-`bridge.py`-import CLI dispatch for `agy-bridge collab {start,report,finish,list,render,wt}` in `bin/agy-bridge`, `fast_cli.py` (exit-2 on missing module), and `bridge.py`, and registered `collab_sessions` in `pyproject.toml` (`version = "3.2.0"`, `dependencies = []`).
+  - Documented Wave 6 pure-stdlib SQLite WAL `ACTIVE_SESSIONS.md` + `.worktrees/<task>` manager with MIT attribution to `mingzi206-gh/GemBridge` v0.8.0.
   - Added pre-dispatch `os.path.isdir` guard for queued `p1_audit` items in `swarm_sidecar.py` to drop/skip deleted worktrees cleanly and increment `counts["skipped"]`.
 - **Wave 5.1 Zero-LLM Log Compactor, Gentler Sidecar Pacing, Worktree Interop & Patch Verify (`log_compactor.py`, `swarm_sidecar.py`, `patch_applier.py`, `bridge.py`, `analytics.py`, `autopilot.py`, `usage_report.py`, `pyproject.toml`)**:
   - Added deterministic zero-LLM framework-aware `log_compactor.py` (adapted from MIT-licensed `mingzi206-gh/GemBridge` v0.8.0) cutting noisy Web `p1_log` traffic and registered `log_compactor` in `pyproject.toml`.

@@ -38,7 +38,6 @@ py-modules = [
   "pool_router",
   "prompt_presets",
   "relay_daemon",
-  "remote_mcp_gateway",
   "sanitizer",
   "swarm_sidecar",
   "upgrade_ops",
