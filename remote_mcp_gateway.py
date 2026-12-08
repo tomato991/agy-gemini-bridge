@@ -107,6 +107,8 @@ PROXY_HEADERS = frozenset(
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SAFE_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{1,31}$")
+_SAFE_PROXY_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(?::\d{1,5})?$")
+_FORWARDED_PROTO_HTTPS_RE = re.compile(r'(?:^|[;\s])proto\s*=\s*"?https"?(?=$|[;\s])')
 _FORBIDDEN_REDIRECT_SCHEMES = frozenset(
     {
         "javascript",
@@ -229,6 +231,77 @@ def _has_proxy_headers(headers: Any) -> bool:
         if str(key).strip().lower() in PROXY_HEADERS:
             return True
     return False
+
+
+def _validate_public_url(public_url: Optional[str]) -> Optional[str]:
+    if public_url is None:
+        return None
+    if not isinstance(public_url, str):
+        raise ValueError("public_url must be a string")
+    if not public_url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in public_url):
+        raise ValueError("public_url must not be empty or contain whitespace/control characters")
+    if "@" in public_url:
+        raise ValueError("public_url must not contain userinfo '@'")
+    low = public_url.lower()
+    if not (low.startswith("http://") or low.startswith("https://")):
+        raise ValueError("public_url must start with http:// or https://")
+    cleaned = public_url.rstrip("/")
+    parsed = urlparse(cleaned)
+    if not parsed.netloc or not parsed.hostname:
+        raise ValueError("public_url must include a valid host")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("public_url must not contain userinfo")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"public_url has invalid port: {exc}") from exc
+    if parsed.query or parsed.fragment:
+        raise ValueError("public_url must not contain query or fragment")
+    return f"{parsed.scheme.lower()}://{parsed.netloc}{parsed.path}"
+
+
+def _extract_safe_proxy_host(raw_header: str) -> Optional[str]:
+    if not raw_header or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_header):
+        return None
+    cand = raw_header.split(",", 1)[0].strip()
+    if not cand or not _SAFE_PROXY_HOST_RE.match(cand):
+        return None
+    if ":" in cand:
+        host_part, port_part = cand.rsplit(":", 1)
+        try:
+            port_num = int(port_part)
+        except ValueError:
+            return None
+        if not host_part or port_num < 1 or port_num > 65535:
+            return None
+    else:
+        host_part = cand
+    if host_part.startswith(".") or host_part.endswith(".") or ".." in host_part:
+        return None
+    return cand
+
+
+def _host_header_is_loopback(raw_host: str) -> bool:
+    cand = (raw_host or "").split(",", 1)[0].strip().lower()
+    if not cand:
+        return True
+    if cand.startswith("["):
+        end = cand.find("]")
+        host_only = cand[1:end] if end != -1 else cand
+    elif cand.count(":") == 1:
+        host_only = cand.rsplit(":", 1)[0]
+    else:
+        host_only = cand
+    return _is_loopback_addr(host_only)
+
+
+def _resolve_proxy_scheme(headers: Any) -> str:
+    xfp = (headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+    cf_visitor = (headers.get("CF-Visitor") or "").lower()
+    fwd = (headers.get("Forwarded") or "").split(",", 1)[0].lower()
+    if xfp == "https" or "https" in cf_visitor or _FORWARDED_PROTO_HTTPS_RE.search(fwd):
+        return "https"
+    return "http"
 
 
 def _is_sensitive_path(workspace_root: Path, resolved: Path) -> bool:
@@ -1675,11 +1748,13 @@ class GatewayRuntime:
         token: Optional[str] = None,
         progress_interval_s: float = 0.5,
         bridge_root: Optional[Path] = None,
+        public_url: Optional[str] = None,
     ) -> None:
         if not _is_loopback_addr(host):
             raise ValueError(f"Gateway must bind strictly to loopback, got {host!r}")
         if profile not in ("standard", "readonly"):
             raise ValueError(f"Invalid profile: {profile!r}")
+        self.public_url: Optional[str] = _validate_public_url(public_url)
         self.workspace_root = Path(workspace_root).expanduser().resolve()
         if not self.workspace_root.is_dir():
             raise ValueError(f"workspace_root is not an existing directory: {self.workspace_root}")
@@ -2325,6 +2400,24 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
         return self.server.runtime
 
     def _base_url(self) -> str:
+        if self.runtime.public_url:
+            return self.runtime.public_url
+        xfh = self.headers.get("X-Forwarded-Host")
+        host_hdr = self.headers.get("Host") or ""
+        xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+        has_proxy_signal = bool(
+            xfp in ("http", "https")
+            or (self.headers.get("CF-Connecting-IP") or "").strip()
+            or (self.headers.get("Forwarded") or "").strip()
+        )
+        if xfh is not None:
+            safe_host = _extract_safe_proxy_host(xfh)
+            if safe_host:
+                return f"{_resolve_proxy_scheme(self.headers)}://{safe_host}"
+        elif has_proxy_signal and host_hdr.strip() and not _host_header_is_loopback(host_hdr):
+            safe_host = _extract_safe_proxy_host(host_hdr)
+            if safe_host:
+                return f"{_resolve_proxy_scheme(self.headers)}://{safe_host}"
         return f"http://{self.runtime.host}:{self.runtime.bound_port}"
 
     def _read_bounded_body(self, max_bytes: int = MAX_BODY_BYTES) -> bytes:
@@ -2411,9 +2504,73 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:
         self._send_bytes(204, "text/plain", b"")
 
+    def _handle_health(self) -> None:
+        auth_hdr = self.headers.get("Authorization", "")
+        ok, mode = self.runtime.authenticate_bearer(auth_hdr)
+        if mode == "invalid":
+            self._send_json(401, {"ok": False, "error": "Invalid bearer token"})
+            return
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "authenticated": ok,
+                "profile": self.runtime.profile,
+                "write_paused": self.runtime.is_write_paused(),
+                "require_worktree": self.runtime.require_worktree,
+                "active_mcp_sessions": self.runtime.active_session_count(),
+                "active_jobs": self.runtime.jobs.active_count(),
+            },
+        )
+
+    def _handle_oauth_protected_resource(self) -> None:
+        base = self._base_url()
+        self._send_json(
+            200,
+            {
+                "resource": f"{base}/mcp",
+                "authorization_servers": [base],
+                "bearer_methods_supported": ["header"],
+                "scopes_supported": ["mcp:tools"],
+            },
+        )
+
+    def _handle_oauth_authorization_server(self) -> None:
+        base = self._base_url()
+        self._send_json(
+            200,
+            {
+                "issuer": base,
+                "authorization_endpoint": f"{base}/oauth/authorize",
+                "token_endpoint": f"{base}/oauth/token",
+                "registration_endpoint": f"{base}/oauth/register",
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"],
+                "scopes_supported": ["mcp:tools"],
+            },
+        )
+
     def do_HEAD(self) -> None:
-        parsed = urlparse(self.path)
-        if parsed.path == "/mcp":
+        path = urlparse(self.path).path
+        if path == "/health":
+            self._handle_health()
+            return
+        if path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
+            self._handle_oauth_protected_resource()
+            return
+        if path in (
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-authorization-server/mcp",
+            "/.well-known/openid-configuration",
+        ):
+            self._handle_oauth_authorization_server()
+            return
+        if path == "/oauth/authorize":
+            self._send_bytes(200, "text/html; charset=utf-8", b"")
+            return
+        if path == "/mcp":
             ok, _ = self.runtime.authenticate_bearer(self.headers.get("Authorization", ""))
             if not ok:
                 self._send_mcp_401()
@@ -2426,36 +2583,11 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         if path == "/health":
-            auth_hdr = self.headers.get("Authorization", "")
-            ok, mode = self.runtime.authenticate_bearer(auth_hdr)
-            if mode == "invalid":
-                self._send_json(401, {"ok": False, "error": "Invalid bearer token"})
-                return
-            self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "authenticated": ok,
-                    "profile": self.runtime.profile,
-                    "write_paused": self.runtime.is_write_paused(),
-                    "require_worktree": self.runtime.require_worktree,
-                    "active_mcp_sessions": self.runtime.active_session_count(),
-                    "active_jobs": self.runtime.jobs.active_count(),
-                },
-            )
+            self._handle_health()
             return
 
         if path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
-            base = self._base_url()
-            self._send_json(
-                200,
-                {
-                    "resource": f"{base}/mcp",
-                    "authorization_servers": [base],
-                    "bearer_methods_supported": ["header"],
-                    "scopes_supported": ["mcp:tools"],
-                },
-            )
+            self._handle_oauth_protected_resource()
             return
 
         if path in (
@@ -2463,21 +2595,7 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
             "/.well-known/oauth-authorization-server/mcp",
             "/.well-known/openid-configuration",
         ):
-            base = self._base_url()
-            self._send_json(
-                200,
-                {
-                    "issuer": base,
-                    "authorization_endpoint": f"{base}/oauth/authorize",
-                    "token_endpoint": f"{base}/oauth/token",
-                    "registration_endpoint": f"{base}/oauth/register",
-                    "response_types_supported": ["code"],
-                    "grant_types_supported": ["authorization_code", "refresh_token"],
-                    "code_challenge_methods_supported": ["S256"],
-                    "token_endpoint_auth_methods_supported": ["none"],
-                    "scopes_supported": ["mcp:tools"],
-                },
-            )
+            self._handle_oauth_authorization_server()
             return
 
         if path == "/oauth/authorize":
@@ -2650,7 +2768,8 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
             origin = (self.headers.get("Origin") or "").strip()
             if origin:
                 ohost = (urlparse(origin).hostname or "").lower()
-                if ohost not in LOOPBACK_HOSTS:
+                pub_host = (urlparse(self.runtime.public_url).hostname or "").lower() if self.runtime.public_url else ""
+                if ohost not in LOOPBACK_HOSTS and (not pub_host or ohost != pub_host):
                     self._send_json(400, {"error": "invalid_request", "error_description": "Cross-origin authorize missing CSRF"})
                     return
 
@@ -3035,6 +3154,7 @@ def create_gateway_server(
     state_dir: Optional[Any] = None,
     token: Optional[str] = None,
     progress_interval_s: float = 0.5,
+    public_url: Optional[str] = None,
 ) -> GatewayServer:
     """Create a configured loopback GatewayServer instance."""
     runtime = GatewayRuntime(
@@ -3046,6 +3166,7 @@ def create_gateway_server(
         state_dir=Path(state_dir) if state_dir is not None else None,
         token=token,
         progress_interval_s=progress_interval_s,
+        public_url=public_url,
     )
     return GatewayServer(runtime)
 
@@ -3121,6 +3242,7 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
     p_up.add_argument("--port", type=int, default=DEFAULT_PORT, help="Loopback port (0 for ephemeral)")
     p_up.add_argument("--profile", choices=("standard", "readonly"), default="standard")
     p_up.add_argument("--allow-root-edits", action="store_true", default=False)
+    p_up.add_argument("--public-url", default=None, help="Public http(s) base URL advertised in OAuth metadata")
     p_up.add_argument("--foreground", action="store_true", default=False)
     p_up.add_argument("--json", action="store_true", default=False)
 
@@ -3139,6 +3261,11 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
 
     if args.cmd == "up":
         ws = Path(args.workspace).expanduser().resolve()
+        try:
+            public_url = _validate_public_url(args.public_url)
+        except ValueError as exc:
+            _emit_cli({"ok": False, "error": str(exc)}, as_json=args.json)
+            return 1
         if args.foreground:
             tok = secrets.token_hex(32)
             srv = create_gateway_server(
@@ -3148,6 +3275,7 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
                 require_worktree=not bool(args.allow_root_edits),
                 state_dir=state_dir,
                 token=tok,
+                public_url=public_url,
             )
             with contextlib.suppress(OSError):
                 token_file.unlink()
@@ -3157,6 +3285,7 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
                 {
                     "pid": os.getpid(),
                     "url": srv.url,
+                    "public_url": srv.runtime.public_url,
                     "port": srv.port,
                     "profile": args.profile,
                     "require_worktree": not bool(args.allow_root_edits),
@@ -3165,7 +3294,10 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
                 },
                 mode=0o600,
             )
-            _emit_cli({"ok": True, "url": srv.url, "port": srv.port, "pid": os.getpid()}, as_json=args.json)
+            ready_payload: Dict[str, Any] = {"ok": True, "url": srv.url, "port": srv.port, "pid": os.getpid()}
+            if srv.runtime.public_url:
+                ready_payload["public_url"] = srv.runtime.public_url
+            _emit_cli(ready_payload, as_json=args.json)
             sys.stdout.flush()
 
             def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -3202,6 +3334,8 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
         ]
         if args.allow_root_edits:
             cmd.append("--allow-root-edits")
+        if public_url:
+            cmd.extend(["--public-url", public_url])
         with open(log_path, "ab") as log_fh:
             proc = subprocess.Popen(
                 cmd,
