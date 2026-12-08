@@ -35,7 +35,7 @@ def test_resolve_max_parallel_tabs_priority_and_clamping(tmp_path: Path, monkeyp
     # Default when neither explicit, env, nor guard.json exists
     assert web_relay.DEFAULT_MAX_PARALLEL_TABS == 4
     assert web_relay.MIN_PARALLEL_TABS == 1
-    assert web_relay.MAX_PARALLEL_TABS == 8
+    assert web_relay.MAX_PARALLEL_TABS == 12
     assert web_relay.resolve_max_parallel_tabs() == 4
 
     # guard.json fallback + malformed guard.json safety
@@ -45,20 +45,20 @@ def test_resolve_max_parallel_tabs_priority_and_clamping(tmp_path: Path, monkeyp
     guard_file.write_text(json.dumps({"max_parallel_tabs": 5}), encoding="utf-8")
     assert web_relay.resolve_max_parallel_tabs() == 5
 
-    # Env overrides guard.json and clamps [1, 8]
+    # Env overrides guard.json and clamps [1, 12]
     monkeypatch.setenv("AGY_BRIDGE_MAX_PARALLEL_TABS", "3")
     assert web_relay.resolve_max_parallel_tabs() == 3
 
     monkeypatch.setenv("AGY_BRIDGE_MAX_PARALLEL_TABS", "99")
-    assert web_relay.resolve_max_parallel_tabs() == 8
+    assert web_relay.resolve_max_parallel_tabs() == 12
 
     monkeypatch.setenv("AGY_BRIDGE_MAX_PARALLEL_TABS", "0")
     assert web_relay.resolve_max_parallel_tabs() == 1
 
-    # Explicit overrides env and clamps [1, 8]
+    # Explicit overrides env and clamps [1, 12]
     assert web_relay.resolve_max_parallel_tabs(explicit=5) == 5
     assert web_relay.resolve_max_parallel_tabs(explicit=0) == 1
-    assert web_relay.resolve_max_parallel_tabs(explicit=20) == 8
+    assert web_relay.resolve_max_parallel_tabs(explicit=20) == 12
 
 
 def test_resolve_browser_slot_paths_layout(tmp_path: Path) -> None:

@@ -205,7 +205,7 @@ def _are_all_browser_slots_busy(ap_mod: Any, b_root: Path, *, is_heavy: bool = F
         return True
     if not (slots := sdir / "browser_slots").is_dir():
         return False
-    k = int(_env_num("AGY_BRIDGE_MAX_PARALLEL_TABS", 6, 1, 8))
+    k = int(_env_num("AGY_BRIDGE_MAX_PARALLEL_TABS", 6, 1, 12))
     return all(_is_flock_held(slots / f"slot_{i}.lock") for i in range(k)) or (eff_h and all(_is_flock_held(slots / f"heavy_{i}.lock") for i in range(int(_env_num("AGY_BRIDGE_MAX_HEAVY_TABS", min(k, 4), 1, k)))))
 
 def _ensure_chat_url(ap, jid, pld):

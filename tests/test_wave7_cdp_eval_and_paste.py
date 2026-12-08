@@ -843,12 +843,17 @@ Promise.resolve(openRes).then((pickerOutcome) => {
     assert web_relay.unmark_warm_tab_in_use("tab-gone", ipc_dir=ipc_dir) is False
 
 
-def test_wave7_six_way_concurrent_slot_pool_staggered_pacing_and_auth_halving(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _assert_concurrent_slot_pool_and_auth_halving(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    n_slots: int,
+    expected_halved: int,
+    tag: str,
+    pace_s: float = 0.04,
 ) -> None:
-    broot = tmp_path / "six_way"
-    pace_s = 0.04
-    barrier = threading.Barrier(6, timeout=10.0)
+    broot = tmp_path / tag
+    barrier = threading.Barrier(n_slots, timeout=15.0)
     mu = threading.Lock()
     slots: List[int] = []
     acq_times: List[float] = []
@@ -859,10 +864,10 @@ def test_wave7_six_way_concurrent_slot_pool_staggered_pacing_and_auth_halving(
         try:
             with web_relay._browser_harness_slot_pool(
                 bridge_root=broot,
-                max_slots=6,
+                max_slots=n_slots,
                 max_heavy_slots=2,
                 is_heavy=(idx < 2),
-                wait_timeout=10.0,
+                wait_timeout=15.0,
                 pace_seconds=pace_s,
             ) as (slot_id, _wait_ms):
                 now = time.monotonic()
@@ -877,20 +882,20 @@ def test_wave7_six_way_concurrent_slot_pool_staggered_pacing_and_auth_halving(
         except Exception as exc:
             errors.append(f"worker_{idx}:{exc}")
 
-    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(n_slots)]
     for t in threads:
         t.start()
     for t in threads:
-        t.join(timeout=15.0)
+        t.join(timeout=20.0)
 
     assert not errors, errors
-    assert len(slots) == 6
-    assert set(slots) == {0, 1, 2, 3, 4, 5}
-    assert state["peak"] == 6
+    assert len(slots) == n_slots
+    assert set(slots) == set(range(n_slots))
+    assert state["peak"] == n_slots
     acq_sorted = sorted(acq_times)
-    assert acq_sorted[-1] - acq_sorted[0] >= pace_s * 3.5
+    assert acq_sorted[-1] - acq_sorted[0] >= pace_s * (n_slots - 2.5)
 
-    fake_harness = tmp_path / "browser-harness"
+    fake_harness = tmp_path / f"browser-harness-{tag}"
     fake_harness.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_harness.chmod(0o755)
     monkeypatch.setenv("AGY_BRIDGE_BROWSER_HARNESS", str(fake_harness))
@@ -903,9 +908,25 @@ def test_wave7_six_way_concurrent_slot_pool_staggered_pacing_and_auth_halving(
     with mock.patch.object(web_relay.subprocess, "run", return_value=cp_sorry):
         with pytest.raises(web_relay.WebRelayAuthError):
             web_relay.relay_via_browser_harness(
-                "t_w7_six_sorry", "hi", bridge_root=broot, max_parallel_tabs=6, pace_seconds=0.0
+                f"t_w7_{tag}_sorry", "hi", bridge_root=broot, max_parallel_tabs=n_slots, pace_seconds=0.0
             )
-    eff, cd = web_relay.get_effective_parallel_tabs(broot, 6)
-    assert eff == 3 and cd > 0.0
+    eff, cd = web_relay.get_effective_parallel_tabs(broot, n_slots)
+    assert eff == expected_halved and cd > 0.0
     cb_data = json.loads((broot / "00_STATE" / "browser_slots" / "circuit_breaker.json").read_text(encoding="utf-8"))
-    assert cb_data["effective_max_tabs"] == 3
+    assert cb_data["effective_max_tabs"] == expected_halved
+
+
+def test_wave7_six_way_concurrent_slot_pool_staggered_pacing_and_auth_halving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _assert_concurrent_slot_pool_and_auth_halving(
+        tmp_path, monkeypatch, n_slots=6, expected_halved=3, tag="six_way", pace_s=0.04
+    )
+
+
+def test_wave7_ten_way_concurrent_slot_pool_staggered_pacing_and_auth_halving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _assert_concurrent_slot_pool_and_auth_halving(
+        tmp_path, monkeypatch, n_slots=10, expected_halved=5, tag="ten_way", pace_s=0.03
+    )

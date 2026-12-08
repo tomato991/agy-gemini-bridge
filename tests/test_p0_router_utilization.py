@@ -222,7 +222,7 @@ def test_e1_account_lease_inherits_parallel_tabs_and_honors_override(tmp_path: P
     assert norm["local_llm_health_ttl_s"] == 180
     assert norm["local_llm_short_qa_max_chars"] == 3500
 
-    # Verify warm_tabs_max survives load_guard_config_normalized and clamps to [0, 8],
+    # Verify warm_tabs_max survives load_guard_config_normalized and clamps to [0, 12],
     # and default 4/2/3.0s/4 clamping behaves correctly.
     gpath = tmp_path / "custom_guard.json"
     gpath.write_text(
@@ -238,8 +238,8 @@ def test_e1_account_lease_inherits_parallel_tabs_and_honors_override(tmp_path: P
     )
     norm_hi = _bridge_util.load_guard_config_normalized(gpath, env={})
     assert norm_hi["warm_tabs_max"] == 6
-    assert norm_hi["max_parallel_tabs"] == 8
-    assert norm_hi["max_heavy_tabs"] == 8
+    assert norm_hi["max_parallel_tabs"] == 12
+    assert norm_hi["max_heavy_tabs"] == 12
     assert norm_hi["launch_pace_seconds"] == 10.0
 
     gpath.write_text(
@@ -254,7 +254,7 @@ def test_e1_account_lease_inherits_parallel_tabs_and_honors_override(tmp_path: P
         encoding="utf-8",
     )
     norm_clamp_hi = _bridge_util.load_guard_config_normalized(gpath, env={})
-    assert norm_clamp_hi["warm_tabs_max"] == 8
+    assert norm_clamp_hi["warm_tabs_max"] == 12
     assert norm_clamp_hi["max_parallel_tabs"] == 1
     assert norm_clamp_hi["max_heavy_tabs"] == 1
     assert norm_clamp_hi["launch_pace_seconds"] == 0.0

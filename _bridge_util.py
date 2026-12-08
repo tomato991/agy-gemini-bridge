@@ -59,12 +59,12 @@ _GUARD_DEFAULTS: Dict[str, Any] = {
 }
 _INT_CLAMP = {
     "max_concurrent_bg_jobs": (1, 16), "bg_dispatch_max_chars": (256, 16000), "local_llm_max_chars": (256, 32000),
-    "local_llm_short_qa_max_chars": (128, 16000), "local_llm_health_ttl_s": (1, 3600), "per_account_max_tabs": (1, 8),
+    "local_llm_short_qa_max_chars": (128, 16000), "local_llm_health_ttl_s": (1, 3600), "per_account_max_tabs": (1, 12),
     "account_rate_limit_cooldown_s": (10, 86400), "inline_payload_max_bytes": (1024, 524288),
     "hybrid_small_file_inline_bytes": (1024, 262144), "upload_stall_fast_fail_s": (2, 120),
     "swarm_brief_max_chars": (80, 2000), "response_cache_ttl_s": (0, 86400), "reingest_max_chars": (500, 100000),
     "m2_max_bg_web_tabs": (0, 4), "m2_inline_max_chars": (360, 3200), "m1_failopen_window_s": (0, 86400),
-    "m1_primed_ttl_s": (0, 86400), "m1_spawns_per_bridge": (1, 32), "bridge_in_progress_ttl_s": (5, 900), "warm_tabs_max": (0, 8),
+    "m1_primed_ttl_s": (0, 86400), "m1_spawns_per_bridge": (1, 32), "bridge_in_progress_ttl_s": (5, 900), "warm_tabs_max": (0, 12),
 }
 _ENV_BOOLS = (("AGY_BRIDGE_AUTOPILOT", "autopilot"), ("AGY_BRIDGE_EVERYDAY_AUTO", "everyday_auto"), ("AGY_BRIDGE_BG_DISPATCH", "background_dispatch"), ("AGY_BRIDGE_AUTO_WARM", "auto_warm_daemon"), ("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH", "existing_attached_bg_dispatch"), ("AGY_BRIDGE_LOCAL_LLM_AUTO", "local_llm_auto"), ("AGY_BRIDGE_COMPACT_OUTPUT", "compact_output_default"))
 _DTP_PATHS = {"darwin": ("Library/Application Support", ("Google/Chrome", "Google/Chrome Canary", "Google/Chrome Beta", "Chromium", "BraveSoftware/Brave-Browser"), "DevToolsActivePort"), "win32": ("AppData/Local", ("Google/Chrome", "Google/Chrome SxS", "Chromium", "Microsoft/Edge", "BraveSoftware/Brave-Browser"), "User Data/DevToolsActivePort")}
@@ -207,7 +207,7 @@ def _tab_bound(explicit, ek, ck, lo, hi, default, cfg, env):
     return next((v for r in (explicit, se.get(ek), sc.get(ck)) if (v := _clamp(r, int, lo, hi)) is not None), default)
 
 def resolve_max_parallel_tabs(explicit: Optional[int] = None, *, cfg: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None) -> int:
-    return _tab_bound(explicit, "AGY_BRIDGE_MAX_PARALLEL_TABS", "max_parallel_tabs", 1, 8, 4, cfg, env)
+    return _tab_bound(explicit, "AGY_BRIDGE_MAX_PARALLEL_TABS", "max_parallel_tabs", 1, 12, 4, cfg, env)
 
 def resolve_max_heavy_tabs(explicit: Optional[int] = None, *, max_slots: Optional[int] = None, cfg: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None) -> int:
     se, sc = (os.environ if env is None else env), (cfg if isinstance(cfg, Mapping) else load_guard_config_file())

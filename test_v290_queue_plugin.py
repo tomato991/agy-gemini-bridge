@@ -108,10 +108,10 @@ class QueueAndConfigTests(_IsolatedV290EnvMixin, unittest.TestCase):
         self.assertEqual(st_default["max_concurrent_bg_jobs"], 12)
         self.assertEqual(st_default["max_parallel_tabs_source"], "default")
 
-        # Clamping in guard.json: [1, 8] for max_parallel_tabs, [1, 16] for max_concurrent_bg_jobs
+        # Clamping in guard.json: [1, 12] for max_parallel_tabs, [1, 16] for max_concurrent_bg_jobs
         autopilot.save_guard_config_patch({"max_parallel_tabs": 99, "max_concurrent_bg_jobs": 25})
         cfg_hi = autopilot.load_autopilot_config()
-        self.assertEqual(cfg_hi["max_parallel_tabs"], 8)
+        self.assertEqual(cfg_hi["max_parallel_tabs"], 12)
         self.assertEqual(cfg_hi["max_concurrent_bg_jobs"], 16)
 
         autopilot.save_guard_config_patch({"max_parallel_tabs": 0, "max_concurrent_bg_jobs": 0})

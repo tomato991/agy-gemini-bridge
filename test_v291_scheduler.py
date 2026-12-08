@@ -106,11 +106,11 @@ def test_config_precedence_clamping_and_heavy_model_detection(
     assert web_relay.resolve_launch_pace_seconds() == 2.5
 
     # Env overrides guard.json and clamps
-    monkeypatch.setenv("AGY_BRIDGE_MAX_PARALLEL_TABS", "12")
-    monkeypatch.setenv("AGY_BRIDGE_MAX_HEAVY_TABS", "10")
+    monkeypatch.setenv("AGY_BRIDGE_MAX_PARALLEL_TABS", "20")
+    monkeypatch.setenv("AGY_BRIDGE_MAX_HEAVY_TABS", "15")
     monkeypatch.setenv("AGY_BRIDGE_LAUNCH_PACE_SECONDS", "0.8")
-    assert web_relay.resolve_max_parallel_tabs() == 8
-    assert web_relay.resolve_max_heavy_tabs() == 8
+    assert web_relay.resolve_max_parallel_tabs() == 12
+    assert web_relay.resolve_max_heavy_tabs() == 12
     assert web_relay.resolve_launch_pace_seconds() == 0.8
 
     # Heavy cap clamps to max_parallel_tabs when lower
