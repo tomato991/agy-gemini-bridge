@@ -133,7 +133,6 @@ def w8_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, Path]:
         usage_report._MEM_TL_CACHE,
         usage_report._MEM_PRICE_CACHE,
         usage_report._MEM_SNAP_CACHE,
-        usage_report._MEM_W8_FALLBACK_CACHE,
         usage_report._MEM_SESS_ALIAS_CACHE,
         usage_report._MEM_SIDECAR_SUM_CACHE,
     ):
@@ -531,8 +530,9 @@ def test_tx_cache_v1_to_v2_migration_and_warm_latency(w8_env: Dict[str, Path]) -
     assert rep["wave8_metrics"]["cache_retention"]["delta_c_realized_tokens"] == 3600
 
     migrated = json.loads(cache_path.read_text(encoding="utf-8"))
-    assert migrated["version"] == 2
-    assert len(migrated["entries"][str(tx_path)]["events"][0]) == 9
+    assert migrated["version"] == 3
+    assert len(migrated["entries"][str(tx_path)]["events"][0]) == 10
+    assert cache_path.name == "official_transcript_cache.v3.json"
 
     # Warm-cache latency p95 <= 15ms
     samples_ms: List[float] = []
@@ -604,3 +604,167 @@ def test_executive_summary_formatting_and_legacy_keys(w8_env: Dict[str, Path], t
     assert "slot_load=" in lines[sep_idx + 3]
     assert "Slot Load       :" in rendered
     assert "Pool Utilization:" not in rendered
+
+
+def test_proactive_clusters_unlinked_and_mixed_alias_no_collapse(w8_env: Dict[str, Path]) -> None:
+    now = time.time()
+    brain = w8_env["brain"]
+    t_dir = w8_env["telemetry"]
+    broot = w8_env["bridge_root"]
+
+    sess_a = "conv-proactive-a"
+    sess_a_hash = hashlib.sha256(sess_a.encode("utf-8")).hexdigest()[:16]
+    sess_b = "conv-proactive-b"
+
+    _write_transcript(
+        brain,
+        sess_a,
+        [_pr_row(now - 900, inp=1000, cr=0, out=100)],
+        mtime=now - 200,
+    )
+
+    _append_jsonl(
+        t_dir / "offload_events.jsonl",
+        [
+            # Two unlinked events 10s apart -> must NOT merge with each other or linked sessions
+            _offload_row(now - 500, task_id="tu_1", raw_in=3000, cond_out=300, consumed_by_agy=True),
+            _offload_row(now - 490, task_id="tu_2", raw_in=3000, cond_out=300, consumed_by_agy=True),
+            # sess_a raw at t-400, sess_b at t-380, sess_a_hash at t-355 (within 45s of sess_a -> merges to 1!)
+            _offload_row(now - 400, task_id="ta_1", raw_in=3000, cond_out=300, agy_session_id=sess_a, consumed_by_agy=True),
+            _offload_row(now - 380, task_id="tb_1", raw_in=3000, cond_out=300, agy_session_id=sess_b, consumed_by_agy=True),
+            _offload_row(now - 355, task_id="ta_2", raw_in=3000, cond_out=300, session_hash=sess_a_hash, consumed_by_agy=True),
+            # sess_a raw at t-200 (>60s after t-355) -> new episode
+            _offload_row(now - 200, task_id="ta_3", raw_in=3000, cond_out=300, agy_session_id=sess_a, consumed_by_agy=True),
+        ],
+    )
+
+    rep = usage_report.build_usage_report(broot, hours=1)
+    oa = rep["wave8_metrics"]["offload_adoption"]
+    # 2 unlinked + 2 sess_a episodes + 1 sess_b episode = 5 adopted episodes
+    assert oa["adopted_episodes"] == 5
+    assert oa["u_bridge_pct"] == 100.0
+
+
+def test_multimodel_compact_to_zf2_and_closed_until_ts(w8_env: Dict[str, Path]) -> None:
+    now = time.time()
+    brain = w8_env["brain"]
+    t_dir = w8_env["telemetry"]
+    broot = w8_env["bridge_root"]
+
+    lines = [
+        _pr_row(now - 600, model="gemini-4-hydrogen-high", inp=1000, cr=5000, out=100),
+        json.dumps({"type": "COMPACT", "created_at": _iso(now - 500)}),
+        _pr_row(now - 400, model="gemini-4-neon-xhigh", inp=1500, cr=0, out=100),
+        _pr_row(now - 300, model="gemini-4-hydrogen-high", inp=800, cr=1200, out=100),
+        _pr_row(now - 100, model="gemini-4-hydrogen-high", inp=800, cr=1800, out=100),
+    ]
+    _write_transcript(brain, "sess_mm", lines, mtime=now - 50)
+
+    _append_jsonl(
+        t_dir / "offload_events.jsonl",
+        [
+            _offload_row(now - 600, task_id="tmm_1", raw_in=2000, cond_out=200, agy_session_id="sess_mm", consumed_by_agy=True),
+            _offload_row(now - 300, task_id="tmm_2", raw_in=2000, cond_out=200, agy_session_id="sess_mm", consumed_by_agy=True),
+        ],
+    )
+
+    rep_open = usage_report.build_usage_report(broot, hours=1)
+    assert rep_open["wave8_metrics"]["cache_retention"]["delta_c_realized_tokens"] == 1800
+
+    rep_closed = usage_report.build_usage_report(broot, hours=1, until_iso=_iso(now - 200))
+    assert rep_closed["wave8_metrics"]["cache_retention"]["delta_c_realized_tokens"] == 0
+
+
+def test_hot_transcript_incremental_append_updates_kj_without_aliasing(w8_env: Dict[str, Path]) -> None:
+    now = time.time()
+    brain = w8_env["brain"]
+    t_dir = w8_env["telemetry"]
+    broot = w8_env["bridge_root"]
+
+    tx_path = _write_transcript(
+        brain,
+        "sess_hot",
+        [
+            _pr_row(now - 30, inp=2000, cr=0, out=100),
+            _pr_row(now - 20, inp=500, cr=2000, out=100),
+        ],
+        mtime=now - 2,
+    )
+    _append_jsonl(
+        t_dir / "offload_events.jsonl",
+        [
+            _offload_row(now - 30, task_id="th_1", raw_in=3000, cond_out=500, agy_session_id="sess_hot", consumed_by_agy=True),
+        ],
+    )
+
+    rep_before = usage_report.build_usage_report(broot, hours=1)
+    assert rep_before["wave8_metrics"]["cache_retention"]["delta_c_realized_tokens"] == 2500
+
+    with tx_path.open("a", encoding="utf-8") as fh:
+        fh.write(_pr_row(now - 5, inp=500, cr=2500, out=100) + "\n")
+    os.utime(tx_path, (now, now))
+
+    rep_after = usage_report.build_usage_report(broot, hours=1)
+    assert rep_after["wave8_metrics"]["cache_retention"]["delta_c_realized_tokens"] == 5000
+    assert rep_before["wave8_metrics"]["cache_retention"]["delta_c_realized_tokens"] == 2500
+
+
+def test_cross_alias_dedup_bounded_kj_and_same_source_mid_zero(w8_env: Dict[str, Path], tmp_path: Path) -> None:
+    now = time.time()
+    brain = w8_env["brain"]
+    t_dir = w8_env["telemetry"]
+    broot = w8_env["bridge_root"]
+
+    sess_raw = "conv-alias-canonical-1"
+    sess_hash = hashlib.sha256(sess_raw.encode("utf-8")).hexdigest()[:16]
+
+    _write_transcript(
+        brain,
+        sess_raw,
+        [
+            _pr_row(now - 500, inp=2000, cr=0, out=100),
+            _pr_row(now - 450, inp=500, cr=2000, out=100),
+            _pr_row(now - 400, inp=500, cr=2500, out=100),
+        ],
+        mtime=now - 100,
+    )
+
+    sha_art = "sha256_alias_shared"
+    _append_jsonl(
+        t_dir / "offload_events.jsonl",
+        [
+            _offload_row(now - 500, task_id="tal_1", raw_in=5000, cond_out=500, agy_session_id=sess_raw, artifact_sha=sha_art, consumed_by_agy=True),
+            _offload_row(now - 495, task_id="tal_2", raw_in=5000, cond_out=500, session_hash=sess_hash, artifact_sha=sha_art, consumed_by_agy=True),
+            _offload_row(now - 1000, task_id="tal_far", raw_in=4000, cond_out=400, agy_session_id=sess_raw, artifact_sha="sha_far", consumed_by_agy=True),
+        ],
+    )
+
+    rep = usage_report.build_usage_report(broot, hours=1)
+    adm = rep["wave8_metrics"]["admission"]
+    assert adm["consumed_events_raw"] == 3
+    assert adm["consumed_events_deduped"] == 2
+    assert adm["dedup_dropped"] == 1
+    assert rep["wave8_metrics"]["input_saved"]["s_in_realized_tokens"] == 4500 + 3600
+    assert rep["wave8_metrics"]["cache_retention"]["delta_c_realized_tokens"] == 9000
+
+    snap_json = tmp_path / "external_14d.json"
+    snap_json.write_text(
+        json.dumps({
+            "days_filter": 14,
+            "summary": {
+                "steps": 10,
+                "avg_input_per_step": 1000,
+                "total_input_tokens": 10000,
+                "uncached_input_tokens": 5000,
+                "cache_read_tokens": 5000,
+                "output_tokens": 1000,
+                "mid_zero_steps": 1,
+                "cache_hit_rate_pct": 50.0,
+                "mid_zero_rate_pct": 10.0,
+                "est_cost_usd": 0.1,
+            },
+        }),
+        encoding="utf-8",
+    )
+    rep_ext = usage_report.build_usage_report(broot, days=14, usage_json_path=snap_json, brain_dir=brain)
+    assert rep_ext["wave8_metrics"]["diagnostics"]["mid_zero_share_of_uncached_pct"] is None
