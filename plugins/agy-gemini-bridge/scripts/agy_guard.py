@@ -278,6 +278,9 @@ def _load_guard_config_options():
     cfg["p1_stop_blind_audit"] = bool(raw.get("p1_stop_blind_audit", True))
     cfg["p1_stop_audit_min_lines"] = max(1, _to_int(raw.get("p1_stop_audit_min_lines")) or 150)
     cfg["p1_log_compress_enabled"] = bool(raw.get("p1_log_compress_enabled", True))
+    for k, dv in (("default_everyday_model", "4 Neon"), ("default_everyday_thinking", "XHigh"), ("default_execution_model", "4 Neon"), ("default_execution_thinking", "XHigh"), ("default_heavy_model", "4 Neon"), ("default_heavy_thinking", "XHigh")):
+        if not raw.get(k):
+            cfg[k] = dv
     return cfg
 
 def _resolve_mode():
@@ -668,7 +671,7 @@ def _check_bg_safety(text, low, max_chars=4000):
 def _build_prompt_nudge_message(*, tier, repo_planning, execution_writing, recommended_model, recommended_thinking, browser_policy, bg_job_id=None, decision_id=None, is_fanout=False, is_stacktrace=False, bg_pool=None, task_type=None):
     if tier not in ("heavy", "everyday"):
         return ""
-    m, t = recommended_model or ("4 Neon" if tier == "heavy" else "4 Hydrogen"), recommended_thinking or ("XHigh" if tier == "heavy" else "High")
+    m, t = recommended_model or "4 Neon", recommended_thinking or "XHigh"
     ds = f" (decision_id={decision_id})" if decision_id else ""
     if bg_job_id:
         return f'[agy-bridge autopilot] Background {"Local :11435" if bg_pool == "local-llm" else "Web Gemini"} job {bg_job_id} ({m} / {t}) is ALREADY RUNNING for this prompt. Do NOT answer from scratch \u2014 call mcp_agy-gemini-bridge_bridge_jobs(action="wait", job_id="{bg_job_id}") to fetch the completed answer and save AGY quota.{ds}'
@@ -770,7 +773,7 @@ def _build_intent_res(opts, eff_sens, norm, low, words=None, *, wn=False, sc=0, 
             rm, rt = "4 Neon", "XHigh"
         else:
             gk = "engineering" if ew else "everyday"
-            rm, rt = str(opts.get(f"default_{gk}_model") or opts.get("default_everyday_model") or "4 Hydrogen"), str(opts.get(f"default_{gk}_thinking") or opts.get("default_everyday_thinking") or "High")
+            rm, rt = str(opts.get(f"default_{gk}_model") or opts.get("default_everyday_model") or "4 Neon"), str(opts.get(f"default_{gk}_thinking") or opts.get("default_everyday_thinking") or "XHigh")
     disp, sr = _compute_dispatch_preview(normalized=norm, low_norm=low, would_nudge=wn, tier=tier, repo_planning=rp, worker_exempt=wx, override=ov, signals=sigs, opts=opts)
     vtt = "design-canvas" if "visual_artifact" in sigs else None
     msg = _build_prompt_nudge_message(tier=tier, repo_planning=rp, execution_writing=ew, recommended_model=rm, recommended_thinking=rt, browser_policy=bp, is_fanout=_rx_has("_FANOUT_RE", norm, low, words), is_stacktrace=("pasted_log_stack" in sigs), task_type=vtt) if wn else ""
@@ -879,7 +882,7 @@ def _is_self_debug(norm, low):
     return len(norm) <= 240 and ("agy-gemini-bridge" in low or "agy_guard" in low) and not any(k in low for k in ("\u5168\u5e93", "\u67b6\u6784\u6478\u5e95", "\u76f2\u5ba1", "\u5168\u9762\u5ba1\u67e5", "\u91cd\u6784\u65b9\u6848", "deep research", "deepresearch", "entire architecture"))
 
 def _try_bg_predispatch(opts, mode, intent, normalized, payload, rec_m, rec_t, is_rp):
-    bp, bg_m, bg_t = str(opts.get("browser_policy") or "existing-first"), str(rec_m or opts.get("default_everyday_model") or "4 Hydrogen"), str(rec_t or opts.get("default_everyday_thinking") or "High")
+    bp, bg_m, bg_t = str(opts.get("browser_policy") or "existing-first"), str(rec_m or opts.get("default_everyday_model") or "4 Neon"), str(rec_t or opts.get("default_everyday_thinking") or "XHigh")
     att_blk, skip = (bp in ("existing-only", "existing-first") and not opts.get("existing_attached_bg_dispatch", False)), (lambda sr, pol=False: (None, ("existing_chrome_policy" if (pol and att_blk) else sr), None, None, bg_m, bg_t))
     if not opts.get("autopilot") or not opts.get("background_dispatch", True):
         return skip("autopilot_off" if not opts.get("autopilot") else "bg_dispatch_disabled")
@@ -1696,7 +1699,7 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
         return False
     cwd_real, sh = os.path.realpath(cwd), _resolve_job_session_hash(plat, payload)
     ctx = _build_uds_ctx(cwd, payload)
-    frame = {"shim_proto": 1, "control": "bridge_ask", "id": 1, "params": {"prompt": "Blind-audit the current git diff for correctness regressions, edge cases, concurrency hazards, and missing tests.", "background": True, "diff": True, "model": "4 Carbon", "thinking": "High", "task_type": "blind-audit", "compact": True, "project": cwd, "source": "stop_blind_audit"}, "context": ctx, "ctx": ctx}
+    frame = {"shim_proto": 1, "control": "bridge_ask", "id": 1, "params": {"prompt": "Blind-audit the current git diff for correctness regressions, edge cases, concurrency hazards, and missing tests.", "background": True, "diff": True, "model": "4 Neon", "thinking": "XHigh", "task_type": "blind-audit", "compact": True, "project": cwd, "source": "stop_blind_audit"}, "context": ctx, "ctx": ctx}
     if not _fire_and_forget_uds_frames([frame], sock_path=sp):
         return False
     ep = _with_session_state(plat, payload, lambda st: (st.update(last_stop_audit_diff_hash=diff_sha, last_stop_audit_at=time.time(), last_stop_audit_surfaced_hash=None, last_stop_audit_cwd=cwd_real, last_stop_audit_session_hash=sh or None) or int(st["episode_id"]), True))
@@ -2100,7 +2103,7 @@ def _handle_web_search_pre(plat, payload, tname, args, mode):
     if not should:
         return _allow_response(plat, "PreToolUse")
     _emit("soft_nudge", plat, mode, payload, event_type="pre_tool_use", episode_id=ep, kind="search_web_research", tool=tname, query_len=len(q), action="nudge", status="ok")
-    msg = '[agy-guard] Multi-source web research detected (query >= 40 chars): consider offloading synthesis via mcp_agy-gemini-bridge_bridge_run(task_type="research", model="4 Hydrogen", thinking="High", prompt=...) while keeping quick lookups local.'
+    msg = '[agy-guard] Multi-source web research detected (query >= 40 chars): consider offloading synthesis via mcp_agy-gemini-bridge_bridge_run(task_type="research", model="4 Neon", thinking="XHigh", prompt=...) while keeping quick lookups local.'
     if plat == "claude":
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow", "additionalContext": msg}}
     return {"decision": "allow", "injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
@@ -2358,7 +2361,8 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                 ctx = _build_uds_ctx(base_cwd, payload)
                 params = {"prompt": f"Compress this command failure/traceback log into root cause, failing test/symbol, file:line, and minimal fix direction (<=600 chars).\n\n```text\n{safe_excerpt}\n```", "mode": route_mode, "thinking": "High", "task_type": "research", "background": True, "compact": True, "timeout_seconds": (60 if route_mode == "local-llm" else 120), "source": "log_compress"}
                 if route_mode == "auto":
-                    params["model"] = "4 Hydrogen"
+                    params["model"] = str(cfg.get("default_heavy_model") or "4 Neon")
+                    params["thinking"] = str(cfg.get("default_heavy_thinking") or "XHigh")
                 uds_sent = _fire_and_forget_uds_frames([{"shim_proto": 1, "control": "bridge_ask", "id": 1, "params": params, "context": ctx, "ctx": ctx}])
                 if uds_sent <= 0:
                     return {}

@@ -893,3 +893,47 @@ def test_zero_byte_crash_tear_recovery_and_stat_cache_ino_invalidation(
         prompt="Audit module boundaries", task_type="architecture", bridge_root=bus, cfg=cfg, allow_live_probe=False
     )
     assert plan_a1.primary.account_index == 1
+
+
+def test_default_neon_xhigh_and_no_carbon_in_cascades() -> None:
+    assert "4 Carbon" not in [m for m, _ in pool_router._CASCADE_WEB]
+    assert pool_router._CASCADE_WEB == (
+        ("4 Neon", "XHigh"),
+        ("4 Hydrogen", "High"),
+        ("Pro", "High"),
+        ("Thinking", "High"),
+        ("Fast", "Low"),
+    )
+    for tk in ("heavy", "execution", "everyday"):
+        assert pool_router._TIER_DEF[tk] == ("4 Neon", "XHigh")
+
+    for task_type in ("research", "content-draft", "design-canvas", "data-analysis", "architecture", "blind-audit"):
+        plan = pool_router.select_execution_plan(
+            prompt="Analyze system boundaries and failure modes.",
+            task_type=task_type,
+            cfg={"local_llm_auto": False},
+            allow_live_probe=False,
+        )
+        assert (plan.primary.model, plan.primary.thinking) == ("4 Neon", "XHigh")
+        assert all(fb.model != "4 Carbon" for fb in plan.fallbacks)
+
+    plan_hydro = pool_router.select_execution_plan(
+        prompt="Explain TCP",
+        task_type="research",
+        model="4 Hydrogen",
+        cfg={},
+        allow_live_probe=False,
+    )
+    assert (plan_hydro.primary.model, plan_hydro.primary.thinking) == ("4 Hydrogen", "High")
+
+    for primary_pool in ("web-gemini", "local-llm", "http-api"):
+        for primary_model in ("4 Neon", "4 Hydrogen", "Pro", "local", "gemini-2.5-pro"):
+            casc = pool_router.build_model_cascade(
+                primary_model,
+                None,
+                primary_pool=primary_pool,
+                local_healthy=True,
+                api_available=True,
+                cfg={},
+            )
+            assert all(m != "4 Carbon" for _, m, _ in casc), (primary_pool, primary_model, casc)

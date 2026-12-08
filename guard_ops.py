@@ -394,7 +394,7 @@ def guard_test_prompt(prompt: str, *, repo_root: Optional[Path] = None, everyday
     wn, sigs, pen, cl = bool(g("would_nudge")), list(g("signals") or []), g("penalties"), g("clauses")
     tier, rm, rt = str(g("tier") or ("heavy" if wn else "none")), g("recommended_model"), g("recommended_thinking")
     if rm is None and wn and tier in ("everyday", "heavy"):
-        rm, rt = ("4 Hydrogen", rt or "High") if tier == "everyday" else ("4 Neon", rt or "XHigh")
+        rm, rt = "4 Neon", (rt or "XHigh")
     disp = g("dispatch_decision") or ("nudge" if wn else ("override" if g("override") else "none"))
     return {"status": "OK", "trigger_sensitivity": eff_sens, "would_nudge": wn, "tier": tier, "reason": str(g("reason") or ("heavy_intent_prompt" if wn else "below_threshold")), "score": int(g("score") or 0), **{k: bool(g(k, False)) for k in ("override", "worker_exempt", "repo_planning", "execution_writing")}, "normalized_text": g("normalized_text") if isinstance(g("normalized_text"), str) else str(prompt or "").strip(), "clauses": list(cl) if isinstance(cl, list) else [c.strip() for c in re.split(r"[;\n\u3002\uff01\uff1f]+", str(prompt or "").strip()) if c.strip()], "signals": sigs, "matched_signals": sigs, "penalties": pen.copy() if isinstance(pen, (dict, list)) else (["light_edit_anchor"] if "light_edit_anchor" in sigs else []), "recommended_model": rm, "recommended_thinking": rt, "dispatch_decision": disp, "dispatch_action": disp, "bg_skip_reason": g("bg_skip_reason"), "rendered_nudge": str(g("rendered_nudge") or ""), "elapsed_ms": ms}
 

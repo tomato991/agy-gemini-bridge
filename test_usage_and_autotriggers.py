@@ -189,16 +189,16 @@ class EverydayAndHeavyAutoTriggerMatrixTests(unittest.TestCase):
         c_write = agy_guard.classify_prompt_intent("Draft a concise email summarizing our Q4 migration milestones")
         self.assertTrue(c_write["would_nudge"])
         self.assertTrue(c_write["execution_writing"])
-        self.assertEqual(c_write["recommended_model"], "4 Hydrogen")
-        self.assertEqual(c_write["recommended_thinking"], "High")
+        self.assertEqual(c_write["recommended_model"], "4 Neon")
+        self.assertEqual(c_write["recommended_thinking"], "XHigh")
 
         c_qa = agy_guard.classify_prompt_intent("Compare SQLite vs DuckDB for local analytics workloads")
         self.assertTrue(c_qa["would_nudge"])
         self.assertFalse(c_qa["execution_writing"])
-        self.assertEqual(c_qa["recommended_model"], "4 Hydrogen")
-        self.assertEqual(c_qa["recommended_thinking"], "High")
-        self.assertIn("4 Hydrogen", c_qa["rendered_nudge"])
-        self.assertIn("High", c_qa["rendered_nudge"])
+        self.assertEqual(c_qa["recommended_model"], "4 Neon")
+        self.assertEqual(c_qa["recommended_thinking"], "XHigh")
+        self.assertIn("4 Neon", c_qa["rendered_nudge"])
+        self.assertIn("XHigh", c_qa["rendered_nudge"])
 
         # Trigger Engine 2.0 everyday expansions (decision sanity, ideation, gap/next steps, fault diagnostics, open consult)
         v2_everyday_prompts = [
@@ -218,8 +218,8 @@ class EverydayAndHeavyAutoTriggerMatrixTests(unittest.TestCase):
             c_ev2 = agy_guard.classify_prompt_intent(ep)
             self.assertTrue(c_ev2["would_nudge"], f"Missed v2 everyday prompt: {ep!r}")
             self.assertEqual(c_ev2["tier"], "everyday", ep)
-            self.assertEqual(c_ev2["recommended_model"], "4 Hydrogen", ep)
-            self.assertEqual(c_ev2["recommended_thinking"], "High", ep)
+            self.assertEqual(c_ev2["recommended_model"], "4 Neon", ep)
+            self.assertEqual(c_ev2["recommended_thinking"], "XHigh", ep)
 
         for ctrl in ("检查一下接口", "看一下进度", "直接合并进入main分支", "lgtm", "ls -la", "agy_guard.py:120-135"):
             c_ctrl = agy_guard.classify_prompt_intent(ctrl)

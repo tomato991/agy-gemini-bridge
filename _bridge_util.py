@@ -36,8 +36,8 @@ COLLAB_SIGNAL_PATTERN = r"(?:(?:\u548c|\u4e0e|\u8054\u5408|\u53eb\u4e0a|\u8c03\u
 _GUARD_DEFAULTS: Dict[str, Any] = {
     "autopilot": True, "mode": "advisory", "browser_policy": "existing-first", "trigger_sensitivity": "balanced",
     "everyday_auto": True, "background_dispatch": True, "auto_warm_daemon": False, "existing_attached_bg_dispatch": False,
-    "warn_once_deny": False, "default_everyday_model": "4 Hydrogen", "default_everyday_thinking": "High",
-    "default_execution_model": "4 Hydrogen", "default_execution_thinking": "High", "default_engineering_model": None,
+    "warn_once_deny": False, "default_everyday_model": "4 Neon", "default_everyday_thinking": "XHigh",
+    "default_execution_model": "4 Neon", "default_execution_thinking": "XHigh", "default_engineering_model": None,
     "default_engineering_thinking": None, "default_heavy_model": "4 Neon", "default_heavy_thinking": "XHigh",
     "max_parallel_tabs": 6, "max_concurrent_bg_jobs": 12, "max_heavy_tabs": 4, "launch_pace_seconds": 1.5,
     "bg_dispatch_max_chars": 4000, "local_llm_auto": True, "local_llm_url": "http://127.0.0.1:11435/v1/chat/completions",
