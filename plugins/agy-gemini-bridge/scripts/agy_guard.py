@@ -169,7 +169,7 @@ _REGEX_SPECS = (
     ("_GIT_C_RE", r'\bgit\s+-C\s+(?:"([^"\n]+)"|\'([^\'\n]+)\'|([^\s;&|"\'\n]+))', 0),
     ("_LOCAL_IMPERATIVE_CONTEXT_RE", r"(?:\u7acb\u5373\u6267\u884c|\u9a6c\u4e0a\u8dd1|\u8dd1\u4e00\u4e0b|\u6211\u4eec\u81ea\u5df1\u7684)", re.I),
     ("_GIT_BRACE_RENAME_RE", r"\{([^{}]*?)\s*=>\s*([^{}]*?)\}", 0),
-    ("_FAST_CHECKS_FAIL_RE", r"(?:^|\n)Checks:[^\n]*\bfailed\b", re.I),
+    ("_FAST_CHECKS_FAIL_RE", r"(?:^|\n)Checks:[^\n]*\b[1-9]\d*(?:/\d+)?\s+failed\b", re.I),
 )
 for _rn, _rp, _rf in _REGEX_SPECS:
     globals()[_rn] = _LazyRegex(_rp, _rf)
@@ -1741,7 +1741,11 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
     if r_num is None or r_num.returncode != 0:
         return False
     changed = _parse_numstat_lines(r_num.stdout)
-    post_commit_sha, pc_files = None, []
+    git_root = _find_git_root_dir(cwd) or cwd
+    git_root_real = os.path.realpath(git_root)
+    proj_str = cwd if os.path.realpath(cwd) == git_root_real else git_root_real
+    proj_real = os.path.realpath(proj_str)
+    post_commit_sha, pc_files, pc_show_mode = None, [], False
     if changed < min_lines:
         rem_show = (deadline - time.monotonic()) if deadline is not None else 0.15
         if rem_show <= 0.02:
@@ -1760,19 +1764,18 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
         if rem_pc <= 0.02:
             return False
         r_pc = _run_git_bounded(cwd, ["diff", "HEAD~1", "HEAD", "--numstat"], timeout=min(0.25, rem_pc))
+        if r_pc is not None and r_pc.returncode != 0:
+            pc_show_mode = True
+            r_pc = _run_git_bounded(cwd, ["show", "--numstat", "--format=", "HEAD"], timeout=min(0.25, rem_pc))
         if r_pc is None or r_pc.returncode != 0:
             return False
         pc_changed = _parse_numstat_lines(r_pc.stdout)
         if pc_changed < min_lines:
             return False
         changed, post_commit_sha = pc_changed, head_sha
-        git_root = _find_git_root_dir(cwd) or cwd
-        git_root_real = os.path.realpath(git_root)
-        proj_str = cwd if os.path.realpath(cwd) == git_root_real else git_root_real
-        proj_real = os.path.realpath(proj_str)
         for ln in r_pc.stdout.splitlines():
             cols = ln.split("\t", 2)
-            if len(cols) >= 3 and (fp_rel := cols[2].strip().strip('"').replace("\\", "/")):
+            if len(cols) >= 3 and not (cols[0].strip() == "-" and cols[1].strip() == "-") and (fp_rel := cols[2].strip().strip('"').replace("\\", "/")):
                 if "{" in fp_rel and "=>" in fp_rel:
                     fp_rel = _GIT_BRACE_RENAME_RE.sub(r"\2", fp_rel)
                 elif " => " in fp_rel:
@@ -1786,9 +1789,6 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
                         rel_clean = os.path.relpath(fp_full, proj_real).replace("\\", "/")
                         if rel_clean and not rel_clean.startswith("..") and not _HOT_SECRET_RE.search(rel_clean):
                             pc_files.append(rel_clean)
-    else:
-        proj_str = cwd
-        proj_real = os.path.realpath(cwd)
     is_heavy = changed >= 400
     slots_busy = False
     with contextlib.suppress(Exception):
@@ -1807,7 +1807,8 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
         return False
     if post_commit_sha:
         diff_sha = post_commit_sha
-        pc_diff_prefix = _read_git_diff_prefix(cwd, ["diff", "HEAD~1", "HEAD"], max_bytes=32768, timeout=min(0.3, rem2))
+        pc_diff_cmd = ["show", "--format=", "HEAD"] if pc_show_mode else ["diff", "HEAD~1", "HEAD"]
+        pc_diff_prefix = _read_git_diff_prefix(cwd, pc_diff_cmd, max_bytes=32768, timeout=min(0.3, rem2))
         safe_pc = _redact_log_excerpt(pc_diff_prefix)
         ask_params = {"prompt": f"Blind-audit recent commit {post_commit_sha[:12]} (`git diff HEAD~1 HEAD`) for correctness regressions, edge cases, concurrency hazards, and missing tests.\n\n```diff\n{safe_pc}\n```" if safe_pc else f"Blind-audit recent commit {post_commit_sha[:12]} (`git diff HEAD~1 HEAD`) for correctness regressions, edge cases, concurrency hazards, and missing tests.", "background": True, "diff": False, "task_type": "blind-audit", "compact": True, "project": proj_str, "source": "stop_blind_audit"}
         if pc_files:
@@ -1837,13 +1838,22 @@ def _read_completed_job_excerpt(job, expected_cwd="", max_chars=1200):
     rpath = _s(job.get("result_path"))
     raw = ""
     if rpath:
-        cand_paths = [rpath] if os.path.isabs(rpath) else ([os.path.join(expected_cwd, rpath)] if expected_cwd else []) + [os.path.join(str(_util_bridge_root()), rpath), rpath]
-        for cand_p in cand_paths:
-            if os.path.isfile(cand_p):
-                with contextlib.suppress(OSError), open(cand_p, "rb") as fh:
-                    raw = fh.read(8192).decode("utf-8", errors="replace")
-                if raw:
-                    break
+        b_real = os.path.realpath(str(_util_bridge_root()))
+        exp_real = os.path.realpath(os.path.expanduser(expected_cwd)) if expected_cwd else ""
+        if os.path.isabs(rpath):
+            cand_paths = [(rpath, None)]
+        else:
+            cand_paths = ([(_j(exp_real, rpath), exp_real)] if exp_real else []) + [(_j(b_real, rpath), b_real)]
+        for cand_p, root_real in cand_paths:
+            with contextlib.suppress(OSError):
+                cand_real = os.path.realpath(cand_p)
+                if root_real is not None and not (cand_real == root_real or cand_real.startswith(root_real + os.sep)):
+                    continue
+                if os.path.isfile(cand_real):
+                    with open(cand_real, "rb") as fh:
+                        raw = fh.read(8192).decode("utf-8", errors="replace")
+                    if raw:
+                        break
     if not raw:
         raw = _s(job.get("result_preview") or job.get("result_text"))
     if not raw:
@@ -1855,7 +1865,7 @@ def _read_completed_job_excerpt(job, expected_cwd="", max_chars=1200):
             lines.pop(0)
         else:
             break
-    body = "\n".join(lines).strip()
+    body = _sanitize_text("\n".join(lines).strip())
     if not body:
         return rpath, ""
     return rpath, trim_text_at_line_boundary(body, max_chars).rstrip()
@@ -2544,6 +2554,8 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                 st["cum_read_bytes"] = st["cum_read_bytes"] + obytes
                 if tid:
                     _seen_add(st, f"post_log:{tid}")
+                if st.get("override_local_only"):
+                    return (int(st["episode_id"]), False), True
                 should_disp = lc_key not in st["seen_tool_ids"]
                 if should_disp:
                     _seen_add(st, lc_key)
