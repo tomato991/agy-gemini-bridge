@@ -129,8 +129,8 @@ def test_c2_wish_patch_routing_for_tests_refactor_and_docs(tmp_path: Path) -> No
     assert p_test["dispatch"] is True
     assert p_test["preset"] == "wish-patch"
     assert p_test["task_type"] == "architecture"
-    assert p_test["model"] in ("4 Neon", "4 Carbon")
-    assert p_test["thinking"] == "High"
+    assert p_test["model"] == "4 Neon"
+    assert p_test["thinking"] == "XHigh"
     assert p_test["compact"] is True
 
     p_doc = autopilot.evaluate_predispatch_plan(
@@ -143,7 +143,7 @@ def test_c2_wish_patch_routing_for_tests_refactor_and_docs(tmp_path: Path) -> No
     assert p_doc["dispatch"] is True
     assert p_doc["preset"] == "wish-patch"
     assert p_doc["task_type"] == "content-draft"
-    assert p_doc["thinking"] == "High"
+    assert p_doc["thinking"] == "XHigh"
     assert p_doc["compact"] is True
 
 

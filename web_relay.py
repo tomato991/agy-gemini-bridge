@@ -59,7 +59,7 @@ _GEMINI_EXCLUDED_USAGE_RE = re.compile(r"^/(?:u/\d+/)?usage/?$", re.I)
 _GEMINI_ROUTE_CID_RE = re.compile(r"/app/([A-Za-z0-9_-]+)(?:/|$)")
 _IMAGE_ONLY_TOKENS = frozenset(".png .jpg .jpeg .webp .gif .bmp .svg .heic .avif .ico .tiff".split())
 _TEXT_OR_DOC_TOKENS = frozenset(".txt text/plain text/* .md .csv .json .pdf application/*".split())
-MODEL_FALLBACK_CHAIN = ("4 Neon", "4 Carbon", "4 Hydrogen", "Pro", "Thinking", "Fast")
+MODEL_FALLBACK_CHAIN = ("4 Neon", "4 Hydrogen", "Pro", "Thinking", "Fast")
 CHROME_BINARY_CANDIDATES = ("/opt/google/chrome/chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser")
 _RESPONSE_SELECTORS = ("model-response .markdown", "message-content .markdown", "model-response", '[data-message-author-role="model"]')
 _EDITOR_SELECTORS = ('rich-textarea div[contenteditable="true"]', 'div[contenteditable="true"][role="textbox"]', 'div[contenteditable="true"]', "textarea")
@@ -1931,7 +1931,7 @@ def _pw_click_send(page):
     if ce is True or (not isinstance(ce, bool) and not _is_stop_button_visible(page)):
         page.keyboard.press("Enter")
 
-def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAULT_CDP_URL, model: str = "4 Neon", thinking: str = "High", timeout: int = 180, gem_url: Optional[str] = None, skip_cdp_probe: bool = False, attachments: Sequence[Path] = (), wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS, upload_timeout: float = 30.0, debug_upload: bool = False, reuse_existing: bool = True, active_port_file: Optional[Path] = None, upload_stall_fast_fail_s: Optional[float] = None) -> Dict[str, Any]:
+def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAULT_CDP_URL, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 180, gem_url: Optional[str] = None, skip_cdp_probe: bool = False, attachments: Sequence[Path] = (), wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS, upload_timeout: float = 30.0, debug_upload: bool = False, reuse_existing: bool = True, active_port_file: Optional[Path] = None, upload_stall_fast_fail_s: Optional[float] = None) -> Dict[str, Any]:
     del reuse_existing
     if not _playwright_available():
         raise WebRelayError("Playwright is not installed; install playwright or use --mode bundle")
@@ -2138,7 +2138,7 @@ def should_retry_unsubmitted_blank(
 
 
 def _build_harness_model_candidates(req):
-    return list(dict.fromkeys(n for it in (req, "4 Carbon", "4 Hydrogen") if (n := (it or "").strip())))
+    return list(dict.fromkeys(n for it in (req, "4 Hydrogen") if (n := (it or "").strip())))
 
 def _shared_js_const_pairs(*, js_mode):
     s, dz_on = ("_SRC" if js_mode else "_FN"), os.environ.get("AGY_ENABLE_DROPZONE_UPLOAD", "1").strip().lower() not in ("0", "false", "no", "off")
@@ -2167,7 +2167,7 @@ def compute_cascade_budget_s(timeout_s: int) -> int:
         return min(max(t + 180, int(t * 1.6)), 600)
     return t + 180
 
-def _build_browser_harness_relay_script(*, task_id: str, task_text: str, snapshot_path_str: str = "", attachments: Sequence[str] = (), gemini_url: Optional[str] = DEFAULT_GEMINI_URL, candidates: Optional[List[str]] = None, thinking: str = "High", timeout: int = 240, upload_timeout: float = 30.0, debug_upload: bool = False, tool_mode: str = "", assets_out_dir: Optional[Union[str, Path]] = None, slot_id: int = 0, upload_stall_fast_fail_s: Optional[float] = None, req_file: Optional[Union[str, Path]] = None) -> str:
+def _build_browser_harness_relay_script(*, task_id: str, task_text: str, snapshot_path_str: str = "", attachments: Sequence[str] = (), gemini_url: Optional[str] = DEFAULT_GEMINI_URL, candidates: Optional[List[str]] = None, thinking: str = "XHigh", timeout: int = 240, upload_timeout: float = 30.0, debug_upload: bool = False, tool_mode: str = "", assets_out_dir: Optional[Union[str, Path]] = None, slot_id: int = 0, upload_stall_fast_fail_s: Optional[float] = None, req_file: Optional[Union[str, Path]] = None) -> str:
     combined = list(dict.fromkeys(s for item in (snapshot_path_str, *list(attachments)) if (s := (item or "").strip())))
     cand_list, target_gemini = (list(candidates) if candidates else _build_harness_model_candidates("4 Neon")), ((gemini_url or "").strip() or DEFAULT_GEMINI_URL)
     assets_dir_str = str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None and str(assets_out_dir).strip() else ""
@@ -2788,7 +2788,7 @@ def _run_subprocess_relay(runner, cmd, script_builder, sub_timeout, env, task_id
     lat = parsed.get("latency_s") if isinstance(parsed.get("latency_s"), (int, float)) else max(0.0, time.monotonic() - started_at)
     return _finalize_relay_meta({"result_md": eff_md, "selected_model": str(parsed.get("selected_model") or model), "fallback_used": bool(parsed.get("fallback_used", False)), "latency_s": round(float(lat), 3), "raw_chars": len(raw_text) + attach_chars, "result_chars": len(eff_md), "gemini_account_prefix": str(parsed.get("gemini_account_prefix") or ""), "gemini_url": target_url, "saved_assets": saved_assets}, parsed, target_url), parsed
 
-def relay_via_browser_harness(task_id: str, task_text: str, *, snapshot_path: Optional[Path] = None, extra_attachments: Sequence[Path] = (), gemini_url: Optional[str] = None, model: str = "4 Neon", thinking: str = "High", timeout: int = 240, wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS, upload_timeout: float = 30.0, debug_upload: bool = False, bridge_root: Optional[Union[str, Path]] = None, lock_timeout: Optional[float] = None, tool_mode: str = "", assets_out_dir: Optional[Union[str, Path]] = None, max_parallel_tabs: Optional[int] = None, pace_seconds: Optional[float] = None, upload_stall_fast_fail_s: Optional[float] = None) -> Dict[str, Any]:
+def relay_via_browser_harness(task_id: str, task_text: str, *, snapshot_path: Optional[Path] = None, extra_attachments: Sequence[Path] = (), gemini_url: Optional[str] = None, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 240, wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS, upload_timeout: float = 30.0, debug_upload: bool = False, bridge_root: Optional[Union[str, Path]] = None, lock_timeout: Optional[float] = None, tool_mode: str = "", assets_out_dir: Optional[Union[str, Path]] = None, max_parallel_tabs: Optional[int] = None, pace_seconds: Optional[float] = None, upload_stall_fast_fail_s: Optional[float] = None) -> Dict[str, Any]:
     if (hbin := _resolve_browser_harness_bin()) is None:
         raise WebRelayError("browser-harness binary is not installed or executable; check PATH or AGY_BRIDGE_BROWSER_HARNESS")
     if (target_url := (gemini_url or "").strip() or DEFAULT_GEMINI_URL).upper() != "AUTO":
@@ -3070,7 +3070,7 @@ finally { if (task) { try { await task.finish({ keep: [] }); } catch (_e) {} } }
 """.replace("__RETRY_TIMEOUT_S__", str(suggested_retry_timeout(timeout)))
     return cfg_defs + runner
 
-def relay_via_ego_browser(task_id: str, task_text: str, *, snapshot_path: Optional[Path] = None, extra_attachments: Sequence[Path] = (), assets_out_dir: Optional[Path] = None, gemini_url: str = DEFAULT_GEMINI_URL, model: str = "4 Neon", thinking: str = "High", timeout: int = 240, tool_mode: str = "", upload_timeout: float = 30.0, debug_upload: bool = False, upload_stall_fast_fail_s: Optional[float] = None) -> Dict[str, Any]:
+def relay_via_ego_browser(task_id: str, task_text: str, *, snapshot_path: Optional[Path] = None, extra_attachments: Sequence[Path] = (), assets_out_dir: Optional[Path] = None, gemini_url: str = DEFAULT_GEMINI_URL, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 240, tool_mode: str = "", upload_timeout: float = 30.0, debug_upload: bool = False, upload_stall_fast_fail_s: Optional[float] = None) -> Dict[str, Any]:
     if (ego_bin := _resolve_ego_browser_bin()) is None:
         raise WebRelayError("ego-browser binary is not installed or executable; check PATH or AGY_BRIDGE_EGO_BROWSER")
     target_url = (gemini_url or "").strip() or DEFAULT_GEMINI_URL

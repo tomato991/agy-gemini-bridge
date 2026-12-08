@@ -20,7 +20,7 @@ _BINARY_FILE_EXTS = frozenset(".gz .bz2 .xz .zst .zip .7z .png .jpg .jpeg .webp 
 
 _EXPLICIT_LOCAL, _WEB_CHS = frozenset({"local", "local-llm", "qwen3.5-4b"}), frozenset({"browser-harness", "cdp", "ego-browser", "bundle"})
 _HEAVY_TASKS, _EXEC_TASKS = frozenset({"architecture", "blind-audit"}), frozenset({"content-draft", "design-canvas", "data-analysis"})
-_CASCADE_WEB = (("4 Neon", "XHigh"), ("4 Carbon", "High"), ("4 Hydrogen", "High"), ("Pro", "High"), ("Thinking", "High"), ("Fast", "Low"))
+_CASCADE_WEB = (("4 Neon", "XHigh"), ("4 Hydrogen", "High"), ("Pro", "High"), ("Thinking", "High"), ("Fast", "Low"))
 _SENSITIVE_QK = frozenset({"key", "api_key", "apikey", "token", "access_token", "secret", "password", "auth", "x-goog-api-key"})
 _BILLING_TOKS = ("prepayment credits", "credits are depleted", "credit is depleted", "insufficient credit", "billing disabled", "billing account", "payment required")
 _SAFE_KEY_RE, _URL_USER_RE = re.compile(r"^[a-f0-9]{16,128}$"), re.compile(r"(https?://)[^\s/@]+@", re.I)
@@ -28,7 +28,7 @@ _URL_QP_RE = re.compile(r"([?&](?:api_?key|key|token|access_token|secret|passwor
 _ERR_PFX = ("Error:", "ERROR:", "BridgeError:", "RuntimeError:", "WebRelayError:", "HTTP API error ", "HTTP API request failed")
 _OUTCOME_CD = {"auth_missing": ("auth_quarantine_until_ts", float(DEFAULT_AUTH_QUARANTINE_S)), "upload_stall": ("upload_degraded_until_ts", float(DEFAULT_UPLOAD_DEGRADED_S))}
 _BLK_CD, _ALL_CD = ("cooldown_until_ts", "auth_quarantine_until_ts"), ("cooldown_until_ts", "auth_quarantine_until_ts", "upload_degraded_until_ts")
-_TIER_DEF = {"heavy": ("4 Neon", "XHigh"), "execution": ("4 Hydrogen", "High"), "everyday": ("4 Hydrogen", "High")}
+_TIER_DEF = {"heavy": ("4 Neon", "XHigh"), "execution": ("4 Neon", "XHigh"), "everyday": ("4 Neon", "XHigh")}
 _STAT_LOCK, _STAT_CACHE = _thread.allocate_lock(), {}
 _BG_DIGEST_LOCK, _BG_WEB_ACTIVE, _BG_DIGEST_INFLIGHT = _thread.allocate_lock(), 0, {}
 _BU_MOD = None
@@ -624,15 +624,16 @@ def build_model_cascade(primary_model, primary_thinking, *, task_type="research"
     c = cfg or {}
     lm = str(c.get("local_llm_model") or DEFAULT_LOCAL_LLM_MODEL).strip() or DEFAULT_LOCAL_LLM_MODEL
     am = str(c.get("api_pool_model") or "gemini-2.5-pro").strip() or "gemini-2.5-pro"
-    tn, pm, pt = (task_type or "research").strip().lower(), (primary_model or "4 Hydrogen").strip(), (primary_thinking or "High").strip()
+    tn, pm = (task_type or "research").strip().lower(), (primary_model or "4 Neon").strip()
+    pt = (primary_thinking or ("High" if "hydrogen" in pm.lower() else "XHigh")).strip()
     pm_l, po = pm.lower(), (primary_pool or "").strip().lower()
     ep = po if po in ("local-llm", "http-api", "web-gemini") else ("local-llm" if (pm_l in _EXPLICIT_LOCAL or pm_l == lm.lower()) else ("http-api" if (pm_l.startswith("gemini-") and api_available) else "web-gemini"))
     raw = [("local-llm", lm if pm_l in ("local", "local-llm") else pm, pt or "Low") if ep == "local-llm" else (ep, pm, pt)]
     if not c.get("model_cascade_enabled", True):
         return raw
     if ep in ("local-llm", "http-api"):
-        m0 = (str(c.get("default_everyday_model") or "4 Hydrogen").strip(), str(c.get("default_everyday_thinking") or "High").strip()) if ep == "local-llm" else ("4 Hydrogen", "High")
-        raw.extend([("web-gemini", m0[0], m0[1]), ("web-gemini", "4 Carbon", "High"), ("web-gemini", "Pro", "High"), *( [("web-gemini", "Fast", "Low")] if ep == "local-llm" else [])])
+        m0 = (str(c.get("default_everyday_model") or "4 Neon").strip(), str(c.get("default_everyday_thinking") or "XHigh").strip()) if ep == "local-llm" else ("4 Neon", "XHigh")
+        raw.extend([("web-gemini", m0[0], m0[1]), ("web-gemini", "4 Hydrogen", "High"), ("web-gemini", "Pro", "High"), *( [("web-gemini", "Fast", "Low")] if ep == "local-llm" else [])])
     else:
         si = next((i for i, (m, _) in enumerate(_CASCADE_WEB) if m.lower() == pm_l), None)
         raw.extend(("web-gemini", m, t) for m, t in (_CASCADE_WEB[si + 1:] if si is not None else _CASCADE_WEB))
@@ -662,7 +663,8 @@ def select_execution_plan(*, prompt, task_type="research", files=None, diff=Fals
     td_m, td_t = _TIER_DEF[tk]
     def_m = str(c.get(f"default_{tk}_model") or td_m).strip() or td_m
     def_t = str(c.get(f"default_{tk}_thinking") or td_t).strip() or td_t
-    cm, ct = (model or def_m).strip(), (thinking or def_t).strip()
+    cm = (model or def_m).strip()
+    ct = (thinking or ("High" if (model and "hydrogen" in model.lower()) else def_t)).strip()
     elig_loc, elig_r = is_local_llm_eligible(ptxt, task_type=tn, files=fl, diff=diff, has_attachments=bool(total_attachment_bytes > 0), total_attachment_bytes=total_attachment_bytes, explicit_model=model, cfg=c)
     fbs, ke = c.get("local_llm_fallback_urls") or [], str(c.get("local_llm_api_key_env") or "").strip() or None
     loc_ok = probe_local_llm_with_fallbacks(loc_u, fallback_urls=fbs if isinstance(fbs, (list, tuple)) else [], api_key_env=ke, ttl_s=loc_ttl, allow_live_probe=allow_live_probe)[0] if (mn == "local-llm" or elig_loc or bool(c.get("model_cascade_enabled", True))) else False

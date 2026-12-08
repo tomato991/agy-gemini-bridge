@@ -176,10 +176,10 @@ def resolve_model_routing(cfg: Mapping[str, Any], *, task_type: str = "research"
     """Resolve (model, thinking, default_timeout_s) from task tier and explicit overrides."""
     is_pa, is_ex = (pa := bool(files or diff or task_type in PLAN_AUDIT_TASK_TYPES)), (not pa) and (task_type in EXECUTION_TASK_TYPES)
     tk = "heavy" if is_pa else ("execution" if is_ex else "everyday")
-    tm, tt = str(cfg.get(f"default_{tk}_model") or ("4 Neon" if is_pa else "4 Hydrogen")), str(cfg.get(f"default_{tk}_thinking") or ("XHigh" if is_pa else "High"))
+    tm, tt = str(cfg.get(f"default_{tk}_model") or "4 Neon"), str(cfg.get(f"default_{tk}_thinking") or "XHigh")
     rm, rt = _s(model), _s(thinking)
     em = rm or tm
-    et = rt or (str(cfg.get("default_heavy_thinking") or "XHigh") if "neon" in rm.lower() else (str(cfg.get("default_execution_thinking") or "High") if "hydrogen" in rm.lower() else ("Low" if "carbon" in rm.lower() else tt)) if rm else tt)
+    et = rt or (str(cfg.get("default_heavy_thinking") or "XHigh") if "neon" in rm.lower() else ("High" if "hydrogen" in rm.lower() else ("Low" if "carbon" in rm.lower() else tt)) if rm else tt)
     lm, lt, fd = em.lower(), et.lower(), bool(files or diff)
     bridge_mod = _try_import("bridge")
     if bridge_mod is not None and hasattr(bridge_mod, "resolve_default_timeout_s"):
@@ -408,13 +408,15 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
     if not (chrome_ready or daemon_alive):
         return _plan(False, "references_local_context" if (has_local and not files) else ("daemon_not_running" if resolve_browser_policy(cfg=eff_cfg) == "warm-pool" else ("existing_chrome_not_ready" if eff_cfg.get("existing_attached_bg_dispatch", False) else "existing_chrome_policy")))
 
-    ev_m = str(model or eff_cfg.get("default_execution_model" if execution_writing else "default_everyday_model") or "4 Hydrogen")
-    ev_t = str(thinking or eff_cfg.get("default_execution_thinking" if execution_writing else "default_everyday_thinking") or "High")
+    def _pre_think(cfg_val: Any) -> str:
+        return str(thinking or ("High" if (model and "hydrogen" in model.lower()) else (cfg_val or "XHigh")))
+    ev_m = str(model or eff_cfg.get("default_execution_model" if execution_writing else "default_everyday_model") or "4 Neon")
+    ev_t = _pre_think(eff_cfg.get("default_execution_thinking" if execution_writing else "default_everyday_thinking"))
     bg_max = int(eff_cfg.get("bg_dispatch_max_chars", 4000) or 4000)
     if norm_tier == "everyday" and "everyday" in tiers and len(text) <= bg_max and not files and not has_local:
         return _plan(True, "everyday_web_predispatch", (), "everyday", "web-gemini", "auto", ev_m, ev_t, eff_tt, None, compact, extra=mut_extra)
     if norm_tier == "research" and "research" in tiers and not files and not has_local and len(text) <= 12000:
-        rm, rt, rtt = str(model or (eff_cfg.get("default_heavy_model") if repo_planning else ev_m) or "4 Hydrogen"), str(thinking or (eff_cfg.get("default_heavy_thinking") if repo_planning else ev_t) or "High"), ("architecture" if (repo_planning or eff_tt == "architecture") else eff_tt)
+        rm, rt, rtt = str(model or (eff_cfg.get("default_heavy_model") if repo_planning else ev_m) or "4 Neon"), _pre_think(eff_cfg.get("default_heavy_thinking") if repo_planning else ev_t), ("architecture" if (repo_planning or eff_tt == "architecture") else eff_tt)
         return _plan(True, "research_self_contained_predispatch", (), "research", "web-gemini", "auto", rm, rt, rtt, "wish-plan" if rtt == "architecture" else None, compact, extra=mut_extra)
     if "heavy_explicit" in tiers and files and norm_tier != "none":
         r_set, r_names = set(files), {Path(f).name for f in files}
@@ -422,19 +424,19 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
             is_wp = detect_wish_patch_intent(text, files) and _s(task_type).lower() != "blind-audit"
             if is_wp:
                 htt = str(task_type or ("content-draft" if (wp_doc and not wp_test_ref) else "architecture"))
-                hm, ht, hpreset = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), str(thinking or "High"), "wish-patch"
+                hm, ht, hpreset = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), _pre_think(eff_cfg.get("default_heavy_thinking")), "wish-patch"
                 hrsn = "heavy_wish_patch_predispatch"
             else:
                 htt = str(task_type or ("architecture" if repo_planning else "research"))
                 if has_mut and htt not in ("research", "architecture", "blind-audit"): htt = "architecture" if repo_planning else "research"
-                hm, ht = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), str(thinking or eff_cfg.get("default_heavy_thinking") or "XHigh")
+                hm, ht = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), _pre_think(eff_cfg.get("default_heavy_thinking"))
                 hpreset, hrsn = ("wish-audit" if htt == "blind-audit" else None), "heavy_explicit_files_predispatch"
             wp_extra = ({"read_only_scoped": True} if (is_wp and has_mut) else mut_extra)
             return _plan(True, hrsn, files, "heavy_explicit", "web-gemini", "auto", hm, ht, htt, hpreset, compact, extra=wp_extra)
     if "heavy_explicit" in tiers and norm_tier == "heavy" and not files and not has_local and strong_research and 12 <= len(text) <= 12000:
         htt = str(task_type or ("architecture" if repo_planning else "research"))
         if has_mut and htt not in ("research", "architecture", "blind-audit"): htt = "architecture" if repo_planning else "research"
-        hm, ht = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), str(thinking or eff_cfg.get("default_heavy_thinking") or "XHigh")
+        hm, ht = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), _pre_think(eff_cfg.get("default_heavy_thinking"))
         return _plan(True, "heavy_self_contained_predispatch", (), "heavy_explicit", "web-gemini", "auto", hm, ht, htt, "wish-audit" if htt == "blind-audit" else None, compact, extra=mut_extra)
     return _plan(False, "references_local_context" if has_local else ("exceeds_max_chars" if len(text) > bg_max else "not_eligible"), files)
 
