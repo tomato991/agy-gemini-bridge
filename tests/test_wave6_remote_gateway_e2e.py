@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -1080,3 +1081,257 @@ def test_cli_up_status_pair_pause_stop(tmp_path: Path, monkeypatch: pytest.Monke
         assert gw.cli_main(["stop", "--json"]) == 0
         stop_out = json.loads(capsys.readouterr().out)
         assert stop_out["ok"] is True
+
+
+def _raw_http_req(host: str, port: int, raw_request: bytes, timeout: float = 5.0) -> Tuple[int, str]:
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.sendall(raw_request)
+        chunks: List[bytes] = []
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    status_line = text.splitlines()[0] if text else ""
+    code = int(status_line.split()[1])
+    _, _, body = text.partition("\r\n\r\n")
+    return code, body
+
+
+def test_reverse_proxy_headers_oauth_discovery_and_local_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGY_GEMINI_BRIDGE_ROOT", str(tmp_path / "bridge_root"))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    proxy_hdrs = {
+        "Host": "demo-tunnel.trycloudflare.com",
+        "X-Forwarded-Proto": "https",
+        "CF-Connecting-IP": "203.0.113.10",
+    }
+    expected_base = "https://demo-tunnel.trycloudflare.com"
+
+    with gw.create_gateway_server(ws, port=0, state_dir=tmp_path / "state") as srv:
+        st, _, prm_raw = _http_req(srv.host, srv.port, "GET", "/.well-known/oauth-protected-resource", headers=proxy_hdrs)
+        assert st == 200
+        prm = json.loads(prm_raw)
+        assert prm["resource"] == f"{expected_base}/mcp"
+        assert prm["authorization_servers"] == [expected_base]
+        assert "127.0.0.1" not in prm_raw.decode("utf-8")
+
+        st, _, asm_raw = _http_req(srv.host, srv.port, "GET", "/.well-known/oauth-authorization-server", headers=proxy_hdrs)
+        assert st == 200
+        asm = json.loads(asm_raw)
+        assert asm["issuer"] == expected_base
+        assert asm["authorization_endpoint"] == f"{expected_base}/oauth/authorize"
+        assert asm["token_endpoint"] == f"{expected_base}/oauth/token"
+        assert asm["registration_endpoint"] == f"{expected_base}/oauth/register"
+        assert "127.0.0.1" not in asm_raw.decode("utf-8")
+
+        st, resp_hdrs, _ = _http_req(srv.host, srv.port, "POST", "/mcp", headers=proxy_hdrs, body=b"{}")
+        assert st == 401
+        www_auth = resp_hdrs.get("www-authenticate", "")
+        assert f'resource_metadata="{expected_base}/.well-known/oauth-protected-resource"' in www_auth
+        assert "127.0.0.1" not in www_auth
+
+        # X-Forwarded-Host comma list + Forwarded proto=https also resolves cleanly
+        xfh_hdrs = {
+            "X-Forwarded-Host": "edge.example.com, internal.proxy:8080",
+            "Forwarded": "for=203.0.113.10;proto=https",
+        }
+        st, _, prm2_raw = _http_req(srv.host, srv.port, "GET", "/.well-known/oauth-protected-resource", headers=xfh_hdrs)
+        assert st == 200
+        assert json.loads(prm2_raw)["resource"] == "https://edge.example.com/mcp"
+
+        # /_local/* must STILL return 404 when proxy headers are present
+        st, _, _ = _http_req(
+            srv.host,
+            srv.port,
+            "POST",
+            "/_local/pair",
+            headers={**proxy_hdrs, "Authorization": f"Bearer {srv.token}"},
+            body=b"{}",
+        )
+        assert st == 404
+
+
+def test_malicious_proxy_hosts_fall_back_to_loopback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGY_GEMINI_BRIDGE_ROOT", str(tmp_path / "bridge_root"))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    with gw.create_gateway_server(ws, port=0, state_dir=tmp_path / "state") as srv:
+        loopback_base = srv.url
+
+        # 1. Invalid X-Forwarded-Host values with @, /, spaces
+        for bad_xfh in ("user@evil.example.com", "evil.example.com/path", "evil example.com"):
+            st, _, raw = _http_req(
+                srv.host,
+                srv.port,
+                "GET",
+                "/.well-known/oauth-protected-resource",
+                headers={"X-Forwarded-Host": bad_xfh, "X-Forwarded-Proto": "https"},
+            )
+            assert st == 200
+            assert json.loads(raw)["resource"] == f"{loopback_base}/mcp"
+
+        # 2. Invalid Host values with proxy headers
+        for bad_host in ("user@evil.example.com", "evil.example.com/path"):
+            st, _, raw = _http_req(
+                srv.host,
+                srv.port,
+                "GET",
+                "/.well-known/oauth-authorization-server",
+                headers={"Host": bad_host, "X-Forwarded-Proto": "https", "CF-Connecting-IP": "203.0.113.10"},
+            )
+            assert st == 200
+            assert json.loads(raw)["issuer"] == loopback_base
+
+        # 3. Raw socket test for space and control-char injection in header value
+        for bad_raw_hdr in (
+            b"X-Forwarded-Host: evil host.com",
+            b"Host: evil.com\x07bad",
+            b"X-Forwarded-Host: evil.com\x00bad",
+        ):
+            req = (
+                b"GET /.well-known/oauth-protected-resource HTTP/1.1\r\n"
+                + bad_raw_hdr
+                + b"\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n"
+            )
+            st, body = _raw_http_req(srv.host, srv.port, req)
+            assert st == 200
+            assert json.loads(body)["resource"] == f"{loopback_base}/mcp"
+
+
+def test_explicit_public_url_overrides_proxy_headers_and_cli_persists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("AGY_GEMINI_BRIDGE_ROOT", str(tmp_path / "bridge_root"))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    with pytest.raises(ValueError):
+        gw.create_gateway_server(ws, port=0, state_dir=tmp_path / "bad1", public_url="ftp://my-gw.example.ts.net")
+    with pytest.raises(ValueError):
+        gw.create_gateway_server(ws, port=0, state_dir=tmp_path / "bad2", public_url="https://user@my-gw.example.ts.net")
+    with pytest.raises(ValueError):
+        gw.create_gateway_server(ws, port=0, state_dir=tmp_path / "bad3", public_url="https://my gw.example.ts.net")
+
+    with gw.create_gateway_server(
+        ws,
+        port=0,
+        state_dir=tmp_path / "state",
+        public_url="https://my-gw.example.ts.net/",
+    ) as srv:
+        spoof_hdrs = {
+            "Host": "other-tunnel.trycloudflare.com",
+            "X-Forwarded-Host": "attacker.example.com",
+            "X-Forwarded-Proto": "http",
+        }
+        st, _, prm_raw = _http_req(srv.host, srv.port, "GET", "/.well-known/oauth-protected-resource", headers=spoof_hdrs)
+        assert st == 200
+        assert json.loads(prm_raw)["resource"] == "https://my-gw.example.ts.net/mcp"
+
+        st, _, asm_raw = _http_req(srv.host, srv.port, "GET", "/.well-known/oauth-authorization-server", headers=spoof_hdrs)
+        assert st == 200
+        assert json.loads(asm_raw)["authorization_endpoint"] == "https://my-gw.example.ts.net/oauth/authorize"
+
+        st, resp_hdrs, _ = _http_req(srv.host, srv.port, "POST", "/mcp", headers=spoof_hdrs, body=b"{}")
+        assert st == 401
+        assert 'resource_metadata="https://my-gw.example.ts.net/.well-known/oauth-protected-resource"' in resp_hdrs["www-authenticate"]
+
+    # CLI --public-url validation and persistence in daemon state JSON
+    assert gw.cli_main(["up", "--workspace", str(ws), "--port", "0", "--public-url", "ftp://bad.test", "--json"]) == 1
+    bad_out = json.loads(capsys.readouterr().out)
+    assert bad_out["ok"] is False
+
+    assert (
+        gw.cli_main(
+            [
+                "up",
+                "--workspace",
+                str(ws),
+                "--port",
+                "0",
+                "--public-url",
+                "https://my-gw.example.ts.net/",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    up_out = json.loads(capsys.readouterr().out)
+    assert up_out["ok"] is True
+    assert up_out["public_url"] == "https://my-gw.example.ts.net"
+    try:
+        assert gw.cli_main(["status", "--json"]) == 0
+        st_out = json.loads(capsys.readouterr().out)
+        assert st_out["ok"] is True and st_out["public_url"] == "https://my-gw.example.ts.net"
+        host_port = urlparse(st_out["url"])
+        st, _, raw = _http_req(host_port.hostname or "127.0.0.1", int(host_port.port or 8787), "GET", "/.well-known/oauth-protected-resource")
+        assert st == 200
+        assert json.loads(raw)["resource"] == "https://my-gw.example.ts.net/mcp"
+    finally:
+        assert gw.cli_main(["stop", "--json"]) == 0
+        capsys.readouterr()
+
+
+def test_head_discovery_health_authorize_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGY_GEMINI_BRIDGE_ROOT", str(tmp_path / "bridge_root"))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    with gw.create_gateway_server(
+        ws,
+        port=0,
+        state_dir=tmp_path / "state",
+        public_url="https://head-gw.example.ts.net",
+    ) as srv:
+        json_paths = (
+            "/health",
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-authorization-server/mcp",
+            "/.well-known/openid-configuration",
+        )
+        for p in json_paths:
+            st, hdrs, body = _http_req(srv.host, srv.port, "HEAD", p)
+            assert st == 200, f"HEAD {p} returned {st}"
+            assert body == b""
+            assert hdrs.get("content-type") == "application/json"
+            assert hdrs.get("access-control-allow-origin") == "*"
+
+        # HEAD /health with invalid Bearer matches GET -> 401 empty body
+        st, hdrs, body = _http_req(srv.host, srv.port, "HEAD", "/health", headers={"Authorization": "Bearer wrong"})
+        assert st == 401
+        assert body == b""
+        assert hdrs.get("content-type") == "application/json"
+
+        # HEAD /oauth/authorize -> 200 text/html; charset=utf-8 empty body
+        st, hdrs, body = _http_req(srv.host, srv.port, "HEAD", "/oauth/authorize")
+        assert st == 200
+        assert body == b""
+        assert hdrs.get("content-type") == "text/html; charset=utf-8"
+        assert hdrs.get("access-control-allow-origin") == "*"
+
+        # HEAD /mcp unauth -> 401 with WWW-Authenticate advertising public_url
+        st, hdrs, body = _http_req(srv.host, srv.port, "HEAD", "/mcp")
+        assert st == 401
+        assert body == b""
+        assert 'resource_metadata="https://head-gw.example.ts.net/.well-known/oauth-protected-resource"' in hdrs.get("www-authenticate", "")
+
+        # HEAD /mcp auth -> 200 with MCP-Protocol-Version
+        st, hdrs, body = _http_req(srv.host, srv.port, "HEAD", "/mcp", headers={"Authorization": f"Bearer {srv.token}"})
+        assert st == 200
+        assert body == b""
+        assert hdrs.get("mcp-protocol-version") == gw.SUPPORTED_MCP_VERSIONS[0]
+
+        # Unknown path HEAD -> 404
+        st, _, body = _http_req(srv.host, srv.port, "HEAD", "/no-such-endpoint")
+        assert st == 404
+        assert body == b""
