@@ -2320,6 +2320,7 @@ _CLI_SPECS = (
     ("lint", "Run structural invariant checks (prose budgets, shim cap, hygiene, imports, schemas, version lockstep)", (f"--repo={_REPO_DEFAULT}", "--skip-version-lockstep!", "--json!")),
     ("gc", "Losslessly gzip aged 03_ARCHIVE files and optionally compact repeated advisory telemetry", ("--archive-days:float=7.0", "--compact-telemetry!", "--dry-run!", "--json!")),
     ("eval-context", "Run Poteto 4-step context inventory, leak audit, and blinded ablation", (f"--repo={_REPO_DEFAULT}", "--replicates:int=3", "--prune-delta:float=2.0", "--baseline-ref=HEAD~1", "--seed:int=42", "--out-md", "--out-json", "--json!")),
+    ("sidecar", "Manage out-of-band Swarm Sidecar co-processor (start | stop | status | once)", (("action", {"nargs": "?", "default": "status", "choices": ("start", "stop", "status", "once")}), "--foreground!", "--interval:float", "--timeout:float", "--dry-run!", "--json!")),
 )
 
 def _parse_opt(spec: Any, track_cls: Any = None) -> Tuple[str, Dict[str, Any]]:
@@ -2391,6 +2392,33 @@ cmd_lint = functools.partial(_dispatch_lazy_cmd, "bridge_lint", "cmd_lint")
 cmd_eval_context = functools.partial(_dispatch_lazy_cmd, "eval_context_ablation", "cmd_eval_context")
 cmd_dx = functools.partial(_dispatch_lazy_cmd, "dx_ops", "dispatch_dx_args")
 cmd_gc = lambda args: gc_bridge_storage(resolve_bridge_root(getattr(args, "bridge_root", None)), archive_days=float(getattr(args, "archive_days", 7.0)), compact_telemetry=bool(getattr(args, "compact_telemetry", False)), dry_run=bool(getattr(args, "dry_run", False)))
+
+def cmd_sidecar(args: argparse.Namespace) -> int:
+    sub_argv: List[str] = [str(getattr(args, "action", None) or "status")]
+    if (br := getattr(args, "bridge_root", None)) is not None and str(br).strip():
+        sub_argv.extend(["--bridge-root", str(br)])
+    if getattr(args, "foreground", False):
+        sub_argv.append("--foreground")
+    if (iv := getattr(args, "interval", None)) is not None:
+        sub_argv.extend(["--interval", str(iv)])
+    if (to := getattr(args, "timeout", None)) is not None:
+        sub_argv.extend(["--timeout", str(to)])
+    if getattr(args, "dry_run", False):
+        sub_argv.append("--dry-run")
+    if getattr(args, "json", False):
+        sub_argv.append("--json")
+    try:
+        mod = importlib.import_module("swarm_sidecar")
+    except ImportError as exc:
+        raise BridgeError(f"swarm_sidecar module is not available: {exc}") from exc
+    if not callable(fn := getattr(mod, "cli_main", None)):
+        raise BridgeError("swarm_sidecar.cli_main is not available")
+    try:
+        return int(fn(sub_argv))
+    except BridgeError:
+        raise
+    except Exception as exc:
+        raise BridgeError(str(exc)) from exc
 
 def _flatten_csv(raw: Optional[Sequence[Any]]) -> Optional[List[str]]:
     if not raw:
