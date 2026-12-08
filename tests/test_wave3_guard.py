@@ -269,9 +269,9 @@ def test_w3_m2_footer_cached_path_cli_guidance_and_fast_slot_uds(w3_env: Dict[st
                 },
             },
         )
-        frames = srv.wait_for(2, timeout=1.5)
+        frames = srv.wait_for(3, timeout=1.5)
         time.sleep(0.05)
-        assert len(srv.frames) == 2
+        assert len(srv.frames) == 3
 
     assert res["decision"] == "allow"
     nb = res["overwrite"]["brief"]
@@ -285,7 +285,7 @@ def test_w3_m2_footer_cached_path_cli_guidance_and_fast_slot_uds(w3_env: Dict[st
         p = frm["params"]
         assert p["model"] == "4 Hydrogen"
         assert p["thinking"] == "High"
-        assert p["prefer_local_llm"] is True
+        assert p["prefer_local_llm"] is False
 
     # M1 deny reason and invoke_subagent fallback footer include warm CLI option
     deny_res = agy_guard.evaluate_hook(
@@ -562,7 +562,11 @@ def test_w3_inline_completed_bg_job_surfacing_bounded_1200(w3_env: Dict[str, Pat
 
 
 def test_w3_hot_file_predigest_uses_fast_web_model_params(w3_env: Dict[str, Path]) -> None:
-    repo, rt = w3_env["repo"], w3_env["rt"]
+    repo, rt, cdir = w3_env["repo"], w3_env["rt"], w3_env["cache"]
+    (cdir / "local_llm_health.json").write_text(
+        json.dumps({"healthy": False, "llm_url": "http://127.0.0.1:11435/v1/chat/completions", "checked_at": time.time(), "ttl_s": 120}),
+        encoding="utf-8",
+    )
     _init_git_repo(repo)
     _write_py(repo / "base.py", 10, prefix="base")
     _git(repo, "add", "base.py")
@@ -576,7 +580,7 @@ def test_w3_hot_file_predigest_uses_fast_web_model_params(w3_env: Dict[str, Path
         assert frames[0]["control"] == "bridge_digest"
         assert frames[0]["params"]["model"] == "4 Hydrogen"
         assert frames[0]["params"]["thinking"] == "High"
-        assert frames[0]["params"]["prefer_local_llm"] is True
+        assert frames[0]["params"]["prefer_local_llm"] is False
 
 
 def test_w3_stop_audit_subdir_brace_rename_and_secret_filter(w3_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,0 +1,2085 @@
+#!/usr/bin/env python3
+"""Continuous, fail-closed Out-of-Band Swarm Sidecar with P1 > P2 Opportunistic Queue."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import log_compactor
+from _bridge_util import (
+    _atomic_write_json,
+    _atomic_write_text,
+    _ensure_secure_dir,
+    _env_flag,
+    _home_dir,
+    _is_flock_held,
+    _parse_proc_stat_entry,
+    _pid_alive,
+    _run_git,
+    _utc_now_iso,
+    flock_exclusive,
+    flock_unlock,
+    load_guard_config_file,
+    load_guard_config_normalized,
+    non_interactive_subprocess_env,
+    pid_alive_exact,
+    probe_chrome_devtools_fast,
+    proc_start_ticks,
+    resolve_bridge_root,
+    resolve_max_heavy_tabs,
+    resolve_max_parallel_tabs,
+    resolve_path_safe,
+    trim_text_at_line_boundary,
+)
+
+SIDECAR_VERSION = "3.2.0"
+DEFAULT_INTERVAL_S = 5.0
+MAX_WORKTREES_SCAN = 8
+WORKTREE_DIFF_MIN_LINES = 60
+WORKTREE_COOLDOWN_S = 300.0
+RECENT_SESSION_MAX_AGE_S = 1800.0
+RECENT_COMMIT_MAX_AGE_S = 900.0
+MAX_DIFF_BYTES = 32768
+MAX_STAGED_DIFF_BYTES = 49152
+MAX_INLINE_DIFF_BYTES = 10240
+MAX_AUDIT_PROMPT_CHARS = 12000
+STAGED_DIFF_MAX_FILES = 30
+MAX_TRANSCRIPTS_SCAN = 16
+MAX_TRANSCRIPT_READ_BYTES = 524288
+MAX_STEP_OUTPUT_BYTES = 24576
+LOG_COMPRESS_MIN_BYTES = 4096
+LOG_OFFLINE_MAX_CHARS = 1500
+LOG_LOCAL_MAX_CHARS = 6000
+LOG_COMPACT_MAX_CHARS = 12000
+WEB_LOG_CONV_COOLDOWN_S = 180.0
+P1_WEB_MIN_PACE_S = 25.0
+P1_LOCAL_MIN_PACE_S = 5.0
+P2_WEB_MIN_PACE_S = 30.0
+HOT_FILE_MIN_LINES = 250
+HOT_FILE_MIN_READS = 2
+HOT_FILE_MAX_BYTES = 2097152
+ARCHIVE_MAX_ENTRIES = 60
+QUEUE_MAX_ENTRIES = 32
+QUEUE_TTL_S = 1800.0
+
+SIDECAR_SOURCES = frozenset({"swarm_sidecar_audit", "swarm_sidecar_log", "swarm_sidecar_digest"})
+_CODE_EXTS = frozenset(
+    ".py .ts .tsx .js .jsx .mjs .cjs .go .rs .cpp .cc .cxx .c .h .hpp "
+    ".java .kt .swift .sh .sql .yaml .yml .toml .json".split()
+)
+_SRC_PRIORITY_EXTS = frozenset(
+    ".py .ts .tsx .js .jsx .mjs .cjs .go .rs .cpp .cc .cxx .c .h .hpp .java .kt .swift .sh .sql".split()
+)
+_DOC_EXTS = frozenset(".md .rst .txt".split())
+_CFG_EXTS = frozenset(".toml .yaml .yml .json .ini .cfg".split())
+_SECRET_BASENAME_RE = re.compile(
+    r"(?:^\.env(?:\.|$)|\.pem$|\.key$|\.p12$|\.pfx$|\.jks$|id_rsa|id_ed25519|\.netrc$|secrets?\.|credentials?\.)",
+    re.I,
+)
+_GIT_BRACE_RENAME_RE = re.compile(r"\{([^{}]*?)\s*=>\s*([^{}]*?)\}")
+_CMD_EXIT_RE = re.compile(r"Command exited with code (-?\d+)")
+_SENSITIVE_TEST_RE = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_[^/]+$|_(?:test|spec)\.[^.]+$|\.spec\.[^.]+$", re.I)
+
+
+def _opt_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    with contextlib.suppress(TypeError, ValueError):
+        return float(val)
+    return None
+
+
+def _opt_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    with contextlib.suppress(TypeError, ValueError):
+        return int(val)
+    return None
+
+
+def _state_dir(bridge_root: Optional[Path] = None) -> Path:
+    return resolve_bridge_root(bridge_root) / "00_STATE" / "swarm_sidecar"
+
+
+def _guard_config_path() -> Path:
+    return _home_dir() / ".config" / "agy-gemini-bridge" / "guard.json"
+
+
+def _load_sidecar_config(cfg: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    env_sc = _env_flag(os.environ, "AGY_BRIDGE_SIDECAR_ENABLED")
+    if cfg is not None:
+        out = dict(cfg)
+        if "sidecar_enabled" not in out:
+            out["sidecar_enabled"] = True if env_sc is None else env_sc
+        return out
+    gp = _guard_config_path()
+    raw = load_guard_config_file(gp)
+    out = load_guard_config_normalized(gp, env=os.environ)
+    if env_sc is not None:
+        out["sidecar_enabled"] = env_sc
+    elif "sidecar_enabled" in raw and raw["sidecar_enabled"] is not None:
+        out["sidecar_enabled"] = bool(raw["sidecar_enabled"])
+    else:
+        out["sidecar_enabled"] = True
+    return out
+
+
+def _read_json_dict(path: Path) -> Optional[Dict[str, Any]]:
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict):
+                return data
+    return None
+
+
+def _default_state() -> Dict[str, Any]:
+    return {
+        "version": 1,
+        "updated_at": _utc_now_iso(),
+        "running": False,
+        "last_tick_at": None,
+        "last_p1_at": None,
+        "last_p1_local_at": None,
+        "last_p2_at": None,
+        "governor": {},
+        "counts": {"p1_audit": 0, "p1_log": 0, "p1_log_offline": 0, "p2_digest": 0, "skipped": 0},
+        "transcript_offsets": {},
+        "worktree_hashes": {},
+        "log_hashes": {},
+        "web_log_conv_ts": {},
+        "hot_reads": {},
+        "active_jobs": {},
+        "queue": [],
+    }
+
+
+def _normalize_state(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    st = _default_state()
+    if not isinstance(raw, Mapping):
+        return st
+    for key in ("updated_at", "last_tick_at", "last_p1_at", "last_p1_local_at", "last_p2_at"):
+        if key in raw:
+            st[key] = raw[key]
+    st["running"] = bool(raw.get("running", False))
+    if isinstance(raw.get("governor"), Mapping):
+        st["governor"] = dict(raw["governor"])
+    raw_counts = raw.get("counts")
+    if isinstance(raw_counts, Mapping):
+        for ck in ("p1_audit", "p1_log", "p1_log_offline", "p2_digest", "skipped"):
+            st["counts"][ck] = max(0, int(raw_counts.get(ck) or 0))
+    for dk in ("transcript_offsets", "worktree_hashes", "log_hashes", "web_log_conv_ts", "hot_reads", "active_jobs"):
+        if isinstance(raw.get(dk), Mapping):
+            st[dk] = dict(raw[dk])
+    if isinstance(raw.get("queue"), list):
+        st["queue"] = [dict(item) for item in raw["queue"] if isinstance(item, Mapping)]
+    return st
+
+
+def _load_state(bridge_root: Optional[Path] = None) -> Dict[str, Any]:
+    return _normalize_state(_read_json_dict(_state_dir(bridge_root) / "state.json"))
+
+
+def _save_state(bridge_root: Path, state: Mapping[str, Any]) -> Path:
+    sdir = _state_dir(bridge_root)
+    _ensure_secure_dir(sdir)
+    out = dict(state)
+    out["version"] = 1
+    out["updated_at"] = _utc_now_iso()
+    sp = sdir / "state.json"
+    _atomic_write_json(sp, out, mode=0o600, dir_mode=0o700, fsync=False)
+    return sp
+
+
+@contextlib.contextmanager
+def _with_lock(lock_path: Path):
+    _ensure_secure_dir(lock_path.parent)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        with contextlib.suppress(OSError):
+            os.chmod(lock_path, 0o600)
+        flock_exclusive(fd, nonblocking=False)
+        try:
+            yield
+        finally:
+            flock_unlock(fd)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _pid_is_live(pid: Any, start_ticks: Optional[str] = None) -> bool:
+    if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
+        return False
+    if not _pid_alive(pid):
+        return False
+    stat_info = _parse_proc_stat_entry(f"/proc/{pid}/stat")
+    if stat_info is not None:
+        raw_path = f"/proc/{pid}/stat"
+        with contextlib.suppress(OSError):
+            txt = Path(raw_path).read_text(encoding="utf-8", errors="replace")
+            rp = txt.rfind(")")
+            if rp >= 0:
+                rest = txt[rp + 1 :].split()
+                if rest and rest[0].strip() == "Z":
+                    return False
+    return pid_alive_exact(pid, start_ticks)
+
+
+def _check_sidecar_running(sdir: Path) -> Tuple[bool, Optional[int]]:
+    pid_meta = _read_json_dict(sdir / "sidecar.pid")
+    if pid_meta is not None:
+        pid = _opt_int(pid_meta.get("pid"))
+        ticks = str(pid_meta.get("start_ticks") or "").strip() or None
+        if pid is not None and _pid_is_live(pid, ticks):
+            return True, pid
+        return False, None
+    lock_path = sdir / "sidecar.lock"
+    if lock_path.exists() and _is_flock_held(lock_path):
+        return True, None
+    return False, None
+
+
+def _count_meta_files(dirpath: Path) -> int:
+    if not dirpath.is_dir():
+        return 0
+    cnt = 0
+    with contextlib.suppress(OSError), os.scandir(dirpath) as it:
+        for ent in it:
+            if ent.name.endswith(".meta.json") and not ent.name.startswith("."):
+                cnt += 1
+    return cnt
+
+
+def get_sidecar_status(bridge_root: Optional[Path] = None) -> Dict[str, Any]:
+    """Return fast (<2ms), read-only status of the Swarm Sidecar without launching subprocesses."""
+    b_root = resolve_bridge_root(bridge_root)
+    sdir = _state_dir(b_root)
+    running, pid = _check_sidecar_running(sdir)
+    cfg = _load_sidecar_config(None)
+    enabled = not (
+        str(cfg.get("mode") or "").strip().lower() == "off"
+        or cfg.get("autopilot", True) is False
+        or cfg.get("sidecar_enabled", True) is False
+    )
+    st = _load_state(b_root)
+    return {
+        "running": bool(running),
+        "pid": pid,
+        "enabled": bool(enabled),
+        "state_path": str(sdir / "state.json"),
+        "last_tick_at": _opt_float(st.get("last_tick_at")),
+        "governor": dict(st.get("governor") or {}),
+        "counts": dict(st.get("counts") or {"p1_audit": 0, "p1_log": 0, "p1_log_offline": 0, "p2_digest": 0, "skipped": 0}),
+        "recent_audits_count": _count_meta_files(sdir / "audits"),
+        "recent_logs_count": _count_meta_files(sdir / "logs"),
+    }
+
+
+def _is_sidecar_job(job: Mapping[str, Any]) -> bool:
+    ck = str(job.get("caller_kind") or "").strip()
+    src = str(job.get("source") or "").strip()
+    return ck == "swarm_sidecar" or src in SIDECAR_SOURCES or src.startswith("swarm_sidecar_")
+
+
+def _is_local_job(job: Mapping[str, Any]) -> bool:
+    return str(job.get("mode") or "").strip().lower() == "local-llm" or str(job.get("pool") or "").strip().lower() == "local-llm"
+
+
+def _probe_slot_locks_direct(bridge_root: Path, max_slots: int, max_heavy: int) -> Dict[str, Any]:
+    sdir = bridge_root / "00_STATE"
+    legacy = _is_flock_held(sdir / "browser_harness.lock")
+    b_dir = sdir / "browser_slots"
+    busy = [i for i in range(max_slots) if _is_flock_held(b_dir / f"slot_{i}.lock")]
+    h_busy = [i for i in range(max_heavy) if _is_flock_held(b_dir / f"heavy_{i}.lock")]
+    return {
+        "max_slots": max_slots,
+        "busy_slots": len(busy),
+        "free_slots": 0 if legacy else max(0, max_slots - len(busy)),
+        "legacy_lock_held": legacy,
+        "all_busy": legacy or len(busy) >= max_slots,
+        "max_heavy_slots": max_heavy,
+        "heavy_busy_slots": len(h_busy),
+    }
+
+
+def _try_mod(name: str) -> Any:
+    if name in sys.modules:
+        return sys.modules[name]
+    repo_dir = str(Path(__file__).resolve().parent)
+    if repo_dir not in sys.path:
+        sys.path.insert(0, repo_dir)
+    with contextlib.suppress(Exception):
+        return __import__(name)
+    return None
+
+
+def evaluate_governor(
+    bridge_root: Path,
+    cfg: Dict[str, Any],
+    *,
+    now: Optional[float] = None,
+    state: Optional[Mapping[str, Any]] = None,
+    chrome_probe: Optional[Mapping[str, Any]] = None,
+    slot_summary: Optional[Mapping[str, Any]] = None,
+    account_pool: Optional[Mapping[str, Any]] = None,
+    local_health: Optional[Tuple[bool, Mapping[str, Any]]] = None,
+    active_jobs_list: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Fail-closed anti-rate-limit governor separating Web Gemini and Local :11435 eligibility."""
+    b_root = resolve_bridge_root(bridge_root)
+    eff_cfg = _load_sidecar_config(cfg)
+    eff_now = float(now) if now is not None else time.time()
+    st = _normalize_state(state) if state is not None else _load_state(b_root)
+
+    pace_base = float(eff_cfg.get("launch_pace_seconds") or 3.0)
+    p1_pace = max(P1_WEB_MIN_PACE_S, pace_base * 5.0)
+    p1_local_pace = P1_LOCAL_MIN_PACE_S
+    p2_pace = max(P2_WEB_MIN_PACE_S, pace_base * 2.0)
+    last_p1 = _opt_float(st.get("last_p1_at"))
+    last_p1_local = _opt_float(st.get("last_p1_local_at"))
+    last_p2 = _opt_float(st.get("last_p2_at"))
+    next_p1_in_s = 0.0 if last_p1 is None else round(max(0.0, p1_pace - max(0.0, eff_now - last_p1)), 3)
+    next_p1_local_in_s = (
+        0.0 if last_p1_local is None else round(max(0.0, p1_local_pace - max(0.0, eff_now - last_p1_local)), 3)
+    )
+    next_p2_in_s = 0.0 if last_p2 is None else round(max(0.0, p2_pace - max(0.0, eff_now - last_p2)), 3)
+
+    max_tabs = resolve_max_parallel_tabs(cfg=eff_cfg, env=os.environ)
+    max_heavy = resolve_max_heavy_tabs(max_slots=max_tabs, cfg=eff_cfg, env=os.environ)
+
+    slots = slot_summary
+    if slots is None:
+        ap = _try_mod("autopilot")
+        if ap is not None and hasattr(ap, "get_browser_slot_summary"):
+            with contextlib.suppress(Exception):
+                slots = ap.get_browser_slot_summary(bridge_root=b_root, max_slots=max_tabs, max_heavy_slots=max_heavy)
+        if not isinstance(slots, Mapping):
+            slots = _probe_slot_locks_direct(b_root, max_tabs, max_heavy)
+
+    legacy_held = bool(slots.get("legacy_lock_held", False))
+    max_slots = int(slots.get("effective_max_slots") or slots.get("max_slots") or max_tabs)
+    busy_slots = max_slots if legacy_held else int(slots.get("busy_slots") or 0)
+    if legacy_held or bool(slots.get("all_busy", False)):
+        free_slots = 0
+    elif slots.get("free_slots") is not None:
+        free_slots = max(0, int(slots.get("free_slots") or 0))
+    else:
+        free_slots = max(0, max_slots - busy_slots)
+    heavy_busy = int(slots.get("heavy_busy_slots") or slots.get("heavy_busy") or 0)
+
+    jobs = active_jobs_list
+    if jobs is None:
+        ap = _try_mod("autopilot")
+        if ap is not None and hasattr(ap, "list_jobs"):
+            with contextlib.suppress(Exception):
+                jobs = ap.list_jobs(limit=50)
+        if jobs is None:
+            jobs = []
+
+    live_jobs = [j for j in jobs if isinstance(j, Mapping) and str(j.get("status") or "").lower() in ("queued", "running")]
+    sidecar_web_active = sum(1 for j in live_jobs if _is_sidecar_job(j) and not _is_local_job(j))
+    p0_bg_web = sum(1 for j in live_jobs if not _is_sidecar_job(j) and not _is_local_job(j))
+    non_sidecar_slots = max(0, busy_slots - sidecar_web_active)
+    p0_active = max(p0_bg_web, non_sidecar_slots)
+
+    def _result(web_ok: bool, web_rsn: str, loc_ok: bool, loc_rsn: str) -> Dict[str, Any]:
+        return {
+            "web_allowed": bool(web_ok),
+            "web_reason": web_rsn,
+            "local_allowed": bool(loc_ok),
+            "local_reason": loc_rsn,
+            "free_slots": int(free_slots),
+            "max_slots": int(max_slots),
+            "heavy_busy": int(heavy_busy),
+            "p0_active": int(p0_active),
+            "sidecar_active": int(sidecar_web_active),
+            "next_p1_in_s": float(next_p1_in_s),
+            "next_p1_local_in_s": float(next_p1_local_in_s),
+            "next_p2_in_s": float(next_p2_in_s),
+        }
+
+    # Global hard pauses fail-closed for both Web and Local pools.
+    if str(eff_cfg.get("mode") or "").strip().lower() == "off":
+        return _result(False, "mode_off", False, "mode_off")
+    if eff_cfg.get("autopilot", True) is False:
+        return _result(False, "autopilot_off", False, "autopilot_off")
+    if eff_cfg.get("sidecar_enabled", True) is False:
+        return _result(False, "sidecar_disabled", False, "sidecar_disabled")
+
+    # Independent Local :11435 check.
+    local_allowed = False
+    local_reason = "local_llm_unhealthy"
+    if not eff_cfg.get("local_llm_auto", True):
+        local_reason = "local_llm_auto_disabled"
+    else:
+        lh = local_health
+        if lh is None:
+            pr = _try_mod("pool_router")
+            if pr is not None and hasattr(pr, "probe_local_llm_cached"):
+                llm_url = str(eff_cfg.get("local_llm_url") or getattr(pr, "DEFAULT_LOCAL_LLM_URL", "http://127.0.0.1:11435/v1/chat/completions"))
+                ttl_s = float(eff_cfg.get("local_llm_health_ttl_s") or 180.0)
+                with contextlib.suppress(Exception):
+                    lh = pr.probe_local_llm_cached(llm_url=llm_url, ttl_s=ttl_s, allow_live_probe=False)
+        if isinstance(lh, tuple) and len(lh) >= 2:
+            if bool(lh[0]):
+                local_allowed = True
+                local_reason = "ok"
+            else:
+                info = lh[1] if isinstance(lh[1], Mapping) else {}
+                local_reason = str(info.get("reason") or "local_llm_unhealthy")
+
+    # Independent Web Gemini fail-closed check.
+    c_probe = chrome_probe
+    if c_probe is None:
+        try:
+            c_probe = probe_chrome_devtools_fast(timeout=0.10, check_cdp_port=True)
+        except Exception:
+            c_probe = {"reachable": False, "state": "probe_error"}
+    if not isinstance(c_probe, Mapping) or not bool(c_probe.get("reachable", False)):
+        c_state = str(c_probe.get("state") or "unreachable") if isinstance(c_probe, Mapping) else "unreachable"
+        return _result(False, f"chrome_{c_state}", local_allowed, local_reason)
+
+    if legacy_held:
+        return _result(False, "legacy_lock_held", local_allowed, local_reason)
+
+    # SAFETY: Strictly reserve >= 1 free slot for P0 foreground traffic at all times.
+    if free_slots < 2:
+        return _result(False, f"insufficient_free_slots:{free_slots}<2", local_allowed, local_reason)
+
+    sidecar_cap = min(2, max(1, max_tabs - 1))
+    if sidecar_web_active >= sidecar_cap:
+        return _result(False, f"sidecar_concurrency_cap:{sidecar_web_active}>={sidecar_cap}", local_allowed, local_reason)
+
+    acct_pool = account_pool
+    if acct_pool is None:
+        pr = _try_mod("pool_router")
+        if pr is not None and hasattr(pr, "get_account_pool_status"):
+            with contextlib.suppress(Exception):
+                acct_pool = pr.get_account_pool_status(b_root, cfg=eff_cfg)
+    if not isinstance(acct_pool, Mapping):
+        return _result(False, "account_pool_unavailable", local_allowed, local_reason)
+    if int(acct_pool.get("healthy_accounts") or 0) == 0:
+        return _result(False, "no_healthy_accounts", local_allowed, local_reason)
+
+    for acct in acct_pool.get("accounts") or ():
+        if not isinstance(acct, Mapping):
+            continue
+        if int(acct.get("consecutive_errors") or 0) > 0:
+            return _result(False, "account_consecutive_errors", local_allowed, local_reason)
+        if float(acct.get("cooldown_remaining_s") or 0.0) > 0.0:
+            return _result(False, "account_in_cooldown", local_allowed, local_reason)
+        if float(acct.get("auth_quarantine_remaining_s") or 0.0) > 0.0:
+            return _result(False, "account_auth_quarantined", local_allowed, local_reason)
+
+    return _result(True, "ok", local_allowed, local_reason)
+
+
+def _prune_archive_dir(adir: Path, max_entries: int = ARCHIVE_MAX_ENTRIES, *, ext: str = ".meta.json") -> None:
+    if not adir.is_dir():
+        return
+    entries: List[Tuple[float, Path]] = []
+    with contextlib.suppress(OSError), os.scandir(adir) as it:
+        for ent in it:
+            if ent.name.endswith(ext) and not ent.name.startswith("."):
+                with contextlib.suppress(OSError):
+                    entries.append((ent.stat().st_mtime, Path(ent.path)))
+    if len(entries) <= max_entries:
+        return
+    entries.sort(key=lambda item: item[0])
+    for _, old_p in entries[: len(entries) - max_entries]:
+        with contextlib.suppress(OSError):
+            old_p.unlink()
+        if ext == ".meta.json":
+            sib_md = old_p.with_name(old_p.name[: -len(ext)] + ".md")
+            with contextlib.suppress(OSError):
+                if sib_md.is_file():
+                    sib_md.unlink()
+
+
+def _extract_result_summary(job: Mapping[str, Any], max_chars: int = 800) -> str:
+    txt = str(job.get("result_text") or "").strip()
+    rpath = str(job.get("result_path") or "").strip()
+    if not txt and rpath and os.path.isfile(rpath):
+        with contextlib.suppress(OSError), open(rpath, "rb") as fh:
+            txt = fh.read(8192).decode("utf-8", errors="replace").strip()
+    if not txt:
+        txt = str(job.get("result_preview") or "").strip()
+    if not txt:
+        return ""
+    lines = txt.splitlines()
+    while lines and (not lines[0].strip() or lines[0].strip().lower() == "# result" or lines[0].strip().lower().startswith("# result:")):
+        lines.pop(0)
+    clean = "\n".join(lines).strip()
+    san = _try_mod("sanitizer")
+    if san is not None and hasattr(san, "redact_text"):
+        with contextlib.suppress(Exception):
+            clean = san.redact_text(clean)[0]
+    return trim_text_at_line_boundary(clean, max_chars).rstrip()
+
+
+def _safe_slug(raw: str, fallback: str = "item", max_len: int = 32) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", str(raw or "")).strip("_")
+    return (cleaned[:max_len] or fallback)
+
+
+def _harvest_active_jobs(
+    b_root: Path,
+    state: Dict[str, Any],
+    eff_now: float,
+    *,
+    dry_run: bool = False,
+) -> Dict[str, List[str]]:
+    harvested: Dict[str, List[str]] = {"audits": [], "logs": [], "digests": [], "errors": []}
+    active = state.get("active_jobs")
+    if not isinstance(active, dict) or not active:
+        return harvested
+    ap = _try_mod("autopilot")
+    if ap is None or not hasattr(ap, "get_job"):
+        return harvested
+    sdir = _state_dir(b_root)
+
+    for jid, meta in list(active.items()):
+        if not isinstance(meta, Mapping):
+            if not dry_run:
+                active.pop(jid, None)
+            continue
+        job = None
+        with contextlib.suppress(Exception):
+            job = ap.get_job(jid, include_result=True)
+        if job is None:
+            dispatched_at = _opt_float(meta.get("dispatched_at")) or 0.0
+            if not dry_run and (eff_now - dispatched_at) > 86400.0:
+                active.pop(jid, None)
+            continue
+        st = str(job.get("status") or "").lower()
+        if st in ("queued", "running"):
+            continue
+        if st in ("error", "cancelled", "failed", "not_found"):
+            harvested["errors"].append(jid)
+            if not dry_run:
+                active.pop(jid, None)
+            continue
+        if st != "done":
+            continue
+
+        src = str(meta.get("source") or job.get("source") or "")
+        rpath = str(job.get("result_path") or "")
+        summary = _extract_result_summary(job)
+        if not dry_run:
+            active.pop(jid, None)
+
+        if src == "swarm_sidecar_audit" or meta.get("kind") == "audit":
+            wt = str(meta.get("worktree") or job.get("project") or "")
+            dsha = str(meta.get("diff_sha") or hashlib.sha256(jid.encode("utf-8")).hexdigest())
+            slug = _safe_slug(Path(wt).name if wt else "repo", "repo")
+            rec_id = f"{slug}_{dsha[:12]}"
+            harvested["audits"].append(rec_id)
+            if not dry_run:
+                adir = sdir / "audits"
+                _ensure_secure_dir(adir)
+                _atomic_write_json(
+                    adir / f"{rec_id}.meta.json",
+                    {
+                        "id": rec_id,
+                        "job_id": jid,
+                        "worktree": wt,
+                        "git_common_dir": str(meta.get("git_common_dir") or ""),
+                        "diff_sha": dsha,
+                        "result_path": rpath,
+                        "summary": summary,
+                        "created_at": _utc_now_iso(),
+                        "created_at_ts": eff_now,
+                    },
+                    mode=0o600,
+                    dir_mode=0o700,
+                    fsync=False,
+                )
+                _prune_archive_dir(adir, ARCHIVE_MAX_ENTRIES)
+        elif src == "swarm_sidecar_log" or meta.get("kind") == "log":
+            conv_id = str(meta.get("conv_id") or "")
+            osha = str(meta.get("output_sha") or hashlib.sha256(jid.encode("utf-8")).hexdigest())
+            slug = _safe_slug(conv_id[:16] if conv_id else "worker", "worker", 16)
+            rec_id = f"{slug}_{osha[:12]}"
+            harvested["logs"].append(rec_id)
+            if not dry_run:
+                ldir = sdir / "logs"
+                _ensure_secure_dir(ldir)
+                _atomic_write_json(
+                    ldir / f"{rec_id}.meta.json",
+                    {
+                        "id": rec_id,
+                        "job_id": jid,
+                        "conv_id": conv_id,
+                        "output_sha": osha,
+                        "result_path": rpath,
+                        "summary": summary,
+                        "created_at": _utc_now_iso(),
+                        "created_at_ts": eff_now,
+                    },
+                    mode=0o600,
+                    dir_mode=0o700,
+                    fsync=False,
+                )
+                _prune_archive_dir(ldir, ARCHIVE_MAX_ENTRIES)
+        elif src == "swarm_sidecar_digest" or meta.get("kind") == "digest":
+            rel_path = str(meta.get("rel_path") or "")
+            file_sha = str(meta.get("file_sha256") or "")
+            root_cid = str(meta.get("root_cid") or "swarm_sidecar")
+            harvested["digests"].append(rel_path or jid)
+            if not dry_run and rel_path and file_sha:
+                pr = _try_mod("pool_router")
+                if pr is not None and hasattr(pr, "compute_digest_key"):
+                    dkey = pr.compute_digest_key({rel_path: file_sha}, schema_ver="v1")
+                    dp_rel = f"04_SNAPSHOTS/digests/{dkey[:16]}.md"
+                    if pr.read_file_digest(dkey, root=b_root) is None:
+                        content = str(job.get("result_text") or "").strip()
+                        if not content and rpath and os.path.isfile(rpath):
+                            with contextlib.suppress(OSError):
+                                content = Path(rpath).read_text(encoding="utf-8", errors="replace").strip()
+                        if content:
+                            pr.write_file_digest(
+                                dkey,
+                                content,
+                                meta={
+                                    "tier": "tier2_web",
+                                    "channel": str(job.get("channel") or "web-gemini"),
+                                    "source": "swarm_sidecar_digest",
+                                    "files": [rel_path],
+                                    "file_hashes": {rel_path: file_sha},
+                                    "schema_ver": "v1",
+                                },
+                                root=b_root,
+                            )
+                    if pr.read_file_digest(dkey, root=b_root) is not None:
+                        pr.update_swarm_digest_index(
+                            root_cid,
+                            [rel_path],
+                            dp_rel,
+                            root=b_root,
+                            file_hashes={rel_path: file_sha},
+                        )
+    return harvested
+
+
+def _sessions_dir() -> Path:
+    ov = str(os.environ.get("AGY_GUARD_SESSIONS_DIR") or "").strip()
+    if ov:
+        return Path(ov).expanduser().resolve()
+    return _home_dir() / ".cache" / "agy-guard" / "sessions"
+
+
+def _brain_dir() -> Path:
+    ov = str(os.environ.get("AGY_BRAIN_DIR") or "").strip()
+    if ov:
+        return Path(ov).expanduser().resolve()
+    return _home_dir() / ".gemini" / "antigravity-cli" / "brain"
+
+
+def _parse_worktree_porcelain(stdout: str) -> List[str]:
+    out: List[str] = []
+    cur_path: Optional[str] = None
+    is_bare = False
+    for raw_ln in (stdout or "").splitlines() + [""]:
+        ln = raw_ln.strip()
+        if not ln:
+            if cur_path and not is_bare:
+                out.append(cur_path)
+            cur_path, is_bare = None, False
+        elif ln.startswith("worktree "):
+            cur_path = ln[9:].strip()
+        elif ln == "bare":
+            is_bare = True
+    return out
+
+
+def _is_verified_git_worktree(cand_path: str) -> Optional[str]:
+    if not cand_path or not os.path.isdir(cand_path):
+        return None
+    real_cand = os.path.realpath(cand_path)
+    top = _run_git(real_cand, ["rev-parse", "--show-toplevel"], timeout=1.0)
+    if top.returncode != 0 or not top.stdout.strip():
+        return None
+    if os.path.realpath(top.stdout.strip()) != real_cand:
+        return None
+    return real_cand
+
+
+def _parse_active_sessions_worktrees(md_path: Path, base_dir: Path) -> List[str]:
+    if not md_path.is_file():
+        return []
+    raw = ""
+    with contextlib.suppress(OSError), open(md_path, "rb") as fh:
+        raw = fh.read(262144).decode("utf-8", errors="replace")
+    if not raw:
+        return []
+    cands: List[str] = []
+    saw_active = False
+    in_active = False
+    for raw_ln in raw.splitlines():
+        ln = raw_ln.strip()
+        low = ln.lower()
+        if low.startswith("## "):
+            if low == "## active":
+                saw_active = True
+                in_active = True
+            elif in_active:
+                break
+            continue
+        if saw_active and not in_active:
+            continue
+        if not ln.startswith("|"):
+            continue
+        if re.match(r"^\|\s*:?-{2,}", ln):
+            continue
+        tokens: List[str] = []
+        for span in re.findall(r"`([^`]+)`", ln):
+            tokens.extend(part.strip() for part in span.split("<br>") if part.strip())
+        if not tokens:
+            for cell in ln.split("|")[1:-1]:
+                tokens.extend(part.strip() for part in cell.split("<br>") if part.strip())
+        for tok in tokens:
+            if tok == "-" or ("/" not in tok and "\\" not in tok and not tok.startswith(".")):
+                continue
+            p = Path(tok)
+            if not p.is_absolute():
+                p = base_dir / p
+            if p.is_dir():
+                cands.append(str(p))
+    return cands
+
+
+def _discover_active_worktrees(eff_now: float) -> List[str]:
+    sdir = _sessions_dir()
+    seed_cwds: List[Tuple[float, str]] = []
+    if sdir.is_dir():
+        with contextlib.suppress(OSError), os.scandir(sdir) as it:
+            for ent in it:
+                if not (ent.name.endswith(".json") and not ent.name.startswith(".")):
+                    continue
+                with contextlib.suppress(OSError):
+                    st = ent.stat()
+                    if (eff_now - st.st_mtime) > RECENT_SESSION_MAX_AGE_S:
+                        continue
+                    data = _read_json_dict(Path(ent.path))
+                    if not data:
+                        continue
+                    cand = str(data.get("last_git_cwd") or data.get("last_cwd") or "").strip()
+                    if cand and os.path.isdir(cand):
+                        seed_cwds.append((st.st_mtime, cand))
+    seed_cwds.sort(key=lambda item: item[0], reverse=True)
+
+    discovered: List[str] = []
+    seen: set = set()
+    checked_roots: set = set()
+
+    def _add_verified(raw_wt: str, *, preverified: bool = False) -> bool:
+        if len(discovered) >= MAX_WORKTREES_SCAN:
+            return False
+        real_wt = os.path.realpath(raw_wt) if (preverified and os.path.isdir(raw_wt)) else _is_verified_git_worktree(raw_wt)
+        if real_wt and real_wt not in seen:
+            seen.add(real_wt)
+            discovered.append(real_wt)
+            return True
+        return False
+
+    def _scan_root_extras(root_dir: str) -> None:
+        if len(discovered) >= MAX_WORKTREES_SCAN or not os.path.isdir(root_dir):
+            return
+        real_root = os.path.realpath(root_dir)
+        if real_root in checked_roots:
+            return
+        checked_roots.add(real_root)
+        wt_sub = Path(real_root) / ".worktrees"
+        if wt_sub.is_dir():
+            sub_ents: List[Tuple[float, str]] = []
+            with contextlib.suppress(OSError), os.scandir(wt_sub) as it:
+                for ent in it:
+                    if not ent.name.startswith(".") and ent.is_dir(follow_symlinks=False):
+                        with contextlib.suppress(OSError):
+                            sub_ents.append((ent.stat().st_mtime, ent.path))
+            sub_ents.sort(key=lambda item: item[0], reverse=True)
+            for _, sub_p in sub_ents:
+                _add_verified(sub_p)
+                if len(discovered) >= MAX_WORKTREES_SCAN:
+                    return
+        as_md = Path(real_root) / "ACTIVE_SESSIONS.md"
+        for cand in _parse_active_sessions_worktrees(as_md, Path(real_root)):
+            _add_verified(cand)
+            if len(discovered) >= MAX_WORKTREES_SCAN:
+                return
+
+    for _, cwd in seed_cwds:
+        if len(discovered) >= MAX_WORKTREES_SCAN:
+            break
+        porcelain_wts: List[str] = []
+        proc = _run_git(cwd, ["worktree", "list", "--porcelain"], timeout=1.5)
+        if proc.returncode == 0 and proc.stdout:
+            porcelain_wts.extend(_parse_worktree_porcelain(proc.stdout))
+        else:
+            top = _run_git(cwd, ["rev-parse", "--show-toplevel"], timeout=1.0)
+            if top.returncode == 0 and top.stdout.strip():
+                porcelain_wts.append(top.stdout.strip())
+        for raw_wt in porcelain_wts:
+            _add_verified(raw_wt, preverified=True)
+            if len(discovered) >= MAX_WORKTREES_SCAN:
+                break
+        for root_cand in (cwd, *(porcelain_wts[:1])):
+            _scan_root_extras(root_cand)
+            if len(discovered) >= MAX_WORKTREES_SCAN:
+                break
+
+    ov_as = str(os.environ.get("AGY_ACTIVE_SESSIONS_PATH") or "").strip()
+    if ov_as and len(discovered) < MAX_WORKTREES_SCAN:
+        as_p = Path(ov_as).expanduser().resolve()
+        for cand in _parse_active_sessions_worktrees(as_p, as_p.parent):
+            _add_verified(cand)
+            if len(discovered) >= MAX_WORKTREES_SCAN:
+                break
+    return discovered
+
+
+def _parse_numstat_entries(stdout: str) -> Tuple[int, List[str]]:
+    total = 0
+    files: List[str] = []
+    for ln in (stdout or "").splitlines():
+        cols = ln.split("\t", 2)
+        if len(cols) < 3:
+            continue
+        a_s, d_s, raw_p = cols[0].strip(), cols[1].strip(), cols[2].strip().strip('"').replace("\\", "/")
+        if a_s.isdigit():
+            total += int(a_s)
+        if d_s.isdigit():
+            total += int(d_s)
+        if "{" in raw_p and "=>" in raw_p:
+            raw_p = _GIT_BRACE_RENAME_RE.sub(r"\2", raw_p)
+        elif " => " in raw_p:
+            raw_p = raw_p.split(" => ", 1)[1]
+        raw_p = re.sub(r"/+", "/", raw_p).lstrip("/")
+        if raw_p:
+            files.append(raw_p)
+    return total, list(dict.fromkeys(files))
+
+
+def _is_secret_rel_path(rel_path: str) -> bool:
+    norm = str(rel_path or "").replace("\\", "/").strip()
+    if not norm:
+        return True
+    san = _try_mod("sanitizer")
+    if san is not None and hasattr(san, "is_excluded_rel_path"):
+        with contextlib.suppress(Exception):
+            if san.is_excluded_rel_path(norm)[0]:
+                return True
+    return bool(_SECRET_BASENAME_RE.search(os.path.basename(norm)))
+
+
+def _rank_diff_file(rel_path: str) -> Tuple[int, str]:
+    norm = rel_path.replace("\\", "/").strip().lower()
+    ext = os.path.splitext(norm)[1]
+    if _SENSITIVE_TEST_RE.search(norm):
+        return (1, norm)
+    if ext in _DOC_EXTS or os.path.basename(norm).startswith(("readme", "changelog", "license")):
+        return (3, norm)
+    if ext in _SRC_PRIORITY_EXTS:
+        return (0, norm)
+    if ext in _CFG_EXTS:
+        return (2, norm)
+    return (2, norm)
+
+
+def _git_bounded_stdout(cwd: str, args: Sequence[str], max_bytes: int = MAX_DIFF_BYTES, timeout_s: float = 2.0) -> str:
+    proc = _run_git(cwd, args, timeout=timeout_s)
+    if proc.returncode != 0 or not proc.stdout:
+        return ""
+    return trim_text_at_line_boundary(proc.stdout, max_bytes, marker="\n... [diff truncated at 32KiB] ...")
+
+
+def _resolve_git_common_dir(wt_real: str) -> str:
+    proc = _run_git(wt_real, ["rev-parse", "--git-common-dir"], timeout=1.0)
+    if proc.returncode == 0 and (raw := proc.stdout.strip()):
+        p = Path(raw)
+        if not p.is_absolute():
+            p = Path(wt_real) / p
+        with contextlib.suppress(OSError):
+            return os.path.realpath(str(p))
+    return ""
+
+
+def _produce_worktree_audits(
+    state: Dict[str, Any],
+    eff_now: float,
+    *,
+    bridge_root: Optional[Path] = None,
+    dry_run: bool = False,
+) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    wt_hashes = state.get("worktree_hashes") if isinstance(state.get("worktree_hashes"), dict) else {}
+    san = _try_mod("sanitizer")
+
+    for wt_real in _discover_active_worktrees(eff_now):
+        prev = wt_hashes.get(wt_real) if isinstance(wt_hashes.get(wt_real), Mapping) else {}
+        prev_ts = _opt_float(prev.get("ts"))
+        if prev_ts is not None and 0.0 <= (eff_now - prev_ts) < WORKTREE_COOLDOWN_S:
+            continue
+
+        diff_cmd_base = ["diff", "HEAD"]
+        r_num = _run_git(wt_real, ["diff", "HEAD", "--numstat"], timeout=1.5)
+        if r_num.returncode != 0:
+            diff_cmd_base = ["diff"]
+            r_num = _run_git(wt_real, ["diff", "--numstat"], timeout=1.5)
+
+        changed, raw_files = _parse_numstat_entries(r_num.stdout if r_num.returncode == 0 else "")
+        is_post_commit = False
+        head_sha = ""
+        use_show = False
+
+        if changed < WORKTREE_DIFF_MIN_LINES:
+            r_show = _run_git(wt_real, ["show", "-s", "--format=%H %ct", "HEAD"], timeout=1.0)
+            if r_show.returncode != 0 or not r_show.stdout.strip():
+                continue
+            parts = r_show.stdout.strip().split()
+            head_sha = parts[0].strip() if parts else ""
+            commit_ts = _opt_float(parts[1]) if len(parts) >= 2 else None
+            if not head_sha or commit_ts is None or (eff_now - commit_ts) > RECENT_COMMIT_MAX_AGE_S or (eff_now - commit_ts) < -60.0:
+                continue
+            r_pc = _run_git(wt_real, ["diff", "HEAD~1", "HEAD", "--numstat"], timeout=1.5)
+            if r_pc.returncode != 0:
+                use_show = True
+                r_pc = _run_git(wt_real, ["show", "--numstat", "--format=", "HEAD"], timeout=1.5)
+            if r_pc.returncode != 0:
+                continue
+            changed, raw_files = _parse_numstat_entries(r_pc.stdout)
+            if changed < WORKTREE_DIFF_MIN_LINES:
+                continue
+            is_post_commit = True
+
+        ranked = sorted((f for f in raw_files if not _is_secret_rel_path(f)), key=_rank_diff_file)
+        existing_ranked: List[str] = []
+        for rel in ranked:
+            with contextlib.suppress(OSError, ValueError):
+                fp = resolve_path_safe(Path(wt_real) / rel, (wt_real,))
+                if fp.is_file():
+                    existing_ranked.append(rel)
+        scoped = (existing_ranked or ranked)[:12]
+        if not scoped:
+            continue
+
+        if is_post_commit:
+            dcmd = ["show", "--format=", "HEAD", "--", *scoped] if use_show else ["diff", "HEAD~1", "HEAD", "--", *scoped]
+            diff_txt = _git_bounded_stdout(wt_real, dcmd, max_bytes=MAX_STAGED_DIFF_BYTES, timeout_s=2.0)
+            diff_sha = head_sha
+        else:
+            dcmd = [*diff_cmd_base, "--", *scoped]
+            diff_txt = _git_bounded_stdout(wt_real, dcmd, max_bytes=MAX_STAGED_DIFF_BYTES, timeout_s=2.0)
+            diff_sha = hashlib.sha256(f"{r_num.stdout}\n{diff_txt}".encode("utf-8", errors="ignore")).hexdigest()
+
+        if not diff_txt.strip():
+            continue
+        if prev.get("sha") == diff_sha or diff_sha in (prev.get("seen_shas") or ()):
+            continue
+
+        safe_diff = san.redact_text(diff_txt)[0] if (san is not None and hasattr(san, "redact_text")) else diff_txt
+        safe_diff_bytes = len(safe_diff.encode("utf-8", errors="ignore"))
+        staged_note = ""
+        if safe_diff_bytes > MAX_INLINE_DIFF_BYTES:
+            slug = _safe_slug(Path(wt_real).name, "repo")
+            staged_name = f"{slug}_{diff_sha[:12]}.diff"
+            if bridge_root is not None and not dry_run:
+                staged_dir = _state_dir(bridge_root) / "staged_diffs"
+                _ensure_secure_dir(staged_dir)
+                _atomic_write_text(
+                    staged_dir / staged_name,
+                    safe_diff,
+                    mode=0o600,
+                    dir_mode=0o700,
+                    fsync=False,
+                )
+                _prune_archive_dir(staged_dir, STAGED_DIFF_MAX_FILES, ext=".diff")
+            inline_diff = trim_text_at_line_boundary(
+                safe_diff,
+                MAX_INLINE_DIFF_BYTES,
+                marker="\n... [inline diff truncated at 10KiB] ...",
+            )
+            staged_note = f"Staged full diff ({safe_diff_bytes}B): staged_diffs/{staged_name}\n"
+        else:
+            inline_diff = safe_diff
+
+        common_dir = _resolve_git_common_dir(wt_real)
+        label = f"commit {head_sha[:12]}" if is_post_commit else "uncommitted diff"
+        prompt = (
+            f"Blind-audit {label} ({changed} changed lines) for correctness regressions, "
+            f"edge cases, concurrency hazards, and missing tests.\n"
+            f"Ranked files: {', '.join(scoped[:8])}\n"
+            f"{staged_note}\n"
+            f"```diff\n{inline_diff}\n```"
+        )
+        if len(prompt) > MAX_AUDIT_PROMPT_CHARS:
+            prompt = trim_text_at_line_boundary(
+                prompt,
+                MAX_AUDIT_PROMPT_CHARS,
+                marker="\n... [prompt truncated] ...\n```",
+            )
+        items.append(
+            {
+                "priority": 1,
+                "kind": "audit",
+                "dedupe_key": f"audit:{wt_real}:{diff_sha}",
+                "worktree": wt_real,
+                "git_common_dir": common_dir,
+                "diff_sha": diff_sha,
+                "files": existing_ranked[:8],
+                "is_post_commit": is_post_commit,
+                "pass_diff": not is_post_commit,
+                "prompt": prompt,
+                "title": f"Sidecar Blind-Audit: {Path(wt_real).name}",
+                "created_at_ts": eff_now,
+            }
+        )
+    return items
+
+
+def _unquote_tool_path(raw: Any) -> str:
+    s = str(raw or "").strip()
+    for _ in range(2):
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            with contextlib.suppress(ValueError):
+                parsed = json.loads(s)
+                if isinstance(parsed, str):
+                    s = parsed.strip()
+                    continue
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _has_failing_cmd_marker(text: str) -> bool:
+    if not text:
+        return False
+    if "[FAIL (exit " in text or "Traceback (most recent call last)" in text:
+        return True
+    for m in _CMD_EXIT_RE.finditer(text):
+        with contextlib.suppress(ValueError):
+            if int(m.group(1)) != 0:
+                return True
+    return False
+
+
+def _read_step_output(conv_dir: Path, step_index: Any) -> str:
+    idx = _opt_int(step_index)
+    if idx is None or idx < 0:
+        return ""
+    steps_root = conv_dir / ".system_generated" / "steps"
+    cand = steps_root / str(idx) / "output.txt"
+    with contextlib.suppress(OSError, ValueError):
+        safe_cand = resolve_path_safe(cand, (steps_root,))
+        if safe_cand.is_file():
+            with open(safe_cand, "rb") as fh:
+                return fh.read(MAX_STEP_OUTPUT_BYTES).decode("utf-8", errors="replace")
+    return ""
+
+
+def _record_bounded_ts(ts_map: Dict[str, Any], key: str, ts_val: float, max_entries: int = 256) -> None:
+    if not key:
+        return
+    ts_map[key] = ts_val
+    if len(ts_map) > max_entries:
+        oldest = sorted(ts_map.items(), key=lambda kv: float(kv[1] or 0.0))[: len(ts_map) - max_entries]
+        for ok_k, _ in oldest:
+            ts_map.pop(ok_k, None)
+
+
+def _web_log_cooldown_ok(web_conv_ts: Mapping[str, Any], conv_id: str, eff_now: float) -> bool:
+    if not conv_id:
+        return True
+    last_ts = _opt_float(web_conv_ts.get(conv_id))
+    if last_ts is None:
+        return True
+    delta = eff_now - last_ts
+    return delta >= WEB_LOG_CONV_COOLDOWN_S or delta < 0.0
+
+
+def _archive_offline_log(
+    b_root: Optional[Path],
+    state: Dict[str, Any],
+    *,
+    conv_id: str,
+    osha: str,
+    summary: str,
+    framework: str,
+    orig_chars: int,
+    comp_chars: int,
+    eff_now: float,
+    dry_run: bool,
+) -> str:
+    slug = _safe_slug(conv_id[:16] if conv_id else "worker", "worker", 16)
+    rec_id = f"{slug}_{osha[:12]}"
+    if dry_run or b_root is None:
+        return rec_id
+
+    ldir = _state_dir(b_root) / "logs"
+    _ensure_secure_dir(ldir)
+    md_path = ldir / f"{rec_id}.md"
+    md_body = (
+        "# Offline Compacted Log Summary\n\n"
+        f"- Framework: {framework}\n"
+        f"- Conversation: {conv_id}\n"
+        f"- Original chars: {orig_chars}\n"
+        f"- Compacted chars: {comp_chars}\n\n"
+        f"```text\n{summary}\n```\n"
+    )
+    _atomic_write_text(md_path, md_body, mode=0o600, dir_mode=0o700, fsync=False)
+    _atomic_write_json(
+        ldir / f"{rec_id}.meta.json",
+        {
+            "id": rec_id,
+            "job_id": "offline-compact",
+            "conv_id": conv_id,
+            "output_sha": osha,
+            "result_path": str(md_path),
+            "summary": trim_text_at_line_boundary(summary, 800).rstrip(),
+            "framework": framework,
+            "compacted_offline": True,
+            "created_at": _utc_now_iso(),
+            "created_at_ts": eff_now,
+        },
+        mode=0o600,
+        dir_mode=0o700,
+        fsync=False,
+    )
+    _prune_archive_dir(ldir, ARCHIVE_MAX_ENTRIES)
+    lh_map = state.setdefault("log_hashes", {})
+    _record_bounded_ts(lh_map, osha, eff_now, max_entries=256)
+    counts = state.setdefault("counts", {})
+    counts["p1_log_offline"] = int(counts.get("p1_log_offline") or 0) + 1
+    return rec_id
+
+
+def _scan_transcripts(
+    state: Dict[str, Any],
+    eff_now: float,
+    *,
+    dry_run: bool = False,
+    bridge_root: Optional[Path] = None,
+    gov: Optional[Mapping[str, Any]] = None,
+    offline_out: Optional[List[str]] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    bdir = _brain_dir()
+    if not bdir.is_dir():
+        return [], {}
+    cands: List[Tuple[float, str, Path, os.stat_result]] = []
+    with contextlib.suppress(OSError), os.scandir(bdir) as it:
+        for ent in it:
+            if not ent.is_dir(follow_symlinks=False):
+                continue
+            tpath = Path(ent.path) / ".system_generated" / "logs" / "transcript.jsonl"
+            with contextlib.suppress(OSError):
+                st = os.stat(tpath)
+                if (eff_now - st.st_mtime) <= RECENT_SESSION_MAX_AGE_S:
+                    cands.append((st.st_mtime, ent.name, tpath, st))
+    cands.sort(key=lambda item: item[0], reverse=True)
+    cands = cands[:MAX_TRANSCRIPTS_SCAN]
+
+    offsets = state.get("transcript_offsets") if isinstance(state.get("transcript_offsets"), dict) else {}
+    log_hashes = state.get("log_hashes") if isinstance(state.get("log_hashes"), dict) else {}
+    hot_reads = state.get("hot_reads") if isinstance(state.get("hot_reads"), dict) else {}
+    san = _try_mod("sanitizer")
+
+    new_offsets: Dict[str, Any] = dict(offsets)
+    new_hot_reads: Dict[str, Any] = {k: dict(v) if isinstance(v, Mapping) else {"count": int(v or 0)} for k, v in hot_reads.items()}
+    log_items: List[Dict[str, Any]] = []
+    seen_log_shas: set = set(log_hashes.keys())
+
+    for _, conv_id, tpath, fst in cands:
+        conv_dir = tpath.parent.parent.parent
+        prev = new_offsets.get(conv_id) if isinstance(new_offsets.get(conv_id), Mapping) else {}
+        prev_ino = _opt_int(prev.get("inode"))
+        prev_off = _opt_int(prev.get("offset")) or 0
+        if prev_ino == int(fst.st_ino) and fst.st_size >= prev_off:
+            start_off = prev_off
+            has_swarm_tool = bool(prev.get("has_swarm_tool", False))
+            has_worker_hdr = bool(prev.get("has_worker_hdr", False))
+        else:
+            start_off = 0
+            has_swarm_tool = False
+            has_worker_hdr = False
+
+        if fst.st_size <= start_off:
+            new_offsets[conv_id] = {
+                "inode": int(fst.st_ino),
+                "offset": int(start_off),
+                "has_swarm_tool": has_swarm_tool,
+                "has_worker_hdr": has_worker_hdr,
+                "updated_at": eff_now,
+            }
+            continue
+
+        chunk = b""
+        with contextlib.suppress(OSError), open(tpath, "rb") as fh:
+            fh.seek(start_off)
+            chunk = fh.read(MAX_TRANSCRIPT_READ_BYTES)
+        if not chunk:
+            continue
+        last_nl = chunk.rfind(b"\n")
+        if last_nl >= 0:
+            consumed = last_nl + 1
+            raw_slice = chunk[:consumed]
+        elif len(chunk) >= MAX_TRANSCRIPT_READ_BYTES:
+            consumed = len(chunk)
+            raw_slice = chunk
+        else:
+            consumed = 0
+            raw_slice = b""
+
+        new_off = start_off + consumed
+        records: List[Dict[str, Any]] = []
+        for ln in raw_slice.decode("utf-8", errors="replace").splitlines():
+            s_ln = ln.strip()
+            if not s_ln:
+                continue
+            with contextlib.suppress(ValueError):
+                obj = json.loads(s_ln)
+                if isinstance(obj, dict):
+                    records.append(obj)
+
+        pending_logs: List[Tuple[str, str]] = []
+        for rec in records:
+            rtype = str(rec.get("type") or "")
+            content = str(rec.get("content") or "")
+            if "<swarm_worker>" in content or "one agent in a swarm" in content or "Your assignment (recorded on the board" in content:
+                has_worker_hdr = True
+
+            if rtype == "PLANNER_RESPONSE" and isinstance(rec.get("tool_calls"), list):
+                for tc in rec["tool_calls"]:
+                    if not isinstance(tc, Mapping):
+                        continue
+                    tname = str(tc.get("name") or "")
+                    if tname == "swarm":
+                        has_swarm_tool = True
+                    elif tname == "read_file":
+                        args = tc.get("args") if isinstance(tc.get("args"), Mapping) else {}
+                        raw_p = args.get("Path") if "Path" in args else args.get("path")
+                        clean_p = _unquote_tool_path(raw_p)
+                        if clean_p:
+                            ent_hr = new_hot_reads.get(clean_p) if isinstance(new_hot_reads.get(clean_p), dict) else {"count": 0}
+                            ent_hr["count"] = int(ent_hr.get("count") or 0) + 1
+                            ent_hr["last_seen_at"] = eff_now
+                            ent_hr["conv_id"] = conv_id
+                            new_hot_reads[clean_p] = ent_hr
+
+            step_out = ""
+            if rec.get("truncated_fields") or rec.get("step_index") is not None:
+                step_out = _read_step_output(conv_dir, rec.get("step_index"))
+            log_text = step_out if step_out else content
+            if (_has_failing_cmd_marker(content) or _has_failing_cmd_marker(step_out)) and len(log_text.encode("utf-8", errors="replace")) > LOG_COMPRESS_MIN_BYTES:
+                pending_logs.append((log_text, conv_id))
+
+        is_coordinator = has_swarm_tool and not has_worker_hdr
+        web_conv_ts = state.get("web_log_conv_ts") if isinstance(state.get("web_log_conv_ts"), Mapping) else {}
+        queued_web_cids: set = {
+            str(it.get("conv_id") or "")
+            for it in (state.get("queue") or ())
+            if isinstance(it, Mapping) and it.get("kind") == "log" and not it.get("prefer_local")
+        }
+        if not is_coordinator:
+            for log_text, cid in pending_logs:
+                osha = hashlib.sha256(log_text.encode("utf-8", errors="replace")).hexdigest()
+                if osha in seen_log_shas:
+                    continue
+                seen_log_shas.add(osha)
+                safe_log = san.redact_text(log_text)[0] if (san is not None and hasattr(san, "redact_text")) else log_text
+                comp = log_compactor.compact_command_output(safe_log, exit_code=1, max_chars=LOG_COMPACT_MAX_CHARS)
+                comp_summary = str(comp.get("summary") or "")
+                comp_chars = int(comp.get("compacted_chars") or len(comp_summary))
+                comp_fw = str(comp.get("framework") or "generic")
+                orig_chars = int(comp.get("original_chars") or len(safe_log))
+
+                route_local = LOG_OFFLINE_MAX_CHARS < comp_chars <= LOG_LOCAL_MAX_CHARS
+                route_web = comp_chars > LOG_LOCAL_MAX_CHARS
+                local_ok = True if gov is None else bool(gov.get("local_allowed"))
+                web_ok = True if gov is None else bool(gov.get("web_allowed"))
+
+                if route_local and local_ok:
+                    log_items.append(
+                        {
+                            "priority": 1,
+                            "kind": "log",
+                            "dedupe_key": f"log:{osha}",
+                            "conv_id": cid,
+                            "output_sha": osha,
+                            "log_chars": comp_chars,
+                            "framework": comp_fw,
+                            "prefer_local": True,
+                            "local_only": True,
+                            "prompt": (
+                                f"Compress this failing {comp_fw} command log ({comp_chars} chars, compacted from {orig_chars}) "
+                                f"into root cause, failing file/line symbols, and minimal fix hypothesis.\n\n"
+                                f"```text\n{comp_summary}\n```"
+                            ),
+                            "title": f"Sidecar Log Compress: {cid[:12]}",
+                            "created_at_ts": eff_now,
+                        }
+                    )
+                elif route_web and web_ok and cid not in queued_web_cids and _web_log_cooldown_ok(web_conv_ts, cid, eff_now):
+                    queued_web_cids.add(cid)
+                    web_excerpt = (
+                        trim_text_at_line_boundary(comp_summary, 10000)
+                        if len(comp_summary) > 10000
+                        else comp_summary
+                    )
+                    log_items.append(
+                        {
+                            "priority": 1,
+                            "kind": "log",
+                            "dedupe_key": f"log:{osha}",
+                            "conv_id": cid,
+                            "output_sha": osha,
+                            "log_chars": len(web_excerpt),
+                            "framework": comp_fw,
+                            "prefer_local": False,
+                            "local_only": False,
+                            "prompt": (
+                                f"Compress this massive failing {comp_fw} log ({len(web_excerpt)} chars, compacted from {orig_chars}) "
+                                f"into root cause, failing file/line symbols, and minimal fix hypothesis.\n\n"
+                                f"```text\n{web_excerpt}\n```"
+                            ),
+                            "title": f"Sidecar Log Compress: {cid[:12]}",
+                            "created_at_ts": eff_now,
+                        }
+                    )
+                else:
+                    rec_id = _archive_offline_log(
+                        bridge_root,
+                        state,
+                        conv_id=cid,
+                        osha=osha,
+                        summary=comp_summary,
+                        framework=comp_fw,
+                        orig_chars=orig_chars,
+                        comp_chars=comp_chars,
+                        eff_now=eff_now,
+                        dry_run=dry_run,
+                    )
+                    if offline_out is not None:
+                        offline_out.append(rec_id)
+
+        new_offsets[conv_id] = {
+            "inode": int(fst.st_ino),
+            "offset": int(new_off),
+            "has_swarm_tool": has_swarm_tool,
+            "has_worker_hdr": has_worker_hdr,
+            "updated_at": eff_now,
+        }
+
+    if not dry_run:
+        if len(new_offsets) > 128:
+            sorted_o = sorted(new_offsets.items(), key=lambda kv: float((kv[1] or {}).get("updated_at") or 0.0), reverse=True)[:128]
+            state["transcript_offsets"] = dict(sorted_o)
+        else:
+            state["transcript_offsets"] = new_offsets
+        if len(new_hot_reads) > 256:
+            sorted_h = sorted(new_hot_reads.items(), key=lambda kv: (int((kv[1] or {}).get("count") or 0), float((kv[1] or {}).get("last_seen_at") or 0.0)), reverse=True)[:256]
+            state["hot_reads"] = dict(sorted_h)
+        else:
+            state["hot_reads"] = new_hot_reads
+
+    return log_items, new_hot_reads
+
+
+def _find_git_root_for_file(file_path: Path) -> Optional[Path]:
+    cur = file_path.parent
+    for _ in range(12):
+        if (cur / ".git").exists():
+            return cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def _is_digest_cached_on_disk(b_root: Path, rel_path: str, file_sha: str) -> bool:
+    pr = _try_mod("pool_router")
+    want_sha = file_sha.strip().lower()
+    base_rel = os.path.basename(rel_path)
+    if pr is not None and hasattr(pr, "compute_digest_key") and hasattr(pr, "read_file_digest"):
+        for cand_rel in (rel_path, base_rel):
+            if not cand_rel:
+                continue
+            dkey = pr.compute_digest_key({cand_rel: want_sha}, schema_ver="v1")
+            if pr.read_file_digest(dkey, root=b_root) is not None:
+                return True
+    sdir = b_root / "00_STATE" / "swarm_digests"
+    if not sdir.is_dir():
+        return False
+    idx_files: List[Tuple[float, Path]] = []
+    with contextlib.suppress(OSError), os.scandir(sdir) as it:
+        for ent in it:
+            if ent.name.endswith(".json") and not ent.name.startswith("."):
+                with contextlib.suppress(OSError):
+                    idx_files.append((ent.stat().st_mtime, Path(ent.path)))
+    for _, ip in sorted(idx_files, key=lambda item: item[0], reverse=True)[:16]:
+        data = _read_json_dict(ip)
+        if not data:
+            continue
+        fmap = data.get("files") if isinstance(data.get("files"), Mapping) else data
+        if isinstance(fmap, Mapping):
+            for ck in (rel_path, base_rel):
+                ent = fmap.get(ck)
+                if isinstance(ent, Mapping):
+                    rsha = str(ent.get("file_sha256") or ent.get("sha256") or "").strip().lower()
+                    dp = str(ent.get("digest_rel_path") or "").strip()
+                    if rsha == want_sha and dp and (b_root / dp).is_file():
+                        return True
+    return False
+
+
+def _produce_hot_digests(
+    b_root: Path,
+    hot_reads: Mapping[str, Any],
+    eff_now: float,
+) -> List[Dict[str, Any]]:
+    cands: List[Tuple[int, int, str, str, str, str, str]] = []
+    for raw_p, meta in hot_reads.items():
+        cnt = int((meta.get("count") if isinstance(meta, Mapping) else meta) or 0)
+        if cnt < HOT_FILE_MIN_READS:
+            continue
+        p = Path(str(raw_p))
+        if not p.is_file():
+            continue
+        if p.suffix.lower() not in _CODE_EXTS:
+            continue
+        with contextlib.suppress(OSError):
+            real_p = Path(os.path.realpath(str(p)))
+            sz = int(real_p.stat().st_size)
+            if sz <= 0 or sz > HOT_FILE_MAX_BYTES:
+                continue
+            raw_bytes = real_p.read_bytes()
+            if b"\x00" in raw_bytes[:8192]:
+                continue
+            lc = raw_bytes.count(b"\n") + (0 if raw_bytes.endswith(b"\n") else 1)
+            if lc <= HOT_FILE_MIN_LINES:
+                continue
+            g_root = _find_git_root_for_file(real_p)
+            if g_root is not None:
+                rel = real_p.relative_to(Path(os.path.realpath(str(g_root)))).as_posix()
+                proj = os.path.realpath(str(g_root))
+            else:
+                rel = real_p.name
+                proj = str(real_p.parent)
+            if _is_secret_rel_path(rel):
+                continue
+            fsha = hashlib.sha256(raw_bytes).hexdigest()
+            if _is_digest_cached_on_disk(b_root, rel, fsha):
+                continue
+            root_cid = str(meta.get("conv_id") or "swarm_sidecar") if isinstance(meta, Mapping) else "swarm_sidecar"
+            cands.append((cnt, sz, str(real_p), rel, proj, fsha, root_cid))
+
+    cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    items: List[Dict[str, Any]] = []
+    for cnt, _, real_p, rel, proj, fsha, root_cid in cands[:8]:
+        items.append(
+            {
+                "priority": 2,
+                "kind": "digest",
+                "dedupe_key": f"digest:{rel}:{fsha}",
+                "project": proj,
+                "rel_path": rel,
+                "full_path": real_p,
+                "file_sha256": fsha,
+                "root_cid": root_cid,
+                "read_count": cnt,
+                "files": [rel],
+                "prompt": "Produce a concise <=2.5KB structural file digest (public symbols + line spans, invariants, cross-module calls, traps).",
+                "title": f"Sidecar Digest: {Path(rel).name}",
+                "created_at_ts": eff_now,
+            }
+        )
+    return items
+
+
+def _is_missing_audit_project(item: Mapping[str, Any]) -> bool:
+    if str(item.get("kind") or "") != "audit":
+        return False
+    project = str(item.get("worktree") or item.get("project") or "").strip()
+    return not project or not os.path.isdir(project)
+
+
+def _dispatch_sidecar_job(
+    b_root: Path,
+    item: Mapping[str, Any],
+    cfg: Mapping[str, Any],
+    *,
+    use_local: bool,
+) -> Dict[str, Any]:
+    """Dispatch a single sidecar job with strict Zero Cold-Storm invariants."""
+    os.environ.pop("AGY_BRIDGE_COLD", None)
+    if _is_missing_audit_project(item):
+        return {"dispatched": False, "dropped": True, "reason": "deleted_worktree"}
+    ap = _try_mod("autopilot")
+    if ap is None or not hasattr(ap, "spawn_background_job"):
+        return {"dispatched": False, "reason": "autopilot_unavailable"}
+
+    kind = str(item.get("kind") or "")
+    if kind == "audit":
+        source, task_type = "swarm_sidecar_audit", "blind-audit"
+    elif kind == "log":
+        source, task_type = "swarm_sidecar_log", "research"
+    else:
+        source, task_type = "swarm_sidecar_digest", "digest"
+
+    if use_local:
+        mode = "local-llm"
+        model = str(cfg.get("local_llm_model") or "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M")
+        thinking = "Low"
+    else:
+        mode = "auto"
+        model = "4 Hydrogen"
+        thinking = "High"
+
+    return ap.spawn_background_job(
+        prompt=str(item.get("prompt") or ""),
+        title=str(item.get("title") or "Swarm Sidecar Task"),
+        task_type=task_type,
+        model=model,
+        thinking=thinking,
+        mode=mode,
+        project=item.get("worktree") or item.get("project"),
+        files=list(item.get("files") or ()) or None,
+        diff=bool(item.get("pass_diff", False)),
+        source=source,
+        bridge_root=str(b_root),
+        reuse_existing=True,
+        no_launch=True,
+        compact=True,
+        caller_kind="swarm_sidecar",
+    )
+
+
+def _merge_queue(
+    existing_queue: Sequence[Mapping[str, Any]],
+    new_items: Sequence[Mapping[str, Any]],
+    active_jobs: Mapping[str, Any],
+    eff_now: float,
+) -> List[Dict[str, Any]]:
+    active_dedupes = {
+        str(v.get("dedupe_key"))
+        for v in active_jobs.values()
+        if isinstance(v, Mapping) and v.get("dedupe_key")
+    }
+    merged: List[Dict[str, Any]] = []
+    seen: set = set()
+    for src in (existing_queue, new_items):
+        for raw in src:
+            if not isinstance(raw, Mapping):
+                continue
+            dk = str(raw.get("dedupe_key") or "")
+            if not dk or dk in seen or dk in active_dedupes:
+                continue
+            cts = _opt_float(raw.get("created_at_ts")) or eff_now
+            if (eff_now - cts) > QUEUE_TTL_S:
+                continue
+            seen.add(dk)
+            merged.append(dict(raw))
+    merged.sort(key=lambda it: (int(it.get("priority") or 9), float(it.get("created_at_ts") or 0.0)))
+    return merged[:QUEUE_MAX_ENTRIES]
+
+
+def _can_dispatch_item(
+    item: Mapping[str, Any],
+    gov: Mapping[str, Any],
+    *,
+    p1_inflight: int,
+    p1_queued: int,
+    web_log_conv_ts: Optional[Mapping[str, Any]] = None,
+    eff_now: Optional[float] = None,
+) -> Tuple[bool, bool, str]:
+    """Return (allowed, use_local, reason) for a queued sidecar item."""
+    prio = int(item.get("priority") or 2)
+    kind = str(item.get("kind") or "")
+    if prio == 1:
+        if kind == "log" and bool(item.get("prefer_local")):
+            if gov.get("local_allowed"):
+                if float(gov.get("next_p1_local_in_s") or 0.0) > 0.0:
+                    return False, False, "p1_local_pacing"
+                return True, True, "local_allowed"
+            if bool(item.get("local_only")):
+                return False, False, str(gov.get("local_reason") or "local_llm_unhealthy")
+        if kind == "log" and web_log_conv_ts is not None and eff_now is not None:
+            cid = str(item.get("conv_id") or "")
+            if not _web_log_cooldown_ok(web_log_conv_ts, cid, eff_now):
+                return False, False, "web_log_conv_cooldown"
+        if not gov.get("web_allowed"):
+            return False, False, str(gov.get("web_reason") or "web_paused")
+        if float(gov.get("next_p1_in_s") or 0.0) > 0.0:
+            return False, False, "p1_pacing"
+        return True, False, "web_allowed"
+
+    # P2 runs strictly when idle: web_allowed & p0_active == 0 & p1_inflight == 0 & p1_queued == 0.
+    if not gov.get("web_allowed"):
+        return False, False, str(gov.get("web_reason") or "web_paused")
+    if int(gov.get("p0_active") or 0) > 0:
+        return False, False, "p0_active"
+    if p1_inflight > 0 or p1_queued > 0:
+        return False, False, "p1_preempts_p2"
+    if float(gov.get("next_p2_in_s") or 0.0) > 0.0:
+        return False, False, "p2_pacing"
+    return True, False, "web_allowed"
+
+
+def _run_once_unlocked(
+    b_root: Path,
+    eff_cfg: Dict[str, Any],
+    *,
+    dry_run: bool,
+    eff_now: float,
+) -> Dict[str, Any]:
+    os.environ.pop("AGY_BRIDGE_COLD", None)
+    state = _load_state(b_root)
+
+    harvested = _harvest_active_jobs(b_root, state, eff_now, dry_run=dry_run)
+    gov = evaluate_governor(b_root, eff_cfg, now=eff_now, state=state)
+
+    p1_audits = _produce_worktree_audits(state, eff_now, bridge_root=b_root, dry_run=dry_run)
+    offline_logs: List[str] = []
+    p1_logs, hot_reads_snap = _scan_transcripts(
+        state,
+        eff_now,
+        dry_run=dry_run,
+        bridge_root=b_root,
+        gov=gov,
+        offline_out=offline_logs,
+    )
+    p2_digests = _produce_hot_digests(b_root, hot_reads_snap, eff_now)
+
+    active_jobs = state.get("active_jobs") if isinstance(state.get("active_jobs"), dict) else {}
+    queue = _merge_queue(state.get("queue") or (), [*p1_audits, *p1_logs, *p2_digests], active_jobs, eff_now)
+
+    p1_inflight = sum(
+        1
+        for v in active_jobs.values()
+        if isinstance(v, Mapping) and str(v.get("kind") or "") in ("audit", "log")
+    )
+    p1_queued = sum(1 for it in queue if int(it.get("priority") or 2) == 1)
+    p2_queued = sum(1 for it in queue if int(it.get("priority") or 2) == 2)
+
+    dispatched_info: Optional[Dict[str, Any]] = None
+    skipped_reason: Optional[str] = None
+
+    chosen_idx: Optional[int] = None
+    chosen_local = False
+    first_block_reason: Optional[str] = None
+    web_conv_ts = state.get("web_log_conv_ts") if isinstance(state.get("web_log_conv_ts"), Mapping) else {}
+    for idx, item in enumerate(queue):
+        ok, use_local, rsn = _can_dispatch_item(
+            item,
+            gov,
+            p1_inflight=p1_inflight,
+            p1_queued=p1_queued,
+            web_log_conv_ts=web_conv_ts,
+            eff_now=eff_now,
+        )
+        if ok:
+            chosen_idx = idx
+            chosen_local = use_local
+            break
+        if first_block_reason is None:
+            first_block_reason = rsn
+
+    if chosen_idx is not None:
+        item = queue[chosen_idx]
+        if dry_run:
+            if _is_missing_audit_project(item):
+                skipped_reason = "deleted_worktree"
+            else:
+                dispatched_info = {
+                    "dry_run": True,
+                    "priority": f"P{int(item.get('priority') or 2)}",
+                    "kind": item.get("kind"),
+                    "mode": "local-llm" if chosen_local else "auto",
+                    "model": str(eff_cfg.get("local_llm_model") or "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M") if chosen_local else "4 Hydrogen",
+                    "thinking": "Low" if chosen_local else "High",
+                    "source": (
+                        "swarm_sidecar_audit"
+                        if item.get("kind") == "audit"
+                        else ("swarm_sidecar_log" if item.get("kind") == "log" else "swarm_sidecar_digest")
+                    ),
+                }
+        else:
+            res = _dispatch_sidecar_job(b_root, item, eff_cfg, use_local=chosen_local)
+            if res.get("dispatched"):
+                queue.pop(chosen_idx)
+                jid = str(res.get("job_id") or "")
+                kind = str(item.get("kind") or "")
+                if jid:
+                    active_jobs[jid] = {
+                        "job_id": jid,
+                        "kind": kind,
+                        "source": res.get("source"),
+                        "dedupe_key": item.get("dedupe_key"),
+                        "worktree": item.get("worktree", ""),
+                        "git_common_dir": item.get("git_common_dir", ""),
+                        "diff_sha": item.get("diff_sha", ""),
+                        "conv_id": item.get("conv_id", ""),
+                        "output_sha": item.get("output_sha", ""),
+                        "rel_path": item.get("rel_path", ""),
+                        "file_sha256": item.get("file_sha256", ""),
+                        "root_cid": item.get("root_cid", ""),
+                        "dispatched_at": eff_now,
+                    }
+                if kind == "audit":
+                    state["counts"]["p1_audit"] = int(state["counts"].get("p1_audit") or 0) + 1
+                    wt = str(item.get("worktree") or "")
+                    dsha = str(item.get("diff_sha") or "")
+                    if wt and dsha:
+                        wt_map = state.setdefault("worktree_hashes", {})
+                        prev_ent = wt_map.get(wt) if isinstance(wt_map.get(wt), Mapping) else {}
+                        seen_shas = list(prev_ent.get("seen_shas") or [])
+                        if dsha not in seen_shas:
+                            seen_shas.append(dsha)
+                        wt_map[wt] = {"sha": dsha, "ts": eff_now, "seen_shas": seen_shas[-16:]}
+                        if len(wt_map) > 64:
+                            oldest = sorted(wt_map.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0.0))[: len(wt_map) - 64]
+                            for ok_wt, _ in oldest:
+                                wt_map.pop(ok_wt, None)
+                    state["last_p1_at"] = eff_now
+                elif kind == "log":
+                    state["counts"]["p1_log"] = int(state["counts"].get("p1_log") or 0) + 1
+                    osha = str(item.get("output_sha") or "")
+                    if osha:
+                        _record_bounded_ts(state.setdefault("log_hashes", {}), osha, eff_now, max_entries=256)
+                    if chosen_local:
+                        state["last_p1_local_at"] = eff_now
+                    else:
+                        state["last_p1_at"] = eff_now
+                        cid = str(item.get("conv_id") or "")
+                        if cid:
+                            _record_bounded_ts(
+                                state.setdefault("web_log_conv_ts", {}),
+                                cid,
+                                eff_now,
+                                max_entries=128,
+                            )
+                else:
+                    state["counts"]["p2_digest"] = int(state["counts"].get("p2_digest") or 0) + 1
+                    state["last_p2_at"] = eff_now
+
+                dispatched_info = {
+                    "priority": f"P{int(item.get('priority') or 2)}",
+                    "kind": kind,
+                    "job_id": jid,
+                    "mode": res.get("mode"),
+                    "model": res.get("model"),
+                    "thinking": res.get("thinking"),
+                    "source": res.get("source"),
+                    "deduplicated": bool(res.get("deduplicated", False)),
+                }
+            else:
+                if res.get("dropped"):
+                    queue.pop(chosen_idx)
+                skipped_reason = str(res.get("reason") or "dispatch_failed")
+                state["counts"]["skipped"] = int(state["counts"].get("skipped") or 0) + 1
+    else:
+        skipped_reason = first_block_reason or "queue_empty"
+        if not dry_run and queue:
+            state["counts"]["skipped"] = int(state["counts"].get("skipped") or 0) + 1
+
+    state_path = _state_dir(b_root) / "state.json"
+    if not dry_run:
+        state["last_tick_at"] = eff_now
+        state["governor"] = gov
+        state["queue"] = queue
+        running_flag, _ = _check_sidecar_running(_state_dir(b_root))
+        state["running"] = bool(running_flag)
+        state_path = _save_state(b_root, state)
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "tick_at": eff_now,
+        "bridge_root": str(b_root),
+        "state_path": str(state_path),
+        "governor": gov,
+        "harvested": harvested,
+        "produced": {
+            "p1_audit": len(p1_audits),
+            "p1_log": len(p1_logs),
+            "p1_log_offline": len(offline_logs),
+            "p2_digest": len(p2_digests),
+        },
+        "queue_len": len(queue),
+        "p1_queued": sum(1 for it in queue if int(it.get("priority") or 2) == 1),
+        "p2_queued": sum(1 for it in queue if int(it.get("priority") or 2) == 2),
+        "dispatched": dispatched_info,
+        "skipped_reason": skipped_reason,
+        "counts": dict(state["counts"]),
+    }
+
+
+def run_once(
+    bridge_root: Optional[Path] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    dry_run: bool = False,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Run one sidecar tick: harvest + 3 producers + at most 1 strict P1 > P2 dispatch."""
+    b_root = resolve_bridge_root(bridge_root)
+    eff_cfg = _load_sidecar_config(cfg)
+    eff_now = float(now) if now is not None else time.time()
+    if dry_run:
+        return _run_once_unlocked(b_root, eff_cfg, dry_run=True, eff_now=eff_now)
+    with _with_lock(_state_dir(b_root) / ".tick.lock"):
+        return _run_once_unlocked(b_root, eff_cfg, dry_run=False, eff_now=eff_now)
+
+
+def sidecar_start(
+    bridge_root: Optional[Path] = None,
+    *,
+    foreground: bool = False,
+    interval_s: float = DEFAULT_INTERVAL_S,
+) -> Dict[str, Any]:
+    """Start single-instance Swarm Sidecar via flock + PID metadata."""
+    b_root = resolve_bridge_root(bridge_root)
+    sdir = _state_dir(b_root)
+    _ensure_secure_dir(sdir)
+    lock_path = sdir / "sidecar.lock"
+    pid_path = sdir / "sidecar.pid"
+    eff_interval = max(0.05, float(interval_s or DEFAULT_INTERVAL_S))
+
+    running, existing_pid = _check_sidecar_running(sdir)
+    if running:
+        return {"ok": True, "already_running": True, "pid": existing_pid, "state_path": str(sdir / "state.json")}
+
+    if not foreground:
+        cmd = [
+            sys.executable,
+            "-B",
+            "-m",
+            "swarm_sidecar",
+            "start",
+            "--foreground",
+            "--interval",
+            str(eff_interval),
+            "--bridge-root",
+            str(b_root),
+        ]
+        child_env = non_interactive_subprocess_env(os.environ)
+        child_env["AGY_BRIDGE_NO_LAUNCH"] = "1"
+        child_env["AGY_DISABLE_BRIDGE_GUARD_HOOK"] = "1"
+        child_env["AGY_BRIDGE_ROOT"] = str(b_root)
+        child_env.pop("AGY_BRIDGE_COLD", None)
+        repo_dir = str(Path(__file__).resolve().parent)
+        old_pp = child_env.get("PYTHONPATH", "")
+        child_env["PYTHONPATH"] = f"{repo_dir}{os.pathsep}{old_pp}" if old_pp else repo_dir
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=repo_dir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            env=child_env,
+        )
+        dl = time.monotonic() + 2.0
+        while time.monotonic() < dl:
+            if proc.poll() is not None:
+                now_run, cur_pid = _check_sidecar_running(sdir)
+                if now_run:
+                    return {"ok": True, "already_running": True, "pid": cur_pid, "state_path": str(sdir / "state.json")}
+                return {"ok": False, "already_running": False, "error": f"sidecar exited early (code={proc.returncode})"}
+            pm = _read_json_dict(pid_path)
+            if pm and _opt_int(pm.get("pid")) == proc.pid:
+                break
+            time.sleep(0.025)
+        return {"ok": True, "already_running": False, "pid": proc.pid, "state_path": str(sdir / "state.json")}
+
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        with contextlib.suppress(OSError):
+            os.chmod(lock_path, 0o600)
+        try:
+            flock_exclusive(fd, nonblocking=True)
+            locked = True
+        except OSError:
+            _, cur_pid = _check_sidecar_running(sdir)
+            return {"ok": True, "already_running": True, "pid": cur_pid, "state_path": str(sdir / "state.json")}
+
+        my_pid = os.getpid()
+        _atomic_write_json(
+            pid_path,
+            {"pid": my_pid, "start_ticks": proc_start_ticks(my_pid), "started_at": _utc_now_iso()},
+            mode=0o600,
+            dir_mode=0o700,
+            fsync=False,
+        )
+        stop_ev = threading.Event()
+        is_main = threading.current_thread() is threading.main_thread()
+        old_term = signal.getsignal(signal.SIGTERM) if is_main else None
+        old_int = signal.getsignal(signal.SIGINT) if is_main else None
+
+        def _handle_sig(_signum: int, _frame: Any) -> None:
+            stop_ev.set()
+
+        if is_main:
+            signal.signal(signal.SIGTERM, _handle_sig)
+            signal.signal(signal.SIGINT, _handle_sig)
+
+        try:
+            while not stop_ev.is_set():
+                try:
+                    run_once(b_root)
+                except Exception as exc:
+                    with contextlib.suppress(Exception):
+                        st = _load_state(b_root)
+                        st["last_error"] = f"{type(exc).__name__}: {exc}"
+                        _save_state(b_root, st)
+                stop_ev.wait(eff_interval)
+        finally:
+            if is_main:
+                if old_term is not None:
+                    signal.signal(signal.SIGTERM, old_term)
+                if old_int is not None:
+                    signal.signal(signal.SIGINT, old_int)
+            with contextlib.suppress(Exception):
+                st = _load_state(b_root)
+                st["running"] = False
+                _save_state(b_root, st)
+            cur_meta = _read_json_dict(pid_path)
+            if cur_meta is None or _opt_int(cur_meta.get("pid")) == my_pid:
+                with contextlib.suppress(OSError):
+                    pid_path.unlink()
+        return {"ok": True, "already_running": False, "pid": my_pid, "stopped": True, "state_path": str(sdir / "state.json")}
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                flock_unlock(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def sidecar_stop(
+    bridge_root: Optional[Path] = None,
+    *,
+    timeout_s: float = 5.0,
+) -> Dict[str, Any]:
+    """Stop running Swarm Sidecar after verifying exact PID liveness."""
+    b_root = resolve_bridge_root(bridge_root)
+    sdir = _state_dir(b_root)
+    pid_path = sdir / "sidecar.pid"
+    pid_meta = _read_json_dict(pid_path)
+    if pid_meta is None:
+        return {"ok": True, "stopped": False, "already_stopped": True}
+
+    pid = _opt_int(pid_meta.get("pid"))
+    ticks = str(pid_meta.get("start_ticks") or "").strip() or None
+    if pid is None or not _pid_is_live(pid, ticks):
+        with contextlib.suppress(OSError):
+            pid_path.unlink()
+        if (sdir / "state.json").is_file():
+            with contextlib.suppress(Exception):
+                st = _load_state(b_root)
+                st["running"] = False
+                _save_state(b_root, st)
+        return {"ok": True, "stopped": False, "stale_cleaned": True, "pid": pid}
+
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGTERM)
+
+    eff_t = max(0.1, float(timeout_s or 5.0))
+    dl = time.monotonic() + eff_t
+    while time.monotonic() < dl:
+        with contextlib.suppress(ChildProcessError, OSError):
+            os.waitpid(pid, os.WNOHANG)
+        if not _pid_is_live(pid, ticks):
+            break
+        time.sleep(0.05)
+
+    forced = False
+    if _pid_is_live(pid, ticks):
+        forced = True
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+        kdl = time.monotonic() + 0.5
+        while time.monotonic() < kdl:
+            with contextlib.suppress(ChildProcessError, OSError):
+                os.waitpid(pid, os.WNOHANG)
+            if not _pid_is_live(pid, ticks):
+                break
+            time.sleep(0.025)
+
+    with contextlib.suppress(OSError):
+        pid_path.unlink()
+    if (sdir / "state.json").is_file():
+        with contextlib.suppress(Exception):
+            st = _load_state(b_root)
+            st["running"] = False
+            _save_state(b_root, st)
+    return {"ok": True, "stopped": True, "pid": pid, "forced_kill": forced}
+
+
+def _emit_cli(res: Mapping[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    else:
+        print(json.dumps(res, sort_keys=True))
+
+
+def cli_main(argv: Optional[List[str]] = None) -> int:
+    """CLI entrypoint for swarm_sidecar (`start`, `stop`, `status`, `once`)."""
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--bridge-root", default=None, help="Explicit bridge_work root path")
+    common.add_argument("--json", action="store_true", default=False, help="Emit JSON output")
+
+    parser = argparse.ArgumentParser(prog="swarm_sidecar", description="Out-of-Band Swarm Sidecar")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_start = sub.add_parser("start", parents=[common], help="Start sidecar daemon")
+    p_start.add_argument("--foreground", action="store_true", default=False, help="Run in foreground loop")
+    p_start.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_S, help="Tick interval in seconds")
+
+    p_stop = sub.add_parser("stop", parents=[common], help="Stop sidecar daemon")
+    p_stop.add_argument("--timeout", type=float, default=5.0, help="Shutdown timeout in seconds")
+
+    sub.add_parser("status", parents=[common], help="Show sidecar status")
+
+    p_once = sub.add_parser("once", parents=[common], help="Run one sidecar tick")
+    p_once.add_argument("--dry-run", action="store_true", default=False, help="Inspect without dispatching or mutating state")
+
+    args = parser.parse_args(argv)
+    b_root = Path(args.bridge_root).expanduser().resolve() if args.bridge_root else None
+
+    if args.cmd == "start":
+        res = sidecar_start(b_root, foreground=bool(args.foreground), interval_s=float(args.interval))
+        _emit_cli(res, bool(args.json))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "stop":
+        res = sidecar_stop(b_root, timeout_s=float(args.timeout))
+        _emit_cli(res, bool(args.json))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "status":
+        res = get_sidecar_status(b_root)
+        _emit_cli(res, bool(args.json))
+        return 0
+    if args.cmd == "once":
+        res = run_once(b_root, dry_run=bool(args.dry_run))
+        _emit_cli(res, bool(args.json))
+        return 0 if res.get("ok") else 1
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli_main())

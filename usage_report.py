@@ -19,6 +19,9 @@ from _bridge_util import _atomic_write_bytes, _fmt_int, _parse_iso_epoch, classi
 LOCAL_LLM_CHANNELS = frozenset({"local-llm", "local_llm"})
 TRIGGER_ACTIONS = frozenset({"nudge", "would_deny", "deny"})
 READ_BUDGET_REASONS = frozenset({"large_file_budget_reached", "cumulative_budget_soft", "cumulative_budget_reached"})
+_SIDECAR_SOURCES = ("swarm_sidecar_audit", "swarm_sidecar_log", "swarm_sidecar_digest")
+_SIDECAR_DONE_STATUSES = frozenset({"ok", "complete", "done"})
+_SIDECAR_DONE_TYPES = frozenset({"collect", "submit", "relay", "sidecar", "swarm_sidecar", ""})
 
 _TX_CACHE_VERSION = 1
 _TX_TAIL_CHUNK_BYTES = 262144
@@ -1037,6 +1040,199 @@ def _load_official_agy_snapshot(
     return None
 
 
+def _safe_sidecar_status(bridge_root: Path) -> Dict[str, Any]:
+    """Lazily query swarm_sidecar.get_sidecar_status(bridge_root), failing open on missing module or error."""
+    import importlib
+    default: Dict[str, Any] = {
+        "running": False,
+        "pid": None,
+        "enabled": False,
+        "state_path": "",
+        "last_tick_at": "",
+        "governor": {},
+        "counts": {"p1_audit": 0, "p1_log": 0, "p1_log_offline": 0, "p2_digest": 0, "skipped": 0},
+        "recent_audits_count": 0,
+        "recent_logs_count": 0,
+    }
+    with contextlib.suppress(Exception):
+        mod = importlib.import_module("swarm_sidecar")
+        fn = getattr(mod, "get_sidecar_status", None)
+        if callable(fn):
+            res = fn(bridge_root)
+            if isinstance(res, dict):
+                return {**default, **res}
+    return default
+
+
+def _extract_sidecar_source(ev: Dict[str, Any]) -> str:
+    src = str(ev.get("source") or "").strip()
+    if src in _SIDECAR_SOURCES:
+        return src
+    note = str(ev.get("note") or "")
+    for cand in _SIDECAR_SOURCES:
+        if cand in note:
+            return cand
+    return ""
+
+
+def _in_sidecar_window(
+    ev: Dict[str, Any],
+    *,
+    since_ts: Optional[float],
+    until_ts: Optional[float],
+    today_only: bool,
+    today_str: str,
+    since_date: Optional[str],
+    include_synthetic: bool,
+) -> bool:
+    if not include_synthetic and ev.get("synthetic"):
+        return False
+    if since_ts is not None or until_ts is not None:
+        ep = analytics._ev_ep(ev)
+        return ep is not None and (since_ts is None or ep >= since_ts) and (until_ts is None or ep < until_ts)
+    ds = analytics._udate(ev) or today_str
+    return (ds == today_str) if today_only else (not since_date or ds >= since_date)
+
+
+def _summarize_sidecar_events(
+    t_dir: Path,
+    *,
+    since_ts: Optional[float],
+    until_ts: Optional[float],
+    today_only: bool,
+    today_str: str,
+    since_date: Optional[str],
+    include_synthetic: bool,
+    include_uncollected: bool,
+) -> Dict[str, Any]:
+    """Count completed/recorded sidecar events from cached offload_events.jsonl without re-scanning guard_funnel."""
+    entries: Dict[str, Tuple[str, str]] = {}
+    off_path = t_dir / "offload_events.jsonl"
+    if off_path.is_file():
+        for idx, ev in enumerate(analytics._read_events(off_path)):
+            if not _in_sidecar_window(
+                ev,
+                since_ts=since_ts,
+                until_ts=until_ts,
+                today_only=today_only,
+                today_str=today_str,
+                since_date=since_date,
+                include_synthetic=include_synthetic,
+            ):
+                continue
+            ck = str(ev.get("caller_kind") or "").strip()
+            src = _extract_sidecar_source(ev)
+            if ck != "swarm_sidecar" and not src:
+                continue
+            st = str(ev.get("status") or "ok").strip().lower()
+            et = str(ev.get("event_type") or "").strip().lower()
+            if st not in _SIDECAR_DONE_STATUSES:
+                continue
+            if not (et in _SIDECAR_DONE_TYPES or include_uncollected or _safe_int(ev.get("condensed_result_tokens_est")) > 0):
+                continue
+            tid = str(ev.get("task_id") or "").strip() or f"__off_{idx}"
+            prev_src, prev_ck = entries.get(tid, ("", ""))
+            entries[tid] = (src or prev_src, ck or prev_ck)
+    by_source = {k: 0 for k in _SIDECAR_SOURCES}
+    caller_kind_tasks = 0
+    for src, ck in entries.values():
+        if src in by_source:
+            by_source[src] += 1
+        if ck == "swarm_sidecar":
+            caller_kind_tasks += 1
+    return {
+        "total_events": len(entries),
+        "caller_kind_tasks": caller_kind_tasks,
+        "by_source": by_source,
+    }
+
+
+def _build_sidecar_summary(
+    bridge_root: Path,
+    t_dir: Path,
+    *,
+    since_ts: Optional[float],
+    until_ts: Optional[float],
+    today_only: bool,
+    today_str: str,
+    since_date: Optional[str],
+    include_synthetic: bool,
+    include_uncollected: bool,
+    caller_kind_offload_tasks: int,
+) -> Dict[str, Any]:
+    sc_status = _safe_sidecar_status(bridge_root)
+    ev_sum = _summarize_sidecar_events(
+        t_dir,
+        since_ts=since_ts,
+        until_ts=until_ts,
+        today_only=today_only,
+        today_str=today_str,
+        since_date=since_date,
+        include_synthetic=include_synthetic,
+        include_uncollected=include_uncollected,
+    )
+    gov = sc_status.get("governor") if isinstance(sc_status.get("governor"), dict) else {}
+    paused_reason = str(gov.get("paused_reason") or "").strip()
+    if not paused_reason:
+        w_ok, l_ok = gov.get("web_allowed"), gov.get("local_allowed")
+        w_rsn, l_rsn = str(gov.get("web_reason") or "").strip(), str(gov.get("local_reason") or "").strip()
+        if w_ok is False and l_ok is False:
+            paused_reason = w_rsn or l_rsn or "paused"
+        elif w_ok is False and w_rsn:
+            paused_reason = f"web:{w_rsn}"
+        elif l_ok is False and l_rsn:
+            paused_reason = f"local:{l_rsn}"
+        else:
+            paused_reason = "none"
+    by_src = ev_sum["by_source"]
+    raw_counts = sc_status.get("counts") if isinstance(sc_status.get("counts"), dict) else {}
+    state_counts: Dict[str, Any] = {
+        "p1_audit": _safe_int(raw_counts.get("p1_audit")),
+        "p1_log": _safe_int(raw_counts.get("p1_log")),
+        "p1_log_offline": _safe_int(raw_counts.get("p1_log_offline")),
+        "p2_digest": _safe_int(raw_counts.get("p2_digest")),
+        "skipped": _safe_int(raw_counts.get("skipped")),
+    }
+    for ck, cv in raw_counts.items():
+        if ck not in state_counts:
+            state_counts[ck] = cv
+    win_total = sum(int(by_src.get(k) or 0) for k in _SIDECAR_SOURCES)
+    st_active_total = state_counts["p1_audit"] + state_counts["p1_log"] + state_counts["p2_digest"]
+    used_state_fallback = bool(win_total == 0 and st_active_total > 0)
+    eff_audit = state_counts["p1_audit"] if used_state_fallback else int(by_src["swarm_sidecar_audit"])
+    eff_log = state_counts["p1_log"] if used_state_fallback else int(by_src["swarm_sidecar_log"])
+    eff_digest = state_counts["p2_digest"] if used_state_fallback else int(by_src["swarm_sidecar_digest"])
+    offline_log = state_counts["p1_log_offline"]
+    running = bool(sc_status.get("running", False))
+    return {
+        "running": running,
+        "state": "running" if running else "stopped",
+        "pid": sc_status.get("pid"),
+        "enabled": bool(sc_status.get("enabled", False)),
+        "last_tick_at": str(sc_status.get("last_tick_at") or ""),
+        "paused_reason": paused_reason,
+        "governor": gov,
+        "state_counts": state_counts,
+        "lifetime_counts": {
+            "audit": state_counts["p1_audit"],
+            "log": state_counts["p1_log"],
+            "offline_log": offline_log,
+            "digest": state_counts["p2_digest"],
+            "skipped": state_counts["skipped"],
+        },
+        "counts_source": "state_counts" if used_state_fallback else "offload_events",
+        "recent_audits_count": int(sc_status.get("recent_audits_count") or 0),
+        "recent_logs_count": int(sc_status.get("recent_logs_count") or 0),
+        "events_total": int(ev_sum["total_events"]),
+        "caller_kind_tasks": max(int(ev_sum["caller_kind_tasks"]), int(caller_kind_offload_tasks)),
+        "by_source": by_src,
+        "audit_events": eff_audit,
+        "log_events": eff_log,
+        "offline_log_events": offline_log,
+        "digest_events": eff_digest,
+    }
+
+
 def build_usage_report(
     bridge_root: Path, *, days: int = 14, today_only: bool = False, since_iso: Optional[str] = None, until_iso: Optional[str] = None,
     hours: Optional[float] = None, include_synthetic: bool = False, model_filter: Optional[str] = None, channel_filter: Optional[str] = None,
@@ -1124,6 +1320,18 @@ def build_usage_report(
         ),
         "latency": off["latency"], "auto_triggers": {k: v for k, v in auto_trig.items() if k not in ("triggers_by_day", "followed_by_day")},
         "utilization": utilization,
+        "sidecar": _build_sidecar_summary(
+            bridge_root,
+            t_dir,
+            since_ts=since_ts,
+            until_ts=until_ts,
+            today_only=today_only,
+            today_str=today_str,
+            since_date=since_date,
+            include_synthetic=include_synthetic,
+            include_uncollected=include_uncollected,
+            caller_kind_offload_tasks=int((grps["by_caller_kind"].get("swarm_sidecar") or {}).get("tasks") or 0),
+        ),
         "by_scenario": _ug(grps["by_scenario"]), "by_channel": _ug(grps["by_channel"]), "by_model": _ug(grps["by_web_model"]),
         "by_task_type": _ug(grps["by_task_type"]), "by_caller_kind": _ug(grps["by_caller_kind"]),
         "by_day": [by_day_map[k] for k in sorted(by_day_map)],
@@ -1177,6 +1385,17 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
             f"   Swarm Adoption  : S1={ut.get('swarm_s1_injected', 0)} | M1 redir={ut.get('m1_readonly_redirected', 0)} failopen={ut.get('m1_failopen_retry', 0)} | M2 inlined={ut.get('m2_digest_inlined', 0)} (tier0={ut.get('m2_digest_inlined_tier0_map', 0)}, cached={ut.get('m2_digest_inlined_cached', 0)}) predisp={ut.get('m2_digest_predispatched', 0)} | M3 subagent_deny={ut.get('m3_subagent_denied', 0)} | B8 reset={ut.get('b8_stale_reset', 0)} | worker_cli={ut.get('worker_cli_offloads', 0)}",
             f"   Direct vs Reuse : web-direct {_ft(ut.get('direct_web_saved_tokens', 0))} | digest-reuse {_ft(ut.get('digest_reuse_saved_tokens', 0))} | m2-inlined={ut.get('m2_digest_inlined', 0)}",
         ])
+        if isinstance((sc := report.get("sidecar")), dict):
+            sc_state = str(sc.get("state") or ("running" if sc.get("running") else "stopped"))
+            by_src = sc.get("by_source") or {}
+            au_n = int(sc.get("audit_events", by_src.get("swarm_sidecar_audit", 0)) or 0)
+            lg_n = int(sc.get("log_events", by_src.get("swarm_sidecar_log", 0)) or 0)
+            dg_n = int(sc.get("digest_events", by_src.get("swarm_sidecar_digest", 0)) or 0)
+            off_n = int(sc.get("offline_log_events") or (sc.get("state_counts") or {}).get("p1_log_offline") or 0)
+            off_sfx = f" offline_log={off_n}" if off_n > 0 else ""
+            src_sfx = "lifetime; " if sc.get("counts_source") == "state_counts" else ""
+            prsn = str(sc.get("paused_reason") or "none")
+            lines.append(f"   Swarm Sidecar   : state={sc_state} | audit={au_n} log={lg_n} digest={dg_n}{off_sfx} ({src_sfx}paused_reason={prsn})")
     if report.get("by_scenario"):
         lines.extend(["", "3b. By Scenario (Matched Pure-Tokens)", f"   {'Scenario':<30} {'Tasks':>6} {'BridgeIn':>10} {'Out->AGY':>10} {'AvgLat':>8}", *(f"   {nm:<30} {r['tasks']:>6} {_ft(r['bridge_input_tokens_est']):>10} {_ft(r['bridge_output_tokens_est']):>10} {r['avg_latency_s']:>7.2f}s" for nm, r in report["by_scenario"].items())])
     cost_hdr = f" {'ApiEquiv$':>10}" if show_cost else ""

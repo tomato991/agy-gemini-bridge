@@ -668,9 +668,11 @@ class WarmPoolDaemonRealUdsIpcTests(unittest.TestCase):
             srv_thread = threading.Thread(target=daemon.serve_forever, daemon=True)
             srv_thread.start()
             try:
-                # Wait for socket to bind
+                # Wait for socket to bind and accept connections
                 dl = time.monotonic() + 5.0
-                while time.monotonic() < dl and not sock_path.exists():
+                while time.monotonic() < dl:
+                    if sock_path.exists() and relay_daemon.daemon_status(sock_path).get("ok"):
+                        break
                     time.sleep(0.02)
                 self.assertTrue(sock_path.exists())
 
