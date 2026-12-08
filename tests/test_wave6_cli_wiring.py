@@ -38,19 +38,11 @@ def _make_fake_cli_module(mod_name: str, calls: List[Dict[str, Any]]) -> types.M
     return mod
 
 
-def test_fast_cli_and_bridge_gateway_collab_dispatch(
+def test_fast_cli_and_bridge_collab_dispatch(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     calls: List[Dict[str, Any]] = []
-    monkeypatch.setitem(sys.modules, "remote_mcp_gateway", _make_fake_cli_module("remote_mcp_gateway", calls))
     monkeypatch.setitem(sys.modules, "collab_sessions", _make_fake_cli_module("collab_sessions", calls))
-
-    t0 = time.monotonic()
-    assert fast_cli.main(["gateway", "status", "--json"]) == 0
-    fast_gw_ms = (time.monotonic() - t0) * 1000.0
-    gw_out = json.loads(capsys.readouterr().out)
-    assert gw_out == {"ok": True, "module": "remote_mcp_gateway", "argv": ["status", "--json"]}
-    assert fast_gw_ms < 5.0
 
     t1 = time.monotonic()
     assert fast_cli.main(["collab", "list", "--json"]) == 0
@@ -58,14 +50,6 @@ def test_fast_cli_and_bridge_gateway_collab_dispatch(
     col_out = json.loads(capsys.readouterr().out)
     assert col_out == {"ok": True, "module": "collab_sessions", "argv": ["list", "--json"]}
     assert fast_col_ms < 5.0
-
-    assert bridge.main(["gateway", "up", "--workspace", ".", "--port", "0", "--json"]) == 0
-    bridge_gw_out = json.loads(capsys.readouterr().out)
-    assert bridge_gw_out == {
-        "ok": True,
-        "module": "remote_mcp_gateway",
-        "argv": ["up", "--workspace", ".", "--port", "0", "--json"],
-    }
 
     assert bridge.main(["collab", "wt", "create", "task-01", "--json"]) == 0
     bridge_col_out = json.loads(capsys.readouterr().out)
@@ -76,37 +60,26 @@ def test_fast_cli_and_bridge_gateway_collab_dispatch(
     }
 
     help_txt = bridge.build_parser().format_help()
-    assert "agy-bridge gateway {up,stop,status,pair,pause-writes}" in help_txt
     assert "agy-bridge collab {start,report,finish,list,render,wt}" in help_txt
+    assert "agy-bridge gateway" not in help_txt
     assert fast_cli.main(["--help"]) == 0
     fast_help = capsys.readouterr().out
-    assert "gateway" in fast_help
     assert "collab" in fast_help
+    assert "gateway" not in fast_help
 
     bin_wrapper = (REPO_ROOT / "bin" / "agy-bridge").read_text(encoding="utf-8")
-    assert "gateway" in bin_wrapper and "collab" in bin_wrapper
+    assert "collab" in bin_wrapper and "gateway" not in bin_wrapper
 
 
-def test_fast_cli_and_bridge_gateway_collab_missing_modules(
+def test_fast_cli_and_bridge_collab_missing_module(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setitem(sys.modules, "remote_mcp_gateway", None)  # type: ignore[arg-type]
     monkeypatch.setitem(sys.modules, "collab_sessions", None)  # type: ignore[arg-type]
-
-    assert fast_cli.main(["gateway", "status", "--json"]) == 2
-    err_gw_fast = json.loads(capsys.readouterr().err)
-    assert err_gw_fast["status"] == "ERROR"
-    assert "remote_mcp_gateway" in err_gw_fast["error"]
 
     assert fast_cli.main(["collab", "list", "--json"]) == 2
     err_col_fast = json.loads(capsys.readouterr().err)
     assert err_col_fast["status"] == "ERROR"
     assert "collab_sessions" in err_col_fast["error"]
-
-    assert bridge.main(["gateway", "status"]) == 1
-    err_gw_bridge = json.loads(capsys.readouterr().err)
-    assert err_gw_bridge["status"] == "ERROR"
-    assert "remote_mcp_gateway" in err_gw_bridge["error"]
 
     assert bridge.main(["collab", "list"]) == 1
     err_col_bridge = json.loads(capsys.readouterr().err)
@@ -114,31 +87,29 @@ def test_fast_cli_and_bridge_gateway_collab_missing_modules(
     assert "collab_sessions" in err_col_bridge["error"]
 
 
-def test_fast_cli_gateway_and_collab_preserve_zero_bridge_import(tmp_path: Path) -> None:
+def test_fast_cli_collab_preserves_zero_bridge_import(tmp_path: Path) -> None:
     stub_dir = tmp_path / "stub"
     stub_dir.mkdir()
     stub_src = "def cli_main(argv=None):\n    import sys\n    assert 'bridge' not in sys.modules\n    return 0\n"
-    (stub_dir / "remote_mcp_gateway.py").write_text(stub_src, encoding="utf-8")
     (stub_dir / "collab_sessions.py").write_text(stub_src, encoding="utf-8")
 
-    for argv in (["gateway", "status"], ["collab", "list"]):
-        code = (
-            "import sys\n"
-            f"sys.path.insert(0, {str(stub_dir)!r})\n"
-            f"sys.path.append({str(REPO_ROOT)!r})\n"
-            "import fast_cli\n"
-            f"rc = fast_cli.main({argv!r})\n"
-            "assert 'bridge' not in sys.modules\n"
-            "raise SystemExit(rc)\n"
-        )
-        proc = subprocess.run(
-            [sys.executable, "-S", "-B", "-c", code],
-            cwd=str(tmp_path),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr
+    code = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(stub_dir)!r})\n"
+        f"sys.path.append({str(REPO_ROOT)!r})\n"
+        "import fast_cli\n"
+        "rc = fast_cli.main(['collab', 'list'])\n"
+        "assert 'bridge' not in sys.modules\n"
+        "raise SystemExit(rc)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-S", "-B", "-c", code],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_swarm_sidecar_skips_deleted_worktree_before_dispatch(
@@ -252,16 +223,19 @@ def test_swarm_sidecar_skips_deleted_worktree_before_dispatch(
 
 
 def test_wave6_pyproject_and_docs_metadata() -> None:
+    gw_mod = "remote_mcp_" + "gateway"
     pp = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert 'version = "3.2.0"' in pp
     assert "dependencies = []" in pp
     assert '"collab_sessions"' in pp
-    assert '"remote_mcp_gateway"' in pp
+    assert '"log_compactor"' in pp
+    assert '"swarm_sidecar"' in pp
+    assert f'"{gw_mod}"' not in pp
 
     manual = REPO_ROOT / "skills" / "agy-gemini-bridge" / "references" / "MANUAL.md"
     assert manual.stat().st_size <= 13500
     for doc_path in (REPO_ROOT / "README.md", REPO_ROOT / "CHANGELOG.md", manual):
         txt = doc_path.read_text(encoding="utf-8")
-        assert "gateway" in txt
+        assert gw_mod not in txt
         assert "collab" in txt
         assert "mingzi206-gh/GemBridge" in txt

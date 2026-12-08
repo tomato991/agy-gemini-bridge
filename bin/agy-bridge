@@ -31,7 +31,7 @@ done
 [ "$#" -eq 0 ] && cmd="help"
 
 case "$cmd" in
-  --help|help|version|--version|status|pools|presets|usage|ask|digest|jobs|fanout|swarm-brief|stats|gc|lint|eval-context|upgrade|patch-apply|factory|land|doctor|setup|guard|sidecar|gateway|collab)
+  --help|help|version|--version|status|pools|presets|usage|ask|digest|jobs|fanout|swarm-brief|stats|gc|lint|eval-context|upgrade|patch-apply|factory|land|doctor|setup|guard|sidecar|collab)
     exec python3 -S -B "${REPO_DIR}/fast_cli.py" "$@"
     ;;
   *)

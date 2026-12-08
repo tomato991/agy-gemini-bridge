@@ -2335,7 +2335,6 @@ _CLI_SPECS = (
     ("gc", "Losslessly gzip aged 03_ARCHIVE files and optionally compact repeated advisory telemetry", ("--archive-days:float=7.0", "--compact-telemetry!", "--dry-run!", "--json!")),
     ("eval-context", "Run Poteto 4-step context inventory, leak audit, and blinded ablation", (f"--repo={_REPO_DEFAULT}", "--replicates:int=3", "--prune-delta:float=2.0", "--baseline-ref=HEAD~1", "--seed:int=42", "--out-md", "--out-json", "--json!")),
     ("sidecar", "Manage out-of-band Swarm Sidecar co-processor (start | stop | status | once)", (("action", {"nargs": "?", "default": "status", "choices": ("start", "stop", "status", "once")}), "--foreground!", "--interval:float", "--timeout:float", "--dry-run!", "--json!")),
-    ("gateway", "agy-bridge gateway {up,stop,status,pair,pause-writes} (loopback Remote MCP + OAuth 2.1)", (("cli_args", {"nargs": "REMAINDER", "default": []}),)),
     ("collab", "agy-bridge collab {start,report,finish,list,render,wt} (SQLite WAL sessions & .worktrees)", (("cli_args", {"nargs": "REMAINDER", "default": []}),)),
 )
 
@@ -2516,9 +2515,6 @@ def cmd_sidecar(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         sub_argv.append("--json")
     return _call_module_cli_main("swarm_sidecar", sub_argv)
-
-def cmd_gateway(args: argparse.Namespace) -> int:
-    return _call_module_cli_main("remote_mcp_gateway", getattr(args, "cli_args", None) or ())
 
 def cmd_collab(args: argparse.Namespace) -> int:
     return _call_module_cli_main("collab_sessions", getattr(args, "cli_args", None) or ())

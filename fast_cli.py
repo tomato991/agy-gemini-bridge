@@ -5,10 +5,10 @@ from __future__ import annotations
 import os, sys
 
 _VERSION = "3.2.0"
-_FAST_SUBCOMMANDS = frozenset("help version --version presets lint gc eval-context upgrade patch-apply factory land doctor setup pools guard status stats usage ask digest jobs fanout swarm-brief sidecar gateway collab".split())
+_FAST_SUBCOMMANDS = frozenset("help version --version presets lint gc eval-context upgrade patch-apply factory land doctor setup pools guard status stats usage ask digest jobs fanout swarm-brief sidecar collab".split())
 _HELP_TEXT = (
     "usage: agy-bridge [-h] [--bridge-root BRIDGE_ROOT] [--remote REMOTE] [--no-sync]\n"
-    "  subcommands: init status unlock pack relay run ask digest fanout swarm-brief daemon sync-worker github-pull handoff usage autopilot jobs submit pull-doc collect stats browser watch analytics mount umount presets pools guard setup doctor upgrade patch-apply factory land lint gc eval-context sidecar gateway collab\n"
+    "  subcommands: init status unlock pack relay run ask digest fanout swarm-brief daemon sync-worker github-pull handoff usage autopilot jobs submit pull-doc collect stats browser watch analytics mount umount presets pools guard setup doctor upgrade patch-apply factory land lint gc eval-context sidecar collab\n"
     "Cross-platform (macOS/Linux) AGY <-> Gemini relay & token-reduction bridge\n"
 )
 _T, _N, _F = {"action": "store_true", "default": False}, {"default": None}, {"dest": "files", "action": "append", "nargs": "+", "default": None}
@@ -207,7 +207,6 @@ def main(argv=None) -> int:
         return _fallback_bridge(raw_argv)
     _RAW_CLI_MODS = {
         "sidecar": ("swarm_sidecar", 1, True),
-        "gateway": ("remote_mcp_gateway", 2, False),
         "collab": ("collab_sessions", 2, False),
     }
     if cmd in _RAW_CLI_MODS:
