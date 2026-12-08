@@ -255,6 +255,14 @@ def test_compact_command_output_all_seven_frameworks() -> None:
     assert "FATAL: connection refused" in res_gen["summary"]
     assert len(res_gen["summary"]) <= 500
 
+    single_huge = "HEAD_START " + ("x" * 6000) + " TAIL_END"
+    res_single = log_compactor.compact_command_output(single_huge, exit_code=1, max_chars=4000)
+    assert res_single["compacted"] is True
+    assert res_single["compacted_chars"] <= 4000
+    assert "HEAD_START" in res_single["summary"]
+    assert "TAIL_END" in res_single["summary"]
+    assert "[compacted]" in res_single["summary"]
+
 
 def test_p1_log_three_tier_routing_and_per_conv_web_cooldown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     b_root = tmp_path / "bridge_work"
