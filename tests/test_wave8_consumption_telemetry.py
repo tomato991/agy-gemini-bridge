@@ -198,7 +198,7 @@ def test_tristate_consumption_merge_signed_savings_and_legacy_classification(
     cands = {c["task_id"]: c for c in summary["realized_candidates"]}
     expected_keys = {
         "task_id", "agy_session_id", "session_hash", "root_session_hash",
-        "cache_epoch_id", "artifact_content_sha256", "ts_epoch",
+        "cache_epoch_id", "artifact_content_sha256", "digest_key", "ts_epoch",
         "raw_input_tokens_est", "condensed_result_tokens_est",
         "net_tokens_saved_est", "channel", "caller_kind", "source",
         "consumed_by_agy", "consumption_source",
@@ -560,3 +560,125 @@ def test_bridge_autopilot_and_mcp_wire_consumption_attribution(
     assert evs["task_bg_wait_1"]["consumed_by_agy"] is True
     assert evs["task_bg_wait_1"]["agy_session_id"] == "conv-mcp-bg"
     assert evs["task_bg_wait_1"]["artifact_content_sha256"] == "art_sha_bg_1"
+
+
+def test_tier0_no_false_adoption_truncation_safety_and_digest_key_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _setup_isolated_env(tmp_path, monkeypatch)
+    home, broot, tdir = env["home"], env["bridge_root"], env["telemetry"]
+    today_local = datetime.now().astimezone().strftime("%Y-%m-%d")
+
+    # (a) tier0_map (cached_count=0, n_refs=0) and empty-identity stop_audit add 0 ad_ts / consumed_refs
+    rows = [
+        {
+            "schema_version": 2, "event_id": "e_tier0_only",
+            "ts": "2026-12-08T10:00:00Z", "ts_utc": "2026-12-08T10:00:00Z",
+            "date_local": today_local, "event": "swarm_digest_inlined", "event_type": "swarm_digest_inlined",
+            "episode_id": 1, "session_hash": "sh_t0", "agy_session_id": "conv-t0",
+            "tier": "tier0_map", "cached_count": 0, "tier0_count": 2,
+            "digest_keys": [], "file_shas": [], "task_ids": [],
+            "workspace_hash": "ws_t0", "mode": "hybrid", "policy_version": "v3", "status": "ok", "synthetic": False,
+        },
+        {
+            "schema_version": 2, "event_id": "e_sa_empty_id",
+            "ts": "2026-12-08T10:01:00Z", "ts_utc": "2026-12-08T10:01:00Z",
+            "date_local": today_local, "event": "stop_audit", "event_type": "stop_audit",
+            "audit_id": "aud_empty", "episode_id": 1, "session_hash": "sh_t0",
+            "workspace_hash": "ws_t0", "mode": "hybrid", "policy_version": "v3",
+            "result": "collected", "status": "collected", "synthetic": False,
+        },
+    ]
+    (tdir / "guard_funnel.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    cold = analytics.summarize_guard_funnel_auto_triggers(tdir, today_only=True, today_str=today_local)
+    raw = analytics.summarize_guard_funnel_auto_triggers(
+        tdir,
+        since_ts=datetime(2026, 12, 8, 0, 0, 0, tzinfo=timezone.utc).timestamp(),
+        until_ts=datetime(2026, 12, 9, 0, 0, 0, tzinfo=timezone.utc).timestamp(),
+    )
+    assert cold == raw
+    assert cold["adoption_events_ts"] == []
+    assert cold["consumed_refs"] == []
+    assert cold["swarm_adoption"]["swarm_digest_inlined_tier0_map"] == 2
+
+    # (b) m2_inline_max_chars truncation only records consumed digests that fit in body_lines
+    cfg_dir = home / ".config" / "agy-gemini-bridge"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "guard.json").write_text(json.dumps({"m2_inline_max_chars": 800}), encoding="utf-8")
+
+    proj = tmp_path / "proj_trunc"
+    proj.mkdir()
+    shas: Dict[str, str] = {}
+    dkeys: Dict[str, str] = {}
+    for name in ("mod_alpha.py", "mod_beta.py"):
+        fp = proj / name
+        fp.write_text("\n".join(f"def sym_{name[:5]}_{i}():\n    return {i}" for i in range(150)) + "\n", encoding="utf-8")
+        sha = hashlib.sha256(fp.read_bytes()).hexdigest()
+        dk = pool_router.compute_digest_key({name: sha}, schema_ver="v1")
+        shas[name] = sha
+        dkeys[name] = dk
+        pool_router.write_file_digest(
+            dk,
+            f"Summary for {name}: " + ("detail " * 25),
+            meta={"task_id": f"tid_{name}", "files": [name], "file_hashes": {name: sha}},
+            root=broot,
+        )
+
+    (tdir / "guard_funnel.jsonl").unlink()
+    resp = agy_guard.evaluate_hook(
+        "agy",
+        "PreToolUse",
+        {
+            "conversationId": "conv-trunc",
+            "cwd": str(proj),
+            "toolCall": {
+                "id": "sw-trunc-1",
+                "name": "swarm",
+                "args": {"action": "add", "name": "worker-b", "brief": "Inspect mod_alpha.py and mod_beta.py."},
+            },
+        },
+    )
+    brief_out = (resp.get("overwrite") or {}).get("brief") or ""
+    assert f"04_SNAPSHOTS/digests/{dkeys['mod_alpha.py'][:16]}.md" in brief_out
+    assert f"04_SNAPSHOTS/digests/{dkeys['mod_beta.py'][:16]}.md" not in brief_out
+
+    inlined = [e for e in _read_jsonl(tdir / "guard_funnel.jsonl") if e.get("event") == "swarm_digest_inlined"]
+    assert len(inlined) == 1
+    assert inlined[0]["cached_count"] == 1
+    assert inlined[0]["digest_keys"] == [dkeys["mod_alpha.py"]]
+    assert inlined[0]["file_shas"] == [shas["mod_alpha.py"]]
+    assert inlined[0]["task_ids"] == ["tid_mod_alpha.py"]
+
+    # (c) digest_key propagates via record_event -> realized_candidates & "consume"-only legacy infers True
+    analytics.record_event(
+        broot,
+        event_type="collect",
+        task_id="t_with_dk",
+        channel="local-llm",
+        raw_input_tokens_est=1200,
+        condensed_result_tokens_est=200,
+        status="ok",
+        consumed_by_agy=True,
+        agy_session_id="conv-dk",
+        digest_key="dk_prop_123",
+    )
+    ev_path = tdir / "offload_events.jsonl"
+    with open(ev_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "schema_version": "1.0.0",
+            "ts_utc": "2026-12-08T10:10:00Z",
+            "date_local": today_local,
+            "event_type": "consume",
+            "task_id": "t_legacy_consume_only",
+            "channel": "web-gemini",
+            "raw_input_tokens_est": 2200,
+            "condensed_result_tokens_est": 200,
+            "direct_tokens_saved_est": 2000,
+            "status": "ok",
+            "synthetic": False,
+        }) + "\n")
+    summary = analytics._summarize_offload_shared(ev_path, days=30, usage_mode=True)
+    cands = {c["task_id"]: c for c in summary["realized_candidates"]}
+    assert cands["t_with_dk"]["digest_key"] == "dk_prop_123"
+    assert cands["t_legacy_consume_only"]["consumed_by_agy"] is True
+    assert cands["t_legacy_consume_only"]["consumption_source"] == "legacy_inferred_main_collect"
