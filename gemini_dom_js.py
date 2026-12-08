@@ -260,13 +260,16 @@ def _build_paste_js(with_fallback: bool) -> str:
         '      if (ins && cur.trim()) methodUsed = "execCommand"; else if (!cur.trim()) { el.textContent = text; el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "insertText", data: text})); cur = el.innerText !== undefined ? el.innerText : (el.textContent || ""); methodUsed = "dom_fallback"; }\n    }\n'
         if with_fallback else '    const cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");\n'
     )
+    fast_quill = (
+        '    if (el.classList && el.classList.contains("ql-editor")) { const p = document.createElement("p"); p.textContent = text; el.replaceChildren(p); el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "insertFromPaste"})); const fastCur = el.innerText !== undefined ? el.innerText : (el.textContent || ""); if (fastCur.trim()) return {ok: true, method: "dom_text_fast", length: fastCur.length, text: fastCur}; }\n'
+        if with_fallback else ""
+    )
     return (
         '({selectors, text}) => {\n  const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(Array.isArray(selectors) ? selectors : []);\n'
         '  let el = null; for (const sel of ordered) { const found = document.querySelector(sel); if (found) { el = found; break; } }\n'
         '  if (!el) return {ok: false, reason: "no_element", text: ""}; el.focus(); let methodUsed = "synthetic_paste";\n  try {\n'
         '    if (el.tagName && el.tagName.toLowerCase() === "textarea") { const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value"); if (proto && proto.set) proto.set.call(el, text); else el.value = text; el.dispatchEvent(new Event("input", {bubbles: true})); el.dispatchEvent(new Event("change", {bubbles: true})); const val = el.value || ""; return {ok: Boolean(val.trim()), method: "textarea_value", length: val.length, text: val}; }\n'
-        '    const isFastDom = Boolean((el.classList && el.classList.contains("ql-editor")) || text.length > 512 || text.indexOf("\\n") >= 0);\n'
-        '    if (isFastDom) { el.textContent = text; el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "insertText"})); const fastCur = el.innerText !== undefined ? el.innerText : (el.textContent || ""); if (fastCur.trim()) return {ok: true, method: "dom_text_fast", length: fastCur.length, text: fastCur}; }\n'
+        + fast_quill +
         '    const sel = window.getSelection(); if (sel) { const r = document.createRange(); r.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(r); }\n'
         '    try { document.execCommand("delete", false, null); } catch (_eDel) {}\n'
         '    try { const dt = new DataTransfer(); dt.setData("text/plain", text); el.dispatchEvent(new ClipboardEvent("paste", {bubbles: true, cancelable: true, clipboardData: dt})); } catch (_ePaste) {}\n'
@@ -278,7 +281,7 @@ CLEAR_EDITOR_JS = r"""({selectors}) => {
   for (const sel of ["rich-textarea .ql-editor", ".ql-editor"].concat(Array.isArray(selectors) ? selectors : [])) {
     const el = document.querySelector(sel); if (!el) continue; el.focus();
     if (el.tagName && el.tagName.toLowerCase() === "textarea") { el.value = ""; el.dispatchEvent(new Event("input", {bubbles: true})); return true; }
-    if (el.classList && el.classList.contains("ql-editor")) { el.innerHTML = "<p><br></p>"; el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "deleteContentBackward", data: ""})); return true; }
+    if (el.classList && el.classList.contains("ql-editor")) { const p = document.createElement("p"); p.appendChild(document.createElement("br")); el.replaceChildren(p); el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "deleteContentBackward", data: ""})); return true; }
     const ws = window.getSelection(); if (ws) { const r = document.createRange(); r.selectNodeContents(el); ws.removeAllRanges(); ws.addRange(r); }
     try { document.execCommand("delete", false, null); } catch (_eDel) {}
     if ((el.innerText || el.textContent || "").length > 0) { el.textContent = ""; el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "deleteContentBackward", data: ""})); }

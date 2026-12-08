@@ -29,7 +29,7 @@ _STATUS_KEYS = (
     "max_heavy_tabs max_heavy_tabs_source launch_pace_seconds launch_pace_seconds_source config_source "
     "guard_config_path guard_config_exists guard_config_valid guard_config_error env_mode_warning"
 ).split()
-_SRC_SPECS = (("AGY_BRIDGE_MAX_PARALLEL_TABS", "max_parallel_tabs", int, 1, 8), (None, "max_concurrent_bg_jobs", int, 1, 16), ("AGY_BRIDGE_MAX_HEAVY_TABS", "max_heavy_tabs", int, 1, None), ("AGY_BRIDGE_LAUNCH_PACE_SECONDS", "launch_pace_seconds", float, 0.0, 10.0))
+_SRC_SPECS = (("AGY_BRIDGE_MAX_PARALLEL_TABS", "max_parallel_tabs", int, 1, 12), (None, "max_concurrent_bg_jobs", int, 1, 16), ("AGY_BRIDGE_MAX_HEAVY_TABS", "max_heavy_tabs", int, 1, None), ("AGY_BRIDGE_LAUNCH_PACE_SECONDS", "launch_pace_seconds", float, 0.0, 10.0))
 
 class GuardOpsError(Exception):
     """Controlled operational error raised by guard_ops commands."""

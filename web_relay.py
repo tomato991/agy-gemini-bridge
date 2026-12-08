@@ -27,11 +27,11 @@ DEFAULT_DEVTOOLS_ACTIVE_PORT_FILE = _ORIG_HOST_DEVTOOLS_ACTIVE_PORT = HOST_DEVTO
 DEFAULT_ALLOW_WAIT_SECONDS, DEFAULT_CDP_CONNECT_TIMEOUT_SECONDS, DEFAULT_STATUS_PROBE_TIMEOUT_SECONDS = 60.0, 10.0, 2.0
 BROWSER_HARNESS_PATH = _ORIG_BROWSER_HARNESS_PATH = Path.home() / ".local/share/jev-ultrafast/.venv/bin/browser-harness"
 EGO_BROWSER_PATH = Path.home() / ".local/bin/ego-browser"
-DEFAULT_MAX_PARALLEL_TABS, MIN_PARALLEL_TABS, MAX_PARALLEL_TABS, DEFAULT_MAX_HEAVY_TABS = 4, 1, 8, 2
+DEFAULT_MAX_PARALLEL_TABS, MIN_PARALLEL_TABS, MAX_PARALLEL_TABS, DEFAULT_MAX_HEAVY_TABS = 4, 1, 12, 2
 DEFAULT_LAUNCH_PACE_SECONDS, MIN_LAUNCH_PACE_SECONDS, MAX_LAUNCH_PACE_SECONDS = 3.0, 0.0, 10.0
 DEFAULT_STREAM_IDLE_SECONDS, MIN_STREAM_GRACE_TIMEOUT_SECONDS, MAX_STREAM_GRACE_SECONDS = 90.0, 30, 720
 DEFAULT_THINKING_GRACE_SECONDS = 180.0
-DEFAULT_WARM_TABS_MAX, MIN_WARM_TABS_MAX, MAX_WARM_TABS_MAX, DEFAULT_WARM_TAB_TTL_S = 4, 0, 8, 1800.0
+DEFAULT_WARM_TABS_MAX, MIN_WARM_TABS_MAX, MAX_WARM_TABS_MAX, DEFAULT_WARM_TAB_TTL_S = 4, 0, 12, 1800.0
 BLOCKED_TELEMETRY_URL_PATTERNS = (
     "*://www.googletagmanager.com/gtm.js*",
     "*://www.googletagmanager.com/gtag/js*",
@@ -48,7 +48,12 @@ DEFAULT_UPLOAD_STALL_FAST_FAIL_S = network_profile.UPLOAD_READY_FALLBACK_SECONDS
 MIN_UPLOAD_STALL_FAST_FAIL_S, MAX_UPLOAD_STALL_FAST_FAIL_S = 0.5, 120.0
 CIRCUIT_BREAKER_COOLDOWN_SECONDS, CIRCUIT_BREAKER_DECAY_SECONDS, CIRCUIT_BREAKER_RECOVERY_STREAK, CIRCUIT_BREAKER_MIN_TABS = 30.0, 900.0, 5, 2
 
-_RATE_LIMIT_RE = re.compile(r"\b429\b|too\s+many\s+requests|\bcaptcha\b|verify\s+you\s+are\s+human|unusual\s+traffic|something\s+went\s+wrong|sorry/index|/sorry\b", re.I)
+_RATE_LIMIT_RE = re.compile(
+    r"(?:(?:^|[^a-z0-9])(?:http(?:/[0-9.]+)?|(?:http_)?status(?:\s*code|_code)?|code|rate[\s_-]*limit|error)\s*[:=\s]\s*|^\s*|:\s*)429(?:\b|\s*$)"
+    r"|\b429\s+(?:too\s+many|rate[\s_-]*limit|error)\b"
+    r"|too\s+many\s+requests|\bcaptcha\b|verify\s+you\s+are\s+human|unusual\s+traffic|something\s+went\s+wrong|sorry/index|/sorry\b",
+    re.I,
+)
 UPLOAD_PREVIEW_SELECTORS = ("uploader-file-preview", "[data-test-id*='file-preview']", "[data-test-id*='attachment']", "[class*='file-preview']", "[class*='attachment-chip']")
 UPLOAD_ERROR_SELECTORS = ("[role='alert']", "[data-test-id*='upload-error']", "[class*='upload-error']")
 _LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
@@ -77,7 +82,7 @@ _JS_SNIPPETS = {
     "click_new_chat": "(() => { for (const s of ['[data-test-id=\"new-chat-button\"] a', '[data-test-id=\"new-chat-button\"] button', 'a[href$=\"/app\"]', 'a[aria-label*=\"New chat\" i]', 'a[aria-label*=\"\\u65b0\\u5bf9\\u8bdd\" i]', 'button[aria-label*=\"New chat\" i]', 'button[aria-label*=\"\\u65b0\\u5bf9\\u8bdd\" i]', '[data-test-id=\"new-chat-button\"]']) { for (const el of document.querySelectorAll(s)) { const tgt = el.matches('a, button') ? el : (el.querySelector('a, button') || el); const r = tgt.getBoundingClientRect(), st = getComputedStyle(tgt); if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && !tgt.disabled && tgt.getAttribute('aria-disabled') !== 'true') { tgt.click(); return true; } } } return false; })()",
     "escape": "(() => { if (document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role=\"menu\"]')) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true})); })()",
     "overlay_vis": "(() => Array.from(document.querySelectorAll('.cdk-overlay-pane [role=\"menuitem\"], .cdk-overlay-pane button, .cdk-overlay-pane [role=\"option\"]')).some(el => { const r = el.getBoundingClientRect(), st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden'; }))()",
-    "detached_hook": "(() => { if (window.__agyOrigInputClick) return true; window.__agyOrigInputClick = HTMLInputElement.prototype.click; window.__agyOrigHtmlElClick = HTMLElement.prototype.click; if (typeof HTMLInputElement.prototype.showPicker === 'function') window.__agyOrigShowPicker = HTMLInputElement.prototype.showPicker; if (typeof window.showOpenFilePicker === 'function') window.__agyOrigShowOpenFilePicker = window.showOpenFilePicker; let host = document.getElementById('__agy_detached_upload_host'); if (!host && document.body) { host = document.createElement('div'); host.id = '__agy_detached_upload_host'; host.style.cssText = 'display:none!important;position:fixed;left:-9999px;width:0;height:0;overflow:hidden;'; document.body.appendChild(host); } const cap = (el) => { if (el && String(el.tagName || '').toLowerCase() === 'input' && String(el.type || '').toLowerCase() === 'file') { if (!el.isConnected && host) { el.setAttribute('data-agy-detached', '1'); host.appendChild(el); } window.__agyCapturedFileInput = el; return true; } return false; }; HTMLInputElement.prototype.click = function() { try { if (cap(this)) return; } catch (_e) {} return window.__agyOrigInputClick.apply(this, arguments); }; HTMLElement.prototype.click = function() { try { if (cap(this)) return; } catch (_e) {} return window.__agyOrigHtmlElClick.apply(this, arguments); }; if (window.__agyOrigShowPicker) { HTMLInputElement.prototype.showPicker = function() { try { if (cap(this)) return; } catch (_e) {} return window.__agyOrigShowPicker.apply(this, arguments); }; } if (window.__agyOrigShowOpenFilePicker) { window.showOpenFilePicker = async function() { return []; }; } return true; })()",
+    "detached_hook": "(() => { if (window.__agyOrigInputClick) return true; window.__agyOrigInputClick = HTMLInputElement.prototype.click; window.__agyOrigHtmlElClick = HTMLElement.prototype.click; if (typeof HTMLInputElement.prototype.showPicker === 'function') window.__agyOrigShowPicker = HTMLInputElement.prototype.showPicker; if (typeof window.showOpenFilePicker === 'function') window.__agyOrigShowOpenFilePicker = window.showOpenFilePicker; const ensureHost = () => { let host = document.getElementById('__agy_detached_upload_host'); if (!host && document.body) { host = document.createElement('div'); host.id = '__agy_detached_upload_host'; host.style.cssText = 'display:none!important;position:fixed;left:-9999px;width:0;height:0;overflow:hidden;'; document.body.appendChild(host); } return host; }; ensureHost(); const cap = (el) => { if (el && String(el.tagName || '').toLowerCase() === 'input' && String(el.type || '').toLowerCase() === 'file') { const host = ensureHost(); if (!el.isConnected && host) { el.setAttribute('data-agy-detached', '1'); host.appendChild(el); } window.__agyCapturedFileInput = el; return true; } return false; }; HTMLInputElement.prototype.click = function() { try { if (cap(this)) return; } catch (_e) {} return window.__agyOrigInputClick.apply(this, arguments); }; HTMLElement.prototype.click = function() { try { if (cap(this)) return; } catch (_e) {} return window.__agyOrigHtmlElClick.apply(this, arguments); }; if (window.__agyOrigShowPicker) { HTMLInputElement.prototype.showPicker = function() { try { if (cap(this)) return; } catch (_e) {} return window.__agyOrigShowPicker.apply(this, arguments); }; } if (window.__agyOrigShowOpenFilePicker) { window.showOpenFilePicker = async function() { throw new DOMException('Blocked by bridge', 'AbortError'); }; } return true; })()",
     "detached_restore": "(() => { try { if (window.__agyOrigInputClick) { HTMLInputElement.prototype.click = window.__agyOrigInputClick; delete window.__agyOrigInputClick; } if (window.__agyOrigHtmlElClick) { HTMLElement.prototype.click = window.__agyOrigHtmlElClick; delete window.__agyOrigHtmlElClick; } if (window.__agyOrigShowPicker) { HTMLInputElement.prototype.showPicker = window.__agyOrigShowPicker; delete window.__agyOrigShowPicker; } if (window.__agyOrigShowOpenFilePicker) { window.showOpenFilePicker = window.__agyOrigShowOpenFilePicker; delete window.__agyOrigShowOpenFilePicker; } const h = document.getElementById('__agy_detached_upload_host'); if (h && !h.querySelector('input[data-agy-idx]')) h.remove(); delete window.__agyCapturedFileInput; } catch (_e) {} return true; })()",
     "read_pill": "(() => { const findModeBtn = () => { for (const s of ['[data-test-id=\"bard-mode-menu-button\"]', 'bard-mode-switcher button', '[data-test-id*=\"model-selector\"] button', 'button[aria-label*=\"mode\" i]', 'button[aria-label*=\"model\" i]']) { const b = document.querySelector(s); if (b && b.getBoundingClientRect().width > 0) return b; } for (const b of document.querySelectorAll('button')) { const t = (b.innerText || '').trim(); if (b.getBoundingClientRect().width > 0 && /^(?:(?:gemini\\s*)?(?:4\\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\\s|\\n|$)/i.test(t)) return b; } return document.querySelector('[data-test-id=\"bard-mode-menu-button\"]'); }; const btn = findModeBtn(); return btn ? (btn.innerText || '').trim() : ''; })()",
     "open_mode": "(() => { const findModeBtn = () => { for (const s of ['[data-test-id=\"bard-mode-menu-button\"]', 'bard-mode-switcher button', '[data-test-id*=\"model-selector\"] button', 'button[aria-label*=\"mode\" i]', 'button[aria-label*=\"model\" i]']) { const b = document.querySelector(s); if (b && b.getBoundingClientRect().width > 0) return b; } for (const b of document.querySelectorAll('button')) { if (b.getBoundingClientRect().width > 0 && /^(?:(?:gemini\\s*)?(?:4\\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\\s|\\n|$)/i.test((b.innerText || '').trim())) return b; } return document.querySelector('[data-test-id=\"bard-mode-menu-button\"]'); }; const btn = findModeBtn(); if (!btn) return false; btn.click(); return true; })()",
@@ -543,24 +548,37 @@ def choose_file_input(candidates: Sequence[Dict[str, Any]]) -> int:
             best = (s, -i, i)
     return best[2]
 
+_LOOPBACK_NO_PROXY_LOCK = threading.Lock()
+_LOOPBACK_NO_PROXY_DEPTH = 0
+_LOOPBACK_NO_PROXY_SAVED: Dict[str, Optional[str]] = {}
+
 @contextlib.contextmanager
 def _loopback_no_proxy_env():
+    global _LOOPBACK_NO_PROXY_DEPTH, _LOOPBACK_NO_PROXY_SAVED
     proxy_keys = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
     no_proxy_keys = ("NO_PROXY", "no_proxy")
-    saved = {k: os.environ.get(k) for k in (*no_proxy_keys, *proxy_keys)}
-    for k in proxy_keys:
-        os.environ.pop(k, None)
-    for k in no_proxy_keys:
-        orig = saved[k]
-        os.environ[k] = ",".join(dict.fromkeys([*(p.strip() for p in (orig or "").split(",") if p.strip()), "127.0.0.1", "localhost", "::1"]))
+    with _LOOPBACK_NO_PROXY_LOCK:
+        if _LOOPBACK_NO_PROXY_DEPTH == 0:
+            _LOOPBACK_NO_PROXY_SAVED = {k: os.environ.get(k) for k in (*no_proxy_keys, *proxy_keys)}
+            for k in proxy_keys:
+                os.environ.pop(k, None)
+            for k in no_proxy_keys:
+                orig = _LOOPBACK_NO_PROXY_SAVED[k]
+                os.environ[k] = ",".join(dict.fromkeys([*(p.strip() for p in (orig or "").split(",") if p.strip()), "127.0.0.1", "localhost", "::1"]))
+        _LOOPBACK_NO_PROXY_DEPTH += 1
     try:
         yield
     finally:
-        for k, orig in saved.items():
-            if orig is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = orig
+        with _LOOPBACK_NO_PROXY_LOCK:
+            _LOOPBACK_NO_PROXY_DEPTH = max(0, _LOOPBACK_NO_PROXY_DEPTH - 1)
+            if _LOOPBACK_NO_PROXY_DEPTH == 0:
+                saved = _LOOPBACK_NO_PROXY_SAVED
+                _LOOPBACK_NO_PROXY_SAVED = {}
+                for k, orig in saved.items():
+                    if orig is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = orig
 
 def detect_display_env() -> Dict[str, str]:
     env = os.environ.copy()
@@ -2316,7 +2334,7 @@ def _close_tab_now():
     if tid is not None:
         try:
             _cr = cdp("Target.closeTarget", targetId=tid, _response_timeout=10.0)
-            _close_ok = not (isinstance(_cr, dict) and _cr.get("success") is False)
+            _close_ok = isinstance(_cr, dict) and _cr.get("success") is not False
         except Exception: _close_ok = False
     if _closed_tid is not None:
         _can_unmark = _close_ok
@@ -2471,7 +2489,7 @@ __TAB_OPEN_BLOCK__
             mid_timeout, mid_stop = (not upstream_error and not settled), False
             if mid_timeout:
                 try: mid_stop = bool(_s_js("(" + STOP_DOM_JS_FN + ")().isStopActive()", _response_timeout=10.0))
-                except Exception: mid_stop = False
+                except Exception: mid_stop = bool(getattr(tracker, "last_stop_visible", False))
             def _extract_current_md():
                 eff_min = active_turn_idx if (isinstance(active_turn_idx, int) and active_turn_idx >= 0) else initial_count
                 res = _driver().t.extract_markdown_chunked(EXTRACT_JS_FN, RESPONSE_SELECTORS, eff_min, timeout_s=EXTRACT_EVAL_TIMEOUT_S, eval_fn=lambda expr: _s_js(expr, _response_timeout=EXTRACT_EVAL_TIMEOUT_S))
@@ -2911,7 +2929,12 @@ def relay_via_browser_harness(task_id: str, task_text: str, *, snapshot_path: Op
                     sc_kw = {"task_id": task_id, "task_text": task_text, "snapshot_path_str": upload_paths[0] if upload_paths else "", "attachments": upload_paths[1:], "gemini_url": target_url, "candidates": candidates, "thinking": thinking, "timeout": timeout, "upload_timeout": upload_timeout, "debug_upload": debug_upload, "tool_mode": tool_mode, "assets_out_dir": assets_out_dir, "slot_id": slot_id, "req_file": req_path, **({"upload_stall_fast_fail_s": upload_stall_fast_fail_s} if upload_stall_fast_fail_s is not None else {})}
                     run_env = {**detect_display_env(), **ipc_env}
                     out, _ = _run_subprocess_relay("browser-harness", [str(hbin)], lambda: _build_browser_harness_relay_script(**sc_kw), sub_timeout, run_env, task_id, task_text, attach_chars, model, target_url, timeout, redact_err=True)
-        except (WebRelayAuthError, WebRelayUploadError):
+        except WebRelayAuthError as exc:
+            if slot_acq and is_rate_limit_or_challenge_error(str(exc)):
+                with contextlib.suppress(Exception):
+                    record_browser_slot_failure(bridge_root, cfg_k, str(exc))
+            raise
+        except WebRelayUploadError:
             raise
         except WebRelayError as exc:
             err_low = str(exc).lower()
