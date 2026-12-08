@@ -53,14 +53,15 @@ if _GUARD_REPO_ROOT not in sys.path:
 from _bridge_util import (  # noqa: E402
     COLLAB_SIGNAL_PATTERN, COMPLETION_SIGNAL_PATTERN, LOCAL_CONTEXT_HINT_PATTERN, MUTATION_INTENT_PATTERN,
     _atomic_write_bytes, _atomic_write_json, _devtools_active_port_candidates, _ensure_secure_dir, _env_flag,
-    _home_dir, _local_today_str, _parse_iso_epoch, _probe_tcp_loopback, _resolve_funnel_max_archives as _funnel_max_archives,
-    _resolve_funnel_max_bytes as _funnel_max_bytes, _rotate_funnel_if_needed, _utc_now_iso,
-    flock_exclusive as _flock_ex, flock_unlock as _flock_un,
+    _home_dir, _is_flock_held, _local_today_str, _parse_iso_epoch, _probe_tcp_loopback,
+    _resolve_funnel_max_archives as _funnel_max_archives, _resolve_funnel_max_bytes as _funnel_max_bytes,
+    _rotate_funnel_if_needed, _utc_now_iso, flock_exclusive as _flock_ex, flock_unlock as _flock_un,
     is_safe_for_background_predispatch_common, load_guard_config_file, load_guard_config_normalized,
     make_ancestor_resolver as _make_ancestor_resolver, normalize_trigger_sensitivity as _normalize_trigger_sensitivity,
     normalize_ws_lower, parse_antigravity_source_metadata, parse_devtools_active_port,
-    probe_chrome_devtools_fast, resolve_bridge_root as _util_bridge_root, trim_text_at_line_boundary,
-    uds_write_frame, uuid4_str as _uuid4_str, build_tier0_file_map,
+    probe_chrome_devtools_fast, resolve_bridge_root as _util_bridge_root, resolve_max_heavy_tabs,
+    resolve_max_parallel_tabs, trim_text_at_line_boundary, uds_write_frame, uuid4_str as _uuid4_str,
+    build_tier0_file_map,
 )
 
 GUARD_VERSION = "3.2.0"
@@ -159,6 +160,8 @@ _REGEX_SPECS = (
     ("_PYTHON_BIN_RE", r"^python(?:\d+(?:\.\d+)*)?$", 0),
     ("_FANOUT_RE", r"\u5e76\u884c|fanout|\u591a(?:\u4e2a|\u79cd)(?:\u65b9\u6848|\u65b9\u5411|\u601d\u8def|\u9009\u9879)|(?:multi-?option|parallel)", re.I),
     ("_REL_FILE_RE", r"(?<![A-Za-z0-9_./:-])(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte)(?![A-Za-z0-9_.-])", 0),
+    ("_ABS_FILE_RE", r"(?<![A-Za-z0-9_./:-])/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte)(?![A-Za-z0-9_.-])", 0),
+    ("_DIR_CAND_RE", r"(?<![A-Za-z0-9_./:-])(?:\./|/)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+/?(?![A-Za-z0-9_.-])", 0),
     ("_M1_SWARM_ROLE_RE", r"^(?:planner|forensic|audit|thinker|design|review|explorer|researcher|analyzer|scout|investigator)(?:[-_]|$)", re.I),
     ("_M1_WRITE_EXEC_RE", r"(?:\[local-exec\]|\b(?:edit|patch|implement|modify|fix|write|refactor|pytest|unittest|commit|cmake|cargo|npm\s+test|make)\b|\u4fee\u6539|\u7f16\u8f91|\u7f16\u5199|\u63d0\u4ea4|\u91cd\u6784\u5b9e\u73b0)", re.I),
     ("_M1_SUBAGENT_EXEC_RE", r"(?:\[local-exec\]|\b(?:pytest|git\s+bisect|ps\s+aux|systemctl|sqlite3|run_command)\b|(?:^|\s)ss\s+-)", re.I),
@@ -365,7 +368,7 @@ def _eff_bridge_ttl_s(cfg=None):
     raw_ttl = ov if (ov is not None and 5 <= ov <= 900) else (_to_int((cfg or {}).get("bridge_in_progress_ttl_s")) or int(BRIDGE_IN_PROGRESS_ACTIVE_TTL_SECONDS))
     return min(float(BRIDGE_IN_PROGRESS_TTL_SECONDS), float(max(5, min(900, raw_ttl))))
 
-_ST_BASE = {"version": 3, "cum_read_lines": 0, "cum_read_bytes": 0, "budget_soft_nudged": False, "pending_post_nudge": None, "carryover_nudge_msg": None, "soft_warned_episode": 0, "override_local_only": False, "repo_planning_active": False, "bridge_status": "idle", "bridge_started_at": None, "bridge_in_flight_bg": False, "episode_id": 1, "last_collected_at": None, "last_decision_id": None, "pending_collect_audit": False, "prompt_turns": 0, "last_drift_hint_turn": 0, "last_drift_hint_episode": 0, "m1_primed_at": None, "m1_primed_budget": 0, "last_hot_predigest_at": None, "last_stop_audit_at": None, "last_stop_audit_diff_hash": None, "last_stop_audit_surfaced_hash": None, "last_stop_audit_cwd": None, "last_stop_audit_session_hash": None, "last_log_compress_at": None, "last_log_compress_sha": None, "last_log_compress_surfaced_sha": None, "last_log_compress_cwd": None, "last_log_compress_session_hash": None, "last_bg_job_id": None, "last_bg_job_at": None, "last_bg_job_surfaced_id": None, "last_bg_job_cwd": None, "last_bg_job_session_hash": None, "last_cwd": None, "last_git_cwd": None, "explicit_root": False}
+_ST_BASE = {"version": 3, "cum_read_lines": 0, "cum_read_bytes": 0, "budget_soft_nudged": False, "pending_post_nudge": None, "carryover_nudge_msg": None, "soft_warned_episode": 0, "override_local_only": False, "repo_planning_active": False, "bridge_status": "idle", "bridge_started_at": None, "bridge_in_flight_bg": False, "episode_id": 1, "last_collected_at": None, "last_decision_id": None, "pending_collect_audit": False, "prompt_turns": 0, "last_drift_hint_turn": 0, "last_drift_hint_episode": 0, "m1_primed_at": None, "m1_primed_budget": 0, "last_hot_predigest_at": None, "last_stop_audit_at": None, "last_stop_audit_diff_hash": None, "last_stop_audit_surfaced_hash": None, "last_stop_audit_cwd": None, "last_stop_audit_session_hash": None, "last_sidecar_audit_id": None, "last_log_compress_at": None, "last_log_compress_sha": None, "last_log_compress_surfaced_sha": None, "last_log_compress_cwd": None, "last_log_compress_session_hash": None, "last_bg_job_id": None, "last_bg_job_at": None, "last_bg_job_surfaced_id": None, "last_bg_job_cwd": None, "last_bg_job_session_hash": None, "last_cwd": None, "last_git_cwd": None, "explicit_root": False}
 _ST_LIST_CAPS = (("large_files", 0), ("large_file_ids", 0), ("nudged_tasks", -1), ("seen_tool_ids", MAX_SEEN_TOOL_IDS), ("seen_eval_prompt_hashes", 16))
 _ST_SCALARS = (("cum_read_lines", "i"), ("cum_read_bytes", "i"), ("soft_warned_episode", "i"), ("prompt_turns", "i"), ("last_drift_hint_turn", "i"), ("last_drift_hint_episode", "i"), ("m1_primed_budget", "i"), ("budget_soft_nudged", "b"), ("override_local_only", "b"), ("repo_planning_active", "b"), ("bridge_in_flight_bg", "b"), ("pending_collect_audit", "b"), ("explicit_root", "b"), ("bridge_started_at", "f"), ("last_collected_at", "f"), ("m1_primed_at", "f"), ("last_hot_predigest_at", "f"), ("last_stop_audit_at", "f"), ("last_log_compress_at", "f"), ("last_bg_job_at", "f"))
 
@@ -402,7 +405,7 @@ def _normalize_state(raw, platform):
     st["episode_id"] = ep if (ep is not None and (ep >= 1 or (ep == 0 and st["bridge_status"] == "in_progress"))) else 1
     if isinstance(ldi := raw.get("last_decision_id"), str) and ldi.strip():
         st["last_decision_id"] = ldi.strip()
-    for hk, cap in (("last_stop_audit_diff_hash", 64), ("last_stop_audit_surfaced_hash", 64), ("last_stop_audit_cwd", 512), ("last_stop_audit_session_hash", 64), ("last_log_compress_sha", 64), ("last_log_compress_surfaced_sha", 64), ("last_log_compress_cwd", 512), ("last_log_compress_session_hash", 64), ("last_bg_job_id", 64), ("last_bg_job_surfaced_id", 64), ("last_bg_job_cwd", 512), ("last_bg_job_session_hash", 64), ("last_cwd", 512), ("last_git_cwd", 512)):
+    for hk, cap in (("last_stop_audit_diff_hash", 64), ("last_stop_audit_surfaced_hash", 64), ("last_stop_audit_cwd", 512), ("last_stop_audit_session_hash", 64), ("last_sidecar_audit_id", 64), ("last_log_compress_sha", 64), ("last_log_compress_surfaced_sha", 64), ("last_log_compress_cwd", 512), ("last_log_compress_session_hash", 64), ("last_bg_job_id", 64), ("last_bg_job_surfaced_id", 64), ("last_bg_job_cwd", 512), ("last_bg_job_session_hash", 64), ("last_cwd", 512), ("last_git_cwd", 512)):
         if isinstance(hv := raw.get(hk), str) and hv.strip():
             st[hk] = hv.strip()[:cap]
     return st
@@ -991,11 +994,12 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
         carry = _s(st.pop("carryover_nudge_msg", None)) or None
         changed = carry is not None
         sa_hint = _find_completed_stop_audit_hint(st, cwd=sub_cwd)
+        sc_hint = _find_completed_sidecar_audit_hint(st, cwd=sub_cwd)
         lc_hint = _find_completed_log_compress_hint(st, cwd=sub_cwd)
         bg_hint = _find_completed_bg_job_hint(st, cwd=sub_cwd)
         if lc_hint and carry and carry.startswith("[agy-guard] Large command failure log (") and "queued for async compression" in carry:
             carry = None
-        for hint in (sa_hint, lc_hint, bg_hint):
+        for hint in (sa_hint, sc_hint, lc_hint, bg_hint):
             if hint:
                 carry = "\n".join(p for p in (carry, hint) if p)
                 changed = True
@@ -1289,13 +1293,152 @@ def _maybe_reset_archive(st, reqs):
 def _extract_repo_rel_paths(texts, *, allow_abs=False):
     out, seen = [], set()
     for txt in texts:
-        for m in _REL_FILE_RE.finditer(str(txt or "")):
-            c = m.group(0).strip()
+        s_txt = str(txt or "")
+        matches = [(m.start(), m.group(0).strip()) for m in _REL_FILE_RE.finditer(s_txt)]
+        if allow_abs:
+            matches.extend((m.start(), m.group(0).strip()) for m in _ABS_FILE_RE.finditer(s_txt))
+            matches.sort(key=lambda it: it[0])
+        for _, c in matches:
             if allow_abs or (not c.startswith(("/", "~", "..")) and "://" not in c):
                 if (c := c[2:] if c.startswith("./") else c) and c not in seen:
                     seen.add(c)
                     out.append(c)
     return out
+
+def _resolve_git_worktree_common_dir(path):
+    p = _s(path)
+    if not p:
+        return None, None
+    try:
+        cur = os.path.realpath(os.path.expanduser(p))
+    except OSError:
+        cur = os.path.abspath(os.path.expanduser(p))
+    if not os.path.isdir(cur):
+        cur = os.path.dirname(cur)
+        for _ in range(4):
+            if not cur or os.path.isdir(cur):
+                break
+            parent = os.path.dirname(cur)
+            if not parent or parent == cur:
+                break
+            cur = parent
+    if not os.path.isdir(cur):
+        return None, None
+    for _ in range(16):
+        if cur in ("/", "/tmp", "/var/tmp", "/dev/shm"):
+            break
+        dotgit = os.path.join(cur, ".git")
+        if os.path.isdir(dotgit):
+            with contextlib.suppress(OSError):
+                return cur, os.path.realpath(dotgit)
+            return None, None
+        if os.path.isfile(dotgit):
+            with contextlib.suppress(OSError):
+                with open(dotgit, "rb") as fh:
+                    raw = fh.read(4096).decode("utf-8", errors="replace")
+                gd_raw = ""
+                for ln in raw.splitlines():
+                    if ln.lower().startswith("gitdir:"):
+                        gd_raw = ln.split(":", 1)[1].strip()
+                        break
+                if gd_raw:
+                    gd_path = os.path.realpath(gd_raw if os.path.isabs(gd_raw) else os.path.join(cur, gd_raw))
+                    if os.path.isdir(gd_path):
+                        cpath = os.path.join(gd_path, "commondir")
+                        if os.path.isfile(cpath):
+                            with open(cpath, "rb") as cfh:
+                                craw = cfh.read(4096).decode("utf-8", errors="replace").strip().splitlines()
+                            cd_str = craw[0].strip() if craw else ""
+                            if cd_str:
+                                cd_path = os.path.realpath(cd_str if os.path.isabs(cd_str) else os.path.join(gd_path, cd_str))
+                                if os.path.isdir(cd_path):
+                                    return cur, cd_path
+                        return cur, gd_path
+            return None, None
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+    return None, None
+
+def _probe_browser_slots_fast(cfg, b_root=None):
+    k = resolve_max_parallel_tabs(cfg=cfg, env=os.environ)
+    h = resolve_max_heavy_tabs(max_slots=k, cfg=cfg, env=os.environ)
+    state_dir = _j(str(b_root if b_root is not None else _util_bridge_root()), "00_STATE")
+    legacy = _is_flock_held(_j(state_dir, "browser_harness.lock"))
+    sdir = _j(state_dir, "browser_slots")
+    busy = sum(1 for i in range(k) if _is_flock_held(_j(sdir, f"slot_{i}.lock")))
+    h_busy = sum(1 for i in range(h) if _is_flock_held(_j(sdir, f"heavy_{i}.lock")))
+    return {
+        "max_slots": k,
+        "busy_slots": busy,
+        "free_slots": 0 if legacy else max(0, k - busy),
+        "legacy_lock_held": legacy,
+        "all_busy": legacy or busy >= k,
+        "max_heavy_slots": h,
+        "heavy_busy_slots": h_busy,
+        "heavy_all_busy": legacy or h_busy >= h,
+    }
+
+def _compute_m2_bg_web_tabs(cfg, b_root=None):
+    base_cap = max(0, min(4, int(cfg["m2_max_bg_web_tabs"]))) if cfg.get("m2_max_bg_web_tabs") is not None else 2
+    if base_cap == 0:
+        return 0
+    slots = _probe_browser_slots_fast(cfg, b_root=b_root)
+    free_slots = int(slots.get("free_slots") or 0)
+    if (not slots.get("legacy_lock_held")) and int(slots.get("heavy_busy_slots") or 0) == 0 and free_slots >= 4 and int(slots.get("max_slots") or 0) >= 4:
+        return min(3, free_slots - 1)
+    return min(base_cap, max(0, free_slots - 1))
+
+def _m2_inflight_paths():
+    croot = _cache_root()
+    return _j(croot, "m2_inflight.json"), _j(croot, ".m2_inflight.lock")
+
+def _claim_m2_inflight(items, ttl_s=120.0):
+    if not items:
+        return []
+    _ensure_secure_dir(_cache_root())
+    jpath, lpath = _m2_inflight_paths()
+    now = time.time()
+    def _do():
+        data = {}
+        if os.path.isfile(jpath):
+            with contextlib.suppress(Exception), open(jpath, "r", encoding="utf-8") as fh:
+                if isinstance(raw := json.load(fh), dict):
+                    data = raw
+        pruned = {
+            str(k): float(v)
+            for k, v in data.items()
+            if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= (now - float(v)) <= ttl_s
+        }
+        claimed, dirty = [], len(pruned) != len(data)
+        for key, item in items:
+            if key not in pruned:
+                pruned[key] = now
+                claimed.append((key, item))
+                dirty = True
+        if dirty:
+            _atomic_write_json(jpath, pruned, mode=0o600, indent=None, fsync=False)
+        return claimed
+    return _locked(lpath, _do)
+
+def _release_m2_inflight(keys):
+    if not keys:
+        return
+    jpath, lpath = _m2_inflight_paths()
+    if not os.path.isfile(jpath):
+        return
+    def _do():
+        with contextlib.suppress(Exception), open(jpath, "r", encoding="utf-8") as fh:
+            if isinstance(raw := json.load(fh), dict):
+                changed = False
+                for k in keys:
+                    if k in raw:
+                        raw.pop(k, None)
+                        changed = True
+                if changed:
+                    _atomic_write_json(jpath, raw, mode=0o600, indent=None, fsync=False)
+    _locked(lpath, _do)
 
 def _lookup_swarm_digests(payload, rel_files):
     meta = parse_antigravity_source_metadata()
@@ -1429,7 +1572,12 @@ def _build_uds_ctx(cwd, payload):
         rcid = _s(payload.get("rootConversationId") or payload.get("root_conversation_id"))
         if cid or rcid:
             env_ctx["ANTIGRAVITY_SOURCE_METADATA"] = json.dumps({k: v for k, v in (("conversationId", cid), ("rootConversationId", rcid)) if v})
-    return {"cwd": cwd, "env": env_ctx, "caller_agy_pid": os.getppid()}
+    caller_pid = None
+    with contextlib.suppress(Exception):
+        anc = _resolve_agy_ancestor_identity()
+        if isinstance(anc, (tuple, list)) and anc and isinstance(anc[0], int) and not isinstance(anc[0], bool) and anc[0] > 0:
+            caller_pid = anc[0]
+    return {"cwd": cwd, "env": env_ctx, "caller_agy_pid": caller_pid if caller_pid is not None else os.getppid()}
 
 def _fire_and_forget_uds_frames(frames, sock_path="", timeout=0.015):
     sp = sock_path or _resolve_hot_mcp_sock()
@@ -1445,18 +1593,62 @@ def _fire_and_forget_uds_frames(frames, sock_path="", timeout=0.015):
             sent += 1
     return sent
 
-def _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=2):
+def _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=2, *, cfg=None, dedup=True):
     cap = 2 if max_tabs is None else int(max_tabs)
     if cap <= 0 or not missed or not (sp := _resolve_hot_mcp_sock()):
         return False
-    ctx = _build_uds_ctx(cwd, payload)
-    frames = [{"shim_proto": 1, "control": "bridge_digest", "id": idx, "params": {"files": [rel], "file_hashes": {rel: sha}, "per_file": True, "project": cwd, "background": True, "prefer_local_llm": True, "model": "4 Hydrogen", "thinking": "High", "source": "m2_hook"}, "context": ctx, "ctx": ctx} for idx, (rel, sha) in enumerate(missed[:cap], 1)]
-    return _fire_and_forget_uds_frames(frames, sock_path=sp) > 0
+    eff_cfg = cfg if cfg is not None else _load_guard_config_options()
+    local_ok = bool(_read_local_llm_health_cached_fast(eff_cfg))
+    norm_items = []
+    for entry in missed[:cap]:
+        rel = str(entry[0])
+        sha = str(entry[1])
+        item_proj = str(entry[3]) if len(entry) >= 4 and entry[3] else cwd
+        if len(entry) >= 3 and entry[2] is not None:
+            fsz = int(entry[2])
+        else:
+            fsz = 0
+            with contextlib.suppress(OSError):
+                fsz = int(os.path.getsize(os.path.join(item_proj, rel)))
+        norm_items.append((f"{rel}|{sha}", (rel, sha, fsz, item_proj)))
+    claimed_pairs = _claim_m2_inflight(norm_items) if dedup else norm_items
+    if not claimed_pairs:
+        return False
+    frames = []
+    ctx_cache = {}
+    for idx, (_key, (rel, sha, fsz, item_proj)) in enumerate(claimed_pairs, 1):
+        if item_proj not in ctx_cache:
+            ctx_cache[item_proj] = _build_uds_ctx(item_proj, payload)
+        ctx = ctx_cache[item_proj]
+        est_tokens = max(1, fsz // 4)
+        params = {
+            "files": [rel],
+            "file_hashes": {rel: sha},
+            "per_file": True,
+            "project": item_proj,
+            "background": True,
+            "source": "m2_hook",
+            "m2_max_bg_web_tabs": cap,
+        }
+        if est_tokens <= 1800 and local_ok:
+            params["prefer_local_llm"] = True
+        else:
+            params["prefer_local_llm"] = False
+            params["model"] = "4 Hydrogen"
+            params["thinking"] = "High"
+        frames.append({"shim_proto": 1, "control": "bridge_digest", "id": idx, "params": params, "context": ctx, "ctx": ctx})
+    sent = _fire_and_forget_uds_frames(frames, sock_path=sp)
+    if sent <= 0 and dedup:
+        _release_m2_inflight([k for k, _ in claimed_pairs])
+    return sent > 0
 
 def _run_git_bounded(cwd, args, timeout=0.4):
     import subprocess
+    eff_args = list(args)
+    if eff_args and eff_args[0] in ("diff", "show") and "--no-ext-diff" not in eff_args:
+        eff_args.insert(1, "--no-ext-diff")
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        return subprocess.run(["git", "-c", "protocol.ext.allow=never", "-c", "diff.external=", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-C", cwd, *args], capture_output=True, text=True, timeout=timeout, check=False)
+        return subprocess.run(["git", "-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-C", cwd, *eff_args], capture_output=True, text=True, timeout=timeout, check=False)
     return None
 
 def _find_git_root_dir(path, cwd=None):
@@ -1612,20 +1804,20 @@ def _predigest_dirty_hot_files(plat, cwd, cfg, payload, mode, *, deadline=None):
         return False
     b_root = _util_bridge_root()
     missed = []
-    for _, rel, full_p in sorted(cands, reverse=True):
+    for fsz, rel, full_p in sorted(cands, reverse=True):
         if deadline is not None and time.monotonic() >= deadline:
             break
         with contextlib.suppress(OSError):
             with open(full_p, "rb") as fh:
                 fsha = hashlib.sha256(fh.read()).hexdigest()
             if not _read_cached_digest_summary(b_root, rel, fsha)[1]:
-                missed.append((rel, fsha))
+                missed.append((rel, fsha, fsz))
                 if len(missed) >= 3:
                     break
-    if not missed or not _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=3):
+    if not missed or not _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=3, cfg=cfg, dedup=False):
         return False
     ep = _with_session_state(plat, payload, lambda st: (st.__setitem__("last_hot_predigest_at", time.time()) or int(st["episode_id"]), True))
-    _emit("hot_file_predigest_dispatched", plat, mode, payload, episode_id=ep, files=[r for r, _ in missed], count=len(missed), status="ok")
+    _emit("hot_file_predigest_dispatched", plat, mode, payload, episode_id=ep, files=[r for r, *_ in missed], count=len(missed), status="ok")
     return True
 
 def _parse_numstat_lines(txt):
@@ -1642,7 +1834,10 @@ def _parse_numstat_lines(txt):
 def _read_git_diff_prefix(cwd, diff_args, max_bytes=65536, timeout=0.3):
     import select, subprocess
     dl = time.monotonic() + max(0.02, float(timeout))
-    cmd = ["git", "-c", "protocol.ext.allow=never", "-c", "diff.external=", "-c", "core.fsmonitor=false", "-C", cwd, *diff_args]
+    eff_args = list(diff_args)
+    if eff_args and eff_args[0] in ("diff", "show") and "--no-ext-diff" not in eff_args:
+        eff_args.insert(1, "--no-ext-diff")
+    cmd = ["git", "-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-C", cwd, *eff_args]
     proc = None
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -1715,6 +1910,32 @@ def _parse_job_ts(job):
                 return float(ep)
     return None
 
+def _classify_stop_audit_file_tier(rel_clean):
+    rl = rel_clean.lower()
+    bn = os.path.basename(rl)
+    ext = os.path.splitext(bn)[1]
+    if (
+        bn.startswith(("readme", "changelog"))
+        or ext in (".md", ".rst", ".txt", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".lock")
+        or bn in ("package-lock.json", "composer.lock", "uv.lock", "poetry.lock", "cargo.lock")
+        or bn.endswith("-lock.json")
+    ):
+        return 2
+    stem = os.path.splitext(bn)[0]
+    if (
+        bn.startswith("test_")
+        or stem.endswith("_test")
+        or ".test." in bn
+        or ".spec." in bn
+        or rl.startswith(("tests/", "test/"))
+        or "/tests/" in rl
+        or "/test/" in rl
+    ):
+        return 1
+    if ext in ((_HOT_DIGEST_EXTS - {".md"}) | {".sh", ".toml", ".json"}):
+        return 0
+    return 2
+
 def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=None):
     if not (cfg.get("p1_stop_blind_audit", True) and cfg.get("autopilot", True)) or not cwd or not os.path.isdir(cwd):
         return False
@@ -1773,6 +1994,7 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
         if pc_changed < min_lines:
             return False
         changed, post_commit_sha = pc_changed, head_sha
+        pc_entries = {}
         for ln in r_pc.stdout.splitlines():
             cols = ln.split("\t", 2)
             if len(cols) >= 3 and not (cols[0].strip() == "-" and cols[1].strip() == "-") and (fp_rel := cols[2].strip().strip('"').replace("\\", "/")):
@@ -1788,34 +2010,52 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
                     if fp_full.startswith(git_root_real + os.sep) and os.path.isfile(fp_full):
                         rel_clean = os.path.relpath(fp_full, proj_real).replace("\\", "/")
                         if rel_clean and not rel_clean.startswith("..") and not _HOT_SECRET_RE.search(rel_clean):
-                            pc_files.append(rel_clean)
-        if not pc_files:
+                            f_add, f_del = cols[0].strip(), cols[1].strip()
+                            f_lines = (int(f_add) if f_add.isdigit() else 0) + (int(f_del) if f_del.isdigit() else 0)
+                            pc_entries[rel_clean] = pc_entries.get(rel_clean, 0) + f_lines
+        if not pc_entries:
             return False
+        pc_files = [
+            rel_p
+            for _tier, _neg_ln, rel_p in sorted(
+                ((_classify_stop_audit_file_tier(rp), -fln, rp) for rp, fln in pc_entries.items())
+            )
+        ]
     is_heavy = changed >= 400
     slots_busy = False
-    with contextlib.suppress(Exception):
-        import autopilot as ap  # type: ignore
+    ap = sys.modules.get("autopilot")
+    if ap is not None and callable(getattr(ap, "_is_fn_monkeypatched", None)) and ap._is_fn_monkeypatched(ap, "are_all_browser_slots_busy", "autopilot"):
         max_tabs = int(cfg.get("max_parallel_tabs") or 4)
         max_heavy = int(cfg.get("max_heavy_tabs") or 2)
-        if ap._is_fn_monkeypatched(ap, "are_all_browser_slots_busy", "autopilot"):
-            slots_busy = bool(ap.are_all_browser_slots_busy(max_slots=max_tabs, is_heavy=is_heavy, max_heavy_slots=max_heavy))
-        else:
-            slots = ap.get_browser_slot_summary(max_slots=max_tabs, max_heavy_slots=max_heavy)
-            slots_busy = isinstance(slots, dict) and (bool(slots.get("legacy_lock_held")) or bool(slots.get("all_busy")) or (is_heavy and bool(slots.get("heavy_all_busy"))))
+        slots_busy = bool(ap.are_all_browser_slots_busy(max_slots=max_tabs, is_heavy=is_heavy, max_heavy_slots=max_heavy))
+    else:
+        slots = _probe_browser_slots_fast(cfg)
+        slots_busy = bool(slots.get("legacy_lock_held")) or bool(slots.get("all_busy")) or (is_heavy and bool(slots.get("heavy_all_busy")))
     if slots_busy:
         return False
-    rem2 = (deadline - time.monotonic()) if deadline is not None else 0.3
-    if rem2 <= 0.02:
+    rem2 = (deadline - time.monotonic()) if deadline is not None else 0.6
+    if rem2 < 0.15:
         return False
     if post_commit_sha:
         diff_sha = post_commit_sha
         scoped_pc = pc_files[:8]
         pc_diff_cmd = ["show", "--format=", "HEAD", "--", *scoped_pc] if pc_show_mode else ["diff", "HEAD~1", "HEAD", "--", *scoped_pc]
-        pc_diff_prefix = _read_git_diff_prefix(proj_str, pc_diff_cmd, max_bytes=32768, timeout=min(0.3, rem2))
+        pc_diff_prefix = _read_git_diff_prefix(proj_str, pc_diff_cmd, max_bytes=32768, timeout=min(0.6, rem2))
         safe_pc = _redact_log_excerpt(pc_diff_prefix)
-        ask_params = {"prompt": f"Blind-audit recent commit {post_commit_sha[:12]} (`git diff HEAD~1 HEAD`) for correctness regressions, edge cases, concurrency hazards, and missing tests.\n\n```diff\n{safe_pc}\n```" if safe_pc else f"Blind-audit recent commit {post_commit_sha[:12]} (`git diff HEAD~1 HEAD`) for correctness regressions, edge cases, concurrency hazards, and missing tests.", "background": True, "diff": False, "task_type": "blind-audit", "compact": True, "project": proj_str, "source": "stop_blind_audit", "files": scoped_pc}
+        if not (safe_pc and safe_pc.strip()):
+            rem_retry = (deadline - time.monotonic()) if deadline is not None else 0.4
+            if rem_retry >= 0.25:
+                retry_cmd = ["show", "--format=", "HEAD"] if pc_show_mode else ["diff", "HEAD~1", "HEAD"]
+                pc_diff_prefix = _read_git_diff_prefix(proj_str, retry_cmd, max_bytes=32768, timeout=min(0.6, rem_retry))
+                safe_pc = _redact_log_excerpt(pc_diff_prefix)
+        if not (safe_pc and safe_pc.strip()):
+            _emit("stop_blind_audit_skipped", plat, mode, payload, changed_lines=changed, diff_sha256=diff_sha[:16], post_commit=True, reason="empty_diff", status="skipped")
+            return False
+        diff_bytes = len(safe_pc)
+        ask_params = {"prompt": f"Blind-audit recent commit {post_commit_sha[:12]} (`git diff HEAD~1 HEAD`) for correctness regressions, edge cases, concurrency hazards, and missing tests.\n\n```diff\n{safe_pc}\n```", "background": True, "diff": False, "task_type": "blind-audit", "compact": True, "project": proj_str, "source": "stop_blind_audit", "files": scoped_pc}
     else:
-        diff_prefix = _read_git_diff_prefix(cwd, diff_args, max_bytes=65536, timeout=min(0.3, rem2))
+        diff_prefix = _read_git_diff_prefix(cwd, diff_args, max_bytes=65536, timeout=min(0.6, rem2))
+        diff_bytes = len(diff_prefix)
         raw_sig = f"{r_num.stdout}\n{diff_prefix}"
         diff_sha = hashlib.sha256(raw_sig.encode("utf-8", errors="ignore")).hexdigest()
         if last_hash and last_hash == diff_sha:
@@ -1832,7 +2072,7 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
     if not _fire_and_forget_uds_frames([frame], sock_path=sp):
         return False
     ep = _with_session_state(plat, payload, lambda st: (st.update(last_stop_audit_diff_hash=diff_sha, last_stop_audit_at=time.time(), last_stop_audit_surfaced_hash=None, last_stop_audit_cwd=proj_real, last_stop_audit_session_hash=sh or None) or int(st["episode_id"]), True))
-    _emit("stop_blind_audit_dispatched", plat, mode, payload, episode_id=ep, changed_lines=changed, diff_sha256=diff_sha[:16], model=aud_m, thinking=aud_t, post_commit=bool(post_commit_sha), status="ok")
+    _emit("stop_blind_audit_dispatched", plat, mode, payload, episode_id=ep, changed_lines=changed, diff_bytes=diff_bytes, diff_sha256=diff_sha[:16], model=aud_m, thinking=aud_t, post_commit=bool(post_commit_sha), status="ok")
     return True
 
 def _read_completed_job_excerpt(job, expected_cwd="", max_chars=1200):
@@ -1966,6 +2206,64 @@ def _find_completed_bg_job_hint(st, cwd=None):
         exact_id_match=True,
     )
 
+def _find_completed_sidecar_audit_hint(st, cwd=None):
+    audits_dir = _j(str(_util_bridge_root()), "00_STATE", "swarm_sidecar", "audits")
+    if not os.path.isdir(audits_dir):
+        return None
+    eff_cwd = _s(cwd) or _s(st.get("last_git_cwd")) or _s(st.get("last_cwd"))
+    if not eff_cwd or not os.path.isdir(eff_cwd):
+        return None
+    try:
+        cwd_real = os.path.realpath(os.path.expanduser(eff_cwd))
+    except OSError:
+        cwd_real = ""
+    _, cur_common = _resolve_git_worktree_common_dir(cwd_real) if cwd_real else (None, None)
+    if not cwd_real and not cur_common:
+        return None
+    t0 = time.monotonic()
+    cands = []
+    with contextlib.suppress(OSError), os.scandir(audits_dir) as it:
+        for e in it:
+            if e.name.endswith(".meta.json") and not e.name.startswith("."):
+                with contextlib.suppress(OSError):
+                    cands.append((e.stat().st_mtime, e.path))
+    last_id = _s(st.get("last_sidecar_audit_id"))
+    for _, mp in sorted(cands, reverse=True)[:16]:
+        if (time.monotonic() - t0) > 0.0045:
+            break
+        with contextlib.suppress(Exception), open(mp, "rb") as fh:
+            meta = json.loads(fh.read(65536).decode("utf-8", errors="replace"))
+        if not isinstance(meta, dict):
+            continue
+        m_common = _s(meta.get("git_common_dir"))
+        m_wt = _s(meta.get("worktree"))
+        matched = False
+        if cur_common and m_common:
+            with contextlib.suppress(OSError):
+                matched = os.path.realpath(os.path.expanduser(m_common)) == cur_common
+        if not matched and cwd_real and m_wt:
+            with contextlib.suppress(OSError):
+                matched = os.path.realpath(os.path.expanduser(m_wt)) == cwd_real
+        if not matched:
+            continue
+        aid = _s(meta.get("id") or meta.get("job_id") or os.path.basename(mp))
+        if not aid:
+            continue
+        if last_id and last_id == aid:
+            return None
+        rpath, excerpt = _read_completed_job_excerpt(
+            {"result_path": meta.get("result_path"), "result_preview": meta.get("summary")},
+            expected_cwd=m_wt or cwd_real,
+            max_chars=1200,
+        )
+        if not excerpt:
+            continue
+        st["last_sidecar_audit_id"] = aid[:64]
+        jid = _s(meta.get("job_id")) or aid
+        loc = f", result_path={rpath}" if rpath else ""
+        return f"[agy-guard] Sidecar incremental blind-audit completed (audit_id={aid}, job_id={jid}{loc}):\n{excerpt}"
+    return None
+
 def _match_m1_readonly_role(tname, args):
     if tname == "swarm":
         if _s(args.get("action")).lower() != "add":
@@ -1997,6 +2295,165 @@ def _format_m1_deny_reason(tname, wname, raw_txt, args):
     p_ex = " ".join(raw_txt.split())[:140].replace('"', "'") or "<focused question>"
     return f'[agy-guard M1] Read-only role {wname!r} ({tname}) redirected: offload heavy reading/planning/audits FIRST via mcp_agy-gemini-bridge_bridge_run(project=".", files="{files_s}", model="4 Neon", thinking="XHigh", background=true, prompt="{p_ex}") or warm CLI `agy-bridge ask -f {files_s} "{p_ex}"`. Escape hatch: add [local-exec] to brief/Prompt if local execution is strictly required, or retry once if bridge is unavailable.'
 
+_DIR_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "this", "that", "from", "into", "only", "read", "file", "files",
+    "line", "lines", "all", "not", "are", "use", "via", "add", "fix", "edit", "audit", "review",
+    "inspect", "check", "refactor", "implement", "write", "update", "brief", "task", "tasks",
+    "module", "modules", "subdir", "directory", "dir", "repo", "codebase", "safely", "first",
+})
+
+def _resolve_m2_file_entry(raw_rel, cwd_real, cwd_wt_root, cwd_common_dir):
+    norm_rel = raw_rel.strip().replace("\\", "/")
+    if not norm_rel or norm_rel.startswith("~") or "://" in norm_rel or ".." in norm_rel.split("/") or _HOT_SECRET_RE.search(norm_rel):
+        return None
+    if norm_rel.startswith("/"):
+        real_fp = os.path.realpath(norm_rel)
+        if not os.path.isfile(real_fp):
+            return None
+        in_cwd = False
+        with contextlib.suppress(ValueError):
+            in_cwd = os.path.commonpath([cwd_real, real_fp]) == cwd_real
+        if in_cwd:
+            proj_root = cwd_wt_root or cwd_real
+            with contextlib.suppress(ValueError):
+                if os.path.commonpath([proj_root, real_fp]) != proj_root:
+                    proj_root = cwd_real
+        else:
+            if not cwd_common_dir:
+                return None
+            wt_root, cand_common = _resolve_git_worktree_common_dir(real_fp)
+            if not wt_root or not cand_common or cand_common != cwd_common_dir:
+                return None
+            try:
+                if os.path.commonpath([wt_root, real_fp]) != wt_root:
+                    return None
+            except ValueError:
+                return None
+            proj_root = wt_root
+        rel_out = os.path.relpath(real_fp, proj_root).replace("\\", "/")
+    else:
+        rel_clean = norm_rel[2:] if norm_rel.startswith("./") else norm_rel
+        real_fp = os.path.realpath(os.path.join(cwd_real, rel_clean))
+        if not os.path.isfile(real_fp):
+            return None
+        try:
+            if os.path.commonpath([cwd_real, real_fp]) != cwd_real:
+                return None
+        except ValueError:
+            return None
+        proj_root = cwd_wt_root or cwd_real
+        with contextlib.suppress(ValueError):
+            if os.path.commonpath([proj_root, real_fp]) != proj_root:
+                proj_root = cwd_real
+        rel_out = os.path.relpath(real_fp, proj_root).replace("\\", "/")
+    if not rel_out or rel_out.startswith("..") or _HOT_SECRET_RE.search(rel_out) or any(seg in f"/{rel_out}" for seg in _HOT_SKIP_SEGS):
+        return None
+    return rel_out, real_fp, proj_root
+
+def _extract_repo_dir_candidates(texts, cwd_real, cwd_wt_root, cwd_common_dir, extra_roots=()):
+    out, seen_dirs, seen_toks = [], set(), set()
+    roots = [cwd_real]
+    for r in (cwd_wt_root, *extra_roots):
+        if r and r not in roots:
+            roots.append(r)
+    for txt in texts:
+        for m in _DIR_CAND_RE.finditer(str(txt or "")):
+            tok = m.group(0).strip().rstrip("/")
+            if not tok or tok in (".", "..") or tok.startswith("~") or "://" in tok or ".." in tok.split("/"):
+                continue
+            if tok.lower() in _DIR_STOPWORDS or tok in seen_toks:
+                continue
+            seen_toks.add(tok)
+            if len(seen_toks) > 64:
+                break
+            if os.path.splitext(tok)[1].lower() in _HOT_DIGEST_EXTS:
+                continue
+            if any(seg in f"/{tok}/" for seg in _HOT_SKIP_SEGS) or _HOT_SECRET_RE.search(tok):
+                continue
+            if tok.startswith("/"):
+                real_d = os.path.realpath(tok)
+                if real_d in seen_dirs or not os.path.isdir(real_d):
+                    continue
+                in_cwd = False
+                with contextlib.suppress(ValueError):
+                    in_cwd = os.path.commonpath([cwd_real, real_d]) == cwd_real
+                if in_cwd:
+                    pr = cwd_wt_root or cwd_real
+                    if real_d == pr:
+                        continue
+                    seen_dirs.add(real_d)
+                    out.append((real_d, pr))
+                elif cwd_common_dir:
+                    wt_root, cand_common = _resolve_git_worktree_common_dir(real_d)
+                    if wt_root and cand_common == cwd_common_dir and real_d != wt_root:
+                        seen_dirs.add(real_d)
+                        out.append((real_d, wt_root))
+            else:
+                rel_d = tok[2:] if tok.startswith("./") else tok
+                cands = [rel_d]
+                if "." in rel_d and "/" not in rel_d:
+                    cands.append(rel_d.replace(".", "/"))
+                for sub in cands:
+                    matched_root = False
+                    for pr in roots:
+                        cand_d = os.path.realpath(os.path.join(pr, sub))
+                        if cand_d in seen_dirs or cand_d == pr or not os.path.isdir(cand_d):
+                            continue
+                        with contextlib.suppress(ValueError):
+                            if os.path.commonpath([pr, cand_d]) == pr:
+                                seen_dirs.add(cand_d)
+                                out.append((cand_d, pr))
+                                matched_root = True
+                                break
+                    if matched_root:
+                        break
+            if len(out) >= 3:
+                return out
+        if len(seen_toks) > 64:
+            break
+    return out
+
+def _scan_dir_fallback_files(dir_entries, existing_fps, deadline):
+    raw_cands = []
+    def _walk(cur_dir, proj_root, depth):
+        if time.monotonic() >= deadline or depth > 2:
+            return
+        with contextlib.suppress(OSError), os.scandir(cur_dir) as it:
+            for e in it:
+                if time.monotonic() >= deadline:
+                    return
+                if e.name.startswith("."):
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    if depth < 2 and not any(seg in f"/{e.name}/" for seg in _HOT_SKIP_SEGS):
+                        _walk(e.path, proj_root, depth + 1)
+                elif e.is_file(follow_symlinks=False):
+                    if os.path.splitext(e.name)[1].lower() not in _HOT_DIGEST_EXTS:
+                        continue
+                    with contextlib.suppress(OSError):
+                        real_fp = os.path.realpath(e.path)
+                        if real_fp in existing_fps:
+                            continue
+                        rel_out = os.path.relpath(real_fp, proj_root).replace("\\", "/")
+                        if rel_out.startswith("..") or _HOT_SECRET_RE.search(rel_out) or any(seg in f"/{rel_out}" for seg in _HOT_SKIP_SEGS):
+                            continue
+                        fsz = int(e.stat(follow_symlinks=False).st_size)
+                        if 0 < fsz <= 2_000_000:
+                            raw_cands.append((fsz, real_fp, rel_out, proj_root))
+    for dir_real, proj_root in dir_entries[:3]:
+        if time.monotonic() >= deadline:
+            break
+        _walk(dir_real, proj_root, 0)
+    out = []
+    for fsz, real_fp, rel_out, proj_root in sorted(raw_cands, key=lambda x: x[0], reverse=True):
+        if time.monotonic() >= deadline or len(out) >= 5:
+            break
+        lc, sha, tier0_map = build_tier0_file_map(real_fp, rel_out, max_symbols=12)
+        if lc > 250 and sha:
+            existing_fps.add(real_fp)
+            out.append((rel_out, real_fp, lc, sha, tier0_map, fsz, proj_root))
+    return out
+
 def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm"):
     if tool_name == "invoke_subagent":
         text = args.get("Prompt") if isinstance(args.get("Prompt"), str) else args.get("prompt")
@@ -2011,34 +2468,45 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
             return None
         tasks_txt = [str(t) for t in args["tasks"]] if isinstance(args.get("tasks"), list) else []
     t0 = time.monotonic()
-    raw_rels = _extract_repo_rel_paths([text] + tasks_txt, allow_abs=(tool_name == "invoke_subagent"))
+    raw_rels = _extract_repo_rel_paths([text] + tasks_txt, allow_abs=True)
     refs = _lookup_swarm_digests(payload, raw_rels)
     b_root = _util_bridge_root()
     legacy_unbacked = bool(refs) and not any(os.path.isfile(os.path.join(str(b_root), dp)) for dp in refs)
-    if not legacy_unbacked and cfg.get("m2_predigest_inline", True) and raw_rels:
+    if not legacy_unbacked and cfg.get("m2_predigest_inline", True):
         cwd = _extract_payload_cwd(payload)
+        cwd_real = os.path.realpath(cwd) if cwd else ""
+        cwd_wt_root, cwd_common_dir = _resolve_git_worktree_common_dir(cwd_real) if cwd_real else (None, None)
         meta_src = parse_antigravity_source_metadata()
         rcid = meta_src.get("root_conversation_id") or meta_src.get("conversation_id") or (_s(payload.get("rootConversationId") or payload.get("conversationId")) if isinstance(payload, dict) else "")
-        scanned = []
+        scanned, seen_fps, extra_roots = [], set(), []
+        m2_deadline = t0 + 0.080
         for rel in raw_rels[:8]:
-            if (time.monotonic() - t0) > 0.065:
+            if time.monotonic() >= m2_deadline:
                 break
-            norm_rel = rel.replace("\\", "/")
-            if norm_rel.startswith(("/", "~", "..")) or "/tmp/" in norm_rel or ".." in norm_rel.split("/"):
+            if (resolved := _resolve_m2_file_entry(rel, cwd_real, cwd_wt_root, cwd_common_dir)) is None:
                 continue
-            real_fp = os.path.realpath(os.path.join(cwd, norm_rel))
-            with contextlib.suppress(ValueError, OSError):
-                if os.path.commonpath([cwd, real_fp]) == cwd and os.path.isfile(real_fp) and (fsz := os.path.getsize(real_fp)) <= 2_000_000:
+            norm_rel, real_fp, proj_root = resolved
+            if real_fp in seen_fps:
+                continue
+            with contextlib.suppress(OSError):
+                if (fsz := os.path.getsize(real_fp)) <= 2_000_000:
                     lc, sha, tier0_map = build_tier0_file_map(real_fp, norm_rel, max_symbols=12)
                     if lc > 0 and sha:
-                        scanned.append((norm_rel, real_fp, lc, sha, tier0_map, fsz))
+                        seen_fps.add(real_fp)
+                        if proj_root not in extra_roots:
+                            extra_roots.append(proj_root)
+                        scanned.append((norm_rel, real_fp, lc, sha, tier0_map, fsz, proj_root))
+        if len(scanned) < 5 and time.monotonic() < m2_deadline and cwd_real:
+            dir_cands = _extract_repo_dir_candidates([text] + tasks_txt, cwd_real, cwd_wt_root, cwd_common_dir, extra_roots=extra_roots)
+            if dir_cands:
+                scanned.extend(_scan_dir_fallback_files(dir_cands, seen_fps, m2_deadline))
         ge_250 = [x for x in scanned if x[2] >= 250]
         ge_150 = [x for x in scanned if x[2] >= 150]
         total_bytes = sum(x[5] for x in scanned)
         selected = (ge_250 if ge_250 else (ge_150 if len(ge_150) >= 2 else (scanned if (len(scanned) >= 2 or total_bytes >= 16384) else [])))[:5]
-        if selected and (time.monotonic() - t0) <= 0.065:
+        if selected and (time.monotonic() - t0) <= 0.085:
             entries, missed, cached_refs, cached_n, tier0_n = [], [], [], 0, 0
-            for rel, _fp, _lc, sha, tier0_map, _fsz in selected:
+            for rel, _fp, _lc, sha, tier0_map, fsz, proj_root in selected:
                 dp_rel, summary = _read_cached_digest_summary(b_root, rel, sha, root_cid=rcid)
                 if dp_rel and summary:
                     cached_n += 1
@@ -2047,7 +2515,7 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
                 else:
                     tier0_n += 1
                     entries.append(f"- {tier0_map}")
-                    missed.append((rel, sha))
+                    missed.append((rel, sha, fsz, proj_root))
             hdr = '\n\n[agy-bridge-worker] VERIFIED FILE MAP — read cached Digest [path] below FIRST or offload multi-file/deep reads via warm CLI (`agy-bridge digest <files>` / `agy-bridge ask -f <files> "<q>"`) before <=150L slices.\n'
             max_ch = max(360, min(3200, int(cfg.get("m2_inline_max_chars") or 1800)))
             body_lines, cur_len = [], len(hdr)
@@ -2062,9 +2530,9 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
                 footer = footer[:max_ch]
             tier_lbl = "cached" if cached_n > 0 else "tier0_map"
             _emit("swarm_digest_inlined", plat, mode, payload, event_type="swarm_digest_inlined", tier=tier_lbl, cached_count=cached_n, tier0_count=tier0_n, files=[x[0] for x in selected], status="ok")
-            max_tabs = max(0, min(4, int(cfg["m2_max_bg_web_tabs"]))) if cfg.get("m2_max_bg_web_tabs") is not None else 2
-            if missed and (time.monotonic() - t0) <= 1.5 and _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=max_tabs):
-                _emit("swarm_digest_predispatched", plat, mode, payload, event_type="swarm_digest_predispatched", files=[r for r, _ in missed[:max(0, max_tabs)]], status="ok")
+            max_tabs = _compute_m2_bg_web_tabs(cfg, b_root=b_root)
+            if missed and (time.monotonic() - t0) <= 1.5 and _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=max_tabs, cfg=cfg):
+                _emit("swarm_digest_predispatched", plat, mode, payload, event_type="swarm_digest_predispatched", files=[r for r, *_ in missed[:max(0, max_tabs)]], status="ok")
             _emit("swarm_s1_injected", plat, mode, payload, event_type="swarm_s1_injected", tier="m2_map", worker_name=wname, status="ok")
             return footer
     if tool_name == "invoke_subagent":
@@ -2770,8 +3238,10 @@ def _handle_stop(plat, payload, mode):
         elif (not has_exp or not cwd or not os.path.isdir(cwd)) and last_cwd and os.path.isdir(last_cwd):
             cwd = last_cwd
     if opts.get("autopilot", True) and mode != "off":
-        stop_dl = time.monotonic() + 1.2
-        _predigest_dirty_hot_files(plat, cwd, opts, eff_payload, mode, deadline=stop_dl)
+        t_stop = time.monotonic()
+        stop_dl = t_stop + 1.6
+        predigest_dl = min(t_stop + 0.5, stop_dl - 0.9)
+        _predigest_dirty_hot_files(plat, cwd, opts, eff_payload, mode, deadline=predigest_dl)
         if time.monotonic() < stop_dl:
             _maybe_dispatch_stop_blind_audit(plat, cwd, opts, eff_payload, mode, deadline=stop_dl)
     return {}

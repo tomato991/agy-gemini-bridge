@@ -396,57 +396,62 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
 
     fn = getattr(bridge, "cmd_run", None)
     patched = fn is not None and (type(fn).__module__.startswith("unittest.mock") or hasattr(fn, "assert_called") or getattr(fn, "__module__", None) != getattr(bridge, "__name__", "bridge") or getattr(fn, "__name__", None) != "cmd_run")
-    if not patched and os.environ.get("AGY_BRIDGE_MCP_SYNC_DIRECT", "") != "1":
+    if not patched:
         with _scoped_ctx_env(p["ctx"]):
+            sync_direct = os.environ.get("AGY_BRIDGE_MCP_SYNC_DIRECT", "") == "1"
             b_root = resolve_bridge_root(None)
-        if _wait_slots(autopilot, b_root, _is_heavy_compat(autopilot, p["model"], p["thinking"]), _env_num("AGY_BRIDGE_LOCK_FAST_FAIL_S", 15.0, 0.0)):
-            if not bool((q := _spawn_bg(_resolve_run_source(args, "mcp_run"))).get("dispatched", False)):
-                _log_correlation("error", note=_s(q, "error", _s(q, "reason", "browser_busy_spawn_failed")))
-                return _json_resp(q, is_error=True)
-            _log_correlation("start", task_id=(jid := str(q["job_id"])), note="queued_async:browser_busy")
-            return _json_resp({"ok": True, "status": "queued_async", "reason": "browser_busy", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}')"})
-        if os.environ.get("AGY_BRIDGE_MCP_SYNC_AUTO_PROMOTE", "1") == "1":
+            lock_ff = _env_num("AGY_BRIDGE_LOCK_FAST_FAIL_S", 15.0, 0.0)
+            auto_promote = os.environ.get("AGY_BRIDGE_MCP_SYNC_AUTO_PROMOTE", "1") == "1"
             raw_ovr = (os.environ.get("AGY_BRIDGE_MCP_SYNC_BUDGET_S") or os.environ.get("AGY_BRIDGE_SYNC_BUDGET_S") or "").strip()
             base_budget = _env_num("AGY_BRIDGE_MCP_SYNC_BUDGET_S", _env_num("AGY_BRIDGE_SYNC_BUDGET_S", 120.0, 0.01), 0.01)
-            eff_budget = base_budget
-            if not raw_ovr:
-                h_busy, h_max = 0, int(p["cfg"].get("max_heavy_tabs") or 2)
-                with contextlib.suppress(Exception):
-                    if callable(sfn := getattr(autopilot, "get_browser_slot_pool_status", None)):
-                        sst = sfn(bridge_root=b_root, max_slots=p["cfg"].get("max_parallel_tabs"), max_heavy_slots=h_max)
-                        if isinstance(sst, dict):
-                            h_busy = int(sst.get("heavy_busy_slots") or 0)
-                            h_max = int(sst.get("max_heavy_slots") or h_max)
-                with contextlib.suppress(Exception):
-                    import pool_router
-                    eff_budget = pool_router.resolve_adaptive_sync_budget_s(
-                        base_budget,
-                        task_type=str(p["task_type"]),
-                        model=str(p["model"]),
-                        thinking=str(p["thinking"]),
-                        heavy_busy=h_busy,
-                        max_heavy=h_max,
-                        prompt_chars=len(p["prompt"]),
-                        explicit_override=False,
-                    )
-            budget = min(float(p["timeout_s"]), eff_budget)
-            def _promote():
-                if not bool((pr := _spawn_bg(_resolve_run_source(args, "mcp_run"))).get("dispatched", False)):
-                    _log_correlation("error", note=_s(pr, "error", _s(pr, "reason", "auto_promote_spawn_failed")))
-                    return _json_resp(pr, is_error=True)
-                _log_correlation("start", task_id=(jid := str(pr["job_id"])))
-                wr = _ensure_chat_url(autopilot, jid, wr) if isinstance(wr := _wait_job_budget(autopilot, jid, budget, include_full_text=p["include_full_text"]), dict) else wr
-                if wr.get("timed_out"):
-                    return _json_resp({"ok": True, "status": "promoted_to_async", "reason": "sync_budget_exceeded", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}')", **({"chat_url": wr["chat_url"]} if wr.get("chat_url") else {})})
-                if wr.get("ok"):
-                    rp = wr.get("result_path")
-                    body, cmeta = _compact_reingest_body(autopilot, _read_quiet(rp) or (wr["result_text"] if isinstance(wr.get("result_text"), str) else ""), str(rp) if rp else None, p["cfg"], include_full_text=p["include_full_text"])
-                    if cmeta and cmeta.get("compacted") and not wr.get("reingest_saved_chars"):
-                        wr = {**wr, "reingest_saved_chars": cmeta.get("saved_chars")}
-                    return _fmt_md(f"[agy-bridge] task_id={wr.get('task_id') or jid} channel={wr.get('channel')} model={wr.get('model') or p['model']} thinking={wr.get('thinking') or p['thinking']} elapsed_ms={wr.get('elapsed_ms')}", rp, body, wr), False
-                return _json_resp(wr, is_error=True)
-            fk = None if (p["no_cache"] or p["files"] or p["diff"]) else f"run:{hashlib.sha256((' '.join(p['prompt'].split()) + '|' + p['task_type'] + '|' + str(p['model']) + '|' + str(p['preset'] or '')).encode()).hexdigest()[:16]}"
-            return _run_single_flight(fk, p["timeout_s"], _promote)[0]
+        if not sync_direct:
+            if _wait_slots(autopilot, b_root, _is_heavy_compat(autopilot, p["model"], p["thinking"]), lock_ff):
+                if not bool((q := _spawn_bg(_resolve_run_source(args, "mcp_run"))).get("dispatched", False)):
+                    _log_correlation("error", note=_s(q, "error", _s(q, "reason", "browser_busy_spawn_failed")))
+                    return _json_resp(q, is_error=True)
+                _log_correlation("start", task_id=(jid := str(q["job_id"])), note="queued_async:browser_busy")
+                return _json_resp({"ok": True, "status": "queued_async", "reason": "browser_busy", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}')"})
+            if auto_promote:
+                eff_budget = base_budget
+                if not raw_ovr:
+                    h_busy, h_max = 0, int(p["cfg"].get("max_heavy_tabs") or 2)
+                    with contextlib.suppress(Exception):
+                        if callable(sfn := getattr(autopilot, "get_browser_slot_pool_status", None)):
+                            sst = sfn(bridge_root=b_root, max_slots=p["cfg"].get("max_parallel_tabs"), max_heavy_slots=h_max)
+                            if isinstance(sst, dict):
+                                h_busy = int(sst.get("heavy_busy_slots") or 0)
+                                h_max = int(sst.get("max_heavy_slots") or h_max)
+                    with contextlib.suppress(Exception):
+                        import pool_router
+                        eff_budget = pool_router.resolve_adaptive_sync_budget_s(
+                            base_budget,
+                            task_type=str(p["task_type"]),
+                            model=str(p["model"]),
+                            thinking=str(p["thinking"]),
+                            heavy_busy=h_busy,
+                            max_heavy=h_max,
+                            prompt_chars=len(p["prompt"]),
+                            explicit_override=False,
+                        )
+                budget = min(float(p["timeout_s"]), eff_budget)
+                def _promote():
+                    if not bool((pr := _spawn_bg(_resolve_run_source(args, "mcp_run"))).get("dispatched", False)):
+                        _log_correlation("error", note=_s(pr, "error", _s(pr, "reason", "auto_promote_spawn_failed")))
+                        return _json_resp(pr, is_error=True)
+                    _log_correlation("start", task_id=(jid := str(pr["job_id"])))
+                    wr = _ensure_chat_url(autopilot, jid, wr) if isinstance(wr := _wait_job_budget(autopilot, jid, budget, include_full_text=p["include_full_text"]), dict) else wr
+                    if wr.get("timed_out"):
+                        return _json_resp({"ok": True, "status": "promoted_to_async", "reason": "sync_budget_exceeded", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}')", **({"chat_url": wr["chat_url"]} if wr.get("chat_url") else {})})
+                    if wr.get("ok"):
+                        rp = wr.get("result_path")
+                        body, cmeta = _compact_reingest_body(autopilot, _read_quiet(rp) or (wr["result_text"] if isinstance(wr.get("result_text"), str) else ""), str(rp) if rp else None, p["cfg"], include_full_text=p["include_full_text"])
+                        if cmeta and cmeta.get("compacted") and not wr.get("reingest_saved_chars"):
+                            wr = {**wr, "reingest_saved_chars": cmeta.get("saved_chars")}
+                        return _fmt_md(f"[agy-bridge] task_id={wr.get('task_id') or jid} channel={wr.get('channel')} model={wr.get('model') or p['model']} thinking={wr.get('thinking') or p['thinking']} elapsed_ms={wr.get('elapsed_ms')}", rp, body, wr), False
+                    return _json_resp(wr, is_error=True)
+                fk_raw = f"{' '.join(p['prompt'].split())}|{p['task_type']}|{p['model']}|{p['thinking']}|{p['mode']}|{int(bool(p['compact']))}|{p['preset'] or ''}"
+                fk = None if (p["no_cache"] or p["files"] or p["diff"]) else f"run:{hashlib.sha256(fk_raw.encode()).hexdigest()[:16]}"
+                return _run_single_flight(fk, p["timeout_s"], _promote)[0]
 
     _log_correlation("start")
     t0 = time.monotonic()
@@ -602,7 +607,7 @@ def _get_bg_digest_executor():
     with _INFLIGHT_LOCK:
         if _BG_DIGEST_EXEC is None:
             import concurrent.futures
-            _BG_DIGEST_EXEC = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="agy-m2-digest")
+            _BG_DIGEST_EXEC = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="agy-m2-digest")
         return _BG_DIGEST_EXEC
 
 def _extract_per_file_digest_section(full_md: str, rel_path: str) -> str:
@@ -661,7 +666,9 @@ def _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schem
             with _scoped_ctx_env(ctx):
                 from _bridge_util import load_guard_config_file
                 cfg = load_guard_config_file()
-                max_tabs = int(params.get("m2_max_bg_web_tabs") or cfg.get("m2_max_bg_web_tabs") or pool_router.DEFAULT_M2_MAX_BG_WEB_TABS)
+                raw_mt = params.get("m2_max_bg_web_tabs")
+                cfg_mt = cfg.get("m2_max_bg_web_tabs")
+                max_tabs = int(raw_mt if raw_mt is not None else (cfg_mt if cfg_mt is not None else pool_router.DEFAULT_M2_MAX_BG_WEB_TABS))
                 wrote_local = False
                 if prefer_local and len(rels) == 1:
                     rp0 = rels[0]

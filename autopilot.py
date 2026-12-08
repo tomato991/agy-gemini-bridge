@@ -2,7 +2,7 @@
 """Persistent Background Autopilot & Async Job Manager for agy-gemini-bridge."""
 from __future__ import annotations
 
-import argparse, contextlib, copy, functools, hashlib, inspect, json, os, re, signal, socket, subprocess, sys, threading, time
+import argparse, contextlib, copy, errno, functools, hashlib, inspect, json, os, re, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -89,31 +89,45 @@ def _supports_kw(fn: Any, key: str) -> bool:
         ps = inspect.signature(fn).parameters
         return key in ps or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values())
     return False
-def _track_spawned_worker_pid(pid: int) -> None:
-    if pid <= 0:
-        return
+def _track_spawned_worker_pid(pid: int, proc: Optional[subprocess.Popen] = None) -> None:
     with _SPAWNED_WORKER_PIDS_LOCK:
-        while len(_SPAWNED_WORKER_PIDS) >= _MAX_TRACKED_WORKER_PIDS:
-            _SPAWNED_WORKER_PIDS.pop()
-        _SPAWNED_WORKER_PIDS.add(pid)
+        if pid > 0:
+            while len(_SPAWNED_WORKER_PIDS) >= _MAX_TRACKED_WORKER_PIDS:
+                _SPAWNED_WORKER_PIDS.pop()
+            _SPAWNED_WORKER_PIDS.add(pid)
+        if proc is not None:
+            _SPAWNED_PROCS.append(proc)
 def _reap_spawned_workers() -> List[int]:
     with _SPAWNED_WORKER_PIDS_LOCK:
-        pids = list(_SPAWNED_WORKER_PIDS)
+        procs = list(_SPAWNED_PROCS)
+        tracked = set(_SPAWNED_WORKER_PIDS)
+    live_procs: List[subprocess.Popen] = []
+    proc_pids: Set[int] = set()
     reaped: List[int] = []
-    for pid in pids:
+    for p in procs:
+        pid = getattr(p, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            proc_pids.add(pid)
+        if _safe_poll(p) is None:
+            live_procs.append(p)
+        elif isinstance(pid, int) and pid > 0 and pid in tracked:
+            reaped.append(pid)
+    for pid in (p for p in tracked if p not in proc_pids):
         still_running = False
         with contextlib.suppress(ChildProcessError, OSError):
             wpid, _ = os.waitpid(pid, os.WNOHANG)
             still_running = (wpid == 0)
         if not still_running:
             reaped.append(pid)
-    if reaped:
-        with _SPAWNED_WORKER_PIDS_LOCK:
+    with _SPAWNED_WORKER_PIDS_LOCK:
+        polled_set = set(procs)
+        live_set = set(live_procs)
+        _SPAWNED_PROCS[:] = [p for p in _SPAWNED_PROCS if (p in live_set or p not in polled_set)]
+        if reaped:
             _SPAWNED_WORKER_PIDS.difference_update(reaped)
     return reaped
 def _reap_spawned_procs() -> None:
     _reap_spawned_workers()
-    if _SPAWNED_PROCS: _SPAWNED_PROCS[:] = [p for p in _SPAWNED_PROCS if _safe_poll(p) is None]
 def _safe_poll(proc: subprocess.Popen) -> Optional[int]:
     try: return proc.poll()
     except Exception: return 0
@@ -207,7 +221,7 @@ def resolve_model_routing(cfg: Mapping[str, Any], *, task_type: str = "research"
         return em, et, 360
     return em, et, (240 if (is_pa or is_ex or "neon" in lm or "hydrogen" in lm) else 180)
 @contextlib.contextmanager
-def _sidecar_flock(lock_path: Path) -> Iterator[None]:
+def _sidecar_flock(lock_path: Path, *, timeout_s: Optional[float] = None) -> Iterator[None]:
     _ensure_secure_dir(lock_path.parent)
     if fcntl is None:
         yield
@@ -215,7 +229,20 @@ def _sidecar_flock(lock_path: Path) -> Iterator[None]:
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         with contextlib.suppress(OSError): os.chmod(lock_path, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if timeout_s is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            dl = time.monotonic() + max(0.0, float(timeout_s))
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                        raise
+                    if time.monotonic() >= dl:
+                        raise TimeoutError(f"Timed out waiting for lock {lock_path}") from exc
+                    time.sleep(min(0.02, max(0.002, dl - time.monotonic())))
         try: yield
         finally:
             with contextlib.suppress(OSError): fcntl.flock(fd, fcntl.LOCK_UN)
@@ -278,7 +305,8 @@ def trigger_background_warm_daemon(*, force: bool = False, pool_size: Optional[i
     cmd = [sys.executable, "-B", str(bridge_py), "--no-sync"] + (["--bridge-root", str(bridge_root)] if bridge_root else []) + ["daemon", "start"] + (["--pool-size", str(int(pool_size))] if pool_size is not None else [])
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, env={**os.environ, "AGY_DISABLE_BRIDGE_GUARD_HOOK": "1"})
-        _SPAWNED_PROCS.append(proc)
+        with _SPAWNED_WORKER_PIDS_LOCK:
+            _SPAWNED_PROCS.append(proc)
         _reap_spawned_procs()
         return {"started": True, "already_running": False, "launcher_pid": proc.pid}
     except Exception as exc: return {"started": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -513,9 +541,9 @@ def _read_job_file(path: Path) -> Optional[Dict[str, Any]]:
 @contextlib.contextmanager
 def _jobs_dir_lock(jobs_root: Optional[Path] = None) -> Iterator[None]:
     with _sidecar_flock((jobs_root if jobs_root is not None else jobs_dir()) / ".jobs.lock"): yield
-def _mutate_job(job_path: Path, mutator: Callable[[Dict[str, Any]], Any], fallback_record: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _mutate_job(job_path: Path, mutator: Callable[[Dict[str, Any]], Any], fallback_record: Optional[Dict[str, Any]] = None, *, lock_timeout_s: Optional[float] = None) -> Dict[str, Any]:
     """Atomically read, mutate, enforce monotonic transitions, and write job JSON under <job_id>.lock."""
-    with _sidecar_flock(job_path.with_suffix(".lock")):
+    with _sidecar_flock(job_path.with_suffix(".lock"), timeout_s=lock_timeout_s):
         disk_rec = _read_job_file(job_path)
         if disk_rec is None and fallback_record is None: raise FileNotFoundError(f"Job record missing or unreadable: {job_path}")
         snap = copy.deepcopy(base := copy.deepcopy(disk_rec if disk_rec is not None else fallback_record))
@@ -702,7 +730,9 @@ def cancel_job(job_id: str) -> Dict[str, Any]:
         with contextlib.suppress(OSError):
             os.kill(int(pid), signal.SIGTERM)
             killed = True
-    for proc in list(_SPAWNED_PROCS):
+    with _SPAWNED_WORKER_PIDS_LOCK:
+        procs_snap = list(_SPAWNED_PROCS)
+    for proc in procs_snap:
         if proc.pid == pid:
             with contextlib.suppress(Exception): proc.wait(timeout=2.0)
     _reap_spawned_procs()
@@ -751,8 +781,7 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
     w_cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "_worker", "--job-id", job_id] + (["--no-cache"] if no_cache else [])
     try:
         proc = subprocess.Popen(w_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, env={**os.environ, **_worker_env_vars(record, job_path)})
-        _track_spawned_worker_pid(proc.pid)
-        _SPAWNED_PROCS.append(proc)
+        _track_spawned_worker_pid(proc.pid, proc=proc)
         _reap_spawned_procs()
         ticks = proc_start_ticks(proc.pid)
         record = _mutate_job(job_path, lambda rec: rec.update({**({"pid": proc.pid} if not rec.get("pid") else {}), **({"pid_start_ticks": ticks} if ticks and not rec.get("pid_start_ticks") else {})}), fallback_record=record)
@@ -825,13 +854,13 @@ def wait_job(job_id: str, *, timeout_s: float = 120.0, poll_interval: float = 0.
 def _set_int_field(rec: Dict[str, Any], key: str, val: Any, *, round_float: bool = False) -> None:
     if val is not None:
         with contextlib.suppress(TypeError, ValueError): rec[key] = int(round(float(val))) if round_float else int(val)
-def _finish_worker_job(job_path: Path, fallback: Dict[str, Any], status: str, elapsed_ms: int, mut_fn: Callable[[Dict[str, Any]], None], *, corr_status: Optional[str] = None, corr_note: str = "") -> Dict[str, Any]:
+def _finish_worker_job(job_path: Path, fallback: Dict[str, Any], status: str, elapsed_ms: int, mut_fn: Callable[[Dict[str, Any]], None], *, corr_status: Optional[str] = None, corr_note: str = "", lock_timeout_s: Optional[float] = None) -> Dict[str, Any]:
     def _apply(rec: Dict[str, Any]) -> None:
         if not _is_terminal_job_status(rec.get("status")):
             rec.update({"status": status, "elapsed_ms": elapsed_ms, "finished_at": _utc_now_iso(), "finished_at_ts": time.time()})
             mut_fn(rec)
             _populate_chat_url_from_sidecar(rec, job_path)
-    job = _mutate_job(job_path, _apply, fallback_record=fallback)
+    job = _mutate_job(job_path, _apply, fallback_record=fallback, lock_timeout_s=lock_timeout_s)
     if job.get("status") == status and corr_status: _emit_worker_correlation(job, status=corr_status, elapsed_ms=elapsed_ms, note=corr_note)
     return job
 def compute_worker_watchdog_s(eff_t: int, mode: str) -> float:
@@ -846,7 +875,7 @@ def _start_worker_watchdog(job_path: Path, fallback: Dict[str, Any], t0: float, 
     def _fire() -> None:
         with contextlib.suppress(Exception):
             err_msg = f"worker_watchdog_timeout after {wd_s:.0f}s"
-            _finish_worker_job(job_path, fallback, "error", int(round((time.monotonic() - t0) * 1000)), lambda rec: rec.update({"error": rec.get("error") or err_msg}), corr_status="error", corr_note=err_msg)
+            _finish_worker_job(job_path, fallback, "error", int(round((time.monotonic() - t0) * 1000)), lambda rec: rec.update({"error": rec.get("error") or err_msg}), corr_status="error", corr_note=err_msg, lock_timeout_s=2.0)
         os._exit(124)
     timer = threading.Timer(wd_s, _fire)
     timer.daemon = True
@@ -867,6 +896,8 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
             wd_timer = _start_worker_watchdog(job_path, job, t0, wd_s)
             if mock_reply := _s(os.environ.get("AGY_BRIDGE_MOCK_WORKER_REPLY")):
                 if (md := float(os.environ.get("AGY_BRIDGE_MOCK_WORKER_DELAY_S", "0") or "0")) > 0: time.sleep(min(5.0, md))
+                if wd_timer is not None:
+                    wd_timer.cancel()
                 _finish_worker_job(job_path, job, "done", int(round((time.monotonic() - t0) * 1000)), lambda rec: rec.update({"channel": "mock-warm-pool", "task_id": f"mock-{job_id}", "result_text": mock_reply[:MAX_RESULT_STORED_CHARS], "result_preview": mock_reply[:300], "usage_tokens": {"input_est": max(1, len(str(rec.get("prompt") or "")) // 4), "output_est": max(1, len(mock_reply) // 4)}}), corr_status="complete")
                 return 0
             if (rs := str(_REPO_ROOT)) not in sys.path: sys.path.insert(0, rs)
@@ -908,6 +939,8 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
                 if res.get("preset") is not None and not rec.get("preset"): rec["preset"] = str(res["preset"])
                 if res.get("response_cache_hit") is not None: rec["response_cache_hit"] = bool(res["response_cache_hit"])
             raw_st = _s(res.get("status") or "OK").upper()
+            if wd_timer is not None:
+                wd_timer.cancel()
             _finish_worker_job(job_path, job, "done", elapsed_ms, _fill_done, corr_status=("partial" if "PARTIAL" in raw_st else ("error" if raw_st in ("ERROR", "FAIL", "FAILED") or res.get("error") else "complete")))
             return 0
         except BaseException as exc:
@@ -930,6 +963,8 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
                 _populate_chat_url_from_sidecar(rec, job_path)
                 rcu = _s(rec.get("chat_url"))
                 rec["error"] = f"{err_msg} (chat_url={rcu})" if (rcu and rcu not in err_msg) else err_msg
+            if wd_timer is not None:
+                wd_timer.cancel()
             job = _finish_worker_job(job_path, job, "error", elapsed_ms, _fill_err)
             _emit_worker_correlation(job, status="error", elapsed_ms=elapsed_ms, note=job.get("error") or err_msg)
             return 1
@@ -979,6 +1014,11 @@ def autopilot_status(*, bridge_root: Optional[str] = None) -> Dict[str, Any]:
             rep = ur.build_usage_report(resolve_bridge_root(Path(bridge_root) if bridge_root else None), today_only=True)
             bt, agy, at = rep["bridge_tokens"], rep["agy_savings"], rep["auto_triggers"]
             today = {"completed_tasks": rep["invocations"]["completed_tasks"], "bridge_input_tokens": bt["input_tokens_est"], "bridge_output_tokens": bt["output_tokens_est"], "bridge_tokens_total": bt["total_tokens_est"], "direct_tokens_saved_1x": agy.get("direct_tokens_saved_est", 0), "api_equiv_cost_usd": agy.get("api_equiv_cost_usd", 0.0), "auto_triggers": at["total_triggers"], "everyday_triggers": at["everyday_triggers"], "heavy_triggers": at["heavy_triggers"], "background_dispatched_triggers": at.get("background_dispatched_triggers", 0), "conversion_rate_pct": at["conversion_rate_pct"]}
+    sidecar_info: Dict[str, Any] = {"running": False, "available": False}
+    with contextlib.suppress(Exception):
+        if (ss := _try_import("swarm_sidecar")) is not None and callable(getattr(ss, "get_sidecar_status", None)):
+            if isinstance(res_sc := ss.get_sidecar_status(bridge_root), dict):
+                sidecar_info = {"available": True, **res_sc}
     return {
         "ok": True, "version": AUTOPILOT_VERSION, "autopilot": bool(cfg.get("autopilot", False)), "mode": cfg.get("mode", "shadow"),
         "browser_policy": cfg.get("browser_policy", DEFAULT_BROWSER_POLICY), "trigger_sensitivity": cfg.get("trigger_sensitivity", DEFAULT_TRIGGER_SENSITIVITY),
@@ -987,6 +1027,7 @@ def autopilot_status(*, bridge_root: Optional[str] = None) -> Dict[str, Any]:
         **{k: int(cfg.get(k, d)) for k, d in (("max_parallel_tabs", DEFAULT_MAX_PARALLEL_TABS), ("max_concurrent_bg_jobs", DEFAULT_MAX_CONCURRENT_BG_JOBS), ("max_heavy_tabs", DEFAULT_MAX_HEAVY_TABS), ("reingest_max_chars", 6000))},
         **{k: cfg.get(k) for k in ("default_everyday_model", "default_everyday_thinking", "default_execution_model", "default_execution_thinking", "default_heavy_model", "default_heavy_thinking")},
         "browser_slot_pool": get_browser_slot_pool_status(bridge_root=Path(bridge_root) if bridge_root else None, max_slots=cfg.get("max_parallel_tabs"), max_heavy_slots=cfg.get("max_heavy_tabs")),
+        "swarm_sidecar": sidecar_info,
         "guard_config_path": str(guard_config_path()), "warm_daemon": dinfo if alive else {"running": False, "socket_path": str(resolve_relay_socket_path())},
         "active_jobs_count": len(active), "active_jobs": active, "recent_jobs_count": len(recent), "today": today,
         "reingest_mode": cfg.get("reingest_mode", "structured_digest"), "predispatch_tiers": list(cfg.get("predispatch_tiers", list(VALID_PREDISPATCH_TIERS))),
