@@ -692,7 +692,7 @@ def _check_bg_safety(text, low, max_chars=4000):
     ok, rsn = is_safe_for_background_predispatch_common(s, tier="everyday", max_chars=max_chars)
     return ok, (None if ok else rsn)
 
-def _build_prompt_nudge_message(*, tier, repo_planning, execution_writing, recommended_model, recommended_thinking, browser_policy, bg_job_id=None, decision_id=None, is_fanout=False, is_stacktrace=False, bg_pool=None, task_type=None):
+def _build_prompt_nudge_message(*, tier, repo_planning, execution_writing, recommended_model, recommended_thinking, browser_policy, bg_job_id=None, decision_id=None, is_fanout=False, is_stacktrace=False, bg_pool=None, task_type=None, max_parallel_tabs=None, max_heavy_tabs=None, opts=None):
     if tier not in ("heavy", "everyday"):
         return ""
     m, t = recommended_model or "4 Neon", recommended_thinking or "XHigh"
@@ -700,7 +700,13 @@ def _build_prompt_nudge_message(*, tier, repo_planning, execution_writing, recom
     if bg_job_id:
         return f'[agy-bridge autopilot] Background {"Local :11435" if bg_pool == "local-llm" else "Web Gemini"} job {bg_job_id} ({m} / {t}) is ALREADY RUNNING for this prompt. Do NOT answer from scratch \u2014 call mcp_agy-gemini-bridge_bridge_jobs(action="wait", job_id="{bg_job_id}") to fetch the completed answer and save AGY quota.{ds}'
     pn = {"existing-only": "Browser policy: existing-only (reuses attached Chrome when invoked; no warm pool).", "existing-first": "Browser policy: existing-first (reuses attached Chrome when invoked)."}.get(browser_policy, "Browser policy: warm-pool.")
-    fn = " Parallel fanout option: launch parallel bridge_run(background=True) slots (up to 6 tabs / 4 heavy) or agy-bridge fanout. " if is_fanout else ""
+    if is_fanout:
+        eff_cfg = opts if isinstance(opts, dict) else _load_guard_config_options()
+        max_tabs = int(max_parallel_tabs) if max_parallel_tabs is not None else resolve_max_parallel_tabs(cfg=eff_cfg, env=os.environ)
+        max_heavy = int(max_heavy_tabs) if max_heavy_tabs is not None else resolve_max_heavy_tabs(max_slots=max_tabs, cfg=eff_cfg, env=os.environ)
+        fn = f" Parallel fanout option: launch parallel bridge_run(background=True) slots (up to {max_tabs} tabs / {max_heavy} heavy) or agy-bridge fanout. "
+    else:
+        fn = ""
     if is_stacktrace:
         body = f"Stacktrace / log analysis candidate detected (recommended: {m} / {t}). Call mcp_agy-gemini-bridge_bridge_run(prompt='...', model='{m}', thinking='{t}') FIRST before answering locally."
     elif repo_planning or (tier == "heavy" and not execution_writing and task_type != "design-canvas"):
@@ -804,7 +810,7 @@ def _build_intent_res(opts, eff_sens, norm, low, words=None, *, wn=False, sc=0, 
             rm, rt = str(opts.get("default_everyday_model") or "4 Neon"), str(opts.get("default_everyday_thinking") or "XHigh")
     disp, sr = _compute_dispatch_preview(normalized=norm, low_norm=low, would_nudge=wn, tier=tier, repo_planning=rp, worker_exempt=wx, override=ov, signals=sigs, opts=opts)
     vtt = "design-canvas" if "visual_artifact" in sigs else None
-    msg = _build_prompt_nudge_message(tier=tier, repo_planning=rp, execution_writing=ew, recommended_model=rm, recommended_thinking=rt, browser_policy=bp, is_fanout=_rx_has("_FANOUT_RE", norm, low, words), is_stacktrace=("pasted_log_stack" in sigs), task_type=vtt) if wn else ""
+    msg = _build_prompt_nudge_message(tier=tier, repo_planning=rp, execution_writing=ew, recommended_model=rm, recommended_thinking=rt, browser_policy=bp, is_fanout=_rx_has("_FANOUT_RE", norm, low, words), is_stacktrace=("pasted_log_stack" in sigs), task_type=vtt, opts=opts) if wn else ""
     return {"would_nudge": wn, "score": sc, "tier": tier, "task_type": vtt or ("content-draft" if ew else ("architecture" if rp else "research")), "reason": rsn, "override": ov, "signals": sigs, "normalized_text": norm, "clauses": clauses or [], "penalties": penalties or [], "worker_exempt": wx, "repo_planning": rp, "execution_writing": ew, "recommended_model": rm, "recommended_thinking": rt, "role_label": f"{rm} / {rt}" if wn else "", "dispatch_decision": disp, "bg_skip_reason": sr, "rendered_nudge": msg, "trigger_sensitivity": eff_sens, "browser_policy": bp}
 
 def _early_intent_match(norm, low, words):
@@ -1043,7 +1049,7 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
     ek_w = {"action": "nudge", "reason": nr, "intent_tier": intent.get("tier", "heavy"), "bg_skip_reason": bg_sr, "background_dispatched": bool(bg_jid), "job_id": bg_jid, "predispatch_pool": bg_pool, "predispatch_tier": bg_tier}
     _dec(ep_id, did, intent, candidate=True, eligible=True, repo_planning=is_rp, execution_writing=bool(intent.get("execution_writing")), **ek_w)
     _pe("prompt_nudge", ep_id, did, intent, decision="nudge", status="ok", **ek_w)
-    msg = _build_prompt_nudge_message(tier=str(intent.get("tier") or "heavy"), repo_planning=is_rp, execution_writing=bool(intent.get("execution_writing")), recommended_model=bg_m if bg_jid else rm, recommended_thinking=bg_t if bg_jid else rt, browser_policy=bp, bg_job_id=bg_jid, decision_id=did, is_fanout=_rx_has("_FANOUT_RE", norm), is_stacktrace=("pasted_log_stack" in (intent.get("signals") or [])), bg_pool=bg_pool, task_type=str(intent.get("task_type") or "") or None)
+    msg = _build_prompt_nudge_message(tier=str(intent.get("tier") or "heavy"), repo_planning=is_rp, execution_writing=bool(intent.get("execution_writing")), recommended_model=bg_m if bg_jid else rm, recommended_thinking=bg_t if bg_jid else rt, browser_policy=bp, bg_job_id=bg_jid, decision_id=did, is_fanout=_rx_has("_FANOUT_RE", norm), is_stacktrace=("pasted_log_stack" in (intent.get("signals") or [])), bg_pool=bg_pool, task_type=str(intent.get("task_type") or "") or None, opts=opts)
     return _hook_msg_response(plat, "UserPromptSubmit", "\n".join(p for p in (carry_msg, msg, drift_msg) if p) if mode in _ACTIVE_MODES else msg)
 
 def _parse_args_dict(raw):
@@ -3033,6 +3039,26 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
             if lr and lr[1]:
                 excerpt = (raw_out[:2000] + "\n...[truncated]...\n" + raw_out[-13980:]) if len(raw_out) > 16000 else raw_out
                 safe_excerpt = _redact_log_excerpt(excerpt)
+                comp_res = None
+                with contextlib.suppress(Exception):
+                    import log_compactor  # type: ignore
+                    comp_fn = getattr(log_compactor, "compact_command_output", None)
+                    if callable(comp_fn):
+                        comp_res = comp_fn(safe_excerpt, exit_code=1, max_chars=16000)
+                if isinstance(comp_res, dict):
+                    comp_sum = _s(comp_res.get("summary"))
+                    if comp_res.get("compacted") and comp_sum and len(comp_sum) <= 1200:
+                        cwd_real, sh = os.path.realpath(base_cwd) if base_cwd else "", _resolve_job_session_hash(plat, payload)
+                        comp_fw = _s(comp_res.get("framework")) or "generic"
+                        lc_msg = f"[agy-guard] Command failure log ({obytes // 1024} KiB -> {len(comp_sum)} chars, {comp_fw}) compacted offline (sha={log_sha}):\n{comp_sum}"
+                        def _mark_lc_offline(st):
+                            st.update(last_log_compress_at=time.time(), last_log_compress_sha=log_sha, last_log_compress_surfaced_sha=log_sha, last_log_compress_cwd=cwd_real or None, last_log_compress_session_hash=sh or None)
+                            return None, True
+                        _with_session_state(plat, payload, _mark_lc_offline)
+                        _emit("log_compress_compacted_offline", plat, mode, payload, episode_id=lr[0], bytes=obytes, original_chars=int(comp_res.get("original_chars") or len(safe_excerpt)), compacted_chars=len(comp_sum), saved_pct=float(comp_res.get("saved_pct") or 0.0), framework=comp_fw, log_sha256=log_sha, uds_dispatched=False, status="ok")
+                        return _hook_msg_response(plat, "PostToolUse", lc_msg)
+                    if comp_res.get("compacted") and comp_sum and len(comp_sum) < len(safe_excerpt):
+                        safe_excerpt = comp_sum
                 route_mode = "local-llm" if len(safe_excerpt) <= 4500 else "auto"
                 ctx = _build_uds_ctx(base_cwd, payload)
                 params = {"prompt": f"Compress this command failure/traceback log into root cause, failing test/symbol, file:line, and minimal fix direction (<=600 chars).\n\n```text\n{safe_excerpt}\n```", "mode": route_mode, "thinking": "High", "task_type": "log-compress", "background": True, "compact": True, "timeout_seconds": (60 if route_mode == "local-llm" else 240), "source": "log_compress"}

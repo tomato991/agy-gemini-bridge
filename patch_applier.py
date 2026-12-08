@@ -2,12 +2,12 @@
 """Zero-escape anchored patch engine (AGY_PATCH_V1) with 3-tier deterministic apply."""
 from __future__ import annotations
 
-import argparse, ast, contextlib, json, os, re, stat, sys, tempfile
+import argparse, ast, contextlib, json, os, re, stat, subprocess, sys, tempfile, time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
-from _bridge_util import _atomic_write_text, _run_git, resolve_path_safe
+from _bridge_util import _atomic_write_bytes, _atomic_write_text, _run_git, resolve_path_safe
 
 class PatchError(RuntimeError):
     """Fail-closed error raised during AGY_PATCH_V1 parsing, validation, or apply."""
@@ -22,6 +22,14 @@ _REPL_RE, _END_RE = re.compile(r"^====REPLACE\s*$"), re.compile(r"^>>>>END\s*$")
 _LAZY_TAIL = r"(?:\.\.\.(?:\s+.*)?|(?:existing\s+code|rest\s+of\s+(?:the\s+)?(?:function|file|code|class|method|module))\b.*)"
 _LAZY_PATS = (re.compile(rf"^\s*(?:#|//)\s*{_LAZY_TAIL}$", re.I), re.compile(rf"^\s*/\*\s*{_LAZY_TAIL}\s*\*/\s*$", re.I))
 _is_junction = getattr(os.path, "isjunction", lambda _p: False)
+_MAX_VERIFY_CMD_CHARS = 2048
+_MAX_VERIFY_COMPACT_CHARS = 4000
+_SLEEP_SEG_RE = re.compile(
+    r"^(?:(?:/\S*/)?sleep\s+\d+(?:\.\d+)?[smhd]?"
+    r"|start-sleep(?:\s+-(?:seconds|milliseconds|s|m))?\s+\d+(?:\.\d+)?"
+    r"|timeout(?:\s+/t)?\s+\d+(?:\s+/nobreak)?)$",
+    re.I,
+)
 
 @dataclass(frozen=True)
 class PatchHunk:
@@ -178,10 +186,111 @@ def _apply_t3(cur: str, hunk: PatchHunk, root: Path, rel: str, base_ref: str) ->
         raise PatchError(f"Tier 3 merge conflict in {rel} ({mp.returncode} conflict(s)):\n{mp.stdout[:_MAX_CONFLICT_BYTES]}")
     raise PatchError(f"Tier 3 git merge-file failed for {rel}: {(mp.stderr or mp.stdout).strip()}")
 
-def apply_patch_v1(envelope: PatchEnvelope, worktree_root: Union[str, Path], *, base_commit: Optional[str] = None, dry_run: bool = False) -> Dict[str, Any]:
+def _is_pure_sleep_cmd(cmd: str) -> bool:
+    with contextlib.suppress(ImportError):
+        import log_compactor  # type: ignore
+
+        fn = getattr(log_compactor, "is_pure_sleep_command", None)
+        if callable(fn):
+            return bool(fn(cmd))
+    segs = [s.strip() for s in re.split(r"(?:&&|\|\||;)", cmd.strip()) if s.strip()]
+    return bool(segs) and all(_SLEEP_SEG_RE.match(s) for s in segs)
+
+
+def _validate_verify_cmd(verify_cmd: Optional[str], verify_timeout_s: float) -> Optional[str]:
+    if float(verify_timeout_s) <= 0:
+        raise PatchError("Invalid verify_timeout_s: must be > 0.")
+    if verify_cmd is None:
+        return None
+    if not isinstance(verify_cmd, str):
+        raise PatchError("Invalid verify_cmd: must be a command string.")
+    cmd = verify_cmd.strip()
+    if not cmd or "\x00" in verify_cmd or len(cmd) > _MAX_VERIFY_CMD_CHARS:
+        raise PatchError(f"Invalid verify_cmd: must be non-empty <= {_MAX_VERIFY_CMD_CHARS} chars with no NUL bytes.")
+    if _is_pure_sleep_cmd(cmd):
+        raise PatchError("Invalid verify_cmd: pure-sleep no-op commands are forbidden.")
+    return cmd
+
+
+def _compact_verify_output(stdout: str, stderr: str, *, exit_code: int, compact: bool) -> Tuple[str, str]:
+    if compact:
+        with contextlib.suppress(ImportError):
+            import log_compactor  # type: ignore
+
+            fn = getattr(log_compactor, "compact_command_output", None)
+            if callable(fn):
+                comp = fn(stdout, stderr, exit_code=exit_code, max_chars=_MAX_VERIFY_COMPACT_CHARS)
+                if isinstance(comp, dict):
+                    return str(comp.get("summary") or ""), str(comp.get("framework") or "generic")
+    combined = "\n".join(p for p in ((stdout or "").strip(), (stderr or "").strip()) if p)
+    if compact and len(combined) > _MAX_VERIFY_COMPACT_CHARS:
+        combined = combined[-_MAX_VERIFY_COMPACT_CHARS:]
+    return combined, "generic"
+
+
+def _run_inline_verify(cmd: str, root: Path, timeout_s: float, *, compact: bool) -> Dict[str, Any]:
+    t0, timed_out = time.monotonic(), False
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=float(timeout_s),
+            check=False,
+        )
+        rc, out_s, err_s = int(proc.returncode), proc.stdout or "", proc.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        timed_out, rc = True, 124
+        out_raw, err_raw = exc.stdout, exc.stderr
+        out_s = out_raw.decode("utf-8", errors="replace") if isinstance(out_raw, (bytes, bytearray)) else str(out_raw or "")
+        err_s = err_raw.decode("utf-8", errors="replace") if isinstance(err_raw, (bytes, bytearray)) else str(err_raw or "")
+    elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+    summary, framework = _compact_verify_output(out_s, err_s, exit_code=rc, compact=compact)
+    return {
+        "cmd": cmd,
+        "exit_code": rc,
+        "ok": (rc == 0) and not timed_out,
+        "timed_out": timed_out,
+        "elapsed_ms": elapsed_ms,
+        "summary": summary,
+        "framework": framework,
+    }
+
+
+def _restore_snapshot(snapshots: Sequence[Tuple[Path, bool, Optional[bytes], Optional[int], List[Path]]]) -> None:
+    created_dirs: List[Path] = []
+    for target, existed, raw_bytes, orig_mode, new_dirs in reversed(snapshots):
+        if existed:
+            assert raw_bytes is not None
+            _atomic_write_bytes(target, raw_bytes, mode=orig_mode, fsync=False)
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                target.unlink()
+            created_dirs.extend(new_dirs)
+    for d in sorted(set(created_dirs), key=lambda p: len(p.parts), reverse=True):
+        with contextlib.suppress(OSError):
+            d.rmdir()
+
+
+def apply_patch_v1(
+    envelope: PatchEnvelope,
+    worktree_root: Union[str, Path],
+    *,
+    base_commit: Optional[str] = None,
+    dry_run: bool = False,
+    verify_cmd: Optional[str] = None,
+    verify_timeout_s: float = 60.0,
+    rollback_on_fail: bool = True,
+    compact_verify: bool = True,
+) -> Dict[str, Any]:
     """Validate and apply a parsed AGY_PATCH_V1 envelope inside worktree_root."""
     if not (root := Path(worktree_root)).is_dir():
         raise PatchError(f"Worktree root does not exist: {root}")
+    clean_verify = _validate_verify_cmd(verify_cmd, verify_timeout_s)
     eff_base, staged, tiers, applied, net_loc = (base_commit or envelope.base or "HEAD").strip(), [], {}, [], 0
     for fp in envelope.files:
         norm_rel, target = _resolve_contained(root, fp.path)
@@ -206,25 +315,88 @@ def apply_patch_v1(envelope: PatchEnvelope, worktree_root: Union[str, Path], *, 
             net_loc, tiers[norm_rel] = net_loc + len(wtxt.splitlines()) - orig_loc, ft
             staged.append((target, ("\ufeff" if has_bom else "") + (wtxt.replace("\n", "\r\n") if has_crlf else wtxt), mode))
         applied.append(norm_rel)
+    snapshots: List[Tuple[Path, bool, Optional[bytes], Optional[int], List[Path]]] = []
     if not dry_run:
+        if clean_verify:
+            root_res = root.resolve()
+            seen_snap = set()
+            for target, _content, _mode in staged:
+                if target in seen_snap:
+                    continue
+                seen_snap.add(target)
+                orig_mode = _lstat_safe_mode(target)
+                if orig_mode is not None:
+                    snapshots.append((target, True, target.read_bytes(), orig_mode, []))
+                else:
+                    new_dirs: List[Path] = []
+                    cur_p = target.parent
+                    while cur_p != root_res and cur_p != cur_p.parent and not cur_p.exists():
+                        new_dirs.append(cur_p)
+                        cur_p = cur_p.parent
+                    snapshots.append((target, False, None, None, new_dirs))
         for target, content, mode in staged:
             cur = _lstat_safe_mode(target)
             target.unlink() if content is None else _atomic_write_text(target, content, mode=(cur if cur is not None else mode), fsync=False)
-    return {"ok": True, "applied_files": applied, "tiers_used": tiers, "net_loc": net_loc, "dry_run": bool(dry_run)}
+    result: Dict[str, Any] = {"ok": True, "applied_files": applied, "tiers_used": tiers, "net_loc": net_loc, "dry_run": bool(dry_run)}
+    if not dry_run and clean_verify:
+        vinfo = _run_inline_verify(clean_verify, root, float(verify_timeout_s), compact=bool(compact_verify))
+        result["verify"] = vinfo
+        if not vinfo["ok"]:
+            result["ok"] = False
+            if rollback_on_fail:
+                _restore_snapshot(snapshots)
+                result["rolled_back"] = True
+            else:
+                result["rolled_back"] = False
+    return result
 
 def cmd_patch_apply(args: argparse.Namespace) -> int:
     p_arg, r_arg, js = getattr(args, "patch_file", None) or getattr(args, "patch", None) or "-", getattr(args, "repo", None) or getattr(args, "project", None) or ".", bool(getattr(args, "json", False))
+    raw_to = getattr(args, "verify_timeout", None)
     try:
-        res = apply_patch_v1(parse_patch_v1(sys.stdin.read() if p_arg == "-" else Path(p_arg).read_text(encoding="utf-8")), Path(r_arg).resolve(), base_commit=getattr(args, "base", None), dry_run=bool(getattr(args, "dry_run", False)))
-    except (OSError, PatchError) as exc:
+        res = apply_patch_v1(
+            parse_patch_v1(sys.stdin.read() if p_arg == "-" else Path(p_arg).read_text(encoding="utf-8")),
+            Path(r_arg).resolve(),
+            base_commit=getattr(args, "base", None),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            verify_cmd=getattr(args, "verify", None),
+            verify_timeout_s=(60.0 if raw_to is None else float(raw_to)),
+            rollback_on_fail=not bool(getattr(args, "no_rollback", False)),
+            compact_verify=not bool(getattr(args, "no_compact_verify", False)),
+        )
+    except (OSError, PatchError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, indent=2) if js else f"patch-apply failed: {exc}", file=sys.stdout if js else sys.stderr)
         return 1
-    print(json.dumps(res, indent=2) if js else f"Applied {len(res['applied_files'])} file(s) (net_loc={res['net_loc']}, dry_run={res['dry_run']})")
-    return 0
+    if js:
+        print(json.dumps(res, indent=2))
+    elif res.get("verify") and not res["verify"].get("ok"):
+        v = res["verify"]
+        print(f"Verification failed (exit={v['exit_code']}, rolled_back={res.get('rolled_back', False)}): {v['cmd']}", file=sys.stderr)
+    else:
+        print(f"Applied {len(res['applied_files'])} file(s) (net_loc={res['net_loc']}, dry_run={res['dry_run']})")
+    return 0 if res.get("ok") else 1
 
-if __name__ == "__main__":
+
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Apply an AGY_PATCH_V1 patch.")
     p.add_argument("patch_file", help="Path to patch file or '-' for stdin")
-    for fl, kw in (("--repo", {"default": "."}), ("--base", {"default": None}), ("--dry-run", {"action": "store_true"}), ("--json", {"action": "store_true"})):
+    for fl, kw in (
+        ("--repo", {"default": "."}),
+        ("--base", {"default": None}),
+        ("--dry-run", {"action": "store_true"}),
+        ("--json", {"action": "store_true"}),
+        ("--verify", {"default": None, "help": "Shell command to verify patch inside repo"}),
+        ("--verify-timeout", {"type": float, "default": 60.0, "help": "Verify command timeout in seconds"}),
+        ("--no-rollback", {"action": "store_true", "help": "Keep mutated files when verify fails"}),
+        ("--no-compact-verify", {"action": "store_true", "help": "Do not compact verify stdout/stderr"}),
+    ):
         p.add_argument(fl, **kw)
-    raise SystemExit(cmd_patch_apply(p.parse_args()))
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    return cmd_patch_apply(build_parser().parse_args(argv))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
