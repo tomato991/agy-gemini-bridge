@@ -297,13 +297,16 @@ def test_unsubmitted_blank_helper_decisions_and_b11_safety() -> None:
         elapsed_since_send_s=95.0, **{**base_kw, "submit_retry_used": True}
     ) == "fast_fail"
 
-    # Safety guards: B11 thinking / spinner / active turn / chat ID URL MUST return "none".
-    assert web_relay.should_retry_unsubmitted_blank(elapsed_since_send_s=140.0, **{**base_kw, "stop_active": True}) == "none"
-    assert web_relay.should_retry_unsubmitted_blank(elapsed_since_send_s=140.0, **{**base_kw, "has_spinner": True}) == "none"
-    assert web_relay.should_retry_unsubmitted_blank(elapsed_since_send_s=140.0, **{**base_kw, "response_count": 1}) == "none"
+    # B31: On bare /app with 0 responses and 0 len, stop_active/has_spinner suppress ONLY while elapsed < 95.0s;
+    # at >= 95.0s they must fast_fail, while active turn (response_count > initial_count), non-empty len, or /app/<cid> stay "none".
+    assert web_relay.should_retry_unsubmitted_blank(elapsed_since_send_s=94.9, **{**base_kw, "stop_active": True}) == "none"
+    assert web_relay.should_retry_unsubmitted_blank(elapsed_since_send_s=94.9, **{**base_kw, "has_spinner": True}) == "none"
+    assert web_relay.should_retry_unsubmitted_blank(elapsed_since_send_s=95.0, **{**base_kw, "stop_active": True}) == "fast_fail"
+    assert web_relay.should_retry_unsubmitted_blank(elapsed_since_send_s=140.0, **{**base_kw, "has_spinner": True}) == "fast_fail"
+    assert web_relay.should_retry_unsubmitted_blank(elapsed_since_send_s=140.0, **{**base_kw, "response_count": 1, "stop_active": True}) == "none"
     assert web_relay.should_retry_unsubmitted_blank(elapsed_since_send_s=140.0, **{**base_kw, "response_len": 12}) == "none"
     assert web_relay.should_retry_unsubmitted_blank(
-        elapsed_since_send_s=140.0, **{**base_kw, "href_or_path": "https://gemini.google.com/u/1/app/abc123def"}
+        elapsed_since_send_s=140.0, **{**base_kw, "href_or_path": "https://gemini.google.com/u/1/app/abc123def", "stop_active": True}
     ) == "none"
 
 
@@ -419,7 +422,7 @@ def test_unsubmitted_blank_never_triggers_when_stop_active_thinking(monkeypatch:
         if "execCommand" in expr or 'rich-textarea div[role="textbox"]' in expr:
             return True
         if "stopActive" in expr and "imgCnt" in expr:
-            if clock["t"] < 110.0:
+            if clock["t"] < 85.0:
                 return {
                     "count": 0,
                     "activeIdx": -1,
@@ -432,6 +435,20 @@ def test_unsubmitted_blank_never_triggers_when_stop_active_thinking(monkeypatch:
                     "sig": "",
                     "unclosedFence": False,
                     "href": "https://gemini.google.com/u/1/app",
+                }
+            if clock["t"] < 110.0:
+                return {
+                    "count": 1,
+                    "activeIdx": 0,
+                    "stopActive": True,
+                    "hasSpinner": False,
+                    "err": False,
+                    "len": 0,
+                    "imgCnt": 0,
+                    "svgCnt": 0,
+                    "sig": "",
+                    "unclosedFence": False,
+                    "href": "https://gemini.google.com/u/1/app/think123",
                 }
             return {
                 "count": 1,

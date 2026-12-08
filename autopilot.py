@@ -46,9 +46,10 @@ _EXPLICIT_FILE_TOKEN_RE = re.compile(rf"(?:(?<=^)|(?<=[\s\"'`(,;]))(?:(?:\./)?[A
 _SENSITIVE_FILE_BASENAME_RE = re.compile(r"(?:^\.env(?:\.|$)|\.pem$|\.key$|\.p12$|\.pfx$|id_rsa|id_ed25519|\.netrc$|secrets?\.|credentials?\.)", re.I)
 _SAFETY_R4, _URL_STRIP_RE, _INLINE_SECRET_RE = _safety_rules()
 _LOCAL_CONTEXT_HINT_RE = _SAFETY_R4[3][1]
+_LOCAL_IMPERATIVE_CONTEXT_RE = re.compile(r"(?:\u7acb\u5373\u6267\u884c|\u9a6c\u4e0a\u8dd1|\u8dd1\u4e00\u4e0b|\u6211\u4eec\u81ea\u5df1\u7684)", re.I)
 _BARE_SESSION_REF_RE = re.compile(r"^(?:\u7ee7\u7eed(?:\u6267\u884c|\u5427)?|continue|go\s+on|proceed|resume)[.!?~\s]*$", re.I)
 _RESEARCH_AUDIT_INTENT_RE = re.compile(
-    r"(?:(?<![A-Za-z])(?:research|audit|analy[sz]e|analysis|architect(?:ure)?|blind-audit|review|inspect|investigate|diagnos(?:e|is)|compar(?:e|ison)|benchmark|invariants?|root\s+cause|explain|summar(?:y|ize))(?![A-Za-z])"
+    r"(?:(?<![A-Za-z])(?:research|audit|analy[sz]e|analysis|architect(?:ure)?|blind-audit|review|inspect|investigate|diagnos(?:e|is)|compar(?:e|ison)|invariants?|root\s+cause|explain|summar(?:y|ize))(?![A-Za-z])"
     r"|(?:\u5ba1\u8ba1|\u5206\u6790|\u67b6\u6784|\u6392\u67e5|\u5bf9\u6bd4|\u8bc4\u5ba1|\u6478\u5e95|\u7814\u7a76|\u6839\u56e0|\u603b\u7ed3|\u89e3\u91ca))",
     re.I,
 )
@@ -190,6 +191,8 @@ def resolve_model_routing(cfg: Mapping[str, Any], *, task_type: str = "research"
         if lt == "medium":
             return em, et, 300
         return em, et, (360 if fd else 180)
+    if "neon" in lm or lt in ("xhigh", "extra high", "extra-high"):
+        return em, et, 420
     if (is_heavy_request(em, et) and (lt in ("high", "xhigh") or fd)) or (fd and (lt in ("high", "xhigh") or "neon" in lm)):
         return em, et, 360
     return em, et, (240 if (is_pa or is_ex or "neon" in lm or "hydrogen" in lm) else 180)
@@ -319,6 +322,7 @@ def compact_result_for_reingest(result_text: str, result_path: Optional[str] = N
 def is_safe_for_background_predispatch(prompt: str, *, tier: str, max_chars: int = 4000, browser_policy: Optional[str] = None, daemon_alive: Optional[bool] = None, existing_attached_bg_dispatch: Optional[bool] = None, cfg: Optional[Mapping[str, Any]] = None) -> Tuple[bool, str]:
     ok, reason = is_safe_for_background_predispatch_common(prompt, tier=tier, max_chars=max_chars)
     if not ok: return False, reason
+    if _LOCAL_IMPERATIVE_CONTEXT_RE.search(_URL_STRIP_RE.sub(" ", str(prompt or ""))): return False, "references_local_context"
     if (normalize_browser_policy(browser_policy) if browser_policy is not None else resolve_browser_policy(cfg=cfg)) != "warm-pool":
         eff_att = bool(existing_attached_bg_dispatch) if existing_attached_bg_dispatch is not None else (eb if (eb := _env_bool("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH")) is not None else bool((cfg if cfg is not None else load_autopilot_config()).get("existing_attached_bg_dispatch", False)))
         if not eff_att: return False, "existing_chrome_policy"
@@ -387,7 +391,7 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
     scan_text, files = _URL_STRIP_RE.sub(" ", text), extract_explicit_existing_files(text, cwd=cwd)
     if hit := next((r for r, p in _SAFETY_R4[1:3] if p.search(scan_text)), None): return _plan(False, hit, files)
     if _BARE_SESSION_REF_RE.match(scan_text.strip()): return _plan(False, "session_referential", files)
-    has_local, compact = bool(_LOCAL_CONTEXT_HINT_RE.search(scan_text)), bool(eff_cfg.get("compact_output_default", True))
+    has_local, compact = bool(_LOCAL_CONTEXT_HINT_RE.search(scan_text) or _LOCAL_IMPERATIVE_CONTEXT_RE.search(scan_text)), bool(eff_cfg.get("compact_output_default", True))
     tiers = [t.lower() for t in _dedup_strs(eff_cfg.get("predispatch_tiers")) if t.lower() in VALID_PREDISPATCH_TIERS] or list(VALID_PREDISPATCH_TIERS)
     norm_tier, eff_tt, allow_lh = _s(tier or "everyday").lower(), _s(task_type or ("content-draft" if execution_writing else "research")), bool(eff_cfg.get("allow_local_heavy_fallback", False))
     has_mut = bool(_SAFETY_R4[0][1].search(scan_text))
@@ -414,7 +418,9 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
     ev_t = _pre_think(eff_cfg.get("default_execution_thinking" if execution_writing else "default_everyday_thinking"))
     bg_max = int(eff_cfg.get("bg_dispatch_max_chars", 4000) or 4000)
     if norm_tier == "everyday" and "everyday" in tiers and len(text) <= bg_max and not files and not has_local:
-        return _plan(True, "everyday_web_predispatch", (), "everyday", "web-gemini", "auto", ev_m, ev_t, eff_tt, None, compact, extra=mut_extra)
+        fast_m = ev_m if (model or repo_planning) else "4 Hydrogen"
+        fast_t = ev_t if (model or repo_planning) else str(thinking or "High")
+        return _plan(True, "everyday_web_predispatch", (), "everyday", "web-gemini", "auto", fast_m, fast_t, eff_tt, None, compact, extra=mut_extra)
     if norm_tier == "research" and "research" in tiers and not files and not has_local and len(text) <= 12000:
         rm, rt, rtt = str(model or (eff_cfg.get("default_heavy_model") if repo_planning else ev_m) or "4 Neon"), _pre_think(eff_cfg.get("default_heavy_thinking") if repo_planning else ev_t), ("architecture" if (repo_planning or eff_tt == "architecture") else eff_tt)
         return _plan(True, "research_self_contained_predispatch", (), "research", "web-gemini", "auto", rm, rt, rtt, "wish-plan" if rtt == "architecture" else None, compact, extra=mut_extra)
@@ -433,12 +439,12 @@ def evaluate_predispatch_plan(prompt: str, *, tier: str = "everyday", cwd: Optio
                 hpreset, hrsn = ("wish-audit" if htt == "blind-audit" else None), "heavy_explicit_files_predispatch"
             wp_extra = ({"read_only_scoped": True} if (is_wp and has_mut) else mut_extra)
             return _plan(True, hrsn, files, "heavy_explicit", "web-gemini", "auto", hm, ht, htt, hpreset, compact, extra=wp_extra)
-    if "heavy_explicit" in tiers and norm_tier == "heavy" and not files and not has_local and strong_research and 12 <= len(text) <= 12000:
+    if "heavy_explicit" in tiers and norm_tier == "heavy" and not files and not has_local and not has_mut and strong_research and 12 <= len(text) <= 12000:
         htt = str(task_type or ("architecture" if repo_planning else "research"))
         if has_mut and htt not in ("research", "architecture", "blind-audit"): htt = "architecture" if repo_planning else "research"
         hm, ht = str(model or eff_cfg.get("default_heavy_model") or "4 Neon"), _pre_think(eff_cfg.get("default_heavy_thinking"))
         return _plan(True, "heavy_self_contained_predispatch", (), "heavy_explicit", "web-gemini", "auto", hm, ht, htt, "wish-audit" if htt == "blind-audit" else None, compact, extra=mut_extra)
-    return _plan(False, "references_local_context" if has_local else ("exceeds_max_chars" if len(text) > bg_max else "not_eligible"), files)
+    return _plan(False, "references_local_context" if has_local else ("mutation_intent" if (has_mut and not files) else ("exceeds_max_chars" if len(text) > bg_max else "not_eligible")), files)
 
 def _job_file_path(job_id: str) -> Path:
     if not (safe_id := re.sub(r"[^A-Za-z0-9_-]+", "", str(job_id or ""))[:64]): raise ValueError("Invalid job_id")
@@ -537,18 +543,19 @@ def _is_fn_monkeypatched(mod: Any, attr: str, expected_mod: str) -> bool:
     fn = getattr(mod, attr, None)
     return fn is not None and (type(fn).__module__.startswith("unittest.mock") or hasattr(fn, "assert_called") or getattr(fn, "__module__", None) != expected_mod or getattr(fn, "__name__", None) != attr)
 
-def probe_existing_chrome_ready(timeout_s: float = 0.05, cfg: Optional[Mapping[str, Any]] = None, *, bridge_root: Optional[Path] = None, cdp_url: Optional[str] = None) -> Tuple[bool, Dict[str, Any]]:
-    """Fast fail-closed check for an attached Chrome DevTools port + free non-heavy slot."""
+def probe_existing_chrome_ready(timeout_s: float = 0.05, cfg: Optional[Mapping[str, Any]] = None, *, bridge_root: Optional[Path] = None, cdp_url: Optional[str] = None, is_heavy: bool = False) -> Tuple[bool, Dict[str, Any]]:
+    """Fast fail-closed check for an attached Chrome DevTools port + free slot."""
     eff_t = max(0.002, min(1.0, float(timeout_s)))
     try:
         eff_cfg = cfg if cfg is not None else load_autopilot_config()
         max_tabs = resolve_max_parallel_tabs(cfg=eff_cfg, env=os.environ)
         slots = get_browser_slot_summary(bridge_root=bridge_root, max_slots=max_tabs, max_heavy_slots=resolve_max_heavy_tabs(max_slots=max_tabs, cfg=eff_cfg, env=os.environ))
         if not isinstance(slots, dict): return False, {"ready": False, "reason": "invalid_slot_summary"}
-        legacy, eff_max = bool(slots.get("legacy_lock_held", False)), int(slots.get("max_slots") or max_tabs)
+        legacy, raw_eff = bool(slots.get("legacy_lock_held", False)), slots.get("effective_max_slots")
+        eff_max = int(raw_eff) if raw_eff is not None else int(slots.get("max_slots") or max_tabs)
         busy = eff_max if legacy else int(slots.get("busy_slots") or 0)
         base = {"busy_slots": busy, "max_parallel_tabs": eff_max, "free_slots": max(0, eff_max - busy), "slot_summary": slots}
-        if legacy or bool(slots.get("all_busy", False)) or busy >= eff_max: return False, {"ready": False, "reason": "no_free_browser_slot", **base}
+        if legacy or bool(slots.get("all_busy", False)) or busy >= eff_max or (is_heavy and bool(slots.get("heavy_all_busy", False))): return False, {"ready": False, "reason": "no_free_browser_slot", **base}
         wr = sys.modules.get("web_relay")
         disc = wr.discover_cdp_endpoint(cdp_url=cdp_url or getattr(wr, "DEFAULT_CDP_URL", "http://127.0.0.1:9222"), timeout=eff_t) if (wr is not None and _is_fn_monkeypatched(wr, "discover_cdp_endpoint", "web_relay")) else probe_chrome_devtools_fast(timeout=eff_t, cdp_url=cdp_url)
         if not isinstance(disc, dict): return False, {"ready": False, "reason": "invalid_cdp_discovery"}
@@ -651,14 +658,16 @@ def cancel_job(job_id: str) -> Dict[str, Any]:
     updated = _mutate_job(p, lambda rec: rec.update({"status": "cancelled", "finished_at": _utc_now_iso(), "finished_at_ts": time.time(), "error": "Cancelled by user/agent."}) if not _is_terminal_job_status(rec.get("status")) else None, fallback_record=job)
     return {"ok": True, "job_id": job_id, "status": fs, "already_terminal": True} if (fs := str(updated.get("status") or "")) != "cancelled" else {"ok": True, "job_id": job_id, "status": "cancelled", "killed_pid": pid if killed else None}
 
-def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", task_type: str = "research", model: Optional[str] = None, thinking: Optional[str] = None, mode: str = "auto", transport: str = "auto", project: Optional[str] = None, files: Optional[List[str]] = None, diff: bool = False, from_brain: Optional[str] = None, source: str = "mcp_background", bridge_root: Optional[str] = None, synthetic: bool = False, timeout_seconds: Optional[int] = None, reuse_existing: Optional[bool] = None, no_launch: Optional[bool] = None, dedup_window_s: float = DEDUP_WINDOW_SECONDS, trigger_id: Optional[str] = None, decision_id: Optional[str] = None, role: Optional[str] = None, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, preset: Optional[str] = None, compact: Optional[bool] = None, account_url: Optional[str] = None, pool: Optional[str] = None, account_index: Optional[int] = None, no_cache: bool = False) -> Dict[str, Any]:
+def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", task_type: str = "research", model: Optional[str] = None, thinking: Optional[str] = None, mode: str = "auto", transport: str = "auto", project: Optional[str] = None, files: Optional[List[str]] = None, diff: bool = False, from_brain: Optional[str] = None, source: str = "mcp_background", bridge_root: Optional[str] = None, synthetic: bool = False, timeout_seconds: Optional[int] = None, reuse_existing: Optional[bool] = None, no_launch: Optional[bool] = None, dedup_window_s: float = DEDUP_WINDOW_SECONDS, trigger_id: Optional[str] = None, decision_id: Optional[str] = None, role: Optional[str] = None, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, preset: Optional[str] = None, compact: Optional[bool] = None, account_url: Optional[str] = None, pool: Optional[str] = None, account_index: Optional[int] = None, no_cache: bool = False, timeout_explicit: Optional[bool] = None, model_explicit: Optional[bool] = None, thinking_explicit: Optional[bool] = None, caller_kind: Optional[str] = None) -> Dict[str, Any]:
     """Create a persistent job record and spawn a detached background worker (<5ms)."""
     cfg = load_autopilot_config()
     em, et, def_t = resolve_model_routing(cfg, task_type=task_type, files=files, diff=diff, model=model, thinking=thinking, source=source)
     eff_preset, eff_compact, eff_url = _s(preset) or None, (bool(cfg.get("compact_output_default", True)) if compact is None else bool(compact)), _s(account_url) or None
     eff_pool, eff_nl = (_s(pool) or ("local-llm" if mode == "local-llm" else None)), ((bool(no_launch) or effective_no_launch(cfg=cfg)) if no_launch is not None else effective_no_launch(cfg=cfg))
     eff_reuse = (bool(reuse_existing) or eff_nl) if reuse_existing is not None else eff_nl
-    eff_t, t_src = (max(10, min(MAX_JOB_TIMEOUT_SECONDS, int(timeout_seconds))), "explicit") if timeout_seconds is not None else (compute_volume_aware_timeout(def_t, files=files, project=project), "default")
+    eff_t, t_src = (max(10, min(MAX_JOB_TIMEOUT_SECONDS, int(timeout_seconds))), ("default" if timeout_explicit is False else "explicit")) if timeout_seconds is not None else (compute_volume_aware_timeout(def_t, files=files, project=project), "explicit" if timeout_explicit is True else "default")
+    m_exp = bool(model_explicit) if model_explicit is not None else bool(_s(model))
+    th_exp = bool(thinking_explicit) if thinking_explicit is not None else bool(_s(thinking))
     _ensure_secure_dir(jdir := jobs_dir())
     p_hash, now = hashlib.sha256(f"{task_type}|{em}|{et}|{prompt[:2048]}".encode("utf-8", errors="ignore")).hexdigest()[:16], time.time()
 
@@ -680,11 +689,11 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
             "files": list(files) if files else [], "diff": bool(diff), "from_brain": from_brain, "bridge_root": bridge_root,
             "synthetic": bool(synthetic), "timeout_seconds": eff_t, "timeout_source": t_src, "reuse_existing": eff_reuse,
             "no_launch": eff_nl, "preset": eff_preset, "compact": eff_compact, "account_url": eff_url, "pool": eff_pool,
-            "account_index": account_index, "no_cache": bool(no_cache), "prompt": prompt, "prompt_chars": len(prompt),
+            "account_index": account_index, "no_cache": bool(no_cache), "model_explicit": m_exp, "thinking_explicit": th_exp, "prompt": prompt, "prompt_chars": len(prompt),
             "prompt_hash": p_hash, "created_at": _utc_now_iso(), "created_at_ts": now,
             **dict.fromkeys(("started_at", "finished_at", "finished_at_ts", "elapsed_ms", "pid", "pid_start_ticks", "task_id", "channel", "result_path", "result_preview", "result_text", "usage_tokens", "error")),
         }
-        for k, v in (("trigger_id", trigger_id), ("decision_id", decision_id), ("role", role), ("session_hash", session_hash), ("offload_id", offload_id), ("attempt_id", attempt_id)):
+        for k, v in (("trigger_id", trigger_id), ("decision_id", decision_id), ("role", role), ("session_hash", session_hash), ("offload_id", offload_id), ("attempt_id", attempt_id), ("caller_kind", caller_kind)):
             if _s(v): record[k] = _s(v)
         _atomic_write_json(job_path, record)
 
@@ -830,6 +839,13 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
                 account_url=job.get("account_url") or None, preset=job.get("preset") or None,
                 compact=bool(job["compact"]) if job.get("compact") is not None else bool(cfg.get("compact_output_default", True)),
                 reuse_existing=bool(job.get("reuse_existing", False)) or nl, no_launch=nl, no_cache=(bool(no_cache) or bool(job.get("no_cache", False))), synthetic=bool(job.get("synthetic", False)),
+                timeout_explicit=True,
+                model_explicit=(bool(job["model_explicit"]) if job.get("model_explicit") is not None else bool(job.get("model"))),
+                thinking_explicit=(bool(job["thinking_explicit"]) if job.get("thinking_explicit") is not None else bool(job.get("thinking"))),
+                pool=job.get("pool") or None, source=job.get("source") or "mcp_background",
+                decision_id=_s(job.get("decision_id")) or None, trigger_id=_s(job.get("trigger_id")) or None,
+                session_hash=_s(job.get("session_hash")) or None, offload_id=_s(job.get("offload_id")) or None,
+                attempt_id=_s(job.get("attempt_id")) or None, caller_kind=_s(job.get("caller_kind")) or None,
             ))
             elapsed_ms, rpath = int(round((time.monotonic() - t0) * 1000)), res.get("archived_result") or res.get("result_path") or res.get("outbox_result")
             rtext = (Path(rpath).read_text(encoding="utf-8", errors="replace") if isinstance(rpath, str) and os.path.isfile(rpath) else "") or next((res[k] for k in ("result_md", "reply_preview", "bundle_instructions") if isinstance(res.get(k), str)), "")

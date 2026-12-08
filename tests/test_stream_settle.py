@@ -348,3 +348,162 @@ def test_c6_c7_c11_generated_script_contracts_and_harness_truncation_exec() -> N
     assert res["possible_truncation"] is True
     assert res["stall_recovered"] == 0
     assert (clock["t"] - 100.0) >= 8.0
+
+
+def test_b28_gemini_said_sentinel_and_cdk_visually_hidden_stripped(tmp_path: Path) -> None:
+    # 1) Python sentinel & StreamSettleTracker reject "Gemini said"
+    assert web_relay.is_bare_extraction_sentinel("Gemini said") is True
+    assert web_relay.is_bare_extraction_sentinel("gemini said.") is True
+    tr = web_relay.StreamSettleTracker(baseline_count=0, min_stable_hits=3, min_stable_span_s=2.0)
+    for t in (0.0, 1.0, 2.5):
+        snap = tr.update(text="Gemini said", response_count=1, stop_visible=False, now=t)
+        assert snap.has_content is False
+        assert snap.settled is False
+    assert tr.max_len == 0
+    assert tr.last_growth_at is None
+
+    # 2) Node DOM verification: clone strips .cdk-visually-hidden before innerText fallback in EXTRACT_RESPONSE_MARKDOWN_JS & STREAM_SETTLE_TRACKER_JS
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary unavailable")
+    probe_js = tmp_path / "check_b28.mjs"
+    probe_js.write_text(
+        f"""
+const extractFn = ({web_relay.EXTRACT_RESPONSE_MARKDOWN_JS.strip()});
+const settleMod = ({web_relay.STREAM_SETTLE_TRACKER_JS.strip()})();
+const hiddenSpan = {{
+  nodeType: 1, tagName: "SPAN", innerText: "Gemini said", textContent: "Gemini said",
+  classList: {{ contains: (c) => c === "cdk-visually-hidden" }},
+  matches: (s) => String(s).includes("cdk-visually-hidden"),
+  getAttribute: () => null, hasAttribute: () => false, childNodes: [], children: [],
+  parentNode: null,
+  remove: function() {{ if (this.parentNode) this.parentNode._children = this.parentNode._children.filter((x) => x !== this); }}
+}};
+function makeRoot(withAnswer) {{
+  const root = {{
+    nodeType: 1, tagName: "MODEL-RESPONSE",
+    _children: [hiddenSpan],
+    classList: {{ contains: () => false }},
+    matches: () => false, getAttribute: () => null, hasAttribute: () => false,
+    get childNodes() {{ return this._children; }},
+    get children() {{ return this._children; }},
+    get innerText() {{ return this._children.map((c) => c.innerText || "").join("\\n").trim(); }},
+    get textContent() {{ return this.innerText; }},
+    querySelector: (sel) => String(sel).includes("cdk-visually-hidden") ? root._children.find((c) => c.matches(sel)) || null : null,
+    querySelectorAll: (sel) => String(sel).includes("cdk-visually-hidden") ? root._children.filter((c) => c.matches(sel)) : [],
+    cloneNode: () => {{
+      const cl = makeRoot(withAnswer);
+      cl._children = cl._children.map((c) => Object.assign({{}}, c, {{ parentNode: cl }}));
+      return cl;
+    }},
+  }};
+  if (withAnswer) {{
+    root._children.push({{
+      nodeType: 1, tagName: "P", innerText: "Real answer", textContent: "Real answer",
+      classList: {{ contains: () => false }}, matches: () => false, getAttribute: () => null, hasAttribute: () => false,
+      childNodes: [{{ nodeType: 3, nodeValue: "Real answer" }}], children: []
+    }});
+  }}
+  hiddenSpan.parentNode = root;
+  return root;
+}}
+const emptyRoot = makeRoot(false);
+const fullRoot = makeRoot(true);
+global.document = {{ querySelectorAll: () => [emptyRoot] }};
+const exEmpty = extractFn({{ selectors: ["model-response"], minIndex: 0 }});
+const stEmpty = settleMod.extractCleanResponseText(emptyRoot);
+global.document = {{ querySelectorAll: () => [fullRoot] }};
+const exFull = extractFn({{ selectors: ["model-response"], minIndex: 0 }});
+const stFull = settleMod.extractCleanResponseText(fullRoot);
+console.log(JSON.stringify({{ exEmpty, stEmpty, exFull, stFull }}));
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([node_bin, str(probe_js)], capture_output=True, text=True, check=True, timeout=10)
+    out = json.loads(proc.stdout.strip())
+    assert out["exEmpty"] == ""
+    assert out["stEmpty"] == ""
+    assert out["exFull"] == "Real answer"
+    assert out["stFull"] == "Real answer"
+
+
+def test_b28_dead_empty_spinner_fast_fails_but_growing_thoughts_survive(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGY_BRIDGE_LEGACY_SINGLE_TAB", "0")
+    import io
+
+    def _run_sim(*, growing_thoughts: bool) -> Dict[str, Any]:
+        script = web_relay._build_browser_harness_relay_script(
+            task_id="t_b28_th",
+            task_text="Analyze",
+            gemini_url="https://gemini.google.com/u/1/app",
+            candidates=["4 Neon"],
+            thinking="XHigh",
+            timeout=300,
+        )
+        clock = {"t": 0.0}
+        answer_md = "# Result: t_b28_th\n\nAnswer after deep thoughts."
+
+        def fake_js(expr: str) -> Any:
+            if "authSel" in expr and "accounts.google.com" in expr and "return state" not in expr:
+                return ""
+            if "signinVis" in expr:
+                return {"signinVis": False, "url": "https://gemini.google.com/u/1/app", "readyState": "complete", "hasBox": True, "hasModeBtn": True}
+            if "boxVis" in expr and "modeVis" in expr:
+                return {"boxVis": True, "modeVis": True, "readyState": "complete", "textLen": 10}
+            if "bard-mode-menu-button" in expr and "getBoundingClientRect" in expr:
+                return True
+            if "cur_label" in expr or "btn.innerText" in expr:
+                return "4 Neon"
+            if ")().clickSendButton()" in expr or "execCommand" in expr or 'rich-textarea div[role="textbox"]' in expr:
+                return True
+            if expr.strip() == "document.querySelectorAll('model-response').length":
+                return 0
+            if "stopActive" in expr and "thoughtsLen" in expr:
+                if growing_thoughts and clock["t"] >= 140.0:
+                    return {"count": 1, "activeIdx": 0, "stopActive": False, "hasSpinner": False, "err": False, "len": len(answer_md), "thoughtsLen": 200, "imgCnt": 0, "svgCnt": 0, "sig": f"{len(answer_md)}:0:0:{answer_md}", "unclosedFence": False, "href": "https://gemini.google.com/u/1/app/c1"}
+                return {
+                    "count": 1,
+                    "activeIdx": 0,
+                    "stopActive": True,
+                    "hasSpinner": True,
+                    "err": False,
+                    "len": 0,
+                    "thoughtsLen": int(clock["t"]) + 10 if growing_thoughts else 0,
+                    "imgCnt": 0,
+                    "svgCnt": 0,
+                    "sig": "0:0:0:",
+                    "unclosedFence": False,
+                    "href": "https://gemini.google.com/u/1/app/c1",
+                }
+            if "window.__agyResp =" in expr:
+                return len(answer_md)
+            if "window.__agyResp.slice(" in expr:
+                return {"total": len(answer_md), "text": answer_md, "next": len(answer_md)}
+            if expr.strip() == "location.href":
+                return "https://gemini.google.com/u/1/app/c1"
+            return ""
+
+        def fake_cdp(method: str, **params: Any) -> Any:
+            if method == "Target.createTarget":
+                return {"targetId": "tab-b28"}
+            if method == "Target.attachToTarget":
+                return {"sessionId": "sess-b28"}
+            if method == "Runtime.evaluate":
+                return {"result": {"value": fake_js(params.get("expression", ""))}}
+            return {}
+
+        out = io.StringIO()
+        ns = {"list_tabs": lambda include_chrome=False: [], "current_tab": lambda: {}, "cdp": fake_cdp, "wait": lambda s: clock.__setitem__("t", clock["t"] + float(s))}
+        with mock.patch("sys.stdout", out), mock.patch("time.monotonic", side_effect=lambda: clock["t"]), mock.patch("time.sleep", return_value=None):
+            exec(compile(script, "<b28_thoughts>", "exec"), ns, ns)
+        parsed = web_relay._parse_harness_result_stdout(out.getvalue())
+        assert parsed is not None
+        return parsed
+
+    dead_res = _run_sim(growing_thoughts=False)
+    assert dead_res["ok"] is False
+    assert "dead_empty_spinner" in dead_res["error"]
+
+    live_res = _run_sim(growing_thoughts=True)
+    assert live_res["ok"] is True
+    assert "Answer after deep thoughts." in live_res["result_md"]

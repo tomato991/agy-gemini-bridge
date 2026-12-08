@@ -79,7 +79,7 @@ _HTML_TPL = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" /><title
 _METH_BASE = {"token_estimator": "CJK ~1.5 tok/char; ASCII ~1 tok/3.6 chars.", "primary_metric": "Pure Tokens: AGY (U+O)/1k steps + Bridge diverted.", "synthetic_exclusion": "synthetic=True excluded.", "deduplication": "Multi-stage lifecycle events consolidated per task_id."}
 
 _FUNNEL_CACHE_FILE, _FUNNEL_BUCKETS_FILE, _FUNNEL_ROWS_FILE = ".guard_funnel_cache.v1.json", ".guard_funnel_cache.v1.buckets.json", ".guard_funnel_cache.v1.rows.json"
-_FUNNEL_CACHE_VERSION, _FUNNEL_SNAPSHOT_LIMIT = 6, 16
+_FUNNEL_CACHE_VERSION, _FUNNEL_SNAPSHOT_LIMIT = 7, 16
 _CACHES: dict = {k: {} for k in ("snap", "uday", "ev", "off", "json", "price", "md")}
 _VALID_DATES: set = set()
 _DEFAULT_TOMBSTONES: set = {"handoff_conv-test-1234"}
@@ -88,7 +88,12 @@ _s = lambda d, k, default="": str(d.get(k) or default).strip()
 _gi = lambda d, k: int(d.get(k) or 0)
 _stext = lambda v: sanitize_telemetry_text(str(v or "").strip())
 _ev_ep = lambda ev: next((ep for k in ("ts_utc", "ts") if (v := ev.get(k)) and (ep := _parse_iso_epoch(str(v))) is not None), None)
-_udate = lambda ev: next((v[:10] for k in ("date_local", "ts_utc") if len(v := _s(ev, k)) >= 10), "")
+def _udate(ev):
+    if _is_date(d := _s(ev, "date_local")):
+        return d
+    if (dt := _parse_ts(_s(ev, "ts_utc") or _s(ev, "ts"))) is not None:
+        return dt.astimezone().strftime("%Y-%m-%d")
+    return next((v[:10] for k in ("date_local", "ts_utc", "ts") if len(v := _s(ev, k)) >= 10), "")
 def _role(ev):
     for k in ("role", "role_label", "recommended_model", "model", "web_model"):
         v = ev.get(k)
@@ -530,7 +535,7 @@ def _sample_bounds(fpath: Path, *, include_synthetic=True):
     def _ld(ln):
         with contextlib.suppress(json.JSONDecodeError):
             if ln.strip() and type(o := _JSON_DECODE(ln.strip())) is dict and (include_synthetic or o.get("synthetic") is not True):
-                return o["date_local"] if _is_date(o.get("date_local")) else (dt.strftime("%Y-%m-%d") if (dt := _parse_ts(o.get("ts") or o.get("ts_utc"))) is not None else None)
+                return o["date_local"] if _is_date(o.get("date_local")) else (dt.astimezone().strftime("%Y-%m-%d") if (dt := _parse_ts(o.get("ts") or o.get("ts_utc"))) is not None else None)
         return None
     with contextlib.suppress(OSError):
         if (sz := fpath.stat().st_size) <= 0: return None, None
@@ -685,8 +690,7 @@ def _ingest_ev(buckets, sp_map, ev, *, leg, ev_raw, bulk_sa=True, bk_cache=None)
     ws_r, mode_r, pv_r = g("workspace_hash"), g("mode"), g("policy_version")
     raw_d, raw_ts = g("date_local"), (g("ts") or g("ts_utc"))
     iso_fast = type(raw_ts) is str and len(raw_ts) == 20 and raw_ts[10] == "T" and raw_ts[19] == "Z"
-    ts_d = raw_ts[:10] if iso_fast else None
-    ck = (raw_d, ts_d, syn, ws_r, mode_r, pv_r) if iso_fast else None
+    ck = (raw_d, syn, ws_r, mode_r, pv_r) if (iso_fast and type(raw_d) is str and raw_d in _VALID_DATES) else None
     if ck is not None and bk_cache is not None and bk_cache[0] == ck:
         _, d_str, udate, ws, bkey, b = bk_cache
         nts = raw_ts
@@ -694,25 +698,19 @@ def _ingest_ev(buckets, sp_map, ev, *, leg, ev_raw, bulk_sa=True, bk_cache=None)
         ws = ws_r.strip() if type(ws_r) is str else str(ws_r or "").strip()
         mode = (mode_r.strip() if type(mode_r) is str else str(mode_r or "unknown").strip()) or "unknown"
         pv = pv_r.strip() if type(pv_r) is str else str(pv_r or "").strip()
-        if type(raw_d) is str and raw_d in _VALID_DATES:
+        if _is_date(raw_d):
             d_str = udate = raw_d
-            if iso_fast and (ts_d == raw_d or _is_date(ts_d)):
+            if iso_fast:
                 nts = raw_ts
+                ck = (raw_d, syn, ws_r, mode_r, pv_r)
             else:
                 dt = _parse_ts(raw_ts)
                 nts = dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt else str(raw_ts or raw_d or "").strip()
-        elif iso_fast and _is_date(ts_d):
-            nts = raw_ts
-            d_str = ts_d
-            udate = (raw_d.strip()[:10] if type(raw_d) is str and len(raw_d.strip()) >= 10 else "") or d_str
         else:
             dt = _parse_ts(raw_ts)
-            nts = dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt else str(raw_ts or raw_d or "").strip()
-            if _is_date(raw_d):
-                d_str = udate = raw_d
-            else:
-                d_str = nts[:10] if len(nts) >= 10 and _is_date(nts[:10]) else ""
-                udate = _udate(ev)
+            nts = raw_ts if iso_fast else (dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt else str(raw_ts or raw_d or "").strip())
+            d_str = dt.astimezone().strftime("%Y-%m-%d") if dt is not None else ""
+            udate = _udate(ev) or d_str
         bkey = f"{d_str}\x1f{syn}\x1f{ws}\x1f{mode}\x1f{pv}"
         b = buckets.get(bkey)
         if b is None:

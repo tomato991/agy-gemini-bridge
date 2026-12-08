@@ -413,6 +413,17 @@ class TestV211ThreeTierPredispatch(_IsolatedV211Base):
                 daemon_alive=True,
             )
             self.assertFalse(plan_leak["dispatch"], f"Unexpected Tier C1 leak for tier={leak_tier}: {plan_leak}")
+        plan_heavy_mut = autopilot.evaluate_predispatch_plan(
+            "Audit architecture in depth and fix the bug",
+            tier="heavy",
+            cwd=str(self.work_dir),
+            local_llm_healthy=False,
+            chrome_ready=True,
+            daemon_alive=True,
+        )
+        self.assertFalse(plan_heavy_mut["dispatch"], f"Expected heavy_self_contained_predispatch blocked when has_mut and not files: {plan_heavy_mut}")
+        self.assertEqual(plan_heavy_mut["reason"], "mutation_intent")
+
         plan_heavy_sc = autopilot.evaluate_predispatch_plan(
             "Compare Raft and Paxos consensus invariants in distributed storage",
             tier="heavy",
@@ -435,6 +446,8 @@ class TestV211ThreeTierPredispatch(_IsolatedV211Base):
             ("compact_mid", "\u5148\u6267\u884c /compact \u518d\u62c9\u8d77 Swarm \u56e2\u961f\u7ee7\u7eed\u63a8\u8fdb"),
             ("compact_cmd", "/compact"),
             ("agree_merge", "\u540c\u610f\u5408\u5165"),
+            ("local_bench_now", "\u6211\u4eec\u81ea\u5df1\u7684benchmark\u6d4b\u8bd5\u5462\u7acb\u5373\u6267\u884c"),
+            ("local_bench_run", "\u9a6c\u4e0a\u8dd1\u4e00\u4e0b\u6211\u4eec\u7684benchmark\u6d4b\u8bd5"),
         )
         for label, prompt in false_positive_prompts:
             for loc_ok in (True, False):

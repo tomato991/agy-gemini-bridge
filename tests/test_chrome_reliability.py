@@ -605,3 +605,136 @@ def test_b12_harness_internal_upstream_error_cascade_respects_budget() -> None:
     assert "cascade_budget_exhausted" in parsed["error"]
     assert "hops=2" in parsed["error"]
     assert "4 Hydrogen" not in models_tried
+
+
+# ---------------------------------------------------------------------------
+# B31, B32 & Dual-Cascade Elimination / sub_timeout Cap
+# ---------------------------------------------------------------------------
+
+
+def test_b31_bare_app_grace_guard_and_no_double_cascade_tag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    # 1) should_extend_grace refuses 180s thinking grace on bare /app with 0 responses
+    tr_bare = web_relay.StreamSettleTracker(baseline_count=0)
+    tr_bare.update(text="", response_count=0, stop_visible=True, now=10.0, href_or_path="https://gemini.google.com/u/1/app")
+    assert tr_bare.ack is True
+    assert web_relay.GeminiRelayDriver.should_extend_grace(tr_bare, 420.0, 90.0, thinking_grace_s=180.0) is False
+
+    # 2) Non-bare /app/<cid> OR response_count > initial_count grants thinking grace
+    tr_cid = web_relay.StreamSettleTracker(baseline_count=0)
+    tr_cid.update(text="", response_count=0, stop_visible=True, now=10.0, href_or_path="https://gemini.google.com/u/1/app/abc123def")
+    assert web_relay.GeminiRelayDriver.should_extend_grace(tr_cid, 420.0, 90.0, thinking_grace_s=180.0) is True
+
+    # 3) Already-tagged cascade_budget_exhausted error does NOT get double-tagged
+    err_already = web_relay.WebRelayError("Upstream fail [cascade_budget_exhausted: remaining=10.0s < 90.0s]")
+    elig, reason = bridge._is_failover_eligible_error(err_already)
+    assert (elig, reason) == (False, "cascade_budget_exhausted")
+
+    root = tmp_path / "bus_b31"
+    (root / "00_STATE").mkdir(parents=True)
+    calls: List[str] = []
+
+    def _fail_already(**kwargs: Any) -> Dict[str, Any]:
+        calls.append(kwargs["model"])
+        raise err_already
+
+    with mock.patch.object(bridge.web_relay, "relay_via_browser_harness", side_effect=_fail_already):
+        with pytest.raises((bridge.BridgeError, web_relay.WebRelayError)) as exc_info:
+            bridge._execute_web_relay_with_failover(
+                root=root,
+                task_id="t_b31_nodup",
+                selected_mode="browser-harness",
+                task_text="Analyze",
+                snapshot_path=None,
+                extra_attachments=(),
+                target_model="4 Neon",
+                target_thinking="XHigh",
+                timeout=360,
+                explicit_gem_url="https://gemini.google.com/app",
+                task_type="architecture",
+                cfg={"model_cascade_enabled": True},
+                cdp_url="http://127.0.0.1:9222",
+                llm_url="http://127.0.0.1:11435",
+                llm_model="qwen",
+                wait_allow_seconds=10.0,
+                upload_timeout=10.0,
+                debug_upload=False,
+                active_port_file=None,
+                tool_mode="",
+                assets_out_dir=None,
+                use_warm=True,
+                cold=False,
+                strict_warm=False,
+                pool_size=None,
+                inline_fallback=False,
+                prompt_chars=10,
+                has_files_or_diff=False,
+                allow_cross_pool_fallback=False,
+            )
+    assert calls == ["4 Neon"]
+    assert str(exc_info.value).count("cascade_budget_exhausted") == 1
+
+
+def test_b32_cb_excludes_upload_and_submit_not_accepted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_harness = tmp_path / "browser-harness"
+    fake_harness.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_harness.chmod(0o755)
+    monkeypatch.setenv("AGY_BRIDGE_BROWSER_HARNESS", str(fake_harness))
+    broot = tmp_path / "cb_bus"
+
+    def _cp(payload: Dict[str, Any]) -> Any:
+        import subprocess
+        return subprocess.CompletedProcess([str(fake_harness)], 0, stdout="AGY_RELAY_RESULT_JSON:" + json.dumps(payload) + "\n", stderr="")
+
+    for bad_payload in (
+        {"ok": False, "upload_error": True, "error": "upload_stall: Timed out waiting for chip"},
+        {"ok": False, "upload_error": True, "error": "Could not locate compatible non-image file upload input"},
+        {"ok": False, "error": "submit_not_accepted on model 4 Neon (stuck on bare /app after 95.1s)"},
+    ):
+        with mock.patch.object(web_relay.subprocess, "run", return_value=_cp(bad_payload)):
+            with pytest.raises(web_relay.WebRelayError):
+                web_relay.relay_via_browser_harness("t_b32", "hi", bridge_root=broot, max_parallel_tabs=6, pace_seconds=0.0)
+        assert web_relay.get_effective_parallel_tabs(broot, 6) == (6, 0.0)
+
+    # Direct record_browser_slot_failure also excludes upload_stall & submit_not_accepted
+    for msg in ("upload_stall: chip stall", "submit_not_accepted on model 4 Neon"):
+        web_relay.record_browser_slot_failure(broot, 6, msg)
+        web_relay.record_browser_slot_failure(broot, 6, msg)
+    assert web_relay.get_effective_parallel_tabs(broot, 6) == (6, 0.0)
+
+
+def test_dual_cascade_eliminated_and_sub_timeout_capped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    fake_harness = tmp_path / "browser-harness"
+    fake_harness.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_harness.chmod(0o755)
+    monkeypatch.setenv("AGY_BRIDGE_BROWSER_HARNESS", str(fake_harness))
+    bus_root = tmp_path / "dual_bus"
+    assert bridge.main(["init", "--bridge-root", str(bus_root), "--no-sync"]) == 0
+
+    seen_candidates: List[List[str]] = []
+    seen_sub_timeouts: List[int] = []
+
+    def _fake_sub(cmd: Any, **kwargs: Any) -> Any:
+        import subprocess
+        req_file = (kwargs.get("env") or {}).get("AGY_RELAY_REQ_FILE")
+        assert req_file and Path(req_file).is_file()
+        req_data = json.loads(Path(req_file).read_text(encoding="utf-8"))
+        seen_candidates.append(list(req_data["candidates"]))
+        seen_sub_timeouts.append(int(kwargs["timeout"]))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="AGY_RELAY_RESULT_JSON:" + json.dumps({"ok": True, "result_md": "# Result: t\n\nOK", "selected_model": "4 Neon", "latency_s": 0.1}) + "\n",
+            stderr="",
+        )
+
+    with mock.patch.object(web_relay.subprocess, "run", side_effect=_fake_sub), mock.patch.object(
+        web_relay, "is_browser_harness_available", return_value=True
+    ):
+        assert bridge.main(["run", "--bridge-root", str(bus_root), "--no-sync", "--synthetic", "--mode", "browser-harness", "--model", "4 Neon", "--thinking", "XHigh", "Check single hop"]) == 0
+
+    assert seen_candidates == [["4 Neon"]]
+    assert seen_sub_timeouts[0] <= web_relay.compute_cascade_budget_s(420) + 60
+    assert seen_sub_timeouts[0] == 660

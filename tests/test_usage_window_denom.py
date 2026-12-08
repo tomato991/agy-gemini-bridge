@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List
@@ -87,12 +88,15 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, P
     for cache_dict in (
         usage_report._MEM_TX_DISK_CACHE,
         usage_report._MEM_TX_DIR_CACHE,
+        usage_report._MEM_TX_PARSED,
+        usage_report._MEM_SETTLED_AGG_CACHE,
         usage_report._MEM_TL_CACHE,
         usage_report._MEM_PRICE_CACHE,
         usage_report._MEM_SNAP_CACHE,
     ):
         cache_dict.clear()
-    analytics._CACHES["json"].clear()
+    for cache_dict in analytics._CACHES.values():
+        cache_dict.clear()
     return {"home": home_dir, "telemetry": t_dir, "bridge_root": broot, "brain": brain_dir}
 
 
@@ -339,3 +343,150 @@ def test_corrupt_lines_and_large_file_tail_seek_and_unordered_fallback(isolated_
     assert s_both["uncached_input_tokens"] == 4300
     assert s_both["cache_read_tokens"] == 4000
     assert s_both["output_tokens"] == 850
+
+
+def test_b30_dir_cache_cutoff_reuse_and_no_hot_disk_rewrite(
+    isolated_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = time.time()
+    brain = isolated_env["brain"]
+    broot = isolated_env["bridge_root"]
+    t_dir = isolated_env["telemetry"]
+    _write_offload_event(t_dir, now - 120, raw_in=4000, cond_out=400, task_id="t_b30")
+
+    # Settled transcript 5d ago (none in [since_ts-3600, since_ts] for days=30) + very old 45d transcript
+    _write_transcript(brain, "sess_old_45d", [_pr_row(now - 45 * 86400, inp=9999, cr=0, out=999)], mtime=now - 45 * 86400)
+    _write_transcript(brain, "sess_5d", [_pr_row(now - 5 * 86400, inp=1000, cr=5000, out=200)], mtime=now - 5 * 86400)
+
+    rep_30d = usage_report.build_usage_report(broot, days=30)
+    assert rep_30d["official_agy_snapshot"] is not None
+    assert rep_30d["official_agy_snapshot"]["steps"] == 1
+    cache_path = usage_report._tx_cache_path()
+    assert cache_path.is_file()
+    cache_sig_before = (cache_path.stat().st_ino, cache_path.stat().st_mtime_ns, cache_path.stat().st_size)
+
+    # Narrower window (days=14) within dir TTL must reuse _MEM_TX_DIR_CACHE without rescanning brain
+    scandir_calls: List[str] = []
+    real_scandir = os.scandir
+
+    def _counting_scandir(path: Any = ".") -> Any:
+        scandir_calls.append(str(path))
+        return real_scandir(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "scandir", _counting_scandir)
+        rep_14d = usage_report.build_usage_report(broot, days=14)
+        assert rep_14d["official_agy_snapshot"] is not None
+        assert rep_14d["official_agy_snapshot"]["steps"] == 1
+        assert [p for p in scandir_calls if str(brain) in p] == []
+
+    # Active (<10s) transcript updates must stay accurate without rewriting disk cache
+    hot_tx = _write_transcript(brain, "sess_hot", [_pr_row(now - 2.0, inp=2500, cr=0, out=300)], mtime=now - 1.0)
+    rep_hot_1 = usage_report.build_usage_report(broot, days=30)
+    assert rep_hot_1["official_agy_snapshot"] is not None
+    assert rep_hot_1["official_agy_snapshot"]["steps"] == 2
+    assert rep_hot_1["official_agy_snapshot"]["uncached_input_tokens"] == 3500
+
+    with hot_tx.open("a", encoding="utf-8") as fh:
+        fh.write(_pr_row(now - 0.5, inp=1500, cr=5000, out=100) + "\n")
+    rep_hot_2 = usage_report.build_usage_report(broot, days=30)
+    assert rep_hot_2["official_agy_snapshot"] is not None
+    assert rep_hot_2["official_agy_snapshot"]["steps"] == 3
+    assert rep_hot_2["official_agy_snapshot"]["uncached_input_tokens"] == 5000
+    assert (cache_path.stat().st_ino, cache_path.stat().st_mtime_ns, cache_path.stat().st_size) == cache_sig_before
+
+
+def test_b29_today_only_elapsed_local_hours_and_local_since_date(
+    isolated_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    if hasattr(time, "tzset"):
+        time.tzset()
+        request.addfinalizer(time.tzset)
+
+    # 2026-12-08 06:00:00 +08:00 == 2026-12-07 22:00:00 UTC (local date != UTC date)
+    fixed_dt = datetime(2026, 12, 8, 6, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+    fixed_ts = fixed_dt.timestamp()
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return fixed_dt.astimezone(tz) if tz is not None else fixed_dt.replace(tzinfo=None)
+
+    monkeypatch.setattr(usage_report, "datetime", _FixedDatetime)
+    monkeypatch.setattr(analytics, "datetime", _FixedDatetime)
+    monkeypatch.setattr(usage_report.time, "time", lambda: fixed_ts)
+
+    broot = isolated_env["bridge_root"]
+    t_dir = isolated_env["telemetry"]
+    _write_offload_event(t_dir, fixed_ts - 600, raw_in=5000, cond_out=500, task_id="t_early_morning")
+
+    rep_today = usage_report.build_usage_report(broot, today_only=True)
+    assert rep_today["window"]["since_date"] == "2026-12-08"
+    assert rep_today["window"]["until_date"] == "2026-12-08"
+    assert rep_today["utilization"]["window_hours"] == pytest.approx(6.0, abs=0.01)
+    assert rep_today["utilization"]["window_hours"] < 24.0
+    assert rep_today["invocations"]["completed_tasks"] == 1
+
+    rep_7d = usage_report.build_usage_report(broot, days=7)
+    assert rep_7d["window"]["since_date"] == "2026-12-02"
+    assert rep_7d["utilization"]["window_hours"] == pytest.approx(6 * 24.0 + 6.0, abs=0.01)
+
+
+def test_b29_guard_funnel_local_day_buckets_across_utc_midnight_and_v6_rebuild(
+    isolated_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    if hasattr(time, "tzset"):
+        time.tzset()
+        request.addfinalizer(time.tzset)
+
+    # 2026-12-08 08:12:00 +08:00 == 2026-12-08 00:12:00 UTC
+    fixed_dt = datetime(2026, 12, 8, 8, 12, 0, tzinfo=timezone(timedelta(hours=8)))
+    fixed_ts = fixed_dt.timestamp()
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return fixed_dt.astimezone(tz) if tz is not None else fixed_dt.replace(tzinfo=None)
+
+    monkeypatch.setattr(usage_report, "datetime", _FixedDatetime)
+    monkeypatch.setattr(analytics, "datetime", _FixedDatetime)
+    monkeypatch.setattr(usage_report.time, "time", lambda: fixed_ts)
+
+    broot = isolated_env["bridge_root"]
+    t_dir = isolated_env["telemetry"]
+    analytics._VALID_DATES.clear()
+
+    # Events on local 2026-12-08: 01:00 +08 (17:00Z prev day), 07:50 +08 (23:50Z prev day, one without date_local), 08:12 +08 (00:12Z)
+    funnel_rows = [
+        {"schema_version": 2, "event_id": "e1", "ts": "2026-12-07T17:00:00Z", "ts_utc": "2026-12-07T17:00:00Z", "date_local": "2026-12-08", "event": "guard_decision", "event_type": "guard_decision", "decision_id": "d1", "episode_id": 1, "workspace_hash": "ws_tz", "mode": "hybrid", "policy_version": "v2", "candidate": True, "eligible": True, "action": "nudge", "reason": "everyday_intent_prompt", "synthetic": False},
+        {"schema_version": 2, "event_id": "e2", "ts": "2026-12-07T17:05:00Z", "ts_utc": "2026-12-07T17:05:00Z", "date_local": "2026-12-08", "event": "swarm_s1_injected", "event_type": "swarm_s1_injected", "workspace_hash": "ws_tz", "mode": "hybrid", "policy_version": "v2", "synthetic": False},
+        {"schema_version": 2, "event_id": "e3", "ts": "2026-12-07T23:50:00Z", "ts_utc": "2026-12-07T23:50:00Z", "event": "bridge_run", "event_type": "bridge_run", "status": "complete", "workspace_hash": "ws_tz", "mode": "hybrid", "policy_version": "v2", "synthetic": False},
+        {"schema_version": 2, "event_id": "e4", "ts": "2026-12-08T00:12:00Z", "ts_utc": "2026-12-08T00:12:00Z", "date_local": "2026-12-08", "event": "guard_decision", "event_type": "guard_decision", "decision_id": "d2", "episode_id": 2, "workspace_hash": "ws_tz", "mode": "hybrid", "policy_version": "v2", "candidate": True, "eligible": True, "action": "none", "reason": "below_threshold", "synthetic": False},
+        {"schema_version": 2, "event_id": "e5", "ts": "2026-12-08T00:12:00Z", "ts_utc": "2026-12-08T00:12:00Z", "date_local": "2026-12-08", "event": "bridge_run", "event_type": "bridge_run", "status": "error", "workspace_hash": "ws_tz", "mode": "hybrid", "policy_version": "v2", "synthetic": False},
+        {"schema_version": 2, "event_id": "e6", "ts": "2026-12-08T00:12:00Z", "ts_utc": "2026-12-08T00:12:00Z", "date_local": "2026-12-08", "event": "swarm_digest_inlined", "event_type": "swarm_digest_inlined", "tier0_count": 1, "cached_count": 0, "workspace_hash": "ws_tz", "mode": "hybrid", "policy_version": "v2", "synthetic": False},
+    ]
+    (t_dir / "guard_funnel.jsonl").write_text("\n".join(json.dumps(r) for r in funnel_rows) + "\n", encoding="utf-8")
+    _write_offload_event(t_dir, datetime(2026, 12, 8, 1, 30, 0, tzinfo=timezone(timedelta(hours=8))).timestamp(), raw_in=8000, cond_out=800, task_id="t_tz")
+
+    # Pre-seed stale v6 disk caches with truncated UTC buckets to verify auto-rebuild
+    (t_dir / analytics._FUNNEL_CACHE_FILE).write_text(json.dumps({"version": 6, "max_archives": 5, "snapshots": {}, "usage_daily": {"file_stamps": [], "days": {}}}), encoding="utf-8")
+    (t_dir / analytics._FUNNEL_BUCKETS_FILE).write_text(json.dumps({"version": 6, "last_dup_eids": 0, "inodes": {}}), encoding="utf-8")
+
+    rep = usage_report.build_usage_report(broot, today_only=True)
+    trig = rep["auto_triggers"]
+    ut = rep["utilization"]
+    assert rep["invocations"]["completed_tasks"] == 1
+    assert trig["total_guard_checks"] == 2
+    assert trig["total_triggers"] == 1
+    assert ut["swarm_s1_injected"] == 1
+    assert ut["m2_digest_inlined_tier0_map"] == 1
+    assert ut["bridge_runs_completed"] == 1
+    assert ut["bridge_runs_errored"] == 1
+    assert ut["bridge_error_rate_pct"] == 50.0
+    assert ut["window_hours"] == pytest.approx(8.2, abs=0.01)
+
+    rebuilt_meta = json.loads((t_dir / analytics._FUNNEL_CACHE_FILE).read_text(encoding="utf-8"))
+    assert rebuilt_meta["version"] == analytics._FUNNEL_CACHE_VERSION
+    assert rebuilt_meta["version"] >= 7
