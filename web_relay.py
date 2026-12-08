@@ -48,7 +48,7 @@ DEFAULT_UPLOAD_STALL_FAST_FAIL_S = network_profile.UPLOAD_READY_FALLBACK_SECONDS
 MIN_UPLOAD_STALL_FAST_FAIL_S, MAX_UPLOAD_STALL_FAST_FAIL_S = 0.5, 120.0
 CIRCUIT_BREAKER_COOLDOWN_SECONDS, CIRCUIT_BREAKER_DECAY_SECONDS, CIRCUIT_BREAKER_RECOVERY_STREAK, CIRCUIT_BREAKER_MIN_TABS = 30.0, 900.0, 5, 2
 
-_RATE_LIMIT_RE = re.compile(r"\b429\b|too\s+many\s+requests|\bcaptcha\b|verify\s+you\s+are\s+human|unusual\s+traffic|something\s+went\s+wrong", re.I)
+_RATE_LIMIT_RE = re.compile(r"\b429\b|too\s+many\s+requests|\bcaptcha\b|verify\s+you\s+are\s+human|unusual\s+traffic|something\s+went\s+wrong|sorry/index|/sorry\b", re.I)
 UPLOAD_PREVIEW_SELECTORS = ("uploader-file-preview", "[data-test-id*='file-preview']", "[data-test-id*='attachment']", "[class*='file-preview']", "[class*='attachment-chip']")
 UPLOAD_ERROR_SELECTORS = ("[role='alert']", "[data-test-id*='upload-error']", "[class*='upload-error']")
 _LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
@@ -77,8 +77,8 @@ _JS_SNIPPETS = {
     "click_new_chat": "(() => { for (const s of ['[data-test-id=\"new-chat-button\"] a', '[data-test-id=\"new-chat-button\"] button', 'a[href$=\"/app\"]', 'a[aria-label*=\"New chat\" i]', 'a[aria-label*=\"\\u65b0\\u5bf9\\u8bdd\" i]', 'button[aria-label*=\"New chat\" i]', 'button[aria-label*=\"\\u65b0\\u5bf9\\u8bdd\" i]', '[data-test-id=\"new-chat-button\"]']) { for (const el of document.querySelectorAll(s)) { const tgt = el.matches('a, button') ? el : (el.querySelector('a, button') || el); const r = tgt.getBoundingClientRect(), st = getComputedStyle(tgt); if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && !tgt.disabled && tgt.getAttribute('aria-disabled') !== 'true') { tgt.click(); return true; } } } return false; })()",
     "escape": "(() => { if (document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role=\"menu\"]')) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true})); })()",
     "overlay_vis": "(() => Array.from(document.querySelectorAll('.cdk-overlay-pane [role=\"menuitem\"], .cdk-overlay-pane button, .cdk-overlay-pane [role=\"option\"]')).some(el => { const r = el.getBoundingClientRect(), st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden'; }))()",
-    "detached_hook": "(() => { if (window.__agyOrigInputClick) return true; window.__agyOrigInputClick = HTMLInputElement.prototype.click; let host = document.getElementById('__agy_detached_upload_host'); if (!host && document.body) { host = document.createElement('div'); host.id = '__agy_detached_upload_host'; host.style.cssText = 'display:none!important;position:fixed;left:-9999px;width:0;height:0;overflow:hidden;'; document.body.appendChild(host); } HTMLInputElement.prototype.click = function() { try { if (this && String(this.type || '').toLowerCase() === 'file') { if (!this.isConnected && host) { this.setAttribute('data-agy-detached', '1'); host.appendChild(this); } window.__agyCapturedFileInput = this; return; } } catch (_e) {} return window.__agyOrigInputClick.apply(this, arguments); }; return true; })()",
-    "detached_restore": "(() => { try { if (window.__agyOrigInputClick) { HTMLInputElement.prototype.click = window.__agyOrigInputClick; delete window.__agyOrigInputClick; } const h = document.getElementById('__agy_detached_upload_host'); if (h && !h.querySelector('input[data-agy-idx]')) h.remove(); delete window.__agyCapturedFileInput; } catch (_e) {} return true; })()",
+    "detached_hook": "(() => { if (window.__agyOrigInputClick) return true; window.__agyOrigInputClick = HTMLInputElement.prototype.click; window.__agyOrigHtmlElClick = HTMLElement.prototype.click; if (typeof HTMLInputElement.prototype.showPicker === 'function') window.__agyOrigShowPicker = HTMLInputElement.prototype.showPicker; if (typeof window.showOpenFilePicker === 'function') window.__agyOrigShowOpenFilePicker = window.showOpenFilePicker; let host = document.getElementById('__agy_detached_upload_host'); if (!host && document.body) { host = document.createElement('div'); host.id = '__agy_detached_upload_host'; host.style.cssText = 'display:none!important;position:fixed;left:-9999px;width:0;height:0;overflow:hidden;'; document.body.appendChild(host); } const cap = (el) => { if (el && String(el.tagName || '').toLowerCase() === 'input' && String(el.type || '').toLowerCase() === 'file') { if (!el.isConnected && host) { el.setAttribute('data-agy-detached', '1'); host.appendChild(el); } window.__agyCapturedFileInput = el; return true; } return false; }; HTMLInputElement.prototype.click = function() { try { if (cap(this)) return; } catch (_e) {} return window.__agyOrigInputClick.apply(this, arguments); }; HTMLElement.prototype.click = function() { try { if (cap(this)) return; } catch (_e) {} return window.__agyOrigHtmlElClick.apply(this, arguments); }; if (window.__agyOrigShowPicker) { HTMLInputElement.prototype.showPicker = function() { try { if (cap(this)) return; } catch (_e) {} return window.__agyOrigShowPicker.apply(this, arguments); }; } if (window.__agyOrigShowOpenFilePicker) { window.showOpenFilePicker = async function() { return []; }; } return true; })()",
+    "detached_restore": "(() => { try { if (window.__agyOrigInputClick) { HTMLInputElement.prototype.click = window.__agyOrigInputClick; delete window.__agyOrigInputClick; } if (window.__agyOrigHtmlElClick) { HTMLElement.prototype.click = window.__agyOrigHtmlElClick; delete window.__agyOrigHtmlElClick; } if (window.__agyOrigShowPicker) { HTMLInputElement.prototype.showPicker = window.__agyOrigShowPicker; delete window.__agyOrigShowPicker; } if (window.__agyOrigShowOpenFilePicker) { window.showOpenFilePicker = window.__agyOrigShowOpenFilePicker; delete window.__agyOrigShowOpenFilePicker; } const h = document.getElementById('__agy_detached_upload_host'); if (h && !h.querySelector('input[data-agy-idx]')) h.remove(); delete window.__agyCapturedFileInput; } catch (_e) {} return true; })()",
     "read_pill": "(() => { const findModeBtn = () => { for (const s of ['[data-test-id=\"bard-mode-menu-button\"]', 'bard-mode-switcher button', '[data-test-id*=\"model-selector\"] button', 'button[aria-label*=\"mode\" i]', 'button[aria-label*=\"model\" i]']) { const b = document.querySelector(s); if (b && b.getBoundingClientRect().width > 0) return b; } for (const b of document.querySelectorAll('button')) { const t = (b.innerText || '').trim(); if (b.getBoundingClientRect().width > 0 && /^(?:(?:gemini\\s*)?(?:4\\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\\s|\\n|$)/i.test(t)) return b; } return document.querySelector('[data-test-id=\"bard-mode-menu-button\"]'); }; const btn = findModeBtn(); return btn ? (btn.innerText || '').trim() : ''; })()",
     "open_mode": "(() => { const findModeBtn = () => { for (const s of ['[data-test-id=\"bard-mode-menu-button\"]', 'bard-mode-switcher button', '[data-test-id*=\"model-selector\"] button', 'button[aria-label*=\"mode\" i]', 'button[aria-label*=\"model\" i]']) { const b = document.querySelector(s); if (b && b.getBoundingClientRect().width > 0) return b; } for (const b of document.querySelectorAll('button')) { if (b.getBoundingClientRect().width > 0 && /^(?:(?:gemini\\s*)?(?:4\\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\\s|\\n|$)/i.test((b.innerText || '').trim())) return b; } return document.querySelector('[data-test-id=\"bard-mode-menu-button\"]'); }; const btn = findModeBtn(); if (!btn) return false; btn.click(); return true; })()",
     "poll_menu": "(() => { const vis = [], seen = new Set(); for (const el of document.querySelectorAll('gem-menu-item[role=\"menuitemradio\"], [role=\"menuitemradio\"], [role=\"menuitem\"], [role=\"option\"], button.mat-mdc-menu-item, .cdk-overlay-pane button')) { const r = el.getBoundingClientRect(), st = getComputedStyle(el), txt = (el.innerText || el.textContent || '').trim(); if (r.width <= 0 || r.height <= 0 || st.display === 'none' || st.visibility === 'hidden' || !txt || seen.has(txt)) continue; seen.add(txt); vis.push({txt, disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('mat-mdc-menu-item-disabled'))}); } return {open: vis.length > 0, count: vis.length, items: vis.slice(0, 12)}; })()",
@@ -545,14 +545,22 @@ def choose_file_input(candidates: Sequence[Dict[str, Any]]) -> int:
 
 @contextlib.contextmanager
 def _loopback_no_proxy_env():
-    saved = {k: os.environ.get(k) for k in ("NO_PROXY", "no_proxy")}
-    for k, orig in saved.items():
-        os.environ[k] = ",".join(dict.fromkeys([*(p.strip() for p in (orig or "").split(",") if p.strip()), "127.0.0.1", "localhost"]))
+    proxy_keys = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+    no_proxy_keys = ("NO_PROXY", "no_proxy")
+    saved = {k: os.environ.get(k) for k in (*no_proxy_keys, *proxy_keys)}
+    for k in proxy_keys:
+        os.environ.pop(k, None)
+    for k in no_proxy_keys:
+        orig = saved[k]
+        os.environ[k] = ",".join(dict.fromkeys([*(p.strip() for p in (orig or "").split(",") if p.strip()), "127.0.0.1", "localhost", "::1"]))
     try:
         yield
     finally:
         for k, orig in saved.items():
-            os.environ.pop(k, None) if orig is None else os.environ.__setitem__(k, orig)
+            if orig is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = orig
 
 def detect_display_env() -> Dict[str, str]:
     env = os.environ.copy()
@@ -1761,8 +1769,34 @@ class GeminiRelayDriver:
         ins_tail = str((ins.get("tail") if isinstance(ins, dict) and "tail" in ins else ins.get("text")) or "") if isinstance(ins, dict) else ""
         if ins is not True and not (isinstance(ins, dict) and ins.get("ok") and ins_tail.rstrip().endswith(canary)):
             self.t.call_js(CLEAR_EDITOR_JS, {"selectors": list(DEFAULT_EDITOR_SELECTORS)})
-            for ch in _split_safe_eval_chunks(payload, max_json_bytes=16384):
-                self.t.cdp("Input.insertText", text=ch)
+            if len(payload) > 2048 or "\n" in payload:
+                p_insert_body = (
+                    'for (const sel of ["rich-textarea .ql-editor", ".ql-editor"].concat(Array.isArray(a.selectors) ? a.selectors : [])) {'
+                    ' const el = document.querySelector(sel); if (!el) continue; el.focus();'
+                    ' if (el.tagName && el.tagName.toLowerCase() === "textarea") { el.value = txt; el.dispatchEvent(new Event("input", {bubbles: true})); return true; }'
+                    ' const p = document.createElement("p"); p.textContent = txt; el.replaceChildren(p);'
+                    ' el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "insertFromPaste"})); return true; } return false;'
+                )
+                if len(json.dumps(payload)) <= 24576:
+                    self.t.eval_js(
+                        f"(a) => {{ const txt = a.text; {p_insert_body} }}",
+                        {"selectors": list(DEFAULT_EDITOR_SELECTORS), "text": payload},
+                    )
+                else:
+                    try:
+                        self.t.eval_js("window.__agyPromptChunks = []")
+                        for ch in _split_safe_eval_chunks(payload, max_json_bytes=HARNESS_MAX_EVAL_JSON_BYTES):
+                            self.t.eval_js("(c) => { (window.__agyPromptChunks = window.__agyPromptChunks || []).push(c); return window.__agyPromptChunks.length; }", ch)
+                        self.t.eval_js(
+                            f"(a) => {{ const txt = (window.__agyPromptChunks || []).join(''); delete window.__agyPromptChunks; {p_insert_body} }}",
+                            {"selectors": list(DEFAULT_EDITOR_SELECTORS)},
+                        )
+                    finally:
+                        with contextlib.suppress(Exception):
+                            self.t.eval_js("delete window.__agyPromptChunks")
+            else:
+                for ch in _split_safe_eval_chunks(payload, max_json_bytes=16384):
+                    self.t.cdp("Input.insertText", text=ch)
             if len(json.dumps(payload)) <= 24576:
                 read_res = self.t.call_js(READ_EDITOR_TEXT_JS, {"selectors": list(DEFAULT_EDITOR_SELECTORS)})
                 read_tail = str((read_res.get("text") if isinstance(read_res, dict) else read_res) or "")
@@ -2264,7 +2298,7 @@ def _insert_and_send(text): return _driver().insert_and_send_harness(text)
 def _save_generated_assets(min_idx, out_dir): return _driver().save_generated_assets_harness(min_idx, out_dir)
 def _harden_session():
     for _dom in ("Page.enable", "DOM.enable", "Runtime.enable"): _s_cdp(_dom, _response_timeout=15.0)
-    for _m, _kw in (("Emulation.setFocusEmulationEnabled", {"enabled": True}), ("Page.setWebLifecycleState", {"state": "active"}), ("Network.enable", {}), ("Network.setBlockedURLs", {"urls": list(BLOCKED_TELEMETRY_URL_PATTERNS)})):
+    for _m, _kw in (("Emulation.setFocusEmulationEnabled", {"enabled": True}), ("Page.setWebLifecycleState", {"state": "active"}), ("Page.setInterceptFileChooserDialog", {"enabled": True}), ("Network.enable", {}), ("Network.setBlockedURLs", {"urls": list(BLOCKED_TELEMETRY_URL_PATTERNS)})):
         try: cdp(_m, session_id=sid, _response_timeout=10.0, **_kw)
         except Exception: pass
 def _live_target_ids():
@@ -2275,13 +2309,23 @@ def _live_target_ids():
     return None
 def _close_tab_now():
     global tid, sid
-    _closed_tid = tid
-    for _fn in (lambda: sid is not None and cdp("Target.detachFromTarget", sessionId=sid, _response_timeout=10.0), lambda: tid is not None and cdp("Target.closeTarget", targetId=tid, _response_timeout=10.0)):
-        try: _fn()
+    _closed_tid, _close_ok = tid, False
+    if sid is not None:
+        try: cdp("Target.detachFromTarget", sessionId=sid, _response_timeout=10.0)
         except Exception: pass
+    if tid is not None:
+        try:
+            _cr = cdp("Target.closeTarget", targetId=tid, _response_timeout=10.0)
+            _close_ok = not (isinstance(_cr, dict) and _cr.get("success") is False)
+        except Exception: _close_ok = False
     if _closed_tid is not None:
-        try: unmark_warm_tab_in_use(_closed_tid)
-        except Exception: pass
+        _can_unmark = _close_ok
+        if not _can_unmark:
+            _live_now = _live_target_ids()
+            _can_unmark = isinstance(_live_now, list) and str(_closed_tid) not in _live_now
+        if _can_unmark:
+            try: unmark_warm_tab_in_use(_closed_tid)
+            except Exception: pass
     sid = None
     tid = None
 def _open_fresh_tab():
@@ -2304,7 +2348,7 @@ def _is_clean_chat_ready(want_acct_idx):
     except Exception: return False
 def _reset_to_new_chat(max_wait_s=4.0):
     try:
-        _s_js("(() => { try { if (window.__agyOrigInputClick) { HTMLInputElement.prototype.click = window.__agyOrigInputClick; delete window.__agyOrigInputClick; } const h = document.getElementById('__agy_detached_upload_host'); if (h) h.remove(); delete window.__agyCapturedFileInput; } catch (_e) {} return true; })()")
+        _s_js("(() => { try { const h = document.getElementById('__agy_detached_upload_host'); if (h) h.remove(); delete window.__agyCapturedFileInput; if (window.__agyOrigInputClick) { HTMLInputElement.prototype.click = window.__agyOrigInputClick; delete window.__agyOrigInputClick; } if (window.__agyOrigHtmlElClick) { HTMLElement.prototype.click = window.__agyOrigHtmlElClick; delete window.__agyOrigHtmlElClick; } if (window.__agyOrigShowPicker) { HTMLInputElement.prototype.showPicker = window.__agyOrigShowPicker; delete window.__agyOrigShowPicker; } if (window.__agyOrigShowOpenFilePicker) { window.showOpenFilePicker = window.__agyOrigShowOpenFilePicker; delete window.__agyOrigShowOpenFilePicker; } } catch (_e) {} return true; })()")
         def _is_empty_ready():
             st = _s_js(_JS_SNIPPETS["ready_state"])
             cnt = _s_js("document.querySelectorAll('model-response').length")
@@ -2319,7 +2363,7 @@ def _reset_to_new_chat(max_wait_s=4.0):
             wait(0.2)
     except Exception: pass
     return False
-tid, started, tab_owned_by_bridge, reused_warm_tab, final_result = None, time.monotonic(), False, False, None
+tid, started, tab_owned_by_bridge, reused_warm_tab, final_result, captured_chat_url = None, time.monotonic(), False, False, None, ""
 KEEP_OPEN = os.environ.get("AGY_BRIDGE_KEEP_TAB_OPEN", "").strip() == "1"
 try:
     target_url, account_prefix = _infer_target_url(GEMINI_URL)
@@ -2424,7 +2468,10 @@ __TAB_OPEN_BLOCK__
                     break
                 t0 = time.monotonic(); wait(0.8)
                 if (time.monotonic() - t0) < 0.05: v_off += 0.8
-            mid_timeout, mid_stop = (True, bool(_s_js("(" + STOP_DOM_JS_FN + ")().isStopActive()"))) if (not upstream_error and not settled) else (False, False)
+            mid_timeout, mid_stop = (not upstream_error and not settled), False
+            if mid_timeout:
+                try: mid_stop = bool(_s_js("(" + STOP_DOM_JS_FN + ")().isStopActive()", _response_timeout=10.0))
+                except Exception: mid_stop = False
             def _extract_current_md():
                 eff_min = active_turn_idx if (isinstance(active_turn_idx, int) and active_turn_idx >= 0) else initial_count
                 res = _driver().t.extract_markdown_chunked(EXTRACT_JS_FN, RESPONSE_SELECTORS, eff_min, timeout_s=EXTRACT_EVAL_TIMEOUT_S, eval_fn=lambda expr: _s_js(expr, _response_timeout=EXTRACT_EVAL_TIMEOUT_S))
@@ -2452,7 +2499,7 @@ __TAB_OPEN_BLOCK__
         if final_result is not None: _emit(final_result)
         elif last_err and (idx >= len(CANDIDATES) or "cascade_budget_exhausted" in last_err): _emit({"ok": False, "auth_error": False, "upload_error": False, "error": last_err})
 except Exception as exc:
-    msg = str(exc); _emit({"ok": False, "auth_error": msg.startswith("AUTH_ERROR:"), "upload_error": msg.startswith("UPLOAD_ERROR:"), "error": msg.split(":", 1)[1] if msg.startswith(("AUTH_ERROR:", "UPLOAD_ERROR:")) else msg})
+    msg = str(exc); _emit({"ok": False, "auth_error": msg.startswith("AUTH_ERROR:"), "upload_error": msg.startswith("UPLOAD_ERROR:"), "chat_url": captured_chat_url, "error": msg.split(":", 1)[1] if msg.startswith(("AUTH_ERROR:", "UPLOAD_ERROR:")) else msg})
 finally:
 __TAB_CLOSE_BLOCK__
 """
@@ -2630,6 +2677,21 @@ def get_effective_parallel_tabs(bridge_root: Optional[Union[str, Path]], configu
                     return (cfg if (rv := st.get("effective_max_tabs")) is None else max(MIN_PARALLEL_TABS, min(cfg, int(rv)))), max(0.0, (cd if math.isfinite(cd) else 0.0) - time.time())
     return cfg, 0.0
 
+_LOCAL_CDP_ERROR_TOKENS = (
+    "waiting for the daemon",
+    "runtime.evaluate timed out",
+    "input.inserttext timed out",
+    "execution context was destroyed",
+    "cannot find context",
+    "target closed",
+    "session closed",
+    "timeout_waiting_for_gemini_ready",
+)
+
+def is_local_cdp_error(error_msg: str) -> bool:
+    low = str(error_msg or "").lower()
+    return any(tok in low for tok in _LOCAL_CDP_ERROR_TOKENS)
+
 _CB_EXCLUDED_ERROR_TOKENS = (
     "upload_stall",
     "could not locate compatible",
@@ -2642,7 +2704,7 @@ _CB_EXCLUDED_ERROR_TOKENS = (
 
 def _is_cb_excluded_error(error_msg: str) -> bool:
     low = str(error_msg or "").lower()
-    return any(tok in low for tok in _CB_EXCLUDED_ERROR_TOKENS)
+    return any(tok in low for tok in _CB_EXCLUDED_ERROR_TOKENS) or is_local_cdp_error(low)
 
 def _mutate_cb_state(bridge_root, configured_max, is_failure, error_msg=""):
     cfg, sd = max(MIN_PARALLEL_TABS, int(configured_max)), _slots_dir(bridge_root)
@@ -2853,7 +2915,7 @@ def relay_via_browser_harness(task_id: str, task_text: str, *, snapshot_path: Op
             raise
         except WebRelayError as exc:
             err_low = str(exc).lower()
-            skip_cb = _is_cb_excluded_error(err_low) or (isinstance(exc, WebRelayTimeoutError) and "subprocess timed out" not in err_low and "daemon" not in err_low)
+            skip_cb = (_is_cb_excluded_error(err_low) or (isinstance(exc, WebRelayTimeoutError) and "subprocess timed out" not in err_low)) and not is_rate_limit_or_challenge_error(err_low)
             if slot_acq and not skip_cb:
                 with contextlib.suppress(Exception):
                     record_browser_slot_failure(bridge_root, cfg_k, str(exc))
