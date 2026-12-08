@@ -107,7 +107,7 @@ class TestPluginMetadataAndContracts(GuardBaseTestCase):
         )
         self.assertEqual(
             spec["PostToolUse"][0]["matcher"],
-            "run_command|read_file|mcp_agy-fast_fast_read_slices|call_mcp_tool|mcp_agy-gemini-bridge_bridge_run|mcp_agy-gemini-bridge_bridge_jobs",
+            "run_command|mcp_agy-fast_fast_run_checks|read_file|mcp_agy-fast_fast_read_slices|call_mcp_tool|mcp_agy-gemini-bridge_bridge_run|mcp_agy-gemini-bridge_bridge_jobs",
         )
         self.assertIn("--platform agy --event PreToolUse", spec["PreToolUse"][0]["hooks"][0]["command"])
 

@@ -96,7 +96,7 @@ def test_a1_tightened_thresholds_light_edit_exempt_and_in_progress_accounting(gu
     assert agy_guard.CUM_LINES_HARD_LIMIT == 900
     assert agy_guard.CUM_BYTES_SOFT_LIMIT == 30 * 1024
     assert agy_guard.CUM_BYTES_HARD_LIMIT == 45 * 1024
-    assert agy_guard.PER_FILE_SLICE_PROMOTE_LINES == 220
+    assert agy_guard.PER_FILE_SLICE_PROMOTE_LINES == 180
 
     repo, home, cdir = guard_env["repo"], guard_env["home"], guard_env["cache"]
     opts = agy_guard._load_guard_config_options()
@@ -104,7 +104,7 @@ def test_a1_tightened_thresholds_light_edit_exempt_and_in_progress_accounting(gu
     assert opts["cum_lines_hard"] == 900
     assert opts["cum_bytes_soft"] == 30 * 1024
     assert opts["cum_bytes_hard"] == 45 * 1024
-    assert opts["per_file_slice_promote_lines"] == 220
+    assert opts["per_file_slice_promote_lines"] == 180
 
     # Explicit guard.json override stays respected
     cfg_p = home / ".config" / "agy-gemini-bridge" / "guard.json"
@@ -120,7 +120,7 @@ def test_a1_tightened_thresholds_light_edit_exempt_and_in_progress_accounting(gu
     )
     assert light["would_nudge"] is False
 
-    # Wide >150 slice denied on #2; <=150 slices allowed until 220 promotion
+    # Wide >150 slice denied on #2; <=150 slices allowed until 180 / 2-slice promotion
     f1 = _write_py(repo / "a1_f1.py", 350)
     f2 = _write_py(repo / "a1_f2.py", 350)
     conv_w = {"conversationId": "conv-a1-wide", "cwd": str(repo)}

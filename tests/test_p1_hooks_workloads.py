@@ -378,7 +378,7 @@ def test_c1_dirty_hot_file_predigest_limits_cache_and_cooldown(p1_env: Dict[str,
 
 
 # ---------------------------------------------------------------------------
-# C3: Async Stop Blind-Audit on Large git diff >= 150 Lines
+# C3: Async Stop Blind-Audit on git diff >= 50 Lines (Fast <400L / Heavy >=400L)
 # ---------------------------------------------------------------------------
 
 
@@ -389,8 +389,8 @@ def test_c3_stop_blind_audit_diff_threshold_dedup_cooldown_and_carryover(p1_env:
     _git(repo, "add", "mod.py")
     _git(repo, "commit", "-m", "add mod.py")
 
-    # Small diff (<150 lines) does NOT trigger blind-audit even when Chrome + UDS are ready
-    _write_lines(tracked, 60, prefix="small_edit")
+    # Small diff (<50 lines) does NOT trigger blind-audit even when Chrome + UDS are ready
+    _write_lines(tracked, 25, prefix="small_edit")
     conv = {"conversationId": "conv-c3-1", "cwd": str(repo)}
     with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "c3.sock", rt / "active_epoch.json") as srv:
         monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
@@ -398,7 +398,7 @@ def test_c3_stop_blind_audit_diff_threshold_dedup_cooldown_and_carryover(p1_env:
         time.sleep(0.05)
         assert len([f for f in srv.frames if f.get("control") == "bridge_ask"]) == 0
 
-        # Large diff (>=150 lines) triggers async blind-audit once
+        # Medium diff (>=50 and <400 lines) triggers async blind-audit on fast 4 Hydrogen / High slot
         _write_lines(tracked, 220, prefix="big_edit")
         agy_guard.evaluate_hook("agy", "Stop", conv)
         frames = srv.wait_for(2, timeout=1.5)
@@ -407,8 +407,8 @@ def test_c3_stop_blind_audit_diff_threshold_dedup_cooldown_and_carryover(p1_env:
         params = audit_frames[0]["params"]
         assert params["background"] is True
         assert params["diff"] is True
-        assert params["model"] == "4 Neon"
-        assert params["thinking"] == "XHigh"
+        assert params["model"] == "4 Hydrogen"
+        assert params["thinking"] == "High"
         assert params["task_type"] == "blind-audit"
         assert params["compact"] is True
         assert params["project"] == str(repo)
@@ -474,8 +474,8 @@ def test_c4_run_command_failure_log_compression_routing_and_dedup(p1_env: Dict[s
         assert len(srv.frames) == 0
         assert _session_state(cdir, "agy", conv)["cum_read_bytes"] == 0
 
-        # >4 KiB and <=9.6 KiB failure -> routes to mode="local-llm", counts 1.0x bytes
-        med_fail = "Traceback (most recent call last):\n  File \"a.py\", line 10, in f\nAssertionError: boom\n" + ("E" * 6000)
+        # >4 KiB and <=4500 chars failure -> routes to mode="local-llm", counts 1.0x bytes
+        med_fail = "Traceback (most recent call last):\n  File \"a.py\", line 10, in f\nAssertionError: boom\n" + ("E" * 4200)
         r_med = agy_guard.evaluate_hook(
             "agy",
             "PostToolUse",
@@ -499,7 +499,7 @@ def test_c4_run_command_failure_log_compression_routing_and_dedup(p1_env: Dict[s
         time.sleep(0.05)
         assert len(srv.frames) == 1
 
-        # >9.6 KiB failure -> routes to mode="auto" (4 Hydrogen High fast lane), excerpt capped at 16000 chars
+        # >4500 chars failure -> routes to mode="auto" (4 Hydrogen High fast lane), excerpt capped at 16000 chars
         big_fail = "FAILED tests/test_big.py::test_z\n" + ("Z" * 18000)
         r_big = agy_guard.evaluate_hook(
             "agy",
@@ -513,7 +513,8 @@ def test_c4_run_command_failure_log_compression_routing_and_dedup(p1_env: Dict[s
         assert p2["mode"] == "auto"
         assert p2["model"] == "4 Hydrogen"
         assert p2["thinking"] == "High"
-        assert p2["timeout_seconds"] == 120
+        assert p2["task_type"] == "log-compress"
+        assert p2["timeout_seconds"] == 240
         assert len(p2["prompt"]) < 16500
 
     assert len([ev for ev in _read_funnel(tdir) if ev.get("event") == "log_compress_dispatched"]) == 2
