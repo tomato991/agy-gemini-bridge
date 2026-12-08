@@ -25,7 +25,6 @@ _TX_TAIL_CHUNK_BYTES = 262144
 _TX_PREFIX_CHUNK_BYTES = 4194304
 _TX_MAX_CACHE_ENTRIES = 1500
 _TX_DIR_TTL_S = 2.0
-_TX_FULL_STAT_DIR_LIMIT = 256
 _ISO_FRAC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})\.(\d+)(.*)$")
 _CLI_LOG_DATE_RE = re.compile(r"^cli-(20\d{2})(\d{2})(\d{2})_")
 _APPLY_AUTH_RE = re.compile(
@@ -46,7 +45,8 @@ _DEFAULT_TX_PRICING: Dict[str, Tuple[float, float, float]] = {
     "gpt-5": (2.50, 0.25, 10.00),
 }
 _MEM_TX_DISK_CACHE: Dict[str, Tuple[Optional[Tuple[int, int, int, int]], Dict[str, Any]]] = {}
-_MEM_TX_DIR_CACHE: Dict[str, Tuple[float, int, int, List[Tuple[str, os.stat_result]]]] = {}
+_MEM_TX_DIR_CACHE: Dict[str, Tuple[float, Tuple[int, int, int, int], int, Optional[float], List[Tuple[str, os.stat_result]]]] = {}
+_MEM_TX_HOT_CACHE: Dict[Tuple[str, str], Dict[str, Any]] = {}
 _MEM_TL_CACHE: Dict[str, Tuple[Tuple[Any, ...], List[Tuple[float, str]], List[float], str]] = {}
 _MEM_PRICE_CACHE: Dict[str, Tuple[Optional[Tuple[int, int, int, int]], Dict[str, Tuple[float, float, float]]]] = {}
 _MEM_SNAP_CACHE: Dict[Tuple[Any, ...], Tuple[Tuple[Tuple[str, Tuple[int, int, int, int]], ...], Dict[str, Any]]] = {}
@@ -116,27 +116,28 @@ def _tx_cache_path() -> Path:
     return Path(os.path.expanduser("~")) / ".cache" / "agy-gemini-bridge" / "official_transcript_cache.v1.json"
 
 
-def _load_tx_cache(cache_path: Path, tl_hash: str) -> Dict[str, Dict[str, Any]]:
+def _load_tx_cache(cache_path: Path, tl_hash: str) -> Tuple[Dict[str, Dict[str, Any]], bool]:
     cp_str = str(cache_path)
     sig = _path_stat_tuple(cache_path)
     if sig is None:
         _MEM_TX_DISK_CACHE.pop(cp_str, None)
-        return {}
+        return {}, False
     mem = _MEM_TX_DISK_CACHE.get(cp_str)
     if mem is not None and mem[0] == sig:
         payload = mem[1]
         if payload.get("version") == _TX_CACHE_VERSION and payload.get("tl_hash") == tl_hash:
-            return payload.get("entries") or {}
-        return {}
+            return payload.get("entries") or {}, False
+        return {}, False
     try:
         raw = json.loads(cache_path.read_text(encoding="utf-8"))
         if isinstance(raw, dict) and raw.get("version") == _TX_CACHE_VERSION and isinstance(raw.get("entries"), dict):
             _MEM_TX_DISK_CACHE[cp_str] = (sig, raw)
             if raw.get("tl_hash") == tl_hash:
-                return raw["entries"]
+                return raw["entries"], False
+            return {}, False
     except (OSError, UnicodeDecodeError, ValueError, TypeError):
-        pass
-    return {}
+        return {}, True
+    return {}, True
 
 
 def _save_tx_cache(cache_path: Path, tl_hash: str, entries: Dict[str, Dict[str, Any]]) -> None:
@@ -548,25 +549,23 @@ def _list_transcript_files(brain_dir: Path, since_ts: Optional[float]) -> Tuple[
         b_st = brain_dir.stat()
     except OSError:
         return -1, []
-    b_mtime_ns = int(b_st.st_mtime_ns)
+    b_sig = (int(b_st.st_mtime_ns), int(b_st.st_ctime_ns), int(b_st.st_nlink), int(b_st.st_size))
     now_mono = time.monotonic()
     mem_dir = _MEM_TX_DIR_CACHE.get(b_str)
     if (
         mem_dir is not None
-        and mem_dir[1] == b_mtime_ns
-        and mem_dir[2] > _TX_FULL_STAT_DIR_LIMIT
+        and mem_dir[1] == b_sig
         and (now_mono - mem_dir[0]) < _TX_DIR_TTL_S
-        and since_ts is not None
     ):
-        cached_active = mem_dir[3]
-        earliest_tracked = cached_active[0][1].st_mtime if cached_active else None
-        # Only reuse short dir cache if cached list covers the requested since_ts window
-        if cached_active and (earliest_tracked is None or since_ts >= earliest_tracked or len(cached_active) == mem_dir[2]):
+        cached_cutoff = mem_dir[3]
+        cached_active = mem_dir[4]
+        # Reuse short dir cache whenever tracked cutoff covers requested since_ts
+        if cached_cutoff is None or (since_ts is not None and since_ts >= cached_cutoff):
             hits: List[Tuple[str, os.stat_result]] = []
             for p_str, _old_st in cached_active:
                 with contextlib.suppress(OSError):
                     st = os.stat(p_str)
-                    if st.st_mtime >= since_ts:
+                    if since_ts is None or st.st_mtime >= since_ts:
                         hits.append((p_str, st))
             return mem_dir[2], hits
 
@@ -587,14 +586,14 @@ def _list_transcript_files(brain_dir: Path, since_ts: Optional[float]) -> Tuple[
                     continue
                 if since_ts is None or st.st_mtime >= since_ts:
                     hits.append((p_str, st))
-                if recent_cutoff is not None and st.st_mtime >= recent_cutoff:
+                if recent_cutoff is None or st.st_mtime >= recent_cutoff:
                     recent_24h.append((p_str, st))
     except OSError:
         return -1, []
 
-    if total_dirs > _TX_FULL_STAT_DIR_LIMIT and recent_cutoff is not None:
-        recent_24h.sort(key=lambda item: item[1].st_mtime)
-        _MEM_TX_DIR_CACHE[b_str] = (now_mono, b_mtime_ns, total_dirs, recent_24h)
+    recent_24h.sort(key=lambda item: item[1].st_mtime)
+    if total_dirs == 0 or b_st.st_nlink >= 2:
+        _MEM_TX_DIR_CACHE[b_str] = (now_mono, b_sig, total_dirs, recent_cutoff, recent_24h)
     return total_dirs, hits
 
 
@@ -621,9 +620,10 @@ def _summarize_transcript_window(
         return dict(mem_snap[1])
 
     cache_path = _tx_cache_path()
-    cache_entries = _load_tx_cache(cache_path, tl_hash)
+    cache_entries, cache_corrupt = _load_tx_cache(cache_path, tl_hash)
     cache_dirty = False
     new_entries = dict(cache_entries)
+    now_wall = time.time()
 
     steps = cold_zero_steps = mid_zero_steps = mid_zero_input = cache_read = uncached_input = output_toks = 0
     model_buckets: Dict[str, List[int]] = {}
@@ -631,20 +631,36 @@ def _summarize_transcript_window(
 
     for p_str, st in items:
         sig = list(_stat_tuple(st))
+        hot_key = (p_str, tl_hash)
+        is_hot = (now_wall - st.st_mtime) < 10.0
         cached = cache_entries.get(p_str)
         events: Optional[List[List[Any]]] = None
-        if (
-            isinstance(cached, dict)
-            and cached.get("sig") == sig
-            and isinstance(cached.get("events"), list)
-        ):
-            c_min = float(cached.get("min_ts") or 0.0)
-            if c_min == 0.0 or (since_ts is not None and since_ts >= c_min):
-                events = cached["events"]
+        for cand in (cached, _MEM_TX_HOT_CACHE.get(hot_key)):
+            if (
+                isinstance(cand, dict)
+                and cand.get("sig") == sig
+                and isinstance(cand.get("events"), list)
+            ):
+                c_min = float(cand.get("min_ts") or 0.0)
+                if c_min == 0.0 or (since_ts is not None and since_ts >= c_min):
+                    events = cand["events"]
+                    if cand is not cached and not is_hot:
+                        new_entries[p_str] = {"sig": sig, "min_ts": c_min, "events": events}
+                        cache_dirty = True
+                        _MEM_TX_HOT_CACHE.pop(hot_key, None)
+                    break
         if events is None:
             min_ts, events = _parse_transcript_window(p_str, int(st.st_size), since_ts, tl, tl_ep)
-            new_entries[p_str] = {"sig": sig, "min_ts": min_ts, "events": events}
-            cache_dirty = True
+            entry = {"sig": sig, "min_ts": min_ts, "events": events}
+            # Keep active (<10s) transcripts accurate in memory without rewriting multi-MB disk cache
+            if is_hot:
+                if len(_MEM_TX_HOT_CACHE) >= 256:
+                    _MEM_TX_HOT_CACHE.clear()
+                _MEM_TX_HOT_CACHE[hot_key] = entry
+            else:
+                new_entries[p_str] = entry
+                cache_dirty = True
+                _MEM_TX_HOT_CACHE.pop(hot_key, None)
 
         for ev in events:
             ep, model, inp, cr, out, zf = ev
@@ -672,7 +688,7 @@ def _summarize_transcript_window(
                 mb[1] += cr
                 mb[2] += out
 
-    if cache_dirty:
+    if cache_dirty or cache_corrupt:
         _save_tx_cache(cache_path, tl_hash, new_entries)
 
     total_cost = 0.0
@@ -859,7 +875,7 @@ def build_usage_report(
             raise ValueError("hours must be > 0")
         if since_ts is None:
             since_ts = (until_ts if until_ts is not None else datetime.now(timezone.utc).timestamp()) - hrs * 3600.0
-    since_date = datetime.fromtimestamp(since_ts).astimezone().strftime("%Y-%m-%d") if since_ts is not None else (today_str if today_only else ((datetime.now(timezone.utc) - timedelta(days=max(1, int(days)) - 1)).strftime("%Y-%m-%d") if days > 0 else None))
+    since_date = datetime.fromtimestamp(since_ts).astimezone().strftime("%Y-%m-%d") if since_ts is not None else (today_str if today_only else ((datetime.now().astimezone() - timedelta(days=max(1, int(days)) - 1)).strftime("%Y-%m-%d") if days > 0 else None))
     until_date = datetime.fromtimestamp(until_ts).astimezone().strftime("%Y-%m-%d") if until_ts is not None else today_str
     off = analytics._summarize_offload_shared(
         t_dir / "offload_events.jsonl", days=days, today_only=today_only, today_str=today_str, since_date=since_date,
@@ -878,7 +894,8 @@ def build_usage_report(
         row["avg_input_per_task"], row["compression_ratio"], row["api_equiv_cost_usd"] = (round(bin_t / nt, 1) if nt > 0 else 0.0), (round(bin_t / max(1, bout_t), 2) if bout_t > 0 else 0.0), round(float(row["api_equiv_cost_usd"]), 4)
     grps, pc, sav = off["groups"], dict(off["pools_and_compression"]), off["agy_savings"]
     pc["by_pool"] = _ug(pc["by_pool"])
-    win_h = hrs if hrs is not None else (max(1e-6, ((until_ts if until_ts is not None else datetime.now(timezone.utc).timestamp()) - since_ts) / 3600.0) if since_ts is not None else (24.0 if today_only else (float(days) * 24.0 if days > 0 else float(max(1, len(by_day_map))) * 24.0)))
+    elapsed_today_h = max(1e-6, (time.time() - _local_midnight_epoch(0)) / 3600.0)
+    win_h = hrs if hrs is not None else (max(1e-6, ((until_ts if until_ts is not None else datetime.now(timezone.utc).timestamp()) - since_ts) / 3600.0) if since_ts is not None else (elapsed_today_h if today_only else (max(0, int(days) - 1) * 24.0 + elapsed_today_h if days > 0 else float(max(1, len(by_day_map))) * 24.0)))
     gcfg = analytics._read_json_cached(Path("~/.config/agy-gemini-bridge/guard.json").expanduser()) or {}
     accts = max(len(gcfg.get("gemini_account_urls") or ()), len(gcfg.get("gemini_account_indices") or ()), len(pc.get("by_account") or ()), 1)
     web_t, loc_t = int(pc.get("web_gemini_tasks") or 0), int(pc.get("local_llm_tasks") or 0)
