@@ -249,22 +249,22 @@ class RoutingAndDefaultsTests(_IsolatedV291EnvMixin, unittest.TestCase):
         )
 
     def test_v291_defaults_clamping_env_overrides_and_doctor_formatting(self) -> None:
-        self.assertEqual(autopilot.DEFAULT_MAX_PARALLEL_TABS, 6)
+        self.assertEqual(autopilot.DEFAULT_MAX_PARALLEL_TABS, 4)
         self.assertEqual(autopilot.DEFAULT_MAX_CONCURRENT_BG_JOBS, 12)
-        self.assertEqual(autopilot.DEFAULT_MAX_HEAVY_TABS, 4)
-        self.assertAlmostEqual(autopilot.DEFAULT_LAUNCH_PACE_SECONDS, 1.5)
+        self.assertEqual(autopilot.DEFAULT_MAX_HEAVY_TABS, 2)
+        self.assertAlmostEqual(autopilot.DEFAULT_LAUNCH_PACE_SECONDS, 3.0)
 
         cfg = autopilot.load_autopilot_config()
-        self.assertEqual(cfg["max_parallel_tabs"], 6)
+        self.assertEqual(cfg["max_parallel_tabs"], 4)
         self.assertEqual(cfg["max_concurrent_bg_jobs"], 12)
-        self.assertEqual(cfg["max_heavy_tabs"], 4)
-        self.assertAlmostEqual(cfg["launch_pace_seconds"], 1.5)
+        self.assertEqual(cfg["max_heavy_tabs"], 2)
+        self.assertAlmostEqual(cfg["launch_pace_seconds"], 3.0)
 
         st_default = guard_ops.guard_status(workspace=str(self.ws_dir))
-        self.assertEqual(st_default["max_parallel_tabs"], 6)
+        self.assertEqual(st_default["max_parallel_tabs"], 4)
         self.assertEqual(st_default["max_concurrent_bg_jobs"], 12)
-        self.assertEqual(st_default["max_heavy_tabs"], 4)
-        self.assertAlmostEqual(st_default["launch_pace_seconds"], 1.5)
+        self.assertEqual(st_default["max_heavy_tabs"], 2)
+        self.assertAlmostEqual(st_default["launch_pace_seconds"], 3.0)
         self.assertEqual(st_default["max_heavy_tabs_source"], "default")
         self.assertEqual(st_default["launch_pace_seconds_source"], "default")
 
@@ -341,8 +341,8 @@ class RoutingAndDefaultsTests(_IsolatedV291EnvMixin, unittest.TestCase):
                     )
 
         guard_chk_legacy = rep_legacy["checks_by_id"]["guard_config"]
-        self.assertIn("parallel_tabs=6 (busy=2/6, heavy=0/4), max_bg_jobs=12", guard_chk_legacy["detail"])
-        self.assertIn("parallel_tabs=6 (busy=2/6, heavy=0/4)", rep_legacy["checks_by_id"]["browser_channels"]["detail"])
+        self.assertIn("parallel_tabs=6 (busy=2/6, heavy=0/2), max_bg_jobs=12", guard_chk_legacy["detail"])
+        self.assertIn("parallel_tabs=6 (busy=2/6, heavy=0/2)", rep_legacy["checks_by_id"]["browser_channels"]["detail"])
 
         # Case 2: New slot pool status dict with heavy_busy_slots / max_heavy_slots
         heavy_pool_status = {
@@ -368,8 +368,8 @@ class RoutingAndDefaultsTests(_IsolatedV291EnvMixin, unittest.TestCase):
 
         guard_chk_new = rep_new["checks_by_id"]["guard_config"]
         self.assertIn("parallel_tabs=6 (busy=4/6, heavy=3/4), max_bg_jobs=12", guard_chk_new["detail"])
-        self.assertEqual(guard_chk_new["data"]["max_heavy_tabs"], 4)
-        self.assertAlmostEqual(guard_chk_new["data"]["launch_pace_seconds"], 1.5)
+        self.assertEqual(guard_chk_new["data"]["max_heavy_tabs"], 2)
+        self.assertAlmostEqual(guard_chk_new["data"]["launch_pace_seconds"], 3.0)
 
     def test_heavy_vs_light_slot_probing_and_mcp_wait_chat_url_exposure(self) -> None:
         # 4 heavy slots full (all_busy=False, heavy_all_busy=True) -> light allowed, heavy queued

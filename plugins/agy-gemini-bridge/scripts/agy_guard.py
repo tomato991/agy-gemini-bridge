@@ -1795,8 +1795,8 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
     slots_busy = False
     with contextlib.suppress(Exception):
         import autopilot as ap  # type: ignore
-        max_tabs = int(cfg.get("max_parallel_tabs") or 6)
-        max_heavy = int(cfg.get("max_heavy_tabs") or 4)
+        max_tabs = int(cfg.get("max_parallel_tabs") or 4)
+        max_heavy = int(cfg.get("max_heavy_tabs") or 2)
         if ap._is_fn_monkeypatched(ap, "are_all_browser_slots_busy", "autopilot"):
             slots_busy = bool(ap.are_all_browser_slots_busy(max_slots=max_tabs, is_heavy=is_heavy, max_heavy_slots=max_heavy))
         else:

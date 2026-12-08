@@ -211,10 +211,73 @@ def test_e1_account_lease_inherits_parallel_tabs_and_honors_override(tmp_path: P
     assert a1_l1 is not None and a1_l1["account_index"] == 1
 
     norm = _bridge_util.load_guard_config_normalized(tmp_path / "missing_guard.json", env={})
-    assert norm["per_account_max_tabs"] == 6
-    assert norm["per_account_max_heavy_tabs"] == 4
+    assert norm["max_parallel_tabs"] == 4
+    assert norm["max_heavy_tabs"] == 2
+    assert norm["launch_pace_seconds"] == 3.0
+    assert norm["warm_tabs_max"] == 4
+    assert norm["per_account_max_tabs"] == 4
+    assert norm["per_account_max_heavy_tabs"] == 2
+    assert norm["max_concurrent_bg_jobs"] == 12
+    assert norm["m2_max_bg_web_tabs"] == 2
     assert norm["local_llm_health_ttl_s"] == 180
     assert norm["local_llm_short_qa_max_chars"] == 3500
+
+    # Verify warm_tabs_max survives load_guard_config_normalized and clamps to [0, 8],
+    # and default 4/2/3.0s/4 clamping behaves correctly.
+    gpath = tmp_path / "custom_guard.json"
+    gpath.write_text(
+        json.dumps(
+            {
+                "warm_tabs_max": 6,
+                "max_parallel_tabs": 99,
+                "max_heavy_tabs": 99,
+                "launch_pace_seconds": 99.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    norm_hi = _bridge_util.load_guard_config_normalized(gpath, env={})
+    assert norm_hi["warm_tabs_max"] == 6
+    assert norm_hi["max_parallel_tabs"] == 8
+    assert norm_hi["max_heavy_tabs"] == 8
+    assert norm_hi["launch_pace_seconds"] == 10.0
+
+    gpath.write_text(
+        json.dumps(
+            {
+                "warm_tabs_max": 99,
+                "max_parallel_tabs": 0,
+                "max_heavy_tabs": 0,
+                "launch_pace_seconds": -1.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    norm_clamp_hi = _bridge_util.load_guard_config_normalized(gpath, env={})
+    assert norm_clamp_hi["warm_tabs_max"] == 8
+    assert norm_clamp_hi["max_parallel_tabs"] == 1
+    assert norm_clamp_hi["max_heavy_tabs"] == 1
+    assert norm_clamp_hi["launch_pace_seconds"] == 0.0
+
+    gpath.write_text(json.dumps({"warm_tabs_max": -3}), encoding="utf-8")
+    norm_zero = _bridge_util.load_guard_config_normalized(gpath, env={})
+    assert norm_zero["warm_tabs_max"] == 0
+    assert _bridge_util.load_guard_config_normalized(gpath, env={"AGY_BRIDGE_WARM_TABS_MAX": "5"})["warm_tabs_max"] == 5
+
+    # Omitted-key fallback in pool_router.acquire_web_account_lease uses 4 tabs / 2 heavy tabs:
+    # Account 0 holds 2 heavy leases (a=2, h=2 >= 2), Account 1 holds 3 light leases (a=3, h=0 < 2);
+    # next heavy lease must prefer Account 1 because Account 0 hit omitted-key max_heavy=2.
+    bus_def = tmp_path / "bus_def"
+    def_cfg = {"gemini_account_indices": [0, 1]}
+    l0 = pool_router.acquire_web_account_lease(bus_def, is_heavy=True, cfg=def_cfg)
+    assert l0 is not None and l0["account_index"] == 0
+    for _ in range(3):
+        al = pool_router.acquire_web_account_lease(bus_def, is_heavy=False, cfg=def_cfg, exclude_urls=[l0["account_url"]])
+        assert al is not None and al["account_index"] == 1
+    l0_second = pool_router.acquire_web_account_lease(bus_def, is_heavy=True, cfg=def_cfg, exclude_urls=[al["account_url"]])
+    assert l0_second is not None and l0_second["account_index"] == 0
+    nxt = pool_router.acquire_web_account_lease(bus_def, is_heavy=True, cfg=def_cfg)
+    assert nxt is not None and nxt["account_index"] == 1
 
 
 def test_e2_local_llm_ttl_background_refresh_and_small_file_eligibility(

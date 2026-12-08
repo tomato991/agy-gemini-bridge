@@ -39,11 +39,11 @@ _GUARD_DEFAULTS: Dict[str, Any] = {
     "warn_once_deny": False, "default_everyday_model": "4 Neon", "default_everyday_thinking": "XHigh",
     "default_execution_model": "4 Neon", "default_execution_thinking": "XHigh", "default_engineering_model": None,
     "default_engineering_thinking": None, "default_heavy_model": "4 Neon", "default_heavy_thinking": "XHigh",
-    "max_parallel_tabs": 6, "max_concurrent_bg_jobs": 12, "max_heavy_tabs": 4, "launch_pace_seconds": 1.5,
+    "max_parallel_tabs": 4, "max_concurrent_bg_jobs": 12, "max_heavy_tabs": 2, "launch_pace_seconds": 3.0, "warm_tabs_max": 4,
     "bg_dispatch_max_chars": 4000, "local_llm_auto": True, "local_llm_url": "http://127.0.0.1:11435/v1/chat/completions",
     "local_llm_fallback_urls": [], "local_llm_api_key_env": "", "local_llm_model": "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M",
     "local_llm_max_chars": 6000, "local_llm_short_qa_max_chars": 3500, "local_llm_health_ttl_s": 180,
-    "gemini_account_indices": [], "gemini_account_urls": [], "per_account_max_tabs": 6, "per_account_max_heavy_tabs": 4,
+    "gemini_account_indices": [], "gemini_account_urls": [], "per_account_max_tabs": 4, "per_account_max_heavy_tabs": 2,
     "account_rate_limit_cooldown_s": 900, "model_cascade_enabled": True, "allow_local_heavy_fallback": False,
     "api_pool_enabled": False, "api_pool_base_url": "", "api_pool_key_env": "AGY_GEMINI_API_KEY",
     "api_pool_key_env_fallbacks": ["AGY_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"], "api_pool_model": "gemini-2.5-pro",
@@ -64,7 +64,7 @@ _INT_CLAMP = {
     "hybrid_small_file_inline_bytes": (1024, 262144), "upload_stall_fast_fail_s": (2, 120),
     "swarm_brief_max_chars": (80, 2000), "response_cache_ttl_s": (0, 86400), "reingest_max_chars": (500, 100000),
     "m2_max_bg_web_tabs": (0, 4), "m2_inline_max_chars": (360, 3200), "m1_failopen_window_s": (0, 86400),
-    "m1_primed_ttl_s": (0, 86400), "m1_spawns_per_bridge": (1, 32), "bridge_in_progress_ttl_s": (5, 900),
+    "m1_primed_ttl_s": (0, 86400), "m1_spawns_per_bridge": (1, 32), "bridge_in_progress_ttl_s": (5, 900), "warm_tabs_max": (0, 8),
 }
 _ENV_BOOLS = (("AGY_BRIDGE_AUTOPILOT", "autopilot"), ("AGY_BRIDGE_EVERYDAY_AUTO", "everyday_auto"), ("AGY_BRIDGE_BG_DISPATCH", "background_dispatch"), ("AGY_BRIDGE_AUTO_WARM", "auto_warm_daemon"), ("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH", "existing_attached_bg_dispatch"), ("AGY_BRIDGE_LOCAL_LLM_AUTO", "local_llm_auto"), ("AGY_BRIDGE_COMPACT_OUTPUT", "compact_output_default"))
 _DTP_PATHS = {"darwin": ("Library/Application Support", ("Google/Chrome", "Google/Chrome Canary", "Google/Chrome Beta", "Chromium", "BraveSoftware/Brave-Browser"), "DevToolsActivePort"), "win32": ("AppData/Local", ("Google/Chrome", "Google/Chrome SxS", "Chromium", "Microsoft/Edge", "BraveSoftware/Brave-Browser"), "User Data/DevToolsActivePort")}
@@ -207,12 +207,12 @@ def _tab_bound(explicit, ek, ck, lo, hi, default, cfg, env):
     return next((v for r in (explicit, se.get(ek), sc.get(ck)) if (v := _clamp(r, int, lo, hi)) is not None), default)
 
 def resolve_max_parallel_tabs(explicit: Optional[int] = None, *, cfg: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None) -> int:
-    return _tab_bound(explicit, "AGY_BRIDGE_MAX_PARALLEL_TABS", "max_parallel_tabs", 1, 8, 6, cfg, env)
+    return _tab_bound(explicit, "AGY_BRIDGE_MAX_PARALLEL_TABS", "max_parallel_tabs", 1, 8, 4, cfg, env)
 
 def resolve_max_heavy_tabs(explicit: Optional[int] = None, *, max_slots: Optional[int] = None, cfg: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None) -> int:
     se, sc = (os.environ if env is None else env), (cfg if isinstance(cfg, Mapping) else load_guard_config_file())
     cap = resolve_max_parallel_tabs(explicit=max_slots, cfg=sc, env=se)
-    return _tab_bound(explicit, "AGY_BRIDGE_MAX_HEAVY_TABS", "max_heavy_tabs", 1, cap, max(1, min(cap, 4)), sc, se)
+    return _tab_bound(explicit, "AGY_BRIDGE_MAX_HEAVY_TABS", "max_heavy_tabs", 1, cap, max(1, min(cap, 2)), sc, se)
 
 def _dedup_strs(seq): return list(dict.fromkeys(s for x in (seq or ()) if isinstance(x, str) and (s := x.strip())))
 
@@ -238,8 +238,10 @@ def load_guard_config_normalized(path: Optional[PathLike] = None, *, env: Option
         cfg["mode"] = em
     cfg["max_parallel_tabs"] = resolve_max_parallel_tabs(cfg=raw, env=se)
     cfg["max_heavy_tabs"] = resolve_max_heavy_tabs(max_slots=cfg["max_parallel_tabs"], cfg=raw, env=se)
-    cfg["launch_pace_seconds"] = v if (v := _clamp(se.get("AGY_BRIDGE_LAUNCH_PACE_SECONDS") or raw.get("launch_pace_seconds"), float, 0.0, 10.0)) is not None else 1.5
+    cfg["launch_pace_seconds"] = v if (v := _clamp(se.get("AGY_BRIDGE_LAUNCH_PACE_SECONDS") or raw.get("launch_pace_seconds"), float, 0.0, 10.0)) is not None else 3.0
     cfg["reingest_max_chars"] = se.get("AGY_BRIDGE_REINGEST_MAX_CHARS") or cfg.get("reingest_max_chars")
+    if wtm := str(se.get("AGY_BRIDGE_WARM_TABS_MAX") or "").strip():
+        cfg["warm_tabs_max"] = wtm
     for ck, (mn, mx) in _INT_CLAMP.items():
         cfg[ck] = v if (v := _clamp(cfg.get(ck), int, mn, mx)) is not None else _GUARD_DEFAULTS[ck]
     cfg["per_account_max_heavy_tabs"] = _clamp(cfg.get("per_account_max_heavy_tabs"), int, 1, cfg["per_account_max_tabs"]) or min(2, cfg["per_account_max_tabs"])

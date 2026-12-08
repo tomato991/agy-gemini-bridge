@@ -32,6 +32,10 @@ def test_b10_v2_warm_tab_pool_lifecycle_isolation_and_permissions(
 ) -> None:
     monkeypatch.setattr(web_relay.os, "getuid", lambda: 99999991)
     monkeypatch.setattr(web_relay.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "fake_home"))
+    monkeypatch.delenv("AGY_BRIDGE_WARM_TABS_MAX", raising=False)
+    assert web_relay.DEFAULT_WARM_TABS_MAX == 4
+    assert web_relay.resolve_warm_tabs_max() == 4
     monkeypatch.setenv("AGY_BRIDGE_WARM_TABS_MAX", "2")
 
     ipc_dir = web_relay._resolve_relay_ipc_dir(create=True)
