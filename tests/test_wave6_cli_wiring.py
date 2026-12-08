@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -122,13 +121,19 @@ def test_fast_cli_gateway_and_collab_preserve_zero_bridge_import(tmp_path: Path)
     (stub_dir / "remote_mcp_gateway.py").write_text(stub_src, encoding="utf-8")
     (stub_dir / "collab_sessions.py").write_text(stub_src, encoding="utf-8")
 
-    env = dict(os.environ)
-    env["PYTHONPATH"] = f"{stub_dir}{os.pathsep}{REPO_ROOT}"
     for argv in (["gateway", "status"], ["collab", "list"]):
+        code = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(stub_dir)!r})\n"
+            f"sys.path.append({str(REPO_ROOT)!r})\n"
+            "import fast_cli\n"
+            f"rc = fast_cli.main({argv!r})\n"
+            "assert 'bridge' not in sys.modules\n"
+            "raise SystemExit(rc)\n"
+        )
         proc = subprocess.run(
-            [sys.executable, "-S", "-B", str(REPO_ROOT / "fast_cli.py"), *argv],
-            cwd=str(REPO_ROOT),
-            env=env,
+            [sys.executable, "-S", "-B", "-c", code],
+            cwd=str(tmp_path),
             capture_output=True,
             text=True,
             check=False,
