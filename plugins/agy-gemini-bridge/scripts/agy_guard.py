@@ -2194,7 +2194,10 @@ def _find_completed_job_hint(st, *, cwd=None, hash_key, at_key, surfaced_key, cw
                 with contextlib.suppress(OSError):
                     if not (exact_id_match and cands and e.path == cands[0][1]):
                         cands.append((e.stat().st_mtime, e.path))
+    t0 = time.monotonic()
     for _, jp in sorted(cands, reverse=True)[:40]:
+        if (time.monotonic() - t0) > 0.0012:
+            break
         with contextlib.suppress(Exception), open(jp, "r", encoding="utf-8") as fh:
             job = json.load(fh)
         if not (isinstance(job, dict) and matcher(job, hval) and _s(job.get("status")).lower() == "done"):
@@ -2340,7 +2343,7 @@ def _find_completed_sidecar_audit_hint(st, cwd=None, consumed_out=None):
         if consumed_out is not None:
             consumed_out.append({
                 "source_kind": "sidecar_audit",
-                "task_id": _s(meta.get("task_id")) or aid,
+                "task_id": _s(meta.get("task_id")),
                 "job_id": jid,
                 "result_path": _s(rpath),
                 "file_sha": _s(meta.get("diff_sha") or meta.get("file_sha") or meta.get("artifact_content_sha256")),
@@ -2612,36 +2615,43 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
         total_bytes = sum(x[5] for x in scanned)
         selected = (ge_250 if ge_250 else (ge_150 if len(ge_150) >= 2 else (scanned if (len(scanned) >= 2 or total_bytes >= 16384) else [])))[:5]
         if selected:
-            entries, missed, cached_refs, d_keys, c_shas, d_tids, cached_n, tier0_n = [], [], [], [], [], [], 0, 0
+            cand_items, missed = [], []
             for rel, _fp, _lc, sha, tier0_map, fsz, proj_root in selected:
                 dp_rel, summary = _read_cached_digest_summary(b_root, rel, sha, root_cid=rcid)
                 if dp_rel and summary:
-                    cached_n += 1
-                    cached_refs.append(dp_rel)
                     dk_i, tid_i = _read_digest_ref_meta(b_root, dp_rel, rel, sha)
-                    d_keys.append(dk_i)
-                    c_shas.append(_s(sha))
-                    d_tids.append(tid_i)
-                    entries.append(f"- {tier0_map} [{dp_rel}] | Digest: {summary}")
+                    cand_items.append((rel, True, f"- {tier0_map} [{dp_rel}] | Digest: {summary}", dp_rel, dk_i, _s(sha), tid_i))
                 else:
-                    tier0_n += 1
-                    entries.append(f"- {tier0_map}")
+                    cand_items.append((rel, False, f"- {tier0_map}", "", "", "", ""))
                     missed.append((rel, sha, fsz, proj_root))
             hdr = '\n\n[agy-bridge-worker] VERIFIED FILE MAP — read cached Digest [path] below FIRST or offload multi-file/deep reads via warm CLI (`agy-bridge digest <files>` / `agy-bridge ask -f <files> "<q>"`) before <=150L slices.\n'
             max_ch = max(360, min(3200, int(cfg.get("m2_inline_max_chars") or 1800)))
-            body_lines, cur_len = [], len(hdr)
-            for ent in entries:
+            body_lines, cur_len, included = [], len(hdr), []
+            for item in cand_items:
+                ent = item[2]
                 if cur_len + len(ent) + 1 <= max_ch:
                     body_lines.append(ent)
+                    included.append(item)
                     cur_len += len(ent) + 1
-            if not body_lines and entries:
-                body_lines.append(trim_text_at_line_boundary(entries[0], max(80, max_ch - len(hdr))))
+            if not body_lines and cand_items:
+                body_lines.append(trim_text_at_line_boundary(cand_items[0][2], max(80, max_ch - len(hdr))))
+                included.append(cand_items[0])
             footer = hdr + "\n".join(body_lines)
             if len(footer) > max_ch:
                 footer = footer[:max_ch]
+            cached_refs, d_keys, c_shas, d_tids, cached_n, tier0_n = [], [], [], [], 0, 0
+            for _rel, is_cached, _ent, dp_rel, dk_i, sha_i, tid_i in included:
+                if is_cached and dp_rel in footer:
+                    cached_n += 1
+                    cached_refs.append(dp_rel)
+                    d_keys.append(dk_i)
+                    c_shas.append(sha_i)
+                    d_tids.append(tid_i)
+                else:
+                    tier0_n += 1
             tier_lbl = "cached" if cached_n > 0 else "tier0_map"
             agy_sid = _resolve_agy_session_id_guard(payload) or _s(rcid)
-            _emit("swarm_digest_inlined", plat, mode, payload, event_type="swarm_digest_inlined", tier=tier_lbl, cached_count=cached_n, tier0_count=tier0_n, files=[x[0] for x in selected], digest_keys=d_keys, result_paths=cached_refs, file_shas=c_shas, task_ids=d_tids, agy_session_id=agy_sid, status="ok")
+            _emit("swarm_digest_inlined", plat, mode, payload, event_type="swarm_digest_inlined", tier=tier_lbl, cached_count=cached_n, tier0_count=tier0_n, files=[x[0] for x in included], digest_keys=d_keys, result_paths=cached_refs, file_shas=c_shas, task_ids=d_tids, agy_session_id=agy_sid, status="ok")
             max_tabs = _compute_m2_bg_web_tabs(cfg, b_root=b_root)
             if missed and (time.monotonic() - t0) <= 1.5 and _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=max_tabs, cfg=cfg):
                 _emit("swarm_digest_predispatched", plat, mode, payload, event_type="swarm_digest_predispatched", files=[r for r, *_ in missed[:max(0, max_tabs)]], status="ok")

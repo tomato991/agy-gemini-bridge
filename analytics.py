@@ -66,8 +66,8 @@ _SA_RES_IDX = {"collected": 0, "pack_or_relay_uncollected": 1, "background_in_fl
 _SW_EV_IDX = {"swarm_s1_injected": 0, "swarm_digest_predispatched": 3, "readonly_role_redirected": 4, "m1_failopen_retry": 5, "subagent_denied_to_bridge": 6, "b8_stale_reset": 7}
 _INT_OPT = frozenset(("elapsed_ms", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms"))
 _BR_OPT = ("trigger_id", "decision_id", "task_id", "channel", "note", "pool", "preset", "caller_kind", "source", "root_session_hash", "worker_session_hash", "elapsed_ms", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms")
-_EV_OPT = ("pool", "preset", "caller_kind", "source", "root_session_hash", "worker_session_hash", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms", "digest_cache_hit", "coalesced_waiter", "via_uds_cli", "warm_pool", "consumed_by_agy", "agy_session_id", "cache_epoch_id", "artifact_content_sha256", "consumed_ts_utc")
-_TASK_STR = ("web_model", "thinking_level", "task_type", "date_local", "pool", "preset", "caller_kind", "source", "session_hash", "root_session_hash", "worker_session_hash", "agy_session_id", "cache_epoch_id", "artifact_content_sha256", "consumed_ts_utc")
+_EV_OPT = ("pool", "preset", "caller_kind", "source", "root_session_hash", "worker_session_hash", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms", "digest_cache_hit", "coalesced_waiter", "via_uds_cli", "warm_pool", "consumed_by_agy", "agy_session_id", "cache_epoch_id", "artifact_content_sha256", "consumed_ts_utc", "digest_key")
+_TASK_STR = ("web_model", "thinking_level", "task_type", "date_local", "pool", "preset", "caller_kind", "source", "session_hash", "root_session_hash", "worker_session_hash", "agy_session_id", "cache_epoch_id", "artifact_content_sha256", "consumed_ts_utc", "digest_key")
 _TASK_INT, _TASK_BOOL = ("cascade_hops", "reingest_saved_tokens_est", "local_llm_tokens_est"), ("digest_cache_hit", "coalesced_waiter", "via_uds_cli", "warm_pool")
 _ZERO_BDAY = {"tasks": 0, "bridge_input_tokens_est": 0, "bridge_output_tokens_est": 0, "bridge_total_tokens_est": 0, "direct_tokens_saved_est": 0, "avg_input_per_task": 0.0, "compression_ratio": 0.0, "api_equiv_cost_usd": 0.0, "triggers": 0, "followed": 0}
 _ZERO_BKT = {"n": 0, "leg": 0, "gd_n": 0, "cand": 0, "elig": 0, "inelig": 0, "nm": 0, "ov": 0, "leg_gd": 0, "leg_ov": 0, "sn": 0, "sa": [0, 0, 0, 0, 0], "ts0": "", "ts1": "", "rts1": ""}
@@ -269,7 +269,7 @@ def record_bridge_run_event(bridge_root: Optional[Path] = None, *, status: str, 
         extras["source"] = os.environ.get("AGY_BRIDGE_SOURCE")
     return _append_rec(t_dir, "guard_funnel.jsonl", ev, extras, rotate=True)
 
-def record_event(bridge_root: Path, *, event_type: str, task_id: str, task_type: str = "", repo_name: str = "", channel: str = "", web_model: str = "", thinking_level: str = "", raw_input_bytes: int = 0, raw_input_tokens_est: int = 0, condensed_result_bytes: int = 0, condensed_result_tokens_est: int = 0, latency_s: float = 0.0, status: str = "ok", synthetic: bool = False, note: str = "", trigger_id: Optional[str] = None, decision_id: Optional[str] = None, role: Optional[str] = None, input_scope: str = "", prompt_tokens_est: int = 0, bundle_tokens_est: int = 0, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, slot_id: Optional[int] = None, queue_wait_ms: Optional[int] = None, local_llm_tokens_est: Optional[int] = None, pool: Optional[str] = None, account_index: Optional[int] = None, cascade_hops: Optional[int] = None, reingest_saved_tokens_est: Optional[int] = None, preset: Optional[str] = None, caller_kind: Optional[str] = None, source: Optional[str] = None, root_session_hash: Optional[str] = None, worker_session_hash: Optional[str] = None, digest_cache_hit: Optional[bool] = None, coalesced_waiter: Optional[bool] = None, via_uds_cli: Optional[bool] = None, warm_pool: Optional[bool] = None, warm_hit: Optional[bool] = None, consumed_by_agy: Optional[bool] = None, agy_session_id: Optional[str] = None, cache_epoch_id: Optional[str] = None, artifact_content_sha256: Optional[str] = None, consumed_ts_utc: Optional[str] = None) -> Dict[str, Any]:
+def record_event(bridge_root: Path, *, event_type: str, task_id: str, task_type: str = "", repo_name: str = "", channel: str = "", web_model: str = "", thinking_level: str = "", raw_input_bytes: int = 0, raw_input_tokens_est: int = 0, condensed_result_bytes: int = 0, condensed_result_tokens_est: int = 0, latency_s: float = 0.0, status: str = "ok", synthetic: bool = False, note: str = "", trigger_id: Optional[str] = None, decision_id: Optional[str] = None, role: Optional[str] = None, input_scope: str = "", prompt_tokens_est: int = 0, bundle_tokens_est: int = 0, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, slot_id: Optional[int] = None, queue_wait_ms: Optional[int] = None, local_llm_tokens_est: Optional[int] = None, pool: Optional[str] = None, account_index: Optional[int] = None, cascade_hops: Optional[int] = None, reingest_saved_tokens_est: Optional[int] = None, preset: Optional[str] = None, caller_kind: Optional[str] = None, source: Optional[str] = None, root_session_hash: Optional[str] = None, worker_session_hash: Optional[str] = None, digest_cache_hit: Optional[bool] = None, coalesced_waiter: Optional[bool] = None, via_uds_cli: Optional[bool] = None, warm_pool: Optional[bool] = None, warm_hit: Optional[bool] = None, consumed_by_agy: Optional[bool] = None, agy_session_id: Optional[str] = None, cache_epoch_id: Optional[str] = None, artifact_content_sha256: Optional[str] = None, consumed_ts_utc: Optional[str] = None, digest_key: Optional[str] = None) -> Dict[str, Any]:
     """Append an anonymized offload telemetry event atomically to offload_events.jsonl."""
     kw = locals()
     rb, rt, cb, ct = max(0, int(raw_input_bytes)), max(0, int(raw_input_tokens_est)), max(0, int(condensed_result_bytes)), max(0, int(condensed_result_tokens_est))
@@ -407,7 +407,7 @@ def _deduplicate_task_events(events, *, include_uncollected=False):
             is_sc = (ck_l == "swarm_sidecar") or src_l.startswith("swarm_sidecar") or any(_s(e, "event_type").lower() in ("sidecar", "swarm_sidecar") for e in grp)
             if is_sc:
                 rec["consumed_by_agy"], rec["consumption_source"] = False, "legacy_inferred_sidecar_unconsumed"
-            elif ("collect" in evs or rec["event_type"].lower() == "collect") and status == "ok":
+            elif ("collect" in evs or "consume" in evs or rec["event_type"].lower() in ("collect", "consume")) and status == "ok":
                 rec["consumed_by_agy"], rec["consumption_source"] = True, "legacy_inferred_main_collect"
             else:
                 rec["consumed_by_agy"], rec["consumption_source"] = False, "legacy_inferred_uncollected"
@@ -530,7 +530,8 @@ def _summarize_offload_shared(events_path: Path, *, days: int, today_only=False,
             {
                 "task_id": t["task_id"], "agy_session_id": t["agy_session_id"], "session_hash": t["session_hash"],
                 "root_session_hash": t["root_session_hash"], "cache_epoch_id": t["cache_epoch_id"],
-                "artifact_content_sha256": t["artifact_content_sha256"], "ts_epoch": t["ts_epoch"],
+                "artifact_content_sha256": t["artifact_content_sha256"], "digest_key": t["digest_key"],
+                "ts_epoch": t["ts_epoch"],
                 "raw_input_tokens_est": t["raw_input_tokens_est"], "condensed_result_tokens_est": t["condensed_result_tokens_est"],
                 "net_tokens_saved_est": t["net_tokens_saved_est"], "channel": t["channel"],
                 "caller_kind": t["caller_kind"], "source": t["source"],
@@ -1298,7 +1299,9 @@ def _fold_auto_sp(d, sp, eff_d, ws=""):
         st_sa, res_sa = _s(sp, "status").lower(), _s(sp, "result").lower()
         if st_sa == "pack_or_relay_uncollected": d["stop_unc"] += 1
         if st_sa == "collected" or (not st_sa and res_sa == "collected"):
-            _append_consumed_ref(d, sp, ep_ts, source_kind="stop_audit", file_sha=_s(sp, "file_sha") or _s(sp, "artifact_content_sha256"), task_id=_s(sp, "task_id"), digest_key=_s(sp, "digest_key"))
+            fsha_sa, tid_sa, dk_sa = _s(sp, "file_sha") or _s(sp, "artifact_content_sha256"), _s(sp, "task_id"), _s(sp, "digest_key")
+            if any((tid_sa, _s(sp, "job_id"), fsha_sa, dk_sa)):
+                _append_consumed_ref(d, sp, ep_ts, source_kind="stop_audit", file_sha=fsha_sa, task_id=tid_sa, digest_key=dk_sa)
     elif et == "bridge_run":
         st = _s(sp, "status", "start").lower()
         if st in ("complete", "ok"):
@@ -1312,17 +1315,15 @@ def _fold_auto_sp(d, sp, eff_d, ws=""):
             t0_n, ca_n = _digest_inline_counts(sp)
             d["sw"][1] += t0_n
             d["sw"][2] += ca_n
-        if ep_ts is not None:
-            d["ad_ts"].append([ep_ts, sess_key, _s(sp, "last_decision_id") or _s(sp, "decision_id"), ep_k])
         dks = [str(x).strip() if x is not None else "" for x in sp["digest_keys"]] if isinstance(sp.get("digest_keys"), list) else ([_s(sp, "digest_key")] if _s(sp, "digest_key") else [])
         fshas = [str(x).strip() if x is not None else "" for x in sp["file_shas"]] if isinstance(sp.get("file_shas"), list) else ([_s(sp, "file_sha")] if _s(sp, "file_sha") else [])
         tids = [str(x).strip() if x is not None else "" for x in sp["task_ids"]] if isinstance(sp.get("task_ids"), list) else ([_s(sp, "task_id")] if _s(sp, "task_id") else [])
         n_refs = max(len(dks), len(fshas), len(tids))
-        if n_refs > 0:
+        if n_refs > 0 and (any(dks) or any(fshas) or any(tids)):
+            if ep_ts is not None:
+                d["ad_ts"].append([ep_ts, sess_key, _s(sp, "last_decision_id") or _s(sp, "decision_id"), ep_k])
             for idx_r in range(n_refs):
                 _append_consumed_ref(d, sp, ep_ts, source_kind="swarm_digest_inlined", file_sha=fshas[idx_r] if idx_r < len(fshas) else "", task_id=tids[idx_r] if idx_r < len(tids) else "", digest_key=dks[idx_r] if idx_r < len(dks) else "")
-        else:
-            _append_consumed_ref(d, sp, ep_ts, source_kind="swarm_digest_inlined")
     elif et == "bridge_result_consumed":
         if ep_ts is not None:
             d["ad_ts"].append([ep_ts, sess_key, _s(sp, "last_decision_id") or _s(sp, "decision_id"), ep_k])
