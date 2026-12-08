@@ -201,8 +201,8 @@ class AutopilotConfigAndSafetyGateTests(_IsolatedEnvMixin, unittest.TestCase):
             )
             self.assertTrue(ok, f"Expected safe for {p!r}, got {reason}")
 
-        # existing-only / existing-first NEVER pre-dispatch even for pure everyday prompts
-        for policy in ("existing-only", "existing-first"):
+        # existing-only defaults to existing_chrome_policy; existing-first defaults attached bg dispatch on and probes Chrome readiness
+        for policy, expected_reason in (("existing-only", "existing_chrome_policy"), ("existing-first", "existing_chrome_not_ready")):
             ok_pol, reason_pol = autopilot.is_safe_for_background_predispatch(
                 "Explain how Raft consensus works",
                 tier="everyday",
@@ -210,7 +210,7 @@ class AutopilotConfigAndSafetyGateTests(_IsolatedEnvMixin, unittest.TestCase):
                 daemon_alive=True,
             )
             self.assertFalse(ok_pol)
-            self.assertEqual(reason_pol, "existing_chrome_policy")
+            self.assertEqual(reason_pol, expected_reason)
 
         # warm-pool with daemon offline must not pre-dispatch
         ok_down, reason_down = autopilot.is_safe_for_background_predispatch(
@@ -1917,7 +1917,8 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertEqual(autopilot.resolve_model_routing({}, model="4 Hydrogen"), ("4 Hydrogen", "High", 240))
         for tier, extra, expected in (
             ("everyday", {}, ("4 Hydrogen", "High")),
-            ("research", {}, ("4 Neon", "XHigh")),
+            ("research", {}, ("4 Hydrogen", "High")),
+            ("research", {"repo_planning": True}, ("4 Neon", "XHigh")),
             ("everyday", {"execution_writing": True}, ("4 Hydrogen", "High")),
             ("heavy", {"repo_planning": True}, ("4 Neon", "XHigh")),
             ("everyday", {"model": "4 Neon"}, ("4 Neon", "XHigh")),
