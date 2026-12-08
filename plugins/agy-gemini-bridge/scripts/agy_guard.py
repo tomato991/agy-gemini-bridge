@@ -1456,7 +1456,7 @@ def _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=2):
 def _run_git_bounded(cwd, args, timeout=0.4):
     import subprocess
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        return subprocess.run(["git", "-c", "protocol.ext.allow=never", "-c", "diff.external=", "-c", "core.fsmonitor=false", "-C", cwd, *args], capture_output=True, text=True, timeout=timeout, check=False)
+        return subprocess.run(["git", "-c", "protocol.ext.allow=never", "-c", "diff.external=", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-C", cwd, *args], capture_output=True, text=True, timeout=timeout, check=False)
     return None
 
 def _find_git_root_dir(path, cwd=None):
@@ -1579,7 +1579,7 @@ def _predigest_dirty_hot_files(plat, cwd, cfg, payload, mode, *, deadline=None):
     if not _has_git_root(cwd) or not _resolve_hot_mcp_sock():
         return False
     now = time.time()
-    in_cooldown = _with_session_state(plat, payload, lambda st: ((last := st.get("last_hot_predigest_at")) is not None and 0.0 <= (now - float(last)) < 300.0, False))
+    in_cooldown = _with_session_state(plat, payload, lambda st: (bool(st.get("override_local_only")) or ((last := st.get("last_hot_predigest_at")) is not None and 0.0 <= (now - float(last)) < 300.0), False))
     if in_cooldown:
         return False
     rem = (deadline - time.monotonic()) if deadline is not None else 0.4
@@ -1723,8 +1723,8 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
     if not probe_chrome_devtools_fast(timeout=0.12, check_cdp_port=True).get("reachable"):
         return False
     now = time.time()
-    last_at, last_hash = _with_session_state(plat, payload, lambda st: ((st.get("last_stop_audit_at"), st.get("last_stop_audit_diff_hash")), False))
-    if last_at is not None and 0.0 <= (now - float(last_at)) < 600.0:
+    ov_local, last_at, last_hash = _with_session_state(plat, payload, lambda st: ((bool(st.get("override_local_only")), st.get("last_stop_audit_at"), st.get("last_stop_audit_diff_hash")), False))
+    if ov_local or (last_at is not None and 0.0 <= (now - float(last_at)) < 600.0):
         return False
     rem1 = (deadline - time.monotonic()) if deadline is not None else 0.3
     if rem1 <= 0.02:
@@ -1789,6 +1789,8 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
                         rel_clean = os.path.relpath(fp_full, proj_real).replace("\\", "/")
                         if rel_clean and not rel_clean.startswith("..") and not _HOT_SECRET_RE.search(rel_clean):
                             pc_files.append(rel_clean)
+        if not pc_files:
+            return False
     is_heavy = changed >= 400
     slots_busy = False
     with contextlib.suppress(Exception):
@@ -1807,12 +1809,11 @@ def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=
         return False
     if post_commit_sha:
         diff_sha = post_commit_sha
-        pc_diff_cmd = ["show", "--format=", "HEAD"] if pc_show_mode else ["diff", "HEAD~1", "HEAD"]
-        pc_diff_prefix = _read_git_diff_prefix(cwd, pc_diff_cmd, max_bytes=32768, timeout=min(0.3, rem2))
+        scoped_pc = pc_files[:8]
+        pc_diff_cmd = ["show", "--format=", "HEAD", "--", *scoped_pc] if pc_show_mode else ["diff", "HEAD~1", "HEAD", "--", *scoped_pc]
+        pc_diff_prefix = _read_git_diff_prefix(proj_str, pc_diff_cmd, max_bytes=32768, timeout=min(0.3, rem2))
         safe_pc = _redact_log_excerpt(pc_diff_prefix)
-        ask_params = {"prompt": f"Blind-audit recent commit {post_commit_sha[:12]} (`git diff HEAD~1 HEAD`) for correctness regressions, edge cases, concurrency hazards, and missing tests.\n\n```diff\n{safe_pc}\n```" if safe_pc else f"Blind-audit recent commit {post_commit_sha[:12]} (`git diff HEAD~1 HEAD`) for correctness regressions, edge cases, concurrency hazards, and missing tests.", "background": True, "diff": False, "task_type": "blind-audit", "compact": True, "project": proj_str, "source": "stop_blind_audit"}
-        if pc_files:
-            ask_params["files"] = pc_files[:8]
+        ask_params = {"prompt": f"Blind-audit recent commit {post_commit_sha[:12]} (`git diff HEAD~1 HEAD`) for correctness regressions, edge cases, concurrency hazards, and missing tests.\n\n```diff\n{safe_pc}\n```" if safe_pc else f"Blind-audit recent commit {post_commit_sha[:12]} (`git diff HEAD~1 HEAD`) for correctness regressions, edge cases, concurrency hazards, and missing tests.", "background": True, "diff": False, "task_type": "blind-audit", "compact": True, "project": proj_str, "source": "stop_blind_audit", "files": scoped_pc}
     else:
         diff_prefix = _read_git_diff_prefix(cwd, diff_args, max_bytes=65536, timeout=min(0.3, rem2))
         raw_sig = f"{r_num.stdout}\n{diff_prefix}"

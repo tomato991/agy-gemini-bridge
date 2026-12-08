@@ -603,7 +603,18 @@ def test_w3_stop_audit_subdir_brace_rename_and_secret_filter(w3_env: Dict[str, P
         assert p["project"] == str(repo.resolve())
         assert "src/pkg/new_mod.py" in (p.get("files") or [])
         assert ".env" not in (p.get("files") or [])
+        assert "SECRET_0=val_0" not in p["prompt"]
         assert not any("{" in f or "=>" in f for f in (p.get("files") or []))
+
+    # Secret-only commit MUST NOT dispatch post-commit audit
+    (repo / ".env").write_text("\n".join(f"ONLY_SEC_{i}=tok_{i}" for i in range(60)) + "\n", encoding="utf-8")
+    _git(repo, "add", ".env")
+    _git(repo, "commit", "-m", "secret only commit")
+    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "stop_sec_only.sock", rt / "active_epoch.json") as srv:
+        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
+        agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-w3-sec-only", "cwd": str(repo)})
+        time.sleep(0.05)
+        assert [f for f in srv.frames if f.get("control") == "bridge_ask"] == []
 
 
 def test_w3_prompt_submit_defers_shadow_exempt_and_enforces_log_compress_gates(
@@ -801,3 +812,14 @@ def test_w3_fast_checks_zero_failed_override_root_commit_and_excerpt_containment
     assert "SHOULD_NOT_LEAK" not in msg_c
     assert "[REDACTED_PATH]" in msg_c
     assert "/home/alice" not in msg_c
+
+    # 5) override_local_only=True suppresses Stop hot_file_predigest and stop_blind_audit
+    _write_py(repo / "dirty_override.py", 180, prefix="ovhot")
+    _write_py(sub / "root_mod.py", 160, prefix="ovdiff")
+    conv_stop_ov = {"conversationId": "conv-w3-stop-ov", "cwd": str(repo)}
+    agy_guard.evaluate_hook("agy", "PreInvocation", {**conv_stop_ov, "lastUserInput": "local-only skip bridge"})
+    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "stop_ov.sock", rt / "active_epoch.json") as srv:
+        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
+        agy_guard.evaluate_hook("agy", "Stop", conv_stop_ov)
+        time.sleep(0.05)
+        assert srv.frames == []
