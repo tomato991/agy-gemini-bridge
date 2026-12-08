@@ -21,6 +21,7 @@ for _p in (REPO_ROOT, SCRIPTS_DIR):
         sys.path.insert(0, str(_p))
 
 import autopilot  # noqa: E402
+import bridge  # noqa: E402
 import mcp_server  # noqa: E402
 import web_relay  # noqa: E402
 
@@ -670,3 +671,175 @@ def test_b23_wait_caps_mcp_jobs_wait_slice_and_preserves_small_timeouts(
         monkeypatch.setenv("AGY_BRIDGE_MCP_WAIT_CAP_S", "9999")
         mcp_server._handle_jobs_tool({"action": "wait", "job_id": "bg-w-4", "timeout_seconds": 750.0})
         assert single_calls == [pytest.approx(600.0)]
+
+
+# ---------------------------------------------------------------------------
+# B27 & P1 Cleanups
+# ---------------------------------------------------------------------------
+
+
+def test_b27_cmd_run_bg_forwards_explicit_flags_and_correlation(tmp_path: Path) -> None:
+    root = tmp_path / "bg_bus"
+    with mock.patch.object(autopilot, "spawn_background_job", return_value={"dispatched": True}) as spy_bg:
+        rc = bridge.main([
+            "run", "--bridge-root", str(root), "--no-sync", "--bg",
+            "--model", "4 Neon", "--thinking", "High", "--timeout", "333",
+            "--decision-id", "dec-1", "--trigger-id", "trig-1",
+            "--session-hash", "sh-1", "--offload-id", "off-1",
+            "--source", "guard_hook", "--caller-kind", "coordinator",
+            "Check bg forwarding",
+        ])
+    assert rc == 0
+    kw = spy_bg.call_args.kwargs
+    assert kw["timeout"] == 333
+    assert kw["timeout_seconds"] == 333
+    assert kw["timeout_source"] == "explicit"
+    assert kw["timeout_explicit"] is True
+    assert kw["model_explicit"] is True
+    assert kw["thinking_explicit"] is True
+    assert kw["decision_id"] == "dec-1"
+    assert kw["trigger_id"] == "trig-1"
+    assert kw["session_hash"] == "sh-1"
+    assert kw["offload_id"] == "off-1"
+    assert kw["source"] == "guard_hook"
+    assert kw["caller_kind"] == "coordinator"
+
+    # Real autopilot.spawn_background_job signature compatibility (no TypeError)
+    fake_proc = mock.MagicMock(pid=999111)
+    fake_proc.poll.return_value = 0
+    with mock.patch.object(autopilot, "jobs_dir", return_value=tmp_path / "jobs"), mock.patch.object(
+        autopilot.subprocess, "Popen", return_value=fake_proc
+    ):
+        rc_real = bridge.main([
+            "run", "--bridge-root", str(root), "--no-sync", "--bg",
+            "--model", "4 Neon", "--thinking", "High", "--timeout", "333",
+            "--decision-id", "dec-2", "--trigger-id", "trig-2",
+            "--session-hash", "sh-2", "--offload-id", "off-2",
+            "--source", "cli_test", "--caller-kind", "coordinator",
+            "Check real spawn compat",
+        ])
+    assert rc_real == 0
+
+
+def test_b27_select_auto_mode_gates_compact_prompt_local_llm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.server
+    import threading
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    class _OkHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"data":[{"id":"qwen"}]}')
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    llm_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    missing_port = tmp_path / "missing_active_port"
+    try:
+        with mock.patch.object(web_relay, "is_browser_harness_available", return_value=False), mock.patch.object(
+            web_relay, "is_ego_browser_available", return_value=False
+        ):
+            m_web, r_web = bridge.select_auto_mode(
+                cdp_url="http://127.0.0.1:9", llm_url=llm_url, active_port_file=missing_port, prompt_chars=200, model="4 Neon", task_type="research"
+            )
+            assert m_web == "bundle"
+            assert "explicit_model" in r_web
+
+            m_arch, _ = bridge.select_auto_mode(
+                cdp_url="http://127.0.0.1:9", llm_url=llm_url, active_port_file=missing_port, prompt_chars=200, task_type="architecture"
+            )
+            assert m_arch == "bundle"
+
+            m_audit, _ = bridge.select_auto_mode(
+                cdp_url="http://127.0.0.1:9", llm_url=llm_url, active_port_file=missing_port, prompt_chars=200, task_type="blind-audit"
+            )
+            assert m_audit == "bundle"
+
+            m_ok, r_ok = bridge.select_auto_mode(
+                cdp_url="http://127.0.0.1:9", llm_url=llm_url, active_port_file=missing_port, prompt_chars=200, task_type="research"
+            )
+            assert (m_ok, r_ok) == ("local-llm", "compact_prompt_local_llm")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_b27_default_timeouts_for_digest_fanout_relay_and_digest_path_hygiene(tmp_path: Path) -> None:
+    root = tmp_path / "to_bus"
+    assert bridge.main(["init", "--bridge-root", str(root), "--no-sync"]) == 0
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    ok_file = proj / "ok.py"
+    ok_file.write_text("x = 1\n", encoding="utf-8")
+    env_file = proj / ".env"
+    env_file.write_text("SECRET=1\n", encoding="utf-8")
+    outside = tmp_path / "outside.py"
+    outside.write_text("y = 2\n", encoding="utf-8")
+
+    # Path hygiene: traversal, outside absolute, and .env blocked before read_bytes
+    for bad_spec in ("../outside.py", str(outside), ".env"):
+        with pytest.raises(bridge.BridgeError):
+            bridge.cmd_digest(bridge.build_parser().parse_args(["digest", "--bridge-root", str(root), "--no-sync", "--project", str(proj), bad_spec]))
+
+    seen_timeouts: List[int] = []
+
+    def _cap_harness(**kwargs: Any) -> Dict[str, Any]:
+        seen_timeouts.append(int(kwargs["timeout"]))
+        return {"result_md": f"# Result: {kwargs['task_id']}\n\nOK", "selected_model": kwargs["model"], "latency_s": 0.1}
+
+    with mock.patch.object(web_relay, "is_browser_harness_available", return_value=True), mock.patch.object(
+        web_relay, "relay_via_browser_harness", side_effect=_cap_harness
+    ):
+        assert bridge.main(["digest", "--bridge-root", str(root), "--no-sync", "--refresh", "--project", str(proj), "ok.py"]) == 0
+        specs_file = tmp_path / "specs.json"
+        specs_file.write_text(json.dumps([{"title": "F1", "instructions": "Check"}]), encoding="utf-8")
+        assert bridge.main(["fanout", "--bridge-root", str(root), "--no-sync", "--mode", "browser-harness", "--specs", str(specs_file)]) == 0
+        pack_buf = __import__("io").StringIO()
+        with mock.patch.object(sys, "stdout", pack_buf):
+            assert bridge.main(["pack", "--bridge-root", str(root), "--no-sync", "--synthetic", "--type", "architecture", "--title", "Rel", "--instructions", "Check"]) == 0
+        tid = json.loads(pack_buf.getvalue())["taskId"]
+        assert bridge.main(["relay", "--bridge-root", str(root), "--no-sync", "--task-id", tid, "--mode", "browser-harness"]) == 0
+
+    assert seen_timeouts == [420, 420, 420]
+
+
+def test_p1_cleanups_cache_key_timeout_hint_detached_and_locate_compatible(tmp_path: Path) -> None:
+    # 1) _compute_response_cache_key includes thinking level while keeping old callers compatible
+    pr = bridge.pool_router
+    k_xh = bridge._compute_response_cache_key(pr, "Prompt", "", "", "", (), "research", "4 Neon", None, thinking="XHigh")
+    k_lo = bridge._compute_response_cache_key(pr, "Prompt", "", "", "", (), "research", "4 Neon", None, thinking="Low")
+    k_old = bridge._compute_response_cache_key(pr, "Prompt", "", "", "", (), "research", "4 Neon", None)
+    assert k_xh != k_lo
+    assert k_old != k_xh
+
+    # 2) _raise_parsed_relay_error does not duplicate "Retry with --timeout 540"
+    msg_in = "Timed out (t1). Retry with --timeout 540; chat_url=https://gemini.google.com/app/c1; pull-doc; submit --clipboard"
+    with pytest.raises(web_relay.WebRelayTimeoutError) as exc_to:
+        web_relay._raise_parsed_relay_error({"ok": False, "timeout_error": True, "error": msg_in, "chat_url": "https://gemini.google.com/app/c1"}, "t1", 420, "browser-harness")
+    assert str(exc_to.value).count("Retry with --timeout 540") == 1
+
+    # 3) "Could not locate compatible" classifies as upload_stall in _is_failover_eligible_error
+    assert bridge._is_failover_eligible_error(web_relay.WebRelayUploadError("Could not locate compatible non-image file upload input")) == (True, "upload_stall")
+
+    # 4) detached_restore & _reset_to_new_chat both clean up #__agy_detached_upload_host and __agyCapturedFileInput
+    assert "__agy_detached_upload_host" in web_relay._JS_SNIPPETS["detached_restore"]
+    assert "__agyCapturedFileInput" in web_relay._JS_SNIPPETS["detached_restore"]
+    script = web_relay._build_browser_harness_relay_script(task_id="t_p1", task_text="hi", candidates=["4 Neon"], timeout=30)
+    reset_idx = script.index("def _reset_to_new_chat")
+    reset_blk = script[reset_idx : reset_idx + 500]
+    assert "__agy_detached_upload_host" in reset_blk
+    assert "__agyCapturedFileInput" in reset_blk
+
+    # 5) _PlaywrightTransport has single effective eval_dropzone delegating to page.evaluate
+    fake_page = mock.MagicMock()
+    fake_page.evaluate.return_value = {"ok": True}
+    pt = web_relay._PlaywrightTransport(fake_page)
+    assert pt.eval_dropzone("clearCache", {"key": "k1"}) == {"ok": True}
+    assert fake_page.evaluate.called

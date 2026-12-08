@@ -291,6 +291,18 @@ _generate_task_id = lambda tt: f"{tt.replace('-', '_')}_{datetime.now(timezone.u
 _estimate_text_tokens = lambda txt: (int(m.estimate_tokens(txt)) if ((m := _load_analytics()) and hasattr(m, "estimate_tokens")) else (max(1, len(txt) // 4) if txt else 0))
 _extract_correlation_kwargs = lambda args: {k: str(v) for k in ("trigger_id", "decision_id", "session_hash", "offload_id", "attempt_id") if (v := getattr(args, k, None)) is not None}
 
+def _call_supported(fn: Any, **kwargs: Any) -> Any:
+    import inspect
+    target = getattr(fn, "side_effect", None)
+    sig_fn = target if callable(target) else fn
+    try:
+        sig = inspect.signature(sig_fn)
+    except (TypeError, ValueError):
+        return fn(**kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return fn(**kwargs)
+    return fn(**{k: v for k, v in kwargs.items() if k in sig.parameters})
+
 def _extract_slot_telemetry(meta: Optional[Dict[str, Any]]) -> Dict[str, int]:
     out: Dict[str, int] = {}
     for k in (("slot_id", "queue_wait_ms") if isinstance(meta, dict) else ()):
@@ -650,11 +662,19 @@ def _resolve_relay_snapshot_path(root: Path, task_id: str, inbox_meta: Dict[str,
 
 _build_harness_task_text = lambda pt, sp: pt if sp is None else re.sub(r"## Sanitized Repository Context\n\n[\s\S]*?(?=\n## (?:Extra Context|Output Contract)\b|$)", f"## Sanitized Repository Context\n\n(Attached as file `{sp.name}`.)\n\n", pt, count=1)
 
-def _relay_via_browser_harness(task_id: str, task_text: str, snapshot_path: Optional[Path], gemini_url: str, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 240, extra_attachments: Sequence[Path] = (), wait_allow_seconds: float = DEFAULT_WAIT_ALLOW_SECONDS, upload_timeout: float = DEFAULT_UPLOAD_TIMEOUT_SECONDS, debug_upload: bool = False, bridge_root: Optional[Path] = None, tool_mode: str = "", assets_out_dir: Optional[Path] = None) -> Tuple[str, Dict[str, Any]]:
+def _relay_via_browser_harness(task_id: str, task_text: str, snapshot_path: Optional[Path], gemini_url: str, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 240, extra_attachments: Sequence[Path] = (), wait_allow_seconds: float = DEFAULT_WAIT_ALLOW_SECONDS, upload_timeout: float = DEFAULT_UPLOAD_TIMEOUT_SECONDS, debug_upload: bool = False, bridge_root: Optional[Path] = None, tool_mode: str = "", assets_out_dir: Optional[Path] = None, allow_model_cascade: bool = True) -> Tuple[str, Dict[str, Any]]:
+    import inspect
     wr = _mod("web_relay")
     if not hasattr(wr, "relay_via_browser_harness"):
         raise BridgeError("web_relay.relay_via_browser_harness is not available")
-    kw = {"task_id": task_id, "task_text": task_text, "snapshot_path": snapshot_path, "gemini_url": gemini_url, "model": model, "thinking": thinking, "timeout": timeout, "extra_attachments": tuple(extra_attachments), "wait_allow_seconds": wait_allow_seconds, "upload_timeout": upload_timeout, "debug_upload": debug_upload, **{k: v for k, v in (("bridge_root", bridge_root), ("tool_mode", tool_mode), ("assets_out_dir", assets_out_dir)) if v}}
+    kw: Dict[str, Any] = {"task_id": task_id, "task_text": task_text, "snapshot_path": snapshot_path, "gemini_url": gemini_url, "model": model, "thinking": thinking, "timeout": timeout, "extra_attachments": tuple(extra_attachments), "wait_allow_seconds": wait_allow_seconds, "upload_timeout": upload_timeout, "debug_upload": debug_upload, **{k: v for k, v in (("bridge_root", bridge_root), ("tool_mode", tool_mode), ("assets_out_dir", assets_out_dir)) if v}}
+    if not allow_model_cascade:
+        fn = wr.relay_via_browser_harness
+        sig_fn = se if callable(se := getattr(fn, "side_effect", None)) else fn
+        with contextlib.suppress(TypeError, ValueError):
+            sig = inspect.signature(sig_fn)
+            if "allow_model_cascade" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                kw["allow_model_cascade"] = False
     return _call_web_channel("browser-harness", wr.relay_via_browser_harness, kw, task_id, lambda r: _web_rows("Gemini URL", gemini_url, model, r))
 
 _NEED_FILES_MARKER_RE = re.compile(r"AGY_NEED_FILES\s*:\s*(\[[^\[\]]{0,4096}\])")
@@ -1217,7 +1237,7 @@ _local_llm_probe_ok = lambda eff_u, cfg: pr.probe_local_llm_cached(eff_u, ttl_s=
 _CHANNEL_ADAPTERS = {
     "local-llm": lambda **k: (_relay_via_local_llm(task_id=k["task_id"], prompt_text=k["task_text"], llm_url=k["llm_url"], llm_model=k["llm_model"], timeout=k["timeout"], cfg=k["cfg"]), {}),
     "http-api": lambda **k: _relay_via_http_api_channel(k["task_id"], k["task_text"], model=k["model"], cfg=k["cfg"], timeout=k["timeout"]),
-    "browser-harness": lambda **k: _relay_via_browser_harness(task_id=k["task_id"], task_text=k["task_text"], snapshot_path=k["snapshot_path"], gemini_url=str(k.get("attempt_url") or DEFAULT_GEMINI_APP_URL), model=str(k["model"]), thinking=str(k["thinking"]), timeout=k["timeout"], extra_attachments=k["extra_attachments"], wait_allow_seconds=k["wait_allow_seconds"], upload_timeout=k["upload_timeout"], debug_upload=k["debug_upload"], bridge_root=k["root"], tool_mode=k["tool_mode"], assets_out_dir=k["assets_out_dir"]),
+    "browser-harness": lambda **k: _relay_via_browser_harness(task_id=k["task_id"], task_text=k["task_text"], snapshot_path=k["snapshot_path"], gemini_url=str(k.get("attempt_url") or DEFAULT_GEMINI_APP_URL), model=str(k["model"]), thinking=str(k["thinking"]), timeout=k["timeout"], extra_attachments=k["extra_attachments"], wait_allow_seconds=k["wait_allow_seconds"], upload_timeout=k["upload_timeout"], debug_upload=k["debug_upload"], bridge_root=k["root"], tool_mode=k["tool_mode"], assets_out_dir=k["assets_out_dir"], allow_model_cascade=False),
     "ego-browser": lambda **k: _relay_via_ego_browser(task_id=k["task_id"], task_text=k["task_text"], snapshot_path=k["snapshot_path"], extra_attachments=k["extra_attachments"], assets_out_dir=k["assets_out_dir"], gemini_url=str(k.get("attempt_url") or _mod("web_relay").DEFAULT_GEMINI_URL), model=str(k["model"]), thinking=str(k["thinking"]), timeout=k["timeout"], tool_mode=k["tool_mode"], use_warm_pool=k["use_warm"], cold=k["cold"], strict_warm_pool=k["strict_warm"], pool_size=k["pool_size"]),
     "cdp": lambda **k: _relay_via_cdp(task_id=k["task_id"], prompt_text=k["task_text"], cdp_url=k["cdp_url"], timeout=k["timeout"], model=str(k["model"]), thinking=str(k["thinking"]), gem_url=k.get("attempt_url"), attachments=([k["snapshot_path"]] if k.get("snapshot_path") is not None else []) + list(k.get("extra_attachments") or ()), wait_allow_seconds=k["wait_allow_seconds"], upload_timeout=k["upload_timeout"], debug_upload=k["debug_upload"], active_port_file=k["active_port_file"]),
 }
@@ -1258,7 +1278,9 @@ def _is_failover_eligible_error(exc: BaseException) -> Tuple[bool, str]:
     low = msg.lower()
     if any(t in low for t in ("-32602", "invalid argument", "invalid params", "unknown tool")):
         return False, ""
-    for cond, tag in ((isinstance(exc, (BridgeTimeoutError, wr.WebRelayTimeoutError)), "timeout"), (isinstance(exc, wr.WebRelayAuthError) or any(t in low for t in ("auth_missing", "auth_gate", "signin_required", "requires manual login")), "auth_missing"), ("upload_stall" in low or "could not mount compatible" in low, "upload_stall"), (bool(_STATUS_429_RE.search(msg)) or (hasattr(wr, "is_rate_limit_or_challenge_error") and wr.is_rate_limit_or_challenge_error(re.sub(r"\b429\b", "", msg))) or any(t in low for t in ("rate_limit", "rate limit", "quota")), "rate_limit"), ("submit_not_accepted" in low, "submit_not_accepted"), (any(t in low for t in ("upstream gemini", "upstream_error", "soft error")), "upstream_error")):
+    if "cascade_budget_exhausted" in low:
+        return False, "cascade_budget_exhausted"
+    for cond, tag in ((isinstance(exc, (BridgeTimeoutError, wr.WebRelayTimeoutError)), "timeout"), (isinstance(exc, wr.WebRelayAuthError) or any(t in low for t in ("auth_missing", "auth_gate", "signin_required", "requires manual login")), "auth_missing"), ("upload_stall" in low or "could not mount compatible" in low or "could not locate compatible" in low, "upload_stall"), (bool(_STATUS_429_RE.search(msg)) or (hasattr(wr, "is_rate_limit_or_challenge_error") and wr.is_rate_limit_or_challenge_error(re.sub(r"\b429\b", "", msg))) or any(t in low for t in ("rate_limit", "rate limit", "quota")), "rate_limit"), ("submit_not_accepted" in low, "submit_not_accepted"), (any(t in low for t in ("upstream gemini", "upstream_error", "soft error", "dead_empty_spinner")), "upstream_error")):
         if cond:
             return True, tag
     return False, ""
@@ -1313,7 +1335,7 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
         if has_multi and (is_up or outc in ("rate_limit", "auth_missing", "upload_stall", "upstream_error", "submit_not_accepted")) and any(u not in tried_urls and u not in dead_urls for _, u in account_urls):
             cascade_hops += 1
             return
-        if (is_up and "could not mount compatible" in low_msg) or cascade_idx + 1 >= len(cascade):
+        if (is_up and ("could not mount compatible" in low_msg or "could not locate compatible" in low_msg)) or cascade_idx + 1 >= len(cascade):
             _raise_ctx(exc)
         cascade_idx, cascade_hops = cascade_idx + 1, cascade_hops + 1
         tried_urls.clear()
@@ -1450,9 +1472,13 @@ def select_auto_mode(*, cdp_url: str = DEFAULT_CDP_URL, llm_url: str = DEFAULT_L
         raise BridgeError(f"No reusable existing Chrome connection is available{det}. Run `agy-bridge browser connect --wait-allow 60` to authorize your existing Chrome instance; refusing to launch a new browser because --reuse-existing / --no-launch is active.")
     if hasattr(wr, "is_ego_browser_available") and wr.is_ego_browser_available():
         return "ego-browser", "ego_browser_available"
-    if not has_attach and prompt_chars <= MAX_LOCAL_LLM_PROMPT_CHARS and _is_local_llm_reachable(llm_url):
+    raw_m = str(model or "").strip().lower()
+    llm_m = str(eff_cfg.get("local_llm_model") or DEFAULT_LLM_MODEL).strip().lower()
+    non_local_m = bool(raw_m) and raw_m not in ("local", "local-llm", "qwen3.5-4b", llm_m)
+    heavy_tt = str(task_type or "research").strip().lower() in ("architecture", "blind-audit")
+    if not has_attach and not non_local_m and not heavy_tt and prompt_chars <= MAX_LOCAL_LLM_PROMPT_CHARS and _is_local_llm_reachable(llm_url):
         return "local-llm", "compact_prompt_local_llm"
-    return ("bundle", "browser_channels_unavailable_with_attachments" if has_attach else ("cdp_unavailable_and_prompt_exceeds_max_local_llm_chars" if prompt_chars > MAX_LOCAL_LLM_PROMPT_CHARS else "cdp_and_local_llm_unavailable"))
+    return ("bundle", "browser_channels_unavailable_with_attachments" if has_attach else ("cdp_unavailable_and_prompt_exceeds_max_local_llm_chars" if prompt_chars > MAX_LOCAL_LLM_PROMPT_CHARS else ("browser_channels_unavailable_for_explicit_model_or_heavy_task" if (non_local_m or heavy_tt) else "cdp_and_local_llm_unavailable")))
 
 def _annotate_inline_fallback_md(result_md: str, safe_name: str) -> str:
     note, lines = f"> Note: attachment `{safe_name}` delivered via `inline_fallback`.\n\n", result_md.splitlines(keepends=True)
@@ -1580,6 +1606,8 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
     prompt_eff, eff_preset, eff_compact = _apply_poteto_preset_if_active(prompt_text, preset=getattr(args, "preset", None), compact=getattr(args, "compact", None), task_type=tt, cfg=cfg)
     raw_b, raw_tok = len(prompt_eff.encode("utf-8")), _estimate_text_tokens(prompt_eff)
     rcfg = {**_relay_opts(args, prefer_gem_slots=True, default_transport="compat", default_use_warm=False), "root": root, "task_id": task_id, "prompt_text": prompt_eff, "inbox_meta": inbox_meta, "extra_atts": extra_atts, "project": getattr(args, "project", None) or inbox_meta.get("repo_path"), "files": (), "snapshots_root": None, "cfg": cfg, "model": t_model, "thinking": t_think, "wait_allow": _validate_bounded_float(getattr(args, "wait_allow", DEFAULT_WAIT_ALLOW_SECONDS), "--wait-allow", MIN_WAIT_ALLOW_SECONDS, MAX_WAIT_ALLOW_SECONDS), "upload_to": _validate_bounded_float(getattr(args, "upload_timeout", DEFAULT_UPLOAD_TIMEOUT_SECONDS), "--upload-timeout", MIN_UPLOAD_TIMEOUT_SECONDS, MAX_UPLOAD_TIMEOUT_SECONDS), "inline_fallback": bool(getattr(args, "inline_small_attachment_fallback", False)), "has_files_or_diff": False, "is_synthetic": is_synth, "task_type": tt, "sync": sync}
+    if not getattr(args, "timeout_explicit", False):
+        rcfg["timeout"] = resolve_default_timeout_s(t_model, t_think, files_or_diff=bool(extra_atts), is_heavy_task=tt in ("architecture", "blind-audit"), is_exec_task=tt in ("content-draft", "design-canvas", "data-analysis"))
     res = _run_relay_pipeline(rcfg)
     if res["bundle"]:
         _record_telemetry_event(root, event_type="relay", task_id=task_id, task_type=tt, repo_name=str(inbox_meta.get("repo") or ""), channel="bundle", web_model=t_model, thinking_level=t_think, raw_input_bytes=raw_b, raw_input_tokens_est=raw_tok, condensed_result_bytes=0, condensed_result_tokens_est=0, latency_s=0.0, status="bundle", synthetic=is_synth, note=res["auto_reason"] or "explicit_bundle")
@@ -1802,7 +1830,7 @@ def cmd_umount(args: argparse.Namespace) -> Dict[str, Any]:
 def cmd_guard(args: argparse.Namespace) -> Dict[str, Any]:
     return _mod_call("guard_ops", "GuardOpsError", lambda g: g.dispatch_guard_args(args))
 
-def _compute_response_cache_key(pr: Any, norm_prompt: str, snapshot_text: str, diff_text: str, extra_text: str, extra_attachments: Sequence[Path], task_type: str, model: str, eff_preset: Optional[str]) -> str:
+def _compute_response_cache_key(pr: Any, norm_prompt: str, snapshot_text: str, diff_text: str, extra_text: str, extra_attachments: Sequence[Path], task_type: str, model: str, eff_preset: Optional[str], thinking: str = "") -> str:
     import hashlib
     files_digest = ""
     if snapshot_text or diff_text or extra_text or extra_attachments:
@@ -1813,12 +1841,15 @@ def _compute_response_cache_key(pr: Any, norm_prompt: str, snapshot_text: str, d
             with contextlib.suppress(OSError):
                 h.update(ap.read_bytes())
         files_digest = h.hexdigest()
+    eff_think = str(thinking or "").strip()
+    eff_tier = f"{str(model or '').strip()}:{eff_think}" if eff_think else str(model or "")
     if hasattr(pr, "compute_response_cache_key"):
         try:
-            return str(pr.compute_response_cache_key(norm_prompt, files_digest=files_digest, task_type=task_type, model_tier=str(model or ""), preset=str(eff_preset or "")))
+            return str(pr.compute_response_cache_key(norm_prompt, files_digest=files_digest, task_type=task_type, model_tier=eff_tier, preset=str(eff_preset or "")))
         except TypeError:
             return str(pr.compute_response_cache_key(norm_prompt))
-    return hashlib.sha256(json.dumps({"prompt": norm_prompt, "files_digest": files_digest, "task_type": task_type, "model": str(model or ""), "preset": str(eff_preset or "")}, sort_keys=True).encode("utf-8")).hexdigest()
+    payload = {"prompt": norm_prompt, "files_digest": files_digest, "task_type": task_type, "model": str(model or ""), "preset": str(eff_preset or ""), **({"thinking": eff_think.lower()} if eff_think else {})}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 def _write_run_archive_and_manifest(root: Path, task_id: str, prompt_doc: str, result_md: str, *, task_type: str, title: str, used_model: str, thinking: str, repo_name: Optional[str], is_synthetic: bool, est_saved: int, packed_at: str) -> Tuple[Path, Path, Path, bytes, str, int]:
     import hashlib
@@ -1868,7 +1899,7 @@ def _execute_fast_run_spec_impl(**sp: Any) -> Dict[str, Any]:
     except (TypeError, ValueError):
         cache_ttl_s = 900.0
     cache_elig = not sp.get("no_cache") and cache_ttl_s > 0 and (mode or "auto").strip().lower() != "bundle" and not sp.get("tool_mode") and pr and hasattr(pr, "lookup_response_cache")
-    cache_key = _compute_response_cache_key(pr, " ".join(red_instr.split()), snap_txt, diff_txt, extra_txt, extra_atts, task_type, model, eff_preset) if cache_elig else ""
+    cache_key = _compute_response_cache_key(pr, " ".join(red_instr.split()), snap_txt, diff_txt, extra_txt, extra_atts, task_type, model, eff_preset, thinking=thinking) if cache_elig else ""
     cached_hit, cached_entry = False, None
     if cache_key:
         with contextlib.suppress(Exception):
@@ -1927,10 +1958,48 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
     if not instr:
         raise BridgeError("Either positional prompt or --instructions is required for `run`")
     eff_think = "High" if (getattr(args, "model_explicit", False) and not getattr(args, "thinking_explicit", False) and "hydrogen" in str(getattr(args, "model", "") or "").lower()) else str(getattr(args, "thinking", "XHigh"))
-    if bool(getattr(args, "bg", False)) or bool(getattr(args, "background", False)):
-        return _mod("autopilot").spawn_background_job(prompt=instr, title=str(getattr(args, "title", None) or _auto_title_from_prompt(instr)), task_type=getattr(args, "type", "research"), model=str(getattr(args, "model", "4 Neon")), thinking=eff_think, mode=str(getattr(args, "mode", "auto")), transport=str(getattr(args, "transport", "auto")), project=getattr(args, "project", None), files=files, diff=bool(getattr(args, "diff", False)), preset=getattr(args, "preset", None), compact=getattr(args, "compact", None), no_cache=bool(getattr(args, "no_cache", False)))
     rt, pol_nl = getattr(args, "title", None), _effective_no_launch_from_policy()
     reuse_ex = bool(getattr(args, "reuse_existing", False) or getattr(args, "attach_existing", False) or pol_nl)
+    if bool(getattr(args, "bg", False)) or bool(getattr(args, "background", False)):
+        t_exp = bool(getattr(args, "timeout_explicit", False))
+        m_exp = bool(getattr(args, "model_explicit", False))
+        th_exp = bool(getattr(args, "thinking_explicit", False))
+        raw_t = getattr(args, "timeout", None)
+        bg_model = str(getattr(args, "model", "4 Neon"))
+        bg_tt = str(getattr(args, "type", "research"))
+        eff_t = int(raw_t) if (t_exp and raw_t is not None) else resolve_default_timeout_s(bg_model, eff_think, files_or_diff=bool(files or getattr(args, "diff", False)), is_heavy_task=bg_tt in ("architecture", "blind-audit"), is_exec_task=bg_tt in ("content-draft", "design-canvas", "data-analysis"))
+        bg_kw: Dict[str, Any] = {
+            "prompt": instr,
+            "title": str(rt).strip() if (rt is not None and str(rt).strip()) else _auto_title_from_prompt(instr),
+            "task_type": bg_tt,
+            "model": bg_model,
+            "thinking": eff_think,
+            "mode": str(getattr(args, "mode", "auto")),
+            "transport": str(getattr(args, "transport", "auto")),
+            "project": getattr(args, "project", None),
+            "files": files,
+            "diff": bool(getattr(args, "diff", False)),
+            "from_brain": getattr(args, "from_brain", None),
+            "source": str(getattr(args, "source", None) or "cli_bg"),
+            "bridge_root": str(root) if getattr(args, "bridge_root", None) else None,
+            "synthetic": _effective_synthetic(bool(getattr(args, "synthetic", False))),
+            "timeout_seconds": int(raw_t) if (t_exp and raw_t is not None) else None,
+            "timeout": eff_t,
+            "timeout_source": "explicit" if t_exp else "default",
+            "timeout_explicit": t_exp,
+            "model_explicit": m_exp,
+            "thinking_explicit": th_exp,
+            "reuse_existing": reuse_ex,
+            "no_launch": bool(getattr(args, "no_launch", False) or reuse_ex or pol_nl),
+            "preset": getattr(args, "preset", None),
+            "compact": getattr(args, "compact", None),
+            "account_url": getattr(args, "account_url", None) or getattr(args, "gem_url", None),
+            "no_cache": bool(getattr(args, "no_cache", False)),
+            **_extract_correlation_kwargs(args),
+        }
+        if (ck := getattr(args, "caller_kind", None)) is not None and str(ck).strip():
+            bg_kw["caller_kind"] = str(ck).strip()
+        return _call_supported(_mod("autopilot").spawn_background_job, **bg_kw)
     spec = {sk: getattr(args, ak, dflt) for sk, ak, dflt in _RUN_SPEC_KEYS}
     spec["thinking"] = eff_think
     if not getattr(args, "timeout_explicit", False):
@@ -1941,14 +2010,38 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
 def cmd_digest(args: argparse.Namespace) -> Dict[str, Any]:
     import hashlib
     root, remote, sync, skip_r = _bus_ctx(args)
-    pr, proj, rels = _mod("pool_router"), (Path(args.project).expanduser().resolve() if getattr(args, "project", None) else Path.cwd()), (_flatten_csv(args.files) or [])
-    key = pr.compute_digest_key({r: hashlib.sha256((Path(r) if Path(r).is_absolute() else (proj / r)).read_bytes()).hexdigest() for r in rels}, schema_ver="v1")
+    pr, proj, rels = _mod("pool_router"), (Path(args.project).expanduser().resolve() if getattr(args, "project", None) else Path.cwd().resolve()), (_flatten_csv(args.files) or [])
+    is_excl = None
+    with contextlib.suppress(BridgeError, ImportError, AttributeError):
+        is_excl = _mod("is_excluded_rel_path")
+    file_hashes: Dict[str, str] = {}
+    safe_rels: List[str] = []
+    for r in rels:
+        rp = Path(r).expanduser()
+        cand = rp if rp.is_absolute() else (proj / rp)
+        try:
+            res = resolve_path_safe(cand, [proj])
+            rel_s = res.relative_to(proj).as_posix()
+        except ValueError as exc:
+            raise BridgeError(f"Digest file escapes project root ({proj}): {r}") from exc
+        if callable(is_excl):
+            excl, reason = is_excl(rel_s)
+            if excl:
+                raise BridgeError(f"Digest file blocked by security exclusion ({reason}): {rel_s}")
+        if not res.is_file():
+            raise BridgeError(f"Digest file not found: {rel_s}")
+        file_hashes[rel_s] = hashlib.sha256(res.read_bytes()).hexdigest()
+        safe_rels.append(rel_s)
+    key = pr.compute_digest_key(file_hashes, schema_ver="v1")
     if not bool(getattr(args, "refresh", False)) and (hit := pr.read_file_digest(key, root=root)):
         return {"ok": True, "digest_cache_hit": True, **hit}
     dig_m = str(getattr(args, "model", None) or "4 Neon")
     dig_t = "High" if (getattr(args, "model", None) and "hydrogen" in dig_m.lower()) else "XHigh"
-    rr = _execute_fast_run_spec(root=root, remote=remote, sync=sync, async_sync=False, task_type="research", title="File Digest", instructions="Produce a concise <=2.5KB structural file digest (public symbols + line spans, invariants, cross-module calls, traps).", project=str(proj), files=rels, model=dig_m, thinking=dig_t, timeout=int(getattr(args, "timeout", None) or 180), sync_skipped_reason=skip_r)
-    md_p = pr.write_file_digest(key, str(rr.get("result_md") or ""), meta={"files": rels, "schema_ver": "v1"}, root=root)
+    raw_to = getattr(args, "timeout", None)
+    has_exp_to = bool(getattr(args, "timeout_explicit", False)) or (not hasattr(args, "timeout_explicit") and raw_to not in (None, 180))
+    dig_to = int(raw_to) if (has_exp_to and raw_to is not None) else resolve_default_timeout_s(dig_m, dig_t, files_or_diff=bool(safe_rels))
+    rr = _execute_fast_run_spec(root=root, remote=remote, sync=sync, async_sync=False, task_type="research", title="File Digest", instructions="Produce a concise <=2.5KB structural file digest (public symbols + line spans, invariants, cross-module calls, traps).", project=str(proj), files=safe_rels, model=dig_m, thinking=dig_t, timeout=dig_to, sync_skipped_reason=skip_r)
+    md_p = pr.write_file_digest(key, str(rr.get("result_md") or ""), meta={"files": safe_rels, "schema_ver": "v1"}, root=root)
     return {"ok": True, "digest_cache_hit": False, "key": key, "digest_path": str(md_p) if md_p else None, "rel_path": f"04_SNAPSHOTS/digests/{key[:16]}.md", "content": rr.get("result_md") or ""}
 
 def _fanout_specs(args: argparse.Namespace, specs: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1962,7 +2055,16 @@ def _fanout_specs(args: argparse.Namespace, specs: List[Dict[str, Any]]) -> Dict
         ir = bool(item.get("reuse_existing", False) or item.get("attach_existing", False) or fan_reuse)
         fan_m = str(item.get("model") or getattr(args, "model", None) or "4 Neon")
         fan_t = str(item.get("thinking") or getattr(args, "thinking", None) or ("High" if "hydrogen" in fan_m.lower() else "XHigh"))
-        return _execute_fast_run_spec(root=root, remote=remote, sync=sync, async_sync=async_sync, task_type=str(item.get("type") or "research"), title=str(item.get("title") or "Fanout Task"), instructions=str(item.get("instructions") or item.get("prompt") or ""), project=item.get("project"), files=item.get("files"), diff=bool(item.get("diff", False)), extra_context=item.get("extra_context"), max_snapshot_kb=int(item.get("max_snapshot_kb") or 512), model=fan_m, thinking=fan_t, mode=str(item.get("mode") or getattr(args, "mode", "auto")), transport=str(item.get("transport") or getattr(args, "transport", "auto")), writeback=str(item.get("writeback") or "dom"), sync_repo=item.get("sync_repo"), allow_dirty=bool(item.get("allow_dirty", False)), timeout=int(item.get("timeout") or getattr(args, "timeout", None) or 180), reuse_existing=ir, no_launch=bool(item.get("no_launch", False) or ir or fan_nl), synthetic=bool(item.get("synthetic", getattr(args, "synthetic", False))), cold=bool(getattr(args, "cold", False)), pool_size=conc)
+        fan_tt = str(item.get("type") or "research")
+        raw_arg_to = getattr(args, "timeout", None)
+        has_exp_arg_to = bool(getattr(args, "timeout_explicit", False)) or (not hasattr(args, "timeout_explicit") and raw_arg_to not in (None, 180))
+        if item.get("timeout") is not None:
+            fan_to = int(item["timeout"])
+        elif has_exp_arg_to and raw_arg_to is not None:
+            fan_to = int(raw_arg_to)
+        else:
+            fan_to = resolve_default_timeout_s(fan_m, fan_t, files_or_diff=bool(item.get("files") or item.get("diff")), is_heavy_task=fan_tt in ("architecture", "blind-audit"), is_exec_task=fan_tt in ("content-draft", "design-canvas", "data-analysis"))
+        return _execute_fast_run_spec(root=root, remote=remote, sync=sync, async_sync=async_sync, task_type=fan_tt, title=str(item.get("title") or "Fanout Task"), instructions=str(item.get("instructions") or item.get("prompt") or ""), project=item.get("project"), files=item.get("files"), diff=bool(item.get("diff", False)), extra_context=item.get("extra_context"), max_snapshot_kb=int(item.get("max_snapshot_kb") or 512), model=fan_m, thinking=fan_t, mode=str(item.get("mode") or getattr(args, "mode", "auto")), transport=str(item.get("transport") or getattr(args, "transport", "auto")), writeback=str(item.get("writeback") or "dom"), sync_repo=item.get("sync_repo"), allow_dirty=bool(item.get("allow_dirty", False)), timeout=fan_to, reuse_existing=ir, no_launch=bool(item.get("no_launch", False) or ir or fan_nl), synthetic=bool(item.get("synthetic", getattr(args, "synthetic", False))), cold=bool(getattr(args, "cold", False)), pool_size=conc)
     results: List[Optional[Dict[str, Any]]] = [None] * len(specs)
     errors: List[Dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as pool:
@@ -2095,10 +2197,10 @@ _CLI_SPECS = (
     ("unlock", "Force-reset LEASE.json to idle", ("--reason=manual_unlock",)),
     ("pack", "Sanitize context, acquire lease, write 01_INBOX + 06_GEM_SLOTS", (("--type", {"required": True, "choices": TASK_TYPES}), ("--title", {"required": True}), "--project", ("--files", _F_OPT), "--diff?", "--extra-context", "--from-brain", "--brain-max-kb:int=16", "--brain-turns:int=6", "--max-snapshot-kb:int=512", "--model=4 Neon", "--thinking=XHigh", ("--instructions", {"required": True}), "--force?", "--synthetic?", *_CORR)),
     ("relay", "Execute or export task via browser-harness, cdp, ego-browser, local-llm, http-api, or bundle", (("--task-id", {"required": True}), "--model", "--thinking", "--inline-small-attachment-fallback!", "--transport=compat[compat|auto|inline|bundle|github-mcp]", "--warm-pool!", *_SHARED_RELAY_OPTS)),
-    *[(rn, "Single-process fast path: sanitize, relay via warm pool, archive, and release scoped lease", (("prompt", {"nargs": "?", "default": None}), ("--type", {"default": "research", "choices": TASK_TYPES}), "--title", ("-f", _F_OPT), ("--files", _F_OPT), "--diff?", "--extra-context", "--from-brain", "--brain-max-kb:int=16", "--brain-turns:int=6", "--max-snapshot-kb:int=512", ("--model", {"action": "track_explicit", "default": "4 Neon"}), ("--thinking", {"action": "track_explicit", "default": "XHigh"}), "--instructions", "--transport=auto[auto|inline|bundle|github-mcp]", "--git-remote", "--gem-slots!", "--async-sync!", "--pool-size:int", "--bg!", "--background!", "--prefer-local-llm!", "--no-uds!", *_SHARED_RELAY_OPTS, *_CORR)) for rn in ("run", "ask")],
-    ("digest", "Compute or fetch Tier-2 structural file digest", (("files", {"nargs": "+"}), "--bg!", "--refresh!", "--project", "--model", "--timeout:int=180", "--no-uds!", "--json!")),
-    ("swarm-brief", "Dispatch batch structural digests for swarm workers", (("-f", _F_OPT), ("--files", _F_OPT), "--specs", "--prompt", "--model", "--preset", "--project", "--timeout:int=180", "--no-uds!", "--json!")),
-    ("fanout", "Execute parallel batch of task specs across warm pool tabs with scoped task leases", (("--specs", {"required": True}), "--concurrency:int=2", "--model=4 Neon", "--thinking=XHigh", "--mode=auto[auto|ego-browser|browser-harness|cdp|local-llm|http-api]", "--transport=auto[auto|inline|bundle|github-mcp]", "--timeout:int=180", "--reuse-existing!", "--no-launch!", "--attach-existing!", "--async-sync!", "--cold!", "--synthetic?")),
+    *[(rn, "Single-process fast path: sanitize, relay via warm pool, archive, and release scoped lease", (("prompt", {"nargs": "?", "default": None}), ("--type", {"default": "research", "choices": TASK_TYPES}), "--title", ("-f", _F_OPT), ("--files", _F_OPT), "--diff?", "--extra-context", "--from-brain", "--brain-max-kb:int=16", "--brain-turns:int=6", "--max-snapshot-kb:int=512", ("--model", {"action": "track_explicit", "default": "4 Neon"}), ("--thinking", {"action": "track_explicit", "default": "XHigh"}), "--instructions", "--transport=auto[auto|inline|bundle|github-mcp]", "--git-remote", "--gem-slots!", "--async-sync!", "--pool-size:int", "--bg!", "--background!", "--prefer-local-llm!", "--no-uds!", "--source", "--caller-kind", *_SHARED_RELAY_OPTS, *_CORR)) for rn in ("run", "ask")],
+    ("digest", "Compute or fetch Tier-2 structural file digest", (("files", {"nargs": "+"}), "--bg!", "--refresh!", "--project", "--model", ("--timeout", {"type": int, "action": "track_explicit", "default": 180}), "--no-uds!", "--json!")),
+    ("swarm-brief", "Dispatch batch structural digests for swarm workers", (("-f", _F_OPT), ("--files", _F_OPT), "--specs", "--prompt", "--model", "--preset", "--project", ("--timeout", {"type": int, "action": "track_explicit", "default": 180}), "--no-uds!", "--json!")),
+    ("fanout", "Execute parallel batch of task specs across warm pool tabs with scoped task leases", (("--specs", {"required": True}), "--concurrency:int=2", "--model=4 Neon", "--thinking=XHigh", "--mode=auto[auto|ego-browser|browser-harness|cdp|local-llm|http-api]", "--transport=auto[auto|inline|bundle|github-mcp]", ("--timeout", {"type": int, "action": "track_explicit", "default": 180}), "--reuse-existing!", "--no-launch!", "--attach-existing!", "--async-sync!", "--cold!", "--synthetic?")),
     ("daemon", "Manage persistent Warm Ego Lite Tab Pool daemon", ("action[start|status|stop|reset]", "--sock", "--pool-size:int", "--idle-ttl:float", "--gemini-url", "--tab-id", "--keep-tabs!")),
     ("sync-worker", "Inspect or flush asynchronous Drive sync_queue.jsonl", ("action[run-once|status]",)),
     ("github-pull", "Fetch and inspect an isolated agy-bridge/<taskId> GitHub MCP writeback branch", (("--task-id", {"required": True}), "--project", "--git-remote", "--no-fetch!", "--checkout!")),
