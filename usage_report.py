@@ -1105,7 +1105,7 @@ def _summarize_sidecar_events(
     include_synthetic: bool,
     include_uncollected: bool,
 ) -> Dict[str, Any]:
-    """Count completed/recorded sidecar events by source and caller_kind without double-counting."""
+    """Count completed/recorded sidecar events from cached offload_events.jsonl without re-scanning guard_funnel."""
     entries: Dict[str, Tuple[str, str]] = {}
     off_path = t_dir / "offload_events.jsonl"
     if off_path.is_file():
@@ -1133,34 +1133,6 @@ def _summarize_sidecar_events(
             tid = str(ev.get("task_id") or "").strip() or f"__off_{idx}"
             prev_src, prev_ck = entries.get(tid, ("", ""))
             entries[tid] = (src or prev_src, ck or prev_ck)
-    gf_path = t_dir / "guard_funnel.jsonl"
-    if gf_path.is_file():
-        gf_events, _ = analytics._read_guard_funnel_files(t_dir, cutoff_date_str=since_date)
-        for idx, ev in enumerate(gf_events):
-            if not _in_sidecar_window(
-                ev,
-                since_ts=since_ts,
-                until_ts=until_ts,
-                today_only=today_only,
-                today_str=today_str,
-                since_date=since_date,
-                include_synthetic=include_synthetic,
-            ):
-                continue
-            ck = str(ev.get("caller_kind") or "").strip()
-            src = _extract_sidecar_source(ev)
-            if ck != "swarm_sidecar" and not src:
-                continue
-            st = str(ev.get("status") or "").strip().lower()
-            ev_name = str(ev.get("event") or ev.get("event_type") or "").strip().lower()
-            if st:
-                if st not in _SIDECAR_DONE_STATUSES:
-                    continue
-            elif ev_name == "bridge_run":
-                continue
-            tid = str(ev.get("task_id") or "").strip() or f"__gf_{ev.get('event_id') or idx}"
-            prev_src, prev_ck = entries.get(tid, ("", ""))
-            entries[tid] = (prev_src or src, prev_ck or ck)
     by_source = {k: 0 for k in _SIDECAR_SOURCES}
     caller_kind_tasks = 0
     for src, ck in entries.values():
