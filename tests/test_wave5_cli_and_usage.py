@@ -699,7 +699,7 @@ def test_patch_apply_verify_flags_forwarded_and_backward_compat(
     assert bridge.main([
         "patch-apply", str(real_patch),
         "--repo", str(real_repo),
-        "--verify", "pytest -q",
+        "--verify", "python3 -m py_compile hello.py",
         "--json",
     ]) == 0
     assert (real_repo / "hello.py").read_text(encoding="utf-8").strip() == "print('ok')"
