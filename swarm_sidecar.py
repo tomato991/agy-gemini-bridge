@@ -1508,6 +1508,13 @@ def _produce_hot_digests(
     return items
 
 
+def _is_missing_audit_project(item: Mapping[str, Any]) -> bool:
+    if str(item.get("kind") or "") != "audit":
+        return False
+    project = str(item.get("worktree") or item.get("project") or "").strip()
+    return not project or not os.path.isdir(project)
+
+
 def _dispatch_sidecar_job(
     b_root: Path,
     item: Mapping[str, Any],
@@ -1517,6 +1524,8 @@ def _dispatch_sidecar_job(
 ) -> Dict[str, Any]:
     """Dispatch a single sidecar job with strict Zero Cold-Storm invariants."""
     os.environ.pop("AGY_BRIDGE_COLD", None)
+    if _is_missing_audit_project(item):
+        return {"dispatched": False, "dropped": True, "reason": "deleted_worktree"}
     ap = _try_mod("autopilot")
     if ap is None or not hasattr(ap, "spawn_background_job"):
         return {"dispatched": False, "reason": "autopilot_unavailable"}
@@ -1690,19 +1699,22 @@ def _run_once_unlocked(
     if chosen_idx is not None:
         item = queue[chosen_idx]
         if dry_run:
-            dispatched_info = {
-                "dry_run": True,
-                "priority": f"P{int(item.get('priority') or 2)}",
-                "kind": item.get("kind"),
-                "mode": "local-llm" if chosen_local else "auto",
-                "model": str(eff_cfg.get("local_llm_model") or "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M") if chosen_local else "4 Hydrogen",
-                "thinking": "Low" if chosen_local else "High",
-                "source": (
-                    "swarm_sidecar_audit"
-                    if item.get("kind") == "audit"
-                    else ("swarm_sidecar_log" if item.get("kind") == "log" else "swarm_sidecar_digest")
-                ),
-            }
+            if _is_missing_audit_project(item):
+                skipped_reason = "deleted_worktree"
+            else:
+                dispatched_info = {
+                    "dry_run": True,
+                    "priority": f"P{int(item.get('priority') or 2)}",
+                    "kind": item.get("kind"),
+                    "mode": "local-llm" if chosen_local else "auto",
+                    "model": str(eff_cfg.get("local_llm_model") or "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M") if chosen_local else "4 Hydrogen",
+                    "thinking": "Low" if chosen_local else "High",
+                    "source": (
+                        "swarm_sidecar_audit"
+                        if item.get("kind") == "audit"
+                        else ("swarm_sidecar_log" if item.get("kind") == "log" else "swarm_sidecar_digest")
+                    ),
+                }
         else:
             res = _dispatch_sidecar_job(b_root, item, eff_cfg, use_local=chosen_local)
             if res.get("dispatched"):
@@ -1773,6 +1785,8 @@ def _run_once_unlocked(
                     "deduplicated": bool(res.get("deduplicated", False)),
                 }
             else:
+                if res.get("dropped"):
+                    queue.pop(chosen_idx)
                 skipped_reason = str(res.get("reason") or "dispatch_failed")
                 state["counts"]["skipped"] = int(state["counts"].get("skipped") or 0) + 1
     else:

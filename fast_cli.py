@@ -5,10 +5,10 @@ from __future__ import annotations
 import os, sys
 
 _VERSION = "3.2.0"
-_FAST_SUBCOMMANDS = frozenset("help version --version presets lint gc eval-context upgrade patch-apply factory land doctor setup pools guard status stats usage ask digest jobs fanout swarm-brief sidecar".split())
+_FAST_SUBCOMMANDS = frozenset("help version --version presets lint gc eval-context upgrade patch-apply factory land doctor setup pools guard status stats usage ask digest jobs fanout swarm-brief sidecar gateway collab".split())
 _HELP_TEXT = (
     "usage: agy-bridge [-h] [--bridge-root BRIDGE_ROOT] [--remote REMOTE] [--no-sync]\n"
-    "  subcommands: init status unlock pack relay run ask digest fanout swarm-brief daemon sync-worker github-pull handoff usage autopilot jobs submit pull-doc collect stats browser watch analytics mount umount presets pools guard setup doctor upgrade patch-apply factory land lint gc eval-context sidecar\n"
+    "  subcommands: init status unlock pack relay run ask digest fanout swarm-brief daemon sync-worker github-pull handoff usage autopilot jobs submit pull-doc collect stats browser watch analytics mount umount presets pools guard setup doctor upgrade patch-apply factory land lint gc eval-context sidecar gateway collab\n"
     "Cross-platform (macOS/Linux) AGY <-> Gemini relay & token-reduction bridge\n"
 )
 _T, _N, _F = {"action": "store_true", "default": False}, {"default": None}, {"dest": "files", "action": "append", "nargs": "+", "default": None}
@@ -205,25 +205,34 @@ def main(argv=None) -> int:
         return print(_HELP_TEXT if cmd != "version" else f"agy-bridge {_VERSION}\n", end="") or 0
     if not cmd or cmd not in _FAST_SUBCOMMANDS or (had_flags and cmd == "presets"):
         return _fallback_bridge(raw_argv)
-    if cmd == "sidecar":
+    _RAW_CLI_MODS = {
+        "sidecar": ("swarm_sidecar", 1, True),
+        "gateway": ("remote_mcp_gateway", 2, False),
+        "collab": ("collab_sessions", 2, False),
+    }
+    if cmd in _RAW_CLI_MODS:
         import importlib, json
-        idx = raw_argv.index("sidecar")
-        sub_argv, br_pre = raw_argv[idx + 1:], []
-        for i, tok in enumerate(raw_argv[:idx]):
-            if tok == "--bridge-root" and i + 1 < idx:
-                br_pre.extend(["--bridge-root", raw_argv[i + 1]])
-            elif tok.startswith("--bridge-root="):
-                br_pre.append(tok)
-        if br_pre and "--bridge-root" not in sub_argv and not any(a.startswith("--bridge-root=") for a in sub_argv):
-            sub_argv = [*sub_argv, *br_pre]
+        mod_name, miss_rc, fwd_br = _RAW_CLI_MODS[cmd]
+        idx = raw_argv.index(cmd)
+        sub_argv = raw_argv[idx + 1:]
+        if fwd_br:
+            br_pre = []
+            for i, tok in enumerate(raw_argv[:idx]):
+                if tok == "--bridge-root" and i + 1 < idx:
+                    br_pre.extend(["--bridge-root", raw_argv[i + 1]])
+                elif tok.startswith("--bridge-root="):
+                    br_pre.append(tok)
+            if br_pre and "--bridge-root" not in sub_argv and not any(a.startswith("--bridge-root=") for a in sub_argv):
+                sub_argv = [*sub_argv, *br_pre]
         try:
-            mod = importlib.import_module("swarm_sidecar")
+            mod = importlib.import_module(mod_name)
         except ImportError as exc:
-            return print(json.dumps({"status": "ERROR", "error": f"swarm_sidecar module is not available: {exc}"}, indent=2, ensure_ascii=False), file=sys.stderr) or 1
+            return print(json.dumps({"status": "ERROR", "error": f"{mod_name} module is not available: {exc}"}, indent=2, ensure_ascii=False), file=sys.stderr) or miss_rc
         if not callable(fn := getattr(mod, "cli_main", None)):
-            return print(json.dumps({"status": "ERROR", "error": "swarm_sidecar.cli_main is not available"}, indent=2, ensure_ascii=False), file=sys.stderr) or 1
+            return print(json.dumps({"status": "ERROR", "error": f"{mod_name}.cli_main is not available"}, indent=2, ensure_ascii=False), file=sys.stderr) or miss_rc
         try:
-            return int(fn(sub_argv))
+            rc = fn(sub_argv)
+            return 0 if rc is None else int(rc)
         except Exception as exc:
             return print(json.dumps({"status": "ERROR", "error": str(exc)}, indent=2, ensure_ascii=False), file=sys.stderr) or 1
     import argparse, contextlib, importlib, json
