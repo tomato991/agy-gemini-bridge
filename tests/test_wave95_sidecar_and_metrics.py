@@ -314,7 +314,7 @@ def test_active_worktree_discovery_filters_stale_pytest_tmp_and_caps_12(
     tmp_wt_pytest = tmp_scan / "pytest-of-alice-wt-1"
     tmp_wt_tmp = tmp_scan / "tmp1234-wt-1"
 
-    _make_git_repo(cli_wt_active, {"mod_cli.py": _lines_py(220, "cli")}, mtime=t0 - 30.0, commit_ts=t0 - 1500.0)
+    _make_git_repo(cli_wt_active, {"mod_cli.py": _lines_py(260, "cli")}, mtime=t0 - 30.0, commit_ts=t0 - 1500.0)
     _make_git_repo(ag_wt_nested, {"mod_nest.py": _lines_py(220, "nest")}, mtime=t0 - 40.0, commit_ts=t0 - 1500.0)
     _make_git_repo(cli_wt_stale, {"mod_stale.py": _lines_py(220, "stale")}, mtime=t0 - 1200.0, commit_ts=t0 - 1500.0)
     _make_git_repo(tmp_wt_active, {"mod_tmp.py": _lines_py(220, "tmpw")}, mtime=t0 - 20.0, commit_ts=t0 - 1500.0)

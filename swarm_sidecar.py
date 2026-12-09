@@ -25,6 +25,7 @@ from _bridge_util import (
     _env_flag,
     _home_dir,
     _is_flock_held,
+    _parse_iso_epoch,
     _parse_proc_stat_entry,
     _pid_alive,
     _run_git,
@@ -89,10 +90,15 @@ P1_LOCAL_MIN_PACE_S = 5.0
 P2_WEB_MIN_PACE_S = 30.0
 P_IDLE_WEB_MIN_PACE_S = 15.0
 HOT_FILE_MIN_LINES = 250
-HOT_FILE_MIN_READS = 1
+HOT_FILE_MIN_READS = 2
+HOT_SINGLE_READ_MIN_LINES = 350
+HOT_SINGLE_READ_RECENCY_S = 180.0
 HOT_FILE_MAX_BYTES = 2097152
-DIRTY_FILE_MIN_LINES = 200
+DIRTY_FILE_MIN_LINES = 250
+DIRTY_FILES_PER_REPO_CAP = 3
 DIRTY_DIGEST_HASH_DEBOUNCE_S = 10.0
+MAX_DIGESTS_PER_HOUR = 24
+DIGEST_BUDGET_WINDOW_S = 3600.0
 LOCAL_DIGEST_MAX_CHARS = 7200
 LOCAL_HEALTH_REFRESH_S = 60.0
 ORPHAN_PID_REAP_AFTER_S = 30.0
@@ -148,6 +154,7 @@ _SRC_PRIORITY_EXTS = frozenset(
 _SKIP_DIGEST_DIR_SEGS = ("/benchmarks/baselines/", "/schemas/")
 _SKIP_LOCK_FILES = frozenset({"package-lock.json", "pnpm-lock.yaml", "shrinkwrap.yaml"})
 _SHA_INDEX_BACKFILLED_ROOTS: Set[str] = set()
+_SHA_INDEX_BACKFILLED_LOCK = threading.Lock()
 _DOC_EXTS = frozenset(".md .rst .txt".split())
 _CFG_EXTS = frozenset(".toml .yaml .yml .json .ini .cfg".split())
 _SECRET_BASENAME_RE = re.compile(
@@ -185,12 +192,20 @@ def _guard_config_path() -> Path:
 
 def _load_sidecar_config(cfg: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     env_sc = _env_flag(os.environ, "AGY_BRIDGE_SIDECAR_ENABLED")
+    gp = _guard_config_path()
     if cfg is not None:
         out = dict(cfg)
         if "sidecar_enabled" not in out:
             out["sidecar_enabled"] = True if env_sc is None else env_sc
+        sc_cap = _opt_int(out.get("sidecar_max_concurrency"))
+        if sc_cap is not None:
+            out["sidecar_max_concurrency"] = sc_cap
+        else:
+            raw = load_guard_config_file(gp)
+            raw_cap = _opt_int(raw.get("sidecar_max_concurrency")) if isinstance(raw, Mapping) else None
+            if raw_cap is not None:
+                out["sidecar_max_concurrency"] = raw_cap
         return out
-    gp = _guard_config_path()
     raw = load_guard_config_file(gp)
     out = load_guard_config_normalized(gp, env=os.environ)
     if env_sc is not None:
@@ -232,9 +247,26 @@ def _default_state() -> Dict[str, Any]:
         "web_log_conv_ts": {},
         "hot_reads": {},
         "digest_history": {},
+        "digest_dispatches_ts": [],
         "active_jobs": {},
         "queue": [],
     }
+
+
+def _prune_digest_dispatches_ts(
+    ts_list: Sequence[Any],
+    eff_now: float,
+    window_s: float = DIGEST_BUDGET_WINDOW_S,
+) -> List[float]:
+    out: List[float] = []
+    for raw_ts in ts_list:
+        val = _opt_float(raw_ts)
+        if val is None:
+            continue
+        age = eff_now - val
+        if -60.0 <= age < window_s:
+            out.append(val)
+    return out
 
 
 def _normalize_state(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -254,6 +286,13 @@ def _normalize_state(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     for dk in ("transcript_offsets", "worktree_hashes", "log_hashes", "web_log_conv_ts", "hot_reads", "digest_history", "active_jobs"):
         if isinstance(raw.get(dk), Mapping):
             st[dk] = dict(raw[dk])
+    if isinstance(raw.get("digest_dispatches_ts"), list):
+        clean_ts: List[float] = []
+        for raw_ts in raw["digest_dispatches_ts"]:
+            val = _opt_float(raw_ts)
+            if val is not None:
+                clean_ts.append(val)
+        st["digest_dispatches_ts"] = clean_ts[-128:]
     if isinstance(raw.get("queue"), list):
         st["queue"] = [dict(item) for item in raw["queue"] if isinstance(item, Mapping)]
     return st
@@ -440,8 +479,13 @@ def evaluate_governor(
 
     live_jobs = [j for j in jobs if isinstance(j, Mapping) and str(j.get("status") or "").lower() in ("queued", "running")]
     sidecar_web_active = sum(1 for j in live_jobs if _is_sidecar_job(j) and not _is_local_job(j))
+    sidecar_web_running = sum(
+        1
+        for j in live_jobs
+        if _is_sidecar_job(j) and not _is_local_job(j) and str(j.get("status") or "").lower() == "running"
+    )
     p0_bg_web = sum(1 for j in live_jobs if not _is_sidecar_job(j) and not _is_local_job(j))
-    non_sidecar_slots = max(0, busy_slots - sidecar_web_active)
+    non_sidecar_slots = max(0, busy_slots - sidecar_web_running)
     p0_active = max(p0_bg_web, non_sidecar_slots)
 
     avail_for_sidecar = max(0, max_slots - p0_active)
@@ -461,7 +505,7 @@ def evaluate_governor(
         else:
             sidecar_cap = min(4, max(2, avail_for_sidecar - 4))
     else:
-        base_cap = min(2, max(1, max_tabs - 1))
+        base_cap = min(2, max(1, max_slots - 1))
         sidecar_cap = min(base_cap, cfg_cap) if (cfg_cap is not None and cfg_cap >= 1) else base_cap
 
     def _result(web_ok: bool, web_rsn: str, loc_ok: bool, loc_rsn: str) -> Dict[str, Any]:
@@ -1549,6 +1593,113 @@ def _archive_offline_log(
     return rec_id
 
 
+def _load_session_cwds(
+    eff_now: float,
+) -> Tuple[Dict[str, str], Dict[str, str], List[Tuple[str, str]], List[str]]:
+    """Index active session CWDs (last_git_cwd/last_cwd) for canonical relative path resolution."""
+    by_conv: Dict[str, str] = {}
+    by_hash: Dict[str, str] = {}
+    by_fname: List[Tuple[str, str]] = []
+    ordered_cwds: List[str] = []
+    seen_cwds: Set[str] = set()
+    sdir = _sessions_dir()
+    if not sdir.is_dir():
+        return by_conv, by_hash, by_fname, ordered_cwds
+    entries: List[Tuple[float, str, Path]] = []
+    with contextlib.suppress(OSError), os.scandir(sdir) as it:
+        for ent in it:
+            if not (ent.name.endswith(".json") and not ent.name.startswith(".")):
+                continue
+            with contextlib.suppress(OSError):
+                st = ent.stat()
+                if (eff_now - st.st_mtime) <= RECENT_SESSION_MAX_AGE_S:
+                    entries.append((st.st_mtime, ent.name, Path(ent.path)))
+    entries.sort(key=lambda item: item[0], reverse=True)
+    for _, fname, spath in entries:
+        data = _read_json_dict(spath)
+        if not data:
+            continue
+        cwd_cand = str(data.get("last_git_cwd") or data.get("last_cwd") or "").strip()
+        if not cwd_cand or not os.path.isdir(cwd_cand):
+            continue
+        if cwd_cand not in seen_cwds:
+            seen_cwds.add(cwd_cand)
+            ordered_cwds.append(cwd_cand)
+        by_fname.append((fname, cwd_cand))
+        for ck in ("conversation_id", "conversationId", "conv_id", "agy_session_id", "session_id", "root_conversation_id"):
+            cid_val = str(data.get(ck) or "").strip()
+            if cid_val and cid_val not in by_conv:
+                by_conv[cid_val] = cwd_cand
+        for hk in ("session_hash", "last_stop_audit_session_hash", "last_log_compress_session_hash", "last_bg_job_session_hash"):
+            h_val = str(data.get(hk) or "").strip()
+            if h_val and h_val not in by_hash:
+                by_hash[h_val] = cwd_cand
+    return by_conv, by_hash, by_fname, ordered_cwds
+
+
+def _resolve_conv_base_cwd(
+    conv_id: str,
+    prev_entry: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]],
+    sess_cwds: Tuple[Dict[str, str], Dict[str, str], List[Tuple[str, str]], List[str]],
+) -> str:
+    by_conv, by_hash, by_fname, ordered_cwds = sess_cwds
+    if conv_id in by_conv:
+        return by_conv[conv_id]
+    cid_hash = hashlib.sha256(conv_id.encode("utf-8")).hexdigest()[:16]
+    if cid_hash in by_hash:
+        return by_hash[cid_hash]
+    cid_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", conv_id).strip("_")[:32]
+    for fname, cwd_cand in by_fname:
+        stem = os.path.splitext(fname)[0]
+        if stem == conv_id or (cid_slug and (f"_{cid_slug}_" in fname or fname.startswith(f"{cid_slug}_"))):
+            return cwd_cand
+    for rec in records:
+        for rk in ("last_git_cwd", "last_cwd", "git_cwd", "cwd", "worktree"):
+            cand = str(rec.get(rk) or "").strip()
+            if cand and os.path.isdir(cand):
+                return cand
+    prev_cwd = str(prev_entry.get("base_cwd") or "").strip()
+    if prev_cwd and os.path.isdir(prev_cwd):
+        return prev_cwd
+    if len(ordered_cwds) == 1:
+        return ordered_cwds[0]
+    return ""
+
+
+def _resolve_read_path(clean_p: str, base_cwd: str, ordered_cwds: Sequence[str]) -> str:
+    cand = clean_p
+    if cand.startswith("~/"):
+        cand = os.path.expanduser(cand)
+    if os.path.isabs(cand):
+        return os.path.normpath(cand)
+    if base_cwd:
+        return os.path.normpath(os.path.join(base_cwd, cand))
+    if len(ordered_cwds) > 1:
+        matches: List[str] = []
+        for cwd_cand in ordered_cwds:
+            joined = os.path.normpath(os.path.join(cwd_cand, cand))
+            if os.path.isfile(joined):
+                matches.append(joined)
+        if len(matches) == 1:
+            return matches[0]
+    return ""
+
+
+def _record_event_ts(rec: Mapping[str, Any], fst_mtime: float, eff_now: float) -> float:
+    for tk in ("ts", "created_at", "timestamp", "ts_utc"):
+        raw_t = rec.get(tk)
+        if raw_t is None:
+            continue
+        num_t = _opt_float(raw_t)
+        if num_t is not None:
+            return min(eff_now, num_t)
+        iso_t = _parse_iso_epoch(raw_t)
+        if iso_t is not None:
+            return min(eff_now, iso_t)
+    return min(eff_now, float(fst_mtime))
+
+
 def _scan_transcripts(
     state: Dict[str, Any],
     eff_now: float,
@@ -1585,6 +1736,8 @@ def _scan_transcripts(
     new_offsets: Dict[str, Any] = dict(offsets)
     log_items: List[Dict[str, Any]] = []
     seen_log_shas: set = set(log_hashes.keys())
+    sess_cwds = _load_session_cwds(eff_now)
+    ordered_cwds = sess_cwds[3]
 
     for _, conv_id, tpath, fst in cands:
         conv_dir = tpath.parent.parent.parent
@@ -1606,6 +1759,7 @@ def _scan_transcripts(
                 "offset": int(start_off),
                 "has_swarm_tool": has_swarm_tool,
                 "has_worker_hdr": has_worker_hdr,
+                "base_cwd": str(prev.get("base_cwd") or ""),
                 "updated_at": eff_now,
             }
             continue
@@ -1638,6 +1792,7 @@ def _scan_transcripts(
                 if isinstance(obj, dict):
                     records.append(obj)
 
+        base_cwd = _resolve_conv_base_cwd(conv_id, prev, records, sess_cwds)
         pending_logs: List[Tuple[str, str]] = []
         for rec in records:
             rtype = str(rec.get("type") or "")
@@ -1646,6 +1801,7 @@ def _scan_transcripts(
                 has_worker_hdr = True
 
             if rtype == "PLANNER_RESPONSE" and isinstance(rec.get("tool_calls"), list):
+                event_ts = _record_event_ts(rec, float(fst.st_mtime), eff_now)
                 for tc in rec["tool_calls"]:
                     if not isinstance(tc, Mapping):
                         continue
@@ -1668,12 +1824,16 @@ def _scan_transcripts(
                                         raw_paths.append(rp)
                         for raw_p in raw_paths:
                             clean_p = _unquote_tool_path(raw_p)
-                            if clean_p and not _is_dynamic_state_path(clean_p):
-                                ent_hr = new_hot_reads.get(clean_p) if isinstance(new_hot_reads.get(clean_p), dict) else {"count": 0}
+                            if not clean_p or _is_dynamic_state_path(clean_p):
+                                continue
+                            norm_p = _resolve_read_path(clean_p, base_cwd, ordered_cwds)
+                            if norm_p and not _is_dynamic_state_path(norm_p):
+                                ent_hr = new_hot_reads.get(norm_p) if isinstance(new_hot_reads.get(norm_p), dict) else {"count": 0}
                                 ent_hr["count"] = int(ent_hr.get("count") or 0) + 1
-                                ent_hr["last_seen_at"] = eff_now
+                                prev_seen = _opt_float(ent_hr.get("last_seen_at"))
+                                ent_hr["last_seen_at"] = max(prev_seen, event_ts) if prev_seen is not None else event_ts
                                 ent_hr["conv_id"] = conv_id
-                                new_hot_reads[clean_p] = ent_hr
+                                new_hot_reads[norm_p] = ent_hr
 
             step_out = ""
             if rec.get("truncated_fields") or rec.get("step_index") is not None:
@@ -1776,6 +1936,7 @@ def _scan_transcripts(
             "offset": int(new_off),
             "has_swarm_tool": has_swarm_tool,
             "has_worker_hdr": has_worker_hdr,
+            "base_cwd": base_cwd,
             "updated_at": eff_now,
         }
 
@@ -1960,9 +2121,9 @@ def _eval_digest_candidate(
 
 
 def _collect_dirty_and_recent_rel_paths(wt_real: str) -> List[Tuple[str, int]]:
-    """Return deduplicated (rel_path, is_dirty_flag) from git status and recent commits."""
+    """Return deduplicated (rel_path, is_dirty_flag) from active git status --porcelain only."""
     found: Dict[str, int] = {}
-    st_proc = _run_git(wt_real, ["status", "--porcelain"], timeout=1.5)
+    st_proc = _run_git(wt_real, ["status", "--porcelain", "-uall"], timeout=1.5)
     if st_proc.returncode == 0 and st_proc.stdout:
         for raw_ln in st_proc.stdout.splitlines():
             ln = raw_ln.rstrip("\r\n")
@@ -1977,14 +2138,6 @@ def _collect_dirty_and_recent_rel_paths(wt_real: str) -> List[Tuple[str, int]]:
             rel = _unquote_tool_path(body).replace("\\", "/").lstrip("/")
             if rel:
                 found[rel] = 1
-    diff_proc = _run_git(wt_real, ["diff", "--name-only", "HEAD~3..HEAD"], timeout=1.5)
-    if diff_proc.returncode != 0:
-        diff_proc = _run_git(wt_real, ["log", "-n", "3", "--name-only", "--pretty=format:"], timeout=1.5)
-    if diff_proc.returncode == 0 and diff_proc.stdout:
-        for raw_ln in diff_proc.stdout.splitlines():
-            rel = _unquote_tool_path(raw_ln).replace("\\", "/").lstrip("/")
-            if rel and rel not in found:
-                found[rel] = 0
     return list(found.items())
 
 
@@ -1996,14 +2149,15 @@ def _produce_dirty_file_digests(
     worktrees: Optional[Sequence[str]] = None,
     dry_run: bool = False,
 ) -> List[Dict[str, Any]]:
-    """P1.5 pre-digest producer for dirty/recently-edited >200L files before first read."""
+    """P1.5 pre-digest producer for active dirty/untracked >250L files before first read."""
     dhist: Dict[str, Any] = (
         dict(digest_history) if dry_run else digest_history
     ) if isinstance(digest_history, dict) else {}
     wt_list = list(worktrees) if worktrees is not None else _discover_active_worktrees(eff_now)
-    cands: List[Tuple[int, int, str, str, str, str, str]] = []
+    cands: List[Tuple[float, Tuple[int, int, str, str, str, str, str]]] = []
     seen_real: set = set()
     for wt_real in wt_list:
+        repo_cands: List[Tuple[float, Tuple[int, int, str, str, str, str, str]]] = []
         for rel_p, is_dirty in _collect_dirty_and_recent_rel_paths(wt_real):
             if _is_secret_rel_path(rel_p) or _is_dynamic_state_path(rel_p):
                 continue
@@ -2024,14 +2178,25 @@ def _produce_dirty_file_digests(
                 extra_val=is_dirty,
             )
             if cand is not None and cand[2] not in seen_real:
+                mtime = 0.0
+                with contextlib.suppress(OSError):
+                    mtime = float(os.stat(cand[2]).st_mtime)
+                repo_cands.append((mtime, cand))
+        repo_cands.sort(key=lambda item: (item[0], item[1][1]), reverse=True)
+        for mtime, cand in repo_cands[:DIRTY_FILES_PER_REPO_CAP]:
+            if cand[2] not in seen_real:
                 seen_real.add(cand[2])
-                cands.append(cand)
+                cands.append((mtime, cand))
 
     if not dry_run and isinstance(digest_history, dict):
         _bound_digest_history(digest_history)
 
-    local_cands = sorted([c for c in cands if c[1] <= LOCAL_DIGEST_MAX_CHARS], key=lambda it: (it[0], it[1]), reverse=True)[:4]
-    web_cands = sorted([c for c in cands if c[1] > LOCAL_DIGEST_MAX_CHARS], key=lambda it: (it[0], it[1]), reverse=True)[:4]
+    local_cands = [
+        c for _, c in sorted([it for it in cands if it[1][1] <= LOCAL_DIGEST_MAX_CHARS], key=lambda it: (it[0], it[1][0], it[1][1]), reverse=True)[:4]
+    ]
+    web_cands = [
+        c for _, c in sorted([it for it in cands if it[1][1] > LOCAL_DIGEST_MAX_CHARS], key=lambda it: (it[0], it[1][0], it[1][1]), reverse=True)[:4]
+    ]
     items: List[Dict[str, Any]] = []
     for _, sz, real_p, rel, proj, fsha, root_cid in [*local_cands, *web_cands]:
         prefer_local = sz <= LOCAL_DIGEST_MAX_CHARS
@@ -2070,18 +2235,34 @@ def _produce_hot_digests(
     ) if isinstance(digest_history, dict) else {}
     cands: List[Tuple[int, int, str, str, str, str, str]] = []
     for raw_p, meta in hot_reads.items():
+        raw_s = str(raw_p or "").strip()
+        if not raw_s or not os.path.isabs(raw_s):
+            continue
         cnt = int((meta.get("count") if isinstance(meta, Mapping) else meta) or 0)
-        ext = Path(str(raw_p)).suffix.lower()
-        min_reads = HOT_FILE_MIN_READS if ext in _SRC_PRIORITY_EXTS else max(2, HOT_FILE_MIN_READS)
-        if cnt < min_reads:
+        if cnt <= 0:
+            continue
+        ext = Path(raw_s).suffix.lower()
+        if cnt >= HOT_FILE_MIN_READS:
+            req_min_lines = HOT_FILE_MIN_LINES
+        elif cnt == 1 and HOT_FILE_MIN_READS == 2:
+            if ext not in _SRC_PRIORITY_EXTS:
+                continue
+            last_seen = _opt_float(meta.get("last_seen_at")) if isinstance(meta, Mapping) else None
+            if last_seen is None:
+                continue
+            read_age = eff_now - last_seen
+            if read_age > HOT_SINGLE_READ_RECENCY_S or read_age < -60.0:
+                continue
+            req_min_lines = HOT_SINGLE_READ_MIN_LINES - 1
+        else:
             continue
         root_cid = str(meta.get("conv_id") or "swarm_sidecar") if isinstance(meta, Mapping) else "swarm_sidecar"
         cand = _eval_digest_candidate(
             b_root,
-            str(raw_p),
+            raw_s,
             eff_now,
             dhist,
-            min_lines=HOT_FILE_MIN_LINES,
+            min_lines=req_min_lines,
             debounce_s=DIGEST_HASH_DEBOUNCE_S,
             root_cid=root_cid,
             extra_val=cnt,
@@ -2241,6 +2422,7 @@ def _can_dispatch_item(
     web_log_conv_ts: Optional[Mapping[str, Any]] = None,
     digest_history: Optional[Mapping[str, Any]] = None,
     eff_now: Optional[float] = None,
+    digest_hourly_count: int = 0,
 ) -> Tuple[bool, bool, str]:
     """Return (allowed, use_local, reason) for a queued sidecar item."""
     prio = float(item.get("priority") or 2.0)
@@ -2263,10 +2445,13 @@ def _can_dispatch_item(
             return False, False, "p1_pacing"
         return True, False, "web_allowed"
 
-    if kind == "digest" and digest_history is not None and eff_now is not None:
-        fp_key = str(item.get("full_path") or "").strip()
-        if fp_key and _digest_cooldown_active(digest_history, fp_key, eff_now):
-            return False, False, "digest_file_cooldown"
+    if kind == "digest":
+        if digest_hourly_count >= MAX_DIGESTS_PER_HOUR:
+            return False, False, "digest_hourly_budget_exhausted"
+        if digest_history is not None and eff_now is not None:
+            fp_key = str(item.get("full_path") or "").strip()
+            if fp_key and _digest_cooldown_active(digest_history, fp_key, eff_now):
+                return False, False, "digest_file_cooldown"
 
     if prio < 2.0:
         if bool(item.get("prefer_local")):
@@ -2300,13 +2485,14 @@ def _format_prio_tag(raw_prio: Any) -> str:
 
 def _maybe_backfill_digest_sha_index(b_root: Path) -> None:
     root_key = str(b_root.resolve())
-    if root_key in _SHA_INDEX_BACKFILLED_ROOTS:
-        return
-    pr = _try_mod("pool_router")
-    if pr is not None and hasattr(pr, "backfill_digest_sha_index"):
-        with contextlib.suppress(Exception):
-            pr.backfill_digest_sha_index(b_root)
-            _SHA_INDEX_BACKFILLED_ROOTS.add(root_key)
+    with _SHA_INDEX_BACKFILLED_LOCK:
+        if root_key in _SHA_INDEX_BACKFILLED_ROOTS:
+            return
+        pr = _try_mod("pool_router")
+        if pr is not None and hasattr(pr, "backfill_digest_sha_index"):
+            with contextlib.suppress(Exception):
+                pr.backfill_digest_sha_index(b_root)
+                _SHA_INDEX_BACKFILLED_ROOTS.add(root_key)
 
 
 def _run_once_unlocked(
@@ -2343,6 +2529,30 @@ def _run_once_unlocked(
     active_jobs = state.get("active_jobs") if isinstance(state.get("active_jobs"), dict) else {}
     queue = _merge_queue(state.get("queue") or (), [*p1_audits, *p1_logs, *p15_digests, *p2_digests], active_jobs, eff_now)
 
+    skipped_reason: Optional[str] = None
+    purged_queue: List[Dict[str, Any]] = []
+    purged_skip_inc = 0
+    for q_it in queue:
+        if _is_missing_audit_project(q_it):
+            skipped_reason = skipped_reason or "deleted_worktree"
+            purged_skip_inc += 1
+            continue
+        stale_rsn = _stale_digest_reason(q_it)
+        if stale_rsn:
+            skipped_reason = skipped_reason or stale_rsn
+            purged_skip_inc += 1
+            continue
+        purged_queue.append(q_it)
+    queue = purged_queue
+
+    tick_digest_ts = _prune_digest_dispatches_ts(state.get("digest_dispatches_ts") or (), eff_now)
+    tick_skip_recorded = False
+    if not dry_run:
+        state["digest_dispatches_ts"] = list(tick_digest_ts)
+        if purged_skip_inc > 0:
+            state["counts"]["skipped"] = int(state["counts"].get("skipped") or 0) + purged_skip_inc
+            tick_skip_recorded = True
+
     p1_inflight = sum(
         1
         for v in active_jobs.values()
@@ -2351,7 +2561,6 @@ def _run_once_unlocked(
     p1_queued = sum(1 for it in queue if float(it.get("priority") or 2.0) <= 1.0)
 
     dispatched_items: List[Dict[str, Any]] = []
-    skipped_reason: Optional[str] = None
     dispatched_web = False
     dispatched_local = False
     dropped_indices: set = set()
@@ -2369,6 +2578,7 @@ def _run_once_unlocked(
             web_log_conv_ts=web_conv_ts,
             digest_history=dhist,
             eff_now=eff_now,
+            digest_hourly_count=len(tick_digest_ts),
         )
         if not ok:
             if first_block_reason is None:
@@ -2380,13 +2590,6 @@ def _run_once_unlocked(
             continue
 
         if dry_run:
-            stale_rsn = _stale_digest_reason(item)
-            if _is_missing_audit_project(item):
-                skipped_reason = skipped_reason or "deleted_worktree"
-                continue
-            if stale_rsn:
-                skipped_reason = skipped_reason or stale_rsn
-                continue
             d_info = {
                 "dry_run": True,
                 "priority": _format_prio_tag(item.get("priority")),
@@ -2401,6 +2604,8 @@ def _run_once_unlocked(
                 ),
             }
             dispatched_items.append(d_info)
+            if str(item.get("kind") or "") == "digest":
+                tick_digest_ts.append(eff_now)
             if use_local:
                 dispatched_local = True
             else:
@@ -2478,6 +2683,8 @@ def _run_once_unlocked(
                         )
             else:
                 state["counts"]["p2_digest"] = int(state["counts"].get("p2_digest") or 0) + 1
+                tick_digest_ts.append(eff_now)
+                state["digest_dispatches_ts"] = list(tick_digest_ts)
                 if use_local:
                     state["last_p1_local_at"] = eff_now
                 else:
@@ -2517,13 +2724,14 @@ def _run_once_unlocked(
                 dropped_indices.add(idx)
             skipped_reason = skipped_reason or str(res.get("reason") or "dispatch_failed")
             state["counts"]["skipped"] = int(state["counts"].get("skipped") or 0) + 1
+            tick_skip_recorded = True
 
     if dropped_indices:
         queue = [it for i, it in enumerate(queue) if i not in dropped_indices]
 
     if not dispatched_items:
         skipped_reason = skipped_reason or first_block_reason or "queue_empty"
-        if not dry_run and queue:
+        if not dry_run and queue and not tick_skip_recorded:
             state["counts"]["skipped"] = int(state["counts"].get("skipped") or 0) + 1
 
     dispatched_info = dispatched_items[0] if dispatched_items else None

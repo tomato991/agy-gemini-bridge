@@ -77,7 +77,9 @@ def _healthy_pool(n: int = 2) -> Dict[str, Any]:
 def test_digest_skips_json_baselines_schemas_and_admits_single_read_source_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert swarm_sidecar.HOT_FILE_MIN_READS == 1
+    assert swarm_sidecar.HOT_FILE_MIN_READS == 2
+    assert swarm_sidecar.HOT_SINGLE_READ_MIN_LINES == 350
+    assert swarm_sidecar.HOT_SINGLE_READ_RECENCY_S == 180.0
     assert ".json" not in swarm_sidecar._CODE_EXTS
 
     b_root = tmp_path / "bridge_work"
@@ -96,12 +98,13 @@ def test_digest_skips_json_baselines_schemas_and_admits_single_read_source_files
             "pnpm-lock.yaml": "\n".join(f"pkg_{i}: 1.0" for i in range(300)) + "\n",
             "shrinkwrap.yaml": "\n".join(f"pkg_{i}: 1.0" for i in range(300)) + "\n",
             "uv.lock": "\n".join(f"pkg_{i} = '1.0'" for i in range(300)) + "\n",
-            "benchmarks/baselines/helper.py": _lines_code(".py", 270),
-            "schemas/model.ts": _lines_code(".ts", 270),
-            "src/core.py": _lines_code(".py", 270),
-            "src/engine.cpp": _lines_code(".cpp", 270),
-            "web/app.ts": _lines_code(".ts", 270),
-            "config/settings.yaml": "\n".join(f"key_{i}: val_{i}" for i in range(280)) + "\n",
+            "benchmarks/baselines/helper.py": _lines_code(".py", 360),
+            "schemas/model.ts": _lines_code(".ts", 360),
+            "src/core.py": _lines_code(".py", 360),
+            "src/engine.cpp": _lines_code(".cpp", 360),
+            "web/app.ts": _lines_code(".ts", 360),
+            "src/small_single.py": _lines_code(".py", 270),
+            "config/settings.yaml": "\n".join(f"key_{i}: val_{i}" for i in range(360)) + "\n",
         },
     )
 
@@ -118,6 +121,7 @@ def test_digest_skips_json_baselines_schemas_and_admits_single_read_source_files
         "src/core.py",
         "src/engine.cpp",
         "web/app.ts",
+        "src/small_single.py",
         "config/settings.yaml",
     ):
         os.utime(repo / rel, (t0 - 120.0, t0 - 120.0))
@@ -148,8 +152,8 @@ def test_digest_skips_json_baselines_schemas_and_admits_single_read_source_files
         assert cand is not None
         assert cand[3] == src_rel
 
-    # End-to-end single-read transcript scan: >250L .py/.cpp/.ts are queued on read #1;
-    # .json baselines/schemas and single-read .yaml are NOT queued.
+    # End-to-end single-read transcript scan: >=350L recent .py/.cpp/.ts are queued on read #1;
+    # .json baselines/schemas, <350L 1-read .py, and single-read .yaml are NOT queued.
     tx = brain_dir / "worker-single" / ".system_generated" / "logs" / "transcript.jsonl"
     tx.parent.mkdir(parents=True)
     tool_calls = [
@@ -161,6 +165,7 @@ def test_digest_skips_json_baselines_schemas_and_admits_single_read_source_files
             "src/core.py",
             "src/engine.cpp",
             "web/app.ts",
+            "src/small_single.py",
             "config/settings.yaml",
         )
     ]
