@@ -176,6 +176,7 @@ _REGEX_SPECS = (
     ("_GIT_C_RE", r'\bgit\s+-C\s+(?:"([^"\n]+)"|\'([^\'\n]+)\'|([^\s;&|"\'\n]+))', 0),
     ("_LOCAL_IMPERATIVE_CONTEXT_RE", r"(?:\u7acb\u5373\u6267\u884c|\u9a6c\u4e0a\u8dd1|\u8dd1\u4e00\u4e0b|\u6211\u4eec\u81ea\u5df1\u7684)", re.I),
     ("_FAST_CHECKS_FAIL_RE", r"(?:^|\n)Checks:[^\n]*\b[1-9]\d*(?:/\d+)?\s+failed\b", re.I),
+    ("_ENGINEERING_ACTION_4B_BLOCK_RE", r"(?<![A-Za-z])(?:pr|pull\s+request|merge|fix|bug|debug|deploy|refactor|implement)(?![A-Za-z])|(?:\u4fee\u5fa9|\u4fee\u590d|\u5408\u5165|\u5408\u4f75|\u5408\u5e76|\u963b\u585e|\u53d7\u963b|\u5347\u7d1a|\u5347\u7ea7|\u512a\u5316|\u4f18\u5316|\u91cd\u69cb|\u91cd\u6784|\u6392\u67e5|\u90e8\u7f72|\u5be6\u73fe|\u5b9e\u73b0)", re.I),
 )
 for _rn, _rp, _rf in _REGEX_SPECS:
     globals()[_rn] = _LazyRegex(_rp, _rf)
@@ -332,11 +333,11 @@ def _eff_bridge_ttl_s(cfg=None):
     return min(float(BRIDGE_IN_PROGRESS_TTL_SECONDS), float(max(5, min(900, raw_ttl))))
 
 _ST_BASE = {"version": 3, "cum_read_lines": 0, "cum_read_bytes": 0, "budget_soft_nudged": False, "carryover_nudge_msg": None, "soft_warned_episode": 0, "override_local_only": False, "repo_planning_active": False, "heavy_intent_active": False, "bridge_status": "idle", "bridge_started_at": None, "bridge_in_flight_bg": False, "episode_id": 1, "last_collected_at": None, "last_decision_id": None, "pending_collect_audit": False, "prompt_turns": 0, "last_drift_hint_turn": 0, "last_drift_hint_episode": 0, "m1_primed_at": None, "m1_primed_budget": 0, "last_hot_predigest_at": None, "last_stop_audit_at": None, "last_stop_audit_diff_hash": None, "last_stop_audit_surfaced_hash": None, "last_stop_audit_cwd": None, "last_stop_audit_session_hash": None, "last_sidecar_audit_id": None, "last_log_compress_at": None, "last_log_compress_sha": None, "last_log_compress_surfaced_sha": None, "last_log_compress_cwd": None, "last_log_compress_session_hash": None, "last_bg_job_id": None, "last_bg_job_at": None, "last_bg_job_surfaced_id": None, "last_bg_job_cwd": None, "last_bg_job_session_hash": None, "last_cwd": None, "last_git_cwd": None, "explicit_root": False, "compact_epoch_id": 0, "last_ctx_tokens": 0}
-_ST_LIST_CAPS = (("large_files", 0), ("large_file_ids", 0), ("nudged_tasks", -1), ("seen_tool_ids", MAX_SEEN_TOOL_IDS), ("seen_eval_prompt_hashes", 16), ("alerted_buckets", 32))
+_ST_LIST_CAPS = (("large_files", 0), ("large_file_ids", 0), ("nudged_tasks", -1), ("seen_tool_ids", MAX_SEEN_TOOL_IDS), ("seen_eval_prompt_hashes", 16), ("alerted_buckets", 32), ("observed_cwds", 16), ("observed_git_roots", 16))
 _ST_SCALARS = (("cum_read_lines", "i"), ("cum_read_bytes", "i"), ("soft_warned_episode", "i"), ("prompt_turns", "i"), ("last_drift_hint_turn", "i"), ("last_drift_hint_episode", "i"), ("m1_primed_budget", "i"), ("compact_epoch_id", "i"), ("last_ctx_tokens", "i"), ("budget_soft_nudged", "b"), ("override_local_only", "b"), ("repo_planning_active", "b"), ("heavy_intent_active", "b"), ("bridge_in_flight_bg", "b"), ("pending_collect_audit", "b"), ("explicit_root", "b"), ("bridge_started_at", "f"), ("last_collected_at", "f"), ("m1_primed_at", "f"), ("last_hot_predigest_at", "f"), ("last_stop_audit_at", "f"), ("last_log_compress_at", "f"), ("last_bg_job_at", "f"))
 
 def _normalize_state(raw, platform):
-    st = {**_ST_BASE, "platform": platform, "updated_at": time.time(), "large_files": [], "large_file_ids": [], "file_read_lines": {}, "file_slice_counts": {}, "nudged_tasks": [], "seen_tool_ids": [], "seen_eval_prompt_hashes": [], "alerted_buckets": [], "m1_recent_bridge_outcomes": [], "m1_denied_sigs": {}}
+    st = {**_ST_BASE, "platform": platform, "updated_at": time.time(), "large_files": [], "large_file_ids": [], "file_read_lines": {}, "file_slice_counts": {}, "nudged_tasks": [], "seen_tool_ids": [], "seen_eval_prompt_hashes": [], "alerted_buckets": [], "observed_cwds": [], "observed_git_roots": [], "m1_recent_bridge_outcomes": [], "m1_denied_sigs": {}}
     if not isinstance(raw, dict):
         return st
     for k, cap in _ST_LIST_CAPS:
@@ -373,6 +374,8 @@ def _normalize_state(raw, platform):
 
 def _fit_state_size(state):
     state["updated_at"], state["seen_tool_ids"], state["seen_eval_prompt_hashes"] = time.time(), state["seen_tool_ids"][-MAX_SEEN_TOOL_IDS:], state["seen_eval_prompt_hashes"][-16:]
+    state["observed_cwds"] = list(state.get("observed_cwds") or [])[-16:]
+    state["observed_git_roots"] = list(state.get("observed_git_roots") or [])[-16:]
     state["m1_recent_bridge_outcomes"] = list(state.get("m1_recent_bridge_outcomes") or [])[-8:]
     enc = lambda: json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     for fc, nc, sc in ((MAX_TRACKED_FILES, None, None), (16, 20, 16)):
@@ -395,7 +398,7 @@ def _fit_state_size(state):
     if len(raw) > MAX_SESSION_BYTES:
         mds = dict(list((state.get("m1_denied_sigs") or {}).items())[-8:])
         fsc_s = dict(sorted((state.get("file_slice_counts") or {}).items(), key=lambda kv: kv[1], reverse=True)[:16])
-        state.update(large_files=lf[-3:], large_file_ids=li[-3:], file_slice_counts=fsc_s, nudged_tasks=state["nudged_tasks"][-5:], seen_tool_ids=state["seen_tool_ids"][-8:], carryover_nudge_msg=None, m1_denied_sigs=mds)
+        state.update(large_files=lf[-3:], large_file_ids=li[-3:], file_slice_counts=fsc_s, nudged_tasks=state["nudged_tasks"][-5:], seen_tool_ids=state["seen_tool_ids"][-8:], observed_cwds=list(state.get("observed_cwds") or [])[-8:], observed_git_roots=list(state.get("observed_git_roots") or [])[-8:], carryover_nudge_msg=None, m1_denied_sigs=mds)
         raw = enc()
     return raw
 
@@ -620,6 +623,17 @@ def _build_prompt_nudge_message(*, tier, repo_planning, execution_writing, recom
         body = f"{'Writing/execution' if (execution_writing or task_type == 'design-canvas') else 'Everyday'} offload candidate detected (recommended: {m} / {t}). Call mcp_agy-gemini-bridge_bridge_run(prompt='...', {f'task_type={th!r}, ' if th != 'research' else ''}model='{m}', thinking='{t}'{bg_arg}) FIRST before answering locally (or CLI `agy-bridge run --type {th} --title '...' --model '{m}' --thinking {t} --instructions '...'`).{wait_hint}"
     return f"[agy-guard] {body}{fn} {pn}{ds}"
 
+def _allow_local_4b_predispatch(text, opts, *, tier="everyday", repo_planning=False):
+    if not opts.get("local_llm_auto", True) or repo_planning or tier not in ("everyday", "research"):
+        return False
+    max_ch = min(2500, max(1, int(opts.get("local_llm_max_chars") or 2500)))
+    s = _s(text)
+    if not s or len(s) > max_ch:
+        return False
+    if _ENGINEERING_ACTION_4B_BLOCK_RE.search(_URL_STRIP_FALLBACK_RE.sub(" ", s)):
+        return False
+    return _check_bg_safety(s, normalize_ws_lower(s), max_ch)[0]
+
 def _compute_dispatch_preview(*, normalized, low_norm, would_nudge, tier, repo_planning, worker_exempt, override, signals, opts):
     if worker_exempt or override:
         return ("skip_worker_brief", "worker_exempt") if worker_exempt else ("skip_override", "override_local_only")
@@ -632,7 +646,7 @@ def _compute_dispatch_preview(*, normalized, low_norm, would_nudge, tier, repo_p
     map_r = lambda r: "local_repo_context" if r == "references_local_context" else (r or "local_repo_context")
     if (sem_r := _check_bg_safety(normalized, low_norm, 1_000_000)[1]) in ("mutation_intent", "session_referential", "explicit_bridge_orchestration"):
         return "nudge_only", ("existing_chrome_policy" if att_blk else map_r(sem_r))
-    if opts.get("local_llm_auto", True) and tier == "everyday" and _read_local_llm_health_cached_fast(opts) and _check_bg_safety(normalized, low_norm, int(opts.get("local_llm_max_chars") or 6000))[0]:
+    if tier == "everyday" and _allow_local_4b_predispatch(normalized, opts, tier=tier, repo_planning=repo_planning) and _read_local_llm_health_cached_fast(opts):
         return "bg_predispatch_eligible", None
     if att_blk or tier != "everyday":
         return "nudge_only", ("existing_chrome_policy" if att_blk else ("local_repo_context" if repo_planning else "heavy_tier"))
@@ -753,7 +767,7 @@ def _try_bg_predispatch(opts, mode, intent, normalized, payload, rec_m, rec_t, i
     with contextlib.suppress(Exception):
         import autopilot as ap  # type: ignore
         fbg = os.environ.get("AGY_BRIDGE_FORCE_BG_DISPATCH") == "1"
-        loc_ok = bool(opts.get("local_llm_auto", True)) and ap.read_local_llm_health_cached(cfg=opts)[0]
+        loc_ok = _allow_local_4b_predispatch(normalized, opts, tier=str(intent.get("tier") or "everyday"), repo_planning=is_rp) and ap.read_local_llm_health_cached(cfg=opts)[0]
         c_ok = (ap.probe_existing_chrome_ready(timeout_s=0.05, cfg=opts)[0] or fbg) if (bp in ("existing-only", "existing-first") and opts.get("existing_attached_bg_dispatch", False)) else False
         d_ok = (ap.probe_warm_daemon(timeout_s=0.06)[0] or fbg) if bp not in ("existing-only", "existing-first") else False
         if (s_rsn := _check_bg_safety(normalized, normalize_ws_lower(normalized), 1_000_000)[1]) in ("explicit_bridge_orchestration", "possible_inline_secret", "inline_secret"):
@@ -1482,6 +1496,24 @@ def _entry_sha_matches(b_root_real, dp_rel, rec_sha, rel_path, cand_key, want_sh
         return bool((msha := _s(fhs.get(rel_path) or fhs.get(cand_key) or fhs.get(os.path.basename(rel_path))).lower()) and msha == want_sha)
     return False
 
+def _lookup_by_sha_digest_ptr(b_real, want_sha):
+    if len(want_sha) < 16 or not re.fullmatch(r"[0-9a-f]{16,128}", want_sha):
+        return None, ""
+    ptr_p = os.path.join(b_real, "04_SNAPSHOTS", "digests", "by_sha", f"{want_sha[:16]}.json")
+    if not os.path.isfile(ptr_p):
+        return None, ""
+    ptr = None
+    with contextlib.suppress(Exception), open(ptr_p, "rb") as fh:
+        ptr = json.loads(fh.read(16384).decode("utf-8", errors="replace"))
+    if not isinstance(ptr, dict) or _s(ptr.get("file_sha256")).lower() != want_sha:
+        return None, ""
+    if not (dp_rel := _safe_digest_rel_path(ptr.get("digest_rel_path"))):
+        return None, ""
+    fp = os.path.realpath(os.path.join(b_real, dp_rel))
+    if not fp.startswith(b_real + os.sep) or not os.path.isfile(fp):
+        return None, ""
+    return dp_rel, _s(ptr.get("key"))
+
 def _read_cached_digest_summary(b_root, rel_path, file_sha256, root_cid=None):
     if not (want_sha := _s(file_sha256).lower()):
         return None, ""
@@ -1490,6 +1522,9 @@ def _read_cached_digest_summary(b_root, rel_path, file_sha256, root_cid=None):
         if cand_rel and is_digest_cached_on_disk(b_real, k := _compute_digest_key_local(cand_rel, want_sha)):
             if (summary := _extract_digest_summary_text(os.path.join(b_real, dp_rel := f"04_SNAPSHOTS/digests/{k[:16]}.md"))):
                 return dp_rel, summary
+    dp_sha, _ = _lookup_by_sha_digest_ptr(b_real, want_sha)
+    if dp_sha and (summary := _extract_digest_summary_text(os.path.join(b_real, dp_sha))):
+        return dp_sha, summary
     if not os.path.isdir(sdir := os.path.join(b_real, "00_STATE", "swarm_digests")):
         return None, ""
     idx_paths, seen_idx, other_idx = [], set(), []
@@ -1559,12 +1594,12 @@ def _fire_and_forget_uds_frames(frames, sock_path="", timeout=0.015):
             sent += 1
     return sent
 
-def _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=2, *, cfg=None, dedup=True):
+def _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=2, *, cfg=None, dedup=True, source="m2_hook", force_web=False, mode=None):
     cap = 2 if max_tabs is None else int(max_tabs)
     if cap <= 0 or not missed or not (sp := _resolve_hot_mcp_sock()):
         return False
     eff_cfg = cfg if cfg is not None else _load_guard_config_options()
-    local_ok = bool(_read_local_llm_health_cached_fast(eff_cfg))
+    local_ok = (not force_web) and bool(_read_local_llm_health_cached_fast(eff_cfg))
     norm_items = []
     for entry in missed[:cap]:
         rel = str(entry[0])
@@ -1576,13 +1611,13 @@ def _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=2, *, cfg=None, d
             fsz = 0
             with contextlib.suppress(OSError):
                 fsz = int(os.path.getsize(os.path.join(item_proj, rel)))
-        norm_items.append((f"{rel}|{sha}", (rel, sha, fsz, item_proj)))
+        norm_items.append((f"{rel}|{sha}", (rel, sha, fsz, item_proj, bool(len(entry) >= 5 and entry[4]))))
     claimed_pairs = _claim_m2_inflight(norm_items) if dedup else norm_items
     if not claimed_pairs:
         return False
     frames = []
     ctx_cache = {}
-    for idx, (_key, (rel, sha, fsz, item_proj)) in enumerate(claimed_pairs, 1):
+    for idx, (_key, (rel, sha, fsz, item_proj, is_refresh)) in enumerate(claimed_pairs, 1):
         if item_proj not in ctx_cache:
             ctx_cache[item_proj] = _build_uds_ctx(item_proj, payload)
         ctx = ctx_cache[item_proj]
@@ -1593,16 +1628,20 @@ def _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=2, *, cfg=None, d
             "per_file": True,
             "project": item_proj,
             "background": True,
-            "source": "m2_hook",
+            "source": str(source or "m2_hook"),
             "m2_max_bg_web_tabs": cap,
-            **({"refresh": True} if len(entry) >= 5 and entry[4] else {}),
+            **({"refresh": True} if is_refresh else {}),
         }
-        if est_tokens <= 1800 and local_ok:
+        if mode:
+            params["mode"] = str(mode)
+        if (not force_web) and est_tokens <= 1800 and local_ok:
             params["prefer_local_llm"] = True
         else:
             params["prefer_local_llm"] = False
             params["model"] = "4 Hydrogen"
             params["thinking"] = "High"
+            if force_web and not mode:
+                params["mode"] = "auto"
         frames.append({"shim_proto": 1, "control": "bridge_digest", "id": idx, "params": params, "context": ctx, "ctx": ctx})
     sent = _fire_and_forget_uds_frames(frames, sock_path=sp)
     if sent <= 0 and dedup:
@@ -1686,8 +1725,9 @@ def _extract_tool_paths_and_cds(args):
                     paths.append(rp)
     return tuple(paths), tuple(cd_dirs)
 
-def _compute_observed_cwds(base_cwd, *, explicit_cwd=False, cd_dirs=(), candidate_paths=()):
+def _collect_observed_roots(base_cwd, *, explicit_cwd=False, cd_dirs=(), candidate_paths=()):
     obs_cwd, obs_git = None, None
+    cwds, gits = [], []
     if base_cwd and os.path.isdir(base_cwd):
         try:
             bc = os.path.realpath(base_cwd)
@@ -1695,8 +1735,10 @@ def _compute_observed_cwds(base_cwd, *, explicit_cwd=False, cd_dirs=(), candidat
             bc = os.path.abspath(base_cwd)
         if explicit_cwd or bc != "/":
             obs_cwd = bc
+            cwds.append(bc)
         if (gr := _find_git_root_dir(bc)):
             obs_git = gr
+            gits.append(gr)
     for d in cd_dirs:
         if d.startswith(("http://", "https://", "-")):
             continue
@@ -1712,22 +1754,58 @@ def _compute_observed_cwds(base_cwd, *, explicit_cwd=False, cd_dirs=(), candidat
                 dr = os.path.abspath(exp)
             if obs_cwd is None:
                 obs_cwd = dr
+            if dr != "/" and dr not in cwds:
+                cwds.append(dr)
             if (gr := _find_git_root_dir(dr)):
                 obs_git = gr
+                if gr not in gits:
+                    gits.append(gr)
     for p in candidate_paths:
         if p.startswith(("http://", "https://", "-")):
             continue
         if (gr := _find_git_root_dir(p, cwd=base_cwd)):
             obs_git = gr
+            if gr not in gits:
+                gits.append(gr)
+    return obs_cwd, obs_git, tuple(cwds), tuple(gits)
+
+def _compute_observed_cwds(base_cwd, *, explicit_cwd=False, cd_dirs=(), candidate_paths=()):
+    obs_cwd, obs_git, _, _ = _collect_observed_roots(base_cwd, explicit_cwd=explicit_cwd, cd_dirs=cd_dirs, candidate_paths=candidate_paths)
     return obs_cwd, obs_git
 
-def _apply_observed_cwds(st, obs_cwd, obs_git, *, explicit_cwd=False):
+def _append_observed_list(st, key, vals, cap=16):
+    cur = [x for x in (st.get(key) or []) if isinstance(x, str) and x]
+    changed = False
+    for v in vals:
+        if isinstance(v, str) and (sv := v.strip()) and sv != "/":
+            if sv in cur:
+                if cur[-1] != sv:
+                    cur.remove(sv)
+                    cur.append(sv)
+                    changed = True
+            else:
+                cur.append(sv)
+                changed = True
+    if len(cur) > cap:
+        cur = cur[-cap:]
+        changed = True
+    if changed:
+        st[key] = cur
+    return changed
+
+def _apply_observed_cwds(st, obs_cwd, obs_git, *, explicit_cwd=False, extra_cwds=(), extra_gits=()):
     mod = False
     if obs_cwd and (explicit_cwd or not st.get("last_cwd")):
         if st.get("last_cwd") != obs_cwd:
             st["last_cwd"], mod = obs_cwd, True
     if obs_git and st.get("last_git_cwd") != obs_git:
         st["last_git_cwd"], mod = obs_git, True
+    c_vals = ([obs_cwd] if obs_cwd else []) + list(extra_cwds or ())
+    g_vals = ([obs_git] if obs_git else []) + list(extra_gits or ())
+    if c_vals and _append_observed_list(st, "observed_cwds", c_vals):
+        mod = True
+    if g_vals and _append_observed_list(st, "observed_git_roots", g_vals):
+        mod = True
     return mod
 
 def _predigest_dirty_hot_files(plat, cwd, cfg, payload, mode, *, deadline=None):
@@ -1965,20 +2043,57 @@ def _find_completed_stop_audit_hint(st, cwd=None, consumed_out=None): return _fi
 def _find_completed_log_compress_hint(st, cwd=None, consumed_out=None): return _find_hint_by_kind("log_compress", st, cwd=cwd, consumed_out=consumed_out)
 def _find_completed_bg_job_hint(st, cwd=None, consumed_out=None): return _find_hint_by_kind("bg_job", st, cwd=cwd, consumed_out=consumed_out)
 
+def _resolve_git_common_candidates(cand_roots):
+    known_commons, known_wts, seen = set(), set(), set()
+    for raw in cand_roots:
+        if not isinstance(raw, str) or not (s := raw.strip()) or s in seen:
+            continue
+        seen.add(s)
+        if len(seen) > 24:
+            break
+        exp = os.path.expanduser(s)
+        if not os.path.isdir(exp):
+            continue
+        try:
+            r_real = os.path.realpath(exp)
+        except OSError:
+            continue
+        known_wts.add(r_real)
+        if os.path.basename(r_real) == ".git" or os.path.isfile(os.path.join(r_real, "HEAD")):
+            cd_p = os.path.join(r_real, "commondir")
+            added = False
+            if os.path.isfile(cd_p):
+                with contextlib.suppress(OSError), open(cd_p, "r", encoding="utf-8", errors="replace") as cdf:
+                    if (cd_raw := cdf.read(512).strip()):
+                        known_commons.add(os.path.realpath(cd_raw if os.path.isabs(cd_raw) else os.path.join(r_real, cd_raw)))
+                        added = True
+            if not added:
+                known_commons.add(r_real)
+            known_wts.add(os.path.dirname(r_real))
+        else:
+            wt_r, cm_r = _resolve_git_worktree_common_dir(r_real)
+            if not cm_r:
+                cm_r = resolve_git_common_dir(r_real)
+            if cm_r:
+                with contextlib.suppress(OSError):
+                    known_commons.add(os.path.realpath(cm_r))
+            if wt_r:
+                with contextlib.suppress(OSError):
+                    known_wts.add(os.path.realpath(wt_r))
+    return known_commons, known_wts
+
 def _find_completed_sidecar_audit_hint(st, cwd=None, consumed_out=None):
     audits_dir = _j(str(_util_bridge_root()), "00_STATE", "swarm_sidecar", "audits")
     if not os.path.isdir(audits_dir):
         return None
-    eff_cwd = _s(cwd) or _s(st.get("last_git_cwd")) or _s(st.get("last_cwd"))
-    if not eff_cwd or not os.path.isdir(eff_cwd):
+    cand_roots = [_s(cwd), _s(st.get("last_git_cwd")), _s(st.get("last_cwd"))]
+    for rk in ("observed_git_roots", "observed_cwds"):
+        if isinstance(lst := st.get(rk), list):
+            cand_roots.extend(_s(x) for x in lst)
+    known_commons, known_wts = _resolve_git_common_candidates(cand_roots)
+    if not known_commons and not known_wts:
         return None
-    try:
-        cwd_real = os.path.realpath(os.path.expanduser(eff_cwd))
-    except OSError:
-        cwd_real = ""
-    _, cur_common = _resolve_git_worktree_common_dir(cwd_real) if cwd_real else (None, None)
-    if not cwd_real and not cur_common:
-        return None
+    fallback_cwd = _s(cwd) or _s(st.get("last_git_cwd")) or _s(st.get("last_cwd")) or next(iter(known_wts), "")
     t0 = time.monotonic()
     cands = []
     with contextlib.suppress(OSError), os.scandir(audits_dir) as it:
@@ -1988,7 +2103,7 @@ def _find_completed_sidecar_audit_hint(st, cwd=None, consumed_out=None):
                     cands.append((e.stat().st_mtime, e.path))
     last_id = _s(st.get("last_sidecar_audit_id"))
     for _, mp in sorted(cands, reverse=True)[:16]:
-        if (time.monotonic() - t0) > 0.0012:
+        if (time.monotonic() - t0) > 0.005:
             break
         with contextlib.suppress(Exception), open(mp, "rb") as fh:
             meta = json.loads(fh.read(65536).decode("utf-8", errors="replace"))
@@ -1997,12 +2112,12 @@ def _find_completed_sidecar_audit_hint(st, cwd=None, consumed_out=None):
         m_common = _s(meta.get("git_common_dir"))
         m_wt = _s(meta.get("worktree"))
         matched = False
-        if cur_common and m_common:
+        if known_commons and m_common:
             with contextlib.suppress(OSError):
-                matched = os.path.realpath(os.path.expanduser(m_common)) == cur_common
-        if not matched and cwd_real and m_wt:
+                matched = os.path.realpath(os.path.expanduser(m_common)) in known_commons
+        if not matched and known_wts and m_wt:
             with contextlib.suppress(OSError):
-                matched = os.path.realpath(os.path.expanduser(m_wt)) == cwd_real
+                matched = os.path.realpath(os.path.expanduser(m_wt)) in known_wts
         if not matched:
             continue
         aid = _s(meta.get("id") or meta.get("job_id") or os.path.basename(mp))
@@ -2012,7 +2127,7 @@ def _find_completed_sidecar_audit_hint(st, cwd=None, consumed_out=None):
             return None
         rpath, excerpt = _read_completed_job_excerpt(
             {"result_path": meta.get("result_path"), "result_preview": meta.get("summary")},
-            expected_cwd=m_wt or cwd_real,
+            expected_cwd=m_wt or fallback_cwd,
             max_chars=1200,
         )
         if not excerpt:
@@ -2178,11 +2293,16 @@ def _scan_dir_fallback_files(dir_entries, existing_fps, deadline):
     return out
 
 def _read_digest_ref_meta(b_root, dp_rel, rel_path, file_sha):
-    dkey = _s(md.get("key") or md.get("digest_key")) if isinstance(md := _read_digest_meta(os.path.realpath(str(b_root)), dp_rel), dict) else ""
+    b_real = os.path.realpath(str(b_root))
+    dkey = _s(md.get("key") or md.get("digest_key")) if isinstance(md := _read_digest_meta(b_real, dp_rel), dict) else ""
     tid = _s(md.get("task_id")) if isinstance(md, dict) else ""
     if not dkey and file_sha:
         want_sha = _s(file_sha).lower()
         dkey = next((ck for cr in (rel_path, os.path.basename(rel_path)) if cr and dp_rel == f"04_SNAPSHOTS/digests/{(ck := _compute_digest_key_local(cr, want_sha))[:16]}.md"), "")
+        if not dkey:
+            dp_sha, ptr_k = _lookup_by_sha_digest_ptr(b_real, want_sha)
+            if dp_sha == dp_rel and ptr_k:
+                dkey = ptr_k
     return dkey, tid
 
 def _build_rich_tier0_ast_digest(real_fp, rel_label, sha, proj_root, tier0_map):
@@ -2393,6 +2513,10 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
             if missed and (time.monotonic() - t0) <= 1.5 and _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=max_tabs, cfg=cfg):
                 _emit("swarm_digest_predispatched", plat, mode, payload, event_type="swarm_digest_predispatched", files=[r for r, *_ in missed[:max(0, max_tabs)]], status="ok")
             _emit("swarm_s1_injected", plat, mode, payload, event_type="swarm_s1_injected", tier="m2_map", worker_name=wname, status="ok")
+            if extra_roots:
+                obs_git_roots = [r for r in extra_roots if _has_git_root(r)]
+                if obs_git_roots:
+                    _with_session_state(plat, payload, lambda st: (None, _apply_observed_cwds(st, None, obs_git_roots[-1], extra_gits=obs_git_roots)))
             return footer
     if tool_name == "invoke_subagent":
         if not (refs or len(text) > 800 or len(raw_rels) >= 2):
@@ -2847,7 +2971,7 @@ def _try_pre_read_digest(plat, payload, mode, reqs, cfg, base_cwd, ev_cwd, extra
             dkey, _ = _read_digest_ref_meta(b_root, dp_rel, rel_path, file_sha)
         else:
             ext = os.path.splitext(np)[1].lower()
-            if not ((w is None or w >= 250) and al > 350 and ext in _PRE_DIGEST_CODE_EXTS and _read_local_llm_health_cached_fast(cfg)):
+            if not ((w is None or w >= 250) and al > 350 and ext in _PRE_DIGEST_CODE_EXTS):
                 continue
             if _HOT_SECRET_RE.search(rel_path) or _HOT_SECRET_RE.search(np) or b"\x00" in raw_bytes[:8192]:
                 continue
@@ -2856,6 +2980,11 @@ def _try_pre_read_digest(plat, payload, mode, reqs, cfg, base_cwd, ev_cwd, extra
                 import sanitizer as _san  # type: ignore
                 is_excl = bool(_san.is_excluded_rel_path(rel_path)[0])
             if is_excl:
+                continue
+            def _enqueue_cold_web():
+                _fire_and_forget_uds_digest(proj_root or ev_cwd, [(rel_path, file_sha, fsz, proj_root or ev_cwd)], payload, max_tabs=1, cfg=cfg, source="pre_read_cold_web", force_web=True, mode="auto")
+            if not _read_local_llm_health_cached_fast(cfg):
+                _enqueue_cold_web()
                 continue
             state_dir = _j(str(b_root), "00_STATE")
             _ensure_secure_dir(state_dir)
@@ -2870,7 +2999,7 @@ def _try_pre_read_digest(plat, payload, mode, reqs, cfg, base_cwd, ev_cwd, extra
                 if lfd is not None:
                     with contextlib.suppress(OSError):
                         os.close(lfd)
-                _fire_and_forget_uds_digest(ev_cwd, [(rel_path, file_sha, fsz, proj_root or ev_cwd)], payload, max_tabs=1, cfg=cfg)
+                _enqueue_cold_web()
                 return None
             try:
                 dp_rel, summary = _read_cached_digest_summary(b_root, rel_path, file_sha, root_cid=rcid)
@@ -2889,6 +3018,7 @@ def _try_pre_read_digest(plat, payload, mode, reqs, cfg, base_cwd, ev_cwd, extra
                         prompt_code = f"{skel}{_head_tail_compact(redacted_txt, ht_budget)}"[:6000]
                     loc_md, eff_model = _post_sync_4b_file_digest(cfg, rel_path, prompt_code, connect_timeout=0.2, read_timeout=1.8)
                     if not loc_md:
+                        _enqueue_cold_web()
                         return None
                     lat_s = time.monotonic() - t_syn
                     rich_body = _build_rich_tier0_ast_digest(np, rel_path, file_sha, proj_root, tier0_map)
@@ -2919,6 +3049,8 @@ def _try_pre_read_digest(plat, payload, mode, reqs, cfg, base_cwd, ev_cwd, extra
             continue
         def _mark_served(st):
             _seen_add(st, f"digest_served:{fh}")
+            if proj_root and _has_git_root(proj_root):
+                _apply_observed_cwds(st, None, proj_root)
             return int(st["episode_id"]), True
         ep_out = _with_session_state(plat, payload, _mark_served) or ep_id
         if is_4b:
@@ -2948,7 +3080,7 @@ def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
         return _allow_response(plat, "PreToolUse")
     rpaths = [r["norm_path"] for r in reqs if r.get("norm_path")]
     c_paths, cd_dirs = _extract_tool_paths_and_cds(args)
-    obs_cwd, obs_git = _compute_observed_cwds(base_cwd, explicit_cwd=exp_cwd, cd_dirs=cd_dirs, candidate_paths=tuple(rpaths) + c_paths)
+    obs_cwd, obs_git, extra_cwds, extra_gits = _collect_observed_roots(base_cwd, explicit_cwd=exp_cwd, cd_dirs=cd_dirs, candidate_paths=tuple(rpaths) + c_paths)
     tid, dec_id, has_unk = _extract_tool_use_id(payload), _uuid4_str(), bool(u_issues)
     def _emit_all(ep, out):
         _emit("guard_decision", plat, mode, payload, episode_id=ep, decision_id=dec_id, candidate=out.get("cand", False), eligible=out.get("elig", False), unknown_width=out.get("unk", False), action=out.get("act", "none"), reason=out.get("rsn", "below_threshold"), tool=tname, cum_read_lines=out.get("cln"), cum_read_bytes=out.get("cby"))
@@ -2966,7 +3098,7 @@ def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
         if is_arch or obs_git or (exp_cwd and obs_cwd and not os.path.isfile(_j(_sessions_dir(), _session_key_filename(plat, payload)))):
             arch_recs = []
             def _wl_upd(st):
-                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
+                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd, extra_cwds=extra_cwds, extra_gits=extra_gits)
                 if not is_arch:
                     return None, obs_m
                 if tid and f"pre:{tid}:allow" in st["seen_tool_ids"]:
@@ -2993,7 +3125,7 @@ def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
     vols_cache, out, arch_eval_recs = [], {}, []
     def _eval(st):
         out["ep"] = ep = st["episode_id"]
-        obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
+        obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd, extra_cwds=extra_cwds, extra_gits=extra_gits)
         if tid and ((da := f"pre:{tid}:allow" in st["seen_tool_ids"]) or f"pre:{tid}:deny" in st["seen_tool_ids"]):
             out.update(logged=True, trig=(not da), deny=(not da), info=((len(st["large_files"]) + 1, 0, "", "large_file_budget_reached") if not da else None))
             return obs_m
@@ -3244,11 +3376,11 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
     spawns_budget = int(cfg.get("m1_spawns_per_bridge") or 2)
     base_cwd, exp_cwd = _extract_payload_cwd(payload), _has_explicit_payload_cwd(payload)
     c_paths, cd_dirs = _extract_tool_paths_and_cds(args)
-    obs_cwd, obs_git = _compute_observed_cwds(base_cwd, explicit_cwd=exp_cwd, cd_dirs=cd_dirs, candidate_paths=c_paths)
+    obs_cwd, obs_git, extra_cwds, extra_gits = _collect_observed_roots(base_cwd, explicit_cwd=exp_cwd, cd_dirs=cd_dirs, candidate_paths=c_paths)
     cwd_flushed = [False]
     def _flush_cwd():
-        if not cwd_flushed[0] and (obs_git or (obs_cwd and (exp_cwd or os.path.isfile(_j(_sessions_dir(), _session_key_filename(plat, payload)))))):
-            _with_session_state(plat, payload, lambda st: (None, _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)))
+        if not cwd_flushed[0] and (obs_git or extra_gits or (obs_cwd and (exp_cwd or os.path.isfile(_j(_sessions_dir(), _session_key_filename(plat, payload)))))):
+            _with_session_state(plat, payload, lambda st: (None, _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd, extra_cwds=extra_cwds, extra_gits=extra_gits)))
             cwd_flushed[0] = True
     if tname in CMD_TOOLS and not is_mcp_bridge and not cmd_act and cfg.get("p1_log_compress_enabled", True) and cfg.get("autopilot", True) and mode in _ACTIVE_MODES:
         texts, _ = _gather_texts_dicts(payload)
@@ -3264,7 +3396,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
             lc_key = f"logsha:{log_sha}"
             def _update_log(st):
                 cwd_flushed[0] = True
-                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
+                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd, extra_cwds=extra_cwds, extra_gits=extra_gits)
                 if tid and f"post_log:{tid}" in st["seen_tool_ids"]:
                     return (int(st["episode_id"]), False, bool(st.get("override_local_only"))), obs_m
                 if cmd_failed or (is_rcmd and obytes >= 8192):
@@ -3337,7 +3469,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
         if is_mcp_bridge or (cmd_act and cmd_act != "collect"):
             def _reset_on_err(st):
                 cwd_flushed[0] = True
-                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
+                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd, extra_cwds=extra_cwds, extra_gits=extra_gits)
                 if tid and f"post_err:{tid}" in st["seen_tool_ids"]:
                     return None, obs_m
                 had_lock = st["bridge_status"] == "in_progress"
@@ -3355,7 +3487,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
             is_bg_s = bool(is_bg or ("--bg" in cmd))
             def _update_cmd(st):
                 cwd_flushed[0] = True
-                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
+                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd, extra_cwds=extra_cwds, extra_gits=extra_gits)
                 if tid and f"post:{tid}" in st["seen_tool_ids"]:
                     return None, obs_m
                 st["m1_primed_at"], st["m1_primed_budget"] = time.time(), spawns_budget
@@ -3387,7 +3519,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
             csoft, chard = int(cfg["cum_bytes_soft"]), int(cfg["cum_bytes_hard"])
             def _update_search(st):
                 cwd_flushed[0] = True
-                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
+                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd, extra_cwds=extra_cwds, extra_gits=extra_gits)
                 if tid and f"post_search:{tid}" in st["seen_tool_ids"]:
                     return None, obs_m
                 st["cum_read_bytes"] = nb = st["cum_read_bytes"] + obytes
@@ -3432,7 +3564,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
             arch_post_recs = []
             def _post_arch(st):
                 cwd_flushed[0] = True
-                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
+                obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd, extra_cwds=extra_cwds, extra_gits=extra_gits)
                 if tid and f"post:{tid}" in st["seen_tool_ids"]:
                     return None, obs_m
                 cm = _collect_archive_consumed(st, reqs, arch_post_recs)
@@ -3455,7 +3587,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
         extra_wl = cfg["extra_whitelist_segments"]
         def _post_read_update(st):
             cwd_flushed[0] = True
-            mod = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
+            mod = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd, extra_cwds=extra_cwds, extra_gits=extra_gits)
             if st["bridge_status"] == "in_progress" and not st["override_local_only"] and not (tid and f"post_read:{tid}" in st["seen_tool_ids"]) and (not tid or f"pre_ip:{tid}" in st["seen_tool_ids"] or f"pre:{tid}:allow" not in st["seen_tool_ids"]):
                 if (vols := _compute_req_vols(reqs, st, extra_wl)):
                     frl = dict(st["file_read_lines"])
