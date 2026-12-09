@@ -48,6 +48,46 @@ DEFAULT_UPLOAD_STALL_FAST_FAIL_S = network_profile.UPLOAD_READY_FALLBACK_SECONDS
 MIN_UPLOAD_STALL_FAST_FAIL_S, MAX_UPLOAD_STALL_FAST_FAIL_S = 0.5, 120.0
 CIRCUIT_BREAKER_COOLDOWN_SECONDS, CIRCUIT_BREAKER_DECAY_SECONDS, CIRCUIT_BREAKER_RECOVERY_STREAK, CIRCUIT_BREAKER_MIN_TABS = 30.0, 900.0, 5, 2
 WEB_CIRCUIT_BREAKER_TTL_S = 300.0
+DEFAULT_CHROME_NETWORK_BREAKER_TTL_S = 150.0
+_CHROME_NETWORK_ERROR_CODES: Tuple[str, ...] = (
+    "ERR_PROXY_CONNECTION_FAILED",
+    "ERR_CONNECTION_REFUSED",
+    "ERR_TUNNEL_CONNECTION_FAILED",
+    "ERR_INTERNET_DISCONNECTED",
+    "ERR_NAME_NOT_RESOLVED",
+    "ERR_CONNECTION_RESET",
+    "ERR_CONNECTION_TIMED_OUT",
+    "ERR_TIMED_OUT",
+    "ERR_EMPTY_RESPONSE",
+    "ERR_SSL_PROTOCOL_ERROR",
+    "ERR_NETWORK_CHANGED",
+    "ERR_SOCKS_CONNECTION_FAILED",
+)
+_CHROME_NETWORK_ERROR_CODE_RE = re.compile(
+    r"\b(?:net::)?(" + "|".join(_CHROME_NETWORK_ERROR_CODES) + r")\b",
+    re.I,
+)
+_CHROME_ERROR_URL_RE = re.compile(r"chrome-error://[^\s,)\"'>]+", re.I)
+
+def _detect_chrome_network_error(url: Any = "", body_text: Any = "", err_text: Any = "") -> Optional[str]:
+    """Return a diagnostic detail string if inputs indicate a Chrome network/proxy error."""
+    url_s = str(url or "").strip()
+    body_s = str(body_text or "").strip()
+    err_s = str(err_text or "").strip()
+    url_match = _CHROME_ERROR_URL_RE.search(url_s) or _CHROME_ERROR_URL_RE.search(err_s) or _CHROME_ERROR_URL_RE.search(body_s)
+    code_match = _CHROME_NETWORK_ERROR_CODE_RE.search(body_s) or _CHROME_NETWORK_ERROR_CODE_RE.search(err_s) or _CHROME_NETWORK_ERROR_CODE_RE.search(url_s)
+    if code_match and url_match:
+        return f"{code_match.group(1).upper()}:{url_match.group(0)[:120]}"
+    if code_match:
+        return code_match.group(1).upper()
+    if url_match:
+        return url_match.group(0)[:160]
+    if "chrome-error://" in url_s.lower() or "chrome-error://" in err_s.lower():
+        return "chrome-error://"
+    if "chrome_network_error" in err_s.lower():
+        m_det = re.search(r"chrome_network_error:([^\s,;)]+)", err_s, re.I)
+        return m_det.group(1)[:160] if m_det else "chrome_network_error"
+    return None
 DEFAULT_TTFT_LIGHT_S, DEFAULT_TTFT_HEAVY_S = 25.0, 45.0
 DEFAULT_WATCHDOG_IDLE_S, DEFAULT_WATCHDOG_THINKING_IDLE_S, DEFAULT_WATCHDOG_NEON_THINKING_IDLE_S = 30.0, 120.0, 180.0
 DEFAULT_THINKING_HEALTH_PROBE_INTERVAL_S, DEFAULT_THINKING_ZERO_STOPPED_FAIL_S = 5.0, 10.0
@@ -96,8 +136,8 @@ _MODE_PILL_TEXT_RE = re.compile(r"^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydr
 _MODEL_SELECT_DIAG_LOCAL = threading.local()
 
 _JS_SNIPPETS = {
-    "auth": "(() => { const u = (location.href || '').toLowerCase(), authSel = 'input[type=\"password\"], iframe[src*=\"recaptcha\"], iframe[src*=\"turnstile\"], .g-recaptcha, #captcha-form'; if (u.includes('accounts.google.com') || u.includes('/servicelogin') || u.includes('/signin') || u.includes('sorry/index')) return 'redirect:' + location.href; return document.querySelector(authSel) ? ('auth_gate:' + location.href) : ''; })()",
-    "ready_state": "(() => { const b = document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"]'), m = document.querySelector('[data-test-id=\"bard-mode-menu-button\"], button[aria-label*=\"mode\" i]'), v = el => { const r = el ? el.getBoundingClientRect() : null; return Boolean(r && r.width > 0 && r.height > 0); }; let pendingBoq = 0; try { const done = new Set(performance.getEntriesByType('resource').map(r => r.name || '')); pendingBoq = Array.from(document.scripts || []).filter(s => s && s.src && s.src.includes('boq-gemini-web-uiserver') && !done.has(s.src)).length; } catch (_e) {} return { boxVis: v(b), modeVis: v(m), readyState: document.readyState || '', textLen: ((document.body && document.body.innerText) || '').trim().length, bodyLen: (document.body && document.body.innerHTML) ? document.body.innerHTML.length : 0, scripts: document.scripts ? document.scripts.length : 0, pendingBoq }; })()",
+    "auth": "(() => { const rawHref = String(location.href || ''), u = rawHref.toLowerCase(), authSel = 'input[type=\"password\"], iframe[src*=\"recaptcha\"], iframe[src*=\"turnstile\"], .g-recaptcha, #captcha-form'; if (u.startsWith('chrome-error://')) { const body = String((document.body && (document.body.innerText || document.body.textContent)) || '').slice(0, 600); const m = body.match(/\\b(?:net::)?(ERR_[A-Z0-9_]+)\\b/i); return 'chrome_network_error:' + (m ? (m[1].toUpperCase() + ':' + rawHref) : rawHref); } if (u.includes('accounts.google.com') || u.includes('/servicelogin') || u.includes('/signin') || u.includes('sorry/index')) return 'redirect:' + rawHref; return document.querySelector(authSel) ? ('auth_gate:' + rawHref) : ''; })()",
+    "ready_state": "(() => { const href = String(location.href || ''); if (href.toLowerCase().startsWith('chrome-error://')) { const errorText = String((document.body && (document.body.innerText || document.body.textContent)) || '').slice(0, 600); return { chromeError: true, href, errorText, boxVis: false, modeVis: false, readyState: document.readyState || '', textLen: errorText.trim().length, bodyLen: errorText.length, scripts: 0, pendingBoq: 0 }; } const b = document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"]'), m = document.querySelector('[data-test-id=\"bard-mode-menu-button\"], button[aria-label*=\"mode\" i]'), v = el => { const r = el ? el.getBoundingClientRect() : null; return Boolean(r && r.width > 0 && r.height > 0); }; let pendingBoq = 0; try { const done = new Set(performance.getEntriesByType('resource').map(r => r.name || '')); pendingBoq = Array.from(document.scripts || []).filter(s => s && s.src && s.src.includes('boq-gemini-web-uiserver') && !done.has(s.src)).length; } catch (_e) {} return { chromeError: false, href, boxVis: v(b), modeVis: v(m), readyState: document.readyState || '', textLen: ((document.body && document.body.innerText) || '').trim().length, bodyLen: (document.body && document.body.innerHTML) ? document.body.innerHTML.length : 0, scripts: document.scripts ? document.scripts.length : 0, pendingBoq }; })()",
     "ready_diag": "(() => { const signinVis = Array.from(document.querySelectorAll('a[href*=\"accounts.google.com\"], button, a')).some(el => { const t = (el.innerText || '').trim().toLowerCase(), r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (t === 'sign in' || t === '\\u767b\\u5f55'); }); let pendingBoq = 0; try { const done = new Set(performance.getEntriesByType('resource').map(r => r.name || '')); pendingBoq = Array.from(document.scripts || []).filter(s => s && s.src && s.src.includes('boq-gemini-web-uiserver') && !done.has(s.src)).length; } catch (_e) {} return { signinVis, url: (location.href || '').slice(0, 120), readyState: document.readyState || 'unknown', hasBox: Boolean(document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"]')), hasModeBtn: Boolean(document.querySelector('[data-test-id=\"bard-mode-menu-button\"], button[aria-label*=\"mode\" i]')), bodyLen: (document.body && document.body.innerHTML) ? document.body.innerHTML.length : 0, scripts: document.scripts ? document.scripts.length : 0, pendingBoq }; })()",
     "click_new_chat": "(() => { for (const s of ['[data-test-id=\"new-chat-button\"] a', '[data-test-id=\"new-chat-button\"] button', 'a[href$=\"/app\"]', 'a[aria-label*=\"New chat\" i]', 'a[aria-label*=\"\\u65b0\\u5bf9\\u8bdd\" i]', 'button[aria-label*=\"New chat\" i]', 'button[aria-label*=\"\\u65b0\\u5bf9\\u8bdd\" i]', '[data-test-id=\"new-chat-button\"]']) { for (const el of document.querySelectorAll(s)) { const tgt = el.matches('a, button') ? el : (el.querySelector('a, button') || el); const r = tgt.getBoundingClientRect(), st = getComputedStyle(tgt); if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && !tgt.disabled && tgt.getAttribute('aria-disabled') !== 'true') { tgt.click(); return true; } } } return false; })()",
     "escape": "(() => { if (document.querySelector('.cdk-overlay-backdrop, .cdk-overlay-pane [role=\"menu\"]')) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', keyCode: 27, bubbles: true})); })()",
@@ -120,8 +160,8 @@ _JS_SNIPPETS = {
     "fetch_b64": "(async () => { try { const u = __URL__, r = await fetch(u, u.startsWith('blob:') ? {} : {credentials: 'include'}); if (!r.ok) return ''; const blob = await r.blob(); return await new Promise(res => { const fr = new FileReader(); fr.onloadend = () => res(typeof fr.result === 'string' ? fr.result : ''); fr.onerror = () => res(''); fr.readAsDataURL(blob); }); } catch (_e) { return ''; } })()",
     "canvas_b64": "(() => { try { const u = __URL__, im = Array.from(document.querySelectorAll('model-response img')).find(x => (x.currentSrc || x.src || '') === u); if (!im || !im.naturalWidth || !im.naturalHeight) return ''; const c = document.createElement('canvas'); c.width = im.naturalWidth; c.height = im.naturalHeight; c.getContext('2d').drawImage(im, 0, 0); return c.toDataURL('image/png'); } catch (_e) { return ''; } })()",
     "img_rect": "(() => { const u = __URL__, im = Array.from(document.querySelectorAll('model-response img')).find(x => (x.currentSrc || x.src || '') === u); if (!im) return null; im.scrollIntoView({block: 'center', inline: 'center'}); const r = im.getBoundingClientRect(); return (!r || r.width < 10 || r.height < 10) ? null : {x: Math.max(0, r.x), y: Math.max(0, r.y), width: r.width, height: r.height}; })()",
-    "preflight_tab": "(() => { const href = String(location.href || ''), host = String(location.hostname || '').toLowerCase(), path = String(location.pathname || '').toLowerCase(), rs = String(document.readyState || ''), box = document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"], textarea'); let boxInteractable = false; if (box) { const r = box.getBoundingClientRect(), st = getComputedStyle(box), dis = Boolean(box.disabled || box.getAttribute('aria-disabled') === 'true' || box.getAttribute('contenteditable') === 'false'); boxInteractable = r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && !dis; } const hasAuthGate = Boolean(document.querySelector('input[type=\"password\"], iframe[src*=\"recaptcha\"], iframe[src*=\"turnstile\"], .g-recaptcha, #captcha-form')); const signinVis = Array.from(document.querySelectorAll('a[href*=\"accounts.google.com\"], button, a')).some(el => { const t = (el.innerText || '').trim().toLowerCase(), r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (t === 'sign in' || t === '\\u767b\\u5f55'); }); return { href, url: href, host, path, readyState: rs, boxInteractable, hasBox: Boolean(box), hasAuthGate, signinVis }; })()",
-    "thinking_health": "(() => { const href = String(location.href || ''), low = href.toLowerCase(); let auth = ''; if (low.includes('sorry/index') || /\\/sorry(?:\\/|$|[?#])/.test(low)) auth = 'sorry:' + href; else if (low.includes('accounts.google.com') || low.includes('/servicelogin') || low.includes('/signin')) auth = 'redirect:' + href; else if (document.querySelector('input[type=\"password\"], iframe[src*=\"recaptcha\"], iframe[src*=\"turnstile\"], .g-recaptcha, #captcha-form')) auth = 'auth_gate:' + href; let banner = ''; const phrases = ['network error', 'something went wrong', 'disconnected', 'unusual traffic', \"you're offline\", 'connection lost']; for (const el of document.querySelectorAll('[role=\"alert\"], .error-message, snack-bar-container, simple-snack-bar, .mat-mdc-snack-bar-label, [data-test-id*=\"error\" i], [aria-live=\"assertive\"]')) { const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 1, height: 1}; const txt = (el.innerText || el.textContent || '').trim(), tlow = txt.toLowerCase(); if (r.width > 0 && txt.length > 0 && txt.length < 320 && phrases.some(p => tlow.includes(p))) { banner = txt.slice(0, 200); break; } } return {href, auth, banner}; })()",
+    "preflight_tab": "(() => { const href = String(location.href || ''), host = String(location.hostname || '').toLowerCase(), path = String(location.pathname || '').toLowerCase(), rs = String(document.readyState || ''), box = document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"], textarea'); let boxInteractable = false; if (box) { const r = box.getBoundingClientRect(), st = getComputedStyle(box), dis = Boolean(box.disabled || box.getAttribute('aria-disabled') === 'true' || box.getAttribute('contenteditable') === 'false'); boxInteractable = r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && !dis; } const hasAuthGate = Boolean(document.querySelector('input[type=\"password\"], iframe[src*=\"recaptcha\"], iframe[src*=\"turnstile\"], .g-recaptcha, #captcha-form')); const signinVis = Array.from(document.querySelectorAll('a[href*=\"accounts.google.com\"], button, a')).some(el => { const t = (el.innerText || '').trim().toLowerCase(), r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (t === 'sign in' || t === '\\u767b\\u5f55'); }); const errEl = document.querySelector('#main-frame-error, .error-code'); const bodyText = href.toLowerCase().startsWith('chrome-error://') ? String((document.body && (document.body.innerText || document.body.textContent)) || '').slice(0, 600) : (errEl ? String(errEl.innerText || errEl.textContent || '').slice(0, 600) : ''); return { href, url: href, host, path, readyState: rs, boxInteractable, hasBox: Boolean(box), hasAuthGate, signinVis, bodyText }; })()",
+    "thinking_health": "(() => { const href = String(location.href || ''), low = href.toLowerCase(); let auth = ''; if (low.includes('sorry/index') || /\\/sorry(?:\\/|$|[?#])/.test(low)) auth = 'sorry:' + href; else if (low.includes('accounts.google.com') || low.includes('/servicelogin') || low.includes('/signin')) auth = 'redirect:' + href; else if (document.querySelector('input[type=\"password\"], iframe[src*=\"recaptcha\"], iframe[src*=\"turnstile\"], .g-recaptcha, #captcha-form')) auth = 'auth_gate:' + href; let banner = ''; const phrases = ['network error', 'something went wrong', 'disconnected', 'unusual traffic', \"you're offline\", 'connection lost']; for (const el of document.querySelectorAll('[role=\"alert\"], .error-message, snack-bar-container, simple-snack-bar, .mat-mdc-snack-bar-label, [data-test-id*=\"error\" i], [aria-live=\"assertive\"]')) { const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 1, height: 1}; const txt = (el.innerText || el.textContent || '').trim(), tlow = txt.toLowerCase(); if (r.width > 0 && txt.length > 0 && txt.length < 320 && phrases.some(p => tlow.includes(p))) { banner = txt.slice(0, 200); break; } } const bodyText = low.startsWith('chrome-error://') ? String((document.body && (document.body.innerText || document.body.textContent)) || '').slice(0, 600) : ''; return {href, auth, banner, bodyText}; })()",
 }
 
 _JS_THINKING_CORE = r"""
@@ -419,6 +459,17 @@ def classify_thinking_dom_health(*, href: str = "", dom_health: Any = None, bann
     auth_raw = str(dh.get("auth") or "").strip() if isinstance(dh.get("auth"), str) else ""
     has_auth_gate = bool(dh.get("authGate")) if isinstance(dh.get("authGate"), bool) else False
     raw_banner = str(dh.get("banner") if isinstance(dh.get("banner"), str) and dh.get("banner") else banner_text or "").strip()
+    raw_body = str(dh.get("bodyText") or dh.get("body_text") or dh.get("errorText") or "").strip()
+    if net_err := _detect_chrome_network_error(url=eff_href, body_text=raw_body or raw_banner, err_text=auth_raw):
+        return {
+            "status": "chrome_network_error",
+            "auth_error": False,
+            "trip_breaker": True,
+            "circuit_open": True,
+            "ttl_s": DEFAULT_CHROME_NETWORK_BREAKER_TTL_S,
+            "reason": f"chrome_network_error:{net_err}",
+            "detail": (eff_href or raw_body or raw_banner or net_err)[:240],
+        }
     banner_low = raw_banner.lower()
     if "sorry/index" in href_low or bool(re.search(r"/sorry(?:/|$|[?#])", href_low)) or auth_raw.startswith("sorry:"):
         return {"status": "auth_error", "auth_error": True, "trip_breaker": True, "reason": "google_sorry_captcha", "detail": f"sorry_redirect:{eff_href[:240]}"}
@@ -902,19 +953,30 @@ def read_web_circuit_breaker(bridge_root: Optional[Union[str, Path]] = None, *, 
     raw = _read_json_safe(path)
     if not raw or not bool(raw.get("open", True)):
         return {"open": False, "reason": "", "detail": "", "remaining_s": 0.0, "tripped_at": 0.0, "expires_at_ts": 0.0, "until_ts": 0.0, "path": str(path)}
-    exp_ts = float(raw.get("expires_at_ts") or raw.get("until_ts") or raw.get("cooldown_until_ts") or 0.0)
+    try:
+        exp_ts = float(raw.get("expires_at_ts") or raw.get("until_ts") or raw.get("cooldown_until_ts") or 0.0)
+    except (TypeError, ValueError):
+        exp_ts = 0.0
+    try:
+        tripped_at = float(raw.get("tripped_at") or 0.0)
+    except (TypeError, ValueError):
+        tripped_at = 0.0
     rem = max(0.0, exp_ts - cur) if math.isfinite(exp_ts) else 0.0
     if rem <= 0.0:
-        return {"open": False, "reason": str(raw.get("reason") or ""), "detail": str(raw.get("detail") or ""), "remaining_s": 0.0, "tripped_at": float(raw.get("tripped_at") or 0.0), "expires_at_ts": exp_ts, "until_ts": exp_ts, "expired": True, "path": str(path)}
+        return {"open": False, "reason": str(raw.get("reason") or ""), "detail": str(raw.get("detail") or ""), "remaining_s": 0.0, "tripped_at": tripped_at, "expires_at_ts": exp_ts, "until_ts": exp_ts, "expired": True, "path": str(path)}
+    try:
+        ttl_val = float(raw.get("ttl_s") or rem)
+    except (TypeError, ValueError):
+        ttl_val = rem
     return {
         "open": True,
         "reason": str(raw.get("reason") or "web_circuit_open"),
         "detail": str(raw.get("detail") or ""),
         "remaining_s": round(rem, 3),
-        "tripped_at": float(raw.get("tripped_at") or 0.0),
+        "tripped_at": tripped_at,
         "expires_at_ts": exp_ts,
         "until_ts": exp_ts,
-        "ttl_s": float(raw.get("ttl_s") or rem),
+        "ttl_s": ttl_val,
         "path": str(path),
     }
 
@@ -924,10 +986,25 @@ def trip_web_circuit_breaker(bridge_root: Optional[Union[str, Path]] = None, rea
     cur = time.time() if now is None else float(now)
     eff_ttl = max(1.0, float(ttl_s))
     exp_ts = cur + eff_ttl
+    eff_reason = str(reason or "web_circuit_open")
+    eff_detail = str(detail or "")[:500]
+    existing = read_web_circuit_breaker(bridge_root, now=cur)
+    if existing.get("open"):
+        try:
+            ex_exp = float(existing.get("expires_at_ts") or 0.0)
+        except (TypeError, ValueError):
+            ex_exp = 0.0
+        if math.isfinite(ex_exp) and ex_exp > exp_ts:
+            exp_ts = ex_exp
+            eff_ttl = max(eff_ttl, round(ex_exp - cur, 3))
+            if ex_reason := str(existing.get("reason") or ""):
+                eff_reason = ex_reason
+            if ex_detail := str(existing.get("detail") or ""):
+                eff_detail = ex_detail[:500]
     payload = {
         "open": True,
-        "reason": str(reason or "web_circuit_open"),
-        "detail": str(detail or "")[:500],
+        "reason": eff_reason,
+        "detail": eff_detail,
         "ttl_s": eff_ttl,
         "tripped_at": cur,
         "tripped_at_iso": _bridge_util._utc_now_iso(),
@@ -945,15 +1022,24 @@ def clear_web_circuit_breaker(bridge_root: Optional[Union[str, Path]] = None) ->
         path.unlink()
     return existed
 
+def check_web_circuit_breaker(bridge_root: Optional[Union[str, Path]] = None, *, now: Optional[float] = None) -> Dict[str, Any]:
+    """Check persistent Web Gemini circuit breaker state (<bridge_root>/00_STATE/web_circuit_breaker.json)."""
+    return read_web_circuit_breaker(bridge_root, now=now)
+
 def _is_sorry_or_429_or_captcha(text: Any) -> bool:
     return bool(_SORRY_OR_429_OR_CAPTCHA_RE.search(str(text or "")))
 
 def _preflight_web_circuit_and_proxy(*, bridge_root: Optional[Union[str, Path]] = None, cdp_port: Optional[int] = None, check_proxy: bool = True) -> None:
-    brk = read_web_circuit_breaker(bridge_root)
+    brk = check_web_circuit_breaker(bridge_root)
     if brk.get("open"):
         rsn = str(brk.get("reason") or "web_circuit_open")
         rem = float(brk.get("remaining_s") or 0.0)
-        rem_hint = "Restart Chrome with the active residential proxy port or fail over eligible <=6K tasks to local :11435." if "proxy_split_brain" in rsn else "Wait for cooldown or solve verification in Chrome, then run `agy-bridge browser status`; eligible <=6K tasks can fail over to local :11435."
+        if "proxy_split_brain" in rsn:
+            rem_hint = "Restart Chrome with the active residential proxy port or fail over eligible <=6K tasks to local :11435."
+        elif "chrome_network_error" in rsn:
+            rem_hint = "Check residential proxy/network connectivity, then run `agy-bridge browser status`; eligible <=6K tasks can fail over to local :11435."
+        else:
+            rem_hint = "Wait for cooldown or solve verification in Chrome, then run `agy-bridge browser status`; eligible <=6K tasks can fail over to local :11435."
         raise WebRelayCircuitOpenError(f"Web Gemini circuit breaker is open ({rsn}, {rem:.0f}s remaining). {rem_hint}", reason=rsn, remaining_s=rem, remediation=rem_hint)
     if check_proxy:
         audit = audit_chrome_proxy_split_brain(cdp_port=cdp_port)
@@ -1043,6 +1129,24 @@ def _pw_read_text(loc):
 def _check_auth_or_captcha(page, *, bridge_root: Optional[Union[str, Path]] = None, trip_breaker: bool = True):
     url = raw_url if isinstance(raw_url := getattr(page, "url", None), str) else ""
     url_low = url.lower()
+    net_err = _detect_chrome_network_error(url=url)
+    has_editor = any(_pw_is_visible(page.locator(s).first, 150) for s in _EDITOR_SELECTORS[:2])
+    if net_err or not has_editor:
+        err_body = _pw_read_text(page.locator("#main-frame-error, .error-code").first)
+        if not err_body and url_low.startswith("chrome-error://"):
+            err_body = _pw_read_text(page.locator("body").first)[:1500]
+        if enriched := _detect_chrome_network_error(url=url, body_text=err_body):
+            net_err = enriched
+    if net_err:
+        reason = f"chrome_network_error:{net_err}"
+        if trip_breaker:
+            with contextlib.suppress(Exception):
+                trip_web_circuit_breaker(bridge_root, reason=reason, ttl_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, detail=(url or net_err)[:240])
+        raise WebRelayCircuitOpenError(
+            f"Web Gemini circuit tripped ({reason}). Chrome network/proxy error detected.",
+            reason=reason,
+            remaining_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S,
+        )
     if any(t in url_low for t in ("accounts.google.com", "/servicelogin", "/signin", "sorry/index")):
         if trip_breaker and ("sorry/index" in url_low or "/sorry" in url_low):
             with contextlib.suppress(Exception):
@@ -1054,7 +1158,7 @@ def _check_auth_or_captcha(page, *, bridge_root: Optional[Union[str, Path]] = No
                 with contextlib.suppress(Exception):
                     trip_web_circuit_breaker(bridge_root, reason="google_sorry_captcha", ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=f"selector:{s}")
             return f"auth_or_captcha_selector:{s}"
-    if not any(_pw_is_visible(page.locator(s).first, 300) for s in _EDITOR_SELECTORS[:2]):
+    if not has_editor:
         for s in ('a[href*="accounts.google.com"]', 'button:has-text("Sign in")', 'a:has-text("Sign in")', 'button:has-text("登录")', 'a:has-text("登录")'):
             if _pw_is_visible(page.locator(s).first, 300):
                 return f"signin_button_visible:{s}"
@@ -1080,10 +1184,29 @@ def preflight_cdp_tab(probe_target: Any, *, budget_s: float = DEFAULT_TAB_PREFLI
     try:
         raw = _eval_preflight()
     except Exception as exc:
+        if net_err := _detect_chrome_network_error(err_text=str(exc)):
+            reason = f"chrome_network_error:{net_err}"
+            with contextlib.suppress(Exception):
+                trip_web_circuit_breaker(bridge_root, reason=reason, ttl_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, detail=f"preflight_exc:{str(exc)[:220]}")
+            raise WebRelayCircuitOpenError(
+                f"Web Gemini circuit tripped ({reason}). Chrome network/proxy error during tab preflight.",
+                reason=reason,
+                remaining_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S,
+            ) from exc
         return {"ok": False, "action": "rotate", "reason": f"preflight_eval_error:{exc}", "url": "", "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3)}
     if not isinstance(raw, dict):
         return {"ok": False, "action": "rotate", "reason": "preflight_invalid_probe_result", "url": "", "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3)}
     href = str(raw.get("href") or raw.get("url") or "").strip()
+    body_text = str(raw.get("bodyText") or raw.get("body_text") or raw.get("errorText") or "").strip()
+    if net_err := _detect_chrome_network_error(url=href, body_text=body_text):
+        reason = f"chrome_network_error:{net_err}"
+        with contextlib.suppress(Exception):
+            trip_web_circuit_breaker(bridge_root, reason=reason, ttl_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, detail=f"preflight:{(href or net_err)[:240]}")
+        raise WebRelayCircuitOpenError(
+            f"Web Gemini circuit tripped ({reason}). Chrome network/proxy error detected during tab preflight.",
+            reason=reason,
+            remaining_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S,
+        )
     href_low = href.lower()
     host = str(raw.get("host") or "").strip().lower()
     path = str(raw.get("path") or "").strip().lower()
@@ -1112,7 +1235,7 @@ def _probe_cdp_gemini_login(cdp_url):
             page = (browser.contexts[0] if browser.contexts else browser.new_context()).new_page()
             try:
                 page.goto(DEFAULT_GEMINI_URL, wait_until="domcontentloaded", timeout=15000)
-                if ar := _check_auth_or_captcha(page):
+                if ar := _check_auth_or_captcha(page, trip_breaker=False):
                     return False, True, True, ar
                 for s in _EDITOR_SELECTORS:
                     with contextlib.suppress(Exception):
@@ -1570,8 +1693,9 @@ class _BaseTransport:
 
 class _PlaywrightTransport(_BaseTransport):
     is_playwright = True
-    def __init__(self, page):
+    def __init__(self, page, *, bridge_root: Optional[Union[str, Path]] = None):
         self.page = page
+        self.bridge_root = bridge_root
     def eval_js(self, expr, arg=None, timeout_s=30.0):
         return self.page.evaluate(expr) if arg is None else self.page.evaluate(expr, arg)
     def reload(self, *, ignore_cache: bool = False) -> None:
@@ -1585,7 +1709,7 @@ class _PlaywrightTransport(_BaseTransport):
         with contextlib.suppress(Exception):
             self.page.keyboard.press("Escape")
     def check_auth(self):
-        return _check_auth_or_captcha(self.page) or ""
+        return _check_auth_or_captcha(self.page, bridge_root=self.bridge_root) or ""
     read_mode_label = staticmethod(_pw_read_text)
     def open_mode_menu(self, sw):
         with contextlib.suppress(Exception):
@@ -1903,6 +2027,12 @@ class GeminiRelayDriver:
     def preflight_tab(self, *, budget_s: float = DEFAULT_TAB_PREFLIGHT_BUDGET_S, bridge_root: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
         return preflight_cdp_tab(self.t, budget_s=budget_s, bridge_root=bridge_root)
 
+    @staticmethod
+    def _normalize_auth_error(auth: str) -> str:
+        if net_err := _detect_chrome_network_error(err_text=auth):
+            return f"chrome_network_error:{net_err}"
+        return auth
+
     def wait_ready(self, max_wait=35.0, *, timeout_s: Optional[float] = None, ready_timeout_s: Optional[float] = None, on_respawn_tab: Optional[Any] = None):
         eff_max_wait = float(max_wait)
         short_override = False
@@ -1930,8 +2060,13 @@ class GeminiRelayDriver:
             last_progress_at = time.monotonic()
             while time.monotonic() < deadline_ts:
                 if auth := self.t.check_auth():
-                    return False, auth
-                if (st := self.t.eval_js(_JS_SNIPPETS["ready_state"])) is True or (isinstance(st, dict) and st.get("boxVis") and st.get("modeVis")):
+                    return False, self._normalize_auth_error(auth)
+                st = self.t.eval_js(_JS_SNIPPETS["ready_state"])
+                if isinstance(st, dict):
+                    st_net = _detect_chrome_network_error(url=st.get("href"), body_text=st.get("errorText") or st.get("bodyText"))
+                    if st.get("chromeError") or st_net:
+                        return False, f"chrome_network_error:{st_net or str(st.get('href') or 'chrome-error://')[:160]}"
+                if st is True or (isinstance(st, dict) and st.get("boxVis") and st.get("modeVis")):
                     return True, ""
                 if isinstance(st, dict) and st.get("boxVis"):
                     if (time.monotonic() - (box_seen_at := box_seen_at or time.monotonic())) >= box_dwell_s:
@@ -1957,8 +2092,10 @@ class GeminiRelayDriver:
         if (early := _poll_until(started + eff_max_wait, allow_stall_reload=True, allow_respawn=True)) is not None:
             return early
         if auth := self.t.check_auth():
-            return False, auth
+            return False, self._normalize_auth_error(auth)
         d = self.t.eval_js(_JS_SNIPPETS["ready_diag"])
+        if isinstance(d, dict) and (net_err := _detect_chrome_network_error(url=d.get("url") or d.get("href"), body_text=d.get("errorText") or d.get("bodyText"))):
+            return False, f"chrome_network_error:{net_err}"
         if isinstance(d, dict) and d.get("signinVis"):
             return False, "signin_required"
         base_to = float(timeout_s) if timeout_s is not None else eff_max_wait
@@ -1972,8 +2109,10 @@ class GeminiRelayDriver:
             if (retry_res := _poll_until(reload_dl, allow_stall_reload=False, allow_respawn=False)) is not None:
                 return retry_res
             if auth := self.t.check_auth():
-                return False, auth
+                return False, self._normalize_auth_error(auth)
             d = self.t.eval_js(_JS_SNIPPETS["ready_diag"])
+            if isinstance(d, dict) and (net_err := _detect_chrome_network_error(url=d.get("url") or d.get("href"), body_text=d.get("errorText") or d.get("bodyText"))):
+                return False, f"chrome_network_error:{net_err}"
         if callable(on_respawn_tab) and not short_override and respawns == 0 and isinstance(d, dict) and str(d.get("readyState") or "").lower() in ("loading", "interactive") and not d.get("hasBox"):
             respawns += 1
             with contextlib.suppress(Exception):
@@ -1983,8 +2122,10 @@ class GeminiRelayDriver:
             if (retry2 := _poll_until(respawn_dl, allow_stall_reload=False, allow_respawn=False)) is not None:
                 return retry2
             if auth := self.t.check_auth():
-                return False, auth
+                return False, self._normalize_auth_error(auth)
             d = self.t.eval_js(_JS_SNIPPETS["ready_diag"])
+            if isinstance(d, dict) and (net_err := _detect_chrome_network_error(url=d.get("url") or d.get("href"), body_text=d.get("errorText") or d.get("bodyText"))):
+                return False, f"chrome_network_error:{net_err}"
         if isinstance(d, dict):
             if d.get("signinVis"):
                 return False, "signin_required"
@@ -2114,6 +2255,14 @@ class GeminiRelayDriver:
         if not specs:
             return
         if auth := self.t.check_auth():
+            if net_err := _detect_chrome_network_error(err_text=auth):
+                if self.t.is_playwright:
+                    raise WebRelayCircuitOpenError(
+                        f"Web Gemini circuit tripped (chrome_network_error:{net_err}): {auth}",
+                        reason=f"chrome_network_error:{net_err}",
+                        remaining_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S,
+                    )
+                raise RuntimeError(f"chrome_network_error:{net_err}")
             self._raise_err("auth", f"Web Gemini auth redirect before upload ({auth})" if self.t.is_playwright else auth)
         mc, all_exp, settled_cnt, eff_ut, stall_s = False, [str(s["display_name"]) for s in specs], 0, max(5.0, float(upload_timeout)), resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s)
         try:
@@ -2297,8 +2446,8 @@ def _select_gemini_model(page, requested_model, thinking=""):
     _MODEL_SELECT_DIAG_LOCAL.last_diag = diag
     return sel, fb
 
-def _upload_playwright_attachments(page, specs, *, upload_timeout=30.0, debug_upload=False, upload_stall_fast_fail_s=None):
-    GeminiRelayDriver(_PlaywrightTransport(page)).upload_attachments(specs, upload_timeout=upload_timeout, debug_upload=debug_upload, upload_stall_fast_fail_s=upload_stall_fast_fail_s)
+def _upload_playwright_attachments(page, specs, *, upload_timeout=30.0, debug_upload=False, upload_stall_fast_fail_s=None, bridge_root=None):
+    GeminiRelayDriver(_PlaywrightTransport(page, bridge_root=bridge_root)).upload_attachments(specs, upload_timeout=upload_timeout, debug_upload=debug_upload, upload_stall_fast_fail_s=upload_stall_fast_fail_s)
 
 def inject_prompt_paste(page: Any, prompt_text: str, *, editor_selectors: Sequence[str] = DEFAULT_EDITOR_SELECTORS, canary_nonce: Optional[str] = None, chunk_bytes: int = DEFAULT_PASTE_CHUNK_BYTES) -> Dict[str, Any]:
     canary, raw = network_profile.make_eof_canary(canary_nonce), str(prompt_text or "")
@@ -2449,12 +2598,14 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
                             editor = loc
                             break
                     if editor is None:
+                        if pa2 := _check_auth_or_captcha(page, bridge_root=bridge_root):
+                            raise WebRelayAuthError(f"Web Gemini login/CAPTCHA gate detected ({pa2}).")
                         raise WebRelayError(f"Could not locate Gemini prompt input on {target_url} after tab rotation for task {task_id}")
                 _MODEL_SELECT_DIAG_LOCAL.last_diag = {}
                 selected_model, fallback_used = _select_gemini_model(page, model, thinking=thinking)
                 cdp_model_diag = dict(getattr(_MODEL_SELECT_DIAG_LOCAL, "last_diag", None) or {})
                 if specs:
-                    _upload_playwright_attachments(page, specs, upload_timeout=upload_timeout, debug_upload=debug_upload, **({"upload_stall_fast_fail_s": upload_stall_fast_fail_s} if upload_stall_fast_fail_s is not None else {}))
+                    _upload_playwright_attachments(page, specs, upload_timeout=upload_timeout, debug_upload=debug_upload, bridge_root=bridge_root, **({"upload_stall_fast_fail_s": upload_stall_fast_fail_s} if upload_stall_fast_fail_s is not None else {}))
                 _insert_prompt_fast(page, editor, _EDITOR_SELECTORS, prompt_text)
                 initial_count = _count_response_elements(page, _RESPONSE_SELECTORS)
                 _pw_click_send(page)
@@ -2487,21 +2638,27 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
                     spin_act = _has_spinner_visible(page)
                     page_href = pg_u if isinstance(pg_u := getattr(page, "url", None), str) else ""
                     probed_health = False
+                    dom_health = None
                     if health_mon.should_probe(eff_now):
                         probed_health = True
                         health_mon.record_probe(eff_now)
-                        dom_health = None
                         with contextlib.suppress(Exception):
                             raw_h = page.evaluate(_JS_SNIPPETS["thinking_health"])
                             if isinstance(raw_h, Mapping):
                                 dom_health = raw_h
-                        if (h_issue := classify_thinking_dom_health(href=page_href, dom_health=dom_health)) is not None:
-                            if h_issue.get("trip_breaker"):
-                                with contextlib.suppress(Exception):
-                                    trip_web_circuit_breaker(bridge_root, reason=str(h_issue.get("reason") or "google_sorry_captcha"), ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=str(h_issue.get("detail") or "")[:240])
-                            if h_issue.get("auth_error"):
-                                raise WebRelayAuthError(f"Web Gemini {h_issue['reason']} during thinking/streaming ({task_id}): {h_issue['detail']}")
-                            raise WebRelayError(f"Web Gemini {h_issue['reason']} during thinking/streaming ({task_id}): {h_issue['detail']}")
+                    if (h_issue := classify_thinking_dom_health(href=page_href, dom_health=dom_health)) is not None:
+                        if h_issue.get("trip_breaker"):
+                            with contextlib.suppress(Exception):
+                                trip_web_circuit_breaker(bridge_root, reason=str(h_issue.get("reason") or "google_sorry_captcha"), ttl_s=float(h_issue.get("ttl_s") or WEB_CIRCUIT_BREAKER_TTL_S), detail=str(h_issue.get("detail") or "")[:240])
+                        if h_issue.get("circuit_open"):
+                            raise WebRelayCircuitOpenError(
+                                f"Web Gemini {h_issue['reason']} during thinking/streaming ({task_id}): {h_issue['detail']}",
+                                reason=str(h_issue["reason"]),
+                                remaining_s=float(h_issue.get("ttl_s") or DEFAULT_CHROME_NETWORK_BREAKER_TTL_S),
+                            )
+                        if h_issue.get("auth_error"):
+                            raise WebRelayAuthError(f"Web Gemini {h_issue['reason']} during thinking/streaming ({task_id}): {h_issue['detail']}")
+                        raise WebRelayError(f"Web Gemini {h_issue['reason']} during thinking/streaming ({task_id}): {h_issue['detail']}")
                     snap = tracker.update(text=cur_md, response_count=(initial_count + 1 if cur_md and obs_cnt <= initial_count else obs_cnt), stop_visible=stop_act, has_spinner=spin_act, now=eff_now, href_or_path=page_href)
                     last_md = snap.normalized_text if snap.normalized_text else ("" if not cur_md else last_md)
                     if snap.settled:
@@ -2536,6 +2693,20 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
                 if is_upstream_soft_error_text(last_md):
                     raise WebRelayError(f"Upstream Gemini soft error via cdp ({task_id}): {last_md[:200]}")
                 return _finalize_relay_meta({"result_md": last_md, "selected_model": selected_model, "fallback_used": fallback_used, "latency_s": round(max(0.0, time.monotonic() - started_at), 3), "raw_chars": len(prompt_text) + attach_chars, "result_chars": len(last_md), "gemini_account_prefix": route["account_prefix"], "gemini_url": target_url, "browser_reused": browser_reused}, cdp_model_diag, target_url)
+            except WebRelayCircuitOpenError:
+                raise
+            except Exception as exc:
+                cur_u = raw_u if isinstance(raw_u := getattr(page, "url", None), str) else ""
+                if net_err := _detect_chrome_network_error(url=cur_u, err_text=str(exc)):
+                    reason = f"chrome_network_error:{net_err}"
+                    with contextlib.suppress(Exception):
+                        trip_web_circuit_breaker(bridge_root, reason=reason, ttl_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, detail=str(exc)[:240])
+                    raise WebRelayCircuitOpenError(
+                        f"Web Gemini circuit tripped ({reason}): {exc}",
+                        reason=reason,
+                        remaining_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S,
+                    ) from exc
+                raise
             finally:
                 with contextlib.suppress(Exception):
                     page.close()
@@ -2734,7 +2905,7 @@ def _build_browser_harness_relay_script(*, task_id: str, task_text: str, snapsho
         ("DEBUG_UPLOAD", repr(bool(debug_upload))), ("SLOT_ID", str(int(max(0, int(slot_id))))), ("CHUNK_SIZE", str(HARNESS_PASTE_CHUNK_CHARS)), ("RESULT_PREFIX", "'AGY_RELAY_RESULT_JSON:'"),
         ("RESULT_FILE_PREFIX", "'AGY_RELAY_RESULT_FILE:'"), ("AGY_DOM_JS_SRC", "''"), ("_REPO_DIR", json.dumps(_THIS_DIR)), ("_CHAT_URL_PATH_RE", "re.compile(r'/app/[A-Za-z0-9_-]{6,}')"),
     ] + _shared_js_const_pairs(js_mode=False)
-    header = "\n".join(["import json, os, re, sys, time", "from dataclasses import dataclass", "from pathlib import Path", "from typing import Any, Dict, Optional", stream_settle_py_src] + [f"{k} = {v}" for k, v in scalars] + ["if _REPO_DIR not in sys.path:\n    sys.path.insert(0, _REPO_DIR)", "from web_relay import BLOCKED_TELEMETRY_URL_PATTERNS, GeminiRelayDriver, ThinkingHealthMonitor, WEB_CIRCUIT_BREAKER_TTL_S, _DOM_HEALTH_BANNER_PHRASES, _HarnessTransport, _JS_SNIPPETS, _extract_account_index, acquire_warm_tab, classify_thinking_dom_health, collect_dead_bridge_orphan_tabs, is_upstream_soft_error_text, mark_warm_tab_in_use, preflight_cdp_tab, register_warm_tab, resolve_stream_watchdog_budgets, resolve_warm_tabs_max, should_retry_unsubmitted_blank, trip_web_circuit_breaker, unmark_warm_tab_in_use"])
+    header = "\n".join(["import json, os, re, sys, time", "from dataclasses import dataclass", "from pathlib import Path", "from typing import Any, Dict, Optional", stream_settle_py_src] + [f"{k} = {v}" for k, v in scalars] + ["if _REPO_DIR not in sys.path:\n    sys.path.insert(0, _REPO_DIR)", "from web_relay import BLOCKED_TELEMETRY_URL_PATTERNS, DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, GeminiRelayDriver, ThinkingHealthMonitor, WEB_CIRCUIT_BREAKER_TTL_S, WebRelayCircuitOpenError, _DOM_HEALTH_BANNER_PHRASES, _HarnessTransport, _JS_SNIPPETS, _detect_chrome_network_error, _extract_account_index, acquire_warm_tab, classify_thinking_dom_health, collect_dead_bridge_orphan_tabs, is_upstream_soft_error_text, mark_warm_tab_in_use, preflight_cdp_tab, register_warm_tab, resolve_stream_watchdog_budgets, resolve_warm_tabs_max, should_retry_unsubmitted_blank, trip_web_circuit_breaker, unmark_warm_tab_in_use"])
     body = r"""
 _REQ_FILE = (os.environ.get("AGY_RELAY_REQ_FILE") or "").strip()
 if _REQ_FILE and (os.environ.get("AGY_RELAY_IPC_MODE") or "file").strip().lower() != "stdio" and os.path.isfile(_REQ_FILE):
@@ -2883,7 +3054,15 @@ __TAB_OPEN_BLOCK__
         ok_ready, reason = True, ""
     if _preflight_aborted:
         pass
-    elif not ok_ready: _emit({"ok": False, "auth_error": any(k in reason for k in ("redirect:", "auth_gate:", "signin_required")), "upload_error": False, "error": reason})
+    elif not ok_ready:
+        if _net_err := _detect_chrome_network_error(err_text=reason):
+            _cb_reason = f"chrome_network_error:{_net_err}"
+            try: trip_web_circuit_breaker(BRIDGE_ROOT, reason=_cb_reason, ttl_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, detail=str(reason)[:240])
+            except Exception as _cb_e: _ = _cb_e
+            _err_out = str(reason) if "chrome_network_error" in str(reason) else f"{_cb_reason}: {reason}"
+            _emit({"ok": False, "auth_error": False, "circuit_open": True, "circuit_reason": _cb_reason, "circuit_ttl_s": DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, "ttl_s": DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, "upload_error": False, "error": _err_out})
+        else:
+            _emit({"ok": False, "auth_error": any(k in reason for k in ("redirect:", "auth_gate:", "signin_required")), "upload_error": False, "error": reason})
     else:
         if AGY_DOM_JS_SRC:
             try: _driver().t._install_agy_dom_chunked(AGY_DOM_JS_SRC)
@@ -2896,7 +3075,16 @@ __TAB_OPEN_BLOCK__
                     last_err = f"{last_err} [cascade_budget_exhausted: remaining={rem_budget:.1f}s < 90.0s, elapsed={time.monotonic() - started:.1f}s/{CASCADE_BUDGET_S}s, hops={hop_attempts}]"
                     final_result = None; break
                 _s_goto(target_url); ok_r2, r2 = _wait_ready()
-                if not ok_r2: _emit({"ok": False, "auth_error": any(k in r2 for k in ("redirect:", "auth_gate:", "signin_required")), "upload_error": False, "error": r2}); final_result = None; break
+                if not ok_r2:
+                    if _net_err2 := _detect_chrome_network_error(err_text=r2):
+                        _cb_r2 = f"chrome_network_error:{_net_err2}"
+                        try: trip_web_circuit_breaker(BRIDGE_ROOT, reason=_cb_r2, ttl_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, detail=str(r2)[:240])
+                        except Exception as _cb_e2: _ = _cb_e2
+                        _err_out2 = str(r2) if "chrome_network_error" in str(r2) else f"{_cb_r2}: {r2}"
+                        _emit({"ok": False, "auth_error": False, "circuit_open": True, "circuit_reason": _cb_r2, "circuit_ttl_s": DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, "ttl_s": DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, "upload_error": False, "error": _err_out2})
+                    else:
+                        _emit({"ok": False, "auth_error": any(k in r2 for k in ("redirect:", "auth_gate:", "signin_required")), "upload_error": False, "error": r2})
+                    final_result = None; break
                 if AGY_DOM_JS_SRC:
                     try: _driver().t._install_agy_dom_chunked(AGY_DOM_JS_SRC)
                     except Exception: pass
@@ -2937,7 +3125,7 @@ __TAB_OPEN_BLOCK__
             while True:
                 now = time.monotonic(); eff_now = now + v_off
                 if _force_legacy_grace and now >= base_deadline and (grace_cap_s <= 0 or now >= hard_deadline or not GeminiRelayDriver.should_extend_grace(tracker, eff_now, STREAM_IDLE_S)): break
-                probe_expr = ("(() => {const settleMod = (" + STREAM_SETTLE_JS_FN + ")(), domMod = (" + STOP_DOM_JS_FN + ")(), findTurnFn = (" + FIND_ACTIVE_TURN_JS_FN + "), nodes = document.querySelectorAll('model-response'), stopActive = Boolean(domMod.isStopActive());const activeTurn = findTurnFn({selectors: ['model-response']}), hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== 'no_baseline'), latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > " + str(initial_count) + " ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1, effCount = latest ? Math.max(nodes.length, " + str(initial_count) + " + 1) : nodes.length;const _spinScope = latest || document.querySelector('chat-window, .conversation-container, infinite-scroller, main') || document, hasSpinner = Array.from(_spinScope.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator')).some(sp => { if (sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role=\"navigation\"], [role=\"banner\"], .sidenav-with-history-container')) return false; const r = sp.getBoundingClientRect(), s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });const _errP = " + json.dumps(SOFT_ERROR_PHRASES) + ", _alertP = " + json.dumps(ALERT_ERROR_PHRASES) + ", _healthP = " + json.dumps(list(_DOM_HEALTH_BANNER_PHRASES)) + ";let err = false, banner = '', sig = '', len = 0, thoughtsLen = 0, imgCnt = 0, svgCnt = 0, unclosedFence = false;if (latest) { const cleanText = settleMod.extractCleanResponseText(latest); len = cleanText.length; thoughtsLen = Array.from(latest.querySelectorAll('model-thoughts, .thoughts-container')).reduce((acc, el) => acc + ((el.innerText || el.textContent || '').trim().length), 0); unclosedFence = settleMod.hasUnclosedCodeFence(cleanText); imgCnt = Array.from(latest.querySelectorAll('img')).filter(im => { const r = im.getBoundingClientRect(); return (im.naturalWidth || r.width || 0) >= 150 && (im.naturalHeight || r.height || 0) >= 100; }).length; svgCnt = Array.from(latest.querySelectorAll('svg[viewBox]')).filter(sv => !sv.closest('button, mat-icon, model-thoughts, .thoughts-container')).length; sig = len + ':' + imgCnt + ':' + svgCnt + ':' + cleanText.slice(-80); const _tc = (latest.textContent || ''), rawT = _tc.length < 600 ? _tc.trim() : '', _isSoft = (s) => s.length > 0 && s.length < 280 && _errP.some(p => s.includes(p)); if (_isSoft(cleanText.trim().toLowerCase()) || _isSoft(rawT.toLowerCase())) err = true; }for (const a of document.querySelectorAll('[role=\"alert\"], .error-message, snack-bar-container, simple-snack-bar, .mat-mdc-snack-bar-label, [data-test-id*=\"error\" i], [aria-live=\"assertive\"]')) { const r = a.getBoundingClientRect ? a.getBoundingClientRect() : {width: 1, height: 1}, rawAt = (a.innerText || a.textContent || '').trim(), at = rawAt.toLowerCase(); if (r.width > 0 && at.length > 0 && at.length < 320) { if (!banner && _healthP.some(p => at.includes(p))) banner = rawAt.slice(0, 200); if (at.length < 280 && _alertP.some(p => at.includes(p))) err = true; } }const authGate = Boolean(document.querySelector('input[type=\"password\"], iframe[src*=\"recaptcha\"], iframe[src*=\"turnstile\"], .g-recaptcha, #captcha-form'));return {count: effCount, activeIdx, stopActive, hasSpinner, err, len, thoughtsLen, imgCnt, svgCnt, sig, unclosedFence, authGate, banner, href: (location.href || '')};})()")
+                probe_expr = ("(() => {const settleMod = (" + STREAM_SETTLE_JS_FN + ")(), domMod = (" + STOP_DOM_JS_FN + ")(), findTurnFn = (" + FIND_ACTIVE_TURN_JS_FN + "), nodes = document.querySelectorAll('model-response'), stopActive = Boolean(domMod.isStopActive());const activeTurn = findTurnFn({selectors: ['model-response']}), hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== 'no_baseline'), latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > " + str(initial_count) + " ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1, effCount = latest ? Math.max(nodes.length, " + str(initial_count) + " + 1) : nodes.length;const _spinScope = latest || document.querySelector('chat-window, .conversation-container, infinite-scroller, main') || document, hasSpinner = Array.from(_spinScope.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator')).some(sp => { if (sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role=\"navigation\"], [role=\"banner\"], .sidenav-with-history-container')) return false; const r = sp.getBoundingClientRect(), s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });const _errP = " + json.dumps(SOFT_ERROR_PHRASES) + ", _alertP = " + json.dumps(ALERT_ERROR_PHRASES) + ", _healthP = " + json.dumps(list(_DOM_HEALTH_BANNER_PHRASES)) + ";let err = false, banner = '', sig = '', len = 0, thoughtsLen = 0, imgCnt = 0, svgCnt = 0, unclosedFence = false;if (latest) { const cleanText = settleMod.extractCleanResponseText(latest); len = cleanText.length; thoughtsLen = Array.from(latest.querySelectorAll('model-thoughts, .thoughts-container')).reduce((acc, el) => acc + ((el.innerText || el.textContent || '').trim().length), 0); unclosedFence = settleMod.hasUnclosedCodeFence(cleanText); imgCnt = Array.from(latest.querySelectorAll('img')).filter(im => { const r = im.getBoundingClientRect(); return (im.naturalWidth || r.width || 0) >= 150 && (im.naturalHeight || r.height || 0) >= 100; }).length; svgCnt = Array.from(latest.querySelectorAll('svg[viewBox]')).filter(sv => !sv.closest('button, mat-icon, model-thoughts, .thoughts-container')).length; sig = len + ':' + imgCnt + ':' + svgCnt + ':' + cleanText.slice(-80); const _tc = (latest.textContent || ''), rawT = _tc.length < 600 ? _tc.trim() : '', _isSoft = (s) => s.length > 0 && s.length < 280 && _errP.some(p => s.includes(p)); if (_isSoft(cleanText.trim().toLowerCase()) || _isSoft(rawT.toLowerCase())) err = true; }for (const a of document.querySelectorAll('[role=\"alert\"], .error-message, snack-bar-container, simple-snack-bar, .mat-mdc-snack-bar-label, [data-test-id*=\"error\" i], [aria-live=\"assertive\"]')) { const r = a.getBoundingClientRect ? a.getBoundingClientRect() : {width: 1, height: 1}, rawAt = (a.innerText || a.textContent || '').trim(), at = rawAt.toLowerCase(); if (r.width > 0 && at.length > 0 && at.length < 320) { if (!banner && _healthP.some(p => at.includes(p))) banner = rawAt.slice(0, 200); if (at.length < 280 && _alertP.some(p => at.includes(p))) err = true; } }const authGate = Boolean(document.querySelector('input[type=\"password\"], iframe[src*=\"recaptcha\"], iframe[src*=\"turnstile\"], .g-recaptcha, #captcha-form'));return {count: effCount, activeIdx, stopActive, hasSpinner, err, len, thoughtsLen, imgCnt, svgCnt, sig, unclosedFence, authGate, banner, bodyText: (String(location.href || '').toLowerCase().startsWith('chrome-error://') ? String((document.body && (document.body.innerText || document.body.textContent)) || '').slice(0, 600) : ''), href: (location.href || '')};})()")
                 try: probe = _s_js(probe_expr) or {}; consecutive_eval_timeouts = 0
                 except Exception as _pe:
                     if "timed out" in str(_pe).lower() and "daemon" in str(_pe).lower() and consecutive_eval_timeouts < 2 and time.monotonic() < hard_deadline: consecutive_eval_timeouts += 1; time.sleep(1.0); continue
@@ -2947,7 +3135,7 @@ __TAB_OPEN_BLOCK__
                 if health_mon.should_probe(eff_now):
                     probed_health = True
                     health_mon.record_probe(eff_now)
-                    _dom_h = probe if ("banner" in probe or "authGate" in probe) else None
+                    _dom_h = probe if ("banner" in probe or "authGate" in probe or "bodyText" in probe) else None
                     if _dom_h is None:
                         try:
                             _raw_h = _s_js(_JS_SNIPPETS["thinking_health"])
@@ -2956,14 +3144,14 @@ __TAB_OPEN_BLOCK__
                         except Exception:
                             _dom_h = None
                 else:
-                    _dom_h = probe if (probe.get("banner") or probe.get("authGate")) else None
+                    _dom_h = probe if (probe.get("banner") or probe.get("authGate") or probe.get("bodyText")) else None
                 if (_h_issue := classify_thinking_dom_health(href=str(probe.get("href") or ""), dom_health=_dom_h)) is not None:
                     if _h_issue.get("trip_breaker"):
                         try:
-                            trip_web_circuit_breaker(BRIDGE_ROOT, reason=str(_h_issue.get("reason") or "google_sorry_captcha"), ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=str(_h_issue.get("detail") or "")[:240])
+                            trip_web_circuit_breaker(BRIDGE_ROOT, reason=str(_h_issue.get("reason") or "google_sorry_captcha"), ttl_s=float(_h_issue.get("ttl_s") or WEB_CIRCUIT_BREAKER_TTL_S), detail=str(_h_issue.get("detail") or "")[:240])
                         except Exception as _cb_exc:
                             _ = _cb_exc
-                    _emit({"ok": False, "auth_error": bool(_h_issue.get("auth_error")), "circuit_open": bool(_h_issue.get("trip_breaker")), "upload_error": False, "chat_url": str(probe.get("href") or captured_chat_url or ""), "error": f"Web Gemini {_h_issue['reason']} during thinking/streaming ({TASK_ID}): {_h_issue['detail']}"})
+                    _emit({"ok": False, "auth_error": bool(_h_issue.get("auth_error")), "circuit_open": bool(_h_issue.get("trip_breaker")), "circuit_reason": str(_h_issue.get("reason") or ""), "circuit_ttl_s": float(_h_issue.get("ttl_s") or WEB_CIRCUIT_BREAKER_TTL_S), "ttl_s": float(_h_issue.get("ttl_s") or WEB_CIRCUIT_BREAKER_TTL_S), "upload_error": False, "chat_url": str(probe.get("href") or captured_chat_url or ""), "error": f"Web Gemini {_h_issue['reason']} during thinking/streaming ({TASK_ID}): {_h_issue['detail']}"})
                     final_result = None
                     _health_aborted = True
                     break
@@ -3067,7 +3255,14 @@ __TAB_OPEN_BLOCK__
         if final_result is not None: _emit(final_result)
         elif last_err and (idx >= len(CANDIDATES) or "cascade_budget_exhausted" in last_err): _emit({"ok": False, "auth_error": False, "upload_error": False, "error": last_err})
 except Exception as exc:
-    msg = str(exc); _emit({"ok": False, "auth_error": msg.startswith("AUTH_ERROR:"), "upload_error": msg.startswith("UPLOAD_ERROR:"), "chat_url": captured_chat_url, "error": msg.split(":", 1)[1] if msg.startswith(("AUTH_ERROR:", "UPLOAD_ERROR:")) else msg})
+    msg = str(exc)
+    if _net_err := _detect_chrome_network_error(err_text=msg):
+        _cb_reason = f"chrome_network_error:{_net_err}"
+        try: trip_web_circuit_breaker(BRIDGE_ROOT, reason=_cb_reason, ttl_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, detail=msg[:240])
+        except Exception as _cb_exc: _ = _cb_exc
+        _emit({"ok": False, "auth_error": False, "circuit_open": True, "circuit_reason": _cb_reason, "circuit_ttl_s": DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, "ttl_s": DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, "upload_error": False, "chat_url": captured_chat_url, "error": f"{_cb_reason}: {msg}"})
+    else:
+        _emit({"ok": False, "auth_error": msg.startswith("AUTH_ERROR:"), "upload_error": msg.startswith("UPLOAD_ERROR:"), "chat_url": captured_chat_url, "error": msg.split(":", 1)[1] if msg.startswith(("AUTH_ERROR:", "UPLOAD_ERROR:")) else msg})
 finally:
 __TAB_CLOSE_BLOCK__
 """
@@ -3098,6 +3293,11 @@ __TAB_CLOSE_BLOCK__
         '                if _pf.get("ok") and _is_clean_chat_ready(target_acct_idx) and _reset_to_new_chat(4.0):\n'
         '                    reused_warm_tab = True\n'
         '                    break\n'
+        '            except WebRelayCircuitOpenError as _cb_err:\n'
+        '                _close_tab_now()\n'
+        '                _emit({"ok": False, "auth_error": False, "circuit_open": True, "circuit_reason": _cb_err.reason, "circuit_ttl_s": _cb_err.remaining_s, "ttl_s": _cb_err.remaining_s, "error": str(_cb_err)})\n'
+        '                _preflight_aborted = True\n'
+        '                break\n'
         '            except Exception: pass\n'
         '            _close_tab_now()\n'
         '    if not reused_warm_tab and not _preflight_aborted: _open_fresh_tab()'
@@ -3410,13 +3610,35 @@ def _stage_relay_attachments(prefix, snapshot_path, extra_attachments, *, skip_m
 def _raise_parsed_relay_error(parsed, task_id, timeout, label, *, redact_err=False, bridge_root=None):
     raw = str(parsed.get("error") or f"{label} relay failed ({task_id})")
     err_msg = (redact_ws_url(raw) or "") if redact_err else raw
-    if _is_sorry_or_429_or_captcha(err_msg) or parsed.get("circuit_open"):
+    if net_err := _detect_chrome_network_error(err_text=err_msg):
+        cb_reason = str(parsed.get("circuit_reason") or f"chrome_network_error:{net_err}")
+        try:
+            cb_ttl = float(parsed.get("circuit_ttl_s") or parsed.get("ttl_s") or DEFAULT_CHROME_NETWORK_BREAKER_TTL_S)
+        except (TypeError, ValueError):
+            cb_ttl = DEFAULT_CHROME_NETWORK_BREAKER_TTL_S
+        with contextlib.suppress(Exception):
+            trip_web_circuit_breaker(bridge_root, reason=cb_reason, ttl_s=cb_ttl, detail=err_msg[:240])
+        raise WebRelayCircuitOpenError(
+            f"Web Gemini circuit tripped ({cb_reason}): {err_msg}",
+            reason=cb_reason,
+            remaining_s=cb_ttl,
+        )
+    if parsed.get("circuit_open"):
+        cb_reason = str(parsed.get("circuit_reason") or ("google_sorry_captcha" if _is_sorry_or_429_or_captcha(err_msg) else "web_circuit_open"))
+        try:
+            cb_ttl = float(parsed.get("circuit_ttl_s") or parsed.get("ttl_s") or WEB_CIRCUIT_BREAKER_TTL_S)
+        except (TypeError, ValueError):
+            cb_ttl = WEB_CIRCUIT_BREAKER_TTL_S
+        with contextlib.suppress(Exception):
+            trip_web_circuit_breaker(bridge_root, reason=cb_reason, ttl_s=cb_ttl, detail=err_msg[:240])
+        if parsed.get("auth_error"):
+            raise WebRelayAuthError(err_msg)
+        raise WebRelayCircuitOpenError(err_msg, reason=cb_reason, remaining_s=cb_ttl)
+    if _is_sorry_or_429_or_captcha(err_msg):
         with contextlib.suppress(Exception):
             trip_web_circuit_breaker(bridge_root, reason="google_sorry_captcha", ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=err_msg[:240])
     if parsed.get("auth_error"):
         raise WebRelayAuthError(err_msg)
-    if parsed.get("circuit_open"):
-        raise WebRelayCircuitOpenError(err_msg, reason="google_sorry_captcha", remaining_s=WEB_CIRCUIT_BREAKER_TTL_S)
     if parsed.get("upload_error"):
         raise WebRelayUploadError(err_msg)
     if parsed.get("timeout_error") or "timed out" in err_msg.lower():
@@ -3455,6 +3677,15 @@ def _run_subprocess_relay(runner, cmd, script_builder, sub_timeout, env, task_id
         raise WebRelayError(f"Failed to execute {runner}: {exc}") from exc
     if (parsed := _parse_harness_result_stdout("\n".join(p for p in (proc.stdout, proc.stderr) if p) if scan_stderr else proc.stdout)) is None:
         raw_err = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
+        if net_err := _detect_chrome_network_error(err_text=raw_err):
+            reason = f"chrome_network_error:{net_err}"
+            with contextlib.suppress(Exception):
+                trip_web_circuit_breaker(bridge_root, reason=reason, ttl_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, detail=raw_err[:240])
+            raise WebRelayCircuitOpenError(
+                f"{runner} circuit tripped ({reason}) ({task_id}): {((redact_ws_url(raw_err) or '') if redact_err else raw_err)[-500:]}",
+                reason=reason,
+                remaining_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S,
+            )
         if _is_sorry_or_429_or_captcha(raw_err):
             with contextlib.suppress(Exception):
                 trip_web_circuit_breaker(bridge_root, reason="google_sorry_captcha", ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=raw_err[:240])
@@ -3498,6 +3729,8 @@ def relay_via_browser_harness(task_id: str, task_text: str, *, snapshot_path: Op
                     sc_kw = {"task_id": task_id, "task_text": task_text, "snapshot_path_str": upload_paths[0] if upload_paths else "", "attachments": upload_paths[1:], "gemini_url": target_url, "candidates": candidates, "thinking": thinking, "timeout": timeout, "upload_timeout": upload_timeout, "debug_upload": debug_upload, "tool_mode": tool_mode, "assets_out_dir": assets_out_dir, "slot_id": slot_id, "req_file": req_path, "bridge_root": bridge_root, **({"upload_stall_fast_fail_s": upload_stall_fast_fail_s} if upload_stall_fast_fail_s is not None else {})}
                     run_env = {**detect_display_env(), **ipc_env}
                     out, _ = _run_subprocess_relay("browser-harness", [str(hbin)], lambda: _build_browser_harness_relay_script(**sc_kw), sub_timeout, run_env, task_id, task_text, attach_chars, model, target_url, timeout, redact_err=True, bridge_root=bridge_root)
+        except WebRelayCircuitOpenError:
+            raise
         except WebRelayAuthError as exc:
             if slot_acq and is_rate_limit_or_challenge_error(str(exc)):
                 with contextlib.suppress(Exception):

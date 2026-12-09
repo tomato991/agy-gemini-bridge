@@ -44,6 +44,22 @@ _TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled", "failed", "not
 DEFAULT_HEAVY_WAIT_CAP_S = 30.0
 DEFAULT_BUSY_DEFER_RETRY_AFTER_S = 45
 _RETRYABLE_WORKER_PHASES = frozenset({"probe", "nav", "send", "ttft"})
+_CHROME_NETWORK_ERR_TOKENS = (
+    "chrome-error://",
+    "chrome_network_error",
+    "err_proxy_connection_failed",
+    "err_connection_refused",
+    "err_tunnel_connection_failed",
+    "err_internet_disconnected",
+    "err_name_not_resolved",
+    "err_connection_reset",
+    "err_connection_timed_out",
+    "err_timed_out",
+    "err_empty_response",
+    "err_ssl_protocol_error",
+    "err_network_changed",
+    "err_socks_connection_failed",
+)
 _NON_RETRYABLE_ERR_TOKENS = (
     "auth_error",
     "auth_gate",
@@ -58,8 +74,9 @@ _NON_RETRYABLE_ERR_TOKENS = (
     "web_circuit_breaker",
     "proxy_split_brain",
     "circuit open",
+    "circuit tripped",
     "cancelled by user",
-)
+) + _CHROME_NETWORK_ERR_TOKENS
 _CORR_FIELDS = (("trigger_id", "AGY_BRIDGE_TRIGGER_ID"), ("decision_id", "AGY_BRIDGE_DECISION_ID"), ("session_hash", "AGY_BRIDGE_SESSION_HASH"), ("offload_id", "AGY_BRIDGE_OFFLOAD_ID"), ("attempt_id", "AGY_BRIDGE_ATTEMPT_ID"), ("source", "AGY_BRIDGE_SOURCE"), ("agy_session_id", "AGY_BRIDGE_AGY_SESSION_ID"), ("root_session_hash", "AGY_BRIDGE_ROOT_SESSION_HASH"))
 _EXTS = r"py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte"
 _LOCAL_CONTEXT_FILE_EXT_RE = re.compile(rf"\b[A-Za-z0-9_./-]+\.(?:{_EXTS})\b", re.I)
@@ -959,6 +976,35 @@ def _is_non_retryable_text(text: Any) -> bool:
     low = str(text or "").lower()
     return any(tok in low for tok in _NON_RETRYABLE_ERR_TOKENS)
 
+def check_web_circuit_breaker(bridge_root: Optional[Any] = None) -> Dict[str, Any]:
+    """Check persistent Web Gemini circuit breaker state via web_relay (or _bridge_util fallback)."""
+    res: Any = None
+    wr = _try_import("web_relay")
+    if wr is not None:
+        if callable(fn := getattr(wr, "check_web_circuit_breaker", None)):
+            res = fn(bridge_root)
+        elif callable(fn := getattr(wr, "read_web_circuit_breaker", None)):
+            res = fn(bridge_root)
+    if res is None:
+        bu = _try_import("_bridge_util")
+        if bu is not None and callable(fn := getattr(bu, "read_web_circuit_breaker", None)):
+            res = fn(bridge_root)
+    if not isinstance(res, Mapping):
+        return {"open": False}
+    out = dict(res)
+    if "expires_at_ts" in out:
+        try:
+            float(out["expires_at_ts"] or 0.0)
+        except (TypeError, ValueError):
+            out["open"] = False
+            out["expires_at_ts"] = 0.0
+    if "remaining_s" in out:
+        try:
+            out["remaining_s"] = float(out["remaining_s"] or 0.0)
+        except (TypeError, ValueError):
+            out["remaining_s"] = 0.0
+    return out
+
 def _is_circuit_open_error(exc: BaseException) -> bool:
     cur: Optional[BaseException] = exc
     for _ in range(4):
@@ -968,12 +1014,31 @@ def _is_circuit_open_error(exc: BaseException) -> bool:
             return True
         cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
     low = str(exc or "").lower()
-    return any(tok in low for tok in ("web_circuit_breaker", "proxy_split_brain", "circuit breaker is open", "circuit tripped"))
+    return any(tok in low for tok in ("web_circuit_breaker", "proxy_split_brain", "circuit breaker is open", "circuit tripped", *_CHROME_NETWORK_ERR_TOKENS))
 
 def _is_local_failover_eligible(job: Mapping[str, Any], cfg: Mapping[str, Any]) -> bool:
     max_c = int(cfg.get("local_llm_max_chars") or 6000)
     prompt = str(job.get("prompt") or "")
     return len(prompt) <= max_c and not _flatten_files_list(job.get("files")) and not bool(job.get("diff"))
+
+def _try_local_4b_failover(
+    job: Dict[str, Any],
+    job_path: Path,
+    cfg: Mapping[str, Any],
+) -> Optional[Tuple[Dict[str, Any], str, str, str, str, str]]:
+    if not (_is_local_failover_eligible(job, cfg) and _probe_local_llm_for_failover(cfg)):
+        return None
+    eff_mode, eff_pool = "local-llm", "local-llm"
+    em = str(cfg.get("local_llm_model") or DEFAULT_AUTOPILOT_CONFIG["local_llm_model"])
+    et, failover_reason = "Low", "web_circuit_breaker"
+    updated = _mutate_job(
+        job_path,
+        lambda rec: rec.update({"mode": eff_mode, "pool": eff_pool, "model": em, "thinking": et, "failover_reason": failover_reason})
+        if not _is_terminal_job_status(rec.get("status"))
+        else None,
+        fallback_record=job,
+    )
+    return updated, eff_mode, eff_pool, em, et, failover_reason
 
 def _probe_local_llm_for_failover(cfg: Mapping[str, Any]) -> bool:
     ok, _ = read_local_llm_health_cached(cfg)
@@ -1100,6 +1165,8 @@ def _admit_heavy_slot_or_cascade(job: Mapping[str, Any], job_path: Path, cfg: Ma
     mode = str(job.get("mode") or "auto")
     pool = job.get("pool")
     if mode in ("local-llm", "http-api", "bundle") or pool == "local-llm" or not is_heavy_request(em, et):
+        return ("admit", em, et, mode, pool, None)
+    if check_web_circuit_breaker(b_root).get("open"):
         return ("admit", em, et, mode, pool, None)
     max_tabs = resolve_max_parallel_tabs(cfg=cfg, env=os.environ)
     max_heavy = resolve_max_heavy_tabs(max_slots=max_tabs, cfg=cfg, env=os.environ)
@@ -1264,16 +1331,28 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
                 trap["phase"] = "probe"
                 try:
                     if eff_mode not in ("local-llm", "http-api", "bundle") and eff_pool != "local-llm":
+                        brk = check_web_circuit_breaker(b_root)
                         wr = _try_import("web_relay")
-                        if wr is not None and callable(getattr(wr, "_preflight_web_circuit_and_proxy", None)):
+                        if brk.get("open"):
+                            if fo := _try_local_4b_failover(job, job_path, cfg):
+                                job, eff_mode, eff_pool, em, et, failover_reason = fo
+                            else:
+                                rsn = str(brk.get("reason") or "web_circuit_open")
+                                failover_reason = rsn
+                                try:
+                                    rem = float(brk.get("remaining_s") or 0.0)
+                                except (TypeError, ValueError):
+                                    rem = 0.0
+                                msg = f"Web Gemini circuit breaker is open ({rsn}, {rem:.0f}s remaining)."
+                                if wr is not None and callable(err_cls := getattr(wr, "WebRelayCircuitOpenError", None)):
+                                    raise err_cls(msg, reason=rsn, remaining_s=rem)
+                                raise RuntimeError(msg)
+                        elif wr is not None and callable(getattr(wr, "_preflight_web_circuit_and_proxy", None)):
                             try:
                                 wr._preflight_web_circuit_and_proxy(bridge_root=b_root)
                             except Exception as cb_exc:
-                                if _is_circuit_open_error(cb_exc) and _is_local_failover_eligible(job, cfg) and _probe_local_llm_for_failover(cfg):
-                                    eff_mode, eff_pool = "local-llm", "local-llm"
-                                    em, et = str(cfg.get("local_llm_model") or DEFAULT_AUTOPILOT_CONFIG["local_llm_model"]), "Low"
-                                    failover_reason = "web_circuit_breaker"
-                                    job = _mutate_job(job_path, lambda rec: rec.update({"mode": eff_mode, "pool": eff_pool, "model": em, "thinking": et, "failover_reason": failover_reason}) if not _is_terminal_job_status(rec.get("status")) else None, fallback_record=job)
+                                if _is_circuit_open_error(cb_exc) and (fo := _try_local_4b_failover(job, job_path, cfg)):
+                                    job, eff_mode, eff_pool, em, et, failover_reason = fo
                                 else:
                                     raise
                     is_sc = (_s(job.get("caller_kind")).lower() == "swarm_sidecar") or _s(job.get("source")).lower().startswith("swarm_sidecar")
@@ -1300,12 +1379,9 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
                     try:
                         res = bridge.cmd_run(argparse.Namespace(**ns_kw))
                     except BaseException as run_exc:
-                        if eff_mode != "local-llm" and _is_circuit_open_error(run_exc) and _is_local_failover_eligible(job, cfg) and _probe_local_llm_for_failover(cfg):
-                            eff_mode, eff_pool = "local-llm", "local-llm"
-                            em, et = str(cfg.get("local_llm_model") or DEFAULT_AUTOPILOT_CONFIG["local_llm_model"]), "Low"
-                            failover_reason = "web_circuit_breaker"
+                        if eff_mode != "local-llm" and _is_circuit_open_error(run_exc) and (fo := _try_local_4b_failover(job, job_path, cfg)):
+                            job, eff_mode, eff_pool, em, et, failover_reason = fo
                             ns_kw.update({"mode": eff_mode, "pool": eff_pool, "model": em, "thinking": et})
-                            job = _mutate_job(job_path, lambda rec: rec.update({"mode": eff_mode, "pool": eff_pool, "model": em, "thinking": et, "failover_reason": failover_reason}) if not _is_terminal_job_status(rec.get("status")) else None, fallback_record=job)
                             res = bridge.cmd_run(argparse.Namespace(**ns_kw))
                         else:
                             raise
