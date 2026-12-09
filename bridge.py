@@ -10,7 +10,7 @@ from pathlib import Path
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     import argparse
-    from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
+    from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 if (_THIS_DIR := str(Path(__file__).resolve().parent)) not in sys.path:
     sys.path.insert(0, _THIS_DIR)
@@ -190,10 +190,22 @@ def _has_configured_rclone_remote(remote: str) -> bool:
                 return True
     return False
 
+def _has_explicit_remote(args: Optional[argparse.Namespace] = None) -> bool:
+    return bool((args is not None and getattr(args, "remote", None)) or os.environ.get("AGY_GEMINI_BRIDGE_REMOTE", "").strip())
+
+def _run_optional_sync(fn: Callable[[], Any], *, explicit_remote: bool) -> Tuple[bool, Optional[str]]:
+    try:
+        fn()
+        return True, None
+    except BridgeError as exc:
+        if explicit_remote:
+            raise
+        return False, str(exc)
+
 def _resolve_effective_sync(args: argparse.Namespace, remote: str, *, allow_fallback: bool = True) -> Tuple[bool, Optional[str]]:
     if bool(getattr(args, "no_sync", False)):
         return False, None
-    exp_r = bool(getattr(args, "remote", None) or os.environ.get("AGY_GEMINI_BRIDGE_REMOTE", "").strip())
+    exp_r = _has_explicit_remote(args)
     if bool(getattr(args, "async_sync", False)):
         return True, None
     if not shutil.which("rclone"):
@@ -209,6 +221,10 @@ def _bus_ctx(args: argparse.Namespace, *, allow_fallback: bool = True) -> Tuple[
     return root, remote, sync, skip_r
 
 _with_skip = lambda out, skip_r: ({**out, "sync_skipped_reason": skip_r} if skip_r else out)
+
+def _with_sync_info(out: Dict[str, Any], skip_r: Optional[str], sync_warn: Optional[str] = None) -> Dict[str, Any]:
+    res = _with_skip(out, skip_r)
+    return {**res, "sync_warning": sync_warn, "rclone_sync_status": "warn_skipped_local_ok"} if sync_warn else res
 _auto_title_from_prompt = lambda p, max_len=48: "Bridge Task" if not (c := " ".join(str(p or "").split())) else (c if len(c) <= max_len else c[: max_len - 3].rstrip() + "...")
 _default_lease = lambda: {"version": BRIDGE_VERSION, "holder": "idle", "task_id": None, "task_type": None, "model": None, "thinking": None, "locked_at": None, "updated_at": _utc_now_iso(), "note": "Single-writer lease lock: idle | agy | gemini"}
 _default_manifest = lambda: {"version": BRIDGE_VERSION, "updated_at": _utc_now_iso(), "total_tasks": 0, "completed_tasks": 0, "cumulative_estimated_saved_tokens": 0, "tasks": []}
@@ -1744,14 +1760,15 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
         _record_telemetry_event(root, event_type="relay", task_id=task_id, task_type=tt, repo_name=str(inbox_meta.get("repo") or ""), channel="bundle", web_model=t_model, thinking_level=t_think, raw_input_bytes=raw_b, raw_input_tokens_est=raw_tok, condensed_result_bytes=0, condensed_result_tokens_est=0, latency_s=0.0, status="bundle", synthetic=is_synth, note=res["auto_reason"] or "explicit_bundle")
         return _with_skip({"status": "OK", "command": "relay", "mode": "bundle", "taskId": task_id, "inbox_path": str(inbox_path), "clipboard_copied": res["copied"], "clipboard_tool": res["clip_tool"], "prompt_chars": len(prompt_eff), "max_local_llm_prompt_chars": MAX_LOCAL_LLM_PROMPT_CHARS, "auto_reason": res["auto_reason"] or "explicit_bundle", "synthetic": is_synth, "synced": sync, "drive_quick_prompt": _build_drive_quick_prompt(task_id, inbox_meta), "bundle_text": prompt_eff, "next_step": f"Paste into gemini.google.com/app (or use drive_quick_prompt), then run: agy-bridge submit{'' if sync else ' --no-sync'} --task-id {task_id} --file -"}, skip_r)
     result_md, cdp_meta, sel_mode, used_model = res["result_md"], res["cdp_meta"], res["selected_mode"], res["used_model"]
-    op, enc, sha = _outbox_write_sync(root, remote, sync, task_id, result_md)
+    op, enc, sha = _outbox_write_sync(root, remote, False, task_id, result_md)
+    synced_ok, sync_warn = _run_optional_sync(lambda: _rclone_sync(True, remote, mkdirs=("02_OUTBOX",), copies=((op, f"02_OUTBOX/{task_id}.result.md"),)), explicit_remote=_has_explicit_remote(args)) if sync else (False, None)
     res_b, res_tok = len(enc), _estimate_text_tokens(result_md)
     digest_text, r_chars = _compact_reingest_if_needed(result_md, result_path=op, full_stdout=bool(getattr(args, "full_stdout", False)), cfg=cfg)
     r_tok = _estimate_reingest_saved_tokens(result_md, digest_text, r_chars)
     extra_tel, slot_tel = _tel_extra_and_slots(sel_mode, cdp_meta, eff_preset, r_tok, (raw_tok + res_tok) if sel_mode == "local-llm" else None)
     _record_telemetry_event(root, event_type="relay", task_id=task_id, task_type=tt, repo_name=str(inbox_meta.get("repo") or ""), channel=sel_mode, web_model=used_model, thinking_level=t_think, raw_input_bytes=raw_b, raw_input_tokens_est=raw_tok, condensed_result_bytes=res_b, condensed_result_tokens_est=res_tok, latency_s=res["latency_s"], status="ok", synthetic=is_synth, note=(_format_relay_note(f"fallback_used={cdp_meta.get('fallback_used', False)} warm={bool(cdp_meta.get('warm_pool') or cdp_meta.get('warm_hit'))}", cdp_meta) if cdp_meta else ""), reingest_saved_tokens_est=r_tok if r_tok > 0 else None, **extra_tel, **slot_tel)
-    payload: Dict[str, Any] = {"status": "OK", "command": "relay", "mode": sel_mode, "pool": _derive_pool_name(sel_mode), "taskId": task_id, "outbox_path": str(op), "bytes": res_b, "sha256": sha, "latency_s": res["latency_s"], "selected_model": used_model, "attachment_mode": str(cdp_meta.get("attachment_mode") or res["att_mode"]) if cdp_meta else res["att_mode"], "reingest_saved_chars": r_chars, "reingest_saved_tokens_est": r_tok, "synthetic": is_synth, "synced": sync, "next_step": f"agy-bridge collect --task-id {task_id}", **({"browser_reused": bool(cdp_meta.get("browser_reused", sel_mode in ("browser-harness", "cdp"))) if cdp_meta else (sel_mode in ("browser-harness", "cdp"))} if sel_mode in ("browser-harness", "cdp", "ego-browser") else {})}
-    return _with_skip(_finish_relay_payload(payload, cdp_meta, keys=_RELAY_META_KEYS, slot_tel=slot_tel, eff_preset=eff_preset, eff_compact=eff_compact, r_chars=r_chars, r_tok=r_tok, digest_text=digest_text, debug_upload=bool(getattr(args, "debug_upload", False))), skip_r)
+    payload: Dict[str, Any] = {"status": "OK", "command": "relay", "mode": sel_mode, "pool": _derive_pool_name(sel_mode), "taskId": task_id, "outbox_path": str(op), "bytes": res_b, "sha256": sha, "latency_s": res["latency_s"], "selected_model": used_model, "attachment_mode": str(cdp_meta.get("attachment_mode") or res["att_mode"]) if cdp_meta else res["att_mode"], "reingest_saved_chars": r_chars, "reingest_saved_tokens_est": r_tok, "synthetic": is_synth, "synced": synced_ok, "next_step": f"agy-bridge collect --task-id {task_id}", **({"browser_reused": bool(cdp_meta.get("browser_reused", sel_mode in ("browser-harness", "cdp"))) if cdp_meta else (sel_mode in ("browser-harness", "cdp"))} if sel_mode in ("browser-harness", "cdp", "ego-browser") else {})}
+    return _with_sync_info(_finish_relay_payload(payload, cdp_meta, keys=_RELAY_META_KEYS, slot_tel=slot_tel, eff_preset=eff_preset, eff_compact=eff_compact, r_chars=r_chars, r_tok=r_tok, digest_text=digest_text, debug_upload=bool(getattr(args, "debug_upload", False))), skip_r, sync_warn)
 
 def cmd_submit(args: argparse.Namespace) -> Dict[str, Any]:
     root, remote, sync, skip_r = _bus_ctx(args)
@@ -1768,9 +1785,10 @@ def cmd_submit(args: argparse.Namespace) -> Dict[str, Any]:
     if not content.strip():
         raise BridgeError("Submitted result content is empty")
     imeta, is_synth = _read_inbox_meta_and_synth(root, task_id, bool(getattr(args, "synthetic", False)))
-    op, enc, sha = _outbox_write_sync(root, remote, sync, task_id, norm := (content if content.endswith("\n") else content + "\n"))
+    op, enc, sha = _outbox_write_sync(root, remote, False, task_id, norm := (content if content.endswith("\n") else content + "\n"))
+    synced_ok, sync_warn = _run_optional_sync(lambda: _rclone_sync(True, remote, mkdirs=("02_OUTBOX",), copies=((op, f"02_OUTBOX/{task_id}.result.md"),)), explicit_remote=_has_explicit_remote(args)) if sync else (False, None)
     _record_telemetry_event(root, event_type="submit", task_id=task_id, task_type=str(imeta.get("task_type") or ""), repo_name=str(imeta.get("repo") or ""), channel=channel, web_model=str(imeta.get("model") or ""), thinking_level=str(imeta.get("thinking") or ""), raw_input_bytes=0, raw_input_tokens_est=0, condensed_result_bytes=len(enc), condensed_result_tokens_est=_estimate_text_tokens(norm), latency_s=0.0, status="ok", synthetic=is_synth)
-    return _with_skip({"status": "OK", "command": "submit", "taskId": task_id, "source": source, "outbox_path": str(op), "bytes": len(enc), "sha256": sha, "synthetic": is_synth, "synced": sync, "next_step": f"agy-bridge collect --task-id {task_id}", **({"clipboard_tool": clip_tool} if clip_tool else {})}, skip_r)
+    return _with_sync_info({"status": "OK", "command": "submit", "taskId": task_id, "source": source, "outbox_path": str(op), "bytes": len(enc), "sha256": sha, "synthetic": is_synth, "synced": synced_ok, "next_step": f"agy-bridge collect --task-id {task_id}", **({"clipboard_tool": clip_tool} if clip_tool else {})}, skip_r, sync_warn)
 
 def _select_pull_doc_candidate(candidates: List[Dict[str, Any]], *, task_id: str, doc_name: Optional[str], latest: bool) -> Dict[str, Any]:
     if not candidates:
@@ -1809,7 +1827,7 @@ def cmd_pull_doc(args: argparse.Namespace) -> Dict[str, Any]:
     _record_telemetry_event(root, event_type="submit", task_id=task_id, task_type=str(imeta.get("task_type") or ""), repo_name=str(imeta.get("repo") or ""), channel="web-gemini-export-doc", web_model=str(imeta.get("model") or ""), thinking_level=str(imeta.get("thinking") or ""), raw_input_bytes=0, raw_input_tokens_est=0, condensed_result_bytes=len(enc), condensed_result_tokens_est=_estimate_text_tokens(norm), latency_s=0.0, status="ok", synthetic=is_synth, note=sel["name"])
     payload: Dict[str, Any] = {"status": "OK", "command": "pull-doc", "taskId": task_id, "source_doc": sel["remote_path"], "doc_name": sel["name"], "mod_time": sel["mod_time"], "search_root": sel["search_root"], "outbox_path": str(op), "bytes": len(enc), "sha256": hashlib.sha256(enc).hexdigest(), "channel": "web-gemini-export-doc", "synthetic": is_synth, "synced": sync, "collected": False, "next_step": f"agy-bridge collect --task-id {task_id}"}
     if bool(getattr(args, "collect", False)):
-        cres = _collect_task(root=root, remote=remote, sync=sync, task_id=task_id, min_chars=1, synthetic=is_synth, default_channel="web-gemini-export-doc")
+        cres = _collect_task(root=root, remote=remote, sync=sync, task_id=task_id, min_chars=1, synthetic=is_synth, default_channel="web-gemini-export-doc", explicit_remote=True)
         payload.update({"collected": True, "collect_result": cres, "archive_dir": cres["archive_dir"], "result_path": cres["result_path"], "lease": cres["lease"]})
         payload.pop("next_step", None)
     return payload
@@ -1834,12 +1852,18 @@ def _archive_outbox_assets(root: Path, archive_dir: Path, task_id: str) -> Tuple
         shutil.rmtree(oa, ignore_errors=True)
     return amap, apaths
 
-def _collect_task(root: Path, remote: str, sync: bool, task_id: str, *, min_chars: int = 1, synthetic: bool = False, default_channel: str = "manual", trigger_id: Optional[str] = None, decision_id: Optional[str] = None, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, source: Optional[str] = None, caller_kind: Optional[str] = None, agy_session_id: Optional[str] = None, root_session_hash: Optional[str] = None, artifact_content_sha256: Optional[str] = None, consumed_by_agy: Optional[bool] = None, consumed_ts_utc: Optional[str] = None) -> Dict[str, Any]:
+def _collect_task(root: Path, remote: str, sync: bool, task_id: str, *, min_chars: int = 1, synthetic: bool = False, default_channel: str = "manual", explicit_remote: bool = False, trigger_id: Optional[str] = None, decision_id: Optional[str] = None, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, source: Optional[str] = None, caller_kind: Optional[str] = None, agy_session_id: Optional[str] = None, root_session_hash: Optional[str] = None, artifact_content_sha256: Optional[str] = None, consumed_by_agy: Optional[bool] = None, consumed_ts_utc: Optional[str] = None) -> Dict[str, Any]:
     import hashlib
     task_id = _validate_task_id(task_id)
     with _bridge_state_lock(root):
         ip, op, lp, _mp = _ensure_within(root / "01_INBOX", root / "01_INBOX" / f"{task_id}.md"), _ensure_within(root / "02_OUTBOX", root / "02_OUTBOX" / f"{task_id}.result.md"), root / "00_STATE" / "LEASE.json", root / "00_STATE" / "MANIFEST.json"
-        sync and [_rclone_pull_if_newer(rf, lf) for rf, lf in ((f"{remote}/02_OUTBOX/{task_id}.result.md", op), (f"{remote}/01_INBOX/{task_id}.md", ip), (f"{remote}/00_STATE/MANIFEST.json", _mp), (f"{remote}/00_STATE/LEASE.json", lp))]
+        pull_warn: Optional[str] = None
+        if sync:
+            pull_fn = lambda: [_rclone_pull_if_newer(rf, lf) for rf, lf in ((f"{remote}/02_OUTBOX/{task_id}.result.md", op), (f"{remote}/01_INBOX/{task_id}.md", ip), (f"{remote}/00_STATE/MANIFEST.json", _mp), (f"{remote}/00_STATE/LEASE.json", lp))]
+            if not explicit_remote and op.is_file():
+                _, pull_warn = _run_optional_sync(pull_fn, explicit_remote=False)
+            else:
+                pull_fn()
         if not op.is_file() or len((result_text := op.read_text(encoding="utf-8")).strip()) < max(1, int(min_chars)):
             raise BridgeError(f"Outbox result not found: {op}" if not op.is_file() else f"Outbox result {op} is too short (< {min_chars})")
         imeta = _parse_inbox_meta(inbox_text) if (inbox_text := ip.read_text(encoding="utf-8") if ip.is_file() else "") else {}
@@ -1856,7 +1880,8 @@ def _collect_task(root: Path, remote: str, sync: bool, task_id: str, *, min_char
         if lease_rel := (lease.get("task_id") == task_id):
             _atomic_write_json(lp, lease := {**_default_lease(), "last_task_id": task_id})
             _reset_dynamic_gem_slots(root, remote, sync=False)
-        _rclone_sync(sync, remote, mkdirs=(f"03_ARCHIVE/{task_id}", *(("06_GEM_SLOTS",) if lease_rel else ())), dirs=((arch_dir, f"03_ARCHIVE/{task_id}"),), copies=[(_mp, "00_STATE/MANIFEST.json"), *(([(lp, "00_STATE/LEASE.json"), *((root / "06_GEM_SLOTS" / sn, f"06_GEM_SLOTS/{sn}") for sn in GEM_DYNAMIC_SLOT_FILES)] if lease_rel else ()))], deletes=(f"01_INBOX/{task_id}.md", f"02_OUTBOX/{task_id}.result.md"))
+        synced_ok, push_warn = _run_optional_sync(lambda: _rclone_sync(True, remote, mkdirs=(f"03_ARCHIVE/{task_id}", *(("06_GEM_SLOTS",) if lease_rel else ())), dirs=((arch_dir, f"03_ARCHIVE/{task_id}"),), copies=[(_mp, "00_STATE/MANIFEST.json"), *(([(lp, "00_STATE/LEASE.json"), *((root / "06_GEM_SLOTS" / sn, f"06_GEM_SLOTS/{sn}") for sn in GEM_DYNAMIC_SLOT_FILES)] if lease_rel else ()))], deletes=(f"01_INBOX/{task_id}.md", f"02_OUTBOX/{task_id}.result.md")), explicit_remote=explicit_remote) if sync else (False, None)
+        sync_warn = push_warn or pull_warn
         dchan, dmod, dlat = _detect_result_channel_meta(result_text, default_channel)
         eff_ck = caller_kind or (str(imeta.get("caller_kind")) if imeta.get("caller_kind") else None)
         eff_src = source or (str(imeta.get("source")) if imeta.get("source") else None) or (os.environ.get("AGY_BRIDGE_SOURCE", "").strip() or None)
@@ -1866,9 +1891,11 @@ def _collect_task(root: Path, remote: str, sync: bool, task_id: str, *, min_char
         eff_sha = artifact_content_sha256 or _compute_content_sha256(inbox_text) or rsha
         eff_sid = _resolve_agy_session_id(agy_session_id=agy_session_id, session_hash=session_hash, root_session_hash=root_session_hash)
         _record_telemetry_event(root, event_type="collect", task_id=task_id, task_type=str(imeta.get("task_type") or ""), repo_name=str(imeta.get("repo") or ""), channel=dchan, web_model=dmod or str(imeta.get("model") or ""), thinking_level=str(imeta.get("thinking") or ""), raw_input_bytes=len(inbox_text.encode("utf-8")) if inbox_text else 0, raw_input_tokens_est=_estimate_text_tokens(inbox_text) if inbox_text else max(0, est_saved // 4), condensed_result_bytes=len(rbytes), condensed_result_tokens_est=_estimate_text_tokens(result_text), latency_s=dlat, status="ok", synthetic=is_synth, trigger_id=trigger_id, decision_id=decision_id, session_hash=session_hash, offload_id=offload_id, attempt_id=attempt_id, source=eff_src, caller_kind=eff_ck, agy_session_id=eff_sid, root_session_hash=root_session_hash, artifact_content_sha256=eff_sha, consumed_by_agy=eff_cons, consumed_ts_utc=eff_cts)
-        return {"status": "OK", "command": "collect", "taskId": task_id, "archive_dir": str(arch_dir), "result_path": str(arch_res), "result_bytes": len(rbytes), "result_sha256": rsha, "estimated_saved_tokens": est_saved, "cumulative_estimated_saved_tokens": cum_saved, "synthetic": is_synth, "synced": sync, "lease": lease, "lease_released": lease_rel}
+        return _with_sync_info({"status": "OK", "command": "collect", "taskId": task_id, "archive_dir": str(arch_dir), "result_path": str(arch_res), "result_bytes": len(rbytes), "result_sha256": rsha, "estimated_saved_tokens": est_saved, "cumulative_estimated_saved_tokens": cum_saved, "synthetic": is_synth, "synced": bool(synced_ok and pull_warn is None), "lease": lease, "lease_released": lease_rel}, None, sync_warn)
 
-cmd_collect = lambda args: _with_skip(_collect_task(root=(r := _bus_ctx(args))[0], remote=r[1], sync=r[2], task_id=args.task_id, min_chars=args.min_chars, synthetic=_effective_synthetic(bool(getattr(args, "synthetic", False))), default_channel="manual", **_extract_correlation_kwargs(args)), r[3])
+def cmd_collect(args: argparse.Namespace) -> Dict[str, Any]:
+    root, remote, sync, skip_r = _bus_ctx(args)
+    return _with_skip(_collect_task(root=root, remote=remote, sync=sync, task_id=args.task_id, min_chars=args.min_chars, synthetic=_effective_synthetic(bool(getattr(args, "synthetic", False))), default_channel="manual", explicit_remote=_has_explicit_remote(args), **_extract_correlation_kwargs(args)), skip_r)
 
 def cmd_browser(args: argparse.Namespace) -> Dict[str, Any]:
     wr, port = _mod("web_relay"), int(args.port)
@@ -2079,17 +2106,21 @@ def _execute_fast_run_spec_impl(**sp: Any) -> Dict[str, Any]:
     eff_sha = sp.get("artifact_content_sha256") or _compute_content_sha256(prompt_text)
     eff_sid = _resolve_agy_session_id(agy_session_id=sp.get("agy_session_id"), session_hash=sp.get("session_hash"), root_session_hash=sp.get("root_session_hash"))
     _record_telemetry_event(root, event_type="collect", task_id=task_id, task_type=task_type, repo_name=repo_name or "", channel=sel_mode, web_model=used_model, thinking_level=thinking, raw_input_bytes=raw_b, raw_input_tokens_est=full_tok, condensed_result_bytes=len(rbytes), condensed_result_tokens_est=out_tok, latency_s=lat_s, status="ok", synthetic=is_synthetic, note=note_s, input_scope=in_scope, prompt_tokens_est=prompt_tok, bundle_tokens_est=bun_tok, trigger_id=sp.get("trigger_id"), decision_id=sp.get("decision_id"), session_hash=sp.get("session_hash"), offload_id=sp.get("offload_id"), attempt_id=sp.get("attempt_id"), source=eff_src, caller_kind=eff_ck, agy_session_id=eff_sid, root_session_hash=sp.get("root_session_hash"), artifact_content_sha256=eff_sha, consumed_by_agy=eff_cons, consumed_ts_utc=eff_cts, reingest_saved_tokens_est=r_tok if r_tok > 0 else None, **extra_tel, **slot_tel)
-    sync_q = False
+    sync_q, sync_warn, synced_ok = False, None, bool(sync and not async_sync and not cached_hit)
     if sync and not cached_hit:
         ops = [{"kind": "mkdir", "dst": f"03_ARCHIVE/{task_id}"}, {"kind": "copydir", "src": str(arch_dir), "dst": f"03_ARCHIVE/{task_id}"}, {"kind": "copyto", "src": str(root / "00_STATE" / "MANIFEST.json"), "dst": "00_STATE/MANIFEST.json"}]
-        sync_q = bool(async_sync and (_enqueue_sync_job(root, remote, ops) or True)) or ([_exec_sync_op(remote, op, check_exists=False) for op in ops] and False)
+        if async_sync:
+            _enqueue_sync_job(root, remote, ops)
+            sync_q = True
+        else:
+            synced_ok, sync_warn = _run_optional_sync(lambda: [_exec_sync_op(remote, op, check_exists=False) for op in ops], explicit_remote=bool(sp.get("explicit_remote", False)))
     twall = 0.0 if cached_hit else round(max(0.0, time.monotonic() - total_start), 3)
-    out: Dict[str, Any] = {"status": "OK", "command": "run", "task_id": task_id, "taskId": task_id, "mode": sel_mode, "channel": sel_mode, "pool": _derive_pool_name(sel_mode), "selected_model": used_model, "thinking": thinking, "latency_s": lat_s, "elapsed_ms": 0 if cached_hit else int(round(twall * 1000)), "total_wall_s": twall, "result_path": str(arch_res), "outbox_path": str(out_res), "result_bytes": len(rbytes), "result_sha256": rsha, "estimated_saved_tokens": est_saved, "cumulative_estimated_saved_tokens": cum_saved, "redaction_count": red_cnt, "input_tokens_est": full_tok, "output_tokens_est": out_tok, "prompt_tokens_est": prompt_tok, "bundle_tokens_est": bun_tok, "input_scope": in_scope, "reingest_saved_chars": r_chars, "reingest_saved_tokens_est": r_tok, "synthetic": is_synthetic, "synced": bool(sync and not async_sync and not cached_hit), "sync_queued": sync_q, "response_cache_hit": cached_hit, "result_md": disp_md, **({"response_cache_key": cache_key} if cached_hit else {"transport": tr_used, "writeback": norm_wb, "attachment_mode": att_mode, "task_lease_path": str(lease_path)}), **({"auto_file_bundle_hop": auto_hop, "auto_bundled_files": auto_files} if auto_hop else {}), **({"auto_bundle_rejected": auto_rej} if auto_rej else {})}
+    out: Dict[str, Any] = {"status": "OK", "command": "run", "task_id": task_id, "taskId": task_id, "mode": sel_mode, "channel": sel_mode, "pool": _derive_pool_name(sel_mode), "selected_model": used_model, "thinking": thinking, "latency_s": lat_s, "elapsed_ms": 0 if cached_hit else int(round(twall * 1000)), "total_wall_s": twall, "result_path": str(arch_res), "outbox_path": str(out_res), "result_bytes": len(rbytes), "result_sha256": rsha, "estimated_saved_tokens": est_saved, "cumulative_estimated_saved_tokens": cum_saved, "redaction_count": red_cnt, "input_tokens_est": full_tok, "output_tokens_est": out_tok, "prompt_tokens_est": prompt_tok, "bundle_tokens_est": bun_tok, "input_scope": in_scope, "reingest_saved_chars": r_chars, "reingest_saved_tokens_est": r_tok, "synthetic": is_synthetic, "synced": synced_ok, "sync_queued": sync_q, "response_cache_hit": cached_hit, "result_md": disp_md, **({"response_cache_key": cache_key} if cached_hit else {"transport": tr_used, "writeback": norm_wb, "attachment_mode": att_mode, "task_lease_path": str(lease_path)}), **({"auto_file_bundle_hop": auto_hop, "auto_bundled_files": auto_files} if auto_hop else {}), **({"auto_bundle_rejected": auto_rej} if auto_rej else {})}
     if not cached_hit:
         _finish_relay_payload(out, cdp_meta, keys=_FAST_META_KEYS, slot_tel=slot_tel, eff_preset=eff_preset, eff_compact=eff_compact, r_chars=0, r_tok=r_tok, arch_dir=arch_dir, apaths=apaths, amap=amap, archive_assets=True)
     else:
         _finish_relay_payload(out, {}, keys=(), slot_tel={}, eff_preset=eff_preset, eff_compact=eff_compact, r_chars=0, r_tok=r_tok)
-    return _with_skip(out, sp.get("sync_skipped_reason"))
+    return _with_sync_info(out, sp.get("sync_skipped_reason"), sync_warn)
 
 _RUN_SPEC_KEYS = (("task_type", "type", "research"), ("project", "project", None), ("diff", "diff", False), ("extra_context", "extra_context", None), ("from_brain", "from_brain", None), ("brain_max_kb", "brain_max_kb", 16), ("brain_turns", "brain_turns", 6), ("max_snapshot_kb", "max_snapshot_kb", 512), ("model", "model", "4 Neon"), ("thinking", "thinking", "XHigh"), ("mode", "mode", "auto"), ("transport", "transport", "auto"), ("writeback", "writeback", "dom"), ("git_remote", "git_remote", None), ("sync_repo", "sync_repo", None), ("allow_dirty", "allow_dirty", False), ("attach", "attach", None), ("tool_mode", "tool_mode", ""), ("timeout", "timeout", 180), ("cdp_url", "cdp_url", DEFAULT_CDP_URL), ("llm_url", "llm_url", DEFAULT_LLM_URL), ("llm_model", "llm_model", DEFAULT_LLM_MODEL), ("wait_allow_seconds", "wait_allow", DEFAULT_WAIT_ALLOW_SECONDS), ("upload_timeout", "upload_timeout", DEFAULT_UPLOAD_TIMEOUT_SECONDS), ("debug_upload", "debug_upload", False), ("synthetic", "synthetic", False), ("gem_slots", "gem_slots", False), ("cold", "cold", False), ("strict_warm_pool", "strict_warm_pool", False), ("pool_size", "pool_size", None), ("preset", "preset", None), ("compact", "compact", None), ("full_stdout", "full_stdout", False), ("model_explicit", "model_explicit", False), ("no_cache", "no_cache", False), ("prefer_local_llm", "prefer_local_llm", False), ("async_sync", "async_sync", False), ("source", "source", None), ("caller_kind", "caller_kind", None), ("agy_session_id", "agy_session_id", None), ("root_session_hash", "root_session_hash", None), ("artifact_content_sha256", "artifact_content_sha256", None), ("consumed_by_agy", "consumed_by_agy", None), ("consumed_ts_utc", "consumed_ts_utc", None))
 
@@ -2150,7 +2181,7 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
     spec["thinking"] = eff_think
     if not getattr(args, "timeout_explicit", False):
         spec["timeout"] = resolve_default_timeout_s(spec.get("model"), spec.get("thinking"), files_or_diff=bool(files or spec.get("diff")), is_heavy_task=spec.get("task_type") in ("architecture", "blind-audit"), is_exec_task=spec.get("task_type") in ("content-draft", "design-canvas", "data-analysis"))
-    spec.update({"root": root, "remote": remote, "sync": sync, "files": files, "instructions": instr, "title": (str(rt).strip() if (rt is not None and str(rt).strip()) else _auto_title_from_prompt(_mod("redact_text")(instr)[0], max_len=48)), "gem_url": getattr(args, "account_url", None) or getattr(args, "gem_url", None), "reuse_existing": reuse_ex, "no_launch": bool(getattr(args, "no_launch", False) or reuse_ex or pol_nl), "active_port_file": Path(r).expanduser() if (r := getattr(args, "devtools_active_port_file", None)) else None, "sync_skipped_reason": skip_r, **_extract_correlation_kwargs(args)})
+    spec.update({"root": root, "remote": remote, "sync": sync, "explicit_remote": _has_explicit_remote(args), "files": files, "instructions": instr, "title": (str(rt).strip() if (rt is not None and str(rt).strip()) else _auto_title_from_prompt(_mod("redact_text")(instr)[0], max_len=48)), "gem_url": getattr(args, "account_url", None) or getattr(args, "gem_url", None), "reuse_existing": reuse_ex, "no_launch": bool(getattr(args, "no_launch", False) or reuse_ex or pol_nl), "active_port_file": Path(r).expanduser() if (r := getattr(args, "devtools_active_port_file", None)) else None, "sync_skipped_reason": skip_r, **_extract_correlation_kwargs(args)})
     return _execute_fast_run_spec(**spec)
 
 def cmd_digest(args: argparse.Namespace) -> Dict[str, Any]:
@@ -2186,7 +2217,7 @@ def cmd_digest(args: argparse.Namespace) -> Dict[str, Any]:
     raw_to = getattr(args, "timeout", None)
     has_exp_to = bool(getattr(args, "timeout_explicit", False)) or (not hasattr(args, "timeout_explicit") and raw_to not in (None, 180))
     dig_to = int(raw_to) if (has_exp_to and raw_to is not None) else resolve_default_timeout_s(dig_m, dig_t, files_or_diff=bool(safe_rels))
-    rr = _execute_fast_run_spec(root=root, remote=remote, sync=sync, async_sync=False, task_type="research", title="File Digest", instructions="Produce a concise <=2.5KB structural file digest (public symbols + line spans, invariants, cross-module calls, traps).", project=str(proj), files=safe_rels, model=dig_m, thinking=dig_t, timeout=dig_to, sync_skipped_reason=skip_r)
+    rr = _execute_fast_run_spec(root=root, remote=remote, sync=sync, explicit_remote=_has_explicit_remote(args), async_sync=False, task_type="research", title="File Digest", instructions="Produce a concise <=2.5KB structural file digest (public symbols + line spans, invariants, cross-module calls, traps).", project=str(proj), files=safe_rels, model=dig_m, thinking=dig_t, timeout=dig_to, sync_skipped_reason=skip_r)
     md_p = pr.write_file_digest(key, str(rr.get("result_md") or ""), meta={"files": safe_rels, "schema_ver": "v1"}, root=root)
     return {"ok": True, "digest_cache_hit": False, "key": key, "digest_path": str(md_p) if md_p else None, "rel_path": f"04_SNAPSHOTS/digests/{key[:16]}.md", "content": rr.get("result_md") or ""}
 
@@ -2210,7 +2241,7 @@ def _fanout_specs(args: argparse.Namespace, specs: List[Dict[str, Any]]) -> Dict
             fan_to = int(raw_arg_to)
         else:
             fan_to = resolve_default_timeout_s(fan_m, fan_t, files_or_diff=bool(item.get("files") or item.get("diff")), is_heavy_task=fan_tt in ("architecture", "blind-audit"), is_exec_task=fan_tt in ("content-draft", "design-canvas", "data-analysis"))
-        return _execute_fast_run_spec(root=root, remote=remote, sync=sync, async_sync=async_sync, task_type=fan_tt, title=str(item.get("title") or "Fanout Task"), instructions=str(item.get("instructions") or item.get("prompt") or ""), project=item.get("project"), files=item.get("files"), diff=bool(item.get("diff", False)), extra_context=item.get("extra_context"), max_snapshot_kb=int(item.get("max_snapshot_kb") or 512), model=fan_m, thinking=fan_t, mode=str(item.get("mode") or getattr(args, "mode", "auto")), transport=str(item.get("transport") or getattr(args, "transport", "auto")), writeback=str(item.get("writeback") or "dom"), sync_repo=item.get("sync_repo"), allow_dirty=bool(item.get("allow_dirty", False)), timeout=fan_to, reuse_existing=ir, no_launch=bool(item.get("no_launch", False) or ir or fan_nl), synthetic=bool(item.get("synthetic", getattr(args, "synthetic", False))), cold=bool(getattr(args, "cold", False)), pool_size=conc)
+        return _execute_fast_run_spec(root=root, remote=remote, sync=sync, explicit_remote=_has_explicit_remote(args), async_sync=async_sync, task_type=fan_tt, title=str(item.get("title") or "Fanout Task"), instructions=str(item.get("instructions") or item.get("prompt") or ""), project=item.get("project"), files=item.get("files"), diff=bool(item.get("diff", False)), extra_context=item.get("extra_context"), max_snapshot_kb=int(item.get("max_snapshot_kb") or 512), model=fan_m, thinking=fan_t, mode=str(item.get("mode") or getattr(args, "mode", "auto")), transport=str(item.get("transport") or getattr(args, "transport", "auto")), writeback=str(item.get("writeback") or "dom"), sync_repo=item.get("sync_repo"), allow_dirty=bool(item.get("allow_dirty", False)), timeout=fan_to, reuse_existing=ir, no_launch=bool(item.get("no_launch", False) or ir or fan_nl), synthetic=bool(item.get("synthetic", getattr(args, "synthetic", False))), cold=bool(getattr(args, "cold", False)), pool_size=conc)
     results: List[Optional[Dict[str, Any]]] = [None] * len(specs)
     errors: List[Dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as pool:
