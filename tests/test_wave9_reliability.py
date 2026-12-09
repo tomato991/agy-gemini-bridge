@@ -508,7 +508,7 @@ def test_w9_streaming_watchdog_budgets_and_all_three_tiers(
     assert (b_hyd["ttft_s"], b_hyd["stream_idle_s"], b_hyd["thinking_idle_s"], b_hyd["max_wall_s"]) == (25.0, 30.0, 45.0, 150.0)
 
     b_neon = web_relay.resolve_stream_watchdog_budgets("4 Neon", "XHigh", None)
-    assert (b_neon["ttft_s"], b_neon["stream_idle_s"], b_neon["thinking_idle_s"], b_neon["max_wall_s"]) == (45.0, 30.0, 45.0, 240.0)
+    assert (b_neon["ttft_s"], b_neon["stream_idle_s"], b_neon["thinking_idle_s"], b_neon["max_wall_s"]) == (45.0, 30.0, 180.0, 240.0)
 
     b_small = web_relay.resolve_stream_watchdog_budgets("4 Neon", "XHigh", 60.0)
     assert b_small["max_wall_s"] == 60.0 and b_small["max_wall_strict"] is False
