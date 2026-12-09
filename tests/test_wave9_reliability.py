@@ -483,7 +483,15 @@ def test_w9_streaming_watchdog_budgets_and_all_three_tiers(
     assert (b_neon["ttft_s"], b_neon["stream_idle_s"], b_neon["thinking_idle_s"], b_neon["max_wall_s"]) == (45.0, 30.0, 45.0, 240.0)
 
     b_small = web_relay.resolve_stream_watchdog_budgets("4 Neon", "XHigh", 60.0)
-    assert b_small["max_wall_s"] == 60.0
+    assert b_small["max_wall_s"] == 60.0 and b_small["max_wall_strict"] is False
+
+    b_large = web_relay.resolve_stream_watchdog_budgets("4 Neon", "XHigh", 360.0)
+    assert b_large["max_wall_s"] == 360.0 and b_large["ttft_s"] == 45.0 and b_large["max_wall_strict"] is False
+
+    monkeypatch.setenv("AGY_BRIDGE_MAX_WALL_S", "12.0")
+    b_env = web_relay.resolve_stream_watchdog_budgets("4 Neon", "XHigh", 360.0)
+    assert b_env["max_wall_s"] == 12.0 and b_env["max_wall_strict"] is True
+    monkeypatch.delenv("AGY_BRIDGE_MAX_WALL_S", raising=False)
 
     # Tier 1 (ttft_s) via relay_via_web_gemini with no-op sleep (virtualized eff_now)
     monkeypatch.setenv("AGY_BRIDGE_TTFT_S", "3.0")
@@ -770,7 +778,9 @@ def test_w9_worker_crash_retry_auth_no_retry_and_sigterm_trap(
             "created_at_ts": time.time(),
         },
     )
+    ready_sig = tmp_path / "sig_worker_ready.flag"
     runner_py = (
+        f"from pathlib import Path\n"
         f"import sys, time\n"
         f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
         f"import autopilot\n"
@@ -778,6 +788,7 @@ def test_w9_worker_crash_retry_auth_no_retry_and_sigterm_trap(
         f"def _slow(_ns):\n"
         f"    sys.stderr.write('worker-sigterm-stderr-evidence\\n')\n"
         f"    sys.stderr.flush()\n"
+        f"    Path({str(ready_sig)!r}).write_text('1', encoding='utf-8')\n"
         f"    time.sleep(30)\n"
         f"bridge.cmd_run = _slow\n"
         f"raise SystemExit(autopilot._main(['_worker', '--job-id', 'bg-sigterm-trap-1']))\n"
@@ -790,11 +801,10 @@ def test_w9_worker_crash_retry_auth_no_retry_and_sigterm_trap(
     ) as proc:
         dl = time.monotonic() + 5.0
         while time.monotonic() < dl:
-            cur = autopilot._read_job_file(jpath_sig)
-            if cur and cur.get("status") == "running":
+            if ready_sig.exists():
                 break
             time.sleep(0.02)
-        time.sleep(0.05)
+        assert ready_sig.exists(), "worker did not enter _slow in time"
         proc.send_signal(signal.SIGTERM)
         proc.wait(timeout=5.0)
     rec_sig = autopilot.get_job("bg-sigterm-trap-1")

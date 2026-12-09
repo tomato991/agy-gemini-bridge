@@ -384,11 +384,14 @@ def resolve_stream_watchdog_budgets(model: Optional[str] = None, thinking: Optio
     env_think = _parse_pos_float_env(se, "AGY_BRIDGE_THINKING_IDLE_S")
     thinking_idle_s = env_think if env_think is not None else (round(stream_idle_s * 1.5, 3) if env_idle is not None else DEFAULT_WATCHDOG_THINKING_IDLE_S)
     env_wall = _parse_pos_float_env(se, "AGY_BRIDGE_MAX_WALL_S")
-    base_wall = env_wall if env_wall is not None else (DEFAULT_MAX_WALL_HEAVY_S if heavy else DEFAULT_MAX_WALL_LIGHT_S)
-    max_wall_s = base_wall
-    if timeout_seconds is not None and float(timeout_seconds) > 0.0:
-        max_wall_s = min(base_wall, float(timeout_seconds))
-    return {"ttft_s": float(ttft_s), "stream_idle_s": float(stream_idle_s), "thinking_idle_s": float(thinking_idle_s), "max_wall_s": float(max_wall_s), "is_heavy": bool(heavy)}
+    base_wall = DEFAULT_MAX_WALL_HEAVY_S if heavy else DEFAULT_MAX_WALL_LIGHT_S
+    if env_wall is not None:
+        max_wall_s, max_wall_strict = float(env_wall), True
+    elif timeout_seconds is not None and float(timeout_seconds) > 0.0:
+        max_wall_s, max_wall_strict = float(timeout_seconds), False
+    else:
+        max_wall_s, max_wall_strict = float(base_wall), False
+    return {"ttft_s": float(ttft_s), "stream_idle_s": float(stream_idle_s), "thinking_idle_s": float(thinking_idle_s), "max_wall_s": float(max_wall_s), "max_wall_strict": bool(max_wall_strict), "is_heavy": bool(heavy)}
 
 def suggested_retry_timeout(current_timeout_s: float) -> int:
     with contextlib.suppress(TypeError, ValueError):
@@ -2353,8 +2356,10 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
                 force_legacy_grace = os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower() in ("1", "true", "yes", "on") and not any(os.environ.get(k, "").strip() for k in ("AGY_BRIDGE_TTFT_S", "AGY_BRIDGE_STREAM_IDLE_S", "AGY_BRIDGE_MAX_WALL_S"))
                 eff_wall_cap = float(timeout) if force_legacy_grace else wd_cfg["max_wall_s"]
                 send_t0 = time.monotonic()
-                base_dl, grace_cap = send_t0 + max(1.0 if not force_legacy_grace else 15.0, eff_wall_cap), (_eff_grace_cap(timeout) if force_legacy_grace else 0)
-                hard_dl = base_dl + grace_cap
+                eff_wall_span = max(1.0 if not force_legacy_grace else 15.0, eff_wall_cap)
+                grace_cap = (_eff_grace_cap(timeout) if (force_legacy_grace or not wd_cfg.get("max_wall_strict")) else 0)
+                base_dl, hard_dl = send_t0 + eff_wall_span, send_t0 + eff_wall_span + grace_cap
+                hard_wall_span = eff_wall_span + grace_cap
                 tracker = StreamSettleTracker(
                     baseline_count=initial_count,
                     min_stable_hits=3,
@@ -2362,7 +2367,7 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
                     ttft_s=None if force_legacy_grace else wd_cfg["ttft_s"],
                     stream_idle_s=None if force_legacy_grace else wd_cfg["stream_idle_s"],
                     thinking_idle_s=None if force_legacy_grace else wd_cfg["thinking_idle_s"],
-                    max_wall_s=None if force_legacy_grace else wd_cfg["max_wall_s"],
+                    max_wall_s=None if force_legacy_grace else eff_wall_span,
                     started_at=send_t0,
                 )
                 last_md, v_off, timed_out, wd_hit = "", 0.0, True, None
@@ -2379,8 +2384,11 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
                     if snap.settled:
                         timed_out = False
                         break
-                    if not force_legacy_grace and (wd_hit := tracker.check_watchdog(eff_now, has_spinner=spin_act)) is not None:
-                        break
+                    if not force_legacy_grace:
+                        if not wd_cfg.get("max_wall_strict") and grace_cap > 0 and (eff_now - send_t0) >= eff_wall_span:
+                            tracker.max_wall_s = hard_wall_span if GeminiRelayDriver.should_extend_grace(tracker, eff_now, wd_cfg["stream_idle_s"]) else eff_wall_span
+                        if (wd_hit := tracker.check_watchdog(eff_now, has_spinner=spin_act)) is not None:
+                            break
                     t0 = time.monotonic()
                     time.sleep(1.0)
                     if (time.monotonic() - t0) < 0.1:
@@ -2524,6 +2532,8 @@ def should_retry_unsubmitted_blank(
     response_len: int,
     submit_retry_used: bool,
     editor_has_text: Optional[bool] = None,
+    retry_at_s: float = 75.0,
+    fast_fail_at_s: float = 95.0,
 ) -> str:
     """Return 'retry_send', 'fast_fail', or 'none' for a bare /app turn stuck after Send."""
     if int(response_count) > int(initial_count) or int(response_len) > 0:
@@ -2533,12 +2543,12 @@ def should_retry_unsubmitted_blank(
     if not path.rstrip("/").endswith("/app"):
         return "none"
     elapsed = float(elapsed_since_send_s)
-    if elapsed < 75.0:
+    if elapsed < float(retry_at_s):
         return "none"
     if stop_active or has_spinner:
         return "none" if elapsed < 95.0 else "fast_fail"
     if submit_retry_used:
-        return "fast_fail" if elapsed >= 95.0 else "none"
+        return "fast_fail" if elapsed >= float(fast_fail_at_s) else "none"
     if editor_has_text is False:
         return "fast_fail"
     return "retry_send"
@@ -2774,12 +2784,16 @@ __TAB_OPEN_BLOCK__
             _wd_cfg = resolve_stream_watchdog_budgets(selected_model, THINKING, hop_timeout_s)
             _force_legacy_grace = os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower() in ("1", "true", "yes", "on") and not any(os.environ.get(k, "").strip() for k in ("AGY_BRIDGE_TTFT_S", "AGY_BRIDGE_STREAM_IDLE_S", "AGY_BRIDGE_MAX_WALL_S"))
             _eff_hop_wall = float(hop_timeout_s) if _force_legacy_grace else float(_wd_cfg["max_wall_s"])
+            _allow_wall_grace = _force_legacy_grace or (not _wd_cfg.get("max_wall_strict"))
             base_deadline, _env_grace = send_started_at + _eff_hop_wall, os.environ.get("AGY_BRIDGE_STREAM_GRACE_SECONDS", "").strip()
             try: grace_cap_s = max(0, min(720, int(float(_env_grace)))) if _env_grace else min(360, max(120, int(hop_timeout_s)))
             except Exception: grace_cap_s = min(360, max(120, int(hop_timeout_s)))
-            if not _force_legacy_grace: grace_cap_s = 0
-            elif not (int(TIMEOUT_S) >= 30 or os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower() in ("1", "true", "yes", "on")): grace_cap_s = 0
+            if not _allow_wall_grace: grace_cap_s = 0
+            elif not (int(TIMEOUT_S) >= 30 or _force_legacy_grace): grace_cap_s = 0
             hard_deadline, img_wait_dl = min(cascade_deadline, base_deadline + grace_cap_s), time.monotonic() + min(float(hop_timeout_s), 90.0)
+            _hard_wall_span = max(_eff_hop_wall, min(max(_eff_hop_wall, cascade_deadline - send_started_at), _eff_hop_wall + grace_cap_s))
+            _blank_retry_s = 75.0 if _force_legacy_grace else min(75.0, max(12.0, round(float(_wd_cfg["ttft_s"]) * 0.6, 2)))
+            _blank_fast_fail_s = 95.0 if _force_legacy_grace else min(95.0, max(_blank_retry_s + 5.0, float(_wd_cfg["ttft_s"]) - 1.0))
             tracker = StreamSettleTracker(
                 baseline_count=initial_count,
                 min_stable_hits=3,
@@ -2814,18 +2828,7 @@ __TAB_OPEN_BLOCK__
                     sig_ovr = cur_sig if (cur_len > 0 or cur_img_cnt > 0 or cur_svg_cnt > 0) else None
                 last_snap = tracker.update(text=tracker_text, response_count=int(probe.get("count") or 0), stop_visible=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), img_count=cur_img_cnt, now=eff_now, require_img=(TOOL_MODE == "create_image" and time.monotonic() < img_wait_dl), sig_override=sig_ovr, unclosed_fence=bool(probe["unclosedFence"]) if "unclosedFence" in probe else (None if isinstance(cur_norm, str) else False), text_len_override=len_ovr, href_or_path=str(probe.get("href") or ""), thoughts_len=int(probe.get("thoughtsLen") or 0))
                 if last_snap.settled: settled = True; break
-                if not _force_legacy_grace and (wd_hit := tracker.check_watchdog(eff_now, has_spinner=bool(probe.get("hasSpinner")))) is not None: break
-                if "thoughtsLen" in probe:
-                    _th_len = int(probe.get("thoughtsLen") or 0)
-                    if cur_len == 0 and cur_img_cnt == 0 and cur_svg_cnt == 0 and bool(probe.get("stopActive")) and _th_len == 0:
-                        if dead_spinner_since is None: dead_spinner_since = eff_now
-                        elif (eff_now - dead_spinner_since) >= 120.0:
-                            upstream_error = True
-                            last_err = f"Upstream Gemini dead_empty_spinner on model {selected_model} (len=0, thoughtsLen=0, stopActive=True for {eff_now - dead_spinner_since:.1f}s)"
-                            break
-                    else:
-                        dead_spinner_since = None
-                _blank_act = should_retry_unsubmitted_blank(elapsed_since_send_s=eff_now - send_started_at, href_or_path=str(probe.get("href") or ""), response_count=int(probe.get("count") or 0), initial_count=initial_count, stop_active=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), response_len=cur_len, submit_retry_used=submit_retry_used)
+                _blank_act = should_retry_unsubmitted_blank(elapsed_since_send_s=eff_now - send_started_at, href_or_path=str(probe.get("href") or ""), response_count=int(probe.get("count") or 0), initial_count=initial_count, stop_active=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), response_len=cur_len, submit_retry_used=submit_retry_used, retry_at_s=_blank_retry_s, fast_fail_at_s=_blank_fast_fail_s)
                 if _blank_act == "retry_send":
                     _ed_has = False
                     try:
@@ -2836,7 +2839,7 @@ __TAB_OPEN_BLOCK__
                             _ed_has = bool(_ed_res.strip())
                     except Exception:
                         _ed_has = False
-                    _blank_act = should_retry_unsubmitted_blank(elapsed_since_send_s=eff_now - send_started_at, href_or_path=str(probe.get("href") or ""), response_count=int(probe.get("count") or 0), initial_count=initial_count, stop_active=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), response_len=cur_len, submit_retry_used=submit_retry_used, editor_has_text=_ed_has)
+                    _blank_act = should_retry_unsubmitted_blank(elapsed_since_send_s=eff_now - send_started_at, href_or_path=str(probe.get("href") or ""), response_count=int(probe.get("count") or 0), initial_count=initial_count, stop_active=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), response_len=cur_len, submit_retry_used=submit_retry_used, editor_has_text=_ed_has, retry_at_s=_blank_retry_s, fast_fail_at_s=_blank_fast_fail_s)
                     if _blank_act == "retry_send":
                         try:
                             _clicked = bool(_s_js("(" + COMPOSER_DOM_JS_FN + ")().clickSendButton()"))
@@ -2850,6 +2853,20 @@ __TAB_OPEN_BLOCK__
                     upstream_error = True
                     last_err = f"submit_not_accepted on model {selected_model} (stuck on bare /app after {eff_now - send_started_at:.1f}s)"
                     break
+                if not _force_legacy_grace:
+                    if not _wd_cfg.get("max_wall_strict") and grace_cap_s > 0 and (eff_now - send_started_at) >= _eff_hop_wall:
+                        tracker.max_wall_s = _hard_wall_span if GeminiRelayDriver.should_extend_grace(tracker, eff_now, _wd_cfg["stream_idle_s"]) else _eff_hop_wall
+                    if (wd_hit := tracker.check_watchdog(eff_now, has_spinner=bool(probe.get("hasSpinner")))) is not None: break
+                if "thoughtsLen" in probe:
+                    _th_len = int(probe.get("thoughtsLen") or 0)
+                    if cur_len == 0 and cur_img_cnt == 0 and cur_svg_cnt == 0 and bool(probe.get("stopActive")) and _th_len == 0:
+                        if dead_spinner_since is None: dead_spinner_since = eff_now
+                        elif (eff_now - dead_spinner_since) >= 120.0:
+                            upstream_error = True
+                            last_err = f"Upstream Gemini dead_empty_spinner on model {selected_model} (len=0, thoughtsLen=0, stopActive=True for {eff_now - dead_spinner_since:.1f}s)"
+                            break
+                    else:
+                        dead_spinner_since = None
                 t0 = time.monotonic(); wait(0.8)
                 if (time.monotonic() - t0) < 0.05: v_off += 0.8
             mid_timeout, mid_stop = (not upstream_error and not settled), False
