@@ -712,9 +712,10 @@ def _extract_proxy_server_port(args: Sequence[str]) -> Optional[int]:
         if s == "--proxy-server" and idx + 1 < len(args):
             raw_val = str(args[idx + 1] or "").strip()
             break
+    raw_val = raw_val.strip("\"'")
     if not raw_val:
         return None
-    parts = [p.strip() for p in raw_val.split(";") if p.strip()]
+    parts = [p.strip().strip("\"'") for p in re.split(r"[;,]", raw_val) if p.strip()]
     ordered = sorted(parts, key=lambda p: (0 if p.lower().startswith("https=") else 1))
     for item in ordered:
         cand = item.split("=", 1)[1].strip() if "=" in item and "://" not in item.split("=", 1)[0] else item
@@ -724,6 +725,26 @@ def _extract_proxy_server_port(args: Sequence[str]) -> Optional[int]:
             if 1 <= port <= 65535:
                 return port
     return None
+
+def _has_cdp_port_zero(args: Sequence[str]) -> bool:
+    for i, a in enumerate(args):
+        if a.startswith("--remote-debugging-port=") and a.split("=", 1)[1].strip() in ("", "0"):
+            return True
+        if a == "--remote-debugging-port" and i + 1 < len(args) and str(args[i + 1]).strip() in ("", "0"):
+            return True
+    return False
+
+def _has_nonzero_cdp_port(args: Sequence[str]) -> bool:
+    for i, a in enumerate(args):
+        if a.startswith("--remote-debugging-port="):
+            v = a.split("=", 1)[1].strip()
+            if v.isdigit() and int(v) > 0:
+                return True
+        if a == "--remote-debugging-port" and i + 1 < len(args):
+            v = str(args[i + 1]).strip()
+            if v.isdigit() and int(v) > 0:
+                return True
+    return False
 
 def audit_chrome_proxy_split_brain(*, chrome_pid: Optional[int] = None, cdp_port: Optional[int] = None, expected_proxy_port: Optional[int] = None, residential_port: int = 7897, pinned_proxy_port: int = 7890, proc_root: Union[str, Path] = "/proc", tcp_probe_fn: Optional[Any] = None, probe_timeout_s: float = 0.008, cfg: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
     """Fast (<20ms) /proc cmdline audit detecting Chrome proxy split-brain without false-tripping :7890 users."""
@@ -751,6 +772,10 @@ def audit_chrome_proxy_split_brain(*, chrome_pid: Optional[int] = None, cdp_port
         cdp_roots = [(pid, args) for pid, args in roots if want_flag in args or any(args[i] == "--remote-debugging-port" and i + 1 < len(args) and args[i + 1] == str(int(cdp_port)) for i in range(len(args)))]
         if cdp_roots:
             roots = cdp_roots
+    else:
+        non_ephemeral = [r for r in roots if not _has_cdp_port_zero(r[1])]
+        if non_ephemeral:
+            roots = sorted(non_ephemeral, key=lambda r: (0 if _has_nonzero_cdp_port(r[1]) else 1))
     for pid, args in roots:
         checked_pids.append(pid)
         p_port = _extract_proxy_server_port(args)
