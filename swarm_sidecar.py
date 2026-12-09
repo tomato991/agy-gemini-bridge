@@ -51,11 +51,26 @@ from _bridge_util import (
 
 SIDECAR_VERSION = "3.2.0"
 DEFAULT_INTERVAL_S = 5.0
-MAX_WORKTREES_SCAN = 8
+MAX_WORKTREES_SCAN = 12
 WORKTREE_DIFF_MIN_LINES = 60
 WORKTREE_COOLDOWN_S = 300.0
 RECENT_SESSION_MAX_AGE_S = 1800.0
 RECENT_COMMIT_MAX_AGE_S = 900.0
+WORKTREE_ACTIVE_MTIME_S = 900.0
+WORKTREE_SCAN_BUDGET_S = 0.045
+_WORKTREE_WALK_SKIP_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".cache",
+    "target",
+})
 MAX_DIFF_BYTES = 32768
 MAX_STAGED_DIFF_BYTES = 49152
 MAX_INLINE_DIFF_BYTES = 10240
@@ -882,10 +897,166 @@ def wake_sidecar(
     return wp
 
 
+def _is_pytest_unredirected_home() -> bool:
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    with contextlib.suppress(Exception):
+        import pwd
+
+        real_home = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+        cur_home = os.path.realpath(str(_home_dir()))
+        return cur_home == real_home
+    return True
+
+
+def _worktree_scan_roots(scan_roots: Optional[Sequence[Any]] = None) -> List[Path]:
+    if scan_roots is not None:
+        return [Path(r).expanduser() for r in scan_roots if str(r or "").strip()]
+    if "AGY_WORKTREE_SCAN_ROOTS" in os.environ:
+        raw = str(os.environ.get("AGY_WORKTREE_SCAN_ROOTS") or "").strip()
+        return [Path(p).expanduser() for p in raw.split(os.pathsep) if p.strip()] if raw else []
+    if _is_pytest_unredirected_home():
+        return []
+    h = _home_dir()
+    return [
+        h / ".gemini" / "antigravity-cli" / "worktrees",
+        h / ".gemini" / "antigravity" / "worktrees",
+    ]
+
+
+def _tmp_worktree_scan_root(tmp_scan_root: Optional[Any] = None) -> Optional[Path]:
+    if tmp_scan_root is not None:
+        s = str(tmp_scan_root).strip()
+        return Path(s).expanduser() if s else None
+    if "AGY_TMP_WORKTREE_ROOT" in os.environ:
+        s = str(os.environ.get("AGY_TMP_WORKTREE_ROOT") or "").strip()
+        return Path(s).expanduser() if s else None
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    return Path("/tmp")
+
+
+def _worktree_activity_mtime(wt_path: str, *, deadline: float) -> Optional[float]:
+    max_mt: Optional[float] = None
+
+    def _bump(p: str) -> None:
+        nonlocal max_mt
+        with contextlib.suppress(OSError):
+            mt = os.stat(p).st_mtime
+            if max_mt is None or mt > max_mt:
+                max_mt = mt
+
+    _bump(wt_path)
+    git_p = os.path.join(wt_path, ".git")
+    _bump(git_p)
+    if os.path.isdir(git_p):
+        _bump(os.path.join(git_p, "index"))
+        _bump(os.path.join(git_p, "HEAD"))
+    elif os.path.isfile(git_p):
+        with contextlib.suppress(OSError), open(git_p, "rb") as fh:
+            line = fh.read(512).decode("utf-8", errors="ignore").strip()
+        if line.lower().startswith("gitdir:"):
+            gdir = line.split(":", 1)[1].strip()
+            if gdir:
+                if not os.path.isabs(gdir):
+                    gdir = os.path.normpath(os.path.join(wt_path, gdir))
+                _bump(gdir)
+                _bump(os.path.join(gdir, "index"))
+                _bump(os.path.join(gdir, "HEAD"))
+
+    # Bounded shallow scan catches in-place dirty edits before git add/commit.
+    queue: List[Tuple[str, int]] = [(wt_path, 0)]
+    stat_budget = 160
+    while queue and stat_budget > 0 and time.monotonic() < deadline:
+        cur_dir, depth = queue.pop(0)
+        with contextlib.suppress(OSError), os.scandir(cur_dir) as it:
+            for ent in it:
+                if stat_budget <= 0 or time.monotonic() >= deadline:
+                    break
+                name = ent.name
+                if name in _WORKTREE_WALK_SKIP_DIRS or name in SKIP_DYNAMIC_STATE_FILES:
+                    continue
+                stat_budget -= 1
+                with contextlib.suppress(OSError):
+                    st = ent.stat(follow_symlinks=False)
+                    if max_mt is None or st.st_mtime > max_mt:
+                        max_mt = st.st_mtime
+                    if depth < 2 and not name.startswith(".") and ent.is_dir(follow_symlinks=False):
+                        queue.append((ent.path, depth + 1))
+    return max_mt
+
+
+def _collect_fs_worktree_candidates(
+    eff_now: float,
+    *,
+    scan_roots: Optional[Sequence[Any]] = None,
+    tmp_scan_root: Optional[Any] = None,
+) -> List[str]:
+    deadline = time.monotonic() + WORKTREE_SCAN_BUDGET_S
+    raw_cands: List[str] = []
+    seen_raw: set = set()
+
+    def _queue_git_cand(p: str) -> None:
+        if p not in seen_raw and os.path.exists(os.path.join(p, ".git")):
+            seen_raw.add(p)
+            raw_cands.append(p)
+
+    for root_p in _worktree_scan_roots(scan_roots):
+        if time.monotonic() >= deadline or not root_p.is_dir():
+            continue
+        with contextlib.suppress(OSError), os.scandir(root_p) as it:
+            for ent in it:
+                if time.monotonic() >= deadline:
+                    break
+                if ent.name.startswith(".") or not ent.is_dir(follow_symlinks=False):
+                    continue
+                if os.path.exists(os.path.join(ent.path, ".git")):
+                    _queue_git_cand(ent.path)
+                    continue
+                with contextlib.suppress(OSError), os.scandir(ent.path) as sub_it:
+                    for sub in sub_it:
+                        if time.monotonic() >= deadline:
+                            break
+                        if sub.name.startswith(".") or not sub.is_dir(follow_symlinks=False):
+                            continue
+                        _queue_git_cand(sub.path)
+
+    tmp_root = _tmp_worktree_scan_root(tmp_scan_root)
+    if tmp_root is not None and time.monotonic() < deadline and tmp_root.is_dir():
+        with contextlib.suppress(OSError), os.scandir(tmp_root) as it:
+            for ent in it:
+                if time.monotonic() >= deadline:
+                    break
+                name = ent.name
+                if (
+                    name.startswith(".")
+                    or name.startswith("pytest-of-")
+                    or name.startswith("tmp")
+                    or "-wt-" not in name
+                    or not ent.is_dir(follow_symlinks=False)
+                ):
+                    continue
+                _queue_git_cand(ent.path)
+
+    scored: List[Tuple[float, str]] = []
+    for cand in raw_cands:
+        if time.monotonic() >= deadline:
+            break
+        mt = _worktree_activity_mtime(cand, deadline=deadline)
+        if mt is None:
+            continue
+        if (eff_now - mt) <= WORKTREE_ACTIVE_MTIME_S:
+            scored.append((mt, cand))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [cand for _, cand in scored]
+
+
 def _discover_active_worktrees(
     eff_now: float,
     *,
     extra_worktrees: Optional[Sequence[str]] = None,
+    scan_roots: Optional[Sequence[Any]] = None,
+    tmp_scan_root: Optional[Any] = None,
 ) -> List[str]:
     sdir = _sessions_dir()
     seed_cwds: List[Tuple[float, str]] = []
@@ -977,6 +1148,15 @@ def _discover_active_worktrees(
         if len(discovered) >= MAX_WORKTREES_SCAN:
             break
         _add_verified(str(raw_extra))
+    if len(discovered) < MAX_WORKTREES_SCAN:
+        for fs_cand in _collect_fs_worktree_candidates(
+            eff_now,
+            scan_roots=scan_roots,
+            tmp_scan_root=tmp_scan_root,
+        ):
+            if len(discovered) >= MAX_WORKTREES_SCAN:
+                break
+            _add_verified(fs_cand)
     return discovered
 
 
@@ -1023,6 +1203,12 @@ def _fn_accepts_kwarg(fn: Any, kwarg: str) -> bool:
     return False
 
 
+_WORKTREE_HOME_PREFIXES = (
+    "/.gemini/antigravity-cli/worktrees/",
+    "/.gemini/antigravity/worktrees/",
+)
+
+
 def _is_dynamic_state_path(path_str: str) -> bool:
     norm = str(path_str or "").replace("\\", "/").strip()
     if not norm:
@@ -1031,6 +1217,10 @@ def _is_dynamic_state_path(path_str: str) -> bool:
     if base in SKIP_DYNAMIC_STATE_FILES or base.endswith((".jsonl", ".log", ".lock")):
         return True
     padded = "/" + norm.lstrip("/")
+    for wt_pfx in _WORKTREE_HOME_PREFIXES:
+        if wt_pfx in padded:
+            padded = "/" + padded.split(wt_pfx, 1)[1].lstrip("/")
+            break
     return any(seg in padded for seg in SKIP_DYNAMIC_STATE_SEGS)
 
 
