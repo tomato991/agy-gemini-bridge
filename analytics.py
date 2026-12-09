@@ -61,7 +61,7 @@ _TRIG_ACTS, _LOCAL_CH = frozenset({"nudge", "would_deny", "deny"}), frozenset({"
 _WEB_MAP = {"neon\n\u9ad8": "4 Neon", "neon": "4 Neon", "4 neon": "4 Neon", "hydrogen\n\u9ad8": "4 Hydrogen", "hydrogen": "4 Hydrogen", "4 hydrogen": "4 Hydrogen", "carbon\n\u4f4e": "4 Carbon", "carbon": "4 Carbon", "4 carbon": "4 Carbon", "\u81ea\u52a8": "auto", "auto": "auto"}
 _SP_RAW_EVS = frozenset(("unknown_width", "prompt_nudge", "would_deny", "deny", "bridge_started", "bridge_collected", "bridge_run", "guard_decision", "soft_nudge", "stop_audit"))
 _SP_UETS = frozenset(("guard_decision", "bridge_started", "bridge_collected", "stop_audit"))
-_SP_KEEP = frozenset(("event", "event_type", "ts", "ts_utc", "event_id", "decision_id", "last_decision_id", "trigger_id", "task_id", "audit_id", "episode_id", "mode", "policy_version", "date_local", "session_hash", "session_key", "conversation_hash", "candidate", "eligible", "unknown_width", "action", "reason", "intent_tier", "intent_score", "bg_skip_reason", "role", "role_label", "recommended_model", "model", "web_model", "status", "result", "suppressed_count", "background_dispatched", "schema_version", "agy_session_id", "job_id", "file_sha", "file_shas", "artifact_content_sha256", "digest_key", "digest_keys", "source_kind", "result_path", "result_paths", "task_ids", "tier0_count", "cached_count", "cached", "tier", "digest_tier", "source", "kind"))
+_SP_KEEP = frozenset(("event", "event_type", "ts", "ts_utc", "event_id", "decision_id", "last_decision_id", "trigger_id", "task_id", "audit_id", "episode_id", "mode", "policy_version", "date_local", "session_hash", "session_key", "conversation_hash", "candidate", "eligible", "unknown_width", "action", "reason", "intent_tier", "intent_score", "bg_skip_reason", "role", "role_label", "recommended_model", "model", "web_model", "status", "result", "suppressed_count", "background_dispatched", "schema_version", "agy_session_id", "cache_epoch_id", "job_id", "file_sha", "file_shas", "artifact_content_sha256", "digest_key", "digest_keys", "source_kind", "result_path", "result_paths", "task_ids", "tier0_count", "cached_count", "cached", "tier", "digest_tier", "source", "kind"))
 _SA_RES_IDX = {"collected": 0, "pack_or_relay_uncollected": 1, "background_in_flight": 2, "not_applicable": 3}
 _SW_EV_IDX = {"swarm_s1_injected": 0, "swarm_digest_predispatched": 3, "readonly_role_redirected": 4, "m1_failopen_retry": 5, "subagent_denied_to_bridge": 6, "b8_stale_reset": 7}
 _INT_OPT = frozenset(("elapsed_ms", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms"))
@@ -389,6 +389,10 @@ def _deduplicate_task_events(events, *, include_uncollected=False):
                 rec["ts_utc"] = ev_ts
             for k in _TASK_STR:
                 if e.get(k): rec[k] = str(e[k]).strip()
+            if not rec["artifact_content_sha256"] and e.get("file_sha"):
+                rec["artifact_content_sha256"] = str(e["file_sha"]).strip()
+            if not rec["digest_key"] and isinstance(e.get("digest_keys"), list):
+                rec["digest_key"] = next((str(x).strip() for x in e["digest_keys"] if str(x or "").strip()), "")
             for k in _TASK_INT:
                 if (x := _to_int(e.get(k))) is not None: rec[k] = max(rec[k], x)
             for k in _TASK_BOOL:
@@ -816,7 +820,7 @@ def _ingest_ev(buckets, sp_map, ev, *, leg, ev_raw, bulk_sa=True, bk_cache=None)
                 sp_sa["ts"] = ts_v
             if (sh_v := g("session_hash") or g("session_key")):
                 sp_sa["session_hash"] = sh_v
-            for ak in ("agy_session_id", "task_id", "job_id", "file_sha", "artifact_content_sha256", "digest_key", "source_kind"):
+            for ak in ("agy_session_id", "cache_epoch_id", "task_id", "job_id", "file_sha", "artifact_content_sha256", "digest_key", "source_kind"):
                 if (av := _s(ev, ak)):
                     sp_sa[ak] = av
             sp_map.setdefault(bkey, []).append(sp_sa)
@@ -887,7 +891,7 @@ def _ingest_ev(buckets, sp_map, ev, *, leg, ev_raw, bulk_sa=True, bk_cache=None)
             sp_sw["last_decision_id"] = ld_v
         if ep_t is not None:
             sp_sw["episode_id"] = ep_t[1]
-        for ak in ("agy_session_id", "task_id", "job_id", "file_sha", "digest_key", "source_kind"):
+        for ak in ("agy_session_id", "cache_epoch_id", "task_id", "job_id", "file_sha", "digest_key", "source_kind"):
             if (av := _s(ev, ak)):
                 sp_sw[ak] = av
         for lk in ("digest_keys", "file_shas", "task_ids"):
@@ -907,9 +911,12 @@ def _ingest_ev(buckets, sp_map, ev, *, leg, ev_raw, bulk_sa=True, bk_cache=None)
             sp_c["last_decision_id"] = ld_v
         if ep_t is not None:
             sp_c["episode_id"] = ep_t[1]
-        for ak in ("agy_session_id", "task_id", "job_id", "file_sha", "artifact_content_sha256", "digest_key", "source_kind"):
+        for ak in ("agy_session_id", "cache_epoch_id", "task_id", "job_id", "file_sha", "artifact_content_sha256", "digest_key", "source_kind"):
             if (av := _s(ev, ak)):
                 sp_c[ak] = av
+        for lk in ("digest_keys", "file_shas", "task_ids"):
+            if isinstance(lv := g(lk), list) and lv:
+                sp_c[lk] = [str(x).strip() if x is not None else "" for x in lv]
         sp_map.setdefault(bkey, []).append(sp_c)
         return d_str, syn
     if ev_raw in _SP_RAW_EVS or u_et in _SP_UETS or did:
@@ -1257,6 +1264,7 @@ def _append_consumed_ref(d, sp, ep_ts, *, source_kind, file_sha="", task_id="", 
     d["consumed_refs"].append({
         "ts_epoch": float(ep_ts) if ep_ts is not None else 0.0,
         "agy_session_id": _s(sp, "agy_session_id"),
+        "cache_epoch_id": _s(sp, "cache_epoch_id"),
         "session_hash": _s(sp, "session_hash") or _s(sp, "session_key"),
         "task_id": task_id,
         "job_id": _s(sp, "job_id"),
@@ -1264,6 +1272,19 @@ def _append_consumed_ref(d, sp, ep_ts, *, source_kind, file_sha="", task_id="", 
         "digest_key": digest_key,
         "source_kind": source_kind,
     })
+
+def _expand_consumed_refs(d, sp, ep_ts, sess_key, ep_k, *, source_kind):
+    dks = [str(x).strip() if x is not None else "" for x in sp["digest_keys"]] if isinstance(sp.get("digest_keys"), list) else ([_s(sp, "digest_key")] if _s(sp, "digest_key") else [])
+    fshas = [str(x).strip() if x is not None else "" for x in sp["file_shas"]] if isinstance(sp.get("file_shas"), list) else ([fsh] if (fsh := _s(sp, "file_sha") or _s(sp, "artifact_content_sha256")) else [])
+    tids = [str(x).strip() if x is not None else "" for x in sp["task_ids"]] if isinstance(sp.get("task_ids"), list) else ([_s(sp, "task_id")] if _s(sp, "task_id") else [])
+    n_refs = max(len(dks), len(fshas), len(tids))
+    if n_refs <= 0 or not (any(dks) or any(fshas) or any(tids)):
+        return False
+    if ep_ts is not None:
+        d["ad_ts"].append([ep_ts, sess_key, _s(sp, "last_decision_id") or _s(sp, "decision_id"), ep_k])
+    for idx_r in range(n_refs):
+        _append_consumed_ref(d, sp, ep_ts, source_kind=source_kind, file_sha=fshas[idx_r] if idx_r < len(fshas) else "", task_id=tids[idx_r] if idx_r < len(tids) else "", digest_key=dks[idx_r] if idx_r < len(dks) else "")
+    return True
 
 def _fold_auto_sp(d, sp, eff_d, ws=""):
     et, ud = (_s(sp, "event_type") or _s(sp, "event")).lower(), _s(sp, "_ud") or _udate(sp) or eff_d
@@ -1315,19 +1336,13 @@ def _fold_auto_sp(d, sp, eff_d, ws=""):
             t0_n, ca_n = _digest_inline_counts(sp)
             d["sw"][1] += t0_n
             d["sw"][2] += ca_n
-        dks = [str(x).strip() if x is not None else "" for x in sp["digest_keys"]] if isinstance(sp.get("digest_keys"), list) else ([_s(sp, "digest_key")] if _s(sp, "digest_key") else [])
-        fshas = [str(x).strip() if x is not None else "" for x in sp["file_shas"]] if isinstance(sp.get("file_shas"), list) else ([_s(sp, "file_sha")] if _s(sp, "file_sha") else [])
-        tids = [str(x).strip() if x is not None else "" for x in sp["task_ids"]] if isinstance(sp.get("task_ids"), list) else ([_s(sp, "task_id")] if _s(sp, "task_id") else [])
-        n_refs = max(len(dks), len(fshas), len(tids))
-        if n_refs > 0 and (any(dks) or any(fshas) or any(tids)):
+        _expand_consumed_refs(d, sp, ep_ts, sess_key, ep_k, source_kind="swarm_digest_inlined")
+    elif et == "bridge_result_consumed":
+        sk_c = _s(sp, "source_kind") or "bridge_result_consumed"
+        if not _expand_consumed_refs(d, sp, ep_ts, sess_key, ep_k, source_kind=sk_c):
             if ep_ts is not None:
                 d["ad_ts"].append([ep_ts, sess_key, _s(sp, "last_decision_id") or _s(sp, "decision_id"), ep_k])
-            for idx_r in range(n_refs):
-                _append_consumed_ref(d, sp, ep_ts, source_kind="swarm_digest_inlined", file_sha=fshas[idx_r] if idx_r < len(fshas) else "", task_id=tids[idx_r] if idx_r < len(tids) else "", digest_key=dks[idx_r] if idx_r < len(dks) else "")
-    elif et == "bridge_result_consumed":
-        if ep_ts is not None:
-            d["ad_ts"].append([ep_ts, sess_key, _s(sp, "last_decision_id") or _s(sp, "decision_id"), ep_k])
-        _append_consumed_ref(d, sp, ep_ts, source_kind=_s(sp, "source_kind") or "bridge_result_consumed", file_sha=_s(sp, "file_sha") or _s(sp, "artifact_content_sha256"), task_id=_s(sp, "task_id"), digest_key=_s(sp, "digest_key"))
+            _append_consumed_ref(d, sp, ep_ts, source_kind=sk_c, file_sha=_s(sp, "file_sha") or _s(sp, "artifact_content_sha256"), task_id=_s(sp, "task_id"), digest_key=_s(sp, "digest_key"))
 
 def _build_usage_daily(ordered_entries):
     days = {}
