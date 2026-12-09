@@ -16,7 +16,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import analytics
-from _bridge_util import _atomic_write_bytes, _fmt_int, _parse_iso_epoch, classify_task_scenario as _classify_task_scenario
+from _bridge_util import (
+    _atomic_write_bytes,
+    _ensure_secure_dir,
+    _fmt_int,
+    _parse_iso_epoch,
+    classify_task_scenario as _classify_task_scenario,
+    flock_exclusive,
+    flock_unlock,
+)
 
 LOCAL_LLM_CHANNELS = frozenset({"local-llm", "local_llm"})
 TRIGGER_ACTIONS = frozenset({"nudge", "would_deny", "deny"})
@@ -209,6 +217,53 @@ def _save_tx_cache(cache_path: Path, tl_hash: str, entries: Dict[str, Dict[str, 
         sig = _path_stat_tuple(cache_path)
         with _CACHE_LOCK:
             _MEM_TX_DISK_CACHE[str(cache_path)] = (sig, payload)
+
+
+def _merge_and_save_tx_cache(
+    cache_path: Path,
+    tl_hash: str,
+    staged_entries: Dict[str, Dict[str, Any]],
+    *,
+    force_rewrite: bool = False,
+) -> None:
+    if not staged_entries and not force_rewrite:
+        return
+    with _CACHE_LOCK:
+        _ensure_secure_dir(cache_path.parent)
+        lock_p = cache_path.parent / ".tx_cache.lock"
+        fd = None
+        locked = False
+        try:
+            fd = os.open(str(lock_p), os.O_CREAT | os.O_RDWR, 0o600)
+            with contextlib.suppress(OSError):
+                os.chmod(lock_p, 0o600)
+            flock_exclusive(fd, nonblocking=False)
+            locked = True
+            with _CACHE_LOCK:
+                _MEM_TX_DISK_CACHE.pop(str(cache_path), None)
+            cur_entries, cur_corrupt = _load_tx_cache(cache_path, tl_hash)
+            merged: Dict[str, Dict[str, Any]] = {} if cur_corrupt else dict(cur_entries)
+            for p_str, new_ent in staged_entries.items():
+                old_ent = merged.get(p_str)
+                if isinstance(old_ent, dict):
+                    old_sig = old_ent.get("sig") or (0, 0, 0, 0)
+                    new_sig = new_ent.get("sig") or (0, 0, 0, 0)
+                    if (int(old_sig[3]), int(old_sig[2])) > (int(new_sig[3]), int(new_sig[2])):
+                        continue
+                merged[p_str] = new_ent
+            _save_tx_cache(cache_path, tl_hash, merged)
+        except OSError:
+            cur_entries, cur_corrupt = _load_tx_cache(cache_path, tl_hash)
+            merged = {} if cur_corrupt else dict(cur_entries)
+            merged.update(staged_entries)
+            _save_tx_cache(cache_path, tl_hash, merged)
+        finally:
+            if locked and fd is not None:
+                with contextlib.suppress(OSError):
+                    flock_unlock(fd)
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
 
 def _load_tx_pricing(cli_home: Optional[Path]) -> Dict[str, Tuple[float, float, float]]:
@@ -524,10 +579,10 @@ def _first_ts_in_lines(seq: Any) -> Optional[float]:
     return None
 
 
-def _step_new_input(inp: int, cr: int, zf: int, prev_tot: int) -> int:
+def _step_new_input(inp: int, cr: int, zf: int, prev_tot: int, *, post_compact: bool = False) -> int:
     if cr > 0:
         return inp
-    if zf == 2 and prev_tot > 0:
+    if zf == 2 and (prev_tot > 0 or post_compact):
         return max(0, inp - prev_tot)
     return 0
 
@@ -591,11 +646,14 @@ def _try_append_parsed_tx(
         compact_flags = list(old_compact)
         prev_tot_by_model = dict(old_prev_tot)
         pending_compact = bool(prev.get("pending_compact", False))
+        post_compact_models = set(prev.get("post_compact_models") or ())
         epoch_idx = int(prev.get("epoch_idx") or 0)
         for ln in complete.splitlines():
             if b'"PLANNER_RESPONSE"' not in ln:
                 if _is_compact_line(ln):
                     pending_compact = True
+                    post_compact_models.update(m for _, m in seen)
+                    prev_tot_by_model.clear()
                 continue
             parsed = _parse_planner_line(ln, tl, tl_ep)
             if parsed is None:
@@ -606,13 +664,20 @@ def _try_append_parsed_tx(
             seen.add(sk)
             zf = 0
             if cr == 0 and inp > 0:
-                if first and old_pos > 0 and ep is not None and (since_ts is None or ep >= since_ts):
-                    return None
-                zf = 1 if first else 2
+                if first and old_pos > 0 and ep is not None:
+                    if since_ts is None or ep >= since_ts:
+                        return None
+                    zf = 2
+                else:
+                    zf = 1 if first else 2
             if zf == 2 or pending_compact:
                 epoch_idx += 1
+            if pending_compact:
+                prev_tot_by_model.pop(model, None)
+            is_post_compact = pending_compact or (model in post_compact_models)
+            post_compact_models.discard(model)
             prev_tot = prev_tot_by_model.get(model, 0)
-            step_new_in = _step_new_input(inp, cr, zf, prev_tot)
+            step_new_in = _step_new_input(inp, cr, zf, prev_tot, post_compact=is_post_compact)
             prev_tot_by_model[model] = inp + cr
             heavy_jump = 1 if step_new_in >= _SILENT_HEAVY_JUMP_TOKENS else 0
             cb_flag = 1 if pending_compact else 0
@@ -666,6 +731,7 @@ def _try_append_parsed_tx(
             "tail_chk": (old_chk + complete)[-256:],
             "compact_flags": compact_flags,
             "pending_compact": pending_compact,
+            "post_compact_models": post_compact_models,
             "epoch_idx": epoch_idx,
             "prev_tot_by_model": prev_tot_by_model,
         }
@@ -678,7 +744,7 @@ def _parse_transcript_window(
     since_ts: Optional[float],
     tl: List[Tuple[float, str]],
     tl_ep: List[float],
-) -> Tuple[float, List[List[Any]], int, Set[Tuple[str, str]], int, bytes, List[int], bool, int, Dict[str, int]]:
+) -> Tuple[float, List[List[Any]], int, Set[Tuple[str, str]], int, bytes, List[int], bool, int, Dict[str, int], Set[str]]:
     """Parse transcript file using backward tail-seek when safe, falling back to forward scan."""
     events: List[List[Any]] = []
     seen: Set[Tuple[str, str]] = set()
@@ -729,11 +795,13 @@ def _parse_transcript_window(
         if fallback_forward:
             fh.seek(0)
             pos = 0
-            chunks = [fh.read().splitlines()]
+            raw_body = fh.read(size)
+            chunks = [raw_body.splitlines()]
         else:
             chunks.reverse()
 
         pending_compact = False
+        post_compact_models: Set[str] = set()
         epoch_idx = 0
         prev_tot_by_model: Dict[str, int] = {}
         compact_before: List[int] = []
@@ -743,6 +811,8 @@ def _parse_transcript_window(
                 if b'"PLANNER_RESPONSE"' not in ln:
                     if _is_compact_line(ln):
                         pending_compact = True
+                        post_compact_models.update(m for _, m in seen)
+                        prev_tot_by_model.clear()
                     continue
                 parsed = _parse_planner_line(ln, tl, tl_ep)
                 if parsed is None:
@@ -758,8 +828,12 @@ def _parse_transcript_window(
                         ambig.append((len(events), sk))
                 if zf == 2 or pending_compact:
                     epoch_idx += 1
+                if pending_compact:
+                    prev_tot_by_model.pop(model, None)
+                is_post_compact = pending_compact or (model in post_compact_models)
+                post_compact_models.discard(model)
                 prev_tot = prev_tot_by_model.get(model, 0)
-                step_new_in = _step_new_input(inp, cr, zf, prev_tot)
+                step_new_in = _step_new_input(inp, cr, zf, prev_tot, post_compact=is_post_compact)
                 prev_tot_by_model[model] = inp + cr
                 heavy_jump = 1 if step_new_in >= _SILENT_HEAVY_JUMP_TOKENS else 0
                 cb_flag = 1 if pending_compact else 0
@@ -812,7 +886,7 @@ def _parse_transcript_window(
             if t_buf.endswith(b"\n"):
                 end_off = size
                 tail_chk = t_buf
-    return min_ts, events, pos, seen, end_off, tail_chk, compact_before, pending_compact, epoch_idx, prev_tot_by_model
+    return min_ts, events, pos, seen, end_off, tail_chk, compact_before, pending_compact, epoch_idx, prev_tot_by_model, post_compact_models
 
 
 def _list_transcript_files(
@@ -953,18 +1027,15 @@ def _summarize_transcript_window_ext(
         return dict(mem_snap[1]), mem_snap[2]
 
     cache_path = _tx_cache_path()
-    cache_entries, cache_corrupt = _load_tx_cache(cache_path, tl_hash)
-    cache_dirty = False
-    new_entries: Optional[Dict[str, Dict[str, Any]]] = None
+    with _CACHE_LOCK:
+        loaded_entries, cache_corrupt = _load_tx_cache(cache_path, tl_hash)
+        cache_entries = dict(loaded_entries)
+    staged_entries: Dict[str, Dict[str, Any]] = {}
     now_wall = time.time()
     has_window = since_ts is not None or until_ts is not None
 
     def _stage_disk_entry(p_str: str, entry: Dict[str, Any]) -> None:
-        nonlocal cache_dirty, new_entries
-        if new_entries is None:
-            new_entries = dict(cache_entries)
-        new_entries[p_str] = entry
-        cache_dirty = True
+        staged_entries[p_str] = entry
 
     def _accumulate_items(
         item_rows: List[Tuple[str, Tuple[int, int, int, int], float]],
@@ -1018,7 +1089,7 @@ def _summarize_transcript_window_ext(
             if events is None:
                 entry = _try_append_parsed_tx(p_str, sig_tup, since_ts, tl, tl_ep, mem_parsed)
                 if entry is None:
-                    min_ts, events, f_pos, f_seen, f_end, f_chk, f_cf, f_pc, f_ep_idx, f_prev_tot = _parse_transcript_window(
+                    min_ts, events, f_pos, f_seen, f_end, f_chk, f_cf, f_pc, f_ep_idx, f_prev_tot, f_pcm = _parse_transcript_window(
                         p_str, int(sig_tup[2]), since_ts, tl, tl_ep
                     )
                     entry = {
@@ -1031,6 +1102,7 @@ def _summarize_transcript_window_ext(
                         "tail_chk": f_chk,
                         "compact_flags": f_cf,
                         "pending_compact": f_pc,
+                        "post_compact_models": f_pcm,
                         "epoch_idx": f_ep_idx,
                         "prev_tot_by_model": f_prev_tot,
                     }
@@ -1140,8 +1212,8 @@ def _summarize_transcript_window_ext(
     r_rows = [(p_str, _stat_tuple(st), st.st_mtime) for p_str, st in recent_items]
     r_agg = _accumulate_items(r_rows)
 
-    if cache_dirty or cache_corrupt:
-        _save_tx_cache(cache_path, tl_hash, new_entries if new_entries is not None else cache_entries)
+    if staged_entries or cache_corrupt:
+        _merge_and_save_tx_cache(cache_path, tl_hash, staged_entries, force_rewrite=cache_corrupt)
 
     steps = s_agg[0] + r_agg[0]
     cold_zero_steps = s_agg[1] + r_agg[1]
@@ -1789,15 +1861,14 @@ def _compute_wave8_metrics(
     canon_map: Dict[str, str] = dict((tx_ext or {}).get("session_canonical") or {})
     heavy_jumps: List[Tuple[str, float, int]] = (tx_ext or {}).get("heavy_jumps") or []
 
-    # Seed cross-alias canonical map from raw session IDs before DedupKey or cluster grouping
+    # Seed cross-alias canonical map from raw session IDs before DedupKey or cluster grouping.
     for c in candidates:
         if not isinstance(c, dict):
             continue
-        for k_raw in ("agy_session_id", "root_session_hash"):
-            sv = str(c.get(k_raw) or "").strip()
-            if sv and not sv.startswith("__unlinked:") and sv not in canon_map:
-                for al in _aliases(sv):
-                    canon_map.setdefault(al, sv)
+        sv = str(c.get("agy_session_id") or "").strip()
+        if sv and not sv.startswith("__unlinked:") and sv not in canon_map:
+            for al in _aliases(sv):
+                canon_map.setdefault(al, sv)
     for ref in consumed_refs:
         if not isinstance(ref, dict):
             continue
@@ -1805,6 +1876,19 @@ def _compute_wave8_metrics(
         if sv and not sv.startswith("__unlinked:") and sv not in canon_map:
             for al in _aliases(sv):
                 canon_map.setdefault(al, sv)
+    for ev_list in (trigger_events_ts, adoption_events_ts):
+        for row in ev_list:
+            if not isinstance(row, (list, tuple)) or len(row) <= 1:
+                continue
+            sv = str(row[1] or "").strip()
+            if (
+                sv
+                and not sv.startswith("__unlinked:")
+                and not (len(sv) in (16, 64) and all(ch in "0123456789abcdefABCDEF" for ch in sv))
+                and sv not in canon_map
+            ):
+                for al in _aliases(sv):
+                    canon_map.setdefault(al, sv)
 
     def _canon_sid(sid: str) -> str:
         sv = (sid or "").strip()
@@ -1977,7 +2061,6 @@ def _compute_wave8_metrics(
 
     ad_by_sid: Dict[str, List[float]] = {}
     ad_unlinked: List[float] = []
-    ad_all: List[float] = []
     ad_dids: Set[str] = set()
     ad_ep_ks: Set[str] = set()
     for row in adoption_events_ts:
@@ -1991,7 +2074,6 @@ def _compute_wave8_metrics(
             ad_dids.add(did_v)
         if epk_v:
             ad_ep_ks.add(epk_v)
-        ad_all.append(ep_v)
         als = _aliases(sk_v)
         if als:
             for al in als:
@@ -1999,7 +2081,6 @@ def _compute_wave8_metrics(
         else:
             ad_unlinked.append(ep_v)
         bridge_cover_points.append((ep_v, ep_v, {sk_v} if sk_v else set()))
-    ad_all.sort()
     ad_unlinked.sort()
     for pts in ad_by_sid.values():
         pts.sort()
@@ -2007,12 +2088,10 @@ def _compute_wave8_metrics(
     cand_by_did: Dict[str, List[int]] = {}
     cand_by_sid: Dict[str, List[Tuple[float, int]]] = {}
     cand_unlinked: List[Tuple[float, int]] = []
-    cand_all_ts: List[Tuple[float, int]] = []
     for c_idx, (_c_sid, c_ep, c_did, c_sids) in enumerate(admitted_for_adoption):
         if c_did:
             cand_by_did.setdefault(c_did, []).append(c_idx)
         if c_ep is not None:
-            cand_all_ts.append((c_ep, c_idx))
             c_als: Set[str] = set()
             for cs in c_sids:
                 c_als.update(_aliases(cs))
@@ -2021,8 +2100,6 @@ def _compute_wave8_metrics(
                     cand_by_sid.setdefault(al, []).append((c_ep, c_idx))
             else:
                 cand_unlinked.append((c_ep, c_idx))
-    cand_all_ts.sort()
-    cand_all_eps = [r[0] for r in cand_all_ts]
     cand_unlinked.sort()
     cand_unlinked_eps = [r[0] for r in cand_unlinked]
     cand_sid_eps: Dict[str, List[float]] = {}
@@ -2033,36 +2110,38 @@ def _compute_wave8_metrics(
     adopted_guard_episodes = 0
     guard_bypassed_episodes = 0
     attached_cand_idx: Set[int] = set()
+    used_ad_unlinked: Set[int] = set()
     for cl in guard_clusters:
         is_adopted = bool((cl["dids"] & ad_dids) or (cl["ep_ks"] & ad_ep_ks))
         lo, hi = cl["start"] - 5.0, cl["end"] + _EPISODE_DEDUP_WINDOW_S
         cl_als = _aliases(cl["sess_key"])
-        if not is_adopted:
-            if not cl_als:
-                is_adopted = _has_point_in_range(ad_all, lo, hi)
-            else:
-                is_adopted = _has_point_in_range(ad_unlinked, lo, hi)
-                if not is_adopted:
-                    for al in cl_als:
-                        if _has_point_in_range(ad_by_sid.get(al), lo, hi):
-                            is_adopted = True
-                            break
         for d_v in cl["dids"]:
             for c_idx in cand_by_did.get(d_v, ()):
                 is_adopted = True
                 attached_cand_idx.add(c_idx)
         if not cl_als:
-            p0 = bisect.bisect_left(cand_all_eps, lo)
-            while p0 < len(cand_all_eps) and cand_all_eps[p0] <= hi:
-                is_adopted = True
-                attached_cand_idx.add(cand_all_ts[p0][1])
-                p0 += 1
-        else:
+            if not is_adopted:
+                u_pos = bisect.bisect_left(ad_unlinked, lo)
+                while u_pos < len(ad_unlinked) and ad_unlinked[u_pos] <= hi:
+                    if u_pos not in used_ad_unlinked:
+                        used_ad_unlinked.add(u_pos)
+                        is_adopted = True
+                        break
+                    u_pos += 1
             p0 = bisect.bisect_left(cand_unlinked_eps, lo)
             while p0 < len(cand_unlinked_eps) and cand_unlinked_eps[p0] <= hi:
-                is_adopted = True
-                attached_cand_idx.add(cand_unlinked[p0][1])
+                c_idx = cand_unlinked[p0][1]
+                if c_idx not in attached_cand_idx:
+                    is_adopted = True
+                    attached_cand_idx.add(c_idx)
+                    break
                 p0 += 1
+        else:
+            if not is_adopted:
+                for al in cl_als:
+                    if _has_point_in_range(ad_by_sid.get(al), lo, hi):
+                        is_adopted = True
+                        break
             for al in cl_als:
                 eps_l = cand_sid_eps.get(al)
                 if not eps_l:
@@ -2117,10 +2196,8 @@ def _compute_wave8_metrics(
     # Index cover intervals by session alias for O(log K) silent_heavy_bypass lookup
     cov_by_sid_raw: Dict[str, List[Tuple[float, float]]] = {}
     cov_unlinked_raw: List[Tuple[float, float]] = []
-    cov_all_raw: List[Tuple[float, float]] = []
     for cov_start, cov_end, cov_sids in bridge_cover_points:
         iv = (cov_start, cov_end)
-        cov_all_raw.append(iv)
         c_als_all: Set[str] = set()
         for cs in cov_sids:
             c_als_all.update(_aliases(cs))
@@ -2129,7 +2206,6 @@ def _compute_wave8_metrics(
                 cov_by_sid_raw.setdefault(al, []).append(iv)
         else:
             cov_unlinked_raw.append(iv)
-    cov_all_merged = _merge_intervals(cov_all_raw)
     cov_unlinked_merged = _merge_intervals(cov_unlinked_raw)
     cov_sid_merged = {al: _merge_intervals(ivs) for al, ivs in cov_by_sid_raw.items()}
 
@@ -2147,15 +2223,14 @@ def _compute_wave8_metrics(
     for h_sid, h_start, h_end in hj_clusters:
         h_lo, h_hi = h_start - 60.0, h_end + 15.0
         h_als = _aliases(h_sid)
+        covered = False
         if not h_als:
-            covered = _has_interval_overlap(cov_all_merged, h_lo, h_hi)
-        else:
             covered = _has_interval_overlap(cov_unlinked_merged, h_lo, h_hi)
-            if not covered:
-                for al in h_als:
-                    if _has_interval_overlap(cov_sid_merged.get(al), h_lo, h_hi):
-                        covered = True
-                        break
+        else:
+            for al in h_als:
+                if _has_interval_overlap(cov_sid_merged.get(al), h_lo, h_hi):
+                    covered = True
+                    break
         if not covered:
             silent_heavy_bypass_episodes += 1
 

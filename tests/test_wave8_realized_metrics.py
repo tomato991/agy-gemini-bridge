@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,6 +68,7 @@ def _offload_row(
     source: str = "",
     agy_session_id: str = "",
     session_hash: str = "",
+    root_session_hash: str = "",
     cache_epoch_id: str = "",
     artifact_sha: str = "",
     consumed_by_agy: Any = None,
@@ -100,6 +102,8 @@ def _offload_row(
         ev["agy_session_id"] = agy_session_id
     if session_hash:
         ev["session_hash"] = session_hash
+    if root_session_hash:
+        ev["root_session_hash"] = root_session_hash
     if cache_epoch_id:
         ev["cache_epoch_id"] = cache_epoch_id
     if artifact_sha:
@@ -768,3 +772,236 @@ def test_cross_alias_dedup_bounded_kj_and_same_source_mid_zero(w8_env: Dict[str,
     )
     rep_ext = usage_report.build_usage_report(broot, days=14, usage_json_path=snap_json, brain_dir=brain)
     assert rep_ext["wave8_metrics"]["diagnostics"]["mid_zero_share_of_uncached_pct"] is None
+
+
+def test_hot_append_compact_mid_zero_and_partial_line_completion(w8_env: Dict[str, Path]) -> None:
+    now = time.time()
+    brain = w8_env["brain"]
+    t_dir = w8_env["telemetry"]
+    broot = w8_env["bridge_root"]
+
+    tx_path = _write_transcript(
+        brain,
+        "sess_hot_cmp",
+        [
+            _pr_row(now - 200, inp=2000, cr=0, out=100),
+            _pr_row(now - 190, inp=500, cr=6000, out=100),
+        ],
+        mtime=now - 2,
+    )
+    _append_jsonl(
+        t_dir / "offload_events.jsonl",
+        [
+            _offload_row(now - 200, task_id="thc_1", raw_in=3000, cond_out=500, agy_session_id="sess_hot_cmp", consumed_by_agy=True),
+        ],
+    )
+
+    rep0 = usage_report.build_usage_report(broot, hours=1)
+    assert rep0["wave8_metrics"]["cache_retention"]["delta_c_realized_tokens"] == 2500
+
+    # Append COMPACT + post-compact mid_zero heavy jump (9500 >= 8000) + a partial non-newline line.
+    partial_full = _pr_row(now - 30, inp=500, cr=2000, out=100)
+    split_pt = len(partial_full) // 2
+    with tx_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "COMPACT", "created_at": _iso(now - 45)}) + "\n")
+        fh.write(_pr_row(now - 40, inp=9500, cr=0, out=100) + "\n")
+        fh.write(partial_full[:split_pt])
+    os.utime(tx_path, (now - 1, now - 1))
+
+    rep1 = usage_report.build_usage_report(broot, hours=1)
+    # Pre-compact prev_tot (6500) cleared on COMPACT -> 9500 triggers silent_heavy_bypass!
+    assert rep1["official_agy_snapshot"]["mid_zero_steps"] == 1
+    assert rep1["wave8_metrics"]["offload_adoption"]["silent_heavy_bypass_episodes"] == 1
+    assert rep1["wave8_metrics"]["cache_retention"]["delta_c_realized_tokens"] == 2500
+
+    # Complete the partial line and append a mid_zero + cached turn.
+    with tx_path.open("a", encoding="utf-8") as fh:
+        fh.write(partial_full[split_pt:] + "\n")
+        fh.write(_pr_row(now - 20, inp=3000, cr=0, out=100) + "\n")
+        fh.write(_pr_row(now - 10, inp=500, cr=3000, out=100) + "\n")
+    os.utime(tx_path, (now, now))
+
+    _append_jsonl(
+        t_dir / "offload_events.jsonl",
+        [
+            _offload_row(now - 20, task_id="thc_2", raw_in=2000, cond_out=200, agy_session_id="sess_hot_cmp", consumed_by_agy=True),
+        ],
+    )
+
+    rep2 = usage_report.build_usage_report(broot, hours=1)
+    # Exact completed steps: 2 initial + 1 post-compact + 1 completed partial + 2 final = 6 steps (zero double-counting).
+    assert rep2["official_agy_snapshot"]["steps"] == 6
+    assert rep2["official_agy_snapshot"]["mid_zero_steps"] == 2
+    # Earlier k_j=1 (2500) untouched by later epoch; new k_j=1 adds 1800 -> 4300.
+    assert rep2["wave8_metrics"]["cache_retention"]["delta_c_realized_tokens"] == 4300
+
+
+def test_root_session_hash_before_raw_and_unlinked_isolation(w8_env: Dict[str, Path]) -> None:
+    now = time.time()
+    brain = w8_env["brain"]
+    t_dir = w8_env["telemetry"]
+    broot = w8_env["bridge_root"]
+
+    sess_rsh = "conv-rsh-order-1"
+    sess_rsh_hash = hashlib.sha256(sess_rsh.encode("utf-8")).hexdigest()[:16]
+    sess_trig_mix = "conv-trig-mix-no-tx"
+    sess_trig_hash = hashlib.sha256(sess_trig_mix.encode("utf-8")).hexdigest()[:16]
+    sess_guard_bypass = "conv-linked-guard-bypass"
+    sess_guard_hash = hashlib.sha256(sess_guard_bypass.encode("utf-8")).hexdigest()[:16]
+    sess_heavy_bypass = "conv-linked-heavy-bypass"
+
+    # Transcript with a silent heavy jump at now - 200 (covered by NO linked bridge call).
+    _write_transcript(
+        brain,
+        sess_heavy_bypass,
+        [
+            _pr_row(now - 300, inp=1000, cr=0, out=100),
+            _pr_row(now - 200, inp=15000, cr=1000, out=100),
+        ],
+        mtime=now - 100,
+    )
+
+    # Trigger events: mixed hash-before-raw for sess_trig_mix (no transcript) + linked bypass for sess_guard_bypass.
+    _append_jsonl(
+        t_dir / "guard_funnel.jsonl",
+        [
+            {
+                "schema_version": 2,
+                "event_id": "tmix_1",
+                "ts": _iso(now - 300),
+                "ts_utc": _iso(now - 300),
+                "event": "guard_decision",
+                "decision_id": "dmix_1",
+                "episode_id": 1,
+                "session_hash": sess_trig_hash,
+                "action": "deny",
+                "reason": "large_file_budget_reached",
+                "synthetic": False,
+            },
+            {
+                "schema_version": 2,
+                "event_id": "tmix_2",
+                "ts": _iso(now - 280),
+                "ts_utc": _iso(now - 280),
+                "event": "guard_decision",
+                "decision_id": "dmix_2",
+                "episode_id": 2,
+                "session_key": sess_trig_mix,
+                "action": "deny",
+                "reason": "large_file_budget_reached",
+                "synthetic": False,
+            },
+            {
+                "schema_version": 2,
+                "event_id": "tgb_1",
+                "ts": _iso(now - 200),
+                "ts_utc": _iso(now - 200),
+                "event": "guard_decision",
+                "decision_id": "dgb_1",
+                "episode_id": 1,
+                "session_hash": sess_guard_hash,
+                "action": "deny",
+                "reason": "large_file_budget_reached",
+                "synthetic": False,
+            },
+        ],
+    )
+
+    # Offload events:
+    # 1) root_session_hash BEFORE agy_session_id with shared artifact_sha -> must dedup to 1!
+    # 2) Unlinked offload event inside the 60s window of both sess_guard_bypass and sess_heavy_bypass -> must NOT excuse/satisfy either!
+    _append_jsonl(
+        t_dir / "offload_events.jsonl",
+        [
+            _offload_row(
+                now - 400,
+                task_id="trsh_1",
+                raw_in=4000,
+                cond_out=400,
+                root_session_hash=sess_rsh_hash,
+                artifact_sha="sha_rsh_shared",
+                consumed_by_agy=True,
+            ),
+            _offload_row(
+                now - 395,
+                task_id="trsh_2",
+                raw_in=4000,
+                cond_out=400,
+                agy_session_id=sess_rsh,
+                artifact_sha="sha_rsh_shared",
+                consumed_by_agy=True,
+            ),
+            _offload_row(
+                now - 195,
+                task_id="tunlinked_overlap",
+                raw_in=3000,
+                cond_out=300,
+                consumed_by_agy=True,
+            ),
+        ],
+    )
+
+    rep = usage_report.build_usage_report(broot, hours=1)
+    w8 = rep["wave8_metrics"]
+    assert w8["admission"]["consumed_events_raw"] == 3
+    assert w8["admission"]["consumed_events_deduped"] == 2
+    assert w8["admission"]["dedup_dropped"] == 1
+    oa = w8["offload_adoption"]
+    # 1 cluster for sess_trig_mix (unified across hash + raw) + 1 cluster for sess_guard_bypass = 2 guard_bypassed_episodes.
+    assert oa["guard_bypassed_episodes"] == 2
+    # Linked sess_heavy_bypass is NOT excused by unlinked offload event at now - 195.
+    assert oa["silent_heavy_bypass_episodes"] == 1
+    # Unlinked offload event at now - 195 is NOT swallowed by linked guard_cluster -> 2 proactive adopted episodes (sess_rsh + unlinked).
+    assert oa["adopted_episodes"] == 2
+
+
+def test_multithreaded_build_usage_report_cache_consistency(w8_env: Dict[str, Path], tmp_path: Path) -> None:
+    now = time.time()
+    t_dir = w8_env["telemetry"]
+    broot = w8_env["bridge_root"]
+    _append_jsonl(
+        t_dir / "offload_events.jsonl",
+        [_offload_row(now - 300, task_id="tmt_1", raw_in=3000, cond_out=300, agy_session_id="sess_mt_0_0", consumed_by_agy=True)],
+    )
+
+    brains: List[Path] = []
+    expected_paths: List[str] = []
+    for b_idx in range(4):
+        bdir = tmp_path / f"brain_{b_idx}"
+        brains.append(bdir)
+        for s_idx in range(4):
+            tp = _write_transcript(
+                bdir,
+                f"sess_mt_{b_idx}_{s_idx}",
+                [
+                    _pr_row(now - 500, inp=1500, cr=0, out=100),
+                    _pr_row(now - 400, inp=500, cr=1500, out=100),
+                ],
+                mtime=now - 120,
+            )
+            expected_paths.append(str(tp))
+
+    errors: List[BaseException] = []
+    barrier = threading.Barrier(len(brains))
+
+    def _worker(bdir: Path) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            rep = usage_report.build_usage_report(broot, hours=1, brain_dir=bdir)
+            assert rep["official_agy_snapshot"]["steps"] == 8
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(bd,)) for bd in brains]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=10.0)
+
+    assert not errors
+    cache_path = usage_report._tx_cache_path()
+    assert cache_path.is_file()
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert payload["version"] == 3
+    for ep in expected_paths:
+        assert ep in payload["entries"]
