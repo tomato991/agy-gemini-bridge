@@ -333,7 +333,7 @@ class TestReadGatingAndPlatformIsolation(GuardBaseTestCase):
     def test_whitelist_paths_and_bridge_state_transitions(self) -> None:
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "enforce"
         whitelisted_paths = [
-            self.work_dir / ".gemini" / "cfg.md",
+            self.work_dir / ".gemini" / "config" / "cfg.md",
             self.work_dir / "skills" / "s1" / "SKILL.md",
             self.work_dir / "artifacts" / "rep.md",
             self.work_dir / "brain" / "notes.md",

@@ -90,7 +90,7 @@ CUM_LINES_SOFT_LIMIT, CUM_LINES_HARD_LIMIT, CUM_BYTES_SOFT_LIMIT, CUM_BYTES_HARD
 PER_FILE_SLICE_PROMOTE_LINES, SESSION_TTL_SECONDS, SESSION_MAP_TTL_SECONDS = 180, 86400, 86400
 MAX_SESSION_FILES, MAX_SESSION_BYTES, ENV_CACHE_TTL_SECONDS, MAX_SEEN_TOOL_IDS, MAX_TRACKED_FILES = 500, 64 * 1024, 120, 64, 64
 _PROC_ROOT, VALID_BRIDGE_STATUSES = "/proc", ("idle", "in_progress", "collected")
-WHITELIST_SEGMENTS = ("/.gemini/", "/skills/", "/artifacts/", "/brain/", "/03_ARCHIVE/", "/02_OUTBOX/")
+WHITELIST_SEGMENTS = ("/.gemini/antigravity-cli/brain/", "/.gemini/antigravity/brain/", "/.gemini/config/", "/.gemini/cache/", "/.gemini/antigravity-cli/builtin/", "/skills/", "/artifacts/", "/brain/", "/03_ARCHIVE/", "/02_OUTBOX/")
 WHITELIST_TELEMETRY_FILENAMES = frozenset({"guard_funnel.jsonl", "offload_events.jsonl", "latest_report.md", "latest_report.json", "x_publish_draft.md", "baseline_before_bridge.json"})
 _resolve_agy_ancestor_identity = _make_ancestor_resolver(lambda: _PROC_ROOT)
 
@@ -315,7 +315,8 @@ def _write_session_map(*, session_hash, workspace_hash, latest_decision_id=None,
 
 def _session_key_filename(plat, payload):
     cid = _s(os.environ.get("AGY_GUARD_ROOT_SESSION") or payload.get("conversationId") or payload.get("session_id")) or "default"
-    rh = _sha256_short(_extract_payload_cwd(payload), 12)
+    cwd = _extract_payload_cwd(payload)
+    rh = _sha256_short(_resolve_git_worktree_common_dir(cwd)[1] or cwd, 12)
     return f"{plat}_{re.sub(r'[^A-Za-z0-9_-]+', '_', cid).strip('_')[:32] or 'default'}_{rh}_{_sha256_short(f'{plat}:{cid}:{rh}', 12)}.json"
 
 def _to_int(val):
@@ -928,9 +929,42 @@ def _file_identity(raw_path, cwd):
         return np, f"{st.st_dev}:{st.st_ino}"
     except OSError:
         return np, ""
+_TMP_GIT_CACHE = {}
+
+def _is_tmp_git_path(p):
+    cur = p if os.path.isdir(p) else os.path.dirname(p)
+    if not cur or cur == "/tmp":
+        return False
+    for _ in range(6):
+        if not cur or cur in ("/", "/tmp", "/var/tmp", "/dev/shm"):
+            break
+        with contextlib.suppress(OSError):
+            st = os.stat(cur)
+            ck = (cur, st.st_mtime_ns)
+            if (cached := _TMP_GIT_CACHE.get(ck)) is not None:
+                if cached:
+                    return True
+            else:
+                has_git = os.path.exists(os.path.join(cur, ".git"))
+                if len(_TMP_GIT_CACHE) >= 256:
+                    _TMP_GIT_CACHE.clear()
+                _TMP_GIT_CACHE[ck] = has_git
+                if has_git:
+                    return True
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+    return False
+
 def _is_whitelisted_path(np, extra=()):
     p = np.replace("\\", "/")
-    return p.startswith("/tmp/") or any(s and s in p for s in WHITELIST_SEGMENTS + tuple(extra)) or (b := os.path.basename(p)) in WHITELIST_TELEMETRY_FILENAMES or "transcript" in b.lower()
+    if p.startswith("/tmp/"):
+        if "/pytest-of-" in p or p.startswith("/tmp/tmp"):
+            return True
+        if not _is_tmp_git_path(p):
+            return True
+    return any(s and s in p for s in WHITELIST_SEGMENTS + tuple(extra)) or (b := os.path.basename(p)) in WHITELIST_TELEMETRY_FILENAMES or "transcript" in b.lower()
 
 def _count_lines_capped(fp, cap=LARGE_FILE_SCAN_CAP):
     if not fp or not os.path.isfile(fp):
@@ -1177,7 +1211,25 @@ def _extract_repo_rel_paths(texts, *, allow_abs=False):
 def _resolve_git_worktree_common_dir(path):
     if not (wt := _find_git_root_dir(path)):
         return None, None
-    return wt, (resolve_git_common_dir(wt) or os.path.realpath(os.path.join(wt, ".git")))
+    git_p = os.path.join(wt, ".git")
+    if os.path.isdir(git_p):
+        return wt, os.path.realpath(git_p)
+    if os.path.isfile(git_p):
+        with contextlib.suppress(OSError, ValueError):
+            with open(git_p, "r", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read(1024).strip()
+            if raw.lower().startswith("gitdir:"):
+                gd = raw.split(":", 1)[1].strip()
+                if gd:
+                    gd_real = os.path.realpath(gd if os.path.isabs(gd) else os.path.join(wt, gd))
+                    cd_p = os.path.join(gd_real, "commondir")
+                    if os.path.isfile(cd_p):
+                        with open(cd_p, "r", encoding="utf-8", errors="replace") as cdf:
+                            cd_raw = cdf.read(512).strip()
+                        if cd_raw:
+                            return wt, os.path.realpath(cd_raw if os.path.isabs(cd_raw) else os.path.join(gd_real, cd_raw))
+                    return wt, gd_real
+    return wt, (resolve_git_common_dir(wt) or os.path.realpath(git_p))
 
 def _probe_browser_slots_fast(cfg, b_root=None):
     k = resolve_max_parallel_tabs(cfg=cfg, env=os.environ)
@@ -1894,17 +1946,17 @@ _DIR_STOPWORDS = frozenset({
 })
 
 def _resolve_root_in_repo(real_p, cwd_real, get_cwd_git):
+    wt_root, cand_common = _resolve_git_worktree_common_dir(real_p)
+    if wt_root:
+        _cwd_wt, cwd_common = get_cwd_git()
+        if cwd_common and cand_common != cwd_common:
+            return None
+        with contextlib.suppress(ValueError):
+            return wt_root if os.path.commonpath([wt_root, real_p]) == wt_root else None
+        return None
     with contextlib.suppress(ValueError):
         if os.path.commonpath([cwd_real, real_p]) == cwd_real:
             return cwd_real
-    _cwd_wt, cwd_common = get_cwd_git()
-    if not cwd_common:
-        return None
-    wt_root, cand_common = _resolve_git_worktree_common_dir(real_p)
-    if not wt_root or cand_common != cwd_common:
-        return None
-    with contextlib.suppress(ValueError):
-        return wt_root if os.path.commonpath([wt_root, real_p]) == wt_root else None
     return None
 
 def _resolve_m2_file_entry(raw_rel, cwd_real, get_cwd_git):
@@ -2176,12 +2228,13 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
                 else:
                     cand_items.append((rel, False, f"- {tier0_map}", "", "", "", ""))
                     missed.append((rel, sha, fsz, proj_root))
-            pkt_rel = _write_worker_context_packet(b_root, selected, cand_items) if len(selected) >= 3 else ""
+            pkt_rel = _write_worker_context_packet(b_root, selected, cand_items) if len(selected) >= 2 else ""
             pkt_line = f"\nPacket: {pkt_rel} | Do not full-read files covered in this packet; only slice <=120L around edit anchors." if pkt_rel else ""
             shell_line = '\nShell: PYTEST_ADDOPTS="-q --tb=short --maxfail=5 --no-header" | agy-exec -- <cmd>' if tool_name == "swarm" else ""
+            life_line = '\nLifecycle: Keep worker context <200K; do not park >200K workers across >4m waits -- report [done] so coordinator spawns fresh packet-primed micro-workers.' if tool_name == "swarm" else ""
             hdr = '\n\n[agy-bridge-worker] VERIFIED FILE MAP — read cached Digest [path] below FIRST or offload multi-file/deep reads via warm CLI (`agy-bridge digest <files>` / `agy-bridge ask -f <files> "<q>"`) before <=150L slices.\n'
             max_ch = max(360, min(10500, int(cfg.get("m2_inline_max_chars") or 10000)))
-            res_tail = (len(pkt_line) + len(shell_line)) if max_ch >= 1200 else 0
+            res_tail = (len(pkt_line) + len(shell_line) + len(life_line)) if max_ch >= 1200 else 0
             body_cap = max(len(hdr) + 80, max_ch - res_tail)
             body_lines, cur_len, included = [], len(hdr), []
             for item in cand_items:
@@ -2198,6 +2251,8 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
                 footer += pkt_line
             if shell_line and len(footer) + len(shell_line) <= max_ch:
                 footer += shell_line
+            if life_line and len(footer) + len(life_line) <= max_ch:
+                footer += life_line
             if len(footer) > max_ch:
                 footer = footer[:max_ch]
             cached_items = [it for it in included if it[1] and it[3] in footer]
@@ -2396,9 +2451,15 @@ def _apply_budget(st, req_vols, requests, cfg, mode, *, scale=1, child_cap=None)
         pln, pby, frl[fh] = pln + adl, pby + adb, (min(al, pfl + adl) if al > 0 else (pfl + adl))
         if w is not None and w >= 1 and adl > 0:
             fsc[fh] = psc + 1
-        if al > LARGE_FILE_LINE_THRESHOLD and ((w is None or w > WIDE_READ_THRESHOLD) or frl[fh] >= cfg["per_file_slice_promote_lines"] or fsc.get(fh, 0) >= 3):
-            any300 = True
-            if np not in lf and not (di and di in li):
+        if al > LARGE_FILE_LINE_THRESHOLD:
+            if np in lf or (di and di in li):
+                if adl > 0 and ((w is None or w > 80) or frl[fh] > 300):
+                    any300 = True
+                    trig = (len(lf), al, np, "large_file_budget_reached")
+                    if mode in ("enforce", "hybrid"):
+                        break
+            elif (w is None or w > WIDE_READ_THRESHOLD) or frl[fh] >= cfg["per_file_slice_promote_lines"] or fsc.get(fh, 0) >= 3:
+                any300 = True
                 if len(lf) + 1 >= eff_lim:
                     trig = (len(lf) + 1, al, np, "large_file_budget_reached")
                     if mode in ("enforce", "hybrid"):
