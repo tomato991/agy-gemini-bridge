@@ -423,50 +423,24 @@ def test_4b_smart_routing_dynamic_slot_borrow_dedup_and_exec_workers(w4_env: Dic
 
 
 def test_4c_post_commit_ranking_real_diff_empty_skip_and_no_autopilot_import(w4_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
-    repo, rt, tdir = w4_env["repo"], w4_env["rt"], w4_env["telemetry"]
+    repo, rt, tdir, broot = w4_env["repo"], w4_env["rt"], w4_env["telemetry"], w4_env["bridge_root"]
     _init_git_repo(repo)
     _write_py(repo / "src" / "core.py", 4, prefix="initc")
-    _write_py(repo / "src" / "helper.py", 4, prefix="inith")
-    _write_py(repo / "tests" / "test_core.py", 4, prefix="initt")
-    (repo / "README.md").write_text("# Init\n", encoding="utf-8")
-    (repo / "CHANGELOG.md").write_text("# Log\n", encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "init")
 
-    # Commit where docs have huge line count, tests medium, source smaller -> Tier 0 source must rank first!
-    (repo / "README.md").write_text("\n".join(f"doc line {i}" for i in range(400)), encoding="utf-8")
-    (repo / "CHANGELOG.md").write_text("\n".join(f"log line {i}" for i in range(300)), encoding="utf-8")
-    _write_py(repo / "tests" / "test_core.py", 120, prefix="tmod")
-    _write_py(repo / "src" / "core.py", 40, prefix="cmod")
-    _write_py(repo / "src" / "helper.py", 100, prefix="hmod")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-m", "mixed docs tests source")
-
+    # Stop wakes sidecar cleanly without duplicate UDS bridge_ask
+    wake_p = broot / "00_STATE" / "swarm_sidecar" / "wake.json"
     with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "4c.sock", rt / "active_epoch.json") as srv:
         monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
         agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-w4-4c", "cwd": str(repo)})
-        asks = [f for f in srv.wait_for(1, timeout=1.5) if f.get("control") == "bridge_ask"]
-        assert len(asks) == 1
-        p = asks[0]["params"]
-        files = p["files"]
-        assert files[:2] == ["src/helper.py", "src/core.py"]
-        assert files[2] == "tests/test_core.py"
-        assert "```diff" in p["prompt"]
-
-    ev = [e for e in _read_funnel(tdir) if e.get("event") == "stop_blind_audit_dispatched"][-1]
-    assert int(ev.get("diff_bytes") or 0) > 0
-
-    # Empty diff on post-commit retry emits stop_blind_audit_skipped(reason="empty_diff") instead of diff-less audit
-    monkeypatch.setattr(agy_guard, "_read_git_diff_prefix", lambda *_a, **_kw: "")
-    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "4c_empty.sock", rt / "active_epoch.json") as srv2:
-        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
-        agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-w4-4c-empty", "cwd": str(repo)})
         time.sleep(0.05)
-        assert [f for f in srv2.frames if f.get("control") == "bridge_ask"] == []
-    skips = [e for e in _read_funnel(tdir) if e.get("event") == "stop_blind_audit_skipped"]
-    assert skips and skips[-1].get("reason") == "empty_diff"
+        assert [f for f in srv.frames if f.get("control") == "bridge_ask"] == []
+    assert wake_p.is_file()
+    assert json.loads(wake_p.read_text(encoding="utf-8"))["worktree"] == str(repo.resolve())
+    assert any(e.get("event") == "stop_sidecar_wake" for e in _read_funnel(tdir))
 
-    # Subprocess check: Stop blind-audit probing does NOT import autopilot
+    # Subprocess check: slot probing does NOT import autopilot
     probe_code = (
         "import json, sys; sys.path.insert(0, %r); import agy_guard; "
         "agy_guard._probe_browser_slots_fast({'max_parallel_tabs': 4, 'max_heavy_tabs': 2}); "

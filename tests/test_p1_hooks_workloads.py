@@ -383,57 +383,26 @@ def test_c1_dirty_hot_file_predigest_limits_cache_and_cooldown(p1_env: Dict[str,
 
 
 def test_c3_stop_blind_audit_diff_threshold_dedup_cooldown_and_carryover(p1_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
-    repo, cdir, tdir, jdir, rt = p1_env["repo"], p1_env["cache"], p1_env["telemetry"], p1_env["jobs"], p1_env["rt"]
+    repo, cdir, tdir, jdir, broot = p1_env["repo"], p1_env["cache"], p1_env["telemetry"], p1_env["jobs"], p1_env["bridge_root"]
     _init_git_repo(repo)
     tracked = _write_lines(repo / "mod.py", 10, prefix="orig")
     _git(repo, "add", "mod.py")
     _git(repo, "commit", "-m", "add mod.py")
 
-    # Small diff (<50 lines) does NOT trigger blind-audit even when Chrome + UDS are ready
-    _write_lines(tracked, 25, prefix="small_edit")
+    _write_lines(tracked, 220, prefix="big_edit")
     conv = {"conversationId": "conv-c3-1", "cwd": str(repo)}
-    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "c3.sock", rt / "active_epoch.json") as srv:
-        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
-        agy_guard.evaluate_hook("agy", "Stop", conv)
-        time.sleep(0.05)
-        assert len([f for f in srv.frames if f.get("control") == "bridge_ask"]) == 0
-
-        # Medium diff (>=50 and <400 lines) triggers async blind-audit on fast 4 Hydrogen / High slot
-        _write_lines(tracked, 220, prefix="big_edit")
-        agy_guard.evaluate_hook("agy", "Stop", conv)
-        frames = srv.wait_for(2, timeout=1.5)
-        audit_frames = [f for f in frames if f.get("control") == "bridge_ask"]
-        assert len(audit_frames) == 1
-        params = audit_frames[0]["params"]
-        assert params["background"] is True
-        assert params["diff"] is True
-        assert params["model"] == "4 Hydrogen"
-        assert params["thinking"] == "High"
-        assert params["task_type"] == "blind-audit"
-        assert params["compact"] is True
-        assert params["project"] == str(repo)
-
-        st = _session_state(cdir, "agy", conv)
-        assert isinstance(st.get("last_stop_audit_diff_hash"), str) and len(st["last_stop_audit_diff_hash"]) >= 12
-        assert isinstance(st.get("last_stop_audit_at"), float)
-
-        # Second Stop within 600s cooldown is skipped
-        agy_guard.evaluate_hook("agy", "Stop", conv)
-        time.sleep(0.05)
-        assert len([f for f in srv.frames if f.get("control") == "bridge_ask"]) == 1
-
-        # Even if cooldown elapsed (>600s), identical diff_sha256 is deduplicated
-        sp = cdir / "sessions" / agy_guard._session_key_filename("agy", conv)
-        raw_st = json.loads(sp.read_text(encoding="utf-8"))
-        raw_st["last_stop_audit_at"] = time.time() - 700.0
-        sp.write_text(json.dumps(raw_st), encoding="utf-8")
-        agy_guard.evaluate_hook("agy", "Stop", conv)
-        time.sleep(0.05)
-        assert len([f for f in srv.frames if f.get("control") == "bridge_ask"]) == 1
-
-    assert any(ev.get("event") == "stop_blind_audit_dispatched" for ev in _read_funnel(tdir))
+    agy_guard.evaluate_hook("agy", "Stop", conv)
+    wake_p = broot / "00_STATE" / "swarm_sidecar" / "wake.json"
+    assert wake_p.is_file()
+    assert json.loads(wake_p.read_text(encoding="utf-8"))["worktree"] == str(repo.resolve())
+    assert any(ev.get("event") == "stop_sidecar_wake" for ev in _read_funnel(tdir))
 
     # Next PreInvocation surfaces compact carryover hint when a matching blind-audit job is done
+    sp = cdir / "sessions" / agy_guard._session_key_filename("agy", conv)
+    sp.parent.mkdir(parents=True, exist_ok=True)
+    raw_st = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
+    raw_st.update(last_stop_audit_diff_hash="sha_c3_1", last_stop_audit_at=time.time(), last_stop_audit_cwd=str(repo.resolve()))
+    sp.write_text(json.dumps(raw_st), encoding="utf-8")
     (jdir / "bg-audit-99.json").write_text(
         json.dumps({"job_id": "bg-audit-99", "task_type": "blind-audit", "status": "done", "created_at": time.time()}),
         encoding="utf-8",

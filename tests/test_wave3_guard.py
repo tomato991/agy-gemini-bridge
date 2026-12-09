@@ -374,99 +374,21 @@ def test_w3_multi_slice_promotion_and_single_slice_unblocked(w3_env: Dict[str, P
 
 
 def test_w3_stop_blind_audit_stale_vs_fresh_commit_and_slot_routing(w3_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
-    repo, cdir, broot, rt = w3_env["repo"], w3_env["cache"], w3_env["bridge_root"], w3_env["rt"]
+    repo, broot, rt = w3_env["repo"], w3_env["bridge_root"], w3_env["rt"]
     _init_git_repo(repo)
     tracked = _write_py(repo / "app.py", 10, prefix="base")
-    old_ts = str(int(time.time()) - 7200)
     _git(repo, "add", "app.py")
-    _git(repo, "commit", "-m", "base", env_extra={"GIT_AUTHOR_DATE": old_ts, "GIT_COMMITTER_DATE": old_ts})
+    _git(repo, "commit", "-m", "base")
 
-    # Stale commit (>900s old) with >=50L diff vs HEAD~1 MUST NOT be audited
-    _write_py(tracked, 90, prefix="stale")
-    _git(repo, "add", "app.py")
-    _git(repo, "commit", "-m", "stale big commit", env_extra={"GIT_AUTHOR_DATE": old_ts, "GIT_COMMITTER_DATE": old_ts})
-
-    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "stop1.sock", rt / "active_epoch.json") as srv:
+    # Stop hook wakes swarm_sidecar via wake.json without sending duplicate UDS bridge_ask
+    wake_p = broot / "00_STATE" / "swarm_sidecar" / "wake.json"
+    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "stop_wake.sock", rt / "active_epoch.json") as srv:
         monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
-        agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-w3-stale", "cwd": str(repo)})
+        agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-w3-wake", "cwd": str(repo)})
         time.sleep(0.05)
         assert [f for f in srv.frames if f.get("control") == "bridge_ask"] == []
-
-    # Fresh commit (<=900s old) with >=50L (<400L) diff vs HEAD~1 IS audited once on 4 Hydrogen / High
-    _write_py(tracked, 180, prefix="fresh")
-    _git(repo, "add", "app.py")
-    _git(repo, "commit", "-m", "fresh commit")
-    head_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
-
-    conv_fresh = {"conversationId": "conv-w3-fresh", "cwd": str(repo)}
-    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "stop2.sock", rt / "active_epoch.json") as srv:
-        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
-        agy_guard.evaluate_hook("agy", "Stop", conv_fresh)
-        frames = srv.wait_for(1, timeout=1.5)
-        asks = [f for f in frames if f.get("control") == "bridge_ask"]
-        assert len(asks) == 1
-        assert asks[0]["params"]["model"] == "4 Hydrogen"
-        assert asks[0]["params"]["thinking"] == "High"
-        assert asks[0]["params"]["task_type"] == "blind-audit"
-        assert _session_state(cdir, "agy", conv_fresh)["last_stop_audit_diff_hash"] == head_sha
-
-        # Even if cooldown elapsed, same HEAD SHA is NOT re-audited
-        sp = next((cdir / "sessions").glob("*conv-w3-fresh*.json"))
-        raw_st = json.loads(sp.read_text(encoding="utf-8"))
-        raw_st["last_stop_audit_at"] = time.time() - 700.0
-        sp.write_text(json.dumps(raw_st), encoding="utf-8")
-        agy_guard.evaluate_hook("agy", "Stop", conv_fresh)
-        time.sleep(0.05)
-        assert len([f for f in srv.frames if f.get("control") == "bridge_ask"]) == 1
-
-    # Uncommitted <400L diff bypasses heavy_all_busy, skips only when all 6 slots are full
-    _write_py(tracked, 260, prefix="fast_uncommitted")
-    sdir = broot / "00_STATE" / "browser_slots"
-    sdir.mkdir(parents=True, exist_ok=True)
-    h_locks = []
-    try:
-        for i in range(4):
-            fd = os.open(str(sdir / f"heavy_{i}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            h_locks.append(fd)
-        with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "stop3.sock", rt / "active_epoch.json") as srv:
-            monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
-            agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-w3-fast-slot", "cwd": str(repo)})
-            asks = [f for f in srv.wait_for(2, timeout=1.5) if f.get("control") == "bridge_ask"]
-            assert len(asks) == 1
-            assert asks[0]["params"]["model"] == "4 Hydrogen"
-            assert asks[0]["params"]["thinking"] == "High"
-
-        # Lock all 6 total slots -> fast audit skips
-        s_locks = []
-        try:
-            for i in range(6):
-                fd = os.open(str(sdir / f"slot_{i}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                s_locks.append(fd)
-            with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "stop4.sock", rt / "active_epoch.json") as srv:
-                monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
-                agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-w3-all-busy", "cwd": str(repo)})
-                time.sleep(0.05)
-                assert [f for f in srv.frames if f.get("control") == "bridge_ask"] == []
-        finally:
-            for fd in s_locks:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
-    finally:
-        for fd in h_locks:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
-
-    # Uncommitted >=400L diff routes to default_heavy_model / default_heavy_thinking (4 Neon / XHigh)
-    _write_py(tracked, 620, prefix="heavy_uncommitted")
-    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "stop5.sock", rt / "active_epoch.json") as srv:
-        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
-        agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-w3-heavy-diff", "cwd": str(repo)})
-        asks = [f for f in srv.wait_for(2, timeout=1.5) if f.get("control") == "bridge_ask"]
-        assert len(asks) == 1
-        assert asks[0]["params"]["model"] == "4 Neon"
-        assert asks[0]["params"]["thinking"] == "XHigh"
+    assert wake_p.is_file()
+    assert json.loads(wake_p.read_text(encoding="utf-8"))["worktree"] == str(repo.resolve())
 
 
 def test_w3_inline_completed_bg_job_surfacing_bounded_1200(w3_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -584,41 +506,28 @@ def test_w3_hot_file_predigest_uses_fast_web_model_params(w3_env: Dict[str, Path
 
 
 def test_w3_stop_audit_subdir_brace_rename_and_secret_filter(w3_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
-    repo, rt = w3_env["repo"], w3_env["rt"]
+    repo, broot, rt = w3_env["repo"], w3_env["bridge_root"], w3_env["rt"]
     _init_git_repo(repo)
     old_f = _write_py(repo / "src" / "pkg" / "old_mod.py", 80, prefix="ren")
     sub_dir = repo / "src" / "pkg"
     _git(repo, "add", "src/pkg/old_mod.py")
     _git(repo, "commit", "-m", "initial")
 
-    # Fresh commit with brace rename + secret .env file while Stop cwd is a subdirectory
+    # Fresh commit from subdir wakes swarm_sidecar with resolved repo worktree (no direct Stop UDS bridge_ask)
     _git(repo, "mv", "src/pkg/old_mod.py", "src/pkg/new_mod.py")
     _write_py(repo / "src" / "pkg" / "new_mod.py", 120, prefix="ren2")
     (repo / ".env").write_text("\n".join(f"SECRET_{i}=val_{i}" for i in range(60)) + "\n", encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "rename mod and add env")
 
+    wake_p = broot / "00_STATE" / "swarm_sidecar" / "wake.json"
     with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "stop_ren.sock", rt / "active_epoch.json") as srv:
         monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
         agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-w3-ren", "cwd": str(sub_dir)})
-        asks = [f for f in srv.wait_for(1, timeout=1.5) if f.get("control") == "bridge_ask"]
-        assert len(asks) == 1
-        p = asks[0]["params"]
-        assert p["project"] == str(repo.resolve())
-        assert "src/pkg/new_mod.py" in (p.get("files") or [])
-        assert ".env" not in (p.get("files") or [])
-        assert "SECRET_0=val_0" not in p["prompt"]
-        assert not any("{" in f or "=>" in f for f in (p.get("files") or []))
-
-    # Secret-only commit MUST NOT dispatch post-commit audit
-    (repo / ".env").write_text("\n".join(f"ONLY_SEC_{i}=tok_{i}" for i in range(60)) + "\n", encoding="utf-8")
-    _git(repo, "add", ".env")
-    _git(repo, "commit", "-m", "secret only commit")
-    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "stop_sec_only.sock", rt / "active_epoch.json") as srv:
-        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
-        agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-w3-sec-only", "cwd": str(repo)})
         time.sleep(0.05)
         assert [f for f in srv.frames if f.get("control") == "bridge_ask"] == []
+    assert wake_p.is_file()
+    assert json.loads(wake_p.read_text(encoding="utf-8"))["worktree"] == str(repo.resolve())
 
 
 def test_w3_prompt_submit_defers_shadow_exempt_and_enforces_log_compress_gates(
@@ -762,7 +671,7 @@ def test_w3_fast_checks_zero_failed_override_root_commit_and_excerpt_containment
         time.sleep(0.05)
         assert srv.frames == []
 
-    # 3) Root commit (no HEAD~1) with >=50L + binary file triggers stop_blind_audit from subdir cwd
+    # 3) Root commit (no HEAD~1) from subdir cwd wakes sidecar with repo root
     _init_git_repo(repo)
     sub = repo / "sub"
     _write_py(sub / "root_mod.py", 70, prefix="rt")
@@ -770,14 +679,11 @@ def test_w3_fast_checks_zero_failed_override_root_commit_and_excerpt_containment
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "root commit")
 
-    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "root_stop.sock", rt / "active_epoch.json") as srv:
-        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
-        agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-w3-root-stop", "cwd": str(sub)})
-        asks = [f for f in srv.wait_for(1, timeout=1.5) if f.get("control") == "bridge_ask"]
-        assert len(asks) == 1
-        assert asks[0]["params"]["project"] == str(repo.resolve())
-        assert "sub/root_mod.py" in (asks[0]["params"].get("files") or [])
-        assert "sub/blob.bin" not in (asks[0]["params"].get("files") or [])
+    wake_p = broot / "00_STATE" / "swarm_sidecar" / "wake.json"
+    wake_p.unlink(missing_ok=True)
+    agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-w3-root-stop", "cwd": str(sub)})
+    assert wake_p.is_file()
+    assert json.loads(wake_p.read_text(encoding="utf-8"))["worktree"] == str(repo.resolve())
 
     # 4) Relative traversal result_path is blocked; valid result_path body is sanitized
     outside_f = tmp / "outside_secret.md"
@@ -817,9 +723,10 @@ def test_w3_fast_checks_zero_failed_override_root_commit_and_excerpt_containment
     assert "[REDACTED_PATH]" in msg_c
     assert "/home/alice" not in msg_c
 
-    # 5) override_local_only=True suppresses Stop hot_file_predigest and stop_blind_audit
+    # 5) override_local_only=True suppresses Stop hot_file_predigest and sidecar wake
     _write_py(repo / "dirty_override.py", 180, prefix="ovhot")
     _write_py(sub / "root_mod.py", 160, prefix="ovdiff")
+    wake_p.unlink(missing_ok=True)
     conv_stop_ov = {"conversationId": "conv-w3-stop-ov", "cwd": str(repo)}
     agy_guard.evaluate_hook("agy", "PreInvocation", {**conv_stop_ov, "lastUserInput": "local-only skip bridge"})
     with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "stop_ov.sock", rt / "active_epoch.json") as srv:
@@ -827,3 +734,4 @@ def test_w3_fast_checks_zero_failed_override_root_commit_and_excerpt_containment
         agy_guard.evaluate_hook("agy", "Stop", conv_stop_ov)
         time.sleep(0.05)
         assert srv.frames == []
+    assert not wake_p.exists()

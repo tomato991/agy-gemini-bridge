@@ -63,7 +63,7 @@ from _bridge_util import (  # noqa: E402
     normalize_ws_lower, parse_antigravity_source_metadata, parse_devtools_active_port,
     probe_chrome_devtools_fast, resolve_bridge_root as _util_bridge_root, resolve_max_heavy_tabs,
     resolve_max_parallel_tabs, trim_text_at_line_boundary, uds_write_frame, uuid4_str as _uuid4_str,
-    build_tier0_file_map,
+    build_tier0_file_map, is_digest_cached_on_disk, probe_slot_locks_fast, resolve_git_common_dir,
 )
 
 GUARD_VERSION = "3.2.0"
@@ -156,7 +156,6 @@ _REGEX_SPECS = (
     ("CONTEXT_SUMMARY_RE", r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>", re.I | re.S),
     ("_EMAIL_RE", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", 0),
     ("_HOST_PATH_RE", r"(?:(?:/home|/public|/tmp|/Users|/root|/var|/opt|/mnt|/run/user)|~)(?:/[^\s\"'`<>|;,)\]]*)+/?|(?:/home|/public|/tmp|/Users|/root|/var|/opt|/mnt|/run/user)/?", 0),
-    ("_DEVTOOLS_WS_RE", r"^/devtools/browser/[A-Za-z0-9._-]+$", 0),
     ("VISUAL_ARTIFACT_INTENT_RE", r"(?:\b(?:draw|create|generate|design|render|sketch|illustrate|make)\s+(?:a|an|the)?\s*(?:[a-z0-9_-]+\s+){0,3}(?:svg|mermaid|diagram|flowchart|architecture\s+(?:diagram|drawing|chart|visual)|illustration|infographic|wireframe|sequence\s+diagram|block\s+diagram)\b|\b(?:svg|architecture\s+drawing|system\s+diagram|sequence\s+diagram|flowchart|illustration)\b|(?:\u753b|\u7ed8\u5236|\u751f\u6210|\u8bbe\u8ba1)[^\n]{0,14}(?:\u56fe|\u67b6\u6784|\u6d41\u7a0b|\u793a\u610f|\u63d2\u753b|\u77e2\u91cf)|(?:\u67b6\u6784\u56fe|\u6d41\u7a0b\u56fe|\u793a\u610f\u56fe|\u65f6\u5e8f\u56fe|\u72b6\u6001\u56fe|\u77e2\u91cf\u56fe|\u63d2\u753b))", re.I),
     ("_ENV_ASSIGN_RE", r"^[A-Za-z_][A-Za-z0-9_]*=.*", 0),
     ("_PYTHON_BIN_RE", r"^python(?:\d+(?:\.\d+)*)?$", 0),
@@ -170,69 +169,20 @@ _REGEX_SPECS = (
     ("_M1_NEGATED_WRITE_RE", r"(?:\b(?:do\s+not|don't|never|without|no)\s+(?:edit|modify|patch|write|change|touch)(?:ing|s)?\b)", re.I),
     ("_M1_GENERIC_READONLY_BRIEF_RE", r"(?:\b(?:blind\s*audit|blind\s*review|explore|investigat\w+|codebase|architecture\s+(?:audit|review|map)|root\s+cause|summari[sz]e|survey|trace\s+(?:the|all)|read\s+(?:and|through|all))\b)", re.I),
     ("_M1_SUBAGENT_EXEC_RE", r"(?:\[local-exec\]|\b(?:pytest|git\s+bisect|ps\s+aux|systemctl|sqlite3|run_command)\b|(?:^|\s)ss\s+-)", re.I),
-    ("_LOG_FAILURE_RE", r"(?:Traceback\s*\(most\s+recent\s+call\s+last\):|\bFAILED\b|AssertionError|ERROR:|error\[E|exit code|non-zero|Segmentation fault|Exception:)", 0),
     ("_CMD_CRASH_RE", r"(?:exited with code -?[1-9]\d*|exit code[: ]+-?[1-9]\d*|Traceback \(most recent call last\):|^FAILED\s+)", re.M),
     ("_HOT_SECRET_RE", r"(?:^|/)(?:\.env(?:\.|$)|id_rsa|credentials|.*secret.*|.*token.*|.*\.(?:pem|key|p12|pfx|crt|bin|pyc|so|dylib|dll))$", re.I),
     ("_CD_DIR_RE", r'(?:^|[;&|]\s*|\n\s*)(?:cd|pushd)\s+(?:"([^"\n]+)"|\'([^\'\n]+)\'|([^\s;&|"\'\n]+))', 0),
     ("_GIT_C_RE", r'\bgit\s+-C\s+(?:"([^"\n]+)"|\'([^\'\n]+)\'|([^\s;&|"\'\n]+))', 0),
     ("_LOCAL_IMPERATIVE_CONTEXT_RE", r"(?:\u7acb\u5373\u6267\u884c|\u9a6c\u4e0a\u8dd1|\u8dd1\u4e00\u4e0b|\u6211\u4eec\u81ea\u5df1\u7684)", re.I),
-    ("_GIT_BRACE_RENAME_RE", r"\{([^{}]*?)\s*=>\s*([^{}]*?)\}", 0),
     ("_FAST_CHECKS_FAIL_RE", r"(?:^|\n)Checks:[^\n]*\b[1-9]\d*(?:/\d+)?\s+failed\b", re.I),
 )
 for _rn, _rp, _rf in _REGEX_SPECS:
     globals()[_rn] = _LazyRegex(_rp, _rf)
-HEAVY_INTENT_RE, NEGATION_PREFIX_RE = STRONG_HEAVY_RE, NEGATION_CLAUSE_RE
-
-_GATE_RAW = {
-    "WORKER_BRIEF_RE": ("", "swarm|worker|subagent|daemon|stage|task:|agy_bridge_meta|\u5b50\u4efb\u52a1|\u5b50\u4ee3\u7406|\u5b50\u667a\u80fd\u4f53|[|<", ""),
-    "AUTOMATED_BANNER_RE": ("", "[agyd|\u3010\u526f\u624b\u88c1\u51b3\u3011", ""),
-    "OVERRIDE_RE": ("local-only", "bridge", ""),
-    "NEGATION_CLAUSE_RE": ("\u4e0d\u8981|\u65e0\u9700|\u4e0d\u7528|\u4e0d\u5fc5|\u7981\u6b62|\u8df3\u8fc7|\u514d\u4e8e|\u4e0d\u505a|\u4e0d\u8fdb\u884c|\u4e0d\u8dd1|\u4e0d\u9700\u8981", "\u522b|no|not|without|skip|avoid|don't|do not|never", ""),
-    "LIGHT_EDIT_ANCHOR_RE": ("\u5c0f\u6539\u4e00\u4e0b", "\u884c|\u7248\u672c\u53f7|\u62fc\u5199|\u9519\u522b\u5b57|\u53d8\u91cf\u540d|\u51fd\u6570|\u53ea\u6539|typo|line|bump|rename|one-liner|oneliner|quick fix|hotfix|:", ""),
-    "EXPLICIT_LIGHT_PHRASE_RE": ("\u5c0f\u6539\u4e00\u4e0b", "\u884c|\u7248\u672c\u53f7|\u62fc\u5199|\u9519\u522b\u5b57|\u53d8\u91cf\u540d|\u51fd\u6570|\u53ea\u6539|typo|line|bump|rename|one-liner|oneliner|quick fix|hotfix", ""),
-    "STRONG_HEAVY_RE": ("\u5168\u5e93\u68b3\u7406|\u5168\u5e93|\u67b6\u6784\u6478\u5e95|\u5168\u4ed3|\u76f2\u5ba1|\u6df1\u5ea6\u8c03\u7814|\u5927\u91cf\u65e5\u5fd7|\u65e5\u5fd7\u5206\u6790|\u8bfb\u591a\u4e2a\u5927\u6587\u4ef6|\u6df1\u5165\u5e95\u5c42|\u6df1\u5165\u6e90\u7801|\u6df1\u5165\u4ee3\u7801", "rfc|prd|\u5927\u6587\u4ef6|\u5199|\u8d77\u8349|\u64b0\u5199|\u8f93\u51fa|\u751f\u6210|\u67b6\u6784\u56fe|\u5168\u9762|\u6df1\u5165|\u6df1\u5ea6|\u7cfb\u7edf|\u6574\u4f53|\u5b8c\u6574|\u5f7b\u5e95|\u5951\u5408\u5ea6|\u67b6\u6784\u5bf9\u9f50|\u6280\u672f\u503a\u52a1|\u53ef\u884c\u6027|\u8c03\u7814|repo-wide|codebase|blind|deep|log |canvas|multiple|read 3+|draft|write|review|audit|inspect", ""),
-    "DEEP_ACTION_SIGNAL_RE": ("\u901a\u8bfb|\u7814\u8bfb|\u89c4\u5212|\u5236\u5b9a|\u62c6\u89e3|\u68b3\u7406|\u5ba1\u67e5|\u5ba1\u8ba1|\u590d\u76d8|\u91cd\u6784|\u6574\u5408|\u7edf\u7b79", "audit|architect|decompose|plan|refactor|reconcile", "audit|architect|decompose|plan|planning|refactor|reconcile"),
-    "ACTION_SIGNAL_RE": ("\u9605\u8bfb|\u901a\u8bfb|\u7814\u8bfb|\u5206\u6790|\u8bc4\u4f30|\u89c4\u5212|\u5236\u5b9a|\u62c6\u89e3|\u6574\u7406|\u68b3\u7406|\u5ba1\u67e5|\u5ba1\u9605|\u5ba1\u8ba1|\u8c03\u7814|\u7814\u7a76|\u603b\u7ed3|\u5bf9\u6bd4|\u8d77\u8349|\u64b0\u5199|\u8bbe\u8ba1|\u6392\u67e5|\u8bca\u65ad|\u4fee\u8ba2|\u8bc4\u4ef7|\u81ea\u8bc4|\u53cd\u601d|\u4f18\u5316|\u5b8c\u5584|\u601d\u8003|\u6838\u5bf9|\u9a8c\u6536|\u5bf9\u9f50|\u62ce\u51fa\u6765|\u62c6\u51fa|\u5e76\u884c\u542f\u52a8|\u5b9e\u73b0\u4e00\u5957|\u8865\u5168|\u751f\u6210|\u8865\u5145", "read|review|analy|evaluat|plan|audit|architect|decompose|investigat|research|compar|summar|synthesiz|diagnos|draft|write|inspect|verify|examin|critique|optimiz|reconcil|integrat|migrat|prioritiz|generat|implement", "read|review|analyze|analyse|evaluate|plan|planning|audit|architect|decompose|investigate|research|compare|comparing|summarize|summarise|synthesize|diagnose|draft|write|inspect|verify|examine|critique|optimize|reconcile|integrate|migrate|prioritize|generate"),
-    "WEAK_ACTION_SIGNAL_RE": ("\u66f4\u65b0|\u540c\u6b65|\u68c0\u67e5", "\u770b|update|sync|check", "update|sync|check"),
-    "OBJECT_SIGNAL_RE": ("\u65e5\u5fd7|\u9065\u6d4b|\u6587\u6863|\u67b6\u6784|\u8bbe\u8ba1|\u4ee3\u7801|\u9879\u76ee|\u65b9\u6848|\u957f\u6587|\u63a8\u6587|\u62a5\u544a|\u6307\u6807|\u6e90\u7801|\u89c4\u8303|\u6392\u671f|\u77e9\u9635|\u8def\u7ebf\u56fe|\u8ba1\u5212|\u6267\u884c\u89c4\u5212|\u89c4\u5219|\u7b56\u7565|\u6d41\u7a0b|\u6807\u51c6|\u5b88\u5219|\u673a\u5236|\u5e95\u5c42|\u5951\u5408\u5ea6|\u4f9d\u8d56|\u7ba1\u7ebf|\u6e32\u67d3|\u622a\u56fe|\u753b\u9762|\u89c6\u89c9|\u53d8\u66f4|\u6539\u52a8|\u8865\u4e01|\u5355\u6d4b|\u5355\u5143\u6d4b\u8bd5|\u6d4b\u8bd5\u7528\u4f8b|\u811a\u672c", "thread|roadmap|log|telemetry|doc|architect|codebase|repo|project|propos|article|spec|metric|trace|csv|schedul|matrix|rule|polic|guidelin|workflow|pipelin|plate|render|screenshot|visual|mesh|scene|artifact|benchmark|diff|pr|pull|patch|unit|test|script|readme|changelog", "log|logs|telemetry|doc|docs|document|documents|architecture|codebase|repo|repos|project|projects|proposal|proposals|article|articles|thread|threads|spec|specs|metrics|traces|csv|schedule|matrix|roadmap|rule|rules|policy|policies|guideline|guidelines|workflow|workflows|pipeline|pipelines|plate|plates|render|renders|screenshot|screenshots|visual|visuals|mesh|meshes|scene|scenes|artifact|artifacts|benchmark|benchmarks|diff|pr|patch|script|scripts|readme|changelog"),
-    "WEAK_OBJECT_SIGNAL_RE": ("\u73b0\u72b6|\u8fdb\u5c55|\u8fdb\u5ea6|\u6a21\u5757|\u7cfb\u7edf|\u4ea7\u54c1|\u63a5\u53e3", "status|progress|module|interface", "status|progress|module|modules|interface|interfaces"),
-    "DELIVERABLE_SIGNAL_RE": ("", "\u89c4\u5212|\u8ba1\u5212|\u65b9\u6848|\u8def\u7ebf\u56fe|\u6392\u671f|\u6e05\u5355|plan|next steps", ""),
-    "PLANNING_DOC_MUTATION_RE": ("", "roadmap|\u8def\u7ebf\u56fe|\u6392\u671f|\u77e9\u9635|\u8ba1\u5212|\u6587\u6863|\u89c4\u5219|\u7b56\u7565|schedule|matrix|plan|rules|policy|guidelines", ""),
-    "STATUS_PHASE_LOOKUP_RE": ("", "\u5417|\u6ca1\u6709|\u9636\u6bb5", ""),
-    "ACTIVE_PLANNING_IMPERATIVE_RE": ("\u5168\u9762\u66f4\u65b0|\u5236\u5b9a|\u89c4\u5212|\u8f93\u51fa|\u62c6\u5206|\u7ee7\u7eed\u4f18\u5316|\u6df1\u5165|\u5ba1\u6838|\u5ba1\u67e5|\u5ba1\u8ba1|\u91cd\u6784|\u8d77\u8349|\u64b0\u5199", "audit|architect|decompose|plan|draft|write|refactor", "audit|architect|decompose|plan|planning|draft|write|refactor"),
-    "REPO_PLANNING_DOC_RE": ("\u6392\u671f|\u77e9\u9635|\u8def\u7ebf\u56fe|\u6587\u6863|\u67b6\u6784|\u4ee3\u7801\u5e93|\u4ed3\u5e93", "roadmap|doc|schedule|matrix|architecture|codebase|repo", "doc|docs|document|documents|schedule|matrix|roadmap|architecture|codebase|repo"),
-    "REPO_PLANNING_INTENT_RE": ("\u89c4\u5212|\u5236\u5b9a|\u62c6\u89e3|\u6267\u884c\u8ba1\u5212", "\u8ba1\u5212|\u8def\u7ebf\u56fe|\u6392\u671f|\u6e05\u5355|roadmap|\u6587\u6863|\u600e\u4e48|\u5982\u4f55|\u505a\u4ec0\u4e48|\u542f\u52a8|plan|next steps", "plan|planning"),
-    "STRONG_PLANNING_AUDIT_RE": ("", "roadmap|\u6392\u671f|\u77e9\u9635|\u8def\u7ebf\u56fe|\u67b6\u6784|architecture|codebase", ""),
-    "WRITING_ACTION_RE": ("\u5199|\u8d77\u8349|\u6da6\u8272|\u7ffb\u8bd1|\u6539\u5199|\u64b0\u5199|\u5b9e\u73b0\u4e00\u5957|\u8865\u5168|\u751f\u6210|\u8865\u5145", "draft|write|polish|translat|rewrite|generat|implement", "draft|write|polish|translate|rewrite|generate"),
-    "NON_EXECUTION_HEAVY_RE": ("\u5ba1\u67e5|\u5ba1\u8ba1|\u5168\u5e93|\u5168\u4ed3|\u76f2\u5ba1|\u67b6\u6784\u6478\u5e95|\u6280\u672f\u65b9\u6848|\u8bbe\u8ba1\u6587\u6863|\u67b6\u6784\u6587\u6863|\u91cd\u6784\u65b9\u6848|\u6392\u671f|\u77e9\u9635|\u8def\u7ebf\u56fe", "roadmap|audit|blind|architect|refactor|migration|rfc|design doc|codebase|repo-wide", "audit|architecture|refactor|rfc|codebase"),
-    "EXPLICIT_BRIDGE_REQUEST_RE": ("", "bridge|offload", "offload"),
-    "SCOPE_DEPTH_SIGNAL_RE": ("\u8fd9\u51e0\u4e2a|\u8fd9\u4e9b|\u591a\u4e2a|\u6279\u91cf|\u6240\u6709|\u6574\u4e2a|\u5168\u91cf|\u5b8c\u6574|\u6df1\u5165|\u6838\u5fc3\u8981\u70b9|\u4e3a\u4ec0\u4e48|\u6839\u56e0|\u7206\u706b|\u8d8b\u52bf|\u5bf9\u6bd4|\u67b6\u6784\u56fe|\u6df1\u5ea6|\u5168\u9762|\u8be6\u7ec6|\u5f7b\u5e95|\u540e\u7eed|\u5e95\u5c42|\u6743\u5a01|\u5e76\u884c|\u5168\u5c40|\u7aef\u5230\u7aef", "\u5b57|\u8bcd|these|multiple|several|entire|whole|full|deep|core|why|root cause|spike|trending|comparing|word|e2e|depth|thorough|detailed|comprehensive|end-to-end|parallel|holistic", "these|multiple|several|entire|whole|full|deep|why|spikes|spike|trending|comparing|e2e|thorough|detailed|comprehensive|parallel|holistic"),
-    "EVERYDAY_OFFLOAD_RE": ("\u5bf9\u6bd4|\u8bc4\u4f30|\u89e3\u91ca|\u603b\u7ed3|\u68b3\u7406|\u6574\u7406|\u590d\u76d8|\u8c03\u7814|\u6da6\u8272|\u4f18\u7f3a\u70b9|\u6280\u672f\u9009\u578b|\u600e\u4e48\u9009|\u9009\u54ea\u4e2a|\u53ef\u884c\u5417|\u9760\u8c31\u5417|\u503c\u4e0d\u503c\u5f97|\u8bb2\u8bb2\u539f\u7406|\u539f\u7406\u662f\u4ec0\u4e48|\u6709\u4ec0\u4e48\u533a\u522b|\u533a\u522b\u662f\u4ec0\u4e48|\u4e3a\u4ec0\u4e48\u4f1a|\u641c\u4e00\u4e0b|\u5f52\u7eb3\u4e00\u4e0b|\u5934\u8111\u98ce\u66b4|\u8111\u66b4|\u7ed9\u4e2a\u601d\u8def|\u51fa\u4e2a\u65b9\u6848|\u5217\u4e2a\u65b9\u6848|\u8bbe\u8ba1\u4e00\u4e0b|\u89c4\u5212\u4e00\u4e0b|\u7ffb\u8bd1\u6210|\u6539\u5199\u6210|\u4f60\u89c9\u5f97|\u4f60\u600e\u4e48\u770b|\u7ed9\u70b9\u5efa\u8bae|\u600e\u4e48\u770b\u8fd9\u4e2a|\u8bc4\u4ef7\u4e00\u4e0b|\u81ea\u5df1\u8bc4\u4ef7|\u6839\u56e0\u662f\u4ec0\u4e48|\u600e\u4e48\u5b9a\u4f4d|pros and cons", "\u6bd4\u8f83|\u67e5\u4e00\u4e0b|\u5e2e\u6211|\u5199|\u662f\u4e0d\u662f|\u5e94\u8be5\u9009|\u6362|\u6709\u6ca1\u6709|\u5efa\u8bae|\u8fd8\u6709\u4ec0\u4e48|\u505a\u5230|\u8fdb\u884c\u5230|\u63a8\u8fdb\u5230|\u8be5\u600e\u4e48|\u4e3a\u4ec0\u4e48|\u4e3a\u5565|\u600e\u4e48\u4f1a|\u5217|\u6e05\u5355|\u53e6\u5916|\u524d\u63d0\u662f|\u5982\u679c\u6539\u6210|compare|pros|trade|what|explain|how|brainstorm|summar|evaluat|recommend|draft|write|polish|rewrite|translat|did i|should i|any|thoughts|where|wrong", "brainstorm|summarize|summarise"),
-    "TECHNICAL_DOMAIN_RE": ("\u89e6\u53d1|\u5206\u7c7b\u5668|\u8def\u7531|\u5e76\u53d1|\u9501|\u7f13\u5b58|\u5185\u5b58|\u6027\u80fd|\u5ef6\u8fdf|\u8c03\u5ea6|\u534f\u8bae|\u63a5\u53e3|\u6a21\u5757|\u7cfb\u7edf|\u6a21\u578b|\u6570\u636e\u5e93|\u7d22\u5f15|\u961f\u5217|\u5bb9\u5668|\u90e8\u7f72|\u6784\u5efa|\u7f16\u8bd1|\u6d4b\u8bd5|\u5355\u6d4b|\u56de\u5f52|\u6c99\u7bb1|\u6743\u9650|\u5b89\u5168|\u517c\u5bb9|\u91cd\u6784|\u8fc1\u79fb|\u540c\u6b65|\u5f02\u6b65|\u72b6\u6001\u673a|\u5b88\u62a4\u8fdb\u7a0b|\u63d2\u4ef6|\u94a9\u5b50|\u6743\u91cd|\u8bad\u7ec3|\u63a8\u7406|\u7f51\u683c|\u6750\u8d28|\u7740\u8272\u5668|\u78b0\u649e|\u7269\u7406|\u8fd0\u52a8\u5b66|\u4eff\u771f|\u5e27\u7387|\u7c92\u5b50", "trigger|classifier|routing|concurrency|lock|cache|memory|latency|throughput|scheduler|protocol|interface|module|system|model|database|index|queue|container|deploy|build|compile|test|regression|sandbox|permission|security|compatibility|refactor|migration|sync|async|state|daemon|plugin|hook|shader|mesh|physics|kinematics|simulation|api|cli|sdk|mcp|gpu|cpu|fps|abi|ci|cd", "trigger|classifier|routing|concurrency|lock|cache|memory|latency|throughput|scheduler|protocol|interface|module|system|model|database|index|queue|container|deploy|build|compile|test|regression|sandbox|permission|security|compatibility|refactor|migration|sync|async|daemon|plugin|hook|shader|mesh|physics|kinematics|simulation|api|cli|sdk|mcp|gpu|cpu|fps|abi|ci|cd"),
-    "OPEN_ENGINEERING_CONSULT_RE": ("\u5efa\u8bae|\u601d\u8def|\u65b9\u6848|\u505a\u6cd5|\u53d6\u820d|\u600e\u4e48\u8d70|\u5982\u4f55\u63a8\u8fdb|\u5982\u4f55\u5904\u7406|\u6bd4\u8f83|\u8bc4\u4ef7|\u8bc4\u4f30|\u5951\u5408|\u6574\u5408", "architect|trade|approach|strategy|recommend|how should|what do you think", "architect|approach|strategy|recommend"),
-    "VISUAL_ARTIFACT_INTENT_RE": ("\u67b6\u6784\u56fe|\u6d41\u7a0b\u56fe|\u793a\u610f\u56fe|\u65f6\u5e8f\u56fe|\u72b6\u6001\u56fe|\u77e2\u91cf\u56fe|\u63d2\u753b", "svg|mermaid|diagram|flowchart|illustration|infographic|wireframe|\u56fe|\u67b6\u6784|\u6d41\u7a0b|\u793a\u610f|\u63d2\u753b|\u77e2\u91cf", ""),
-    "_SHORT_STATUS_CHECK_RE": ("", "\u5b8c\u6210|\u8fbe\u6807|\u8fbe\u5230|\u901a\u8fc7|\u7ed3\u675f|\u641e\u5b9a|\u5168\u7eff|done|complet|passed|met", ""),
-    "EVERYDAY_ITERATIVE_REFINEMENT_RE": ("", "\u53e6\u5916|\u524d\u63d0\u662f|\u5982\u679c\u6539\u6210", ""),
-    "_FANOUT_RE": ("\u5e76\u884c|fanout", "parallel|multi|\u591a\u4e2a|\u591a\u79cd", "parallel"),
-}
-_GATE_CACHE = {}
 _TRIVIAL_EXACT = frozenset("hi|hello|hey|ok|okay|continue|go|yes|no|done|lgtm|proceed|ship it|\u4f60\u597d|\u60a8\u597d|\u597d|\u597d\u7684|\u884c|\u55ef|\u6536\u5230|\u8c22\u8c22|\u611f\u8c22|\u7ee7\u7eed|\u7ee7\u7eed\u5427|\u91cd\u8bd5|\u518d\u8bd5\u4e00\u6b21|\u597d\u4e86|\u91cd\u542f\u4e86|\u8dd1\u901a\u4e86|\u786e\u8ba4|\u660e\u767d|\u4e86\u89e3|\u77e5\u9053\u4e86|\u8d5e|\u5389\u5bb3|\u68d2|\u5bf9|\u5bf9\u7684|\u53ef\u4ee5|\u6ca1\u95ee\u9898|\u8df3\u8fc7|\u7b97\u4e86".split("|"))
-_TRIVIAL_CUES = tuple(_TRIVIAL_EXACT) + tuple("git |\u8fd0\u884c|\u8dd1\u4e00\u4e0b|\u6267\u884c|\u63d0\u4ea4|push|\u770b|ls|cat|head|tail|pwd|cd|mkdir|rm|mv|cp|chmod|pkill|kill|ps|htop|nvidia-smi|docker|rg|grep".split("|"))
 _SEMANTIC_CUES = tuple("edit|modify|fix|patch|refactor|delete|remove|rewrite|update|write|apply|commit|push|merge|rebase|git|rm -|\u4fee\u6539|\u7f16\u8f91|\u4fee\u590d|\u91cd\u6784|\u5220\u9664|\u65b0\u589e|\u5199\u5165|\u8986\u76d6|\u63d0\u4ea4|\u5408\u5e76|\u63a8\u9001|\u6539\u4e00\u4e0b|\u6253|tag|\u4f18\u5316|\u589e\u52a0|\u6a21\u677f|\u66f4\u65b0|\u62c9\u53d6|\u90e8\u7f72|\u7acb\u5373|\u6267\u884c|swarm|/compact|\u5b8c\u6210|\u8fbe\u5230|\u4e4b\u524d|\u540c\u4e00\u4e2a|\u8fd9\u51e0\u4e2a|\u4e0a\u9762|\u521a|\u6548\u679c|\u5dee\u8ddd|\u9a8c\u6536|\u7ee7\u7eed|\u5269\u4f59|\u5f53\u524d|\u4e0b\u4e00\u6b65|\u6253\u5305|\u98de\u4e66|all task|discussed|above|previous|same matrix|bridge|\u8054\u5408|\u4ea4\u53c9|\u7ea2\u84dd|local|repo|project|codebase|file|function|module|branch|diff|error|log|telemetry|metric|usage|process|port|daemon|machine|host|laptop|mac|server|\u4ed3\u5e93|\u9879\u76ee|\u76ee\u5f55|\u4ee3\u7801|\u5206\u652f|\u6587\u4ef6|\u62a5\u9519|\u65e5\u5fd7|\u672c\u673a|\u8c03\u53d6|\u672c\u5730|\u5bbf\u4e3b|\u5347\u7ea7|\u9065\u6d4b|\u7528\u91cf|\u7aef\u53e3|\u8fdb\u7a0b|/|~|.|AIza|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-|BEGIN|key|secret|token|pass".split("|"))
 
-def _rx_has(name, text, low=None, words=None):
-    lw = normalize_ws_lower(text) if low is None else low
-    if (e := _GATE_CACHE.get(name)) is None:
-        d, g, w = _GATE_RAW[name]
-        e = _GATE_CACHE[name] = (tuple(d.split("|")) if d else (), tuple(g.split("|")) if g else (), frozenset(w.split("|")) if w else frozenset())
-    if (e[0] and any(k in lw for k in e[0])) or (e[2] and (words if words is not None else frozenset(re.findall(r"[a-z]+", lw))) & e[2]):
-        return True
-    return False if (e[1] and not any(k in lw for k in e[1])) else bool(globals()[name].search(text))
-
-def _any_rx(ctx, *names): return any(_rx_has(r, *ctx) for r in names)
 def _s(v): return str(v or "").strip()
 def _j(*p): return os.path.join(*p)
-def _words(lw): return frozenset(re.findall(r"[a-z]+", lw))
 def _sanitize_text(t): return _HOST_PATH_RE.sub("[REDACTED_PATH]", _EMAIL_RE.sub("[REDACTED_EMAIL]", str(t))) if t else ""
 def _cache_root(): return os.path.expanduser(ov) if (ov := _s(os.environ.get("AGY_GUARD_CACHE_DIR"))) else _j(_home_dir(), ".cache", "agy-guard")
 def _sessions_dir(): return _j(_cache_root(), "sessions")
@@ -379,9 +329,9 @@ def _eff_bridge_ttl_s(cfg=None):
     raw_ttl = ov if (ov is not None and 5 <= ov <= 900) else (_to_int((cfg or {}).get("bridge_in_progress_ttl_s")) or int(BRIDGE_IN_PROGRESS_ACTIVE_TTL_SECONDS))
     return min(float(BRIDGE_IN_PROGRESS_TTL_SECONDS), float(max(5, min(900, raw_ttl))))
 
-_ST_BASE = {"version": 3, "cum_read_lines": 0, "cum_read_bytes": 0, "budget_soft_nudged": False, "pending_post_nudge": None, "carryover_nudge_msg": None, "soft_warned_episode": 0, "override_local_only": False, "repo_planning_active": False, "bridge_status": "idle", "bridge_started_at": None, "bridge_in_flight_bg": False, "episode_id": 1, "last_collected_at": None, "last_decision_id": None, "pending_collect_audit": False, "prompt_turns": 0, "last_drift_hint_turn": 0, "last_drift_hint_episode": 0, "m1_primed_at": None, "m1_primed_budget": 0, "last_hot_predigest_at": None, "last_stop_audit_at": None, "last_stop_audit_diff_hash": None, "last_stop_audit_surfaced_hash": None, "last_stop_audit_cwd": None, "last_stop_audit_session_hash": None, "last_sidecar_audit_id": None, "last_log_compress_at": None, "last_log_compress_sha": None, "last_log_compress_surfaced_sha": None, "last_log_compress_cwd": None, "last_log_compress_session_hash": None, "last_bg_job_id": None, "last_bg_job_at": None, "last_bg_job_surfaced_id": None, "last_bg_job_cwd": None, "last_bg_job_session_hash": None, "last_cwd": None, "last_git_cwd": None, "explicit_root": False}
+_ST_BASE = {"version": 3, "cum_read_lines": 0, "cum_read_bytes": 0, "budget_soft_nudged": False, "carryover_nudge_msg": None, "soft_warned_episode": 0, "override_local_only": False, "repo_planning_active": False, "heavy_intent_active": False, "bridge_status": "idle", "bridge_started_at": None, "bridge_in_flight_bg": False, "episode_id": 1, "last_collected_at": None, "last_decision_id": None, "pending_collect_audit": False, "prompt_turns": 0, "last_drift_hint_turn": 0, "last_drift_hint_episode": 0, "m1_primed_at": None, "m1_primed_budget": 0, "last_hot_predigest_at": None, "last_stop_audit_at": None, "last_stop_audit_diff_hash": None, "last_stop_audit_surfaced_hash": None, "last_stop_audit_cwd": None, "last_stop_audit_session_hash": None, "last_sidecar_audit_id": None, "last_log_compress_at": None, "last_log_compress_sha": None, "last_log_compress_surfaced_sha": None, "last_log_compress_cwd": None, "last_log_compress_session_hash": None, "last_bg_job_id": None, "last_bg_job_at": None, "last_bg_job_surfaced_id": None, "last_bg_job_cwd": None, "last_bg_job_session_hash": None, "last_cwd": None, "last_git_cwd": None, "explicit_root": False}
 _ST_LIST_CAPS = (("large_files", 0), ("large_file_ids", 0), ("nudged_tasks", -1), ("seen_tool_ids", MAX_SEEN_TOOL_IDS), ("seen_eval_prompt_hashes", 16))
-_ST_SCALARS = (("cum_read_lines", "i"), ("cum_read_bytes", "i"), ("soft_warned_episode", "i"), ("prompt_turns", "i"), ("last_drift_hint_turn", "i"), ("last_drift_hint_episode", "i"), ("m1_primed_budget", "i"), ("budget_soft_nudged", "b"), ("override_local_only", "b"), ("repo_planning_active", "b"), ("bridge_in_flight_bg", "b"), ("pending_collect_audit", "b"), ("explicit_root", "b"), ("bridge_started_at", "f"), ("last_collected_at", "f"), ("m1_primed_at", "f"), ("last_hot_predigest_at", "f"), ("last_stop_audit_at", "f"), ("last_log_compress_at", "f"), ("last_bg_job_at", "f"))
+_ST_SCALARS = (("cum_read_lines", "i"), ("cum_read_bytes", "i"), ("soft_warned_episode", "i"), ("prompt_turns", "i"), ("last_drift_hint_turn", "i"), ("last_drift_hint_episode", "i"), ("m1_primed_budget", "i"), ("budget_soft_nudged", "b"), ("override_local_only", "b"), ("repo_planning_active", "b"), ("heavy_intent_active", "b"), ("bridge_in_flight_bg", "b"), ("pending_collect_audit", "b"), ("explicit_root", "b"), ("bridge_started_at", "f"), ("last_collected_at", "f"), ("m1_primed_at", "f"), ("last_hot_predigest_at", "f"), ("last_stop_audit_at", "f"), ("last_log_compress_at", "f"), ("last_bg_job_at", "f"))
 
 def _normalize_state(raw, platform):
     st = {**_ST_BASE, "platform": platform, "updated_at": time.time(), "large_files": [], "large_file_ids": [], "file_read_lines": {}, "file_slice_counts": {}, "nudged_tasks": [], "seen_tool_ids": [], "seen_eval_prompt_hashes": [], "m1_recent_bridge_outcomes": [], "m1_denied_sigs": {}}
@@ -407,8 +357,6 @@ def _normalize_state(raw, platform):
         st["m1_recent_bridge_outcomes"] = [bool(x) for x in rbo if isinstance(x, bool)][-8:]
     if isinstance(mds := raw.get("m1_denied_sigs"), dict):
         st["m1_denied_sigs"] = {str(k)[:96]: float(v) for k, v in list(mds.items())[-32:] if isinstance(k, str) and k and isinstance(v, (int, float)) and not isinstance(v, bool)}
-    if isinstance(ppn := raw.get("pending_post_nudge"), dict) and _s(ppn.get("msg")):
-        st["pending_post_nudge"] = {"kind": str(ppn.get("kind") or "soft"), "msg": ppn["msg"][:800]}
     if isinstance(cn := raw.get("carryover_nudge_msg"), str) and cn.strip():
         st["carryover_nudge_msg"] = cn[:800]
     st["bridge_status"] = rs if (isinstance(rs := raw.get("bridge_status"), str) and rs in VALID_BRIDGE_STATUSES) else ("in_progress" if raw.get("bridge_in_progress") else "idle")
@@ -445,7 +393,7 @@ def _fit_state_size(state):
     if len(raw) > MAX_SESSION_BYTES:
         mds = dict(list((state.get("m1_denied_sigs") or {}).items())[-8:])
         fsc_s = dict(sorted((state.get("file_slice_counts") or {}).items(), key=lambda kv: kv[1], reverse=True)[:16])
-        state.update(large_files=lf[-3:], large_file_ids=li[-3:], file_slice_counts=fsc_s, nudged_tasks=state["nudged_tasks"][-5:], seen_tool_ids=state["seen_tool_ids"][-8:], pending_post_nudge=None, carryover_nudge_msg=None, m1_denied_sigs=mds)
+        state.update(large_files=lf[-3:], large_file_ids=li[-3:], file_slice_counts=fsc_s, nudged_tasks=state["nudged_tasks"][-5:], seen_tool_ids=state["seen_tool_ids"][-8:], carryover_nudge_msg=None, m1_denied_sigs=mds)
         raw = enc()
     return raw
 
@@ -505,64 +453,6 @@ def _find_exec_bin(ev, bname, fb):
 def _probe_ego_browser(): return {"installed": (ok := _find_exec_bin("AGY_BRIDGE_EGO_BROWSER", "ego-browser", _j(_home_dir(), ".local", "bin", "ego-browser"))), "executable": ok}
 def _probe_rclone(): return _find_exec_bin("_UNUSED_RCLONE_ENV", "rclone", _j(_home_dir(), ".local", "bin", "rclone"))
 
-def _parse_darwin_procargs2(raw):
-    if len(raw) < 5 or not (0 < (argc := int.from_bytes(raw[:4], sys.byteorder, signed=True)) <= 1024):
-        return None
-    if (pos := raw.find(b"\x00", 4)) < 0:
-        return raw[4:]
-    parts, rlen = ([raw[4:pos]] if pos > 4 else []), len(raw)
-    while pos < rlen and raw[pos] == 0:
-        pos += 1
-    for _ in range(argc):
-        if pos >= rlen:
-            break
-        end = raw.find(b"\x00", pos)
-        parts.append(raw[pos:] if end < 0 else raw[pos:end])
-        if end < 0:
-            break
-        pos = end + 1
-    return b" ".join(p for p in parts if p)
-
-def _probe_process_running_darwin(needles):
-    import ctypes, errno
-    try:
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-    except OSError:
-        return None
-    sc, pl = getattr(libc, "sysctl", None), getattr(libc, "proc_listpids", None)
-    if pl is None:
-        with contextlib.suppress(OSError):
-            pl = getattr(ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True), "proc_listpids", None)
-    if pl is None or sc is None:
-        return None
-    ci, cs, cv = ctypes.c_int, ctypes.c_size_t, ctypes.c_void_p
-    pl.argtypes, pl.restype, sc.argtypes, sc.restype = [ctypes.c_uint32, ctypes.c_uint32, cv, ci], ci, [ctypes.POINTER(ci), ctypes.c_uint, cv, ctypes.POINTER(cs), cv, cs], ci
-    uid, spid, isz = os.getuid(), os.getpid(), ctypes.sizeof(ci)
-    if (n := pl(4, uid, None, 0)) <= 0 or (f := pl(4, uid, pb := (ci * max(64, n // isz + 32))(), ctypes.sizeof(pb))) <= 0:
-        return None
-    if not (pids := [pb[i] for i in range(min(f, ctypes.sizeof(pb)) // isz) if 0 < pb[i] != spid]):
-        return False
-    av, asz = ci(0), cs(isz)
-    amax = av.value if sc((ci * 2)(1, 8), 2, ctypes.byref(av), ctypes.byref(asz), None, 0) == 0 and 4096 <= av.value <= 1048576 else 262144
-    buf, mib, insp, perms, esrch = ctypes.create_string_buffer(min(65536, amax)), (ci * 3)(1, 49, 0), 0, 0, getattr(errno, "ESRCH", 3)
-    for pid in pids:
-        mib[2] = pid
-        for _ in (0, 1):
-            sz = cs(len(buf))
-            ctypes.set_errno(0)
-            rc = sc(mib, 3, buf, ctypes.byref(sz), None, 0)
-            if rc != 0 and ctypes.get_errno() == errno.ENOMEM and (r := min(max(amax, int(sz.value or 0), len(buf) * 2), 2 * 1024 * 1024)) > len(buf):
-                buf = ctypes.create_string_buffer(r)
-                continue
-            break
-        if rc != 0:
-            perms += int(ctypes.get_errno() != esrch)
-        elif sz.value > 4:
-            insp += 1
-            if (cmd := _parse_darwin_procargs2(buf.raw[: min(sz.value, len(buf))])) and any(nd in cmd.lower() for nd in needles):
-                return True
-    return None if (insp == 0 or perms > 0) else False
-
 def _probe_browser_harness():
     home, td, needles = _home_dir(), _s(os.environ.get("TMPDIR")), ("browser-harness", "browser_harness")
     inst = _find_exec_bin("AGY_BRIDGE_BROWSER_HARNESS", "browser-harness", _j(home, ".local", "share", "jev-ultrafast", ".venv", "bin", "browser-harness"))
@@ -574,9 +464,7 @@ def _probe_browser_harness():
                     ipc = True
                     break
     if inst or ipc:
-        if sys.platform == "darwin" and (nat := _probe_process_running_darwin((b"browser-harness", b"browser_harness"))) is not None:
-            running = nat
-        elif sys.platform != "darwin" and os.path.isdir("/proc"):
+        if sys.platform != "darwin" and os.path.isdir("/proc"):
             with contextlib.suppress(OSError), os.scandir("/proc") as it:
                 for e in it:
                     if e.name.isdigit():
@@ -749,68 +637,21 @@ def _compute_dispatch_preview(*, normalized, low_norm, would_nudge, tier, repo_p
     safe, safe_r = _check_bg_safety(normalized, low_norm, int(opts.get("bg_dispatch_max_chars") or 4000))
     return ("nudge_only", map_r(safe_r)) if not safe else (("nudge_only", "existing_chrome_not_ready") if (bp in ("existing-only", "existing-first") and not _probe_devtools_active_port().get("reachable")) else ("bg_predispatch_eligible", None))
 
-def _has_local_multi_doc(text, low=None):
-    lw = normalize_ws_lower(text) if low is None else low
-    if any(k in lw for k in ("repo", "codebase", "project", "doc", "file", "spec", "matrix", "schedule", "roadmap", "\u4ed3\u5e93", "\u9879\u76ee", "\u4ee3\u7801\u5e93", "\u6587\u6863", "\u6392\u671f", "\u77e9\u9635", "\u8def\u7ebf\u56fe", "\u8ba1\u5212", "\u8bbe\u8ba1", "\u67b6\u6784", "\u89c4\u8303", "\u62a5\u544a", "\u6587\u4ef6", "\u73b0\u72b6", "\u8fdb\u5c55", "\u89c4\u5219", "\u7b56\u7565", "\u6a21\u5757", "\u4ea7\u54c1")) and LOCAL_MULTI_DOC_SIGNAL_RE.search(text):
-        return True
-    return ("." in lw or "/" in lw) and len({m.group(0).lower() for m in _SINGLE_FILE_OR_PATH_RE.finditer(text)}) >= 2
-
 def _is_pasted_log_stack(text, low=None):
     if len(text) < 120 or len(lines := [ln for ln in text.splitlines() if ln.strip()]) < 4:
         return False
     return (len(lines) >= 10 and len(text) >= 500) or (any(k in (normalize_ws_lower(text) if low is None else low) for k in ("traceback", "line ", "error", "warning", "note:", "undefined symbols", "sanitizer", "segmentation fault", "failed ", "exception", "at ")) and bool(PASTED_LOG_STACK_RE.search(text)))
-
-_UNIT_ACT_SIGS = (("deep_action", "DEEP_ACTION_SIGNAL_RE", 2), ("action", "ACTION_SIGNAL_RE", 1), ("weak_action", "WEAK_ACTION_SIGNAL_RE", 1))
-_UNIT_OBJ_SIGS = (("object", "OBJECT_SIGNAL_RE", 1), ("weak_object", "WEAK_OBJECT_SIGNAL_RE", 1))
-
-def _score_prompt_unit(unit_text, *, everyday_enabled, allow_light_penalty, allow_planning_mutation=True, prompt_non_ws_len=None):
-    """Score a single clause or whole non-negated prompt unit."""
-    lw = normalize_ws_lower(unit_text)
-    words = _words(lw)
-    if len(lw) <= 160 and any(k in lw for k in ("\u5408\u5e76", "merge", "cherry-pick", "rebase", "push", "checkout", "pull")) and LOCAL_GIT_ONLY_RE.fullmatch(unit_text.strip()):
-        return 0, ["local_git_clause"], False, False, False
-    ctx, sc, sigs = (unit_text, lw, words), 0, []
-    is_strong = _rx_has("STRONG_HEAVY_RE", *ctx)
-    if is_strong:
-        sc, _ = sc + 3, sigs.append("strong_heavy")
-    act = next(((k, w) for k, r, w in _UNIT_ACT_SIGS if _rx_has(r, *ctx)), None)
-    obj = next(((k, w) for k, r, w in _UNIT_OBJ_SIGS if _rx_has(r, *ctx)), None)
-    if (act and act[0] != "weak_action") or (obj and obj[0] != "weak_object"):
-        for k, w in (x for x in (act, obj) if x):
-            sc, _ = sc + w, sigs.append(k)
-    elif act or obj:
-        sc, _ = sc + 1, sigs.append("weak_action_object")
-    for k, rn, w in (("scope_depth", "SCOPE_DEPTH_SIGNAL_RE", 1), ("deliverable", "DELIVERABLE_SIGNAL_RE", 2), ("planning_doc_mutation", "PLANNING_DOC_MUTATION_RE", 2)):
-        if (k != "planning_doc_mutation" or allow_planning_mutation) and _rx_has(rn, *ctx):
-            sc, _ = sc + w, sigs.append(k)
-    if _has_local_multi_doc(unit_text, lw):
-        sc, _ = sc + 1, sigs.append("local_multi_doc")
-    eff_len = prompt_non_ws_len if prompt_non_ws_len is not None else len(re.sub(r"[\s\W]+", "", unit_text))
-    ev_fast = ("compare" in words and len(lw) > 8) or ("explain" in words and ("how " in lw or "why " in lw or "difference" in lw)) or _rx_has("EVERYDAY_OFFLOAD_RE", *ctx)
-    is_ev = bool(everyday_enabled and ev_fast and (eff_len >= 12 or _rx_has("EVERYDAY_OFFLOAD_RE", _SHORT_EVERYDAY_VERBS_RE.sub(" ", unit_text))))
-    if is_ev:
-        sc, _ = max(sc, 2), sigs.append("everyday_conversation")
-    lpen = bool(allow_light_penalty and not is_strong and _rx_has("LIGHT_EDIT_ANCHOR_RE", *ctx))
-    if lpen:
-        sc, _ = sc - 3, sigs.append("light_edit_anchor")
-    return sc, sigs, is_strong, is_ev, lpen
 
 def _split_clauses(norm, low):
     return ([c.strip() for c in CLAUSE_SPLIT_RE.split(norm) if c and c.strip()] or [norm]) if any(d in low for d in ("\uff0c", ",", "\u3002", ";", "\uff1b", "!", "\uff01", "?", "\uff1f", "\n", ".", "but", "however", "instead", "\u4f46", "\u4e0d\u8fc7", "\u800c\u662f")) else [norm]
 
 def detect_visual_artifact_intent(prompt: str) -> str | None:
     """Route diagram/SVG/architecture-drawing/illustration requests to 'design-canvas'."""
-    if not (norm := _norm_prompt(prompt)) or not _rx_has("VISUAL_ARTIFACT_INTENT_RE", norm, lw := normalize_ws_lower(norm)):
+    if not (norm := _norm_prompt(prompt)) or not VISUAL_ARTIFACT_INTENT_RE.search(norm):
         return None
-    return "design-canvas" if any(_rx_has("VISUAL_ARTIFACT_INTENT_RE", c, clw := normalize_ws_lower(c)) and not _any_rx((c, clw, None), "NEGATION_CLAUSE_RE", "LIGHT_EDIT_ANCHOR_RE") for c in _split_clauses(norm, lw)) else None
+    return "design-canvas" if any(VISUAL_ARTIFACT_INTENT_RE.search(c) and not (NEGATION_CLAUSE_RE.search(c) or LIGHT_EDIT_ANCHOR_RE.search(c)) for c in _split_clauses(norm, normalize_ws_lower(norm))) else None
 
-_SIGNAL_WEIGHTS = {"strong_heavy": 3, "deep_action": 2, "deliverable": 2, "planning_doc_mutation": 2, "pasted_log_stack": 2, "action": 1, "weak_action": 1, "object": 1, "weak_object": 1, "weak_action_object": 1, "scope_depth": 1, "local_multi_doc": 1}
-_ACT_SIGS = frozenset({"action", "deep_action"})
-_HEAVY_SIGS = frozenset({"deep_action", "deliverable", "planning_doc_mutation", "local_multi_doc"})
-_PLAN_SIGS = frozenset({"deliverable", "planning_doc_mutation"})
-_EV_SIGS = frozenset({"everyday_conversation", "pasted_log_stack"})
-
-def _build_intent_res(opts, eff_sens, norm, low, words=None, *, wn=False, sc=0, tier="none", rsn="below_threshold", sigs=None, clauses=None, penalties=None, wx=False, ov=False, rp=False, ew=False):
+def _build_intent_res(opts, eff_sens, norm, low, *, wn=False, sc=0, tier="none", rsn="below_threshold", sigs=None, clauses=None, penalties=None, wx=False, ov=False, rp=False, ew=False):
     bp, sigs, rm, rt = str(opts.get("browser_policy") or "existing-first"), sigs or [], None, None
     if wn:
         if rp or (tier == "heavy" and not ew):
@@ -824,107 +665,78 @@ def _build_intent_res(opts, eff_sens, norm, low, words=None, *, wn=False, sc=0, 
             rm, rt = str(opts.get("default_everyday_model") or "4 Neon"), str(opts.get("default_everyday_thinking") or "XHigh")
     disp, sr = _compute_dispatch_preview(normalized=norm, low_norm=low, would_nudge=wn, tier=tier, repo_planning=rp, worker_exempt=wx, override=ov, signals=sigs, opts=opts)
     vtt = "design-canvas" if "visual_artifact" in sigs else None
-    msg = _build_prompt_nudge_message(tier=tier, repo_planning=rp, execution_writing=ew, recommended_model=rm, recommended_thinking=rt, browser_policy=bp, is_fanout=_rx_has("_FANOUT_RE", norm, low, words), is_stacktrace=("pasted_log_stack" in sigs), task_type=vtt, opts=opts) if wn else ""
+    msg = _build_prompt_nudge_message(tier=tier, repo_planning=rp, execution_writing=ew, recommended_model=rm, recommended_thinking=rt, browser_policy=bp, is_fanout=bool(_FANOUT_RE.search(norm)), is_stacktrace=("pasted_log_stack" in sigs), task_type=vtt, opts=opts) if wn else ""
     return {"would_nudge": wn, "score": sc, "tier": tier, "task_type": vtt or ("content-draft" if ew else ("architecture" if rp else "research")), "reason": rsn, "override": ov, "signals": sigs, "normalized_text": norm, "clauses": clauses or [], "penalties": penalties or [], "worker_exempt": wx, "repo_planning": rp, "execution_writing": ew, "recommended_model": rm, "recommended_thinking": rt, "role_label": f"{rm} / {rt}" if wn else "", "dispatch_decision": disp, "bg_skip_reason": sr, "rendered_nudge": msg, "trigger_sensitivity": eff_sens, "browser_policy": bp}
 
-def _early_intent_match(norm, low, words):
-    if low.rstrip("!.。\uff01?\uff1f~\uff5e ") in _TRIVIAL_EXACT:
-        return ["trivial_local"], "below_threshold", False, False
-    for rn, sig, ov, wx in (("WORKER_BRIEF_RE", "worker_exempt", False, True), ("AUTOMATED_BANNER_RE", "automated_banner", False, True), ("OVERRIDE_RE", "override_local_only", True, False)):
-        if _rx_has(rn, norm, low, words):
-            return [sig], ("override_local_only" if ov else "below_threshold"), ov, wx
-    if len(low) <= 220 and any(low.startswith(g) or g in low for g in _TRIVIAL_CUES) and TRIVIAL_LOCAL_RE.fullmatch(norm):
-        return ["trivial_local"], "below_threshold", False, False
-    if norm.startswith("/") and re.match(r"^/[A-Za-z0-9_:-]+(?:\s|$)", norm):
-        return ["slash_command"], "below_threshold", False, False
-    return None
-
 def classify_prompt_intent(text: str, *, everyday=None, sensitivity=None, session_ctx=None, _opts=None) -> dict:
-    """Multi-signal whole-prompt + clause offload classifier with role routing & safety guards."""
+    """5-rule deterministic prompt classifier with role routing and safety guards."""
     opts = _opts if _opts is not None else _load_guard_config_options()
     eff_sens = _normalize_trigger_sensitivity(sensitivity if sensitivity is not None else opts.get("trigger_sensitivity"), default=DEFAULT_TRIGGER_SENSITIVITY)
     norm = _norm_prompt(text)
     low = normalize_ws_lower(norm) if norm else ""
     if not norm:
         return _build_intent_res(opts, eff_sens, norm, low)
-    words = _words(low)
-    if (em := _early_intent_match(norm, low, words)) is not None:
-        return _build_intent_res(opts, eff_sens, norm, low, words, sigs=em[0], rsn=em[1], ov=em[2], wx=em[3], clauses=[norm])
-    nctx = (norm, low, words)
-    ev_on = everyday if everyday is not None else (_rx_has("EXPLICIT_BRIDGE_REQUEST_RE", *nctx) if eff_sens == "conservative" else bool(opts.get("everyday_auto", True)))
-    nwlen, is_stk = len(re.sub(r"[\s\W]+", "", norm)), _is_pasted_log_stack(norm, low)
-    light_rn, clauses = ("EXPLICIT_LIGHT_PHRASE_RE" if is_stk else "LIGHT_EDIT_ANCHOR_RE"), _split_clauses(norm, low)
-    nn_cl, any_light, any_neg = [], False, False
-    for cl in clauses:
-        clw = normalize_ws_lower(cl)
-        any_light = any_light or _rx_has(light_rn, cl, clw)
-        if _rx_has("NEGATION_CLAUSE_RE", cl, clw):
-            any_neg = True
+    # Rule 1: Explicit override / worker marker / trivial greeting / <=1-line cmd / slash cmd -> skip
+    for rx, sig, ov, wx in ((WORKER_BRIEF_RE, "worker_exempt", False, True), (AUTOMATED_BANNER_RE, "automated_banner", False, True), (OVERRIDE_RE, "override_local_only", True, False)):
+        if rx.search(norm):
+            return _build_intent_res(opts, eff_sens, norm, low, sigs=[sig], rsn=("override_local_only" if ov else "below_threshold"), ov=ov, wx=wx, clauses=[norm])
+    if low.rstrip("!.。\uff01?\uff1f~\uff5e ") in _TRIVIAL_EXACT or (len(low) <= 220 and TRIVIAL_LOCAL_RE.fullmatch(norm)) or (len(low) <= 160 and LOCAL_GIT_ONLY_RE.fullmatch(norm)):
+        return _build_intent_res(opts, eff_sens, norm, low, sigs=["trivial_local"], clauses=[norm])
+    if norm.startswith("/") and re.match(r"^/[A-Za-z0-9_:-]+(?:\s|$)", norm):
+        return _build_intent_res(opts, eff_sens, norm, low, sigs=["slash_command"], clauses=[norm])
+    clauses = _split_clauses(norm, low)
+    nn_cl = [c for c in clauses if not NEGATION_CLAUSE_RE.search(c)]
+    penalties = ["negated_clause"] if len(nn_cl) < len(clauses) else []
+    nn_txt = " ".join(nn_cl).strip()
+    if not nn_txt:
+        return _build_intent_res(opts, eff_sens, norm, low, clauses=clauses, penalties=penalties)
+    ev_on = everyday if everyday is not None else (bool(EXPLICIT_BRIDGE_REQUEST_RE.search(norm)) if eff_sens == "conservative" else bool(opts.get("everyday_auto", True)))
+    is_stk, nwlen, has_q = _is_pasted_log_stack(norm, low), len(re.sub(r"[\s\W]+", "", norm)), ("?" in norm or "\uff1f" in norm)
+    light_rx = EXPLICIT_LIGHT_PHRASE_RE if is_stk else LIGHT_EDIT_ANCHOR_RE
+    any_light = bool(light_rx.search(nn_txt) or (len(clauses) == 1 and light_rx.search(norm)))
+    is_slk = bool(STATUS_PHASE_LOOKUP_RE.search(nn_txt) and not ACTIVE_PLANNING_IMPERATIVE_RE.search(nn_txt))
+    multi_doc = bool(LOCAL_MULTI_DOC_SIGNAL_RE.search(nn_txt) or len({m.group(0).lower() for m in _SINGLE_FILE_OR_PATH_RE.finditer(nn_txt)}) >= 2)
+    rp = bool(not is_slk and (multi_doc or REPO_PLANNING_DOC_RE.search(nn_txt)) and (REPO_PLANNING_INTENT_RE.search(nn_txt) or PLANNING_DOC_MUTATION_RE.search(nn_txt) or DELIVERABLE_SIGNAL_RE.search(nn_txt)))
+    strong = bool(rp or STRONG_HEAVY_RE.search(nn_txt) or STRONG_PLANNING_AUDIT_RE.search(nn_txt) or (not is_slk and REPO_PLANNING_DOC_RE.search(nn_txt) and ACTIVE_PLANNING_IMPERATIVE_RE.search(nn_txt)))
+    # Rule 4: Short ambiguous edit / light anchor without strong heavy -> skip
+    if any_light and not strong:
+        return _build_intent_res(opts, eff_sens, norm, low, clauses=clauses, penalties=penalties + ["light_edit_anchor"])
+    has_act = bool(ACTION_SIGNAL_RE.search(nn_txt) or DEEP_ACTION_SIGNAL_RE.search(nn_txt))
+    has_obj, has_consult = bool(OBJECT_SIGNAL_RE.search(nn_txt)), bool(OPEN_ENGINEERING_CONSULT_RE.search(nn_txt))
+    weak_act, weak_obj = bool(WEAK_ACTION_SIGNAL_RE.search(nn_txt)), bool(WEAK_OBJECT_SIGNAL_RE.search(nn_txt))
+    srefs = len(set(_STRUCTURAL_REF_RE.findall(nn_txt))) if any(c in nn_txt for c in ("`", ".", "/")) else 0
+    struct_hit = bool(not is_slk and len(norm) >= 24 and ((len(nn_cl) >= 3 and len(norm) >= 45 and has_act) or (srefs >= 2 and (len(norm) >= 40 or has_q or has_act or has_consult))))
+    short_st = len(norm) <= 80 and (is_slk or (_SHORT_STATUS_CHECK_RE.search(nn_txt) and not has_act and not strong))
+    read_p = bool(isinstance(session_ctx, dict) and not short_st and any(int(session_ctx.get(k) or 0) >= v for k, v in (("cum_read_lines", 600), ("cum_read_bytes", 30720), ("large_files_count", 1))))
+    plan_p = bool(isinstance(session_ctx, dict) and not short_st and session_ctx.get("repo_planning_active") and len(norm) >= 12 and (has_q or has_act or REPO_PLANNING_INTENT_RE.search(nn_txt)))
+    vis, tech_q = bool(detect_visual_artifact_intent(nn_txt)), bool(TECHNICAL_DOMAIN_RE.search(nn_txt) and has_q)
+    ev_kw = bool(EVERYDAY_OFFLOAD_RE.search(nn_txt) and (nwlen >= 12 or EVERYDAY_OFFLOAD_RE.search(_SHORT_EVERYDAY_VERBS_RE.sub(" ", nn_txt))))
+    sigs = [s for s, on in (("strong_heavy", strong), ("repo_planning", rp), ("planning_doc_mutation", not is_slk and bool(PLANNING_DOC_MUTATION_RE.search(nn_txt))), ("action", has_act), ("object", has_obj), ("scope_depth", bool(SCOPE_DEPTH_SIGNAL_RE.search(nn_txt))), ("structural_bonus", struct_hit or (not is_slk and len(norm) >= 16 and has_q and (has_obj or bool(TECHNICAL_DOMAIN_RE.search(nn_txt))))), ("session_read_pressure", read_p), ("session_planning_carry", plan_p), ("pasted_log_stack", is_stk), ("visual_artifact", vis)) if on]
+    # Rule 2: Heavy / repo_planning / >=2 refs / pasted stack / visual / pressured session
+    press_heavy = (read_p or plan_p) and ((has_act and (has_obj or weak_obj or tech_q)) or (weak_act and has_obj))
+    is_heavy = (strong and (rp or multi_doc or srefs >= 2 or len(nn_cl) >= 2 or bool(STRONG_HEAVY_RE.search(nn_txt)))) if eff_sens == "conservative" else (strong or struct_hit or press_heavy or (eff_sens == "proactive" and has_act and has_obj) or (bool(DEEP_ACTION_SIGNAL_RE.search(nn_txt)) and has_obj and not ev_kw) or (is_stk and (has_act or has_obj)))
+    # Rule 3: Non-trivial everyday offload (>=12 non-ws / >=40 chars question/draft/explain/compare)
+    is_ev = bool(ev_on and not short_st and not _is_self_debug(norm, low) and (ev_kw or (nwlen >= 12 and (is_stk or vis or (has_consult and (struct_hit or has_act or has_q)) or (has_act and has_obj) or (tech_q and "scope_depth" in sigs) or (len(nn_txt) >= 40 and (has_q or bool(WRITING_ACTION_RE.search(nn_txt))) and has_obj)))))
+    if is_ev and has_consult and "open_consult_everyday" not in sigs and not is_heavy:
+        sigs.append("open_consult_everyday")
+    clean_ev = is_ev and not strong and not rp and not struct_hit and not multi_doc and not DEEP_ACTION_SIGNAL_RE.search(nn_txt) and (ev_kw or vis or "open_consult_everyday" in sigs or bool(EVERYDAY_ITERATIVE_REFINEMENT_RE.search(nn_txt))) and not (press_heavy and has_act and not ev_kw)
+    ew = bool(WRITING_ACTION_RE.search(nn_txt) and not rp and not NON_EXECUTION_HEAVY_RE.search(nn_txt))
+    if is_heavy and not clean_ev:
+        tier, rsn, sc = "heavy", "heavy_intent_prompt", max(3, len(sigs))
+    elif is_ev:
+        tier, rsn = "everyday", "everyday_intent_prompt"
+        sc = 2 if not (struct_hit or (has_act and has_obj) or read_p or plan_p) else max(2, len(sigs))
+    else:
+        if (weak_act or weak_obj) and not has_act and not has_obj:
+            sigs = ["weak_action_object"] + sigs
+            sc = 2 if (read_p or plan_p) else 1
+        elif weak_act and has_obj:
+            sigs = ["weak_action_object"] + sigs
+            sc = 1
         else:
-            nn_cl.append(cl)
-    penalties, nn_txt = (["negated_clause"] if any_neg else []), " ".join(nn_cl).strip()
-    nn_low = normalize_ws_lower(nn_txt) if nn_txt else ""
-    nn_w = _words(nn_low) if nn_low else frozenset()
-    if nn_txt and not any_light:
-        any_light = _rx_has(light_rn, nn_txt, nn_low, nn_w)
-    sctx = (nn_txt or norm, nn_low or low, nn_w or words)
-    is_slk = bool(_rx_has("STATUS_PHASE_LOOKUP_RE", *sctx) and not _rx_has("ACTIVE_PLANNING_IMPERATIVE_RE", *sctx))
-    rp = bool(nn_txt and not is_slk and (_has_local_multi_doc(nn_txt, nn_low) or _rx_has("REPO_PLANNING_DOC_RE", *sctx)) and _any_rx(sctx, "DELIVERABLE_SIGNAL_RE", "REPO_PLANNING_INTENT_RE", "PLANNING_DOC_MUTATION_RE"))
-    any_strong = bool(nn_txt and (rp or _any_rx(sctx, "STRONG_HEAVY_RE", "STRONG_PLANNING_AUDIT_RE")))
-    best_sc, best_sigs, any_ev = 0, [], False
-    units = [(nn_txt, not any_strong and not is_stk, True)] if (nn_txt and len(nn_cl) == 1) else ([(cl, not any_strong and not is_stk, False) for cl in nn_cl] + ([(nn_txt, False, True)] if nn_txt else []))
-    for ut, apen, is_w in units:
-        us, usig, ustr, uev, _ = _score_prompt_unit(ut, everyday_enabled=ev_on, allow_light_penalty=apen, allow_planning_mutation=not is_slk, prompt_non_ws_len=nwlen)
-        any_strong, any_ev = any_strong or ustr, any_ev or uev
-        if is_w and any_light and not any_strong:
-            us, _ = us - 3, usig.append("light_edit_anchor")
-        if us > best_sc:
-            best_sc, best_sigs = us, usig
-    if is_stk and not any_light:
-        best_sc, any_ev, _ = max(0, best_sc) + 2, any_ev or ev_on, best_sigs.append("pasted_log_stack")
-    if any_light and not any_strong:
-        best_sc, _ = max(0, best_sc), penalties.append("light_edit_anchor")
-    if rp:
-        best_sigs.append("repo_planning")
-    base_sc, sb, ssb, has_q = best_sc, 0, 0, ("?" in norm or "\uff1f" in norm)
-    srefs = len(set(_STRUCTURAL_REF_RE.findall(norm))) if any(c in norm for c in ("`", ".", "/")) else 0
-    if nwlen >= 10 and base_sc >= 1 and not any_light:
-        if base_sc < 3 and not is_slk and len(norm) >= 24 and ((len(nn_cl) >= 3 and len(norm) >= 45) or (srefs >= 2 and (len(norm) >= 40 or has_q or _any_rx(nctx, "ACTION_SIGNAL_RE", "DEEP_ACTION_SIGNAL_RE", "OPEN_ENGINEERING_CONSULT_RE"))) or (has_q and _any_rx(nctx, "OBJECT_SIGNAL_RE", "TECHNICAL_DOMAIN_RE"))):
-            sb, _ = 1, best_sigs.append("structural_bonus")
-        short_st = len(norm) <= 80 and (is_slk or (_rx_has("_SHORT_STATUS_CHECK_RE", *sctx) and not _any_rx(sctx, "ACTION_SIGNAL_RE", "DEEP_ACTION_SIGNAL_RE", "STRONG_HEAVY_RE", "ACTIVE_PLANNING_IMPERATIVE_RE")))
-        if isinstance(session_ctx, dict) and session_ctx and not short_st:
-            if any(int(session_ctx.get(k) or 0) >= v for k, v in (("cum_read_lines", 600), ("cum_read_bytes", 30720), ("large_files_count", 1))):
-                ssb, _ = ssb + 1, best_sigs.append("session_read_pressure")
-            if session_ctx.get("repo_planning_active") and len(norm) >= 12 and (has_q or _any_rx(sctx, "ACTION_SIGNAL_RE", "DEEP_ACTION_SIGNAL_RE", "REPO_PLANNING_INTENT_RE")):
-                ssb, _ = ssb + 1, best_sigs.append("session_planning_carry")
-        tot_b, lex_b = sb + ssb, sum(_SIGNAL_WEIGHTS.get(s, 0) for s in best_sigs)
-        if base_sc == 1:
-            best_sc = 3 if (sb and ssb and "action" in best_sigs) else (2 if (sb and ssb and "scope_depth" in best_sigs) else base_sc + min(1, tot_b))
-            any_ev = any_ev or (ev_on and bool(sb and ssb and "scope_depth" in best_sigs))
-            if ev_on and sb and _rx_has("OPEN_ENGINEERING_CONSULT_RE", *sctx):
-                any_ev, _ = True, best_sigs.append("open_consult_everyday")
-        elif (base_sc == 2 and tot_b >= 1 and (lex_b >= 2 or ssb >= 1)) or (base_sc >= 3 and ssb >= 1):
-            best_sc = 3 if base_sc == 2 else (base_sc + min(1, ssb))
-    sigset = frozenset(best_sigs)
-    exec_w = bool(nn_txt and _rx_has("WRITING_ACTION_RE", *sctx) and not rp and not _rx_has("NON_EXECUTION_HEAVY_RE", *sctx))
-    has_act = bool(sigset & _ACT_SIGS)
-    has_ao = has_act and ("object" in sigset)
-    if best_sc == 2 and ev_on and not any_light and nwlen >= 12:
-        cm = bool(_rx_has("OPEN_ENGINEERING_CONSULT_RE", *sctx) and (sb or has_act or has_q or any(k in sctx[0] for k in ("\u600e\u4e48", "\u5982\u4f55", "\u4ec0\u4e48"))))
-        if has_ao or cm:
-            any_ev = True
-            if cm:
-                best_sigs.append("open_consult_everyday")
-    has_plan = rp or bool(sigset & _PLAN_SIGS) or (bool(nn_txt) and not is_slk and _rx_has("REPO_PLANNING_INTENT_RE", *sctx))
-    hth = 4 if eff_sens == "conservative" else (2 if (eff_sens == "proactive" and not any_light and (any_strong or has_plan or has_ao)) else 3)
-    has_hg = any_strong or rp or srefs >= 2 or bool(sigset & _HEAVY_SIGS)
-    clean_ev = ev_on and any_ev and not any_light and not has_hg and (bool(sigset & _EV_SIGS) or (best_sc == 3 and _rx_has("EVERYDAY_ITERATIVE_REFINEMENT_RE", *sctx)))
-    if detect_visual_artifact_intent(sctx[0]) and not any_light:
-        best_sigs.append("visual_artifact")
-        if ev_on:
-            any_ev, best_sc = True, max(best_sc, 2)
-    tier, rsn = ("heavy", "heavy_intent_prompt") if (best_sc >= hth and not (any_light and not any_strong) and not clean_ev) else (("everyday", "everyday_intent_prompt") if (ev_on and any_ev and not any_light and best_sc >= 2 and not _is_self_debug(norm, low)) else ("none", "below_threshold"))
-    return _build_intent_res(opts, eff_sens, norm, low, words, wn=(tier != "none"), sc=max(0, best_sc), tier=tier, rsn=rsn, sigs=list(dict.fromkeys(best_sigs)), clauses=clauses, penalties=penalties, rp=rp, ew=exec_w)
+            sc = min(1, len(sigs))
+        tier, rsn = "none", "below_threshold"
+    return _build_intent_res(opts, eff_sens, norm, low, wn=(tier != "none"), sc=sc, tier=tier, rsn=rsn, sigs=list(dict.fromkeys(sigs)), clauses=clauses, penalties=penalties, rp=rp, ew=ew)
 
 def _is_self_debug(norm, low):
     return len(norm) <= 240 and ("agy-gemini-bridge" in low or "agy_guard" in low) and not any(k in low for k in ("\u5168\u5e93", "\u67b6\u6784\u6478\u5e95", "\u76f2\u5ba1", "\u5168\u9762\u5ba1\u67e5", "\u91cd\u6784\u65b9\u6848", "deep research", "deepresearch", "entire architecture"))
@@ -976,7 +788,7 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
     raw = (payload.get("prompt") or payload.get("user_prompt") or payload.get("lastUserInput") or "") if plat == "claude" else (payload.get("lastUserInput") or payload.get("prompt") or "")
     pre_norm = _norm_prompt(raw)
     pre_low = normalize_ws_lower(pre_norm) if pre_norm else ""
-    if not pre_norm or _any_rx((pre_norm, pre_low, None), "WORKER_BRIEF_RE", "AUTOMATED_BANNER_RE"):
+    if not pre_norm or WORKER_BRIEF_RE.search(pre_norm) or AUTOMATED_BANNER_RE.search(pre_norm):
         return {}
     opts = opts if opts is not None else _load_guard_config_options()
     bp, sens = str(opts.get("browser_policy") or "existing-first"), str(opts.get("trigger_sensitivity") or DEFAULT_TRIGGER_SENSITIVITY)
@@ -984,12 +796,12 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
     _dec = lambda ep, did, it, **kw: _pe("guard_decision", ep, did, it, unknown_width=False, intent_score=it["score"], matched_signals=it["signals"], trigger_sensitivity=sens, **kw)
     sub_cwd, exp_sub_cwd = _extract_payload_cwd(payload), _has_explicit_payload_cwd(payload)
     obs_cwd, obs_git = _compute_observed_cwds(sub_cwd, explicit_cwd=exp_sub_cwd)
-    if _rx_has("OVERRIDE_RE", pre_norm, pre_low):
+    if OVERRIDE_RE.search(pre_norm):
         intent = classify_prompt_intent(raw, _opts=opts)
         def _mark_ov(st):
-            ch = not (st["override_local_only"] and not st["repo_planning_active"])
+            ch = not (st["override_local_only"] and not st["repo_planning_active"] and not st["heavy_intent_active"])
             if ch:
-                st["override_local_only"], st["repo_planning_active"] = True, False
+                st["override_local_only"], st["repo_planning_active"], st["heavy_intent_active"] = True, False, False
             obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_sub_cwd)
             return int(st["episode_id"]), (ch or obs_m)
         _dec(_with_session_state(plat, payload, _mark_ov), _uuid4_str(), {**intent, "score": 0}, action="none", reason="override_local_only", candidate=True, eligible=False, bg_skip_reason=intent.get("bg_skip_reason"))
@@ -1002,11 +814,11 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
         drift = REMINDER_DRIFT_HINT if (turns > 6 and (turns - int(st["last_drift_hint_turn"])) >= 6 and int(st.get("last_drift_hint_episode") or 0) != ep_cur) else None
         if drift:
             st["last_drift_hint_turn"], st["last_drift_hint_episode"] = turns, ep_cur
-        return (drift, {"cum_read_lines": st["cum_read_lines"], "cum_read_bytes": st["cum_read_bytes"], "large_files_count": len(st["large_files"]), "repo_planning_active": st["repo_planning_active"], "prompt_turns": turns}, ep_cur), True
+        return (drift, {"cum_read_lines": st["cum_read_lines"], "cum_read_bytes": st["cum_read_bytes"], "large_files_count": len(st["large_files"]), "repo_planning_active": st["repo_planning_active"], "heavy_intent_active": st["heavy_intent_active"], "prompt_turns": turns}, ep_cur), True
     drift_msg, sctx, ep_id = _with_session_state(plat, payload, _consume_ctx)
     intent = classify_prompt_intent(raw, session_ctx=sctx, _opts=opts)
     norm = _s(intent.get("normalized_text")) or pre_norm
-    if intent.get("worker_exempt") or _rx_has("WORKER_BRIEF_RE", norm) or (is_sdbg and not intent["would_nudge"]):
+    if intent.get("worker_exempt") or WORKER_BRIEF_RE.search(norm) or (is_sdbg and not intent["would_nudge"]):
         return {}
     def _consume_carry_hints(st):
         if st["override_local_only"] or mode not in _ACTIVE_MODES:
@@ -1050,19 +862,23 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
         if is_new_ek:
             _dec(ep_id, _uuid4_str(), intent, action="none", reason="below_threshold", candidate=False, eligible=False, bg_skip_reason=intent.get("bg_skip_reason"))
         return send_extras(carry_msg)
-    tkey, did, is_rp = _sha256_short(norm[:512], 16), _uuid4_str(), bool(intent.get("repo_planning"))
+    tkey, did, is_rp, is_hv = _sha256_short(norm[:512], 16), _uuid4_str(), bool(intent.get("repo_planning")), (intent.get("tier") == "heavy")
     def _maybe_nudge(st):
         ep_in = int(st["episode_id"])
         if st["override_local_only"]:
             return ("override", ep_in, None, []), False
         c_msg, c_recs, c_mod = _consume_carry_hints(st)
         if tkey in (nudged := st["nudged_tasks"]):
-            if is_rp and not st["repo_planning_active"]:
-                st["repo_planning_active"], c_mod = True, True
+            if (is_rp and not st["repo_planning_active"]) or (is_hv and not st["heavy_intent_active"]):
+                st["repo_planning_active"] = st["repo_planning_active"] or is_rp
+                st["heavy_intent_active"] = st["heavy_intent_active"] or is_hv
+                c_mod = True
             return ("dedup", ep_in, c_msg, c_recs), c_mod
         st["nudged_tasks"], st["last_decision_id"] = (nudged + [tkey])[-50:], did
         if is_rp:
             st["repo_planning_active"] = True
+        if is_hv:
+            st["heavy_intent_active"] = True
         return ("nudge", ep_in, c_msg, c_recs), True
     outcome, ep_id, carry_msg, consumed_recs = _with_session_state(plat, payload, _maybe_nudge)
     if outcome != "override":
@@ -1078,7 +894,7 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
     ek_w = {"action": "nudge", "reason": nr, "intent_tier": intent.get("tier", "heavy"), "bg_skip_reason": bg_sr, "background_dispatched": bool(bg_jid), "job_id": bg_jid, "predispatch_pool": bg_pool, "predispatch_tier": bg_tier}
     _dec(ep_id, did, intent, candidate=True, eligible=True, repo_planning=is_rp, execution_writing=bool(intent.get("execution_writing")), **ek_w)
     _pe("prompt_nudge", ep_id, did, intent, decision="nudge", status="ok", **ek_w)
-    msg = _build_prompt_nudge_message(tier=str(intent.get("tier") or "heavy"), repo_planning=is_rp, execution_writing=bool(intent.get("execution_writing")), recommended_model=bg_m if bg_jid else rm, recommended_thinking=bg_t if bg_jid else rt, browser_policy=bp, bg_job_id=bg_jid, decision_id=did, is_fanout=_rx_has("_FANOUT_RE", norm), is_stacktrace=("pasted_log_stack" in (intent.get("signals") or [])), bg_pool=bg_pool, task_type=str(intent.get("task_type") or "") or None, opts=opts)
+    msg = _build_prompt_nudge_message(tier=str(intent.get("tier") or "heavy"), repo_planning=is_rp, execution_writing=bool(intent.get("execution_writing")), recommended_model=bg_m if bg_jid else rm, recommended_thinking=bg_t if bg_jid else rt, browser_policy=bp, bg_job_id=bg_jid, decision_id=did, is_fanout=bool(_FANOUT_RE.search(norm)), is_stacktrace=("pasted_log_stack" in (intent.get("signals") or [])), bg_pool=bg_pool, task_type=str(intent.get("task_type") or "") or None, opts=opts)
     return _hook_msg_response(plat, "UserPromptSubmit", "\n".join(p for p in (carry_msg, msg, drift_msg) if p) if mode in _ACTIVE_MODES else msg)
 
 def _parse_args_dict(raw):
@@ -1314,7 +1130,7 @@ def _post_tool_succeeded(payload, *, via_mcp=False, is_cmd_tool=False):
 
 def _reset_episode(st, *, from_cmd=False):
     ep, ldi, wp = int(st["episode_id"]), st["last_decision_id"], st["bridge_status"] == "in_progress"
-    st.update(large_files=[], large_file_ids=[], cum_read_lines=0, cum_read_bytes=0, file_read_lines={}, file_slice_counts={}, budget_soft_nudged=False, pending_post_nudge=None, carryover_nudge_msg=None, soft_warned_episode=0, repo_planning_active=False, bridge_status="idle", bridge_started_at=None, bridge_in_flight_bg=False, seen_eval_prompt_hashes=[], episode_id=ep + 1, last_collected_at=time.time(), last_decision_id=None)
+    st.update(large_files=[], large_file_ids=[], cum_read_lines=0, cum_read_bytes=0, file_read_lines={}, file_slice_counts={}, budget_soft_nudged=False, carryover_nudge_msg=None, soft_warned_episode=0, repo_planning_active=False, heavy_intent_active=False, bridge_status="idle", bridge_started_at=None, bridge_in_flight_bg=False, seen_eval_prompt_hashes=[], episode_id=ep + 1, last_collected_at=time.time(), last_decision_id=None)
     if from_cmd or wp:
         st["pending_collect_audit"] = True
     return ep, ldi if isinstance(ldi, str) else None
@@ -1359,79 +1175,13 @@ def _extract_repo_rel_paths(texts, *, allow_abs=False):
     return out
 
 def _resolve_git_worktree_common_dir(path):
-    p = _s(path)
-    if not p:
+    if not (wt := _find_git_root_dir(path)):
         return None, None
-    try:
-        cur = os.path.realpath(os.path.expanduser(p))
-    except OSError:
-        cur = os.path.abspath(os.path.expanduser(p))
-    if not os.path.isdir(cur):
-        cur = os.path.dirname(cur)
-        for _ in range(4):
-            if not cur or os.path.isdir(cur):
-                break
-            parent = os.path.dirname(cur)
-            if not parent or parent == cur:
-                break
-            cur = parent
-    if not os.path.isdir(cur):
-        return None, None
-    for _ in range(16):
-        if cur in ("/", "/tmp", "/var/tmp", "/dev/shm"):
-            break
-        dotgit = os.path.join(cur, ".git")
-        if os.path.isdir(dotgit):
-            with contextlib.suppress(OSError):
-                return cur, os.path.realpath(dotgit)
-            return None, None
-        if os.path.isfile(dotgit):
-            with contextlib.suppress(OSError):
-                with open(dotgit, "rb") as fh:
-                    raw = fh.read(4096).decode("utf-8", errors="replace")
-                gd_raw = ""
-                for ln in raw.splitlines():
-                    if ln.lower().startswith("gitdir:"):
-                        gd_raw = ln.split(":", 1)[1].strip()
-                        break
-                if gd_raw:
-                    gd_path = os.path.realpath(gd_raw if os.path.isabs(gd_raw) else os.path.join(cur, gd_raw))
-                    if os.path.isdir(gd_path):
-                        cpath = os.path.join(gd_path, "commondir")
-                        if os.path.isfile(cpath):
-                            with open(cpath, "rb") as cfh:
-                                craw = cfh.read(4096).decode("utf-8", errors="replace").strip().splitlines()
-                            cd_str = craw[0].strip() if craw else ""
-                            if cd_str:
-                                cd_path = os.path.realpath(cd_str if os.path.isabs(cd_str) else os.path.join(gd_path, cd_str))
-                                if os.path.isdir(cd_path):
-                                    return cur, cd_path
-                        return cur, gd_path
-            return None, None
-        parent = os.path.dirname(cur)
-        if not parent or parent == cur:
-            break
-        cur = parent
-    return None, None
+    return wt, (resolve_git_common_dir(wt) or os.path.realpath(os.path.join(wt, ".git")))
 
 def _probe_browser_slots_fast(cfg, b_root=None):
     k = resolve_max_parallel_tabs(cfg=cfg, env=os.environ)
-    h = resolve_max_heavy_tabs(max_slots=k, cfg=cfg, env=os.environ)
-    state_dir = _j(str(b_root if b_root is not None else _util_bridge_root()), "00_STATE")
-    legacy = _is_flock_held(_j(state_dir, "browser_harness.lock"))
-    sdir = _j(state_dir, "browser_slots")
-    busy = sum(1 for i in range(k) if _is_flock_held(_j(sdir, f"slot_{i}.lock")))
-    h_busy = sum(1 for i in range(h) if _is_flock_held(_j(sdir, f"heavy_{i}.lock")))
-    return {
-        "max_slots": k,
-        "busy_slots": busy,
-        "free_slots": 0 if legacy else max(0, k - busy),
-        "legacy_lock_held": legacy,
-        "all_busy": legacy or busy >= k,
-        "max_heavy_slots": h,
-        "heavy_busy_slots": h_busy,
-        "heavy_all_busy": legacy or h_busy >= h,
-    }
+    return probe_slot_locks_fast(bridge_root=b_root, max_parallel=k, max_heavy=resolve_max_heavy_tabs(max_slots=k, cfg=cfg, env=os.environ))
 
 def _compute_m2_bg_web_tabs(cfg, b_root=None):
     base_cap = max(0, min(4, int(cfg["m2_max_bg_web_tabs"]))) if cfg.get("m2_max_bg_web_tabs") is not None else 2
@@ -1505,16 +1255,15 @@ def _lookup_swarm_digests(payload, rel_files):
             break
     if not isinstance(data, dict):
         return []
-    safe_dp = lambda v: s if (isinstance(v, str) and (s := v.strip().replace("\\", "/")) and len(s) <= 200 and not any(c in s for c in ("\n", "\r", "\x00")) and "://" not in s and not s.startswith(("/", "~", "..", "./..")) and "/.." not in s and not any(p in s for p in ("/home/", "/Users/", "/tmp/"))) else None
     refs = []
     if isinstance(fmap := data.get("files") if isinstance(data.get("files"), dict) else data, dict):
         for k in (list(rel_files) if rel_files else list(fmap.keys())):
             v = fmap.get(k) or (fmap.get(os.path.basename(k)) if isinstance(k, str) else None)
-            if (dp := safe_dp(v.get("digest_rel_path") if isinstance(v, dict) else v)) and dp not in refs:
+            if (dp := _safe_digest_rel_path(v.get("digest_rel_path") if isinstance(v, dict) else v)) and dp not in refs:
                 refs.append(dp)
     if not refs and isinstance(data.get("digests"), list):
         for ent in data["digests"]:
-            if isinstance(ent, dict) and (dp := safe_dp(ent.get("digest_rel_path"))) and (not rel_files or any(f in (ent.get("rel_paths") or ()) for f in rel_files)) and dp not in refs:
+            if isinstance(ent, dict) and (dp := _safe_digest_rel_path(ent.get("digest_rel_path"))) and (not rel_files or any(f in (ent.get("rel_paths") or ()) for f in rel_files)) and dp not in refs:
                 refs.append(dp)
     return refs[:3]
 
@@ -1535,76 +1284,58 @@ def _extract_digest_summary_text(fp, max_chars=2400):
     summary = " ".join(lines)[:max_chars].strip()
     return _sanitize_text(summary) if summary else ""
 
+def _read_digest_meta(b_real, dp_rel):
+    if not dp_rel.endswith(".md"):
+        return None
+    mp = os.path.realpath(os.path.join(b_real, dp_rel[:-3] + ".meta.json"))
+    if mp.startswith(b_real + os.sep) and os.path.isfile(mp):
+        with contextlib.suppress(Exception), open(mp, "rb") as fh:
+            return md if isinstance(md := json.loads(fh.read(65536).decode("utf-8", errors="replace")), dict) else None
+    return None
+
 def _entry_sha_matches(b_root_real, dp_rel, rec_sha, rel_path, cand_key, want_sha):
-    rsha = _s(rec_sha).lower()
-    if rsha and rsha != want_sha:
-        return False
-    if rsha == want_sha:
-        return True
-    if dp_rel.endswith(".md"):
-        mp = os.path.realpath(os.path.join(b_root_real, dp_rel[:-3] + ".meta.json"))
-        if mp.startswith(b_root_real + os.sep) and os.path.isfile(mp):
-            with contextlib.suppress(Exception), open(mp, "rb") as fh:
-                md = json.loads(fh.read(65536).decode("utf-8", errors="replace"))
-            if isinstance(md, dict) and isinstance(fhs := md.get("file_hashes"), dict):
-                msha = _s(fhs.get(rel_path) or fhs.get(cand_key) or fhs.get(os.path.basename(rel_path))).lower()
-                return bool(msha and msha == want_sha)
+    if (rsha := _s(rec_sha).lower()):
+        return rsha == want_sha
+    if isinstance(md := _read_digest_meta(b_root_real, dp_rel), dict) and isinstance(fhs := md.get("file_hashes"), dict):
+        return bool((msha := _s(fhs.get(rel_path) or fhs.get(cand_key) or fhs.get(os.path.basename(rel_path))).lower()) and msha == want_sha)
     return False
 
 def _read_cached_digest_summary(b_root, rel_path, file_sha256, root_cid=None):
-    want_sha = _s(file_sha256).lower()
-    if not want_sha:
+    if not (want_sha := _s(file_sha256).lower()):
         return None, ""
-    b_real = os.path.realpath(str(b_root))
-    base_rel = os.path.basename(rel_path)
+    b_real, base_rel = os.path.realpath(str(b_root)), os.path.basename(rel_path)
     for cand_rel in (rel_path, base_rel):
-        if not cand_rel:
-            continue
-        k = _compute_digest_key_local(cand_rel, want_sha)
-        dp_rel = f"04_SNAPSHOTS/digests/{k[:16]}.md"
-        if (summary := _extract_digest_summary_text(os.path.join(b_real, dp_rel))):
-            return dp_rel, summary
-    sdir = os.path.join(b_real, "00_STATE", "swarm_digests")
-    if not os.path.isdir(sdir):
+        if cand_rel and is_digest_cached_on_disk(b_real, k := _compute_digest_key_local(cand_rel, want_sha)):
+            if (summary := _extract_digest_summary_text(os.path.join(b_real, dp_rel := f"04_SNAPSHOTS/digests/{k[:16]}.md"))):
+                return dp_rel, summary
+    if not os.path.isdir(sdir := os.path.join(b_real, "00_STATE", "swarm_digests")):
         return None, ""
-    idx_paths, seen_idx = [], set()
-    if root_cid:
-        for nm in (f"{_sha256_short(root_cid, 16)}.json", f"{_sha256_short(root_cid, 12)}.json", f"{root_cid}.json"):
-            if os.path.isfile(ip := os.path.join(sdir, nm)):
-                seen_idx.add(ip)
-                idx_paths.append(ip)
-    other_idx = []
+    idx_paths, seen_idx, other_idx = [], set(), []
+    for nm in ((f"{_sha256_short(root_cid, 16)}.json", f"{_sha256_short(root_cid, 12)}.json", f"{root_cid}.json") if root_cid else ()):
+        if os.path.isfile(ip := os.path.join(sdir, nm)):
+            seen_idx.add(ip)
+            idx_paths.append(ip)
     with contextlib.suppress(OSError), os.scandir(sdir) as it:
         for e in it:
             if e.name.endswith(".json") and not e.name.startswith(".") and e.path not in seen_idx:
                 with contextlib.suppress(OSError):
                     other_idx.append((e.stat().st_mtime, e.path))
-    idx_paths.extend(p for _, p in sorted(other_idx, reverse=True)[:16])
-    for ip in idx_paths:
+    for ip in idx_paths + [p for _, p in sorted(other_idx, reverse=True)[:16]]:
         with contextlib.suppress(Exception), open(ip, "rb") as fh:
             data = json.loads(fh.read(262144).decode("utf-8", errors="replace"))
         if not isinstance(data, dict):
             continue
-        fmap = data.get("files") if isinstance(data.get("files"), dict) else data
-        if isinstance(fmap, dict):
-            for ck in (rel_path, base_rel):
-                if ck and isinstance(ent := fmap.get(ck), dict) and (dp := _safe_digest_rel_path(ent.get("digest_rel_path"))):
-                    fp = os.path.realpath(os.path.join(b_real, dp))
-                    if fp.startswith(b_real + os.sep) and _entry_sha_matches(b_real, dp, ent.get("file_sha256") or ent.get("sha256"), rel_path, ck, want_sha):
-                        if (summary := _extract_digest_summary_text(fp)):
-                            return dp, summary
-        if isinstance(data.get("digests"), list):
-            for ent in data["digests"]:
-                if isinstance(ent, dict) and (dp := _safe_digest_rel_path(ent.get("digest_rel_path"))):
-                    rps = ent.get("rel_paths") or ()
-                    ck = next((c for c in (rel_path, base_rel) if c and c in rps), None)
-                    if ck:
-                        fp = os.path.realpath(os.path.join(b_real, dp))
-                        fhs = ent.get("file_hashes") if isinstance(ent.get("file_hashes"), dict) else {}
-                        rsha = ent.get("file_sha256") or ent.get("sha256") or fhs.get(ck) or fhs.get(rel_path) or fhs.get(base_rel)
-                        if fp.startswith(b_real + os.sep) and _entry_sha_matches(b_real, dp, rsha, rel_path, ck, want_sha):
-                            if (summary := _extract_digest_summary_text(fp)):
-                                return dp, summary
+        cands = []
+        if isinstance(fmap := data.get("files") if isinstance(data.get("files"), dict) else data, dict):
+            cands.extend((ent.get("digest_rel_path"), ck, ent.get("file_sha256") or ent.get("sha256")) for ck in (rel_path, base_rel) if ck and isinstance(ent := fmap.get(ck), dict))
+        for ent in (data.get("digests") if isinstance(data.get("digests"), list) else ()):
+            if isinstance(ent, dict) and (ck := next((c for c in (rel_path, base_rel) if c and c in (ent.get("rel_paths") or ())), None)):
+                fhs = ent.get("file_hashes") if isinstance(ent.get("file_hashes"), dict) else {}
+                cands.append((ent.get("digest_rel_path"), ck, ent.get("file_sha256") or ent.get("sha256") or fhs.get(ck) or fhs.get(rel_path) or fhs.get(base_rel)))
+        for raw_dp, ck, rsha in cands:
+            if (dp := _safe_digest_rel_path(raw_dp)) and (fp := os.path.realpath(os.path.join(b_real, dp))).startswith(b_real + os.sep) and _entry_sha_matches(b_real, dp, rsha, rel_path, ck, want_sha):
+                if (summary := _extract_digest_summary_text(fp)):
+                    return dp, summary
     return None, ""
 
 def _resolve_hot_mcp_sock():
@@ -1727,7 +1458,7 @@ def _find_git_root_dir(path, cwd=None):
                 break
         if not os.path.isdir(cur):
             return None
-    for _ in range(8):
+    for _ in range(16):
         if os.path.exists(os.path.join(cur, ".git")):
             return cur
         parent = os.path.dirname(cur)
@@ -1873,64 +1604,13 @@ def _predigest_dirty_hot_files(plat, cwd, cfg, payload, mode, *, deadline=None):
     _emit("hot_file_predigest_dispatched", plat, mode, payload, episode_id=ep, files=[r for r, *_ in missed], count=len(missed), status="ok")
     return True
 
-def _parse_numstat_lines(txt):
-    if not txt:
-        return 0
-    total = 0
-    for ln in txt.splitlines():
-        parts = ln.split("\t", 2)
-        if len(parts) >= 2:
-            a, d = parts[0].strip(), parts[1].strip()
-            total += (int(a) if a.isdigit() else 0) + (int(d) if d.isdigit() else 0)
-    return total
-
-def _read_git_diff_prefix(cwd, diff_args, max_bytes=65536, timeout=0.3):
-    import select, subprocess
-    dl = time.monotonic() + max(0.02, float(timeout))
-    eff_args = list(diff_args)
-    if eff_args and eff_args[0] in ("diff", "show") and "--no-ext-diff" not in eff_args:
-        eff_args.insert(1, "--no-ext-diff")
-    cmd = ["git", "-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-C", cwd, *eff_args]
-    proc = None
-    try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        if proc.stdout is None:
-            return ""
-        fd = None
-        with contextlib.suppress(Exception):
-            fd = proc.stdout.fileno()
-        if fd is None:
-            return proc.stdout.read(max_bytes).decode("utf-8", errors="ignore")
-        chunks, total = [], 0
-        while total < max_bytes:
-            if (rem := dl - time.monotonic()) <= 0.0:
-                break
-            rdy, _, _ = select.select([fd], [], [], rem)
-            if not rdy:
-                break
-            chunk = os.read(fd, max_bytes - total)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        return b"".join(chunks).decode("utf-8", errors="ignore")
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    finally:
-        if proc is not None:
-            if proc.stdout is not None:
-                with contextlib.suppress(Exception):
-                    proc.stdout.close()
-            if proc.poll() is None:
-                with contextlib.suppress(OSError):
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=0.05)
-                except subprocess.TimeoutExpired:
-                    with contextlib.suppress(OSError):
-                        proc.kill()
-                    with contextlib.suppress(Exception):
-                        proc.wait(timeout=0.05)
+def _wake_sidecar_worktree(cwd):
+    if not cwd or not os.path.isdir(cwd) or not (git_root := _find_git_root_dir(cwd)):
+        return False
+    sdir = _j(str(_util_bridge_root()), "00_STATE", "swarm_sidecar")
+    _ensure_secure_dir(sdir)
+    _atomic_write_json(_j(sdir, "wake.json"), {"ts": time.time(), "worktree": os.path.realpath(git_root), "reason": "stop_hook"}, mode=0o600, indent=None, fsync=False)
+    return True
 
 def _resolve_agy_session_id_guard(payload=None):
     if (env_sid := _s(os.environ.get("AGY_BRIDGE_AGY_SESSION_ID"))):
@@ -1983,171 +1663,6 @@ def _parse_job_ts(job):
             if (ep := _parse_iso_epoch(sv)) is not None:
                 return float(ep)
     return None
-
-def _classify_stop_audit_file_tier(rel_clean):
-    rl = rel_clean.lower()
-    bn = os.path.basename(rl)
-    ext = os.path.splitext(bn)[1]
-    if (
-        bn.startswith(("readme", "changelog"))
-        or ext in (".md", ".rst", ".txt", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".lock")
-        or bn in ("package-lock.json", "composer.lock", "uv.lock", "poetry.lock", "cargo.lock")
-        or bn.endswith("-lock.json")
-    ):
-        return 2
-    stem = os.path.splitext(bn)[0]
-    if (
-        bn.startswith("test_")
-        or stem.endswith("_test")
-        or ".test." in bn
-        or ".spec." in bn
-        or rl.startswith(("tests/", "test/"))
-        or "/tests/" in rl
-        or "/test/" in rl
-    ):
-        return 1
-    if ext in ((_HOT_DIGEST_EXTS - {".md"}) | {".sh", ".toml", ".json"}):
-        return 0
-    return 2
-
-def _maybe_dispatch_stop_blind_audit(plat, cwd, cfg, payload, mode, *, deadline=None):
-    if not (cfg.get("p1_stop_blind_audit", True) and cfg.get("autopilot", True)) or not cwd or not os.path.isdir(cwd):
-        return False
-    if not _has_git_root(cwd) or not (sp := _resolve_hot_mcp_sock()):
-        return False
-    if not probe_chrome_devtools_fast(timeout=0.12, check_cdp_port=True).get("reachable"):
-        return False
-    now = time.time()
-    ov_local, last_at, last_hash = _with_session_state(plat, payload, lambda st: ((bool(st.get("override_local_only")), st.get("last_stop_audit_at"), st.get("last_stop_audit_diff_hash")), False))
-    if ov_local or (last_at is not None and 0.0 <= (now - float(last_at)) < 600.0):
-        return False
-    rem1 = (deadline - time.monotonic()) if deadline is not None else 0.3
-    if rem1 <= 0.02:
-        return False
-    min_lines = int(cfg.get("p1_stop_audit_min_lines") or 50)
-    diff_args = ["diff", "HEAD"]
-    r_num = _run_git_bounded(cwd, ["diff", "HEAD", "--numstat"], timeout=min(0.3, rem1))
-    if r_num is not None and r_num.returncode != 0:
-        rem_fb = (deadline - time.monotonic()) if deadline is not None else 0.3
-        if rem_fb <= 0.02:
-            return False
-        diff_args = ["diff"]
-        r_num = _run_git_bounded(cwd, ["diff", "--numstat"], timeout=min(0.3, rem_fb))
-    if r_num is None or r_num.returncode != 0:
-        return False
-    changed = _parse_numstat_lines(r_num.stdout)
-    git_root = _find_git_root_dir(cwd) or cwd
-    git_root_real = os.path.realpath(git_root)
-    proj_str = cwd if os.path.realpath(cwd) == git_root_real else git_root_real
-    proj_real = os.path.realpath(proj_str)
-    post_commit_sha, pc_files, pc_show_mode = None, [], False
-    if changed < min_lines:
-        rem_show = (deadline - time.monotonic()) if deadline is not None else 0.15
-        if rem_show <= 0.02:
-            return False
-        r_show = _run_git_bounded(cwd, ["show", "-s", "--format=%H %ct", "HEAD"], timeout=min(0.15, rem_show))
-        if r_show is None or r_show.returncode != 0:
-            return False
-        parts = r_show.stdout.strip().split()
-        head_sha = parts[0].strip() if parts else ""
-        commit_ts = _to_int(parts[1].strip()) if len(parts) >= 2 else None
-        if not head_sha or commit_ts is None or (now - float(commit_ts)) > 900.0 or (now - float(commit_ts)) < -60.0:
-            return False
-        if last_hash and last_hash == head_sha:
-            return False
-        rem_pc = (deadline - time.monotonic()) if deadline is not None else 0.25
-        if rem_pc <= 0.02:
-            return False
-        r_pc = _run_git_bounded(cwd, ["diff", "HEAD~1", "HEAD", "--numstat"], timeout=min(0.25, rem_pc))
-        if r_pc is not None and r_pc.returncode != 0:
-            pc_show_mode = True
-            r_pc = _run_git_bounded(cwd, ["show", "--numstat", "--format=", "HEAD"], timeout=min(0.25, rem_pc))
-        if r_pc is None or r_pc.returncode != 0:
-            return False
-        pc_changed = _parse_numstat_lines(r_pc.stdout)
-        if pc_changed < min_lines:
-            return False
-        changed, post_commit_sha = pc_changed, head_sha
-        pc_entries = {}
-        for ln in r_pc.stdout.splitlines():
-            cols = ln.split("\t", 2)
-            if len(cols) >= 3 and not (cols[0].strip() == "-" and cols[1].strip() == "-") and (fp_rel := cols[2].strip().strip('"').replace("\\", "/")):
-                if "{" in fp_rel and "=>" in fp_rel:
-                    fp_rel = _GIT_BRACE_RENAME_RE.sub(r"\2", fp_rel)
-                elif " => " in fp_rel:
-                    fp_rel = fp_rel.split(" => ", 1)[1]
-                while "//" in fp_rel:
-                    fp_rel = fp_rel.replace("//", "/")
-                fp_rel = fp_rel.lstrip("/")
-                if fp_rel and not _HOT_SECRET_RE.search(fp_rel):
-                    fp_full = os.path.realpath(os.path.join(git_root_real, fp_rel))
-                    if fp_full.startswith(git_root_real + os.sep) and os.path.isfile(fp_full):
-                        rel_clean = os.path.relpath(fp_full, proj_real).replace("\\", "/")
-                        if rel_clean and not rel_clean.startswith("..") and not _HOT_SECRET_RE.search(rel_clean):
-                            f_add, f_del = cols[0].strip(), cols[1].strip()
-                            f_lines = (int(f_add) if f_add.isdigit() else 0) + (int(f_del) if f_del.isdigit() else 0)
-                            pc_entries[rel_clean] = pc_entries.get(rel_clean, 0) + f_lines
-        if not pc_entries:
-            return False
-        pc_files = [
-            rel_p
-            for _tier, _neg_ln, rel_p in sorted(
-                ((_classify_stop_audit_file_tier(rp), -fln, rp) for rp, fln in pc_entries.items())
-            )
-        ]
-    is_heavy = changed >= 400
-    slots_busy = False
-    ap = sys.modules.get("autopilot")
-    if ap is not None and callable(getattr(ap, "_is_fn_monkeypatched", None)) and ap._is_fn_monkeypatched(ap, "are_all_browser_slots_busy", "autopilot"):
-        max_tabs = int(cfg.get("max_parallel_tabs") or 4)
-        max_heavy = int(cfg.get("max_heavy_tabs") or 2)
-        slots_busy = bool(ap.are_all_browser_slots_busy(max_slots=max_tabs, is_heavy=is_heavy, max_heavy_slots=max_heavy))
-    else:
-        slots = _probe_browser_slots_fast(cfg)
-        slots_busy = bool(slots.get("legacy_lock_held")) or bool(slots.get("all_busy")) or (is_heavy and bool(slots.get("heavy_all_busy")))
-    if slots_busy:
-        return False
-    rem2 = (deadline - time.monotonic()) if deadline is not None else 0.6
-    if rem2 < 0.15:
-        return False
-    if post_commit_sha:
-        diff_sha = post_commit_sha
-        scoped_pc = pc_files[:8]
-        pc_diff_cmd = ["show", "--format=", "HEAD", "--", *scoped_pc] if pc_show_mode else ["diff", "HEAD~1", "HEAD", "--", *scoped_pc]
-        pc_diff_prefix = _read_git_diff_prefix(proj_str, pc_diff_cmd, max_bytes=32768, timeout=min(0.6, rem2))
-        safe_pc = _redact_log_excerpt(pc_diff_prefix)
-        if not (safe_pc and safe_pc.strip()):
-            rem_retry = (deadline - time.monotonic()) if deadline is not None else 0.4
-            if rem_retry >= 0.25:
-                retry_cmd = ["show", "--format=", "HEAD"] if pc_show_mode else ["diff", "HEAD~1", "HEAD"]
-                pc_diff_prefix = _read_git_diff_prefix(proj_str, retry_cmd, max_bytes=32768, timeout=min(0.6, rem_retry))
-                safe_pc = _redact_log_excerpt(pc_diff_prefix)
-        if not (safe_pc and safe_pc.strip()):
-            _emit("stop_blind_audit_skipped", plat, mode, payload, changed_lines=changed, diff_sha256=diff_sha[:16], post_commit=True, reason="empty_diff", status="skipped")
-            return False
-        diff_bytes = len(safe_pc)
-        ask_params = {"prompt": f"Blind-audit recent commit {post_commit_sha[:12]} (`git diff HEAD~1 HEAD`) for correctness regressions, edge cases, concurrency hazards, and missing tests.\n\n```diff\n{safe_pc}\n```", "background": True, "diff": False, "task_type": "blind-audit", "compact": True, "project": proj_str, "source": "stop_blind_audit", "files": scoped_pc}
-    else:
-        diff_prefix = _read_git_diff_prefix(cwd, diff_args, max_bytes=65536, timeout=min(0.6, rem2))
-        diff_bytes = len(diff_prefix)
-        raw_sig = f"{r_num.stdout}\n{diff_prefix}"
-        diff_sha = hashlib.sha256(raw_sig.encode("utf-8", errors="ignore")).hexdigest()
-        if last_hash and last_hash == diff_sha:
-            return False
-        ask_params = {"prompt": "Blind-audit the current git diff for correctness regressions, edge cases, concurrency hazards, and missing tests.", "background": True, "diff": True, "task_type": "blind-audit", "compact": True, "project": proj_str, "source": "stop_blind_audit"}
-    sh = _resolve_job_session_hash(plat, payload)
-    ctx = _build_uds_ctx(proj_str, payload)
-    if is_heavy:
-        aud_m, aud_t = str(cfg.get("default_heavy_model") or "4 Neon"), str(cfg.get("default_heavy_thinking") or "XHigh")
-    else:
-        aud_m, aud_t = "4 Hydrogen", "High"
-    ask_params["model"], ask_params["thinking"] = aud_m, aud_t
-    frame = {"shim_proto": 1, "control": "bridge_ask", "id": 1, "params": ask_params, "context": ctx, "ctx": ctx}
-    if not _fire_and_forget_uds_frames([frame], sock_path=sp):
-        return False
-    ep = _with_session_state(plat, payload, lambda st: (st.update(last_stop_audit_diff_hash=diff_sha, last_stop_audit_at=time.time(), last_stop_audit_surfaced_hash=None, last_stop_audit_cwd=proj_real, last_stop_audit_session_hash=sh or None) or int(st["episode_id"]), True))
-    _emit("stop_blind_audit_dispatched", plat, mode, payload, episode_id=ep, changed_lines=changed, diff_bytes=diff_bytes, diff_sha256=diff_sha[:16], model=aud_m, thinking=aud_t, post_commit=bool(post_commit_sha), status="ok")
-    return True
 
 def _read_completed_job_excerpt(job, expected_cwd="", max_chars=1200):
     rpath = _s(job.get("result_path"))
@@ -2253,51 +1768,19 @@ def _format_completed_job_msg(prefix, jid, rpath, excerpt, action_hint):
         return f"[agy-guard] {prefix} (job_id={jid}{loc}):\n{excerpt}"
     return f'[agy-guard] {prefix} (job_id={jid}{loc}): {action_hint} via mcp_agy-gemini-bridge_bridge_jobs(action="wait", job_id="{jid}").'
 
-def _find_completed_stop_audit_hint(st, cwd=None, consumed_out=None):
-    return _find_completed_job_hint(
-        st,
-        cwd=cwd,
-        hash_key="last_stop_audit_diff_hash",
-        at_key="last_stop_audit_at",
-        surfaced_key="last_stop_audit_surfaced_hash",
-        cwd_key="last_stop_audit_cwd",
-        sh_key="last_stop_audit_session_hash",
-        matcher=lambda j, _hv: j.get("task_type") == "blind-audit" and _s(j.get("source")) != "log_compress",
-        msg_fn=lambda jid, rpath, excerpt: _format_completed_job_msg("Async blind-audit completed", jid, rpath, excerpt, "collect findings"),
-        source_kind="stop_audit",
-        consumed_out=consumed_out,
-    )
+_HINT_SPECS = {
+    "stop_audit": ("last_stop_audit_diff_hash", "last_stop_audit_at", "last_stop_audit_surfaced_hash", "last_stop_audit_cwd", "last_stop_audit_session_hash", lambda j, _hv: j.get("task_type") == "blind-audit" and _s(j.get("source")) != "log_compress", "Async blind-audit completed", "collect findings", False),
+    "log_compress": ("last_log_compress_sha", "last_log_compress_at", "last_log_compress_surfaced_sha", "last_log_compress_cwd", "last_log_compress_session_hash", lambda j, _hv: _s(j.get("source")) == "log_compress", "Async log-compression completed", "collect summary", False),
+    "bg_job": ("last_bg_job_id", "last_bg_job_at", "last_bg_job_surfaced_id", "last_bg_job_cwd", "last_bg_job_session_hash", lambda j, hv: _s(j.get("job_id")) == hv, "Background bridge job completed", "collect result", True),
+}
 
-def _find_completed_log_compress_hint(st, cwd=None, consumed_out=None):
-    return _find_completed_job_hint(
-        st,
-        cwd=cwd,
-        hash_key="last_log_compress_sha",
-        at_key="last_log_compress_at",
-        surfaced_key="last_log_compress_surfaced_sha",
-        cwd_key="last_log_compress_cwd",
-        sh_key="last_log_compress_session_hash",
-        matcher=lambda j, _hv: _s(j.get("source")) == "log_compress",
-        msg_fn=lambda jid, rpath, excerpt: _format_completed_job_msg("Async log-compression completed", jid, rpath, excerpt, "collect summary"),
-        source_kind="log_compress",
-        consumed_out=consumed_out,
-    )
+def _find_hint_by_kind(kind, st, cwd=None, consumed_out=None):
+    hk, ak, sk, ck, shk, matcher, prefix, hint, exact = _HINT_SPECS[kind]
+    return _find_completed_job_hint(st, cwd=cwd, hash_key=hk, at_key=ak, surfaced_key=sk, cwd_key=ck, sh_key=shk, matcher=matcher, msg_fn=lambda jid, rp, ex: _format_completed_job_msg(prefix, jid, rp, ex, hint), exact_id_match=exact, source_kind=kind, consumed_out=consumed_out)
 
-def _find_completed_bg_job_hint(st, cwd=None, consumed_out=None):
-    return _find_completed_job_hint(
-        st,
-        cwd=cwd,
-        hash_key="last_bg_job_id",
-        at_key="last_bg_job_at",
-        surfaced_key="last_bg_job_surfaced_id",
-        cwd_key="last_bg_job_cwd",
-        sh_key="last_bg_job_session_hash",
-        matcher=lambda j, hv: _s(j.get("job_id")) == hv,
-        msg_fn=lambda jid, rpath, excerpt: _format_completed_job_msg("Background bridge job completed", jid, rpath, excerpt, "collect result"),
-        exact_id_match=True,
-        source_kind="bg_job",
-        consumed_out=consumed_out,
-    )
+def _find_completed_stop_audit_hint(st, cwd=None, consumed_out=None): return _find_hint_by_kind("stop_audit", st, cwd=cwd, consumed_out=consumed_out)
+def _find_completed_log_compress_hint(st, cwd=None, consumed_out=None): return _find_hint_by_kind("log_compress", st, cwd=cwd, consumed_out=consumed_out)
+def _find_completed_bg_job_hint(st, cwd=None, consumed_out=None): return _find_hint_by_kind("bg_job", st, cwd=cwd, consumed_out=consumed_out)
 
 def _find_completed_sidecar_audit_hint(st, cwd=None, consumed_out=None):
     audits_dir = _j(str(_util_bridge_root()), "00_STATE", "swarm_sidecar", "audits")
@@ -2409,106 +1892,60 @@ _DIR_STOPWORDS = frozenset({
     "module", "modules", "subdir", "directory", "dir", "repo", "codebase", "safely", "first",
 })
 
+def _resolve_root_in_repo(real_p, cwd_real, get_cwd_git):
+    with contextlib.suppress(ValueError):
+        if os.path.commonpath([cwd_real, real_p]) == cwd_real:
+            return cwd_real
+    _cwd_wt, cwd_common = get_cwd_git()
+    if not cwd_common:
+        return None
+    wt_root, cand_common = _resolve_git_worktree_common_dir(real_p)
+    if not wt_root or cand_common != cwd_common:
+        return None
+    with contextlib.suppress(ValueError):
+        return wt_root if os.path.commonpath([wt_root, real_p]) == wt_root else None
+    return None
+
 def _resolve_m2_file_entry(raw_rel, cwd_real, get_cwd_git):
     norm_rel = raw_rel.strip().replace("\\", "/")
     if not norm_rel or norm_rel.startswith("~") or "://" in norm_rel or ".." in norm_rel.split("/") or _HOT_SECRET_RE.search(norm_rel):
         return None
     if norm_rel.startswith("/"):
         real_fp = os.path.realpath(norm_rel)
-        if not os.path.isfile(real_fp):
-            return None
-        in_cwd = False
-        with contextlib.suppress(ValueError):
-            in_cwd = os.path.commonpath([cwd_real, real_fp]) == cwd_real
-        if in_cwd:
-            proj_root = cwd_real
-        else:
-            _cwd_wt_root, cwd_common_dir = get_cwd_git()
-            if not cwd_common_dir:
-                return None
-            wt_root, cand_common = _resolve_git_worktree_common_dir(real_fp)
-            if not wt_root or not cand_common or cand_common != cwd_common_dir:
-                return None
-            try:
-                if os.path.commonpath([wt_root, real_fp]) != wt_root:
-                    return None
-            except ValueError:
-                return None
-            proj_root = wt_root
-        rel_out = os.path.relpath(real_fp, proj_root).replace("\\", "/")
+        proj_root = _resolve_root_in_repo(real_fp, cwd_real, get_cwd_git) if os.path.isfile(real_fp) else None
     else:
-        rel_clean = norm_rel[2:] if norm_rel.startswith("./") else norm_rel
-        real_fp = os.path.realpath(os.path.join(cwd_real, rel_clean))
-        if not os.path.isfile(real_fp):
-            return None
-        try:
-            if os.path.commonpath([cwd_real, real_fp]) != cwd_real:
-                return None
-        except ValueError:
-            return None
-        proj_root = cwd_real
-        rel_out = os.path.relpath(real_fp, proj_root).replace("\\", "/")
+        real_fp = os.path.realpath(os.path.join(cwd_real, norm_rel[2:] if norm_rel.startswith("./") else norm_rel))
+        with contextlib.suppress(ValueError):
+            proj_root = cwd_real if (os.path.isfile(real_fp) and os.path.commonpath([cwd_real, real_fp]) == cwd_real) else None
+    if not proj_root:
+        return None
+    rel_out = os.path.relpath(real_fp, proj_root).replace("\\", "/")
     if not rel_out or rel_out.startswith("..") or _HOT_SECRET_RE.search(rel_out) or any(seg in f"/{rel_out}" for seg in _HOT_SKIP_SEGS):
         return None
     return rel_out, real_fp, proj_root
 
 def _extract_repo_dir_candidates(texts, cwd_real, get_cwd_git, extra_roots=()):
     out, seen_dirs, seen_toks = [], set(), set()
-    roots = [cwd_real]
-    for r in extra_roots:
-        if r and r not in roots:
-            roots.append(r)
+    roots = list(dict.fromkeys([cwd_real] + [r for r in extra_roots if r]))
     for txt in texts:
         for m in _DIR_CAND_RE.finditer(str(txt or "")):
             tok = m.group(0).strip().rstrip("/")
-            if not tok or tok in (".", "..") or tok.startswith("~") or "://" in tok or ".." in tok.split("/"):
-                continue
-            if tok.lower() in _DIR_STOPWORDS or tok in seen_toks:
+            if not tok or tok in (".", "..") or tok.startswith("~") or "://" in tok or ".." in tok.split("/") or tok.lower() in _DIR_STOPWORDS or tok in seen_toks:
                 continue
             seen_toks.add(tok)
             if len(seen_toks) > 64:
                 break
-            if os.path.splitext(tok)[1].lower() in _HOT_DIGEST_EXTS:
-                continue
-            if any(seg in f"/{tok}/" for seg in _HOT_SKIP_SEGS) or _HOT_SECRET_RE.search(tok):
+            if os.path.splitext(tok)[1].lower() in _HOT_DIGEST_EXTS or any(seg in f"/{tok}/" for seg in _HOT_SKIP_SEGS) or _HOT_SECRET_RE.search(tok):
                 continue
             if tok.startswith("/"):
                 real_d = os.path.realpath(tok)
-                if real_d in seen_dirs or not os.path.isdir(real_d):
-                    continue
-                in_cwd = False
-                with contextlib.suppress(ValueError):
-                    in_cwd = os.path.commonpath([cwd_real, real_d]) == cwd_real
-                if in_cwd:
-                    if real_d == cwd_real:
-                        continue
+                if real_d not in seen_dirs and os.path.isdir(real_d) and (pr := _resolve_root_in_repo(real_d, cwd_real, get_cwd_git)) and real_d != pr:
                     seen_dirs.add(real_d)
-                    out.append((real_d, cwd_real))
-                else:
-                    _cwd_wt_root, cwd_common_dir = get_cwd_git()
-                    if cwd_common_dir:
-                        wt_root, cand_common = _resolve_git_worktree_common_dir(real_d)
-                        if wt_root and cand_common == cwd_common_dir and real_d != wt_root:
-                            seen_dirs.add(real_d)
-                            out.append((real_d, wt_root))
+                    out.append((real_d, pr))
             else:
                 rel_d = tok[2:] if tok.startswith("./") else tok
-                cands = [rel_d]
-                if "." in rel_d and "/" not in rel_d:
-                    cands.append(rel_d.replace(".", "/"))
-                for sub in cands:
-                    matched_root = False
-                    for pr in roots:
-                        cand_d = os.path.realpath(os.path.join(pr, sub))
-                        if cand_d in seen_dirs or cand_d == pr or not os.path.isdir(cand_d):
-                            continue
-                        with contextlib.suppress(ValueError):
-                            if os.path.commonpath([pr, cand_d]) == pr:
-                                seen_dirs.add(cand_d)
-                                out.append((cand_d, pr))
-                                matched_root = True
-                                break
-                    if matched_root:
+                for sub in ([rel_d, rel_d.replace(".", "/")] if "." in rel_d and "/" not in rel_d else [rel_d]):
+                    if any((cand_d := os.path.realpath(os.path.join(pr, sub))) not in seen_dirs and cand_d != pr and os.path.isdir(cand_d) and os.path.commonpath([pr, cand_d]) == pr and not (seen_dirs.add(cand_d) or out.append((cand_d, pr))) for pr in roots):
                         break
             if len(out) >= 3:
                 return out
@@ -2558,46 +1995,26 @@ def _scan_dir_fallback_files(dir_entries, existing_fps, deadline):
     return out
 
 def _read_digest_ref_meta(b_root, dp_rel, rel_path, file_sha):
-    b_real = os.path.realpath(str(b_root))
-    dkey, tid = "", ""
-    if dp_rel.endswith(".md"):
-        mp = os.path.realpath(os.path.join(b_real, dp_rel[:-3] + ".meta.json"))
-        if mp.startswith(b_real + os.sep) and os.path.isfile(mp):
-            with contextlib.suppress(Exception), open(mp, "rb") as fh:
-                md = json.loads(fh.read(65536).decode("utf-8", errors="replace"))
-            if isinstance(md, dict):
-                dkey = _s(md.get("key") or md.get("digest_key"))
-                tid = _s(md.get("task_id"))
+    dkey = _s(md.get("key") or md.get("digest_key")) if isinstance(md := _read_digest_meta(os.path.realpath(str(b_root)), dp_rel), dict) else ""
+    tid = _s(md.get("task_id")) if isinstance(md, dict) else ""
     if not dkey and file_sha:
         want_sha = _s(file_sha).lower()
-        for cand_rel in (rel_path, os.path.basename(rel_path)):
-            if cand_rel:
-                ck = _compute_digest_key_local(cand_rel, want_sha)
-                if dp_rel == f"04_SNAPSHOTS/digests/{ck[:16]}.md":
-                    dkey = ck
-                    break
+        dkey = next((ck for cr in (rel_path, os.path.basename(rel_path)) if cr and dp_rel == f"04_SNAPSHOTS/digests/{(ck := _compute_digest_key_local(cr, want_sha))[:16]}.md"), "")
     return dkey, tid
 
 def _build_rich_tier0_ast_digest(real_fp, rel_label, sha, proj_root, tier0_map):
-    sym_parts, doc_line = [], ""
+    sym_parts, doc_line, span = [], "", lambda n: f"L{n.lineno}-L{int(getattr(n, 'end_lineno', n.lineno) or n.lineno)}"
     if real_fp.endswith(".py"):
         with contextlib.suppress(Exception):
             import ast as _ast
-            src = open(real_fp, "r", encoding="utf-8", errors="replace").read()
-            tree = _ast.parse(src, filename=rel_label)
-            if (doc := _ast.get_docstring(tree)):
-                doc_line = doc.splitlines()[0].strip()[:140]
+            tree = _ast.parse(open(real_fp, "r", encoding="utf-8", errors="replace").read(), filename=rel_label)
+            doc_line = (doc.splitlines()[0].strip()[:140] if (doc := _ast.get_docstring(tree)) else "")
             for node in getattr(tree, "body", ()):
                 if isinstance(node, _ast.ClassDef):
-                    end_l = int(getattr(node, "end_lineno", node.lineno) or node.lineno)
-                    sym_parts.append(f"class {node.name}:L{node.lineno}-L{end_l}")
-                    for sub in node.body:
-                        if isinstance(sub, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
-                            s_end = int(getattr(sub, "end_lineno", sub.lineno) or sub.lineno)
-                            sym_parts.append(f"{node.name}.{sub.name}:L{sub.lineno}-L{s_end}")
+                    sym_parts.append(f"class {node.name}:{span(node)}")
+                    sym_parts.extend(f"{node.name}.{sub.name}:{span(sub)}" for sub in node.body if isinstance(sub, (_ast.FunctionDef, _ast.AsyncFunctionDef)))
                 elif isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
-                    end_l = int(getattr(node, "end_lineno", node.lineno) or node.lineno)
-                    sym_parts.append(f"def {node.name}:L{node.lineno}-L{end_l}")
+                    sym_parts.append(f"def {node.name}:{span(node)}")
     hunk_parts = []
     if proj_root and os.path.isdir(proj_root):
         gp = _run_git_bounded(proj_root, ["diff", "-U0", "--", rel_label], timeout=0.25)
@@ -2617,6 +2034,12 @@ def _build_rich_tier0_ast_digest(real_fp, rel_label, sha, proj_root, tier0_map):
     if hunk_parts:
         lines.append("Dirty hunks: " + "; ".join(hunk_parts))
     return "\n".join(lines)
+
+def _emit_sync_collect_analytics(b_root, plat, payload, dedup_key, *, task_id, task_type, channel, web_model, raw_bytes, out_text, latency_s, source, agy_sid, sha, repo_name="", digest_key=""):
+    if _with_session_state(plat, payload, lambda st: ((False, False) if dedup_key in st["seen_tool_ids"] else (_seen_add(st, dedup_key) or True, True))):
+        with contextlib.suppress(Exception):
+            import analytics as _analytics
+            _analytics.record_event(b_root, event_type="collect", task_id=task_id, task_type=task_type, repo_name=repo_name, channel=channel, web_model=web_model, thinking_level="Low", raw_input_bytes=raw_bytes, raw_input_tokens_est=max(1, raw_bytes // 4), condensed_result_bytes=len(out_text.encode("utf-8", errors="ignore")), condensed_result_tokens_est=max(1, len(out_text) // 4), latency_s=max(0.0, latency_s), status="ok", pool=channel, source=source, consumed_by_agy=True, consumed_ts_utc=_utc_now_iso(), agy_session_id=agy_sid, artifact_content_sha256=sha, **({"digest_key": digest_key} if digest_key else {}))
 
 def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat, synth_deadline):
     dkey = _compute_digest_key_local(rel, sha)
@@ -2653,34 +2076,7 @@ def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, pr
         _atomic_write_bytes(_j(ddir, f"{dkey[:16]}.md"), full_md.encode("utf-8"), mode=0o600, fsync=False)
         _atomic_write_json(_j(ddir, f"{dkey[:16]}.meta.json"), {"created_at": time.time(), **meta}, mode=0o600, indent=None, fsync=False)
     agy_sid = _resolve_agy_session_id_guard(payload) or _s(rcid) or _resolve_job_session_hash(plat, payload) or "default"
-    dedup_key = f"csyn:{agy_sid}:{sha}"
-    should_emit = _with_session_state(plat, payload, lambda st: ((False, False) if dedup_key in st["seen_tool_ids"] else (_seen_add(st, dedup_key) or True, True)))
-    if should_emit:
-        with contextlib.suppress(Exception):
-            import analytics as _analytics
-            _analytics.record_event(
-                b_root,
-                event_type="collect",
-                task_id=tid,
-                task_type="digest",
-                repo_name=os.path.basename(proj_root) if proj_root else "",
-                channel=("local-llm" if used_4b else "tier0-ast"),
-                web_model=(eff_model if used_4b else "tier0-ast"),
-                thinking_level="Low",
-                raw_input_bytes=fsz,
-                raw_input_tokens_est=max(1, fsz // 4),
-                condensed_result_bytes=len(full_md.encode("utf-8", errors="ignore")),
-                condensed_result_tokens_est=max(1, len(full_md) // 4),
-                latency_s=max(0.0, time.monotonic() - t_syn),
-                status="ok",
-                pool=("local-llm" if used_4b else "tier0-ast"),
-                source="coord_sync_digest",
-                consumed_by_agy=True,
-                consumed_ts_utc=_utc_now_iso(),
-                agy_session_id=agy_sid,
-                artifact_content_sha256=sha,
-                digest_key=dkey,
-            )
+    _emit_sync_collect_analytics(b_root, plat, payload, f"csyn:{agy_sid}:{sha}", task_id=tid, task_type="digest", channel=("local-llm" if used_4b else "tier0-ast"), web_model=(eff_model if used_4b else "tier0-ast"), raw_bytes=fsz, out_text=full_md, latency_s=(time.monotonic() - t_syn), source="coord_sync_digest", agy_sid=agy_sid, sha=sha, repo_name=(os.path.basename(proj_root) if proj_root else ""), digest_key=dkey)
     summary = _extract_digest_summary_text(_j(str(b_root), dp_rel), max_chars=2400)
     return dp_rel, summary, dkey, tid, used_4b
 
@@ -2793,19 +2189,10 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
                 footer += shell_line
             if len(footer) > max_ch:
                 footer = footer[:max_ch]
-            cached_refs, d_keys, c_shas, d_tids, cached_n, tier0_n = [], [], [], [], 0, 0
-            for _rel, is_cached, _ent, dp_rel, dk_i, sha_i, tid_i in included:
-                if is_cached and dp_rel in footer:
-                    cached_n += 1
-                    cached_refs.append(dp_rel)
-                    d_keys.append(dk_i)
-                    c_shas.append(sha_i)
-                    d_tids.append(tid_i)
-                else:
-                    tier0_n += 1
-            tier_lbl = "cached" if cached_n > 0 else "tier0_map"
+            cached_items = [it for it in included if it[1] and it[3] in footer]
+            cached_n, tier0_n = len(cached_items), len(included) - len(cached_items)
             agy_sid = _resolve_agy_session_id_guard(payload) or _s(rcid)
-            _emit("swarm_digest_inlined", plat, mode, payload, event_type="swarm_digest_inlined", tier=tier_lbl, cached_count=cached_n, tier0_count=tier0_n, files=[x[0] for x in included], digest_keys=d_keys, result_paths=cached_refs, file_shas=c_shas, task_ids=d_tids, agy_session_id=agy_sid, status="ok")
+            _emit("swarm_digest_inlined", plat, mode, payload, event_type="swarm_digest_inlined", tier=("cached" if cached_n > 0 else "tier0_map"), cached_count=cached_n, tier0_count=tier0_n, files=[x[0] for x in included], digest_keys=[x[4] for x in cached_items], result_paths=[x[3] for x in cached_items], file_shas=[x[5] for x in cached_items], task_ids=[x[6] for x in cached_items], agy_session_id=agy_sid, status="ok")
             max_tabs = _compute_m2_bg_web_tabs(cfg, b_root=b_root)
             if missed and (time.monotonic() - t0) <= 1.5 and _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=max_tabs, cfg=cfg):
                 _emit("swarm_digest_predispatched", plat, mode, payload, event_type="swarm_digest_predispatched", files=[r for r, *_ in missed[:max(0, max_tabs)]], status="ok")
@@ -2978,12 +2365,18 @@ def _handle_dispatch_pre(plat, payload, tname, args, cfg, *, mode="shadow"):
                 return {"decision": "allow", "overwrite": {pk: f"{args.get(pk)}{ft}"}}
     return _allow_response(plat, "PreToolUse")
 
+def _eff_cum_lines_hard(st, cfg, mode):
+    base = int(cfg["cum_lines_hard"])
+    if mode in ("hybrid", "enforce") and (st.get("repo_planning_active") or st.get("heavy_intent_active")):
+        return min(base, 600)
+    return base
+
 def _apply_budget(st, req_vols, requests, cfg, mode, *, scale=1, child_cap=None):
     pln, pby, frl, fsc, lf, li = st["cum_read_lines"], st["cum_read_bytes"], dict(st["file_read_lines"]), dict(st.get("file_slice_counts") or {}), list(st["large_files"]), list(st["large_file_ids"])
     if child_cap is not None and scale == 1:
         eff_lim, eff_cln, eff_cby = max(1, int(child_cap[0])) + 1, int(child_cap[1]), int(child_cap[2])
     else:
-        eff_lim, eff_cln, eff_cby = scale * (2 if st["repo_planning_active"] else LARGE_FILE_COUNT_LIMIT), scale * cfg["cum_lines_hard"], scale * cfg["cum_bytes_hard"]
+        eff_lim, eff_cln, eff_cby = scale * (2 if st["repo_planning_active"] else LARGE_FILE_COUNT_LIMIT), scale * _eff_cum_lines_hard(st, cfg, mode), scale * cfg["cum_bytes_hard"]
     trig, any300 = None, False
     for req, al, dl, db in req_vols:
         np, di, w, fh = req["norm_path"], req["dev_ino"], req["width"], _sha256_short(req["norm_path"], 12)
@@ -3218,8 +2611,8 @@ def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
             eff_cby_soft = min(cfg["cum_bytes_soft"], max(1024, int(int(child_cap[2]) * 0.64)))
         else:
             eff_lim = 2 if st["repo_planning_active"] else LARGE_FILE_COUNT_LIMIT
-            eff_cln_hard = cfg["cum_lines_hard"]
-            eff_cln_soft, eff_cby_soft = cfg["cum_lines_soft"], cfg["cum_bytes_soft"]
+            eff_cln_hard = _eff_cum_lines_hard(st, cfg, mode)
+            eff_cln_soft, eff_cby_soft = min(cfg["cum_lines_soft"], max(1, int(eff_cln_hard * 2 // 3))), cfg["cum_bytes_soft"]
         s_deny = bool(trig is not None and (mode in ("enforce", "hybrid") or (mode == "advisory" and cfg["warn_once_deny"] and st["soft_warned_episode"] != ep)))
         if trig is not None and mode == "advisory" and s_deny:
             st["soft_warned_episode"], mod = ep, True
@@ -3231,8 +2624,8 @@ def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
             knd = "advisory_hard" if (trig is not None and not s_deny) else "soft_budget"
             if knd == "soft_budget":
                 st["budget_soft_nudged"] = True
-            mtxt = _pre_nudge_msg("advisory_hard" if knd == "advisory_hard" else ("advisory_soft" if mode == "advisory" else "warn_soft"), len(lf), eff_lim, pln, pby, cfg, dec_id, trig[3] if trig else "", st, rpaths, ev_cwd, cum_lines_hard=eff_cln_hard)
-            st["pending_post_nudge"], st["carryover_nudge_msg"], mod = {"kind": knd, "msg": mtxt}, mtxt, True
+            st["carryover_nudge_msg"] = _pre_nudge_msg("advisory_hard" if knd == "advisory_hard" else ("advisory_soft" if mode == "advisory" else "warn_soft"), len(lf), eff_lim, pln, pby, cfg, dec_id, trig[3] if trig else "", st, rpaths, ev_cwd, cum_lines_hard=eff_cln_hard)
+            mod = True
         if all_sl and trig is None and not soft_t:
             out.update(rsn="sliced_within_budget", cln=pln, cby=pby)
             return (_seen_add(st, f"pre:{tid}:allow") or True) if tid else mod
@@ -3412,33 +2805,12 @@ def _post_sync_4b_cmd_summary(cfg, safe_excerpt, obytes, log_sha, payload, plat)
     if not content:
         return None
     agy_sid = _resolve_agy_session_id_guard(payload) or _resolve_job_session_hash(plat, payload) or "default"
-    dedup_key = f"g4b:{agy_sid}:{log_sha}"
-    should_emit = _with_session_state(plat, payload, lambda st: ((False, False) if dedup_key in st["seen_tool_ids"] else (_seen_add(st, dedup_key) or True, True)))
-    if should_emit:
-        with contextlib.suppress(Exception):
-            import analytics as _analytics
-            _analytics.record_event(
-                _util_bridge_root(),
-                event_type="collect",
-                task_id=f"guard_4b_{log_sha}_{int(time.time() * 1000)}",
-                task_type="log-compress",
-                channel="local-llm",
-                web_model=eff_model,
-                thinking_level="Low",
-                raw_input_bytes=obytes,
-                raw_input_tokens_est=max(1, obytes // 4),
-                condensed_result_bytes=len(content.encode("utf-8", errors="ignore")),
-                condensed_result_tokens_est=max(1, len(content) // 4),
-                latency_s=max(0.0, time.monotonic() - t0),
-                status="ok",
-                pool="local-llm",
-                source="guard_sync_4b",
-                consumed_by_agy=True,
-                consumed_ts_utc=_utc_now_iso(),
-                agy_session_id=agy_sid,
-                artifact_content_sha256=log_sha,
-            )
+    _emit_sync_collect_analytics(_util_bridge_root(), plat, payload, f"g4b:{agy_sid}:{log_sha}", task_id=f"guard_4b_{log_sha}_{int(time.time() * 1000)}", task_type="log-compress", channel="local-llm", web_model=eff_model, raw_bytes=obytes, out_text=content, latency_s=(time.monotonic() - t0), source="guard_sync_4b", agy_sid=agy_sid, sha=log_sha)
     return content[:3200]
+
+def _post_overwrite_resp(plat, obytes, log_path, body, raw_len, *, limit=3500):
+    ow = _format_overwrite_result(obytes, log_path, body, raw_len, limit=limit)
+    return {"overwriteResult": ow} if plat == "agy" else _hook_msg_response(plat, "PostToolUse", ow)
 
 def _handle_post_tool_use(plat, payload, mode, *, opts=None):
     tname, args = _extract_tool_call(payload)
@@ -3505,13 +2877,10 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                     cwd_real, sh = os.path.realpath(base_cwd) if base_cwd else "", _resolve_job_session_hash(plat, payload)
                     _with_session_state(plat, payload, lambda st: (None, bool(st.update(last_log_compress_at=time.time(), last_log_compress_sha=log_sha, last_log_compress_surfaced_sha=log_sha, last_log_compress_cwd=cwd_real or None, last_log_compress_session_hash=sh or None) or True)))
                     _emit("log_compress_compacted_offline", plat, mode, payload, episode_id=ep_id, bytes=obytes, original_chars=int((comp_res or {}).get("original_chars") or len(safe_raw)), compacted_chars=len(comp_sum), saved_pct=saved_pct, framework=comp_fw, log_sha256=log_sha, uds_dispatched=False, status="ok")
-                ow = _format_overwrite_result(obytes, log_path, comp_sum, len(raw_out), limit=3500)
-                return {"overwriteResult": ow} if plat == "agy" else _hook_msg_response(plat, "PostToolUse", ow)
+                return _post_overwrite_resp(plat, obytes, log_path, comp_sum, len(raw_out), limit=3500)
             if cmd_failed and precompact_on and not override_local and len(comp_sum) > 1500 and _read_local_llm_health_cached_fast(cfg):
-                llm_sum = _post_sync_4b_cmd_summary(cfg, comp_sum, obytes, log_sha, payload, plat)
-                if llm_sum:
-                    ow = _format_overwrite_result(obytes, log_path, llm_sum, len(raw_out), limit=3500)
-                    return {"overwriteResult": ow} if plat == "agy" else _hook_msg_response(plat, "PostToolUse", ow)
+                if (llm_sum := _post_sync_4b_cmd_summary(cfg, comp_sum, obytes, log_sha, payload, plat)):
+                    return _post_overwrite_resp(plat, obytes, log_path, llm_sum, len(raw_out), limit=3500)
             if cmd_failed and should_uds and not override_local:
                 safe_excerpt = comp_sum if (precompact_on and len(comp_sum) < len(safe_raw)) else _redact_log_excerpt((raw_out[:2000] + "\n...[truncated]...\n" + raw_out[-13980:]) if len(raw_out) > 16000 else raw_out)
                 route_mode = "local-llm" if len(safe_excerpt) <= 4500 else "auto"
@@ -3539,9 +2908,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                         return None, True
                     _with_session_state(plat, payload, _mark_lc)
                     _emit("log_compress_dispatched", plat, mode, payload, episode_id=ep_id, bytes=obytes, chars=len(safe_excerpt), route_mode=route_mode, log_sha256=log_sha, uds_dispatched=True, status="ok")
-            stage3_body = _head_tail_compact(comp_sum, 2700)
-            ow = _format_overwrite_result(obytes, log_path, stage3_body, len(raw_out), limit=3000)
-            return {"overwriteResult": ow} if plat == "agy" else _hook_msg_response(plat, "PostToolUse", ow)
+            return _post_overwrite_resp(plat, obytes, log_path, _head_tail_compact(comp_sum, 2700), len(raw_out), limit=3000)
     if not _post_tool_succeeded(payload, via_mcp=is_mcp_bridge):
         if is_mcp_bridge or (cmd_act and cmd_act != "collect"):
             def _reset_on_err(st):
@@ -3559,7 +2926,6 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                 _emit("b8_stale_reset", plat, mode, payload, event_type="b8_stale_reset", episode_id=er[0], via_mcp=is_mcp_bridge, had_in_progress=er[1], status="error_reset")
         _flush_cwd()
         return {}
-    emit_nudge = lambda ep, ldi, kind, msg: (_emit("soft_nudge", plat, mode, payload, event_type="post_tool_use", episode_id=ep, last_decision_id=ldi, kind=kind, action="nudge", status="ok"), _hook_msg_response(plat, "PostToolUse", msg))[1]
     if tname in CMD_TOOLS or via_mcp:
         if (act := (mcp_act or "") if via_mcp else cmd_act):
             is_bg_s = bool(is_bg or ("--bg" in cmd))
@@ -3580,7 +2946,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                     if ch:
                         st["bridge_in_flight_bg"], st["bridge_started_at"] = True, time.time()
                     return (None, True) if (tid and not _seen_add(st, f"post:{tid}")) else (None, ch or obs_m)
-                st.update(bridge_status="in_progress", bridge_started_at=time.time(), bridge_in_flight_bg=is_bg_s, pending_post_nudge=None, carryover_nudge_msg=None)
+                st.update(bridge_status="in_progress", bridge_started_at=time.time(), bridge_in_flight_bg=is_bg_s, carryover_nudge_msg=None)
                 if tid:
                     _seen_add(st, f"post:{tid}")
                 return ("bridge_started", int(st["episode_id"]), st["last_decision_id"] if isinstance(st["last_decision_id"], str) else None), True
@@ -3595,13 +2961,13 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
         raw_out = "\n".join(texts)
         obytes = sum(len(t.encode("utf-8", errors="ignore")) for t in texts)
         if (obytes > 8192) if is_search else (obytes >= 8192):
-            csoft, chard, added = int(cfg["cum_bytes_soft"]), int(cfg["cum_bytes_hard"]), (obytes if is_search else int(obytes * 0.5))
+            csoft, chard = int(cfg["cum_bytes_soft"]), int(cfg["cum_bytes_hard"])
             def _update_search(st):
                 cwd_flushed[0] = True
                 obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
                 if tid and f"post_search:{tid}" in st["seen_tool_ids"]:
                     return None, obs_m
-                st["cum_read_bytes"] = nb = st["cum_read_bytes"] + added
+                st["cum_read_bytes"] = nb = st["cum_read_bytes"] + obytes
                 if tid:
                     _seen_add(st, f"post_search:{tid}")
                 ep_c = int(st["episode_id"])
@@ -3628,7 +2994,9 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                     s_comp = f"{nr[0]}\n{s_comp}"
                 return {"overwriteResult": _format_overwrite_result(obytes, log_path, s_comp, len(raw_out), limit=3500)}
             if nr:
-                return emit_nudge(nr[1], nr[2], "search_output_budget", nr[0])
+                _emit("soft_nudge", plat, mode, payload, event_type="post_tool_use", episode_id=nr[1], last_decision_id=nr[2], kind="search_output_budget", action="nudge", status="ok")
+                if plat != "agy":
+                    return _hook_msg_response(plat, "PostToolUse", nr[0])
         _flush_cwd()
         return {}
     if tname in READ_TOOLS:
@@ -3660,8 +3028,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
         extra_wl = cfg["extra_whitelist_segments"]
         def _post_read_update(st):
             cwd_flushed[0] = True
-            ep, ldi = int(st["episode_id"]), (st["last_decision_id"] if isinstance(st["last_decision_id"], str) else None)
-            mod, nudge = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd), None
+            mod = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
             if st["bridge_status"] == "in_progress" and not st["override_local_only"] and not (tid and f"post_read:{tid}" in st["seen_tool_ids"]) and (not tid or f"pre_ip:{tid}" in st["seen_tool_ids"] or f"pre:{tid}:allow" not in st["seen_tool_ids"]):
                 if (vols := _compute_req_vols(reqs, st, extra_wl)):
                     frl = dict(st["file_read_lines"])
@@ -3679,18 +3046,8 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                 if tid:
                     _seen_add(st, f"post_read:{tid}")
                     mod = True
-            if mode in _ACTIVE_MODES and isinstance(ppn := st.pop("pending_post_nudge", None), dict):
-                mod = True
-                if (msg := _s(ppn.get("msg"))):
-                    knd = str(ppn.get("kind") or "soft")
-                    nmsg = re.sub(r"\s*\(decision_id=[^)]+\)", "", msg)
-                    nsig = f"nudge:{ep}:{knd}" if knd in ("advisory_hard", "soft_budget") else f"nudge:{ep}:{knd}:{_sha256_short(nmsg, 12)}"
-                    if nsig not in st["seen_tool_ids"]:
-                        _seen_add(st, nsig)
-                        nudge = (knd, msg, ep, ldi)
-            return nudge, mod
-        if (c := _with_session_state(plat, payload, _post_read_update)):
-            return emit_nudge(c[2], c[3], c[0], c[1])
+            return None, mod
+        _with_session_state(plat, payload, _post_read_update)
     _flush_cwd()
     return {}
 
@@ -3727,19 +3084,19 @@ def _find_stop_session_payload(plat, payload):
 def _handle_stop(plat, payload, mode):
     eff_payload, sp = _find_stop_session_payload(plat, payload)
     if not sp:
-        ar, ep, lc, last_git_cwd, last_cwd = "not_applicable", None, 0, None, None
+        ar, ep, lc, last_git_cwd, last_cwd, ov_local = "not_applicable", None, 0, None, None, False
     else:
         def _inspect(st):
-            e, n, lg, lc_d = int(st["episode_id"]), len(st["large_files"]), st.get("last_git_cwd"), st.get("last_cwd")
+            e, n, lg, lc_d, ov = int(st["episode_id"]), len(st["large_files"]), st.get("last_git_cwd"), st.get("last_cwd"), bool(st.get("override_local_only"))
             if st["bridge_status"] == "in_progress":
                 if st["bridge_in_flight_bg"] and (sa := st["bridge_started_at"]) is not None and 0.0 <= (time.time() - float(sa)) <= _eff_bridge_ttl_s():
-                    return ("background_in_flight", e, n, lg, lc_d), False
-                return ("pack_or_relay_uncollected", e, n, lg, lc_d), bool(st.update(bridge_status="idle", bridge_started_at=None, bridge_in_flight_bg=False) or True)
+                    return ("background_in_flight", e, n, lg, lc_d, ov), False
+                return ("pack_or_relay_uncollected", e, n, lg, lc_d, ov), bool(st.update(bridge_status="idle", bridge_started_at=None, bridge_in_flight_bg=False) or True)
             if st["pending_collect_audit"]:
                 st["pending_collect_audit"] = False
-                return ("collected", e, n, lg, lc_d), True
-            return ("not_applicable", e, n, lg, lc_d), False
-        ar, ep, lc, last_git_cwd, last_cwd = _with_session_state(plat, eff_payload, _inspect)
+                return ("collected", e, n, lg, lc_d, ov), True
+            return ("not_applicable", e, n, lg, lc_d, ov), False
+        ar, ep, lc, last_git_cwd, last_cwd, ov_local = _with_session_state(plat, eff_payload, _inspect)
     _emit("stop_audit", plat, mode, eff_payload, episode_id=ep, audit_id=_uuid4_str(), result=ar, status=ar, large_files_count=lc)
     opts = _load_guard_config_options()
     cwd, has_exp = _extract_payload_cwd(payload), _has_explicit_payload_cwd(payload)
@@ -3750,11 +3107,10 @@ def _handle_stop(plat, payload, mode):
             cwd = last_cwd
     if opts.get("autopilot", True) and mode != "off":
         t_stop = time.monotonic()
-        stop_dl = t_stop + 1.6
-        predigest_dl = min(t_stop + 0.5, stop_dl - 0.9)
-        _predigest_dirty_hot_files(plat, cwd, opts, eff_payload, mode, deadline=predigest_dl)
-        if time.monotonic() < stop_dl:
-            _maybe_dispatch_stop_blind_audit(plat, cwd, opts, eff_payload, mode, deadline=stop_dl)
+        _predigest_dirty_hot_files(plat, cwd, opts, eff_payload, mode, deadline=t_stop + 0.5)
+        if opts.get("p1_stop_blind_audit", True) and not ov_local and time.monotonic() < (t_stop + 1.5):
+            if _wake_sidecar_worktree(cwd):
+                _emit("stop_sidecar_wake", plat, mode, eff_payload, episode_id=ep, status="ok")
     return {}
 
 def evaluate_hook(platform: str, event: str | None, payload: dict) -> dict:
