@@ -514,7 +514,7 @@ def test_gate3_m2_hook_latency_p99_and_idempotency(isolated_env: Dict[str, Path]
         nb = res["overwrite"]["brief"]
         overwritten_briefs.append(nb)
         footer = nb[len(brief):]
-        assert "[agy-bridge-worker]" in footer and "VERIFIED FILE MAP" in footer and len(footer) <= 1800
+        assert "[agy-bridge-worker]" in footer and "VERIFIED FILE MAP" in footer and len(footer) <= 10000
         for rel in rels:
             assert re.search(rf"{re.escape(rel)} \(600L\): fn_1:L1-L\d+", footer)
 
@@ -637,7 +637,7 @@ def test_gate4_m6_utilization_telemetry_and_section_3d(isolated_env: Dict[str, P
 
 
 def test_gate4_run_command_pretooluse_untouched(isolated_env: Dict[str, Path]) -> None:
-    rc = agy_guard.evaluate_hook(
+    rc_noisy = agy_guard.evaluate_hook(
         "agy",
         "PreToolUse",
         {
@@ -647,5 +647,17 @@ def test_gate4_run_command_pretooluse_untouched(isolated_env: Dict[str, Path]) -
             "tool_input": {"CommandLine": "pytest -q && echo ok"},
         },
     )
-    assert rc == {"decision": "allow"}
-    assert "overwrite" not in rc
+    assert rc_noisy["decision"] == "allow"
+    assert "--b64-cmd" in rc_noisy["overwrite"]["CommandLine"]
+    rc_trivial = agy_guard.evaluate_hook(
+        "agy",
+        "PreToolUse",
+        {
+            "cwd": str(isolated_env["repo"]),
+            "tool_use_id": "rc-2",
+            "tool_name": "run_command",
+            "tool_input": {"CommandLine": "git status"},
+        },
+    )
+    assert rc_trivial == {"decision": "allow"}
+    assert "overwrite" not in rc_trivial

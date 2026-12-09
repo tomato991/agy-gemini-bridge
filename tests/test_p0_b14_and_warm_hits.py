@@ -311,6 +311,9 @@ def test_unsubmitted_blank_helper_decisions_and_b11_safety() -> None:
 
 
 def test_unsubmitted_blank_harness_retries_at_75s_and_fast_fails_at_95s(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave 9: bare /app blank turn retries Send at 0.6*ttft_s (27s) and fast-fails at ttft_s-1 (44s)."""
+    for k in ("AGY_BRIDGE_TTFT_S", "AGY_BRIDGE_STREAM_IDLE_S", "AGY_BRIDGE_MAX_WALL_S", "AGY_BRIDGE_FORCE_STREAM_GRACE"):
+        monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("AGY_BRIDGE_LEGACY_SINGLE_TAB", "0")
     script = web_relay._build_browser_harness_relay_script(
         task_id="t_blank_ff",
@@ -386,7 +389,7 @@ def test_unsubmitted_blank_harness_retries_at_75s_and_fast_fails_at_95s(monkeypa
     assert parsed["ok"] is False
     assert "submit_not_accepted" in parsed["error"]
     assert send_clicks["n"] == 2
-    assert 95.0 <= clock["t"] <= 105.0
+    assert 44.0 <= clock["t"] <= 55.0
 
 
 def test_unsubmitted_blank_never_triggers_when_stop_active_thinking(monkeypatch: pytest.MonkeyPatch) -> None:

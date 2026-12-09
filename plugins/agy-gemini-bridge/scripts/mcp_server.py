@@ -20,22 +20,20 @@ def _resolve_run_source(args: Dict[str, Any], default: str) -> str:
     return default
 
 def _cap_mcp_wait_seconds(raw_timeout: Any) -> float:
-    if raw_timeout is None or (isinstance(raw_timeout, str) and not raw_timeout.strip()):
-        req = 120.0
-    else:
-        try:
-            req = max(0.0, float(raw_timeout))
-        except (TypeError, ValueError):
-            req = 120.0
-    raw_cap = os.environ.get("AGY_BRIDGE_MCP_WAIT_CAP_S", "").strip()
-    if not raw_cap:
-        ctx_env = (getattr(_DISPATCH_CTX, "current", None) or {}).get("env")
-        if isinstance(ctx_env, dict):
-            raw_cap = str(ctx_env.get("AGY_BRIDGE_MCP_WAIT_CAP_S") or "").strip()
+    ctx_env = (getattr(_DISPATCH_CTX, "current", None) or {}).get("env")
+    raw_cap = os.environ.get("AGY_BRIDGE_MAX_WAIT_S", "").strip() or os.environ.get("AGY_BRIDGE_MCP_WAIT_CAP_S", "").strip()
+    if not raw_cap and isinstance(ctx_env, dict):
+        raw_cap = (str(ctx_env.get("AGY_BRIDGE_MAX_WAIT_S") or "").strip() or str(ctx_env.get("AGY_BRIDGE_MCP_WAIT_CAP_S") or "").strip())
     cap = 120.0
     if raw_cap:
         with contextlib.suppress(TypeError, ValueError):
-            cap = max(0.05, min(600.0, float(raw_cap)))
+            cap = max(0.05, min(120.0, float(raw_cap)))
+    if raw_timeout is None or (isinstance(raw_timeout, str) and not raw_timeout.strip()):
+        return cap
+    try:
+        req = max(0.0, float(raw_timeout))
+    except (TypeError, ValueError):
+        req = cap
     return min(req, cap)
 
 _here = Path(__file__).resolve()
@@ -288,7 +286,7 @@ TOOL_DEFINITIONS = [
         "job_id": _prop("string", "Target job ID."), "job_ids": _prop("array", "List of job IDs for multi-job wait.", items={"type": "string"}),
         "wait_mode": _prop("string", "Return on 'any' or 'all'.", enum=("any", "all"), default="all"), "prefix": _prop("string", "Job ID prefix filter."),
         "status_filter": _prop("string", "Status filter.", enum=("queued", "running", "done", "error", "cancelled")), "limit": _prop("integer", "Max jobs for list (default 20)."),
-        "timeout_seconds": _prop("number", "Max seconds to wait for action='wait' (default: 120)."),
+        "timeout_seconds": _prop("number", "Max seconds to wait for action='wait' (default: 120, ceiling: 120)."),
         "include_full_text": _prop("boolean", "Return full verbatim result_text.", default=False), "from_brain": _prop("string", "Conversation ID or 'latest'."),
         "project": _prop("string", "Repo path for handoff."), "out_path": _prop("string", "Output file path for HANDOFF.md."), "toolSummary": _prop("string", "Optional brief 2-5 word summary."),
     }, ["action"]),
@@ -441,48 +439,61 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
     if not patched:
         with _scoped_ctx_env(p["ctx"]):
             sync_direct = os.environ.get("AGY_BRIDGE_MCP_SYNC_DIRECT", "") == "1"
+            allow_long_sync = os.environ.get("AGY_BRIDGE_ALLOW_LONG_SYNC", "") == "1"
+            max_sync_wait = _env_num("AGY_BRIDGE_MAX_SYNC_WAIT_S", 90.0, 0.05)
             b_root = resolve_bridge_root(None)
             lock_ff = _env_num("AGY_BRIDGE_LOCK_FAST_FAIL_S", 15.0, 0.0)
             auto_promote = os.environ.get("AGY_BRIDGE_MCP_SYNC_AUTO_PROMOTE", "1") == "1"
             raw_ovr = (os.environ.get("AGY_BRIDGE_MCP_SYNC_BUDGET_S") or os.environ.get("AGY_BRIDGE_SYNC_BUDGET_S") or "").strip()
             base_budget = _env_num("AGY_BRIDGE_MCP_SYNC_BUDGET_S", _env_num("AGY_BRIDGE_SYNC_BUDGET_S", 120.0, 0.01), 0.01)
+        is_heavy_w9 = (
+            ("neon" in _s(args, "model").lower())
+            or (_s(args, "thinking").lower() == "xhigh")
+            or (len(p.get("files") or ()) >= 2)
+            or bool(p.get("diff"))
+        ) and (str(p.get("mode") or "auto").strip().lower() != "local-llm") and (not raw_ovr)
         if not sync_direct:
             if _wait_slots(autopilot, b_root, _is_heavy_compat(autopilot, p["model"], p["thinking"]), lock_ff):
                 if not bool((q := _spawn_bg(_resolve_run_source(args, "mcp_run"))).get("dispatched", False)):
                     _log_correlation("error", note=_s(q, "error", _s(q, "reason", "browser_busy_spawn_failed")))
                     return _json_resp(q, is_error=True)
                 _log_correlation("start", task_id=(jid := str(q["job_id"])), note="queued_async:browser_busy")
-                return _json_resp({"ok": True, "status": "queued_async", "reason": "browser_busy", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}')"})
-            if auto_promote:
-                eff_budget = base_budget
-                if not raw_ovr:
-                    h_busy, h_max = 0, int(p["cfg"].get("max_heavy_tabs") or 2)
-                    with contextlib.suppress(Exception):
-                        if callable(sfn := getattr(autopilot, "get_browser_slot_pool_status", None)):
-                            sst = sfn(bridge_root=b_root, max_slots=p["cfg"].get("max_parallel_tabs"), max_heavy_slots=h_max)
-                            if isinstance(sst, dict):
-                                h_busy = int(sst.get("heavy_busy_slots") or 0)
-                                h_max = int(sst.get("max_heavy_slots") or h_max)
-                    with contextlib.suppress(Exception):
-                        import pool_router
-                        eff_budget = pool_router.resolve_adaptive_sync_budget_s(
-                            base_budget,
-                            task_type=str(p["task_type"]),
-                            model=str(p["model"]),
-                            thinking=str(p["thinking"]),
-                            heavy_busy=h_busy,
-                            max_heavy=h_max,
-                            prompt_chars=len(p["prompt"]),
-                            explicit_override=False,
-                        )
-                budget = min(float(p["timeout_s"]), eff_budget)
+                return _json_resp({"ok": True, "status": "queued_async", "reason": "browser_busy", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}', timeout_seconds=120)"})
+            if auto_promote or (is_heavy_w9 and not allow_long_sync):
                 def _promote():
+                    t_prom = time.monotonic()
                     if not bool((pr := _spawn_bg(_resolve_run_source(args, "mcp_run"))).get("dispatched", False)):
                         _log_correlation("error", note=_s(pr, "error", _s(pr, "reason", "auto_promote_spawn_failed")))
                         return _json_resp(pr, is_error=True)
                     _log_correlation("start", task_id=(jid := str(pr["job_id"])))
+                    if is_heavy_w9 and not allow_long_sync:
+                        return _json_resp({"ok": True, "status": "running_async", "reason": "heavy_auto_async", "job_id": jid, "elapsed_s": round(max(0.0, time.monotonic() - t_prom), 3), "hint": f"Call bridge_jobs(action='wait', job_id='{jid}', timeout_seconds=120) or continue local work", **({"chat_url": pr["chat_url"]} if pr.get("chat_url") else {})})
+                    eff_budget = base_budget
+                    if not raw_ovr:
+                        h_busy, h_max = 0, int(p["cfg"].get("max_heavy_tabs") or 2)
+                        with contextlib.suppress(Exception):
+                            if callable(sfn := getattr(autopilot, "get_browser_slot_pool_status", None)):
+                                sst = sfn(bridge_root=b_root, max_slots=p["cfg"].get("max_parallel_tabs"), max_heavy_slots=h_max)
+                                if isinstance(sst, dict):
+                                    h_busy = int(sst.get("heavy_busy_slots") or 0)
+                                    h_max = int(sst.get("max_heavy_slots") or h_max)
+                        with contextlib.suppress(Exception):
+                            import pool_router
+                            eff_budget = pool_router.resolve_adaptive_sync_budget_s(
+                                base_budget,
+                                task_type=str(p["task_type"]),
+                                model=str(p["model"]),
+                                thinking=str(p["thinking"]),
+                                heavy_busy=h_busy,
+                                max_heavy=h_max,
+                                prompt_chars=len(p["prompt"]),
+                                explicit_override=False,
+                            )
+                    budget = min(float(p["timeout_s"]), eff_budget) if allow_long_sync else min(float(p["timeout_s"]), eff_budget, max_sync_wait)
                     wr = _ensure_chat_url(autopilot, jid, wr) if isinstance(wr := _wait_job_budget(autopilot, jid, budget, include_full_text=p["include_full_text"]), dict) else wr
                     if wr.get("timed_out"):
+                        if not allow_long_sync:
+                            return _json_resp({"ok": True, "status": "running_async", "reason": "sync_budget_exceeded", "job_id": jid, "elapsed_s": round(max(0.0, time.monotonic() - t_prom), 3), "hint": f"Call bridge_jobs(action='wait', job_id='{jid}', timeout_seconds=120) or continue local work", **({"chat_url": wr["chat_url"]} if wr.get("chat_url") else {})})
                         return _json_resp({"ok": True, "status": "promoted_to_async", "reason": "sync_budget_exceeded", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}')", **({"chat_url": wr["chat_url"]} if wr.get("chat_url") else {})})
                     if wr.get("ok"):
                         rp = wr.get("result_path")
@@ -754,7 +765,7 @@ def _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schem
                             t0 = time.monotonic()
                             loc_md = pool_router.generate_local_4b_digest(rp0, raw_txt, endpoint=ep, timeout_s=float(params.get("timeout_seconds") or 45.0), model=_s(params, "model") or None, cfg=cfg)
                             if loc_md:
-                                md_p, _ = _persist_digest_artifacts(pool_router, b_root, key, rel_p, loc_md, rels, hashes, rcid, schema_ver, {"tier": "tier1_4b", "channel": "local-llm", "source": src or "m2_hook"}, per_file=per_file)
+                                md_p, _ = _persist_digest_artifacts(pool_router, b_root, key, rel_p, loc_md, rels, hashes, rcid, schema_ver, {"tier": "tier1_4b", "channel": "local-llm", "source": src or "m2_hook"}, per_file=per_file, refresh=True)
                                 wrote_local = bool(md_p)
                                 with contextlib.suppress(Exception):
                                     import analytics
@@ -797,7 +808,7 @@ def _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schem
                     try:
                         txt, err = _handle_run_tool({**params, "files": rels, "project": proj or None, "prompt": params.get("prompt") or "Produce a concise <=2.5KB structural file digest (public symbols + line spans, invariants, cross-module calls, traps).", "compact": True, "background": False}, ctx=ctx)
                         if not err and txt:
-                            _persist_digest_artifacts(pool_router, b_root, key, rel_p, txt, rels, hashes, rcid, schema_ver, {"tier": "tier2_web", "source": src or "m2_hook"}, per_file=per_file)
+                            _persist_digest_artifacts(pool_router, b_root, key, rel_p, txt, rels, hashes, rcid, schema_ver, {"tier": "tier2_web", "source": src or "m2_hook"}, per_file=per_file, refresh=True)
                     finally:
                         pool_router.release_bg_web_tab()
         except Exception as exc:  # SAFETY: background M2 digest is best-effort and fails open
@@ -838,7 +849,10 @@ def _handle_uds_op(op, params, ctx):
         schema_ver, per_file = _s(params, "schema_ver", "v1"), bool(params.get("per_file", False))
         key, rcid = pool_router.compute_digest_key(fhashes or {r: "" for r in rels}, schema_ver=schema_ver), _resolve_caller_meta(ctx).get("root_conversation_id") or ""
         rel_p, refresh = f"04_SNAPSHOTS/digests/{key[:16]}.md", bool(params.get("refresh") or params.get("no_cache"))
-        if not refresh and (hit := pool_router.read_file_digest(key, root=b_root)):
+        hit = None if refresh else pool_router.read_file_digest(key, root=b_root)
+        if hit and str((hit.get("meta") or {}).get("tier") or "") == "tier0_ast_sync":
+            hit = None
+        if hit:
             _ensure_per_file_digest_entries(pool_router, b_root, key, hit["rel_path"], hit["content"], rels, fhashes, rcid, schema_ver, dict(hit.get("meta") or {}), per_file=per_file, refresh=False)
             if bool(params.get("background", False)):
                 return {"ok": True, "queued": False, "deduplicated": False, "cached": True, "digest_key": key, "digest_cache_hit": True, "coalesced_waiter": False, **{k: hit[k] for k in ("key", "digest_path", "rel_path", "content", "meta")}}

@@ -290,7 +290,7 @@ class McpAutoPromoteAndEarlyChatUrlTests(_IsolatedTmpMixin, unittest.TestCase):
         self.assertEqual(spy_wait.call_count, 1)
         data = json.loads(out_txt)
         self.assertTrue(data["ok"])
-        self.assertEqual(data["status"], "promoted_to_async")
+        self.assertEqual(data["status"], "running_async")
         self.assertEqual(data["reason"], "sync_budget_exceeded")
         self.assertEqual(data["job_id"], "bg-slow-1")
 

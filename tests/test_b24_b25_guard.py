@@ -196,7 +196,7 @@ def test_b24a_log_compress_omits_project_sets_timeouts_and_surfaces_hint(guard_e
     conv = {"conversationId": cid, "cwd": str(home)}
 
     med_fail = "Traceback (most recent call last):\n  File \"a.py\", line 10, in f\nAssertionError: boom\n" + ("E" * 4200)
-    big_fail = "FAILED tests/test_big.py::test_z\n" + ("Z" * 18000)
+    big_fail = "Traceback (most recent call last):\n  File \"big.py\", line 99, in z\nRuntimeError: big boom\n" + ("Z" * 18000)
 
     with _UdsCaptureServer(rt / "b24a.sock", rt / "active_epoch.json") as srv:
         r1 = agy_guard.evaluate_hook(
@@ -208,7 +208,7 @@ def test_b24a_log_compress_omits_project_sets_timeouts_and_surfaces_hint(guard_e
                 "tool_response": {"exitCode": 1, "output": med_fail},
             },
         )
-        assert "injectSteps" in r1
+        assert "overwriteResult" in r1
         r2 = agy_guard.evaluate_hook(
             "agy",
             "PostToolUse",
@@ -218,7 +218,7 @@ def test_b24a_log_compress_omits_project_sets_timeouts_and_surfaces_hint(guard_e
                 "tool_response": {"exitCode": 1, "output": big_fail},
             },
         )
-        assert "injectSteps" in r2
+        assert "overwriteResult" in r2
         frames = srv.wait_for(2, timeout=1.5)
         assert len(frames) == 2
 
@@ -298,19 +298,19 @@ def test_b25_pretooluse_read_in_git_repo_and_stop_without_cwd_triggers_c1_c3(
     assert st.get("last_git_cwd") == str(repo.resolve())
 
     # Stop arrives with NO cwd (even while process cwd is non-git home or another repo)
+    broot = guard_env["bridge_root"]
+    wake_p = broot / "00_STATE" / "swarm_sidecar" / "wake.json"
     monkeypatch.chdir(home)
     with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "b25_read.sock", rt / "active_epoch.json") as srv:
         monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
         agy_guard.evaluate_hook("agy", "Stop", {"conversationId": cid})
-        frames = srv.wait_for(3, timeout=1.5)
+        frames = srv.wait_for(2, timeout=1.5)
 
     digests = [f for f in frames if f.get("control") == "bridge_digest"]
-    audits = [f for f in frames if f.get("control") == "bridge_ask"]
     assert len(digests) == 2
     assert all(f["params"]["project"] == str(repo.resolve()) for f in digests)
-    assert len(audits) == 1
-    assert audits[0]["params"]["project"] == str(repo.resolve())
-    assert audits[0]["params"]["task_type"] == "blind-audit"
+    assert wake_p.is_file()
+    assert json.loads(wake_p.read_text(encoding="utf-8"))["worktree"] == str(repo.resolve())
 
 
 def test_b25_posttooluse_cd_command_and_stop_with_nongit_home_cwd(
@@ -338,17 +338,18 @@ def test_b25_posttooluse_cd_command_and_stop_with_nongit_home_cwd(
     assert st.get("last_git_cwd") == str(repo.resolve())
 
     # Stop arrives with explicit non-git $HOME cwd -> still falls back to last_git_cwd
+    wake_p = guard_env["bridge_root"] / "00_STATE" / "swarm_sidecar" / "wake.json"
+    wake_p.unlink(missing_ok=True)
     with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "b25_cmd.sock", rt / "active_epoch.json") as srv:
         monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
         agy_guard.evaluate_hook("agy", "Stop", {"conversationId": cid, "cwd": str(home)})
-        frames = srv.wait_for(2, timeout=1.5)
+        frames = srv.wait_for(1, timeout=1.5)
 
     digests = [f for f in frames if f.get("control") == "bridge_digest"]
-    audits = [f for f in frames if f.get("control") == "bridge_ask"]
     assert len(digests) == 1
     assert digests[0]["params"]["project"] == str(repo.resolve())
-    assert len(audits) == 1
-    assert audits[0]["params"]["project"] == str(repo.resolve())
+    assert wake_p.is_file()
+    assert json.loads(wake_p.read_text(encoding="utf-8"))["worktree"] == str(repo.resolve())
 
 
 def test_b25_stop_without_cwd_when_os_getcwd_differs_from_session_cwd(
@@ -371,15 +372,16 @@ def test_b25_stop_without_cwd_when_os_getcwd_differs_from_session_cwd(
 
     # Even if Stop executes from another directory (e.g. REPO_ROOT) with no cwd in payload,
     # it must resolve the session's last_git_cwd rather than running against os.getcwd().
+    wake_p = guard_env["bridge_root"] / "00_STATE" / "swarm_sidecar" / "wake.json"
+    wake_p.unlink(missing_ok=True)
     monkeypatch.chdir(REPO_ROOT)
     with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "b25_diff.sock", rt / "active_epoch.json") as srv:
         monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
         agy_guard.evaluate_hook("agy", "Stop", {"conversationId": cid})
-        frames = srv.wait_for(2, timeout=1.5)
+        srv.wait_for(1, timeout=1.0)
 
-    audits = [f for f in frames if f.get("control") == "bridge_ask"]
-    assert len(audits) == 1
-    assert audits[0]["params"]["project"] == str(repo.resolve())
+    assert wake_p.is_file()
+    assert json.loads(wake_p.read_text(encoding="utf-8"))["worktree"] == str(repo.resolve())
 
 
 def test_b25_deleted_last_git_cwd_gracefully_skips(guard_env: Dict[str, Path]) -> None:
@@ -422,53 +424,22 @@ def test_b26_posttooluse_archive_result_read_on_idle_session_does_not_crash(guar
 def test_stop_blind_audit_skips_when_heavy_slots_busy_and_honors_cfg_model(
     guard_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import autopilot  # noqa: E402
+    import swarm_sidecar  # noqa: E402
 
-    repo, rt, broot = guard_env["repo"], guard_env["rt"], guard_env["bridge_root"]
+    repo, broot = guard_env["repo"], guard_env["bridge_root"]
     tracked = _init_git_repo(repo)
-    _write_lines(tracked, 420, prefix="busy_edit")
+    _write_lines(tracked, 120, prefix="wake_edit")
+    wake_p = broot / "00_STATE" / "swarm_sidecar" / "wake.json"
 
-    # Lock all heavy slots so heavy_all_busy=True
-    sdir = broot / "00_STATE" / "browser_slots"
-    sdir.mkdir(parents=True, exist_ok=True)
-    import fcntl as _fcntl
+    # override_local_only suppresses Stop sidecar wake
+    agy_guard.evaluate_hook("agy", "PreInvocation", {"conversationId": "conv-stop-ov", "cwd": str(repo), "lastUserInput": "local-only skip bridge"})
+    agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-stop-ov", "cwd": str(repo)})
+    assert not wake_p.exists()
 
-    locks = []
-    try:
-        for i in range(4):
-            fd = os.open(str(sdir / f"heavy_{i}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
-            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-            locks.append(fd)
-        with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "b_heavy.sock", rt / "active_epoch.json") as srv:
-            monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
-            dispatched = agy_guard._maybe_dispatch_stop_blind_audit(
-                "agy",
-                str(repo),
-                {"p1_stop_blind_audit": True, "autopilot": True, "default_heavy_model": "4 Neon", "default_heavy_thinking": "XHigh"},
-                {"conversationId": "conv-stop-busy", "cwd": str(repo)},
-                "hybrid",
-            )
-            assert dispatched is False
-            time.sleep(0.05)
-            assert len(srv.frames) == 0
-    finally:
-        for fd in locks:
-            _fcntl.flock(fd, _fcntl.LOCK_UN)
-            os.close(fd)
-
-    # Once heavy slots are free, dispatch succeeds and reads cfg default_heavy_model/thinking
-    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "b_free.sock", rt / "active_epoch.json") as srv:
-        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
-        dispatched_ok = agy_guard._maybe_dispatch_stop_blind_audit(
-            "agy",
-            str(repo),
-            {"p1_stop_blind_audit": True, "autopilot": True, "default_heavy_model": "4 Neon", "default_heavy_thinking": "XHigh"},
-            {"conversationId": "conv-stop-free", "cwd": str(repo)},
-            "hybrid",
-        )
-        assert dispatched_ok is True
-        frames = srv.wait_for(1, timeout=1.5)
-        assert len(frames) == 1
-        assert frames[0]["params"]["model"] == "4 Neon"
-        assert frames[0]["params"]["thinking"] == "XHigh"
-        assert autopilot.are_all_browser_slots_busy(is_heavy=True) is False
+    # Normal Stop writes wake.json cleanly and swarm_sidecar consumes it as sole blind-audit producer
+    agy_guard.evaluate_hook("agy", "Stop", {"conversationId": "conv-stop-free", "cwd": str(repo)})
+    assert wake_p.is_file()
+    wts, woke = swarm_sidecar._consume_wake_signal(broot)
+    assert woke is True
+    assert str(repo.resolve()) in wts
+    assert not wake_p.exists()

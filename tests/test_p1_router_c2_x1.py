@@ -261,11 +261,12 @@ def test_x1_adaptive_sync_budget_and_mcp_promotion(
         == 60.0
     )
 
-    # Wire check in mcp_server: blind-audit on 4 Neon XHigh uses 60s budget and returns promoted_to_async with chat_url
+    # Wire check in mcp_server: Wave 9 default promotes heavy 4 Neon XHigh immediately, while AGY_BRIDGE_ALLOW_LONG_SYNC=1 honors 60s adaptive sync budget
     monkeypatch.setenv("AGY_BRIDGE_ROOT", str(tmp_path / "broot"))
     monkeypatch.setenv("AGY_BRIDGE_MCP_SYNC_AUTO_PROMOTE", "1")
     monkeypatch.delenv("AGY_BRIDGE_MCP_SYNC_BUDGET_S", raising=False)
     monkeypatch.delenv("AGY_BRIDGE_SYNC_BUDGET_S", raising=False)
+    monkeypatch.delenv("AGY_BRIDGE_ALLOW_LONG_SYNC", raising=False)
 
     wait_calls: List[Dict[str, Any]] = []
 
@@ -279,6 +280,16 @@ def test_x1_adaptive_sync_budget_and_mcp_promotion(
             "chat_url": "https://gemini.google.com/app/abc123",
         }
 
+    with mock.patch.object(
+        autopilot, "spawn_background_job", return_value={"dispatched": True, "job_id": "bg-x1-0"}
+    ), mock.patch.object(autopilot, "wait_job", side_effect=_fake_wait):
+        txt_w9, err_w9 = mcp_server._handle_run_tool(
+            {"prompt": "Perform blind audit on router", "task_type": "blind-audit", "model": "4 Neon", "thinking": "XHigh"}
+        )
+    assert err_w9 is False and wait_calls == []
+    assert json.loads(txt_w9)["status"] == "running_async"
+
+    monkeypatch.setenv("AGY_BRIDGE_ALLOW_LONG_SYNC", "1")
     with mock.patch.object(
         autopilot, "spawn_background_job", return_value={"dispatched": True, "job_id": "bg-x1-1"}
     ), mock.patch.object(autopilot, "wait_job", side_effect=_fake_wait):

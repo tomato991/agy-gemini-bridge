@@ -531,7 +531,8 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
             "PostToolUse",
             {**conv, "toolCall": {"id": "h1", "name": "read_file", "args": {"Path": str(f1)}}},
         )
-        self.assertIn("injectSteps", post1)
+        self.assertEqual(post1, {})
+        self.assertTrue(self._load_state("agy", "conv-hybrid").get("carryover_nudge_msg"))
         pre2 = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
@@ -552,16 +553,15 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
             ),
             {"decision": "allow"},
         )
-        self.assertEqual(
-            agy_guard.evaluate_hook(
-                "agy",
-                "PreToolUse",
-                {**conv, "toolCall": {"id": "b0", "name": "run_command", "args": {"CommandLine": "git diff main"}}},
-            ),
-            {"decision": "allow"},
+        b_pre = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {**conv, "toolCall": {"id": "b0", "name": "run_command", "args": {"CommandLine": "git diff main"}}},
         )
+        self.assertEqual(b_pre.get("decision"), "allow")
+        self.assertIn("--b64-cmd", b_pre.get("overwrite", {}).get("CommandLine", ""))
 
-        # 40 KiB search output -> 1.0x (>8 KiB SEARCH_TOOLS) crosses 30 KiB soft limit immediately -> soft_nudge
+        # 40 KiB search output -> 1.0x (>8 KiB SEARCH_TOOLS) crosses 30 KiB soft limit immediately -> overwriteResult
         big_out = "x" * (40 * 1024)
         res1 = agy_guard.evaluate_hook(
             "agy",
@@ -572,7 +572,7 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
                 "tool_response": {"output": big_out},
             },
         )
-        self.assertIn("injectSteps", res1)
+        self.assertIn("overwriteResult", res1)
         # Duplicate tool_id must not double-count
         agy_guard.evaluate_hook(
             "agy",
@@ -594,8 +594,8 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
                 "tool_response": {"output": big_out},
             },
         )
-        self.assertEqual(res2, {})
-        self.assertEqual(self._load_state("agy", "conv-search-budget")["cum_read_bytes"], 60 * 1024)
+        self.assertIn("overwriteResult", res2)
+        self.assertEqual(self._load_state("agy", "conv-search-budget")["cum_read_bytes"], 80 * 1024)
 
     def test_existing_attached_bg_dispatch_and_engineering_model_config(self) -> None:
         cfg_dir = self.home_dir / ".config" / "agy-gemini-bridge"

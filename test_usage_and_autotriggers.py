@@ -182,7 +182,7 @@ class EverydayAndHeavyAutoTriggerMatrixTests(unittest.TestCase):
                 {"conversationId": f"rp-270-{idx}", "cwd": str(self.work_dir), "lastUserInput": p},
             )
             msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn('bridge_run(project=".", files=[...], model="4 Neon", thinking="XHigh")', msg)
+            self.assertIn('bridge_run(project=".", files=[...], model="4 Neon", thinking="XHigh", background=True)', msg)
             self.assertIn("reuses attached Chrome when invoked; no warm pool", msg)
             self.assertNotIn("fast warm pool", msg)
 
