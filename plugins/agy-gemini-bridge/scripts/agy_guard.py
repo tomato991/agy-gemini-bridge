@@ -164,8 +164,11 @@ _REGEX_SPECS = (
     ("_REL_FILE_RE", r"(?<![A-Za-z0-9_./:-])(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte)(?![A-Za-z0-9_.-])", 0),
     ("_ABS_FILE_RE", r"(?<![A-Za-z0-9_./:-])/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte)(?![A-Za-z0-9_.-])", 0),
     ("_DIR_CAND_RE", r"(?<![A-Za-z0-9_./:-])(?:\./|/)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+/?(?![A-Za-z0-9_.-])", 0),
-    ("_M1_SWARM_ROLE_RE", r"^(?:planner|forensic|audit|thinker|design|review|explorer|researcher|analyzer|scout|investigator)(?:[-_]|$)", re.I),
-    ("_M1_WRITE_EXEC_RE", r"(?:\[local-exec\]|\b(?:edit|patch|implement|modify|fix|write|refactor|pytest|unittest|commit|cmake|cargo|npm\s+test|make)\b|\u4fee\u6539|\u7f16\u8f91|\u7f16\u5199|\u63d0\u4ea4|\u91cd\u6784\u5b9e\u73b0)", re.I),
+    ("_M1_SWARM_ROLE_RE", r"^(?:planner|forensic|audit(?:or)?|thinker|design|review|explorer|researcher|analyzer|scout|investigator|reader)(?:[-_]|$)", re.I),
+    ("_M1_WRITE_EXEC_RE", r"(?:\[local-exec\]|\b(?:edit|patch|implement|modify|fix|write|refactor|apply|create|delete|remove|rename|build|compile|deploy|deliver|pytest|unittest|commit|cmake|cargo|npm\s+test|make|run_command)\b|\u4fee\u6539|\u7f16\u8f91|\u7f16\u5199|\u63d0\u4ea4|\u91cd\u6784\u5b9e\u73b0)", re.I),
+    ("_M1_EXPLICIT_READONLY_RE", r"(?:\b(?:read[-_\s]?only|do\s+not\s+(?:edit|modify)|don't\s+(?:edit|modify)|no\s+(?:edits|code\s+changes)|report[-_\s]?only|without\s+(?:editing|modifying))\b)", re.I),
+    ("_M1_NEGATED_WRITE_RE", r"(?:\b(?:do\s+not|don't|never|without|no)\s+(?:edit|modify|patch|write|change|touch)(?:ing|s)?\b)", re.I),
+    ("_M1_GENERIC_READONLY_BRIEF_RE", r"(?:\b(?:blind\s*audit|blind\s*review|explore|investigat\w+|codebase|architecture\s+(?:audit|review|map)|root\s+cause|summari[sz]e|survey|trace\s+(?:the|all)|read\s+(?:and|through|all))\b)", re.I),
     ("_M1_SUBAGENT_EXEC_RE", r"(?:\[local-exec\]|\b(?:pytest|git\s+bisect|ps\s+aux|systemctl|sqlite3|run_command)\b|(?:^|\s)ss\s+-)", re.I),
     ("_LOG_FAILURE_RE", r"(?:Traceback\s*\(most\s+recent\s+call\s+last\):|\bFAILED\b|AssertionError|ERROR:|error\[E|exit code|non-zero|Segmentation fault|Exception:)", 0),
     ("_CMD_CRASH_RE", r"(?:exited with code -?[1-9]\d*|exit code[: ]+-?[1-9]\d*|Traceback \(most recent call last\):|^FAILED\s+)", re.M),
@@ -288,6 +291,10 @@ def _load_guard_config_options():
     cfg["p1_log_compress_enabled"] = bool(raw.get("p1_log_compress_enabled", True))
     cfg["p1_log_compress_precompact"] = bool(raw.get("p1_log_compress_precompact", True))
     cfg["cmd_auto_compact"] = bool(raw.get("cmd_auto_compact", True))
+    if "m2_inline_max_chars" not in raw or raw.get("m2_inline_max_chars") is None:
+        cfg["m2_inline_max_chars"] = 10000
+    else:
+        cfg["m2_inline_max_chars"] = max(360, min(10500, _to_int(raw.get("m2_inline_max_chars")) or 10000))
     for k, dv in (("default_everyday_model", "4 Neon"), ("default_everyday_thinking", "XHigh"), ("default_heavy_model", "4 Neon"), ("default_heavy_thinking", "XHigh")):
         if not raw.get(k):
             cfg[k] = dv
@@ -1519,13 +1526,13 @@ def _safe_digest_rel_path(v):
         return s
     return None
 
-def _extract_digest_summary_text(fp):
+def _extract_digest_summary_text(fp, max_chars=2400):
     if not os.path.isfile(fp):
         return ""
     with contextlib.suppress(OSError), open(fp, "rb") as fh:
-        txt = fh.read(4096).decode("utf-8", errors="replace")
+        txt = fh.read(16384).decode("utf-8", errors="replace")
     lines = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith("# Result:")]
-    summary = " ".join(lines)[:220].strip()
+    summary = " ".join(lines)[:max_chars].strip()
     return _sanitize_text(summary) if summary else ""
 
 def _entry_sha_matches(b_root_real, dp_rel, rec_sha, rel_path, cand_key, want_sha):
@@ -2366,12 +2373,17 @@ def _match_m1_readonly_role(tname, args):
         wname = _s(args.get("name")).lower()
         if wname in ("monitor", "narrator") or wname.endswith(("-monitor", "-narrator", "_monitor", "_narrator")):
             return None, "", ""
-        if not _M1_SWARM_ROLE_RE.match(wname) or _s(args.get("workspace")).lower() in ("share", "branch"):
+        if _s(args.get("workspace")).lower() in ("share", "branch"):
             return None, "", ""
         brief = _s(args.get("brief"))
-        if _M1_WRITE_EXEC_RE.search(brief):
+        brief_pos = _M1_NEGATED_WRITE_RE.sub(" ", brief)
+        if _M1_WRITE_EXEC_RE.search(brief_pos):
             return None, "", ""
-        return f"swarm:{wname}", brief, wname
+        is_named_ro = bool(_M1_SWARM_ROLE_RE.match(wname))
+        is_brief_ro = bool(_M1_EXPLICIT_READONLY_RE.search(brief)) or (len(brief) >= 50 and bool(_M1_GENERIC_READONLY_BRIEF_RE.search(brief)))
+        if not (is_named_ro or is_brief_ro):
+            return None, "", ""
+        return f"swarm:{wname or 'worker'}", brief, (wname or "worker")
     if tname == "invoke_subagent":
         if _s(args.get("TypeName") or args.get("typeName") or args.get("type_name")).lower() != "research":
             return None, "", ""
@@ -2566,6 +2578,124 @@ def _read_digest_ref_meta(b_root, dp_rel, rel_path, file_sha):
                     break
     return dkey, tid
 
+def _build_rich_tier0_ast_digest(real_fp, rel_label, sha, proj_root, tier0_map):
+    sym_parts, doc_line = [], ""
+    if real_fp.endswith(".py"):
+        with contextlib.suppress(Exception):
+            import ast as _ast
+            src = open(real_fp, "r", encoding="utf-8", errors="replace").read()
+            tree = _ast.parse(src, filename=rel_label)
+            if (doc := _ast.get_docstring(tree)):
+                doc_line = doc.splitlines()[0].strip()[:140]
+            for node in getattr(tree, "body", ()):
+                if isinstance(node, _ast.ClassDef):
+                    end_l = int(getattr(node, "end_lineno", node.lineno) or node.lineno)
+                    sym_parts.append(f"class {node.name}:L{node.lineno}-L{end_l}")
+                    for sub in node.body:
+                        if isinstance(sub, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                            s_end = int(getattr(sub, "end_lineno", sub.lineno) or sub.lineno)
+                            sym_parts.append(f"{node.name}.{sub.name}:L{sub.lineno}-L{s_end}")
+                elif isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                    end_l = int(getattr(node, "end_lineno", node.lineno) or node.lineno)
+                    sym_parts.append(f"def {node.name}:L{node.lineno}-L{end_l}")
+    hunk_parts = []
+    if proj_root and os.path.isdir(proj_root):
+        gp = _run_git_bounded(proj_root, ["diff", "-U0", "--", rel_label], timeout=0.25)
+        if gp is not None and gp.returncode == 0 and gp.stdout:
+            for ln in gp.stdout.splitlines():
+                if ln.startswith("@@ "):
+                    hunk_parts.append(ln.split("@@", 2)[1].strip())
+                    if len(hunk_parts) >= 6:
+                        break
+    lines = [f"# Result: {rel_label}", f"sha256: {sha}"]
+    if doc_line:
+        lines.append(f"Purpose: {_sanitize_text(doc_line)}")
+    if sym_parts:
+        lines.append("Symbols: " + ", ".join(sym_parts[:28]))
+    else:
+        lines.append(f"Symbols: {tier0_map}")
+    if hunk_parts:
+        lines.append("Dirty hunks: " + "; ".join(hunk_parts))
+    return "\n".join(lines)
+
+def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat, synth_deadline):
+    dkey = _compute_digest_key_local(rel, sha)
+    dp_rel = f"04_SNAPSHOTS/digests/{dkey[:16]}.md"
+    rich_body = _build_rich_tier0_ast_digest(real_fp, rel, sha, proj_root, tier0_map)
+    used_4b, loc_md, eff_model = False, None, _read_local_llm_model_from_cache(cfg)
+    t_syn = time.monotonic()
+    rem = synth_deadline - t_syn
+    if rem >= 0.25 and _read_local_llm_health_cached_fast(cfg):
+        raw_txt = ""
+        with contextlib.suppress(OSError):
+            with open(real_fp, "r", encoding="utf-8", errors="replace") as fh:
+                raw_txt = fh.read(24576)
+        if raw_txt.strip():
+            lu = (_s(cfg.get("local_llm_url")) or "http://127.0.0.1:11435/v1/chat/completions").rstrip("/")
+            with contextlib.suppress(Exception):
+                import pool_router as _pr  # type: ignore
+                loc_md = _pr.generate_local_4b_digest(rel, raw_txt, endpoint=lu, timeout_s=min(2.5, rem), cfg=cfg)
+                if loc_md:
+                    used_4b = True
+    full_md = f"{rich_body}\nSummary: {_sanitize_text(str(loc_md).strip())[:1600]}" if loc_md else rich_body
+    tid = f"csyn_{dkey[:12]}_{int(time.time() * 1000)}"
+    meta = {"key": dkey, "task_id": tid, "tier": ("tier1_4b_sync" if used_4b else "tier0_ast_sync"), "channel": ("local-llm" if used_4b else "tier0-ast"), "source": "coord_sync_digest", "files": [rel], "file_hashes": {rel: sha}, "sha256": sha, "schema_ver": "v1"}
+    wrote = False
+    with contextlib.suppress(Exception):
+        import pool_router as _pr  # type: ignore
+        if _pr.write_file_digest(dkey, full_md, meta=meta, root=b_root):
+            wrote = True
+            if rcid:
+                _pr.update_swarm_digest_index(rcid, [rel], dp_rel, root=b_root, file_hashes={rel: sha})
+    if not wrote:
+        ddir = _j(str(b_root), "04_SNAPSHOTS", "digests")
+        _ensure_secure_dir(ddir)
+        _atomic_write_bytes(_j(ddir, f"{dkey[:16]}.md"), full_md.encode("utf-8"), mode=0o600, fsync=False)
+        _atomic_write_json(_j(ddir, f"{dkey[:16]}.meta.json"), {"created_at": time.time(), **meta}, mode=0o600, indent=None, fsync=False)
+    agy_sid = _resolve_agy_session_id_guard(payload) or _s(rcid) or _resolve_job_session_hash(plat, payload) or "default"
+    dedup_key = f"csyn:{agy_sid}:{sha}"
+    should_emit = _with_session_state(plat, payload, lambda st: ((False, False) if dedup_key in st["seen_tool_ids"] else (_seen_add(st, dedup_key) or True, True)))
+    if should_emit:
+        with contextlib.suppress(Exception):
+            import analytics as _analytics
+            _analytics.record_event(
+                b_root,
+                event_type="collect",
+                task_id=tid,
+                task_type="digest",
+                repo_name=os.path.basename(proj_root) if proj_root else "",
+                channel=("local-llm" if used_4b else "tier0-ast"),
+                web_model=(eff_model if used_4b else "tier0-ast"),
+                thinking_level="Low",
+                raw_input_bytes=fsz,
+                raw_input_tokens_est=max(1, fsz // 4),
+                condensed_result_bytes=len(full_md.encode("utf-8", errors="ignore")),
+                condensed_result_tokens_est=max(1, len(full_md) // 4),
+                latency_s=max(0.0, time.monotonic() - t_syn),
+                status="ok",
+                pool=("local-llm" if used_4b else "tier0-ast"),
+                source="coord_sync_digest",
+                consumed_by_agy=True,
+                consumed_ts_utc=_utc_now_iso(),
+                agy_session_id=agy_sid,
+                artifact_content_sha256=sha,
+                digest_key=dkey,
+            )
+    summary = _extract_digest_summary_text(_j(str(b_root), dp_rel), max_chars=2400)
+    return dp_rel, summary, dkey, tid, used_4b
+
+def _write_worker_context_packet(b_root, selected, cand_items):
+    pkt_seed = json.dumps([[x[0], x[3]] for x in selected], separators=(",", ":"))
+    pkt_sha = hashlib.sha256(pkt_seed.encode("utf-8")).hexdigest()[:16]
+    pkt_rel = f"04_SNAPSHOTS/worker_packets/{pkt_sha}.md"
+    pkt_dir = _j(str(b_root), "04_SNAPSHOTS", "worker_packets")
+    _ensure_secure_dir(pkt_dir)
+    lines = ["# Coordinator Zero-Read Context Packet", "Rule: Do not full-read files covered in this packet; only slice <=120L around edit anchors.", ""]
+    for item in cand_items:
+        lines.append(item[2])
+    _atomic_write_bytes(_j(pkt_dir, f"{pkt_sha}.md"), ("\n".join(lines) + "\n").encode("utf-8"), mode=0o600, fsync=False)
+    return pkt_rel
+
 def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm"):
     if tool_name == "invoke_subagent":
         text = args.get("Prompt") if isinstance(args.get("Prompt"), str) else args.get("prompt")
@@ -2622,27 +2752,45 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
         selected = (ge_250 if ge_250 else (ge_150 if len(ge_150) >= 2 else (scanned if (len(scanned) >= 2 or total_bytes >= 16384) else [])))[:5]
         if selected:
             cand_items, missed = [], []
-            for rel, _fp, _lc, sha, tier0_map, fsz, proj_root in selected:
+            synth_deadline = t0 + 4.5
+            for rel, real_fp, lc, sha, tier0_map, fsz, proj_root in selected:
                 dp_rel, summary = _read_cached_digest_summary(b_root, rel, sha, root_cid=rcid)
                 if dp_rel and summary:
                     dk_i, tid_i = _read_digest_ref_meta(b_root, dp_rel, rel, sha)
                     cand_items.append((rel, True, f"- {tier0_map} [{dp_rel}] | Digest: {summary}", dp_rel, dk_i, _s(sha), tid_i))
+                elif lc > 250 and time.monotonic() < synth_deadline:
+                    s_dp, s_sum, s_dk, s_tid, used_4b = _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat, synth_deadline)
+                    if s_dp and s_sum:
+                        cand_items.append((rel, True, f"- {tier0_map} [{s_dp}] | Digest: {s_sum}", s_dp, s_dk, _s(sha), s_tid))
+                    else:
+                        cand_items.append((rel, False, f"- {tier0_map}", "", "", "", ""))
+                    if not used_4b:
+                        missed.append((rel, sha, fsz, proj_root))
                 else:
                     cand_items.append((rel, False, f"- {tier0_map}", "", "", "", ""))
                     missed.append((rel, sha, fsz, proj_root))
+            pkt_rel = _write_worker_context_packet(b_root, selected, cand_items) if len(selected) >= 3 else ""
+            pkt_line = f"\nPacket: {pkt_rel} | Do not full-read files covered in this packet; only slice <=120L around edit anchors." if pkt_rel else ""
+            shell_line = '\nShell: PYTEST_ADDOPTS="-q --tb=short --maxfail=5 --no-header" | agy-exec -- <cmd>' if tool_name == "swarm" else ""
             hdr = '\n\n[agy-bridge-worker] VERIFIED FILE MAP — read cached Digest [path] below FIRST or offload multi-file/deep reads via warm CLI (`agy-bridge digest <files>` / `agy-bridge ask -f <files> "<q>"`) before <=150L slices.\n'
-            max_ch = max(360, min(3200, int(cfg.get("m2_inline_max_chars") or 1800)))
+            max_ch = max(360, min(10500, int(cfg.get("m2_inline_max_chars") or 10000)))
+            res_tail = (len(pkt_line) + len(shell_line)) if max_ch >= 1200 else 0
+            body_cap = max(len(hdr) + 80, max_ch - res_tail)
             body_lines, cur_len, included = [], len(hdr), []
             for item in cand_items:
                 ent = item[2]
-                if cur_len + len(ent) + 1 <= max_ch:
+                if cur_len + len(ent) + 1 <= body_cap:
                     body_lines.append(ent)
                     included.append(item)
                     cur_len += len(ent) + 1
             if not body_lines and cand_items:
-                body_lines.append(trim_text_at_line_boundary(cand_items[0][2], max(80, max_ch - len(hdr))))
+                body_lines.append(trim_text_at_line_boundary(cand_items[0][2], max(80, body_cap - len(hdr))))
                 included.append(cand_items[0])
             footer = hdr + "\n".join(body_lines)
+            if pkt_line and len(footer) + len(pkt_line) <= max_ch:
+                footer += pkt_line
+            if shell_line and len(footer) + len(shell_line) <= max_ch:
+                footer += shell_line
             if len(footer) > max_ch:
                 footer = footer[:max_ch]
             cached_refs, d_keys, c_shas, d_tids, cached_n, tier0_n = [], [], [], [], 0, 0
