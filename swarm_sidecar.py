@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import log_compactor
 from _bridge_util import (
@@ -146,7 +146,8 @@ _SRC_PRIORITY_EXTS = frozenset(
     ".py .ts .tsx .js .jsx .mjs .cjs .go .rs .cpp .cc .cxx .c .h .hpp .java .kt .swift .sh .sql".split()
 )
 _SKIP_DIGEST_DIR_SEGS = ("/benchmarks/baselines/", "/schemas/")
-_SHA_INDEX_BACKFILLED = False
+_SKIP_LOCK_FILES = frozenset({"package-lock.json", "pnpm-lock.yaml", "shrinkwrap.yaml"})
+_SHA_INDEX_BACKFILLED_ROOTS: Set[str] = set()
 _DOC_EXTS = frozenset(".md .rst .txt".split())
 _CFG_EXTS = frozenset(".toml .yaml .yml .json .ini .cfg".split())
 _SECRET_BASENAME_RE = re.compile(
@@ -443,7 +444,8 @@ def evaluate_governor(
     non_sidecar_slots = max(0, busy_slots - sidecar_web_active)
     p0_active = max(p0_bg_web, non_sidecar_slots)
 
-    fast_idle = (p0_active == 0) and (free_slots >= 6)
+    avail_for_sidecar = max(0, max_slots - p0_active)
+    fast_idle = (p0_active == 0) and (avail_for_sidecar >= 6)
     p1_pace = max(P_IDLE_WEB_MIN_PACE_S if fast_idle else P1_WEB_MIN_PACE_S, pace_base * 5.0)
     p2_pace = max(P_IDLE_WEB_MIN_PACE_S if fast_idle else P2_WEB_MIN_PACE_S, pace_base * 2.0)
     next_p1_in_s = 0.0 if last_p1 is None else round(max(0.0, p1_pace - max(0.0, eff_now - last_p1)), 3)
@@ -453,11 +455,11 @@ def evaluate_governor(
     next_p2_in_s = 0.0 if last_p2 is None else round(max(0.0, p2_pace - max(0.0, eff_now - last_p2)), 3)
 
     cfg_cap = _opt_int(eff_cfg.get("sidecar_max_concurrency"))
-    if p0_active == 0 and max_slots >= 6:
+    if p0_active == 0 and avail_for_sidecar >= 8:
         if cfg_cap is not None and cfg_cap >= 1:
             sidecar_cap = min(max(1, max_slots - 1), cfg_cap)
         else:
-            sidecar_cap = min(4, max(2, free_slots - 4))
+            sidecar_cap = min(4, max(2, avail_for_sidecar - 4))
     else:
         base_cap = min(2, max(1, max_tabs - 1))
         sidecar_cap = min(base_cap, cfg_cap) if (cfg_cap is not None and cfg_cap >= 1) else base_cap
@@ -1897,7 +1899,7 @@ def _eval_digest_candidate(
         return None
     p = Path(raw_path)
     base_l = p.name.lower()
-    if base_l == "package-lock.json" or base_l.endswith(".lock"):
+    if base_l in _SKIP_LOCK_FILES or base_l.endswith(".lock"):
         return None
     if not p.is_file() or p.suffix.lower() not in _CODE_EXTS:
         return None
@@ -2297,14 +2299,14 @@ def _format_prio_tag(raw_prio: Any) -> str:
 
 
 def _maybe_backfill_digest_sha_index(b_root: Path) -> None:
-    global _SHA_INDEX_BACKFILLED
-    if _SHA_INDEX_BACKFILLED:
+    root_key = str(b_root.resolve())
+    if root_key in _SHA_INDEX_BACKFILLED_ROOTS:
         return
     pr = _try_mod("pool_router")
     if pr is not None and hasattr(pr, "backfill_digest_sha_index"):
         with contextlib.suppress(Exception):
             pr.backfill_digest_sha_index(b_root)
-    _SHA_INDEX_BACKFILLED = True
+            _SHA_INDEX_BACKFILLED_ROOTS.add(root_key)
 
 
 def _run_once_unlocked(
