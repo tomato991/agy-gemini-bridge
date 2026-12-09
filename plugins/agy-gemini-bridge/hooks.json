@@ -31,12 +31,32 @@
           {
             "type": "command",
             "command": "python3 ./scripts/agy_guard.py --platform agy --event PreToolUse",
-            "timeout": 3
+            "timeout": 8
           }
         ]
       },
       {
         "matcher": "search_web",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/agy_guard.py --platform agy --event PreToolUse",
+            "timeout": 3
+          }
+        ]
+      },
+      {
+        "matcher": "mcp_agy-gemini-bridge_bridge_run|mcp_agy-gemini-bridge_bridge_jobs",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/agy_guard.py --platform agy --event PreToolUse",
+            "timeout": 3
+          }
+        ]
+      },
+      {
+        "matcher": "run_command",
         "hooks": [
           {
             "type": "command",
