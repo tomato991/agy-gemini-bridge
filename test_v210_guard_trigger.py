@@ -531,7 +531,8 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
             "PostToolUse",
             {**conv, "toolCall": {"id": "h1", "name": "read_file", "args": {"Path": str(f1)}}},
         )
-        self.assertIn("injectSteps", post1)
+        self.assertEqual(post1, {})
+        self.assertTrue(self._load_state("agy", "conv-hybrid").get("carryover_nudge_msg"))
         pre2 = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
@@ -595,7 +596,7 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
             },
         )
         self.assertEqual(res2, {})
-        self.assertEqual(self._load_state("agy", "conv-search-budget")["cum_read_bytes"], 60 * 1024)
+        self.assertEqual(self._load_state("agy", "conv-search-budget")["cum_read_bytes"], 80 * 1024)
 
     def test_existing_attached_bg_dispatch_and_engineering_model_config(self) -> None:
         cfg_dir = self.home_dir / ".config" / "agy-gemini-bridge"

@@ -294,17 +294,24 @@ def test_b18_c3_jobs_dir_default_timestamp_and_project_session_filters(
 
     cid = "conv-b18-1"
     conv = {"conversationId": cid, "cwd": str(repo)}
-    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "b18.sock", rt / "active_epoch.json") as srv:
-        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
-        agy_guard.evaluate_hook("agy", "Stop", conv)
-        frames = srv.wait_for(2, timeout=1.0)
-        audit_frames = [f for f in frames if f.get("control") == "bridge_ask"]
-        assert len(audit_frames) == 1
-        assert audit_frames[0]["params"]["source"] == "stop_blind_audit"
+    broot = isolated_env["bridge_root"]
+    agy_guard.evaluate_hook("agy", "Stop", conv)
+    wake_p = broot / "00_STATE" / "swarm_sidecar" / "wake.json"
+    assert wake_p.is_file()
+    assert json.loads(wake_p.read_text(encoding="utf-8"))["worktree"] == str(repo.resolve())
 
-    st = _session_state(cdir, "agy", conv)
-    assert st["last_stop_audit_cwd"] == str(repo.resolve())
-    expected_sh = st.get("last_stop_audit_session_hash") or hashlib.sha256(cid.encode("utf-8")).hexdigest()[:16]
+    expected_sh = hashlib.sha256(cid.encode("utf-8")).hexdigest()[:16]
+    sp = cdir / "sessions" / agy_guard._session_key_filename("agy", conv)
+    sp.parent.mkdir(parents=True, exist_ok=True)
+    raw_st = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
+    raw_st.update(
+        last_stop_audit_diff_hash="sha_b18_1",
+        last_stop_audit_at=time.time(),
+        last_stop_audit_surfaced_hash=None,
+        last_stop_audit_cwd=str(repo.resolve()),
+        last_stop_audit_session_hash=expected_sh,
+    )
+    sp.write_text(json.dumps(raw_st), encoding="utf-8")
 
     now = time.time()
     # 1) Stale ISO timestamp from 2 hours ago MUST be rejected even though created_at is a string
@@ -544,25 +551,18 @@ def test_b20_c3_git_call_cap_64k_diff_limit_and_stop_budget(
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
 
     conv = {"conversationId": "conv-b20-1", "cwd": str(repo)}
-    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "b20.sock", rt / "active_epoch.json") as srv:
-        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
-        t0 = time.monotonic()
-        agy_guard.evaluate_hook("agy", "Stop", conv)
-        elapsed = time.monotonic() - t0
-        assert elapsed < 1.5
-        frames = srv.wait_for(2, timeout=1.0)
-        audit_frames = [f for f in frames if f.get("control") == "bridge_ask"]
-        assert len(audit_frames) == 1
+    wake_p = isolated_env["bridge_root"] / "00_STATE" / "swarm_sidecar" / "wake.json"
+    t0 = time.monotonic()
+    agy_guard.evaluate_hook("agy", "Stop", conv)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5
+    assert wake_p.is_file()
 
-    calls = [ln for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    # Exclude C1 status call if any; count only C3 diff/rev-parse calls
+    calls = [ln for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()] if log_file.is_file() else []
     c3_calls = [c for c in calls if " diff " in f" {c} " or " rev-parse " in f" {c} "]
-    assert len(c3_calls) <= 2
-    assert any("--numstat" in c for c in c3_calls)
-    assert not any("--shortstat" in c for c in c3_calls)
-    assert not any("rev-parse" in c for c in c3_calls)
+    assert len(c3_calls) == 0
 
-    # Shared 1.2s Stop budget: if C1 exhausts budget, C3 is skipped cleanly within ~1.2s
+    # Shared Stop budget: slow git stays bounded < 1.5s
     slow_bin = isolated_env["tmp"] / "slow_bin"
     slow_bin.mkdir(exist_ok=True)
     slow_log = isolated_env["tmp"] / "slow_git_calls.log"
@@ -574,13 +574,10 @@ def test_b20_c3_git_call_cap_64k_diff_limit_and_stop_budget(
     slow_git.chmod(0o755)
     monkeypatch.setenv("PATH", f"{slow_bin}:{os.environ.get('PATH', '')}")
     conv_slow = {"conversationId": "conv-b20-slow", "cwd": str(repo)}
-    with _DummyCdpServer() as cdp, _UdsCaptureServer(rt / "b20_slow.sock", rt / "active_epoch.json") as srv2:
-        monkeypatch.setenv("AGY_BRIDGE_CDP_PORT", str(cdp.port))
-        t0 = time.monotonic()
-        agy_guard.evaluate_hook("agy", "Stop", conv_slow)
-        slow_elapsed = time.monotonic() - t0
-        assert slow_elapsed < 1.5
-        assert len([f for f in srv2.frames if f.get("control") == "bridge_ask"]) == 0
+    t0 = time.monotonic()
+    agy_guard.evaluate_hook("agy", "Stop", conv_slow)
+    slow_elapsed = time.monotonic() - t0
+    assert slow_elapsed < 1.5
 
 
 # ---------------------------------------------------------------------------

@@ -513,18 +513,17 @@ def test_d1_keep_decision_id_and_dedup_post_nudge_and_drift_hint(guard_env: Dict
     nudge_msg = pre_res["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "(decision_id=" in nudge_msg
 
-    # 2) PostToolUse advisory_hard nudges deduplicate within same episode
+    # 2) Advisory carryover nudges set budget_soft_nudged & deliver via PreInvocation (PostToolUse returns {})
     files = [_write_py(repo / f"d1_{i}.py", 320) for i in range(4)]
     conv = {"conversationId": "d1-post", "cwd": str(repo)}
-    emitted_posts: List[Dict[str, Any]] = []
     for idx, fp in enumerate(files):
         tid = f"d1-t{idx}"
         agy_guard.evaluate_hook("agy", "PreToolUse", {**conv, "toolCall": {"id": tid, "name": "read_file", "args": {"Path": str(fp)}}})
         post = agy_guard.evaluate_hook("agy", "PostToolUse", {**conv, "toolCall": {"id": tid, "name": "read_file", "args": {"Path": str(fp)}}})
-        if post:
-            emitted_posts.append(post)
-    # File 0 -> soft_budget (1st), File 1 -> advisory_hard (2nd), Files 2..3 -> deduplicated!
-    assert len(emitted_posts) == 2
+        assert post == {}
+    pre_carry = agy_guard.evaluate_hook("agy", "PreInvocation", {**conv, "lastUserInput": "status"})
+    assert "injectSteps" in pre_carry
+    assert "(decision_id=" in pre_carry["injectSteps"][0]["systemMessage"]["systemMessage"]
 
     # 3) REMINDER_DRIFT_HINT emits once on turn 7 in episode 1, suppressed on turn 13 in same episode
     conv_d = {"conversationId": "d1-drift", "cwd": str(repo)}

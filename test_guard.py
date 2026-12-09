@@ -1480,7 +1480,7 @@ class TestGuardV240Upgrades(GuardBaseTestCase):
         files = [_write_lines_file(self.work_dir / f"adv_{i}.py", 320) for i in range(2)]
         conv = {"conversationId": "conv-adv", "cwd": str(self.work_dir)}
 
-        # File #1: PreToolUse allows, PostToolUse delivers soft advisory nudge (len(lf) == eff_lim - 1)
+        # File #1: PreToolUse allows and queues carryover_nudge_msg (AGY PostToolUse strips injectSteps)
         self.assertEqual(
             agy_guard.evaluate_hook(
                 "agy",
@@ -1494,7 +1494,7 @@ class TestGuardV240Upgrades(GuardBaseTestCase):
             "PostToolUse",
             {**conv, "toolCall": {"id": "t1", "name": "read_file", "args": {"Path": str(files[0])}}},
         )
-        self.assertIn("injectSteps", post1)
+        self.assertEqual(post1, {})
 
         # File #2: advisory logs would_deny + still allows by default, carryover queued
         pre2 = agy_guard.evaluate_hook(
@@ -1848,9 +1848,9 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
             )
             self.assertEqual(res, {"decision": "allow"}, f"Unexpected block on repeat #{idx + 1} of same file")
 
-        # 2) Under repo_planning episode, 2 substantial docs (700 lines each) trip on doc #2
-        doc1 = _write_lines_file(self.work_dir / "roadmap.md", 700)
-        doc2 = _write_lines_file(self.work_dir / "schedule_matrix.md", 700)
+        # 2) Under repo_planning episode (tightened 600-line limit), 2 substantial docs (450 lines each) trip on doc #2
+        doc1 = _write_lines_file(self.work_dir / "roadmap.md", 450)
+        doc2 = _write_lines_file(self.work_dir / "schedule_matrix.md", 450)
         conv_rp = {"conversationId": "conv-repo-plan", "cwd": str(self.work_dir)}
         pre_res = agy_guard.evaluate_hook(
             "agy",
@@ -1916,6 +1916,18 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
             "deny",
         )
 
+        # 3) silent_heavy tightens effective CUM_LINES_HARD_LIMIT from 900 -> 600 in hybrid/enforce mode
+        conv_hv = {"conversationId": "conv-silent-heavy-600", "cwd": str(self.work_dir)}
+        agy_guard.evaluate_hook(
+            "agy",
+            "PreInvocation",
+            {**conv_hv, "lastUserInput": "Perform a comprehensive architecture audit across this codebase"},
+        )
+        med_hv = [_write_lines_file(self.work_dir / f"hv_med_{i}.py", 250) for i in range(3)]
+        self.assertEqual(agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_hv, "toolCall": {"id": "hv-0", "name": "read_file", "args": {"Path": str(med_hv[0])}}}), {"decision": "allow"})
+        self.assertEqual(agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_hv, "toolCall": {"id": "hv-1", "name": "read_file", "args": {"Path": str(med_hv[1])}}}), {"decision": "allow"})
+        self.assertEqual(agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_hv, "toolCall": {"id": "hv-2", "name": "read_file", "args": {"Path": str(med_hv[2])}}}).get("decision"), "deny")
+
     def test_rules_agents_md_v270_english_hygiene(self) -> None:
         rules_text = (PLUGIN_DIR / "rules" / "AGENTS.md").read_text(encoding="utf-8")
         self.assertTrue(any(v in rules_text for v in ("v3.0.0", "v3.1.0", "v3.2.0")))
@@ -1927,16 +1939,11 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
 
     def test_trigger_engine_20_layer0_weak_strong_structural_open_consult_and_session_ctx(self) -> None:
         # 1) CLAUSE_SPLIT_RE keeps "直接" intact & LOCAL_GIT_ONLY_RE zeros pure git merge clauses
-        unit_git = agy_guard._score_prompt_unit(
-            "直接合并进入main分支",
-            everyday_enabled=True,
-            allow_light_penalty=True,
-        )
-        self.assertEqual(unit_git[:2], (0, ["local_git_clause"]))
         c_git_only = agy_guard.classify_prompt_intent("直接合并进入main分支")
         self.assertFalse(c_git_only["would_nudge"])
         self.assertEqual(c_git_only["score"], 0)
         self.assertEqual(c_git_only["tier"], "none")
+        self.assertIn("trivial_local", c_git_only["signals"])
 
         c_git_plus_doc = agy_guard.classify_prompt_intent("合并进入main分支，记得更新roadmap文档")
         self.assertTrue(c_git_plus_doc["would_nudge"])
