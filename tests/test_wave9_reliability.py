@@ -12,6 +12,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List
@@ -877,3 +878,58 @@ def test_w9_worker_crash_retry_auth_no_retry_and_sigterm_trap(
     rec_can = autopilot.get_job("bg-cancel-race-1")
     assert rec_can is not None
     assert rec_can["status"] == "cancelled"
+
+
+def test_w9_concurrent_respawn_dead_worker_once_spawns_single_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two concurrent callers must claim retry_count 0->1 at most once (spawns == 1)."""
+    broot = _isolated_env(tmp_path, monkeypatch)
+    jpath = autopilot._job_file_path("bg-concurrent-respawn-1")
+    initial_rec = {
+        "job_id": "bg-concurrent-respawn-1",
+        "status": "running",
+        "phase": "nav",
+        "retry_count": 0,
+        "task_type": "research",
+        "model": "4 Hydrogen",
+        "thinking": "High",
+        "mode": "auto",
+        "prompt": "Concurrent respawn test",
+        "timeout_seconds": 30,
+        "bridge_root": str(broot),
+        "created_at_ts": time.time(),
+    }
+    autopilot._atomic_write_json(jpath, initial_rec)
+
+    barrier = threading.Barrier(2)
+    spawn_lock = threading.Lock()
+    spawns = {"count": 0}
+    results: List[Any] = []
+
+    def fake_popen(*_args: Any, **_kwargs: Any) -> mock.MagicMock:
+        with spawn_lock:
+            spawns["count"] += 1
+        p = mock.MagicMock(pid=888100 + spawns["count"])
+        p.poll.return_value = None
+        return p
+
+    def _call() -> None:
+        barrier.wait(timeout=3.0)
+        res = autopilot._respawn_dead_worker_once(jpath, dict(initial_rec), "dead stderr tail")
+        with spawn_lock:
+            results.append(res)
+
+    with mock.patch("subprocess.Popen", side_effect=fake_popen):
+        threads = [threading.Thread(target=_call) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+
+    assert spawns["count"] == 1
+    assert sum(1 for r in results if r is not None) == 1
+    assert sum(1 for r in results if r is None) == 1
+    final_rec = autopilot._read_job_file(jpath)
+    assert final_rec is not None and final_rec["retry_count"] == 1
