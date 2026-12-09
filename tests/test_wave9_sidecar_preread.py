@@ -558,3 +558,49 @@ def test_dead_pid_orphan_reaper_and_wake_signal(tmp_path: Path, monkeypatch: pyt
     assert not wake_p.exists()
     assert r_wake["dispatched"] is not None
     assert r_wake["dispatched"]["kind"] == "digest"
+
+
+def test_zombie_and_pidless_queued_orphan_reaper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    b_root = tmp_path / "bridge_work"
+    sdir = b_root / "00_STATE" / "swarm_sidecar"
+    sdir.mkdir(parents=True)
+    monkeypatch.setenv("AGY_GUARD_SESSIONS_DIR", str(tmp_path / "empty_sessions"))
+    monkeypatch.setenv("AGY_BRAIN_DIR", str(tmp_path / "empty_brain"))
+
+    # Create a real exited un-waited child so /proc/<pid>/stat reports state 'Z' (zombie).
+    z_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        dl = time.monotonic() + 3.0
+        while time.monotonic() < dl:
+            stat_p = Path(f"/proc/{z_proc.pid}/stat")
+            if stat_p.is_file():
+                txt = stat_p.read_text(encoding="utf-8", errors="replace")
+                rp = txt.rfind(")")
+                if rp >= 0 and txt[rp + 1 :].split()[:1] == ["Z"]:
+                    break
+            time.sleep(0.02)
+
+        jobs_store: Dict[str, Dict[str, Any]] = {
+            "bg-zombie": {"job_id": "bg-zombie", "status": "running", "worker_pid": z_proc.pid, "started_at_ts": 1000.0},
+            "bg-queued-stuck": {"job_id": "bg-queued-stuck", "status": "queued", "started_at_ts": 1000.0},
+            "bg-queued-young": {"job_id": "bg-queued-young", "status": "queued", "started_at_ts": 1020.0},
+        }
+        _patch_clean_env(monkeypatch, tmp_path, jobs_store=jobs_store)
+        (sdir / "state.json").write_text(
+            json.dumps({
+                "version": 1,
+                "active_jobs": {
+                    "bg-zombie": {"job_id": "bg-zombie", "kind": "audit", "worker_pid": z_proc.pid, "dispatched_at": 1000.0},
+                    "bg-queued-stuck": {"job_id": "bg-queued-stuck", "kind": "audit", "dispatched_at": 1000.0},
+                    "bg-queued-young": {"job_id": "bg-queued-young", "kind": "audit", "dispatched_at": 1020.0},
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        r_harv = swarm_sidecar.run_once(b_root, _base_cfg(), now=1035.0)
+        assert set(r_harv["harvested"]["errors"]) == {"bg-zombie", "bg-queued-stuck"}
+        st_after = json.loads((sdir / "state.json").read_text(encoding="utf-8"))
+        assert list(st_after["active_jobs"].keys()) == ["bg-queued-young"]
+    finally:
+        z_proc.wait(timeout=5)

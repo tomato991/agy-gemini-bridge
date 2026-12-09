@@ -602,7 +602,7 @@ def _harvest_active_jobs(
             wpid = _opt_int(meta.get("worker_pid") or meta.get("pid"))
             wticks = str(meta.get("worker_start_ticks") or meta.get("pid_start_ticks") or "").strip() or None
             age_s = eff_now - dispatched_at
-            if age_s > ORPHAN_PID_REAP_AFTER_S and (wpid is None or not pid_alive_exact(wpid, wticks)):
+            if age_s > ORPHAN_PID_REAP_AFTER_S and (wpid is None or not _pid_is_live(wpid, wticks)):
                 harvested["errors"].append(jid)
                 if not dry_run:
                     active.pop(jid, None)
@@ -619,7 +619,9 @@ def _harvest_active_jobs(
                 or _opt_float(meta.get("dispatched_at"))
                 or 0.0
             )
-            if wpid is not None and (eff_now - started_ts) > ORPHAN_PID_REAP_AFTER_S and not pid_alive_exact(wpid, wticks):
+            if (eff_now - started_ts) > ORPHAN_PID_REAP_AFTER_S and (
+                (st == "queued" and wpid is None) or (wpid is not None and not _pid_is_live(wpid, wticks))
+            ):
                 harvested["errors"].append(jid)
                 if not dry_run:
                     active.pop(jid, None)
