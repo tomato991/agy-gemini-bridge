@@ -1322,7 +1322,7 @@ def _fold_auto_sp(d, sp, eff_d, ws=""):
         if st_sa == "collected" or (not st_sa and res_sa == "collected"):
             fsha_sa, tid_sa, dk_sa = _s(sp, "file_sha") or _s(sp, "artifact_content_sha256"), _s(sp, "task_id"), _s(sp, "digest_key")
             if any((tid_sa, _s(sp, "job_id"), fsha_sa, dk_sa)):
-                _append_consumed_ref(d, sp, ep_ts, source_kind="stop_audit", file_sha=fsha_sa, task_id=tid_sa, digest_key=dk_sa)
+                _append_consumed_ref(d, sp, ep_ts, source_kind=_s(sp, "source_kind") or "stop_audit", file_sha=fsha_sa, task_id=tid_sa, digest_key=dk_sa)
     elif et == "bridge_run":
         st = _s(sp, "status", "start").lower()
         if st in ("complete", "ok"):
@@ -1336,7 +1336,7 @@ def _fold_auto_sp(d, sp, eff_d, ws=""):
             t0_n, ca_n = _digest_inline_counts(sp)
             d["sw"][1] += t0_n
             d["sw"][2] += ca_n
-        _expand_consumed_refs(d, sp, ep_ts, sess_key, ep_k, source_kind="swarm_digest_inlined")
+        _expand_consumed_refs(d, sp, ep_ts, sess_key, ep_k, source_kind=_s(sp, "source_kind") or "swarm_digest_inlined")
     elif et == "bridge_result_consumed":
         sk_c = _s(sp, "source_kind") or "bridge_result_consumed"
         if not _expand_consumed_refs(d, sp, ep_ts, sess_key, ep_k, source_kind=sk_c):

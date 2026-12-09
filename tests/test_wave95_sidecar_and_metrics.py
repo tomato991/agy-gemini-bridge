@@ -652,3 +652,19 @@ def test_warm_build_usage_report_days14_latency_under_15ms(w95_env: Dict[str, Pa
     samples_ms.sort()
     p95 = samples_ms[int(len(samples_ms) * 0.95)]
     assert p95 <= 15.0, f"warm build_usage_report(days=14) p95={p95:.2f}ms"
+
+
+def test_auto_triggers_preserve_source_kind_on_stop_audit_and_inlined(w95_env: Dict[str, Path]) -> None:
+    now = time.time()
+    t_dir = w95_env["telemetry"]
+    _append_jsonl(
+        t_dir / "guard_funnel.jsonl",
+        [
+            {"schema_version": 2, "event_id": "sa_sk", "ts": _iso(now - 60), "ts_utc": _iso(now - 60), "event": "stop_audit", "event_type": "stop_audit", "result": "collected", "status": "collected", "digest_key": "dk_sa_1", "source_kind": "pre_read_digest", "episode_id": 1, "synthetic": False},
+            {"schema_version": 2, "event_id": "sw_sk", "ts": _iso(now - 50), "ts_utc": _iso(now - 50), "event": "swarm_digest_inlined", "event_type": "swarm_digest_inlined", "digest_keys": ["dk_sw_1"], "source_kind": "custom_inlined_digest", "tier0_count": 0, "cached_count": 1, "episode_id": 2, "synthetic": False},
+        ],
+    )
+    refs = {r["digest_key"]: r["source_kind"] for r in analytics.summarize_guard_funnel_auto_triggers(t_dir)["consumed_refs"]}
+    assert refs == {"dk_sa_1": "pre_read_digest", "dk_sw_1": "custom_inlined_digest"}
+    refs_win = {r["digest_key"]: r["source_kind"] for r in analytics.summarize_guard_funnel_auto_triggers(t_dir, since_ts=now - 120)["consumed_refs"]}
+    assert refs_win == {"dk_sa_1": "pre_read_digest", "dk_sw_1": "custom_inlined_digest"}
