@@ -1671,7 +1671,7 @@ def _find_git_root_dir(path, cwd=None):
     except OSError:
         cur = os.path.abspath(exp)
     if not os.path.isdir(cur):
-        for _ in range(4):
+        for _ in range(16):
             parent = os.path.dirname(cur)
             if not parent or parent == cur:
                 break
@@ -2123,7 +2123,7 @@ def _find_completed_sidecar_audit_hint(st, cwd=None, consumed_out=None):
         aid = _s(meta.get("id") or meta.get("job_id") or os.path.basename(mp))
         if not aid:
             continue
-        if last_id and last_id == aid:
+        if last_id and last_id == aid[:64]:
             return None
         rpath, excerpt = _read_completed_job_excerpt(
             {"result_path": meta.get("result_path"), "result_preview": meta.get("summary")},
@@ -2510,7 +2510,7 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
             agy_sid = _resolve_agy_session_id_guard(payload) or _s(rcid)
             _emit("swarm_digest_inlined", plat, mode, payload, event_type="swarm_digest_inlined", tier=("cached" if cached_n > 0 else "tier0_map"), cached_count=cached_n, tier0_count=tier0_n, files=[x[0] for x in included], digest_keys=[x[4] for x in cached_items], result_paths=[x[3] for x in cached_items], file_shas=[x[5] for x in cached_items], task_ids=[x[6] for x in cached_items], agy_session_id=agy_sid, status="ok")
             max_tabs = _compute_m2_bg_web_tabs(cfg, b_root=b_root)
-            if missed and (time.monotonic() - t0) <= 1.5 and _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=max_tabs, cfg=cfg):
+            if missed and (time.monotonic() - t0) <= 6.0 and _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=max_tabs, cfg=cfg):
                 _emit("swarm_digest_predispatched", plat, mode, payload, event_type="swarm_digest_predispatched", files=[r for r, *_ in missed[:max(0, max_tabs)]], status="ok")
             _emit("swarm_s1_injected", plat, mode, payload, event_type="swarm_s1_injected", tier="m2_map", worker_name=wname, status="ok")
             if extra_roots:

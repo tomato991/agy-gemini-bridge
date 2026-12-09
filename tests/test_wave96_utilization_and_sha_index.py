@@ -30,6 +30,7 @@ for _p in (REPO_ROOT, SCRIPTS_DIR):
 
 import _bridge_util  # noqa: E402
 import agy_guard  # noqa: E402
+import analytics  # noqa: E402
 import pool_router  # noqa: E402
 
 
@@ -567,3 +568,163 @@ def test_cold_read_enqueues_web_uds_and_action_prompt_blocks_4b_predispatch(w96_
             srv.shutdown()
             srv.server_close()
             th.join(timeout=1.0)
+
+
+def test_blind_audit_4_preexisting_fixes(w96_env: Dict[str, Path]) -> None:
+    home, broot, rt, tdir = w96_env["home"], w96_env["bridge_root"], w96_env["rt"], w96_env["telemetry"]
+    repo = w96_env["non_tmp"] / "repo_4fixes"
+    _init_git_repo(repo)
+    deep_py = repo / "a" / "b" / "c" / "d" / "e" / "f" / "deep_mod.py"
+    sha_deep = _write_large_code(deep_py, "deep", fn_count=130)  # >390L, >=6 levels below .git
+    miss2_py = repo / "a" / "b" / "c" / "d" / "e" / "f" / "miss_two.py"
+    _write_large_code(miss2_py, "m2", fn_count=100)  # >300L
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+
+    # 1. Long >64-char sidecar audit ID surfaces once and does NOT re-surface infinitely
+    long_aid = "audit_long_" + ("x" * 70)
+    assert len(long_aid) > 64
+    audits_dir = broot / "00_STATE" / "swarm_sidecar" / "audits"
+    audits_dir.mkdir(parents=True, exist_ok=True)
+    res_md = broot / "03_ARCHIVE" / "w96_long_id_audit.md"
+    res_md.parent.mkdir(parents=True, exist_ok=True)
+    res_md.write_text("# Result: long-id\nFinding: single-surface verified.\n", encoding="utf-8")
+    (audits_dir / "long_id_audit.meta.json").write_text(
+        json.dumps({
+            "id": long_aid,
+            "job_id": "bg-long-1",
+            "worktree": str(repo.resolve()),
+            "git_common_dir": str((repo / ".git").resolve()),
+            "result_path": str(res_md),
+            "created_at_ts": time.time(),
+        }),
+        encoding="utf-8",
+    )
+    conv_l = {"conversationId": "conv-long-aid", "cwd": str(repo)}
+    out_l1 = agy_guard.evaluate_hook("agy", "PreInvocation", {**conv_l, "lastUserInput": "status"})
+    assert long_aid in out_l1["injectSteps"][0]["systemMessage"]["systemMessage"]
+    out_l2 = agy_guard.evaluate_hook("agy", "PreInvocation", {**conv_l, "lastUserInput": "status"})
+    assert out_l2 == {}
+
+    # 2. Deeply nested (>=6 levels below .git) non-dir path & file resolve git root properly
+    assert agy_guard._find_git_root_dir(str(repo / "a" / "b" / "c" / "d" / "e" / "f" / "nonexistent" / "x.py")) == str(repo.resolve())
+    with _UdsCaptureServer(rt / "w96_4f.sock", rt / "active_epoch.json") as uds_srv:
+        r_deep = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {"conversationId": "c-deep-read", "cwd": str(home), "toolCall": {"id": "dr-1", "name": "read_file", "args": {"Path": str(deep_py)}}},
+        )
+        assert r_deep == {"decision": "allow"}
+        frames_d = uds_srv.wait_for(1, timeout=1.5)
+        assert len(frames_d) == 1
+        assert frames_d[0]["params"]["files"] == ["a/b/c/d/e/f/deep_mod.py"]
+        assert frames_d[0]["params"]["file_hashes"] == {"a/b/c/d/e/f/deep_mod.py": sha_deep}
+
+        # 3. _build_swarm_m2_footer still dispatches background Web digest when sync 4B takes >1.5s (<=6.0s)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Mock4BHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            llm_url = f"http://127.0.0.1:{port}/v1/chat/completions"
+            cfg_dir = home / ".config" / "agy-gemini-bridge"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / "guard.json").write_text(
+                json.dumps({"mode": "hybrid", "local_llm_auto": True, "local_llm_url": llm_url, "m2_max_bg_web_tabs": 2}),
+                encoding="utf-8",
+            )
+            hp = home / ".cache" / "agy-gemini-bridge" / "local_llm_health.json"
+            hp.parent.mkdir(parents=True, exist_ok=True)
+            hp.write_text(json.dumps({"healthy": True, "llm_url": llm_url, "checked_at": time.time(), "ttl_s": 180}), encoding="utf-8")
+            _Mock4BHandler.requests.clear()
+            _Mock4BHandler.delay_s = 1.65
+
+            # 3 files >250L: first 2 succeed via 4B at 1.65s each (3.3s), 3rd hits 4.5s synth_deadline -> missed after >1.5s
+            miss3_py = repo / "a" / "b" / "c" / "d" / "e" / "f" / "miss_three.py"
+            miss4_py = repo / "a" / "b" / "c" / "d" / "e" / "f" / "miss_four.py"
+            _write_large_code(miss3_py, "m3", fn_count=100)
+            _write_large_code(miss4_py, "m4", fn_count=100)
+            r_sw = agy_guard.evaluate_hook(
+                "agy",
+                "PreToolUse",
+                {
+                    "conversationId": "c-m2-6s",
+                    "cwd": str(repo),
+                    "toolCall": {
+                        "id": "sw-6s",
+                        "name": "swarm",
+                        "args": {
+                            "action": "add",
+                            "name": "worker-m2",
+                            "workspace": "share",
+                            "brief": f"Edit {miss2_py} and {miss3_py} and {miss4_py} carefully",
+                        },
+                    },
+                },
+            )
+            assert r_sw["decision"] == "allow"
+            # Wait for UDS frames: 1 from deep_py above + >=1 from swarm M2 after >1.5s sync 4B
+            frames_m2 = uds_srv.wait_for(2, timeout=1.5)
+            assert any(f["params"].get("source") == "m2_hook" for f in frames_m2)
+        finally:
+            _Mock4BHandler.delay_s = 0.0
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=1.0)
+
+    # 4. analytics._expand_consumed_refs & _fold_auto_sp: empty lists fall back to scalars; empty events ignored
+    brc_tdir = w96_env["tmp"] / "brc_telemetry"
+    brc_tdir.mkdir(parents=True, exist_ok=True)
+    today_s = "2026-12-08"
+    rows = [
+        {
+            "schema_version": 2,
+            "event_id": "e_scalar_fb",
+            "ts": f"{today_s}T10:00:00Z",
+            "ts_utc": f"{today_s}T10:00:00Z",
+            "date_local": today_s,
+            "event": "bridge_result_consumed",
+            "event_type": "bridge_result_consumed",
+            "episode_id": 1,
+            "session_hash": "sh_1",
+            "agy_session_id": "conv-1",
+            "digest_keys": [],
+            "file_shas": [],
+            "task_ids": [],
+            "digest_key": "dk_scalar_1",
+            "file_sha": "fsha_scalar_1",
+            "task_id": "tid_scalar_1",
+            "source_kind": "pre_read_digest",
+            "workspace_hash": "ws_1",
+            "mode": "hybrid",
+            "status": "ok",
+            "synthetic": False,
+        },
+        {
+            "schema_version": 2,
+            "event_id": "e_empty_brc",
+            "ts": f"{today_s}T10:01:00Z",
+            "ts_utc": f"{today_s}T10:01:00Z",
+            "date_local": today_s,
+            "event": "bridge_result_consumed",
+            "event_type": "bridge_result_consumed",
+            "episode_id": 1,
+            "session_hash": "sh_1",
+            "agy_session_id": "conv-1",
+            "digest_keys": [],
+            "file_shas": [],
+            "task_ids": [],
+            "source_kind": "pre_read_digest",
+            "workspace_hash": "ws_1",
+            "mode": "hybrid",
+            "status": "ok",
+            "synthetic": False,
+        },
+    ]
+    (brc_tdir / "guard_funnel.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    summary = analytics.summarize_guard_funnel_auto_triggers(brc_tdir, today_only=True, today_str=today_s)
+    assert len(summary["consumed_refs"]) == 1
+    assert summary["consumed_refs"][0]["digest_key"] == "dk_scalar_1"
+    assert summary["consumed_refs"][0]["file_sha"] == "fsha_scalar_1"
+    assert summary["consumed_refs"][0]["task_id"] == "tid_scalar_1"
+    assert len(summary["adoption_events_ts"]) == 1

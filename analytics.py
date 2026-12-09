@@ -1274,9 +1274,9 @@ def _append_consumed_ref(d, sp, ep_ts, *, source_kind, file_sha="", task_id="", 
     })
 
 def _expand_consumed_refs(d, sp, ep_ts, sess_key, ep_k, *, source_kind):
-    dks = [str(x).strip() if x is not None else "" for x in sp["digest_keys"]] if isinstance(sp.get("digest_keys"), list) else ([_s(sp, "digest_key")] if _s(sp, "digest_key") else [])
-    fshas = [str(x).strip() if x is not None else "" for x in sp["file_shas"]] if isinstance(sp.get("file_shas"), list) else ([fsh] if (fsh := _s(sp, "file_sha") or _s(sp, "artifact_content_sha256")) else [])
-    tids = [str(x).strip() if x is not None else "" for x in sp["task_ids"]] if isinstance(sp.get("task_ids"), list) else ([_s(sp, "task_id")] if _s(sp, "task_id") else [])
+    dks = [str(x).strip() if x is not None else "" for x in sp["digest_keys"]] if (isinstance(sp.get("digest_keys"), list) and sp["digest_keys"]) else ([_s(sp, "digest_key")] if _s(sp, "digest_key") else [])
+    fshas = [str(x).strip() if x is not None else "" for x in sp["file_shas"]] if (isinstance(sp.get("file_shas"), list) and sp["file_shas"]) else ([fsh] if (fsh := _s(sp, "file_sha") or _s(sp, "artifact_content_sha256")) else [])
+    tids = [str(x).strip() if x is not None else "" for x in sp["task_ids"]] if (isinstance(sp.get("task_ids"), list) and sp["task_ids"]) else ([_s(sp, "task_id")] if _s(sp, "task_id") else [])
     n_refs = max(len(dks), len(fshas), len(tids))
     if n_refs <= 0 or not (any(dks) or any(fshas) or any(tids)):
         return False
@@ -1340,9 +1340,11 @@ def _fold_auto_sp(d, sp, eff_d, ws=""):
     elif et == "bridge_result_consumed":
         sk_c = _s(sp, "source_kind") or "bridge_result_consumed"
         if not _expand_consumed_refs(d, sp, ep_ts, sess_key, ep_k, source_kind=sk_c):
-            if ep_ts is not None:
-                d["ad_ts"].append([ep_ts, sess_key, _s(sp, "last_decision_id") or _s(sp, "decision_id"), ep_k])
-            _append_consumed_ref(d, sp, ep_ts, source_kind=sk_c, file_sha=_s(sp, "file_sha") or _s(sp, "artifact_content_sha256"), task_id=_s(sp, "task_id"), digest_key=_s(sp, "digest_key"))
+            fsha_c, tid_c, dk_c = _s(sp, "file_sha") or _s(sp, "artifact_content_sha256"), _s(sp, "task_id"), _s(sp, "digest_key")
+            if any((tid_c, _s(sp, "job_id"), fsha_c, dk_c)):
+                if ep_ts is not None:
+                    d["ad_ts"].append([ep_ts, sess_key, _s(sp, "last_decision_id") or _s(sp, "decision_id"), ep_k])
+                _append_consumed_ref(d, sp, ep_ts, source_kind=sk_c, file_sha=fsha_c, task_id=tid_c, digest_key=dk_c)
 
 def _build_usage_daily(ordered_entries):
     days = {}
