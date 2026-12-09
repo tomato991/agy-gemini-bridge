@@ -2,7 +2,7 @@
 """Persistent Background Autopilot & Async Job Manager for agy-gemini-bridge."""
 from __future__ import annotations
 
-import argparse, contextlib, copy, errno, functools, hashlib, inspect, json, os, re, signal, socket, subprocess, sys, threading, time
+import argparse, atexit, contextlib, copy, errno, functools, hashlib, inspect, io, json, os, re, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -40,7 +40,26 @@ _SPAWNED_WORKER_PIDS: Set[int] = set()
 _SPAWNED_WORKER_PIDS_LOCK = threading.Lock()
 _MAX_TRACKED_WORKER_PIDS = 256
 _atomic_write_json = functools.partial(_shared_atomic_write_json, mode=0o600, dir_mode=0o700, fsync=True)
-_TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled", "failed", "not_found"})
+_TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled", "failed", "not_found", "busy_deferred"})
+DEFAULT_HEAVY_WAIT_CAP_S = 30.0
+DEFAULT_BUSY_DEFER_RETRY_AFTER_S = 45
+_RETRYABLE_WORKER_PHASES = frozenset({"probe", "nav", "send", "ttft"})
+_NON_RETRYABLE_ERR_TOKENS = (
+    "auth_error",
+    "auth_gate",
+    "signin_required",
+    "requires manual login",
+    "sorry/index",
+    "captcha",
+    "recaptcha",
+    "turnstile",
+    "verify you are human",
+    "unusual traffic",
+    "web_circuit_breaker",
+    "proxy_split_brain",
+    "circuit open",
+    "cancelled by user",
+)
 _CORR_FIELDS = (("trigger_id", "AGY_BRIDGE_TRIGGER_ID"), ("decision_id", "AGY_BRIDGE_DECISION_ID"), ("session_hash", "AGY_BRIDGE_SESSION_HASH"), ("offload_id", "AGY_BRIDGE_OFFLOAD_ID"), ("attempt_id", "AGY_BRIDGE_ATTEMPT_ID"), ("source", "AGY_BRIDGE_SOURCE"), ("agy_session_id", "AGY_BRIDGE_AGY_SESSION_ID"), ("root_session_hash", "AGY_BRIDGE_ROOT_SESSION_HASH"))
 _EXTS = r"py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|php|sh|json|ya?ml|toml|md|sql|csv|log|html|css|vue|svelte"
 _LOCAL_CONTEXT_FILE_EXT_RE = re.compile(rf"\b[A-Za-z0-9_./-]+\.(?:{_EXTS})\b", re.I)
@@ -550,7 +569,8 @@ def _mutate_job(job_path: Path, mutator: Callable[[Dict[str, Any]], Any], fallba
         snap = copy.deepcopy(base := copy.deepcopy(disk_rec if disk_rec is not None else fallback_record))
         mutator(base)
         ps, ns = str(snap.get("status") or ""), str(base.get("status") or "")
-        if ps and ps != ns and (ps in _TERMINAL_JOB_STATUSES or (ps == "running" and ns == "queued")): base = snap
+        retry_bump = int(base.get("retry_count") or 0) > int(snap.get("retry_count") or 0)
+        if ps and ps != ns and (ps in _TERMINAL_JOB_STATUSES or (ps == "running" and ns == "queued" and not retry_bump)): base = snap
         if disk_rec is None or base != snap: _atomic_write_json(job_path, base)
         return base
 def _is_bare_or_missing_chat_url(url: Any) -> bool:
@@ -565,7 +585,12 @@ def _populate_chat_url_from_sidecar(job: Dict[str, Any], job_path: Path) -> None
                     if not _is_bare_or_missing_chat_url(s) or not _s(job.get("chat_url")): job["chat_url"] = s
                     return
 def _worker_env_vars(job_record: Mapping[str, Any], job_path: Path) -> Dict[str, str]:
-    return {"AGY_DISABLE_BRIDGE_GUARD_HOOK": "1", "AGY_BRIDGE_CHAT_URL_FILE": str(job_path.with_suffix(".chat_url")), **{k: v for f, k in _CORR_FIELDS if (v := _s(job_record.get(f)))}}
+    return {
+        "AGY_DISABLE_BRIDGE_GUARD_HOOK": "1",
+        "AGY_BRIDGE_CHAT_URL_FILE": str(job_path.with_suffix(".chat_url")),
+        "AGY_BRIDGE_HARNESS_LOCK_TIMEOUT": _s(os.environ.get("AGY_BRIDGE_HARNESS_LOCK_TIMEOUT")) or "30",
+        **{k: v for f, k in _CORR_FIELDS if (v := _s(job_record.get(f)))},
+    }
 @contextlib.contextmanager
 def _scoped_worker_env(job_record: Mapping[str, Any], job_path: Path) -> Iterator[None]:
     desired = _worker_env_vars(job_record, job_path)
@@ -649,13 +674,29 @@ def are_all_browser_slots_busy(bridge_root: Optional[Path] = None, max_slots: Op
     st = get_browser_slot_pool_status(bridge_root=bridge_root, max_slots=eff_slots, **({"max_heavy_slots": resolve_max_heavy_tabs(explicit=max_heavy_slots, max_slots=eff_slots)} if _supports_kw(get_browser_slot_pool_status, "max_heavy_slots") else {}))
     return bool(st.get("all_busy", False)) or (eff_heavy and bool(st.get("heavy_all_busy", False)))
 
+def _read_stderr_tail(stderr_path: Path, max_bytes: int = 2048) -> str:
+    with contextlib.suppress(OSError):
+        if stderr_path.is_file():
+            raw = stderr_path.read_bytes()
+            if len(raw) > max_bytes:
+                raw = raw[-max_bytes:]
+            return raw.decode("utf-8", errors="replace").strip()
+    return ""
+
 def _reconcile_job_liveness(job: Dict[str, Any], path: Path) -> Dict[str, Any]:
     if (status := str(job.get("status") or "")) not in ("queued", "running"): return job
     pid, age_s = job.get("pid"), _elapsed_s(time.time(), job.get("created_at_ts"))
     if isinstance(pid, int) and pid > 0 and not _job_pid_alive(pid, job.get("pid_start_ticks")) and age_s > 2.0:
+        stail = _read_stderr_tail(path.with_suffix(".stderr"))
+        if str(job.get("phase") or "") in _RETRYABLE_WORKER_PHASES and int(job.get("retry_count") or 0) == 0 and not _is_non_retryable_text(job.get("error")):
+            retried = _respawn_dead_worker_once(path, job, stail)
+            if retried is not None:
+                return retried
         def _mark_dead(rec: Dict[str, Any]) -> None:
             if str(rec.get("status") or "") in ("queued", "running") and not _job_pid_alive(rec.get("pid"), rec.get("pid_start_ticks")):
                 _err_stamp(rec, "Background bridge worker exited unexpectedly.")
+                if stail and not rec.get("stderr_tail"):
+                    rec["stderr_tail"] = stail
                 _populate_chat_url_from_sidecar(rec, path)
                 if (cu := _s(rec.get("chat_url"))) and cu not in str(rec["error"]): rec["error"] = f"{rec['error']} (chat_url={cu})"
         with contextlib.suppress(OSError): return _mutate_job(path, _mark_dead, fallback_record=job)
@@ -665,7 +706,7 @@ def _reconcile_job_liveness(job: Dict[str, Any], path: Path) -> Dict[str, Any]:
     return job
 
 def _unlink_job_and_sidecars(job_path: Path) -> None:
-    for p in (job_path, job_path.with_suffix(".chat_url")):
+    for p in (job_path, job_path.with_suffix(".chat_url"), job_path.with_suffix(".stderr"), job_path.with_suffix(".phase")):
         with contextlib.suppress(OSError): p.unlink()
     if fcntl is None or not (lp := job_path.with_suffix(".lock")).exists(): return
     with contextlib.suppress(OSError):
@@ -726,8 +767,11 @@ def cancel_job(job_id: str) -> Dict[str, Any]:
     if not p.is_file(): return {"ok": False, "error": f"Job not found: {job_id}"}
     if not (job := _read_job_file(p)): return {"ok": False, "error": f"Corrupted job file: {job_id}"}
     if _is_terminal_job_status(st := str(job.get("status") or "")): return {"ok": True, "job_id": job_id, "status": st, "already_terminal": True}
-    pid, killed = job.get("pid"), False
-    if _job_pid_alive(pid, job.get("pid_start_ticks")):
+    updated = _mutate_job(p, lambda rec: rec.update({"status": "cancelled", "finished_at": _utc_now_iso(), "finished_at_ts": time.time(), "error": "Cancelled by user/agent."}) if not _is_terminal_job_status(rec.get("status")) else None, fallback_record=job)
+    if (fs := str(updated.get("status") or "")) != "cancelled":
+        return {"ok": True, "job_id": job_id, "status": fs, "already_terminal": True}
+    pid, ticks, killed = updated.get("pid") or job.get("pid"), updated.get("pid_start_ticks") or job.get("pid_start_ticks"), False
+    if _job_pid_alive(pid, ticks):
         with contextlib.suppress(OSError):
             os.kill(int(pid), signal.SIGTERM)
             killed = True
@@ -737,8 +781,7 @@ def cancel_job(job_id: str) -> Dict[str, Any]:
         if proc.pid == pid:
             with contextlib.suppress(Exception): proc.wait(timeout=2.0)
     _reap_spawned_procs()
-    updated = _mutate_job(p, lambda rec: rec.update({"status": "cancelled", "finished_at": _utc_now_iso(), "finished_at_ts": time.time(), "error": "Cancelled by user/agent."}) if not _is_terminal_job_status(rec.get("status")) else None, fallback_record=job)
-    return {"ok": True, "job_id": job_id, "status": fs, "already_terminal": True} if (fs := str(updated.get("status") or "")) != "cancelled" else {"ok": True, "job_id": job_id, "status": "cancelled", "killed_pid": pid if killed else None}
+    return {"ok": True, "job_id": job_id, "status": "cancelled", "killed_pid": pid if killed else None}
 
 def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", task_type: str = "research", model: Optional[str] = None, thinking: Optional[str] = None, mode: str = "auto", transport: str = "auto", project: Optional[str] = None, files: Optional[List[str]] = None, diff: bool = False, from_brain: Optional[str] = None, source: str = "mcp_background", bridge_root: Optional[str] = None, synthetic: bool = False, timeout_seconds: Optional[int] = None, reuse_existing: Optional[bool] = None, no_launch: Optional[bool] = None, dedup_window_s: float = DEDUP_WINDOW_SECONDS, trigger_id: Optional[str] = None, decision_id: Optional[str] = None, role: Optional[str] = None, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, preset: Optional[str] = None, compact: Optional[bool] = None, account_url: Optional[str] = None, pool: Optional[str] = None, account_index: Optional[int] = None, no_cache: bool = False, timeout_explicit: Optional[bool] = None, model_explicit: Optional[bool] = None, thinking_explicit: Optional[bool] = None, caller_kind: Optional[str] = None, agy_session_id: Optional[str] = None, root_session_hash: Optional[str] = None, artifact_content_sha256: Optional[str] = None, consumed_by_agy: Optional[bool] = None) -> Dict[str, Any]:
     """Create a persistent job record and spawn a detached background worker (<5ms)."""
@@ -787,8 +830,10 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
         _atomic_write_json(job_path, record)
 
     w_cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "_worker", "--job-id", job_id] + (["--no-cache"] if no_cache else [])
+    stderr_fd: Optional[int] = None
     try:
-        proc = subprocess.Popen(w_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, env={**os.environ, **_worker_env_vars(record, job_path)})
+        stderr_fd = os.open(str(job_path.with_suffix(".stderr")), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        proc = subprocess.Popen(w_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_fd, start_new_session=True, close_fds=True, env={**os.environ, **_worker_env_vars(record, job_path)})
         _track_spawned_worker_pid(proc.pid, proc=proc)
         _reap_spawned_procs()
         ticks = proc_start_ticks(proc.pid)
@@ -797,6 +842,10 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
         err_msg = f"Failed to spawn background worker: {type(exc).__name__}: {exc}"
         record = _mutate_job(job_path, lambda rec: _err_stamp(rec, err_msg) if not _is_terminal_job_status(rec.get("status")) else None, fallback_record=record)
         return {"dispatched": False, "reason": "spawn_error", "job_id": job_id, "error": record.get("error") or err_msg}
+    finally:
+        if stderr_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(stderr_fd)
     return {"dispatched": True, "deduplicated": False, "job_id": job_id, "status": str(record.get("status") or "queued"), "pid": proc.pid, "model": em, "thinking": et, "mode": mode, "source": source, "preset": eff_preset, "compact": eff_compact, "pool": eff_pool, "account_url": eff_url}
 def wait_jobs(job_ids: Sequence[str], *, wait_mode: str = "all", timeout_s: float = 120.0, poll_interval: float = 0.2, include_full_text: bool = False) -> Dict[str, Any]:
     """Wait on multiple background bridge jobs in a single round-trip (`any` or `all`)."""
@@ -839,7 +888,7 @@ def wait_job(job_id: str, *, timeout_s: float = 120.0, poll_interval: float = 0.
                 _populate_chat_url_from_sidecar(job, jpath)
                 if not patched: last_sig = _job_stat_sig(jpath, cupath)
         last, status = job, str(job.get("status") or "")
-        if status in ("done", "error", "cancelled"):
+        if status in ("done", "error", "cancelled", "busy_deferred"):
             raw_txt, rpath, cmeta = job.get("result_text"), job.get("result_path"), None
             out_txt = raw_txt
             if status == "done" and not include_full_text and isinstance(raw_txt, str):
@@ -849,8 +898,8 @@ def wait_job(job_id: str, *, timeout_s: float = 120.0, poll_interval: float = 0.
                     cmeta = compact_result_for_reingest(raw_txt, result_path=str(rpath) if rpath else None, max_chars=rmax, mode=rm)
                     out_txt = cmeta["text"]
             out: Dict[str, Any] = {"ok": status == "done", "job_id": job_id, "status": status, "result_text": out_txt, **{k: job.get(k) for k in ("task_id", "channel", "model", "thinking", "elapsed_ms", "result_path", "usage_tokens", "chat_url", "error")}}
-            for k in ("pool", "account_index", "cascade_hops", "preset", "partial_chars", "partial_path", "partial_preview", "source", "caller_kind", "agy_session_id", "root_session_hash", "session_hash", "artifact_content_sha256", "bridge_root"):
-                if (v := job.get(k)) is not None and (k not in ("partial_path", "partial_preview") or v): out[k] = v
+            for k in ("pool", "account_index", "cascade_hops", "preset", "partial_chars", "partial_path", "partial_preview", "source", "caller_kind", "agy_session_id", "root_session_hash", "session_hash", "artifact_content_sha256", "bridge_root", "retry_after_s", "deferred_reason", "cascade_reason", "failover_reason", "phase", "returncode", "signal", "stderr_tail", "retry_count"):
+                if (v := job.get(k)) is not None and (k not in ("partial_path", "partial_preview", "stderr_tail") or v): out[k] = v
             if job.get("response_cache_hit") is not None: out["response_cache_hit"] = bool(job["response_cache_hit"])
             if cmeta and cmeta.get("compacted"):
                 out.update({"reingest_compacted": True, **{f"reingest_{k}": cmeta.get(k) for k in ("original_chars", "compacted_chars", "saved_chars")}})
@@ -889,100 +938,467 @@ def _start_worker_watchdog(job_path: Path, fallback: Dict[str, Any], t0: float, 
     timer.daemon = True
     timer.start()
     return timer
+def _resolve_heavy_wait_cap_s() -> float:
+    raw = _s(os.environ.get("AGY_BRIDGE_HEAVY_WAIT_CAP_S"))
+    if raw:
+        with contextlib.suppress(ValueError):
+            val = float(raw)
+            if val > 0.0:
+                return max(0.01, min(120.0, val))
+    return DEFAULT_HEAVY_WAIT_CAP_S
+
+def is_strict_heavy_task(job: Mapping[str, Any], model: str, thinking: str) -> bool:
+    tt = _s(job.get("task_type") or "research").lower()
+    if tt in PLAN_AUDIT_TASK_TYPES:
+        return True
+    has_files_or_diff = bool(_flatten_files_list(job.get("files")) or job.get("diff"))
+    explicit_heavy = bool(job.get("model_explicit") or job.get("thinking_explicit")) and is_heavy_request(model, thinking)
+    return bool(explicit_heavy and has_files_or_diff)
+
+def _is_non_retryable_text(text: Any) -> bool:
+    low = str(text or "").lower()
+    return any(tok in low for tok in _NON_RETRYABLE_ERR_TOKENS)
+
+def _is_circuit_open_error(exc: BaseException) -> bool:
+    cur: Optional[BaseException] = exc
+    for _ in range(4):
+        if cur is None:
+            break
+        if type(cur).__name__ == "WebRelayCircuitOpenError":
+            return True
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    low = str(exc or "").lower()
+    return any(tok in low for tok in ("web_circuit_breaker", "proxy_split_brain", "circuit breaker is open", "circuit tripped"))
+
+def _is_local_failover_eligible(job: Mapping[str, Any], cfg: Mapping[str, Any]) -> bool:
+    max_c = int(cfg.get("local_llm_max_chars") or 6000)
+    prompt = str(job.get("prompt") or "")
+    return len(prompt) <= max_c and not _flatten_files_list(job.get("files")) and not bool(job.get("diff"))
+
+def _probe_local_llm_for_failover(cfg: Mapping[str, Any]) -> bool:
+    ok, _ = read_local_llm_health_cached(cfg)
+    if ok:
+        return True
+    if _is_fn_monkeypatched(sys.modules[__name__], "read_local_llm_health_cached", __name__):
+        return False
+    if (pr := _try_import("pool_router")) is not None and hasattr(pr, "probe_local_llm_cached"):
+        with contextlib.suppress(Exception):
+            llm_url = _s(cfg.get("local_llm_url") or DEFAULT_AUTOPILOT_CONFIG["local_llm_url"])
+            ttl_s = float(_clamp(cfg.get("local_llm_health_ttl_s", 180), float, 1.0, 3600.0) or 180.0)
+            live_ok, _ = pr.probe_local_llm_cached(llm_url=llm_url, ttl_s=ttl_s, allow_live_probe=True)
+            return bool(live_ok)
+    return False
+
+def _is_non_retryable_worker_error(exc: BaseException, disk_job: Optional[Mapping[str, Any]]) -> bool:
+    if isinstance(disk_job, Mapping) and str(disk_job.get("status") or "") == "cancelled":
+        return True
+    if type(exc).__name__ in ("WebRelayAuthError", "WebRelayCircuitOpenError") or _is_circuit_open_error(exc):
+        return True
+    return _is_non_retryable_text(exc)
+
+def _infer_error_phase(exc: BaseException, current_phase: str) -> str:
+    explicit = _s(getattr(exc, "phase", ""))
+    if explicit in ("probe", "nav", "send", "ttft", "stream", "finalize"):
+        return explicit
+    if current_phase == "finalize":
+        return "finalize"
+    low = str(exc or "").lower()
+    if "ttft" in low:
+        return "ttft"
+    if any(tok in low for tok in ("mid-stream", "before gemini response settled", "waiting for gemini", "waiting for response", "reply generated", "dom poll", "dead_empty_spinner", "soft error", "stream_idle", "max_wall")):
+        return "stream"
+    if any(tok in low for tok in ("upload", "inject_prompt", "insert_and_send", "submit_not_accepted", "eof canary")):
+        return "send"
+    if any(tok in low for tok in ("goto", "wait_ready", "timeout_waiting_for_gemini_ready", "select_model", "nav")):
+        return "nav"
+    if any(tok in low for tok in ("probe", "discover_cdp", "browser-harness", "slot pool", "not reachable", "not installed", "preflight", "circuit")):
+        return "probe"
+    return current_phase if current_phase in ("probe", "nav", "send", "ttft", "stream", "finalize") else "probe"
+
+class _WorkerSignalInterrupt(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"Terminated by signal {signum}")
+        self.signum = int(signum)
+
+class _TeeStderr:
+    def __init__(self, orig: Any, buf: io.StringIO, max_chars: int = 8192) -> None:
+        self._orig = orig
+        self._buf = buf
+        self._max_chars = max_chars
+    def write(self, data: Any) -> int:
+        s = str(data or "")
+        if self._orig is not None:
+            with contextlib.suppress(Exception):
+                self._orig.write(s)
+        cur = self._buf.getvalue() + s
+        if len(cur) > self._max_chars:
+            cur = cur[-self._max_chars:]
+            self._buf.seek(0)
+            self._buf.truncate(0)
+            self._buf.write(cur)
+        else:
+            self._buf.write(s)
+        return len(s)
+    def flush(self) -> None:
+        if self._orig is not None:
+            with contextlib.suppress(Exception):
+                self._orig.flush()
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._orig, name)
+
+def _collect_stderr_tail(job_path: Path, buf: Optional[io.StringIO], max_bytes: int = 2048) -> str:
+    file_tail = _read_stderr_tail(job_path.with_suffix(".stderr"), max_bytes=max_bytes)
+    mem_tail = ""
+    if buf is not None:
+        raw = buf.getvalue().encode("utf-8", errors="replace")
+        if len(raw) > max_bytes:
+            raw = raw[-max_bytes:]
+        mem_tail = raw.decode("utf-8", errors="replace").strip()
+    if file_tail and mem_tail and mem_tail not in file_tail:
+        joined = (file_tail + "\n" + mem_tail).encode("utf-8", errors="replace")
+        return joined[-max_bytes:].decode("utf-8", errors="replace").strip()
+    return file_tail or mem_tail
+
+def _respawn_dead_worker_once(job_path: Path, fallback: Dict[str, Any], stderr_tail: str) -> Optional[Dict[str, Any]]:
+    job_id = str(fallback.get("job_id") or job_path.stem)
+    def _prep_retry(rec: Dict[str, Any]) -> None:
+        if str(rec.get("status") or "") in ("queued", "running") and int(rec.get("retry_count") or 0) == 0 and str(rec.get("phase") or "") in _RETRYABLE_WORKER_PHASES and not _is_non_retryable_text(rec.get("error")):
+            rec["retry_count"] = 1
+            rec["last_phase"] = str(rec.get("phase") or "")
+            rec["last_error"] = rec.get("error") or "Worker process exited unexpectedly before completion."
+            if stderr_tail:
+                rec["stderr_tail"] = stderr_tail
+            rec["status"] = "queued"
+            rec["pid"] = None
+            rec["pid_start_ticks"] = None
+    updated = _mutate_job(job_path, _prep_retry, fallback_record=fallback)
+    if str(updated.get("status") or "") != "queued" or int(updated.get("retry_count") or 0) != 1:
+        return None
+    if not Path(__file__).is_file():
+        return updated
+    w_cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "_worker", "--job-id", job_id] + (["--no-cache"] if updated.get("no_cache") else [])
+    stderr_fd: Optional[int] = None
+    try:
+        stderr_fd = os.open(str(job_path.with_suffix(".stderr")), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        proc = subprocess.Popen(w_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_fd, start_new_session=True, close_fds=True, env={**os.environ, **_worker_env_vars(updated, job_path)})
+        _track_spawned_worker_pid(proc.pid, proc=proc)
+        ticks = proc_start_ticks(proc.pid)
+        return _mutate_job(job_path, lambda rec: rec.update({"pid": proc.pid, **({"pid_start_ticks": ticks} if ticks else {})}) if not _is_terminal_job_status(rec.get("status")) else None, fallback_record=updated)
+    except Exception as exc:
+        return _mutate_job(job_path, lambda rec: _err_stamp(rec, f"Retry worker spawn failed: {type(exc).__name__}: {exc}") if not _is_terminal_job_status(rec.get("status")) else None, fallback_record=updated)
+    finally:
+        if stderr_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(stderr_fd)
+
+def _admit_heavy_slot_or_cascade(job: Mapping[str, Any], job_path: Path, cfg: Mapping[str, Any], em: str, et: str, files_arg: Optional[List[str]], b_root: Optional[Path]) -> Tuple[str, str, str, str, Optional[str], Optional[str]]:
+    """Wait up to AGY_BRIDGE_HEAVY_WAIT_CAP_S (default 30s) when heavy slots are saturated, then cascade or defer."""
+    mode = str(job.get("mode") or "auto")
+    pool = job.get("pool")
+    if mode in ("local-llm", "http-api", "bundle") or pool == "local-llm" or not is_heavy_request(em, et):
+        return ("admit", em, et, mode, pool, None)
+    max_tabs = resolve_max_parallel_tabs(cfg=cfg, env=os.environ)
+    max_heavy = resolve_max_heavy_tabs(max_slots=max_tabs, cfg=cfg, env=os.environ)
+    slots = get_browser_slot_summary(bridge_root=b_root, max_slots=max_tabs, max_heavy_slots=max_heavy)
+    if not isinstance(slots, dict) or not bool(slots.get("heavy_all_busy", False)):
+        return ("admit", em, et, mode, pool, None)
+    cap_s = _resolve_heavy_wait_cap_s()
+    dl = time.monotonic() + cap_s
+    step = min(0.25, max(0.005, cap_s / 4.0))
+    while time.monotonic() < dl:
+        disk = _read_job_file(job_path)
+        if isinstance(disk, Mapping) and _is_terminal_job_status(disk.get("status")):
+            return ("terminal", em, et, mode, pool, None)
+        time.sleep(min(step, max(0.001, dl - time.monotonic())))
+        slots = get_browser_slot_summary(bridge_root=b_root, max_slots=max_tabs, max_heavy_slots=max_heavy)
+        if not isinstance(slots, dict) or not bool(slots.get("heavy_all_busy", False)):
+            return ("admit", em, et, mode, pool, None)
+    if is_strict_heavy_task(job, em, et):
+        return ("defer", em, et, mode, pool, "heavy_slots_saturated")
+    normal_free = (not bool(slots.get("all_busy", False))) and int(slots.get("free_slots") or 0) > 0
+    if not normal_free and _is_local_failover_eligible(job, cfg) and _probe_local_llm_for_failover(cfg):
+        llm_m = str(cfg.get("local_llm_model") or DEFAULT_AUTOPILOT_CONFIG["local_llm_model"])
+        return ("cascade", llm_m, "Low", "local-llm", "local-llm", "heavy_slot_saturated_30s")
+    return ("cascade", "4 Hydrogen", "High", mode, pool, "heavy_slot_saturated_30s")
+
+def _run_background_worker(job_id: str, *, no_cache: Optional[bool] = None) -> int:
+    """Hardened detached worker entrypoint with crash trap, SIGTERM/atexit safety, heavy admission, failover, and 1x retry."""
+    return _execute_worker_job(job_id, no_cache=no_cache)
+
 def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
     """Internal detached worker entrypoint: executes a queued job via bridge.cmd_run."""
     job_path, t0, my_ticks = _job_file_path(job_id), time.monotonic(), proc_start_ticks(os.getpid())
-    try: job = _mutate_job(job_path, lambda rec: rec.update({"status": "running", "pid": os.getpid(), "pid_start_ticks": my_ticks, "started_at": _utc_now_iso()}) if not _is_terminal_job_status(rec.get("status")) else None)
-    except (FileNotFoundError, OSError): return 1
-    if _is_terminal_job_status(job.get("status")): return 0
+    disk0 = _read_job_file(job_path)
+    if disk0 is None:
+        return 1
+    if _is_terminal_job_status(disk0.get("status")):
+        return 0
+    job: Dict[str, Any] = dict(disk0)
+    stderr_buf = io.StringIO()
+    orig_stderr = sys.stderr
+    trap: Dict[str, Any] = {"phase": "probe", "finished": False, "signal": None, "returncode": 0}
+    prev_sigterm: Any = None
+    has_main_sig = threading.current_thread() is threading.main_thread()
+
+    def _on_sigterm(signum: int, _frame: Any) -> None:
+        trap["signal"] = int(signum)
+        trap["returncode"] = 128 + int(signum)
+        raise _WorkerSignalInterrupt(signum)
+
+    def _atexit_safety_net() -> None:
+        if trap.get("finished"):
+            return
+        with contextlib.suppress(Exception):
+            cur = _read_job_file(job_path)
+            if cur is None or _is_terminal_job_status(cur.get("status")):
+                return
+            stail = _collect_stderr_tail(job_path, stderr_buf)
+            sig_v = trap.get("signal")
+            rc_v = int(trap.get("returncode") or (128 + sig_v if sig_v else 1))
+            ph_v = str(trap.get("phase") or "probe")
+            err_m = f"Worker exited unexpectedly during phase={ph_v} (rc={rc_v}, signal={sig_v})"
+            _finish_worker_job(
+                job_path,
+                cur,
+                "error",
+                int(round((time.monotonic() - t0) * 1000)),
+                lambda rec: rec.update({
+                    "phase": ph_v,
+                    "returncode": rc_v,
+                    **({"signal": sig_v} if sig_v is not None else {}),
+                    **({"stderr_tail": stail} if stail else {}),
+                    "error": rec.get("error") or err_m,
+                }),
+                corr_status="error",
+                corr_note=err_m,
+                lock_timeout_s=2.0,
+            )
+
+    sys.stderr = _TeeStderr(orig_stderr, stderr_buf)  # type: ignore[assignment]
+    if has_main_sig:
+        with contextlib.suppress(Exception):
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _on_sigterm)
+    atexit.register(_atexit_safety_net)
     wd_timer: Optional[threading.Timer] = None
-    with _scoped_worker_env(job, job_path):
-        try:
-            init_t = int(job["timeout_seconds"]) if job.get("timeout_seconds") is not None and str(job["timeout_seconds"]).lstrip("-").isdigit() else 180
-            wd_mode = str(job.get("mode") or "auto")
-            wd_s = compute_worker_watchdog_s(init_t, wd_mode)
-            wd_timer = _start_worker_watchdog(job_path, job, t0, wd_s)
+    try:
+        with _scoped_worker_env(job, job_path):
             if mock_reply := _s(os.environ.get("AGY_BRIDGE_MOCK_WORKER_REPLY")):
-                if (md := float(os.environ.get("AGY_BRIDGE_MOCK_WORKER_DELAY_S", "0") or "0")) > 0: time.sleep(min(5.0, md))
+                job = _mutate_job(job_path, lambda rec: rec.update({"status": "running", "pid": os.getpid(), "pid_start_ticks": my_ticks, "started_at": _utc_now_iso(), "phase": "probe"}) if not _is_terminal_job_status(rec.get("status")) else None)
+                if _is_terminal_job_status(job.get("status")):
+                    trap["finished"] = True
+                    return 0
+                init_t = int(job["timeout_seconds"]) if job.get("timeout_seconds") is not None and str(job["timeout_seconds"]).lstrip("-").isdigit() else 180
+                wd_timer = _start_worker_watchdog(job_path, job, t0, compute_worker_watchdog_s(init_t, str(job.get("mode") or "auto")))
+                if (md := float(os.environ.get("AGY_BRIDGE_MOCK_WORKER_DELAY_S", "0") or "0")) > 0:
+                    time.sleep(min(5.0, md))
                 if wd_timer is not None:
                     wd_timer.cancel()
-                _finish_worker_job(job_path, job, "done", int(round((time.monotonic() - t0) * 1000)), lambda rec: rec.update({"channel": "mock-warm-pool", "task_id": f"mock-{job_id}", "result_text": mock_reply[:MAX_RESULT_STORED_CHARS], "result_preview": mock_reply[:300], "usage_tokens": {"input_est": max(1, len(str(rec.get("prompt") or "")) // 4), "output_est": max(1, len(mock_reply) // 4)}}), corr_status="complete")
+                trap["phase"] = "finalize"
+                _finish_worker_job(job_path, job, "done", int(round((time.monotonic() - t0) * 1000)), lambda rec: rec.update({"phase": "finalize", "channel": "mock-warm-pool", "task_id": f"mock-{job_id}", "result_text": mock_reply[:MAX_RESULT_STORED_CHARS], "result_preview": mock_reply[:300], "usage_tokens": {"input_est": max(1, len(str(rec.get("prompt") or "")) // 4), "output_est": max(1, len(mock_reply) // 4)}}), corr_status="complete")
+                trap["finished"] = True
                 return 0
-            if (rs := str(_REPO_ROOT)) not in sys.path: sys.path.insert(0, rs)
-            import bridge  # noqa: E402
+
             cfg, nl, files_arg = load_autopilot_config(), bool(job.get("no_launch", False)) or effective_no_launch(), _flatten_files_list(job.get("files"))
+            b_root = Path(str(job["bridge_root"])).expanduser().resolve() if job.get("bridge_root") else None
             em, et, def_t = resolve_model_routing(cfg, task_type=str(job.get("task_type") or "research"), files=files_arg, diff=bool(job.get("diff", False)), model=job.get("model"), thinking=job.get("thinking"), source=str(job.get("source") or "mcp_background"))
+            eff_mode, eff_pool = str(job.get("mode") or "auto"), job.get("pool")
+            cascade_reason: Optional[str] = None
+            failover_reason: Optional[str] = None
+
+            adm_act, em, et, eff_mode, eff_pool, adm_reason = _admit_heavy_slot_or_cascade(job, job_path, cfg, em, et, files_arg, b_root)
+            if adm_act == "terminal":
+                trap["finished"] = True
+                return 0
+            if adm_act == "defer":
+                trap["finished"] = True
+                _finish_worker_job(
+                    job_path,
+                    job,
+                    "busy_deferred",
+                    int(round((time.monotonic() - t0) * 1000)),
+                    lambda rec: rec.update({
+                        "pid": os.getpid(),
+                        "pid_start_ticks": my_ticks,
+                        "phase": "probe",
+                        "retry_after_s": DEFAULT_BUSY_DEFER_RETRY_AFTER_S,
+                        "deferred_reason": "heavy_slots_saturated",
+                        "error": f"Heavy slots saturated past {_resolve_heavy_wait_cap_s():.0f}s cap; deferred (retry_after_s={DEFAULT_BUSY_DEFER_RETRY_AFTER_S}).",
+                    }),
+                    corr_status="error",
+                    corr_note="heavy_slots_saturated",
+                )
+                return 0
+            if adm_act == "cascade":
+                cascade_reason = adm_reason
+
+            def _mark_running(rec: Dict[str, Any]) -> None:
+                if _is_terminal_job_status(rec.get("status")):
+                    return
+                rec.update({"status": "running", "pid": os.getpid(), "pid_start_ticks": my_ticks, "started_at": rec.get("started_at") or _utc_now_iso(), "phase": "probe", "model": em, "thinking": et, "mode": eff_mode})
+                if eff_pool is not None:
+                    rec["pool"] = eff_pool
+                if cascade_reason:
+                    rec["cascade_reason"] = cascade_reason
+
+            job = _mutate_job(job_path, _mark_running, fallback_record=job)
+            if _is_terminal_job_status(job.get("status")):
+                trap["finished"] = True
+                return 0
+
             comp_t = compute_volume_aware_timeout(def_t, files=files_arg, project=job.get("project"))
             raw_t = int(job["timeout_seconds"]) if job.get("timeout_seconds") is not None and str(job["timeout_seconds"]).lstrip("-").isdigit() else None
             eff_t = max(10, min(MAX_JOB_TIMEOUT_SECONDS, raw_t if (raw_t is not None and (_s(job.get("timeout_source")).lower() == "explicit" or raw_t > comp_t)) else comp_t))
-            new_wd_s = compute_worker_watchdog_s(eff_t, wd_mode)
-            if abs(new_wd_s - wd_s) > 1.0:
-                wd_timer.cancel()
-                wd_s = new_wd_s
-                wd_timer = _start_worker_watchdog(job_path, job, t0, wd_s)
-            is_sc = (_s(job.get("caller_kind")).lower() == "swarm_sidecar") or _s(job.get("source")).lower().startswith("swarm_sidecar")
-            job_cons = False if is_sc else (job["consumed_by_agy"] if isinstance(job.get("consumed_by_agy"), bool) else False)
-            res = bridge.cmd_run(argparse.Namespace(
-                bridge_root=job.get("bridge_root"), remote=None, no_sync=True, async_sync=True, type=job.get("task_type") or "research",
-                title=job.get("title") or "Background Bridge Task", project=job.get("project"), files=files_arg, diff=bool(job.get("diff", False)),
-                from_brain=job.get("from_brain"), model=em, thinking=et, instructions=job.get("prompt") or "", mode=job.get("mode") or "auto",
-                transport=job.get("transport") or "auto", timeout=eff_t, llm_url=str(cfg.get("local_llm_url") or bridge.DEFAULT_LLM_URL),
-                llm_model=str(cfg.get("local_llm_model") or bridge.DEFAULT_LLM_MODEL), gem_url=job.get("account_url") or None,
-                account_url=job.get("account_url") or None, preset=job.get("preset") or None,
-                compact=bool(job["compact"]) if job.get("compact") is not None else bool(cfg.get("compact_output_default", True)),
-                reuse_existing=bool(job.get("reuse_existing", False)) or nl, no_launch=nl, no_cache=(bool(no_cache) or bool(job.get("no_cache", False))), synthetic=bool(job.get("synthetic", False)),
-                timeout_explicit=True,
-                model_explicit=(bool(job["model_explicit"]) if job.get("model_explicit") is not None else bool(job.get("model"))),
-                thinking_explicit=(bool(job["thinking_explicit"]) if job.get("thinking_explicit") is not None else bool(job.get("thinking"))),
-                pool=job.get("pool") or None, source=job.get("source") or "mcp_background",
-                decision_id=_s(job.get("decision_id")) or None, trigger_id=_s(job.get("trigger_id")) or None,
-                session_hash=_s(job.get("session_hash")) or None, offload_id=_s(job.get("offload_id")) or None,
-                attempt_id=_s(job.get("attempt_id")) or None, caller_kind=_s(job.get("caller_kind")) or None,
-                agy_session_id=_s(job.get("agy_session_id")) or None, root_session_hash=_s(job.get("root_session_hash")) or None,
-                artifact_content_sha256=_s(job.get("artifact_content_sha256")) or None, consumed_by_agy=job_cons,
-            ))
-            elapsed_ms, rpath = int(round((time.monotonic() - t0) * 1000)), res.get("archived_result") or res.get("result_path") or res.get("outbox_result")
-            rtext = (Path(rpath).read_text(encoding="utf-8", errors="replace") if isinstance(rpath, str) and os.path.isfile(rpath) else "") or next((res[k] for k in ("result_md", "reply_preview", "bundle_instructions") if isinstance(res.get(k), str)), "")
-            def _fill_done(rec: Dict[str, Any]) -> None:
-                rec.update({"task_id": res.get("task_id") or res.get("taskId"), "channel": res.get("channel") or res.get("mode"), "result_path": rpath, "result_text": rtext[:MAX_RESULT_STORED_CHARS], "result_preview": rtext[:300], "usage_tokens": {"input_est": res.get("input_tokens_est") or res.get("estimated_input_tokens"), "output_est": res.get("output_tokens_est") or res.get("estimated_output_tokens"), "saved_est": res.get("estimated_saved_tokens"), "prompt_tokens_est": res.get("prompt_tokens_est"), "bundle_tokens_est": res.get("bundle_tokens_est"), "input_scope": res.get("input_scope")}})
-                if (cu := _s(res.get("chat_url"))) and not _is_bare_or_missing_chat_url(cu): rec["chat_url"] = cu
-                for rk, rf in (("slot_id", False), ("queue_wait_ms", True), ("account_index", False), ("cascade_hops", False), ("reingest_saved_tokens_est", False)): _set_int_field(rec, rk, res.get(rk), round_float=rf)
-                if res.get("pool") is not None: rec["pool"] = str(res["pool"])
-                if res.get("preset") is not None and not rec.get("preset"): rec["preset"] = str(res["preset"])
-                if res.get("response_cache_hit") is not None: rec["response_cache_hit"] = bool(res["response_cache_hit"])
-            raw_st = _s(res.get("status") or "OK").upper()
-            if wd_timer is not None:
-                wd_timer.cancel()
-            _finish_worker_job(job_path, job, "done", elapsed_ms, _fill_done, corr_status=("partial" if "PARTIAL" in raw_st else ("error" if raw_st in ("ERROR", "FAIL", "FAILED") or res.get("error") else "complete")))
-            return 0
-        except BaseException as exc:
-            elapsed_ms, raw_exc = int(round((time.monotonic() - t0) * 1000)), str(exc)
-            err_msg, exc_cu, exc_tid, exc_pmd = f"{type(exc).__name__}: {raw_exc[:600]}", _s(getattr(exc, "chat_url", "")), _s(getattr(exc, "task_id", "")), str(getattr(exc, "partial_md", "") or "")
-            exc_pc = int(getattr(exc, "partial_chars")) if isinstance(getattr(exc, "partial_chars", None), int) else len(exc_pmd)
-            exc_pp, exc_ppath = exc_pmd[:4000], _s(getattr(exc, "partial_path", ""))
-            if not exc_ppath and (mp := re.search(r"Partial sanitized output saved to:\s*([^\r\n]+)", raw_exc)): exc_ppath = mp.group(1).strip()
-            if not exc_ppath and exc_tid:
-                with contextlib.suppress(OSError):
-                    if (cp := resolve_bridge_root(job.get("bridge_root")) / "02_OUTBOX" / f"{exc_tid}.partial.md").is_file(): exc_ppath = str(cp)
-            def _fill_err(rec: Dict[str, Any]) -> None:
-                if exc_tid and not rec.get("task_id"): rec["task_id"] = exc_tid
-                _set_int_field(rec, "slot_id", getattr(exc, "slot_id", None))
-                _set_int_field(rec, "queue_wait_ms", getattr(exc, "queue_wait_ms", None), round_float=True)
-                if exc_pc > 0 or exc_pp: rec["partial_chars"] = exc_pc
-                if exc_pp: rec["partial_preview"] = exc_pp
-                if exc_ppath: rec["partial_path"] = exc_ppath
-                if exc_cu and not _is_bare_or_missing_chat_url(exc_cu): rec["chat_url"] = exc_cu
-                _populate_chat_url_from_sidecar(rec, job_path)
-                rcu = _s(rec.get("chat_url"))
-                rec["error"] = f"{err_msg} (chat_url={rcu})" if (rcu and rcu not in err_msg) else err_msg
-            if wd_timer is not None:
-                wd_timer.cancel()
-            job = _finish_worker_job(job_path, job, "error", elapsed_ms, _fill_err)
-            _emit_worker_correlation(job, status="error", elapsed_ms=elapsed_ms, note=job.get("error") or err_msg)
-            return 1
-        finally:
-            if wd_timer is not None:
-                wd_timer.cancel()
+            wd_s = compute_worker_watchdog_s(eff_t, eff_mode)
+            wd_timer = _start_worker_watchdog(job_path, job, t0, wd_s)
+
+            if (rs := str(_REPO_ROOT)) not in sys.path:
+                sys.path.insert(0, rs)
+            import bridge  # noqa: E402
+
+            for attempt in range(2):
+                trap["phase"] = "probe"
+                try:
+                    if eff_mode not in ("local-llm", "http-api", "bundle") and eff_pool != "local-llm":
+                        wr = _try_import("web_relay")
+                        if wr is not None and callable(getattr(wr, "_preflight_web_circuit_and_proxy", None)):
+                            try:
+                                wr._preflight_web_circuit_and_proxy(bridge_root=b_root)
+                            except Exception as cb_exc:
+                                if _is_circuit_open_error(cb_exc) and _is_local_failover_eligible(job, cfg) and _probe_local_llm_for_failover(cfg):
+                                    eff_mode, eff_pool = "local-llm", "local-llm"
+                                    em, et = str(cfg.get("local_llm_model") or DEFAULT_AUTOPILOT_CONFIG["local_llm_model"]), "Low"
+                                    failover_reason = "web_circuit_breaker"
+                                    job = _mutate_job(job_path, lambda rec: rec.update({"mode": eff_mode, "pool": eff_pool, "model": em, "thinking": et, "failover_reason": failover_reason}) if not _is_terminal_job_status(rec.get("status")) else None, fallback_record=job)
+                                else:
+                                    raise
+                    is_sc = (_s(job.get("caller_kind")).lower() == "swarm_sidecar") or _s(job.get("source")).lower().startswith("swarm_sidecar")
+                    job_cons = False if is_sc else (job["consumed_by_agy"] if isinstance(job.get("consumed_by_agy"), bool) else False)
+                    ns_kw = dict(
+                        bridge_root=job.get("bridge_root"), remote=None, no_sync=True, async_sync=True, type=job.get("task_type") or "research",
+                        title=job.get("title") or "Background Bridge Task", project=job.get("project"), files=files_arg, diff=bool(job.get("diff", False)),
+                        from_brain=job.get("from_brain"), model=em, thinking=et, instructions=job.get("prompt") or "", mode=eff_mode,
+                        transport=job.get("transport") or "auto", timeout=eff_t, llm_url=str(cfg.get("local_llm_url") or bridge.DEFAULT_LLM_URL),
+                        llm_model=str(cfg.get("local_llm_model") or bridge.DEFAULT_LLM_MODEL), gem_url=job.get("account_url") or None,
+                        account_url=job.get("account_url") or None, preset=job.get("preset") or None,
+                        compact=bool(job["compact"]) if job.get("compact") is not None else bool(cfg.get("compact_output_default", True)),
+                        reuse_existing=bool(job.get("reuse_existing", False)) or nl, no_launch=nl, no_cache=(bool(no_cache) or bool(job.get("no_cache", False))), synthetic=bool(job.get("synthetic", False)),
+                        timeout_explicit=True,
+                        model_explicit=(bool(job["model_explicit"]) if job.get("model_explicit") is not None else bool(job.get("model"))),
+                        thinking_explicit=(bool(job["thinking_explicit"]) if job.get("thinking_explicit") is not None else bool(job.get("thinking"))),
+                        pool=eff_pool or None, source=job.get("source") or "mcp_background",
+                        decision_id=_s(job.get("decision_id")) or None, trigger_id=_s(job.get("trigger_id")) or None,
+                        session_hash=_s(job.get("session_hash")) or None, offload_id=_s(job.get("offload_id")) or None,
+                        attempt_id=_s(job.get("attempt_id")) or None, caller_kind=_s(job.get("caller_kind")) or None,
+                        agy_session_id=_s(job.get("agy_session_id")) or None, root_session_hash=_s(job.get("root_session_hash")) or None,
+                        artifact_content_sha256=_s(job.get("artifact_content_sha256")) or None, consumed_by_agy=job_cons,
+                    )
+                    try:
+                        res = bridge.cmd_run(argparse.Namespace(**ns_kw))
+                    except BaseException as run_exc:
+                        if eff_mode != "local-llm" and _is_circuit_open_error(run_exc) and _is_local_failover_eligible(job, cfg) and _probe_local_llm_for_failover(cfg):
+                            eff_mode, eff_pool = "local-llm", "local-llm"
+                            em, et = str(cfg.get("local_llm_model") or DEFAULT_AUTOPILOT_CONFIG["local_llm_model"]), "Low"
+                            failover_reason = "web_circuit_breaker"
+                            ns_kw.update({"mode": eff_mode, "pool": eff_pool, "model": em, "thinking": et})
+                            job = _mutate_job(job_path, lambda rec: rec.update({"mode": eff_mode, "pool": eff_pool, "model": em, "thinking": et, "failover_reason": failover_reason}) if not _is_terminal_job_status(rec.get("status")) else None, fallback_record=job)
+                            res = bridge.cmd_run(argparse.Namespace(**ns_kw))
+                        else:
+                            raise
+                    trap["phase"] = "finalize"
+                    elapsed_ms, rpath = int(round((time.monotonic() - t0) * 1000)), res.get("archived_result") or res.get("result_path") or res.get("outbox_result")
+                    rtext = (Path(rpath).read_text(encoding="utf-8", errors="replace") if isinstance(rpath, str) and os.path.isfile(rpath) else "") or next((res[k] for k in ("result_md", "reply_preview", "bundle_instructions") if isinstance(res.get(k), str)), "")
+                    def _fill_done(rec: Dict[str, Any]) -> None:
+                        rec.update({"phase": "finalize", "model": em, "thinking": et, "mode": eff_mode, "task_id": res.get("task_id") or res.get("taskId"), "channel": res.get("channel") or res.get("mode"), "result_path": rpath, "result_text": rtext[:MAX_RESULT_STORED_CHARS], "result_preview": rtext[:300], "usage_tokens": {"input_est": res.get("input_tokens_est") or res.get("estimated_input_tokens"), "output_est": res.get("output_tokens_est") or res.get("estimated_output_tokens"), "saved_est": res.get("estimated_saved_tokens"), "prompt_tokens_est": res.get("prompt_tokens_est"), "bundle_tokens_est": res.get("bundle_tokens_est"), "input_scope": res.get("input_scope")}})
+                        if (cu := _s(res.get("chat_url"))) and not _is_bare_or_missing_chat_url(cu): rec["chat_url"] = cu
+                        for rk, rf in (("slot_id", False), ("queue_wait_ms", True), ("account_index", False), ("cascade_hops", False), ("reingest_saved_tokens_est", False)): _set_int_field(rec, rk, res.get(rk), round_float=rf)
+                        if res.get("pool") is not None: rec["pool"] = str(res["pool"])
+                        elif eff_pool is not None: rec["pool"] = str(eff_pool)
+                        if cascade_reason: rec["cascade_reason"] = cascade_reason
+                        if failover_reason: rec["failover_reason"] = failover_reason
+                        if res.get("preset") is not None and not rec.get("preset"): rec["preset"] = str(res["preset"])
+                        if res.get("response_cache_hit") is not None: rec["response_cache_hit"] = bool(res["response_cache_hit"])
+                    raw_st = _s(res.get("status") or "OK").upper()
+                    if wd_timer is not None:
+                        wd_timer.cancel()
+                    trap["finished"] = True
+                    _finish_worker_job(job_path, job, "done", elapsed_ms, _fill_done, corr_status=("partial" if "PARTIAL" in raw_st else ("error" if raw_st in ("ERROR", "FAIL", "FAILED") or res.get("error") else "complete")))
+                    return 0
+                except BaseException as exc:
+                    elapsed_ms, raw_exc = int(round((time.monotonic() - t0) * 1000)), str(exc)
+                    phase = _infer_error_phase(exc, str(trap.get("phase") or "probe"))
+                    trap["phase"] = phase
+                    stail = _collect_stderr_tail(job_path, stderr_buf)
+                    sig_v = trap.get("signal")
+                    rc_v = int(getattr(exc, "code", 1) or 1) if isinstance(exc, SystemExit) else (128 + int(sig_v) if sig_v else 1)
+                    disk_now = _read_job_file(job_path)
+                    if isinstance(disk_now, Mapping) and str(disk_now.get("status") or "") == "cancelled":
+                        trap["finished"] = True
+                        return rc_v
+                    cur_retry = int((disk_now or job).get("retry_count") or 0)
+                    can_retry = (
+                        attempt == 0
+                        and cur_retry == 0
+                        and not isinstance(exc, _WorkerSignalInterrupt)
+                        and phase in _RETRYABLE_WORKER_PHASES
+                        and not _is_non_retryable_worker_error(exc, disk_now)
+                    )
+                    if can_retry:
+                        retry_err = f"{type(exc).__name__}: {raw_exc[:400]}"
+                        def _bump_retry(rec: Dict[str, Any]) -> None:
+                            if not _is_terminal_job_status(rec.get("status")):
+                                rec.update({"status": "queued", "retry_count": 1, "last_phase": phase, "last_error": retry_err, "phase": phase})
+                                if stail:
+                                    rec["stderr_tail"] = stail
+                        job = _mutate_job(job_path, _bump_retry, fallback_record=job)
+                        if str(job.get("status") or "") == "queued":
+                            job = _mutate_job(job_path, lambda rec: rec.update({"status": "running", "phase": "probe"}) if not _is_terminal_job_status(rec.get("status")) else None, fallback_record=job)
+                            if not _is_terminal_job_status(job.get("status")):
+                                continue
+                    err_msg, exc_cu, exc_tid, exc_pmd = f"{type(exc).__name__}: {raw_exc[:600]}", _s(getattr(exc, "chat_url", "")), _s(getattr(exc, "task_id", "")), str(getattr(exc, "partial_md", "") or "")
+                    exc_pc = int(getattr(exc, "partial_chars")) if isinstance(getattr(exc, "partial_chars", None), int) else len(exc_pmd)
+                    exc_pp, exc_ppath = exc_pmd[:4000], _s(getattr(exc, "partial_path", ""))
+                    if not exc_ppath and (mp := re.search(r"Partial sanitized output saved to:\s*([^\r\n]+)", raw_exc)): exc_ppath = mp.group(1).strip()
+                    if not exc_ppath and exc_tid:
+                        with contextlib.suppress(OSError):
+                            if (cp := resolve_bridge_root(job.get("bridge_root")) / "02_OUTBOX" / f"{exc_tid}.partial.md").is_file(): exc_ppath = str(cp)
+                    def _fill_err(rec: Dict[str, Any]) -> None:
+                        rec["phase"] = phase
+                        rec["returncode"] = rc_v
+                        if sig_v is not None:
+                            rec["signal"] = sig_v
+                        if stail:
+                            rec["stderr_tail"] = stail
+                        if cascade_reason:
+                            rec["cascade_reason"] = cascade_reason
+                        if failover_reason:
+                            rec["failover_reason"] = failover_reason
+                        if exc_tid and not rec.get("task_id"): rec["task_id"] = exc_tid
+                        _set_int_field(rec, "slot_id", getattr(exc, "slot_id", None))
+                        _set_int_field(rec, "queue_wait_ms", getattr(exc, "queue_wait_ms", None), round_float=True)
+                        if exc_pc > 0 or exc_pp: rec["partial_chars"] = exc_pc
+                        if exc_pp: rec["partial_preview"] = exc_pp
+                        if exc_ppath: rec["partial_path"] = exc_ppath
+                        if exc_cu and not _is_bare_or_missing_chat_url(exc_cu): rec["chat_url"] = exc_cu
+                        _populate_chat_url_from_sidecar(rec, job_path)
+                        rcu = _s(rec.get("chat_url"))
+                        rec["error"] = f"{err_msg} (chat_url={rcu})" if (rcu and rcu not in err_msg) else err_msg
+                    if wd_timer is not None:
+                        wd_timer.cancel()
+                    trap["finished"] = True
+                    job = _finish_worker_job(job_path, job, "error", elapsed_ms, _fill_err)
+                    _emit_worker_correlation(job, status="error", elapsed_ms=elapsed_ms, note=job.get("error") or err_msg)
+                    return rc_v
+    finally:
+        if wd_timer is not None:
+            wd_timer.cancel()
+        with contextlib.suppress(Exception):
+            atexit.unregister(_atexit_safety_net)
+        if has_main_sig and prev_sigterm is not None:
+            with contextlib.suppress(Exception):
+                signal.signal(signal.SIGTERM, prev_sigterm)
+        sys.stderr = orig_stderr
+    return 1
 
 def _emit_worker_correlation(job: Mapping[str, Any], *, status: str, elapsed_ms: Optional[int] = None, note: str = "") -> None:
     if not (job.get("trigger_id") or job.get("decision_id")): return
@@ -1072,5 +1488,17 @@ def _main(argv: Optional[List[str]] = None) -> int:
     p_w = parser.add_subparsers(dest="cmd", required=True).add_parser("_worker")
     p_w.add_argument("--job-id", required=True)
     p_w.add_argument("--no-cache", action="store_true", default=False)
-    return _execute_worker_job(args.job_id, no_cache=bool(args.no_cache)) if (args := parser.parse_args(argv)).cmd == "_worker" else 1
+    args = parser.parse_args(argv)
+    if args.cmd != "_worker":
+        return 1
+    try:
+        return _run_background_worker(args.job_id, no_cache=bool(args.no_cache))
+    except BaseException as exc:
+        with contextlib.suppress(Exception):
+            jp = _job_file_path(args.job_id)
+            cur = _read_job_file(jp)
+            if cur is not None and not _is_terminal_job_status(cur.get("status")):
+                stail = _read_stderr_tail(jp.with_suffix(".stderr"))
+                _finish_worker_job(jp, cur, "error", 0, lambda rec: rec.update({"phase": str(rec.get("phase") or "probe"), "returncode": 1, **({"stderr_tail": stail} if stail else {}), "error": f"{type(exc).__name__}: {str(exc)[:400]}"}))
+        return 1
 if __name__ == "__main__": raise SystemExit(_main())

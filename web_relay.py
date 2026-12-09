@@ -47,6 +47,17 @@ RELAY_IPC_SWEEP_MAX_AGE_S = 600.0
 DEFAULT_UPLOAD_STALL_FAST_FAIL_S = network_profile.UPLOAD_READY_FALLBACK_SECONDS
 MIN_UPLOAD_STALL_FAST_FAIL_S, MAX_UPLOAD_STALL_FAST_FAIL_S = 0.5, 120.0
 CIRCUIT_BREAKER_COOLDOWN_SECONDS, CIRCUIT_BREAKER_DECAY_SECONDS, CIRCUIT_BREAKER_RECOVERY_STREAK, CIRCUIT_BREAKER_MIN_TABS = 30.0, 900.0, 5, 2
+WEB_CIRCUIT_BREAKER_TTL_S = 300.0
+DEFAULT_TTFT_LIGHT_S, DEFAULT_TTFT_HEAVY_S = 25.0, 45.0
+DEFAULT_WATCHDOG_IDLE_S, DEFAULT_WATCHDOG_THINKING_IDLE_S = 30.0, 45.0
+DEFAULT_MAX_WALL_LIGHT_S, DEFAULT_MAX_WALL_HEAVY_S = 150.0, 240.0
+DEFAULT_TAB_PREFLIGHT_BUDGET_S = 1.0
+_SORRY_OR_429_OR_CAPTCHA_RE = re.compile(
+    r"(?:(?:^|[^a-z0-9])(?:http(?:/[0-9.]+)?|(?:http_)?status(?:\s*code|_code)?|code|rate[\s_-]*limit|error)\s*[:=\s]\s*|^\s*|:\s*)429(?:\b|\s*$)"
+    r"|\b429\s+(?:too\s+many|rate[\s_-]*limit|error)\b"
+    r"|too\s+many\s+requests|\bcaptcha\b|recaptcha|turnstile|verify\s+you\s+are\s+human|unusual\s+traffic|sorry/index|/sorry\b",
+    re.I,
+)
 
 _RATE_LIMIT_RE = re.compile(
     r"(?:(?:^|[^a-z0-9])(?:http(?:/[0-9.]+)?|(?:http_)?status(?:\s*code|_code)?|code|rate[\s_-]*limit|error)\s*[:=\s]\s*|^\s*|:\s*)429(?:\b|\s*$)"
@@ -100,6 +111,7 @@ _JS_SNIPPETS = {
     "fetch_b64": "(async () => { try { const u = __URL__, r = await fetch(u, u.startsWith('blob:') ? {} : {credentials: 'include'}); if (!r.ok) return ''; const blob = await r.blob(); return await new Promise(res => { const fr = new FileReader(); fr.onloadend = () => res(typeof fr.result === 'string' ? fr.result : ''); fr.onerror = () => res(''); fr.readAsDataURL(blob); }); } catch (_e) { return ''; } })()",
     "canvas_b64": "(() => { try { const u = __URL__, im = Array.from(document.querySelectorAll('model-response img')).find(x => (x.currentSrc || x.src || '') === u); if (!im || !im.naturalWidth || !im.naturalHeight) return ''; const c = document.createElement('canvas'); c.width = im.naturalWidth; c.height = im.naturalHeight; c.getContext('2d').drawImage(im, 0, 0); return c.toDataURL('image/png'); } catch (_e) { return ''; } })()",
     "img_rect": "(() => { const u = __URL__, im = Array.from(document.querySelectorAll('model-response img')).find(x => (x.currentSrc || x.src || '') === u); if (!im) return null; im.scrollIntoView({block: 'center', inline: 'center'}); const r = im.getBoundingClientRect(); return (!r || r.width < 10 || r.height < 10) ? null : {x: Math.max(0, r.x), y: Math.max(0, r.y), width: r.width, height: r.height}; })()",
+    "preflight_tab": "(() => { const href = String(location.href || ''), host = String(location.hostname || '').toLowerCase(), path = String(location.pathname || '').toLowerCase(), rs = String(document.readyState || ''), box = document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"], textarea'); let boxInteractable = false; if (box) { const r = box.getBoundingClientRect(), st = getComputedStyle(box), dis = Boolean(box.disabled || box.getAttribute('aria-disabled') === 'true' || box.getAttribute('contenteditable') === 'false'); boxInteractable = r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && !dis; } const hasAuthGate = Boolean(document.querySelector('input[type=\"password\"], iframe[src*=\"recaptcha\"], iframe[src*=\"turnstile\"], .g-recaptcha, #captcha-form')); const signinVis = Array.from(document.querySelectorAll('a[href*=\"accounts.google.com\"], button, a')).some(el => { const t = (el.innerText || '').trim().toLowerCase(), r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (t === 'sign in' || t === '\\u767b\\u5f55'); }); return { href, url: href, host, path, readyState: rs, boxInteractable, hasBox: Boolean(box), hasAuthGate, signinVis }; })()",
 }
 
 _JS_THINKING_CORE = r"""
@@ -190,17 +202,25 @@ class StreamSettleSnapshot:
 
 class StreamSettleTracker:
     """Unified stream acknowledgement and settle tracker."""
-    def __init__(self, *, baseline_count: int = 0, min_stable_hits: int = 3, min_stable_span_s: float = 2.0, fence_stall_span_s: float = 8.0) -> None:
+    def __init__(self, *, baseline_count: int = 0, min_stable_hits: int = 3, min_stable_span_s: float = 2.0, fence_stall_span_s: float = 8.0, ttft_s: Optional[float] = None, stream_idle_s: Optional[float] = None, thinking_idle_s: Optional[float] = None, max_wall_s: Optional[float] = None, started_at: Optional[float] = None) -> None:
         self.baseline_count, self.min_stable_hits = max(0, int(baseline_count)), max(1, int(min_stable_hits))
         self.min_stable_span_s = max(0.0, float(min_stable_span_s))
         self.fence_stall_span_s = max(self.min_stable_span_s, float(fence_stall_span_s))
+        self.ttft_s = max(0.01, float(ttft_s)) if ttft_s is not None else None
+        self.stream_idle_s = max(0.01, float(stream_idle_s)) if stream_idle_s is not None else None
+        self.thinking_idle_s = max(0.01, float(thinking_idle_s)) if thinking_idle_s is not None else None
+        self.max_wall_s = max(0.01, float(max_wall_s)) if max_wall_s is not None else None
         self.ack = self.settled = self.grace_entered = self._fence_stall_open = self.possible_truncation = self.last_stop_visible = False
         self.stable_hits = self.max_len = self.max_img_count = self.stall_recovered = self.max_response_count = 0
         self.stable_span_s, self.normalized_text, self._last_clean_text, self._last_sig, self.last_href = 0.0, "", "", "", ""
+        self.started_at = float(started_at) if started_at is not None else None
+        self.first_progress_at = self.last_spinner_at = None
         self.last_growth_at = self.grace_stop_gone_at = self.last_stop_visible_at = self.thinking_grace_start_at = self._stable_since = self._last_raw_text = self._last_odd_fence = None
 
-    def update(self, *, text: str = "", response_count: int = 0, stop_visible: bool = False, has_spinner: bool = False, img_count: int = 0, now: Optional[float] = None, require_img: bool = False, sig_override: Optional[str] = None, unclosed_fence: Optional[bool] = None, text_len_override: Optional[int] = None, href_or_path: str = "") -> StreamSettleSnapshot:
+    def update(self, *, text: str = "", response_count: int = 0, stop_visible: bool = False, has_spinner: bool = False, img_count: int = 0, now: Optional[float] = None, require_img: bool = False, sig_override: Optional[str] = None, unclosed_fence: Optional[bool] = None, text_len_override: Optional[int] = None, href_or_path: str = "", thoughts_len: int = 0) -> StreamSettleSnapshot:
         t_now = time.monotonic() if now is None else float(now)
+        if self.started_at is None:
+            self.started_at = t_now
         if type(text) is str and text == self._last_raw_text:
             clean, odd_cached = self._last_clean_text, self._last_odd_fence
         else:
@@ -217,11 +237,15 @@ class StreamSettleTracker:
         self.last_stop_visible = bool(stop_visible)
         if stop_visible:
             self.last_stop_visible_at = t_now
+        if has_spinner:
+            self.last_spinner_at = t_now
         eff_len = max(0, int(text_len_override)) if text_len_override is not None else len(clean)
         has_content = (imgs > 0) if require_img else (eff_len > 0 or bool(clean) or imgs > 0)
         if eff_len > self.max_len or imgs > self.max_img_count:
             self.max_len, self.max_img_count, self.last_growth_at = max(self.max_len, eff_len), max(self.max_img_count, imgs), t_now
             self.thinking_grace_start_at = None
+        if self.first_progress_at is None and (self.ack or bool(has_spinner) or int(thoughts_len or 0) > 0 or self.max_len > 0 or self.max_img_count > 0):
+            self.first_progress_at = t_now
         if stop_visible or has_spinner:
             self.grace_entered = self.grace_entered or self.max_len > 0 or self.max_img_count > 0 or self.last_growth_at is not None
             self.grace_stop_gone_at = None
@@ -257,6 +281,23 @@ class StreamSettleTracker:
         else:
             self._last_sig, self.stable_hits, self._stable_since, self.stable_span_s, self.settled = "", 0, None, 0.0, False
         return StreamSettleSnapshot(self.ack, self.settled, self.stable_hits, self.stable_span_s, has_content, self.normalized_text, self.last_growth_at, self.grace_entered, self.grace_stop_gone_at, self.possible_truncation, self.stall_recovered)
+
+    def check_watchdog(self, now: float, *, has_spinner: bool = False) -> Optional[Dict[str, Any]]:
+        """Evaluate 3-tier streaming watchdog (max_wall, ttft, stream_idle)."""
+        if self.settled:
+            return None
+        t_now = float(now)
+        t0 = t_now if self.started_at is None else self.started_at
+        if self.max_wall_s is not None and (t_now - t0) >= self.max_wall_s:
+            return {"phase": "max_wall", "reason": "max_wall_timeout", "elapsed_s": round(t_now - t0, 3), "limit_s": self.max_wall_s}
+        if self.ttft_s is not None and self.first_progress_at is None and (t_now - t0) >= self.ttft_s:
+            return {"phase": "ttft", "reason": "ttft_timeout", "elapsed_s": round(t_now - t0, 3), "limit_s": self.ttft_s}
+        if self.stream_idle_s is not None and self.last_growth_at is not None:
+            eff_idle = (self.thinking_idle_s if self.thinking_idle_s is not None else self.stream_idle_s * 1.5) if has_spinner else self.stream_idle_s
+            idle_s = t_now - self.last_growth_at
+            if idle_s >= eff_idle:
+                return {"phase": "stream_idle", "reason": "thinking_idle_timeout" if has_spinner else "stream_idle_timeout", "elapsed_s": round(idle_s, 3), "limit_s": eff_idle}
+        return None
 
 STREAM_SETTLE_TRACKER_JS = "() => {\n" + _JS_THINKING_CORE + r"""
   const normalizeThinkingText = normalizeTextLines;
@@ -301,6 +342,14 @@ STREAM_SETTLE_TRACKER_JS = "() => {\n" + _JS_THINKING_CORE + r"""
 class WebRelayError(RuntimeError):
     pass
 
+class WebRelayCircuitOpenError(WebRelayError):
+    def __init__(self, message: str, *, reason: str = "", remaining_s: float = 0.0, remediation: str = "", audit: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.reason = str(reason or "")
+        self.remaining_s = float(remaining_s or 0.0)
+        self.remediation = str(remediation or "")
+        self.audit = dict(audit) if isinstance(audit, dict) else {}
+
 class WebRelayAuthError(WebRelayError):
     pass
 
@@ -308,11 +357,38 @@ class WebRelayUploadError(WebRelayError):
     pass
 
 class WebRelayTimeoutError(WebRelayError):
-    def __init__(self, message: str, *, partial_md: str = "", partial_chars: Optional[int] = None, chat_url: str = "", timeout_s: Optional[int] = None, task_id: str = "") -> None:
+    def __init__(self, message: str, *, partial_md: str = "", partial_chars: Optional[int] = None, chat_url: str = "", timeout_s: Optional[int] = None, task_id: str = "", phase: str = "") -> None:
         super().__init__(message)
         self.partial_md = str(partial_md or "")
         self.partial_chars = int(partial_chars) if partial_chars is not None else len(self.partial_md)
         self.chat_url, self.timeout_s, self.task_id = str(chat_url or ""), (int(timeout_s) if timeout_s is not None else None), str(task_id or "")
+        self.phase = str(phase or "")
+
+def _parse_pos_float_env(env: Mapping[str, str], name: str) -> Optional[float]:
+    raw = str(env.get(name) or "").strip()
+    if not raw:
+        return None
+    with contextlib.suppress(TypeError, ValueError):
+        val = float(raw)
+        if math.isfinite(val) and val > 0.0:
+            return max(0.01, val)
+    return None
+
+def resolve_stream_watchdog_budgets(model: Optional[str] = None, thinking: Optional[str] = None, timeout_seconds: Optional[float] = None, *, env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """Compute 3-tier streaming watchdog budgets (ttft_s, stream_idle_s, thinking_idle_s, max_wall_s)."""
+    se = os.environ if env is None else env
+    heavy = is_heavy_model_request(model, thinking)
+    ttft_s = _parse_pos_float_env(se, "AGY_BRIDGE_TTFT_S") or (DEFAULT_TTFT_HEAVY_S if heavy else DEFAULT_TTFT_LIGHT_S)
+    env_idle = _parse_pos_float_env(se, "AGY_BRIDGE_STREAM_IDLE_S")
+    stream_idle_s = env_idle if env_idle is not None else DEFAULT_WATCHDOG_IDLE_S
+    env_think = _parse_pos_float_env(se, "AGY_BRIDGE_THINKING_IDLE_S")
+    thinking_idle_s = env_think if env_think is not None else (round(stream_idle_s * 1.5, 3) if env_idle is not None else DEFAULT_WATCHDOG_THINKING_IDLE_S)
+    env_wall = _parse_pos_float_env(se, "AGY_BRIDGE_MAX_WALL_S")
+    base_wall = env_wall if env_wall is not None else (DEFAULT_MAX_WALL_HEAVY_S if heavy else DEFAULT_MAX_WALL_LIGHT_S)
+    max_wall_s = base_wall
+    if timeout_seconds is not None and float(timeout_seconds) > 0.0:
+        max_wall_s = min(base_wall, float(timeout_seconds))
+    return {"ttft_s": float(ttft_s), "stream_idle_s": float(stream_idle_s), "thinking_idle_s": float(thinking_idle_s), "max_wall_s": float(max_wall_s), "is_heavy": bool(heavy)}
 
 def suggested_retry_timeout(current_timeout_s: float) -> int:
     with contextlib.suppress(TypeError, ValueError):
@@ -603,16 +679,18 @@ def _find_chrome_binary():
             return p
     raise WebRelayError("Google Chrome binary not found (checked /opt/google/chrome/chrome and google-chrome in PATH).")
 
-def _iter_chrome_processes():
+def _iter_chrome_processes(proc_root: Union[str, Path] = "/proc"):
     out = []
     def _add(pid, args):
         if args and any(t in os.path.basename(args[0]).lower() for t in ("chrome", "chromium")):
             out.append((pid, args))
-    if (proc_root := Path("/proc")).is_dir():
-        for e in proc_root.iterdir():
-            if e.name.isdigit():
-                with contextlib.suppress(OSError):
-                    _add(int(e.name), [p.decode("utf-8", errors="replace") for p in (e / "cmdline").read_bytes().split(b"\x00") if p])
+    pr = Path(proc_root)
+    if pr.is_dir():
+        with contextlib.suppress(OSError), os.scandir(str(pr)) as it:
+            for e in it:
+                if e.name.isdigit():
+                    with contextlib.suppress(OSError):
+                        _add(int(e.name), [p.decode("utf-8", errors="replace") for p in Path(e.path, "cmdline").read_bytes().split(b"\x00") if p])
         return out
     with contextlib.suppress(Exception):
         proc = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True, timeout=3.0, check=False)
@@ -620,6 +698,161 @@ def _iter_chrome_processes():
             if len(parts := ln.strip().split(None, 1)) == 2 and parts[0].isdigit():
                 _add(int(parts[0]), shlex.split(parts[1]) if ('"' in parts[1] or "'" in parts[1]) else parts[1].split())
     return out
+
+def _extract_proxy_server_port(args: Sequence[str]) -> Optional[int]:
+    raw_val = ""
+    for idx, a in enumerate(args):
+        s = str(a or "")
+        if s.startswith("--proxy-server="):
+            raw_val = s.split("=", 1)[1].strip()
+            break
+        if s == "--proxy-server" and idx + 1 < len(args):
+            raw_val = str(args[idx + 1] or "").strip()
+            break
+    if not raw_val:
+        return None
+    parts = [p.strip() for p in raw_val.split(";") if p.strip()]
+    ordered = sorted(parts, key=lambda p: (0 if p.lower().startswith("https=") else 1))
+    for item in ordered:
+        cand = item.split("=", 1)[1].strip() if "=" in item and "://" not in item.split("=", 1)[0] else item
+        m = re.search(r":(\d{2,5})(?:[/?#\s]|$)", cand)
+        if m:
+            port = int(m.group(1))
+            if 1 <= port <= 65535:
+                return port
+    return None
+
+def audit_chrome_proxy_split_brain(*, chrome_pid: Optional[int] = None, cdp_port: Optional[int] = None, expected_proxy_port: Optional[int] = None, residential_port: int = 7897, pinned_proxy_port: int = 7890, proc_root: Union[str, Path] = "/proc", tcp_probe_fn: Optional[Any] = None, probe_timeout_s: float = 0.008, cfg: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """Fast (<20ms) /proc cmdline audit detecting Chrome proxy split-brain without false-tripping :7890 users."""
+    t0 = time.monotonic()
+    se = os.environ if env is None else env
+    eff_expected = _clamp(expected_proxy_port, int, 1, 65535)
+    if eff_expected is None:
+        eff_expected = _clamp(se.get("AGY_BRIDGE_EXPECTED_PROXY_PORT"), int, 1, 65535)
+    if eff_expected is None:
+        eff_cfg = cfg if isinstance(cfg, Mapping) else (_read_user_guard_config() if _read_user_guard_config is not _ORIG_READ_USER_GUARD_CONFIG else _bridge_util.load_guard_config_file())
+        eff_expected = _clamp(eff_cfg.get("expected_proxy_port"), int, 1, 65535)
+    procs: List[Tuple[int, List[str]]] = []
+    if chrome_pid is not None:
+        with contextlib.suppress(OSError):
+            raw_b = Path(proc_root, str(int(chrome_pid)), "cmdline").read_bytes()
+            args = [p.decode("utf-8", errors="replace") for p in raw_b.split(b"\x00") if p]
+            if args:
+                procs = [(int(chrome_pid), args)]
+    else:
+        procs = _iter_chrome_processes() if str(proc_root) == "/proc" else _iter_chrome_processes(proc_root=proc_root)
+    roots = [(pid, args) for pid, args in procs if not any(a.startswith("--type=") for a in args)] or procs
+    matched_pid, actual_port, checked_pids = None, None, []
+    if cdp_port is not None:
+        want_flag = f"--remote-debugging-port={int(cdp_port)}"
+        cdp_roots = [(pid, args) for pid, args in roots if want_flag in args or any(args[i] == "--remote-debugging-port" and i + 1 < len(args) and args[i + 1] == str(int(cdp_port)) for i in range(len(args)))]
+        if cdp_roots:
+            roots = cdp_roots
+    for pid, args in roots:
+        checked_pids.append(pid)
+        p_port = _extract_proxy_server_port(args)
+        if p_port is not None:
+            matched_pid, actual_port = pid, p_port
+            if eff_expected is not None and p_port != eff_expected:
+                break
+            if eff_expected is None and p_port == int(pinned_proxy_port):
+                break
+    if matched_pid is None and roots:
+        matched_pid = roots[0][0]
+    split_brain, reason, res_listening = False, "", False
+    if eff_expected is not None:
+        if actual_port is not None and actual_port != eff_expected:
+            split_brain = True
+            reason = f"proxy_split_brain:{actual_port}!={eff_expected}"
+    elif actual_port is not None and actual_port == int(pinned_proxy_port):
+        eff_to = min(0.009, max(0.001, float(probe_timeout_s)))
+        probe_call = tcp_probe_fn if callable(tcp_probe_fn) else _probe_tcp_loopback
+        with contextlib.suppress(Exception):
+            res_listening = bool(probe_call(int(residential_port), eff_to))
+        if res_listening:
+            split_brain = True
+            reason = f"proxy_split_brain:{actual_port}!={int(residential_port)}"
+    return {
+        "split_brain": split_brain,
+        "reason": reason,
+        "actual_proxy_port": actual_port,
+        "expected_proxy_port": eff_expected,
+        "residential_port_listening": res_listening,
+        "chrome_pid": matched_pid,
+        "checked_pids": checked_pids,
+        "elapsed_ms": round(max(0.0, (time.monotonic() - t0) * 1000.0), 3),
+    }
+
+def _web_circuit_breaker_path(bridge_root: Optional[Union[str, Path]] = None) -> Path:
+    return _bridge_util.resolve_bridge_root(bridge_root) / "00_STATE" / "web_circuit_breaker.json"
+
+def read_web_circuit_breaker(bridge_root: Optional[Union[str, Path]] = None, *, now: Optional[float] = None) -> Dict[str, Any]:
+    """Read persistent 5-minute Web Gemini circuit breaker state (<bridge_root>/00_STATE/web_circuit_breaker.json)."""
+    path = _web_circuit_breaker_path(bridge_root)
+    cur = time.time() if now is None else float(now)
+    raw = _read_json_safe(path)
+    if not raw or not bool(raw.get("open", True)):
+        return {"open": False, "reason": "", "detail": "", "remaining_s": 0.0, "tripped_at": 0.0, "expires_at_ts": 0.0, "until_ts": 0.0, "path": str(path)}
+    exp_ts = float(raw.get("expires_at_ts") or raw.get("until_ts") or raw.get("cooldown_until_ts") or 0.0)
+    rem = max(0.0, exp_ts - cur) if math.isfinite(exp_ts) else 0.0
+    if rem <= 0.0:
+        return {"open": False, "reason": str(raw.get("reason") or ""), "detail": str(raw.get("detail") or ""), "remaining_s": 0.0, "tripped_at": float(raw.get("tripped_at") or 0.0), "expires_at_ts": exp_ts, "until_ts": exp_ts, "expired": True, "path": str(path)}
+    return {
+        "open": True,
+        "reason": str(raw.get("reason") or "web_circuit_open"),
+        "detail": str(raw.get("detail") or ""),
+        "remaining_s": round(rem, 3),
+        "tripped_at": float(raw.get("tripped_at") or 0.0),
+        "expires_at_ts": exp_ts,
+        "until_ts": exp_ts,
+        "ttl_s": float(raw.get("ttl_s") or rem),
+        "path": str(path),
+    }
+
+def trip_web_circuit_breaker(bridge_root: Optional[Union[str, Path]] = None, reason: str = "web_circuit_open", ttl_s: float = WEB_CIRCUIT_BREAKER_TTL_S, *, detail: str = "", now: Optional[float] = None) -> Dict[str, Any]:
+    """Atomically trip persistent Web Gemini circuit breaker (0600 JSON)."""
+    path = _web_circuit_breaker_path(bridge_root)
+    cur = time.time() if now is None else float(now)
+    eff_ttl = max(1.0, float(ttl_s))
+    exp_ts = cur + eff_ttl
+    payload = {
+        "open": True,
+        "reason": str(reason or "web_circuit_open"),
+        "detail": str(detail or "")[:500],
+        "ttl_s": eff_ttl,
+        "tripped_at": cur,
+        "tripped_at_iso": _bridge_util._utc_now_iso(),
+        "expires_at_ts": exp_ts,
+        "until_ts": exp_ts,
+    }
+    _atomic_write_json(path, payload, indent=2, sort_keys=True, ensure_ascii=True, mode=0o600, dir_mode=0o700, fsync=False)
+    return {**payload, "remaining_s": round(eff_ttl, 3), "path": str(path)}
+
+def clear_web_circuit_breaker(bridge_root: Optional[Union[str, Path]] = None) -> bool:
+    """Clear persistent Web Gemini circuit breaker file if present."""
+    path = _web_circuit_breaker_path(bridge_root)
+    existed = path.exists()
+    with contextlib.suppress(OSError):
+        path.unlink()
+    return existed
+
+def _is_sorry_or_429_or_captcha(text: Any) -> bool:
+    return bool(_SORRY_OR_429_OR_CAPTCHA_RE.search(str(text or "")))
+
+def _preflight_web_circuit_and_proxy(*, bridge_root: Optional[Union[str, Path]] = None, cdp_port: Optional[int] = None, check_proxy: bool = True) -> None:
+    brk = read_web_circuit_breaker(bridge_root)
+    if brk.get("open"):
+        rsn = str(brk.get("reason") or "web_circuit_open")
+        rem = float(brk.get("remaining_s") or 0.0)
+        rem_hint = "Restart Chrome with the active residential proxy port or fail over eligible <=6K tasks to local :11435." if "proxy_split_brain" in rsn else "Wait for cooldown or solve verification in Chrome, then run `agy-bridge browser status`; eligible <=6K tasks can fail over to local :11435."
+        raise WebRelayCircuitOpenError(f"Web Gemini circuit breaker is open ({rsn}, {rem:.0f}s remaining). {rem_hint}", reason=rsn, remaining_s=rem, remediation=rem_hint)
+    if check_proxy:
+        audit = audit_chrome_proxy_split_brain(cdp_port=cdp_port)
+        if audit.get("split_brain"):
+            rsn = str(audit.get("reason") or "proxy_split_brain")
+            trip_web_circuit_breaker(bridge_root, reason=rsn, ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=json.dumps(audit, sort_keys=True))
+            rem_hint = f"Chrome --proxy-server=:{audit.get('actual_proxy_port')} mismatches residential relay; restart Chrome on the matching proxy or fail over eligible <=6K tasks to local :11435."
+            raise WebRelayCircuitOpenError(f"Web Gemini circuit tripped ({rsn}). {rem_hint}", reason=rsn, remaining_s=WEB_CIRCUIT_BREAKER_TTL_S, remediation=rem_hint, audit=audit)
 
 def _find_dedicated_chrome_pids(profile_dir, port=None, root_only=False):
     target_prof, matched = str(profile_dir.expanduser().resolve()), []
@@ -698,18 +931,71 @@ def _pw_read_text(loc):
         return raw.strip() if isinstance(raw := loc.inner_text(), str) else ""
     return ""
 
-def _check_auth_or_captcha(page):
+def _check_auth_or_captcha(page, *, bridge_root: Optional[Union[str, Path]] = None, trip_breaker: bool = True):
     url = raw_url if isinstance(raw_url := getattr(page, "url", None), str) else ""
-    if any(t in url.lower() for t in ("accounts.google.com", "/servicelogin", "/signin", "sorry/index")):
+    url_low = url.lower()
+    if any(t in url_low for t in ("accounts.google.com", "/servicelogin", "/signin", "sorry/index")):
+        if trip_breaker and ("sorry/index" in url_low or "/sorry" in url_low):
+            with contextlib.suppress(Exception):
+                trip_web_circuit_breaker(bridge_root, reason="google_sorry_captcha", ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=f"url:{url[:240]}")
         return f"redirected_to_auth:{url}"
     for s in ('input[type="password"]', 'iframe[src*="recaptcha"]', 'iframe[src*="turnstile"]', ".g-recaptcha", "#captcha-form"):
         if _pw_is_visible(page.locator(s).first, 300):
+            if trip_breaker and s != 'input[type="password"]':
+                with contextlib.suppress(Exception):
+                    trip_web_circuit_breaker(bridge_root, reason="google_sorry_captcha", ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=f"selector:{s}")
             return f"auth_or_captcha_selector:{s}"
     if not any(_pw_is_visible(page.locator(s).first, 300) for s in _EDITOR_SELECTORS[:2]):
         for s in ('a[href*="accounts.google.com"]', 'button:has-text("Sign in")', 'a:has-text("Sign in")', 'button:has-text("登录")', 'a:has-text("登录")'):
             if _pw_is_visible(page.locator(s).first, 300):
                 return f"signin_button_visible:{s}"
     return None
+
+def preflight_cdp_tab(probe_target: Any, *, budget_s: float = DEFAULT_TAB_PREFLIGHT_BUDGET_S, bridge_root: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """Bounded (<1s, target <200ms) CDP pre-flight probe on a reused/acquired Gemini tab."""
+    t0 = time.monotonic()
+    eff_budget = min(1.0, max(0.05, float(budget_s)))
+    def _eval_preflight() -> Any:
+        if callable(probe_target):
+            try:
+                return probe_target(_JS_SNIPPETS["preflight_tab"], timeout_s=eff_budget)
+            except TypeError:
+                return probe_target(_JS_SNIPPETS["preflight_tab"])
+        if hasattr(probe_target, "t") and hasattr(probe_target.t, "eval_js"):
+            return probe_target.t.eval_js(_JS_SNIPPETS["preflight_tab"], timeout_s=eff_budget)
+        if hasattr(probe_target, "eval_js"):
+            return probe_target.eval_js(_JS_SNIPPETS["preflight_tab"], timeout_s=eff_budget)
+        if hasattr(probe_target, "evaluate"):
+            return probe_target.evaluate(_JS_SNIPPETS["preflight_tab"])
+        raise TypeError(f"Unsupported preflight probe target: {type(probe_target).__name__}")
+    try:
+        raw = _eval_preflight()
+    except Exception as exc:
+        return {"ok": False, "action": "rotate", "reason": f"preflight_eval_error:{exc}", "url": "", "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3)}
+    if not isinstance(raw, dict):
+        return {"ok": False, "action": "rotate", "reason": "preflight_invalid_probe_result", "url": "", "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3)}
+    href = str(raw.get("href") or raw.get("url") or "").strip()
+    href_low = href.lower()
+    host = str(raw.get("host") or "").strip().lower()
+    path = str(raw.get("path") or "").strip().lower()
+    if href and not host:
+        with contextlib.suppress(ValueError):
+            parsed = urllib.parse.urlsplit(href)
+            host = (parsed.hostname or "").lower()
+            path = (parsed.path or "").lower()
+    if "sorry/index" in href_low or path.startswith("/sorry") or bool(raw.get("hasAuthGate")):
+        with contextlib.suppress(Exception):
+            trip_web_circuit_breaker(bridge_root, reason="google_sorry_captcha", ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=f"preflight:{href[:240]}")
+        return {"ok": False, "action": "trip_breaker", "reason": f"google_sorry_captcha:{href}", "url": href, "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3)}
+    if host != "gemini.google.com" or "accounts.google.com" in href_low or "/servicelogin" in path or "/signin" in path or bool(raw.get("signinVis")):
+        return {"ok": False, "action": "rotate", "reason": f"unexpected_host_or_auth:{href}", "url": href, "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3)}
+    rs = str(raw.get("readyState") or "").strip().lower()
+    if rs != "complete":
+        return {"ok": False, "action": "rotate", "reason": f"ready_state_not_complete:{rs or 'unknown'}", "url": href, "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3)}
+    box_ok = bool(raw["boxInteractable"]) if "boxInteractable" in raw else bool(raw.get("hasBox") or raw.get("boxVis"))
+    if not box_ok:
+        return {"ok": False, "action": "rotate", "reason": "composer_missing_or_not_interactable", "url": href, "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3)}
+    return {"ok": True, "action": "proceed", "reason": "ok", "url": href, "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3)}
 
 def _probe_cdp_gemini_login(cdp_url):
     try:
@@ -1505,6 +1791,9 @@ class GeminiRelayDriver:
     def __init__(self, transport):
         self.t = transport
 
+    def preflight_tab(self, *, budget_s: float = DEFAULT_TAB_PREFLIGHT_BUDGET_S, bridge_root: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+        return preflight_cdp_tab(self.t, budget_s=budget_s, bridge_root=bridge_root)
+
     def wait_ready(self, max_wait=35.0, *, timeout_s: Optional[float] = None, ready_timeout_s: Optional[float] = None, on_respawn_tab: Optional[Any] = None):
         eff_max_wait = float(max_wait)
         short_override = False
@@ -1959,9 +2248,9 @@ def _pw_collect_tab_urls(browser):
                     urls.append(u)
     return urls
 
-def _raise_cdp_timeout(task_id, timeout, page, base_msg, partial_md=""):
+def _raise_cdp_timeout(task_id, timeout, page, base_msg, partial_md="", *, phase=""):
     chat_url = redact_ws_url(str(getattr(page, "url", "") or "").strip()) or ""
-    raise WebRelayTimeoutError(_format_timeout_recovery_hint(base_msg=base_msg, task_id=task_id, timeout_s=int(timeout), chat_url=chat_url, partial_chars=len(partial_md)), partial_md=partial_md, partial_chars=len(partial_md), chat_url=chat_url, timeout_s=int(timeout), task_id=task_id)
+    raise WebRelayTimeoutError(_format_timeout_recovery_hint(base_msg=base_msg, task_id=task_id, timeout_s=int(timeout), chat_url=chat_url, partial_chars=len(partial_md)), partial_md=partial_md, partial_chars=len(partial_md), chat_url=chat_url, timeout_s=int(timeout), task_id=task_id, phase=phase)
 
 def _eff_grace_cap(timeout):
     return resolve_stream_grace_seconds(int(timeout)) if (int(timeout) >= MIN_STREAM_GRACE_TIMEOUT_SECONDS or os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower() in ("1", "true", "yes", "on")) else 0
@@ -1989,8 +2278,21 @@ def _pw_click_send(page):
     if ce is True or (not isinstance(ce, bool) and not _is_stop_button_visible(page)):
         page.keyboard.press("Enter")
 
-def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAULT_CDP_URL, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 180, gem_url: Optional[str] = None, skip_cdp_probe: bool = False, attachments: Sequence[Path] = (), wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS, upload_timeout: float = 30.0, debug_upload: bool = False, reuse_existing: bool = True, active_port_file: Optional[Path] = None, upload_stall_fast_fail_s: Optional[float] = None) -> Dict[str, Any]:
+def _has_spinner_visible(page) -> bool:
+    with contextlib.suppress(Exception):
+        res = page.evaluate("(() => Array.from(document.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator')).some(sp => { if (sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role=\"navigation\"], [role=\"banner\"], .sidenav-with-history-container')) return false; const r = sp.getBoundingClientRect(), s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; }))()")
+        if isinstance(res, bool):
+            return res
+    return False
+
+def _extract_cdp_port_from_url(cdp_url: Optional[str]) -> Optional[int]:
+    with contextlib.suppress(ValueError):
+        return urllib.parse.urlsplit(str(cdp_url or "").strip()).port
+    return None
+
+def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAULT_CDP_URL, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 180, gem_url: Optional[str] = None, skip_cdp_probe: bool = False, attachments: Sequence[Path] = (), wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS, upload_timeout: float = 30.0, debug_upload: bool = False, reuse_existing: bool = True, active_port_file: Optional[Path] = None, upload_stall_fast_fail_s: Optional[float] = None, bridge_root: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
     del reuse_existing
+    _preflight_web_circuit_and_proxy(bridge_root=bridge_root, cdp_port=_extract_cdp_port_from_url(cdp_url))
     if not _playwright_available():
         raise WebRelayError("Playwright is not installed; install playwright or use --mode bundle")
     connect_target, browser_reused = cdp_url, str(cdp_url).strip().lower().startswith(("ws://", "wss://"))
@@ -2005,10 +2307,11 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
     with _stage_relay_attachments("agy_cdp_upload_", None, [Path(p) for p in attachments if p is not None], skip_missing=False) as (specs, attach_chars):
         with _open_cdp_browser(connect_target, resolve_cdp_connect_timeout_ms(wait_allow_seconds)) as browser:
             route = infer_gemini_route(_pw_collect_tab_urls(browser), None if (gem_url is not None and gem_url.strip().rstrip("/") == DEFAULT_GEMINI_URL) else gem_url)
-            page = (browser.contexts[0] if browser.contexts else browser.new_context()).new_page()
+            ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+            page = ctx.new_page()
             try:
                 page.goto(target_url := route["clean_url"], wait_until="domcontentloaded", timeout=30000)
-                if ar := _check_auth_or_captcha(page):
+                if ar := _check_auth_or_captcha(page, bridge_root=bridge_root):
                     raise WebRelayAuthError(f"Web Gemini requires manual login or verification ({ar}). Log into https://gemini.google.com/app in Chrome once.")
                 editor = None
                 for sel in _EDITOR_SELECTORS:
@@ -2017,9 +2320,27 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
                         editor = loc
                         break
                 if editor is None:
-                    if pa := _check_auth_or_captcha(page):
+                    if pa := _check_auth_or_captcha(page, bridge_root=bridge_root):
                         raise WebRelayAuthError(f"Web Gemini login/CAPTCHA gate detected ({pa}).")
                     raise WebRelayError(f"Could not locate Gemini prompt input on {target_url} for task {task_id}")
+                pf = preflight_cdp_tab(page, budget_s=DEFAULT_TAB_PREFLIGHT_BUDGET_S, bridge_root=bridge_root)
+                if pf.get("action") == "trip_breaker":
+                    raise WebRelayAuthError(f"Web Gemini verification gate detected ({pf.get('reason')}).")
+                if not pf.get("ok") and pf.get("reason") != "preflight_invalid_probe_result":
+                    with contextlib.suppress(Exception):
+                        page.close()
+                    page = ctx.new_page()
+                    page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                    if ar2 := _check_auth_or_captcha(page, bridge_root=bridge_root):
+                        raise WebRelayAuthError(f"Web Gemini requires manual login or verification ({ar2}).")
+                    editor = None
+                    for sel in _EDITOR_SELECTORS:
+                        with contextlib.suppress(Exception):
+                            (loc := page.locator(sel).first).wait_for(state="visible", timeout=5000)
+                            editor = loc
+                            break
+                    if editor is None:
+                        raise WebRelayError(f"Could not locate Gemini prompt input on {target_url} after tab rotation for task {task_id}")
                 _MODEL_SELECT_DIAG_LOCAL.last_diag = {}
                 selected_model, fallback_used = _select_gemini_model(page, model, thinking=thinking)
                 cdp_model_diag = dict(getattr(_MODEL_SELECT_DIAG_LOCAL, "last_diag", None) or {})
@@ -2028,29 +2349,54 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
                 _insert_prompt_fast(page, editor, _EDITOR_SELECTORS, prompt_text)
                 initial_count = _count_response_elements(page, _RESPONSE_SELECTORS)
                 _pw_click_send(page)
-                base_dl, grace_cap = time.monotonic() + max(15, int(timeout)), _eff_grace_cap(timeout)
-                hard_dl, tracker, last_md, v_off, timed_out = base_dl + grace_cap, StreamSettleTracker(baseline_count=initial_count, min_stable_hits=3, min_stable_span_s=2.0), "", 0.0, True
+                wd_cfg = resolve_stream_watchdog_budgets(selected_model or model, thinking, timeout)
+                force_legacy_grace = os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower() in ("1", "true", "yes", "on") and not any(os.environ.get(k, "").strip() for k in ("AGY_BRIDGE_TTFT_S", "AGY_BRIDGE_STREAM_IDLE_S", "AGY_BRIDGE_MAX_WALL_S"))
+                eff_wall_cap = float(timeout) if force_legacy_grace else wd_cfg["max_wall_s"]
+                send_t0 = time.monotonic()
+                base_dl, grace_cap = send_t0 + max(1.0 if not force_legacy_grace else 15.0, eff_wall_cap), (_eff_grace_cap(timeout) if force_legacy_grace else 0)
+                hard_dl = base_dl + grace_cap
+                tracker = StreamSettleTracker(
+                    baseline_count=initial_count,
+                    min_stable_hits=3,
+                    min_stable_span_s=2.0,
+                    ttft_s=None if force_legacy_grace else wd_cfg["ttft_s"],
+                    stream_idle_s=None if force_legacy_grace else wd_cfg["stream_idle_s"],
+                    thinking_idle_s=None if force_legacy_grace else wd_cfg["thinking_idle_s"],
+                    max_wall_s=None if force_legacy_grace else wd_cfg["max_wall_s"],
+                    started_at=send_t0,
+                )
+                last_md, v_off, timed_out, wd_hit = "", 0.0, True, None
                 while True:
                     now = time.monotonic()
                     eff_now = now + v_off
-                    if now >= base_dl and (grace_cap <= 0 or now >= hard_dl or not GeminiRelayDriver.should_extend_grace(tracker, eff_now, DEFAULT_STREAM_IDLE_SECONDS)):
+                    if force_legacy_grace and now >= base_dl and (grace_cap <= 0 or now >= hard_dl or not GeminiRelayDriver.should_extend_grace(tracker, eff_now, DEFAULT_STREAM_IDLE_SECONDS)):
                         break
                     stop_act, cur_md, obs_cnt = _is_stop_button_visible(page), _extract_latest_response_markdown(page, _RESPONSE_SELECTORS, min_index=initial_count), _count_response_elements(page, _RESPONSE_SELECTORS)
+                    spin_act = _has_spinner_visible(page)
                     page_href = pg_u if isinstance(pg_u := getattr(page, "url", None), str) else ""
-                    snap = tracker.update(text=cur_md, response_count=(initial_count + 1 if cur_md and obs_cnt <= initial_count else obs_cnt), stop_visible=stop_act, now=eff_now, href_or_path=page_href)
+                    snap = tracker.update(text=cur_md, response_count=(initial_count + 1 if cur_md and obs_cnt <= initial_count else obs_cnt), stop_visible=stop_act, has_spinner=spin_act, now=eff_now, href_or_path=page_href)
                     last_md = snap.normalized_text if snap.normalized_text else ("" if not cur_md else last_md)
                     if snap.settled:
                         timed_out = False
+                        break
+                    if not force_legacy_grace and (wd_hit := tracker.check_watchdog(eff_now, has_spinner=spin_act)) is not None:
                         break
                     t0 = time.monotonic()
                     time.sleep(1.0)
                     if (time.monotonic() - t0) < 0.1:
                         v_off += 1.0
                 if timed_out:
+                    if wd_hit is not None:
+                        wd_phase = str(wd_hit.get("phase") or "")
+                        partial = "" if wd_phase == "ttft" else (_extract_latest_response_markdown(page, _RESPONSE_SELECTORS, min_index=initial_count) or last_md or "").strip()
+                        _raise_cdp_timeout(task_id, timeout, page, f"Timed out in streaming watchdog (phase={wd_phase}, {wd_hit['elapsed_s']:.1f}s/{wd_hit['limit_s']:.1f}s) ({task_id})", partial, phase=wd_phase)
                     partial = (_extract_latest_response_markdown(page, _RESPONSE_SELECTORS, min_index=initial_count) or last_md or "").strip()
                     _raise_cdp_timeout(task_id, timeout, page, f"Timed out mid-stream while Gemini was still generating ({task_id})" if _is_stop_button_visible(page) else (f"Timed out before Gemini response settled ({task_id})" if partial else f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})"), partial)
                 if not last_md and not (last_md := (_extract_latest_response_markdown(page, _RESPONSE_SELECTORS, min_index=initial_count) or "").strip()):
                     _raise_cdp_timeout(task_id, timeout, page, f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})")
+                if _is_sorry_or_429_or_captcha(last_md):
+                    trip_web_circuit_breaker(bridge_root, reason="google_sorry_captcha", ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=last_md[:240])
+                    raise WebRelayAuthError(f"Web Gemini rate-limit/challenge detected via cdp ({task_id}): {last_md[:200]}")
                 if is_upstream_soft_error_text(last_md):
                     raise WebRelayError(f"Upstream Gemini soft error via cdp ({task_id}): {last_md[:200]}")
                 return _finalize_relay_meta({"result_md": last_md, "selected_model": selected_model, "fallback_used": fallback_used, "latency_s": round(max(0.0, time.monotonic() - started_at), 3), "raw_chars": len(prompt_text) + attach_chars, "result_chars": len(last_md), "gemini_account_prefix": route["account_prefix"], "gemini_url": target_url, "browser_reused": browser_reused}, cdp_model_diag, target_url)
@@ -2228,10 +2574,11 @@ def compute_cascade_budget_s(timeout_s: int) -> int:
         return min(max(t + 180, int(t * 1.6)), 600)
     return t + 180
 
-def _build_browser_harness_relay_script(*, task_id: str, task_text: str, snapshot_path_str: str = "", attachments: Sequence[str] = (), gemini_url: Optional[str] = DEFAULT_GEMINI_URL, candidates: Optional[List[str]] = None, thinking: str = "XHigh", timeout: int = 240, upload_timeout: float = 30.0, debug_upload: bool = False, tool_mode: str = "", assets_out_dir: Optional[Union[str, Path]] = None, slot_id: int = 0, upload_stall_fast_fail_s: Optional[float] = None, req_file: Optional[Union[str, Path]] = None) -> str:
+def _build_browser_harness_relay_script(*, task_id: str, task_text: str, snapshot_path_str: str = "", attachments: Sequence[str] = (), gemini_url: Optional[str] = DEFAULT_GEMINI_URL, candidates: Optional[List[str]] = None, thinking: str = "XHigh", timeout: int = 240, upload_timeout: float = 30.0, debug_upload: bool = False, tool_mode: str = "", assets_out_dir: Optional[Union[str, Path]] = None, slot_id: int = 0, upload_stall_fast_fail_s: Optional[float] = None, req_file: Optional[Union[str, Path]] = None, bridge_root: Optional[Union[str, Path]] = None) -> str:
     combined = list(dict.fromkeys(s for item in (snapshot_path_str, *list(attachments)) if (s := (item or "").strip())))
     cand_list, target_gemini = (list(candidates) if candidates else _build_harness_model_candidates("4 Neon")), ((gemini_url or "").strip() or DEFAULT_GEMINI_URL)
     assets_dir_str = str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None and str(assets_out_dir).strip() else ""
+    bridge_root_str = str(Path(bridge_root).expanduser().resolve()) if bridge_root is not None and str(bridge_root).strip() else ""
     legacy_single_tab = os.environ.get("AGY_BRIDGE_LEGACY_SINGLE_TAB") == "1"
     spill_req = req_file is not None
     spill_att = spill_req and len(json.dumps(combined)) > 4096
@@ -2241,7 +2588,7 @@ def _build_browser_harness_relay_script(*, task_id: str, task_text: str, snapsho
     stream_settle_py_src = "\n".join([f"_THINKING_TOGGLE_LINE_RE = re.compile({json.dumps(_THINKING_TOGGLE_LINE_RE.pattern)}, re.I)", f"_BARE_SENTINEL_RE = re.compile({json.dumps(_BARE_SENTINEL_RE.pattern)}, re.I)", f"_MULTI_NL_RE = re.compile({json.dumps(_MULTI_NL_RE.pattern)})", f"_FENCE_RE = re.compile({json.dumps(_FENCE_RE.pattern)})", *(inspect.getsource(o) for o in (normalize_stream_text, is_bare_extraction_sentinel, _has_odd_fence)), snap_src, inspect.getsource(StreamSettleTracker)])
     scalars = [
         ("LEGACY_SINGLE_TAB", repr(legacy_single_tab)), ("GEMINI_URL", json.dumps(target_gemini)), ("TASK_ID", json.dumps(task_id)), ("TASK_TEXT", json.dumps("" if spill_req else task_text)),
-        ("ATTACHMENTS", json.dumps([] if spill_att else combined)), ("ASSETS_OUT_DIR", json.dumps(assets_dir_str)), ("CANDIDATES", json.dumps([] if spill_req else cand_list)), ("THINKING", json.dumps(thinking)),
+        ("ATTACHMENTS", json.dumps([] if spill_att else combined)), ("ASSETS_OUT_DIR", json.dumps(assets_dir_str)), ("BRIDGE_ROOT", repr(bridge_root_str or None)), ("CANDIDATES", json.dumps([] if spill_req else cand_list)), ("THINKING", json.dumps(thinking)),
         ("THINKING_CANDIDATES", json.dumps(_build_thinking_candidates(thinking))), ("TOOL_MODE", json.dumps(tool_mode or "")), ("TIMEOUT_S", str(int(max(15, int(timeout))))),
         ("CASCADE_BUDGET_S", str(compute_cascade_budget_s(timeout))), ("STREAM_IDLE_S", str(float(DEFAULT_STREAM_IDLE_SECONDS))),
         ("UPLOAD_TIMEOUT_S", str(float(max(5.0, float(upload_timeout))))), ("RETRY_TIMEOUT_S", str(suggested_retry_timeout(timeout))),
@@ -2249,7 +2596,7 @@ def _build_browser_harness_relay_script(*, task_id: str, task_text: str, snapsho
         ("DEBUG_UPLOAD", repr(bool(debug_upload))), ("SLOT_ID", str(int(max(0, int(slot_id))))), ("CHUNK_SIZE", str(HARNESS_PASTE_CHUNK_CHARS)), ("RESULT_PREFIX", "'AGY_RELAY_RESULT_JSON:'"),
         ("RESULT_FILE_PREFIX", "'AGY_RELAY_RESULT_FILE:'"), ("AGY_DOM_JS_SRC", "''"), ("_REPO_DIR", json.dumps(_THIS_DIR)), ("_CHAT_URL_PATH_RE", "re.compile(r'/app/[A-Za-z0-9_-]{6,}')"),
     ] + _shared_js_const_pairs(js_mode=False)
-    header = "\n".join(["import json, os, re, sys, time", "from dataclasses import dataclass", "from pathlib import Path", "from typing import Optional", stream_settle_py_src] + [f"{k} = {v}" for k, v in scalars] + ["if _REPO_DIR not in sys.path:\n    sys.path.insert(0, _REPO_DIR)", "from web_relay import BLOCKED_TELEMETRY_URL_PATTERNS, GeminiRelayDriver, _HarnessTransport, _JS_SNIPPETS, _extract_account_index, acquire_warm_tab, collect_dead_bridge_orphan_tabs, is_upstream_soft_error_text, mark_warm_tab_in_use, register_warm_tab, resolve_warm_tabs_max, should_retry_unsubmitted_blank, unmark_warm_tab_in_use"])
+    header = "\n".join(["import json, os, re, sys, time", "from dataclasses import dataclass", "from pathlib import Path", "from typing import Any, Dict, Optional", stream_settle_py_src] + [f"{k} = {v}" for k, v in scalars] + ["if _REPO_DIR not in sys.path:\n    sys.path.insert(0, _REPO_DIR)", "from web_relay import BLOCKED_TELEMETRY_URL_PATTERNS, GeminiRelayDriver, _HarnessTransport, _JS_SNIPPETS, _extract_account_index, acquire_warm_tab, collect_dead_bridge_orphan_tabs, is_upstream_soft_error_text, mark_warm_tab_in_use, preflight_cdp_tab, register_warm_tab, resolve_stream_watchdog_budgets, resolve_warm_tabs_max, should_retry_unsubmitted_blank, unmark_warm_tab_in_use"])
     body = r"""
 _REQ_FILE = (os.environ.get("AGY_RELAY_REQ_FILE") or "").strip()
 if _REQ_FILE and (os.environ.get("AGY_RELAY_IPC_MODE") or "file").strip().lower() != "stdio" and os.path.isfile(_REQ_FILE):
@@ -2291,7 +2638,7 @@ def _emit(payload):
                 if os.path.exists(tmp_p): os.unlink(tmp_p)
             except Exception: pass
     print(RESULT_PREFIX + raw_json, flush=True)
-def _emit_timeout(err_prefix, chat_url, partial_md=""): _emit({"ok": False, "auth_error": False, "upload_error": False, "timeout_error": True, "partial_md": partial_md, "partial_chars": len(partial_md), "chat_url": chat_url, "error": f"{err_prefix}Retry with --timeout __RETRY_TIMEOUT_S__; chat_url={chat_url or '<unavailable>'}. Recover via `agy-bridge pull-doc --task-id {TASK_ID} --latest --collect` or Copy + `agy-bridge submit --task-id {TASK_ID} --clipboard && agy-bridge collect --task-id {TASK_ID}`."})
+def _emit_timeout(err_prefix, chat_url, partial_md="", phase=""): _emit({"ok": False, "auth_error": False, "upload_error": False, "timeout_error": True, "phase": phase, "partial_md": partial_md, "partial_chars": len(partial_md), "chat_url": chat_url, "error": f"{err_prefix}Retry with --timeout __RETRY_TIMEOUT_S__; chat_url={chat_url or '<unavailable>'}. Recover via `agy-bridge pull-doc --task-id {TASK_ID} --latest --collect` or Copy + `agy-bridge submit --task-id {TASK_ID} --clipboard && agy-bridge collect --task-id {TASK_ID}`."})
 def _infer_target_url(raw_url):
     req = (raw_url or "").strip()
     if req and req.upper() != "AUTO" and req.rstrip("/") != "https://gemini.google.com/app":
@@ -2381,7 +2728,7 @@ def _reset_to_new_chat(max_wait_s=4.0):
             wait(0.2)
     except Exception: pass
     return False
-tid, started, tab_owned_by_bridge, reused_warm_tab, final_result, captured_chat_url = None, time.monotonic(), False, False, None, ""
+tid, started, tab_owned_by_bridge, reused_warm_tab, final_result, captured_chat_url, _preflight_aborted = None, time.monotonic(), False, False, None, "", False
 KEEP_OPEN = os.environ.get("AGY_BRIDGE_KEEP_TAB_OPEN", "").strip() == "1"
 try:
     target_url, account_prefix = _infer_target_url(GEMINI_URL)
@@ -2390,11 +2737,15 @@ try:
         _close_tab_now(); _open_fresh_tab(); _s_goto(target_url)
     globals()["_harness_respawn_tab"] = None if LEGACY_SINGLE_TAB else _respawn_tab
 __TAB_OPEN_BLOCK__
-    if not reused_warm_tab:
+    if _preflight_aborted:
+        ok_ready, reason = False, ""
+    elif not reused_warm_tab:
         _s_goto(target_url); ok_ready, reason = _wait_ready()
     else:
         ok_ready, reason = True, ""
-    if not ok_ready: _emit({"ok": False, "auth_error": any(k in reason for k in ("redirect:", "auth_gate:", "signin_required")), "upload_error": False, "error": reason})
+    if _preflight_aborted:
+        pass
+    elif not ok_ready: _emit({"ok": False, "auth_error": any(k in reason for k in ("redirect:", "auth_gate:", "signin_required")), "upload_error": False, "error": reason})
     else:
         if AGY_DOM_JS_SRC:
             try: _driver().t._install_agy_dom_chunked(AGY_DOM_JS_SRC)
@@ -2420,15 +2771,29 @@ __TAB_OPEN_BLOCK__
             initial_count = _insert_and_send(TASK_TEXT)
             send_started_at = time.monotonic()
             submit_retry_used = False
-            base_deadline, _env_grace = time.monotonic() + hop_timeout_s, os.environ.get("AGY_BRIDGE_STREAM_GRACE_SECONDS", "").strip()
+            _wd_cfg = resolve_stream_watchdog_budgets(selected_model, THINKING, hop_timeout_s)
+            _force_legacy_grace = os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower() in ("1", "true", "yes", "on") and not any(os.environ.get(k, "").strip() for k in ("AGY_BRIDGE_TTFT_S", "AGY_BRIDGE_STREAM_IDLE_S", "AGY_BRIDGE_MAX_WALL_S"))
+            _eff_hop_wall = float(hop_timeout_s) if _force_legacy_grace else float(_wd_cfg["max_wall_s"])
+            base_deadline, _env_grace = send_started_at + _eff_hop_wall, os.environ.get("AGY_BRIDGE_STREAM_GRACE_SECONDS", "").strip()
             try: grace_cap_s = max(0, min(720, int(float(_env_grace)))) if _env_grace else min(360, max(120, int(hop_timeout_s)))
             except Exception: grace_cap_s = min(360, max(120, int(hop_timeout_s)))
-            if not (int(TIMEOUT_S) >= 30 or os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower() in ("1", "true", "yes", "on")): grace_cap_s = 0
-            hard_deadline, img_wait_dl, tracker = min(cascade_deadline, base_deadline + grace_cap_s), time.monotonic() + min(float(hop_timeout_s), 90.0), StreamSettleTracker(baseline_count=initial_count, min_stable_hits=3, min_stable_span_s=2.0)
-            v_off, settled, upstream_error, captured_chat_url, consecutive_eval_timeouts, active_turn_idx, last_snap, dead_spinner_since = 0.0, False, False, "", 0, None, None, None
+            if not _force_legacy_grace: grace_cap_s = 0
+            elif not (int(TIMEOUT_S) >= 30 or os.environ.get("AGY_BRIDGE_FORCE_STREAM_GRACE", "").strip().lower() in ("1", "true", "yes", "on")): grace_cap_s = 0
+            hard_deadline, img_wait_dl = min(cascade_deadline, base_deadline + grace_cap_s), time.monotonic() + min(float(hop_timeout_s), 90.0)
+            tracker = StreamSettleTracker(
+                baseline_count=initial_count,
+                min_stable_hits=3,
+                min_stable_span_s=2.0,
+                ttft_s=None if _force_legacy_grace else _wd_cfg["ttft_s"],
+                stream_idle_s=None if _force_legacy_grace else _wd_cfg["stream_idle_s"],
+                thinking_idle_s=None if _force_legacy_grace else _wd_cfg["thinking_idle_s"],
+                max_wall_s=None if _force_legacy_grace else _wd_cfg["max_wall_s"],
+                started_at=send_started_at,
+            )
+            v_off, settled, upstream_error, captured_chat_url, consecutive_eval_timeouts, active_turn_idx, last_snap, dead_spinner_since, wd_hit = 0.0, False, False, "", 0, None, None, None, None
             while True:
                 now = time.monotonic(); eff_now = now + v_off
-                if now >= base_deadline and (grace_cap_s <= 0 or now >= hard_deadline or not GeminiRelayDriver.should_extend_grace(tracker, eff_now, STREAM_IDLE_S)): break
+                if _force_legacy_grace and now >= base_deadline and (grace_cap_s <= 0 or now >= hard_deadline or not GeminiRelayDriver.should_extend_grace(tracker, eff_now, STREAM_IDLE_S)): break
                 probe_expr = ("(() => {const settleMod = (" + STREAM_SETTLE_JS_FN + ")(), domMod = (" + STOP_DOM_JS_FN + ")(), findTurnFn = (" + FIND_ACTIVE_TURN_JS_FN + "), nodes = document.querySelectorAll('model-response'), stopActive = Boolean(domMod.isStopActive());const activeTurn = findTurnFn({selectors: ['model-response']}), hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== 'no_baseline'), latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > " + str(initial_count) + " ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1, effCount = latest ? Math.max(nodes.length, " + str(initial_count) + " + 1) : nodes.length;const _spinScope = latest || document.querySelector('chat-window, .conversation-container, infinite-scroller, main') || document, hasSpinner = Array.from(_spinScope.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator')).some(sp => { if (sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role=\"navigation\"], [role=\"banner\"], .sidenav-with-history-container')) return false; const r = sp.getBoundingClientRect(), s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });const _errP = " + json.dumps(SOFT_ERROR_PHRASES) + ", _alertP = " + json.dumps(ALERT_ERROR_PHRASES) + ";let err = false, sig = '', len = 0, thoughtsLen = 0, imgCnt = 0, svgCnt = 0, unclosedFence = false;if (latest) { const cleanText = settleMod.extractCleanResponseText(latest); len = cleanText.length; thoughtsLen = Array.from(latest.querySelectorAll('model-thoughts, .thoughts-container')).reduce((acc, el) => acc + ((el.innerText || el.textContent || '').trim().length), 0); unclosedFence = settleMod.hasUnclosedCodeFence(cleanText); imgCnt = Array.from(latest.querySelectorAll('img')).filter(im => { const r = im.getBoundingClientRect(); return (im.naturalWidth || r.width || 0) >= 150 && (im.naturalHeight || r.height || 0) >= 100; }).length; svgCnt = Array.from(latest.querySelectorAll('svg[viewBox]')).filter(sv => !sv.closest('button, mat-icon, model-thoughts, .thoughts-container')).length; sig = len + ':' + imgCnt + ':' + svgCnt + ':' + cleanText.slice(-80); const _tc = (latest.textContent || ''), rawT = _tc.length < 600 ? _tc.trim() : '', _isSoft = (s) => s.length > 0 && s.length < 280 && _errP.some(p => s.includes(p)); if (_isSoft(cleanText.trim().toLowerCase()) || _isSoft(rawT.toLowerCase())) err = true; }for (const a of document.querySelectorAll('[role=\"alert\"], .error-message')) { const r = a.getBoundingClientRect(), at = (a.innerText || '').trim().toLowerCase(); if (r.width > 0 && at.length > 0 && at.length < 280 && _alertP.some(p => at.includes(p))) err = true; }return {count: effCount, activeIdx, stopActive, hasSpinner, err, len, thoughtsLen, imgCnt, svgCnt, sig, unclosedFence, href: (location.href || '')};})()")
                 try: probe = _s_js(probe_expr) or {}; consecutive_eval_timeouts = 0
                 except Exception as _pe:
@@ -2447,8 +2812,9 @@ __TAB_OPEN_BLOCK__
                     tracker_text = "[svg]" if (cur_len == 0 and cur_svg_cnt > 0) else ""
                     len_ovr = cur_len
                     sig_ovr = cur_sig if (cur_len > 0 or cur_img_cnt > 0 or cur_svg_cnt > 0) else None
-                last_snap = tracker.update(text=tracker_text, response_count=int(probe.get("count") or 0), stop_visible=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), img_count=cur_img_cnt, now=eff_now, require_img=(TOOL_MODE == "create_image" and time.monotonic() < img_wait_dl), sig_override=sig_ovr, unclosed_fence=bool(probe["unclosedFence"]) if "unclosedFence" in probe else (None if isinstance(cur_norm, str) else False), text_len_override=len_ovr, href_or_path=str(probe.get("href") or ""))
+                last_snap = tracker.update(text=tracker_text, response_count=int(probe.get("count") or 0), stop_visible=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), img_count=cur_img_cnt, now=eff_now, require_img=(TOOL_MODE == "create_image" and time.monotonic() < img_wait_dl), sig_override=sig_ovr, unclosed_fence=bool(probe["unclosedFence"]) if "unclosedFence" in probe else (None if isinstance(cur_norm, str) else False), text_len_override=len_ovr, href_or_path=str(probe.get("href") or ""), thoughts_len=int(probe.get("thoughtsLen") or 0))
                 if last_snap.settled: settled = True; break
+                if not _force_legacy_grace and (wd_hit := tracker.check_watchdog(eff_now, has_spinner=bool(probe.get("hasSpinner")))) is not None: break
                 if "thoughtsLen" in probe:
                     _th_len = int(probe.get("thoughtsLen") or 0)
                     if cur_len == 0 and cur_img_cnt == 0 and cur_svg_cnt == 0 and bool(probe.get("stopActive")) and _th_len == 0:
@@ -2502,6 +2868,12 @@ __TAB_OPEN_BLOCK__
                     return _u
                 return captured_chat_url or _u
             if upstream_error: idx = actual_idx + 1; continue
+            if wd_hit is not None:
+                _wd_phase = str(wd_hit.get("phase") or "")
+                try: partial_md = "" if _wd_phase == "ttft" else _extract_current_md()
+                except Exception: partial_md = ""
+                _wd_pfx = (f"Timed out mid-stream while Gemini was still generating ({TASK_ID}) [phase={_wd_phase}]. " if mid_stop else (f"Timed out before Gemini response settled ({TASK_ID}) [phase={_wd_phase}]. " if partial_md else f"Timed out in streaming watchdog (phase={_wd_phase}, {wd_hit['elapsed_s']:.1f}s/{wd_hit['limit_s']:.1f}s) ({TASK_ID}). "))
+                _emit_timeout(_wd_pfx, _current_chat_url(), partial_md, phase=_wd_phase); final_result = None; break
             if mid_timeout:
                 try: partial_md = _extract_current_md()
                 except Exception: partial_md = ""
@@ -2539,12 +2911,18 @@ __TAB_CLOSE_BLOCK__
         '                sid = cdp("Target.attachToTarget", targetId=tid, flatten=True, _response_timeout=15.0)["sessionId"]\n'
         '                tab_owned_by_bridge = True\n'
         '                _harden_session()\n'
-        '                if _is_clean_chat_ready(target_acct_idx) and _reset_to_new_chat(4.0):\n'
+        '                _pf = preflight_cdp_tab(_driver().t, budget_s=1.0, bridge_root=BRIDGE_ROOT)\n'
+        '                if _pf.get("action") == "trip_breaker":\n'
+        '                    _close_tab_now()\n'
+        '                    _emit({"ok": False, "auth_error": True, "circuit_open": True, "error": _pf.get("reason") or "google_sorry_captcha"})\n'
+        '                    _preflight_aborted = True\n'
+        '                    break\n'
+        '                if _pf.get("ok") and _is_clean_chat_ready(target_acct_idx) and _reset_to_new_chat(4.0):\n'
         '                    reused_warm_tab = True\n'
         '                    break\n'
         '            except Exception: pass\n'
         '            _close_tab_now()\n'
-        '    if not reused_warm_tab: _open_fresh_tab()'
+        '    if not reused_warm_tab and not _preflight_aborted: _open_fresh_tab()'
     )
     tab_close_multi = (
         '    _pooled_back = False\n'
@@ -2851,19 +3229,25 @@ def _stage_relay_attachments(prefix, snapshot_path, extra_attachments, *, skip_m
             with contextlib.suppress(Exception):
                 staging_tmp.cleanup()
 
-def _raise_parsed_relay_error(parsed, task_id, timeout, label, *, redact_err=False):
+def _raise_parsed_relay_error(parsed, task_id, timeout, label, *, redact_err=False, bridge_root=None):
     raw = str(parsed.get("error") or f"{label} relay failed ({task_id})")
     err_msg = (redact_ws_url(raw) or "") if redact_err else raw
+    if _is_sorry_or_429_or_captcha(err_msg) or parsed.get("circuit_open"):
+        with contextlib.suppress(Exception):
+            trip_web_circuit_breaker(bridge_root, reason="google_sorry_captcha", ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=err_msg[:240])
     if parsed.get("auth_error"):
         raise WebRelayAuthError(err_msg)
+    if parsed.get("circuit_open"):
+        raise WebRelayCircuitOpenError(err_msg, reason="google_sorry_captcha", remaining_s=WEB_CIRCUIT_BREAKER_TTL_S)
     if parsed.get("upload_error"):
         raise WebRelayUploadError(err_msg)
     if parsed.get("timeout_error") or "timed out" in err_msg.lower():
         partial_md, chat_url = str(parsed.get("partial_md") or "").strip(), redact_ws_url(str(parsed.get("chat_url") or "")) or ""
         partial_chars = int(parsed.get("partial_chars") or len(partial_md))
+        phase = str(parsed.get("phase") or "")
         if "--timeout " not in err_msg or "pull-doc" not in err_msg or "submit --clipboard" not in err_msg:
             err_msg = _format_timeout_recovery_hint(base_msg=err_msg, task_id=task_id, timeout_s=int(timeout), chat_url=chat_url, partial_chars=partial_chars)
-        raise WebRelayTimeoutError(err_msg, partial_md=partial_md, partial_chars=partial_chars, chat_url=chat_url, timeout_s=int(timeout), task_id=task_id)
+        raise WebRelayTimeoutError(err_msg, partial_md=partial_md, partial_chars=partial_chars, chat_url=chat_url, timeout_s=int(timeout), task_id=task_id, phase=phase)
     raise WebRelayError(err_msg)
 
 def _finalize_relay_meta(out, parsed, target_url):
@@ -2883,7 +3267,7 @@ def _finalize_relay_meta(out, parsed, target_url):
             out[k] = parsed[k]
     return out
 
-def _run_subprocess_relay(runner, cmd, script_builder, sub_timeout, env, task_id, raw_text, attach_chars, model, target_url, timeout, *, scan_stderr=False, redact_err=False):
+def _run_subprocess_relay(runner, cmd, script_builder, sub_timeout, env, task_id, raw_text, attach_chars, model, target_url, timeout, *, scan_stderr=False, redact_err=False, bridge_root=None):
     started_at = time.monotonic()
     try:
         proc = subprocess.run(cmd, input=script_builder(), capture_output=True, text=True, timeout=sub_timeout, check=False, env=env)
@@ -2893,19 +3277,26 @@ def _run_subprocess_relay(runner, cmd, script_builder, sub_timeout, env, task_id
         raise WebRelayError(f"Failed to execute {runner}: {exc}") from exc
     if (parsed := _parse_harness_result_stdout("\n".join(p for p in (proc.stdout, proc.stderr) if p) if scan_stderr else proc.stdout)) is None:
         raw_err = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
+        if _is_sorry_or_429_or_captcha(raw_err):
+            with contextlib.suppress(Exception):
+                trip_web_circuit_breaker(bridge_root, reason="google_sorry_captcha", ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=raw_err[:240])
         raise WebRelayError(f"{runner} relay failed ({task_id}): {((redact_ws_url(raw_err) or '') if redact_err else raw_err)[-500:]}")
     if not parsed.get("ok"):
-        _raise_parsed_relay_error(parsed, task_id, timeout, runner, redact_err=redact_err)
+        _raise_parsed_relay_error(parsed, task_id, timeout, runner, redact_err=redact_err, bridge_root=bridge_root)
     saved_assets, result_md = [str(p) for p in (parsed.get("saved_assets") or []) if str(p).strip()], str(parsed.get("result_md") or "").strip()
     if not result_md and not saved_assets:
         raise WebRelayError(f"{runner} returned empty result ({task_id})")
     if not saved_assets and is_upstream_soft_error_text(result_md):
+        if _is_sorry_or_429_or_captcha(result_md):
+            with contextlib.suppress(Exception):
+                trip_web_circuit_breaker(bridge_root, reason="google_sorry_captcha", ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=result_md[:240])
         raise WebRelayError(f"Upstream Gemini soft error via {runner} ({task_id}): {result_md[:200]}")
     eff_md = result_md or f"# Result: {task_id}\n\nGenerated {len(saved_assets)} visual asset(s)."
     lat = parsed.get("latency_s") if isinstance(parsed.get("latency_s"), (int, float)) else max(0.0, time.monotonic() - started_at)
     return _finalize_relay_meta({"result_md": eff_md, "selected_model": str(parsed.get("selected_model") or model), "fallback_used": bool(parsed.get("fallback_used", False)), "latency_s": round(float(lat), 3), "raw_chars": len(raw_text) + attach_chars, "result_chars": len(eff_md), "gemini_account_prefix": str(parsed.get("gemini_account_prefix") or ""), "gemini_url": target_url, "saved_assets": saved_assets}, parsed, target_url), parsed
 
 def relay_via_browser_harness(task_id: str, task_text: str, *, snapshot_path: Optional[Path] = None, extra_attachments: Sequence[Path] = (), gemini_url: Optional[str] = None, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 240, wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS, upload_timeout: float = 30.0, debug_upload: bool = False, bridge_root: Optional[Union[str, Path]] = None, lock_timeout: Optional[float] = None, tool_mode: str = "", assets_out_dir: Optional[Union[str, Path]] = None, max_parallel_tabs: Optional[int] = None, pace_seconds: Optional[float] = None, upload_stall_fast_fail_s: Optional[float] = None, allow_model_cascade: bool = True) -> Dict[str, Any]:
+    _preflight_web_circuit_and_proxy(bridge_root=bridge_root)
     if (hbin := _resolve_browser_harness_bin()) is None:
         raise WebRelayError("browser-harness binary is not installed or executable; check PATH or AGY_BRIDGE_BROWSER_HARNESS")
     if (target_url := (gemini_url or "").strip() or DEFAULT_GEMINI_URL).upper() != "AUTO":
@@ -2926,9 +3317,9 @@ def relay_via_browser_harness(task_id: str, task_text: str, *, snapshot_path: Op
                 slot_acq = True
                 req_payload = {"task_id": task_id, "task_text": task_text, "attachments": upload_paths, "candidates": candidates, "agy_dom_js": gemini_dom_js.AGY_DOM_JS.strip()}
                 with _relay_ipc_session(req_payload) as (ipc_env, req_path):
-                    sc_kw = {"task_id": task_id, "task_text": task_text, "snapshot_path_str": upload_paths[0] if upload_paths else "", "attachments": upload_paths[1:], "gemini_url": target_url, "candidates": candidates, "thinking": thinking, "timeout": timeout, "upload_timeout": upload_timeout, "debug_upload": debug_upload, "tool_mode": tool_mode, "assets_out_dir": assets_out_dir, "slot_id": slot_id, "req_file": req_path, **({"upload_stall_fast_fail_s": upload_stall_fast_fail_s} if upload_stall_fast_fail_s is not None else {})}
+                    sc_kw = {"task_id": task_id, "task_text": task_text, "snapshot_path_str": upload_paths[0] if upload_paths else "", "attachments": upload_paths[1:], "gemini_url": target_url, "candidates": candidates, "thinking": thinking, "timeout": timeout, "upload_timeout": upload_timeout, "debug_upload": debug_upload, "tool_mode": tool_mode, "assets_out_dir": assets_out_dir, "slot_id": slot_id, "req_file": req_path, "bridge_root": bridge_root, **({"upload_stall_fast_fail_s": upload_stall_fast_fail_s} if upload_stall_fast_fail_s is not None else {})}
                     run_env = {**detect_display_env(), **ipc_env}
-                    out, _ = _run_subprocess_relay("browser-harness", [str(hbin)], lambda: _build_browser_harness_relay_script(**sc_kw), sub_timeout, run_env, task_id, task_text, attach_chars, model, target_url, timeout, redact_err=True)
+                    out, _ = _run_subprocess_relay("browser-harness", [str(hbin)], lambda: _build_browser_harness_relay_script(**sc_kw), sub_timeout, run_env, task_id, task_text, attach_chars, model, target_url, timeout, redact_err=True, bridge_root=bridge_root)
         except WebRelayAuthError as exc:
             if slot_acq and is_rate_limit_or_challenge_error(str(exc)):
                 with contextlib.suppress(Exception):
@@ -3200,7 +3591,8 @@ finally { if (task) { try { await task.finish({ keep: [] }); } catch (_e) {} } }
 """.replace("__RETRY_TIMEOUT_S__", str(suggested_retry_timeout(timeout)))
     return cfg_defs + runner
 
-def relay_via_ego_browser(task_id: str, task_text: str, *, snapshot_path: Optional[Path] = None, extra_attachments: Sequence[Path] = (), assets_out_dir: Optional[Path] = None, gemini_url: str = DEFAULT_GEMINI_URL, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 240, tool_mode: str = "", upload_timeout: float = 30.0, debug_upload: bool = False, upload_stall_fast_fail_s: Optional[float] = None) -> Dict[str, Any]:
+def relay_via_ego_browser(task_id: str, task_text: str, *, snapshot_path: Optional[Path] = None, extra_attachments: Sequence[Path] = (), assets_out_dir: Optional[Path] = None, gemini_url: str = DEFAULT_GEMINI_URL, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 240, tool_mode: str = "", upload_timeout: float = 30.0, debug_upload: bool = False, upload_stall_fast_fail_s: Optional[float] = None, bridge_root: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    _preflight_web_circuit_and_proxy(bridge_root=bridge_root)
     if (ego_bin := _resolve_ego_browser_bin()) is None:
         raise WebRelayError("ego-browser binary is not installed or executable; check PATH or AGY_BRIDGE_EGO_BROWSER")
     target_url = (gemini_url or "").strip() or DEFAULT_GEMINI_URL
@@ -3209,7 +3601,7 @@ def relay_via_ego_browser(task_id: str, task_text: str, *, snapshot_path: Option
         sc_kw = {"task_id": task_id, "task_text": task_text, "attachments": [str(s["upload_path"]) for s in specs], "assets_out_dir": str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None else "", "gemini_url": target_url, "candidates": candidates, "thinking": thinking, "timeout": timeout, "tool_mode": tool_mode, "upload_timeout": upload_timeout, "debug_upload": debug_upload, **({"upload_stall_fast_fail_s": upload_stall_fast_fail_s} if upload_stall_fast_fail_s is not None else {})}
         sub_to = max(90, int(timeout) * max(2, len(candidates)) + int(_eff_grace_cap(timeout)) + 60)
         ego_env, _ = network_profile.build_worker_subprocess_env(route="gemini")
-        out, parsed = _run_subprocess_relay("ego-browser", [str(ego_bin), "nodejs"], lambda: _build_ego_browser_relay_script(**sc_kw), sub_to, ego_env, task_id, task_text, attach_chars, model, target_url, timeout, scan_stderr=True)
+        out, parsed = _run_subprocess_relay("ego-browser", [str(ego_bin), "nodejs"], lambda: _build_ego_browser_relay_script(**sc_kw), sub_to, ego_env, task_id, task_text, attach_chars, model, target_url, timeout, scan_stderr=True, bridge_root=bridge_root)
         out.update({"model_skipped": bool(parsed.get("model_skipped", False)), "wait_reason": str(parsed.get("wait_reason") or ""), "recovered_on_quiescence": bool(parsed.get("recovered_on_quiescence", False)), "chat_url": str(parsed.get("chat_url") or "")})
         if isinstance(parsed.get("timing_ms"), dict):
             out["timing_ms"] = parsed["timing_ms"]
