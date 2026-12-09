@@ -165,8 +165,8 @@ _REGEX_SPECS = (
     ("_DIR_CAND_RE", r"(?<![A-Za-z0-9_./:-])(?:\./|/)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+/?(?![A-Za-z0-9_.-])", 0),
     ("_M1_SWARM_ROLE_RE", r"^(?:planner|forensic|audit(?:or)?|thinker|design|review|explorer|researcher|analyzer|scout|investigator|reader)(?:[-_]|$)", re.I),
     ("_M1_WRITE_EXEC_RE", r"(?:\[local-exec\]|\b(?:edit|patch|implement|modify|fix|write|refactor|apply|create|delete|remove|rename|build|compile|deploy|deliver|pytest|unittest|commit|cmake|cargo|npm\s+test|make|run_command)\b|\u4fee\u6539|\u7f16\u8f91|\u7f16\u5199|\u63d0\u4ea4|\u91cd\u6784\u5b9e\u73b0)", re.I),
-    ("_M1_EXPLICIT_READONLY_RE", r"(?:\b(?:read[-_\s]?only|do\s+not\s+(?:edit|modify)|don't\s+(?:edit|modify)|no\s+(?:edits|code\s+changes)|report[-_\s]?only|without\s+(?:editing|modifying))\b)", re.I),
-    ("_M1_NEGATED_WRITE_RE", r"(?:\b(?:do\s+not|don't|never|without|no)\s+(?:edit|modify|patch|write|change|touch)(?:ing|s)?\b)", re.I),
+    ("_M1_EXPLICIT_READONLY_RE", r"(?:\b(?:read[-_\s]?only|report[-_\s]?only)\b|\b(?:do\s+not|don't|never|no|without|avoid)\s+(?:editing|modifying|refactoring|applying|implementing|fixing|patching|writing|changing|touching|edit|modify|edits|code\s+changes)\b|\u53ea\u8bfb(?:\u4e0d\u6539)?|(?:\u4e0d\u8981|\u65e0\u9700|\u4e0d\u7528)\u4fee\u6539)", re.I),
+    ("_M1_NEGATED_WRITE_RE", r"(?:\b(?:do\s+not|don't|never|without|no|avoid|not\s+to)\s+(?:(?:edit|modify|patch|write|change|touch|refactor|apply|implement|fix|create|delete|commit)(?:ing|s|ed)?(?:\s*(?:,|/|or|and)\s*)?)+\b|(?:\u4e0d\u8981|\u65e0\u9700|\u4e0d\u7528|\u4e0d\u5fc5|\u7981\u6b62|\u52ff|\u4e0d\u5f97|\u4e0d\u505a|\u4e0d)\s*(?:\u4fee\u6539|\u7f16\u8f91|\u7f16\u5199|\u6539\u52a8|\u66f4\u6539|\u63d0\u4ea4|\u91cd\u6784|\u5b9e\u73b0|\u4fee\u590d|\u6539)|(?:\u53ea\u8bfb\u4e0d\u6539|\u53ea\u67e5\u4e0d\u6539|\u53ea\u5ba1\u67e5\u4e0d\u6539))", re.I),
     ("_M1_GENERIC_READONLY_BRIEF_RE", r"(?:\b(?:blind\s*audit|blind\s*review|explore|investigat\w+|codebase|architecture\s+(?:audit|review|map)|root\s+cause|summari[sz]e|survey|trace\s+(?:the|all)|read\s+(?:and|through|all))\b)", re.I),
     ("_M1_SUBAGENT_EXEC_RE", r"(?:\[local-exec\]|\b(?:pytest|git\s+bisect|ps\s+aux|systemctl|sqlite3|run_command)\b|(?:^|\s)ss\s+-)", re.I),
     ("_CMD_CRASH_RE", r"(?:exited with code -?[1-9]\d*|exit code[: ]+-?[1-9]\d*|Traceback \(most recent call last\):|^FAILED\s+)", re.M),
@@ -1413,6 +1413,7 @@ def _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=2, *, cfg=None, d
             "background": True,
             "source": "m2_hook",
             "m2_max_bg_web_tabs": cap,
+            **({"refresh": True} if len(entry) >= 5 and entry[4] else {}),
         }
         if est_tokens <= 1800 and local_ok:
             params["prefer_local_llm"] = True
@@ -2016,7 +2017,7 @@ def _build_rich_tier0_ast_digest(real_fp, rel_label, sha, proj_root, tier0_map):
                 elif isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
                     sym_parts.append(f"def {node.name}:{span(node)}")
     hunk_parts = []
-    if proj_root and os.path.isdir(proj_root):
+    if proj_root and os.path.isdir(proj_root) and os.path.exists(_j(proj_root, ".git")):
         gp = _run_git_bounded(proj_root, ["diff", "-U0", "--", rel_label], timeout=0.25)
         if gp is not None and gp.returncode == 0 and gp.stdout:
             for ln in gp.stdout.splitlines():
@@ -2036,24 +2037,32 @@ def _build_rich_tier0_ast_digest(real_fp, rel_label, sha, proj_root, tier0_map):
     return "\n".join(lines)
 
 def _emit_sync_collect_analytics(b_root, plat, payload, dedup_key, *, task_id, task_type, channel, web_model, raw_bytes, out_text, latency_s, source, agy_sid, sha, repo_name="", digest_key=""):
-    if _with_session_state(plat, payload, lambda st: ((False, False) if dedup_key in st["seen_tool_ids"] else (_seen_add(st, dedup_key) or True, True))):
-        with contextlib.suppress(Exception):
+    def _cb(st):
+        if dedup_key in st["seen_tool_ids"]:
+            return None, False
+        try:
             import analytics as _analytics
-            _analytics.record_event(b_root, event_type="collect", task_id=task_id, task_type=task_type, repo_name=repo_name, channel=channel, web_model=web_model, thinking_level="Low", raw_input_bytes=raw_bytes, raw_input_tokens_est=max(1, raw_bytes // 4), condensed_result_bytes=len(out_text.encode("utf-8", errors="ignore")), condensed_result_tokens_est=max(1, len(out_text) // 4), latency_s=max(0.0, latency_s), status="ok", pool=channel, source=source, consumed_by_agy=True, consumed_ts_utc=_utc_now_iso(), agy_session_id=agy_sid, artifact_content_sha256=sha, **({"digest_key": digest_key} if digest_key else {}))
+            _analytics.record_event(b_root, event_type="collect", task_id=task_id, task_type=task_type, repo_name=repo_name, channel=channel, web_model=web_model, thinking_level="Low", raw_input_bytes=raw_bytes, raw_input_tokens_est=max(1, raw_bytes // 4), condensed_result_bytes=len(out_text.encode("utf-8", errors="ignore")), condensed_result_tokens_est=max(1, len(out_text) // 4), latency_s=max(0.0, latency_s), status="ok", synthetic=_is_synthetic(payload), pool=channel, source=source, consumed_by_agy=True, consumed_ts_utc=_utc_now_iso(), agy_session_id=agy_sid, artifact_content_sha256=sha, **({"digest_key": digest_key} if digest_key else {}))
+        except Exception:
+            return None, False
+        _seen_add(st, dedup_key)
+        return None, True
+    _with_session_state(plat, payload, _cb)
 
-def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat, synth_deadline):
+def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat, synth_deadline, *, allow_4b=True):
     dkey = _compute_digest_key_local(rel, sha)
     dp_rel = f"04_SNAPSHOTS/digests/{dkey[:16]}.md"
     rich_body = _build_rich_tier0_ast_digest(real_fp, rel, sha, proj_root, tier0_map)
-    used_4b, loc_md, eff_model = False, None, _read_local_llm_model_from_cache(cfg)
+    used_4b, tried_4b, loc_md, eff_model = False, False, None, _read_local_llm_model_from_cache(cfg)
     t_syn = time.monotonic()
     rem = synth_deadline - t_syn
-    if rem >= 0.25 and _read_local_llm_health_cached_fast(cfg):
+    if allow_4b and rem >= 0.25 and _read_local_llm_health_cached_fast(cfg):
         raw_txt = ""
         with contextlib.suppress(OSError):
             with open(real_fp, "r", encoding="utf-8", errors="replace") as fh:
                 raw_txt = fh.read(24576)
         if raw_txt.strip():
+            tried_4b = True
             lu = (_s(cfg.get("local_llm_url")) or "http://127.0.0.1:11435/v1/chat/completions").rstrip("/")
             with contextlib.suppress(Exception):
                 import pool_router as _pr  # type: ignore
@@ -2078,7 +2087,7 @@ def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, pr
     agy_sid = _resolve_agy_session_id_guard(payload) or _s(rcid) or _resolve_job_session_hash(plat, payload) or "default"
     _emit_sync_collect_analytics(b_root, plat, payload, f"csyn:{agy_sid}:{sha}", task_id=tid, task_type="digest", channel=("local-llm" if used_4b else "tier0-ast"), web_model=(eff_model if used_4b else "tier0-ast"), raw_bytes=fsz, out_text=full_md, latency_s=(time.monotonic() - t_syn), source="coord_sync_digest", agy_sid=agy_sid, sha=sha, repo_name=(os.path.basename(proj_root) if proj_root else ""), digest_key=dkey)
     summary = _extract_digest_summary_text(_j(str(b_root), dp_rel), max_chars=2400)
-    return dp_rel, summary, dkey, tid, used_4b
+    return dp_rel, summary, dkey, tid, used_4b, (tried_4b and not used_4b)
 
 def _write_worker_context_packet(b_root, selected, cand_items):
     pkt_seed = json.dumps([[x[0], x[3]] for x in selected], separators=(",", ":"))
@@ -2147,7 +2156,7 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
         total_bytes = sum(x[5] for x in scanned)
         selected = (ge_250 if ge_250 else (ge_150 if len(ge_150) >= 2 else (scanned if (len(scanned) >= 2 or total_bytes >= 16384) else [])))[:5]
         if selected:
-            cand_items, missed = [], []
+            cand_items, missed, llm_4b_timed_out = [], [], False
             synth_deadline = t0 + 4.5
             for rel, real_fp, lc, sha, tier0_map, fsz, proj_root in selected:
                 dp_rel, summary = _read_cached_digest_summary(b_root, rel, sha, root_cid=rcid)
@@ -2155,13 +2164,15 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
                     dk_i, tid_i = _read_digest_ref_meta(b_root, dp_rel, rel, sha)
                     cand_items.append((rel, True, f"- {tier0_map} [{dp_rel}] | Digest: {summary}", dp_rel, dk_i, _s(sha), tid_i))
                 elif lc > 250 and time.monotonic() < synth_deadline:
-                    s_dp, s_sum, s_dk, s_tid, used_4b = _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat, synth_deadline)
+                    s_dp, s_sum, s_dk, s_tid, used_4b, failed_4b = _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat, synth_deadline, allow_4b=(not llm_4b_timed_out))
+                    if failed_4b:
+                        llm_4b_timed_out = True
                     if s_dp and s_sum:
                         cand_items.append((rel, True, f"- {tier0_map} [{s_dp}] | Digest: {s_sum}", s_dp, s_dk, _s(sha), s_tid))
                     else:
                         cand_items.append((rel, False, f"- {tier0_map}", "", "", "", ""))
                     if not used_4b:
-                        missed.append((rel, sha, fsz, proj_root))
+                        missed.append((rel, sha, fsz, proj_root, True))
                 else:
                     cand_items.append((rel, False, f"- {tier0_map}", "", "", "", ""))
                     missed.append((rel, sha, fsz, proj_root))
@@ -2503,21 +2514,49 @@ def _handle_bridge_mcp_pre(plat, payload, tname, args, mode):
         return {"decision": "allow", "overwrite": {arg_key: json.dumps(upd, ensure_ascii=False) if was_str else upd}}
     return {"decision": "allow", "overwrite": ow}
 
+_BRIDGE_WRAPPER_CMD_RE = _LazyRegex(r"(?:^|[;&|]\s*|\n\s*)(?:(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)?(?:(?:python(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z0-9]+\s+)*)?(?:/?(?:[^\s/]+/)*))?(?:agy-bridge|agy-exec|agy_worker_exec(?:\.py)?)(?=\s|$|[;&|])", 0)
+
+def _unquoted_shell_text(cmd):
+    out, i, n, mode = [], 0, len(cmd), 0
+    while i < n:
+        ch = cmd[i]
+        if mode == 0:
+            if ch == "\\" and i + 1 < n:
+                out.append(" ")
+                i += 2
+                continue
+            mode = 1 if ch == "'" else (2 if ch == '"' else 0)
+            out.append(ch)
+        elif mode == 1:
+            if ch == "'":
+                mode = 0
+                out.append("'")
+        else:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                mode = 0
+                out.append('"')
+        i += 1
+    return "".join(out)
+
 def _handle_run_command_pre(plat, args, cfg, mode):
     if plat != "agy" or mode not in _ACTIVE_MODES or not cfg.get("cmd_auto_compact", True):
         return _allow_response(plat, "PreToolUse")
     if args.get("IsDaemon") in (True, 1, "1", "true", "yes", "on") or args.get("isDaemon") in (True, 1, "1", "true", "yes", "on"):
         return _allow_response(plat, "PreToolUse")
     cmd = _s(args.get("CommandLine") or args.get("command"))
-    if not cmd or "agy-exec" in cmd or "agy_worker_exec" in cmd or "agy-bridge" in cmd:
+    ucmd = _unquoted_shell_text(cmd) if cmd else ""
+    if not ucmd or _BRIDGE_WRAPPER_CMD_RE.search(ucmd):
         return _allow_response(plat, "PreToolUse")
-    if _INTERACTIVE_CMD_RE.search(cmd) or not _NOISY_CMD_RE.search(cmd):
+    if _INTERACTIVE_CMD_RE.search(ucmd) or not _NOISY_CMD_RE.search(ucmd):
         return _allow_response(plat, "PreToolUse")
     if not (exec_script := _resolve_worker_exec_script()):
         return _allow_response(plat, "PreToolUse")
     import base64, shlex
     b64_cmd = base64.b64encode(cmd.encode("utf-8")).decode("ascii")
-    return {"decision": "allow", "overwrite": {"CommandLine": f"python3 {shlex.quote(exec_script)} --b64-cmd {b64_cmd}"}}
+    return {"decision": "allow", "overwrite": {"CommandLine": f"{shlex.quote(sys.executable or 'python3')} {shlex.quote(exec_script)} --b64-cmd {b64_cmd}"}}
 
 def _handle_pre_tool_use(plat, payload, mode, *, opts=None):
     tname, args = _extract_tool_call(payload)
@@ -2819,6 +2858,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
     is_mcp_bridge = via_mcp or (tname in BRIDGE_MCP_TOOLS) or (tname == "call_mcp_tool" and "agy-gemini-bridge" in _s(args.get("ServerName") or args.get("serverName")))
     tid, cmd = _extract_tool_use_id(payload), _s(args.get("CommandLine") or args.get("command"))
     cmd_act = _classify_bridge_command(cmd) if (tname in CMD_TOOLS and not is_mcp_bridge) else ""
+    is_rcmd = (tname in CMD_TOOLS and not via_mcp) and bool(re.search(r"(?:^|[;|&]\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:rg|grep|git\s+(?:-C\s+\S+\s+)?diff|cat|sed|awk)\b", cmd))
     cfg = opts or _load_guard_config_options()
     spawns_budget = int(cfg.get("m1_spawns_per_bridge") or 2)
     base_cwd, exp_cwd = _extract_payload_cwd(payload), _has_explicit_payload_cwd(payload)
@@ -2832,6 +2872,9 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
     if tname in CMD_TOOLS and not is_mcp_bridge and not cmd_act and cfg.get("p1_log_compress_enabled", True) and cfg.get("autopilot", True) and mode in _ACTIVE_MODES:
         texts, _ = _gather_texts_dicts(payload)
         raw_out = "\n".join(texts)
+        if raw_out.lstrip().startswith("[agy-exec compacted "):
+            _flush_cwd()
+            return {}
         obytes = len(raw_out.encode("utf-8", errors="ignore"))
         cmd_failed = (not _post_tool_succeeded(payload, via_mcp=(tname == "mcp_agy-fast_fast_run_checks"), is_cmd_tool=True)) or ((not _has_explicit_zero_exit(payload, raw_out)) and bool(_CMD_CRASH_RE.search(raw_out)))
         if obytes > 4096 and raw_out:
@@ -2843,7 +2886,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                 obs_m = _apply_observed_cwds(st, obs_cwd, obs_git, explicit_cwd=exp_cwd)
                 if tid and f"post_log:{tid}" in st["seen_tool_ids"]:
                     return (int(st["episode_id"]), False, bool(st.get("override_local_only"))), obs_m
-                if cmd_failed:
+                if cmd_failed or (is_rcmd and obytes >= 8192):
                     st["cum_read_bytes"] = st["cum_read_bytes"] + obytes
                 if tid:
                     _seen_add(st, f"post_log:{tid}")
@@ -2954,7 +2997,6 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                 for name in (("bridge_started", "bridge_collected") if r[0] == "bridge_run_collected" else (r[0],)):
                     _emit(name, plat, mode, payload, event_type=name, episode_id=r[1], last_decision_id=r[2], fast_path=(r[0] == "bridge_run_collected"), via_mcp=via_mcp, status="ok")
             return {}
-    is_rcmd = (tname in CMD_TOOLS and not via_mcp) and bool(re.search(r"(?:^|[;|&]\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:rg|grep|git\s+(?:-C\s+\S+\s+)?diff|cat|sed|awk)\b", cmd))
     is_search = tname in SEARCH_TOOLS
     if is_search or is_rcmd:
         texts, _ = _gather_texts_dicts(payload)

@@ -359,8 +359,12 @@ def test_4b_smart_routing_dynamic_slot_borrow_dedup_and_exec_workers(w4_env: Dic
         time.sleep(0.05)
         assert srv_dup.frames == []
 
-    # Clear inflight for slot borrow tests
+    # Clear inflight and disable local 4B so Web slot borrow paths dispatch UDS frames deterministically
     (cache / "m2_inflight.json").unlink(missing_ok=True)
+    health_p.write_text(
+        json.dumps({"healthy": False, "llm_url": "http://127.0.0.1:11435/v1/chat/completions", "checked_at": time.time(), "ttl_s": 120}),
+        encoding="utf-8",
+    )
 
     # 3) Dynamic slot borrow: 4 free slots & 0 heavy_busy -> borrows 3 tabs (reserving 1 P0 slot)
     with _UdsCaptureServer(rt / "4b_borrow3.sock", rt / "active_epoch.json") as srv3:

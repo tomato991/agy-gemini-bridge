@@ -371,3 +371,104 @@ def test_agy_worker_exec_passthrough_compact_4b_redaction_and_selftest(
         srv.shutdown()
         srv.server_close()
         th.join(timeout=1.0)
+
+
+def test_pr94_utf8_cap_no_double_compact_tier0_refresh_4b_shortcircuit_and_m1_negation(
+    w9_p2_env: Dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+    import mcp_server
+
+    repo, cdir, broot = w9_p2_env["repo"], w9_p2_env["cache"], w9_p2_env["bridge_root"]
+    env = dict(os.environ)
+
+    # 1. Multi-byte UTF-8 >4096B output -> <=3500B UTF-8 from agy_worker_exec, and PostToolUse does NOT double-compact
+    utf8_cmd = f"{sys.executable} -c \"import sys; print('\\u9519\\u8bef\\u8be6\\u60c5_' * 800); sys.exit(2)\""
+    p_u8 = subprocess.run([sys.executable, str(WORKER_EXEC_PATH), "--cmd", utf8_cmd], capture_output=True, text=True, env=env, check=False)
+    assert p_u8.returncode == 2
+    assert p_u8.stdout.startswith("[agy-exec compacted ")
+    assert len(p_u8.stdout.encode("utf-8")) <= 3501
+    before_logs = set((cdir / "cmd_logs").glob("*.log"))
+    post_res = agy_guard.evaluate_hook(
+        "agy",
+        "PostToolUse",
+        {
+            "conversationId": "conv-nodbl",
+            "cwd": str(repo),
+            "toolCall": {"id": "tc-nodbl", "name": "run_command", "args": {"CommandLine": "pytest"}},
+            "tool_response": {"exitCode": 2, "output": p_u8.stdout},
+        },
+    )
+    assert post_res == {}
+    assert set((cdir / "cmd_logs").glob("*.log")) == before_logs
+
+    # 2. Tier-0 sync digest treated as stale by mcp_server bridge_digest so background LLM upgrade queues
+    mod_f = repo / "src" / "tier0_up.py"
+    mod_f.parent.mkdir(parents=True, exist_ok=True)
+    mod_f.write_text("\n".join(f"def fn_{i}():\n    return {i}" for i in range(160)) + "\n", encoding="utf-8")
+    rel = "src/tier0_up.py"
+    sha = hashlib.sha256(mod_f.read_bytes()).hexdigest()
+    dkey = pool_router.compute_digest_key({rel: sha}, schema_ver="v1")
+    pool_router.write_file_digest(dkey, f"# Result: {rel}\nsha256: {sha}\n", meta={"key": dkey, "tier": "tier0_ast_sync", "files": [rel], "file_hashes": {rel: sha}}, root=broot)
+    with mock.patch.object(pool_router, "generate_local_4b_digest", return_value="Summary: upgraded 4B") as spy_up:
+        uds_res = mcp_server._handle_uds_op("bridge_digest", {"project": str(repo), "files": [rel], "file_hashes": {rel: sha}, "background": True, "prefer_local_llm": True}, {"cwd": str(repo)})
+        assert uds_res["queued"] is True and uds_res.get("digest_cache_hit") is not True
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            cur_hit = pool_router.read_file_digest(dkey, root=broot) or {}
+            if (cur_hit.get("meta") or {}).get("tier") == "tier1_4b":
+                break
+            time.sleep(0.02)
+        assert (pool_router.read_file_digest(dkey, root=broot) or {}).get("meta", {}).get("tier") == "tier1_4b"
+        assert spy_up.call_count == 1
+
+    # 3. PreToolUse(swarm) 4B timeout short-circuits remaining cold files to instant Tier-0 AST
+    cold_files = []
+    for i in range(3):
+        fp = repo / "src" / f"cold_{i}.py"
+        fp.write_text("\n".join(f"def c{i}_{j}():\n    return {j}" for j in range(150)) + "\n", encoding="utf-8")
+        cold_files.append(f"src/cold_{i}.py")
+    hc_p = Path(env["HOME"]) / ".cache" / "agy-gemini-bridge" / "local_llm_health.json"
+    hc_p.parent.mkdir(parents=True, exist_ok=True)
+    hc_p.write_text(json.dumps({"healthy": True, "checked_at": time.time(), "ttl_s": 300.0, "llm_url": "http://127.0.0.1:11435/v1/chat/completions", "models": ["qwen3.5-4b"]}), encoding="utf-8")
+    with mock.patch.object(pool_router, "generate_local_4b_digest", return_value="") as spy_4b:
+        res_sw = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {"conversationId": "conv-4b-sc", "cwd": str(repo), "toolCall": {"id": "tc-sc", "name": "swarm", "args": {"action": "add", "name": "coder-sc", "workspace": "share", "brief": "Edit " + " ".join(cold_files)}}},
+        )
+    assert spy_4b.call_count == 1
+    assert "overwrite" in res_sw and all(f in res_sw["overwrite"]["brief"] for f in cold_files)
+
+    # 4. M1 Chinese negations and negated refactor/apply/implement/fix
+    for idx, (wn, br, exp) in enumerate([
+        ("worker-cn", "\u5ba1\u67e5 auth.py\uff0c\u53ea\u8bfb\u4e0d\u6539\uff0c\u4e0d\u8981\u4fee\u6539\u4ee3\u7801", "deny"),
+        ("worker-en", "Audit mcp_server.py without refactoring, applying, implementing, or fixing anything", "deny"),
+        ("worker-wr", "Fix bug in auth.py without modifying tests", "allow"),
+    ]):
+        m1_r = agy_guard.evaluate_hook(
+            "agy",
+            "PreToolUse",
+            {"conversationId": "conv-m1-neg", "cwd": str(repo), "toolCall": {"id": f"m1n-{idx}", "name": "swarm", "args": {"action": "add", "name": wn, "brief": br}}},
+        )
+        assert m1_r["decision"] == exp, (wn, br)
+
+    # 5. Record-before-claim in _record_worker_4b_event + synthetic propagation
+    import analytics
+    wexec = importlib.import_module("scripts.agy_worker_exec") if "scripts.agy_worker_exec" in sys.modules else None
+    if wexec is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("agy_worker_exec_mod", str(WORKER_EXEC_PATH))
+        assert spec and spec.loader
+        wexec = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wexec)
+    monkeypatch.setenv("AGY_BRIDGE_SYNTHETIC", "1")
+    with mock.patch.object(analytics, "record_event", side_effect=RuntimeError("boom")):
+        wexec._record_worker_4b_event(raw_bytes_len=5000, summary_text="sum", model="qwen3.5-4b", latency_s=0.1, full_sha="ab" * 32)
+    seen_p = cdir / "worker_4b_seen.json"
+    assert not seen_p.is_file() or f"worker-default:{'ab' * 32}" not in seen_p.read_text(encoding="utf-8")
+    with mock.patch.object(analytics, "record_event", return_value={}) as spy_rec:
+        wexec._record_worker_4b_event(raw_bytes_len=5000, summary_text="sum", model="qwen3.5-4b", latency_s=0.1, full_sha="ab" * 32)
+    assert spy_rec.call_count == 1
+    assert spy_rec.call_args.kwargs.get("synthetic") is True
