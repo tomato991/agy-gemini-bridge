@@ -93,6 +93,8 @@ def test_digest_skips_json_baselines_schemas_and_admits_single_read_source_files
             "benchmarks/baselines/foo.json": big_json,
             "schemas/bar.json": big_json,
             "package-lock.json": big_json,
+            "pnpm-lock.yaml": "\n".join(f"pkg_{i}: 1.0" for i in range(300)) + "\n",
+            "shrinkwrap.yaml": "\n".join(f"pkg_{i}: 1.0" for i in range(300)) + "\n",
             "uv.lock": "\n".join(f"pkg_{i} = '1.0'" for i in range(300)) + "\n",
             "benchmarks/baselines/helper.py": _lines_code(".py", 270),
             "schemas/model.ts": _lines_code(".ts", 270),
@@ -108,6 +110,8 @@ def test_digest_skips_json_baselines_schemas_and_admits_single_read_source_files
         "benchmarks/baselines/foo.json",
         "schemas/bar.json",
         "package-lock.json",
+        "pnpm-lock.yaml",
+        "shrinkwrap.yaml",
         "uv.lock",
         "benchmarks/baselines/helper.py",
         "schemas/model.ts",
@@ -124,6 +128,8 @@ def test_digest_skips_json_baselines_schemas_and_admits_single_read_source_files
         "benchmarks/baselines/foo.json",
         "schemas/bar.json",
         "package-lock.json",
+        "pnpm-lock.yaml",
+        "shrinkwrap.yaml",
         "uv.lock",
         "benchmarks/baselines/helper.py",
         "schemas/model.ts",
@@ -237,6 +243,27 @@ def test_governor_dynamic_cap_and_idle_pacing_on_10_slot_pool(tmp_path: Path) ->
     assert gov_8_free["next_p1_in_s"] == 0.0
     assert gov_8_free["next_p2_in_s"] == 0.0
 
+    # 3 active sidecar jobs on 10-slot pool (busy_slots=3, free_slots=7, p0_active=0) MUST yield cap=4 and allow the 4th!
+    sc_jobs_3 = [
+        {"job_id": f"sc-{i}", "status": "running", "caller_kind": "swarm_sidecar", "mode": "auto"}
+        for i in range(3)
+    ]
+    gov_7_free_3_sc = swarm_sidecar.evaluate_governor(
+        b_root,
+        _base_cfg(max_parallel_tabs=10),
+        now=now_ts,
+        state=state,
+        chrome_probe={"reachable": True, "state": "tcp_ok"},
+        slot_summary={"max_slots": 10, "busy_slots": 3, "free_slots": 7, "legacy_lock_held": False},
+        account_pool=_healthy_pool(2),
+        local_health=(True, {"healthy": True, "reason": "ok"}),
+        active_jobs_list=sc_jobs_3,
+        proxy_audit={"split_brain": False},
+    )
+    assert gov_7_free_3_sc["p0_active"] == 0
+    assert gov_7_free_3_sc["sidecar_cap"] == 4
+    assert gov_7_free_3_sc["web_allowed"] is True
+
     # At 4 active sidecar jobs on 10-slot pool, cap=4 blocks the 5th.
     sc_jobs_4 = [
         {"job_id": f"sc-{i}", "status": "running", "caller_kind": "swarm_sidecar", "mode": "auto"}
@@ -330,12 +357,21 @@ def test_governor_dynamic_cap_and_idle_pacing_on_10_slot_pool(tmp_path: Path) ->
 def test_startup_sha_backfill_hook_runs_once_and_fails_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b_root = tmp_path / "bridge_work"
+    b_root_1 = tmp_path / "bridge_work_1"
+    b_root_2 = tmp_path / "bridge_work_2"
     monkeypatch.setenv("AGY_GUARD_SESSIONS_DIR", str(tmp_path / "empty_sessions"))
     monkeypatch.setenv("AGY_BRAIN_DIR", str(tmp_path / "empty_brain"))
-    monkeypatch.setattr(swarm_sidecar, "_SHA_INDEX_BACKFILLED", False)
+    monkeypatch.setattr(swarm_sidecar, "_SHA_INDEX_BACKFILLED_ROOTS", set())
     calls: List[Path] = []
-    monkeypatch.setattr(pool_router, "backfill_digest_sha_index", lambda root: calls.append(Path(root)), raising=False)
+    fail_once = {"flag": True}
+
+    def _fake_backfill(root: Path) -> None:
+        if fail_once["flag"]:
+            fail_once["flag"] = False
+            raise RuntimeError("transient error")
+        calls.append(Path(root))
+
+    monkeypatch.setattr(pool_router, "backfill_digest_sha_index", _fake_backfill, raising=False)
     monkeypatch.setattr(
         swarm_sidecar,
         "probe_chrome_devtools_fast",
@@ -344,13 +380,17 @@ def test_startup_sha_backfill_hook_runs_once_and_fails_open(
     monkeypatch.setattr(pool_router, "probe_local_llm_cached", lambda **kw: (False, {"reason": "down"}))
     monkeypatch.setattr(autopilot, "list_jobs", lambda **kw: [])
 
-    swarm_sidecar.run_once(b_root, _base_cfg(max_parallel_tabs=4), dry_run=True, now=1700000200.0)
+    swarm_sidecar.run_once(b_root_1, _base_cfg(max_parallel_tabs=4), dry_run=True, now=1700000200.0)
     assert calls == []
 
-    swarm_sidecar.run_once(b_root, _base_cfg(max_parallel_tabs=4), dry_run=False, now=1700000205.0)
-    swarm_sidecar.run_once(b_root, _base_cfg(max_parallel_tabs=4), dry_run=False, now=1700000210.0)
-    assert len(calls) == 1
-    assert calls[0] == b_root.resolve()
+    # Transient failure does not mark root as backfilled; next tick retries and succeeds once per root.
+    swarm_sidecar.run_once(b_root_1, _base_cfg(max_parallel_tabs=4), dry_run=False, now=1700000205.0)
+    assert calls == []
+    swarm_sidecar.run_once(b_root_1, _base_cfg(max_parallel_tabs=4), dry_run=False, now=1700000210.0)
+    swarm_sidecar.run_once(b_root_1, _base_cfg(max_parallel_tabs=4), dry_run=False, now=1700000215.0)
+    swarm_sidecar.run_once(b_root_2, _base_cfg(max_parallel_tabs=4), dry_run=False, now=1700000220.0)
+    swarm_sidecar.run_once(b_root_2, _base_cfg(max_parallel_tabs=4), dry_run=False, now=1700000225.0)
+    assert calls == [b_root_1.resolve(), b_root_2.resolve()]
 
 
 def test_cmd_run_degrades_rclone_quota_error_gracefully_unless_explicit_remote(
@@ -405,10 +445,15 @@ def test_cmd_run_degrades_rclone_quota_error_gracefully_unless_explicit_remote(
     out_ok = json.loads(capsys.readouterr().out)
     assert out_ok["status"] == "OK"
     assert out_ok["synced"] is False
+    assert out_ok["sync_queued"] is True
     assert "storageQuotaExceeded" in out_ok["sync_warning"]
     assert out_ok["rclone_sync_status"] == "warn_skipped_local_ok"
     assert "Collected Web Gemini answer ok." in out_ok["result_md"]
     assert Path(out_ok["result_path"]).is_file()
+    sync_q_path = b_root / "00_STATE" / "sync_queue.jsonl"
+    assert sync_q_path.is_file()
+    queued_lines = [ln for ln in sync_q_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(queued_lines) >= 1
 
     # With explicit --remote: preserve hard BridgeError / exit 1.
     with pytest.raises(bridge.BridgeError, match="storageQuotaExceeded"):
@@ -455,3 +500,51 @@ def test_cmd_run_degrades_rclone_quota_error_gracefully_unless_explicit_remote(
     assert "storageQuotaExceeded" in coll_out["sync_warning"]
     assert coll_out["rclone_sync_status"] == "warn_skipped_local_ok"
     assert Path(coll_out["result_path"]).is_file()
+
+    # cmd_submit and cmd_pack degrade cleanly without --remote, and hard-fail with --remote.
+    sub_src = tmp_path / "sub.md"
+    sub_src.write_text("# Result: submit test\nAll good.\n", encoding="utf-8")
+    submit_id = "20261209_064501_w96sub"
+    rc_sub = bridge.main(["submit", "--task-id", submit_id, "--file", str(sub_src)])
+    assert rc_sub == 0
+    sub_out = json.loads(capsys.readouterr().out)
+    assert sub_out["synced"] is False
+    assert "storageQuotaExceeded" in sub_out["sync_warning"]
+    assert sub_out["rclone_sync_status"] == "warn_skipped_local_ok"
+
+    with pytest.raises(bridge.BridgeError, match="storageQuotaExceeded"):
+        bridge.cmd_submit(
+            argparse.Namespace(
+                bridge_root=str(b_root),
+                remote="gdrive:AGY_GEMINI_BRIDGE",
+                no_sync=False,
+                task_id=submit_id,
+                file=str(sub_src),
+                clipboard=False,
+                synthetic=False,
+            )
+        )
+
+    rc_pack = bridge.main(["pack", "--type", "research", "--title", "Pack Test", "--instructions", "Check pack"])
+    assert rc_pack == 0
+    pack_out = json.loads(capsys.readouterr().out)
+    assert pack_out["synced"] is False
+    assert "storageQuotaExceeded" in pack_out["sync_warning"]
+    assert pack_out["rclone_sync_status"] == "warn_skipped_local_ok"
+
+    # Explicit Drive-only cmd_pull_doc hard-fails even without --remote.
+    with pytest.raises(bridge.BridgeError, match="rclone lsjson"):
+        bridge.cmd_pull_doc(
+            argparse.Namespace(
+                bridge_root=str(b_root),
+                remote=None,
+                no_sync=False,
+                task_id=submit_id,
+                doc_name=None,
+                latest=True,
+                search_root=None,
+                collect=False,
+                allow_unmatched_header=False,
+                synthetic=False,
+            )
+        )
