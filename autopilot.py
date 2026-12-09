@@ -1061,8 +1061,12 @@ def _collect_stderr_tail(job_path: Path, buf: Optional[io.StringIO], max_bytes: 
 
 def _respawn_dead_worker_once(job_path: Path, fallback: Dict[str, Any], stderr_tail: str) -> Optional[Dict[str, Any]]:
     job_id = str(fallback.get("job_id") or job_path.stem)
+    claimed = False
     def _prep_retry(rec: Dict[str, Any]) -> None:
+        nonlocal claimed
+        claimed = False
         if str(rec.get("status") or "") in ("queued", "running") and int(rec.get("retry_count") or 0) == 0 and str(rec.get("phase") or "") in _RETRYABLE_WORKER_PHASES and not _is_non_retryable_text(rec.get("error")):
+            claimed = True
             rec["retry_count"] = 1
             rec["last_phase"] = str(rec.get("phase") or "")
             rec["last_error"] = rec.get("error") or "Worker process exited unexpectedly before completion."
@@ -1072,7 +1076,7 @@ def _respawn_dead_worker_once(job_path: Path, fallback: Dict[str, Any], stderr_t
             rec["pid"] = None
             rec["pid_start_ticks"] = None
     updated = _mutate_job(job_path, _prep_retry, fallback_record=fallback)
-    if str(updated.get("status") or "") != "queued" or int(updated.get("retry_count") or 0) != 1:
+    if not claimed or str(updated.get("status") or "") != "queued" or int(updated.get("retry_count") or 0) != 1:
         return None
     if not Path(__file__).is_file():
         return updated
