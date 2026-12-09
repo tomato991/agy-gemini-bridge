@@ -848,6 +848,8 @@ def is_digest_cached_on_disk(
     if expected_sha_prefix is None or not str(expected_sha_prefix).strip():
         return True
     want = str(expected_sha_prefix).strip().lower()
+    if len(want) < 8:
+        return False
     meta_p = ddir / f"{stem}.meta.json"
     try:
         meta = json.loads(meta_p.read_text(encoding="utf-8", errors="replace"))
@@ -860,7 +862,7 @@ def is_digest_cached_on_disk(
         if len(val) >= 8 and (val.startswith(want) or want.startswith(val)):
             return True
     fhashes = meta.get("file_hashes")
-    if isinstance(fhashes, Mapping):
+    if isinstance(fhashes, Mapping) and len(fhashes) == 1:
         for v in fhashes.values():
             val = str(v or "").strip().lower()
             if len(val) >= 8 and (val.startswith(want) or want.startswith(val)):
@@ -908,9 +910,11 @@ def _extract_chrome_proxy_port(args: Sequence[str]) -> Optional[int]:
         elif arg == "--proxy-server" and idx + 1 < len(args):
             val = args[idx + 1].strip()
         if val:
-            m = _PROXY_FLAG_PORT_RE.search(val)
-            if m and 1 <= (port := int(m.group(1))) <= 65535:
-                return port
+            cleaned = val.strip().strip("\"'")
+            for part in re.split(r"[;,]", cleaned):
+                m = _PROXY_FLAG_PORT_RE.search(part.strip().strip("\"'"))
+                if m and 1 <= (port := int(m.group(1))) <= 65535:
+                    return port
     return None
 
 
@@ -925,14 +929,15 @@ def _is_main_chrome_args(args: Sequence[str]) -> bool:
 
 def _find_chrome_cmdline(proc_root: str) -> Tuple[Optional[int], Optional[List[str]]]:
     now_m = time.monotonic()
-    cached = _CHROME_PID_CACHE.get(proc_root)
+    cache_key = f"{proc_root}:{os.geteuid() if hasattr(os, 'geteuid') else 0}"
+    cached = _CHROME_PID_CACHE.get(cache_key)
     if cached is not None and (now_m - cached[2]) <= 5.0:
         cpid, cticks, _ = cached
         if pid_alive_exact(cpid, cticks, proc_root=proc_root):
             cargs = _read_cmdline_args(os.path.join(proc_root, str(cpid), "cmdline"))
             if cargs and _is_main_chrome_args(cargs):
                 return cpid, cargs
-        _CHROME_PID_CACHE.pop(proc_root, None)
+        _CHROME_PID_CACHE.pop(cache_key, None)
 
     if not os.path.isdir(proc_root):
         return None, None
@@ -950,13 +955,18 @@ def _find_chrome_cmdline(proc_root: str) -> Tuple[Optional[int], Optional[List[s
             args = _read_cmdline_args(os.path.join(ent.path, "cmdline"))
             if not args or not _is_main_chrome_args(args):
                 continue
-            score = 2 if any(a.startswith("--remote-debugging-port") for a in args[1:]) else (1 if any(a.startswith("--proxy-server") for a in args[1:]) else 0)
+            has_nonzero_cdp = any(
+                (a.startswith("--remote-debugging-port=") and a.split("=", 1)[1].strip() not in ("", "0"))
+                or (a == "--remote-debugging-port" and i + 1 < len(args) and args[i + 1].strip() not in ("", "0"))
+                for i, a in enumerate(args[1:], 1)
+            )
+            score = 2 if has_nonzero_cdp else (1 if any(a.startswith("--proxy-server") for a in args[1:]) else 0)
             if score > best[0]:
                 best = (score, int(ent.name), args)
                 if score == 2:
                     break
     if best[1] is not None:
-        _CHROME_PID_CACHE[proc_root] = (best[1], proc_start_ticks(best[1], proc_root=proc_root), now_m)
+        _CHROME_PID_CACHE[cache_key] = (best[1], proc_start_ticks(best[1], proc_root=proc_root), now_m)
     return best[1], best[2]
 
 
@@ -994,7 +1004,7 @@ def audit_chrome_proxy_split_brain(
     split_brain = False
     reason = "ok"
 
-    if chrome_found and exp_port is not None:
+    if chrome_found and exp_port is not None and actual_port is not None:
         if actual_port != exp_port:
             split_brain = True
             reason = f"proxy_split_brain:{actual_port}!={exp_port}"

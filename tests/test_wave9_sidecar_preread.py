@@ -215,7 +215,13 @@ def test_canonical_bridge_util_helpers(tmp_path: Path, monkeypatch: pytest.Monke
     pool_router.write_file_digest(dkey, "# Digest\nsymbols", meta={"file_sha256": fsha}, root=b_root)
     assert _bridge_util.is_digest_cached_on_disk(b_root, dkey) is True
     assert _bridge_util.is_digest_cached_on_disk(b_root, dkey, expected_sha_prefix=fsha[:12]) is True
+    assert _bridge_util.is_digest_cached_on_disk(b_root, dkey, expected_sha_prefix=fsha[:4]) is False
     assert _bridge_util.is_digest_cached_on_disk(b_root, dkey, expected_sha_prefix="deadbeef0000") is False
+
+    # Multi-file file_hashes entry must not match a single expected_sha_prefix.
+    dkey_multi = pool_router.compute_digest_key({"a.py": fsha, "b.py": "1" * 64}, schema_ver="v1")
+    pool_router.write_file_digest(dkey_multi, "# Multi\nsymbols", meta={"file_hashes": {"a.py": fsha, "b.py": "1" * 64}}, root=b_root)
+    assert _bridge_util.is_digest_cached_on_disk(b_root, dkey_multi, expected_sha_prefix=fsha[:12]) is False
 
     # 4. read_web_circuit_breaker
     bp = b_root / "00_STATE" / "web_circuit_breaker.json"
@@ -250,6 +256,37 @@ def test_canonical_bridge_util_helpers(tmp_path: Path, monkeypatch: pytest.Monke
         chrome_pid=4242, expected_port=7897, check_7897_listener=False, proc_root=str(proc_root)
     )
     assert sb_exp["split_brain"] is True
+
+    # Multi-scheme rule parsing, system-proxy actual_port=None safety, and --remote-debugging-port=0 exclusion.
+    pdir_multi = proc_root / "4243"
+    pdir_multi.mkdir(parents=True)
+    (pdir_multi / "cmdline").write_bytes(b'/opt/google/chrome/chrome\x00--proxy-server="http=127.0.0.1:7897;https=127.0.0.1:7897"\x00--remote-debugging-port=9222\x00')
+    multi_res = _bridge_util.audit_chrome_proxy_split_brain(
+        chrome_pid=4243, expected_port=7897, check_7897_listener=True, proc_root=str(proc_root), port_probe=lambda _p: True
+    )
+    assert multi_res["actual_port"] == 7897
+    assert multi_res["split_brain"] is False
+
+    pdir_sys = proc_root / "4244"
+    pdir_sys.mkdir(parents=True)
+    (pdir_sys / "cmdline").write_bytes(b"/opt/google/chrome/chrome\x00--remote-debugging-port=9222\x00")
+    sys_res = _bridge_util.audit_chrome_proxy_split_brain(
+        chrome_pid=4244, expected_port=7897, check_7897_listener=True, proc_root=str(proc_root)
+    )
+    assert sys_res["actual_port"] is None
+    assert sys_res["split_brain"] is False
+
+    proc_disc = tmp_path / "proc_disc"
+    (proc_disc / "101").mkdir(parents=True)
+    (proc_disc / "101" / "cmdline").write_bytes(b"/opt/google/chrome/chrome\x00--remote-debugging-port=0\x00--proxy-server=http://127.0.0.1:7890\x00")
+    (proc_disc / "202").mkdir(parents=True)
+    (proc_disc / "202" / "cmdline").write_bytes(b"/opt/google/chrome/chrome\x00--remote-debugging-port=9222\x00--proxy-server=http://127.0.0.1:7897\x00")
+    disc_res = _bridge_util.audit_chrome_proxy_split_brain(
+        chrome_pid=None, expected_port=7897, check_7897_listener=False, proc_root=str(proc_disc)
+    )
+    assert disc_res["chrome_pid"] == 202
+    assert disc_res["actual_port"] == 7897
+    assert disc_res["split_brain"] is False
 
 
 def test_inv_w9_4_per_account_isolation_and_host_proxy_fail_closed(tmp_path: Path) -> None:
