@@ -359,40 +359,42 @@ def test_p15_dirty_preread_threshold_debounce_cooldown_and_dynamic_exclusion(
     _make_git_repo(
         repo,
         files={
-            "src/small_dirty.py": _lines_py(210, "s"),
-            "src/tiny_dirty.py": _lines_py(180, "t"),
-            "src/committed_recent.py": _lines_py(210, "c"),
-            "00_STATE/state.json": "{\"x\": 1}\n" * 210,
+            "src/small_dirty.py": _lines_py(260, "s"),
+            "src/tiny_dirty.py": _lines_py(220, "t"),
+            "src/committed_recent.py": _lines_py(260, "c"),
+            "00_STATE/state.json": "{\"x\": 1}\n" * 260,
         },
     )
-    # Create one recent commit touching src/committed_recent.py (<60 changed lines so only P1.5 pre-digest fires).
+    # Untouched recent commit touching src/committed_recent.py must NOT trigger P1.5 pre-digest.
     with (repo / "src" / "committed_recent.py").open("a", encoding="utf-8") as fh:
         fh.write("c_recent_extra = 42\n")
     subprocess.run(["git", "add", "src/committed_recent.py"], cwd=str(repo), check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "feat: touch committed_recent"], cwd=str(repo), check=True, capture_output=True)
 
-    # Dirty edits (<60 lines changed so P1 worktree audit won't trigger, only P1.5 pre-digest!)
+    # Dirty edits + untracked file (<60 lines changed so P1 worktree audit won't trigger, only P1.5 pre-digest!)
     with (repo / "src" / "small_dirty.py").open("a", encoding="utf-8") as fh:
         fh.write("extra_dirty_line = 999\n")
     with (repo / "src" / "tiny_dirty.py").open("a", encoding="utf-8") as fh:
         fh.write("tiny_extra = 1\n")
     with (repo / "00_STATE" / "state.json").open("a", encoding="utf-8") as fh:
         fh.write("{}\n")
+    (repo / "src" / "untracked_dirty.py").write_text(_lines_py(260, "u"), encoding="utf-8")
 
     t0 = time.time()
-    for p in (repo / "src" / "small_dirty.py", repo / "src" / "committed_recent.py"):
-        os.utime(p, (t0 - 2.0, t0 - 2.0))
+    os.utime(repo / "src" / "small_dirty.py", (t0 - 2.0, t0 - 2.0))
+    os.utime(repo / "src" / "untracked_dirty.py", (t0 - 3.0, t0 - 3.0))
+    os.utime(repo / "src" / "committed_recent.py", (t0 - 20.0, t0 - 20.0))
     (sess_dir / "s1.json").write_text(json.dumps({"last_git_cwd": str(repo)}), encoding="utf-8")
 
     spawn_log: List[Dict[str, Any]] = []
     store = _patch_clean_env(monkeypatch, tmp_path, spawn_log=spawn_log)
 
-    # At t0 (mtime only 2s old < 10s debounce): deferred!
+    # At t0 (mtime only 2s/3s old < 10s debounce): deferred, and untouched committed_recent.py is ignored!
     r0 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0)
     assert r0["dispatched"] is None
     assert r0["produced"]["p15_digest"] == 0
 
-    # At t0 + 11s (>= 10s debounce, HOT_FILE_MIN_READS=0): small_dirty.py dispatches to local-llm!
+    # At t0 + 11s (>= 10s debounce): small_dirty.py dispatches to local-llm!
     r1 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 11.0)
     assert r1["dispatched"] is not None
     assert r1["dispatched"]["kind"] == "digest"
@@ -401,16 +403,18 @@ def test_p15_dirty_preread_threshold_debounce_cooldown_and_dynamic_exclusion(
     dispatched_files = [c["files"][0] for c in spawn_log]
     assert "src/small_dirty.py" in dispatched_files
     assert "src/tiny_dirty.py" not in dispatched_files
+    assert "src/committed_recent.py" not in dispatched_files
     assert "00_STATE/state.json" not in dispatched_files
 
-    # Complete first digest, then advance to t0 + 20s (>= 5s local pacing): committed_recent.py dispatches too!
+    # Complete first digest, then advance to t0 + 20s (>= 5s local pacing): untracked_dirty.py dispatches too!
     store[r1["dispatched"]["job_id"]]["status"] = "done"
     r2 = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 20.0)
     assert r2["dispatched"] is not None
-    assert spawn_log[-1]["files"] == ["src/committed_recent.py"]
+    assert spawn_log[-1]["files"] == ["src/untracked_dirty.py"]
+    assert all(c["files"] != ["src/committed_recent.py"] for c in spawn_log)
 
     # Mutate small_dirty.py inside 1800s cooldown: MUST NOT re-dispatch until 1800s expires.
-    (repo / "src" / "small_dirty.py").write_text(_lines_py(225, "s_new"), encoding="utf-8")
+    (repo / "src" / "small_dirty.py").write_text(_lines_py(275, "s_new"), encoding="utf-8")
     os.utime(repo / "src" / "small_dirty.py", (t0 + 100.0, t0 + 100.0))
     r_cool = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 200.0)
     assert all(c["files"] != ["src/small_dirty.py"] for c in spawn_log[2:])
@@ -425,11 +429,15 @@ def test_parallel_local_and_web_dispatch_per_tick(tmp_path: Path, monkeypatch: p
     monkeypatch.setenv("AGY_BRAIN_DIR", str(tmp_path / "empty_brain"))
 
     repo = tmp_path / "parallel_repo"
-    small_code = _lines_py(215, "local_sym")
-    large_code = "\n".join(f"def big_symbol_with_long_body_{i}(arg_a, arg_b): return arg_a + arg_b + {i}" for i in range(220)) + "\n"
+    small_code = _lines_py(260, "local_sym")
+    large_code = "\n".join(f"def big_symbol_with_long_body_{i}(arg_a, arg_b): return arg_a + arg_b + {i}" for i in range(260)) + "\n"
     assert len(small_code) <= 7200
     assert len(large_code) > 7200
     _make_git_repo(repo, files={"src/small_mod.py": small_code, "src/large_mod.py": large_code})
+    with (repo / "src" / "small_mod.py").open("a", encoding="utf-8") as fh:
+        fh.write("dirty_small = 1\n")
+    with (repo / "src" / "large_mod.py").open("a", encoding="utf-8") as fh:
+        fh.write("dirty_large = 1\n")
 
     t0 = time.time()
     for rel in ("src/small_mod.py", "src/large_mod.py"):
@@ -545,7 +553,7 @@ def test_dead_pid_orphan_reaper_and_wake_signal(tmp_path: Path, monkeypatch: pyt
 
     # Verify wake.json wakes discovery for a worktree without any session file.
     wake_repo = tmp_path / "wake_repo"
-    _make_git_repo(wake_repo, files={"src/wake_big.py": _lines_py(210, "w")})
+    _make_git_repo(wake_repo, files={"src/wake_big.py": _lines_py(260, "w")})
     with (wake_repo / "src" / "wake_big.py").open("a", encoding="utf-8") as fh:
         fh.write("w_dirty = 1\n")
     t_now = time.time()
