@@ -21,7 +21,7 @@
           {
             "type": "command",
             "command": "python3 ./scripts/agy_guard.py --platform agy --event PreToolUse",
-            "timeout": 3
+            "timeout": 5
           }
         ]
       },
