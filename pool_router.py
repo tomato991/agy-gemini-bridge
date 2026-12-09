@@ -4,7 +4,7 @@ from __future__ import annotations
 import _thread, functools as _ft, json, os, re, time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 DEFAULT_LOCAL_LLM_URL, DEFAULT_LOCAL_LLM_MODEL = "http://127.0.0.1:11435/v1/chat/completions", "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M"
 DEFAULT_LOCAL_LLM_MAX_CHARS, DEFAULT_LOCAL_SHORT_QA_MAX_CHARS, DEFAULT_LOCAL_HEALTH_TTL_S = 6000, 3500, 180.0
@@ -879,6 +879,61 @@ def generate_local_4b_digest(rel_path, code_text, *, endpoint="http://127.0.0.1:
         return None
     return content or None
 
+def _digest_tier_rank(tier):
+    s = str(tier or "").strip().lower()
+    if s.startswith("tier2"):
+        return 30
+    if s.startswith("tier1"):
+        return 20
+    if s.startswith("tier0"):
+        return 10
+    return 15
+
+
+def _extract_digest_sha_entry(meta):
+    if not isinstance(meta, dict):
+        return "", "", ""
+    fhashes = meta.get("file_hashes") if isinstance(meta.get("file_hashes"), dict) else {}
+    files_list = meta.get("files") if isinstance(meta.get("files"), (list, tuple)) else ()
+    if len(fhashes) > 1 or (len(files_list) > 1 and len(fhashes) != 1):
+        return "", "", ""
+    fh_rel, fh_sha = next(iter(fhashes.items())) if len(fhashes) == 1 else ("", "")
+    raw_sha = meta.get("file_sha256") or meta.get("sha256") or meta.get("artifact_content_sha256") or fh_sha
+    fsha = str(raw_sha or "").strip().lower()
+    if not _SAFE_KEY_RE.fullmatch(fsha):
+        return "", "", ""
+    rel_p = str(meta.get("rel_path") or fh_rel or (files_list[0] if len(files_list) == 1 else "") or "").strip()
+    return fsha, rel_p, str(meta.get("tier") or "").strip()
+
+
+def _write_sha_pointer(base, k, fsha, rel_p, tier, *, updated_at=None, upgrade_only=False):
+    by_sha_dir = base / "04_SNAPSHOTS" / "digests" / "by_sha"
+    ptr_p = by_sha_dir / f"{fsha[:16]}.json"
+    drp = f"04_SNAPSHOTS/digests/{k[:16]}.md"
+
+    def _mut():
+        old_ptr = _read_json(ptr_p)
+        if isinstance(old_ptr, dict):
+            old_drp = str(old_ptr.get("digest_rel_path") or "").strip().replace("\\", "/")
+            old_md = (base / old_drp) if old_drp and not old_drp.startswith(("/", "..")) else None
+            if old_md is not None and old_md.is_file() and old_md.stat().st_size > 0:
+                old_rank, new_rank = _digest_tier_rank(old_ptr.get("tier")), _digest_tier_rank(tier)
+                if (new_rank <= old_rank) if upgrade_only else (new_rank < old_rank):
+                    return False
+        payload = {
+            "key": k,
+            "digest_rel_path": drp,
+            "file_sha256": fsha,
+            "rel_path": rel_p,
+            "tier": tier,
+            "updated_at": float(updated_at) if updated_at is not None else time.time(),
+        }
+        _save_json(ptr_p, payload, fsync=False, sort_keys=False, indent=None)
+        return True
+
+    return bool(_with_lock(str(by_sha_dir / ".by_sha.lock"), _mut))
+
+
 def read_file_digest(key, root=None):
     if not (k := _vkey(key)):
         return None
@@ -890,6 +945,43 @@ def read_file_digest(key, root=None):
         pass
     return None
 
+
+def read_file_digest_by_sha(file_sha256: str, root=None) -> Optional[Dict[str, Any]]:
+    """O(1) lookup by file content SHA-256 via 04_SNAPSHOTS/digests/by_sha/<sha[:16]>.json."""
+    fsha = str(file_sha256 or "").strip().lower()
+    if not _SAFE_KEY_RE.fullmatch(fsha):
+        return None
+    base = Path(root) if root is not None else _bu().resolve_bridge_root(None)
+    ptr = _read_json(base / "04_SNAPSHOTS" / "digests" / "by_sha" / f"{fsha[:16]}.json")
+    if not isinstance(ptr, dict) or str(ptr.get("file_sha256") or "").strip().lower() != fsha:
+        return None
+    drp = str(ptr.get("digest_rel_path") or "").strip().replace("\\", "/")
+    k = _vkey(ptr.get("key"))
+    if not k or not drp or drp.startswith(("/", "~", "..")) or "/.." in drp:
+        return None
+    try:
+        base_real = base.resolve()
+        md_p = (base / drp).resolve()
+        if not str(md_p).startswith(str(base_real) + os.sep) or not md_p.is_file():
+            return None
+        txt = md_p.read_text(encoding="utf-8", errors="replace")
+        if not txt.strip():
+            return None
+        meta_rel = (drp[:-3] + ".meta.json") if drp.endswith(".md") else f"04_SNAPSHOTS/digests/{k[:16]}.meta.json"
+        return {
+            "key": k,
+            "digest_rel_path": drp,
+            "digest_path": str(md_p),
+            "rel_path": drp,
+            "file_sha256": fsha,
+            "content": txt,
+            "meta": _read_json(base / meta_rel) or {},
+            "digest_cache_hit": True,
+        }
+    except OSError:
+        return None
+
+
 def write_file_digest(key, content, meta=None, root=None):
     if not (k := _vkey(key)) or not (txt := str(content or "")).strip() or txt.lstrip().startswith(_ERR_PFX):
         return None
@@ -897,7 +989,65 @@ def write_file_digest(key, content, meta=None, root=None):
     ddir = base / "04_SNAPSHOTS" / "digests"
     bu.atomic_write_text_0600((md_p := ddir / f"{k[:16]}.md"), txt)
     _save_json(ddir / f"{k[:16]}.meta.json", {"key": k, "created_at": time.time(), **(dict(meta) if isinstance(meta, dict) else {})}, fsync=False, sort_keys=False, indent=None)
+    fsha, rel_p, tier = _extract_digest_sha_entry(meta)
+    if fsha:
+        try:
+            _write_sha_pointer(base, k, fsha, rel_p, tier)
+        except OSError:
+            pass
     return md_p
+
+
+def backfill_digest_sha_index(root=None, *, max_files: int = 1000) -> int:
+    """Scan existing digest .meta.json files and populate missing by_sha/<sha[:16]>.json pointers."""
+    limit = max(0, int(max_files))
+    if limit <= 0:
+        return 0
+    base = Path(root) if root is not None else _bu().resolve_bridge_root(None)
+    ddir = base / "04_SNAPSHOTS" / "digests"
+    if not ddir.is_dir():
+        return 0
+    best: Dict[str, Tuple[int, float, str, str, str, str]] = {}
+    scanned = 0
+    try:
+        with os.scandir(ddir) as it:
+            for ent in it:
+                if scanned >= limit:
+                    break
+                if ent.name.startswith(".") or not ent.name.endswith(".meta.json"):
+                    continue
+                scanned += 1
+                stem = ent.name[:-10]
+                md_p = ddir / f"{stem}.md"
+                try:
+                    if not md_p.is_file() or md_p.stat().st_size <= 0:
+                        continue
+                except OSError:
+                    continue
+                meta = _read_json(ent.path)
+                fsha, rel_p, tier = _extract_digest_sha_entry(meta)
+                k = _vkey((meta or {}).get("key") or stem)
+                if not (fsha and k):
+                    continue
+                rank = _digest_tier_rank(tier)
+                try:
+                    ts = float((meta or {}).get("created_at") or 0.0)
+                except (TypeError, ValueError):
+                    ts = 0.0
+                pref = fsha[:16]
+                prev = best.get(pref)
+                if prev is None or (rank, ts) > (prev[0], prev[1]):
+                    best[pref] = (rank, ts, k, fsha, rel_p, tier)
+    except OSError:
+        return 0
+    written = 0
+    for _pref, (_rank, _ts, k, fsha, rel_p, tier) in best.items():
+        try:
+            if _write_sha_pointer(base, k, fsha, rel_p, tier, upgrade_only=True):
+                written += 1
+        except OSError:
+            continue
+    return written
 
 def update_swarm_digest_index(root_cid, rel_paths, digest_rel_path, root=None, file_hashes=None):
     base, r_hash = (Path(root) if root is not None else _bu().resolve_bridge_root(None)), _sha(str(root_cid or "default"))[:16]
