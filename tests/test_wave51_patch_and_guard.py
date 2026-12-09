@@ -372,7 +372,11 @@ def test_guard_log_compress_precompaction_tiers_and_offline_skip(
     noisy_mid = ("NOISE: compiling...\n" * 300) + "FAILED tests/test_mid.py::test_m\n" + ("M" * 2000)
     noisy_big = ("NOISE: verbose...\n" * 300) + "FAILED tests/test_big.py::test_b\n" + ("B" * 5000)
 
-    # Default (p1_log_compress_precompact=False): legacy UDS dispatch parity even with log_compactor importable
+    cfg_path = home / ".config" / "agy-gemini-bridge" / "guard.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Explicit opt-out (p1_log_compress_precompact=False): legacy UDS dispatch parity
+    cfg_path.write_text(json.dumps({"p1_log_compress_precompact": False}), encoding="utf-8")
     legacy_log = ("NOISE: legacy...\n" * 300) + "FAILED tests/test_leg.py::test_leg\n"
     with _UdsCaptureServer(rt / "w51_legacy.sock", rt / "active_epoch.json") as srv_leg:
         r_leg = agy_guard.evaluate_hook(
@@ -380,15 +384,13 @@ def test_guard_log_compress_precompaction_tiers_and_offline_skip(
             "PostToolUse",
             {**conv, "toolCall": {"id": "c-leg", "name": "run_command", "args": {"CommandLine": "pytest"}}, "tool_response": {"exitCode": 1, "output": legacy_log}},
         )
-        assert "injectSteps" in r_leg
+        assert "overwriteResult" in r_leg
         frames_leg = srv_leg.wait_for(1, timeout=1.0)
         assert len(frames_leg) == 1
         assert frames_leg[0]["params"]["mode"] == "auto"
 
-    # Opt-in (p1_log_compress_precompact=True): 3-tier pre-compaction
-    cfg_path = home / ".config" / "agy-gemini-bridge" / "guard.json"
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg_path.write_text(json.dumps({"p1_log_compress_precompact": True}), encoding="utf-8")
+    # Default (p1_log_compress_precompact=True in Wave 9): 3-tier pre-compaction + overwriteResult
+    cfg_path.unlink()
 
     with _UdsCaptureServer(rt / "w51.sock", rt / "active_epoch.json") as srv:
         r_off = agy_guard.evaluate_hook(
@@ -396,9 +398,9 @@ def test_guard_log_compress_precompaction_tiers_and_offline_skip(
             "PostToolUse",
             {**conv, "toolCall": {"id": "c-off", "name": "run_command", "args": {"CommandLine": "pytest"}}, "tool_response": {"exitCode": 1, "output": noisy_short}},
         )
-        assert "injectSteps" in r_off
-        msg_off = r_off["injectSteps"][0]["systemMessage"]["systemMessage"]
-        assert "compacted offline" in msg_off
+        assert "overwriteResult" in r_off
+        msg_off = r_off["overwriteResult"]
+        assert "compacted" in msg_off
         assert "FAILED tests/test_x.py::test_short" in msg_off
         time.sleep(0.05)
         assert len(srv.frames) == 0
@@ -408,7 +410,7 @@ def test_guard_log_compress_precompaction_tiers_and_offline_skip(
             "PostToolUse",
             {**conv, "toolCall": {"id": "c-mid", "name": "run_command", "args": {"CommandLine": "pytest"}}, "tool_response": {"exitCode": 1, "output": noisy_mid}},
         )
-        assert "injectSteps" in r_mid
+        assert "overwriteResult" in r_mid
         frames_mid = srv.wait_for(1, timeout=1.0)
         assert len(frames_mid) == 1
         assert frames_mid[0]["params"]["mode"] == "local-llm"
@@ -419,7 +421,7 @@ def test_guard_log_compress_precompaction_tiers_and_offline_skip(
             "PostToolUse",
             {**conv, "toolCall": {"id": "c-big", "name": "run_command", "args": {"CommandLine": "pytest"}}, "tool_response": {"exitCode": 1, "output": noisy_big}},
         )
-        assert "injectSteps" in r_big
+        assert "overwriteResult" in r_big
         frames_big = srv.wait_for(2, timeout=1.0)
         assert len(frames_big) == 2
         assert frames_big[1]["params"]["mode"] == "auto"
