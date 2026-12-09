@@ -234,6 +234,7 @@ def test_governor_property_invariants_randomized(tmp_path: Path) -> None:
             account_pool={"total_accounts": len(accts), "healthy_accounts": healthy_accts, "accounts": accts},
             local_health=(loc_healthy, {"healthy": loc_healthy, "reason": "ok" if loc_healthy else "down"}),
             active_jobs_list=active_jobs,
+            proxy_audit={"split_brain": False},
         )
 
         global_paused = (mode == "off") or (not auto_on) or (not sc_on)
@@ -247,17 +248,15 @@ def test_governor_property_invariants_randomized(tmp_path: Path) -> None:
             assert loc_healthy is True
 
         sidecar_cap = min(2, max(1, max_tabs - 1))
-        any_acct_bad = (
-            healthy_accts == 0
-            or any(a["consecutive_errors"] > 0 or a["cooldown_remaining_s"] > 0 or a["auth_quarantine_remaining_s"] > 0 for a in accts)
-        )
+        # INV-W9-4: Single-account error/cooldown/quarantine is isolated while healthy_accounts >= 1.
+        all_accts_unhealthy = healthy_accts == 0
         must_pause_web = (
             global_paused
             or (not chrome_ok)
             or legacy_held
             or (free_slots < 2)
             or (sc_active >= sidecar_cap)
-            or any_acct_bad
+            or all_accts_unhealthy
         )
         if must_pause_web:
             assert gov["web_allowed"] is False

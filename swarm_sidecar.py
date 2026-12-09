@@ -29,15 +29,20 @@ from _bridge_util import (
     _pid_alive,
     _run_git,
     _utc_now_iso,
+    audit_chrome_proxy_split_brain,
     flock_exclusive,
     flock_unlock,
+    is_digest_cached_on_disk,
     load_guard_config_file,
     load_guard_config_normalized,
     non_interactive_subprocess_env,
     pid_alive_exact,
     probe_chrome_devtools_fast,
+    probe_slot_locks_fast,
     proc_start_ticks,
+    read_web_circuit_breaker,
     resolve_bridge_root,
+    resolve_git_common_dir,
     resolve_max_heavy_tabs,
     resolve_max_parallel_tabs,
     resolve_path_safe,
@@ -70,6 +75,12 @@ P2_WEB_MIN_PACE_S = 30.0
 HOT_FILE_MIN_LINES = 250
 HOT_FILE_MIN_READS = 2
 HOT_FILE_MAX_BYTES = 2097152
+DIRTY_FILE_MIN_LINES = 200
+DIRTY_DIGEST_HASH_DEBOUNCE_S = 10.0
+LOCAL_DIGEST_MAX_CHARS = 7200
+LOCAL_HEALTH_REFRESH_S = 60.0
+ORPHAN_PID_REAP_AFTER_S = 30.0
+READ_TOOLS = frozenset({"read_file", "Read", "view_file", "mcp_agy-fast_fast_read_slices", "fast_read_slices"})
 ARCHIVE_MAX_ENTRIES = 60
 QUEUE_MAX_ENTRIES = 32
 QUEUE_TTL_S = 1800.0
@@ -86,11 +97,14 @@ SKIP_DYNAMIC_STATE_FILES = frozenset({
     "active_epoch.json",
     "m2_inflight.json",
     "sidecar.pid",
+    "wake.json",
     "latest_report.json",
     "latest_report.md",
     "circuit_breaker.json",
+    "web_circuit_breaker.json",
     "browser_slots.json",
     "official_transcript_cache.v1.json",
+    "official_transcript_cache.v3.json",
 })
 SKIP_DYNAMIC_STATE_SEGS = (
     "/.gemini/",
@@ -332,23 +346,6 @@ def _is_local_job(job: Mapping[str, Any]) -> bool:
     return str(job.get("mode") or "").strip().lower() == "local-llm" or str(job.get("pool") or "").strip().lower() == "local-llm"
 
 
-def _probe_slot_locks_direct(bridge_root: Path, max_slots: int, max_heavy: int) -> Dict[str, Any]:
-    sdir = bridge_root / "00_STATE"
-    legacy = _is_flock_held(sdir / "browser_harness.lock")
-    b_dir = sdir / "browser_slots"
-    busy = [i for i in range(max_slots) if _is_flock_held(b_dir / f"slot_{i}.lock")]
-    h_busy = [i for i in range(max_heavy) if _is_flock_held(b_dir / f"heavy_{i}.lock")]
-    return {
-        "max_slots": max_slots,
-        "busy_slots": len(busy),
-        "free_slots": 0 if legacy else max(0, max_slots - len(busy)),
-        "legacy_lock_held": legacy,
-        "all_busy": legacy or len(busy) >= max_slots,
-        "max_heavy_slots": max_heavy,
-        "heavy_busy_slots": len(h_busy),
-    }
-
-
 def _try_mod(name: str) -> Any:
     if name in sys.modules:
         return sys.modules[name]
@@ -371,6 +368,8 @@ def evaluate_governor(
     account_pool: Optional[Mapping[str, Any]] = None,
     local_health: Optional[Tuple[bool, Mapping[str, Any]]] = None,
     active_jobs_list: Optional[Sequence[Mapping[str, Any]]] = None,
+    web_breaker: Optional[Mapping[str, Any]] = None,
+    proxy_audit: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Fail-closed anti-rate-limit governor separating Web Gemini and Local :11435 eligibility."""
     b_root = resolve_bridge_root(bridge_root)
@@ -401,7 +400,7 @@ def evaluate_governor(
             with contextlib.suppress(Exception):
                 slots = ap.get_browser_slot_summary(bridge_root=b_root, max_slots=max_tabs, max_heavy_slots=max_heavy)
         if not isinstance(slots, Mapping):
-            slots = _probe_slot_locks_direct(b_root, max_tabs, max_heavy)
+            slots = probe_slot_locks_fast(b_root, max_tabs, max_heavy)
 
     legacy_held = bool(slots.get("legacy_lock_held", False))
     max_slots = int(slots.get("effective_max_slots") or slots.get("max_slots") or max_tabs)
@@ -453,7 +452,7 @@ def evaluate_governor(
     if eff_cfg.get("sidecar_enabled", True) is False:
         return _result(False, "sidecar_disabled", False, "sidecar_disabled")
 
-    # Independent Local :11435 check.
+    # Independent Local :11435 check (refresh live every 60s when cache is stale).
     local_allowed = False
     local_reason = "local_llm_unhealthy"
     if not eff_cfg.get("local_llm_auto", True):
@@ -464,9 +463,12 @@ def evaluate_governor(
             pr = _try_mod("pool_router")
             if pr is not None and hasattr(pr, "probe_local_llm_cached"):
                 llm_url = str(eff_cfg.get("local_llm_url") or getattr(pr, "DEFAULT_LOCAL_LLM_URL", "http://127.0.0.1:11435/v1/chat/completions"))
-                ttl_s = float(eff_cfg.get("local_llm_health_ttl_s") or 180.0)
+                ttl_s = min(LOCAL_HEALTH_REFRESH_S, float(eff_cfg.get("local_llm_health_ttl_s") or LOCAL_HEALTH_REFRESH_S))
+                lh_kw: Dict[str, Any] = {"llm_url": llm_url, "ttl_s": ttl_s, "allow_live_probe": True}
+                if _fn_accepts_kwarg(pr.probe_local_llm_cached, "probe_timeout_s"):
+                    lh_kw["probe_timeout_s"] = 0.15
                 with contextlib.suppress(Exception):
-                    lh = pr.probe_local_llm_cached(llm_url=llm_url, ttl_s=ttl_s, allow_live_probe=False)
+                    lh = pr.probe_local_llm_cached(**lh_kw)
         if isinstance(lh, tuple) and len(lh) >= 2:
             if bool(lh[0]):
                 local_allowed = True
@@ -474,6 +476,17 @@ def evaluate_governor(
             else:
                 info = lh[1] if isinstance(lh[1], Mapping) else {}
                 local_reason = str(info.get("reason") or "local_llm_unhealthy")
+
+    # Host-wide Web breaker and Chrome proxy split-brain check (fail-closed for Web, Local stays independent).
+    wb = web_breaker if web_breaker is not None else read_web_circuit_breaker(b_root, now=eff_now)
+    if isinstance(wb, Mapping):
+        wb_exp = _opt_float(wb.get("expires_at_ts"))
+        if wb_exp is None or wb_exp > eff_now:
+            return _result(False, "web_circuit_breaker", local_allowed, local_reason)
+
+    pa = proxy_audit if proxy_audit is not None else audit_chrome_proxy_split_brain()
+    if isinstance(pa, Mapping) and bool(pa.get("split_brain", False)):
+        return _result(False, "proxy_split_brain", local_allowed, local_reason)
 
     # Independent Web Gemini fail-closed check.
     c_probe = chrome_probe
@@ -505,18 +518,9 @@ def evaluate_governor(
                 acct_pool = pr.get_account_pool_status(b_root, cfg=eff_cfg)
     if not isinstance(acct_pool, Mapping):
         return _result(False, "account_pool_unavailable", local_allowed, local_reason)
-    if int(acct_pool.get("healthy_accounts") or 0) == 0:
+    # INV-W9-4: Single-account errors/cooldowns/quarantines are isolated per account as long as >= 1 healthy account exists.
+    if int(acct_pool.get("healthy_accounts") or 0) <= 0:
         return _result(False, "no_healthy_accounts", local_allowed, local_reason)
-
-    for acct in acct_pool.get("accounts") or ():
-        if not isinstance(acct, Mapping):
-            continue
-        if int(acct.get("consecutive_errors") or 0) > 0:
-            return _result(False, "account_consecutive_errors", local_allowed, local_reason)
-        if float(acct.get("cooldown_remaining_s") or 0.0) > 0.0:
-            return _result(False, "account_in_cooldown", local_allowed, local_reason)
-        if float(acct.get("auth_quarantine_remaining_s") or 0.0) > 0.0:
-            return _result(False, "account_auth_quarantined", local_allowed, local_reason)
 
     return _result(True, "ok", local_allowed, local_reason)
 
@@ -595,11 +599,30 @@ def _harvest_active_jobs(
             job = ap.get_job(jid, include_result=True)
         if job is None:
             dispatched_at = _opt_float(meta.get("dispatched_at")) or 0.0
-            if not dry_run and (eff_now - dispatched_at) > 86400.0:
+            wpid = _opt_int(meta.get("worker_pid") or meta.get("pid"))
+            wticks = str(meta.get("worker_start_ticks") or meta.get("pid_start_ticks") or "").strip() or None
+            age_s = eff_now - dispatched_at
+            if age_s > ORPHAN_PID_REAP_AFTER_S and (wpid is None or not pid_alive_exact(wpid, wticks)):
+                harvested["errors"].append(jid)
+                if not dry_run:
+                    active.pop(jid, None)
+            elif not dry_run and age_s > 86400.0:
                 active.pop(jid, None)
             continue
         st = str(job.get("status") or "").lower()
         if st in ("queued", "running"):
+            wpid = _opt_int(job.get("worker_pid") or job.get("pid") or meta.get("worker_pid") or meta.get("pid"))
+            wticks = str(job.get("pid_start_ticks") or meta.get("worker_start_ticks") or meta.get("pid_start_ticks") or "").strip() or None
+            started_ts = (
+                _opt_float(job.get("started_at_ts"))
+                or _opt_float(job.get("created_at_ts"))
+                or _opt_float(meta.get("dispatched_at"))
+                or 0.0
+            )
+            if wpid is not None and (eff_now - started_ts) > ORPHAN_PID_REAP_AFTER_S and not pid_alive_exact(wpid, wticks):
+                harvested["errors"].append(jid)
+                if not dry_run:
+                    active.pop(jid, None)
             continue
         if st in ("error", "cancelled", "failed", "not_found"):
             harvested["errors"].append(jid)
@@ -816,7 +839,52 @@ def _parse_active_sessions_worktrees(md_path: Path, base_dir: Path) -> List[str]
     return cands
 
 
-def _discover_active_worktrees(eff_now: float) -> List[str]:
+def _consume_wake_signal(b_root: Path, *, dry_run: bool = False) -> Tuple[List[str], bool]:
+    wake_p = _state_dir(b_root) / "wake.json"
+    if not wake_p.is_file():
+        return [], False
+    data = _read_json_dict(wake_p) or {}
+    if not dry_run:
+        with contextlib.suppress(OSError):
+            wake_p.unlink()
+    wts: List[str] = []
+    raw_wt = str(data.get("worktree") or "").strip()
+    if raw_wt:
+        wts.append(raw_wt)
+    raw_list = data.get("worktrees")
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            s = str(item or "").strip()
+            if s:
+                wts.append(s)
+    return wts, True
+
+
+def wake_sidecar(
+    bridge_root: Optional[Path] = None,
+    *,
+    worktree: Optional[str] = None,
+    reason: str = "hook_ping",
+) -> Path:
+    """Write lightweight wake.json ping so sidecar wakes and inspects dirty worktrees promptly."""
+    sdir = _state_dir(resolve_bridge_root(bridge_root))
+    _ensure_secure_dir(sdir)
+    wp = sdir / "wake.json"
+    _atomic_write_json(
+        wp,
+        {"ts": time.time(), "worktree": str(worktree or "").strip(), "reason": str(reason or "hook_ping")},
+        mode=0o600,
+        dir_mode=0o700,
+        fsync=False,
+    )
+    return wp
+
+
+def _discover_active_worktrees(
+    eff_now: float,
+    *,
+    extra_worktrees: Optional[Sequence[str]] = None,
+) -> List[str]:
     sdir = _sessions_dir()
     seed_cwds: List[Tuple[float, str]] = []
     if sdir.is_dir():
@@ -903,6 +971,10 @@ def _discover_active_worktrees(eff_now: float) -> List[str]:
             _add_verified(cand)
             if len(discovered) >= MAX_WORKTREES_SCAN:
                 break
+    for raw_extra in (extra_worktrees or ()):
+        if len(discovered) >= MAX_WORKTREES_SCAN:
+            break
+        _add_verified(str(raw_extra))
     return discovered
 
 
@@ -1010,29 +1082,20 @@ def _git_bounded_stdout(cwd: str, args: Sequence[str], max_bytes: int = MAX_DIFF
     return trim_text_at_line_boundary(proc.stdout, max_bytes, marker="\n... [diff truncated at 32KiB] ...")
 
 
-def _resolve_git_common_dir(wt_real: str) -> str:
-    proc = _run_git(wt_real, ["rev-parse", "--git-common-dir"], timeout=1.0)
-    if proc.returncode == 0 and (raw := proc.stdout.strip()):
-        p = Path(raw)
-        if not p.is_absolute():
-            p = Path(wt_real) / p
-        with contextlib.suppress(OSError):
-            return os.path.realpath(str(p))
-    return ""
-
-
 def _produce_worktree_audits(
     state: Dict[str, Any],
     eff_now: float,
     *,
     bridge_root: Optional[Path] = None,
     dry_run: bool = False,
+    worktrees: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
     items: List[Dict[str, Any]] = []
     wt_hashes = state.get("worktree_hashes") if isinstance(state.get("worktree_hashes"), dict) else {}
     san = _try_mod("sanitizer")
+    wt_list = list(worktrees) if worktrees is not None else _discover_active_worktrees(eff_now)
 
-    for wt_real in _discover_active_worktrees(eff_now):
+    for wt_real in wt_list:
         prev = wt_hashes.get(wt_real) if isinstance(wt_hashes.get(wt_real), Mapping) else {}
         prev_ts = _opt_float(prev.get("ts"))
         if prev_ts is not None and 0.0 <= (eff_now - prev_ts) < WORKTREE_COOLDOWN_S:
@@ -1120,7 +1183,7 @@ def _produce_worktree_audits(
         else:
             inline_diff = safe_diff
 
-        common_dir = _resolve_git_common_dir(wt_real)
+        common_dir = resolve_git_common_dir(wt_real) or ""
         label = f"commit {head_sha[:12]}" if is_post_commit else "uncommitted diff"
         prompt = (
             f"Blind-audit {label} ({changed} changed lines) for correctness regressions, "
@@ -1374,16 +1437,28 @@ def _scan_transcripts(
                     tname = str(tc.get("name") or "")
                     if tname == "swarm":
                         has_swarm_tool = True
-                    elif tname == "read_file":
+                    elif tname in READ_TOOLS:
                         args = tc.get("args") if isinstance(tc.get("args"), Mapping) else {}
-                        raw_p = args.get("Path") if "Path" in args else args.get("path")
-                        clean_p = _unquote_tool_path(raw_p)
-                        if clean_p and not _is_dynamic_state_path(clean_p):
-                            ent_hr = new_hot_reads.get(clean_p) if isinstance(new_hot_reads.get(clean_p), dict) else {"count": 0}
-                            ent_hr["count"] = int(ent_hr.get("count") or 0) + 1
-                            ent_hr["last_seen_at"] = eff_now
-                            ent_hr["conv_id"] = conv_id
-                            new_hot_reads[clean_p] = ent_hr
+                        raw_paths: List[Any] = []
+                        for pk in ("Path", "path", "AbsolutePath", "file_path", "file"):
+                            if pk in args and args.get(pk):
+                                raw_paths.append(args.get(pk))
+                                break
+                        reqs = args.get("requests")
+                        if isinstance(reqs, list):
+                            for req in reqs:
+                                if isinstance(req, Mapping):
+                                    rp = req.get("path") if "path" in req else req.get("Path")
+                                    if rp:
+                                        raw_paths.append(rp)
+                        for raw_p in raw_paths:
+                            clean_p = _unquote_tool_path(raw_p)
+                            if clean_p and not _is_dynamic_state_path(clean_p):
+                                ent_hr = new_hot_reads.get(clean_p) if isinstance(new_hot_reads.get(clean_p), dict) else {"count": 0}
+                                ent_hr["count"] = int(ent_hr.get("count") or 0) + 1
+                                ent_hr["last_seen_at"] = eff_now
+                                ent_hr["conv_id"] = conv_id
+                                new_hot_reads[clean_p] = ent_hr
 
             step_out = ""
             if rec.get("truncated_fields") or rec.get("step_index") is not None:
@@ -1515,17 +1590,28 @@ def _find_git_root_for_file(file_path: Path) -> Optional[Path]:
     return None
 
 
-def _is_digest_cached_on_disk(b_root: Path, rel_path: str, file_sha: str) -> bool:
+def _compute_digest_key_v1(rel_path: str, want_sha: str) -> str:
     pr = _try_mod("pool_router")
+    if pr is not None and hasattr(pr, "compute_digest_key"):
+        return pr.compute_digest_key({rel_path: want_sha}, schema_ver="v1")
+    payload = json.dumps(
+        {"schema_ver": "v1", "files": [[rel_path.strip(), want_sha.strip().lower()]]},
+        sort_keys=True,
+        ensure_ascii=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _is_digest_cached_on_disk(b_root: Path, rel_path: str, file_sha: str) -> bool:
     want_sha = file_sha.strip().lower()
     base_rel = os.path.basename(rel_path)
-    if pr is not None and hasattr(pr, "compute_digest_key") and hasattr(pr, "read_file_digest"):
-        for cand_rel in (rel_path, base_rel):
-            if not cand_rel:
-                continue
-            dkey = pr.compute_digest_key({cand_rel: want_sha}, schema_ver="v1")
-            if pr.read_file_digest(dkey, root=b_root) is not None:
-                return True
+    for cand_rel in (rel_path, base_rel):
+        if not cand_rel:
+            continue
+        dkey = _compute_digest_key_v1(cand_rel, want_sha)
+        if is_digest_cached_on_disk(b_root, dkey, expected_sha_prefix=want_sha):
+            return True
     sdir = b_root / "00_STATE" / "swarm_digests"
     if not sdir.is_dir():
         return False
@@ -1581,6 +1667,177 @@ def _stale_digest_reason(item: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+def _eval_digest_candidate(
+    b_root: Path,
+    raw_path: str,
+    eff_now: float,
+    dhist: Dict[str, Any],
+    *,
+    min_lines: int,
+    debounce_s: float,
+    proj_override: Optional[str] = None,
+    rel_override: Optional[str] = None,
+    root_cid: str = "swarm_sidecar",
+    extra_val: int = 0,
+) -> Optional[Tuple[int, int, str, str, str, str, str]]:
+    if _is_dynamic_state_path(raw_path):
+        return None
+    p = Path(raw_path)
+    if not p.is_file() or p.suffix.lower() not in _CODE_EXTS:
+        return None
+    with contextlib.suppress(OSError):
+        real_p = Path(os.path.realpath(str(p)))
+        norm_key = real_p.as_posix()
+        if _is_dynamic_state_path(norm_key):
+            return None
+        if _digest_cooldown_active(dhist, norm_key, eff_now):
+            return None
+        st_res = real_p.stat()
+        sz = int(st_res.st_size)
+        if sz <= 0 or sz > HOT_FILE_MAX_BYTES:
+            return None
+        raw_bytes = real_p.read_bytes()
+        if b"\x00" in raw_bytes[:8192]:
+            return None
+        lc = raw_bytes.count(b"\n") + (0 if raw_bytes.endswith(b"\n") else 1)
+        if lc <= min_lines:
+            return None
+        if proj_override and rel_override:
+            proj = proj_override
+            rel = rel_override.replace("\\", "/").lstrip("/")
+        else:
+            g_root = _find_git_root_for_file(real_p)
+            if g_root is not None:
+                proj = os.path.realpath(str(g_root))
+                rel = real_p.relative_to(Path(proj)).as_posix()
+            else:
+                rel = real_p.name
+                proj = str(real_p.parent)
+        if _is_secret_rel_path(rel) or _is_dynamic_state_path(rel):
+            return None
+        fsha = hashlib.sha256(raw_bytes).hexdigest()
+        prev_d = dhist.get(norm_key) if isinstance(dhist.get(norm_key), Mapping) else {}
+        last_disp = _opt_float(prev_d.get("last_dispatched_at"))
+        last_sha = str(prev_d.get("last_sha") or "")
+        first_sha = str(prev_d.get("first_seen_sha") or "")
+        first_at = _opt_float(prev_d.get("first_seen_at"))
+        mtime_age = eff_now - float(st_res.st_mtime)
+        if first_sha != fsha or first_at is None:
+            dhist[norm_key] = {
+                "last_dispatched_at": float(last_disp) if last_disp is not None else 0.0,
+                "last_sha": last_sha,
+                "first_seen_sha": fsha,
+                "first_seen_at": eff_now,
+            }
+            if mtime_age < debounce_s:
+                return None
+        elif (eff_now - first_at) < debounce_s and mtime_age < debounce_s:
+            return None
+        if _is_digest_cached_on_disk(b_root, rel, fsha):
+            return None
+        return (extra_val, sz, norm_key, rel, proj, fsha, root_cid)
+    return None
+
+
+def _collect_dirty_and_recent_rel_paths(wt_real: str) -> List[Tuple[str, int]]:
+    """Return deduplicated (rel_path, is_dirty_flag) from git status and recent commits."""
+    found: Dict[str, int] = {}
+    st_proc = _run_git(wt_real, ["status", "--porcelain"], timeout=1.5)
+    if st_proc.returncode == 0 and st_proc.stdout:
+        for raw_ln in st_proc.stdout.splitlines():
+            ln = raw_ln.rstrip("\r\n")
+            if len(ln) <= 3:
+                continue
+            xy = ln[:2]
+            if "D" in xy and "R" not in xy:
+                continue
+            body = ln[3:].strip()
+            if " -> " in body:
+                body = body.split(" -> ", 1)[1].strip()
+            rel = _unquote_tool_path(body).replace("\\", "/").lstrip("/")
+            if rel:
+                found[rel] = 1
+    diff_proc = _run_git(wt_real, ["diff", "--name-only", "HEAD~3..HEAD"], timeout=1.5)
+    if diff_proc.returncode != 0:
+        diff_proc = _run_git(wt_real, ["log", "-n", "3", "--name-only", "--pretty=format:"], timeout=1.5)
+    if diff_proc.returncode == 0 and diff_proc.stdout:
+        for raw_ln in diff_proc.stdout.splitlines():
+            rel = _unquote_tool_path(raw_ln).replace("\\", "/").lstrip("/")
+            if rel and rel not in found:
+                found[rel] = 0
+    return list(found.items())
+
+
+def _produce_dirty_file_digests(
+    b_root: Path,
+    eff_now: float,
+    *,
+    digest_history: Optional[Dict[str, Any]] = None,
+    worktrees: Optional[Sequence[str]] = None,
+    dry_run: bool = False,
+) -> List[Dict[str, Any]]:
+    """P1.5 pre-digest producer for dirty/recently-edited >200L files before first read."""
+    dhist: Dict[str, Any] = (
+        dict(digest_history) if dry_run else digest_history
+    ) if isinstance(digest_history, dict) else {}
+    wt_list = list(worktrees) if worktrees is not None else _discover_active_worktrees(eff_now)
+    cands: List[Tuple[int, int, str, str, str, str, str]] = []
+    seen_real: set = set()
+    for wt_real in wt_list:
+        for rel_p, is_dirty in _collect_dirty_and_recent_rel_paths(wt_real):
+            if _is_secret_rel_path(rel_p) or _is_dynamic_state_path(rel_p):
+                continue
+            try:
+                safe_p = resolve_path_safe(Path(wt_real) / rel_p, (wt_real,))
+            except (OSError, ValueError):
+                continue
+            cand = _eval_digest_candidate(
+                b_root,
+                str(safe_p),
+                eff_now,
+                dhist,
+                min_lines=DIRTY_FILE_MIN_LINES,
+                debounce_s=DIRTY_DIGEST_HASH_DEBOUNCE_S,
+                proj_override=wt_real,
+                rel_override=rel_p,
+                root_cid="swarm_sidecar_p15",
+                extra_val=is_dirty,
+            )
+            if cand is not None and cand[2] not in seen_real:
+                seen_real.add(cand[2])
+                cands.append(cand)
+
+    if not dry_run and isinstance(digest_history, dict):
+        _bound_digest_history(digest_history)
+
+    local_cands = sorted([c for c in cands if c[1] <= LOCAL_DIGEST_MAX_CHARS], key=lambda it: (it[0], it[1]), reverse=True)[:4]
+    web_cands = sorted([c for c in cands if c[1] > LOCAL_DIGEST_MAX_CHARS], key=lambda it: (it[0], it[1]), reverse=True)[:4]
+    items: List[Dict[str, Any]] = []
+    for _, sz, real_p, rel, proj, fsha, root_cid in [*local_cands, *web_cands]:
+        prefer_local = sz <= LOCAL_DIGEST_MAX_CHARS
+        items.append(
+            {
+                "priority": 1.5,
+                "kind": "digest",
+                "dirty_preread": True,
+                "prefer_local": prefer_local,
+                "local_only": False,
+                "dedupe_key": f"digest:{rel}:{fsha}",
+                "project": proj,
+                "rel_path": rel,
+                "full_path": real_p,
+                "file_sha256": fsha,
+                "root_cid": root_cid,
+                "read_count": 0,
+                "files": [rel],
+                "prompt": "Produce a concise <=2.5KB structural file digest (public symbols + line spans, invariants, cross-module calls, traps).",
+                "title": f"Sidecar Pre-Digest: {Path(rel).name}",
+                "created_at_ts": eff_now,
+            }
+        )
+    return items
+
+
 def _produce_hot_digests(
     b_root: Path,
     hot_reads: Mapping[str, Any],
@@ -1596,61 +1853,19 @@ def _produce_hot_digests(
         cnt = int((meta.get("count") if isinstance(meta, Mapping) else meta) or 0)
         if cnt < HOT_FILE_MIN_READS:
             continue
-        if _is_dynamic_state_path(str(raw_p)):
-            continue
-        p = Path(str(raw_p))
-        if not p.is_file():
-            continue
-        if p.suffix.lower() not in _CODE_EXTS:
-            continue
-        with contextlib.suppress(OSError):
-            real_p = Path(os.path.realpath(str(p)))
-            norm_key = real_p.as_posix()
-            if _is_dynamic_state_path(norm_key):
-                continue
-            if _digest_cooldown_active(dhist, norm_key, eff_now):
-                continue
-            st_res = real_p.stat()
-            sz = int(st_res.st_size)
-            if sz <= 0 or sz > HOT_FILE_MAX_BYTES:
-                continue
-            raw_bytes = real_p.read_bytes()
-            if b"\x00" in raw_bytes[:8192]:
-                continue
-            lc = raw_bytes.count(b"\n") + (0 if raw_bytes.endswith(b"\n") else 1)
-            if lc <= HOT_FILE_MIN_LINES:
-                continue
-            g_root = _find_git_root_for_file(real_p)
-            if g_root is not None:
-                rel = real_p.relative_to(Path(os.path.realpath(str(g_root)))).as_posix()
-                proj = os.path.realpath(str(g_root))
-            else:
-                rel = real_p.name
-                proj = str(real_p.parent)
-            if _is_secret_rel_path(rel) or _is_dynamic_state_path(rel):
-                continue
-            fsha = hashlib.sha256(raw_bytes).hexdigest()
-            prev_d = dhist.get(norm_key) if isinstance(dhist.get(norm_key), Mapping) else {}
-            last_disp = _opt_float(prev_d.get("last_dispatched_at"))
-            last_sha = str(prev_d.get("last_sha") or "")
-            first_sha = str(prev_d.get("first_seen_sha") or "")
-            first_at = _opt_float(prev_d.get("first_seen_at"))
-            mtime_age = eff_now - float(st_res.st_mtime)
-            if first_sha != fsha or first_at is None:
-                dhist[norm_key] = {
-                    "last_dispatched_at": float(last_disp) if last_disp is not None else 0.0,
-                    "last_sha": last_sha,
-                    "first_seen_sha": fsha,
-                    "first_seen_at": eff_now,
-                }
-                if mtime_age < DIGEST_HASH_DEBOUNCE_S:
-                    continue
-            elif (eff_now - first_at) < DIGEST_HASH_DEBOUNCE_S and mtime_age < DIGEST_HASH_DEBOUNCE_S:
-                continue
-            if _is_digest_cached_on_disk(b_root, rel, fsha):
-                continue
-            root_cid = str(meta.get("conv_id") or "swarm_sidecar") if isinstance(meta, Mapping) else "swarm_sidecar"
-            cands.append((cnt, sz, norm_key, rel, proj, fsha, root_cid))
+        root_cid = str(meta.get("conv_id") or "swarm_sidecar") if isinstance(meta, Mapping) else "swarm_sidecar"
+        cand = _eval_digest_candidate(
+            b_root,
+            str(raw_p),
+            eff_now,
+            dhist,
+            min_lines=HOT_FILE_MIN_LINES,
+            debounce_s=DIGEST_HASH_DEBOUNCE_S,
+            root_cid=root_cid,
+            extra_val=cnt,
+        )
+        if cand is not None:
+            cands.append(cand)
 
     if not dry_run and isinstance(digest_history, dict):
         _bound_digest_history(digest_history)
@@ -1777,16 +1992,21 @@ def _merge_queue(
                 fp_norm = str(raw.get("full_path") or "").replace("\\", "/").strip()
                 if fp_norm and fp_norm in digest_idx_by_path:
                     rep_idx = digest_idx_by_path[fp_norm]
-                    old_dk = str(merged[rep_idx].get("dedupe_key") or "")
-                    seen.discard(old_dk)
-                    seen.add(dk)
-                    merged[rep_idx] = dict(raw)
+                    old_it = merged[rep_idx]
+                    old_sha = str(old_it.get("file_sha256") or "")
+                    new_sha = str(raw.get("file_sha256") or "")
+                    old_pr = float(old_it.get("priority") or 9.0)
+                    new_pr = float(raw.get("priority") or 9.0)
+                    if new_sha != old_sha or new_pr < old_pr:
+                        seen.discard(str(old_it.get("dedupe_key") or ""))
+                        seen.add(dk)
+                        merged[rep_idx] = dict(raw)
                     continue
                 if fp_norm:
                     digest_idx_by_path[fp_norm] = len(merged)
             seen.add(dk)
             merged.append(dict(raw))
-    merged.sort(key=lambda it: (int(it.get("priority") or 9), float(it.get("created_at_ts") or 0.0)))
+    merged.sort(key=lambda it: (float(it.get("priority") or 9.0), float(it.get("created_at_ts") or 0.0)))
     return merged[:QUEUE_MAX_ENTRIES]
 
 
@@ -1801,9 +2021,9 @@ def _can_dispatch_item(
     eff_now: Optional[float] = None,
 ) -> Tuple[bool, bool, str]:
     """Return (allowed, use_local, reason) for a queued sidecar item."""
-    prio = int(item.get("priority") or 2)
+    prio = float(item.get("priority") or 2.0)
     kind = str(item.get("kind") or "")
-    if prio == 1:
+    if prio <= 1.0:
         if kind == "log" and bool(item.get("prefer_local")):
             if gov.get("local_allowed"):
                 if float(gov.get("next_p1_local_in_s") or 0.0) > 0.0:
@@ -1821,11 +2041,21 @@ def _can_dispatch_item(
             return False, False, "p1_pacing"
         return True, False, "web_allowed"
 
-    # P2 runs strictly when idle: web_allowed & p0_active == 0 & p1_inflight == 0 & p1_queued == 0.
     if kind == "digest" and digest_history is not None and eff_now is not None:
         fp_key = str(item.get("full_path") or "").strip()
         if fp_key and _digest_cooldown_active(digest_history, fp_key, eff_now):
             return False, False, "digest_file_cooldown"
+
+    if prio < 2.0:
+        if bool(item.get("prefer_local")):
+            if gov.get("local_allowed"):
+                if float(gov.get("next_p1_local_in_s") or 0.0) > 0.0:
+                    return False, False, "p1_local_pacing"
+                return True, True, "local_allowed"
+            if bool(item.get("local_only")):
+                return False, False, str(gov.get("local_reason") or "local_llm_unhealthy")
+
+    # Web digest (P1.5/P2) runs strictly when idle: web_allowed & p0_active == 0 & p1_inflight == 0 & p1_queued == 0.
     if not gov.get("web_allowed"):
         return False, False, str(gov.get("web_reason") or "web_paused")
     if int(gov.get("p0_active") or 0) > 0:
@@ -1835,6 +2065,15 @@ def _can_dispatch_item(
     if float(gov.get("next_p2_in_s") or 0.0) > 0.0:
         return False, False, "p2_pacing"
     return True, False, "web_allowed"
+
+
+def _format_prio_tag(raw_prio: Any) -> str:
+    p = float(raw_prio if raw_prio is not None else 2.0)
+    if p <= 1.0:
+        return "P1"
+    if p < 2.0:
+        return "P1.5"
+    return "P2"
 
 
 def _run_once_unlocked(
@@ -1850,7 +2089,9 @@ def _run_once_unlocked(
     harvested = _harvest_active_jobs(b_root, state, eff_now, dry_run=dry_run)
     gov = evaluate_governor(b_root, eff_cfg, now=eff_now, state=state)
 
-    p1_audits = _produce_worktree_audits(state, eff_now, bridge_root=b_root, dry_run=dry_run)
+    wake_wts, woke_from_signal = _consume_wake_signal(b_root, dry_run=dry_run)
+    active_wts = _discover_active_worktrees(eff_now, extra_worktrees=wake_wts)
+    p1_audits = _produce_worktree_audits(state, eff_now, bridge_root=b_root, dry_run=dry_run, worktrees=active_wts)
     offline_logs: List[str] = []
     p1_logs, hot_reads_snap = _scan_transcripts(
         state,
@@ -1861,27 +2102,30 @@ def _run_once_unlocked(
         offline_out=offline_logs,
     )
     dhist = state.setdefault("digest_history", {})
+    p15_digests = _produce_dirty_file_digests(b_root, eff_now, digest_history=dhist, worktrees=active_wts, dry_run=dry_run)
     p2_digests = _produce_hot_digests(b_root, hot_reads_snap, eff_now, digest_history=dhist, dry_run=dry_run)
 
     active_jobs = state.get("active_jobs") if isinstance(state.get("active_jobs"), dict) else {}
-    queue = _merge_queue(state.get("queue") or (), [*p1_audits, *p1_logs, *p2_digests], active_jobs, eff_now)
+    queue = _merge_queue(state.get("queue") or (), [*p1_audits, *p1_logs, *p15_digests, *p2_digests], active_jobs, eff_now)
 
     p1_inflight = sum(
         1
         for v in active_jobs.values()
         if isinstance(v, Mapping) and str(v.get("kind") or "") in ("audit", "log")
     )
-    p1_queued = sum(1 for it in queue if int(it.get("priority") or 2) == 1)
-    p2_queued = sum(1 for it in queue if int(it.get("priority") or 2) == 2)
+    p1_queued = sum(1 for it in queue if float(it.get("priority") or 2.0) <= 1.0)
 
-    dispatched_info: Optional[Dict[str, Any]] = None
+    dispatched_items: List[Dict[str, Any]] = []
     skipped_reason: Optional[str] = None
-
-    chosen_idx: Optional[int] = None
-    chosen_local = False
+    dispatched_web = False
+    dispatched_local = False
+    dropped_indices: set = set()
     first_block_reason: Optional[str] = None
     web_conv_ts = state.get("web_log_conv_ts") if isinstance(state.get("web_log_conv_ts"), Mapping) else {}
+
     for idx, item in enumerate(queue):
+        if dispatched_web and dispatched_local:
+            break
         ok, use_local, rsn = _can_dispatch_item(
             item,
             gov,
@@ -1891,133 +2135,163 @@ def _run_once_unlocked(
             digest_history=dhist,
             eff_now=eff_now,
         )
-        if ok:
-            chosen_idx = idx
-            chosen_local = use_local
-            break
-        if first_block_reason is None:
-            first_block_reason = rsn
+        if not ok:
+            if first_block_reason is None:
+                first_block_reason = rsn
+            continue
+        if use_local and dispatched_local:
+            continue
+        if not use_local and dispatched_web:
+            continue
 
-    if chosen_idx is not None:
-        item = queue[chosen_idx]
         if dry_run:
             stale_rsn = _stale_digest_reason(item)
             if _is_missing_audit_project(item):
-                skipped_reason = "deleted_worktree"
-            elif stale_rsn:
-                skipped_reason = stale_rsn
+                skipped_reason = skipped_reason or "deleted_worktree"
+                continue
+            if stale_rsn:
+                skipped_reason = skipped_reason or stale_rsn
+                continue
+            d_info = {
+                "dry_run": True,
+                "priority": _format_prio_tag(item.get("priority")),
+                "kind": item.get("kind"),
+                "mode": "local-llm" if use_local else "auto",
+                "model": str(eff_cfg.get("local_llm_model") or "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M") if use_local else "4 Hydrogen",
+                "thinking": "Low" if use_local else "High",
+                "source": (
+                    "swarm_sidecar_audit"
+                    if item.get("kind") == "audit"
+                    else ("swarm_sidecar_log" if item.get("kind") == "log" else "swarm_sidecar_digest")
+                ),
+            }
+            dispatched_items.append(d_info)
+            if use_local:
+                dispatched_local = True
             else:
-                dispatched_info = {
-                    "dry_run": True,
-                    "priority": f"P{int(item.get('priority') or 2)}",
-                    "kind": item.get("kind"),
-                    "mode": "local-llm" if chosen_local else "auto",
-                    "model": str(eff_cfg.get("local_llm_model") or "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M") if chosen_local else "4 Hydrogen",
-                    "thinking": "Low" if chosen_local else "High",
-                    "source": (
-                        "swarm_sidecar_audit"
-                        if item.get("kind") == "audit"
-                        else ("swarm_sidecar_log" if item.get("kind") == "log" else "swarm_sidecar_digest")
-                    ),
-                }
-        else:
-            res = _dispatch_sidecar_job(b_root, item, eff_cfg, use_local=chosen_local)
-            if res.get("dispatched"):
-                queue.pop(chosen_idx)
-                jid = str(res.get("job_id") or "")
-                kind = str(item.get("kind") or "")
-                if jid:
-                    active_jobs[jid] = {
-                        "job_id": jid,
-                        "kind": kind,
-                        "source": res.get("source"),
-                        "dedupe_key": item.get("dedupe_key"),
-                        "worktree": item.get("worktree", ""),
-                        "git_common_dir": item.get("git_common_dir", ""),
-                        "diff_sha": item.get("diff_sha", ""),
-                        "conv_id": item.get("conv_id", ""),
-                        "output_sha": item.get("output_sha", ""),
-                        "rel_path": item.get("rel_path", ""),
-                        "full_path": item.get("full_path", ""),
-                        "file_sha256": item.get("file_sha256", ""),
-                        "artifact_content_sha256": str(
-                            item.get("artifact_content_sha256")
-                            or item.get("file_sha256")
-                            or item.get("diff_sha")
-                            or item.get("output_sha")
-                            or ""
-                        ),
-                        "root_cid": item.get("root_cid", ""),
-                        "dispatched_at": eff_now,
-                    }
-                if kind == "audit":
-                    state["counts"]["p1_audit"] = int(state["counts"].get("p1_audit") or 0) + 1
-                    wt = str(item.get("worktree") or "")
-                    dsha = str(item.get("diff_sha") or "")
-                    if wt and dsha:
-                        wt_map = state.setdefault("worktree_hashes", {})
-                        prev_ent = wt_map.get(wt) if isinstance(wt_map.get(wt), Mapping) else {}
-                        seen_shas = list(prev_ent.get("seen_shas") or [])
-                        if dsha not in seen_shas:
-                            seen_shas.append(dsha)
-                        wt_map[wt] = {"sha": dsha, "ts": eff_now, "seen_shas": seen_shas[-16:]}
-                        if len(wt_map) > 64:
-                            oldest = sorted(wt_map.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0.0))[: len(wt_map) - 64]
-                            for ok_wt, _ in oldest:
-                                wt_map.pop(ok_wt, None)
-                    state["last_p1_at"] = eff_now
-                elif kind == "log":
-                    state["counts"]["p1_log"] = int(state["counts"].get("p1_log") or 0) + 1
-                    osha = str(item.get("output_sha") or "")
-                    if osha:
-                        _record_bounded_ts(state.setdefault("log_hashes", {}), osha, eff_now, max_entries=256)
-                    if chosen_local:
-                        state["last_p1_local_at"] = eff_now
-                    else:
-                        state["last_p1_at"] = eff_now
-                        cid = str(item.get("conv_id") or "")
-                        if cid:
-                            _record_bounded_ts(
-                                state.setdefault("web_log_conv_ts", {}),
-                                cid,
-                                eff_now,
-                                max_entries=128,
-                            )
-                else:
-                    state["counts"]["p2_digest"] = int(state["counts"].get("p2_digest") or 0) + 1
-                    state["last_p2_at"] = eff_now
-                    fp_key = str(item.get("full_path") or "")
-                    fsha_d = str(item.get("file_sha256") or "")
-                    if fp_key and fsha_d:
-                        prev_e = dhist.get(fp_key) if isinstance(dhist.get(fp_key), Mapping) else {}
-                        dhist[fp_key] = {
-                            "last_dispatched_at": eff_now,
-                            "last_sha": fsha_d,
-                            "first_seen_sha": str(prev_e.get("first_seen_sha") or fsha_d),
-                            "first_seen_at": float(_opt_float(prev_e.get("first_seen_at")) or eff_now),
-                        }
-                        _bound_digest_history(dhist)
+                dispatched_web = True
+                if float(item.get("priority") or 2.0) <= 1.0:
+                    p1_queued = max(0, p1_queued - 1)
+                    p1_inflight += 1
+            continue
 
-                dispatched_info = {
-                    "priority": f"P{int(item.get('priority') or 2)}",
-                    "kind": kind,
+        res = _dispatch_sidecar_job(b_root, item, eff_cfg, use_local=use_local)
+        if res.get("dispatched"):
+            dropped_indices.add(idx)
+            jid = str(res.get("job_id") or "")
+            kind = str(item.get("kind") or "")
+            wpid = _opt_int(res.get("pid"))
+            wticks = proc_start_ticks(wpid) if wpid is not None else None
+            if jid:
+                active_jobs[jid] = {
                     "job_id": jid,
-                    "mode": res.get("mode"),
-                    "model": res.get("model"),
-                    "thinking": res.get("thinking"),
+                    "kind": kind,
                     "source": res.get("source"),
-                    "deduplicated": bool(res.get("deduplicated", False)),
+                    "dedupe_key": item.get("dedupe_key"),
+                    "worktree": item.get("worktree", ""),
+                    "git_common_dir": item.get("git_common_dir", ""),
+                    "diff_sha": item.get("diff_sha", ""),
+                    "conv_id": item.get("conv_id", ""),
+                    "output_sha": item.get("output_sha", ""),
+                    "rel_path": item.get("rel_path", ""),
+                    "full_path": item.get("full_path", ""),
+                    "file_sha256": item.get("file_sha256", ""),
+                    "artifact_content_sha256": str(
+                        item.get("artifact_content_sha256")
+                        or item.get("file_sha256")
+                        or item.get("diff_sha")
+                        or item.get("output_sha")
+                        or ""
+                    ),
+                    "root_cid": item.get("root_cid", ""),
+                    "worker_pid": wpid,
+                    "worker_start_ticks": wticks,
+                    "dispatched_at": eff_now,
                 }
+            if kind == "audit":
+                state["counts"]["p1_audit"] = int(state["counts"].get("p1_audit") or 0) + 1
+                wt = str(item.get("worktree") or "")
+                dsha = str(item.get("diff_sha") or "")
+                if wt and dsha:
+                    wt_map = state.setdefault("worktree_hashes", {})
+                    prev_ent = wt_map.get(wt) if isinstance(wt_map.get(wt), Mapping) else {}
+                    seen_shas = list(prev_ent.get("seen_shas") or [])
+                    if dsha not in seen_shas:
+                        seen_shas.append(dsha)
+                    wt_map[wt] = {"sha": dsha, "ts": eff_now, "seen_shas": seen_shas[-16:]}
+                    if len(wt_map) > 64:
+                        oldest = sorted(wt_map.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0.0))[: len(wt_map) - 64]
+                        for ok_wt, _ in oldest:
+                            wt_map.pop(ok_wt, None)
+                state["last_p1_at"] = eff_now
+            elif kind == "log":
+                state["counts"]["p1_log"] = int(state["counts"].get("p1_log") or 0) + 1
+                osha = str(item.get("output_sha") or "")
+                if osha:
+                    _record_bounded_ts(state.setdefault("log_hashes", {}), osha, eff_now, max_entries=256)
+                if use_local:
+                    state["last_p1_local_at"] = eff_now
+                else:
+                    state["last_p1_at"] = eff_now
+                    cid = str(item.get("conv_id") or "")
+                    if cid:
+                        _record_bounded_ts(
+                            state.setdefault("web_log_conv_ts", {}),
+                            cid,
+                            eff_now,
+                            max_entries=128,
+                        )
             else:
-                if res.get("dropped"):
-                    queue.pop(chosen_idx)
-                skipped_reason = str(res.get("reason") or "dispatch_failed")
-                state["counts"]["skipped"] = int(state["counts"].get("skipped") or 0) + 1
-    else:
-        skipped_reason = first_block_reason or "queue_empty"
+                state["counts"]["p2_digest"] = int(state["counts"].get("p2_digest") or 0) + 1
+                if use_local:
+                    state["last_p1_local_at"] = eff_now
+                else:
+                    state["last_p2_at"] = eff_now
+                fp_key = str(item.get("full_path") or "")
+                fsha_d = str(item.get("file_sha256") or "")
+                if fp_key and fsha_d:
+                    prev_e = dhist.get(fp_key) if isinstance(dhist.get(fp_key), Mapping) else {}
+                    dhist[fp_key] = {
+                        "last_dispatched_at": eff_now,
+                        "last_sha": fsha_d,
+                        "first_seen_sha": str(prev_e.get("first_seen_sha") or fsha_d),
+                        "first_seen_at": float(_opt_float(prev_e.get("first_seen_at")) or eff_now),
+                    }
+                    _bound_digest_history(dhist)
+
+            d_info = {
+                "priority": _format_prio_tag(item.get("priority")),
+                "kind": kind,
+                "job_id": jid,
+                "mode": res.get("mode"),
+                "model": res.get("model"),
+                "thinking": res.get("thinking"),
+                "source": res.get("source"),
+                "deduplicated": bool(res.get("deduplicated", False)),
+            }
+            dispatched_items.append(d_info)
+            if use_local:
+                dispatched_local = True
+            else:
+                dispatched_web = True
+                if float(item.get("priority") or 2.0) <= 1.0:
+                    p1_queued = max(0, p1_queued - 1)
+                    p1_inflight += 1
+        else:
+            if res.get("dropped"):
+                dropped_indices.add(idx)
+            skipped_reason = skipped_reason or str(res.get("reason") or "dispatch_failed")
+            state["counts"]["skipped"] = int(state["counts"].get("skipped") or 0) + 1
+
+    if dropped_indices:
+        queue = [it for i, it in enumerate(queue) if i not in dropped_indices]
+
+    if not dispatched_items:
+        skipped_reason = skipped_reason or first_block_reason or "queue_empty"
         if not dry_run and queue:
             state["counts"]["skipped"] = int(state["counts"].get("skipped") or 0) + 1
 
+    dispatched_info = dispatched_items[0] if dispatched_items else None
     state_path = _state_dir(b_root) / "state.json"
     if not dry_run:
         state["last_tick_at"] = eff_now
@@ -2033,18 +2307,22 @@ def _run_once_unlocked(
         "tick_at": eff_now,
         "bridge_root": str(b_root),
         "state_path": str(state_path),
+        "woke_from_signal": woke_from_signal,
         "governor": gov,
         "harvested": harvested,
         "produced": {
             "p1_audit": len(p1_audits),
             "p1_log": len(p1_logs),
             "p1_log_offline": len(offline_logs),
+            "p15_digest": len(p15_digests),
             "p2_digest": len(p2_digests),
         },
         "queue_len": len(queue),
-        "p1_queued": sum(1 for it in queue if int(it.get("priority") or 2) == 1),
-        "p2_queued": sum(1 for it in queue if int(it.get("priority") or 2) == 2),
+        "p1_queued": sum(1 for it in queue if float(it.get("priority") or 2.0) <= 1.0),
+        "p15_queued": sum(1 for it in queue if 1.0 < float(it.get("priority") or 2.0) < 2.0),
+        "p2_queued": sum(1 for it in queue if float(it.get("priority") or 2.0) >= 2.0),
         "dispatched": dispatched_info,
+        "dispatched_items": dispatched_items,
         "skipped_reason": skipped_reason,
         "counts": dict(state["counts"]),
     }
@@ -2057,7 +2335,7 @@ def run_once(
     dry_run: bool = False,
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Run one sidecar tick: harvest + 3 producers + at most 1 strict P1 > P2 dispatch."""
+    """Run one sidecar tick: harvest + producers + up to 1 local and 1 web dispatch."""
     b_root = resolve_bridge_root(bridge_root)
     eff_cfg = _load_sidecar_config(cfg)
     eff_now = float(now) if now is not None else time.time()
@@ -2163,6 +2441,7 @@ def sidecar_start(
             signal.signal(signal.SIGINT, _handle_sig)
 
         try:
+            wake_p = sdir / "wake.json"
             while not stop_ev.is_set():
                 try:
                     run_once(b_root)
@@ -2171,7 +2450,14 @@ def sidecar_start(
                         st = _load_state(b_root)
                         st["last_error"] = f"{type(exc).__name__}: {exc}"
                         _save_state(b_root, st)
-                stop_ev.wait(eff_interval)
+                rem_w = eff_interval
+                while rem_w > 0.0 and not stop_ev.is_set():
+                    step_w = min(rem_w, 0.5)
+                    if stop_ev.wait(step_w):
+                        break
+                    rem_w -= step_w
+                    if wake_p.is_file():
+                        break
         finally:
             if is_main:
                 if old_term is not None:
