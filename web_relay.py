@@ -49,7 +49,16 @@ MIN_UPLOAD_STALL_FAST_FAIL_S, MAX_UPLOAD_STALL_FAST_FAIL_S = 0.5, 120.0
 CIRCUIT_BREAKER_COOLDOWN_SECONDS, CIRCUIT_BREAKER_DECAY_SECONDS, CIRCUIT_BREAKER_RECOVERY_STREAK, CIRCUIT_BREAKER_MIN_TABS = 30.0, 900.0, 5, 2
 WEB_CIRCUIT_BREAKER_TTL_S = 300.0
 DEFAULT_TTFT_LIGHT_S, DEFAULT_TTFT_HEAVY_S = 25.0, 45.0
-DEFAULT_WATCHDOG_IDLE_S, DEFAULT_WATCHDOG_THINKING_IDLE_S = 30.0, 45.0
+DEFAULT_WATCHDOG_IDLE_S, DEFAULT_WATCHDOG_THINKING_IDLE_S, DEFAULT_WATCHDOG_NEON_THINKING_IDLE_S = 30.0, 120.0, 180.0
+DEFAULT_THINKING_HEALTH_PROBE_INTERVAL_S, DEFAULT_THINKING_ZERO_STOPPED_FAIL_S = 5.0, 10.0
+_DOM_HEALTH_BANNER_PHRASES: Tuple[str, ...] = (
+    "network error",
+    "something went wrong",
+    "disconnected",
+    "unusual traffic",
+    "you're offline",
+    "connection lost",
+)
 DEFAULT_MAX_WALL_LIGHT_S, DEFAULT_MAX_WALL_HEAVY_S = 150.0, 240.0
 DEFAULT_TAB_PREFLIGHT_BUDGET_S = 1.0
 _SORRY_OR_429_OR_CAPTCHA_RE = re.compile(
@@ -112,6 +121,7 @@ _JS_SNIPPETS = {
     "canvas_b64": "(() => { try { const u = __URL__, im = Array.from(document.querySelectorAll('model-response img')).find(x => (x.currentSrc || x.src || '') === u); if (!im || !im.naturalWidth || !im.naturalHeight) return ''; const c = document.createElement('canvas'); c.width = im.naturalWidth; c.height = im.naturalHeight; c.getContext('2d').drawImage(im, 0, 0); return c.toDataURL('image/png'); } catch (_e) { return ''; } })()",
     "img_rect": "(() => { const u = __URL__, im = Array.from(document.querySelectorAll('model-response img')).find(x => (x.currentSrc || x.src || '') === u); if (!im) return null; im.scrollIntoView({block: 'center', inline: 'center'}); const r = im.getBoundingClientRect(); return (!r || r.width < 10 || r.height < 10) ? null : {x: Math.max(0, r.x), y: Math.max(0, r.y), width: r.width, height: r.height}; })()",
     "preflight_tab": "(() => { const href = String(location.href || ''), host = String(location.hostname || '').toLowerCase(), path = String(location.pathname || '').toLowerCase(), rs = String(document.readyState || ''), box = document.querySelector('rich-textarea div[role=\"textbox\"], rich-textarea div[contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"], textarea'); let boxInteractable = false; if (box) { const r = box.getBoundingClientRect(), st = getComputedStyle(box), dis = Boolean(box.disabled || box.getAttribute('aria-disabled') === 'true' || box.getAttribute('contenteditable') === 'false'); boxInteractable = r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && !dis; } const hasAuthGate = Boolean(document.querySelector('input[type=\"password\"], iframe[src*=\"recaptcha\"], iframe[src*=\"turnstile\"], .g-recaptcha, #captcha-form')); const signinVis = Array.from(document.querySelectorAll('a[href*=\"accounts.google.com\"], button, a')).some(el => { const t = (el.innerText || '').trim().toLowerCase(), r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (t === 'sign in' || t === '\\u767b\\u5f55'); }); return { href, url: href, host, path, readyState: rs, boxInteractable, hasBox: Boolean(box), hasAuthGate, signinVis }; })()",
+    "thinking_health": "(() => { const href = String(location.href || ''), low = href.toLowerCase(); let auth = ''; if (low.includes('sorry/index') || /\\/sorry(?:\\/|$|[?#])/.test(low)) auth = 'sorry:' + href; else if (low.includes('accounts.google.com') || low.includes('/servicelogin') || low.includes('/signin')) auth = 'redirect:' + href; else if (document.querySelector('input[type=\"password\"], iframe[src*=\"recaptcha\"], iframe[src*=\"turnstile\"], .g-recaptcha, #captcha-form')) auth = 'auth_gate:' + href; let banner = ''; const phrases = ['network error', 'something went wrong', 'disconnected', 'unusual traffic', \"you're offline\", 'connection lost']; for (const el of document.querySelectorAll('[role=\"alert\"], .error-message, snack-bar-container, simple-snack-bar, .mat-mdc-snack-bar-label, [data-test-id*=\"error\" i], [aria-live=\"assertive\"]')) { const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 1, height: 1}; const txt = (el.innerText || el.textContent || '').trim(), tlow = txt.toLowerCase(); if (r.width > 0 && txt.length > 0 && txt.length < 320 && phrases.some(p => tlow.includes(p))) { banner = txt.slice(0, 200); break; } } return {href, auth, banner}; })()",
 }
 
 _JS_THINKING_CORE = r"""
@@ -211,10 +221,10 @@ class StreamSettleTracker:
         self.thinking_idle_s = max(0.01, float(thinking_idle_s)) if thinking_idle_s is not None else None
         self.max_wall_s = max(0.01, float(max_wall_s)) if max_wall_s is not None else None
         self.ack = self.settled = self.grace_entered = self._fence_stall_open = self.possible_truncation = self.last_stop_visible = False
-        self.stable_hits = self.max_len = self.max_img_count = self.stall_recovered = self.max_response_count = 0
+        self.stable_hits = self.max_len = self.max_img_count = self.stall_recovered = self.max_response_count = self.max_thoughts_len = 0
         self.stable_span_s, self.normalized_text, self._last_clean_text, self._last_sig, self.last_href = 0.0, "", "", "", ""
         self.started_at = float(started_at) if started_at is not None else None
-        self.first_progress_at = self.last_spinner_at = None
+        self.first_progress_at = self.last_spinner_at = self.last_thoughts_growth_at = None
         self.last_growth_at = self.grace_stop_gone_at = self.last_stop_visible_at = self.thinking_grace_start_at = self._stable_since = self._last_raw_text = self._last_odd_fence = None
 
     def update(self, *, text: str = "", response_count: int = 0, stop_visible: bool = False, has_spinner: bool = False, img_count: int = 0, now: Optional[float] = None, require_img: bool = False, sig_override: Optional[str] = None, unclosed_fence: Optional[bool] = None, text_len_override: Optional[int] = None, href_or_path: str = "", thoughts_len: int = 0) -> StreamSettleSnapshot:
@@ -244,7 +254,10 @@ class StreamSettleTracker:
         if eff_len > self.max_len or imgs > self.max_img_count:
             self.max_len, self.max_img_count, self.last_growth_at = max(self.max_len, eff_len), max(self.max_img_count, imgs), t_now
             self.thinking_grace_start_at = None
-        if self.first_progress_at is None and (self.ack or bool(has_spinner) or int(thoughts_len or 0) > 0 or self.max_len > 0 or self.max_img_count > 0):
+        th_len = max(0, int(thoughts_len or 0))
+        if th_len > self.max_thoughts_len:
+            self.max_thoughts_len, self.last_thoughts_growth_at = th_len, t_now
+        if self.first_progress_at is None and (self.ack or bool(has_spinner) or th_len > 0 or self.max_len > 0 or self.max_img_count > 0):
             self.first_progress_at = t_now
         if stop_visible or has_spinner:
             self.grace_entered = self.grace_entered or self.max_len > 0 or self.max_img_count > 0 or self.last_growth_at is not None
@@ -282,7 +295,7 @@ class StreamSettleTracker:
             self._last_sig, self.stable_hits, self._stable_since, self.stable_span_s, self.settled = "", 0, None, 0.0, False
         return StreamSettleSnapshot(self.ack, self.settled, self.stable_hits, self.stable_span_s, has_content, self.normalized_text, self.last_growth_at, self.grace_entered, self.grace_stop_gone_at, self.possible_truncation, self.stall_recovered)
 
-    def check_watchdog(self, now: float, *, has_spinner: bool = False) -> Optional[Dict[str, Any]]:
+    def check_watchdog(self, now: float, *, has_spinner: bool = False, thinking_active: Optional[bool] = None) -> Optional[Dict[str, Any]]:
         """Evaluate 3-tier streaming watchdog (max_wall, ttft, stream_idle)."""
         if self.settled:
             return None
@@ -293,10 +306,11 @@ class StreamSettleTracker:
         if self.ttft_s is not None and self.first_progress_at is None and (t_now - t0) >= self.ttft_s:
             return {"phase": "ttft", "reason": "ttft_timeout", "elapsed_s": round(t_now - t0, 3), "limit_s": self.ttft_s}
         if self.stream_idle_s is not None and self.last_growth_at is not None:
-            eff_idle = (self.thinking_idle_s if self.thinking_idle_s is not None else self.stream_idle_s * 1.5) if has_spinner else self.stream_idle_s
+            eff_thinking = bool(thinking_active) if thinking_active is not None else (bool(has_spinner) or (self.last_thoughts_growth_at is not None and (t_now - self.last_thoughts_growth_at) <= 15.0))
+            eff_idle = (self.thinking_idle_s if self.thinking_idle_s is not None else self.stream_idle_s * 1.5) if eff_thinking else self.stream_idle_s
             idle_s = t_now - self.last_growth_at
             if idle_s >= eff_idle:
-                return {"phase": "stream_idle", "reason": "thinking_idle_timeout" if has_spinner else "stream_idle_timeout", "elapsed_s": round(idle_s, 3), "limit_s": eff_idle}
+                return {"phase": "stream_idle", "reason": "thinking_idle_timeout" if eff_thinking else "stream_idle_timeout", "elapsed_s": round(idle_s, 3), "limit_s": eff_idle}
         return None
 
 STREAM_SETTLE_TRACKER_JS = "() => {\n" + _JS_THINKING_CORE + r"""
@@ -378,11 +392,14 @@ def resolve_stream_watchdog_budgets(model: Optional[str] = None, thinking: Optio
     """Compute 3-tier streaming watchdog budgets (ttft_s, stream_idle_s, thinking_idle_s, max_wall_s)."""
     se = os.environ if env is None else env
     heavy = is_heavy_model_request(model, thinking)
+    ml, tl = str(model or "").strip().lower(), str(thinking or "").strip().lower()
+    neon_or_xhigh = ("neon" in ml) or tl in ("xhigh", "extra high", "extra-high")
     ttft_s = _parse_pos_float_env(se, "AGY_BRIDGE_TTFT_S") or (DEFAULT_TTFT_HEAVY_S if heavy else DEFAULT_TTFT_LIGHT_S)
     env_idle = _parse_pos_float_env(se, "AGY_BRIDGE_STREAM_IDLE_S")
     stream_idle_s = env_idle if env_idle is not None else DEFAULT_WATCHDOG_IDLE_S
     env_think = _parse_pos_float_env(se, "AGY_BRIDGE_THINKING_IDLE_S")
-    thinking_idle_s = env_think if env_think is not None else (round(stream_idle_s * 1.5, 3) if env_idle is not None else DEFAULT_WATCHDOG_THINKING_IDLE_S)
+    base_think_idle = DEFAULT_WATCHDOG_NEON_THINKING_IDLE_S if neon_or_xhigh else DEFAULT_WATCHDOG_THINKING_IDLE_S
+    thinking_idle_s = env_think if env_think is not None else (round(stream_idle_s * 1.5, 3) if env_idle is not None else base_think_idle)
     env_wall = _parse_pos_float_env(se, "AGY_BRIDGE_MAX_WALL_S")
     base_wall = DEFAULT_MAX_WALL_HEAVY_S if heavy else DEFAULT_MAX_WALL_LIGHT_S
     if env_wall is not None:
@@ -392,6 +409,70 @@ def resolve_stream_watchdog_budgets(model: Optional[str] = None, thinking: Optio
     else:
         max_wall_s, max_wall_strict = float(base_wall), False
     return {"ttft_s": float(ttft_s), "stream_idle_s": float(stream_idle_s), "thinking_idle_s": float(thinking_idle_s), "max_wall_s": float(max_wall_s), "max_wall_strict": bool(max_wall_strict), "is_heavy": bool(heavy)}
+
+
+def classify_thinking_dom_health(*, href: str = "", dom_health: Any = None, banner_text: str = "") -> Optional[Dict[str, Any]]:
+    """Classify terminal DOM/URL health anomalies during streaming or thinking."""
+    dh = dom_health if isinstance(dom_health, Mapping) else {}
+    eff_href = str(dh.get("href") if isinstance(dh.get("href"), str) and dh.get("href") else href or "").strip()
+    href_low = eff_href.lower()
+    auth_raw = str(dh.get("auth") or "").strip() if isinstance(dh.get("auth"), str) else ""
+    has_auth_gate = bool(dh.get("authGate")) if isinstance(dh.get("authGate"), bool) else False
+    raw_banner = str(dh.get("banner") if isinstance(dh.get("banner"), str) and dh.get("banner") else banner_text or "").strip()
+    banner_low = raw_banner.lower()
+    if "sorry/index" in href_low or bool(re.search(r"/sorry(?:/|$|[?#])", href_low)) or auth_raw.startswith("sorry:"):
+        return {"status": "auth_error", "auth_error": True, "trip_breaker": True, "reason": "google_sorry_captcha", "detail": f"sorry_redirect:{eff_href[:240]}"}
+    if any(tok in href_low for tok in ("accounts.google.com", "/servicelogin", "/signin")) or auth_raw.startswith(("redirect:", "auth_gate:")) or has_auth_gate:
+        return {"status": "auth_error", "auth_error": True, "trip_breaker": False, "reason": "auth_redirect_or_gate", "detail": auth_raw or f"redirected_to_auth:{eff_href[:240]}"}
+    if raw_banner and any(p in banner_low for p in _DOM_HEALTH_BANNER_PHRASES):
+        is_unusual = "unusual traffic" in banner_low
+        return {"status": "dom_error_banner", "auth_error": is_unusual, "trip_breaker": is_unusual, "reason": "google_sorry_captcha" if is_unusual else "dom_error_banner", "detail": raw_banner[:240]}
+    return None
+
+
+class ThinkingHealthMonitor:
+    """Tracks <=10s DOM health probes and 0-token stopped-tab fast-fail during thinking/streaming."""
+
+    def __init__(self, *, probe_interval_s: float = DEFAULT_THINKING_HEALTH_PROBE_INTERVAL_S, zero_stopped_fail_s: float = DEFAULT_THINKING_ZERO_STOPPED_FAIL_S, min_zero_checks: int = 2) -> None:
+        self.probe_interval_s = max(0.5, float(probe_interval_s))
+        self.zero_stopped_fail_s = max(1.0, float(zero_stopped_fail_s))
+        self.min_zero_checks = max(1, int(min_zero_checks))
+        self.last_probe_at: Optional[float] = None
+        self.zero_stopped_since: Optional[float] = None
+        self.zero_stopped_checks: int = 0
+        self._last_thoughts_len: int = 0
+        self.last_thoughts_growth_at: Optional[float] = None
+
+    def should_probe(self, eff_now: float) -> bool:
+        return self.last_probe_at is None or (float(eff_now) - self.last_probe_at) >= self.probe_interval_s
+
+    def record_probe(self, eff_now: float) -> None:
+        self.last_probe_at = float(eff_now)
+
+    def update(self, *, eff_now: float, tracker: StreamSettleTracker, stop_active: bool, has_spinner: bool, thoughts_len: int = 0, extra_output_count: int = 0, probed_this_tick: bool = False) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        t_now = float(eff_now)
+        th_len = max(0, int(thoughts_len or 0))
+        thoughts_grew_now = th_len > self._last_thoughts_len and (self._last_thoughts_len > 0 or bool(stop_active) or bool(has_spinner))
+        if th_len > self._last_thoughts_len:
+            self._last_thoughts_len = th_len
+            if thoughts_grew_now:
+                self.last_thoughts_growth_at = t_now
+        has_output = tracker.max_len > 0 or tracker.max_img_count > 0 or int(extra_output_count or 0) > 0
+        thinking_active = bool(has_spinner) or thoughts_grew_now or (bool(stop_active) and not has_output)
+        is_stopped_zero = (not stop_active) and (not thinking_active) and (not has_output) and (tracker.first_progress_at is not None)
+        if is_stopped_zero:
+            if self.zero_stopped_since is None:
+                self.zero_stopped_since = t_now
+                self.zero_stopped_checks = 1
+            elif probed_this_tick:
+                self.zero_stopped_checks += 1
+            elapsed = t_now - self.zero_stopped_since
+            if self.zero_stopped_checks >= self.min_zero_checks and elapsed >= self.zero_stopped_fail_s:
+                return thinking_active, {"phase": "thinking_dead_tab", "reason": "zero_token_stopped_tab", "elapsed_s": round(elapsed, 3), "limit_s": self.zero_stopped_fail_s, "checks": self.zero_stopped_checks}
+        else:
+            self.zero_stopped_since = None
+            self.zero_stopped_checks = 0
+        return thinking_active, None
 
 def suggested_retry_timeout(current_timeout_s: float) -> int:
     with contextlib.suppress(TypeError, ValueError):
@@ -2396,6 +2477,7 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
                     started_at=send_t0,
                 )
                 last_md, v_off, timed_out, wd_hit = "", 0.0, True, None
+                health_mon = ThinkingHealthMonitor()
                 while True:
                     now = time.monotonic()
                     eff_now = now + v_off
@@ -2404,15 +2486,36 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
                     stop_act, cur_md, obs_cnt = _is_stop_button_visible(page), _extract_latest_response_markdown(page, _RESPONSE_SELECTORS, min_index=initial_count), _count_response_elements(page, _RESPONSE_SELECTORS)
                     spin_act = _has_spinner_visible(page)
                     page_href = pg_u if isinstance(pg_u := getattr(page, "url", None), str) else ""
+                    probed_health = False
+                    if health_mon.should_probe(eff_now):
+                        probed_health = True
+                        health_mon.record_probe(eff_now)
+                        dom_health = None
+                        with contextlib.suppress(Exception):
+                            raw_h = page.evaluate(_JS_SNIPPETS["thinking_health"])
+                            if isinstance(raw_h, Mapping):
+                                dom_health = raw_h
+                        if (h_issue := classify_thinking_dom_health(href=page_href, dom_health=dom_health)) is not None:
+                            if h_issue.get("trip_breaker"):
+                                with contextlib.suppress(Exception):
+                                    trip_web_circuit_breaker(bridge_root, reason=str(h_issue.get("reason") or "google_sorry_captcha"), ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=str(h_issue.get("detail") or "")[:240])
+                            if h_issue.get("auth_error"):
+                                raise WebRelayAuthError(f"Web Gemini {h_issue['reason']} during thinking/streaming ({task_id}): {h_issue['detail']}")
+                            raise WebRelayError(f"Web Gemini {h_issue['reason']} during thinking/streaming ({task_id}): {h_issue['detail']}")
                     snap = tracker.update(text=cur_md, response_count=(initial_count + 1 if cur_md and obs_cnt <= initial_count else obs_cnt), stop_visible=stop_act, has_spinner=spin_act, now=eff_now, href_or_path=page_href)
                     last_md = snap.normalized_text if snap.normalized_text else ("" if not cur_md else last_md)
                     if snap.settled:
                         timed_out = False
                         break
                     if not force_legacy_grace:
+                        thinking_active, dead_hit = health_mon.update(eff_now=eff_now, tracker=tracker, stop_active=stop_act, has_spinner=spin_act, probed_this_tick=probed_health)
+                        if dead_hit is not None:
+                            wd_hit = dead_hit
+                            break
                         if not wd_cfg.get("max_wall_strict") and grace_cap > 0 and (eff_now - send_t0) >= eff_wall_span:
-                            tracker.max_wall_s = hard_wall_span if GeminiRelayDriver.should_extend_grace(tracker, eff_now, wd_cfg["stream_idle_s"]) else eff_wall_span
-                        if (wd_hit := tracker.check_watchdog(eff_now, has_spinner=spin_act)) is not None:
+                            eff_grace_idle = wd_cfg["thinking_idle_s"] if thinking_active else wd_cfg["stream_idle_s"]
+                            tracker.max_wall_s = hard_wall_span if GeminiRelayDriver.should_extend_grace(tracker, eff_now, eff_grace_idle) else eff_wall_span
+                        if (wd_hit := tracker.check_watchdog(eff_now, has_spinner=spin_act, thinking_active=thinking_active)) is not None:
                             break
                     t0 = time.monotonic()
                     time.sleep(1.0)
@@ -2421,7 +2524,7 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
                 if timed_out:
                     if wd_hit is not None:
                         wd_phase = str(wd_hit.get("phase") or "")
-                        partial = "" if wd_phase == "ttft" else (_extract_latest_response_markdown(page, _RESPONSE_SELECTORS, min_index=initial_count) or last_md or "").strip()
+                        partial = "" if wd_phase in ("ttft", "thinking_dead_tab") else (_extract_latest_response_markdown(page, _RESPONSE_SELECTORS, min_index=initial_count) or last_md or "").strip()
                         _raise_cdp_timeout(task_id, timeout, page, f"Timed out in streaming watchdog (phase={wd_phase}, {wd_hit['elapsed_s']:.1f}s/{wd_hit['limit_s']:.1f}s) ({task_id})", partial, phase=wd_phase)
                     partial = (_extract_latest_response_markdown(page, _RESPONSE_SELECTORS, min_index=initial_count) or last_md or "").strip()
                     _raise_cdp_timeout(task_id, timeout, page, f"Timed out mid-stream while Gemini was still generating ({task_id})" if _is_stop_button_visible(page) else (f"Timed out before Gemini response settled ({task_id})" if partial else f"Timed out after {timeout}s waiting for Gemini web response over CDP ({task_id})"), partial)
@@ -2631,7 +2734,7 @@ def _build_browser_harness_relay_script(*, task_id: str, task_text: str, snapsho
         ("DEBUG_UPLOAD", repr(bool(debug_upload))), ("SLOT_ID", str(int(max(0, int(slot_id))))), ("CHUNK_SIZE", str(HARNESS_PASTE_CHUNK_CHARS)), ("RESULT_PREFIX", "'AGY_RELAY_RESULT_JSON:'"),
         ("RESULT_FILE_PREFIX", "'AGY_RELAY_RESULT_FILE:'"), ("AGY_DOM_JS_SRC", "''"), ("_REPO_DIR", json.dumps(_THIS_DIR)), ("_CHAT_URL_PATH_RE", "re.compile(r'/app/[A-Za-z0-9_-]{6,}')"),
     ] + _shared_js_const_pairs(js_mode=False)
-    header = "\n".join(["import json, os, re, sys, time", "from dataclasses import dataclass", "from pathlib import Path", "from typing import Any, Dict, Optional", stream_settle_py_src] + [f"{k} = {v}" for k, v in scalars] + ["if _REPO_DIR not in sys.path:\n    sys.path.insert(0, _REPO_DIR)", "from web_relay import BLOCKED_TELEMETRY_URL_PATTERNS, GeminiRelayDriver, _HarnessTransport, _JS_SNIPPETS, _extract_account_index, acquire_warm_tab, collect_dead_bridge_orphan_tabs, is_upstream_soft_error_text, mark_warm_tab_in_use, preflight_cdp_tab, register_warm_tab, resolve_stream_watchdog_budgets, resolve_warm_tabs_max, should_retry_unsubmitted_blank, unmark_warm_tab_in_use"])
+    header = "\n".join(["import json, os, re, sys, time", "from dataclasses import dataclass", "from pathlib import Path", "from typing import Any, Dict, Optional", stream_settle_py_src] + [f"{k} = {v}" for k, v in scalars] + ["if _REPO_DIR not in sys.path:\n    sys.path.insert(0, _REPO_DIR)", "from web_relay import BLOCKED_TELEMETRY_URL_PATTERNS, GeminiRelayDriver, ThinkingHealthMonitor, WEB_CIRCUIT_BREAKER_TTL_S, _DOM_HEALTH_BANNER_PHRASES, _HarnessTransport, _JS_SNIPPETS, _extract_account_index, acquire_warm_tab, classify_thinking_dom_health, collect_dead_bridge_orphan_tabs, is_upstream_soft_error_text, mark_warm_tab_in_use, preflight_cdp_tab, register_warm_tab, resolve_stream_watchdog_budgets, resolve_warm_tabs_max, should_retry_unsubmitted_blank, trip_web_circuit_breaker, unmark_warm_tab_in_use"])
     body = r"""
 _REQ_FILE = (os.environ.get("AGY_RELAY_REQ_FILE") or "").strip()
 if _REQ_FILE and (os.environ.get("AGY_RELAY_IPC_MODE") or "file").strip().lower() != "stdio" and os.path.isfile(_REQ_FILE):
@@ -2830,15 +2933,40 @@ __TAB_OPEN_BLOCK__
                 started_at=send_started_at,
             )
             v_off, settled, upstream_error, captured_chat_url, consecutive_eval_timeouts, active_turn_idx, last_snap, dead_spinner_since, wd_hit = 0.0, False, False, "", 0, None, None, None, None
+            health_mon, _health_aborted = ThinkingHealthMonitor(), False
             while True:
                 now = time.monotonic(); eff_now = now + v_off
                 if _force_legacy_grace and now >= base_deadline and (grace_cap_s <= 0 or now >= hard_deadline or not GeminiRelayDriver.should_extend_grace(tracker, eff_now, STREAM_IDLE_S)): break
-                probe_expr = ("(() => {const settleMod = (" + STREAM_SETTLE_JS_FN + ")(), domMod = (" + STOP_DOM_JS_FN + ")(), findTurnFn = (" + FIND_ACTIVE_TURN_JS_FN + "), nodes = document.querySelectorAll('model-response'), stopActive = Boolean(domMod.isStopActive());const activeTurn = findTurnFn({selectors: ['model-response']}), hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== 'no_baseline'), latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > " + str(initial_count) + " ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1, effCount = latest ? Math.max(nodes.length, " + str(initial_count) + " + 1) : nodes.length;const _spinScope = latest || document.querySelector('chat-window, .conversation-container, infinite-scroller, main') || document, hasSpinner = Array.from(_spinScope.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator')).some(sp => { if (sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role=\"navigation\"], [role=\"banner\"], .sidenav-with-history-container')) return false; const r = sp.getBoundingClientRect(), s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });const _errP = " + json.dumps(SOFT_ERROR_PHRASES) + ", _alertP = " + json.dumps(ALERT_ERROR_PHRASES) + ";let err = false, sig = '', len = 0, thoughtsLen = 0, imgCnt = 0, svgCnt = 0, unclosedFence = false;if (latest) { const cleanText = settleMod.extractCleanResponseText(latest); len = cleanText.length; thoughtsLen = Array.from(latest.querySelectorAll('model-thoughts, .thoughts-container')).reduce((acc, el) => acc + ((el.innerText || el.textContent || '').trim().length), 0); unclosedFence = settleMod.hasUnclosedCodeFence(cleanText); imgCnt = Array.from(latest.querySelectorAll('img')).filter(im => { const r = im.getBoundingClientRect(); return (im.naturalWidth || r.width || 0) >= 150 && (im.naturalHeight || r.height || 0) >= 100; }).length; svgCnt = Array.from(latest.querySelectorAll('svg[viewBox]')).filter(sv => !sv.closest('button, mat-icon, model-thoughts, .thoughts-container')).length; sig = len + ':' + imgCnt + ':' + svgCnt + ':' + cleanText.slice(-80); const _tc = (latest.textContent || ''), rawT = _tc.length < 600 ? _tc.trim() : '', _isSoft = (s) => s.length > 0 && s.length < 280 && _errP.some(p => s.includes(p)); if (_isSoft(cleanText.trim().toLowerCase()) || _isSoft(rawT.toLowerCase())) err = true; }for (const a of document.querySelectorAll('[role=\"alert\"], .error-message')) { const r = a.getBoundingClientRect(), at = (a.innerText || '').trim().toLowerCase(); if (r.width > 0 && at.length > 0 && at.length < 280 && _alertP.some(p => at.includes(p))) err = true; }return {count: effCount, activeIdx, stopActive, hasSpinner, err, len, thoughtsLen, imgCnt, svgCnt, sig, unclosedFence, href: (location.href || '')};})()")
+                probe_expr = ("(() => {const settleMod = (" + STREAM_SETTLE_JS_FN + ")(), domMod = (" + STOP_DOM_JS_FN + ")(), findTurnFn = (" + FIND_ACTIVE_TURN_JS_FN + "), nodes = document.querySelectorAll('model-response'), stopActive = Boolean(domMod.isStopActive());const activeTurn = findTurnFn({selectors: ['model-response']}), hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== 'no_baseline'), latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > " + str(initial_count) + " ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1, effCount = latest ? Math.max(nodes.length, " + str(initial_count) + " + 1) : nodes.length;const _spinScope = latest || document.querySelector('chat-window, .conversation-container, infinite-scroller, main') || document, hasSpinner = Array.from(_spinScope.querySelectorAll('mat-progress-spinner, [role=\"progressbar\"], .loading-indicator')).some(sp => { if (sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role=\"navigation\"], [role=\"banner\"], .sidenav-with-history-container')) return false; const r = sp.getBoundingClientRect(), s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; });const _errP = " + json.dumps(SOFT_ERROR_PHRASES) + ", _alertP = " + json.dumps(ALERT_ERROR_PHRASES) + ", _healthP = " + json.dumps(list(_DOM_HEALTH_BANNER_PHRASES)) + ";let err = false, banner = '', sig = '', len = 0, thoughtsLen = 0, imgCnt = 0, svgCnt = 0, unclosedFence = false;if (latest) { const cleanText = settleMod.extractCleanResponseText(latest); len = cleanText.length; thoughtsLen = Array.from(latest.querySelectorAll('model-thoughts, .thoughts-container')).reduce((acc, el) => acc + ((el.innerText || el.textContent || '').trim().length), 0); unclosedFence = settleMod.hasUnclosedCodeFence(cleanText); imgCnt = Array.from(latest.querySelectorAll('img')).filter(im => { const r = im.getBoundingClientRect(); return (im.naturalWidth || r.width || 0) >= 150 && (im.naturalHeight || r.height || 0) >= 100; }).length; svgCnt = Array.from(latest.querySelectorAll('svg[viewBox]')).filter(sv => !sv.closest('button, mat-icon, model-thoughts, .thoughts-container')).length; sig = len + ':' + imgCnt + ':' + svgCnt + ':' + cleanText.slice(-80); const _tc = (latest.textContent || ''), rawT = _tc.length < 600 ? _tc.trim() : '', _isSoft = (s) => s.length > 0 && s.length < 280 && _errP.some(p => s.includes(p)); if (_isSoft(cleanText.trim().toLowerCase()) || _isSoft(rawT.toLowerCase())) err = true; }for (const a of document.querySelectorAll('[role=\"alert\"], .error-message, snack-bar-container, simple-snack-bar, .mat-mdc-snack-bar-label, [data-test-id*=\"error\" i], [aria-live=\"assertive\"]')) { const r = a.getBoundingClientRect ? a.getBoundingClientRect() : {width: 1, height: 1}, rawAt = (a.innerText || a.textContent || '').trim(), at = rawAt.toLowerCase(); if (r.width > 0 && at.length > 0 && at.length < 320) { if (!banner && _healthP.some(p => at.includes(p))) banner = rawAt.slice(0, 200); if (at.length < 280 && _alertP.some(p => at.includes(p))) err = true; } }const authGate = Boolean(document.querySelector('input[type=\"password\"], iframe[src*=\"recaptcha\"], iframe[src*=\"turnstile\"], .g-recaptcha, #captcha-form'));return {count: effCount, activeIdx, stopActive, hasSpinner, err, len, thoughtsLen, imgCnt, svgCnt, sig, unclosedFence, authGate, banner, href: (location.href || '')};})()")
                 try: probe = _s_js(probe_expr) or {}; consecutive_eval_timeouts = 0
                 except Exception as _pe:
                     if "timed out" in str(_pe).lower() and "daemon" in str(_pe).lower() and consecutive_eval_timeouts < 2 and time.monotonic() < hard_deadline: consecutive_eval_timeouts += 1; time.sleep(1.0); continue
                     raise
                 if not captured_chat_url and _CHAT_URL_PATH_RE.search(_cur_href := str(probe.get("href") or "").strip()): captured_chat_url = _cur_href; _persist_chat_url(captured_chat_url)
+                probed_health = False
+                if health_mon.should_probe(eff_now):
+                    probed_health = True
+                    health_mon.record_probe(eff_now)
+                    _dom_h = probe if ("banner" in probe or "authGate" in probe) else None
+                    if _dom_h is None:
+                        try:
+                            _raw_h = _s_js(_JS_SNIPPETS["thinking_health"])
+                            if isinstance(_raw_h, dict):
+                                _dom_h = _raw_h
+                        except Exception:
+                            _dom_h = None
+                else:
+                    _dom_h = probe if (probe.get("banner") or probe.get("authGate")) else None
+                if (_h_issue := classify_thinking_dom_health(href=str(probe.get("href") or ""), dom_health=_dom_h)) is not None:
+                    if _h_issue.get("trip_breaker"):
+                        try:
+                            trip_web_circuit_breaker(BRIDGE_ROOT, reason=str(_h_issue.get("reason") or "google_sorry_captcha"), ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=str(_h_issue.get("detail") or "")[:240])
+                        except Exception as _cb_exc:
+                            _ = _cb_exc
+                    _emit({"ok": False, "auth_error": bool(_h_issue.get("auth_error")), "circuit_open": bool(_h_issue.get("trip_breaker")), "upload_error": False, "chat_url": str(probe.get("href") or captured_chat_url or ""), "error": f"Web Gemini {_h_issue['reason']} during thinking/streaming ({TASK_ID}): {_h_issue['detail']}"})
+                    final_result = None
+                    _health_aborted = True
+                    break
                 if probe.get("err"): upstream_error, last_err = True, "Upstream Gemini error on model " + str(selected_model); break
                 cur_len, cur_img_cnt, cur_svg_cnt, cur_sig = int(probe.get("len") or 0), int(probe.get("imgCnt") or 0), int(probe.get("svgCnt") or 0), str(probe.get("sig") or "")
                 if isinstance(probe.get("activeIdx"), int) and probe["activeIdx"] >= 0: active_turn_idx = probe["activeIdx"]
@@ -2879,9 +3007,14 @@ __TAB_OPEN_BLOCK__
                     last_err = f"submit_not_accepted on model {selected_model} (stuck on bare /app after {eff_now - send_started_at:.1f}s)"
                     break
                 if not _force_legacy_grace:
+                    _th_active, _dead_hit = health_mon.update(eff_now=eff_now, tracker=tracker, stop_active=bool(probe.get("stopActive")), has_spinner=bool(probe.get("hasSpinner")), thoughts_len=int(probe.get("thoughtsLen") or 0), extra_output_count=cur_svg_cnt, probed_this_tick=probed_health)
+                    if _dead_hit is not None:
+                        wd_hit = _dead_hit
+                        break
                     if not _wd_cfg.get("max_wall_strict") and grace_cap_s > 0 and (eff_now - send_started_at) >= _eff_hop_wall:
-                        tracker.max_wall_s = _hard_wall_span if GeminiRelayDriver.should_extend_grace(tracker, eff_now, _wd_cfg["stream_idle_s"]) else _eff_hop_wall
-                    if (wd_hit := tracker.check_watchdog(eff_now, has_spinner=bool(probe.get("hasSpinner")))) is not None: break
+                        _eff_grace_idle = _wd_cfg["thinking_idle_s"] if _th_active else _wd_cfg["stream_idle_s"]
+                        tracker.max_wall_s = _hard_wall_span if GeminiRelayDriver.should_extend_grace(tracker, eff_now, _eff_grace_idle) else _eff_hop_wall
+                    if (wd_hit := tracker.check_watchdog(eff_now, has_spinner=bool(probe.get("hasSpinner")), thinking_active=_th_active)) is not None: break
                 if "thoughtsLen" in probe:
                     _th_len = int(probe.get("thoughtsLen") or 0)
                     if cur_len == 0 and cur_img_cnt == 0 and cur_svg_cnt == 0 and bool(probe.get("stopActive")) and _th_len == 0:
@@ -2894,6 +3027,9 @@ __TAB_OPEN_BLOCK__
                         dead_spinner_since = None
                 t0 = time.monotonic(); wait(0.8)
                 if (time.monotonic() - t0) < 0.05: v_off += 0.8
+            if _health_aborted:
+                final_result = None
+                break
             mid_timeout, mid_stop = (not upstream_error and not settled), False
             if mid_timeout:
                 try: mid_stop = bool(_s_js("(" + STOP_DOM_JS_FN + ")().isStopActive()", _response_timeout=10.0))
@@ -2912,7 +3048,7 @@ __TAB_OPEN_BLOCK__
             if upstream_error: idx = actual_idx + 1; continue
             if wd_hit is not None:
                 _wd_phase = str(wd_hit.get("phase") or "")
-                try: partial_md = "" if _wd_phase == "ttft" else _extract_current_md()
+                try: partial_md = "" if _wd_phase in ("ttft", "thinking_dead_tab") else _extract_current_md()
                 except Exception: partial_md = ""
                 _wd_pfx = (f"Timed out mid-stream while Gemini was still generating ({TASK_ID}) [phase={_wd_phase}]. " if mid_stop else (f"Timed out before Gemini response settled ({TASK_ID}) [phase={_wd_phase}]. " if partial_md else f"Timed out in streaming watchdog (phase={_wd_phase}, {wd_hit['elapsed_s']:.1f}s/{wd_hit['limit_s']:.1f}s) ({TASK_ID}). "))
                 _emit_timeout(_wd_pfx, _current_chat_url(), partial_md, phase=_wd_phase); final_result = None; break

@@ -35,8 +35,18 @@ _SIDECAR_DONE_TYPES = frozenset({"collect", "submit", "relay", "sidecar", "swarm
 
 _TX_CACHE_VERSION = 3
 _SILENT_HEAVY_JUMP_TOKENS = 8000
+_NONBRIDGE_TTL_GAP_S = 240.0
 _EPISODE_DEDUP_WINDOW_S = 60.0
 _SIDECAR_HIT_WARN_PCT = 15.0
+_BRIDGE_TOOL_NAMES = frozenset({
+    "mcp_agy-gemini-bridge_bridge_run",
+    "mcp_agy-gemini-bridge_bridge_jobs",
+    "bridge_run",
+    "bridge_jobs",
+    "agy-bridge",
+})
+_BRIDGE_CLI_RE = re.compile(r"(?:^|[\s/\"'|;&(])agy-bridge(?=$|[\s\"';&|)])")
+_CMD_TOOLS = frozenset({"run_command", "bash", "execute_command", "shell", ""})
 _COMPACT_TYPE_TOKENS = (b"COMPACT", b"compact", b"CONTEXT_RESET")
 _TX_TAIL_CHUNK_BYTES = 262144
 _TX_PREFIX_CHUNK_BYTES = 4194304
@@ -90,6 +100,8 @@ _MEM_SETTLED_AGG_CACHE: Dict[
         Dict[str, Tuple[List[float], List[int], List[int]]],
         List[Tuple[str, float, int]],
         Dict[str, str],
+        int,
+        int,
     ],
 ] = {}
 _MEM_TL_CACHE: Dict[str, Tuple[Tuple[Any, ...], List[Tuple[float, str]], List[float], str]] = {}
@@ -425,7 +437,58 @@ def _resolve_acct(ep: Optional[float], tl: List[Tuple[float, str]], tl_ep: List[
     return tl[idx][1] if idx >= 0 else "(unknown)"
 
 
-def _parse_planner_line(ln: bytes, tl: List[Tuple[float, str]], tl_ep: List[float]) -> Optional[Tuple[Optional[float], str, str, int, int, int]]:
+def _is_bridge_tool_call_item(tc: Any) -> bool:
+    if isinstance(tc, str):
+        return tc.strip().lower() in _BRIDGE_TOOL_NAMES
+    if not isinstance(tc, dict):
+        return False
+    nm = str(tc.get("name") or tc.get("tool_name") or tc.get("tool") or "").strip().lower()
+    if nm in _BRIDGE_TOOL_NAMES:
+        return True
+    if nm in _CMD_TOOLS:
+        args = tc.get("args") or tc.get("arguments") or tc.get("command") or tc.get("cmd")
+        if isinstance(args, dict):
+            cmd_s = str(
+                args.get("CommandLine")
+                or args.get("command")
+                or args.get("cmd")
+                or args.get("script")
+                or ""
+            )
+            if not cmd_s:
+                cmd_s = json.dumps(args, ensure_ascii=True)
+        elif args is not None:
+            cmd_s = str(args)
+        else:
+            cmd_s = ""
+        if cmd_s and _BRIDGE_CLI_RE.search(cmd_s):
+            return True
+    return False
+
+
+def _planner_has_bridge_tool(d: Dict[str, Any]) -> bool:
+    tcs = d.get("tool_calls")
+    if isinstance(tcs, list):
+        for tc in tcs:
+            if _is_bridge_tool_call_item(tc):
+                return True
+    elif isinstance(tcs, dict) and _is_bridge_tool_call_item(tcs):
+        return True
+    if _is_bridge_tool_call_item(d.get("tool_call")):
+        return True
+    tn = str(d.get("tool_name") or d.get("tool") or "").strip().lower()
+    if tn in _BRIDGE_TOOL_NAMES:
+        return True
+    if tn in _CMD_TOOLS:
+        cmd_s = str(d.get("command") or d.get("CommandLine") or "")
+        if cmd_s and _BRIDGE_CLI_RE.search(cmd_s):
+            return True
+    return False
+
+
+def _parse_planner_line_ext(
+    ln: bytes, tl: List[Tuple[float, str]], tl_ep: List[float]
+) -> Optional[Tuple[Optional[float], str, str, int, int, int, bool]]:
     if b'"PLANNER_RESPONSE"' not in ln:
         return None
     try:
@@ -440,7 +503,13 @@ def _parse_planner_line(ln: bytes, tl: List[Tuple[float, str]], tl_ep: List[floa
     model = str(d.get("model") or "").strip() or "(legacy-unknown)"
     ep = _parse_iso_utc_epoch(str(d.get("created_at") or ""))
     acct = _resolve_acct(ep, tl, tl_ep)
-    return ep, acct, model, inp, cr, out
+    has_bridge = _planner_has_bridge_tool(d)
+    return ep, acct, model, inp, cr, out, has_bridge
+
+
+def _parse_planner_line(ln: bytes, tl: List[Tuple[float, str]], tl_ep: List[float]) -> Optional[Tuple[Optional[float], str, str, int, int, int]]:
+    res = _parse_planner_line_ext(ln, tl, tl_ep)
+    return res[:6] if res is not None else None
 
 
 def _is_compact_line(ln: bytes) -> bool:
@@ -604,6 +673,7 @@ def _try_append_parsed_tx(
     old_events = prev.get("events")
     old_compact = prev.get("compact_flags")
     old_prev_tot = prev.get("prev_tot_by_model")
+    old_nb_ttl = prev.get("nb_ttl_mz")
     old_pos = int(prev.get("pos") or 0)
     c_min = float(prev.get("min_ts") or 0.0)
     new_size = int(sig_tup[2])
@@ -620,6 +690,9 @@ def _try_append_parsed_tx(
         or not isinstance(old_compact, list)
         or len(old_compact) != len(old_events)
         or not isinstance(old_prev_tot, dict)
+        or not isinstance(old_nb_ttl, list)
+        or "last_ep" not in prev
+        or "last_bridge" not in prev
         or (old_events and (not isinstance(old_events[0], (list, tuple)) or len(old_events[0]) < 10))
         or not (c_min == 0.0 or (since_ts is not None and since_ts >= c_min))
     ):
@@ -645,6 +718,9 @@ def _try_append_parsed_tx(
         events = list(old_events)
         compact_flags = list(old_compact)
         prev_tot_by_model = dict(old_prev_tot)
+        nb_ttl_mz = list(old_nb_ttl)
+        prev_ep: Optional[float] = prev.get("last_ep")
+        prev_bridge = bool(prev.get("last_bridge", False))
         pending_compact = bool(prev.get("pending_compact", False))
         post_compact_models = set(prev.get("post_compact_models") or ())
         epoch_idx = int(prev.get("epoch_idx") or 0)
@@ -655,10 +731,10 @@ def _try_append_parsed_tx(
                     post_compact_models.update(m for _, m in seen)
                     prev_tot_by_model.clear()
                 continue
-            parsed = _parse_planner_line(ln, tl, tl_ep)
+            parsed = _parse_planner_line_ext(ln, tl, tl_ep)
             if parsed is None:
                 continue
-            ep, acct, model, inp, cr, out = parsed
+            ep, acct, model, inp, cr, out, has_bridge = parsed
             sk = (acct, model)
             first = sk not in seen
             seen.add(sk)
@@ -670,6 +746,10 @@ def _try_append_parsed_tx(
                     zf = 2
                 else:
                     zf = 1 if first else 2
+            if zf == 2 and ep is not None and prev_ep is not None and (ep - prev_ep) >= _NONBRIDGE_TTL_GAP_S and not prev_bridge:
+                nb_ttl_mz.append([ep, int(inp)])
+            prev_ep = ep
+            prev_bridge = has_bridge
             if zf == 2 or pending_compact:
                 epoch_idx += 1
             if pending_compact:
@@ -734,6 +814,9 @@ def _try_append_parsed_tx(
             "post_compact_models": post_compact_models,
             "epoch_idx": epoch_idx,
             "prev_tot_by_model": prev_tot_by_model,
+            "nb_ttl_mz": nb_ttl_mz,
+            "last_ep": prev_ep,
+            "last_bridge": prev_bridge,
         }
     return None
 
@@ -744,7 +827,22 @@ def _parse_transcript_window(
     since_ts: Optional[float],
     tl: List[Tuple[float, str]],
     tl_ep: List[float],
-) -> Tuple[float, List[List[Any]], int, Set[Tuple[str, str]], int, bytes, List[int], bool, int, Dict[str, int], Set[str]]:
+) -> Tuple[
+    float,
+    List[List[Any]],
+    int,
+    Set[Tuple[str, str]],
+    int,
+    bytes,
+    List[int],
+    bool,
+    int,
+    Dict[str, int],
+    Set[str],
+    List[List[Any]],
+    Optional[float],
+    bool,
+]:
     """Parse transcript file using backward tail-seek when safe, falling back to forward scan."""
     events: List[List[Any]] = []
     seen: Set[Tuple[str, str]] = set()
@@ -805,6 +903,9 @@ def _parse_transcript_window(
         epoch_idx = 0
         prev_tot_by_model: Dict[str, int] = {}
         compact_before: List[int] = []
+        nb_ttl_cands: List[bool] = []
+        prev_ep: Optional[float] = None
+        prev_bridge = False
 
         for lines in chunks:
             for ln in lines:
@@ -814,10 +915,10 @@ def _parse_transcript_window(
                         post_compact_models.update(m for _, m in seen)
                         prev_tot_by_model.clear()
                     continue
-                parsed = _parse_planner_line(ln, tl, tl_ep)
+                parsed = _parse_planner_line_ext(ln, tl, tl_ep)
                 if parsed is None:
                     continue
-                ep, acct, model, inp, cr, out = parsed
+                ep, acct, model, inp, cr, out, has_bridge = parsed
                 sk = (acct, model)
                 first = sk not in seen
                 seen.add(sk)
@@ -826,6 +927,11 @@ def _parse_transcript_window(
                     zf = 1 if first else 2
                     if pos > 0 and first and ep is not None and (since_ts is None or ep >= since_ts):
                         ambig.append((len(events), sk))
+                nb_ttl_cands.append(
+                    ep is not None and prev_ep is not None and (ep - prev_ep) >= _NONBRIDGE_TTL_GAP_S and not prev_bridge
+                )
+                prev_ep = ep
+                prev_bridge = has_bridge
                 if zf == 2 or pending_compact:
                     epoch_idx += 1
                 if pending_compact:
@@ -848,6 +954,12 @@ def _parse_transcript_window(
                 if sk in found:
                     events[ev_i][5] = 2
                     flipped = True
+
+        nb_ttl_mz: List[List[Any]] = [
+            [ev[0], int(ev[2])]
+            for idx_e, ev in enumerate(events)
+            if ev[5] == 2 and nb_ttl_cands[idx_e]
+        ]
 
         if flipped:
             ep_cur = 0
@@ -886,7 +998,7 @@ def _parse_transcript_window(
             if t_buf.endswith(b"\n"):
                 end_off = size
                 tail_chk = t_buf
-    return min_ts, events, pos, seen, end_off, tail_chk, compact_before, pending_compact, epoch_idx, prev_tot_by_model, post_compact_models
+    return min_ts, events, pos, seen, end_off, tail_chk, compact_before, pending_compact, epoch_idx, prev_tot_by_model, post_compact_models, nb_ttl_mz, prev_ep, prev_bridge
 
 
 def _list_transcript_files(
@@ -1051,8 +1163,11 @@ def _summarize_transcript_window_ext(
         Dict[str, Tuple[List[float], List[int], List[int]]],
         List[Tuple[str, float, int]],
         Dict[str, str],
+        int,
+        int,
     ]:
         i_steps = i_cold = i_mid = i_mid_in = i_cr = i_unc = i_out = 0
+        i_nb_ttl_steps = i_nb_ttl_toks = 0
         i_mb: Dict[str, List[int]] = {}
         i_sess_steps: Dict[str, Tuple[List[float], List[int], List[int]]] = {}
         i_heavy_jumps: List[Tuple[str, float, int]] = []
@@ -1065,11 +1180,13 @@ def _summarize_transcript_window_ext(
             with _CACHE_LOCK:
                 mem_parsed = _MEM_TX_PARSED.get(p_key)
             events: Optional[List[List[Any]]] = None
+            nb_ttl_mz: List[List[Any]] = []
             for cand in (cached, mem_parsed):
                 if (
                     isinstance(cand, dict)
                     and cand.get("sig") == sig
                     and isinstance((cand_events := cand.get("events")), list)
+                    and isinstance((cand_nb_ttl := cand.get("nb_ttl_mz")), list)
                     and (
                         not cand_events
                         or (
@@ -1083,13 +1200,14 @@ def _summarize_transcript_window_ext(
                     c_min = float(cand.get("min_ts") or 0.0)
                     if c_min == 0.0 or (since_ts is not None and since_ts >= c_min):
                         events = cand_events
+                        nb_ttl_mz = cand_nb_ttl
                         if cand is not cached and not is_hot:
-                            _stage_disk_entry(p_str, {"sig": sig, "min_ts": c_min, "events": events})
+                            _stage_disk_entry(p_str, {"sig": sig, "min_ts": c_min, "events": events, "nb_ttl_mz": nb_ttl_mz})
                         break
             if events is None:
                 entry = _try_append_parsed_tx(p_str, sig_tup, since_ts, tl, tl_ep, mem_parsed)
                 if entry is None:
-                    min_ts, events, f_pos, f_seen, f_end, f_chk, f_cf, f_pc, f_ep_idx, f_prev_tot, f_pcm = _parse_transcript_window(
+                    min_ts, events, f_pos, f_seen, f_end, f_chk, f_cf, f_pc, f_ep_idx, f_prev_tot, f_pcm, nb_ttl_mz, f_last_ep, f_last_br = _parse_transcript_window(
                         p_str, int(sig_tup[2]), since_ts, tl, tl_ep
                     )
                     entry = {
@@ -1105,16 +1223,20 @@ def _summarize_transcript_window_ext(
                         "post_compact_models": f_pcm,
                         "epoch_idx": f_ep_idx,
                         "prev_tot_by_model": f_prev_tot,
+                        "nb_ttl_mz": nb_ttl_mz,
+                        "last_ep": f_last_ep,
+                        "last_bridge": f_last_br,
                     }
                 else:
                     events = entry["events"]
+                    nb_ttl_mz = entry["nb_ttl_mz"]
                 with _CACHE_LOCK:
                     if len(_MEM_TX_PARSED) >= 32768:
                         _MEM_TX_PARSED.clear()
                     _MEM_TX_PARSED[p_key] = entry
                 # Keep active (<10s) transcripts accurate in memory without rewriting multi-MB disk cache
                 if not is_hot:
-                    _stage_disk_entry(p_str, {"sig": sig, "min_ts": entry["min_ts"], "events": events})
+                    _stage_disk_entry(p_str, {"sig": sig, "min_ts": entry["min_ts"], "events": events, "nb_ttl_mz": nb_ttl_mz})
 
             p_parts = p_str.rsplit("/", 4)
             sess_id = p_parts[1] if len(p_parts) == 5 else Path(p_str).parents[2].name
@@ -1180,6 +1302,20 @@ def _summarize_transcript_window_ext(
                     if heavy_jump:
                         i_heavy_jumps.append((sess_id, ep_f, int(inp)))
 
+            for nb_row in nb_ttl_mz:
+                if not isinstance(nb_row, (list, tuple)) or len(nb_row) < 2:
+                    continue
+                nb_ep, nb_inp = nb_row[0], nb_row[1]
+                if has_window:
+                    if nb_ep is None:
+                        continue
+                    if since_ts is not None and float(nb_ep) < since_ts:
+                        continue
+                    if until_ts is not None and float(nb_ep) >= until_ts:
+                        continue
+                i_nb_ttl_steps += 1
+                i_nb_ttl_toks += int(nb_inp)
+
             if s_eps:
                 if need_sort:
                     order = sorted(zip(s_eps, s_ks, s_epochs), key=lambda row: row[0])
@@ -1195,7 +1331,7 @@ def _summarize_transcript_window_ext(
                 i_sess_canon.setdefault(sh_full[:16], sess_id)
                 i_sess_canon.setdefault(sh_full, sess_id)
 
-        return i_steps, i_cold, i_mid, i_mid_in, i_cr, i_unc, i_out, i_mb, i_sess_steps, i_heavy_jumps, i_sess_canon
+        return i_steps, i_cold, i_mid, i_mid_in, i_cr, i_unc, i_out, i_mb, i_sess_steps, i_heavy_jumps, i_sess_canon, i_nb_ttl_steps, i_nb_ttl_toks
 
     s_agg_key = (str(brain_dir), since_ts, until_ts, tl_hash, settled_tag)
     with _CACHE_LOCK:
@@ -1237,6 +1373,8 @@ def _summarize_transcript_window_ext(
     heavy_jumps: List[Tuple[str, float, int]] = list(s_agg[9]) + list(r_agg[9])
     session_canonical: Dict[str, str] = dict(s_agg[10])
     session_canonical.update(r_agg[10])
+    nb_ttl_steps = s_agg[11] + r_agg[11]
+    nb_ttl_toks = s_agg[12] + r_agg[12]
 
     total_cost = 0.0
     for model, (m_inp, m_cr, m_out) in model_buckets.items():
@@ -1267,6 +1405,8 @@ def _summarize_transcript_window_ext(
         "mid_zero_input_tokens": mid_zero_input,
         "uncached_input_tokens": uncached_input,
         "cache_read_tokens": cache_read,
+        "nonbridge_ttl_mid_zero_tokens": nb_ttl_toks,
+        "nonbridge_ttl_mid_zero_steps": nb_ttl_steps,
     }
     with _CACHE_LOCK:
         if len(_MEM_SNAP_CACHE) >= 32:
@@ -1841,6 +1981,8 @@ def _compute_wave8_metrics(
         len(trigger_events_ts),
         len(adoption_events_ts),
         len(consumed_refs),
+        int((tx_ext or {}).get("nonbridge_ttl_mid_zero_tokens") or 0),
+        int((tx_ext or {}).get("nonbridge_ttl_mid_zero_steps") or 0),
     )
     with _CACHE_LOCK:
         for m_sig, m_cand, m_tr, m_ad, m_cr, m_tx, m_res in _MEM_W8_METRICS_CACHE:
@@ -1930,19 +2072,25 @@ def _compute_wave8_metrics(
         consumed = c.get("consumed_by_agy") is True
         c_src = str(c.get("consumption_source") or ("explicit" if consumed else ""))
 
-        if not consumed:
-            m_ref = (
-                ref_task.get(tid)
-                or (ref_sha.get(art_sha) if art_sha else None)
-                or (ref_digest.get(d_key) if d_key else None)
-            )
-            if m_ref is not None:
+        m_ref = (
+            ref_task.get(tid)
+            or (ref_sha.get(art_sha) if art_sha else None)
+            or (ref_digest.get(d_key) if d_key else None)
+        )
+        if m_ref is not None:
+            if not consumed:
                 consumed = True
                 c_src = "guard_consumed"
                 if not agy_sid:
                     agy_sid = str(m_ref.get("agy_session_id") or m_ref.get("session_hash") or "").strip()
                 if m_ref.get("ts_epoch") is not None:
                     t_ep = float(m_ref["ts_epoch"])
+            if not d_key and m_ref.get("digest_key"):
+                d_key = str(m_ref.get("digest_key") or "").strip()
+            if not art_sha and (m_ref.get("file_sha") or m_ref.get("artifact_content_sha256")):
+                art_sha = str(m_ref.get("file_sha") or m_ref.get("artifact_content_sha256") or "").strip()
+            if not (agy_sid or sh or rsh) and (m_ref.get("agy_session_id") or m_ref.get("session_hash")):
+                agy_sid = str(m_ref.get("agy_session_id") or m_ref.get("session_hash") or "").strip()
 
         if t_ep is not None and (consumed or ck != "swarm_sidecar"):
             cov_sids = {_canon_sid(s) for s in (agy_sid, sh, rsh) if s}
@@ -1975,13 +2123,23 @@ def _compute_wave8_metrics(
                 matched_epoch = f"e{int(epoch_ids[pos])}"
                 k_j_matched = True
 
-        eff_epoch = str(c.get("cache_epoch_id") or "").strip() or matched_epoch
-        eff_sha = art_sha or f"__task:{tid}"
-        d_key_tup = (eff_sid, eff_epoch, eff_sha)
-        if d_key_tup in seen_dedup:
+        eff_epoch = (
+            str(c.get("cache_epoch_id") or "").strip()
+            or (str(m_ref.get("cache_epoch_id") or "").strip() if m_ref is not None else "")
+            or matched_epoch
+        )
+        dedup_keys: List[Tuple[str, str, str]] = []
+        if art_sha:
+            dedup_keys.append((eff_sid, eff_epoch, f"sha:{art_sha}"))
+        if d_key:
+            dedup_keys.append((eff_sid, eff_epoch, f"dk:{d_key}"))
+        if not dedup_keys:
+            dedup_keys.append((eff_sid, eff_epoch, f"__task:{tid}"))
+        if any(dk_t in seen_dedup for dk_t in dedup_keys):
+            seen_dedup.update(dedup_keys)
             dedup_dropped += 1
             continue
-        seen_dedup.add(d_key_tup)
+        seen_dedup.update(dedup_keys)
 
         consumed_events_deduped += 1
         if is_unlinked_sess:
@@ -2244,6 +2402,15 @@ def _compute_wave8_metrics(
     else:
         mid_zero_share = None
 
+    nb_ttl_toks = int((tx_ext or {}).get("nonbridge_ttl_mid_zero_tokens") or 0)
+    nb_ttl_steps = int((tx_ext or {}).get("nonbridge_ttl_mid_zero_steps") or 0)
+    if window_matched and u_actual is not None:
+        u_ex_ttl = max(0, u_actual - nb_ttl_toks)
+        denom_ex_ttl = u_ex_ttl + s_in_realized
+        eta_in_ex_ttl_pct: Optional[float] = round(100.0 * s_in_realized / denom_ex_ttl, 2) if denom_ex_ttl > 0 else None
+    else:
+        eta_in_ex_ttl_pct = None
+
     res_w8 = {
         "schema_version": "1.0",
         "window_matched": window_matched,
@@ -2263,6 +2430,9 @@ def _compute_wave8_metrics(
             "eta_in_pct": eta_in_pct,
             "eta_in_signed_pct": eta_in_signed_pct,
             "denom_guarded": in_denom_guarded,
+            "nonbridge_ttl_mid_zero_tokens": nb_ttl_toks,
+            "nonbridge_ttl_mid_zero_steps": nb_ttl_steps,
+            "eta_in_ex_nonbridge_ttl_pct": eta_in_ex_ttl_pct,
         },
         "cache_retention": {
             "delta_c_realized_tokens": delta_c_realized,
@@ -2286,6 +2456,9 @@ def _compute_wave8_metrics(
         },
         "diagnostics": {
             "mid_zero_share_of_uncached_pct": mid_zero_share,
+            "nonbridge_ttl_mid_zero_tokens": nb_ttl_toks,
+            "nonbridge_ttl_mid_zero_steps": nb_ttl_steps,
+            "eta_in_ex_nonbridge_ttl_pct": eta_in_ex_ttl_pct,
             "sidecar_hit_rate_pct": sidecar.get("hit_rate_pct"),
             "sidecar_hit_rate_warn": bool(sidecar.get("hit_rate_warn")),
             "sidecar_consumed": int(sidecar.get("consumed_events") or 0),
@@ -2463,7 +2636,7 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
         f"AGY <-> Gemini Bridge Usage ({scope} | {syn_lbl})", "=" * 74,
         f"Realized Savings: eta_in={_fmt_pct_or_na(w8_in.get('eta_in_pct'))} (S_in={_fmt_signed_tokens(w8_in.get('s_in_realized_tokens', 0))}, U={u_tok_str}) | eta_cache={_fmt_pct_or_na(w8_cr.get('eta_cache_pct'))} (dC={_fmt_signed_tokens(w8_cr.get('delta_c_realized_tokens', 0))}, C={c_tok_str})",
         f"Bridge Adoption : U_bridge={_fmt_pct_or_na(w8_oa.get('u_bridge_pct'))} ({oa_ad}/{oa_tot}; guard_bypass={int(w8_oa.get('guard_bypassed_episodes') or 0)}, silent_heavy={int(w8_oa.get('silent_heavy_bypass_episodes') or 0)})",
-        f"Diagnostics     : mid_zero/U={_fmt_pct_or_na(w8_dg.get('mid_zero_share_of_uncached_pct'))} | sidecar_hit={_fmt_pct_or_na(w8_dg.get('sidecar_hit_rate_pct'))} ({int(w8_dg.get('sidecar_consumed') or 0)}/{int(w8_dg.get('sidecar_total') or 0)}){sc_warn_sfx} | slot_load={_fmt_pct_or_na(w8_dg.get('slot_load_pct'))}",
+        f"Diagnostics     : mid_zero/U={_fmt_pct_or_na(w8_dg.get('mid_zero_share_of_uncached_pct'))} | eta_in_ex_ttl={_fmt_pct_or_na(w8_dg.get('eta_in_ex_nonbridge_ttl_pct'))} | sidecar_hit={_fmt_pct_or_na(w8_dg.get('sidecar_hit_rate_pct'))} ({int(w8_dg.get('sidecar_consumed') or 0)}/{int(w8_dg.get('sidecar_total') or 0)}){sc_warn_sfx} | slot_load={_fmt_pct_or_na(w8_dg.get('slot_load_pct'))}",
         "1. Invocations & Latency",
         f"   Completed Tasks : {_fmt_int(inv['completed_tasks'])}  (raw events: {_fmt_int(inv['total_raw_events'])}, fast-run: {_fmt_int(inv['fast_run_count'])}, warm hits: {_fmt_int(inv['warm_pool_hits'])}, handoffs: {_fmt_int(inv['handoff_count'])})",
         f"   Latency (s)     : avg={lat['avg_s']}s  p50={lat['p50_s']}s  p95={lat['p95_s']}s  (n={lat['samples']})", "",
