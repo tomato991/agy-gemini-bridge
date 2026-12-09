@@ -165,7 +165,7 @@ def test_hooks_json_wave9_matchers_and_timeouts() -> None:
     pre = raw["agy-gemini-bridge-guard"]["PreToolUse"]
     by_matcher = {e["matcher"]: e["hooks"][0]["timeout"] for e in pre}
     assert by_matcher["swarm|invoke_subagent|run_workflow"] == 8
-    assert by_matcher["mcp_agy-gemini-bridge_bridge_run|mcp_agy-gemini-bridge_bridge_jobs"] == 3
+    assert by_matcher["mcp_agy-gemini-bridge_bridge_run|mcp_agy-gemini-bridge_bridge_jobs|bridge_run|bridge_jobs"] == 3
     assert by_matcher["run_command"] == 3
 
 
@@ -420,13 +420,15 @@ def test_pretooluse_run_command_auto_compact_wrap_and_skip_safety(w9_env: Dict[s
     dummy_exec.parent.mkdir(parents=True, exist_ok=True)
     dummy_exec.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
 
-    # 1. Noisy commands get base64-wrapped safely (including multiline / quoted / env-prefixed)
+    # 1. Noisy commands get base64-wrapped safely (including multiline / quoted / env-prefixed / agy-bridge path arg)
     noisy_cmds = [
         "pytest -q tests/test_foo.py",
+        "pytest -q tests/test_agy-bridge.py",
         "cargo test --workspace",
         "npm test",
         "git diff HEAD~1 -- 'file with spaces.py'",
         "rg -n \"pattern\" src/\necho done",
+        'echo "ssh host" && pytest -q',
         "python3 bridge_lint.py",
     ]
     for idx, cmd in enumerate(noisy_cmds):
@@ -440,17 +442,18 @@ def test_pretooluse_run_command_auto_compact_wrap_and_skip_safety(w9_env: Dict[s
         assert res["decision"] == "allow"
         wrapped = res["overwrite"]["CommandLine"]
         toks = shlex.split(wrapped)
-        assert toks[0] == "python3"
+        assert toks[0] == (sys.executable or "python3")
         assert toks[1].endswith("agy_worker_exec.py")
         assert toks[2] == "--b64-cmd"
         assert base64.b64decode(toks[3]).decode("utf-8") == cmd
 
-    # 2. Daemon, already-wrapped, interactive, and trivial commands remain untouched
+    # 2. Daemon, already-wrapped, interactive, quoted-newline commit, and trivial commands remain untouched
     untouched = [
         {"CommandLine": "pytest -q", "IsDaemon": True},
         {"CommandLine": "agy-exec -- pytest -q"},
         {"CommandLine": "python3 scripts/agy_worker_exec.py --cmd 'pytest'"},
         {"CommandLine": "agy-bridge run --prompt hi"},
+        {"CommandLine": 'git commit -m "fix\npytest"'},
         {"CommandLine": "ssh user@host pytest"},
         {"CommandLine": "tmux attach -t dev"},
         {"CommandLine": "vim foo.py"},
@@ -467,3 +470,9 @@ def test_pretooluse_run_command_auto_compact_wrap_and_skip_safety(w9_env: Dict[s
             {"cwd": str(w9_env["repo"]), "toolCall": {"id": f"rc-skip-{idx}", "name": "run_command", "args": uargs}},
         )
         assert res_u == {"decision": "allow"}, uargs
+
+    hooks_cfg = json.loads(HOOKS_JSON_PATH.read_text(encoding="utf-8"))
+    pre_matchers = "|".join(str(x.get("matcher") or "") for x in hooks_cfg["agy-gemini-bridge-guard"]["PreToolUse"])
+    post_matchers = "|".join(str(x.get("matcher") or "") for x in hooks_cfg["agy-gemini-bridge-guard"]["PostToolUse"])
+    assert "bridge_run" in pre_matchers.split("|") and "bridge_jobs" in pre_matchers.split("|")
+    assert "mcp_agy-fast_fast_search" in post_matchers.split("|")

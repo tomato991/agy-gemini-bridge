@@ -188,9 +188,9 @@ def test_w3_fast_run_checks_and_log_compress_thresholds(w3_env: Dict[str, Path])
 
     repo, rt = w3_env["repo"], w3_env["rt"]
     conv = {"conversationId": "conv-w3-lc", "cwd": str(repo)}
-    local_fail = "FAILED tests/test_a.py::test_x\n" + ("A" * 4250)
+    local_fail = "Traceback (most recent call last):\n  File \"a.py\", line 1, in x\nAssertionError: boom\n" + ("A" * 4200)
     assert 4096 < len(local_fail) <= 4500
-    web_fail = "FAILED tests/test_b.py::test_y\n" + ("B" * 4650)
+    web_fail = "Traceback (most recent call last):\n  File \"b.py\", line 2, in y\nRuntimeError: web boom\n" + ("B" * 4650)
     assert 4500 < len(web_fail) <= 16000
 
     with _UdsCaptureServer(rt / "lc.sock", rt / "active_epoch.json") as srv:
@@ -203,7 +203,7 @@ def test_w3_fast_run_checks_and_log_compress_thresholds(w3_env: Dict[str, Path])
                 "tool_response": {"exitCode": 1, "output": local_fail},
             },
         )
-        assert "injectSteps" in r_loc
+        assert "overwriteResult" in r_loc
         r_web = agy_guard.evaluate_hook(
             "agy",
             "PostToolUse",
@@ -213,7 +213,7 @@ def test_w3_fast_run_checks_and_log_compress_thresholds(w3_env: Dict[str, Path])
                 "tool_response": {"text": json.dumps({"ok": False, "output": web_fail})},
             },
         )
-        assert "injectSteps" in r_web
+        assert "overwriteResult" in r_web
         frames = srv.wait_for(2, timeout=1.5)
         assert len(frames) == 2
 
@@ -459,7 +459,7 @@ def test_w3_inline_completed_bg_job_surfacing_bounded_1200(w3_env: Dict[str, Pat
             {
                 **conv_lc,
                 "toolCall": {"id": "frc-inl", "name": "mcp_agy-fast_fast_run_checks", "args": {"checks": ["pytest"]}},
-                "tool_response": {"exitCode": 1, "output": "FAILED tests/test_z.py::test_k\n" + ("K" * 4700)},
+                "tool_response": {"exitCode": 1, "output": "Traceback (most recent call last):\n  File \"z.py\", line 42, in k\nKeyError: 'k'\n" + ("K" * 4700)},
             },
         )
         srv.wait_for(1, timeout=1.5)
@@ -553,7 +553,7 @@ def test_w3_prompt_submit_defers_shadow_exempt_and_enforces_log_compress_gates(
         time.sleep(0.05)
         assert srv.frames == []
 
-    # 2) hybrid mode: UDS failure does NOT poison logsha dedup; retry with UDS succeeds even with "# Result:" in stdout
+    # 2) hybrid mode: UDS failure does NOT poison logsha dedup (offline precompact returns overwriteResult); retry with UDS succeeds
     monkeypatch.setenv("AGY_BRIDGE_GUARD_MODE", "hybrid")
     (rt / "active_epoch.json").unlink(missing_ok=True)
     r_nou = agy_guard.evaluate_hook(
@@ -565,7 +565,7 @@ def test_w3_prompt_submit_defers_shadow_exempt_and_enforces_log_compress_gates(
             "tool_response": {"text": fail_out},
         },
     )
-    assert r_nou == {}
+    assert "overwriteResult" in r_nou
     with _UdsCaptureServer(rt / "p14_ok.sock", rt / "active_epoch.json") as srv:
         r_ok = agy_guard.evaluate_hook(
             "agy",
@@ -576,7 +576,7 @@ def test_w3_prompt_submit_defers_shadow_exempt_and_enforces_log_compress_gates(
                 "tool_response": {"text": fail_out},
             },
         )
-        assert "injectSteps" in r_ok
+        assert "overwriteResult" in r_ok
         assert len(srv.wait_for(1, timeout=1.5)) == 1
 
     # 3) Write >15 unrelated jobs + cross-session log_compress job without session_hash + matching job with relative result_path
@@ -650,7 +650,7 @@ def test_w3_fast_checks_zero_failed_override_root_commit_and_excerpt_containment
                 "tool_response": {"text": pass_out},
             },
         )
-        assert r_ok == {}
+        assert "overwriteResult" in r_ok and "Checks: 3 passed, 0 failed" in r_ok["overwriteResult"]
         time.sleep(0.05)
         assert srv.frames == []
 
@@ -667,7 +667,7 @@ def test_w3_fast_checks_zero_failed_override_root_commit_and_excerpt_containment
                 "tool_response": {"exitCode": 1, "output": "Checks: 1 failed\n" + ("E" * 4700)},
             },
         )
-        assert r_ov == {}
+        assert "overwriteResult" in r_ov and "Checks: 1 failed" in r_ov["overwriteResult"]
         time.sleep(0.05)
         assert srv.frames == []
 

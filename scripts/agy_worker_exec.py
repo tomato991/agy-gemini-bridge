@@ -19,6 +19,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore
+
 _HERE = Path(__file__).resolve()
 _REPO_ROOT = _HERE.parents[1]
 if str(_REPO_ROOT) not in sys.path:
@@ -26,6 +31,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 _PASS_BYTES_LIMIT = 4096
 _MAX_OUTPUT_CHARS = 3000
+_MAX_OUTPUT_BYTES = 3500
 _PYTEST_CMD_RE = re.compile(r"(?:^|[\s/;&|])pytest(?:\.py)?(?:\s|$)")
 _PYTEST_ADDOPTS_DEFAULT = "-q --tb=short --maxfail=5 --no-header"
 
@@ -161,33 +167,17 @@ def _resolve_agy_session_id() -> str:
     return "worker-default"
 
 
-def _claim_worker_4b_dedup(agy_sid: str, full_sha: str) -> bool:
-    dedup_path = _cache_dir() / "worker_4b_seen.json"
-    dedup_key = f"{agy_sid}:{full_sha}"
-    dedup_path.parent.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(dedup_path.parent, 0o700)
-    seen: List[str] = []
-    if dedup_path.is_file():
-        with contextlib.suppress(Exception):
-            data = json.loads(dedup_path.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                seen = [str(x) for x in data if isinstance(x, str)]
-    if dedup_key in seen:
-        return False
-    seen.append(dedup_key)
-    seen = seen[-256:]
+def _write_seen_atomic(dedup_path: Path, seen: List[str]) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp_seen_", dir=str(dedup_path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(seen, fh)
+            json.dump(seen[-256:], fh)
         os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, str(dedup_path))
     finally:
         if os.path.exists(tmp_name):
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name)
-    return True
 
 
 def _record_worker_4b_event(
@@ -199,34 +189,61 @@ def _record_worker_4b_event(
     full_sha: str,
 ) -> None:
     agy_sid = _resolve_agy_session_id()
-    if not _claim_worker_4b_dedup(agy_sid, full_sha):
-        return
-    with contextlib.suppress(Exception):
-        import analytics  # type: ignore
-        from _bridge_util import resolve_bridge_root  # type: ignore
+    dedup_path = _cache_dir() / "worker_4b_seen.json"
+    lock_path = dedup_path.with_suffix(".lock")
+    dedup_key = f"{agy_sid}:{full_sha}"
+    dedup_path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(dedup_path.parent, 0o700)
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        with contextlib.suppress(OSError):
+            os.chmod(lock_path, 0o600)
+        if fcntl is not None:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            seen: List[str] = []
+            if dedup_path.is_file():
+                with contextlib.suppress(Exception):
+                    data = json.loads(dedup_path.read_text(encoding="utf-8"))
+                    if isinstance(data, list):
+                        seen = [str(x) for x in data if isinstance(x, str)]
+            if dedup_key in seen:
+                return
+            try:
+                import analytics  # type: ignore
+                from _bridge_util import resolve_bridge_root  # type: ignore
 
-        b_root = resolve_bridge_root(None)
-        analytics.record_event(
-            b_root,
-            event_type="collect",
-            task_id=f"wexec_4b_{full_sha[:12]}_{int(time.time() * 1000)}",
-            task_type="log-compress",
-            channel="local-llm",
-            web_model=model,
-            thinking_level="Low",
-            raw_input_bytes=raw_bytes_len,
-            raw_input_tokens_est=max(1, raw_bytes_len // 4),
-            condensed_result_bytes=len(summary_text.encode("utf-8", errors="ignore")),
-            condensed_result_tokens_est=max(1, len(summary_text) // 4),
-            latency_s=max(0.0, latency_s),
-            status="ok",
-            pool="local-llm",
-            source="worker_cmd_4b",
-            consumed_by_agy=True,
-            consumed_ts_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            agy_session_id=agy_sid,
-            artifact_content_sha256=full_sha,
-        )
+                b_root = resolve_bridge_root(None)
+                is_syn = str(os.environ.get("AGY_BRIDGE_SYNTHETIC") or "").strip().lower() in ("1", "true", "yes", "on")
+                analytics.record_event(
+                    b_root,
+                    event_type="collect",
+                    task_id=f"wexec_4b_{full_sha[:12]}_{int(time.time() * 1000)}",
+                    task_type="log-compress",
+                    channel="local-llm",
+                    web_model=model,
+                    thinking_level="Low",
+                    raw_input_bytes=raw_bytes_len,
+                    raw_input_tokens_est=max(1, raw_bytes_len // 4),
+                    condensed_result_bytes=len(summary_text.encode("utf-8", errors="ignore")),
+                    condensed_result_tokens_est=max(1, len(summary_text) // 4),
+                    latency_s=max(0.0, latency_s),
+                    status="ok",
+                    synthetic=is_syn,
+                    pool="local-llm",
+                    source="worker_cmd_4b",
+                    consumed_by_agy=True,
+                    consumed_ts_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    agy_session_id=agy_sid,
+                    artifact_content_sha256=full_sha,
+                )
+            except Exception:
+                return
+            seen.append(dedup_key)
+            _write_seen_atomic(dedup_path, seen)
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
 
 def _call_4b_failure_summary(cfg: Dict[str, Any], excerpt: str, raw_bytes_len: int, full_sha: str) -> str:
@@ -298,15 +315,25 @@ def _compact_large_output(raw_bytes: bytes, returncode: int) -> str:
         if llm_sum := _call_4b_failure_summary(cfg, summary, len(raw_bytes), full_sha):
             summary = f"{llm_sum}\n---\n{_head_tail(summary, 1800)}"
 
-    cap = min(_MAX_OUTPUT_CHARS, max(120, len(raw_text) - 1))
+    cap_chars = min(_MAX_OUTPUT_CHARS, max(120, len(raw_text) - 1))
+    cap_bytes = min(_MAX_OUTPUT_BYTES, max(120, len(raw_bytes) - 1))
     body = summary.strip()
-    for _ in range(3):
-        hdr = f"[agy-exec compacted {len(raw_bytes) // 1024} KiB -> {len(body)} B | exit={returncode} | full: {log_path}]\n"
-        if len(hdr) + len(body) <= cap:
+    for _ in range(5):
+        body_b = len(body.encode("utf-8", errors="ignore"))
+        hdr = f"[agy-exec compacted {len(raw_bytes) // 1024} KiB -> {body_b} B | exit={returncode} | full: {log_path}]\n"
+        hdr_b = len(hdr.encode("utf-8", errors="ignore"))
+        if len(hdr) + len(body) <= cap_chars and hdr_b + body_b <= cap_bytes:
             return hdr + body
-        avail = max(40, cap - len(hdr))
-        body = _head_tail(body, avail) if len(body) > avail else body[:avail]
-    return (f"[agy-exec compacted {len(raw_bytes) // 1024} KiB -> {len(body)} B | exit={returncode} | full: {log_path}]\n{body}")[:cap]
+        avail_c = max(40, cap_chars - len(hdr))
+        avail_b = max(40, cap_bytes - hdr_b)
+        if len(body) > avail_c:
+            body = _head_tail(body, avail_c)
+        cur_b = len(body.encode("utf-8", errors="ignore"))
+        if cur_b > avail_b:
+            est_c = max(24, int(len(body) * (avail_b / max(1, cur_b)) * 0.9))
+            body = _head_tail(body, est_c) if est_c < len(body) else body.encode("utf-8", errors="ignore")[:avail_b].decode("utf-8", errors="ignore")
+    final_out = f"[agy-exec compacted {len(raw_bytes) // 1024} KiB -> {len(body.encode('utf-8', errors='ignore'))} B | exit={returncode} | full: {log_path}]\n{body}"
+    return final_out[:cap_chars].encode("utf-8", errors="ignore")[:cap_bytes].decode("utf-8", errors="ignore")
 
 
 def _execute_command(*, shell_cmd: Optional[str], argv_cmd: Optional[Sequence[str]]) -> int:

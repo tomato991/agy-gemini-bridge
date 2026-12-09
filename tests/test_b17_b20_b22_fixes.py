@@ -426,7 +426,8 @@ def test_b19_c4_no_passing_fp_tail_excerpt_redaction_and_uds_check(isolated_env:
                 "tool_response": {"exitCode": 0, "output": passing_noisy},
             },
         )
-        assert r_pass == {}
+        assert set(r_pass.keys()) == {"overwriteResult"}
+        assert r_pass["overwriteResult"].startswith("[agy-guard compacted ") and "ok line" in r_pass["overwriteResult"]
         time.sleep(0.05)
         assert len(srv.frames) == 0
 
@@ -454,7 +455,10 @@ def test_b19_c4_no_passing_fp_tail_excerpt_redaction_and_uds_check(isolated_env:
         assert any(ev.get("event") == "b8_stale_reset" for ev in _read_funnel(tdir))
         assert len(srv.frames) == 0
 
-        # 4b + 4c: Large failing log (>16k) with tail traceback + secrets redacts secrets & keeps tail
+        # 4b + 4c: Large failing log (>16k) with tail traceback + secrets redacts secrets & keeps tail when routed to Stage 3 UDS
+        cfg_dir = isolated_env["home"] / ".config" / "agy-gemini-bridge"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "guard.json").write_text(json.dumps({"mode": "hybrid", "p1_log_compress_precompact": False}), encoding="utf-8")
         header = "pytest collecting...\nBearer secret-bearer-token-123456\n" + ("A" * 17000)
         tail = (
             "\nTraceback (most recent call last):\n"
@@ -472,7 +476,7 @@ def test_b19_c4_no_passing_fp_tail_excerpt_redaction_and_uds_check(isolated_env:
                 "tool_response": {"exitCode": 1, "output": header + tail},
             },
         )
-        assert "injectSteps" in r_fail
+        assert "overwriteResult" in r_fail
         frames = srv.wait_for(1, timeout=1.0)
         assert len(frames) == 1
         p = frames[0]["params"]
@@ -496,7 +500,7 @@ def test_b19_c4_no_passing_fp_tail_excerpt_redaction_and_uds_check(isolated_env:
             "tool_response": {"exitCode": 1, "output": "Traceback (most recent call last):\n" + ("Q" * 5000)},
         },
     )
-    assert r_no_uds == {}
+    assert "overwriteResult" in r_no_uds
     assert len([ev for ev in _read_funnel(tdir) if ev.get("event") == "log_compress_dispatched"]) == dispatched_before
 
     # 4d (part 2): Completed log_compress job surfaces on next PreInvocation

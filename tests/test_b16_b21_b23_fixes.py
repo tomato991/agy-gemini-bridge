@@ -653,7 +653,7 @@ def test_b23_wait_caps_mcp_jobs_wait_slice_and_preserves_small_timeouts(
         assert single_calls == [0.1, 30.0, 120.0, 120.0, 120.0]
         assert multi_calls == [0.1, 30.0, 120.0, 120.0, 120.0]
 
-        # Custom env cap AGY_BRIDGE_MCP_WAIT_CAP_S=45 and clamped bounds [0.05, 600.0].
+        # Custom env cap AGY_BRIDGE_MCP_WAIT_CAP_S=45 and Wave 9 clamped bounds [0.05, 120.0].
         single_calls.clear()
         multi_calls.clear()
         monkeypatch.setenv("AGY_BRIDGE_MCP_WAIT_CAP_S", "45")
@@ -670,7 +670,7 @@ def test_b23_wait_caps_mcp_jobs_wait_slice_and_preserves_small_timeouts(
         single_calls.clear()
         monkeypatch.setenv("AGY_BRIDGE_MCP_WAIT_CAP_S", "9999")
         mcp_server._handle_jobs_tool({"action": "wait", "job_id": "bg-w-4", "timeout_seconds": 750.0})
-        assert single_calls == [pytest.approx(600.0)]
+        assert single_calls == [pytest.approx(120.0)]
 
 
 # ---------------------------------------------------------------------------

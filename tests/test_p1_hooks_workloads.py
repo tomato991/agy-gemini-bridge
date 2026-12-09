@@ -285,33 +285,33 @@ def test_a3_search_pre_and_post_accounting(p1_env: Dict[str, Path]) -> None:
         "PostToolUse",
         {**conv, "toolCall": {"id": "bs-1", "name": "mcp_agy-fast_fast_batch_search", "args": {"queries": ["q1"]}}, "tool_response": {"output": chunk_12k}},
     )
-    assert res_1 == {}
+    assert set(res_1.keys()) == {"overwriteResult"}
     assert _session_state(cdir, "agy", conv)["cum_read_bytes"] == 12000
 
-    # Second >8 KiB search crosses 30 KiB soft limit -> structured offload nudge
+    # Second >8 KiB search crosses 30 KiB soft limit -> structured offload nudge in overwriteResult
     chunk_20k = "n" * 20000
     res_2 = agy_guard.evaluate_hook(
         "agy",
         "PostToolUse",
         {**conv, "toolCall": {"id": "gs-2", "name": "grep_search", "args": {"Query": "foo"}}, "tool_response": {"output": chunk_20k}},
     )
-    assert "injectSteps" in res_2
+    assert "overwriteResult" in res_2 and "Soft budget alert" in res_2["overwriteResult"]
     assert _session_state(cdir, "agy", conv)["cum_read_bytes"] == 32000
 
-    # Third >8 KiB search crosses 45 KiB hard limit -> hard nudge once, then deduped
+    # Third >8 KiB search crosses 45 KiB hard limit -> hard nudge once, then deduped (still compacted <=3500)
     res_3 = agy_guard.evaluate_hook(
         "agy",
         "PostToolUse",
         {**conv, "toolCall": {"id": "sw-3", "name": "search_web", "args": {"query": "q3"}}, "tool_response": {"output": chunk_20k}},
     )
     assert _session_state(cdir, "agy", conv)["cum_read_bytes"] == 52000
-    assert "injectSteps" in res_3
+    assert "overwriteResult" in res_3 and "Hard search/read budget" in res_3["overwriteResult"]
     res_4 = agy_guard.evaluate_hook(
         "agy",
         "PostToolUse",
         {**conv, "toolCall": {"id": "sw-4", "name": "search_web", "args": {"query": "q4"}}, "tool_response": {"output": chunk_20k}},
     )
-    assert res_4 == {}
+    assert "Hard search/read budget" not in res_4.get("overwriteResult", "")
 
 
 # ---------------------------------------------------------------------------
@@ -438,7 +438,8 @@ def test_c4_run_command_failure_log_compression_routing_and_dedup(p1_env: Dict[s
             "PostToolUse",
             {**conv, "toolCall": {"id": "cmd-pass", "name": "run_command", "args": {"CommandLine": "pytest"}}, "tool_response": {"exitCode": 0, "output": large_pass}},
         )
-        assert r_pass == {}
+        assert set(r_pass.keys()) == {"overwriteResult"}
+        assert r_pass["overwriteResult"].startswith("[agy-guard compacted ") and "ok line" in r_pass["overwriteResult"]
         time.sleep(0.05)
         assert len(srv.frames) == 0
         assert _session_state(cdir, "agy", conv)["cum_read_bytes"] == 0
@@ -450,7 +451,7 @@ def test_c4_run_command_failure_log_compression_routing_and_dedup(p1_env: Dict[s
             "PostToolUse",
             {**conv, "toolCall": {"id": "cmd-med", "name": "run_command", "args": {"CommandLine": "pytest -q"}}, "tool_response": {"exitCode": 1, "output": med_fail}},
         )
-        assert "injectSteps" in r_med
+        assert "overwriteResult" in r_med
         frames_1 = srv.wait_for(1, timeout=1.0)
         assert len(frames_1) == 1
         assert frames_1[0]["control"] == "bridge_ask"
@@ -469,13 +470,13 @@ def test_c4_run_command_failure_log_compression_routing_and_dedup(p1_env: Dict[s
         assert len(srv.frames) == 1
 
         # >4500 chars failure -> routes to mode="auto" (4 Hydrogen High fast lane), excerpt capped at 16000 chars
-        big_fail = "FAILED tests/test_big.py::test_z\n" + ("Z" * 18000)
+        big_fail = "Traceback (most recent call last):\n  File \"big.py\", line 99, in z\nRuntimeError: big boom\n" + ("Z" * 18000)
         r_big = agy_guard.evaluate_hook(
             "agy",
             "PostToolUse",
             {**conv, "toolCall": {"id": "cmd-big", "name": "run_command", "args": {"CommandLine": "pytest -vv"}}, "tool_response": {"exitCode": 1, "output": big_fail}},
         )
-        assert "injectSteps" in r_big
+        assert "overwriteResult" in r_big
         frames_2 = srv.wait_for(2, timeout=1.0)
         assert len(frames_2) == 2
         p2 = frames_2[1]["params"]

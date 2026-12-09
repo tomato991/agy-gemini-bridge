@@ -196,7 +196,7 @@ def test_b24a_log_compress_omits_project_sets_timeouts_and_surfaces_hint(guard_e
     conv = {"conversationId": cid, "cwd": str(home)}
 
     med_fail = "Traceback (most recent call last):\n  File \"a.py\", line 10, in f\nAssertionError: boom\n" + ("E" * 4200)
-    big_fail = "FAILED tests/test_big.py::test_z\n" + ("Z" * 18000)
+    big_fail = "Traceback (most recent call last):\n  File \"big.py\", line 99, in z\nRuntimeError: big boom\n" + ("Z" * 18000)
 
     with _UdsCaptureServer(rt / "b24a.sock", rt / "active_epoch.json") as srv:
         r1 = agy_guard.evaluate_hook(
@@ -208,7 +208,7 @@ def test_b24a_log_compress_omits_project_sets_timeouts_and_surfaces_hint(guard_e
                 "tool_response": {"exitCode": 1, "output": med_fail},
             },
         )
-        assert "injectSteps" in r1
+        assert "overwriteResult" in r1
         r2 = agy_guard.evaluate_hook(
             "agy",
             "PostToolUse",
@@ -218,7 +218,7 @@ def test_b24a_log_compress_omits_project_sets_timeouts_and_surfaces_hint(guard_e
                 "tool_response": {"exitCode": 1, "output": big_fail},
             },
         )
-        assert "injectSteps" in r2
+        assert "overwriteResult" in r2
         frames = srv.wait_for(2, timeout=1.5)
         assert len(frames) == 2
 

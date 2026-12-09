@@ -1650,7 +1650,7 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
         self.assertEqual(res_cn["role_label"], "4 Neon / XHigh")
         self.assertFalse(res_cn["normalized_text"].startswith(">"))
         self.assertGreaterEqual(len(res_cn["clauses"]), 2)
-        self.assertIn('bridge_run(project=".", files=[...], model="4 Neon", thinking="XHigh")', res_cn["rendered_nudge"])
+        self.assertIn('bridge_run(project=".", files=[...], model="4 Neon", thinking="XHigh", background=True)', res_cn["rendered_nudge"])
         self.assertIn("reuses attached Chrome when invoked; no warm pool", res_cn["rendered_nudge"])
         self.assertNotIn("fast warm pool", res_cn["rendered_nudge"])
 

@@ -46,7 +46,7 @@
         ]
       },
       {
-        "matcher": "mcp_agy-gemini-bridge_bridge_run|mcp_agy-gemini-bridge_bridge_jobs",
+        "matcher": "mcp_agy-gemini-bridge_bridge_run|mcp_agy-gemini-bridge_bridge_jobs|bridge_run|bridge_jobs",
         "hooks": [
           {
             "type": "command",
@@ -78,7 +78,7 @@
         ]
       },
       {
-        "matcher": "search_web|mcp_agy-fast_fast_batch_search|grep_search",
+        "matcher": "search_web|mcp_agy-fast_fast_batch_search|mcp_agy-fast_fast_search|grep_search",
         "hooks": [
           {
             "type": "command",
