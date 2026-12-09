@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import bisect
 import contextlib
+import copy
 import hashlib
 import json
 import os
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,7 +25,11 @@ _SIDECAR_SOURCES = ("swarm_sidecar_audit", "swarm_sidecar_log", "swarm_sidecar_d
 _SIDECAR_DONE_STATUSES = frozenset({"ok", "complete", "done"})
 _SIDECAR_DONE_TYPES = frozenset({"collect", "submit", "relay", "sidecar", "swarm_sidecar", ""})
 
-_TX_CACHE_VERSION = 1
+_TX_CACHE_VERSION = 3
+_SILENT_HEAVY_JUMP_TOKENS = 8000
+_EPISODE_DEDUP_WINDOW_S = 60.0
+_SIDECAR_HIT_WARN_PCT = 15.0
+_COMPACT_TYPE_TOKENS = (b"COMPACT", b"compact", b"CONTEXT_RESET")
 _TX_TAIL_CHUNK_BYTES = 262144
 _TX_PREFIX_CHUNK_BYTES = 4194304
 _TX_MAX_CACHE_ENTRIES = 16384
@@ -62,16 +68,42 @@ _MEM_TX_DIR_CACHE: Dict[
     ],
 ] = {}
 _MEM_TX_PARSED: Dict[Tuple[str, str], Dict[str, Any]] = {}
-_MEM_SETTLED_AGG_CACHE: Dict[Tuple[Any, ...], Tuple[int, int, int, int, int, int, int, Dict[str, List[int]]]] = {}
+_MEM_SETTLED_AGG_CACHE: Dict[
+    Tuple[Any, ...],
+    Tuple[
+        int,
+        int,
+        int,
+        int,
+        int,
+        int,
+        int,
+        Dict[str, List[int]],
+        Dict[str, Tuple[List[float], List[int], List[int]]],
+        List[Tuple[str, float, int]],
+        Dict[str, str],
+    ],
+] = {}
 _MEM_TL_CACHE: Dict[str, Tuple[Tuple[Any, ...], List[Tuple[float, str]], List[float], str]] = {}
 _MEM_PRICE_CACHE: Dict[str, Tuple[Optional[Tuple[int, int, int, int]], Dict[str, Tuple[float, float, float]]]] = {}
-_MEM_SNAP_CACHE: Dict[Tuple[Any, ...], Tuple[Tuple[Any, ...], Dict[str, Any]]] = {}
+_MEM_SNAP_CACHE: Dict[Tuple[Any, ...], Tuple[Tuple[Any, ...], Dict[str, Any], Dict[str, Any]]] = {}
+_MEM_SESS_ALIAS_CACHE: Dict[str, frozenset] = {}
+_MEM_SIDECAR_SUM_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+_MEM_W8_METRICS_CACHE: List[Tuple[Tuple[Any, ...], Any, Any, Any, Any, Any, Dict[str, Any]]] = []
+_CACHE_LOCK = threading.RLock()
 _TX_DIR_GEN = 0
 
 
 def _fmt_tokens(val: Any) -> str:
     n = int(val or 0)
     return f"{n / 1e6:.2f}M" if n >= 1_000_000 else (f"{n / 1e3:.1f}K" if n >= 1_000 else str(n))
+
+
+def _fmt_signed_tokens(val: Any) -> str:
+    if val is None:
+        return "N/A"
+    n = int(val)
+    return f"-{_fmt_tokens(abs(n))}" if n < 0 else _fmt_tokens(n)
 
 
 def _ug(grp: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -130,25 +162,30 @@ def _local_midnight_epoch(days_ago: int = 0) -> float:
 
 
 def _tx_cache_path() -> Path:
-    return Path(os.path.expanduser("~")) / ".cache" / "agy-gemini-bridge" / "official_transcript_cache.v1.json"
+    return Path(os.path.expanduser("~")) / ".cache" / "agy-gemini-bridge" / "official_transcript_cache.v3.json"
 
 
 def _load_tx_cache(cache_path: Path, tl_hash: str) -> Tuple[Dict[str, Dict[str, Any]], bool]:
     cp_str = str(cache_path)
     sig = _path_stat_tuple(cache_path)
     if sig is None:
-        _MEM_TX_DISK_CACHE.pop(cp_str, None)
+        with _CACHE_LOCK:
+            _MEM_TX_DISK_CACHE.pop(cp_str, None)
         return {}, False
-    mem = _MEM_TX_DISK_CACHE.get(cp_str)
+    with _CACHE_LOCK:
+        mem = _MEM_TX_DISK_CACHE.get(cp_str)
     if mem is not None and mem[0] == sig:
         payload = mem[1]
-        if payload.get("version") == _TX_CACHE_VERSION and payload.get("tl_hash") == tl_hash:
+        if payload.get("version") != _TX_CACHE_VERSION:
+            return {}, True
+        if payload.get("tl_hash") == tl_hash:
             return payload.get("entries") or {}, False
         return {}, False
     try:
         raw = json.loads(cache_path.read_text(encoding="utf-8"))
         if isinstance(raw, dict) and raw.get("version") == _TX_CACHE_VERSION and isinstance(raw.get("entries"), dict):
-            _MEM_TX_DISK_CACHE[cp_str] = (sig, raw)
+            with _CACHE_LOCK:
+                _MEM_TX_DISK_CACHE[cp_str] = (sig, raw)
             if raw.get("tl_hash") == tl_hash:
                 return raw["entries"], False
             return {}, False
@@ -170,14 +207,16 @@ def _save_tx_cache(cache_path: Path, tl_hash: str, entries: Dict[str, Dict[str, 
     with contextlib.suppress(OSError):
         _atomic_write_bytes(cache_path, data, mode=0o600, dir_mode=0o700, fsync=False)
         sig = _path_stat_tuple(cache_path)
-        _MEM_TX_DISK_CACHE[str(cache_path)] = (sig, payload)
+        with _CACHE_LOCK:
+            _MEM_TX_DISK_CACHE[str(cache_path)] = (sig, payload)
 
 
 def _load_tx_pricing(cli_home: Optional[Path]) -> Dict[str, Tuple[float, float, float]]:
     pricing_path = (cli_home / "usage_pricing.json") if cli_home is not None else analytics.DEFAULT_USAGE_PRICING_PATH.expanduser()
     key = str(pricing_path)
     sig = _path_stat_tuple(pricing_path)
-    hit = _MEM_PRICE_CACHE.get(key)
+    with _CACHE_LOCK:
+        hit = _MEM_PRICE_CACHE.get(key)
     if hit is not None and hit[0] == sig:
         return hit[1]
     pricing = dict(_DEFAULT_TX_PRICING)
@@ -188,7 +227,8 @@ def _load_tx_pricing(cli_home: Optional[Path]) -> Dict[str, Tuple[float, float, 
                 for k, v in raw.items():
                     if isinstance(v, list) and len(v) == 3:
                         pricing[str(k)] = (float(v[0]), float(v[1]), float(v[2]))
-    _MEM_PRICE_CACHE[key] = (sig, pricing)
+    with _CACHE_LOCK:
+        _MEM_PRICE_CACHE[key] = (sig, pricing)
     return pricing
 
 
@@ -250,7 +290,8 @@ def _load_account_timeline(cli_home: Optional[Path]) -> Tuple[List[Tuple[float, 
         return [], [], ""
     state_sig = (cp_sig, ld_sig, cl_sig, mt_sig)
     ck = str(cli_home)
-    mem = _MEM_TL_CACHE.get(ck)
+    with _CACHE_LOCK:
+        mem = _MEM_TL_CACHE.get(ck)
     if mem is not None and mem[0] == state_sig:
         return mem[1], mem[2], mem[3]
 
@@ -317,7 +358,8 @@ def _load_account_timeline(cli_home: Optional[Path]) -> Tuple[List[Tuple[float, 
     epochs = [x[0] for x in compressed]
     h_payload = json.dumps([[round(ep, 6), acct] for ep, acct in compressed], separators=(",", ":"), ensure_ascii=False)
     tl_hash = hashlib.sha256(h_payload.encode("utf-8")).hexdigest()[:16] if compressed else ""
-    _MEM_TL_CACHE[ck] = (state_sig, compressed, epochs, tl_hash)
+    with _CACHE_LOCK:
+        _MEM_TL_CACHE[ck] = (state_sig, compressed, epochs, tl_hash)
     return compressed, epochs, tl_hash
 
 
@@ -344,6 +386,22 @@ def _parse_planner_line(ln: bytes, tl: List[Tuple[float, str]], tl_ep: List[floa
     ep = _parse_iso_utc_epoch(str(d.get("created_at") or ""))
     acct = _resolve_acct(ep, tl, tl_ep)
     return ep, acct, model, inp, cr, out
+
+
+def _is_compact_line(ln: bytes) -> bool:
+    if not any(tok in ln for tok in _COMPACT_TYPE_TOKENS):
+        return False
+    try:
+        d = json.loads(ln)
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(d, dict):
+        return False
+    for k in ("type", "event", "event_type", "subtype"):
+        v = str(d.get(k) or "").strip().lower()
+        if v and ("compact" in v or v == "context_reset"):
+            return True
+    return False
 
 
 def _match_body_spans(
@@ -466,6 +524,14 @@ def _first_ts_in_lines(seq: Any) -> Optional[float]:
     return None
 
 
+def _step_new_input(inp: int, cr: int, zf: int, prev_tot: int) -> int:
+    if cr > 0:
+        return inp
+    if zf == 2 and prev_tot > 0:
+        return max(0, inp - prev_tot)
+    return 0
+
+
 def _try_append_parsed_tx(
     path: str,
     sig_tup: Tuple[int, int, int, int],
@@ -481,6 +547,8 @@ def _try_append_parsed_tx(
     old_chk = prev.get("tail_chk")
     old_seen = prev.get("seen")
     old_events = prev.get("events")
+    old_compact = prev.get("compact_flags")
+    old_prev_tot = prev.get("prev_tot_by_model")
     old_pos = int(prev.get("pos") or 0)
     c_min = float(prev.get("min_ts") or 0.0)
     new_size = int(sig_tup[2])
@@ -494,6 +562,10 @@ def _try_append_parsed_tx(
         or not isinstance(old_chk, bytes)
         or not isinstance(old_seen, set)
         or not isinstance(old_events, list)
+        or not isinstance(old_compact, list)
+        or len(old_compact) != len(old_events)
+        or not isinstance(old_prev_tot, dict)
+        or (old_events and (not isinstance(old_events[0], (list, tuple)) or len(old_events[0]) < 10))
         or not (c_min == 0.0 or (since_ts is not None and since_ts >= c_min))
     ):
         return None
@@ -514,8 +586,17 @@ def _try_append_parsed_tx(
             complete = delta[: nl + 1]
         new_end = old_end + len(complete)
         seen = set(old_seen)
+        m_old = len(old_events)
         events = list(old_events)
+        compact_flags = list(old_compact)
+        prev_tot_by_model = dict(old_prev_tot)
+        pending_compact = bool(prev.get("pending_compact", False))
+        epoch_idx = int(prev.get("epoch_idx") or 0)
         for ln in complete.splitlines():
+            if b'"PLANNER_RESPONSE"' not in ln:
+                if _is_compact_line(ln):
+                    pending_compact = True
+                continue
             parsed = _parse_planner_line(ln, tl, tl_ep)
             if parsed is None:
                 continue
@@ -528,7 +609,53 @@ def _try_append_parsed_tx(
                 if first and old_pos > 0 and ep is not None and (since_ts is None or ep >= since_ts):
                     return None
                 zf = 1 if first else 2
-            events.append([ep, model, inp, cr, out, zf])
+            if zf == 2 or pending_compact:
+                epoch_idx += 1
+            prev_tot = prev_tot_by_model.get(model, 0)
+            step_new_in = _step_new_input(inp, cr, zf, prev_tot)
+            prev_tot_by_model[model] = inp + cr
+            heavy_jump = 1 if step_new_in >= _SILENT_HEAVY_JUMP_TOKENS else 0
+            cb_flag = 1 if pending_compact else 0
+            compact_flags.append(cb_flag)
+            pending_compact = False
+            events.append([ep, model, inp, cr, out, zf, 0, epoch_idx, heavy_jump, cb_flag])
+
+        if len(events) > m_old:
+            k_run: Dict[str, int] = {}
+            for idx in range(len(events) - 1, m_old - 1, -1):
+                ev = events[idx]
+                model_i, cr_i, zf_i = ev[1], ev[3], ev[5]
+                ev[6] = k_run.get(model_i, 0)
+                if compact_flags[idx]:
+                    k_run.clear()
+                elif zf_i in (1, 2):
+                    k_run[model_i] = 0
+                elif cr_i > 0:
+                    k_run[model_i] = k_run.get(model_i, 0) + 1
+            active = {m for m, v in k_run.items() if v > 0}
+            for idx in range(m_old - 1, -1, -1):
+                if not active:
+                    break
+                ev_orig = events[idx]
+                model_i, cr_i, zf_i = ev_orig[1], ev_orig[3], ev_orig[5]
+                if model_i in active:
+                    ev_copy = list(ev_orig)
+                    ev_copy[6] = k_run.get(model_i, 0)
+                    events[idx] = ev_copy
+                    if compact_flags[idx]:
+                        k_run.clear()
+                        active.clear()
+                        break
+                    if zf_i in (1, 2):
+                        k_run[model_i] = 0
+                        active.discard(model_i)
+                    elif cr_i > 0:
+                        k_run[model_i] = k_run.get(model_i, 0) + 1
+                elif compact_flags[idx]:
+                    k_run.clear()
+                    active.clear()
+                    break
+
         return {
             "sig": list(sig_tup),
             "min_ts": c_min,
@@ -537,6 +664,10 @@ def _try_append_parsed_tx(
             "seen": seen,
             "end_off": new_end,
             "tail_chk": (old_chk + complete)[-256:],
+            "compact_flags": compact_flags,
+            "pending_compact": pending_compact,
+            "epoch_idx": epoch_idx,
+            "prev_tot_by_model": prev_tot_by_model,
         }
     return None
 
@@ -547,7 +678,7 @@ def _parse_transcript_window(
     since_ts: Optional[float],
     tl: List[Tuple[float, str]],
     tl_ep: List[float],
-) -> Tuple[float, List[List[Any]], int, Set[Tuple[str, str]], int, bytes]:
+) -> Tuple[float, List[List[Any]], int, Set[Tuple[str, str]], int, bytes, List[int], bool, int, Dict[str, int]]:
     """Parse transcript file using backward tail-seek when safe, falling back to forward scan."""
     events: List[List[Any]] = []
     seen: Set[Tuple[str, str]] = set()
@@ -602,8 +733,17 @@ def _parse_transcript_window(
         else:
             chunks.reverse()
 
+        pending_compact = False
+        epoch_idx = 0
+        prev_tot_by_model: Dict[str, int] = {}
+        compact_before: List[int] = []
+
         for lines in chunks:
             for ln in lines:
+                if b'"PLANNER_RESPONSE"' not in ln:
+                    if _is_compact_line(ln):
+                        pending_compact = True
+                    continue
                 parsed = _parse_planner_line(ln, tl, tl_ep)
                 if parsed is None:
                     continue
@@ -616,13 +756,44 @@ def _parse_transcript_window(
                     zf = 1 if first else 2
                     if pos > 0 and first and ep is not None and (since_ts is None or ep >= since_ts):
                         ambig.append((len(events), sk))
-                events.append([ep, model, inp, cr, out, zf])
+                if zf == 2 or pending_compact:
+                    epoch_idx += 1
+                prev_tot = prev_tot_by_model.get(model, 0)
+                step_new_in = _step_new_input(inp, cr, zf, prev_tot)
+                prev_tot_by_model[model] = inp + cr
+                heavy_jump = 1 if step_new_in >= _SILENT_HEAVY_JUMP_TOKENS else 0
+                cb_flag = 1 if pending_compact else 0
+                compact_before.append(cb_flag)
+                pending_compact = False
+                events.append([ep, model, inp, cr, out, zf, 0, epoch_idx, heavy_jump, cb_flag])
 
+        flipped = False
         if ambig and pos > 0:
             found = _scan_prefix_for_ambig(fh, pos, {sk for _, sk in ambig}, tl, tl_ep)
             for ev_i, sk in ambig:
                 if sk in found:
                     events[ev_i][5] = 2
+                    flipped = True
+
+        if flipped:
+            ep_cur = 0
+            for idx, ev in enumerate(events):
+                if ev[5] == 2 or compact_before[idx]:
+                    ep_cur += 1
+                ev[7] = ep_cur
+            epoch_idx = ep_cur
+
+        k_run: Dict[str, int] = {}
+        for idx in range(len(events) - 1, -1, -1):
+            ev = events[idx]
+            model_i, cr_i, zf_i = ev[1], ev[3], ev[5]
+            ev[6] = k_run.get(model_i, 0)
+            if compact_before[idx]:
+                k_run.clear()
+            elif zf_i in (1, 2):
+                k_run[model_i] = 0
+            elif cr_i > 0:
+                k_run[model_i] = k_run.get(model_i, 0) + 1
 
     if pos == 0:
         min_ts = 0.0
@@ -641,7 +812,7 @@ def _parse_transcript_window(
             if t_buf.endswith(b"\n"):
                 end_off = size
                 tail_chk = t_buf
-    return min_ts, events, pos, seen, end_off, tail_chk
+    return min_ts, events, pos, seen, end_off, tail_chk, compact_before, pending_compact, epoch_idx, prev_tot_by_model
 
 
 def _list_transcript_files(
@@ -657,7 +828,8 @@ def _list_transcript_files(
         return -1, [], 0, [], 0
     b_sig = (int(b_st.st_mtime_ns), int(b_st.st_ctime_ns), int(b_st.st_nlink), int(b_st.st_size))
     now_mono = time.monotonic()
-    mem_dir = _MEM_TX_DIR_CACHE.get(b_str)
+    with _CACHE_LOCK:
+        mem_dir = _MEM_TX_DIR_CACHE.get(b_str)
     if (
         mem_dir is not None
         and mem_dir[1] == b_sig
@@ -712,35 +884,62 @@ def _list_transcript_files(
     settled_tracked.sort(key=lambda item: item[2])
     settled_mtimes = [item[2] for item in settled_tracked]
     recent_tracked.sort(key=lambda item: item[1].st_mtime)
-    _TX_DIR_GEN += 1
-    dir_gen = _TX_DIR_GEN
-    if total_dirs == 0 or b_st.st_nlink >= 2:
-        _MEM_TX_DIR_CACHE[b_str] = (
-            time.monotonic(),
-            b_sig,
-            total_dirs,
-            recent_cutoff,
-            settled_tracked,
-            settled_mtimes,
-            recent_tracked,
-            dir_gen,
-        )
+    with _CACHE_LOCK:
+        if (
+            mem_dir is not None
+            and mem_dir[3] == recent_cutoff
+            and len(mem_dir[4]) == len(settled_tracked)
+            and all(a[0] == b[0] and a[3] == b[3] for a, b in zip(mem_dir[4], settled_tracked))
+        ):
+            dir_gen = mem_dir[7]
+        else:
+            _TX_DIR_GEN += 1
+            dir_gen = _TX_DIR_GEN
+        if total_dirs == 0 or b_st.st_nlink >= 2:
+            _MEM_TX_DIR_CACHE[b_str] = (
+                time.monotonic(),
+                b_sig,
+                total_dirs,
+                recent_cutoff,
+                settled_tracked,
+                settled_mtimes,
+                recent_tracked,
+                dir_gen,
+            )
     s_idx = bisect.bisect_left(settled_mtimes, since_ts) if since_ts is not None else 0
     return total_dirs, settled_tracked, s_idx, recent_hits, dir_gen
 
 
-def _summarize_transcript_window(
+def _recompute_k_after_until(pre_until: List[List[Any]]) -> List[int]:
+    n = len(pre_until)
+    out = [0] * n
+    k_run: Dict[str, int] = {}
+    for idx in range(n - 1, -1, -1):
+        ev = pre_until[idx]
+        m_w, cr_w, zf_w = ev[1], ev[3], ev[5]
+        cb_w = int(ev[9]) if len(ev) > 9 else 0
+        out[idx] = k_run.get(m_w, 0)
+        if cb_w == 1:
+            k_run.clear()
+        elif zf_w in (1, 2):
+            k_run[m_w] = 0
+        elif cr_w > 0:
+            k_run[m_w] = k_run.get(m_w, 0) + 1
+    return out
+
+
+def _summarize_transcript_window_ext(
     brain_dir: Path,
     *,
     since_ts: Optional[float],
     until_ts: Optional[float],
-) -> Optional[Dict[str, Any]]:
-    """Aggregate official AGY metrics over [since_ts, until_ts) directly from transcript.jsonl."""
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Aggregate official AGY metrics and Wave 8 transcript extensions over [since_ts, until_ts)."""
     total_dirs, settled_all, s_idx, recent_items, dir_gen = _list_transcript_files(brain_dir, since_ts)
     if total_dirs < 0:
-        return None
+        return None, None
     if total_dirs == 0 and s_idx >= len(settled_all) and not recent_items:
-        return None
+        return None, None
 
     cli_home = brain_dir.parent if brain_dir.name == "brain" else None
     tl, tl_ep, tl_hash = _load_account_timeline(cli_home)
@@ -748,9 +947,10 @@ def _summarize_transcript_window(
     settled_tag = (dir_gen, since_ts)
     recent_sig = tuple(sorted((p, _stat_tuple(st)) for p, st in recent_items))
     snap_key = (str(brain_dir), since_ts, until_ts, tl_hash)
-    mem_snap = _MEM_SNAP_CACHE.get(snap_key)
+    with _CACHE_LOCK:
+        mem_snap = _MEM_SNAP_CACHE.get(snap_key)
     if mem_snap is not None and mem_snap[0] == (settled_tag, recent_sig):
-        return dict(mem_snap[1])
+        return dict(mem_snap[1]), mem_snap[2]
 
     cache_path = _tx_cache_path()
     cache_entries, cache_corrupt = _load_tx_cache(cache_path, tl_hash)
@@ -768,31 +968,59 @@ def _summarize_transcript_window(
 
     def _accumulate_items(
         item_rows: List[Tuple[str, Tuple[int, int, int, int], float]],
-    ) -> Tuple[int, int, int, int, int, int, int, Dict[str, List[int]]]:
+    ) -> Tuple[
+        int,
+        int,
+        int,
+        int,
+        int,
+        int,
+        int,
+        Dict[str, List[int]],
+        Dict[str, Tuple[List[float], List[int], List[int]]],
+        List[Tuple[str, float, int]],
+        Dict[str, str],
+    ]:
         i_steps = i_cold = i_mid = i_mid_in = i_cr = i_unc = i_out = 0
         i_mb: Dict[str, List[int]] = {}
+        i_sess_steps: Dict[str, Tuple[List[float], List[int], List[int]]] = {}
+        i_heavy_jumps: List[Tuple[str, float, int]] = []
+        i_sess_canon: Dict[str, str] = {}
         for p_str, sig_tup, mtime_s in item_rows:
             sig = list(sig_tup)
             p_key = (p_str, tl_hash)
             is_hot = (now_wall - mtime_s) < 10.0
             cached = cache_entries.get(p_str)
+            with _CACHE_LOCK:
+                mem_parsed = _MEM_TX_PARSED.get(p_key)
             events: Optional[List[List[Any]]] = None
-            for cand in (cached, _MEM_TX_PARSED.get(p_key)):
+            for cand in (cached, mem_parsed):
                 if (
                     isinstance(cand, dict)
                     and cand.get("sig") == sig
-                    and isinstance(cand.get("events"), list)
+                    and isinstance((cand_events := cand.get("events")), list)
+                    and (
+                        not cand_events
+                        or (
+                            isinstance(cand_events[0], (list, tuple))
+                            and len(cand_events[0]) >= 10
+                            and isinstance(cand_events[-1], (list, tuple))
+                            and len(cand_events[-1]) >= 10
+                        )
+                    )
                 ):
                     c_min = float(cand.get("min_ts") or 0.0)
                     if c_min == 0.0 or (since_ts is not None and since_ts >= c_min):
-                        events = cand["events"]
+                        events = cand_events
                         if cand is not cached and not is_hot:
                             _stage_disk_entry(p_str, {"sig": sig, "min_ts": c_min, "events": events})
                         break
             if events is None:
-                entry = _try_append_parsed_tx(p_str, sig_tup, since_ts, tl, tl_ep, _MEM_TX_PARSED.get(p_key))
+                entry = _try_append_parsed_tx(p_str, sig_tup, since_ts, tl, tl_ep, mem_parsed)
                 if entry is None:
-                    min_ts, events, f_pos, f_seen, f_end, f_chk = _parse_transcript_window(p_str, int(sig_tup[2]), since_ts, tl, tl_ep)
+                    min_ts, events, f_pos, f_seen, f_end, f_chk, f_cf, f_pc, f_ep_idx, f_prev_tot = _parse_transcript_window(
+                        p_str, int(sig_tup[2]), since_ts, tl, tl_ep
+                    )
                     entry = {
                         "sig": sig,
                         "min_ts": min_ts,
@@ -801,18 +1029,52 @@ def _summarize_transcript_window(
                         "seen": f_seen,
                         "end_off": f_end,
                         "tail_chk": f_chk,
+                        "compact_flags": f_cf,
+                        "pending_compact": f_pc,
+                        "epoch_idx": f_ep_idx,
+                        "prev_tot_by_model": f_prev_tot,
                     }
                 else:
                     events = entry["events"]
-                if len(_MEM_TX_PARSED) >= 32768:
-                    _MEM_TX_PARSED.clear()
-                _MEM_TX_PARSED[p_key] = entry
+                with _CACHE_LOCK:
+                    if len(_MEM_TX_PARSED) >= 32768:
+                        _MEM_TX_PARSED.clear()
+                    _MEM_TX_PARSED[p_key] = entry
                 # Keep active (<10s) transcripts accurate in memory without rewriting multi-MB disk cache
                 if not is_hot:
                     _stage_disk_entry(p_str, {"sig": sig, "min_ts": entry["min_ts"], "events": events})
 
-            for ev in events:
-                ep, model, inp, cr, out, zf = ev
+            p_parts = p_str.rsplit("/", 4)
+            sess_id = p_parts[1] if len(p_parts) == 5 else Path(p_str).parents[2].name
+            s_eps: List[float] = []
+            s_ks: List[int] = []
+            s_epochs: List[int] = []
+            need_sort = False
+
+            if until_ts is not None:
+                pre_until: List[List[Any]] = []
+                past_until = False
+                for ev in events:
+                    ep_v = ev[0]
+                    if ep_v is not None:
+                        if float(ep_v) >= until_ts:
+                            past_until = True
+                            continue
+                        past_until = False
+                        pre_until.append(ev)
+                    elif not past_until:
+                        pre_until.append(ev)
+                k_win = _recompute_k_after_until(pre_until)
+                ev_seq = pre_until
+            else:
+                k_win = None
+                ev_seq = events
+
+            for ev_idx, ev in enumerate(ev_seq):
+                if len(ev) < 10:
+                    continue
+                ep, model, inp, cr, out, zf, k_cached, epoch_idx, heavy_jump = ev[:9]
+                eff_k = k_win[ev_idx] if k_win is not None else int(k_cached)
                 if has_window:
                     if ep is None:
                         continue
@@ -836,17 +1098,44 @@ def _summarize_transcript_window(
                     mb[0] += inp
                     mb[1] += cr
                     mb[2] += out
-        return i_steps, i_cold, i_mid, i_mid_in, i_cr, i_unc, i_out, i_mb
+                if ep is not None:
+                    ep_f = float(ep)
+                    if s_eps and ep_f < s_eps[-1]:
+                        need_sort = True
+                    s_eps.append(ep_f)
+                    s_ks.append(int(eff_k))
+                    s_epochs.append(int(epoch_idx))
+                    if heavy_jump:
+                        i_heavy_jumps.append((sess_id, ep_f, int(inp)))
+
+            if s_eps:
+                if need_sort:
+                    order = sorted(zip(s_eps, s_ks, s_epochs), key=lambda row: row[0])
+                    s_eps = [row[0] for row in order]
+                    s_ks = [row[1] for row in order]
+                    s_epochs = [row[2] for row in order]
+                tup = (s_eps, s_ks, s_epochs)
+                i_sess_steps[sess_id] = tup
+                sh_full = hashlib.sha256(sess_id.encode("utf-8")).hexdigest()
+                i_sess_steps.setdefault(sh_full[:16], tup)
+                i_sess_steps.setdefault(sh_full, tup)
+                i_sess_canon[sess_id] = sess_id
+                i_sess_canon.setdefault(sh_full[:16], sess_id)
+                i_sess_canon.setdefault(sh_full, sess_id)
+
+        return i_steps, i_cold, i_mid, i_mid_in, i_cr, i_unc, i_out, i_mb, i_sess_steps, i_heavy_jumps, i_sess_canon
 
     s_agg_key = (str(brain_dir), since_ts, until_ts, tl_hash, settled_tag)
-    s_agg = _MEM_SETTLED_AGG_CACHE.get(s_agg_key) if dir_gen > 0 else None
+    with _CACHE_LOCK:
+        s_agg = _MEM_SETTLED_AGG_CACHE.get(s_agg_key) if dir_gen > 0 else None
     if s_agg is None:
         s_rows = [(p_str, st_tup, mt) for p_str, _st, mt, st_tup in settled_all[s_idx:]]
         s_agg = _accumulate_items(s_rows)
         if dir_gen > 0:
-            if len(_MEM_SETTLED_AGG_CACHE) >= 32:
-                _MEM_SETTLED_AGG_CACHE.clear()
-            _MEM_SETTLED_AGG_CACHE[s_agg_key] = s_agg
+            with _CACHE_LOCK:
+                if len(_MEM_SETTLED_AGG_CACHE) >= 32:
+                    _MEM_SETTLED_AGG_CACHE.clear()
+                _MEM_SETTLED_AGG_CACHE[s_agg_key] = s_agg
 
     r_rows = [(p_str, _stat_tuple(st), st.st_mtime) for p_str, st in recent_items]
     r_agg = _accumulate_items(r_rows)
@@ -871,6 +1160,12 @@ def _summarize_transcript_window(
             mb[1] += m_cr
             mb[2] += m_out
 
+    session_steps: Dict[str, Tuple[List[float], List[int], List[int]]] = dict(s_agg[8])
+    session_steps.update(r_agg[8])
+    heavy_jumps: List[Tuple[str, float, int]] = list(s_agg[9]) + list(r_agg[9])
+    session_canonical: Dict[str, str] = dict(s_agg[10])
+    session_canonical.update(r_agg[10])
+
     total_cost = 0.0
     for model, (m_inp, m_cr, m_out) in model_buckets.items():
         price = _match_tx_pricing(model, pricing)
@@ -893,10 +1188,19 @@ def _summarize_transcript_window(
         "mid_zero_rate_pct": round((100.0 * mid_zero_steps / steps) if steps > 0 else 0.0, 2),
         "est_cost_usd": round(total_cost, 4),
     }
-    if len(_MEM_SNAP_CACHE) >= 32:
-        _MEM_SNAP_CACHE.clear()
-    _MEM_SNAP_CACHE[snap_key] = ((settled_tag, recent_sig), res)
-    return dict(res)
+    tx_ext = {
+        "session_steps": session_steps,
+        "session_canonical": session_canonical,
+        "heavy_jumps": heavy_jumps,
+        "mid_zero_input_tokens": mid_zero_input,
+        "uncached_input_tokens": uncached_input,
+        "cache_read_tokens": cache_read,
+    }
+    with _CACHE_LOCK:
+        if len(_MEM_SNAP_CACHE) >= 32:
+            _MEM_SNAP_CACHE.clear()
+        _MEM_SNAP_CACHE[snap_key] = ((settled_tag, recent_sig), res, tx_ext)
+    return dict(res), tx_ext
 
 
 def _format_official_snapshot(
@@ -981,6 +1285,79 @@ def _snapshot_from_json_file(
     return _format_official_snapshot(s, direct_saved=direct_saved, window_label=w_lbl, window_matched=matched, from_transcripts=False)
 
 
+def _load_official_agy_snapshot_with_tx(
+    usage_json_path: Optional[Path] = None,
+    *,
+    direct_saved: int = 0,
+    since_ts: Optional[float] = None,
+    until_ts: Optional[float] = None,
+    hours: Optional[float] = None,
+    today_only: bool = False,
+    days: int = 14,
+    brain_dir: Optional[Path] = None,
+    include_tx: bool = True,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Load official AGY usage stats and optional Wave 8 transcript extensions for [since_ts, until_ts)."""
+    eff_since, eff_until, w_lbl, _ = _resolve_snapshot_window(
+        since_ts=since_ts,
+        until_ts=until_ts,
+        hours=hours,
+        today_only=today_only,
+        days=days,
+    )
+    target_brain = Path(brain_dir).expanduser() if brain_dir is not None else (Path(os.path.expanduser("~")) / ".gemini" / "antigravity-cli" / "brain")
+
+    if usage_json_path is not None:
+        snap = _snapshot_from_json_file(
+            Path(usage_json_path).expanduser(),
+            direct_saved=direct_saved,
+            hours=hours,
+            today_only=today_only,
+            since_ts=since_ts,
+            until_ts=until_ts,
+            days=days,
+        )
+        tx_ext = (
+            _summarize_transcript_window_ext(target_brain, since_ts=eff_since, until_ts=eff_until)[1]
+            if (include_tx and brain_dir is not None)
+            else None
+        )
+        return snap, tx_ext
+
+    default_json = analytics.DEFAULT_USAGE_JSON_PATH.expanduser()
+    is_default_14d = hours is None and not today_only and since_ts is None and until_ts is None and int(days) == 14
+
+    if is_default_14d and brain_dir is None:
+        raw = analytics._read_json_cached(default_json)
+        if isinstance(raw, dict) and isinstance(raw.get("summary"), dict):
+            if raw.get("days_filter") == 14 and raw.get("since_ts") is None and raw.get("until_ts") is None:
+                _ga, _bd, s, _m = analytics._extract_usage_summary(raw)
+                snap = _format_official_snapshot(s, direct_saved=direct_saved, window_label="14d", window_matched=True, from_transcripts=False)
+                tx_ext = (
+                    _summarize_transcript_window_ext(target_brain, since_ts=eff_since, until_ts=eff_until)[1]
+                    if (include_tx and target_brain.is_dir())
+                    else None
+                )
+                return snap, tx_ext
+
+    tx_sum, tx_ext = _summarize_transcript_window_ext(target_brain, since_ts=eff_since, until_ts=eff_until)
+    if tx_sum is not None:
+        return _format_official_snapshot(tx_sum, direct_saved=direct_saved, window_label=w_lbl, window_matched=True, from_transcripts=True), tx_ext
+
+    if brain_dir is None:
+        snap = _snapshot_from_json_file(
+            default_json,
+            direct_saved=direct_saved,
+            hours=hours,
+            today_only=today_only,
+            since_ts=since_ts,
+            until_ts=until_ts,
+            days=days,
+        )
+        return snap, None
+    return None, None
+
+
 def _load_official_agy_snapshot(
     usage_json_path: Optional[Path] = None,
     *,
@@ -993,51 +1370,18 @@ def _load_official_agy_snapshot(
     brain_dir: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
     """Load official AGY usage stats matched to the requested window or fallback with honest mismatch labeling."""
-    if usage_json_path is not None:
-        return _snapshot_from_json_file(
-            Path(usage_json_path).expanduser(),
-            direct_saved=direct_saved,
-            hours=hours,
-            today_only=today_only,
-            since_ts=since_ts,
-            until_ts=until_ts,
-            days=days,
-        )
-
-    default_json = analytics.DEFAULT_USAGE_JSON_PATH.expanduser()
-    is_default_14d = hours is None and not today_only and since_ts is None and until_ts is None and int(days) == 14
-
-    if is_default_14d and brain_dir is None:
-        raw = analytics._read_json_cached(default_json)
-        if isinstance(raw, dict) and isinstance(raw.get("summary"), dict):
-            if raw.get("days_filter") == 14 and raw.get("since_ts") is None and raw.get("until_ts") is None:
-                _ga, _bd, s, _m = analytics._extract_usage_summary(raw)
-                return _format_official_snapshot(s, direct_saved=direct_saved, window_label="14d", window_matched=True, from_transcripts=False)
-
-    eff_since, eff_until, w_lbl, _ = _resolve_snapshot_window(
+    snap, _tx_ext = _load_official_agy_snapshot_with_tx(
+        usage_json_path,
+        direct_saved=direct_saved,
         since_ts=since_ts,
         until_ts=until_ts,
         hours=hours,
         today_only=today_only,
         days=days,
+        brain_dir=brain_dir,
+        include_tx=False,
     )
-
-    target_brain = Path(brain_dir).expanduser() if brain_dir is not None else (Path(os.path.expanduser("~")) / ".gemini" / "antigravity-cli" / "brain")
-    tx_sum = _summarize_transcript_window(target_brain, since_ts=eff_since, until_ts=eff_until)
-    if tx_sum is not None:
-        return _format_official_snapshot(tx_sum, direct_saved=direct_saved, window_label=w_lbl, window_matched=True, from_transcripts=True)
-
-    if brain_dir is None:
-        return _snapshot_from_json_file(
-            default_json,
-            direct_saved=direct_saved,
-            hours=hours,
-            today_only=today_only,
-            since_ts=since_ts,
-            until_ts=until_ts,
-            days=days,
-        )
-    return None
+    return snap
 
 
 def _safe_sidecar_status(bridge_root: Path) -> Dict[str, Any]:
@@ -1094,6 +1438,43 @@ def _in_sidecar_window(
     return (ds == today_str) if today_only else (not since_date or ds >= since_date)
 
 
+def _build_consumed_ref_maps(
+    consumed_refs: Optional[List[Dict[str, Any]]],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    by_task: Dict[str, Dict[str, Any]] = {}
+    by_sha: Dict[str, Dict[str, Any]] = {}
+    by_digest: Dict[str, Dict[str, Any]] = {}
+    if not consumed_refs:
+        return by_task, by_sha, by_digest
+    for ref in consumed_refs:
+        if not isinstance(ref, dict):
+            continue
+        for k in ("task_id", "job_id"):
+            tv = str(ref.get(k) or "").strip()
+            if tv and tv not in by_task:
+                by_task[tv] = ref
+        for tk in ref.get("task_ids") or ():
+            tv = str(tk or "").strip()
+            if tv and tv not in by_task:
+                by_task[tv] = ref
+        for k in ("file_sha", "artifact_content_sha256"):
+            sv = str(ref.get(k) or "").strip()
+            if sv and sv not in by_sha:
+                by_sha[sv] = ref
+        for sv in ref.get("file_shas") or ():
+            s_val = str(sv or "").strip()
+            if s_val and s_val not in by_sha:
+                by_sha[s_val] = ref
+        dk = str(ref.get("digest_key") or "").strip()
+        if dk and dk not in by_digest:
+            by_digest[dk] = ref
+        for dk_i in ref.get("digest_keys") or ():
+            d_val = str(dk_i or "").strip()
+            if d_val and d_val not in by_digest:
+                by_digest[d_val] = ref
+    return by_task, by_sha, by_digest
+
+
 def _summarize_sidecar_events(
     t_dir: Path,
     *,
@@ -1104,11 +1485,37 @@ def _summarize_sidecar_events(
     since_date: Optional[str],
     include_synthetic: bool,
     include_uncollected: bool,
+    consumed_refs: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Count completed/recorded sidecar events from cached offload_events.jsonl without re-scanning guard_funnel."""
-    entries: Dict[str, Tuple[str, str]] = {}
     off_path = t_dir / "offload_events.jsonl"
-    if off_path.is_file():
+    off_sig = _path_stat_tuple(off_path) if off_path.is_file() else None
+    refs_sig = (
+        len(consumed_refs),
+        str(consumed_refs[0].get("task_id") or "") if consumed_refs else "",
+        str(consumed_refs[-1].get("task_id") or "") if consumed_refs else "",
+    ) if consumed_refs else (0, "", "")
+    ckey = (
+        str(off_path),
+        off_sig,
+        since_ts,
+        until_ts,
+        today_only,
+        today_str,
+        since_date,
+        include_synthetic,
+        include_uncollected,
+        refs_sig,
+    )
+    with _CACHE_LOCK:
+        cached_sc = _MEM_SIDECAR_SUM_CACHE.get(ckey)
+        if cached_sc is not None:
+            if not consumed_refs or cached_sc.get("_refs_ref") is consumed_refs or cached_sc.get("_refs_val") == consumed_refs:
+                return copy.deepcopy(cached_sc["res"])
+
+    ref_task, ref_sha, ref_digest = _build_consumed_ref_maps(consumed_refs)
+    entries: Dict[str, List[Any]] = {}
+    if off_sig is not None:
         for idx, ev in enumerate(analytics._read_events(off_path)):
             if not _in_sidecar_window(
                 ev,
@@ -1131,20 +1538,50 @@ def _summarize_sidecar_events(
             if not (et in _SIDECAR_DONE_TYPES or include_uncollected or _safe_int(ev.get("condensed_result_tokens_est")) > 0):
                 continue
             tid = str(ev.get("task_id") or "").strip() or f"__off_{idx}"
-            prev_src, prev_ck = entries.get(tid, ("", ""))
-            entries[tid] = (src or prev_src, ck or prev_ck)
+            rec = entries.get(tid)
+            if rec is None:
+                rec = [src, ck, False, set(), set()]
+                entries[tid] = rec
+            else:
+                if not rec[0] and src:
+                    rec[0] = src
+                if not rec[1] and ck:
+                    rec[1] = ck
+            if ev.get("consumed_by_agy") is True:
+                rec[2] = True
+            for sk in ("artifact_content_sha256", "file_sha"):
+                sv = str(ev.get(sk) or "").strip()
+                if sv:
+                    rec[3].add(sv)
+            dk = str(ev.get("digest_key") or "").strip()
+            if dk:
+                rec[4].add(dk)
     by_source = {k: 0 for k in _SIDECAR_SOURCES}
     caller_kind_tasks = 0
-    for src, ck in entries.values():
+    consumed_events = 0
+    for tid, (src, ck, explicit_true, shas, dkeys) in entries.items():
         if src in by_source:
             by_source[src] += 1
         if ck == "swarm_sidecar":
             caller_kind_tasks += 1
-    return {
+        if (
+            explicit_true
+            or tid in ref_task
+            or any(sv in ref_sha for sv in shas)
+            or any(dk in ref_digest for dk in dkeys)
+        ):
+            consumed_events += 1
+    res = {
         "total_events": len(entries),
+        "consumed_events": consumed_events,
         "caller_kind_tasks": caller_kind_tasks,
         "by_source": by_source,
     }
+    with _CACHE_LOCK:
+        if len(_MEM_SIDECAR_SUM_CACHE) >= 32:
+            _MEM_SIDECAR_SUM_CACHE.clear()
+        _MEM_SIDECAR_SUM_CACHE[ckey] = {"_refs_ref": consumed_refs, "_refs_val": copy.deepcopy(consumed_refs), "res": res}
+    return copy.deepcopy(res)
 
 
 def _build_sidecar_summary(
@@ -1159,6 +1596,7 @@ def _build_sidecar_summary(
     include_synthetic: bool,
     include_uncollected: bool,
     caller_kind_offload_tasks: int,
+    consumed_refs: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     sc_status = _safe_sidecar_status(bridge_root)
     ev_sum = _summarize_sidecar_events(
@@ -1170,6 +1608,7 @@ def _build_sidecar_summary(
         since_date=since_date,
         include_synthetic=include_synthetic,
         include_uncollected=include_uncollected,
+        consumed_refs=consumed_refs,
     )
     gov = sc_status.get("governor") if isinstance(sc_status.get("governor"), dict) else {}
     paused_reason = str(gov.get("paused_reason") or "").strip()
@@ -1204,6 +1643,10 @@ def _build_sidecar_summary(
     eff_digest = state_counts["p2_digest"] if used_state_fallback else int(by_src["swarm_sidecar_digest"])
     offline_log = state_counts["p1_log_offline"]
     running = bool(sc_status.get("running", False))
+    ev_tot = int(ev_sum["total_events"])
+    ev_cons = int(ev_sum["consumed_events"])
+    hit_pct = round(100.0 * ev_cons / ev_tot, 2) if ev_tot > 0 else None
+    hit_warn = bool(ev_tot > 0 and hit_pct is not None and hit_pct < _SIDECAR_HIT_WARN_PCT)
     return {
         "running": running,
         "state": "running" if running else "stopped",
@@ -1223,7 +1666,10 @@ def _build_sidecar_summary(
         "counts_source": "state_counts" if used_state_fallback else "offload_events",
         "recent_audits_count": int(sc_status.get("recent_audits_count") or 0),
         "recent_logs_count": int(sc_status.get("recent_logs_count") or 0),
-        "events_total": int(ev_sum["total_events"]),
+        "events_total": ev_tot,
+        "consumed_events": ev_cons,
+        "hit_rate_pct": hit_pct,
+        "hit_rate_warn": hit_warn,
         "caller_kind_tasks": max(int(ev_sum["caller_kind_tasks"]), int(caller_kind_offload_tasks)),
         "by_source": by_src,
         "audit_events": eff_audit,
@@ -1231,6 +1677,564 @@ def _build_sidecar_summary(
         "offline_log_events": offline_log,
         "digest_events": eff_digest,
     }
+
+
+def _realized_share(delta: int, actual: Optional[int]) -> Tuple[Optional[float], Optional[float], bool]:
+    if actual is None:
+        return None, None, False
+    if delta == 0:
+        return 0.0, 0.0, False
+    denom_raw = actual + delta
+    if delta > 0:
+        pct = round(100.0 * delta / denom_raw, 2)
+        return pct, pct, False
+    if denom_raw > 0:
+        signed = max(-100.0, round(100.0 * delta / denom_raw, 2))
+        return 0.0, signed, False
+    denom_safe = max(actual, abs(delta))
+    return 0.0, round(100.0 * delta / denom_safe, 2), True
+
+
+def _merge_intervals(ivs: List[Tuple[float, float]]) -> Tuple[List[float], List[float]]:
+    if not ivs:
+        return [], []
+    ivs.sort()
+    m_s: List[float] = [ivs[0][0]]
+    m_e: List[float] = [ivs[0][1]]
+    for s, e in ivs[1:]:
+        if s <= m_e[-1]:
+            if e > m_e[-1]:
+                m_e[-1] = e
+        else:
+            m_s.append(s)
+            m_e.append(e)
+    return m_s, m_e
+
+
+def _has_interval_overlap(merged: Optional[Tuple[List[float], List[float]]], lo: float, hi: float) -> bool:
+    if not merged:
+        return False
+    starts, ends = merged
+    if not starts:
+        return False
+    pos = bisect.bisect_right(starts, hi) - 1
+    return pos >= 0 and ends[pos] >= lo
+
+
+def _has_point_in_range(pts: Optional[List[float]], lo: float, hi: float) -> bool:
+    if not pts:
+        return False
+    pos = bisect.bisect_left(pts, lo)
+    return pos < len(pts) and pts[pos] <= hi
+
+
+def _sess_aliases(sid: str) -> frozenset:
+    sv = (sid or "").strip()
+    if not sv or sv.startswith("__unlinked:"):
+        return frozenset()
+    with _CACHE_LOCK:
+        hit = _MEM_SESS_ALIAS_CACHE.get(sv)
+    if hit is None:
+        h = hashlib.sha256(sv.encode("utf-8")).hexdigest()
+        hit = frozenset((sv, h[:16], h))
+        with _CACHE_LOCK:
+            if len(_MEM_SESS_ALIAS_CACHE) >= 16384:
+                _MEM_SESS_ALIAS_CACHE.clear()
+            _MEM_SESS_ALIAS_CACHE[sv] = hit
+    return hit
+
+
+def _compute_wave8_metrics(
+    *,
+    candidates: List[Dict[str, Any]],
+    trigger_events_ts: List[Any],
+    adoption_events_ts: List[Any],
+    consumed_refs: List[Dict[str, Any]],
+    tx_ext: Optional[Dict[str, Any]],
+    snap: Optional[Dict[str, Any]],
+    sidecar: Dict[str, Any],
+    utilization: Dict[str, Any],
+) -> Dict[str, Any]:
+    w8_sig = (
+        bool(isinstance(snap, dict) and snap.get("window_matched", False)),
+        int(snap.get("uncached_input_tokens") or 0) if isinstance(snap, dict) else None,
+        int(snap.get("cache_read_tokens") or 0) if isinstance(snap, dict) else None,
+        int(snap.get("mid_zero_input_tokens") or 0) if (isinstance(snap, dict) and snap.get("mid_zero_input_tokens") is not None) else None,
+        sidecar.get("hit_rate_pct"),
+        bool(sidecar.get("hit_rate_warn")),
+        int(sidecar.get("consumed_events") or 0),
+        int(sidecar.get("events_total") or 0),
+        utilization.get("slot_load_pct"),
+        len(candidates),
+        len(trigger_events_ts),
+        len(adoption_events_ts),
+        len(consumed_refs),
+    )
+    with _CACHE_LOCK:
+        for m_sig, m_cand, m_tr, m_ad, m_cr, m_tx, m_res in _MEM_W8_METRICS_CACHE:
+            if (
+                m_sig == w8_sig
+                and (m_tx is tx_ext)
+                and (m_cand is candidates or m_cand == candidates)
+                and (m_tr is trigger_events_ts or m_tr == trigger_events_ts)
+                and (m_ad is adoption_events_ts or m_ad == adoption_events_ts)
+                and (m_cr is consumed_refs or m_cr == consumed_refs)
+            ):
+                return copy.deepcopy(m_res)
+
+    _aliases = _sess_aliases
+
+    ref_task, ref_sha, ref_digest = _build_consumed_ref_maps(consumed_refs)
+    session_steps: Dict[str, Tuple[List[float], List[int], List[int]]] = (tx_ext or {}).get("session_steps") or {}
+    canon_map: Dict[str, str] = dict((tx_ext or {}).get("session_canonical") or {})
+    heavy_jumps: List[Tuple[str, float, int]] = (tx_ext or {}).get("heavy_jumps") or []
+
+    # Seed cross-alias canonical map from raw session IDs before DedupKey or cluster grouping
+    for c in candidates:
+        if not isinstance(c, dict):
+            continue
+        for k_raw in ("agy_session_id", "root_session_hash"):
+            sv = str(c.get(k_raw) or "").strip()
+            if sv and not sv.startswith("__unlinked:") and sv not in canon_map:
+                for al in _aliases(sv):
+                    canon_map.setdefault(al, sv)
+    for ref in consumed_refs:
+        if not isinstance(ref, dict):
+            continue
+        sv = str(ref.get("agy_session_id") or "").strip()
+        if sv and not sv.startswith("__unlinked:") and sv not in canon_map:
+            for al in _aliases(sv):
+                canon_map.setdefault(al, sv)
+
+    def _canon_sid(sid: str) -> str:
+        sv = (sid or "").strip()
+        if not sv or sv.startswith("__unlinked:"):
+            return sv
+        return canon_map.get(sv, sv)
+
+    consumed_events_raw = 0
+    consumed_events_deduped = 0
+    dedup_dropped = 0
+    explicit_consumed = 0
+    legacy_inferred_consumed = 0
+    unlinked_session_events = 0
+    response_cache_admitted = 0
+    k_j_matched_events = 0
+    k_j_unlinked_events = 0
+    k_j_values: List[int] = []
+    s_in_realized = 0
+    delta_c_realized = 0
+
+    seen_dedup: Set[Tuple[str, str, str]] = set()
+    admitted_for_adoption: List[Tuple[str, Optional[float], str, Set[str]]] = []
+    bridge_cover_points: List[Tuple[float, float, Set[str]]] = []
+
+    for idx, c in enumerate(candidates):
+        if not isinstance(c, dict):
+            continue
+        tid = str(c.get("task_id") or "").strip() or f"__row_{idx}"
+        art_sha = str(c.get("artifact_content_sha256") or c.get("file_sha") or "").strip()
+        d_key = str(c.get("digest_key") or "").strip()
+        agy_sid = str(c.get("agy_session_id") or "").strip()
+        sh = str(c.get("session_hash") or "").strip()
+        rsh = str(c.get("root_session_hash") or "").strip()
+        did = str(c.get("decision_id") or "").strip()
+        ck = str(c.get("caller_kind") or "").strip()
+        t_ep_raw = c.get("consumed_ts_epoch") if c.get("consumed_ts_epoch") is not None else c.get("ts_epoch")
+        t_ep = float(t_ep_raw) if t_ep_raw is not None else None
+
+        consumed = c.get("consumed_by_agy") is True
+        c_src = str(c.get("consumption_source") or ("explicit" if consumed else ""))
+
+        if not consumed:
+            m_ref = (
+                ref_task.get(tid)
+                or (ref_sha.get(art_sha) if art_sha else None)
+                or (ref_digest.get(d_key) if d_key else None)
+            )
+            if m_ref is not None:
+                consumed = True
+                c_src = "guard_consumed"
+                if not agy_sid:
+                    agy_sid = str(m_ref.get("agy_session_id") or m_ref.get("session_hash") or "").strip()
+                if m_ref.get("ts_epoch") is not None:
+                    t_ep = float(m_ref["ts_epoch"])
+
+        if t_ep is not None and (consumed or ck != "swarm_sidecar"):
+            cov_sids = {_canon_sid(s) for s in (agy_sid, sh, rsh) if s}
+            bridge_cover_points.append((t_ep, t_ep, cov_sids))
+
+        if not consumed:
+            continue
+
+        consumed_events_raw += 1
+        raw_sid = _canon_sid(agy_sid) or _canon_sid(rsh) or _canon_sid(sh)
+        is_unlinked_sess = not bool(raw_sid)
+        eff_sid = raw_sid if raw_sid else f"__unlinked:{tid}"
+
+        steps_tup = None
+        for cand_sid in (eff_sid, agy_sid, rsh, sh):
+            if not cand_sid or cand_sid.startswith("__unlinked:"):
+                continue
+            steps_tup = session_steps.get(cand_sid)
+            if steps_tup is not None:
+                break
+
+        k_j = 0
+        matched_epoch = "e0"
+        k_j_matched = False
+        if steps_tup is not None and t_ep is not None:
+            eps, k_afters, epoch_ids = steps_tup
+            pos = bisect.bisect_left(eps, t_ep - 1.0)
+            if pos < len(eps) and (eps[pos] - t_ep) <= 300.0:
+                k_j = int(k_afters[pos])
+                matched_epoch = f"e{int(epoch_ids[pos])}"
+                k_j_matched = True
+
+        eff_epoch = str(c.get("cache_epoch_id") or "").strip() or matched_epoch
+        eff_sha = art_sha or f"__task:{tid}"
+        d_key_tup = (eff_sid, eff_epoch, eff_sha)
+        if d_key_tup in seen_dedup:
+            dedup_dropped += 1
+            continue
+        seen_dedup.add(d_key_tup)
+
+        consumed_events_deduped += 1
+        if is_unlinked_sess:
+            unlinked_session_events += 1
+        if c_src in ("explicit", "guard_consumed"):
+            explicit_consumed += 1
+        else:
+            legacy_inferred_consumed += 1
+        ch_l = str(c.get("channel") or "").strip().lower()
+        pool_l = str(c.get("pool") or "").strip().lower()
+        if ch_l == "response-cache" or pool_l == "response-cache":
+            response_cache_admitted += 1
+        if k_j_matched:
+            k_j_matched_events += 1
+        else:
+            k_j_unlinked_events += 1
+        k_j_values.append(k_j)
+
+        raw_in = int(c.get("raw_input_tokens_est") or 0)
+        cond_out = int(c.get("condensed_result_tokens_est") or 0)
+        delta_u = raw_in - cond_out
+        s_in_realized += delta_u
+        delta_c_realized += delta_u * k_j
+
+        cand_sids = {_canon_sid(s) for s in (eff_sid, agy_sid, sh, rsh) if s and not s.startswith("__unlinked:")}
+        admitted_for_adoption.append((eff_sid, t_ep, did, cand_sids))
+
+    window_matched = bool(isinstance(snap, dict) and snap.get("window_matched", False))
+    u_actual: Optional[int] = int(snap.get("uncached_input_tokens") or 0) if window_matched else None
+    c_actual: Optional[int] = int(snap.get("cache_read_tokens") or 0) if window_matched else None
+
+    eta_in_pct, eta_in_signed_pct, in_denom_guarded = _realized_share(s_in_realized, u_actual)
+    eta_cache_pct, eta_cache_signed_pct, cache_denom_guarded = _realized_share(delta_c_realized, c_actual)
+
+    k_len = len(k_j_values)
+    k_j_mean = round(sum(k_j_values) / k_len, 2) if k_len > 0 else 0.0
+    if k_len > 0:
+        sk_vals = sorted(k_j_values)
+        k_j_p50 = float(sk_vals[k_len // 2]) if (k_len % 2 == 1) else round(0.5 * (sk_vals[k_len // 2 - 1] + sk_vals[k_len // 2]), 2)
+    else:
+        k_j_p50 = 0.0
+
+    # Eligible offload adoption (U_bridge) with 60s episode dedup
+    sorted_tr: List[Tuple[str, float, str, str]] = []
+    for row in trigger_events_ts:
+        if not isinstance(row, (list, tuple)) or len(row) < 1 or row[0] is None:
+            continue
+        ep_v = float(row[0])
+        sk_v = _canon_sid(str(row[1] or "")) if len(row) > 1 else ""
+        did_v = str(row[2] or "").strip() if len(row) > 2 else ""
+        epk_v = str(row[3] or "").strip() if len(row) > 3 else ""
+        sorted_tr.append((sk_v, ep_v, did_v, epk_v))
+    sorted_tr.sort(key=lambda item: (item[0], item[1]))
+
+    guard_clusters: List[Dict[str, Any]] = []
+    for sk_v, ep_v, did_v, epk_v in sorted_tr:
+        if (
+            sk_v != ""
+            and guard_clusters
+            and guard_clusters[-1]["sess_key"] == sk_v
+            and (ep_v - guard_clusters[-1]["end"]) <= _EPISODE_DEDUP_WINDOW_S
+        ):
+            cl = guard_clusters[-1]
+            cl["end"] = ep_v
+            if did_v:
+                cl["dids"].add(did_v)
+            if epk_v:
+                cl["ep_ks"].add(epk_v)
+        else:
+            guard_clusters.append({
+                "sess_key": sk_v,
+                "start": ep_v,
+                "end": ep_v,
+                "dids": {did_v} if did_v else set(),
+                "ep_ks": {epk_v} if epk_v else set(),
+            })
+
+    ad_by_sid: Dict[str, List[float]] = {}
+    ad_unlinked: List[float] = []
+    ad_all: List[float] = []
+    ad_dids: Set[str] = set()
+    ad_ep_ks: Set[str] = set()
+    for row in adoption_events_ts:
+        if not isinstance(row, (list, tuple)) or len(row) < 1 or row[0] is None:
+            continue
+        ep_v = float(row[0])
+        sk_v = _canon_sid(str(row[1] or "")) if len(row) > 1 else ""
+        did_v = str(row[2] or "").strip() if len(row) > 2 else ""
+        epk_v = str(row[3] or "").strip() if len(row) > 3 else ""
+        if did_v:
+            ad_dids.add(did_v)
+        if epk_v:
+            ad_ep_ks.add(epk_v)
+        ad_all.append(ep_v)
+        als = _aliases(sk_v)
+        if als:
+            for al in als:
+                ad_by_sid.setdefault(al, []).append(ep_v)
+        else:
+            ad_unlinked.append(ep_v)
+        bridge_cover_points.append((ep_v, ep_v, {sk_v} if sk_v else set()))
+    ad_all.sort()
+    ad_unlinked.sort()
+    for pts in ad_by_sid.values():
+        pts.sort()
+
+    cand_by_did: Dict[str, List[int]] = {}
+    cand_by_sid: Dict[str, List[Tuple[float, int]]] = {}
+    cand_unlinked: List[Tuple[float, int]] = []
+    cand_all_ts: List[Tuple[float, int]] = []
+    for c_idx, (_c_sid, c_ep, c_did, c_sids) in enumerate(admitted_for_adoption):
+        if c_did:
+            cand_by_did.setdefault(c_did, []).append(c_idx)
+        if c_ep is not None:
+            cand_all_ts.append((c_ep, c_idx))
+            c_als: Set[str] = set()
+            for cs in c_sids:
+                c_als.update(_aliases(cs))
+            if c_als:
+                for al in c_als:
+                    cand_by_sid.setdefault(al, []).append((c_ep, c_idx))
+            else:
+                cand_unlinked.append((c_ep, c_idx))
+    cand_all_ts.sort()
+    cand_all_eps = [r[0] for r in cand_all_ts]
+    cand_unlinked.sort()
+    cand_unlinked_eps = [r[0] for r in cand_unlinked]
+    cand_sid_eps: Dict[str, List[float]] = {}
+    for al, rows in cand_by_sid.items():
+        rows.sort()
+        cand_sid_eps[al] = [r[0] for r in rows]
+
+    adopted_guard_episodes = 0
+    guard_bypassed_episodes = 0
+    attached_cand_idx: Set[int] = set()
+    for cl in guard_clusters:
+        is_adopted = bool((cl["dids"] & ad_dids) or (cl["ep_ks"] & ad_ep_ks))
+        lo, hi = cl["start"] - 5.0, cl["end"] + _EPISODE_DEDUP_WINDOW_S
+        cl_als = _aliases(cl["sess_key"])
+        if not is_adopted:
+            if not cl_als:
+                is_adopted = _has_point_in_range(ad_all, lo, hi)
+            else:
+                is_adopted = _has_point_in_range(ad_unlinked, lo, hi)
+                if not is_adopted:
+                    for al in cl_als:
+                        if _has_point_in_range(ad_by_sid.get(al), lo, hi):
+                            is_adopted = True
+                            break
+        for d_v in cl["dids"]:
+            for c_idx in cand_by_did.get(d_v, ()):
+                is_adopted = True
+                attached_cand_idx.add(c_idx)
+        if not cl_als:
+            p0 = bisect.bisect_left(cand_all_eps, lo)
+            while p0 < len(cand_all_eps) and cand_all_eps[p0] <= hi:
+                is_adopted = True
+                attached_cand_idx.add(cand_all_ts[p0][1])
+                p0 += 1
+        else:
+            p0 = bisect.bisect_left(cand_unlinked_eps, lo)
+            while p0 < len(cand_unlinked_eps) and cand_unlinked_eps[p0] <= hi:
+                is_adopted = True
+                attached_cand_idx.add(cand_unlinked[p0][1])
+                p0 += 1
+            for al in cl_als:
+                eps_l = cand_sid_eps.get(al)
+                if not eps_l:
+                    continue
+                rows_l = cand_by_sid[al]
+                p0 = bisect.bisect_left(eps_l, lo)
+                while p0 < len(eps_l) and eps_l[p0] <= hi:
+                    is_adopted = True
+                    attached_cand_idx.add(rows_l[p0][1])
+                    p0 += 1
+        if is_adopted:
+            adopted_guard_episodes += 1
+        else:
+            guard_bypassed_episodes += 1
+        bridge_cover_points.append((cl["start"], cl["end"], {cl["sess_key"]} if cl["sess_key"] else set()))
+
+    proactive_with_ts: List[Tuple[str, float, Set[str]]] = []
+    proactive_no_ts = 0
+    for c_idx, (c_sid, c_ep, _c_did, c_sids) in enumerate(admitted_for_adoption):
+        if c_idx in attached_cand_idx:
+            continue
+        if c_ep is None:
+            proactive_no_ts += 1
+        else:
+            proactive_with_ts.append((c_sid, c_ep, c_sids))
+    proactive_with_ts.sort(key=lambda row: (row[1], row[0]))
+
+    proactive_clusters: List[Tuple[str, float, float, Set[str]]] = []
+    for c_sid, c_ep, c_sids in proactive_with_ts:
+        c_als = _aliases(c_sid)
+        matched_idx = -1
+        for p_idx in range(len(proactive_clusters) - 1, -1, -1):
+            p_sid, _p_start, p_end, _p_sids = proactive_clusters[p_idx]
+            delta_t = c_ep - p_end
+            if delta_t > _EPISODE_DEDUP_WINDOW_S:
+                break
+            if delta_t < 0.0:
+                continue
+            if c_sid == p_sid or (c_als and bool(c_als & _aliases(p_sid))):
+                matched_idx = p_idx
+                break
+        if matched_idx >= 0:
+            p_sid, p_start, p_end, p_sids = proactive_clusters.pop(matched_idx)
+            proactive_clusters.append((p_sid, p_start, max(p_end, c_ep), p_sids | c_sids))
+        else:
+            proactive_clusters.append((c_sid, c_ep, c_ep, set(c_sids)))
+    for _p_sid, p_start, p_end, p_sids in proactive_clusters:
+        bridge_cover_points.append((p_start, p_end, p_sids))
+
+    adopted_episodes = adopted_guard_episodes + len(proactive_clusters) + proactive_no_ts
+
+    # Index cover intervals by session alias for O(log K) silent_heavy_bypass lookup
+    cov_by_sid_raw: Dict[str, List[Tuple[float, float]]] = {}
+    cov_unlinked_raw: List[Tuple[float, float]] = []
+    cov_all_raw: List[Tuple[float, float]] = []
+    for cov_start, cov_end, cov_sids in bridge_cover_points:
+        iv = (cov_start, cov_end)
+        cov_all_raw.append(iv)
+        c_als_all: Set[str] = set()
+        for cs in cov_sids:
+            c_als_all.update(_aliases(cs))
+        if c_als_all:
+            for al in c_als_all:
+                cov_by_sid_raw.setdefault(al, []).append(iv)
+        else:
+            cov_unlinked_raw.append(iv)
+    cov_all_merged = _merge_intervals(cov_all_raw)
+    cov_unlinked_merged = _merge_intervals(cov_unlinked_raw)
+    cov_sid_merged = {al: _merge_intervals(ivs) for al, ivs in cov_by_sid_raw.items()}
+
+    # Cluster heavy_jumps by (session_id, 60s) and filter covered clusters
+    sorted_hj = sorted(((str(s), float(ep)) for s, ep, _tok in heavy_jumps), key=lambda row: (row[0], row[1]))
+    hj_clusters: List[Tuple[str, float, float]] = []
+    for h_sid, h_ep in sorted_hj:
+        if hj_clusters and hj_clusters[-1][0] == h_sid and (h_ep - hj_clusters[-1][2]) <= _EPISODE_DEDUP_WINDOW_S:
+            prev_sid, prev_start, _prev_end = hj_clusters[-1]
+            hj_clusters[-1] = (prev_sid, prev_start, h_ep)
+        else:
+            hj_clusters.append((h_sid, h_ep, h_ep))
+
+    silent_heavy_bypass_episodes = 0
+    for h_sid, h_start, h_end in hj_clusters:
+        h_lo, h_hi = h_start - 60.0, h_end + 15.0
+        h_als = _aliases(h_sid)
+        if not h_als:
+            covered = _has_interval_overlap(cov_all_merged, h_lo, h_hi)
+        else:
+            covered = _has_interval_overlap(cov_unlinked_merged, h_lo, h_hi)
+            if not covered:
+                for al in h_als:
+                    if _has_interval_overlap(cov_sid_merged.get(al), h_lo, h_hi):
+                        covered = True
+                        break
+        if not covered:
+            silent_heavy_bypass_episodes += 1
+
+    bypassed_episodes_total = guard_bypassed_episodes + silent_heavy_bypass_episodes
+    tot_episodes = adopted_episodes + bypassed_episodes_total
+    u_bridge_pct = round(100.0 * adopted_episodes / tot_episodes, 2) if tot_episodes > 0 else None
+
+    if window_matched and u_actual is not None and isinstance(snap, dict) and snap.get("mid_zero_input_tokens") is not None:
+        mid_zero_toks = int(snap["mid_zero_input_tokens"])
+        mid_zero_share: Optional[float] = round(100.0 * mid_zero_toks / u_actual, 2) if u_actual > 0 else 0.0
+    else:
+        mid_zero_share = None
+
+    res_w8 = {
+        "schema_version": "1.0",
+        "window_matched": window_matched,
+        "admission": {
+            "consumed_events_raw": consumed_events_raw,
+            "consumed_events_deduped": consumed_events_deduped,
+            "dedup_dropped": dedup_dropped,
+            "explicit_consumed": explicit_consumed,
+            "legacy_inferred_consumed": legacy_inferred_consumed,
+            "unlinked_session_events": unlinked_session_events,
+            "response_cache_admitted": response_cache_admitted,
+        },
+        "input_saved": {
+            "s_in_realized_tokens": s_in_realized,
+            "u_actual_tokens": u_actual,
+            "u_includes_mid_zero": True,
+            "eta_in_pct": eta_in_pct,
+            "eta_in_signed_pct": eta_in_signed_pct,
+            "denom_guarded": in_denom_guarded,
+        },
+        "cache_retention": {
+            "delta_c_realized_tokens": delta_c_realized,
+            "c_actual_tokens": c_actual,
+            "eta_cache_pct": eta_cache_pct,
+            "eta_cache_signed_pct": eta_cache_signed_pct,
+            "denom_guarded": cache_denom_guarded,
+            "k_j_matched_events": k_j_matched_events,
+            "k_j_unlinked_events": k_j_unlinked_events,
+            "k_j_mean": k_j_mean,
+            "k_j_p50": k_j_p50,
+        },
+        "offload_adoption": {
+            "u_bridge_pct": u_bridge_pct,
+            "adopted_episodes": adopted_episodes,
+            "bypassed_episodes_total": bypassed_episodes_total,
+            "guard_bypassed_episodes": guard_bypassed_episodes,
+            "silent_heavy_bypass_episodes": silent_heavy_bypass_episodes,
+            "dedup_window_s": _EPISODE_DEDUP_WINDOW_S,
+            "silent_heavy_threshold_tokens": _SILENT_HEAVY_JUMP_TOKENS,
+        },
+        "diagnostics": {
+            "mid_zero_share_of_uncached_pct": mid_zero_share,
+            "sidecar_hit_rate_pct": sidecar.get("hit_rate_pct"),
+            "sidecar_hit_rate_warn": bool(sidecar.get("hit_rate_warn")),
+            "sidecar_consumed": int(sidecar.get("consumed_events") or 0),
+            "sidecar_total": int(sidecar.get("events_total") or 0),
+            "slot_load_pct": utilization.get("slot_load_pct"),
+        },
+    }
+    with _CACHE_LOCK:
+        if len(_MEM_W8_METRICS_CACHE) >= 8:
+            _MEM_W8_METRICS_CACHE.pop(0)
+        _MEM_W8_METRICS_CACHE.append((
+            w8_sig,
+            copy.deepcopy(candidates),
+            copy.deepcopy(trigger_events_ts),
+            copy.deepcopy(adoption_events_ts),
+            copy.deepcopy(consumed_refs),
+            tx_ext,
+            res_w8,
+        ))
+    return copy.deepcopy(res_w8)
+
+
+def _fmt_pct_or_na(val: Any) -> str:
+    return f"{float(val):.2f}%" if val is not None else "N/A"
 
 
 def build_usage_report(
@@ -1281,10 +2285,13 @@ def build_usage_report(
     heavy_t, heavy_lat_s = int(pc.get("web_heavy_tasks") or 0), float(pc.get("web_heavy_latency_s") or 0.0)
     fast_t, fast_lat_s = int(pc.get("web_fast_tasks") or 0), float(pc.get("web_fast_latency_s") or 0.0)
     loc_lat_s = float(pc.get("local_llm_latency_s") or 0.0)
+    web_slot_pct = round(100.0 * web_t / max(1e-6, web_cap), 3)
+    loc_slot_pct = round(100.0 * loc_t / max(1e-6, loc_cap), 3)
     utilization = {
         "window_hours": round(win_h, 3), "window_seconds": round(win_s, 3), "accounts": accts,
         "web_total_slots": total_slots, "web_heavy_slots": heavy_slots, "web_fast_slots": fast_slots,
-        "web_gemini_tasks": web_t, "web_pool_capacity_tasks": round(web_cap, 1), "web_pool_utilization_pct": round(100.0 * web_t / max(1e-6, web_cap), 3),
+        "web_gemini_tasks": web_t, "web_pool_capacity_tasks": round(web_cap, 1), "web_pool_utilization_pct": web_slot_pct,
+        "slot_load_pct": web_slot_pct,
         "web_gemini_latency_s": round(web_lat_s, 3),
         "web_wall_clock_occupancy_1tab_pct": round(100.0 * web_lat_s / win_s, 3),
         "web_wall_clock_occupancy_total_tabs_pct": round(100.0 * web_lat_s / (win_s * total_slots), 3),
@@ -1292,7 +2299,8 @@ def build_usage_report(
         "web_heavy_occupancy_pct": round(100.0 * heavy_lat_s / (win_s * heavy_slots), 3),
         "web_fast_tasks": fast_t, "web_fast_latency_s": round(fast_lat_s, 3),
         "web_fast_occupancy_pct": round(100.0 * fast_lat_s / (win_s * fast_slots), 3) if fast_slots > 0 else 0.0,
-        "local4b_tasks": loc_t, "local4b_capacity_tasks": round(loc_cap, 1), "local4b_utilization_pct": round(100.0 * loc_t / max(1e-6, loc_cap), 3),
+        "local4b_tasks": loc_t, "local4b_capacity_tasks": round(loc_cap, 1), "local4b_utilization_pct": loc_slot_pct,
+        "local4b_slot_load_pct": loc_slot_pct,
         "local4b_latency_s": round(loc_lat_s, 3),
         "local4b_wall_clock_occupancy_pct": round(100.0 * loc_lat_s / win_s, 3),
         "bridge_error_rate_pct": float(auto_trig.get("bridge_error_rate_pct") or 0.0),
@@ -1304,34 +2312,54 @@ def build_usage_report(
         "b8_stale_reset": int(sw_a.get("b8_stale_reset") or 0), "worker_cli_offloads": int((grps["by_caller_kind"].get("swarm_worker") or {}).get("tasks") or 0),
         "direct_web_saved_tokens": int(sav.get("direct_web_saved_tokens") or 0), "digest_reuse_saved_tokens": int(sav.get("digest_reuse_saved_tokens") or 0),
     }
+    snap, tx_ext = _load_official_agy_snapshot_with_tx(
+        usage_json_path,
+        direct_saved=int(sav["direct_tokens_saved_est"]),
+        since_ts=since_ts,
+        until_ts=until_ts,
+        hours=hrs,
+        today_only=bool(today_only),
+        days=int(days),
+        brain_dir=brain_dir,
+        include_tx=True,
+    )
+    candidates = off.get("realized_candidates") or []
+    tr_ts = auto_trig.get("trigger_events_ts") or []
+    ad_ts = auto_trig.get("adoption_events_ts") or []
+    cons_refs = auto_trig.get("consumed_refs") or []
+    sidecar = _build_sidecar_summary(
+        bridge_root,
+        t_dir,
+        since_ts=since_ts,
+        until_ts=until_ts,
+        today_only=today_only,
+        today_str=today_str,
+        since_date=since_date,
+        include_synthetic=include_synthetic,
+        include_uncollected=include_uncollected,
+        caller_kind_offload_tasks=int((grps["by_caller_kind"].get("swarm_sidecar") or {}).get("tasks") or 0),
+        consumed_refs=cons_refs,
+    )
+    wave8_metrics = _compute_wave8_metrics(
+        candidates=candidates,
+        trigger_events_ts=tr_ts,
+        adoption_events_ts=ad_ts,
+        consumed_refs=cons_refs,
+        tx_ext=tx_ext,
+        snap=snap,
+        sidecar=sidecar,
+        utilization=utilization,
+    )
+    _strip_trig = ("triggers_by_day", "followed_by_day", "trigger_events_ts", "adoption_events_ts", "consumed_refs")
     return {
         "status": "OK", "command": "usage", "telemetry_dir": str(t_dir),
         "window": {"days": 1 if today_only else int(days), "hours": hrs, "today_only": bool(today_only), "since_date": since_date, "until_date": until_date, "since_iso": since_iso, "until_iso": until_iso, "include_synthetic": bool(include_synthetic), "synthetic_events_excluded": off["synth_excl"]},
         "invocations": off["invocations"], "bridge_tokens": off["bridge_tokens"], "pools_and_compression": pc,
-        "agy_savings": sav, "official_agy_snapshot": _load_official_agy_snapshot(
-            usage_json_path,
-            direct_saved=int(sav["direct_tokens_saved_est"]),
-            since_ts=since_ts,
-            until_ts=until_ts,
-            hours=hrs,
-            today_only=bool(today_only),
-            days=int(days),
-            brain_dir=brain_dir,
-        ),
-        "latency": off["latency"], "auto_triggers": {k: v for k, v in auto_trig.items() if k not in ("triggers_by_day", "followed_by_day")},
+        "agy_savings": sav, "official_agy_snapshot": snap,
+        "latency": off["latency"], "auto_triggers": {k: v for k, v in auto_trig.items() if k not in _strip_trig},
         "utilization": utilization,
-        "sidecar": _build_sidecar_summary(
-            bridge_root,
-            t_dir,
-            since_ts=since_ts,
-            until_ts=until_ts,
-            today_only=today_only,
-            today_str=today_str,
-            since_date=since_date,
-            include_synthetic=include_synthetic,
-            include_uncollected=include_uncollected,
-            caller_kind_offload_tasks=int((grps["by_caller_kind"].get("swarm_sidecar") or {}).get("tasks") or 0),
-        ),
+        "sidecar": sidecar,
+        "wave8_metrics": wave8_metrics,
         "by_scenario": _ug(grps["by_scenario"]), "by_channel": _ug(grps["by_channel"]), "by_model": _ug(grps["by_web_model"]),
         "by_task_type": _ug(grps["by_task_type"]), "by_caller_kind": _ug(grps["by_caller_kind"]),
         "by_day": [by_day_map[k] for k in sorted(by_day_map)],
@@ -1346,8 +2374,22 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
     _ft = _fmt_tokens
     reuse_tok, web_dir = int(sav.get("digest_reuse_saved_tokens") or 0), int(sav.get("direct_web_saved_tokens") if sav.get("direct_web_saved_tokens") is not None else sav["direct_tokens_saved_est"])
     reuse_sfx = f" | web-direct {_ft(web_dir)}, digest-reuse {_ft(reuse_tok)}" if reuse_tok > 0 else ""
+    w8 = report.get("wave8_metrics") if isinstance(report.get("wave8_metrics"), dict) else {}
+    w8_in = w8.get("input_saved") if isinstance(w8.get("input_saved"), dict) else {}
+    w8_cr = w8.get("cache_retention") if isinstance(w8.get("cache_retention"), dict) else {}
+    w8_oa = w8.get("offload_adoption") if isinstance(w8.get("offload_adoption"), dict) else {}
+    w8_dg = w8.get("diagnostics") if isinstance(w8.get("diagnostics"), dict) else {}
+    u_tok_str = _ft(w8_in.get("u_actual_tokens")) if w8_in.get("u_actual_tokens") is not None else "N/A"
+    c_tok_str = _ft(w8_cr.get("c_actual_tokens")) if w8_cr.get("c_actual_tokens") is not None else "N/A"
+    oa_ad = int(w8_oa.get("adopted_episodes") or 0)
+    oa_tot = oa_ad + int(w8_oa.get("bypassed_episodes_total") or 0)
+    sc_warn_sfx = " [WARN <15%]" if w8_dg.get("sidecar_hit_rate_warn") else ""
     lines = [
-        f"AGY <-> Gemini Bridge Usage ({scope} | {syn_lbl})", "=" * 74, "1. Invocations & Latency",
+        f"AGY <-> Gemini Bridge Usage ({scope} | {syn_lbl})", "=" * 74,
+        f"Realized Savings: eta_in={_fmt_pct_or_na(w8_in.get('eta_in_pct'))} (S_in={_fmt_signed_tokens(w8_in.get('s_in_realized_tokens', 0))}, U={u_tok_str}) | eta_cache={_fmt_pct_or_na(w8_cr.get('eta_cache_pct'))} (dC={_fmt_signed_tokens(w8_cr.get('delta_c_realized_tokens', 0))}, C={c_tok_str})",
+        f"Bridge Adoption : U_bridge={_fmt_pct_or_na(w8_oa.get('u_bridge_pct'))} ({oa_ad}/{oa_tot}; guard_bypass={int(w8_oa.get('guard_bypassed_episodes') or 0)}, silent_heavy={int(w8_oa.get('silent_heavy_bypass_episodes') or 0)})",
+        f"Diagnostics     : mid_zero/U={_fmt_pct_or_na(w8_dg.get('mid_zero_share_of_uncached_pct'))} | sidecar_hit={_fmt_pct_or_na(w8_dg.get('sidecar_hit_rate_pct'))} ({int(w8_dg.get('sidecar_consumed') or 0)}/{int(w8_dg.get('sidecar_total') or 0)}){sc_warn_sfx} | slot_load={_fmt_pct_or_na(w8_dg.get('slot_load_pct'))}",
+        "1. Invocations & Latency",
         f"   Completed Tasks : {_fmt_int(inv['completed_tasks'])}  (raw events: {_fmt_int(inv['total_raw_events'])}, fast-run: {_fmt_int(inv['fast_run_count'])}, warm hits: {_fmt_int(inv['warm_pool_hits'])}, handoffs: {_fmt_int(inv['handoff_count'])})",
         f"   Latency (s)     : avg={lat['avg_s']}s  p50={lat['p50_s']}s  p95={lat['p95_s']}s  (n={lat['samples']})", "",
         "2. Bridge Token Consumption vs. AGY Offload Proxy (Pure Tokens)",
@@ -1379,7 +2421,7 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
     if (ut := report.get("utilization")):
         lines.extend([
             "", "3d. Utilization & Swarm Adoption",
-            f"   Pool Utilization: Web Gemini {float(ut.get('web_pool_utilization_pct') or 0.0):.3f}% ({ut.get('web_gemini_tasks', 0)}/{ut.get('web_pool_capacity_tasks', 0)} tasks, accounts={ut.get('accounts', 1)}, window={ut.get('window_hours', 0)}h) | Local :11435 {float(ut.get('local4b_utilization_pct') or 0.0):.3f}% ({ut.get('local4b_tasks', 0)}/{ut.get('local4b_capacity_tasks', 0)} tasks) | err_rate={float(ut.get('bridge_error_rate_pct') or 0.0):.2f}%",
+            f"   Slot Load       : Web Gemini {float(ut.get('web_pool_utilization_pct') or 0.0):.3f}% ({ut.get('web_gemini_tasks', 0)}/{ut.get('web_pool_capacity_tasks', 0)} tasks, accounts={ut.get('accounts', 1)}, window={ut.get('window_hours', 0)}h) | Local :11435 {float(ut.get('local4b_utilization_pct') or 0.0):.3f}% ({ut.get('local4b_tasks', 0)}/{ut.get('local4b_capacity_tasks', 0)} tasks) | err_rate={float(ut.get('bridge_error_rate_pct') or 0.0):.2f}%",
             f"   Wall-Clock Occ. : Web 1-tab={float(ut.get('web_wall_clock_occupancy_1tab_pct') or 0.0):.3f}%, total-tabs={float(ut.get('web_wall_clock_occupancy_total_tabs_pct') or 0.0):.3f}% ({float(ut.get('web_gemini_latency_s') or 0.0):.1f}s / {int(ut.get('web_total_slots') or 1)} slots) | Local :11435={float(ut.get('local4b_wall_clock_occupancy_pct') or 0.0):.3f}% ({float(ut.get('local4b_latency_s') or 0.0):.1f}s)",
             f"   Lane Occupancy  : Heavy-Lane={float(ut.get('web_heavy_occupancy_pct') or 0.0):.3f}% ({ut.get('web_heavy_tasks', 0)} tasks, {float(ut.get('web_heavy_latency_s') or 0.0):.1f}s/{ut.get('web_heavy_slots', 0)} slots) | Fast-Lane={float(ut.get('web_fast_occupancy_pct') or 0.0):.3f}% ({ut.get('web_fast_tasks', 0)} tasks, {float(ut.get('web_fast_latency_s') or 0.0):.1f}s/{ut.get('web_fast_slots', 0)} slots)",
             f"   Swarm Adoption  : S1={ut.get('swarm_s1_injected', 0)} | M1 redir={ut.get('m1_readonly_redirected', 0)} failopen={ut.get('m1_failopen_retry', 0)} | M2 inlined={ut.get('m2_digest_inlined', 0)} (tier0={ut.get('m2_digest_inlined_tier0_map', 0)}, cached={ut.get('m2_digest_inlined_cached', 0)}) predisp={ut.get('m2_digest_predispatched', 0)} | M3 subagent_deny={ut.get('m3_subagent_denied', 0)} | B8 reset={ut.get('b8_stale_reset', 0)} | worker_cli={ut.get('worker_cli_offloads', 0)}",

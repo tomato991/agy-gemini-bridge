@@ -306,6 +306,8 @@ def test_p1_preemption_pacing_and_zero_cold_storm(tmp_path: Path, monkeypatch: p
     hot_repo = tmp_path / "hot_repo"
     _make_git_repo(hot_repo, files={"big_module.py": "\n".join(f"def fn_{i}():\n    return {i}" for i in range(140)) + "\n"})
     hot_file = hot_repo / "big_module.py"
+    old_ts = time.time() - 120.0
+    os.utime(hot_file, (old_ts, old_ts))
     tx = brain_dir / "worker-p1p2" / ".system_generated" / "logs" / "transcript.jsonl"
     tx.parent.mkdir(parents=True)
     tx.write_text(
@@ -568,6 +570,8 @@ def test_producer3_digest_harvest_compatible_with_guard_cache(tmp_path: Path, mo
     big_content = "\n".join(f"def helper_{i}(x):\n    return x + {i}" for i in range(140)) + "\n"
     _make_git_repo(repo, files={"pkg/big.py": big_content})
     big_path = repo / "pkg/big.py"
+    old_ts = time.time() - 120.0
+    os.utime(big_path, (old_ts, old_ts))
     big_sha = hashlib.sha256(big_path.read_bytes()).hexdigest()
 
     tx = brain_dir / "worker-digest" / ".system_generated" / "logs" / "transcript.jsonl"

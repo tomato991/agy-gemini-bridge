@@ -121,8 +121,11 @@ def _setup_isolated_env(
         usage_report._MEM_TL_CACHE,
         usage_report._MEM_PRICE_CACHE,
         usage_report._MEM_SNAP_CACHE,
+        usage_report._MEM_SESS_ALIAS_CACHE,
+        usage_report._MEM_SIDECAR_SUM_CACHE,
     ):
         cache_dict.clear()
+    usage_report._MEM_W8_METRICS_CACHE.clear()
     return {"home": home, "bridge_root": broot, "telemetry": tdir, "guard_cfg": cfg_path}
 
 
@@ -738,7 +741,7 @@ def test_part_c_wall_clock_occupancy_lane_split_and_cache_exclusion(
     assert ut["local4b_wall_clock_occupancy_pct"] == 25.0
 
     rendered = usage_report.render_usage_terminal(rep)
-    assert "Pool Utilization:" in rendered
+    assert "Slot Load       :" in rendered
     assert "Wall-Clock Occ." in rendered
     assert "1-tab=" in rendered and "total-tabs=" in rendered
     assert "Heavy-Lane=" in rendered and "Fast-Lane=" in rendered

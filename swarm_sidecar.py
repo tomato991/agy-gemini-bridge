@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -72,6 +73,39 @@ HOT_FILE_MAX_BYTES = 2097152
 ARCHIVE_MAX_ENTRIES = 60
 QUEUE_MAX_ENTRIES = 32
 QUEUE_TTL_S = 1800.0
+DIGEST_FILE_COOLDOWN_S = 1800.0
+DIGEST_HASH_DEBOUNCE_S = 60.0
+DIGEST_HISTORY_MAX_ENTRIES = 256
+SKIP_DYNAMIC_STATE_FILES = frozenset({
+    "active_sessions.json",
+    "state.json",
+    "guard_funnel.jsonl",
+    "offload_events.jsonl",
+    "transcript.jsonl",
+    "local_llm_health.json",
+    "active_epoch.json",
+    "m2_inflight.json",
+    "sidecar.pid",
+    "latest_report.json",
+    "latest_report.md",
+    "circuit_breaker.json",
+    "browser_slots.json",
+    "official_transcript_cache.v1.json",
+})
+SKIP_DYNAMIC_STATE_SEGS = (
+    "/.gemini/",
+    "/antigravity-cli/",
+    "/.gemini/antigravity-cli/brain/",
+    "/.system_generated/",
+    "/00_STATE/",
+    "/02_OUTBOX/",
+    "/03_ARCHIVE/",
+    "/04_SNAPSHOTS/",
+    "/.cache/",
+    "/agy-gemini-bridge/telemetry/",
+    "/bridge_work/telemetry/",
+    "/.local/state/",
+)
 
 SIDECAR_SOURCES = frozenset({"swarm_sidecar_audit", "swarm_sidecar_log", "swarm_sidecar_digest"})
 _CODE_EXTS = frozenset(
@@ -160,6 +194,7 @@ def _default_state() -> Dict[str, Any]:
         "log_hashes": {},
         "web_log_conv_ts": {},
         "hot_reads": {},
+        "digest_history": {},
         "active_jobs": {},
         "queue": [],
     }
@@ -179,7 +214,7 @@ def _normalize_state(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     if isinstance(raw_counts, Mapping):
         for ck in ("p1_audit", "p1_log", "p1_log_offline", "p2_digest", "skipped"):
             st["counts"][ck] = max(0, int(raw_counts.get(ck) or 0))
-    for dk in ("transcript_offsets", "worktree_hashes", "log_hashes", "web_log_conv_ts", "hot_reads", "active_jobs"):
+    for dk in ("transcript_offsets", "worktree_hashes", "log_hashes", "web_log_conv_ts", "hot_reads", "digest_history", "active_jobs"):
         if isinstance(raw.get(dk), Mapping):
             st[dk] = dict(raw[dk])
     if isinstance(raw.get("queue"), list):
@@ -583,6 +618,7 @@ def _harvest_active_jobs(
         if src == "swarm_sidecar_audit" or meta.get("kind") == "audit":
             wt = str(meta.get("worktree") or job.get("project") or "")
             dsha = str(meta.get("diff_sha") or hashlib.sha256(jid.encode("utf-8")).hexdigest())
+            task_id = str(job.get("task_id") or meta.get("task_id") or "")
             slug = _safe_slug(Path(wt).name if wt else "repo", "repo")
             rec_id = f"{slug}_{dsha[:12]}"
             harvested["audits"].append(rec_id)
@@ -594,9 +630,11 @@ def _harvest_active_jobs(
                     {
                         "id": rec_id,
                         "job_id": jid,
+                        "task_id": task_id,
                         "worktree": wt,
                         "git_common_dir": str(meta.get("git_common_dir") or ""),
                         "diff_sha": dsha,
+                        "artifact_content_sha256": dsha,
                         "result_path": rpath,
                         "summary": summary,
                         "created_at": _utc_now_iso(),
@@ -610,6 +648,7 @@ def _harvest_active_jobs(
         elif src == "swarm_sidecar_log" or meta.get("kind") == "log":
             conv_id = str(meta.get("conv_id") or "")
             osha = str(meta.get("output_sha") or hashlib.sha256(jid.encode("utf-8")).hexdigest())
+            task_id = str(job.get("task_id") or meta.get("task_id") or "")
             slug = _safe_slug(conv_id[:16] if conv_id else "worker", "worker", 16)
             rec_id = f"{slug}_{osha[:12]}"
             harvested["logs"].append(rec_id)
@@ -621,8 +660,10 @@ def _harvest_active_jobs(
                     {
                         "id": rec_id,
                         "job_id": jid,
+                        "task_id": task_id,
                         "conv_id": conv_id,
                         "output_sha": osha,
+                        "artifact_content_sha256": osha,
                         "result_path": rpath,
                         "summary": summary,
                         "created_at": _utc_now_iso(),
@@ -636,6 +677,7 @@ def _harvest_active_jobs(
         elif src == "swarm_sidecar_digest" or meta.get("kind") == "digest":
             rel_path = str(meta.get("rel_path") or "")
             file_sha = str(meta.get("file_sha256") or "")
+            task_id = str(job.get("task_id") or meta.get("task_id") or "")
             root_cid = str(meta.get("root_cid") or "swarm_sidecar")
             harvested["digests"].append(rel_path or jid)
             if not dry_run and rel_path and file_sha:
@@ -656,19 +698,33 @@ def _harvest_active_jobs(
                                     "tier": "tier2_web",
                                     "channel": str(job.get("channel") or "web-gemini"),
                                     "source": "swarm_sidecar_digest",
+                                    "task_id": task_id,
                                     "files": [rel_path],
+                                    "file_sha256": file_sha,
+                                    "artifact_content_sha256": file_sha,
                                     "file_hashes": {rel_path: file_sha},
                                     "schema_ver": "v1",
                                 },
                                 root=b_root,
                             )
                     if pr.read_file_digest(dkey, root=b_root) is not None:
+                        idx_kwargs: Dict[str, Any] = {
+                            "root": b_root,
+                            "file_hashes": {rel_path: file_sha},
+                        }
+                        if _fn_accepts_kwarg(pr.update_swarm_digest_index, "meta"):
+                            idx_kwargs["meta"] = {
+                                "task_id": task_id,
+                                "file_sha256": file_sha,
+                                "artifact_content_sha256": file_sha,
+                            }
+                        elif _fn_accepts_kwarg(pr.update_swarm_digest_index, "task_id"):
+                            idx_kwargs["task_id"] = task_id
                         pr.update_swarm_digest_index(
                             root_cid,
                             [rel_path],
                             dp_rel,
-                            root=b_root,
-                            file_hashes={rel_path: file_sha},
+                            **idx_kwargs,
                         )
     return harvested
 
@@ -882,6 +938,55 @@ def _is_secret_rel_path(rel_path: str) -> bool:
             if san.is_excluded_rel_path(norm)[0]:
                 return True
     return bool(_SECRET_BASENAME_RE.search(os.path.basename(norm)))
+
+
+def _fn_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    with contextlib.suppress(TypeError, ValueError):
+        sig = inspect.signature(fn)
+        if kwarg in sig.parameters:
+            return True
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    return False
+
+
+def _is_dynamic_state_path(path_str: str) -> bool:
+    norm = str(path_str or "").replace("\\", "/").strip()
+    if not norm:
+        return True
+    base = os.path.basename(norm).lower()
+    if base in SKIP_DYNAMIC_STATE_FILES or base.endswith((".jsonl", ".log", ".lock")):
+        return True
+    padded = "/" + norm.lstrip("/")
+    return any(seg in padded for seg in SKIP_DYNAMIC_STATE_SEGS)
+
+
+def _bound_digest_history(dhist: Dict[str, Any], max_entries: int = DIGEST_HISTORY_MAX_ENTRIES) -> None:
+    if len(dhist) <= max_entries:
+        return
+    ranked = sorted(
+        dhist.items(),
+        key=lambda kv: max(
+            float(_opt_float(kv[1].get("last_dispatched_at")) or 0.0) if isinstance(kv[1], Mapping) else 0.0,
+            float(_opt_float(kv[1].get("first_seen_at")) or 0.0) if isinstance(kv[1], Mapping) else 0.0,
+        ),
+    )
+    for old_k, _ in ranked[: len(dhist) - max_entries]:
+        dhist.pop(old_k, None)
+
+
+def _prune_hot_reads(hot_reads: Mapping[str, Any], eff_now: float) -> Dict[str, Any]:
+    max_age_s = RECENT_SESSION_MAX_AGE_S * 4.0
+    out: Dict[str, Any] = {}
+    for raw_k, raw_v in hot_reads.items():
+        key = str(raw_k or "").strip()
+        if not key or _is_dynamic_state_path(key):
+            continue
+        ent = dict(raw_v) if isinstance(raw_v, Mapping) else {"count": _opt_int(raw_v) or 0}
+        lsa = _opt_float(ent.get("last_seen_at"))
+        if lsa is not None and (eff_now - lsa) > max_age_s:
+            continue
+        out[key] = ent
+    return out
 
 
 def _rank_diff_file(rel_path: str) -> Tuple[int, str]:
@@ -1175,9 +1280,13 @@ def _scan_transcripts(
     gov: Optional[Mapping[str, Any]] = None,
     offline_out: Optional[List[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    hot_reads = state.get("hot_reads") if isinstance(state.get("hot_reads"), dict) else {}
+    new_hot_reads = _prune_hot_reads(hot_reads, eff_now)
     bdir = _brain_dir()
     if not bdir.is_dir():
-        return [], {}
+        if not dry_run:
+            state["hot_reads"] = new_hot_reads
+        return [], new_hot_reads
     cands: List[Tuple[float, str, Path, os.stat_result]] = []
     with contextlib.suppress(OSError), os.scandir(bdir) as it:
         for ent in it:
@@ -1193,11 +1302,9 @@ def _scan_transcripts(
 
     offsets = state.get("transcript_offsets") if isinstance(state.get("transcript_offsets"), dict) else {}
     log_hashes = state.get("log_hashes") if isinstance(state.get("log_hashes"), dict) else {}
-    hot_reads = state.get("hot_reads") if isinstance(state.get("hot_reads"), dict) else {}
     san = _try_mod("sanitizer")
 
     new_offsets: Dict[str, Any] = dict(offsets)
-    new_hot_reads: Dict[str, Any] = {k: dict(v) if isinstance(v, Mapping) else {"count": int(v or 0)} for k, v in hot_reads.items()}
     log_items: List[Dict[str, Any]] = []
     seen_log_shas: set = set(log_hashes.keys())
 
@@ -1271,7 +1378,7 @@ def _scan_transcripts(
                         args = tc.get("args") if isinstance(tc.get("args"), Mapping) else {}
                         raw_p = args.get("Path") if "Path" in args else args.get("path")
                         clean_p = _unquote_tool_path(raw_p)
-                        if clean_p:
+                        if clean_p and not _is_dynamic_state_path(clean_p):
                             ent_hr = new_hot_reads.get(clean_p) if isinstance(new_hot_reads.get(clean_p), dict) else {"count": 0}
                             ent_hr["count"] = int(ent_hr.get("count") or 0) + 1
                             ent_hr["last_seen_at"] = eff_now
@@ -1444,15 +1551,52 @@ def _is_digest_cached_on_disk(b_root: Path, rel_path: str, file_sha: str) -> boo
     return False
 
 
+def _digest_cooldown_active(dhist: Mapping[str, Any], norm_key: str, eff_now: float) -> bool:
+    prev_d = dhist.get(norm_key)
+    if not isinstance(prev_d, Mapping):
+        return False
+    last_disp = _opt_float(prev_d.get("last_dispatched_at"))
+    last_sha = str(prev_d.get("last_sha") or "")
+    return bool(
+        last_disp is not None
+        and (last_disp > 0.0 or last_sha)
+        and 0.0 <= (eff_now - last_disp) < DIGEST_FILE_COOLDOWN_S
+    )
+
+
+def _stale_digest_reason(item: Mapping[str, Any]) -> Optional[str]:
+    if str(item.get("kind") or "") != "digest":
+        return None
+    fp = str(item.get("full_path") or "").strip()
+    want_sha = str(item.get("file_sha256") or "").strip().lower()
+    if not fp or not want_sha:
+        return None
+    cur_sha = ""
+    with contextlib.suppress(OSError):
+        cur_sha = hashlib.sha256(Path(fp).read_bytes()).hexdigest().lower()
+    if not cur_sha:
+        return "missing_digest_file"
+    if cur_sha != want_sha:
+        return "stale_digest_sha"
+    return None
+
+
 def _produce_hot_digests(
     b_root: Path,
     hot_reads: Mapping[str, Any],
     eff_now: float,
+    digest_history: Optional[Dict[str, Any]] = None,
+    dry_run: bool = False,
 ) -> List[Dict[str, Any]]:
+    dhist: Dict[str, Any] = (
+        dict(digest_history) if dry_run else digest_history
+    ) if isinstance(digest_history, dict) else {}
     cands: List[Tuple[int, int, str, str, str, str, str]] = []
     for raw_p, meta in hot_reads.items():
         cnt = int((meta.get("count") if isinstance(meta, Mapping) else meta) or 0)
         if cnt < HOT_FILE_MIN_READS:
+            continue
+        if _is_dynamic_state_path(str(raw_p)):
             continue
         p = Path(str(raw_p))
         if not p.is_file():
@@ -1461,7 +1605,13 @@ def _produce_hot_digests(
             continue
         with contextlib.suppress(OSError):
             real_p = Path(os.path.realpath(str(p)))
-            sz = int(real_p.stat().st_size)
+            norm_key = real_p.as_posix()
+            if _is_dynamic_state_path(norm_key):
+                continue
+            if _digest_cooldown_active(dhist, norm_key, eff_now):
+                continue
+            st_res = real_p.stat()
+            sz = int(st_res.st_size)
             if sz <= 0 or sz > HOT_FILE_MAX_BYTES:
                 continue
             raw_bytes = real_p.read_bytes()
@@ -1477,13 +1627,33 @@ def _produce_hot_digests(
             else:
                 rel = real_p.name
                 proj = str(real_p.parent)
-            if _is_secret_rel_path(rel):
+            if _is_secret_rel_path(rel) or _is_dynamic_state_path(rel):
                 continue
             fsha = hashlib.sha256(raw_bytes).hexdigest()
+            prev_d = dhist.get(norm_key) if isinstance(dhist.get(norm_key), Mapping) else {}
+            last_disp = _opt_float(prev_d.get("last_dispatched_at"))
+            last_sha = str(prev_d.get("last_sha") or "")
+            first_sha = str(prev_d.get("first_seen_sha") or "")
+            first_at = _opt_float(prev_d.get("first_seen_at"))
+            mtime_age = eff_now - float(st_res.st_mtime)
+            if first_sha != fsha or first_at is None:
+                dhist[norm_key] = {
+                    "last_dispatched_at": float(last_disp) if last_disp is not None else 0.0,
+                    "last_sha": last_sha,
+                    "first_seen_sha": fsha,
+                    "first_seen_at": eff_now,
+                }
+                if mtime_age < DIGEST_HASH_DEBOUNCE_S:
+                    continue
+            elif (eff_now - first_at) < DIGEST_HASH_DEBOUNCE_S and mtime_age < DIGEST_HASH_DEBOUNCE_S:
+                continue
             if _is_digest_cached_on_disk(b_root, rel, fsha):
                 continue
             root_cid = str(meta.get("conv_id") or "swarm_sidecar") if isinstance(meta, Mapping) else "swarm_sidecar"
-            cands.append((cnt, sz, str(real_p), rel, proj, fsha, root_cid))
+            cands.append((cnt, sz, norm_key, rel, proj, fsha, root_cid))
+
+    if not dry_run and isinstance(digest_history, dict):
+        _bound_digest_history(digest_history)
 
     cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
     items: List[Dict[str, Any]] = []
@@ -1526,6 +1696,9 @@ def _dispatch_sidecar_job(
     os.environ.pop("AGY_BRIDGE_COLD", None)
     if _is_missing_audit_project(item):
         return {"dispatched": False, "dropped": True, "reason": "deleted_worktree"}
+    stale_rsn = _stale_digest_reason(item)
+    if stale_rsn:
+        return {"dispatched": False, "dropped": True, "reason": stale_rsn}
     ap = _try_mod("autopilot")
     if ap is None or not hasattr(ap, "spawn_background_job"):
         return {"dispatched": False, "reason": "autopilot_unavailable"}
@@ -1547,23 +1720,33 @@ def _dispatch_sidecar_job(
         model = "4 Hydrogen"
         thinking = "High"
 
-    return ap.spawn_background_job(
-        prompt=str(item.get("prompt") or ""),
-        title=str(item.get("title") or "Swarm Sidecar Task"),
-        task_type=task_type,
-        model=model,
-        thinking=thinking,
-        mode=mode,
-        project=item.get("worktree") or item.get("project"),
-        files=list(item.get("files") or ()) or None,
-        diff=bool(item.get("pass_diff", False)),
-        source=source,
-        bridge_root=str(b_root),
-        reuse_existing=True,
-        no_launch=True,
-        compact=True,
-        caller_kind="swarm_sidecar",
+    content_sha = str(
+        item.get("artifact_content_sha256")
+        or item.get("file_sha256")
+        or item.get("diff_sha")
+        or item.get("output_sha")
+        or ""
     )
+    spawn_kwargs: Dict[str, Any] = {
+        "prompt": str(item.get("prompt") or ""),
+        "title": str(item.get("title") or "Swarm Sidecar Task"),
+        "task_type": task_type,
+        "model": model,
+        "thinking": thinking,
+        "mode": mode,
+        "project": item.get("worktree") or item.get("project"),
+        "files": list(item.get("files") or ()) or None,
+        "diff": bool(item.get("pass_diff", False)),
+        "source": source,
+        "bridge_root": str(b_root),
+        "reuse_existing": True,
+        "no_launch": True,
+        "compact": True,
+        "caller_kind": "swarm_sidecar",
+    }
+    if content_sha and _fn_accepts_kwarg(ap.spawn_background_job, "artifact_content_sha256"):
+        spawn_kwargs["artifact_content_sha256"] = content_sha
+    return ap.spawn_background_job(**spawn_kwargs)
 
 
 def _merge_queue(
@@ -1579,6 +1762,7 @@ def _merge_queue(
     }
     merged: List[Dict[str, Any]] = []
     seen: set = set()
+    digest_idx_by_path: Dict[str, int] = {}
     for src in (existing_queue, new_items):
         for raw in src:
             if not isinstance(raw, Mapping):
@@ -1589,6 +1773,17 @@ def _merge_queue(
             cts = _opt_float(raw.get("created_at_ts")) or eff_now
             if (eff_now - cts) > QUEUE_TTL_S:
                 continue
+            if str(raw.get("kind") or "") == "digest":
+                fp_norm = str(raw.get("full_path") or "").replace("\\", "/").strip()
+                if fp_norm and fp_norm in digest_idx_by_path:
+                    rep_idx = digest_idx_by_path[fp_norm]
+                    old_dk = str(merged[rep_idx].get("dedupe_key") or "")
+                    seen.discard(old_dk)
+                    seen.add(dk)
+                    merged[rep_idx] = dict(raw)
+                    continue
+                if fp_norm:
+                    digest_idx_by_path[fp_norm] = len(merged)
             seen.add(dk)
             merged.append(dict(raw))
     merged.sort(key=lambda it: (int(it.get("priority") or 9), float(it.get("created_at_ts") or 0.0)))
@@ -1602,6 +1797,7 @@ def _can_dispatch_item(
     p1_inflight: int,
     p1_queued: int,
     web_log_conv_ts: Optional[Mapping[str, Any]] = None,
+    digest_history: Optional[Mapping[str, Any]] = None,
     eff_now: Optional[float] = None,
 ) -> Tuple[bool, bool, str]:
     """Return (allowed, use_local, reason) for a queued sidecar item."""
@@ -1626,6 +1822,10 @@ def _can_dispatch_item(
         return True, False, "web_allowed"
 
     # P2 runs strictly when idle: web_allowed & p0_active == 0 & p1_inflight == 0 & p1_queued == 0.
+    if kind == "digest" and digest_history is not None and eff_now is not None:
+        fp_key = str(item.get("full_path") or "").strip()
+        if fp_key and _digest_cooldown_active(digest_history, fp_key, eff_now):
+            return False, False, "digest_file_cooldown"
     if not gov.get("web_allowed"):
         return False, False, str(gov.get("web_reason") or "web_paused")
     if int(gov.get("p0_active") or 0) > 0:
@@ -1660,7 +1860,8 @@ def _run_once_unlocked(
         gov=gov,
         offline_out=offline_logs,
     )
-    p2_digests = _produce_hot_digests(b_root, hot_reads_snap, eff_now)
+    dhist = state.setdefault("digest_history", {})
+    p2_digests = _produce_hot_digests(b_root, hot_reads_snap, eff_now, digest_history=dhist, dry_run=dry_run)
 
     active_jobs = state.get("active_jobs") if isinstance(state.get("active_jobs"), dict) else {}
     queue = _merge_queue(state.get("queue") or (), [*p1_audits, *p1_logs, *p2_digests], active_jobs, eff_now)
@@ -1687,6 +1888,7 @@ def _run_once_unlocked(
             p1_inflight=p1_inflight,
             p1_queued=p1_queued,
             web_log_conv_ts=web_conv_ts,
+            digest_history=dhist,
             eff_now=eff_now,
         )
         if ok:
@@ -1699,8 +1901,11 @@ def _run_once_unlocked(
     if chosen_idx is not None:
         item = queue[chosen_idx]
         if dry_run:
+            stale_rsn = _stale_digest_reason(item)
             if _is_missing_audit_project(item):
                 skipped_reason = "deleted_worktree"
+            elif stale_rsn:
+                skipped_reason = stale_rsn
             else:
                 dispatched_info = {
                     "dry_run": True,
@@ -1733,7 +1938,15 @@ def _run_once_unlocked(
                         "conv_id": item.get("conv_id", ""),
                         "output_sha": item.get("output_sha", ""),
                         "rel_path": item.get("rel_path", ""),
+                        "full_path": item.get("full_path", ""),
                         "file_sha256": item.get("file_sha256", ""),
+                        "artifact_content_sha256": str(
+                            item.get("artifact_content_sha256")
+                            or item.get("file_sha256")
+                            or item.get("diff_sha")
+                            or item.get("output_sha")
+                            or ""
+                        ),
                         "root_cid": item.get("root_cid", ""),
                         "dispatched_at": eff_now,
                     }
@@ -1773,6 +1986,17 @@ def _run_once_unlocked(
                 else:
                     state["counts"]["p2_digest"] = int(state["counts"].get("p2_digest") or 0) + 1
                     state["last_p2_at"] = eff_now
+                    fp_key = str(item.get("full_path") or "")
+                    fsha_d = str(item.get("file_sha256") or "")
+                    if fp_key and fsha_d:
+                        prev_e = dhist.get(fp_key) if isinstance(dhist.get(fp_key), Mapping) else {}
+                        dhist[fp_key] = {
+                            "last_dispatched_at": eff_now,
+                            "last_sha": fsha_d,
+                            "first_seen_sha": str(prev_e.get("first_seen_sha") or fsha_d),
+                            "first_seen_at": float(_opt_float(prev_e.get("first_seen_at")) or eff_now),
+                        }
+                        _bound_digest_history(dhist)
 
                 dispatched_info = {
                     "priority": f"P{int(item.get('priority') or 2)}",

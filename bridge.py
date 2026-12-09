@@ -306,6 +306,27 @@ _generate_task_id = lambda tt: f"{tt.replace('-', '_')}_{datetime.now(timezone.u
 _estimate_text_tokens = lambda txt: (int(m.estimate_tokens(txt)) if ((m := _load_analytics()) and hasattr(m, "estimate_tokens")) else (max(1, len(txt) // 4) if txt else 0))
 _extract_correlation_kwargs = lambda args: {k: str(v) for k in ("trigger_id", "decision_id", "session_hash", "offload_id", "attempt_id") if (v := getattr(args, k, None)) is not None}
 
+def _resolve_agy_session_id(*, agy_session_id: Optional[str] = None, session_hash: Optional[str] = None, root_session_hash: Optional[str] = None) -> Optional[str]:
+    for cand in (agy_session_id, os.environ.get("AGY_BRIDGE_AGY_SESSION_ID")):
+        if cand is not None and str(cand).strip():
+            return str(cand).strip()
+    with contextlib.suppress(Exception):
+        from _bridge_util import parse_antigravity_source_metadata
+        meta = parse_antigravity_source_metadata()
+        for k in ("conversation_id", "root_conversation_id"):
+            if meta.get(k) and str(meta[k]).strip():
+                return str(meta[k]).strip()
+    for cand in (root_session_hash, session_hash):
+        if cand is not None and str(cand).strip():
+            return str(cand).strip()
+    return None
+
+def _compute_content_sha256(text: Optional[str]) -> Optional[str]:
+    if not text:
+        return None
+    import hashlib
+    return hashlib.sha256(str(text).encode("utf-8", errors="replace")).hexdigest()
+
 def _call_supported(fn: Any, **kwargs: Any) -> Any:
     import inspect
     target = getattr(fn, "side_effect", None)
@@ -333,9 +354,11 @@ def _record_telemetry_event(bridge_root: Path, **kwargs: Any) -> Optional[Dict[s
         kwargs["note"], _ = _mod("redact_text")(str(kwargs["note"]))
     if not kwargs.get("source") and (env_src := os.environ.get("AGY_BRIDGE_SOURCE", "").strip()):
         kwargs["source"] = env_src
-    for opt_k in ("source", "caller_kind"):
+    for opt_k in ("source", "caller_kind", "agy_session_id", "root_session_hash", "artifact_content_sha256", "consumed_ts_utc"):
         if opt_k in kwargs and (kwargs[opt_k] is None or not str(kwargs[opt_k]).strip()):
             kwargs.pop(opt_k, None)
+    if "consumed_by_agy" in kwargs and not isinstance(kwargs["consumed_by_agy"], bool):
+        kwargs.pop("consumed_by_agy", None)
     fn = mod.record_event
     try:
         import inspect
@@ -1811,7 +1834,7 @@ def _archive_outbox_assets(root: Path, archive_dir: Path, task_id: str) -> Tuple
         shutil.rmtree(oa, ignore_errors=True)
     return amap, apaths
 
-def _collect_task(root: Path, remote: str, sync: bool, task_id: str, *, min_chars: int = 1, synthetic: bool = False, default_channel: str = "manual", trigger_id: Optional[str] = None, decision_id: Optional[str] = None, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None) -> Dict[str, Any]:
+def _collect_task(root: Path, remote: str, sync: bool, task_id: str, *, min_chars: int = 1, synthetic: bool = False, default_channel: str = "manual", trigger_id: Optional[str] = None, decision_id: Optional[str] = None, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, source: Optional[str] = None, caller_kind: Optional[str] = None, agy_session_id: Optional[str] = None, root_session_hash: Optional[str] = None, artifact_content_sha256: Optional[str] = None, consumed_by_agy: Optional[bool] = None, consumed_ts_utc: Optional[str] = None) -> Dict[str, Any]:
     import hashlib
     task_id = _validate_task_id(task_id)
     with _bridge_state_lock(root):
@@ -1835,7 +1858,14 @@ def _collect_task(root: Path, remote: str, sync: bool, task_id: str, *, min_char
             _reset_dynamic_gem_slots(root, remote, sync=False)
         _rclone_sync(sync, remote, mkdirs=(f"03_ARCHIVE/{task_id}", *(("06_GEM_SLOTS",) if lease_rel else ())), dirs=((arch_dir, f"03_ARCHIVE/{task_id}"),), copies=[(_mp, "00_STATE/MANIFEST.json"), *(([(lp, "00_STATE/LEASE.json"), *((root / "06_GEM_SLOTS" / sn, f"06_GEM_SLOTS/{sn}") for sn in GEM_DYNAMIC_SLOT_FILES)] if lease_rel else ()))], deletes=(f"01_INBOX/{task_id}.md", f"02_OUTBOX/{task_id}.result.md"))
         dchan, dmod, dlat = _detect_result_channel_meta(result_text, default_channel)
-        _record_telemetry_event(root, event_type="collect", task_id=task_id, task_type=str(imeta.get("task_type") or ""), repo_name=str(imeta.get("repo") or ""), channel=dchan, web_model=dmod or str(imeta.get("model") or ""), thinking_level=str(imeta.get("thinking") or ""), raw_input_bytes=len(inbox_text.encode("utf-8")) if inbox_text else 0, raw_input_tokens_est=_estimate_text_tokens(inbox_text) if inbox_text else max(0, est_saved // 4), condensed_result_bytes=len(rbytes), condensed_result_tokens_est=_estimate_text_tokens(result_text), latency_s=dlat, status="ok", synthetic=is_synth, trigger_id=trigger_id, decision_id=decision_id, session_hash=session_hash, offload_id=offload_id, attempt_id=attempt_id)
+        eff_ck = caller_kind or (str(imeta.get("caller_kind")) if imeta.get("caller_kind") else None)
+        eff_src = source or (str(imeta.get("source")) if imeta.get("source") else None) or (os.environ.get("AGY_BRIDGE_SOURCE", "").strip() or None)
+        is_sc = (str(eff_ck or "").strip().lower() == "swarm_sidecar") or str(eff_src or "").strip().lower().startswith("swarm_sidecar")
+        eff_cons = False if is_sc else (consumed_by_agy if isinstance(consumed_by_agy, bool) else True)
+        eff_cts = consumed_ts_utc or (_utc_now_iso() if eff_cons is True else None)
+        eff_sha = artifact_content_sha256 or _compute_content_sha256(inbox_text) or rsha
+        eff_sid = _resolve_agy_session_id(agy_session_id=agy_session_id, session_hash=session_hash, root_session_hash=root_session_hash)
+        _record_telemetry_event(root, event_type="collect", task_id=task_id, task_type=str(imeta.get("task_type") or ""), repo_name=str(imeta.get("repo") or ""), channel=dchan, web_model=dmod or str(imeta.get("model") or ""), thinking_level=str(imeta.get("thinking") or ""), raw_input_bytes=len(inbox_text.encode("utf-8")) if inbox_text else 0, raw_input_tokens_est=_estimate_text_tokens(inbox_text) if inbox_text else max(0, est_saved // 4), condensed_result_bytes=len(rbytes), condensed_result_tokens_est=_estimate_text_tokens(result_text), latency_s=dlat, status="ok", synthetic=is_synth, trigger_id=trigger_id, decision_id=decision_id, session_hash=session_hash, offload_id=offload_id, attempt_id=attempt_id, source=eff_src, caller_kind=eff_ck, agy_session_id=eff_sid, root_session_hash=root_session_hash, artifact_content_sha256=eff_sha, consumed_by_agy=eff_cons, consumed_ts_utc=eff_cts)
         return {"status": "OK", "command": "collect", "taskId": task_id, "archive_dir": str(arch_dir), "result_path": str(arch_res), "result_bytes": len(rbytes), "result_sha256": rsha, "estimated_saved_tokens": est_saved, "cumulative_estimated_saved_tokens": cum_saved, "synthetic": is_synth, "synced": sync, "lease": lease, "lease_released": lease_rel}
 
 cmd_collect = lambda args: _with_skip(_collect_task(root=(r := _bus_ctx(args))[0], remote=r[1], sync=r[2], task_id=args.task_id, min_chars=args.min_chars, synthetic=_effective_synthetic(bool(getattr(args, "synthetic", False))), default_channel="manual", **_extract_correlation_kwargs(args)), r[3])
@@ -2041,7 +2071,14 @@ def _execute_fast_run_spec_impl(**sp: Any) -> Dict[str, Any]:
     disp_md, r_chars = _compact_reingest_if_needed(result_md, result_path=out_res, full_stdout=bool(sp.get("full_stdout")), cfg=cfg)
     r_tok = _estimate_reingest_saved_tokens(result_md, disp_md, r_chars)
     extra_tel, slot_tel = _tel_extra_and_slots(sel_mode, cdp_meta, eff_preset, r_tok, (full_tok + out_tok) if sel_mode == "local-llm" else None)
-    _record_telemetry_event(root, event_type="collect", task_id=task_id, task_type=task_type, repo_name=repo_name or "", channel=sel_mode, web_model=used_model, thinking_level=thinking, raw_input_bytes=raw_b, raw_input_tokens_est=full_tok, condensed_result_bytes=len(rbytes), condensed_result_tokens_est=out_tok, latency_s=lat_s, status="ok", synthetic=is_synthetic, note=note_s, input_scope=in_scope, prompt_tokens_est=prompt_tok, bundle_tokens_est=bun_tok, trigger_id=sp.get("trigger_id"), decision_id=sp.get("decision_id"), session_hash=sp.get("session_hash"), offload_id=sp.get("offload_id"), attempt_id=sp.get("attempt_id"), source=sp.get("source"), caller_kind=sp.get("caller_kind"), reingest_saved_tokens_est=r_tok if r_tok > 0 else None, **extra_tel, **slot_tel)
+    eff_ck = sp.get("caller_kind")
+    eff_src = sp.get("source") or (os.environ.get("AGY_BRIDGE_SOURCE", "").strip() or None)
+    is_sc = (str(eff_ck or "").strip().lower() == "swarm_sidecar") or str(eff_src or "").strip().lower().startswith("swarm_sidecar")
+    eff_cons = False if is_sc else (sp["consumed_by_agy"] if isinstance(sp.get("consumed_by_agy"), bool) else True)
+    eff_cts = sp.get("consumed_ts_utc") or (_utc_now_iso() if eff_cons is True else None)
+    eff_sha = sp.get("artifact_content_sha256") or _compute_content_sha256(prompt_text)
+    eff_sid = _resolve_agy_session_id(agy_session_id=sp.get("agy_session_id"), session_hash=sp.get("session_hash"), root_session_hash=sp.get("root_session_hash"))
+    _record_telemetry_event(root, event_type="collect", task_id=task_id, task_type=task_type, repo_name=repo_name or "", channel=sel_mode, web_model=used_model, thinking_level=thinking, raw_input_bytes=raw_b, raw_input_tokens_est=full_tok, condensed_result_bytes=len(rbytes), condensed_result_tokens_est=out_tok, latency_s=lat_s, status="ok", synthetic=is_synthetic, note=note_s, input_scope=in_scope, prompt_tokens_est=prompt_tok, bundle_tokens_est=bun_tok, trigger_id=sp.get("trigger_id"), decision_id=sp.get("decision_id"), session_hash=sp.get("session_hash"), offload_id=sp.get("offload_id"), attempt_id=sp.get("attempt_id"), source=eff_src, caller_kind=eff_ck, agy_session_id=eff_sid, root_session_hash=sp.get("root_session_hash"), artifact_content_sha256=eff_sha, consumed_by_agy=eff_cons, consumed_ts_utc=eff_cts, reingest_saved_tokens_est=r_tok if r_tok > 0 else None, **extra_tel, **slot_tel)
     sync_q = False
     if sync and not cached_hit:
         ops = [{"kind": "mkdir", "dst": f"03_ARCHIVE/{task_id}"}, {"kind": "copydir", "src": str(arch_dir), "dst": f"03_ARCHIVE/{task_id}"}, {"kind": "copyto", "src": str(root / "00_STATE" / "MANIFEST.json"), "dst": "00_STATE/MANIFEST.json"}]
@@ -2054,7 +2091,7 @@ def _execute_fast_run_spec_impl(**sp: Any) -> Dict[str, Any]:
         _finish_relay_payload(out, {}, keys=(), slot_tel={}, eff_preset=eff_preset, eff_compact=eff_compact, r_chars=0, r_tok=r_tok)
     return _with_skip(out, sp.get("sync_skipped_reason"))
 
-_RUN_SPEC_KEYS = (("task_type", "type", "research"), ("project", "project", None), ("diff", "diff", False), ("extra_context", "extra_context", None), ("from_brain", "from_brain", None), ("brain_max_kb", "brain_max_kb", 16), ("brain_turns", "brain_turns", 6), ("max_snapshot_kb", "max_snapshot_kb", 512), ("model", "model", "4 Neon"), ("thinking", "thinking", "XHigh"), ("mode", "mode", "auto"), ("transport", "transport", "auto"), ("writeback", "writeback", "dom"), ("git_remote", "git_remote", None), ("sync_repo", "sync_repo", None), ("allow_dirty", "allow_dirty", False), ("attach", "attach", None), ("tool_mode", "tool_mode", ""), ("timeout", "timeout", 180), ("cdp_url", "cdp_url", DEFAULT_CDP_URL), ("llm_url", "llm_url", DEFAULT_LLM_URL), ("llm_model", "llm_model", DEFAULT_LLM_MODEL), ("wait_allow_seconds", "wait_allow", DEFAULT_WAIT_ALLOW_SECONDS), ("upload_timeout", "upload_timeout", DEFAULT_UPLOAD_TIMEOUT_SECONDS), ("debug_upload", "debug_upload", False), ("synthetic", "synthetic", False), ("gem_slots", "gem_slots", False), ("cold", "cold", False), ("strict_warm_pool", "strict_warm_pool", False), ("pool_size", "pool_size", None), ("preset", "preset", None), ("compact", "compact", None), ("full_stdout", "full_stdout", False), ("model_explicit", "model_explicit", False), ("no_cache", "no_cache", False), ("prefer_local_llm", "prefer_local_llm", False), ("async_sync", "async_sync", False), ("source", "source", None), ("caller_kind", "caller_kind", None))
+_RUN_SPEC_KEYS = (("task_type", "type", "research"), ("project", "project", None), ("diff", "diff", False), ("extra_context", "extra_context", None), ("from_brain", "from_brain", None), ("brain_max_kb", "brain_max_kb", 16), ("brain_turns", "brain_turns", 6), ("max_snapshot_kb", "max_snapshot_kb", 512), ("model", "model", "4 Neon"), ("thinking", "thinking", "XHigh"), ("mode", "mode", "auto"), ("transport", "transport", "auto"), ("writeback", "writeback", "dom"), ("git_remote", "git_remote", None), ("sync_repo", "sync_repo", None), ("allow_dirty", "allow_dirty", False), ("attach", "attach", None), ("tool_mode", "tool_mode", ""), ("timeout", "timeout", 180), ("cdp_url", "cdp_url", DEFAULT_CDP_URL), ("llm_url", "llm_url", DEFAULT_LLM_URL), ("llm_model", "llm_model", DEFAULT_LLM_MODEL), ("wait_allow_seconds", "wait_allow", DEFAULT_WAIT_ALLOW_SECONDS), ("upload_timeout", "upload_timeout", DEFAULT_UPLOAD_TIMEOUT_SECONDS), ("debug_upload", "debug_upload", False), ("synthetic", "synthetic", False), ("gem_slots", "gem_slots", False), ("cold", "cold", False), ("strict_warm_pool", "strict_warm_pool", False), ("pool_size", "pool_size", None), ("preset", "preset", None), ("compact", "compact", None), ("full_stdout", "full_stdout", False), ("model_explicit", "model_explicit", False), ("no_cache", "no_cache", False), ("prefer_local_llm", "prefer_local_llm", False), ("async_sync", "async_sync", False), ("source", "source", None), ("caller_kind", "caller_kind", None), ("agy_session_id", "agy_session_id", None), ("root_session_hash", "root_session_hash", None), ("artifact_content_sha256", "artifact_content_sha256", None), ("consumed_by_agy", "consumed_by_agy", None), ("consumed_ts_utc", "consumed_ts_utc", None))
 
 def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
     root, remote, sync, skip_r = _bus_ctx(args)
@@ -2105,8 +2142,9 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
             "no_cache": bool(getattr(args, "no_cache", False)),
             **_extract_correlation_kwargs(args),
         }
-        if (ck := getattr(args, "caller_kind", None)) is not None and str(ck).strip():
-            bg_kw["caller_kind"] = str(ck).strip()
+        for ek in ("caller_kind", "agy_session_id", "root_session_hash", "artifact_content_sha256"):
+            if (ev := getattr(args, ek, None)) is not None and str(ev).strip():
+                bg_kw[ek] = str(ev).strip()
         return _call_supported(_mod("autopilot").spawn_background_job, **bg_kw)
     spec = {sk: getattr(args, ak, dflt) for sk, ak, dflt in _RUN_SPEC_KEYS}
     spec["thinking"] = eff_think
