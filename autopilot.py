@@ -978,19 +978,32 @@ def _is_non_retryable_text(text: Any) -> bool:
 
 def check_web_circuit_breaker(bridge_root: Optional[Any] = None) -> Dict[str, Any]:
     """Check persistent Web Gemini circuit breaker state via web_relay (or _bridge_util fallback)."""
+    res: Any = None
     wr = _try_import("web_relay")
     if wr is not None:
         if callable(fn := getattr(wr, "check_web_circuit_breaker", None)):
             res = fn(bridge_root)
-            return dict(res) if isinstance(res, Mapping) else {"open": False}
-        if callable(fn := getattr(wr, "read_web_circuit_breaker", None)):
+        elif callable(fn := getattr(wr, "read_web_circuit_breaker", None)):
             res = fn(bridge_root)
-            return dict(res) if isinstance(res, Mapping) else {"open": False}
-    bu = _try_import("_bridge_util")
-    if bu is not None and callable(fn := getattr(bu, "read_web_circuit_breaker", None)):
-        res = fn(bridge_root)
-        return dict(res) if isinstance(res, Mapping) else {"open": False}
-    return {"open": False}
+    if res is None:
+        bu = _try_import("_bridge_util")
+        if bu is not None and callable(fn := getattr(bu, "read_web_circuit_breaker", None)):
+            res = fn(bridge_root)
+    if not isinstance(res, Mapping):
+        return {"open": False}
+    out = dict(res)
+    if "expires_at_ts" in out:
+        try:
+            float(out["expires_at_ts"] or 0.0)
+        except (TypeError, ValueError):
+            out["open"] = False
+            out["expires_at_ts"] = 0.0
+    if "remaining_s" in out:
+        try:
+            out["remaining_s"] = float(out["remaining_s"] or 0.0)
+        except (TypeError, ValueError):
+            out["remaining_s"] = 0.0
+    return out
 
 def _is_circuit_open_error(exc: BaseException) -> bool:
     cur: Optional[BaseException] = exc
@@ -1324,13 +1337,16 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
                             if fo := _try_local_4b_failover(job, job_path, cfg):
                                 job, eff_mode, eff_pool, em, et, failover_reason = fo
                             else:
-                                if wr is not None and callable(getattr(wr, "_preflight_web_circuit_and_proxy", None)):
-                                    wr._preflight_web_circuit_and_proxy(bridge_root=b_root)
-                                if wr is not None and callable(err_cls := getattr(wr, "WebRelayCircuitOpenError", None)):
-                                    rsn = str(brk.get("reason") or "web_circuit_open")
+                                rsn = str(brk.get("reason") or "web_circuit_open")
+                                failover_reason = rsn
+                                try:
                                     rem = float(brk.get("remaining_s") or 0.0)
-                                    raise err_cls(f"Web Gemini circuit breaker is open ({rsn}, {rem:.0f}s remaining).", reason=rsn, remaining_s=rem)
-                                raise RuntimeError(f"Web Gemini circuit breaker is open ({brk.get('reason') or 'web_circuit_open'})")
+                                except (TypeError, ValueError):
+                                    rem = 0.0
+                                msg = f"Web Gemini circuit breaker is open ({rsn}, {rem:.0f}s remaining)."
+                                if wr is not None and callable(err_cls := getattr(wr, "WebRelayCircuitOpenError", None)):
+                                    raise err_cls(msg, reason=rsn, remaining_s=rem)
+                                raise RuntimeError(msg)
                         elif wr is not None and callable(getattr(wr, "_preflight_web_circuit_and_proxy", None)):
                             try:
                                 wr._preflight_web_circuit_and_proxy(bridge_root=b_root)

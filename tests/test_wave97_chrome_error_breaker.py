@@ -538,3 +538,97 @@ def test_w97_breaker_auto_recovers_after_ttl_expires(
     assert expired["open"] is False
     assert expired.get("expired") is True
     assert expired["remaining_s"] == 0.0
+
+
+def test_w97_audit_fixes_ttl_preserve_readonly_probe_no_false_positive_and_malformed_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broot = _isolated_env(tmp_path, monkeypatch)
+
+    # 1) trip_web_circuit_breaker does NOT downgrade active 300s google_sorry_captcha to 150s
+    t0 = 2000.0
+    web_relay.trip_web_circuit_breaker(broot, reason="google_sorry_captcha", ttl_s=300.0, detail="sorry", now=t0)
+    after = web_relay.trip_web_circuit_breaker(
+        broot,
+        reason="chrome_network_error:ERR_PROXY_CONNECTION_FAILED",
+        ttl_s=150.0,
+        detail="stale_worker",
+        now=t0 + 5.0,
+    )
+    assert after["reason"] == "google_sorry_captcha"
+    assert after["expires_at_ts"] == pytest.approx(t0 + 300.0, abs=0.01)
+
+    # 2) _raise_parsed_relay_error preserves circuit_reason and circuit_ttl_s without clobbering
+    web_relay.clear_web_circuit_breaker(broot)
+    with pytest.raises(web_relay.WebRelayCircuitOpenError) as parsed_exc:
+        web_relay._raise_parsed_relay_error(
+            {
+                "ok": False,
+                "auth_error": False,
+                "circuit_open": True,
+                "circuit_reason": "chrome_network_error:ERR_NETWORK_CHANGED",
+                "circuit_ttl_s": 150.0,
+                "error": "transient network change",
+            },
+            "t_preserve",
+            180,
+            "browser-harness",
+            bridge_root=broot,
+        )
+    assert parsed_exc.value.reason == "chrome_network_error:ERR_NETWORK_CHANGED"
+    assert parsed_exc.value.remaining_s == 150.0
+    assert web_relay.read_web_circuit_breaker(broot)["reason"] == "chrome_network_error:ERR_NETWORK_CHANGED"
+
+    # 3) _probe_cdp_gemini_login (read-only status probe) NEVER mutates persistent breaker
+    web_relay.clear_web_circuit_breaker(broot)
+    fake_pw_probe, fake_sync_probe = _make_playwright_mock(
+        url_fn=lambda: "chrome-error://chromewebdata/",
+        body_text="ERR_PROXY_CONNECTION_FAILED",
+    )
+    with mock.patch.dict(sys.modules, {"playwright": fake_pw_probe, "playwright.sync_api": fake_sync_probe}):
+        ok_login, needs_login, reachable, err = web_relay._probe_cdp_gemini_login("http://127.0.0.1:9222")
+    assert ok_login is False
+    assert reachable is False
+    assert "chrome_network_error" in str(err or "")
+    assert web_relay.read_web_circuit_breaker(broot)["open"] is False
+
+    # 4) Healthy unhydrated gemini.google.com tab with ERR_CONNECTION_RESET in sidebar does NOT false-trip
+    fake_pw_sidebar, _ = _make_playwright_mock(
+        url_fn=lambda: "https://gemini.google.com/app",
+        body_text="",
+        editor_visible=False,
+    )
+    page_sidebar = fake_pw_sidebar.sync_api.sync_playwright.return_value.__enter__.return_value.chromium.connect_over_cdp.return_value.contexts[0].new_page()
+    orig_loc = page_sidebar.locator.side_effect
+
+    def sidebar_loc(sel: str):
+        if sel == "body":
+            m = mock.MagicMock()
+            m.first = mock.MagicMock(inner_text=mock.MagicMock(return_value="Recent chats: Debugging ERR_CONNECTION_RESET"))
+            return m
+        return orig_loc(sel)
+
+    page_sidebar.locator.side_effect = sidebar_loc
+    assert web_relay._check_auth_or_captcha(page_sidebar, bridge_root=broot) is None
+    assert web_relay.read_web_circuit_breaker(broot)["open"] is False
+
+    # 5) GeminiRelayDriver.upload_attachments does not misclassify chrome_network_error as AUTH_ERROR
+    class _StubHarnessTransport:
+        is_playwright = False
+
+        def check_auth(self) -> str:
+            return "chrome_network_error:chrome-error://chromewebdata/"
+
+    with pytest.raises(RuntimeError) as up_exc:
+        web_relay.GeminiRelayDriver(_StubHarnessTransport()).upload_attachments(
+            [{"upload_path": str(tmp_path / "f.txt"), "display_name": "f.txt"}]
+        )
+    assert "AUTH_ERROR:" not in str(up_exc.value)
+    assert "chrome_network_error" in str(up_exc.value)
+
+    # 6) Malformed expires_at_ts in web_circuit_breaker.json never crashes read/check_web_circuit_breaker
+    brk_file = broot / "00_STATE" / "web_circuit_breaker.json"
+    brk_file.parent.mkdir(parents=True, exist_ok=True)
+    brk_file.write_text(json.dumps({"open": True, "reason": "bad", "expires_at_ts": "not-a-float"}), encoding="utf-8")
+    assert web_relay.read_web_circuit_breaker(broot)["open"] is False
+    assert autopilot.check_web_circuit_breaker(broot)["open"] is False
