@@ -248,7 +248,9 @@ def test_b16_harness_long_streaming_constant_sig_len_survives_and_frozen_exits_a
     monkeypatch.setattr(web_relay.tempfile, "tempdir", str(tmp_path))
     monkeypatch.setenv("AGY_BRIDGE_LEGACY_SINGLE_TAB", "0")
 
-    # Part A: Streaming 1000 -> 2500 -> 5000 -> 9500 with constant 89-char sig stays alive past base_deadline + 90s.
+    # Part A: Streaming 1000 -> 2500 -> 5000 -> 9500 with constant 89-char sig stays alive past base_deadline + 90s
+    # when explicit 90s idle budget is configured for legacy streaming plateau tolerance.
+    monkeypatch.setenv("AGY_BRIDGE_STREAM_IDLE_S", "90")
     script = web_relay._build_browser_harness_relay_script(
         task_id="tid_b16_stream",
         task_text="Stream long response",
@@ -386,8 +388,51 @@ def test_b16_harness_long_streaming_constant_sig_len_survives_and_frozen_exits_a
     parsed_f = web_relay._parse_harness_result_stdout(out_f.getvalue())
     assert parsed_f is not None and parsed_f["ok"] is False
     assert parsed_f.get("timeout_error") is True
-    # Growth occurred at ~1000s; timeout=60s -> base_deadline=1060s; 90s idle -> exits around 1090..1100s (well before hard_deadline 1180s).
+    # Growth occurred at ~1000s; with explicit AGY_BRIDGE_STREAM_IDLE_S=90 -> exits around 1090..1100s.
     assert 1085.0 <= clock_f["t"] <= 1105.0
+
+    # Part C: Default Wave 9 30s stream_idle_s exits frozen stream promptly (~1030..1040s).
+    monkeypatch.delenv("AGY_BRIDGE_STREAM_IDLE_S", raising=False)
+    script_frozen_w9 = web_relay._build_browser_harness_relay_script(
+        task_id="tid_b16_frozen_w9",
+        task_text="Frozen stream Wave 9 default",
+        candidates=["4 Neon"],
+        timeout=60,
+    )
+    clock_w9 = {"t": 1000.0}
+    in_loop_w9 = {"active": False}
+
+    def probe_frozen_w9() -> Dict[str, Any]:
+        in_loop_w9["active"] = True
+        return probe_frozen()
+
+    fake_js_w9 = _make_harness_fake_js(
+        probe_fn=probe_frozen_w9,
+        answer_md="partial frozen text",
+        stop_fn=lambda: True,
+        chat_url="https://gemini.google.com/app/b16frozenw9",
+    )
+
+    def fake_cdp_w9(method: str, **params: Any) -> Any:
+        if method == "Target.createTarget":
+            return {"targetId": "tab-b16-frozen-w9"}
+        if method == "Target.attachToTarget":
+            return {"sessionId": "sess-b16-frozen-w9"}
+        if method == "Runtime.evaluate":
+            return {"result": {"value": fake_js_w9(params.get("expression", ""))}}
+        return {}
+
+    def fake_wait_w9(s: float) -> None:
+        clock_w9["t"] += 5.0 if in_loop_w9["active"] else float(s)
+
+    out_w9 = io.StringIO()
+    ns_w9 = {"list_tabs": lambda include_chrome=False: [], "current_tab": lambda: {}, "cdp": fake_cdp_w9, "wait": fake_wait_w9}
+    with mock.patch("sys.stdout", out_w9), mock.patch("time.monotonic", side_effect=lambda: clock_w9["t"]), mock.patch("time.sleep", return_value=None):
+        exec(compile(script_frozen_w9, "<b16_frozen_w9>", "exec"), ns_w9, ns_w9)
+    parsed_w9 = web_relay._parse_harness_result_stdout(out_w9.getvalue())
+    assert parsed_w9 is not None and parsed_w9["ok"] is False
+    assert parsed_w9.get("timeout_error") is True and parsed_w9.get("phase") == "stream_idle"
+    assert 1028.0 <= clock_w9["t"] <= 1042.0
 
 
 def test_b23_tabs_in_use_tracking_and_dead_pid_orphan_reaper_safety(

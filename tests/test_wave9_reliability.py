@@ -266,6 +266,33 @@ def test_w9_normal_host_7890_without_7897_listener_never_false_trips(
         expected_trip = (exp is not None and actual != exp) or (exp is None and actual == 7890 and res_open)
         assert res["split_brain"] is expected_trip
 
+    # Blind-audit #370 edge cases: multi-scheme [;,] parsing, no --proxy-server= system proxy, and --remote-debugging-port=0 skip
+    proc_edge = tmp_path / "proc_edge"
+    _write_fake_proc_cmdline(proc_edge, 7100, ["chrome", "--remote-debugging-port=0", "--proxy-server=127.0.0.1:7890"])
+    _write_fake_proc_cmdline(
+        proc_edge,
+        7200,
+        ["chrome", "--remote-debugging-port=9222", '--proxy-server="http=127.0.0.1:7897,https=127.0.0.1:7897"'],
+    )
+    edge_ok = web_relay.audit_chrome_proxy_split_brain(
+        expected_proxy_port=7897,
+        proc_root=proc_edge,
+        tcp_probe_fn=lambda _p, _t: True,
+    )
+    assert edge_ok["split_brain"] is False
+    assert edge_ok["actual_proxy_port"] == 7897
+    assert edge_ok["chrome_pid"] == 7200
+
+    proc_sys = tmp_path / "proc_sys_proxy"
+    _write_fake_proc_cmdline(proc_sys, 7300, ["chrome", "--remote-debugging-port=9222"])
+    sys_ok = web_relay.audit_chrome_proxy_split_brain(
+        expected_proxy_port=7897,
+        proc_root=proc_sys,
+        tcp_probe_fn=lambda _p, _t: True,
+    )
+    assert sys_ok["split_brain"] is False
+    assert sys_ok["actual_proxy_port"] is None
+
 
 def test_w9_sorry_or_429_occurrence_one_trips_5min_breaker_immediately(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

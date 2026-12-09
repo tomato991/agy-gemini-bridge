@@ -487,12 +487,14 @@ def test_relay_via_browser_harness_wiring_heavy_breaker_and_no_legacy_sleep(
             )
     eff, cd = web_relay.get_effective_parallel_tabs(bridge_root, 6)
     assert eff == 3 and cd > 0.0
+    assert web_relay.read_web_circuit_breaker(bridge_root)["open"] is True
 
-    # Clear cooldown for immediate success test, keep eff=3
+    # Clear cooldown and web circuit breaker for immediate success test, keep eff=3
     cb_file = bridge_root / "00_STATE" / "browser_slots" / "circuit_breaker.json"
     st = json.loads(cb_file.read_text(encoding="utf-8"))
     st["cooldown_until_ts"] = 0.0
     cb_file.write_text(json.dumps(st), encoding="utf-8")
+    assert web_relay.clear_web_circuit_breaker(bridge_root) is True
 
     # 3) Success calls record_browser_slot_success and forwards is_heavy=True for Neon/XHigh
     seen_heavy_flags: List[bool] = []
