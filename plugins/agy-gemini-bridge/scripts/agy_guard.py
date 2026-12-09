@@ -1078,7 +1078,17 @@ def _is_tmp_git_path(p):
     cur = p if os.path.isdir(p) else os.path.dirname(p)
     if not cur or cur == "/tmp":
         return False
-    for _ in range(6):
+    if not os.path.isdir(cur):
+        for _ in range(16):
+            parent = os.path.dirname(cur)
+            if not parent or parent == cur or parent in ("/", "/tmp", "/var/tmp", "/dev/shm"):
+                break
+            cur = parent
+            if os.path.isdir(cur):
+                break
+        if not os.path.isdir(cur):
+            return False
+    for _ in range(16):
         if not cur or cur in ("/", "/tmp", "/var/tmp", "/dev/shm"):
             break
         with contextlib.suppress(OSError):
@@ -1393,12 +1403,13 @@ def _m2_inflight_paths():
     croot = _cache_root()
     return _j(croot, "m2_inflight.json"), _j(croot, ".m2_inflight.lock")
 
-def _claim_m2_inflight(items, ttl_s=120.0):
-    if not items:
+def _claim_m2_inflight(items, ttl_s=120.0, limit=None):
+    if not items or (limit is not None and int(limit) <= 0):
         return []
     _ensure_secure_dir(_cache_root())
     jpath, lpath = _m2_inflight_paths()
     now = time.time()
+    cap = None if limit is None else int(limit)
     def _do():
         data = {}
         if os.path.isfile(jpath):
@@ -1412,6 +1423,8 @@ def _claim_m2_inflight(items, ttl_s=120.0):
         }
         claimed, dirty = [], len(pruned) != len(data)
         for key, item in items:
+            if cap is not None and len(claimed) >= cap:
+                break
             if key not in pruned:
                 pruned[key] = now
                 claimed.append((key, item))
@@ -1594,14 +1607,14 @@ def _fire_and_forget_uds_frames(frames, sock_path="", timeout=0.015):
             sent += 1
     return sent
 
-def _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=2, *, cfg=None, dedup=True, source="m2_hook", force_web=False, mode=None):
+def _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=2, *, cfg=None, dedup=True, source="m2_hook", force_web=False, mode=None, dispatched_out=None):
     cap = 2 if max_tabs is None else int(max_tabs)
     if cap <= 0 or not missed or not (sp := _resolve_hot_mcp_sock()):
         return False
     eff_cfg = cfg if cfg is not None else _load_guard_config_options()
     local_ok = (not force_web) and bool(_read_local_llm_health_cached_fast(eff_cfg))
     norm_items = []
-    for entry in missed[:cap]:
+    for entry in missed:
         rel = str(entry[0])
         sha = str(entry[1])
         item_proj = str(entry[3]) if len(entry) >= 4 and entry[3] else cwd
@@ -1612,7 +1625,7 @@ def _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=2, *, cfg=None, d
             with contextlib.suppress(OSError):
                 fsz = int(os.path.getsize(os.path.join(item_proj, rel)))
         norm_items.append((f"{rel}|{sha}", (rel, sha, fsz, item_proj, bool(len(entry) >= 5 and entry[4]))))
-    claimed_pairs = _claim_m2_inflight(norm_items) if dedup else norm_items
+    claimed_pairs = _claim_m2_inflight(norm_items, limit=cap) if dedup else norm_items[:cap]
     if not claimed_pairs:
         return False
     frames = []
@@ -1644,9 +1657,15 @@ def _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=2, *, cfg=None, d
                 params["mode"] = "auto"
         frames.append({"shim_proto": 1, "control": "bridge_digest", "id": idx, "params": params, "context": ctx, "ctx": ctx})
     sent = _fire_and_forget_uds_frames(frames, sock_path=sp)
-    if sent <= 0 and dedup:
-        _release_m2_inflight([k for k, _ in claimed_pairs])
-    return sent > 0
+    if sent <= 0:
+        if dedup:
+            _release_m2_inflight([k for k, _ in claimed_pairs])
+        return False
+    if sent < len(claimed_pairs) and dedup:
+        _release_m2_inflight([k for k, _ in claimed_pairs[sent:]])
+    if dispatched_out is not None:
+        dispatched_out.extend(rel for _k, (rel, *_rest) in claimed_pairs[:sent])
+    return True
 
 def _run_git_bounded(cwd, args, timeout=0.4):
     import subprocess
@@ -2101,7 +2120,7 @@ def _find_completed_sidecar_audit_hint(st, cwd=None, consumed_out=None):
             if e.name.endswith(".meta.json") and not e.name.startswith("."):
                 with contextlib.suppress(OSError):
                     cands.append((e.stat().st_mtime, e.path))
-    last_id = _s(st.get("last_sidecar_audit_id"))
+    seen_ids = set(st.get("seen_tool_ids") or ())
     for _, mp in sorted(cands, reverse=True)[:16]:
         if (time.monotonic() - t0) > 0.005:
             break
@@ -2123,8 +2142,9 @@ def _find_completed_sidecar_audit_hint(st, cwd=None, consumed_out=None):
         aid = _s(meta.get("id") or meta.get("job_id") or os.path.basename(mp))
         if not aid:
             continue
-        if last_id and last_id == aid[:64]:
-            return None
+        aud_mark = f"sidecar_aud:{_sha256_short(aid, 16)}"
+        if aud_mark in seen_ids:
+            continue
         rpath, excerpt = _read_completed_job_excerpt(
             {"result_path": meta.get("result_path"), "result_preview": meta.get("summary")},
             expected_cwd=m_wt or fallback_cwd,
@@ -2132,6 +2152,7 @@ def _find_completed_sidecar_audit_hint(st, cwd=None, consumed_out=None):
         )
         if not excerpt:
             continue
+        _seen_add(st, aud_mark)
         st["last_sidecar_audit_id"] = aid[:64]
         jid = _s(meta.get("job_id")) or aid
         if consumed_out is not None:
@@ -2351,29 +2372,24 @@ def _emit_sync_collect_analytics(b_root, plat, payload, dedup_key, *, task_id, t
         return None, True
     _with_session_state(plat, payload, _cb)
 
-def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat, synth_deadline, *, allow_4b=True):
-    dkey = _compute_digest_key_local(rel, sha)
-    dp_rel = f"04_SNAPSHOTS/digests/{dkey[:16]}.md"
-    rich_body = _build_rich_tier0_ast_digest(real_fp, rel, sha, proj_root, tier0_map)
-    used_4b, tried_4b, loc_md, eff_model = False, False, None, _read_local_llm_model_from_cache(cfg)
-    t_syn = time.monotonic()
-    rem = synth_deadline - t_syn
-    if allow_4b and rem >= 0.25 and _read_local_llm_health_cached_fast(cfg):
-        raw_txt = ""
+def _try_acquire_4b_sync_lock(b_root):
+    state_dir = _j(str(b_root), "00_STATE")
+    _ensure_secure_dir(state_dir)
+    lock_p = _j(state_dir, "local_4b_sync.lock")
+    lfd = None
+    try:
+        lfd = os.open(lock_p, os.O_CREAT | os.O_RDWR, 0o600)
         with contextlib.suppress(OSError):
-            with open(real_fp, "r", encoding="utf-8", errors="replace") as fh:
-                raw_txt = fh.read(24576)
-        if raw_txt.strip():
-            tried_4b = True
-            lu = (_s(cfg.get("local_llm_url")) or "http://127.0.0.1:11435/v1/chat/completions").rstrip("/")
-            with contextlib.suppress(Exception):
-                import pool_router as _pr  # type: ignore
-                loc_md = _pr.generate_local_4b_digest(rel, raw_txt, endpoint=lu, timeout_s=min(2.5, rem), cfg=cfg)
-                if loc_md:
-                    used_4b = True
-    full_md = f"{rich_body}\nSummary: {_sanitize_text(str(loc_md).strip())[:1600]}" if loc_md else rich_body
-    tid = f"csyn_{dkey[:12]}_{int(time.time() * 1000)}"
-    meta = {"key": dkey, "task_id": tid, "tier": ("tier1_4b_sync" if used_4b else "tier0_ast_sync"), "channel": ("local-llm" if used_4b else "tier0-ast"), "source": "coord_sync_digest", "files": [rel], "file_hashes": {rel: sha}, "sha256": sha, "schema_ver": "v1"}
+            os.chmod(lock_p, 0o600)
+        _flock_ex(lfd, nonblocking=True)
+        return lfd
+    except OSError:
+        if lfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(lfd)
+        return None
+
+def _write_sync_digest_artifact(b_root, dkey, dp_rel, full_md, meta, rel, sha, rcid):
     wrote = False
     with contextlib.suppress(Exception):
         import pool_router as _pr  # type: ignore
@@ -2386,10 +2402,47 @@ def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, pr
         _ensure_secure_dir(ddir)
         _atomic_write_bytes(_j(ddir, f"{dkey[:16]}.md"), full_md.encode("utf-8"), mode=0o600, fsync=False)
         _atomic_write_json(_j(ddir, f"{dkey[:16]}.meta.json"), {"created_at": time.time(), **meta}, mode=0o600, indent=None, fsync=False)
-    agy_sid = _resolve_agy_session_id_guard(payload) or _s(rcid) or _resolve_job_session_hash(plat, payload) or "default"
-    _emit_sync_collect_analytics(b_root, plat, payload, f"csyn:{agy_sid}:{sha}", task_id=tid, task_type="digest", channel=("local-llm" if used_4b else "tier0-ast"), web_model=(eff_model if used_4b else "tier0-ast"), raw_bytes=fsz, out_text=full_md, latency_s=(time.monotonic() - t_syn), source="coord_sync_digest", agy_sid=agy_sid, sha=sha, repo_name=(os.path.basename(proj_root) if proj_root else ""), digest_key=dkey)
-    summary = _extract_digest_summary_text(_j(str(b_root), dp_rel), max_chars=2400)
-    return dp_rel, summary, dkey, tid, used_4b, (tried_4b and not used_4b)
+
+def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat, synth_deadline, *, allow_4b=True):
+    dkey = _compute_digest_key_local(rel, sha)
+    dp_rel = f"04_SNAPSHOTS/digests/{dkey[:16]}.md"
+    lfd = _try_acquire_4b_sync_lock(b_root)
+    if lfd is None:
+        return "", "", dkey, "", False, False
+    try:
+        c_dp, c_sum = _read_cached_digest_summary(b_root, rel, sha, root_cid=rcid)
+        if c_dp and c_sum:
+            c_dk, c_tid = _read_digest_ref_meta(b_root, c_dp, rel, sha)
+            return c_dp, c_sum, (c_dk or dkey), c_tid, False, False
+        rich_body = _build_rich_tier0_ast_digest(real_fp, rel, sha, proj_root, tier0_map)
+        used_4b, tried_4b, loc_md, eff_model = False, False, None, _read_local_llm_model_from_cache(cfg)
+        t_syn = time.monotonic()
+        rem = synth_deadline - t_syn
+        if allow_4b and rem >= 0.25 and _read_local_llm_health_cached_fast(cfg):
+            raw_txt = ""
+            with contextlib.suppress(OSError):
+                with open(real_fp, "r", encoding="utf-8", errors="replace") as fh:
+                    raw_txt = fh.read(24576)
+            if raw_txt.strip():
+                tried_4b = True
+                lu = (_s(cfg.get("local_llm_url")) or "http://127.0.0.1:11435/v1/chat/completions").rstrip("/")
+                with contextlib.suppress(Exception):
+                    import pool_router as _pr  # type: ignore
+                    loc_md = _pr.generate_local_4b_digest(rel, raw_txt, endpoint=lu, timeout_s=min(2.5, rem), cfg=cfg)
+                    if loc_md:
+                        used_4b = True
+        full_md = f"{rich_body}\nSummary: {_sanitize_text(str(loc_md).strip())[:1600]}" if loc_md else rich_body
+        tid = f"csyn_{dkey[:12]}_{int(time.time() * 1000)}"
+        meta = {"key": dkey, "task_id": tid, "tier": ("tier1_4b_sync" if used_4b else "tier0_ast_sync"), "channel": ("local-llm" if used_4b else "tier0-ast"), "source": "coord_sync_digest", "files": [rel], "file_hashes": {rel: sha}, "sha256": sha, "schema_ver": "v1"}
+        _write_sync_digest_artifact(b_root, dkey, dp_rel, full_md, meta, rel, sha, rcid)
+        agy_sid = _resolve_agy_session_id_guard(payload) or _s(rcid) or _resolve_job_session_hash(plat, payload) or "default"
+        _emit_sync_collect_analytics(b_root, plat, payload, f"csyn:{agy_sid}:{sha}", task_id=tid, task_type="digest", channel=("local-llm" if used_4b else "tier0-ast"), web_model=(eff_model if used_4b else "tier0-ast"), raw_bytes=fsz, out_text=full_md, latency_s=(time.monotonic() - t_syn), source="coord_sync_digest", agy_sid=agy_sid, sha=sha, repo_name=(os.path.basename(proj_root) if proj_root else ""), digest_key=dkey)
+        summary = _extract_digest_summary_text(_j(str(b_root), dp_rel), max_chars=2400)
+        return dp_rel, summary, dkey, tid, used_4b, (tried_4b and not used_4b)
+    finally:
+        _flock_un(lfd)
+        with contextlib.suppress(OSError):
+            os.close(lfd)
 
 def _write_worker_context_packet(b_root, selected, cand_items):
     pkt_seed = json.dumps([[x[0], x[3]] for x in selected], separators=(",", ":"))
@@ -2510,8 +2563,9 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
             agy_sid = _resolve_agy_session_id_guard(payload) or _s(rcid)
             _emit("swarm_digest_inlined", plat, mode, payload, event_type="swarm_digest_inlined", tier=("cached" if cached_n > 0 else "tier0_map"), cached_count=cached_n, tier0_count=tier0_n, files=[x[0] for x in included], digest_keys=[x[4] for x in cached_items], result_paths=[x[3] for x in cached_items], file_shas=[x[5] for x in cached_items], task_ids=[x[6] for x in cached_items], agy_session_id=agy_sid, status="ok")
             max_tabs = _compute_m2_bg_web_tabs(cfg, b_root=b_root)
-            if missed and (time.monotonic() - t0) <= 6.0 and _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=max_tabs, cfg=cfg):
-                _emit("swarm_digest_predispatched", plat, mode, payload, event_type="swarm_digest_predispatched", files=[r for r, *_ in missed[:max(0, max_tabs)]], status="ok")
+            disp_files = []
+            if missed and (time.monotonic() - t0) <= 6.0 and _fire_and_forget_uds_digest(cwd, missed, payload, max_tabs=max_tabs, cfg=cfg, dispatched_out=disp_files):
+                _emit("swarm_digest_predispatched", plat, mode, payload, event_type="swarm_digest_predispatched", files=disp_files, status="ok")
             _emit("swarm_s1_injected", plat, mode, payload, event_type="swarm_s1_injected", tier="m2_map", worker_name=wname, status="ok")
             if extra_roots:
                 obs_git_roots = [r for r in extra_roots if _has_git_root(r)]
@@ -2918,7 +2972,7 @@ def _post_sync_4b_file_digest(cfg, rel_path, prompt_code, *, connect_timeout=0.2
     return (content or None), eff_model
 
 def _try_pre_read_digest(plat, payload, mode, reqs, cfg, base_cwd, ev_cwd, extra_wl, tid, eff_ttl):
-    if not reqs or not any((not r["is_outline"]) and (not _is_whitelisted_path(r["norm_path"], extra_wl)) and (r["width"] is None or r["width"] >= 150) and os.path.isfile(r["norm_path"]) for r in reqs):
+    if not reqs or not any((not r["is_outline"]) and (not _is_whitelisted_path(r["norm_path"], extra_wl)) and (r["width"] is None or r["width"] > 80) and os.path.isfile(r["norm_path"]) for r in reqs):
         return None
     def _chk(st):
         sa = st["bridge_started_at"]
@@ -2926,8 +2980,16 @@ def _try_pre_read_digest(plat, payload, mode, reqs, cfg, base_cwd, ev_cwd, extra
         dec_seen = bool(tid and (f"pre:{tid}:allow" in st["seen_tool_ids"] or f"pre:{tid}:deny" in st["seen_tool_ids"]))
         skip = bool(st["override_local_only"] or ip_ok or dec_seen)
         seen_fhs = {k[14:] for k in st["seen_tool_ids"] if isinstance(k, str) and k.startswith("digest_served:")}
-        return (skip, int(st["episode_id"]), seen_fhs), False
-    skip_digest, ep_id, seen_fhs = _with_session_state(plat, payload, _chk)
+        frl = dict(st.get("file_read_lines") or {})
+        fsc = dict(st.get("file_slice_counts") or {})
+        cum_lines = int(st.get("cum_read_lines") or 0)
+        distinct_files = len(
+            {k for k, v in frl.items() if v > 0}
+            | {k for k, v in fsc.items() if v > 0}
+            | {_sha256_short(p, 12) for p in (st.get("large_files") or ()) if isinstance(p, str) and p}
+        )
+        return (skip, int(st["episode_id"]), seen_fhs, frl, fsc, cum_lines, distinct_files), False
+    skip_digest, ep_id, seen_fhs, frl, fsc, cum_lines, distinct_files = _with_session_state(plat, payload, _chk)
     if skip_digest:
         return None
     cwd_real = os.path.realpath(base_cwd) if base_cwd else ""
@@ -2942,10 +3004,15 @@ def _try_pre_read_digest(plat, payload, mode, reqs, cfg, base_cwd, ev_cwd, extra
     agy_sid = _resolve_agy_session_id_guard(payload) or _s(rcid) or _resolve_job_session_hash(plat, payload) or "default"
     for req in reqs:
         np, w = req["norm_path"], req["width"]
-        if req["is_outline"] or _is_whitelisted_path(np, extra_wl) or not (w is None or w >= 150):
+        if req["is_outline"] or _is_whitelisted_path(np, extra_wl) or (w is not None and w <= 80):
             continue
         fh = _sha256_short(np, 12)
         if fh in seen_fhs or not os.path.isfile(np):
+            continue
+        is_wide = (w is None or w >= 150)
+        is_repeat_slice = (w is not None and w > 80) and (fsc.get(fh, 0) >= 1 or frl.get(fh, 0) >= 100)
+        is_burst_slice = (w is not None and w > 80) and (distinct_files >= 2 or cum_lines >= 250)
+        if not (is_wide or is_repeat_slice or is_burst_slice):
             continue
         fsz = 0
         with contextlib.suppress(OSError):
@@ -2971,7 +3038,7 @@ def _try_pre_read_digest(plat, payload, mode, reqs, cfg, base_cwd, ev_cwd, extra
             dkey, _ = _read_digest_ref_meta(b_root, dp_rel, rel_path, file_sha)
         else:
             ext = os.path.splitext(np)[1].lower()
-            if not ((w is None or w >= 250) and al > 350 and ext in _PRE_DIGEST_CODE_EXTS):
+            if (not is_wide) or not ((w is None or w >= 250) and al > 350 and ext in _PRE_DIGEST_CODE_EXTS):
                 continue
             if _HOT_SECRET_RE.search(rel_path) or _HOT_SECRET_RE.search(np) or b"\x00" in raw_bytes[:8192]:
                 continue
@@ -2986,19 +3053,8 @@ def _try_pre_read_digest(plat, payload, mode, reqs, cfg, base_cwd, ev_cwd, extra
             if not _read_local_llm_health_cached_fast(cfg):
                 _enqueue_cold_web()
                 continue
-            state_dir = _j(str(b_root), "00_STATE")
-            _ensure_secure_dir(state_dir)
-            lock_p = _j(state_dir, "local_4b_sync.lock")
-            lfd = None
-            try:
-                lfd = os.open(lock_p, os.O_CREAT | os.O_RDWR, 0o600)
-                with contextlib.suppress(OSError):
-                    os.chmod(lock_p, 0o600)
-                _flock_ex(lfd, nonblocking=True)
-            except OSError:
-                if lfd is not None:
-                    with contextlib.suppress(OSError):
-                        os.close(lfd)
+            lfd = _try_acquire_4b_sync_lock(b_root)
+            if lfd is None:
                 _enqueue_cold_web()
                 return None
             try:
@@ -3027,18 +3083,7 @@ def _try_pre_read_digest(plat, payload, mode, reqs, cfg, base_cwd, ev_cwd, extra
                     dp_rel = f"04_SNAPSHOTS/digests/{dkey[:16]}.md"
                     tid_4b = f"pr4b_{dkey[:12]}_{int(time.time() * 1000)}"
                     meta = {"key": dkey, "task_id": tid_4b, "tier": "tier1_4b_sync", "channel": "local-llm", "source": "pre_read_sync_4b", "files": [rel_path], "file_hashes": {rel_path: file_sha}, "sha256": file_sha, "schema_ver": "v1"}
-                    wrote = False
-                    with contextlib.suppress(Exception):
-                        import pool_router as _pr  # type: ignore
-                        if _pr.write_file_digest(dkey, full_md, meta=meta, root=b_root):
-                            wrote = True
-                            if rcid:
-                                _pr.update_swarm_digest_index(rcid, [rel_path], dp_rel, root=b_root, file_hashes={rel_path: file_sha})
-                    if not wrote:
-                        ddir = _j(str(b_root), "04_SNAPSHOTS", "digests")
-                        _ensure_secure_dir(ddir)
-                        _atomic_write_bytes(_j(ddir, f"{dkey[:16]}.md"), full_md.encode("utf-8"), mode=0o600, fsync=False)
-                        _atomic_write_json(_j(ddir, f"{dkey[:16]}.meta.json"), {"created_at": time.time(), **meta}, mode=0o600, indent=None, fsync=False)
+                    _write_sync_digest_artifact(b_root, dkey, dp_rel, full_md, meta, rel_path, file_sha, rcid)
                     summary = _extract_digest_summary_text(_j(str(b_root), dp_rel), max_chars=2400) or _sanitize_text(full_md)[:2400]
                     is_4b = True
             finally:
