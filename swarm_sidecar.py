@@ -87,8 +87,9 @@ WEB_LOG_CONV_COOLDOWN_S = 180.0
 P1_WEB_MIN_PACE_S = 25.0
 P1_LOCAL_MIN_PACE_S = 5.0
 P2_WEB_MIN_PACE_S = 30.0
+P_IDLE_WEB_MIN_PACE_S = 15.0
 HOT_FILE_MIN_LINES = 250
-HOT_FILE_MIN_READS = 2
+HOT_FILE_MIN_READS = 1
 HOT_FILE_MAX_BYTES = 2097152
 DIRTY_FILE_MIN_LINES = 200
 DIRTY_DIGEST_HASH_DEBOUNCE_S = 10.0
@@ -139,11 +140,13 @@ SKIP_DYNAMIC_STATE_SEGS = (
 SIDECAR_SOURCES = frozenset({"swarm_sidecar_audit", "swarm_sidecar_log", "swarm_sidecar_digest"})
 _CODE_EXTS = frozenset(
     ".py .ts .tsx .js .jsx .mjs .cjs .go .rs .cpp .cc .cxx .c .h .hpp "
-    ".java .kt .swift .sh .sql .yaml .yml .toml .json".split()
+    ".java .kt .swift .sh .sql .yaml .yml .toml".split()
 )
 _SRC_PRIORITY_EXTS = frozenset(
     ".py .ts .tsx .js .jsx .mjs .cjs .go .rs .cpp .cc .cxx .c .h .hpp .java .kt .swift .sh .sql".split()
 )
+_SKIP_DIGEST_DIR_SEGS = ("/benchmarks/baselines/", "/schemas/")
+_SHA_INDEX_BACKFILLED = False
 _DOC_EXTS = frozenset(".md .rst .txt".split())
 _CFG_EXTS = frozenset(".toml .yaml .yml .json .ini .cfg".split())
 _SECRET_BASENAME_RE = re.compile(
@@ -195,6 +198,10 @@ def _load_sidecar_config(cfg: Optional[Mapping[str, Any]] = None) -> Dict[str, A
         out["sidecar_enabled"] = bool(raw["sidecar_enabled"])
     else:
         out["sidecar_enabled"] = True
+    if "sidecar_max_concurrency" in raw and raw["sidecar_max_concurrency"] is not None:
+        sc_cap = _opt_int(raw["sidecar_max_concurrency"])
+        if sc_cap is not None:
+            out["sidecar_max_concurrency"] = sc_cap
     return out
 
 
@@ -393,17 +400,10 @@ def evaluate_governor(
     st = _normalize_state(state) if state is not None else _load_state(b_root)
 
     pace_base = float(eff_cfg.get("launch_pace_seconds") or 3.0)
-    p1_pace = max(P1_WEB_MIN_PACE_S, pace_base * 5.0)
     p1_local_pace = P1_LOCAL_MIN_PACE_S
-    p2_pace = max(P2_WEB_MIN_PACE_S, pace_base * 2.0)
     last_p1 = _opt_float(st.get("last_p1_at"))
     last_p1_local = _opt_float(st.get("last_p1_local_at"))
     last_p2 = _opt_float(st.get("last_p2_at"))
-    next_p1_in_s = 0.0 if last_p1 is None else round(max(0.0, p1_pace - max(0.0, eff_now - last_p1)), 3)
-    next_p1_local_in_s = (
-        0.0 if last_p1_local is None else round(max(0.0, p1_local_pace - max(0.0, eff_now - last_p1_local)), 3)
-    )
-    next_p2_in_s = 0.0 if last_p2 is None else round(max(0.0, p2_pace - max(0.0, eff_now - last_p2)), 3)
 
     max_tabs = resolve_max_parallel_tabs(cfg=eff_cfg, env=os.environ)
     max_heavy = resolve_max_heavy_tabs(max_slots=max_tabs, cfg=eff_cfg, env=os.environ)
@@ -443,6 +443,25 @@ def evaluate_governor(
     non_sidecar_slots = max(0, busy_slots - sidecar_web_active)
     p0_active = max(p0_bg_web, non_sidecar_slots)
 
+    fast_idle = (p0_active == 0) and (free_slots >= 6)
+    p1_pace = max(P_IDLE_WEB_MIN_PACE_S if fast_idle else P1_WEB_MIN_PACE_S, pace_base * 5.0)
+    p2_pace = max(P_IDLE_WEB_MIN_PACE_S if fast_idle else P2_WEB_MIN_PACE_S, pace_base * 2.0)
+    next_p1_in_s = 0.0 if last_p1 is None else round(max(0.0, p1_pace - max(0.0, eff_now - last_p1)), 3)
+    next_p1_local_in_s = (
+        0.0 if last_p1_local is None else round(max(0.0, p1_local_pace - max(0.0, eff_now - last_p1_local)), 3)
+    )
+    next_p2_in_s = 0.0 if last_p2 is None else round(max(0.0, p2_pace - max(0.0, eff_now - last_p2)), 3)
+
+    cfg_cap = _opt_int(eff_cfg.get("sidecar_max_concurrency"))
+    if p0_active == 0 and max_slots >= 6:
+        if cfg_cap is not None and cfg_cap >= 1:
+            sidecar_cap = min(max(1, max_slots - 1), cfg_cap)
+        else:
+            sidecar_cap = min(4, max(2, free_slots - 4))
+    else:
+        base_cap = min(2, max(1, max_tabs - 1))
+        sidecar_cap = min(base_cap, cfg_cap) if (cfg_cap is not None and cfg_cap >= 1) else base_cap
+
     def _result(web_ok: bool, web_rsn: str, loc_ok: bool, loc_rsn: str) -> Dict[str, Any]:
         return {
             "web_allowed": bool(web_ok),
@@ -454,6 +473,9 @@ def evaluate_governor(
             "heavy_busy": int(heavy_busy),
             "p0_active": int(p0_active),
             "sidecar_active": int(sidecar_web_active),
+            "sidecar_cap": int(sidecar_cap),
+            "p1_pace_s": float(p1_pace),
+            "p2_pace_s": float(p2_pace),
             "next_p1_in_s": float(next_p1_in_s),
             "next_p1_local_in_s": float(next_p1_local_in_s),
             "next_p2_in_s": float(next_p2_in_s),
@@ -521,7 +543,6 @@ def evaluate_governor(
     if free_slots < 2:
         return _result(False, f"insufficient_free_slots:{free_slots}<2", local_allowed, local_reason)
 
-    sidecar_cap = min(2, max(1, max_tabs - 1))
     if sidecar_web_active >= sidecar_cap:
         return _result(False, f"sidecar_concurrency_cap:{sidecar_web_active}>={sidecar_cap}", local_allowed, local_reason)
 
@@ -1875,12 +1896,16 @@ def _eval_digest_candidate(
     if _is_dynamic_state_path(raw_path):
         return None
     p = Path(raw_path)
+    base_l = p.name.lower()
+    if base_l == "package-lock.json" or base_l.endswith(".lock"):
+        return None
     if not p.is_file() or p.suffix.lower() not in _CODE_EXTS:
         return None
     with contextlib.suppress(OSError):
         real_p = Path(os.path.realpath(str(p)))
         norm_key = real_p.as_posix()
-        if _is_dynamic_state_path(norm_key):
+        norm_l = "/" + norm_key.lstrip("/").lower()
+        if _is_dynamic_state_path(norm_key) or any(seg in norm_l for seg in _SKIP_DIGEST_DIR_SEGS):
             return None
         if _digest_cooldown_active(dhist, norm_key, eff_now):
             return None
@@ -1905,7 +1930,8 @@ def _eval_digest_candidate(
             else:
                 rel = real_p.name
                 proj = str(real_p.parent)
-        if _is_secret_rel_path(rel) or _is_dynamic_state_path(rel):
+        rel_l = "/" + rel.lstrip("/").lower()
+        if _is_secret_rel_path(rel) or _is_dynamic_state_path(rel) or any(seg in rel_l for seg in _SKIP_DIGEST_DIR_SEGS):
             return None
         fsha = hashlib.sha256(raw_bytes).hexdigest()
         prev_d = dhist.get(norm_key) if isinstance(dhist.get(norm_key), Mapping) else {}
@@ -2043,7 +2069,9 @@ def _produce_hot_digests(
     cands: List[Tuple[int, int, str, str, str, str, str]] = []
     for raw_p, meta in hot_reads.items():
         cnt = int((meta.get("count") if isinstance(meta, Mapping) else meta) or 0)
-        if cnt < HOT_FILE_MIN_READS:
+        ext = Path(str(raw_p)).suffix.lower()
+        min_reads = HOT_FILE_MIN_READS if ext in _SRC_PRIORITY_EXTS else max(2, HOT_FILE_MIN_READS)
+        if cnt < min_reads:
             continue
         root_cid = str(meta.get("conv_id") or "swarm_sidecar") if isinstance(meta, Mapping) else "swarm_sidecar"
         cand = _eval_digest_candidate(
@@ -2268,6 +2296,17 @@ def _format_prio_tag(raw_prio: Any) -> str:
     return "P2"
 
 
+def _maybe_backfill_digest_sha_index(b_root: Path) -> None:
+    global _SHA_INDEX_BACKFILLED
+    if _SHA_INDEX_BACKFILLED:
+        return
+    pr = _try_mod("pool_router")
+    if pr is not None and hasattr(pr, "backfill_digest_sha_index"):
+        with contextlib.suppress(Exception):
+            pr.backfill_digest_sha_index(b_root)
+    _SHA_INDEX_BACKFILLED = True
+
+
 def _run_once_unlocked(
     b_root: Path,
     eff_cfg: Dict[str, Any],
@@ -2276,6 +2315,8 @@ def _run_once_unlocked(
     eff_now: float,
 ) -> Dict[str, Any]:
     os.environ.pop("AGY_BRIDGE_COLD", None)
+    if not dry_run:
+        _maybe_backfill_digest_sha_index(b_root)
     state = _load_state(b_root)
 
     harvested = _harvest_active_jobs(b_root, state, eff_now, dry_run=dry_run)
