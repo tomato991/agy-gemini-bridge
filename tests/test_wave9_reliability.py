@@ -505,7 +505,7 @@ def test_w9_streaming_watchdog_budgets_and_all_three_tiers(
         monkeypatch.delenv(k, raising=False)
 
     b_hyd = web_relay.resolve_stream_watchdog_budgets("4 Hydrogen", "High", None)
-    assert (b_hyd["ttft_s"], b_hyd["stream_idle_s"], b_hyd["thinking_idle_s"], b_hyd["max_wall_s"]) == (25.0, 30.0, 45.0, 150.0)
+    assert (b_hyd["ttft_s"], b_hyd["stream_idle_s"], b_hyd["thinking_idle_s"], b_hyd["max_wall_s"]) == (25.0, 30.0, 120.0, 150.0)
 
     b_neon = web_relay.resolve_stream_watchdog_budgets("4 Neon", "XHigh", None)
     assert (b_neon["ttft_s"], b_neon["stream_idle_s"], b_neon["thinking_idle_s"], b_neon["max_wall_s"]) == (45.0, 30.0, 180.0, 240.0)

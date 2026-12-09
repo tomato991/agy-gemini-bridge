@@ -256,7 +256,7 @@ def test_w95_resolve_stream_watchdog_budgets_model_and_env_overrides(
 
     b_hyd = web_relay.resolve_stream_watchdog_budgets("4 Hydrogen", "High", None)
     assert b_hyd["stream_idle_s"] == 30.0
-    assert b_hyd["thinking_idle_s"] == 45.0
+    assert b_hyd["thinking_idle_s"] == 120.0
     assert b_hyd["ttft_s"] == 25.0
     assert b_hyd["max_wall_s"] == 150.0
 
