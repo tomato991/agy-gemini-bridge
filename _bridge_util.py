@@ -773,3 +773,242 @@ def build_tier0_file_map(path: PathLike, rel_label: str, max_symbols: int = 12) 
     else:
         body = f"L1-L{max(1, lc)}"
     return lc, sha, f"{rel_label} ({lc}L): {body}"
+
+
+_PROXY_FLAG_PORT_RE = re.compile(r"(?:^|[=/@])(?:[A-Za-z0-9_.-]+|\[[0-9a-fA-F:]+\]):(\d{1,5})(?:$|[/?#])")
+_CHROME_PID_CACHE: Dict[str, Tuple[int, Optional[str], float]] = {}
+
+
+def probe_slot_locks_fast(
+    bridge_root: Optional[PathLike] = None,
+    max_parallel: Optional[int] = None,
+    max_heavy: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Non-blocking flock probe for slot_{0..k-1}.lock and heavy_{0..h-1}.lock."""
+    k = resolve_max_parallel_tabs(explicit=max_parallel)
+    h = resolve_max_heavy_tabs(explicit=max_heavy, max_slots=k)
+    sdir = resolve_bridge_root(bridge_root) / "00_STATE"
+    legacy = _is_flock_held(sdir / "browser_harness.lock")
+    bdir = sdir / "browser_slots"
+    busy = [i for i in range(k) if _is_flock_held(bdir / f"slot_{i}.lock")]
+    h_busy = [i for i in range(h) if _is_flock_held(bdir / f"heavy_{i}.lock")]
+    return {
+        "max_slots": k,
+        "busy_slots": len(busy),
+        "free_slots": 0 if legacy else max(0, k - len(busy)),
+        "busy_slot_ids": busy,
+        "legacy_lock_held": legacy,
+        "all_busy": legacy or len(busy) >= k,
+        "max_heavy_slots": h,
+        "heavy_busy_slots": len(h_busy),
+        "heavy_free_slots": 0 if legacy else max(0, h - len(h_busy)),
+        "heavy_busy_slot_ids": h_busy,
+        "heavy_all_busy": legacy or len(h_busy) >= h,
+    }
+
+
+def resolve_git_common_dir(path: PathLike) -> Optional[str]:
+    """Resolve canonical realpath of the git common directory for a worktree or file path."""
+    p_str = str(path or "").strip()
+    if not p_str:
+        return None
+    cand = Path(p_str)
+    cwd = cand if cand.is_dir() else cand.parent
+    if not cwd.is_dir():
+        return None
+    with contextlib.suppress(OSError, ValueError, RuntimeError, TimeoutError):
+        proc = _run_git(cwd, ["rev-parse", "--git-common-dir"], timeout=1.0)
+        if proc.returncode == 0 and (raw := proc.stdout.strip()):
+            gp = Path(raw)
+            if not gp.is_absolute():
+                gp = cwd / gp
+            return os.path.realpath(str(gp))
+    return None
+
+
+def is_digest_cached_on_disk(
+    bridge_root: Optional[PathLike],
+    digest_key: str,
+    expected_sha_prefix: Optional[str] = None,
+) -> bool:
+    """Return True when 04_SNAPSHOTS/digests/<key[:16]>.md exists, is non-empty, and matches optional SHA prefix."""
+    k = str(digest_key or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{16,64}", k):
+        return False
+    ddir = resolve_bridge_root(bridge_root) / "04_SNAPSHOTS" / "digests"
+    stem = k[:16]
+    md_p = ddir / f"{stem}.md"
+    try:
+        if not md_p.is_file() or md_p.stat().st_size <= 0:
+            return False
+        if not md_p.read_text(encoding="utf-8", errors="replace").strip():
+            return False
+    except OSError:
+        return False
+    if expected_sha_prefix is None or not str(expected_sha_prefix).strip():
+        return True
+    want = str(expected_sha_prefix).strip().lower()
+    meta_p = ddir / f"{stem}.meta.json"
+    try:
+        meta = json.loads(meta_p.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    for fk in ("file_sha256", "artifact_content_sha256"):
+        val = str(meta.get(fk) or "").strip().lower()
+        if len(val) >= 8 and (val.startswith(want) or want.startswith(val)):
+            return True
+    fhashes = meta.get("file_hashes")
+    if isinstance(fhashes, Mapping):
+        for v in fhashes.values():
+            val = str(v or "").strip().lower()
+            if len(val) >= 8 and (val.startswith(want) or want.startswith(val)):
+                return True
+    return False
+
+
+def read_web_circuit_breaker(
+    bridge_root: Optional[PathLike] = None,
+    *,
+    now: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Read <bridge_root>/00_STATE/web_circuit_breaker.json; return active breaker dict iff unexpired."""
+    bp = resolve_bridge_root(bridge_root) / "00_STATE" / "web_circuit_breaker.json"
+    cur_now = float(now) if now is not None else time.time()
+    try:
+        if not bp.is_file():
+            return None
+        raw = json.loads(bp.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(raw, dict):
+            return None
+        exp = raw.get("expires_at_ts")
+        if exp is None or isinstance(exp, bool):
+            return None
+        if float(exp) > cur_now:
+            return raw
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _read_cmdline_args(cmdline_path: str) -> Optional[List[str]]:
+    with contextlib.suppress(OSError), open(cmdline_path, "rb") as fh:
+        raw = fh.read(8192)
+        if raw:
+            return [part.decode("utf-8", errors="ignore").strip() for part in raw.split(b"\x00") if part]
+    return None
+
+
+def _extract_chrome_proxy_port(args: Sequence[str]) -> Optional[int]:
+    for idx, arg in enumerate(args):
+        val: Optional[str] = None
+        if arg.startswith("--proxy-server="):
+            val = arg.split("=", 1)[1].strip()
+        elif arg == "--proxy-server" and idx + 1 < len(args):
+            val = args[idx + 1].strip()
+        if val:
+            m = _PROXY_FLAG_PORT_RE.search(val)
+            if m and 1 <= (port := int(m.group(1))) <= 65535:
+                return port
+    return None
+
+
+def _is_main_chrome_args(args: Sequence[str]) -> bool:
+    if not args:
+        return False
+    exe_l = args[0].lower()
+    if not any(tok in exe_l for tok in ("chrome", "chromium", "brave", "msedge")):
+        return False
+    return not any(a.startswith("--type=") for a in args[1:])
+
+
+def _find_chrome_cmdline(proc_root: str) -> Tuple[Optional[int], Optional[List[str]]]:
+    now_m = time.monotonic()
+    cached = _CHROME_PID_CACHE.get(proc_root)
+    if cached is not None and (now_m - cached[2]) <= 5.0:
+        cpid, cticks, _ = cached
+        if pid_alive_exact(cpid, cticks, proc_root=proc_root):
+            cargs = _read_cmdline_args(os.path.join(proc_root, str(cpid), "cmdline"))
+            if cargs and _is_main_chrome_args(cargs):
+                return cpid, cargs
+        _CHROME_PID_CACHE.pop(proc_root, None)
+
+    if not os.path.isdir(proc_root):
+        return None, None
+    best: Tuple[int, Optional[int], Optional[List[str]]] = (-1, None, None)
+    with contextlib.suppress(OSError), os.scandir(proc_root) as it:
+        for ent in it:
+            if not ent.name.isdigit():
+                continue
+            comm_p = os.path.join(ent.path, "comm")
+            if os.path.isfile(comm_p):
+                with contextlib.suppress(OSError), open(comm_p, "rb") as cfh:
+                    cname = cfh.read(32).lower()
+                if not any(tok in cname for tok in (b"chrom", b"brave", b"edge")):
+                    continue
+            args = _read_cmdline_args(os.path.join(ent.path, "cmdline"))
+            if not args or not _is_main_chrome_args(args):
+                continue
+            score = 2 if any(a.startswith("--remote-debugging-port") for a in args[1:]) else (1 if any(a.startswith("--proxy-server") for a in args[1:]) else 0)
+            if score > best[0]:
+                best = (score, int(ent.name), args)
+                if score == 2:
+                    break
+    if best[1] is not None:
+        _CHROME_PID_CACHE[proc_root] = (best[1], proc_start_ticks(best[1], proc_root=proc_root), now_m)
+    return best[1], best[2]
+
+
+def audit_chrome_proxy_split_brain(
+    chrome_pid: Optional[int] = None,
+    expected_port: Optional[int] = None,
+    check_7897_listener: bool = True,
+    *,
+    proc_root: str = "/proc",
+    port_probe: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Audit Chrome --proxy-server= port vs expected_port or active 127.0.0.1:7897 listener."""
+    exp_port: Optional[int] = None
+    if expected_port is not None and not isinstance(expected_port, bool):
+        with contextlib.suppress(TypeError, ValueError):
+            if 1 <= (ep := int(expected_port)) <= 65535:
+                exp_port = ep
+    elif (raw_ep := os.environ.get("AGY_BRIDGE_EXPECTED_PROXY_PORT", "").strip()).isdigit():
+        if 1 <= (ep := int(raw_ep)) <= 65535:
+            exp_port = ep
+
+    found_pid: Optional[int] = None
+    args: Optional[List[str]] = None
+    if chrome_pid is not None and not isinstance(chrome_pid, bool):
+        with contextlib.suppress(TypeError, ValueError):
+            if (cp := int(chrome_pid)) > 0:
+                found_pid = cp
+                args = _read_cmdline_args(os.path.join(proc_root, str(cp), "cmdline"))
+    else:
+        found_pid, args = _find_chrome_cmdline(proc_root)
+
+    chrome_found = args is not None
+    actual_port = _extract_chrome_proxy_port(args) if args else None
+    listener_7897: Optional[bool] = None
+    split_brain = False
+    reason = "ok"
+
+    if chrome_found and exp_port is not None:
+        if actual_port != exp_port:
+            split_brain = True
+            reason = f"proxy_split_brain:{actual_port}!={exp_port}"
+    elif check_7897_listener and actual_port == 7890:
+        listener_7897 = bool(port_probe(7897)) if callable(port_probe) else _probe_tcp_loopback(7897, timeout=0.01)
+        if listener_7897:
+            split_brain = True
+            reason = "proxy_split_brain:7890!=7897"
+
+    return {
+        "split_brain": split_brain,
+        "reason": reason,
+        "chrome_pid": found_pid,
+        "actual_port": actual_port,
+        "expected_port": exp_port,
+        "listener_7897": listener_7897,
+    }
