@@ -12,6 +12,7 @@ from typing import Any, Dict, List
 
 import pytest
 
+import _bridge_util
 import analytics
 import usage_report
 
@@ -416,6 +417,8 @@ def test_b29_today_only_elapsed_local_hours_and_local_since_date(
     monkeypatch.setattr(usage_report, "datetime", _FixedDatetime)
     monkeypatch.setattr(analytics, "datetime", _FixedDatetime)
     monkeypatch.setattr(usage_report.time, "time", lambda: fixed_ts)
+    monkeypatch.setattr(_bridge_util, "_local_today_str", lambda: "2026-12-08")
+    monkeypatch.setattr(analytics, "_local_today_str", lambda: "2026-12-08")
 
     broot = isolated_env["bridge_root"]
     t_dir = isolated_env["telemetry"]
@@ -453,6 +456,8 @@ def test_b29_guard_funnel_local_day_buckets_across_utc_midnight_and_v6_rebuild(
     monkeypatch.setattr(usage_report, "datetime", _FixedDatetime)
     monkeypatch.setattr(analytics, "datetime", _FixedDatetime)
     monkeypatch.setattr(usage_report.time, "time", lambda: fixed_ts)
+    monkeypatch.setattr(_bridge_util, "_local_today_str", lambda: "2026-12-08")
+    monkeypatch.setattr(analytics, "_local_today_str", lambda: "2026-12-08")
 
     broot = isolated_env["bridge_root"]
     t_dir = isolated_env["telemetry"]
