@@ -141,3 +141,74 @@ def build_brain_handoff(conv_id: str, *, project_dir: Optional[Union[str, Path]]
     final_md, extra_red = _sanitize_block("\n".join(sections).strip() + "\n")
     final_md = _trunc(final_md, capped)
     return {"conversation_id": resolved_id, "brain_dir": str(brain_dir), "handoff_md": final_md, "bytes": len(final_md.encode("utf-8")), "max_bytes": capped, "redaction_count": total_red + extra_red, "turns_included": len(raw_turns), "artifacts_included": [a["name"] for a in artifacts], "has_checkpoint": bool(ckpt)}
+
+
+def build_structured_handoff_template(
+    *,
+    goal: str,
+    project_dir: Optional[Union[str, Path]] = None,
+    decisions: Optional[Sequence[str]] = None,
+    verified_gates: Optional[Sequence[str]] = None,
+    open_next_steps: Optional[Sequence[str]] = None,
+    cached_digest_refs: Optional[Sequence[str]] = None,
+    max_bytes: int = DEFAULT_HANDOFF_MAX_BYTES,
+) -> Dict[str, Any]:
+    """Build a deterministic, <=40K-token-safe structured state handoff card (Wave 11 W11-2)."""
+    import hashlib
+    capped = max(2048, min(HARD_HANDOFF_MAX_BYTES, int(max_bytes)))
+    mod_files: List[Dict[str, str]] = []
+    branch_name = ""
+    if project_dir and (p := Path(project_dir).expanduser().resolve()).is_dir():
+        with contextlib.suppress(Exception):
+            br = _run_git(p, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=5)
+            if br.returncode == 0:
+                branch_name = (br.stdout or "").strip()
+            st = _run_git(p, ["status", "--short"], timeout=5)
+            if st.returncode == 0:
+                for ln in (st.stdout or "").splitlines()[:40]:
+                    if len(ln) < 4:
+                        continue
+                    code, rel = ln[:2].strip(), ln[3:].strip().strip('"')
+                    if is_excluded_rel_path(rel)[0]:
+                        mod_files.append({"status": code, "path": "[EXCLUDED_SENSITIVE_FILE]", "sha256": ""})
+                        continue
+                    fp = p / rel
+                    sha = ""
+                    if fp.is_file():
+                        with contextlib.suppress(OSError):
+                            sha = hashlib.sha256(fp.read_bytes()).hexdigest()[:12]
+                    mod_files.append({"status": code, "path": rel, "sha256": sha})
+
+    lines = [
+        "## Structured Handoff State (Wave 11)",
+        "",
+        f"- **Active Goal**: {goal.strip()[:600]}",
+    ]
+    if branch_name:
+        lines.append(f"- **Branch**: `{branch_name}`")
+    if mod_files:
+        lines.extend(["", "### Modified Files (SHA-256)"])
+        for mf in mod_files:
+            sfx = f" (`sha={mf['sha256']}`)" if mf["sha256"] else ""
+            lines.append(f"- `{mf['status']}` `{mf['path']}`{sfx}")
+    if decisions:
+        lines.extend(["", "### Key Decisions", *(f"- {str(d).strip()[:240]}" for d in decisions[:15] if str(d).strip())])
+    if verified_gates:
+        lines.extend(["", "### Verified Gates", *(f"- {str(g).strip()[:240]}" for g in verified_gates[:15] if str(g).strip())])
+    if open_next_steps:
+        lines.extend(["", "### Open Next Steps", *(f"- {str(s).strip()[:240]}" for s in open_next_steps[:15] if str(s).strip())])
+    if cached_digest_refs:
+        lines.extend(["", "### Cached Digest Refs", *(f"- `{str(r).strip()[:160]}`" for r in cached_digest_refs[:20] if str(r).strip())])
+
+    raw_md = "\n".join(lines).strip() + "\n"
+    clean_md, red_cnt = _sanitize_block(raw_md)
+    clean_md = _trunc(clean_md, capped)
+    return {
+        "schema_version": "1.0",
+        "handoff_md": clean_md,
+        "bytes": len(clean_md.encode("utf-8")),
+        "max_bytes": capped,
+        "redaction_count": red_cnt,
+        "branch": branch_name,
+        "modified_files_count": len(mod_files),
+    }
