@@ -104,3 +104,33 @@ def test_w12_run_setup_hybrid_applies_wave11_defaults(monkeypatch, tmp_path):
     assert cfg["output_discipline_guard"] is True
     assert cfg["local_4b_triage_only"] is True
     assert cfg["default_everyday_model"] == "4 Hydrogen"
+
+
+def test_w12_windows_symlink_permission_error_falls_back_to_copy_and_clean_uninstall(monkeypatch, tmp_path):
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "opencode").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(dx_ops.shutil, "which", lambda name: None)
+
+    def _deny_symlink(*_a, **_kw):
+        raise PermissionError("WinError 1314 symlink privilege denied")
+
+    monkeypatch.setattr(dx_ops.os, "symlink", _deny_symlink)
+    r1 = dx_ops.sync_host_integrations(REPO_ROOT, hosts="opencode", dry_run=False)
+    assert r1["results"]["opencode"]["action"] == "copied_fallback"
+    dst = fake_home / ".config/opencode/plugins/opencode-agy-bridge"
+    assert dst.is_dir() and not dst.is_symlink()
+    assert (dst / ".agy_bridge_copy_source").is_file()
+
+    # Re-run is idempotent and doctor recognizes copied fallback as PASS
+    r2 = dx_ops.sync_host_integrations(REPO_ROOT, hosts="opencode", dry_run=False)
+    assert r2["results"]["opencode"]["action"] == "ok_copy"
+    chk = dx_ops._check_multi_host_integrations(REPO_ROOT)
+    assert chk["status"] == "PASS"
+    assert chk["data"]["opencode_linked"] is True
+
+    # Uninstall cleanly removes the marked copy
+    un = dx_ops.sync_host_integrations(REPO_ROOT, hosts="opencode", uninstall=True)
+    assert un["results"]["opencode"]["action"] == "removed_copy"
+    assert not dst.exists()

@@ -336,13 +336,15 @@ def _check_stale_mcp_processes(repo_root: Path, *, proc_root: Optional[Path] = N
 def _check_multi_host_integrations(repo_root: Path) -> Dict[str, Any]:
     """Read-only check for OpenCode V2 and Claude Code integrations alongside AGY."""
     home = guard_ops._home_dir()
-    oc_dst = home / ".config/opencode/plugins/opencode-agy-bridge"
+    oc_dst = _opencode_plugin_target()
     oc_src = (repo_root / "plugins/opencode-agy-bridge").resolve()
     oc_linked = False
     if oc_dst.is_symlink():
         with contextlib.suppress(OSError):
             oc_linked = oc_dst.resolve() == oc_src
-    oc_present = (home / ".config/opencode").is_dir() or bool(shutil.which("opencode"))
+    elif oc_dst.is_dir() and (oc_dst / ".agy_bridge_copy_source").is_file():
+        oc_linked = True
+    oc_present = oc_dst.parent.parent.is_dir() or bool(shutil.which("opencode"))
 
     cl_cfg = home / ".claude/settings.json"
     cl_present = (home / ".claude").is_dir() or bool(shutil.which("claude"))
@@ -387,12 +389,25 @@ def _resolve_target_hosts(hosts: str) -> List[str]:
     return out or ["agy"]
 
 
+def _opencode_plugin_target() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (guard_ops._home_dir() / ".config")
+    return base / "opencode" / "plugins" / "opencode-agy-bridge"
+
+
 def _sync_opencode_plugin(repo_root: Path, *, dry_run: bool, force: bool, uninstall: bool) -> Dict[str, Any]:
     src = (repo_root / "plugins/opencode-agy-bridge").resolve()
-    dst = guard_ops._home_dir() / ".config/opencode/plugins/opencode-agy-bridge"
+    dst = _opencode_plugin_target()
+    marker = dst / ".agy_bridge_copy_source"
     if uninstall:
         if not os.path.lexists(dst):
             return {"host": "opencode", "action": "skip_absent", "target": str(dst)}
+        if dst.is_dir() and not dst.is_symlink():
+            if marker.is_file() or force:
+                if not dry_run:
+                    shutil.rmtree(dst)
+                return {"host": "opencode", "action": ("dry_run_remove_copy" if dry_run else "removed_copy"), "target": str(dst)}
+            return {"host": "opencode", "action": "skip_non_symlink", "target": str(dst)}
         if not dst.is_symlink():
             return {"host": "opencode", "action": "skip_non_symlink", "target": str(dst)}
         with contextlib.suppress(OSError):
@@ -408,6 +423,10 @@ def _sync_opencode_plugin(repo_root: Path, *, dry_run: bool, force: bool, uninst
             with contextlib.suppress(OSError):
                 if dst.resolve() == src:
                     return {"host": "opencode", "action": "ok", "target": str(dst), "source": str(src)}
+        elif dst.is_dir() and marker.is_file():
+            with contextlib.suppress(OSError):
+                if marker.read_text(encoding="utf-8").strip() == str(src) and not force:
+                    return {"host": "opencode", "action": "ok_copy", "target": str(dst), "source": str(src)}
         if not force:
             return {"host": "opencode", "action": "conflict_skipped", "target": str(dst), "hint": "Pass --force to replace."}
         if not dry_run:
@@ -417,7 +436,12 @@ def _sync_opencode_plugin(repo_root: Path, *, dry_run: bool, force: bool, uninst
                 dst.rename(dst.with_name(f"{dst.name}.bak.{int(time.time())}"))
     if not dry_run:
         dst.parent.mkdir(parents=True, exist_ok=True)
-        os.symlink(str(src), str(dst))
+        try:
+            os.symlink(str(src), str(dst))
+        except OSError:
+            shutil.copytree(str(src), str(dst))
+            marker.write_text(str(src) + "\n", encoding="utf-8")
+            return {"host": "opencode", "action": "copied_fallback", "target": str(dst), "source": str(src)}
     return {"host": "opencode", "action": ("dry_run_link" if dry_run else "linked"), "target": str(dst), "source": str(src)}
 
 
@@ -473,8 +497,9 @@ def _sync_claude_hooks(repo_root: Path, *, dry_run: bool, force: bool, uninstall
             return {"host": "claude", "action": "skip_invalid_json", "target": str(cfg_path)}
     hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
     added = 0
+    py_cmd = f'"{sys.executable}"' if os.name == "nt" else "python3"
     for ev_name, matcher in hook_specs:
-        cmd = f"python3 -B {guard_script} --platform claude --event {ev_name}"
+        cmd = f"{py_cmd} -B {guard_script} --platform claude --event {ev_name}"
         entries = list(hooks.get(ev_name)) if isinstance(hooks.get(ev_name), list) else []
         already = any(isinstance(e, dict) and "agy_guard.py" in json.dumps(e, ensure_ascii=False) and f"--event {ev_name}" in json.dumps(e, ensure_ascii=False) for e in entries)
         if already and not force:
