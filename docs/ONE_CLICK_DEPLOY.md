@@ -15,7 +15,10 @@ curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/in
 # Install without background autostart services (autostart is ON by default)
 curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash -s -- --no-autostart
 
-# Wire all supported hosts explicitly (autostart is already ON by default on Linux systemd & macOS launchd)
+# Wire all 7 Google AI Ultra pilot coding agents (OpenCode, Pi, omp, Amp, Hermes, OpenClaw, fx) + AGY
+curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash -s -- --hosts ultra
+
+# Wire all 9 supported hosts explicitly (autostart is already ON by default on Linux systemd & macOS launchd)
 curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash -s -- --hosts all
 ```
 
@@ -30,9 +33,15 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
 
 1. **Zero-Friction Bootstrap**: Clones (or safely fast-forwards clean checkouts) into `~/.local/share/agy-gemini-bridge` (override via `AGY_BRIDGE_INSTALL_DIR`, `AGY_BRIDGE_REPO_URL`, `AGY_BRIDGE_REF`).
 2. **CLI Wrappers**: Symlinks `agy-bridge` and `bridge-usage` into `~/.local/bin` (override via `--prefix`).
-3. **Auto-Detected Multi-Host Wiring (`--hosts auto|all|agy,opencode,claude`)**:
+3. **Auto-Detected Multi-Host Wiring (`--hosts auto|all|ultra|csv`)**:
    - **AGY CLI**: Symlinks `~/.gemini/config/plugins/agy-gemini-bridge` (Hot-MCP + 5 lifecycle hooks) and `~/.agents/skills/agy-gemini-bridge`.
-   - **OpenCode V2**: Symlinks `~/.config/opencode/plugins/opencode-agy-bridge` (native V2 `execute.after` zero-step compactor, zero edits to `opencode.json`).
+   - **OpenCode V2** *(Google AI Ultra Pilot)*: Symlinks `~/.config/opencode/plugins/opencode-agy-bridge` (native V2 `execute.after` zero-step Sidecar digest reuse + log compaction + native `agy_bridge_offload`/`agy_bridge_status` Code Mode tools + `guard.json` sync, zero edits to `opencode.json`).
+   - **Pi (`pi-coding-agent`)** *(Google AI Ultra Pilot)*: Symlinks zero-dep `plugins/pi-agy-bridge` into `~/.pi/agent/extensions/agy-gemini-bridge` (`before_agent_start`, `tool_result` Sidecar digest hit & compaction, `agy_bridge_offload`/`agy_bridge_status` tools) + skill symlink into `~/.pi/agent/skills/agy-gemini-bridge`.
+   - **omp (`oh-my-pi`)** *(Google AI Ultra Pilot)*: Symlinks `plugins/pi-agy-bridge` into `~/.omp/extensions/agy-gemini-bridge` + skill symlink into `~/.omp/agent/skills/agy-gemini-bridge`.
+   - **Amp** *(Google AI Ultra Pilot)*: Idempotently merges `agy-gemini-bridge` MCP server into `~/.config/amp/settings.json` (`amp.mcpServers`, with `.bak.pre-agy-bridge` backup) + skill symlink into `~/.config/amp/skills/agy-gemini-bridge`.
+   - **Hermes Agent** *(Google AI Ultra Pilot)*: Idempotently merges `agy-gemini-bridge` under `mcp_servers:` in `~/.hermes/config.yaml` (marker-guarded, comment-preserving, with `.bak.pre-agy-bridge` backup) + skill symlink into `~/.hermes/skills/agy-gemini-bridge`.
+   - **OpenClaw** *(Google AI Ultra Pilot)*: Symlinks skill into `~/.openclaw/skills/agy-gemini-bridge` (alongside `~/.agents/skills/agy-gemini-bridge`).
+   - **fx (Vercel)** *(Google AI Ultra Pilot)*: Symlinks skill into `~/.fx/skills/agy-gemini-bridge` (alongside `~/.agents/skills/agy-gemini-bridge`).
    - **Claude Code**: Idempotently merges the 4 `agy_guard.py --platform claude` hooks into `~/.claude/settings.json` with automatic `.bak.pre-agy-bridge` backup, preserving all existing keys and hooks.
 4. **Wave 10/11 Production Defaults (`--mode hybrid`)**: Initializes `~/.config/agy-gemini-bridge/guard.json` with `zero_step_read_guard`, `sync_max_wait_s=45.0`, `context_handoff_soft_cap_tokens=180000`, `model_switch_guard`, `compact_hook_nudges`, `output_discipline_guard`, `local_4b_triage_only`, and `default_everyday_model="4 Hydrogen"` (opt out with `--no-wave11-defaults`).
 5. **Background Autostart (ON by default, opt-out via `--no-autostart`)**:
