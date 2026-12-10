@@ -22,6 +22,7 @@ def test_w11_5_opencode_v2_plugin_contract():
     assert "Plugin.define(" in idx_src
     assert 'ctx.tool.hook("execute.after"' in idx_src
     assert 'ctx.session.hook("context"' in idx_src
+    assert "Array.isArray(content)" in idx_src
     assert "lim <= 150" in idx_src
     assert 'platform: "opencode"' in idx_src
 
