@@ -246,6 +246,7 @@ def _load_guard_config_options():
     cfg["zero_step_read_guard"] = bool(raw.get("zero_step_read_guard", False))
     cfg["zero_step_extreme_deny_bytes"] = max(32768, _to_int(raw.get("zero_step_extreme_deny_bytes")) or 122880)
     cfg["zero_step_minified_avg_line_chars"] = max(200, _to_int(raw.get("zero_step_minified_avg_line_chars")) or 400)
+    cfg["zero_step_ast_min_bytes"] = max(8192, _to_int(raw.get("zero_step_ast_min_bytes")) or 16384)
     cfg["context_handoff_soft_cap_tokens"] = max(60000, _to_int(raw.get("context_handoff_soft_cap_tokens")) or 200000)
     cfg["model_switch_guard"] = bool(raw.get("model_switch_guard", False))
     cfg["compact_hook_nudges"] = bool(raw.get("compact_hook_nudges", False))
@@ -3941,12 +3942,21 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
             obytes = len(raw_out.encode("utf-8", errors="ignore"))
             if obytes > 8192 and raw_out:
                 def _zs_check(st):
-                    seen_fhs = {k[14:] for k in st["seen_tool_ids"] if isinstance(k, str) and k.startswith("digest_served:")}
+                    seen_map = {}
+                    for k in st["seen_tool_ids"]:
+                        if isinstance(k, str) and k.startswith("digest_served:"):
+                            parts = k.split(":")
+                            fh_k = parts[1] if len(parts) >= 2 else ""
+                            if fh_k:
+                                s_ts = _to_int(parts[2]) or 0 if len(parts) >= 3 else 0
+                                s_b = _to_int(parts[3]) or 0 if len(parts) >= 4 else 0
+                                seen_map[fh_k] = (s_ts, s_b)
                     ed_fhs = set(st.get("recent_edited_files") or ())
-                    return (bool(st.get("override_local_only")), bool(st.get("mutation_intent_active")), seen_fhs, ed_fhs, int(st["episode_id"])), False
+                    return (bool(st.get("override_local_only")), bool(st.get("mutation_intent_active")), seen_map, ed_fhs, int(st["episode_id"])), False
                 ov_loc, mut_act, seen_fhs, ed_fhs, ep_zs = _with_session_state(plat, payload, _zs_check)
                 if not ov_loc:
                     min_avg = int(cfg.get("zero_step_minified_avg_line_chars") or 400)
+                    ast_min_bytes = int(cfg.get("zero_step_ast_min_bytes") or 16384)
                     b_root = _util_bridge_root()
                     meta_src = parse_antigravity_source_metadata()
                     rcid = meta_src.get("root_conversation_id") or meta_src.get("conversation_id") or (_s(payload.get("rootConversationId") or payload.get("conversationId")) if isinstance(payload, dict) else "")
@@ -3962,11 +3972,14 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                         if req["is_outline"] or _is_whitelisted_path(np, extra_wl) or not os.path.isfile(np):
                             continue
                         fh = _sha256_short(np, 12)
+                        is_wide = (w is None or w > WIDE_READ_THRESHOLD)
                         if fh in seen_fhs:
-                            _emit("zero_step_read_reread", plat, mode, payload, episode_id=ep_zs, file_hash=fh, raw_bytes=obytes, agy_session_id=agy_sid, wave10_arm=w10_arm, status="ok")
+                            s_ts, s_b = seen_fhs[fh]
+                            is_parallel_sibling = bool(s_ts > 0 and (time.time() - s_ts) <= 2.5 and s_b > 0 and obytes != s_b)
+                            if is_wide and not is_parallel_sibling:
+                                _emit("zero_step_read_reread", plat, mode, payload, episode_id=ep_zs, file_hash=fh, raw_bytes=obytes, agy_session_id=agy_sid, wave10_arm=w10_arm, status="ok")
                             continue
                         is_min, fsz, avg_len = _is_minified_long_line_file(np, min_bytes=12288, min_avg_line_chars=min_avg)
-                        is_wide = (w is None or w > WIDE_READ_THRESHOLD)
                         if (not is_min) and ((not is_wide) or mut_act or (fh in ed_fhs)):
                             continue
                         al = _count_lines_capped(np, LARGE_FILE_SCAN_CAP)
@@ -3985,6 +3998,8 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                         dp_rel, summary = _read_cached_digest_summary(b_root, rel_path, file_sha, root_cid=rcid)
                         dkey = ""
                         tier_used = "cached_digest"
+                        if (not (dp_rel and summary)) and (not is_min) and obytes < ast_min_bytes:
+                            continue
                         sym_idx = build_symbol_line_range_index(np, max_symbols=20)
                         if dp_rel and summary:
                             dkey, _ = _read_digest_ref_meta(b_root, dp_rel, rel_path, file_sha)
@@ -4002,7 +4017,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                         if not summary:
                             continue
                         def _mark_zs(st):
-                            _seen_add(st, f"digest_served:{fh}")
+                            _seen_add(st, f"digest_served:{fh}:{int(time.time())}:{obytes}")
                             return int(st["episode_id"]), True
                         ep_out = _with_session_state(plat, payload, _mark_zs) or ep_zs
                         _emit("zero_step_read_overwritten", plat, mode, payload, episode_id=ep_out, file_hash=fh, artifact_content_sha256=file_sha, raw_bytes=obytes, tier=tier_used, wave10_arm=w10_arm, status="ok")
