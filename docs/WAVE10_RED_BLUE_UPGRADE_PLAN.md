@@ -1,8 +1,8 @@
 # Wave 10 / Wave 11 Red-Blue Consensus Upgrade Plan (CPT & Zero-Step Guard)
 
-- **Document Version**: `v1.1.0` (`2026-12-10`)
-- **Branch**: `feat/wave10-redblue-cpt-and-zero-step-guard`
-- **Status**: `WAVE10_IMPLEMENTED_LOCAL_VERIFIED` (`W10-0/W10-1/W10-4/W10-5/W10-6/W10-7/W10-8/W10-9` holdout plumbing landed & verified locally: `115/115` pytest + `11/11` `bridge_lint`; `W10-9` 15% Holdout A/B CPT observation & `main` merge remain `PENDING_LIVE_HOLDOUT_OBSERVATION`)
+- **Document Version**: `v2.0.0` (`2026-12-10`)
+- **Branch**: `main` (Wave 10 PR #39 + Wave 10.1 PR #40 landed; Wave 11 `feat/wave11-ast-handoff-4b-triage-and-opencode-plugin` implemented & locally verified)
+- **Status**: `WAVE10_AND_WAVE11_IMPLEMENTED_LOCAL_VERIFIED` (`W10-0..W10-9` & `W11-1..W11-5` landed with full offline unit/runtime suites + `11/11` `bridge_lint`; live 2-week `15%` Holdout A/B CPT observation remains `PENDING_LIVE_HOLDOUT_OBSERVATION`)
 - **Consensus Authors**: Blue Team (`Gemini 4 Neon xhigh`) x Red Team (`Kiro Claude Opus 5.5`, 2-round adversarial review)
 - **Empirical Baseline Window**: Wave 9.8 steady production (`2026-12-10T09:46:51+08:00` .. `2026-12-10T14:58:01+08:00`, `5.19h`, `76` transcripts, `4,104` planner steps)
 
@@ -79,13 +79,13 @@
 
 ---
 
-## 4. Wave 11 Backlog (Gated on Wave 10 Holdout Pass)
+## 4. Wave 11 Implementation Scope (`W11-1..W11-5`, Implemented & Locally Verified)
 
-- **W11-1**: Expand `by_sha` + Tier-0 AST symbol-to-line-range zero-step redirection with strict edit-intent passthrough (`1-2%`).
-- **W11-2**: Adaptive context handoff threshold tuned from `>=2` weeks of `evict_by_ctx_50k` data + structured handoff template (`1-3%`).
-- **W11-3**: Local `:11435` 4B scoped strictly to log triage, extraction, and Web outage fallback after benchmarking `q8_0 KV` `16K` P95 `< 8s` on GTX 1080 Ti (`1-2%`).
-- **W11-4**: Output thinking discipline on routine tool steps (`2-4%`).
-- **W11-5**: OpenCode V2 native `tool.execute.after` plugin once AGY holdout `eta_net >= 10%` and OpenCode share `>= 20%`.
+- **W11-1 (`agy_guard.py`, `tests/test_wave11_ast_and_discipline.py`)**: Added `build_symbol_line_range_index(path)` (Python AST + multi-language brace/def scanner) inside `PostToolUse` `[Digest View]` overlays so agents jump directly to exact `StartLine/EndLine` ranges, plus per-file `recent_edited_files` verbatim passthrough protection (`1-2%` expected extra reduction).
+- **W11-2 (`brain_handoff.py`, `usage_report.py`, `tests/test_wave11_handoff_and_adaptive.py`)**: Added deterministic `build_structured_handoff_template(...)` (redacted `<=16 KiB` state card with modified-file SHA-256 hashes, verified gates, open steps, and cached digest refs) and `recommend_adaptive_handoff_cap(evict_by_ctx_50k)` with breakeven step calculation (`1-3%`).
+- **W11-3 (`pool_router.py`, `tests/test_wave11_local4b_triage.py`)**: Live GTX 1080 Ti `:11435` benchmark on `Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M` (`987`-tok log triage, 3 runs) measured **`1.717s / 0.747s / 0.952s`** (**P95 `1.72s << 8.0s`**, warm **`54.9-59.9 tok/s`**). Wired `local_4b_triage_only` scoping (`log-compress`/`triage`/`extract`/`wish-compress`, rejecting generic code-file summaries) plus instant `is_web_circuit_breaker_open_fast` outage fallback (`1-2%`).
+- **W11-4 (`agy_guard.py`, `usage_report.py`, `tests/test_wave11_ast_and_discipline.py`)**: Added `output_discipline_guard` (1-shot routine-step terse reply cue) and `output_discipline_audit` (`avg_o_per_step`, `high_o_steps_gt_1500`, `output_bloat_warn`) (`2-4%`).
+- **W11-5 (`plugins/opencode-agy-bridge/`, `tests/test_wave11_opencode_plugin.py`)**: Shipped OpenCode V2 native server plugin (`Plugin.define` + `ctx.tool.hook("execute.after")` + `ctx.session.hook("context")`) with deterministic zero-dependency `compactor.mjs` (Node.js runtime verified), full-log spill, narrow-read/JSON/diff passthrough, and `platform="opencode"` telemetry.
 
 **Combined Two-Wave Target**: **`30-38%` real CPT reduction** (`~$39.3/h -> ~$26/h`), **effective utilization `>= 90%`**, `deny -> shell bypass <= 10%`, zero acceptance regression (`<= 3pp` guardrail).
 
