@@ -2431,7 +2431,7 @@ _CLI_SPECS = (
     ("lint", "Run structural invariant checks (prose budgets, shim cap, hygiene, imports, schemas, version lockstep)", (f"--repo={_REPO_DEFAULT}", "--skip-version-lockstep!", "--json!")),
     ("gc", "Losslessly gzip aged 03_ARCHIVE files and optionally compact repeated advisory telemetry", ("--archive-days:float=7.0", "--compact-telemetry!", "--dry-run!", "--json!")),
     ("eval-context", "Run Poteto 4-step context inventory, leak audit, and blinded ablation", (f"--repo={_REPO_DEFAULT}", "--replicates:int=3", "--prune-delta:float=2.0", "--baseline-ref=HEAD~1", "--seed:int=42", "--out-md", "--out-json", "--json!")),
-    ("sidecar", "Manage out-of-band Swarm Sidecar co-processor (start | stop | status | once)", (("action", {"nargs": "?", "default": "status", "choices": ("start", "stop", "status", "once")}), "--foreground!", "--interval:float", "--timeout:float", "--dry-run!", "--json!")),
+    ("sidecar", "Manage out-of-band Swarm Sidecar co-processor (start | stop | status | once | watch-swarm)", (("action", {"nargs": "?", "default": "status", "choices": ("start", "stop", "status", "once", "watch-swarm")}), "--foreground!", "--interval:float", "--timeout:float", "--dry-run!", "--board", "--poll-interval:float", "--max-chars:int", "--json!")),
     ("collab", "agy-bridge collab {start,report,finish,list,render,wt} (SQLite WAL sessions & .worktrees)", (("cli_args", {"nargs": "REMAINDER", "default": []}),)),
 )
 
@@ -2609,6 +2609,12 @@ def cmd_sidecar(args: argparse.Namespace) -> int:
         sub_argv.extend(["--timeout", str(to)])
     if getattr(args, "dry_run", False):
         sub_argv.append("--dry-run")
+    if (bd := getattr(args, "board", None)) is not None and str(bd).strip():
+        sub_argv.extend(["--board", str(bd)])
+    if (pi := getattr(args, "poll_interval", None)) is not None:
+        sub_argv.extend(["--poll-interval", str(pi)])
+    if (mc := getattr(args, "max_chars", None)) is not None:
+        sub_argv.extend(["--max-chars", str(mc)])
     if getattr(args, "json", False):
         sub_argv.append("--json")
     return _call_module_cli_main("swarm_sidecar", sub_argv)

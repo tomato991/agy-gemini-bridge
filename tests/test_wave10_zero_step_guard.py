@@ -81,7 +81,7 @@ def test_w10_7_zero_step_allows_pre_and_overwrites_post_once(monkeypatch, tmp_pa
     assert "replaced in-place" in post_res["overwriteResult"]
     assert len(post_res["overwriteResult"]) < len(raw_txt)
 
-    # Second read of same file passes verbatim (1-shot digest safety)
+    # Second read of same file passes verbatim (1-shot digest safety) and logs zero_step_read_reread
     post_payload2 = {
         "conversationId": "conv_zs_1",
         "cwd": str(tmp_path),
@@ -90,6 +90,35 @@ def test_w10_7_zero_step_allows_pre_and_overwrites_post_once(monkeypatch, tmp_pa
     }
     post_res2 = g.evaluate_hook("agy", "PostToolUse", post_payload2)
     assert "overwriteResult" not in post_res2
+    funnel_txt = (tmp_path / "telemetry" / "guard_funnel.jsonl").read_text(encoding="utf-8")
+    assert "zero_step_read_overwritten" in funnel_txt
+    assert "zero_step_read_reread" in funnel_txt
+
+
+def test_w10_6_suppresses_180k_handoff_mid_edit_unless_emergency(monkeypatch, tmp_path):
+    _setup_env(monkeypatch, tmp_path, {})
+    g = _load_guard()
+    tx = tmp_path / "tx_edit.jsonl"
+    tx.write_text(
+        json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 182000}) + "\n",
+        encoding="utf-8",
+    )
+    res_mid = g.evaluate_hook(
+        "agy",
+        "PreInvocation",
+        {"conversationId": "conv_edit_ctx", "cwd": str(tmp_path), "transcriptPath": str(tx), "lastUserInput": "please edit and fix the bug in line 42"},
+    )
+    assert "hand off" not in json.dumps(res_mid).lower()
+
+    # Emergency >=240K still alerts even during edit
+    with tx.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 245000}) + "\n")
+    res_emg = g.evaluate_hook(
+        "agy",
+        "PreInvocation",
+        {"conversationId": "conv_edit_ctx", "cwd": str(tmp_path), "transcriptPath": str(tx), "lastUserInput": "please edit line 45"},
+    )
+    assert "250K" in json.dumps(res_emg)
 
 
 def test_w10_7_edit_intent_and_narrow_slice_pass_verbatim(monkeypatch, tmp_path):

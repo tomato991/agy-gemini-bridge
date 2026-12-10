@@ -108,3 +108,13 @@ def test_w10_1_watch_swarm_timeout_and_markdown_board(tmp_path):
     assert res["workers_pending"] == 1
     assert "TIMEOUT" in res["summary_text"]
     assert len(res["summary_text"]) <= 400
+
+
+def test_w10_1_bridge_cli_sidecar_watch_swarm_dispatch(tmp_path):
+    import bridge
+
+    board = tmp_path / "board.json"
+    board.write_text(json.dumps({"workers": [{"id": "w1", "status": "done", "summary": "ok"}]}), encoding="utf-8")
+    parser = bridge.build_parser()
+    args = parser.parse_args(["sidecar", "watch-swarm", "--board", str(board), "--timeout", "1", "--poll-interval", "0.02", "--max-chars", "1000", "--json"])
+    assert bridge.cmd_sidecar(args) == 0

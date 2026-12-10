@@ -2527,8 +2527,9 @@ def compute_wave10_cpt_diagnostics(
     *,
     since_ts: Optional[float] = None,
     until_ts: Optional[float] = None,
+    telemetry_dir: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Compute Wave 10 CPT real-USD ledger (U/C/O), fine-gap P(miss|gap), 50K eviction, thinking-switch, and deny-bypass audit."""
+    """Compute Wave 10 CPT real-USD ledger (U/C/O), fine-gap P(miss|gap), 50K eviction, thinking-switch, deny-bypass, re-read, and holdout A/B diagnostics."""
     if brain_dir is None or not brain_dir.is_dir():
         return None
     eff_since = float(since_ts) if since_ts is not None else 0.0
@@ -2545,8 +2546,13 @@ def compute_wave10_cpt_diagnostics(
                     tx_paths.append((ent.name, cand, int(st.st_size), int(st.st_mtime_ns)))
     if not tx_paths:
         return None
+    gf_sig = (0, 0)
+    if telemetry_dir is not None and (gfp := telemetry_dir / "guard_funnel.jsonl").is_file():
+        with contextlib.suppress(OSError):
+            gst = gfp.stat()
+            gf_sig = (int(gst.st_size), int(gst.st_mtime_ns))
     sig = tuple(sorted((x[0], x[2], x[3]) for x in tx_paths))
-    ck = (str(brain_dir), round(eff_since, 1), round(eff_until, 1), sig)
+    ck = (str(brain_dir), str(telemetry_dir or ""), round(eff_since, 1), round(eff_until, 1), sig, gf_sig)
     with _CACHE_LOCK:
         if ck in _MEM_W10_CPT_CACHE:
             return copy.deepcopy(_MEM_W10_CPT_CACHE[ck])
@@ -2577,6 +2583,7 @@ def compute_wave10_cpt_diagnostics(
         "other": 0,
     }
     sessions_seen: Set[str] = set()
+    sess_metrics: Dict[str, Dict[str, Any]] = {}
 
     for sid, tpath, _sz, _mt in tx_paths:
         prev_tot = 0
@@ -2625,6 +2632,9 @@ def compute_wave10_cpt_diagnostics(
                     u_usd += su
                     c_usd += sc
                     o_usd += so
+                    sm = sess_metrics.setdefault(sid, {"steps": 0, "cost_usd": 0.0})
+                    sm["steps"] += 1
+                    sm["cost_usd"] += su + sc + so
                     bm = by_model.setdefault(
                         base_m,
                         {"steps": 0, "sessions": 0, "u_tokens": 0, "c_tokens": 0, "o_tokens": 0, "cost_usd": 0.0},
@@ -2739,8 +2749,70 @@ def compute_wave10_cpt_diagnostics(
     deny_stats["shell_bypass_pct"] = round(100.0 * deny_stats["bypassed_via_shell_read"] / td, 2) if td > 0 else 0.0
     deny_stats["bridge_follow_pct"] = round(100.0 * deny_stats["followed_bridge"] / td, 2) if td > 0 else 0.0
 
+    # Join guard_funnel.jsonl for Wave 10 holdout A/B CPT and zero-step digest re-read rate
+    sid_arms: Dict[str, str] = {}
+    zs_overwritten = 0
+    zs_rereads = 0
+    if telemetry_dir is not None and (gfp := telemetry_dir / "guard_funnel.jsonl").is_file():
+        with contextlib.suppress(OSError):
+            with gfp.open("r", encoding="utf-8", errors="ignore") as gfh:
+                for line in gfh:
+                    if not ("wave10_arm" in line or "zero_step_read_" in line):
+                        continue
+                    with contextlib.suppress(ValueError, json.JSONDecodeError):
+                        gev = json.loads(line)
+                        if not isinstance(gev, dict) or gev.get("synthetic"):
+                            continue
+                        gts = _parse_iso_epoch(gev.get("ts_utc") or gev.get("ts"))
+                        if gts is not None and not (eff_since <= gts < eff_until):
+                            continue
+                        ev_nm = str(gev.get("event") or gev.get("event_type") or "")
+                        arm_v = str(gev.get("wave10_arm") or "").strip()
+                        if arm_v in ("treatment", "control_holdout"):
+                            for sk in (gev.get("agy_session_id"), gev.get("session_hash")):
+                                if isinstance(sk, str) and sk.strip():
+                                    sid_arms[sk.strip()] = arm_v
+                                    sid_arms[sk.strip()[:8]] = arm_v
+                        if ev_nm == "zero_step_read_overwritten":
+                            zs_overwritten += 1
+                        elif ev_nm == "zero_step_read_reread":
+                            zs_rereads += 1
+
+    ab_buckets: Dict[str, Dict[str, Any]] = {
+        "treatment": {"sessions": 0, "steps": 0, "total_cost_usd": 0.0},
+        "control_holdout": {"sessions": 0, "steps": 0, "total_cost_usd": 0.0},
+        "unassigned": {"sessions": 0, "steps": 0, "total_cost_usd": 0.0},
+    }
+    for sid_k, sm_v in sess_metrics.items():
+        arm = sid_arms.get(sid_k) or sid_arms.get(sid_k[:8]) or "unassigned"
+        b = ab_buckets[arm]
+        b["sessions"] += 1
+        b["steps"] += int(sm_v["steps"])
+        b["total_cost_usd"] += float(sm_v["cost_usd"])
+    for b in ab_buckets.values():
+        b["total_cost_usd"] = round(b["total_cost_usd"], 4)
+        b["cost_per_step_usd"] = round(b["total_cost_usd"] / b["steps"], 5) if b["steps"] > 0 else 0.0
+        b["cost_per_session_usd"] = round(b["total_cost_usd"] / b["sessions"], 4) if b["sessions"] > 0 else 0.0
+    t_b, c_b = ab_buckets["treatment"], ab_buckets["control_holdout"]
+    eta_net_step = round(100.0 * (1.0 - t_b["cost_per_step_usd"] / c_b["cost_per_step_usd"]), 2) if (c_b["cost_per_step_usd"] > 0 and t_b["steps"] > 0) else None
+    eta_net_sess = round(100.0 * (1.0 - t_b["cost_per_session_usd"] / c_b["cost_per_session_usd"]), 2) if (c_b["cost_per_session_usd"] > 0 and t_b["sessions"] > 0) else None
+    zs_reread_pct = round(100.0 * zs_rereads / zs_overwritten, 2) if zs_overwritten > 0 else 0.0
+    zero_step_audit = {
+        "overwritten": zs_overwritten,
+        "rereads": zs_rereads,
+        "reread_rate_pct": zs_reread_pct,
+        "reread_warn_gt_20pct": bool(zs_overwritten >= 5 and zs_reread_pct > 20.0),
+    }
+    holdout_ab = {
+        "treatment": t_b,
+        "control_holdout": c_b,
+        "unassigned": ab_buckets["unassigned"],
+        "eta_net_per_step_pct": eta_net_step,
+        "eta_net_per_session_pct": eta_net_sess,
+    }
+
     out_w10 = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "window_steps": tot_steps,
         "sessions_count": len(sessions_seen),
         "total_cost_usd": round(total_usd, 4),
@@ -2764,6 +2836,8 @@ def compute_wave10_cpt_diagnostics(
         "evict_by_ctx_50k": ev_ctx,
         "thinking_switch_miss": sw,
         "deny_followup_audit": deny_stats,
+        "zero_step_read_audit": zero_step_audit,
+        "holdout_ab": holdout_ab,
     }
     with _CACHE_LOCK:
         if len(_MEM_W10_CPT_CACHE) >= 8:
@@ -2890,7 +2964,7 @@ def build_usage_report(
         utilization=utilization,
     )
     w10_brain = Path(brain_dir).expanduser() if brain_dir is not None else (Path(os.path.expanduser("~")) / ".gemini" / "antigravity-cli" / "brain")
-    wave10_cpt = compute_wave10_cpt_diagnostics(w10_brain, since_ts=since_ts, until_ts=until_ts) if (since_ts is not None or brain_dir is not None) else None
+    wave10_cpt = compute_wave10_cpt_diagnostics(w10_brain, since_ts=since_ts, until_ts=until_ts, telemetry_dir=t_dir) if (since_ts is not None or brain_dir is not None) else None
     _strip_trig = ("triggers_by_day", "followed_by_day", "trigger_events_ts", "adoption_events_ts", "consumed_refs")
     return {
         "status": "OK", "command": "usage", "telemetry_dir": str(t_dir),
@@ -2963,12 +3037,16 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
             if show_cost
             else f"{w10.get('sessions_count', 0)} sess, {w10.get('window_steps', 0)} steps | "
         )
+        zsa = w10.get("zero_step_read_audit") or {}
+        hab = w10.get("holdout_ab") or {}
+        zs_sfx = f" | zs_ow={zsa.get('overwritten', 0)} reread={float(zsa.get('reread_rate_pct') or 0.0):.1f}%" if int(zsa.get("overwritten") or 0) > 0 else ""
+        ab_sfx = f" | holdout_eta_step={float(hab['eta_net_per_step_pct']):+.1f}%" if hab.get("eta_net_per_step_pct") is not None else ""
         lines.append(
             f"   Wave10 CPT      : {cost_pfx}"
             f"U={float(cb.get('u_share_pct') or 0.0):.1f}% C={float(cb.get('c_share_pct') or 0.0):.1f}% O={float(cb.get('o_share_pct') or 0.0):.1f}% | "
             f"eff_util={float(w10.get('effective_utilization_pct') or 0.0):.1f}% | "
             f"deny_shell_bypass={float(da.get('shell_bypass_pct') or 0.0):.1f}% ({da.get('bypassed_via_shell_read', 0)}/{da.get('total_denies', 0)}) | "
-            f"think_sw_miss={float(sw.get('p_miss_pct') or 0.0):.1f}%"
+            f"think_sw_miss={float(sw.get('p_miss_pct') or 0.0):.1f}%{zs_sfx}{ab_sfx}"
         )
     if show_cost and (d1x := sav.get("direct_saved_1x_usd") or {}):
         lines.append(f"   API-Equiv (Ref) : Matched ~${float(sav.get('api_equiv_cost_usd') or 0.0):.4f} | 1x Ref H ~${float(d1x.get('hydrogen') or 0.0):.2f} / C ~${float(d1x.get('carbon') or 0.0):.2f} / N ~${float(d1x.get('neon') or 0.0):.2f} / O ~${float(d1x.get('opus_5_5') or 0.0):.2f} (API-equiv cost is reference weight only)")
