@@ -12,8 +12,11 @@ Pass installer flags with `bash -s --`:
 # Preview without touching disk
 curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash -s -- --dry-run
 
-# Wire all supported hosts + enable Linux systemd sidecar & telemetry timer
-curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash -s -- --hosts all --systemd
+# Install without background autostart services (autostart is ON by default)
+curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash -s -- --no-autostart
+
+# Wire all supported hosts explicitly (autostart is already ON by default on Linux systemd & macOS launchd)
+curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash -s -- --hosts all
 ```
 
 ### Windows (PowerShell 5.1+ / PowerShell 7+)
@@ -32,7 +35,10 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
    - **OpenCode V2**: Symlinks `~/.config/opencode/plugins/opencode-agy-bridge` (native V2 `execute.after` zero-step compactor, zero edits to `opencode.json`).
    - **Claude Code**: Idempotently merges the 4 `agy_guard.py --platform claude` hooks into `~/.claude/settings.json` with automatic `.bak.pre-agy-bridge` backup, preserving all existing keys and hooks.
 4. **Wave 10/11 Production Defaults (`--mode hybrid`)**: Initializes `~/.config/agy-gemini-bridge/guard.json` with `zero_step_read_guard`, `sync_max_wait_s=45.0`, `context_handoff_soft_cap_tokens=180000`, `model_switch_guard`, `compact_hook_nudges`, `output_discipline_guard`, `local_4b_triage_only`, and `default_everyday_model="4 Hydrogen"` (opt out with `--no-wave11-defaults`).
-5. **Self-Check**: Runs `agy-bridge doctor` across Python, CLI PATH, AGY/OpenCode/Claude host links, browser channels, and Gemini reachability.
+5. **Background Autostart (ON by default, opt-out via `--no-autostart`)**:
+   - **Linux**: Installs and enables `systemd --user` units `agy-bridge-sidecar.service` + `agy-bridge-telemetry.timer` (`systemctl --user disable --now agy-bridge-sidecar.service agy-bridge-telemetry.timer` to disable manually).
+   - **macOS**: Renders and loads `~/Library/LaunchAgents/com.agy-bridge.{sidecar,telemetry}.plist` via `launchctl` (`launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.agy-bridge.{sidecar,telemetry}.plist` to disable manually).
+6. **Self-Check**: Runs `agy-bridge doctor` across Python, CLI PATH, AGY/OpenCode/Claude host links, browser channels, and Gemini reachability.
 
 ---
 

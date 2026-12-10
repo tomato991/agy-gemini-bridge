@@ -79,6 +79,7 @@ BROWSER_POLICY="auto"
 HOSTS="auto"
 WAVE11_DEFAULTS=1
 LEGACY_SKILL=0
+AUTOSTART=1
 INSTALL_SYSTEMD=0
 WITH_SIDECAR=0
 WITH_DRIVE=0
@@ -105,13 +106,15 @@ Options:
   --symlink                   Symlink plugins/agy-gemini-bridge directly for zero-drift SSOT (default)
   --copy                      Copy plugins/agy-gemini-bridge instead of symlinking (fallback)
   --legacy-skill              Also symlink ~/.gemini/config/skills/agy-gemini-bridge
-  --systemd                   Install optional systemd --user units (Linux only; includes sidecar)
-  --with-sidecar              Install and enable systemd --user agy-bridge-sidecar.service (Linux only)
+  --autostart                 Enable background sidecar + telemetry autostart (Linux systemd / macOS launchd; default ON)
+  --no-autostart              Skip installing background autostart services (sidecar + telemetry)
+  --systemd                   Alias for --autostart on Linux (kept for backward compatibility)
+  --with-sidecar              Install sidecar background service (included in default --autostart)
   --with-drive                Initialize optional rclone Google Drive bus during setup
   --offline                   Skip live HTTPS reachability check during post-setup doctor
   --force                     Overwrite conflicting symlinks/files (with .bak backup) and update mode
   --dry-run                   Preview changes without modifying disk
-  --uninstall                 Remove repo-owned CLI/plugin/skill/host links (preserves archives & guard.json)
+  --uninstall                 Remove repo-owned CLI/plugin/skill/host links and autostart services (preserves archives & guard.json)
   -h, --help                  Show this help message
 EOF
 }
@@ -170,12 +173,24 @@ while [ "$#" -gt 0 ]; do
       DEPLOY_MODE="copy"
       shift
       ;;
+    --autostart)
+      AUTOSTART=1
+      shift
+      ;;
+    --no-autostart)
+      AUTOSTART=0
+      INSTALL_SYSTEMD=0
+      WITH_SIDECAR=0
+      shift
+      ;;
     --systemd)
+      AUTOSTART=1
       INSTALL_SYSTEMD=1
       WITH_SIDECAR=1
       shift
       ;;
     --with-sidecar)
+      AUTOSTART=1
       WITH_SIDECAR=1
       shift
       ;;
@@ -330,10 +345,72 @@ unlink_cli_bin() {
   fi
 }
 
+_render_launchd_plist() {
+  local tmpl="$1"
+  local dst="$2"
+  local bridge_bin="${BIN_DIR}/agy-bridge"
+  local log_dir="${HOME}/.cache/agy-guard"
+  mkdir -p "$(dirname -- "${dst}")" "${log_dir}"
+  python3 -B -c '
+import sys, xml.sax.saxutils as xsu
+from pathlib import Path
+src, dst, bbin, bdir, ldir = sys.argv[1:6]
+txt = Path(src).read_text(encoding="utf-8")
+for k, v in (("__BRIDGE_BIN__", bbin), ("__BIN_DIR__", bdir), ("__LOG_DIR__", ldir)):
+    txt = txt.replace(k, xsu.escape(v))
+Path(dst).write_text(txt, encoding="utf-8")
+' "${tmpl}" "${dst}" "${bridge_bin}" "${BIN_DIR}" "${log_dir}"
+}
+
+_uninstall_autostart_services() {
+  local os_name="${AGY_BRIDGE_FAKE_UNAME:-$(uname -s 2>/dev/null || echo unknown)}"
+  if [ "${os_name}" = "Linux" ]; then
+    local unit_dst="${HOME}/.config/systemd/user"
+    local u
+    local any_u=0
+    for u in agy-bridge-sidecar.service agy-bridge-telemetry.timer agy-bridge-telemetry.service agy-bridge-watch.service; do
+      if [ -e "${unit_dst}/${u}" ] || [ -L "${unit_dst}/${u}" ]; then
+        any_u=1
+        if [ "${DRY_RUN}" -eq 1 ]; then
+          echo "[dry-run] would disable and remove ${unit_dst}/${u}"
+        else
+          if [ "${AGY_BRIDGE_SKIP_SERVICE_ACTIVATE:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl --user disable --now "${u}" >/dev/null 2>&1 || true
+          fi
+          rm -f "${unit_dst}/${u}"
+          echo "[removed] ${unit_dst}/${u}"
+        fi
+      fi
+    done
+    if [ "${any_u}" -eq 1 ] && [ "${DRY_RUN}" -eq 0 ] && [ "${AGY_BRIDGE_SKIP_SERVICE_ACTIVATE:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1; then
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+  elif [ "${os_name}" = "Darwin" ]; then
+    local la_dir="${HOME}/Library/LaunchAgents"
+    local uid_val
+    uid_val="$(id -u 2>/dev/null || echo 501)"
+    local p
+    for p in com.agy-bridge.sidecar.plist com.agy-bridge.telemetry.plist; do
+      if [ -e "${la_dir}/${p}" ] || [ -L "${la_dir}/${p}" ]; then
+        if [ "${DRY_RUN}" -eq 1 ]; then
+          echo "[dry-run] would bootout and remove ${la_dir}/${p}"
+        else
+          if [ "${AGY_BRIDGE_SKIP_SERVICE_ACTIVATE:-0}" != "1" ] && command -v launchctl >/dev/null 2>&1; then
+            launchctl bootout "gui/${uid_val}" "${la_dir}/${p}" >/dev/null 2>&1 || launchctl unload -w "${la_dir}/${p}" >/dev/null 2>&1 || true
+          fi
+          rm -f "${la_dir}/${p}"
+          echo "[removed] ${la_dir}/${p}"
+        fi
+      fi
+    done
+  fi
+}
+
 if [ "${UNINSTALL}" -eq 1 ]; then
-  echo "Uninstalling agy-gemini-bridge symlinks & host hooks (user archives and guard.json will be preserved)..."
+  echo "Uninstalling agy-gemini-bridge symlinks, host hooks & autostart services (user archives and guard.json will be preserved)..."
   unlink_cli_bin "agy-bridge"
   unlink_cli_bin "bridge-usage"
+  _uninstall_autostart_services
 
   GUARD_UNINSTALL_ARGS=()
   if [ "${DRY_RUN}" -eq 1 ]; then
@@ -407,36 +484,60 @@ if [ "${DEPLOY_MODE}" = "copy" ]; then
   fi
 fi
 
-if [ "${INSTALL_SYSTEMD}" -eq 1 ] || [ "${WITH_SIDECAR}" -eq 1 ]; then
-  OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
-  if [ "${OS_NAME}" != "Linux" ]; then
-    echo "[skip] systemd user units are only supported on Linux (detected ${OS_NAME})."
-  elif [ "${DRY_RUN}" -eq 1 ]; then
-    echo "[dry-run] would install systemd units into ${HOME}/.config/systemd/user/"
-  else
+if [ "${AUTOSTART}" -eq 1 ] || [ "${INSTALL_SYSTEMD}" -eq 1 ] || [ "${WITH_SIDECAR}" -eq 1 ]; then
+  OS_NAME="${AGY_BRIDGE_FAKE_UNAME:-$(uname -s 2>/dev/null || echo unknown)}"
+  if [ "${OS_NAME}" = "Linux" ]; then
     UNIT_DST="${HOME}/.config/systemd/user"
-    mkdir -p "${UNIT_DST}"
-    if [ "${INSTALL_SYSTEMD}" -eq 1 ]; then
+    if [ "${DRY_RUN}" -eq 1 ]; then
+      echo "[dry-run] would install & enable Linux systemd --user autostart units (sidecar + telemetry) in ${UNIT_DST}"
+      echo "          (pass --no-autostart to opt out)"
+    else
+      mkdir -p "${UNIT_DST}"
       cp "${REPO_DIR}"/systemd/*.service "${UNIT_DST}/"
       cp "${REPO_DIR}"/systemd/*.timer "${UNIT_DST}/"
-    fi
-    if [ "${WITH_SIDECAR}" -eq 1 ] && [ -f "${REPO_DIR}/deploy/agy-bridge-sidecar.service" ]; then
-      cp "${REPO_DIR}/deploy/agy-bridge-sidecar.service" "${UNIT_DST}/"
-    fi
-    echo "[ok] installed systemd user units into ${UNIT_DST}"
-    if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
-      if [ "${INSTALL_SYSTEMD}" -eq 1 ]; then
+      if [ -f "${REPO_DIR}/deploy/agy-bridge-sidecar.service" ]; then
+        cp "${REPO_DIR}/deploy/agy-bridge-sidecar.service" "${UNIT_DST}/"
+      fi
+      echo "[ok] installed Linux systemd --user autostart units into ${UNIT_DST}"
+      if [ "${AGY_BRIDGE_SKIP_SERVICE_ACTIVATE:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
         systemctl --user enable --now agy-bridge-telemetry.timer >/dev/null 2>&1 || true
-        echo "[ok] enabled agy-bridge-telemetry.timer"
-      fi
-      if [ "${WITH_SIDECAR}" -eq 1 ]; then
         systemctl --user enable --now agy-bridge-sidecar.service >/dev/null 2>&1 || true
-        echo "[ok] enabled agy-bridge-sidecar.service"
+        echo "[ok] enabled autostart: agy-bridge-sidecar.service + agy-bridge-telemetry.timer"
+      else
+        echo "[info] systemd --user units staged (session bus inactive or skipped); enable later with: systemctl --user daemon-reload && systemctl --user enable --now agy-bridge-sidecar.service agy-bridge-telemetry.timer"
       fi
-    else
-      echo "[warn] systemd user session unavailable; run 'systemctl --user daemon-reload' in a desktop session."
+      echo "[note] Autostart (sidecar + telemetry) is ON by default. To disable manually anytime:"
+      echo "       systemctl --user disable --now agy-bridge-sidecar.service agy-bridge-telemetry.timer"
     fi
+  elif [ "${OS_NAME}" = "Darwin" ]; then
+    LA_DIR="${HOME}/Library/LaunchAgents"
+    SIDE_PLIST="${LA_DIR}/com.agy-bridge.sidecar.plist"
+    TEL_PLIST="${LA_DIR}/com.agy-bridge.telemetry.plist"
+    if [ "${DRY_RUN}" -eq 1 ]; then
+      echo "[dry-run] would install & load macOS launchd autostart LaunchAgents in ${LA_DIR}"
+      echo "          (pass --no-autostart to opt out)"
+    else
+      _render_launchd_plist "${REPO_DIR}/deploy/launchd/com.agy-bridge.sidecar.plist.tmpl" "${SIDE_PLIST}"
+      _render_launchd_plist "${REPO_DIR}/deploy/launchd/com.agy-bridge.telemetry.plist.tmpl" "${TEL_PLIST}"
+      echo "[ok] installed macOS launchd LaunchAgents into ${LA_DIR}"
+      if [ "${AGY_BRIDGE_SKIP_SERVICE_ACTIVATE:-0}" != "1" ] && command -v launchctl >/dev/null 2>&1; then
+        UID_VAL="$(id -u 2>/dev/null || echo 501)"
+        launchctl bootout "gui/${UID_VAL}" "${SIDE_PLIST}" >/dev/null 2>&1 || true
+        launchctl bootout "gui/${UID_VAL}" "${TEL_PLIST}" >/dev/null 2>&1 || true
+        launchctl bootstrap "gui/${UID_VAL}" "${SIDE_PLIST}" >/dev/null 2>&1 || launchctl load -w "${SIDE_PLIST}" >/dev/null 2>&1 || true
+        launchctl bootstrap "gui/${UID_VAL}" "${TEL_PLIST}" >/dev/null 2>&1 || launchctl load -w "${TEL_PLIST}" >/dev/null 2>&1 || true
+        echo "[ok] loaded macOS launchd agents: com.agy-bridge.sidecar + com.agy-bridge.telemetry"
+      else
+        echo "[info] macOS LaunchAgents staged (launchctl unavailable or skipped)."
+      fi
+      echo "[note] Autostart (sidecar + telemetry) is ON by default. To disable manually anytime:"
+      echo "       launchctl bootout gui/\$(id -u) ~/Library/LaunchAgents/com.agy-bridge.sidecar.plist ~/Library/LaunchAgents/com.agy-bridge.telemetry.plist"
+    fi
+  else
+    echo "[skip] background autostart is supported on Linux (systemd) and macOS (launchd); detected ${OS_NAME}."
   fi
+else
+  echo "[skip] background autostart disabled via --no-autostart."
 fi
 
 if [ "${PATH_NEEDS_EXPORT}" -eq 1 ]; then

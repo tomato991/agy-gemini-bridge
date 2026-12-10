@@ -19,6 +19,7 @@ def _isolated_env(tmp_path: Path, extra: dict | None = None) -> dict:
     env["AGY_GEMINI_BRIDGE_ROOT"] = str(tmp_path / "bridge_work")
     env["AGY_BRIDGE_TELEMETRY_DIR"] = str(tmp_path / "telemetry")
     env["AGY_BRIDGE_NO_LAUNCH"] = "1"
+    env["AGY_BRIDGE_SKIP_SERVICE_ACTIVATE"] = "1"
     if extra:
         env.update(extra)
     return env
@@ -112,3 +113,57 @@ def test_w12_piped_curl_bash_bootstrap_from_local_git_remote(tmp_path):
     assert (dest_checkout / "bridge.py").is_file()
     assert (fake_home / ".local" / "bin" / "agy-bridge").is_symlink()
     assert (fake_home / ".config" / "opencode" / "plugins" / "opencode-agy-bridge").is_symlink()
+
+
+def test_w12_macos_launchd_autostart_plist_valid_and_uninstall(tmp_path):
+    import plistlib
+
+    env = _isolated_env(tmp_path, extra={"AGY_BRIDGE_FAKE_UNAME": "Darwin"})
+    fake_home = Path(env["HOME"])
+
+    # 1. --no-autostart skips LaunchAgents
+    r_no = subprocess.run(
+        ["bash", str(INSTALL_SH), "--offline", "--hosts", "agy", "--no-autostart"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    assert "autostart disabled via --no-autostart" in r_no.stdout
+    la_dir = fake_home / "Library" / "LaunchAgents"
+    assert not (la_dir / "com.agy-bridge.sidecar.plist").exists()
+
+    # 2. Default install enables macOS launchd autostart and renders valid Apple plists
+    r_on = subprocess.run(
+        ["bash", str(INSTALL_SH), "--offline", "--hosts", "agy"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    assert "Autostart (sidecar + telemetry) is ON by default" in r_on.stdout
+    assert "launchctl bootout" in r_on.stdout
+
+    side_p = la_dir / "com.agy-bridge.sidecar.plist"
+    tel_p = la_dir / "com.agy-bridge.telemetry.plist"
+    assert side_p.is_file()
+    assert tel_p.is_file()
+
+    side_txt = side_p.read_text(encoding="utf-8")
+    tel_txt = tel_p.read_text(encoding="utf-8")
+    for placeholder in ("__BRIDGE_BIN__", "__BIN_DIR__", "__LOG_DIR__"):
+        assert placeholder not in side_txt
+        assert placeholder not in tel_txt
+
+    side_obj = plistlib.loads(side_p.read_bytes())
+    assert side_obj["Label"] == "com.agy-bridge.sidecar"
+    assert side_obj["RunAtLoad"] is True
+    assert side_obj["EnvironmentVariables"]["AGY_BRIDGE_NO_LAUNCH"] == "1"
+    assert side_obj["ProgramArguments"][1:4] == ["sidecar", "start", "--foreground"]
+
+    tel_obj = plistlib.loads(tel_p.read_bytes())
+    assert tel_obj["Label"] == "com.agy-bridge.telemetry"
+    assert tel_obj["StartInterval"] == 1800
+    assert tel_obj["ProgramArguments"][1:3] == ["analytics", "--refresh"]
+
+    # 3. Uninstall cleanly removes both LaunchAgent plists
+    subprocess.run(
+        ["bash", str(INSTALL_SH), "--uninstall"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    assert not side_p.exists()
+    assert not tel_p.exists()
