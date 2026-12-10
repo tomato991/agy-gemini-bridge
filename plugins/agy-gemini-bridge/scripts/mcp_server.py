@@ -28,6 +28,12 @@ def _cap_mcp_wait_seconds(raw_timeout: Any) -> float:
     if raw_cap:
         with contextlib.suppress(TypeError, ValueError):
             cap = max(0.05, min(120.0, float(raw_cap)))
+    elif os.environ.get("AGY_BRIDGE_ALLOW_LONG_SYNC", "") != "1":
+        with contextlib.suppress(Exception):
+            from _bridge_util import load_guard_config_file as _lgcf
+            raw_g = _lgcf()
+            if isinstance(raw_g, dict) and raw_g.get("sync_max_wait_s") is not None:
+                cap = max(0.05, min(120.0, float(raw_g["sync_max_wait_s"])))
     if raw_timeout is None or (isinstance(raw_timeout, str) and not raw_timeout.strip()):
         return cap
     try:
@@ -440,7 +446,12 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
         with _scoped_ctx_env(p["ctx"]):
             sync_direct = os.environ.get("AGY_BRIDGE_MCP_SYNC_DIRECT", "") == "1"
             allow_long_sync = os.environ.get("AGY_BRIDGE_ALLOW_LONG_SYNC", "") == "1"
-            max_sync_wait = _env_num("AGY_BRIDGE_MAX_SYNC_WAIT_S", 90.0, 0.05)
+            cfg_sync_cap = 90.0
+            with contextlib.suppress(TypeError, ValueError):
+                if p["cfg"].get("sync_max_wait_s") is not None:
+                    cfg_sync_cap = max(0.05, min(120.0, float(p["cfg"]["sync_max_wait_s"])))
+            max_sync_wait = _env_num("AGY_BRIDGE_MAX_SYNC_WAIT_S", cfg_sync_cap, 0.05)
+            hint_wait_s = int(max(10, min(120, round(max_sync_wait))))
             b_root = resolve_bridge_root(None)
             lock_ff = _env_num("AGY_BRIDGE_LOCK_FAST_FAIL_S", 15.0, 0.0)
             auto_promote = os.environ.get("AGY_BRIDGE_MCP_SYNC_AUTO_PROMOTE", "1") == "1"
@@ -458,7 +469,7 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
                     _log_correlation("error", note=_s(q, "error", _s(q, "reason", "browser_busy_spawn_failed")))
                     return _json_resp(q, is_error=True)
                 _log_correlation("start", task_id=(jid := str(q["job_id"])), note="queued_async:browser_busy")
-                return _json_resp({"ok": True, "status": "queued_async", "reason": "browser_busy", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}', timeout_seconds=120)"})
+                return _json_resp({"ok": True, "status": "queued_async", "reason": "browser_busy", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}', timeout_seconds={hint_wait_s})"})
             if auto_promote or (is_heavy_w9 and not allow_long_sync):
                 def _promote():
                     t_prom = time.monotonic()
@@ -467,7 +478,7 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
                         return _json_resp(pr, is_error=True)
                     _log_correlation("start", task_id=(jid := str(pr["job_id"])))
                     if is_heavy_w9 and not allow_long_sync:
-                        return _json_resp({"ok": True, "status": "running_async", "reason": "heavy_auto_async", "job_id": jid, "elapsed_s": round(max(0.0, time.monotonic() - t_prom), 3), "hint": f"Call bridge_jobs(action='wait', job_id='{jid}', timeout_seconds=120) or continue local work", **({"chat_url": pr["chat_url"]} if pr.get("chat_url") else {})})
+                        return _json_resp({"ok": True, "status": "running_async", "reason": "heavy_auto_async", "job_id": jid, "elapsed_s": round(max(0.0, time.monotonic() - t_prom), 3), "hint": f"Call bridge_jobs(action='wait', job_id='{jid}', timeout_seconds={hint_wait_s}) or continue local work", **({"chat_url": pr["chat_url"]} if pr.get("chat_url") else {})})
                     eff_budget = base_budget
                     if not raw_ovr:
                         h_busy, h_max = 0, int(p["cfg"].get("max_heavy_tabs") or 2)
@@ -493,7 +504,7 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
                     wr = _ensure_chat_url(autopilot, jid, wr) if isinstance(wr := _wait_job_budget(autopilot, jid, budget, include_full_text=p["include_full_text"]), dict) else wr
                     if wr.get("timed_out"):
                         if not allow_long_sync:
-                            return _json_resp({"ok": True, "status": "running_async", "reason": "sync_budget_exceeded", "job_id": jid, "elapsed_s": round(max(0.0, time.monotonic() - t_prom), 3), "hint": f"Call bridge_jobs(action='wait', job_id='{jid}', timeout_seconds=120) or continue local work", **({"chat_url": wr["chat_url"]} if wr.get("chat_url") else {})})
+                            return _json_resp({"ok": True, "status": "running_async", "reason": "sync_budget_exceeded", "job_id": jid, "elapsed_s": round(max(0.0, time.monotonic() - t_prom), 3), "hint": f"Call bridge_jobs(action='wait', job_id='{jid}', timeout_seconds={hint_wait_s}) or continue local work", **({"chat_url": wr["chat_url"]} if wr.get("chat_url") else {})})
                         return _json_resp({"ok": True, "status": "promoted_to_async", "reason": "sync_budget_exceeded", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}')", **({"chat_url": wr["chat_url"]} if wr.get("chat_url") else {})})
                     if wr.get("ok"):
                         rp = wr.get("result_path")
