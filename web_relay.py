@@ -49,6 +49,8 @@ MIN_UPLOAD_STALL_FAST_FAIL_S, MAX_UPLOAD_STALL_FAST_FAIL_S = 0.5, 120.0
 CIRCUIT_BREAKER_COOLDOWN_SECONDS, CIRCUIT_BREAKER_DECAY_SECONDS, CIRCUIT_BREAKER_RECOVERY_STREAK, CIRCUIT_BREAKER_MIN_TABS = 30.0, 900.0, 5, 2
 WEB_CIRCUIT_BREAKER_TTL_S = 300.0
 DEFAULT_CHROME_NETWORK_BREAKER_TTL_S = 150.0
+DEFAULT_CHROME_NETWORK_BACKOFF_S: Tuple[float, ...] = (150.0, 300.0, 600.0, 900.0)
+CHROME_NETWORK_BACKOFF_RESET_WINDOW_S = 600.0
 _CHROME_NETWORK_ERROR_CODES: Tuple[str, ...] = (
     "ERR_PROXY_CONNECTION_FAILED",
     "ERR_CONNECTION_REFUSED",
@@ -946,28 +948,37 @@ def audit_chrome_proxy_split_brain(*, chrome_pid: Optional[int] = None, cdp_port
 def _web_circuit_breaker_path(bridge_root: Optional[Union[str, Path]] = None) -> Path:
     return _bridge_util.resolve_bridge_root(bridge_root) / "00_STATE" / "web_circuit_breaker.json"
 
+def _safe_cb_float(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        out = float(val)
+        return out if math.isfinite(out) else default
+    except (TypeError, ValueError):
+        return default
+
+def _safe_cb_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return default
+
 def read_web_circuit_breaker(bridge_root: Optional[Union[str, Path]] = None, *, now: Optional[float] = None) -> Dict[str, Any]:
-    """Read persistent 5-minute Web Gemini circuit breaker state (<bridge_root>/00_STATE/web_circuit_breaker.json)."""
+    """Read persistent Web Gemini circuit breaker state (<bridge_root>/00_STATE/web_circuit_breaker.json)."""
     path = _web_circuit_breaker_path(bridge_root)
     cur = time.time() if now is None else float(now)
     raw = _read_json_safe(path)
     if not raw or not bool(raw.get("open", True)):
-        return {"open": False, "reason": "", "detail": "", "remaining_s": 0.0, "tripped_at": 0.0, "expires_at_ts": 0.0, "until_ts": 0.0, "path": str(path)}
-    try:
-        exp_ts = float(raw.get("expires_at_ts") or raw.get("until_ts") or raw.get("cooldown_until_ts") or 0.0)
-    except (TypeError, ValueError):
-        exp_ts = 0.0
-    try:
-        tripped_at = float(raw.get("tripped_at") or 0.0)
-    except (TypeError, ValueError):
-        tripped_at = 0.0
+        return {"open": False, "reason": "", "detail": "", "remaining_s": 0.0, "tripped_at": 0.0, "expires_at_ts": 0.0, "until_ts": 0.0, "consecutive_network_trips": 0, "path": str(path)}
+    exp_ts = _safe_cb_float(raw.get("expires_at_ts") or raw.get("until_ts") or raw.get("cooldown_until_ts"))
+    tripped_at = _safe_cb_float(raw.get("tripped_at"))
+    trips = _safe_cb_int(raw.get("consecutive_network_trips"))
     rem = max(0.0, exp_ts - cur) if math.isfinite(exp_ts) else 0.0
     if rem <= 0.0:
-        return {"open": False, "reason": str(raw.get("reason") or ""), "detail": str(raw.get("detail") or ""), "remaining_s": 0.0, "tripped_at": tripped_at, "expires_at_ts": exp_ts, "until_ts": exp_ts, "expired": True, "path": str(path)}
-    try:
-        ttl_val = float(raw.get("ttl_s") or rem)
-    except (TypeError, ValueError):
-        ttl_val = rem
+        return {"open": False, "reason": str(raw.get("reason") or ""), "detail": str(raw.get("detail") or ""), "remaining_s": 0.0, "tripped_at": tripped_at, "expires_at_ts": exp_ts, "until_ts": exp_ts, "consecutive_network_trips": trips, "expired": True, "path": str(path)}
+    ttl_val = _safe_cb_float(raw.get("ttl_s"), rem) or rem
     return {
         "open": True,
         "reason": str(raw.get("reason") or "web_circuit_open"),
@@ -977,54 +988,177 @@ def read_web_circuit_breaker(bridge_root: Optional[Union[str, Path]] = None, *, 
         "expires_at_ts": exp_ts,
         "until_ts": exp_ts,
         "ttl_s": ttl_val,
+        "consecutive_network_trips": trips,
         "path": str(path),
     }
 
 def trip_web_circuit_breaker(bridge_root: Optional[Union[str, Path]] = None, reason: str = "web_circuit_open", ttl_s: float = WEB_CIRCUIT_BREAKER_TTL_S, *, detail: str = "", now: Optional[float] = None) -> Dict[str, Any]:
-    """Atomically trip persistent Web Gemini circuit breaker (0600 JSON)."""
+    """Atomically trip persistent Web Gemini circuit breaker (0600 JSON) with exponential network backoff."""
     path = _web_circuit_breaker_path(bridge_root)
     cur = time.time() if now is None else float(now)
-    eff_ttl = max(1.0, float(ttl_s))
-    exp_ts = cur + eff_ttl
+    req_ttl = max(1.0, float(ttl_s))
+    eff_ttl = req_ttl
     eff_reason = str(reason or "web_circuit_open")
     eff_detail = str(detail or "")[:500]
-    existing = read_web_circuit_breaker(bridge_root, now=cur)
-    if existing.get("open"):
-        try:
-            ex_exp = float(existing.get("expires_at_ts") or 0.0)
-        except (TypeError, ValueError):
-            ex_exp = 0.0
-        if math.isfinite(ex_exp) and ex_exp > exp_ts:
-            exp_ts = ex_exp
-            eff_ttl = max(eff_ttl, round(ex_exp - cur, 3))
-            if ex_reason := str(existing.get("reason") or ""):
-                eff_reason = ex_reason
-            if ex_detail := str(existing.get("detail") or ""):
-                eff_detail = ex_detail[:500]
-    payload = {
-        "open": True,
-        "reason": eff_reason,
-        "detail": eff_detail,
-        "ttl_s": eff_ttl,
-        "tripped_at": cur,
-        "tripped_at_iso": _bridge_util._utc_now_iso(),
-        "expires_at_ts": exp_ts,
-        "until_ts": exp_ts,
-    }
-    _atomic_write_json(path, payload, indent=2, sort_keys=True, ensure_ascii=True, mode=0o600, dir_mode=0o700, fsync=False)
-    return {**payload, "remaining_s": round(eff_ttl, 3), "path": str(path)}
+    with _exclusive_file_lock(path.parent / "web_circuit_breaker.lock"):
+        prev_raw = _read_json_safe(path)
+        existing = read_web_circuit_breaker(bridge_root, now=cur)
+        trips = 0
+        if eff_reason.startswith("chrome_network_error"):
+            prev_reason = str(prev_raw.get("reason") or "")
+            prev_exp = _safe_cb_float(prev_raw.get("expires_at_ts") or prev_raw.get("until_ts") or prev_raw.get("cooldown_until_ts"))
+            prev_trips = _safe_cb_int(prev_raw.get("consecutive_network_trips"))
+            use_backoff = math.isclose(req_ttl, DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, rel_tol=0.0, abs_tol=1e-6)
+            if existing.get("open"):
+                trips = max(1, min(prev_trips or 1, len(DEFAULT_CHROME_NETWORK_BACKOFF_S))) if prev_reason.startswith("chrome_network_error") else 1
+                if use_backoff and prev_reason.startswith("chrome_network_error"):
+                    eff_ttl = DEFAULT_CHROME_NETWORK_BACKOFF_S[trips - 1]
+            elif use_backoff and prev_reason.startswith("chrome_network_error") and prev_exp > 0.0 and (cur - prev_exp) <= CHROME_NETWORK_BACKOFF_RESET_WINDOW_S:
+                trips = min((prev_trips if prev_trips > 0 else 1) + 1, len(DEFAULT_CHROME_NETWORK_BACKOFF_S))
+                eff_ttl = DEFAULT_CHROME_NETWORK_BACKOFF_S[trips - 1]
+            else:
+                trips = 1
+                if use_backoff:
+                    eff_ttl = DEFAULT_CHROME_NETWORK_BACKOFF_S[0]
+        exp_ts = cur + eff_ttl
+        if existing.get("open"):
+            ex_exp = _safe_cb_float(existing.get("expires_at_ts"))
+            if math.isfinite(ex_exp) and ex_exp >= exp_ts:
+                return {**existing, "path": str(path)}
+        payload = {
+            "open": True,
+            "reason": eff_reason,
+            "detail": eff_detail,
+            "ttl_s": eff_ttl,
+            "tripped_at": cur,
+            "tripped_at_iso": _bridge_util._utc_now_iso(),
+            "expires_at_ts": exp_ts,
+            "until_ts": exp_ts,
+            "consecutive_network_trips": trips,
+        }
+        _atomic_write_json(path, payload, indent=2, sort_keys=True, ensure_ascii=True, mode=0o600, dir_mode=0o700, fsync=False)
+        return {**payload, "remaining_s": round(eff_ttl, 3), "path": str(path)}
+
+def reset_web_circuit_breaker(bridge_root: Optional[Union[str, Path]] = None) -> None:
+    """Reset persistent Web Gemini circuit breaker and consecutive network trip count under file lock."""
+    path = _web_circuit_breaker_path(bridge_root)
+    with _exclusive_file_lock(path.parent / "web_circuit_breaker.lock"):
+        payload = {
+            "open": False,
+            "consecutive_network_trips": 0,
+            "reason": "",
+            "detail": "",
+            "expires_at_ts": 0.0,
+            "until_ts": 0.0,
+            "reset_at": time.time(),
+        }
+        _atomic_write_json(path, payload, indent=2, sort_keys=True, ensure_ascii=True, mode=0o600, dir_mode=0o700, fsync=False)
 
 def clear_web_circuit_breaker(bridge_root: Optional[Union[str, Path]] = None) -> bool:
     """Clear persistent Web Gemini circuit breaker file if present."""
     path = _web_circuit_breaker_path(bridge_root)
-    existed = path.exists()
-    with contextlib.suppress(OSError):
-        path.unlink()
-    return existed
+    with _exclusive_file_lock(path.parent / "web_circuit_breaker.lock"):
+        existed = path.exists()
+        with contextlib.suppress(OSError):
+            path.unlink()
+        return existed
 
 def check_web_circuit_breaker(bridge_root: Optional[Union[str, Path]] = None, *, now: Optional[float] = None) -> Dict[str, Any]:
     """Check persistent Web Gemini circuit breaker state (<bridge_root>/00_STATE/web_circuit_breaker.json)."""
     return read_web_circuit_breaker(bridge_root, now=now)
+
+def _resolve_probe_proxy_url(proxy_url: Optional[str] = None) -> str:
+    raw = str(proxy_url or "").strip()
+    if not raw:
+        for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+            if val := os.environ.get(key, "").strip():
+                raw = val
+                break
+    if not raw:
+        for port in (7897, 7890):
+            if _probe_tcp_loopback(port, timeout=0.05):
+                return f"http://127.0.0.1:{port}"
+        return ""
+    if raw.lower() in ("direct", "none", "off"):
+        return ""
+    return raw if "://" in raw else f"http://{raw}"
+
+def _probe_tcp_connect_only(host: str, port: int, timeout_s: float, *, refused_reason: str, error_prefix: str) -> Optional[str]:
+    sock: Optional[socket.socket] = None
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout_s)
+        return None
+    except ConnectionRefusedError:
+        return refused_reason
+    except (socket.timeout, TimeoutError):
+        return "tunnel_timeout"
+    except socket.gaierror:
+        return f"{error_prefix}_dns_failed"
+    except OSError as exc:
+        return f"{error_prefix}_error:{type(exc).__name__}"
+    finally:
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+
+def probe_gemini_proxy_reachability(timeout_s: float = 2.5, proxy_url: Optional[str] = None) -> Dict[str, Any]:
+    """Lightweight raw-TCP / HTTP-CONNECT tunnel probe to Gemini proxy without touching Web pages."""
+    t0 = time.monotonic()
+    eff_to = max(0.1, float(timeout_s))
+    eff_proxy = _resolve_probe_proxy_url(proxy_url)
+    proxy_label = network_profile.redact_proxy_url(eff_proxy) if eff_proxy else "direct"
+    def _done(ok: bool, reason: str) -> Dict[str, Any]:
+        return {"ok": ok, "reason": reason, "elapsed_ms": round(max(0.0, (time.monotonic() - t0) * 1000.0), 3), "proxy": proxy_label}
+    if not eff_proxy:
+        err = _probe_tcp_connect_only("gemini.google.com", 443, eff_to, refused_reason="direct_connect_refused", error_prefix="direct_connect")
+        return _done(err is None, "ok" if err is None else err)
+    try:
+        parsed = urllib.parse.urlsplit(eff_proxy)
+    except ValueError:
+        return _done(False, "invalid_proxy_url")
+    scheme = (parsed.scheme or "http").lower()
+    host = parsed.hostname or ""
+    if not host:
+        return _done(False, "invalid_proxy_url")
+    if scheme.startswith("socks"):
+        port = parsed.port or 1080
+        err = _probe_tcp_connect_only(host, port, eff_to, refused_reason="proxy_connect_refused", error_prefix="proxy_connect")
+        return _done(err is None, "ok" if err is None else err)
+    port = parsed.port or (443 if scheme == "https" else 80)
+    sock: Optional[socket.socket] = None
+    try:
+        sock = socket.create_connection((host, port), timeout=eff_to)
+        sock.settimeout(eff_to)
+        req_lines = ["CONNECT gemini.google.com:443 HTTP/1.1", "Host: gemini.google.com:443"]
+        if parsed.username is not None:
+            creds = f"{urllib.parse.unquote(parsed.username)}:{urllib.parse.unquote(parsed.password or '')}".encode("utf-8")
+            req_lines.append("Proxy-Authorization: Basic " + base64.b64encode(creds).decode("ascii"))
+        req_bytes = ("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii")
+        sock.sendall(req_bytes)
+        buf = b""
+        while b"\n" not in buf and len(buf) < 2048:
+            chunk = sock.recv(1024)
+            if not chunk:
+                break
+            buf += chunk
+        status_line = buf.split(b"\r\n", 1)[0].split(b"\n", 1)[0].decode("latin-1", errors="replace").strip()
+        if not status_line:
+            return _done(False, "tunnel_empty_response")
+        if " 200 " in status_line or status_line.rstrip().endswith(" 200"):
+            return _done(True, "ok")
+        return _done(False, f"tunnel_connect_failed:{status_line[:120]}")
+    except ConnectionRefusedError:
+        return _done(False, "proxy_connect_refused")
+    except (socket.timeout, TimeoutError):
+        return _done(False, "tunnel_timeout")
+    except socket.gaierror:
+        return _done(False, "proxy_dns_failed")
+    except OSError as exc:
+        return _done(False, f"tunnel_io_error:{type(exc).__name__}")
+    finally:
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
 
 def _is_sorry_or_429_or_captcha(text: Any) -> bool:
     return bool(_SORRY_OR_429_OR_CAPTCHA_RE.search(str(text or "")))
@@ -2692,6 +2826,9 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
                     raise WebRelayAuthError(f"Web Gemini rate-limit/challenge detected via cdp ({task_id}): {last_md[:200]}")
                 if is_upstream_soft_error_text(last_md):
                     raise WebRelayError(f"Upstream Gemini soft error via cdp ({task_id}): {last_md[:200]}")
+                if _web_circuit_breaker_path(bridge_root).is_file():
+                    with contextlib.suppress(Exception):
+                        reset_web_circuit_breaker(bridge_root)
                 return _finalize_relay_meta({"result_md": last_md, "selected_model": selected_model, "fallback_used": fallback_used, "latency_s": round(max(0.0, time.monotonic() - started_at), 3), "raw_chars": len(prompt_text) + attach_chars, "result_chars": len(last_md), "gemini_account_prefix": route["account_prefix"], "gemini_url": target_url, "browser_reused": browser_reused}, cdp_model_diag, target_url)
             except WebRelayCircuitOpenError:
                 raise
@@ -3747,6 +3884,9 @@ def relay_via_browser_harness(task_id: str, task_text: str, *, snapshot_path: Op
             raise
         with contextlib.suppress(Exception):
             record_browser_slot_success(bridge_root, cfg_k)
+        if _web_circuit_breaker_path(bridge_root).is_file():
+            with contextlib.suppress(Exception):
+                reset_web_circuit_breaker(bridge_root)
         out.update({"browser_reused": True, "slot_id": slot_id, "queue_wait_ms": queue_wait_ms})
         return out
 
@@ -4013,6 +4153,9 @@ def relay_via_ego_browser(task_id: str, task_text: str, *, snapshot_path: Option
         sub_to = max(90, int(timeout) * max(2, len(candidates)) + int(_eff_grace_cap(timeout)) + 60)
         ego_env, _ = network_profile.build_worker_subprocess_env(route="gemini")
         out, parsed = _run_subprocess_relay("ego-browser", [str(ego_bin), "nodejs"], lambda: _build_ego_browser_relay_script(**sc_kw), sub_to, ego_env, task_id, task_text, attach_chars, model, target_url, timeout, scan_stderr=True, bridge_root=bridge_root)
+        if _web_circuit_breaker_path(bridge_root).is_file():
+            with contextlib.suppress(Exception):
+                reset_web_circuit_breaker(bridge_root)
         out.update({"model_skipped": bool(parsed.get("model_skipped", False)), "wait_reason": str(parsed.get("wait_reason") or ""), "recovered_on_quiescence": bool(parsed.get("recovered_on_quiescence", False)), "chat_url": str(parsed.get("chat_url") or "")})
         if isinstance(parsed.get("timing_ms"), dict):
             out["timing_ms"] = parsed["timing_ms"]

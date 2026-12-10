@@ -2,7 +2,7 @@
 """Persistent Background Autopilot & Async Job Manager for agy-gemini-bridge."""
 from __future__ import annotations
 
-import argparse, atexit, contextlib, copy, errno, functools, hashlib, inspect, io, json, os, re, signal, socket, subprocess, sys, threading, time
+import argparse, atexit, contextlib, copy, errno, functools, hashlib, inspect, io, json, math, os, re, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -44,6 +44,13 @@ _TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled", "failed", "not
 DEFAULT_HEAVY_WAIT_CAP_S = 30.0
 DEFAULT_BUSY_DEFER_RETRY_AFTER_S = 45
 _RETRYABLE_WORKER_PHASES = frozenset({"probe", "nav", "send", "ttft"})
+_SPECULATIVE_BG_SOURCES = frozenset({
+    "m2_hook",
+    "swarm_sidecar_digest",
+    "swarm_sidecar_audit",
+    "hot_file_predigest",
+    "pre_read_cold_web",
+})
 _CHROME_NETWORK_ERR_TOKENS = (
     "chrome-error://",
     "chrome_network_error",
@@ -59,6 +66,13 @@ _CHROME_NETWORK_ERR_TOKENS = (
     "err_ssl_protocol_error",
     "err_network_changed",
     "err_socks_connection_failed",
+)
+_CIRCUIT_OPEN_ERR_TOKENS = (
+    "web_circuit_breaker",
+    "proxy_split_brain",
+    "circuit breaker is open",
+    "circuit tripped",
+    *_CHROME_NETWORK_ERR_TOKENS,
 )
 _NON_RETRYABLE_ERR_TOKENS = (
     "auth_error",
@@ -804,12 +818,59 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
     """Create a persistent job record and spawn a detached background worker (<5ms)."""
     cfg = load_autopilot_config()
     em, et, def_t = resolve_model_routing(cfg, task_type=task_type, files=files, diff=diff, model=model, thinking=thinking, source=source)
+    eff_mode = mode
     eff_preset, eff_compact, eff_url = _s(preset) or None, (bool(cfg.get("compact_output_default", True)) if compact is None else bool(compact)), _s(account_url) or None
-    eff_pool, eff_nl = (_s(pool) or ("local-llm" if mode == "local-llm" else None)), ((bool(no_launch) or effective_no_launch(cfg=cfg)) if no_launch is not None else effective_no_launch(cfg=cfg))
+    eff_pool, eff_nl = (_s(pool) or ("local-llm" if eff_mode == "local-llm" else None)), ((bool(no_launch) or effective_no_launch(cfg=cfg)) if no_launch is not None else effective_no_launch(cfg=cfg))
     eff_reuse = (bool(reuse_existing) or eff_nl) if reuse_existing is not None else eff_nl
     eff_t, t_src = (max(10, min(MAX_JOB_TIMEOUT_SECONDS, int(timeout_seconds))), ("default" if timeout_explicit is False else "explicit")) if timeout_seconds is not None else (compute_volume_aware_timeout(def_t, files=files, project=project), "explicit" if timeout_explicit is True else "default")
     m_exp = bool(model_explicit) if model_explicit is not None else bool(_s(model))
     th_exp = bool(thinking_explicit) if thinking_explicit is not None else bool(_s(thinking))
+    b_root = Path(str(bridge_root)).expanduser().resolve() if bridge_root else None
+    failover_reason: Optional[str] = None
+    if eff_mode not in ("local-llm", "http-api", "bundle") and eff_pool != "local-llm":
+        brk = check_web_circuit_breaker(b_root)
+        is_spec = _s(source).lower() in _SPECULATIVE_BG_SOURCES
+        if brk.get("open"):
+            pseudo_job = {"prompt": prompt, "files": files, "diff": diff}
+            if _is_local_failover_eligible(pseudo_job, cfg) and _probe_local_llm_for_failover(cfg):
+                eff_mode, eff_pool = "local-llm", "local-llm"
+                em = str(cfg.get("local_llm_model") or DEFAULT_AUTOPILOT_CONFIG["local_llm_model"])
+                et, failover_reason = "Low", "web_circuit_breaker"
+            elif is_spec:
+                return {
+                    "dispatched": False,
+                    "skipped": True,
+                    "skip_reason": "web_circuit_open",
+                    "reason": str(brk.get("reason") or "web_circuit_open"),
+                    "remaining_s": float(brk.get("remaining_s") or 0.0),
+                }
+        elif brk.get("expired") and str(brk.get("reason") or "").startswith("chrome_network_error") and is_spec:
+            wr = _try_import("web_relay")
+            if wr is not None and callable(getattr(wr, "probe_gemini_proxy_reachability", None)):
+                probe = wr.probe_gemini_proxy_reachability(timeout_s=2.5)
+                if not probe.get("ok"):
+                    p_reason = str(probe.get("reason") or "tunnel_probe_failed")
+                    ttl_def = float(getattr(wr, "DEFAULT_CHROME_NETWORK_BREAKER_TTL_S", 150.0) or 150.0)
+                    rem_s = ttl_def
+                    if callable(getattr(wr, "trip_web_circuit_breaker", None)):
+                        tripped = wr.trip_web_circuit_breaker(
+                            b_root,
+                            reason=f"chrome_network_error:{p_reason}",
+                            detail=p_reason,
+                            ttl_s=ttl_def,
+                        )
+                        if isinstance(tripped, Mapping):
+                            with contextlib.suppress(TypeError, ValueError):
+                                rem_s = float(tripped.get("remaining_s") or ttl_def)
+                    return {
+                        "dispatched": False,
+                        "skipped": True,
+                        "skip_reason": "web_tunnel_probe_failed",
+                        "reason": f"chrome_network_error:{p_reason}",
+                        "remaining_s": rem_s,
+                    }
+                if callable(getattr(wr, "reset_web_circuit_breaker", None)) and not check_web_circuit_breaker(b_root).get("open"):
+                    wr.reset_web_circuit_breaker(b_root)
     _ensure_secure_dir(jdir := jobs_dir())
     p_hash, now = hashlib.sha256(f"{task_type}|{em}|{et}|{prompt[:2048]}".encode("utf-8", errors="ignore")).hexdigest()[:16], time.time()
 
@@ -827,12 +888,13 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
         job_path = _job_file_path(job_id)
         record: Dict[str, Any] = {
             "job_id": job_id, "status": "queued", "source": source, "title": str(title or "Background Bridge Task")[:120],
-            "task_type": task_type, "model": em, "thinking": et, "mode": mode, "transport": transport, "project": project,
+            "task_type": task_type, "model": em, "thinking": et, "mode": eff_mode, "transport": transport, "project": project,
             "files": list(files) if files else [], "diff": bool(diff), "from_brain": from_brain, "bridge_root": bridge_root,
             "synthetic": bool(synthetic), "timeout_seconds": eff_t, "timeout_source": t_src, "reuse_existing": eff_reuse,
             "no_launch": eff_nl, "preset": eff_preset, "compact": eff_compact, "account_url": eff_url, "pool": eff_pool,
             "account_index": account_index, "no_cache": bool(no_cache), "model_explicit": m_exp, "thinking_explicit": th_exp, "prompt": prompt, "prompt_chars": len(prompt),
             "prompt_hash": p_hash, "created_at": _utc_now_iso(), "created_at_ts": now,
+            **({"failover_reason": failover_reason} if failover_reason else {}),
             **dict.fromkeys(("started_at", "finished_at", "finished_at_ts", "elapsed_ms", "pid", "pid_start_ticks", "task_id", "channel", "result_path", "result_preview", "result_text", "usage_tokens", "error")),
         }
         src_meta = parse_antigravity_source_metadata()
@@ -863,7 +925,7 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
         if stderr_fd is not None:
             with contextlib.suppress(OSError):
                 os.close(stderr_fd)
-    return {"dispatched": True, "deduplicated": False, "job_id": job_id, "status": str(record.get("status") or "queued"), "pid": proc.pid, "model": em, "thinking": et, "mode": mode, "source": source, "preset": eff_preset, "compact": eff_compact, "pool": eff_pool, "account_url": eff_url}
+    return {"dispatched": True, "deduplicated": False, "job_id": job_id, "status": str(record.get("status") or "queued"), "pid": proc.pid, "model": em, "thinking": et, "mode": eff_mode, "source": source, "preset": eff_preset, "compact": eff_compact, "pool": eff_pool, "account_url": eff_url, **({"failover_reason": failover_reason} if failover_reason else {})}
 def wait_jobs(job_ids: Sequence[str], *, wait_mode: str = "all", timeout_s: float = 120.0, poll_interval: float = 0.2, include_full_text: bool = False) -> Dict[str, Any]:
     """Wait on multiple background bridge jobs in a single round-trip (`any` or `all`)."""
     clean_ids, mode = list(dict.fromkeys(_s(r) for r in (job_ids or ()) if _s(r))), _s(wait_mode or "all").lower()
@@ -992,17 +1054,28 @@ def check_web_circuit_breaker(bridge_root: Optional[Any] = None) -> Dict[str, An
     if not isinstance(res, Mapping):
         return {"open": False}
     out = dict(res)
-    if "expires_at_ts" in out:
-        try:
-            float(out["expires_at_ts"] or 0.0)
-        except (TypeError, ValueError):
-            out["open"] = False
-            out["expires_at_ts"] = 0.0
     if "remaining_s" in out:
         try:
             out["remaining_s"] = float(out["remaining_s"] or 0.0)
         except (TypeError, ValueError):
             out["remaining_s"] = 0.0
+    raw_exp = out.get("expires_at_ts") if "expires_at_ts" in out else out.get("until_ts")
+    if raw_exp is not None:
+        try:
+            exp_ts = float(raw_exp or 0.0)
+        except (TypeError, ValueError):
+            out["open"] = False
+            out["remaining_s"] = 0.0
+            out["expires_at_ts"] = 0.0
+        else:
+            out["expires_at_ts"] = exp_ts
+            if not math.isfinite(exp_ts):
+                out["open"] = False
+                out["remaining_s"] = 0.0
+            elif bool(out.get("open")) and exp_ts <= time.time():
+                out["open"] = False
+                out["remaining_s"] = 0.0
+                out["expired"] = True
     return out
 
 def _is_circuit_open_error(exc: BaseException) -> bool:
@@ -1012,11 +1085,15 @@ def _is_circuit_open_error(exc: BaseException) -> bool:
             break
         if type(cur).__name__ == "WebRelayCircuitOpenError":
             return True
+        low = str(cur or "").lower()
+        if any(tok in low for tok in _CIRCUIT_OPEN_ERR_TOKENS):
+            return True
         cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
-    low = str(exc or "").lower()
-    return any(tok in low for tok in ("web_circuit_breaker", "proxy_split_brain", "circuit breaker is open", "circuit tripped", *_CHROME_NETWORK_ERR_TOKENS))
+    return False
 
 def _is_local_failover_eligible(job: Mapping[str, Any], cfg: Mapping[str, Any]) -> bool:
+    if not bool(cfg.get("local_llm_auto", True)):
+        return False
     max_c = int(cfg.get("local_llm_max_chars") or 6000)
     prompt = str(job.get("prompt") or "")
     return len(prompt) <= max_c and not _flatten_files_list(job.get("files")) and not bool(job.get("diff"))
@@ -1275,7 +1352,7 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
             em, et, def_t = resolve_model_routing(cfg, task_type=str(job.get("task_type") or "research"), files=files_arg, diff=bool(job.get("diff", False)), model=job.get("model"), thinking=job.get("thinking"), source=str(job.get("source") or "mcp_background"))
             eff_mode, eff_pool = str(job.get("mode") or "auto"), job.get("pool")
             cascade_reason: Optional[str] = None
-            failover_reason: Optional[str] = None
+            failover_reason: Optional[str] = _s(job.get("failover_reason")) or None
 
             adm_act, em, et, eff_mode, eff_pool, adm_reason = _admit_heavy_slot_or_cascade(job, job_path, cfg, em, et, files_arg, b_root)
             if adm_act == "terminal":
@@ -1338,7 +1415,6 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
                                 job, eff_mode, eff_pool, em, et, failover_reason = fo
                             else:
                                 rsn = str(brk.get("reason") or "web_circuit_open")
-                                failover_reason = rsn
                                 try:
                                     rem = float(brk.get("remaining_s") or 0.0)
                                 except (TypeError, ValueError):
@@ -1379,7 +1455,7 @@ def _execute_worker_job(job_id: str, *, no_cache: Optional[bool] = None) -> int:
                     try:
                         res = bridge.cmd_run(argparse.Namespace(**ns_kw))
                     except BaseException as run_exc:
-                        if eff_mode != "local-llm" and _is_circuit_open_error(run_exc) and (fo := _try_local_4b_failover(job, job_path, cfg)):
+                        if eff_mode not in ("local-llm", "http-api", "bundle") and eff_pool != "local-llm" and _is_circuit_open_error(run_exc) and (fo := _try_local_4b_failover(job, job_path, cfg)):
                             job, eff_mode, eff_pool, em, et, failover_reason = fo
                             ns_kw.update({"mode": eff_mode, "pool": eff_pool, "model": em, "thinking": et})
                             res = bridge.cmd_run(argparse.Namespace(**ns_kw))
