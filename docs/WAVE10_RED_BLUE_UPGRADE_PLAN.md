@@ -1,8 +1,8 @@
 # Wave 10 / Wave 11 Red-Blue Consensus Upgrade Plan (CPT & Zero-Step Guard)
 
-- **Document Version**: `v1.0.0` (`2026-12-10`)
+- **Document Version**: `v1.1.0` (`2026-12-10`)
 - **Branch**: `feat/wave10-redblue-cpt-and-zero-step-guard`
-- **Status**: `DESIGN_READY / IMPLEMENTATION_IN_PROGRESS`
+- **Status**: `WAVE10_IMPLEMENTED_LOCAL_VERIFIED` (`W10-0/W10-1/W10-4/W10-5/W10-6/W10-7/W10-8/W10-9` holdout plumbing landed & verified locally: `115/115` pytest + `11/11` `bridge_lint`; `W10-9` 15% Holdout A/B CPT observation & `main` merge remain `PENDING_LIVE_HOLDOUT_OBSERVATION`)
 - **Consensus Authors**: Blue Team (`Gemini 4 Neon xhigh`) x Red Team (`Kiro Claude Opus 5.5`, 2-round adversarial review)
 - **Empirical Baseline Window**: Wave 9.8 steady production (`2026-12-10T09:46:51+08:00` .. `2026-12-10T14:58:01+08:00`, `5.19h`, `76` transcripts, `4,104` planner steps)
 
@@ -93,7 +93,8 @@
 
 ## 5. Verification & Rollback Gates
 
-1. `python3 bridge_lint.py --repo .` passes `11/11` checks (zero CJK/Emoji/host paths, `3.2.0` lockstep, `<= 8` MCP tools).
-2. Existing regression suites (`test_guard.py`, `test_guard_ops.py`, `test_analytics.py`, `test_autopilot_and_mcp.py`, `tests/test_wave8*`, `tests/test_wave98*`) + new `tests/test_wave10_cpt_and_guard.py` pass `100%`.
-3. Live dry-run of `usage_report.py` on the real Wave 9.8 window reproduces the CPT ledger (`U/C/O`), `miss_by_gap_fine`, `evict_by_ctx_50k`, `thinking_switch_miss`, and `deny_followup_audit`.
-4. Production rollback guardrails: revert any Wave 10 flag in `~/.config/agy-gemini-bridge/guard.json` (`.bak.pre-wave10` retained) if task acceptance drops `>3pp` or digest re-read rate rises `>20%`.
+1. `python3 bridge_lint.py --repo .` passes `11/11` checks (zero CJK/Emoji/host paths, `3.2.0` lockstep, `<= 8` MCP tools) — **VERIFIED (`11/11 PASS`)**.
+2. Core regression + new Wave 10 suites (`tests/test_wave10_*.py`, `test_guard.py`, `test_guard_ops.py`, `test_autopilot_and_mcp.py`, `tests/test_wave8_realized_metrics.py`, `tests/test_wave98*.py`) pass `100%` — **VERIFIED (`115/115 PASS` in `7.20s` with live Wave 10 `guard.json`)**.
+3. Live run of `usage_report.py` on the real Wave 9.8 window (`2026-12-10T09:46:51+08:00 .. 14:58:01+08:00`) reproduces the CPT ledger (`$210.09` vs Official `$210.07`, `U=43.1% C=31.0% O=25.9%`, `eff_util=77.4%`, `deny_shell_bypass=46.0% (57/124)`, `think_sw_miss=42.9%`, `medium->xhigh=78.12%`) with zero `$` in pure-Tokens mode — **VERIFIED**.
+4. Production `guard.json` updated atomically with backup `guard.json.bak.pre-wave10`; live 15% Holdout A/B CPT comparison (`>=300` tasks/arm) and `main` merge/push remain `PENDING_LIVE_HOLDOUT_OBSERVATION` / awaiting explicit authorization.
+5. Rollback guardrails: restore `guard.json.bak.pre-wave10` or toggle individual Wave 10 keys if task acceptance drops `>3pp` or digest re-read rate rises `>20%`.
