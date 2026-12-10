@@ -3080,6 +3080,108 @@ def sidecar_stop(
     return {"ok": True, "stopped": True, "pid": pid, "forced_kill": forced}
 
 
+_TERMINAL_WORKER_STATES = frozenset({"done", "completed", "finished", "failed", "error", "cancelled", "canceled", "closed"})
+
+
+def _parse_swarm_board_workers(board_path: Optional[Path], b_root: Path) -> List[Dict[str, str]]:
+    """Read worker statuses from JSON board, Markdown board, or collab_sessions ACTIVE_SESSIONS.md."""
+    target = board_path
+    if target is None:
+        cand = b_root / "00_STATE" / "ACTIVE_SESSIONS.md"
+        target = cand if cand.is_file() else None
+    if target is None or not target.is_file():
+        return []
+    try:
+        raw = target.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    if target.suffix.lower() == ".json":
+        with contextlib.suppress(ValueError, json.JSONDecodeError):
+            obj = json.loads(raw)
+            rows = obj.get("workers") if isinstance(obj, dict) else (obj if isinstance(obj, list) else [])
+            out: List[Dict[str, str]] = []
+            for r in rows or []:
+                if isinstance(r, dict):
+                    out.append({
+                        "id": str(r.get("id") or r.get("name") or r.get("role") or "worker")[:48],
+                        "status": str(r.get("status") or r.get("state") or "running").strip().lower(),
+                        "summary": str(r.get("summary") or r.get("note") or r.get("detail") or "").strip()[:180],
+                    })
+            return out
+    out_md: List[Dict[str, str]] = []
+    md_lines = raw.splitlines()
+    for idx_ln, ln in enumerate(md_lines):
+        s = ln.strip()
+        if not s.startswith("|"):
+            continue
+        cols = [c.strip() for c in s.strip("|").split("|")]
+        if len(cols) < 3 or not cols[0] or all(ch in "-: " for ch in cols[0]):
+            continue
+        if idx_ln + 1 < len(md_lines) and set(md_lines[idx_ln + 1].strip().replace("|", "").replace(" ", "")) <= {"-", ":"}:
+            continue
+        if cols[0].lower() in ("session", "worker", "task", "id", "name", "role"):
+            continue
+        status_val = cols[2].lower()
+        for tok in cols[1:]:
+            tl = tok.lower()
+            if tl in _TERMINAL_WORKER_STATES or tl in ("active", "running", "pending", "in_progress", "blocked"):
+                status_val = tl
+                break
+        out_md.append({
+            "id": cols[0][:48],
+            "status": status_val,
+            "summary": " | ".join(cols[3:5])[:180] if len(cols) > 3 else "",
+        })
+    return out_md
+
+
+def watch_swarm_until_settled(
+    *,
+    board_path: Optional[Path] = None,
+    bridge_root: Optional[Path] = None,
+    timeout_s: float = 600.0,
+    poll_interval_s: float = 2.0,
+    max_summary_chars: int = 3600,
+) -> Dict[str, Any]:
+    """Zero-context external watcher: blocks outside LLM context until all swarm workers reach terminal status."""
+    b_root = resolve_bridge_root(bridge_root)
+    t0 = time.monotonic()
+    deadline = t0 + max(0.05, float(timeout_s))
+    step_s = max(0.02, min(10.0, float(poll_interval_s)))
+    workers: List[Dict[str, str]] = []
+    settled = False
+    while True:
+        workers = _parse_swarm_board_workers(board_path, b_root)
+        pending = [w for w in workers if w["status"] not in _TERMINAL_WORKER_STATES]
+        if workers and not pending:
+            settled = True
+            break
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            break
+        time.sleep(min(step_s, rem))
+    elapsed = round(max(0.0, time.monotonic() - t0), 2)
+    term_n = sum(1 for w in workers if w["status"] in _TERMINAL_WORKER_STATES)
+    pend_n = len(workers) - term_n
+    lines = [
+        f"Swarm Watch ({'SETTLED' if settled else 'TIMEOUT'} in {elapsed}s): {term_n}/{len(workers)} terminal, {pend_n} pending",
+    ]
+    for w in workers:
+        sfx = f" -- {w['summary']}" if w.get("summary") else ""
+        lines.append(f"- {w['id']}: {w['status']}{sfx}")
+    summary = "\n".join(lines)[: max(256, int(max_summary_chars))]
+    return {
+        "ok": True,
+        "settled": settled,
+        "elapsed_s": elapsed,
+        "workers_total": len(workers),
+        "workers_terminal": term_n,
+        "workers_pending": pend_n,
+        "workers": workers,
+        "summary_text": summary,
+    }
+
+
 def _emit_cli(res: Mapping[str, Any], as_json: bool) -> None:
     if as_json:
         print(json.dumps(res, indent=2, sort_keys=True))
@@ -3088,7 +3190,7 @@ def _emit_cli(res: Mapping[str, Any], as_json: bool) -> None:
 
 
 def cli_main(argv: Optional[List[str]] = None) -> int:
-    """CLI entrypoint for swarm_sidecar (`start`, `stop`, `status`, `once`)."""
+    """CLI entrypoint for swarm_sidecar (`start`, `stop`, `status`, `once`, `watch-swarm`)."""
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--bridge-root", default=None, help="Explicit bridge_work root path")
     common.add_argument("--json", action="store_true", default=False, help="Emit JSON output")
@@ -3107,6 +3209,12 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
 
     p_once = sub.add_parser("once", parents=[common], help="Run one sidecar tick")
     p_once.add_argument("--dry-run", action="store_true", default=False, help="Inspect without dispatching or mutating state")
+
+    p_watch = sub.add_parser("watch-swarm", parents=[common], help="Zero-context external watcher until swarm workers settle")
+    p_watch.add_argument("--board", default=None, help="Path to JSON or Markdown swarm board (defaults to 00_STATE/ACTIVE_SESSIONS.md)")
+    p_watch.add_argument("--timeout", type=float, default=600.0, help="Max wait seconds before returning delta summary")
+    p_watch.add_argument("--poll-interval", type=float, default=2.0, help="Poll interval seconds")
+    p_watch.add_argument("--max-chars", type=int, default=3600, help="Max summary characters (<=1K tok)")
 
     args = parser.parse_args(argv)
     b_root = Path(args.bridge_root).expanduser().resolve() if args.bridge_root else None
@@ -3127,6 +3235,20 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
         res = run_once(b_root, dry_run=bool(args.dry_run))
         _emit_cli(res, bool(args.json))
         return 0 if res.get("ok") else 1
+    if args.cmd == "watch-swarm":
+        bp = Path(args.board).expanduser().resolve() if args.board else None
+        res = watch_swarm_until_settled(
+            board_path=bp,
+            bridge_root=b_root,
+            timeout_s=float(args.timeout),
+            poll_interval_s=float(args.poll_interval),
+            max_summary_chars=int(args.max_chars),
+        )
+        if bool(args.json):
+            _emit_cli(res, True)
+        else:
+            print(res["summary_text"])
+        return 0 if res.get("settled") else 2
     return 1
 
 

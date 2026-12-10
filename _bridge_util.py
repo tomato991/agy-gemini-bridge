@@ -56,6 +56,14 @@ _GUARD_DEFAULTS: Dict[str, Any] = {
     "m1_readonly_redirect": True, "m2_predigest_inline": True, "m2_max_bg_web_tabs": 2, "m2_inline_max_chars": 1800,
     "subagent_read_cap": [1, 400, 25600], "m1_failopen_window_s": 300, "m1_primed_ttl_s": 1800, "m1_spawns_per_bridge": 4,
     "bridge_in_progress_ttl_s": 90,
+    "zero_step_read_guard": False,
+    "zero_step_extreme_deny_bytes": 122880,
+    "zero_step_minified_avg_line_chars": 400,
+    "context_handoff_soft_cap_tokens": 200000,
+    "model_switch_guard": False,
+    "compact_hook_nudges": False,
+    "wave10_holdout_pct": 0,
+    "sync_max_wait_s": 90.0,
 }
 _INT_CLAMP = {
     "max_concurrent_bg_jobs": (1, 16), "bg_dispatch_max_chars": (256, 16000), "local_llm_max_chars": (256, 32000),
