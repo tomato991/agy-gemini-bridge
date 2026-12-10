@@ -291,9 +291,13 @@ def is_local_llm_eligible(prompt, *, task_type="research", files=None, diff=Fals
     if not exp and not c.get("local_llm_auto", True):
         return False, "local_llm_auto_disabled"
     tn = task_type.strip().lower() if type(task_type) is str else ((str(task_type or "research").strip().lower()) or "research")
+    triage_only = bool(c.get("local_4b_triage_only", False))
+    _w11_triage_types = frozenset({"log-compress", "triage", "extract", "wish-compress"})
     if not exp and tn in _HEAVY_TASKS:
         return False, f"heavy_task_rejected:{tn}"
     if files:
+        if triage_only and (not exp):
+            return False, "local_4b_triage_only_rejects_code_files"
         fl = [files] if isinstance(files, (str, os.PathLike)) else list(files)
         if len(fl) != 1 or (not exp and tn not in _SMALL_FILE_LOCAL_TASK_TYPES):
             return False, "has_files"
@@ -302,12 +306,31 @@ def is_local_llm_eligible(prompt, *, task_type="research", files=None, diff=Fals
         if not f_ok:
             return False, f_rsn
         return True, ("explicit_local_model" if exp else f"local_small_file:{tn}")
+    if triage_only and (not exp):
+        if tn in _w11_triage_types:
+            return True, f"local_4b_triage:{tn}"
+        return False, f"local_4b_triage_only_task:{tn}"
     if exp or tn in LOCAL_FAST_TASK_TYPES or tn in _FAST_WEB_TASK_TYPES:
         return True, ("explicit_local_model" if exp else f"local_fast_task:{tn}")
     if tn == "research":
         sq = int(c.get("local_llm_short_qa_max_chars", DEFAULT_LOCAL_SHORT_QA_MAX_CHARS) or 0)
         return (True, "short_research_qa") if n_txt <= sq else (False, f"research_exceeds_short_qa:{n_txt}>{sq}")
     return False, f"task_type_not_local:{tn}"
+
+
+def is_web_circuit_breaker_open_fast(bridge_root: Optional[Union[str, Path]]) -> bool:
+    """Return True if 00_STATE/web_circuit_breaker.json currently has an active open breaker."""
+    if bridge_root is None:
+        return False
+    bp = os.path.join(str(bridge_root), "00_STATE", "web_circuit_breaker.json")
+    data = _read_stat_json(bp)
+    if not isinstance(data, dict):
+        return False
+    until_ts = data.get("open_until_ts") or data.get("until_ts") or 0.0
+    try:
+        return float(until_ts) > time.time()
+    except (TypeError, ValueError):
+        return False
 
 def resolve_account_urls(cfg=None):
     c = cfg or {}
@@ -705,8 +728,11 @@ def select_execution_plan(*, prompt, task_type="research", files=None, diff=Fals
     h_accts = [(it[1], it[2]) for it in sorted(chosen, key=lambda x: x[0])] if (raw_a and (chosen := _rank_accts(cands, raw_a, time.time(), set(), cm.lower(), att_mode == "hybrid-single-bundle"))) else cands
     p_idx, p_url = h_accts[0]
     api_m = model.strip() if model else str(api_info.get("model", "gemini-2.5-pro"))
-    if mn == "local-llm" or (mn == "auto" and elig_loc and loc_ok):
-        prim, rsn = _tgt("local-llm", "local-llm", loc_m if cm.lower() in ("", "local", "local-llm", def_m.lower()) else cm, "Low", tn, in_max), (f"explicit_mode_local_llm:{source}" if mn == "local-llm" else f"auto_local_llm:{elig_r}")
+    web_cb_open = is_web_circuit_breaker_open_fast(bridge_root)
+    mx_loc = int(c.get("local_llm_max_chars", DEFAULT_LOCAL_LLM_MAX_CHARS) or 0)
+    cb_fallback_ok = bool(web_cb_open and mn == "auto" and loc_ok and (not has_att) and len(ptxt) <= mx_loc)
+    if mn == "local-llm" or (mn == "auto" and elig_loc and loc_ok) or cb_fallback_ok:
+        prim, rsn = _tgt("local-llm", "local-llm", loc_m if cm.lower() in ("", "local", "local-llm", def_m.lower()) else cm, "Low", tn, in_max), (f"explicit_mode_local_llm:{source}" if mn == "local-llm" else ("auto_local_llm:web_breaker_fallback" if (cb_fallback_ok and not elig_loc) else f"auto_local_llm:{elig_r}"))
     elif mn == "http-api" or (mn == "auto" and api_ok and (bool(c.get("prefer_http_api")) or bool(model and model.strip().lower().startswith("gemini-")))):
         prim, rsn = _tgt("http-api", "http-api", api_m, ct, tn, in_max), f"{'explicit_mode' if mn == 'http-api' else 'auto'}_http_api:{source}"
     else:
