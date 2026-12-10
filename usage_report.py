@@ -2481,6 +2481,297 @@ def _compute_wave8_metrics(
     return copy.deepcopy(res_w8)
 
 
+_W10_FINE_GAP_BUCKETS: Tuple[Tuple[float, float, str], ...] = (
+    (0.0, 30.0, "0-30s"),
+    (30.0, 45.0, "30-45s"),
+    (45.0, 60.0, "45-60s"),
+    (60.0, 75.0, "60-75s"),
+    (75.0, 90.0, "75-90s"),
+    (90.0, 120.0, "90-120s"),
+    (120.0, 180.0, "120-180s"),
+    (180.0, 300.0, "180-300s"),
+    (300.0, 1e12, ">=300s"),
+)
+_W10_CTX_50K_BUCKETS: Tuple[Tuple[int, int, str], ...] = (
+    (0, 50_000, "0-50K"),
+    (50_000, 100_000, "50-100K"),
+    (100_000, 150_000, "100-150K"),
+    (150_000, 200_000, "150-200K"),
+    (200_000, 250_000, "200-250K"),
+    (250_000, 10**12, ">=250K"),
+)
+_W10_THINKING_SUFFIXES = frozenset({"low", "medium", "high", "xhigh", "max", "minimal"})
+
+
+def _w10_split_model_thinking(model_id: str) -> Tuple[str, str]:
+    s = str(model_id or "unknown").strip()
+    parts = s.rsplit("-", 1)
+    if len(parts) == 2 and parts[1].lower() in _W10_THINKING_SUFFIXES:
+        return parts[0], parts[1].lower()
+    return s, ""
+
+
+def _w10_lookup_pricing(base_model: str) -> Tuple[float, float, float]:
+    low = base_model.lower()
+    for prefix, rates in _DEFAULT_TX_PRICING.items():
+        if low.startswith(prefix):
+            return rates
+    return (1.50, 0.075, 7.50)
+
+
+_MEM_W10_CPT_CACHE: Dict[Tuple[str, float, float, Tuple[Tuple[str, int, int], ...]], Optional[Dict[str, Any]]] = {}
+
+
+def compute_wave10_cpt_diagnostics(
+    brain_dir: Optional[Path],
+    *,
+    since_ts: Optional[float] = None,
+    until_ts: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Compute Wave 10 CPT real-USD ledger (U/C/O), fine-gap P(miss|gap), 50K eviction, thinking-switch, and deny-bypass audit."""
+    if brain_dir is None or not brain_dir.is_dir():
+        return None
+    eff_since = float(since_ts) if since_ts is not None else 0.0
+    eff_until = float(until_ts) if until_ts is not None else (time.time() + 60.0)
+    tx_paths: List[Tuple[str, Path, int, int]] = []
+    with contextlib.suppress(OSError):
+        for ent in os.scandir(brain_dir):
+            if not ent.is_dir():
+                continue
+            cand = Path(ent.path) / ".system_generated" / "logs" / "transcript.jsonl"
+            with contextlib.suppress(OSError):
+                st = cand.stat()
+                if cand.is_file() and st.st_mtime >= eff_since:
+                    tx_paths.append((ent.name, cand, int(st.st_size), int(st.st_mtime_ns)))
+    if not tx_paths:
+        return None
+    sig = tuple(sorted((x[0], x[2], x[3]) for x in tx_paths))
+    ck = (str(brain_dir), round(eff_since, 1), round(eff_until, 1), sig)
+    with _CACHE_LOCK:
+        if ck in _MEM_W10_CPT_CACHE:
+            return copy.deepcopy(_MEM_W10_CPT_CACHE[ck])
+
+    tot_steps = 0
+    tot_u = 0
+    tot_c = 0
+    tot_o = 0
+    u_usd = 0.0
+    c_usd = 0.0
+    o_usd = 0.0
+    miss_u_usd = 0.0
+    by_model: Dict[str, Dict[str, Any]] = {}
+    model_sessions: Dict[str, Set[str]] = {}
+    fg = {lbl: {"miss": 0, "tot": 0, "miss_u_tokens": 0} for _, _, lbl in _W10_FINE_GAP_BUCKETS}
+    ev_ctx = {lbl: {"evict": 0, "tot": 0, "evict_u_tokens": 0} for _, _, lbl in _W10_CTX_50K_BUCKETS}
+    sw = {
+        "no_change": {"miss": 0, "tot": 0, "miss_u_tokens": 0},
+        "thinking_only_any": {"miss": 0, "tot": 0, "miss_u_tokens": 0},
+        "medium_to_xhigh": {"miss": 0, "tot": 0, "miss_u_tokens": 0},
+        "base_model_switch": {"miss": 0, "tot": 0, "miss_u_tokens": 0},
+    }
+    deny_stats = {
+        "total_denies": 0,
+        "followed_bridge": 0,
+        "bypassed_via_shell_read": 0,
+        "retried_smaller_slice": 0,
+        "other": 0,
+    }
+    sessions_seen: Set[str] = set()
+
+    for sid, tpath, _sz, _mt in tx_paths:
+        prev_tot = 0
+        prev_cr = 0
+        prev_ts: Optional[float] = None
+        prev_model: Optional[str] = None
+        saw: List[Tuple[str, str]] = []
+        seen = False
+        try:
+            fh = tpath.open("r", encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except (ValueError, json.JSONDecodeError):
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                et = str(ev.get("type") or "")
+                ts = _parse_iso_epoch(ev.get("created_at"))
+                if et != "PLANNER_RESPONSE":
+                    saw.append((et, str(ev.get("content") or "")))
+                    continue
+                in_tok = int(ev.get("input_tokens") or 0)
+                cr_tok = int(ev.get("cache_read_tokens") or 0)
+                out_tok = int(ev.get("output_tokens") or 0)
+                model = str(ev.get("model") or "unknown")
+                base_m, thk = _w10_split_model_thinking(model)
+                tcalls = ev.get("tool_calls") or []
+                in_win = ts is not None and eff_since <= ts < eff_until and (in_tok > 0 or cr_tok > 0)
+                if in_win:
+                    tot_steps += 1
+                    tot_u += in_tok
+                    tot_c += cr_tok
+                    tot_o += out_tok
+                    sessions_seen.add(sid)
+                    pu, pc, po = _w10_lookup_pricing(base_m)
+                    su = (in_tok * pu) / 1_000_000.0
+                    sc = (cr_tok * pc) / 1_000_000.0
+                    so = (out_tok * po) / 1_000_000.0
+                    u_usd += su
+                    c_usd += sc
+                    o_usd += so
+                    bm = by_model.setdefault(
+                        base_m,
+                        {"steps": 0, "sessions": 0, "u_tokens": 0, "c_tokens": 0, "o_tokens": 0, "cost_usd": 0.0},
+                    )
+                    bm["steps"] += 1
+                    bm["u_tokens"] += in_tok
+                    bm["c_tokens"] += cr_tok
+                    bm["o_tokens"] += out_tok
+                    bm["cost_usd"] += su + sc + so
+                    model_sessions.setdefault(base_m, set()).add(sid)
+
+                    joined = "\n".join(x[1] for x in saw)
+                    if "agy-guard" in joined and ("deny" in joined.lower() or "blocked" in joined.lower() or "budget" in joined.lower()):
+                        deny_stats["total_denies"] += 1
+                        classified = False
+                        for tc in tcalls:
+                            if not isinstance(tc, dict):
+                                continue
+                            nm = str(tc.get("name") or "")
+                            arg_s = json.dumps(tc.get("arguments") or tc.get("args") or "", ensure_ascii=False)
+                            if "agy-gemini-bridge" in nm or "agy-bridge" in arg_s or "bridge.py" in arg_s:
+                                deny_stats["followed_bridge"] += 1
+                                classified = True
+                                break
+                        if not classified:
+                            for tc in tcalls:
+                                if not isinstance(tc, dict):
+                                    continue
+                                nm = str(tc.get("name") or "")
+                                arg_s = json.dumps(tc.get("arguments") or tc.get("args") or "", ensure_ascii=False)
+                                if nm == "run_command" and any(k in arg_s for k in ("sed ", "cat ", "head ", "tail ", "python", "awk ", "grep ")):
+                                    deny_stats["bypassed_via_shell_read"] += 1
+                                    classified = True
+                                    break
+                        if not classified:
+                            for tc in tcalls:
+                                if isinstance(tc, dict) and str(tc.get("name") or "") in ("read_file", "mcp_agy-fast_fast_read_slices"):
+                                    deny_stats["retried_smaller_slice"] += 1
+                                    classified = True
+                                    break
+                        if not classified:
+                            deny_stats["other"] += 1
+
+                    if seen and prev_ts is not None:
+                        gap = ts - prev_ts
+                        is_miss = (in_tok >= _SILENT_HEAVY_JUMP_TOKENS) and (cr_tok == 0 or (prev_cr > 0 and cr_tok < prev_cr - 5000))
+                        if is_miss:
+                            miss_u_usd += 0.95 * su
+                        if gap >= 0.0:
+                            for lo, hi, lbl in _W10_FINE_GAP_BUCKETS:
+                                if lo <= gap < hi:
+                                    fg[lbl]["tot"] += 1
+                                    if is_miss:
+                                        fg[lbl]["miss"] += 1
+                                        fg[lbl]["miss_u_tokens"] += in_tok
+                                    break
+                        has_ckpt = any(x[0] == "CHECKPOINT" for x in saw)
+                        has_err = any(x[0] == "ERROR_MESSAGE" for x in saw)
+                        prev_base, prev_thk = _w10_split_model_thinking(prev_model or "")
+                        if 0.0 <= gap < 120.0 and (not has_ckpt) and (not has_err) and prev_model and prev_cr > 20_000:
+                            if prev_model == model:
+                                sw["no_change"]["tot"] += 1
+                                if is_miss:
+                                    sw["no_change"]["miss"] += 1
+                                    sw["no_change"]["miss_u_tokens"] += in_tok
+                            elif prev_base == base_m:
+                                sw["thinking_only_any"]["tot"] += 1
+                                if is_miss:
+                                    sw["thinking_only_any"]["miss"] += 1
+                                    sw["thinking_only_any"]["miss_u_tokens"] += in_tok
+                                if prev_thk == "medium" and thk == "xhigh":
+                                    sw["medium_to_xhigh"]["tot"] += 1
+                                    if is_miss:
+                                        sw["medium_to_xhigh"]["miss"] += 1
+                                        sw["medium_to_xhigh"]["miss_u_tokens"] += in_tok
+                            else:
+                                sw["base_model_switch"]["tot"] += 1
+                                if is_miss:
+                                    sw["base_model_switch"]["miss"] += 1
+                                    sw["base_model_switch"]["miss_u_tokens"] += in_tok
+                        if 0.0 <= gap < 60.0 and prev_model == model and (not has_ckpt) and (not has_err) and prev_cr > 20_000:
+                            for lo, hi, lbl in _W10_CTX_50K_BUCKETS:
+                                if lo <= prev_tot < hi:
+                                    ev_ctx[lbl]["tot"] += 1
+                                    if is_miss:
+                                        ev_ctx[lbl]["evict"] += 1
+                                        ev_ctx[lbl]["evict_u_tokens"] += in_tok
+                                    break
+
+                seen = True
+                prev_tot = in_tok + cr_tok
+                prev_cr = cr_tok
+                prev_ts = ts
+                prev_model = model
+                saw = []
+
+    if tot_steps <= 0:
+        return None
+    total_usd = u_usd + c_usd + o_usd
+    eff_util = round(100.0 * max(0.0, total_usd - miss_u_usd) / total_usd, 2) if total_usd > 0 else 100.0
+    for bm_k, bm_v in by_model.items():
+        bm_v["sessions"] = len(model_sessions.get(bm_k) or ())
+        bm_v["cost_usd"] = round(bm_v["cost_usd"], 4)
+        bm_v["cost_per_step_usd"] = round(bm_v["cost_usd"] / max(1, bm_v["steps"]), 5)
+    for row in fg.values():
+        row["p_miss_pct"] = round(100.0 * row["miss"] / row["tot"], 2) if row["tot"] > 0 else 0.0
+    for row in ev_ctx.values():
+        row["p_evict_pct"] = round(100.0 * row["evict"] / row["tot"], 2) if row["tot"] > 0 else 0.0
+    for row in sw.values():
+        row["p_miss_pct"] = round(100.0 * row["miss"] / row["tot"], 2) if row["tot"] > 0 else 0.0
+    td = deny_stats["total_denies"]
+    deny_stats["shell_bypass_pct"] = round(100.0 * deny_stats["bypassed_via_shell_read"] / td, 2) if td > 0 else 0.0
+    deny_stats["bridge_follow_pct"] = round(100.0 * deny_stats["followed_bridge"] / td, 2) if td > 0 else 0.0
+
+    out_w10 = {
+        "schema_version": "1.0",
+        "window_steps": tot_steps,
+        "sessions_count": len(sessions_seen),
+        "total_cost_usd": round(total_usd, 4),
+        "cost_per_step_usd": round(total_usd / max(1, tot_steps), 5),
+        "cost_per_session_usd": round(total_usd / max(1, len(sessions_seen)), 4),
+        "miss_recompute_waste_usd": round(miss_u_usd, 4),
+        "effective_utilization_pct": eff_util,
+        "cost_breakdown": {
+            "u_tokens": tot_u,
+            "c_tokens": tot_c,
+            "o_tokens": tot_o,
+            "u_usd": round(u_usd, 4),
+            "c_usd": round(c_usd, 4),
+            "o_usd": round(o_usd, 4),
+            "u_share_pct": round(100.0 * u_usd / total_usd, 2) if total_usd > 0 else 0.0,
+            "c_share_pct": round(100.0 * c_usd / total_usd, 2) if total_usd > 0 else 0.0,
+            "o_share_pct": round(100.0 * o_usd / total_usd, 2) if total_usd > 0 else 0.0,
+        },
+        "by_model": by_model,
+        "miss_by_gap_fine": fg,
+        "evict_by_ctx_50k": ev_ctx,
+        "thinking_switch_miss": sw,
+        "deny_followup_audit": deny_stats,
+    }
+    with _CACHE_LOCK:
+        if len(_MEM_W10_CPT_CACHE) >= 8:
+            _MEM_W10_CPT_CACHE.clear()
+        _MEM_W10_CPT_CACHE[ck] = copy.deepcopy(out_w10)
+    return out_w10
+
+
 def _fmt_pct_or_na(val: Any) -> str:
     return f"{float(val):.2f}%" if val is not None else "N/A"
 
@@ -2598,6 +2889,8 @@ def build_usage_report(
         sidecar=sidecar,
         utilization=utilization,
     )
+    w10_brain = Path(brain_dir).expanduser() if brain_dir is not None else (Path(os.path.expanduser("~")) / ".gemini" / "antigravity-cli" / "brain")
+    wave10_cpt = compute_wave10_cpt_diagnostics(w10_brain, since_ts=since_ts, until_ts=until_ts) if (since_ts is not None or brain_dir is not None) else None
     _strip_trig = ("triggers_by_day", "followed_by_day", "trigger_events_ts", "adoption_events_ts", "consumed_refs")
     return {
         "status": "OK", "command": "usage", "telemetry_dir": str(t_dir),
@@ -2608,6 +2901,7 @@ def build_usage_report(
         "utilization": utilization,
         "sidecar": sidecar,
         "wave8_metrics": wave8_metrics,
+        "wave10_cpt": wave10_cpt,
         "by_scenario": _ug(grps["by_scenario"]), "by_channel": _ug(grps["by_channel"]), "by_model": _ug(grps["by_web_model"]),
         "by_task_type": _ug(grps["by_task_type"]), "by_caller_kind": _ug(grps["by_caller_kind"]),
         "by_day": [by_day_map[k] for k in sorted(by_day_map)],
@@ -2660,6 +2954,22 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
             *([f" | ApiEquiv ~${float(snap.get('est_cost_usd', 0.0)):.2f} (ref only)"] if show_cost else []),
         ])
         lines.append(f"   {hdr:<16}: {_fmt_int(snap.get('steps', 0))} steps | avg_in={_ft(snap.get('avg_input_per_step'))}/step | cache_hit={float(snap.get('cache_hit_rate_pct', 0.0)):.2f}% | mid_zero={_fmt_int(snap.get('mid_zero_steps', 0))} ({float(snap.get('mid_zero_rate_pct', 0.0)):.2f}%){ex}")
+    if isinstance((w10 := report.get("wave10_cpt")), dict) and int(w10.get("window_steps") or 0) > 0:
+        cb = w10.get("cost_breakdown") or {}
+        da = w10.get("deny_followup_audit") or {}
+        sw = (w10.get("thinking_switch_miss") or {}).get("thinking_only_any") or {}
+        cost_pfx = (
+            f"${float(w10.get('total_cost_usd') or 0.0):.2f} ({w10.get('sessions_count', 0)} sess, ${float(w10.get('cost_per_step_usd') or 0.0):.4f}/step) | "
+            if show_cost
+            else f"{w10.get('sessions_count', 0)} sess, {w10.get('window_steps', 0)} steps | "
+        )
+        lines.append(
+            f"   Wave10 CPT      : {cost_pfx}"
+            f"U={float(cb.get('u_share_pct') or 0.0):.1f}% C={float(cb.get('c_share_pct') or 0.0):.1f}% O={float(cb.get('o_share_pct') or 0.0):.1f}% | "
+            f"eff_util={float(w10.get('effective_utilization_pct') or 0.0):.1f}% | "
+            f"deny_shell_bypass={float(da.get('shell_bypass_pct') or 0.0):.1f}% ({da.get('bypassed_via_shell_read', 0)}/{da.get('total_denies', 0)}) | "
+            f"think_sw_miss={float(sw.get('p_miss_pct') or 0.0):.1f}%"
+        )
     if show_cost and (d1x := sav.get("direct_saved_1x_usd") or {}):
         lines.append(f"   API-Equiv (Ref) : Matched ~${float(sav.get('api_equiv_cost_usd') or 0.0):.4f} | 1x Ref H ~${float(d1x.get('hydrogen') or 0.0):.2f} / C ~${float(d1x.get('carbon') or 0.0):.2f} / N ~${float(d1x.get('neon') or 0.0):.2f} / O ~${float(d1x.get('opus_5_5') or 0.0):.2f} (API-equiv cost is reference weight only)")
     lines.extend(["", "3. AGY Auto-Trigger Funnel (Guard Hooks)", f"   Guard Checks    : {_fmt_int(trig['total_guard_checks'])}  | Auto-Triggers: {_fmt_int(trig['total_triggers'])} (everyday={trig['everyday_triggers']}, heavy={trig['heavy_triggers']}, read-budget={trig['read_budget_triggers']}, bg-dispatched={trig.get('background_dispatched_triggers', 0)})", f"   Auto-Offloads   : followed={trig['triggers_followed']} / {trig['distinct_triggered_episodes']} episodes ({trig['conversion_rate_pct']}%) | started={trig['episodes_started']} collected={trig['episodes_collected']} | overrides={trig['override_local_only_count']}"])
