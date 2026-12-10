@@ -1,22 +1,86 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cross-platform standalone installer for agy-gemini-bridge (Linux + macOS).
+# Cross-platform one-click installer for agy-gemini-bridge (Linux + macOS).
+# Supports both local `./install.sh` and piped `curl -fsSL .../install.sh | bash`.
 # Zero GNU readlink -f, zero external shared repo deps, zero Emoji.
 
-SOURCE="${BASH_SOURCE[0]}"
-while [ -L "${SOURCE}" ]; do
-  DIR="$(cd -P -- "$(dirname -- "${SOURCE}")" && pwd)"
-  SOURCE="$(readlink -- "${SOURCE}")"
-  [[ "${SOURCE}" != /* ]] && SOURCE="${DIR}/${SOURCE}"
-done
-REPO_DIR="$(cd -P -- "$(dirname -- "${SOURCE}")" && pwd)"
+DEFAULT_REPO_URL="${AGY_BRIDGE_REPO_URL:-https://github.com/tomato991/agy-gemini-bridge.git}"
+DEFAULT_REPO_REF="${AGY_BRIDGE_REF:-main}"
+DEFAULT_INSTALL_DIR="${AGY_BRIDGE_INSTALL_DIR:-${HOME}/.local/share/agy-gemini-bridge}"
+
+_resolve_local_repo_dir() {
+  local src="${BASH_SOURCE[0]:-}"
+  if [ -z "${src}" ] || [ ! -f "${src}" ]; then
+    return 1
+  fi
+  local dir
+  while [ -L "${src}" ]; do
+    dir="$(cd -P -- "$(dirname -- "${src}")" && pwd)"
+    src="$(readlink -- "${src}")"
+    [[ "${src}" != /* ]] && src="${dir}/${src}"
+  done
+  dir="$(cd -P -- "$(dirname -- "${src}")" && pwd)"
+  if [ -f "${dir}/bridge.py" ] && [ -f "${dir}/dx_ops.py" ]; then
+    printf '%s\n' "${dir}"
+    return 0
+  fi
+  return 1
+}
+
+_bootstrap_remote_checkout() {
+  local target="${DEFAULT_INSTALL_DIR}"
+  case "${target}" in
+    "~") target="${HOME}" ;;
+    "~/"*) target="${HOME}/${target#~/}" ;;
+  esac
+  if ! command -v git >/dev/null 2>&1; then
+    echo "Error: git is required for remote one-click install." >&2
+    exit 1
+  fi
+  local is_dry=0
+  local arg
+  for arg in "$@"; do
+    if [ "${arg}" = "--dry-run" ]; then
+      is_dry=1
+    fi
+  done
+  if [ -d "${target}/.git" ]; then
+    echo "[bootstrap] existing checkout found at ${target}"
+    if [ "${is_dry}" -eq 0 ]; then
+      if [ -z "$(git -C "${target}" status --porcelain 2>/dev/null || true)" ]; then
+        git -C "${target}" fetch origin "${DEFAULT_REPO_REF}" --quiet 2>/dev/null || true
+        git -C "${target}" pull --ff-only origin "${DEFAULT_REPO_REF}" --quiet 2>/dev/null || true
+      else
+        echo "[bootstrap] local edits detected in ${target}; skipping git pull"
+      fi
+    else
+      echo "[dry-run] would fast-forward ${target} from ${DEFAULT_REPO_URL}"
+    fi
+  else
+    if [ "${is_dry}" -eq 1 ]; then
+      echo "[dry-run] would clone ${DEFAULT_REPO_URL} (${DEFAULT_REPO_REF}) -> ${target}"
+      exit 0
+    fi
+    echo "[bootstrap] cloning ${DEFAULT_REPO_URL} (${DEFAULT_REPO_REF}) -> ${target}..."
+    mkdir -p "$(dirname -- "${target}")"
+    git clone --depth 1 --branch "${DEFAULT_REPO_REF}" "${DEFAULT_REPO_URL}" "${target}"
+  fi
+  exec bash "${target}/install.sh" "$@"
+}
+
+if ! REPO_DIR="$(_resolve_local_repo_dir)"; then
+  _bootstrap_remote_checkout "$@"
+fi
 
 PREFIX="${HOME}/.local"
-MODE="advisory"
+MODE="hybrid"
 BROWSER_POLICY="auto"
+HOSTS="auto"
+WAVE11_DEFAULTS=1
 LEGACY_SKILL=0
 INSTALL_SYSTEMD=0
+WITH_SIDECAR=0
 WITH_DRIVE=0
 OFFLINE=0
 FORCE=0
@@ -27,22 +91,27 @@ DEPLOY_MODE="symlink"
 usage() {
   cat <<'EOF'
 Usage: ./install.sh [OPTIONS]
+   or: curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash
+   or: curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash -s -- [OPTIONS]
 
-Zero-friction standalone installer for agy-gemini-bridge (Linux & macOS).
+Zero-friction one-click installer for agy-gemini-bridge (Linux & macOS).
 
 Options:
   --prefix <dir>              Install CLI symlinks under <dir>/bin (default: ~/.local)
-  --mode <mode>               Guard mode: advisory | shadow | enforce | off (default: advisory)
+  --mode <mode>               Guard mode: hybrid | advisory | shadow | enforce | off (default: hybrid)
   --browser-policy <policy>   Browser launch policy: auto | existing-only | existing-first | warm-pool (default: auto)
+  --hosts <spec>              Hosts to wire: auto | all | csv of agy,opencode,claude (default: auto)
+  --no-wave11-defaults        Skip writing Wave 10/11 recommended defaults into guard.json
   --symlink                   Symlink plugins/agy-gemini-bridge directly for zero-drift SSOT (default)
   --copy                      Copy plugins/agy-gemini-bridge instead of symlinking (fallback)
   --legacy-skill              Also symlink ~/.gemini/config/skills/agy-gemini-bridge
-  --systemd                   Install optional systemd --user units (Linux only)
+  --systemd                   Install optional systemd --user units (Linux only; includes sidecar)
+  --with-sidecar              Install and enable systemd --user agy-bridge-sidecar.service (Linux only)
   --with-drive                Initialize optional rclone Google Drive bus during setup
   --offline                   Skip live HTTPS reachability check during post-setup doctor
   --force                     Overwrite conflicting symlinks/files (with .bak backup) and update mode
   --dry-run                   Preview changes without modifying disk
-  --uninstall                 Remove repo-owned CLI/plugin/skill symlinks (preserves user archives & config)
+  --uninstall                 Remove repo-owned CLI/plugin/skill/host links (preserves archives & guard.json)
   -h, --help                  Show this help message
 EOF
 }
@@ -76,6 +145,19 @@ while [ "$#" -gt 0 ]; do
       BROWSER_POLICY="${1#*=}"
       shift
       ;;
+    --hosts)
+      [ "$#" -ge 2 ] || { echo "Error: --hosts requires an argument" >&2; exit 2; }
+      HOSTS="$2"
+      shift 2
+      ;;
+    --hosts=*)
+      HOSTS="${1#*=}"
+      shift
+      ;;
+    --no-wave11-defaults)
+      WAVE11_DEFAULTS=0
+      shift
+      ;;
     --legacy-skill)
       LEGACY_SKILL=1
       shift
@@ -90,6 +172,11 @@ while [ "$#" -gt 0 ]; do
       ;;
     --systemd)
       INSTALL_SYSTEMD=1
+      WITH_SIDECAR=1
+      shift
+      ;;
+    --with-sidecar)
+      WITH_SIDECAR=1
       shift
       ;;
     --with-drive)
@@ -125,9 +212,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "${MODE}" in
-  advisory|shadow|enforce|off) ;;
+  hybrid|advisory|shadow|enforce|off) ;;
   *)
-    echo "Error: invalid --mode '${MODE}' (expected: advisory, shadow, enforce, off)" >&2
+    echo "Error: invalid --mode '${MODE}' (expected: hybrid, advisory, shadow, enforce, off)" >&2
     exit 2
     ;;
 esac
@@ -151,7 +238,6 @@ if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)'; 
   exit 1
 fi
 
-# Expand leading ~/ in PREFIX portably
 case "${PREFIX}" in
   "~") PREFIX="${HOME}" ;;
   "~/"*) PREFIX="${HOME}/${PREFIX#~/}" ;;
@@ -245,7 +331,7 @@ unlink_cli_bin() {
 }
 
 if [ "${UNINSTALL}" -eq 1 ]; then
-  echo "Uninstalling agy-gemini-bridge symlinks (user archives and guard.json will be preserved)..."
+  echo "Uninstalling agy-gemini-bridge symlinks & host hooks (user archives and guard.json will be preserved)..."
   unlink_cli_bin "agy-bridge"
   unlink_cli_bin "bridge-usage"
 
@@ -254,6 +340,13 @@ if [ "${UNINSTALL}" -eq 1 ]; then
     GUARD_UNINSTALL_ARGS+=(--dry-run)
   fi
   python3 -B "${REPO_DIR}/bridge.py" --no-sync guard uninstall ${GUARD_UNINSTALL_ARGS[@]+"${GUARD_UNINSTALL_ARGS[@]}"}
+  PYTHONPATH="${REPO_DIR}${PYTHONPATH:+:$PYTHONPATH}" python3 -B -c '
+import json, sys
+from pathlib import Path
+import dx_ops
+res = dx_ops.sync_host_integrations(Path(sys.argv[1]), hosts="all", dry_run=(sys.argv[2] == "1"), force=(sys.argv[3] == "1"), uninstall=True)
+print("[hosts]", json.dumps(res["results"], sort_keys=True))
+' "${REPO_DIR}" "${DRY_RUN}" "${FORCE}"
   echo "Uninstall complete. User archives (bridge_work/, telemetry/) and guard.json were preserved."
   exit 0
 fi
@@ -270,7 +363,10 @@ case ":${PATH}:" in
     ;;
 esac
 
-SETUP_ARGS=(--mode "${MODE}" --browser-policy "${BROWSER_POLICY}")
+SETUP_ARGS=(--mode "${MODE}" --browser-policy "${BROWSER_POLICY}" --hosts "${HOSTS}")
+if [ "${WAVE11_DEFAULTS}" -eq 1 ]; then
+  SETUP_ARGS+=(--wave11-defaults)
+fi
 if [ "${LEGACY_SKILL}" -eq 1 ]; then
   SETUP_ARGS+=(--legacy-skill)
 fi
@@ -311,23 +407,34 @@ if [ "${DEPLOY_MODE}" = "copy" ]; then
   fi
 fi
 
-if [ "${INSTALL_SYSTEMD}" -eq 1 ]; then
+if [ "${INSTALL_SYSTEMD}" -eq 1 ] || [ "${WITH_SIDECAR}" -eq 1 ]; then
   OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
   if [ "${OS_NAME}" != "Linux" ]; then
-    echo "[skip] --systemd is only supported on Linux (detected ${OS_NAME})."
+    echo "[skip] systemd user units are only supported on Linux (detected ${OS_NAME})."
   elif [ "${DRY_RUN}" -eq 1 ]; then
-    echo "[dry-run] would copy systemd units to ${HOME}/.config/systemd/user/ and enable agy-bridge-telemetry.timer"
+    echo "[dry-run] would install systemd units into ${HOME}/.config/systemd/user/"
   else
     UNIT_DST="${HOME}/.config/systemd/user"
     mkdir -p "${UNIT_DST}"
-    cp "${REPO_DIR}"/systemd/*.service "${UNIT_DST}/"
-    cp "${REPO_DIR}"/systemd/*.timer "${UNIT_DST}/"
+    if [ "${INSTALL_SYSTEMD}" -eq 1 ]; then
+      cp "${REPO_DIR}"/systemd/*.service "${UNIT_DST}/"
+      cp "${REPO_DIR}"/systemd/*.timer "${UNIT_DST}/"
+    fi
+    if [ "${WITH_SIDECAR}" -eq 1 ] && [ -f "${REPO_DIR}/deploy/agy-bridge-sidecar.service" ]; then
+      cp "${REPO_DIR}/deploy/agy-bridge-sidecar.service" "${UNIT_DST}/"
+    fi
     echo "[ok] installed systemd user units into ${UNIT_DST}"
     if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
-      systemctl --user enable --now agy-bridge-telemetry.timer >/dev/null 2>&1 || true
-      echo "[ok] enabled agy-bridge-telemetry.timer"
+      if [ "${INSTALL_SYSTEMD}" -eq 1 ]; then
+        systemctl --user enable --now agy-bridge-telemetry.timer >/dev/null 2>&1 || true
+        echo "[ok] enabled agy-bridge-telemetry.timer"
+      fi
+      if [ "${WITH_SIDECAR}" -eq 1 ]; then
+        systemctl --user enable --now agy-bridge-sidecar.service >/dev/null 2>&1 || true
+        echo "[ok] enabled agy-bridge-sidecar.service"
+      fi
     else
-      echo "[warn] systemd user session unavailable; run 'systemctl --user daemon-reload && systemctl --user enable --now agy-bridge-telemetry.timer' in a desktop session."
+      echo "[warn] systemd user session unavailable; run 'systemctl --user daemon-reload' in a desktop session."
     fi
   fi
 fi

@@ -5,6 +5,8 @@ All notable changes to `agy-gemini-bridge` are documented in this file.
 ## [Unreleased] - 2026-12-10
 
 ### Added
+- **Wave 12 One-Click Multi-Host Deployment (`install.sh`, `install.ps1`, `dx_ops.py`, `guard_ops.py`, `docs/ONE_CLICK_DEPLOY.md`)**:
+  - Upgraded `install.sh` and `install.ps1` to support true remote one-line bootstrap (`curl -fsSL .../install.sh | bash` and `irm .../install.ps1 | iex`), added `--mode hybrid` + Wave 10/11 production defaults (`--wave11-defaults`), `--hosts auto|all|agy,opencode,claude` auto-detection and idempotent wiring (AGY + OpenCode V2 symlink + Claude Code `settings.json` hook merge with `.bak` and clean `--uninstall`), `--with-sidecar` systemd unit installation, and `multi_host` check in `agy-bridge doctor`.
 - **Wave 11 AST Navigation, Structured Handoff, Local 4B Triage, Output Discipline & OpenCode V2 Plugin (`agy_guard.py`, `brain_handoff.py`, `pool_router.py`, `usage_report.py`, `plugins/opencode-agy-bridge/`)**:
   - Delivered `W11-1` `build_symbol_line_range_index` inside `[Digest View]` + per-file `recent_edited_files` passthrough, `W11-2` deterministic `build_structured_handoff_template` & `recommend_adaptive_handoff_cap`, `W11-3` GTX 1080 Ti `:11435` `local_4b_triage_only` + Web circuit-breaker outage fallback (live measured `0.75-1.72s`, `59.9 tok/s`), `W11-4` `output_discipline_guard` + `output_discipline_audit`, and `W11-5` OpenCode V2 native `Plugin.define` / `ctx.tool.hook("execute.after")` compactor plugin.
 - **Wave 10 Red-Blue Consensus Upgrade Plan (`docs/WAVE10_RED_BLUE_UPGRADE_PLAN.md`)**:

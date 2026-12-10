@@ -113,19 +113,25 @@ Run `agy-bridge usage --days 14` on your own workspace for locally measured tele
 
 ## 60-Second Quickstart
 
-**Prerequisites**: Python `3.8+` (pure stdlib core — zero third-party deps for CLI or local `:11435`), Linux, macOS, or Windows (via `install.ps1` / cross-platform lock shim), and Chrome `147+` with remote debugging enabled (or Playwright / Docker / optional `rclone` for Drive).
+**Prerequisites**: Python `3.8+` (pure stdlib core — zero third-party deps for CLI or local `:11435`), `git`, Linux / macOS / Windows, and Chrome `147+` with remote debugging enabled (or Playwright / Docker / optional `rclone` for Drive).
 
 ```bash
-# Linux / macOS
-git clone https://github.com/tomato991/agy-gemini-bridge.git ~/.local/share/agy-gemini-bridge && cd ~/.local/share/agy-gemini-bridge && ./install.sh
+# Linux / macOS (true one-line install: clones/updates, auto-wires AGY + OpenCode V2 + Claude Code, applies Wave 10/11 defaults, runs doctor)
+curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash
+
+# Preview first or enable Linux systemd sidecar:
+curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash -s -- --hosts all --systemd
+
+# Smoke test
 agy-bridge doctor
 agy-bridge run "Explain this repo" --project .
 
-# Windows (PowerShell)
-.\install.ps1
+# Windows (PowerShell one-liner)
+irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.ps1 | iex
 ```
 
-You can also run `agy-bridge setup` directly or invoke native MCP `bridge_run` inside AGY. If `~/.local/bin` is not on your `PATH`, `./install.sh` prints the exact `export PATH=...` snippet to add.
+Full deployment options (`--hosts`, `--prefix`, `--uninstall`, rollback) live in [docs/ONE_CLICK_DEPLOY.md](docs/ONE_CLICK_DEPLOY.md). If `~/.local/bin` is not on your `PATH`, `install.sh` prints the exact `export PATH=...` snippet to add.
 
 **Chrome 147+ Setup**: Open `chrome://inspect/#remote-debugging`, enable remote debugging, check `agy-bridge browser status`, and if authorization is needed run `agy-bridge browser connect --wait-allow 60` and click **Allow** (or run `agy-bridge browser start` for an isolated `127.0.0.1:9222` profile). Persistent `browser_policy` in `guard.json` controls browser behavior:
 

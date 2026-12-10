@@ -413,7 +413,7 @@ _CLI_SPECS = (
     ("sensitivity", (), "Persist global trigger_sensitivity in guard.json", (("sensitivity", VALID_TRIGGER_SENSITIVITIES),), guard_set_sensitivity, "sensitivity"),
 )
 _GUARD_DISPATCH = {k: (fn, spec) for name, aliases, _h, _s, fn, spec in _CLI_SPECS for k in (name, *aliases)}
-_BOOL_FLAGS = frozenset("--json --yes --include-synthetic --warm-daemon --legacy-skill --force --dry-run --purge-config --no-everyday --with-drive --offline".split())
+_BOOL_FLAGS = frozenset("--json --yes --include-synthetic --warm-daemon --legacy-skill --force --dry-run --purge-config --no-everyday --with-drive --offline --wave11-defaults".split())
 
 def _add_opts(sub: argparse.ArgumentParser, opts: Sequence[Any]) -> None:
     for opt in opts:
