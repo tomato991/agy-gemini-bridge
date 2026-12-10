@@ -101,7 +101,7 @@ Options:
   --prefix <dir>              Install CLI symlinks under <dir>/bin (default: ~/.local)
   --mode <mode>               Guard mode: hybrid | advisory | shadow | enforce | off (default: hybrid)
   --browser-policy <policy>   Browser launch policy: auto | existing-only | existing-first | warm-pool (default: auto)
-  --hosts <spec>              Hosts to wire: auto | all | csv of agy,opencode,claude (default: auto)
+  --hosts <spec>              Hosts to wire: auto | all | ultra | csv of agy,opencode,pi,omp,claude,amp,hermes,openclaw,fx (default: auto)
   --no-wave11-defaults        Skip writing Wave 10/11 recommended defaults into guard.json
   --symlink                   Symlink plugins/agy-gemini-bridge directly for zero-drift SSOT (default)
   --copy                      Copy plugins/agy-gemini-bridge instead of symlinking (fallback)

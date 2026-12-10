@@ -116,11 +116,12 @@ Run `agy-bridge usage --days 14` on your own workspace for locally measured tele
 **Prerequisites**: Python `3.8+` (pure stdlib core — zero third-party deps for CLI or local `:11435`), `git`, Linux / macOS / Windows, and Chrome `147+` with remote debugging enabled (or Playwright / Docker / optional `rclone` for Drive).
 
 ```bash
-# Linux / macOS (true one-line install: clones/updates, wires AGY + OpenCode V2 + Claude Code, applies Wave 10/11 defaults, enables systemd/launchd autostart, runs doctor)
+# Linux / macOS (true one-line install: auto-detects & wires AGY, Claude Code, and all 7 Google AI Ultra pilot agents: OpenCode, Pi, omp, Amp, Hermes, OpenClaw, fx)
 curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash
 
-# Preview first or opt out of default background autostart:
+# Preview first, wire all 7 Google AI Ultra pilot hosts explicitly, or opt out of autostart:
 curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash -s -- --hosts ultra
 curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash -s -- --no-autostart
 
 # Smoke test
