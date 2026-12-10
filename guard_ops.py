@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """First-class operations and observability helpers for agy-guard."""
 from __future__ import annotations
-import argparse, contextlib, hashlib, importlib.util, inspect, json, os, re, sys, time
+import argparse, contextlib, hashlib, importlib.util, inspect, json, os, re, shutil, sys, time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence
 
@@ -314,7 +314,13 @@ def _apply_symlink(src: Path, dst: Path, *, mode: str, force: bool = False, dry_
             os.unlink(dst) if sym else os.replace(dst, bak := dst.parent / f"{dst.name}.bak.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
             if not sym:
                 backup_path = str(bak)
-        os.symlink(str(s_res), str(dst))
+        try:
+            os.symlink(str(s_res), str(dst))
+        except OSError:
+            if not s_res.is_dir():
+                raise
+            shutil.copytree(str(s_res), str(dst))
+            act = "copied_fallback"
     return {"target": str(dst), "source": str(s_res), "action": act, "backup": backup_path}
 
 def guard_install(
