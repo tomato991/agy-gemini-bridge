@@ -3,10 +3,22 @@ import { createHash } from "node:crypto"
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 
 const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g
 const DIAG_LINE_RE = /(?:FAILED|ERROR|Traceback|AssertionError|TypeError|ValueError|RuntimeError|panic:|fatal:|SyntaxError|Exception:)/i
 const MAX_SIDECAR_FILE_BYTES = 4 * 1024 * 1024
+
+function inferRepoRootFromModule() {
+  try {
+    const here = realpathSync(fileURLToPath(import.meta.url))
+    const cand = resolve(dirname(here), "..", "..")
+    if (existsSync(join(cand, "bridge.py"))) return cand
+  } catch {
+    // Fall back to standard install path.
+  }
+  return join(homedir(), ".local", "share", "agy-gemini-bridge")
+}
 
 export function stripAnsiAndProgress(text) {
   const noAnsi = String(text || "").replace(ANSI_RE, "")
@@ -37,7 +49,7 @@ export function isStructuredPassthrough(text) {
 export function resolveBridgePaths(opts = {}) {
   const home = homedir()
   const repoRoot = String(
-    opts.repoRoot || process.env.AGY_BRIDGE_REPO_ROOT || join(home, ".local", "share", "agy-gemini-bridge"),
+    opts.repoRoot || process.env.AGY_BRIDGE_REPO_ROOT || inferRepoRootFromModule(),
   )
   const bridgeRoot = String(
     opts.bridgeRoot || process.env.AGY_GEMINI_BRIDGE_ROOT || join(repoRoot, "bridge_work"),

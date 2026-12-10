@@ -269,16 +269,49 @@ def format_doctor_human_summary(report: Dict[str, Any]) -> str:
         lines.extend(["", "Next Steps:", *(f"  {i}. {redact_proxy_credentials(str(s))}" for i, s in enumerate(steps, 1))])
     return "\n".join(lines) + "\n"
 
+_HOST_ACTIVATION_HINTS = {
+    "opencode": "OpenCode V2: active live (or run `/reload` in open sessions) -> agy_bridge_offload + compaction",
+    "pi": "Pi: run `/reload` or start a new `pi` session -> agy_bridge_offload + compaction",
+    "omp": "omp: run `/reload` or start a new `omp` session -> agy_bridge_offload + compaction",
+    "amp": "Amp: open a new session -> MCP `agy-gemini-bridge` + skill auto-loaded",
+    "hermes": "Hermes: open a new session -> MCP `agy-gemini-bridge` + skill auto-loaded",
+    "openclaw": "OpenClaw: skill auto-loaded from ~/.openclaw/skills/agy-gemini-bridge",
+    "fx": "Vercel fx: skill auto-loaded from ~/.fx/skills/agy-gemini-bridge",
+    "claude": "Claude Code: open a new session -> 4 lifecycle guard hooks active",
+}
+
+
 def format_setup_human_summary(report: Dict[str, Any]) -> str:
-    """Render concise setup summary + embedded doctor report."""
+    """Render concise setup summary + host activation hints + embedded doctor report."""
     lines = [f"agy-bridge setup ({report.get('status', 'OK')}, v{report.get('version', DX_OPS_VERSION)})"]
-    for lbl, val in (("mode", report.get("mode")), ("browser_policy", f"{report.get('browser_policy')} ({report.get('browser_policy_reason')})"), ("sensitivity", report.get("trigger_sensitivity", DEFAULT_TRIGGER_SENSITIVITY)), ("auto_warm", report.get("auto_warm_daemon")), ("bridge_root", report.get("bridge_root")), ("guard_config", report.get("guard_config_path")), ("first_smoke", report.get("next_smoke_command"))):
+    hosts_obj = report.get("hosts") or {}
+    h_sel = hosts_obj.get("hosts_selected") or []
+    h_res = hosts_obj.get("results") or {}
+    hosts_summary = ", ".join(
+        f"{h}({(h_res.get(h) or {}).get('action', 'ok')})" if h in h_res else h for h in h_sel
+    ) if h_sel else "agy"
+    for lbl, val in (
+        ("mode", report.get("mode")),
+        ("hosts_wired", hosts_summary),
+        ("browser_policy", f"{report.get('browser_policy')} ({report.get('browser_policy_reason')})"),
+        ("sensitivity", report.get("trigger_sensitivity", DEFAULT_TRIGGER_SENSITIVITY)),
+        ("auto_warm", report.get("auto_warm_daemon")),
+        ("bridge_root", report.get("bridge_root")),
+        ("guard_config", report.get("guard_config_path")),
+        ("first_smoke", report.get("next_smoke_command")),
+    ):
         lines.append(f"  {lbl.ljust(15)}: {val}")
     if report.get("dry_run"):
         if links := (report.get("guard_install") or {}).get("links") or []:
             lines.extend(["  dry_run_links  :", *(f"    - [{x.get('action')}] {x.get('target')} -> {x.get('source')}" for x in links)])
         if report.get("force_hint"):
             lines.append(f"  force_hint     : {report.get('force_hint')}")
+    else:
+        act_hints = [_HOST_ACTIVATION_HINTS[h] for h in h_sel if h in _HOST_ACTIVATION_HINTS]
+        if act_hints:
+            lines.append("  activation     :")
+            lines.extend(f"    - {hint}" for hint in act_hints)
+            lines.append("    - Installed another agent later? Re-run: agy-bridge setup --hosts auto (or --hosts ultra)")
     lines.append("")
     if doc := report.get("doctor") or {}:
         lines.append(format_doctor_human_summary(doc).rstrip("\n"))
