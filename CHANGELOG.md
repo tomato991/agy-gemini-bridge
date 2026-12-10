@@ -2,9 +2,11 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
-## [Unreleased] - 2026-12-08
+## [Unreleased] - 2026-12-10
 
 ### Added
+- **Wave 10 Red-Blue Consensus Upgrade Plan (`docs/WAVE10_RED_BLUE_UPGRADE_PLAN.md`)**:
+  - Recorded the 2-round Blue (`Gemini 4 Neon xhigh`) x Red (`Kiro Claude Opus 5.5`) adversarial review over the `5.19h` Wave 9.8 production window (`$204.14`, `U 42.7% / C 30.8% / O 26.5%`), W10-0 empirical denominator probes (`45-60s` cache cliff, `76.74%` `medium -> xhigh` thinking-switch miss, `46.0%` deny-to-shell bypass vs `4.8%` bridge follow), Stop-Doing guardrails, and the Wave 10/11 CPT-centered roadmap (`W10-0..W10-9`, `W11-1..W11-5`).
 - **Wave 6 Parallel Worktree Collaboration & Sidecar Worktree Guard (`collab_sessions.py`, `bin/agy-bridge`, `fast_cli.py`, `bridge.py`, `swarm_sidecar.py`, `pyproject.toml`)**:
   - Wired lazy zero-`bridge.py`-import CLI dispatch for `agy-bridge collab {start,report,finish,list,render,wt}` in `bin/agy-bridge`, `fast_cli.py` (exit-2 on missing module), and `bridge.py`, and registered `collab_sessions` in `pyproject.toml` (`version = "3.2.0"`, `dependencies = []`).
   - Documented Wave 6 pure-stdlib SQLite WAL `ACTIVE_SESSIONS.md` + `.worktrees/<task>` manager with MIT attribution to `mingzi206-gh/GemBridge` v0.8.0.

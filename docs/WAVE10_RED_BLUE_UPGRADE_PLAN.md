@@ -1,0 +1,99 @@
+# Wave 10 / Wave 11 Red-Blue Consensus Upgrade Plan (CPT & Zero-Step Guard)
+
+- **Document Version**: `v1.0.0` (`2026-12-10`)
+- **Branch**: `feat/wave10-redblue-cpt-and-zero-step-guard`
+- **Status**: `DESIGN_READY / IMPLEMENTATION_IN_PROGRESS`
+- **Consensus Authors**: Blue Team (`Gemini 4 Neon xhigh`) x Red Team (`Kiro Claude Opus 5.5`, 2-round adversarial review)
+- **Empirical Baseline Window**: Wave 9.8 steady production (`2026-12-10T09:46:51+08:00` .. `2026-12-10T14:58:01+08:00`, `5.19h`, `76` transcripts, `4,104` planner steps)
+
+---
+
+## 1. Empirical Baseline & W10-0 Denominator Probes (Completed)
+
+### 1.1 True Cost Ledger (`$204.14` over `5.19h`, `~$39.3/h`, `p_c = 0.05`, `p_o = 5.0`)
+
+| Cost Component | Tokens | USD | Share of Total Bill | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **Uncached Input (`U`)** | `38.28M` | `$87.12` | **`42.7%`** | `53.9%` (`20.63M`) is cache-miss recompute; only `5.33M` (`13.9%`) is genuine `>=8K` payload on intact cache |
+| **Cache Read (`C`)** | `555.76M` | `$62.94` | **`30.8%`** | `14.5x` volume of `U`; `p_c = 0.05` (95% discount) |
+| **Output + Thinking (`O`)** | `4.73M` | `$54.08` | **`26.5%`** | Invisible to `eta_in`/`eta_cache`; `avg_O = 1,131..1,255 tok/step`; each output token costs `~5.5x` uncached input over lifetime |
+| **Model Split** | `neon`: `2,236` steps (`$145.25`, **`71.1%`**) / `hydrogen`: `1,746` steps (`$58.89`, `28.9%`) / other (`sonnet` 63 + placeholder 1): `64` steps (`$0.25`) | | | |
+
+- **Why `50-60% eta_in` is mathematically unreachable**: Even in an impossible scenario (zero-overhead offload of all `6.8M` offloadable payload and zero `<300s` cache misses), irreducible floor (`>=300s` human idle `~7M` + edits `0.93M` + per-step KV alignment toll `~6-8M`) caps `eta_in <= 39.2%`. Realistic Wave 10-11 `eta_in` is `18-23%`; chasing `50% eta_in` induces Goodhart waste and counterproductive hard denials.
+- **Per-Step Effective Cost**: Clean step `u = 3.15K`, all-step avg `u = 9.08K`; `OLS: (in_tok - tool_out) = 0.455 * prev_out + 2,143 (r = 0.544)`, with `cr_delta == 2047` occurring `85` times (2K KV-cache block alignment tail `~1K` + dynamic injection `~1K`). Real total per-step toll is **`15.8K-21.7K` uncached-equivalent tokens**.
+
+### 1.2 Completed W10-0 Empirical Probes (`76` Transcripts)
+
+1. **Fine-Grained `P(miss | gap)` (60s Cliff Confirmed; Safe Band `<= 45s`)**:
+   - `0-30s`: `61 / 3,226` (**`1.89%`**, `6.58M`)
+   - `30-45s`: `6 / 241` (**`2.49%`**, `0.92M`)
+   - `45-60s`: `6 / 91` (**`6.59%`**, `0.48M` — cliff begins above `45s`)
+   - `60-75s`: `7 / 52` (**`13.46%`**, `0.31M`)
+   - `75-90s`: `6 / 30` (**`20.00%`**, `0.38M`)
+   - `90-120s`: `10 / 58` (**`17.24%`**, `0.46M`)
+   - `120-180s`: `22 / 156` (**`14.10%`**, `1.80M` — includes `swarm_wait` 175s polling loop burning `432K` across 4 consecutive wakes)
+   - `180-300s`: `21 / 65` (**`32.31%`**, `1.98M`)
+   - `>=300s`: `55 / 99` (**`55.56%`**, `7.00M`)
+2. **Pure Server Eviction by Context Size (`gap < 60s`, same model, no checkpoint/error)**:
+   - `0-50K`: `1 / 301` (`0.33%`, `0.03M`) | `50-100K`: `2 / 831` (`0.24%`, `0.10M`)
+   - `100-150K`: `20 / 815` (**`2.45%`**, `1.63M`) | `150-200K`: `4 / 672` (`0.60%`, `0.56M`)
+   - `200-250K`: `2 / 157` (`1.27%`, `0.44M`) | `>=250K`: `3 / 485` (`0.62%`, `0.79M`)
+   - Handoff breakeven from `200K -> 40K`: saves `0.05 * 160K = 8K/step` vs `40K` cold rebuild = **`5` steps to break even**.
+3. **Thinking-Only Switch Miss Rate (`gap < 120s`, `prev_cr > 20K`)**:
+   - `no_change`: `37 / 3,366` (**`1.10%`**, `3.87M`)
+   - **`thinking_only_switch (medium -> xhigh)`**: **`33 / 43` (`76.74%` miss, `3.02M`!)**
+   - `thinking_only_switch (xhigh -> medium)`: `4 / 44` (`9.09%`, `0.40M`)
+   - `thinking_only_ANY`: **`38 / 88` (`43.18%` miss, `3.58M`)** — proves mid-session thinking escalation busts cache identically to base-model switching.
+4. **Full `guard deny` Follow-Up Audit (`n = 124` budget denies in transcript)**:
+   - `bypassed_via_shell_read` (`sed/cat/head/tail/python/awk/grep` via `run_command`): **`57 / 124` (`46.0%`)**
+   - `retried_smaller_read_slice`: **`35 / 124` (`28.2%`)**
+   - `followed_bridge`: **`6 / 124` (`4.8%`)**
+   - Guard deny did NOT cause cache busts (`4 / 141 = 2.8%`), but `74.2%` non-bridge follow-up burned `~2.0M` equivalent input (`~$4.7 / 5h`) while pushing reads into blind shell telemetry.
+5. **AGY Platform Overwrite Probe (Completed via Binary Schema Inspection)**:
+   - AGY natively supports BOTH `PreToolHookResult.overwrite` AND `PostToolHookResult.overwrite_result` (`overwriteResult`) — enabling **zero-extra-step in-place digest replacement on `PostToolUse` for `read_file`** without triggering hard denies or shell bypasses.
+
+---
+
+## 2. Mandatory Stop-Doing Guardrails
+
+1. **No shortened `swarm_wait` or keep-alive polling**: `60-120s` already misses at `16.4%`; strictly dominated by zero-context external event watcher.
+2. **No new low-threshold hard `deny` rules (e.g., `2.5K tok`)**: hard denies currently yield `4.8%` follow rate and `46%` shell bypass.
+3. **No summaries on active `mutation_intent` targets**: edits require verbatim anchors; use AST symbol line-range pointers instead.
+4. **No generic 32K local 4B code summarization or synchronous heavy-reasoning Web offload**: keep local 4B for extraction/triage/outage fallback; never push main thread past the `45s` cache cliff.
+5. **Defer OpenCode / Claude Code plugins** until AGY holdout confirms `eta_net >= 10%` and target platform exceeds `20%` of total spend.
+6. **Retire headline `eta_in`, `23.41x`, and `eta_in_ex_nonbridge_ttl`**: track real `CPT` (`$/accepted task`) and holdout `eta_net`.
+
+---
+
+## 3. Wave 10 Implementation Scope (Immediate, 2-Week Target: `22-30%` Real Bill Reduction)
+
+| Item | Deliverable & Mechanism | Target Modules | Expected Bill Impact |
+| :--- | :--- | :--- | :---: |
+| **W10-0** | **CPT Ledger, Fine-Gap Miss & Deny-Bypass Telemetry**: Real `U/C/O` USD breakdown, `CPT`, `effective_utilization_pct`, `miss_by_gap_fine`, `evict_by_ctx_50k`, `thinking_switch_miss`, and `deny_followup_audit` in `usage_report.py` | `usage_report.py`, `tests/test_wave10_cpt_and_guard.py` | Prerequisite |
+| **W10-1 + W10-4** | **Zero-Context Swarm Watcher + `>45s` Async Offload Shield**: External `agy-bridge sidecar watch-swarm` single-wake delta summary (`<=1K tok`); cap synchronous main-thread bridge waits at `<=45s` (`sync_max_wait_s = 45`) with automatic background handoff + SHA collection handle so main thread never crosses the `45-60s` cache cliff | `autopilot.py`, `swarm_sidecar.py`, `fast_cli.py`, `guard_ops.py` | **`5-7%`** |
+| **W10-5** | **Mid-Session Model / Thinking Switch Guard**: Track `(last_model_id, last_thinking)` in session telemetry and warn/lock mid-session model or thinking escalation (`medium -> xhigh` `76.74%` miss); restrict tier changes to session start, task handoff boundaries, or isolated child subagents | `agy_guard.py`, `guard_ops.py` | **`2.5-3%`** |
+| **W10-6** | **180K Soft Handoff Boundary**: At `last_ctx_tokens >= 180,000` (configurable `context_handoff_soft_cap_tokens`), surface a concise single-line handoff prompt ONLY at natural task boundaries (never mid-edit), targeting `<=40K` structured state handoff | `agy_guard.py`, `guard_ops.py` | **`2-5%`** |
+| **W10-7** | **Zero-Step Read Guard (`PostToolUse overwriteResult`) + Extreme-Only Deny**: Replace general wide-read hard `deny` (`zero_step_read_guard = true`) with: (a) extreme-only hard circuit breaker (`>= 30K tok` / `120 KiB` or minified long-line files with avg line length `> 400 chars` & `> 12 KiB`); (b) zero-extra-step `PostToolUse overwriteResult` in-place replacement with `[Digest View: <rel> (<N>L, sha=<12>); use targeted StartLine/EndLine slices before editing]` when a fresh `by_sha` digest or Tier-0 AST exists AND no recent edit/write targets that file | `agy_guard.py`, `guard_ops.py`, `guard.json` | **`1.5-2.5%`** |
+| **W10-8** | **Dynamic Hook Injection Diet**: Compact repetitive hook nudge templates (`~40-60%` shorter) and keep all dynamic text strictly at message tail without timestamps/counters in upstream prefix | `agy_guard.py` | **`1.5-2%`** |
+| **W10-9** | **A/B Gated `hydrogen` Default Routing (`15%` Holdout)**: Deterministic per-session holdout bucketing (`wave10_holdout_pct = 15`) logged to funnel for controlled `hydrogen` vs `neon` CPT evaluation; auto-rollback if acceptance drops `>3pp` or steps/task rise `>25%` | `agy_guard.py`, `guard_ops.py`, `usage_report.py` | **`8-15%`** (gated) |
+
+---
+
+## 4. Wave 11 Backlog (Gated on Wave 10 Holdout Pass)
+
+- **W11-1**: Expand `by_sha` + Tier-0 AST symbol-to-line-range zero-step redirection with strict edit-intent passthrough (`1-2%`).
+- **W11-2**: Adaptive context handoff threshold tuned from `>=2` weeks of `evict_by_ctx_50k` data + structured handoff template (`1-3%`).
+- **W11-3**: Local `:11435` 4B scoped strictly to log triage, extraction, and Web outage fallback after benchmarking `q8_0 KV` `16K` P95 `< 8s` on GTX 1080 Ti (`1-2%`).
+- **W11-4**: Output thinking discipline on routine tool steps (`2-4%`).
+- **W11-5**: OpenCode V2 native `tool.execute.after` plugin once AGY holdout `eta_net >= 10%` and OpenCode share `>= 20%`.
+
+**Combined Two-Wave Target**: **`30-38%` real CPT reduction** (`~$39.3/h -> ~$26/h`), **effective utilization `>= 90%`**, `deny -> shell bypass <= 10%`, zero acceptance regression (`<= 3pp` guardrail).
+
+---
+
+## 5. Verification & Rollback Gates
+
+1. `python3 bridge_lint.py --repo .` passes `11/11` checks (zero CJK/Emoji/host paths, `3.2.0` lockstep, `<= 8` MCP tools).
+2. Existing regression suites (`test_guard.py`, `test_guard_ops.py`, `test_analytics.py`, `test_autopilot_and_mcp.py`, `tests/test_wave8*`, `tests/test_wave98*`) + new `tests/test_wave10_cpt_and_guard.py` pass `100%`.
+3. Live dry-run of `usage_report.py` on the real Wave 9.8 window reproduces the CPT ledger (`U/C/O`), `miss_by_gap_fine`, `evict_by_ctx_50k`, `thinking_switch_miss`, and `deny_followup_audit`.
+4. Production rollback guardrails: revert any Wave 10 flag in `~/.config/agy-gemini-bridge/guard.json` (`.bak.pre-wave10` retained) if task acceptance drops `>3pp` or digest re-read rate rises `>20%`.
