@@ -1616,7 +1616,7 @@ def _is_web_circuit_breaker_open(bridge_root=None):
         return False
     if not isinstance(raw, dict) or raw.get("open") is not True:
         return False
-    exp = raw.get("expires_at_ts")
+    exp = raw.get("expires_at_ts") if raw.get("expires_at_ts") is not None else raw.get("until_ts")
     if exp is None or isinstance(exp, bool):
         return False
     try:
