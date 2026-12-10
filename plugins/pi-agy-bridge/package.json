@@ -1,0 +1,13 @@
+{
+  "name": "pi-agy-bridge",
+  "version": "3.2.0",
+  "description": "Zero-dependency Pi & omp native extension for Sidecar digest reuse, in-place tool compaction, and agy-gemini-bridge offloading.",
+  "type": "module",
+  "main": "./index.ts",
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "omp": {
+    "extensions": ["./index.ts"]
+  }
+}
