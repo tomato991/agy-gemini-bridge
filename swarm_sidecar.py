@@ -419,6 +419,26 @@ def _try_mod(name: str) -> Any:
     return None
 
 
+def _is_breaker_open(wb: Optional[Mapping[str, Any]], eff_now: float) -> bool:
+    if not isinstance(wb, Mapping):
+        return False
+    if "open" in wb and not bool(wb.get("open")):
+        return False
+    wb_exp = _opt_float(wb.get("expires_at_ts"))
+    return wb_exp is None or wb_exp > eff_now
+
+
+def _read_web_breaker_state(b_root: Path, eff_now: float) -> Optional[Mapping[str, Any]]:
+    wr = _try_mod("web_relay")
+    read_fn = getattr(wr, "read_web_circuit_breaker", None) if wr is not None else None
+    if callable(read_fn):
+        with contextlib.suppress(Exception):
+            res = read_fn(b_root, now=eff_now) if _fn_accepts_kwarg(read_fn, "now") else read_fn(b_root)
+            if isinstance(res, Mapping):
+                return res
+    return read_web_circuit_breaker(b_root, now=eff_now)
+
+
 def evaluate_governor(
     bridge_root: Path,
     cfg: Dict[str, Any],
@@ -508,10 +528,17 @@ def evaluate_governor(
         base_cap = min(2, max(1, max_slots - 1))
         sidecar_cap = min(base_cap, cfg_cap) if (cfg_cap is not None and cfg_cap >= 1) else base_cap
 
-    def _result(web_ok: bool, web_rsn: str, loc_ok: bool, loc_rsn: str) -> Dict[str, Any]:
+    def _result(
+        web_ok: bool,
+        web_rsn: str,
+        loc_ok: bool,
+        loc_rsn: str,
+        web_cb_rsn: str = "",
+    ) -> Dict[str, Any]:
         return {
             "web_allowed": bool(web_ok),
             "web_reason": web_rsn,
+            "web_circuit_reason": web_cb_rsn,
             "local_allowed": bool(loc_ok),
             "local_reason": loc_rsn,
             "free_slots": int(free_slots),
@@ -561,11 +588,10 @@ def evaluate_governor(
                 local_reason = str(info.get("reason") or "local_llm_unhealthy")
 
     # Host-wide Web breaker and Chrome proxy split-brain check (fail-closed for Web, Local stays independent).
-    wb = web_breaker if web_breaker is not None else read_web_circuit_breaker(b_root, now=eff_now)
-    if isinstance(wb, Mapping):
-        wb_exp = _opt_float(wb.get("expires_at_ts"))
-        if wb_exp is None or wb_exp > eff_now:
-            return _result(False, "web_circuit_breaker", local_allowed, local_reason)
+    wb = web_breaker if web_breaker is not None else _read_web_breaker_state(b_root, eff_now)
+    if _is_breaker_open(wb, eff_now):
+        cb_detail = str(wb.get("reason") or "open") if isinstance(wb, Mapping) else "open"
+        return _result(False, "web_circuit_breaker", local_allowed, local_reason, web_cb_rsn=cb_detail)
 
     pa = proxy_audit if proxy_audit is not None else audit_chrome_proxy_split_brain()
     if isinstance(pa, Mapping) and bool(pa.get("split_brain", False)):
@@ -708,7 +734,7 @@ def _harvest_active_jobs(
                 if not dry_run:
                     active.pop(jid, None)
             continue
-        if st in ("error", "cancelled", "failed", "not_found"):
+        if st in ("error", "cancelled", "failed", "not_found", "busy_deferred"):
             harvested["errors"].append(jid)
             if not dry_run:
                 active.pop(jid, None)
@@ -2116,7 +2142,12 @@ def _eval_digest_candidate(
             return None
         if _is_digest_cached_on_disk(b_root, rel, fsha):
             return None
-        return (extra_val, sz, norm_key, rel, proj, fsha, root_cid)
+        char_len = (
+            len(raw_bytes.decode("utf-8", errors="replace"))
+            if sz <= LOCAL_DIGEST_MAX_CHARS * 4
+            else sz
+        )
+        return (extra_val, char_len, norm_key, rel, proj, fsha, root_cid)
     return None
 
 
@@ -2309,7 +2340,7 @@ def _dispatch_sidecar_job(
     cfg: Mapping[str, Any],
     *,
     use_local: bool,
-) -> Dict[str, Any]:
+) -> Optional[Dict[str, Any]]:
     """Dispatch a single sidecar job with strict Zero Cold-Storm invariants."""
     os.environ.pop("AGY_BRIDGE_COLD", None)
     if _is_missing_audit_project(item):
@@ -2364,7 +2395,16 @@ def _dispatch_sidecar_job(
     }
     if content_sha and _fn_accepts_kwarg(ap.spawn_background_job, "artifact_content_sha256"):
         spawn_kwargs["artifact_content_sha256"] = content_sha
-    return ap.spawn_background_job(**spawn_kwargs)
+    res = ap.spawn_background_job(**spawn_kwargs)
+    if not isinstance(res, Mapping):
+        return None
+    if res.get("skipped"):
+        return None
+    if res.get("dispatched") and not str(res.get("job_id") or "").strip():
+        return None
+    if not res.get("dispatched") and not res.get("dropped") and not str(res.get("reason") or "").strip():
+        return None
+    return dict(res)
 
 
 def _merge_queue(
@@ -2495,6 +2535,46 @@ def _maybe_backfill_digest_sha_index(b_root: Path) -> None:
                 _SHA_INDEX_BACKFILLED_ROOTS.add(root_key)
 
 
+def _half_open_web_probe_ok(b_root: Path, eff_now: float) -> bool:
+    wr = _try_mod("web_relay")
+    if wr is None:
+        return True
+    brk = _read_web_breaker_state(b_root, eff_now)
+    if not (
+        isinstance(brk, Mapping)
+        and brk.get("expired")
+        and str(brk.get("reason") or "").startswith("chrome_network_error")
+    ):
+        return True
+    probe_fn = getattr(wr, "probe_gemini_proxy_reachability", None)
+    if not callable(probe_fn):
+        return True
+    try:
+        probe = probe_fn(timeout_s=2.5)
+    except Exception as exc:
+        probe = {"ok": False, "reason": f"probe_error:{type(exc).__name__}"}
+    if isinstance(probe, Mapping) and probe.get("ok"):
+        reset_fn = getattr(wr, "reset_web_circuit_breaker", None)
+        if callable(reset_fn):
+            with contextlib.suppress(Exception):
+                reset_fn(b_root)
+        return True
+    p_rsn = str(probe.get("reason") or "tunnel_probe_failed") if isinstance(probe, Mapping) else "tunnel_probe_failed"
+    trip_fn = getattr(wr, "trip_web_circuit_breaker", None)
+    if callable(trip_fn):
+        ttl_val = float(getattr(wr, "DEFAULT_CHROME_NETWORK_BREAKER_TTL_S", 150.0))
+        trip_kw: Dict[str, Any] = {
+            "reason": f"chrome_network_error:{p_rsn}",
+            "detail": p_rsn,
+            "ttl_s": ttl_val,
+        }
+        if _fn_accepts_kwarg(trip_fn, "now"):
+            trip_kw["now"] = eff_now
+        with contextlib.suppress(Exception):
+            trip_fn(b_root, **trip_kw)
+    return False
+
+
 def _run_once_unlocked(
     b_root: Path,
     eff_cfg: Dict[str, Any],
@@ -2563,6 +2643,8 @@ def _run_once_unlocked(
     dispatched_items: List[Dict[str, Any]] = []
     dispatched_web = False
     dispatched_local = False
+    web_tunnel_checked = False
+    web_tunnel_failed = False
     dropped_indices: set = set()
     first_block_reason: Optional[str] = None
     web_conv_ts = state.get("web_log_conv_ts") if isinstance(state.get("web_log_conv_ts"), Mapping) else {}
@@ -2615,8 +2697,20 @@ def _run_once_unlocked(
                     p1_inflight += 1
             continue
 
+        if not use_local:
+            if web_tunnel_failed:
+                continue
+            if not web_tunnel_checked:
+                web_tunnel_checked = True
+                if not _half_open_web_probe_ok(b_root, eff_now):
+                    web_tunnel_failed = True
+                    gov["web_allowed"] = False
+                    gov["web_reason"] = "web_tunnel_probe_failed"
+                    skipped_reason = skipped_reason or "web_tunnel_probe_failed"
+                    continue
+
         res = _dispatch_sidecar_job(b_root, item, eff_cfg, use_local=use_local)
-        if res.get("dispatched"):
+        if isinstance(res, Mapping) and res.get("dispatched"):
             dropped_indices.add(idx)
             jid = str(res.get("job_id") or "")
             kind = str(item.get("kind") or "")
@@ -2685,9 +2779,7 @@ def _run_once_unlocked(
                 state["counts"]["p2_digest"] = int(state["counts"].get("p2_digest") or 0) + 1
                 tick_digest_ts.append(eff_now)
                 state["digest_dispatches_ts"] = list(tick_digest_ts)
-                if use_local:
-                    state["last_p1_local_at"] = eff_now
-                else:
+                if not use_local:
                     state["last_p2_at"] = eff_now
                 fp_key = str(item.get("full_path") or "")
                 fsha_d = str(item.get("file_sha256") or "")
@@ -2720,11 +2812,15 @@ def _run_once_unlocked(
                     p1_queued = max(0, p1_queued - 1)
                     p1_inflight += 1
         else:
-            if res.get("dropped"):
-                dropped_indices.add(idx)
-            skipped_reason = skipped_reason or str(res.get("reason") or "dispatch_failed")
-            state["counts"]["skipped"] = int(state["counts"].get("skipped") or 0) + 1
-            tick_skip_recorded = True
+            if isinstance(res, Mapping):
+                if res.get("dropped"):
+                    dropped_indices.add(idx)
+                skipped_reason = skipped_reason or str(res.get("skip_reason") or res.get("reason") or "dispatch_failed")
+            else:
+                skipped_reason = skipped_reason or "dispatch_skipped"
+            if not tick_skip_recorded:
+                state["counts"]["skipped"] = int(state["counts"].get("skipped") or 0) + 1
+                tick_skip_recorded = True
 
     if dropped_indices:
         queue = [it for i, it in enumerate(queue) if i not in dropped_indices]
