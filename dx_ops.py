@@ -333,102 +333,73 @@ def _check_stale_mcp_processes(repo_root: Path, *, proc_root: Optional[Path] = N
     ep_note = f"active_epoch={ep_id}" if ep_ok else ("worker=lazy_init" if ep_id is None else f"epoch={ep_id}")
     return _chk("stale_mcp", "Stale MCP Processes", "PASS", f"no stale MCP processes (hot-reload mcp_shim={shims}, {ep_note})" if shims > 0 else f"no stale mcp_server.py processes (running={running})", stale_count=0, stale_pids=[], **common)
 
-def _check_multi_host_integrations(repo_root: Path) -> Dict[str, Any]:
-    """Read-only check for OpenCode V2 and Claude Code integrations alongside AGY."""
-    home = guard_ops._home_dir()
-    oc_dst = _opencode_plugin_target()
-    oc_src = (repo_root / "plugins/opencode-agy-bridge").resolve()
-    oc_linked = False
-    if oc_dst.is_symlink():
-        with contextlib.suppress(OSError):
-            oc_linked = oc_dst.resolve() == oc_src
-    elif oc_dst.is_dir() and (oc_dst / ".agy_bridge_copy_source").is_file():
-        oc_linked = True
-    oc_present = oc_dst.parent.parent.is_dir() or bool(shutil.which("opencode"))
-
-    cl_cfg = home / ".claude/settings.json"
-    cl_present = (home / ".claude").is_dir() or bool(shutil.which("claude"))
-    cl_hooked = False
-    if cl_cfg.is_file():
-        with contextlib.suppress(OSError, UnicodeDecodeError):
-            cl_hooked = "agy_guard.py" in cl_cfg.read_text(encoding="utf-8", errors="replace")
-
-    parts = [
-        f"opencode={'linked' if oc_linked else ('unlinked' if oc_present else 'absent')}",
-        f"claude={'hooked' if cl_hooked else ('unhooked' if cl_present else 'absent')}",
-    ]
-    missing = [h for h, pres, ok in (("opencode", oc_present, oc_linked), ("claude", cl_present, cl_hooked)) if pres and not ok]
-    if missing:
-        return _chk("multi_host", "Multi-Host Hooks", "WARN", ", ".join(parts), f"Run `agy-bridge setup --hosts auto` to auto-wire: {', '.join(missing)}.", opencode_linked=oc_linked, claude_hooked=cl_hooked, missing_hosts=missing)
-    return _chk("multi_host", "Multi-Host Hooks", "PASS", ", ".join(parts), opencode_linked=oc_linked, claude_hooked=cl_hooked, missing_hosts=[])
+ULTRA_PILOT_HOSTS = ("opencode", "pi", "omp", "amp", "hermes", "openclaw", "fx")
+ALL_SUPPORTED_HOSTS = ("agy", "opencode", "pi", "omp", "claude", "amp", "hermes", "openclaw", "fx")
+_HERMES_SEC_START = "# >>> agy-gemini-bridge-section"
+_HERMES_SEC_END = "# <<< agy-gemini-bridge-section"
+_HERMES_BLK_START = "  # >>> agy-gemini-bridge"
+_HERMES_BLK_END = "  # <<< agy-gemini-bridge"
 
 
-def detect_installed_hosts() -> List[str]:
-    """Detect coding-agent hosts present on this machine (`agy`, `opencode`, `claude`)."""
-    home = guard_ops._home_dir()
-    found = ["agy"]
-    if (home / ".config/opencode").is_dir() or shutil.which("opencode"):
-        found.append("opencode")
-    if (home / ".claude").is_dir() or shutil.which("claude"):
-        found.append("claude")
-    return found
+def _xdg_config_root() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return Path(xdg).expanduser() if xdg else (guard_ops._home_dir() / ".config")
 
 
-def _resolve_target_hosts(hosts: str) -> List[str]:
-    raw = str(hosts or "auto").strip().lower()
-    if raw in ("", "auto"):
-        return detect_installed_hosts()
-    if raw == "all":
-        return ["agy", "opencode", "claude"]
-    valid = ("agy", "opencode", "claude")
-    out: List[str] = []
-    for tok in raw.split(","):
-        t = tok.strip().lower()
-        if t in valid and t not in out:
-            out.append(t)
-    return out or ["agy"]
+def _pi_agent_root() -> Path:
+    custom = os.environ.get("PI_CONFIG_DIR", "").strip()
+    if custom:
+        p = Path(custom).expanduser()
+        return p if p.name == "agent" else (p / "agent")
+    return guard_ops._home_dir() / ".pi" / "agent"
 
 
 def _opencode_plugin_target() -> Path:
-    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    base = Path(xdg).expanduser() if xdg else (guard_ops._home_dir() / ".config")
-    return base / "opencode" / "plugins" / "opencode-agy-bridge"
+    return _xdg_config_root() / "opencode" / "plugins" / "opencode-agy-bridge"
 
 
-def _sync_opencode_plugin(repo_root: Path, *, dry_run: bool, force: bool, uninstall: bool) -> Dict[str, Any]:
-    src = (repo_root / "plugins/opencode-agy-bridge").resolve()
-    dst = _opencode_plugin_target()
+def _is_dir_linked(dst: Path, src: Path) -> bool:
+    if dst.is_symlink():
+        with contextlib.suppress(OSError):
+            return dst.resolve() == src.resolve()
+    if dst.is_dir() and (dst / ".agy_bridge_copy_source").is_file():
+        return True
+    return False
+
+
+def _sync_dir_link(src: Path, dst: Path, *, host: str, dry_run: bool, force: bool, uninstall: bool) -> Dict[str, Any]:
+    src = src.resolve()
     marker = dst / ".agy_bridge_copy_source"
     if uninstall:
         if not os.path.lexists(dst):
-            return {"host": "opencode", "action": "skip_absent", "target": str(dst)}
+            return {"host": host, "action": "skip_absent", "target": str(dst)}
         if dst.is_dir() and not dst.is_symlink():
             if marker.is_file() or force:
                 if not dry_run:
                     shutil.rmtree(dst)
-                return {"host": "opencode", "action": ("dry_run_remove_copy" if dry_run else "removed_copy"), "target": str(dst)}
-            return {"host": "opencode", "action": "skip_non_symlink", "target": str(dst)}
+                return {"host": host, "action": ("dry_run_remove_copy" if dry_run else "removed_copy"), "target": str(dst)}
+            return {"host": host, "action": "skip_non_symlink", "target": str(dst)}
         if not dst.is_symlink():
-            return {"host": "opencode", "action": "skip_non_symlink", "target": str(dst)}
+            return {"host": host, "action": "skip_non_symlink", "target": str(dst)}
         with contextlib.suppress(OSError):
             if dst.resolve() != src and not force:
-                return {"host": "opencode", "action": "skip_foreign", "target": str(dst)}
+                return {"host": host, "action": "skip_foreign", "target": str(dst)}
         if not dry_run:
             dst.unlink()
-        return {"host": "opencode", "action": ("dry_run_unlink" if dry_run else "unlinked"), "target": str(dst)}
+        return {"host": host, "action": ("dry_run_unlink" if dry_run else "unlinked"), "target": str(dst)}
     if not src.is_dir():
-        return {"host": "opencode", "action": "skip_missing_source", "source": str(src)}
+        return {"host": host, "action": "skip_missing_source", "source": str(src)}
     if os.path.lexists(dst):
         if dst.is_symlink():
             with contextlib.suppress(OSError):
                 if dst.resolve() == src:
-                    return {"host": "opencode", "action": "ok", "target": str(dst), "source": str(src)}
+                    return {"host": host, "action": "ok", "target": str(dst), "source": str(src)}
         elif dst.is_dir() and marker.is_file():
             with contextlib.suppress(OSError):
                 if marker.read_text(encoding="utf-8").strip() == str(src) and not force:
-                    return {"host": "opencode", "action": "ok_copy", "target": str(dst), "source": str(src)}
+                    return {"host": host, "action": "ok_copy", "target": str(dst), "source": str(src)}
         if not force:
-            return {"host": "opencode", "action": "conflict_skipped", "target": str(dst), "hint": "Pass --force to replace."}
+            return {"host": host, "action": "conflict_skipped", "target": str(dst), "hint": "Pass --force to replace."}
         if not dry_run:
             if dst.is_symlink():
                 dst.unlink()
@@ -441,8 +412,273 @@ def _sync_opencode_plugin(repo_root: Path, *, dry_run: bool, force: bool, uninst
         except OSError:
             shutil.copytree(str(src), str(dst))
             marker.write_text(str(src) + "\n", encoding="utf-8")
-            return {"host": "opencode", "action": "copied_fallback", "target": str(dst), "source": str(src)}
-    return {"host": "opencode", "action": ("dry_run_link" if dry_run else "linked"), "target": str(dst), "source": str(src)}
+            return {"host": host, "action": "copied_fallback", "target": str(dst), "source": str(src)}
+    return {"host": host, "action": ("dry_run_link" if dry_run else "linked"), "target": str(dst), "source": str(src)}
+
+
+def _mcp_server_entry(repo_root: Path) -> Dict[str, Any]:
+    script_rel = "plugins/agy-gemini-bridge/scripts/mcp_server.py" if os.name == "nt" else "plugins/agy-gemini-bridge/scripts/mcp_shim.py"
+    py_cmd = sys.executable if os.name == "nt" else "python3"
+    return {
+        "command": py_cmd,
+        "args": ["-B", str((repo_root / script_rel).resolve())],
+        "env": {"AGY_BRIDGE_REPO_ROOT": str(repo_root.resolve())},
+    }
+
+
+def _check_multi_host_integrations(repo_root: Path) -> Dict[str, Any]:
+    """Read-only check for OpenCode, Pi, omp, Claude, Amp, Hermes, OpenClaw, and fx integrations."""
+    home = guard_ops._home_dir()
+    xdg = _xdg_config_root()
+    skill_src = (repo_root / "skills/agy-gemini-bridge").resolve()
+    pi_ext_src = (repo_root / "plugins/pi-agy-bridge").resolve()
+
+    oc_dst = _opencode_plugin_target()
+    oc_linked = _is_dir_linked(oc_dst, repo_root / "plugins/opencode-agy-bridge")
+    oc_present = oc_dst.parent.parent.is_dir() or bool(shutil.which("opencode"))
+
+    cl_cfg = home / ".claude/settings.json"
+    cl_present = (home / ".claude").is_dir() or bool(shutil.which("claude"))
+    cl_hooked = False
+    if cl_cfg.is_file():
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            cl_hooked = "agy_guard.py" in cl_cfg.read_text(encoding="utf-8", errors="replace")
+
+    pi_root = _pi_agent_root()
+    pi_present = pi_root.parent.is_dir() or pi_root.is_dir() or bool(shutil.which("pi"))
+    pi_linked = _is_dir_linked(pi_root / "extensions" / "agy-gemini-bridge", pi_ext_src)
+
+    omp_present = (home / ".omp").is_dir() or bool(shutil.which("omp"))
+    omp_linked = _is_dir_linked(home / ".omp/extensions/agy-gemini-bridge", pi_ext_src)
+
+    amp_cfg = xdg / "amp/settings.json"
+    amp_present = (xdg / "amp").is_dir() or bool(shutil.which("amp"))
+    amp_wired = False
+    if amp_cfg.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            amp_data = json.loads(amp_cfg.read_text(encoding="utf-8"))
+            amp_wired = isinstance(amp_data, dict) and isinstance(amp_data.get("amp.mcpServers"), dict) and "agy-gemini-bridge" in amp_data["amp.mcpServers"]
+
+    her_cfg = home / ".hermes/config.yaml"
+    her_present = (home / ".hermes").is_dir() or bool(shutil.which("hermes"))
+    her_wired = False
+    if her_cfg.is_file():
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            her_wired = "agy-gemini-bridge:" in her_cfg.read_text(encoding="utf-8", errors="replace")
+
+    claw_present = (home / ".openclaw").is_dir() or bool(shutil.which("openclaw"))
+    claw_linked = _is_dir_linked(home / ".openclaw/skills/agy-gemini-bridge", skill_src)
+
+    fx_present = (home / ".fx").is_dir() or (xdg / "fx").is_dir() or bool(shutil.which("fx"))
+    fx_linked = _is_dir_linked(home / ".fx/skills/agy-gemini-bridge", skill_src)
+
+    specs = (
+        ("opencode", oc_present, oc_linked, "linked", "unlinked"),
+        ("claude", cl_present, cl_hooked, "hooked", "unhooked"),
+        ("pi", pi_present, pi_linked, "linked", "unlinked"),
+        ("omp", omp_present, omp_linked, "linked", "unlinked"),
+        ("amp", amp_present, amp_wired, "mcp", "unwired"),
+        ("hermes", her_present, her_wired, "mcp", "unwired"),
+        ("openclaw", claw_present, claw_linked, "skill", "unlinked"),
+        ("fx", fx_present, fx_linked, "skill", "unlinked"),
+    )
+    hosts_status: Dict[str, str] = {}
+    parts: List[str] = []
+    missing: List[str] = []
+    for name, pres, ok, ok_lbl, miss_lbl in specs:
+        st = ok_lbl if ok else (miss_lbl if pres else "absent")
+        hosts_status[name] = st
+        if pres or ok or name in ("opencode", "claude"):
+            parts.append(f"{name}={st}")
+        if pres and not ok:
+            missing.append(name)
+    if missing:
+        return _chk("multi_host", "Multi-Host Hooks", "WARN", ", ".join(parts), f"Run `agy-bridge setup --hosts auto` to auto-wire: {', '.join(missing)}.", opencode_linked=oc_linked, claude_hooked=cl_hooked, hosts_status=hosts_status, missing_hosts=missing)
+    return _chk("multi_host", "Multi-Host Hooks", "PASS", ", ".join(parts), opencode_linked=oc_linked, claude_hooked=cl_hooked, hosts_status=hosts_status, missing_hosts=[])
+
+
+def detect_installed_hosts() -> List[str]:
+    """Detect coding-agent hosts present on this machine (AGY, Claude, and all 7 Google AI Ultra pilot hosts)."""
+    home = guard_ops._home_dir()
+    xdg = _xdg_config_root()
+    pi_root = _pi_agent_root()
+    found = ["agy"]
+    checks = (
+        ("opencode", (xdg / "opencode").is_dir() or bool(shutil.which("opencode"))),
+        ("pi", pi_root.parent.is_dir() or pi_root.is_dir() or bool(shutil.which("pi"))),
+        ("omp", (home / ".omp").is_dir() or bool(shutil.which("omp"))),
+        ("claude", (home / ".claude").is_dir() or bool(shutil.which("claude"))),
+        ("amp", (xdg / "amp").is_dir() or bool(shutil.which("amp"))),
+        ("hermes", (home / ".hermes").is_dir() or bool(shutil.which("hermes"))),
+        ("openclaw", (home / ".openclaw").is_dir() or bool(shutil.which("openclaw"))),
+        ("fx", (home / ".fx").is_dir() or (xdg / "fx").is_dir() or bool(shutil.which("fx"))),
+    )
+    for host, present in checks:
+        if present:
+            found.append(host)
+    return found
+
+
+def _resolve_target_hosts(hosts: str) -> List[str]:
+    raw = str(hosts or "auto").strip().lower()
+    if raw in ("", "auto"):
+        return detect_installed_hosts()
+    if raw == "all":
+        return list(ALL_SUPPORTED_HOSTS)
+    if raw == "ultra":
+        return ["agy", *ULTRA_PILOT_HOSTS]
+    out: List[str] = []
+    for tok in raw.split(","):
+        t = tok.strip().lower()
+        if t == "ultra":
+            for uh in ULTRA_PILOT_HOSTS:
+                if uh not in out:
+                    out.append(uh)
+        elif t in ALL_SUPPORTED_HOSTS and t not in out:
+            out.append(t)
+    return out or ["agy"]
+
+
+def _sync_opencode_plugin(repo_root: Path, *, dry_run: bool, force: bool, uninstall: bool) -> Dict[str, Any]:
+    return _sync_dir_link(
+        repo_root / "plugins/opencode-agy-bridge",
+        _opencode_plugin_target(),
+        host="opencode",
+        dry_run=dry_run,
+        force=force,
+        uninstall=uninstall,
+    )
+
+
+def _sync_pi_host(repo_root: Path, *, dry_run: bool, force: bool, uninstall: bool) -> Dict[str, Any]:
+    pi_root = _pi_agent_root()
+    ext = _sync_dir_link(repo_root / "plugins/pi-agy-bridge", pi_root / "extensions/agy-gemini-bridge", host="pi", dry_run=dry_run, force=force, uninstall=uninstall)
+    sk = _sync_dir_link(repo_root / "skills/agy-gemini-bridge", pi_root / "skills/agy-gemini-bridge", host="pi", dry_run=dry_run, force=force, uninstall=uninstall)
+    return {**ext, "skill_action": sk.get("action"), "skill_target": sk.get("target")}
+
+
+def _sync_omp_host(repo_root: Path, *, dry_run: bool, force: bool, uninstall: bool) -> Dict[str, Any]:
+    home = guard_ops._home_dir()
+    ext = _sync_dir_link(repo_root / "plugins/pi-agy-bridge", home / ".omp/extensions/agy-gemini-bridge", host="omp", dry_run=dry_run, force=force, uninstall=uninstall)
+    sk = _sync_dir_link(repo_root / "skills/agy-gemini-bridge", home / ".omp/agent/skills/agy-gemini-bridge", host="omp", dry_run=dry_run, force=force, uninstall=uninstall)
+    return {**ext, "skill_action": sk.get("action"), "skill_target": sk.get("target")}
+
+
+def _sync_amp_host(repo_root: Path, *, dry_run: bool, force: bool, uninstall: bool) -> Dict[str, Any]:
+    amp_dir = _xdg_config_root() / "amp"
+    cfg_path = amp_dir / "settings.json"
+    sk = _sync_dir_link(repo_root / "skills/agy-gemini-bridge", amp_dir / "skills/agy-gemini-bridge", host="amp", dry_run=dry_run, force=force, uninstall=uninstall)
+    if uninstall:
+        if not cfg_path.is_file():
+            return {"host": "amp", "action": "skip_absent", "target": str(cfg_path), "skill_action": sk.get("action")}
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"host": "amp", "action": "skip_invalid_json", "target": str(cfg_path), "skill_action": sk.get("action")}
+        if not isinstance(data, dict) or not isinstance(data.get("amp.mcpServers"), dict) or "agy-gemini-bridge" not in data["amp.mcpServers"]:
+            return {"host": "amp", "action": "ok_absent", "target": str(cfg_path), "skill_action": sk.get("action")}
+        if not dry_run:
+            del data["amp.mcpServers"]["agy-gemini-bridge"]
+            guard_ops._atomic_write_json(cfg_path, data)
+        return {"host": "amp", "action": ("dry_run_unwired" if dry_run else "unwired"), "target": str(cfg_path), "skill_action": sk.get("action")}
+
+    data: Dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                data = parsed
+            else:
+                return {"host": "amp", "action": "skip_non_object_json", "target": str(cfg_path), "skill_action": sk.get("action")}
+        except (OSError, ValueError):
+            return {"host": "amp", "action": "skip_invalid_json", "target": str(cfg_path), "skill_action": sk.get("action")}
+    srvs = dict(data.get("amp.mcpServers")) if isinstance(data.get("amp.mcpServers"), dict) else {}
+    entry = _mcp_server_entry(repo_root)
+    if srvs.get("agy-gemini-bridge") == entry and not force:
+        return {"host": "amp", "action": "ok", "target": str(cfg_path), "skill_action": sk.get("action")}
+    if "agy-gemini-bridge" in srvs and not force:
+        return {"host": "amp", "action": "ok", "target": str(cfg_path), "skill_action": sk.get("action")}
+    if not dry_run:
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        if cfg_path.is_file():
+            bak = cfg_path.with_name(f"{cfg_path.name}.bak.pre-agy-bridge")
+            if not bak.exists():
+                bak.write_bytes(cfg_path.read_bytes())
+        srvs["agy-gemini-bridge"] = entry
+        data["amp.mcpServers"] = srvs
+        guard_ops._atomic_write_json(cfg_path, data)
+    return {"host": "amp", "action": ("dry_run_mcp" if dry_run else "wired"), "target": str(cfg_path), "skill_action": sk.get("action")}
+
+
+def _render_hermes_mcp_block(repo_root: Path) -> str:
+    ent = _mcp_server_entry(repo_root)
+    cmd_q = json.dumps(ent["command"])
+    arg0_q = json.dumps(ent["args"][0])
+    arg1_q = json.dumps(ent["args"][1])
+    root_q = json.dumps(ent["env"]["AGY_BRIDGE_REPO_ROOT"])
+    return "\n".join([
+        _HERMES_BLK_START,
+        "  agy-gemini-bridge:",
+        f"    command: {cmd_q}",
+        "    args:",
+        f"      - {arg0_q}",
+        f"      - {arg1_q}",
+        "    env:",
+        f"      AGY_BRIDGE_REPO_ROOT: {root_q}",
+        _HERMES_BLK_END,
+    ])
+
+
+def _strip_hermes_markers(text: str) -> Tuple[str, bool]:
+    sec_re = re.compile(r"(?:\r?\n)?" + re.escape(_HERMES_SEC_START) + r".*?" + re.escape(_HERMES_SEC_END) + r"(?:\r?\n)?", re.S)
+    new_t, n1 = sec_re.subn("\n", text)
+    blk_re = re.compile(r"(?:\r?\n)?" + re.escape(_HERMES_BLK_START) + r".*?" + re.escape(_HERMES_BLK_END) + r"(?:\r?\n)?", re.S)
+    new_t, n2 = blk_re.subn("\n", new_t)
+    cleaned = re.sub(r"\n{3,}", "\n\n", new_t).lstrip("\n")
+    if cleaned and not cleaned.endswith("\n"):
+        cleaned += "\n"
+    return cleaned, bool(n1 or n2)
+
+
+def _sync_hermes_host(repo_root: Path, *, dry_run: bool, force: bool, uninstall: bool) -> Dict[str, Any]:
+    her_dir = guard_ops._home_dir() / ".hermes"
+    cfg_path = her_dir / "config.yaml"
+    sk = _sync_dir_link(repo_root / "skills/agy-gemini-bridge", her_dir / "skills/agy-gemini-bridge", host="hermes", dry_run=dry_run, force=force, uninstall=uninstall)
+    if uninstall:
+        if not cfg_path.is_file():
+            return {"host": "hermes", "action": "skip_absent", "target": str(cfg_path), "skill_action": sk.get("action")}
+        raw_txt = cfg_path.read_text(encoding="utf-8", errors="replace")
+        cleaned, changed = _strip_hermes_markers(raw_txt)
+        if not changed:
+            return {"host": "hermes", "action": "ok_absent", "target": str(cfg_path), "skill_action": sk.get("action")}
+        if not dry_run:
+            cfg_path.write_text(cleaned, encoding="utf-8")
+        return {"host": "hermes", "action": ("dry_run_unwired" if dry_run else "unwired"), "target": str(cfg_path), "skill_action": sk.get("action")}
+
+    existing = cfg_path.read_text(encoding="utf-8", errors="replace") if cfg_path.is_file() else ""
+    if "agy-gemini-bridge:" in existing and not force:
+        return {"host": "hermes", "action": "ok", "target": str(cfg_path), "skill_action": sk.get("action")}
+    base_txt, _ = _strip_hermes_markers(existing) if (force and existing) else (existing, False)
+    blk = _render_hermes_mcp_block(repo_root)
+    if re.search(r"(?m)^mcp_servers\s*:\s*$", base_txt):
+        updated = re.sub(r"(?m)^(mcp_servers\s*:\s*)$", r"\1\n" + blk.replace("\\", "\\\\"), base_txt, count=1)
+        if not updated.endswith("\n"):
+            updated += "\n"
+    else:
+        sep = "\n" if (base_txt and not base_txt.endswith("\n")) else ""
+        updated = f"{base_txt}{sep}{_HERMES_SEC_START}\nmcp_servers:\n{blk}\n{_HERMES_SEC_END}\n"
+    if not dry_run:
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        if cfg_path.is_file():
+            bak = cfg_path.with_name(f"{cfg_path.name}.bak.pre-agy-bridge")
+            if not bak.exists():
+                bak.write_bytes(cfg_path.read_bytes())
+        cfg_path.write_text(updated, encoding="utf-8")
+    return {"host": "hermes", "action": ("dry_run_mcp" if dry_run else "wired"), "target": str(cfg_path), "skill_action": sk.get("action")}
+
+
+def _sync_skill_host(repo_root: Path, host: str, dst: Path, *, dry_run: bool, force: bool, uninstall: bool) -> Dict[str, Any]:
+    return _sync_dir_link(repo_root / "skills/agy-gemini-bridge", dst, host=host, dry_run=dry_run, force=force, uninstall=uninstall)
 
 
 def _sync_claude_hooks(repo_root: Path, *, dry_run: bool, force: bool, uninstall: bool) -> Dict[str, Any]:
@@ -529,13 +765,26 @@ def _sync_claude_hooks(repo_root: Path, *, dry_run: bool, force: bool, uninstall
 def sync_host_integrations(
     repo_root: Path, *, hosts: str = "auto", dry_run: bool = False, force: bool = False, uninstall: bool = False,
 ) -> Dict[str, Any]:
-    """Idempotently wire or unwire OpenCode V2 and Claude Code integrations alongside AGY."""
+    """Idempotently wire or unwire AGY, Claude Code, and all 7 Google AI Ultra pilot hosts."""
     targets = _resolve_target_hosts(hosts)
+    home = guard_ops._home_dir()
     results: Dict[str, Any] = {}
     if "opencode" in targets:
         results["opencode"] = _sync_opencode_plugin(repo_root, dry_run=dry_run, force=force, uninstall=uninstall)
+    if "pi" in targets:
+        results["pi"] = _sync_pi_host(repo_root, dry_run=dry_run, force=force, uninstall=uninstall)
+    if "omp" in targets:
+        results["omp"] = _sync_omp_host(repo_root, dry_run=dry_run, force=force, uninstall=uninstall)
     if "claude" in targets:
         results["claude"] = _sync_claude_hooks(repo_root, dry_run=dry_run, force=force, uninstall=uninstall)
+    if "amp" in targets:
+        results["amp"] = _sync_amp_host(repo_root, dry_run=dry_run, force=force, uninstall=uninstall)
+    if "hermes" in targets:
+        results["hermes"] = _sync_hermes_host(repo_root, dry_run=dry_run, force=force, uninstall=uninstall)
+    if "openclaw" in targets:
+        results["openclaw"] = _sync_skill_host(repo_root, "openclaw", home / ".openclaw/skills/agy-gemini-bridge", dry_run=dry_run, force=force, uninstall=uninstall)
+    if "fx" in targets:
+        results["fx"] = _sync_skill_host(repo_root, "fx", home / ".fx/skills/agy-gemini-bridge", dry_run=dry_run, force=force, uninstall=uninstall)
     return {"hosts_selected": targets, "results": results}
 
 

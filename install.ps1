@@ -6,7 +6,7 @@
 param(
     [string]$PythonExe = "python",
     [string]$InstallDir = "",
-    [string]$Hosts = "auto",
+    [string]$Hosts = "auto",  # auto | all | ultra | csv of agy,opencode,pi,omp,claude,amp,hermes,openclaw,fx
     [string]$Mode = "hybrid",
     [switch]$CheckOnly,
     [switch]$Offline
