@@ -869,7 +869,7 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
                         "reason": f"chrome_network_error:{p_reason}",
                         "remaining_s": rem_s,
                     }
-                if callable(getattr(wr, "reset_web_circuit_breaker", None)):
+                if callable(getattr(wr, "reset_web_circuit_breaker", None)) and not check_web_circuit_breaker(b_root).get("open"):
                     wr.reset_web_circuit_breaker(b_root)
     _ensure_secure_dir(jdir := jobs_dir())
     p_hash, now = hashlib.sha256(f"{task_type}|{em}|{et}|{prompt[:2048]}".encode("utf-8", errors="ignore")).hexdigest()[:16], time.time()
@@ -1092,6 +1092,8 @@ def _is_circuit_open_error(exc: BaseException) -> bool:
     return False
 
 def _is_local_failover_eligible(job: Mapping[str, Any], cfg: Mapping[str, Any]) -> bool:
+    if not bool(cfg.get("local_llm_auto", True)):
+        return False
     max_c = int(cfg.get("local_llm_max_chars") or 6000)
     prompt = str(job.get("prompt") or "")
     return len(prompt) <= max_c and not _flatten_files_list(job.get("files")) and not bool(job.get("diff"))

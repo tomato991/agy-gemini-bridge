@@ -435,6 +435,31 @@ def test_w98_spawn_background_job_pre_spawn_gate(
     assert res_recovered["dispatched"] is True
     assert web_relay.read_web_circuit_breaker(broot)["consecutive_network_trips"] == 0
 
+    # 5) local_llm_auto=False disables local failover eligibility even for <=6K prompts
+    assert autopilot._is_local_failover_eligible({"prompt": "Short", "files": [], "diff": False}, {"local_llm_auto": False, "local_llm_max_chars": 6000}) is False
+
+    # 6) Slow half-open probe returning ok=True does NOT reset a breaker freshly tripped while probe was in-flight
+    web_relay.clear_web_circuit_breaker(broot)
+    exp_t = time.time() - 5.0
+    web_relay.trip_web_circuit_breaker(broot, reason="chrome_network_error:ERR_TUNNEL_CONNECTION_FAILED", ttl_s=150.0, now=exp_t - 150.0)
+
+    def _slow_probe_with_concurrent_trip(*_args: Any, **_kwargs: Any) -> Dict[str, Any]:
+        web_relay.trip_web_circuit_breaker(broot, reason="google_sorry_captcha", ttl_s=300.0)
+        return {"ok": True, "reason": "ok", "elapsed_ms": 5.0, "proxy": "http://127.0.0.1:7897"}
+
+    with mock.patch.object(web_relay, "probe_gemini_proxy_reachability", side_effect=_slow_probe_with_concurrent_trip), mock.patch(
+        "subprocess.Popen", return_value=fake_proc
+    ):
+        autopilot.spawn_background_job(
+            prompt="Speculative during concurrent trip",
+            source="m2_hook",
+            bridge_root=str(broot),
+            dedup_window_s=0,
+        )
+    conc_brk = web_relay.read_web_circuit_breaker(broot)
+    assert conc_brk["open"] is True
+    assert conc_brk["reason"] == "google_sorry_captcha"
+
 
 def test_w98_blind_audit_fixes_wrapped_exc_expired_mock_and_non_web_exclusion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
