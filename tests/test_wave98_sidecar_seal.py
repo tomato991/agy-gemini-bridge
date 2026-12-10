@@ -265,7 +265,7 @@ def test_half_open_expired_chrome_network_breaker_probe_fail_and_pass(
         or {"ok": True, "reason": "ok", "elapsed_ms": 2.0, "proxy": "http://127.0.0.1:7897"},
         raising=False,
     )
-    r_ok = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 200.0)
+    r_ok = swarm_sidecar.run_once(b_root, _base_cfg(), now=t0 + 350.0)
     assert len(probe_calls) == 2
     assert len(reset_calls) == 1
     assert len(spawn_log) == 1
