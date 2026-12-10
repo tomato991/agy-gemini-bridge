@@ -3,7 +3,7 @@
 from __future__ import annotations
 import argparse, contextlib, hashlib, importlib.util, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
@@ -333,6 +333,187 @@ def _check_stale_mcp_processes(repo_root: Path, *, proc_root: Optional[Path] = N
     ep_note = f"active_epoch={ep_id}" if ep_ok else ("worker=lazy_init" if ep_id is None else f"epoch={ep_id}")
     return _chk("stale_mcp", "Stale MCP Processes", "PASS", f"no stale MCP processes (hot-reload mcp_shim={shims}, {ep_note})" if shims > 0 else f"no stale mcp_server.py processes (running={running})", stale_count=0, stale_pids=[], **common)
 
+def _check_multi_host_integrations(repo_root: Path) -> Dict[str, Any]:
+    """Read-only check for OpenCode V2 and Claude Code integrations alongside AGY."""
+    home = guard_ops._home_dir()
+    oc_dst = home / ".config/opencode/plugins/opencode-agy-bridge"
+    oc_src = (repo_root / "plugins/opencode-agy-bridge").resolve()
+    oc_linked = False
+    if oc_dst.is_symlink():
+        with contextlib.suppress(OSError):
+            oc_linked = oc_dst.resolve() == oc_src
+    oc_present = (home / ".config/opencode").is_dir() or bool(shutil.which("opencode"))
+
+    cl_cfg = home / ".claude/settings.json"
+    cl_present = (home / ".claude").is_dir() or bool(shutil.which("claude"))
+    cl_hooked = False
+    if cl_cfg.is_file():
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            cl_hooked = "agy_guard.py" in cl_cfg.read_text(encoding="utf-8", errors="replace")
+
+    parts = [
+        f"opencode={'linked' if oc_linked else ('unlinked' if oc_present else 'absent')}",
+        f"claude={'hooked' if cl_hooked else ('unhooked' if cl_present else 'absent')}",
+    ]
+    missing = [h for h, pres, ok in (("opencode", oc_present, oc_linked), ("claude", cl_present, cl_hooked)) if pres and not ok]
+    if missing:
+        return _chk("multi_host", "Multi-Host Hooks", "WARN", ", ".join(parts), f"Run `agy-bridge setup --hosts auto` to auto-wire: {', '.join(missing)}.", opencode_linked=oc_linked, claude_hooked=cl_hooked, missing_hosts=missing)
+    return _chk("multi_host", "Multi-Host Hooks", "PASS", ", ".join(parts), opencode_linked=oc_linked, claude_hooked=cl_hooked, missing_hosts=[])
+
+
+def detect_installed_hosts() -> List[str]:
+    """Detect coding-agent hosts present on this machine (`agy`, `opencode`, `claude`)."""
+    home = guard_ops._home_dir()
+    found = ["agy"]
+    if (home / ".config/opencode").is_dir() or shutil.which("opencode"):
+        found.append("opencode")
+    if (home / ".claude").is_dir() or shutil.which("claude"):
+        found.append("claude")
+    return found
+
+
+def _resolve_target_hosts(hosts: str) -> List[str]:
+    raw = str(hosts or "auto").strip().lower()
+    if raw in ("", "auto"):
+        return detect_installed_hosts()
+    if raw == "all":
+        return ["agy", "opencode", "claude"]
+    valid = ("agy", "opencode", "claude")
+    out: List[str] = []
+    for tok in raw.split(","):
+        t = tok.strip().lower()
+        if t in valid and t not in out:
+            out.append(t)
+    return out or ["agy"]
+
+
+def _sync_opencode_plugin(repo_root: Path, *, dry_run: bool, force: bool, uninstall: bool) -> Dict[str, Any]:
+    src = (repo_root / "plugins/opencode-agy-bridge").resolve()
+    dst = guard_ops._home_dir() / ".config/opencode/plugins/opencode-agy-bridge"
+    if uninstall:
+        if not os.path.lexists(dst):
+            return {"host": "opencode", "action": "skip_absent", "target": str(dst)}
+        if not dst.is_symlink():
+            return {"host": "opencode", "action": "skip_non_symlink", "target": str(dst)}
+        with contextlib.suppress(OSError):
+            if dst.resolve() != src and not force:
+                return {"host": "opencode", "action": "skip_foreign", "target": str(dst)}
+        if not dry_run:
+            dst.unlink()
+        return {"host": "opencode", "action": ("dry_run_unlink" if dry_run else "unlinked"), "target": str(dst)}
+    if not src.is_dir():
+        return {"host": "opencode", "action": "skip_missing_source", "source": str(src)}
+    if os.path.lexists(dst):
+        if dst.is_symlink():
+            with contextlib.suppress(OSError):
+                if dst.resolve() == src:
+                    return {"host": "opencode", "action": "ok", "target": str(dst), "source": str(src)}
+        if not force:
+            return {"host": "opencode", "action": "conflict_skipped", "target": str(dst), "hint": "Pass --force to replace."}
+        if not dry_run:
+            if dst.is_symlink():
+                dst.unlink()
+            else:
+                dst.rename(dst.with_name(f"{dst.name}.bak.{int(time.time())}"))
+    if not dry_run:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(str(src), str(dst))
+    return {"host": "opencode", "action": ("dry_run_link" if dry_run else "linked"), "target": str(dst), "source": str(src)}
+
+
+def _sync_claude_hooks(repo_root: Path, *, dry_run: bool, force: bool, uninstall: bool) -> Dict[str, Any]:
+    cfg_path = guard_ops._home_dir() / ".claude/settings.json"
+    guard_script = (repo_root / "plugins/agy-gemini-bridge/scripts/agy_guard.py").resolve()
+    hook_specs = (
+        ("PreToolUse", "Read"),
+        ("PostToolUse", "Bash|Read"),
+        ("UserPromptSubmit", None),
+        ("Stop", None),
+    )
+    if uninstall:
+        if not cfg_path.is_file():
+            return {"host": "claude", "action": "skip_absent", "target": str(cfg_path)}
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"host": "claude", "action": "skip_invalid_json", "target": str(cfg_path)}
+        if not isinstance(data, dict) or not isinstance(data.get("hooks"), dict):
+            return {"host": "claude", "action": "ok_absent", "target": str(cfg_path)}
+        removed = 0
+        new_hooks: Dict[str, Any] = {}
+        for ev_k, ev_list in data["hooks"].items():
+            if not isinstance(ev_list, list):
+                new_hooks[ev_k] = ev_list
+                continue
+            kept = []
+            for entry in ev_list:
+                s_ent = json.dumps(entry, ensure_ascii=False)
+                if "agy_guard.py" in s_ent and "--platform claude" in s_ent:
+                    removed += 1
+                else:
+                    kept.append(entry)
+            if kept:
+                new_hooks[ev_k] = kept
+        if removed == 0:
+            return {"host": "claude", "action": "ok_absent", "target": str(cfg_path)}
+        if not dry_run:
+            data["hooks"] = new_hooks
+            guard_ops._atomic_write_json(cfg_path, data)
+        return {"host": "claude", "action": ("dry_run_unhook" if dry_run else "unhooked"), "removed": removed, "target": str(cfg_path)}
+
+    data: Dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                data = parsed
+            else:
+                return {"host": "claude", "action": "skip_non_object_json", "target": str(cfg_path)}
+        except (OSError, ValueError):
+            return {"host": "claude", "action": "skip_invalid_json", "target": str(cfg_path)}
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    added = 0
+    for ev_name, matcher in hook_specs:
+        cmd = f"python3 -B {guard_script} --platform claude --event {ev_name}"
+        entries = list(hooks.get(ev_name)) if isinstance(hooks.get(ev_name), list) else []
+        already = any(isinstance(e, dict) and "agy_guard.py" in json.dumps(e, ensure_ascii=False) and f"--event {ev_name}" in json.dumps(e, ensure_ascii=False) for e in entries)
+        if already and not force:
+            hooks[ev_name] = entries
+            continue
+        if already and force:
+            entries = [e for e in entries if not ("agy_guard.py" in json.dumps(e, ensure_ascii=False) and f"--event {ev_name}" in json.dumps(e, ensure_ascii=False))]
+        new_entry: Dict[str, Any] = {"hooks": [{"type": "command", "command": cmd, "timeout": 3}]}
+        if matcher:
+            new_entry = {"matcher": matcher, **new_entry}
+        entries.append(new_entry)
+        hooks[ev_name] = entries
+        added += 1
+    if added == 0:
+        return {"host": "claude", "action": "ok", "target": str(cfg_path)}
+    if not dry_run:
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        if cfg_path.is_file():
+            bak = cfg_path.with_name(f"{cfg_path.name}.bak.pre-agy-bridge")
+            if not bak.exists():
+                bak.write_bytes(cfg_path.read_bytes())
+        data["hooks"] = hooks
+        guard_ops._atomic_write_json(cfg_path, data)
+    return {"host": "claude", "action": ("dry_run_hook" if dry_run else "hooked"), "added": added, "target": str(cfg_path)}
+
+
+def sync_host_integrations(
+    repo_root: Path, *, hosts: str = "auto", dry_run: bool = False, force: bool = False, uninstall: bool = False,
+) -> Dict[str, Any]:
+    """Idempotently wire or unwire OpenCode V2 and Claude Code integrations alongside AGY."""
+    targets = _resolve_target_hosts(hosts)
+    results: Dict[str, Any] = {}
+    if "opencode" in targets:
+        results["opencode"] = _sync_opencode_plugin(repo_root, dry_run=dry_run, force=force, uninstall=uninstall)
+    if "claude" in targets:
+        results["claude"] = _sync_claude_hooks(repo_root, dry_run=dry_run, force=force, uninstall=uninstall)
+    return {"hosts_selected": targets, "results": results}
+
+
 def run_doctor(*, offline: bool = False, workspace: Optional[str] = None, timeout: float = 5.0, cdp_url: Optional[str] = None, cli_root: Optional[str] = None, repo_root: Optional[Path] = None) -> Dict[str, Any]:
     """Run strictly read-only environment, plugin, browser-channel, and network diagnostics."""
     root, ws, paths = guard_ops._resolve_repo_root(repo_root), workspace or os.getcwd(), guard_ops.inspect_bridge_paths(cli_root=cli_root)
@@ -343,6 +524,7 @@ def run_doctor(*, offline: bool = False, workspace: Optional[str] = None, timeou
         _CheckRow("python", "Python >= 3.8", _check_python_version), _CheckRow("cli_path", "CLI on PATH", _check_cli_path),
         _CheckRow("agy_plugin", "AGY Plugin & MCP", lambda: chk_plugin), _CheckRow("stale_mcp", "Stale MCP Processes", lambda: _check_stale_mcp_processes(root)),
         _CheckRow("agy_skill", "AGY Skill", lambda: chk_skill), _CheckRow("agy_cli", "AGY CLI", lambda: chk_agy),
+        _CheckRow("multi_host", "Multi-Host Hooks", lambda: _check_multi_host_integrations(root)),
         _CheckRow("guard_config", "Guard Config", lambda: _check_guard_config(workspace=ws, repo_root=root, bridge_root=b_root)),
         _CheckRow("browser_channels", "Browser Channels", lambda: chk_br), _CheckRow("optional_channels", "Optional Channels", lambda: chk_opt),
         _CheckRow("gemini_network", "Gemini Reachability", lambda: _check_gemini_network(offline=offline, timeout=timeout)),
@@ -360,7 +542,27 @@ def _detect_existing_chrome_or_harness(*, cdp_url: Optional[str] = None) -> Tupl
     reasons = [r for cond, r in ((b.get("cdp_reachable") or ec.get("reachable"), "cdp_reachable"), (ec.get("state") in ("http_ok", "ws_available", "permission_blocked"), f"existing_chrome:{ec.get('state')}"), (dtp.get("exists"), "DevToolsActivePort"), (hs.get("daemon_alive") or hs.get("usable"), "browser-harness:active"), (not (hs.get("daemon_alive") or hs.get("usable")) and (hb.get("executable") or hs.get("installed")), "browser-harness:installed")) if cond]
     return (True, ", ".join(reasons)) if reasons else (False, "no existing Chrome or browser-harness detected")
 
-def _patch_guard_json_fields(*, mode: str, browser_policy: str, auto_warm_daemon: bool, trigger_sensitivity: str = DEFAULT_TRIGGER_SENSITIVITY, force: bool) -> Path:
+_WAVE11_GUARD_DEFAULTS: Dict[str, Any] = {
+    "default_everyday_model": "4 Hydrogen",
+    "default_everyday_thinking": "High",
+    "default_execution_model": "4 Hydrogen",
+    "default_execution_thinking": "High",
+    "default_heavy_model": "4 Neon",
+    "default_heavy_thinking": "XHigh",
+    "bridge_in_progress_ttl_s": 150,
+    "zero_step_read_guard": True,
+    "zero_step_extreme_deny_bytes": 122880,
+    "zero_step_minified_avg_line_chars": 400,
+    "context_handoff_soft_cap_tokens": 180000,
+    "model_switch_guard": True,
+    "compact_hook_nudges": True,
+    "output_discipline_guard": True,
+    "local_4b_triage_only": True,
+    "wave10_holdout_pct": 15,
+    "sync_max_wait_s": 45.0,
+}
+
+def _patch_guard_json_fields(*, mode: str, browser_policy: str, auto_warm_daemon: bool, trigger_sensitivity: str = DEFAULT_TRIGGER_SENSITIVITY, force: bool, wave11_defaults: bool = False) -> Path:
     def _mut(u, _e):
         if force or "mode" not in u:
             u["mode"] = mode
@@ -368,6 +570,10 @@ def _patch_guard_json_fields(*, mode: str, browser_policy: str, auto_warm_daemon
         if u.get("mode") != "off":
             for k in ("autopilot", "everyday_auto", "background_dispatch"):
                 u.setdefault(k, True)
+        if wave11_defaults or u.get("mode") == "hybrid":
+            for wk, wv in _WAVE11_GUARD_DEFAULTS.items():
+                if force or wk not in u:
+                    u[wk] = wv
     try:
         guard_ops._update_guard_config_json(_mut)
     except guard_ops.GuardOpsError as exc:
@@ -378,6 +584,7 @@ def run_setup(
     *, mode: str = "advisory", browser_policy: str = "auto", trigger_sensitivity: str = DEFAULT_TRIGGER_SENSITIVITY,
     with_drive: bool = False, legacy_skill: bool = False, offline: bool = False, dry_run: bool = False,
     force: bool = False, workspace: Optional[str] = None, cli_root: Optional[str] = None, repo_root: Optional[Path] = None,
+    hosts: str = "auto", wave11_defaults: bool = False,
 ) -> Dict[str, Any]:
     """Idempotently set up CLI symlinks/plugin/skills/guard.json/local bus and run doctor."""
     if (mc := str(mode or "advisory").strip().lower()) not in guard_ops.VALID_MODES:
@@ -409,12 +616,13 @@ def run_setup(
             else:
                 raise DxOpsError(str(exc)) from exc
 
-    cfg_path = guard_ops.guard_config_path() if dry_run else _patch_guard_json_fields(mode=mc, browser_policy=res_pol, auto_warm_daemon=auto_warm, trigger_sensitivity=sens_clean, force=force)
-    return {"status": "OK" if (dry_run and need_force) else ("DRY_RUN" if dry_run else "OK"), "command": "setup", "version": DX_OPS_VERSION, "dry_run": bool(dry_run), "would_require_force": need_force, "force_hint": force_hint, "mode": mc, "browser_policy": res_pol, "browser_policy_reason": pol_reason, "trigger_sensitivity": sens_clean, "auto_warm_daemon": auto_warm, "with_drive": bool(with_drive), "bridge_root": str(b_root), "guard_config_path": str(cfg_path), "bus": bus_res, "guard_install": guard_res, "doctor": run_doctor(offline=offline, workspace=workspace, cli_root=str(b_root), repo_root=root), "next_smoke_command": 'agy-bridge run "Reply with exactly: BRIDGE_OK"'}
+    host_res = sync_host_integrations(root, hosts=hosts, dry_run=dry_run, force=force, uninstall=False)
+    cfg_path = guard_ops.guard_config_path() if dry_run else _patch_guard_json_fields(mode=mc, browser_policy=res_pol, auto_warm_daemon=auto_warm, trigger_sensitivity=sens_clean, force=force, wave11_defaults=bool(wave11_defaults))
+    return {"status": "OK" if (dry_run and need_force) else ("DRY_RUN" if dry_run else "OK"), "command": "setup", "version": DX_OPS_VERSION, "dry_run": bool(dry_run), "would_require_force": need_force, "force_hint": force_hint, "mode": mc, "browser_policy": res_pol, "browser_policy_reason": pol_reason, "trigger_sensitivity": sens_clean, "auto_warm_daemon": auto_warm, "with_drive": bool(with_drive), "wave11_defaults": bool(wave11_defaults or mc == "hybrid"), "hosts": host_res, "bridge_root": str(b_root), "guard_config_path": str(cfg_path), "bus": bus_res, "guard_install": guard_res, "doctor": run_doctor(offline=offline, workspace=workspace, cli_root=str(b_root), repo_root=root), "next_smoke_command": 'agy-bridge run "Reply with exactly: BRIDGE_OK"'}
 
 _DX_CLI_SPECS = (
-    ("setup", "One-command zero-friction setup: links plugin/skills, configures browser_policy, initializes local bus, and runs doctor", (("--mode", guard_ops.VALID_MODES, "advisory"), ("--browser-policy", SETUP_BROWSER_POLICIES, "auto"), ("--trigger-sensitivity", VALID_TRIGGER_SENSITIVITIES, DEFAULT_TRIGGER_SENSITIVITY), "--with-drive", "--legacy-skill", "--offline", "--dry-run", "--force", "--workspace", "--json")),
-    ("doctor", "Read-only diagnostics for Python, CLI, AGY plugin/skills, guard.json, browser channels, and Gemini reachability", ("--offline", "--workspace", ("--timeout", float, 5.0), "--cdp-url", "--json")),
+    ("setup", "One-command zero-friction setup: links plugin/skills, auto-wires detected hosts, configures guard.json, initializes local bus, and runs doctor", (("--mode", guard_ops.VALID_MODES, "advisory"), ("--browser-policy", SETUP_BROWSER_POLICIES, "auto"), ("--trigger-sensitivity", VALID_TRIGGER_SENSITIVITIES, DEFAULT_TRIGGER_SENSITIVITY), ("--hosts", str, "auto"), "--wave11-defaults", "--with-drive", "--legacy-skill", "--offline", "--dry-run", "--force", "--workspace", "--json")),
+    ("doctor", "Read-only diagnostics for Python, CLI, AGY/OpenCode/Claude hooks, guard.json, browser channels, and Gemini reachability", ("--offline", "--workspace", ("--timeout", float, 5.0), "--cdp-url", "--json")),
 )
 
 def register_dx_subparsers(subparsers: Any, parents: Optional[Sequence[argparse.ArgumentParser]] = None) -> None:
@@ -427,7 +635,7 @@ def dispatch_dx_args(args: argparse.Namespace) -> Dict[str, Any]:
     """Dispatch `setup` / `doctor` args and attach `human_summary` unless `--json`."""
     subcmd, want_json, cli_root = getattr(args, "subcommand", None), bool(getattr(args, "json", False)), getattr(args, "bridge_root", None)
     if subcmd == "setup":
-        res, fmt = run_setup(mode=args.mode, browser_policy=args.browser_policy, trigger_sensitivity=args.trigger_sensitivity, with_drive=bool(args.with_drive), legacy_skill=bool(args.legacy_skill), offline=bool(args.offline), dry_run=bool(args.dry_run), force=bool(args.force), workspace=args.workspace, cli_root=cli_root), format_setup_human_summary
+        res, fmt = run_setup(mode=args.mode, browser_policy=args.browser_policy, trigger_sensitivity=args.trigger_sensitivity, with_drive=bool(args.with_drive), legacy_skill=bool(args.legacy_skill), offline=bool(args.offline), dry_run=bool(args.dry_run), force=bool(args.force), workspace=args.workspace, cli_root=cli_root, hosts=str(getattr(args, "hosts", "auto") or "auto"), wave11_defaults=bool(getattr(args, "wave11_defaults", False))), format_setup_human_summary
     elif subcmd == "doctor":
         res, fmt = run_doctor(offline=bool(args.offline), workspace=args.workspace, timeout=float(args.timeout), cdp_url=args.cdp_url, cli_root=cli_root), format_doctor_human_summary
     else:
