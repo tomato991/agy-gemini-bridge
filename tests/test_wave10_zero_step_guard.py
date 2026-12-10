@@ -56,10 +56,10 @@ def test_w10_7_zero_step_allows_pre_and_overwrites_post_once(monkeypatch, tmp_pa
     g = _load_guard()
     monkeypatch.setattr(g, "_is_whitelisted_path", lambda p, extra=(): False)
     big_py = tmp_path / "src_mod.py"
-    lines = ["def helper_%d(x):\n    return x + %d\n" % (i, i) for i in range(320)]
+    lines = ["def helper_%d(x):\n    return x + %d\n" % (i, i) for i in range(520)]
     raw_txt = "".join(lines)
     big_py.write_text(raw_txt, encoding="utf-8")
-    assert len(raw_txt) > 10000
+    assert len(raw_txt) > 16384
 
     pre_payload = {
         "conversationId": "conv_zs_1",
@@ -231,3 +231,64 @@ def test_w10_9_holdout_bucketing_is_deterministic():
     holdouts = sum(1 for a in arms if a == "control_holdout")
     assert 15 <= holdouts <= 45
     assert g._resolve_wave10_arm("sess_0", 0) == "treatment"
+
+
+def test_w12_zero_step_ast_16k_threshold_and_no_false_reread_on_targeted_or_parallel_slices(monkeypatch, tmp_path):
+    _, tel_dir, _ = _setup_env(monkeypatch, tmp_path, {})
+    g = _load_guard()
+    monkeypatch.setattr(g, "_is_whitelisted_path", lambda p, extra=(): False)
+
+    # 1. Medium ~10.5 KiB file without cached_digest passes verbatim under default 16 KiB AST floor
+    med_py = tmp_path / "medium_mod.py"
+    med_txt = "".join("def med_%d(x):\n    return x + %d\n" % (i, i) for i in range(320))
+    med_py.write_text(med_txt, encoding="utf-8")
+    assert 9000 < len(med_txt) < 15000
+    res_med = g.evaluate_hook(
+        "agy",
+        "PostToolUse",
+        {"conversationId": "conv_w12_zs", "cwd": str(tmp_path), "toolCall": {"id": "m1", "name": "read_file", "args": {"Path": str(med_py)}}, "toolResponse": {"output": med_txt}},
+    )
+    assert "overwriteResult" not in res_med
+
+    # 2. Same ~10.5 KiB file WITH a Sidecar cached_digest IS still replaced in-place (>8 KiB)
+    monkeypatch.setattr(g, "_read_cached_digest_summary", lambda *a, **kw: ("03_ARCHIVE/med.md", "Cached Web Gemini digest summary for medium_mod.py"))
+    res_cached = g.evaluate_hook(
+        "agy",
+        "PostToolUse",
+        {"conversationId": "conv_w12_zs", "cwd": str(tmp_path), "toolCall": {"id": "m2", "name": "read_file", "args": {"Path": str(med_py)}}, "toolResponse": {"output": med_txt}},
+    )
+    assert "overwriteResult" in res_cached
+    assert "cached_digest" in res_cached["overwriteResult"]
+
+    # 3. Follow-up targeted <=150L slice (>8 KiB) must NOT trigger zero_step_read_reread
+    monkeypatch.setattr(g, "_read_cached_digest_summary", lambda *a, **kw: (None, None))
+    big_py = tmp_path / "large_mod.py"
+    big_txt = "".join("def large_%d(x):\n    return x + %d\n" % (i, i) for i in range(520))
+    big_py.write_text(big_txt, encoding="utf-8")
+    assert len(big_txt) > 16384
+    r_ow = g.evaluate_hook(
+        "agy",
+        "PostToolUse",
+        {"conversationId": "conv_w12_zs", "cwd": str(tmp_path), "toolCall": {"id": "b1", "name": "read_file", "args": {"Path": str(big_py)}}, "toolResponse": {"output": big_txt}},
+    )
+    assert "overwriteResult" in r_ow
+
+    narrow_out = ("x" * 100 + "\n") * 100
+    assert len(narrow_out) > 8192
+    g.evaluate_hook(
+        "agy",
+        "PostToolUse",
+        {"conversationId": "conv_w12_zs", "cwd": str(tmp_path), "toolCall": {"id": "b2", "name": "read_file", "args": {"Path": str(big_py), "StartLine": 1, "EndLine": 100}}, "toolResponse": {"output": narrow_out}},
+    )
+
+    # 4. Same-turn parallel sibling slice (different byte size within <=2.5s) must NOT trigger zero_step_read_reread
+    sibling_out = big_txt[:12000]
+    g.evaluate_hook(
+        "agy",
+        "PostToolUse",
+        {"conversationId": "conv_w12_zs", "cwd": str(tmp_path), "toolCall": {"id": "b3", "name": "read_file", "args": {"Path": str(big_py), "StartLine": 250, "EndLine": 550}}, "toolResponse": {"output": sibling_out}},
+    )
+
+    funnel_txt = (tel_dir / "guard_funnel.jsonl").read_text(encoding="utf-8")
+    assert "zero_step_read_overwritten" in funnel_txt
+    assert "zero_step_read_reread" not in funnel_txt

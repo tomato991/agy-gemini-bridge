@@ -82,7 +82,7 @@ def test_w11_1_post_overwrite_includes_ranges_and_respects_recent_edited_file(mo
     monkeypatch.setattr(g, "_is_whitelisted_path", lambda p, extra=(): False)
     f1 = tmp_path / "alpha.py"
     f2 = tmp_path / "beta.py"
-    raw = "".join("def sym_%d(v):\n    return v + %d\n" % (i, i) for i in range(320))
+    raw = "".join("def sym_%d(v):\n    return v + %d\n" % (i, i) for i in range(520))
     f1.write_text(raw, encoding="utf-8")
     f2.write_text(raw, encoding="utf-8")
 
