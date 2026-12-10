@@ -64,6 +64,8 @@ _GUARD_DEFAULTS: Dict[str, Any] = {
     "compact_hook_nudges": False,
     "wave10_holdout_pct": 0,
     "sync_max_wait_s": 90.0,
+    "output_discipline_guard": False,
+    "local_4b_triage_only": False,
 }
 _INT_CLAMP = {
     "max_concurrent_bg_jobs": (1, 16), "bg_dispatch_max_chars": (256, 16000), "local_llm_max_chars": (256, 32000),
