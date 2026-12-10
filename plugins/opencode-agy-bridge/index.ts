@@ -37,23 +37,59 @@ export default Plugin.define({
       }
       const res = event.result
       if (!res || typeof res !== "object") return
+      let didCompact = false
+      let totalRaw = 0
+      let totalComp = 0
+      let lastSha = null
       const content = res.content
       if (typeof content === "string") {
         const comp = compactToolText(content, { maxBytes, keepChars, spillDir })
         if (comp.compacted) {
           event.result = { ...res, content: comp.text }
-          recordTelemetry(telemetryPath, {
-            schema_version: 2,
-            ts_utc: new Date().toISOString(),
-            platform: "opencode",
-            event: "opencode_tool_compacted",
-            tool: toolName,
-            raw_bytes: comp.rawBytes,
-            compacted_bytes: comp.compactedBytes,
-            sha16: comp.sha16,
-            status: "ok",
-          })
+          didCompact = true
+          totalRaw = comp.rawBytes
+          totalComp = comp.compactedBytes
+          lastSha = comp.sha16
         }
+      } else if (Array.isArray(content)) {
+        const nextParts = content.map((part) => {
+          if (part && typeof part === "object" && part.type === "text" && typeof part.text === "string") {
+            const comp = compactToolText(part.text, { maxBytes, keepChars, spillDir })
+            if (comp.compacted) {
+              didCompact = true
+              totalRaw += comp.rawBytes
+              totalComp += comp.compactedBytes
+              lastSha = comp.sha16
+              return { ...part, text: comp.text }
+            }
+          }
+          return part
+        })
+        if (didCompact) {
+          event.result = { ...res, content: nextParts }
+        }
+      } else if (typeof res.output === "string") {
+        const comp = compactToolText(res.output, { maxBytes, keepChars, spillDir })
+        if (comp.compacted) {
+          event.result = { ...res, output: comp.text }
+          didCompact = true
+          totalRaw = comp.rawBytes
+          totalComp = comp.compactedBytes
+          lastSha = comp.sha16
+        }
+      }
+      if (didCompact) {
+        recordTelemetry(telemetryPath, {
+          schema_version: 2,
+          ts_utc: new Date().toISOString(),
+          platform: "opencode",
+          event: "opencode_tool_compacted",
+          tool: toolName,
+          raw_bytes: totalRaw,
+          compacted_bytes: totalComp,
+          sha16: lastSha,
+          status: "ok",
+        })
       }
     })
 
