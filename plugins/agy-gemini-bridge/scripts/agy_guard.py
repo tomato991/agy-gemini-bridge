@@ -952,7 +952,7 @@ def _is_minified_long_line_file(path, *, min_bytes=12288, min_avg_line_chars=400
         return (avg_len > int(min_avg_line_chars)), fsz, avg_len
     return False, 0, 0
 
-def _update_context_compact_advisory(st, tx_info, *, cap_tokens=200_000, compact_msg=False):
+def _update_context_compact_advisory(st, tx_info, *, cap_tokens=200_000, compact_msg=False, suppress_if_mutating=False):
     tokens, saw_compact = tx_info
     if tokens is None and not saw_compact:
         return None, False
@@ -973,6 +973,8 @@ def _update_context_compact_advisory(st, tx_info, *, cap_tokens=200_000, compact
         st["last_ctx_tokens"] = tokens
         mod = True
     eff_cap = max(60_000, int(cap_tokens or 200_000))
+    if suppress_if_mutating and tokens < max(240_000, eff_cap + 60_000):
+        return None, mod
     if tokens >= eff_cap:
         step_size = 100_000 if eff_cap >= 200_000 else max(50_000, eff_cap // 2)
         bucket = max(1, tokens // step_size)
@@ -1034,7 +1036,11 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
         drift = REMINDER_DRIFT_HINT if (turns > 6 and (turns - int(st["last_drift_hint_turn"])) >= 6 and int(st.get("last_drift_hint_episode") or 0) != ep_cur) else None
         if drift:
             st["last_drift_hint_turn"], st["last_drift_hint_episode"] = turns, ep_cur
-        c_msg, _ = _update_context_compact_advisory(st, tx_info, cap_tokens=ctx_cap, compact_msg=use_compact_nudge)
+        c_msg, _ = _update_context_compact_advisory(st, tx_info, cap_tokens=ctx_cap, compact_msg=use_compact_nudge, suppress_if_mutating=(is_mut_prompt and use_compact_nudge))
+        arm_assigned = False
+        if int(opts.get("wave10_holdout_pct") or 0) > 0 and "w10:arm_logged" not in st["seen_tool_ids"]:
+            _seen_add(st, "w10:arm_logged")
+            arm_assigned = True
         msw_msg, msw_info = None, None
         if tx_model:
             prev_m = _s(st.get("last_model_id"))
@@ -1045,8 +1051,10 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
             st["last_model_id"] = tx_model
         if msw_msg:
             c_msg = "\n".join(p for p in (c_msg, msw_msg) if p)
-        return (drift, c_msg, msw_info, {"cum_read_lines": st["cum_read_lines"], "cum_read_bytes": st["cum_read_bytes"], "large_files_count": len(st["large_files"]), "repo_planning_active": st["repo_planning_active"], "heavy_intent_active": st["heavy_intent_active"], "prompt_turns": turns}, ep_cur), True
-    drift_msg, ctx_msg, msw_info, sctx, ep_id = _with_session_state(plat, payload, _consume_ctx)
+        return (drift, c_msg, msw_info, arm_assigned, {"cum_read_lines": st["cum_read_lines"], "cum_read_bytes": st["cum_read_bytes"], "large_files_count": len(st["large_files"]), "repo_planning_active": st["repo_planning_active"], "heavy_intent_active": st["heavy_intent_active"], "prompt_turns": turns}, ep_cur), True
+    drift_msg, ctx_msg, msw_info, arm_assigned, sctx, ep_id = _with_session_state(plat, payload, _consume_ctx)
+    if arm_assigned:
+        _emit("session_arm_assigned", plat, mode, payload, episode_id=ep_id, wave10_arm=w10_arm, agy_session_id=_resolve_agy_session_id_guard(payload), holdout_pct=int(opts.get("wave10_holdout_pct") or 0), status="ok")
     if msw_info is not None:
         _emit("mid_session_model_switch", plat, mode, payload, episode_id=ep_id, prev_model=msw_info[0], new_model=msw_info[1], ctx_tokens=msw_info[2], wave10_arm=w10_arm, status="warn")
     intent = classify_prompt_intent(raw, session_ctx=sctx, _opts=opts)
@@ -2995,7 +3003,12 @@ def _handle_web_search_pre(plat, payload, tname, args, mode):
     if not should:
         return _allow_response(plat, "PreToolUse")
     _emit("soft_nudge", plat, mode, payload, event_type="pre_tool_use", episode_id=ep, kind="search_web_research", tool=tname, query_len=len(q), action="nudge", status="ok")
-    msg = '[agy-guard] Multi-source web research detected (query >= 40 chars): consider offloading synthesis via mcp_agy-gemini-bridge_bridge_run(task_type="research", model="4 Neon", thinking="XHigh", prompt=...) while keeping quick lookups local.'
+    gcfg = _load_guard_config_options()
+    em, et = str(gcfg.get("default_everyday_model") or "4 Neon"), str(gcfg.get("default_everyday_thinking") or "XHigh")
+    if bool(gcfg.get("compact_hook_nudges", False)):
+        msg = f'[agy-guard] Multi-source research: offload synthesis via bridge_run(task_type="research", model="{em}", thinking="{et}", background=True).'
+    else:
+        msg = f'[agy-guard] Multi-source web research detected (query >= 40 chars): consider offloading synthesis via mcp_agy-gemini-bridge_bridge_run(task_type="research", model="{em}", thinking="{et}", prompt=...) while keeping quick lookups local.'
     if plat == "claude":
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow", "additionalContext": msg}}
     return {"decision": "allow", "injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
@@ -3762,12 +3775,21 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                 ldi = st["last_decision_id"] if isinstance(st["last_decision_id"], str) else None
                 if mode in _ACTIVE_MODES and ((is_search and nb >= chard) or (nb >= csoft and not st["budget_soft_nudged"])):
                     st["budget_soft_nudged"] = True
+                    em_s, et_s = str(cfg.get("default_everyday_model") or "4 Neon"), str(cfg.get("default_everyday_thinking") or "XHigh")
                     if is_search and nb >= chard:
                         sk = f"nudge:{ep_c}:search_output_budget_hard"
-                        msg = f'[agy-guard] Hard search/read budget crossed ({nb // 1024} KiB >= {chard // 1024} KiB hard limit). Offload multi-file investigation now via mcp_agy-gemini-bridge_bridge_run(project=".", files=[...], model="4 Neon", thinking="XHigh", background=True).'
+                        msg = (
+                            f'[agy-guard] Search cap ({nb // 1024}KiB): offload via bridge_run(project=".", files=[...], model="{em_s}", thinking="{et_s}", background=True).'
+                            if bool(cfg.get("compact_hook_nudges", False))
+                            else f'[agy-guard] Hard search/read budget crossed ({nb // 1024} KiB >= {chard // 1024} KiB hard limit). Offload multi-file investigation now via mcp_agy-gemini-bridge_bridge_run(project=".", files=[...], model="{em_s}", thinking="{et_s}", background=True).'
+                        )
                     else:
                         sk = f"nudge:{ep_c}:search_output_budget"
-                        msg = f'[agy-guard] Soft budget alert: cumulative search/read output reached {nb // 1024} KiB (>= {csoft // 1024} KiB soft limit). Offload multi-file investigation via mcp_agy-gemini-bridge_bridge_run(project=".", files=[...], model="4 Neon", thinking="XHigh", background=True).'
+                        msg = (
+                            f'[agy-guard] Search soft cap ({nb // 1024}KiB): use bridge_run(project=".", files=[...], model="{em_s}", thinking="{et_s}", background=True).'
+                            if bool(cfg.get("compact_hook_nudges", False))
+                            else f'[agy-guard] Soft budget alert: cumulative search/read output reached {nb // 1024} KiB (>= {csoft // 1024} KiB soft limit). Offload multi-file investigation via mcp_agy-gemini-bridge_bridge_run(project=".", files=[...], model="{em_s}", thinking="{et_s}", background=True).'
+                        )
                     st["carryover_nudge_msg"] = msg
                     if sk not in st["seen_tool_ids"]:
                         _seen_add(st, sk)
@@ -3866,6 +3888,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                             continue
                         fh = _sha256_short(np, 12)
                         if fh in seen_fhs:
+                            _emit("zero_step_read_reread", plat, mode, payload, episode_id=ep_zs, file_hash=fh, raw_bytes=obytes, agy_session_id=agy_sid, wave10_arm=w10_arm, status="ok")
                             continue
                         is_min, fsz, avg_len = _is_minified_long_line_file(np, min_bytes=12288, min_avg_line_chars=min_avg)
                         is_wide = (w is None or w > WIDE_READ_THRESHOLD)

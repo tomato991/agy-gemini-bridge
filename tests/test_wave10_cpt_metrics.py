@@ -93,3 +93,48 @@ def test_w10_cpt_ledger_and_probes(tmp_path):
     assert da["total_denies"] == 1
     assert da["bypassed_via_shell_read"] == 1
     assert da["shell_bypass_pct"] == 100.0
+
+
+def test_w10_holdout_ab_and_zero_step_reread_audit(tmp_path):
+    brain = tmp_path / "brain"
+    tel = tmp_path / "telemetry"
+    tel.mkdir(parents=True, exist_ok=True)
+    for sid, model, in_t in (("sess_treat", "gemini-4-hydrogen-high", 10000), ("sess_ctrl", "gemini-4-neon-xhigh", 20000)):
+        sdir = brain / sid / ".system_generated" / "logs"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "transcript.jsonl").write_text(
+            json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-10T02:05:00Z",
+                "model": model,
+                "input_tokens": in_t,
+                "cache_read_tokens": 50000,
+                "output_tokens": 500,
+                "tool_calls": [],
+            }) + "\n",
+            encoding="utf-8",
+        )
+    funnel = [
+        {"ts_utc": "2026-12-10T02:04:00Z", "event": "session_arm_assigned", "agy_session_id": "sess_treat", "wave10_arm": "treatment"},
+        {"ts_utc": "2026-12-10T02:04:00Z", "event": "session_arm_assigned", "agy_session_id": "sess_ctrl", "wave10_arm": "control_holdout"},
+        {"ts_utc": "2026-12-10T02:05:10Z", "event": "zero_step_read_overwritten", "agy_session_id": "sess_treat", "wave10_arm": "treatment"},
+        {"ts_utc": "2026-12-10T02:05:20Z", "event": "zero_step_read_overwritten", "agy_session_id": "sess_treat", "wave10_arm": "treatment"},
+        {"ts_utc": "2026-12-10T02:05:30Z", "event": "zero_step_read_reread", "agy_session_id": "sess_treat", "wave10_arm": "treatment"},
+    ]
+    (tel / "guard_funnel.jsonl").write_text("\n".join(json.dumps(x) for x in funnel) + "\n", encoding="utf-8")
+
+    res = usage_report.compute_wave10_cpt_diagnostics(
+        brain,
+        since_ts=usage_report._parse_iso_epoch("2026-12-10T02:00:00Z"),
+        until_ts=usage_report._parse_iso_epoch("2026-12-10T02:10:00Z"),
+        telemetry_dir=tel,
+    )
+    assert res is not None
+    hab = res["holdout_ab"]
+    assert hab["treatment"]["sessions"] == 1
+    assert hab["control_holdout"]["sessions"] == 1
+    assert hab["eta_net_per_step_pct"] is not None and hab["eta_net_per_step_pct"] > 50.0
+    zsa = res["zero_step_read_audit"]
+    assert zsa["overwritten"] == 2
+    assert zsa["rereads"] == 1
+    assert zsa["reread_rate_pct"] == 50.0
