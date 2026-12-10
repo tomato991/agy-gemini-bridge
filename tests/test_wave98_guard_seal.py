@@ -194,6 +194,8 @@ def test_web_circuit_breaker_helper_and_gates_speculative_web_dispatch(
     assert agy_guard._is_web_circuit_breaker_open(broot) is False
     bp.write_text(json.dumps({"open": True, "expires_at_ts": float("nan")}), encoding="utf-8")
     assert agy_guard._is_web_circuit_breaker_open(broot) is False
+    bp.write_text(json.dumps({"open": True, "until_ts": time.time() + 180.0}), encoding="utf-8")
+    assert agy_guard._is_web_circuit_breaker_open(broot) is True
     bp.write_text(json.dumps({"open": True, "expires_at_ts": time.time() + 180.0, "reason": "proxy_outage"}), encoding="utf-8")
     assert agy_guard._is_web_circuit_breaker_open(broot) is True
 
