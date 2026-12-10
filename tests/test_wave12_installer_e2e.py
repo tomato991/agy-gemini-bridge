@@ -167,3 +167,33 @@ def test_w12_macos_launchd_autostart_plist_valid_and_uninstall(tmp_path):
     )
     assert not side_p.exists()
     assert not tel_p.exists()
+
+
+def test_w12_isolated_home_never_invokes_host_systemctl_or_launchctl(tmp_path):
+    """Regression: isolated HOME must NEVER mutate live host systemd/launchd even without skip env vars."""
+    trap_bin = tmp_path / "trap_bin"
+    trap_bin.mkdir()
+    hit_log = tmp_path / "trap_hits.log"
+    for cmd in ("systemctl", "launchctl"):
+        p = trap_bin / cmd
+        p.write_text(f"#!/bin/sh\necho \"{cmd} $*\" >> \"{hit_log}\"\nexit 0\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    for fake_os in ("Linux", "Darwin"):
+        sub_tmp = tmp_path / fake_os.lower()
+        sub_tmp.mkdir()
+        env = _isolated_env(sub_tmp, extra={"AGY_BRIDGE_FAKE_UNAME": fake_os})
+        env.pop("AGY_BRIDGE_SKIP_SERVICE_ACTIVATE", None)
+        env.pop("PYTEST_CURRENT_TEST", None)
+        env["PATH"] = f"{trap_bin}:{env['PATH']}"
+
+        subprocess.run(
+            ["bash", str(INSTALL_SH), "--offline", "--hosts", "agy"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        subprocess.run(
+            ["bash", str(INSTALL_SH), "--uninstall"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+
+    assert not hit_log.exists(), f"Host service manager was called from isolated HOME: {hit_log.read_text()}"
