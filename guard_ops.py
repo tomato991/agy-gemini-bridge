@@ -27,7 +27,7 @@ _STATUS_KEYS = (
     "api_pool_enabled api_pool_key_env api_pool_model compact_output_default reingest_mode reingest_max_chars "
     "predispatch_tiers max_parallel_tabs max_parallel_tabs_source max_concurrent_bg_jobs max_concurrent_bg_jobs_source "
     "max_heavy_tabs max_heavy_tabs_source launch_pace_seconds launch_pace_seconds_source config_source "
-    "zero_step_read_guard context_handoff_soft_cap_tokens model_switch_guard compact_hook_nudges wave10_holdout_pct sync_max_wait_s "
+    "zero_step_read_guard context_handoff_soft_cap_tokens model_switch_guard compact_hook_nudges wave10_holdout_pct sync_max_wait_s output_discipline_guard local_4b_triage_only "
     "guard_config_path guard_config_exists guard_config_valid guard_config_error env_mode_warning"
 ).split()
 _SRC_SPECS = (("AGY_BRIDGE_MAX_PARALLEL_TABS", "max_parallel_tabs", int, 1, 12), (None, "max_concurrent_bg_jobs", int, 1, 16), ("AGY_BRIDGE_MAX_HEAVY_TABS", "max_heavy_tabs", int, 1, None), ("AGY_BRIDGE_LAUNCH_PACE_SECONDS", "launch_pace_seconds", float, 0.0, 10.0))

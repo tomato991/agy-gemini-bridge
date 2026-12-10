@@ -5,6 +5,8 @@ All notable changes to `agy-gemini-bridge` are documented in this file.
 ## [Unreleased] - 2026-12-10
 
 ### Added
+- **Wave 11 AST Navigation, Structured Handoff, Local 4B Triage, Output Discipline & OpenCode V2 Plugin (`agy_guard.py`, `brain_handoff.py`, `pool_router.py`, `usage_report.py`, `plugins/opencode-agy-bridge/`)**:
+  - Delivered `W11-1` `build_symbol_line_range_index` inside `[Digest View]` + per-file `recent_edited_files` passthrough, `W11-2` deterministic `build_structured_handoff_template` & `recommend_adaptive_handoff_cap`, `W11-3` GTX 1080 Ti `:11435` `local_4b_triage_only` + Web circuit-breaker outage fallback (live measured `0.75-1.72s`, `59.9 tok/s`), `W11-4` `output_discipline_guard` + `output_discipline_audit`, and `W11-5` OpenCode V2 native `Plugin.define` / `ctx.tool.hook("execute.after")` compactor plugin.
 - **Wave 10 Red-Blue Consensus Upgrade Plan (`docs/WAVE10_RED_BLUE_UPGRADE_PLAN.md`)**:
   - Recorded the 2-round Blue (`Gemini 4 Neon xhigh`) x Red (`Kiro Claude Opus 5.5`) adversarial review over the `5.19h` Wave 9.8 production window (`$204.14`, `U 42.7% / C 30.8% / O 26.5%`), W10-0 empirical denominator probes (`45-60s` cache cliff, `76.74%` `medium -> xhigh` thinking-switch miss, `46.0%` deny-to-shell bypass vs `4.8%` bridge follow), Stop-Doing guardrails, and the Wave 10/11 CPT-centered roadmap (`W10-0..W10-9`, `W11-1..W11-5`).
 - **Wave 6 Parallel Worktree Collaboration & Sidecar Worktree Guard (`collab_sessions.py`, `bin/agy-bridge`, `fast_cli.py`, `bridge.py`, `swarm_sidecar.py`, `pyproject.toml`)**:

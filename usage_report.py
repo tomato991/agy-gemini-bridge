@@ -2522,6 +2522,45 @@ def _w10_lookup_pricing(base_model: str) -> Tuple[float, float, float]:
 _MEM_W10_CPT_CACHE: Dict[Tuple[str, float, float, Tuple[Tuple[str, int, int], ...]], Optional[Dict[str, Any]]] = {}
 
 
+def recommend_adaptive_handoff_cap(
+    evict_by_ctx_50k: Dict[str, Dict[str, Any]],
+    *,
+    default_cap: int = 180_000,
+    cold_rebuild_tokens: int = 40_000,
+    p_c: float = 0.05,
+) -> Dict[str, Any]:
+    """Recommend context handoff soft cap from observed 50K eviction buckets (Wave 11 W11-2)."""
+    ordered = (
+        ("100-150K", 150_000),
+        ("150-200K", 160_000),
+        ("200-250K", 180_000),
+        (">=250K", 180_000),
+    )
+    rec_cap = int(default_cap)
+    trig_bucket = None
+    trig_pct = 0.0
+    reason = "default_180k_baseline"
+    for b_lbl, cap_cand in ordered:
+        row = evict_by_ctx_50k.get(b_lbl) or {}
+        tot = int(row.get("tot") or 0)
+        pct = float(row.get("p_evict_pct") or 0.0)
+        if tot >= 50 and pct >= 2.0:
+            rec_cap = min(rec_cap, cap_cand)
+            trig_bucket = b_lbl
+            trig_pct = pct
+            reason = f"eviction_spike_{b_lbl}_ge_2pct"
+            break
+    saved_per_step = max(1.0, p_c * max(10_000, rec_cap - cold_rebuild_tokens))
+    breakeven_steps = round(cold_rebuild_tokens / saved_per_step, 1)
+    return {
+        "recommended_cap_tokens": rec_cap,
+        "breakeven_steps": breakeven_steps,
+        "trigger_bucket": trig_bucket,
+        "trigger_p_evict_pct": round(trig_pct, 2),
+        "reason": reason,
+    }
+
+
 def compute_wave10_cpt_diagnostics(
     brain_dir: Optional[Path],
     *,
@@ -2561,6 +2600,7 @@ def compute_wave10_cpt_diagnostics(
     tot_u = 0
     tot_c = 0
     tot_o = 0
+    high_o_steps = 0
     u_usd = 0.0
     c_usd = 0.0
     o_usd = 0.0
@@ -2624,6 +2664,8 @@ def compute_wave10_cpt_diagnostics(
                     tot_u += in_tok
                     tot_c += cr_tok
                     tot_o += out_tok
+                    if out_tok > 1500:
+                        high_o_steps += 1
                     sessions_seen.add(sid)
                     pu, pc, po = _w10_lookup_pricing(base_m)
                     su = (in_tok * pu) / 1_000_000.0
@@ -2811,8 +2853,19 @@ def compute_wave10_cpt_diagnostics(
         "eta_net_per_session_pct": eta_net_sess,
     }
 
+    adaptive_handoff = recommend_adaptive_handoff_cap(ev_ctx)
+    avg_o = round(tot_o / max(1, tot_steps), 1)
+    o_share = round(100.0 * o_usd / total_usd, 2) if total_usd > 0 else 0.0
+    output_audit = {
+        "avg_o_per_step": avg_o,
+        "high_o_steps_gt_1500": high_o_steps,
+        "high_o_share_pct": round(100.0 * high_o_steps / max(1, tot_steps), 2),
+        "o_share_pct": o_share,
+        "output_bloat_warn": bool(avg_o > 1200.0 or o_share > 30.0),
+    }
+
     out_w10 = {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "window_steps": tot_steps,
         "sessions_count": len(sessions_seen),
         "total_cost_usd": round(total_usd, 4),
@@ -2829,7 +2882,7 @@ def compute_wave10_cpt_diagnostics(
             "o_usd": round(o_usd, 4),
             "u_share_pct": round(100.0 * u_usd / total_usd, 2) if total_usd > 0 else 0.0,
             "c_share_pct": round(100.0 * c_usd / total_usd, 2) if total_usd > 0 else 0.0,
-            "o_share_pct": round(100.0 * o_usd / total_usd, 2) if total_usd > 0 else 0.0,
+            "o_share_pct": o_share,
         },
         "by_model": by_model,
         "miss_by_gap_fine": fg,
@@ -2838,6 +2891,8 @@ def compute_wave10_cpt_diagnostics(
         "deny_followup_audit": deny_stats,
         "zero_step_read_audit": zero_step_audit,
         "holdout_ab": holdout_ab,
+        "adaptive_handoff_recommendation": adaptive_handoff,
+        "output_discipline_audit": output_audit,
     }
     with _CACHE_LOCK:
         if len(_MEM_W10_CPT_CACHE) >= 8:

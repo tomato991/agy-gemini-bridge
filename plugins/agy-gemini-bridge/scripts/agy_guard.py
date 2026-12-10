@@ -249,6 +249,8 @@ def _load_guard_config_options():
     cfg["context_handoff_soft_cap_tokens"] = max(60000, _to_int(raw.get("context_handoff_soft_cap_tokens")) or 200000)
     cfg["model_switch_guard"] = bool(raw.get("model_switch_guard", False))
     cfg["compact_hook_nudges"] = bool(raw.get("compact_hook_nudges", False))
+    cfg["output_discipline_guard"] = bool(raw.get("output_discipline_guard", False))
+    cfg["local_4b_triage_only"] = bool(raw.get("local_4b_triage_only", False))
     cfg["wave10_holdout_pct"] = max(0, min(50, _to_int(raw.get("wave10_holdout_pct")) or 0))
     try:
         cfg["sync_max_wait_s"] = max(10.0, min(120.0, float(raw.get("sync_max_wait_s")))) if raw.get("sync_max_wait_s") is not None else 90.0
@@ -344,11 +346,11 @@ def _eff_bridge_ttl_s(cfg=None):
     return min(float(BRIDGE_IN_PROGRESS_TTL_SECONDS), float(max(5, min(900, raw_ttl))))
 
 _ST_BASE = {"version": 3, "cum_read_lines": 0, "cum_read_bytes": 0, "budget_soft_nudged": False, "carryover_nudge_msg": None, "soft_warned_episode": 0, "override_local_only": False, "repo_planning_active": False, "heavy_intent_active": False, "mutation_intent_active": False, "bridge_status": "idle", "bridge_started_at": None, "bridge_in_flight_bg": False, "episode_id": 1, "last_collected_at": None, "last_decision_id": None, "pending_collect_audit": False, "prompt_turns": 0, "last_drift_hint_turn": 0, "last_drift_hint_episode": 0, "m1_primed_at": None, "m1_primed_budget": 0, "last_hot_predigest_at": None, "last_stop_audit_at": None, "last_stop_audit_diff_hash": None, "last_stop_audit_surfaced_hash": None, "last_stop_audit_cwd": None, "last_stop_audit_session_hash": None, "last_sidecar_audit_id": None, "last_log_compress_at": None, "last_log_compress_sha": None, "last_log_compress_surfaced_sha": None, "last_log_compress_cwd": None, "last_log_compress_session_hash": None, "last_bg_job_id": None, "last_bg_job_at": None, "last_bg_job_surfaced_id": None, "last_bg_job_cwd": None, "last_bg_job_session_hash": None, "last_cwd": None, "last_git_cwd": None, "last_model_id": None, "wave10_arm": None, "explicit_root": False, "compact_epoch_id": 0, "last_ctx_tokens": 0}
-_ST_LIST_CAPS = (("large_files", 0), ("large_file_ids", 0), ("nudged_tasks", -1), ("seen_tool_ids", MAX_SEEN_TOOL_IDS), ("seen_sidecar_audit_ids", 64), ("seen_eval_prompt_hashes", 16), ("alerted_buckets", 32), ("observed_cwds", 16), ("observed_git_roots", 16))
+_ST_LIST_CAPS = (("large_files", 0), ("large_file_ids", 0), ("nudged_tasks", -1), ("seen_tool_ids", MAX_SEEN_TOOL_IDS), ("seen_sidecar_audit_ids", 64), ("seen_eval_prompt_hashes", 16), ("alerted_buckets", 32), ("observed_cwds", 16), ("observed_git_roots", 16), ("recent_edited_files", 16))
 _ST_SCALARS = (("cum_read_lines", "i"), ("cum_read_bytes", "i"), ("soft_warned_episode", "i"), ("prompt_turns", "i"), ("last_drift_hint_turn", "i"), ("last_drift_hint_episode", "i"), ("m1_primed_budget", "i"), ("compact_epoch_id", "i"), ("last_ctx_tokens", "i"), ("budget_soft_nudged", "b"), ("override_local_only", "b"), ("repo_planning_active", "b"), ("heavy_intent_active", "b"), ("mutation_intent_active", "b"), ("bridge_in_flight_bg", "b"), ("pending_collect_audit", "b"), ("explicit_root", "b"), ("bridge_started_at", "f"), ("last_collected_at", "f"), ("m1_primed_at", "f"), ("last_hot_predigest_at", "f"), ("last_stop_audit_at", "f"), ("last_log_compress_at", "f"), ("last_bg_job_at", "f"))
 
 def _normalize_state(raw, platform):
-    st = {**_ST_BASE, "platform": platform, "updated_at": time.time(), "large_files": [], "large_file_ids": [], "file_read_lines": {}, "file_slice_counts": {}, "nudged_tasks": [], "seen_tool_ids": [], "seen_sidecar_audit_ids": [], "seen_eval_prompt_hashes": [], "alerted_buckets": [], "observed_cwds": [], "observed_git_roots": [], "m1_recent_bridge_outcomes": [], "m1_denied_sigs": {}}
+    st = {**_ST_BASE, "platform": platform, "updated_at": time.time(), "large_files": [], "large_file_ids": [], "file_read_lines": {}, "file_slice_counts": {}, "nudged_tasks": [], "seen_tool_ids": [], "seen_sidecar_audit_ids": [], "seen_eval_prompt_hashes": [], "alerted_buckets": [], "observed_cwds": [], "observed_git_roots": [], "recent_edited_files": [], "m1_recent_bridge_outcomes": [], "m1_denied_sigs": {}}
     if not isinstance(raw, dict):
         return st
     for k, cap in _ST_LIST_CAPS:
@@ -935,6 +937,54 @@ def _read_transcript_latest_model(transcript_path):
                         return m.strip()[:96]
     return None
 
+_EDIT_TOOLS = frozenset({"edit_file", "write_file", "Edit", "Write", "mcp_agy-fast_fast_apply_edits", "fast_apply_edits"})
+_SYM_SCAN_RE = _LazyRegex(r"^[ \t]*(?:export\s+)?(?:async\s+)?(?:function|class|interface|struct|enum|fn|func|def)\s+([A-Za-z_][A-Za-z0-9_]*)", 0)
+
+def build_symbol_line_range_index(path, *, max_symbols=24):
+    """Build a compact symbol-to-line-range table (<15ms) for targeted StartLine/EndLine navigation."""
+    if not path or not os.path.isfile(path):
+        return ""
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(524288)
+        if b"\x00" in raw[:4096]:
+            return ""
+        text = raw.decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    rows = []
+    if ext == ".py":
+        import ast as _ast
+        with contextlib.suppress(SyntaxError, ValueError):
+            tree = _ast.parse(text)
+            for node in tree.body:
+                if isinstance(node, (_ast.ClassDef, _ast.FunctionDef, _ast.AsyncFunctionDef)):
+                    kind = "class" if isinstance(node, _ast.ClassDef) else "def"
+                    s_ln = int(getattr(node, "lineno", 0) or 0)
+                    e_ln = int(getattr(node, "end_lineno", s_ln) or s_ln)
+                    rows.append(f"{kind} {node.name}: L{s_ln}-L{e_ln}")
+                    if isinstance(node, _ast.ClassDef) and len(rows) < max_symbols:
+                        for sub in node.body:
+                            if isinstance(sub, (_ast.FunctionDef, _ast.AsyncFunctionDef)) and not sub.name.startswith("__"):
+                                ss = int(getattr(sub, "lineno", 0) or 0)
+                                ee = int(getattr(sub, "end_lineno", ss) or ss)
+                                rows.append(f"  .{sub.name}: L{ss}-L{ee}")
+                                if len(rows) >= max_symbols:
+                                    break
+                if len(rows) >= max_symbols:
+                    break
+    if not rows:
+        lines = text.splitlines()
+        hits = []
+        for idx, ln in enumerate(lines, 1):
+            if (m := _SYM_SCAN_RE.match(ln)):
+                hits.append((idx, m.group(1)))
+        for i, (s_ln, nm) in enumerate(hits[:max_symbols]):
+            e_ln = (hits[i + 1][0] - 1) if (i + 1 < len(hits)) else len(lines)
+            rows.append(f"{nm}: L{s_ln}-L{max(s_ln, e_ln)}")
+    return "\n".join(rows[:max_symbols])
+
 def _is_minified_long_line_file(path, *, min_bytes=12288, min_avg_line_chars=400):
     if not path or not os.path.isfile(path):
         return False, 0, 0
@@ -1092,11 +1142,21 @@ def _handle_prompt_submit(plat, payload, mode, opts=None):
     send_extras = lambda c: _hook_msg_response(plat, "UserPromptSubmit", "\n".join(p for p in (c, drift_msg, ctx_msg) if p)) if ((c or drift_msg or ctx_msg) and mode in _ACTIVE_MODES) else {}
     if not intent["would_nudge"]:
         ek = _sha256_short(f"{ep_id}:{norm[:512]}", 16)
+        od_on = bool(opts.get("output_discipline_guard", False) and w10_active and mode in _ACTIVE_MODES and not sctx.get("repo_planning_active"))
         def _on_below(st):
             is_new = ek not in st["seen_eval_prompt_hashes"]
             if is_new:
                 st["seen_eval_prompt_hashes"] = (st["seen_eval_prompt_hashes"] + [ek])[-16:]
             c_msg, c_recs, c_mod = _consume_carry_hints(st)
+            od_msg = None
+            if od_on and not st["override_local_only"]:
+                od_k = f"w11:od:{ep_id}"
+                if od_k not in st["seen_tool_ids"]:
+                    _seen_add(st, od_k)
+                    od_msg = "[agy-guard] Output discipline: keep routine tool-step replies terse; omit pre-tool narration and redundant recaps."
+                    c_mod = True
+            if od_msg:
+                c_msg = "\n".join(p for p in (c_msg, od_msg) if p)
             return (is_new, c_msg, c_recs), (is_new or c_mod)
         is_new_ek, carry_msg, consumed_recs = _with_session_state(plat, payload, _on_below)
         _emit_consumed_recs(consumed_recs, ep_id)
@@ -3813,6 +3873,20 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
         if plat != "agy" and mode in _ACTIVE_MODES and (ctx_m := _post_tool_context_compact_msg(plat, payload, mode)):
             return _hook_msg_response(plat, "PostToolUse", ctx_m)
         return {}
+    if tname in _EDIT_TOOLS:
+        e_paths = [p for p in c_paths if p]
+        if e_paths:
+            def _mark_edited(st):
+                rec_e = list(st.get("recent_edited_files") or [])
+                for ep_p in e_paths:
+                    fh_e = _sha256_short(ep_p, 12)
+                    if fh_e not in rec_e:
+                        rec_e.append(fh_e)
+                st["recent_edited_files"] = rec_e[-16:]
+                return None, True
+            _with_session_state(plat, payload, _mark_edited)
+        _flush_cwd()
+        return {}
     if tname in READ_TOOLS:
         reqs, _ = _extract_read_requests_detailed(tname, args, base_cwd)
         if any((not r["is_outline"]) and _is_archive_result_path(r["norm_path"]) for r in reqs):
@@ -3868,8 +3942,9 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
             if obytes > 8192 and raw_out:
                 def _zs_check(st):
                     seen_fhs = {k[14:] for k in st["seen_tool_ids"] if isinstance(k, str) and k.startswith("digest_served:")}
-                    return (bool(st.get("override_local_only")), bool(st.get("mutation_intent_active")), seen_fhs, int(st["episode_id"])), False
-                ov_loc, mut_act, seen_fhs, ep_zs = _with_session_state(plat, payload, _zs_check)
+                    ed_fhs = set(st.get("recent_edited_files") or ())
+                    return (bool(st.get("override_local_only")), bool(st.get("mutation_intent_active")), seen_fhs, ed_fhs, int(st["episode_id"])), False
+                ov_loc, mut_act, seen_fhs, ed_fhs, ep_zs = _with_session_state(plat, payload, _zs_check)
                 if not ov_loc:
                     min_avg = int(cfg.get("zero_step_minified_avg_line_chars") or 400)
                     b_root = _util_bridge_root()
@@ -3892,7 +3967,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                             continue
                         is_min, fsz, avg_len = _is_minified_long_line_file(np, min_bytes=12288, min_avg_line_chars=min_avg)
                         is_wide = (w is None or w > WIDE_READ_THRESHOLD)
-                        if (not is_min) and ((not is_wide) or mut_act):
+                        if (not is_min) and ((not is_wide) or mut_act or (fh in ed_fhs)):
                             continue
                         al = _count_lines_capped(np, LARGE_FILE_SCAN_CAP)
                         if (not is_min) and al <= 250:
@@ -3910,16 +3985,20 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                         dp_rel, summary = _read_cached_digest_summary(b_root, rel_path, file_sha, root_cid=rcid)
                         dkey = ""
                         tier_used = "cached_digest"
+                        sym_idx = build_symbol_line_range_index(np, max_symbols=20)
                         if dp_rel and summary:
                             dkey, _ = _read_digest_ref_meta(b_root, dp_rel, rel_path, file_sha)
+                            if sym_idx:
+                                summary = f"Symbol Line Ranges:\n{sym_idx}\n\n{summary}"
                         else:
                             _, _, tier0_map = build_tier0_file_map(np, rel_path, max_symbols=16)
                             if is_min:
                                 summary = f"Minified/long-line file ({fsz // 1024} KiB, avg {avg_len} chars/line).\n{tier0_map}\n{_head_tail_compact(_redact_log_excerpt(raw_out[:16384]), 1200)}"
                                 tier_used = "minified_compact"
                             else:
-                                summary = _build_rich_tier0_ast_digest(np, rel_path, file_sha, proj_root, tier0_map)
-                                tier_used = "tier0_ast"
+                                ast_body = _build_rich_tier0_ast_digest(np, rel_path, file_sha, proj_root, tier0_map)
+                                summary = f"Symbol Line Ranges:\n{sym_idx}\n\n{ast_body}" if sym_idx else ast_body
+                                tier_used = "tier0_ast_ranges" if sym_idx else "tier0_ast"
                         if not summary:
                             continue
                         def _mark_zs(st):
