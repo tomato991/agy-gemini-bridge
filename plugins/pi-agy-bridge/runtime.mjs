@@ -126,7 +126,7 @@ function isStructuredPassthrough(text) {
 }
 
 function stripFrontmatter(mdText) {
-  const text = String(mdText || "")
+  const text = String(mdText || "").replace(/\r\n/g, "\n")
   if (!text.startsWith("---\n")) return text.trim()
   const end = text.indexOf("\n---\n", 4)
   if (end < 0) return text.trim()

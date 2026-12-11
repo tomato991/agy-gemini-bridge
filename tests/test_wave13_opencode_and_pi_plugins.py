@@ -22,7 +22,7 @@ def test_w13_compactor_sidecar_digest_hit_and_traversal_defense(tmp_path):
 
     target = tmp_path / "big_module.py"
     raw_content = "".join(f"def fn_{i}(x):\n    return x + {i}\n" for i in range(420))
-    target.write_text(raw_content, encoding="utf-8")
+    target.write_bytes(raw_content.encode("utf-8"))
     full_sha = hashlib.sha256(raw_content.encode("utf-8")).hexdigest()
     sha16 = full_sha[:16]
 
@@ -39,7 +39,7 @@ def test_w13_compactor_sidecar_digest_hit_and_traversal_defense(tmp_path):
     # Second file with path-traversal pointer must be rejected safely
     evil_target = tmp_path / "evil.py"
     evil_content = "x = 1\n" * 2000
-    evil_target.write_text(evil_content, encoding="utf-8")
+    evil_target.write_bytes(evil_content.encode("utf-8"))
     evil_sha = hashlib.sha256(evil_content.encode("utf-8")).hexdigest()
     secret = tmp_path / "outside_secret.txt"
     secret.write_text("TOP_SECRET", encoding="utf-8")
@@ -110,7 +110,7 @@ def test_w13_pi_and_omp_extension_full_lifecycle_runtime(tmp_path):
     by_sha.mkdir(parents=True)
     target = tmp_path / "service.py"
     raw_src = "".join(f"def op_{i}(v):\n    return v * {i}\n" for i in range(420))
-    target.write_text(raw_src, encoding="utf-8")
+    target.write_bytes(raw_src.encode("utf-8"))
     full_sha = hashlib.sha256(raw_src.encode("utf-8")).hexdigest()
     sha16 = full_sha[:16]
     (b_root / "04_SNAPSHOTS" / "digests" / f"{sha16}.md").write_text(
