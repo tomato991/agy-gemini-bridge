@@ -2,9 +2,14 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
-## [Unreleased] - 2026-12-10
+## [Unreleased] - 2026-12-11
 
 ### Added
+- **Wave 14 Open-Source Launch Polish & 4-OS CI (`.github/workflows/ci.yml`, `README.md`, `README.zh-CN.md`, `docs/ARCHITECTURE_DEEP_DIVE.md`, `SECURITY.md`, `CONTRIBUTING.md`, `bridge_lint.py`, `agy_guard.py`)**:
+  - Rewrote `README.md` (`66.7 KB -> 12.6 KB`) into an Inverted-Pyramid product showcase leading with a direct **Without Bridge (Stock Agent) vs With `agy-gemini-bridge`** comparison + reproducible sample benchmark statistics, extracted full deep-dive specs to `docs/ARCHITECTURE_DEEP_DIVE.md`, and shipped native Simplified Chinese `README.zh-CN.md` (with `_LOCALE_MD_EXEMPT` support in `bridge_lint.py`).
+  - Added cross-platform GitHub Actions CI (`ubuntu-latest` Py3.11/3.12, `macos-latest` Py3.12, `windows-latest` Py3.12 + Node 20 — 4/4 green), `SECURITY.md`, and `CONTRIBUTING.md`; fixed native Windows `os.getuid()` guard in `agy_guard.py`, Windows CRLF frontmatter stripping in OpenCode/Pi plugins, and trimmed `plugins/agy-gemini-bridge/rules/AGENTS.md` to `1,427 B`.
+- **Wave 13.1 Telemetry Closure (`agy_guard.py`, `usage_report.py`, `tests/test_wave13_telemetry_closure.py`)**:
+  - Logged `session_arm_assigned` once per session on `SessionStart` (covering subagents), joined immutable pre-window A/B arm assignments across reporting windows, tightened `deny_followup_audit` to exclude soft advisory nudges, and surfaced `Multi-Host Saved` (`opencode`, `pi`, `omp`) in `agy-bridge usage`.
 - **Wave 13 Google AI Ultra Pilot Multi-Host Ecosystem (`plugins/opencode-agy-bridge/`, `plugins/pi-agy-bridge/`, `dx_ops.py`, `install.sh`, `install.ps1`, `docs/ONE_CLICK_DEPLOY.md`)**:
   - Upgraded the OpenCode V2 native server plugin (`plugins/opencode-agy-bridge/`) with `<2ms` Sidecar `by_sha` pre-warmed digest reuse, live `guard.json` sync (`mode=off`, `output_discipline_guard`, `16 KiB` read floor), and zero-config native `agy_bridge_offload` + `agy_bridge_status` Code Mode tools via `ctx.tool.transform` (zero edits to `opencode.json`).
   - Added zero-dependency native Pi & omp (`oh-my-pi`) TypeScript/ESM extension (`plugins/pi-agy-bridge/`) supporting `before_agent_start`, `tool_result` Sidecar digest hit & compaction, and pure JSON Schema `agy_bridge_offload` + `agy_bridge_status` tools (`pi.registerTool`).
