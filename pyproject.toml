@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agy-gemini-bridge"
 version = "3.2.0"
-description = "AGY CLI background offload autopilot, Zero-Restart Hot-MCP, and parallel patch factory"
+description = "Zero-dependency token-reduction bridge & Sidecar cache across 9 AI coding agents (OpenCode, Pi, omp, Amp, Hermes, OpenClaw, fx, Claude Code, AGY)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.8"
