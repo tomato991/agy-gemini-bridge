@@ -78,12 +78,4 @@ jobs:
         env:
           AGY_BRIDGE_NO_LAUNCH: "1"
           AGY_BRIDGE_SKIP_SERVICE_ACTIVATE: "1"
-        run: |
-          pytest -q \
-            test_v300_cli_docs.py \
-            tests/test_wave10_cpt_metrics.py \
-            tests/test_wave11_opencode_plugin.py \
-            tests/test_wave12_oneclick_deploy.py \
-            tests/test_wave13_opencode_and_pi_plugins.py \
-            tests/test_wave13_ultra_hosts_wiring.py \
-            tests/test_wave13_telemetry_closure.py
+        run: pytest -q test_v300_cli_docs.py tests/test_wave10_cpt_metrics.py tests/test_wave11_opencode_plugin.py tests/test_wave12_oneclick_deploy.py tests/test_wave13_opencode_and_pi_plugins.py tests/test_wave13_ultra_hosts_wiring.py tests/test_wave13_telemetry_closure.py

@@ -15,6 +15,8 @@ def _isolated_env(tmp_path: Path, extra: dict | None = None) -> dict:
     fake_home.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["HOME"] = str(fake_home)
+    env.pop("XDG_CONFIG_HOME", None)
+    env.pop("PI_CONFIG_DIR", None)
     env["PATH"] = f"{fake_home / '.local' / 'bin'}:{env.get('PATH', '/usr/bin:/bin')}"
     env["AGY_GEMINI_BRIDGE_ROOT"] = str(tmp_path / "bridge_work")
     env["AGY_BRIDGE_TELEMETRY_DIR"] = str(tmp_path / "telemetry")
