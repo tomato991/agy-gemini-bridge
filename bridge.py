@@ -1827,6 +1827,8 @@ def _select_pull_doc_candidate(candidates: List[Dict[str, Any]], *, task_id: str
 
 def cmd_pull_doc(args: argparse.Namespace) -> Dict[str, Any]:
     import hashlib
+    if (sr_arg := getattr(args, "search_root", None)) is not None:
+        _guard_rclone_arg(sr_arg.strip() if sr_arg.strip().endswith(":") else sr_arg.strip().rstrip("/"), "search-root")
     root, remote, sync, _ = _bus_ctx(args, allow_fallback=False)
     task_id = _validate_task_id(args.task_id)
     search_roots = [_guard_rclone_arg(sr_arg.strip() if sr_arg.strip().endswith(":") else sr_arg.strip().rstrip("/"), "search-root")] if (sr_arg := getattr(args, "search_root", None)) else [f"{remote}/02_OUTBOX", *([dr] if (dr := _remote_drive_root(remote)) and dr != f"{remote}/02_OUTBOX" else ())]
