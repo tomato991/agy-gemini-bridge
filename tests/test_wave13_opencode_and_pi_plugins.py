@@ -56,7 +56,7 @@ def test_w13_compactor_sidecar_digest_hit_and_traversal_defense(tmp_path):
 
     js_test = f"""
 import assert from "node:assert/strict"
-import {{ buildOffloadArgs, loadGuardConfig, lookupSidecarDigest }} from {json.dumps(str(comp_path))}
+import {{ buildOffloadArgs, loadGuardConfig, lookupSidecarDigest }} from {json.dumps(comp_path.as_uri())}
 
 const hit = lookupSidecarDigest({json.dumps(str(target))}, {json.dumps(str(b_root))})
 assert.equal(hit.hit, true)
@@ -130,7 +130,7 @@ def test_w13_pi_and_omp_extension_full_lifecycle_runtime(tmp_path):
     js_test = f"""
 import assert from "node:assert/strict"
 import {{ existsSync, readFileSync, writeFileSync }} from "node:fs"
-import {{ registerPiBridgeExtension }} from {json.dumps(str(pi_dir / "runtime.mjs"))}
+import {{ registerPiBridgeExtension }} from {json.dumps((pi_dir / "runtime.mjs").as_uri())}
 
 const handlers = new Map()
 const tools = new Map()

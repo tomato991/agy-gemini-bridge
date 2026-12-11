@@ -26,6 +26,7 @@ def test_w12_multi_host_detect_install_idempotent_and_uninstall(monkeypatch, tmp
     }
     (claude_dir / "settings.json").write_text(json.dumps(existing_claude), encoding="utf-8")
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setattr(dx_ops.shutil, "which", lambda name: None)
 
@@ -82,6 +83,7 @@ def test_w12_run_setup_hybrid_applies_wave11_defaults(monkeypatch, tmp_path):
     (fake_home / ".config" / "opencode").mkdir(parents=True)
     b_root = tmp_path / "bridge_work"
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setenv("AGY_GEMINI_BRIDGE_ROOT", str(b_root))
     monkeypatch.setattr(dx_ops, "_detect_existing_chrome_or_harness", lambda **kw: (False, "mock"))
@@ -112,6 +114,7 @@ def test_w12_windows_symlink_permission_error_falls_back_to_copy_and_clean_unins
     fake_home = tmp_path / "home"
     (fake_home / ".config" / "opencode").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setattr(dx_ops.shutil, "which", lambda name: None)
 

@@ -478,7 +478,8 @@ def _probe_browser_harness():
     home, td, needles = _home_dir(), _s(os.environ.get("TMPDIR")), ("browser-harness", "browser_harness")
     inst = _find_exec_bin("AGY_BRIDGE_BROWSER_HARNESS", "browser-harness", _j(home, ".local", "share", "jev-ultrafast", ".venv", "bin", "browser-harness"))
     ipc, running = False, False
-    for sd in dict.fromkeys(["/tmp", f"/run/user/{os.getuid()}", _j(home, ".cache")] + ([td] if td else [])):
+    uid_s = str(os.getuid()) if hasattr(os, "getuid") else "0"
+    for sd in dict.fromkeys(["/tmp", f"/run/user/{uid_s}", _j(home, ".cache")] + ([td] if td else [])):
         if os.path.isdir(sd):
             with contextlib.suppress(OSError), os.scandir(sd) as it:
                 if any(any(n in e.name.lower() for n in needles) for e in it):

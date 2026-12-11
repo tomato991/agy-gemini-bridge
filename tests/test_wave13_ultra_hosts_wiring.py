@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -46,6 +49,7 @@ def test_w13_all_seven_ultra_pilot_hosts_detect_wire_idempotent_doctor_and_unins
     (fake_home / ".fx").mkdir(parents=True)
 
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("PI_CONFIG_DIR", raising=False)
     monkeypatch.setattr(dx_ops.shutil, "which", lambda _name: None)
@@ -145,6 +149,7 @@ def test_w13_all_seven_ultra_pilot_hosts_detect_wire_idempotent_doctor_and_unins
     assert "agy-gemini-bridge" not in her_un
 
 
+@pytest.mark.skipif(os.name == "nt", reason="install.sh is POSIX-only; Windows uses install.ps1")
 def test_w13_hermes_fresh_config_yaml_and_install_sh_ultra_flag(tmp_path):
     fake_home = tmp_path / "home"
     fake_home.mkdir()
