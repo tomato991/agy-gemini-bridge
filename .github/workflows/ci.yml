@@ -59,11 +59,15 @@ jobs:
           AGY_BRIDGE_SKIP_SERVICE_ACTIVATE: "1"
         run: |
           pytest -q \
+            test_bridge.py \
+            test_guard.py \
+            test_analytics.py \
             test_v300_cli_docs.py \
             test_v310_lint_and_ablation.py \
             test_v320_invariants.py \
             test_dx_ops.py \
             test_guard_ops.py \
+            tests/test_wave6_cli_wiring.py \
             tests/test_wave10_*.py \
             tests/test_wave11_*.py \
             tests/test_wave12_*.py \
