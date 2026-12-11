@@ -43,19 +43,25 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
    - **OpenClaw** *(Google AI Ultra Pilot)*: Symlinks skill into `~/.openclaw/skills/agy-gemini-bridge` (alongside `~/.agents/skills/agy-gemini-bridge`).
    - **fx (Vercel)** *(Google AI Ultra Pilot)*: Symlinks skill into `~/.fx/skills/agy-gemini-bridge` (alongside `~/.agents/skills/agy-gemini-bridge`).
    - **Claude Code**: Idempotently merges the 4 `agy_guard.py --platform claude` hooks into `~/.claude/settings.json` with automatic `.bak.pre-agy-bridge` backup, preserving all existing keys and hooks.
-4. **Wave 10/11 Production Defaults (`--mode hybrid`)**: Initializes `~/.config/agy-gemini-bridge/guard.json` with `zero_step_read_guard`, `sync_max_wait_s=45.0`, `context_handoff_soft_cap_tokens=180000`, `model_switch_guard`, `compact_hook_nudges`, `output_discipline_guard`, `local_4b_triage_only`, and `default_everyday_model="4 Hydrogen"` (opt out with `--no-wave11-defaults`).
+4. **Wave 10–13 Production Defaults (`--mode hybrid`)**: Initializes `~/.config/agy-gemini-bridge/guard.json` with `zero_step_read_guard`, `zero_step_ast_min_bytes=16384`, `sync_max_wait_s=45.0`, `context_handoff_soft_cap_tokens=180000`, `model_switch_guard`, `compact_hook_nudges`, `output_discipline_guard`, `local_4b_triage_only`, and `default_everyday_model="4 Hydrogen"` (opt out with `--no-wave11-defaults`).
 5. **Background Autostart (ON by default, opt-out via `--no-autostart`)**:
    - **Linux**: Installs and enables `systemd --user` units `agy-bridge-sidecar.service` + `agy-bridge-telemetry.timer` (`systemctl --user disable --now agy-bridge-sidecar.service agy-bridge-telemetry.timer` to disable manually).
    - **macOS**: Renders and loads `~/Library/LaunchAgents/com.agy-bridge.{sidecar,telemetry}.plist` via `launchctl` (`launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.agy-bridge.{sidecar,telemetry}.plist` to disable manually).
-6. **Self-Check**: Runs `agy-bridge doctor` across Python, CLI PATH, AGY/OpenCode/Claude host links, browser channels, and Gemini reachability.
+6. **Self-Check & Activation Guide**: Prints wired hosts + per-host activation hints and runs `agy-bridge doctor` across Python, CLI PATH, all 9 coding-agent hosts, browser channels, and Gemini reachability.
 
 ---
 
 ## 3. Clean Uninstall & Rollback
 
 ```bash
+# Linux / macOS / WSL2
 ~/.local/share/agy-gemini-bridge/install.sh --uninstall
 ```
 
-- Removes repo-owned CLI, AGY, and OpenCode symlinks plus Claude Code `agy_guard.py` hook entries.
-- Strictly preserves `bridge_work/`, `telemetry/`, `guard.json`, and all unrelated Claude Code / OpenCode settings.
+```powershell
+# Windows (PowerShell)
+& "$HOME\.local\share\agy-gemini-bridge\install.ps1" -Uninstall
+```
+
+- Removes repo-owned CLI wrappers, autostart services (`systemd` / `launchd`), and all bridge symlinks/hooks/MCP entries across all 9 hosts.
+- Strictly preserves `bridge_work/`, `telemetry/`, `guard.json`, and all unrelated Claude Code / OpenCode / Amp / Hermes / Pi / omp settings.
