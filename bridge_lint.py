@@ -23,6 +23,7 @@ _CJK_EXEMPT = frozenset((
     "test_analytics.py test_autopilot_and_mcp.py test_bridge.py test_guard.py test_guard_ops.py "
     "test_usage_and_autotriggers.py test_v210_guard_trigger.py"
 ).split())
+_LOCALE_MD_EXEMPT = frozenset(("README.zh-CN.md",))
 _SYNTH_USERS = frozenset("alice bob user dev".split())
 _CANONICAL = frozenset((
     "_atomic_write_text _atomic_write_json _is_flock_held _pid_alive _parse_iso_epoch classify_task_scenario "
@@ -229,7 +230,7 @@ def _check_public_repo_hygiene(root: Path, ctx: Optional[_LintCache] = None) -> 
         txt = ctx.text(rel) or ""
         is_py = rel.endswith(".py")
         if not txt.isascii():
-            if is_py and rel in _CJK_EXEMPT:
+            if (is_py and rel in _CJK_EXEMPT) or (rel in _LOCALE_MD_EXEMPT):
                 if _EMOJI_RE.search(txt):
                     emoji.append(rel)
             elif (m := _CJK_OR_EMOJI_RE.search(txt)):

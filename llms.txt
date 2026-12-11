@@ -1,27 +1,31 @@
 # agy-gemini-bridge
 
-> Pure-stdlib MIT Python MCP server, CLI, and pre-flight context guard that offloads heavy reasoning, repo audits, and everyday prompts from local coding agents (Antigravity, Claude Code) to Web Gemini or OpenAI-compatible local LLMs (zero cloud tokens).
+> Pure-stdlib MIT Python & zero-dep TypeScript/ESM token-reduction bridge, shared Sidecar digest cache, and one-click multi-host toolkit across 9 AI coding agents -- all 7 Google AI Ultra pilot agents (OpenCode, Pi, omp, Amp, Hermes, OpenClaw, Vercel fx) plus Antigravity (AGY) and Claude Code.
 
-## Core Surface (4 Lean MCP Tools)
-- `bridge_run`: Dispatch inline/bundled repo analysis, diff audits, architecture reviews, or everyday prompts (sync or `background=true`). Supports multi-account Web Gemini pools, optional Bearer-authenticated local LLM fallback chains (`local_llm_api_key_env` + `local_llm_fallback_urls`), and `structured_digest` re-ingestion compaction.
-- `bridge_jobs`: Manage async jobs (`list` with `prefix`/`status_filter` + dead-PID reconciliation, `status`, single or multi-ID `wait` with `wait_mode="any"|"all"`, `cancel`, and sanitized `handoff`).
-- `bridge_autopilot`: Control pre-flight read-budget guard mode (`on`/`hybrid`/`enforce`/`advisory`/`off`), browser reuse policy (`existing-only`/`existing-first`/`warm-pool`), trigger sensitivity, bound accounts, and warm-pool daemon.
-- `bridge_usage`: Pure-token telemetry across pools, channels, models, scenarios (`large_file_or_diff` vs `short_deep_analysis_or_design`), latency percentiles (`p50`/`p95`), and guard funnel conversion.
+## Core Surface
+- **One-Line Install**: `curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash` (Linux/macOS/WSL2) or `irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.ps1 | iex` (Windows). Use `--hosts ultra` to wire all 7 Google AI Ultra pilot agents.
+- **Native Zero-Touch Plugins**:
+  - OpenCode V2 (`plugins/opencode-agy-bridge/`): `<2ms` Sidecar `by_sha` digest hits, in-place log/file compaction, native Code Mode `agy_bridge_offload` & `agy_bridge_status`, live `guard.json` sync (zero `opencode.json` edits).
+  - Pi & omp (`plugins/pi-agy-bridge/`): Zero-dep TS/ESM extension (`before_agent_start`, `tool_result`, strict JSON Schema `pi.registerTool`).
+  - AGY (`plugins/agy-gemini-bridge/`): 5 lifecycle hooks, Zero-Step `PostToolUse` AST/digest overlays, and Zero-Restart Hot-MCP (`bridge_run`, `bridge_jobs`, `bridge_autopilot`, `bridge_usage`).
+  - Claude Code / Amp / Hermes / OpenClaw / fx: Idempotent hook, MCP, and skill wiring with `.bak.pre-agy-bridge` backups and clean `--uninstall`.
 
 ## Key CLI Commands
-- `agy-bridge run --prompt "..." [--project . --files a.py,b.py --diff]`
-- `agy-bridge usage --days 14 [--format json]`
-- `agy-bridge gc --archive-days 7 [--compact-telemetry --dry-run]`
-- `agy-bridge lint [--json]`
-- `agy-bridge doctor` / `agy-bridge upgrade`
+- `agy-bridge setup --hosts auto|ultra|all`
+- `agy-bridge doctor [--offline --json]`
+- `agy-bridge run "Prompt" [--project . --files a.py b.py --diff --preset wish-audit]`
+- `agy-bridge usage --days 7 [--show-cost --format json]`
+- `agy-bridge sidecar {start,stop,status,once}`
+- `agy-bridge guard mode hybrid|advisory|off`
+- `agy-bridge upgrade` / `agy-bridge lint` / `agy-bridge gc`
 
 ## Security & Quality Boundaries
-- License: MIT (`LICENSE`). No inbound public tunnel exposure.
-- Local `.agy-bridge-policy.toml` airgap contract enforced by `bridge_lint.py`.
-- Symlink traversal protection via `realpath`, non-interactive Git env (`GIT_TERMINAL_PROMPT=0`), automatic secret redaction on logs/telemetry, and zero-CJK/zero-emoji/zero-host-path public hygiene checks.
+- License: MIT (`LICENSE`). Zero remote telemetry, zero third-party runtime dependencies, no inbound public ports.
+- Local `.agy-bridge-policy.toml` airgap contract enforced by `bridge_lint.py` (`11/11` invariants, `921` offline tests).
+- Symlink traversal containment via `realpath`, `0o600` UDS sockets & logs, automatic secret redaction (`sanitizer.py`).
 
 ## Docs
-- [README.md](./README.md)
-- [CHANGELOG.md](./CHANGELOG.md)
-- [skills/agy-gemini-bridge/SKILL.md](./skills/agy-gemini-bridge/SKILL.md)
-- [WEB_GEMINI_SETUP_AND_PLAYBOOK.md](./WEB_GEMINI_SETUP_AND_PLAYBOOK.md)
+- [README.md](./README.md) | [README.zh-CN.md](./README.zh-CN.md)
+- [docs/ONE_CLICK_DEPLOY.md](./docs/ONE_CLICK_DEPLOY.md)
+- [docs/ARCHITECTURE_DEEP_DIVE.md](./docs/ARCHITECTURE_DEEP_DIVE.md)
+- [SECURITY.md](./SECURITY.md) | [CONTRIBUTING.md](./CONTRIBUTING.md) | [CHANGELOG.md](./CHANGELOG.md)
