@@ -570,6 +570,18 @@ def _handle_session_start(plat, payload=None, *, opts=None, mode=None):
                 return None, mod
             _with_session_state(plat, payload, _ss_upd)
     opts, mode = opts or _load_guard_config_options(), mode or _resolve_mode()
+    if isinstance(payload, dict) and int(opts.get("wave10_holdout_pct") or 0) > 0:
+        sh_ss = _resolve_job_session_hash(plat, payload)
+        arm_ss = _resolve_wave10_arm(sh_ss, opts.get("wave10_holdout_pct", 0))
+        def _ss_arm(st):
+            if "w10:arm_logged" in st["seen_tool_ids"]:
+                return (False, int(st["episode_id"])), False
+            _seen_add(st, "w10:arm_logged")
+            st["wave10_arm"] = arm_ss
+            return (True, int(st["episode_id"])), True
+        arm_new, ep_ss = _with_session_state(plat, payload, _ss_arm)
+        if arm_new:
+            _emit("session_arm_assigned", plat, mode, payload, episode_id=ep_ss, wave10_arm=arm_ss, agy_session_id=_resolve_agy_session_id_guard(payload), holdout_pct=int(opts.get("wave10_holdout_pct") or 0), status="ok")
     _refresh_local_llm_health_if_stale(opts)
     if opts.get("autopilot", True) and mode != "off":
         _predigest_dirty_hot_files(plat, cwd, opts, payload, mode)

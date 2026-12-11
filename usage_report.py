@@ -2689,7 +2689,8 @@ def compute_wave10_cpt_diagnostics(
                     model_sessions.setdefault(base_m, set()).add(sid)
 
                     joined = "\n".join(x[1] for x in saw)
-                    if "agy-guard" in joined and ("deny" in joined.lower() or "blocked" in joined.lower() or "budget" in joined.lower()):
+                    joined_low = joined.lower()
+                    if "agy-guard" in joined and ("deny" in joined_low or "denied" in joined_low or "blocked" in joined_low):
                         deny_stats["total_denies"] += 1
                         classified = False
                         for tc in tcalls:
@@ -2805,9 +2806,6 @@ def compute_wave10_cpt_diagnostics(
                         gev = json.loads(line)
                         if not isinstance(gev, dict) or gev.get("synthetic"):
                             continue
-                        gts = _parse_iso_epoch(gev.get("ts_utc") or gev.get("ts"))
-                        if gts is not None and not (eff_since <= gts < eff_until):
-                            continue
                         ev_nm = str(gev.get("event") or gev.get("event_type") or "")
                         arm_v = str(gev.get("wave10_arm") or "").strip()
                         if arm_v in ("treatment", "control_holdout"):
@@ -2815,6 +2813,9 @@ def compute_wave10_cpt_diagnostics(
                                 if isinstance(sk, str) and sk.strip():
                                     sid_arms[sk.strip()] = arm_v
                                     sid_arms[sk.strip()[:8]] = arm_v
+                        gts = _parse_iso_epoch(gev.get("ts_utc") or gev.get("ts"))
+                        if gts is not None and not (eff_since <= gts < eff_until):
+                            continue
                         if ev_nm == "zero_step_read_overwritten":
                             zs_overwritten += 1
                         elif ev_nm == "zero_step_read_reread":
@@ -2899,6 +2900,60 @@ def compute_wave10_cpt_diagnostics(
             _MEM_W10_CPT_CACHE.clear()
         _MEM_W10_CPT_CACHE[ck] = copy.deepcopy(out_w10)
     return out_w10
+
+
+def _summarize_multi_host_savings(
+    telemetry_dir: Optional[Path],
+    *,
+    since_ts: Optional[float] = None,
+    until_ts: Optional[float] = None,
+    include_synthetic: bool = False,
+) -> Dict[str, Any]:
+    """Aggregate zero-step tool compactions and Sidecar digest hits from non-AGY hosts (opencode, pi, omp)."""
+    by_host: Dict[str, Dict[str, int]] = {}
+    tot_ev = tot_raw = tot_comp = 0
+    if telemetry_dir is not None and (gfp := telemetry_dir / "guard_funnel.jsonl").is_file():
+        with contextlib.suppress(OSError):
+            with gfp.open("r", encoding="utf-8", errors="ignore") as gfh:
+                for line in gfh:
+                    if not ("_tool_compacted" in line or "_sidecar_digest_hit" in line):
+                        continue
+                    with contextlib.suppress(ValueError, json.JSONDecodeError):
+                        ev = json.loads(line)
+                        if not isinstance(ev, dict) or ((not include_synthetic) and ev.get("synthetic")):
+                            continue
+                        gts = _parse_iso_epoch(ev.get("ts_utc") or ev.get("ts"))
+                        if gts is not None:
+                            if since_ts is not None and gts < since_ts:
+                                continue
+                            if until_ts is not None and gts >= until_ts:
+                                continue
+                        nm = str(ev.get("event") or ev.get("event_type") or "")
+                        if not (nm.endswith("_tool_compacted") or nm.endswith("_sidecar_digest_hit")):
+                            continue
+                        host = str(ev.get("platform") or nm.split("_", 1)[0] or "other").strip().lower()
+                        raw_b = max(0, int(ev.get("raw_bytes") or 0))
+                        cmp_b = max(0, int(ev.get("compacted_bytes") or 0))
+                        row = by_host.setdefault(host, {"compactions": 0, "sidecar_hits": 0, "raw_bytes": 0, "compacted_bytes": 0, "saved_bytes": 0})
+                        if nm.endswith("_sidecar_digest_hit"):
+                            row["sidecar_hits"] += 1
+                        else:
+                            row["compactions"] += 1
+                        row["raw_bytes"] += raw_b
+                        row["compacted_bytes"] += cmp_b
+                        row["saved_bytes"] += max(0, raw_b - cmp_b)
+                        tot_ev += 1
+                        tot_raw += raw_b
+                        tot_comp += cmp_b
+    saved_b = max(0, tot_raw - tot_comp)
+    return {
+        "total_events": tot_ev,
+        "raw_bytes": tot_raw,
+        "compacted_bytes": tot_comp,
+        "saved_bytes": saved_b,
+        "saved_tokens_est": saved_b // 4,
+        "by_host": by_host,
+    }
 
 
 def _fmt_pct_or_na(val: Any) -> str:
@@ -3020,6 +3075,7 @@ def build_usage_report(
     )
     w10_brain = Path(brain_dir).expanduser() if brain_dir is not None else (Path(os.path.expanduser("~")) / ".gemini" / "antigravity-cli" / "brain")
     wave10_cpt = compute_wave10_cpt_diagnostics(w10_brain, since_ts=since_ts, until_ts=until_ts, telemetry_dir=t_dir) if (since_ts is not None or brain_dir is not None) else None
+    multi_host_savings = _summarize_multi_host_savings(t_dir, since_ts=since_ts, until_ts=until_ts, include_synthetic=bool(include_synthetic))
     _strip_trig = ("triggers_by_day", "followed_by_day", "trigger_events_ts", "adoption_events_ts", "consumed_refs")
     return {
         "status": "OK", "command": "usage", "telemetry_dir": str(t_dir),
@@ -3031,6 +3087,7 @@ def build_usage_report(
         "sidecar": sidecar,
         "wave8_metrics": wave8_metrics,
         "wave10_cpt": wave10_cpt,
+        "multi_host_savings": multi_host_savings,
         "by_scenario": _ug(grps["by_scenario"]), "by_channel": _ug(grps["by_channel"]), "by_model": _ug(grps["by_web_model"]),
         "by_task_type": _ug(grps["by_task_type"]), "by_caller_kind": _ug(grps["by_caller_kind"]),
         "by_day": [by_day_map[k] for k in sorted(by_day_map)],
@@ -3103,6 +3160,14 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
             f"deny_shell_bypass={float(da.get('shell_bypass_pct') or 0.0):.1f}% ({da.get('bypassed_via_shell_read', 0)}/{da.get('total_denies', 0)}) | "
             f"think_sw_miss={float(sw.get('p_miss_pct') or 0.0):.1f}%{zs_sfx}{ab_sfx}"
         )
+    if isinstance((mhs := report.get("multi_host_savings")), dict) and int(mhs.get("total_events") or 0) > 0:
+        sb = int(mhs.get("saved_bytes") or 0)
+        sb_lbl = f"{sb / (1024 * 1024):.2f} MiB" if sb >= 1024 * 1024 else f"{sb / 1024:.1f} KiB"
+        hp = ", ".join(
+            f"{hk}={hv['compactions']} comp+{hv['sidecar_hits']} sidecar"
+            for hk, hv in sorted((mhs.get("by_host") or {}).items())
+        )
+        lines.append(f"   Multi-Host Saved: {sb_lbl} (~{_ft(int(mhs.get('saved_tokens_est') or 0))} tok | {mhs['total_events']} events: {hp})")
     if show_cost and (d1x := sav.get("direct_saved_1x_usd") or {}):
         lines.append(f"   API-Equiv (Ref) : Matched ~${float(sav.get('api_equiv_cost_usd') or 0.0):.4f} | 1x Ref H ~${float(d1x.get('hydrogen') or 0.0):.2f} / C ~${float(d1x.get('carbon') or 0.0):.2f} / N ~${float(d1x.get('neon') or 0.0):.2f} / O ~${float(d1x.get('opus_5_5') or 0.0):.2f} (API-equiv cost is reference weight only)")
     lines.extend(["", "3. AGY Auto-Trigger Funnel (Guard Hooks)", f"   Guard Checks    : {_fmt_int(trig['total_guard_checks'])}  | Auto-Triggers: {_fmt_int(trig['total_triggers'])} (everyday={trig['everyday_triggers']}, heavy={trig['heavy_triggers']}, read-budget={trig['read_budget_triggers']}, bg-dispatched={trig.get('background_dispatched_triggers', 0)})", f"   Auto-Offloads   : followed={trig['triggers_followed']} / {trig['distinct_triggered_episodes']} episodes ({trig['conversion_rate_pct']}%) | started={trig['episodes_started']} collected={trig['episodes_collected']} | overrides={trig['override_local_only_count']}"])
