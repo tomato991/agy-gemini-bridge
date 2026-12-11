@@ -9,11 +9,11 @@
 [![Tests: 921 Offline](https://img.shields.io/badge/tests-921%20offline-brightgreen.svg)](.github/workflows/ci.yml)
 [![Agents: 9 Supported](https://img.shields.io/badge/agents-9%20supported-orange.svg)](#supported-coding-agents-all-7-google-ai-ultra-pilot-hosts--agy--claude)
 
-**Cut AI coding-agent token burn by 25–43% automatically — zero API keys, zero third-party dependencies, zero config edits.**
+**Automatically slash redundant AI coding-agent context bloat & cache waste — zero API keys, zero third-party dependencies, zero config edits.**
 
-`agy-gemini-bridge` silently intercepts oversized file reads, noisy build/test logs, repo-wide exploration, and blind code audits across **9 coding agents** — including **all 7 Google AI Ultra 30-day pilot agents** (**OpenCode**, **Pi**, **omp**, **Amp**, **Hermes**, **OpenClaw**, **Vercel fx**) plus **Antigravity (AGY)** and **Claude Code** — and routes heavy context work to your existing **Web Gemini** browser session or an optional local OpenAI-compatible LLM (`127.0.0.1:11435`, zero cloud tokens).
+`agy-gemini-bridge` silently intercepts oversized file reads (`10x–34x` compression), noisy build/test logs, repo-wide exploration, and blind code audits across **9 coding agents** — including **all 7 Google AI Ultra 30-day pilot agents** (**OpenCode**, **Pi**, **omp**, **Amp**, **Hermes**, **OpenClaw**, **Vercel fx**) plus **Antigravity (AGY)** and **Claude Code** — and routes heavy context work to your existing **Web Gemini** browser session or an optional local OpenAI-compatible LLM (`127.0.0.1:11435`, zero cloud tokens).
 
-[60-Second Install](#60-second-one-line-install) · [Real Production Impact](#measured-production-impact) · [9 Supported Agents](#supported-coding-agents-all-7-google-ai-ultra-pilot-hosts--agy--claude) · [How It Works](#how-it-works) · [Security & Privacy](#security--privacy) · [Deep Dive](docs/ARCHITECTURE_DEEP_DIVE.md)
+[60-Second Install](#60-second-one-line-install) · [Sample Local Benchmark](#sample-local-benchmark-statistics) · [9 Supported Agents](#supported-coding-agents-all-7-google-ai-ultra-pilot-hosts--agy--claude) · [How It Works](#how-it-works) · [Security & Privacy](#security--privacy) · [Deep Dive](docs/ARCHITECTURE_DEEP_DIVE.md)
 
 ---
 
@@ -54,20 +54,20 @@ Installed another coding agent later? Run `agy-bridge setup --hosts auto`. Want 
 
 ---
 
-## Measured Production Impact
+## Sample Local Benchmark Statistics
 
-Measured on a live continuous 11-hour production run (`2026-12-10 21:00` to `2026-12-11 08:00`, `1,869` AGY steps + live OpenCode V2 usage, zero synthetic events, zero downtime). Run `agy-bridge usage --days 7 --show-cost` to measure your own machine.
+Actual savings depend on repository size, file lengths, model mix, and session length. As one concrete reference point, below is a local before-vs-after benchmark snapshot recorded on a single multi-repo workstation (`Before`: `15.5h` / `6,504` steps on legacy config; `After`: `11h` continuous overnight coding run / `1,869` AGY steps + concurrent OpenCode V2 session, zero synthetic events, zero downtime). Run `agy-bridge usage --days 7 --show-cost` to measure your own workload.
 
-| Metric | Before Wave 10–13 | Live Production (`v3.2.0`) | What Changed |
-| :--- | :---: | :---: | :--- |
-| **Fresh Input Tokens Saved (`eta_in`)** | `10.83%` | **`26.6% – 30.0%`** (`35.8%` ex-TTL) | Zero-step digest replacement + Sidecar pre-warming |
-| **Cache Read Tokens Saved (`eta_cache`)** | `17.64%` | **`42.4% – 43.9%`** (`193M+` tok) | Keeps main thread context lean & under the `45s` cache cliff |
-| **Effective Spend Utilization (`eff_util`)** | `77.4%` | **`84.1% – 88.5%`** | `0–30s` cache miss down to **`0.16%`** (`2/1,222`) |
-| **Large-File Offload Compression** | `26.9x` | **`34.3x`** (`8.22M` offloaded) | Condensed Markdown + AST symbol line ranges returned |
-| **OpenCode V2 Zero-Touch Savings** | `0` | **`1.67 MiB`** (`62` comp + `6` Sidecar hits) | Native `execute.after` compaction (`10.4x`) + `<2ms` Sidecar hit (`18.8x`) |
-| **Mid-Session Thinking-Switch Busts** | `43%` (`77%` `med->xhigh`) | **`0.0%`** | `model_switch_guard` stops mid-session KV prefix invalidation |
-| **Hard-Deny Shell Bypass Rate** | `46.0%` (`57/124`) | **`0.0%`** (`0/9`) | Replaced disruptive denies with 1-shot `PostToolUse` overlays |
-| **Autopilot Background Reliability** | — | **`95.9%`** (`162/169`, `0` unclosed) | Fail-closed circuit breaker & warm-tab reuse |
+| Metric | Baseline (Before) | Test Run (After) | Relative Improvement | Mechanism |
+| :--- | :---: | :---: | :---: | :--- |
+| **Fresh Input Savings Rate (`eta_in`)** | `10.83%` | `26.6% – 30.0%` (`35.8%` ex-TTL) | **`~2.5x – 2.8x`** (`+15.8 to +19.1 pp`) | Zero-step digest replacement + Sidecar pre-warming |
+| **Cache Read Savings Rate (`eta_cache`)** | `17.64%` | `42.4% – 43.9%` | **`~2.4x – 2.5x`** (`+24.8 to +26.2 pp`) | Lean context + `<=45s` foreground sync cliff shield |
+| **Effective Spend Utilization (`eff_util`)** | `77.4%` | `84.1% – 88.5%` | **`+6.7 to +11.1 pp`** | `0–30s` cache-miss rate dropped to `0.16%` |
+| **Large-File Offload Compression** | `26.9x` | `34.3x` | **`+27.5%` denser** | Condensed Markdown + AST symbol line ranges |
+| **OpenCode V2 Compaction & Cache Ratio** | `1.0x` (raw) | `10.4x` logs / `18.8x` Sidecar hits | **`-90% to -95%` payload** (`1.67 MiB` across `68` events) | Native `execute.after` compaction + `<2ms` Sidecar hit |
+| **Mid-Session Thinking-Switch Cache Busts** | `43%` (`77%` `med->xhigh`) | `0.0%` | **`-100%` relative** | `model_switch_guard` prevents mid-session KV invalidation |
+| **Hard-Deny Shell Bypass Rate** | `46.0%` | `0.0%` (`0/9`) | **`-100%` relative** | 1-shot `PostToolUse` overlays replace disruptive denies |
+| **Autopilot Background Reliability** | — | `95.9%` (`162/169`, `0` unclosed) | — | Fail-closed circuit breaker & warm-tab reuse |
 
 ---
 
