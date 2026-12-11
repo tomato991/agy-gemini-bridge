@@ -35,6 +35,8 @@ def test_w13_1_session_start_logs_holdout_arm_once_including_subagents(monkeypat
         encoding="utf-8",
     )
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setenv("AGY_GEMINI_BRIDGE_ROOT", str(b_root))
     monkeypatch.setenv("AGY_BRIDGE_TELEMETRY_DIR", str(tel_dir))
     monkeypatch.setenv("AGY_BRIDGE_NO_LAUNCH", "1")

@@ -34,7 +34,7 @@ def test_w11_5_compactor_mjs_runtime_behavior(tmp_path):
     js_test = f"""
 import assert from "node:assert/strict"
 import {{ existsSync, readFileSync }} from "node:fs"
-import {{ compactToolText }} from {json.dumps(str(comp_path))}
+import {{ compactToolText }} from {json.dumps(comp_path.as_uri())}
 
 // 1. Small payload passes untouched
 const rSmall = compactToolText("hello world", {{ maxBytes: 8192, spillDir: {json.dumps(str(spill_dir))} }})
