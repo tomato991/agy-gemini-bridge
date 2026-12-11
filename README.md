@@ -11,9 +11,9 @@
 
 **Automatically slash redundant AI coding-agent context bloat & cache waste — zero API keys, zero third-party dependencies, zero config edits.**
 
-`agy-gemini-bridge` silently intercepts oversized file reads (`10x–34x` compression), noisy build/test logs, repo-wide exploration, and blind code audits across **9 coding agents** — including **all 7 Google AI Ultra 30-day pilot agents** (**OpenCode**, **Pi**, **omp**, **Amp**, **Hermes**, **OpenClaw**, **Vercel fx**) plus **Antigravity (AGY)** and **Claude Code** — and routes heavy context work to your existing **Web Gemini** browser session or an optional local OpenAI-compatible LLM (`127.0.0.1:11435`, zero cloud tokens).
+`agy-gemini-bridge` silently intercepts oversized file reads (`-97%` payload via `34x` offload compression), noisy build/test logs (`-90%` via `10x` in-place compaction), repo-wide exploration, and blind code audits across **9 coding agents** — including **all 7 Google AI Ultra 30-day pilot agents** (**OpenCode**, **Pi**, **omp**, **Amp**, **Hermes**, **OpenClaw**, **Vercel fx**) plus **Antigravity (AGY)** and **Claude Code** — and routes heavy context work to your existing **Web Gemini** browser session or an optional local OpenAI-compatible LLM (`127.0.0.1:11435`, zero cloud tokens).
 
-[60-Second Install](#60-second-one-line-install) · [Sample Local Benchmark](#sample-local-benchmark-statistics) · [9 Supported Agents](#supported-coding-agents-all-7-google-ai-ultra-pilot-hosts--agy--claude) · [How It Works](#how-it-works) · [Security & Privacy](#security--privacy) · [Deep Dive](docs/ARCHITECTURE_DEEP_DIVE.md)
+[60-Second Install](#60-second-one-line-install) · [Without vs With Bridge](#without-vs-with-agy-gemini-bridge-sample-local-benchmark) · [9 Supported Agents](#supported-coding-agents-all-7-google-ai-ultra-pilot-hosts--agy--claude) · [How It Works](#how-it-works) · [Security & Privacy](#security--privacy) · [Deep Dive](docs/ARCHITECTURE_DEEP_DIVE.md)
 
 ---
 
@@ -54,20 +54,21 @@ Installed another coding agent later? Run `agy-bridge setup --hosts auto`. Want 
 
 ---
 
-## Sample Local Benchmark Statistics
+## Without vs With `agy-gemini-bridge` (Sample Local Benchmark)
 
-Actual savings depend on repository size, file lengths, model mix, and session length. As one concrete reference point, below is a local before-vs-after benchmark snapshot recorded on a single multi-repo workstation (`Before`: `15.5h` / `6,504` steps on legacy config; `After`: `11h` continuous overnight coding run / `1,869` AGY steps + concurrent OpenCode V2 session, zero synthetic events, zero downtime). Run `agy-bridge usage --days 7 --show-cost` to measure your own workload.
+Actual reductions vary by repository size, file lengths, model mix, and session length. Below is a concrete **Without Bridge (stock coding agent)** vs **With `agy-gemini-bridge` (`v3.2.0`)** comparison from one continuous local multi-repo coding run (`11h`, `1,869` AGY planner steps + concurrent OpenCode V2 session, zero synthetic events, zero downtime; pre-guard baseline from `76` live transcripts). Measure your own workload anytime via `agy-bridge usage --days 7 --show-cost`.
 
-| Metric | Baseline (Before) | Test Run (After) | Relative Improvement | Mechanism |
-| :--- | :---: | :---: | :---: | :--- |
-| **Fresh Input Savings Rate (`eta_in`)** | `10.83%` | `26.6% – 30.0%` (`35.8%` ex-TTL) | **`~2.5x – 2.8x`** (`+15.8 to +19.1 pp`) | Zero-step digest replacement + Sidecar pre-warming |
-| **Cache Read Savings Rate (`eta_cache`)** | `17.64%` | `42.4% – 43.9%` | **`~2.4x – 2.5x`** (`+24.8 to +26.2 pp`) | Lean context + `<=45s` foreground sync cliff shield |
-| **Effective Spend Utilization (`eff_util`)** | `77.4%` | `84.1% – 88.5%` | **`+6.7 to +11.1 pp`** | `0–30s` cache-miss rate dropped to `0.16%` |
-| **Large-File Offload Compression** | `26.9x` | `34.3x` | **`+27.5%` denser** | Condensed Markdown + AST symbol line ranges |
-| **OpenCode V2 Compaction & Cache Ratio** | `1.0x` (raw) | `10.4x` logs / `18.8x` Sidecar hits | **`-90% to -95%` payload** (`1.67 MiB` across `68` events) | Native `execute.after` compaction + `<2ms` Sidecar hit |
-| **Mid-Session Thinking-Switch Cache Busts** | `43%` (`77%` `med->xhigh`) | `0.0%` | **`-100%` relative** | `model_switch_guard` prevents mid-session KV invalidation |
-| **Hard-Deny Shell Bypass Rate** | `46.0%` | `0.0%` (`0/9`) | **`-100%` relative** | 1-shot `PostToolUse` overlays replace disruptive denies |
-| **Autopilot Background Reliability** | — | `95.9%` (`162/169`, `0` unclosed) | — | Fail-closed circuit breaker & warm-tab reuse |
+| Dimension | Without Bridge (Stock Agent) | With `agy-gemini-bridge` (`v3.2.0`) | Gap / Reduction vs Stock |
+| :--- | :---: | :---: | :---: |
+| **Fresh Input Tokens Billed to Main Agent (`U`)** | `100%` (`22.94M` raw equiv.) | `73.4%` (`16.83M` actual; `6.11M` offloaded) | **`-26.6%` to `-30.0%`** (`-35.8%` ex-idle TTL) |
+| **Cache Read Volume Carried Per Turn (`C`)** | `100%` (`455.23M` uncompacted equiv.) | `57.6%` (`262.11M` actual; `193.12M` avoided) | **`-42.4%` to `-43.9%`** fewer cache reads |
+| **Large File Read Payload (`>250L` / `>16 KiB`)** | `1.0x` raw file dumped in full | Condensed digest + AST line ranges (`34.3x`) | **`-97.1%` payload** (`<2ms` on Sidecar cache hit) |
+| **Noisy Shell/Test Logs & Reads (OpenCode V2)** | `1.0x` raw (`1.85 MiB` across `68` calls) | `0.18 MiB` (`10.4x` logs / `18.8x` Sidecar hits) | **`-90.3%` payload** (`1.67 MiB` saved silently) |
+| **Mid-Session Thinking-Switch Cache Busts** | `43.2%` miss (`76.7%` `med -> xhigh`) | `0.0%` (`model_switch_guard` active) | **Eliminated (`-43 to -77 pp`)** |
+| **Active-Turn Cache Stability (`0–30s` gap)** | `1.89%` miss (`eff_util = 77.4%`) | `0.16%` miss (`eff_util = 84.1% – 88.5%`) | **`~12x` fewer active misses** (`+6.7 to +11.1 pp` util) |
+| **Heavy Exploration / Audit Quota Source** | `100%` burns paid main-agent quota | Offloaded to free Web Gemini / `:11435` (`8.22M` raw) | **`95.9%` autopilot reliability** (`0` unclosed tasks) |
+
+> **Sample Run Statistics**: `11.0h` wall-clock · `1,869` AGY steps (`90` sessions) + `68` OpenCode V2 interceptions (`62` in-place compactions + `6` `<2ms` cross-host Sidecar digest hits) · `167` completed offload tasks (`162/169` Autopilot done, `0` unclosed) · `0.0%` hard-deny shell bypass (`0/9`) · `0.0%` zero-step reread rate (`0/3`).
 
 ---
 
