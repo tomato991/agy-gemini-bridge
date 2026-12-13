@@ -56,7 +56,7 @@ def test_omlx_loopback_api_key_precedence_and_host_isolation(tmp_path: Path, mon
     for forbidden in (
         "http://127.0.0.1:11435/v1/chat/completions",
         "http://127.0.0.1:8080/v1/chat/completions",
-        "http://192.168.1.10:9999/v1/chat/completions",
+        "http://203.0.113.10:9999/v1/chat/completions",
         "https://127.0.0.1:9999/v1/chat/completions",
         "https://evil.example:9999/v1/chat/completions",
     ):
@@ -86,11 +86,17 @@ def test_probe_local_llm_cached_uses_omlx_auth_and_relay_scrubs_secret(
             self.wfile.write(json.dumps({"data": [{"id": "Qwen3.5-35B-Test"}]}).encode("utf-8"))
 
         def do_POST(self) -> None:
+            clen = int(self.headers.get("Content-Length") or 0)
+            if clen > 0:
+                self.rfile.read(clen)
             auth = self.headers.get("Authorization", "")
             seen_auth.append(auth)
+            body = f"upstream echoed {auth}".encode("utf-8")
             self.send_response(500)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(f"upstream echoed {auth}".encode("utf-8"))
+            self.wfile.write(body)
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
