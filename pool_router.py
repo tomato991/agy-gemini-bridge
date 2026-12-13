@@ -243,8 +243,16 @@ def probe_local_llm_cached(llm_url=DEFAULT_LOCAL_LLM_URL, *, ttl_s=DEFAULT_LOCAL
         return bool(fr.get("healthy")), {**fr, "cached": True, "age_s": round(max(0.0, time.time() - _f(fr, "checked_at")), 4), "cache_path": cp}
     return ok, {**rec, "cached": False, "age_s": 0.0, "cache_path": cp}
 
+def _ego_executable(env):
+    """Match the relay's explicit binary, PATH, then ~/.local/bin lookup without launching it."""
+    import shutil
+    override = str(env.get("AGY_BRIDGE_EGO_BROWSER") or "").strip()
+    binary = override or shutil.which("ego-browser", path=env.get("PATH", ""))
+    path = Path(binary).expanduser() if binary else Path(env.get("HOME") or Path.home()) / ".local/bin/ego-browser"
+    return path.is_file() and os.access(path, os.X_OK)
+
 def detect_host_capability_profile(platform_name=None, *, cfg=None, env=None, port_probe=None,
-                                   models_probe=None, allow_live_probe=True, write_cache=False):
+                                   models_probe=None, ego_probe=None, allow_live_probe=True, write_cache=False):
     """Discover defaults without rewriting guard.json. A listening port alone is not an LLM."""
     platform = str(platform_name or sys.platform).lower()
     mac = platform in ("darwin", "macos")
@@ -282,17 +290,25 @@ def detect_host_capability_profile(platform_name=None, *, cfg=None, env=None, po
             pass
     no_launch = (_bu()._env_flag(se, "AGY_BRIDGE_NO_LAUNCH") is True or
                  _bu().normalize_browser_policy(se.get("AGY_BRIDGE_BROWSER_POLICY") or c.get("browser_policy")) == "existing-only"
-                 or c.get("reuse_existing_only") or c.get("no_launch"))
+                 or c.get("reuse_existing_only") or c.get("reuse_existing") or c.get("no_launch"))
     browsers = ["browser-harness", "cdp"]
-    if mac and not no_launch:
-        browsers.insert(0, "ego-browser")
+    auto_channel = "auto"  # Retain normal harness/CDP capability and permission checks.
+    if mac and not no_launch and not c.get("authorization_required"):
+        try:
+            ego_available = ego_probe() if ego_probe is not None else _ego_executable(se)
+            if ego_available:
+                browsers.insert(0, "ego-browser")
+                auto_channel = "ego-browser"
+        except OSError:
+            pass
     preferred = se.get("AGY_BRIDGE_BROWSER_CHANNEL") or c.get("browser_channel")
     if preferred in browsers:
         browsers.remove(preferred)
         browsers.insert(0, preferred)
+        auto_channel = preferred
     return {"platform": platform, "macos_alignment_only": mac,
             "metrics_scope": "macos_alignment_only" if mac else platform,
-            "preferred_browser": browsers[0], "browser_order": browsers,
+            "preferred_browser": browsers[0], "browser_order": browsers, "auto_channel": auto_channel,
             "local_llm_url": url or DEFAULT_LOCAL_LLM_URL, "local_llm_source": source,
             "local_llm_model": model or DEFAULT_LOCAL_LLM_MODEL,
             "local_llm_fallback_urls": _bu()._dedup_strs(fallbacks) if isinstance(fallbacks, (list, tuple)) else []}
@@ -794,9 +810,7 @@ def select_execution_plan(*, prompt, task_type="research", files=None, diff=Fals
         loc_u = loc_info.get("llm_url") or loc_u
         if profile["local_llm_source"] == "omlx" and loc_u == DEFAULT_LOCAL_LLM_URL:
             loc_m = c["local_llm_model"] = DEFAULT_LOCAL_LLM_MODEL
-    w_ch = mn if mn in _WEB_CHS else "auto"
-    if w_ch == "auto" and profile["macos_alignment_only"]:
-        w_ch = profile["preferred_browser"]
+    w_ch = mn if mn in _WEB_CHS else profile["auto_channel"]
     api_ok, api_info = check_http_api_available(c)
     cands = resolve_account_urls(c)
     disk = _read_stat_json(f"{bridge_root}/00_STATE/account_pool_state.json" if os.sep == "/" else os.path.join(str(bridge_root), "00_STATE", "account_pool_state.json")) if bridge_root is not None else None

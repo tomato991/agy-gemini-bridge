@@ -305,11 +305,11 @@ def _check_browser_and_optional_channels(*, cdp_url: Optional[str] = None, bridg
     opt_chk = _chk("optional_channels", "Optional Channels", "PASS" if (ego_ok or llm_ok or rclone_bin or mp["api_pool_state"] == "ready") else "SKIP", opt_det, ego_browser_executable=ego_ok, local_llm_11435=llm_ok, rclone_available=bool(rclone_bin), rclone_path=rclone_bin, multi_pool=mp)
     return br_chk, opt_chk, b
 
-def detect_host_capability_profile(platform_name=None, *, port_probe=None, models_probe=None, cfg=None, env=None):
-    """Read-only host defaults, with injectable platform, TCP and /v1/models probes."""
+def detect_host_capability_profile(platform_name=None, *, port_probe=None, models_probe=None, ego_probe=None, cfg=None, env=None):
+    """Read-only host defaults, with injectable platform, executable, TCP and /v1/models probes."""
     from pool_router import detect_host_capability_profile as detect
     return detect(platform_name, cfg=load_guard_config_file(guard_ops.guard_config_path()) if cfg is None else cfg,
-                  env=env, port_probe=port_probe or _probe_tcp_loopback, models_probe=models_probe)
+                  env=env, port_probe=port_probe or _probe_tcp_loopback, models_probe=models_probe, ego_probe=ego_probe)
 
 def _check_host_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
     from pool_router import _scrub_url_credentials
@@ -937,7 +937,8 @@ def run_doctor(*, offline: bool = False, workspace: Optional[str] = None, timeou
     b_root = Path(paths["resolved_root"])
     chk_plugin, chk_skill, chk_agy = _check_plugin_and_skills(root, timeout=timeout)
     chk_br, chk_opt, raw_b = _check_browser_and_optional_channels(cdp_url=cdp_url, bridge_root=b_root)
-    profile = detect_host_capability_profile(platform_name)
+    profile = detect_host_capability_profile(
+        platform_name, ego_probe=lambda: chk_opt["data"]["ego_browser_executable"] and not raw_b.get("authorization_required"))
     profile["local_llm_url"] = redact_proxy_credentials(profile["local_llm_url"]).split("?")[0]
     profile["local_llm_fallback_urls"] = [redact_proxy_credentials(u).split("?")[0] for u in profile["local_llm_fallback_urls"]]
     if profile["local_llm_source"] == "omlx":
@@ -1021,7 +1022,8 @@ def run_setup(
         raw = load_guard_config_file(guard_ops.guard_config_path())
         if guard_ops._env("AGY_BRIDGE_BROWSER_POLICY") or raw.get("browser_policy"):
             res_pol, pol_reason = autopilot.resolve_browser_policy(cfg=raw), "existing setting"
-        elif str(platform_name or sys.platform).lower() in ("darwin", "macos"):
+        elif str(platform_name or sys.platform).lower() in ("darwin", "macos") and (
+                autopilot.effective_no_launch(cfg=raw) or web_relay.is_ego_browser_available()):
             res_pol, pol_reason = autopilot.resolve_browser_policy(cfg=raw), "macOS preference (ego-browser if permitted)"
         else:
             found_ex, det_r = _detect_existing_chrome_or_harness()

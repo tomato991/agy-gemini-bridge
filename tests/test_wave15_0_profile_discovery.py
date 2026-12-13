@@ -36,7 +36,7 @@ def test_host_profile_validates_models_preserves_overrides_and_linux_defaults():
         seen.append(url)
         return ["embed-v1", "local-chat"]
 
-    probes = dict(port_probe=lambda p: p == 9999, models_probe=models)
+    probes = dict(port_probe=lambda p: p == 9999, models_probe=models, ego_probe=lambda: True)
     mac = dx_ops.detect_host_capability_profile("Darwin", **probes)
     assert mac["preferred_browser"] == "ego-browser"
     assert mac["metrics_scope"] == "macos_alignment_only"
@@ -65,8 +65,37 @@ def test_open_non_chat_port_is_not_omlx(models):
     assert profile["local_llm_url"] == router.DEFAULT_LOCAL_LLM_URL
 
 
+def test_mac_auto_checks_ego_and_defers_missing_or_blocked_channels(monkeypatch, tmp_path):
+    opts = dict(prompt="audit", task_type="architecture", platform_name="darwin", allow_live_probe=False)
+    binary = tmp_path / "ego-browser"
+    monkeypatch.setenv("AGY_BRIDGE_EGO_BROWSER", str(binary))
+    assert router.select_execution_plan(**opts).primary.channel == "auto"
+    assert "ego-browser" not in dx_ops.detect_host_capability_profile("darwin", port_probe=lambda _: False)["browser_order"]
+    binary.write_text("#!/bin/sh\nexit 1\n")
+    binary.chmod(0o700)
+    assert router.select_execution_plan(**opts).primary.channel == "ego-browser"
+    assert router.select_execution_plan(**opts, mode="cdp").primary.channel == "cdp"
+    assert router.select_execution_plan(**opts, cfg={"browser_channel": "browser-harness"}).primary.channel == "browser-harness"
+    assert router.select_execution_plan(**opts, cfg={"browser_policy": "existing-only"}).primary.channel == "auto"
+    assert router.select_execution_plan(**opts, cfg={"authorization_required": True}).primary.channel == "auto"
+    monkeypatch.setenv("AGY_BRIDGE_NO_LAUNCH", "1")
+    assert router.select_execution_plan(**opts).primary.channel == "auto"
+    monkeypatch.setenv("AGY_BRIDGE_BROWSER_CHANNEL", "cdp")
+    assert router.select_execution_plan(**opts).primary.channel == "cdp"
+
+
+def test_darwin_doctor_does_not_ignore_pending_browser_permission(monkeypatch):
+    status = {"ego_browser": {"executable": True}, "authorization_required": True}
+    monkeypatch.setattr(dx_ops.web_relay, "browser_status", lambda **kw: status)
+    monkeypatch.setattr(dx_ops, "_probe_tcp_loopback", lambda *a, **kw: False)
+    report = dx_ops.run_doctor(platform_name="darwin", offline=True, cold_discovery=False)
+    assert report["host_capability_profile"]["auto_channel"] == "auto"
+    assert report["checks_by_id"]["browser_channels"]["status"] == "WARN"
+
+
 def test_router_mac_cache_only_health_and_live_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(router, "_ego_executable", lambda env: True)
     monkeypatch.setattr(_bridge_util, "_probe_tcp_loopback", lambda *_: pytest.fail("unexpected socket"))
     cfg = _bridge_util.load_guard_config_normalized()
     assert cfg["local_llm_url"] == router.DEFAULT_LOCAL_LLM_URL
