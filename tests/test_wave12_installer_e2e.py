@@ -89,13 +89,24 @@ def test_w12_install_sh_dry_run_install_idempotent_and_uninstall(tmp_path):
 
 
 def test_w12_piped_curl_bash_bootstrap_from_local_git_remote(tmp_path):
-    # Create a tiny local bare-like git mirror of current branch to test piped `cat install.sh | bash -s -- ...`
+    # Create a tiny local bare-like git mirror of current commit to test piped `cat install.sh | bash -s -- ...`
     dest_checkout = tmp_path / "bootstrapped_repo"
     branch = subprocess.check_output(["git", "-C", str(REPO_ROOT), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    repo_url = f"file://{REPO_ROOT}"
+    if branch == "HEAD":
+        # Detached HEAD (e.g. GitHub Actions pull_request merge checkout): publish HEAD to a temp bare remote.
+        bare_remote = tmp_path / "local_remote.git"
+        subprocess.run(["git", "init", "--bare", "--quiet", str(bare_remote)], check=True)
+        subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "push", "--quiet", str(bare_remote), "HEAD:refs/heads/ci-bootstrap"],
+            check=True,
+        )
+        repo_url = f"file://{bare_remote}"
+        branch = "ci-bootstrap"
     env = _isolated_env(
         tmp_path,
         extra={
-            "AGY_BRIDGE_REPO_URL": f"file://{REPO_ROOT}",
+            "AGY_BRIDGE_REPO_URL": repo_url,
             "AGY_BRIDGE_REF": branch,
             "AGY_BRIDGE_INSTALL_DIR": str(dest_checkout),
         },
