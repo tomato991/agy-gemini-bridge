@@ -1771,7 +1771,7 @@ def _lookup_by_sha_digest_ptr(b_real, want_sha):
         return None, ""
     return dp_rel, _s(ptr.get("key"))
 
-def _read_cached_digest_summary(b_root, rel_path, file_sha256, root_cid=None, *, workspace_hash=None):
+def _read_cached_digest_summary(b_root, rel_path, file_sha256, root_cid=None, *, workspace_hash=None, meta_out=None):
     if not (want_sha := _s(file_sha256).lower()):
         return None, ""
     if workspace_hash is not None:
@@ -1781,7 +1781,12 @@ def _read_cached_digest_summary(b_root, rel_path, file_sha256, root_cid=None, *,
                                file_sha256=want_sha, workspace_hash=workspace_hash, read_range="full")
         if not hit or hit["meta"].get("rel_path", rel_path) != rel_path:
             return None, ""
-        return hit["rel_path"], _digest_summary_text(hit["content"])
+        summary = _digest_summary_text(hit["content"])
+        if summary and meta_out is not None:
+            # Use the same verified record for attribution; a second disk read
+            # could observe a different producer during concurrent publication.
+            meta_out.update(hit["meta"])
+        return hit["rel_path"], summary
     b_real, base_rel = os.path.realpath(str(b_root)), os.path.basename(rel_path)
     for cand_rel in (rel_path, base_rel):
         if cand_rel and is_digest_cached_on_disk(b_real, k := _compute_digest_key_local(cand_rel, want_sha)):
@@ -2646,19 +2651,6 @@ def _scan_dir_fallback_files(dir_entries, existing_fps, deadline):
             out.append((rel_out, real_fp, lc, sha, tier0_map, fsz, proj_root))
     return out
 
-def _read_digest_ref_meta(b_root, dp_rel, rel_path, file_sha):
-    b_real = os.path.realpath(str(b_root))
-    dkey = _s(md.get("key") or md.get("digest_key")) if isinstance(md := _read_digest_meta(b_real, dp_rel), dict) else ""
-    tid = _s(md.get("task_id")) if isinstance(md, dict) else ""
-    if not dkey and file_sha:
-        want_sha = _s(file_sha).lower()
-        dkey = next((ck for cr in (rel_path, os.path.basename(rel_path)) if cr and dp_rel == f"04_SNAPSHOTS/digests/{(ck := _compute_digest_key_local(cr, want_sha))[:16]}.md"), "")
-        if not dkey:
-            dp_sha, ptr_k = _lookup_by_sha_digest_ptr(b_real, want_sha)
-            if dp_sha == dp_rel and ptr_k:
-                dkey = ptr_k
-    return dkey, tid
-
 def _build_rich_tier0_ast_digest(real_fp, rel_label, sha, proj_root, tier0_map):
     sym_parts, doc_line, span = [], "", lambda n: f"L{n.lineno}-L{int(getattr(n, 'end_lineno', n.lineno) or n.lineno)}"
     if real_fp.endswith(".py"):
@@ -2734,17 +2726,20 @@ def _write_sync_digest_artifact(b_root, dkey, full_md, meta, rel, sha, rcid):
                                               file_hashes={rel: sha}, meta=meta)
     return dp_rel
 
-def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat, synth_deadline, *, allow_4b=True):
+def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat,
+                               synth_deadline, *, allow_4b=True, workspace_hash=None, meta_out=None):
     dkey = _compute_digest_key_local(rel, sha)
-    workspace_hash = digest_workspace_hash(proj_root)
+    workspace_hash = workspace_hash or digest_workspace_hash(proj_root)
+    if meta_out is None:
+        meta_out = {}
     lfd = _try_acquire_4b_sync_lock(b_root)
     if lfd is None:
         return "", "", dkey, "", False, False
     try:
-        c_dp, c_sum = _read_cached_digest_summary(b_root, rel, sha, root_cid=rcid, workspace_hash=workspace_hash)
+        c_dp, c_sum = _read_cached_digest_summary(b_root, rel, sha, root_cid=rcid, workspace_hash=workspace_hash,
+                                                  meta_out=meta_out)
         if c_dp and c_sum:
-            c_dk, c_tid = _read_digest_ref_meta(b_root, c_dp, rel, sha)
-            return c_dp, c_sum, (c_dk or dkey), c_tid, False, False
+            return c_dp, c_sum, dkey, _s(meta_out.get("task_id")), False, False
         rich_body = _build_rich_tier0_ast_digest(real_fp, rel, sha, proj_root, tier0_map)
         used_4b, tried_4b, loc_md, eff_model = False, False, None, _read_local_llm_model_from_cache(cfg)
         t_syn = time.monotonic()
@@ -2771,6 +2766,7 @@ def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, pr
         dp_rel = _write_sync_digest_artifact(b_root, dkey, full_md, meta, rel, sha, rcid)
         if not dp_rel:
             return "", "", dkey, "", False, False
+        meta_out.update(meta)
         agy_sid = _resolve_agy_session_id_guard(payload) or _s(rcid) or _resolve_job_session_hash(plat, payload) or "default"
         _emit_sync_collect_analytics(b_root, plat, payload, f"csyn:{agy_sid}:{sha}", task_id=tid, task_type="digest", channel=("local-llm" if used_4b else "tier0-ast"), web_model=(eff_model if used_4b else "tier0-ast"), raw_bytes=fsz, out_text=full_md, latency_s=(time.monotonic() - t_syn), source="coord_sync_digest", agy_sid=agy_sid, sha=sha, repo_name=(os.path.basename(proj_root) if proj_root else ""), digest_key=dkey, trace_id=meta["trace_id"], attempt_id=meta["attempt_id"])
         summary = _digest_summary_text(full_md)
@@ -2780,8 +2776,8 @@ def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, pr
         with contextlib.suppress(OSError):
             os.close(lfd)
 
-def _write_worker_context_packet(b_root, selected, cand_items):
-    pkt_seed = json.dumps([[digest_workspace_hash(x[6]), x[0], x[3]] for x in selected], separators=(",", ":"))
+def _write_worker_context_packet(b_root, selected, cand_items, workspace_hashes):
+    pkt_seed = json.dumps([[workspace_hashes[x[6]], x[0], x[3]] for x in selected], separators=(",", ":"))
     pkt_sha = hashlib.sha256(pkt_seed.encode("utf-8")).hexdigest()[:16]
     pkt_rel = f"04_SNAPSHOTS/worker_packets/{pkt_sha}.md"
     pkt_dir = _j(str(b_root), "04_SNAPSHOTS", "worker_packets")
@@ -2792,11 +2788,10 @@ def _write_worker_context_packet(b_root, selected, cand_items):
     _atomic_write_bytes(_j(pkt_dir, f"{pkt_sha}.md"), ("\n".join(lines) + "\n").encode("utf-8"), mode=0o600, fsync=False)
     return pkt_rel
 
-def _inlined_digest_ref(b_root, item, path):
+def _inlined_digest_ref(item, path):
     # Correlate only the digest actually included in the worker brief, not
     # every file considered or written to the optional packet.
-    _, _, _, dp_rel, dkey, sha, task_id = item
-    meta = _read_digest_meta(os.path.realpath(str(b_root)), dp_rel)
+    _, _, _, _, dkey, sha, task_id, meta = item
     ref = _read_identity(meta)
     ref.update(digest_key=_event_label(dkey), task_id=_event_label(task_id))
     ref.setdefault("file_hash", _sha256_short(path, 12))
@@ -2861,27 +2856,33 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
         selected = (ge_250 if ge_250 else (ge_150 if len(ge_150) >= 2 else (scanned if (len(scanned) >= 2 or total_bytes >= 16384) else [])))[:5]
         if selected:
             cand_items, missed, llm_4b_timed_out = [], [], False
+            workspace_hashes = {root: digest_workspace_hash(root) for root in {x[6] for x in selected}}
             synth_deadline = t0 + 4.5
             for rel, real_fp, lc, sha, tier0_map, fsz, proj_root in selected:
+                meta = {}
                 dp_rel, summary = _read_cached_digest_summary(b_root, rel, sha, root_cid=rcid,
-                                                               workspace_hash=digest_workspace_hash(proj_root))
+                                                               workspace_hash=workspace_hashes[proj_root], meta_out=meta)
                 if dp_rel and summary:
-                    dk_i, tid_i = _read_digest_ref_meta(b_root, dp_rel, rel, sha)
-                    cand_items.append((rel, True, f"- {tier0_map} [{dp_rel}] | Digest: {summary}", dp_rel, dk_i, _s(sha), tid_i))
+                    cand_items.append((rel, True, f"- {tier0_map} [{dp_rel}] | Digest: {summary}",
+                                       dp_rel, meta["key"], _s(sha), _s(meta.get("task_id")), meta))
                 elif lc > 250 and time.monotonic() < synth_deadline:
-                    s_dp, s_sum, s_dk, s_tid, used_4b, failed_4b = _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat, synth_deadline, allow_4b=(not llm_4b_timed_out))
+                    s_dp, s_sum, s_dk, s_tid, used_4b, failed_4b = _synthesize_sync_m2_digest(
+                        b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat,
+                        synth_deadline, allow_4b=(not llm_4b_timed_out), workspace_hash=workspace_hashes[proj_root],
+                        meta_out=meta)
                     if failed_4b:
                         llm_4b_timed_out = True
                     if s_dp and s_sum:
-                        cand_items.append((rel, True, f"- {tier0_map} [{s_dp}] | Digest: {s_sum}", s_dp, s_dk, _s(sha), s_tid))
+                        cand_items.append((rel, True, f"- {tier0_map} [{s_dp}] | Digest: {s_sum}",
+                                           s_dp, s_dk, _s(sha), s_tid, meta))
                     else:
-                        cand_items.append((rel, False, f"- {tier0_map}", "", "", "", ""))
+                        cand_items.append((rel, False, f"- {tier0_map}", "", "", "", "", {}))
                     if not used_4b:
                         missed.append((rel, sha, fsz, proj_root, True))
                 else:
-                    cand_items.append((rel, False, f"- {tier0_map}", "", "", "", ""))
+                    cand_items.append((rel, False, f"- {tier0_map}", "", "", "", "", {}))
                     missed.append((rel, sha, fsz, proj_root))
-            pkt_rel = _write_worker_context_packet(b_root, selected, cand_items) if len(selected) >= 2 else ""
+            pkt_rel = _write_worker_context_packet(b_root, selected, cand_items, workspace_hashes) if len(selected) >= 2 else ""
             pkt_line = f"\nPacket: {pkt_rel} | Do not full-read files covered in this packet; only slice <=120L around edit anchors." if pkt_rel else ""
             shell_line = '\nShell: PYTEST_ADDOPTS="-q --tb=short --maxfail=5 --no-header" | agy-exec -- <cmd>' if tool_name == "swarm" else ""
             life_line = '\nLifecycle: Keep worker context <200K; do not park >200K workers across >4m waits -- report [done] so coordinator spawns fresh packet-primed micro-workers.' if tool_name == "swarm" else ""
@@ -2909,7 +2910,7 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
             if len(footer) > max_ch:
                 footer = footer[:max_ch]
             cached_items = [it for it in included if it[1] and it[2] in footer]
-            digest_refs = [_inlined_digest_ref(b_root, item, entry[1])
+            digest_refs = [_inlined_digest_ref(item, entry[1])
                            for item, entry in zip(cand_items, selected) if item in cached_items]
             ep = _with_session_state(plat, payload, lambda st: (int(st["episode_id"]), False))
             cached_n, tier0_n = len(cached_items), len(included) - len(cached_items)
