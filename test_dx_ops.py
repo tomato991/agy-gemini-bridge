@@ -797,6 +797,32 @@ class DxOpsTestCase(unittest.TestCase):
         self.assertFalse(guard_chk["data"]["existing_attached_bg_dispatch"])
         self.assertIn("mode=hybrid", guard_chk["detail"])
 
+    def test_macos_gui_path_and_dual_skill_drift_detection(self) -> None:
+        with mock.patch.object(dx_ops.sys, "platform", "darwin"):
+            entry = dx_ops._mcp_server_entry(REPO_ROOT)
+            self.assertIn("PATH", entry["env"])
+            self.assertIn("/opt/homebrew/bin", entry["env"]["PATH"])
+            self.assertIn(str(self.home_dir / ".local/bin"), entry["env"]["PATH"])
+            hermes_blk = dx_ops._render_hermes_mcp_block(REPO_ROOT)
+            self.assertIn("AGY_BRIDGE_REPO_ROOT:", hermes_blk)
+            self.assertIn("PATH:", hermes_blk)
+
+        modern = self.home_dir / ".agents/skills/agy-gemini-bridge"
+        legacy = self.home_dir / ".gemini/config/skills/agy-gemini-bridge"
+        modern.mkdir(parents=True)
+        legacy.mkdir(parents=True)
+        (modern / "SKILL.md").write_text("# v3.2.0 modern\n", encoding="utf-8")
+        (legacy / "SKILL.md").write_text("# v2.9.0 stale\n", encoding="utf-8")
+        _, skill_chk, _ = dx_ops._check_plugin_and_skills(REPO_ROOT)
+        self.assertEqual(skill_chk["status"], "WARN")
+        self.assertTrue(skill_chk["data"]["dual_skill_mount"])
+        self.assertTrue(skill_chk["data"]["skill_drift"])
+
+        (legacy / "SKILL.md").write_text("# v3.2.0 modern\n", encoding="utf-8")
+        _, skill_chk_ok, _ = dx_ops._check_plugin_and_skills(REPO_ROOT)
+        self.assertEqual(skill_chk_ok["status"], "PASS")
+        self.assertFalse(skill_chk_ok["data"]["skill_drift"])
+
 
 if __name__ == "__main__":
     unittest.main()
