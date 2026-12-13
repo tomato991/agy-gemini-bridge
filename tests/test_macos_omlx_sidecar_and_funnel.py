@@ -127,11 +127,12 @@ def test_probe_local_llm_cached_uses_omlx_auth_and_relay_scrubs_secret(
 def test_log_compress_falls_back_to_auto_when_local_llm_cached_unhealthy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     cache_path = tmp_path / "local_llm_health.json"
     monkeypatch.setenv("AGY_BRIDGE_LOCAL_HEALTH_CACHE", str(cache_path))
     monkeypatch.setenv("AGY_GUARD_CACHE_DIR", str(tmp_path / "guard_cache"))
     monkeypatch.setenv("AGY_BRIDGE_TELEMETRY_DIR", str(tmp_path / "telemetry"))
-    cfg_dir = tmp_path / "cfg"
+    cfg_dir = tmp_path / ".config" / "agy-gemini-bridge"
     cfg_dir.mkdir(parents=True)
     monkeypatch.setenv("AGY_BRIDGE_GUARD_CONFIG", str(cfg_dir / "guard.json"))
     (cfg_dir / "guard.json").write_text(
@@ -223,6 +224,7 @@ def test_sidecar_governor_recognizes_macos_ego_browser_and_dispatches_cleanly(
     ego_bin.chmod(0o700)
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setenv("AGY_BRIDGE_EGO_BROWSER", str(ego_bin))
+    monkeypatch.setenv("AGY_BRIDGE_NO_LAUNCH", "1")  # Matches launchd plist environment
     monkeypatch.setattr(swarm_sidecar, "probe_chrome_devtools_fast", lambda **kw: {"reachable": False, "state": "unreachable"})
 
     gov_mac = swarm_sidecar.evaluate_governor(
