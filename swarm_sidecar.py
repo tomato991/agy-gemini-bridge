@@ -2521,7 +2521,15 @@ def _dispatch_sidecar_job(
                        ("attempt_id", item.get("attempt_id"))):
         if _fn_accepts_kwarg(ap.spawn_background_job, key):
             spawn_kwargs[key] = value or uuid4_hex()
-    res = ap.spawn_background_job(**spawn_kwargs)
+    if use_ego and "AGY_BRIDGE_NO_LAUNCH" in os.environ:
+        saved_nl = os.environ.pop("AGY_BRIDGE_NO_LAUNCH", None)
+        try:
+            res = ap.spawn_background_job(**spawn_kwargs)
+        finally:
+            if saved_nl is not None:
+                os.environ["AGY_BRIDGE_NO_LAUNCH"] = saved_nl
+    else:
+        res = ap.spawn_background_job(**spawn_kwargs)
     if not isinstance(res, Mapping):
         return None
     if res.get("skipped"):

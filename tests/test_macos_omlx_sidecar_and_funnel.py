@@ -277,24 +277,30 @@ def test_sidecar_governor_recognizes_macos_ego_browser_and_dispatches_cleanly(
     # 3) _dispatch_sidecar_job uses mode="ego-browser" without no_launch for ego channel,
     #    and preserves Zero Cold-Storm (mode="auto", no_launch=True) for Chrome channel.
     calls: List[Dict[str, Any]] = []
+    seen_no_launch_env: List[Any] = []
 
     class _FakeAP:
         @staticmethod
         def spawn_background_job(**kwargs: Any) -> Dict[str, Any]:
             calls.append(kwargs)
+            seen_no_launch_env.append(os.environ.get("AGY_BRIDGE_NO_LAUNCH"))
             return {"dispatched": True, "job_id": f"job-{len(calls)}", "source": kwargs["source"]}
 
     monkeypatch.setattr(swarm_sidecar, "_try_mod", lambda name: _FakeAP if name == "autopilot" else None)
+    monkeypatch.setenv("AGY_BRIDGE_NO_LAUNCH", "1")
     item = {"kind": "audit", "prompt": "audit diff", "title": "Audit", "project": str(tmp_path)}
     swarm_sidecar._dispatch_sidecar_job(b_root, item, base_cfg, use_local=False, web_channel="ego-browser")
+    assert os.environ.get("AGY_BRIDGE_NO_LAUNCH") == "1"
     swarm_sidecar._dispatch_sidecar_job(b_root, item, base_cfg, use_local=False, web_channel="auto")
 
     assert calls[0]["mode"] == "ego-browser"
     assert calls[0]["no_launch"] is False
     assert calls[0]["reuse_existing"] is False
+    assert seen_no_launch_env[0] is None
     assert calls[1]["mode"] == "auto"
     assert calls[1]["no_launch"] is True
     assert calls[1]["reuse_existing"] is True
+    assert seen_no_launch_env[1] == "1"
 
 
 def test_auto_trigger_followed_correlates_bridge_run_by_decision_id(tmp_path: Path) -> None:
