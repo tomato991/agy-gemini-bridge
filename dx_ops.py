@@ -21,8 +21,8 @@ _chk, _CheckRow = guard_ops._chk, guard_ops.CheckRow
 _GC_PASSTHROUGH = "max_parallel_tabs max_concurrent_bg_jobs max_heavy_tabs launch_pace_seconds max_parallel_tabs_source max_concurrent_bg_jobs_source max_heavy_tabs_source launch_pace_seconds_source zero_step_read_guard wave10_holdout_pct".split()
 _BR_KEYS = "existing_chrome browser_harness browser_harness_status host_devtools_active_port".split()
 _BRIDGE_TOOLS = ("autopilot", "run", "jobs", "usage")
-# Canonical aliases supported by the guard, not evidence of an agy-fast installation.
-_FAST_TOOLS = ("fast_apply_edits", "fast_batch_search", "fast_read_slices", "fast_run_checks", "fast_search")
+# Canonical agy-fast tools/list names. Host-qualified aliases are normalized below.
+_FAST_TOOLS = ("apply_edits", "batch_search", "quick_outline", "read_slices", "run_checks")
 
 class DxOpsError(Exception):
     """Controlled error raised by dx_ops setup/doctor workflows."""
@@ -94,8 +94,10 @@ def _tool_inventory(raw: Any, expected: Sequence[str], server: str) -> Dict[str,
         if isinstance(raw, dict):
             incomplete |= bool(raw.get("truncated") or raw.get("nextCursor") or raw.get("error"))
             raw = raw.get(key, raw)
+    # Match the longer host prefix first, stripping exactly one prefix per name.
     prefixes = (("mcp_agy-gemini-bridge_bridge_", "agy-gemini-bridge:bridge_", "bridge_")
-                if server == "bridge" else ("mcp_agy-fast_", "agy-fast:", "agy-fast."))
+                if server == "bridge" else ("mcp_agy-fast_fast_", "agy-fast_fast:", "agy-fast:fast_",
+                                           "mcp_agy-fast_", "agy-fast:", "agy-fast.", "fast_"))
     names = []
     for item in raw if isinstance(raw, list) else ():
         name = item.get("name") if isinstance(item, dict) else item

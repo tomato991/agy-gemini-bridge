@@ -115,12 +115,25 @@ def test_router_mac_cache_only_health_and_live_fallback(monkeypatch, tmp_path):
     assert fallback.primary.model == router.DEFAULT_LOCAL_LLM_MODEL
 
 
+@pytest.mark.parametrize("prefix", ["", "mcp_agy-fast_fast_", "agy-fast_fast:", "agy-fast:fast_",
+                                    "mcp_agy-fast_", "agy-fast:", "agy-fast.", "fast_"])
+def test_fast_tools_list_matches_exact_canonical_inventory(prefix):
+    names = ["apply_edits", "batch_search", "quick_outline", "read_slices", "run_checks"]
+    tools = [{"name": prefix + name} for name in names]
+    inventory = dx_ops._tool_inventory({"result": {"tools": tools}}, dx_ops._FAST_TOOLS, "agy-fast")
+    assert inventory["complete"] and inventory["matched"] == 5
+    assert inventory["names"] == names
+    tools[2] = {"name": prefix + "search"}
+    wrong = dx_ops._tool_inventory({"result": {"tools": tools}}, dx_ops._FAST_TOOLS, "agy-fast")
+    assert not wrong["complete"] and wrong["missing"] == ["quick_outline"]
+
+
 def test_actual_cold_server_and_supplied_host_snapshot_are_separate(tmp_path):
     config = json.loads((ROOT / "plugins/agy-gemini-bridge/mcp_config.json").read_text())
     assert "tools" not in config["mcpServers"]["bridge"]
     snapshot = tmp_path / "cold.json"
     bridge = ["mcp_agy-gemini-bridge_bridge_" + n for n in ("autopilot", "run", "jobs", "usage")]
-    fast = ["mcp_agy-fast_fast_" + n for n in ("read_slices", "batch_search", "search", "apply_edits", "run_checks")]
+    fast = ["mcp_agy-fast_fast_" + n for n in ("read_slices", "batch_search", "quick_outline", "apply_edits", "run_checks")]
     snapshot.write_text(json.dumps({"cold_start": True, "bridge": bridge, "agy-fast": fast}))
     cmd = [str(ROOT / "bin/agy-bridge"), "doctor", "--offline", "--json", "--discovery-snapshot", str(snapshot)]
     res = json.loads(subprocess.check_output(cmd, cwd=ROOT, text=True))
@@ -131,6 +144,7 @@ def test_actual_cold_server_and_supplied_host_snapshot_are_separate(tmp_path):
     assert discovery["data"]["snapshot_agy_fast"]["matched"] == 5
     assert not (tmp_path / ".cache/agy-gemini-bridge/local_llm_health.json").exists()
     for bad in (fast[:-1], fast[:-1] + [fast[0]], fast + ["extra"],
+                fast[:2] + ["mcp_agy-fast_fast_search"] + fast[3:],
                 {"result": {"tools": fast, "nextCursor": "more"}}):
         snapshot.write_text(json.dumps({"cold_start": True, "bridge": bridge, "agy-fast": bad}))
         assert dx_ops._check_mcp_discovery(ROOT, timeout=3, snapshot=snapshot)["status"] == "FAIL"
