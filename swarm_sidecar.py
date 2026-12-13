@@ -441,12 +441,19 @@ def _read_web_breaker_state(b_root: Path, eff_now: float) -> Optional[Mapping[st
 
 
 def _probe_ego_browser_for_sidecar(eff_cfg: Mapping[str, Any]) -> Dict[str, Any]:
-    """Check if macOS ego-browser is the preferred auto channel and executable (no launch)."""
+    """Check if macOS ego-browser is the preferred auto channel and executable (no launch).
+
+    Note: Sidecar launchd/systemd units export AGY_BRIDGE_NO_LAUNCH=1 to prevent
+    cold-launching Google Chrome; exclude that daemon env flag when probing the
+    macOS ego-browser channel while still honoring explicit cfg browser_policy /
+    no_launch / authorization_required / browser_channel settings.
+    """
     pr = _try_mod("pool_router")
     if pr is None or not hasattr(pr, "detect_host_capability_profile"):
         return {"reachable": False, "state": "pool_router_unavailable"}
+    probe_env = {k: v for k, v in os.environ.items() if k != "AGY_BRIDGE_NO_LAUNCH"}
     try:
-        profile = pr.detect_host_capability_profile(cfg=dict(eff_cfg), allow_live_probe=False)
+        profile = pr.detect_host_capability_profile(cfg=dict(eff_cfg), env=probe_env, allow_live_probe=False)
     except Exception:
         return {"reachable": False, "state": "probe_error"}
     if str(profile.get("auto_channel") or "").strip().lower() == "ego-browser":
