@@ -94,14 +94,17 @@ def test_w12_piped_curl_bash_bootstrap_from_local_git_remote(tmp_path):
     branch = subprocess.check_output(["git", "-C", str(REPO_ROOT), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
     repo_url = f"file://{REPO_ROOT}"
     if branch == "HEAD":
-        # Detached HEAD (e.g. GitHub Actions pull_request merge checkout): publish HEAD to a temp bare remote.
-        bare_remote = tmp_path / "local_remote.git"
-        subprocess.run(["git", "init", "--bare", "--quiet", str(bare_remote)], check=True)
-        subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "push", "--quiet", str(bare_remote), "HEAD:refs/heads/ci-bootstrap"],
-            check=True,
-        )
-        repo_url = f"file://{bare_remote}"
+        # Detached/shallow checkout (e.g. GitHub Actions pull_request): materialize a clean non-shallow local remote.
+        seed = tmp_path / "local_remote"
+        seed.mkdir()
+        tar_bytes = subprocess.check_output(["git", "-C", str(REPO_ROOT), "archive", "HEAD"])
+        subprocess.run(["tar", "-xf", "-", "-C", str(seed)], input=tar_bytes, check=True)
+        subprocess.run(["git", "-C", str(seed), "init", "--quiet", "-b", "ci-bootstrap"], check=True)
+        subprocess.run(["git", "-C", str(seed), "config", "user.email", "ci@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(seed), "config", "user.name", "CI"], check=True)
+        subprocess.run(["git", "-C", str(seed), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(seed), "commit", "--quiet", "-m", "ci bootstrap"], check=True)
+        repo_url = f"file://{seed}"
         branch = "ci-bootstrap"
     env = _isolated_env(
         tmp_path,
