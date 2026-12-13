@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Pure-stdlib Multi-Pool Gemini Router for agy-gemini-bridge v3.2.0."""
 from __future__ import annotations
-import _thread, functools as _ft, json, os, re, time
+import _thread, functools as _ft, json, os, re, sys, time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 DEFAULT_LOCAL_LLM_URL, DEFAULT_LOCAL_LLM_MODEL = "http://127.0.0.1:11435/v1/chat/completions", "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M"
+OMLX_CHAT_URL = "http://127.0.0.1:9999/v1/chat/completions"
 DEFAULT_LOCAL_LLM_MAX_CHARS, DEFAULT_LOCAL_SHORT_QA_MAX_CHARS, DEFAULT_LOCAL_HEALTH_TTL_S = 6000, 3500, 180.0
 DEFAULT_GEMINI_URL, DEFAULT_INLINE_PAYLOAD_MAX_BYTES, DEFAULT_REINGEST_MAX_CHARS = "https://gemini.google.com/app", 49152, 6000
 DEFAULT_ACCOUNT_COOLDOWN_S, DEFAULT_AUTH_QUARANTINE_S, DEFAULT_UPLOAD_DEGRADED_S, DEFAULT_TIMEOUT_COOLDOWN_S, DEFAULT_LEASE_TTL_S = 900, 3600, 300, 180, 1800.0
@@ -66,6 +67,7 @@ class RouteTarget:
     account_index: Optional[int]
     timeout_s: int
     inline_max_bytes: int
+    local_llm_url: Optional[str] = None
 
 @dataclass
 class ExecutionPlan:
@@ -199,7 +201,7 @@ def probe_local_llm_with_fallbacks(primary_url=DEFAULT_LOCAL_LLM_URL, *, fallbac
             return True, {**last, "fallback_index": idx, "attempts": atts}
     return False, {**last, "attempts": atts}
 
-def probe_local_llm_cached(llm_url=DEFAULT_LOCAL_LLM_URL, *, ttl_s=DEFAULT_LOCAL_HEALTH_TTL_S, allow_live_probe=True, probe_timeout_s=0.5, cache_dir=None, api_key_env=None, api_key=None, force_probe=False):
+def probe_local_llm_cached(llm_url=DEFAULT_LOCAL_LLM_URL, *, ttl_s=DEFAULT_LOCAL_HEALTH_TTL_S, allow_live_probe=True, probe_timeout_s=0.5, cache_dir=None, api_key_env=None, api_key=None, force_probe=False, write_cache=True):
     cp, now, nu, ttl = _cache_file("AGY_BRIDGE_LOCAL_HEALTH_CACHE", "local_llm_health.json", cache_dir), time.time(), (llm_url or DEFAULT_LOCAL_LLM_URL).strip().rstrip("/"), max(0.0, float(ttl_s))
     if not force_probe and (raw := _read_stat_json(cp)) is not None:
         try:
@@ -214,21 +216,86 @@ def probe_local_llm_cached(llm_url=DEFAULT_LOCAL_LLM_URL, *, ttl_s=DEFAULT_LOCAL
     ok, rsn, models, t0 = False, "unreachable", [], time.time()
     req = urllib.request.Request(_models_url(nu), headers=_bu().build_local_llm_headers(api_key_env, api_key=api_key, content_type_json=False), method="GET")
     try:
-        with (globals().get("_loopback_opener") or _bu()._loopback_opener)().open(req, timeout=float(probe_timeout_s)) as resp:
+        if nu == OMLX_CHAT_URL:
+            # Never follow a redirect from an auto-detected local port.
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *args):
+                    return None
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        else:
+            opener = (globals().get("_loopback_opener") or _bu()._loopback_opener)()
+        with opener.open(req, timeout=float(probe_timeout_s)) as resp:
             ok, rsn = 200 <= (st := int(getattr(resp, "status", 200))) < 300, ("ok" if 200 <= st < 300 else f"http_{st}")
             try:
-                if isinstance(p := json.loads(resp.read().decode("utf-8", errors="replace") or "{}"), dict) and isinstance(p.get("data"), list):
-                    models = [str(it["id"]) for it in p["data"] if isinstance(it, dict) and it.get("id")]
+                body = resp.read(262144) if nu == OMLX_CHAT_URL else resp.read()
+                if isinstance(p := json.loads(body.decode("utf-8", errors="replace") or "{}"), dict) and isinstance(p.get("data"), list):
+                    models = [it["id"].strip() for it in p["data"] if isinstance(it, dict) and isinstance(it.get("id"), str) and it["id"].strip()]
             except ValueError:
                 pass
     except urllib.error.HTTPError as exc:
         rsn = f"http_{exc.code}"
     except Exception as exc:
         rsn = f"probe_error:{type(exc).__name__}"
+    if nu == OMLX_CHAT_URL and ok and not models:
+        ok, rsn = False, "no_openai_models"
     rec = _hrec(nu, ok, rsn, ttl, models)
-    if isinstance(fr := _write_health(cp, rec, t0), dict) and _s(fr, "llm_url").rstrip("/") in (nu, ""):
+    if write_cache and isinstance(fr := _write_health(cp, rec, t0), dict) and _s(fr, "llm_url").rstrip("/") in (nu, ""):
         return bool(fr.get("healthy")), {**fr, "cached": True, "age_s": round(max(0.0, time.time() - _f(fr, "checked_at")), 4), "cache_path": cp}
     return ok, {**rec, "cached": False, "age_s": 0.0, "cache_path": cp}
+
+def detect_host_capability_profile(platform_name=None, *, cfg=None, env=None, port_probe=None,
+                                   models_probe=None, allow_live_probe=True, write_cache=False):
+    """Discover defaults without rewriting guard.json. A listening port alone is not an LLM."""
+    platform = str(platform_name or sys.platform).lower()
+    mac = platform in ("darwin", "macos")
+    c, se = dict(cfg or {}), os.environ if env is None else env
+    defaults = c.get("_host_local_defaults")
+    if mac and isinstance(defaults, dict):
+        for key in ("local_llm_url", "local_llm_model", "local_llm_fallback_urls"):
+            if key in defaults and c.get(key) == defaults[key]:
+                c.pop(key, None)
+    url = str(se.get("AGY_BRIDGE_LLM_URL") or c.get("local_llm_url") or "").strip()
+    model = str(se.get("AGY_BRIDGE_LLM_MODEL") or c.get("local_llm_model") or "").strip()
+    fallbacks = c.get("local_llm_fallback_urls")
+    source = "explicit" if url else "default"
+    if (mac and not url and not c.get("local_llm_api_key_env") and c.get("local_llm_auto", True)
+            and _bu()._env_flag(se, "AGY_BRIDGE_LOCAL_LLM_AUTO") is not False):
+        try:
+            port_open = not allow_live_probe or (port_probe or _bu()._probe_tcp_loopback)(9999)
+            if port_open:
+                if models_probe:
+                    models = models_probe(OMLX_CHAT_URL)
+                else:
+                    ok, info = probe_local_llm_cached(
+                        OMLX_CHAT_URL, allow_live_probe=allow_live_probe, probe_timeout_s=0.2,
+                        ttl_s=c.get("local_llm_health_ttl_s") or DEFAULT_LOCAL_HEALTH_TTL_S,
+                        force_probe=allow_live_probe and not write_cache, write_cache=write_cache)
+                    models = info.get("models") if ok else []
+                # Don't send prompts to an embedding-only service or an unrelated HTTP listener.
+                usable = [m for m in (models or []) if isinstance(m, str) and m.strip()
+                          and not re.search("embed|rerank", m, re.I)] if isinstance(models, (list, tuple)) else []
+                if usable and (not model or model in usable):
+                    url, model, source = OMLX_CHAT_URL, model or usable[0], "omlx"
+                    if fallbacks is None:
+                        fallbacks = [DEFAULT_LOCAL_LLM_URL]
+        except (OSError, ValueError, TypeError):
+            pass
+    no_launch = (_bu()._env_flag(se, "AGY_BRIDGE_NO_LAUNCH") is True or
+                 _bu().normalize_browser_policy(se.get("AGY_BRIDGE_BROWSER_POLICY") or c.get("browser_policy")) == "existing-only"
+                 or c.get("reuse_existing_only") or c.get("no_launch"))
+    browsers = ["browser-harness", "cdp"]
+    if mac and not no_launch:
+        browsers.insert(0, "ego-browser")
+    preferred = se.get("AGY_BRIDGE_BROWSER_CHANNEL") or c.get("browser_channel")
+    if preferred in browsers:
+        browsers.remove(preferred)
+        browsers.insert(0, preferred)
+    return {"platform": platform, "macos_alignment_only": mac,
+            "metrics_scope": "macos_alignment_only" if mac else platform,
+            "preferred_browser": browsers[0], "browser_order": browsers,
+            "local_llm_url": url or DEFAULT_LOCAL_LLM_URL, "local_llm_source": source,
+            "local_llm_model": model or DEFAULT_LOCAL_LLM_MODEL,
+            "local_llm_fallback_urls": _bu()._dedup_strs(fallbacks) if isinstance(fallbacks, (list, tuple)) else []}
 
 def mark_local_llm_unhealthy(llm_url=DEFAULT_LOCAL_LLM_URL, *, reason="error", ttl_s=DEFAULT_LOCAL_HEALTH_TTL_S, cache_dir=None):
     _write_health(_cache_file("AGY_BRIDGE_LOCAL_HEALTH_CACHE", "local_llm_health.json", cache_dir), _hrec((llm_url or DEFAULT_LOCAL_LLM_URL).strip().rstrip("/"), False, str(reason or "error"), max(0.0, float(ttl_s)), []))
@@ -701,8 +768,10 @@ def _tgt(pn, ch, m, t, tn, in_max, ai=None, au=None):
     is_fast_240 = (tn in _HEAVY_TASKS) or (tn in _FAST_WEB_TASK_TYPES) or ("hydrogen" in m_low)
     return RouteTarget(pn, ch, m, t, au, ai, 30 if pn == "local-llm" else (120 if pn == "http-api" else (420 if is_neon_xh else (240 if is_fast_240 else 180))), in_max)
 
-def select_execution_plan(*, prompt, task_type="research", files=None, diff=False, total_attachment_bytes=0, model=None, thinking=None, mode="auto", source="cli", bridge_root=None, cfg=None, allow_live_probe=True):
-    c, fl = cfg or {}, list(files) if files else []
+def select_execution_plan(*, prompt, task_type="research", files=None, diff=False, total_attachment_bytes=0, model=None, thinking=None, mode="auto", source="cli", bridge_root=None, cfg=None, allow_live_probe=True, platform_name=None):
+    c, fl = dict(cfg or {}), list(files) if files else []
+    profile = detect_host_capability_profile(platform_name, cfg=c, allow_live_probe=allow_live_probe, write_cache=True)
+    c.update({k: v for k, v in profile.items() if k.startswith("local_llm_")})
     has_att, ptxt, tn, mn = bool(fl or diff or total_attachment_bytes > 0), prompt or "", (task_type or "research").strip().lower(), (mode or "auto").strip().lower()
     in_max = int(c.get("inline_payload_max_bytes", DEFAULT_INLINE_PAYLOAD_MAX_BYTES) or 0)
     re_max = int(c.get("reingest_max_chars", DEFAULT_REINGEST_MAX_CHARS) or 0)
@@ -720,7 +789,14 @@ def select_execution_plan(*, prompt, task_type="research", files=None, diff=Fals
     ct = (thinking or ("High" if (model and "hydrogen" in model.lower()) else def_t)).strip()
     elig_loc, elig_r = is_local_llm_eligible(ptxt, task_type=tn, files=fl, diff=diff, has_attachments=bool(total_attachment_bytes > 0), total_attachment_bytes=total_attachment_bytes, explicit_model=model, cfg=c)
     fbs, ke = c.get("local_llm_fallback_urls") or [], str(c.get("local_llm_api_key_env") or "").strip() or None
-    loc_ok = probe_local_llm_with_fallbacks(loc_u, fallback_urls=fbs if isinstance(fbs, (list, tuple)) else [], api_key_env=ke, ttl_s=loc_ttl, allow_live_probe=allow_live_probe)[0] if (mn == "local-llm" or elig_loc or bool(c.get("model_cascade_enabled", True))) else False
+    loc_ok, loc_info = probe_local_llm_with_fallbacks(loc_u, fallback_urls=fbs, api_key_env=ke, ttl_s=loc_ttl, allow_live_probe=allow_live_probe) if (mn == "local-llm" or elig_loc or bool(c.get("model_cascade_enabled", True))) else (False, {})
+    if loc_ok and isinstance(loc_info, dict):
+        loc_u = loc_info.get("llm_url") or loc_u
+        if profile["local_llm_source"] == "omlx" and loc_u == DEFAULT_LOCAL_LLM_URL:
+            loc_m = c["local_llm_model"] = DEFAULT_LOCAL_LLM_MODEL
+    w_ch = mn if mn in _WEB_CHS else "auto"
+    if w_ch == "auto" and profile["macos_alignment_only"]:
+        w_ch = profile["preferred_browser"]
     api_ok, api_info = check_http_api_available(c)
     cands = resolve_account_urls(c)
     disk = _read_stat_json(f"{bridge_root}/00_STATE/account_pool_state.json" if os.sep == "/" else os.path.join(str(bridge_root), "00_STATE", "account_pool_state.json")) if bridge_root is not None else None
@@ -736,11 +812,13 @@ def select_execution_plan(*, prompt, task_type="research", files=None, diff=Fals
     elif mn == "http-api" or (mn == "auto" and api_ok and (bool(c.get("prefer_http_api")) or bool(model and model.strip().lower().startswith("gemini-")))):
         prim, rsn = _tgt("http-api", "http-api", api_m, ct, tn, in_max), f"{'explicit_mode' if mn == 'http-api' else 'auto'}_http_api:{source}"
     else:
-        prim, rsn = _tgt("web-gemini", mn if mn in _WEB_CHS else "auto", cm, ct, tn, in_max, p_idx, p_url), (f"explicit_mode_{mn}:{source}" if mn in _WEB_CHS else f"auto_web_gemini:{elig_r}")
+        prim, rsn = _tgt("web-gemini", w_ch, cm, ct, tn, in_max, p_idx, p_url), (f"explicit_mode_{mn}:{source}" if mn in _WEB_CHS else f"auto_web_gemini:{elig_r}")
     casc = build_model_cascade(prim.model, prim.thinking, task_type=tn, has_files_or_diff=has_att, has_attachments=has_att, prompt_chars=len(ptxt), local_healthy=loc_ok, api_available=api_ok, primary_pool=prim.pool, cfg=c)
     fb_list = [_tgt("web-gemini", prim.channel, prim.model, prim.thinking, tn, in_max, ai, au) for ai, au in h_accts[1:]] if (prim.pool == "web-gemini" and len(h_accts) > 1) else []
-    w_ch = mn if mn in _WEB_CHS else "auto"
     fb_list.extend(_tgt("web-gemini", w_ch, cm2, ct2, tn, in_max, p_idx, p_url) if cp2 == "web-gemini" else _tgt(cp2, cp2, cm2, ct2, tn, in_max) for cp2, cm2, ct2 in casc[1:])
+    for target in (prim, *fb_list):
+        if target.pool == "local-llm":
+            target.local_llm_url = loc_u
     return ExecutionPlan(prim, tuple(fb_list), att_mode, re_max, rsn)
 
 def compute_response_cache_key(prompt, *, files_digest="", task_type="research", model_tier="", preset=""):
@@ -859,13 +937,18 @@ def _excerpt_code_for_4b(code_text, max_chars=DEFAULT_LOCAL_DIGEST_MAX_CHARS):
     tail = txt[(tail_start + 1) if tail_start >= 0 else max(0, len(txt) - tail_lim):]
     return f"{head}\n# ... [middle excerpt omitted; {len(txt)} chars total] ...\n{tail}"
 
-def generate_local_4b_digest(rel_path, code_text, *, endpoint="http://127.0.0.1:11435", timeout_s=15.0, model=None, cfg=None):
-    """Generate a Tier-1 structural digest via local :11435 4B using actual code excerpts; circuit-breaks when unhealthy."""
+def generate_local_4b_digest(rel_path, code_text, *, endpoint=None, timeout_s=15.0, model=None, cfg=None):
+    """Generate a Tier-1 structural digest via the selected local OpenAI-compatible model."""
     if not str(code_text or "").strip():
         return None
-    ep = str(endpoint or "http://127.0.0.1:11435").strip().rstrip("/") or "http://127.0.0.1:11435"
+    c = dict(cfg or {})
+    if not endpoint:
+        profile = detect_host_capability_profile(cfg=c, write_cache=True)
+        endpoint = profile["local_llm_url"]
+        if profile["local_llm_source"] == "omlx":
+            c["local_llm_model"] = profile["local_llm_model"]
+    ep = str(endpoint).strip().rstrip("/") or "http://127.0.0.1:11435"
     chat_url = ep if ep.endswith("/v1/chat/completions") else (f"{ep}/chat/completions" if ep.endswith("/v1") else f"{ep}/v1/chat/completions")
-    c = cfg if isinstance(cfg, dict) else {}
     ttl = float(c.get("local_llm_health_ttl_s", DEFAULT_LOCAL_HEALTH_TTL_S) or DEFAULT_LOCAL_HEALTH_TTL_S)
     ok, info = probe_local_llm_cached(chat_url, ttl_s=ttl, allow_live_probe=True, probe_timeout_s=0.5)
     if not ok:
@@ -1075,7 +1158,7 @@ def backfill_digest_sha_index(root=None, *, max_files: int = 1000) -> int:
             continue
     return written
 
-def update_swarm_digest_index(root_cid, rel_paths, digest_rel_path, root=None, file_hashes=None):
+def update_swarm_digest_index(root_cid, rel_paths, digest_rel_path, root=None, file_hashes=None, meta=None):
     base, r_hash = (Path(root) if root is not None else _bu().resolve_bridge_root(None)), _sha(str(root_cid or "default"))[:16]
     idx_dir, paths = base / "00_STATE" / "swarm_digests", ([rel_paths] if isinstance(rel_paths, str) else [str(p) for p in (rel_paths or ()) if str(p).strip()])
     fhashes = {str(k).strip(): str(v).strip().lower() for k, v in file_hashes.items()} if isinstance(file_hashes, dict) else {}
@@ -1095,6 +1178,10 @@ def update_swarm_digest_index(root_cid, rel_paths, digest_rel_path, root=None, f
             ent = {"digest_rel_path": drp, "updated_at": now}
             if sha:
                 ent["file_sha256"] = sha
+                if isinstance(meta, dict) and _extract_digest_sha_entry(meta)[0] == sha:
+                    for field in ("task_id", "trace_id", "attempt_id", "file_hash", "artifact_content_sha256", "read_range"):
+                        if meta.get(field):
+                            ent[field] = meta[field]
             elif isinstance(prev_ent.get("file_sha256"), str) and prev_ent.get("digest_rel_path") == drp:
                 ent["file_sha256"] = prev_ent["file_sha256"]
             files[rp] = ent

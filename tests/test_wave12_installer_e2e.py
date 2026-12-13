@@ -56,7 +56,8 @@ def test_w12_install_sh_dry_run_install_idempotent_and_uninstall(tmp_path):
 
     gcfg = json.loads((fake_home / ".config" / "agy-gemini-bridge" / "guard.json").read_text(encoding="utf-8"))
     assert gcfg["mode"] == "hybrid"
-    assert gcfg["zero_step_read_guard"] is True
+    assert gcfg["zero_step_read_guard"] is False
+    assert gcfg["wave10_holdout_pct"] == 0
     assert gcfg["sync_max_wait_s"] == 45.0
     assert gcfg["output_discipline_guard"] is True
 

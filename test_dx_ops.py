@@ -253,7 +253,7 @@ class DxOpsTestCase(unittest.TestCase):
         self.assertEqual(net_sorry["status"], "FAIL")
         self.assertTrue(net_sorry["data"]["captcha_detected"])
         self.assertIn("/sorry/index", net_sorry["remediation"])
-        self.assertIn("Switch proxy", net_sorry["remediation"])
+        self.assertIn("Stop automation", net_sorry["remediation"])
         self.assertFalse(rep_sorry["ok"])
 
     def test_doctor_live_http_429_flagged(self) -> None:
@@ -277,7 +277,7 @@ class DxOpsTestCase(unittest.TestCase):
         self.assertEqual(net["status"], "FAIL")
         self.assertTrue(net["data"]["rate_limited"])
         self.assertEqual(net["data"]["http_status"], 429)
-        self.assertIn("Switch proxy", net["remediation"])
+        self.assertIn("Wait before retrying", net["remediation"])
 
     def test_doctor_proxy_credential_redaction(self) -> None:
         secret_https = "http://alice_user:s3cr3tPassw0rd!@proxy.example.internal:8443"
@@ -559,7 +559,7 @@ class DxOpsTestCase(unittest.TestCase):
             encoding="utf-8",
         )
         (scripts_dir / "mcp_server.py").write_text(
-            "TOOL_DEFINITIONS = [{'name': 'run'}]\n",
+            "TOOL_DEFINITIONS = [{'name': n} for n in ('autopilot','run','jobs','usage')]\n",
             encoding="utf-8",
         )
 

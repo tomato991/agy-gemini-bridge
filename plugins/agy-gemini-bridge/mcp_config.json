@@ -8,20 +8,6 @@
       ],
       "env": {
         "AGY_BRIDGE_REPO_ROOT": "${PLUGIN_ROOT}/../.."
-      },
-      "tools": {
-        "autopilot": {
-          "eager": true
-        },
-        "run": {
-          "eager": true
-        },
-        "jobs": {
-          "eager": true
-        },
-        "usage": {
-          "eager": true
-        }
       }
     }
   }

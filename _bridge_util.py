@@ -259,6 +259,15 @@ def load_guard_config_normalized(path: Optional[PathLike] = None, *, env: Option
     cfg["reingest_mode"] = rm if rm in ("structured_digest", "truncate", "full") else "structured_digest"
     for ek, ck in (("AGY_BRIDGE_LLM_URL", "local_llm_url"), ("AGY_BRIDGE_LLM_MODEL", "local_llm_model")):
         cfg[ck] = str(se.get(ek) or cfg.get(ck) or _GUARD_DEFAULTS[ck]).strip()
+    if sys.platform == "darwin" and not (se.get("AGY_BRIDGE_LLM_URL") or raw.get("local_llm_url")):
+        # Configuration and guard hooks are cache-only. The router/sidecar owns live discovery.
+        with contextlib.suppress(ImportError):
+            from pool_router import detect_host_capability_profile
+            profile = detect_host_capability_profile(cfg=raw, env=se, allow_live_probe=False)
+            keys = ("local_llm_url", "local_llm_model", "local_llm_fallback_urls")
+            for key in keys:
+                cfg[key] = profile[key]
+            cfg["_host_local_defaults"] = {k: profile[k] for k in keys if raw.get(k) is None}
     cfg["gemini_account_indices"] = list(dict.fromkeys(int(x) for x in (raw.get("gemini_account_indices") or []) if _clamp(x, int, 0, 999) is not None))
     cfg["gemini_account_urls"] = _dedup_strs(raw.get("gemini_account_urls"))
     cfg["api_pool_key_env_fallbacks"] = _dedup_strs(cfg.get("api_pool_key_env_fallbacks")) or list(_GUARD_DEFAULTS["api_pool_key_env_fallbacks"])
