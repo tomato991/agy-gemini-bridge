@@ -502,11 +502,15 @@ def _relay_via_local_llm(task_id: str, prompt_text: str, llm_url: str, llm_model
     from _bridge_util import build_local_llm_headers
     eff = cfg if isinstance(cfg, Mapping) else {}
     ke = str(eff.get("local_llm_api_key_env") or "").strip() or None
-    sec, hdrs = (os.environ.get(ke, "").strip() if ke else ""), build_local_llm_headers(ke, content_type_json=True)
+    base_sec = os.environ.get(ke, "").strip() if ke else ""
     cands = list(dict.fromkeys(u for r in [llm_url, *(eff.get("local_llm_fallback_urls") or () if isinstance(eff.get("local_llm_fallback_urls"), (list, tuple)) else ())] if (u := str(r or "").strip()))) or [DEFAULT_LLM_URL]
     body = json.dumps({"model": llm_model, "messages": [{"role": "system", "content": "You are an engineering and research assistant executing an offloaded AGY bridge task. Be concise, factual, cite exact file paths/symbols from the prompt, and never invent outputs."}, {"role": "user", "content": prompt_text}], "temperature": 0.2, "max_tokens": 2048}).encode("utf-8")
-    scrub, errs, raw = (lambda m: m.replace(sec, "[REDACTED]") if sec else m), [], ""
+    errs, raw = [], ""
     for cu in cands:
+        hdrs = build_local_llm_headers(ke, content_type_json=True, llm_url=cu)
+        auth_h = hdrs.get("Authorization", "")
+        cu_sec = auth_h[7:].strip() if auth_h.startswith("Bearer ") else base_sec
+        scrub = (lambda m, _s=cu_sec: m.replace(_s, "[REDACTED]") if _s else m)
         try:
             with _loopback_opener().open(urllib.request.Request(cu, data=body, headers=hdrs, method="POST"), timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
@@ -1324,7 +1328,7 @@ def _finalize_channel_result(*, res_md: str, meta: Optional[Mapping[str, Any]], 
     mismatch and out_meta.update({"model_mismatch": True, "reported_model_raw": raw_ui})
     return res_md, out_meta, used_m, channel, ("inline_fallback" if inline_fallback_note else "")
 
-_local_llm_probe_ok = lambda eff_u, cfg: pr.probe_local_llm_cached(eff_u, ttl_s=float(cfg.get("local_llm_health_ttl_s") or 30.0))[0] if (_is_local_llm_reachable.__module__ == __name__ and (pr := _mod("pool_router")) and hasattr(pr, "probe_local_llm_cached")) else _is_local_llm_reachable(eff_u)
+_local_llm_probe_ok = lambda eff_u, cfg: pr.probe_local_llm_cached(eff_u, ttl_s=float(cfg.get("local_llm_health_ttl_s") or 30.0), api_key_env=(str(cfg.get("local_llm_api_key_env") or "").strip() or None))[0] if (_is_local_llm_reachable.__module__ == __name__ and (pr := _mod("pool_router")) and hasattr(pr, "probe_local_llm_cached")) else _is_local_llm_reachable(eff_u)
 
 _CHANNEL_ADAPTERS = {
     "local-llm": lambda **k: (_relay_via_local_llm(task_id=k["task_id"], prompt_text=k["task_text"], llm_url=k["llm_url"], llm_model=k["llm_model"], timeout=k["timeout"], cfg=k["cfg"]), {}),

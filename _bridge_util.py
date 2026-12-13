@@ -579,10 +579,49 @@ def append_jsonl_coalesced(path: PathLike, event: Dict[str, Any], *, coalesce_ke
         with contextlib.suppress(OSError):
             os.close(lfd)
 
-def build_local_llm_headers(api_key_env: Optional[str] = None, *, api_key: Optional[str] = None, content_type_json: bool = True, extra_headers: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+def _is_omlx_loopback_url(llm_url: Optional[str]) -> bool:
+    raw = str(llm_url or "").strip()
+    if not raw:
+        return False
+    import urllib.parse
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return False
+    if (parsed.scheme or "").lower() != "http":
+        return False
+    host = (parsed.hostname or "").strip("[]").lower()
+    return host in ("127.0.0.1", "localhost", "::1") and parsed.port == 9999
+
+def _resolve_omlx_loopback_api_key(llm_url: Optional[str], *, env: Optional[Mapping[str, str]] = None) -> str:
+    """Resolve local loopback oMLX (:9999) Bearer key from OMLX_API_KEY or ~/.omlx/settings.json."""
+    if not _is_omlx_loopback_url(llm_url):
+        return ""
+    se = os.environ if env is None else env
+    env_key = str(se.get("OMLX_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    home_dir = Path(str(se.get("HOME") or Path.home())).expanduser()
+    settings_path = home_dir / ".omlx" / "settings.json"
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        if settings_path.is_file():
+            data = json.loads(settings_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict):
+                auth = data.get("auth")
+                if isinstance(auth, dict):
+                    key = auth.get("api_key")
+                    if isinstance(key, str) and key.strip():
+                        return key.strip()
+    return ""
+
+def build_local_llm_headers(api_key_env: Optional[str] = None, *, api_key: Optional[str] = None, content_type_json: bool = True, extra_headers: Optional[Mapping[str, str]] = None, llm_url: Optional[str] = None, env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     h = {"Content-Type": "application/json"} if content_type_json else {}
     h.update({str(k): str(v) for k, v in (extra_headers or {}).items() if k and v is not None})
-    if sec := (api_key or "").strip() or (os.environ.get(str(api_key_env).strip(), "").strip() if api_key_env and str(api_key_env).strip() else ""):
+    se = os.environ if env is None else env
+    sec = (api_key or "").strip() or (str(se.get(str(api_key_env).strip(), "")).strip() if api_key_env and str(api_key_env).strip() else "")
+    if not sec and llm_url:
+        sec = _resolve_omlx_loopback_api_key(llm_url, env=se)
+    if sec:
         h["Authorization"] = f"Bearer {sec}"
     return h
 

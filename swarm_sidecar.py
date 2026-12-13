@@ -440,6 +440,20 @@ def _read_web_breaker_state(b_root: Path, eff_now: float) -> Optional[Mapping[st
     return read_web_circuit_breaker(b_root, now=eff_now)
 
 
+def _probe_ego_browser_for_sidecar(eff_cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    """Check if macOS ego-browser is the preferred auto channel and executable (no launch)."""
+    pr = _try_mod("pool_router")
+    if pr is None or not hasattr(pr, "detect_host_capability_profile"):
+        return {"reachable": False, "state": "pool_router_unavailable"}
+    try:
+        profile = pr.detect_host_capability_profile(cfg=dict(eff_cfg), allow_live_probe=False)
+    except Exception:
+        return {"reachable": False, "state": "probe_error"}
+    if str(profile.get("auto_channel") or "").strip().lower() == "ego-browser":
+        return {"reachable": True, "state": "ego_browser_ready", "channel": "ego-browser"}
+    return {"reachable": False, "state": "ego_browser_unavailable"}
+
+
 def evaluate_governor(
     bridge_root: Path,
     cfg: Dict[str, Any],
@@ -447,6 +461,7 @@ def evaluate_governor(
     now: Optional[float] = None,
     state: Optional[Mapping[str, Any]] = None,
     chrome_probe: Optional[Mapping[str, Any]] = None,
+    ego_probe: Optional[Mapping[str, Any]] = None,
     slot_summary: Optional[Mapping[str, Any]] = None,
     account_pool: Optional[Mapping[str, Any]] = None,
     local_health: Optional[Tuple[bool, Mapping[str, Any]]] = None,
@@ -535,10 +550,12 @@ def evaluate_governor(
         loc_ok: bool,
         loc_rsn: str,
         web_cb_rsn: str = "",
+        web_ch: str = "",
     ) -> Dict[str, Any]:
         return {
             "web_allowed": bool(web_ok),
             "web_reason": web_rsn,
+            "web_channel": web_ch,
             "web_circuit_reason": web_cb_rsn,
             "local_allowed": bool(loc_ok),
             "local_reason": loc_rsn,
@@ -583,6 +600,9 @@ def evaluate_governor(
                 lh_kw: Dict[str, Any] = {"llm_url": llm_url, "ttl_s": ttl_s, "allow_live_probe": True}
                 if _fn_accepts_kwarg(pr.probe_local_llm_cached, "probe_timeout_s"):
                     lh_kw["probe_timeout_s"] = 0.15
+                api_key_env = str(eff_cfg.get("local_llm_api_key_env") or "").strip() or None
+                if api_key_env and _fn_accepts_kwarg(pr.probe_local_llm_cached, "api_key_env"):
+                    lh_kw["api_key_env"] = api_key_env
                 with contextlib.suppress(Exception):
                     lh = pr.probe_local_llm_cached(**lh_kw)
         if isinstance(lh, tuple) and len(lh) >= 2:
@@ -603,7 +623,8 @@ def evaluate_governor(
     if isinstance(pa, Mapping) and bool(pa.get("split_brain", False)):
         return _result(False, "proxy_split_brain", local_allowed, local_reason)
 
-    # Independent Web Gemini fail-closed check.
+    # Independent Web Gemini fail-closed check (Chrome CDP first, then macOS ego-browser fallback).
+    web_channel = "auto"
     c_probe = chrome_probe
     if c_probe is None:
         try:
@@ -611,8 +632,14 @@ def evaluate_governor(
         except Exception:
             c_probe = {"reachable": False, "state": "probe_error"}
     if not isinstance(c_probe, Mapping) or not bool(c_probe.get("reachable", False)):
-        c_state = str(c_probe.get("state") or "unreachable") if isinstance(c_probe, Mapping) else "unreachable"
-        return _result(False, f"chrome_{c_state}", local_allowed, local_reason)
+        e_probe = ego_probe
+        if e_probe is None and chrome_probe is None and sys.platform == "darwin":
+            e_probe = _probe_ego_browser_for_sidecar(eff_cfg)
+        if isinstance(e_probe, Mapping) and bool(e_probe.get("reachable", False)):
+            web_channel = str(e_probe.get("channel") or "ego-browser")
+        else:
+            c_state = str(c_probe.get("state") or "unreachable") if isinstance(c_probe, Mapping) else "unreachable"
+            return _result(False, f"chrome_{c_state}", local_allowed, local_reason)
 
     if legacy_held:
         return _result(False, "legacy_lock_held", local_allowed, local_reason)
@@ -636,7 +663,7 @@ def evaluate_governor(
     if int(acct_pool.get("healthy_accounts") or 0) <= 0:
         return _result(False, "no_healthy_accounts", local_allowed, local_reason)
 
-    return _result(True, "ok", local_allowed, local_reason)
+    return _result(True, "ok", local_allowed, local_reason, web_ch=web_channel)
 
 
 def _prune_archive_dir(adir: Path, max_entries: int = ARCHIVE_MAX_ENTRIES, *, ext: str = ".meta.json") -> None:
@@ -2411,6 +2438,7 @@ def _dispatch_sidecar_job(
     cfg: Mapping[str, Any],
     *,
     use_local: bool,
+    web_channel: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Dispatch a single sidecar job with strict Zero Cold-Storm invariants."""
     os.environ.pop("AGY_BRIDGE_COLD", None)
@@ -2436,12 +2464,13 @@ def _dispatch_sidecar_job(
     else:
         source, task_type = "swarm_sidecar_digest", "digest"
 
+    use_ego = (not use_local) and str(web_channel or "").strip().lower() == "ego-browser"
     if use_local:
         mode = "local-llm"
         model = str(cfg.get("local_llm_model") or "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M")
         thinking = "Low"
     else:
-        mode = "auto"
+        mode = "ego-browser" if use_ego else "auto"
         model = "4 Hydrogen"
         thinking = "High"
 
@@ -2464,8 +2493,8 @@ def _dispatch_sidecar_job(
         "diff": bool(item.get("pass_diff", False)),
         "source": source,
         "bridge_root": str(b_root),
-        "reuse_existing": True,
-        "no_launch": True,
+        "reuse_existing": not use_ego,
+        "no_launch": not use_ego,
         "compact": True,
         "caller_kind": "swarm_sidecar",
     }
@@ -2773,7 +2802,7 @@ def _run_once_unlocked(
                 "dry_run": True,
                 "priority": _format_prio_tag(item.get("priority")),
                 "kind": item.get("kind"),
-                "mode": "local-llm" if use_local else "auto",
+                "mode": "local-llm" if use_local else ("ego-browser" if str(gov.get("web_channel") or "") == "ego-browser" else "auto"),
                 "model": str(eff_cfg.get("local_llm_model") or "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M") if use_local else "4 Hydrogen",
                 "thinking": "Low" if use_local else "High",
                 "source": (
@@ -2806,7 +2835,7 @@ def _run_once_unlocked(
                     skipped_reason = skipped_reason or "web_tunnel_probe_failed"
                     continue
 
-        res = _dispatch_sidecar_job(b_root, item, eff_cfg, use_local=use_local)
+        res = _dispatch_sidecar_job(b_root, item, eff_cfg, use_local=use_local, web_channel=str(gov.get("web_channel") or ""))
         if isinstance(res, Mapping) and res.get("dispatched"):
             dropped_indices.add(idx)
             jid = str(res.get("job_id") or "")

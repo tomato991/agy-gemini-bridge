@@ -214,7 +214,7 @@ def probe_local_llm_cached(llm_url=DEFAULT_LOCAL_LLM_URL, *, ttl_s=DEFAULT_LOCAL
         return False, {"healthy": False, "cached": False, "llm_url": nu, "reason": "cache_stale_live_probe_disabled", "cache_path": cp}
     import urllib.error, urllib.request
     ok, rsn, models, t0 = False, "unreachable", [], time.time()
-    req = urllib.request.Request(_models_url(nu), headers=_bu().build_local_llm_headers(api_key_env, api_key=api_key, content_type_json=False), method="GET")
+    req = urllib.request.Request(_models_url(nu), headers=_bu().build_local_llm_headers(api_key_env, api_key=api_key, content_type_json=False, llm_url=nu), method="GET")
     try:
         if nu == OMLX_CHAT_URL:
             # Never follow a redirect from an auto-detected local port.
