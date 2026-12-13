@@ -7,10 +7,12 @@ import contextlib
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import threading
 import time
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -86,6 +88,7 @@ _MEM_TX_DIR_CACHE: Dict[
     ],
 ] = {}
 _MEM_TX_PARSED: Dict[Tuple[str, str], Dict[str, Any]] = {}
+_MidWindow = Tuple[str, Optional[float], Optional[float], int]
 _MEM_SETTLED_AGG_CACHE: Dict[
     Tuple[Any, ...],
     Tuple[
@@ -102,6 +105,7 @@ _MEM_SETTLED_AGG_CACHE: Dict[
         Dict[str, str],
         int,
         int,
+        List[_MidWindow],
     ],
 ] = {}
 _MEM_TL_CACHE: Dict[str, Tuple[Tuple[Any, ...], List[Tuple[float, str]], List[float], str]] = {}
@@ -1165,9 +1169,11 @@ def _summarize_transcript_window_ext(
         Dict[str, str],
         int,
         int,
+        List[_MidWindow],
     ]:
         i_steps = i_cold = i_mid = i_mid_in = i_cr = i_unc = i_out = 0
         i_nb_ttl_steps = i_nb_ttl_toks = 0
+        i_mid_windows: List[_MidWindow] = []
         i_mb: Dict[str, List[int]] = {}
         i_sess_steps: Dict[str, Tuple[List[float], List[int], List[int]]] = {}
         i_heavy_jumps: List[Tuple[str, float, int]] = []
@@ -1285,6 +1291,8 @@ def _summarize_transcript_window_ext(
                 elif zf == 2:
                     i_mid += 1
                     i_mid_in += inp
+                    previous = ev_seq[ev_idx - 1][0] if ev_idx else None
+                    i_mid_windows.append((sess_id, previous, ep, int(inp)))
                 mb = i_mb.get(model)
                 if mb is None:
                     i_mb[model] = [inp, cr, out]
@@ -1331,7 +1339,7 @@ def _summarize_transcript_window_ext(
                 i_sess_canon.setdefault(sh_full[:16], sess_id)
                 i_sess_canon.setdefault(sh_full, sess_id)
 
-        return i_steps, i_cold, i_mid, i_mid_in, i_cr, i_unc, i_out, i_mb, i_sess_steps, i_heavy_jumps, i_sess_canon, i_nb_ttl_steps, i_nb_ttl_toks
+        return i_steps, i_cold, i_mid, i_mid_in, i_cr, i_unc, i_out, i_mb, i_sess_steps, i_heavy_jumps, i_sess_canon, i_nb_ttl_steps, i_nb_ttl_toks, i_mid_windows
 
     s_agg_key = (str(brain_dir), since_ts, until_ts, tl_hash, settled_tag)
     with _CACHE_LOCK:
@@ -1401,6 +1409,7 @@ def _summarize_transcript_window_ext(
     tx_ext = {
         "session_steps": session_steps,
         "session_canonical": session_canonical,
+        "mid_zero_windows": s_agg[13] + r_agg[13],
         "heavy_jumps": heavy_jumps,
         "mid_zero_input_tokens": mid_zero_input,
         "uncached_input_tokens": uncached_input,
@@ -3169,6 +3178,259 @@ def _fmt_pct_or_na(val: Any) -> str:
     return f"{float(val):.2f}%" if val is not None else "N/A"
 
 
+def _wave15a_rows(events, aliases=None):
+    """Resolve explicit IDs before matching hash-only rows; never join by workspace alone."""
+    if not isinstance(events, (list, tuple)):
+        events = list(events)
+    sessions = dict(aliases or {})
+    for ev in events:
+        sid = str(ev.get("agy_session_id") or "")
+        if sid:
+            for alias in _sess_aliases(sid) | {str(ev.get("session_hash") or "")}:
+                if alias and sessions.setdefault(alias, sid) != sid:
+                    sessions[alias] = ""  # ambiguous alias, never use it as a join key
+    seen = set()
+    for ev in events:
+        if ev.get("synthetic"):
+            continue
+        name = str(ev.get("event") or ev.get("event_type") or "").lower()
+        if ev.get("event_id"):
+            key = (name, str(ev["event_id"]))
+            if key in seen:
+                continue
+            seen.add(key)
+        sid = str(ev.get("agy_session_id") or ev.get("session_hash") or ev.get("root_session_hash") or "")
+        epoch = ev.get("ts_epoch")
+        if type(epoch) not in (int, float) or not math.isfinite(epoch):
+            epoch = analytics._ev_ep(ev)
+        yield {
+            **ev, "event": name, "_sid": sessions.get(sid, sid), "_ts": epoch,
+            # CLI artifact_content_sha256 is the digest, not the source.
+            "_sha": str(ev.get("file_sha256") or ev.get("artifact_content_sha256") or ev.get("file_sha") or ""),
+        }
+
+
+def _wide_reread(ev):
+    if ev.get("planned") is True or ev.get("planned_reread") is True or ev.get("intent") in ("edit", "write"):
+        return False
+    if ev["event"] not in ("read_observed", "zero_step_read_reread", "worker_cli_canary_reread"):
+        return False
+    if ev.get("is_wide") is False or ev.get("status", "ok") not in ("ok", "done", "success", "complete"):
+        return False
+    if ev["event"] == "read_observed" and _safe_int(ev.get("raw_bytes")) <= 0:
+        return False
+    if ev.get("is_wide") is True:
+        return True
+    span = _read_span(ev.get("read_range"))
+    if isinstance(span, tuple):
+        return span[1] - span[0] > 150 or (span[0] == 1 and span[1] - 1 == _safe_int(ev.get("total_lines")))
+    return span == "full" or (not span and ev["event"] != "read_observed")
+
+
+def wave15a_canary_gate(events):
+    """Windowed guard telemetry. One Bernoulli trial per *served task*, not per retry or file."""
+    rows = list(_wave15a_rows(events))
+    tasks, versions, edits = set(), defaultdict(list), {}
+    estimates, reviews = {}, {}
+    violations = truncations = unlinked = 0
+    for ev in rows:
+        name, tid = ev["event"], str(ev.get("task_id") or "")
+        violations += int(name == "scope_violation" or ev.get("scope_violation") is True)
+        truncations += int(name == "false_truncation" or ev.get("false_truncation") is True)
+        if name == "worker_cli_canary_evaluation" and tid:
+            a, b = ev.get("edit_accepted_before"), ev.get("edit_accepted_after")
+            if isinstance(a, bool) and isinstance(b, bool):
+                edits[tid] = int(b) - int(a)
+            x, y = ev.get("read_input_tokens_before"), ev.get("read_input_tokens_after")
+            if type(x) is int and type(y) is int and min(x, y) >= 0:
+                reviews[tid] = (x, y)
+        if name != "worker_cli_canary_served" or ev.get("consumed_by_agy") is False:
+            continue
+        if ev.get("status", "ok") not in ("ok", "success", "served", "done"):
+            continue
+        if not (tid and ev["_sid"] and ev["_sha"] and ev.get("permission_scope") and ev["_ts"] is not None):
+            unlinked += 1
+            continue
+        tasks.add(tid)
+        versions[ev["_sid"], ev["_sha"]].append(ev)
+        x, y = _safe_int(ev.get("raw_input_tokens_est")), _safe_int(ev.get("condensed_result_tokens_est"))
+        if x > 0 and y > 0:
+            # Collapse identical CLI replays, not multiple files within one task.
+            key = (tid, ev["_sha"], str(ev.get("file_hash")), _read_span(ev.get("read_range")))
+            estimates[key] = (x, y)
+
+    # Since Wave 15.0 native read_observed is the primary source; requiring an
+    # overlay-specific event here would guarantee a spurious zero reread rate.
+    rereads, affected = set(), set()
+    for ev in rows:
+        if not _wide_reread(ev) or ev["_ts"] is None:
+            continue
+        candidates = [e for e in versions.get((ev["_sid"], ev["_sha"]), ())
+                      if e["_ts"] <= ev["_ts"] and not any(
+                          ev.get(k) and e.get(k) and ev[k] != e[k]
+                          for k in ("task_id", "trace_id", "file_hash", "permission_scope"))]
+        if not candidates:
+            continue
+        chosen = max(candidates, key=lambda row: (row["_ts"], row["task_id"]))
+        tid = chosen["task_id"]
+        rereads.add((tid, ev.get("event_id") or (ev["_ts"], ev["_sha"], _read_span(ev.get("read_range")))))
+        affected.add(tid)
+
+    n, k = len(tasks), len(affected)
+    upper = None
+    if n:
+        p, z = k / n, 1.959963984540054
+        upper = 100 * (p + z*z/(2*n) + z*math.sqrt((p*(1-p) + z*z/(4*n))/n)) / (1 + z*z/n)
+    if violations or truncations or (n >= 100 and (len(rereads) > 12 or upper >= 20.0)):
+        status = "ROLLBACK_REQUIRED"
+    else:
+        status = "PASS" if n >= 100 and not unlinked else "COLLECTING"
+
+    # Report paired observed totals where available. A digest-size proxy does
+    # not include rereads, is not a causal saving and never enters S_in.
+    pairs = {t: reviews[t] for t in tasks & reviews.keys()}
+    source = "paired_evaluation" if pairs else "initial_delivery_estimate_only"
+    if not pairs:
+        for (t, *_), (x, y) in estimates.items():
+            a, b = pairs.get(t, (0, 0))
+            pairs[t] = (x + a, y + b)
+    delta = [edits[t] for t in tasks & edits.keys()]
+    return {
+        "status": status, "independent_exploration_tasks": n, "unlinked_deliveries": unlinked,
+        "unplanned_same_version_wide_rereads": len(rereads), "tasks_with_wide_rereads": k,
+        "reread_rate_pct": round(100*k/n, 4) if n else None,
+        "wilson_95_upper_pct": round(upper, 6) if n else None,
+        "false_truncations": truncations, "scope_violations": violations,
+        "read_input_source": source if pairs else None, "read_input_pairs": len(pairs),
+        "avg_read_input_per_task_before": sum(x for x, _ in pairs.values()) / len(pairs) if pairs else None,
+        "avg_read_input_per_task_after": sum(y for _, y in pairs.values()) / len(pairs) if pairs else None,
+        "edit_acceptance_delta_pp": 100 * sum(delta) / len(delta) if delta else None,
+        "edit_acceptance_pairs": len(delta),
+    }
+
+
+_MZ_ORDER = ("expired_redo", "completed_unconsumed", "queue_wait", "generation_incomplete", "human_idle")
+
+
+def _mid_stage(ev):
+    name, status = ev["event"], str(ev.get("status") or "").lower()
+    if name in ("digest_expired", "digest_redo", "expired_redo", "zero_step_read_reread") or status in ("expired", "redo"):
+        return "expired_redo" if ev["_sha"] or ev.get("file_hash") or ev.get("digest_key") else None
+    if name in ("consume", "bridge_result_consumed", "swarm_digest_inlined", "worker_cli_canary_served"):
+        return "consumed" if ev.get("consumed_by_agy") is not False else None
+    if status in ("failed", "error", "timeout", "timed_out", "cancelled") or name == "worker_cli_canary_failed":
+        return "failed"
+    if status in ("queued", "queue_wait", "waiting_slot", "waiting_for_slot") or name in (
+            "bridge_queued", "worker_cli_canary_queued", "sidecar_queued", "queue_wait"):
+        return "queue_wait"
+    if status in ("running", "in_progress", "generating", "start") or name in (
+            "bridge_started", "worker_cli_canary_started", "sidecar_started", "generation_incomplete"):
+        return "generation_incomplete"
+    if ev.get("consumed_by_agy") is True:
+        return "consumed"
+    if name in ("collect", "bridge_collected", "worker_cli_canary_completed", "sidecar_completed",
+                "completed_unconsumed", "bridge_completed", "submit", "relay", "swarm_sidecar") or (
+            name == "bridge_run" and status in ("ok", "done", "complete")):
+        return "completed_unconsumed"
+    return None
+
+
+def _mid_zero_buckets(windows, events, *, aliases=None, snapshot=None):
+    """Attribute each (previous step, current step] exactly once, never across sessions."""
+    counts = {name: {"steps": 0, "tokens": 0} for name in _MZ_ORDER}
+    incomplete = counts["generation_incomplete"]
+    incomplete.update(unresolved_steps=0, unresolved_tokens=0)
+    total_s, total_t = len(windows), sum(w[3] for w in windows)
+    if snapshot and (snapshot.get("mid_zero_steps", total_s) != total_s
+                     or snapshot.get("mid_zero_input_tokens", total_t) != total_t):
+        # An aggregate JSON snapshot may describe a different window. Do not
+        # prorate or invent matching per-step evidence.
+        windows = []
+        total_s = _safe_int(snapshot.get("mid_zero_steps"))
+        total_t = _safe_int(snapshot.get("mid_zero_input_tokens"))
+        incomplete.update(steps=total_s, tokens=total_t, unresolved_steps=total_s, unresolved_tokens=total_t)
+
+    spans, timelines = defaultdict(list), defaultdict(list)
+    served_at = {}
+    for ev in sorted(_wave15a_rows(events, aliases), key=lambda e: e["_ts"] or 0):
+        sid, ep = ev["_sid"], ev["_ts"]
+        if not sid or ep is None:
+            continue
+        if ev["event"] in ("worker_cli_canary_served", "worker_cli_canary_queued"):
+            # A new demand for the same served scope/version/range is a redo.
+            # Retrying a still-pending request or changing a range is not.
+            identity = (sid, str(ev.get("permission_scope")), str(ev.get("file_hash")),
+                        ev["_sha"], _read_span(ev.get("read_range")))
+            if ev["_sha"] and ev.get("permission_scope") and ev.get("file_hash"):
+                if ev["event"] == "worker_cli_canary_served":
+                    served_at[identity] = ep
+                elif served_at.get(identity, math.inf) < ep:
+                    spans[sid, "expired_redo"].append((ep, ep))
+                    del served_at[identity]
+        wait = _safe_int(ev.get("queue_wait_ms"))
+        if wait > 0:
+            spans[sid, "queue_wait"].append((ep - wait / 1000, ep))
+        stage = _mid_stage(ev)
+        if not stage:
+            continue
+        tid = ev.get("task_id") or ev.get("trace_id")
+        if stage == "expired_redo":
+            spans[sid, stage].append((ep, ep))
+        elif tid:
+            timeline = timelines[sid, str(tid)]
+            consumed_at = _parse_iso_epoch(ev.get("consumed_ts_utc"))
+            if stage == "consumed" and consumed_at is not None and consumed_at > ep:
+                timeline.extend([(ep, "completed_unconsumed"), (consumed_at, "consumed")])
+            else:
+                timeline.append((ep, stage))
+        elif stage != "consumed":
+            # A taskless event can only explain its own gap.
+            point = "generation_incomplete" if stage == "failed" else stage
+            spans[sid, point + "_point"].append((ep, ep))
+
+    order = ("queue_wait", "generation_incomplete", "failed", "completed_unconsumed", "consumed")
+    for (sid, _), rows in timelines.items():
+        rows.sort(key=lambda row: (row[0], order.index(row[1])))
+        for i, (start, stage) in enumerate(rows):
+            if stage == "consumed":
+                continue
+            if stage == "failed":
+                spans[sid, "generation_incomplete"].append((start, start))
+                continue
+            # Completion counts only while still unconsumed. A failure ends
+            # the preceding generation; a later retry starts a new interval.
+            # Bound orphaned evidence to the sidecar queue TTL (1800s);
+            # a lost completion must not color every later step as waiting.
+            stop = rows[i + 1][0] if i + 1 < len(rows) else start + 1800
+            if stop > start:
+                spans[sid, stage].append((start, math.nextafter(stop, -math.inf)))
+
+    evidence = {k: _merge_intervals(v) for k, v in spans.items()}
+    for sid, prev, end, tokens in windows:
+        hit = None
+        if prev is not None and end is not None and end >= prev:
+            for stage in _MZ_ORDER[:-1]:
+                lower = end if stage == "completed_unconsumed" else math.nextafter(prev, math.inf)
+                if ((lower <= end and _has_interval_overlap(evidence.get((sid, stage)), lower, end))
+                        or _has_interval_overlap(evidence.get((sid, stage + "_point")), math.nextafter(prev, math.inf), end)):
+                    hit = stage
+                    break
+            if not hit and end - prev >= 300:
+                hit = "human_idle"
+        if not hit:
+            # Short silent gaps have no cause in the five-state contract.
+            # Reconcile them as explicitly unverified, never as human idle.
+            incomplete["unresolved_steps"] += 1
+            incomplete["unresolved_tokens"] += tokens
+        group = counts[hit or "generation_incomplete"]
+        group["steps"] += 1
+        group["tokens"] += tokens
+    for group in counts.values():
+        group["share_of_mid_zero_pct"] = round(100 * group["tokens"] / total_t, 4) if total_t else 0.0
+        group["share_of_mid_zero_steps_pct"] = round(100 * group["steps"] / total_s, 4) if total_s else 0.0
+    return counts
+
+
 def build_usage_report(
     bridge_root: Path, *, days: int = 14, today_only: bool = False, since_iso: Optional[str] = None, until_iso: Optional[str] = None,
     hours: Optional[float] = None, include_synthetic: bool = False, model_filter: Optional[str] = None, channel_filter: Optional[str] = None,
@@ -3285,12 +3547,17 @@ def build_usage_report(
         # A standalone guard event cannot establish a model/channel/task filter.
         allow_guard_only=not (model_filter or channel_filter or task_type_filter),
     )
+    activity = (off.get("wave15a_refs") or []) + (auto_trig.get("wave15a_refs") or []) + cons_refs + (auto_trig.get("read_refs") or [])
+    canary_gate = wave15a_canary_gate(activity)
+    buckets = _mid_zero_buckets((tx_ext or {}).get("mid_zero_windows", []), activity,
+                                aliases=(tx_ext or {}).get("session_canonical"), snapshot=snap)
+    wave8_metrics["diagnostics"]["mid_zero_buckets"] = buckets
     ledger = {k: v for segment in ("input_saved", "cache_retention")
               for k, v in wave8_metrics[segment].items() if k.startswith(("s_in_", "delta_c_", "clawback_"))}
     w10_brain = Path(brain_dir).expanduser() if brain_dir is not None else (Path(os.path.expanduser("~")) / ".gemini" / "antigravity-cli" / "brain")
     wave10_cpt = compute_wave10_cpt_diagnostics(w10_brain, since_ts=since_ts, until_ts=until_ts, telemetry_dir=t_dir) if (since_ts is not None or brain_dir is not None) else None
     multi_host_savings = _summarize_multi_host_savings(t_dir, since_ts=since_ts, until_ts=until_ts, include_synthetic=bool(include_synthetic))
-    _strip_trig = ("triggers_by_day", "followed_by_day", "trigger_events_ts", "adoption_events_ts", "consumed_refs", "read_refs")
+    _strip_trig = ("triggers_by_day", "followed_by_day", "trigger_events_ts", "adoption_events_ts", "consumed_refs", "read_refs", "wave15a_refs")
     audit = _zero_step_read_audit(auto_trig.get("read_refs") or [])
     audit.update(ledger)
     if wave10_cpt is not None:
@@ -3304,6 +3571,7 @@ def build_usage_report(
         "utilization": utilization,
         "sidecar": sidecar,
         "wave8_metrics": wave8_metrics,
+        "mid_zero_buckets": buckets, "wave15a_canary_gate": canary_gate,
         "realized_savings": ledger, "zero_step_read_audit": audit,
         "wave10_cpt": wave10_cpt,
         "multi_host_savings": multi_host_savings,
@@ -3346,6 +3614,15 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
         f"   Direct Offloaded: 1x {_ft(sav['direct_tokens_saved_est'])}{reuse_sfx} | large-file 1x {_ft(sav.get('large_file_direct_saved_est', 0))} (compression {sav['avg_compression_ratio']}x)",
         f"   Unclosed/Invalid: {bt.get('invalid_or_unclosed_tasks', 0)} tasks  [in: {_ft(bt.get('invalid_or_unclosed_input_est', 0))}, out: {_ft(bt.get('invalid_or_unclosed_output_est', 0))}] | mismatches: {inv.get('telemetry_mismatches', 0)}",
     ]
+    if (buckets := w8_dg.get("mid_zero_buckets")):
+        lines.append("   Mid-zero (steps/tokens/%tokens): " + " | ".join(
+            f"{k}={v['steps']}/{v['tokens']}/{v['share_of_mid_zero_pct']}%" for k, v in buckets.items()))
+        pending = buckets["generation_incomplete"]
+        lines.append(f"   Unresolved within generation_incomplete: {pending['unresolved_steps']} steps, {pending['unresolved_tokens']} tokens")
+    if (gate := report.get("wave15a_canary_gate")):
+        lines.append(f"   Worker canary: {gate['status']} | independent={gate['independent_exploration_tasks']}"
+                     f" | wide rereads={gate['unplanned_same_version_wide_rereads']}"
+                     f" | Wilson upper={_fmt_pct_or_na(gate['wilson_95_upper_pct'])}")
     if isinstance((snap := report.get("official_agy_snapshot")), dict):
         w_lbl = str(snap.get("window_label") or "").strip()
         if not snap.get("window_matched", True):

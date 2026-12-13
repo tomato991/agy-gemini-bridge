@@ -71,7 +71,21 @@ _TASK_STR = ("web_model", "thinking_level", "task_type", "date_local", "pool", "
 # Keep these optional on legacy rows; read_range is structured, never stringified.
 _READ_KEYS = ("trace_id", "attempt_id", "file_hash", "episode_id", "read_range", "raw_bytes", "total_lines", "event_id")
 _READ_EVENTS = frozenset(("zero_step_read_overwritten", "zero_step_read_reread", "read_observed"))
-_READ_CACHE_REV = 1  # v8 buckets predating this projection discarded read correlation.
+_READ_CACHE_REV = 2  # Rebuild old day projections without canary or queue evidence.
+_WAVE15A_EVENTS = frozenset({
+    "worker_cli_canary_served", "worker_cli_canary_queued", "worker_cli_canary_started",
+    "worker_cli_canary_completed", "worker_cli_canary_failed", "worker_cli_canary_evaluation",
+    "scope_violation", "false_truncation", "worker_cli_canary_reread",
+    "bridge_run", "bridge_started", "bridge_collected", "bridge_queued", "bridge_completed",
+    "sidecar_queued", "sidecar_started", "sidecar_completed", "digest_expired", "digest_redo",
+    "queue_wait", "generation_incomplete", "completed_unconsumed", "expired_redo",
+})
+_WAVE15A_KEYS = (
+    "via_worker_cli", "permission_scope", "file_sha256", "is_wide", "synthetic",
+    "planned", "planned_reread", "intent", "false_truncation", "scope_violation",
+    "read_input_tokens_before", "read_input_tokens_after", "edit_accepted_before",
+    "edit_accepted_after", "queue_wait_ms", "latency_s", "consumed_ts_utc",
+)
 _TASK_INT, _TASK_BOOL = ("cascade_hops", "reingest_saved_tokens_est", "local_llm_tokens_est"), ("digest_cache_hit", "coalesced_waiter", "via_uds_cli", "warm_pool")
 _ZERO_BDAY = {"tasks": 0, "bridge_input_tokens_est": 0, "bridge_output_tokens_est": 0, "bridge_total_tokens_est": 0, "direct_tokens_saved_est": 0, "avg_input_per_task": 0.0, "compression_ratio": 0.0, "api_equiv_cost_usd": 0.0, "triggers": 0, "followed": 0}
 _ZERO_BKT = {"n": 0, "leg": 0, "gd_n": 0, "cand": 0, "elig": 0, "inelig": 0, "nm": 0, "ov": 0, "leg_gd": 0, "leg_ov": 0, "sn": 0, "sa": [0, 0, 0, 0, 0], "ts0": "", "ts1": "", "rts1": ""}
@@ -586,6 +600,8 @@ def _summarize_offload_shared(events_path: Path, *, days: int, today_only=False,
         "latency": {"samples": len(lats), "avg_s": tot["avg_latency_s"], "p50_s": _percentile(lats, 50), "p95_s": _percentile(lats, 95), "min_s": round(lats[0], 3) if lats else 0.0, "max_s": round(lats[-1], 3) if lats else 0.0},
     }
     if usage_mode:
+        # Include queued, failed and unconsumed attempts, not just billed successes.
+        res["wave15a_refs"] = [_wave15a_ref(ev) for ev in exec_ev]
         res["realized_candidates"] = [
             {
                 "task_id": t["task_id"], "agy_session_id": t["agy_session_id"], "session_hash": t["session_hash"],
@@ -977,9 +993,11 @@ def _ingest_ev(buckets, sp_map, ev, *, leg, ev_raw, bulk_sa=True, bk_cache=None)
                 sp_c[lk] = [str(x).strip() if x is not None else "" for x in lv]
         sp_map.setdefault(bkey, []).append(sp_c)
         return d_str, syn
-    if ev_raw in _SP_RAW_EVS or u_et in _SP_UETS or did:
+    if ev_raw in _SP_RAW_EVS or u_et in _SP_UETS or u_et in _WAVE15A_EVENTS or did:
         ts_v, keep = g("ts"), _SP_KEEP
         sp = {k: v for k, v in ev.items() if k in keep and v is not None and v != "" and not (k in ("unknown_width", "background_dispatched") and v is False) and not (k == "schema_version" and not leg) and not (k == "ts_utc" and v == ts_v) and not (k == "event_type" and v == raw_ev_o)}
+        if u_et in _WAVE15A_EVENTS:
+            sp.update(_read_metadata(ev))
         if udate and udate != d_str:
             sp["_ud"] = udate
         if leg:
@@ -1316,15 +1334,28 @@ def _evaluate_readiness(pv_dec, pv_br, pv_sa, *, active_pv, pv_dates, soft_nudge
     failed, pf = [k for k, v in checks.items() if not v["passed"]], [k for k, v in prag.items() if not v["passed"]]
     return {"status": "READY_FOR_REVIEW" if (active_pv is not None and not failed) else "INSUFFICIENT_DATA", "human_review_required": True, "auto_enforce_allowed": False, "policy_version": active_pv, "coverage_days": cov_days, "active_days": act_days, "checks": checks, "failed_checks": failed, "advisory_readiness": {"shadow_to_advisory": "READY_FOR_ADVISORY", "advisory_to_enforce": "READY_FOR_PRAGMATIC_ENFORCE" if not pf else "COLLECTING", "checks": prag, "failed_checks": pf}}
 
-_new_aday = lambda: {**dict.fromkeys(("checks", "ov", "stop_unc", "tot", "ev", "hv", "rb", "bg", "br_ok", "br_err"), 0), "sw": [0] * 8, "by_r": {}, "by_a": {}, "st": {}, "co": {}, "td": {}, "te": {}, "tr_ts": [], "ad_ts": [], "consumed_refs": [], "read_refs": []}
+_new_aday = lambda: {**dict.fromkeys(("checks", "ov", "stop_unc", "tot", "ev", "hv", "rb", "bg", "br_ok", "br_err"), 0), "sw": [0] * 8, "by_r": {}, "by_a": {}, "st": {}, "co": {}, "td": {}, "te": {}, "tr_ts": [], "ad_ts": [], "consumed_refs": [], "read_refs": [], "wave15a_refs": []}
 
 def _read_metadata(ev):
-    keys = _READ_KEYS + ("artifact_content_sha256", "status", "consumed_by_agy", "raw_input_tokens_est",
+    keys = _READ_KEYS + _WAVE15A_KEYS + ("artifact_content_sha256", "status", "consumed_by_agy", "raw_input_tokens_est",
                          "condensed_result_tokens_est", "raw_in", "cond_out")
     meta = {k: ev[k] for k in keys if ev.get(k) not in (None, "")}
     if not meta.get("trace_id") and ev.get("offload_id"):
         meta["trace_id"] = ev["offload_id"]
     return meta
+
+
+def _wave15a_ref(ev):
+    # Project timestamps/identifiers, not file names, prompts, responses or notes.
+    return {
+        **_read_metadata(ev),
+        "event": (_s(ev, "event_type") or _s(ev, "event")).lower(),
+        "ts_epoch": _ev_ep(ev),
+        "session_hash": _s(ev, "session_hash") or _s(ev, "session_key") or _s(ev, "root_session_hash"),
+        "task_id": _s(ev, "task_id") or _s(ev, "job_id"),
+        "agy_session_id": _s(ev, "agy_session_id"),
+        "file_sha": _s(ev, "file_sha"),
+    }
 
 
 def _digest_ref(row):
@@ -1379,6 +1410,8 @@ def _fold_auto_sp(d, sp, eff_d, ws=""):
     sess_key = _s(sp, "session_hash") or _s(sp, "session_key") or _s(sp, "conversation_hash") or _s(sp, "workspace_hash") or ws
     ep_k = f"{sess_key}\x1f{sp.get('episode_id') or 1}"
     ep_ts = _ev_ep(sp)
+    if et in _WAVE15A_EVENTS:
+        d["wave15a_refs"].append(_wave15a_ref(sp))
     if et in _READ_EVENTS or et == "bridge_result_consumed":
         if _s(sp, "status", "ok").lower() not in ("ok", "success", "complete", "done"):
             return
@@ -1607,7 +1640,7 @@ def summarize_guard_funnel_auto_triggers(telemetry_dir: Path, *, today_only: boo
         if d.get("tot"): trig_day[eff_d] = trig_day.get(eff_d, 0) + d["tot"]
         for did, ud in (d.get("td") or {}).items(): acc["td"][did] = ud or eff_d
         for ek, ud in (d.get("te") or {}).items(): acc["te"][ek] = ud or eff_d
-        for k in ("tr_ts", "ad_ts", "consumed_refs", "read_refs"):
+        for k in ("tr_ts", "ad_ts", "consumed_refs", "read_refs", "wave15a_refs"):
             if (v_l := d.get(k)): acc[k].extend(v_l)
     followed = set()
     for ep_k, ldid in list(acc["st"].items()) + list(acc["co"].items()):
@@ -1617,7 +1650,7 @@ def summarize_guard_funnel_auto_triggers(telemetry_dir: Path, *, today_only: boo
     dist_ep, foll_n, br_ok, br_err = len(acc["te"]), len(followed), acc["br_ok"], acc["br_err"]
     denom = dist_ep if dist_ep > 0 else acc["tot"]
     err_rate = round(100.0 * br_err / max(1, br_ok + br_err), 2) if (br_ok + br_err) > 0 else 0.0
-    return {"total_guard_checks": acc["checks"], "total_triggers": acc["tot"], "distinct_triggered_episodes": dist_ep, "everyday_triggers": acc["ev"], "heavy_triggers": acc["hv"], "read_budget_triggers": acc["rb"], "background_dispatched_triggers": acc["bg"], "override_local_only_count": acc["ov"], "by_reason": acc["by_r"], "by_action": acc["by_a"], "episodes_started": len(acc["st"]), "episodes_collected": len(acc["co"]), "triggers_followed": foll_n, "conversion_rate_pct": min(100.0, round(100.0 * foll_n / denom, 1) if denom > 0 else 0.0), "stop_uncollected_count": acc["stop_unc"], "triggers_by_day": trig_day, "followed_by_day": foll_day, "swarm_adoption": _swarm_adoption_dict(acc["sw"]), "bridge_runs_completed": br_ok, "bridge_runs_errored": br_err, "bridge_error_rate_pct": err_rate, "trigger_events_ts": acc["tr_ts"], "adoption_events_ts": acc["ad_ts"], "consumed_refs": acc["consumed_refs"], "read_refs": acc["read_refs"]}
+    return {"total_guard_checks": acc["checks"], "total_triggers": acc["tot"], "distinct_triggered_episodes": dist_ep, "everyday_triggers": acc["ev"], "heavy_triggers": acc["hv"], "read_budget_triggers": acc["rb"], "background_dispatched_triggers": acc["bg"], "override_local_only_count": acc["ov"], "by_reason": acc["by_r"], "by_action": acc["by_a"], "episodes_started": len(acc["st"]), "episodes_collected": len(acc["co"]), "triggers_followed": foll_n, "conversion_rate_pct": min(100.0, round(100.0 * foll_n / denom, 1) if denom > 0 else 0.0), "stop_uncollected_count": acc["stop_unc"], "triggers_by_day": trig_day, "followed_by_day": foll_day, "swarm_adoption": _swarm_adoption_dict(acc["sw"]), "bridge_runs_completed": br_ok, "bridge_runs_errored": br_err, "bridge_error_rate_pct": err_rate, "trigger_events_ts": acc["tr_ts"], "adoption_events_ts": acc["ad_ts"], "consumed_refs": acc["consumed_refs"], "read_refs": acc["read_refs"], "wave15a_refs": acc["wave15a_refs"]}
 
 def compute_usage_report(telemetry_dir: Path, *, days: int = 14, include_synthetic: bool = False, include_uncollected: bool = False, workspace_hash: Optional[str] = None) -> Dict[str, Any]:
     """Compute unified trigger-observability and offload usage summary from telemetry_dir or bridge_root."""
