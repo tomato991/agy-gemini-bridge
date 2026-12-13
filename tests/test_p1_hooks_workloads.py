@@ -28,6 +28,7 @@ for _p in (REPO_ROOT, SCRIPTS_DIR):
 
 import _bridge_util  # noqa: E402
 import agy_guard  # noqa: E402
+import pool_router  # noqa: E402
 
 
 class _UdsCaptureServer:
@@ -333,15 +334,15 @@ def test_c1_dirty_hot_file_predigest_limits_cache_and_cooldown(p1_env: Dict[str,
     # Ignored directory dirty file MUST be skipped
     _write_lines(repo / "node_modules" / "pkg.js", 250, prefix="nm")
 
-    # 4 dirty >150L source files: 1 already cached by exact sha256, 3 uncached -> top 3 dispatched
+    # Five dirty files: one scoped hit; dispatch only the largest three remaining misses.
     cached_f = _write_lines(repo / "hot_cached.py", 300, prefix="cached")
     cached_sha = hashlib.sha256(cached_f.read_bytes()).hexdigest()
-    digest_key = hashlib.sha256(
-        json.dumps({"schema_ver": "v1", "files": [["hot_cached.py", cached_sha]]}, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    dp = broot / "04_SNAPSHOTS" / "digests" / f"{digest_key[:16]}.md"
-    dp.parent.mkdir(parents=True, exist_ok=True)
-    dp.write_text("# Cached digest\nSymbols: cached_1..cached_300\n", encoding="utf-8")
+    digest_key = pool_router.compute_digest_key({"hot_cached.py": cached_sha})
+    assert pool_router.write_file_digest(
+        digest_key, "# Cached digest\nSymbols: cached_1..cached_300\n",
+        root=broot, workspace_hash=pool_router.digest_workspace_hash(repo),
+        file_sha256=cached_sha, read_range="full", meta={"rel_path": "hot_cached.py"},
+    )
 
     f_a = _write_lines(repo / "hot_a.py", 180, prefix="alpha")
     f_b = _write_lines(repo / "hot_b.py", 240, prefix="beta")
