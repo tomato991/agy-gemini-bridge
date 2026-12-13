@@ -16,8 +16,10 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from unittest.mock import Mock
 
 import pytest
 
@@ -85,6 +87,15 @@ class _UdsCaptureServer:
             time.sleep(0.01)
         with self._lock:
             return list(self.frames)
+
+
+@contextmanager
+def _capture_uds(rt: Path):
+    # macOS pytest temp paths can exceed sockaddr_un.sun_path. Keep the
+    # actual socket short without moving the epoch file out of this test.
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="w96-") as tmp:
+        with _UdsCaptureServer(Path(tmp) / "capture.sock", rt / "active_epoch.json") as server:
+            yield server
 
 
 class _Mock4BHandler(http.server.BaseHTTPRequestHandler):
@@ -456,7 +467,7 @@ def test_cold_read_skips_web_uds_and_action_prompt_blocks_4b_predispatch(w96_env
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "init")
 
-    with _UdsCaptureServer(rt / "w96.sock", rt / "active_epoch.json") as uds_srv:
+    with _capture_uds(rt) as uds_srv:
         # Part A1: 4B unavailable -> cold >350L read does not dispatch
         r1 = agy_guard.evaluate_hook(
             "agy",
@@ -554,12 +565,52 @@ def test_cold_read_skips_web_uds_and_action_prompt_blocks_4b_predispatch(w96_env
             th.join(timeout=1.0)
 
 
+def _assert_deep_cold_read(repo: Path, home: Path, deep_py: Path) -> None:
+    for path in (deep_py, deep_py.parent / "nonexistent" / "x.py"):
+        assert agy_guard._find_git_root_dir(str(path)) == str(repo.resolve())
+    payload = {
+        "conversationId": "c-deep-read", "cwd": str(home),
+        "toolCall": {"id": "dr-1", "name": "read_file", "args": {"Path": str(deep_py)}},
+    }
+    assert agy_guard.evaluate_hook("agy", "PreToolUse", payload) == {"decision": "allow"}
+    reply = {**payload, "toolResponse": {"output": deep_py.read_text(encoding="utf-8")}}
+    assert agy_guard.evaluate_hook("agy", "PostToolUse", reply) == {}
+
+
+def test_deep_cold_read_never_requests_web_dispatch(w96_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the dispatch boundary even where AF_UNIX binding is unavailable."""
+    repo = w96_env["non_tmp"] / "repo_deep"
+    _init_git_repo(repo)
+    rel = "a/b/c/d/e/f/deep_mod.py"
+    deep_py = repo / rel
+    sha = _write_large_code(deep_py, "deep")
+    frames = Mock(return_value=1)
+    monkeypatch.setattr(agy_guard, "_resolve_hot_mcp_sock", lambda: "/unused.sock")
+    monkeypatch.setattr(agy_guard, "_fire_and_forget_uds_frames", frames)
+    _assert_deep_cold_read(repo, w96_env["home"], deep_py)
+    frames.assert_not_called()
+
+    # Positive control: explicit M2 work reaches the same frame boundary.
+    swarm = {
+        "conversationId": "c-deep-m2", "cwd": str(repo),
+        "toolCall": {"id": "sw-1", "name": "swarm", "args": {
+            "action": "add", "name": "worker-m2", "workspace": "share", "brief": f"Edit {deep_py} carefully",
+        }},
+    }
+    assert agy_guard.evaluate_hook("agy", "PreToolUse", swarm)["decision"] == "allow"
+    frames.assert_called_once()
+    params = frames.call_args.args[0][0]["params"]
+    assert params["source"] == "m2_hook"
+    assert params["files"] == [rel]
+    assert params["file_hashes"] == {rel: sha}
+
+
 def test_blind_audit_4_preexisting_fixes(w96_env: Dict[str, Path]) -> None:
     home, broot, rt, tdir = w96_env["home"], w96_env["bridge_root"], w96_env["rt"], w96_env["telemetry"]
     repo = w96_env["non_tmp"] / "repo_4fixes"
     _init_git_repo(repo)
     deep_py = repo / "a" / "b" / "c" / "d" / "e" / "f" / "deep_mod.py"
-    sha_deep = _write_large_code(deep_py, "deep", fn_count=130)  # >390L, >=6 levels below .git
+    _write_large_code(deep_py, "deep", fn_count=130)  # >390L, >=6 levels below .git
     miss2_py = repo / "a" / "b" / "c" / "d" / "e" / "f" / "miss_two.py"
     _write_large_code(miss2_py, "m2", fn_count=100)  # >300L
     _git(repo, "add", "-A")
@@ -590,19 +641,10 @@ def test_blind_audit_4_preexisting_fixes(w96_env: Dict[str, Path]) -> None:
     out_l2 = agy_guard.evaluate_hook("agy", "PreInvocation", {**conv_l, "lastUserInput": "status"})
     assert out_l2 == {}
 
-    # 2. Deeply nested (>=6 levels below .git) non-dir path & file resolve git root properly
-    assert agy_guard._find_git_root_dir(str(repo / "a" / "b" / "c" / "d" / "e" / "f" / "nonexistent" / "x.py")) == str(repo.resolve())
-    with _UdsCaptureServer(rt / "w96_4f.sock", rt / "active_epoch.json") as uds_srv:
-        r_deep = agy_guard.evaluate_hook(
-            "agy",
-            "PreToolUse",
-            {"conversationId": "c-deep-read", "cwd": str(home), "toolCall": {"id": "dr-1", "name": "read_file", "args": {"Path": str(deep_py)}}},
-        )
-        assert r_deep == {"decision": "allow"}
-        frames_d = uds_srv.wait_for(1, timeout=1.5)
-        assert len(frames_d) == 1
-        assert frames_d[0]["params"]["files"] == ["a/b/c/d/e/f/deep_mod.py"]
-        assert frames_d[0]["params"]["file_hashes"] == {"a/b/c/d/e/f/deep_mod.py": sha_deep}
+    # 2. Resolve a deeply nested file, but never dispatch for a native read.
+    with _capture_uds(rt) as uds_srv:
+        _assert_deep_cold_read(repo, home, deep_py)
+        assert uds_srv.wait_for(1, timeout=0.15) == []
 
         # 3. _build_swarm_m2_footer still dispatches background Web digest when sync 4B takes >1.5s (<=6.0s)
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Mock4BHandler)
@@ -647,9 +689,9 @@ def test_blind_audit_4_preexisting_fixes(w96_env: Dict[str, Path]) -> None:
                 },
             )
             assert r_sw["decision"] == "allow"
-            # Wait for UDS frames: 1 from deep_py above + >=1 from swarm M2 after >1.5s sync 4B
-            frames_m2 = uds_srv.wait_for(2, timeout=1.5)
-            assert any(f["params"].get("source") == "m2_hook" for f in frames_m2)
+            # The only dispatches belong to M2 after >1.5s sync 4B.
+            frames_m2 = uds_srv.wait_for(1, timeout=1.5)
+            assert frames_m2 and all(f["params"].get("source") == "m2_hook" for f in frames_m2)
         finally:
             _Mock4BHandler.delay_s = 0.0
             srv.shutdown()
