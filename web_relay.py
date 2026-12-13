@@ -3672,15 +3672,108 @@ def get_browser_slot_pool_status(bridge_root: Optional[Union[str, Path]] = None,
     nb, nh = len(busy), len(hb)
     return {"max_slots": cfg_k, "busy_slots": nb, "free_slots": 0 if leg else max(0, eff_k - nb), "busy_slot_ids": busy, "legacy_lock_held": leg, "all_busy": leg or nb >= eff_k, "max_heavy_slots": eff_hk, "heavy_busy_slots": nh, "heavy_free_slots": 0 if leg else max(0, eff_hk - nh), "heavy_busy_slot_ids": hb, "heavy_all_busy": leg or nh >= eff_hk, "effective_max_slots": eff_k, "cooldown_remaining_s": round(cd_rem, 3)}
 
+SLOT_PRIORITY_HIGH = 0
+SLOT_PRIORITY_LOW = 1
+_SLOT_TICKET_STALE_S = 600.0
+_SLOT_TICKET_LOCK = threading.Lock()
+_SLOT_TICKET_SEQ = 0
+_SLOT_TICKET_RE = re.compile(r"^([01])_([HL])_(\d{20})_(\d+)_(\d+)\.ticket$")
+_SLOT_LOW_CALLER_KINDS = frozenset({"swarm_sidecar", "sidecar", "background", "batch", "prefetch"})
+
+
+def resolve_slot_priority(priority: Optional[int] = None) -> int:
+    """Resolve 2-level slot queue priority (0=HIGH interactive, 1=LOW background/sidecar)."""
+    if priority is not None:
+        return SLOT_PRIORITY_LOW if int(priority) > 0 else SLOT_PRIORITY_HIGH
+    raw_env = str(os.environ.get("AGY_BRIDGE_SLOT_PRIORITY") or "").strip().lower()
+    if raw_env in ("1", "low", "background", "bg", "sidecar"):
+        return SLOT_PRIORITY_LOW
+    if raw_env in ("0", "high", "foreground", "fg", "interactive"):
+        return SLOT_PRIORITY_HIGH
+    caller = str(os.environ.get("AGY_BRIDGE_CALLER_KIND") or "").strip().lower()
+    if caller in _SLOT_LOW_CALLER_KINDS:
+        return SLOT_PRIORITY_LOW
+    return SLOT_PRIORITY_HIGH
+
+
+def _next_slot_ticket_seq() -> int:
+    global _SLOT_TICKET_SEQ
+    with _SLOT_TICKET_LOCK:
+        _SLOT_TICKET_SEQ += 1
+        return _SLOT_TICKET_SEQ
+
+
+def _slot_queue_dir(sd: Optional[Path], account_index: Optional[int]) -> Optional[Path]:
+    if sd is None:
+        return None
+    return sd / (f"queue_acct{int(account_index)}" if account_index is not None else "queue")
+
+
+def _create_slot_ticket(qdir: Path, priority: int, lane: str) -> Tuple[Path, Tuple[int, int, int, int]]:
+    qdir.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(qdir, 0o700)
+    ts_ns, pid, seq = time.time_ns(), os.getpid(), _next_slot_ticket_seq()
+    p = qdir / f"{int(priority)}_{lane}_{ts_ns:020d}_{pid}_{seq:08d}.ticket"
+    fd = os.open(str(p), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    return p, (int(priority), ts_ns, pid, seq)
+
+
+def _remove_slot_ticket(ticket_path: Optional[Path]) -> None:
+    if ticket_path is not None:
+        with contextlib.suppress(OSError):
+            ticket_path.unlink()
+
+
+def _scan_live_slot_tickets(qdir: Path, now_wall: Optional[float] = None) -> List[Tuple[int, int, int, int, str]]:
+    if not qdir.is_dir():
+        return []
+    now_s, my_pid = (time.time() if now_wall is None else float(now_wall)), os.getpid()
+    live: List[Tuple[int, int, int, int, str]] = []
+    with contextlib.suppress(OSError):
+        for ent in os.scandir(qdir):
+            m = _SLOT_TICKET_RE.match(ent.name)
+            if not m:
+                continue
+            prio, lane, ts_ns, pid, seq = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4)), int(m.group(5))
+            age_s = now_s - (ts_ns / 1_000_000_000.0)
+            if (pid != my_pid and not _pid_alive(pid)) or age_s > _SLOT_TICKET_STALE_S:
+                with contextlib.suppress(OSError):
+                    os.unlink(ent.path)
+                continue
+            live.append((prio, ts_ns, pid, seq, lane))
+    return live
+
+
+def _slot_ticket_eligible(my_key: Tuple[int, int, int, int], my_lane: str, live: Sequence[Tuple[int, int, int, int, str]], *, heavy_free: bool) -> bool:
+    """Deadlock-free 2-level priority FCFS gate: strict lane order + HIGH beats LOW across lanes."""
+    my_prio = my_key[0]
+    for prio, ts_ns, pid, seq, lane in live:
+        other_key = (prio, ts_ns, pid, seq)
+        if lane == my_lane and other_key < my_key:
+            return False
+        if my_prio > SLOT_PRIORITY_HIGH and prio == SLOT_PRIORITY_HIGH:
+            if lane == "L" or (lane == "H" and heavy_free):
+                return False
+    return True
+
+
 @contextlib.contextmanager
-def _browser_harness_slot_pool(bridge_root: Optional[Union[str, Path]] = None, max_slots: Optional[int] = None, wait_timeout: float = 120.0, *, is_heavy: bool = False, max_heavy_slots: Optional[int] = None, pace_seconds: Optional[float] = None, use_circuit_breaker: bool = True, account_index: Optional[int] = None, _lock_path_override: Optional[Path] = None) -> Iterator[Tuple[int, int]]:
+def _browser_harness_slot_pool(bridge_root: Optional[Union[str, Path]] = None, max_slots: Optional[int] = None, wait_timeout: float = 120.0, *, is_heavy: bool = False, max_heavy_slots: Optional[int] = None, pace_seconds: Optional[float] = None, use_circuit_breaker: bool = True, account_index: Optional[int] = None, priority: Optional[int] = None, _lock_path_override: Optional[Path] = None) -> Iterator[Tuple[int, int]]:
     if fcntl is None:
         yield (0, 0)
         return
     cfg_k, res_pace = resolve_max_parallel_tabs(max_slots), resolve_launch_pace_seconds(pace_seconds)
     cfg_hk, legacy_single = resolve_max_heavy_tabs(max_heavy_slots, cfg_k), (_lock_path_override is not None) or (cfg_k == 1) or (os.environ.get("AGY_BRIDGE_LEGACY_SINGLE_TAB") == "1")
+    prio_eff = resolve_slot_priority(priority)
     t0, slot_fd, heavy_fd, deadline = time.monotonic(), None, None, time.monotonic() + max(0.0, float(wait_timeout))
-    chosen_leg, sd = _lock_path_override or _resolve_browser_harness_lock_path(bridge_root), None if legacy_single else _slots_dir(bridge_root)
+    chosen_leg = _lock_path_override or _resolve_browser_harness_lock_path(bridge_root)
+    sd = None if legacy_single else _slots_dir(bridge_root)
+    qdir = _slot_queue_dir(sd if sd is not None else (_slots_dir(bridge_root) if _lock_path_override is None else None), account_index)
+    ticket_path: Optional[Path] = None
+    ticket_key: Optional[Tuple[int, int, int, int]] = None
+    ticket_lane = "L"
     try:
         while True:
             eff_k, cd_s = get_effective_parallel_tabs(bridge_root, cfg_k) if use_circuit_breaker else (cfg_k, 0.0)
@@ -3689,7 +3782,22 @@ def _browser_harness_slot_pool(bridge_root: Optional[Union[str, Path]] = None, m
                     raise WebRelayError(f"Timed out after {float(wait_timeout):.1f}s waiting for circuit breaker cooldown ({cd_s:.1f}s remaining)")
                 time.sleep(min(0.25, cd_s, rem))
                 continue
-            if legacy_single:
+            hk = min(cfg_hk, eff_k)
+            cur_lane = "H" if (not legacy_single and bool(is_heavy) and hk < eff_k) else "L"
+            if qdir is not None and ticket_path is None and qdir.is_dir():
+                existing_q = _scan_live_slot_tickets(qdir)
+                if existing_q:
+                    ticket_lane = cur_lane
+                    ticket_path, ticket_key = _create_slot_ticket(qdir, prio_eff, ticket_lane)
+            can_try = True
+            if qdir is not None and ticket_path is not None and ticket_key is not None:
+                live_q = _scan_live_slot_tickets(qdir)
+                need_hf = (prio_eff > SLOT_PRIORITY_HIGH) and any(p == SLOT_PRIORITY_HIGH and ln == "H" for p, _, _, _, ln in live_q)
+                heavy_free = (not legacy_single and sd is not None and any(not _is_flock_held(sd / _slot_lock_name(h, account_index, "heavy")) for h in range(hk))) if need_hf else False
+                can_try = _slot_ticket_eligible(ticket_key, ticket_lane, live_q, heavy_free=heavy_free)
+            if not can_try:
+                err_to = f"Timed out after {float(wait_timeout):.1f}s waiting in fair slot queue (priority={prio_eff}, lane={ticket_lane})"
+            elif legacy_single:
                 try:
                     slot_fd = _open_flock(chosen_leg, nonblock=True)
                 except OSError:
@@ -3702,7 +3810,7 @@ def _browser_harness_slot_pool(bridge_root: Optional[Union[str, Path]] = None, m
                     break
                 err_to = f"Timed out after {float(wait_timeout):.1f}s waiting for browser-harness concurrency lock ({chosen_leg}); another relay is currently using Chrome. Wait for the active relay to finish or retry shortly."
             else:
-                hk, miss = min(cfg_hk, eff_k), None
+                miss = None
                 if bool(is_heavy) and hk < eff_k and (heavy_fd := next((c for h in range(hk) if (c := _open_flock(sd / _slot_lock_name(h, account_index, "heavy"), nonblock=True)) is not None), None)) is None:
                     miss = "heavy"
                 else:
@@ -3715,13 +3823,19 @@ def _browser_harness_slot_pool(bridge_root: Optional[Union[str, Path]] = None, m
                     _release_fd_lock(heavy_fd)
                     heavy_fd, miss = None, "slot"
                 err_to = f"Timed out after {float(wait_timeout):.1f}s waiting for heavy browser-harness slot pool: all {hk} heavy slots are busy (eff_k={eff_k}, {sd}); wait for an active heavy relay to finish or retry shortly." if miss == "heavy" else f"Timed out after {float(wait_timeout):.1f}s waiting for browser-harness slot pool: all {eff_k} parallel slots are busy ({sd}); wait for an active relay to finish or retry shortly."
+            if qdir is not None and ticket_path is None:
+                ticket_lane = cur_lane
+                ticket_path, ticket_key = _create_slot_ticket(qdir, prio_eff, ticket_lane)
             if (rem := deadline - time.monotonic()) <= 0.0:
                 raise WebRelayError(err_to)
-            time.sleep(min(0.05, rem))
+            time.sleep(min(0.02 if ticket_path is not None else 0.05, rem))
+        _remove_slot_ticket(ticket_path)
+        ticket_path = None
         if _lock_path_override is None and res_pace > 0.0:
             _acquire_launch_pace(sd or _slots_dir(bridge_root), res_pace)
         yield (slot_idx, int(round(max(0.0, time.monotonic() - t0) * 1000.0)))
     finally:
+        _remove_slot_ticket(ticket_path)
         _release_fd_lock(slot_fd)
         _release_fd_lock(heavy_fd)
 
@@ -3841,7 +3955,7 @@ def _run_subprocess_relay(runner, cmd, script_builder, sub_timeout, env, task_id
     lat = parsed.get("latency_s") if isinstance(parsed.get("latency_s"), (int, float)) else max(0.0, time.monotonic() - started_at)
     return _finalize_relay_meta({"result_md": eff_md, "selected_model": str(parsed.get("selected_model") or model), "fallback_used": bool(parsed.get("fallback_used", False)), "latency_s": round(float(lat), 3), "raw_chars": len(raw_text) + attach_chars, "result_chars": len(eff_md), "gemini_account_prefix": str(parsed.get("gemini_account_prefix") or ""), "gemini_url": target_url, "saved_assets": saved_assets}, parsed, target_url), parsed
 
-def relay_via_browser_harness(task_id: str, task_text: str, *, snapshot_path: Optional[Path] = None, extra_attachments: Sequence[Path] = (), gemini_url: Optional[str] = None, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 240, wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS, upload_timeout: float = 30.0, debug_upload: bool = False, bridge_root: Optional[Union[str, Path]] = None, lock_timeout: Optional[float] = None, tool_mode: str = "", assets_out_dir: Optional[Union[str, Path]] = None, max_parallel_tabs: Optional[int] = None, pace_seconds: Optional[float] = None, upload_stall_fast_fail_s: Optional[float] = None, allow_model_cascade: bool = True) -> Dict[str, Any]:
+def relay_via_browser_harness(task_id: str, task_text: str, *, snapshot_path: Optional[Path] = None, extra_attachments: Sequence[Path] = (), gemini_url: Optional[str] = None, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 240, wait_allow_seconds: float = DEFAULT_ALLOW_WAIT_SECONDS, upload_timeout: float = 30.0, debug_upload: bool = False, bridge_root: Optional[Union[str, Path]] = None, lock_timeout: Optional[float] = None, tool_mode: str = "", assets_out_dir: Optional[Union[str, Path]] = None, max_parallel_tabs: Optional[int] = None, pace_seconds: Optional[float] = None, upload_stall_fast_fail_s: Optional[float] = None, allow_model_cascade: bool = True, priority: Optional[int] = None) -> Dict[str, Any]:
     _preflight_web_circuit_and_proxy(bridge_root=bridge_root)
     if (hbin := _resolve_browser_harness_bin()) is None:
         raise WebRelayError("browser-harness binary is not installed or executable; check PATH or AGY_BRIDGE_BROWSER_HARNESS")
@@ -3859,7 +3973,7 @@ def relay_via_browser_harness(task_id: str, task_text: str, *, snapshot_path: Op
             eff_tabs, eff_heavy = _clamp(ucfg.get("per_account_max_tabs"), int, MIN_PARALLEL_TABS, MAX_PARALLEL_TABS), _clamp(ucfg.get("per_account_max_heavy_tabs"), int, 1, MAX_PARALLEL_TABS)
         cfg_k, slot_acq = resolve_max_parallel_tabs(eff_tabs), False
         try:
-            with _browser_harness_slot_pool(bridge_root=bridge_root, max_slots=eff_tabs, wait_timeout=eff_lock_to, is_heavy=is_heavy_model_request(model, thinking), pace_seconds=pace_seconds, **({"max_heavy_slots": eff_heavy} if eff_heavy is not None else {}), **({"account_index": acct_idx} if acct_idx is not None else {})) as (slot_id, queue_wait_ms):
+            with _browser_harness_slot_pool(bridge_root=bridge_root, max_slots=eff_tabs, wait_timeout=eff_lock_to, is_heavy=is_heavy_model_request(model, thinking), pace_seconds=pace_seconds, **({"max_heavy_slots": eff_heavy} if eff_heavy is not None else {}), **({"account_index": acct_idx} if acct_idx is not None else {}), **({"priority": priority} if priority is not None else {})) as (slot_id, queue_wait_ms):
                 slot_acq = True
                 req_payload = {"task_id": task_id, "task_text": task_text, "attachments": upload_paths, "candidates": candidates, "agy_dom_js": gemini_dom_js.AGY_DOM_JS.strip()}
                 with _relay_ipc_session(req_payload) as (ipc_env, req_path):

@@ -616,10 +616,12 @@ def _populate_chat_url_from_sidecar(job: Dict[str, Any], job_path: Path) -> None
                     if not _is_bare_or_missing_chat_url(s) or not _s(job.get("chat_url")): job["chat_url"] = s
                     return
 def _worker_env_vars(job_record: Mapping[str, Any], job_path: Path) -> Dict[str, str]:
+    is_bg_low = _s(job_record.get("caller_kind")).lower() in ("swarm_sidecar", "sidecar", "background", "batch", "prefetch") or _s(job_record.get("source")).lower().startswith("swarm_sidecar")
     return {
         "AGY_DISABLE_BRIDGE_GUARD_HOOK": "1",
         "AGY_BRIDGE_CHAT_URL_FILE": str(job_path.with_suffix(".chat_url")),
         "AGY_BRIDGE_HARNESS_LOCK_TIMEOUT": _s(os.environ.get("AGY_BRIDGE_HARNESS_LOCK_TIMEOUT")) or "30",
+        **({"AGY_BRIDGE_SLOT_PRIORITY": "1"} if is_bg_low and not _s(os.environ.get("AGY_BRIDGE_SLOT_PRIORITY")) else {}),
         **{k: v for f, k in _CORR_FIELDS if (v := _s(job_record.get(f)))},
     }
 @contextlib.contextmanager
