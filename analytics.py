@@ -71,7 +71,7 @@ _TASK_STR = ("web_model", "thinking_level", "task_type", "date_local", "pool", "
 # Keep these optional on legacy rows; read_range is structured, never stringified.
 _READ_KEYS = ("trace_id", "attempt_id", "file_hash", "episode_id", "read_range", "raw_bytes", "total_lines", "event_id")
 _READ_EVENTS = frozenset(("zero_step_read_overwritten", "zero_step_read_reread", "read_observed"))
-_READ_CACHE_REV = 2  # Rebuild old day projections without canary or queue evidence.
+_READ_CACHE_REV = 3  # Rebuild day projections with the conversation_hash fallback.
 _WAVE15A_EVENTS = frozenset({
     "worker_cli_canary_served", "worker_cli_canary_queued", "worker_cli_canary_started",
     "worker_cli_canary_completed", "worker_cli_canary_failed", "worker_cli_canary_evaluation",
@@ -1351,7 +1351,8 @@ def _wave15a_ref(ev):
         **_read_metadata(ev),
         "event": (_s(ev, "event_type") or _s(ev, "event")).lower(),
         "ts_epoch": _ev_ep(ev),
-        "session_hash": _s(ev, "session_hash") or _s(ev, "session_key") or _s(ev, "root_session_hash"),
+        "session_hash": (_s(ev, "session_hash") or _s(ev, "session_key")
+                         or _s(ev, "conversation_hash") or _s(ev, "root_session_hash")),
         "task_id": _s(ev, "task_id") or _s(ev, "job_id"),
         "agy_session_id": _s(ev, "agy_session_id"),
         "file_sha": _s(ev, "file_sha"),

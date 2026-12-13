@@ -685,6 +685,14 @@ class TestExportersAndSystemd(unittest.TestCase):
 
 
 class TestGuardFunnelAndReadiness(unittest.TestCase):
+    def test_wave15a_session_alias_precedence(self) -> None:
+        row = {"session_hash": "session", "session_key": "key",
+               "conversation_hash": "conversation", "root_session_hash": "root"}
+        for alias in tuple(row):
+            self.assertEqual(analytics._wave15a_ref(row)["session_hash"], row[alias])
+            del row[alias]
+        self.assertEqual(analytics._wave15a_ref(row)["session_hash"], "")
+
     @staticmethod
     def _write_jsonl(path: Path, records: list) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
