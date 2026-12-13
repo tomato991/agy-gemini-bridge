@@ -1022,15 +1022,19 @@ def run_setup(
     sens_clean, req_pol = normalize_trigger_sensitivity(trigger_sensitivity), normalize_browser_policy(browser_policy, allow_auto=True)
     if req_pol == "auto":
         raw = load_guard_config_file(guard_ops.guard_config_path())
-        if guard_ops._env("AGY_BRIDGE_BROWSER_POLICY") or raw.get("browser_policy"):
+        configured = guard_ops._env("AGY_BRIDGE_BROWSER_POLICY") or str(raw.get("browser_policy") or "").strip()
+        if configured and configured.lower() != "auto":
             res_pol, pol_reason = autopilot.resolve_browser_policy(cfg=raw), "existing setting"
-        elif str(platform_name or sys.platform).lower() in ("darwin", "macos") and (
-                autopilot.effective_no_launch(cfg=raw) or web_relay.is_ego_browser_available()):
-            res_pol, pol_reason = autopilot.resolve_browser_policy(cfg=raw), "macOS preference (ego-browser if permitted)"
+        # Probe the candidate policy, not a library default that could itself be existing-only.
+        elif (autopilot.effective_no_launch(cfg={**raw, "browser_policy": "existing-first"})
+              or raw.get("no_launch") is True or raw.get("reuse_existing_only") is True):
+            res_pol, pol_reason = "existing-only", "auto -> existing-only (no-launch)"
         else:
             found_ex, det_r = _detect_existing_chrome_or_harness()
             res_pol = "existing-only" if found_ex else "existing-first"
             pol_reason = f"auto -> {res_pol} ({det_r})"
+            if str(platform_name or sys.platform).lower() in ("darwin", "macos") and web_relay.is_ego_browser_available():
+                pol_reason += "; macOS ego-browser fallback " + ("disabled by existing-only" if found_ex else "available")
     else:
         res_pol, pol_reason = req_pol, "explicit"
     auto_warm, root = res_pol == "warm-pool" and mc != "off", guard_ops._resolve_repo_root(repo_root)

@@ -304,6 +304,7 @@ class DxOpsTestCase(unittest.TestCase):
         self.assertIn("***:***", dumped)
 
     def test_setup_auto_selects_existing_only_when_chrome_present(self) -> None:
+        os.environ.pop("AGY_BRIDGE_NO_LAUNCH", None)
         fake_st = _fake_browser_status(
             existing_state="ws_available",
             harness_installed=True,
@@ -342,6 +343,7 @@ class DxOpsTestCase(unittest.TestCase):
         )
 
     def test_setup_auto_selects_existing_first_when_no_chrome(self) -> None:
+        os.environ.pop("AGY_BRIDGE_NO_LAUNCH", None)
         fake_st = _fake_browser_status(existing_state="none", harness_installed=False)
         with mock.patch.object(web_relay, "browser_status", return_value=fake_st):
             with mock.patch.object(dx_ops, "_probe_tcp_loopback", return_value=False):
@@ -360,6 +362,51 @@ class DxOpsTestCase(unittest.TestCase):
         cfg = json.loads(guard_ops.guard_config_path().read_text(encoding="utf-8"))
         self.assertEqual(cfg["browser_policy"], "existing-first")
         self.assertFalse(cfg["auto_warm_daemon"])
+
+    def test_setup_auto_darwin_ego_is_a_fallback_not_an_existing_browser(self) -> None:
+        os.environ.pop("AGY_BRIDGE_NO_LAUNCH", None)
+        with mock.patch.object(dx_ops.autopilot, "DEFAULT_BROWSER_POLICY", "existing-only"), \
+             mock.patch.object(web_relay, "is_ego_browser_available", return_value=True), \
+             mock.patch.object(dx_ops, "_probe_tcp_loopback", return_value=False), \
+             mock.patch.object(web_relay, "browser_status") as status:
+            for chrome, policy in ((False, "existing-first"), (True, "existing-only")):
+                with self.subTest(chrome=chrome):
+                    status.return_value = _fake_browser_status(ego_exec=True, cdp_reachable=chrome)
+                    res = dx_ops.run_setup(platform_name="darwin", browser_policy="auto", offline=True,
+                                           dry_run=True, hosts="agy", repo_root=REPO_ROOT)
+                    self.assertEqual(res["browser_policy"], policy)
+                    self.assertIn("ego-browser fallback", res["browser_policy_reason"])
+                    self.assertFalse(res["auto_warm_daemon"])
+
+    def test_setup_auto_respects_explicit_no_launch_without_chrome(self) -> None:
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_NO_LAUNCH": "1"}), \
+             mock.patch.object(web_relay, "browser_status", return_value=_fake_browser_status(ego_exec=True)), \
+             mock.patch.object(dx_ops, "_probe_tcp_loopback", return_value=False), \
+             mock.patch.object(dx_ops, "_detect_existing_chrome_or_harness", side_effect=AssertionError):
+            for platform in ("darwin", "linux"):
+                with self.subTest(platform=platform):
+                    res = dx_ops.run_setup(platform_name=platform, offline=True, dry_run=True,
+                                           hosts="agy", repo_root=REPO_ROOT)
+                    self.assertEqual(res["browser_policy"], "existing-only")
+                    self.assertFalse(res["auto_warm_daemon"])
+
+    def test_setup_auto_respects_saved_policy_and_environment(self) -> None:
+        os.environ.pop("AGY_BRIDGE_NO_LAUNCH", None)
+        cfg = guard_ops.guard_config_path()
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(web_relay, "browser_status", return_value=_fake_browser_status(ego_exec=True)), \
+             mock.patch.object(dx_ops, "_probe_tcp_loopback", return_value=False), \
+             mock.patch.object(dx_ops, "_detect_existing_chrome_or_harness", side_effect=AssertionError):
+            for saved, env, policy in (({"browser_policy": "warm-pool"}, "", "warm-pool"),
+                                       ({"browser_policy": "warm-pool"}, "existing-first", "existing-first"),
+                                       ({"no_launch": True}, "", "existing-only"),
+                                       ({"reuse_existing_only": True}, "", "existing-only")):
+                with self.subTest(saved=saved, env=env):
+                    cfg.write_text(json.dumps(saved), encoding="utf-8")
+                    os.environ["AGY_BRIDGE_BROWSER_POLICY"] = env
+                    res = dx_ops.run_setup(platform_name="darwin", offline=True, dry_run=True,
+                                           hosts="agy", repo_root=REPO_ROOT)
+                    self.assertEqual(res["browser_policy"], policy)
 
     def test_setup_dry_run_and_idempotency(self) -> None:
         fake_st = _fake_browser_status(existing_state="ws_available", dtp_exists=True)
