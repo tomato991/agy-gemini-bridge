@@ -216,8 +216,25 @@ def _check_plugin_and_skills(repo_root: Path, *, timeout: float = 3.0) -> Tuple[
     plugin_chk = _chk("agy_plugin", "AGY Plugin & MCP", p_st, f"mounted (version={p_ver or 'unknown'}, plugin/mcp/hooks/mcp_server ok)" if p_st == "PASS" else "; ".join(issues), None if p_st == "PASS" else "./install.sh --force", plugin_dir=str(pdir), exists=p_exists, broken_symlink=p_broken, symlink_ssot=sym_ssot, version=p_ver, expected_version=DX_OPS_VERSION, version_mismatch=ver_mis, drifted_files=drifted, script_hashes=hashes, plugin_json_ok=ok_map["plugin.json"], mcp_config_ok=ok_map["mcp_config.json"], hooks_json_ok=ok_map["hooks.json"], mcp_server_ok=srv_ok)
     m_p, l_p = Path(sm["path"]), Path(sl["path"])
     m_ok, l_ok = (m_p / "SKILL.md").is_file(), (l_p / "SKILL.md").is_file()
-    sk = ("PASS", ", ".join(str(p) for p, ok in ((m_p, m_ok), (l_p, l_ok)) if ok), None) if (m_ok or l_ok) else (("FAIL", "skill symlink is broken", "./install.sh --force") if (sm["broken"] or sl["broken"]) else ("WARN", f"skill not linked at {m_p} or {l_p}", "agy-bridge setup"))
-    skill_chk = _chk("agy_skill", "AGY Skill", *sk, modern_path=str(m_p), modern_ok=m_ok, legacy_path=str(l_p), legacy_ok=l_ok)
+    dual_mount = bool(m_ok and l_ok)
+    skill_drift = False
+    if dual_mount:
+        try:
+            same_target = m_p.resolve() == l_p.resolve()
+        except OSError:
+            same_target = False
+        if not same_target:
+            m_sha, l_sha = _file_sha256(m_p / "SKILL.md"), _file_sha256(l_p / "SKILL.md")
+            skill_drift = bool(m_sha and l_sha and m_sha != l_sha)
+    if skill_drift:
+        sk = ("WARN", f"dual skill copies drifted ({m_p} != {l_p})", "./install.sh --force")
+    elif m_ok or l_ok:
+        sk = ("PASS", ", ".join(str(p) for p, ok in ((m_p, m_ok), (l_p, l_ok)) if ok), None)
+    elif sm["broken"] or sl["broken"]:
+        sk = ("FAIL", "skill symlink is broken", "./install.sh --force")
+    else:
+        sk = ("WARN", f"skill not linked at {m_p} or {l_p}", "agy-bridge setup")
+    skill_chk = _chk("agy_skill", "AGY Skill", *sk, modern_path=str(m_p), modern_ok=m_ok, legacy_path=str(l_p), legacy_ok=l_ok, dual_skill_mount=dual_mount, skill_drift=skill_drift)
 
     if not (agy_bin := shutil.which("agy")):
         agy_chk = _chk("agy_cli", "AGY CLI", "SKIP", "`agy` not found on PATH (standalone `agy-bridge` CLI works without `agy`)", installed=False, path=None, version=None)
@@ -561,13 +578,22 @@ def _sync_dir_link(src: Path, dst: Path, *, host: str, dry_run: bool, force: boo
     return {"host": host, "action": ("dry_run_link" if dry_run else "linked"), "target": str(dst), "source": str(src)}
 
 
+def _gui_safe_path_env() -> str:
+    """Standard macOS GUI PATH including Homebrew and ~/.local/bin (minimal GUI apps omit these)."""
+    home_bin = str(guard_ops._home_dir() / ".local/bin")
+    return f"/opt/homebrew/bin:/usr/local/bin:{home_bin}:/usr/bin:/bin:/usr/sbin:/sbin"
+
+
 def _mcp_server_entry(repo_root: Path) -> Dict[str, Any]:
     script_rel = "plugins/agy-gemini-bridge/scripts/mcp_server.py" if os.name == "nt" else "plugins/agy-gemini-bridge/scripts/mcp_shim.py"
     py_cmd = sys.executable if os.name == "nt" else "python3"
+    env_map: Dict[str, str] = {"AGY_BRIDGE_REPO_ROOT": str(repo_root.resolve())}
+    if sys.platform == "darwin":
+        env_map["PATH"] = _gui_safe_path_env()
     return {
         "command": py_cmd,
         "args": ["-B", str((repo_root / script_rel).resolve())],
-        "env": {"AGY_BRIDGE_REPO_ROOT": str(repo_root.resolve())},
+        "env": env_map,
     }
 
 
@@ -760,7 +786,7 @@ def _render_hermes_mcp_block(repo_root: Path) -> str:
     cmd_q = json.dumps(ent["command"])
     arg0_q = json.dumps(ent["args"][0])
     arg1_q = json.dumps(ent["args"][1])
-    root_q = json.dumps(ent["env"]["AGY_BRIDGE_REPO_ROOT"])
+    env_lines = [f"      {ek}: {json.dumps(ev)}" for ek, ev in ent["env"].items()]
     return "\n".join([
         _HERMES_BLK_START,
         "  agy-gemini-bridge:",
@@ -769,7 +795,7 @@ def _render_hermes_mcp_block(repo_root: Path) -> str:
         f"      - {arg0_q}",
         f"      - {arg1_q}",
         "    env:",
-        f"      AGY_BRIDGE_REPO_ROOT: {root_q}",
+        *env_lines,
         _HERMES_BLK_END,
     ])
 
