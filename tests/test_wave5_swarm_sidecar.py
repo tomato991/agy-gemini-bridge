@@ -24,6 +24,7 @@ def _base_cfg(**overrides: Any) -> Dict[str, Any]:
         "mode": "advisory",
         "autopilot": True,
         "sidecar_enabled": True,
+        "sidecar_idle_prefetch": True,  # Exercise the opt-in P1.5/P2 scheduler.
         "local_llm_auto": True,
         "local_llm_url": "http://127.0.0.1:11435/v1/chat/completions",
         "local_llm_model": "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M",
@@ -608,7 +609,8 @@ def test_producer3_digest_harvest_compatible_with_guard_cache(tmp_path: Path, mo
         sys.path.insert(0, str(guard_scripts))
     import agy_guard  # type: ignore
 
-    dp_rel, summary = agy_guard._read_cached_digest_summary(b_root, "pkg/big.py", big_sha)
+    dp_rel, summary = agy_guard._read_cached_digest_summary(
+        b_root, "pkg/big.py", big_sha, workspace_hash=swarm_sidecar.digest_workspace_hash(repo))
     assert dp_rel is not None
     assert "helper_0" in summary
 

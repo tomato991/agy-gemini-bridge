@@ -208,12 +208,12 @@ def test_4a_worktree_safe_m2_shared_cache_boundary_and_dir_fallback(w4_env: Dict
     wt_mod = wt_dir / "pkg" / "mod.py"
     assert wt_mod.is_file()
 
-    # Pre-seed digest cache keyed by normalized rel path (pkg/mod.py) from main checkout
+    # Equal versions in different worktrees still have independent scopes.
     sha = hashlib.sha256(base_mod.read_bytes()).hexdigest()
     dkey = pool_router.compute_digest_key({"pkg/mod.py": sha})
-    dp_rel = f"04_SNAPSHOTS/digests/{dkey[:16]}.md"
-    (broot / dp_rel).parent.mkdir(parents=True, exist_ok=True)
-    (broot / dp_rel).write_text("# Result: pkg/mod.py\nInvariant: worktree cache hit\n", encoding="utf-8")
+    for worktree, text in ((repo, "not a worktree hit"), (wt_dir, "worktree cache hit")):
+        assert pool_router.write_file_digest(dkey, f"# Result: pkg/mod.py\nInvariant: {text}\n", root=broot,
+                                             file_sha256=sha, workspace_hash=pool_router.digest_workspace_hash(worktree))
 
     # Unrelated repo + secret file inside worktree must be rejected
     other_repo = tmp / "unrelated_repo"
@@ -247,6 +247,7 @@ def test_4a_worktree_safe_m2_shared_cache_boundary_and_dir_fallback(w4_env: Dict
         footer_only = updated.split("VERIFIED FILE MAP", 1)[1]
         assert "pkg/mod.py" in footer_only
         assert "worktree cache hit" in footer_only
+        assert "not a worktree hit" not in footer_only
         assert "evil.py" not in footer_only
         assert "outside_plain.py" not in footer_only
         assert ".env" not in footer_only

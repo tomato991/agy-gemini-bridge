@@ -262,7 +262,12 @@ def test_b2_digest_cache_sha256_lookup_uds_per_file_and_invoke_subagent(guard_en
     dp_meta, _ = agy_guard._read_cached_digest_summary(broot, "pkg/router_mod.py", sha, root_cid=cid)
     assert dp_meta == composite_dp
 
-    # 3) invoke_subagent Prompt gets M2 VERIFIED FILE MAP + Digest summary; flash stays untouched
+    # 3) A real workspace must not consume a legacy pointer, even with the same SHA.
+    workspace_hash = pool_router.digest_workspace_hash(repo)
+    assert agy_guard._read_cached_digest_summary(
+        broot, "pkg/router_mod.py", sha, root_cid=cid, workspace_hash=workspace_hash) == (None, "")
+    assert pool_router.write_file_digest(sf_key, "Invariant: scoped digest", root=broot,
+                                         file_sha256=sha, workspace_hash=workspace_hash)
     sub_res = agy_guard.evaluate_hook(
         "agy",
         "PreToolUse",
@@ -276,7 +281,8 @@ def test_b2_digest_cache_sha256_lookup_uds_per_file_and_invoke_subagent(guard_en
         },
     )
     assert "VERIFIED FILE MAP" in sub_res["overwrite"]["Prompt"]
-    assert "Digest: Invariant: stale composite digest" in sub_res["overwrite"]["Prompt"]
+    assert "Digest: Invariant: scoped digest" in sub_res["overwrite"]["Prompt"]
+    assert "stale composite digest" not in sub_res["overwrite"]["Prompt"]
     assert any(ev.get("event") == "swarm_digest_inlined" and ev.get("tier") == "cached" for ev in _read_funnel(tdir))
 
     flash_res = agy_guard.evaluate_hook(

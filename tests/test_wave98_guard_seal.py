@@ -213,7 +213,11 @@ def test_web_circuit_breaker_helper_and_gates_speculative_web_dispatch(
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "init")
 
-    dkey_cached = _write_cached_digest(broot, "pkg/cached_mod.py", sha_cached, "Purpose: cached_mod verified.", "t_cb_cached")
+    dkey_cached = pool_router.compute_digest_key({"pkg/cached_mod.py": sha_cached})
+    cached = pool_router.write_file_digest(
+        dkey_cached, "Purpose: cached_mod verified.", root=broot, file_sha256=sha_cached,
+        workspace_hash=pool_router.digest_workspace_hash(repo), meta={"task_id": "t_cb_cached", "tier": "tier2_web"})
+    cached_rel = cached.relative_to(broot).as_posix()
 
     # Mark local 4B unhealthy so speculative fallback would target Web if breaker were closed
     hp = home / ".cache" / "agy-gemini-bridge" / "local_llm_health.json"
@@ -243,7 +247,7 @@ def test_web_circuit_breaker_helper_and_gates_speculative_web_dispatch(
         )
         assert sw_resp["decision"] == "allow"
         sw_txt = json.dumps(sw_resp)
-        assert f"04_SNAPSHOTS/digests/{dkey_cached[:16]}.md" in sw_txt
+        assert cached_rel in sw_txt
         assert "uncached_big.py" in sw_txt
         assert uds_srv.wait_for(1, timeout=0.15) == []
 
@@ -289,7 +293,7 @@ def test_web_circuit_breaker_helper_and_gates_speculative_web_dispatch(
             },
         )
         assert cached_resp["decision"] == "allow"
-        assert f"04_SNAPSHOTS/digests/{dkey_cached[:16]}.md" not in json.dumps(cached_resp)
+        assert cached_rel not in json.dumps(cached_resp)
 
         # 6. Once the breaker clears, only the M2 dispatch resumes.
         bp.unlink()

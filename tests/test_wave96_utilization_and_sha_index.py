@@ -299,7 +299,7 @@ def test_pool_router_by_sha_index_priority_lookup_and_backfill(w96_env: Dict[str
     assert pool_router.backfill_digest_sha_index(root=broot, max_files=100) == 0
 
 
-def test_cross_worktree_by_sha_hit_in_pre_read_and_swarm_m2_footer(w96_env: Dict[str, Path]) -> None:
+def test_cross_worktree_by_sha_miss_in_pre_read_and_swarm_m2_footer(w96_env: Dict[str, Path]) -> None:
     broot, tdir = w96_env["bridge_root"], w96_env["telemetry"]
     repo_wt = w96_env["non_tmp"] / "wt_cross"
     _init_git_repo(repo_wt)
@@ -312,8 +312,8 @@ def test_cross_worktree_by_sha_hit_in_pre_read_and_swarm_m2_footer(w96_env: Dict
 
     # Digest was stored under a completely different rel_path (packages/core/server.cpp)
     dkey = pool_router.compute_digest_key({"packages/core/server.cpp": sha_srv}, schema_ver="v1")
-    dp_rel = f"04_SNAPSHOTS/digests/{dkey[:16]}.md"
-    pool_router.write_file_digest(
+    other_ws = pool_router.digest_workspace_hash(w96_env["home"])
+    dp = pool_router.write_file_digest(
         dkey,
         "# Result: packages/core/server.cpp\nPurpose: Cross-worktree Web Gemini digest for server.cpp.\nInvariants: epoll lock order.",
         meta={
@@ -323,8 +323,12 @@ def test_cross_worktree_by_sha_hit_in_pre_read_and_swarm_m2_footer(w96_env: Dict
             "files": ["packages/core/server.cpp"],
             "file_hashes": {"packages/core/server.cpp": sha_srv},
         },
-        root=broot,
+        root=broot, workspace_hash=other_ws,
     )
+    dp_rel = dp.relative_to(broot).as_posix()
+    assert pool_router.read_file_digest_by_sha(sha_srv, root=broot, workspace_hash=other_ws)
+    assert pool_router.read_file_digest_by_sha(
+        sha_srv, root=broot, workspace_hash=pool_router.digest_workspace_hash(repo_wt)) is None
 
     # 1. The digest is available, but native reads do not consume it.
     conv = {"conversationId": "conv-w96-xwt", "cwd": str(repo_wt)}
@@ -346,7 +350,7 @@ def test_cross_worktree_by_sha_hit_in_pre_read_and_swarm_m2_footer(w96_env: Dict
     consumed = [e for e in funnel if e.get("event") == "bridge_result_consumed" and e.get("source_kind") == "pre_read_digest"]
     assert consumed == []
 
-    # 2. Explicit swarm brief referencing src/server.cpp still hits via by_sha.
+    # 2. A matching SHA alone cannot authorize another worktree's digest in M2.
     res_swarm = agy_guard.evaluate_hook(
         "agy",
         "PreToolUse",
@@ -367,15 +371,14 @@ def test_cross_worktree_by_sha_hit_in_pre_read_and_swarm_m2_footer(w96_env: Dict
     )
     assert res_swarm["decision"] == "allow"
     brief_out = res_swarm["overwrite"]["brief"]
-    assert dp_rel in brief_out
-    assert "Cross-worktree Web Gemini digest" in brief_out
+    assert dp_rel not in brief_out
+    assert "Cross-worktree Web Gemini digest" not in brief_out
     funnel2 = _read_jsonl(tdir / "guard_funnel.jsonl")
     inlined = [e for e in funnel2 if e.get("event") == "swarm_digest_inlined"]
     assert len(inlined) >= 1
-    assert inlined[-1]["tier"] == "cached"
-    assert dkey in inlined[-1]["digest_keys"]
-    assert any(ref["digest_key"] == dkey and ref["artifact_content_sha256"] == sha_srv
-               for ref in inlined[-1]["digest_refs"])
+    assert dkey not in inlined[-1]["digest_keys"]
+    assert "t_w96_cross" not in inlined[-1]["task_ids"]
+    assert all(ref["digest_key"] != dkey for ref in inlined[-1]["digest_refs"])
 
 
 def test_sidecar_audit_surfaces_on_nongit_coordinator_via_observed_git_roots(w96_env: Dict[str, Path]) -> None:

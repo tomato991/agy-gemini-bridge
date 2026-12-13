@@ -5,10 +5,11 @@ from __future__ import annotations
 import os, sys
 
 _VERSION = "3.2.0"
-_FAST_SUBCOMMANDS = frozenset("help version --version presets lint gc eval-context upgrade patch-apply factory land doctor setup pools guard status stats usage ask digest jobs fanout swarm-brief sidecar collab".split())
+_FAST_SUBCOMMANDS = frozenset("help version --version presets lint gc eval-context upgrade patch-apply factory land doctor setup pools guard status stats usage ask digest jobs fanout swarm-brief sidecar collab worker-canary".split())
 _HELP_TEXT = (
     "usage: agy-bridge [-h] [--bridge-root BRIDGE_ROOT] [--remote REMOTE] [--no-sync]\n"
     "  subcommands: init status unlock pack relay run ask digest fanout swarm-brief daemon sync-worker github-pull handoff usage autopilot jobs submit pull-doc collect stats browser watch analytics mount umount presets pools guard setup doctor upgrade patch-apply factory land lint gc eval-context sidecar collab\n"
+    "  worker-canary: scoped read-only digest (opt-in; no raw fallback)\n"
     "Cross-platform (macOS/Linux) AGY <-> Gemini relay & token-reduction bridge\n"
 )
 _T, _N, _F = {"action": "store_true", "default": False}, {"default": None}, {"dest": "files", "action": "append", "nargs": "+", "default": None}
@@ -184,6 +185,164 @@ def _cmd_usage_or_pools(cmd, args):
         harness_st = importlib.import_module("web_relay").get_browser_harness_status(require_existing_daemon=False)
     return {"status": "OK", "command": "pools", "bridge_root": str(root), "local_llm": {"healthy": bool(local_ok), "url": str(local_info["llm_url"]) if (local_ok and local_info.get("llm_url")) else llm_url, "detail": local_info}, "web_accounts": pr.get_account_pool_status(root, cfg=cfg), "http_api": {"available": bool(api_ok), **api_info}, "browser_harness": harness_st}
 
+_CANARY_ROLES = ("research", "blind-review")
+
+
+def _canary_id(value):
+    import re
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:+-]{0,127}", value) else ""
+
+
+def _canary_target(cfg, workspace, path, permission_scope):
+    """Operator guard.json is authoritative. Flags can narrow but never grant access.
+
+    This is a routing contract, not an OS sandbox against a process that can
+    change that file, the runtime environment or the cache as the same user.
+    """
+    import stat
+    from pathlib import Path
+    if (cfg.get("worker_cli_canary_enabled") is not True or not _canary_id(permission_scope)
+            or permission_scope != cfg.get("worker_cli_canary_permission_scope")):
+        raise ValueError("scope")
+    root = Path(cfg.get("worker_cli_canary_workspace") or "")
+    if not root.is_absolute():
+        raise ValueError("workspace")
+    root = root.resolve(strict=True)
+    if root.parent == root or root != Path(workspace).resolve(strict=True):
+        raise ValueError("workspace")
+    rel = Path(path)
+    if (rel.anchor or not rel.parts or ".." in rel.parts or ":" in str(rel)
+            or "\\" in rel.as_posix() or any(part.startswith(".") for part in rel.parts)):
+        raise ValueError("path")
+    allowed = cfg.get("worker_cli_canary_allowed_paths")
+    # Exact workspace-relative files or explicit directory/** prefixes only.
+    if not isinstance(allowed, list) or not any(
+            isinstance(rule, str) and (rel.as_posix() == rule or
+            (rule.endswith("/**") and rel.as_posix().startswith(rule[:-2]))) for rule in allowed):
+        raise ValueError("path")
+    target = root
+    for component in rel.parts:
+        target /= component
+        st = target.lstat()
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("link")
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not st.st_ino or target.resolve(strict=True) != target:
+        raise ValueError("not a single regular file")
+    return root, rel, st
+
+
+def canary_source(cfg, workspace, path, permission_scope, *, include_bytes=False):
+    """Hash and optionally return one bounded snapshot, never a truncated prefix."""
+    import hashlib
+    from contextlib import ExitStack
+    root, rel, before = _canary_target(cfg, workspace, path, permission_scope)
+    limit = 4 * 1024 * 1024  # same upper bound as the guard's read evidence
+    with ExitStack() as stack:
+        if os.name == "nt":
+            # Windows lacks openat: require a stable file ID and reject all
+            # reparse points before opening and again before consuming bytes.
+            fd = os.open(root / rel, os.O_RDONLY | os.O_BINARY)
+        else:
+            if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+                raise ValueError("secure open unavailable")
+            parent = None
+            for part in (root, *rel.parts[:-1]):
+                parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                stack.callback(os.close, parent)
+            fd = os.open(rel.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        stream = stack.enter_context(os.fdopen(fd, "rb"))
+        opened = os.fstat(fd)
+        if not os.path.samestat(before, opened) or opened.st_nlink != 1 or opened.st_size > limit:
+            raise ValueError("changed or oversized file")
+        raw = stream.read(limit + 1)
+        after = os.fstat(fd)
+        final = _canary_target(cfg, workspace, path, permission_scope)[2]
+        if (len(raw) != opened.st_size or not os.path.samestat(after, final)
+                or opened.st_mtime_ns != after.st_mtime_ns or opened.st_ctime_ns != after.st_ctime_ns):
+            raise ValueError("unstable snapshot")
+    result = root, rel.as_posix(), hashlib.sha256(raw).hexdigest(), len(raw)
+    return (*result, raw) if include_bytes else result
+
+
+def canary_event(bridge_root, event_name, **fields):
+    import analytics
+    from _bridge_util import _env_flag, _local_today_str, _utc_now_iso, uuid4_str
+    now = _utc_now_iso()
+    event = {**fields, "schema_version": 2, "event_id": uuid4_str(), "ts": now, "ts_utc": now,
+             "date_local": _local_today_str(), "event": event_name, "event_type": event_name,
+             "via_worker_cli": True, "source": "worker_cli", "mode": "explore",
+             "synthetic": bool(_env_flag(os.environ, "AGY_BRIDGE_SYNTHETIC"))}
+    analytics._append_rec(analytics.resolve_telemetry_dir(bridge_root), "guard_funnel.jsonl", event, {}, rotate=True)
+
+
+def _worker_canary(args):
+    """Never dispatch an unscoped generic digest, execute a prompt or return source."""
+    import analytics, hashlib, json, re
+    from _bridge_util import load_guard_config_normalized, parse_antigravity_source_metadata, resolve_bridge_root
+    import pool_router
+    cfg, bridge_root = load_guard_config_normalized(), resolve_bridge_root()
+    if cfg.get("worker_cli_canary_enabled") is not True:
+        print(json.dumps({"status": "disabled"}))
+        return 2
+    sid = _canary_id(os.environ.get("AGY_BRIDGE_AGY_SESSION_ID") or parse_antigravity_source_metadata().get("conversation_id"))
+    task_id = _canary_id(args.task_id)
+    ids = dict(task_id=task_id, trace_id=_canary_id(args.trace_id or task_id),
+               attempt_id=_canary_id(args.attempt_id or task_id), agy_session_id=sid,
+               session_hash=hashlib.sha256(sid.encode()).hexdigest()[:16] if sid else "")
+    try:
+        if (args.bridge_root or args.remote or args.role not in _CANARY_ROLES or args.intent not in ("explore", "review")
+                or not _canary_id(args.lane) or args.lane != cfg.get("worker_cli_canary_lane")
+                or not task_id or not ids["trace_id"] or not ids["attempt_id"]):
+            raise ValueError("lane")
+        span = args.range
+        if span != "full":
+            match = re.fullmatch(r"([1-9][0-9]{0,8}):([1-9][0-9]{0,8})", span)
+            if not match or int(match[1]) > int(match[2]):
+                raise ValueError("range")
+            span = {"start_line": int(match[1]), "end_line": int(match[2])}
+        root, rel, sha, _, raw = canary_source(cfg, os.getcwd(), args.path, args.permission_scope, include_bytes=True)
+        if span != "full":
+            lines = raw.splitlines(keepends=True)
+            if span["end_line"] > len(lines):
+                raise ValueError("range")
+            raw = b"".join(lines[span["start_line"] - 1:span["end_line"]])
+    except (OSError, ValueError, TypeError, RuntimeError):
+        canary_event(bridge_root, "scope_violation", **ids)
+        print(json.dumps({"status": "scope_violation"}))
+        return 2
+
+    scope = dict(permission_scope=args.permission_scope, read_range=span)
+    request = dict(**scope, **ids, lane=args.lane, role=args.role, file_sha256=sha)
+    workspace_hash = pool_router.digest_workspace_hash(root)
+    fields = dict(**request, workspace_hash=workspace_hash,
+                  file_hash=hashlib.sha256(str(root / rel).encode()).hexdigest()[:12])
+    key = pool_router.compute_digest_key({rel: sha})
+    hit = pool_router.read_file_digest(key, root=bridge_root, file_sha256=sha, workspace_hash=workspace_hash, **scope)
+    # A covering digest is not a slice: it could name adjacent symbols or
+    # another file with identical bytes that has since left the allowlist.
+    if not hit or hit["meta"].get("read_range") != span or hit["meta"].get("rel_path") != rel:
+        from swarm_sidecar import wake_canary_digest
+        try:
+            wake = wake_canary_digest(bridge_root=bridge_root, worktree=str(root), rel_path=rel, **request)
+        except OSError:
+            wake = None
+        canary_event(bridge_root, "worker_cli_canary_queued" if wake else "worker_cli_canary_unavailable", **fields)
+        print(json.dumps({"status": "queued" if wake else "unavailable", "task_id": task_id}))
+        return 3
+
+    output = json.dumps({"status": "served", "task_id": task_id, "read_range": span, "content": hit["content"]}, ensure_ascii=False)
+    print(output, flush=True)  # no delivery receipt on failed pipe/flush
+    fields.update(raw_bytes=len(raw), condensed_result_bytes=len(output.encode()), digest_cache_hit=True,
+                  artifact_content_sha256=hashlib.sha256(hit["content"].encode()).hexdigest(), digest_key=key)
+    # Pair estimates describe read volume only. Do not credit an unmeasured
+    # task as a stand-alone realized saving in the consumption ledger.
+    canary_event(bridge_root, "worker_cli_canary_served", **fields,
+                 raw_input_tokens_est=analytics.estimate_tokens(raw.decode("utf-8", "replace")),
+                 condensed_result_tokens_est=analytics.estimate_tokens(output))
+    canary_event(bridge_root, "bridge_result_consumed", **fields, consumed_by_agy=True)
+    return 0
+
+
 def _scan_argv(raw_argv):
     i, had_flags = 0, False
     while i < len(raw_argv):
@@ -244,7 +403,16 @@ def main(argv=None) -> int:
     _mk = lambda dflt: (p := argparse.ArgumentParser(add_help=False), [p.add_argument(f, default=dflt) for f in ("--bridge-root", "--remote")], p.add_argument("--no-sync", action="store_true", default=False if dflt is None else dflt))[0]
     common, parser = _mk(argparse.SUPPRESS), argparse.ArgumentParser(prog="agy-bridge", parents=[_mk(None)])
     sub = parser.add_subparsers(dest="subcommand", required=True)
-    if cmd in _CMD_SPECS:
+    if cmd == "worker-canary":
+        p = sub.add_parser(cmd, allow_abbrev=False)
+        p.add_argument("path", help="workspace-relative file allowed by guard.json")
+        for key in ("lane", "role", "intent", "task-id", "permission-scope"):
+            p.add_argument("--" + key, required=True)
+        p.add_argument("--trace-id")
+        p.add_argument("--attempt-id")
+        p.add_argument("--range", default="full", help="full or inclusive START:END")
+        handler = _worker_canary
+    elif cmd in _CMD_SPECS:
         p = sub.add_parser(cmd, parents=[common])
         [p.add_argument(k, **kw) for k, kw in (*_CMD_SPECS[cmd], *((("--no-uds", _T), ("--json", _T)) if cmd in _UDS_VERBS else ()))]
         smap = {"presets": lambda _a: {"status": "OK", "command": "presets", "presets": (ps := list(importlib.import_module("prompt_presets").list_presets())), "count": len(ps)}, "pools": lambda a: _cmd_usage_or_pools("pools", a), "usage": lambda a: _cmd_usage_or_pools("usage", a), "status": lambda a: _cmd_status_or_stats(a, "status", raw_argv), "stats": lambda a: _cmd_status_or_stats(a, "stats", raw_argv), "gc": lambda a: importlib.import_module("_bridge_util").gc_bridge_storage(resolve_bridge_root(a.bridge_root), archive_days=float(a.archive_days), compact_telemetry=bool(a.compact_telemetry), dry_run=bool(a.dry_run))}

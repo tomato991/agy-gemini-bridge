@@ -63,7 +63,7 @@ from _bridge_util import (  # noqa: E402
     normalize_ws_lower, parse_antigravity_source_metadata, parse_devtools_active_port,
     probe_chrome_devtools_fast, resolve_bridge_root as _util_bridge_root, resolve_max_heavy_tabs,
     resolve_max_parallel_tabs, trim_text_at_line_boundary, uds_write_frame, uuid4_str as _uuid4_str,
-    build_tier0_file_map, is_digest_cached_on_disk, probe_slot_locks_fast, resolve_git_common_dir,
+    build_tier0_file_map, digest_workspace_hash, is_digest_cached_on_disk, probe_slot_locks_fast, resolve_git_common_dir,
 )
 
 GUARD_VERSION = "3.2.0"
@@ -1565,12 +1565,15 @@ def _read_evidence(payload, args, reqs):
     path = req["norm_path"]
     fields = _read_identity(*responses, payload, payload.get("toolCall"), args)
     fields["raw_bytes"] = raw_bytes
+    if _s(args.get("intent")).lower() in ("edit", "write"):
+        fields["planned_reread"] = True
     if req["read_range"] != "full":
         fields["read_range"] = req["read_range"]
     fields.setdefault("read_range", req["read_range"])
     fields.setdefault("file_hash", _sha256_short(path, 12))
     if (version := _file_evidence(path)):
         sha, lines = version
+        fields["file_sha256"] = sha
         if fields.setdefault("artifact_content_sha256", sha) == sha:
             fields["total_lines"] = lines
     return fields
@@ -1727,6 +1730,9 @@ def _extract_digest_summary_text(fp, max_chars=2400):
         return ""
     with contextlib.suppress(OSError), open(fp, "rb") as fh:
         txt = fh.read(16384).decode("utf-8", errors="replace")
+    return _digest_summary_text(txt, max_chars)
+
+def _digest_summary_text(txt, max_chars=2400):
     lines = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith("# Result:")]
     summary = " ".join(lines)[:max_chars].strip()
     return _sanitize_text(summary) if summary else ""
@@ -1765,9 +1771,22 @@ def _lookup_by_sha_digest_ptr(b_real, want_sha):
         return None, ""
     return dp_rel, _s(ptr.get("key"))
 
-def _read_cached_digest_summary(b_root, rel_path, file_sha256, root_cid=None):
+def _read_cached_digest_summary(b_root, rel_path, file_sha256, root_cid=None, *, workspace_hash=None, meta_out=None):
     if not (want_sha := _s(file_sha256).lower()):
         return None, ""
+    if workspace_hash is not None:
+        # Never consult legacy basename/other-session pointers after a scoped miss.
+        from pool_router import read_file_digest
+        hit = read_file_digest(_compute_digest_key_local(rel_path, want_sha), root=b_root,
+                               file_sha256=want_sha, workspace_hash=workspace_hash, read_range="full")
+        if not hit or hit["meta"].get("rel_path", rel_path) != rel_path:
+            return None, ""
+        summary = _digest_summary_text(hit["content"])
+        if summary and meta_out is not None:
+            # Use the same verified record for attribution; a second disk read
+            # could observe a different producer during concurrent publication.
+            meta_out.update(hit["meta"])
+        return hit["rel_path"], summary
     b_real, base_rel = os.path.realpath(str(b_root)), os.path.basename(rel_path)
     for cand_rel in (rel_path, base_rel):
         if cand_rel and is_digest_cached_on_disk(b_real, k := _compute_digest_key_local(cand_rel, want_sha)):
@@ -2137,7 +2156,7 @@ def _predigest_dirty_hot_files(plat, cwd, cfg, payload, mode, *, deadline=None):
         with contextlib.suppress(OSError):
             with open(full_p, "rb") as fh:
                 fsha = hashlib.sha256(fh.read()).hexdigest()
-            if not _read_cached_digest_summary(b_root, rel, fsha)[1]:
+            if not _read_cached_digest_summary(b_root, rel, fsha, workspace_hash=digest_workspace_hash(cwd_real))[1]:
                 missed.append((rel, fsha, fsz))
                 if len(missed) >= 3:
                     break
@@ -2632,19 +2651,6 @@ def _scan_dir_fallback_files(dir_entries, existing_fps, deadline):
             out.append((rel_out, real_fp, lc, sha, tier0_map, fsz, proj_root))
     return out
 
-def _read_digest_ref_meta(b_root, dp_rel, rel_path, file_sha):
-    b_real = os.path.realpath(str(b_root))
-    dkey = _s(md.get("key") or md.get("digest_key")) if isinstance(md := _read_digest_meta(b_real, dp_rel), dict) else ""
-    tid = _s(md.get("task_id")) if isinstance(md, dict) else ""
-    if not dkey and file_sha:
-        want_sha = _s(file_sha).lower()
-        dkey = next((ck for cr in (rel_path, os.path.basename(rel_path)) if cr and dp_rel == f"04_SNAPSHOTS/digests/{(ck := _compute_digest_key_local(cr, want_sha))[:16]}.md"), "")
-        if not dkey:
-            dp_sha, ptr_k = _lookup_by_sha_digest_ptr(b_real, want_sha)
-            if dp_sha == dp_rel and ptr_k:
-                dkey = ptr_k
-    return dkey, tid
-
 def _build_rich_tier0_ast_digest(real_fp, rel_label, sha, proj_root, tier0_map):
     sym_parts, doc_line, span = [], "", lambda n: f"L{n.lineno}-L{int(getattr(n, 'end_lineno', n.lineno) or n.lineno)}"
     if real_fp.endswith(".py"):
@@ -2709,31 +2715,31 @@ def _try_acquire_4b_sync_lock(b_root):
                 os.close(lfd)
         return None
 
-def _write_sync_digest_artifact(b_root, dkey, dp_rel, full_md, meta, rel, sha, rcid):
-    wrote = False
-    with contextlib.suppress(Exception):
-        import pool_router as _pr  # type: ignore
-        if _pr.write_file_digest(dkey, full_md, meta=meta, root=b_root):
-            wrote = True
-            if rcid:
-                _pr.update_swarm_digest_index(rcid, [rel], dp_rel, root=b_root, file_hashes={rel: sha})
-    if not wrote:
-        ddir = _j(str(b_root), "04_SNAPSHOTS", "digests")
-        _ensure_secure_dir(ddir)
-        _atomic_write_bytes(_j(ddir, f"{dkey[:16]}.md"), full_md.encode("utf-8"), mode=0o600, fsync=False)
-        _atomic_write_json(_j(ddir, f"{dkey[:16]}.meta.json"), {"created_at": time.time(), **meta}, mode=0o600, indent=None, fsync=False)
+def _write_sync_digest_artifact(b_root, dkey, full_md, meta, rel, sha, rcid):
+    import pool_router
+    artifact = pool_router.write_file_digest(dkey, full_md, meta=meta, root=b_root)
+    if not artifact:
+        return ""
+    dp_rel = artifact.relative_to(b_root).as_posix()
+    if rcid:
+        pool_router.update_swarm_digest_index(rcid, [rel], dp_rel, root=b_root,
+                                              file_hashes={rel: sha}, meta=meta)
+    return dp_rel
 
-def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat, synth_deadline, *, allow_4b=True):
+def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat,
+                               synth_deadline, *, allow_4b=True, workspace_hash=None, meta_out=None):
     dkey = _compute_digest_key_local(rel, sha)
-    dp_rel = f"04_SNAPSHOTS/digests/{dkey[:16]}.md"
+    workspace_hash = workspace_hash or digest_workspace_hash(proj_root)
+    if meta_out is None:
+        meta_out = {}
     lfd = _try_acquire_4b_sync_lock(b_root)
     if lfd is None:
         return "", "", dkey, "", False, False
     try:
-        c_dp, c_sum = _read_cached_digest_summary(b_root, rel, sha, root_cid=rcid)
+        c_dp, c_sum = _read_cached_digest_summary(b_root, rel, sha, root_cid=rcid, workspace_hash=workspace_hash,
+                                                  meta_out=meta_out)
         if c_dp and c_sum:
-            c_dk, c_tid = _read_digest_ref_meta(b_root, c_dp, rel, sha)
-            return c_dp, c_sum, (c_dk or dkey), c_tid, False, False
+            return c_dp, c_sum, dkey, _s(meta_out.get("task_id")), False, False
         rich_body = _build_rich_tier0_ast_digest(real_fp, rel, sha, proj_root, tier0_map)
         used_4b, tried_4b, loc_md, eff_model = False, False, None, _read_local_llm_model_from_cache(cfg)
         t_syn = time.monotonic()
@@ -2756,18 +2762,22 @@ def _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, pr
         meta = {"key": dkey, "task_id": tid, "tier": ("tier1_4b_sync" if used_4b else "tier0_ast_sync"), "channel": ("local-llm" if used_4b else "tier0-ast"), "source": "coord_sync_digest", "files": [rel], "file_hashes": {rel: sha}, "sha256": sha, "schema_ver": "v1"}
         meta.update(file_hash=_sha256_short(real_fp, 12), artifact_content_sha256=sha, read_range="full",
                     trace_id=_uuid4_str(), attempt_id=_uuid4_str())
-        _write_sync_digest_artifact(b_root, dkey, dp_rel, full_md, meta, rel, sha, rcid)
+        meta.update(workspace_hash=workspace_hash, file_sha256=sha, rel_path=rel)
+        dp_rel = _write_sync_digest_artifact(b_root, dkey, full_md, meta, rel, sha, rcid)
+        if not dp_rel:
+            return "", "", dkey, "", False, False
+        meta_out.update(meta)
         agy_sid = _resolve_agy_session_id_guard(payload) or _s(rcid) or _resolve_job_session_hash(plat, payload) or "default"
         _emit_sync_collect_analytics(b_root, plat, payload, f"csyn:{agy_sid}:{sha}", task_id=tid, task_type="digest", channel=("local-llm" if used_4b else "tier0-ast"), web_model=(eff_model if used_4b else "tier0-ast"), raw_bytes=fsz, out_text=full_md, latency_s=(time.monotonic() - t_syn), source="coord_sync_digest", agy_sid=agy_sid, sha=sha, repo_name=(os.path.basename(proj_root) if proj_root else ""), digest_key=dkey, trace_id=meta["trace_id"], attempt_id=meta["attempt_id"])
-        summary = _extract_digest_summary_text(_j(str(b_root), dp_rel), max_chars=2400)
+        summary = _digest_summary_text(full_md)
         return dp_rel, summary, dkey, tid, used_4b, (tried_4b and not used_4b)
     finally:
         _flock_un(lfd)
         with contextlib.suppress(OSError):
             os.close(lfd)
 
-def _write_worker_context_packet(b_root, selected, cand_items):
-    pkt_seed = json.dumps([[x[0], x[3]] for x in selected], separators=(",", ":"))
+def _write_worker_context_packet(b_root, selected, cand_items, workspace_hashes):
+    pkt_seed = json.dumps([[workspace_hashes[x[6]], x[0], x[3]] for x in selected], separators=(",", ":"))
     pkt_sha = hashlib.sha256(pkt_seed.encode("utf-8")).hexdigest()[:16]
     pkt_rel = f"04_SNAPSHOTS/worker_packets/{pkt_sha}.md"
     pkt_dir = _j(str(b_root), "04_SNAPSHOTS", "worker_packets")
@@ -2778,11 +2788,10 @@ def _write_worker_context_packet(b_root, selected, cand_items):
     _atomic_write_bytes(_j(pkt_dir, f"{pkt_sha}.md"), ("\n".join(lines) + "\n").encode("utf-8"), mode=0o600, fsync=False)
     return pkt_rel
 
-def _inlined_digest_ref(b_root, item, path):
+def _inlined_digest_ref(item, path):
     # Correlate only the digest actually included in the worker brief, not
     # every file considered or written to the optional packet.
-    _, _, _, dp_rel, dkey, sha, task_id = item
-    meta = _read_digest_meta(os.path.realpath(str(b_root)), dp_rel)
+    _, _, _, _, dkey, sha, task_id, meta = item
     ref = _read_identity(meta)
     ref.update(digest_key=_event_label(dkey), task_id=_event_label(task_id))
     ref.setdefault("file_hash", _sha256_short(path, 12))
@@ -2805,7 +2814,8 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
         tasks_txt = [str(t) for t in args["tasks"]] if isinstance(args.get("tasks"), list) else []
     t0 = time.monotonic()
     raw_rels = _extract_repo_rel_paths([text] + tasks_txt, allow_abs=True)
-    refs = _lookup_swarm_digests(payload, raw_rels)
+    # Retain legacy placeholder hints only for requests with no workspace.
+    refs = [] if _has_explicit_payload_cwd(payload) else _lookup_swarm_digests(payload, raw_rels)
     b_root = _util_bridge_root()
     legacy_unbacked = bool(refs) and not any(os.path.isfile(os.path.join(str(b_root), dp)) for dp in refs)
     if not legacy_unbacked and cfg.get("m2_predigest_inline", True):
@@ -2846,30 +2856,37 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
         selected = (ge_250 if ge_250 else (ge_150 if len(ge_150) >= 2 else (scanned if (len(scanned) >= 2 or total_bytes >= 16384) else [])))[:5]
         if selected:
             cand_items, missed, llm_4b_timed_out = [], [], False
+            workspace_hashes = {root: digest_workspace_hash(root) for root in {x[6] for x in selected}}
             synth_deadline = t0 + 4.5
             for rel, real_fp, lc, sha, tier0_map, fsz, proj_root in selected:
-                dp_rel, summary = _read_cached_digest_summary(b_root, rel, sha, root_cid=rcid)
+                meta = {}
+                dp_rel, summary = _read_cached_digest_summary(b_root, rel, sha, root_cid=rcid,
+                                                               workspace_hash=workspace_hashes[proj_root], meta_out=meta)
                 if dp_rel and summary:
-                    dk_i, tid_i = _read_digest_ref_meta(b_root, dp_rel, rel, sha)
-                    cand_items.append((rel, True, f"- {tier0_map} [{dp_rel}] | Digest: {summary}", dp_rel, dk_i, _s(sha), tid_i))
+                    cand_items.append((rel, True, f"- {tier0_map} [{dp_rel}] | Digest: {summary}",
+                                       dp_rel, meta["key"], _s(sha), _s(meta.get("task_id")), meta))
                 elif lc > 250 and time.monotonic() < synth_deadline:
-                    s_dp, s_sum, s_dk, s_tid, used_4b, failed_4b = _synthesize_sync_m2_digest(b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat, synth_deadline, allow_4b=(not llm_4b_timed_out))
+                    s_dp, s_sum, s_dk, s_tid, used_4b, failed_4b = _synthesize_sync_m2_digest(
+                        b_root, rel, real_fp, lc, sha, tier0_map, fsz, proj_root, cfg, rcid, payload, plat,
+                        synth_deadline, allow_4b=(not llm_4b_timed_out), workspace_hash=workspace_hashes[proj_root],
+                        meta_out=meta)
                     if failed_4b:
                         llm_4b_timed_out = True
                     if s_dp and s_sum:
-                        cand_items.append((rel, True, f"- {tier0_map} [{s_dp}] | Digest: {s_sum}", s_dp, s_dk, _s(sha), s_tid))
+                        cand_items.append((rel, True, f"- {tier0_map} [{s_dp}] | Digest: {s_sum}",
+                                           s_dp, s_dk, _s(sha), s_tid, meta))
                     else:
-                        cand_items.append((rel, False, f"- {tier0_map}", "", "", "", ""))
+                        cand_items.append((rel, False, f"- {tier0_map}", "", "", "", "", {}))
                     if not used_4b:
                         missed.append((rel, sha, fsz, proj_root, True))
                 else:
-                    cand_items.append((rel, False, f"- {tier0_map}", "", "", "", ""))
+                    cand_items.append((rel, False, f"- {tier0_map}", "", "", "", "", {}))
                     missed.append((rel, sha, fsz, proj_root))
-            pkt_rel = _write_worker_context_packet(b_root, selected, cand_items) if len(selected) >= 2 else ""
+            pkt_rel = _write_worker_context_packet(b_root, selected, cand_items, workspace_hashes) if len(selected) >= 2 else ""
             pkt_line = f"\nPacket: {pkt_rel} | Do not full-read files covered in this packet; only slice <=120L around edit anchors." if pkt_rel else ""
             shell_line = '\nShell: PYTEST_ADDOPTS="-q --tb=short --maxfail=5 --no-header" | agy-exec -- <cmd>' if tool_name == "swarm" else ""
             life_line = '\nLifecycle: Keep worker context <200K; do not park >200K workers across >4m waits -- report [done] so coordinator spawns fresh packet-primed micro-workers.' if tool_name == "swarm" else ""
-            hdr = '\n\n[agy-bridge-worker] VERIFIED FILE MAP — read cached Digest [path] below FIRST or offload multi-file/deep reads via warm CLI (`agy-bridge digest <files>` / `agy-bridge ask -f <files> "<q>"`) before <=150L slices.\n'
+            hdr = '\n\n[agy-bridge-worker] VERIFIED FILE MAP: review via `agy-bridge digest` / `agy-bridge ask -f`; edit from source.\n'
             max_ch = max(360, min(10500, int(cfg.get("m2_inline_max_chars") or 10000)))
             res_tail = (len(pkt_line) + len(shell_line) + len(life_line)) if max_ch >= 1200 else 0
             body_cap = max(len(hdr) + 80, max_ch - res_tail)
@@ -2893,7 +2910,7 @@ def _build_swarm_m2_footer(plat, payload, mode, args, cfg, *, tool_name="swarm")
             if len(footer) > max_ch:
                 footer = footer[:max_ch]
             cached_items = [it for it in included if it[1] and it[2] in footer]
-            digest_refs = [_inlined_digest_ref(b_root, item, entry[1])
+            digest_refs = [_inlined_digest_ref(item, entry[1])
                            for item, entry in zip(cand_items, selected) if item in cached_items]
             ep = _with_session_state(plat, payload, lambda st: (int(st["episode_id"]), False))
             cached_n, tier0_n = len(cached_items), len(included) - len(cached_items)
@@ -3012,9 +3029,70 @@ def _resolve_caller_depth(payload):
         rcid, ccid = mrcid, (mcid or pcid or None)
     return rcid, ccid, bool(rcid and ccid and rcid != ccid), pcid
 
+def _canary_brief(payload, args, cfg):
+    """Only the named, read-only Swarm lane gets a digest hint. No file content."""
+    from fast_cli import _CANARY_ROLES, _canary_id, _canary_target
+    lane = _canary_id(cfg.get("worker_cli_canary_lane"))
+    scope = _canary_id(cfg.get("worker_cli_canary_permission_scope"))
+    if (not lane or not scope or args.get("lane", args.get("name")) != lane
+            or args.get("permission_scope", scope) != scope or args.get("read_only", True) is not True
+            or not _has_explicit_payload_cwd(payload)):
+        return None
+    sig, brief, _ = _match_m1_readonly_role("swarm", args)
+    if (not sig or not _M1_EXPLICIT_READONLY_RE.search(brief) or "[worker_cli]" in brief
+            or (args.get("tasks") and not isinstance(args["tasks"], list))):
+        return None
+    texts = [brief, *(str(item) for item in (args.get("tasks") or []))]
+    if any(_M1_WRITE_EXEC_RE.search(clean) or _MUTATION_INTENT_FALLBACK_RE.search(clean)
+           for clean in (_M1_NEGATED_WRITE_RE.sub(" ", text) for text in texts)):
+        return None
+    role = args.get("role")
+    if role is None:
+        if args.get("name") != lane:
+            return None
+        if re.search(r"\bblind[ -](?:review|audit)\b", brief, re.I):
+            role = "blind-review"
+        elif re.search(r"\bresearch\b", brief, re.I):
+            role = "research"
+    intent = args.get("intent", "review" if role == "blind-review" else "explore")
+    if role not in _CANARY_ROLES or intent not in ("explore", "review"):
+        return None
+    files = _extract_repo_rel_paths(texts, allow_abs=True)
+    if not files:
+        return None
+    try:
+        for path in files:
+            if _HOT_SECRET_RE.search(path):
+                return None
+            _canary_target(cfg, _extract_payload_cwd(payload), path, scope)
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None
+    task = _canary_id(args.get("task_id")) or _canary_id(_extract_tool_use_id(payload))
+    if not task:
+        task = "review-" + _sha256_short(_resolve_agy_session_id_guard(payload) + ":" + brief, 24)
+    # Structured argument vector, never shell-interpolated. One file per
+    # invocation, the same task ID across files and retries.
+    argv = ["agy-bridge", "worker-canary", "REL_PATH", "--lane", lane, "--role", role,
+            "--intent", intent, "--permission-scope", scope, "--task-id", task]
+    return (brief + "\n[worker_cli] Read-only digest first. Use only the named files in this brief. "
+            f"permission_scope={scope}; argv={json.dumps(argv)}. "
+            "If queued, continue independent work; do not widen the request.")
+
+
 def _handle_dispatch_pre(plat, payload, tname, args, cfg, *, mode="shadow"):
     with contextlib.suppress(Exception):
         _, _, is_child, _ = _resolve_caller_depth(payload)
+        # One named *native* Swarm lane can replace M1's advisory redirect
+        # with the scoped CLI hint. Never grant MCP/host permissions or let
+        # an invalid request fall through to broader M2 digest generation.
+        native = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+        canary = (plat == "agy" and tname == "swarm" and cfg.get("worker_cli_canary_enabled") is True
+                  and args.get("lane", args.get("name")) == cfg.get("worker_cli_canary_lane"))
+        if (canary and not is_child and mode in _ACTIVE_MODES and cfg.get("swarm_brief_inject", True)
+                and (native.get("name") or payload.get("tool_name")) == "swarm"):
+            with contextlib.suppress(ImportError, OSError, ValueError, TypeError, RuntimeError):
+                if (brief := _canary_brief(payload, args, cfg)):
+                    return {"decision": "allow", "overwrite": {"brief": brief}}
         if not is_child and mode in ("hybrid", "enforce") and cfg.get("m1_readonly_redirect", True):
             role_sig, raw_txt, wname = _match_m1_readonly_role(tname, args)
             if role_sig:
@@ -3066,7 +3144,7 @@ def _handle_dispatch_pre(plat, payload, tname, args, cfg, *, mode="shadow"):
                     return _deny_response(plat, _format_m1_deny_reason(tname, wname, raw_txt, args))
                 if act == "failopen_retry":
                     _emit("m1_failopen_retry", plat, mode, payload, event_type="m1_failopen_retry", episode_id=ep, role_sig=role_sig, tool=tname, action="allow", status="failopen")
-        if plat != "agy" or not cfg.get("swarm_brief_inject", True):
+        if canary or plat != "agy" or not cfg.get("swarm_brief_inject", True):
             return _allow_response(plat, "PreToolUse")
         if tname == "swarm":
             if (ft := _build_swarm_m2_footer(plat, payload, mode, args, cfg, tool_name="swarm")) is not None:

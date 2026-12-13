@@ -243,9 +243,9 @@ def test_w3_m2_footer_cached_path_cli_guidance_and_fast_slot_uds(w3_env: Dict[st
     f_cached = _write_py(repo / "pkg" / "cached_mod.py", 280, prefix="cached")
     sha_c = hashlib.sha256(f_cached.read_bytes()).hexdigest()
     dkey = pool_router.compute_digest_key({"pkg/cached_mod.py": sha_c})
-    dp_rel = f"04_SNAPSHOTS/digests/{dkey[:16]}.md"
-    (broot / dp_rel).parent.mkdir(parents=True, exist_ok=True)
-    (broot / dp_rel).write_text("# Result: cached_mod\nInvariant: keep lock order\n", encoding="utf-8")
+    dp = pool_router.write_file_digest(dkey, "# Result: cached_mod\nInvariant: keep lock order\n", root=broot,
+                                       file_sha256=sha_c, workspace_hash=pool_router.digest_workspace_hash(repo))
+    dp_rel = dp.relative_to(broot).as_posix()
 
     _write_py(repo / "pkg" / "miss_a.py", 260, prefix="ma")
     _write_py(repo / "pkg" / "miss_b.py", 260, prefix="mb")

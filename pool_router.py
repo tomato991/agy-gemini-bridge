@@ -1057,68 +1057,197 @@ def _write_sha_pointer(base, k, fsha, rel_p, tier, *, updated_at=None, upgrade_o
     return bool(_with_lock(str(by_sha_dir / ".by_sha.lock"), _mut))
 
 
-def read_file_digest(key, root=None):
-    if not (k := _vkey(key)):
+_DIGEST_DOMAINS = ("workspace_hash", "tenant_scope", "permission_scope")
+
+
+def digest_workspace_hash(workspace_path):
+    return _bu().digest_workspace_hash(workspace_path)
+
+
+def digest_range(value):
+    """Inclusive, one-based intervals. Unknown/invalid must never mean full."""
+    if value == "full":
+        return value
+    if isinstance(value, dict) and set(value) == {"start_line", "end_line"}:
+        lo, hi = value["start_line"], value["end_line"]
+        if type(lo) is int and type(hi) is int and 1 <= lo <= hi:
+            return {"start_line": lo, "end_line": hi}
+    return None
+
+
+def _digest_tags(meta, overrides):
+    """Validate both producer and request metadata, without silently weakening either."""
+    if meta is not None and not isinstance(meta, dict):
         return None
-    base, rel = (Path(root) if root is not None else _bu().resolve_bridge_root(None)), f"04_SNAPSHOTS/digests/{k[:16]}.md"
+    data = dict(meta or {})
+    for field, value in overrides.items():
+        if field not in (*_DIGEST_DOMAINS, "read_range", "file_sha256"):
+            raise TypeError(f"Unknown digest key: {field}")
+        if field in data and data[field] != value:
+            return None
+        data[field] = value
+    domain = {f: data[f] for f in _DIGEST_DOMAINS if f in data}
+    if any(not isinstance(v, str) or not v.strip() for v in domain.values()):
+        return None
+    span = digest_range(data.get("read_range", "full"))
+    if span is None:
+        return None
+    return {**domain, "read_range": span}
+
+
+def _digest_area(tags):
+    domain = {k: v for k, v in tags.items() if k in _DIGEST_DOMAINS}
+    return _sha(json.dumps(domain, sort_keys=True))[:24]
+
+
+def _digest_record_path(base, tags, sha, key):
+    # Short path components also work under Windows MAX_PATH. Metadata is always
+    # compared in full; no directory/filename prefix is an authorization token.
+    name = _sha(json.dumps([key, tags, sha], sort_keys=True))[:32]
+    return base / "04_SNAPSHOTS/digests/scoped" / _digest_area(tags) / sha[:24] / f"{name}.md"
+
+
+def _scoped_digest_result(base, md, sha, meta):
+    """Validate the fresh payload, not a cached stat or a directory prefix."""
+    rel = md.relative_to(base)
     try:
-        if (md_p := base / rel).is_file() and (txt := md_p.read_text(encoding="utf-8", errors="replace")).strip():
-            return {"key": k, "digest_path": str(md_p), "rel_path": rel, "content": txt, "meta": _read_json(base / f"04_SNAPSHOTS/digests/{k[:16]}.meta.json") or {}, "digest_cache_hit": True}
-    except OSError:
+        # All components below base are generated locally. Check each once;
+        # resolving both full paths would walk the shared root twice per hit.
+        if os.name == "posix":
+            import stat
+            path = str(base)
+            for part in rel.parts:
+                path = os.path.join(path, part)
+                if stat.S_ISLNK(os.lstat(path).st_mode):
+                    return None
+        elif md.resolve() != base.resolve() / rel:
+            return None
+        text = md.read_bytes().decode("utf-8")
+    except (OSError, RuntimeError, UnicodeError):
+        return None
+    if not text.strip() or _sha(text) != meta.get("digest_sha256"):
+        return None
+    return {"key": meta["key"], "digest_path": str(md), "rel_path": rel.as_posix(),
+            "digest_rel_path": rel.as_posix(), "file_sha256": sha, "content": text,
+            "meta": meta, "digest_cache_hit": True}
+
+
+def _scoped_digest(base, tags, sha, key=None):
+    if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha):
+        return None
+    requested = tags["read_range"]
+    exact = _digest_record_path(base, tags, sha, key or "")
+    # A full, keyed request has exactly one permissible record. Check the
+    # complete metadata but avoid scanning, ranking and re-hashing its path.
+    if key and requested == "full":
+        meta = _read_json(exact.with_suffix(".meta.json"))
+        if (not meta or meta.get("key") != key or meta.get("file_sha256") != sha
+                or meta.get("read_range") != "full" or _digest_tags(meta, {}) != tags):
+            return None
+        return _scoped_digest_result(base, exact, sha, meta)
+    matches = []
+    for mp in exact.parent.glob("*.meta.json"):
+        meta = _read_json(mp)
+        if not meta or meta.get("file_sha256") != sha or "read_range" not in meta:
+            continue
+        stored = _digest_tags(meta, {})
+        if not stored or stored != {**tags, "read_range": stored["read_range"]}:
+            continue
+        span = stored["read_range"]
+        if span != "full" and (requested == "full" or requested["start_line"] < span["start_line"]
+                               or requested["end_line"] > span["end_line"]):
+            continue
+        k = _vkey(str(meta.get("key") or ""))
+        if not k or (key and key != k):
+            continue
+        md = _digest_record_path(base, stored, sha, k)
+        if md.with_suffix(".meta.json") != mp:
+            continue
+        # Prefer the narrowest covering summary; never splice partial summaries.
+        width = float("inf") if span == "full" else span["end_line"] - span["start_line"]
+        matches.append((width, -_digest_tier_rank(meta.get("tier")), md, meta))
+    for _, _, md, meta in sorted(matches):
+        if hit := _scoped_digest_result(base, md, sha, meta):
+            return hit
+    return None
+
+
+def read_file_digest(key, root=None, *, file_sha256=None, **isolation):
+    """Scoped reads require the complete file version, not just the digest key."""
+    k = _vkey(key)
+    tags = _digest_tags({}, isolation)
+    if not k or not tags:
+        return None
+    base = Path(root) if root is not None else _bu().resolve_bridge_root(None)
+    if tags != {"read_range": "full"}:
+        return _scoped_digest(base, tags, file_sha256, k)
+    rel = f"04_SNAPSHOTS/digests/{k[:16]}.md"
+    md = base / rel
+    meta = _read_json(md.with_suffix(".meta.json")) or {}
+    if (_digest_tags(meta, {}) != tags or meta.get("key", k) != k
+            or (file_sha256 is not None and _extract_digest_sha_entry(meta)[0] != file_sha256)):
+        return None
+    try:
+        if md.resolve() != base.resolve() / rel:
+            return None
+        text = md.read_bytes().decode("utf-8")
+        if text.strip() and ("digest_sha256" not in meta or meta["digest_sha256"] == _sha(text)):
+            return {"key": k, "digest_path": str(md), "rel_path": rel,
+                    "content": text, "meta": meta, "digest_cache_hit": True}
+    except (OSError, RuntimeError, UnicodeError):
         pass
     return None
 
 
-def read_file_digest_by_sha(file_sha256: str, root=None) -> Optional[Dict[str, Any]]:
-    """O(1) lookup by file content SHA-256 via 04_SNAPSHOTS/digests/by_sha/<sha[:16]>.json."""
-    fsha = str(file_sha256 or "").strip().lower()
-    if not _SAFE_KEY_RE.fullmatch(fsha):
+def read_file_digest_by_sha(file_sha256: str, root=None, **isolation) -> Optional[Dict[str, Any]]:
+    """No scoped lookup may consult the legacy, unlabelled by-SHA namespace."""
+    sha = str(file_sha256 or "").strip().lower()
+    tags = _digest_tags({}, isolation)
+    if not _SAFE_KEY_RE.fullmatch(sha) or not tags:
         return None
     base = Path(root) if root is not None else _bu().resolve_bridge_root(None)
-    ptr = _read_json(base / "04_SNAPSHOTS" / "digests" / "by_sha" / f"{fsha[:16]}.json")
-    if not isinstance(ptr, dict) or str(ptr.get("file_sha256") or "").strip().lower() != fsha:
+    if tags != {"read_range": "full"}:
+        return _scoped_digest(base, tags, sha)
+    ptr = _read_json(base / "04_SNAPSHOTS/digests/by_sha" / f"{sha[:16]}.json") or {}
+    k = _vkey(str(ptr.get("key") or ""))
+    if not k or ptr.get("file_sha256") != sha or ptr.get("digest_rel_path") != f"04_SNAPSHOTS/digests/{k[:16]}.md":
         return None
-    drp = str(ptr.get("digest_rel_path") or "").strip().replace("\\", "/")
-    k = _vkey(ptr.get("key"))
-    if not k or not drp or drp.startswith(("/", "~", "..")) or "/.." in drp:
-        return None
-    try:
-        base_real = base.resolve()
-        md_p = (base / drp).resolve()
-        if not str(md_p).startswith(str(base_real) + os.sep) or not md_p.is_file():
-            return None
-        txt = md_p.read_text(encoding="utf-8", errors="replace")
-        if not txt.strip():
-            return None
-        meta_rel = (drp[:-3] + ".meta.json") if drp.endswith(".md") else f"04_SNAPSHOTS/digests/{k[:16]}.meta.json"
-        return {
-            "key": k,
-            "digest_rel_path": drp,
-            "digest_path": str(md_p),
-            "rel_path": drp,
-            "file_sha256": fsha,
-            "content": txt,
-            "meta": _read_json(base / meta_rel) or {},
-            "digest_cache_hit": True,
-        }
-    except OSError:
-        return None
+    hit = read_file_digest(k, root=base, file_sha256=sha)
+    if hit:
+        return {**hit, "digest_rel_path": hit["rel_path"], "file_sha256": sha}
+    return None
 
 
-def write_file_digest(key, content, meta=None, root=None):
+def write_file_digest(key, content, meta=None, root=None, **isolation):
     if not (k := _vkey(key)) or not (txt := str(content or "")).strip() or txt.lstrip().startswith(_ERR_PFX):
         return None
-    base, bu = (Path(root) if root is not None else _bu().resolve_bridge_root(None)), _bu()
-    ddir = base / "04_SNAPSHOTS" / "digests"
-    bu.atomic_write_text_0600((md_p := ddir / f"{k[:16]}.md"), txt)
-    _save_json(ddir / f"{k[:16]}.meta.json", {"key": k, "created_at": time.time(), **(dict(meta) if isinstance(meta, dict) else {})}, fsync=False, sort_keys=False, indent=None)
-    fsha, rel_p, tier = _extract_digest_sha_entry(meta)
-    if fsha:
+    base = Path(root) if root is not None else _bu().resolve_bridge_root(None)
+    tags = _digest_tags(meta, isolation)
+    if not tags:
+        return None
+    record = {**(meta or {}), **isolation, **tags, "key": k, "created_at": time.time(), "digest_sha256": _sha(txt)}
+    sha, rel_p, tier = _extract_digest_sha_entry(record)
+    scoped = tags != {"read_range": "full"}
+    if scoped:
+        if not re.fullmatch(r"[a-f0-9]{64}", sha):
+            return None
+        hashes = record.get("file_hashes", {})
+        if (not isinstance(hashes, dict) or any(value != sha for value in hashes.values())
+                or (not hashes and record.get("file_sha256") != sha)):
+            # Never infer the source version from the digest's own checksum.
+            return None
+        record["file_sha256"] = sha
+        md = _digest_record_path(base, tags, sha, k)
+    else:
+        md = base / f"04_SNAPSHOTS/digests/{k[:16]}.md"
+    _bu().atomic_write_text_0600(md, txt)
+    _save_json(md.with_suffix(".meta.json"), record, fsync=False, sort_keys=False, indent=None)
+    if sha and not scoped:
         try:
-            _write_sha_pointer(base, k, fsha, rel_p, tier)
+            _write_sha_pointer(base, k, sha, rel_p, tier)
         except OSError:
             pass
-    return md_p
+    return md
 
 
 def backfill_digest_sha_index(root=None, *, max_files: int = 1000) -> int:
@@ -1148,6 +1277,8 @@ def backfill_digest_sha_index(root=None, *, max_files: int = 1000) -> int:
                 except OSError:
                     continue
                 meta = _read_json(ent.path)
+                if _digest_tags(meta, {}) != {"read_range": "full"}:
+                    continue
                 fsha, rel_p, tier = _extract_digest_sha_entry(meta)
                 k = _vkey((meta or {}).get("key") or stem)
                 if not (fsha and k):
@@ -1172,24 +1303,45 @@ def backfill_digest_sha_index(root=None, *, max_files: int = 1000) -> int:
             continue
     return written
 
-def update_swarm_digest_index(root_cid, rel_paths, digest_rel_path, root=None, file_hashes=None, meta=None):
+def update_swarm_digest_index(root_cid, rel_paths, digest_rel_path, root=None, file_hashes=None, meta=None, **isolation):
     base, r_hash = (Path(root) if root is not None else _bu().resolve_bridge_root(None)), _sha(str(root_cid or "default"))[:16]
     idx_dir, paths = base / "00_STATE" / "swarm_digests", ([rel_paths] if isinstance(rel_paths, str) else [str(p) for p in (rel_paths or ()) if str(p).strip()])
     fhashes = {str(k).strip(): str(v).strip().lower() for k, v in file_hashes.items()} if isinstance(file_hashes, dict) else {}
     dmap = {str(k).strip(): str(v).strip() for k, v in digest_rel_path.items()} if isinstance(digest_rel_path, dict) else {}
     def_drp = "" if isinstance(digest_rel_path, dict) else str(digest_rel_path)
+    tags = _digest_tags(meta, isolation)
+    if not tags:
+        return None
+    scoped = tags != {"read_range": "full"}
+    if scoped:
+        # Legacy readers enumerate the top-level indices, so isolate the index too.
+        idx_dir = idx_dir / "scoped" / _digest_area(tags)
+        r_hash = _sha(json.dumps([r_hash, tags, fhashes], sort_keys=True))[:32]
     idx_p = idx_dir / f"{r_hash}.json"
     def _mut():
         raw = _read_json(idx_p) or {"version": 1, "root_cid": str(root_cid or ""), "updated_at": 0.0, "files": {}}
         files, now = raw.setdefault("files", {}) if isinstance(raw.get("files"), dict) else {}, time.time()
         raw["files"], raw["updated_at"] = files, now
+        changed = False
         for rp in paths:
             drp = dmap.get(rp) or dmap.get(os.path.basename(rp)) or def_drp
             if not drp:
                 continue
+            drp = drp.replace("\\", "/")
             prev_ent = files.get(rp) if isinstance(files.get(rp), dict) else {}
             sha = fhashes.get(rp) or fhashes.get(os.path.basename(rp)) or ""
-            ent = {"digest_rel_path": drp, "updated_at": now}
+            if scoped:
+                if not sha or drp.startswith("/") or ".." in drp or not drp.endswith(".md"):
+                    continue
+                # Resolve the producer from its checked key. Never publish a
+                # caller-supplied path or put a broader range into this index.
+                key = compute_digest_key({rp: sha})
+                hit = _scoped_digest(base, tags, sha, key)
+                if not hit or hit["rel_path"] != drp or hit["meta"]["read_range"] != tags["read_range"]:
+                    continue
+            elif not re.fullmatch(r"04_SNAPSHOTS/digests/[a-f0-9]{16}\.md", drp):
+                continue
+            ent = {"digest_rel_path": drp, "updated_at": now, **tags}
             if sha:
                 ent["file_sha256"] = sha
                 if isinstance(meta, dict) and _extract_digest_sha_entry(meta)[0] == sha:
@@ -1199,6 +1351,9 @@ def update_swarm_digest_index(root_cid, rel_paths, digest_rel_path, root=None, f
             elif isinstance(prev_ent.get("file_sha256"), str) and prev_ent.get("digest_rel_path") == drp:
                 ent["file_sha256"] = prev_ent["file_sha256"]
             files[rp] = ent
+            changed = True
+        if not changed:
+            return None
         _save_json(idx_p, raw, fsync=False, sort_keys=False, indent=None)
         return idx_p
     try:

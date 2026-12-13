@@ -456,11 +456,11 @@ def test_agy_guard_emits_bridge_result_consumed_and_digest_metadata(
     # M2 swarm_digest_inlined metadata attachment
     big_sha = hashlib.sha256(big_src.read_bytes()).hexdigest()
     dkey = pool_router.compute_digest_key({"big_mod.py": big_sha}, schema_ver="v1")
-    pool_router.write_file_digest(
+    dig = pool_router.write_file_digest(
         dkey,
         "Module big_mod.py defines fn_0..fn_159 returning integers.",
         meta={"task_id": "t_dig_m2", "files": ["big_mod.py"], "file_hashes": {"big_mod.py": big_sha}},
-        root=broot,
+        root=broot, workspace_hash=pool_router.digest_workspace_hash(proj),
     )
     sw_resp = agy_guard.evaluate_hook(
         "agy",
@@ -501,7 +501,7 @@ def test_agy_guard_emits_bridge_result_consumed_and_digest_metadata(
     assert len(inlined_evs) == 1
     inl = inlined_evs[0]
     assert inl["digest_keys"] == [dkey]
-    assert inl["result_paths"] == [f"04_SNAPSHOTS/digests/{dkey[:16]}.md"]
+    assert inl["result_paths"] == [dig.relative_to(broot).as_posix()]
     assert inl["file_shas"] == [big_sha]
     assert inl["task_ids"] == ["t_dig_m2"]
     assert inl["agy_session_id"] == cid
@@ -621,6 +621,7 @@ def test_tier0_no_false_adoption_truncation_safety_and_digest_key_propagation(
     proj.mkdir()
     shas: Dict[str, str] = {}
     dkeys: Dict[str, str] = {}
+    paths = {}
     for name in ("mod_alpha.py", "mod_beta.py"):
         fp = proj / name
         fp.write_text("\n".join(f"def sym_{name[:5]}_{i}():\n    return {i}" for i in range(150)) + "\n", encoding="utf-8")
@@ -628,12 +629,13 @@ def test_tier0_no_false_adoption_truncation_safety_and_digest_key_propagation(
         dk = pool_router.compute_digest_key({name: sha}, schema_ver="v1")
         shas[name] = sha
         dkeys[name] = dk
-        pool_router.write_file_digest(
+        dig = pool_router.write_file_digest(
             dk,
             f"Summary for {name}: " + ("detail " * 25),
             meta={"task_id": f"tid_{name}", "files": [name], "file_hashes": {name: sha}},
-            root=broot,
+            root=broot, workspace_hash=pool_router.digest_workspace_hash(proj),
         )
+        paths[name] = dig.relative_to(broot).as_posix()
 
     (tdir / "guard_funnel.jsonl").unlink()
     resp = agy_guard.evaluate_hook(
@@ -650,8 +652,8 @@ def test_tier0_no_false_adoption_truncation_safety_and_digest_key_propagation(
         },
     )
     brief_out = (resp.get("overwrite") or {}).get("brief") or ""
-    assert f"04_SNAPSHOTS/digests/{dkeys['mod_alpha.py'][:16]}.md" in brief_out
-    assert f"04_SNAPSHOTS/digests/{dkeys['mod_beta.py'][:16]}.md" not in brief_out
+    assert paths["mod_alpha.py"] in brief_out
+    assert paths["mod_beta.py"] not in brief_out
 
     inlined = [e for e in _read_jsonl(tdir / "guard_funnel.jsonl") if e.get("event") == "swarm_digest_inlined"]
     assert len(inlined) == 1

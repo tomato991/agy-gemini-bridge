@@ -71,6 +71,7 @@ class contextlib_suppress_os:
 def _base_cfg() -> Dict[str, Any]:
     return {
         "swarm_sidecar_enabled": True,
+        "sidecar_idle_prefetch": True,  # Exercise the opt-in P1.5/P2 scheduler.
         "swarm_sidecar_interval_s": 5.0,
         "local_llm_model": "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M",
         "max_parallel_tabs": 4,

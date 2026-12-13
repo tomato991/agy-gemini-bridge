@@ -64,6 +64,12 @@ _GUARD_DEFAULTS: Dict[str, Any] = {
     "model_switch_guard": False,
     "compact_hook_nudges": False,
     "wave10_holdout_pct": 0,
+    "sidecar_idle_prefetch": False,
+    "worker_cli_canary_enabled": False,
+    "worker_cli_canary_lane": "swarm-review",
+    "worker_cli_canary_workspace": "",
+    "worker_cli_canary_allowed_paths": [],
+    "worker_cli_canary_permission_scope": "",
     "sync_max_wait_s": 90.0,
     "output_discipline_guard": False,
     "local_4b_triage_only": False,
@@ -239,7 +245,9 @@ def load_guard_config_normalized(path: Optional[PathLike] = None, *, env: Option
     cfg["trigger_sensitivity"] = normalize_trigger_sensitivity(str(se.get("AGY_BRIDGE_TRIGGER_SENSITIVITY") or "").strip() or raw.get("trigger_sensitivity"))
     cfg["auto_warm_daemon"] = bool(raw["auto_warm_daemon"]) if raw.get("auto_warm_daemon") is not None else (pol == "warm-pool")
     for k, dv in _GUARD_DEFAULTS.items():
-        if isinstance(dv, bool):
+        if k in ("worker_cli_canary_enabled", "sidecar_idle_prefetch"):
+            cfg[k] = raw.get(k) is True  # Never turn "false", 1, etc. into permission.
+        elif isinstance(dv, bool):
             cfg[k] = bool(cfg.get(k, dv))
     for ek, ck in _ENV_BOOLS:
         if (ev := _env_flag(se, ek)) is not None:
@@ -769,14 +777,19 @@ def _scan_tier0_hits(raw: bytes, pat: Any, is_md: bool) -> List[Tuple[str, int]]
 
 def build_tier0_file_map(path: PathLike, rel_label: str, max_symbols: int = 12) -> Tuple[int, str, str]:
     """O(N) incremental byte-regex cross-language file map returning (line_count, sha256_hex, compact_map_str)."""
-    import hashlib
     try:
         raw = Path(path).read_bytes()
     except OSError:
         return 0, "", ""
+    return tier0_snapshot_map(raw, rel_label or str(path), max_symbols)
+
+
+def tier0_snapshot_map(raw: bytes, rel_label: str, max_symbols: int = 12, *, first_line: int = 1) -> Tuple[int, str, str]:
+    """Build a local outline from the already-authorized bytes, never reopening a path."""
+    import hashlib
     sha = hashlib.sha256(raw).hexdigest()
     lc = 0 if not raw else (raw.count(b"\n") + (0 if raw.endswith(b"\n") else 1))
-    fam = _TIER0_EXT_FAMILY.get(os.path.splitext(str(rel_label or path))[1].lower())
+    fam = _TIER0_EXT_FAMILY.get(os.path.splitext(rel_label)[1].lower())
     cap = max(1, int(max_symbols))
     hits: List[Tuple[str, int]] = []
     if fam and (pat := _tier0_regex(fam)) is not None and raw:
@@ -790,9 +803,9 @@ def build_tier0_file_map(path: PathLike, rel_label: str, max_symbols: int = 12) 
         if len(spans) > cap:
             keep = sorted(sorted(range(len(spans)), key=lambda i: (-(spans[i][2] - spans[i][1]), spans[i][1]))[:cap])
             spans = [spans[i] for i in keep]
-        body = ", ".join(f"{nm}:L{s}-L{e}" for nm, s, e in spans)
+        body = ", ".join(f"{nm}:L{s + first_line - 1}-L{e + first_line - 1}" for nm, s, e in spans)
     else:
-        body = f"L1-L{max(1, lc)}"
+        body = f"L{first_line}-L{first_line + max(1, lc) - 1}"
     return lc, sha, f"{rel_label} ({lc}L): {body}"
 
 
@@ -845,6 +858,13 @@ def resolve_git_common_dir(path: PathLike) -> Optional[str]:
                 gp = cwd / gp
             return os.path.realpath(str(gp))
     return None
+
+
+def digest_workspace_hash(workspace_path: PathLike) -> str:
+    """Full, canonical workspace identity for digest isolation (not a telemetry prefix)."""
+    import hashlib
+    path = os.path.realpath(os.path.expanduser(os.fspath(workspace_path)))
+    return hashlib.sha256(path.encode("utf-8")).hexdigest()
 
 
 def is_digest_cached_on_disk(
