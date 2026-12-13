@@ -2348,7 +2348,8 @@ def cmd_handoff(args: argparse.Namespace) -> Dict[str, Any]:
 
 def cmd_usage(args: argparse.Namespace) -> Union[Dict[str, Any], str]:
     ur = _mod("usage_report")
-    rep = ur.build_usage_report(resolve_bridge_root(args.bridge_root), days=int(getattr(args, "days", 14)), today_only=bool(getattr(args, "today", False)), since_iso=getattr(args, "since", None), until_iso=getattr(args, "until", None), include_synthetic=bool(getattr(args, "include_synthetic", False)), model_filter=getattr(args, "model", None), channel_filter=getattr(args, "channel", None), task_type_filter=getattr(args, "task_type", None), include_uncollected=bool(getattr(args, "include_uncollected", False)))
+    bdir = Path(args.brain_dir).expanduser() if getattr(args, "brain_dir", None) else None
+    rep = ur.build_usage_report(resolve_bridge_root(args.bridge_root), days=int(getattr(args, "days", 14)), today_only=bool(getattr(args, "today", False)), since_iso=getattr(args, "since", None), until_iso=getattr(args, "until", None), include_synthetic=bool(getattr(args, "include_synthetic", False)), model_filter=getattr(args, "model", None), channel_filter=getattr(args, "channel", None), task_type_filter=getattr(args, "task_type", None), include_uncollected=bool(getattr(args, "include_uncollected", False)), brain_dir=bdir, agy_source=str(getattr(args, "source", "all") or "all"))
     return rep if getattr(args, "json", False) else ur.render_usage_terminal(rep, show_cost=bool(getattr(args, "show_cost", False)))
 
 def cmd_autopilot(args: argparse.Namespace) -> Dict[str, Any]:
@@ -2412,7 +2413,7 @@ _CLI_SPECS = (
     ("sync-worker", "Inspect or flush asynchronous Drive sync_queue.jsonl", ("action[run-once|status]",)),
     ("github-pull", "Fetch and inspect an isolated agy-bridge/<taskId> GitHub MCP writeback branch", (("--task-id", {"required": True}), "--project", "--git-remote", "--no-fetch!", "--checkout!")),
     ("handoff", "Generate a sanitized <=24 KiB HANDOFF.md packet from an Antigravity brain session", ("--from-brain=latest", "--project", "--max-kb:int=16", "--brain-turns:int=6", "--out", "--synthetic!")),
-    ("usage", "Query bridge invocation counts, token consumption, AGY savings, and auto-trigger funnel (`bridge-usage`)", ("--days:int=14", "--today!", "--since", "--until", "--show-cost!", "--include-synthetic!", "--include-uncollected!", "--model", "--channel", "--task-type", "--json!")),
+    ("usage", "Query bridge invocation counts, token consumption, AGY savings, and auto-trigger funnel (`bridge-usage`)", ("--days:int=14", "--today!", "--since", "--until", "--show-cost!", "--include-synthetic!", "--include-uncollected!", "--model", "--channel", "--task-type", "--source=all[all|app|cli]", "--brain-dir", "--json!")),
     ("autopilot", "Toggle persistent background auto-offload autopilot (on | off | status)", ("action[on|off|status]", "--mode=advisory[advisory|hybrid|enforce|shadow]", "--no-everyday!", "--no-bg-dispatch!", "--no-warm!", "--stop-daemon!", "--keep-mode=None[off|shadow|advisory]")),
     ("jobs", "Inspect, wait for, or cancel background autopilot bridge jobs", ("action[list|status|wait|cancel]", "--job-id", "--status=None[queued|running|done|error|cancelled]", "--limit:int=20", "--timeout:float=90.0", "--include-result!")),
     ("submit", "Atomically write external result to 02_OUTBOX", (("--task-id", {"required": True}), "--file", "--clipboard!", "--synthetic?")),

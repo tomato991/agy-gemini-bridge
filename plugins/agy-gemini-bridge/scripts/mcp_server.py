@@ -301,6 +301,7 @@ TOOL_DEFINITIONS = [
         "since": _prop("string", "ISO-8601 start timestamp."), "until": _prop("string", "ISO-8601 end timestamp."),
         "show_cost": _prop("boolean", "Include 1x API-equiv USD column."), "model": _prop("string", "Model filter."), "channel": _prop("string", "Channel filter."),
         "task_type": _prop("string", "Task type filter."), "include_synthetic": _prop("boolean", "Include synthetic events."),
+        "source": _prop("string", "Antigravity transcript source ('all', 'app', or 'cli'; default 'all').", enum=("all", "app", "cli")),
         "format": _prop("string", "Output format ('summary' or 'json').", enum=("summary", "json")), "toolSummary": _prop("string", "Optional brief 2-5 word summary."),
     }),
 ]
@@ -620,7 +621,7 @@ def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
 
 def _handle_usage_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     import usage_report
-    rep = usage_report.build_usage_report(resolve_bridge_root(None), days=int(args["days"]) if args.get("days") is not None else 14, today_only=bool(args.get("today", False)), since_iso=args.get("since") or None, until_iso=args.get("until") or None, include_synthetic=bool(args.get("include_synthetic", False)), model_filter=args.get("model") or None, channel_filter=args.get("channel") or None, task_type_filter=args.get("task_type") or None)
+    rep = usage_report.build_usage_report(resolve_bridge_root(None), days=int(args["days"]) if args.get("days") is not None else 14, today_only=bool(args.get("today", False)), since_iso=args.get("since") or None, until_iso=args.get("until") or None, include_synthetic=bool(args.get("include_synthetic", False)), model_filter=args.get("model") or None, channel_filter=args.get("channel") or None, task_type_filter=args.get("task_type") or None, agy_source=_s(args, "source", "all").lower() or "all")
     return _json_resp(rep) if _s(args, "format", "summary").lower() == "json" else (usage_report.render_usage_terminal(rep, show_cost=bool(args.get("show_cost", False))), False)
 
 def maybe_refresh_local_llm_health_async(ctx=None, *, force: bool = False, stale_after_s: float = 150.0, ttl_s: float = 180.0) -> bool:

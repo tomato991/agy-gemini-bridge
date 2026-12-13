@@ -15,7 +15,7 @@ import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import analytics
 from _bridge_util import (
@@ -1123,6 +1123,7 @@ def _summarize_transcript_window_ext(
     *,
     since_ts: Optional[float],
     until_ts: Optional[float],
+    exclude_sids: Optional[Set[str]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Aggregate official AGY metrics and Wave 8 transcript extensions over [since_ts, until_ts)."""
     total_dirs, settled_all, s_idx, recent_items, dir_gen = _list_transcript_files(brain_dir, since_ts)
@@ -1134,13 +1135,15 @@ def _summarize_transcript_window_ext(
     cli_home = brain_dir.parent if brain_dir.name == "brain" else None
     tl, tl_ep, tl_hash = _load_account_timeline(cli_home)
     pricing = _load_tx_pricing(cli_home)
+    use_mem_cache = not exclude_sids
     settled_tag = (dir_gen, since_ts)
     recent_sig = tuple(sorted((p, _stat_tuple(st)) for p, st in recent_items))
     snap_key = (str(brain_dir), since_ts, until_ts, tl_hash)
-    with _CACHE_LOCK:
-        mem_snap = _MEM_SNAP_CACHE.get(snap_key)
-    if mem_snap is not None and mem_snap[0] == (settled_tag, recent_sig):
-        return dict(mem_snap[1]), mem_snap[2]
+    if use_mem_cache:
+        with _CACHE_LOCK:
+            mem_snap = _MEM_SNAP_CACHE.get(snap_key)
+        if mem_snap is not None and mem_snap[0] == (settled_tag, recent_sig):
+            return dict(mem_snap[1]), mem_snap[2]
 
     cache_path = _tx_cache_path()
     with _CACHE_LOCK:
@@ -1246,6 +1249,8 @@ def _summarize_transcript_window_ext(
 
             p_parts = p_str.rsplit("/", 4)
             sess_id = p_parts[1] if len(p_parts) == 5 else Path(p_str).parents[2].name
+            if exclude_sids and sess_id in exclude_sids:
+                continue
             s_eps: List[float] = []
             s_ks: List[int] = []
             s_epochs: List[int] = []
@@ -1343,11 +1348,11 @@ def _summarize_transcript_window_ext(
 
     s_agg_key = (str(brain_dir), since_ts, until_ts, tl_hash, settled_tag)
     with _CACHE_LOCK:
-        s_agg = _MEM_SETTLED_AGG_CACHE.get(s_agg_key) if dir_gen > 0 else None
+        s_agg = _MEM_SETTLED_AGG_CACHE.get(s_agg_key) if (dir_gen > 0 and use_mem_cache) else None
     if s_agg is None:
         s_rows = [(p_str, st_tup, mt) for p_str, _st, mt, st_tup in settled_all[s_idx:]]
         s_agg = _accumulate_items(s_rows)
-        if dir_gen > 0:
+        if dir_gen > 0 and use_mem_cache:
             with _CACHE_LOCK:
                 if len(_MEM_SETTLED_AGG_CACHE) >= 32:
                     _MEM_SETTLED_AGG_CACHE.clear()
@@ -1417,11 +1422,153 @@ def _summarize_transcript_window_ext(
         "nonbridge_ttl_mid_zero_tokens": nb_ttl_toks,
         "nonbridge_ttl_mid_zero_steps": nb_ttl_steps,
     }
-    with _CACHE_LOCK:
-        if len(_MEM_SNAP_CACHE) >= 32:
-            _MEM_SNAP_CACHE.clear()
-        _MEM_SNAP_CACHE[snap_key] = ((settled_tag, recent_sig), res, tx_ext)
+    if use_mem_cache:
+        with _CACHE_LOCK:
+            if len(_MEM_SNAP_CACHE) >= 32:
+                _MEM_SNAP_CACHE.clear()
+            _MEM_SNAP_CACHE[snap_key] = ((settled_tag, recent_sig), res, tx_ext)
     return dict(res), tx_ext
+
+
+VALID_AGY_SOURCES = ("all", "app", "cli")
+
+
+def _dir_has_subdir(path: Path) -> bool:
+    try:
+        with os.scandir(str(path)) as it:
+            return any(ent.is_dir(follow_symlinks=False) for ent in it)
+    except OSError:
+        return False
+
+
+def resolve_agy_brain_dirs(
+    brain_dir: Optional[Path] = None,
+    agy_source: str = "all",
+) -> List[Tuple[str, Path]]:
+    """Resolve ordered (client_label, brain_dir) pairs for Antigravity App and/or CLI."""
+    if brain_dir is not None:
+        p = Path(brain_dir).expanduser()
+        label = "app" if p.parent.name == "antigravity" else ("cli" if p.parent.name == "antigravity-cli" else "custom")
+        return [(label, p)]
+    src = str(agy_source or "all").strip().lower()
+    if src not in VALID_AGY_SOURCES:
+        raise ValueError(f"Unsupported agy_source {agy_source!r}; expected one of {VALID_AGY_SOURCES}")
+    home = Path(os.path.expanduser("~"))
+    cli_p = home / ".gemini" / "antigravity-cli" / "brain"
+    app_p = home / ".gemini" / "antigravity" / "brain"
+    if src == "cli":
+        return [("cli", cli_p)]
+    if src == "app":
+        return [("app", app_p)]
+    out: List[Tuple[str, Path]] = []
+    seen_real: Set[str] = set()
+    for lbl, cand in (("cli", cli_p), ("app", app_p)):
+        if not cand.is_dir() or not _dir_has_subdir(cand):
+            continue
+        real = os.path.realpath(str(cand))
+        if real in seen_real:
+            continue
+        seen_real.add(real)
+        out.append((lbl, cand))
+    return out or [("cli", cli_p)]
+
+
+def _client_source_summary(res: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "steps": int(res.get("steps") or 0),
+        "total_input_tokens": int(res.get("total_input_tokens") or 0),
+        "uncached_input_tokens": int(res.get("uncached_input_tokens") or 0),
+        "cache_read_tokens": int(res.get("cache_read_tokens") or 0),
+        "output_tokens": int(res.get("output_tokens") or 0),
+        "mid_zero_steps": int(res.get("mid_zero_steps") or 0),
+        "cache_hit_rate_pct": round(float(res.get("cache_hit_rate_pct") or 0.0), 2),
+        "est_cost_usd": round(float(res.get("est_cost_usd") or 0.0), 4),
+    }
+
+
+def _summarize_transcript_sources_ext(
+    sources: Sequence[Tuple[str, Path]],
+    *,
+    since_ts: Optional[float],
+    until_ts: Optional[float],
+    agy_source: str = "all",
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Aggregate one or more Antigravity brain directories (App + CLI) with exact session deduplication."""
+    collected: List[Tuple[str, Path, Dict[str, Any], Dict[str, Any]]] = []
+    seen_sids: Set[str] = set()
+    for lbl, bdir in sources:
+        res, ext = _summarize_transcript_window_ext(bdir, since_ts=since_ts, until_ts=until_ts)
+        if res is None or ext is None:
+            continue
+        cur_sids = set((ext.get("session_canonical") or {}).values())
+        if seen_sids and (cur_sids & seen_sids):
+            res, ext = _summarize_transcript_window_ext(bdir, since_ts=since_ts, until_ts=until_ts, exclude_sids=seen_sids)
+            if res is None or ext is None:
+                continue
+            cur_sids = set((ext.get("session_canonical") or {}).values())
+        seen_sids.update(cur_sids)
+        collected.append((lbl, bdir, res, ext))
+    if not collected:
+        return None, None
+    by_src = {lbl: _client_source_summary(res) for lbl, _, res, _ in collected}
+    dirs_map = {lbl: str(bdir) for lbl, bdir, _, _ in collected}
+    if len(collected) == 1:
+        _, _, res0, ext0 = collected[0]
+        out_res = dict(res0)
+        out_res["agy_source"] = str(agy_source or "all").strip().lower()
+        out_res["by_client_source"] = by_src
+        out_res["brain_dirs"] = dirs_map
+        return out_res, ext0
+    steps = sum(int(r["steps"]) for _, _, r, _ in collected)
+    cold_z = sum(int(r["cold_zero_steps"]) for _, _, r, _ in collected)
+    mid_z = sum(int(r["mid_zero_steps"]) for _, _, r, _ in collected)
+    mid_in = sum(int(r["mid_zero_input_tokens"]) for _, _, r, _ in collected)
+    cr = sum(int(r["cache_read_tokens"]) for _, _, r, _ in collected)
+    unc = sum(int(r["uncached_input_tokens"]) for _, _, r, _ in collected)
+    out_t = sum(int(r["output_tokens"]) for _, _, r, _ in collected)
+    tot_cost = sum(float(r["est_cost_usd"]) for _, _, r, _ in collected)
+    tot_in = unc + cr
+    merged_res: Dict[str, Any] = {
+        "steps": steps,
+        "avg_input_per_step": round(tot_in / steps) if steps > 0 else 0,
+        "total_input_tokens": tot_in,
+        "uncached_input_tokens": unc,
+        "cache_read_tokens": cr,
+        "output_tokens": out_t,
+        "cold_zero_steps": cold_z,
+        "mid_zero_steps": mid_z,
+        "mid_zero_input_tokens": mid_in,
+        "cache_hit_rate_pct": round((100.0 * cr / tot_in) if tot_in > 0 else 0.0, 2),
+        "mid_zero_rate_pct": round((100.0 * mid_z / steps) if steps > 0 else 0.0, 2),
+        "est_cost_usd": round(tot_cost, 4),
+        "agy_source": str(agy_source or "all").strip().lower(),
+        "by_client_source": by_src,
+        "brain_dirs": dirs_map,
+    }
+    sess_steps: Dict[str, Tuple[List[float], List[int], List[int]]] = {}
+    sess_canon: Dict[str, str] = {}
+    mid_wins: List[_MidWindow] = []
+    heavy_j: List[Tuple[str, float, int]] = []
+    nb_toks = nb_steps = 0
+    for _, _, _, ext in collected:
+        sess_steps.update(ext.get("session_steps") or {})
+        sess_canon.update(ext.get("session_canonical") or {})
+        mid_wins.extend(ext.get("mid_zero_windows") or ())
+        heavy_j.extend(ext.get("heavy_jumps") or ())
+        nb_toks += int(ext.get("nonbridge_ttl_mid_zero_tokens") or 0)
+        nb_steps += int(ext.get("nonbridge_ttl_mid_zero_steps") or 0)
+    merged_ext: Dict[str, Any] = {
+        "session_steps": sess_steps,
+        "session_canonical": sess_canon,
+        "mid_zero_windows": mid_wins,
+        "heavy_jumps": heavy_j,
+        "mid_zero_input_tokens": mid_in,
+        "uncached_input_tokens": unc,
+        "cache_read_tokens": cr,
+        "nonbridge_ttl_mid_zero_tokens": nb_toks,
+        "nonbridge_ttl_mid_zero_steps": nb_steps,
+    }
+    return merged_res, merged_ext
 
 
 def _format_official_snapshot(
@@ -1453,6 +1600,12 @@ def _format_official_snapshot(
         snap["total_fresh_tokens"] = 0
         snap["mid_zero_input_tokens"] = 0
         snap["non_mid_zero_fresh_tokens"] = 0
+    if isinstance(s.get("agy_source"), str):
+        snap["agy_source"] = s["agy_source"]
+    if isinstance(s.get("by_client_source"), dict):
+        snap["by_client_source"] = s["by_client_source"]
+    if isinstance(s.get("brain_dirs"), dict):
+        snap["brain_dirs"] = s["brain_dirs"]
     return snap
 
 
@@ -1517,6 +1670,7 @@ def _load_official_agy_snapshot_with_tx(
     today_only: bool = False,
     days: int = 14,
     brain_dir: Optional[Path] = None,
+    agy_source: str = "all",
     include_tx: bool = True,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Load official AGY usage stats and optional Wave 8 transcript extensions for [since_ts, until_ts)."""
@@ -1527,7 +1681,8 @@ def _load_official_agy_snapshot_with_tx(
         today_only=today_only,
         days=days,
     )
-    target_brain = Path(brain_dir).expanduser() if brain_dir is not None else (Path(os.path.expanduser("~")) / ".gemini" / "antigravity-cli" / "brain")
+    sources = resolve_agy_brain_dirs(brain_dir=brain_dir, agy_source=agy_source)
+    has_app_source = any(lbl == "app" for lbl, _ in sources)
 
     if usage_json_path is not None:
         snap = _snapshot_from_json_file(
@@ -1540,7 +1695,7 @@ def _load_official_agy_snapshot_with_tx(
             days=days,
         )
         tx_ext = (
-            _summarize_transcript_window_ext(target_brain, since_ts=eff_since, until_ts=eff_until)[1]
+            _summarize_transcript_sources_ext(sources, since_ts=eff_since, until_ts=eff_until, agy_source=agy_source)[1]
             if (include_tx and brain_dir is not None)
             else None
         )
@@ -1549,24 +1704,24 @@ def _load_official_agy_snapshot_with_tx(
     default_json = analytics.DEFAULT_USAGE_JSON_PATH.expanduser()
     is_default_14d = hours is None and not today_only and since_ts is None and until_ts is None and int(days) == 14
 
-    if is_default_14d and brain_dir is None:
+    if is_default_14d and brain_dir is None and not has_app_source:
         raw = analytics._read_json_cached(default_json)
         if isinstance(raw, dict) and isinstance(raw.get("summary"), dict):
             if raw.get("days_filter") == 14 and raw.get("since_ts") is None and raw.get("until_ts") is None:
                 _ga, _bd, s, _m = analytics._extract_usage_summary(raw)
                 snap = _format_official_snapshot(s, direct_saved=direct_saved, window_label="14d", window_matched=True, from_transcripts=False)
                 tx_ext = (
-                    _summarize_transcript_window_ext(target_brain, since_ts=eff_since, until_ts=eff_until)[1]
-                    if (include_tx and target_brain.is_dir())
+                    _summarize_transcript_sources_ext(sources, since_ts=eff_since, until_ts=eff_until, agy_source=agy_source)[1]
+                    if (include_tx and any(d.is_dir() for _, d in sources))
                     else None
                 )
                 return snap, tx_ext
 
-    tx_sum, tx_ext = _summarize_transcript_window_ext(target_brain, since_ts=eff_since, until_ts=eff_until)
+    tx_sum, tx_ext = _summarize_transcript_sources_ext(sources, since_ts=eff_since, until_ts=eff_until, agy_source=agy_source)
     if tx_sum is not None:
         return _format_official_snapshot(tx_sum, direct_saved=direct_saved, window_label=w_lbl, window_matched=True, from_transcripts=True), tx_ext
 
-    if brain_dir is None:
+    if brain_dir is None and str(agy_source or "all").strip().lower() != "app":
         snap = _snapshot_from_json_file(
             default_json,
             direct_saved=direct_saved,
@@ -2815,32 +2970,41 @@ def _holdout_summary(sess_metrics, assignments):
 
 
 def compute_wave10_cpt_diagnostics(
-    brain_dir: Optional[Path],
+    brain_dir: Optional[Union[Path, Sequence[Path]]],
     *,
     since_ts: Optional[float] = None,
     until_ts: Optional[float] = None,
     telemetry_dir: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
     """Compute Wave 10 CPT real-USD ledger (U/C/O), fine-gap P(miss|gap), 50K eviction, thinking-switch, deny-bypass, re-read, and holdout A/B diagnostics."""
-    if brain_dir is None or not brain_dir.is_dir():
+    if brain_dir is None:
+        return None
+    dirs = [Path(brain_dir)] if isinstance(brain_dir, (str, Path)) else [Path(d) for d in brain_dir]
+    dirs = [d for d in dirs if d.is_dir()]
+    if not dirs:
         return None
     eff_since = float(since_ts) if since_ts is not None else 0.0
     eff_until = float(until_ts) if until_ts is not None else (time.time() + 60.0)
-    tx_paths: List[Tuple[str, Path, int, int]] = []
-    with contextlib.suppress(OSError):
-        for ent in os.scandir(brain_dir):
-            if not ent.is_dir():
-                continue
-            cand = Path(ent.path) / ".system_generated" / "logs" / "transcript.jsonl"
-            with contextlib.suppress(OSError):
-                st = cand.stat()
-                if cand.is_file() and st.st_mtime >= eff_since:
-                    tx_paths.append((ent.name, cand, int(st.st_size), int(st.st_mtime_ns)))
+    by_sid: Dict[str, Tuple[str, Path, int, int]] = {}
+    for bdir in dirs:
+        with contextlib.suppress(OSError):
+            for ent in os.scandir(bdir):
+                if not ent.is_dir():
+                    continue
+                cand = Path(ent.path) / ".system_generated" / "logs" / "transcript.jsonl"
+                with contextlib.suppress(OSError):
+                    st = cand.stat()
+                    if cand.is_file() and st.st_mtime >= eff_since:
+                        row = (ent.name, cand, int(st.st_size), int(st.st_mtime_ns))
+                        prev_row = by_sid.get(ent.name)
+                        if prev_row is None or (row[3], row[2]) > (prev_row[3], prev_row[2]):
+                            by_sid[ent.name] = row
+    tx_paths: List[Tuple[str, Path, int, int]] = list(by_sid.values())
     if not tx_paths:
         return None
     gf_sig = tuple(analytics._collect_stamps(telemetry_dir, analytics._resolve_funnel_max_archives())[0]) if telemetry_dir else ()
     sig = tuple(sorted((x[0], x[2], x[3]) for x in tx_paths))
-    ck = (str(brain_dir), str(telemetry_dir or ""), round(eff_since, 1), round(eff_until, 1), sig, gf_sig)
+    ck = (tuple(str(d) for d in dirs), str(telemetry_dir or ""), round(eff_since, 1), round(eff_until, 1), sig, gf_sig)
     with _CACHE_LOCK:
         if ck in _MEM_W10_CPT_CACHE:
             return copy.deepcopy(_MEM_W10_CPT_CACHE[ck])
@@ -3475,7 +3639,7 @@ def build_usage_report(
     bridge_root: Path, *, days: int = 14, today_only: bool = False, since_iso: Optional[str] = None, until_iso: Optional[str] = None,
     hours: Optional[float] = None, include_synthetic: bool = False, model_filter: Optional[str] = None, channel_filter: Optional[str] = None,
     task_type_filter: Optional[str] = None, include_uncollected: bool = False, usage_json_path: Optional[Path] = None,
-    brain_dir: Optional[Path] = None,
+    brain_dir: Optional[Path] = None, agy_source: str = "all",
 ) -> Dict[str, Any]:
     """Build consolidated bridge invocation, token consumption, AGY savings, and auto-trigger report."""
     t_dir, today_str = analytics.resolve_telemetry_dir(bridge_root), analytics._local_today_str()
@@ -3555,6 +3719,7 @@ def build_usage_report(
         today_only=bool(today_only),
         days=int(days),
         brain_dir=brain_dir,
+        agy_source=agy_source,
         include_tx=True,
     )
     candidates = off.get("realized_candidates") or []
@@ -3594,8 +3759,8 @@ def build_usage_report(
     wave8_metrics["diagnostics"]["mid_zero_buckets"] = buckets
     ledger = {k: v for segment in ("input_saved", "cache_retention")
               for k, v in wave8_metrics[segment].items() if k.startswith(("s_in_", "delta_c_", "clawback_"))}
-    w10_brain = Path(brain_dir).expanduser() if brain_dir is not None else (Path(os.path.expanduser("~")) / ".gemini" / "antigravity-cli" / "brain")
-    wave10_cpt = compute_wave10_cpt_diagnostics(w10_brain, since_ts=since_ts, until_ts=until_ts, telemetry_dir=t_dir) if (since_ts is not None or brain_dir is not None) else None
+    w10_brains = [d for _, d in resolve_agy_brain_dirs(brain_dir=brain_dir, agy_source=agy_source)]
+    wave10_cpt = compute_wave10_cpt_diagnostics(w10_brains, since_ts=since_ts, until_ts=until_ts, telemetry_dir=t_dir) if (since_ts is not None or brain_dir is not None) else None
     multi_host_savings = _summarize_multi_host_savings(t_dir, since_ts=since_ts, until_ts=until_ts, include_synthetic=bool(include_synthetic))
     _strip_trig = ("triggers_by_day", "followed_by_day", "trigger_events_ts", "adoption_events_ts", "consumed_refs", "read_refs", "wave15a_refs")
     audit = _zero_step_read_audit(auto_trig.get("read_refs") or [])
@@ -3677,6 +3842,12 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
             *([f" | ApiEquiv ~${float(snap.get('est_cost_usd', 0.0)):.2f} (ref only)"] if show_cost else []),
         ])
         lines.append(f"   {hdr:<16}: {_fmt_int(snap.get('steps', 0))} steps | avg_in={_ft(snap.get('avg_input_per_step'))}/step | cache_hit={float(snap.get('cache_hit_rate_pct', 0.0)):.2f}% | mid_zero={_fmt_int(snap.get('mid_zero_steps', 0))} ({float(snap.get('mid_zero_rate_pct', 0.0)):.2f}%){ex}")
+        if isinstance((bcs := snap.get("by_client_source")), dict) and (len(bcs) > 1 or "app" in bcs):
+            parts = [
+                f"{ck}={_fmt_int(cv.get('steps', 0))} steps ({_ft(cv.get('total_input_tokens'))} in, {float(cv.get('cache_hit_rate_pct', 0.0)):.1f}% hit)"
+                for ck, cv in sorted(bcs.items())
+            ]
+            lines.append(f"   AGY Clients     : {' | '.join(parts)}")
     if isinstance((w10 := report.get("wave10_cpt")), dict) and int(w10.get("window_steps") or 0) > 0:
         cb = w10.get("cost_breakdown") or {}
         da = w10.get("deny_followup_audit") or {}
