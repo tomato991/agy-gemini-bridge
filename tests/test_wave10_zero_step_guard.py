@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import sys
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -51,7 +51,7 @@ def _setup_env(monkeypatch, tmp_path: Path, cfg_updates: dict):
     return cfg_dir, tel_dir, b_root
 
 
-def test_w10_7_zero_step_allows_pre_and_overwrites_post_once(monkeypatch, tmp_path):
+def test_legacy_zero_step_never_substitutes_unknown_native_reads(monkeypatch, tmp_path):
     _setup_env(monkeypatch, tmp_path, {})
     g = _load_guard()
     monkeypatch.setattr(g, "_is_whitelisted_path", lambda p, extra=(): False)
@@ -76,12 +76,10 @@ def test_w10_7_zero_step_allows_pre_and_overwrites_post_once(monkeypatch, tmp_pa
         "toolResponse": {"output": raw_txt},
     }
     post_res = g.evaluate_hook("agy", "PostToolUse", post_payload)
-    assert "overwriteResult" in post_res
-    assert "[Digest View:" in post_res["overwriteResult"]
-    assert "replaced in-place" in post_res["overwriteResult"]
-    assert len(post_res["overwriteResult"]) < len(raw_txt)
+    assert post_res == {}
+    assert g.evaluate_hook("agy", "PostToolUse", post_payload) == {}
 
-    # Second read of same file passes verbatim (1-shot digest safety) and logs zero_step_read_reread
+    # A second raw read is not a digest reread if no digest was consumed.
     post_payload2 = {
         "conversationId": "conv_zs_1",
         "cwd": str(tmp_path),
@@ -91,8 +89,17 @@ def test_w10_7_zero_step_allows_pre_and_overwrites_post_once(monkeypatch, tmp_pa
     post_res2 = g.evaluate_hook("agy", "PostToolUse", post_payload2)
     assert "overwriteResult" not in post_res2
     funnel_txt = (tmp_path / "telemetry" / "guard_funnel.jsonl").read_text(encoding="utf-8")
-    assert "zero_step_read_overwritten" in funnel_txt
-    assert "zero_step_read_reread" in funnel_txt
+    assert "zero_step_read_overwritten" not in funnel_txt
+    assert "bridge_result_consumed" not in funnel_txt
+    assert "zero_step_read_reread" not in funnel_txt
+    rows = [json.loads(line) for line in funnel_txt.splitlines()]
+    reads = [r for r in rows if r["event"] == "read_observed"]
+    assert len(reads) == 2
+    assert reads[0]["read_range"] == "full"
+    assert reads[0]["raw_bytes"] == len(raw_txt.encode())
+    assert reads[0]["file_hash"] == g._sha256_short(str(big_py.resolve()), 12)
+    assert reads[0]["artifact_content_sha256"] == hashlib.sha256(big_py.read_bytes()).hexdigest()
+    assert str(big_py) not in funnel_txt and "helper_0" not in funnel_txt
 
 
 def test_w10_6_suppresses_180k_handoff_mid_edit_unless_emergency(monkeypatch, tmp_path):
@@ -157,19 +164,22 @@ def test_w10_7_edit_intent_and_narrow_slice_pass_verbatim(monkeypatch, tmp_path)
     assert "overwriteResult" not in g.evaluate_hook("agy", "PostToolUse", mut_post)
 
 
-def test_w10_7_extreme_and_minified_still_hard_deny(monkeypatch, tmp_path):
-    _setup_env(monkeypatch, tmp_path, {"zero_step_extreme_deny_bytes": 40000})
+@pytest.mark.parametrize("mode", ["advisory", "hybrid", "enforce"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_extreme_and_minified_route_without_block_or_replacement(monkeypatch, tmp_path, mode, legacy):
+    _setup_env(monkeypatch, tmp_path, {"mode": mode, "zero_step_read_guard": legacy, "warn_once_deny": True})
     g = _load_guard()
     monkeypatch.setattr(g, "_is_whitelisted_path", lambda p, extra=(): False)
     huge_py = tmp_path / "huge.py"
-    huge_py.write_text("x = 1234567890\n" * 3500, encoding="utf-8")
+    huge_py.write_text("x = 1234567890\n" * 8192, encoding="utf-8")
+    assert huge_py.stat().st_size == 120 * 1024
     res_huge = g.evaluate_hook(
         "agy",
         "PreToolUse",
         {"conversationId": "conv_ext", "cwd": str(tmp_path), "toolCall": {"id": "tc_e1", "name": "read_file", "args": {"Path": str(huge_py)}}},
     )
-    assert res_huge.get("decision") == "deny"
-    assert "Extreme unbounded read" in res_huge.get("reason", "")
+    assert res_huge["decision"] == "allow"
+    assert "large unbounded read" in json.dumps(res_huge).lower()
 
     min_js = tmp_path / "bundle.min.js"
     min_js.write_text(("var a=1;function f(){return a+1;}" * 100 + "\n") * 10, encoding="utf-8")
@@ -178,8 +188,20 @@ def test_w10_7_extreme_and_minified_still_hard_deny(monkeypatch, tmp_path):
         "PreToolUse",
         {"conversationId": "conv_min", "cwd": str(tmp_path), "toolCall": {"id": "tc_m1", "name": "read_file", "args": {"Path": str(min_js)}}},
     )
-    assert res_min.get("decision") == "deny"
-    assert "minified" in res_min.get("reason", "").lower()
+    assert res_min["decision"] == "allow"
+    assert "minified" in json.dumps(res_min).lower()
+    for file, res in ((huge_py, res_huge), (min_js, res_min)):
+        context = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "quick_outline" in context and "read_slices" in context and "<=150L" in context
+        assert "bridge_run" in context and "background=True" in context
+        assert not {"overwrite", "overwriteResult", "reason"} & res.keys()
+        assert g.evaluate_hook("agy", "PostToolUse", {
+            "conversationId": "conv_post", "cwd": str(tmp_path),
+            "toolCall": {"name": "read_file", "args": {"Path": str(file)}},
+            "toolResponse": {"output": file.read_text()},
+        }) == {}
+    funnel = (tmp_path / "telemetry" / "guard_funnel.jsonl").read_text()
+    assert '"deny"' not in funnel and "zero_step_read_overwritten" not in funnel
 
 
 def test_w10_5_model_switch_and_w10_6_180k_handoff_and_w10_8_compact_nudge(monkeypatch, tmp_path):
@@ -215,11 +237,8 @@ def test_w10_5_model_switch_and_w10_6_180k_handoff_and_w10_8_compact_nudge(monke
     assert "gemini-4-neon-medium -> gemini-4-neon-xhigh" in injected2
 
     # W10-8 compact nudge is significantly shorter than legacy verbose nudge
-    st = g._normalize_state({}, "agy")
-    cfg_v = {"cum_lines_hard": 2000, "compact_hook_nudges": False}
-    cfg_c = {"cum_lines_hard": 2000, "compact_hook_nudges": True}
-    m_verbose = g._pre_nudge_msg("warn_soft", 1, 2, 1200, 61440, cfg_v, "12345678-aaaa", "cum", st, [], str(tmp_path))
-    m_compact = g._pre_nudge_msg("warn_soft", 1, 2, 1200, 61440, cfg_c, "12345678-aaaa", "cum", st, [], str(tmp_path))
+    m_verbose = g._read_hint("cumulative_budget_soft", 1200, 61440, {}, "12345678-aaaa")
+    m_compact = g._read_hint("cumulative_budget_soft", 1200, 61440, {"compact_hook_nudges": True}, "12345678-aaaa")
     assert len(m_compact) < len(m_verbose) * 0.65
 
 
@@ -250,15 +269,14 @@ def test_w12_zero_step_ast_16k_threshold_and_no_false_reread_on_targeted_or_para
     )
     assert "overwriteResult" not in res_med
 
-    # 2. Same ~10.5 KiB file WITH a Sidecar cached_digest IS still replaced in-place (>8 KiB)
+    # 2. Even a Sidecar cache hit cannot replace native source.
     monkeypatch.setattr(g, "_read_cached_digest_summary", lambda *a, **kw: ("03_ARCHIVE/med.md", "Cached Web Gemini digest summary for medium_mod.py"))
     res_cached = g.evaluate_hook(
         "agy",
         "PostToolUse",
         {"conversationId": "conv_w12_zs", "cwd": str(tmp_path), "toolCall": {"id": "m2", "name": "read_file", "args": {"Path": str(med_py)}}, "toolResponse": {"output": med_txt}},
     )
-    assert "overwriteResult" in res_cached
-    assert "cached_digest" in res_cached["overwriteResult"]
+    assert res_cached == {}
 
     # 3. Follow-up targeted <=150L slice (>8 KiB) must NOT trigger zero_step_read_reread
     monkeypatch.setattr(g, "_read_cached_digest_summary", lambda *a, **kw: (None, None))
@@ -271,7 +289,7 @@ def test_w12_zero_step_ast_16k_threshold_and_no_false_reread_on_targeted_or_para
         "PostToolUse",
         {"conversationId": "conv_w12_zs", "cwd": str(tmp_path), "toolCall": {"id": "b1", "name": "read_file", "args": {"Path": str(big_py)}}, "toolResponse": {"output": big_txt}},
     )
-    assert "overwriteResult" in r_ow
+    assert r_ow == {}
 
     narrow_out = ("x" * 100 + "\n") * 100
     assert len(narrow_out) > 8192
@@ -290,5 +308,9 @@ def test_w12_zero_step_ast_16k_threshold_and_no_false_reread_on_targeted_or_para
     )
 
     funnel_txt = (tel_dir / "guard_funnel.jsonl").read_text(encoding="utf-8")
-    assert "zero_step_read_overwritten" in funnel_txt
+    assert "zero_step_read_overwritten" not in funnel_txt
     assert "zero_step_read_reread" not in funnel_txt
+
+    observed = [r for r in map(json.loads, funnel_txt.splitlines()) if r["event"] == "read_observed"]
+    assert observed[-2]["read_range"] == {"start_line": 1, "end_line": 100}
+    assert observed[-1]["read_range"] == {"start_line": 250, "end_line": 550}

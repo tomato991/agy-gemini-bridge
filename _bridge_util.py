@@ -56,6 +56,7 @@ _GUARD_DEFAULTS: Dict[str, Any] = {
     "m1_readonly_redirect": True, "m2_predigest_inline": True, "m2_max_bg_web_tabs": 2, "m2_inline_max_chars": 1800,
     "subagent_read_cap": [1, 400, 25600], "m1_failopen_window_s": 300, "m1_primed_ttl_s": 1800, "m1_spawns_per_bridge": 4,
     "bridge_in_progress_ttl_s": 90,
+    # Legacy knobs are accepted for existing profiles; native reads stay verbatim.
     "zero_step_read_guard": False,
     "zero_step_extreme_deny_bytes": 122880,
     "zero_step_minified_avg_line_chars": 400,
@@ -68,6 +69,7 @@ _GUARD_DEFAULTS: Dict[str, Any] = {
     "local_4b_triage_only": False,
 }
 _INT_CLAMP = {
+    "wave10_holdout_pct": (0, 50),
     "max_concurrent_bg_jobs": (1, 16), "bg_dispatch_max_chars": (256, 16000), "local_llm_max_chars": (256, 32000),
     "local_llm_short_qa_max_chars": (128, 16000), "local_llm_health_ttl_s": (1, 3600), "per_account_max_tabs": (1, 12),
     "account_rate_limit_cooldown_s": (10, 86400), "inline_payload_max_bytes": (1024, 524288),

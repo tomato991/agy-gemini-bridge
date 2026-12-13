@@ -385,6 +385,8 @@ def test_agy_guard_emits_bridge_result_consumed_and_digest_metadata(
     (audits_dir / "sc_audit_1.meta.json").write_text(
         json.dumps({
             "id": "sc_audit_1",
+            "trace_id": "trace_sc_1", "attempt_id": "attempt_sc_1", "file_hash": "path_sc_1",
+            "read_range": {"start_line": 15, "end_line": 30},
             "job_id": "bg-sc-aud-1",
             "task_id": "sc_task_1",
             "worktree": str(proj),
@@ -427,11 +429,11 @@ def test_agy_guard_emits_bridge_result_consumed_and_digest_metadata(
         {"conversationId": cid, "cwd": str(proj), "prompt": "another turn"},
     )
 
-    # Archive read via PreToolUse on 03_ARCHIVE/arch_123/arch_123.result.md
+    # Archive read via successful PostToolUse on 03_ARCHIVE/arch_123/arch_123.result.md
     arch_file = broot / "03_ARCHIVE" / "arch_123" / "arch_123.result.md"
     arch_file.parent.mkdir(parents=True, exist_ok=True)
     arch_file.write_text("# Result: arch_123\nArchived output.\n", encoding="utf-8")
-    # Seed a tracked large file so _maybe_reset_archive triggers
+    # Seed a tracked large file to check the subsequent episode reset.
     big_src = proj / "big_mod.py"
     big_src.write_text("\n".join(f"def fn_{i}():\n    return {i}" for i in range(160)) + "\n", encoding="utf-8")
     agy_guard.evaluate_hook(
@@ -446,6 +448,11 @@ def test_agy_guard_emits_bridge_result_consumed_and_digest_metadata(
     )
     assert allow_resp == {"decision": "allow"}
 
+    agy_guard.evaluate_hook(
+        "agy", "PostToolUse",
+        {"conversationId": cid, "cwd": str(proj), "toolCall": {"id": "rd-arch-1", "name": "read_file", "args": {"Path": str(arch_file)}},
+         "toolResponse": {"output": arch_file.read_text()}},
+    )
     # M2 swarm_digest_inlined metadata attachment
     big_sha = hashlib.sha256(big_src.read_bytes()).hexdigest()
     dkey = pool_router.compute_digest_key({"big_mod.py": big_sha}, schema_ver="v1")
@@ -476,6 +483,10 @@ def test_agy_guard_emits_bridge_result_consumed_and_digest_metadata(
     assert len(consumed_evs) == 3
     assert set(by_kind.keys()) == {"sidecar_audit", "stop_audit", "archive_read"}
     assert by_kind["sidecar_audit"]["task_id"] == "sc_task_1"
+    assert by_kind["sidecar_audit"]["trace_id"] == "trace_sc_1"
+    assert by_kind["sidecar_audit"]["attempt_id"] == "attempt_sc_1"
+    assert by_kind["sidecar_audit"]["file_hash"] == "path_sc_1"
+    assert by_kind["sidecar_audit"]["read_range"] == {"start_line": 15, "end_line": 30}
     assert by_kind["sidecar_audit"]["job_id"] == "bg-sc-aud-1"
     assert by_kind["sidecar_audit"]["agy_session_id"] == cid
     assert by_kind["sidecar_audit"]["result_path"] == "03_ARCHIVE/sc_task_1/sc_task_1.result.md"

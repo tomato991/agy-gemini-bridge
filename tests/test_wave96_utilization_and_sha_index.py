@@ -315,32 +315,27 @@ def test_cross_worktree_by_sha_hit_in_pre_read_and_swarm_m2_footer(w96_env: Dict
         root=broot,
     )
 
-    # 1. PreToolUse(read_file) on src/server.cpp hits via by_sha and emits bridge_result_consumed
+    # 1. The digest is available, but native reads do not consume it.
     conv = {"conversationId": "conv-w96-xwt", "cwd": str(repo_wt)}
     res_read = agy_guard.evaluate_hook(
         "agy",
         "PreToolUse",
         {**conv, "toolCall": {"id": "xr-1", "name": "read_file", "args": {"Path": str(srv_cpp)}}},
     )
-    assert res_read["decision"] == "deny"
-    assert dp_rel in res_read["reason"]
-    assert "Cross-worktree Web Gemini digest" in res_read["reason"]
+    assert res_read == {"decision": "allow"}
 
     res_slice = agy_guard.evaluate_hook(
         "agy",
         "PreToolUse",
         {**conv, "toolCall": {"id": "xr-2", "name": "read_file", "args": {"Path": str(srv_cpp), "StartLine": 1, "EndLine": 100}}},
     )
-    assert res_slice == {"decision": "allow"}
+    assert res_slice["decision"] == "allow"
 
     funnel = _read_jsonl(tdir / "guard_funnel.jsonl")
     consumed = [e for e in funnel if e.get("event") == "bridge_result_consumed" and e.get("source_kind") == "pre_read_digest"]
-    assert len(consumed) == 1
-    assert consumed[0]["digest_key"] == dkey
-    assert consumed[0]["artifact_content_sha256"] == sha_srv
-    assert consumed[0]["result_path"] == dp_rel
+    assert consumed == []
 
-    # 2. PreToolUse(swarm) brief referencing src/server.cpp also hits via by_sha
+    # 2. Explicit swarm brief referencing src/server.cpp still hits via by_sha.
     res_swarm = agy_guard.evaluate_hook(
         "agy",
         "PreToolUse",
@@ -368,6 +363,8 @@ def test_cross_worktree_by_sha_hit_in_pre_read_and_swarm_m2_footer(w96_env: Dict
     assert len(inlined) >= 1
     assert inlined[-1]["tier"] == "cached"
     assert dkey in inlined[-1]["digest_keys"]
+    assert any(ref["digest_key"] == dkey and ref["artifact_content_sha256"] == sha_srv
+               for ref in inlined[-1]["digest_refs"])
 
 
 def test_sidecar_audit_surfaces_on_nongit_coordinator_via_observed_git_roots(w96_env: Dict[str, Path]) -> None:
@@ -446,7 +443,7 @@ def test_sidecar_audit_surfaces_on_nongit_coordinator_via_observed_git_roots(w96
     assert "audit-w96-1" in out_cwds["injectSteps"][0]["systemMessage"]["systemMessage"]
 
 
-def test_cold_read_enqueues_web_uds_and_action_prompt_blocks_4b_predispatch(w96_env: Dict[str, Path]) -> None:
+def test_cold_read_skips_web_uds_and_action_prompt_blocks_4b_predispatch(w96_env: Dict[str, Path]) -> None:
     home, broot, rt, jdir = w96_env["home"], w96_env["bridge_root"], w96_env["rt"], w96_env["jobs"]
     repo = w96_env["non_tmp"] / "repo_cold"
     _init_git_repo(repo)
@@ -460,22 +457,14 @@ def test_cold_read_enqueues_web_uds_and_action_prompt_blocks_4b_predispatch(w96_
     _git(repo, "commit", "-m", "init")
 
     with _UdsCaptureServer(rt / "w96.sock", rt / "active_epoch.json") as uds_srv:
-        # Part A1: 4B unavailable -> cold >350L read enqueues Web Gemini UDS bridge_digest
+        # Part A1: 4B unavailable -> cold >350L read does not dispatch
         r1 = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
             {"conversationId": "c-unavail", "cwd": str(repo), "toolCall": {"id": "u1", "name": "read_file", "args": {"Path": str(cold_unavail)}}},
         )
         assert r1 == {"decision": "allow"}
-        frames1 = uds_srv.wait_for(1, timeout=1.5)
-        assert len(frames1) == 1
-        p1 = frames1[0]["params"]
-        assert frames1[0]["control"] == "bridge_digest"
-        assert p1["mode"] == "auto"
-        assert p1["model"] == "4 Hydrogen"
-        assert p1["thinking"] == "High"
-        assert p1["source"] == "pre_read_cold_web"
-        assert p1["prefer_local_llm"] is False
+        assert uds_srv.wait_for(1, timeout=0.15) == []
 
         # Start mock 4B HTTP server for contention, timeout, and prompt-routing checks
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Mock4BHandler)
@@ -494,7 +483,7 @@ def test_cold_read_enqueues_web_uds_and_action_prompt_blocks_4b_predispatch(w96_
             hp.parent.mkdir(parents=True, exist_ok=True)
             hp.write_text(json.dumps({"healthy": True, "llm_url": llm_url, "checked_at": time.time(), "ttl_s": 180}), encoding="utf-8")
 
-            # Part A2: 4B lock contended -> enqueues Web Gemini UDS bridge_digest
+            # Part A2: 4B lock contended -> still no dispatch
             lock_p = broot / "00_STATE" / "local_4b_sync.lock"
             lock_p.parent.mkdir(parents=True, exist_ok=True)
             lfd = os.open(str(lock_p), os.O_CREAT | os.O_RDWR, 0o600)
@@ -509,12 +498,9 @@ def test_cold_read_enqueues_web_uds_and_action_prompt_blocks_4b_predispatch(w96_
             finally:
                 fcntl.flock(lfd, fcntl.LOCK_UN)
                 os.close(lfd)
-            frames2 = uds_srv.wait_for(2, timeout=1.5)
-            assert len(frames2) == 2
-            assert frames2[1]["params"]["source"] == "pre_read_cold_web"
-            assert frames2[1]["params"]["model"] == "4 Hydrogen"
+            assert uds_srv.wait_for(1, timeout=0.15) == []
 
-            # Part A3: 4B times out (>2s) -> enqueues Web Gemini UDS bridge_digest
+            # Part A3: A slow 4B endpoint is not contacted by native reads.
             _Mock4BHandler.requests.clear()
             _Mock4BHandler.delay_s = 2.4
             r3 = agy_guard.evaluate_hook(
@@ -523,10 +509,8 @@ def test_cold_read_enqueues_web_uds_and_action_prompt_blocks_4b_predispatch(w96_
                 {"conversationId": "c-timeout", "cwd": str(repo), "toolCall": {"id": "u3", "name": "read_file", "args": {"Path": str(cold_timeout)}}},
             )
             assert r3 == {"decision": "allow"}
-            frames3 = uds_srv.wait_for(3, timeout=1.5)
-            assert len(frames3) == 3
-            assert frames3[2]["params"]["source"] == "pre_read_cold_web"
-            assert frames3[2]["params"]["model"] == "4 Hydrogen"
+            assert uds_srv.wait_for(1, timeout=0.15) == []
+            assert _Mock4BHandler.requests == []
 
             # Part B: Engineering action prompts NEVER fire local :11435 4B background Q&A pre-dispatch
             _Mock4BHandler.requests.clear()

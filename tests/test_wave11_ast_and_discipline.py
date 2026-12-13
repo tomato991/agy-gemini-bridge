@@ -76,7 +76,7 @@ def test_w11_1_symbol_line_range_index_python_and_ts(tmp_path):
     assert "compactOutput: L4-L6" in idx_ts
 
 
-def test_w11_1_post_overwrite_includes_ranges_and_respects_recent_edited_file(monkeypatch, tmp_path):
+def test_w11_1_explicit_ranges_and_verbatim_native_reads_before_and_after_edits(monkeypatch, tmp_path):
     _setup_env(monkeypatch, tmp_path, {})
     g = _load_guard()
     monkeypatch.setattr(g, "_is_whitelisted_path", lambda p, extra=(): False)
@@ -86,15 +86,14 @@ def test_w11_1_post_overwrite_includes_ranges_and_respects_recent_edited_file(mo
     f1.write_text(raw, encoding="utf-8")
     f2.write_text(raw, encoding="utf-8")
 
-    # f1 untouched -> PostToolUse replaces in-place with Symbol Line Ranges
+    # Symbol ranges remain available explicitly; they never substitute for source.
     res1 = g.evaluate_hook(
         "agy",
         "PostToolUse",
         {"conversationId": "c_w11_1", "cwd": str(tmp_path), "toolCall": {"id": "t1", "name": "read_file", "args": {"Path": str(f1)}}, "toolResponse": {"output": raw}},
     )
-    assert "overwriteResult" in res1
-    assert "Symbol Line Ranges:" in res1["overwriteResult"]
-    assert "def sym_0: L1-L2" in res1["overwriteResult"]
+    assert res1 == {}
+    assert "def sym_0: L1-L2" in g.build_symbol_line_range_index(str(f1))
 
     # f2 edited via edit_file -> subsequent read of f2 must pass verbatim!
     g.evaluate_hook(

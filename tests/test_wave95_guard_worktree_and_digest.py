@@ -187,10 +187,10 @@ def test_p1_worktrees_unwhitelisted_shared_session_and_non_git_coord(w95_env: Di
             "PreToolUse",
             {"conversationId": "conv-wt-cli", "cwd": str(main_repo), "toolCall": {"id": "c2", "name": "read_file", "args": {"Path": str(f_cli_2)}}},
         )
-        assert r2["decision"] == "deny"
-        assert "large file" in r2["reason"].lower()
+        assert r2["decision"] == "allow" and "quick_outline" in json.dumps(r2)
+        assert "large file" in json.dumps(r2).lower()
 
-        # Reading >300L in /tmp/*-wt-* enforces budget across 2 files (read 1 in wt_tmp, read 2 in wt_tmp -> deny)
+        # Reading >300L in /tmp/*-wt-* recommends exploration on the 2nd large file
         t1 = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
@@ -202,7 +202,7 @@ def test_p1_worktrees_unwhitelisted_shared_session_and_non_git_coord(w95_env: Di
             "PreToolUse",
             {"conversationId": "conv-wt-tmp", "cwd": str(wt_tmp), "toolCall": {"id": "t2", "name": "read_file", "args": {"Path": str(f_tmp_2)}}},
         )
-        assert t2["decision"] == "deny"
+        assert t2["decision"] == "allow" and "quick_outline" in json.dumps(t2)
 
         # Plain non-git /tmp file stays whitelisted even after budget
         t3 = agy_guard.evaluate_hook(
@@ -260,7 +260,7 @@ def test_p2_intra_file_burst_gate_cached_digest_and_4b_hardening(w95_env: Dict[s
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "init")
 
-    # 1. B3: 4 parallel 200L slices on one >400L file deny on slice #2 (frl[fh] > 300)
+    # 1. B3: 4 parallel 200L slices on one >400L file nudge on slice #2 (frl[fh] > 300)
     conv_burst = {"conversationId": "conv-burst", "cwd": str(repo)}
     b1 = agy_guard.evaluate_hook(
         "agy",
@@ -273,8 +273,8 @@ def test_p2_intra_file_burst_gate_cached_digest_and_4b_hardening(w95_env: Dict[s
         "PreToolUse",
         {**conv_burst, "toolCall": {"id": "b-2", "name": "read_file", "args": {"Path": str(f_burst), "StartLine": 201, "EndLine": 400}}},
     )
-    assert b2["decision"] == "deny"
-    assert "large file" in b2["reason"].lower()
+    assert b2["decision"] == "allow" and "quick_outline" in json.dumps(b2)
+    assert "large file" in json.dumps(b2).lower()
 
     # Surgical <=80L edit slices still pass when frl[fh] <= 300
     conv_surg = {"conversationId": "conv-surg", "cwd": str(repo)}
@@ -291,7 +291,7 @@ def test_p2_intra_file_burst_gate_cached_digest_and_4b_hardening(w95_env: Dict[s
     )
     assert s2["decision"] == "allow"
 
-    # 2. B2: Cached digest hit returns 1-shot deny with inline digest + bridge_result_consumed,
+    # 2. B2: An available digest does not count as consumed by a native read,
     #    and follow-up <=150L slice passes untouched.
     dkey = pool_router.compute_digest_key({"pkg/cached_mod.py": sha_cached}, schema_ver="v1")
     dp_rel = f"04_SNAPSHOTS/digests/{dkey[:16]}.md"
@@ -307,25 +307,22 @@ def test_p2_intra_file_burst_gate_cached_digest_and_4b_hardening(w95_env: Dict[s
         "PreToolUse",
         {**conv_cached, "toolCall": {"id": "ch-1", "name": "read_file", "args": {"Path": str(f_cached)}}},
     )
-    assert hit_resp["decision"] == "deny"
-    assert dp_rel in hit_resp["reason"]
-    assert "Cached service module" in hit_resp["reason"]
+    assert hit_resp["decision"] == "allow"
+    assert dp_rel not in json.dumps(hit_resp)
+    assert "Cached service module" not in json.dumps(hit_resp)
     assert "overwrite" not in hit_resp
     follow_slice = agy_guard.evaluate_hook(
         "agy",
         "PreToolUse",
         {**conv_cached, "toolCall": {"id": "ch-2", "name": "read_file", "args": {"Path": str(f_cached), "StartLine": 10, "EndLine": 120}}},
     )
-    assert follow_slice == {"decision": "allow"}
+    assert follow_slice["decision"] == "allow"
     funnel = _read_jsonl(tdir / "guard_funnel.jsonl")
     pre_cons = [e for e in funnel if e.get("event") == "bridge_result_consumed" and e.get("source_kind") == "pre_read_digest"]
-    assert len(pre_cons) == 1
-    assert pre_cons[0]["digest_key"] == dkey
-    assert pre_cons[0]["artifact_content_sha256"] == sha_cached
-    assert pre_cons[0]["result_path"] == dp_rel
+    assert pre_cons == []
 
-    # 3. B7: 4 parallel cold-cache wide read_file calls complete <=2.5s with <=1 :11435 request,
-    #    input strictly <=6500 chars, and secret redacted.
+    # 3. Even with a healthy local service, concurrent native reads send no
+    #    content (including secrets) and never block waiting for a digest.
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Mock4BServerHandler)
     port = srv.server_address[1]
     th = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -357,17 +354,12 @@ def test_p2_intra_file_burst_gate_cached_digest_and_4b_hardening(w95_env: Dict[s
             results = list(ex.map(_do_cold_read, range(4)))
         elapsed = time.monotonic() - t0
         assert elapsed <= 2.5
-        assert len(_Mock4BServerHandler.requests) <= 1
-        assert len(_Mock4BServerHandler.requests) == 1
-        req_msgs = _Mock4BServerHandler.requests[0]["messages"]
-        total_chars = sum(len(str(m.get("content") or "")) for m in req_msgs)
-        assert total_chars <= 6500
-        joined_req = "\n".join(str(m.get("content") or "") for m in req_msgs)
-        assert "sk-live-secret-token" not in joined_req
-        assert any(r["decision"] == "deny" and "Core order processor" in r["reason"] for r in results)
+        assert _Mock4BServerHandler.requests == []
+        assert all(r["decision"] == "allow" for r in results)
+        assert "sk-live-secret-token" not in json.dumps(results)
+        assert "sk-live-secret-token" not in (tdir / "guard_funnel.jsonl").read_text()
 
-        # Slow >2.0s 4B times out cleanly and fails open without writing empty Tier-0 stub
-        _Mock4BServerHandler.requests.clear()
+        # A slow service is not contacted and no empty artifact appears.
         _Mock4BServerHandler.delay_s = 2.6
         f_slow = repo / "pkg" / "slow_big.py"
         sha_slow = _write_code_py(f_slow, "slowbig", fn_count=140)
@@ -379,6 +371,7 @@ def test_p2_intra_file_burst_gate_cached_digest_and_4b_hardening(w95_env: Dict[s
         )
         assert (time.monotonic() - t_slow0) <= 2.4
         assert slow_res == {"decision": "allow"}
+        assert _Mock4BServerHandler.requests == []
         dk_slow = pool_router.compute_digest_key({"pkg/slow_big.py": sha_slow}, schema_ver="v1")
         assert not (broot / "04_SNAPSHOTS" / "digests" / f"{dk_slow[:16]}.md").exists()
     finally:

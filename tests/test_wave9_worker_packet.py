@@ -198,7 +198,16 @@ def test_inv_w9_3_cold_cache_sync_digest_4b_and_tier0_fallback_and_packet(
         ev_rows = [json.loads(ln) for ln in (tdir / "offload_events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
         csyn = [e for e in ev_rows if e.get("source") == "coord_sync_digest"]
         assert len(csyn) == 1
-        assert csyn[0]["consumed_by_agy"] is True
+        # Collect alone is not delivery. The inlined brief provides that evidence.
+        assert csyn[0]["consumed_by_agy"] is False
+        funnel = [json.loads(ln) for ln in (tdir / "guard_funnel.jsonl").read_text().splitlines()]
+        refs = [ref for e in funnel if e["event"] == "swarm_digest_inlined" for ref in e["digest_refs"]]
+        assert refs[0]["task_id"] == csyn[0]["task_id"]
+        assert refs[0]["trace_id"] == refs[1]["trace_id"] == csyn[0]["offload_id"]
+        assert refs[0]["attempt_id"] == refs[1]["attempt_id"] == csyn[0]["attempt_id"]
+        assert refs[0]["file_hash"] == agy_guard._sha256_short(str(f1.resolve()), 12)
+        assert refs[0]["artifact_content_sha256"] == sha1
+        assert refs[0]["read_range"] == "full"
         assert csyn[0]["artifact_content_sha256"] == sha1
 
         # 2) Timeout / unreachable 4B fallback -> immediate Tier-0 AST synthesis + multi-file worker packet (>=3 files)
