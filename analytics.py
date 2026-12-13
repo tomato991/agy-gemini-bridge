@@ -68,6 +68,10 @@ _INT_OPT = frozenset(("elapsed_ms", "local_llm_tokens_est", "account_index", "ca
 _BR_OPT = ("trigger_id", "decision_id", "task_id", "channel", "note", "pool", "preset", "caller_kind", "source", "root_session_hash", "worker_session_hash", "elapsed_ms", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms")
 _EV_OPT = ("pool", "preset", "caller_kind", "source", "root_session_hash", "worker_session_hash", "local_llm_tokens_est", "account_index", "cascade_hops", "reingest_saved_tokens_est", "slot_id", "queue_wait_ms", "digest_cache_hit", "coalesced_waiter", "via_uds_cli", "warm_pool", "consumed_by_agy", "agy_session_id", "cache_epoch_id", "artifact_content_sha256", "consumed_ts_utc", "digest_key")
 _TASK_STR = ("web_model", "thinking_level", "task_type", "date_local", "pool", "preset", "caller_kind", "source", "session_hash", "root_session_hash", "worker_session_hash", "agy_session_id", "cache_epoch_id", "artifact_content_sha256", "consumed_ts_utc", "digest_key")
+# Keep these optional on legacy rows; read_range is structured, never stringified.
+_READ_KEYS = ("trace_id", "attempt_id", "file_hash", "episode_id", "read_range", "raw_bytes", "total_lines", "event_id")
+_READ_EVENTS = frozenset(("zero_step_read_overwritten", "zero_step_read_reread", "read_observed"))
+_READ_CACHE_REV = 1  # v8 buckets predating this projection discarded read correlation.
 _TASK_INT, _TASK_BOOL = ("cascade_hops", "reingest_saved_tokens_est", "local_llm_tokens_est"), ("digest_cache_hit", "coalesced_waiter", "via_uds_cli", "warm_pool")
 _ZERO_BDAY = {"tasks": 0, "bridge_input_tokens_est": 0, "bridge_output_tokens_est": 0, "bridge_total_tokens_est": 0, "direct_tokens_saved_est": 0, "avg_input_per_task": 0.0, "compression_ratio": 0.0, "api_equiv_cost_usd": 0.0, "triggers": 0, "followed": 0}
 _ZERO_BKT = {"n": 0, "leg": 0, "gd_n": 0, "cand": 0, "elig": 0, "inelig": 0, "nm": 0, "ov": 0, "leg_gd": 0, "leg_ov": 0, "sn": 0, "sa": [0, 0, 0, 0, 0], "ts0": "", "ts1": "", "rts1": ""}
@@ -269,7 +273,9 @@ def record_bridge_run_event(bridge_root: Optional[Path] = None, *, status: str, 
         extras["source"] = os.environ.get("AGY_BRIDGE_SOURCE")
     return _append_rec(t_dir, "guard_funnel.jsonl", ev, extras, rotate=True)
 
-def record_event(bridge_root: Path, *, event_type: str, task_id: str, task_type: str = "", repo_name: str = "", channel: str = "", web_model: str = "", thinking_level: str = "", raw_input_bytes: int = 0, raw_input_tokens_est: int = 0, condensed_result_bytes: int = 0, condensed_result_tokens_est: int = 0, latency_s: float = 0.0, status: str = "ok", synthetic: bool = False, note: str = "", trigger_id: Optional[str] = None, decision_id: Optional[str] = None, role: Optional[str] = None, input_scope: str = "", prompt_tokens_est: int = 0, bundle_tokens_est: int = 0, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, slot_id: Optional[int] = None, queue_wait_ms: Optional[int] = None, local_llm_tokens_est: Optional[int] = None, pool: Optional[str] = None, account_index: Optional[int] = None, cascade_hops: Optional[int] = None, reingest_saved_tokens_est: Optional[int] = None, preset: Optional[str] = None, caller_kind: Optional[str] = None, source: Optional[str] = None, root_session_hash: Optional[str] = None, worker_session_hash: Optional[str] = None, digest_cache_hit: Optional[bool] = None, coalesced_waiter: Optional[bool] = None, via_uds_cli: Optional[bool] = None, warm_pool: Optional[bool] = None, warm_hit: Optional[bool] = None, consumed_by_agy: Optional[bool] = None, agy_session_id: Optional[str] = None, cache_epoch_id: Optional[str] = None, artifact_content_sha256: Optional[str] = None, consumed_ts_utc: Optional[str] = None, digest_key: Optional[str] = None) -> Dict[str, Any]:
+def record_event(bridge_root: Path, *, event_type: str, task_id: str, task_type: str = "", repo_name: str = "", channel: str = "", web_model: str = "", thinking_level: str = "", raw_input_bytes: int = 0, raw_input_tokens_est: int = 0, condensed_result_bytes: int = 0, condensed_result_tokens_est: int = 0, latency_s: float = 0.0, status: str = "ok", synthetic: bool = False, note: str = "", trigger_id: Optional[str] = None, decision_id: Optional[str] = None, role: Optional[str] = None, input_scope: str = "", prompt_tokens_est: int = 0, bundle_tokens_est: int = 0, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, slot_id: Optional[int] = None, queue_wait_ms: Optional[int] = None, local_llm_tokens_est: Optional[int] = None, pool: Optional[str] = None, account_index: Optional[int] = None, cascade_hops: Optional[int] = None, reingest_saved_tokens_est: Optional[int] = None, preset: Optional[str] = None, caller_kind: Optional[str] = None, source: Optional[str] = None, root_session_hash: Optional[str] = None, worker_session_hash: Optional[str] = None, digest_cache_hit: Optional[bool] = None, coalesced_waiter: Optional[bool] = None, via_uds_cli: Optional[bool] = None, warm_pool: Optional[bool] = None, warm_hit: Optional[bool] = None, consumed_by_agy: Optional[bool] = None, agy_session_id: Optional[str] = None, cache_epoch_id: Optional[str] = None, artifact_content_sha256: Optional[str] = None, consumed_ts_utc: Optional[str] = None, digest_key: Optional[str] = None,
+                 trace_id: Optional[str] = None, file_hash: Optional[str] = None, episode_id: Optional[int] = None,
+                 read_range: Optional[Union[dict, str]] = None, raw_bytes: Optional[int] = None) -> Dict[str, Any]:
     """Append an anonymized offload telemetry event atomically to offload_events.jsonl."""
     kw = locals()
     rb, rt, cb, ct = max(0, int(raw_input_bytes)), max(0, int(raw_input_tokens_est)), max(0, int(condensed_result_bytes)), max(0, int(condensed_result_tokens_est))
@@ -277,7 +283,15 @@ def record_event(bridge_root: Path, *, event_type: str, task_id: str, task_type:
     ev = {"schema_version": ANALYTICS_VERSION, "ts_utc": _utc_now_iso(), "date_local": _local_today_str(), "event_type": _stext(event_type), "task_id": _stext(task_id), "task_type": _stext(task_type), "repo_name": sanitize_repo_name(repo_name), "channel": c_ch, "web_model": cm, "thinking_level": _stext(thinking_level), "raw_input_bytes": rb, "raw_input_tokens_est": rt, "condensed_result_bytes": cb, "condensed_result_tokens_est": ct, "compression_ratio": round(rt / max(1, ct), 2) if ct > 0 else 0.0, "direct_tokens_saved_est": dsav, "net_tokens_saved_est": rt - ct, **_compute_cost(dsav, raw_in=rt, cond_out=ct, wm=cm, ch=c_ch, pool=_stext(pool)), "latency_s": round(max(0.0, float(latency_s)), 3), "status": _stext(status or "ok") or "ok", "synthetic": bool(synthetic), "note": _stext(note), "telemetry_mismatch": bool((rb > 0 and rt == 0) or (rb > 4096 and rb > max(1, rt) * 20))}
     if rm: ev["web_model_raw"] = rm
     if role is not None and str(role).strip(): ev["role"] = normalize_role_label(role)
-    ex = {"input_scope": input_scope or None, "prompt_tokens_est": prompt_tokens_est or None, "bundle_tokens_est": bundle_tokens_est or None, **{k: kw[k] for k in _EV_OPT}, **{k: os.environ.get(f"AGY_BRIDGE_{k.upper()}") if kw[k] is None else kw[k] for k in ("trigger_id", "decision_id", "session_hash", "offload_id", "attempt_id", "source", "agy_session_id")}}
+    ex = {"input_scope": input_scope or None, "prompt_tokens_est": prompt_tokens_est or None, "bundle_tokens_est": bundle_tokens_est or None, **{k: kw[k] for k in _EV_OPT}, **{k: os.environ.get(f"AGY_BRIDGE_{k.upper()}") if kw[k] is None else kw[k] for k in ("trigger_id", "decision_id", "session_hash", "offload_id", "attempt_id", "trace_id", "source", "agy_session_id")}}
+    ex.update(file_hash=file_hash, episode_id=episode_id, raw_bytes=raw_bytes)
+    if read_range is not None:
+        if read_range == "full":
+            ev["read_range"] = "full"
+        elif isinstance(read_range, dict) and all(type(read_range.get(k)) is int for k in ("start_line", "end_line")):
+            ev["read_range"] = {k: read_range[k] for k in ("start_line", "end_line")}
+        else:
+            raise ValueError("read_range must be 'full' or an inclusive start_line/end_line pair")
     ex["consumed_by_agy"] = consumed_by_agy if isinstance(consumed_by_agy, bool) else None
     if warm_pool is None and warm_hit is not None:
         ex["warm_pool"] = bool(warm_hit)
@@ -365,12 +379,40 @@ def _read_events(events_path: Path):
                     events.append(san)
     return list(_cset("ev", str(events_path), (sig, events), 8)[1])
 
-def _deduplicate_task_events(events, *, include_uncollected=False):
+def _task_lifecycles(events):
+    """Never borrow a failed retry's larger raw input for a different success."""
     grouped = collections.defaultdict(list)
-    for idx, ev in enumerate(events): grouped[_s(ev, "task_id") or f"__anon_{idx}"].append(ev)
+    seen_ids = set()
+    for idx, ev in enumerate(events):
+        if (eid := _s(ev, "event_id")):
+            if eid in seen_ids:
+                continue
+            seen_ids.add(eid)
+        if not ev.get("trace_id") and ev.get("offload_id"):
+            ev = {**ev, "trace_id": ev["offload_id"]}
+        grouped[_s(ev, "task_id") or f"__anon_{idx}"].append(ev)
+    for tid, rows in grouped.items():
+        # A pack/collect pair often has only one copy of an identifier. Split
+        # only on conflicting known values; ambiguous stages stay unlinked.
+        groups = [rows]
+        if len(rows) > 1:
+            for key in ("trace_id", "attempt_id", "file_hash", "artifact_content_sha256", "read_range", "agy_session_id", "episode_id"):
+                parts = []
+                for group in groups:
+                    keyed = collections.defaultdict(list)
+                    for row in group:
+                        val = row.get(key)
+                        keyed[json.dumps(val, sort_keys=True) if isinstance(val, dict) else _s(row, key)].append(row)
+                    parts.extend(keyed.values() if len(keyed) - int("" in keyed) > 1 else [group])
+                groups = parts
+        for group in groups:
+            yield tid, group
+
+
+def _deduplicate_task_events(events, *, include_uncollected=False):
     out, pending, rates, gch = [], 0, load_pricing_rates(), ("", "manual", "pack", "unspecified")
     _rk = lambda e: (int(_gi(e, "raw_input_tokens_est") > 0 and (_gi(e, "raw_input_bytes") == 0 or _gi(e, "raw_input_bytes") <= _gi(e, "raw_input_tokens_est") * 20)), _gi(e, "raw_input_tokens_est"), _STAGE_PRIO.get(_s(e, "event_type").lower(), 0), _gi(e, "raw_input_bytes"))
-    for tid, grp in grouped.items():
+    for tid, grp in _task_lifecycles(events):
         sg = sorted(grp, key=lambda e: (_STAGE_PRIO.get(_s(e, "event_type").lower(), 0), _s(e, "ts_utc")))
         best, raw_ev = sg[-1], max(grp, key=_rk)
         rb, rt = _gi(raw_ev, "raw_input_bytes"), _gi(raw_ev, "raw_input_tokens_est")
@@ -387,6 +429,9 @@ def _deduplicate_task_events(events, *, include_uncollected=False):
                 rec["consumed_by_agy"] = cv_b
             if (ev_ts := _s(e, "ts_utc") or _s(e, "ts")):
                 rec["ts_utc"] = ev_ts
+            for k in _READ_KEYS:
+                if e.get(k) not in (None, ""):
+                    rec[k] = e[k]
             for k in _TASK_STR:
                 if e.get(k): rec[k] = str(e[k]).strip()
             if not rec["artifact_content_sha256"] and e.get("file_sha"):
@@ -540,6 +585,8 @@ def _summarize_offload_shared(events_path: Path, *, days: int, today_only=False,
                 "net_tokens_saved_est": t["net_tokens_saved_est"], "channel": t["channel"],
                 "caller_kind": t["caller_kind"], "source": t["source"],
                 "consumed_by_agy": t["consumed_by_agy"], "consumption_source": t["consumption_source"],
+                **{k: t[k] for k in _READ_KEYS if k in t},
+                **({"event_type": "consume"} if t["event_type"].lower() == "consume" and t["consumption_source"] != "explicit" else {}),
             }
             for t in tasks
         ]
@@ -880,7 +927,9 @@ def _ingest_ev(buckets, sp_map, ev, *, leg, ev_raw, bulk_sa=True, bk_cache=None)
         t0_n, ca_n = _digest_inline_counts(ev)
         b["sw"][1] += t0_n
         b["sw"][2] += ca_n
-        sp_sw = {"event": "swarm_digest_inlined", "_sw_counted": 1}
+        sp_sw = {"event": "swarm_digest_inlined", "_sw_counted": 1, **_read_metadata(ev)}
+        if isinstance(g("digest_refs"), list):
+            sp_sw["digest_refs"] = [_digest_ref(x) for x in g("digest_refs") if isinstance(x, dict)]
         if (ts_v := g("ts") or g("ts_utc")):
             sp_sw["ts"] = ts_v
         if (sh_v := g("session_hash") or g("session_key") or g("conversation_hash")):
@@ -899,8 +948,8 @@ def _ingest_ev(buckets, sp_map, ev, *, leg, ev_raw, bulk_sa=True, bk_cache=None)
                 sp_sw[lk] = [str(x).strip() if x is not None else "" for x in lv]
         sp_map.setdefault(bkey, []).append(sp_sw)
         return d_str, syn
-    if (ev_raw or u_et) == "bridge_result_consumed":
-        sp_c = {"event": "bridge_result_consumed", "_cons_only": 1}
+    if (ev_raw or u_et) in _READ_EVENTS or (ev_raw or u_et) == "bridge_result_consumed":
+        sp_c = {"event": ev_raw or u_et, "_cons_only": 1, **_read_metadata(ev)}
         if (ts_v := g("ts") or g("ts_utc")):
             sp_c["ts"] = ts_v
         if (sh_v := g("session_hash") or g("session_key") or g("conversation_hash")):
@@ -909,8 +958,6 @@ def _ingest_ev(buckets, sp_map, ev, *, leg, ev_raw, bulk_sa=True, bk_cache=None)
             sp_c["decision_id"] = did
         if (ld_v := _s(ev, "last_decision_id")):
             sp_c["last_decision_id"] = ld_v
-        if ep_t is not None:
-            sp_c["episode_id"] = ep_t[1]
         for ak in ("agy_session_id", "cache_epoch_id", "task_id", "job_id", "file_sha", "artifact_content_sha256", "digest_key", "source_kind"):
             if (av := _s(ev, ak)):
                 sp_c[ak] = av
@@ -1046,7 +1093,7 @@ def _scan_inode(fpath: Path, dev: int, ino: int, size: int, mtime_ns: int, is_ac
 
 def _load_or_update_inodes(t_dir: Path, stamps, arch_ex, max_arch: int, b_cache, *, window_days: int, include_synthetic: bool, ws_filter, apply_skip_older=True):
     _bnds = lambda c, bk, fp, inc_s: tuple(c[bk]) if (isinstance(c, dict) and isinstance(c.get(bk), list) and len(c[bk]) == 2) else _sample_bounds(fp, include_synthetic=inc_s)
-    valid = isinstance(b_cache, dict) and b_cache.get("version") == _FUNNEL_CACHE_VERSION and isinstance(b_cache.get("inodes"), dict)
+    valid = isinstance(b_cache, dict) and b_cache.get("version") == _FUNNEL_CACHE_VERSION and b_cache.get("read_cache_rev") == _READ_CACHE_REV and isinstance(b_cache.get("inodes"), dict)
     c_inodes, skip_b = (b_cache["inodes"] if valid else {}), None
     if apply_skip_older and ws_filter is None and any(arch_ex.values()):
         for fn, suf, dev, ino, _sz, _mt, _ia in stamps:
@@ -1258,10 +1305,24 @@ def _evaluate_readiness(pv_dec, pv_br, pv_sa, *, active_pv, pv_dates, soft_nudge
     failed, pf = [k for k, v in checks.items() if not v["passed"]], [k for k, v in prag.items() if not v["passed"]]
     return {"status": "READY_FOR_REVIEW" if (active_pv is not None and not failed) else "INSUFFICIENT_DATA", "human_review_required": True, "auto_enforce_allowed": False, "policy_version": active_pv, "coverage_days": cov_days, "active_days": act_days, "checks": checks, "failed_checks": failed, "advisory_readiness": {"shadow_to_advisory": "READY_FOR_ADVISORY", "advisory_to_enforce": "READY_FOR_PRAGMATIC_ENFORCE" if not pf else "COLLECTING", "checks": prag, "failed_checks": pf}}
 
-_new_aday = lambda: {**dict.fromkeys(("checks", "ov", "stop_unc", "tot", "ev", "hv", "rb", "bg", "br_ok", "br_err"), 0), "sw": [0] * 8, "by_r": {}, "by_a": {}, "st": {}, "co": {}, "td": {}, "te": {}, "tr_ts": [], "ad_ts": [], "consumed_refs": []}
+_new_aday = lambda: {**dict.fromkeys(("checks", "ov", "stop_unc", "tot", "ev", "hv", "rb", "bg", "br_ok", "br_err"), 0), "sw": [0] * 8, "by_r": {}, "by_a": {}, "st": {}, "co": {}, "td": {}, "te": {}, "tr_ts": [], "ad_ts": [], "consumed_refs": [], "read_refs": []}
+
+def _read_metadata(ev):
+    keys = _READ_KEYS + ("artifact_content_sha256", "status", "consumed_by_agy", "raw_input_tokens_est",
+                         "condensed_result_tokens_est", "raw_in", "cond_out")
+    meta = {k: ev[k] for k in keys if ev.get(k) not in (None, "")}
+    if not meta.get("trace_id") and ev.get("offload_id"):
+        meta["trace_id"] = ev["offload_id"]
+    return meta
+
+
+def _digest_ref(row):
+    return {**_read_metadata(row), **{k: _s(row, k) for k in ("file_sha", "task_id", "digest_key")}}
+
 
 def _append_consumed_ref(d, sp, ep_ts, *, source_kind, file_sha="", task_id="", digest_key=""):
     d["consumed_refs"].append({
+        **_read_metadata(sp),
         "ts_epoch": float(ep_ts) if ep_ts is not None else 0.0,
         "agy_session_id": _s(sp, "agy_session_id"),
         "cache_epoch_id": _s(sp, "cache_epoch_id"),
@@ -1274,6 +1335,19 @@ def _append_consumed_ref(d, sp, ep_ts, *, source_kind, file_sha="", task_id="", 
     })
 
 def _expand_consumed_refs(d, sp, ep_ts, sess_key, ep_k, *, source_kind):
+    if isinstance(sp.get("digest_refs"), list) and sp["digest_refs"]:
+        # Rich references preserve each file's own attempt and range, without
+        # cross-joining independent parallel arrays or counting both formats.
+        for item in sp["digest_refs"]:
+            if not isinstance(item, dict):
+                continue
+            row = {**sp, **_digest_ref(item)}
+            if ep_ts is not None:
+                d["ad_ts"].append([ep_ts, sess_key, _s(sp, "last_decision_id") or _s(sp, "decision_id"), ep_k])
+            _append_consumed_ref(d, row, ep_ts, source_kind=source_kind,
+                                 file_sha=_s(row, "file_sha") or _s(row, "artifact_content_sha256"),
+                                 task_id=_s(row, "task_id"), digest_key=_s(row, "digest_key"))
+        return True
     dks = [str(x).strip() if x is not None else "" for x in sp["digest_keys"]] if (isinstance(sp.get("digest_keys"), list) and sp["digest_keys"]) else ([_s(sp, "digest_key")] if _s(sp, "digest_key") else [])
     fshas = [str(x).strip() if x is not None else "" for x in sp["file_shas"]] if (isinstance(sp.get("file_shas"), list) and sp["file_shas"]) else ([fsh] if (fsh := _s(sp, "file_sha") or _s(sp, "artifact_content_sha256")) else [])
     tids = [str(x).strip() if x is not None else "" for x in sp["task_ids"]] if (isinstance(sp.get("task_ids"), list) and sp["task_ids"]) else ([_s(sp, "task_id")] if _s(sp, "task_id") else [])
@@ -1291,6 +1365,18 @@ def _fold_auto_sp(d, sp, eff_d, ws=""):
     sess_key = _s(sp, "session_hash") or _s(sp, "session_key") or _s(sp, "conversation_hash") or _s(sp, "workspace_hash") or ws
     ep_k = f"{sess_key}\x1f{sp.get('episode_id') or 1}"
     ep_ts = _ev_ep(sp)
+    if et in _READ_EVENTS or et == "bridge_result_consumed":
+        if _s(sp, "status", "ok").lower() not in ("ok", "success", "complete", "done"):
+            return
+        if et in _READ_EVENTS:
+            d["read_refs"].append({
+                **_read_metadata(sp), "event": et, "ts_epoch": ep_ts,
+                "session_hash": _s(sp, "session_hash") or _s(sp, "session_key"),
+                **{k: _s(sp, k) for k in ("agy_session_id", "task_id", "cache_epoch_id", "file_sha", "digest_key")},
+            })
+            return
+        if sp.get("consumed_by_agy") is False:
+            return
     if sp.get("_ov_ts"):
         if ep_ts is not None:
             d["tr_ts"].append([ep_ts, sess_key, _s(sp, "decision_id"), ep_k])
@@ -1341,7 +1427,7 @@ def _fold_auto_sp(d, sp, eff_d, ws=""):
         sk_c = _s(sp, "source_kind") or "bridge_result_consumed"
         if not _expand_consumed_refs(d, sp, ep_ts, sess_key, ep_k, source_kind=sk_c):
             fsha_c, tid_c, dk_c = _s(sp, "file_sha") or _s(sp, "artifact_content_sha256"), _s(sp, "task_id"), _s(sp, "digest_key")
-            if any((tid_c, _s(sp, "job_id"), fsha_c, dk_c)):
+            if any((tid_c, _s(sp, "job_id"), fsha_c, dk_c, _s(sp, "file_hash"))):
                 if ep_ts is not None:
                     d["ad_ts"].append([ep_ts, sess_key, _s(sp, "last_decision_id") or _s(sp, "decision_id"), ep_k])
                 _append_consumed_ref(d, sp, ep_ts, source_kind=sk_c, file_sha=fsha_c, task_id=tid_c, digest_key=dk_c)
@@ -1363,16 +1449,16 @@ def _build_usage_daily(ordered_entries):
 def _load_funnel_meta(t_dir: Path, max_arch: int):
     cp = t_dir / _FUNNEL_CACHE_FILE
     mc = _read_json_dict_safe(cp)
-    return (mc if (isinstance(mc, dict) and mc.get("version") == _FUNNEL_CACHE_VERSION and mc.get("max_archives") == max_arch) else None), _stat_sig(cp)
+    return (mc if (isinstance(mc, dict) and mc.get("version") == _FUNNEL_CACHE_VERSION and mc.get("read_cache_rev") == _READ_CACHE_REV and mc.get("max_archives") == max_arch) else None), _stat_sig(cp)
 
 def _save_funnel_caches(t_dir: Path, max_arch: int, snaps, usage_daily, new_inodes=None, dup_eids=0):
     if _is_pytest_prod(t_dir): return
     with contextlib.suppress(OSError):
         if (old_r := t_dir / _FUNNEL_ROWS_FILE).is_file(): old_r.unlink()
-        _atomic_write_text(t_dir / _FUNNEL_CACHE_FILE, json.dumps({"version": _FUNNEL_CACHE_VERSION, "max_archives": max_arch, "snapshots": snaps, **({"usage_daily": usage_daily} if usage_daily is not None else {})}, separators=(",", ":"), ensure_ascii=False), fsync=False)
+        _atomic_write_text(t_dir / _FUNNEL_CACHE_FILE, json.dumps({"version": _FUNNEL_CACHE_VERSION, "read_cache_rev": _READ_CACHE_REV, "max_archives": max_arch, "snapshots": snaps, **({"usage_daily": usage_daily} if usage_daily is not None else {})}, separators=(",", ":"), ensure_ascii=False), fsync=False)
         if new_inodes is not None:
             di = {ik: {**{k: v for k, v in e.items() if k != "sp_map"}, **({"sp_z": _pack(e["sp_map"], True)} if e.get("sp_map") else {})} for ik, e in new_inodes.items()}
-            _atomic_write_text(t_dir / _FUNNEL_BUCKETS_FILE, json.dumps({"version": _FUNNEL_CACHE_VERSION, "last_dup_eids": dup_eids, "inodes": di}, separators=(",", ":"), ensure_ascii=False), fsync=False)
+            _atomic_write_text(t_dir / _FUNNEL_BUCKETS_FILE, json.dumps({"version": _FUNNEL_CACHE_VERSION, "read_cache_rev": _READ_CACHE_REV, "last_dup_eids": dup_eids, "inodes": di}, separators=(",", ":"), ensure_ascii=False), fsync=False)
 
 def summarize_guard_funnel(telemetry_dir: Path, *, days: int = 14, include_synthetic: bool = False, workspace_hash: Optional[str] = None) -> Dict[str, Any]:
     """Read, deduplicate, aggregate, and evaluate readiness for guard_funnel.jsonl (+ .1..5)."""
@@ -1507,7 +1593,7 @@ def summarize_guard_funnel_auto_triggers(telemetry_dir: Path, *, today_only: boo
         if d.get("tot"): trig_day[eff_d] = trig_day.get(eff_d, 0) + d["tot"]
         for did, ud in (d.get("td") or {}).items(): acc["td"][did] = ud or eff_d
         for ek, ud in (d.get("te") or {}).items(): acc["te"][ek] = ud or eff_d
-        for k in ("tr_ts", "ad_ts", "consumed_refs"):
+        for k in ("tr_ts", "ad_ts", "consumed_refs", "read_refs"):
             if (v_l := d.get(k)): acc[k].extend(v_l)
     followed = set()
     for ep_k, ldid in list(acc["st"].items()) + list(acc["co"].items()):
@@ -1517,7 +1603,7 @@ def summarize_guard_funnel_auto_triggers(telemetry_dir: Path, *, today_only: boo
     dist_ep, foll_n, br_ok, br_err = len(acc["te"]), len(followed), acc["br_ok"], acc["br_err"]
     denom = dist_ep if dist_ep > 0 else acc["tot"]
     err_rate = round(100.0 * br_err / max(1, br_ok + br_err), 2) if (br_ok + br_err) > 0 else 0.0
-    return {"total_guard_checks": acc["checks"], "total_triggers": acc["tot"], "distinct_triggered_episodes": dist_ep, "everyday_triggers": acc["ev"], "heavy_triggers": acc["hv"], "read_budget_triggers": acc["rb"], "background_dispatched_triggers": acc["bg"], "override_local_only_count": acc["ov"], "by_reason": acc["by_r"], "by_action": acc["by_a"], "episodes_started": len(acc["st"]), "episodes_collected": len(acc["co"]), "triggers_followed": foll_n, "conversion_rate_pct": min(100.0, round(100.0 * foll_n / denom, 1) if denom > 0 else 0.0), "stop_uncollected_count": acc["stop_unc"], "triggers_by_day": trig_day, "followed_by_day": foll_day, "swarm_adoption": _swarm_adoption_dict(acc["sw"]), "bridge_runs_completed": br_ok, "bridge_runs_errored": br_err, "bridge_error_rate_pct": err_rate, "trigger_events_ts": acc["tr_ts"], "adoption_events_ts": acc["ad_ts"], "consumed_refs": acc["consumed_refs"]}
+    return {"total_guard_checks": acc["checks"], "total_triggers": acc["tot"], "distinct_triggered_episodes": dist_ep, "everyday_triggers": acc["ev"], "heavy_triggers": acc["hv"], "read_budget_triggers": acc["rb"], "background_dispatched_triggers": acc["bg"], "override_local_only_count": acc["ov"], "by_reason": acc["by_r"], "by_action": acc["by_a"], "episodes_started": len(acc["st"]), "episodes_collected": len(acc["co"]), "triggers_followed": foll_n, "conversion_rate_pct": min(100.0, round(100.0 * foll_n / denom, 1) if denom > 0 else 0.0), "stop_uncollected_count": acc["stop_unc"], "triggers_by_day": trig_day, "followed_by_day": foll_day, "swarm_adoption": _swarm_adoption_dict(acc["sw"]), "bridge_runs_completed": br_ok, "bridge_runs_errored": br_err, "bridge_error_rate_pct": err_rate, "trigger_events_ts": acc["tr_ts"], "adoption_events_ts": acc["ad_ts"], "consumed_refs": acc["consumed_refs"], "read_refs": acc["read_refs"]}
 
 def compute_usage_report(telemetry_dir: Path, *, days: int = 14, include_synthetic: bool = False, include_uncollected: bool = False, workspace_hash: Optional[str] = None) -> Dict[str, Any]:
     """Compute unified trigger-observability and offload usage summary from telemetry_dir or bridge_root."""

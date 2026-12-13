@@ -133,7 +133,11 @@ def test_w10_holdout_ab_and_zero_step_reread_audit(tmp_path):
     hab = res["holdout_ab"]
     assert hab["treatment"]["sessions"] == 1
     assert hab["control_holdout"]["sessions"] == 1
-    assert hab["eta_net_per_step_pct"] is not None and hab["eta_net_per_step_pct"] > 50.0
+    assert hab["sample_adequate"] is False
+    assert hab["status"] == "insufficient_sample"
+    assert hab["deprecated_imbalanced"] is True
+    assert hab["eta_net_per_step_pct"] is None
+    assert hab["eta_net_per_session_pct"] is None
     zsa = res["zero_step_read_audit"]
     assert zsa["overwritten"] == 2
     assert zsa["rereads"] == 1
