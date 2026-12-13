@@ -506,6 +506,37 @@ def _local_llm_health_ttl(opts):
         return max(1.0, float(opts.get("local_llm_health_ttl_s") or 180.0))
     return max(180.0, float(opts.get("local_llm_health_ttl_s") or 180.0))
 
+_HEALTH_SENSITIVE_QK = frozenset({"key", "api_key", "apikey", "token", "access_token", "secret", "password", "auth", "x-goog-api-key"})
+
+def _norm_health_url(u):
+    raw = _s(u)
+    if not raw:
+        return "http://127.0.0.1:11435/v1/chat/completions"
+    if "@" in raw or "?" in raw:
+        import urllib.parse
+        with contextlib.suppress(Exception):
+            p = urllib.parse.urlsplit(raw)
+            if p.scheme and p.netloc:
+                host = f"[{p.hostname}]" if (p.hostname and ":" in p.hostname and not p.hostname.startswith("[")) else (p.hostname or "")
+                q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True) if k.strip().lower() not in _HEALTH_SENSITIVE_QK]
+                raw = urllib.parse.urlunsplit((p.scheme, f"{host}:{p.port}" if p.port is not None else host, p.path, urllib.parse.urlencode(q), p.fragment))
+    return raw.rstrip("/") or "http://127.0.0.1:11435/v1/chat/completions"
+
+def _lookup_health_cache_entry(d, lu):
+    if not isinstance(d, dict):
+        return None
+    nlu = _norm_health_url(lu)
+    raw_cu = _s(d.get("llm_url") or d.get("url"))
+    cu = _norm_health_url(raw_cu) if raw_cu else ""
+    if cu and cu == nlu:
+        return d
+    by_url = d.get("by_url")
+    if isinstance(by_url, dict):
+        if isinstance(hit := by_url.get(nlu), dict):
+            return hit
+        return None
+    return None if cu else d
+
 def _refresh_local_llm_health_if_stale(opts):
     if not opts.get("local_llm_auto", True):
         return
@@ -514,10 +545,10 @@ def _refresh_local_llm_health_if_stale(opts):
     ttl_s, now = _local_llm_health_ttl(opts), time.time()
     if os.path.isfile(cp):
         with contextlib.suppress(Exception), open(cp, "r", encoding="utf-8") as fh:
-            if isinstance(d := json.load(fh), dict) and _s(d.get("llm_url") or d.get("url")).rstrip("/") == lu:
-                tv = next((d[k] for k in ("checked_at", "checked_at_ts", "ts", "timestamp") if d.get(k) is not None), None)
-                exp = d.get("expires_at")
-                eff_ttl = max(ttl_s, float(d.get("ttl_s") or 0))
+            if isinstance(d := json.load(fh), dict) and isinstance(ent := _lookup_health_cache_entry(d, lu), dict):
+                tv = next((ent[k] for k in ("checked_at", "checked_at_ts", "ts", "timestamp") if ent.get(k) is not None), None)
+                exp = ent.get("expires_at")
+                eff_ttl = max(ttl_s, float(ent.get("ttl_s") or 0))
                 if 0.0 <= (now - (float(tv) if tv is not None else os.path.getmtime(cp))) <= eff_ttl and (exp is None or now <= float(exp)):
                     return
     with contextlib.suppress(Exception):
@@ -539,8 +570,36 @@ def _refresh_local_llm_health_if_stale(opts):
     except Exception as exc:
         rsn = f"probe_error:{type(exc).__name__}"
     ts = time.time()
+    nlu = _norm_health_url(lu)
+    clean_mu = (nlu[:-20] + "/v1/models") if nlu.endswith("/v1/chat/completions") else (nlu + ("/models" if nlu.endswith("/v1") else "/v1/models"))
+    clean_rec = {"healthy": ok, "llm_url": nlu, "models_url": clean_mu, "checked_at": ts, "expires_at": ts + ttl_s, "ttl_s": ttl_s, "reason": rsn, "models": models}
     with contextlib.suppress(Exception):
-        _atomic_write_json(cp, {"healthy": ok, "llm_url": lu, "models_url": mu, "checked_at": ts, "expires_at": ts + ttl_s, "ttl_s": ttl_s, "reason": rsn, "models": models}, mode=0o600, indent=None, fsync=False)
+        disk, by_url = None, {}
+        if os.path.isfile(cp):
+            with contextlib.suppress(Exception), open(cp, "r", encoding="utf-8") as fh:
+                if isinstance(raw_d := json.load(fh), dict):
+                    disk = raw_d
+        if isinstance(disk, dict):
+            if isinstance(disk.get("by_url"), dict):
+                for k, v in disk["by_url"].items():
+                    if isinstance(v, dict) and k:
+                        by_url[_norm_health_url(k)] = {ek: ev for ek, ev in v.items() if ek != "by_url"}
+            if (du := _s(disk.get("llm_url") or disk.get("url"))):
+                by_url[_norm_health_url(du)] = {ek: ev for ek, ev in disk.items() if ek != "by_url"}
+        by_url[nlu] = clean_rec
+        if len(by_url) > 8:
+            by_url = dict(sorted(by_url.items(), key=lambda kv: float(kv[1].get("checked_at") or 0), reverse=True)[:8])
+        top_rec = clean_rec
+        if (not ok) and nlu == "http://127.0.0.1:11435/v1/chat/completions" and isinstance(disk, dict):
+            du = _s(disk.get("llm_url") or disk.get("url"))
+            dk = _norm_health_url(du) if du else ""
+            if dk and dk != nlu and bool(disk.get("healthy")):
+                d_ts = float(disk.get("checked_at") or 0)
+                d_exp = disk.get("expires_at")
+                d_ttl = max(1.0, float(disk.get("ttl_s") or 180.0))
+                if 0.0 <= (ts - d_ts) <= d_ttl and (d_exp is None or ts <= float(d_exp)):
+                    top_rec = {ek: ev for ek, ev in disk.items() if ek != "by_url"}
+        _atomic_write_json(cp, {**top_rec, "by_url": by_url}, mode=0o600, indent=None, fsync=False)
 
 def _handle_session_start(plat, payload=None, *, opts=None, mode=None):
     cwd = _extract_payload_cwd(payload)
@@ -607,11 +666,11 @@ def _read_local_llm_health_cached_fast(opts):
     if opts.get("local_llm_auto", True) and os.path.isfile(cp):
         with contextlib.suppress(Exception), open(cp, "r", encoding="utf-8") as fh:
             if isinstance(d := json.load(fh), dict):
-                lu, cu = _s(opts.get("local_llm_url") or "http://127.0.0.1:11435/v1/chat/completions").rstrip("/"), _s(d.get("llm_url") or d.get("url")).rstrip("/")
-                if not (cu and cu != lu):
-                    tv = next((d[k] for k in ("checked_at", "checked_at_ts", "ts", "timestamp") if d.get(k) is not None), None)
-                    exp, ttl_v = d.get("expires_at"), max(1.0, float(opts.get("local_llm_health_ttl_s") or 30), float(d.get("ttl_s") or 0))
-                    return 0 <= (time.time() - (float(tv) if tv is not None else os.path.getmtime(cp))) <= ttl_v and (exp is None or time.time() <= float(exp)) and bool(d.get("healthy", False))
+                lu = _s(opts.get("local_llm_url") or "http://127.0.0.1:11435/v1/chat/completions").rstrip("/")
+                if isinstance(ent := _lookup_health_cache_entry(d, lu), dict):
+                    tv = next((ent[k] for k in ("checked_at", "checked_at_ts", "ts", "timestamp") if ent.get(k) is not None), None)
+                    exp, ttl_v = ent.get("expires_at"), max(1.0, float(opts.get("local_llm_health_ttl_s") or 30), float(ent.get("ttl_s") or 0))
+                    return 0 <= (time.time() - (float(tv) if tv is not None else os.path.getmtime(cp))) <= ttl_v and (exp is None or time.time() <= float(exp)) and bool(ent.get("healthy", False))
     return False
 
 def _local_llm_known_unhealthy_cached_fast(opts):
@@ -621,12 +680,12 @@ def _local_llm_known_unhealthy_cached_fast(opts):
     if os.path.isfile(cp):
         with contextlib.suppress(Exception), open(cp, "r", encoding="utf-8") as fh:
             if isinstance(d := json.load(fh), dict):
-                lu, cu = _s(opts.get("local_llm_url") or "http://127.0.0.1:11435/v1/chat/completions").rstrip("/"), _s(d.get("llm_url") or d.get("url")).rstrip("/")
-                if not (cu and cu != lu):
-                    tv = next((d[k] for k in ("checked_at", "checked_at_ts", "ts", "timestamp") if d.get(k) is not None), None)
-                    exp, ttl_v = d.get("expires_at"), max(1.0, float(opts.get("local_llm_health_ttl_s") or 30), float(d.get("ttl_s") or 0))
+                lu = _s(opts.get("local_llm_url") or "http://127.0.0.1:11435/v1/chat/completions").rstrip("/")
+                if isinstance(ent := _lookup_health_cache_entry(d, lu), dict):
+                    tv = next((ent[k] for k in ("checked_at", "checked_at_ts", "ts", "timestamp") if ent.get(k) is not None), None)
+                    exp, ttl_v = ent.get("expires_at"), max(1.0, float(opts.get("local_llm_health_ttl_s") or 30), float(ent.get("ttl_s") or 0))
                     if 0 <= (time.time() - (float(tv) if tv is not None else os.path.getmtime(cp))) <= ttl_v and (exp is None or time.time() <= float(exp)):
-                        return not bool(d.get("healthy", False))
+                        return not bool(ent.get("healthy", False))
     return False
 
 def _check_bg_safety(text, low, max_chars=4000):
@@ -3601,13 +3660,11 @@ def _read_local_llm_model_from_cache(cfg):
     lu = (_s(cfg.get("local_llm_url")) or "http://127.0.0.1:11435/v1/chat/completions").rstrip("/")
     if os.path.isfile(cp):
         with contextlib.suppress(Exception), open(cp, "r", encoding="utf-8") as fh:
-            if isinstance(d := json.load(fh), dict) and isinstance(ms := d.get("models"), list) and ms:
-                cu = _s(d.get("llm_url") or d.get("url")).rstrip("/")
-                if not (cu and cu != lu):
-                    usable = [str(m).strip() for m in ms if isinstance(m, str) and m.strip() and not re.search("embed|rerank", m, re.I)]
-                    if usable:
-                        return usable[0]
-                    return str(ms[0]).strip()
+            if isinstance(d := json.load(fh), dict) and isinstance(ent := _lookup_health_cache_entry(d, lu), dict) and isinstance(ms := ent.get("models"), list) and ms:
+                usable = [str(m).strip() for m in ms if isinstance(m, str) and m.strip() and not re.search("embed|rerank", m, re.I)]
+                if usable:
+                    return usable[0]
+                return str(ms[0]).strip()
     return _s(cfg.get("local_llm_model")) or "qwen3.5-4b"
 
 def _post_sync_4b_cmd_summary(cfg, safe_excerpt, obytes, log_sha, payload, plat):

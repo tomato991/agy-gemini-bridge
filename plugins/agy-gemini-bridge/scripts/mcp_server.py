@@ -624,8 +624,22 @@ def _handle_usage_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     rep = usage_report.build_usage_report(resolve_bridge_root(None), days=int(args["days"]) if args.get("days") is not None else 14, today_only=bool(args.get("today", False)), since_iso=args.get("since") or None, until_iso=args.get("until") or None, include_synthetic=bool(args.get("include_synthetic", False)), model_filter=args.get("model") or None, channel_filter=args.get("channel") or None, task_type_filter=args.get("task_type") or None, agy_source=_s(args, "source", "all").lower() or "all")
     return _json_resp(rep) if _s(args, "format", "summary").lower() == "json" else (usage_report.render_usage_terminal(rep, show_cost=bool(args.get("show_cost", False))), False)
 
+def _resolve_keepwarm_local_llm_target(cfg: Dict[str, Any], pr: Any, *, write_cache: bool = True) -> Tuple[str, Optional[str]]:
+    key_env = str(cfg.get("local_llm_api_key_env") or "").strip() or None
+    exp_url = str(cfg.get("local_llm_url") or "").strip().rstrip("/")
+    if exp_url:
+        return exp_url, key_env
+    if sys.platform == "darwin" and hasattr(pr, "detect_host_capability_profile"):
+        with contextlib.suppress(Exception):
+            prof = pr.detect_host_capability_profile(cfg=cfg, write_cache=write_cache)
+            if isinstance(prof, dict):
+                cand = str(prof.get("local_llm_url") or "").strip().rstrip("/")
+                if cand:
+                    return cand, key_env
+    return pr.DEFAULT_LOCAL_LLM_URL, key_env
+
 def maybe_refresh_local_llm_health_async(ctx=None, *, force: bool = False, stale_after_s: float = 150.0, ttl_s: float = 180.0) -> bool:
-    """Trigger non-blocking background :11435 health probe on startup or when cache is older than 150s."""
+    """Trigger non-blocking background local LLM health probe on startup or when cache is older than 150s."""
     global _LOCAL_HEALTH_INFLIGHT
     with _LOCAL_HEALTH_LOCK:
         if _LOCAL_HEALTH_INFLIGHT:
@@ -637,13 +651,16 @@ def maybe_refresh_local_llm_health_async(ctx=None, *, force: bool = False, stale
             cfg = load_guard_config_file()
             if cfg.get("local_llm_auto") is False:
                 return False
-            llm_url = str(cfg.get("local_llm_url") or pool_router.DEFAULT_LOCAL_LLM_URL).strip() or pool_router.DEFAULT_LOCAL_LLM_URL
+            llm_url, key_env = _resolve_keepwarm_local_llm_target(cfg, pool_router, write_cache=True)
             eff_ttl = float(cfg.get("local_llm_health_ttl_s") or ttl_s or 180.0)
             if not force:
-                _, info = pool_router.probe_local_llm_cached(llm_url=llm_url, ttl_s=float(stale_after_s), allow_live_probe=False)
+                _, info = pool_router.probe_local_llm_cached(llm_url=llm_url, ttl_s=float(stale_after_s), allow_live_probe=False, api_key_env=key_env)
                 if isinstance(info, dict) and info.get("cached") and float(info.get("age_s") or 0.0) <= float(stale_after_s):
                     return False
-            env_snap = {k: os.environ[k] for k in ("AGY_BRIDGE_LOCAL_HEALTH_CACHE", "HOME", "AGY_BRIDGE_ROOT", "AGY_GEMINI_BRIDGE_ROOT") if os.environ.get(k)}
+            snap_keys = ["AGY_BRIDGE_LOCAL_HEALTH_CACHE", "HOME", "AGY_BRIDGE_ROOT", "AGY_GEMINI_BRIDGE_ROOT", "OMLX_API_KEY"]
+            if key_env:
+                snap_keys.append(key_env)
+            env_snap = {k: os.environ[k] for k in snap_keys if os.environ.get(k)}
     except Exception:
         return False
     with _LOCAL_HEALTH_LOCK:
@@ -657,7 +674,7 @@ def maybe_refresh_local_llm_health_async(ctx=None, *, force: bool = False, stale
         try:
             with contextlib.suppress(Exception), _scoped_ctx_env(ctx_snap):
                 import pool_router
-                pool_router.probe_local_llm_cached(llm_url=llm_url, ttl_s=eff_ttl, allow_live_probe=True, probe_timeout_s=0.5, force_probe=True)
+                pool_router.probe_local_llm_cached(llm_url=llm_url, ttl_s=eff_ttl, allow_live_probe=True, probe_timeout_s=0.5, force_probe=True, api_key_env=key_env)
         finally:
             with _LOCAL_HEALTH_LOCK:
                 _LOCAL_HEALTH_INFLIGHT = False
@@ -669,7 +686,7 @@ def _start_local_llm_health_keepwarm(stop_event: threading.Event, interval_s: fl
     if os.environ.get("AGY_BRIDGE_DISABLE_HEALTH_KEEPWARM", "").strip().lower() in ("1", "true", "on", "yes"):
         return None
     eff_interval = max(0.01, float(interval_s))
-    env_snap = {k: os.environ[k] for k in ("AGY_BRIDGE_LOCAL_HEALTH_CACHE", "HOME", "AGY_BRIDGE_ROOT", "AGY_GEMINI_BRIDGE_ROOT") if os.environ.get(k)}
+    env_snap = {k: os.environ[k] for k in ("AGY_BRIDGE_LOCAL_HEALTH_CACHE", "HOME", "AGY_BRIDGE_ROOT", "AGY_GEMINI_BRIDGE_ROOT", "OMLX_API_KEY") if os.environ.get(k)}
     ctx_env = {**env_snap, **(ctx.get("env") if isinstance(ctx, dict) and isinstance(ctx.get("env"), dict) else {})}
     ctx_snap = {**(dict(ctx) if isinstance(ctx, dict) else {}), "env": ctx_env}
 
@@ -681,9 +698,9 @@ def _start_local_llm_health_keepwarm(stop_event: threading.Event, interval_s: fl
                 cfg = load_guard_config_file()
                 if cfg.get("local_llm_auto") is False:
                     continue
-                llm_url = str(cfg.get("local_llm_url") or pool_router.DEFAULT_LOCAL_LLM_URL).strip() or pool_router.DEFAULT_LOCAL_LLM_URL
+                llm_url, key_env = _resolve_keepwarm_local_llm_target(cfg, pool_router, write_cache=True)
                 eff_ttl = float(cfg.get("local_llm_health_ttl_s") or 180.0)
-                pool_router.probe_local_llm_cached(llm_url=llm_url, ttl_s=eff_ttl, allow_live_probe=True, probe_timeout_s=0.5, force_probe=True)
+                pool_router.probe_local_llm_cached(llm_url=llm_url, ttl_s=eff_ttl, allow_live_probe=True, probe_timeout_s=0.5, force_probe=True, api_key_env=key_env)
 
     t = threading.Thread(target=_keepwarm_loop, daemon=True, name="agy-local-llm-health-keepwarm")
     t.start()

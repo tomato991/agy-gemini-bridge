@@ -33,6 +33,7 @@ _OUTCOME_CD = {"auth_missing": ("auth_quarantine_until_ts", float(DEFAULT_AUTH_Q
 _BLK_CD, _ALL_CD = ("cooldown_until_ts", "auth_quarantine_until_ts"), ("cooldown_until_ts", "auth_quarantine_until_ts", "upload_degraded_until_ts")
 _TIER_DEF = {"heavy": ("4 Neon", "XHigh"), "execution": ("4 Neon", "XHigh"), "everyday": ("4 Neon", "XHigh")}
 _STAT_LOCK, _STAT_CACHE = _thread.allocate_lock(), {}
+_PROBE_LOCKS_GUARD, _PROBE_LOCKS = _thread.allocate_lock(), {}
 _BG_DIGEST_LOCK, _BG_WEB_ACTIVE, _BG_DIGEST_INFLIGHT = _thread.allocate_lock(), 0, {}
 _BU_MOD = None
 _SELF_PID_TICKS: Optional[Tuple[int, Optional[int]]] = None
@@ -169,18 +170,84 @@ def _cache_file(ek, fn, bdir=None, cpath=""):
 def _models_url(u):
     s = (u or DEFAULT_LOCAL_LLM_URL).strip().rstrip("/")
     return (s[:-20] + "/v1/models") if s.endswith("/v1/chat/completions") else (s + ("/models" if s.endswith("/v1") else "/v1/models"))
+def _health_url_key(u):
+    s = _scrub_url_credentials(str(u or DEFAULT_LOCAL_LLM_URL).strip()).rstrip("/")
+    return s or DEFAULT_LOCAL_LLM_URL
+def _clean_health_entry(rec):
+    return {k: v for k, v in rec.items() if k != "by_url"}
+def _health_entry_fresh(rec, now, ttl_override=None):
+    if not isinstance(rec, dict):
+        return False, 0.0
+    try:
+        checked = float(rec.get("checked_at", 0.0))
+        d = now - checked
+        eff_ttl = max(0.0, float(ttl_override)) if ttl_override is not None else max(0.0, float(rec.get("ttl_s") or DEFAULT_LOCAL_HEALTH_TTL_S))
+        exp = rec.get("expires_at")
+        ok = (0.0 <= d <= eff_ttl) and (exp is None or now <= float(exp))
+        return ok, d
+    except (TypeError, ValueError):
+        return False, 0.0
+def _lookup_health_entry(raw, nu):
+    if not isinstance(raw, dict):
+        return None
+    if (ru := _s(raw, "llm_url")) and _health_url_key(ru) == nu:
+        return _clean_health_entry(raw)
+    by_url = raw.get("by_url")
+    if isinstance(by_url, dict):
+        hit = by_url.get(nu)
+        if isinstance(hit, dict):
+            return _clean_health_entry(hit)
+    return None
+def _probe_singleflight_lock(cp, nu):
+    k = (str(cp), str(nu))
+    with _PROBE_LOCKS_GUARD:
+        lk = _PROBE_LOCKS.get(k)
+        if lk is None:
+            if len(_PROBE_LOCKS) > 64:
+                for ek in [k2 for k2, v in _PROBE_LOCKS.items() if not v.locked()]:
+                    _PROBE_LOCKS.pop(ek, None)
+            lk = _thread.allocate_lock()
+            _PROBE_LOCKS[k] = lk
+        return lk
 def _hrec(nu, ok, rsn, ttl, models):
     ts = time.time()
-    return {"healthy": ok, "llm_url": nu, "models_url": _models_url(nu), "checked_at": ts, "expires_at": ts + ttl, "ttl_s": ttl, "reason": rsn, "models": models}
+    clean_u = _health_url_key(nu)
+    return {"healthy": ok, "llm_url": clean_u, "models_url": _models_url(clean_u), "checked_at": ts, "expires_at": ts + ttl, "ttl_s": ttl, "reason": rsn, "models": models}
 def _write_health(cp, rec, t0=None):
     def _commit():
-        if t0 is not None and (disk := _read_json(cp)) is not None:
-            try:
-                if _f(disk, "checked_at") > t0:
-                    return disk
-            except (TypeError, ValueError):
-                pass
-        _save_json(cp, rec)
+        nu = _health_url_key(_s(rec, "llm_url"))
+        clean_rec = _clean_health_entry(rec)
+        disk = _read_json(cp)
+        by_url = {}
+        if isinstance(disk, dict):
+            if isinstance(disk.get("by_url"), dict):
+                for k, v in disk["by_url"].items():
+                    if isinstance(v, dict) and k:
+                        by_url[_health_url_key(k)] = _clean_health_entry(v)
+            if (du := _s(disk, "llm_url")):
+                dk = _health_url_key(du)
+                by_url[dk] = _clean_health_entry(disk)
+            prev = by_url.get(nu)
+            if t0 is not None and isinstance(prev, dict):
+                try:
+                    if _f(prev, "checked_at") > t0:
+                        return prev
+                except (TypeError, ValueError):
+                    pass
+        by_url[nu] = clean_rec
+        if len(by_url) > 8:
+            keep = sorted(by_url.items(), key=lambda kv: _f(kv[1], "checked_at"), reverse=True)[:8]
+            by_url = dict(keep)
+        top_rec = clean_rec
+        # Never let a failed probe against the default :11435 endpoint clobber
+        # a different, still-fresh healthy endpoint (e.g. macOS loopback oMLX :9999).
+        if (not clean_rec.get("healthy")) and nu == _health_url_key(DEFAULT_LOCAL_LLM_URL) and isinstance(disk, dict):
+            dk = _health_url_key(_s(disk, "llm_url")) if _s(disk, "llm_url") else ""
+            if dk and dk != nu and bool(disk.get("healthy")):
+                fresh, _ = _health_entry_fresh(disk, time.time())
+                if fresh:
+                    top_rec = _clean_health_entry(disk)
+        _save_json(cp, {**top_rec, "by_url": by_url})
         return None
     try:
         return _with_lock(os.path.join(os.path.dirname(cp) or ".", ".local_llm_health.lock"), _commit)
@@ -203,45 +270,48 @@ def probe_local_llm_with_fallbacks(primary_url=DEFAULT_LOCAL_LLM_URL, *, fallbac
 
 def probe_local_llm_cached(llm_url=DEFAULT_LOCAL_LLM_URL, *, ttl_s=DEFAULT_LOCAL_HEALTH_TTL_S, allow_live_probe=True, probe_timeout_s=0.5, cache_dir=None, api_key_env=None, api_key=None, force_probe=False, write_cache=True):
     cp, now, nu, ttl = _cache_file("AGY_BRIDGE_LOCAL_HEALTH_CACHE", "local_llm_health.json", cache_dir), time.time(), (llm_url or DEFAULT_LOCAL_LLM_URL).strip().rstrip("/"), max(0.0, float(ttl_s))
-    if not force_probe and (raw := _read_stat_json(cp)) is not None:
-        try:
-            d, exp = now - float(raw.get("checked_at", 0.0)), raw.get("expires_at")
-            if _s(raw, "llm_url").rstrip("/") == nu and 0.0 <= d <= ttl and (exp is None or now <= float(exp)):
-                return bool(raw.get("healthy")), {**raw, "cached": True, "age_s": round(max(0.0, d), 4), "cache_path": cp}
-        except (TypeError, ValueError):
-            pass
+    nu_key = _health_url_key(nu)
+    if not force_probe and (hit := _lookup_health_entry(_read_stat_json(cp), nu_key)) is not None:
+        fresh, d = _health_entry_fresh(hit, now, ttl_override=ttl)
+        if fresh:
+            return bool(hit.get("healthy")), {**hit, "cached": True, "age_s": round(max(0.0, d), 4), "cache_path": cp}
     if not allow_live_probe:
-        return False, {"healthy": False, "cached": False, "llm_url": nu, "reason": "cache_stale_live_probe_disabled", "cache_path": cp}
+        return False, {"healthy": False, "cached": False, "llm_url": nu_key, "reason": "cache_stale_live_probe_disabled", "cache_path": cp}
     import urllib.error, urllib.request
-    ok, rsn, models, t0 = False, "unreachable", [], time.time()
-    req = urllib.request.Request(_models_url(nu), headers=_bu().build_local_llm_headers(api_key_env, api_key=api_key, content_type_json=False, llm_url=nu), method="GET")
-    try:
-        if nu == OMLX_CHAT_URL:
-            # Never follow a redirect from an auto-detected local port.
-            class _NoRedirect(urllib.request.HTTPRedirectHandler):
-                def redirect_request(self, *args):
-                    return None
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-        else:
-            opener = (globals().get("_loopback_opener") or _bu()._loopback_opener)()
-        with opener.open(req, timeout=float(probe_timeout_s)) as resp:
-            ok, rsn = 200 <= (st := int(getattr(resp, "status", 200))) < 300, ("ok" if 200 <= st < 300 else f"http_{st}")
-            try:
-                body = resp.read(262144) if nu == OMLX_CHAT_URL else resp.read()
-                if isinstance(p := json.loads(body.decode("utf-8", errors="replace") or "{}"), dict) and isinstance(p.get("data"), list):
-                    models = [it["id"].strip() for it in p["data"] if isinstance(it, dict) and isinstance(it.get("id"), str) and it["id"].strip()]
-            except ValueError:
-                pass
-    except urllib.error.HTTPError as exc:
-        rsn = f"http_{exc.code}"
-    except Exception as exc:
-        rsn = f"probe_error:{type(exc).__name__}"
-    if nu == OMLX_CHAT_URL and ok and not models:
-        ok, rsn = False, "no_openai_models"
-    rec = _hrec(nu, ok, rsn, ttl, models)
-    if write_cache and isinstance(fr := _write_health(cp, rec, t0), dict) and _s(fr, "llm_url").rstrip("/") in (nu, ""):
-        return bool(fr.get("healthy")), {**fr, "cached": True, "age_s": round(max(0.0, time.time() - _f(fr, "checked_at")), 4), "cache_path": cp}
-    return ok, {**rec, "cached": False, "age_s": 0.0, "cache_path": cp}
+    with _probe_singleflight_lock(cp, nu_key):
+        if not force_probe and (hit2 := _lookup_health_entry(_read_stat_json(cp), nu_key)) is not None:
+            fresh2, d2 = _health_entry_fresh(hit2, time.time(), ttl_override=ttl)
+            if fresh2:
+                return bool(hit2.get("healthy")), {**hit2, "cached": True, "age_s": round(max(0.0, d2), 4), "cache_path": cp}
+        ok, rsn, models, t0 = False, "unreachable", [], time.time()
+        req = urllib.request.Request(_models_url(nu), headers=_bu().build_local_llm_headers(api_key_env, api_key=api_key, content_type_json=False, llm_url=nu), method="GET")
+        try:
+            if nu == OMLX_CHAT_URL:
+                # Never follow a redirect from an auto-detected local port.
+                class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, *args):
+                        return None
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+            else:
+                opener = (globals().get("_loopback_opener") or _bu()._loopback_opener)()
+            with opener.open(req, timeout=float(probe_timeout_s)) as resp:
+                ok, rsn = 200 <= (st := int(getattr(resp, "status", 200))) < 300, ("ok" if 200 <= st < 300 else f"http_{st}")
+                try:
+                    body = resp.read(262144) if nu == OMLX_CHAT_URL else resp.read()
+                    if isinstance(p := json.loads(body.decode("utf-8", errors="replace") or "{}"), dict) and isinstance(p.get("data"), list):
+                        models = [it["id"].strip() for it in p["data"] if isinstance(it, dict) and isinstance(it.get("id"), str) and it["id"].strip()]
+                except ValueError:
+                    pass
+        except urllib.error.HTTPError as exc:
+            rsn = f"http_{exc.code}"
+        except Exception as exc:
+            rsn = f"probe_error:{type(exc).__name__}"
+        if nu == OMLX_CHAT_URL and ok and not models:
+            ok, rsn = False, "no_openai_models"
+        rec = _hrec(nu_key, ok, rsn, ttl, models)
+        if write_cache and isinstance(fr := _write_health(cp, rec, t0), dict) and _health_url_key(_s(fr, "llm_url")) in (nu_key, ""):
+            return bool(fr.get("healthy")), {**fr, "cached": True, "age_s": round(max(0.0, time.time() - _f(fr, "checked_at")), 4), "cache_path": cp}
+        return ok, {**rec, "cached": False, "age_s": 0.0, "cache_path": cp}
 
 def _ego_executable(env):
     """Match the relay's explicit binary, PATH, then ~/.local/bin lookup without launching it."""
