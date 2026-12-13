@@ -488,10 +488,12 @@ def test_blind_audit_p0_p1_routing_and_cascade_fixes(
     monkeypatch.setenv("AGY_GEMINI_API_KEY", "sk-test-api-key-12345")
 
     # P0-1: web-gemini fallback targets never inherit channel="local-llm" or "http-api"
+    # Pin the generic channel; Darwin's ego-browser preference has separate profile tests.
     plan_mode_local = pool_router.select_execution_plan(
         prompt="Summarize",
         task_type="summarize",
         mode="local-llm",
+        platform_name="linux",
         allow_live_probe=False,
     )
     assert plan_mode_local.primary.channel == "local-llm"
@@ -503,6 +505,7 @@ def test_blind_audit_p0_p1_routing_and_cascade_fixes(
         task_type="summarize",
         mode="http-api",
         cfg={"api_pool_enabled": True, "api_pool_model": "gpt-4o"},
+        platform_name="linux",
         allow_live_probe=False,
     )
     assert plan_mode_api.primary.channel == "http-api"

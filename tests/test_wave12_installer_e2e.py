@@ -56,7 +56,8 @@ def test_w12_install_sh_dry_run_install_idempotent_and_uninstall(tmp_path):
 
     gcfg = json.loads((fake_home / ".config" / "agy-gemini-bridge" / "guard.json").read_text(encoding="utf-8"))
     assert gcfg["mode"] == "hybrid"
-    assert gcfg["zero_step_read_guard"] is True
+    assert gcfg["zero_step_read_guard"] is False
+    assert gcfg["wave10_holdout_pct"] == 0
     assert gcfg["sync_max_wait_s"] == 45.0
     assert gcfg["output_discipline_guard"] is True
 
@@ -88,13 +89,27 @@ def test_w12_install_sh_dry_run_install_idempotent_and_uninstall(tmp_path):
 
 
 def test_w12_piped_curl_bash_bootstrap_from_local_git_remote(tmp_path):
-    # Create a tiny local bare-like git mirror of current branch to test piped `cat install.sh | bash -s -- ...`
+    # Create a tiny local bare-like git mirror of current commit to test piped `cat install.sh | bash -s -- ...`
     dest_checkout = tmp_path / "bootstrapped_repo"
     branch = subprocess.check_output(["git", "-C", str(REPO_ROOT), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    repo_url = f"file://{REPO_ROOT}"
+    if branch == "HEAD":
+        # Detached/shallow checkout (e.g. GitHub Actions pull_request): materialize a clean non-shallow local remote.
+        seed = tmp_path / "local_remote"
+        seed.mkdir()
+        tar_bytes = subprocess.check_output(["git", "-C", str(REPO_ROOT), "archive", "HEAD"])
+        subprocess.run(["tar", "-xf", "-", "-C", str(seed)], input=tar_bytes, check=True)
+        subprocess.run(["git", "-C", str(seed), "init", "--quiet", "-b", "ci-bootstrap"], check=True)
+        subprocess.run(["git", "-C", str(seed), "config", "user.email", "ci@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(seed), "config", "user.name", "CI"], check=True)
+        subprocess.run(["git", "-C", str(seed), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(seed), "commit", "--quiet", "-m", "ci bootstrap"], check=True)
+        repo_url = f"file://{seed}"
+        branch = "ci-bootstrap"
     env = _isolated_env(
         tmp_path,
         extra={
-            "AGY_BRIDGE_REPO_URL": f"file://{REPO_ROOT}",
+            "AGY_BRIDGE_REPO_URL": repo_url,
             "AGY_BRIDGE_REF": branch,
             "AGY_BRIDGE_INSTALL_DIR": str(dest_checkout),
         },

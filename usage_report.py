@@ -109,7 +109,7 @@ _MEM_PRICE_CACHE: Dict[str, Tuple[Optional[Tuple[int, int, int, int]], Dict[str,
 _MEM_SNAP_CACHE: Dict[Tuple[Any, ...], Tuple[Tuple[Any, ...], Dict[str, Any], Dict[str, Any]]] = {}
 _MEM_SESS_ALIAS_CACHE: Dict[str, frozenset] = {}
 _MEM_SIDECAR_SUM_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
-_MEM_W8_METRICS_CACHE: List[Tuple[Tuple[Any, ...], Any, Any, Any, Any, Any, Dict[str, Any]]] = []
+_MEM_W8_METRICS_CACHE: List[Tuple[Tuple[Any, ...], Any, Any, Any, Any, Any, Any, Dict[str, Any]]] = []
 _CACHE_LOCK = threading.RLock()
 _TX_DIR_GEN = 0
 
@@ -141,7 +141,7 @@ def _ug(grp: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
 def _safe_int(val: Any) -> int:
     try:
         return int(val or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -1430,6 +1430,7 @@ def _format_official_snapshot(
         **{k: round(float(s.get(k) or 0.0), d) for k, d in (("cache_hit_rate_pct", 2), ("mid_zero_rate_pct", 2), ("est_cost_usd", 4))},
         "window_label": window_label,
         "window_matched": bool(window_matched),
+        "saved_over_non_mid_z_is_cross_population_ratio": True,
     }
     if tot_fresh > 0:
         snap["total_fresh_tokens"] = tot_fresh
@@ -1956,6 +1957,180 @@ def _sess_aliases(sid: str) -> frozenset:
     return hit
 
 
+_LEDGER_IDS = ("task_id", "trace_id", "attempt_id", "file_hash", "artifact_content_sha256")
+_LEDGER_SCOPE = ("_session", "episode_id", "cache_epoch_id")
+_LEDGER_INDEX = _LEDGER_IDS + ("digest_key",)
+
+
+def _read_span(value):
+    """Normalize bounded reads to half-open intervals. Unknown != unbounded."""
+    if value is None or value == "":
+        return None
+    if value == "full":
+        return "full"
+    if isinstance(value, dict):
+        a, b = value.get("start_line"), value.get("end_line")
+        if type(a) is int and type(b) is int and 0 < a <= b:
+            return a, b + 1
+    return "invalid"
+
+
+def _ledger_row(row, canon):
+    rec = dict(row)
+    rec["task_id"] = rec.get("task_id") or rec.get("job_id")
+    rec["trace_id"] = rec.get("trace_id") or rec.get("offload_id")
+    rec["artifact_content_sha256"] = rec.get("artifact_content_sha256") or rec.get("file_sha")
+    rec["_session"] = canon(str(rec.get("agy_session_id") or rec.get("session_hash") or rec.get("root_session_hash") or ""))
+    rec["_span"] = _read_span(rec.get("read_range"))
+    for key in _LEDGER_INDEX + _LEDGER_SCOPE:
+        v = rec.get(key)
+        rec[key] = str(v).strip() if type(v) in (str, int) else ""
+    return rec
+
+
+class _ReadIndex:
+    """Index first, then join. File order and skewed timestamps are not causality."""
+    def __init__(self, rows):
+        self.by_key = {}
+        for row in rows:
+            for k in _LEDGER_INDEX:
+                if row[k]:
+                    self.by_key.setdefault((k, row[k]), []).append(row)
+
+    def matches(self, row, *, reread=False, consumption=False):
+        seen = set()
+        for key in _LEDGER_INDEX:
+            for ref in self.by_key.get((key, row[key]), ()):
+                if id(ref) in seen:
+                    continue
+                seen.add(id(ref))
+                # Never let a looser fallback override a contradictory known ID.
+                if any(row[k] and ref[k] and row[k] != ref[k] for k in _LEDGER_IDS + _LEDGER_SCOPE):
+                    continue
+                if not reread and row["_span"] and ref["_span"] and row["_span"] != ref["_span"]:
+                    continue
+                same_task = bool(row["task_id"] and ref["task_id"])
+                same_attempt = all(row[k] and ref[k] for k in ("trace_id", "attempt_id"))
+                same_version = bool(row["artifact_content_sha256"] and ref["artifact_content_sha256"])
+                same_file = bool(row["file_hash"] and ref["file_hash"])
+                scoped = all(row[k] and ref[k] for k in ("_session", "episode_id"))
+                if consumption:
+                    # Old anonymous sidecar rows carried only a content SHA or
+                    # digest key. A unique *delivery* may still promote one.
+                    anonymous_sidecar = not ref["_session"] and ref.get("caller_kind") == "swarm_sidecar"
+                    legacy_delivery = row["_session"] and ref["_session"] and row["episode_id"] and not ref["episode_id"]
+                    if (same_task or same_attempt or (row["digest_key"] and ref["digest_key"])
+                            or ((anonymous_sidecar or legacy_delivery) and same_version)):
+                        yield ref
+                        continue
+                if (same_version or same_file) and (scoped or (same_task and same_attempt)):
+                    yield ref
+
+
+def _enrich_read(row, ref):
+    """Fill missing provenance only. Do not replace measured amounts or times."""
+    merged = row.copy()
+    for key in _LEDGER_INDEX + _LEDGER_SCOPE + ("_span", "agy_session_id", "session_hash", "total_lines"):
+        if not merged.get(key) and ref.get(key):
+            merged[key] = ref[key]
+    return merged
+
+
+def _read_ledger(candidates, consumed_refs, read_refs, canon, *, allow_guard_only):
+    """Attach read evidence to measured deliveries, never to a generated digest."""
+    events = [_ledger_row(e, canon) for e in read_refs if isinstance(e, dict)]
+    overwrites = _ReadIndex(e for e in events if e["event"] == "zero_step_read_overwritten")
+
+    def with_overwrite(ev):
+        row = _ledger_row(ev, canon)
+        matches = list(overwrites.matches(row))
+        if len(matches) > 1 and any(len({m[k] for m in matches if m[k]}) > 1
+                                    for k in _LEDGER_IDS + _LEDGER_SCOPE + ("_span",)):
+            return row  # Anonymous historical data cannot select a version.
+        for match in matches:
+            row = _enrich_read(row, match)
+        return row
+
+    rows = [with_overwrite(c) for c in candidates if isinstance(c, dict)]
+    by_origin = _ReadIndex(rows)
+    delivered = {}
+    # Consumption evidence can arrive well after (or before) the reread.
+    for ev in consumed_refs:
+        if not isinstance(ev, dict) or ev.get("consumed_by_agy") is False:
+            continue
+        if ev.get("event") == "stop_audit" and ev.get("consumed_by_agy") is not True:
+            continue
+        ref = with_overwrite(ev)
+        linked = list(by_origin.matches(ref, consumption=True))
+        if len(linked) > 1:
+            # Prefer an exact task/version over a digest-only alias. A tie
+            # across attempts cannot identify which result was delivered.
+            for k in _LEDGER_IDS + ("_session", "episode_id", "digest_key"):
+                if ref[k]:
+                    linked = [item for item in linked if item[k]] or linked
+        if len(linked) == 1:
+            delivered.setdefault(id(linked[0]), []).append(ref)
+        elif allow_guard_only and not linked and all(ref[k] for k in _LEDGER_IDS):
+            # A self-contained delivery can be replayed without an offload
+            # row, but may not bypass a conflicting or ambiguous task record.
+            u = _safe_int(ref.get("raw_input_tokens_est") or ref.get("raw_in"))
+            o = _safe_int(ref.get("condensed_result_tokens_est") or ref.get("cond_out"))
+            if u > 0 and o > 0 and not by_origin.by_key.get(("task_id", ref["task_id"])):
+                rows.append({**ref, "raw_input_tokens_est": u, "condensed_result_tokens_est": o,
+                             "consumed_by_agy": True, "consumption_source": "guard_consumed"})
+
+    for idx, row in enumerate(rows):
+        # Keep the old inferred classification in analytics for compatibility,
+        # but a worker merely collecting output is not proof AGY consumed it.
+        if row.get("consumption_source") == "legacy_inferred_main_collect" and row.get("event_type") != "consume":
+            row["consumed_by_agy"] = False
+        if row.get("consumption_source") == "legacy_inferred_uncollected":
+            continue
+        if id(row) in delivered:
+            refs = delivered[id(row)]
+            ref = min(refs, key=lambda r: (r.get("ts_epoch") or 0, tuple(r[k] for k in _LEDGER_IDS)))
+            row = rows[idx] = _enrich_read(row, ref)
+            if row.get("consumed_by_agy") is not True:
+                row.update(consumed_by_agy=True, consumption_source="guard_consumed")
+                if ref.get("ts_epoch"):
+                    row["consumed_ts_epoch"] = ref["ts_epoch"]
+
+    by_delivery = _ReadIndex(row for row in rows if row.get("consumed_by_agy") is True)
+    for ev in events:
+        if ev["event"] == "zero_step_read_overwritten" or ev["_span"] == "invalid":
+            continue
+        if ev["event"] == "read_observed" and (not ev["_span"] or _safe_int(ev.get("raw_bytes")) <= 0):
+            continue
+        hits = list(by_delivery.matches(ev, reread=True))
+        if any(len({r[k] for r in hits if r[k]}) > 1 for k in ("artifact_content_sha256", "file_hash", "_session", "cache_epoch_id")):
+            continue  # a legacy path-only read cannot choose between versions
+        for row in hits:
+            if not row.get("total_lines") and ev.get("total_lines"):
+                row["total_lines"] = ev["total_lines"]
+            row.setdefault("_rereads", set()).add(ev["_span"] or "full")
+    return sorted(rows, key=lambda r: (r.get("consumed_ts_epoch") or r.get("ts_epoch") or 0, tuple(r[k] for k in _LEDGER_IDS)))
+
+
+def _read_clawback(row, delta_u):
+    """Round once after clipping and union; never erase a negative saving."""
+    spans = row.get("_rereads")
+    if delta_u <= 0 or not spans or row["_span"] == "invalid":
+        return 0
+    if "full" in spans:
+        return delta_u
+    base = row["_span"]
+    if not isinstance(base, tuple):
+        lines = _safe_int(row.get("total_lines"))
+        if lines <= 0:
+            return 0  # Cannot infer line density from bytes.
+        base = (1, lines + 1)
+    lo, hi = base
+    starts, ends = _merge_intervals([(max(lo, a), min(hi, b)) for a, b in spans if a < hi and b > lo])
+    covered = sum(b - a for a, b in zip(starts, ends))
+    width = hi - lo
+    return min(delta_u, (delta_u * covered + width // 2) // width)
+
+
 def _compute_wave8_metrics(
     *,
     candidates: List[Dict[str, Any]],
@@ -1966,7 +2141,10 @@ def _compute_wave8_metrics(
     snap: Optional[Dict[str, Any]],
     sidecar: Dict[str, Any],
     utilization: Dict[str, Any],
+    read_refs: Optional[List[Dict[str, Any]]] = None,
+    allow_guard_only: bool = True,
 ) -> Dict[str, Any]:
+    read_refs = read_refs or []
     w8_sig = (
         bool(isinstance(snap, dict) and snap.get("window_matched", False)),
         int(snap.get("uncached_input_tokens") or 0) if isinstance(snap, dict) else None,
@@ -1981,11 +2159,13 @@ def _compute_wave8_metrics(
         len(trigger_events_ts),
         len(adoption_events_ts),
         len(consumed_refs),
+        len(read_refs),
+        allow_guard_only,
         int((tx_ext or {}).get("nonbridge_ttl_mid_zero_tokens") or 0),
         int((tx_ext or {}).get("nonbridge_ttl_mid_zero_steps") or 0),
     )
     with _CACHE_LOCK:
-        for m_sig, m_cand, m_tr, m_ad, m_cr, m_tx, m_res in _MEM_W8_METRICS_CACHE:
+        for m_sig, m_cand, m_tr, m_ad, m_cr, m_rr, m_tx, m_res in _MEM_W8_METRICS_CACHE:
             if (
                 m_sig == w8_sig
                 and (m_tx is tx_ext)
@@ -1993,12 +2173,12 @@ def _compute_wave8_metrics(
                 and (m_tr is trigger_events_ts or m_tr == trigger_events_ts)
                 and (m_ad is adoption_events_ts or m_ad == adoption_events_ts)
                 and (m_cr is consumed_refs or m_cr == consumed_refs)
+                and (m_rr is read_refs or m_rr == read_refs)
             ):
                 return copy.deepcopy(m_res)
 
     _aliases = _sess_aliases
 
-    ref_task, ref_sha, ref_digest = _build_consumed_ref_maps(consumed_refs)
     session_steps: Dict[str, Tuple[List[float], List[int], List[int]]] = (tx_ext or {}).get("session_steps") or {}
     canon_map: Dict[str, str] = dict((tx_ext or {}).get("session_canonical") or {})
     heavy_jumps: List[Tuple[str, float, int]] = (tx_ext or {}).get("heavy_jumps") or []
@@ -2011,13 +2191,17 @@ def _compute_wave8_metrics(
         if sv and not sv.startswith("__unlinked:") and sv not in canon_map:
             for al in _aliases(sv):
                 canon_map.setdefault(al, sv)
-    for ref in consumed_refs:
+    for ref in consumed_refs + read_refs:
         if not isinstance(ref, dict):
             continue
         sv = str(ref.get("agy_session_id") or "").strip()
         if sv and not sv.startswith("__unlinked:") and sv not in canon_map:
             for al in _aliases(sv):
                 canon_map.setdefault(al, sv)
+        # The guard hashes a session filename, not necessarily the raw AGY
+        # id. Preserve the alias when the same event explicitly supplies both.
+        if sv and ref.get("session_hash"):
+            canon_map.setdefault(str(ref["session_hash"]).strip(), sv)
     for ev_list in (trigger_events_ts, adoption_events_ts):
         for row in ev_list:
             if not isinstance(row, (list, tuple)) or len(row) <= 1:
@@ -2048,16 +2232,16 @@ def _compute_wave8_metrics(
     k_j_matched_events = 0
     k_j_unlinked_events = 0
     k_j_values: List[int] = []
-    s_in_realized = 0
-    delta_c_realized = 0
+    s_in_gross = delta_c_gross = 0
+    s_in_clawback = delta_c_clawback = 0
+    clawback_events = clawback_partial_events = 0
 
     seen_dedup: Set[Tuple[str, str, str]] = set()
     admitted_for_adoption: List[Tuple[str, Optional[float], str, Set[str]]] = []
     bridge_cover_points: List[Tuple[float, float, Set[str]]] = []
 
-    for idx, c in enumerate(candidates):
-        if not isinstance(c, dict):
-            continue
+    ledger_rows = _read_ledger(candidates, consumed_refs, read_refs, _canon_sid, allow_guard_only=allow_guard_only)
+    for idx, c in enumerate(ledger_rows):
         tid = str(c.get("task_id") or "").strip() or f"__row_{idx}"
         art_sha = str(c.get("artifact_content_sha256") or c.get("file_sha") or "").strip()
         d_key = str(c.get("digest_key") or "").strip()
@@ -2072,31 +2256,11 @@ def _compute_wave8_metrics(
         consumed = c.get("consumed_by_agy") is True
         c_src = str(c.get("consumption_source") or ("explicit" if consumed else ""))
 
-        m_ref = (
-            ref_task.get(tid)
-            or (ref_sha.get(art_sha) if art_sha else None)
-            or (ref_digest.get(d_key) if d_key else None)
-        )
-        if m_ref is not None:
-            if not consumed:
-                consumed = True
-                c_src = "guard_consumed"
-                if not agy_sid:
-                    agy_sid = str(m_ref.get("agy_session_id") or m_ref.get("session_hash") or "").strip()
-                if m_ref.get("ts_epoch") is not None:
-                    t_ep = float(m_ref["ts_epoch"])
-            if not d_key and m_ref.get("digest_key"):
-                d_key = str(m_ref.get("digest_key") or "").strip()
-            if not art_sha and (m_ref.get("file_sha") or m_ref.get("artifact_content_sha256")):
-                art_sha = str(m_ref.get("file_sha") or m_ref.get("artifact_content_sha256") or "").strip()
-            if not (agy_sid or sh or rsh) and (m_ref.get("agy_session_id") or m_ref.get("session_hash")):
-                agy_sid = str(m_ref.get("agy_session_id") or m_ref.get("session_hash") or "").strip()
-
         if t_ep is not None and (consumed or ck != "swarm_sidecar"):
             cov_sids = {_canon_sid(s) for s in (agy_sid, sh, rsh) if s}
             bridge_cover_points.append((t_ep, t_ep, cov_sids))
 
-        if not consumed:
+        if not consumed or min(_safe_int(c.get(k)) for k in ("raw_input_tokens_est", "condensed_result_tokens_est")) <= 0:
             continue
 
         consumed_events_raw += 1
@@ -2123,18 +2287,19 @@ def _compute_wave8_metrics(
                 matched_epoch = f"e{int(epoch_ids[pos])}"
                 k_j_matched = True
 
-        eff_epoch = (
-            str(c.get("cache_epoch_id") or "").strip()
-            or (str(m_ref.get("cache_epoch_id") or "").strip() if m_ref is not None else "")
-            or matched_epoch
-        )
+        eff_epoch = c["cache_epoch_id"] or matched_epoch
+        # Two non-overlapping slices are distinct credits. A retry of the
+        # same slice within this cache epoch is not a second saving.
+        span = c["_span"] or "full"
         dedup_keys: List[Tuple[str, str, str]] = []
         if art_sha:
-            dedup_keys.append((eff_sid, eff_epoch, f"sha:{art_sha}"))
+            dedup_keys.append((eff_sid, eff_epoch, f"sha:{art_sha}:{span}"))
         if d_key:
-            dedup_keys.append((eff_sid, eff_epoch, f"dk:{d_key}"))
+            dedup_keys.append((eff_sid, eff_epoch, f"dk:{d_key}:{span}"))
+        if c["trace_id"] and c["attempt_id"]:
+            dedup_keys.append((eff_sid, eff_epoch, f"attempt:{c['trace_id']}:{c['attempt_id']}:{c['file_hash']}:{span}"))
         if not dedup_keys:
-            dedup_keys.append((eff_sid, eff_epoch, f"__task:{tid}"))
+            dedup_keys.append((eff_sid, eff_epoch, f"__task:{tid}:{span}"))
         if any(dk_t in seen_dedup for dk_t in dedup_keys):
             seen_dedup.update(dedup_keys)
             dedup_dropped += 1
@@ -2161,12 +2326,19 @@ def _compute_wave8_metrics(
         raw_in = int(c.get("raw_input_tokens_est") or 0)
         cond_out = int(c.get("condensed_result_tokens_est") or 0)
         delta_u = raw_in - cond_out
-        s_in_realized += delta_u
-        delta_c_realized += delta_u * k_j
+        clawback = _read_clawback(c, delta_u)
+        s_in_gross += delta_u
+        delta_c_gross += delta_u * k_j
+        s_in_clawback += clawback
+        delta_c_clawback += clawback * k_j
+        clawback_events += int(clawback > 0)
+        clawback_partial_events += int(0 < clawback < delta_u)
 
         cand_sids = {_canon_sid(s) for s in (eff_sid, agy_sid, sh, rsh) if s and not s.startswith("__unlinked:")}
         admitted_for_adoption.append((eff_sid, t_ep, did, cand_sids))
 
+    s_in_realized = s_in_gross - s_in_clawback
+    delta_c_realized = delta_c_gross - delta_c_clawback
     window_matched = bool(isinstance(snap, dict) and snap.get("window_matched", False))
     u_actual: Optional[int] = int(snap.get("uncached_input_tokens") or 0) if window_matched else None
     c_actual: Optional[int] = int(snap.get("cache_read_tokens") or 0) if window_matched else None
@@ -2424,6 +2596,10 @@ def _compute_wave8_metrics(
             "response_cache_admitted": response_cache_admitted,
         },
         "input_saved": {
+            "s_in_gross_tokens": s_in_gross,
+            "s_in_clawback_tokens": s_in_clawback,
+            "clawback_events": clawback_events,
+            "clawback_partial_events": clawback_partial_events,
             "s_in_realized_tokens": s_in_realized,
             "u_actual_tokens": u_actual,
             "u_includes_mid_zero": True,
@@ -2435,6 +2611,8 @@ def _compute_wave8_metrics(
             "eta_in_ex_nonbridge_ttl_pct": eta_in_ex_ttl_pct,
         },
         "cache_retention": {
+            "delta_c_gross_tokens": delta_c_gross,
+            "delta_c_clawback_tokens": delta_c_clawback,
             "delta_c_realized_tokens": delta_c_realized,
             "c_actual_tokens": c_actual,
             "eta_cache_pct": eta_cache_pct,
@@ -2475,6 +2653,7 @@ def _compute_wave8_metrics(
             copy.deepcopy(trigger_events_ts),
             copy.deepcopy(adoption_events_ts),
             copy.deepcopy(consumed_refs),
+            copy.deepcopy(read_refs),
             tx_ext,
             res_w8,
         ))
@@ -2561,6 +2740,71 @@ def recommend_adaptive_handoff_cap(
     }
 
 
+def _zero_step_read_audit(events):
+    seen = {"zero_step_read_overwritten": set(), "zero_step_read_reread": set()}
+    for ev in events:
+        name = str(ev.get("event") or ev.get("event_type") or "")
+        if name not in seen:
+            continue
+        ident = tuple(str(ev.get(k) or "") for k in _LEDGER_IDS)
+        # Keep historical unkeyed audit events distinct, but replays of a
+        # correlated attempt/range count once even if given a new event_id.
+        fallback = "" if any(ident) else ev.get("event_id") or ev.get("ts_epoch") or ev.get("ts_utc") or ev.get("ts")
+        seen[name].add((str(ev.get("agy_session_id") or ev.get("session_hash")), str(ev.get("episode_id")),
+                        ident, _read_span(ev.get("read_range")), str(fallback)))
+    overwritten, rereads = len(seen["zero_step_read_overwritten"]), len(seen["zero_step_read_reread"])
+    pct = round(100.0 * rereads / overwritten, 2) if overwritten else 0.0
+    return {"overwritten": overwritten, "rereads": rereads, "reread_rate_pct": pct,
+            "reread_warn_gt_20pct": bool(overwritten >= 5 and pct > 20.0)}
+
+
+_HOLDOUT_MIN_SESSIONS, _HOLDOUT_MIN_STEPS = 30, 100
+_HOLDOUT_STRATA = ("task_type", "input_size_bucket", "model_tier", "complexity_bucket")
+
+
+def _holdout_summary(sess_metrics, assignments):
+    arms = ("treatment", "control_holdout", "unassigned")
+    buckets = {arm: {"sessions": 0, "steps": 0, "total_cost_usd": 0.0} for arm in arms}
+    strata = {dim: {} for dim in _HOLDOUT_STRATA}
+    for sid, metrics in sess_metrics.items():
+        # Never join by an arbitrary prefix: distinct sessions may share it.
+        match = assignments.get(sid)
+        if not match:
+            match = next((assignments[k] for k in sorted(_sess_aliases(sid)) if k in assignments), None)
+        arm, attrs = (match[1], match[2]) if match else ("unassigned", {})
+        b = buckets[arm]
+        b["sessions"] += 1
+        b["steps"] += int(metrics["steps"])
+        b["total_cost_usd"] += float(metrics["cost_usd"])
+        for dim in _HOLDOUT_STRATA:
+            value = str(attrs.get(dim) or "unknown").strip()
+            if not re.fullmatch(r"[\w .+<>:=/-]{1,64}", value):
+                value = "unknown"
+            counts = strata[dim].setdefault(value, dict.fromkeys(arms, 0))
+            counts[arm] += 1
+    t, c = buckets["treatment"], buckets["control_holdout"]
+    adequate = all(b["sessions"] >= _HOLDOUT_MIN_SESSIONS and b["steps"] >= _HOLDOUT_MIN_STEPS for b in (t, c))
+
+    def eta(denom):
+        if not adequate or not c["total_cost_usd"]:
+            return None
+        return round(100.0 * (1 - (t["total_cost_usd"] / t[denom]) / (c["total_cost_usd"] / c[denom])), 2)
+
+    result = {
+        **buckets, "sample_adequate": adequate,
+        "status": "ok" if adequate else "insufficient_sample",
+        "deprecated_imbalanced": not adequate,
+        "min_sessions_per_arm": _HOLDOUT_MIN_SESSIONS, "min_steps_per_arm": _HOLDOUT_MIN_STEPS,
+        "pre_dispatch_strata": strata,
+        "eta_net_per_step_pct": eta("steps"), "eta_net_per_session_pct": eta("sessions"),
+    }
+    for b in buckets.values():
+        b["cost_per_step_usd"] = round(b["total_cost_usd"] / b["steps"], 5) if b["steps"] else 0.0
+        b["cost_per_session_usd"] = round(b["total_cost_usd"] / b["sessions"], 4) if b["sessions"] else 0.0
+        b["total_cost_usd"] = round(b["total_cost_usd"], 4)
+    return result
+
+
 def compute_wave10_cpt_diagnostics(
     brain_dir: Optional[Path],
     *,
@@ -2585,11 +2829,7 @@ def compute_wave10_cpt_diagnostics(
                     tx_paths.append((ent.name, cand, int(st.st_size), int(st.st_mtime_ns)))
     if not tx_paths:
         return None
-    gf_sig = (0, 0)
-    if telemetry_dir is not None and (gfp := telemetry_dir / "guard_funnel.jsonl").is_file():
-        with contextlib.suppress(OSError):
-            gst = gfp.stat()
-            gf_sig = (int(gst.st_size), int(gst.st_mtime_ns))
+    gf_sig = tuple(analytics._collect_stamps(telemetry_dir, analytics._resolve_funnel_max_archives())[0]) if telemetry_dir else ()
     sig = tuple(sorted((x[0], x[2], x[3]) for x in tx_paths))
     ck = (str(brain_dir), str(telemetry_dir or ""), round(eff_since, 1), round(eff_until, 1), sig, gf_sig)
     with _CACHE_LOCK:
@@ -2792,67 +3032,36 @@ def compute_wave10_cpt_diagnostics(
     deny_stats["shell_bypass_pct"] = round(100.0 * deny_stats["bypassed_via_shell_read"] / td, 2) if td > 0 else 0.0
     deny_stats["bridge_follow_pct"] = round(100.0 * deny_stats["followed_bridge"] / td, 2) if td > 0 else 0.0
 
-    # Join guard_funnel.jsonl for Wave 10 holdout A/B CPT and zero-step digest re-read rate
-    sid_arms: Dict[str, str] = {}
-    zs_overwritten = 0
-    zs_rereads = 0
-    if telemetry_dir is not None and (gfp := telemetry_dir / "guard_funnel.jsonl").is_file():
-        with contextlib.suppress(OSError):
-            with gfp.open("r", encoding="utf-8", errors="ignore") as gfh:
-                for line in gfh:
-                    if not ("wave10_arm" in line or "zero_step_read_" in line):
-                        continue
-                    with contextlib.suppress(ValueError, json.JSONDecodeError):
-                        gev = json.loads(line)
-                        if not isinstance(gev, dict) or gev.get("synthetic"):
-                            continue
-                        ev_nm = str(gev.get("event") or gev.get("event_type") or "")
-                        arm_v = str(gev.get("wave10_arm") or "").strip()
-                        if arm_v in ("treatment", "control_holdout"):
-                            for sk in (gev.get("agy_session_id"), gev.get("session_hash")):
-                                if isinstance(sk, str) and sk.strip():
-                                    sid_arms[sk.strip()] = arm_v
-                                    sid_arms[sk.strip()[:8]] = arm_v
-                        gts = _parse_iso_epoch(gev.get("ts_utc") or gev.get("ts"))
-                        if gts is not None and not (eff_since <= gts < eff_until):
-                            continue
-                        if ev_nm == "zero_step_read_overwritten":
-                            zs_overwritten += 1
-                        elif ev_nm == "zero_step_read_reread":
-                            zs_rereads += 1
-
-    ab_buckets: Dict[str, Dict[str, Any]] = {
-        "treatment": {"sessions": 0, "steps": 0, "total_cost_usd": 0.0},
-        "control_holdout": {"sessions": 0, "steps": 0, "total_cost_usd": 0.0},
-        "unassigned": {"sessions": 0, "steps": 0, "total_cost_usd": 0.0},
-    }
-    for sid_k, sm_v in sess_metrics.items():
-        arm = sid_arms.get(sid_k) or sid_arms.get(sid_k[:8]) or "unassigned"
-        b = ab_buckets[arm]
-        b["sessions"] += 1
-        b["steps"] += int(sm_v["steps"])
-        b["total_cost_usd"] += float(sm_v["cost_usd"])
-    for b in ab_buckets.values():
-        b["total_cost_usd"] = round(b["total_cost_usd"], 4)
-        b["cost_per_step_usd"] = round(b["total_cost_usd"] / b["steps"], 5) if b["steps"] > 0 else 0.0
-        b["cost_per_session_usd"] = round(b["total_cost_usd"] / b["sessions"], 4) if b["sessions"] > 0 else 0.0
-    t_b, c_b = ab_buckets["treatment"], ab_buckets["control_holdout"]
-    eta_net_step = round(100.0 * (1.0 - t_b["cost_per_step_usd"] / c_b["cost_per_step_usd"]), 2) if (c_b["cost_per_step_usd"] > 0 and t_b["steps"] > 0) else None
-    eta_net_sess = round(100.0 * (1.0 - t_b["cost_per_session_usd"] / c_b["cost_per_session_usd"]), 2) if (c_b["cost_per_session_usd"] > 0 and t_b["sessions"] > 0) else None
-    zs_reread_pct = round(100.0 * zs_rereads / zs_overwritten, 2) if zs_overwritten > 0 else 0.0
-    zero_step_audit = {
-        "overwritten": zs_overwritten,
-        "rereads": zs_rereads,
-        "reread_rate_pct": zs_reread_pct,
-        "reread_warn_gt_20pct": bool(zs_overwritten >= 5 and zs_reread_pct > 20.0),
-    }
-    holdout_ab = {
-        "treatment": t_b,
-        "control_holdout": c_b,
-        "unassigned": ab_buckets["unassigned"],
-        "eta_net_per_step_pct": eta_net_step,
-        "eta_net_per_session_pct": eta_net_sess,
-    }
+    # Session assignment may precede the query window. Use the first explicit
+    # assignment, not outcomes (duration, step count, cost) as strata.
+    assignments = {}
+    zero_step_events = []
+    if gf_sig:
+        for gev in analytics._read_guard_funnel_files(telemetry_dir)[0]:
+            if gev.get("synthetic"):
+                continue
+            ev_nm = str(gev.get("event") or gev.get("event_type") or "")
+            arm = str(gev.get("wave10_arm") or "").strip()
+            if not arm and not ev_nm.startswith("zero_step_read_"):
+                continue
+            gts = _parse_iso_epoch(gev.get("ts_utc") or gev.get("ts"))
+            if gts is not None and gts >= eff_until:
+                continue
+            if arm in ("treatment", "control_holdout"):
+                assigned = ev_nm == "session_arm_assigned"
+                attrs = gev.get("pre_dispatch_strata")
+                if not isinstance(attrs, dict):
+                    attrs = gev if assigned else {}
+                rank = (not assigned, gts if gts is not None else float("inf"), str(gev.get("event_id") or ""))
+                for sk in (gev.get("agy_session_id"), gev.get("session_hash")):
+                    if isinstance(sk, str) and sk.strip():
+                        sid = sk.strip()
+                        if sid not in assignments or rank < assignments[sid][0]:
+                            assignments[sid] = (rank, arm, attrs)
+            if ev_nm.startswith("zero_step_read_") and (gts is None or gts >= eff_since):
+                zero_step_events.append(gev)
+    holdout_ab = _holdout_summary(sess_metrics, assignments)
+    zero_step_audit = _zero_step_read_audit(zero_step_events)
 
     adaptive_handoff = recommend_adaptive_handoff_cap(ev_ctx)
     avg_o = round(tot_o / max(1, tot_steps), 1)
@@ -3072,11 +3281,20 @@ def build_usage_report(
         snap=snap,
         sidecar=sidecar,
         utilization=utilization,
+        read_refs=auto_trig.get("read_refs"),
+        # A standalone guard event cannot establish a model/channel/task filter.
+        allow_guard_only=not (model_filter or channel_filter or task_type_filter),
     )
+    ledger = {k: v for segment in ("input_saved", "cache_retention")
+              for k, v in wave8_metrics[segment].items() if k.startswith(("s_in_", "delta_c_", "clawback_"))}
     w10_brain = Path(brain_dir).expanduser() if brain_dir is not None else (Path(os.path.expanduser("~")) / ".gemini" / "antigravity-cli" / "brain")
     wave10_cpt = compute_wave10_cpt_diagnostics(w10_brain, since_ts=since_ts, until_ts=until_ts, telemetry_dir=t_dir) if (since_ts is not None or brain_dir is not None) else None
     multi_host_savings = _summarize_multi_host_savings(t_dir, since_ts=since_ts, until_ts=until_ts, include_synthetic=bool(include_synthetic))
-    _strip_trig = ("triggers_by_day", "followed_by_day", "trigger_events_ts", "adoption_events_ts", "consumed_refs")
+    _strip_trig = ("triggers_by_day", "followed_by_day", "trigger_events_ts", "adoption_events_ts", "consumed_refs", "read_refs")
+    audit = _zero_step_read_audit(auto_trig.get("read_refs") or [])
+    audit.update(ledger)
+    if wave10_cpt is not None:
+        wave10_cpt["zero_step_read_audit"] = audit.copy()
     return {
         "status": "OK", "command": "usage", "telemetry_dir": str(t_dir),
         "window": {"days": 1 if today_only else int(days), "hours": hrs, "today_only": bool(today_only), "since_date": since_date, "until_date": until_date, "since_iso": since_iso, "until_iso": until_iso, "include_synthetic": bool(include_synthetic), "synthetic_events_excluded": off["synth_excl"]},
@@ -3086,6 +3304,7 @@ def build_usage_report(
         "utilization": utilization,
         "sidecar": sidecar,
         "wave8_metrics": wave8_metrics,
+        "realized_savings": ledger, "zero_step_read_audit": audit,
         "wave10_cpt": wave10_cpt,
         "multi_host_savings": multi_host_savings,
         "by_scenario": _ug(grps["by_scenario"]), "by_channel": _ug(grps["by_channel"]), "by_model": _ug(grps["by_web_model"]),
@@ -3117,6 +3336,7 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
         f"Realized Savings: eta_in={_fmt_pct_or_na(w8_in.get('eta_in_pct'))} (S_in={_fmt_signed_tokens(w8_in.get('s_in_realized_tokens', 0))}, U={u_tok_str}) | eta_cache={_fmt_pct_or_na(w8_cr.get('eta_cache_pct'))} (dC={_fmt_signed_tokens(w8_cr.get('delta_c_realized_tokens', 0))}, C={c_tok_str})",
         f"Bridge Adoption : U_bridge={_fmt_pct_or_na(w8_oa.get('u_bridge_pct'))} ({oa_ad}/{oa_tot}; guard_bypass={int(w8_oa.get('guard_bypassed_episodes') or 0)}, silent_heavy={int(w8_oa.get('silent_heavy_bypass_episodes') or 0)})",
         f"Diagnostics     : mid_zero/U={_fmt_pct_or_na(w8_dg.get('mid_zero_share_of_uncached_pct'))} | eta_in_ex_ttl={_fmt_pct_or_na(w8_dg.get('eta_in_ex_nonbridge_ttl_pct'))} | sidecar_hit={_fmt_pct_or_na(w8_dg.get('sidecar_hit_rate_pct'))} ({int(w8_dg.get('sidecar_consumed') or 0)}/{int(w8_dg.get('sidecar_total') or 0)}){sc_warn_sfx} | slot_load={_fmt_pct_or_na(w8_dg.get('slot_load_pct'))}",
+        f"Read clawback   : gross={_fmt_signed_tokens(w8_in.get('s_in_gross_tokens'))} | input={_ft(w8_in.get('s_in_clawback_tokens'))} | cache={_ft(w8_cr.get('delta_c_clawback_tokens'))} | events={w8_in.get('clawback_events', 0)} (partial={w8_in.get('clawback_partial_events', 0)})",
         "1. Invocations & Latency",
         f"   Completed Tasks : {_fmt_int(inv['completed_tasks'])}  (raw events: {_fmt_int(inv['total_raw_events'])}, fast-run: {_fmt_int(inv['fast_run_count'])}, warm hits: {_fmt_int(inv['warm_pool_hits'])}, handoffs: {_fmt_int(inv['handoff_count'])})",
         f"   Latency (s)     : avg={lat['avg_s']}s  p50={lat['p50_s']}s  p95={lat['p95_s']}s  (n={lat['samples']})", "",
@@ -3136,7 +3356,7 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
         else:
             hdr = "AGY Official"
         ex = "".join([
-            *(f" | {lbl}={float(snap[k]):.3f}%" for lbl, k in (("saved/fresh", "direct_saved_share_of_total_fresh_pct"), ("saved/non_mid_z", "direct_saved_share_of_non_mid_zero_fresh_pct")) if snap.get(k) is not None),
+            *(f" | {lbl}={float(snap[k]):.3f}%" for lbl, k in (("saved/fresh", "direct_saved_share_of_total_fresh_pct"), ("saved/non_mid_z(cross-pop)", "direct_saved_share_of_non_mid_zero_fresh_pct")) if snap.get(k) is not None),
             *([f" | ApiEquiv ~${float(snap.get('est_cost_usd', 0.0)):.2f} (ref only)"] if show_cost else []),
         ])
         lines.append(f"   {hdr:<16}: {_fmt_int(snap.get('steps', 0))} steps | avg_in={_ft(snap.get('avg_input_per_step'))}/step | cache_hit={float(snap.get('cache_hit_rate_pct', 0.0)):.2f}% | mid_zero={_fmt_int(snap.get('mid_zero_steps', 0))} ({float(snap.get('mid_zero_rate_pct', 0.0)):.2f}%){ex}")
@@ -3153,6 +3373,8 @@ def render_usage_terminal(report: Dict[str, Any], *, show_cost: bool = False) ->
         hab = w10.get("holdout_ab") or {}
         zs_sfx = f" | zs_ow={zsa.get('overwritten', 0)} reread={float(zsa.get('reread_rate_pct') or 0.0):.1f}%" if int(zsa.get("overwritten") or 0) > 0 else ""
         ab_sfx = f" | holdout_eta_step={float(hab['eta_net_per_step_pct']):+.1f}%" if hab.get("eta_net_per_step_pct") is not None else ""
+        if hab.get("sample_adequate") is False:
+            ab_sfx = " | holdout=insufficient_sample"
         lines.append(
             f"   Wave10 CPT      : {cost_pfx}"
             f"U={float(cb.get('u_share_pct') or 0.0):.1f}% C={float(cb.get('c_share_pct') or 0.0):.1f}% O={float(cb.get('o_share_pct') or 0.0):.1f}% | "

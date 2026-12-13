@@ -1,13 +1,7 @@
 # AGY Gemini Bridge Rules (`agy-gemini-bridge`, v3.2.0)
 
-Prefer eager MCP (`mcp_agy-gemini-bridge_bridge_*`) over shell `agy-bridge`.
-
-1. **Running Jobs**: On `Background ... job <job_id> ... is ALREADY RUNNING`, call `bridge_jobs(action="wait", job_id="<job_id>")`.
-2. **Routing & Presets**: Call `bridge_run(prompt=..., preset=..., compact=true)` (`include_full_text=false`, `wish-*` incl. `wish-patch`):
-   - Local `:11435` (`local_llm_auto=true`): short triage/log-compress/extract (0 cloud tokens).
-   - `4 Hydrogen` / `High` (fast default): digests, everyday Q&A, `<400L` audits; `design-canvas`: diagrams/SVGs.
-   - `4 Neon` / `XHigh` (heavy): `repo_planning` (`files=[...]`, never whole repo), `>=400L` blind audits, diffs.
-3. **Slash**: On `/bridge`, `/agy-gemini-bridge`, `/bridge-usage`, make **one** MCP call.
-4. **Guard**: Respect `browser_policy` (`existing-only`/`existing-first`) & `trigger_sensitivity`. In `hybrid`, cap reads (`<=3` files / `2,000L` / `100 KiB`). Skip greetings, 1-line cmds, small edits, `local-only`.
-5. **Swarm Workers**: No MCP/hooks inside workers; pass `agy-bridge run --project . --files "a,b" --mode auto --compact --prompt "..."`. Use `agy-bridge sidecar watch-swarm` instead of frequent `swarm_wait`.
-6. **Cache & Zero-Step Hygiene**: Keep model & thinking fixed mid-session; hand off at natural `>=180K` boundaries; respect `<=45s` async waits and 1-shot `[Digest View]` overlays.
+1. **Reads**: Keep `read_file` verbatim for edits and unclear intent. Budgets, large files (>=120 KiB), and minified lines are hints, not blocks. To explore, explicitly use agy-fast `quick_outline` then `read_slices` (<=150L), or `bridge_run(files=[...], background=true, compact=true, prompt=...)`. Never send secrets or a whole repo.
+2. **Tools**: Use available bridge MCP tools. Discover Lazy tools before calling them. If unavailable, use `agy-bridge` CLI. On `/bridge`, `/agy-gemini-bridge`, `/bridge-usage`, make one bridge call.
+3. **Jobs**: If ALREADY RUNNING, use `bridge_jobs(action="wait", job_id=...)` instead of resubmitting. Keep waits <=45s.
+4. **Routing**: Respect `browser_policy`, `trigger_sensitivity` and `local-only`. Skip greetings, one-line commands and small edits. Use local triage for short logs, 4 Hydrogen / High for digests, 4 Neon / XHigh for heavy audits and `repo_planning`. Keep model and thinking fixed mid-session.
+5. **Swarm**: No MCP/hooks inside workers; use `agy-bridge run --project . --files "a,b" --mode auto --compact --prompt "..."`. Prefer `agy-bridge sidecar watch-swarm` over frequent `swarm_wait`.

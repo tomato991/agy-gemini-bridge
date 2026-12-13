@@ -264,7 +264,7 @@ def test_web_circuit_breaker_helper_and_gates_speculative_web_dispatch(
         assert slice_resp == {"decision": "allow"}
         assert uds_srv.wait_for(1, timeout=0.15) == []
 
-        # 4. _try_pre_read_digest skips pre_read_cold_web when breaker is open (using fresh uncached f_cold2)
+        # 4. Native reads skip speculative dispatch even for uncached files.
         cold_resp = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
@@ -278,7 +278,7 @@ def test_web_circuit_breaker_helper_and_gates_speculative_web_dispatch(
         assert "Cached structural digest served" not in cold_resp.get("reason", "")
         assert uds_srv.wait_for(1, timeout=0.15) == []
 
-        # 5. Cached digest STILL serves 1-shot deny even while breaker is open
+        # 5. A cached digest cannot substitute for native reads.
         cached_resp = agy_guard.evaluate_hook(
             "agy",
             "PreToolUse",
@@ -288,10 +288,10 @@ def test_web_circuit_breaker_helper_and_gates_speculative_web_dispatch(
                 "toolCall": {"id": "rd-cached-1", "name": "read_file", "args": {"Path": str(f_cached)}},
             },
         )
-        assert cached_resp["decision"] == "deny"
-        assert f"04_SNAPSHOTS/digests/{dkey_cached[:16]}.md" in cached_resp["reason"]
+        assert cached_resp["decision"] == "allow"
+        assert f"04_SNAPSHOTS/digests/{dkey_cached[:16]}.md" not in json.dumps(cached_resp)
 
-        # 6. Once breaker clears, speculative Web predigest resumes for both pre_read_cold_web and m2_hook
+        # 6. Once the breaker clears, only the M2 dispatch resumes.
         bp.unlink()
         assert agy_guard._is_web_circuit_breaker_open(broot) is False
         agy_guard.evaluate_hook(
@@ -303,10 +303,7 @@ def test_web_circuit_breaker_helper_and_gates_speculative_web_dispatch(
                 "toolCall": {"id": "rd-cold-open", "name": "read_file", "args": {"Path": str(f_cold2)}},
             },
         )
-        cold_frames = uds_srv.wait_for(1, timeout=1.5)
-        assert len(cold_frames) == 1
-        assert cold_frames[0]["params"]["source"] == "pre_read_cold_web"
-        assert cold_frames[0]["params"]["files"] == ["pkg/uncached_big2.py"]
+        assert uds_srv.wait_for(1, timeout=0.15) == []
 
         sw_open_resp = agy_guard.evaluate_hook(
             "agy",
@@ -327,18 +324,17 @@ def test_web_circuit_breaker_helper_and_gates_speculative_web_dispatch(
             },
         )
         assert sw_open_resp["decision"] == "allow"
-        frames = uds_srv.wait_for(2, timeout=1.5)
-        assert len(frames) == 2
-        assert frames[1]["params"]["source"] == "m2_hook"
-        assert frames[1]["params"]["files"] == ["pkg/uncached_big3.py"]
+        frames = uds_srv.wait_for(1, timeout=1.5)
+        assert len(frames) == 1
+        assert frames[0]["params"]["source"] == "m2_hook"
+        assert frames[0]["params"]["files"] == ["pkg/uncached_big3.py"]
 
     funnel = _read_jsonl(tdir / "guard_funnel.jsonl")
     predisp_evs = [e for e in funnel if e.get("event") == "swarm_digest_predispatched"]
     assert len(predisp_evs) == 1
     assert predisp_evs[0]["files"] == ["pkg/uncached_big3.py"]
     pre_cons = [e for e in funnel if e.get("event") == "bridge_result_consumed" and e.get("source_kind") == "pre_read_digest"]
-    assert len(pre_cons) == 1
-    assert pre_cons[0]["artifact_content_sha256"] == sha_cached
+    assert pre_cons == []
 
 
 def test_bridge_result_consumed_artifact_content_sha256_all_sources(w98_env: Dict[str, Path]) -> None:
@@ -426,25 +422,31 @@ def test_bridge_result_consumed_artifact_content_sha256_all_sources(w98_env: Dic
         "agy", "PreToolUse",
         {"conversationId": cid, "cwd": str(repo), "toolCall": {"id": "rd-sch-1", "name": "read_file", "args": {"Path": str(f_mod)}}},
     )
-    assert pre_resp["decision"] == "deny"
+    assert pre_resp["decision"] == "allow"
 
-    # archive_read via PreToolUse
+    # Archive consumption requires successful PostToolUse.
     arch_resp = agy_guard.evaluate_hook(
         "agy", "PreToolUse",
         {"conversationId": cid, "cwd": str(repo), "toolCall": {"id": "rd-arch-98", "name": "read_file", "args": {"Path": str(arch_res)}}},
     )
     assert arch_resp == {"decision": "allow"}
+    assert not any(e.get("source_kind") == "archive_read" for e in _read_jsonl(tdir / "guard_funnel.jsonl"))
+    agy_guard.evaluate_hook(
+        "agy", "PostToolUse",
+        {"conversationId": cid, "cwd": str(repo), "toolCall": {"id": "rd-arch-98", "name": "read_file", "args": {"Path": str(arch_res)}},
+         "toolResponse": {"output": arch_res.read_text()}},
+    )
 
     funnel = _read_jsonl(tdir / "guard_funnel.jsonl")
     by_kind = {e.get("source_kind"): e for e in funnel if e.get("event") == "bridge_result_consumed"}
-    assert set(by_kind.keys()) == {"stop_audit", "log_compress", "bg_job", "sidecar_audit", "pre_read_digest", "archive_read"}
+    assert set(by_kind.keys()) == {"stop_audit", "log_compress", "bg_job", "sidecar_audit", "archive_read"}
     assert by_kind["stop_audit"]["artifact_content_sha256"] == "art_sa_98"
     assert by_kind["stop_audit"]["file_sha"] == "art_sa_98"
     assert by_kind["log_compress"]["artifact_content_sha256"] == "file_sha_lc_98"
     assert by_kind["bg_job"]["artifact_content_sha256"] == bg_disk_sha
     assert by_kind["sidecar_audit"]["artifact_content_sha256"] == sc_disk_sha
     assert by_kind["sidecar_audit"]["file_sha"] == "diff_sc_98"
-    assert by_kind["pre_read_digest"]["artifact_content_sha256"] == sha_mod
+    assert "pre_read_digest" not in by_kind
     assert by_kind["archive_read"]["artifact_content_sha256"] == arch_disk_sha
 
 
@@ -599,27 +601,28 @@ def test_pre_read_digest_tool_use_id_replay_idempotency_and_partial_uds_failure(
     dkey = _write_cached_digest(broot, "pkg/idem.py", sha_idem, "Purpose: idem digest.", "t_idem")
     conv = {"conversationId": "conv-w98-idem", "cwd": str(repo)}
 
-    # Part A: Replay idempotency via pre:{tid}:deny
+    # Part A: Replay idempotency via pre:{tid}:allow
     call_payload = {
         **conv,
         "toolCall": {"id": "tid-replay-1", "name": "read_file", "args": {"Path": str(f_idem)}},
     }
     r1 = agy_guard.evaluate_hook("agy", "PreToolUse", call_payload)
-    assert r1["decision"] == "deny"
-    assert f"04_SNAPSHOTS/digests/{dkey[:16]}.md" in r1["reason"]
+    assert r1 == {"decision": "allow"}
+    assert f"04_SNAPSHOTS/digests/{dkey[:16]}.md" not in json.dumps(r1)
 
     sess_files = sorted((cdir / "sessions").glob("*.json"))
     assert len(sess_files) == 1
     st_after = json.loads(sess_files[0].read_text(encoding="utf-8"))
-    assert "pre:tid-replay-1:deny" in st_after["seen_tool_ids"]
+    assert "pre:tid-replay-1:allow" in st_after["seen_tool_ids"]
 
-    # Replay exact same tool_use_id: idempotent deny, no duplicate bridge_result_consumed
+    # Replay exact same tool_use_id: idempotent allow, no bridge_result_consumed
     r2 = agy_guard.evaluate_hook("agy", "PreToolUse", call_payload)
-    assert r2["decision"] == "deny"
+    assert r2 == r1
 
     funnel = _read_jsonl(tdir / "guard_funnel.jsonl")
     pre_cons = [e for e in funnel if e.get("event") == "bridge_result_consumed" and e.get("source_kind") == "pre_read_digest"]
-    assert len(pre_cons) == 1
+    assert pre_cons == []
+    assert len([e for e in funnel if e["event"] == "guard_decision"]) == 1
 
     # Part B: Partial UDS send failure (frames[0] fails, frames[1] succeeds)
     real_socket_cls = socket.socket

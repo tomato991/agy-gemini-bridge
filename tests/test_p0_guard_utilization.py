@@ -120,13 +120,14 @@ def test_a1_tightened_thresholds_light_edit_exempt_and_in_progress_accounting(gu
     )
     assert light["would_nudge"] is False
 
-    # Wide >150 slice denied on #2; <=150 slices allowed until 180 / 2-slice promotion
+    # Wide >150 slice recommends exploration on #2 after promotion.
     f1 = _write_py(repo / "a1_f1.py", 350)
     f2 = _write_py(repo / "a1_f2.py", 350)
     conv_w = {"conversationId": "conv-a1-wide", "cwd": str(repo)}
     assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_w, "toolCall": {"id": "w1", "name": "read_file", "args": {"Path": str(f1), "StartLine": 1, "EndLine": 150}}})["decision"] == "allow"
     assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_w, "toolCall": {"id": "w2", "name": "read_file", "args": {"Path": str(f1), "StartLine": 151, "EndLine": 250}}})["decision"] == "allow"
-    assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_w, "toolCall": {"id": "w3", "name": "read_file", "args": {"Path": str(f2), "StartLine": 1, "EndLine": 151}}})["decision"] == "deny"
+    third = agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_w, "toolCall": {"id": "w3", "name": "read_file", "args": {"Path": str(f2), "StartLine": 1, "EndLine": 151}}})
+    assert third["decision"] == "allow" and "quick_outline" in json.dumps(third)
 
     # bridge_status == "in_progress": completed reads MUST still account into cum_read_lines / cum_read_bytes
     conv_ip = {"conversationId": "conv-a1-ip", "cwd": str(repo)}
@@ -159,7 +160,7 @@ def test_a1_tightened_thresholds_light_edit_exempt_and_in_progress_accounting(gu
     assert st["cum_read_lines"] == 960
     assert st["cum_read_bytes"] > 45 * 1024
 
-    # When bridge_run errors (reset to idle), accumulated lines/bytes immediately block next read
+    # When bridge_run errors (reset to idle), accumulated lines/bytes still generate a routing hint
     agy_guard.evaluate_hook(
         "agy",
         "PostToolUse",
@@ -169,9 +170,9 @@ def test_a1_tightened_thresholds_light_edit_exempt_and_in_progress_accounting(gu
             "tool_response": {"isError": True, "text": '{"ok": false, "status": "error"}'},
         },
     )
-    deny_after = agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_ip, "toolCall": {"id": "ip-next", "name": "read_file", "args": {"Path": str(b4)}}})
-    assert deny_after["decision"] == "deny"
-    assert "Cumulative context budget" in deny_after["reason"]
+    hint_after = agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_ip, "toolCall": {"id": "ip-next", "name": "read_file", "args": {"Path": str(b4)}}})
+    assert hint_after["decision"] == "allow"
+    assert "Cumulative context budget" in json.dumps(hint_after)
 
 
 # ---------------------------------------------------------------------------
@@ -194,8 +195,8 @@ def test_b1_subagent_depth_detection_and_root_stay_root(guard_env: Dict[str, Pat
     f2 = _write_py(repo / "m3_b1_2.py", 320)
     assert agy_guard.evaluate_hook("agy", "PreToolUse", {"cwd": str(repo), "conversationId": "subagent-child-1", "tool_use_id": "m3-1", "tool_name": "read_file", "tool_input": {"AbsolutePath": str(f1)}})["decision"] == "allow"
     d2 = agy_guard.evaluate_hook("agy", "PreToolUse", {"cwd": str(repo), "conversationId": "subagent-child-1", "tool_use_id": "m3-2", "tool_name": "read_file", "tool_input": {"AbsolutePath": str(f2)}})
-    assert d2["decision"] == "deny"
-    assert any(ev.get("event") == "subagent_denied_to_bridge" for ev in _read_funnel(tdir))
+    assert d2["decision"] == "allow" and "read_slices" in json.dumps(d2)
+    assert any(ev.get("event") == "read_route_hint" and ev.get("subagent") for ev in _read_funnel(tdir))
 
     # 2) parentConversationId / subagent / agentType / session_map parent markers -> child!
     monkeypatch.delenv("ANTIGRAVITY_SOURCE_METADATA", raising=False)

@@ -102,7 +102,8 @@ def test_w12_run_setup_hybrid_applies_wave11_defaults(monkeypatch, tmp_path):
     assert res["hosts"]["results"]["opencode"]["action"] == "linked"
     cfg = json.loads((fake_home / ".config/agy-gemini-bridge/guard.json").read_text(encoding="utf-8"))
     assert cfg["mode"] == "hybrid"
-    assert cfg["zero_step_read_guard"] is True
+    assert cfg["zero_step_read_guard"] is False
+    assert cfg["wave10_holdout_pct"] == 0
     assert cfg["sync_max_wait_s"] == 45.0
     assert cfg["context_handoff_soft_cap_tokens"] == 180000
     assert cfg["output_discipline_guard"] is True

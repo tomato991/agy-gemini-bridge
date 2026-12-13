@@ -251,7 +251,7 @@ def test_pre_read_digest_surgical_80l_never_blocked(w97_env: Dict[str, Path]) ->
     assert f"digest_served:{fh_a}" not in st_after.get("seen_tool_ids", [])
 
 
-def test_pre_read_digest_repeated_slice_81_to_149_serves_cached_once(w97_env: Dict[str, Path]) -> None:
+def test_pre_read_digest_repeated_slice_81_to_149_never_consumes_cache(w97_env: Dict[str, Path]) -> None:
     broot, tdir = w97_env["bridge_root"], w97_env["telemetry"]
     repo = w97_env["non_tmp"] / "repo_rep"
     _init_git_repo(repo)
@@ -272,33 +272,30 @@ def test_pre_read_digest_repeated_slice_81_to_149_serves_cached_once(w97_env: Di
     )
     assert r1 == {"decision": "allow"}
 
-    # Slice #2 (111..220L, width=110) hits repeat-slice cached digest 1-shot
+    # Slice #2 (111..220L, width=110) passes through even with a digest.
     r2 = agy_guard.evaluate_hook(
         "agy",
         "PreToolUse",
         {**conv, "toolCall": {"id": "rep-2", "name": "read_file", "args": {"Path": str(mod_a), "StartLine": 111, "EndLine": 220}}},
     )
-    assert r2["decision"] == "deny"
-    assert dp_rel in r2["reason"]
-    assert "Purpose: repeat_mod verified digest." in r2["reason"]
+    assert r2["decision"] == "allow"
+    assert dp_rel not in json.dumps(r2)
+    assert "Purpose: repeat_mod verified digest." not in json.dumps(r2)
 
-    # Slice #3 (111..220L) passes straight through after 1-shot served
+    # The third slice may give a route hint but remains allowed.
     r3 = agy_guard.evaluate_hook(
         "agy",
         "PreToolUse",
         {**conv, "toolCall": {"id": "rep-3", "name": "read_file", "args": {"Path": str(mod_a), "StartLine": 111, "EndLine": 220}}},
     )
-    assert r3 == {"decision": "allow"}
+    assert r3["decision"] == "allow"
 
     funnel = _read_jsonl(tdir / "guard_funnel.jsonl")
     consumed = [e for e in funnel if e.get("event") == "bridge_result_consumed" and e.get("source_kind") == "pre_read_digest"]
-    assert len(consumed) == 1
-    assert consumed[0]["digest_key"] == dkey
-    assert consumed[0]["artifact_content_sha256"] == sha_a
-    assert consumed[0]["result_path"] == dp_rel
+    assert consumed == []
 
 
-def test_pre_read_digest_multifile_burst_81_to_149_serves_cached_once(w97_env: Dict[str, Path]) -> None:
+def test_pre_read_digest_multifile_burst_81_to_149_never_consumes_cache(w97_env: Dict[str, Path]) -> None:
     broot, cdir, tdir = w97_env["bridge_root"], w97_env["cache"], w97_env["telemetry"]
     repo = w97_env["non_tmp"] / "repo_burst"
     _init_git_repo(repo)
@@ -331,15 +328,13 @@ def test_pre_read_digest_multifile_burst_81_to_149_serves_cached_once(w97_env: D
         "agy", "PreToolUse",
         {**conv_a, "toolCall": {"id": "ba-3", "name": "read_file", "args": {"Path": str(f3), "StartLine": 1, "EndLine": 100}}},
     )
-    assert r_b3["decision"] == "deny"
-    assert f"04_SNAPSHOTS/digests/{dkey3[:16]}.md" in r_b3["reason"]
-    assert "Purpose: b3 burst digest." in r_b3["reason"]
+    assert r_b3 == {"decision": "allow"}
     assert agy_guard.evaluate_hook(
         "agy", "PreToolUse",
         {**conv_a, "toolCall": {"id": "ba-4", "name": "read_file", "args": {"Path": str(f3), "StartLine": 1, "EndLine": 100}}},
     ) == {"decision": "allow"}
 
-    # Part B: 1 prior file with cum_read_lines >= 250 triggers burst digest on 81..149L read
+    # Part B: cum_read_lines >= 250 still cannot inject a digest.
     conv_b = {"conversationId": "conv-w97-burst-b", "cwd": str(repo)}
     sess_b = cdir / "sessions" / agy_guard._session_key_filename("agy", conv_b)
     sess_b.parent.mkdir(parents=True, exist_ok=True)
@@ -357,12 +352,11 @@ def test_pre_read_digest_multifile_burst_81_to_149_serves_cached_once(w97_env: D
         "agy", "PreToolUse",
         {**conv_b, "toolCall": {"id": "bb-1", "name": "read_file", "args": {"Path": str(f4), "StartLine": 1, "EndLine": 90}}},
     )
-    assert r_b4["decision"] == "deny"
-    assert f"04_SNAPSHOTS/digests/{dkey4[:16]}.md" in r_b4["reason"]
+    assert r_b4 == {"decision": "allow"}
 
     funnel = _read_jsonl(tdir / "guard_funnel.jsonl")
     consumed_keys = {e.get("digest_key") for e in funnel if e.get("event") == "bridge_result_consumed" and e.get("source_kind") == "pre_read_digest"}
-    assert {dkey3, dkey4}.issubset(consumed_keys)
+    assert not {dkey3, dkey4}.intersection(consumed_keys)
 
 
 def test_pre_read_digest_81_to_149_uncached_passes_through_without_cold_4b(w97_env: Dict[str, Path]) -> None:

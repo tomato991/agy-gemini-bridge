@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency setup and read-only diagnostics (`setup` & `doctor`) for agy-gemini-bridge."""
 from __future__ import annotations
-import argparse, contextlib, hashlib, importlib.util, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
+import argparse, contextlib, hashlib, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -10,7 +10,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 import autopilot, guard_ops, web_relay  # noqa: E402
-from _bridge_util import _home_dir, _parse_proc_stat_entry, _probe_tcp_loopback, load_guard_config_normalized, normalize_browser_policy as _norm_bp, normalize_trigger_sensitivity as _norm_ts  # noqa: E402
+from _bridge_util import _home_dir, _parse_proc_stat_entry, _probe_tcp_loopback, load_guard_config_file, load_guard_config_normalized, normalize_browser_policy as _norm_bp, normalize_trigger_sensitivity as _norm_ts  # noqa: E402
 
 DX_OPS_VERSION = "3.2.0"
 VALID_BROWSER_POLICIES, SETUP_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool"), ("auto", "existing-only", "existing-first", "warm-pool")
@@ -18,8 +18,11 @@ VALID_TRIGGER_SENSITIVITIES, DEFAULT_TRIGGER_SENSITIVITY = ("conservative", "bal
 _GEMINI_PROBE_URL = "https://gemini.google.com/app"
 _PROXY_CRED_RE, _CAPTCHA_HINTS = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@]+)@"), ("/sorry/", "sorry/index", "recaptcha")
 _chk, _CheckRow = guard_ops._chk, guard_ops.CheckRow
-_GC_PASSTHROUGH = "max_parallel_tabs max_concurrent_bg_jobs max_heavy_tabs launch_pace_seconds max_parallel_tabs_source max_concurrent_bg_jobs_source max_heavy_tabs_source launch_pace_seconds_source".split()
+_GC_PASSTHROUGH = "max_parallel_tabs max_concurrent_bg_jobs max_heavy_tabs launch_pace_seconds max_parallel_tabs_source max_concurrent_bg_jobs_source max_heavy_tabs_source launch_pace_seconds_source zero_step_read_guard wave10_holdout_pct".split()
 _BR_KEYS = "existing_chrome browser_harness browser_harness_status host_devtools_active_port".split()
+_BRIDGE_TOOLS = ("autopilot", "run", "jobs", "usage")
+# Canonical agy-fast tools/list names. Host-qualified aliases are normalized below.
+_FAST_TOOLS = ("apply_edits", "batch_search", "quick_outline", "read_slices", "run_checks")
 
 class DxOpsError(Exception):
     """Controlled error raised by dx_ops setup/doctor workflows."""
@@ -69,12 +72,106 @@ def _verify_mcp_server_import(mcp_path: Path) -> Tuple[bool, Optional[str]]:
             return False, f"Cannot load module spec from {mcp_path}"
         spec.loader.exec_module(mod := importlib.util.module_from_spec(spec))
         tools = getattr(mod, "TOOL_DEFINITIONS", None)
-        return (True, None) if isinstance(tools, list) and tools else (False, "mcp_server.py loaded but TOOL_DEFINITIONS is empty")
+        if not _tool_inventory(tools, _BRIDGE_TOOLS, "bridge")["complete"]:
+            return False, "mcp_server.py must declare exactly autopilot, run, jobs and usage"
+        return True, None
     except Exception as exc:
         return False, f"Import/syntax error in mcp_server.py: {type(exc).__name__}: {exc}"
     finally:
         sys.modules.pop(mod_name, None)
         sys.path[:] = orig_path
+
+def _forced_eager(obj: Any) -> bool:
+    """Inspect manifests, without executing commands or disclosing environment entries."""
+    if isinstance(obj, dict):
+        return str(obj.get("eager")).lower() == "true" or any(_forced_eager(v) for v in obj.values())
+    return isinstance(obj, list) and any(_forced_eager(v) for v in obj)
+
+def _tool_inventory(raw: Any, expected: Sequence[str], server: str) -> Dict[str, Any]:
+    """Accept raw tools/list replies or a host export of fully qualified names."""
+    incomplete = False
+    for key in ("result", "tools"):
+        if isinstance(raw, dict):
+            incomplete |= bool(raw.get("truncated") or raw.get("nextCursor") or raw.get("error"))
+            raw = raw.get(key, raw)
+    # Match the longer host prefix first, stripping exactly one prefix per name.
+    prefixes = (("mcp_agy-gemini-bridge_bridge_", "agy-gemini-bridge:bridge_", "bridge_")
+                if server == "bridge" else ("mcp_agy-fast_fast_", "agy-fast_fast:", "agy-fast:fast_",
+                                           "mcp_agy-fast_", "agy-fast:", "agy-fast.", "fast_"))
+    names = []
+    for item in raw if isinstance(raw, list) else ():
+        name = item.get("name") if isinstance(item, dict) else item
+        if not isinstance(name, str) or not name:
+            incomplete = True
+            continue
+        names.append(next((name[len(p):] for p in prefixes if name.startswith(p)), name))
+    missing = sorted(set(expected) - set(names))
+    complete = not incomplete and not missing and len(names) == len(expected)
+    return {"names": names, "expected": list(expected), "missing": missing,
+            "matched": len(expected) - len(missing), "complete": complete, "truncated": incomplete}
+
+def _cold_bridge_tools(server: Path, timeout: float) -> Dict[str, Any]:
+    """Cold stdio discovery only. No host session, shim daemon, provider call, or tools/call."""
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "agy-bridge-doctor", "version": DX_OPS_VERSION}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    ]
+    with tempfile.TemporaryDirectory(prefix="agy-doctor-") as tmp:
+        # mcp_server starts an async health probe on initialize unless explicitly disabled.
+        cfg = Path(tmp) / ".config/agy-gemini-bridge/guard.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text('{"local_llm_auto":false}', encoding="utf-8")
+        env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
+        env.update(HOME=tmp, USERPROFILE=tmp, AGY_BRIDGE_DISABLE_HEALTH_KEEPWARM="1")
+        proc = subprocess.run([sys.executable, "-I", "-B", "-S", str(server.resolve())],
+                              cwd=tmp, env=env, input="".join(json.dumps(r) + "\n" for r in requests),
+                              capture_output=True, text=True, encoding="utf-8", check=True,
+                              timeout=max(0.5, min(float(timeout), 3.0)))
+    init, listed = [json.loads(line) for line in proc.stdout.splitlines() if line]
+    if init.get("id") != 1 or "tools" not in init["result"]["capabilities"] or listed.get("id") != 2:
+        raise ValueError("invalid MCP handshake")
+    return listed
+
+def _check_mcp_discovery(repo_root: Path, *, timeout: float, snapshot: Optional[Path] = None, cold_discovery: bool = True) -> Dict[str, Any]:
+    """Separate the cold server test from an optionally supplied host cold-start inventory."""
+    plugin = repo_root / "plugins/agy-gemini-bridge"
+    mounted = _home_dir() / guard_ops.PLUGIN_INSTALL_REL
+    data: Dict[str, Any] = {"production_verified": False}
+    try:
+        manifests = {plugin / "mcp_config.json", mounted / "mcp_config.json", mounted.parent / "agy-fast/mcp_config.json"}
+        data["forced_eager"] = any(_forced_eager(json.loads(p.read_text(encoding="utf-8")))
+                                   for p in manifests if p.is_file())
+        if not cold_discovery:
+            return _chk("mcp_discovery", "MCP discovery", "FAIL" if data["forced_eager"] else "SKIP",
+                        "forced eager=true" if data["forced_eager"] else "Run doctor for cold discovery.", **data)
+        cold = _cold_bridge_tools(plugin / "scripts/mcp_server.py", timeout)
+        server = data["cold_stdio"] = _tool_inventory(cold, _BRIDGE_TOOLS, "bridge")
+        ok = server["complete"] and not data["forced_eager"]
+        details = [f"Bridge cold stdio {server['matched']}/4", "forced eager=true" if data["forced_eager"] else "no forced eager"]
+        if snapshot is not None:
+            path = Path(snapshot).expanduser()
+            if not path.is_file() or path.stat().st_size > 2_000_000:
+                raise ValueError("invalid inventory")
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or raw.get("cold_start") is not True or raw.get("truncated") or raw.get("nextCursor"):
+                raise ValueError("incomplete or non-cold inventory")
+            bridge = data["snapshot_bridge"] = _tool_inventory(raw.get("bridge"), _BRIDGE_TOOLS, "bridge")
+            ok &= bridge["complete"]
+            details.append(f"supplied snapshot: Bridge {bridge['matched']}/4")
+            if "agy-fast" in raw:
+                fast = data["snapshot_agy_fast"] = _tool_inventory(raw["agy-fast"], _FAST_TOOLS, "agy-fast")
+                ok &= fast["complete"]
+                details.append(f"agy-fast {fast['matched']}/5")
+        if "snapshot_agy_fast" not in data:
+            details.append("agy-fast not checked")
+        details.append("not a live host check")
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, subprocess.SubprocessError) as exc:
+        ok, details = False, [f"cold discovery failed ({type(exc).__name__})"]
+    return _chk("mcp_discovery", "MCP discovery", "PASS" if ok else "FAIL", "; ".join(details),
+                None if ok else "Remove forced eager flags and check untruncated cold tools/list names.", **data)
 
 def _file_sha256(path: Path) -> Optional[str]:
     with contextlib.suppress(OSError):
@@ -97,6 +194,9 @@ def _check_plugin_and_skills(repo_root: Path, *, timeout: float = 3.0) -> Tuple[
                 issues.append(f"{fn} error: {err.split(':', 1)[0]}")
             elif obj is not None and cond(obj):
                 ok_map[fn] = True
+                if fn == "mcp_config.json" and _forced_eager(obj):
+                    ok_map[fn] = False
+                    issues.append("mcp_config.json forces eager=true")
                 if fn == "plugin.json" and (p_ver := str(obj.get("version") or "")) != DX_OPS_VERSION:
                     ver_mis = True
                     issues.append(f"plugin version mismatch (mounted={p_ver or 'unknown'}, expected={DX_OPS_VERSION})")
@@ -207,6 +307,18 @@ def _check_browser_and_optional_channels(*, cdp_url: Optional[str] = None, bridg
     opt_chk = _chk("optional_channels", "Optional Channels", "PASS" if (ego_ok or llm_ok or rclone_bin or mp["api_pool_state"] == "ready") else "SKIP", opt_det, ego_browser_executable=ego_ok, local_llm_11435=llm_ok, rclone_available=bool(rclone_bin), rclone_path=rclone_bin, multi_pool=mp)
     return br_chk, opt_chk, b
 
+def detect_host_capability_profile(platform_name=None, *, port_probe=None, models_probe=None, ego_probe=None, cfg=None, env=None):
+    """Read-only host defaults, with injectable platform, executable, TCP and /v1/models probes."""
+    from pool_router import detect_host_capability_profile as detect
+    return detect(platform_name, cfg=load_guard_config_file(guard_ops.guard_config_path()) if cfg is None else cfg,
+                  env=env, port_probe=port_probe or _probe_tcp_loopback, models_probe=models_probe, ego_probe=ego_probe)
+
+def _check_host_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
+    from pool_router import _scrub_url_credentials
+    detail = (f"{profile['metrics_scope']}: browser preference {', '.join(profile['browser_order'])}; "
+              f"local={_scrub_url_credentials(profile['local_llm_url'])} ({profile['local_llm_source']})")
+    return _chk("host_capability_profile", "Host profile", "PASS", detail, **profile)
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl): return None
 
@@ -245,13 +357,13 @@ def _check_gemini_network(*, offline: bool = False, timeout: float = 5.0) -> Dic
         loc, ll = (redact_proxy_credentials(raw_loc) if raw_loc else None), (raw_loc or "").lower()
         if st in (301, 302, 303, 307, 308):
             if any(h in ll for h in _CAPTCHA_HINTS):
-                cap, status, det, rem = True, "FAIL", f"HTTP {st} -> Google CAPTCHA wall ({loc})", "Google flagged this egress IP (/sorry/index). Switch proxy/VPN egress node or sign in manually in your regular Chrome; NEVER attempt to bypass CAPTCHAs."
+                cap, status, det, rem = True, "FAIL", f"HTTP {st} -> Google CAPTCHA wall ({loc})", "Stop automation and resolve the challenge (/sorry/index) manually in your regular Chrome."
             elif "accounts.google.com" in ll or "gemini.google.com" in ll:
                 status, det = "PASS", f"HTTP {st} -> {loc} (reachable, no CAPTCHA wall)"
             else:
                 status, det, rem = "WARN", f"HTTP {st} -> unexpected redirect ({loc or 'no Location'})", "Check proxy routing to https://gemini.google.com/app."
         elif st == 429:
-            rl, status, det, rem = True, "FAIL", "HTTP 429 Too Many Requests from gemini.google.com", "Google rate-limited this egress IP (HTTP 429). Switch proxy/VPN egress node or wait before retrying; NEVER attempt to bypass anti-bot checks."
+            rl, status, det, rem = True, "FAIL", "HTTP 429 Too Many Requests from gemini.google.com", "Google rate-limited requests (HTTP 429). Wait before retrying and respect the service limits."
         else:
             status, det, rem = "FAIL", redact_proxy_credentials(f"HTTP {st}: {exc.reason}"), "Verify network/proxy access to https://gemini.google.com/app."
     except Exception as exc:
@@ -821,15 +933,26 @@ def sync_host_integrations(
     return {"hosts_selected": targets, "results": results}
 
 
-def run_doctor(*, offline: bool = False, workspace: Optional[str] = None, timeout: float = 5.0, cdp_url: Optional[str] = None, cli_root: Optional[str] = None, repo_root: Optional[Path] = None) -> Dict[str, Any]:
+def run_doctor(*, offline: bool = False, workspace: Optional[str] = None, timeout: float = 5.0, cdp_url: Optional[str] = None, cli_root: Optional[str] = None, repo_root: Optional[Path] = None, discovery_snapshot: Optional[Path] = None, cold_discovery: bool = True, platform_name: Optional[str] = None) -> Dict[str, Any]:
     """Run strictly read-only environment, plugin, browser-channel, and network diagnostics."""
     root, ws, paths = guard_ops._resolve_repo_root(repo_root), workspace or os.getcwd(), guard_ops.inspect_bridge_paths(cli_root=cli_root)
     b_root = Path(paths["resolved_root"])
     chk_plugin, chk_skill, chk_agy = _check_plugin_and_skills(root, timeout=timeout)
     chk_br, chk_opt, raw_b = _check_browser_and_optional_channels(cdp_url=cdp_url, bridge_root=b_root)
+    profile = detect_host_capability_profile(
+        platform_name, ego_probe=lambda: chk_opt["data"]["ego_browser_executable"] and not raw_b.get("authorization_required"))
+    profile["local_llm_url"] = redact_proxy_credentials(profile["local_llm_url"]).split("?")[0]
+    profile["local_llm_fallback_urls"] = [redact_proxy_credentials(u).split("?")[0] for u in profile["local_llm_fallback_urls"]]
+    if profile["local_llm_source"] == "omlx":
+        chk_opt["data"]["multi_pool"]["local_llm_model"] = profile["local_llm_model"]
+        chk_opt["data"]["local_llm_9999"] = True
+        chk_opt["status"] = "PASS"
+        chk_opt["detail"] += "; oMLX :9999 models available"
     checks = guard_ops.run_check_rows((
         _CheckRow("python", "Python >= 3.8", _check_python_version), _CheckRow("cli_path", "CLI on PATH", _check_cli_path),
         _CheckRow("agy_plugin", "AGY Plugin & MCP", lambda: chk_plugin), _CheckRow("stale_mcp", "Stale MCP Processes", lambda: _check_stale_mcp_processes(root)),
+        _CheckRow("mcp_discovery", "MCP Discovery", lambda: _check_mcp_discovery(root, timeout=timeout, snapshot=discovery_snapshot, cold_discovery=cold_discovery)),
+        _CheckRow("host_capability_profile", "Host Profile", lambda: _check_host_profile(profile)),
         _CheckRow("agy_skill", "AGY Skill", lambda: chk_skill), _CheckRow("agy_cli", "AGY CLI", lambda: chk_agy),
         _CheckRow("multi_host", "Multi-Host Hooks", lambda: _check_multi_host_integrations(root)),
         _CheckRow("guard_config", "Guard Config", lambda: _check_guard_config(workspace=ws, repo_root=root, bridge_root=b_root)),
@@ -841,7 +964,7 @@ def run_doctor(*, offline: bool = False, workspace: Optional[str] = None, timeou
         counts[st] = counts.get(st := str(c.get("status", "SKIP")), 0) + 1
     smoke_cmd = 'agy-bridge run "Reply with exactly: BRIDGE_OK"'
     steps = list(dict.fromkeys([*(str(c["remediation"]) for c in checks if c.get("remediation") and c.get("status") in ("FAIL", "WARN")), smoke_cmd]))
-    return {"status": "OK" if counts["FAIL"] == 0 else "ERROR", "overall_status": "FAIL" if counts["FAIL"] > 0 else ("WARN" if counts["WARN"] > 0 else "PASS"), "ok": counts["FAIL"] == 0, "command": "doctor", "version": DX_OPS_VERSION, "platform": sys.platform, "workspace": ws, "offline": bool(offline), "bridge_root": paths["resolved_root"], "telemetry_dir": paths["telemetry_dir"], "counts": counts, "checks": checks, "checks_by_id": {c["id"]: c for c in checks}, "browser_status": raw_b, "multi_pool": (chk_opt.get("data") or {}).get("multi_pool", {}), "next_smoke_command": smoke_cmd, "next_steps": steps}
+    return {"status": "OK" if counts["FAIL"] == 0 else "ERROR", "overall_status": "FAIL" if counts["FAIL"] > 0 else ("WARN" if counts["WARN"] > 0 else "PASS"), "ok": counts["FAIL"] == 0, "command": "doctor", "version": DX_OPS_VERSION, "platform": profile["platform"], "host_capability_profile": profile, "workspace": ws, "offline": bool(offline), "bridge_root": paths["resolved_root"], "telemetry_dir": paths["telemetry_dir"], "counts": counts, "checks": checks, "checks_by_id": {c["id"]: c for c in checks}, "browser_status": raw_b, "multi_pool": (chk_opt.get("data") or {}).get("multi_pool", {}), "next_smoke_command": smoke_cmd, "next_steps": steps}
 
 def _detect_existing_chrome_or_harness(*, cdp_url: Optional[str] = None) -> Tuple[bool, str]:
     b = web_relay.browser_status(cdp_url=cdp_url or web_relay.DEFAULT_CDP_URL)
@@ -857,7 +980,7 @@ _WAVE11_GUARD_DEFAULTS: Dict[str, Any] = {
     "default_heavy_model": "4 Neon",
     "default_heavy_thinking": "XHigh",
     "bridge_in_progress_ttl_s": 150,
-    "zero_step_read_guard": True,
+    "zero_step_read_guard": False,
     "zero_step_extreme_deny_bytes": 122880,
     "zero_step_minified_avg_line_chars": 400,
     "context_handoff_soft_cap_tokens": 180000,
@@ -865,7 +988,7 @@ _WAVE11_GUARD_DEFAULTS: Dict[str, Any] = {
     "compact_hook_nudges": True,
     "output_discipline_guard": True,
     "local_4b_triage_only": True,
-    "wave10_holdout_pct": 15,
+    "wave10_holdout_pct": 0,
     "sync_max_wait_s": 45.0,
 }
 
@@ -879,7 +1002,7 @@ def _patch_guard_json_fields(*, mode: str, browser_policy: str, auto_warm_daemon
                 u.setdefault(k, True)
         if wave11_defaults or u.get("mode") == "hybrid":
             for wk, wv in _WAVE11_GUARD_DEFAULTS.items():
-                if force or wk not in u:
+                if wk not in u or (force and wk not in ("zero_step_read_guard", "wave10_holdout_pct")):
                     u[wk] = wv
     try:
         guard_ops._update_guard_config_json(_mut)
@@ -891,15 +1014,27 @@ def run_setup(
     *, mode: str = "advisory", browser_policy: str = "auto", trigger_sensitivity: str = DEFAULT_TRIGGER_SENSITIVITY,
     with_drive: bool = False, legacy_skill: bool = False, offline: bool = False, dry_run: bool = False,
     force: bool = False, workspace: Optional[str] = None, cli_root: Optional[str] = None, repo_root: Optional[Path] = None,
-    hosts: str = "auto", wave11_defaults: bool = False,
+    hosts: str = "auto", wave11_defaults: bool = False, platform_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Idempotently set up CLI symlinks/plugin/skills/guard.json/local bus and run doctor."""
     if (mc := str(mode or "advisory").strip().lower()) not in guard_ops.VALID_MODES:
         raise DxOpsError(f"Invalid guard mode {mode!r}; expected one of: {', '.join(guard_ops.VALID_MODES)}.")
     sens_clean, req_pol = normalize_trigger_sensitivity(trigger_sensitivity), normalize_browser_policy(browser_policy, allow_auto=True)
     if req_pol == "auto":
-        found_ex, det_r = _detect_existing_chrome_or_harness()
-        res_pol, pol_reason = ("existing-only" if found_ex else "existing-first"), f"auto -> {'existing-only' if found_ex else 'existing-first'} ({det_r})"
+        raw = load_guard_config_file(guard_ops.guard_config_path())
+        configured = guard_ops._env("AGY_BRIDGE_BROWSER_POLICY") or str(raw.get("browser_policy") or "").strip()
+        if configured and configured.lower() != "auto":
+            res_pol, pol_reason = autopilot.resolve_browser_policy(cfg=raw), "existing setting"
+        # Probe the candidate policy, not a library default that could itself be existing-only.
+        elif (autopilot.effective_no_launch(cfg={**raw, "browser_policy": "existing-first"})
+              or raw.get("no_launch") is True or raw.get("reuse_existing_only") is True):
+            res_pol, pol_reason = "existing-only", "auto -> existing-only (no-launch)"
+        else:
+            found_ex, det_r = _detect_existing_chrome_or_harness()
+            res_pol = "existing-only" if found_ex else "existing-first"
+            pol_reason = f"auto -> {res_pol} ({det_r})"
+            if str(platform_name or sys.platform).lower() in ("darwin", "macos") and web_relay.is_ego_browser_available():
+                pol_reason += "; macOS ego-browser fallback " + ("disabled by existing-only" if found_ex else "available")
     else:
         res_pol, pol_reason = req_pol, "explicit"
     auto_warm, root = res_pol == "warm-pool" and mc != "off", guard_ops._resolve_repo_root(repo_root)
@@ -925,11 +1060,13 @@ def run_setup(
 
     host_res = sync_host_integrations(root, hosts=hosts, dry_run=dry_run, force=force, uninstall=False)
     cfg_path = guard_ops.guard_config_path() if dry_run else _patch_guard_json_fields(mode=mc, browser_policy=res_pol, auto_warm_daemon=auto_warm, trigger_sensitivity=sens_clean, force=force, wave11_defaults=bool(wave11_defaults))
-    return {"status": "OK" if (dry_run and need_force) else ("DRY_RUN" if dry_run else "OK"), "command": "setup", "version": DX_OPS_VERSION, "dry_run": bool(dry_run), "would_require_force": need_force, "force_hint": force_hint, "mode": mc, "browser_policy": res_pol, "browser_policy_reason": pol_reason, "trigger_sensitivity": sens_clean, "auto_warm_daemon": auto_warm, "with_drive": bool(with_drive), "wave11_defaults": bool(wave11_defaults or mc == "hybrid"), "hosts": host_res, "bridge_root": str(b_root), "guard_config_path": str(cfg_path), "bus": bus_res, "guard_install": guard_res, "doctor": run_doctor(offline=offline, workspace=workspace, cli_root=str(b_root), repo_root=root), "next_smoke_command": 'agy-bridge run "Reply with exactly: BRIDGE_OK"'}
+    doctor = run_doctor(offline=offline, workspace=workspace, cli_root=str(b_root), repo_root=root,
+                        cold_discovery=False, platform_name=platform_name)
+    return {"status": "OK" if (dry_run and need_force) else ("DRY_RUN" if dry_run else "OK"), "command": "setup", "version": DX_OPS_VERSION, "dry_run": bool(dry_run), "would_require_force": need_force, "force_hint": force_hint, "mode": mc, "browser_policy": res_pol, "browser_policy_reason": pol_reason, "trigger_sensitivity": sens_clean, "auto_warm_daemon": auto_warm, "with_drive": bool(with_drive), "wave11_defaults": bool(wave11_defaults or mc == "hybrid"), "hosts": host_res, "bridge_root": str(b_root), "guard_config_path": str(cfg_path), "bus": bus_res, "guard_install": guard_res, "doctor": doctor, "host_capability_profile": doctor["host_capability_profile"], "next_smoke_command": 'agy-bridge run "Reply with exactly: BRIDGE_OK"'}
 
 _DX_CLI_SPECS = (
     ("setup", "One-command zero-friction setup: links plugin/skills, auto-wires detected hosts, configures guard.json, initializes local bus, and runs doctor", (("--mode", guard_ops.VALID_MODES, "advisory"), ("--browser-policy", SETUP_BROWSER_POLICIES, "auto"), ("--trigger-sensitivity", VALID_TRIGGER_SENSITIVITIES, DEFAULT_TRIGGER_SENSITIVITY), ("--hosts", str, "auto"), "--wave11-defaults", "--with-drive", "--legacy-skill", "--offline", "--dry-run", "--force", "--workspace", "--json")),
-    ("doctor", "Read-only diagnostics for Python, CLI, AGY/OpenCode/Claude hooks, guard.json, browser channels, and Gemini reachability", ("--offline", "--workspace", ("--timeout", float, 5.0), "--cdp-url", "--json")),
+    ("doctor", "Read-only diagnostics for Python, CLI, AGY/OpenCode/Claude hooks, guard.json, browser channels, and Gemini reachability", ("--offline", "--workspace", ("--timeout", float, 5.0), "--cdp-url", ("--discovery-snapshot", Path), "--json")),
 )
 
 def register_dx_subparsers(subparsers: Any, parents: Optional[Sequence[argparse.ArgumentParser]] = None) -> None:
@@ -944,7 +1081,7 @@ def dispatch_dx_args(args: argparse.Namespace) -> Dict[str, Any]:
     if subcmd == "setup":
         res, fmt = run_setup(mode=args.mode, browser_policy=args.browser_policy, trigger_sensitivity=args.trigger_sensitivity, with_drive=bool(args.with_drive), legacy_skill=bool(args.legacy_skill), offline=bool(args.offline), dry_run=bool(args.dry_run), force=bool(args.force), workspace=args.workspace, cli_root=cli_root, hosts=str(getattr(args, "hosts", "auto") or "auto"), wave11_defaults=bool(getattr(args, "wave11_defaults", False))), format_setup_human_summary
     elif subcmd == "doctor":
-        res, fmt = run_doctor(offline=bool(args.offline), workspace=args.workspace, timeout=float(args.timeout), cdp_url=args.cdp_url, cli_root=cli_root), format_doctor_human_summary
+        res, fmt = run_doctor(offline=bool(args.offline), workspace=args.workspace, timeout=float(args.timeout), cdp_url=args.cdp_url, cli_root=cli_root, discovery_snapshot=getattr(args, "discovery_snapshot", None)), format_doctor_human_summary
     else:
         raise DxOpsError(f"Unknown dx subcommand: {subcmd!r}")
     if not want_json:

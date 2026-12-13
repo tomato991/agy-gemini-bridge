@@ -311,7 +311,8 @@ class TestV210ZombieLockAndTelemetry(GuardV210BaseTestCase):
             "PreToolUse",
             {**conv_ttl, "toolCall": {"id": "r-3", "name": "read_file", "args": {"Path": str(f3)}}},
         )
-        self.assertEqual(res_after_ttl.get("decision"), "deny")
+        self.assertEqual(res_after_ttl.get("decision"), "allow")
+        self.assertIn("quick_outline", json.dumps(res_after_ttl))
         self.assertEqual(self._load_state("agy", "conv-ttl")["bridge_status"], "idle")
 
     def test_preinvocation_non_nudged_dedup_and_worker_exempt(self) -> None:
@@ -515,7 +516,7 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
         self.assertNotIn("or probe with quick_outline + <=150-line slices", msg)
         self.assertNotIn("Probe structure first with quick_outline", msg)
 
-        # File 1 allow + soft nudge, File 2 hard deny
+        # File 1 allow + soft nudge, File 2 routing hint
         f1 = _write_lines_file(self.work_dir / "hy1.py", 330)
         f2 = _write_lines_file(self.work_dir / "hy2.py", 330)
         self.assertEqual(
@@ -538,7 +539,8 @@ class TestV210SmartTriggerEngineAndHybrid(GuardV210BaseTestCase):
             "PreToolUse",
             {**conv, "toolCall": {"id": "h2", "name": "read_file", "args": {"Path": str(f2)}}},
         )
-        self.assertEqual(pre2.get("decision"), "deny")
+        self.assertEqual(pre2.get("decision"), "allow")
+        self.assertIn("quick_outline", json.dumps(pre2))
 
     def test_search_and_bash_large_output_soft_budget(self) -> None:
         os.environ["AGY_BRIDGE_GUARD_MODE"] = "hybrid"

@@ -5,7 +5,7 @@ Locks every telemetry finding from the 2026-12-06 v3.1.0/v3.2.0 field audit:
   2. Monotonic suggested_retry_timeout (never suggests smaller --timeout)
   3. Fast CDP connect timeout cap (<= 10s unless Allow popup pending)
   4. browser-harness Runtime.evaluate resilience + zero-reflow polling probe
-  5. agy_guard hard-deny & advisory messages with real tracked file paths
+  5. agy_guard nonblocking exploration messages without untrusted path interpolation
   6. autopilot _LOCAL_CONTEXT_HINT_RE true positives & conceptual true negatives
   7. Three hidden telemetry bugs: CJK Auto pill, newline/pipe table sanitization,
      and INSUFFICIENT_SAMPLE readiness rendering (preserving passed=False safety)
@@ -270,55 +270,18 @@ class TestRetryTimeoutAndCdpResilience(unittest.TestCase):
 
 
 class TestGuardAndAutopilotFilters(unittest.TestCase):
-    def test_collect_session_offload_files_property(self) -> None:
-        cwd = "/work/demo"
-        state = {
-            "large_files": ["/work/demo/b.py", "/work/demo/a.py"],
-            "file_read_lines": {
-                "/work/demo/c.py": 900,
-                "/work/demo/a.py": 500,
-                "/work/demo/b.py": 120,
-                "/work/demo/d.py": 80,
-                "/work/demo/e.py": 70,
-                "/work/demo/f.py": 60,
-                "/work/demo/g.py": 50,
-            },
-        }
-        files = agy_guard._collect_session_offload_files(state, extra_paths=["/work/demo/b.py"], cwd=cwd, max_files=6)
-        self.assertEqual(len(files), 6)
-        self.assertEqual(len(set(files)), 6)
-        self.assertEqual(files[0], "c.py")
-        self.assertIn("a.py", files)
-        self.assertIn("b.py", files)
-        for p in files:
-            self.assertFalse(p.startswith("/work/demo/"))
-
-    def test_deny_message_puts_bridge_run_with_real_files_first(self) -> None:
-        msg = agy_guard._format_budget_deny_reason(
-            trig_reason="cumulative_budget_reached",
-            large_count=2,
-            file_lines=2400,
-            cum_bytes=131072,
-            tracked_files=["src/core.py", "src/router.py"],
-        )
-        self.assertIn('mcp_agy-gemini-bridge_bridge_run(project=".", files="src/core.py,src/router.py"', msg)
-        idx_opt_a = msg.index("Option A")
-        idx_bridge = msg.index("mcp_agy-gemini-bridge_bridge_run")
-        idx_opt_b = msg.index("Option B")
-        idx_slice = msg.index("<=150-line slices")
-        self.assertLess(idx_opt_a, idx_bridge)
-        self.assertLess(idx_bridge, idx_opt_b)
-        self.assertLess(idx_opt_b, idx_slice)
-
-        msg_large = agy_guard._format_budget_deny_reason(
-            trig_reason="large_file_budget_reached",
-            large_count=3,
-            file_lines=650,
-            cum_bytes=65536,
-            tracked_files=["web_relay.py"],
-        )
-        self.assertIn('files="web_relay.py"', msg_large)
-        self.assertLess(msg_large.index("bridge_run"), msg_large.index("<=150-line slices"))
+    def test_read_hint_routes_do_not_block_or_echo_paths(self) -> None:
+        for reason in ("cumulative_budget_reached", "large_file_budget_reached"):
+            for compact in (False, True):
+                hint = agy_guard._read_hint(reason, 2400, 131072, {"compact_hook_nudges": compact}, "1234")
+                self.assertIn("agy-fast", hint)
+                self.assertIn("quick_outline", hint)
+                self.assertIn("read_slices", hint)
+                self.assertIn("<=150L", hint)
+                self.assertIn("bridge_run(", hint)
+                self.assertIn("background=True", hint)
+                self.assertNotIn("blocked", hint)
+                self.assertNotIn("deny", hint)
 
     def test_autopilot_local_context_hint_tp_and_tn(self) -> None:
         true_positives = [

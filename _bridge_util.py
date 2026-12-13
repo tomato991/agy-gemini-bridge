@@ -56,6 +56,7 @@ _GUARD_DEFAULTS: Dict[str, Any] = {
     "m1_readonly_redirect": True, "m2_predigest_inline": True, "m2_max_bg_web_tabs": 2, "m2_inline_max_chars": 1800,
     "subagent_read_cap": [1, 400, 25600], "m1_failopen_window_s": 300, "m1_primed_ttl_s": 1800, "m1_spawns_per_bridge": 4,
     "bridge_in_progress_ttl_s": 90,
+    # Legacy knobs are accepted for existing profiles; native reads stay verbatim.
     "zero_step_read_guard": False,
     "zero_step_extreme_deny_bytes": 122880,
     "zero_step_minified_avg_line_chars": 400,
@@ -68,6 +69,7 @@ _GUARD_DEFAULTS: Dict[str, Any] = {
     "local_4b_triage_only": False,
 }
 _INT_CLAMP = {
+    "wave10_holdout_pct": (0, 50),
     "max_concurrent_bg_jobs": (1, 16), "bg_dispatch_max_chars": (256, 16000), "local_llm_max_chars": (256, 32000),
     "local_llm_short_qa_max_chars": (128, 16000), "local_llm_health_ttl_s": (1, 3600), "per_account_max_tabs": (1, 12),
     "account_rate_limit_cooldown_s": (10, 86400), "inline_payload_max_bytes": (1024, 524288),
@@ -259,6 +261,15 @@ def load_guard_config_normalized(path: Optional[PathLike] = None, *, env: Option
     cfg["reingest_mode"] = rm if rm in ("structured_digest", "truncate", "full") else "structured_digest"
     for ek, ck in (("AGY_BRIDGE_LLM_URL", "local_llm_url"), ("AGY_BRIDGE_LLM_MODEL", "local_llm_model")):
         cfg[ck] = str(se.get(ek) or cfg.get(ck) or _GUARD_DEFAULTS[ck]).strip()
+    if sys.platform == "darwin" and not (se.get("AGY_BRIDGE_LLM_URL") or raw.get("local_llm_url")):
+        # Configuration and guard hooks are cache-only. The router/sidecar owns live discovery.
+        with contextlib.suppress(ImportError):
+            from pool_router import detect_host_capability_profile
+            profile = detect_host_capability_profile(cfg=raw, env=se, allow_live_probe=False)
+            keys = ("local_llm_url", "local_llm_model", "local_llm_fallback_urls")
+            for key in keys:
+                cfg[key] = profile[key]
+            cfg["_host_local_defaults"] = {k: profile[k] for k in keys if raw.get(k) is None}
     cfg["gemini_account_indices"] = list(dict.fromkeys(int(x) for x in (raw.get("gemini_account_indices") or []) if _clamp(x, int, 0, 999) is not None))
     cfg["gemini_account_urls"] = _dedup_strs(raw.get("gemini_account_urls"))
     cfg["api_pool_key_env_fallbacks"] = _dedup_strs(cfg.get("api_pool_key_env_fallbacks")) or list(_GUARD_DEFAULTS["api_pool_key_env_fallbacks"])

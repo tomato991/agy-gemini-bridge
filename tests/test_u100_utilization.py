@@ -170,7 +170,8 @@ def test_gate1_b8_error_reset_zero_leaked_reads(isolated_env: Dict[str, Path], m
     assert st["bridge_started_at"] is None
     assert st["bridge_in_flight_bg"] is False
     assert any(ev.get("event") == "b8_stale_reset" and ev.get("status") == "error_reset" for ev in _read_funnel(tdir))
-    assert _pre_read(f2, repo, cid=cid, rcid=cid, tid="r4")["decision"] == "deny"
+    hint = _pre_read(f2, repo, cid=cid, rcid=cid, tid="r4")
+    assert hint["decision"] == "allow" and "read_slices" in json.dumps(hint)
 
 
 def test_gate1_b8_stale_91s_ttl_expired_and_negative_clock_jump(isolated_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -184,11 +185,12 @@ def test_gate1_b8_stale_91s_ttl_expired_and_negative_clock_jump(isolated_env: Di
     sfiles = _session_files(cdir)
     assert len(sfiles) == 1
 
-    # Stale bridge_started_at = now - 91s -> resets immediately and denies read
+    # Stale bridge_started_at = now - 91s -> resets immediately and recommends a narrower read
     st = json.loads(sfiles[0].read_text(encoding="utf-8"))
     st.update(bridge_status="in_progress", bridge_started_at=time.time() - 91.0, bridge_in_flight_bg=True)
     sfiles[0].write_text(json.dumps(st), encoding="utf-8")
-    assert _pre_read(files[1], repo, cid=cid, rcid=cid, tid="t3")["decision"] == "deny"
+    hint = _pre_read(files[1], repo, cid=cid, rcid=cid, tid="t3")
+    assert hint["decision"] == "allow" and "read_slices" in json.dumps(hint)
     st_after = json.loads(sfiles[0].read_text(encoding="utf-8"))
     assert st_after["bridge_status"] == "idle"
     assert any(ev.get("event") == "b8_stale_reset" and ev.get("status") == "ttl_expired" for ev in _read_funnel(tdir))
@@ -196,7 +198,8 @@ def test_gate1_b8_stale_91s_ttl_expired_and_negative_clock_jump(isolated_env: Di
     # Negative clock jump: bridge_started_at = now + 120s -> clamped safely, no infinite lock
     st_after.update(bridge_status="in_progress", bridge_started_at=time.time() + 120.0, bridge_in_flight_bg=True)
     sfiles[0].write_text(json.dumps(st_after), encoding="utf-8")
-    assert _pre_read(files[2], repo, cid=cid, rcid=cid, tid="t4")["decision"] == "deny"
+    hint = _pre_read(files[2], repo, cid=cid, rcid=cid, tid="t4")
+    assert hint["decision"] == "allow" and "read_slices" in json.dumps(hint)
     assert json.loads(sfiles[0].read_text(encoding="utf-8"))["bridge_status"] == "idle"
 
 
@@ -306,27 +309,30 @@ def test_gate1_m3_scope_isolation_independent_of_coordinator_priming(isolated_en
     _set_meta(monkeypatch, root_cid, root_cid)
     _post_bridge(repo, cid=root_cid, rcid=root_cid, tid="m3-br-ok", ok=True)
 
-    # Child 1 (detected solely via ANTIGRAVITY_SOURCE_METADATA): >1 large file denied
+    # Child 1 (detected solely via ANTIGRAVITY_SOURCE_METADATA): >1 large file triggers an advisory
     _set_meta(monkeypatch, "child-m3-files", root_cid)
     a1 = _write_py(repo / "m3_a1.py", 350)
     a2 = _write_py(repo / "m3_a2.py", 350)
     assert agy_guard.evaluate_hook("agy", "PreToolUse", {"cwd": str(repo), "tool_use_id": "c1-1", "tool_name": "read_file", "tool_input": {"AbsolutePath": str(a1)}})["decision"] == "allow"
-    assert agy_guard.evaluate_hook("agy", "PreToolUse", {"cwd": str(repo), "tool_use_id": "c1-2", "tool_name": "read_file", "tool_input": {"AbsolutePath": str(a2)}})["decision"] == "deny"
+    hint = agy_guard.evaluate_hook("agy", "PreToolUse", {"cwd": str(repo), "tool_use_id": "c1-2", "tool_name": "read_file", "tool_input": {"AbsolutePath": str(a2)}})
+    assert hint["decision"] == "allow" and "read_slices" in json.dumps(hint)
 
-    # Child 2: >=400 cumulative lines denied
+    # Child 2: >=400 cumulative lines trigger an advisory
     _set_meta(monkeypatch, "child-m3-lines", root_cid)
     b1 = _write_py(repo / "m3_b1.py", 420)
-    assert _pre_read(b1, repo, cid="child-m3-lines", rcid=root_cid, tid="c2-1")["decision"] == "deny"
+    hint = _pre_read(b1, repo, cid="child-m3-lines", rcid=root_cid, tid="c2-1")
+    assert hint["decision"] == "allow" and "read_slices" in json.dumps(hint)
 
-    # Child 3: >=25,600 cumulative bytes denied
+    # Child 3: >=25,600 cumulative bytes trigger an advisory
     _set_meta(monkeypatch, "child-m3-bytes", root_cid)
     w1 = _write_py(repo / "m3_w1.py", 180, wide_col=80)
     w2 = _write_py(repo / "m3_w2.py", 180, wide_col=80)
     assert _pre_read(w1, repo, cid="child-m3-bytes", rcid=root_cid, tid="c3-1")["decision"] == "allow"
-    assert _pre_read(w2, repo, cid="child-m3-bytes", rcid=root_cid, tid="c3-2")["decision"] == "deny"
+    hint = _pre_read(w2, repo, cid="child-m3-bytes", rcid=root_cid, tid="c3-2")
+    assert hint["decision"] == "allow" and "read_slices" in json.dumps(hint)
 
-    denied_evs = [ev for ev in _read_funnel(tdir) if ev.get("event") == "subagent_denied_to_bridge"]
-    assert len(denied_evs) == 3
+    hints = [ev for ev in _read_funnel(tdir) if ev.get("event") == "read_route_hint" and ev.get("subagent")]
+    assert len(hints) == 3
 
 
 # ---------------------------------------------------------------------------

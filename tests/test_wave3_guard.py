@@ -339,10 +339,10 @@ def test_w3_multi_slice_promotion_and_single_slice_unblocked(w3_env: Dict[str, P
     assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_multi, "toolCall": {"id": "ms-3", "name": "read_file", "args": {"Path": str(f1), "StartLine": 156, "EndLine": 185}}})["decision"] == "allow"
     assert str(f1.resolve()) in _session_state(cdir, "agy", conv_multi)["large_files"]
 
-    # >=2 slices of 2nd >300L file totaling >=180L hits large_file_budget_reached -> deny
+    # >=2 slices of 2nd >300L file totaling >=180L hits large_file_budget_reached -> advisory
     assert agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_multi, "toolCall": {"id": "ms-4", "name": "read_file", "args": {"Path": str(f2), "StartLine": 1, "EndLine": 100}}})["decision"] == "allow"
-    r_deny = agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_multi, "toolCall": {"id": "ms-5", "name": "read_file", "args": {"Path": str(f2), "StartLine": 101, "EndLine": 185}}})
-    assert r_deny["decision"] == "deny"
+    r_hint = agy_guard.evaluate_hook("agy", "PreToolUse", {**conv_multi, "toolCall": {"id": "ms-5", "name": "read_file", "args": {"Path": str(f2), "StartLine": 101, "EndLine": 185}}})
+    assert r_hint["decision"] == "allow" and "quick_outline" in json.dumps(r_hint)
 
     # 3+ small slices (<180L total) still promote via fsc >= 3
     conv_3s = {"conversationId": "conv-w3-3slices", "cwd": str(repo)}

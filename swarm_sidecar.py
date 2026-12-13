@@ -48,6 +48,7 @@ from _bridge_util import (
     resolve_max_parallel_tabs,
     resolve_path_safe,
     trim_text_at_line_boundary,
+    uuid4_hex,
 )
 
 SIDECAR_VERSION = "3.2.0"
@@ -453,7 +454,7 @@ def evaluate_governor(
     web_breaker: Optional[Mapping[str, Any]] = None,
     proxy_audit: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Fail-closed anti-rate-limit governor separating Web Gemini and Local :11435 eligibility."""
+    """Fail-closed governor separating Web Gemini and local-model eligibility."""
     b_root = resolve_bridge_root(bridge_root)
     eff_cfg = _load_sidecar_config(cfg)
     eff_now = float(now) if now is not None else time.time()
@@ -541,6 +542,8 @@ def evaluate_governor(
             "web_circuit_reason": web_cb_rsn,
             "local_allowed": bool(loc_ok),
             "local_reason": loc_rsn,
+            "local_llm_model": eff_cfg.get("local_llm_model"),
+            "metrics_scope": "macos_alignment_only" if sys.platform == "darwin" else sys.platform,
             "free_slots": int(free_slots),
             "max_slots": int(max_slots),
             "heavy_busy": int(heavy_busy),
@@ -562,7 +565,7 @@ def evaluate_governor(
     if eff_cfg.get("sidecar_enabled", True) is False:
         return _result(False, "sidecar_disabled", False, "sidecar_disabled")
 
-    # Independent Local :11435 check (refresh live every 60s when cache is stale).
+    # Independent local check (refresh live every 60s when cache is stale).
     local_allowed = False
     local_reason = "local_llm_unhealthy"
     if not eff_cfg.get("local_llm_auto", True):
@@ -572,6 +575,9 @@ def evaluate_governor(
         if lh is None:
             pr = _try_mod("pool_router")
             if pr is not None and hasattr(pr, "probe_local_llm_cached"):
+                if sys.platform == "darwin" and hasattr(pr, "detect_host_capability_profile"):
+                    profile = pr.detect_host_capability_profile(cfg=eff_cfg, write_cache=True)
+                    eff_cfg.update({k: profile[k] for k in ("local_llm_url", "local_llm_model")})
                 llm_url = str(eff_cfg.get("local_llm_url") or getattr(pr, "DEFAULT_LOCAL_LLM_URL", "http://127.0.0.1:11435/v1/chat/completions"))
                 ttl_s = min(LOCAL_HEALTH_REFRESH_S, float(eff_cfg.get("local_llm_health_ttl_s") or LOCAL_HEALTH_REFRESH_S))
                 lh_kw: Dict[str, Any] = {"llm_url": llm_url, "ttl_s": ttl_s, "allow_live_probe": True}
@@ -681,6 +687,13 @@ def _safe_slug(raw: str, fallback: str = "item", max_len: int = 32) -> str:
     return (cleaned[:max_len] or fallback)
 
 
+def _sidecar_identity(job: Mapping[str, Any], meta: Mapping[str, Any]) -> Dict[str, Any]:
+    """Use the actual producer's identifiers, not a later read's or a cache lookup's."""
+    trace = job.get("trace_id") or job.get("offload_id") or meta.get("trace_id") or meta.get("offload_id")
+    attempt = job.get("attempt_id") or meta.get("attempt_id")
+    return {k: str(v) for k, v in (("trace_id", trace), ("attempt_id", attempt)) if v}
+
+
 def _harvest_active_jobs(
     b_root: Path,
     state: Dict[str, Any],
@@ -764,6 +777,7 @@ def _harvest_active_jobs(
                         "id": rec_id,
                         "job_id": jid,
                         "task_id": task_id,
+                        **_sidecar_identity(job, meta),
                         "worktree": wt,
                         "git_common_dir": str(meta.get("git_common_dir") or ""),
                         "diff_sha": dsha,
@@ -794,6 +808,7 @@ def _harvest_active_jobs(
                         "id": rec_id,
                         "job_id": jid,
                         "task_id": task_id,
+                        **_sidecar_identity(job, meta),
                         "conv_id": conv_id,
                         "output_sha": osha,
                         "artifact_content_sha256": osha,
@@ -812,6 +827,9 @@ def _harvest_active_jobs(
             file_sha = str(meta.get("file_sha256") or "")
             task_id = str(job.get("task_id") or meta.get("task_id") or "")
             root_cid = str(meta.get("root_cid") or "swarm_sidecar")
+            if file_sha and job.get("artifact_content_sha256") and job["artifact_content_sha256"] != file_sha:
+                harvested["errors"].append(jid)
+                continue
             harvested["digests"].append(rel_path or jid)
             if not dry_run and rel_path and file_sha:
                 pr = _try_mod("pool_router")
@@ -824,14 +842,21 @@ def _harvest_active_jobs(
                             with contextlib.suppress(OSError):
                                 content = Path(rpath).read_text(encoding="utf-8", errors="replace").strip()
                         if content:
+                            origin = _sidecar_identity(job, meta)
+                            if meta.get("full_path"):
+                                path = os.path.realpath(str(meta["full_path"]))
+                                origin["file_hash"] = hashlib.sha256(path.encode("utf-8", errors="ignore")).hexdigest()[:12]
+                            local = job.get("channel") == "local-llm" or job.get("mode") == "local-llm"
                             pr.write_file_digest(
                                 dkey,
                                 content,
                                 meta={
-                                    "tier": "tier2_web",
-                                    "channel": str(job.get("channel") or "web-gemini"),
+                                    **origin,
+                                    "tier": "tier1_4b" if local else "tier2_web",
+                                    "channel": str(job.get("channel") or ("local-llm" if local else "web-gemini")),
                                     "source": "swarm_sidecar_digest",
                                     "task_id": task_id,
+                                    "read_range": meta.get("read_range") or "full",
                                     "files": [rel_path],
                                     "file_sha256": file_sha,
                                     "artifact_content_sha256": file_sha,
@@ -840,19 +865,16 @@ def _harvest_active_jobs(
                                 },
                                 root=b_root,
                             )
-                    if pr.read_file_digest(dkey, root=b_root) is not None:
+                    if (stored := pr.read_file_digest(dkey, root=b_root)) is not None:
+                        stored_meta = stored.get("meta") or {}
                         idx_kwargs: Dict[str, Any] = {
                             "root": b_root,
                             "file_hashes": {rel_path: file_sha},
                         }
                         if _fn_accepts_kwarg(pr.update_swarm_digest_index, "meta"):
-                            idx_kwargs["meta"] = {
-                                "task_id": task_id,
-                                "file_sha256": file_sha,
-                                "artifact_content_sha256": file_sha,
-                            }
+                            idx_kwargs["meta"] = stored_meta
                         elif _fn_accepts_kwarg(pr.update_swarm_digest_index, "task_id"):
-                            idx_kwargs["task_id"] = task_id
+                            idx_kwargs["task_id"] = stored_meta.get("task_id")
                         pr.update_swarm_digest_index(
                             root_cid,
                             [rel_path],
@@ -2395,6 +2417,11 @@ def _dispatch_sidecar_job(
     }
     if content_sha and _fn_accepts_kwarg(ap.spawn_background_job, "artifact_content_sha256"):
         spawn_kwargs["artifact_content_sha256"] = content_sha
+    # offload_id is the trace key supported by the existing worker and collect event.
+    for key, value in (("offload_id", item.get("trace_id") or item.get("offload_id")),
+                       ("attempt_id", item.get("attempt_id"))):
+        if _fn_accepts_kwarg(ap.spawn_background_job, key):
+            spawn_kwargs[key] = value or uuid4_hex()
     res = ap.spawn_background_job(**spawn_kwargs)
     if not isinstance(res, Mapping):
         return None
@@ -2404,7 +2431,8 @@ def _dispatch_sidecar_job(
         return None
     if not res.get("dispatched") and not res.get("dropped") and not str(res.get("reason") or "").strip():
         return None
-    return dict(res)
+    identity = _sidecar_identity(res, {} if res.get("deduplicated") else spawn_kwargs)
+    return {**res, **identity}
 
 
 def _merge_queue(
@@ -2589,6 +2617,8 @@ def _run_once_unlocked(
 
     harvested = _harvest_active_jobs(b_root, state, eff_now, dry_run=dry_run)
     gov = evaluate_governor(b_root, eff_cfg, now=eff_now, state=state)
+    if gov.get("local_llm_model"):
+        eff_cfg["local_llm_model"] = gov["local_llm_model"]
 
     wake_wts, woke_from_signal = _consume_wake_signal(b_root, dry_run=dry_run)
     active_wts = _discover_active_worktrees(eff_now, extra_worktrees=wake_wts)
@@ -2720,6 +2750,8 @@ def _run_once_unlocked(
                 active_jobs[jid] = {
                     "job_id": jid,
                     "kind": kind,
+                    **_sidecar_identity(res, {}),
+                    "read_range": item.get("read_range") or "full",
                     "source": res.get("source"),
                     "dedupe_key": item.get("dedupe_key"),
                     "worktree": item.get("worktree", ""),
