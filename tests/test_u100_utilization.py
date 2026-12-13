@@ -573,9 +573,8 @@ def test_gate3_m2_cached_tier2_digest_inline(isolated_env: Dict[str, Path], monk
     target = _write_py(repo / "cached_mod.py", 300)
     sha = hashlib.sha256(target.read_bytes()).hexdigest()
     dkey = pool_router.compute_digest_key({"cached_mod.py": sha})
-    ddir = broot / "04_SNAPSHOTS" / "digests"
-    ddir.mkdir(parents=True, exist_ok=True)
-    (ddir / f"{dkey[:16]}.md").write_text("# Result: cached_mod\nInvariant: atomic lease state\n", encoding="utf-8")
+    pool_router.write_file_digest(dkey, "# Result: cached_mod\nInvariant: atomic lease state\n",
+                                  root=broot, file_sha256=sha, workspace_hash=pool_router.digest_workspace_hash(repo))
 
     res = _swarm_add(repo, "core-cached", "Refactor cached_mod.py safely", cid=cid, tid="m2-cached-1", workspace="share")
     assert res["decision"] == "allow"

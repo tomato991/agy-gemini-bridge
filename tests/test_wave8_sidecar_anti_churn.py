@@ -22,6 +22,7 @@ def _base_cfg(**overrides: Any) -> Dict[str, Any]:
         "mode": "advisory",
         "autopilot": True,
         "sidecar_enabled": True,
+        "sidecar_idle_prefetch": True,  # Exercise the opt-in P1.5/P2 scheduler.
         "local_llm_auto": True,
         "local_llm_url": "http://127.0.0.1:11435/v1/chat/completions",
         "local_llm_model": "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M",
@@ -614,7 +615,8 @@ def test_consumption_attribution_metadata_for_audit_digest_and_dispatch(
     assert "pkg/mod.py" in r3["harvested"]["digests"]
 
     dkey = pool_router.compute_digest_key({"pkg/mod.py": mod_sha}, schema_ver="v1")
-    dig_rec = pool_router.read_file_digest(dkey, root=b_root)
+    dig_rec = pool_router.read_file_digest(dkey, root=b_root, file_sha256=mod_sha,
+                                           workspace_hash=pool_router.digest_workspace_hash(dig_repo))
     assert dig_rec is not None
     assert dig_rec["meta"]["task_id"] == "task-digest-99"
     assert dig_rec["meta"]["file_sha256"] == mod_sha

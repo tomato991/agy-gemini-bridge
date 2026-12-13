@@ -167,8 +167,9 @@ def test_sidecar_digest_index_tracks_original_producer_and_range(tmp_path, monke
     sidecar._harvest_active_jobs(tmp_path, {"active_jobs": {"j": meta}}, 1)
     job.update(task_id="second", offload_id="second")
     sidecar._harvest_active_jobs(tmp_path, {"active_jobs": {"j2": meta}}, 2)
-    rec = router.read_file_digest_by_sha(sha, root=tmp_path)
-    index = next((tmp_path / "00_STATE/swarm_digests").glob("*.json"))
+    assert router.read_file_digest_by_sha(sha, root=tmp_path) is None  # partial cannot answer full
+    rec = router.read_file_digest_by_sha(sha, root=tmp_path, read_range=meta["read_range"])
+    index = next((tmp_path / "00_STATE/swarm_digests/scoped").glob("*/*.json"))
     for entry in (rec["meta"], json.loads(index.read_text())["files"][path.name]):
         assert entry["file_sha256"] == entry["artifact_content_sha256"] == sha
         assert entry["file_hash"] == hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:12]

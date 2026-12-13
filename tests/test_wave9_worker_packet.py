@@ -173,7 +173,8 @@ def test_inv_w9_3_cold_cache_sync_digest_4b_and_tier0_fallback_and_packet(
         assert "Auth session manager" in brief1
         assert "PYTEST_ADDOPTS=" in brief1 and "agy-exec" in brief1
         dk1 = pool_router.compute_digest_key({"pkg/auth_core.py": sha1}, schema_ver="v1")
-        dig1 = broot / "04_SNAPSHOTS" / "digests" / f"{dk1[:16]}.md"
+        workspace = pool_router.digest_workspace_hash(repo)
+        dig1 = Path(pool_router.read_file_digest(dk1, root=broot, file_sha256=sha1, workspace_hash=workspace)["digest_path"])
         assert dig1.is_file()
         dig1_txt = dig1.read_text(encoding="utf-8")
         assert sha1 in dig1_txt
@@ -247,7 +248,7 @@ def test_inv_w9_3_cold_cache_sync_digest_4b_and_tier0_fallback_and_packet(
 
         for rel, fsha in (("pkg/session_store.py", sha2), ("pkg/rate_limiter.py", sha3)):
             dk = pool_router.compute_digest_key({rel: fsha}, schema_ver="v1")
-            dp = broot / "04_SNAPSHOTS" / "digests" / f"{dk[:16]}.md"
+            dp = Path(pool_router.read_file_digest(dk, root=broot, file_sha256=fsha, workspace_hash=workspace)["digest_path"])
             assert dp.is_file()
             assert fsha in dp.read_text(encoding="utf-8")
     finally:
