@@ -261,3 +261,41 @@ def test_holdout_requires_both_minima_per_arm_and_no_outcome_strata(tmp_path):
     assert dims["task_type"]["review"]["treatment"] == 30
     assert dims["model_tier"]["unknown"]["control_holdout"] == 1
     assert set(dims["complexity_bucket"]) == {"unknown"}
+
+
+def test_replayed_delivery_does_not_move_cache_epoch_or_credit_pending_rows(env):
+    off, guard, report = env
+    _write(off, [_off(consumed_by_agy=True, event_id="original")])
+    expected = report()["realized_savings"]
+    assert expected["delta_c_gross_tokens"] == 2000
+    _write(off, [
+        _off(consumed_by_agy=True, event_id="replayed", ts_utc="2026-05-01T10:00:02Z"),
+        _off(consumed_by_agy=True, task_id="submit", event_type="submit", artifact_content_sha256="pending"),
+        _off(consumed_by_agy=True, task_id="no-meter", condensed_result_tokens_est=0, artifact_content_sha256="unmetered"),
+    ])
+    _write(guard, [_guard("bridge_result_consumed", task_id="submit", artifact_content_sha256="pending")])
+    assert report(include_uncollected=True)["realized_savings"] == expected
+
+
+def test_unlinked_guard_only_credit_requires_metering_stable_identity_and_no_filters(env):
+    _, guard, report = env
+    _write(guard, [_guard("bridge_result_consumed", raw_in=1100, cond_out=100, trace_id="")])
+    assert not any(report()["realized_savings"].values())
+    _write(guard, [_guard("bridge_result_consumed", raw_in=1100, cond_out=100)] * 2)
+    gross = report()["realized_savings"]
+    assert gross["s_in_gross_tokens"] == 1000
+    assert gross["delta_c_gross_tokens"] == 2000
+    assert not any(report(channel_filter="local-llm")["realized_savings"].values())
+
+
+def test_no_transcript_retains_unknown_actuals_and_no_claim_for_unbounded_denominator(env, tmp_path):
+    off, guard, report = env
+    _write(off, [_off(consumed_by_agy=True, read_range="full")])
+    _write(guard, [_reread(1, 10)])
+    result = report(brain_dir=tmp_path / "missing")
+    assert result["wave10_cpt"] is None
+    assert result["wave8_metrics"]["input_saved"]["u_actual_tokens"] is None
+    assert result["wave8_metrics"]["cache_retention"]["c_actual_tokens"] is None
+    assert result["realized_savings"]["s_in_clawback_tokens"] == 0
+    _write(guard, [_reread()])
+    assert report(brain_dir=tmp_path / "missing")["realized_savings"]["s_in_realized_tokens"] == 0

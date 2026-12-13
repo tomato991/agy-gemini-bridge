@@ -288,7 +288,8 @@ def record_event(bridge_root: Path, *, event_type: str, task_id: str, task_type:
     if read_range is not None:
         if read_range == "full":
             ev["read_range"] = "full"
-        elif isinstance(read_range, dict) and all(type(read_range.get(k)) is int for k in ("start_line", "end_line")):
+        elif (isinstance(read_range, dict) and all(type(read_range.get(k)) is int for k in ("start_line", "end_line"))
+              and 0 < read_range["start_line"] <= read_range["end_line"]):
             ev["read_range"] = {k: read_range[k] for k in ("start_line", "end_line")}
         else:
             raise ValueError("read_range must be 'full' or an inclusive start_line/end_line pair")
@@ -449,8 +450,18 @@ def _deduplicate_task_events(events, *, include_uncollected=False):
         best_ts = rec["consumed_ts_utc"] or rec["ts_utc"]
         rec["ts_utc"] = best_ts
         rec["ts_epoch"] = _parse_iso_epoch(best_ts) if best_ts else None
-        if isinstance(rec["consumed_by_agy"], bool):
+        if not evs & {"collect", "consume"}:
+            # --include-uncollected widens the invocation report, not savings.
+            rec["consumed_by_agy"], rec["consumption_source"] = False, "legacy_inferred_uncollected"
+        elif isinstance(rec["consumed_by_agy"], bool):
             rec["consumption_source"] = "explicit"
+            if rec["consumed_by_agy"] and len(sg) > 1:
+                # A replay timestamp cannot move a confirmed consumption to
+                # another cache epoch, changing k_j and the realized credit.
+                stamps = [_parse_iso_epoch(_s(e, "consumed_ts_utc")) if e.get("consumed_ts_utc") else _ev_ep(e)
+                          for e in sg if e.get("consumed_by_agy") is True and _s(e, "event_type") in ("collect", "consume")]
+                if len(stamps) > 1:
+                    rec["ts_epoch"] = min((t for t in stamps if t is not None), default=rec["ts_epoch"])
         else:
             ck_l, src_l = rec["caller_kind"].lower(), rec["source"].lower()
             is_sc = (ck_l == "swarm_sidecar") or src_l.startswith("swarm_sidecar") or any(_s(e, "event_type").lower() in ("sidecar", "swarm_sidecar") for e in grp)
@@ -860,7 +871,7 @@ def _ingest_ev(buckets, sp_map, ev, *, leg, ev_raw, bulk_sa=True, bk_cache=None)
             if (raw_et_o is None or raw_et_o == "stop_audit" or (type(raw_et_o) is str and raw_et_o.strip().lower() == "stop_audit")) and g("status") == "pack_or_relay_uncollected":
                 b["sa"][4] += 1
         if res_l == "collected":
-            sp_sa = {"event": "stop_audit", "event_id": g("event_id"), "result": "collected", "status": _s(ev, "status") or "collected", "_sa_ep": 1}
+            sp_sa = {**_read_metadata(ev), "event": "stop_audit", "event_id": g("event_id"), "result": "collected", "status": _s(ev, "status") or "collected", "_sa_ep": 1}
             if ep_t is not None:
                 sp_sa["episode_id"] = ep_t[1]
             if (ts_v := g("ts") or g("ts_utc")):
@@ -1323,6 +1334,7 @@ def _digest_ref(row):
 def _append_consumed_ref(d, sp, ep_ts, *, source_kind, file_sha="", task_id="", digest_key=""):
     d["consumed_refs"].append({
         **_read_metadata(sp),
+        "event": _s(sp, "event") or _s(sp, "event_type"),
         "ts_epoch": float(ep_ts) if ep_ts is not None else 0.0,
         "agy_session_id": _s(sp, "agy_session_id"),
         "cache_epoch_id": _s(sp, "cache_epoch_id"),
@@ -1342,6 +1354,8 @@ def _expand_consumed_refs(d, sp, ep_ts, sess_key, ep_k, *, source_kind):
             if not isinstance(item, dict):
                 continue
             row = {**sp, **_digest_ref(item)}
+            if not any(row.get(k) for k in ("task_id", "digest_key", "artifact_content_sha256", "file_sha")):
+                continue
             if ep_ts is not None:
                 d["ad_ts"].append([ep_ts, sess_key, _s(sp, "last_decision_id") or _s(sp, "decision_id"), ep_k])
             _append_consumed_ref(d, row, ep_ts, source_kind=source_kind,

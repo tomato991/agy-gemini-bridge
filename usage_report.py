@@ -141,7 +141,7 @@ def _ug(grp: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
 def _safe_int(val: Any) -> int:
     try:
         return int(val or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -2017,7 +2017,10 @@ class _ReadIndex:
                 if consumption:
                     # Old anonymous sidecar rows carried only a content SHA or
                     # digest key. A unique *delivery* may still promote one.
-                    if same_task or same_attempt or same_version or (row["digest_key"] and ref["digest_key"]):
+                    anonymous_sidecar = not ref["_session"] and ref.get("caller_kind") == "swarm_sidecar"
+                    legacy_delivery = row["_session"] and ref["_session"] and row["episode_id"] and not ref["episode_id"]
+                    if (same_task or same_attempt or (row["digest_key"] and ref["digest_key"])
+                            or ((anonymous_sidecar or legacy_delivery) and same_version)):
                         yield ref
                         continue
                 if (same_version or same_file) and (scoped or (same_task and same_attempt)):
@@ -2033,14 +2036,18 @@ def _enrich_read(row, ref):
     return merged
 
 
-def _read_ledger(candidates, consumed_refs, read_refs, canon):
+def _read_ledger(candidates, consumed_refs, read_refs, canon, *, allow_guard_only):
     """Attach read evidence to measured deliveries, never to a generated digest."""
     events = [_ledger_row(e, canon) for e in read_refs if isinstance(e, dict)]
     overwrites = _ReadIndex(e for e in events if e["event"] == "zero_step_read_overwritten")
 
     def with_overwrite(ev):
         row = _ledger_row(ev, canon)
-        for match in overwrites.matches(row):
+        matches = list(overwrites.matches(row))
+        if len(matches) > 1 and any(len({m[k] for m in matches if m[k]}) > 1
+                                    for k in _LEDGER_IDS + _LEDGER_SCOPE + ("_span",)):
+            return row  # Anonymous historical data cannot select a version.
+        for match in matches:
             row = _enrich_read(row, match)
         return row
 
@@ -2051,7 +2058,7 @@ def _read_ledger(candidates, consumed_refs, read_refs, canon):
     for ev in consumed_refs:
         if not isinstance(ev, dict) or ev.get("consumed_by_agy") is False:
             continue
-        if ev.get("source_kind") == "stop_audit" and ev.get("consumed_by_agy") is not True:
+        if ev.get("event") == "stop_audit" and ev.get("consumed_by_agy") is not True:
             continue
         ref = with_overwrite(ev)
         linked = list(by_origin.matches(ref, consumption=True))
@@ -2063,7 +2070,7 @@ def _read_ledger(candidates, consumed_refs, read_refs, canon):
                     linked = [item for item in linked if item[k]] or linked
         if len(linked) == 1:
             delivered.setdefault(id(linked[0]), []).append(ref)
-        elif not linked and all(ref[k] for k in _LEDGER_IDS):
+        elif allow_guard_only and not linked and all(ref[k] for k in _LEDGER_IDS):
             # A self-contained delivery can be replayed without an offload
             # row, but may not bypass a conflicting or ambiguous task record.
             u = _safe_int(ref.get("raw_input_tokens_est") or ref.get("raw_in"))
@@ -2077,6 +2084,8 @@ def _read_ledger(candidates, consumed_refs, read_refs, canon):
         # but a worker merely collecting output is not proof AGY consumed it.
         if row.get("consumption_source") == "legacy_inferred_main_collect" and row.get("event_type") != "consume":
             row["consumed_by_agy"] = False
+        if row.get("consumption_source") == "legacy_inferred_uncollected":
+            continue
         if id(row) in delivered:
             refs = delivered[id(row)]
             ref = min(refs, key=lambda r: (r.get("ts_epoch") or 0, tuple(r[k] for k in _LEDGER_IDS)))
@@ -2133,6 +2142,7 @@ def _compute_wave8_metrics(
     sidecar: Dict[str, Any],
     utilization: Dict[str, Any],
     read_refs: Optional[List[Dict[str, Any]]] = None,
+    allow_guard_only: bool = True,
 ) -> Dict[str, Any]:
     read_refs = read_refs or []
     w8_sig = (
@@ -2150,6 +2160,7 @@ def _compute_wave8_metrics(
         len(adoption_events_ts),
         len(consumed_refs),
         len(read_refs),
+        allow_guard_only,
         int((tx_ext or {}).get("nonbridge_ttl_mid_zero_tokens") or 0),
         int((tx_ext or {}).get("nonbridge_ttl_mid_zero_steps") or 0),
     )
@@ -2229,7 +2240,7 @@ def _compute_wave8_metrics(
     admitted_for_adoption: List[Tuple[str, Optional[float], str, Set[str]]] = []
     bridge_cover_points: List[Tuple[float, float, Set[str]]] = []
 
-    ledger_rows = _read_ledger(candidates, consumed_refs, read_refs, _canon_sid)
+    ledger_rows = _read_ledger(candidates, consumed_refs, read_refs, _canon_sid, allow_guard_only=allow_guard_only)
     for idx, c in enumerate(ledger_rows):
         tid = str(c.get("task_id") or "").strip() or f"__row_{idx}"
         art_sha = str(c.get("artifact_content_sha256") or c.get("file_sha") or "").strip()
@@ -2249,7 +2260,7 @@ def _compute_wave8_metrics(
             cov_sids = {_canon_sid(s) for s in (agy_sid, sh, rsh) if s}
             bridge_cover_points.append((t_ep, t_ep, cov_sids))
 
-        if not consumed:
+        if not consumed or min(_safe_int(c.get(k)) for k in ("raw_input_tokens_est", "condensed_result_tokens_est")) <= 0:
             continue
 
         consumed_events_raw += 1
@@ -2732,15 +2743,15 @@ def recommend_adaptive_handoff_cap(
 def _zero_step_read_audit(events):
     seen = {"zero_step_read_overwritten": set(), "zero_step_read_reread": set()}
     for ev in events:
-        name = ev.get("event") or ev.get("event_type")
+        name = str(ev.get("event") or ev.get("event_type") or "")
         if name not in seen:
             continue
         ident = tuple(str(ev.get(k) or "") for k in _LEDGER_IDS)
         # Keep historical unkeyed audit events distinct, but replays of a
         # correlated attempt/range count once even if given a new event_id.
         fallback = "" if any(ident) else ev.get("event_id") or ev.get("ts_epoch") or ev.get("ts_utc") or ev.get("ts")
-        seen[name].add((ev.get("agy_session_id") or ev.get("session_hash"), str(ev.get("episode_id")),
-                        ident, _read_span(ev.get("read_range")), fallback))
+        seen[name].add((str(ev.get("agy_session_id") or ev.get("session_hash")), str(ev.get("episode_id")),
+                        ident, _read_span(ev.get("read_range")), str(fallback)))
     overwritten, rereads = len(seen["zero_step_read_overwritten"]), len(seen["zero_step_read_reread"])
     pct = round(100.0 * rereads / overwritten, 2) if overwritten else 0.0
     return {"overwritten": overwritten, "rereads": rereads, "reread_rate_pct": pct,
@@ -3271,6 +3282,8 @@ def build_usage_report(
         sidecar=sidecar,
         utilization=utilization,
         read_refs=auto_trig.get("read_refs"),
+        # A standalone guard event cannot establish a model/channel/task filter.
+        allow_guard_only=not (model_filter or channel_filter or task_type_filter),
     )
     ledger = {k: v for segment in ("input_saved", "cache_retention")
               for k, v in wave8_metrics[segment].items() if k.startswith(("s_in_", "delta_c_", "clawback_"))}
