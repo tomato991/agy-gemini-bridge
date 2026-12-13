@@ -22,7 +22,7 @@
 **环境要求**：Python `3.8+`（核心 100% 纯标准库，零 `pip` / `npm` 依赖）、`git`，支持 Linux / macOS / Windows（及 WSL2）；Chrome `147+` 可选（即使暂不开浏览器，零步原地日志压缩与本地 AST 导航也即装即生效）。
 
 ```bash
-# Linux / macOS / WSL2 —— 自动探测并无感接通本机所有已装 Agent + 默认开启后台 Sidecar 预热常驻
+# Linux / macOS / WSL2 —— 自动探测并无感接通本机所有已装 Agent + 默认开启后台 Sidecar 常驻
 curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash
 
 # 常用可选参数：先干跑预览 / 强行预接全部 7 个 Google AI Ultra Pilot 工具 / 关闭默认后台常驻
@@ -39,7 +39,7 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
 ### 3 步立刻上手
 
 1. **各宿主无感激活**：
-   - **OpenCode V2**：零修改 `opencode.json`，热重载即时生效（已开窗口敲 `/reload`），直接多出原生 `agy_bridge_offload` / `agy_bridge_status` 工具、`<2ms` Sidecar 预热摘要秒命中与大日志原地压缩。
+   - **OpenCode V2**：零修改 `opencode.json`，热重载即时生效（已开窗口敲 `/reload`），直接多出原生 `agy_bridge_offload` / `agy_bridge_status` 工具、`<2ms` Sidecar 摘要命中与大日志原地压缩。
    - **Pi / omp**：敲 `/reload` 或新开会话，零依赖原生扩展自动接管 `before_agent_start`、`tool_result` 并注册 `agy_bridge_offload` / `agy_bridge_status`。
    - **AGY / Claude Code / Amp / Hermes / OpenClaw / fx**：新开一个会话即可自动生效。
 2. **3 秒连通免费 Web Gemini（一次性）**：
@@ -110,7 +110,7 @@ agy-bridge doctor                         # 只读体检：检查全部 9 宿主
 agy-bridge run "审计鉴权模块隐患" --project . --files src/auth.py src/jwt.py
 agy-bridge run "盲审我这次改动" --diff --preset wish-audit
 agy-bridge usage --days 7 --show-cost     # 查看真实省流率、Wave10 CPT 账本与多宿主省流战报
-agy-bridge sidecar status                 # 查看后台预热副驾驶运行状态与限流保护器
+agy-bridge sidecar status                 # 查看后台 Sidecar 运行状态与限流保护器
 agy-bridge guard mode hybrid|advisory|off # 实时切换守卫模式（AGY/OpenCode/Pi/omp 同步生效）
 agy-bridge upgrade                        # 零重启热更新（拉代码 + 预检 + Hot-MCP 平滑切换）
 agy-bridge collab list                    # 查看多并行 Git Worktree 协作看板
@@ -122,10 +122,10 @@ agy-bridge collab list                    # 查看多并行 Git Worktree 协作�
 
 - **会上传我的私密代码或密钥吗？**
   - `sanitizer.py` 在任何内容离开本机前自动剔除 `.env`、私钥、JWT/OAuth/API Key、代理凭据和个人路径。
-  - 在任何敏感私有仓库根目录放一个 `.agy-bridge-policy.toml`（写入 `airgap = true`）即可硬禁止任何外部上传，同时保留本地 `:11435` 模型与零步原地压缩。
+  - 在任何敏感私有仓库根目录放一个 `.agy-bridge-policy.toml`（写入 `airgap = true`）即可硬禁止任何外部上传，同时保留本地模型（`:11435` / macOS 回环 `oMLX :9999`）与原地日志压缩。
   - 全程 **100% 本地运行、零遥测上报、零第三方依赖**。详见 [SECURITY.md](SECURITY.md)。
 - **我没装 Antigravity (AGY)，只用 OpenCode / Pi / Claude Code 能用吗？**
-  - 完全可以！安装器自动跳过未安装的宿主，零步原地压缩、跨宿主 Sidecar 预热、以及 OpenCode/Pi 原生 `agy_bridge_offload` 工具全部独立可用。
+  - 完全可以！安装器自动跳过未安装的宿主，原地日志压缩、跨宿主 Sidecar 摘要缓存、以及 OpenCode/Pi 原生 `agy_bridge_offload` 工具全部独立可用。
 - **不想开后台常驻怎么关？**
   - 安装时加 `--no-autostart`；装完后随时可停用：
     - Linux：`systemctl --user disable --now agy-bridge-sidecar.service agy-bridge-telemetry.timer`

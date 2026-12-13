@@ -109,7 +109,7 @@ agy-bridge doctor                         # Read-only health check across all 9 
 agy-bridge run "Audit auth flow" --project . --files src/auth.py src/jwt.py
 agy-bridge run "Review my changes" --diff --preset wish-audit
 agy-bridge usage --days 7 --show-cost     # Realized savings, Wave10 CPT, and Multi-Host Saved breakdown
-agy-bridge sidecar status                 # Check background pre-warmer & rate-limit governor
+agy-bridge sidecar status                 # Check background Sidecar & rate-limit governor
 agy-bridge guard mode hybrid|advisory|off # Switch guard behavior live across AGY, OpenCode, Pi & omp
 agy-bridge upgrade                        # Zero-restart pull + pre-gate + Hot-MCP worker swap
 agy-bridge collab list                    # Parallel git worktree session board (ACTIVE_SESSIONS.md)
@@ -121,7 +121,7 @@ agy-bridge collab list                    # Parallel git worktree session board 
 
 - **100% Local-First, Zero Phone-Home**: No remote telemetry, no cloud proxy servers, zero third-party `pip`/`npm` runtime dependencies.
 - **Automatic Secret Redaction (`sanitizer.py`)**: Strips `.env`, private keys, JWT/OAuth/API tokens, proxy credentials, and personal host paths before anything touches a browser tab.
-- **Airgap & Private-Repo Guardrails**: Drop `.agy-bridge-policy.toml` (`airgap = true`) in sensitive repositories to hard-block external uploads while keeping local `:11435` LLM and Tier-0 AST compaction active.
+- **Airgap & Private-Repo Guardrails**: Drop `.agy-bridge-policy.toml` (`airgap = true`) in sensitive repositories to hard-block external uploads while keeping local LLM (`:11435` / macOS loopback `oMLX :9999`) and Tier-0 AST compaction active.
 - **Safe, Reversible Installs**: Every config edit creates a `.bak.pre-agy-bridge` backup and `--uninstall` cleans only bridge-owned entries.
 
 Read the full security architecture in [SECURITY.md](SECURITY.md).
