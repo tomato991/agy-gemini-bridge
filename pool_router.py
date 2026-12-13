@@ -1107,16 +1107,46 @@ def _digest_record_path(base, tags, sha, key):
     return base / "04_SNAPSHOTS/digests/scoped" / _digest_area(tags) / sha[:24] / f"{name}.md"
 
 
+def _scoped_digest_result(base, md, sha, meta):
+    """Validate the fresh payload, not a cached stat or a directory prefix."""
+    rel = md.relative_to(base)
+    try:
+        # All components below base are generated locally. Check each once;
+        # resolving both full paths would walk the shared root twice per hit.
+        if os.name == "posix":
+            import stat
+            path = str(base)
+            for part in rel.parts:
+                path = os.path.join(path, part)
+                if stat.S_ISLNK(os.lstat(path).st_mode):
+                    return None
+        elif md.resolve() != base.resolve() / rel:
+            return None
+        text = md.read_bytes().decode("utf-8")
+    except (OSError, RuntimeError, UnicodeError):
+        return None
+    if not text.strip() or _sha(text) != meta.get("digest_sha256"):
+        return None
+    return {"key": meta["key"], "digest_path": str(md), "rel_path": rel.as_posix(),
+            "digest_rel_path": rel.as_posix(), "file_sha256": sha, "content": text,
+            "meta": meta, "digest_cache_hit": True}
+
+
 def _scoped_digest(base, tags, sha, key=None):
     if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha):
         return None
     requested = tags["read_range"]
     exact = _digest_record_path(base, tags, sha, key or "")
-    # Full key lookups have just one possible record. Ranges and by-SHA
-    # lookups only inspect metadata for this domain + version.
-    candidates = (exact.with_suffix(".meta.json"),) if key and requested == "full" else exact.parent.glob("*.meta.json")
+    # A full, keyed request has exactly one permissible record. Check the
+    # complete metadata but avoid scanning, ranking and re-hashing its path.
+    if key and requested == "full":
+        meta = _read_json(exact.with_suffix(".meta.json"))
+        if (not meta or meta.get("key") != key or meta.get("file_sha256") != sha
+                or meta.get("read_range") != "full" or _digest_tags(meta, {}) != tags):
+            return None
+        return _scoped_digest_result(base, exact, sha, meta)
     matches = []
-    for mp in candidates:
+    for mp in exact.parent.glob("*.meta.json"):
         meta = _read_json(mp)
         if not meta or meta.get("file_sha256") != sha or "read_range" not in meta:
             continue
@@ -1137,16 +1167,8 @@ def _scoped_digest(base, tags, sha, key=None):
         width = float("inf") if span == "full" else span["end_line"] - span["start_line"]
         matches.append((width, -_digest_tier_rank(meta.get("tier")), md, meta))
     for _, _, md, meta in sorted(matches):
-        try:
-            if md.resolve() != base.resolve() / md.relative_to(base):
-                continue
-            text = md.read_bytes().decode("utf-8")
-        except (OSError, RuntimeError, UnicodeError):
-            continue
-        if text.strip() and _sha(text) == meta.get("digest_sha256"):
-            rel = md.relative_to(base).as_posix()
-            return {"key": meta["key"], "digest_path": str(md), "rel_path": rel, "digest_rel_path": rel,
-                    "file_sha256": sha, "content": text, "meta": meta, "digest_cache_hit": True}
+        if hit := _scoped_digest_result(base, md, sha, meta):
+            return hit
     return None
 
 
