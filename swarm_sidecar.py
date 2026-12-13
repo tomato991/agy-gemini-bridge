@@ -33,7 +33,7 @@ from _bridge_util import (
     audit_chrome_proxy_split_brain,
     flock_exclusive,
     flock_unlock,
-    is_digest_cached_on_disk,
+    digest_workspace_hash,
     load_guard_config_file,
     load_guard_config_normalized,
     non_interactive_subprocess_env,
@@ -827,7 +827,8 @@ def _harvest_active_jobs(
             file_sha = str(meta.get("file_sha256") or "")
             task_id = str(job.get("task_id") or meta.get("task_id") or "")
             root_cid = str(meta.get("root_cid") or "swarm_sidecar")
-            if file_sha and job.get("artifact_content_sha256") and job["artifact_content_sha256"] != file_sha:
+            if (_stale_digest_reason(meta) or
+                    (file_sha and job.get("artifact_content_sha256") and job["artifact_content_sha256"] != file_sha)):
                 harvested["errors"].append(jid)
                 continue
             harvested["digests"].append(rel_path or jid)
@@ -835,8 +836,10 @@ def _harvest_active_jobs(
                 pr = _try_mod("pool_router")
                 if pr is not None and hasattr(pr, "compute_digest_key"):
                     dkey = pr.compute_digest_key({rel_path: file_sha}, schema_ver="v1")
-                    dp_rel = f"04_SNAPSHOTS/digests/{dkey[:16]}.md"
-                    if pr.read_file_digest(dkey, root=b_root) is None:
+                    tags = {k: meta[k] for k in ("permission_scope", "tenant_scope", "workspace_hash", "read_range") if k in meta}
+                    if meta.get("worktree"):
+                        tags.setdefault("workspace_hash", digest_workspace_hash(meta["worktree"]))
+                    if pr.read_file_digest(dkey, root=b_root, file_sha256=file_sha, **tags) is None:
                         content = str(job.get("result_text") or "").strip()
                         if not content and rpath and os.path.isfile(rpath):
                             with contextlib.suppress(OSError):
@@ -852,11 +855,11 @@ def _harvest_active_jobs(
                                 content,
                                 meta={
                                     **origin,
+                                    **tags,
                                     "tier": "tier1_4b" if local else "tier2_web",
                                     "channel": str(job.get("channel") or ("local-llm" if local else "web-gemini")),
                                     "source": "swarm_sidecar_digest",
                                     "task_id": task_id,
-                                    "read_range": meta.get("read_range") or "full",
                                     "files": [rel_path],
                                     "file_sha256": file_sha,
                                     "artifact_content_sha256": file_sha,
@@ -865,7 +868,8 @@ def _harvest_active_jobs(
                                 },
                                 root=b_root,
                             )
-                    if (stored := pr.read_file_digest(dkey, root=b_root)) is not None:
+                    if (stored := pr.read_file_digest(dkey, root=b_root, file_sha256=file_sha, **tags)) is not None:
+                        dp_rel = stored["rel_path"]
                         stored_meta = stored.get("meta") or {}
                         idx_kwargs: Dict[str, Any] = {
                             "root": b_root,
@@ -1010,6 +1014,94 @@ def wake_sidecar(
         fsync=False,
     )
     return wp
+
+
+def wake_canary_digest(*, bridge_root, worktree, rel_path, file_sha256, read_range, permission_scope,
+                       lane, role, task_id, trace_id, attempt_id, agy_session_id="", session_hash=""):
+    """Coalesce retries of one attempt, never another task's lifecycle."""
+    import pool_router
+    span = pool_router.digest_range(read_range)
+    if not span or not re.fullmatch(r"[0-9a-f]{64}", file_sha256):
+        return None
+    identity = dict(worktree=worktree, rel_path=rel_path, permission_scope=permission_scope,
+                    read_range=span, file_sha256=file_sha256, lane=lane)
+    dedupe = [identity, session_hash, task_id, trace_id, attempt_id]
+    key = hashlib.sha256(json.dumps(dedupe, sort_keys=True).encode()).hexdigest()
+    pending = _state_dir(bridge_root) / "canary"
+    _ensure_secure_dir(pending)
+    path = pending / f"{key}.json"
+    with _with_lock(pending / ".enqueue.lock"):
+        if path.exists():
+            return path
+        if sum(1 for _ in pending.glob("*.json")) >= 64:
+            return None
+        _atomic_write_json(path, dict(**identity, role=role, task_id=task_id, trace_id=trace_id,
+                                     attempt_id=attempt_id, agy_session_id=agy_session_id,
+                                     session_hash=session_hash), mode=0o600, dir_mode=0o700, fsync=False)
+        return path
+
+
+def _serve_canary_demand(b_root, cfg):
+    """One explicitly requested Tier-0 outline per tick; no Web or whole-file worker fallback."""
+    pending = next((_state_dir(b_root) / "canary").glob("*.json"), None)
+    if pending is None:
+        return None
+    from _bridge_util import tier0_snapshot_map
+    import fast_cli
+    import pool_router as pr
+
+    req = _read_json_dict(pending) or {}
+    meta = {k: req.get(k) for k in ("task_id", "trace_id", "attempt_id", "agy_session_id", "session_hash",
+                                    "lane", "role", "permission_scope", "read_range", "file_sha256")}
+
+    def failed(reason):
+        if meta["task_id"]:
+            with contextlib.suppress(OSError, RuntimeError):
+                fast_cli.canary_event(b_root, "worker_cli_canary_failed", **meta, reason=reason)
+        return reason
+
+    try:
+        if (not cfg.get("sidecar_enabled", True) or cfg.get("worker_cli_canary_enabled") is not True
+                or req["lane"] != cfg.get("worker_cli_canary_lane", "swarm-review")
+                or req["role"] not in fast_cli._CANARY_ROLES):
+            return failed("disabled")
+        fast_cli.canary_event(b_root, "worker_cli_canary_started", **meta)
+        # Permissions and bytes may have changed since enqueue. Re-authorize
+        # and summarize this exact, stable snapshot, never a second file open.
+        root, rel, sha, _, raw = fast_cli.canary_source(
+            cfg, req["worktree"], req["rel_path"], req["permission_scope"], include_bytes=True)
+        span = pr.digest_range(req["read_range"])
+        if not span or sha != req["file_sha256"]:
+            return failed("stale")
+        tags = dict(workspace_hash=pr.digest_workspace_hash(root), permission_scope=req["permission_scope"],
+                    read_range=span)
+        meta.update(tags, file_sha256=sha, file_hash=hashlib.sha256(str(root / rel).encode()).hexdigest()[:12])
+        key = pr.compute_digest_key({rel: sha})
+        hit = pr.read_file_digest(key, root=b_root, file_sha256=sha, **tags)
+        if hit and hit["meta"].get("rel_path") == rel and hit["meta"].get("read_range") == span:
+            meta["artifact_content_sha256"] = hit["meta"]["digest_sha256"]
+        else:
+            first = 1
+            if span != "full":
+                lines = raw.splitlines(keepends=True)
+                first, last = span["start_line"], span["end_line"]
+                if last > len(lines):
+                    return failed("stale")
+                raw = b"".join(lines[first - 1:last])
+            _, _, outline = tier0_snapshot_map(raw, rel, first_line=first)
+            meta["artifact_content_sha256"] = hashlib.sha256(outline.encode()).hexdigest()
+            receipt = pr.write_file_digest(key, outline, root=b_root, meta={
+                **meta, "rel_path": rel, "tier": "tier0_local", "source": "worker_cli_canary",
+            })
+            if receipt is None:
+                return failed("unavailable")
+        fast_cli.canary_event(b_root, "worker_cli_canary_completed", **meta)
+        return "ready"
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return failed("rejected")
+    finally:
+        with contextlib.suppress(OSError):
+            pending.unlink()
 
 
 def _is_pytest_unredirected_home() -> bool:
@@ -2014,53 +2106,6 @@ def _find_git_root_for_file(file_path: Path) -> Optional[Path]:
     return None
 
 
-def _compute_digest_key_v1(rel_path: str, want_sha: str) -> str:
-    pr = _try_mod("pool_router")
-    if pr is not None and hasattr(pr, "compute_digest_key"):
-        return pr.compute_digest_key({rel_path: want_sha}, schema_ver="v1")
-    payload = json.dumps(
-        {"schema_ver": "v1", "files": [[rel_path.strip(), want_sha.strip().lower()]]},
-        sort_keys=True,
-        ensure_ascii=True,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def _is_digest_cached_on_disk(b_root: Path, rel_path: str, file_sha: str) -> bool:
-    want_sha = file_sha.strip().lower()
-    base_rel = os.path.basename(rel_path)
-    for cand_rel in (rel_path, base_rel):
-        if not cand_rel:
-            continue
-        dkey = _compute_digest_key_v1(cand_rel, want_sha)
-        if is_digest_cached_on_disk(b_root, dkey, expected_sha_prefix=want_sha):
-            return True
-    sdir = b_root / "00_STATE" / "swarm_digests"
-    if not sdir.is_dir():
-        return False
-    idx_files: List[Tuple[float, Path]] = []
-    with contextlib.suppress(OSError), os.scandir(sdir) as it:
-        for ent in it:
-            if ent.name.endswith(".json") and not ent.name.startswith("."):
-                with contextlib.suppress(OSError):
-                    idx_files.append((ent.stat().st_mtime, Path(ent.path)))
-    for _, ip in sorted(idx_files, key=lambda item: item[0], reverse=True)[:16]:
-        data = _read_json_dict(ip)
-        if not data:
-            continue
-        fmap = data.get("files") if isinstance(data.get("files"), Mapping) else data
-        if isinstance(fmap, Mapping):
-            for ck in (rel_path, base_rel):
-                ent = fmap.get(ck)
-                if isinstance(ent, Mapping):
-                    rsha = str(ent.get("file_sha256") or ent.get("sha256") or "").strip().lower()
-                    dp = str(ent.get("digest_rel_path") or "").strip()
-                    if rsha == want_sha and dp and (b_root / dp).is_file():
-                        return True
-    return False
-
-
 def _digest_cooldown_active(dhist: Mapping[str, Any], norm_key: str, eff_now: float) -> bool:
     prev_d = dhist.get(norm_key)
     if not isinstance(prev_d, Mapping):
@@ -2162,7 +2207,9 @@ def _eval_digest_candidate(
                 return None
         elif (eff_now - first_at) < debounce_s and mtime_age < debounce_s:
             return None
-        if _is_digest_cached_on_disk(b_root, rel, fsha):
+        import pool_router
+        if pool_router.read_file_digest(pool_router.compute_digest_key({rel: fsha}), root=b_root,
+                                        file_sha256=fsha, workspace_hash=digest_workspace_hash(proj)):
             return None
         char_len = (
             len(raw_bytes.decode("utf-8", errors="replace"))
@@ -2260,7 +2307,8 @@ def _produce_dirty_file_digests(
                 "dirty_preread": True,
                 "prefer_local": prefer_local,
                 "local_only": False,
-                "dedupe_key": f"digest:{rel}:{fsha}",
+                "dedupe_key": f"digest:{proj}:{rel}:{fsha}",
+                "workspace_hash": digest_workspace_hash(proj),
                 "project": proj,
                 "rel_path": rel,
                 "full_path": real_p,
@@ -2333,7 +2381,8 @@ def _produce_hot_digests(
             {
                 "priority": 2,
                 "kind": "digest",
-                "dedupe_key": f"digest:{rel}:{fsha}",
+                "dedupe_key": f"digest:{proj}:{rel}:{fsha}",
+                "workspace_hash": digest_workspace_hash(proj),
                 "project": proj,
                 "rel_path": rel,
                 "full_path": real_p,
@@ -2370,6 +2419,11 @@ def _dispatch_sidecar_job(
     stale_rsn = _stale_digest_reason(item)
     if stale_rsn:
         return {"dispatched": False, "dropped": True, "reason": stale_rsn}
+    if item.get("kind") == "digest" and (item.get("read_range", "full") != "full"
+            or "permission_scope" in item or "tenant_scope" in item):
+        # Generic workers only support full-file reads. Scoped CLI requests
+        # must pass through the local, re-authorizing canary consumer.
+        return {"dispatched": False, "dropped": True, "reason": "requires_scoped_worker"}
     ap = _try_mod("autopilot")
     if ap is None or not hasattr(ap, "spawn_background_job"):
         return {"dispatched": False, "reason": "autopilot_unavailable"}
@@ -2621,6 +2675,7 @@ def _run_once_unlocked(
         eff_cfg["local_llm_model"] = gov["local_llm_model"]
 
     wake_wts, woke_from_signal = _consume_wake_signal(b_root, dry_run=dry_run)
+    canary = None if dry_run else _serve_canary_demand(b_root, eff_cfg)
     active_wts = _discover_active_worktrees(eff_now, extra_worktrees=wake_wts)
     p1_audits = _produce_worktree_audits(state, eff_now, bridge_root=b_root, dry_run=dry_run, worktrees=active_wts)
     offline_logs: List[str] = []
@@ -2633,11 +2688,23 @@ def _run_once_unlocked(
         offline_out=offline_logs,
     )
     dhist = state.setdefault("digest_history", {})
-    p15_digests = _produce_dirty_file_digests(b_root, eff_now, digest_history=dhist, worktrees=active_wts, dry_run=dry_run)
-    p2_digests = _produce_hot_digests(b_root, hot_reads_snap, eff_now, digest_history=dhist, dry_run=dry_run)
+    prefetch = eff_cfg.get("sidecar_idle_prefetch") is True
+    # A generic ping does not authorize a global dirty-file or hot-file scan.
+    demand = {os.path.realpath(w) for w in wake_wts if os.path.isabs(w)} if woke_from_signal else set()
+    wanted = active_wts if prefetch else [w for w in active_wts if os.path.realpath(w) in demand]
+    p15_digests = _produce_dirty_file_digests(
+        b_root, eff_now, digest_history=dhist, worktrees=wanted, dry_run=dry_run
+    ) if wanted else []
+    p2_digests = _produce_hot_digests(
+        b_root, hot_reads_snap, eff_now, digest_history=dhist, dry_run=dry_run
+    ) if prefetch else []
 
     active_jobs = state.get("active_jobs") if isinstance(state.get("active_jobs"), dict) else {}
-    queue = _merge_queue(state.get("queue") or (), [*p1_audits, *p1_logs, *p15_digests, *p2_digests], active_jobs, eff_now)
+    pending = state.get("queue") or ()
+    if not prefetch:
+        # Purge speculative jobs persisted by earlier releases, not P1 work.
+        pending = [it for it in pending if it.get("kind") != "digest"]
+    queue = _merge_queue(pending, [*p1_audits, *p1_logs, *p15_digests, *p2_digests], active_jobs, eff_now)
 
     skipped_reason: Optional[str] = None
     purged_queue: List[Dict[str, Any]] = []
@@ -2751,10 +2818,11 @@ def _run_once_unlocked(
                     "job_id": jid,
                     "kind": kind,
                     **_sidecar_identity(res, {}),
-                    "read_range": item.get("read_range") or "full",
+                    **{k: item[k] for k in ("permission_scope", "tenant_scope", "workspace_hash") if k in item},
+                    "read_range": item.get("read_range", "full"),
                     "source": res.get("source"),
                     "dedupe_key": item.get("dedupe_key"),
-                    "worktree": item.get("worktree", ""),
+                    "worktree": item.get("worktree") or item.get("project", ""),
                     "git_common_dir": item.get("git_common_dir", ""),
                     "diff_sha": item.get("diff_sha", ""),
                     "conv_id": item.get("conv_id", ""),
@@ -2879,6 +2947,7 @@ def _run_once_unlocked(
         "bridge_root": str(b_root),
         "state_path": str(state_path),
         "woke_from_signal": woke_from_signal,
+        "canary_demand": canary,
         "governor": gov,
         "harvested": harvested,
         "produced": {
@@ -3027,7 +3096,7 @@ def sidecar_start(
                     if stop_ev.wait(step_w):
                         break
                     rem_w -= step_w
-                    if wake_p.is_file():
+                    if wake_p.is_file() or any((sdir / "canary").glob("*.json")):
                         break
         finally:
             if is_main:

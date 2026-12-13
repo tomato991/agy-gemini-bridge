@@ -989,6 +989,12 @@ _WAVE11_GUARD_DEFAULTS: Dict[str, Any] = {
     "output_discipline_guard": True,
     "local_4b_triage_only": True,
     "wave10_holdout_pct": 0,
+    "sidecar_idle_prefetch": False,
+    "worker_cli_canary_enabled": False,
+    "worker_cli_canary_lane": "swarm-review",
+    "worker_cli_canary_workspace": "",
+    "worker_cli_canary_allowed_paths": [],
+    "worker_cli_canary_permission_scope": "",
     "sync_max_wait_s": 45.0,
 }
 
@@ -1002,7 +1008,8 @@ def _patch_guard_json_fields(*, mode: str, browser_policy: str, auto_warm_daemon
                 u.setdefault(k, True)
         if wave11_defaults or u.get("mode") == "hybrid":
             for wk, wv in _WAVE11_GUARD_DEFAULTS.items():
-                if wk not in u or (force and wk not in ("zero_step_read_guard", "wave10_holdout_pct")):
+                if wk not in u or (force and not wk.startswith("worker_cli_canary_")
+                                   and wk not in ("zero_step_read_guard", "wave10_holdout_pct", "sidecar_idle_prefetch")):
                     u[wk] = wv
     try:
         guard_ops._update_guard_config_json(_mut)
