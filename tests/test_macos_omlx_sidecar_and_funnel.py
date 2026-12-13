@@ -242,6 +242,23 @@ def test_sidecar_governor_recognizes_macos_ego_browser_and_dispatches_cleanly(
     assert gov_mac["web_allowed"] is True
     assert gov_mac["web_channel"] == "ego-browser"
 
+    # Also verify daemon cfg=None path where launchd AGY_BRIDGE_NO_LAUNCH=1 coerces browser_policy
+    monkeypatch.setenv("HOME", str(tmp_path))
+    gcfg_dir = tmp_path / ".config" / "agy-gemini-bridge"
+    gcfg_dir.mkdir(parents=True, exist_ok=True)
+    (gcfg_dir / "guard.json").write_text(
+        json.dumps({"mode": "advisory", "autopilot": True, "browser_policy": "existing-first", "local_llm_auto": False}),
+        encoding="utf-8",
+    )
+    daemon_cfg = swarm_sidecar._load_sidecar_config(None)
+    assert daemon_cfg["browser_policy"] == "existing-only"
+    assert swarm_sidecar._probe_ego_browser_for_sidecar(daemon_cfg)["reachable"] is True
+    (gcfg_dir / "guard.json").write_text(
+        json.dumps({"mode": "advisory", "autopilot": True, "browser_policy": "existing-only", "local_llm_auto": False}),
+        encoding="utf-8",
+    )
+    assert swarm_sidecar._probe_ego_browser_for_sidecar(swarm_sidecar._load_sidecar_config(None))["reachable"] is False
+
     gov_existing_only = swarm_sidecar.evaluate_governor(
         b_root,
         {**base_cfg, "browser_policy": "existing-only"},

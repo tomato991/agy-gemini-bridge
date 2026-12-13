@@ -209,6 +209,7 @@ def _load_sidecar_config(cfg: Optional[Mapping[str, Any]] = None) -> Dict[str, A
         return out
     raw = load_guard_config_file(gp)
     out = load_guard_config_normalized(gp, env=os.environ)
+    out["_raw_browser_policy"] = raw.get("browser_policy") if isinstance(raw, Mapping) else None
     if env_sc is not None:
         out["sidecar_enabled"] = env_sc
     elif "sidecar_enabled" in raw and raw["sidecar_enabled"] is not None:
@@ -452,8 +453,16 @@ def _probe_ego_browser_for_sidecar(eff_cfg: Mapping[str, Any]) -> Dict[str, Any]
     if pr is None or not hasattr(pr, "detect_host_capability_profile"):
         return {"reachable": False, "state": "pool_router_unavailable"}
     probe_env = {k: v for k, v in os.environ.items() if k != "AGY_BRIDGE_NO_LAUNCH"}
+    probe_cfg = dict(eff_cfg)
+    if (
+        "_raw_browser_policy" in probe_cfg
+        and str(probe_cfg.get("browser_policy") or "").strip().lower() == "existing-only"
+        and str(probe_cfg.get("_raw_browser_policy") or "").strip().lower() != "existing-only"
+        and _env_flag(os.environ, "AGY_BRIDGE_NO_LAUNCH") is True
+    ):
+        probe_cfg["browser_policy"] = probe_cfg.get("_raw_browser_policy") or "existing-first"
     try:
-        profile = pr.detect_host_capability_profile(cfg=dict(eff_cfg), env=probe_env, allow_live_probe=False)
+        profile = pr.detect_host_capability_profile(cfg=probe_cfg, env=probe_env, allow_live_probe=False)
     except Exception:
         return {"reachable": False, "state": "probe_error"}
     if str(profile.get("auto_channel") or "").strip().lower() == "ego-browser":
