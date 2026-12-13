@@ -107,13 +107,17 @@ def test_only_proven_archive_delivery_and_versioned_reads_are_credited(sandbox):
         "toolCall": {"id": "archive", "name": "read_file", "args": {"Path": str(target)}},
     }
     assert _hook("agy", "PreToolUse", req) == {"decision": "allow"}
-    for result in ({}, {"status": "failed", "output": "unavailable"}, {"isError": True, "output": "denied"}):
+    for result in (
+        {}, {"status": "failed", "output": "unavailable"}, {"isError": True, "output": "denied"},
+        {"stderr": "not permitted"}, {"message": "not delivered"}, {"output": "Permission denied"},
+        {"success": False, "text": "unavailable"}, {"status": "queued", "text": "waiting"},
+    ):
         assert _hook("agy", "PostToolUse", {**req, "toolResponse": result}) == {}
     assert not any(e["event"] == "bridge_result_consumed" for e in events())
-    for _ in range(2):
-        assert _hook("agy", "PostToolUse", {**req, "toolResponse": {"output": target.read_text()}}) == {}
-    delivered = [e for e in events() if e["event"] == "bridge_result_consumed"]
-    assert len(delivered) == 1
+    for result in ({"file": {"content": target.read_text()}}, {"output": target.read_text()}):
+        assert _hook("agy", "PostToolUse", {**req, "toolResponse": result}) == {}
+        delivered = [e for e in events() if e["event"] == "bridge_result_consumed"]
+        assert len(delivered) == 1
     for key, value in {**ids, "task_id": "t1", "read_range": "full", "source_kind": "archive_read"}.items():
         assert delivered[0][key] == value
     assert delivered[0]["artifact_content_sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()

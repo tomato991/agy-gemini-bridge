@@ -1474,8 +1474,11 @@ def _classify_bridge_command(cmd):
         found_start = found_start or sub in ("pack", "relay", "handoff")
     return "start" if found_start else ""
 
-def _gather_texts_dicts(payload):
+def _gather_texts_dicts(payload, *, read_content=False):
     texts, dicts = [], []
+    # Diagnostics and status messages are not delivered source, even on hosts
+    # that omit isError. Claude also nests successful text under file.content.
+    keys = ("output", "stdout", "text", "content") if read_content else ("output", "stdout", "stderr", "text", "message", "content")
     def _walk(v):
         if isinstance(v, str) and v:
             texts.append(v)
@@ -1483,10 +1486,12 @@ def _gather_texts_dicts(payload):
             for it in v:
                 _walk(it)
         elif isinstance(v, dict):
-            for k in ("output", "stdout", "stderr", "text", "message", "content"):
+            for k in keys:
                 if k in v:
                     _walk(v[k])
-    for k in ("output", "stdout", "stderr"):
+            if read_content and isinstance(v.get("file"), dict):
+                _walk(v["file"].get("content"))
+    for k in (("output", "stdout") if read_content else ("output", "stdout", "stderr")):
         _walk(payload.get(k))
     for rk in ("tool_response", "toolResponse", "result", "response"):
         if isinstance(resp := payload.get(rk), dict):
@@ -1547,14 +1552,15 @@ def _read_evidence(payload, args, reqs):
     # charge a multi-file batch to every file, or mistake an outline for source.
     if len(reqs) != 1 or reqs[0]["is_outline"] or not reqs[0].get("read_range"):
         return None
-    texts, responses = _gather_texts_dicts(payload)
-    if any(d.get("ok") is False or d.get("timed_out") is True or
-           _s(d.get("status")).lower() in ("denied", "failed", "error", "timeout", "timed_out", "cancelled", "canceled")
+    texts, responses = _gather_texts_dicts(payload, read_content=True)
+    if not any(t.strip() for t in texts) or any(
+            t.lstrip().lower().startswith(("permission denied", "access denied", "eacces:", "enoent:")) for t in texts):
+        return None
+    if any(d.get("ok") is False or d.get("success") is False or d.get("timed_out") is True or
+           _s(d.get("status")).lower() in ("denied", "failed", "error", "timeout", "timed_out", "cancelled", "canceled", "pending", "running", "queued")
            for d in [payload, *responses]):
         return None
     raw_bytes = sum(len(t.encode("utf-8", errors="ignore")) for t in texts)
-    if not raw_bytes:
-        return None
     req = reqs[0]
     path = req["norm_path"]
     fields = _read_identity(*responses, payload, payload.get("toolCall"), args)
