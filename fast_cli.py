@@ -16,7 +16,7 @@ _T, _N, _F = {"action": "store_true", "default": False}, {"default": None}, {"de
 _UDS_VERBS = frozenset(("ask", "digest", "jobs", "fanout", "swarm-brief"))
 _CMD_SPECS = {
     "presets": (("--json", _T),), "pools": (("--json", _T),), "status": (), "stats": (),
-    "usage": (("--days", {"type": int, "default": 14}), ("--hours", {"type": float, "default": None}), ("--window", _N), ("--today", _T), ("--since", _N), ("--until", _N), ("--show-cost", _T), ("--include-synthetic", _T), ("--include-uncollected", _T), ("--model", _N), ("--channel", _N), ("--task-type", _N), ("--json", _T)),
+    "usage": (("--days", {"type": int, "default": 14}), ("--hours", {"type": float, "default": None}), ("--window", _N), ("--today", _T), ("--since", _N), ("--until", _N), ("--show-cost", _T), ("--include-synthetic", _T), ("--include-uncollected", _T), ("--model", _N), ("--channel", _N), ("--task-type", _N), ("--source", {"choices": ("all", "app", "cli"), "default": "all"}), ("--brain-dir", _N), ("--json", _T)),
     "gc": (("--archive-days", {"type": float, "default": 7.0}), ("--compact-telemetry", _T), ("--dry-run", _T), ("--json", _T)),
     "upgrade": (("--dry-run", _T), ("--skip-pull", _T), ("--json", _T)),
     "patch-apply": (("patch_file", {}), ("--repo", {"default": "."}), ("--base", _N), ("--dry-run", _T), ("--json", _T)),
@@ -173,9 +173,11 @@ def _cmd_usage_or_pools(cmd, args):
     from _bridge_util import load_guard_config_file, resolve_bridge_root
     root = resolve_bridge_root(args.bridge_root)
     if cmd == "usage":
+        from pathlib import Path
         ur = importlib.import_module("usage_report")
         days, hours = _parse_usage_window(args.days, args.hours, args.window)
-        rep = ur.build_usage_report(root, days=days, today_only=bool(args.today), since_iso=args.since, until_iso=args.until, hours=hours, include_synthetic=bool(args.include_synthetic), model_filter=args.model, channel_filter=args.channel, task_type_filter=args.task_type, include_uncollected=bool(args.include_uncollected))
+        bdir = Path(args.brain_dir).expanduser() if getattr(args, "brain_dir", None) else None
+        rep = ur.build_usage_report(root, days=days, today_only=bool(args.today), since_iso=args.since, until_iso=args.until, hours=hours, include_synthetic=bool(args.include_synthetic), model_filter=args.model, channel_filter=args.channel, task_type_filter=args.task_type, include_uncollected=bool(args.include_uncollected), brain_dir=bdir, agy_source=str(getattr(args, "source", "all") or "all"))
         return rep if args.json else ur.render_usage_terminal(rep, show_cost=bool(args.show_cost))
     pr, cfg = importlib.import_module("pool_router"), load_guard_config_file()
     llm_url, fallbacks, key_env, ttl = str(cfg.get("local_llm_url") or pr.DEFAULT_LOCAL_LLM_URL), (cfg.get("local_llm_fallback_urls") or []), (str(cfg.get("local_llm_api_key_env") or "").strip() or None), float(cfg.get("local_llm_health_ttl_s") or 30.0)
