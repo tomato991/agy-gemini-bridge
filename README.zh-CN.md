@@ -11,9 +11,9 @@
 
 **一行命令，自动大幅削减 AI 编程 Agent 的冗余上下文膨胀与缓存浪费 —— 零 API Key、零第三方依赖、零配置文件手改。**
 
-写代码时真正把额度烧干的，从来不是你敲的那几句指令，而是 Agent 动不动整本吞进来的几百行大文件、几十 KB 的编译/测试废话日志、全库探索和盲审。`agy-gemini-bridge` 在 **9 大主流 Coding Agent** 中无感拦截这些上下文黑洞（相比裸用原生 Agent：大文件载荷直降 **`-97%`**、长日志直降 **`-90%`**、主模型新输入与缓存读取大幅缩水）—— 完整覆盖 **Google AI Ultra 30 天免费额度 Pilot 的全部 7 款官方工具**（**OpenCode、Pi、omp、Amp、Hermes、OpenClaw、Vercel fx**）以及 **Antigravity (AGY)** 与 **Claude Code** —— 自动把重上下文分析分流到你浏览器里现成的 **Web Gemini**（复用现有登录态，不烧主额度）或本地开源小模型（`127.0.0.1:11435`，零云端 Token），只把高密度摘要与行号锚点还给主模型。
+写代码时真正把额度烧干的，从来不是你敲的那几句指令，而是 Agent 动不动整本吞进来的大文件探索、几十 KB 的编译/测试废话日志、全库扫描和盲审。`agy-gemini-bridge` 覆盖 **9 大主流 Coding Agent** —— 完整支持 **Google AI Ultra 30 天免费额度 Pilot 的全部 7 款官方工具**（**OpenCode、Pi、omp、Amp、Hermes、OpenClaw、Vercel fx**）以及 **Antigravity (AGY)** 与 **Claude Code** —— 默认保留原生文件读取结果不破坏编辑上下文，同时原地压缩冗长构建/测试日志、提供 `<2ms` 隔离作用域 Sidecar 摘要缓存，并将重上下文探索与盲审自动分流至你浏览器里现成的 **Web Gemini** 或本地开源小模型（Linux `127.0.0.1:11435` 或 macOS 自动发现的回环 `oMLX :9999`，零云端 Token）。
 
-[60 秒一键安装](#60-秒一键部署与激活) · [不用 vs 用之后的真实差距](#不用-vs-启用-agy-gemini-bridge-的真实差距本地实测样例) · [9 大宿主兼容矩阵](#支持全部-9-大-ai-编程宿主含-google-ai-ultra-全部-7-个官方-pilot-工具) · [三大核心黑科技](#核心工作原理为什么能省这么多) · [隐私安全与 FAQ](#隐私安全与常见问题-faq) · [架构深入文档](docs/ARCHITECTURE_DEEP_DIVE.md)
+[60 秒一键安装](#60-秒一键部署与激活) · [实测基准与遥测](#实测基准与真实遥测) · [9 大宿主兼容矩阵](#支持全部-9-大-ai-编程宿主含-google-ai-ultra-全部-7-个官方-pilot-工具) · [三大核心黑科技](#核心工作原理为什么能省这么多) · [隐私安全与 FAQ](#隐私安全与常见问题-faq) · [架构深入文档](docs/ARCHITECTURE_DEEP_DIVE.md)
 
 ---
 
@@ -22,7 +22,7 @@
 **环境要求**：Python `3.8+`（核心 100% 纯标准库，零 `pip` / `npm` 依赖）、`git`，支持 Linux / macOS / Windows（及 WSL2）；Chrome `147+` 可选（即使暂不开浏览器，零步原地日志压缩与本地 AST 导航也即装即生效）。
 
 ```bash
-# Linux / macOS / WSL2 —— 自动探测并无感接通本机所有已装 Agent + 默认开启后台 Sidecar 预热常驻
+# Linux / macOS / WSL2 —— 自动探测并无感接通本机所有已装 Agent + 默认开启后台 Sidecar 常驻
 curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.sh | bash
 
 # 常用可选参数：先干跑预览 / 强行预接全部 7 个 Google AI Ultra Pilot 工具 / 关闭默认后台常驻
@@ -39,7 +39,7 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
 ### 3 步立刻上手
 
 1. **各宿主无感激活**：
-   - **OpenCode V2**：零修改 `opencode.json`，热重载即时生效（已开窗口敲 `/reload`），直接多出原生 `agy_bridge_offload` / `agy_bridge_status` 工具、`<2ms` Sidecar 预热摘要秒命中与大日志原地压缩。
+   - **OpenCode V2**：零修改 `opencode.json`，热重载即时生效（已开窗口敲 `/reload`），直接多出原生 `agy_bridge_offload` / `agy_bridge_status` 工具、`<2ms` Sidecar 摘要命中与大日志原地压缩。
    - **Pi / omp**：敲 `/reload` 或新开会话，零依赖原生扩展自动接管 `before_agent_start`、`tool_result` 并注册 `agy_bridge_offload` / `agy_bridge_status`。
    - **AGY / Claude Code / Amp / Hermes / OpenClaw / fx**：新开一个会话即可自动生效。
 2. **3 秒连通免费 Web Gemini（一次性）**：
@@ -55,21 +55,17 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
 
 ---
 
-## 不用 vs 启用 `agy-gemini-bridge` 的真实差距（本地实测样例）
+## 实测基准与真实遥测
 
-实际降幅会随仓库大小、单文件长度、模型组合与会话时长波动。下面直接对比 **「不用本工具（原生裸奔 Agent）」** 与 **「启用 `agy-gemini-bridge` (`v3.2.0`)」** 在同一台多仓库研发机上的真实差距（实测样本：连续 `11h` 真实夜间研发 / `1,869` 步 AGY 请求 + 同步 OpenCode V2 会话，零合成测试事件、全程零宕机；裸奔缓存暴雷基线取自 `76` 份真实未加防会话）。任何用户均可在本机通过 `agy-bridge usage --days 7 --show-cost` 跑出自己的真实对照账单。
+实际省幅会随仓库体量、单文件长度、模型组合与交互节奏波动。下表汇总两组最新本地观测样本（非因果 A/B 对照；同主机 `>=3` 个活跃工作日 / `>=300` 任务的配对实测仍在进行中）。任何用户均可在本机通过 `agy-bridge usage --days 7 --show-cost` 跑出自己的真实账单。
 
-| 对比维度 | 不用 Bridge（原生裸奔 Agent） | 启用 `agy-gemini-bridge` (`v3.2.0`) | **相对不用时的差距 / 省幅** |
-| :--- | :---: | :---: | :---: |
-| **主模型新输入计费量 (`U`)** | `100%`（样例等价 `22.94M` 原文） | `73.4%`（实耗 `16.83M`，`6.11M` 分流卸出） | **直降 `-26.6%` 至 `-30.0%`**（剔除自然 TTL `-35.8%`） |
-| **每轮滚雪球缓存读取量 (`C`)** | `100%`（样例等价 `455.23M` 未压缩上下文） | `57.6%`（实耗 `262.11M`，免除 `193.12M`） | **直降 `-42.4%` 至 `-43.9%`** |
-| **大文件读取载荷 (`>250L` / `>16 KiB`)** | `1.0x` 整本原文直接灌入 | 精炼摘要 + AST 行号（`34.3x` 压缩） | **载荷直降 `-97.1%`**（命中 Sidecar `<2ms`） |
-| **测试/构建废话日志与读档 (OpenCode V2)** | `1.0x` 原文直吞（样例 `68` 次共 `1.85 MiB`） | 压缩至 `0.18 MiB`（日志 `10.4x` / Sidecar `18.8x`） | **载荷直降 `-90.3%`**（单夜无感净省 `1.67 MiB`） |
-| **中途切换思考档位导致缓存暴雷** | `43.2%` 暴雷（`med -> xhigh` 高达 `76.7%`） | `0.0%`（`model_switch_guard` 锁防） | **直接清零（`-43 ~ -77 pp`）** |
-| **活跃对话缓存稳定性 (`0–30s` 间隔)** | `1.89%` miss（有效利用率 `77.4%`） | `0.16%` miss（有效利用率 `84.1% – 88.5%`） | **活跃 miss 暴降 `~12 倍`**（利用率 `+6.7 ~ +11.1 pp`） |
-| **重度探索 / 盲审的额度消耗来源** | `100%` 燃烧付费主模型 / Ultra 额度 | 分流至免费 Web Gemini / 本地 `:11435`（卸出 `8.22M`） | **Autopilot 成功率 `95.9%`**（`0` 笔未闭合异常） |
+| 汇总维度 | `v3.2.0` 历史本地对照样例 (`11.0h`) | Wave 15 后最新观测样本 (`6.88h`, `c841da5`) |
+| :--- | :--- | :--- |
+| **样本范围与口径** | `1,869` 步 AGY（`90` 会话）+ `68` 次 OpenCode V2 拦截；`167` 任务 | `3,130` 步 AGY（`2,941` Desktop App + `189` CLI，`44` 会话）；`269` 任务（`ego-browser` + AST + 回环 `oMLX`） |
+| **全口径上下文节省** | 新输入 **`-26.6%`**（剔除自然 TTL `-35.8%`）；缓存读 **`-42.4%`**（免除 `193.12M`）；OpenCode 噪日志 `-90.3%` | 新输入 **`-26.17%`**（卸出 `8.74M` / 实耗 `24.66M`；剔除 TTL `-30.43%`）；缓存读 **`-34.99%`**（免除 `+395.68M`） |
+| **延迟、缓存与稳定性** | 切思考档位缓存暴雷 `0.0%`；活跃间隔 miss `0.16%`；Autopilot `95.9%` 完成（`0` 未闭合） | `p50 15.76s` / `p95 24.83s`；Sidecar 命中 **`87.94%`**（`175/199`）；`U_bridge 68.75%`；有效利用率 `89.7%`（近 `100/100` 完成） |
 
-> **本组本地实测样本统计摘要**：连续运行时长 `11.0h` · `1,869` 步 AGY 请求（`90` 个会话）+ `68` 次 OpenCode V2 无感拦截（`62` 次原地压缩 + `6` 次 `<2ms` 跨宿主 Sidecar 摘要秒命中）· `167` 笔完成卸載任务（Autopilot `162/169` 成功，`0` 笔未闭合）· 硬拦截 `shell` 绕过率 `0.0%`（`0/9`）· 零步摘要复读率 `0.0%`（`0/3`）。
+> 完整原始分子分母、异机升级前 `72h` Linux 参考数据、样本排除规则与可复现命令，请见 **[docs/benchmarks/README.md](docs/benchmarks/README.md)**。
 
 ---
 
@@ -84,7 +80,7 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
 | **Hermes Agent** | 支持 | `~/.hermes/config.yaml`（带标记块保留原注释 + `.bak`）+ Skill | 幂等写入 `mcp_servers` + Skill |
 | **OpenClaw** | 支持 | `~/.openclaw/skills/agy-gemini-bridge` + `~/.agents/skills/` | 自动发现分流 Skill + CLI |
 | **Vercel fx** | 支持 | `~/.fx/skills/agy-gemini-bridge` + `~/.agents/skills/` | 自动发现分流 Skill + CLI |
-| **Antigravity (AGY)** | 核心 | `~/.gemini/config/plugins/agy-gemini-bridge` + `~/.agents/skills/` | 完整 5 生命周期钩子、零步 `PostToolUse` AST/摘要覆写、零重启 Hot-MCP |
+| **Antigravity (AGY)** | 核心 | `~/.gemini/config/plugins/agy-gemini-bridge` + `~/.agents/skills/` | 完整 5 生命周期钩子、默认保留原生读档的温和分流提示、大日志原地压缩、Desktop App + CLI 统一用量监控、零重启 Hot-MCP |
 | **Claude Code** | 核心 | `~/.claude/settings.json`（4 生命周期钩子，带 `.bak`） | 读写预算守卫、大日志压缩与自动分流提示 |
 
 ---
@@ -93,15 +89,15 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
 
 ![Why agy-gemini-bridge v3.2.0](assets/why_agy_bridge_advantages.svg)
 
-1. **零步原地压缩 + 跨宿主 `<2ms` 共享 Sidecar 摘要缓存**：
-   - 不靠烦人的报错硬拦截打断 Agent 思路，而是在工具返回结果瞬间原地净化：超过 `8 KiB` 的测试/构建废话日志原地提炼为「开头 + `FAILED/Traceback` 诊断块 + 结尾」（原始全文安全落盘 `~/.cache/agy-guard/`），合法 JSON 与 `diff --git` 补丁原样放行绝不破坏。
-   - **AGY、OpenCode V2、Pi、omp 共享同一套 SHA-256 预热摘要缓存（`04_SNAPSHOTS/digests/by_sha/`）** —— 后台刚预热过的大文件，在任意一个宿主里打开都能在 **`<2ms`** 内直接秒出 Web Gemini 深度摘要 + AST 精确行号，不花一分钱云端 Token。
+1. **无损读档温和提示 + 原地日志压缩 + 四元组隔离 `<2ms` Sidecar 缓存**：
+   - 默认不覆写、不硬拦截主模型对源码文件的原生读取（超大读档仅给温和卸载提示，保障编辑上下文精确无损），同时在工具返回瞬间原地压缩超过 `8 KiB` 的测试/构建废话日志为「开头 + `FAILED/Traceback` 诊断块 + 结尾」（原始全文安全落盘 `~/.cache/agy-guard/`），合法 JSON 与 `diff --git` 补丁原样放行绝不破坏。
+   - **AGY、OpenCode V2、Pi、omp 共享四元组作用域隔离的 Sidecar 摘要缓存**（`workspace_hash`、`permission_scope`、`file_sha256`、`read_range`，位于 `bridge_work/04_SNAPSHOTS/digests/`）—— 在不串库、不串范围的前提下 **`<2ms`** 秒出 Web Gemini 摘要 + AST 行号。
 2. **后台常驻副驾驶（Swarm Sidecar：Linux `systemd` / macOS `launchd`）**：
-   - 趁你平时写代码、浏览器标签空闲时静默干三件事：提前把高频大文件喂给免费 Web Gemini 生成预热摘要、自动对活跃 Git Worktree 增量 Diff 做盲审预警、以及离线零 LLM 压缩失败日志。
-   - 安装时默认开启并打印清晰提示；随时一行命令停用或用 `agy-bridge guard mode off` 让全部宿主即时静默（无需重启任何软件）。
-3. **纯标准库多池路由、零重启 Hot-MCP 与 Worktree 协作**：
-   - 重规划/盲审走 Web Gemini `4 Neon / XHigh`，常规摘要与日常分析走 `4 Hydrogen / High`，短文本分流走可选本地小模型 `:11435`（零云端 Token），并严格控制前台同步等待 `<= 45s`，死死避开 `45–60s` 提示词缓存过期悬崖。
-   - 内置**零重启 Hot-MCP**（`agy-bridge upgrade` 平滑热切代码不掉线）、**`AGY_PATCH_V1` 双端补丁工厂**以及纯标准库 SQLite WAL **`collab` 多 Worktree 协作看板**（MIT 致谢 `mingzi206-gh/GemBridge`）。
+   - 安装时默认开启自启（可加 `--no-autostart` 跳过），聚焦三类高价值后台任务：活跃 Git Worktree 增量 Diff 盲审预警、活跃脏文件摘要刷新、以及离线零 LLM 压缩失败日志（`log_compactor.py`）。空闲 Chrome 标签预热（`sidecar_idle_prefetch`）默认**关闭（`false`）**，不抢占前台浏览器标签。
+   - 受 `guard.json` 实时热控制；随时一句 `agy-bridge guard mode off` 即可让全部宿主即时静默（无需重启任何软件）。
+3. **纯标准库多池路由、零重启 Hot-MCP、统一用量监控与 Worktree 协作**：
+   - 重规划/盲审走 Web Gemini `4 Neon / XHigh`，常规摘要与日常分析走 `4 Hydrogen / High`，短文本分流走可选本地小模型（Linux `:11435` 或 macOS 自动发现的回环 `oMLX :9999`，支持按端点隔离健康缓存与 macOS `ego-browser` 通道），并设置 `<= 45s` 前台同步延迟预算以尽量避开 `45–60s` 提示词缓存过期悬崖（自然停顿导致的 TTL 过期仍按实记账）。
+   - `agy-bridge usage` 统一纳入 **Antigravity Desktop App + CLI** 消耗统计，并内置**零重启 Hot-MCP**（`agy-bridge upgrade` 平滑热切代码不掉线）、**`AGY_PATCH_V1` 双端补丁工厂**以及纯标准库 SQLite WAL **`collab` 多 Worktree 协作看板**（MIT 致谢 `mingzi206-gh/GemBridge`）。
 
 ![System Architecture](assets/architecture.svg)
 
@@ -114,7 +110,7 @@ agy-bridge doctor                         # 只读体检：检查全部 9 宿主
 agy-bridge run "审计鉴权模块隐患" --project . --files src/auth.py src/jwt.py
 agy-bridge run "盲审我这次改动" --diff --preset wish-audit
 agy-bridge usage --days 7 --show-cost     # 查看真实省流率、Wave10 CPT 账本与多宿主省流战报
-agy-bridge sidecar status                 # 查看后台预热副驾驶运行状态与限流保护器
+agy-bridge sidecar status                 # 查看后台 Sidecar 运行状态与限流保护器
 agy-bridge guard mode hybrid|advisory|off # 实时切换守卫模式（AGY/OpenCode/Pi/omp 同步生效）
 agy-bridge upgrade                        # 零重启热更新（拉代码 + 预检 + Hot-MCP 平滑切换）
 agy-bridge collab list                    # 查看多并行 Git Worktree 协作看板
@@ -126,10 +122,10 @@ agy-bridge collab list                    # 查看多并行 Git Worktree 协作�
 
 - **会上传我的私密代码或密钥吗？**
   - `sanitizer.py` 在任何内容离开本机前自动剔除 `.env`、私钥、JWT/OAuth/API Key、代理凭据和个人路径。
-  - 在任何敏感私有仓库根目录放一个 `.agy-bridge-policy.toml`（写入 `airgap = true`）即可硬禁止任何外部上传，同时保留本地 `:11435` 模型与零步原地压缩。
+  - 在任何敏感私有仓库根目录放一个 `.agy-bridge-policy.toml`（写入 `airgap = true`）即可硬禁止任何外部上传，同时保留本地模型（`:11435` / macOS 回环 `oMLX :9999`）与原地日志压缩。
   - 全程 **100% 本地运行、零遥测上报、零第三方依赖**。详见 [SECURITY.md](SECURITY.md)。
 - **我没装 Antigravity (AGY)，只用 OpenCode / Pi / Claude Code 能用吗？**
-  - 完全可以！安装器自动跳过未安装的宿主，零步原地压缩、跨宿主 Sidecar 预热、以及 OpenCode/Pi 原生 `agy_bridge_offload` 工具全部独立可用。
+  - 完全可以！安装器自动跳过未安装的宿主，原地日志压缩、跨宿主 Sidecar 摘要缓存、以及 OpenCode/Pi 原生 `agy_bridge_offload` 工具全部独立可用。
 - **不想开后台常驻怎么关？**
   - 安装时加 `--no-autostart`；装完后随时可停用：
     - Linux：`systemctl --user disable --now agy-bridge-sidecar.service agy-bridge-telemetry.timer`
@@ -141,7 +137,7 @@ agy-bridge collab list                    # 查看多并行 Git Worktree 协作�
 
 ## 文档索引与致谢
 
-- [English README](README.md) · [一键部署与回滚指南](docs/ONE_CLICK_DEPLOY.md) · [架构深潜与完整 CLI/配置手册](docs/ARCHITECTURE_DEEP_DIVE.md)
+- [English README](README.md) · [基准测试与真实遥测台账](docs/benchmarks/README.md) · [一键部署与回滚指南](docs/ONE_CLICK_DEPLOY.md) · [架构深潜与完整 CLI/配置手册](docs/ARCHITECTURE_DEEP_DIVE.md)
 - [Wave 10/11 红蓝对抗实证研究](docs/WAVE10_RED_BLUE_UPGRADE_PLAN.md) · [Web Gemini 实战手册](WEB_GEMINI_SETUP_AND_PLAYBOOK.md)
 - [Pi / omp 扩展文档](plugins/pi-agy-bridge/README.md) · [OpenCode V2 插件文档](plugins/opencode-agy-bridge/README.md)
 - [更新日志 CHANGELOG](CHANGELOG.md) · [安全与隐私白皮书 SECURITY.md](SECURITY.md) · [贡献指南 CONTRIBUTING.md](CONTRIBUTING.md)

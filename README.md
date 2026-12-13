@@ -11,9 +11,9 @@
 
 **Automatically slash redundant AI coding-agent context bloat & cache waste — zero API keys, zero third-party dependencies, zero config edits.**
 
-`agy-gemini-bridge` silently intercepts oversized file reads (`-97%` payload via `34x` offload compression), noisy build/test logs (`-90%` via `10x` in-place compaction), repo-wide exploration, and blind code audits across **9 coding agents** — including **all 7 Google AI Ultra 30-day pilot agents** (**OpenCode**, **Pi**, **omp**, **Amp**, **Hermes**, **OpenClaw**, **Vercel fx**) plus **Antigravity (AGY)** and **Claude Code** — and routes heavy context work to your existing **Web Gemini** browser session or an optional local OpenAI-compatible LLM (`127.0.0.1:11435`, zero cloud tokens).
+`agy-gemini-bridge` cuts redundant AI coding-agent context bloat across **9 coding agents** — including **all 7 Google AI Ultra 30-day pilot agents** (**OpenCode**, **Pi**, **omp**, **Amp**, **Hermes**, **OpenClaw**, **Vercel fx**) plus **Antigravity (AGY)** and **Claude Code** — preserving native file-read output by default while compacting noisy build/test logs in-place, serving `<2ms` scoped Sidecar digests, and routing heavy exploration and blind code audits to your existing **Web Gemini** browser session or an optional local OpenAI-compatible LLM (`127.0.0.1:11435` on Linux or auto-discovered loopback `oMLX :9999` on macOS, zero cloud tokens).
 
-[60-Second Install](#60-second-one-line-install) · [Without vs With Bridge](#without-vs-with-agy-gemini-bridge-sample-local-benchmark) · [9 Supported Agents](#supported-coding-agents-all-7-google-ai-ultra-pilot-hosts--agy--claude) · [How It Works](#how-it-works) · [Security & Privacy](#security--privacy) · [Deep Dive](docs/ARCHITECTURE_DEEP_DIVE.md)
+[60-Second Install](#60-second-one-line-install) · [Benchmarks & Telemetry](#benchmarks--empirical-telemetry) · [9 Supported Agents](#supported-coding-agents-all-7-google-ai-ultra-pilot-hosts--agy--claude) · [How It Works](#how-it-works) · [Security & Privacy](#security--privacy) · [Deep Dive](docs/ARCHITECTURE_DEEP_DIVE.md)
 
 ---
 
@@ -54,21 +54,17 @@ Installed another coding agent later? Run `agy-bridge setup --hosts auto`. Want 
 
 ---
 
-## Without vs With `agy-gemini-bridge` (Sample Local Benchmark)
+## Benchmarks & Empirical Telemetry
 
-Actual reductions vary by repository size, file lengths, model mix, and session length. Below is a concrete **Without Bridge (stock coding agent)** vs **With `agy-gemini-bridge` (`v3.2.0`)** comparison from one continuous local multi-repo coding run (`11h`, `1,869` AGY planner steps + concurrent OpenCode V2 session, zero synthetic events, zero downtime; pre-guard baseline from `76` live transcripts). Measure your own workload anytime via `agy-bridge usage --days 7 --show-cost`.
+Actual savings vary by repository size, file lengths, model mix, and session cadence. The table below summarizes our latest observational runs (not causal A/B tests; a same-host paired `>=3` active workdays / `>=300` tasks evaluation is pending). Measure your own workload anytime with `agy-bridge usage --days 7 --show-cost`.
 
-| Dimension | Without Bridge (Stock Agent) | With `agy-gemini-bridge` (`v3.2.0`) | Gap / Reduction vs Stock |
-| :--- | :---: | :---: | :---: |
-| **Fresh Input Tokens Billed to Main Agent (`U`)** | `100%` (`22.94M` raw equiv.) | `73.4%` (`16.83M` actual; `6.11M` offloaded) | **`-26.6%` to `-30.0%`** (`-35.8%` ex-idle TTL) |
-| **Cache Read Volume Carried Per Turn (`C`)** | `100%` (`455.23M` uncompacted equiv.) | `57.6%` (`262.11M` actual; `193.12M` avoided) | **`-42.4%` to `-43.9%`** fewer cache reads |
-| **Large File Read Payload (`>250L` / `>16 KiB`)** | `1.0x` raw file dumped in full | Condensed digest + AST line ranges (`34.3x`) | **`-97.1%` payload** (`<2ms` on Sidecar cache hit) |
-| **Noisy Shell/Test Logs & Reads (OpenCode V2)** | `1.0x` raw (`1.85 MiB` across `68` calls) | `0.18 MiB` (`10.4x` logs / `18.8x` Sidecar hits) | **`-90.3%` payload** (`1.67 MiB` saved silently) |
-| **Mid-Session Thinking-Switch Cache Busts** | `43.2%` miss (`76.7%` `med -> xhigh`) | `0.0%` (`model_switch_guard` active) | **Eliminated (`-43 to -77 pp`)** |
-| **Active-Turn Cache Stability (`0–30s` gap)** | `1.89%` miss (`eff_util = 77.4%`) | `0.16%` miss (`eff_util = 84.1% – 88.5%`) | **`~12x` fewer active misses** (`+6.7 to +11.1 pp` util) |
-| **Heavy Exploration / Audit Quota Source** | `100%` burns paid main-agent quota | Offloaded to free Web Gemini / `:11435` (`8.22M` raw) | **`95.9%` autopilot reliability** (`0` unclosed tasks) |
+| Summary Dimension | `v3.2.0` Local Reference (`11.0h`) | Post-Wave-15 Observational Soak (`6.88h`, `c841da5`) |
+| :--- | :--- | :--- |
+| **Sample Scope & Methodology** | `1,869` AGY steps (`90` sessions) + `68` OpenCode V2 interceptions; `167` tasks | `3,130` AGY steps (`2,941` App + `189` CLI, `44` sessions); `269` tasks (`ego-browser` + AST + loopback `oMLX`) |
+| **Realized Context Savings (Full-Scope)** | **`-26.6%`** fresh input (`-35.8%` ex-TTL); **`-42.4%`** cache reads (`193.12M` avoided); `-90.3%` noisy OpenCode logs | **`-26.17%`** fresh input (`8.74M` offloaded / `24.66M` billed; `-30.43%` ex-TTL); **`-34.99%`** cache reads (`+395.68M` avoided) |
+| **Latency, Cache & Reliability** | `0.0%` thinking-switch bust (`model_switch_guard`); `0.16%` active miss; `95.9%` autopilot done (`0` unclosed) | `p50 15.76s` / `p95 24.83s`; `sidecar_hit 87.94%` (`175/199`); `U_bridge 68.75%`; `eff_util 89.7%` (`100/100` recent jobs done) |
 
-> **Sample Run Statistics**: `11.0h` wall-clock · `1,869` AGY steps (`90` sessions) + `68` OpenCode V2 interceptions (`62` in-place compactions + `6` `<2ms` cross-host Sidecar digest hits) · `167` completed offload tasks (`162/169` Autopilot done, `0` unclosed) · `0.0%` hard-deny shell bypass (`0/9`) · `0.0%` zero-step reread rate (`0/3`).
+> Full raw numerators/denominators, separate-host pre-Wave-15 `72h` Linux reference, exclusion rules, and reproducible CLI commands live in **[docs/benchmarks/README.md](docs/benchmarks/README.md)**.
 
 ---
 
@@ -83,7 +79,7 @@ Actual reductions vary by repository size, file lengths, model mix, and session 
 | **Hermes Agent** | Yes | `~/.hermes/config.yaml` (`mcp_servers`) + `~/.hermes/skills/` | Comment-preserving YAML MCP block (`.bak` preserved) + native Skill |
 | **OpenClaw** | Yes | `~/.openclaw/skills/agy-gemini-bridge` + `~/.agents/skills/` | Auto-discovered offload skill + CLI |
 | **Vercel fx** | Yes | `~/.fx/skills/agy-gemini-bridge` + `~/.agents/skills/` | Auto-discovered offload skill + CLI |
-| **Antigravity (AGY)** | Core | `~/.gemini/config/plugins/agy-gemini-bridge` + `~/.agents/skills/` | Full 5 lifecycle hooks, Zero-Step `PostToolUse` AST/digest overlays, Zero-Restart Hot-MCP |
+| **Antigravity (AGY)** | Core | `~/.gemini/config/plugins/agy-gemini-bridge` + `~/.agents/skills/` | Full 5 lifecycle hooks, non-destructive large-read nudges, in-place noisy log compaction, unified Desktop App + CLI usage tracking, Zero-Restart Hot-MCP |
 | **Claude Code** | Core | `~/.claude/settings.json` (4 lifecycle hooks, `.bak` preserved) | Pre/Post tool read-budget guard, log compaction & offload nudges |
 
 ---
@@ -92,15 +88,15 @@ Actual reductions vary by repository size, file lengths, model mix, and session 
 
 ![Why agy-gemini-bridge v3.2.0](assets/why_agy_bridge_advantages.svg)
 
-1. **Zero-Step In-Place Compaction & Cross-Host `<2ms` Sidecar Cache**:
-   - Instead of interrupting your agent with annoying hard errors, `agy-gemini-bridge` intercepts bloated tool outputs in-place: noisy `bash`/`shell` logs (`>8 KiB`) are compacted to `head + failure diagnostics + tail` (full raw output spilled safely to `~/.cache/agy-guard/`), while valid JSON and `diff --git` patches always pass untouched.
-   - When reading large files, **AGY, OpenCode V2, Pi, and omp** all share the same SHA-256 pre-warmed digest cache (`bridge_work/04_SNAPSHOTS/digests/by_sha/`) — hitting rich Web Gemini summaries + AST symbol line ranges in **`<2ms`** with zero extra tokens.
+1. **Non-Destructive Read Nudges, In-Place Log Compaction & Scoped `<2ms` Sidecar Cache**:
+   - By default, `agy-gemini-bridge` preserves native file-read output intact (emitting advisory offload nudges on oversized reads instead of hard denials or silent file-read overwrites) while compacting noisy `bash`/`shell` logs (`>8 KiB`) in-place to `head + failure diagnostics + tail` (raw output spilled safely to `~/.cache/agy-guard/`; valid JSON and `diff --git` patches always pass untouched).
+   - **AGY, OpenCode V2, Pi, and omp** share a **4-tuple scoped Sidecar digest cache** (`workspace_hash`, `permission_scope`, `file_sha256`, `read_range`) under `bridge_work/04_SNAPSHOTS/digests/` — serving Web Gemini summaries + AST line ranges in **`<2ms`** with workspace and range isolation.
 2. **Continuous Out-of-Band Swarm Sidecar (`systemd` on Linux / `launchd` on macOS)**:
-   - Runs quietly in the background (ON by default; opt out via `--no-autostart`) while you code: pre-warms hot large-file digests on idle Chrome tabs, runs blind diff audits on active git worktrees, and compresses failed command logs offline (`log_compactor.py`, zero LLM calls).
-   - Controlled live by `guard.json` — turning `agy-bridge guard mode off` pauses hooks across AGY, OpenCode, Pi, and omp immediately without restarting any app.
-3. **Pure-Stdlib Multi-Pool Router, Hot-MCP & Worktree Collaboration**:
-   - Routes heavy architecture planning / blind audits to **Web Gemini (`4 Neon / XHigh`)**, fast digests & everyday queries to **Web Gemini (`4 Hydrogen / High`)**, and short triage/log-compress tasks to an optional **local OpenAI-compatible LLM (`:11435`, zero cloud tokens)** — with automatic failover and `<=45s` foreground sync caps so your main agent never crosses the `45-60s` prompt-cache eviction cliff.
-   - Includes **Zero-Restart Hot-MCP** (`mcp_shim.py` -> per-epoch UDS `mcp_worker.py` upgraded live via `agy-bridge upgrade`), **Dual-End `AGY_PATCH_V1` Patch Factory**, and **SQLite WAL `collab` worktree board** (with MIT attribution to `mingzi206-gh/GemBridge`).
+   - Autostart is ON by default (opt out via `--no-autostart`) and focuses on active git worktree blind diff audits, active dirty-file digests, and offline zero-LLM failed-log compaction (`log_compactor.py`). Idle Chrome tab prefetch (`sidecar_idle_prefetch`) defaults to **OFF** (`false`) so Sidecar stays out of the way of foreground browser sessions unless explicitly enabled.
+   - Controlled live by `guard.json` — running `agy-bridge guard mode off` pauses hooks across AGY, OpenCode, Pi, and omp immediately without restarting any app.
+3. **Pure-Stdlib Multi-Pool Router, Hot-MCP, Unified Usage & Worktree Collaboration**:
+   - Routes heavy architecture planning / blind audits to **Web Gemini (`4 Neon / XHigh`)**, fast digests & everyday queries to **Web Gemini (`4 Hydrogen / High`)**, and short triage/log-compress tasks to an optional **local OpenAI-compatible LLM** (`:11435` on Linux or auto-discovered loopback `oMLX :9999` on macOS, with per-endpoint health isolation and automatic macOS `ego-browser` relay support) — applying a `<=45s` foreground sync latency budget to keep turns under the `45-60s` prompt-cache eviction cliff (subject to natural idle TTL between turns).
+   - Tracks unified **Antigravity Desktop App + CLI** consumption in `agy-bridge usage`, and includes **Zero-Restart Hot-MCP** (`mcp_shim.py` -> per-epoch UDS `mcp_worker.py` upgraded live via `agy-bridge upgrade`), **Dual-End `AGY_PATCH_V1` Patch Factory**, and **SQLite WAL `collab` worktree board** (with MIT attribution to `mingzi206-gh/GemBridge`).
 
 ![System Architecture](assets/architecture.svg)
 
@@ -113,7 +109,7 @@ agy-bridge doctor                         # Read-only health check across all 9 
 agy-bridge run "Audit auth flow" --project . --files src/auth.py src/jwt.py
 agy-bridge run "Review my changes" --diff --preset wish-audit
 agy-bridge usage --days 7 --show-cost     # Realized savings, Wave10 CPT, and Multi-Host Saved breakdown
-agy-bridge sidecar status                 # Check background pre-warmer & rate-limit governor
+agy-bridge sidecar status                 # Check background Sidecar & rate-limit governor
 agy-bridge guard mode hybrid|advisory|off # Switch guard behavior live across AGY, OpenCode, Pi & omp
 agy-bridge upgrade                        # Zero-restart pull + pre-gate + Hot-MCP worker swap
 agy-bridge collab list                    # Parallel git worktree session board (ACTIVE_SESSIONS.md)
@@ -125,7 +121,7 @@ agy-bridge collab list                    # Parallel git worktree session board 
 
 - **100% Local-First, Zero Phone-Home**: No remote telemetry, no cloud proxy servers, zero third-party `pip`/`npm` runtime dependencies.
 - **Automatic Secret Redaction (`sanitizer.py`)**: Strips `.env`, private keys, JWT/OAuth/API tokens, proxy credentials, and personal host paths before anything touches a browser tab.
-- **Airgap & Private-Repo Guardrails**: Drop `.agy-bridge-policy.toml` (`airgap = true`) in sensitive repositories to hard-block external uploads while keeping local `:11435` LLM and Tier-0 AST compaction active.
+- **Airgap & Private-Repo Guardrails**: Drop `.agy-bridge-policy.toml` (`airgap = true`) in sensitive repositories to hard-block external uploads while keeping local LLM (`:11435` / macOS loopback `oMLX :9999`) and Tier-0 AST compaction active.
 - **Safe, Reversible Installs**: Every config edit creates a `.bak.pre-agy-bridge` backup and `--uninstall` cleans only bridge-owned entries.
 
 Read the full security architecture in [SECURITY.md](SECURITY.md).
@@ -135,6 +131,7 @@ Read the full security architecture in [SECURITY.md](SECURITY.md).
 ## Documentation & Community
 
 - **Chinese Guide**: [README.zh-CN.md](README.zh-CN.md)
+- **Benchmarks & Empirical Telemetry Ledger**: [docs/benchmarks/README.md](docs/benchmarks/README.md)
 - **One-Click Multi-Host Deployment & Rollback**: [docs/ONE_CLICK_DEPLOY.md](docs/ONE_CLICK_DEPLOY.md)
 - **Architecture Deep Dive, 40-Subcommand CLI & `guard.json` Reference**: [docs/ARCHITECTURE_DEEP_DIVE.md](docs/ARCHITECTURE_DEEP_DIVE.md)
 - **Wave 10/11 Red-Blue Empirical CPT Research**: [docs/WAVE10_RED_BLUE_UPGRADE_PLAN.md](docs/WAVE10_RED_BLUE_UPGRADE_PLAN.md)
