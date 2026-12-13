@@ -522,6 +522,9 @@ def _refresh_local_llm_health_if_stale(opts):
                     return
     with contextlib.suppress(Exception):
         import pool_router as pr  # type: ignore
+        if sys.platform == "darwin" and hasattr(pr, "detect_host_capability_profile"):
+            prof = pr.detect_host_capability_profile(cfg=opts, write_cache=True)
+            lu = _s(prof.get("local_llm_url") or lu).rstrip("/")
         pr.probe_local_llm_cached(llm_url=lu, ttl_s=ttl_s, allow_live_probe=True, probe_timeout_s=0.12, api_key_env=_s(opts.get("local_llm_api_key_env")) or None)
         return
     import urllib.request
@@ -609,6 +612,21 @@ def _read_local_llm_health_cached_fast(opts):
                     tv = next((d[k] for k in ("checked_at", "checked_at_ts", "ts", "timestamp") if d.get(k) is not None), None)
                     exp, ttl_v = d.get("expires_at"), max(1.0, float(opts.get("local_llm_health_ttl_s") or 30), float(d.get("ttl_s") or 0))
                     return 0 <= (time.time() - (float(tv) if tv is not None else os.path.getmtime(cp))) <= ttl_v and (exp is None or time.time() <= float(exp)) and bool(d.get("healthy", False))
+    return False
+
+def _local_llm_known_unhealthy_cached_fast(opts):
+    if not opts.get("local_llm_auto", True):
+        return True
+    cp = _local_llm_health_cache_path()
+    if os.path.isfile(cp):
+        with contextlib.suppress(Exception), open(cp, "r", encoding="utf-8") as fh:
+            if isinstance(d := json.load(fh), dict):
+                lu, cu = _s(opts.get("local_llm_url") or "http://127.0.0.1:11435/v1/chat/completions").rstrip("/"), _s(d.get("llm_url") or d.get("url")).rstrip("/")
+                if not (cu and cu != lu):
+                    tv = next((d[k] for k in ("checked_at", "checked_at_ts", "ts", "timestamp") if d.get(k) is not None), None)
+                    exp, ttl_v = d.get("expires_at"), max(1.0, float(opts.get("local_llm_health_ttl_s") or 30), float(d.get("ttl_s") or 0))
+                    if 0 <= (time.time() - (float(tv) if tv is not None else os.path.getmtime(cp))) <= ttl_v and (exp is None or time.time() <= float(exp)):
+                        return not bool(d.get("healthy", False))
     return False
 
 def _check_bg_safety(text, low, max_chars=4000):
@@ -3580,10 +3598,16 @@ def _format_overwrite_result(obytes, log_path, summary, raw_len, *, limit=3500):
 
 def _read_local_llm_model_from_cache(cfg):
     cp = _local_llm_health_cache_path()
+    lu = (_s(cfg.get("local_llm_url")) or "http://127.0.0.1:11435/v1/chat/completions").rstrip("/")
     if os.path.isfile(cp):
         with contextlib.suppress(Exception), open(cp, "r", encoding="utf-8") as fh:
             if isinstance(d := json.load(fh), dict) and isinstance(ms := d.get("models"), list) and ms:
-                return str(ms[0]).strip()
+                cu = _s(d.get("llm_url") or d.get("url")).rstrip("/")
+                if not (cu and cu != lu):
+                    usable = [str(m).strip() for m in ms if isinstance(m, str) and m.strip() and not re.search("embed|rerank", m, re.I)]
+                    if usable:
+                        return usable[0]
+                    return str(ms[0]).strip()
     return _s(cfg.get("local_llm_model")) or "qwen3.5-4b"
 
 def _post_sync_4b_cmd_summary(cfg, safe_excerpt, obytes, log_sha, payload, plat):
@@ -3593,7 +3617,7 @@ def _post_sync_4b_cmd_summary(cfg, safe_excerpt, obytes, log_sha, payload, plat)
     t0 = time.monotonic()
     import urllib.request
     from _bridge_util import _loopback_opener, build_local_llm_headers
-    hdrs = build_local_llm_headers(_s(cfg.get("local_llm_api_key_env")) or None, content_type_json=True)
+    hdrs = build_local_llm_headers(_s(cfg.get("local_llm_api_key_env")) or None, content_type_json=True, llm_url=chat_url)
     usr_p = f"Summarize this failed command output into root cause, failing symbol/test, file:line, and minimal fix direction (<=600 chars).\n\n```text\n{safe_excerpt[:6000]}\n```"
     body = json.dumps({"model": eff_model, "messages": [{"role": "system", "content": "Be concise and factual. Cite exact file:line and error messages only."}, {"role": "user", "content": usr_p}], "temperature": 0.1, "max_tokens": 250}).encode("utf-8")
     req = urllib.request.Request(chat_url, data=body, headers=hdrs, method="POST")
@@ -3702,7 +3726,7 @@ def _handle_post_tool_use(plat, payload, mode, *, opts=None):
                     return _post_overwrite_resp(plat, obytes, log_path, llm_sum, len(raw_out), limit=3500)
             if cmd_failed and should_uds and not override_local:
                 safe_excerpt = comp_sum if (precompact_on and len(comp_sum) < len(safe_raw)) else _redact_log_excerpt((raw_out[:2000] + "\n...[truncated]...\n" + raw_out[-13980:]) if len(raw_out) > 16000 else raw_out)
-                route_mode = "local-llm" if len(safe_excerpt) <= 4500 else "auto"
+                route_mode = "local-llm" if (len(safe_excerpt) <= 4500 and not _local_llm_known_unhealthy_cached_fast(cfg)) else "auto"
                 ctx = _build_uds_ctx(base_cwd, payload)
                 params = {"prompt": f"Compress this command failure/traceback log into root cause, failing test/symbol, file:line, and minimal fix direction (<=600 chars).\n\n```text\n{safe_excerpt}\n```", "mode": route_mode, "thinking": "High", "task_type": "log-compress", "background": True, "compact": True, "timeout_seconds": (60 if route_mode == "local-llm" else 240), "source": "log_compress"}
                 if route_mode == "auto":
