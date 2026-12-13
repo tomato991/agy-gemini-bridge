@@ -3335,6 +3335,20 @@ def _mid_stage(ev):
     return None
 
 
+def _mid_span_hit(merged, lower, end):
+    """Nonempty [start, stop) overlaps (lower, end]; lower=end asks if active at end."""
+    if not merged:
+        return False
+    starts, stops = merged
+    i = bisect.bisect_right(starts, end) - 1
+    return i >= 0 and stops[i] > lower
+
+
+def _mid_point_hit(times, prev, end):
+    """Points have no duration: keep exactly prev < t <= end."""
+    return bool(times) and bisect.bisect_right(times, prev) < bisect.bisect_right(times, end)
+
+
 def _mid_zero_buckets(windows, events, *, aliases=None, snapshot=None):
     """Attribute each (previous step, current step] exactly once, never across sessions."""
     counts = {name: {"steps": 0, "tokens": 0} for name in _MZ_ORDER}
@@ -3350,7 +3364,7 @@ def _mid_zero_buckets(windows, events, *, aliases=None, snapshot=None):
         total_t = _safe_int(snapshot.get("mid_zero_input_tokens"))
         incomplete.update(steps=total_s, tokens=total_t, unresolved_steps=total_s, unresolved_tokens=total_t)
 
-    spans, timelines = defaultdict(list), defaultdict(list)
+    spans, points, timelines = defaultdict(list), defaultdict(list), defaultdict(list)
     served_at = {}
     for ev in sorted(_wave15a_rows(events, aliases), key=lambda e: e["_ts"] or 0):
         sid, ep = ev["_sid"], ev["_ts"]
@@ -3365,57 +3379,83 @@ def _mid_zero_buckets(windows, events, *, aliases=None, snapshot=None):
                 if ev["event"] == "worker_cli_canary_served":
                     served_at[identity] = ep
                 elif served_at.get(identity, math.inf) < ep:
-                    spans[sid, "expired_redo"].append((ep, ep))
+                    points[sid, "expired_redo"].append(ep)
                     del served_at[identity]
-        wait = _safe_int(ev.get("queue_wait_ms"))
-        if wait > 0:
-            spans[sid, "queue_wait"].append((ep - wait / 1000, ep))
         stage = _mid_stage(ev)
+        wait = _safe_int(ev.get("queue_wait_ms"))
+        if wait > 0 and not (stage == "consumed" and wait < 5000):
+            # A terminal receipt is stamped after generation, not at slot entry.
+            latency = ev.get("latency_s")
+            slot = ep
+            if stage in ("consumed", "completed_unconsumed", "failed"):
+                if type(latency) in (int, float) and math.isfinite(latency) and latency > 0:
+                    slot -= latency
+            queued = slot - wait / 1000
+            if queued < slot:
+                spans[sid, "queue_wait", False].append((queued, slot))
         if not stage:
             continue
         tid = ev.get("task_id") or ev.get("trace_id")
+        consumed_at = _parse_iso_epoch(ev.get("consumed_ts_utc"))
+        if stage == "consumed":
+            points[sid, stage].append(max(ep, consumed_at) if consumed_at is not None else ep)
         if stage == "expired_redo":
-            spans[sid, stage].append((ep, ep))
+            points[sid, stage].append(ep)
         elif tid:
-            timeline = timelines[sid, str(tid)]
-            consumed_at = _parse_iso_epoch(ev.get("consumed_ts_utc"))
+            timeline = timelines[sid, str(tid), str(ev.get("attempt_id") or "")]
             if stage == "consumed" and consumed_at is not None and consumed_at > ep:
                 timeline.extend([(ep, "completed_unconsumed"), (consumed_at, "consumed")])
             else:
                 timeline.append((ep, stage))
         elif stage != "consumed":
             # A taskless event can only explain its own gap.
-            point = "generation_incomplete" if stage == "failed" else stage
-            spans[sid, point + "_point"].append((ep, ep))
+            points[sid, stage].append(ep)
+
+    # Legacy starts can lack the completion's attempt ID. Fill only an
+    # unambiguous missing ID; never collapse concurrent attempts or retries.
+    attempts = defaultdict(set)
+    for sid, tid, attempt in timelines:
+        if attempt:
+            attempts[sid, tid].add(attempt)
+    for (sid, tid), ids in attempts.items():
+        if len(ids) == 1:
+            timelines[sid, tid, next(iter(ids))].extend(timelines.pop((sid, tid, ""), []))
 
     order = ("queue_wait", "generation_incomplete", "failed", "completed_unconsumed", "consumed")
-    for (sid, _), rows in timelines.items():
+    for (sid, _, _), rows in timelines.items():
         rows.sort(key=lambda row: (row[0], order.index(row[1])))
         for i, (start, stage) in enumerate(rows):
             if stage == "consumed":
                 continue
             if stage == "failed":
-                spans[sid, "generation_incomplete"].append((start, start))
+                points[sid, "failed"].append(start)
                 continue
             # Completion counts only while still unconsumed. A failure ends
             # the preceding generation; a later retry starts a new interval.
             # Bound orphaned evidence to the sidecar queue TTL (1800s);
             # a lost completion must not color every later step as waiting.
-            stop = rows[i + 1][0] if i + 1 < len(rows) else start + 1800
+            orphaned = i + 1 == len(rows)
+            stop = start + 1800 if orphaned else rows[i + 1][0]
             if stop > start:
-                spans[sid, stage].append((start, math.nextafter(stop, -math.inf)))
+                spans[sid, stage, orphaned].append((start, stop))
 
     evidence = {k: _merge_intervals(v) for k, v in spans.items()}
+    for times in points.values():
+        times.sort()
     for sid, prev, end, tokens in windows:
         hit = None
-        if prev is not None and end is not None and end >= prev:
-            for stage in _MZ_ORDER[:-1]:
-                lower = end if stage == "completed_unconsumed" else math.nextafter(prev, math.inf)
-                if ((lower <= end and _has_interval_overlap(evidence.get((sid, stage)), lower, end))
-                        or _has_interval_overlap(evidence.get((sid, stage + "_point")), math.nextafter(prev, math.inf), end)):
-                    hit = stage
+        if prev is not None and end is not None and end > prev:
+            # A closed interval ending >=300s ago cannot explain this cache
+            # miss. Failures and redos are direct evidence, not slot overhead.
+            tail = max(prev, end - 300)
+            for stage in ("expired_redo", "completed_unconsumed", "failed", "queue_wait", "generation_incomplete"):
+                transient = stage in ("queue_wait", "generation_incomplete")
+                if (_mid_point_hit(points.get((sid, stage)), tail if transient else prev, end)
+                        or _mid_span_hit(evidence.get((sid, stage, False)), tail if transient else end, end)
+                        or _mid_span_hit(evidence.get((sid, stage, True)), end, end)):
+                    hit = "generation_incomplete" if stage == "failed" else stage
                     break
-            if not hit and end - prev >= 300:
+            if not hit and end - prev >= 300 and not _mid_point_hit(points.get((sid, "consumed")), tail, end):
                 hit = "human_idle"
         if not hit:
             # Short silent gaps have no cause in the five-state contract.

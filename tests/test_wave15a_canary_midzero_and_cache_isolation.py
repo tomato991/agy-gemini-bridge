@@ -509,3 +509,52 @@ def test_mid_zero_distinguishes_pending_retry_from_true_redo_and_late_consumptio
     assert result["expired_redo"]["tokens"] == 102
     assert result["queue_wait"]["tokens"] == 204
     assert result["completed_unconsumed"]["tokens"] == 104
+
+
+@pytest.mark.parametrize("wait", [12, 0], ids=["A-normal-slot", "B-no-queue"])
+def test_mid_zero_consumed_bridge_before_idle_tail(wait):
+    same = {"agy_session_id": "s", "task_id": "job"}
+    events = [
+        dict(same, event="bridge_started", ts_epoch=1001.0),
+        dict(same, event="bridge_run", ts_epoch=1015.0, status="ok",
+             queue_wait_ms=wait, consumed_by_agy=True),
+    ]
+    buckets = usage_report._mid_zero_buckets([("s", 1000.0, 1615.0, 4231)], reversed(events))
+    assert buckets["human_idle"]["tokens"] == 4231
+    assert sum(v["steps"] for v in buckets.values()) == 1
+    assert sum(v["tokens"] for v in buckets.values()) == 4231
+
+
+def test_mid_zero_exact_consumption_queue_and_point_boundaries():
+    job = {"agy_session_id": "s", "task_id": "job"}
+    events = [dict(job, event="bridge_started", ts_epoch=1001),
+              dict(job, event="bridge_run", ts_epoch=1015, status="ok",
+                   latency_s=14, queue_wait_ms=5000, consumed_by_agy=True)]
+
+    def classify(prev, end, rows):
+        buckets = usage_report._mid_zero_buckets([("s", prev, end, 17)], rows)
+        return next(k for k, v in buckets.items() if v["steps"])
+
+    # Actual queue [996,1001), not [1010,1015); exact start and stop.
+    assert classify(990, 996, events) == "queue_wait"
+    assert classify(1001, 1015, events) == "generation_incomplete"
+    assert classify(990, 1015, [events[0], dict(events[1], queue_wait_ms=4999)]) == "generation_incomplete"
+    assert classify(990, 1315, events) == "human_idle"
+    assert classify(990, 1314.999, events) == "generation_incomplete"
+    expiry = dict(job, event="digest_expired", ts_epoch=1615, file_sha256="v")
+    assert classify(1000, 1615, events + [expiry]) == "expired_redo"
+    assert classify(1000, 1615, events + [dict(expiry, ts_epoch=1000)]) == "human_idle"
+    failed = dict(job, event="bridge_run", ts_epoch=1020, status="timeout")
+    assert classify(1000, 1615, events + [failed]) == "generation_incomplete"
+    completed = dict(job, event="bridge_completed", ts_epoch=1614)
+    taken = dict(job, event="bridge_result_consumed", ts_epoch=1615)
+    assert classify(1000, 1614, [completed, taken]) == "completed_unconsumed"
+    assert classify(1000, 1615, [completed, taken]) != "completed_unconsumed"
+    # An untagged start is safe to close only with one possible attempt.
+    unique = [events[0], dict(events[1], attempt_id="first")]
+    assert classify(1000, 1615, unique) == "human_idle"
+    assert classify(1000, 1615, [dict(events[0], attempt_id="first"), events[1]]) == "human_idle"
+    waiting = dict(job, event="bridge_queued", ts_epoch=1001, attempt_id="other")
+    assert classify(1000, 1615, [waiting, *unique]) == "queue_wait"
+    ambiguous = [events[0], unique[1], dict(events[1], ts_epoch=1016, attempt_id="other")]
+    assert classify(1000, 1615, ambiguous) == "generation_incomplete"
