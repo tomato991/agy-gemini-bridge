@@ -2824,7 +2824,7 @@ def relay_via_web_gemini(task_id: str, prompt_text: str, *, cdp_url: str = DEFAU
                 if _is_sorry_or_429_or_captcha(last_md):
                     trip_web_circuit_breaker(bridge_root, reason="google_sorry_captcha", ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=last_md[:240])
                     raise WebRelayAuthError(f"Web Gemini rate-limit/challenge detected via cdp ({task_id}): {last_md[:200]}")
-                if is_upstream_soft_error_text(last_md):
+                if is_upstream_soft_error_text(last_md, prompt_text=prompt_text):
                     raise WebRelayError(f"Upstream Gemini soft error via cdp ({task_id}): {last_md[:200]}")
                 if _web_circuit_breaker_path(bridge_root).is_file():
                     with contextlib.suppress(Exception):
@@ -2945,16 +2945,23 @@ _UPSTREAM_ALERT_ERROR_PHRASES: Tuple[str, ...] = (
 _SOFT_ERROR_HEADER_LINE_RE = re.compile(r"(?m)^\s{0,3}#{1,6}(?:\s+[^\n]*)?$")
 
 
-def is_upstream_soft_error_text(text: str) -> bool:
-    """Return True iff short response text matches a known Gemini upstream soft-error refusal."""
+def is_upstream_soft_error_text(text: str, *, prompt_text: str = "") -> bool:
+    """Return True iff short response text matches a known Gemini upstream soft-error refusal (exempting literal prompt quotes)."""
     if not isinstance(text, str) or not text.strip():
         return False
     stripped = _SOFT_ERROR_HEADER_LINE_RE.sub("", text)
     stripped = re.sub(r"(?m)^\s*>\s?", "", stripped).strip()
     if not (0 < len(stripped) < 280):
         return False
-    low = stripped.lower()
-    return any(p in low for p in _UPSTREAM_SOFT_ERROR_PHRASES)
+    low = " ".join(stripped.lower().split())
+    matched = [p for p in _UPSTREAM_SOFT_ERROR_PHRASES if p in low]
+    if not matched:
+        return False
+    if isinstance(prompt_text, str) and prompt_text.strip():
+        prompt_low = " ".join(prompt_text.lower().split())
+        if all(p in prompt_low for p in matched):
+            return False
+    return True
 
 
 def should_retry_unsubmitted_blank(
@@ -3383,7 +3390,7 @@ __TAB_OPEN_BLOCK__
                 _emit_timeout(f"Timed out mid-stream while Gemini was still generating ({TASK_ID}). " if mid_stop else (f"Timed out before Gemini response settled ({TASK_ID}). " if partial_md else f"Timed out waiting for Gemini response via browser-harness ({TASK_ID}). "), _current_chat_url(), partial_md); final_result = None; break
             result_md, saved_assets, chat_url = _extract_current_md(), _save_generated_assets(initial_count, ASSETS_OUT_DIR) if ASSETS_OUT_DIR else [], _current_chat_url()
             if not result_md and not saved_assets: _emit_timeout(f"Timed out waiting for Gemini response via browser-harness ({TASK_ID}). ", chat_url); final_result = None; break
-            if not saved_assets and is_upstream_soft_error_text(result_md):
+            if not saved_assets and is_upstream_soft_error_text(result_md, prompt_text=TASK_TEXT):
                 last_err = "Upstream Gemini error on model " + str(selected_model)
                 idx = actual_idx + 1
                 continue
@@ -3963,7 +3970,7 @@ def _run_subprocess_relay(runner, cmd, script_builder, sub_timeout, env, task_id
     saved_assets, result_md = [str(p) for p in (parsed.get("saved_assets") or []) if str(p).strip()], str(parsed.get("result_md") or "").strip()
     if not result_md and not saved_assets:
         raise WebRelayError(f"{runner} returned empty result ({task_id})")
-    if not saved_assets and is_upstream_soft_error_text(result_md):
+    if not saved_assets and is_upstream_soft_error_text(result_md, prompt_text=raw_text):
         if _is_sorry_or_429_or_captcha(result_md):
             with contextlib.suppress(Exception):
                 trip_web_circuit_breaker(bridge_root, reason="google_sorry_captcha", ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=result_md[:240])
@@ -4232,11 +4239,17 @@ def _build_ego_browser_relay_script(*, task_id: str, task_text: str, attachments
         _build_ego_shared_js_defs(),
     ])
     runner = r"""
-function isSoftErrResult(md) {
+function isSoftErrResult(md, promptTxt = "") {
   const s = String(md || "").replace(/^\s{0,3}#{1,6}(?:\s+[^\n]*)?$/gm, "").replace(/^\s*>\s?/gm, "").trim();
   if (!(s.length > 0 && s.length < 280)) return false;
-  const low = s.toLowerCase();
-  return SOFT_ERROR_PHRASES.some((p) => low.includes(p));
+  const low = s.toLowerCase().replace(/\s+/g, " ");
+  const hits = SOFT_ERROR_PHRASES.filter((p) => low.includes(p));
+  if (!hits.length) return false;
+  if (promptTxt) {
+    const plow = String(promptTxt).toLowerCase().replace(/\s+/g, " ");
+    if (hits.every((p) => plow.includes(p))) return false;
+  }
+  return true;
 }
 function emit(payload) { console.log(RESULT_PREFIX + JSON.stringify(payload)); }
 const started = Date.now(); let task = null;
@@ -4264,7 +4277,7 @@ try {
       }
       const extractMinIdx = (waitOut.probe && typeof waitOut.probe.activeIdx === "number" && waitOut.probe.activeIdx >= 0) ? waitOut.probe.activeIdx : initialCount, tExtractStart = Date.now(), resultMd = await page.evaluate(({ fnSrc, selectors, minIdx }) => (eval("(" + fnSrc + ")")({ selectors, minIndex: minIdx }) || "").trim(), { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: extractMinIdx }), savedAssets = await saveGeneratedAssets(page, extractMinIdx, ASSETS_OUT_DIR), tExtractEnd = Date.now();
       if (!resultMd && !savedAssets.length) { let chatUrl = ""; try { chatUrl = await Promise.resolve(page.url()).catch(() => ""); } catch (_e) {} emit({ ok: false, auth_error: false, timeout_error: true, partial_md: "", partial_chars: 0, chat_url: chatUrl, error: `Timed out waiting for Gemini response via ego-browser (${TASK_ID}). Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=${chatUrl || "<unavailable>"}. Recover via \`agy-bridge pull-doc --task-id ${TASK_ID} --latest --collect\` or \`agy-bridge submit --task-id ${TASK_ID} --clipboard && agy-bridge collect --task-id ${TASK_ID}\`.` }); finalResult = null; break; }
-      if (!savedAssets.length && isSoftErrResult(resultMd)) { lastErr = "Upstream Gemini error on model " + pickedName; idx = actualIdx + 1; continue; }
+      if (!savedAssets.length && isSoftErrResult(resultMd, TASK_TEXT)) { lastErr = "Upstream Gemini error on model " + pickedName; idx = actualIdx + 1; continue; }
       finalResult = { ok: true, result_md: resultMd || ("# Result: " + TASK_ID + "\n\nGenerated " + savedAssets.length + " visual asset(s).\n"), selected_model: pickedName, fallback_used: fallbackUsed, model_skipped: Boolean(skipped), wait_reason: String(waitOut.reason || ""), recovered_on_quiescence: Boolean(waitOut.quiescenceRecovered), possible_truncation: Boolean(waitOut.possibleTruncation), stall_recovered: Number(waitOut.stallRecovered || 0), latency_s: Math.round(((Date.now() - started) / 1000) * 1000) / 1000, timing_ms: { task_open_ms: tOpenEnd - started, goto_ms: tGotoEnd - tGotoStart, ready_ms: tReadyEnd - tGotoEnd, model_ms: tModelEnd - tModelStart, upload_ms: tUploadEnd - tUploadStart, send_ms: tSendEnd - tUploadEnd, llm_and_wait_ms: tLlmEnd - attemptStart, extract_ms: tExtractEnd - tExtractStart, total_ms: tExtractEnd - started }, saved_assets: savedAssets, chat_url: await page.url() };
       if (Array.isArray(pickerItemsSeen) && pickerItemsSeen.length) finalResult.picker_items_seen = pickerItemsSeen; if (typeof modelSelectAttempts === "number" && modelSelectAttempts > 0) finalResult.model_select_attempts = modelSelectAttempts; break;
     }

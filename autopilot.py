@@ -43,6 +43,7 @@ _atomic_write_json = functools.partial(_shared_atomic_write_json, mode=0o600, di
 _TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled", "failed", "not_found", "busy_deferred"})
 DEFAULT_HEAVY_WAIT_CAP_S = 30.0
 DEFAULT_BUSY_DEFER_RETRY_AFTER_S = 45
+DEFAULT_MAX_INFLIGHT_BG_BYTES = 16 * 1024 * 1024
 _RETRYABLE_WORKER_PHASES = frozenset({"probe", "nav", "send", "ttft"})
 _SPECULATIVE_BG_SOURCES = frozenset({
     "m2_hook",
@@ -816,6 +817,36 @@ def cancel_job(job_id: str) -> Dict[str, Any]:
     _reap_spawned_procs()
     return {"ok": True, "job_id": job_id, "status": "cancelled", "killed_pid": pid if killed else None}
 
+def _resolve_max_inflight_bg_bytes(cfg: Optional[Mapping[str, Any]] = None) -> int:
+    raw = os.environ.get("AGY_BRIDGE_MAX_INFLIGHT_BG_BYTES", "").strip()
+    if raw:
+        with contextlib.suppress(TypeError, ValueError):
+            val = int(raw)
+            if val >= 0:
+                return val
+    if isinstance(cfg, Mapping) and cfg.get("max_inflight_bg_bytes") is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            val = int(cfg["max_inflight_bg_bytes"])
+            if val >= 0:
+                return val
+    return DEFAULT_MAX_INFLIGHT_BG_BYTES
+
+def _estimate_bg_job_bytes(prompt: str, files: Optional[List[str]] = None, project: Optional[str] = None) -> int:
+    total = len(str(prompt or "").encode("utf-8", errors="ignore"))
+    if not (flat := _flatten_files_list(files)):
+        return max(0, total)
+    base = Path(str(project)).expanduser() if project else None
+    seen = set()
+    for fs in flat:
+        with contextlib.suppress(OSError):
+            fp = Path(fs).expanduser()
+            fp = fp.resolve() if fp.is_absolute() else ((base / fp).resolve() if base is not None else fp.resolve())
+            key = str(fp)
+            if key not in seen and fp.is_file():
+                seen.add(key)
+                total += max(0, int(fp.stat().st_size))
+    return max(0, total)
+
 def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", task_type: str = "research", model: Optional[str] = None, thinking: Optional[str] = None, mode: str = "auto", transport: str = "auto", project: Optional[str] = None, files: Optional[List[str]] = None, diff: bool = False, from_brain: Optional[str] = None, source: str = "mcp_background", bridge_root: Optional[str] = None, synthetic: bool = False, timeout_seconds: Optional[int] = None, reuse_existing: Optional[bool] = None, no_launch: Optional[bool] = None, dedup_window_s: float = DEDUP_WINDOW_SECONDS, trigger_id: Optional[str] = None, decision_id: Optional[str] = None, role: Optional[str] = None, session_hash: Optional[str] = None, offload_id: Optional[str] = None, attempt_id: Optional[str] = None, preset: Optional[str] = None, compact: Optional[bool] = None, account_url: Optional[str] = None, pool: Optional[str] = None, account_index: Optional[int] = None, no_cache: bool = False, timeout_explicit: Optional[bool] = None, model_explicit: Optional[bool] = None, thinking_explicit: Optional[bool] = None, caller_kind: Optional[str] = None, agy_session_id: Optional[str] = None, root_session_hash: Optional[str] = None, artifact_content_sha256: Optional[str] = None, consumed_by_agy: Optional[bool] = None) -> Dict[str, Any]:
     """Create a persistent job record and spawn a detached background worker (<5ms)."""
     cfg = load_autopilot_config()
@@ -876,16 +907,25 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
     _ensure_secure_dir(jdir := jobs_dir())
     p_hash, now = hashlib.sha256(f"{task_type}|{em}|{et}|{prompt[:2048]}".encode("utf-8", errors="ignore")).hexdigest()[:16], time.time()
 
+    is_spec_src = _s(source).lower() in _SPECULATIVE_BG_SOURCES
+    req_bytes = _estimate_bg_job_bytes(prompt, files=files, project=project)
+    max_bg_bytes = _resolve_max_inflight_bg_bytes(cfg)
+
     _reap_spawned_workers()
     with _jobs_dir_lock(jdir):
         _prune_old_jobs()
-        active_count = 0
+        active_count, active_bytes = 0, 0
         for ex in list_jobs(limit=50):
-            if (st := str(ex.get("status") or "")) in ("queued", "running"): active_count += 1
+            if (st := str(ex.get("status") or "")) in ("queued", "running"):
+                active_count += 1
+                with contextlib.suppress(TypeError, ValueError):
+                    active_bytes += max(0, int(ex.get("estimated_bytes") if ex.get("estimated_bytes") is not None else (ex.get("prompt_chars") or 0)))
             if dedup_window_s > 0 and ex.get("prompt_hash") == p_hash and st in ("queued", "running", "done") and _elapsed_s(now, ex.get("created_at_ts")) <= dedup_window_s:
                 return {"dispatched": True, "deduplicated": True, "job_id": ex["job_id"], "status": st, "model": ex.get("model"), "thinking": ex.get("thinking"), "source": ex.get("source")}
         if active_count >= (max_conc := int(cfg.get("max_concurrent_bg_jobs", DEFAULT_MAX_CONCURRENT_BG_JOBS))):
-            return {"dispatched": False, "reason": "concurrency_cap", "active_jobs": active_count, "max_concurrent_bg_jobs": max_conc}
+            return {"dispatched": False, "reason": "concurrency_cap", "active_jobs": active_count, "max_concurrent_bg_jobs": max_conc, **({"skipped": True, "skip_reason": "concurrency_cap"} if is_spec_src else {})}
+        if max_bg_bytes > 0 and ((active_count > 0 and (active_bytes + req_bytes) > max_bg_bytes) or (is_spec_src and req_bytes > max_bg_bytes)):
+            return {"dispatched": False, "reason": "admission_byte_cap", "active_bytes": active_bytes, "request_bytes": req_bytes, "max_inflight_bg_bytes": max_bg_bytes, **({"skipped": True, "skip_reason": "admission_byte_cap"} if is_spec_src else {})}
         job_id = f"bg-{time.strftime('%Y%m%d-%H%M%S')}-{uuid4_hex()[:6]}"
         job_path = _job_file_path(job_id)
         record: Dict[str, Any] = {
@@ -894,7 +934,7 @@ def spawn_background_job(*, prompt: str, title: str = "Background Bridge Task", 
             "files": list(files) if files else [], "diff": bool(diff), "from_brain": from_brain, "bridge_root": bridge_root,
             "synthetic": bool(synthetic), "timeout_seconds": eff_t, "timeout_source": t_src, "reuse_existing": eff_reuse,
             "no_launch": eff_nl, "preset": eff_preset, "compact": eff_compact, "account_url": eff_url, "pool": eff_pool,
-            "account_index": account_index, "no_cache": bool(no_cache), "model_explicit": m_exp, "thinking_explicit": th_exp, "prompt": prompt, "prompt_chars": len(prompt),
+            "account_index": account_index, "no_cache": bool(no_cache), "model_explicit": m_exp, "thinking_explicit": th_exp, "prompt": prompt, "prompt_chars": len(prompt), "estimated_bytes": req_bytes,
             "prompt_hash": p_hash, "created_at": _utc_now_iso(), "created_at_ts": now,
             **({"failover_reason": failover_reason} if failover_reason else {}),
             **dict.fromkeys(("started_at", "finished_at", "finished_at_ts", "elapsed_ms", "pid", "pid_start_ticks", "task_id", "channel", "result_path", "result_preview", "result_text", "usage_tokens", "error")),
