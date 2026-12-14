@@ -2226,6 +2226,8 @@ def _predigest_dirty_hot_files(plat, cwd, cfg, payload, mode, *, deadline=None):
     if not cands:
         return False
     b_root = _util_bridge_root()
+    if _is_web_circuit_breaker_open(b_root) and not _read_local_llm_health_cached_fast(cfg):
+        return False
     missed = []
     for fsz, rel, full_p in sorted(cands, reverse=True):
         if deadline is not None and time.monotonic() >= deadline:

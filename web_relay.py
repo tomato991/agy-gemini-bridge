@@ -2236,7 +2236,7 @@ class GeminiRelayDriver:
         extra_s = min(25.0, max(12.0, base_to * 0.15))
         if short_override:
             extra_s = min(extra_s, max(0.05, eff_max_wait))
-        if reloads == 0 and isinstance(d, dict) and str(d.get("readyState") or "").lower() in ("loading", "interactive") and not d.get("hasBox"):
+        if reloads == 0 and isinstance(d, dict) and str(d.get("readyState") or "").lower() in ("loading", "interactive", "complete") and not d.get("hasBox") and not d.get("signinVis"):
             _do_reload()
             reload_dl = time.monotonic() + extra_s
             self.t.sleep(min(1.0, extra_s * 0.25) if extra_s < 5.0 else 1.0)
@@ -2247,7 +2247,7 @@ class GeminiRelayDriver:
             d = self.t.eval_js(_JS_SNIPPETS["ready_diag"])
             if isinstance(d, dict) and (net_err := _detect_chrome_network_error(url=d.get("url") or d.get("href"), body_text=d.get("errorText") or d.get("bodyText"))):
                 return False, f"chrome_network_error:{net_err}"
-        if callable(on_respawn_tab) and not short_override and respawns == 0 and isinstance(d, dict) and str(d.get("readyState") or "").lower() in ("loading", "interactive") and not d.get("hasBox"):
+        if callable(on_respawn_tab) and not short_override and respawns == 0 and isinstance(d, dict) and str(d.get("readyState") or "").lower() in ("loading", "interactive", "complete") and not d.get("hasBox") and not d.get("signinVis"):
             respawns += 1
             with contextlib.suppress(Exception):
                 on_respawn_tab()
@@ -3888,6 +3888,23 @@ def _raise_parsed_relay_error(parsed, task_id, timeout, label, *, redact_err=Fal
     if _is_sorry_or_429_or_captcha(err_msg):
         with contextlib.suppress(Exception):
             trip_web_circuit_breaker(bridge_root, reason="google_sorry_captcha", ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=err_msg[:240])
+    if ("timeout_waiting_for_gemini_ready" in err_msg) and (not parsed.get("auth_error")) and (not os.environ.get("AGY_BRIDGE_DISABLE_READY_TIMEOUT_TUNNEL_PROBE")):
+        eff_proxy = _resolve_probe_proxy_url()
+        if eff_proxy:
+            probe = probe_gemini_proxy_reachability(timeout_s=2.0, proxy_url=eff_proxy)
+            if isinstance(probe, Mapping) and not probe.get("ok"):
+                p_reason = str(probe.get("reason") or "tunnel_probe_failed")
+                cb_reason = f"chrome_network_error:{p_reason}"
+                eff_rem = DEFAULT_CHROME_NETWORK_BREAKER_TTL_S
+                with contextlib.suppress(Exception):
+                    tripped = trip_web_circuit_breaker(bridge_root, reason=cb_reason, ttl_s=DEFAULT_CHROME_NETWORK_BREAKER_TTL_S, detail=err_msg[:240])
+                    if isinstance(tripped, Mapping):
+                        eff_rem = float(tripped.get("remaining_s") or DEFAULT_CHROME_NETWORK_BREAKER_TTL_S)
+                raise WebRelayCircuitOpenError(
+                    f"Web Gemini circuit tripped ({cb_reason}): {err_msg}",
+                    reason=cb_reason,
+                    remaining_s=eff_rem,
+                )
     if parsed.get("auth_error"):
         raise WebRelayAuthError(err_msg)
     if parsed.get("upload_error"):
@@ -4023,14 +4040,16 @@ async function waitReady(page, maxWaitMs = 35000) {
   let boxFirstSeenAt = 0, reloaded = false;
   while (Date.now() < deadline) {
     const auth = await checkAuth(page); if (auth) return { ok: false, reason: auth };
-    const st = await page.evaluate(() => (window.__agyDom && window.__agyDom.isReady) ? window.__agyDom.isReady() : { boxVis: Boolean(document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]')), modeVis: Boolean(document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]')), readyState: document.readyState || "", textLen: ((document.body && document.body.innerText) || "").trim().length });
+    const st = await page.evaluate(() => { const base = (window.__agyDom && window.__agyDom.isReady) ? window.__agyDom.isReady() : { boxVis: Boolean(document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]')), modeVis: Boolean(document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]')), readyState: document.readyState || "", textLen: ((document.body && document.body.innerText) || "").trim().length }; const href = String(location.href || ""); const bodyTxt = ((document.body && document.body.innerText) || "").slice(0, 600); const netHit = (href.toLowerCase().includes("chrome-error://") ? href.slice(0, 140) : "") || ((bodyTxt.match(/\b(?:net::)?(ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|ERR_CONNECTION_TIMED_OUT|ERR_CONNECTION_RESET|ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED|ERR_EMPTY_RESPONSE)\b/i) || [])[1] || ""); return Object.assign({}, base, { netErr: netHit }); });
+    if (st && st.netErr) return { ok: false, reason: "chrome_network_error:" + st.netErr };
     if (st && st.boxVis && st.modeVis) return { ok: true, reason: "" };
     if (st && st.boxVis) { if (!boxFirstSeenAt) boxFirstSeenAt = Date.now(); else if (Date.now() - boxFirstSeenAt >= 2000) return { ok: true, reason: "box_ready_mode_picker_deferred" }; }
-    else { boxFirstSeenAt = 0; if (!reloaded && Date.now() - startAt >= 15000 && (!st || st.readyState !== "complete" || st.textLen < 40)) { reloaded = true; await page.reload({ waitUntil: "commit", timeout: 15000 }).catch(() => page.evaluate(() => location.reload()).catch(() => {})); await page.waitForTimeout(500); continue; } }
+    else { boxFirstSeenAt = 0; if (!reloaded && Date.now() - startAt >= 15000 && (!st || !st.boxVis)) { reloaded = true; await page.reload({ waitUntil: "commit", timeout: 15000 }).catch(() => page.evaluate(() => location.reload()).catch(() => {})); await page.waitForTimeout(500); continue; } }
     await page.waitForTimeout(150);
   }
   const auth = await checkAuth(page); if (auth) return { ok: false, reason: auth };
-  const diag = await page.evaluate(() => ({ signinVis: Array.from(document.querySelectorAll('a[href*="accounts.google.com"], button, a')).some((el) => { const t = (el.innerText || "").trim().toLowerCase(), r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (t === "sign in" || t === "\u767b\u5f55"); }), url: (location.href || "").slice(0, 120), readyState: document.readyState || "unknown", hasBox: Boolean(document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]')), hasModeBtn: Boolean(document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]')) }));
+  const diag = await page.evaluate(() => { const href = String(location.href || ""); const bodyTxt = ((document.body && document.body.innerText) || "").slice(0, 600); const netHit = (href.toLowerCase().includes("chrome-error://") ? href.slice(0, 140) : "") || ((bodyTxt.match(/\b(?:net::)?(ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|ERR_CONNECTION_TIMED_OUT|ERR_CONNECTION_RESET|ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED|ERR_EMPTY_RESPONSE)\b/i) || [])[1] || ""); return { signinVis: Array.from(document.querySelectorAll('a[href*="accounts.google.com"], button, a')).some((el) => { const t = (el.innerText || "").trim().toLowerCase(), r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (t === "sign in" || t === "\u767b\u5f55"); }), url: href.slice(0, 120), readyState: document.readyState || "unknown", hasBox: Boolean(document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]')), hasModeBtn: Boolean(document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode" i]')), netErr: netHit }; });
+  if (diag.netErr) return { ok: false, reason: "chrome_network_error:" + diag.netErr };
   return diag.signinVis ? { ok: false, reason: "signin_required" } : { ok: false, reason: `timeout_waiting_for_gemini_ready(url=${diag.url},readyState=${diag.readyState},hasBox=${diag.hasBox},hasModeBtn=${diag.hasModeBtn})` };
 }
 function modelMatchesLabel(curLabel, targetCand, allowBare = true) { const low = String(curLabel || "").trim().toLowerCase(), target = String(targetCand || "").trim().toLowerCase(); if (!low || !target) return false; if (low.includes(target)) return true; const bare = allowBare ? target.replace(/^4\s+/, "").trim() : ""; return Boolean(bare && new RegExp("(?:^|[^a-z0-9])" + bare.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:$|[^a-z0-9])", "i").test(low)); }

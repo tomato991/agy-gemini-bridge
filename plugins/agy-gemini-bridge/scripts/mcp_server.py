@@ -437,9 +437,11 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
             return _call_supported(autopilot.spawn_background_job, {**{k: p[k] for k in ("prompt", "title", "task_type", "model", "thinking", "mode", "transport", "project", "files", "diff", "from_brain", "reuse_existing", "no_launch", "trigger_id", "decision_id")}, "source": src, "synthetic": p["is_synthetic"], "timeout_seconds": p["explicit_timeout_s"], "role": eff_role}, extra_kw)
 
     if bool(args.get("background", False)):
-        ok = bool((res := _spawn_bg(_resolve_run_source(args, "mcp_background"))).get("dispatched", False))
-        _log_correlation("start" if ok else "error", task_id=_s(res, "job_id") or None, note="" if ok else _s(res, "error", _s(res, "reason", "dispatch_failed")))
-        return _json_resp(res, is_error=not ok)
+        res = _spawn_bg(_resolve_run_source(args, "mcp_background"))
+        ok = bool(res.get("dispatched", False))
+        skipped = (not ok) and bool(res.get("skipped", False))
+        _log_correlation("start" if ok else ("skipped" if skipped else "error"), task_id=_s(res, "job_id") or None, note="" if ok else _s(res, "error", _s(res, "reason", "dispatch_failed")))
+        return _json_resp(res, is_error=not (ok or skipped))
 
     fn = getattr(bridge, "cmd_run", None)
     patched = fn is not None and (type(fn).__module__.startswith("unittest.mock") or hasattr(fn, "assert_called") or getattr(fn, "__module__", None) != getattr(bridge, "__name__", "bridge") or getattr(fn, "__name__", None) != "cmd_run")
@@ -466,17 +468,21 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
         ) and (str(p.get("mode") or "auto").strip().lower() != "local-llm") and (not raw_ovr)
         if not sync_direct:
             if _wait_slots(autopilot, b_root, _is_heavy_compat(autopilot, p["model"], p["thinking"]), lock_ff):
-                if not bool((q := _spawn_bg(_resolve_run_source(args, "mcp_run"))).get("dispatched", False)):
-                    _log_correlation("error", note=_s(q, "error", _s(q, "reason", "browser_busy_spawn_failed")))
-                    return _json_resp(q, is_error=True)
+                q = _spawn_bg(_resolve_run_source(args, "mcp_run"))
+                if not bool(q.get("dispatched", False)):
+                    q_skip = bool(q.get("skipped", False))
+                    _log_correlation("skipped" if q_skip else "error", note=_s(q, "error", _s(q, "reason", "browser_busy_spawn_failed")))
+                    return _json_resp(q, is_error=not q_skip)
                 _log_correlation("start", task_id=(jid := str(q["job_id"])), note="queued_async:browser_busy")
                 return _json_resp({"ok": True, "status": "queued_async", "reason": "browser_busy", "job_id": jid, "hint": f"Call bridge_jobs(action='wait', job_id='{jid}', timeout_seconds={hint_wait_s})"})
             if auto_promote or (is_heavy_w9 and not allow_long_sync):
                 def _promote():
                     t_prom = time.monotonic()
-                    if not bool((pr := _spawn_bg(_resolve_run_source(args, "mcp_run"))).get("dispatched", False)):
-                        _log_correlation("error", note=_s(pr, "error", _s(pr, "reason", "auto_promote_spawn_failed")))
-                        return _json_resp(pr, is_error=True)
+                    pr = _spawn_bg(_resolve_run_source(args, "mcp_run"))
+                    if not bool(pr.get("dispatched", False)):
+                        pr_skip = bool(pr.get("skipped", False))
+                        _log_correlation("skipped" if pr_skip else "error", note=_s(pr, "error", _s(pr, "reason", "auto_promote_spawn_failed")))
+                        return _json_resp(pr, is_error=not pr_skip)
                     _log_correlation("start", task_id=(jid := str(pr["job_id"])))
                     if is_heavy_w9 and not allow_long_sync:
                         return _json_resp({"ok": True, "status": "running_async", "reason": "heavy_auto_async", "job_id": jid, "elapsed_s": round(max(0.0, time.monotonic() - t_prom), 3), "hint": f"Call bridge_jobs(action='wait', job_id='{jid}', timeout_seconds={hint_wait_s}) or continue local work", **({"chat_url": pr["chat_url"]} if pr.get("chat_url") else {})})
@@ -768,6 +774,32 @@ def _persist_digest_artifacts(pool_router, b_root, key, rel_p, txt, rels, fhashe
         return None, {}
     return md_p, _ensure_per_file_digest_entries(pool_router, b_root, key, rel_p, txt, rels, fhashes, rcid, schema_ver, meta, per_file=per_file, refresh=refresh)
 
+def _should_skip_speculative_web_digest(b_root: Path) -> bool:
+    """Gate speculative background Web digests behind the persistent Web circuit breaker and half-open tunnel probe."""
+    try:
+        import web_relay
+        brk = web_relay.check_web_circuit_breaker(b_root)
+    except Exception:
+        return False
+    if brk.get("open"):
+        return True
+    if brk.get("expired") and str(brk.get("reason") or "").startswith("chrome_network_error"):
+        try:
+            probe = web_relay.probe_gemini_proxy_reachability(timeout_s=2.5)
+        except Exception:
+            return True
+        if not (isinstance(probe, dict) and probe.get("ok")):
+            p_reason = str((probe.get("reason") if isinstance(probe, dict) else "") or "tunnel_probe_failed")
+            ttl_def = float(getattr(web_relay, "DEFAULT_CHROME_NETWORK_BREAKER_TTL_S", 150.0) or 150.0)
+            with contextlib.suppress(Exception):
+                web_relay.trip_web_circuit_breaker(b_root, reason=f"chrome_network_error:{p_reason}", detail=p_reason, ttl_s=ttl_def)
+            return True
+        with contextlib.suppress(Exception):
+            cur_brk = web_relay.check_web_circuit_breaker(b_root)
+            if not cur_brk.get("open"):
+                web_relay.reset_web_circuit_breaker(b_root)
+    return False
+
 def _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schema_ver, params, ctx, fhashes=None):
     abs_p, src = str(b_root / rel_p), _s(params, "source")
     prefer_local, per_file, hashes = bool(params.get("prefer_local_llm", True)), bool(params.get("per_file", False)), dict(fhashes or {})
@@ -790,7 +822,7 @@ def _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schem
                     if fp.is_file():
                         raw_txt = fp.read_text(encoding="utf-8", errors="replace")
                         if (raw_txt.count("\n") + 1) <= 2500 or len(raw_txt) <= 24576:
-                            ep = str(cfg.get("local_llm_url") or "http://127.0.0.1:11435").strip() or "http://127.0.0.1:11435"
+                            ep = str(cfg.get("local_llm_url") or "").strip() or None
                             t0 = time.monotonic()
                             loc_md = pool_router.generate_local_4b_digest(rp0, raw_txt, endpoint=ep, timeout_s=float(params.get("timeout_seconds") or 45.0), model=_s(params, "model") or None, cfg=cfg)
                             if loc_md:
@@ -832,6 +864,9 @@ def _dispatch_bg_digest(pool_router, b_root, proj, rels, key, rel_p, rcid, schem
                                         },
                                     )
                     if wrote_local:
+                        return
+                if not wrote_local:
+                    if _should_skip_speculative_web_digest(b_root):
                         return
                 if (not wrote_local) and pool_router.try_acquire_bg_web_tab(max_tabs=max_tabs):
                     try:
