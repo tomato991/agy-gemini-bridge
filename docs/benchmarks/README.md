@@ -27,7 +27,7 @@ All measurements below are **observational local developer workloads** (not synt
 agy-bridge usage --days 7 --show-cost
 
 # Windowed machine-readable telemetry export (ISO-8601 bounds)
-agy-bridge usage --since 2026-12-13T08:41:00-05:00 --until 2026-12-13T15:33:00-05:00 --format json
+agy-bridge usage --since 2026-12-13T18:27:00-05:00 --until 2026-12-13T22:09:00-05:00 --json
 
 # Read-only environment and host-profile verification
 agy-bridge doctor --offline
@@ -35,9 +35,58 @@ agy-bridge doctor --offline
 
 ---
 
+## Objective 100-Point Scoring Matrix
+
+Any coding-agent context-offload tool can be evaluated against the following 5-pillar rubric (`100` points total). Every operational point (`P1-P4`, `90` pts) is mechanically computed from `agy-bridge usage --json`; Pillar 5 (`10` pts) gates causal and edit-quality claims.
+
+| Pillar | Weight | Sub-Metric Scoring Bands | Anti-Gaming Hard Gate | `337f344` (`3.70h`) Score |
+| :--- | :---: | :--- | :--- | :---: |
+| **1. Realized Context Savings** | **30** | Full-scope `eta_in` (after `Read clawback`, incl. TTL): `>=30%` -> 18, `>=25%` -> 15, `>=18%` -> 11, `>=10%` -> 6, `<10%` -> 0. `eta_cache`: `>=35%` -> 12, `>=25%` -> 9, `>=15%` -> 5, `<10%` -> 0. | Single-call compression ratios (`34x`/`480x`) and `ex-TTL` alone score `0`. | **24 / 30** (`15 + 9`) |
+| **2. Prompt-Cache Safety** | **25** | Bridge-caused `mid_zero` (`expired_redo + queue_wait` step share): `0%` -> 12, `<=0.5%` -> 8, `<=2%` -> 4, `>2%` -> 0. `eff_util`: `>=85%` -> 8, `>=78%` -> 5, `<70%` -> 0. `cache_hit`: `>=95%` -> 5, `>=90%` -> 3. | If bridge-caused `mid_zero > 2%`, total score is hard-capped at `<= 60`. | **25 / 25** (`12 + 8 + 5`) |
+| **3. Adoption, Hit Rate & Latency** | **20** | `p95`: `<=30s` -> 8, `<=45s` -> 5, `>45s` -> 0. `U_bridge`: `>=65%` -> 6, `>=50%` -> 4, `<30%` -> 0. `sidecar_hit`: `>=75%` -> 6, `>=50%` -> 3, `<15%` -> 0. | Penalizes `guard_bypass`/`silent_heavy` leakage and unconsumed background prefetch. | **20 / 20** (`8 + 6 + 6`) |
+| **4. Reliability & Accounting Integrity** | **15** | `unclosed = 0` & `mismatches = 0` -> 5. `err_rate`: `<=2%` -> 6, `<=6%` -> 4, `<=10%` -> 2, `>10%` -> 0. Unified App+CLI / synthetic-excluded ledger -> 4. | Failing/timed-out runs must stay in denominators; dropping errors invalidates the score. | **13 / 15** (`5 + 4 + 4`) |
+| **5. Causal & Quality Closure** | **10** | Same-host paired/holdout (`>=3` active workdays & `>=300` tasks) proving net `eta_net` -> 5. `wave15a_canary_gate` quality closure (`Wilson 95%` reread upper bound, `false_truncations = 0`, `edit_acceptance_delta_pp`) -> 5. | Unmet Pillar 5 hard-caps total at `90/100` (`Provisional`) and blocks causal leaderboard promotion. | **0 / 10** (`COLLECTING`) |
+| **Total** | **100** | **`P1-P4` Operational (`82 / 90`) + `P5` Causal/Quality (`0 / 10`)** | Hard cap active (`Provisional`) | **82 / 100** |
+
+---
+
 ## Observational Runs
 
-### 1. Post-Wave-15 macOS Soak (Observational, Commit `c841da5`)
+### 1. Post-PR #65 macOS Soak (Observational, Commit `337f344`, `3.70h`)
+
+- **Host Profile**: macOS workstation (Apple Silicon, Python 3.14), `ego-browser` relay + loopback `oMLX :9999` (`qwen4-oQ4e-mtp`) + launchd Sidecar + per-endpoint `by_url` health cache isolation (PR #65).
+- **Window**: `2026-12-13 18:27-22:09 EST` (`3.70h` wall-clock, frozen `--until 2026-12-13T22:09:00-05:00`).
+- **Status**: Short-window observational sample (**Provisional `82 / 100`**, `82 / 90` operational; **not** a causal A/B).
+
+| Metric | Observed Value | Raw Numerator / Denominator & Notes |
+| :--- | :---: | :--- |
+| **Workload Scope** | `153` offload tasks | `2,403` Antigravity steps (`2,209` Desktop App + `194` CLI), `39` sessions, `195` raw events |
+| **Channel Mix** | `82.4%` Web / `15.0%` AST / `2.6%` Local | `126` `ego-browser`, `23` `tier0-ast` (`0.014s`, `481x`), `4` loopback `oMLX` |
+| **Full-Scope Fresh Input Savings (`eta_in`)** | **`28.22%`** | `7.74M` realized offloaded vs `19.68M` actual billed; ex-TTL: `32.84%`; `Read clawback = 14.1K` (`3` partial events) |
+| **Cache Read Avoidance (`eta_cache`)** | **`34.40%`** | `+300.12M` avoided vs `572.30M` billed cache reads |
+| **Bridge Utilization (`U_bridge`)** | **`66.67%`** | `154 / 231` eligible heavy turns (`guard_bypass = 21`, `silent_heavy = 56`) |
+| **Sidecar Digest Hit Rate (`sidecar_hit`)** | **`79.09%`** | `87 / 110` lookups |
+| **Offload Latency (`p50` / `p95`)** | **`17.48s` / `28.19s`** | Inside `30s` full-score band and `45s` foreground cache cliff |
+| **Prompt-Cache Health & 5-Bucket `mid_zero`** | `cache_hit = 96.68%`, `eff_util = 87.21%` | `mid_zero = 1.25%` (`30` steps): **`expired_redo = 0`**, **`queue_wait = 0`** (`0%` bridge-caused cache loss) |
+| **Reliability & PR #65 Verification** | `0` unclosed, `0` mismatch, `0` `:11435` probes | `195/195` `offload_events` ok, `sidecar.launchd.err.log = 0 B`, `:9999` stayed `healthy=true` continuously; `1` `m2_hook` 360s Web Gemini timeout (`18/19` bridge runs ok, `err_rate = 5.26%`) |
+
+---
+
+### 2. Full-Day macOS Rollup (Observational, `2026-12-13`, `22.15h`)
+
+Included alongside windowed runs to prevent cherry-picking: spans `2026-12-13 00:00-22:09 EST` across both pre-fix morning hours and post-PR #61-#65 runs.
+
+| Metric | Observed Value | Raw Numerator / Denominator & Notes |
+| :--- | :---: | :--- |
+| **Workload Scope** | `536` offload tasks | `11,046` Antigravity steps (`10,017` Desktop App + `1,029` CLI), `121` sessions, `763` raw events |
+| **Channel Mix** | `457` Web / `68` AST / `11` Local | `0` unclosed tasks, `0` telemetry mismatches |
+| **Full-Scope `eta_in` / `eta_cache`** | **`17.52%`** / **`25.53%`** | `21.20M` offloaded vs `99.81M` billed (`ex-TTL 20.94%`, `Read clawback 67.0K`); `+913.70M` cache avoided vs `2,664.89M` |
+| **Adoption, Hit Rate & Latency** | `U_bridge = 65.25%` (`858/1,315`) | `sidecar_hit = 85.96%` (`300/349`); `p50 = 16.25s` / `p95 = 26.89s` |
+| **Cache Health & Full-Day Error Rate** | `cache_hit = 96.39%`, `eff_util = 85.86%` | `mid_zero = 1.63%` (`180` steps; `expired_redo = 0`, `queue_wait = 0`); full-day `err_rate = 12.7%` (`110/126` incl. pre-fix errors) |
+
+---
+
+### 3. Earlier Post-Wave-15 macOS Soak (Observational, Commit `c841da5`, `6.88h`)
 
 - **Host Profile**: macOS workstation (Apple Silicon, Python 3.14), `ego-browser` relay + loopback `oMLX :9999` (`qwen4-oQ4e-mtp`) + launchd Sidecar.
 - **Window**: `2026-12-13 08:41-15:33 EST` (`6.88h` wall-clock).
@@ -57,7 +106,7 @@ agy-bridge doctor --offline
 
 ---
 
-### 2. Pre-Wave-15 Linux 72-Hour Reference (Separate-Host Historical Context)
+### 4. Pre-Wave-15 Linux 72-Hour Reference (Separate-Host Historical Context)
 
 - **Host Profile**: Linux workstation (Ubuntu 20.04, Python 3.8.10), pre-Wave-15 baseline before macOS `oMLX` / `ego-browser` / Wave-15A upgrades.
 - **Window**: `2026-12-10 13:00` to `2026-12-13 13:00 CST` (`72.0h` wall-clock).
@@ -75,7 +124,7 @@ agy-bridge doctor --offline
 
 ---
 
-### 3. Historical `v3.2.0` Local Multi-Repo Reference (11h Run)
+### 5. Historical `v3.2.0` Local Multi-Repo Reference (11h Run)
 
 Relocated from the main README for archival traceability. Represents one continuous `11.0h` local multi-repo coding session (`1,869` AGY steps across `90` sessions + `68` OpenCode V2 interceptions: `62` in-place compactions + `6` `<2ms` Sidecar digest hits; `167` completed offload tasks; pre-guard cache-bust baseline from `76` unguarded transcripts).
 

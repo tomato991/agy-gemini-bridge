@@ -56,15 +56,30 @@ Installed another coding agent later? Run `agy-bridge setup --hosts auto`. Want 
 
 ## Benchmarks & Empirical Telemetry
 
-Actual savings vary by repository size, file lengths, model mix, and session cadence. The table below summarizes our latest observational runs (not causal A/B tests; a same-host paired `>=3` active workdays / `>=300` tasks evaluation is pending). Measure your own workload anytime with `agy-bridge usage --days 7 --show-cost`.
+Actual savings vary by repository size, file lengths, model mix, and session cadence. The tables below pair an **objective 100-point scoring matrix** (usable across any context-offload coding-agent tool) with our latest frozen observational runs (not causal A/B tests; a same-host paired `>=3` active workdays / `>=300` tasks evaluation is pending). Measure your own workload anytime with `agy-bridge usage --days 7 --show-cost`.
 
-| Summary Dimension | `v3.2.0` Local Reference (`11.0h`) | Post-Wave-15 Observational Soak (`6.88h`, `c841da5`) |
-| :--- | :--- | :--- |
-| **Sample Scope & Methodology** | `1,869` AGY steps (`90` sessions) + `68` OpenCode V2 interceptions; `167` tasks | `3,130` AGY steps (`2,941` App + `189` CLI, `44` sessions); `269` tasks (`ego-browser` + AST + loopback `oMLX`) |
-| **Realized Context Savings (Full-Scope)** | **`-26.6%`** fresh input (`-35.8%` ex-TTL); **`-42.4%`** cache reads (`193.12M` avoided); `-90.3%` noisy OpenCode logs | **`-26.17%`** fresh input (`8.74M` offloaded / `24.66M` billed; `-30.43%` ex-TTL); **`-34.99%`** cache reads (`+395.68M` avoided) |
-| **Latency, Cache & Reliability** | `0.0%` thinking-switch bust (`model_switch_guard`); `0.16%` active miss; `95.9%` autopilot done (`0` unclosed) | `p50 15.76s` / `p95 24.83s`; `sidecar_hit 87.94%` (`175/199`); `U_bridge 68.75%`; `eff_util 89.7%` (`100/100` recent jobs done) |
+### Latest Observational Telemetry
 
-> Full raw numerators/denominators, separate-host pre-Wave-15 `72h` Linux reference, exclusion rules, and reproducible CLI commands live in **[docs/benchmarks/README.md](docs/benchmarks/README.md)**.
+| Summary Dimension | Post-PR #65 Soak (`3.70h`, `337f344`) | Full-Day Rollup (`22.15h`, `2026-12-13`) | `v3.2.0` Local Reference (`11.0h`) |
+| :--- | :--- | :--- | :--- |
+| **Sample Scope & Mix** | `2,403` AGY steps (`2,209` App + `194` CLI, `39` sess); `153` tasks (`126` Web / `23` AST / `4` loopback `oMLX`) | `11,046` AGY steps (`10,017` App + `1,029` CLI, `121` sess); `536` tasks (includes pre-fix hours) | `1,869` AGY steps (`90` sess) + `68` OpenCode V2 interceptions; `167` tasks |
+| **Realized Savings (Full-Scope)** | **`-28.22%`** fresh input (`7.74M` offloaded / `19.68M` billed; `-32.84%` ex-TTL); **`-34.40%`** cache (`+300.12M`); `Read clawback 14.1K` | **`-17.52%`** fresh input (`21.20M` / `99.81M`; `-20.94%` ex-TTL); **`-25.53%`** cache (`+913.70M`); `Read clawback 67.0K` | **`-26.6%`** fresh input (`-35.8%` ex-TTL); **`-42.4%`** cache (`+193.12M`); `-90.3%` noisy OpenCode logs |
+| **Latency, Cache & Reliability** | `p50 17.48s` / `p95 28.19s`; `cache_hit 96.68%`; `expired_redo=0` & `queue_wait=0`; `U_bridge 66.67%`; `sidecar_hit 79.09%`; `0` `:11435` mis-probes; `18/19` runs ok (`1` 360s Web timeout) | `p50 16.25s` / `p95 26.89s`; `cache_hit 96.39%`; `expired_redo=0` & `queue_wait=0`; `U_bridge 65.25%`; `sidecar_hit 85.96%` (`300/349`); `0` unclosed/mismatch | `0.0%` thinking-switch bust (`model_switch_guard`); `0.16%` active miss; `95.9%` autopilot done (`0` unclosed) |
+
+### Objective 100-Point Evaluation Scoring Matrix
+
+Designed to prevent vanity benchmarks (such as raw single-call compression ratios or dropping failed runs). Any context-offload tool can be scored on the same 5 pillars; **hard caps** prevent gaming one metric at the expense of cache stability or statistical rigor:
+
+| Evaluation Pillar | Weight | Objective Criteria & Anti-Gaming Hard Gates | `337f344` (`3.70h`) Score |
+| :--- | :---: | :--- | :---: |
+| **1. Realized Context Savings** | **30 pts** | Full-scope `eta_in` after `Read clawback` (`>=30%` = 18, `>=25%` = 15, `>=18%` = 11) + `eta_cache` (`>=35%` = 12, `>=25%` = 9). Single-call compression ratios and `ex-TTL` alone score `0`. | **`24 / 30`** (`28.22%` = 15; `34.40%` = 9) |
+| **2. Prompt-Cache Safety** | **25 pts** | Bridge-caused `mid_zero` (`expired_redo + queue_wait` `0%` = 12) + `eff_util` (`>=85%` = 8) + `cache_hit` (`>=95%` = 5). **Hard cap**: if bridge-caused `mid_zero > 2%`, total score caps at `<= 60`. | **`25 / 25`** (`0` / `0`; `87.21%`; `96.68%`) |
+| **3. Adoption, Hit Rate & Latency** | **20 pts** | `p95 <= 30s` (8, `<=45s` = 5, `>45s` = 0) + `U_bridge >= 65%` (6) + `sidecar_hit >= 75%` (6). Exposes `guard_bypass`/`silent_heavy` leaks and idle background waste. | **`20 / 20`** (`28.19s`; `66.67%`; `79.09%`) |
+| **4. Reliability & Accounting** | **15 pts** | `unclosed = 0` & `mismatches = 0` (5) + `err_rate <= 2%` (6, `<=6%` = 4, `>10%` = 0) + unified App+CLI / synthetic-excluded ledger (4). Dropping failures disqualifies the run. | **`13 / 15`** (`0/0` = 5; `5.26%` = 4; ledger = 4) |
+| **5. Causal & Quality Closure** | **10 pts** | Same-host paired/holdout (`>=3` active workdays & `>=300` tasks) proving net `eta_net` (5) + `wave15a_canary_gate` quality closure (5). **Hard cap**: max `90/100` (`Provisional`) until closed. | **`0 / 10`** *(Pending: `COLLECTING`)* |
+| **Total** | **100 pts** | **Operational Score (`P1-P4`: `82 / 90`) + Causal/Quality (`P5`: `0 / 10`)** | **`82 / 100` (`Provisional`)** |
+
+> Full scoring bands, raw numerators/denominators, pre-Wave-15 `72h` Linux reference, exclusion rules, and reproducible CLI commands live in **[docs/benchmarks/README.md](docs/benchmarks/README.md)**.
 
 ---
 
