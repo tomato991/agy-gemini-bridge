@@ -41,9 +41,9 @@ Any coding-agent context-offload tool can be evaluated against the following 5-p
 
 | Pillar | Weight | Sub-Metric Scoring Bands | Anti-Gaming Hard Gate | `337f344` (`3.70h`) Score |
 | :--- | :---: | :--- | :--- | :---: |
-| **1. Realized Context Savings** | **30** | Full-scope `eta_in` (after `Read clawback`, incl. TTL): `>=30%` -> 18, `>=25%` -> 15, `>=18%` -> 11, `>=10%` -> 6, `<10%` -> 0. `eta_cache`: `>=35%` -> 12, `>=25%` -> 9, `>=15%` -> 5, `<10%` -> 0. | Single-call compression ratios (`34x`/`480x`) and `ex-TTL` alone score `0`. | **24 / 30** (`15 + 9`) |
-| **2. Prompt-Cache Safety** | **25** | Bridge-caused `mid_zero` (`expired_redo + queue_wait` step share): `0%` -> 12, `<=0.5%` -> 8, `<=2%` -> 4, `>2%` -> 0. `eff_util`: `>=85%` -> 8, `>=78%` -> 5, `<70%` -> 0. `cache_hit`: `>=95%` -> 5, `>=90%` -> 3. | If bridge-caused `mid_zero > 2%`, total score is hard-capped at `<= 60`. | **25 / 25** (`12 + 8 + 5`) |
-| **3. Adoption, Hit Rate & Latency** | **20** | `p95`: `<=30s` -> 8, `<=45s` -> 5, `>45s` -> 0. `U_bridge`: `>=65%` -> 6, `>=50%` -> 4, `<30%` -> 0. `sidecar_hit`: `>=75%` -> 6, `>=50%` -> 3, `<15%` -> 0. | Penalizes `guard_bypass`/`silent_heavy` leakage and unconsumed background prefetch. | **20 / 20** (`8 + 6 + 6`) |
+| **1. Realized Context Savings** | **30** | Full-scope `eta_in` (net of `Read clawback`, incl. TTL): `>=30%` -> 18, `>=25%` -> 15, `>=18%` -> 11, `>=10%` -> 6, `<10%` -> 0. `eta_cache`: `>=35%` -> 12, `>=25%` -> 9, `>=15%` -> 5, `>=10%` -> 2, `<10%` -> 0. | Single-call compression ratios (`34x`/`480x`) and `ex-TTL` alone score `0`. | **24 / 30** (`15 + 9`) |
+| **2. Prompt-Cache Safety** | **25** | Bridge-caused `mid_zero` (`expired_redo + queue_wait` step share): `0%` -> 12, `<=0.5%` -> 8, `<=2%` -> 4, `>2%` -> 0. `eff_util`: `>=85%` -> 8, `>=78%` -> 5, `>=70%` -> 2, `<70%` -> 0. `cache_hit`: `>=95%` -> 5, `>=90%` -> 3, `<90%` -> 0. | If bridge-caused `mid_zero > 2%`, total score is hard-capped at `<= 60`. | **25 / 25** (`12 + 8 + 5`) |
+| **3. Adoption, Hit Rate & Latency** | **20** | `p95`: `<=30s` -> 8, `<=45s` -> 5, `>45s` -> 0. `U_bridge`: `>=65%` -> 6, `>=50%` -> 4, `>=30%` -> 2, `<30%` -> 0. `sidecar_hit`: `>=75%` -> 6, `>=50%` -> 3, `>=15%` -> 1, `<15%` -> 0. | Penalizes `guard_bypass`/`silent_heavy` leakage and unconsumed background prefetch. | **20 / 20** (`8 + 6 + 6`) |
 | **4. Reliability & Accounting Integrity** | **15** | `unclosed = 0` & `mismatches = 0` -> 5. `err_rate`: `<=2%` -> 6, `<=6%` -> 4, `<=10%` -> 2, `>10%` -> 0. Unified App+CLI / synthetic-excluded ledger -> 4. | Failing/timed-out runs must stay in denominators; dropping errors invalidates the score. | **13 / 15** (`5 + 4 + 4`) |
 | **5. Causal & Quality Closure** | **10** | Same-host paired/holdout (`>=3` active workdays & `>=300` tasks) proving net `eta_net` -> 5. `wave15a_canary_gate` quality closure (`Wilson 95%` reread upper bound, `false_truncations = 0`, `edit_acceptance_delta_pp`) -> 5. | Unmet Pillar 5 hard-caps total at `90/100` (`Provisional`) and blocks causal leaderboard promotion. | **0 / 10** (`COLLECTING`) |
 | **Total** | **100** | **`P1-P4` Operational (`82 / 90`) + `P5` Causal/Quality (`0 / 10`)** | Hard cap active (`Provisional`) | **82 / 100** |
@@ -82,7 +82,7 @@ Included alongside windowed runs to prevent cherry-picking: spans `2026-12-13 00
 | **Channel Mix** | `457` Web / `68` AST / `11` Local | `0` unclosed tasks, `0` telemetry mismatches |
 | **Full-Scope `eta_in` / `eta_cache`** | **`17.52%`** / **`25.53%`** | `21.20M` offloaded vs `99.81M` billed (`ex-TTL 20.94%`, `Read clawback 67.0K`); `+913.70M` cache avoided vs `2,664.89M` |
 | **Adoption, Hit Rate & Latency** | `U_bridge = 65.25%` (`858/1,315`) | `sidecar_hit = 85.96%` (`300/349`); `p50 = 16.25s` / `p95 = 26.89s` |
-| **Cache Health & Full-Day Error Rate** | `cache_hit = 96.39%`, `eff_util = 85.86%` | `mid_zero = 1.63%` (`180` steps; `expired_redo = 0`, `queue_wait = 0`); full-day `err_rate = 12.7%` (`110/126` incl. pre-fix errors) |
+| **Cache Health & Full-Day Error Rate** | `cache_hit = 96.39%`, `eff_util = 85.86%` | `mid_zero = 1.63%` (`180` steps; `expired_redo = 0`, `queue_wait = 0`); full-day `err_rate = 12.70%` (`16/126` errored, `110/126` ok, incl. pre-fix errors) |
 
 ---
 
