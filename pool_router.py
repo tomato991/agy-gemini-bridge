@@ -1031,17 +1031,17 @@ def generate_local_4b_digest(rel_path, code_text, *, endpoint=None, timeout_s=15
         endpoint = profile["local_llm_url"]
         if profile["local_llm_source"] == "omlx":
             c["local_llm_model"] = profile["local_llm_model"]
-    ep = str(endpoint).strip().rstrip("/") or "http://127.0.0.1:11435"
+    ep = (str(endpoint).strip() if endpoint is not None else "").rstrip("/") or "http://127.0.0.1:11435"
     chat_url = ep if ep.endswith("/v1/chat/completions") else (f"{ep}/chat/completions" if ep.endswith("/v1") else f"{ep}/v1/chat/completions")
     ttl = float(c.get("local_llm_health_ttl_s", DEFAULT_LOCAL_HEALTH_TTL_S) or DEFAULT_LOCAL_HEALTH_TTL_S)
-    ok, info = probe_local_llm_cached(chat_url, ttl_s=ttl, allow_live_probe=True, probe_timeout_s=0.5)
+    ke = str(c.get("local_llm_api_key_env") or "").strip() or None
+    ok, info = probe_local_llm_cached(chat_url, ttl_s=ttl, allow_live_probe=True, probe_timeout_s=0.5, api_key_env=ke)
     if not ok:
         return None
     import urllib.error, urllib.request
     models = info.get("models") if isinstance(info, dict) else None
     eff_model = str(model or c.get("local_llm_model") or (models[0] if isinstance(models, list) and models else "") or DEFAULT_LOCAL_LLM_MODEL).strip() or DEFAULT_LOCAL_LLM_MODEL
-    ke = str(c.get("local_llm_api_key_env") or "").strip() or None
-    hdrs = _bu().build_local_llm_headers(ke, content_type_json=True)
+    hdrs = _bu().build_local_llm_headers(ke, content_type_json=True, llm_url=chat_url)
     sys_p = "You are a concise structural code summarizer. Summarize purpose, public symbols, state/invariants, cross-module dependencies, and edge-case traps strictly from the actual code excerpt. NEVER invent or estimate line numbers (deterministic line numbers are provided separately by the scanner)."
     opener = (globals().get("_loopback_opener") or _bu()._loopback_opener)()
     lim = int(c.get("local_digest_max_chars") or DEFAULT_LOCAL_DIGEST_MAX_CHARS)
