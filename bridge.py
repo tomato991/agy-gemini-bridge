@@ -2440,6 +2440,7 @@ _CLI_SPECS = (
     ("eval-context", "Run Poteto 4-step context inventory, leak audit, and blinded ablation", (f"--repo={_REPO_DEFAULT}", "--replicates:int=3", "--prune-delta:float=2.0", "--baseline-ref=HEAD~1", "--seed:int=42", "--out-md", "--out-json", "--json!")),
     ("sidecar", "Manage out-of-band Swarm Sidecar co-processor (start | stop | status | once | watch-swarm)", (("action", {"nargs": "?", "default": "status", "choices": ("start", "stop", "status", "once", "watch-swarm")}), "--foreground!", "--interval:float", "--timeout:float", "--dry-run!", "--board", "--poll-interval:float", "--max-chars:int", "--json!")),
     ("collab", "agy-bridge collab {start,report,finish,list,render,wt} (SQLite WAL sessions & .worktrees)", (("cli_args", {"nargs": "REMAINDER", "default": []}),)),
+    ("scheduled", "agy-bridge scheduled {init,allow,import,record-skip,digest} (validated 05_SCHEDULED cloud results & quarantine)", (("cli_args", {"nargs": "REMAINDER", "default": []}),)),
 )
 
 def _parse_opt(spec: Any, track_cls: Any = None) -> Tuple[str, Dict[str, Any]]:
@@ -2628,6 +2629,12 @@ def cmd_sidecar(args: argparse.Namespace) -> int:
 
 def cmd_collab(args: argparse.Namespace) -> int:
     return _call_module_cli_main("collab_sessions", getattr(args, "cli_args", None) or ())
+
+def cmd_scheduled(args: argparse.Namespace) -> int:
+    sub_argv = list(getattr(args, "cli_args", None) or ())
+    if (br := getattr(args, "bridge_root", None)) is not None and str(br).strip() and "--bridge-root" not in sub_argv:
+        sub_argv = ["--bridge-root", str(br), *sub_argv]
+    return _call_module_cli_main("agent_guard", sub_argv)
 
 def _flatten_csv(raw: Optional[Sequence[Any]]) -> Optional[List[str]]:
     if not raw:

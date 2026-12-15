@@ -1,0 +1,17 @@
+{
+  "skill_name": "agy-bridge-auditor",
+  "skill_version": "1.0.0",
+  "template_file": "SKILL.md",
+  "template_sha256": "61d17ce3869b461fa175ef44bf91ad31c5a86a27acd0f572b6318008fda3f7ed",
+  "slot_allowlist": [
+    "01_PROTOCOL.txt",
+    "02_ACTIVE_TASK.txt",
+    "03_CODE_SNAPSHOT.txt",
+    "04_LATEST_DIFF.txt",
+    "05_CONTEXT_EXTRA.txt"
+  ],
+  "result_schema_version": "1",
+  "read_only": true,
+  "install_mode": "manual_ui_only",
+  "description": "Deterministic read-only engineering auditor for AGY_GEMINI_BRIDGE/06_GEM_SLOTS."
+}

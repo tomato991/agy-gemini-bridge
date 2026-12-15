@@ -1,0 +1,964 @@
+#!/usr/bin/env python3
+"""Gemini Agent surface guard, validated 05_SCHEDULED ingest, pinned web skills, and Workspace compliance audit."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from _bridge_util import _atomic_write_json, _atomic_write_text, _parse_iso_epoch, _utc_now_iso
+
+VALID_SURFACES = ("chat", "task")
+DEFAULT_SURFACE = "chat"
+SCHEDULED_SCHEMA_VERSION = "1"
+DEFAULT_MAX_SCHEDULED_BYTES = 262144
+DEFAULT_MAX_AGE_HOURS = 48.0
+DEFAULT_GRACE_MINUTES = 60
+WORKSPACE_MCP_ENFORCEMENT_DATE = "2027-02-01"
+
+FIXED_GEM_SLOTS = frozenset((
+    "01_PROTOCOL.txt",
+    "02_ACTIVE_TASK.txt",
+    "03_CODE_SNAPSHOT.txt",
+    "04_LATEST_DIFF.txt",
+    "05_CONTEXT_EXTRA.txt",
+))
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_RESULT_HEADER_RE = re.compile(r"(?m)^#\s*Result:\s*([A-Za-z0-9._:/-]+)\s*$")
+_LIMIT_BANNER_RE = re.compile(
+    r"(?:limit\s+reached|usage\s+limit|quota\s+(?:exceeded|reached)|"
+    r"tasks?\s+will\s+be\s+available\s+again|reached\s+your\s+current\s+(?:usage\s+)?limit|"
+    r"upgrade\s+for\s+higher\s+limits|too\s+many\s+requests|try\s+again\s+later)",
+    re.I,
+)
+_RESET_HINT_RE = re.compile(
+    r"(?:resets?\s+(?:at\s+)?([A-Za-z0-9: ]{3,32})|"
+    r"available\s+again\s+(?:on\s+|at\s+)?([A-Za-z0-9: ]{3,32}))",
+    re.I,
+)
+_SECRET_RE = re.compile(
+    r"(?:AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|"
+    r"gho_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{16,}|"
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)"
+)
+_UNTRUSTED_POLICY_RE = re.compile(
+    r"(?i)(?:\b(?:grant_local_tool|execute_local_shell|override_bridge_policy|"
+    r"disable_sandbox_guard|bypass_allowlist)\b)"
+)
+_CJK_OR_EMOJI_RE = re.compile(r"[\u4e00-\u9fff\U0001F300-\U0001FAFF\u2600-\u27BF]")
+_HOST_PATH_RE = re.compile(
+    r"(?:/ho" + r"me/(?!alice\b|bob\b|user\b|dev\b)[A-Za-z0-9._-]+|"
+    r"/Use" + r"rs/(?!alice\b|bob\b|user\b|dev\b)[A-Za-z0-9._-]+|"
+    r"192\.168\.\d+\.\d+)"
+)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_text(text: str) -> str:
+    return _sha256_bytes(text.encode("utf-8"))
+
+
+def _validate_safe_id(value: str, label: str) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned or ".." in cleaned or "/" in cleaned or "\\" in cleaned or not _SAFE_ID_RE.match(cleaned):
+        raise ValueError(f"Invalid {label}: {value!r} (must match ^[A-Za-z0-9._-]{{1,64}}$ without '..')")
+    return cleaned
+
+
+def _parse_reset_hint(banner_text: str) -> Optional[str]:
+    match = _RESET_HINT_RE.search(banner_text or "")
+    if not match:
+        return None
+    raw = (match.group(1) or match.group(2) or "").strip(" .,;:")
+    return raw[:48] if raw else None
+
+
+def detect_quota_limit_banner(snapshot: Dict[str, Any]) -> Tuple[bool, Optional[str], str]:
+    """Detect Gemini Task/Agent quota exhaustion from structural and textual cues."""
+    banner = str(snapshot.get("limit_banner_text") or "").strip()
+    has_flag = bool(snapshot.get("has_limit_banner"))
+    disabled = bool(snapshot.get("composer_disabled"))
+    upgrade_cta = bool(snapshot.get("has_upgrade_cta"))
+    usage_cta = bool(snapshot.get("has_usage_cta"))
+    text_hit = bool(banner and _LIMIT_BANNER_RE.search(banner))
+    structural_hit = bool(disabled and (upgrade_cta or usage_cta))
+    if not (has_flag or text_hit or structural_hit):
+        return False, None, ""
+    reason = banner[:180] if banner else ("composer_disabled_with_limit_cta" if structural_hit else "limit_banner_detected")
+    return True, _parse_reset_hint(banner), reason
+
+
+def evaluate_surface_preflight(
+    snapshot: Dict[str, Any],
+    *,
+    requested_surface: str = DEFAULT_SURFACE,
+    allow_task_surface: bool = False,
+    already_switched: bool = False,
+    max_inflight_tasks: int = 1,
+) -> Dict[str, Any]:
+    """Fail-closed preflight state machine protecting Chat mode and gating Task mode.
+
+    Invariants:
+    - Default requested surface is strictly "chat".
+    - Never silently fall back from "task" to "chat" or paid API.
+    - Never submit into "task" when "chat" was requested, nor when quota/auth/checkpoint blocks apply.
+    """
+    req = str(requested_surface or "").strip().lower()
+    if req not in VALID_SURFACES:
+        return {
+            "ok": False,
+            "action": "abort",
+            "error_code": "INVALID_SURFACE",
+            "error": f"Unsupported surface {requested_surface!r}; expected one of: {', '.join(VALID_SURFACES)}.",
+            "requested_surface": req,
+            "fallback_allowed": False,
+            "resend_allowed": False,
+        }
+    if req == "task" and not allow_task_surface:
+        return {
+            "ok": False,
+            "action": "abort",
+            "error_code": "TASK_SURFACE_DISABLED",
+            "error": "Gemini Task surface is disabled by P0 policy; no silent fallback to Chat or API is permitted.",
+            "requested_surface": req,
+            "fallback_allowed": False,
+            "resend_allowed": False,
+        }
+    if not isinstance(snapshot, dict):
+        return {
+            "ok": False,
+            "action": "abort",
+            "error_code": "SURFACE_UNKNOWN",
+            "error": "Surface preflight snapshot missing or malformed; refusing to submit.",
+            "requested_surface": req,
+            "fallback_allowed": False,
+            "resend_allowed": False,
+        }
+
+    auth_err = str(snapshot.get("auth_error") or "").strip()
+    if auth_err or snapshot.get("login_changed") or snapshot.get("human_checkpoint"):
+        detail = auth_err or ("login_changed" if snapshot.get("login_changed") else "human_checkpoint_required")
+        return {
+            "ok": False,
+            "action": "abort",
+            "error_code": "AUTH_OR_CHECKPOINT_REQUIRED",
+            "error": f"Blocked before submit due to authentication or human approval checkpoint ({detail}).",
+            "requested_surface": req,
+            "detail": detail,
+            "fallback_allowed": False,
+            "resend_allowed": False,
+        }
+
+    active = str(snapshot.get("active_surface") or "none").strip().lower()
+    has_chat_toggle = bool(snapshot.get("has_chat_toggle"))
+    has_task_toggle = bool(snapshot.get("has_task_toggle"))
+    quota_hit, reset_hint, quota_reason = detect_quota_limit_banner(snapshot)
+
+    if req == "chat":
+        if active == "task":
+            if not already_switched and has_chat_toggle:
+                return {
+                    "ok": False,
+                    "action": "switch_to_chat",
+                    "error_code": "SURFACE_SWITCH_REQUIRED",
+                    "error": "Composer is on Task surface while Chat surface was requested; switching to Chat before submit.",
+                    "requested_surface": req,
+                    "active_surface": active,
+                    "fallback_allowed": False,
+                    "resend_allowed": False,
+                }
+            return {
+                "ok": False,
+                "action": "abort",
+                "error_code": "SURFACE_MISMATCH",
+                "error": "Composer remained on Task surface; refusing to submit a Chat request into Task.",
+                "requested_surface": req,
+                "active_surface": active,
+                "fallback_allowed": False,
+                "resend_allowed": False,
+            }
+        if active not in ("chat", "none"):
+            return {
+                "ok": False,
+                "action": "abort",
+                "error_code": "SURFACE_MISMATCH",
+                "error": f"Ambiguous composer surface {active!r}; refusing to submit.",
+                "requested_surface": req,
+                "active_surface": active,
+                "fallback_allowed": False,
+                "resend_allowed": False,
+            }
+        if quota_hit:
+            return {
+                "ok": False,
+                "action": "abort",
+                "error_code": "TASK_QUOTA_EXHAUSTED",
+                "error": f"Gemini composer blocked by usage limit banner ({quota_reason}).",
+                "requested_surface": req,
+                "active_surface": active,
+                "reset_hint": reset_hint,
+                "fallback_allowed": False,
+                "resend_allowed": False,
+            }
+        return {
+            "ok": True,
+            "action": "proceed",
+            "error_code": "",
+            "requested_surface": req,
+            "active_surface": active,
+            "fallback_allowed": False,
+            "resend_allowed": False,
+        }
+
+    # Explicit opt-in Task surface (P1 path when allow_task_surface=True)
+    if int(snapshot.get("inflight_tasks") or 0) >= max(1, int(max_inflight_tasks)):
+        return {
+            "ok": False,
+            "action": "abort",
+            "error_code": "TASK_CONCURRENCY_LIMIT",
+            "error": "An isolated Gemini Task is already in flight; refusing concurrent Task launch.",
+            "requested_surface": req,
+            "active_surface": active,
+            "fallback_allowed": False,
+            "resend_allowed": False,
+        }
+    if active != "task":
+        if not already_switched and has_task_toggle:
+            return {
+                "ok": False,
+                "action": "switch_to_task",
+                "error_code": "SURFACE_SWITCH_REQUIRED",
+                "error": "Composer is not on Task surface; switching explicitly to Task.",
+                "requested_surface": req,
+                "active_surface": active,
+                "fallback_allowed": False,
+                "resend_allowed": False,
+            }
+        return {
+            "ok": False,
+            "action": "abort",
+            "error_code": "SURFACE_MISMATCH",
+            "error": f"Could not verify Task surface (active={active!r}); refusing silent fallback to Chat.",
+            "requested_surface": req,
+            "active_surface": active,
+            "fallback_allowed": False,
+            "resend_allowed": False,
+        }
+    if quota_hit:
+        return {
+            "ok": False,
+            "action": "abort",
+            "error_code": "TASK_QUOTA_EXHAUSTED",
+            "error": f"Gemini Task quota exhausted ({quota_reason}); refusing silent fallback or retry.",
+            "requested_surface": req,
+            "active_surface": active,
+            "reset_hint": reset_hint,
+            "fallback_allowed": False,
+            "resend_allowed": False,
+        }
+    return {
+        "ok": True,
+        "action": "proceed",
+        "error_code": "",
+        "requested_surface": req,
+        "active_surface": active,
+        "fallback_allowed": False,
+        "resend_allowed": False,
+    }
+
+
+# ---------------------------------------------------------------------------
+# S2: 05_SCHEDULED Validated Result Importer, Quarantine & Window Accounting
+# ---------------------------------------------------------------------------
+
+def _scheduled_paths(bridge_root: Path) -> Dict[str, Path]:
+    base = Path(bridge_root).expanduser().resolve() / "05_SCHEDULED"
+    return {
+        "base": base,
+        "allowlist": base / "allowlist.json",
+        "ledger": base / "ledger.json",
+        "results": base / "results",
+        "quarantine": base / "quarantine",
+    }
+
+
+def _load_json_dict(path: Path, default: Dict[str, Any]) -> Dict[str, Any]:
+    if not path.is_file():
+        return dict(default)
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else dict(default)
+    except (OSError, ValueError):
+        return dict(default)
+
+
+def init_scheduled_bus(bridge_root: Path, *, force: bool = False) -> Dict[str, Any]:
+    """Initialize 05_SCHEDULED allowlist, ledger, results, and quarantine directories atomically."""
+    p = _scheduled_paths(bridge_root)
+    p["base"].mkdir(parents=True, exist_ok=True)
+    p["results"].mkdir(parents=True, exist_ok=True)
+    p["quarantine"].mkdir(parents=True, exist_ok=True)
+    allow_default = {
+        "schema_version": SCHEDULED_SCHEMA_VERSION,
+        "default_max_bytes": DEFAULT_MAX_SCHEDULED_BYTES,
+        "default_max_age_hours": DEFAULT_MAX_AGE_HOURS,
+        "default_grace_minutes": DEFAULT_GRACE_MINUTES,
+        "schedules": {},
+    }
+    ledger_default = {
+        "schema_version": SCHEDULED_SCHEMA_VERSION,
+        "updated_at": _utc_now_iso(),
+        "windows": {},
+    }
+    if force or not p["allowlist"].is_file():
+        _atomic_write_json(p["allowlist"], allow_default)
+    if force or not p["ledger"].is_file():
+        _atomic_write_json(p["ledger"], ledger_default)
+    return {
+        "ok": True,
+        "scheduled_root": str(p["base"]),
+        "allowlist_path": str(p["allowlist"]),
+        "ledger_path": str(p["ledger"]),
+    }
+
+
+def register_schedule_allowlist(
+    bridge_root: Path,
+    schedule_id: str,
+    *,
+    allowed_source_ids: Sequence[str],
+    cadence_hours: float = 24.0,
+    grace_minutes: int = DEFAULT_GRACE_MINUTES,
+    max_bytes: int = DEFAULT_MAX_SCHEDULED_BYTES,
+    max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    expected_schema_version: str = SCHEDULED_SCHEMA_VERSION,
+    expected_skill_version: Optional[str] = None,
+    read_only: bool = True,
+) -> Dict[str, Any]:
+    """Register or update an allowlisted schedule entry in 05_SCHEDULED/allowlist.json."""
+    sid = _validate_safe_id(schedule_id, "schedule_id")
+    srcs = [str(s).strip() for s in allowed_source_ids if str(s).strip()]
+    if not srcs:
+        raise ValueError("allowed_source_ids must contain at least one non-empty source identifier")
+    if not read_only:
+        raise ValueError("05_SCHEDULED allowlist only permits read_only=True schedules")
+    init_scheduled_bus(bridge_root, force=False)
+    p = _scheduled_paths(bridge_root)
+    allow = _load_json_dict(p["allowlist"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "schedules": {}})
+    schedules = allow.setdefault("schedules", {})
+    schedules[sid] = {
+        "schedule_id": sid,
+        "allowed_source_ids": list(dict.fromkeys(srcs)),
+        "expected_schema_version": str(expected_schema_version or SCHEDULED_SCHEMA_VERSION),
+        "expected_skill_version": str(expected_skill_version).strip() if expected_skill_version else None,
+        "cadence_hours": float(max(0.25, cadence_hours)),
+        "grace_minutes": int(max(1, grace_minutes)),
+        "max_bytes": int(max(256, max_bytes)),
+        "max_age_hours": float(max(0.5, max_age_hours)),
+        "read_only": True,
+        "updated_at": _utc_now_iso(),
+    }
+    _atomic_write_json(p["allowlist"], allow)
+    return {"ok": True, "entry": schedules[sid], "allowlist_path": str(p["allowlist"])}
+
+
+def _quarantine_payload(
+    paths: Dict[str, Path],
+    *,
+    reason: str,
+    schedule_id: str,
+    source_id: str,
+    window_key: str,
+    content: str,
+    content_sha256: str,
+    detail: str,
+) -> Path:
+    safe_reason = re.sub(r"[^a-z0-9_-]+", "_", str(reason or "rejected").lower()).strip("_") or "rejected"
+    qdir = paths["quarantine"] / safe_reason
+    qdir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    stem = f"{stamp}_{content_sha256[:12]}"
+    payload_path = qdir / f"{stem}.md"
+    meta_path = qdir / f"{stem}.meta.json"
+    _atomic_write_text(payload_path, content[: DEFAULT_MAX_SCHEDULED_BYTES * 2])
+    _atomic_write_json(
+        meta_path,
+        {
+            "quarantined_at": _utc_now_iso(),
+            "reason": safe_reason,
+            "detail": detail,
+            "schedule_id": schedule_id,
+            "source_id": source_id,
+            "window_key": window_key,
+            "content_sha256": content_sha256,
+            "bytes": len(content.encode("utf-8", errors="replace")),
+        },
+    )
+    return payload_path
+
+
+def ingest_scheduled_result(
+    bridge_root: Path,
+    *,
+    schedule_id: str,
+    source_id: str,
+    window_key: str,
+    content: str,
+    schema_version: str = SCHEDULED_SCHEMA_VERSION,
+    produced_at: Optional[str] = None,
+    skill_version: Optional[str] = None,
+    require_result_header: bool = True,
+    now_epoch: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Validate and atomically ingest a cloud-scheduled result into 05_SCHEDULED/results/.
+
+    Unverified, oversized, stale, conflicting, or policy-violating payloads are quarantined
+    and never overwrite accepted results.
+    """
+    init_scheduled_bus(bridge_root, force=False)
+    paths = _scheduled_paths(bridge_root)
+    raw_text = str(content or "")
+    raw_bytes = raw_text.encode("utf-8", errors="replace")
+    digest = _sha256_bytes(raw_bytes)
+    src = str(source_id or "").strip()
+    now_ts = float(time.time() if now_epoch is None else now_epoch)
+
+    try:
+        sid = _validate_safe_id(schedule_id, "schedule_id")
+        wkey = _validate_safe_id(window_key, "window_key")
+    except ValueError as exc:
+        qpath = _quarantine_payload(
+            paths, reason="invalid_identifier", schedule_id=str(schedule_id),
+            source_id=src, window_key=str(window_key), content=raw_text,
+            content_sha256=digest, detail=str(exc),
+        )
+        return {"ok": False, "status": "QUARANTINED", "reason": "invalid_identifier", "detail": str(exc), "quarantine_path": str(qpath)}
+
+    allow = _load_json_dict(paths["allowlist"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "schedules": {}})
+    entry = (allow.get("schedules") or {}).get(sid)
+
+    def _reject(reason: str, detail: str) -> Dict[str, Any]:
+        qpath = _quarantine_payload(
+            paths, reason=reason, schedule_id=sid, source_id=src, window_key=wkey,
+            content=raw_text, content_sha256=digest, detail=detail,
+        )
+        return {
+            "ok": False,
+            "status": "QUARANTINED",
+            "reason": reason,
+            "detail": detail,
+            "schedule_id": sid,
+            "window_key": wkey,
+            "content_sha256": digest,
+            "quarantine_path": str(qpath),
+        }
+
+    if not isinstance(entry, dict):
+        return _reject("unregistered_schedule", f"Schedule {sid!r} is not registered in allowlist.json.")
+    if entry.get("read_only") is not True:
+        return _reject("write_schedule_forbidden", f"Schedule {sid!r} is not marked read_only=true.")
+    allowed_sources = [str(x).strip() for x in (entry.get("allowed_source_ids") or ()) if str(x).strip()]
+    if not src or src not in allowed_sources:
+        return _reject("untrusted_source", f"Source {src!r} is not in allowlist for schedule {sid!r}.")
+    expected_sv = str(entry.get("expected_schema_version") or SCHEDULED_SCHEMA_VERSION)
+    if str(schema_version or "").strip() != expected_sv:
+        return _reject("schema_mismatch", f"Schema version {schema_version!r} does not match expected {expected_sv!r}.")
+    if not raw_text.strip():
+        return _reject("empty_payload", "Scheduled payload is empty.")
+    max_bytes = int(entry.get("max_bytes") or allow.get("default_max_bytes") or DEFAULT_MAX_SCHEDULED_BYTES)
+    if len(raw_bytes) > max_bytes:
+        return _reject("oversized_payload", f"Payload size {len(raw_bytes)} exceeds max_bytes={max_bytes}.")
+    if produced_at:
+        prod_ts = _parse_iso_epoch(produced_at)
+        if prod_ts is None:
+            return _reject("invalid_timestamp", f"Unparseable produced_at timestamp: {produced_at!r}.")
+        max_age_h = float(entry.get("max_age_hours") or allow.get("default_max_age_hours") or DEFAULT_MAX_AGE_HOURS)
+        if now_ts - prod_ts > max_age_h * 3600.0:
+            return _reject("stale_payload", f"Payload age exceeds max_age_hours={max_age_h}.")
+    expected_skill = entry.get("expected_skill_version")
+    if expected_skill and str(skill_version or "").strip() != str(expected_skill).strip():
+        return _reject(
+            "skill_version_drift",
+            f"Reported skill_version {skill_version!r} does not match pinned {expected_skill!r}.",
+        )
+    if require_result_header and not _RESULT_HEADER_RE.search(raw_text):
+        return _reject("missing_result_header", "Payload missing required '# Result: <id>' header.")
+    if _SECRET_RE.search(raw_text) or _UNTRUSTED_POLICY_RE.search(raw_text):
+        return _reject("policy_or_secret_violation", "Payload contains secret material or forbidden local policy directive.")
+
+    ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
+    windows = ledger.setdefault("windows", {})
+    rec_key = f"{sid}/{wkey}"
+    existing = windows.get(rec_key)
+    if isinstance(existing, dict) and existing.get("status") == "RECEIVED":
+        if existing.get("content_sha256") == digest:
+            return {
+                "ok": True,
+                "status": "DUPLICATE_IDEMPOTENT",
+                "schedule_id": sid,
+                "window_key": wkey,
+                "content_sha256": digest,
+                "result_path": existing.get("result_path"),
+            }
+        return _reject(
+            "conflicting_duplicate",
+            f"Window {rec_key} already accepted sha256={existing.get('content_sha256')}; refusing overwrite with {digest}.",
+        )
+
+    res_dir = paths["results"] / sid
+    res_dir.mkdir(parents=True, exist_ok=True)
+    result_path = res_dir / f"{wkey}.result.md"
+    meta_path = res_dir / f"{wkey}.meta.json"
+    imported_at = _utc_now_iso()
+    meta = {
+        "schema_version": expected_sv,
+        "schedule_id": sid,
+        "window_key": wkey,
+        "source_id": src,
+        "skill_version": str(skill_version).strip() if skill_version else None,
+        "produced_at": produced_at,
+        "imported_at": imported_at,
+        "content_sha256": digest,
+        "bytes": len(raw_bytes),
+        "read_only": True,
+        "trust_boundary": "untrusted_cloud_summary",
+    }
+    _atomic_write_text(result_path, raw_text)
+    _atomic_write_json(meta_path, meta)
+    windows[rec_key] = {
+        "status": "RECEIVED",
+        "schedule_id": sid,
+        "window_key": wkey,
+        "source_id": src,
+        "skill_version": meta["skill_version"],
+        "content_sha256": digest,
+        "bytes": len(raw_bytes),
+        "imported_at": imported_at,
+        "result_path": str(result_path),
+    }
+    ledger["updated_at"] = imported_at
+    _atomic_write_json(paths["ledger"], ledger)
+    return {
+        "ok": True,
+        "status": "RECEIVED",
+        "schedule_id": sid,
+        "window_key": wkey,
+        "content_sha256": digest,
+        "result_path": str(result_path),
+        "meta_path": str(meta_path),
+    }
+
+
+def record_scheduled_skip(
+    bridge_root: Path,
+    *,
+    schedule_id: str,
+    window_key: str,
+    reason: str = "quota",
+    detail: str = "",
+) -> Dict[str, Any]:
+    """Record an explicit SKIPPED_QUOTA (or SKIPPED) terminal state for an expected window."""
+    sid = _validate_safe_id(schedule_id, "schedule_id")
+    wkey = _validate_safe_id(window_key, "window_key")
+    init_scheduled_bus(bridge_root, force=False)
+    paths = _scheduled_paths(bridge_root)
+    ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
+    windows = ledger.setdefault("windows", {})
+    rec_key = f"{sid}/{wkey}"
+    existing = windows.get(rec_key)
+    if isinstance(existing, dict) and existing.get("status") == "RECEIVED":
+        return {"ok": True, "status": "ALREADY_RECEIVED", "schedule_id": sid, "window_key": wkey}
+    status = "SKIPPED_QUOTA" if "quota" in str(reason or "").lower() else "SKIPPED"
+    now_iso = _utc_now_iso()
+    windows[rec_key] = {
+        "status": status,
+        "schedule_id": sid,
+        "window_key": wkey,
+        "reason": str(reason or "quota"),
+        "detail": str(detail or "")[:200],
+        "recorded_at": now_iso,
+    }
+    ledger["updated_at"] = now_iso
+    _atomic_write_json(paths["ledger"], ledger)
+    return {"ok": True, "status": status, "schedule_id": sid, "window_key": wkey}
+
+
+def reconcile_schedule_windows(
+    bridge_root: Path,
+    *,
+    expected_windows: Sequence[Tuple[str, str, float]],
+    now_epoch: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Mark overdue expected windows past their grace period as MISSING in ledger.json."""
+    init_scheduled_bus(bridge_root, force=False)
+    paths = _scheduled_paths(bridge_root)
+    allow = _load_json_dict(paths["allowlist"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "schedules": {}})
+    ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
+    windows = ledger.setdefault("windows", {})
+    now_ts = float(time.time() if now_epoch is None else now_epoch)
+    marked_missing: List[str] = []
+    pending: List[str] = []
+    accounted: Dict[str, str] = {}
+
+    for raw_sid, raw_wkey, due_epoch in expected_windows:
+        sid = _validate_safe_id(raw_sid, "schedule_id")
+        wkey = _validate_safe_id(raw_wkey, "window_key")
+        rec_key = f"{sid}/{wkey}"
+        existing = windows.get(rec_key)
+        if isinstance(existing, dict) and existing.get("status") in ("RECEIVED", "SKIPPED_QUOTA", "SKIPPED", "MISSING"):
+            accounted[rec_key] = str(existing["status"])
+            continue
+        entry = (allow.get("schedules") or {}).get(sid) or {}
+        grace_m = int(entry.get("grace_minutes") or allow.get("default_grace_minutes") or DEFAULT_GRACE_MINUTES)
+        if now_ts > float(due_epoch) + grace_m * 60.0:
+            now_iso = _utc_now_iso()
+            windows[rec_key] = {
+                "status": "MISSING",
+                "schedule_id": sid,
+                "window_key": wkey,
+                "due_epoch": float(due_epoch),
+                "grace_minutes": grace_m,
+                "recorded_at": now_iso,
+            }
+            marked_missing.append(rec_key)
+            accounted[rec_key] = "MISSING"
+        else:
+            pending.append(rec_key)
+            accounted[rec_key] = "PENDING"
+
+    if marked_missing:
+        ledger["updated_at"] = _utc_now_iso()
+        _atomic_write_json(paths["ledger"], ledger)
+    return {
+        "ok": True,
+        "marked_missing": marked_missing,
+        "pending": pending,
+        "accounted": accounted,
+    }
+
+
+def build_scheduled_digest(
+    bridge_root: Path,
+    *,
+    max_items: int = 10,
+    max_preview_chars: int = 240,
+) -> Dict[str, Any]:
+    """Produce a bounded, read-only digest of 05_SCHEDULED ledger state for AGY/DSH."""
+    paths = _scheduled_paths(bridge_root)
+    ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
+    windows = ledger.get("windows") if isinstance(ledger.get("windows"), dict) else {}
+    counts: Dict[str, int] = {"RECEIVED": 0, "MISSING": 0, "SKIPPED_QUOTA": 0, "SKIPPED": 0}
+    items: List[Dict[str, Any]] = []
+    sorted_records = sorted(
+        windows.items(),
+        key=lambda kv: str((kv[1] or {}).get("imported_at") or (kv[1] or {}).get("recorded_at") or ""),
+        reverse=True,
+    )
+    for rec_key, rec in sorted_records:
+        if not isinstance(rec, dict):
+            continue
+        st = str(rec.get("status") or "UNKNOWN")
+        counts[st] = counts.get(st, 0) + 1
+        if len(items) < max(1, int(max_items)):
+            preview = ""
+            rpath = rec.get("result_path")
+            if st == "RECEIVED" and rpath and Path(str(rpath)).is_file():
+                try:
+                    raw = Path(str(rpath)).read_text(encoding="utf-8", errors="replace")
+                    preview = re.sub(r"\s+", " ", raw).strip()[: max(40, int(max_preview_chars))]
+                except OSError:
+                    preview = ""
+            items.append({
+                "window": rec_key,
+                "status": st,
+                "source_id": rec.get("source_id"),
+                "skill_version": rec.get("skill_version"),
+                "content_sha256": rec.get("content_sha256"),
+                "timestamp": rec.get("imported_at") or rec.get("recorded_at"),
+                "preview": preview,
+            })
+
+    quarantine_count = 0
+    if paths["quarantine"].is_dir():
+        quarantine_count = sum(1 for f in paths["quarantine"].rglob("*.meta.json") if f.is_file())
+
+    lines = [
+        "# Scheduled Digest (Read-Only Cloud Summary)",
+        f"Counts: RECEIVED={counts.get('RECEIVED', 0)} MISSING={counts.get('MISSING', 0)} "
+        f"SKIPPED_QUOTA={counts.get('SKIPPED_QUOTA', 0)} QUARANTINED={quarantine_count}",
+    ]
+    for it in items:
+        tail = f" | {it['preview']}" if it.get("preview") else ""
+        lines.append(f"- [{it['status']}] {it['window']} (src={it.get('source_id') or '-'}){tail}")
+
+    return {
+        "ok": True,
+        "read_only": True,
+        "trust_boundary": "untrusted_cloud_summary",
+        "counts": counts,
+        "quarantined_count": quarantine_count,
+        "items": items,
+        "markdown": "\n".join(lines),
+    }
+
+
+# ---------------------------------------------------------------------------
+# S3: Pinned Gemini Web Skill Manifest Verification
+# ---------------------------------------------------------------------------
+
+def verify_pinned_web_skills(repo_root: Path) -> Dict[str, Any]:
+    """Verify pinned web skill manifests under skills/web/*/manifest.json."""
+    root = Path(repo_root).resolve()
+    web_skills_dir = root / "skills" / "web"
+    failures: List[str] = []
+    verified: List[Dict[str, Any]] = []
+    if not web_skills_dir.is_dir():
+        return {"ok": True, "checked": 0, "verified": [], "failures": []}
+
+    manifests = sorted(web_skills_dir.glob("*/manifest.json"))
+    if not manifests:
+        failures.append("pinned_web_skills: skills/web/ exists but contains no */manifest.json")
+        return {"ok": False, "checked": 0, "verified": [], "failures": failures}
+
+    for mpath in manifests:
+        rel_m = str(mpath.relative_to(root))
+        try:
+            raw_m = mpath.read_text(encoding="utf-8")
+            data = json.loads(raw_m)
+        except (OSError, ValueError) as exc:
+            failures.append(f"pinned_web_skills: invalid JSON in {rel_m}: {exc}")
+            continue
+        if not isinstance(data, dict):
+            failures.append(f"pinned_web_skills: {rel_m} root must be a JSON object")
+            continue
+        if _CJK_OR_EMOJI_RE.search(raw_m) or _SECRET_RE.search(raw_m) or _HOST_PATH_RE.search(raw_m):
+            failures.append(f"pinned_web_skills: {rel_m} failed hygiene check (CJK/emoji/secret/host-path)")
+        for req_key in ("skill_name", "skill_version", "template_file", "template_sha256", "slot_allowlist", "result_schema_version", "read_only", "install_mode"):
+            if req_key not in data:
+                failures.append(f"pinned_web_skills: {rel_m} missing required field '{req_key}'")
+        if data.get("read_only") is not True:
+            failures.append(f"pinned_web_skills: {rel_m} must declare read_only=true")
+        if data.get("install_mode") != "manual_ui_only":
+            failures.append(f"pinned_web_skills: {rel_m} must declare install_mode='manual_ui_only'")
+        slots = data.get("slot_allowlist")
+        if not isinstance(slots, list) or not slots or not set(slots).issubset(FIXED_GEM_SLOTS):
+            failures.append(f"pinned_web_skills: {rel_m} slot_allowlist must be a non-empty subset of 06_GEM_SLOTS")
+        tfile = str(data.get("template_file") or "")
+        if not tfile or "/" in tfile or "\\" in tfile or ".." in tfile:
+            failures.append(f"pinned_web_skills: {rel_m} invalid template_file {tfile!r}")
+            continue
+        tpath = mpath.parent / tfile
+        if not tpath.is_file():
+            failures.append(f"pinned_web_skills: {rel_m} missing template file {tfile}")
+            continue
+        ttext = tpath.read_text(encoding="utf-8")
+        actual_sha = _sha256_text(ttext)
+        expected_sha = str(data.get("template_sha256") or "").strip().lower()
+        if actual_sha != expected_sha:
+            failures.append(
+                f"pinned_web_skills: {rel_m} template_sha256 mismatch "
+                f"(expected={expected_sha[:16]} actual={actual_sha[:16]})"
+            )
+        if _CJK_OR_EMOJI_RE.search(ttext) or _SECRET_RE.search(ttext) or _HOST_PATH_RE.search(ttext):
+            failures.append(f"pinned_web_skills: {mpath.parent.name}/{tfile} failed hygiene check")
+        if "# Result:" not in ttext:
+            failures.append(f"pinned_web_skills: {mpath.parent.name}/{tfile} missing '# Result:' output contract")
+        verified.append({
+            "skill_name": str(data.get("skill_name") or ""),
+            "skill_version": str(data.get("skill_version") or ""),
+            "template_sha256": actual_sha,
+            "manifest": rel_m,
+        })
+
+    return {"ok": not failures, "checked": len(manifests), "verified": verified, "failures": failures}
+
+
+# ---------------------------------------------------------------------------
+# S4: Workspace Feb 1, 2027 Compliance & Host-MCP Exposure Audit
+# ---------------------------------------------------------------------------
+
+def audit_workspace_transport(
+    *,
+    bridge_root: Optional[Path] = None,
+    guard_cfg: Optional[Dict[str, Any]] = None,
+    repo_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read-only compliance check for Drive/Workspace transport and host MCP boundary."""
+    cfg = guard_cfg if isinstance(guard_cfg, dict) else {}
+    exposed_keys = [
+        k for k in ("remote_mcp_url", "public_mcp_tunnel", "mcp_url", "custom_connector_url")
+        if str(cfg.get(k) or "").strip()
+    ]
+    rclone_bin = shutil.which("rclone")
+    gwscli_bin = shutil.which("gwscli")
+    skills_res = verify_pinned_web_skills(repo_root) if repo_root else {"ok": True, "checked": 0, "verified": [], "failures": []}
+    sched_allow = bool(bridge_root and (_scheduled_paths(bridge_root)["allowlist"]).is_file())
+    if exposed_keys:
+        return {
+            "status": "FAIL",
+            "detail": f"forbidden host remote MCP keys configured: {', '.join(exposed_keys)}",
+            "remediation": "Remove remote/public MCP tunnel keys from guard.json; keep mcp_server.py strictly local.",
+            "data": {
+                "host_mcp_local_only": False,
+                "exposed_keys": exposed_keys,
+                "rclone_present": bool(rclone_bin),
+                "gwscli_present": bool(gwscli_bin),
+                "workspace_mcp_deadline": WORKSPACE_MCP_ENFORCEMENT_DATE,
+                "scheduled_allowlist_present": sched_allow,
+                "pinned_web_skills": skills_res,
+            },
+        }
+    if not skills_res.get("ok"):
+        return {
+            "status": "WARN",
+            "detail": f"pinned web skills drift ({len(skills_res.get('failures') or [])} issue(s)); host MCP local-only=ok",
+            "remediation": "Run `agy-bridge lint` and update pinned skills/web/*/manifest.json hashes.",
+            "data": {
+                "host_mcp_local_only": True,
+                "rclone_present": bool(rclone_bin),
+                "gwscli_present": bool(gwscli_bin),
+                "workspace_mcp_deadline": WORKSPACE_MCP_ENFORCEMENT_DATE,
+                "scheduled_allowlist_present": sched_allow,
+                "pinned_web_skills": skills_res,
+            },
+        }
+    transport_note = (
+        f"rclone={'yes' if rclone_bin else 'no'}, gwscli={'yes' if gwscli_bin else 'no'}, "
+        f"host_mcp_local_only=true, skills_pinned={skills_res.get('checked', 0)}, "
+        f"scheduled_allowlist={'yes' if sched_allow else 'no'} "
+        f"(Workspace external-agent MCP/gwscli deadline: {WORKSPACE_MCP_ENFORCEMENT_DATE}; internal-use exception applies)"
+    )
+    return {
+        "status": "PASS",
+        "detail": transport_note,
+        "data": {
+            "host_mcp_local_only": True,
+            "rclone_present": bool(rclone_bin),
+            "gwscli_present": bool(gwscli_bin),
+            "workspace_mcp_deadline": WORKSPACE_MCP_ENFORCEMENT_DATE,
+            "scheduled_allowlist_present": sched_allow,
+            "pinned_web_skills": skills_res,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint (`agy-bridge scheduled ...`)
+# ---------------------------------------------------------------------------
+
+def _resolve_default_bridge_root(explicit: Optional[str] = None) -> Path:
+    if explicit and str(explicit).strip():
+        return Path(explicit).expanduser().resolve()
+    env_root = os.environ.get("AGY_BRIDGE_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    return Path.home() / ".local" / "share" / "agy-gemini-bridge" / "bridge_work"
+
+
+def cli_main(argv: Optional[Sequence[str]] = None) -> int:
+    root_common = argparse.ArgumentParser(add_help=False)
+    root_common.add_argument("--bridge-root", default=None, help="Override local bridge_work root")
+    sub_common = argparse.ArgumentParser(add_help=False)
+    sub_common.add_argument("--bridge-root", default=argparse.SUPPRESS, help="Override local bridge_work root")
+    parser = argparse.ArgumentParser(prog="agy-bridge scheduled", description="Manage validated 05_SCHEDULED cloud results", parents=[root_common])
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_init = sub.add_parser("init", parents=[sub_common], help="Initialize 05_SCHEDULED allowlist, ledger, results, and quarantine")
+    p_init.add_argument("--force", action="store_true", default=False)
+    p_init.add_argument("--json", action="store_true", default=False)
+
+    p_reg = sub.add_parser("allow", parents=[sub_common], help="Register an allowlisted read-only schedule")
+    p_reg.add_argument("--schedule-id", required=True)
+    p_reg.add_argument("--source-id", action="append", required=True)
+    p_reg.add_argument("--cadence-hours", type=float, default=24.0)
+    p_reg.add_argument("--grace-minutes", type=int, default=DEFAULT_GRACE_MINUTES)
+    p_reg.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_SCHEDULED_BYTES)
+    p_reg.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS)
+    p_reg.add_argument("--skill-version", default=None)
+    p_reg.add_argument("--json", action="store_true", default=False)
+
+    p_imp = sub.add_parser("import", parents=[sub_common], help="Validate and atomically import a scheduled result")
+    p_imp.add_argument("--schedule-id", required=True)
+    p_imp.add_argument("--source-id", required=True)
+    p_imp.add_argument("--window", required=True, help="Window key (e.g. 2026-12-14)")
+    p_imp.add_argument("--file", required=True, help="Input markdown path or '-' for stdin")
+    p_imp.add_argument("--schema-version", default=SCHEDULED_SCHEMA_VERSION)
+    p_imp.add_argument("--produced-at", default=None)
+    p_imp.add_argument("--skill-version", default=None)
+    p_imp.add_argument("--json", action="store_true", default=False)
+
+    p_skip = sub.add_parser("record-skip", parents=[sub_common], help="Record an explicit SKIPPED_QUOTA window")
+    p_skip.add_argument("--schedule-id", required=True)
+    p_skip.add_argument("--window", required=True)
+    p_skip.add_argument("--reason", default="quota")
+    p_skip.add_argument("--detail", default="")
+    p_skip.add_argument("--json", action="store_true", default=False)
+
+    p_dig = sub.add_parser("digest", parents=[sub_common], help="Render read-only 05_SCHEDULED digest for AGY/DSH")
+    p_dig.add_argument("--max-items", type=int, default=10)
+    p_dig.add_argument("--json", action="store_true", default=False)
+
+    args = parser.parse_args(argv)
+    root = _resolve_default_bridge_root(args.bridge_root)
+
+    if args.action == "init":
+        res = init_scheduled_bus(root, force=bool(args.force))
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.action == "allow":
+        res = register_schedule_allowlist(
+            root,
+            args.schedule_id,
+            allowed_source_ids=args.source_id,
+            cadence_hours=args.cadence_hours,
+            grace_minutes=args.grace_minutes,
+            max_bytes=args.max_bytes,
+            max_age_hours=args.max_age_hours,
+            expected_skill_version=args.skill_version,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.action == "import":
+        raw = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
+        res = ingest_scheduled_result(
+            root,
+            schedule_id=args.schedule_id,
+            source_id=args.source_id,
+            window_key=args.window,
+            content=raw,
+            schema_version=args.schema_version,
+            produced_at=args.produced_at,
+            skill_version=args.skill_version,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 2
+    if args.action == "record-skip":
+        res = record_scheduled_skip(
+            root,
+            schedule_id=args.schedule_id,
+            window_key=args.window,
+            reason=args.reason,
+            detail=args.detail,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.action == "digest":
+        res = build_scheduled_digest(root, max_items=args.max_items)
+        print(json.dumps(res, indent=2) if args.json else res["markdown"])
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli_main())

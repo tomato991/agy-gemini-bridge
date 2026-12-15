@@ -308,6 +308,9 @@ def _check_plugin_schema_integrity(root: Path, ctx: Optional[_LintCache] = None)
             out.append(f"plugin_schema_integrity: {base}/hooks.json missing 'agy-gemini-bridge-guard'")
         else:
             out.extend(f"plugin_schema_integrity: {base}/hooks.json missing hook '{ev}'" for ev in "SessionStart PreInvocation PreToolUse PostToolUse Stop".split() if not isinstance(g.get(ev), list) or not g[ev])
+    if (root / "skills" / "web").is_dir():
+        import agent_guard  # noqa: E402
+        out.extend(agent_guard.verify_pinned_web_skills(root).get("failures") or ())
     return _res("plugin_schema_integrity", out)
 
 
