@@ -73,6 +73,8 @@ _GUARD_DEFAULTS: Dict[str, Any] = {
     "sync_max_wait_s": 90.0,
     "output_discipline_guard": False,
     "local_4b_triage_only": False,
+    "intel_brief_inject": False,
+    "intel_brief_max_chars": 1200,
 }
 _INT_CLAMP = {
     "wave10_holdout_pct": (0, 50),
@@ -82,9 +84,9 @@ _INT_CLAMP = {
     "hybrid_small_file_inline_bytes": (1024, 262144), "upload_stall_fast_fail_s": (2, 120),
     "swarm_brief_max_chars": (80, 2000), "response_cache_ttl_s": (0, 86400), "reingest_max_chars": (500, 100000),
     "m2_max_bg_web_tabs": (0, 4), "m2_inline_max_chars": (360, 3200), "m1_failopen_window_s": (0, 86400),
-    "m1_primed_ttl_s": (0, 86400), "m1_spawns_per_bridge": (1, 32), "bridge_in_progress_ttl_s": (5, 900), "warm_tabs_max": (0, 12), "relay_pool_size": (1, 8),
+    "m1_primed_ttl_s": (0, 86400), "m1_spawns_per_bridge": (1, 32), "bridge_in_progress_ttl_s": (5, 900), "warm_tabs_max": (0, 12), "relay_pool_size": (1, 8), "intel_brief_max_chars": (200, 1600),
 }
-_ENV_BOOLS = (("AGY_BRIDGE_AUTOPILOT", "autopilot"), ("AGY_BRIDGE_EVERYDAY_AUTO", "everyday_auto"), ("AGY_BRIDGE_BG_DISPATCH", "background_dispatch"), ("AGY_BRIDGE_AUTO_WARM", "auto_warm_daemon"), ("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH", "existing_attached_bg_dispatch"), ("AGY_BRIDGE_LOCAL_LLM_AUTO", "local_llm_auto"), ("AGY_BRIDGE_COMPACT_OUTPUT", "compact_output_default"))
+_ENV_BOOLS = (("AGY_BRIDGE_AUTOPILOT", "autopilot"), ("AGY_BRIDGE_EVERYDAY_AUTO", "everyday_auto"), ("AGY_BRIDGE_BG_DISPATCH", "background_dispatch"), ("AGY_BRIDGE_AUTO_WARM", "auto_warm_daemon"), ("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH", "existing_attached_bg_dispatch"), ("AGY_BRIDGE_LOCAL_LLM_AUTO", "local_llm_auto"), ("AGY_BRIDGE_COMPACT_OUTPUT", "compact_output_default"), ("AGY_BRIDGE_INTEL_BRIEF_INJECT", "intel_brief_inject"))
 _DTP_PATHS = {"darwin": ("Library/Application Support", ("Google/Chrome", "Google/Chrome Canary", "Google/Chrome Beta", "Chromium", "BraveSoftware/Brave-Browser"), "DevToolsActivePort"), "win32": ("AppData/Local", ("Google/Chrome", "Google/Chrome SxS", "Chromium", "Microsoft/Edge", "BraveSoftware/Brave-Browser"), "User Data/DevToolsActivePort")}
 
 def uuid4_hex() -> str:
