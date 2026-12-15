@@ -8,8 +8,10 @@ import hashlib
 import json
 import math
 import os
+import platform
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -327,6 +329,7 @@ def _scheduled_paths(bridge_root: Path) -> Dict[str, Path]:
         "surface_events": base / "surface_events.jsonl",
         "results": base / "results",
         "quarantine": base / "quarantine",
+        "dispatches": base / "dispatches",
     }
 
 
@@ -811,6 +814,8 @@ def intake_scheduled_packet(
             check_ids = [_validate_safe_id(c, "check_id") for c in check_ids_raw if isinstance(c, str)]
             if len(check_ids) != len(check_ids_raw):
                 raise ValueError("check_ids entries must be strings")
+            if len(set(check_ids)) != len(check_ids):
+                raise ValueError("check_ids entries must be unique")
         except ValueError as exc:
             return _rej("invalid_check_ids", str(exc))
         ev_refs = obj.get("evidence_refs")
@@ -936,6 +941,339 @@ def approve_scheduled_packet(
                 meta["approval"] = approval
                 _atomic_write_json(meta_path, meta)
     return {"ok": True, "window": rec_key, "intake_state": dec, "approval": approval}
+
+
+def _git_short_head(repo_dir: Path) -> Optional[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--short=7", "HEAD"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if proc.returncode == 0:
+            val = proc.stdout.strip()
+            if re.match(r"^[0-9a-fA-F]{7,40}$", val):
+                return val
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def _git_full_head(repo_dir: Path) -> Optional[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if proc.returncode == 0:
+            val = proc.stdout.strip()
+            if re.match(r"^[0-9a-fA-F]{7,40}$", val):
+                return val
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def _scrub_external_text(text: str, max_chars: int = 2400) -> str:
+    cleaned = _SECRET_RE.sub("<REDACTED_SECRET>", str(text or ""))
+    cleaned = _HOST_PATH_RE.sub("<REDACTED_HOST_PATH>", cleaned)
+    return cleaned.strip()[:max_chars]
+
+
+def pack_dev_context_for_agent(
+    repo_path: Path,
+    *,
+    kind: str = "migration",
+    symptom: str = "",
+    doc_ids: Sequence[str] = (),
+    repo_alias: Optional[str] = None,
+    expires_hours: float = 72.0,
+    now_epoch: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Build a sanitized, copy-ready Gemini Agent Task prompt for migration/upstream/acceptance skills."""
+    clean_kind = str(kind or "migration").strip().lower()
+    skill_map = {
+        "migration": "migration-evidence-packer",
+        "upstream": "upstream-fix-tracer",
+        "acceptance": "workspace-acceptance-extractor",
+    }
+    if clean_kind not in skill_map:
+        raise ValueError(f"Unsupported pack-context kind {kind!r}; expected one of {tuple(skill_map.keys())}")
+    rdir = Path(repo_path).expanduser().resolve()
+    raw_alias = str(repo_alias or rdir.name or "repo")
+    safe_alias = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_alias).strip("-")[:64] or "repo"
+    base_sha = _git_short_head(rdir) or "0000000"
+    now_ts = float(time.time() if now_epoch is None else now_epoch)
+    if not math.isfinite(float(expires_hours)):
+        raise ValueError("expires_hours must be finite")
+    day_stamp = time.strftime("%Y%m%d", time.gmtime(now_ts))
+    exp_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts + max(1.0, float(expires_hours)) * 3600.0))
+    task_id = f"{clean_kind}-{safe_alias[:24]}-{day_stamp}"
+    skill_name = skill_map[clean_kind]
+
+    dep_snips: List[str] = []
+    for fname in ("pyproject.toml", "package.json", "Cargo.toml", "requirements.txt"):
+        fp = rdir / fname
+        if fp.is_file() and not fp.is_symlink():
+            with contextlib.suppress(OSError):
+                body = _scrub_external_text(fp.read_text(encoding="utf-8", errors="replace"), max_chars=900)
+                if body:
+                    dep_snips.append(f"### {fname}\n{body}")
+        if sum(len(x) for x in dep_snips) >= 2400:
+            break
+
+    safe_symptom = _scrub_external_text(symptom, max_chars=800) if symptom else ""
+    safe_docs = [c for c in (re.sub(r"[^A-Za-z0-9._:-]+", "", str(d)) for d in doc_ids) if c]
+    lines = [
+        f"Use the pinned `{skill_name}` skill (read-only evidence only; no shell commands or raw local paths).",
+        f"Environment: OS={platform.system()} {platform.release()}, Python={platform.python_version()}.",
+        f"Envelope metadata: schema_version=\"1\", task_id=\"{task_id}\", kind=\"{clean_kind}\", "
+        f"repo_alias=\"{safe_alias}\", base_sha=\"{base_sha}\", expires_at=\"{exp_iso}\", check_ids=[\"pytest\", \"lint\"].",
+    ]
+    if safe_symptom:
+        lines.append(f"Sanitized issue / goal: {safe_symptom}")
+    if safe_docs:
+        lines.append("Approved Workspace Doc/Sheet IDs: " + ", ".join(safe_docs))
+    if dep_snips and clean_kind in ("migration", "upstream"):
+        lines.append("Pinned manifests (sanitized):\n" + "\n\n".join(dep_snips))
+    lines.append(
+        f"Output contract: Begin line 1 with `# Result: {task_id}` followed by one strict JSON block "
+        "matching the 05_SCHEDULED intake schema (only allowed keys, non-empty summary and payload dict, exact source URLs in evidence_refs)."
+    )
+    prompt_text = "\n\n".join(lines)
+    return {
+        "ok": True,
+        "kind": clean_kind,
+        "skill_name": skill_name,
+        "task_id": task_id,
+        "repo_alias": safe_alias,
+        "base_sha": base_sha,
+        "expires_at": exp_iso,
+        "prompt": prompt_text,
+    }
+
+
+def pull_doc_for_scheduled_intake(
+    bridge_root: Path,
+    *,
+    schedule_id: str,
+    doc_name: Optional[str] = None,
+    remote: Optional[str] = None,
+    search_root: Optional[str] = None,
+    latest: bool = True,
+) -> Dict[str, Any]:
+    """Pull an Export-to-Docs Google Doc via rclone as Markdown for 05_SCHEDULED intake."""
+    sid = _validate_safe_id(schedule_id, "schedule_id")
+    try:
+        import bridge as _bridge  # noqa: E402
+    except Exception as exc:
+        raise OSError(f"Unable to load bridge module for rclone pull-doc: {exc}") from exc
+    eff_remote = str(remote or os.environ.get("AGY_BRIDGE_REMOTE") or getattr(_bridge, "DEFAULT_REMOTE", "gdrive:AGY_GEMINI_BRIDGE")).strip()
+    if search_root:
+        sroot = _bridge._guard_rclone_arg(search_root.strip() if search_root.strip().endswith(":") else search_root.strip().rstrip("/"), "search-root")
+        roots = [sroot]
+    else:
+        dr = _bridge._remote_drive_root(eff_remote)
+        roots = [f"{eff_remote}/02_OUTBOX", *([dr] if dr and dr != f"{eff_remote}/02_OUTBOX" else ())]
+    cands = [
+        {**it, "_root_idx": ri}
+        for ri, tgt in enumerate(roots)
+        for it in _bridge._rclone_lsf_docs(tgt)
+        if not (tgt.rstrip("/").endswith("/02_OUTBOX") and str(it.get("name") or "").endswith(".result.md"))
+    ]
+    sel = _bridge._select_pull_doc_candidate(cands, task_id=sid, doc_name=doc_name, latest=latest)
+    paths = _scheduled_paths(bridge_root)
+    paths["base"].mkdir(parents=True, exist_ok=True)
+    tmp_p = paths["base"] / f".{sid}.{os.getpid()}.{uuid4_hex()[:6]}.pulldoc.tmp"
+    try:
+        _bridge._rclone_op("copyto", sel["remote_path"], str(tmp_p), extra=("--drive-export-formats", "md"))
+        if not tmp_p.is_file():
+            raise OSError(f"rclone export produced no file for {sel['remote_path']}")
+        raw_md = tmp_p.read_text(encoding="utf-8", errors="replace")
+    finally:
+        with contextlib.suppress(OSError):
+            tmp_p.unlink()
+    if not raw_md.strip():
+        raise ValueError(f"Pulled Google Doc {sel.get('name')!r} is empty.")
+    # Google Docs Markdown export escapes underscores in JSON keys (`schema\_version`); unescape JSON bodies.
+    if raw_md.lstrip().startswith("{"):
+        normalized = raw_md.replace("\\_", "_")
+    else:
+        normalized = re.sub(
+            r"(```(?:json)?\s*\r?\n)(.*?)(\r?\n```)",
+            lambda m: m.group(1) + m.group(2).replace("\\_", "_") + m.group(3),
+            raw_md,
+            flags=re.S | re.I,
+        )
+    return {"ok": True, "source_doc": sel.get("remote_path"), "doc_name": sel.get("name"), "content": normalized}
+
+
+def dispatch_approved_packet(
+    bridge_root: Path,
+    *,
+    schedule_id: str,
+    window_key: str,
+    repo_path: Optional[Path] = None,
+    allow_paths: str = "",
+    verify_cmd: str = "",
+    dry_run: bool = False,
+    timeout_s: int = 300,
+    now_epoch: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Re-verify an APPROVED 05_SCHEDULED packet and dispatch it safely to its bound worker."""
+    sid = _validate_safe_id(schedule_id, "schedule_id")
+    wkey = _validate_safe_id(window_key, "window_key")
+    now_ts = float(time.time() if now_epoch is None else now_epoch)
+    paths = _scheduled_paths(bridge_root)
+
+    with _scheduled_state_lock(paths):
+        _init_scheduled_bus_unlocked(paths, force=False)
+        ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
+        rec_key = f"{sid}/{wkey}"
+        rec = (ledger.get("windows") or {}).get(rec_key)
+        if not isinstance(rec, dict) or rec.get("status") != "RECEIVED" or not rec.get("intake_kind"):
+            return {"ok": False, "error": f"Window {rec_key} is not a RECEIVED evidence packet."}
+        if rec.get("intake_state") != "APPROVED":
+            return {"ok": False, "error": f"Window {rec_key} must be APPROVED before dispatch (current: {rec.get('intake_state')})."}
+        approval = rec.get("approval") if isinstance(rec.get("approval"), dict) else None
+        if not approval or approval.get("decision") != "APPROVED":
+            return {"ok": False, "error": f"Window {rec_key} lacks a valid APPROVED binding."}
+        prior_disp = rec.get("dispatch") if isinstance(rec.get("dispatch"), dict) else {}
+        if not dry_run and prior_disp.get("dispatch_status") in ("DISPATCHING", "DISPATCHED"):
+            return {"ok": False, "error": f"Window {rec_key} already has dispatch_status={prior_disp.get('dispatch_status')}; refusing duplicate dispatch."}
+        exp_ts = _parse_iso_epoch(str(rec.get("expires_at") or ""))
+        if exp_ts is None or exp_ts <= now_ts:
+            return {"ok": False, "error": f"Approved packet {rec_key} has expired ({rec.get('expires_at')}); refusing dispatch."}
+
+        pkt_path = Path(str(rec.get("result_path") or ""))
+        if not pkt_path.is_file():
+            return {"ok": False, "error": f"Packet file missing on disk: {pkt_path}"}
+        raw_pkt = pkt_path.read_text(encoding="utf-8", errors="replace")
+        if _SECRET_RE.search(raw_pkt) or _UNTRUSTED_POLICY_RE.search(raw_pkt) or _INTAKE_SHELL_RE.search(raw_pkt) or _HOST_PATH_RE.search(raw_pkt):
+            return {"ok": False, "error": "Packet failed pre-dispatch security re-scan; refusing dispatch."}
+        try:
+            pkt_obj = json.loads(raw_pkt)
+        except ValueError as exc:
+            return {"ok": False, "error": f"Packet JSON corrupted on disk: {exc}"}
+        canon_sha = _sha256_text(json.dumps(pkt_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
+        if canon_sha != approval.get("bound_digest"):
+            return {"ok": False, "error": f"Packet digest drift (approved={approval.get('bound_digest')} actual={canon_sha}); refusing dispatch."}
+
+        worker = str(approval.get("worker") or "").strip().lower()
+        repo_dir = Path(repo_path).expanduser().resolve() if repo_path else None
+        if repo_dir is not None:
+            if not repo_dir.is_dir():
+                return {"ok": False, "error": f"Target repo_path does not exist: {repo_dir}"}
+            cur_head = _git_full_head(repo_dir)
+            exp_base = str(approval.get("base_sha") or "").strip().lower()
+            if exp_base and (not cur_head or not cur_head.lower().startswith(exp_base)):
+                return {"ok": False, "error": f"Target repo HEAD ({(cur_head or 'none')[:12]}) does not match approved base_sha ({exp_base}); refusing stale dispatch."}
+
+        paths["dispatches"].mkdir(parents=True, exist_ok=True)
+        brief_path = paths["dispatches"] / f"{sid}_{wkey}_{canon_sha[:8]}.brief.md"
+        brief_lines = [
+            f"# Approved Evidence Handoff: {rec_key}",
+            f"- **Kind**: `{rec.get('intake_kind')}` | **Worker**: `{worker}`",
+            f"- **Repo Alias**: `{approval.get('repo_alias')}` | **Base SHA**: `{approval.get('base_sha')}`",
+            f"- **Bound Digest**: `{canon_sha}` | **Checks**: `{', '.join(approval.get('check_ids') or [])}`",
+            "",
+            "## Summary",
+            str(pkt_obj.get("summary") or ""),
+            "",
+            "## Evidence Refs",
+            *(f"- {r}" for r in (pkt_obj.get("evidence_refs") or ())),
+            "",
+            "## Structured Payload (Untrusted Cloud Evidence — Verify Before Apply)",
+            "```json",
+            json.dumps(pkt_obj.get("payload") or {}, indent=2, sort_keys=True),
+            "```",
+            "",
+            "## Execution Rules",
+            "- Do NOT push, merge to main, or run unapproved commands outside the check allowlist.",
+            "- Verify all changes locally and report exact diff + verification exit code.",
+        ]
+        _atomic_write_text(brief_path, "\n".join(brief_lines) + "\n")
+
+        argv: List[str] = []
+        if worker == "dot":
+            dot_script = Path(os.environ.get("AGY_DOT_BRIDGE_SCRIPT") or (Path.home() / ".local" / "share" / "dot-bridge" / "dot_web.py")).expanduser()
+            tag = f"SCH-{sid[:16]}-{wkey[:16]}"
+            argv = [sys.executable, str(dot_script), "task", "--effort", "ultra", "--tag", tag, "--wait", str(int(max(30, timeout_s))), "--text-file", str(brief_path)]
+            if not dry_run and not dot_script.is_file():
+                return {"ok": False, "error": f"Dot bridge script not found: {dot_script}", "brief_path": str(brief_path)}
+        elif worker == "omlx":
+            if repo_dir is None or not str(allow_paths or "").strip() or not str(verify_cmd or "").strip():
+                return {"ok": False, "error": "omlx worker dispatch requires explicit --repo-path, --allow, and --verify.", "brief_path": str(brief_path)}
+            omlx_script = Path(os.environ.get("AGY_OMLX_WORKER_SCRIPT") or (Path.home() / ".agents" / "skills" / "omlx-local-workhorse" / "scripts" / "omlx_worker.py")).expanduser()
+            argv = [sys.executable, str(omlx_script), "run-task", "--cwd", str(repo_dir), "--task-file", str(brief_path), "--allow", str(allow_paths).strip(), "--verify", str(verify_cmd).strip()]
+            if not dry_run and not omlx_script.is_file():
+                return {"ok": False, "error": f"oMLX worker script not found: {omlx_script}", "brief_path": str(brief_path)}
+        elif worker == "bridge":
+            fcli = Path(__file__).resolve().parent / "fast_cli.py"
+            argv = [sys.executable, str(fcli), "run", "--type", "architecture", "--model", "4 Neon", "--thinking", "XHigh", "--compact"]
+            if repo_dir is not None:
+                argv.extend(["--project", str(repo_dir)])
+            argv.append(f"Produce bounded AGY_PATCH_V1 plan from approved brief {brief_path.name}: {str(pkt_obj.get('summary') or '')[:300]}")
+        elif worker == "host":
+            argv = []
+        else:
+            return {"ok": False, "error": f"Unsupported worker {worker!r}"}
+
+        if not dry_run and worker in ("dot", "omlx", "bridge"):
+            rec["dispatch"] = {
+                "dispatch_status": "DISPATCHING",
+                "worker": worker,
+                "bound_digest": canon_sha,
+                "brief_path": str(brief_path),
+                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts)),
+            }
+            ledger["updated_at"] = rec["dispatch"]["started_at"]
+            _atomic_write_json(paths["ledger"], ledger)
+
+    # Execute external worker outside state lock so long runs do not block concurrent ledger updates.
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
+    exit_code: Optional[int] = None
+    output_preview = ""
+    if worker == "host":
+        d_status = "READY_FOR_HOST"
+    elif dry_run:
+        d_status = "DRY_RUN"
+    else:
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=max(30, int(timeout_s)), check=False)
+            exit_code = int(proc.returncode)
+            combined_out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+            output_preview = combined_out[:800]
+            d_status = "DISPATCHED" if exit_code == 0 else "DISPATCH_FAILED"
+        except (OSError, subprocess.SubprocessError) as exc:
+            exit_code = 1
+            output_preview = str(exc)[:800]
+            d_status = "DISPATCH_FAILED"
+
+    receipt: Dict[str, Any] = {
+        "dispatch_status": d_status,
+        "worker": worker,
+        "bound_digest": canon_sha,
+        "brief_path": str(brief_path),
+        "argv": argv,
+        "dry_run": bool(dry_run),
+        "dispatched_at": now_iso,
+        "exit_code": exit_code,
+        "output_preview": output_preview,
+    }
+    with _scheduled_state_lock(paths):
+        ledger2 = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
+        rec2 = (ledger2.get("windows") or {}).get(rec_key)
+        if isinstance(rec2, dict):
+            rec2["dispatch"] = receipt
+            ledger2["updated_at"] = now_iso
+            _atomic_write_json(paths["ledger"], ledger2)
+        meta_path = paths["results"] / sid / f"{wkey}.meta.json"
+        if meta_path.is_file():
+            meta = _load_json_dict(meta_path, {})
+            if isinstance(meta, dict):
+                meta["dispatch"] = receipt
+                _atomic_write_json(meta_path, meta)
+    return {"ok": d_status != "DISPATCH_FAILED", "window": rec_key, "dispatch": receipt}
 
 
 def rate_scheduled_window(
@@ -1780,7 +2118,11 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_int.add_argument("--schedule-id", required=True)
     p_int.add_argument("--source-id", required=True)
     p_int.add_argument("--window", required=True)
-    p_int.add_argument("--file", required=True, help="JSON/Markdown file path (no symlinks) or '-' for stdin")
+    p_int.add_argument("--file", default=None, help="JSON/Markdown file path (no symlinks) or '-' for stdin")
+    p_int.add_argument("--from-doc", action="store_true", default=False, help="Pull latest Export-to-Docs Google Doc via rclone")
+    p_int.add_argument("--doc-name", default=None, help="Optional Google Doc name substring filter for --from-doc")
+    p_int.add_argument("--remote", default=None, help="Override rclone remote for --from-doc")
+    p_int.add_argument("--search-root", default=None, help="Override rclone search root for --from-doc")
     p_int.add_argument("--once", action="store_true", default=True)
     p_int.add_argument("--json", action="store_true", default=False)
 
@@ -1793,7 +2135,32 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_app.add_argument("--check-id", action="append", default=[])
     p_app.add_argument("--decision", default="approved", choices=["approved", "rejected"])
     p_app.add_argument("--note", default="")
+    p_app.add_argument("--dispatch", action="store_true", default=False, help="Immediately compile and dispatch after approval")
+    p_app.add_argument("--repo-path", default=None, help="Local git repo path for HEAD verification and worker cwd")
+    p_app.add_argument("--allow", default="", help="Allowed relative file patterns (required for omlx worker)")
+    p_app.add_argument("--verify", default="", help="Verification command (required for omlx worker)")
+    p_app.add_argument("--dry-run", action="store_true", default=False, help="Compile brief and argv without running external worker")
+    p_app.add_argument("--timeout", type=int, default=300)
     p_app.add_argument("--json", action="store_true", default=False)
+
+    p_disp = sub.add_parser("dispatch", parents=[sub_common], help="Re-verify and dispatch an already APPROVED evidence packet")
+    p_disp.add_argument("--schedule-id", required=True)
+    p_disp.add_argument("--window", required=True)
+    p_disp.add_argument("--repo-path", default=None)
+    p_disp.add_argument("--allow", default="")
+    p_disp.add_argument("--verify", default="")
+    p_disp.add_argument("--dry-run", action="store_true", default=False)
+    p_disp.add_argument("--timeout", type=int, default=300)
+    p_disp.add_argument("--json", action="store_true", default=False)
+
+    p_pack = sub.add_parser("pack-context", parents=[sub_common], help="Build a sanitized copy-ready Gemini Agent Task prompt from local repo metadata")
+    p_pack.add_argument("--kind", default="migration", choices=["migration", "upstream", "acceptance"])
+    p_pack.add_argument("--repo", default=".", help="Local repo directory to inspect read-only")
+    p_pack.add_argument("--repo-alias", default=None)
+    p_pack.add_argument("--symptom", default="", help="Sanitized bug symptom or upgrade goal")
+    p_pack.add_argument("--doc-id", action="append", default=[], help="Approved Google Doc/Sheet ID (acceptance kind)")
+    p_pack.add_argument("--expires-hours", type=float, default=72.0)
+    p_pack.add_argument("--json", action="store_true", default=False)
 
     p_score = sub.add_parser("scorecard", parents=[sub_common], help="Compute the 100-point Gemini Agent Integration Scorecard")
     p_score.add_argument("--days", type=int, default=DEFAULT_SCORECARD_DAYS)
@@ -1867,9 +2234,19 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 2
         if args.action == "intake":
-            if args.file == "-":
+            source_doc = None
+            if args.from_doc and args.file:
+                raise ValueError("Specify either --file or --from-doc for scheduled intake, not both.")
+            if args.from_doc:
+                pulled = pull_doc_for_scheduled_intake(
+                    root, schedule_id=args.schedule_id, doc_name=args.doc_name,
+                    remote=args.remote, search_root=args.search_root, latest=True,
+                )
+                raw = pulled["content"]
+                source_doc = pulled.get("source_doc")
+            elif args.file == "-":
                 raw = sys.stdin.read()
-            else:
+            elif args.file:
                 fp = Path(args.file)
                 if fp.is_symlink():
                     raise ValueError(f"Refusing symlink input for scheduled intake: {args.file}")
@@ -1877,6 +2254,8 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 fd = os.open(str(fp), o_flags)
                 with os.fdopen(fd, "r", encoding="utf-8") as fh:
                     raw = fh.read()
+            else:
+                raise ValueError("Provide either --file <path|-> or --from-doc for scheduled intake.")
             res = intake_scheduled_packet(
                 root,
                 schedule_id=args.schedule_id,
@@ -1884,6 +2263,8 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 window_key=args.window,
                 raw_content=raw,
             )
+            if source_doc:
+                res["source_doc"] = source_doc
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 2
         if args.action == "approve":
@@ -1898,8 +2279,47 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 decision=args.decision,
                 note=args.note,
             )
+            if res.get("ok") and args.dispatch and args.decision == "approved":
+                dres = dispatch_approved_packet(
+                    root,
+                    schedule_id=args.schedule_id,
+                    window_key=args.window,
+                    repo_path=Path(args.repo_path) if args.repo_path else None,
+                    allow_paths=args.allow,
+                    verify_cmd=args.verify,
+                    dry_run=bool(args.dry_run),
+                    timeout_s=args.timeout,
+                )
+                res["dispatch"] = dres.get("dispatch")
+                if not dres.get("ok"):
+                    res["ok"] = False
+                    res["error"] = dres.get("error") or "Dispatch failed"
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 2
+        if args.action == "dispatch":
+            res = dispatch_approved_packet(
+                root,
+                schedule_id=args.schedule_id,
+                window_key=args.window,
+                repo_path=Path(args.repo_path) if args.repo_path else None,
+                allow_paths=args.allow,
+                verify_cmd=args.verify,
+                dry_run=bool(args.dry_run),
+                timeout_s=args.timeout,
+            )
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 2
+        if args.action == "pack-context":
+            res = pack_dev_context_for_agent(
+                Path(args.repo),
+                kind=args.kind,
+                symptom=args.symptom,
+                doc_ids=args.doc_id,
+                repo_alias=args.repo_alias,
+                expires_hours=args.expires_hours,
+            )
+            print(json.dumps(res, indent=2) if args.json else res["prompt"])
+            return 0
         if args.action == "scorecard":
             res = compute_agent_scorecard(
                 root,

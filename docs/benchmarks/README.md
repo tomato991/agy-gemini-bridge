@@ -81,9 +81,10 @@ agy-bridge scheduled import --schedule-id daily-repo --source-id gemini-web-1 --
 # 3. Record 10-second human utility verdict + optional saved-time telemetry for the 10-handoff kill-switch
 agy-bridge scheduled rate --schedule-id daily-repo --window 2026-12-15 --verdict adopted --saved-minutes 20 --baseline-minutes 30 --note "Caught CI drift"
 
-# 4. Validate strict JSON evidence packets (migration/upstream/acceptance) as REVIEW_REQUIRED & bind local approval
-agy-bridge scheduled intake --once --schedule-id daily-repo --source-id gemini-web-1 --window 2026-12-15 --file ./migration.json
-agy-bridge scheduled approve --schedule-id daily-repo --window 2026-12-15 --repo agy-gemini-bridge --base-sha bb410a8 --worker dot --check-id pytest
+# 4. Pack sanitized repo context for Gemini Agent, pull Export-to-Docs via rclone, approve & dispatch
+agy-bridge scheduled pack-context --kind migration --repo . --symptom "Upgrade Python 3.12 deps"
+agy-bridge scheduled intake --once --schedule-id daily-repo --source-id gemini-web-1 --window 2026-12-15 --from-doc
+agy-bridge scheduled approve --schedule-id daily-repo --window 2026-12-15 --repo agy-gemini-bridge --base-sha 5573f61 --worker dot --check-id pytest --dispatch --dry-run
 
 # 5. Compute the objective 100-point Agent Integration Scorecard + 10-Handoff Kill-Switch (>=50% saved, 0 rework)
 agy-bridge scheduled scorecard --days 7
