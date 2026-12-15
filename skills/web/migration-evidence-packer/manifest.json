@@ -1,0 +1,17 @@
+{
+  "skill_name": "migration-evidence-packer",
+  "skill_version": "1.0.0",
+  "template_file": "SKILL.md",
+  "template_sha256": "50575c0b72cc7ce86ce7cafd5fcd7bc6ae5b9d7702940b567cc99baea75e1304",
+  "slot_allowlist": [
+    "01_PROTOCOL.txt",
+    "02_ACTIVE_TASK.txt",
+    "03_CODE_SNAPSHOT.txt",
+    "04_LATEST_DIFF.txt",
+    "05_CONTEXT_EXTRA.txt"
+  ],
+  "result_schema_version": "1",
+  "read_only": true,
+  "install_mode": "manual_ui_only",
+  "description": "Cross-source dependency and runtime upgrade evidence packer producing strict migration JSON packets."
+}

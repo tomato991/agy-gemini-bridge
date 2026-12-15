@@ -31,6 +31,18 @@ DEFAULT_SURFACE = "chat"
 SCHEDULED_SCHEMA_VERSION = "1"
 SCORECARD_SCHEMA_VERSION = "1"
 VALID_RATING_VERDICTS = ("adopted", "noise", "hallucinated")
+VALID_INTAKE_KINDS = ("migration", "acceptance", "upstream", "decisions")
+VALID_APPROVAL_WORKERS = ("dot", "omlx", "host", "bridge")
+KILL_SWITCH_MIN_HANDOFFS = 10
+KILL_SWITCH_MIN_SAVED_PCT = 50.0
+_INTAKE_ALLOWED_KEYS = frozenset((
+    "schema_version", "task_id", "kind", "repo_alias", "base_sha",
+    "expires_at", "evidence_refs", "check_ids", "summary", "payload",
+))
+_INTAKE_SHELL_RE = re.compile(
+    r"(?i)(?:\b(?:rm\s+-rf|curl\s+|wget\s+|bash\s+-c|sh\s+-c|sudo\s+|chmod\s+|eval\(|exec\()|&&|\|\||;\s*(?:rm|sh|bash|python|curl))"
+)
+_INTAKE_PATH_TRAV_RE = re.compile(r"(?:\.\.[/\\]|^/etc/|^/root/|^~/)")
 DEFAULT_MAX_SCHEDULED_BYTES = 262144
 DEFAULT_MAX_AGE_HOURS = 48.0
 DEFAULT_GRACE_MINUTES = 60
@@ -709,6 +721,197 @@ def reconcile_schedule_windows(
     }
 
 
+def _extract_json_envelope(raw_text: str) -> str:
+    txt = str(raw_text or "").strip()
+    if txt.startswith("{"):
+        return txt
+    m = re.search(r"```(?:json)?\s*\r?\n(\{.*?\})\s*\r?\n```", txt, re.S | re.I)
+    return m.group(1).strip() if m else txt
+
+
+def intake_scheduled_packet(
+    bridge_root: Path,
+    *,
+    schedule_id: str,
+    source_id: str,
+    window_key: str,
+    raw_content: str,
+    now_epoch: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Validate and land a strict JSON evidence packet into 05_SCHEDULED as REVIEW_REQUIRED."""
+    paths = _scheduled_paths(bridge_root)
+    raw_text = str(raw_content or "")
+    raw_bytes = raw_text.encode("utf-8", errors="replace")
+    raw_digest = _sha256_bytes(raw_bytes)
+    src = str(source_id or "").strip()
+    now_ts = float(time.time() if now_epoch is None else now_epoch)
+
+    with _scheduled_state_lock(paths):
+        _init_scheduled_bus_unlocked(paths, force=False)
+        try:
+            sid = _validate_safe_id(schedule_id, "schedule_id")
+            wkey = _validate_safe_id(window_key, "window_key")
+        except ValueError as exc:
+            qp = _quarantine_payload(
+                paths, reason="invalid_identifier", schedule_id=str(schedule_id),
+                source_id=src, window_key=str(window_key), content=raw_text,
+                content_sha256=raw_digest, detail=str(exc),
+            )
+            return {"ok": False, "status": "QUARANTINED", "reason": "invalid_identifier", "detail": str(exc), "quarantine_path": str(qp)}
+
+        def _rej(reason: str, detail: str) -> Dict[str, Any]:
+            qp = _quarantine_payload(
+                paths, reason=reason, schedule_id=sid, source_id=src, window_key=wkey,
+                content=raw_text, content_sha256=raw_digest, detail=detail,
+            )
+            return {"ok": False, "status": "QUARANTINED", "reason": reason, "detail": detail, "schedule_id": sid, "window_key": wkey, "quarantine_path": str(qp)}
+
+        allow = _load_json_dict(paths["allowlist"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "schedules": {}})
+        entry = (allow.get("schedules") or {}).get(sid)
+        if not isinstance(entry, dict) or entry.get("read_only") is not True:
+            return _rej("unregistered_schedule", f"Schedule {sid!r} is not an allowlisted read-only schedule.")
+        if not src or src not in [str(x).strip() for x in (entry.get("allowed_source_ids") or ()) if str(x).strip()]:
+            return _rej("untrusted_source", f"Source {src!r} is not allowlisted for {sid!r}.")
+        max_b = int(entry.get("max_bytes") or allow.get("default_max_bytes") or DEFAULT_MAX_SCHEDULED_BYTES)
+        if len(raw_bytes) > max_b:
+            return _rej("oversized_payload", f"Packet size {len(raw_bytes)} exceeds max_bytes={max_b}.")
+        if _SECRET_RE.search(raw_text) or _UNTRUSTED_POLICY_RE.search(raw_text) or _INTAKE_SHELL_RE.search(raw_text) or _HOST_PATH_RE.search(raw_text):
+            return _rej("policy_or_shell_violation", "Packet contains secret, host path, policy override, or shell snippet.")
+
+        try:
+            obj = json.loads(_extract_json_envelope(raw_text))
+        except ValueError as exc:
+            return _rej("invalid_json", f"Evidence packet is not valid JSON: {exc}")
+        if not isinstance(obj, dict):
+            return _rej("invalid_schema", "Evidence packet root must be a JSON object.")
+        unknown_keys = sorted(set(obj.keys()) - _INTAKE_ALLOWED_KEYS)
+        if unknown_keys:
+            return _rej("unknown_fields", f"Unexpected packet fields: {', '.join(unknown_keys)}")
+        if str(obj.get("schema_version") or "").strip() != SCHEDULED_SCHEMA_VERSION:
+            return _rej("schema_mismatch", f"Expected schema_version={SCHEDULED_SCHEMA_VERSION!r}.")
+        kind = str(obj.get("kind") or "").strip().lower()
+        if kind not in VALID_INTAKE_KINDS:
+            return _rej("invalid_kind", f"Packet kind {kind!r} not in {VALID_INTAKE_KINDS}.")
+        try:
+            task_id = _validate_safe_id(str(obj.get("task_id") or ""), "task_id")
+            repo_alias = _validate_safe_id(str(obj.get("repo_alias") or ""), "repo_alias")
+        except ValueError as exc:
+            return _rej("invalid_packet_ids", str(exc))
+        base_sha = str(obj.get("base_sha") or "").strip()
+        if base_sha and not re.match(r"^[0-9a-fA-F]{7,40}$", base_sha):
+            return _rej("invalid_base_sha", f"Invalid base_sha {base_sha!r}.")
+        expires_at = str(obj.get("expires_at") or "").strip()
+        exp_ts = _parse_iso_epoch(expires_at) if expires_at else None
+        if exp_ts is None or exp_ts <= now_ts:
+            return _rej("expired_or_invalid_expiry", f"Packet expires_at {expires_at!r} is missing, invalid, or already expired.")
+        check_ids_raw = obj.get("check_ids")
+        if not isinstance(check_ids_raw, list):
+            return _rej("invalid_check_ids", "check_ids must be a list of safe check identifiers.")
+        try:
+            check_ids = [_validate_safe_id(str(c), "check_id") for c in check_ids_raw]
+        except ValueError as exc:
+            return _rej("invalid_check_ids", str(exc))
+        ev_refs = obj.get("evidence_refs")
+        if not isinstance(ev_refs, list) or not ev_refs or any(_INTAKE_PATH_TRAV_RE.search(str(r)) for r in ev_refs):
+            return _rej("invalid_evidence_refs", "evidence_refs must be a non-empty list without path traversal.")
+        canon = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        p_digest = _sha256_text(canon)
+
+        ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
+        windows = ledger.setdefault("windows", {})
+        rec_key = f"{sid}/{wkey}"
+        existing = windows.get(rec_key)
+        if isinstance(existing, dict) and existing.get("status") == "RECEIVED":
+            if existing.get("packet_digest") == p_digest or existing.get("content_sha256") == p_digest:
+                return {"ok": True, "status": "DUPLICATE_IDEMPOTENT", "schedule_id": sid, "window_key": wkey, "packet_digest": p_digest, "intake_state": existing.get("intake_state")}
+            return _rej("conflicting_duplicate", f"Window {rec_key} already accepted digest {existing.get('packet_digest') or existing.get('content_sha256')}.")
+
+        res_dir = paths["results"] / sid
+        res_dir.mkdir(parents=True, exist_ok=True)
+        pkt_path = res_dir / f"{wkey}.packet.json"
+        meta_path = res_dir / f"{wkey}.meta.json"
+        imported_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
+        _atomic_write_text(pkt_path, json.dumps(obj, indent=2, sort_keys=True) + "\n")
+        _atomic_write_json(meta_path, {
+            "schema_version": SCHEDULED_SCHEMA_VERSION, "schedule_id": sid, "window_key": wkey, "source_id": src,
+            "task_id": task_id, "intake_kind": kind, "intake_state": "REVIEW_REQUIRED", "repo_alias": repo_alias,
+            "base_sha": base_sha or None, "expires_at": expires_at, "check_ids": check_ids,
+            "packet_digest": p_digest, "imported_at": imported_at, "read_only": True, "trust_boundary": "untrusted_cloud_summary",
+        })
+        windows[rec_key] = {
+            "status": "RECEIVED", "schedule_id": sid, "window_key": wkey, "source_id": src,
+            "task_id": task_id, "intake_kind": kind, "intake_state": "REVIEW_REQUIRED",
+            "repo_alias": repo_alias, "base_sha": base_sha or None, "expires_at": expires_at,
+            "check_ids": check_ids, "packet_digest": p_digest, "content_sha256": p_digest,
+            "bytes": len(canon.encode("utf-8")), "imported_at": imported_at, "result_path": str(pkt_path),
+        }
+        ledger["updated_at"] = imported_at
+        _atomic_write_json(paths["ledger"], ledger)
+        return {
+            "ok": True, "status": "RECEIVED", "intake_state": "REVIEW_REQUIRED",
+            "schedule_id": sid, "window_key": wkey, "kind": kind, "repo_alias": repo_alias,
+            "packet_digest": p_digest, "result_path": str(pkt_path),
+        }
+
+
+def approve_scheduled_packet(
+    bridge_root: Path,
+    *,
+    schedule_id: str,
+    window_key: str,
+    repo_alias: str,
+    base_sha: str,
+    worker: str,
+    check_ids: Sequence[str] = (),
+    decision: str = "approved",
+    note: str = "",
+    now_epoch: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Bind local human approval (or rejection) to a REVIEW_REQUIRED 05_SCHEDULED packet digest."""
+    sid = _validate_safe_id(schedule_id, "schedule_id")
+    wkey = _validate_safe_id(window_key, "window_key")
+    ralias = _validate_safe_id(repo_alias, "repo_alias")
+    bsha = str(base_sha or "").strip()
+    if not re.match(r"^[0-9a-fA-F]{7,40}$", bsha):
+        raise ValueError(f"Invalid base_sha: {base_sha!r}")
+    wk = str(worker or "").strip().lower()
+    if wk not in VALID_APPROVAL_WORKERS:
+        raise ValueError(f"Invalid worker {worker!r}; expected one of {VALID_APPROVAL_WORKERS}")
+    dec = str(decision or "approved").strip().upper()
+    if dec not in ("APPROVED", "REJECTED"):
+        raise ValueError(f"Invalid decision {decision!r}; expected 'approved' or 'rejected'")
+    cids = [_validate_safe_id(str(c), "check_id") for c in check_ids]
+    now_ts = float(time.time() if now_epoch is None else now_epoch)
+    paths = _scheduled_paths(bridge_root)
+    with _scheduled_state_lock(paths):
+        _init_scheduled_bus_unlocked(paths, force=False)
+        ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
+        rec_key = f"{sid}/{wkey}"
+        rec = (ledger.get("windows") or {}).get(rec_key)
+        if not isinstance(rec, dict) or rec.get("status") != "RECEIVED" or not rec.get("intake_kind"):
+            return {"ok": False, "error": f"Window {rec_key} is not a RECEIVED evidence packet."}
+        if rec.get("intake_state") != "REVIEW_REQUIRED":
+            return {"ok": False, "error": f"Window {rec_key} is already finalized ({rec.get('intake_state')})."}
+        exp_ts = _parse_iso_epoch(str(rec.get("expires_at") or ""))
+        if dec == "APPROVED" and (exp_ts is None or exp_ts <= now_ts):
+            return {"ok": False, "error": f"Packet {rec_key} is expired ({rec.get('expires_at')}); refusing approval."}
+        if dec == "APPROVED" and rec.get("repo_alias") and rec.get("repo_alias") != ralias:
+            return {"ok": False, "error": f"repo_alias mismatch: packet={rec.get('repo_alias')!r} vs approval={ralias!r}."}
+        if dec == "APPROVED" and rec.get("base_sha") and rec.get("base_sha") != bsha:
+            return {"ok": False, "error": f"base_sha mismatch: packet={rec.get('base_sha')!r} vs approval={bsha!r}."}
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
+        approval = {
+            "decision": dec, "bound_digest": rec.get("packet_digest"), "repo_alias": ralias,
+            "base_sha": bsha, "worker": wk, "check_ids": cids or list(rec.get("check_ids") or []),
+            "approved_at": now_iso, "note": str(note or "").strip()[:240],
+        }
+        rec["intake_state"] = dec
+        rec["approval"] = approval
+        ledger["updated_at"] = now_iso
+        _atomic_write_json(paths["ledger"], ledger)
+    return {"ok": True, "window": rec_key, "intake_state": dec, "approval": approval}
+
+
 def rate_scheduled_window(
     bridge_root: Path,
     *,
@@ -717,13 +920,20 @@ def rate_scheduled_window(
     verdict: str,
     note: str = "",
     rated_at: Optional[str] = None,
+    saved_minutes: Optional[float] = None,
+    baseline_minutes: Optional[float] = None,
+    rework: bool = False,
 ) -> Dict[str, Any]:
-    """Attach a human quality verdict ('adopted', 'noise', or 'hallucinated') to a RECEIVED window."""
+    """Attach a human quality verdict and optional saved-time telemetry to a RECEIVED window."""
     sid = _validate_safe_id(schedule_id, "schedule_id")
     wkey = _validate_safe_id(window_key, "window_key")
     clean_verdict = str(verdict or "").strip().lower()
     if clean_verdict not in VALID_RATING_VERDICTS:
         raise ValueError(f"Invalid verdict {verdict!r}; expected one of {VALID_RATING_VERDICTS}")
+    if saved_minutes is not None and (not math.isfinite(float(saved_minutes))):
+        raise ValueError("saved_minutes must be finite")
+    if baseline_minutes is not None and (not math.isfinite(float(baseline_minutes)) or float(baseline_minutes) <= 0.0):
+        raise ValueError("baseline_minutes must be positive and finite")
     paths = _scheduled_paths(bridge_root)
     with _scheduled_state_lock(paths):
         _init_scheduled_bus_unlocked(paths, force=False)
@@ -738,11 +948,16 @@ def rate_scheduled_window(
                 "schedule_id": sid,
                 "window_key": wkey,
             }
-        rating = {
+        rating: Dict[str, Any] = {
             "verdict": clean_verdict,
             "note": str(note or "").strip()[:240],
             "rated_at": str(rated_at or _utc_now_iso()),
+            "rework": bool(rework),
         }
+        if saved_minutes is not None:
+            rating["saved_minutes"] = round(float(saved_minutes), 2)
+        if baseline_minutes is not None:
+            rating["baseline_minutes"] = round(float(baseline_minutes), 2)
         rec["human_rating"] = rating
         ledger["updated_at"] = _utc_now_iso()
         _atomic_write_json(paths["ledger"], ledger)
@@ -1174,6 +1389,10 @@ def compute_agent_scorecard(
     noise = 0
     hallucinated = 0
     unrated = 0
+    ks_handoffs = 0
+    ks_saved_min = 0.0
+    ks_base_min = 0.0
+    ks_rework = 0
     window_days = set()
 
     for _rec_key, rec in raw_windows.items():
@@ -1195,9 +1414,14 @@ def compute_agent_scorecard(
             if is_clean and rpath and Path(str(rpath)).is_file():
                 try:
                     raw_txt = Path(str(rpath)).read_text(encoding="utf-8", errors="replace")
-                    if (not _RESULT_HEADER_RE.search(raw_txt)) or _SECRET_RE.search(raw_txt) or _UNTRUSTED_POLICY_RE.search(raw_txt):
+                    if rec.get("intake_kind"):
+                        pkt_obj = json.loads(raw_txt)
+                        canon_sha = _sha256_text(json.dumps(pkt_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
+                        if canon_sha != rec.get("packet_digest") or _SECRET_RE.search(raw_txt) or _UNTRUSTED_POLICY_RE.search(raw_txt) or _INTAKE_SHELL_RE.search(raw_txt):
+                            is_clean = False
+                    elif (not _RESULT_HEADER_RE.search(raw_txt)) or _SECRET_RE.search(raw_txt) or _UNTRUSTED_POLICY_RE.search(raw_txt):
                         is_clean = False
-                except OSError:
+                except (OSError, ValueError):
                     is_clean = False
             if not is_clean:
                 contaminated_results += 1
@@ -1211,6 +1435,12 @@ def compute_agent_scorecard(
                 hallucinated += 1
             else:
                 unrated += 1
+            if hr and isinstance(hr.get("saved_minutes"), (int, float)) and isinstance(hr.get("baseline_minutes"), (int, float)) and float(hr["baseline_minutes"]) > 0:
+                ks_handoffs += 1
+                ks_saved_min += float(hr["saved_minutes"])
+                ks_base_min += float(hr["baseline_minutes"])
+                if bool(hr.get("rework")):
+                    ks_rework += 1
         elif st == "MISSING":
             missing += 1
         elif st == "SKIPPED_QUOTA":
@@ -1346,10 +1576,20 @@ def compute_agent_scorecard(
     def _fmt_pct(val: Optional[float]) -> str:
         return "COLLECTING" if val is None else f"{val * 100.0:.1f}%"
 
+    ks_saved_pct = round((ks_saved_min / ks_base_min) * 100.0, 1) if ks_base_min > 0 else None
+    if ks_handoffs < KILL_SWITCH_MIN_HANDOFFS:
+        ks_verdict = "COLLECTING"
+    elif ks_saved_pct is not None and ks_saved_pct >= KILL_SWITCH_MIN_SAVED_PCT and ks_rework == 0:
+        ks_verdict = "KEEP"
+    else:
+        ks_verdict = "KILL_WORKFLOW"
+
     ov_str = "COLLECTING" if p95_overhead_ms is None else f"p50={p50_overhead_ms}ms p95={p95_overhead_ms}ms (n={len(overhead_ms)})"
+    ks_pct_str = "N/A" if ks_saved_pct is None else f"{ks_saved_pct:.1f}%"
     md_lines = [
         f"# Gemini Agent Integration Scorecard ({final_score} / 100 | {status})",
         f"Window: last {days}d | Active scheduled days: {active_days}/{req_days} | Eligible windows: {eligible_windows}/{req_windows} | Hard cap: {'ACTIVE (' + ', '.join(hard_cap_reasons) + ')' if hard_cap_triggered else 'none'}",
+        f"10-Handoff Kill-Switch: {ks_verdict} ({ks_handoffs}/{KILL_SWITCH_MIN_HANDOFFS} handoffs, saved={ks_pct_str} [{round(ks_saved_min, 1)}m/{round(ks_base_min, 1)}m], rework={ks_rework})",
         "",
         "| Pillar | Score | Evidence |",
         "| :--- | :---: | :--- |",
@@ -1430,6 +1670,16 @@ def compute_agent_scorecard(
                 "skills_pinned_count": skills_checked,
             },
         },
+        "kill_switch": {
+            "verdict": ks_verdict,
+            "handoffs_measured": ks_handoffs,
+            "min_handoffs": KILL_SWITCH_MIN_HANDOFFS,
+            "min_saved_pct": KILL_SWITCH_MIN_SAVED_PCT,
+            "total_saved_minutes": round(ks_saved_min, 2),
+            "total_baseline_minutes": round(ks_base_min, 2),
+            "avg_saved_pct": ks_saved_pct,
+            "rework_count": ks_rework,
+        },
         "markdown": "\n".join(md_lines),
     }
 
@@ -1495,7 +1745,29 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_rate.add_argument("--window", required=True)
     p_rate.add_argument("--verdict", required=True, choices=list(VALID_RATING_VERDICTS))
     p_rate.add_argument("--note", default="")
+    p_rate.add_argument("--saved-minutes", type=float, default=None)
+    p_rate.add_argument("--baseline-minutes", type=float, default=None)
+    p_rate.add_argument("--rework", action="store_true", default=False)
     p_rate.add_argument("--json", action="store_true", default=False)
+
+    p_int = sub.add_parser("intake", parents=[sub_common], help="Validate strict JSON evidence packet into 05_SCHEDULED as REVIEW_REQUIRED")
+    p_int.add_argument("--schedule-id", required=True)
+    p_int.add_argument("--source-id", required=True)
+    p_int.add_argument("--window", required=True)
+    p_int.add_argument("--file", required=True, help="JSON/Markdown file path (no symlinks) or '-' for stdin")
+    p_int.add_argument("--once", action="store_true", default=True)
+    p_int.add_argument("--json", action="store_true", default=False)
+
+    p_app = sub.add_parser("approve", parents=[sub_common], help="Bind local human approval or rejection to a REVIEW_REQUIRED packet")
+    p_app.add_argument("--schedule-id", required=True)
+    p_app.add_argument("--window", required=True)
+    p_app.add_argument("--repo", required=True, help="Target repo alias matching packet")
+    p_app.add_argument("--base-sha", required=True, help="Target git base SHA matching packet")
+    p_app.add_argument("--worker", required=True, choices=list(VALID_APPROVAL_WORKERS))
+    p_app.add_argument("--check-id", action="append", default=[])
+    p_app.add_argument("--decision", default="approved", choices=["approved", "rejected"])
+    p_app.add_argument("--note", default="")
+    p_app.add_argument("--json", action="store_true", default=False)
 
     p_score = sub.add_parser("scorecard", parents=[sub_common], help="Compute the 100-point Gemini Agent Integration Scorecard")
     p_score.add_argument("--days", type=int, default=DEFAULT_SCORECARD_DAYS)
@@ -1561,6 +1833,40 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 schedule_id=args.schedule_id,
                 window_key=args.window,
                 verdict=args.verdict,
+                note=args.note,
+                saved_minutes=args.saved_minutes,
+                baseline_minutes=args.baseline_minutes,
+                rework=bool(args.rework),
+            )
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 2
+        if args.action == "intake":
+            if args.file == "-":
+                raw = sys.stdin.read()
+            else:
+                fp = Path(args.file)
+                if fp.is_symlink():
+                    raise ValueError(f"Refusing symlink input for scheduled intake: {args.file}")
+                raw = fp.read_text(encoding="utf-8")
+            res = intake_scheduled_packet(
+                root,
+                schedule_id=args.schedule_id,
+                source_id=args.source_id,
+                window_key=args.window,
+                raw_content=raw,
+            )
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 2
+        if args.action == "approve":
+            res = approve_scheduled_packet(
+                root,
+                schedule_id=args.schedule_id,
+                window_key=args.window,
+                repo_alias=args.repo,
+                base_sha=args.base_sha,
+                worker=args.worker,
+                check_ids=args.check_id,
+                decision=args.decision,
                 note=args.note,
             )
             print(json.dumps(res, indent=2))
