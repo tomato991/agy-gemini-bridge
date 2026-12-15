@@ -2158,6 +2158,123 @@ def _execute_fast_run_spec_impl(**sp: Any) -> Dict[str, Any]:
 
 _RUN_SPEC_KEYS = (("task_type", "type", "research"), ("project", "project", None), ("diff", "diff", False), ("extra_context", "extra_context", None), ("from_brain", "from_brain", None), ("brain_max_kb", "brain_max_kb", 16), ("brain_turns", "brain_turns", 6), ("max_snapshot_kb", "max_snapshot_kb", 512), ("model", "model", "4 Neon"), ("thinking", "thinking", "XHigh"), ("mode", "mode", "auto"), ("transport", "transport", "auto"), ("writeback", "writeback", "dom"), ("git_remote", "git_remote", None), ("sync_repo", "sync_repo", None), ("allow_dirty", "allow_dirty", False), ("attach", "attach", None), ("tool_mode", "tool_mode", ""), ("timeout", "timeout", 180), ("cdp_url", "cdp_url", DEFAULT_CDP_URL), ("llm_url", "llm_url", DEFAULT_LLM_URL), ("llm_model", "llm_model", DEFAULT_LLM_MODEL), ("wait_allow_seconds", "wait_allow", DEFAULT_WAIT_ALLOW_SECONDS), ("upload_timeout", "upload_timeout", DEFAULT_UPLOAD_TIMEOUT_SECONDS), ("debug_upload", "debug_upload", False), ("synthetic", "synthetic", False), ("gem_slots", "gem_slots", False), ("cold", "cold", False), ("strict_warm_pool", "strict_warm_pool", False), ("pool_size", "pool_size", None), ("preset", "preset", None), ("compact", "compact", None), ("full_stdout", "full_stdout", False), ("model_explicit", "model_explicit", False), ("no_cache", "no_cache", False), ("prefer_local_llm", "prefer_local_llm", False), ("async_sync", "async_sync", False), ("source", "source", None), ("caller_kind", "caller_kind", None), ("agy_session_id", "agy_session_id", None), ("root_session_hash", "root_session_hash", None), ("artifact_content_sha256", "artifact_content_sha256", None), ("consumed_by_agy", "consumed_by_agy", None), ("consumed_ts_utc", "consumed_ts_utc", None))
 
+def _build_run_preview_receipt(
+    *,
+    instructions: str,
+    project: Optional[str],
+    files: Optional[Sequence[str]],
+    include_diff: bool,
+    mode: str,
+    model: str,
+    thinking: str,
+    task_type: str,
+    session_override: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build an offline, zero-network outbound preview receipt bound to exact payload, target, and policy."""
+    import hashlib
+    from _bridge_util import get_error_remediation_hint, resolve_effective_session_policy
+
+    redact_fn = _mod("redact_text")
+    is_excl_fn = None
+    with contextlib.suppress(BridgeError, ImportError, AttributeError):
+        is_excl_fn = _mod("is_excluded_rel_path")
+
+    proj = Path(project).expanduser().resolve() if project else Path.cwd().resolve()
+    base_airgap = False
+    policy_path = proj / ".agy-bridge-policy.toml"
+    if policy_path.is_file():
+        with contextlib.suppress(OSError):
+            ptxt = policy_path.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"(?mi)^\s*airgap\s*=\s*true\b", ptxt):
+                base_airgap = True
+    eff_policy = resolve_effective_session_policy({"airgap": base_airgap, "readonly": False, "approval_mode": "ask" if base_airgap else "allow"}, session_override)
+
+    red_instr, total_redactions = redact_fn(instructions)
+    included_files: List[Dict[str, Any]] = []
+    excluded_files: List[Dict[str, Any]] = []
+    payload_parts: List[str] = [f"PROMPT:\n{red_instr}"]
+    total_bytes = len(red_instr.encode("utf-8"))
+
+    for raw_f in (files or ()):
+        fp = Path(str(raw_f)).expanduser()
+        cand = fp if fp.is_absolute() else (proj / fp)
+        try:
+            resolved = resolve_path_safe(cand, [proj])
+            rel_s = resolved.relative_to(proj).as_posix()
+        except Exception:
+            excluded_files.append({"path": str(raw_f), "reason": "outside_project_root"})
+            continue
+        if is_excl_fn is not None:
+            ex_res = is_excl_fn(rel_s)
+            if ex_res[0] if isinstance(ex_res, tuple) else bool(ex_res):
+                ex_reason = str(ex_res[1]) if isinstance(ex_res, tuple) and len(ex_res) > 1 and ex_res[1] else "excluded_sensitive_pattern"
+                excluded_files.append({"path": rel_s, "reason": ex_reason})
+                continue
+        if not resolved.is_file():
+            excluded_files.append({"path": rel_s, "reason": "missing_file"})
+            continue
+        raw_txt = resolved.read_text(encoding="utf-8", errors="replace")
+        red_txt, n_red = redact_fn(raw_txt)
+        total_redactions += int(n_red)
+        b_len = len(red_txt.encode("utf-8"))
+        total_bytes += b_len
+        included_files.append({"path": rel_s, "bytes": b_len, "redactions": int(n_red), "sha256": hashlib.sha256(red_txt.encode("utf-8")).hexdigest()[:16]})
+        payload_parts.append(f"FILE:{rel_s}\n{red_txt}")
+
+    diff_bytes = 0
+    if include_diff:
+        try:
+            diff_raw = subprocess.check_output(["git", "-C", str(proj), "diff"], text=True, stderr=subprocess.DEVNULL, timeout=10)
+            red_diff, d_red = redact_fn(diff_raw)
+            total_redactions += int(d_red)
+            diff_bytes = len(red_diff.encode("utf-8"))
+            total_bytes += diff_bytes
+            payload_parts.append(f"DIFF:\n{red_diff}")
+        except Exception:
+            excluded_files.append({"path": "<git diff>", "reason": "git_diff_unavailable"})
+
+    target = {"mode": str(mode or "auto"), "model": str(model or "4 Neon"), "thinking": str(thinking or "XHigh"), "task_type": str(task_type or "research")}
+    airgap_blocked = bool(eff_policy["airgap"]) and target["mode"] not in ("local-llm",)
+    est_tokens = max(1, (total_bytes + 3) // 4)
+    bind_blob = json.dumps({"payload": "\n---\n".join(payload_parts), "target": target, "policy": eff_policy}, sort_keys=True, ensure_ascii=False)
+    preview_sha = hashlib.sha256(bind_blob.encode("utf-8")).hexdigest()
+    verdict = "BLOCKED_AIRGAP" if airgap_blocked else "READY_FOR_DISPATCH"
+    summary_lines = [
+        f"Preview Receipt ({verdict}) | sha256={preview_sha[:16]}",
+        f"  Target: mode={target['mode']} | model={target['model']} | thinking={target['thinking']} | type={target['task_type']}",
+        f"  Scope: {len(included_files)} included file(s), {len(excluded_files)} excluded, diff={diff_bytes} B, redactions={total_redactions}, est_tokens~{est_tokens:,}",
+        f"  Policy: airgap={eff_policy['airgap']} | readonly={eff_policy['readonly']} | approval={eff_policy['approval_mode']}",
+    ]
+    if included_files:
+        summary_lines.append("  Included: " + ", ".join(it["path"] for it in included_files[:12]))
+    if excluded_files:
+        summary_lines.append("  Excluded: " + ", ".join(f"{it['path']}({it['reason']})" for it in excluded_files[:8]))
+    if airgap_blocked:
+        summary_lines.append("  Hint: " + get_error_remediation_hint("AIRGAP_BLOCKED"))
+    return {
+        "status": "PREVIEW",
+        "ok": not airgap_blocked,
+        "command": "run",
+        "preview": True,
+        "network_io": False,
+        "browser_launched": False,
+        "verdict": verdict,
+        "airgap_blocked": airgap_blocked,
+        "project": str(proj),
+        "target": target,
+        "effective_policy": eff_policy,
+        "included_files": included_files,
+        "excluded_files": excluded_files,
+        "diff_bytes": diff_bytes,
+        "redaction_count": total_redactions,
+        "estimated_bytes": total_bytes,
+        "estimated_tokens": est_tokens,
+        "preview_sha256": preview_sha,
+        "hint": get_error_remediation_hint("AIRGAP_BLOCKED") if airgap_blocked else "",
+        "human_summary": "\n".join(summary_lines) + "\n",
+    }
+
+
 def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
     root, remote, sync, skip_r = _bus_ctx(args)
     files = _flatten_csv(getattr(args, "files", None))
@@ -2168,6 +2285,17 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
     if not instr:
         raise BridgeError("Either positional prompt or --instructions is required for `run`")
     eff_think = "High" if (getattr(args, "model_explicit", False) and not getattr(args, "thinking_explicit", False) and "hydrogen" in str(getattr(args, "model", "") or "").lower()) else str(getattr(args, "thinking", "XHigh"))
+    if bool(getattr(args, "preview", False)):
+        return _build_run_preview_receipt(
+            instructions=instr,
+            project=getattr(args, "project", None),
+            files=files,
+            include_diff=bool(getattr(args, "diff", False)),
+            mode=str(getattr(args, "mode", "auto")),
+            model=str(getattr(args, "model", "4 Neon")),
+            thinking=eff_think,
+            task_type=str(getattr(args, "type", "research")),
+        )
     rt, pol_nl = getattr(args, "title", None), _effective_no_launch_from_policy()
     reuse_ex = bool(getattr(args, "reuse_existing", False) or getattr(args, "attach_existing", False) or pol_nl)
     if bool(getattr(args, "bg", False)) or bool(getattr(args, "background", False)):
@@ -2409,7 +2537,7 @@ _CLI_SPECS = (
     ("unlock", "Force-reset LEASE.json to idle", ("--reason=manual_unlock",)),
     ("pack", "Sanitize context, acquire lease, write 01_INBOX + 06_GEM_SLOTS", (("--type", {"required": True, "choices": TASK_TYPES}), ("--title", {"required": True}), "--project", ("--files", _F_OPT), "--diff?", "--extra-context", "--from-brain", "--brain-max-kb:int=16", "--brain-turns:int=6", "--max-snapshot-kb:int=512", "--model=4 Neon", "--thinking=XHigh", ("--instructions", {"required": True}), "--force?", "--synthetic?", *_CORR)),
     ("relay", "Execute or export task via browser-harness, cdp, ego-browser, local-llm, http-api, or bundle", (("--task-id", {"required": True}), "--model", "--thinking", "--inline-small-attachment-fallback!", "--transport=compat[compat|auto|inline|bundle|github-mcp]", "--warm-pool!", *_SHARED_RELAY_OPTS)),
-    *[(rn, "Single-process fast path: sanitize, relay via warm pool, archive, and release scoped lease", (("prompt", {"nargs": "?", "default": None}), ("--type", {"default": "research", "choices": TASK_TYPES}), "--title", ("-f", _F_OPT), ("--files", _F_OPT), "--diff?", "--extra-context", "--from-brain", "--brain-max-kb:int=16", "--brain-turns:int=6", "--max-snapshot-kb:int=512", ("--model", {"action": "track_explicit", "default": "4 Neon"}), ("--thinking", {"action": "track_explicit", "default": "XHigh"}), "--instructions", "--transport=auto[auto|inline|bundle|github-mcp]", "--git-remote", "--gem-slots!", "--async-sync!", "--pool-size:int", "--bg!", "--background!", "--prefer-local-llm!", "--no-uds!", "--source", "--caller-kind", *_SHARED_RELAY_OPTS, *_CORR)) for rn in ("run", "ask")],
+    *[(rn, "Single-process fast path: sanitize, relay via warm pool, archive, and release scoped lease", (("prompt", {"nargs": "?", "default": None}), ("--type", {"default": "research", "choices": TASK_TYPES}), "--title", ("-f", _F_OPT), ("--files", _F_OPT), "--diff?", "--extra-context", "--from-brain", "--brain-max-kb:int=16", "--brain-turns:int=6", "--max-snapshot-kb:int=512", ("--model", {"action": "track_explicit", "default": "4 Neon"}), ("--thinking", {"action": "track_explicit", "default": "XHigh"}), "--instructions", "--transport=auto[auto|inline|bundle|github-mcp]", "--git-remote", "--gem-slots!", "--async-sync!", "--pool-size:int", "--bg!", "--background!", "--preview!", "--prefer-local-llm!", "--no-uds!", "--source", "--caller-kind", *_SHARED_RELAY_OPTS, *_CORR)) for rn in ("run", "ask")],
     ("digest", "Compute or fetch Tier-2 structural file digest", (("files", {"nargs": "+"}), "--bg!", "--refresh!", "--project", "--model", ("--timeout", {"type": int, "action": "track_explicit", "default": 180}), "--no-uds!", "--json!")),
     ("swarm-brief", "Dispatch batch structural digests for swarm workers", (("-f", _F_OPT), ("--files", _F_OPT), "--specs", "--prompt", "--model", "--preset", "--project", ("--timeout", {"type": int, "action": "track_explicit", "default": 180}), "--no-uds!", "--json!")),
     ("fanout", "Execute parallel batch of task specs across warm pool tabs with scoped task leases", (("--specs", {"required": True}), "--concurrency:int=2", "--model=4 Neon", "--thinking=XHigh", "--mode=auto[auto|ego-browser|browser-harness|cdp|local-llm|http-api]", "--transport=auto[auto|inline|bundle|github-mcp]", ("--timeout", {"type": int, "action": "track_explicit", "default": 180}), "--reuse-existing!", "--no-launch!", "--attach-existing!", "--async-sync!", "--cold!", "--synthetic?")),

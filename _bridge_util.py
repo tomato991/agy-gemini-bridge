@@ -1106,3 +1106,56 @@ def audit_chrome_proxy_split_brain(
         "expected_port": exp_port,
         "listener_7897": listener_7897,
     }
+
+
+ERROR_REMEDIATION_HINTS: Dict[str, str] = {
+    "AUTH_ERROR": "Sign in to https://gemini.google.com in Chrome, then run `agy-bridge doctor`.",
+    "AUTH_OR_CHECKPOINT_REQUIRED": "Complete the sign-in or approval prompt in Chrome, then retry.",
+    "SURFACE_MISMATCH": "Switch the Gemini composer back to Chat surface and retry.",
+    "TASK_QUOTA_EXHAUSTED": "Gemini Task quota is exhausted; switch to Chat surface or use a local model.",
+    "POOL_BUSY": "All warm pool tabs are busy; retry shortly or raise `relay_pool_size` in guard.json.",
+    "CIRCUIT_OPEN": "Web Gemini circuit breaker is open; check proxy/login and run `agy-bridge browser status`.",
+    "UPLOAD_ERROR": "Verify Chrome is on gemini.google.com/app and retry with `--debug-upload`.",
+    "TIMEOUT_ERROR": "Retry with a larger `--timeout` or recover via `agy-bridge pull-doc --latest --collect`.",
+    "AIRGAP_BLOCKED": "Repository airgap policy blocks external upload; use a local model or remove airgap.",
+    "TAB_UNAVAILABLE": "Open Chrome remote debugging (`chrome://inspect/#remote-debugging`) or run `agy-bridge browser start`.",
+    "DAEMON_UNAVAILABLE": "Restart the warm pool daemon via `agy-bridge daemon start`.",
+    "PREVIEW_INVALIDATED": "Files, target, or policy changed since preview; re-run `agy-bridge run --preview`.",
+}
+
+
+def get_error_remediation_hint(error_code: Optional[str]) -> str:
+    """Return a static, secret-free remediation hint for a known stable error code."""
+    key = str(error_code or "").strip().upper()
+    return ERROR_REMEDIATION_HINTS.get(key, "")
+
+
+_APPROVAL_RANK: Dict[str, int] = {"allow": 0, "ask": 1, "deny": 2}
+
+
+def resolve_effective_session_policy(
+    base_policy: Optional[Mapping[str, Any]],
+    session_override: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Combine repo/host policy with a session override monotonically (can only tighten, never loosen)."""
+    base = dict(base_policy or {})
+    ovr = dict(session_override or {})
+    base_airgap = bool(base.get("airgap", False))
+    ovr_airgap = bool(ovr.get("airgap", False))
+    base_ro = bool(base.get("readonly", False))
+    ovr_ro = bool(ovr.get("readonly", False))
+    base_mode = str(base.get("approval_mode") or "allow").strip().lower()
+    if base_mode not in _APPROVAL_RANK:
+        base_mode = "ask"
+    ovr_mode = str(ovr.get("approval_mode") or base_mode).strip().lower()
+    if ovr_mode not in _APPROVAL_RANK:
+        ovr_mode = "ask"
+    eff_mode = ovr_mode if _APPROVAL_RANK[ovr_mode] >= _APPROVAL_RANK[base_mode] else base_mode
+    eff_airgap = base_airgap or ovr_airgap
+    eff_ro = base_ro or ovr_ro or eff_airgap
+    return {
+        "airgap": eff_airgap,
+        "readonly": eff_ro,
+        "approval_mode": eff_mode,
+        "tightened": (eff_airgap != base_airgap) or (eff_ro != base_ro) or (eff_mode != base_mode),
+    }

@@ -37,7 +37,7 @@ _SHARED_STOP_CORE_JS = r"""
   const BARRIER_SEL = 'main, chat-window, [role="main"], body, html, ' + SIDEBAR_SEL;
   const PREFERRED_COMPOSER_SEL = 'input-area-v2, .input-area-container, [data-test-id="input-area"], .input-area, .text-input-field, form';
   const FALLBACK_COMPOSER_SEL = 'input-area-v2, .input-area-container, [data-test-id="input-area"], rich-textarea, form';
-  const STRUCTURAL_STOP_SEL = '[data-test-id="stop-button"], .stop-generating-button';
+  const STRUCTURAL_STOP_SEL = '[data-test-id="stop-button"], .stop-generating-button, mat-icon[fonticon="stop"]';
   const MORE_OPTIONS_RE = /more\s*options|\u66f4\u591a\u9009\u9879|\u66f4\u591a\u9078\u9805/i;
   const STOP_LABEL_RE = /\b(stop|cancel)\b|\u505c\u6b62|\u4e2d\u6b62/i;
   const BARRIER_TAGS = new Set(["MAIN", "BODY", "HTML", "NAV", "ASIDE", "BARD-SIDENAV", "MAT-SIDENAV"]);
@@ -358,7 +358,7 @@ _AGY_DOM_EXTRAS_JS = r"""
   const THINKING_LINE_RE = /^(?:show|hide)\s+thinking(?:\s*(?:process|steps))?(?:\s*[⌄^▾▴▼▲›»]+)?$/i;
   const BARE_SENTINEL_RE = /^(?:svg|code|gemini\s+said|show\s+thinking|hide\s+thinking|thinking|loading)\.?$/i;
   const CHROME_TAGS = new Set(["script", "style", "button", "uploader-file-preview", "sources-list", "model-response-disclaimers", "tts-control-v2", "message-actions", "model-thoughts", "mat-icon"]);
-  const CHROME_CLASSES = ["code-block-decoration", "buttons", "thoughts-container", "thoughts-wrapper", "thinking-toggle", "mat-icon"];
+  const CHROME_CLASSES = ["code-block-decoration", "buttons", "thoughts-container", "thoughts-wrapper", "thinking-toggle", "thinking-block", "mat-icon"];
   const MODE_BTN_SELS = ['[data-test-id="bard-mode-menu-button"]', "bard-mode-switcher button", '[data-test-id*="model-selector"] button', 'button[aria-label*="mode" i]', 'button[aria-label*="model" i]'];
   const OVERLAY_ITEM_SEL = 'gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button.mat-mdc-menu-item, .cdk-overlay-pane button';
   const MODE_PILL_RE = /^(?:(?:gemini\s*)?(?:4\s*)?(?:neon|carbon|hydrogen|pro|thinking|fast))(?:\s|\n|$)/i;
