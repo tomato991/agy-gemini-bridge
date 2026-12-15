@@ -41,6 +41,17 @@ curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/in
 irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.ps1 | iex
 ```
 
+### 1-Click AI Setup (Paste into Your Coding Agent)
+
+Copy and paste this prompt into Antigravity, Claude Code, OpenCode, Pi, or Codex. It previews changes first, pauses for your confirmation before editing any host config, and verifies health with `agy-bridge doctor` (zero browser cookie or Keychain access):
+
+```text
+Install and verify agy-gemini-bridge on my machine:
+1. Run `agy-bridge setup --hosts auto --dry-run` (or clone https://github.com/tomato991/agy-gemini-bridge and run `./install.sh --dry-run`) and show me the exact host config files it plans to touch.
+2. Pause and wait for my explicit confirmation before writing any config file.
+3. After I approve, run the installer, run `agy-bridge doctor` (confirming the local stdio MCP handshake and host hooks pass), and print the exact `--uninstall` rollback command.
+```
+
 ### 3-Step Activation and First Real Workflow
 
 1. **Reload or open a new agent session**:
@@ -130,9 +141,12 @@ Actual savings depend on repository size, file lengths, model mix, and session c
 ## Everyday Commands
 
 ```bash
-agy-bridge doctor                         # Read-only health check across all 9 hosts, Chrome, and Sidecar
-agy-bridge run "Audit auth flow" --project . --files src/auth.py src/jwt.py
-agy-bridge run "Review my changes" --diff --preset wish-audit
+agy-bridge doctor                         # Read-only health check across all 9 hosts, live MCP stdio handshake, Chrome, and Sidecar
+agy-bridge run --preview "Audit auth" --project . --files src/auth.py  # Zero-network pre-dispatch preview (files, redactions, tokens, airgap)
+agy-bridge run "Audit auth edge cases" --project . --files src/auth.py src/jwt.py
+agy-bridge run "Review my uncommitted diff" --diff --preset wish-audit
+agy-bridge intel sync --from-doc          # Pull, sanitize, and quarantine-scan external Gemini research into INTEL_INBOX
+agy-bridge intel promote <id> --repo .    # Approve an intel card into docs/INTEL_ROADMAP.md (14-day TTL)
 agy-bridge daemon status                  # Inspect 2-tab warm browser pool health (p1/p2)
 agy-bridge usage --days 7 --show-cost     # Realized savings, cache stability, and Multi-Host Saved breakdown
 agy-bridge guard mode hybrid|advisory|off # Switch guard behavior live across AGY, OpenCode, Pi, and omp
@@ -160,10 +174,24 @@ agy-bridge upgrade                        # Zero-restart pull + pre-gate + Hot-M
 - **Architecture Deep Dive, CLI & `guard.json` Reference**: [docs/ARCHITECTURE_DEEP_DIVE.md](docs/ARCHITECTURE_DEEP_DIVE.md)
 - **Web Gemini Setup & Playbook**: [WEB_GEMINI_SETUP_AND_PLAYBOOK.md](WEB_GEMINI_SETUP_AND_PLAYBOOK.md)
 - **Host Plugins**: [Pi / omp Extension](plugins/pi-agy-bridge/README.md) | [OpenCode V2 Plugin](plugins/opencode-agy-bridge/README.md)
-- **Project Docs**: [CHANGELOG.md](CHANGELOG.md) | [SECURITY.md](SECURITY.md) | [CONTRIBUTING.md](CONTRIBUTING.md) | [llms.txt](llms.txt)
+- **Project Docs**: [CHANGELOG.md](CHANGELOG.md) | [SECURITY.md](SECURITY.md) | [CONTRIBUTING.md](CONTRIBUTING.md) | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | [llms.txt](llms.txt)
 
 If this fits your coding workflow, a star on GitHub helps other developers discover it.
 
-Credits: Deterministic log compactor and SQLite WAL worktree session board (`collab`) adapted with MIT attribution from `mingzi206-gh/GemBridge` v0.8.0.
+### Credits (Code Adapted)
+
+- **[GemBridge](https://github.com/mingzi206-gh/GemBridge)** (`v0.8.0`, MIT): Deterministic log compactor (`log_compactor.py`) and SQLite WAL worktree session board (`collab_sessions.py`).
+- **[GeminiDock-Win](https://github.com/zj895168-SHEEP/geminidock-win)** (`de497b7`, MIT): Gemini Web fallback selectors and composer state markers (`gemini_dom_js.py`, `web_relay.py`, `relay_daemon.py`).
+- Full upstream copyright notices and MIT license texts are preserved in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### Related Gemini Ecosystem Projects & Design References
+
+Thank you to the open-source Gemini developer community whose projects explore complementary designs and helped sharpen our ergonomics (none of the repositories below are dependencies of `agy-gemini-bridge`):
+
+- **[hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock)** (MIT): Native macOS `Gemini.app` background CLI/MCP delegation and doctor diagnostics ergonomics.
+- **[xsser/agx](https://github.com/xsser/agx)** (MIT): Antigravity/Gemini Web access gateway and 1-Click AI Setup onboarding ergonomics.
+- **[Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge)** (MIT): Browser-extension cloud-to-local MCP bridge and clear pre-dispatch approval/preview UX.
+- **[mingzi206-gh/GemBridge](https://github.com/mingzi206-gh/GemBridge)** (MIT): Cloud-to-local Remote MCP (`/mcp` + OAuth 2.1) gateway for Gemini Web.
+- **[jamubc/gemini-mcp-tool](https://github.com/jamubc/gemini-mcp-tool)** & **[tkaufmann/claude-gemini-bridge](https://github.com/tkaufmann/claude-gemini-bridge)** (MIT): Official Gemini CLI MCP wrappers and Claude Code delegation hooks.
 
 **License**: [MIT License](LICENSE) (`Copyright (c) 2026 agy-gemini-bridge contributors`).
