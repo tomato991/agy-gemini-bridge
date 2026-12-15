@@ -248,7 +248,7 @@ def test_ego_browser_script_and_dom_js_valid_syntax() -> None:
     src = gemini_dom_js.AGY_DOM_JS
     assert "probeSurfaceGuard" in src
     assert "clickChatSurface" in src
-    assert "__v: 2" in src
+    assert "__v: 3" in src
     script = web_relay._build_ego_browser_relay_script(
         task_id="test_guard_1",
         task_text="ping",
@@ -785,7 +785,104 @@ def test_payload_surface_telemetry_and_pytest_host_isolation(
     if node_bin:
         for js_src in (ego_js, warm_js):
             chk = subprocess.run(
-                [node_bin, "-e", "const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor; new AsyncFunction(process.argv[1]);", js_src],
+                [
+                    node_bin, "-e",
+                    "const fs = require('fs'); const src = fs.readFileSync(0, 'utf8'); "
+                    "const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor; new AsyncFunction(src);",
+                ],
+                input=js_src,
                 capture_output=True, text=True, check=False,
             )
             assert chk.returncode == 0, chk.stderr
+
+
+def test_probe_surface_guard_executes_in_node_without_tdz_or_reference_error() -> None:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not available for JS execution check")
+    harness = r"""
+const fs = require("fs");
+const domSrc = fs.readFileSync(0, "utf8");
+function makeEl(tag, opts = {}) {
+  const el = {
+    tagName: tag.toUpperCase(),
+    innerText: opts.text || "",
+    textContent: opts.text || "",
+    className: opts.className || "",
+    disabled: Boolean(opts.disabled),
+    _attrs: Object.assign({}, opts.attrs || {}),
+    _children: opts.children || [],
+    parentElement: null,
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; },
+    getBoundingClientRect() { return { width: 120, height: 32, top: 10, left: 10, right: 130, bottom: 42 }; },
+    matches() { return false; },
+    closest() { return null; },
+    click() { el._clicked = (el._clicked || 0) + 1; },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const ch of (n._children || [])) {
+          if (sel.includes("button") && ch.tagName === "BUTTON") out.push(ch);
+          else if (sel.includes("textbox") && ch._attrs.role === "textbox") out.push(ch);
+          else if (sel.includes("alert") && ch._attrs.role === "alert") out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    },
+  };
+  for (const ch of el._children) ch.parentElement = el;
+  return el;
+}
+const chatBtn = makeEl("button", { text: "Chat", attrs: { "aria-pressed": "true" } });
+const taskBtn = makeEl("button", { text: "Task", attrs: { "aria-pressed": "false" } });
+const editor = makeEl("div", { attrs: { role: "textbox", contenteditable: "true" } });
+const composer = makeEl("input-area-v2", { children: [chatBtn, taskBtn, editor] });
+const mainEl = makeEl("main", { children: [composer] });
+global.window = { location: { href: "https://gemini.google.com/app", pathname: "/app", hostname: "gemini.google.com" } };
+global.location = global.window.location;
+global.getComputedStyle = () => ({ display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto" });
+global.document = {
+  body: mainEl,
+  readyState: "complete",
+  querySelector(sel) {
+    if (sel.includes("input-area-v2")) return composer;
+    if (sel === "main") return mainEl;
+    if (sel.includes("textbox")) return editor;
+    return null;
+  },
+  querySelectorAll(sel) { return mainEl.querySelectorAll(sel); },
+};
+const api = eval("(" + domSrc + ")")(null);
+const snap1 = api.probeSurfaceGuard();
+if (!snap1 || snap1.active_surface !== "chat" || snap1.has_limit_banner !== false) {
+  console.error("BAD_CHAT_SNAP", JSON.stringify(snap1));
+  process.exit(1);
+}
+chatBtn._attrs["aria-pressed"] = "false";
+taskBtn._attrs["aria-pressed"] = "true";
+editor._attrs["aria-disabled"] = "true";
+const alertEl = makeEl("div", { text: "Limit reached. Resets 10:58 PM", attrs: { role: "alert" } });
+mainEl._children.push(alertEl);
+const snap2 = api.probeSurfaceGuard();
+if (!snap2 || snap2.active_surface !== "task" || snap2.has_limit_banner !== true) {
+  console.error("BAD_TASK_SNAP", JSON.stringify(snap2));
+  process.exit(1);
+}
+const clicked = api.clickChatSurface();
+if (!clicked || chatBtn._clicked !== 1) {
+  console.error("BAD_CLICK", clicked, chatBtn._clicked);
+  process.exit(1);
+}
+console.log(JSON.stringify({ ok: true, v: api.__v, snap1: snap1.active_surface, snap2: snap2.active_surface }));
+"""
+    res = subprocess.run(
+        [node_bin, "-e", harness],
+        input=gemini_dom_js.AGY_DOM_JS,
+        capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout.strip())
+    assert out["ok"] is True and out["v"] == 3 and out["snap1"] == "chat" and out["snap2"] == "task"
