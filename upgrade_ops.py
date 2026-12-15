@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-downtime hot-upgrade and XDG path resolution for agy-gemini-bridge (v3.4.0)."""
+"""Zero-downtime hot-upgrade and XDG path resolution for agy-gemini-bridge (v3.5.0)."""
 from __future__ import annotations
 
 import argparse, contextlib, json, os, py_compile, re, signal, subprocess, sys, tempfile, time
@@ -12,7 +12,7 @@ if (_HERE := str(Path(__file__).resolve().parent)) not in sys.path:
 from _bridge_util import _run_git, uuid4_hex  # noqa: E402
 from mcp_worker import ping_worker_sock, read_active_epoch, safe_uds_sock_path, write_active_epoch_atomic  # noqa: E402
 
-UPGRADE_OPS_VERSION, _PING_BUDGET_S = "3.4.0", 0.5
+UPGRADE_OPS_VERSION, _PING_BUDGET_S = "3.5.0", 0.5
 _SCRUB_ENV = ("ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SOURCE_METADATA")
 _VER_PATS = (("plugins/agy-gemini-bridge/scripts/mcp_server.py", re.compile(r"""^SERVER_VERSION\s*=\s*["']([^"']+)["']""", re.M)), ("pyproject.toml", re.compile(r"""^version\s*=\s*["']([^"']+)["']""", re.M)))
 

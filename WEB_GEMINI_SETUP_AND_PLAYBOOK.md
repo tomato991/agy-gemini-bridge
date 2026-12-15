@@ -1,4 +1,4 @@
-# Web Gemini Capability Boundaries, Cross-Machine Setup & Playbook (`agy-bridge` v3.4.0)
+# Web Gemini Capability Boundaries, Cross-Machine Setup & Playbook (`agy-bridge` v3.5.0)
 
 > Applies across Linux, macOS, WSL, and browser endpoints sharing your Google account. Workspace extensions, Gem bindings, and Cloud Scheduled Actions roam with the signed-in Google account.
 
@@ -95,7 +95,7 @@ agy-bridge lint
 agy-bridge browser status
 agy-bridge browser connect --wait-allow 60
 
-# 1. Single-process fast path (v3.4.0 multi-pool + Poteto presets)
+# 1. Single-process fast path (v3.5.0 multi-pool + Poteto presets)
 agy-bridge run "Audit module boundaries" --project <repo> --files bridge.py \
   --model "4 Neon" --thinking XHigh --preset wish-audit --compact
 
@@ -114,7 +114,7 @@ agy-bridge factory --spec factory_spec.json --repo .
 agy-bridge land <taskId> --repo . --verify-cmd "pytest -q"
 ```
 
-- **Transport, Streaming & Extraction Hardening (`network_profile.py`, `web_relay.py`, `relay_daemon.py`, v3.4.0)**: Enforces unified proxy routing + `--disable-quic`, `<=85k` UTF-16 (`96 KiB` UTF-8 exact surrogate counting) isolated `ClipboardEvent('paste')` with `16 KB` chunk fallback and fail-closed `AGY_EOF` canary, single-`.txt` bundle aggregation (`<=350 KiB`, `12.0s` stall fallback), native Playwright `page.expect_file_chooser()` upload fallback with chip verification, unified `StreamSettleTracker` with `"Show thinking"` flicker normalization (`stable_hits >= 3`, `stable_span_s >= 2.0`), 4-tier `EXTRACT_RESPONSE_MARKDOWN_JS` SSOT (`code-block pre code` -> inline `<svg viewBox>` -> `immersive-entry-chip` / `design-canvas` / `content-draft` -> text + bare `"SVG"`/`"Code"` sentinel retry), and `35.0s` `_wait_ready` with `15s` soft-reload recovery.
+- **Transport, Streaming & Extraction Hardening (`network_profile.py`, `web_relay.py`, `relay_daemon.py`, v3.5.0)**: Enforces unified proxy routing + `--disable-quic`, `<=85k` UTF-16 (`96 KiB` UTF-8 exact surrogate counting) isolated `ClipboardEvent('paste')` with `16 KB` chunk fallback and fail-closed `AGY_EOF` canary, single-`.txt` bundle aggregation (`<=350 KiB`, `12.0s` stall fallback), native Playwright `page.expect_file_chooser()` upload fallback with chip verification, unified `StreamSettleTracker` with `"Show thinking"` flicker normalization (`stable_hits >= 3`, `stable_span_s >= 2.0`), 4-tier `EXTRACT_RESPONSE_MARKDOWN_JS` SSOT (`code-block pre code` -> inline `<svg viewBox>` -> `immersive-entry-chip` / `design-canvas` / `content-draft` -> text + bare `"SVG"`/`"Code"` sentinel retry), and `35.0s` `_wait_ready` with `15s` soft-reload recovery.
 
 ---
 

@@ -348,7 +348,7 @@ def test_systemd_unit_and_pyproject_registration() -> None:
         assert expected in unit_text
 
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "3.4.0"' in pyproject_text
+    assert 'version = "3.5.0"' in pyproject_text
     assert '"swarm_sidecar"' in pyproject_text
     assert '"log_compactor"' in pyproject_text
 

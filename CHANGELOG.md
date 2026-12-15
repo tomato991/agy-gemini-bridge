@@ -2,6 +2,21 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [3.5.0] - 2026-12-15
+
+### Added
+- **Informational Outbound Preview (`agy-bridge run --preview`) & Tighten-Only Session Policy (`bridge.py`, `_bridge_util.py`)**:
+  - Added zero-network, zero-browser `agy-bridge run --preview` reporting included/excluded files, sensitive-file diff filtering (`--no-ext-diff --no-textconv`), redaction counts, token estimates, fail-closed `.agy-bridge-policy.toml` airgap & loopback endpoint verification, and deterministic `preview_sha256` digests.
+  - Added monotonic tighten-only `resolve_effective_session_policy` (session overrides can only tighten airgap/readonly/approval restrictions, never loosen them) and static, secret-free `ERROR_REMEDIATION_HINTS` / `get_error_remediation_hint`.
+- **Doctor Live MCP Stdio Handshake & Explicit Relay State Diagnostics (`dx_ops.py`)**:
+  - Added short-lived local `mcp_stdio_handshake` check (`initialize -> notifications/initialized -> tools/list`) with strict `<= 8` hard tool cap, nonzero-exit rejection, pagination/malformed-entry validation, `AGY_BRIDGE_DISABLE_HEALTH_KEEPWARM=1`, and timeout process cleanup.
+  - Added `classify_browser_relay_state` distinguishing `ready`, `signed_out`, `wrong_surface`, `tab_unavailable`, `reply_pending`, and unobserved `unknown` with an explicit `transport_reachable` flag.
+- **Scoped Gemini Web Fallback Selectors (`gemini_dom_js.py`, `web_relay.py`)**:
+  - Added composer-scoped `mat-icon[fonticon="stop"]` stop fallback, `.thinking-block` transient thinking filter, and localized new-chat fallback aria-label selector (MIT-attributed to `zj895168-SHEEP/geminidock-win`).
+- **Third-Party MIT Notices, 1-Click AI Setup & Pure-Gemini Ecosystem Credits (`THIRD_PARTY_NOTICES.md`, `README.md`, `README.zh-CN.md`)**:
+  - Added `THIRD_PARTY_NOTICES.md` preserving full upstream MIT copyright and license texts for `mingzi206-gh/GemBridge` (`v0.8.0`) and `zj895168-SHEEP/geminidock-win` (`de497b7290ec9b16a88e24546809a3f2e0d5ee80`).
+  - Added bilingual **1-Click AI Setup** prompts (with `--dry-run`, explicit approval pause, `agy-bridge doctor`, and platform-specific `--uninstall` rollback) and dedicated **Credits (Code Adapted)** + **Related Gemini Ecosystem Projects** sections.
+
 ## [3.4.0] - 2026-12-15
 
 ### Added

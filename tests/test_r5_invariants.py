@@ -385,7 +385,7 @@ class TestHiddenTelemetryBugsAndSwarmGuidance(unittest.TestCase):
         )
         rd = {
             "status": "INSUFFICIENT_DATA",
-            "policy_version": "3.4.0-autopilot",
+            "policy_version": "3.5.0-autopilot",
             "human_review_required": True,
             "auto_enforce_allowed": False,
             "checks": {
