@@ -14,7 +14,7 @@ PLUGIN_DIR = REPO_ROOT / "plugins" / "opencode-agy-bridge"
 
 def test_w11_5_opencode_v2_plugin_contract():
     pkg = json.loads((PLUGIN_DIR / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "3.4.0"
+    assert pkg["version"] == "3.5.0"
     assert pkg["type"] == "module"
     assert "@opencode/plugin" in pkg["peerDependencies"]
 

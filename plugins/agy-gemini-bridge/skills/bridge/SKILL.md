@@ -5,7 +5,7 @@ description: >-
   enforce, status, pools, usage, jobs, handoff, or <prompt>).
 ---
 
-# `/bridge` — Bridge Autopilot Control (v3.4.0)
+# `/bridge` — Bridge Autopilot Control (v3.5.0)
 
 Use mounted native MCP tools directly (one call per slash turn):
 

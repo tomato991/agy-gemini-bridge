@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Behavior-only unit tests for agy-gemini-bridge v3.4.0 sanitizer, auto-bundle, guard, and lint."""
+"""Behavior-only unit tests for agy-gemini-bridge v3.5.0 sanitizer, auto-bundle, guard, and lint."""
 
 from __future__ import annotations
 
@@ -351,10 +351,10 @@ def test_auto_file_bundle_opt_in_max_one_hop(
 def test_agy_guard_visual_artifact_intent_drift_hint_and_lazy_regex(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert agy_guard.GUARD_VERSION == "3.4.0"
-    assert agy_guard.POLICY_VERSION == "3.4.0-autopilot"
-    assert bridge.BRIDGE_VERSION == "3.4.0"
-    assert "v3.4.0" in bridge.PROTOCOL_MD
+    assert agy_guard.GUARD_VERSION == "3.5.0"
+    assert agy_guard.POLICY_VERSION == "3.5.0-autopilot"
+    assert bridge.BRIDGE_VERSION == "3.5.0"
+    assert "v3.5.0" in bridge.PROTOCOL_MD
     assert len(agy_guard.REMINDER_DRIFT_HINT) <= 180
 
     # Verify zero module-level eager re.compile calls in agy_guard.py
@@ -418,16 +418,16 @@ def test_bridge_lint_v320_ssot_tool_cap_and_lockstep(tmp_path: Path) -> None:
     (repo / "skills/agy-gemini-bridge").mkdir(parents=True)
     (repo / "assets").mkdir(parents=True)
 
-    (repo / "plugins/agy-gemini-bridge/rules/AGENTS.md").write_text("# Rules (v3.4.0)\n", encoding="utf-8")
-    (repo / "skills/agy-gemini-bridge/SKILL.md").write_text("# Skill (v3.4.0)\n", encoding="utf-8")
-    (repo / "plugins/agy-gemini-bridge/skills/bridge/SKILL.md").write_text("# /bridge (v3.4.0)\n", encoding="utf-8")
+    (repo / "plugins/agy-gemini-bridge/rules/AGENTS.md").write_text("# Rules (v3.5.0)\n", encoding="utf-8")
+    (repo / "skills/agy-gemini-bridge/SKILL.md").write_text("# Skill (v3.5.0)\n", encoding="utf-8")
+    (repo / "plugins/agy-gemini-bridge/skills/bridge/SKILL.md").write_text("# /bridge (v3.5.0)\n", encoding="utf-8")
     (repo / "plugins/agy-gemini-bridge/scripts/mcp_shim.py").write_text("import json\n", encoding="utf-8")
-    (repo / "plugins/agy-gemini-bridge/scripts/agy_guard.py").write_text('GUARD_VERSION = "3.4.0"\n', encoding="utf-8")
+    (repo / "plugins/agy-gemini-bridge/scripts/agy_guard.py").write_text('GUARD_VERSION = "3.5.0"\n', encoding="utf-8")
     (repo / "plugins/agy-gemini-bridge/scripts/mcp_server.py").write_text(
-        'SERVER_VERSION = "3.4.0"\nTOOL_DEFINITIONS = [{"name": "run"}]\n', encoding="utf-8"
+        'SERVER_VERSION = "3.5.0"\nTOOL_DEFINITIONS = [{"name": "run"}]\n', encoding="utf-8"
     )
     (repo / "plugins/agy-gemini-bridge/plugin.json").write_text(
-        json.dumps({"name": "b", "displayName": "B", "version": "3.4.0", "description": "d", "logo": "a.svg", "suggestedPrompts": ["x"]}),
+        json.dumps({"name": "b", "displayName": "B", "version": "3.5.0", "description": "d", "logo": "a.svg", "suggestedPrompts": ["x"]}),
         encoding="utf-8",
     )
     (repo / "plugins/agy-gemini-bridge/mcp_config.json").write_text(
@@ -444,17 +444,17 @@ def test_bridge_lint_v320_ssot_tool_cap_and_lockstep(tmp_path: Path) -> None:
         ("dx_ops.py", "DX_OPS_VERSION"),
         ("relay_daemon.py", "DAEMON_VERSION"),
     ):
-        (repo / mod).write_text(f'{const} = "3.4.0"\n', encoding="utf-8")
+        (repo / mod).write_text(f'{const} = "3.5.0"\n', encoding="utf-8")
     (repo / "web_relay.py").write_text('EXTRACT_RESPONSE_MARKDOWN_JS = "() => 1"\n', encoding="utf-8")
     (repo / "gemini_dom_js.py").write_text('COMPOSER_CONTROLS_JS = "() => 1"\n', encoding="utf-8")
     (repo / "pool_router.py").write_text("import json\n", encoding="utf-8")
     (repo / "patch_factory.py").write_text("def load_repo_policy(): return '.agy-bridge-policy.toml', 'airgap'\n", encoding="utf-8")
     (repo / "github_mcp.py").write_text("def gate(): return load_repo_policy() or '.agy-bridge-policy.toml' or 'airgap'\n", encoding="utf-8")
-    (repo / "pyproject.toml").write_text('[project]\nversion = "3.4.0"\n', encoding="utf-8")
-    (repo / "README.md").write_text("release-v3.4.0\n", encoding="utf-8")
-    (repo / "CHANGELOG.md").write_text("## [3.4.0] - 2026-12-05\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text('[project]\nversion = "3.5.0"\n', encoding="utf-8")
+    (repo / "README.md").write_text("release-v3.5.0\n", encoding="utf-8")
+    (repo / "CHANGELOG.md").write_text("## [3.5.0] - 2026-12-05\n", encoding="utf-8")
     for svg in ("architecture.svg", "parallel_streaming_flow.svg", "trigger_hybrid_guard.svg"):
-        (repo / "assets" / svg).write_text("<svg><text>v3.4.0</text></svg>\n", encoding="utf-8")
+        (repo / "assets" / svg).write_text("<svg><text>v3.5.0</text></svg>\n", encoding="utf-8")
 
     assert bridge_lint.run_lint(repo, check_version_lockstep=True)["ok"] is True
 
@@ -462,7 +462,7 @@ def test_bridge_lint_v320_ssot_tool_cap_and_lockstep(tmp_path: Path) -> None:
     bad_ssot = tmp_path / "bad_ssot"
     shutil.copytree(repo, bad_ssot)
     (bad_ssot / "relay_daemon.py").write_text(
-        'DAEMON_VERSION = "3.4.0"\nEXTRACT_RESPONSE_MARKDOWN_JS = "dup"\n', encoding="utf-8"
+        'DAEMON_VERSION = "3.5.0"\nEXTRACT_RESPONSE_MARKDOWN_JS = "dup"\n', encoding="utf-8"
     )
     rep_ssot = bridge_lint.run_lint(bad_ssot, check_version_lockstep=False)
     assert rep_ssot["ok"] is False
@@ -473,7 +473,7 @@ def test_bridge_lint_v320_ssot_tool_cap_and_lockstep(tmp_path: Path) -> None:
     shutil.copytree(repo, bad_cap)
     tools_9 = [{"name": f"t{i}"} for i in range(9)]
     (bad_cap / "plugins/agy-gemini-bridge/scripts/mcp_server.py").write_text(
-        f'SERVER_VERSION = "3.4.0"\nTOOL_DEFINITIONS = {json.dumps(tools_9)}\n', encoding="utf-8"
+        f'SERVER_VERSION = "3.5.0"\nTOOL_DEFINITIONS = {json.dumps(tools_9)}\n', encoding="utf-8"
     )
     rep_cap = bridge_lint.run_lint(bad_cap, check_version_lockstep=False)
     assert rep_cap["ok"] is False
@@ -482,13 +482,13 @@ def test_bridge_lint_v320_ssot_tool_cap_and_lockstep(tmp_path: Path) -> None:
     bad_lookup = tmp_path / "bad_lookup"
     shutil.copytree(repo, bad_lookup)
     (bad_lookup / "plugins/agy-gemini-bridge/scripts/mcp_server.py").write_text(
-        'SERVER_VERSION = "3.4.0"\nTOOL_DEFINITIONS = [{"name": "tool_lookup"}]\n', encoding="utf-8"
+        'SERVER_VERSION = "3.5.0"\nTOOL_DEFINITIONS = [{"name": "tool_lookup"}]\n', encoding="utf-8"
     )
     rep_lk = bridge_lint.run_lint(bad_lookup, check_version_lockstep=False)
     assert rep_lk["ok"] is False
     assert any("mcp_tool_cap_yagni" in f for f in rep_lk["failures"])
 
-    # Violation 3: lockstep still at 3.1.0 fails 3.4.0 check
+    # Violation 3: lockstep still at 3.1.0 fails 3.5.0 check
     bad_ver = tmp_path / "bad_ver"
     shutil.copytree(repo, bad_ver)
     (bad_ver / "pyproject.toml").write_text('[project]\nversion = "3.1.0"\n', encoding="utf-8")

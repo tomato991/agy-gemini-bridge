@@ -225,7 +225,7 @@ def test_swarm_sidecar_skips_deleted_worktree_before_dispatch(
 def test_wave6_pyproject_and_docs_metadata() -> None:
     gw_mod = "remote_mcp_" + "gateway"
     pp = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "3.4.0"' in pp
+    assert 'version = "3.5.0"' in pp
     assert "dependencies = []" in pp
     assert '"collab_sessions"' in pp
     assert '"log_compactor"' in pp

@@ -1,4 +1,4 @@
-# AGY Gemini Bridge Rules (`agy-gemini-bridge`, v3.4.0)
+# AGY Gemini Bridge Rules (`agy-gemini-bridge`, v3.5.0)
 
 1. **Reads**: Keep `read_file` verbatim for edits and unclear intent. Budgets, large files (>=120 KiB), and minified lines are hints, not blocks. To explore, explicitly use agy-fast `quick_outline` then `read_slices` (<=150L), or `bridge_run(files=[...], background=true, compact=true, prompt=...)`. Never send secrets or a whole repo.
 2. **Tools**: Use available bridge MCP tools. Discover Lazy tools before calling them. If unavailable, use `agy-bridge` CLI. On `/bridge`, `/agy-gemini-bridge`, `/bridge-usage`, make one bridge call.

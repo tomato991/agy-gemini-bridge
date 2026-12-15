@@ -1,4 +1,4 @@
-# Architecture Deep Dive, CLI & Configuration Reference (`agy-gemini-bridge`, v3.4.0)
+# Architecture Deep Dive, CLI & Configuration Reference (`agy-gemini-bridge`, v3.5.0)
 
 This document holds the full engineering reference extracted from the main [README.md](../README.md): Mermaid system diagrams, 7-folder bus specification, two-lane concurrency & streaming resilience, 40-subcommand CLI reference, `guard.json` schema, environment variables, cross-platform internals, and troubleshooting.
 

@@ -684,8 +684,8 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
         self._teardown_isolated_env()
 
     def test_browser_policy_normalization_defaults_and_warm_hard_block(self) -> None:
-        self.assertIn(autopilot.AUTOPILOT_VERSION, ("3.0.0", "3.1.0", "3.4.0"))
-        self.assertEqual(self.mcp_server.SERVER_VERSION, "3.4.0")
+        self.assertIn(autopilot.AUTOPILOT_VERSION, ("3.0.0", "3.1.0", "3.5.0"))
+        self.assertEqual(self.mcp_server.SERVER_VERSION, "3.5.0")
 
         self.assertEqual(autopilot.normalize_browser_policy("reuse-existing"), "existing-only")
         self.assertEqual(autopilot.normalize_browser_policy("no-launch"), "existing-only")
@@ -1730,7 +1730,7 @@ class BrowserPolicyMcpAndWorkerFixTests(_IsolatedEnvMixin, unittest.TestCase):
             "jsonrpc": "2.0",
             "id": 200,
             "method": "initialize",
-            "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "agy-cli", "version": "3.4.0"}},
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "agy-cli", "version": "3.5.0"}},
         })
         assert init_resp is not None
         self.assertEqual(init_resp["result"]["protocolVersion"], "2025-11-25")

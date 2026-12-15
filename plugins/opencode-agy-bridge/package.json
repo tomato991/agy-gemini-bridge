@@ -1,6 +1,6 @@
 {
   "name": "opencode-agy-bridge-compactor",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "description": "OpenCode V2 native server plugin for zero-step tool output compaction and agy-gemini-bridge telemetry.",
   "type": "module",
   "main": "./index.ts",

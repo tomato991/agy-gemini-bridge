@@ -709,13 +709,13 @@ class DxOpsTestCase(unittest.TestCase):
                     repo_root=REPO_ROOT,
                 )
 
-        self.assertEqual(res["version"], "3.4.0")
+        self.assertEqual(res["version"], "3.5.0")
         self.assertEqual(res["trigger_sensitivity"], "proactive")
         cfg = json.loads(guard_ops.guard_config_path().read_text(encoding="utf-8"))
         self.assertEqual(cfg["trigger_sensitivity"], "proactive")
 
         setup_human = dx_ops.format_setup_human_summary(res)
-        self.assertIn("v3.4.0", setup_human)
+        self.assertIn("v3.5.0", setup_human)
         self.assertIn("sensitivity    : proactive", setup_human)
         self.assertIn("sensitivity=proactive", setup_human)
 
@@ -768,11 +768,11 @@ class DxOpsTestCase(unittest.TestCase):
                 is_cjk = 0x4E00 <= cp <= 0x9FFF
                 self.assertFalse(is_cjk, msg=f"CJK char {ch!r} in English deliverable {rel}")
 
-        self.assertEqual(dx_ops.DX_OPS_VERSION, "3.4.0")
+        self.assertEqual(dx_ops.DX_OPS_VERSION, "3.5.0")
         self.assertRegex((REPO_ROOT / "README.md").read_text(encoding="utf-8"), r"v3\.[0-9]+\.0")
         self.assertRegex((REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), r"## \[3\.[0-9]+\.0\] - ")
-        self.assertRegex((REPO_ROOT / "skills/agy-gemini-bridge/SKILL.md").read_text(encoding="utf-8"), r"v3\.4\.0")
-        self.assertRegex((REPO_ROOT / "skills/agy-gemini-bridge/references/MANUAL.md").read_text(encoding="utf-8"), r"v3\.4\.0")
+        self.assertRegex((REPO_ROOT / "skills/agy-gemini-bridge/SKILL.md").read_text(encoding="utf-8"), r"v3\.5\.0")
+        self.assertRegex((REPO_ROOT / "skills/agy-gemini-bridge/references/MANUAL.md").read_text(encoding="utf-8"), r"v3\.5\.0")
 
     def test_setup_and_doctor_support_hybrid_mode(self) -> None:
         fake_st = _fake_browser_status(existing_state="ws_available", dtp_exists=True)
@@ -811,14 +811,14 @@ class DxOpsTestCase(unittest.TestCase):
         legacy = self.home_dir / ".gemini/config/skills/agy-gemini-bridge"
         modern.mkdir(parents=True)
         legacy.mkdir(parents=True)
-        (modern / "SKILL.md").write_text("# v3.4.0 modern\n", encoding="utf-8")
+        (modern / "SKILL.md").write_text("# v3.5.0 modern\n", encoding="utf-8")
         (legacy / "SKILL.md").write_text("# v2.9.0 stale\n", encoding="utf-8")
         _, skill_chk, _ = dx_ops._check_plugin_and_skills(REPO_ROOT)
         self.assertEqual(skill_chk["status"], "WARN")
         self.assertTrue(skill_chk["data"]["dual_skill_mount"])
         self.assertTrue(skill_chk["data"]["skill_drift"])
 
-        (legacy / "SKILL.md").write_text("# v3.4.0 modern\n", encoding="utf-8")
+        (legacy / "SKILL.md").write_text("# v3.5.0 modern\n", encoding="utf-8")
         _, skill_chk_ok, _ = dx_ops._check_plugin_and_skills(REPO_ROOT)
         self.assertEqual(skill_chk_ok["status"], "PASS")
         self.assertFalse(skill_chk_ok["data"]["skill_drift"])

@@ -10,9 +10,9 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 import autopilot, guard_ops, web_relay  # noqa: E402
-from _bridge_util import _home_dir, _parse_proc_stat_entry, _probe_tcp_loopback, load_guard_config_file, load_guard_config_normalized, normalize_browser_policy as _norm_bp, normalize_trigger_sensitivity as _norm_ts  # noqa: E402
+from _bridge_util import _home_dir, _parse_proc_stat_entry, _probe_tcp_loopback, get_error_remediation_hint, load_guard_config_file, load_guard_config_normalized, normalize_browser_policy as _norm_bp, normalize_trigger_sensitivity as _norm_ts  # noqa: E402
 
-DX_OPS_VERSION = "3.4.0"
+DX_OPS_VERSION = "3.5.0"
 VALID_BROWSER_POLICIES, SETUP_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool"), ("auto", "existing-only", "existing-first", "warm-pool")
 VALID_TRIGGER_SENSITIVITIES, DEFAULT_TRIGGER_SENSITIVITY = ("conservative", "balanced", "proactive"), "balanced"
 _GEMINI_PROBE_URL = "https://gemini.google.com/app"
@@ -959,6 +959,175 @@ def sync_host_integrations(
     return {"hosts_selected": targets, "results": results}
 
 
+def classify_browser_relay_state(
+    browser_status: Optional[Mapping[str, Any]],
+    *,
+    surface_snapshot: Optional[Mapping[str, Any]] = None,
+    pending_jobs: int = 0,
+) -> Dict[str, Any]:
+    """Classify observed browser relay state strictly without inferring unobserved tab state."""
+    if not isinstance(browser_status, Mapping) or not browser_status:
+        return {"state": "unknown", "transport_reachable": False, "detail": "browser status unobserved", "remediation": ""}
+    ec = browser_status.get("existing_chrome") if isinstance(browser_status.get("existing_chrome"), Mapping) else {}
+    bh = browser_status.get("browser_harness_status") if isinstance(browser_status.get("browser_harness_status"), Mapping) else {}
+    cdp_ok = bool(browser_status.get("cdp_reachable") or ec.get("reachable") or ec.get("state") in ("http_ok", "ws_available"))
+    bh_ok = bool(bh.get("ready_for_relay") or bh.get("daemon_alive") or bh.get("usable"))
+    ego_ok = bool(browser_status.get("ego_browser_available"))
+    transport_ok = cdp_ok or bh_ok or ego_ok
+
+    if int(pending_jobs or 0) > 0:
+        return {"state": "reply_pending", "transport_reachable": transport_ok, "detail": f"{int(pending_jobs)} background bridge job(s) still running", "remediation": "Run `agy-bridge jobs status` or wait for completion."}
+
+    if isinstance(surface_snapshot, Mapping) and surface_snapshot:
+        if surface_snapshot.get("auth_error"):
+            return {"state": "signed_out", "transport_reachable": transport_ok, "detail": "Gemini Web sign-in required", "remediation": get_error_remediation_hint("AUTH_ERROR")}
+        active_surf = str(surface_snapshot.get("active_surface") or "").strip().lower()
+        if active_surf == "task":
+            return {"state": "wrong_surface", "transport_reachable": transport_ok, "detail": "Gemini composer is on Task surface instead of Chat", "remediation": get_error_remediation_hint("SURFACE_MISMATCH")}
+        if transport_ok:
+            return {"state": "ready", "transport_reachable": True, "detail": "browser transport reachable and Gemini Chat surface observed", "remediation": ""}
+
+    if not transport_ok and (ec or bh or "cdp_reachable" in browser_status):
+        return {"state": "tab_unavailable", "transport_reachable": False, "detail": "no attached Chrome tab, browser-harness, or ego-browser channel detected", "remediation": get_error_remediation_hint("TAB_UNAVAILABLE")}
+    return {
+        "state": "unknown",
+        "transport_reachable": transport_ok,
+        "detail": "browser transport reachable; Gemini tab surface unobserved" if transport_ok else "browser channel state unobserved",
+        "remediation": "",
+    }
+
+
+_HARD_MCP_TOOL_CAP = 8
+
+
+def _check_mcp_stdio_handshake(repo_root: Path, *, offline: bool = False, timeout: float = 5.0, max_tools: int = _HARD_MCP_TOOL_CAP) -> Dict[str, Any]:
+    """Run a short-lived local stdio MCP handshake (initialize -> initialized -> tools/list) with zero tool calls."""
+    if offline:
+        return _chk("mcp_stdio_handshake", "MCP Stdio Handshake", "SKIP", "skipped in offline mode")
+    srv = repo_root / "plugins" / "agy-gemini-bridge" / "scripts" / "mcp_server.py"
+    if not srv.is_file():
+        return _chk("mcp_stdio_handshake", "MCP Stdio Handshake", "SKIP", f"mcp_server.py not found under {repo_root}")
+    eff_cap = min(_HARD_MCP_TOOL_CAP, max(1, int(max_tools or _HARD_MCP_TOOL_CAP)))
+    eff_to = max(1.0, min(10.0, float(timeout or 5.0)))
+    req_lines = "\n".join((
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "agy-bridge-doctor", "version": DX_OPS_VERSION}}}),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    )) + "\n"
+    proc = None
+    t0 = time.monotonic()
+    env = dict(os.environ, AGY_BRIDGE_DISABLE_HEALTH_KEEPWARM="1")
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(srv)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=str(repo_root),
+            env=env,
+        )
+        stdout_s, _stderr_s = proc.communicate(input=req_lines, timeout=eff_to)
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.communicate(timeout=1.0)
+        return _chk(
+            "mcp_stdio_handshake",
+            "MCP Stdio Handshake",
+            "FAIL",
+            f"mcp_server.py stdio handshake timed out after {eff_to:.1f}s",
+            remediation="Inspect `python3 plugins/agy-gemini-bridge/scripts/mcp_server.py` startup latency.",
+            timed_out=True,
+        )
+    except OSError as exc:
+        return _chk("mcp_stdio_handshake", "MCP Stdio Handshake", "FAIL", f"failed to launch mcp_server.py: {type(exc).__name__}")
+    finally:
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=1.0)
+
+    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+    rc = proc.returncode if proc is not None else -1
+    if rc != 0:
+        return _chk(
+            "mcp_stdio_handshake",
+            "MCP Stdio Handshake",
+            "FAIL",
+            f"mcp_server.py exited nonzero (rc={rc})",
+            remediation="Run `agy-bridge lint` and verify plugins/agy-gemini-bridge/scripts/mcp_server.py.",
+            exit_code=rc,
+            elapsed_ms=elapsed_ms,
+        )
+    by_id: Dict[Any, Dict[str, Any]] = {}
+    for ln in (stdout_s or "").splitlines():
+        s = ln.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            return _chk("mcp_stdio_handshake", "MCP Stdio Handshake", "FAIL", "malformed JSON-RPC line on stdout", elapsed_ms=elapsed_ms)
+        if not isinstance(obj, dict) or "id" not in obj:
+            continue
+        rid = obj["id"]
+        if not isinstance(rid, (int, str)) or isinstance(rid, bool):
+            return _chk("mcp_stdio_handshake", "MCP Stdio Handshake", "FAIL", "invalid JSON-RPC response id type", elapsed_ms=elapsed_ms)
+        if rid in by_id:
+            return _chk("mcp_stdio_handshake", "MCP Stdio Handshake", "FAIL", f"duplicate JSON-RPC response id={rid}", elapsed_ms=elapsed_ms)
+        by_id[rid] = obj
+
+    r1, r2 = by_id.get(1), by_id.get(2)
+    init_ok = isinstance(r1, dict) and "error" not in r1 and isinstance(r1.get("result"), dict) and "serverInfo" in r1["result"]
+    tools_res = r2.get("result") if (isinstance(r2, dict) and "error" not in r2) else None
+    raw_tools = tools_res.get("tools") if isinstance(tools_res, dict) and isinstance(tools_res.get("tools"), list) else None
+    if not init_ok or raw_tools is None:
+        return _chk(
+            "mcp_stdio_handshake",
+            "MCP Stdio Handshake",
+            "FAIL",
+            f"invalid stdio JSON-RPC handshake response (init_ok={init_ok})",
+            remediation="Run `agy-bridge lint` and verify plugins/agy-gemini-bridge/scripts/mcp_server.py.",
+            elapsed_ms=elapsed_ms,
+        )
+    if tools_res.get("nextCursor"):
+        return _chk("mcp_stdio_handshake", "MCP Stdio Handshake", "FAIL", "unexpected tools/list pagination nextCursor exceeds single-page cap", elapsed_ms=elapsed_ms)
+    names: List[str] = []
+    seen_names = set()
+    for t in raw_tools:
+        if not isinstance(t, dict) or not isinstance(t.get("name"), str) or not t["name"].strip():
+            return _chk("mcp_stdio_handshake", "MCP Stdio Handshake", "FAIL", "malformed tool entry in tools/list", elapsed_ms=elapsed_ms)
+        nm = t["name"].strip()
+        if nm in seen_names:
+            return _chk("mcp_stdio_handshake", "MCP Stdio Handshake", "FAIL", f"duplicate tool name in tools/list: {nm}", elapsed_ms=elapsed_ms)
+        seen_names.add(nm)
+        names.append(nm)
+    if len(names) > eff_cap:
+        return _chk(
+            "mcp_stdio_handshake",
+            "MCP Stdio Handshake",
+            "FAIL",
+            f"MCP tool count {len(names)} exceeds cap <= {eff_cap}: {names}",
+            remediation="Keep MCP tool surface <= 8 (MCP_TOOL_CAP).",
+            tool_count=len(names),
+            tools=names,
+            elapsed_ms=elapsed_ms,
+        )
+    return _chk(
+        "mcp_stdio_handshake",
+        "MCP Stdio Handshake",
+        "PASS",
+        f"stdio initialize + tools/list OK ({len(names)}/{eff_cap} tools in {elapsed_ms}ms)",
+        tool_count=len(names),
+        tools=names,
+        elapsed_ms=elapsed_ms,
+    )
+
+
 def _check_workspace_transport(*, bridge_root: Path, repo_root: Path) -> Dict[str, Any]:
     try:
         import agent_guard  # noqa: E402
@@ -997,6 +1166,7 @@ def run_doctor(*, offline: bool = False, workspace: Optional[str] = None, timeou
         _CheckRow("python", "Python >= 3.8", _check_python_version), _CheckRow("cli_path", "CLI on PATH", _check_cli_path),
         _CheckRow("agy_plugin", "AGY Plugin & MCP", lambda: chk_plugin), _CheckRow("stale_mcp", "Stale MCP Processes", lambda: _check_stale_mcp_processes(root)),
         _CheckRow("mcp_discovery", "MCP Discovery", lambda: _check_mcp_discovery(root, timeout=timeout, snapshot=discovery_snapshot, cold_discovery=cold_discovery)),
+        _CheckRow("mcp_stdio_handshake", "MCP Stdio Handshake", lambda: _check_mcp_stdio_handshake(root, offline=offline, timeout=timeout)),
         _CheckRow("host_capability_profile", "Host Profile", lambda: _check_host_profile(profile)),
         _CheckRow("agy_skill", "AGY Skill", lambda: chk_skill), _CheckRow("agy_cli", "AGY CLI", lambda: chk_agy),
         _CheckRow("multi_host", "Multi-Host Hooks", lambda: _check_multi_host_integrations(root)),
@@ -1010,7 +1180,8 @@ def run_doctor(*, offline: bool = False, workspace: Optional[str] = None, timeou
         counts[st] = counts.get(st := str(c.get("status", "SKIP")), 0) + 1
     smoke_cmd = 'agy-bridge run "Reply with exactly: BRIDGE_OK"'
     steps = list(dict.fromkeys([*(str(c["remediation"]) for c in checks if c.get("remediation") and c.get("status") in ("FAIL", "WARN")), smoke_cmd]))
-    return {"status": "OK" if counts["FAIL"] == 0 else "ERROR", "overall_status": "FAIL" if counts["FAIL"] > 0 else ("WARN" if counts["WARN"] > 0 else "PASS"), "ok": counts["FAIL"] == 0, "command": "doctor", "version": DX_OPS_VERSION, "platform": profile["platform"], "host_capability_profile": profile, "workspace": ws, "offline": bool(offline), "bridge_root": paths["resolved_root"], "telemetry_dir": paths["telemetry_dir"], "counts": counts, "checks": checks, "checks_by_id": {c["id"]: c for c in checks}, "browser_status": raw_b, "multi_pool": (chk_opt.get("data") or {}).get("multi_pool", {}), "next_smoke_command": smoke_cmd, "next_steps": steps}
+    relay_state = classify_browser_relay_state(raw_b)
+    return {"status": "OK" if counts["FAIL"] == 0 else "ERROR", "overall_status": "FAIL" if counts["FAIL"] > 0 else ("WARN" if counts["WARN"] > 0 else "PASS"), "ok": counts["FAIL"] == 0, "command": "doctor", "version": DX_OPS_VERSION, "platform": profile["platform"], "host_capability_profile": profile, "workspace": ws, "offline": bool(offline), "bridge_root": paths["resolved_root"], "telemetry_dir": paths["telemetry_dir"], "counts": counts, "checks": checks, "checks_by_id": {c["id"]: c for c in checks}, "browser_status": raw_b, "relay_state": relay_state, "multi_pool": (chk_opt.get("data") or {}).get("multi_pool", {}), "next_smoke_command": smoke_cmd, "next_steps": steps}
 
 def _detect_existing_chrome_or_harness(*, cdp_url: Optional[str] = None) -> Tuple[bool, str]:
     b = web_relay.browser_status(cdp_url=cdp_url or web_relay.DEFAULT_CDP_URL)

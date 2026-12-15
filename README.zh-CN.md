@@ -2,7 +2,7 @@
 
 # agy-gemini-bridge
 
-[![Release](https://img.shields.io/badge/release-v3.4.0-blue.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v3.5.0-blue.svg)](CHANGELOG.md)
 [![CI](https://github.com/tomato991/agy-gemini-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/tomato991/agy-gemini-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+ Zero Deps](https://img.shields.io/badge/python-3.8%2B%20stdlib%20only-3776AB.svg)](pyproject.toml)
@@ -39,6 +39,17 @@ curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/in
 ```powershell
 # Windows 10/11（PowerShell 5.1+ / 7+，无需 pip/setuptools）
 irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.ps1 | iex
+```
+
+### 一键 AI 自动安装（复制粘贴给你的编程 Agent）
+
+直接把下面这段提示词贴给 Antigravity、Claude Code、OpenCode、Pi 或 Codex。它会先 `--dry-run` 展示计划修改的配置清单、等你明确确认后再写入，并用 `agy-bridge doctor` 验证健康度（全程零浏览器 Cookie 或钥匙串读取）：
+
+```text
+请帮我在本机安装并验证 agy-gemini-bridge（v3.5.0）：
+1. 在 tag `v3.5.0` 克隆 https://github.com/tomato991/agy-gemini-bridge，先运行 `agy-bridge setup --hosts auto --dry-run`（macOS/Linux 可用 `./install.sh --dry-run`，Windows 可用 `.\install.ps1 -DryRun`），向我列出计划修改的宿主配置文件清单。
+2. 暂停并等待我明确确认后再写入任何配置。
+3. 确认后基于同一版本完成安装，运行 `agy-bridge doctor`（验证内置 stdio MCP 握手与已检测宿主钩子通过），并打印对应平台的卸载回滚命令（macOS/Linux：`~/.local/share/agy-gemini-bridge/install.sh --uninstall`；Windows：`.\install.ps1 -Uninstall`）。
 ```
 
 ### 3 步跑通第一条真实工作流
@@ -164,10 +175,24 @@ agy-bridge upgrade                        # 零重启热更新（拉取 + 预检
 
 - [English README](README.md) | [实测基准、原始台账与 100 分矩阵](docs/benchmarks/README.md) | [一键部署与回滚指南](docs/ONE_CLICK_DEPLOY.md) | [架构深潜与完整 CLI/配置手册](docs/ARCHITECTURE_DEEP_DIVE.md)
 - [Web Gemini 实战手册](WEB_GEMINI_SETUP_AND_PLAYBOOK.md) | [Pi / omp 扩展文档](plugins/pi-agy-bridge/README.md) | [OpenCode V2 插件文档](plugins/opencode-agy-bridge/README.md)
-- [更新日志 CHANGELOG](CHANGELOG.md) | [安全白皮书 SECURITY.md](SECURITY.md) | [贡献指南 CONTRIBUTING.md](CONTRIBUTING.md)
+- [更新日志 CHANGELOG](CHANGELOG.md) | [安全白皮书 SECURITY.md](SECURITY.md) | [贡献指南 CONTRIBUTING.md](CONTRIBUTING.md) | [第三方许可声明 THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 如果这个工具确实帮你的日常开发省下了上下文与等待时间，欢迎在 GitHub 点一颗 Star 让更多开发者看到它。
 
-致谢：确定性日志压缩器与 SQLite WAL Worktree 协作看板（`collab`）基于 MIT 协议参考并适配自 `mingzi206-gh/GemBridge` v0.8.0。
+### 代码改编致谢（Credits — Code Adapted）
+
+- **[GemBridge](https://github.com/mingzi206-gh/GemBridge)**（`v0.8.0`，MIT）：确定性日志压缩器（`log_compactor.py`）与 SQLite WAL Worktree 协作看板（`collab_sessions.py`）。
+- **[GeminiDock-Win](https://github.com/zj895168-SHEEP/geminidock-win)**（`de497b7`，MIT）：Gemini 网页端后备选择器与输入区状态标记（`gemini_dom_js.py`、`web_relay.py`）。
+- 完整上游版权声明与 MIT 许可原文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+### Gemini 开源生态相关项目与设计参考（Related Projects）
+
+衷心感谢纯 Gemini 开源社区各位作者的探索与启发（以下项目均**非**本项目依赖，代码实现彼此独立）：
+
+- **[hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock)**（MIT）：macOS 原生 `Gemini.app` 后台 CLI/MCP 委派方案与体检诊断交互参考。
+- **[xsser/agx](https://github.com/xsser/agx)**（MIT）：Antigravity × Gemini 网页访问网关与一键 AI 安装引导思路参考。
+- **[Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge)**（MIT）：浏览器扩展云到端桥接方案与发前审批预览交互参考。
+- **[mingzi206-gh/GemBridge](https://github.com/mingzi206-gh/GemBridge)**（MIT）：面向云端 Gemini Web 的 HTTPS/OAuth 2.1 反向 Remote MCP 网关。
+- **[jamubc/gemini-mcp-tool](https://github.com/jamubc/gemini-mcp-tool)** 与 **[tkaufmann/claude-gemini-bridge](https://github.com/tkaufmann/claude-gemini-bridge)**（MIT）：官方 Gemini CLI MCP 封装与 Claude Code 自动委派钩子参考。
 
 **开源协议**：[MIT License](LICENSE) (`Copyright (c) 2026 agy-gemini-bridge contributors`)。
