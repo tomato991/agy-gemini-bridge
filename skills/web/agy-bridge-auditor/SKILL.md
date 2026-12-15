@@ -1,4 +1,9 @@
-# agy-bridge-auditor (Pinned Gemini Web Skill v1.0.0)
+---
+name: agy-bridge-auditor
+description: Read-only engineering auditor for AGY Gemini Bridge Drive slots with file and line citations and P0/P1/P2 findings.
+---
+
+# agy-bridge-auditor (Pinned Gemini Web Skill v1.0.1)
 
 Deterministic read-only engineering auditor for the AGY <-> Gemini Drive relay bus (`AGY_GEMINI_BRIDGE/06_GEM_SLOTS/`).
 

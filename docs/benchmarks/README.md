@@ -78,10 +78,14 @@ agy-bridge scheduled allow --schedule-id daily-repo --source-id gemini-web-1 --c
 # 2. Import a cloud summary (validates header, allowlist, size, SHA256; quarantines violations)
 agy-bridge scheduled import --schedule-id daily-repo --source-id gemini-web-1 --window 2026-12-15 --file ./brief.md
 
-# 3. Record 10-second human utility verdict (adopted | noise | hallucinated)
-agy-bridge scheduled rate --schedule-id daily-repo --window 2026-12-15 --verdict adopted --note "Caught CI drift"
+# 3. Record 10-second human utility verdict + optional saved-time telemetry for the 10-handoff kill-switch
+agy-bridge scheduled rate --schedule-id daily-repo --window 2026-12-15 --verdict adopted --saved-minutes 20 --baseline-minutes 30 --note "Caught CI drift"
 
-# 4. Compute the objective 100-point Agent Integration Scorecard (Markdown or JSON)
+# 4. Validate strict JSON evidence packets (migration/upstream/acceptance) as REVIEW_REQUIRED & bind local approval
+agy-bridge scheduled intake --once --schedule-id daily-repo --source-id gemini-web-1 --window 2026-12-15 --file ./migration.json
+agy-bridge scheduled approve --schedule-id daily-repo --window 2026-12-15 --repo agy-gemini-bridge --base-sha bb410a8 --worker dot --check-id pytest
+
+# 5. Compute the objective 100-point Agent Integration Scorecard + 10-Handoff Kill-Switch (>=50% saved, 0 rework)
 agy-bridge scheduled scorecard --days 7
 agy-bridge scheduled scorecard --days 7 --json
 ```
