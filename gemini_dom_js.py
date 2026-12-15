@@ -335,7 +335,7 @@ SCORE_AND_MARK_FILE_INPUT_JS = r"""() => {
   return { found: Boolean(best), count: inputs.length, validCount, selectedAccept: best ? best.accept : "", selectedInComposer: best ? best.inComposer : false, selectedMultiple: best ? Boolean(best.el.multiple) : false, candidatesSummary: summary.slice(0, 6) };
 }"""
 PROBE_UPLOAD_STATE_JS = r"""(arg) => {
-  const prevSels = (arg && arg.previewSelectors) || ["uploader-file-preview"], errSels = (arg && arg.errorSelectors) || ["[role='alert']"], expNames = ((arg && arg.expectedNames) || []).map((n) => String(n || "").toLowerCase()).filter(Boolean), u = (location.href || "").toLowerCase();
+  const prevSels = (arg && arg.previewSelectors) || ["uploader-file-preview", 'ul[aria-label="Attached files"] li'], errSels = (arg && arg.errorSelectors) || ["[role='alert']"], expNames = ((arg && arg.expectedNames) || []).map((n) => String(n || "").toLowerCase()).filter(Boolean), u = (location.href || "").toLowerCase();
   let authError = "";
   if (u.includes("accounts.google.com") || u.includes("/servicelogin") || u.includes("/signin") || u.includes("sorry/index")) authError = "redirect:" + (location.pathname || "/");
   else if (document.querySelector('input[type="password"], iframe[src*="recaptcha"], iframe[src*="turnstile"], .g-recaptcha, #captcha-form')) authError = "auth_gate:" + (location.pathname || "/");
@@ -349,7 +349,7 @@ PROBE_UPLOAD_STATE_JS = r"""(arg) => {
   const chips = Array.from(chipSet), chipTexts = chips.map((el) => (el.innerText || el.textContent || el.getAttribute("aria-label") || "").toLowerCase());
   const matchedCount = expNames.filter((name) => chipTexts.some((t) => t.includes(name))).length, spinSet = new Set();
   for (const chip of chips) chip.querySelectorAll("mat-spinner, mat-progress-spinner, [role='progressbar'], .spinner").forEach((s) => spinSet.add(s));
-  document.querySelectorAll("uploader-file-preview mat-spinner, uploader-file-preview mat-progress-spinner, uploader-file-preview [role='progressbar'], uploader-file-preview .spinner").forEach((s) => spinSet.add(s));
+  document.querySelectorAll('uploader-file-preview mat-spinner, uploader-file-preview mat-progress-spinner, uploader-file-preview [role="progressbar"], uploader-file-preview .spinner, ul[aria-label="Attached files"] [role="progressbar"], ul[aria-label="Attached files"] .spinner').forEach((s) => spinSet.add(s));
   const visSpins = Array.from(spinSet).filter((el) => vis(el) && getComputedStyle(el).opacity !== "0").length;
   return { count: chips.length, matchedCount, visSpins, errorText, authError, hasComposer, urlPath: location.pathname || "/" };
 }"""

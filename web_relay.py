@@ -116,7 +116,7 @@ _RATE_LIMIT_RE = re.compile(
     r"|too\s+many\s+requests|\bcaptcha\b|verify\s+you\s+are\s+human|unusual\s+traffic|something\s+went\s+wrong|sorry/index|/sorry\b",
     re.I,
 )
-UPLOAD_PREVIEW_SELECTORS = ("uploader-file-preview", "[data-test-id*='file-preview']", "[data-test-id*='attachment']", "[class*='file-preview']", "[class*='attachment-chip']")
+UPLOAD_PREVIEW_SELECTORS = ("uploader-file-preview", 'ul[aria-label="Attached files"] li', '[aria-label*="Attached files" i] li', "[data-test-id*='file-preview']", "[data-test-id*='attachment']", "[class*='file-preview']", "[class*='attachment-chip']")
 UPLOAD_ERROR_SELECTORS = ("[role='alert']", "[data-test-id*='upload-error']", "[class*='upload-error']")
 _LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
 _DEVTOOLS_REDACT_RE = re.compile(r"(/devtools/browser/)[^/?#\s]+")
@@ -1811,7 +1811,11 @@ class _BaseTransport:
     def sleep(self, sec):
         time.sleep(sec)
     def call_js(self, fn_src, arg=None, timeout_s=30.0):
-        return self.eval_js(fn_src if arg is None else f"({fn_src})({json.dumps(arg)})", timeout_s=timeout_s)
+        src = str(fn_src).strip()
+        if arg is None:
+            expr = src if (src.startswith("(") and src.endswith("()")) else f"({src})()"
+            return self.eval_js(expr, timeout_s=timeout_s)
+        return self.eval_js(f"({src})({json.dumps(arg)})", timeout_s=timeout_s)
     def eval_dropzone(self, method, arg):
         call = f"appendChunk({json.dumps(arg['key'])},{json.dumps(arg['chunk'])},{'true' if arg['reset'] else 'false'})" if method == "appendChunk" else (f"clearCache({json.dumps(arg['key'])})" if method == "clearCache" else f"{method}({json.dumps(arg['key'])},{json.dumps(arg['name'])},{json.dumps(arg['mime'])})")
         return self.eval_js(f"({gemini_dom_js.DROPZONE_UPLOAD_JS.strip()})().{call}")

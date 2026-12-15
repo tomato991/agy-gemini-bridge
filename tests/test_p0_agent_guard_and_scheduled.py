@@ -1056,6 +1056,25 @@ console.log(JSON.stringify({
     }
 
 
+def test_harness_call_js_invokes_zero_arg_arrow_and_react_upload_chip_selector() -> None:
+    seen: List[str] = []
+
+    class _DummyTransport(web_relay._BaseTransport):
+        def eval_js(self, expr: str, arg: Any = None, timeout_s: float = 30.0) -> Any:
+            seen.append(expr)
+            return {"ok": True}
+
+    t = _DummyTransport()
+    t.call_js("() => ({ found: true })")
+    t.call_js("(() => ({ already: true }))()")
+    t.call_js("(a) => a.x", {"x": 1})
+    assert seen[0] == "(() => ({ found: true }))()"
+    assert seen[1] == "(() => ({ already: true }))()"
+    assert seen[2] == '((a) => a.x)({"x": 1})'
+    assert 'ul[aria-label="Attached files"] li' in web_relay.UPLOAD_PREVIEW_SELECTORS
+    assert 'ul[aria-label="Attached files"] li' in gemini_dom_js.PROBE_UPLOAD_STATE_JS
+
+
 def test_scheduled_intake_approval_and_10_handoff_kill_switch(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
