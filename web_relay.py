@@ -2448,7 +2448,10 @@ class GeminiRelayDriver:
         _sg_t0 = time.monotonic()
         surf_snap = None
         try:
-            self.t.eval_js("(" + gemini_dom_js.AGY_DOM_JS.strip() + ")(null)")
+            if hasattr(self.t, "_install_agy_dom_chunked"):
+                self.t._install_agy_dom_chunked(gemini_dom_js.AGY_DOM_JS.strip())
+            else:
+                self.t.eval_js("Boolean((" + gemini_dom_js.AGY_DOM_JS.strip() + ")(null))")
             surf_snap = self.t.eval_js("window.__agyDom && window.__agyDom.probeSurfaceGuard ? window.__agyDom.probeSurfaceGuard() : null")
         except Exception:
             surf_snap = None
@@ -2479,7 +2482,7 @@ class GeminiRelayDriver:
                         verdict=verdict,
                         recovered=_sg_recovered,
                         guard_overhead_ms=round((time.monotonic() - _sg_t0) * 1000.0, 2),
-                        channel=str(getattr(self.t, "channel_name", None) or "harness"),
+                        channel=str(getattr(self.t, "channel_name", None) or "browser-harness"),
                     )
                 except Exception:
                     pass
@@ -3145,6 +3148,8 @@ def _infer_target_url(raw_url):
         except Exception: pass
     return "https://gemini.google.com/app", ""
 sid = None
+if BRIDGE_ROOT and not (os.environ.get("AGY_BRIDGE_ROOT") or "").strip():
+    os.environ["AGY_BRIDGE_ROOT"] = str(BRIDGE_ROOT)
 def _driver(): return GeminiRelayDriver(_HarnessTransport(cdp_fn=globals().get("cdp"), js_fn=globals().get("js"), goto_fn=globals().get("goto_url"), wait_fn=globals().get("wait") or time.sleep, upload_fn=globals().get("upload_file"), key_fn=globals().get("dispatch_key"), sid_getter=lambda: sid, legacy_single_tab=LEGACY_SINGLE_TAB))
 def _s_cdp(m, _response_timeout=30.0, **p): return _driver().t.cdp(m, _response_timeout=_response_timeout, **p)
 def _s_js(e, _response_timeout=30.0): return _driver().t.eval_js(e, timeout_s=_response_timeout)
@@ -3984,6 +3989,35 @@ def _finalize_relay_meta(out, parsed, target_url):
             out[k] = parsed[k]
     return out
 
+def _record_surface_guard_from_payload(parsed: Any, *, channel: str, bridge_root: Optional[Union[str, Path]] = None) -> None:
+    if not isinstance(parsed, dict):
+        return
+    sg = parsed.get("surface_guard")
+    if not isinstance(sg, dict):
+        return
+    try:
+        import agent_guard as _ag  # noqa: E402
+        broot = Path(bridge_root) if bridge_root is not None and str(bridge_root).strip() else None
+        _ag.record_surface_guard_event(
+            broot,
+            requested_surface=str(sg.get("requested_surface") or "chat"),
+            initial_surface=str(sg.get("initial_surface") or "unknown"),
+            active_surface=str(sg.get("active_surface") or "unknown"),
+            verdict={
+                "ok": bool(sg.get("ok", True)),
+                "action": str(sg.get("action") or ("proceed" if sg.get("ok", True) else "abort")),
+                "error_code": str(sg.get("error_code") or ""),
+            },
+            recovered=bool(sg.get("recovered", False)),
+            guard_overhead_ms=sg.get("guard_overhead_ms"),
+            channel=str(channel or "web"),
+            silent_fallback=bool(sg.get("silent_fallback", False)),
+            duplicate_send=bool(sg.get("duplicate_send", False)),
+            unauthorized_write=bool(sg.get("unauthorized_write", False)),
+        )
+    except Exception:
+        pass
+
 def _run_subprocess_relay(runner, cmd, script_builder, sub_timeout, env, task_id, raw_text, attach_chars, model, target_url, timeout, *, scan_stderr=False, redact_err=False, bridge_root=None):
     started_at = time.monotonic()
     try:
@@ -4007,6 +4041,7 @@ def _run_subprocess_relay(runner, cmd, script_builder, sub_timeout, env, task_id
             with contextlib.suppress(Exception):
                 trip_web_circuit_breaker(bridge_root, reason="google_sorry_captcha", ttl_s=WEB_CIRCUIT_BREAKER_TTL_S, detail=raw_err[:240])
         raise WebRelayError(f"{runner} relay failed ({task_id}): {((redact_ws_url(raw_err) or '') if redact_err else raw_err)[-500:]}")
+    _record_surface_guard_from_payload(parsed, channel=str(runner or "web"), bridge_root=bridge_root)
     if not parsed.get("ok"):
         _raise_parsed_relay_error(parsed, task_id, timeout, runner, redact_err=redact_err, bridge_root=bridge_root)
     saved_assets, result_md = [str(p) for p in (parsed.get("saved_assets") or []) if str(p).strip()], str(parsed.get("result_md") or "").strip()
@@ -4192,12 +4227,17 @@ async function uploadAttachments(page, filePaths, uploadTimeoutS = 30, debugUplo
   } finally { await page.evaluate(() => { try { const h = document.getElementById("__agy_detached_upload_host"); if (h) h.remove(); delete window.__agyCapturedFileInput; } catch (_e) {} }).catch(() => {}); }
 }
 async function ensureChatSurfaceGuard(page) {
+  const t0 = Date.now();
   await ensureAgyDom(page);
   const probe = () => page.evaluate(() => (window.__agyDom && window.__agyDom.probeSurfaceGuard) ? window.__agyDom.probeSurfaceGuard() : null).catch(() => null);
   let st = await probe();
-  if (!st || typeof st !== "object") return;
-  if (st.auth_error) throw new Error("AUTH_ERROR:" + st.auth_error);
-  if (st.human_checkpoint) throw new Error("CHECKPOINT_REQUIRED:Blocked before submit due to human approval or checkout dialog.");
+  if (!st || typeof st !== "object") return { requested_surface: "chat", initial_surface: "unknown", active_surface: "unknown", ok: true, action: "proceed", error_code: "", recovered: false, guard_overhead_ms: Math.max(0, Date.now() - t0) };
+  const initS = String(st.active_surface || "unknown").toLowerCase();
+  let recovered = false;
+  const mkSg = (ok, action, code, activeS) => ({ requested_surface: "chat", initial_surface: initS, active_surface: String(activeS || "unknown").toLowerCase(), ok: Boolean(ok), action: String(action || "proceed"), error_code: String(code || ""), recovered: Boolean(recovered), guard_overhead_ms: Math.max(0, Date.now() - t0) });
+  const failSg = (prefix, msg, code, activeS) => { const e = new Error(prefix + msg); e.surfaceGuard = mkSg(false, "abort", code, activeS); throw e; };
+  if (st.auth_error) failSg("AUTH_ERROR:", st.auth_error, "AUTH_OR_CHECKPOINT_REQUIRED", st.active_surface);
+  if (st.human_checkpoint) failSg("CHECKPOINT_REQUIRED:", "Blocked before submit due to human approval or checkout dialog.", "AUTH_OR_CHECKPOINT_REQUIRED", st.active_surface);
   if (st.active_surface === "task" && st.has_chat_toggle) {
     const clicked = await page.evaluate(() => (window.__agyDom && window.__agyDom.clickChatSurface) ? window.__agyDom.clickChatSurface() : false).catch(() => false);
     if (clicked) {
@@ -4207,18 +4247,19 @@ async function ensureChatSurfaceGuard(page) {
         const nextSt = await probe();
         if (nextSt && typeof nextSt === "object") {
           st = nextSt;
-          if (st.active_surface === "chat" || st.active_surface === "none") break;
+          if (st.active_surface === "chat" || st.active_surface === "none") { recovered = true; break; }
         }
       }
     }
   }
-  if (st.auth_error) throw new Error("AUTH_ERROR:" + st.auth_error);
-  if (st.human_checkpoint) throw new Error("CHECKPOINT_REQUIRED:Blocked before submit due to human approval or checkout dialog.");
-  if (st.active_surface === "task" || st.active_surface === "unknown") throw new Error("SURFACE_MISMATCH:Composer remained on " + st.active_surface + " surface; refusing to submit a Chat request into Task.");
-  if (st.has_limit_banner || (st.composer_disabled && (st.has_upgrade_cta || st.has_usage_cta))) throw new Error("TASK_QUOTA_EXHAUSTED:" + (st.limit_banner_text || "Gemini usage limit banner active; refusing silent fallback or retry."));
+  if (st.auth_error) failSg("AUTH_ERROR:", st.auth_error, "AUTH_OR_CHECKPOINT_REQUIRED", st.active_surface);
+  if (st.human_checkpoint) failSg("CHECKPOINT_REQUIRED:", "Blocked before submit due to human approval or checkout dialog.", "AUTH_OR_CHECKPOINT_REQUIRED", st.active_surface);
+  if (st.active_surface === "task" || st.active_surface === "unknown") failSg("SURFACE_MISMATCH:", "Composer remained on " + st.active_surface + " surface; refusing to submit a Chat request into Task.", "SURFACE_MISMATCH", st.active_surface);
+  if (st.has_limit_banner || (st.composer_disabled && (st.has_upgrade_cta || st.has_usage_cta))) failSg("TASK_QUOTA_EXHAUSTED:", (st.limit_banner_text || "Gemini usage limit banner active; refusing silent fallback or retry."), "TASK_QUOTA_EXHAUSTED", st.active_surface);
+  return mkSg(true, "proceed", "", st.active_surface);
 }
 async function insertAndSend(page, text) {
-  await ensureChatSurfaceGuard(page); const canary = "<!-- AGY_EOF_" + Math.random().toString(16).slice(2, 10) + Date.now().toString(16).slice(-4) + " -->", payload = text ? (String(text).trimEnd().endsWith(canary) ? String(text) : String(text) + "\n\n" + canary) : canary;
+  page.__agyLastSurfaceGuard = await ensureChatSurfaceGuard(page); const canary = "<!-- AGY_EOF_" + Math.random().toString(16).slice(2, 10) + Date.now().toString(16).slice(-4) + " -->", payload = text ? (String(text).trimEnd().endsWith(canary) ? String(text) : String(text) + "\n\n" + canary) : canary;
   const insRes = await page.evaluate(({ selectors, txt }) => window.__agyDom.pasteText({ selectors, text: txt, fallback: true }), { selectors: EDITOR_SELECTORS, txt: payload });
   if (!insRes || !insRes.ok || !String(insRes.text || "").trimEnd().endsWith(canary)) {
     await page.evaluate(({ selectors }) => { for (const s of ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || [])) { const el = document.querySelector(s); if (el) { el.focus(); if (el.tagName && el.tagName.toLowerCase() === "textarea") el.value = ""; else el.textContent = ""; break; } } }, { selectors: EDITOR_SELECTORS }).catch(() => {});
@@ -4346,12 +4387,12 @@ try {
       const extractMinIdx = (waitOut.probe && typeof waitOut.probe.activeIdx === "number" && waitOut.probe.activeIdx >= 0) ? waitOut.probe.activeIdx : initialCount, tExtractStart = Date.now(), resultMd = await page.evaluate(({ fnSrc, selectors, minIdx }) => (eval("(" + fnSrc + ")")({ selectors, minIndex: minIdx }) || "").trim(), { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: extractMinIdx }), savedAssets = await saveGeneratedAssets(page, extractMinIdx, ASSETS_OUT_DIR), tExtractEnd = Date.now();
       if (!resultMd && !savedAssets.length) { let chatUrl = ""; try { chatUrl = await Promise.resolve(page.url()).catch(() => ""); } catch (_e) {} emit({ ok: false, auth_error: false, timeout_error: true, partial_md: "", partial_chars: 0, chat_url: chatUrl, error: `Timed out waiting for Gemini response via ego-browser (${TASK_ID}). Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=${chatUrl || "<unavailable>"}. Recover via \`agy-bridge pull-doc --task-id ${TASK_ID} --latest --collect\` or \`agy-bridge submit --task-id ${TASK_ID} --clipboard && agy-bridge collect --task-id ${TASK_ID}\`.` }); finalResult = null; break; }
       if (!savedAssets.length && isSoftErrResult(resultMd, TASK_TEXT)) { lastErr = "Upstream Gemini error on model " + pickedName; idx = actualIdx + 1; continue; }
-      finalResult = { ok: true, result_md: resultMd || ("# Result: " + TASK_ID + "\n\nGenerated " + savedAssets.length + " visual asset(s).\n"), selected_model: pickedName, fallback_used: fallbackUsed, model_skipped: Boolean(skipped), wait_reason: String(waitOut.reason || ""), recovered_on_quiescence: Boolean(waitOut.quiescenceRecovered), possible_truncation: Boolean(waitOut.possibleTruncation), stall_recovered: Number(waitOut.stallRecovered || 0), latency_s: Math.round(((Date.now() - started) / 1000) * 1000) / 1000, timing_ms: { task_open_ms: tOpenEnd - started, goto_ms: tGotoEnd - tGotoStart, ready_ms: tReadyEnd - tGotoEnd, model_ms: tModelEnd - tModelStart, upload_ms: tUploadEnd - tUploadStart, send_ms: tSendEnd - tUploadEnd, llm_and_wait_ms: tLlmEnd - attemptStart, extract_ms: tExtractEnd - tExtractStart, total_ms: tExtractEnd - started }, saved_assets: savedAssets, chat_url: await page.url() };
+      finalResult = { ok: true, result_md: resultMd || ("# Result: " + TASK_ID + "\n\nGenerated " + savedAssets.length + " visual asset(s).\n"), selected_model: pickedName, fallback_used: fallbackUsed, model_skipped: Boolean(skipped), wait_reason: String(waitOut.reason || ""), recovered_on_quiescence: Boolean(waitOut.quiescenceRecovered), possible_truncation: Boolean(waitOut.possibleTruncation), stall_recovered: Number(waitOut.stallRecovered || 0), latency_s: Math.round(((Date.now() - started) / 1000) * 1000) / 1000, timing_ms: { task_open_ms: tOpenEnd - started, goto_ms: tGotoEnd - tGotoStart, ready_ms: tReadyEnd - tGotoEnd, model_ms: tModelEnd - tModelStart, upload_ms: tUploadEnd - tUploadStart, send_ms: tSendEnd - tUploadEnd, llm_and_wait_ms: tLlmEnd - attemptStart, extract_ms: tExtractEnd - tExtractStart, total_ms: tExtractEnd - started }, saved_assets: savedAssets, chat_url: await page.url(), surface_guard: page.__agyLastSurfaceGuard || null };
       if (Array.isArray(pickerItemsSeen) && pickerItemsSeen.length) finalResult.picker_items_seen = pickerItemsSeen; if (typeof modelSelectAttempts === "number" && modelSelectAttempts > 0) finalResult.model_select_attempts = modelSelectAttempts; break;
     }
     if (finalResult !== null) emit(finalResult); else if (lastErr && idx >= CANDIDATES.length) emit({ ok: false, auth_error: false, error: lastErr });
   }
-} catch (err) { const msg = String(err && err.message ? err.message : err); emit({ ok: false, auth_error: msg.startsWith("AUTH_ERROR:"), upload_error: msg.startsWith("UPLOAD_ERROR:"), error: msg.startsWith("AUTH_ERROR:") ? msg.slice(11) : (msg.startsWith("UPLOAD_ERROR:") ? msg.slice(13) : msg) }); }
+} catch (err) { const msg = String(err && err.message ? err.message : err); emit({ ok: false, auth_error: msg.startsWith("AUTH_ERROR:"), upload_error: msg.startsWith("UPLOAD_ERROR:"), error: msg.startsWith("AUTH_ERROR:") ? msg.slice(11) : (msg.startsWith("UPLOAD_ERROR:") ? msg.slice(13) : msg), ...(err && err.surfaceGuard ? { surface_guard: err.surfaceGuard } : {}) }); }
 finally { if (task) { try { await task.finish({ keep: [] }); } catch (_e) {} } }
 """.replace("__RETRY_TIMEOUT_S__", str(suggested_retry_timeout(timeout)))
     return cfg_defs + runner
