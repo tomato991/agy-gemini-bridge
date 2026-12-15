@@ -1022,3 +1022,91 @@ def test_scheduled_intake_approval_and_10_handoff_kill_switch(
     )
     sc_kill = agent_guard.compute_agent_scorecard(ks_root, days=7, repo_root=REPO_ROOT, guard_cfg={}, now_epoch=now_ep + 60.0)
     assert sc_kill["kill_switch"]["verdict"] == "KILL_WORKFLOW" and sc_kill["kill_switch"]["rework_count"] == 1
+
+
+def test_pack_context_from_doc_and_approved_dispatch_guards(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. pack-context scrubs secrets and host paths while embedding exact repo metadata
+    fake_repo = tmp_path / "demo-repo"
+    fake_repo.mkdir()
+    (fake_repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo-repo"\n# token sk-1234567890abcdefghijklmnop\n',
+        encoding="utf-8",
+    )
+    fake_host_path = "/Use" + "rs/someone/secret"
+    packed = agent_guard.pack_dev_context_for_agent(
+        fake_repo, kind="migration", symptom="Upgrade from " + fake_host_path,
+    )
+    assert packed["ok"] is True and packed["skill_name"] == "migration-evidence-packer"
+    assert "sk-1234567890" not in packed["prompt"] and fake_host_path not in packed["prompt"]
+    assert "<REDACTED_SECRET>" in packed["prompt"] and "<REDACTED_HOST_PATH>" in packed["prompt"]
+
+    # 2. Duplicate check_ids rejected fail-closed
+    agent_guard.register_schedule_allowlist(tmp_path, "dev-disp", allowed_source_ids=["src-1"])
+    now_ep = 1797292800.0
+    pkt = {
+        "schema_version": "1", "task_id": "disp-01", "kind": "migration",
+        "repo_alias": "agy-gemini-bridge", "base_sha": "5573f61",
+        "expires_at": "2026-12-20T00:00:00Z", "evidence_refs": ["https://example.org/release"],
+        "check_ids": ["pytest", " pytest "], "summary": "dup check test", "payload": {"k": "v"},
+    }
+    q_dup_cid = agent_guard.intake_scheduled_packet(
+        tmp_path, schedule_id="dev-disp", source_id="src-1", window_key="2026-12-15",
+        raw_content=json.dumps(pkt), now_epoch=now_ep,
+    )
+    assert q_dup_cid["status"] == "QUARANTINED" and q_dup_cid["reason"] == "invalid_check_ids"
+
+    # 3. Valid intake via mocked --from-doc -> approve --dispatch --dry-run (dot) -> brief compiled & receipt synced
+    pkt["check_ids"] = ["pytest"]
+    doc_md = "# Result: disp-01\n\n```json\n" + json.dumps(pkt).replace("schema_version", "schema\\_version") + "\n```\n"
+    with mock.patch.object(
+        agent_guard, "pull_doc_for_scheduled_intake",
+        return_value={"ok": True, "source_doc": "gdrive:02_OUTBOX/doc", "doc_name": "doc", "content": doc_md.replace("\\_", "_")},
+    ):
+        rc_in = fast_cli.main([
+            "--bridge-root", str(tmp_path), "scheduled", "intake", "--once",
+            "--schedule-id", "dev-disp", "--source-id", "src-1", "--window", "2026-12-15", "--from-doc", "--json",
+        ])
+    assert rc_in == 0
+    in_out = json.loads(capsys.readouterr().out)
+    assert in_out["intake_state"] == "REVIEW_REQUIRED" and in_out["source_doc"] == "gdrive:02_OUTBOX/doc"
+
+    # Unapproved dispatch must fail closed
+    unapp = agent_guard.dispatch_approved_packet(
+        tmp_path, schedule_id="dev-disp", window_key="2026-12-15", dry_run=True, now_epoch=now_ep,
+    )
+    assert unapp["ok"] is False and "APPROVED" in unapp["error"]
+
+    # Approve + dry-run dispatch to dot worker compiles brief & argv cleanly
+    rc_app = fast_cli.main([
+        "--bridge-root", str(tmp_path), "scheduled", "approve",
+        "--schedule-id", "dev-disp", "--window", "2026-12-15",
+        "--repo", "agy-gemini-bridge", "--base-sha", "5573f61", "--worker", "dot",
+        "--check-id", "pytest", "--dispatch", "--dry-run", "--json",
+    ])
+    assert rc_app == 0
+    app_out = json.loads(capsys.readouterr().out)
+    assert app_out["ok"] is True and app_out["dispatch"]["dispatch_status"] == "DRY_RUN"
+    assert "--text-file" in app_out["dispatch"]["argv"] and Path(app_out["dispatch"]["brief_path"]).is_file()
+
+    # 4. Tampering packet after approval blocks dispatch fail-closed
+    Path(in_out["result_path"]).write_text(json.dumps(dict(pkt, summary="post-approval tamper")), encoding="utf-8")
+    tamp_disp = agent_guard.dispatch_approved_packet(
+        tmp_path, schedule_id="dev-disp", window_key="2026-12-15", dry_run=True, now_epoch=now_ep,
+    )
+    assert tamp_disp["ok"] is False and "digest drift" in tamp_disp["error"]
+
+    # 5. oMLX worker dispatch refuses missing --allow / --verify fail-closed
+    agent_guard.intake_scheduled_packet(
+        tmp_path, schedule_id="dev-disp", source_id="src-1", window_key="2026-12-16",
+        raw_content=json.dumps(dict(pkt, task_id="disp-02")), now_epoch=now_ep,
+    )
+    agent_guard.approve_scheduled_packet(
+        tmp_path, schedule_id="dev-disp", window_key="2026-12-16",
+        repo_alias="agy-gemini-bridge", base_sha="5573f61", worker="omlx", now_epoch=now_ep,
+    )
+    bad_omlx = agent_guard.dispatch_approved_packet(
+        tmp_path, schedule_id="dev-disp", window_key="2026-12-16", dry_run=True, now_epoch=now_ep,
+    )
+    assert bad_omlx["ok"] is False and "--allow" in bad_omlx["error"]
