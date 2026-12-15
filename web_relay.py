@@ -1931,19 +1931,19 @@ class _PlaywrightTransport(_BaseTransport):
                 break
         return (inp if isinstance(inp, dict) else {"found": False, "count": 0}), mc, False
     def _install_agy_dom_chunked(self, dom_js_src: Optional[str] = None, *, chunk_chars: int = HARNESS_DOM_CHUNK_CHARS) -> bool:
-        if self.eval_js("Boolean(window.__agyDom && window.__agyDom.__v === 2)"):
+        if self.eval_js("Boolean(window.__agyDom && window.__agyDom.__v === 3)"):
             return True
         src = (dom_js_src if dom_js_src is not None else gemini_dom_js.AGY_DOM_JS).strip()
         if not src:
             return False
         if len(json.dumps(src)) <= 24576:
-            return bool(self.eval_js("({ s }) => (window.__agyDom && window.__agyDom.__v === 2) ? true : Boolean(eval('(' + s + ')')(null))", {"s": src}))
+            return bool(self.eval_js("({ s }) => (window.__agyDom && window.__agyDom.__v === 3) ? true : Boolean(eval('(' + s + ')')(null))", {"s": src}))
         chunks = _split_safe_eval_chunks(src, max_json_bytes=min(HARNESS_DOM_CHUNK_CHARS, max(256, int(chunk_chars))))
         try:
             self.eval_js("window.__agyDomChunks = []")
             for ch in chunks:
                 self.eval_js("(c) => { (window.__agyDomChunks = window.__agyDomChunks || []).push(c); return window.__agyDomChunks.length; }", ch)
-            return bool(self.eval_js("(() => { if (window.__agyDom && window.__agyDom.__v === 2) return true; const src = (window.__agyDomChunks || []).join(''); delete window.__agyDomChunks; return src ? Boolean(eval('(' + src + ')')(null)) : false; })()"))
+            return bool(self.eval_js("(() => { if (window.__agyDom && window.__agyDom.__v === 3) return true; const src = (window.__agyDomChunks || []).join(''); delete window.__agyDomChunks; return src ? Boolean(eval('(' + src + ')')(null)) : false; })()"))
         finally:
             with contextlib.suppress(Exception):
                 self.eval_js("delete window.__agyDomChunks")
@@ -2084,19 +2084,19 @@ class _HarnessTransport(_BaseTransport):
                 return res
         return super().eval_dropzone(method, arg)
     def _install_agy_dom_chunked(self, dom_js_src: Optional[str] = None, *, chunk_chars: int = HARNESS_DOM_CHUNK_CHARS) -> bool:
-        if self.eval_js("Boolean(window.__agyDom && window.__agyDom.__v === 2)"):
+        if self.eval_js("Boolean(window.__agyDom && window.__agyDom.__v === 3)"):
             return True
         src = (dom_js_src if dom_js_src is not None else gemini_dom_js.AGY_DOM_JS).strip()
         if not src:
             return False
         if len(json.dumps(src)) <= 24576:
-            return bool(self.eval_js("({ s }) => (window.__agyDom && window.__agyDom.__v === 2) ? true : Boolean(eval('(' + s + ')')(null))", {"s": src}))
+            return bool(self.eval_js("({ s }) => (window.__agyDom && window.__agyDom.__v === 3) ? true : Boolean(eval('(' + s + ')')(null))", {"s": src}))
         chunks = _split_safe_eval_chunks(src, max_json_bytes=min(HARNESS_DOM_CHUNK_CHARS, max(256, int(chunk_chars))))
         try:
             self.eval_js("window.__agyDomChunks = []")
             for ch in chunks:
                 self.eval_js("(c) => { (window.__agyDomChunks = window.__agyDomChunks || []).push(c); return window.__agyDomChunks.length; }", ch)
-            return bool(self.eval_js("(() => { if (window.__agyDom && window.__agyDom.__v === 2) return true; const src = (window.__agyDomChunks || []).join(''); delete window.__agyDomChunks; return src ? Boolean(eval('(' + src + ')')(null)) : false; })()"))
+            return bool(self.eval_js("(() => { if (window.__agyDom && window.__agyDom.__v === 3) return true; const src = (window.__agyDomChunks || []).join(''); delete window.__agyDomChunks; return src ? Boolean(eval('(' + src + ')')(null)) : false; })()"))
         finally:
             with contextlib.suppress(Exception):
                 self.eval_js("delete window.__agyDomChunks")
@@ -2448,7 +2448,7 @@ class GeminiRelayDriver:
         _sg_t0 = time.monotonic()
         surf_snap = None
         try:
-            surf_snap = self.t.eval_js("window.__agyDom && window.__agyDom.__v === 2 && window.__agyDom.probeSurfaceGuard ? window.__agyDom.probeSurfaceGuard() : null")
+            surf_snap = self.t.eval_js("window.__agyDom && window.__agyDom.__v === 3 && window.__agyDom.probeSurfaceGuard ? window.__agyDom.probeSurfaceGuard() : null")
             if not isinstance(surf_snap, dict):
                 if hasattr(self.t, "_install_agy_dom_chunked"):
                     self.t._install_agy_dom_chunked(gemini_dom_js.AGY_DOM_JS.strip())
@@ -4116,7 +4116,7 @@ def is_ego_browser_available() -> bool:
     return _resolve_ego_browser_bin() is not None
 
 _EGO_GEMINI_CORE_JS = r"""
-async function ensureAgyDom(page) { return await page.evaluate(({ s }) => (window.__agyDom && window.__agyDom.__v === 2) ? true : Boolean(eval("(" + s + ")")(null)), { s: AGY_DOM_JS_SRC }).catch(() => false); }
+async function ensureAgyDom(page) { return await page.evaluate(({ s }) => (window.__agyDom && window.__agyDom.__v === 3) ? true : Boolean(eval("(" + s + ")")(null)), { s: AGY_DOM_JS_SRC }).catch(() => false); }
 async function checkAuth(page) { return await page.evaluate(() => (window.__agyDom && window.__agyDom.checkAuth) ? window.__agyDom.checkAuth() : ((u) => (u.includes("accounts.google.com") || u.includes("/servicelogin") || u.includes("/signin") || u.includes("sorry/index")) ? "redirect:" + location.href : (document.querySelector('input[type="password"], iframe[src*="recaptcha"], iframe[src*="turnstile"], .g-recaptcha, #captcha-form') ? "auth_gate:" + location.href : ""))((location.href || "").toLowerCase())); }
 async function waitOverlayChange(page, wantOpen, maxMs = 1500) { await page.waitForFunction(({ open }) => open ? Boolean(document.querySelector('.cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')) : !document.querySelector(".cdk-overlay-pane"), { open: Boolean(wantOpen) }, { timeout: maxMs, polling: 50 }).catch(() => {}); }
 async function waitWindowSlice(page, stateKey, maxSliceMs, timeoutRes) { return await page.evaluate(({ k, ms, tRes }) => new Promise((resolve) => { const s = window[k]; if (!s) return resolve(tRes); if (s.result) return resolve(s.result); const done = (p) => { clearTimeout(t); resolve(p); }, t = setTimeout(() => { if (s.notify === done) s.notify = null; const p = s.lastProbe || s.lastSt || {}; resolve({ pending: true, state: s.lastSt || p, probe: p, stopActive: Boolean(p.stopActive), hasSpinner: Boolean(p.hasSpinner), lastGrowthAt: s.lastGrowthAt || 0, graceEntered: Boolean(s.graceEntered), graceStopGoneAt: s.graceStopGoneAt || 0 }); }, ms); s.notify = done; }), { k: stateKey, ms: maxSliceMs, tRes: timeoutRes }); }

@@ -425,13 +425,13 @@ _AGY_DOM_EXTRAS_JS = r"""
     const taskOn = _isToggleActive(taskBtn);
     const ed = findActiveEditor();
     const composerDisabled = !ed || Boolean(ed.disabled || ed.getAttribute("aria-disabled") === "true" || ed.getAttribute("contenteditable") === "false");
+    const root = resolveComposerRoot();
     const ctaScope = (root && root.parentElement) || document.querySelector("main") || document.body;
-    const visBtns = Array.from(ctaScope.querySelectorAll("button")).filter((el) => isVisibleElement(el));
+    const visBtns = ctaScope ? Array.from(ctaScope.querySelectorAll("button")).filter((el) => isVisibleElement(el)) : [];
     const hasUpgradeCta = visBtns.some((el) => /^(?:upgrade)$/i.test((el.innerText || "").trim()));
     const hasUsageCta = visBtns.some((el) => /^(?:see usage|view usage)$/i.test((el.innerText || "").trim()));
     let limitBannerText = "";
     const limRe = /(?:limit\s+reached|usage\s+limit|tasks?\s+will\s+be\s+available\s+again|reached\s+your\s+current\s+(?:usage\s+)?limit|upgrade\s+for\s+higher\s+limits)/i;
-    const root = resolveComposerRoot();
     const candNodes = [];
     if (root && root.parentElement) candNodes.push(root.parentElement);
     document.querySelectorAll('[role="alert"], [role="status"], [role="dialog"], mat-dialog-container').forEach((n) => candNodes.push(n));
@@ -549,9 +549,9 @@ _AGY_DOM_EXTRAS_JS = r"""
 """
 
 AGY_DOM_JS = (
-    "(arg) => {\n  if (window.__agyDom && window.__agyDom.__v === 2) return window.__agyDom;\n"
+    "(arg) => {\n  if (window.__agyDom && window.__agyDom.__v === 3) return window.__agyDom;\n"
     + _SHARED_STOP_CORE_JS + _SEND_EXTRAS_JS + _TURN_HELPERS_JS + _AGY_DOM_EXTRAS_JS
-    + "\n  const api = { __v: 2, checkAuth, isReady, probeSurfaceGuard, clickChatSurface, readPill, openModeMenu, pollOverlay, clickModelCandidate, enableToolMode, openUploadMenu, scoreInputs, probeUpload, dropzoneUpload, pasteText, send, stop, tagBaselineTurns, findActiveTurn, extractMarkdown, collectAssets, settleCheck, findActiveEditor, resolveComposerRoot, findSendButton, findStopButton, clickSendButton, clickStopButton, isStopActive, canDispatchEnter, isButtonEnabled, isExplicitlyHidden };\n"
+    + "\n  const api = { __v: 3, checkAuth, isReady, probeSurfaceGuard, clickChatSurface, readPill, openModeMenu, pollOverlay, clickModelCandidate, enableToolMode, openUploadMenu, scoreInputs, probeUpload, dropzoneUpload, pasteText, send, stop, tagBaselineTurns, findActiveTurn, extractMarkdown, collectAssets, settleCheck, findActiveEditor, resolveComposerRoot, findSendButton, findStopButton, clickSendButton, clickStopButton, isStopActive, canDispatchEnter, isButtonEnabled, isExplicitlyHidden };\n"
     + "  return (window.__agyDom = api);\n}"
 )
 
