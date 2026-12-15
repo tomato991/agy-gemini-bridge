@@ -677,3 +677,45 @@ def test_scorecard_hard_caps_safety_breach_contamination_and_exposed_mcp(
     )
     assert contam["pillars"]["A2_punctuality_purity"]["contaminated_results"] == 1
     assert contam["hard_cap_triggered"] is True and contam["final_score"] <= 40
+
+
+def test_surface_event_nonfinite_overhead_rotation_and_cli_error_exit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import math as _math
+
+    # Non-finite overhead values are ignored and unknown initial_surface does not inflate mismatch_total
+    ev_nan = agent_guard.record_surface_guard_event(tmp_path, guard_overhead_ms=_math.nan)
+    ev_inf = agent_guard.record_surface_guard_event(tmp_path, guard_overhead_ms=_math.inf)
+    ev_ok = agent_guard.record_surface_guard_event(tmp_path, initial_surface="chat", active_surface="chat", guard_overhead_ms=42.0)
+    assert ev_nan["guard_overhead_ms"] is None
+    assert ev_inf["guard_overhead_ms"] is None
+    assert ev_ok["guard_overhead_ms"] == 42.0
+
+    sc = agent_guard.compute_agent_scorecard(tmp_path, days=7, repo_root=REPO_ROOT, guard_cfg={})
+    assert sc["pillars"]["A1_surface_safety"]["mismatch_total"] == 0
+    assert sc["pillars"]["A4_regression_compliance"]["overhead_samples"] == 1
+    assert sc["pillars"]["A4_regression_compliance"]["p95_overhead_ms"] == 42.0
+
+    # Log rotation caps file size cleanly
+    with mock.patch.object(agent_guard, "MAX_SURFACE_EVENTS_BYTES", 256):
+        for i in range(10):
+            agent_guard.record_surface_guard_event(tmp_path, guard_overhead_ms=float(10 + i))
+    lines = (tmp_path / "05_SCHEDULED" / "surface_events.jsonl").read_text(encoding="utf-8").splitlines()
+    assert 1 <= len(lines) < 13
+
+    # CLI missing file / bad ID exits cleanly with code 2 and valid JSON
+    rc_miss = fast_cli.main([
+        "--bridge-root", str(tmp_path), "scheduled", "import",
+        "--schedule-id", "daily", "--source-id", "src", "--window", "2026-12-14",
+        "--file", str(tmp_path / "does_not_exist.md"), "--json",
+    ])
+    assert rc_miss == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    rc_bad_id = fast_cli.main([
+        "--bridge-root", str(tmp_path), "scheduled", "record-skip",
+        "--schedule-id", "../bad", "--window", "2026-12-14", "--json",
+    ])
+    assert rc_bad_id == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False

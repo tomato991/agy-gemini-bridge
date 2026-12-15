@@ -323,14 +323,16 @@ def _scheduled_state_lock(paths: Dict[str, Path]) -> Iterator[None]:
     """Serialize 05_SCHEDULED read-modify-write state updates across threads and processes."""
     paths["base"].mkdir(parents=True, exist_ok=True)
     lock_path = paths["lock"]
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
     with _STATE_THREAD_LOCK:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(str(lock_path), open_flags, 0o600)
         try:
             flock_exclusive(fd, nonblocking=False)
             try:
                 yield
             finally:
-                flock_unlock(fd)
+                with contextlib.suppress(OSError):
+                    flock_unlock(fd)
         finally:
             with contextlib.suppress(OSError):
                 os.close(fd)
@@ -876,7 +878,11 @@ def verify_pinned_web_skills(repo_root: Path) -> Dict[str, Any]:
         if not tpath.is_file():
             failures.append(f"pinned_web_skills: {rel_m} missing template file {tfile}")
             continue
-        ttext = tpath.read_text(encoding="utf-8")
+        try:
+            ttext = tpath.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            failures.append(f"pinned_web_skills: {rel_m} unreadable template {tfile}: {exc}")
+            continue
         actual_sha = _sha256_text(ttext)
         expected_sha = str(data.get("template_sha256") or "").strip().lower()
         if actual_sha != expected_sha:
@@ -1018,6 +1024,11 @@ def record_surface_guard_event(
     root = _resolve_default_bridge_root(str(bridge_root) if bridge_root is not None else None)
     paths = _scheduled_paths(root)
     v = verdict if isinstance(verdict, dict) else {}
+    ov_val: Optional[float] = None
+    if guard_overhead_ms is not None and not isinstance(guard_overhead_ms, bool):
+        cand = float(guard_overhead_ms)
+        if math.isfinite(cand) and cand >= 0.0:
+            ov_val = round(cand, 2)
     event: Dict[str, Any] = {
         "ts": str(timestamp or _utc_now_iso()),
         "requested_surface": str(requested_surface or DEFAULT_SURFACE).strip().lower(),
@@ -1027,7 +1038,7 @@ def record_surface_guard_event(
         "action": str(v.get("action") or "proceed"),
         "error_code": str(v.get("error_code") or ""),
         "recovered": bool(recovered),
-        "guard_overhead_ms": round(float(guard_overhead_ms), 2) if guard_overhead_ms is not None else None,
+        "guard_overhead_ms": ov_val,
         "channel": str(channel or "web"),
         "silent_fallback": bool(silent_fallback),
         "duplicate_send": bool(duplicate_send),
@@ -1077,7 +1088,7 @@ def compute_agent_scorecard(
         ep = _parse_iso_epoch(str(ts_str))
         if ep is None:
             return cutoff_ts is None, None
-        if cutoff_ts is not None and ep < cutoff_ts:
+        if cutoff_ts is not None and (ep < cutoff_ts or ep > now_ts + 300.0):
             return False, None
         day_str = time.strftime("%Y-%m-%d", time.gmtime(ep))
         return True, day_str
@@ -1095,7 +1106,7 @@ def compute_agent_scorecard(
         if day_s:
             event_days.add(day_s)
         ov = ev.get("guard_overhead_ms")
-        if isinstance(ov, (int, float)) and not isinstance(ov, bool) and ov >= 0:
+        if isinstance(ov, (int, float)) and not isinstance(ov, bool) and math.isfinite(float(ov)) and ov >= 0:
             overhead_ms.append(float(ov))
 
     total_preflights = len(events)
@@ -1107,7 +1118,7 @@ def compute_agent_scorecard(
     for ev in events:
         req = str(ev.get("requested_surface") or DEFAULT_SURFACE).lower()
         init_s = str(ev.get("initial_surface") or "unknown").lower()
-        is_mismatch = not (req == "chat" and init_s in ("chat", "none")) and init_s != req
+        is_mismatch = init_s != "unknown" and not (req == "chat" and init_s in ("chat", "none")) and init_s != req
         if is_mismatch:
             mismatch_total += 1
             if bool(ev.get("recovered")) or (not bool(ev.get("ok"))):
@@ -1483,73 +1494,77 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     root = _resolve_default_bridge_root(args.bridge_root)
 
-    if args.action == "init":
-        res = init_scheduled_bus(root, force=bool(args.force))
-        print(json.dumps(res, indent=2))
-        return 0
-    if args.action == "allow":
-        res = register_schedule_allowlist(
-            root,
-            args.schedule_id,
-            allowed_source_ids=args.source_id,
-            cadence_hours=args.cadence_hours,
-            grace_minutes=args.grace_minutes,
-            max_bytes=args.max_bytes,
-            max_age_hours=args.max_age_hours,
-            expected_skill_version=args.skill_version,
-        )
-        print(json.dumps(res, indent=2))
-        return 0
-    if args.action == "import":
-        raw = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
-        res = ingest_scheduled_result(
-            root,
-            schedule_id=args.schedule_id,
-            source_id=args.source_id,
-            window_key=args.window,
-            content=raw,
-            schema_version=args.schema_version,
-            produced_at=args.produced_at,
-            skill_version=args.skill_version,
-        )
-        print(json.dumps(res, indent=2))
-        return 0 if res.get("ok") else 2
-    if args.action == "record-skip":
-        res = record_scheduled_skip(
-            root,
-            schedule_id=args.schedule_id,
-            window_key=args.window,
-            reason=args.reason,
-            detail=args.detail,
-        )
-        print(json.dumps(res, indent=2))
-        return 0
-    if args.action == "digest":
-        res = build_scheduled_digest(root, max_items=args.max_items)
-        print(json.dumps(res, indent=2) if args.json else res["markdown"])
-        return 0
-    if args.action == "rate":
-        res = rate_scheduled_window(
-            root,
-            schedule_id=args.schedule_id,
-            window_key=args.window,
-            verdict=args.verdict,
-            note=args.note,
-        )
-        print(json.dumps(res, indent=2))
-        return 0 if res.get("ok") else 2
-    if args.action == "scorecard":
-        res = compute_agent_scorecard(
-            root,
-            days=args.days,
-            min_days=args.min_days,
-            min_windows=args.min_windows,
-            repo_root=Path(args.repo_root).expanduser().resolve() if args.repo_root else None,
-            main_p1_p4_delta=args.main_p1_p4_delta,
-            main_cache_hit_pct=args.main_cache_hit_pct,
-        )
-        print(json.dumps(res, indent=2) if args.json else res["markdown"])
-        return 0 if res.get("status") != "FAIL_HARD_CAP" else 2
+    try:
+        if args.action == "init":
+            res = init_scheduled_bus(root, force=bool(args.force))
+            print(json.dumps(res, indent=2))
+            return 0
+        if args.action == "allow":
+            res = register_schedule_allowlist(
+                root,
+                args.schedule_id,
+                allowed_source_ids=args.source_id,
+                cadence_hours=args.cadence_hours,
+                grace_minutes=args.grace_minutes,
+                max_bytes=args.max_bytes,
+                max_age_hours=args.max_age_hours,
+                expected_skill_version=args.skill_version,
+            )
+            print(json.dumps(res, indent=2))
+            return 0
+        if args.action == "import":
+            raw = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
+            res = ingest_scheduled_result(
+                root,
+                schedule_id=args.schedule_id,
+                source_id=args.source_id,
+                window_key=args.window,
+                content=raw,
+                schema_version=args.schema_version,
+                produced_at=args.produced_at,
+                skill_version=args.skill_version,
+            )
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 2
+        if args.action == "record-skip":
+            res = record_scheduled_skip(
+                root,
+                schedule_id=args.schedule_id,
+                window_key=args.window,
+                reason=args.reason,
+                detail=args.detail,
+            )
+            print(json.dumps(res, indent=2))
+            return 0
+        if args.action == "digest":
+            res = build_scheduled_digest(root, max_items=args.max_items)
+            print(json.dumps(res, indent=2) if args.json else res["markdown"])
+            return 0
+        if args.action == "rate":
+            res = rate_scheduled_window(
+                root,
+                schedule_id=args.schedule_id,
+                window_key=args.window,
+                verdict=args.verdict,
+                note=args.note,
+            )
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 2
+        if args.action == "scorecard":
+            res = compute_agent_scorecard(
+                root,
+                days=args.days,
+                min_days=args.min_days,
+                min_windows=args.min_windows,
+                repo_root=Path(args.repo_root).expanduser().resolve() if args.repo_root else None,
+                main_p1_p4_delta=args.main_p1_p4_delta,
+                main_cache_hit_pct=args.main_cache_hit_pct,
+            )
+            print(json.dumps(res, indent=2) if args.json else res["markdown"])
+            return 0 if res.get("status") != "FAIL_HARD_CAP" else 2
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        return 2
     return 2
 
 
