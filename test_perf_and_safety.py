@@ -381,5 +381,228 @@ class BrainHandoffTests(unittest.TestCase):
                 brain_handoff.build_brain_handoff("../../etc")
 
 
+class WarmPoolMultiTabTests(unittest.TestCase):
+    def test_pool_size_resolution_precedence_and_guard_config(self) -> None:
+        import _bridge_util
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "guard.json"
+            cfg_path.write_text(json.dumps({"relay_pool_size": 3}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AGY_BRIDGE_RELAY_POOL_SIZE", None)
+                cfg = _bridge_util.load_guard_config_normalized(cfg_path, env={})
+                self.assertEqual(cfg["relay_pool_size"], 3)
+                with mock.patch.object(_bridge_util, "load_guard_config_file", return_value={"relay_pool_size": 3}):
+                    self.assertEqual(relay_daemon._resolve_pool_size(), 3)
+                    self.assertEqual(relay_daemon._resolve_pool_size(4), 4)
+                with mock.patch.object(_bridge_util, "load_guard_config_file", return_value={}):
+                    self.assertEqual(relay_daemon._resolve_pool_size(), 2)
+                with mock.patch.dict(os.environ, {"AGY_BRIDGE_RELAY_POOL_SIZE": "5"}):
+                    with mock.patch.object(_bridge_util, "load_guard_config_file", return_value={"relay_pool_size": 3}):
+                        self.assertEqual(relay_daemon._resolve_pool_size(), 5)
+                        self.assertEqual(relay_daemon._resolve_pool_size(2), 2)
+            with self.assertRaises(relay_daemon.RelayDaemonError):
+                relay_daemon._resolve_pool_size(0)
+            with self.assertRaises(relay_daemon.RelayDaemonError):
+                relay_daemon._resolve_pool_size(9)
+
+    def test_two_slot_concurrent_acquire_avoids_pool_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sock = Path(tmp) / "relay.sock"
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AGY_BRIDGE_RELAY_POOL_SIZE", None)
+                daemon = relay_daemon.WarmPoolDaemon(sock_path=sock, pool_size=2, prewarm_on_start=False)
+            daemon._tabs["p1"].warm = True
+            daemon._tabs["p1"].healthy = True
+            daemon._tabs["p2"].warm = False
+            daemon._tabs["p2"].healthy = True
+
+            s1 = daemon._acquire_tab(preferred_tab=None, model="4 Hydrogen", thinking="High", gemini_url=web_relay.DEFAULT_GEMINI_URL, task_id="t1", wait_timeout=1.0)
+            s2 = daemon._acquire_tab(preferred_tab=None, model="4 Hydrogen", thinking="High", gemini_url=web_relay.DEFAULT_GEMINI_URL, task_id="t2", wait_timeout=1.0)
+            self.assertEqual(s1.tab_id, "p1")
+            self.assertEqual(s2.tab_id, "p2")
+            self.assertTrue(s1.busy and s2.busy)
+            with self.assertRaises(relay_daemon.RelayDaemonError) as ctx:
+                daemon._acquire_tab(preferred_tab=None, model="4 Hydrogen", thinking="High", gemini_url=web_relay.DEFAULT_GEMINI_URL, task_id="t3", wait_timeout=0.05)
+            self.assertEqual(ctx.exception.error_code, "POOL_BUSY")
+            daemon._release_tab(s1)
+            s3 = daemon._acquire_tab(preferred_tab=None, model="4 Hydrogen", thinking="High", gemini_url=web_relay.DEFAULT_GEMINI_URL, task_id="t3", wait_timeout=1.0)
+            self.assertEqual(s3.tab_id, "p1")
+            daemon._release_tab(s2)
+            daemon._release_tab(s3)
+
+    def test_worker_script_creates_extra_tabs_via_new_page_in_node(self) -> None:
+        import shutil
+        import socket
+
+        node_bin = shutil.which("node")
+        if not node_bin or sys.platform == "win32" or not hasattr(socket, "AF_UNIX"):
+            self.skipTest("Node.js + AF_UNIX required")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wsock = Path(tmp) / "w.sock"
+            script = relay_daemon._build_warm_pool_worker_script(
+                worker_sock_path=str(wsock),
+                task_space_name="test-warm-pool",
+                pool_size=2,
+                default_gemini_url=web_relay.DEFAULT_GEMINI_URL,
+                prewarm_on_start=False,
+            )
+            self.assertIn("task.newPage", script)
+            self.assertIn("task.pages", script)
+
+            preamble = """
+const _mockPages = new Map();
+function _makePage(label) {
+  return {
+    label,
+    async url() { return "https://gemini.google.com/app"; },
+    async goto() {},
+    async evaluate() { return null; },
+  };
+}
+_mockPages.set("p1", _makePage("p1"));
+let _newPageCalls = 0;
+globalThis.taskSpace = async (_name) => ({
+  async pages() { return Array.from(_mockPages.values()); },
+  page(label) {
+    if (!_mockPages.has(label)) throw new Error("missing page: " + label);
+    return _mockPages.get(label);
+  },
+  async newPage() {
+    _newPageCalls += 1;
+    const lbl = "p" + String(_mockPages.size + 1);
+    const pg = _makePage(lbl);
+    _mockPages.set(lbl, pg);
+    return pg;
+  },
+  async finish(opts) {
+    process.stderr.write("FINISH:" + JSON.stringify({ newPageCalls: _newPageCalls, keep: opts && opts.keep }) + "\\n");
+  },
+});
+"""
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(wsock))
+            srv.listen(1)
+            srv.settimeout(10.0)
+            proc = subprocess.Popen(
+                [node_bin, "--input-type=module"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(preamble + "\n" + script)
+                proc.stdin.close()
+                proc.stdin = None
+                conn, _ = srv.accept()
+                conn.settimeout(10.0)
+                with conn:
+                    with conn.makefile("r", encoding="utf-8") as rfile:
+                        ready = json.loads(rfile.readline())
+                        self.assertEqual(ready.get("event"), "ready")
+                        tabs = ready.get("tabs") or {}
+                        self.assertEqual(sorted(tabs.keys()), ["p1", "p2"])
+                        self.assertEqual(tabs["p1"].get("page_label"), "p1")
+                        self.assertEqual(tabs["p2"].get("page_label"), "p2")
+                        conn.sendall((json.dumps({"req_id": "s1", "op": "shutdown", "params": {"keep_tabs": True}}) + "\n").encode("utf-8"))
+                        shut = json.loads(rfile.readline())
+                        self.assertTrue(shut.get("ok"))
+                        self.assertEqual(shut.get("keep"), ["p1", "p2"])
+                proc.wait(timeout=10.0)
+                err_out = proc.stderr.read() if proc.stderr is not None else ""
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                self.assertEqual(proc.returncode, 0, msg=err_out)
+                self.assertIn('"newPageCalls":1', err_out)
+                self.assertIn('"keep":["p1","p2"]', err_out)
+            finally:
+                srv.close()
+                if proc.poll() is None:
+                    proc.kill()
+
+    def test_worker_adopts_unclaimed_non_p2_page_and_dynamic_acquire_timeout(self) -> None:
+        import shutil
+        import socket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sock = Path(tmp) / "relay.sock"
+            daemon = relay_daemon.WarmPoolDaemon(sock_path=sock, pool_size=2, prewarm_on_start=False)
+            seen_waits = []
+
+            def fake_acquire(*, preferred_tab, model, thinking, gemini_url, task_id, wait_timeout=30.0):
+                seen_waits.append(wait_timeout)
+                raise relay_daemon.RelayDaemonError("stop", error_code="POOL_BUSY")
+
+            with mock.patch.object(daemon, "_ensure_worker_alive"), mock.patch.object(daemon, "_acquire_tab", side_effect=fake_acquire):
+                for params, expected in (({"timeout": 120}, 60.0), ({"timeout": 360}, 90.0), ({"timeout": 600}, 90.0), ({"timeout": 240, "acquire_timeout": 12}, 12.0)):
+                    with self.assertRaises(relay_daemon.RelayDaemonError):
+                        daemon.handle_relay({"task_id": "t_wait", **params})
+                    self.assertEqual(seen_waits[-1], expected)
+
+            node_bin = shutil.which("node")
+            if not node_bin or sys.platform == "win32" or not hasattr(socket, "AF_UNIX"):
+                return
+            wsock = Path(tmp) / "w2.sock"
+            script = relay_daemon._build_warm_pool_worker_script(
+                worker_sock_path=str(wsock),
+                task_space_name="test-warm-adopt",
+                pool_size=2,
+                default_gemini_url=web_relay.DEFAULT_GEMINI_URL,
+                prewarm_on_start=False,
+            )
+            preamble = """
+const _mockPages = new Map();
+function _makePage(label) {
+  return { label, async url() { return "https://gemini.google.com/app"; }, async goto() {}, async evaluate() { return null; } };
+}
+_mockPages.set("p1", _makePage("p1"));
+_mockPages.set("tab-auto-2", _makePage("tab-auto-2"));
+let _newPageCalls = 0;
+globalThis.taskSpace = async (_name) => ({
+  async pages() { return Array.from(_mockPages.values()); },
+  page(label) { return _mockPages.get(label); },
+  async newPage() { _newPageCalls += 1; return _makePage("p_extra"); },
+  async finish(opts) { process.stderr.write("FINISH:" + JSON.stringify({ newPageCalls: _newPageCalls, keep: opts && opts.keep }) + "\\n"); },
+});
+"""
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(wsock))
+            srv.listen(1)
+            srv.settimeout(10.0)
+            proc = subprocess.Popen([node_bin, "--input-type=module"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(preamble + "\n" + script)
+                proc.stdin.close()
+                proc.stdin = None
+                conn, _ = srv.accept()
+                conn.settimeout(10.0)
+                with conn:
+                    with conn.makefile("r", encoding="utf-8") as rfile:
+                        ready = json.loads(rfile.readline())
+                        self.assertEqual((ready.get("tabs") or {})["p2"].get("page_label"), "tab-auto-2")
+                        conn.sendall((json.dumps({"req_id": "s2", "op": "shutdown", "params": {"keep_tabs": True}}) + "\n").encode("utf-8"))
+                        shut = json.loads(rfile.readline())
+                        self.assertEqual(shut.get("keep"), ["p1", "tab-auto-2"])
+                proc.wait(timeout=10.0)
+                err_out = proc.stderr.read() if proc.stderr is not None else ""
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                self.assertEqual(proc.returncode, 0, msg=err_out)
+                self.assertIn('"newPageCalls":0', err_out)
+                self.assertIn('"keep":["p1","tab-auto-2"]', err_out)
+            finally:
+                srv.close()
+                if proc.poll() is None:
+                    proc.kill()
+
+
 if __name__ == "__main__":
     unittest.main()

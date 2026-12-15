@@ -26,7 +26,7 @@ DAEMON_VERSION = "3.2.0"
 TASK_SPACE_NAME = "agy-bridge-warm-pool"
 DEFAULT_RUNTIME_DIR = Path("~/.local/share/agy-gemini-bridge")
 DEFAULT_RELAY_SOCK = DEFAULT_RUNTIME_DIR / "relay.sock"
-DEFAULT_POOL_SIZE, MIN_POOL_SIZE, MAX_POOL_SIZE = 1, 1, 8
+DEFAULT_POOL_SIZE, MIN_POOL_SIZE, MAX_POOL_SIZE = 2, 1, 8
 DEFAULT_IDLE_TTL_SECONDS, MIN_IDLE_TTL_SECONDS, MAX_IDLE_TTL_SECONDS = 1800.0, 0.0, 86400.0
 DEFAULT_START_TIMEOUT_SECONDS, DEFAULT_IPC_TIMEOUT_SECONDS = 35.0, 10.0
 STREAM_READER_LIMIT_BYTES = web_relay.STREAM_READER_LIMIT_BYTES
@@ -87,7 +87,14 @@ def _resolve_bounded_num(val: Optional[float], env_var: str, default: float, min
         raise RelayDaemonError(f"Invalid {label} {out}: must be within [{min_v}, {max_v}]")
     return out
 
-def _resolve_pool_size(pool_size: Optional[int] = None) -> int: return int(_resolve_bounded_num(pool_size, "AGY_BRIDGE_RELAY_POOL_SIZE", DEFAULT_POOL_SIZE, MIN_POOL_SIZE, MAX_POOL_SIZE, int, "pool_size"))
+def _resolve_pool_size(pool_size: Optional[int] = None) -> int:
+    default_size = DEFAULT_POOL_SIZE
+    if pool_size is None and not os.environ.get("AGY_BRIDGE_RELAY_POOL_SIZE", "").strip():
+        with contextlib.suppress(Exception):
+            cfg_raw = _bridge_util.load_guard_config_file()
+            if (cfg_val := _bridge_util._clamp(cfg_raw.get("relay_pool_size"), int, MIN_POOL_SIZE, MAX_POOL_SIZE)) is not None:
+                default_size = cfg_val
+    return int(_resolve_bounded_num(pool_size, "AGY_BRIDGE_RELAY_POOL_SIZE", default_size, MIN_POOL_SIZE, MAX_POOL_SIZE, int, "pool_size"))
 def _resolve_idle_ttl(idle_ttl_s: Optional[float] = None) -> float: return float(_resolve_bounded_num(idle_ttl_s, "AGY_BRIDGE_RELAY_IDLE_TTL", DEFAULT_IDLE_TTL_SECONDS, MIN_IDLE_TTL_SECONDS, MAX_IDLE_TTL_SECONDS, float, "idle_ttl_s"))
 
 def _make_worker_socket_path(public_sock: Path) -> Path:
@@ -222,10 +229,14 @@ function failTab(tabId, tabState, code, msg, extra = {}) { const inv = extra.inv
 async function extractMd(page, minIdx) { return await page.evaluate(({ fnSrc, selectors, minIdx: m }) => (eval("(" + fnSrc + ")")({ selectors, minIndex: m }) || "").trim(), { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx }); }
 function timeoutHintMsg(prefix, taskId, retryTimeoutS, chatUrl, extra) { return prefix + " (" + taskId + "). Retry with --timeout " + retryTimeoutS + "; chat_url=" + (chatUrl || "<unavailable>") + ". " + extra + " `agy-bridge pull-doc --task-id " + taskId + " --latest --collect` or " + (extra.includes("If Web") ? "Copy + " : "") + "`agy-bridge submit --task-id " + taskId + " --clipboard && agy-bridge collect --task-id " + taskId + "`."; }
 async function handleRelay(params) {
-  const started = Date.now(), tabId = String(params.tab_id || "p1"), taskId = String(params.task_id || ""), taskText = String(params.task_text || ""), targetUrl = String(params.gemini_url || DEFAULT_GEMINI_URL), candidates = Array.isArray(params.candidates) && params.candidates.length ? params.candidates : ["4 Neon", "4 Hydrogen"], thinking = String(params.thinking || "XHigh"), timeoutS = Math.max(15, Number(params.timeout) || 240), retryTimeoutS = timeoutS < 300 ? 300 : (timeoutS < 900 ? Math.min(900, Math.ceil((timeoutS + 120) / 60) * 60) : timeoutS), uploadTimeoutS = Math.max(5, Number(params.upload_timeout) || 30), uploadStallFastFailS = Math.max(0.5, Number(params.upload_stall_fast_fail_s) || 12), debugUpload = Boolean(params.debug_upload), toolMode = String(params.tool_mode || ""), attachments = Array.isArray(params.attachments) ? params.attachments : [], assetsOutDir = String(params.assets_out_dir || ""), page = pages.get(tabId);
+  const started = Date.now(), tabId = String(params.tab_id || "p1"), taskId = String(params.task_id || ""), taskText = String(params.task_text || ""), targetUrl = String(params.gemini_url || DEFAULT_GEMINI_URL), candidates = Array.isArray(params.candidates) && params.candidates.length ? params.candidates : ["4 Neon", "4 Hydrogen"], thinking = String(params.thinking || "XHigh"), timeoutS = Math.max(15, Number(params.timeout) || 240), retryTimeoutS = timeoutS < 300 ? 300 : (timeoutS < 900 ? Math.min(900, Math.ceil((timeoutS + 120) / 60) * 60) : timeoutS), uploadTimeoutS = Math.max(5, Number(params.upload_timeout) || 30), uploadStallFastFailS = Math.max(0.5, Number(params.upload_stall_fast_fail_s) || 12), debugUpload = Boolean(params.debug_upload), toolMode = String(params.tool_mode || ""), attachments = Array.isArray(params.attachments) ? params.attachments : [], assetsOutDir = String(params.assets_out_dir || "");
+  const tabState = tabStates.get(tabId) || initTabState(tabId);
+  let page = pages.get(tabId);
+  if (!page && task && typeof task.newPage === "function") {
+    try { page = await task.newPage(); pages.set(tabId, page); if (page && page.label) tabState.page_label = String(page.label); } catch (_eNew) {}
+  }
   if (!page) return failTab(tabId, null, "TAB_NOT_FOUND", "Warm pool tab not initialized: " + tabId, { invalidate: false });
   page.__agyLastSurfaceGuard = null;
-  const tabState = tabStates.get(tabId) || initTabState(tabId);
   try {
     const tNewChatStart = Date.now(), resetInfo = await resetTabForNewChat(page, tabState, targetUrl), tNewChatEnd = Date.now(), tReadyStart = Date.now(), r0 = await waitReady(page, 45000), tReadyEnd = Date.now();
     if (!r0.ok) { const isAuth = ["redirect:", "auth_gate:", "signin_required"].some((k) => r0.reason.includes(k)); return failTab(tabId, tabState, isAuth ? "AUTH_ERROR" : "READY_TIMEOUT", r0.reason, { auth_error: isAuth }); }
@@ -259,13 +270,25 @@ async function handleReset(params) {
 }
 function sendFrame(conn, frame) { if (conn && !conn.destroyed) conn.write(JSON.stringify(frame) + "\n"); }
 let keepTabsOnFinish = [], shuttingDown = false, resolveExit = null; const exitPromise = new Promise((resolve) => { resolveExit = resolve; });
-function triggerExit(keepList) { if (shuttingDown) return; shuttingDown = true; keepTabsOnFinish = Array.isArray(keepList) ? keepList.slice() : []; if (resolveExit) resolveExit(); }
+function triggerExit(keepList) { if (shuttingDown) return; shuttingDown = true; if (Array.isArray(keepList)) keepTabsOnFinish = keepList.slice(); if (resolveExit) resolveExit(); }
 process.on("SIGTERM", () => triggerExit([])); process.on("SIGINT", () => triggerExit([]));
 try {
   task = await taskSpace(TASK_SPACE_NAME);
-  for (const tabId of pageNames) {
-    const p = task.page(tabId), st = initTabState(tabId); pages.set(tabId, p);
-    if (PREWARM_ON_START) { try { await gotoGemini(p, DEFAULT_GEMINI_URL); const ready = await waitReady(p, 45000); if (ready.ok) { st.warm = true; st.healthy = true; st.chat_url = await p.url().catch(() => ""); } else invalidateTabState(tabId, ready.reason); } catch (err) { invalidateTabState(tabId, err && err.message ? err.message : String(err)); } }
+  const existingPages = (typeof task.pages === "function") ? await task.pages().catch(() => []) : [];
+  const existingByLabel = new Map(Array.isArray(existingPages) ? existingPages.filter((pg) => pg && pg.label).map((pg) => [String(pg.label), pg]) : []);
+  const unclaimedPages = Array.isArray(existingPages) ? existingPages.filter((pg) => pg && !pageNames.includes(String(pg.label || ""))) : [];
+  for (let i = 0; i < pageNames.length; i += 1) {
+    const tabId = pageNames[i], st = initTabState(tabId);
+    let p = null;
+    try {
+      p = existingByLabel.has(tabId) ? task.page(tabId) : (tabId === "p1" || typeof task.newPage !== "function") ? task.page(tabId) : (unclaimedPages.shift() || await task.newPage());
+    } catch (err) {
+      invalidateTabState(tabId, err && err.message ? err.message : String(err));
+      continue;
+    }
+    if (p && p.label) st.page_label = String(p.label);
+    pages.set(tabId, p);
+    if (PREWARM_ON_START && i === 0) { try { await gotoGemini(p, DEFAULT_GEMINI_URL); const ready = await waitReady(p, 45000); if (ready.ok) { st.warm = true; st.healthy = true; st.chat_url = await p.url().catch(() => ""); } else invalidateTabState(tabId, ready.reason); } catch (err) { invalidateTabState(tabId, err && err.message ? err.message : String(err)); } }
   }
   const conn = await new Promise((resolve, reject) => { const s = net.createConnection(WORKER_SOCK_PATH); s.once("connect", () => resolve(s)); s.once("error", reject); });
   sendFrame(conn, { event: "ready", worker_pid: process.pid, task_space: TASK_SPACE_NAME, tabs: Object.fromEntries(tabStates.entries()) });
@@ -280,11 +303,11 @@ try {
       else if (op === "status") sendFrame(conn, { req_id: reqId, ok: true, worker_pid: process.pid, task_space: TASK_SPACE_NAME, tabs: Object.fromEntries(tabStates.entries()) });
       else if (op === "relay") handleRelay(params).then((res) => sendFrame(conn, { req_id: reqId, ...res })).catch((err) => sendFrame(conn, { req_id: reqId, ok: false, error_code: "RELAY_ERROR", auth_error: false, upload_error: false, tab_id: String(params.tab_id || "p1"), tab_invalidated: true, error: String(err && err.message ? err.message : err) }));
       else if (op === "reset") handleReset(params).then((res) => sendFrame(conn, { req_id: reqId, ...res })).catch((err) => sendFrame(conn, { req_id: reqId, ok: false, error: String(err && err.message ? err.message : err) }));
-      else if (op === "shutdown") { const keepList = params.keep_tabs ? pageNames.filter((n) => Boolean((tabStates.get(n) || {}).healthy)) : []; sendFrame(conn, { req_id: reqId, ok: true, keep: keepList }); setTimeout(() => { try { conn.end(); } catch (_e) {} triggerExit(keepList); }, 30); }
+      else if (op === "shutdown") { const keepList = params.keep_tabs ? pageNames.filter((n) => Boolean((tabStates.get(n) || {}).healthy)).map((n) => String(((pages.get(n) && pages.get(n).label) || (tabStates.get(n) && tabStates.get(n).page_label) || n))) : []; keepTabsOnFinish = keepList.slice(); sendFrame(conn, { req_id: reqId, ok: true, keep: keepList }); setTimeout(() => { try { conn.end(); conn.destroy(); } catch (_e) {} triggerExit(keepList); }, 30); }
       else sendFrame(conn, { req_id: reqId, ok: false, error: "Unsupported worker op: " + op });
     }
   });
-  conn.on("close", () => triggerExit([])); conn.on("error", () => triggerExit([])); await exitPromise;
+  conn.on("close", () => triggerExit(null)); conn.on("error", () => triggerExit(null)); await exitPromise;
 } finally { if (task) { try { await task.finish({ keep: keepTabsOnFinish }); } catch (_e) {} } }
 """
     return cfg_defs + daemon_tail
@@ -508,7 +531,7 @@ class WarmPoolWorkerClient:
 
 class WarmPoolDaemon:
     """Unix Domain Socket server managing warm Gemini tabs, PID file, and idle TTL cleanup."""
-    def __init__(self, *, sock_path: Path, pool_size: int = DEFAULT_POOL_SIZE, idle_ttl_s: float = DEFAULT_IDLE_TTL_SECONDS, default_gemini_url: str = web_relay.DEFAULT_GEMINI_URL, prewarm_on_start: bool = True) -> None:
+    def __init__(self, *, sock_path: Path, pool_size: Optional[int] = None, idle_ttl_s: float = DEFAULT_IDLE_TTL_SECONDS, default_gemini_url: str = web_relay.DEFAULT_GEMINI_URL, prewarm_on_start: bool = True) -> None:
         self.sock_path, self.pid_path = sock_path, resolve_pid_path(sock_path)
         self.pool_size, self.idle_ttl_s = _resolve_pool_size(pool_size), _resolve_idle_ttl(idle_ttl_s)
         self.default_gemini_url, self.prewarm_on_start = (default_gemini_url or "").strip() or web_relay.DEFAULT_GEMINI_URL, bool(prewarm_on_start)
@@ -586,7 +609,8 @@ class WarmPoolDaemon:
         task_id, model, thinking = str(params.get("task_id") or ""), str(params.get("model") or "4 Neon"), str(params.get("thinking") or "XHigh")
         gemini_url = str(params.get("gemini_url") or self.default_gemini_url).strip() or self.default_gemini_url
         preferred_tab, timeout_s, candidates = str(params.get("tab_id") or "").strip() or None, max(15, int(params.get("timeout") or 240)), web_relay._build_harness_model_candidates(model)
-        slot = self._acquire_tab(preferred_tab=preferred_tab, model=model, thinking=thinking, gemini_url=gemini_url, task_id=task_id, wait_timeout=max(5.0, float(params.get("acquire_timeout") or 30.0)))
+        default_wait = min(90.0, max(60.0, float(timeout_s) * 0.25))
+        slot = self._acquire_tab(preferred_tab=preferred_tab, model=model, thinking=thinking, gemini_url=gemini_url, task_id=task_id, wait_timeout=max(5.0, float(params.get("acquire_timeout") or default_wait)))
         worker_tab_state: Optional[Dict[str, Any]] = None
         try:
             self._touch_activity()
@@ -815,7 +839,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         p = sub.add_parser(name)
         p.add_argument("--sock", default=None, help=f"Unix socket path (default: {DEFAULT_RELAY_SOCK})")
         if name == "serve":
-            p.add_argument("--pool-size", type=int, default=DEFAULT_POOL_SIZE)
+            p.add_argument("--pool-size", type=int, default=None)
             p.add_argument("--idle-ttl", type=float, default=DEFAULT_IDLE_TTL_SECONDS)
             p.add_argument("--gemini-url", default=web_relay.DEFAULT_GEMINI_URL)
             p.add_argument("--no-prewarm", action="store_true", default=False)

@@ -39,7 +39,7 @@ _GUARD_DEFAULTS: Dict[str, Any] = {
     "warn_once_deny": False, "default_everyday_model": "4 Neon", "default_everyday_thinking": "XHigh",
     "default_execution_model": "4 Neon", "default_execution_thinking": "XHigh", "default_engineering_model": None,
     "default_engineering_thinking": None, "default_heavy_model": "4 Neon", "default_heavy_thinking": "XHigh",
-    "max_parallel_tabs": 4, "max_concurrent_bg_jobs": 12, "max_heavy_tabs": 2, "launch_pace_seconds": 3.0, "warm_tabs_max": 4,
+    "max_parallel_tabs": 4, "max_concurrent_bg_jobs": 12, "max_heavy_tabs": 2, "launch_pace_seconds": 3.0, "warm_tabs_max": 4, "relay_pool_size": 2,
     "bg_dispatch_max_chars": 4000, "local_llm_auto": True, "local_llm_url": "http://127.0.0.1:11435/v1/chat/completions",
     "local_llm_fallback_urls": [], "local_llm_api_key_env": "", "local_llm_model": "Qwen3.5-4B-RLVR-v3.2.2-Soup-Q4_K_M",
     "local_llm_max_chars": 6000, "local_llm_short_qa_max_chars": 3500, "local_llm_health_ttl_s": 180,
@@ -82,7 +82,7 @@ _INT_CLAMP = {
     "hybrid_small_file_inline_bytes": (1024, 262144), "upload_stall_fast_fail_s": (2, 120),
     "swarm_brief_max_chars": (80, 2000), "response_cache_ttl_s": (0, 86400), "reingest_max_chars": (500, 100000),
     "m2_max_bg_web_tabs": (0, 4), "m2_inline_max_chars": (360, 3200), "m1_failopen_window_s": (0, 86400),
-    "m1_primed_ttl_s": (0, 86400), "m1_spawns_per_bridge": (1, 32), "bridge_in_progress_ttl_s": (5, 900), "warm_tabs_max": (0, 12),
+    "m1_primed_ttl_s": (0, 86400), "m1_spawns_per_bridge": (1, 32), "bridge_in_progress_ttl_s": (5, 900), "warm_tabs_max": (0, 12), "relay_pool_size": (1, 8),
 }
 _ENV_BOOLS = (("AGY_BRIDGE_AUTOPILOT", "autopilot"), ("AGY_BRIDGE_EVERYDAY_AUTO", "everyday_auto"), ("AGY_BRIDGE_BG_DISPATCH", "background_dispatch"), ("AGY_BRIDGE_AUTO_WARM", "auto_warm_daemon"), ("AGY_BRIDGE_EXISTING_ATTACHED_BG_DISPATCH", "existing_attached_bg_dispatch"), ("AGY_BRIDGE_LOCAL_LLM_AUTO", "local_llm_auto"), ("AGY_BRIDGE_COMPACT_OUTPUT", "compact_output_default"))
 _DTP_PATHS = {"darwin": ("Library/Application Support", ("Google/Chrome", "Google/Chrome Canary", "Google/Chrome Beta", "Chromium", "BraveSoftware/Brave-Browser"), "DevToolsActivePort"), "win32": ("AppData/Local", ("Google/Chrome", "Google/Chrome SxS", "Chromium", "Microsoft/Edge", "BraveSoftware/Brave-Browser"), "User Data/DevToolsActivePort")}
@@ -262,6 +262,8 @@ def load_guard_config_normalized(path: Optional[PathLike] = None, *, env: Option
     cfg["reingest_max_chars"] = se.get("AGY_BRIDGE_REINGEST_MAX_CHARS") or cfg.get("reingest_max_chars")
     if wtm := str(se.get("AGY_BRIDGE_WARM_TABS_MAX") or "").strip():
         cfg["warm_tabs_max"] = wtm
+    if rps := str(se.get("AGY_BRIDGE_RELAY_POOL_SIZE") or "").strip():
+        cfg["relay_pool_size"] = rps
     for ck, (mn, mx) in _INT_CLAMP.items():
         cfg[ck] = v if (v := _clamp(cfg.get(ck), int, mn, mx)) is not None else _GUARD_DEFAULTS[ck]
     cfg["per_account_max_heavy_tabs"] = _clamp(cfg.get("per_account_max_heavy_tabs"), int, 1, cfg["per_account_max_tabs"]) or min(2, cfg["per_account_max_tabs"])
