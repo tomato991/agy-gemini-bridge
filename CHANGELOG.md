@@ -2,9 +2,18 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
-## [Unreleased] - 2026-12-11
+## [Unreleased] - 2026-12-15
 
 ### Added
+- **2-Tab Parallel Warm Pool & Config Persistence (`relay_daemon.py`, `_bridge_util.py`, `test_perf_and_safety.py`)**:
+  - Raised default warm browser pool concurrency from `1` to `2` (`relay_pool_size` persisted in `guard.json`, bounded `1..8`, precedence: explicit > `AGY_BRIDGE_RELAY_POOL_SIZE` > `guard.json` > default `2`) and expanded dynamic `acquire_timeout` from `30s` to `60..90s`.
+  - Fixed multi-tab `ego-browser` initialization to adopt unclaimed pages via `task.pages()` or create real extra tabs via `await task.newPage()` (with lazy recovery in `handleRelay`), eager-prewarming `p1` while lazy-warming `p2..pN` on first concurrent burst, and fixed a `shutdown(keep_tabs=true)` close-event race.
+- **Gemini Agent Guard, 100-Point Agent Scorecard & Daily Dev Relay (`agent_guard.py`, `gemini_dom_js.py`, `web_relay.py`, `bridge.py`, `skills/web/`)**:
+  - Added `<7ms` Chat-surface safety preflight (`probeSurfaceGuard`, `clickChatSurface`, `__agyDom` v3) across `browser-harness`, `ego-browser`, and `ego-browser-warm` with `PYTEST_CURRENT_TEST` host isolation.
+  - Added 4 pinned read-only Web Skills under `skills/web/` (`agy-bridge-auditor`, `migration-evidence-packer`, `upstream-fix-tracer`, `workspace-acceptance-extractor`) with YAML frontmatter enforcement in `bridge_lint.py`.
+  - Added `agy-bridge scheduled {init,allow,import,record-skip,digest,rate,scorecard,pack-context,intake,approve,dispatch}` covering 100-point `A1-A4` scoring, 10-handoff kill-switch, Google Docs `--from-doc` intake, and human-approved dispatch with `DISPATCHING` mutex and `git HEAD` binding.
+- **Bilingual Launch-Ready Documentation Overhaul (`README.md`, `README.zh-CN.md`, `docs/benchmarks/README.md`)**:
+  - Rewrote English and Simplified Chinese READMEs for external developer clarity: removed internal PR/SHA/Wave jargon from top-level landing pages, added category-based "Where It Fits" ecosystem comparison, labeled benchmark denominators explicitly, documented 2-tab warm pool and Gemini Agent relay, and updated offline test badge to `1,070`.
 - **Wave 14 Open-Source Launch Polish & 4-OS CI (`.github/workflows/ci.yml`, `README.md`, `README.zh-CN.md`, `docs/ARCHITECTURE_DEEP_DIVE.md`, `SECURITY.md`, `CONTRIBUTING.md`, `bridge_lint.py`, `agy_guard.py`)**:
   - Rewrote `README.md` (`66.7 KB -> 12.6 KB`) into an Inverted-Pyramid product showcase leading with a direct **Without Bridge (Stock Agent) vs With `agy-gemini-bridge`** comparison + reproducible sample benchmark statistics, extracted full deep-dive specs to `docs/ARCHITECTURE_DEEP_DIVE.md`, and shipped native Simplified Chinese `README.zh-CN.md` (with `_LOCALE_MD_EXEMPT` support in `bridge_lint.py`).
   - Added cross-platform GitHub Actions CI (`ubuntu-latest` Py3.11/3.12, `macos-latest` Py3.12, `windows-latest` Py3.12 + Node 20 — 4/4 green), `SECURITY.md`, and `CONTRIBUTING.md`; fixed native Windows `os.getuid()` guard in `agy_guard.py`, Windows CRLF frontmatter stripping in OpenCode/Pi plugins, and trimmed `plugins/agy-gemini-bridge/rules/AGENTS.md` to `1,427 B`.
