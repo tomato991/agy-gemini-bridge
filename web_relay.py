@@ -2445,6 +2445,7 @@ class GeminiRelayDriver:
                 self.t.eval_js("(() => { try { const h = document.getElementById('__agy_detached_upload_host'); if (h) h.remove(); delete window.__agyCapturedFileInput; } catch (_e) {} return true; })()")
 
     def insert_and_send_harness(self, text):
+        _sg_t0 = time.monotonic()
         surf_snap = None
         try:
             self.t.eval_js("(" + gemini_dom_js.AGY_DOM_JS.strip() + ")(null)")
@@ -2452,6 +2453,8 @@ class GeminiRelayDriver:
         except Exception:
             surf_snap = None
         if isinstance(surf_snap, dict):
+            _sg_initial = str(surf_snap.get("active_surface") or "unknown")
+            _sg_recovered = False
             try:
                 import agent_guard as _ag  # noqa: E402
                 verdict = _ag.evaluate_surface_preflight(surf_snap, requested_surface="chat", allow_task_surface=False)
@@ -2464,8 +2467,22 @@ class GeminiRelayDriver:
                             if isinstance(cur_snap, dict):
                                 surf_snap = cur_snap
                                 if str(cur_snap.get("active_surface") or "").lower() in ("chat", "none"):
+                                    _sg_recovered = True
                                     break
                     verdict = _ag.evaluate_surface_preflight(surf_snap, requested_surface="chat", allow_task_surface=False, already_switched=True)
+                try:
+                    _ag.record_surface_guard_event(
+                        None,
+                        requested_surface="chat",
+                        initial_surface=_sg_initial,
+                        active_surface=str(surf_snap.get("active_surface") or "unknown"),
+                        verdict=verdict,
+                        recovered=_sg_recovered,
+                        guard_overhead_ms=round((time.monotonic() - _sg_t0) * 1000.0, 2),
+                        channel=str(getattr(self.t, "channel_name", None) or "harness"),
+                    )
+                except Exception:
+                    pass
             except Exception as exc:
                 raise WebRelayError(f"SURFACE_GUARD_ERROR: {exc}") from exc
             if not verdict.get("ok"):

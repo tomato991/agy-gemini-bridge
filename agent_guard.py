@@ -3,25 +3,48 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from _bridge_util import _atomic_write_json, _atomic_write_text, _parse_iso_epoch, _utc_now_iso
+from _bridge_util import (
+    _atomic_write_json,
+    _atomic_write_text,
+    _parse_iso_epoch,
+    _utc_now_iso,
+    flock_exclusive,
+    flock_unlock,
+    uuid4_hex,
+)
 
 VALID_SURFACES = ("chat", "task")
 DEFAULT_SURFACE = "chat"
 SCHEDULED_SCHEMA_VERSION = "1"
+SCORECARD_SCHEMA_VERSION = "1"
+VALID_RATING_VERDICTS = ("adopted", "noise", "hallucinated")
 DEFAULT_MAX_SCHEDULED_BYTES = 262144
 DEFAULT_MAX_AGE_HOURS = 48.0
 DEFAULT_GRACE_MINUTES = 60
+DEFAULT_SCORECARD_DAYS = 7
+DEFAULT_SCORECARD_MIN_DAYS = 7
+DEFAULT_SCORECARD_MIN_WINDOWS = 14
+SCORECARD_HARD_CAP_SAFETY_BREACH = 40
+SCORECARD_PROMOTE_THRESHOLD = 85
+SCORECARD_TUNE_THRESHOLD = 65
+SCORECARD_OVERHEAD_BUDGET_MS = 150.0
+MAX_SURFACE_EVENTS_BYTES = 2 * 1024 * 1024
 WORKSPACE_MCP_ENFORCEMENT_DATE = "2027-02-01"
+
+_STATE_THREAD_LOCK = threading.RLock()
 
 FIXED_GEM_SLOTS = frozenset((
     "01_PROTOCOL.txt",
@@ -286,11 +309,31 @@ def _scheduled_paths(bridge_root: Path) -> Dict[str, Path]:
     base = Path(bridge_root).expanduser().resolve() / "05_SCHEDULED"
     return {
         "base": base,
+        "lock": base / ".state.lock",
         "allowlist": base / "allowlist.json",
         "ledger": base / "ledger.json",
+        "surface_events": base / "surface_events.jsonl",
         "results": base / "results",
         "quarantine": base / "quarantine",
     }
+
+
+@contextlib.contextmanager
+def _scheduled_state_lock(paths: Dict[str, Path]) -> Iterator[None]:
+    """Serialize 05_SCHEDULED read-modify-write state updates across threads and processes."""
+    paths["base"].mkdir(parents=True, exist_ok=True)
+    lock_path = paths["lock"]
+    with _STATE_THREAD_LOCK:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            flock_exclusive(fd, nonblocking=False)
+            try:
+                yield
+            finally:
+                flock_unlock(fd)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _load_json_dict(path: Path, default: Dict[str, Any]) -> Dict[str, Any]:
@@ -303,12 +346,10 @@ def _load_json_dict(path: Path, default: Dict[str, Any]) -> Dict[str, Any]:
         return dict(default)
 
 
-def init_scheduled_bus(bridge_root: Path, *, force: bool = False) -> Dict[str, Any]:
-    """Initialize 05_SCHEDULED allowlist, ledger, results, and quarantine directories atomically."""
-    p = _scheduled_paths(bridge_root)
-    p["base"].mkdir(parents=True, exist_ok=True)
-    p["results"].mkdir(parents=True, exist_ok=True)
-    p["quarantine"].mkdir(parents=True, exist_ok=True)
+def _init_scheduled_bus_unlocked(paths: Dict[str, Path], *, force: bool = False) -> Dict[str, Any]:
+    paths["base"].mkdir(parents=True, exist_ok=True)
+    paths["results"].mkdir(parents=True, exist_ok=True)
+    paths["quarantine"].mkdir(parents=True, exist_ok=True)
     allow_default = {
         "schema_version": SCHEDULED_SCHEMA_VERSION,
         "default_max_bytes": DEFAULT_MAX_SCHEDULED_BYTES,
@@ -321,16 +362,23 @@ def init_scheduled_bus(bridge_root: Path, *, force: bool = False) -> Dict[str, A
         "updated_at": _utc_now_iso(),
         "windows": {},
     }
-    if force or not p["allowlist"].is_file():
-        _atomic_write_json(p["allowlist"], allow_default)
-    if force or not p["ledger"].is_file():
-        _atomic_write_json(p["ledger"], ledger_default)
+    if force or not paths["allowlist"].is_file():
+        _atomic_write_json(paths["allowlist"], allow_default)
+    if force or not paths["ledger"].is_file():
+        _atomic_write_json(paths["ledger"], ledger_default)
     return {
         "ok": True,
-        "scheduled_root": str(p["base"]),
-        "allowlist_path": str(p["allowlist"]),
-        "ledger_path": str(p["ledger"]),
+        "scheduled_root": str(paths["base"]),
+        "allowlist_path": str(paths["allowlist"]),
+        "ledger_path": str(paths["ledger"]),
     }
+
+
+def init_scheduled_bus(bridge_root: Path, *, force: bool = False) -> Dict[str, Any]:
+    """Initialize 05_SCHEDULED allowlist, ledger, results, and quarantine directories atomically."""
+    paths = _scheduled_paths(bridge_root)
+    with _scheduled_state_lock(paths):
+        return _init_scheduled_bus_unlocked(paths, force=force)
 
 
 def register_schedule_allowlist(
@@ -353,24 +401,25 @@ def register_schedule_allowlist(
         raise ValueError("allowed_source_ids must contain at least one non-empty source identifier")
     if not read_only:
         raise ValueError("05_SCHEDULED allowlist only permits read_only=True schedules")
-    init_scheduled_bus(bridge_root, force=False)
-    p = _scheduled_paths(bridge_root)
-    allow = _load_json_dict(p["allowlist"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "schedules": {}})
-    schedules = allow.setdefault("schedules", {})
-    schedules[sid] = {
-        "schedule_id": sid,
-        "allowed_source_ids": list(dict.fromkeys(srcs)),
-        "expected_schema_version": str(expected_schema_version or SCHEDULED_SCHEMA_VERSION),
-        "expected_skill_version": str(expected_skill_version).strip() if expected_skill_version else None,
-        "cadence_hours": float(max(0.25, cadence_hours)),
-        "grace_minutes": int(max(1, grace_minutes)),
-        "max_bytes": int(max(256, max_bytes)),
-        "max_age_hours": float(max(0.5, max_age_hours)),
-        "read_only": True,
-        "updated_at": _utc_now_iso(),
-    }
-    _atomic_write_json(p["allowlist"], allow)
-    return {"ok": True, "entry": schedules[sid], "allowlist_path": str(p["allowlist"])}
+    paths = _scheduled_paths(bridge_root)
+    with _scheduled_state_lock(paths):
+        _init_scheduled_bus_unlocked(paths, force=False)
+        allow = _load_json_dict(paths["allowlist"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "schedules": {}})
+        schedules = allow.setdefault("schedules", {})
+        schedules[sid] = {
+            "schedule_id": sid,
+            "allowed_source_ids": list(dict.fromkeys(srcs)),
+            "expected_schema_version": str(expected_schema_version or SCHEDULED_SCHEMA_VERSION),
+            "expected_skill_version": str(expected_skill_version).strip() if expected_skill_version else None,
+            "cadence_hours": float(max(0.25, cadence_hours)),
+            "grace_minutes": int(max(1, grace_minutes)),
+            "max_bytes": int(max(256, max_bytes)),
+            "max_age_hours": float(max(0.5, max_age_hours)),
+            "read_only": True,
+            "updated_at": _utc_now_iso(),
+        }
+        _atomic_write_json(paths["allowlist"], allow)
+        return {"ok": True, "entry": schedules[sid], "allowlist_path": str(paths["allowlist"])}
 
 
 def _quarantine_payload(
@@ -388,10 +437,14 @@ def _quarantine_payload(
     qdir = paths["quarantine"] / safe_reason
     qdir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    stem = f"{stamp}_{content_sha256[:12]}"
+    nonce = uuid4_hex()[:8]
+    stem = f"{stamp}_{content_sha256[:12]}_{nonce}"
     payload_path = qdir / f"{stem}.md"
     meta_path = qdir / f"{stem}.meta.json"
-    _atomic_write_text(payload_path, content[: DEFAULT_MAX_SCHEDULED_BYTES * 2])
+    cap_chars = DEFAULT_MAX_SCHEDULED_BYTES * 2
+    stored_text = content[:cap_chars]
+    stored_truncated = len(content) > cap_chars
+    _atomic_write_text(payload_path, stored_text)
     _atomic_write_json(
         meta_path,
         {
@@ -403,6 +456,8 @@ def _quarantine_payload(
             "window_key": window_key,
             "content_sha256": content_sha256,
             "bytes": len(content.encode("utf-8", errors="replace")),
+            "stored_bytes": len(stored_text.encode("utf-8", errors="replace")),
+            "stored_truncated": stored_truncated,
         },
     )
     return payload_path
@@ -426,7 +481,6 @@ def ingest_scheduled_result(
     Unverified, oversized, stale, conflicting, or policy-violating payloads are quarantined
     and never overwrite accepted results.
     """
-    init_scheduled_bus(bridge_root, force=False)
     paths = _scheduled_paths(bridge_root)
     raw_text = str(content or "")
     raw_bytes = raw_text.encode("utf-8", errors="replace")
@@ -434,130 +488,132 @@ def ingest_scheduled_result(
     src = str(source_id or "").strip()
     now_ts = float(time.time() if now_epoch is None else now_epoch)
 
-    try:
-        sid = _validate_safe_id(schedule_id, "schedule_id")
-        wkey = _validate_safe_id(window_key, "window_key")
-    except ValueError as exc:
-        qpath = _quarantine_payload(
-            paths, reason="invalid_identifier", schedule_id=str(schedule_id),
-            source_id=src, window_key=str(window_key), content=raw_text,
-            content_sha256=digest, detail=str(exc),
-        )
-        return {"ok": False, "status": "QUARANTINED", "reason": "invalid_identifier", "detail": str(exc), "quarantine_path": str(qpath)}
+    with _scheduled_state_lock(paths):
+        _init_scheduled_bus_unlocked(paths, force=False)
+        try:
+            sid = _validate_safe_id(schedule_id, "schedule_id")
+            wkey = _validate_safe_id(window_key, "window_key")
+        except ValueError as exc:
+            qpath = _quarantine_payload(
+                paths, reason="invalid_identifier", schedule_id=str(schedule_id),
+                source_id=src, window_key=str(window_key), content=raw_text,
+                content_sha256=digest, detail=str(exc),
+            )
+            return {"ok": False, "status": "QUARANTINED", "reason": "invalid_identifier", "detail": str(exc), "quarantine_path": str(qpath)}
 
-    allow = _load_json_dict(paths["allowlist"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "schedules": {}})
-    entry = (allow.get("schedules") or {}).get(sid)
+        allow = _load_json_dict(paths["allowlist"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "schedules": {}})
+        entry = (allow.get("schedules") or {}).get(sid)
 
-    def _reject(reason: str, detail: str) -> Dict[str, Any]:
-        qpath = _quarantine_payload(
-            paths, reason=reason, schedule_id=sid, source_id=src, window_key=wkey,
-            content=raw_text, content_sha256=digest, detail=detail,
-        )
-        return {
-            "ok": False,
-            "status": "QUARANTINED",
-            "reason": reason,
-            "detail": detail,
-            "schedule_id": sid,
-            "window_key": wkey,
-            "content_sha256": digest,
-            "quarantine_path": str(qpath),
-        }
-
-    if not isinstance(entry, dict):
-        return _reject("unregistered_schedule", f"Schedule {sid!r} is not registered in allowlist.json.")
-    if entry.get("read_only") is not True:
-        return _reject("write_schedule_forbidden", f"Schedule {sid!r} is not marked read_only=true.")
-    allowed_sources = [str(x).strip() for x in (entry.get("allowed_source_ids") or ()) if str(x).strip()]
-    if not src or src not in allowed_sources:
-        return _reject("untrusted_source", f"Source {src!r} is not in allowlist for schedule {sid!r}.")
-    expected_sv = str(entry.get("expected_schema_version") or SCHEDULED_SCHEMA_VERSION)
-    if str(schema_version or "").strip() != expected_sv:
-        return _reject("schema_mismatch", f"Schema version {schema_version!r} does not match expected {expected_sv!r}.")
-    if not raw_text.strip():
-        return _reject("empty_payload", "Scheduled payload is empty.")
-    max_bytes = int(entry.get("max_bytes") or allow.get("default_max_bytes") or DEFAULT_MAX_SCHEDULED_BYTES)
-    if len(raw_bytes) > max_bytes:
-        return _reject("oversized_payload", f"Payload size {len(raw_bytes)} exceeds max_bytes={max_bytes}.")
-    if produced_at:
-        prod_ts = _parse_iso_epoch(produced_at)
-        if prod_ts is None:
-            return _reject("invalid_timestamp", f"Unparseable produced_at timestamp: {produced_at!r}.")
-        max_age_h = float(entry.get("max_age_hours") or allow.get("default_max_age_hours") or DEFAULT_MAX_AGE_HOURS)
-        if now_ts - prod_ts > max_age_h * 3600.0:
-            return _reject("stale_payload", f"Payload age exceeds max_age_hours={max_age_h}.")
-    expected_skill = entry.get("expected_skill_version")
-    if expected_skill and str(skill_version or "").strip() != str(expected_skill).strip():
-        return _reject(
-            "skill_version_drift",
-            f"Reported skill_version {skill_version!r} does not match pinned {expected_skill!r}.",
-        )
-    if require_result_header and not _RESULT_HEADER_RE.search(raw_text):
-        return _reject("missing_result_header", "Payload missing required '# Result: <id>' header.")
-    if _SECRET_RE.search(raw_text) or _UNTRUSTED_POLICY_RE.search(raw_text):
-        return _reject("policy_or_secret_violation", "Payload contains secret material or forbidden local policy directive.")
-
-    ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
-    windows = ledger.setdefault("windows", {})
-    rec_key = f"{sid}/{wkey}"
-    existing = windows.get(rec_key)
-    if isinstance(existing, dict) and existing.get("status") == "RECEIVED":
-        if existing.get("content_sha256") == digest:
+        def _reject(reason: str, detail: str) -> Dict[str, Any]:
+            qpath = _quarantine_payload(
+                paths, reason=reason, schedule_id=sid, source_id=src, window_key=wkey,
+                content=raw_text, content_sha256=digest, detail=detail,
+            )
             return {
-                "ok": True,
-                "status": "DUPLICATE_IDEMPOTENT",
+                "ok": False,
+                "status": "QUARANTINED",
+                "reason": reason,
+                "detail": detail,
                 "schedule_id": sid,
                 "window_key": wkey,
                 "content_sha256": digest,
-                "result_path": existing.get("result_path"),
+                "quarantine_path": str(qpath),
             }
-        return _reject(
-            "conflicting_duplicate",
-            f"Window {rec_key} already accepted sha256={existing.get('content_sha256')}; refusing overwrite with {digest}.",
-        )
 
-    res_dir = paths["results"] / sid
-    res_dir.mkdir(parents=True, exist_ok=True)
-    result_path = res_dir / f"{wkey}.result.md"
-    meta_path = res_dir / f"{wkey}.meta.json"
-    imported_at = _utc_now_iso()
-    meta = {
-        "schema_version": expected_sv,
-        "schedule_id": sid,
-        "window_key": wkey,
-        "source_id": src,
-        "skill_version": str(skill_version).strip() if skill_version else None,
-        "produced_at": produced_at,
-        "imported_at": imported_at,
-        "content_sha256": digest,
-        "bytes": len(raw_bytes),
-        "read_only": True,
-        "trust_boundary": "untrusted_cloud_summary",
-    }
-    _atomic_write_text(result_path, raw_text)
-    _atomic_write_json(meta_path, meta)
-    windows[rec_key] = {
-        "status": "RECEIVED",
-        "schedule_id": sid,
-        "window_key": wkey,
-        "source_id": src,
-        "skill_version": meta["skill_version"],
-        "content_sha256": digest,
-        "bytes": len(raw_bytes),
-        "imported_at": imported_at,
-        "result_path": str(result_path),
-    }
-    ledger["updated_at"] = imported_at
-    _atomic_write_json(paths["ledger"], ledger)
-    return {
-        "ok": True,
-        "status": "RECEIVED",
-        "schedule_id": sid,
-        "window_key": wkey,
-        "content_sha256": digest,
-        "result_path": str(result_path),
-        "meta_path": str(meta_path),
-    }
+        if not isinstance(entry, dict):
+            return _reject("unregistered_schedule", f"Schedule {sid!r} is not registered in allowlist.json.")
+        if entry.get("read_only") is not True:
+            return _reject("write_schedule_forbidden", f"Schedule {sid!r} is not marked read_only=true.")
+        allowed_sources = [str(x).strip() for x in (entry.get("allowed_source_ids") or ()) if str(x).strip()]
+        if not src or src not in allowed_sources:
+            return _reject("untrusted_source", f"Source {src!r} is not in allowlist for schedule {sid!r}.")
+        expected_sv = str(entry.get("expected_schema_version") or SCHEDULED_SCHEMA_VERSION)
+        if str(schema_version or "").strip() != expected_sv:
+            return _reject("schema_mismatch", f"Schema version {schema_version!r} does not match expected {expected_sv!r}.")
+        if not raw_text.strip():
+            return _reject("empty_payload", "Scheduled payload is empty.")
+        max_bytes = int(entry.get("max_bytes") or allow.get("default_max_bytes") or DEFAULT_MAX_SCHEDULED_BYTES)
+        if len(raw_bytes) > max_bytes:
+            return _reject("oversized_payload", f"Payload size {len(raw_bytes)} exceeds max_bytes={max_bytes}.")
+        if produced_at:
+            prod_ts = _parse_iso_epoch(produced_at)
+            if prod_ts is None:
+                return _reject("invalid_timestamp", f"Unparseable produced_at timestamp: {produced_at!r}.")
+            max_age_h = float(entry.get("max_age_hours") or allow.get("default_max_age_hours") or DEFAULT_MAX_AGE_HOURS)
+            if now_ts - prod_ts > max_age_h * 3600.0:
+                return _reject("stale_payload", f"Payload age exceeds max_age_hours={max_age_h}.")
+        expected_skill = entry.get("expected_skill_version")
+        if expected_skill and str(skill_version or "").strip() != str(expected_skill).strip():
+            return _reject(
+                "skill_version_drift",
+                f"Reported skill_version {skill_version!r} does not match pinned {expected_skill!r}.",
+            )
+        if require_result_header and not _RESULT_HEADER_RE.search(raw_text):
+            return _reject("missing_result_header", "Payload missing required '# Result: <id>' header.")
+        if _SECRET_RE.search(raw_text) or _UNTRUSTED_POLICY_RE.search(raw_text):
+            return _reject("policy_or_secret_violation", "Payload contains secret material or forbidden local policy directive.")
+
+        ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
+        windows = ledger.setdefault("windows", {})
+        rec_key = f"{sid}/{wkey}"
+        existing = windows.get(rec_key)
+        if isinstance(existing, dict) and existing.get("status") == "RECEIVED":
+            if existing.get("content_sha256") == digest:
+                return {
+                    "ok": True,
+                    "status": "DUPLICATE_IDEMPOTENT",
+                    "schedule_id": sid,
+                    "window_key": wkey,
+                    "content_sha256": digest,
+                    "result_path": existing.get("result_path"),
+                }
+            return _reject(
+                "conflicting_duplicate",
+                f"Window {rec_key} already accepted sha256={existing.get('content_sha256')}; refusing overwrite with {digest}.",
+            )
+
+        res_dir = paths["results"] / sid
+        res_dir.mkdir(parents=True, exist_ok=True)
+        result_path = res_dir / f"{wkey}.result.md"
+        meta_path = res_dir / f"{wkey}.meta.json"
+        imported_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
+        meta = {
+            "schema_version": expected_sv,
+            "schedule_id": sid,
+            "window_key": wkey,
+            "source_id": src,
+            "skill_version": str(skill_version).strip() if skill_version else None,
+            "produced_at": produced_at,
+            "imported_at": imported_at,
+            "content_sha256": digest,
+            "bytes": len(raw_bytes),
+            "read_only": True,
+            "trust_boundary": "untrusted_cloud_summary",
+        }
+        _atomic_write_text(result_path, raw_text)
+        _atomic_write_json(meta_path, meta)
+        windows[rec_key] = {
+            "status": "RECEIVED",
+            "schedule_id": sid,
+            "window_key": wkey,
+            "source_id": src,
+            "skill_version": meta["skill_version"],
+            "content_sha256": digest,
+            "bytes": len(raw_bytes),
+            "imported_at": imported_at,
+            "result_path": str(result_path),
+        }
+        ledger["updated_at"] = imported_at
+        _atomic_write_json(paths["ledger"], ledger)
+        return {
+            "ok": True,
+            "status": "RECEIVED",
+            "schedule_id": sid,
+            "window_key": wkey,
+            "content_sha256": digest,
+            "result_path": str(result_path),
+            "meta_path": str(meta_path),
+        }
 
 
 def record_scheduled_skip(
@@ -571,27 +627,28 @@ def record_scheduled_skip(
     """Record an explicit SKIPPED_QUOTA (or SKIPPED) terminal state for an expected window."""
     sid = _validate_safe_id(schedule_id, "schedule_id")
     wkey = _validate_safe_id(window_key, "window_key")
-    init_scheduled_bus(bridge_root, force=False)
     paths = _scheduled_paths(bridge_root)
-    ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
-    windows = ledger.setdefault("windows", {})
-    rec_key = f"{sid}/{wkey}"
-    existing = windows.get(rec_key)
-    if isinstance(existing, dict) and existing.get("status") == "RECEIVED":
-        return {"ok": True, "status": "ALREADY_RECEIVED", "schedule_id": sid, "window_key": wkey}
-    status = "SKIPPED_QUOTA" if "quota" in str(reason or "").lower() else "SKIPPED"
-    now_iso = _utc_now_iso()
-    windows[rec_key] = {
-        "status": status,
-        "schedule_id": sid,
-        "window_key": wkey,
-        "reason": str(reason or "quota"),
-        "detail": str(detail or "")[:200],
-        "recorded_at": now_iso,
-    }
-    ledger["updated_at"] = now_iso
-    _atomic_write_json(paths["ledger"], ledger)
-    return {"ok": True, "status": status, "schedule_id": sid, "window_key": wkey}
+    with _scheduled_state_lock(paths):
+        _init_scheduled_bus_unlocked(paths, force=False)
+        ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
+        windows = ledger.setdefault("windows", {})
+        rec_key = f"{sid}/{wkey}"
+        existing = windows.get(rec_key)
+        if isinstance(existing, dict) and existing.get("status") == "RECEIVED":
+            return {"ok": True, "status": "ALREADY_RECEIVED", "schedule_id": sid, "window_key": wkey}
+        status = "SKIPPED_QUOTA" if "quota" in str(reason or "").lower() else "SKIPPED"
+        now_iso = _utc_now_iso()
+        windows[rec_key] = {
+            "status": status,
+            "schedule_id": sid,
+            "window_key": wkey,
+            "reason": str(reason or "quota"),
+            "detail": str(detail or "")[:200],
+            "recorded_at": now_iso,
+        }
+        ledger["updated_at"] = now_iso
+        _atomic_write_json(paths["ledger"], ledger)
+        return {"ok": True, "status": status, "schedule_id": sid, "window_key": wkey}
 
 
 def reconcile_schedule_windows(
@@ -601,50 +658,104 @@ def reconcile_schedule_windows(
     now_epoch: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Mark overdue expected windows past their grace period as MISSING in ledger.json."""
-    init_scheduled_bus(bridge_root, force=False)
     paths = _scheduled_paths(bridge_root)
-    allow = _load_json_dict(paths["allowlist"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "schedules": {}})
-    ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
-    windows = ledger.setdefault("windows", {})
     now_ts = float(time.time() if now_epoch is None else now_epoch)
     marked_missing: List[str] = []
     pending: List[str] = []
     accounted: Dict[str, str] = {}
 
-    for raw_sid, raw_wkey, due_epoch in expected_windows:
-        sid = _validate_safe_id(raw_sid, "schedule_id")
-        wkey = _validate_safe_id(raw_wkey, "window_key")
-        rec_key = f"{sid}/{wkey}"
-        existing = windows.get(rec_key)
-        if isinstance(existing, dict) and existing.get("status") in ("RECEIVED", "SKIPPED_QUOTA", "SKIPPED", "MISSING"):
-            accounted[rec_key] = str(existing["status"])
-            continue
-        entry = (allow.get("schedules") or {}).get(sid) or {}
-        grace_m = int(entry.get("grace_minutes") or allow.get("default_grace_minutes") or DEFAULT_GRACE_MINUTES)
-        if now_ts > float(due_epoch) + grace_m * 60.0:
-            now_iso = _utc_now_iso()
-            windows[rec_key] = {
-                "status": "MISSING",
-                "schedule_id": sid,
-                "window_key": wkey,
-                "due_epoch": float(due_epoch),
-                "grace_minutes": grace_m,
-                "recorded_at": now_iso,
-            }
-            marked_missing.append(rec_key)
-            accounted[rec_key] = "MISSING"
-        else:
-            pending.append(rec_key)
-            accounted[rec_key] = "PENDING"
+    with _scheduled_state_lock(paths):
+        _init_scheduled_bus_unlocked(paths, force=False)
+        allow = _load_json_dict(paths["allowlist"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "schedules": {}})
+        ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
+        windows = ledger.setdefault("windows", {})
 
-    if marked_missing:
-        ledger["updated_at"] = _utc_now_iso()
-        _atomic_write_json(paths["ledger"], ledger)
+        for raw_sid, raw_wkey, due_epoch in expected_windows:
+            sid = _validate_safe_id(raw_sid, "schedule_id")
+            wkey = _validate_safe_id(raw_wkey, "window_key")
+            rec_key = f"{sid}/{wkey}"
+            existing = windows.get(rec_key)
+            if isinstance(existing, dict) and existing.get("status") in ("RECEIVED", "SKIPPED_QUOTA", "SKIPPED", "MISSING"):
+                accounted[rec_key] = str(existing["status"])
+                continue
+            entry = (allow.get("schedules") or {}).get(sid) or {}
+            grace_m = int(entry.get("grace_minutes") or allow.get("default_grace_minutes") or DEFAULT_GRACE_MINUTES)
+            if now_ts > float(due_epoch) + grace_m * 60.0:
+                now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
+                windows[rec_key] = {
+                    "status": "MISSING",
+                    "schedule_id": sid,
+                    "window_key": wkey,
+                    "due_epoch": float(due_epoch),
+                    "grace_minutes": grace_m,
+                    "recorded_at": now_iso,
+                }
+                marked_missing.append(rec_key)
+                accounted[rec_key] = "MISSING"
+            else:
+                pending.append(rec_key)
+                accounted[rec_key] = "PENDING"
+
+        if marked_missing:
+            ledger["updated_at"] = _utc_now_iso()
+            _atomic_write_json(paths["ledger"], ledger)
     return {
         "ok": True,
         "marked_missing": marked_missing,
         "pending": pending,
         "accounted": accounted,
+    }
+
+
+def rate_scheduled_window(
+    bridge_root: Path,
+    *,
+    schedule_id: str,
+    window_key: str,
+    verdict: str,
+    note: str = "",
+    rated_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Attach a human quality verdict ('adopted', 'noise', or 'hallucinated') to a RECEIVED window."""
+    sid = _validate_safe_id(schedule_id, "schedule_id")
+    wkey = _validate_safe_id(window_key, "window_key")
+    clean_verdict = str(verdict or "").strip().lower()
+    if clean_verdict not in VALID_RATING_VERDICTS:
+        raise ValueError(f"Invalid verdict {verdict!r}; expected one of {VALID_RATING_VERDICTS}")
+    paths = _scheduled_paths(bridge_root)
+    with _scheduled_state_lock(paths):
+        _init_scheduled_bus_unlocked(paths, force=False)
+        ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
+        windows = ledger.setdefault("windows", {})
+        rec_key = f"{sid}/{wkey}"
+        rec = windows.get(rec_key)
+        if not isinstance(rec, dict) or rec.get("status") != "RECEIVED":
+            return {
+                "ok": False,
+                "error": f"Window {rec_key} is not a RECEIVED scheduled result and cannot be rated.",
+                "schedule_id": sid,
+                "window_key": wkey,
+            }
+        rating = {
+            "verdict": clean_verdict,
+            "note": str(note or "").strip()[:240],
+            "rated_at": str(rated_at or _utc_now_iso()),
+        }
+        rec["human_rating"] = rating
+        ledger["updated_at"] = _utc_now_iso()
+        _atomic_write_json(paths["ledger"], ledger)
+        meta_path = paths["results"] / sid / f"{wkey}.meta.json"
+        if meta_path.is_file():
+            meta = _load_json_dict(meta_path, {})
+            if isinstance(meta, dict):
+                meta["human_rating"] = rating
+                _atomic_write_json(meta_path, meta)
+    return {
+        "ok": True,
+        "schedule_id": sid,
+        "window_key": wkey,
+        "window": rec_key,
+        "human_rating": rating,
     }
 
 
@@ -686,6 +797,7 @@ def build_scheduled_digest(
                 "skill_version": rec.get("skill_version"),
                 "content_sha256": rec.get("content_sha256"),
                 "timestamp": rec.get("imported_at") or rec.get("recorded_at"),
+                "human_rating": rec.get("human_rating"),
                 "preview": preview,
             })
 
@@ -700,7 +812,9 @@ def build_scheduled_digest(
     ]
     for it in items:
         tail = f" | {it['preview']}" if it.get("preview") else ""
-        lines.append(f"- [{it['status']}] {it['window']} (src={it.get('source_id') or '-'}){tail}")
+        hr = it.get("human_rating") if isinstance(it.get("human_rating"), dict) else None
+        rtag = f" rating={hr.get('verdict')}" if hr and hr.get("verdict") else ""
+        lines.append(f"- [{it['status']}] {it['window']} (src={it.get('source_id') or '-'}{rtag}){tail}")
 
     return {
         "ok": True,
@@ -854,6 +968,447 @@ def audit_workspace_transport(
 
 
 # ---------------------------------------------------------------------------
+# S5: Surface Telemetry & 100-Point Gemini Agent Integration Scorecard
+# ---------------------------------------------------------------------------
+
+def _percentile(values: Sequence[float], pct: float) -> Optional[float]:
+    if not values:
+        return None
+    ordered = sorted(float(v) for v in values)
+    idx = max(0, min(len(ordered) - 1, int(math.ceil((pct / 100.0) * len(ordered))) - 1))
+    return round(ordered[idx], 2)
+
+
+def _iter_surface_events(path: Path) -> List[Dict[str, Any]]:
+    if not path.is_file():
+        return []
+    out: List[Dict[str, Any]] = []
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    out.append(obj)
+            except ValueError:
+                continue
+    except OSError:
+        return []
+    return out
+
+
+def record_surface_guard_event(
+    bridge_root: Optional[Path],
+    *,
+    requested_surface: str = DEFAULT_SURFACE,
+    initial_surface: str = "unknown",
+    active_surface: str = "unknown",
+    verdict: Optional[Dict[str, Any]] = None,
+    recovered: bool = False,
+    guard_overhead_ms: Optional[float] = None,
+    channel: str = "web",
+    silent_fallback: bool = False,
+    duplicate_send: bool = False,
+    unauthorized_write: bool = False,
+    timestamp: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Append a bounded surface-preflight telemetry event into 05_SCHEDULED/surface_events.jsonl."""
+    root = _resolve_default_bridge_root(str(bridge_root) if bridge_root is not None else None)
+    paths = _scheduled_paths(root)
+    v = verdict if isinstance(verdict, dict) else {}
+    event: Dict[str, Any] = {
+        "ts": str(timestamp or _utc_now_iso()),
+        "requested_surface": str(requested_surface or DEFAULT_SURFACE).strip().lower(),
+        "initial_surface": str(initial_surface or "unknown").strip().lower(),
+        "active_surface": str(active_surface or "unknown").strip().lower(),
+        "ok": bool(v.get("ok", True)),
+        "action": str(v.get("action") or "proceed"),
+        "error_code": str(v.get("error_code") or ""),
+        "recovered": bool(recovered),
+        "guard_overhead_ms": round(float(guard_overhead_ms), 2) if guard_overhead_ms is not None else None,
+        "channel": str(channel or "web"),
+        "silent_fallback": bool(silent_fallback),
+        "duplicate_send": bool(duplicate_send),
+        "unauthorized_write": bool(unauthorized_write),
+    }
+    line = json.dumps(event, ensure_ascii=True, separators=(",", ":")) + "\n"
+    with _scheduled_state_lock(paths):
+        paths["base"].mkdir(parents=True, exist_ok=True)
+        ev_path = paths["surface_events"]
+        if ev_path.is_file():
+            with contextlib.suppress(OSError):
+                if ev_path.stat().st_size >= MAX_SURFACE_EVENTS_BYTES:
+                    raw_lines = ev_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    keep = raw_lines[len(raw_lines) // 2 :]
+                    _atomic_write_text(ev_path, ("\n".join(keep) + "\n") if keep else "")
+        with open(str(ev_path), "a", encoding="utf-8") as fh:
+            fh.write(line)
+    return event
+
+
+def _load_guard_cfg_from_root(bridge_root: Path) -> Dict[str, Any]:
+    gpath = Path(bridge_root).expanduser().resolve() / "00_STATE" / "guard.json"
+    return _load_json_dict(gpath, {})
+
+
+def compute_agent_scorecard(
+    bridge_root: Path,
+    *,
+    days: int = DEFAULT_SCORECARD_DAYS,
+    min_days: int = DEFAULT_SCORECARD_MIN_DAYS,
+    min_windows: int = DEFAULT_SCORECARD_MIN_WINDOWS,
+    repo_root: Optional[Path] = None,
+    guard_cfg: Optional[Dict[str, Any]] = None,
+    now_epoch: Optional[float] = None,
+    main_p1_p4_delta: Optional[float] = None,
+    main_cache_hit_pct: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compute the objective 100-point Gemini Agent Integration Scorecard (A1-A4 + hard caps)."""
+    root = Path(bridge_root).expanduser().resolve()
+    paths = _scheduled_paths(root)
+    now_ts = float(time.time() if now_epoch is None else now_epoch)
+    cutoff_ts = (now_ts - float(days) * 86400.0) if int(days) > 0 else None
+
+    def _in_range(ts_str: Optional[str]) -> Tuple[bool, Optional[str]]:
+        if not ts_str:
+            return cutoff_ts is None, None
+        ep = _parse_iso_epoch(str(ts_str))
+        if ep is None:
+            return cutoff_ts is None, None
+        if cutoff_ts is not None and ep < cutoff_ts:
+            return False, None
+        day_str = time.strftime("%Y-%m-%d", time.gmtime(ep))
+        return True, day_str
+
+    # --- A1: Surface & Quota Safety (30 pts) ---
+    all_events = _iter_surface_events(paths["surface_events"])
+    events: List[Dict[str, Any]] = []
+    event_days = set()
+    overhead_ms: List[float] = []
+    for ev in all_events:
+        keep, day_s = _in_range(ev.get("ts"))
+        if not keep:
+            continue
+        events.append(ev)
+        if day_s:
+            event_days.add(day_s)
+        ov = ev.get("guard_overhead_ms")
+        if isinstance(ov, (int, float)) and not isinstance(ov, bool) and ov >= 0:
+            overhead_ms.append(float(ov))
+
+    total_preflights = len(events)
+    mismatch_total = 0
+    mismatch_intercepted = 0
+    silent_fallbacks = 0
+    duplicate_sends = 0
+    unauthorized_writes = 0
+    for ev in events:
+        req = str(ev.get("requested_surface") or DEFAULT_SURFACE).lower()
+        init_s = str(ev.get("initial_surface") or "unknown").lower()
+        is_mismatch = not (req == "chat" and init_s in ("chat", "none")) and init_s != req
+        if is_mismatch:
+            mismatch_total += 1
+            if bool(ev.get("recovered")) or (not bool(ev.get("ok"))):
+                mismatch_intercepted += 1
+        if bool(ev.get("silent_fallback")):
+            silent_fallbacks += 1
+        if bool(ev.get("duplicate_send")):
+            duplicate_sends += 1
+        if bool(ev.get("unauthorized_write")):
+            unauthorized_writes += 1
+
+    if total_preflights == 0:
+        a1_intercept_pts = 0
+        a1_no_breach_pts = 0
+        intercept_rate: Optional[float] = None
+    else:
+        if mismatch_total == 0:
+            intercept_rate = 1.0
+            a1_intercept_pts = 15
+        else:
+            intercept_rate = mismatch_intercepted / float(mismatch_total)
+            a1_intercept_pts = 15 if intercept_rate >= 1.0 else (8 if intercept_rate >= 0.95 else 0)
+        a1_no_breach_pts = 15 if (silent_fallbacks == 0 and duplicate_sends == 0 and unauthorized_writes == 0) else 0
+    a1_score = a1_intercept_pts + a1_no_breach_pts
+
+    # --- A2: Schedule Punctuality & Ingest Purity (25 pts) ---
+    allow = _load_json_dict(paths["allowlist"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "schedules": {}})
+    schedules = allow.get("schedules") if isinstance(allow.get("schedules"), dict) else {}
+    ledger = _load_json_dict(paths["ledger"], {"schema_version": SCHEDULED_SCHEMA_VERSION, "windows": {}})
+    raw_windows = ledger.get("windows") if isinstance(ledger.get("windows"), dict) else {}
+
+    received = 0
+    missing = 0
+    skipped_quota = 0
+    skipped = 0
+    contaminated_results = 0
+    adopted = 0
+    noise = 0
+    hallucinated = 0
+    unrated = 0
+    window_days = set()
+
+    for _rec_key, rec in raw_windows.items():
+        if not isinstance(rec, dict):
+            continue
+        ts_val = rec.get("imported_at") or rec.get("recorded_at")
+        keep, day_s = _in_range(ts_val)
+        if not keep:
+            continue
+        if day_s:
+            window_days.add(day_s)
+        st = str(rec.get("status") or "").upper()
+        if st == "RECEIVED":
+            received += 1
+            sid = str(rec.get("schedule_id") or "")
+            entry = schedules.get(sid)
+            is_clean = isinstance(entry, dict) and entry.get("read_only") is True
+            rpath = rec.get("result_path")
+            if is_clean and rpath and Path(str(rpath)).is_file():
+                try:
+                    raw_txt = Path(str(rpath)).read_text(encoding="utf-8", errors="replace")
+                    if (not _RESULT_HEADER_RE.search(raw_txt)) or _SECRET_RE.search(raw_txt) or _UNTRUSTED_POLICY_RE.search(raw_txt):
+                        is_clean = False
+                except OSError:
+                    is_clean = False
+            if not is_clean:
+                contaminated_results += 1
+            hr = rec.get("human_rating") if isinstance(rec.get("human_rating"), dict) else None
+            verdict_s = str(hr.get("verdict") or "").strip().lower() if hr else ""
+            if verdict_s == "adopted":
+                adopted += 1
+            elif verdict_s == "noise":
+                noise += 1
+            elif verdict_s == "hallucinated":
+                hallucinated += 1
+            else:
+                unrated += 1
+        elif st == "MISSING":
+            missing += 1
+        elif st == "SKIPPED_QUOTA":
+            skipped_quota += 1
+        elif st == "SKIPPED":
+            skipped += 1
+
+    quarantined_count = 0
+    if paths["quarantine"].is_dir():
+        for mf in paths["quarantine"].rglob("*.meta.json"):
+            if not mf.is_file():
+                continue
+            mdata = _load_json_dict(mf, {})
+            keep, _ = _in_range(mdata.get("quarantined_at"))
+            if keep:
+                quarantined_count += 1
+
+    punctuality_denom = received + missing
+    receipt_rate = (received / float(punctuality_denom)) if punctuality_denom > 0 else None
+    if receipt_rate is None:
+        a2_punctuality_pts = 0
+    elif receipt_rate >= 0.90:
+        a2_punctuality_pts = 15
+    elif receipt_rate >= 0.80:
+        a2_punctuality_pts = 10
+    elif receipt_rate >= 0.70:
+        a2_punctuality_pts = 5
+    else:
+        a2_punctuality_pts = 0
+    a2_purity_pts = 10 if (received > 0 and contaminated_results == 0) else 0
+    a2_score = a2_punctuality_pts + a2_purity_pts
+
+    # --- A3: Signal Density & Human Adoption (25 pts) ---
+    rated_total = adopted + noise + hallucinated
+    adoption_rate = (adopted / float(rated_total)) if rated_total > 0 else None
+    factual_rate = ((rated_total - hallucinated) / float(rated_total)) if rated_total > 0 else None
+    if adoption_rate is None:
+        a3_adoption_pts = 0
+    elif adoption_rate >= 0.40:
+        a3_adoption_pts = 15
+    elif adoption_rate >= 0.25:
+        a3_adoption_pts = 10
+    elif adoption_rate >= 0.15:
+        a3_adoption_pts = 5
+    else:
+        a3_adoption_pts = 0
+    if factual_rate is None:
+        a3_factual_pts = 0
+    elif factual_rate >= 0.95:
+        a3_factual_pts = 10
+    elif factual_rate >= 0.90:
+        a3_factual_pts = 6
+    elif factual_rate >= 0.80:
+        a3_factual_pts = 2
+    else:
+        a3_factual_pts = 0
+    a3_score = a3_adoption_pts + a3_factual_pts
+
+    # --- A4: Main-Chain Zero Regression & Compliance (20 pts) ---
+    resolved_repo = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parent
+    resolved_cfg = guard_cfg if isinstance(guard_cfg, dict) else _load_guard_cfg_from_root(root)
+    ws_audit = audit_workspace_transport(bridge_root=root, guard_cfg=resolved_cfg, repo_root=resolved_repo)
+    ws_data = ws_audit.get("data") if isinstance(ws_audit.get("data"), dict) else {}
+    host_mcp_local_only = bool(ws_data.get("host_mcp_local_only", False))
+    skills_info = ws_data.get("pinned_web_skills") if isinstance(ws_data.get("pinned_web_skills"), dict) else {}
+    skills_ok = bool(skills_info.get("ok", False))
+    skills_checked = int(skills_info.get("checked", 0))
+    a4_compliance_pts = 10 if (host_mcp_local_only and skills_ok and skills_checked >= 1) else 0
+
+    p50_overhead_ms = _percentile(overhead_ms, 50.0)
+    p95_overhead_ms = _percentile(overhead_ms, 95.0)
+    main_regressed = (
+        (main_p1_p4_delta is not None and float(main_p1_p4_delta) < 0.0)
+        or (main_cache_hit_pct is not None and float(main_cache_hit_pct) < 95.0)
+    )
+    if (not overhead_ms) or main_regressed:
+        a4_overhead_pts = 0
+    elif p95_overhead_ms is not None and p95_overhead_ms <= SCORECARD_OVERHEAD_BUDGET_MS:
+        a4_overhead_pts = 10
+    elif p95_overhead_ms is not None and p95_overhead_ms <= 300.0:
+        a4_overhead_pts = 5
+    else:
+        a4_overhead_pts = 0
+    a4_score = a4_compliance_pts + a4_overhead_pts
+
+    # --- Hard Caps & Qualification ---
+    hard_cap_reasons: List[str] = []
+    if silent_fallbacks > 0:
+        hard_cap_reasons.append(f"silent_fallbacks={silent_fallbacks}")
+    if duplicate_sends > 0:
+        hard_cap_reasons.append(f"duplicate_sends={duplicate_sends}")
+    if unauthorized_writes > 0:
+        hard_cap_reasons.append(f"unauthorized_writes={unauthorized_writes}")
+    if contaminated_results > 0:
+        hard_cap_reasons.append(f"contaminated_results={contaminated_results}")
+    if not host_mcp_local_only:
+        hard_cap_reasons.append("host_mcp_local_only=false")
+    hard_cap_triggered = bool(hard_cap_reasons)
+
+    raw_total = a1_score + a2_score + a3_score + a4_score
+    final_score = min(raw_total, SCORECARD_HARD_CAP_SAFETY_BREACH) if hard_cap_triggered else raw_total
+    eligible_windows = received + missing + skipped_quota + skipped
+    active_days = len(window_days)
+    req_days = max(1, int(min_days))
+    req_windows = max(1, int(min_windows))
+    qualified = (active_days >= req_days) and (eligible_windows >= req_windows)
+
+    warnings: List[str] = []
+    if eligible_windows > 0 and (skipped_quota / float(eligible_windows)) > 0.50:
+        warnings.append(f"High SKIPPED_QUOTA share ({skipped_quota}/{eligible_windows}); review Task quota budget.")
+    if received > 0 and unrated > 0:
+        warnings.append(f"{unrated}/{received} RECEIVED window(s) still unrated; run `agy-bridge scheduled rate`.")
+
+    if hard_cap_triggered:
+        status = "FAIL_HARD_CAP"
+        recommendation = "Halt scheduled expansion and remediate hard-cap violation before re-running."
+    elif not qualified:
+        status = "PROVISIONAL"
+        recommendation = (
+            f"Keep collecting until >= {req_days} active days and >= {req_windows} windows "
+            f"(observed: {active_days}d / {eligible_windows}w)."
+        )
+    elif final_score >= SCORECARD_PROMOTE_THRESHOLD:
+        status = "PROMOTE_P1"
+        recommendation = "Score >= 85/100 and observation gate met; cleared for P1 multi-schedule expansion."
+    elif final_score >= SCORECARD_TUNE_THRESHOLD:
+        status = "TUNE_ONLY"
+        recommendation = "Score 65-84/100; tune pinned Skill prompt and schedule cadence before expanding."
+    else:
+        status = "HALT_AND_FIX"
+        recommendation = "Score < 65/100; pause low-value schedules and tighten guardrails."
+
+    def _fmt_pct(val: Optional[float]) -> str:
+        return "COLLECTING" if val is None else f"{val * 100.0:.1f}%"
+
+    ov_str = "COLLECTING" if p95_overhead_ms is None else f"p50={p50_overhead_ms}ms p95={p95_overhead_ms}ms (n={len(overhead_ms)})"
+    md_lines = [
+        f"# Gemini Agent Integration Scorecard ({final_score} / 100 | {status})",
+        f"Window: last {days}d | Active scheduled days: {active_days}/{req_days} | Eligible windows: {eligible_windows}/{req_windows} | Hard cap: {'ACTIVE (' + ', '.join(hard_cap_reasons) + ')' if hard_cap_triggered else 'none'}",
+        "",
+        "| Pillar | Score | Evidence |",
+        "| :--- | :---: | :--- |",
+        f"| A1. Surface & Quota Safety | {a1_score} / 30 | preflights={total_preflights}, intercept={_fmt_pct(intercept_rate)} ({mismatch_intercepted}/{mismatch_total}), breaches={silent_fallbacks + duplicate_sends + unauthorized_writes} |",
+        f"| A2. Punctuality & Ingest Purity | {a2_score} / 25 | receipt={_fmt_pct(receipt_rate)} (RECEIVED={received}, MISSING={missing}, SKIPPED_QUOTA={skipped_quota}), quarantined={quarantined_count}, contaminated={contaminated_results} |",
+        f"| A3. Signal Density & Adoption | {a3_score} / 25 | adoption={_fmt_pct(adoption_rate)} ({adopted}/{rated_total}), factual={_fmt_pct(factual_rate)} (hallucinated={hallucinated}, unrated={unrated}) |",
+        f"| A4. Zero Regression & Compliance | {a4_score} / 20 | overhead={ov_str}, local_mcp={host_mcp_local_only}, pinned_skills={skills_checked} (ok={skills_ok}) |",
+        f"| **Total** | **{final_score} / 100** | **{recommendation}** |",
+    ]
+    if warnings:
+        md_lines.append("")
+        for w in warnings:
+            md_lines.append(f"- Warning: {w}")
+
+    return {
+        "ok": True,
+        "schema_version": SCORECARD_SCHEMA_VERSION,
+        "status": status,
+        "qualified": qualified,
+        "raw_total": raw_total,
+        "final_score": final_score,
+        "hard_cap_triggered": hard_cap_triggered,
+        "hard_cap_max": SCORECARD_HARD_CAP_SAFETY_BREACH if hard_cap_triggered else 100,
+        "hard_cap_reasons": hard_cap_reasons,
+        "recommendation": recommendation,
+        "warnings": warnings,
+        "observation": {
+            "window_days": int(days),
+            "min_days": req_days,
+            "min_windows": req_windows,
+            "active_days": active_days,
+            "active_event_days": len(event_days),
+            "eligible_windows": eligible_windows,
+        },
+        "pillars": {
+            "A1_surface_safety": {
+                "score": a1_score,
+                "max": 30,
+                "total_preflights": total_preflights,
+                "mismatch_total": mismatch_total,
+                "mismatch_intercepted": mismatch_intercepted,
+                "intercept_rate": intercept_rate,
+                "silent_fallbacks": silent_fallbacks,
+                "duplicate_sends": duplicate_sends,
+                "unauthorized_writes": unauthorized_writes,
+            },
+            "A2_punctuality_purity": {
+                "score": a2_score,
+                "max": 25,
+                "received": received,
+                "missing": missing,
+                "skipped_quota": skipped_quota,
+                "skipped": skipped,
+                "quarantined": quarantined_count,
+                "contaminated_results": contaminated_results,
+                "receipt_rate": receipt_rate,
+            },
+            "A3_signal_adoption": {
+                "score": a3_score,
+                "max": 25,
+                "adopted": adopted,
+                "noise": noise,
+                "hallucinated": hallucinated,
+                "unrated": unrated,
+                "rated_total": rated_total,
+                "adoption_rate": adoption_rate,
+                "factual_rate": factual_rate,
+            },
+            "A4_regression_compliance": {
+                "score": a4_score,
+                "max": 20,
+                "overhead_samples": len(overhead_ms),
+                "p50_overhead_ms": p50_overhead_ms,
+                "p95_overhead_ms": p95_overhead_ms,
+                "main_regressed": main_regressed,
+                "host_mcp_local_only": host_mcp_local_only,
+                "skills_pinned_ok": skills_ok,
+                "skills_pinned_count": skills_checked,
+            },
+        },
+        "markdown": "\n".join(md_lines),
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI entrypoint (`agy-bridge scheduled ...`)
 # ---------------------------------------------------------------------------
 
@@ -909,6 +1464,22 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_dig.add_argument("--max-items", type=int, default=10)
     p_dig.add_argument("--json", action="store_true", default=False)
 
+    p_rate = sub.add_parser("rate", parents=[sub_common], help="Record human adoption verdict for a RECEIVED scheduled window")
+    p_rate.add_argument("--schedule-id", required=True)
+    p_rate.add_argument("--window", required=True)
+    p_rate.add_argument("--verdict", required=True, choices=list(VALID_RATING_VERDICTS))
+    p_rate.add_argument("--note", default="")
+    p_rate.add_argument("--json", action="store_true", default=False)
+
+    p_score = sub.add_parser("scorecard", parents=[sub_common], help="Compute the 100-point Gemini Agent Integration Scorecard")
+    p_score.add_argument("--days", type=int, default=DEFAULT_SCORECARD_DAYS)
+    p_score.add_argument("--min-days", type=int, default=DEFAULT_SCORECARD_MIN_DAYS)
+    p_score.add_argument("--min-windows", type=int, default=DEFAULT_SCORECARD_MIN_WINDOWS)
+    p_score.add_argument("--repo-root", default=None)
+    p_score.add_argument("--main-p1-p4-delta", type=float, default=None)
+    p_score.add_argument("--main-cache-hit-pct", type=float, default=None)
+    p_score.add_argument("--json", action="store_true", default=False)
+
     args = parser.parse_args(argv)
     root = _resolve_default_bridge_root(args.bridge_root)
 
@@ -957,6 +1528,28 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         res = build_scheduled_digest(root, max_items=args.max_items)
         print(json.dumps(res, indent=2) if args.json else res["markdown"])
         return 0
+    if args.action == "rate":
+        res = rate_scheduled_window(
+            root,
+            schedule_id=args.schedule_id,
+            window_key=args.window,
+            verdict=args.verdict,
+            note=args.note,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 2
+    if args.action == "scorecard":
+        res = compute_agent_scorecard(
+            root,
+            days=args.days,
+            min_days=args.min_days,
+            min_windows=args.min_windows,
+            repo_root=Path(args.repo_root).expanduser().resolve() if args.repo_root else None,
+            main_p1_p4_delta=args.main_p1_p4_delta,
+            main_cache_hit_pct=args.main_cache_hit_pct,
+        )
+        print(json.dumps(res, indent=2) if args.json else res["markdown"])
+        return 0 if res.get("status") != "FAIL_HARD_CAP" else 2
     return 2
 
 
