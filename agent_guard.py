@@ -892,6 +892,19 @@ def verify_pinned_web_skills(repo_root: Path) -> Dict[str, Any]:
             )
         if _CJK_OR_EMOJI_RE.search(ttext) or _SECRET_RE.search(ttext) or _HOST_PATH_RE.search(ttext):
             failures.append(f"pinned_web_skills: {mpath.parent.name}/{tfile} failed hygiene check")
+        fm_match = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n", ttext, re.S)
+        if not fm_match:
+            failures.append(f"pinned_web_skills: {mpath.parent.name}/{tfile} missing YAML frontmatter ('---' with name and description)")
+        else:
+            fm_body = fm_match.group(1)
+            nm_m = re.search(r"(?m)^name:\s*([A-Za-z0-9._-]+)\s*$", fm_body)
+            desc_m = re.search(r"(?m)^description:\s*(.+?)\s*$", fm_body)
+            if not nm_m or not re.match(r"^[a-z0-9]+(?:-[a-z0-9]+)*$", nm_m.group(1)):
+                failures.append(f"pinned_web_skills: {mpath.parent.name}/{tfile} frontmatter 'name' must be kebab-case")
+            elif nm_m.group(1) != str(data.get("skill_name") or "").strip():
+                failures.append(f"pinned_web_skills: {mpath.parent.name}/{tfile} frontmatter 'name' does not match manifest skill_name")
+            if not desc_m or not desc_m.group(1).strip():
+                failures.append(f"pinned_web_skills: {mpath.parent.name}/{tfile} frontmatter missing non-empty 'description'")
         if "# Result:" not in ttext:
             failures.append(f"pinned_web_skills: {mpath.parent.name}/{tfile} missing '# Result:' output contract")
         verified.append({

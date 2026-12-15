@@ -431,6 +431,7 @@ def test_pinned_web_skill_manifest_verifies_on_repo_and_catches_drift(tmp_path: 
     drifted = agent_guard.verify_pinned_web_skills(tmp_path)
     assert drifted["ok"] is False
     assert any("template_sha256 mismatch" in f for f in drifted["failures"])
+    assert any("missing YAML frontmatter" in f for f in drifted["failures"])
 
 
 def test_workspace_transport_audit_rejects_remote_host_mcp_exposure(tmp_path: Path) -> None:
