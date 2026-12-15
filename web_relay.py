@@ -2448,11 +2448,13 @@ class GeminiRelayDriver:
         _sg_t0 = time.monotonic()
         surf_snap = None
         try:
-            if hasattr(self.t, "_install_agy_dom_chunked"):
-                self.t._install_agy_dom_chunked(gemini_dom_js.AGY_DOM_JS.strip())
-            else:
-                self.t.eval_js("Boolean((" + gemini_dom_js.AGY_DOM_JS.strip() + ")(null))")
-            surf_snap = self.t.eval_js("window.__agyDom && window.__agyDom.probeSurfaceGuard ? window.__agyDom.probeSurfaceGuard() : null")
+            surf_snap = self.t.eval_js("window.__agyDom && window.__agyDom.__v === 2 && window.__agyDom.probeSurfaceGuard ? window.__agyDom.probeSurfaceGuard() : null")
+            if not isinstance(surf_snap, dict):
+                if hasattr(self.t, "_install_agy_dom_chunked"):
+                    self.t._install_agy_dom_chunked(gemini_dom_js.AGY_DOM_JS.strip())
+                else:
+                    self.t.eval_js("Boolean((" + gemini_dom_js.AGY_DOM_JS.strip() + ")(null))")
+                surf_snap = self.t.eval_js("window.__agyDom && window.__agyDom.probeSurfaceGuard ? window.__agyDom.probeSurfaceGuard() : null")
         except Exception:
             surf_snap = None
         if isinstance(surf_snap, dict):

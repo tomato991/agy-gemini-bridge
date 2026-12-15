@@ -208,8 +208,8 @@ def test_insert_and_send_harness_blocks_task_quota_and_switches_to_chat(
         def sleep(self, _s: float) -> None:
             return None
 
-    # 1. Quota banner blocks submit with zero Send click and uses chunked DOM installer when available
-    tr_blocked = FakeTransport([{
+    # 1. Quota banner blocks submit with zero Send click and uses chunked DOM installer when __v=2 missing
+    tr_blocked = FakeTransport([None, {
         "active_surface": "chat",
         "has_limit_banner": True,
         "limit_banner_text": "Limit reached. Resets 10:58 PM",
