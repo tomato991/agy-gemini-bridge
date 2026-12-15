@@ -173,12 +173,23 @@ def test_quota_reset_hint_parsed_best_effort_without_inventing_times() -> None:
     assert hint2 is None
 
 
-def test_insert_and_send_harness_blocks_task_quota_and_switches_to_chat() -> None:
+def test_insert_and_send_harness_blocks_task_quota_and_switches_to_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGY_BRIDGE_ROOT", str(tmp_path))
+
     class FakeTransport:
-        def __init__(self, snaps: List[Dict[str, Any]]) -> None:
+        def __init__(self, snaps: List[Dict[str, Any]], *, chunked: bool = False) -> None:
             self.snaps = list(snaps)
             self.clicked_chat = 0
             self.sent_clicks = 0
+            self.chunked_calls = 0
+            if chunked:
+                self._install_agy_dom_chunked = self._do_chunked  # type: ignore[attr-defined]
+
+        def _do_chunked(self, _src: str = "") -> bool:
+            self.chunked_calls += 1
+            return True
 
         def eval_js(self, expr: str, *_args: Any) -> Any:
             if "probeSurfaceGuard" in expr:
@@ -189,7 +200,7 @@ def test_insert_and_send_harness_blocks_task_quota_and_switches_to_chat() -> Non
             if "clickSendButton" in expr:
                 self.sent_clicks += 1
                 return True
-            return 0
+            return True
 
         def call_js(self, *_args: Any) -> Any:
             return {"ok": True, "text": ""}
@@ -197,15 +208,16 @@ def test_insert_and_send_harness_blocks_task_quota_and_switches_to_chat() -> Non
         def sleep(self, _s: float) -> None:
             return None
 
-    # 1. Quota banner blocks submit with zero Send click
-    tr_blocked = FakeTransport([{
+    # 1. Quota banner blocks submit with zero Send click and uses chunked DOM installer when __v=2 missing
+    tr_blocked = FakeTransport([None, {
         "active_surface": "chat",
         "has_limit_banner": True,
         "limit_banner_text": "Limit reached. Resets 10:58 PM",
-    }])
+    }], chunked=True)
     drv = web_relay.GeminiRelayDriver(tr_blocked)
     with pytest.raises(web_relay.WebRelayError, match="TASK_QUOTA_EXHAUSTED"):
         drv.insert_and_send_harness("hello")
+    assert tr_blocked.chunked_calls == 1
     assert tr_blocked.sent_clicks == 0
 
     # 2. Task toggle still stuck after clickChatSurface aborts fail-closed with zero Send click
@@ -218,6 +230,15 @@ def test_insert_and_send_harness_blocks_task_quota_and_switches_to_chat() -> Non
         drv2.insert_and_send_harness("hello")
     assert tr_stuck.clicked_chat == 1
     assert tr_stuck.sent_clicks == 0
+
+    # 3. Telemetry wrote to isolated tmp_path, never default host
+    ev_path = tmp_path / "05_SCHEDULED" / "surface_events.jsonl"
+    assert ev_path.is_file()
+    rows = [json.loads(ln) for ln in ev_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 2
+    assert rows[0]["error_code"] == "TASK_QUOTA_EXHAUSTED"
+    assert rows[1]["error_code"] == "SURFACE_MISMATCH"
+    assert rows[0]["channel"] == "browser-harness"
 
 
 def test_ego_browser_script_and_dom_js_valid_syntax() -> None:
@@ -719,3 +740,52 @@ def test_surface_event_nonfinite_overhead_rotation_and_cli_error_exit(
     ])
     assert rc_bad_id == 2
     assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+def test_payload_surface_telemetry_and_pytest_host_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Under pytest without AGY_BRIDGE_ROOT or explicit bridge_root, never touch real host surface_events.jsonl
+    monkeypatch.delenv("AGY_BRIDGE_ROOT", raising=False)
+    default_ev = Path.home() / ".local" / "share" / "agy-gemini-bridge" / "bridge_work" / "05_SCHEDULED" / "surface_events.jsonl"
+    before_bytes = default_ev.stat().st_size if default_ev.is_file() else -1
+    agent_guard.record_surface_guard_event(None, initial_surface="chat", active_surface="chat", guard_overhead_ms=12.0)
+    after_bytes = default_ev.stat().st_size if default_ev.is_file() else -1
+    assert after_bytes == before_bytes
+
+    # Explicit payload recording wires ego-browser / ego-browser-warm into scorecard A1 & A4
+    web_relay._record_surface_guard_from_payload(
+        {"ok": True, "surface_guard": {
+            "requested_surface": "chat", "initial_surface": "task", "active_surface": "chat",
+            "ok": True, "action": "proceed", "error_code": "", "recovered": True, "guard_overhead_ms": 31.5,
+        }},
+        channel="ego-browser-warm",
+        bridge_root=tmp_path,
+    )
+    sc = agent_guard.compute_agent_scorecard(tmp_path, days=7, repo_root=REPO_ROOT, guard_cfg={})
+    assert sc["pillars"]["A1_surface_safety"]["score"] == 30
+    assert sc["pillars"]["A1_surface_safety"]["mismatch_intercepted"] == 1
+    assert sc["pillars"]["A4_regression_compliance"]["score"] == 20
+    assert sc["pillars"]["A4_regression_compliance"]["p95_overhead_ms"] == 31.5
+    assert sc["final_score"] == 50
+
+    # Verify ego-browser & warm-pool JS scripts contain surface_guard propagation
+    ego_js = web_relay._build_ego_browser_relay_script(
+        task_id="sg_js_1", task_text="hi", attachments=(), assets_out_dir="",
+        gemini_url="https://gemini.google.com/app", candidates=["4 Hydrogen"], thinking="High", timeout=60,
+    )
+    assert "page.__agyLastSurfaceGuard" in ego_js and "surface_guard:" in ego_js
+    import relay_daemon
+    warm_js = relay_daemon._build_warm_pool_worker_script(
+        worker_sock_path="/tmp/fake.sock", task_space_name="test", pool_size=1,
+        default_gemini_url="https://gemini.google.com/app", prewarm_on_start=False,
+    )
+    assert "page.__agyLastSurfaceGuard" in warm_js and "surface_guard:" in warm_js
+    node_bin = shutil.which("node")
+    if node_bin:
+        for js_src in (ego_js, warm_js):
+            chk = subprocess.run(
+                [node_bin, "-e", "const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor; new AsyncFunction(process.argv[1]);", js_src],
+                capture_output=True, text=True, check=False,
+            )
+            assert chk.returncode == 0, chk.stderr

@@ -1044,6 +1044,8 @@ def record_surface_guard_event(
         "duplicate_send": bool(duplicate_send),
         "unauthorized_write": bool(unauthorized_write),
     }
+    if bridge_root is None and os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("AGY_BRIDGE_ROOT", "").strip():
+        return event
     line = json.dumps(event, ensure_ascii=True, separators=(",", ":")) + "\n"
     with _scheduled_state_lock(paths):
         paths["base"].mkdir(parents=True, exist_ok=True)

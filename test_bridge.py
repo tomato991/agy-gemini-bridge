@@ -4471,6 +4471,8 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
             tool_clicks: list[str] = []
 
             def fake_js(expr: str):
+                if "__agyDomChunks" in expr:
+                    return 1
                 if "authSel" in expr and "accounts.google.com" in expr and "return state" not in expr:
                     return ""
                 if "bard-mode-menu-button" in expr and "getBoundingClientRect" in expr:
