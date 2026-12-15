@@ -12,7 +12,7 @@ if _THIS_DIR not in sys.path:
 import autopilot, guard_ops, web_relay  # noqa: E402
 from _bridge_util import _home_dir, _parse_proc_stat_entry, _probe_tcp_loopback, load_guard_config_file, load_guard_config_normalized, normalize_browser_policy as _norm_bp, normalize_trigger_sensitivity as _norm_ts  # noqa: E402
 
-DX_OPS_VERSION = "3.2.0"
+DX_OPS_VERSION = "3.3.0"
 VALID_BROWSER_POLICIES, SETUP_BROWSER_POLICIES = ("existing-only", "existing-first", "warm-pool"), ("auto", "existing-only", "existing-first", "warm-pool")
 VALID_TRIGGER_SENSITIVITIES, DEFAULT_TRIGGER_SENSITIVITY = ("conservative", "balanced", "proactive"), "balanced"
 _GEMINI_PROBE_URL = "https://gemini.google.com/app"

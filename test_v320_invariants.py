@@ -1,4 +1,4 @@
-"""Poteto Delusional Sprint v3.2.0 property & invariant tests.
+"""Poteto Delusional Sprint v3.3.0 property & invariant tests.
 
 Written test-first to convert real production bugs, platform flakes, and
 performance/memory/disk bounds into permanent executable regression gates.

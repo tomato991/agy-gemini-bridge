@@ -3,7 +3,7 @@
   "name": "io.github.tomato991/agy-gemini-bridge",
   "title": "AGY Gemini Bridge",
   "description": "Zero-dependency MIT token-reduction bridge, Sidecar digest cache, and MCP server for 9 AI coding agents (OpenCode, Pi, omp, Amp, Hermes, OpenClaw, fx, Claude Code, AGY) offloading heavy context to Web Gemini or local LLMs.",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "websiteUrl": "https://github.com/tomato991/agy-gemini-bridge",
   "repository": {
     "url": "https://github.com/tomato991/agy-gemini-bridge",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "agy-gemini-bridge",
-      "version": "3.2.0",
+      "version": "3.3.0",
       "runtimeHint": "python3",
       "transport": {
         "type": "stdio"

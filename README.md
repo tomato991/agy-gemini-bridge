@@ -2,7 +2,7 @@
 
 # agy-gemini-bridge
 
-[![Release](https://img.shields.io/badge/release-v3.2.0-blue.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v3.3.0-blue.svg)](CHANGELOG.md)
 [![CI](https://github.com/tomato991/agy-gemini-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/tomato991/agy-gemini-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+ Zero Deps](https://img.shields.io/badge/python-3.8%2B%20stdlib%20only-3776AB.svg)](pyproject.toml)

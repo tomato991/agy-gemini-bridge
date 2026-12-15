@@ -39,7 +39,7 @@ def __getattr__(name: str) -> Any:
 
 _mod = lambda name: globals()[name] if name in globals() else __getattr__(name)
 
-BRIDGE_VERSION = "3.2.0"
+BRIDGE_VERSION = "3.3.0"
 SNAPSHOT_EXCLUDED_DIRS = frozenset(".git .cache .local .conda .cargo .npm .rustup .gradle .m2 target __pycache__ .pytest_cache .mypy_cache .ruff_cache node_modules .venv venv build dist bridge_work telemetry".split())
 _BROAD_UNSCOPED_ROOT_PATHS = ("/tmp", "/var", "/var/tmp", "/usr", "/opt", "/etc", "/proc", "/sys", "/dev", "/home")
 SNAPSHOT_EXCLUDED_FILE_NAMES = frozenset(("relay.log", "relay.start.lock"))
@@ -64,7 +64,7 @@ GEM_DYNAMIC_SLOT_FILES = ("02_ACTIVE_TASK.txt", "03_CODE_SNAPSHOT.txt", "04_LATE
 GEM_SLOT_FILES = ("01_PROTOCOL.txt",) + GEM_DYNAMIC_SLOT_FILES
 GEM_IDLE_PLACEHOLDERS = {"02_ACTIVE_TASK.txt": "(idle - no active task packed; run `agy-bridge pack`)\n", "03_CODE_SNAPSHOT.txt": "(idle - no active code snapshot packed)\n", "04_LATEST_DIFF.txt": "(no diff requested)\n", "05_CONTEXT_EXTRA.txt": "(idle - no extra context attached)\n"}
 
-PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v3.2.0)
+PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v3.3.0)
 
 7-folder relay bus: `00_STATE/{PROTOCOL.md,LEASE.json,MANIFEST.json}`, `01_INBOX/<id>.md`, `02_OUTBOX/<id>.result.md`, `03_ARCHIVE/<id>/`, `04_SNAPSHOTS/<repo>/`, `05_SCHEDULED/`, `06_GEM_SLOTS/*`.
 1. Read: Gems bound to `06_GEM_SLOTS/*` or `@Google Drive` reading `01_INBOX/` and `04_SNAPSHOTS/` see in-place updates.
