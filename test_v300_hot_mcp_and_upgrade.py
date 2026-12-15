@@ -148,7 +148,7 @@ class HotMcpAndUpgradeTests(unittest.TestCase):
             self.assertEqual(init_reply["id"], 1)
             self.assertEqual(init_reply["result"]["protocolVersion"], "2025-03-26")
             self.assertEqual(init_reply["result"]["capabilities"]["tools"]["listChanged"], True)
-            self.assertEqual(init_reply["result"]["serverInfo"]["version"], "3.3.0")
+            self.assertEqual(init_reply["result"]["serverInfo"]["version"], "3.4.0")
 
             _send_ndjson(
                 proc,
@@ -649,7 +649,7 @@ class HotMcpAndUpgradeTests(unittest.TestCase):
         # pyproject.toml metadata check
         pyproj = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "agy-gemini-bridge"', pyproj)
-        self.assertIn('version = "3.3.0"', pyproj)
+        self.assertIn('version = "3.4.0"', pyproj)
         self.assertIn('agy-bridge = "bridge:main"', pyproj)
         self.assertIn('bridge-usage = "upgrade_ops:bridge_usage_main"', pyproj)
 
@@ -686,7 +686,7 @@ class HotMcpAndUpgradeTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn(f'SERVER_VERSION = "{upgrade_ops.UPGRADE_OPS_VERSION}"', mcp_srv_src)
-        self.assertEqual(upgrade_ops.UPGRADE_OPS_VERSION, "3.3.0")
+        self.assertEqual(upgrade_ops.UPGRADE_OPS_VERSION, "3.4.0")
 
         origin_dir = self.tmp_path / "origin_ver.git"
         work_dir = self.tmp_path / "repo_ver"
@@ -716,7 +716,7 @@ class HotMcpAndUpgradeTests(unittest.TestCase):
 
         custom_srv = work_dir / "plugins" / "agy-gemini-bridge" / "scripts" / "mcp_server.py"
         custom_srv.write_text(
-            custom_srv.read_text(encoding="utf-8").replace('SERVER_VERSION = "3.3.0"', 'SERVER_VERSION = "3.2.9"'),
+            custom_srv.read_text(encoding="utf-8").replace('SERVER_VERSION = "3.4.0"', 'SERVER_VERSION = "3.2.9"'),
             encoding="utf-8",
         )
         subprocess.run(["git", "-C", str(work_dir), "add", "-A"], check=True, capture_output=True)

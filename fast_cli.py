@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os, sys
 
-_VERSION = "3.3.0"
+_VERSION = "3.4.0"
 _FAST_SUBCOMMANDS = frozenset("help version --version presets lint gc eval-context upgrade patch-apply factory land doctor setup pools guard status stats usage ask digest jobs fanout swarm-brief sidecar collab scheduled worker-canary".split())
 _HELP_TEXT = (
     "usage: agy-bridge [-h] [--bridge-root BRIDGE_ROOT] [--remote REMOTE] [--no-sync]\n"

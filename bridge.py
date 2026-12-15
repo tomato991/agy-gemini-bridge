@@ -39,7 +39,7 @@ def __getattr__(name: str) -> Any:
 
 _mod = lambda name: globals()[name] if name in globals() else __getattr__(name)
 
-BRIDGE_VERSION = "3.3.0"
+BRIDGE_VERSION = "3.4.0"
 SNAPSHOT_EXCLUDED_DIRS = frozenset(".git .cache .local .conda .cargo .npm .rustup .gradle .m2 target __pycache__ .pytest_cache .mypy_cache .ruff_cache node_modules .venv venv build dist bridge_work telemetry".split())
 _BROAD_UNSCOPED_ROOT_PATHS = ("/tmp", "/var", "/var/tmp", "/usr", "/opt", "/etc", "/proc", "/sys", "/dev", "/home")
 SNAPSHOT_EXCLUDED_FILE_NAMES = frozenset(("relay.log", "relay.start.lock"))
@@ -64,7 +64,7 @@ GEM_DYNAMIC_SLOT_FILES = ("02_ACTIVE_TASK.txt", "03_CODE_SNAPSHOT.txt", "04_LATE
 GEM_SLOT_FILES = ("01_PROTOCOL.txt",) + GEM_DYNAMIC_SLOT_FILES
 GEM_IDLE_PLACEHOLDERS = {"02_ACTIVE_TASK.txt": "(idle - no active task packed; run `agy-bridge pack`)\n", "03_CODE_SNAPSHOT.txt": "(idle - no active code snapshot packed)\n", "04_LATEST_DIFF.txt": "(no diff requested)\n", "05_CONTEXT_EXTRA.txt": "(idle - no extra context attached)\n"}
 
-PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v3.3.0)
+PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v3.4.0)
 
 7-folder relay bus: `00_STATE/{PROTOCOL.md,LEASE.json,MANIFEST.json}`, `01_INBOX/<id>.md`, `02_OUTBOX/<id>.result.md`, `03_ARCHIVE/<id>/`, `04_SNAPSHOTS/<repo>/`, `05_SCHEDULED/`, `06_GEM_SLOTS/*`.
 1. Read: Gems bound to `06_GEM_SLOTS/*` or `@Google Drive` reading `01_INBOX/` and `04_SNAPSHOTS/` see in-place updates.
@@ -2441,6 +2441,7 @@ _CLI_SPECS = (
     ("sidecar", "Manage out-of-band Swarm Sidecar co-processor (start | stop | status | once | watch-swarm)", (("action", {"nargs": "?", "default": "status", "choices": ("start", "stop", "status", "once", "watch-swarm")}), "--foreground!", "--interval:float", "--timeout:float", "--dry-run!", "--board", "--poll-interval:float", "--max-chars:int", "--json!")),
     ("collab", "agy-bridge collab {start,report,finish,list,render,wt} (SQLite WAL sessions & .worktrees)", (("cli_args", {"nargs": "REMAINDER", "default": []}),)),
     ("scheduled", "agy-bridge scheduled {init,allow,import,record-skip,digest} (validated 05_SCHEDULED cloud results & quarantine)", (("cli_args", {"nargs": "REMAINDER", "default": []}),)),
+    ("intel", "agy-bridge intel {sync,list,review,promote} (proactive external research & paper intel bus)", (("cli_args", {"nargs": "REMAINDER", "default": []}),)),
 )
 
 def _parse_opt(spec: Any, track_cls: Any = None) -> Tuple[str, Dict[str, Any]]:
@@ -2636,6 +2637,13 @@ def cmd_scheduled(args: argparse.Namespace) -> int:
     if (br := getattr(args, "bridge_root", None)) is not None and str(br).strip() and not has_br:
         sub_argv = ["--bridge-root", str(br), *sub_argv]
     return _call_module_cli_main("agent_guard", sub_argv)
+
+def cmd_intel(args: argparse.Namespace) -> int:
+    sub_argv = list(getattr(args, "cli_args", None) or ())
+    has_br = any(a == "--bridge-root" or a.startswith("--bridge-root=") for a in sub_argv)
+    if (br := getattr(args, "bridge_root", None)) is not None and str(br).strip() and not has_br:
+        sub_argv = ["--bridge-root", str(br), *sub_argv]
+    return _call_module_cli_main("intel_bus", sub_argv)
 
 def _flatten_csv(raw: Optional[Sequence[Any]]) -> Optional[List[str]]:
     if not raw:

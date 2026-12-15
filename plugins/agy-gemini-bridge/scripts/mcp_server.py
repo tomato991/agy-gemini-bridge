@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Zero-dependency Python 3 stdio/UDS MCP server for agy-gemini-bridge (v3.3.0)."""
+"""Zero-dependency Python 3 stdio/UDS MCP server for agy-gemini-bridge (v3.4.0)."""
 from __future__ import annotations
 import argparse, contextlib, difflib, hashlib, inspect, io, json, os, re, sys, threading, time
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, Optional, Tuple
 
 SERVER_NAME = "agy-gemini-bridge"
-SERVER_VERSION = "3.3.0"
+SERVER_VERSION = "3.4.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"})
 MAX_FRAME_BYTES, _PROC_ROOT, _UNSET = 16 * 1024 * 1024, "/proc", object()

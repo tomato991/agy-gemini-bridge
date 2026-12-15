@@ -2978,7 +2978,9 @@ class AttachmentUploadAndFailClosedTests(unittest.TestCase):
                     return {"count": c, "matchedCount": c, "visSpins": 0, "errorText": "", "authError": "", "urlPath": "/u/2/app"}
                 if "rich-textarea" in expr and "insertText" in expr:
                     return True
-                if "document.querySelectorAll('model-response').length" == expr.strip():
+                if "document.querySelectorAll('model-response" in expr and expr.strip().endswith(".length"):
+                    return 0
+                if "document.querySelectorAll('user-query" in expr and expr.strip().endswith(".length"):
                     return 0
                 if "model-response" in expr and "stopActive" in expr:
                     return {"count": 1, "stopActive": False, "err": False, "len": 25, "sig": "25:ok"}
@@ -3602,8 +3604,8 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
     def test_version_constants_bumped_to_2_7_0(self) -> None:
         import relay_daemon
 
-        self.assertEqual(bridge.BRIDGE_VERSION, "3.3.0")
-        self.assertIn(relay_daemon.DAEMON_VERSION, ("3.0.0", "3.1.0", "3.3.0"))
+        self.assertEqual(bridge.BRIDGE_VERSION, "3.4.0")
+        self.assertIn(relay_daemon.DAEMON_VERSION, ("3.0.0", "3.1.0", "3.4.0"))
         parsed_guard = bridge.build_parser().parse_args(["guard", "status", "--json"])
         self.assertEqual(parsed_guard.subcommand, "guard")
         self.assertEqual(parsed_guard.guard_action, "status")
@@ -4302,7 +4304,7 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
                 self.assertEqual(init_unconf["sync_skipped_reason"], "rclone_remote_not_configured")
 
     def test_cross_platform_chrome_discovery_playwright_only_and_english_copy(self) -> None:
-        self.assertIn("v3.3.0", bridge.PROTOCOL_MD)
+        self.assertIn("v3.4.0", bridge.PROTOCOL_MD)
         self.assertIn("Cross-platform (macOS/Linux)", bridge.build_parser().description or "")
         self.assertIn("/Applications/Chromium.app/Contents/MacOS/Chromium", web_relay.CHROME_BINARY_CANDIDATES)
         self.assertIn("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", web_relay.CHROME_BINARY_CANDIDATES)
@@ -4392,7 +4394,7 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
                 m = mock.MagicMock()
                 if "bard-mode-menu-button" in sel:
                     m.first = switcher_loc
-                elif sel == '.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item':
+                elif '.cdk-overlay-pane [role="menuitem"]' in sel:
                     return sub_locs
                 elif "submenu-container" in sel:
                     return t_locs

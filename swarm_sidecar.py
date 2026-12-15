@@ -51,7 +51,7 @@ from _bridge_util import (
     uuid4_hex,
 )
 
-SIDECAR_VERSION = "3.3.0"
+SIDECAR_VERSION = "3.4.0"
 DEFAULT_INTERVAL_S = 5.0
 MAX_WORKTREES_SCAN = 12
 WORKTREE_DIFF_MIN_LINES = 60

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-threaded per-epoch Unix-domain-socket MCP worker for agy-gemini-bridge (v3.3.0)."""
+"""Multi-threaded per-epoch Unix-domain-socket MCP worker for agy-gemini-bridge (v3.4.0)."""
 from __future__ import annotations
 import argparse, contextlib, importlib.util, json, os, signal, socket, socketserver, sys, threading, time
 from pathlib import Path
@@ -173,7 +173,7 @@ def serve_worker(epoch_id, sock_path, *, active_epoch_file=None, repo_root=None,
     def _stop():
         drain.begin_drain()
         once.is_set() or (once.set(), threading.Thread(target=srv.shutdown, daemon=True).start())
-    write_active_epoch and active_epoch_file and write_active_epoch_atomic(active_epoch_file, {"epoch_id": epoch_id, "sock_path": str(sock), "pid": os.getpid(), "server_version": getattr(mcp_mod, "SERVER_VERSION", "3.3.0"), "started_at": time.time()})
+    write_active_epoch and active_epoch_file and write_active_epoch_atomic(active_epoch_file, {"epoch_id": epoch_id, "sock_path": str(sock), "pid": os.getpid(), "server_version": getattr(mcp_mod, "SERVER_VERSION", "3.4.0"), "started_at": time.time()})
     if threading.current_thread() is threading.main_thread():
         for sig in ([signal.SIGUSR1] if hasattr(signal, "SIGUSR1") else []) + [signal.SIGTERM]:
             signal.signal(sig, lambda _s, _f: _stop())

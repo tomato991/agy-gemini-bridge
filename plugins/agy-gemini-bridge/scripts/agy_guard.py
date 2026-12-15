@@ -66,8 +66,8 @@ from _bridge_util import (  # noqa: E402
     build_tier0_file_map, digest_workspace_hash, is_digest_cached_on_disk, probe_slot_locks_fast, resolve_git_common_dir,
 )
 
-GUARD_VERSION = "3.3.0"
-POLICY_VERSION = "3.3.0-autopilot"
+GUARD_VERSION = "3.4.0"
+POLICY_VERSION = "3.4.0-autopilot"
 SCHEMA_VERSION, FUNNEL_SCHEMA_VERSION = "1.0.0", 2
 REMINDER_DRIFT_HINT = "[agy-guard] Long session (>6 turns): verify task goal, avoid scope drift, and offload heavy reads/audits via mcp_agy-gemini-bridge_bridge_run."
 DEFAULT_FUNNEL_MAX_BYTES, DEFAULT_FUNNEL_MAX_ARCHIVES, BRIDGE_IN_PROGRESS_TTL_SECONDS, BRIDGE_IN_PROGRESS_ACTIVE_TTL_SECONDS = 15 * 1024 * 1024, 5, 900, 90.0
@@ -654,7 +654,14 @@ def _handle_session_start(plat, payload=None, *, opts=None, mode=None):
         elif _env_flag(os.environ, "AGY_BRIDGE_AUTO_WARM") is not False and not _env_flag(os.environ, "AGY_BRIDGE_NO_LAUNCH") and opts.get("browser_policy", "existing-first") != "existing-only" and opts.get("auto_warm_daemon"):
             w = ap.trigger_background_warm_daemon()
             ps = "warming" if w.get("started") or w.get("debounced") else "cold"
-    return _hook_msg_response(plat, "SessionStart", f"[agy-bridge autopilot: ON | mode={mode} | everyday={'ON' if opts.get('everyday_auto') else 'OFF'} | bg-dispatch={'ON' if opts.get('background_dispatch') else 'OFF'} | warm-pool={ps}] Native tools ready: mcp_agy-gemini-bridge_bridge_run / bridge_jobs / bridge_autopilot / bridge_usage.")
+    msg = f"[agy-bridge autopilot: ON | mode={mode} | everyday={'ON' if opts.get('everyday_auto') else 'OFF'} | bg-dispatch={'ON' if opts.get('background_dispatch') else 'OFF'} | warm-pool={ps}] Native tools ready: mcp_agy-gemini-bridge_bridge_run / bridge_jobs / bridge_autopilot / bridge_usage."
+    if opts.get("intel_brief_inject") and cwd:
+        with contextlib.suppress(Exception):
+            import intel_bus as _ib  # type: ignore
+            brief = _ib.build_session_start_intel_brief(cwd, max_chars=int(opts.get("intel_brief_max_chars") or 1200))
+            if brief:
+                msg = f"{msg}\n{brief}"
+    return _hook_msg_response(plat, "SessionStart", msg)
 
 def _norm_prompt(text):
     raw, low = _s(text), _s(text).lower()

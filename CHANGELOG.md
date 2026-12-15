@@ -2,6 +2,19 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [3.4.0] - 2026-12-15
+
+### Added
+- **Proactive Research-to-Execution Intel Bus (`intel_bus.py`, `bridge.py`, `_bridge_util.py`, `plugins/agy-gemini-bridge/scripts/agy_guard.py`, `tests/test_intel_bus.py`)**:
+  - Added `agy-bridge intel {sync,list,review,promote}` CLI (zero new MCP tools, preserving `MCP_TOOL_CAP <= 8`) to ingest external Gemini Scheduled / Deep Research reports from `--file`, `--dir`, or Google Drive `--from-doc`, sanitize secrets/host paths, quarantine Indirect Prompt Injection payloads, and promote human-approved cards into `<repo>/docs/INTEL_ROADMAP.md` (14-day TTL auto-archiving) and `<repo>/docs/intel/<slug>.md`.
+  - Added opt-in `guard.json` toggle `intel_brief_inject` (`AGY_BRIDGE_INTEL_BRIEF_INJECT=1`, `intel_brief_max_chars <= 1200` / `<= 400 tokens`) so `SessionStart` surfaces only active approved pointers without bloating context.
+  - Added 2 pinned read-only Gemini Web Skills under `skills/web/`: `paper-anatomy-extractor` and `tech-breakthrough-radar` (SHA-256 & YAML frontmatter verified by `bridge_lint.py`).
+
+### Fixed
+- **Dual-Gen Gemini Web React + StyleX + Base UI DOM Compatibility (`gemini_dom_js.py`, `web_relay.py`, `relay_daemon.py`, `tests/test_p0_agent_guard_and_scheduled.py`)**:
+  - Added dual-generation selector support for Google's React/StyleX rollout alongside legacy Angular (`model-response, [data-test-id="model-response"]`, `user-query, [data-test-id="user-query"]`, `[data-test-id="prompt-input"][contenteditable="true"]`, `Open input menu` / `upload types`, Base UI portal menus, and `ul[aria-label="Attached files"] li` attachment preview chips), bumped `window.__agyDom.__v` from `3 -> 4` for live tab hot-upgrade, and added idempotent `user-query` count confirmation to prevent duplicate re-sends.
+  - Fixed `_BaseTransport.call_js` to invoke zero-argument arrow-function expressions (`() => { ... }`) under CDP `browser-harness`, resolving Linux file-input discovery and real attachment uploads on both React/StyleX and Angular frontends.
+
 ## [3.3.0] - 2026-12-15
 
 ### Added

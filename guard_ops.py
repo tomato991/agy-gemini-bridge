@@ -12,7 +12,7 @@ if _THIS_DIR not in sys.path:
 import analytics, autopilot  # noqa: E402
 from _bridge_util import DEFAULT_BRIDGE_ROOT, _atomic_write_json, _clamp, _home_dir, _probe_tcp_loopback, load_guard_config_normalized, normalize_browser_policy, normalize_trigger_sensitivity, probe_chrome_devtools_fast  # noqa: E402
 
-GUARD_OPS_VERSION = "3.3.0"
+GUARD_OPS_VERSION = "3.4.0"
 DEFAULT_FUNNEL_MAX_BYTES, DEFAULT_FUNNEL_MAX_ARCHIVES, ENV_CACHE_TTL_SECONDS = analytics.DEFAULT_FUNNEL_MAX_BYTES, analytics.DEFAULT_FUNNEL_MAX_ARCHIVES, 120
 VALID_MODES, DEFAULT_MODE = ("off", "shadow", "advisory", "hybrid", "enforce"), "shadow"
 VALID_BROWSER_POLICIES, DEFAULT_BROWSER_POLICY = autopilot.VALID_BROWSER_POLICIES, autopilot.DEFAULT_BROWSER_POLICY

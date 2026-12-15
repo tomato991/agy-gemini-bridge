@@ -26,11 +26,13 @@ SCOPED_STOP_SELECTORS: Tuple[str, ...] = (
 DEFAULT_EDITOR_SELECTORS = (
     "rich-textarea .ql-editor", ".ql-editor", 'rich-textarea div[role="textbox"]',
     'rich-textarea div[contenteditable="true"]', 'div[contenteditable="true"][role="textbox"]',
-    'div[contenteditable="true"]', "textarea",
+    '[data-test-id="prompt-input"][contenteditable="true"]', 'div[contenteditable="true"]', "textarea",
 )
 
 _SHARED_STOP_CORE_JS = r"""
-  const EDITOR_SELECTORS = ['rich-textarea [contenteditable="true"]', 'div.ql-editor[contenteditable="true"]', 'div[contenteditable="true"][role="textbox"]', 'textarea'];
+  const MODEL_RESPONSE_SEL = 'model-response, [data-test-id="model-response"]';
+  const TURN_PAIR_SEL = 'model-response, user-query, [data-test-id="model-response"], [data-test-id="user-query"]';
+  const EDITOR_SELECTORS = ['rich-textarea [contenteditable="true"]', 'div.ql-editor[contenteditable="true"]', 'div[contenteditable="true"][role="textbox"]', '[data-test-id="prompt-input"][contenteditable="true"]', 'textarea'];
   const SIDEBAR_SEL = 'nav, aside, bard-sidenav, mat-sidenav, conversation-list, .sidenav-with-history-container, [data-test-id="sidenav"], [class*="sidebar"]';
   const BARRIER_SEL = 'main, chat-window, [role="main"], body, html, ' + SIDEBAR_SEL;
   const PREFERRED_COMPOSER_SEL = 'input-area-v2, .input-area-container, [data-test-id="input-area"], .input-area, .text-input-field, form';
@@ -65,7 +67,7 @@ _SHARED_STOP_CORE_JS = r"""
   function isBarrierNode(node) {
     if (!node) return true;
     if (BARRIER_TAGS.has(String(node.tagName || "").toUpperCase()) || (node.matches && node.matches(BARRIER_SEL))) return true;
-    return Boolean(node.querySelector && node.querySelector("model-response, user-query"));
+    return Boolean(node.querySelector && node.querySelector(TURN_PAIR_SEL));
   }
   function inSidebar(el) { return Boolean(el && el.closest && el.closest(SIDEBAR_SEL)); }
   function findActiveEditor() {
@@ -100,9 +102,11 @@ _SHARED_STOP_CORE_JS = r"""
   }
   function collectScopedStopCandidates(root) {
     if (root) return inSidebar(root) ? [] : Array.from(root.querySelectorAll('button, [role="button"], ' + STRUCTURAL_STOP_SEL));
-    const out = [], seen = new Set();
-    for (const c of document.querySelectorAll(FALLBACK_COMPOSER_SEL)) {
-      if (inSidebar(c) || (c.querySelector && c.querySelector("model-response, user-query"))) continue;
+    const out = [], seen = new Set(), containers = Array.from(document.querySelectorAll(FALLBACK_COMPOSER_SEL));
+    const promptEl = document.querySelector('[data-test-id="prompt-input"]');
+    if (promptEl && !inSidebar(promptEl)) { const pr = resolveComposerRoot(promptEl) || promptEl.parentElement; if (pr) containers.push(pr); }
+    for (const c of containers) {
+      if (inSidebar(c) || (c.querySelector && c.querySelector(TURN_PAIR_SEL))) continue;
       for (const el of c.querySelectorAll('button, [role="button"], ' + STRUCTURAL_STOP_SEL)) if (!seen.has(el)) { seen.add(el); out.push(el); }
     }
     return out;
@@ -196,7 +200,8 @@ _DROPZONE_BODY_JS = r"""
   function dispatchDrop(uploadKey, fileName, mimeType) {
     const built = buildFile(uploadKey, fileName, mimeType);
     if (!built) return { ok: false, reason: "missing_chunks" };
-    const target = document.querySelector("div[xapfileselectordropzone]") || document.querySelector('.text-input-field, .input-area, input-area-v2');
+    const promptInput = document.querySelector('[data-test-id="prompt-input"]');
+    const target = document.querySelector("div[xapfileselectordropzone]") || document.querySelector('.text-input-field, .input-area, input-area-v2') || (promptInput && (promptInput.parentElement || promptInput));
     if (!target) return { ok: false, reason: "no_dropzone_target" };
     for (const t of ["dragenter", "dragover", "drop"]) target.dispatchEvent(makeTransferEvent(t, "DragEvent", "dataTransfer", built.dt));
     return { ok: true, stage: "dropzone", targetTag: String(target.tagName || "") };
@@ -205,7 +210,7 @@ _DROPZONE_BODY_JS = r"""
     const built = buildFile(uploadKey, fileName, mimeType);
     if (!built) return { ok: false, reason: "missing_chunks" };
     let editor = null;
-    for (const s of ['rich-textarea [contenteditable="true"]', 'div.ql-editor[contenteditable="true"]', 'div[contenteditable="true"][role="textbox"]', 'textarea']) {
+    for (const s of ['rich-textarea [contenteditable="true"]', 'div.ql-editor[contenteditable="true"]', 'div[contenteditable="true"][role="textbox"]', '[data-test-id="prompt-input"][contenteditable="true"]', 'textarea']) {
       for (const el of document.querySelectorAll(s)) {
         if ((el.classList && el.classList.contains("ql-clipboard")) || (el.closest && el.closest('nav, aside, bard-sidenav, mat-sidenav, conversation-list'))) continue;
         const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
@@ -229,7 +234,7 @@ _DROPZONE_BODY_JS = r"""
 DROPZONE_UPLOAD_JS = "() => {\n" + _DROPZONE_BODY_JS + "\n  return { appendChunk, buildFile, dispatchDrop, dispatchPaste, clearCache };\n}"
 
 _TURN_HELPERS_JS = r"""
-  const turnNodes = (sels) => { for (const s of (sels || ["model-response"])) { const f = Array.from(document.querySelectorAll(s)); if (f.length) return f; } return []; };
+  const turnNodes = (sels) => { for (const s of (sels || ["model-response", '[data-test-id="model-response"]'])) { const f = Array.from(document.querySelectorAll(s)); if (f.length) return f; } return []; };
   const turnFp = (el) => { if (!el) return ""; const t = String((el.innerText !== undefined ? el.innerText : el.textContent) || "").trim(); return t.length + ":" + t.slice(0, 48) + ":" + t.slice(-48); };
   function tagBaselineTurns(arg) {
     const nodes = turnNodes(arg && arg.selectors), last = nodes.length ? nodes[nodes.length - 1] : null;
@@ -299,16 +304,14 @@ READ_EDITOR_TEXT_JS = r"""({selectors}) => {
 OPEN_UPLOAD_MENU_JS = r"""() => {
   const vis = Array.from(document.querySelectorAll('button, [role="button"]')).filter((el) => { const r = el.getBoundingClientRect(), st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && !el.disabled; });
   const label = (el) => (el.getAttribute("aria-label") || "") + " " + (el.innerText || "");
-  const btn = vis.find((el) => /upload\s*&\s*tools/i.test(label(el))) || vis.find((el) => /upload|add files|\u4e0a\u4f20|\u6dfb\u52a0/i.test(label(el))) || document.querySelector('[data-test-id*="upload"] button, button[data-test-id*="upload"]');
+  const btn = vis.find((el) => /upload\s*&\s*tools|open\s+input\s+menu|upload\s+types/i.test(label(el))) || vis.find((el) => /upload|add files|\u4e0a\u4f20|\u6dfb\u52a0/i.test(label(el))) || document.querySelector('[data-test-id*="upload"] button, button[data-test-id*="upload"]');
   if (btn) { btn.click(); return true; }
   return false;
 }"""
 CLICK_UPLOAD_FILES_MENU_ITEM_JS = r"""() => {
-  for (const el of document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .cdk-overlay-pane [role="option"]')) {
-    const r = el.getBoundingClientRect(), st = getComputedStyle(el);
-    if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") continue;
-    const txt = (el.innerText || el.getAttribute("aria-label") || "").trim();
-    if (/upload files?|from computer|upload from computer|\u4e0a\u4f20\u6587\u4ef6|\u4ece\u8ba1\u7b97\u673a\u4e0a\u4f20/i.test(txt)) { el.click(); return txt || "clicked"; }
+  const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .cdk-overlay-pane [role="option"], [role="menu"] [role="menuitem"], [role="menu"] button, [role="listbox"] [role="option"], [data-base-ui-portal] [role="menuitem"], [data-base-ui-portal] button')).filter((el) => { const r = el.getBoundingClientRect(), st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden"; });
+  for (const re of [/upload files?|from computer|upload from computer|add from computer|\u4e0a\u4f20\u6587\u4ef6|\u4ece\u8ba1\u7b97\u673a\u4e0a\u4f20/i, /upload\s+(?:document|pdf|code|file)|add\s+files?/i]) {
+    for (const el of items) { const txt = (el.innerText || el.getAttribute("aria-label") || "").trim(); if (re.test(txt)) { el.click(); return txt || "clicked"; } }
   }
   return "";
 }"""
@@ -316,7 +319,7 @@ SCORE_AND_MARK_FILE_INPUT_JS = r"""() => {
   const inputs = [], seen = new Set();
   const collectInputs = (rn) => { if (!rn || seen.has(rn)) return; seen.add(rn); if (rn.querySelectorAll) { rn.querySelectorAll("input[data-agy-idx]").forEach((el) => el.removeAttribute("data-agy-idx")); rn.querySelectorAll('input[type="file"]').forEach((el) => inputs.push(el)); rn.querySelectorAll("*").forEach((el) => { if (el.shadowRoot) collectInputs(el.shadowRoot); }); } };
   collectInputs(document);
-  const hasComp = (n) => { for (let c = n; c; c = (c.getRootNode && c.getRootNode().host) || null) if (c.closest && c.closest("rich-textarea, chat-window, .input-area, .input-area-container, [data-test-id*='composer'], form")) return true; return false; };
+  const hasComp = (n) => { for (let c = n; c; c = (c.getRootNode && c.getRootNode().host) || null) if (c.closest && c.closest("rich-textarea, chat-window, .input-area, .input-area-container, [data-test-id*='composer'], [data-test-id='input-area'], [data-test-id='prompt-input'], form")) return true; return false; };
   const imgTok = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".heic", ".avif", ".ico", ".tiff"]), txtTok = new Set([".txt", "text/plain", "text/*", ".md", ".csv", ".json", ".pdf", "application/*"]);
   let best = null, validCount = 0; const summary = [];
   inputs.forEach((el, idx) => {
@@ -332,12 +335,12 @@ SCORE_AND_MARK_FILE_INPUT_JS = r"""() => {
   return { found: Boolean(best), count: inputs.length, validCount, selectedAccept: best ? best.accept : "", selectedInComposer: best ? best.inComposer : false, selectedMultiple: best ? Boolean(best.el.multiple) : false, candidatesSummary: summary.slice(0, 6) };
 }"""
 PROBE_UPLOAD_STATE_JS = r"""(arg) => {
-  const prevSels = (arg && arg.previewSelectors) || ["uploader-file-preview"], errSels = (arg && arg.errorSelectors) || ["[role='alert']"], expNames = ((arg && arg.expectedNames) || []).map((n) => String(n || "").toLowerCase()).filter(Boolean), u = (location.href || "").toLowerCase();
+  const prevSels = (arg && arg.previewSelectors) || ["uploader-file-preview", 'ul[aria-label="Attached files"] li'], errSels = (arg && arg.errorSelectors) || ["[role='alert']"], expNames = ((arg && arg.expectedNames) || []).map((n) => String(n || "").toLowerCase()).filter(Boolean), u = (location.href || "").toLowerCase();
   let authError = "";
   if (u.includes("accounts.google.com") || u.includes("/servicelogin") || u.includes("/signin") || u.includes("sorry/index")) authError = "redirect:" + (location.pathname || "/");
   else if (document.querySelector('input[type="password"], iframe[src*="recaptcha"], iframe[src*="turnstile"], .g-recaptcha, #captcha-form')) authError = "auth_gate:" + (location.pathname || "/");
   const vis = (el) => { const r = el.getBoundingClientRect(), st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden"; };
-  const box = document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
+  const box = document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], [data-test-id="prompt-input"][contenteditable="true"], textarea');
   const hasComposer = Boolean(box && box.getBoundingClientRect().width > 0 && box.getBoundingClientRect().height > 0);
   let errorText = "";
   for (const esel of errSels) { for (const el of document.querySelectorAll(esel)) if (vis(el)) { const t = (el.innerText || el.textContent || "").trim(); if (t) { errorText = t.slice(0, 200); break; } } if (errorText) break; }
@@ -346,7 +349,7 @@ PROBE_UPLOAD_STATE_JS = r"""(arg) => {
   const chips = Array.from(chipSet), chipTexts = chips.map((el) => (el.innerText || el.textContent || el.getAttribute("aria-label") || "").toLowerCase());
   const matchedCount = expNames.filter((name) => chipTexts.some((t) => t.includes(name))).length, spinSet = new Set();
   for (const chip of chips) chip.querySelectorAll("mat-spinner, mat-progress-spinner, [role='progressbar'], .spinner").forEach((s) => spinSet.add(s));
-  document.querySelectorAll("uploader-file-preview mat-spinner, uploader-file-preview mat-progress-spinner, uploader-file-preview [role='progressbar'], uploader-file-preview .spinner").forEach((s) => spinSet.add(s));
+  document.querySelectorAll('uploader-file-preview mat-spinner, uploader-file-preview mat-progress-spinner, uploader-file-preview [role="progressbar"], uploader-file-preview .spinner, ul[aria-label="Attached files"] [role="progressbar"], ul[aria-label="Attached files"] .spinner').forEach((s) => spinSet.add(s));
   const visSpins = Array.from(spinSet).filter((el) => vis(el) && getComputedStyle(el).opacity !== "0").length;
   return { count: chips.length, matchedCount, visSpins, errorText, authError, hasComposer, urlPath: location.pathname || "/" };
 }"""
@@ -368,7 +371,7 @@ _AGY_DOM_EXTRAS_JS = r"""
   const readPill = () => { const b = findModeBtn(); return b ? String(b.innerText || "").trim() : ""; };
   const openModeMenu = () => { const b = findModeBtn(); if (!b) return false; b.click(); return true; };
   const isReady = () => {
-    const box = document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]');
+    const box = document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], [data-test-id="prompt-input"][contenteditable="true"]');
     const signinVis = Array.from(document.querySelectorAll('a[href*="accounts.google.com"], button, a')).some((el) => { const t = (el.innerText || "").trim().toLowerCase(); return isVisibleElement(el) && (t === "sign in" || t === "\u767b\u5f55"); });
     return { boxVis: isVisibleElement(box), modeVis: isVisibleElement(findModeBtn()), readyState: document.readyState || "", textLen: ((document.body && document.body.innerText) || "").trim().length, signinVis, url: (location.href || "").slice(0, 120) };
   };
@@ -389,7 +392,7 @@ _AGY_DOM_EXTRAS_JS = r"""
     const pat = String((typeof arg === "string" ? arg : (arg && (arg.pattern || arg.mode))) || "").trim();
     if (!pat) return false;
     const re = new RegExp(pat === "create_image" ? "create image|\u751f\u6210\u56fe\u7247" : pat, "i");
-    for (const el of document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"]')) if (isVisibleElement(el) && re.test((el.innerText || el.getAttribute("aria-label") || "").trim())) { el.click(); return true; }
+    for (const el of document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], [role="menu"] [role="menuitem"], [role="menu"] button, [role="listbox"] [role="option"], [data-base-ui-portal] [role="menuitem"], [data-base-ui-portal] button')) if (isVisibleElement(el) && re.test((el.innerText || el.getAttribute("aria-label") || "").trim())) { el.click(); return true; }
     return false;
   };
   const openUploadMenu = (arg) => (arg && arg.clickItem) ? (""" + CLICK_UPLOAD_FILES_MENU_ITEM_JS + r""")() : (""" + OPEN_UPLOAD_MENU_JS + r""")();
@@ -491,7 +494,7 @@ _AGY_DOM_EXTRAS_JS = r"""
   const send = (arg) => clickSendButton(arg && arg.root);
   const stop = (arg) => (arg && arg.checkOnly) ? isStopActive(arg && arg.root) : clickStopButton(arg && arg.root);
   const extractMarkdown = (arg) => {
-    const sels = Array.isArray(arg) ? arg : ((arg && arg.selectors) || ["model-response"]), minIdx = (!Array.isArray(arg) && arg && typeof arg.minIndex === "number") ? arg.minIndex : 0;
+    const sels = Array.isArray(arg) ? arg : ((arg && arg.selectors) || ["model-response", '[data-test-id="model-response"]']), minIdx = (!Array.isArray(arg) && arg && typeof arg.minIndex === "number") ? arg.minIndex : 0;
     let root = null; for (const s of sels) { const ns = document.querySelectorAll(s); if (ns && ns.length > minIdx) { root = ns[ns.length - 1]; break; } }
     if (!root) return "";
     const renderCode = (pre, code) => { const t = code || pre; if (!t) return ""; const m = (((code && code.className) || (pre && pre.className) || "").toString()).match(/language-([a-zA-Z0-9_+-]+)/), txt = ((t.innerText !== undefined ? t.innerText : t.textContent) || "").replace(/\r\n/g, "\n").replace(/\n+$/, ""); return txt.trim() ? "\n```" + (m ? m[1] : "") + "\n" + txt + "\n```\n\n" : ""; };
@@ -521,16 +524,16 @@ _AGY_DOM_EXTRAS_JS = r"""
     return isBareSentinel(out) ? "" : out;
   };
   const collectAssets = (arg) => {
-    const minIdx = Number((arg && arg.minIndex) || 0), nodes = document.querySelectorAll("model-response"), found = [], seen = new Set();
+    const minIdx = Number((arg && arg.minIndex) || 0), nodes = document.querySelectorAll(MODEL_RESPONSE_SEL), found = [], seen = new Set();
     if (!nodes || nodes.length <= minIdx) return [];
     for (const img of nodes[nodes.length - 1].querySelectorAll("img")) { const src = img.currentSrc || img.src || ""; if (!src || seen.has(src)) continue; const w = img.naturalWidth || (img.getBoundingClientRect ? img.getBoundingClientRect().width : 0) || 0, h = img.naturalHeight || (img.getBoundingClientRect ? img.getBoundingClientRect().height : 0) || 0; if (w >= 150 && h >= 100) { seen.add(src); found.push({ src, alt: img.alt || "", w, h }); } }
     return found;
   };
   const settleCheck = (arg) => {
-    const a = arg || {}, minIdx = Number(a.minIndex || a.baselineCount || 0), tid = String(a.taskId || a.tid || ""), nodes = document.querySelectorAll("model-response"), stopActive = isStopActive();
-    const activeTurn = findActiveTurn({ selectors: ["model-response"] }), hasTag = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== "no_baseline");
+    const a = arg || {}, minIdx = Number(a.minIndex || a.baselineCount || 0), tid = String(a.taskId || a.tid || ""), nodes = document.querySelectorAll(MODEL_RESPONSE_SEL), stopActive = isStopActive();
+    const activeTurn = findActiveTurn({ selectors: ["model-response", '[data-test-id="model-response"]'] }), hasTag = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== "no_baseline");
     const latest = hasTag ? nodes[activeTurn.index] : (nodes.length > minIdx ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTag ? activeTurn.index : (nodes.length - 1)) : -1, count = latest ? Math.max(nodes.length, minIdx + 1) : nodes.length;
-    const _spinScope = latest || document.querySelector("chat-window, .conversation-container, infinite-scroller, main") || document;
+    const _spinScope = latest || document.querySelector('chat-window, [data-test-id="chat-container"], .conversation-container, infinite-scroller, main') || document;
     const hasSpinner = Array.from(_spinScope.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner')).some((sp) => !(sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role="navigation"], [role="banner"], .sidenav-with-history-container')) && isVisibleElement(sp));
     let err = false, len = 0, imgCnt = 0, svgCnt = 0, sig = "", unclosedFence = false, hasHeader = false, hasActions = false, cleanText = "";
     if (latest) {
@@ -549,9 +552,9 @@ _AGY_DOM_EXTRAS_JS = r"""
 """
 
 AGY_DOM_JS = (
-    "(arg) => {\n  if (window.__agyDom && window.__agyDom.__v === 3) return window.__agyDom;\n"
+    "(arg) => {\n  if (window.__agyDom && window.__agyDom.__v === 4) return window.__agyDom;\n"
     + _SHARED_STOP_CORE_JS + _SEND_EXTRAS_JS + _TURN_HELPERS_JS + _AGY_DOM_EXTRAS_JS
-    + "\n  const api = { __v: 3, checkAuth, isReady, probeSurfaceGuard, clickChatSurface, readPill, openModeMenu, pollOverlay, clickModelCandidate, enableToolMode, openUploadMenu, scoreInputs, probeUpload, dropzoneUpload, pasteText, send, stop, tagBaselineTurns, findActiveTurn, extractMarkdown, collectAssets, settleCheck, findActiveEditor, resolveComposerRoot, findSendButton, findStopButton, clickSendButton, clickStopButton, isStopActive, canDispatchEnter, isButtonEnabled, isExplicitlyHidden };\n"
+    + "\n  const api = { __v: 4, checkAuth, isReady, probeSurfaceGuard, clickChatSurface, readPill, openModeMenu, pollOverlay, clickModelCandidate, enableToolMode, openUploadMenu, scoreInputs, probeUpload, dropzoneUpload, pasteText, send, stop, tagBaselineTurns, findActiveTurn, extractMarkdown, collectAssets, settleCheck, findActiveEditor, resolveComposerRoot, findSendButton, findStopButton, clickSendButton, clickStopButton, isStopActive, canDispatchEnter, isButtonEnabled, isExplicitlyHidden };\n"
     + "  return (window.__agyDom = api);\n}"
 )
 

@@ -1,0 +1,17 @@
+{
+  "skill_name": "paper-anatomy-extractor",
+  "skill_version": "1.0.0",
+  "template_file": "SKILL.md",
+  "template_sha256": "71d6244c9faa11839499dea262464f27a225c4f1fc286650d8a3bf4963d58976",
+  "slot_allowlist": [
+    "01_PROTOCOL.txt",
+    "02_ACTIVE_TASK.txt",
+    "03_CODE_SNAPSHOT.txt",
+    "04_LATEST_DIFF.txt",
+    "05_CONTEXT_EXTRA.txt"
+  ],
+  "result_schema_version": "1",
+  "read_only": true,
+  "install_mode": "manual_ui_only",
+  "description": "Read-only research paper dissector producing reproducible architecture deltas and intel cards."
+}

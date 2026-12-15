@@ -248,7 +248,7 @@ def test_ego_browser_script_and_dom_js_valid_syntax() -> None:
     src = gemini_dom_js.AGY_DOM_JS
     assert "probeSurfaceGuard" in src
     assert "clickChatSurface" in src
-    assert "__v: 3" in src
+    assert "__v: 4" in src
     script = web_relay._build_ego_browser_relay_script(
         task_id="test_guard_1",
         task_text="ping",
@@ -887,7 +887,192 @@ console.log(JSON.stringify({ ok: true, v: api.__v, snap1: snap1.active_surface, 
     )
     assert res.returncode == 0, res.stderr
     out = json.loads(res.stdout.strip())
-    assert out["ok"] is True and out["v"] == 3 and out["snap1"] == "chat" and out["snap2"] == "task"
+    assert out["ok"] is True and out["v"] == 4 and out["snap1"] == "chat" and out["snap2"] == "task"
+
+
+def test_react_stylex_dom_compat_in_node() -> None:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not available for JS execution check")
+    harness = r"""
+const fs = require("fs");
+const domSrc = fs.readFileSync(0, "utf8");
+function matchSimple(el, rawSel) {
+  for (const part of String(rawSel || "").split(",").map((s) => s.trim().replace(/\s+[iI]\]/g, "]")).filter(Boolean)) {
+    const tokens = part.split(/\s+/);
+    const leaf = tokens[tokens.length - 1];
+    let ok = true;
+    const tagMatch = leaf.match(/^([a-zA-Z0-9_-]+)/);
+    if (tagMatch && el.tagName !== tagMatch[1].toUpperCase()) ok = false;
+    const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+    let cm;
+    while (ok && (cm = clsRe.exec(leaf))) {
+      if (!String(el.className || "").split(/\s+/).includes(cm[1])) ok = false;
+    }
+    const attrRe = /\[([^\]=*~^$|]+)(?:([*~^$|]?=)["']?([^\]"']*)["']?(?:\s+[iI])?)?\]/g;
+    let m;
+    while (ok && (m = attrRe.exec(leaf))) {
+      const k = m[1], op = m[2], want = m[3];
+      const val = el.getAttribute(k);
+      if (val === null) { ok = false; break; }
+      if (op === "=" && val !== want) ok = false;
+      if (op === "*=" && !val.toLowerCase().includes(String(want || "").toLowerCase())) ok = false;
+    }
+    if (ok && tokens.length > 1) {
+      let cur = el.parentElement, ancOk = false;
+      const ancSel = tokens.slice(0, -1).join(" ");
+      while (cur) { if (matchSimple(cur, ancSel)) { ancOk = true; break; } cur = cur.parentElement; }
+      ok = ancOk;
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+function makeEl(tag, opts = {}) {
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    innerText: opts.text || "",
+    textContent: opts.text || "",
+    className: opts.className || "",
+    disabled: Boolean(opts.disabled),
+    multiple: Boolean(opts.multiple),
+    isConnected: true,
+    _attrs: Object.assign({}, opts.attrs || {}),
+    _children: opts.children || [],
+    childNodes: [],
+    parentElement: null,
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; },
+    setAttribute(k, v) { this._attrs[k] = String(v); },
+    removeAttribute(k) { delete this._attrs[k]; },
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k); },
+    getBoundingClientRect() { return opts.rect || { width: 120, height: 32, top: 10, left: 10, right: 130, bottom: 42 }; },
+    matches(sel) { return matchSimple(this, sel); },
+    closest(sel) { let c = this; while (c) { if (matchSimple(c, sel)) return c; c = c.parentElement; } return null; },
+    getRootNode() { return global.document; },
+    click() { el._clicked = (el._clicked || 0) + 1; },
+    dispatchEvent(ev) { el._events = el._events || []; el._events.push(ev.type); return true; },
+    focus() {},
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const ch of (n._children || [])) {
+          if (ch.nodeType === 1) {
+            if (matchSimple(ch, sel)) out.push(ch);
+            walk(ch);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    },
+  };
+  el.childNodes = el._children.length ? el._children : (opts.text ? [{ nodeType: 3, nodeValue: opts.text }] : []);
+  for (const ch of el._children) ch.parentElement = el;
+  return el;
+}
+const pNode = makeEl("p", { text: "OFFICE_REACT_DOM_OK" });
+const copyBtn = makeEl("button", { attrs: { "aria-label": "Copy response" } });
+const respSec = makeEl("section", { text: "OFFICE_REACT_DOM_OK", attrs: { "data-test-id": "model-response", "aria-label": "Gemini" }, children: [pNode, copyBtn] });
+const userSec = makeEl("section", { text: "Ping", attrs: { "data-test-id": "user-query", "aria-label": "You" } });
+const article = makeEl("article", { children: [userSec, respSec] });
+const chatContainer = makeEl("div", { attrs: { "data-test-id": "chat-container" }, children: [article] });
+const editor = makeEl("div", { attrs: { role: "textbox", "aria-label": "Ask Gemini", "data-test-id": "prompt-input", contenteditable: "true" } });
+const uploadBtn = makeEl("button", { text: "plus", attrs: { "aria-label": "Open input menu to select tools and upload types" } });
+const modeBtn = makeEl("button", { text: "Hydrogen", attrs: { "data-test-id": "bard-mode-menu-button", "aria-label": "Selected model: Hydrogen" } });
+const sendBtn = makeEl("button", { attrs: { "aria-label": "Send message" } });
+const fileInp = makeEl("input", { multiple: true, attrs: { type: "file", accept: "" } });
+const composer = makeEl("div", { children: [editor, uploadBtn, modeBtn, sendBtn, fileInp] });
+const body = makeEl("main", { children: [chatContainer, composer] });
+
+global.window = { location: { href: "https://gemini.google.com/u/1/app/abc123", pathname: "/u/1/app/abc123", hostname: "gemini.google.com" } };
+global.location = global.window.location;
+global.getComputedStyle = () => ({ display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto" });
+global.Event = class Event { constructor(t) { this.type = t; } };
+global.Blob = class Blob { constructor(p, o) { this.parts = p; this.type = (o && o.type) || ""; } };
+global.File = class File { constructor(p, n, o) { this.name = n; this.type = (o && o.type) || ""; } };
+global.DataTransfer = class DataTransfer { constructor() { this.items = { _arr: [], add(f) { this._arr.push(f); } }; } };
+global.atob = (s) => Buffer.from(s, "base64").toString("binary");
+global.document = {
+  body,
+  readyState: "complete",
+  querySelector(sel) { return body.querySelector(sel); },
+  querySelectorAll(sel) { return body.querySelectorAll(sel); },
+};
+
+const api = eval("(" + domSrc + ")")(null);
+const ready = api.isReady();
+const md = api.extractMarkdown({});
+const settle = api.settleCheck({ minIndex: 0, taskId: "react_test" });
+const base = api.tagBaselineTurns({});
+const unchanged = api.findActiveTurn({});
+const pNode2 = makeEl("p", { text: "SECOND_TURN_OK" });
+const respSec2 = makeEl("section", { text: "SECOND_TURN_OK", attrs: { "data-test-id": "model-response" }, children: [pNode2] });
+respSec2.parentElement = article;
+article._children.push(respSec2);
+const active = api.findActiveTurn({});
+const upClicked = api.openUploadMenu({});
+const scored = api.scoreInputs();
+api.dropzoneUpload({ op: "appendChunk", key: "k1", chunk: Buffer.from("hello").toString("base64"), reset: true });
+const dz = api.dropzoneUpload({ op: "dispatchDrop", key: "k1", name: "hello.txt", mime: "text/plain" });
+console.log(JSON.stringify({
+  v: api.__v,
+  readyBox: ready.boxVis,
+  readyMode: ready.modeVis,
+  md,
+  settleCount: settle.count,
+  settleHasActions: settle.hasActions,
+  baseCount: base.count,
+  unchangedFound: unchanged.found,
+  activeFound: active.found,
+  activeMode: active.mode,
+  upClicked,
+  scoredFound: scored.found,
+  dzOk: dz.ok,
+}));
+"""
+    res = subprocess.run(
+        [node_bin, "-e", harness],
+        input=gemini_dom_js.AGY_DOM_JS,
+        capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout.strip())
+    assert out == {
+        "v": 4,
+        "readyBox": True,
+        "readyMode": True,
+        "md": "OFFICE_REACT_DOM_OK",
+        "settleCount": 1,
+        "settleHasActions": True,
+        "baseCount": 1,
+        "unchangedFound": False,
+        "activeFound": True,
+        "activeMode": "new_node",
+        "upClicked": True,
+        "scoredFound": True,
+        "dzOk": True,
+    }
+
+
+def test_harness_call_js_invokes_zero_arg_arrow_and_react_upload_chip_selector() -> None:
+    seen: List[str] = []
+
+    class _DummyTransport(web_relay._BaseTransport):
+        def eval_js(self, expr: str, arg: Any = None, timeout_s: float = 30.0) -> Any:
+            seen.append(expr)
+            return {"ok": True}
+
+    t = _DummyTransport()
+    t.call_js("() => ({ found: true })")
+    t.call_js("(() => ({ already: true }))()")
+    t.call_js("(a) => a.x", {"x": 1})
+    assert seen[0] == "(() => ({ found: true }))()"
+    assert seen[1] == "(() => ({ already: true }))()"
+    assert seen[2] == '((a) => a.x)({"x": 1})'
+    assert "ul[aria-label='Attached files'] li" in web_relay.UPLOAD_PREVIEW_SELECTORS
+    assert 'ul[aria-label="Attached files"] li' in gemini_dom_js.PROBE_UPLOAD_STATE_JS
 
 
 def test_scheduled_intake_approval_and_10_handoff_kill_switch(

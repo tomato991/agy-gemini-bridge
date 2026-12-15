@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stdlib stdio-to-UDS MCP shim for agy-gemini-bridge (v3.3.0)."""
+"""Stdlib stdio-to-UDS MCP shim for agy-gemini-bridge (v3.4.0)."""
 from __future__ import annotations
 import concurrent.futures, contextlib, fcntl, hashlib, json, os, pathlib, re, socket, struct, subprocess, sys, threading, time, uuid
 SAFE_RETRY_TOOLS = frozenset({"tools/list", "bridge_status", "bridge_doctor", "bridge_autopilot", "bridge_usage", "bridge_jobs_peek"})
@@ -111,7 +111,7 @@ def main():
                 _write_out(_PARSE_ERR, use_cl)
             elif (m := msg.get("method") if isinstance(msg, dict) else None) == "initialize" and "id" in msg:
                 req_p, _STATE["init"] = str((msg.get("params") or {}).get("protocolVersion") or ""), True
-                _write_out({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": req_p if req_p in PROTO_VERS else "2024-11-05", "capabilities": {"tools": {"listChanged": True}}, "serverInfo": {"name": "agy-gemini-bridge", "version": "3.3.0"}}}, use_cl)
+                _write_out({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": req_p if req_p in PROTO_VERS else "2024-11-05", "capabilities": {"tools": {"listChanged": True}}, "serverInfo": {"name": "agy-gemini-bridge", "version": "3.4.0"}}}, use_cl)
             elif m == "notifications/initialized":
                 _STATE["init"] = True
             else:
