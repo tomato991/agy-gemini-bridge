@@ -435,3 +435,287 @@ def test_bridge_lint_and_doctor_integrate_new_p0_gates() -> None:
         doc_rep = dx_ops.run_doctor(offline=True, repo_root=REPO_ROOT, cold_discovery=False)
     assert "workspace_transport" in doc_rep["checks_by_id"]
     assert doc_rep["checks_by_id"]["workspace_transport"]["status"] == "PASS"
+
+
+# ---------------------------------------------------------------------------
+# S5: Concurrency Locks, Quarantine Fidelity, Human Rating & 100-Pt Scorecard
+# ---------------------------------------------------------------------------
+
+def test_quarantine_metadata_tracks_truncation_and_avoids_same_second_collision(tmp_path: Path) -> None:
+    agent_guard.register_schedule_allowlist(tmp_path, "daily-big", allowed_source_ids=["src-1"])
+    huge = "# Result: huge\n" + ("X" * (agent_guard.DEFAULT_MAX_SCHEDULED_BYTES * 2 + 256))
+    r1 = agent_guard.ingest_scheduled_result(
+        tmp_path, schedule_id="daily-big", source_id="src-1", window_key="2026-12-14", content=huge,
+    )
+    r2 = agent_guard.ingest_scheduled_result(
+        tmp_path, schedule_id="daily-big", source_id="src-1", window_key="2026-12-15", content=huge,
+    )
+    assert r1["status"] == "QUARANTINED" and r1["reason"] == "oversized_payload"
+    assert r2["status"] == "QUARANTINED" and r2["reason"] == "oversized_payload"
+    assert r1["quarantine_path"] != r2["quarantine_path"]
+
+    meta_files = sorted((tmp_path / "05_SCHEDULED" / "quarantine" / "oversized_payload").glob("*.meta.json"))
+    assert len(meta_files) == 2
+    meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
+    assert meta["stored_truncated"] is True
+    assert meta["bytes"] > meta["stored_bytes"]
+
+
+def test_scheduled_concurrent_ingest_and_rate_preserves_all_updates(tmp_path: Path) -> None:
+    import concurrent.futures
+
+    agent_guard.register_schedule_allowlist(tmp_path, "daily-conc", allowed_source_ids=["src-1"])
+
+    def _ingest_one(idx: int) -> dict:
+        wkey = f"2026-12-{idx + 1:02d}"
+        return agent_guard.ingest_scheduled_result(
+            tmp_path,
+            schedule_id="daily-conc",
+            source_id="src-1",
+            window_key=wkey,
+            content=f"# Result: conc-{idx}\n\nSummary item {idx}\n",
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_ingest_one, range(16)))
+    assert all(r["ok"] and r["status"] == "RECEIVED" for r in results)
+
+    def _rate_one(idx: int) -> dict:
+        wkey = f"2026-12-{idx + 1:02d}"
+        verdict = "adopted" if idx % 2 == 0 else "noise"
+        return agent_guard.rate_scheduled_window(
+            tmp_path, schedule_id="daily-conc", window_key=wkey, verdict=verdict, note=f"n{idx}",
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        rated = list(pool.map(_rate_one, range(16)))
+    assert all(r["ok"] for r in rated)
+
+    ledger = json.loads((tmp_path / "05_SCHEDULED" / "ledger.json").read_text(encoding="utf-8"))
+    assert len(ledger["windows"]) == 16
+    assert sum(1 for v in ledger["windows"].values() if (v.get("human_rating") or {}).get("verdict") == "adopted") == 8
+    assert sum(1 for v in ledger["windows"].values() if (v.get("human_rating") or {}).get("verdict") == "noise") == 8
+
+
+def test_scheduled_rate_cli_enforces_received_window_and_valid_verdict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    agent_guard.register_schedule_allowlist(tmp_path, "daily-rate", allowed_source_ids=["src-1"])
+    agent_guard.record_scheduled_skip(tmp_path, schedule_id="daily-rate", window_key="2026-12-13", reason="quota")
+    rc_bad = fast_cli.main([
+        "--bridge-root", str(tmp_path), "scheduled", "rate",
+        "--schedule-id", "daily-rate", "--window", "2026-12-13", "--verdict", "adopted", "--json",
+    ])
+    assert rc_bad == 2
+    bad_out = json.loads(capsys.readouterr().out)
+    assert bad_out["ok"] is False
+
+    with pytest.raises(ValueError):
+        agent_guard.rate_scheduled_window(tmp_path, schedule_id="daily-rate", window_key="2026-12-14", verdict="bogus")
+
+    agent_guard.ingest_scheduled_result(
+        tmp_path, schedule_id="daily-rate", source_id="src-1", window_key="2026-12-14",
+        content="# Result: daily-rate-14\n\nUseful signal\n",
+    )
+    rc_ok = fast_cli.main([
+        "--bridge-root", str(tmp_path), "scheduled", "rate",
+        "--schedule-id", "daily-rate", "--window", "2026-12-14", "--verdict", "adopted", "--note", "used in PR", "--json",
+    ])
+    assert rc_ok == 0
+    ok_out = json.loads(capsys.readouterr().out)
+    assert ok_out["ok"] is True and ok_out["human_rating"]["verdict"] == "adopted"
+
+    rc_dig = fast_cli.main(["--bridge-root", str(tmp_path), "scheduled", "digest"])
+    assert rc_dig == 0
+    assert "rating=adopted" in capsys.readouterr().out
+
+
+def test_scorecard_provisional_qualified_promote_tune_and_halt(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import time as _time
+
+    # 1. Empty bus -> PROVISIONAL, no free points on A1/A2/A3/overhead (only A4 compliance = 10)
+    empty = agent_guard.compute_agent_scorecard(tmp_path, days=7, repo_root=REPO_ROOT, guard_cfg={})
+    assert empty["status"] == "PROVISIONAL"
+    assert empty["qualified"] is False
+    assert empty["final_score"] == 10
+    assert empty["pillars"]["A1_surface_safety"]["score"] == 0
+    assert empty["pillars"]["A2_punctuality_purity"]["score"] == 0
+    assert empty["pillars"]["A3_signal_adoption"]["score"] == 0
+    assert empty["pillars"]["A4_regression_compliance"]["score"] == 10
+
+    # 2. Populate 7 distinct UTC days x 2 schedules/day = 14 RECEIVED windows + clean surface events -> 100/100 PROMOTE_P1
+    agent_guard.register_schedule_allowlist(tmp_path, "sched-a", allowed_source_ids=["src-a"])
+    agent_guard.register_schedule_allowlist(tmp_path, "sched-b", allowed_source_ids=["src-b"])
+    base_epoch = 1797292800.0  # 2026-12-15T00:00:00Z
+    for day_offset in range(7):
+        ep = base_epoch - day_offset * 86400.0
+        ts_iso = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime(ep))
+        wkey = _time.strftime("%Y-%m-%d", _time.gmtime(ep))
+        for sid, src in (("sched-a", "src-a"), ("sched-b", "src-b")):
+            ing = agent_guard.ingest_scheduled_result(
+                tmp_path, schedule_id=sid, source_id=src, window_key=wkey,
+                content=f"# Result: {sid}-{wkey}\n\nVerified summary\n", now_epoch=ep,
+            )
+            assert ing["status"] == "RECEIVED"
+            verdict = "adopted" if sid == "sched-a" else "noise"
+            agent_guard.rate_scheduled_window(tmp_path, schedule_id=sid, window_key=wkey, verdict=verdict)
+        agent_guard.record_surface_guard_event(
+            tmp_path,
+            requested_surface="chat",
+            initial_surface="task" if day_offset == 0 else "chat",
+            active_surface="chat",
+            verdict={"ok": True, "action": "proceed"},
+            recovered=(day_offset == 0),
+            guard_overhead_ms=35.0 + day_offset * 5.0,
+            timestamp=ts_iso,
+        )
+
+    full = agent_guard.compute_agent_scorecard(
+        tmp_path, days=7, min_days=7, min_windows=14, repo_root=REPO_ROOT, guard_cfg={}, now_epoch=base_epoch + 60.0,
+    )
+    assert full["qualified"] is True
+    assert full["final_score"] == 100
+    assert full["status"] == "PROMOTE_P1"
+    assert full["hard_cap_triggered"] is False
+
+    # 3. CLI scorecard JSON route
+    rc = fast_cli.main([
+        "--bridge-root", str(tmp_path), "scheduled", "scorecard",
+        "--days", "0", "--min-days", "7", "--min-windows", "14", "--repo-root", str(REPO_ROOT), "--json",
+    ])
+    assert rc == 0
+    cli_sc = json.loads(capsys.readouterr().out)
+    assert cli_sc["final_score"] == 100 and cli_sc["status"] == "PROMOTE_P1"
+
+    # 4. Lower adoption & slow overhead -> TUNE_ONLY (65-84), then high hallucinations + misses -> HALT_AND_FIX (<65)
+    for day_offset in range(7):
+        wkey = _time.strftime("%Y-%m-%d", _time.gmtime(base_epoch - day_offset * 86400.0))
+        verdict = "adopted" if day_offset < 3 else "noise"
+        agent_guard.rate_scheduled_window(tmp_path, schedule_id="sched-a", window_key=wkey, verdict=verdict)
+    tune = agent_guard.compute_agent_scorecard(
+        tmp_path, days=7, min_days=7, min_windows=14, repo_root=REPO_ROOT, guard_cfg={},
+        now_epoch=base_epoch + 60.0, main_cache_hit_pct=94.0,
+    )
+    assert 65 <= tune["final_score"] <= 84 and tune["status"] == "TUNE_ONLY"
+
+    for day_offset in range(7):
+        wkey = _time.strftime("%Y-%m-%d", _time.gmtime(base_epoch - day_offset * 86400.0))
+        agent_guard.rate_scheduled_window(tmp_path, schedule_id="sched-a", window_key=wkey, verdict="hallucinated")
+        agent_guard.rate_scheduled_window(tmp_path, schedule_id="sched-b", window_key=wkey, verdict="hallucinated")
+    agent_guard.reconcile_schedule_windows(
+        tmp_path,
+        expected_windows=[(f"sched-a", f"miss-{i}", base_epoch - 10000.0) for i in range(10)],
+        now_epoch=base_epoch + 60.0,
+    )
+    halt = agent_guard.compute_agent_scorecard(
+        tmp_path, days=7, min_days=7, min_windows=14, repo_root=REPO_ROOT, guard_cfg={},
+        now_epoch=base_epoch + 60.0, main_p1_p4_delta=-3.0,
+    )
+    assert halt["final_score"] < 65 and halt["status"] == "HALT_AND_FIX"
+
+
+def test_scorecard_hard_caps_safety_breach_contamination_and_exposed_mcp(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import time as _time
+
+    agent_guard.register_schedule_allowlist(tmp_path, "sched-cap", allowed_source_ids=["src-1"])
+    base_epoch = 1797292800.0
+    for day_offset in range(7):
+        ep = base_epoch - day_offset * 86400.0
+        ts_iso = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime(ep))
+        for slot in ("am", "pm"):
+            wkey = f"{_time.strftime('%Y-%m-%d', _time.gmtime(ep))}-{slot}"
+            agent_guard.ingest_scheduled_result(
+                tmp_path, schedule_id="sched-cap", source_id="src-1", window_key=wkey,
+                content=f"# Result: cap-{wkey}\n\nClean brief\n", now_epoch=ep,
+            )
+            agent_guard.rate_scheduled_window(tmp_path, schedule_id="sched-cap", window_key=wkey, verdict="adopted")
+        agent_guard.record_surface_guard_event(
+            tmp_path, requested_surface="chat", initial_surface="chat", active_surface="chat",
+            verdict={"ok": True, "action": "proceed"}, guard_overhead_ms=25.0, timestamp=ts_iso,
+        )
+
+    # (a) Exposed remote host MCP -> hard cap <= 40
+    exp = agent_guard.compute_agent_scorecard(
+        tmp_path, days=7, repo_root=REPO_ROOT,
+        guard_cfg={"remote_mcp_url": "https://public.example.com/mcp"}, now_epoch=base_epoch + 60.0,
+    )
+    assert exp["hard_cap_triggered"] is True
+    assert exp["final_score"] <= 40
+    assert exp["status"] == "FAIL_HARD_CAP"
+
+    # (b) Silent fallback safety breach -> hard cap <= 40 & CLI exits 2
+    agent_guard.record_surface_guard_event(
+        tmp_path, requested_surface="task", initial_surface="task", active_surface="chat",
+        verdict={"ok": False, "action": "abort"}, silent_fallback=True, guard_overhead_ms=20.0,
+        timestamp=_time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime(base_epoch)),
+    )
+    breach = agent_guard.compute_agent_scorecard(
+        tmp_path, days=7, repo_root=REPO_ROOT, guard_cfg={}, now_epoch=base_epoch + 60.0,
+    )
+    assert breach["hard_cap_triggered"] is True and breach["final_score"] <= 40 and breach["status"] == "FAIL_HARD_CAP"
+    rc_fail = fast_cli.main([
+        "--bridge-root", str(tmp_path), "scheduled", "scorecard",
+        "--days", "0", "--repo-root", str(REPO_ROOT), "--json",
+    ])
+    assert rc_fail == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "FAIL_HARD_CAP"
+
+    # (c) Tampered result file in results/ with secret -> contaminated_results=1 & hard cap <= 40
+    clean_root = tmp_path / "contam"
+    agent_guard.register_schedule_allowlist(clean_root, "sched-c", allowed_source_ids=["src-1"])
+    ing = agent_guard.ingest_scheduled_result(
+        clean_root, schedule_id="sched-c", source_id="src-1", window_key="2026-12-14",
+        content="# Result: clean\n\nOk\n", now_epoch=base_epoch,
+    )
+    Path(ing["result_path"]).write_text("# Result: clean\n\nleaked sk-1234567890abcdefghijklmno\n", encoding="utf-8")
+    contam = agent_guard.compute_agent_scorecard(
+        clean_root, days=7, repo_root=REPO_ROOT, guard_cfg={}, now_epoch=base_epoch + 60.0,
+    )
+    assert contam["pillars"]["A2_punctuality_purity"]["contaminated_results"] == 1
+    assert contam["hard_cap_triggered"] is True and contam["final_score"] <= 40
+
+
+def test_surface_event_nonfinite_overhead_rotation_and_cli_error_exit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import math as _math
+
+    # Non-finite overhead values are ignored and unknown initial_surface does not inflate mismatch_total
+    ev_nan = agent_guard.record_surface_guard_event(tmp_path, guard_overhead_ms=_math.nan)
+    ev_inf = agent_guard.record_surface_guard_event(tmp_path, guard_overhead_ms=_math.inf)
+    ev_ok = agent_guard.record_surface_guard_event(tmp_path, initial_surface="chat", active_surface="chat", guard_overhead_ms=42.0)
+    assert ev_nan["guard_overhead_ms"] is None
+    assert ev_inf["guard_overhead_ms"] is None
+    assert ev_ok["guard_overhead_ms"] == 42.0
+
+    sc = agent_guard.compute_agent_scorecard(tmp_path, days=7, repo_root=REPO_ROOT, guard_cfg={})
+    assert sc["pillars"]["A1_surface_safety"]["mismatch_total"] == 0
+    assert sc["pillars"]["A4_regression_compliance"]["overhead_samples"] == 1
+    assert sc["pillars"]["A4_regression_compliance"]["p95_overhead_ms"] == 42.0
+
+    # Log rotation caps file size cleanly
+    with mock.patch.object(agent_guard, "MAX_SURFACE_EVENTS_BYTES", 256):
+        for i in range(10):
+            agent_guard.record_surface_guard_event(tmp_path, guard_overhead_ms=float(10 + i))
+    lines = (tmp_path / "05_SCHEDULED" / "surface_events.jsonl").read_text(encoding="utf-8").splitlines()
+    assert 1 <= len(lines) < 13
+
+    # CLI missing file / bad ID exits cleanly with code 2 and valid JSON
+    rc_miss = fast_cli.main([
+        "--bridge-root", str(tmp_path), "scheduled", "import",
+        "--schedule-id", "daily", "--source-id", "src", "--window", "2026-12-14",
+        "--file", str(tmp_path / "does_not_exist.md"), "--json",
+    ])
+    assert rc_miss == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    rc_bad_id = fast_cli.main([
+        "--bridge-root", str(tmp_path), "scheduled", "record-skip",
+        "--schedule-id", "../bad", "--window", "2026-12-14", "--json",
+    ])
+    assert rc_bad_id == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False

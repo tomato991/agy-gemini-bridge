@@ -79,7 +79,7 @@ Designed to prevent vanity benchmarks (such as raw single-call compression ratio
 | **5. Causal & Quality Closure** | **10 pts** | Same-host paired/holdout (`>=3` active workdays & `>=300` tasks) proving net `eta_net` (5) + `wave15a_canary_gate` quality closure (5). **Hard cap**: max `90/100` (`Provisional`) until closed. | **`0 / 10`** *(Pending: `COLLECTING`)* |
 | **Total** | **100 pts** | **Operational Score (`P1-P4`: `82 / 90`) + Causal/Quality (`P5`: `0 / 10`)** | **`82 / 100` (`Provisional`)** |
 
-> Full scoring bands, raw numerators/denominators, pre-Wave-15 `72h` Linux reference, exclusion rules, and reproducible CLI commands live in **[docs/benchmarks/README.md](docs/benchmarks/README.md)**.
+> Full scoring bands, raw numerators/denominators, pre-Wave-15 `72h` Linux reference, exclusion rules, **Gemini Agent Integration 100-Point Scorecard (`A1-A4`, `agy-bridge scheduled scorecard --days 7`)**, and reproducible CLI commands live in **[docs/benchmarks/README.md](docs/benchmarks/README.md)**.
 
 ---
 
