@@ -808,12 +808,28 @@ def intake_scheduled_packet(
         if not isinstance(check_ids_raw, list):
             return _rej("invalid_check_ids", "check_ids must be a list of safe check identifiers.")
         try:
-            check_ids = [_validate_safe_id(str(c), "check_id") for c in check_ids_raw]
+            check_ids = [_validate_safe_id(c, "check_id") for c in check_ids_raw if isinstance(c, str)]
+            if len(check_ids) != len(check_ids_raw):
+                raise ValueError("check_ids entries must be strings")
         except ValueError as exc:
             return _rej("invalid_check_ids", str(exc))
         ev_refs = obj.get("evidence_refs")
-        if not isinstance(ev_refs, list) or not ev_refs or any(_INTAKE_PATH_TRAV_RE.search(str(r)) for r in ev_refs):
-            return _rej("invalid_evidence_refs", "evidence_refs must be a non-empty list without path traversal.")
+        if (
+            not isinstance(ev_refs, list)
+            or not ev_refs
+            or any(
+                (not isinstance(r, str))
+                or (not r.strip())
+                or r.strip() == ".."
+                or r.strip().endswith("/..")
+                or _INTAKE_PATH_TRAV_RE.search(r)
+                or _HOST_PATH_RE.search(r)
+                for r in ev_refs
+            )
+        ):
+            return _rej("invalid_evidence_refs", "evidence_refs must be a non-empty list of safe strings without path traversal.")
+        if not isinstance(obj.get("summary"), str) or not obj["summary"].strip() or not isinstance(obj.get("payload"), dict):
+            return _rej("invalid_schema", "Packet requires non-empty string 'summary' and object 'payload'.")
         canon = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         p_digest = _sha256_text(canon)
 
@@ -901,14 +917,24 @@ def approve_scheduled_packet(
             return {"ok": False, "error": f"base_sha mismatch: packet={rec.get('base_sha')!r} vs approval={bsha!r}."}
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
         approval = {
-            "decision": dec, "bound_digest": rec.get("packet_digest"), "repo_alias": ralias,
-            "base_sha": bsha, "worker": wk, "check_ids": cids or list(rec.get("check_ids") or []),
-            "approved_at": now_iso, "note": str(note or "").strip()[:240],
+            "decision": dec, "bound_digest": rec.get("packet_digest"),
+            "repo_alias": ralias if dec == "APPROVED" else rec.get("repo_alias"),
+            "base_sha": bsha if dec == "APPROVED" else rec.get("base_sha"),
+            "worker": wk, "check_ids": cids or list(rec.get("check_ids") or []),
+            "decided_at": now_iso, "approved_at": now_iso if dec == "APPROVED" else None,
+            "note": str(note or "").strip()[:240],
         }
         rec["intake_state"] = dec
         rec["approval"] = approval
         ledger["updated_at"] = now_iso
         _atomic_write_json(paths["ledger"], ledger)
+        meta_path = paths["results"] / sid / f"{wkey}.meta.json"
+        if meta_path.is_file():
+            meta = _load_json_dict(meta_path, {})
+            if isinstance(meta, dict):
+                meta["intake_state"] = dec
+                meta["approval"] = approval
+                _atomic_write_json(meta_path, meta)
     return {"ok": True, "window": rec_key, "intake_state": dec, "approval": approval}
 
 
@@ -1417,7 +1443,7 @@ def compute_agent_scorecard(
                     if rec.get("intake_kind"):
                         pkt_obj = json.loads(raw_txt)
                         canon_sha = _sha256_text(json.dumps(pkt_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
-                        if canon_sha != rec.get("packet_digest") or _SECRET_RE.search(raw_txt) or _UNTRUSTED_POLICY_RE.search(raw_txt) or _INTAKE_SHELL_RE.search(raw_txt):
+                        if canon_sha != rec.get("packet_digest") or _SECRET_RE.search(raw_txt) or _UNTRUSTED_POLICY_RE.search(raw_txt) or _INTAKE_SHELL_RE.search(raw_txt) or _HOST_PATH_RE.search(raw_txt):
                             is_clean = False
                     elif (not _RESULT_HEADER_RE.search(raw_txt)) or _SECRET_RE.search(raw_txt) or _UNTRUSTED_POLICY_RE.search(raw_txt):
                         is_clean = False
@@ -1435,12 +1461,12 @@ def compute_agent_scorecard(
                 hallucinated += 1
             else:
                 unrated += 1
+            if hr and bool(hr.get("rework")):
+                ks_rework += 1
             if hr and isinstance(hr.get("saved_minutes"), (int, float)) and isinstance(hr.get("baseline_minutes"), (int, float)) and float(hr["baseline_minutes"]) > 0:
                 ks_handoffs += 1
                 ks_saved_min += float(hr["saved_minutes"])
                 ks_base_min += float(hr["baseline_minutes"])
-                if bool(hr.get("rework")):
-                    ks_rework += 1
         elif st == "MISSING":
             missing += 1
         elif st == "SKIPPED_QUOTA":
@@ -1847,7 +1873,10 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 fp = Path(args.file)
                 if fp.is_symlink():
                     raise ValueError(f"Refusing symlink input for scheduled intake: {args.file}")
-                raw = fp.read_text(encoding="utf-8")
+                o_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(fp), o_flags)
+                with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                    raw = fh.read()
             res = intake_scheduled_packet(
                 root,
                 schedule_id=args.schedule_id,

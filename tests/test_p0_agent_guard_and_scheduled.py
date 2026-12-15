@@ -978,8 +978,22 @@ def test_scheduled_intake_approval_and_10_handoff_kill_switch(
     )
     assert good_app["ok"] is True and good_app["intake_state"] == "APPROVED"
     assert good_app["approval"]["bound_digest"] == ok["packet_digest"]
+    meta_synced = json.loads((tmp_path / "05_SCHEDULED" / "results" / "dev-intake" / "2026-12-15.meta.json").read_text(encoding="utf-8"))
+    assert meta_synced["intake_state"] == "APPROVED" and meta_synced["approval"]["worker"] == "dot"
+    re_app = agent_guard.approve_scheduled_packet(
+        tmp_path, schedule_id="dev-intake", window_key="2026-12-15",
+        repo_alias="agy-gemini-bridge", base_sha="bb410a8", worker="dot", now_epoch=now_ep,
+    )
+    assert re_app["ok"] is False and "already finalized" in re_app["error"]
 
-    # 5. 10-handoff kill-switch: COLLECTING -> KEEP (>=50% saved, 0 rework) -> KILL_WORKFLOW (on rework)
+    # On-disk packet tampering triggers contaminated_results=1 and FAIL_HARD_CAP
+    pkt_disk = Path(ok["result_path"])
+    pkt_disk.write_text(json.dumps(dict(good_pkt, summary="post-ingest tamper")), encoding="utf-8")
+    sc_tamp = agent_guard.compute_agent_scorecard(tmp_path, days=7, repo_root=REPO_ROOT, guard_cfg={}, now_epoch=now_ep + 60.0)
+    assert sc_tamp["pillars"]["A2_punctuality_purity"]["contaminated_results"] == 1
+    assert sc_tamp["status"] == "FAIL_HARD_CAP"
+
+    # 5. 10-handoff kill-switch: COLLECTING -> KEEP (>=50% saved, 0 rework) -> KILL_WORKFLOW (rework even without saved_minutes)
     ks_root = tmp_path / "ks"
     agent_guard.register_schedule_allowlist(ks_root, "ks-s", allowed_source_ids=["src-1"])
     for idx in range(10):
@@ -998,9 +1012,13 @@ def test_scheduled_intake_approval_and_10_handoff_kill_switch(
     assert sc_keep["kill_switch"]["verdict"] == "KEEP"
     assert sc_keep["kill_switch"]["avg_saved_pct"] == 66.7
 
+    # Even rating an extra window rework=True without saved_minutes trips KILL_WORKFLOW
+    agent_guard.intake_scheduled_packet(
+        ks_root, schedule_id="ks-s", source_id="src-1", window_key="w-10",
+        raw_content=json.dumps(dict(good_pkt, task_id="mig-10")), now_epoch=now_ep,
+    )
     agent_guard.rate_scheduled_window(
-        ks_root, schedule_id="ks-s", window_key="w-09", verdict="adopted",
-        saved_minutes=20.0, baseline_minutes=30.0, rework=True,
+        ks_root, schedule_id="ks-s", window_key="w-10", verdict="noise", rework=True,
     )
     sc_kill = agent_guard.compute_agent_scorecard(ks_root, days=7, repo_root=REPO_ROOT, guard_cfg={}, now_epoch=now_ep + 60.0)
     assert sc_kill["kill_switch"]["verdict"] == "KILL_WORKFLOW" and sc_kill["kill_switch"]["rework_count"] == 1
