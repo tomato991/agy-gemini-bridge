@@ -1,9 +1,9 @@
 ---
 name: agy-gemini-bridge-manual
-description: Full CLI, transport, 7-folder bus, Hot-MCP, Patch Factory, and telemetry reference for agy-gemini-bridge v3.2.0.
+description: Full CLI, transport, 7-folder bus, Hot-MCP, Patch Factory, and telemetry reference for agy-gemini-bridge v3.3.0.
 ---
 
-# AGY <-> Gemini Bridge Manual (`agy-gemini-bridge`, v3.2.0)
+# AGY <-> Gemini Bridge Manual (`agy-gemini-bridge`, v3.3.0)
 
 Standalone CLI requires Python 3.8+ (stdlib only; `rclone` optional for Google Drive sync / `pull-doc`). For AGY skill auto-discovery (`~/.agents/skills`), use `agy >= 1.5.16` (or pass `--legacy-skill` to `./install.sh` / `agy-bridge setup`); `agy >= 1.5.22` is recommended for native eager MCP tools and `/bridge` slash routing. Restart existing sessions (`agy -r <id>`) after upgrading.
 

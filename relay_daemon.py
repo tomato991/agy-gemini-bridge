@@ -22,7 +22,7 @@ import web_relay  # noqa: E402
 from _bridge_util import _pid_alive, _utc_now_iso, make_atomic_text_writer as _make_atomic_text_writer, uuid4_hex  # noqa: E402
 from web_relay import STREAM_SETTLE_TRACKER_JS, StreamSettleTracker  # noqa: E402
 
-DAEMON_VERSION = "3.2.0"
+DAEMON_VERSION = "3.3.0"
 TASK_SPACE_NAME = "agy-bridge-warm-pool"
 DEFAULT_RUNTIME_DIR = Path("~/.local/share/agy-gemini-bridge")
 DEFAULT_RELAY_SOCK = DEFAULT_RUNTIME_DIR / "relay.sock"

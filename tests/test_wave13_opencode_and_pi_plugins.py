@@ -100,7 +100,7 @@ def test_w13_opencode_v2_plugin_upgraded_contract():
 def test_w13_pi_and_omp_extension_full_lifecycle_runtime(tmp_path):
     pi_dir = REPO_ROOT / "plugins" / "pi-agy-bridge"
     pkg = json.loads((pi_dir / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "3.2.0"
+    assert pkg["version"] == "3.3.0"
     assert pkg["pi"]["extensions"] == ["./index.ts"]
     assert pkg["omp"]["extensions"] == ["./index.ts"]
     assert "registerPiBridgeExtension" in (pi_dir / "index.ts").read_text(encoding="utf-8")

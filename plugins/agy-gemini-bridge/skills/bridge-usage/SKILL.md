@@ -6,7 +6,7 @@ description: >-
   latency percentiles, and guard funnel).
 ---
 
-# `/bridge-usage` — Bridge Telemetry (v3.2.0)
+# `/bridge-usage` — Bridge Telemetry (v3.3.0)
 
 Call `mcp_agy-gemini-bridge_bridge_usage`:
 - Default: `days=14`, `format="summary"`.

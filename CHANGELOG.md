@@ -2,7 +2,7 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
-## [Unreleased] - 2026-12-15
+## [3.3.0] - 2026-12-15
 
 ### Added
 - **2-Tab Parallel Warm Pool & Config Persistence (`relay_daemon.py`, `_bridge_util.py`, `test_perf_and_safety.py`)**:

@@ -104,7 +104,7 @@ def test_bare_sentinels_never_settle_prematurely() -> None:
 
 
 def test_ssot_extract_js_and_daemon_version_contract() -> None:
-    assert relay_daemon.DAEMON_VERSION == "3.2.0"
+    assert relay_daemon.DAEMON_VERSION == "3.3.0"
     assert relay_daemon.StreamSettleTracker is web_relay.StreamSettleTracker
     assert relay_daemon.STREAM_SETTLE_TRACKER_JS == web_relay.STREAM_SETTLE_TRACKER_JS
 

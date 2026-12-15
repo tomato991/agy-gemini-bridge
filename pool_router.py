@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-stdlib Multi-Pool Gemini Router for agy-gemini-bridge v3.2.0."""
+"""Pure-stdlib Multi-Pool Gemini Router for agy-gemini-bridge v3.3.0."""
 from __future__ import annotations
 import _thread, functools as _ft, json, os, re, sys, time
 from dataclasses import dataclass

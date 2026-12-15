@@ -66,8 +66,8 @@ from _bridge_util import (  # noqa: E402
     build_tier0_file_map, digest_workspace_hash, is_digest_cached_on_disk, probe_slot_locks_fast, resolve_git_common_dir,
 )
 
-GUARD_VERSION = "3.2.0"
-POLICY_VERSION = "3.2.0-autopilot"
+GUARD_VERSION = "3.3.0"
+POLICY_VERSION = "3.3.0-autopilot"
 SCHEMA_VERSION, FUNNEL_SCHEMA_VERSION = "1.0.0", 2
 REMINDER_DRIFT_HINT = "[agy-guard] Long session (>6 turns): verify task goal, avoid scope drift, and offload heavy reads/audits via mcp_agy-gemini-bridge_bridge_run."
 DEFAULT_FUNNEL_MAX_BYTES, DEFAULT_FUNNEL_MAX_ARCHIVES, BRIDGE_IN_PROGRESS_TTL_SECONDS, BRIDGE_IN_PROGRESS_ACTIVE_TTL_SECONDS = 15 * 1024 * 1024, 5, 900, 90.0

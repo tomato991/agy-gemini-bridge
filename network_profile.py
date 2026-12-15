@@ -79,7 +79,7 @@ def probe_gemini_reachability(timeout_seconds: float = 5.0, env: Optional[Mappin
         return res(False, "warn", f"SOCKS proxy configured ({https_p or http_p or all_p}); stdlib HTTP probe cannot tunnel SOCKS")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({k: v for k, v in (("http", http_p), ("https", https_p)) if v}), _NoRedirect())
     try:
-        with opener.open(urllib.request.Request(_GEMINI_PROBE_URL, headers={"User-Agent": "agy-gemini-bridge/3.2.0"}, method="GET"), timeout=max(0.5, float(timeout_seconds))) as resp:
+        with opener.open(urllib.request.Request(_GEMINI_PROBE_URL, headers={"User-Agent": "agy-gemini-bridge/3.3.0"}, method="GET"), timeout=max(0.5, float(timeout_seconds))) as resp:
             return res(True, "ok", f"GET {_GEMINI_PROBE_URL} -> HTTP {int(getattr(resp, 'status', None) or resp.getcode() or 200)}")
     except urllib.error.HTTPError as exc:
         code, raw_loc = int(exc.code), (exc.headers.get("Location") if exc.headers else "") or ""

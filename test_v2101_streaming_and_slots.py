@@ -558,7 +558,7 @@ class TestHarnessAndEgoMidStreamGrace:
                 bridge_root=tmp_path / "bridge",
             )
         candidates_count = len(web_relay._build_harness_model_candidates("4 Neon"))
-        # v3.2.0 caps sub_timeout to compute_cascade_budget_s(timeout) + 60 (420 + 60 = 480)
+        # v3.3.0 caps sub_timeout to compute_cascade_budget_s(timeout) + 60 (420 + 60 = 480)
         raw_expected = 240 * candidates_count + 240 + 30 + 60 + 60
         expected_cap = web_relay.compute_cascade_budget_s(240) + 60
         assert mock_sub.call_args.kwargs["timeout"] == min(raw_expected, expected_cap)
