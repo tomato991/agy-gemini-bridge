@@ -1071,7 +1071,7 @@ def test_harness_call_js_invokes_zero_arg_arrow_and_react_upload_chip_selector()
     assert seen[0] == "(() => ({ found: true }))()"
     assert seen[1] == "(() => ({ already: true }))()"
     assert seen[2] == '((a) => a.x)({"x": 1})'
-    assert 'ul[aria-label="Attached files"] li' in web_relay.UPLOAD_PREVIEW_SELECTORS
+    assert "ul[aria-label='Attached files'] li" in web_relay.UPLOAD_PREVIEW_SELECTORS
     assert 'ul[aria-label="Attached files"] li' in gemini_dom_js.PROBE_UPLOAD_STATE_JS
 
 

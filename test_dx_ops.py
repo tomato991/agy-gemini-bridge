@@ -769,10 +769,10 @@ class DxOpsTestCase(unittest.TestCase):
                 self.assertFalse(is_cjk, msg=f"CJK char {ch!r} in English deliverable {rel}")
 
         self.assertEqual(dx_ops.DX_OPS_VERSION, "3.4.0")
-        self.assertRegex((REPO_ROOT / "README.md").read_text(encoding="utf-8"), r"v3\.[0-3]\.0")
-        self.assertRegex((REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), r"## \[3\.[0-3]\.0\] - ")
-        self.assertRegex((REPO_ROOT / "skills/agy-gemini-bridge/SKILL.md").read_text(encoding="utf-8"), r"v3\.3\.0")
-        self.assertRegex((REPO_ROOT / "skills/agy-gemini-bridge/references/MANUAL.md").read_text(encoding="utf-8"), r"v3\.3\.0")
+        self.assertRegex((REPO_ROOT / "README.md").read_text(encoding="utf-8"), r"v3\.[0-9]+\.0")
+        self.assertRegex((REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), r"## \[3\.[0-9]+\.0\] - ")
+        self.assertRegex((REPO_ROOT / "skills/agy-gemini-bridge/SKILL.md").read_text(encoding="utf-8"), r"v3\.4\.0")
+        self.assertRegex((REPO_ROOT / "skills/agy-gemini-bridge/references/MANUAL.md").read_text(encoding="utf-8"), r"v3\.4\.0")
 
     def test_setup_and_doctor_support_hybrid_mode(self) -> None:
         fake_st = _fake_browser_status(existing_state="ws_available", dtp_exists=True)

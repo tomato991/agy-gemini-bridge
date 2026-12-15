@@ -2978,7 +2978,9 @@ class AttachmentUploadAndFailClosedTests(unittest.TestCase):
                     return {"count": c, "matchedCount": c, "visSpins": 0, "errorText": "", "authError": "", "urlPath": "/u/2/app"}
                 if "rich-textarea" in expr and "insertText" in expr:
                     return True
-                if "document.querySelectorAll('model-response').length" == expr.strip():
+                if "document.querySelectorAll('model-response" in expr and expr.strip().endswith(".length"):
+                    return 0
+                if "document.querySelectorAll('user-query" in expr and expr.strip().endswith(".length"):
                     return 0
                 if "model-response" in expr and "stopActive" in expr:
                     return {"count": 1, "stopActive": False, "err": False, "len": 25, "sig": "25:ok"}
@@ -4392,7 +4394,7 @@ class BridgeDxV260RelayPolicyRegressionTests(unittest.TestCase):
                 m = mock.MagicMock()
                 if "bard-mode-menu-button" in sel:
                     m.first = switcher_loc
-                elif sel == '.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane gem-menu-item':
+                elif '.cdk-overlay-pane [role="menuitem"]' in sel:
                     return sub_locs
                 elif "submenu-container" in sel:
                     return t_locs

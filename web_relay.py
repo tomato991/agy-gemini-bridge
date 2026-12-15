@@ -116,7 +116,7 @@ _RATE_LIMIT_RE = re.compile(
     r"|too\s+many\s+requests|\bcaptcha\b|verify\s+you\s+are\s+human|unusual\s+traffic|something\s+went\s+wrong|sorry/index|/sorry\b",
     re.I,
 )
-UPLOAD_PREVIEW_SELECTORS = ("uploader-file-preview", 'ul[aria-label="Attached files"] li', '[aria-label*="Attached files" i] li', "[data-test-id*='file-preview']", "[data-test-id*='attachment']", "[class*='file-preview']", "[class*='attachment-chip']")
+UPLOAD_PREVIEW_SELECTORS = ("uploader-file-preview", "ul[aria-label='Attached files'] li", "[aria-label*='Attached files' i] li", "[data-test-id*='file-preview']", "[data-test-id*='attachment']", "[class*='file-preview']", "[class*='attachment-chip']")
 UPLOAD_ERROR_SELECTORS = ("[role='alert']", "[data-test-id*='upload-error']", "[class*='upload-error']")
 _LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
 _DEVTOOLS_REDACT_RE = re.compile(r"(/devtools/browser/)[^/?#\s]+")
