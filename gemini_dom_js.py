@@ -393,6 +393,96 @@ _AGY_DOM_EXTRAS_JS = r"""
     return false;
   };
   const openUploadMenu = (arg) => (arg && arg.clickItem) ? (""" + CLICK_UPLOAD_FILES_MENU_ITEM_JS + r""")() : (""" + OPEN_UPLOAD_MENU_JS + r""")();
+  const _findSurfaceToggle = (labelLow) => {
+    const root = resolveComposerRoot();
+    const scopes = root ? [root, root.parentElement || document.body, document.body] : [document.body];
+    for (const sc of scopes) {
+      if (!sc || !sc.querySelectorAll) continue;
+      for (const el of sc.querySelectorAll('button, [role="tab"], [role="radio"]')) {
+        if (!isVisibleElement(el)) continue;
+        const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+        const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
+        if (txt === labelLow || aria === labelLow) return el;
+      }
+    }
+    return null;
+  };
+  const _isToggleActive = (el) => {
+    if (!el) return false;
+    if (el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-selected") === "true" || el.getAttribute("aria-checked") === "true") return true;
+    const cur = (el.getAttribute("aria-current") || "").toLowerCase();
+    if (cur && cur !== "false") return true;
+    const cls = String(el.className || "").toLowerCase();
+    return /\b(?:active|selected|is-active|is-selected|checked|mat-mdc-button-toggle-checked|mdc-tab--active)\b/.test(cls);
+  };
+  const probeSurfaceGuard = () => {
+    const authError = checkAuth();
+    const chatBtn = _findSurfaceToggle("chat");
+    const taskBtn = _findSurfaceToggle("task");
+    const hasChat = Boolean(chatBtn);
+    const hasTask = Boolean(taskBtn);
+    const chatOn = _isToggleActive(chatBtn);
+    const taskOn = _isToggleActive(taskBtn);
+    const ed = findActiveEditor();
+    const composerDisabled = !ed || Boolean(ed.disabled || ed.getAttribute("aria-disabled") === "true" || ed.getAttribute("contenteditable") === "false");
+    const ctaScope = (root && root.parentElement) || document.querySelector("main") || document.body;
+    const visBtns = Array.from(ctaScope.querySelectorAll("button")).filter((el) => isVisibleElement(el));
+    const hasUpgradeCta = visBtns.some((el) => /^(?:upgrade)$/i.test((el.innerText || "").trim()));
+    const hasUsageCta = visBtns.some((el) => /^(?:see usage|view usage)$/i.test((el.innerText || "").trim()));
+    let limitBannerText = "";
+    const limRe = /(?:limit\s+reached|usage\s+limit|tasks?\s+will\s+be\s+available\s+again|reached\s+your\s+current\s+(?:usage\s+)?limit|upgrade\s+for\s+higher\s+limits)/i;
+    const root = resolveComposerRoot();
+    const candNodes = [];
+    if (root && root.parentElement) candNodes.push(root.parentElement);
+    document.querySelectorAll('[role="alert"], [role="status"], [role="dialog"], mat-dialog-container').forEach((n) => candNodes.push(n));
+    if (composerDisabled || taskOn) {
+      const mainEl = document.querySelector("main");
+      if (mainEl) candNodes.push(mainEl);
+    }
+    for (const n of candNodes) {
+      if (!n || !isVisibleElement(n)) continue;
+      const t = (n.innerText || "").replace(/\s+/g, " ").trim();
+      if (t && t.length <= 4000 && limRe.test(t)) {
+        const m = t.match(limRe);
+        const start = m && typeof m.index === "number" ? Math.max(0, m.index - 20) : 0;
+        limitBannerText = t.slice(start, start + 240);
+        break;
+      }
+    }
+    let humanCheckpoint = false;
+    const cpRe = /(?:google pay|confirm\s+(?:purchase|payment|checkout|action)|password\s+manager|approve\s+(?:action|request|sending))/i;
+    for (const d of document.querySelectorAll('[role="dialog"], mat-dialog-container, [role="alertdialog"]')) {
+      if (!isVisibleElement(d)) continue;
+      const dt = (d.innerText || "").replace(/\s+/g, " ").trim();
+      if (dt && cpRe.test(dt)) { humanCheckpoint = true; break; }
+    }
+    let activeSurface = "none";
+    if (hasChat || hasTask) {
+      if (taskOn && !chatOn) activeSurface = "task";
+      else if (chatOn && !taskOn) activeSurface = "chat";
+      else if (limitBannerText && /tasks?\s+will\s+be\s+available/i.test(limitBannerText)) activeSurface = "task";
+      else if (hasChat && !taskOn && !composerDisabled && !limitBannerText) activeSurface = "chat";
+      else activeSurface = "unknown";
+    }
+    return {
+      auth_error: authError,
+      active_surface: activeSurface,
+      has_chat_toggle: hasChat,
+      has_task_toggle: hasTask,
+      composer_disabled: composerDisabled,
+      has_upgrade_cta: hasUpgradeCta,
+      has_usage_cta: hasUsageCta,
+      has_limit_banner: Boolean(limitBannerText),
+      limit_banner_text: limitBannerText,
+      human_checkpoint: humanCheckpoint,
+    };
+  };
+  const clickChatSurface = () => {
+    const b = _findSurfaceToggle("chat");
+    if (!b || !isButtonEnabled(b)) return false;
+    b.click();
+    return true;
+  };
   const scoreInputs = () => (""" + SCORE_AND_MARK_FILE_INPUT_JS + r""")();
   const probeUpload = (arg) => (""" + PROBE_UPLOAD_STATE_JS + r""")(arg || {});
   const pasteText = (arg) => (arg && arg.fallback === false ? (""" + SYNTHETIC_PASTE_JS + r""") : (""" + INSERT_TEXT_JS + r"""))(arg || {});
@@ -459,9 +549,9 @@ _AGY_DOM_EXTRAS_JS = r"""
 """
 
 AGY_DOM_JS = (
-    "(arg) => {\n  if (window.__agyDom && window.__agyDom.__v === 1) return window.__agyDom;\n"
+    "(arg) => {\n  if (window.__agyDom && window.__agyDom.__v === 2) return window.__agyDom;\n"
     + _SHARED_STOP_CORE_JS + _SEND_EXTRAS_JS + _TURN_HELPERS_JS + _AGY_DOM_EXTRAS_JS
-    + "\n  const api = { __v: 1, checkAuth, isReady, readPill, openModeMenu, pollOverlay, clickModelCandidate, enableToolMode, openUploadMenu, scoreInputs, probeUpload, dropzoneUpload, pasteText, send, stop, tagBaselineTurns, findActiveTurn, extractMarkdown, collectAssets, settleCheck, findActiveEditor, resolveComposerRoot, findSendButton, findStopButton, clickSendButton, clickStopButton, isStopActive, canDispatchEnter, isButtonEnabled, isExplicitlyHidden };\n"
+    + "\n  const api = { __v: 2, checkAuth, isReady, probeSurfaceGuard, clickChatSurface, readPill, openModeMenu, pollOverlay, clickModelCandidate, enableToolMode, openUploadMenu, scoreInputs, probeUpload, dropzoneUpload, pasteText, send, stop, tagBaselineTurns, findActiveTurn, extractMarkdown, collectAssets, settleCheck, findActiveEditor, resolveComposerRoot, findSendButton, findStopButton, clickSendButton, clickStopButton, isStopActive, canDispatchEnter, isButtonEnabled, isExplicitlyHidden };\n"
     + "  return (window.__agyDom = api);\n}"
 )
 

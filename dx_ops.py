@@ -959,6 +959,25 @@ def sync_host_integrations(
     return {"hosts_selected": targets, "results": results}
 
 
+def _check_workspace_transport(*, bridge_root: Path, repo_root: Path) -> Dict[str, Any]:
+    try:
+        import agent_guard  # noqa: E402
+        res = agent_guard.audit_workspace_transport(
+            bridge_root=bridge_root,
+            guard_cfg=load_guard_config_file(guard_ops.guard_config_path()),
+            repo_root=repo_root,
+        )
+    except Exception as exc:
+        return _chk("workspace_transport", "Workspace & Skills", "WARN", f"workspace_transport check unavailable: {exc}")
+    return _chk(
+        "workspace_transport",
+        "Workspace & Skills",
+        str(res.get("status") or "PASS"),
+        str(res.get("detail") or ""),
+        remediation=res.get("remediation"),
+        **(res.get("data") or {}),
+    )
+
 def run_doctor(*, offline: bool = False, workspace: Optional[str] = None, timeout: float = 5.0, cdp_url: Optional[str] = None, cli_root: Optional[str] = None, repo_root: Optional[Path] = None, discovery_snapshot: Optional[Path] = None, cold_discovery: bool = True, platform_name: Optional[str] = None) -> Dict[str, Any]:
     """Run strictly read-only environment, plugin, browser-channel, and network diagnostics."""
     root, ws, paths = guard_ops._resolve_repo_root(repo_root), workspace or os.getcwd(), guard_ops.inspect_bridge_paths(cli_root=cli_root)
@@ -983,6 +1002,7 @@ def run_doctor(*, offline: bool = False, workspace: Optional[str] = None, timeou
         _CheckRow("multi_host", "Multi-Host Hooks", lambda: _check_multi_host_integrations(root)),
         _CheckRow("guard_config", "Guard Config", lambda: _check_guard_config(workspace=ws, repo_root=root, bridge_root=b_root)),
         _CheckRow("browser_channels", "Browser Channels", lambda: chk_br), _CheckRow("optional_channels", "Optional Channels", lambda: chk_opt),
+        _CheckRow("workspace_transport", "Workspace & Skills", lambda: _check_workspace_transport(bridge_root=b_root, repo_root=root)),
         _CheckRow("gemini_network", "Gemini Reachability", lambda: _check_gemini_network(offline=offline, timeout=timeout)),
     ))
     counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIP": 0}

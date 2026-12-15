@@ -5,10 +5,10 @@ from __future__ import annotations
 import os, sys
 
 _VERSION = "3.2.0"
-_FAST_SUBCOMMANDS = frozenset("help version --version presets lint gc eval-context upgrade patch-apply factory land doctor setup pools guard status stats usage ask digest jobs fanout swarm-brief sidecar collab worker-canary".split())
+_FAST_SUBCOMMANDS = frozenset("help version --version presets lint gc eval-context upgrade patch-apply factory land doctor setup pools guard status stats usage ask digest jobs fanout swarm-brief sidecar collab scheduled worker-canary".split())
 _HELP_TEXT = (
     "usage: agy-bridge [-h] [--bridge-root BRIDGE_ROOT] [--remote REMOTE] [--no-sync]\n"
-    "  subcommands: init status unlock pack relay run ask digest fanout swarm-brief daemon sync-worker github-pull handoff usage autopilot jobs submit pull-doc collect stats browser watch analytics mount umount presets pools guard setup doctor upgrade patch-apply factory land lint gc eval-context sidecar collab\n"
+    "  subcommands: init status unlock pack relay run ask digest fanout swarm-brief daemon sync-worker github-pull handoff usage autopilot jobs submit pull-doc collect stats browser watch analytics mount umount presets pools guard setup doctor upgrade patch-apply factory land lint gc eval-context sidecar collab scheduled\n"
     "  worker-canary: scoped read-only digest (opt-in; no raw fallback)\n"
     "Cross-platform (macOS/Linux) AGY <-> Gemini relay & token-reduction bridge\n"
 )
@@ -369,6 +369,7 @@ def main(argv=None) -> int:
     _RAW_CLI_MODS = {
         "sidecar": ("swarm_sidecar", 1, True),
         "collab": ("collab_sessions", 2, False),
+        "scheduled": ("agent_guard", 2, True),
     }
     if cmd in _RAW_CLI_MODS:
         import importlib, json
