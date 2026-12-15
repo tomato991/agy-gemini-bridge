@@ -6,7 +6,7 @@
 [![CI](https://github.com/tomato991/agy-gemini-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/tomato991/agy-gemini-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+ Zero Deps](https://img.shields.io/badge/python-3.8%2B%20stdlib%20only-3776AB.svg)](pyproject.toml)
-[![Tests: 1070 Offline](https://img.shields.io/badge/tests-1070%20offline-brightgreen.svg)](.github/workflows/ci.yml)
+[![Tests: 1084 Offline](https://img.shields.io/badge/tests-1084%20offline-brightgreen.svg)](.github/workflows/ci.yml)
 [![Agents: 9 Supported](https://img.shields.io/badge/agents-9%20supported-orange.svg)](#支持全部-9-款主流-coding-agent)
 
 **让 9 款主流 AI 编程助手直接调用你现有的 Web Gemini 与本地模型做代码审查、大文件探索和日志压缩 -- 零 API Key、零第三方依赖、跨 macOS / Linux / Windows。**
@@ -83,7 +83,7 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
    - 重架构与大 Diff 盲审走 Web Gemini `4 Neon / XHigh`，常规摘要走 `4 Hydrogen / High`，短文本分流与离线日志压缩可路由至本机 OpenAI 兼容小模型（macOS 自动发现回环 `oMLX :9999`，Linux `:11435`，零云端 Token）。
 3. **Gemini Agent 安全预检与人工审批日常接力**：
    - 每次 Web Gemini 调度前自动执行 `<7ms` Chat 界面安全预检（实测 0 越界），防止普通代码卸载误触独立消耗额度的 Gemini Agent 任务面。
-   - 随仓附带只读固定 Web Skills（`skills/web/` 下 4 套只读技能），并提供「先看清内容、再人工批准派发」的日常开发接力流水线（`pack-context -> intake --from-doc -> approve --dispatch`），配套 10 次交接硬熔断评测（`agy-bridge scheduled scorecard --days 7`）。
+   - 随仓附带 6 套只读固定 Web Skills（`skills/web/` 下含 `agy-bridge-auditor`、`paper-anatomy-extractor`、`tech-breakthrough-radar` 等），提供「先看清内容、再人工批准派发」的日常开发接力流水线（`pack-context -> intake --from-doc -> approve --dispatch`，配套 10 次交接硬熔断评测 `agy-bridge scheduled scorecard --days 7`）以及主动研报入库总线（`agy-bridge intel sync -> promote` 写入 `docs/INTEL_ROADMAP.md`）。
 4. **后台常驻副驾驶、零重启 Hot-MCP 与 Worktree 协作**：
    - 默认启用轻量后台 Sidecar（macOS `launchd` / Linux `systemd --user`，安装加 `--no-autostart` 可关），自动刷新活跃修改文件摘要与增量 Diff 盲审；执行 `agy-bridge guard mode off` 可跨全部宿主即时暂停，无需重启软件。
    - 内置零重启 Hot-MCP（`agy-bridge upgrade` 热升级不断连）与纯标准库 SQLite WAL 多 Worktree 协作看板（`agy-bridge collab list`）。
@@ -140,9 +140,12 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
 ## 高频常用命令
 
 ```bash
-agy-bridge doctor                         # 只读体检：检查 9 宿主、Chrome、本地模型与 Sidecar 状态
+agy-bridge doctor                         # 只读体检：检查 9 宿主、实时 MCP stdio 握手、Chrome、本地模型与 Sidecar 状态
+agy-bridge run --preview "审计鉴权模块" --project . --files src/auth.py  # 零联网发前预览（文件清单、脱敏计数、Token 估算、airgap 校验）
 agy-bridge run "审计鉴权模块隐患" --project . --files src/auth.py src/jwt.py
 agy-bridge run "盲审我这次改动" --diff --preset wish-audit
+agy-bridge intel sync --from-doc          # 拉取、脱敏并隔离扫描外部 Gemini 研报写入 INTEL_INBOX
+agy-bridge intel promote <id> --repo .    # 审批研报卡片升格至 docs/INTEL_ROADMAP.md（14 天 TTL）
 agy-bridge daemon status                  # 查看双标签并行热池（p1/p2）实时健康态
 agy-bridge usage --days 7 --show-cost     # 查看真实净省幅、缓存稳定度与多宿主省流汇总
 agy-bridge guard mode hybrid|advisory|off # 跨 AGY / OpenCode / Pi / omp 即时切换守卫模式

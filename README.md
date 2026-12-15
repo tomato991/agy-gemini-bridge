@@ -6,7 +6,7 @@
 [![CI](https://github.com/tomato991/agy-gemini-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/tomato991/agy-gemini-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+ Zero Deps](https://img.shields.io/badge/python-3.8%2B%20stdlib%20only-3776AB.svg)](pyproject.toml)
-[![Tests: 1070 Offline](https://img.shields.io/badge/tests-1070%20offline-brightgreen.svg)](.github/workflows/ci.yml)
+[![Tests: 1084 Offline](https://img.shields.io/badge/tests-1084%20offline-brightgreen.svg)](.github/workflows/ci.yml)
 [![Agents: 9 Supported](https://img.shields.io/badge/agents-9%20supported-orange.svg)](#supported-coding-agents)
 
 **Use Web Gemini and local models from 9 coding agents without pasting whole repos or burning prompt cache -- zero API keys, zero third-party Python dependencies.**
@@ -84,7 +84,7 @@ Installed another agent later? Run `agy-bridge setup --hosts auto`. Want a clean
    - Routes deep architecture reviews and large diffs to Web Gemini (`4 Neon / XHigh`), routine digests to fast Web Gemini (`4 Hydrogen / High`), and short triage or log compression to an optional local OpenAI-compatible server (`oMLX :9999` on macOS or `:11435` on Linux).
 3. **Gemini Agent Safety Guard and Human-Approved Daily Dev Relay**:
    - Every Web Gemini browser turn runs a `<7ms` Chat-surface preflight guard (`0` observed surface breaches) so routine bridge prompts never accidentally consume separate Gemini Agent Task quota.
-   - Ships pinned read-only Web Skills under `skills/web/` (`agy-bridge-auditor`, `migration-evidence-packer`, `upstream-fix-tracer`, `workspace-acceptance-extractor`) and an explicit human-in-the-loop relay (`pack-context -> intake --from-doc -> approve --dispatch`) backed by a 10-handoff kill-switch scorecard (`agy-bridge scheduled scorecard --days 7`).
+   - Ships 6 pinned read-only Web Skills under `skills/web/` (`agy-bridge-auditor`, `migration-evidence-packer`, `upstream-fix-tracer`, `workspace-acceptance-extractor`, `paper-anatomy-extractor`, `tech-breakthrough-radar`), an explicit human-in-the-loop relay (`pack-context -> intake --from-doc -> approve --dispatch`) backed by a 10-handoff kill-switch scorecard (`agy-bridge scheduled scorecard --days 7`), and the proactive research-to-execution intel bus (`agy-bridge intel sync -> promote` into `docs/INTEL_ROADMAP.md`).
 4. **Background Sidecar, Zero-Restart Hot-MCP, and Worktree Coordination**:
    - Optional background Sidecar (`launchd` on macOS / `systemd --user` on Linux; opt out with `--no-autostart`) refreshes active dirty-file digests and incremental worktree blind audits, and pauses live across all hosts via `agy-bridge guard mode off`.
    - Includes zero-restart Hot-MCP (`agy-bridge upgrade` swaps worker code without dropping open agent sessions) and a pure-stdlib SQLite WAL worktree session board (`agy-bridge collab list`).
