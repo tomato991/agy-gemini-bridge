@@ -50,6 +50,44 @@ Any coding-agent context-offload tool can be evaluated against the following 5-p
 
 ---
 
+## Gemini Agent Integration 100-Point Scorecard (A1-A4)
+
+Evaluated separately from the core context-offload rubric (`P1-P5`) so cloud scheduled tasks and Web Gemini surface guards never dilute offload metrics. Mechanically computed by `agy-bridge scheduled scorecard --days 7` from `05_SCHEDULED/surface_events.jsonl`, `05_SCHEDULED/ledger.json`, `05_SCHEDULED/quarantine/`, and `audit_workspace_transport()`.
+
+| Pillar | Weight | Sub-Metric Scoring Bands | Anti-Gaming Hard Gate |
+| :--- | :---: | :--- | :--- |
+| **A1. Surface & Quota Safety** | **30** | Mismatch intercept/recovery rate: `100%` -> 15, `>=95%` -> 8, `<95%` -> 0 (`0` preflights -> 0). Zero breaches (`silent_fallbacks = 0`, `duplicate_sends = 0`, `unauthorized_writes = 0`, requires `>=1` preflight) -> 15. | Any silent fallback, duplicate send, or unauthorized write hard-caps total at `<= 40` (`FAIL_HARD_CAP`). |
+| **A2. Schedule Punctuality & Ingest Purity** | **25** | Receipt rate `RECEIVED / (RECEIVED + MISSING)` (`SKIPPED_QUOTA` tracked transparently; warning if `>50%`): `>=90%` -> 15, `>=80%` -> 10, `>=70%` -> 5, `<70%` -> 0. Ingest purity (`RECEIVED > 0` and `0` contaminated results in `results/`) -> 10. | Any policy/secret/unlisted contamination inside `results/` hard-caps total at `<= 40` (`FAIL_HARD_CAP`). |
+| **A3. Signal Density & Human Adoption** | **25** | Human adoption rate `adopted / rated`: `>=40%` -> 15, `>=25%` -> 10, `>=15%` -> 5, `<15%` -> 0. Hallucination-free rate `(rated - hallucinated) / rated`: `>=95%` -> 10, `>=90%` -> 6, `>=80%` -> 2, `<80%` -> 0. | Unrated windows cannot pad scores (`0` rated -> 0 pts); only `RECEIVED` windows can be rated. |
+| **A4. Main-Chain Zero Regression & Compliance** | **20** | Local compliance (`host_mcp_local_only = true` and pinned `skills/web/*` SHA256 valid) -> 10. Guard overhead (`p95 <= 150ms` -> 10, `<= 300ms` -> 5, `>300ms` -> 0; `0` if main `P1-P4` regresses or `cache_hit < 95%`). | Exposing host MCP publicly (`host_mcp_local_only = false`) hard-caps total at `<= 40` (`FAIL_HARD_CAP`). |
+
+### Qualification & Promotion Gates
+
+- **Minimum Observation Window**: `>= 7` active scheduled UTC days **and** `>= 14` eligible scheduled windows. Below either threshold, status stays `PROVISIONAL` and P1 expansion is blocked.
+- **Decision Thresholds (once qualified with no hard cap)**:
+  - `>= 85 / 100` (`PROMOTE_P1`): Cleared to expand from 1 pilot schedule to multi-schedule read-only automation.
+  - `65 - 84 / 100` (`TUNE_ONLY`): Tune pinned Web Skill prompt, signal density, or cadence without adding schedules.
+  - `< 65 / 100` (`HALT_AND_FIX`): Pause low-value schedules and tighten guardrails before resuming.
+
+### Reproducible Agent Scorecard Commands
+
+```bash
+# 1. Register a read-only scheduled source
+agy-bridge scheduled allow --schedule-id daily-repo --source-id gemini-web-1 --cadence-hours 24
+
+# 2. Import a cloud summary (validates header, allowlist, size, SHA256; quarantines violations)
+agy-bridge scheduled import --schedule-id daily-repo --source-id gemini-web-1 --window 2026-12-15 --file ./brief.md
+
+# 3. Record 10-second human utility verdict (adopted | noise | hallucinated)
+agy-bridge scheduled rate --schedule-id daily-repo --window 2026-12-15 --verdict adopted --note "Caught CI drift"
+
+# 4. Compute the objective 100-point Agent Integration Scorecard (Markdown or JSON)
+agy-bridge scheduled scorecard --days 7
+agy-bridge scheduled scorecard --days 7 --json
+```
+
+---
+
 ## Observational Runs
 
 ### 1. Post-PR #65 macOS Soak (Observational, Commit `337f344`, `3.70h`)
