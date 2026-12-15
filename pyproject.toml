@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agy-gemini-bridge"
-version = "3.3.0"
+version = "3.4.0"
 description = "Zero-dependency token-reduction bridge & Sidecar cache across 9 AI coding agents (OpenCode, Pi, omp, Amp, Hermes, OpenClaw, fx, Claude Code, AGY)"
 readme = "README.md"
 license = { file = "LICENSE" }

@@ -6,7 +6,7 @@ description: >-
   Deep Research, data analysis) via native MCP, Chrome, Warm Pool, or :11435.
 ---
 
-# AGY <-> Gemini Bridge (`agy-gemini-bridge`, v3.3.0)
+# AGY <-> Gemini Bridge (`agy-gemini-bridge`, v3.4.0)
 
 Offload reasoning to Local `:11435` or Web Gemini, reading only condensed `03_ARCHIVE/<taskId>/<taskId>.result.md` back.
 

@@ -17,7 +17,7 @@ from _bridge_util import (
     resolve_max_parallel_tabs, resolve_path_safe, uuid4_hex,
 )
 
-AUTOPILOT_VERSION = "3.3.0"
+AUTOPILOT_VERSION = "3.4.0"
 VALID_BROWSER_POLICIES, DEFAULT_BROWSER_POLICY = ("existing-only", "existing-first", "warm-pool"), "existing-first"
 VALID_TRIGGER_SENSITIVITIES, DEFAULT_TRIGGER_SENSITIVITY = ("conservative", "balanced", "proactive"), "balanced"
 VALID_PREDISPATCH_TIERS, VALID_REINGEST_MODES = ("everyday", "research", "heavy_explicit"), ("structured_digest", "truncate", "full")

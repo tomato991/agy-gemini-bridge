@@ -6,7 +6,7 @@ import argparse, ast, contextlib, io, json, os, re, subprocess, sys, tokenize
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-EXPECTED_LOCKSTEP_VERSION, MCP_TOOL_CAP, _SSOT_SYM = "3.3.0", 8, "EXTRACT_RESPONSE_MARKDOWN_JS"
+EXPECTED_LOCKSTEP_VERSION, MCP_TOOL_CAP, _SSOT_SYM = "3.4.0", 8, "EXTRACT_RESPONSE_MARKDOWN_JS"
 PROSE_BYTE_BUDGETS = (
     ("plugins/agy-gemini-bridge/rules/AGENTS.md", 1800),
     ("skills/agy-gemini-bridge/SKILL.md", 3500),
