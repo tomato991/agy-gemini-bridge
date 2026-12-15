@@ -1003,6 +1003,8 @@ def pack_dev_context_for_agent(
     safe_alias = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_alias).strip("-")[:64] or "repo"
     base_sha = _git_short_head(rdir) or "0000000"
     now_ts = float(time.time() if now_epoch is None else now_epoch)
+    if not math.isfinite(float(expires_hours)):
+        raise ValueError("expires_hours must be finite")
     day_stamp = time.strftime("%Y%m%d", time.gmtime(now_ts))
     exp_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts + max(1.0, float(expires_hours)) * 3600.0))
     task_id = f"{clean_kind}-{safe_alias[:24]}-{day_stamp}"
@@ -1020,7 +1022,7 @@ def pack_dev_context_for_agent(
             break
 
     safe_symptom = _scrub_external_text(symptom, max_chars=800) if symptom else ""
-    safe_docs = [re.sub(r"[^A-Za-z0-9._:-]+", "", str(d)) for d in doc_ids if str(d).strip()]
+    safe_docs = [c for c in (re.sub(r"[^A-Za-z0-9._:-]+", "", str(d)) for d in doc_ids) if c]
     lines = [
         f"Use the pinned `{skill_name}` skill (read-only evidence only; no shell commands or raw local paths).",
         f"Environment: OS={platform.system()} {platform.release()}, Python={platform.python_version()}.",
@@ -1092,13 +1094,16 @@ def pull_doc_for_scheduled_intake(
             tmp_p.unlink()
     if not raw_md.strip():
         raise ValueError(f"Pulled Google Doc {sel.get('name')!r} is empty.")
-    # Google Docs Markdown export escapes underscores in JSON keys (`schema\_version`); unescape inside fenced JSON.
-    normalized = re.sub(
-        r"(```(?:json)?\s*\r?\n)(.*?)(\r?\n```)",
-        lambda m: m.group(1) + m.group(2).replace("\\_", "_") + m.group(3),
-        raw_md,
-        flags=re.S | re.I,
-    )
+    # Google Docs Markdown export escapes underscores in JSON keys (`schema\_version`); unescape JSON bodies.
+    if raw_md.lstrip().startswith("{"):
+        normalized = raw_md.replace("\\_", "_")
+    else:
+        normalized = re.sub(
+            r"(```(?:json)?\s*\r?\n)(.*?)(\r?\n```)",
+            lambda m: m.group(1) + m.group(2).replace("\\_", "_") + m.group(3),
+            raw_md,
+            flags=re.S | re.I,
+        )
     return {"ok": True, "source_doc": sel.get("remote_path"), "doc_name": sel.get("name"), "content": normalized}
 
 
@@ -1132,6 +1137,9 @@ def dispatch_approved_packet(
         approval = rec.get("approval") if isinstance(rec.get("approval"), dict) else None
         if not approval or approval.get("decision") != "APPROVED":
             return {"ok": False, "error": f"Window {rec_key} lacks a valid APPROVED binding."}
+        prior_disp = rec.get("dispatch") if isinstance(rec.get("dispatch"), dict) else {}
+        if not dry_run and prior_disp.get("dispatch_status") in ("DISPATCHING", "DISPATCHED"):
+            return {"ok": False, "error": f"Window {rec_key} already has dispatch_status={prior_disp.get('dispatch_status')}; refusing duplicate dispatch."}
         exp_ts = _parse_iso_epoch(str(rec.get("expires_at") or ""))
         if exp_ts is None or exp_ts <= now_ts:
             return {"ok": False, "error": f"Approved packet {rec_key} has expired ({rec.get('expires_at')}); refusing dispatch."}
@@ -1157,8 +1165,8 @@ def dispatch_approved_packet(
                 return {"ok": False, "error": f"Target repo_path does not exist: {repo_dir}"}
             cur_head = _git_full_head(repo_dir)
             exp_base = str(approval.get("base_sha") or "").strip().lower()
-            if cur_head and exp_base and not cur_head.lower().startswith(exp_base):
-                return {"ok": False, "error": f"Target repo HEAD ({cur_head[:12]}) does not match approved base_sha ({exp_base}); refusing stale dispatch."}
+            if exp_base and (not cur_head or not cur_head.lower().startswith(exp_base)):
+                return {"ok": False, "error": f"Target repo HEAD ({(cur_head or 'none')[:12]}) does not match approved base_sha ({exp_base}); refusing stale dispatch."}
 
         paths["dispatches"].mkdir(parents=True, exist_ok=True)
         brief_path = paths["dispatches"] / f"{sid}_{wkey}_{canon_sha[:8]}.brief.md"
@@ -1209,6 +1217,17 @@ def dispatch_approved_packet(
             argv = []
         else:
             return {"ok": False, "error": f"Unsupported worker {worker!r}"}
+
+        if not dry_run and worker in ("dot", "omlx", "bridge"):
+            rec["dispatch"] = {
+                "dispatch_status": "DISPATCHING",
+                "worker": worker,
+                "bound_digest": canon_sha,
+                "brief_path": str(brief_path),
+                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts)),
+            }
+            ledger["updated_at"] = rec["dispatch"]["started_at"]
+            _atomic_write_json(paths["ledger"], ledger)
 
     # Execute external worker outside state lock so long runs do not block concurrent ledger updates.
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
@@ -2216,6 +2235,8 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
             return 0 if res.get("ok") else 2
         if args.action == "intake":
             source_doc = None
+            if args.from_doc and args.file:
+                raise ValueError("Specify either --file or --from-doc for scheduled intake, not both.")
             if args.from_doc:
                 pulled = pull_doc_for_scheduled_intake(
                     root, schedule_id=args.schedule_id, doc_name=args.doc_name,

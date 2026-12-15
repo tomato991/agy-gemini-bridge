@@ -1110,3 +1110,31 @@ def test_pack_context_from_doc_and_approved_dispatch_guards(
         tmp_path, schedule_id="dev-disp", window_key="2026-12-16", dry_run=True, now_epoch=now_ep,
     )
     assert bad_omlx["ok"] is False and "--allow" in bad_omlx["error"]
+
+    # 6. Host worker returns READY_FOR_HOST; non-git repo_path fails closed on base_sha; --from-doc + --file rejected
+    agent_guard.intake_scheduled_packet(
+        tmp_path, schedule_id="dev-disp", source_id="src-1", window_key="2026-12-17",
+        raw_content=json.dumps(dict(pkt, task_id="disp-03")), now_epoch=now_ep,
+    )
+    agent_guard.approve_scheduled_packet(
+        tmp_path, schedule_id="dev-disp", window_key="2026-12-17",
+        repo_alias="agy-gemini-bridge", base_sha="5573f61", worker="host", now_epoch=now_ep,
+    )
+    non_git = tmp_path / "not_a_git_repo"
+    non_git.mkdir()
+    stale_ng = agent_guard.dispatch_approved_packet(
+        tmp_path, schedule_id="dev-disp", window_key="2026-12-17", repo_path=non_git, dry_run=True, now_epoch=now_ep,
+    )
+    assert stale_ng["ok"] is False and "does not match approved base_sha" in stale_ng["error"]
+
+    host_ok = agent_guard.dispatch_approved_packet(
+        tmp_path, schedule_id="dev-disp", window_key="2026-12-17", dry_run=False, now_epoch=now_ep,
+    )
+    assert host_ok["ok"] is True and host_ok["dispatch"]["dispatch_status"] == "READY_FOR_HOST"
+
+    rc_both = fast_cli.main([
+        "--bridge-root", str(tmp_path), "scheduled", "intake",
+        "--schedule-id", "dev-disp", "--source-id", "src-1", "--window", "2026-12-18",
+        "--from-doc", "--file", "-", "--json",
+    ])
+    assert rc_both == 2 and json.loads(capsys.readouterr().out)["ok"] is False
