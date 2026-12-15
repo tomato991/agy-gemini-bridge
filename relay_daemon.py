@@ -22,7 +22,7 @@ import web_relay  # noqa: E402
 from _bridge_util import _pid_alive, _utc_now_iso, make_atomic_text_writer as _make_atomic_text_writer, uuid4_hex  # noqa: E402
 from web_relay import STREAM_SETTLE_TRACKER_JS, StreamSettleTracker  # noqa: E402
 
-DAEMON_VERSION = "3.4.0"
+DAEMON_VERSION = "3.5.0"
 TASK_SPACE_NAME = "agy-bridge-warm-pool"
 DEFAULT_RUNTIME_DIR = Path("~/.local/share/agy-gemini-bridge")
 DEFAULT_RELAY_SOCK = DEFAULT_RUNTIME_DIR / "relay.sock"
@@ -36,7 +36,7 @@ NEW_CHAT_SELECTORS = (
     'gem-nav-list-item[data-test-id="new-chat-button"] a', '[data-test-id="new-chat-button"] a[href]', 'a[aria-label*="New chat" i][href*="/app"]',
     'a[data-test-id="side-nav-sparkle-button"]', 'side-nav-action-button[data-test-id="new-chat-button"] button', 'button[data-test-id="expanded-new-chat-button"]',
     '[data-test-id="start-new-conversation-button"]', 'button[aria-label*="New chat" i]', 'a[aria-label*="New chat" i]',
-    'button[aria-label*="新对话"]', 'a[aria-label*="新对话"]', 'button[aria-label*="发起新对话"]', 'a[aria-label*="发起新对话"]', '[data-test-id="new-chat-button"]',
+    'button[aria-label*="新对话"]', 'a[aria-label*="新对话"]', '[data-test-id="new-chat-button"]',
 )
 
 _atomic_write_text = _make_atomic_text_writer(0o600, fsync=True)

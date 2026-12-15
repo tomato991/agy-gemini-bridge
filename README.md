@@ -2,7 +2,7 @@
 
 # agy-gemini-bridge
 
-[![Release](https://img.shields.io/badge/release-v3.4.0-blue.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v3.5.0-blue.svg)](CHANGELOG.md)
 [![CI](https://github.com/tomato991/agy-gemini-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/tomato991/agy-gemini-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+ Zero Deps](https://img.shields.io/badge/python-3.8%2B%20stdlib%20only-3776AB.svg)](pyproject.toml)
@@ -46,10 +46,10 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
 Copy and paste this prompt into Antigravity, Claude Code, OpenCode, Pi, or Codex. It previews changes first, pauses for your confirmation before editing any host config, and verifies health with `agy-bridge doctor` (zero browser cookie or Keychain access):
 
 ```text
-Install and verify agy-gemini-bridge on my machine:
-1. Run `agy-bridge setup --hosts auto --dry-run` (or clone https://github.com/tomato991/agy-gemini-bridge and run `./install.sh --dry-run`) and show me the exact host config files it plans to touch.
+Install and verify agy-gemini-bridge (release v3.5.0) on my machine:
+1. Clone https://github.com/tomato991/agy-gemini-bridge at tag `v3.5.0` and run `agy-bridge setup --hosts auto --dry-run` (or `./install.sh --dry-run` on macOS/Linux; `.\install.ps1 -DryRun` on Windows) to preview the exact host config files it plans to touch.
 2. Pause and wait for my explicit confirmation before writing any config file.
-3. After I approve, run the installer, run `agy-bridge doctor` (confirming the local stdio MCP handshake and host hooks pass), and print the exact `--uninstall` rollback command.
+3. After I approve, apply from that same revision, run `agy-bridge doctor` (confirming the bundled stdio MCP server handshake and detected host hooks pass), and print the exact rollback command (`~/.local/share/agy-gemini-bridge/install.sh --uninstall` on macOS/Linux or `.\install.ps1 -Uninstall` on Windows).
 ```
 
 ### 3-Step Activation and First Real Workflow
@@ -181,7 +181,7 @@ If this fits your coding workflow, a star on GitHub helps other developers disco
 ### Credits (Code Adapted)
 
 - **[GemBridge](https://github.com/mingzi206-gh/GemBridge)** (`v0.8.0`, MIT): Deterministic log compactor (`log_compactor.py`) and SQLite WAL worktree session board (`collab_sessions.py`).
-- **[GeminiDock-Win](https://github.com/zj895168-SHEEP/geminidock-win)** (`de497b7`, MIT): Gemini Web fallback selectors and composer state markers (`gemini_dom_js.py`, `web_relay.py`, `relay_daemon.py`).
+- **[GeminiDock-Win](https://github.com/zj895168-SHEEP/geminidock-win)** (`de497b7`, MIT): Gemini Web fallback selectors and composer state markers (`gemini_dom_js.py`, `web_relay.py`).
 - Full upstream copyright notices and MIT license texts are preserved in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ### Related Gemini Ecosystem Projects & Design References

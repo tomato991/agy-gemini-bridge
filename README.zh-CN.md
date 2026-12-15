@@ -2,7 +2,7 @@
 
 # agy-gemini-bridge
 
-[![Release](https://img.shields.io/badge/release-v3.4.0-blue.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v3.5.0-blue.svg)](CHANGELOG.md)
 [![CI](https://github.com/tomato991/agy-gemini-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/tomato991/agy-gemini-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+ Zero Deps](https://img.shields.io/badge/python-3.8%2B%20stdlib%20only-3776AB.svg)](pyproject.toml)
@@ -46,10 +46,10 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
 直接把下面这段提示词贴给 Antigravity、Claude Code、OpenCode、Pi 或 Codex。它会先 `--dry-run` 展示计划修改的配置清单、等你明确确认后再写入，并用 `agy-bridge doctor` 验证健康度（全程零浏览器 Cookie 或钥匙串读取）：
 
 ```text
-请帮我在本机安装并验证 agy-gemini-bridge：
-1. 先执行 `agy-bridge setup --hosts auto --dry-run`（或克隆 https://github.com/tomato991/agy-gemini-bridge 并运行 `./install.sh --dry-run`），向我列出将修改的宿主配置文件清单。
-2. 暂停并等待我明确确认后再执行任何写入。
-3. 确认后完成安装，运行 `agy-bridge doctor`（验证本地 stdio MCP 握手与各宿主钩子全绿），并打印准确的 `--uninstall` 回滚命令。
+请帮我在本机安装并验证 agy-gemini-bridge（v3.5.0）：
+1. 在 tag `v3.5.0` 克隆 https://github.com/tomato991/agy-gemini-bridge，先运行 `agy-bridge setup --hosts auto --dry-run`（macOS/Linux 可用 `./install.sh --dry-run`，Windows 可用 `.\install.ps1 -DryRun`），向我列出计划修改的宿主配置文件清单。
+2. 暂停并等待我明确确认后再写入任何配置。
+3. 确认后基于同一版本完成安装，运行 `agy-bridge doctor`（验证内置 stdio MCP 握手与已检测宿主钩子通过），并打印对应平台的卸载回滚命令（macOS/Linux：`~/.local/share/agy-gemini-bridge/install.sh --uninstall`；Windows：`.\install.ps1 -Uninstall`）。
 ```
 
 ### 3 步跑通第一条真实工作流
@@ -182,7 +182,7 @@ agy-bridge upgrade                        # 零重启热更新（拉取 + 预检
 ### 代码改编致谢（Credits — Code Adapted）
 
 - **[GemBridge](https://github.com/mingzi206-gh/GemBridge)**（`v0.8.0`，MIT）：确定性日志压缩器（`log_compactor.py`）与 SQLite WAL Worktree 协作看板（`collab_sessions.py`）。
-- **[GeminiDock-Win](https://github.com/zj895168-SHEEP/geminidock-win)**（`de497b7`，MIT）：Gemini 网页端后备选择器与输入区状态标记（`gemini_dom_js.py`、`web_relay.py`、`relay_daemon.py`）。
+- **[GeminiDock-Win](https://github.com/zj895168-SHEEP/geminidock-win)**（`de497b7`，MIT）：Gemini 网页端后备选择器与输入区状态标记（`gemini_dom_js.py`、`web_relay.py`）。
 - 完整上游版权声明与 MIT 许可原文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ### Gemini 开源生态相关项目与设计参考（Related Projects）

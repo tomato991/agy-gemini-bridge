@@ -39,7 +39,7 @@ def __getattr__(name: str) -> Any:
 
 _mod = lambda name: globals()[name] if name in globals() else __getattr__(name)
 
-BRIDGE_VERSION = "3.4.0"
+BRIDGE_VERSION = "3.5.0"
 SNAPSHOT_EXCLUDED_DIRS = frozenset(".git .cache .local .conda .cargo .npm .rustup .gradle .m2 target __pycache__ .pytest_cache .mypy_cache .ruff_cache node_modules .venv venv build dist bridge_work telemetry".split())
 _BROAD_UNSCOPED_ROOT_PATHS = ("/tmp", "/var", "/var/tmp", "/usr", "/opt", "/etc", "/proc", "/sys", "/dev", "/home")
 SNAPSHOT_EXCLUDED_FILE_NAMES = frozenset(("relay.log", "relay.start.lock"))
@@ -64,7 +64,7 @@ GEM_DYNAMIC_SLOT_FILES = ("02_ACTIVE_TASK.txt", "03_CODE_SNAPSHOT.txt", "04_LATE
 GEM_SLOT_FILES = ("01_PROTOCOL.txt",) + GEM_DYNAMIC_SLOT_FILES
 GEM_IDLE_PLACEHOLDERS = {"02_ACTIVE_TASK.txt": "(idle - no active task packed; run `agy-bridge pack`)\n", "03_CODE_SNAPSHOT.txt": "(idle - no active code snapshot packed)\n", "04_LATEST_DIFF.txt": "(no diff requested)\n", "05_CONTEXT_EXTRA.txt": "(idle - no extra context attached)\n"}
 
-PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v3.4.0)
+PROTOCOL_MD = """# AGY <-> Gemini Bridge Protocol (v3.5.0)
 
 7-folder relay bus: `00_STATE/{PROTOCOL.md,LEASE.json,MANIFEST.json}`, `01_INBOX/<id>.md`, `02_OUTBOX/<id>.result.md`, `03_ARCHIVE/<id>/`, `04_SNAPSHOTS/<repo>/`, `05_SCHEDULED/`, `06_GEM_SLOTS/*`.
 1. Read: Gems bound to `06_GEM_SLOTS/*` or `@Google Drive` reading `01_INBOX/` and `04_SNAPSHOTS/` see in-place updates.
@@ -2158,6 +2158,40 @@ def _execute_fast_run_spec_impl(**sp: Any) -> Dict[str, Any]:
 
 _RUN_SPEC_KEYS = (("task_type", "type", "research"), ("project", "project", None), ("diff", "diff", False), ("extra_context", "extra_context", None), ("from_brain", "from_brain", None), ("brain_max_kb", "brain_max_kb", 16), ("brain_turns", "brain_turns", 6), ("max_snapshot_kb", "max_snapshot_kb", 512), ("model", "model", "4 Neon"), ("thinking", "thinking", "XHigh"), ("mode", "mode", "auto"), ("transport", "transport", "auto"), ("writeback", "writeback", "dom"), ("git_remote", "git_remote", None), ("sync_repo", "sync_repo", None), ("allow_dirty", "allow_dirty", False), ("attach", "attach", None), ("tool_mode", "tool_mode", ""), ("timeout", "timeout", 180), ("cdp_url", "cdp_url", DEFAULT_CDP_URL), ("llm_url", "llm_url", DEFAULT_LLM_URL), ("llm_model", "llm_model", DEFAULT_LLM_MODEL), ("wait_allow_seconds", "wait_allow", DEFAULT_WAIT_ALLOW_SECONDS), ("upload_timeout", "upload_timeout", DEFAULT_UPLOAD_TIMEOUT_SECONDS), ("debug_upload", "debug_upload", False), ("synthetic", "synthetic", False), ("gem_slots", "gem_slots", False), ("cold", "cold", False), ("strict_warm_pool", "strict_warm_pool", False), ("pool_size", "pool_size", None), ("preset", "preset", None), ("compact", "compact", None), ("full_stdout", "full_stdout", False), ("model_explicit", "model_explicit", False), ("no_cache", "no_cache", False), ("prefer_local_llm", "prefer_local_llm", False), ("async_sync", "async_sync", False), ("source", "source", None), ("caller_kind", "caller_kind", None), ("agy_session_id", "agy_session_id", None), ("root_session_hash", "root_session_hash", None), ("artifact_content_sha256", "artifact_content_sha256", None), ("consumed_by_agy", "consumed_by_agy", None), ("consumed_ts_utc", "consumed_ts_utc", None))
 
+_PREVIEW_MAX_FILE_BYTES = 2 * 1024 * 1024
+
+
+def _is_loopback_http_url(raw_url: Optional[str]) -> bool:
+    import urllib.parse
+    s = str(raw_url or "").strip()
+    if not s:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    return parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1")
+
+
+def _eval_exclusion_fail_closed(is_excl_fn: Any, rel_s: str) -> Tuple[bool, str]:
+    if not callable(is_excl_fn):
+        return True, "exclusion_helper_unavailable"
+    try:
+        res = is_excl_fn(rel_s)
+    except Exception:
+        return True, "exclusion_check_error"
+    if isinstance(res, tuple):
+        if len(res) == 0:
+            return True, "malformed_exclusion_result"
+        blocked = bool(res[0])
+        reason = str(res[1]) if len(res) > 1 and res[1] else "excluded_sensitive_pattern"
+        return blocked, reason
+    if isinstance(res, bool):
+        return res, "excluded_sensitive_pattern"
+    return True, "malformed_exclusion_result"
+
+
 def _build_run_preview_receipt(
     *,
     instructions: str,
@@ -2168,11 +2202,15 @@ def _build_run_preview_receipt(
     model: str,
     thinking: str,
     task_type: str,
+    transport: str = "auto",
+    llm_url: str = DEFAULT_LLM_URL,
+    extra_context: Optional[str] = None,
+    from_brain: Optional[str] = None,
     session_override: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build an offline, zero-network outbound preview receipt bound to exact payload, target, and policy."""
+    """Build an offline, zero-network informational preview bound to payload, target, and fail-closed policy."""
     import hashlib
-    from _bridge_util import get_error_remediation_hint, resolve_effective_session_policy
+    from _bridge_util import _GIT_SAFE, get_error_remediation_hint, resolve_effective_session_policy
 
     redact_fn = _mod("redact_text")
     is_excl_fn = None
@@ -2181,19 +2219,39 @@ def _build_run_preview_receipt(
 
     proj = Path(project).expanduser().resolve() if project else Path.cwd().resolve()
     base_airgap = False
+    policy_error = ""
     policy_path = proj / ".agy-bridge-policy.toml"
-    if policy_path.is_file():
-        with contextlib.suppress(OSError):
-            ptxt = policy_path.read_text(encoding="utf-8", errors="replace")
-            if re.search(r"(?mi)^\s*airgap\s*=\s*true\b", ptxt):
+    if policy_path.exists():
+        try:
+            if policy_path.is_symlink() or not policy_path.is_file():
+                raise OSError("policy file must be a regular file")
+            ptxt = policy_path.read_text(encoding="utf-8")
+            m_ag = re.search(r"(?mi)^\s*airgap\s*=\s*(true|false)\b", ptxt)
+            if m_ag:
+                base_airgap = m_ag.group(1).lower() == "true"
+            elif re.search(r"(?mi)^\s*airgap\s*=", ptxt):
                 base_airgap = True
-    eff_policy = resolve_effective_session_policy({"airgap": base_airgap, "readonly": False, "approval_mode": "ask" if base_airgap else "allow"}, session_override)
+                policy_error = "invalid_airgap_value"
+        except Exception:
+            base_airgap = True
+            policy_error = "unreadable_policy_file"
+
+    eff_policy = resolve_effective_session_policy(
+        {"airgap": base_airgap, "readonly": False, "approval_mode": "ask" if base_airgap else "allow"},
+        session_override,
+    )
 
     red_instr, total_redactions = redact_fn(instructions)
     included_files: List[Dict[str, Any]] = []
     excluded_files: List[Dict[str, Any]] = []
     payload_parts: List[str] = [f"PROMPT:\n{red_instr}"]
     total_bytes = len(red_instr.encode("utf-8"))
+
+    if extra_context and str(extra_context).strip():
+        red_ec, ec_red = redact_fn(str(extra_context))
+        total_redactions += int(ec_red)
+        total_bytes += len(red_ec.encode("utf-8"))
+        payload_parts.append(f"EXTRA_CONTEXT:\n{red_ec}")
 
     for raw_f in (files or ()):
         fp = Path(str(raw_f)).expanduser()
@@ -2204,16 +2262,22 @@ def _build_run_preview_receipt(
         except Exception:
             excluded_files.append({"path": str(raw_f), "reason": "outside_project_root"})
             continue
-        if is_excl_fn is not None:
-            ex_res = is_excl_fn(rel_s)
-            if ex_res[0] if isinstance(ex_res, tuple) else bool(ex_res):
-                ex_reason = str(ex_res[1]) if isinstance(ex_res, tuple) and len(ex_res) > 1 and ex_res[1] else "excluded_sensitive_pattern"
-                excluded_files.append({"path": rel_s, "reason": ex_reason})
-                continue
+        blocked, ex_reason = _eval_exclusion_fail_closed(is_excl_fn, rel_s)
+        if blocked:
+            excluded_files.append({"path": rel_s, "reason": ex_reason})
+            continue
         if not resolved.is_file():
             excluded_files.append({"path": rel_s, "reason": "missing_file"})
             continue
-        raw_txt = resolved.read_text(encoding="utf-8", errors="replace")
+        try:
+            fsize = resolved.stat().st_size
+            if fsize > _PREVIEW_MAX_FILE_BYTES:
+                excluded_files.append({"path": rel_s, "reason": f"exceeds_preview_limit({fsize}>{_PREVIEW_MAX_FILE_BYTES})"})
+                continue
+            raw_txt = resolved.read_bytes()[: _PREVIEW_MAX_FILE_BYTES].decode("utf-8", errors="replace")
+        except OSError:
+            excluded_files.append({"path": rel_s, "reason": "unreadable_file"})
+            continue
         red_txt, n_red = redact_fn(raw_txt)
         total_redactions += int(n_red)
         b_len = len(red_txt.encode("utf-8"))
@@ -2223,43 +2287,73 @@ def _build_run_preview_receipt(
 
     diff_bytes = 0
     if include_diff:
+        git_base = [*_GIT_SAFE, "-c", "diff.textconv=", "-C", str(proj)]
         try:
-            diff_raw = subprocess.check_output(["git", "-C", str(proj), "diff"], text=True, stderr=subprocess.DEVNULL, timeout=10)
-            red_diff, d_red = redact_fn(diff_raw)
-            total_redactions += int(d_red)
-            diff_bytes = len(red_diff.encode("utf-8"))
-            total_bytes += diff_bytes
-            payload_parts.append(f"DIFF:\n{red_diff}")
+            names_raw = subprocess.check_output(
+                [*git_base, "diff", "--no-ext-diff", "--no-textconv", "--name-only"],
+                text=True, stderr=subprocess.DEVNULL, timeout=10,
+            )
+            allowed_diff_paths: List[str] = []
+            for rel_d in (ln.strip() for ln in names_raw.splitlines() if ln.strip()):
+                d_blocked, d_reason = _eval_exclusion_fail_closed(is_excl_fn, rel_d)
+                if d_blocked:
+                    excluded_files.append({"path": rel_d, "reason": f"diff_{d_reason}"})
+                else:
+                    allowed_diff_paths.append(rel_d)
+            if allowed_diff_paths:
+                diff_raw = subprocess.check_output(
+                    [*git_base, "diff", "--no-ext-diff", "--no-textconv", "--", *allowed_diff_paths],
+                    text=True, stderr=subprocess.DEVNULL, timeout=10,
+                )
+                red_diff, d_red = redact_fn(diff_raw)
+                total_redactions += int(d_red)
+                diff_bytes = len(red_diff.encode("utf-8"))
+                total_bytes += diff_bytes
+                payload_parts.append(f"DIFF:\n{red_diff}")
         except Exception:
             excluded_files.append({"path": "<git diff>", "reason": "git_diff_unavailable"})
 
-    target = {"mode": str(mode or "auto"), "model": str(model or "4 Neon"), "thinking": str(thinking or "XHigh"), "task_type": str(task_type or "research")}
-    airgap_blocked = bool(eff_policy["airgap"]) and target["mode"] not in ("local-llm",)
+    eff_mode_str = str(mode or "auto")
+    target = {
+        "mode": eff_mode_str,
+        "model": str(model or "4 Neon"),
+        "thinking": str(thinking or "XHigh"),
+        "task_type": str(task_type or "research"),
+        "transport": str(transport or "auto"),
+        "llm_url": str(llm_url or "") if eff_mode_str == "local-llm" else "",
+        "from_brain": str(from_brain or ""),
+    }
+    local_loopback_ok = eff_mode_str == "local-llm" and _is_loopback_http_url(llm_url)
+    airgap_blocked = bool(eff_policy["airgap"]) and not local_loopback_ok
+    policy_denied = str(eff_policy.get("approval_mode") or "") == "deny"
     est_tokens = max(1, (total_bytes + 3) // 4)
     bind_blob = json.dumps({"payload": "\n---\n".join(payload_parts), "target": target, "policy": eff_policy}, sort_keys=True, ensure_ascii=False)
     preview_sha = hashlib.sha256(bind_blob.encode("utf-8")).hexdigest()
-    verdict = "BLOCKED_AIRGAP" if airgap_blocked else "READY_FOR_DISPATCH"
+    verdict = "BLOCKED_AIRGAP" if airgap_blocked else ("BLOCKED_POLICY" if policy_denied else "PREVIEW_OK")
     summary_lines = [
-        f"Preview Receipt ({verdict}) | sha256={preview_sha[:16]}",
-        f"  Target: mode={target['mode']} | model={target['model']} | thinking={target['thinking']} | type={target['task_type']}",
+        f"Informational Preview ({verdict}) | sha256={preview_sha[:16]}",
+        f"  Target: mode={target['mode']} | model={target['model']} | thinking={target['thinking']} | transport={target['transport']} | type={target['task_type']}",
         f"  Scope: {len(included_files)} included file(s), {len(excluded_files)} excluded, diff={diff_bytes} B, redactions={total_redactions}, est_tokens~{est_tokens:,}",
-        f"  Policy: airgap={eff_policy['airgap']} | readonly={eff_policy['readonly']} | approval={eff_policy['approval_mode']}",
+        f"  Policy: airgap={eff_policy['airgap']} | readonly={eff_policy['readonly']} | approval={eff_policy['approval_mode']}" + (f" | policy_error={policy_error}" if policy_error else ""),
     ]
     if included_files:
-        summary_lines.append("  Included: " + ", ".join(it["path"] for it in included_files[:12]))
+        summary_lines.append("  Included: " + ", ".join(it["path"] for it in included_files))
     if excluded_files:
-        summary_lines.append("  Excluded: " + ", ".join(f"{it['path']}({it['reason']})" for it in excluded_files[:8]))
+        summary_lines.append("  Excluded: " + ", ".join(f"{it['path']}({it['reason']})" for it in excluded_files))
     if airgap_blocked:
         summary_lines.append("  Hint: " + get_error_remediation_hint("AIRGAP_BLOCKED"))
     return {
         "status": "PREVIEW",
-        "ok": not airgap_blocked,
+        "ok": (not airgap_blocked) and (not policy_denied),
+        "informational_only": True,
         "command": "run",
         "preview": True,
         "network_io": False,
         "browser_launched": False,
         "verdict": verdict,
         "airgap_blocked": airgap_blocked,
+        "policy_denied": policy_denied,
+        "policy_error": policy_error,
         "project": str(proj),
         "target": target,
         "effective_policy": eff_policy,
@@ -2295,6 +2389,10 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
             model=str(getattr(args, "model", "4 Neon")),
             thinking=eff_think,
             task_type=str(getattr(args, "type", "research")),
+            transport=str(getattr(args, "transport", "auto")),
+            llm_url=str(getattr(args, "llm_url", DEFAULT_LLM_URL)),
+            extra_context=getattr(args, "extra_context", None),
+            from_brain=getattr(args, "from_brain", None),
         )
     rt, pol_nl = getattr(args, "title", None), _effective_no_launch_from_policy()
     reuse_ex = bool(getattr(args, "reuse_existing", False) or getattr(args, "attach_existing", False) or pol_nl)

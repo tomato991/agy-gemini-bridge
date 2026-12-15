@@ -48,7 +48,6 @@ SOFTWARE.
 - **Affected Files in `agy-gemini-bridge`**:
   - `gemini_dom_js.py` (composer-scoped stop icon fallback selector `mat-icon[fonticon="stop"]` and `.thinking-block` chrome class marker)
   - `web_relay.py` (localized new-chat fallback aria-label selector and `.thinking-block` chrome class marker)
-  - `relay_daemon.py` (localized new-chat fallback aria-label selector in `NEW_CHAT_SELECTORS`)
 
 ```text
 MIT License
