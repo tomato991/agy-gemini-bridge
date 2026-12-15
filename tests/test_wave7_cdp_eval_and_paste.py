@@ -726,7 +726,7 @@ Promise.resolve(openRes).then((pickerOutcome) => {
             return {"success": True}
         if method == "Runtime.evaluate":
             expr = str(kw.get("expression") or "")
-            if "activeIdx" in expr and "hasSpinner" in expr:
+            if "__agyDomChunks" not in expr and "activeIdx" in expr and "hasSpinner" in expr:
                 clock["t"] += 200.0
                 return {"result": {"value": {"count": 1, "activeIdx": 0, "stopActive": True, "hasSpinner": False, "err": False, "len": 12, "thoughtsLen": 0, "imgCnt": 0, "svgCnt": 0, "sig": "12:0:0:hello", "unclosedFence": False, "href": "https://gemini.google.com/app/chat123456"}}}
             if "authSel" in expr and "accounts.google.com" in expr:
@@ -795,7 +795,7 @@ Promise.resolve(openRes).then((pickerOutcome) => {
             return {"targetInfos": []}
         if method == "Runtime.evaluate":
             expr = str(kw.get("expression") or "")
-            if "activeIdx" in expr and "hasSpinner" in expr:
+            if "__agyDomChunks" not in expr and "activeIdx" in expr and "hasSpinner" in expr:
                 probe_hits["n"] += 1
                 if probe_hits["n"] == 1:
                     return {"result": {"value": {"count": 1, "activeIdx": 0, "stopActive": True, "hasSpinner": False, "err": False, "len": 5, "thoughtsLen": 0, "imgCnt": 0, "svgCnt": 0, "sig": "5:0:0:hello", "unclosedFence": False, "href": "https://gemini.google.com/app/chat987654"}}}
