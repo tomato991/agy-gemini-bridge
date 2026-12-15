@@ -2632,7 +2632,8 @@ def cmd_collab(args: argparse.Namespace) -> int:
 
 def cmd_scheduled(args: argparse.Namespace) -> int:
     sub_argv = list(getattr(args, "cli_args", None) or ())
-    if (br := getattr(args, "bridge_root", None)) is not None and str(br).strip() and "--bridge-root" not in sub_argv:
+    has_br = any(a == "--bridge-root" or a.startswith("--bridge-root=") for a in sub_argv)
+    if (br := getattr(args, "bridge_root", None)) is not None and str(br).strip() and not has_br:
         sub_argv = ["--bridge-root", str(br), *sub_argv]
     return _call_module_cli_main("agent_guard", sub_argv)
 

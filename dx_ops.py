@@ -960,12 +960,15 @@ def sync_host_integrations(
 
 
 def _check_workspace_transport(*, bridge_root: Path, repo_root: Path) -> Dict[str, Any]:
-    import agent_guard  # noqa: E402
-    res = agent_guard.audit_workspace_transport(
-        bridge_root=bridge_root,
-        guard_cfg=load_guard_config_file(guard_ops.guard_config_path()),
-        repo_root=repo_root,
-    )
+    try:
+        import agent_guard  # noqa: E402
+        res = agent_guard.audit_workspace_transport(
+            bridge_root=bridge_root,
+            guard_cfg=load_guard_config_file(guard_ops.guard_config_path()),
+            repo_root=repo_root,
+        )
+    except Exception as exc:
+        return _chk("workspace_transport", "Workspace & Skills", "WARN", f"workspace_transport check unavailable: {exc}")
     return _chk(
         "workspace_transport",
         "Workspace & Skills",

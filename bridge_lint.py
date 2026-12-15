@@ -309,8 +309,11 @@ def _check_plugin_schema_integrity(root: Path, ctx: Optional[_LintCache] = None)
         else:
             out.extend(f"plugin_schema_integrity: {base}/hooks.json missing hook '{ev}'" for ev in "SessionStart PreInvocation PreToolUse PostToolUse Stop".split() if not isinstance(g.get(ev), list) or not g[ev])
     if (root / "skills" / "web").is_dir():
-        import agent_guard  # noqa: E402
-        out.extend(agent_guard.verify_pinned_web_skills(root).get("failures") or ())
+        try:
+            import agent_guard  # noqa: E402
+            out.extend(agent_guard.verify_pinned_web_skills(root).get("failures") or ())
+        except Exception as exc:
+            out.append(f"pinned_web_skills: verification unavailable: {exc}")
     return _res("plugin_schema_integrity", out)
 
 

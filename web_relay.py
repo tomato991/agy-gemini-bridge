@@ -2452,18 +2452,22 @@ class GeminiRelayDriver:
         except Exception:
             surf_snap = None
         if isinstance(surf_snap, dict):
-            import agent_guard as _ag  # noqa: E402
-            verdict = _ag.evaluate_surface_preflight(surf_snap, requested_surface="chat", allow_task_surface=False)
-            if not verdict.get("ok") and verdict.get("action") == "switch_to_chat":
-                self.t.eval_js("window.__agyDom && window.__agyDom.clickChatSurface ? window.__agyDom.clickChatSurface() : false")
-                for _ in range(8):
-                    self.t.sleep(0.15)
-                    cur_snap = self.t.eval_js("window.__agyDom && window.__agyDom.probeSurfaceGuard ? window.__agyDom.probeSurfaceGuard() : null")
-                    if isinstance(cur_snap, dict):
-                        surf_snap = cur_snap
-                        if str(cur_snap.get("active_surface") or "").lower() in ("chat", "none"):
-                            break
-                verdict = _ag.evaluate_surface_preflight(surf_snap, requested_surface="chat", allow_task_surface=False, already_switched=True)
+            try:
+                import agent_guard as _ag  # noqa: E402
+                verdict = _ag.evaluate_surface_preflight(surf_snap, requested_surface="chat", allow_task_surface=False)
+                if not verdict.get("ok") and verdict.get("action") == "switch_to_chat":
+                    clicked = bool(self.t.eval_js("window.__agyDom && window.__agyDom.clickChatSurface ? window.__agyDom.clickChatSurface() : false"))
+                    if clicked:
+                        for _ in range(8):
+                            self.t.sleep(0.15)
+                            cur_snap = self.t.eval_js("window.__agyDom && window.__agyDom.probeSurfaceGuard ? window.__agyDom.probeSurfaceGuard() : null")
+                            if isinstance(cur_snap, dict):
+                                surf_snap = cur_snap
+                                if str(cur_snap.get("active_surface") or "").lower() in ("chat", "none"):
+                                    break
+                    verdict = _ag.evaluate_surface_preflight(surf_snap, requested_surface="chat", allow_task_surface=False, already_switched=True)
+            except Exception as exc:
+                raise WebRelayError(f"SURFACE_GUARD_ERROR: {exc}") from exc
             if not verdict.get("ok"):
                 raise WebRelayError(f"{verdict.get('error_code') or 'SURFACE_GUARD_BLOCKED'}: {verdict.get('error') or 'Surface preflight blocked submit'}")
         canary = f"<!-- AGY_EOF_{int(time.time() * 1000) & 0xffffffff:08x} -->"
@@ -4178,14 +4182,16 @@ async function ensureChatSurfaceGuard(page) {
   if (st.auth_error) throw new Error("AUTH_ERROR:" + st.auth_error);
   if (st.human_checkpoint) throw new Error("CHECKPOINT_REQUIRED:Blocked before submit due to human approval or checkout dialog.");
   if (st.active_surface === "task" && st.has_chat_toggle) {
-    await page.evaluate(() => (window.__agyDom && window.__agyDom.clickChatSurface) ? window.__agyDom.clickChatSurface() : false).catch(() => false);
-    const swDl = Date.now() + 1200;
-    while (Date.now() < swDl) {
-      await page.waitForTimeout(150);
-      const nextSt = await probe();
-      if (nextSt && typeof nextSt === "object") {
-        st = nextSt;
-        if (st.active_surface === "chat" || st.active_surface === "none") break;
+    const clicked = await page.evaluate(() => (window.__agyDom && window.__agyDom.clickChatSurface) ? window.__agyDom.clickChatSurface() : false).catch(() => false);
+    if (clicked) {
+      const swDl = Date.now() + 1200;
+      while (Date.now() < swDl) {
+        await page.waitForTimeout(150);
+        const nextSt = await probe();
+        if (nextSt && typeof nextSt === "object") {
+          st = nextSt;
+          if (st.active_surface === "chat" || st.active_surface === "none") break;
+        }
       }
     }
   }

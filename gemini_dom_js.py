@@ -425,7 +425,8 @@ _AGY_DOM_EXTRAS_JS = r"""
     const taskOn = _isToggleActive(taskBtn);
     const ed = findActiveEditor();
     const composerDisabled = !ed || Boolean(ed.disabled || ed.getAttribute("aria-disabled") === "true" || ed.getAttribute("contenteditable") === "false");
-    const visBtns = Array.from(document.querySelectorAll("button, a")).filter((el) => isVisibleElement(el));
+    const ctaScope = (root && root.parentElement) || document.querySelector("main") || document.body;
+    const visBtns = Array.from(ctaScope.querySelectorAll("button")).filter((el) => isVisibleElement(el));
     const hasUpgradeCta = visBtns.some((el) => /^(?:upgrade)$/i.test((el.innerText || "").trim()));
     const hasUsageCta = visBtns.some((el) => /^(?:see usage|view usage)$/i.test((el.innerText || "").trim()));
     let limitBannerText = "";
