@@ -2,7 +2,7 @@
   "skill_name": "agy-bridge-auditor",
   "skill_version": "1.0.1",
   "template_file": "SKILL.md",
-  "template_sha256": "29ba57fd3812572d7c1d876ccdfe6f8332cc9adac98effc5ed71286adf4abc56",
+  "template_sha256": "c7ffac310892a91f61563d5ed0f8ed985315293ef11723983bc8770f331d0cbb",
   "slot_allowlist": [
     "01_PROTOCOL.txt",
     "02_ACTIVE_TASK.txt",

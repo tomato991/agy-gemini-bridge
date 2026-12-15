@@ -1,6 +1,6 @@
 ---
 name: agy-bridge-auditor
-description: Deterministic read-only engineering auditor for AGY_GEMINI_BRIDGE/06_GEM_SLOTS with exact file:line citations and P0/P1/P2 findings.
+description: Read-only engineering auditor for AGY Gemini Bridge Drive slots with file and line citations and P0/P1/P2 findings.
 ---
 
 # agy-bridge-auditor (Pinned Gemini Web Skill v1.0.1)
