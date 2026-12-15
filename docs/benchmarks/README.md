@@ -180,3 +180,16 @@ Relocated from the main README for archival traceability. Represents one continu
 | **Mid-Session Thinking-Switch Cache Busts** | `43.2%` miss (`76.7%` `med -> xhigh`) | `0.0%` (`model_switch_guard` active) | Eliminated (`-43 to -77 pp`) |
 | **Active-Turn Cache Stability (`0-30s` gap)** | `1.89%` miss (`eff_util = 77.4%`) | `0.16%` miss (`eff_util = 84.1% - 88.5%`) | `~12x` fewer active misses (`+6.7 to +11.1 pp`) |
 | **Autopilot Reliability** | `100%` burns paid main-agent quota | `162/169` done (`0` unclosed, `8.22M` raw offloaded) | `95.9%` reliability (`0/9` hard-deny bypass) |
+
+---
+
+### 6. Dual-Tab Warm Pool & Dual-Host Surface Guard Verification (`9f46880`)
+
+Live post-PR #77 verification confirming true 2-tab warm-pool overlap (`relay_pool_size=2` default via real `task.newPage()` creation) and zero Chat-surface breaches across both macOS and Linux hosts:
+
+| Check | Measured Evidence | Scope |
+| :--- | :--- | :--- |
+| **2-Way Concurrent Warm Pool (macOS)** | **`32.26s`** total wall time for 2 parallel tasks | Task A on `p1` (`23.57s`, `spa_reset_used=true`) + Task B on `p2` (`31.73s`, first lazy warm) overlapped concurrently with `0` `POOL_BUSY` errors; both tabs remained `warm=true, healthy=true` afterward. |
+| **Chat-Surface Guard Overhead (macOS)** | `p50 4.0ms` / `p95 9.0ms`, **`0` breaches** | `136` real `ego-browser-warm` preflights logged to `05_SCHEDULED/surface_events.jsonl` (`A1: 30/30`, `A4: 20/20`, `50/100 PROVISIONAL`). |
+| **Chat-Surface Guard Overhead (Linux)** | `p50 6.06ms` / `p95 21.0ms`, **`0` breaches** | `51` real `browser-harness` preflights on Ubuntu 20.04 / Python 3.8.10 (`A1: 30/30`, `A4: 20/20`, `50/100 PROVISIONAL`). |
+| **Offline Regression Suite** | **`1,070`** offline tests collected | 4/4 CI matrix green (`macos-latest` Py3.12, `ubuntu-latest` Py3.11/3.12, `windows-latest` Py3.11) + Ubuntu 20.04 Python 3.8.10 verified. |
