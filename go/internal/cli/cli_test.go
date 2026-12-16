@@ -1,0 +1,95 @@
+package cli
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func invoke(t *testing.T, args ...string) string {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	if rc := run(args, strings.NewReader(""), &out, &errOut); rc != 0 {
+		t.Fatalf("status %d: %s", rc, errOut.String())
+	}
+	return out.String()
+}
+
+func TestVersion(t *testing.T) {
+	if got := invoke(t, "version"); got != "4.0.0-alpha1 (go-phase1)\n" {
+		t.Fatalf("version text: %q", got)
+	}
+	var row map[string]string
+	if err := json.Unmarshal([]byte(invoke(t, "version", "--json")), &row); err != nil || row["version"] != version {
+		t.Fatalf("version JSON: %v %v", row, err)
+	}
+}
+
+func TestDoctorOffline(t *testing.T) {
+	t.Setenv("AGY_BRIDGE_PYTHON_REPO", t.TempDir())
+	text := invoke(t, "doctor", "--json", "--root", t.TempDir(), "--cdp-url", "https://example.invalid")
+	var row map[string]any
+	if err := json.Unmarshal([]byte(text), &row); err != nil || row["cdp_reachable"] != false ||
+		row["python_fallback"] != false || row["human_summary"] == "" {
+		t.Fatalf("doctor: %s (%v)", text, err)
+	}
+}
+
+func TestSetupDryRunAndIdempotentApply(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "fresh")
+	text := invoke(t, "setup", "--dry-run", "--root", root)
+	if _, err := os.Stat(root); !os.IsNotExist(err) || !strings.Contains(text, "mcp-server") {
+		t.Fatalf("dry-run touched disk: %v %s", err, text)
+	}
+	invoke(t, "setup", "--apply", "--root", root)
+	invoke(t, "setup", "--apply", "--root", root)
+	p := filepath.Join(root, "go-phase1.json")
+	if err := os.WriteFile(p, []byte("operator config"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := run([]string{"setup", "--apply", "--root", root}, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}); got == 0 {
+		t.Fatal("overwrote operator config")
+	}
+}
+
+func TestPreviewRedactionAndDigest(t *testing.T) {
+	text := invoke(t, "run", "diagnose sk-test123 Bearer abc.def", "--tool-mode", "deep_research", "--preview",
+		"--skill", "agy-bridge-auditor", "--cdp-url", "ws://127.0.0.1:1/page?token=private")
+	var row map[string]any
+	if err := json.Unmarshal([]byte(text), &row); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(text, "sk-test123") || strings.Contains(text, "abc.def") || strings.Contains(text, "private") ||
+		row["dispatched"] != false || row["timeout"] != float64(600) || row["tool_mode"] != "deep_research" {
+		t.Fatalf("bad preview: %s", text)
+	}
+	digest := row["preview_sha256"]
+	for _, k := range []string{"preview_sha256", "dispatched", "status"} {
+		delete(row, k)
+	}
+	b, _ := json.Marshal(row)
+	want := sha256.Sum256(b)
+	if digest != hex.EncodeToString(want[:]) {
+		t.Fatalf("digest mismatch: %v", digest)
+	}
+	text = invoke(t, "ask", "--preview", "--timeout", "120", "hello")
+	if !strings.Contains(text, `"timeout":120`) {
+		t.Fatal(text)
+	}
+}
+
+func TestPreviewRejectsTraversalAndUnknownOptions(t *testing.T) {
+	for _, args := range [][]string{
+		{"run", "fixture", "--preview", "--skill", "../bad"},
+		{"run", "fixture", "--preview", "--diff"},
+	} {
+		if rc := run(args, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}); rc == 0 {
+			t.Fatalf("unexpected success: %v", args)
+		}
+	}
+}
