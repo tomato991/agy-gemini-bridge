@@ -248,7 +248,7 @@ def test_ego_browser_script_and_dom_js_valid_syntax() -> None:
     src = gemini_dom_js.AGY_DOM_JS
     assert "probeSurfaceGuard" in src
     assert "clickChatSurface" in src
-    assert "__v: 4" in src
+    assert "__v: 5" in src
     script = web_relay._build_ego_browser_relay_script(
         task_id="test_guard_1",
         task_text="ping",
@@ -887,7 +887,7 @@ console.log(JSON.stringify({ ok: true, v: api.__v, snap1: snap1.active_surface, 
     )
     assert res.returncode == 0, res.stderr
     out = json.loads(res.stdout.strip())
-    assert out["ok"] is True and out["v"] == 4 and out["snap1"] == "chat" and out["snap2"] == "task"
+    assert out["ok"] is True and out["v"] == 5 and out["snap1"] == "chat" and out["snap2"] == "task"
 
 
 def test_react_stylex_dom_compat_in_node() -> None:
@@ -1040,7 +1040,7 @@ console.log(JSON.stringify({
     assert res.returncode == 0, res.stderr
     out = json.loads(res.stdout.strip())
     assert out == {
-        "v": 4,
+        "v": 5,
         "readyBox": True,
         "readyMode": True,
         "md": "OFFICE_REACT_DOM_OK",

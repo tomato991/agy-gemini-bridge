@@ -170,7 +170,7 @@ def test_surface_guard_splits_dom_ready_from_guard_overhead_and_flags_stall(tmp_
 
     # Execute ensureChatSurfaceGuard in Node with a simulated 80ms ensureAgyDom delay
     harness = r"""
-    const AGY_DOM_JS_SRC = "() => ({ __v: 4, probeSurfaceGuard: () => ({ active_surface: 'chat', auth_error: '', human_checkpoint: false, has_chat_toggle: true, has_limit_banner: false, composer_disabled: false }) })";
+    const AGY_DOM_JS_SRC = "() => ({ __v: 5, probeSurfaceGuard: () => ({ active_surface: 'chat', auth_error: '', human_checkpoint: false, has_chat_toggle: true, has_limit_banner: false, composer_disabled: false }) })";
     async function ensureAgyDom(page) {
       await new Promise((r) => setTimeout(r, 80));
       page._domInstalled = true;
@@ -178,13 +178,13 @@ def test_surface_guard_splits_dom_ready_from_guard_overhead_and_flags_stall(tmp_
     }
     """ + web_relay._EGO_GEMINI_CORE_JS[
         web_relay._EGO_GEMINI_CORE_JS.index("async function ensureChatSurfaceGuard(page)"):
-        web_relay._EGO_GEMINI_CORE_JS.index("async function insertAndSend(page, text)")
+        web_relay._EGO_GEMINI_CORE_JS.index("async function activateSkillInComposer(page, skillName)")
     ] + r"""
     const fakePage = {
       _domInstalled: false,
       async evaluate(fn) {
         const src = String(fn);
-        if (src.includes("__v === 4")) return this._domInstalled;
+        if (src.includes("__v === 5")) return this._domInstalled;
         if (src.includes("probeSurfaceGuard")) return { active_surface: "chat", auth_error: "", human_checkpoint: false, has_chat_toggle: true, has_limit_banner: false, composer_disabled: false };
         return null;
       },

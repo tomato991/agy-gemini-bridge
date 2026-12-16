@@ -2339,7 +2339,12 @@ class GeminiRelayDriver:
     def enable_tool_mode(self, mode_name):
         if mode_name and self.t.eval_js(_JS_SNIPPETS["open_tools"]):
             self.t.sleep(0.4)
-            pat = "create image|\u751f\u6210\u56fe\u7247" if mode_name == "create_image" else str(mode_name)
+            mode_pats = {
+                "create_image": "create image|\u751f\u6210\u56fe\u7247",
+                "deep_research": "deep\\s+research|\u6df1\u5ea6\u7814\u7a76",
+                "canvas": "(?:^|\\b)canvas(?:\\b|$)|\u753b\u5e03",
+            }
+            pat = mode_pats.get(str(mode_name).strip().lower(), str(mode_name))
             if not self.t.eval_js(_JS_SNIPPETS["pick_tool"].replace("__PAT__", json.dumps(pat))):
                 self.t.eval_js(_JS_SNIPPETS["esc_key"])
             self.t.sleep(0.3)
@@ -4123,7 +4128,7 @@ def is_ego_browser_available() -> bool:
     return _resolve_ego_browser_bin() is not None
 
 _EGO_GEMINI_CORE_JS = r"""
-async function ensureAgyDom(page) { return await page.evaluate(({ s }) => (window.__agyDom && window.__agyDom.__v === 4) ? true : Boolean(eval("(" + s + ")")(null)), { s: AGY_DOM_JS_SRC }).catch(() => false); }
+async function ensureAgyDom(page) { return await page.evaluate(({ s }) => (window.__agyDom && window.__agyDom.__v === 5) ? true : Boolean(eval("(" + s + ")")(null)), { s: AGY_DOM_JS_SRC }).catch(() => false); }
 async function checkAuth(page) { return await page.evaluate(() => (window.__agyDom && window.__agyDom.checkAuth) ? window.__agyDom.checkAuth() : ((u) => (u.includes("accounts.google.com") || u.includes("/servicelogin") || u.includes("/signin") || u.includes("sorry/index")) ? "redirect:" + location.href : (document.querySelector('input[type="password"], iframe[src*="recaptcha"], iframe[src*="turnstile"], .g-recaptcha, #captcha-form') ? "auth_gate:" + location.href : ""))((location.href || "").toLowerCase())); }
 async function waitOverlayChange(page, wantOpen, maxMs = 1500) { await page.waitForFunction(({ open }) => open ? Boolean(document.querySelector('.cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, [role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="listbox"] [role="option"], [data-base-ui-portal] [role="menuitem"]')) : !document.querySelector('.cdk-overlay-pane, [role="menu"], [role="listbox"]'), { open: Boolean(wantOpen) }, { timeout: maxMs, polling: 50 }).catch(() => {}); }
 async function waitWindowSlice(page, stateKey, maxSliceMs, timeoutRes) { return await page.evaluate(({ k, ms, tRes }) => new Promise((resolve) => { const s = window[k]; if (!s) return resolve(tRes); if (s.result) return resolve(s.result); const done = (p) => { clearTimeout(t); resolve(p); }, t = setTimeout(() => { if (s.notify === done) s.notify = null; const p = s.lastProbe || s.lastSt || {}; resolve({ pending: true, state: s.lastSt || p, probe: p, stopActive: Boolean(p.stopActive), hasSpinner: Boolean(p.hasSpinner), lastGrowthAt: s.lastGrowthAt || 0, graceEntered: Boolean(s.graceEntered), graceStopGoneAt: s.graceStopGoneAt || 0 }); }, ms); s.notify = done; }), { k: stateKey, ms: maxSliceMs, tRes: timeoutRes }); }
@@ -4176,7 +4181,30 @@ async function selectModel(page, candList, thinkingLvl, cachedState) {
   }
   return { pickedIdx, pickedName, skipped: false, pickerItemsSeen, modelSelectAttempts };
 }
-async function enableToolMode(page, modeName) { if (!modeName) return; await ensureAgyDom(page); if (!(await page.evaluate(() => window.__agyDom.openUploadMenu({})))) await page.click('button[aria-label="Upload & tools"], button[aria-label*="Open input menu" i]', { label: "Open Upload & tools menu" }).catch(() => {}); await page.waitForTimeout(500); if (!(await page.evaluate(({ mode }) => window.__agyDom.enableToolMode({ mode }), { mode: modeName }))) await page.keyboard.press("Escape").catch(() => {}); await page.waitForTimeout(400); }
+async function enableToolMode(page, modeName) {
+  if (!modeName) return false;
+  await ensureAgyDom(page);
+  const openDedicatedTools = () => page.evaluate(() => {
+    const root = (window.__agyDom && window.__agyDom.resolveComposerRoot) ? window.__agyDom.resolveComposerRoot() : document.body;
+    const scope = (root && root.parentElement) || root || document.body;
+    const vis = Array.from(scope.querySelectorAll('button, [role="button"]')).filter((el) => { const r = el.getBoundingClientRect(), st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && !el.disabled; });
+    const btn = vis.find((el) => /^(?:tools|\u5de5\u5177)$/i.test((el.innerText || el.textContent || "").trim()) || /^(?:tools|toolbox|\u5de5\u5177)$/i.test((el.getAttribute("aria-label") || "").trim()) || /toolbox/i.test(String(el.getAttribute("data-test-id") || "")));
+    if (btn) { btn.click(); return true; }
+    return false;
+  }).catch(() => false);
+  if (await openDedicatedTools()) {
+    await page.waitForTimeout(400);
+    if (await page.evaluate(({ mode }) => window.__agyDom.enableToolMode({ mode }), { mode: modeName })) { await page.waitForTimeout(350); return true; }
+    await page.keyboard.press("Escape").catch(() => {});
+    await page.waitForTimeout(150);
+  }
+  if (!(await page.evaluate(() => window.__agyDom.openUploadMenu({})))) await page.click('button[aria-label="Upload & tools"], button[aria-label*="Open input menu" i]', { label: "Open Upload & tools menu" }).catch(() => {});
+  await page.waitForTimeout(500);
+  const picked = await page.evaluate(({ mode }) => window.__agyDom.enableToolMode({ mode }), { mode: modeName });
+  if (!picked) await page.keyboard.press("Escape").catch(() => {});
+  await page.waitForTimeout(400);
+  return Boolean(picked);
+}
 async function uploadAttachments(page, filePaths, uploadTimeoutS = 30, debugUpload = false, uploadStallFastFailS = 12, uploadKeyPrefix = "ego_", mountErrVerb = "mount") {
   if (!filePaths || !filePaths.length) return; await ensureAgyDom(page); const auth0 = await checkAuth(page); if (auth0) throw new Error("AUTH_ERROR:" + auth0);
   let menuClicked = false; const mountErrPrefix = `UPLOAD_ERROR:Could not ${mountErrVerb} compatible`;
@@ -4237,7 +4265,7 @@ async function uploadAttachments(page, filePaths, uploadTimeoutS = 30, debugUplo
 }
 async function ensureChatSurfaceGuard(page) {
   const tDom0 = Date.now();
-  const hadDom = await page.evaluate(() => Boolean(window.__agyDom && window.__agyDom.__v === 4)).catch(() => false);
+  const hadDom = await page.evaluate(() => Boolean(window.__agyDom && window.__agyDom.__v === 5)).catch(() => false);
   const domOk = hadDom ? true : await ensureAgyDom(page);
   const domReadyMs = Math.max(0, Date.now() - tDom0);
   const rendererStalled = Boolean(!domOk || domReadyMs >= 5000);
@@ -4271,12 +4299,79 @@ async function ensureChatSurfaceGuard(page) {
   if (st.has_limit_banner || (st.composer_disabled && (st.has_upgrade_cta || st.has_usage_cta))) failSg("TASK_QUOTA_EXHAUSTED:", (st.limit_banner_text || "Gemini usage limit banner active; refusing silent fallback or retry."), "TASK_QUOTA_EXHAUSTED", st.active_surface);
   return mkSg(true, "proceed", "", st.active_surface);
 }
-async function insertAndSend(page, text) {
-  page.__agyLastSurfaceGuard = await ensureChatSurfaceGuard(page); const canary = "<!-- AGY_EOF_" + Math.random().toString(16).slice(2, 10) + Date.now().toString(16).slice(-4) + " -->", payload = text ? (String(text).trimEnd().endsWith(canary) ? String(text) : String(text) + "\n\n" + canary) : canary;
-  const insRes = await page.evaluate(({ selectors, txt }) => window.__agyDom.pasteText({ selectors, text: txt, fallback: true }), { selectors: EDITOR_SELECTORS, txt: payload });
+async function activateSkillInComposer(page, skillName) {
+  const clean = String(skillName || "").trim().replace(/^[@/]+/, "");
+  if (!clean) return { ok: true, skipped: true };
+  await ensureAgyDom(page);
+  const clearAndFocus = () => page.evaluate(({ selectors }) => {
+    for (const s of ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || [])) {
+      const el = document.querySelector(s);
+      if (el) { el.focus(); if (el.tagName && el.tagName.toLowerCase() === "textarea") el.value = ""; else el.textContent = ""; return true; }
+    }
+    return false;
+  }, { selectors: EDITOR_SELECTORS }).catch(() => false);
+  let lastRes = { ok: false, reason: "skill_not_found", seen: [] };
+  for (const prefix of ["@", "/"]) {
+    if (!(await clearAndFocus())) throw new Error("SKILL_NOT_FOUND:Could not focus Gemini composer to invoke skill " + prefix + clean);
+    if (page.keyboard && typeof page.keyboard.type === "function") await page.keyboard.type(prefix + clean, { delay: 20 });
+    else await page.evaluate(({ selectors, txt }) => window.__agyDom.pasteText({ selectors, text: txt, fallback: true }), { selectors: EDITOR_SELECTORS, txt: prefix + clean });
+    const dl = Date.now() + 2000;
+    while (Date.now() < dl) {
+      lastRes = await page.evaluate(({ nm }) => (window.__agyDom && window.__agyDom.selectSkillSlash) ? window.__agyDom.selectSkillSlash({ skillName: nm }) : { ok: false, reason: "missing_helper", seen: [] }, { nm: clean }).catch(() => ({ ok: false, reason: "eval_error", seen: [] }));
+      if (lastRes && lastRes.ok) { await page.waitForTimeout(250); return lastRes; }
+      await page.waitForTimeout(150);
+    }
+    await page.keyboard.press("Escape").catch(() => {});
+  }
+  await clearAndFocus();
+  throw new Error("SKILL_NOT_FOUND:Gemini Web Skill @" + clean + " (or /" + clean + ") was not found in autocomplete (seen=" + JSON.stringify((lastRes && lastRes.seen) || []) + "). Install it manually in gemini.google.com/customize/skills on the active Google profile first.");
+}
+async function appendCitedSourcesIfNeeded(page, resultMd, minIndex, toolMode) {
+  if (String(toolMode || "").toLowerCase() !== "deep_research") return resultMd;
+  if (!resultMd || /(?:^|\n)##\s+Cited Sources\b/i.test(resultMd)) return resultMd;
+  await ensureAgyDom(page);
+  const sources = await page.evaluate(({ idx }) => (window.__agyDom && window.__agyDom.extractCitedSources) ? window.__agyDom.extractCitedSources({ minIndex: idx }) : [], { idx: minIndex }).catch(() => []);
+  if (!Array.isArray(sources) || !sources.length) return resultMd;
+  const lines = sources.map((s) => "- [" + String(s.title || s.url || "").replace(/[\[\]]/g, "") + "](" + String(s.url || "") + ")");
+  return resultMd.trimEnd() + "\n\n## Cited Sources\n" + lines.join("\n") + "\n";
+}
+async function saveCanvasArtifactIfNeeded(page, outDir, toolMode) {
+  if (String(toolMode || "").toLowerCase() !== "canvas" || !outDir) return [];
+  await ensureAgyDom(page);
+  let art = await page.evaluate(() => (window.__agyDom && window.__agyDom.extractCanvasArtifact) ? window.__agyDom.extractCanvasArtifact({ maxBytes: 524288 }) : { found: false }).catch(() => ({ found: false }));
+  if (!art || !art.found || !art.content) {
+    const toggled = await page.evaluate(() => {
+      const chips = Array.from(document.querySelectorAll("immersive-entry-chip, inline-preview"));
+      const chip = chips.length ? chips[chips.length - 1] : null;
+      if (!chip) return false;
+      const btn = Array.from(chip.querySelectorAll("button")).find((b) => /^code$/i.test((b.innerText || "").trim()));
+      if (btn) { btn.click(); return true; }
+      return false;
+    }).catch(() => false);
+    if (toggled) {
+      await page.waitForFunction(() => Boolean((window.monaco && window.monaco.editor && window.monaco.editor.getModels && window.monaco.editor.getModels().length) || document.querySelector(".xap-monaco-container .view-line, xap-code-editor .view-line, immersive-entry-chip pre")), {}, { timeout: 2500, polling: 100 }).catch(() => {});
+      art = await page.evaluate(() => (window.__agyDom && window.__agyDom.extractCanvasArtifact) ? window.__agyDom.extractCanvasArtifact({ maxBytes: 524288 }) : { found: false }).catch(() => ({ found: false }));
+    }
+  }
+  if (!art || !art.found || !art.content) return [];
+  const allowedExts = new Set([".html", ".svg", ".tsx", ".ts", ".jsx", ".js", ".py", ".css", ".json", ".md", ".txt"]);
+  const ext = allowedExts.has(String(art.ext || "").toLowerCase()) ? String(art.ext).toLowerCase() : ".txt";
+  fs.mkdirSync(outDir, { recursive: true });
+  const dest = path.join(outDir, "canvas_artifact" + ext);
+  const buf = Buffer.from(String(art.content), "utf8");
+  fs.writeFileSync(dest, buf.length > 524288 ? buf.subarray(0, 524288) : buf);
+  return fs.existsSync(dest) && fs.statSync(dest).size > 0 ? [dest] : [];
+}
+async function insertAndSend(page, text, skillName = "") {
+  page.__agyLastSurfaceGuard = await ensureChatSurfaceGuard(page);
+  const hasSkill = Boolean(String(skillName || "").trim());
+  if (hasSkill) await activateSkillInComposer(page, skillName);
+  const canary = "<!-- AGY_EOF_" + Math.random().toString(16).slice(2, 10) + Date.now().toString(16).slice(-4) + " -->", payload = text ? (String(text).trimEnd().endsWith(canary) ? String(text) : String(text) + "\n\n" + canary) : canary;
+  const insRes = await page.evaluate(({ selectors, txt, append }) => window.__agyDom.pasteText({ selectors, text: txt, fallback: true, append }), { selectors: EDITOR_SELECTORS, txt: payload, append: hasSkill });
   if (!insRes || !insRes.ok || !String(insRes.text || "").trimEnd().endsWith(canary)) {
-    await page.evaluate(({ selectors }) => { for (const s of ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || [])) { const el = document.querySelector(s); if (el) { el.focus(); if (el.tagName && el.tagName.toLowerCase() === "textarea") el.value = ""; else el.textContent = ""; break; } } }, { selectors: EDITOR_SELECTORS }).catch(() => {});
-    const encoder = new TextEncoder(); let chunk = "", chunkBytes = 0; for (const ch of payload) { const cb = encoder.encode(ch).length; if (chunk && chunkBytes + cb > 16384) { await page.keyboard.insertText(chunk); chunk = ch; chunkBytes = cb; } else { chunk += ch; chunkBytes += cb; } } if (chunk) await page.keyboard.insertText(chunk);
+    if (!hasSkill) await page.evaluate(({ selectors }) => { for (const s of ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || [])) { const el = document.querySelector(s); if (el) { el.focus(); if (el.tagName && el.tagName.toLowerCase() === "textarea") el.value = ""; else el.textContent = ""; break; } } }, { selectors: EDITOR_SELECTORS }).catch(() => {});
+    const insPayload = hasSkill ? ("\n" + payload) : payload;
+    const encoder = new TextEncoder(); let chunk = "", chunkBytes = 0; for (const ch of insPayload) { const cb = encoder.encode(ch).length; if (chunk && chunkBytes + cb > 16384) { await page.keyboard.insertText(chunk); chunk = ch; chunkBytes = cb; } else { chunk += ch; chunkBytes += cb; } } if (chunk) await page.keyboard.insertText(chunk);
     const readBack = await page.evaluate(({ selectors }) => { for (const s of ["rich-textarea .ql-editor", ".ql-editor"].concat(selectors || [])) { const el = document.querySelector(s); if (el) return (el.tagName && el.tagName.toLowerCase() === "textarea") ? (el.value || "") : (el.innerText !== undefined ? el.innerText : (el.textContent || "")); } return ""; }, { selectors: EDITOR_SELECTORS });
     if (!String(readBack || "").trimEnd().endsWith(canary)) throw new Error("Prompt injection truncated or missing EOF canary (" + canary + "); refusing to click Send.");
   }
@@ -4308,7 +4403,7 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
     const tracker = settleMod.createStreamSettleTracker({ baselineCount: minIdx, minStableHits: 3, minStableSpanMs: 2000 }), headerRe = new RegExp("(?:^|\\n)(?:#\\s*)?Result:\\s*" + taskId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:\\s|\\n|$)"), firstTokElapsedDeadline = Date.now() + Math.max(5000, firstTokRemainingMs);
     const state = { result: null, notify: null, lastSig: "", lastLen: 0, lastImgCnt: 0, lastGrowthAt: 0, graceEntered: false, graceStopGoneAt: 0, lastChangedAt: Date.now(), lastProbe: {}, debounceTimer: null, heartbeat: null, obs: null, obsRoot: null, sample: null, cleanup: () => { if (state.debounceTimer) clearTimeout(state.debounceTimer); if (state.heartbeat) clearInterval(state.heartbeat); if (state.obs) state.obs.disconnect(); state.debounceTimer = state.heartbeat = state.obs = state.obsRoot = null; } };
     const sample = () => {
-      const nodes = document.querySelectorAll('model-response, [data-test-id="model-response"]'), stopActive = Boolean(domMod.isStopActive()), activeTurn = findTurnFn({ selectors: ["model-response", '[data-test-id="model-response"]'] }), hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== "no_baseline"), latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > minIdx ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1, effCount = latest ? Math.max(nodes.length, minIdx + 1) : nodes.length, _spinScope = latest || document.querySelector('chat-window, [data-test-id="chat-container"], .conversation-container, infinite-scroller, main') || document, hasSpinner = Array.from(_spinScope.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner')).some((sp) => { if (sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role="navigation"], [role="banner"], .sidenav-with-history-container')) return false; const r = sp.getBoundingClientRect(), s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden"; });
+      const nodes = document.querySelectorAll('model-response, [data-test-id="model-response"]'), stopActive = Boolean(domMod.isStopActive()), activeTurn = findTurnFn({ selectors: ["model-response", '[data-test-id="model-response"]'] }), hasTaggedTurn = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== "no_baseline"), latest = hasTaggedTurn ? nodes[activeTurn.index] : (nodes.length > minIdx ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTaggedTurn ? activeTurn.index : (nodes.length - 1)) : -1, effCount = latest ? Math.max(nodes.length, minIdx + 1) : nodes.length, _spinScope = latest || document.querySelector('chat-window, [data-test-id="chat-container"], .conversation-container, infinite-scroller, main') || document, hasSpinner = Array.from(_spinScope.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner, [data-test-id*="research-progress"], mat-progress-bar')).some((sp) => { if (sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role="navigation"], [role="banner"], .sidenav-with-history-container')) return false; const r = sp.getBoundingClientRect(), s = getComputedStyle(sp); return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden"; });
       let err = false, len = 0, imgCnt = 0, svgCnt = 0, sig = "", unclosedFence = false, hasHeader = false, hasActions = false;
       if (latest) {
         const text = settleMod.extractCleanResponseText(latest), t = (latest.innerText || latest.textContent || "").trim(), low = t.toLowerCase(), cleanLow = text.trim().toLowerCase(); len = text.length; unclosedFence = settleMod.hasUnclosedCodeFence(text); imgCnt = Array.from(latest.querySelectorAll("img")).filter((im) => (im.naturalWidth || 0) >= 150).length; svgCnt = Array.from(latest.querySelectorAll("svg[viewBox]")).filter((sv) => !sv.closest("button, mat-icon, model-thoughts, .thoughts-container")).length; sig = len + ":" + imgCnt + ":" + svgCnt + ":" + text.slice(0, 64) + ":" + text.slice(-80); hasHeader = text.includes("# Result: " + taskId) || headerRe.test(text);
@@ -4322,7 +4417,12 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
     state.sample = sample; const finish = (p) => { if (state.result) return; state.result = p; state.cleanup(); if (typeof state.notify === "function") { const cb = state.notify; state.notify = null; cb(p); } };
     const attachObs = () => { if (state.obs) state.obs.disconnect(); if (!state.obsRoot || !state.obsRoot.isConnected) state.obsRoot = document.querySelector(".conversation-container, infinite-scroller, main") || document.body; if (state.obsRoot) { state.obs = new MutationObserver(schedule); state.obs.observe(state.obsRoot, { childList: true, subtree: true, characterData: true, attributes: false }); } };
     const evaluateNow = () => {
-      if (state.result) return; if (!state.obsRoot || !state.obsRoot.isConnected) attachObs(); const p = sample(); state.lastProbe = p; const now = Date.now();
+      if (state.result) return; if (!state.obsRoot || !state.obsRoot.isConnected) attachObs();
+      if (tMode === "deep_research" && window.__agyDom && typeof window.__agyDom.confirmResearchPlan === "function") {
+        const dr = window.__agyDom.confirmResearchPlan();
+        if (dr && dr.clicked) { state.lastChangedAt = Date.now(); return; }
+      }
+      const p = sample(); state.lastProbe = p; const now = Date.now();
       if (p.err) { finish({ status: "upstream_error", probe: p }); return; } if (p.sig !== state.lastSig) { state.lastSig = p.sig; state.lastChangedAt = now; }
       const quietMs = now - state.lastChangedAt, snap = tracker.update({ count: p.count, stopActive: p.stopActive, hasSpinner: p.hasSpinner, imgCnt: p.imgCnt, svgCnt: p.svgCnt, len: p.len, sig: p.sig, unclosedFence: p.unclosedFence, now, requireImg: tMode === "create_image" });
       state.lastLen = tracker.maxLen; state.lastImgCnt = tracker.maxImgCnt; state.lastGrowthAt = tracker.lastGrowthAt; state.graceEntered = tracker.graceEntered; state.graceStopGoneAt = tracker.graceStopGoneAt;
@@ -4353,10 +4453,10 @@ async function waitResponseEventDriven(page, initialCount, tid, deadline, firstT
 }
 """
 
-def _build_ego_browser_relay_script(*, task_id: str, task_text: str, attachments: Sequence[str], assets_out_dir: str, gemini_url: str, candidates: List[str], thinking: str, timeout: int, tool_mode: str = "", upload_timeout: float = 30.0, debug_upload: bool = False, upload_stall_fast_fail_s: Optional[float] = None) -> str:
+def _build_ego_browser_relay_script(*, task_id: str, task_text: str, attachments: Sequence[str], assets_out_dir: str, gemini_url: str, candidates: List[str], thinking: str, timeout: int, tool_mode: str = "", skill_name: str = "", upload_timeout: float = 30.0, debug_upload: bool = False, upload_stall_fast_fail_s: Optional[float] = None) -> str:
     cfg_defs = "\n".join([
         'const fs = await import("node:fs"); const path = await import("node:path"); const RESULT_PREFIX = "AGY_RELAY_RESULT_JSON:";',
-        f"const GEMINI_URL = {json.dumps(gemini_url)}, TASK_ID = {json.dumps(task_id)}, TASK_TEXT = {json.dumps(task_text)}, ATTACHMENTS = {json.dumps(list(attachments))}, ASSETS_OUT_DIR = {json.dumps(assets_out_dir)}, CANDIDATES = {json.dumps(candidates)}, THINKING = {json.dumps(thinking)}, TOOL_MODE = {json.dumps(tool_mode or '')};",
+        f"const GEMINI_URL = {json.dumps(gemini_url)}, TASK_ID = {json.dumps(task_id)}, TASK_TEXT = {json.dumps(task_text)}, ATTACHMENTS = {json.dumps(list(attachments))}, ASSETS_OUT_DIR = {json.dumps(assets_out_dir)}, CANDIDATES = {json.dumps(candidates)}, THINKING = {json.dumps(thinking)}, TOOL_MODE = {json.dumps(tool_mode or '')}, SKILL_NAME = {json.dumps(skill_name or '')};",
         f"const TIMEOUT_S = {int(max(15, int(timeout)))}, UPLOAD_TIMEOUT_S = {float(max(5.0, float(upload_timeout)))}, UPLOAD_STALL_FAST_FAIL_S = {float(resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s))}, DEBUG_UPLOAD = {'true' if debug_upload else 'false'};",
         _build_ego_shared_js_defs(),
     ])
@@ -4385,7 +4485,7 @@ try {
       const tModelStart = Date.now(), { pickedIdx, pickedName, skipped, pickerItemsSeen, modelSelectAttempts } = await selectModel(page, CANDIDATES.slice(idx), THINKING, cachedState), tModelEnd = Date.now();
       cachedState = { model: pickedName, thinking: THINKING }; const actualIdx = idx + pickedIdx, fallbackUsed = actualIdx > 0 || pickedName.toLowerCase() !== CANDIDATES[0].toLowerCase();
       if (TOOL_MODE) await enableToolMode(page, TOOL_MODE); const tUploadStart = Date.now(); if (ATTACHMENTS.length) await uploadAttachments(page, ATTACHMENTS, UPLOAD_TIMEOUT_S, DEBUG_UPLOAD, UPLOAD_STALL_FAST_FAIL_S, "ego_", "mount");
-      const tUploadEnd = Date.now(), initialCount = await insertAndSend(page, TASK_TEXT); await page.evaluate(({ minIdx, tid }) => ({ minIdx, tid }), { minIdx: initialCount, tid: TASK_ID }).catch(() => {});
+      const tUploadEnd = Date.now(), initialCount = await insertAndSend(page, TASK_TEXT, SKILL_NAME); await page.evaluate(({ minIdx, tid }) => ({ minIdx, tid }), { minIdx: initialCount, tid: TASK_ID }).catch(() => {});
       const tSendEnd = Date.now(), attemptStart = Date.now(), deadline = attemptStart + TIMEOUT_S * 1000, hasFallback = actualIdx + 1 < CANDIDATES.length, firstTokenLimitMs = (/xhigh/i.test(THINKING || "") || /neon/i.test(pickedName || CANDIDATES[0] || "")) ? Math.max(150000, Math.floor(TIMEOUT_S * 600)) : Math.min(60000, Math.floor(TIMEOUT_S * 450));
       const waitOut = await waitResponseEventDriven(page, initialCount, TASK_ID, deadline, attemptStart + firstTokenLimitMs, hasFallback, TOOL_MODE, TIMEOUT_S, true), tLlmEnd = Date.now();
       if (waitOut.status === "upstream_error" || waitOut.status === "first_token_stall") {
@@ -4397,7 +4497,7 @@ try {
         const errPrefix = waitOut.status === "mid_stream_timeout" ? `Timed out mid-stream while Gemini was still generating (${TASK_ID}). ` : (partialMd ? `Timed out before Gemini response settled (${TASK_ID}). ` : `Timed out waiting for Gemini response via ego-browser (${TASK_ID}). `);
         emit({ ok: false, auth_error: false, timeout_error: true, partial_md: partialMd, partial_chars: partialMd.length, chat_url: chatUrl, error: `${errPrefix}Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=${chatUrl || "<unavailable>"}. If Web Gemini finished in Chrome, recover without rerunning via \`agy-bridge pull-doc --task-id ${TASK_ID} --latest --collect\` or Copy + \`agy-bridge submit --task-id ${TASK_ID} --clipboard && agy-bridge collect --task-id ${TASK_ID}\`.` }); finalResult = null; break;
       }
-      const extractMinIdx = (waitOut.probe && typeof waitOut.probe.activeIdx === "number" && waitOut.probe.activeIdx >= 0) ? waitOut.probe.activeIdx : initialCount, tExtractStart = Date.now(), resultMd = await page.evaluate(({ fnSrc, selectors, minIdx }) => (eval("(" + fnSrc + ")")({ selectors, minIndex: minIdx }) || "").trim(), { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: extractMinIdx }), savedAssets = await saveGeneratedAssets(page, extractMinIdx, ASSETS_OUT_DIR), tExtractEnd = Date.now();
+      const extractMinIdx = (waitOut.probe && typeof waitOut.probe.activeIdx === "number" && waitOut.probe.activeIdx >= 0) ? waitOut.probe.activeIdx : initialCount, tExtractStart = Date.now(), rawResultMd = await page.evaluate(({ fnSrc, selectors, minIdx }) => (eval("(" + fnSrc + ")")({ selectors, minIndex: minIdx }) || "").trim(), { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx: extractMinIdx }), resultMd = await appendCitedSourcesIfNeeded(page, rawResultMd, extractMinIdx, TOOL_MODE), imgAssets = await saveGeneratedAssets(page, extractMinIdx, ASSETS_OUT_DIR), canvasAssets = await saveCanvasArtifactIfNeeded(page, ASSETS_OUT_DIR, TOOL_MODE), savedAssets = imgAssets.concat(canvasAssets), tExtractEnd = Date.now();
       if (!resultMd && !savedAssets.length) { let chatUrl = ""; try { chatUrl = await Promise.resolve(page.url()).catch(() => ""); } catch (_e) {} emit({ ok: false, auth_error: false, timeout_error: true, partial_md: "", partial_chars: 0, chat_url: chatUrl, error: `Timed out waiting for Gemini response via ego-browser (${TASK_ID}). Retry with --timeout __RETRY_TIMEOUT_S__; chat_url=${chatUrl || "<unavailable>"}. Recover via \`agy-bridge pull-doc --task-id ${TASK_ID} --latest --collect\` or \`agy-bridge submit --task-id ${TASK_ID} --clipboard && agy-bridge collect --task-id ${TASK_ID}\`.` }); finalResult = null; break; }
       if (!savedAssets.length && isSoftErrResult(resultMd, TASK_TEXT)) { lastErr = "Upstream Gemini error on model " + pickedName; idx = actualIdx + 1; continue; }
       finalResult = { ok: true, result_md: resultMd || ("# Result: " + TASK_ID + "\n\nGenerated " + savedAssets.length + " visual asset(s).\n"), selected_model: pickedName, fallback_used: fallbackUsed, model_skipped: Boolean(skipped), wait_reason: String(waitOut.reason || ""), recovered_on_quiescence: Boolean(waitOut.quiescenceRecovered), possible_truncation: Boolean(waitOut.possibleTruncation), stall_recovered: Number(waitOut.stallRecovered || 0), latency_s: Math.round(((Date.now() - started) / 1000) * 1000) / 1000, timing_ms: { task_open_ms: tOpenEnd - started, goto_ms: tGotoEnd - tGotoStart, ready_ms: tReadyEnd - tGotoEnd, model_ms: tModelEnd - tModelStart, upload_ms: tUploadEnd - tUploadStart, send_ms: tSendEnd - tUploadEnd, llm_and_wait_ms: tLlmEnd - attemptStart, extract_ms: tExtractEnd - tExtractStart, total_ms: tExtractEnd - started }, saved_assets: savedAssets, chat_url: await page.url(), surface_guard: page.__agyLastSurfaceGuard || null };
@@ -4410,14 +4510,14 @@ finally { if (task) { try { await task.finish({ keep: [] }); } catch (_e) {} } }
 """.replace("__RETRY_TIMEOUT_S__", str(suggested_retry_timeout(timeout)))
     return cfg_defs + runner
 
-def relay_via_ego_browser(task_id: str, task_text: str, *, snapshot_path: Optional[Path] = None, extra_attachments: Sequence[Path] = (), assets_out_dir: Optional[Path] = None, gemini_url: str = DEFAULT_GEMINI_URL, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 240, tool_mode: str = "", upload_timeout: float = 30.0, debug_upload: bool = False, upload_stall_fast_fail_s: Optional[float] = None, bridge_root: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+def relay_via_ego_browser(task_id: str, task_text: str, *, snapshot_path: Optional[Path] = None, extra_attachments: Sequence[Path] = (), assets_out_dir: Optional[Path] = None, gemini_url: str = DEFAULT_GEMINI_URL, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 240, tool_mode: str = "", skill_name: str = "", upload_timeout: float = 30.0, debug_upload: bool = False, upload_stall_fast_fail_s: Optional[float] = None, bridge_root: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
     _preflight_web_circuit_and_proxy(bridge_root=bridge_root)
     if (ego_bin := _resolve_ego_browser_bin()) is None:
         raise WebRelayError("ego-browser binary is not installed or executable; check PATH or AGY_BRIDGE_EGO_BROWSER")
     target_url = (gemini_url or "").strip() or DEFAULT_GEMINI_URL
     with _stage_relay_attachments("agy_ego_upload_", snapshot_path, extra_attachments) as (specs, attach_chars):
         candidates = _build_harness_model_candidates(model)
-        sc_kw = {"task_id": task_id, "task_text": task_text, "attachments": [str(s["upload_path"]) for s in specs], "assets_out_dir": str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None else "", "gemini_url": target_url, "candidates": candidates, "thinking": thinking, "timeout": timeout, "tool_mode": tool_mode, "upload_timeout": upload_timeout, "debug_upload": debug_upload, **({"upload_stall_fast_fail_s": upload_stall_fast_fail_s} if upload_stall_fast_fail_s is not None else {})}
+        sc_kw = {"task_id": task_id, "task_text": task_text, "attachments": [str(s["upload_path"]) for s in specs], "assets_out_dir": str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None else "", "gemini_url": target_url, "candidates": candidates, "thinking": thinking, "timeout": timeout, "tool_mode": tool_mode, "skill_name": skill_name, "upload_timeout": upload_timeout, "debug_upload": debug_upload, **({"upload_stall_fast_fail_s": upload_stall_fast_fail_s} if upload_stall_fast_fail_s is not None else {})}
         sub_to = max(90, int(timeout) * max(2, len(candidates)) + int(_eff_grace_cap(timeout)) + 60)
         ego_env, _ = network_profile.build_worker_subprocess_env(route="gemini")
         out, parsed = _run_subprocess_relay("ego-browser", [str(ego_bin), "nodejs"], lambda: _build_ego_browser_relay_script(**sc_kw), sub_to, ego_env, task_id, task_text, attach_chars, model, target_url, timeout, scan_stderr=True, bridge_root=bridge_root)
