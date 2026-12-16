@@ -156,7 +156,7 @@ func relay(ctx context.Context, o runOptions) (any, error) {
 			"cdp_url":  safeEndpoint(o.Endpoint), "timeout": o.Timeout}
 		if o.LocalLLM || o.DaemonSocket != "" || o.Priority != "" || o.Cache {
 			row["local_llm"], row["local_url"] = o.LocalLLM, safeEndpoint(o.LocalURL)
-			row["daemon_socket"], row["priority"], row["cache"] = o.DaemonSocket, o.Priority, o.Cache
+			row["daemon_socket"], row["priority"], row["cache"] = secret.ReplaceAllString(o.DaemonSocket, "[REDACTED]"), o.Priority, o.Cache
 		}
 		b, _ := json.Marshal(row)
 		sum := sha256.Sum256(b)
