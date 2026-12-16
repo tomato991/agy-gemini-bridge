@@ -193,3 +193,21 @@ Live post-PR #77 verification confirming true 2-tab warm-pool overlap (`relay_po
 | **Chat-Surface Guard Overhead (macOS)** | `p50 4.0ms` / `p95 9.0ms`, **`0` breaches** | `136` real `ego-browser-warm` preflights logged to `05_SCHEDULED/surface_events.jsonl` (`A1: 30/30`, `A4: 20/20`, `50/100 PROVISIONAL`). |
 | **Chat-Surface Guard Overhead (Linux)** | `p50 6.06ms` / `p95 21.0ms`, **`0` breaches** | `51` real `browser-harness` preflights on Ubuntu 20.04 / Python 3.8.10 (`A1: 30/30`, `A4: 20/20`, `50/100 PROVISIONAL`). |
 | **Offline Regression Suite** | **`1,070`** offline tests collected | 4/4 CI matrix green (`macos-latest` Py3.12, `ubuntu-latest` Py3.11/3.12, `windows-latest` Py3.11) + Ubuntu 20.04 Python 3.8.10 verified. |
+
+---
+
+### 7. Single-Account Multi-Tab Concurrency Ceiling Benchmark (`2026-12-16`)
+
+Isolated real-machine step-load benchmark on macOS (`M5 Max 128 GB`, `ego lite` persistent warm tab pool on an isolated socket/task space, `4 Hydrogen / High`, deterministic per-tab verification tokens to detect cross-tab bleed) executed while the live 2-tab production daemon continued serving concurrently on the same single Google account:
+
+| Pool Size | Wave 1 (Cold-to-Warm) | Wave 2 (Warm `spa_reset` Reuse) | Warm Reuse Wall Time | Concurrency Speedup | Browser RSS Delta | Verdict |
+| :--- | :--- | :--- | ---: | ---: | ---: | :--- |
+| **`2` tabs** | `1/2` (`133.0s`, 1 cold timeout during live production load) | — | — | `1.87x` | `+0.73 GB` | Default baseline |
+| **`4` tabs** | **`4/4`** (`119.38s`, `0` cross-tab bleed) | **`4/4`** (`0` cross-tab bleed) | **`11.22s`** | **`4.00x`** (`~2.8s/task`) | `+2.08 GB` | **Sweet spot (recommended for heavy hosts)** |
+| **`6` tabs** | **`6/6`** (`85.61s`, `0` cross-tab bleed) | **`6/6`** (`0` cross-tab bleed) | **`26.88s`** | **`6.00x`** (`~4.5s/task`) | `+2.52 GB` | **Measured lossless ceiling (single account)** |
+| **`8` tabs** | **`7/8`** (`90.83s`, `0` cross-tab bleed) | — | — | `7.30x` | `+3.37 GB` | **Cold-nav knee (`1` tab `page.goto` 45s commit timeout; `0` HTTP 429)** |
+
+Key engineering findings:
+- **Lossless single-account ceiling = `6` parallel warm tabs** (with `2` production tabs running concurrently on the same account, i.e., `8` active tabs total and **`0` HTTP 429 / auth rate-limit events**).
+- **Warm `spa_reset` reuse cuts 4-way wall latency by `10.6x`** (`119.38s` cold tab creation vs **`11.22s`** warm reuse across `p1..p4`, `4.00x` linear scaling with `100%` per-tab token fidelity).
+- **Knee at `8` simultaneous cold navigations**: `1/8` failed with Playwright `page.goto` 45s navigation commit timeout due to local browser/proxy cold-load congestion rather than upstream Gemini rate limiting.
