@@ -122,9 +122,9 @@ func response(id json.RawMessage, result any, code int, message string) []byte {
 func native(ctx context.Context, req request, run func(context.Context, json.RawMessage) (any, error)) []byte {
 	if req.Method == "tools/list" {
 		tools := []map[string]any{}
-		for _, name := range []string{"bridge_autopilot", "bridge_run", "bridge_jobs", "bridge_usage"} {
+		for _, name := range []string{"autopilot", "run", "jobs", "usage"} {
 			p := map[string]any{}
-			if name == "bridge_run" {
+			if name == "run" {
 				p = map[string]any{"prompt": map[string]string{"type": "string"}, "preview": map[string]string{"type": "boolean"}}
 			}
 			tools = append(tools, map[string]any{"name": name, "inputSchema": map[string]any{"type": "object", "properties": p}})
@@ -141,7 +141,7 @@ func native(ctx context.Context, req request, run func(context.Context, json.Raw
 	if json.Unmarshal(req.Params, &p) != nil || p.Name == "" {
 		return response(req.ID, nil, -32602, "Invalid tool call")
 	}
-	if p.Name != "bridge_run" || run == nil {
+	if (p.Name != "run" && p.Name != "bridge_run") || run == nil {
 		return response(req.ID, nil, -32000, "Tool requires a configured worker")
 	}
 	result, err := run(ctx, p.Args)
@@ -192,7 +192,7 @@ func serve(in io.Reader, out io.Writer, resolve func() (worker, error),
 				p.Version = "2024-11-05"
 			}
 			reply = response(req.ID, map[string]any{"protocolVersion": p.Version, "capabilities": map[string]any{"tools": map[string]any{}},
-				"serverInfo": map[string]string{"name": "agy-gemini-bridge", "version": "4.0.0-alpha1"}}, 0, "")
+				"serverInfo": map[string]string{"name": "agy-gemini-bridge", "version": "4.0.0-alpha2"}}, 0, "")
 		case req.Method == "ping" && len(req.ID) != 0:
 			reply = response(req.ID, map[string]any{}, 0, "")
 		case len(req.ID) == 0:

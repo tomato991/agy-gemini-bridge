@@ -50,7 +50,7 @@ jobs:
 
       - name: Installer Shell Syntax Check (POSIX)
         if: runner.os != 'Windows'
-        run: bash -n install.sh
+        run: bash -n install.sh && bash -n install-go.sh
 
       - name: Run Full Offline Suite (Ubuntu)
         if: matrix.suite == 'full'
@@ -81,13 +81,13 @@ jobs:
           AGY_BRIDGE_SKIP_SERVICE_ACTIVATE: "1"
         run: pytest -q test_v300_cli_docs.py tests/test_wave10_cpt_metrics.py tests/test_wave11_opencode_plugin.py tests/test_wave12_oneclick_deploy.py tests/test_wave13_opencode_and_pi_plugins.py tests/test_wave13_ultra_hosts_wiring.py tests/test_wave13_telemetry_closure.py
 
-  go-phase1:
-    name: Go Phase 1 (${{ matrix.os }})
+  go-v4:
+    name: Go v4.0 Matrix (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -97,9 +97,20 @@ jobs:
           go-version: "1.24"
           cache: false
 
+      - name: Set up Python 3.12 (Contract Parity)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pytest
+
       - name: Go vet, race tests & static build
         working-directory: go
         run: |
           go vet ./...
           go test -race -cover ./...
           go build -ldflags="-s -w" ./cmd/agy-bridge
+
+      - name: Cross-Language Go <-> Python Contract Parity Tests
+        run: pytest -q tests/test_v400_go_contract_parity.py

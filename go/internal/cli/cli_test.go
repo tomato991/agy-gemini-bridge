@@ -122,7 +122,7 @@ func TestStandaloneMCPServerBridgeRunPreview(t *testing.T) {
 		t.Fatalf("mcp-server failed rc=%d err=%s", rc, errOut.String())
 	}
 	s := out.String()
-	if strings.Contains(s, "sk-secret999") || !strings.Contains(s, `"bridge_run"`) || !strings.Contains(s, `PREVIEW`) {
+	if strings.Contains(s, "sk-secret999") || !strings.Contains(s, `"name":"run"`) || !strings.Contains(s, `PREVIEW`) {
 		t.Fatalf("unexpected mcp-server output: %s", s)
 	}
 }

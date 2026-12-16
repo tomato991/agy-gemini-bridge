@@ -73,11 +73,16 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
 If you want a **single `6.8 MB` static binary** with **zero Python and zero Node.js runtime dependencies** (ideal for solo single-conversation users saving AGY quota, or fast `<7ms` hooks and warm-pool daemon management):
 
 ```bash
+# One-line verified binary install (SHA256SUMS.txt checked) or local source build:
+curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install-go.sh | bash
+./install-go.sh --from-source
+
 # Build for your current OS/arch (requires Go 1.22+, zero external dependencies)
 cd go && go build -ldflags="-s -w" -o ~/.local/bin/agy-bridge-go ./cmd/agy-bridge
 
-# Cross-compile for Linux amd64 from macOS (7.2 MB static binary)
-cd go && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/agy-bridge-linux-amd64 ./cmd/agy-bridge
+# Cross-compile for Linux amd64 or Windows amd64 from macOS (zero external deps)
+cd go && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/agy-bridge-linux-amd64 ./cmd/agy-bridge
+cd go && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/agy-bridge-windows-amd64.exe ./cmd/agy-bridge
 
 # Verify health and run your first native Web Gemini relay
 agy-bridge-go doctor

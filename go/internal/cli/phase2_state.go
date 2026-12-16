@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -194,15 +193,11 @@ func guardMode(path, action string) (string, error) {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			return "", err
 		}
-		// Lock a stable file; do not lock the inode that is replaced.
-		fd, err := syscall.Open(path+".lock", syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW, 0600)
+		unlock, err := lockGuardFile(path)
 		if err != nil {
 			return "", err
 		}
-		defer syscall.Close(fd)
-		if err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			return "", errors.New("guard config busy")
-		}
+		defer unlock()
 	}
 	data := map[string]json.RawMessage{}
 	if info, err := os.Lstat(path); err == nil {

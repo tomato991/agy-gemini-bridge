@@ -30,7 +30,7 @@ func TestMixedFraming(t *testing.T) {
 	r := bufio.NewReader(&out)
 	b, h, err := readFrame(r)
 	if err != nil || !h || !bytes.Contains(b, []byte(`"protocolVersion":"2025-11-25"`)) ||
-		!bytes.Contains(b, []byte(`"version":"4.0.0-alpha1"`)) {
+		!bytes.Contains(b, []byte(`"version":"4.0.0-alpha2"`)) {
 		t.Fatalf("initialize: %s %v %v", b, h, err)
 	}
 	b, h, err = readFrame(r)
@@ -53,7 +53,7 @@ func TestMixedFraming(t *testing.T) {
 	for _, tool := range got.Result.Tools {
 		names = append(names, tool.Name)
 	}
-	if want := []string{"bridge_autopilot", "bridge_run", "bridge_jobs", "bridge_usage"}; !reflect.DeepEqual(names, want) {
+	if want := []string{"autopilot", "run", "jobs", "usage"}; !reflect.DeepEqual(names, want) {
 		t.Fatalf("got %v, want %v", names, want)
 	}
 	if _, _, err := readFrame(r); err != io.EOF {

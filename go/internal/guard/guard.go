@@ -154,6 +154,17 @@ func decodeArgs(v any) any {
 	return v
 }
 
+func secretCheckedTool(name string) bool {
+	if readTool(name) {
+		return true
+	}
+	switch name {
+	case "mcp_agy-gemini-bridge_bridge_run", "bridge_run", "run":
+		return true
+	}
+	return false
+}
+
 func secretRead(name string, args any) bool {
 	args = decodeArgs(args)
 	if name == "call_mcp_tool" {
@@ -165,7 +176,7 @@ func secretRead(name string, args any) bool {
 		}
 		args = decodeArgs(args)
 	}
-	return readTool(name) && sensitive(args)
+	return secretCheckedTool(name) && sensitive(args)
 }
 
 // Inspect nested path arrays and slice descriptors; never open a requested
