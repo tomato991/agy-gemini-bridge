@@ -198,7 +198,7 @@
       if (seen.length < 10) seen.push(txt.slice(0, 80));
       const firstLine = txt.split("\n")[0].trim();
       if (exactLineRe.test(firstLine)) { el.click(); return { ok: true, matched: txt }; }
-      if (!bestEl && tokenRe.test(txt)) { bestEl = el; bestTxt = txt; }
+      if (!bestEl && tokenRe.test(firstLine)) { bestEl = el; bestTxt = txt; }
     }
     if (bestEl) { bestEl.click(); return { ok: true, matched: bestTxt }; }
     return { ok: false, reason: "skill_not_found", seen };
@@ -207,8 +207,9 @@
     if (!window.__agyDrClickedBtns || !(window.__agyDrClickedBtns instanceof WeakSet)) window.__agyDrClickedBtns = new WeakSet();
     const labelRe = /^(?:start\s+research|begin\s+research|\u5f00\u59cb\u7814\u7a76)$/i;
     const cands = Array.from(document.querySelectorAll('button, [role="button"], button[data-test-id*="start-research" i], button[aria-label*="start research" i]'));
-    for (const btn of cands) {
-      if (!isVisibleElement(btn) || !isButtonEnabled(btn)) continue;
+    for (let i = cands.length - 1; i >= 0; i -= 1) {
+      const btn = cands[i];
+      if (inSidebar(btn) || !isVisibleElement(btn) || !isButtonEnabled(btn)) continue;
       const txt = (btn.innerText || btn.textContent || "").replace(/\s+/g, " ").trim();
       const aria = (btn.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
       const dtid = (btn.getAttribute("data-test-id") || "").toLowerCase();
@@ -273,6 +274,7 @@
         if (tn && isVisibleElement(tn)) { const tv = (tn.innerText || tn.textContent || "").replace(/\s+/g, " ").trim(); if (tv) { title = tv.slice(0, 140); break; } }
       }
     }
+    if (!panel) return { found: false, title: "", ext: "", language: "", content: "", bytes: 0, truncated: false };
     let content = "", lang = "";
     if (window.monaco && window.monaco.editor && typeof window.monaco.editor.getModels === "function") {
       try {
@@ -287,7 +289,6 @@
         }
       } catch (_eMon) {}
     }
-    if (!content && !panel) return { found: false, title: "", ext: "", language: "", content: "", bytes: 0, truncated: false };
     if (!content && panel) {
       const cm = panel.querySelector(".cm-content");
       const monaco = panel.querySelector(".monaco-editor .view-lines, .xap-monaco-container .view-lines");
@@ -631,7 +632,8 @@
     const activeTurn = findActiveTurn({ selectors: ["model-response", '[data-test-id="model-response"]'] }), hasTag = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== "no_baseline");
     const latest = hasTag ? nodes[activeTurn.index] : (nodes.length > minIdx ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTag ? activeTurn.index : (nodes.length - 1)) : -1, count = latest ? Math.max(nodes.length, minIdx + 1) : nodes.length;
     const _spinScope = latest || document.querySelector('chat-window, [data-test-id="chat-container"], .conversation-container, infinite-scroller, main') || document;
-    const hasSpinner = Array.from(_spinScope.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner, [data-test-id*="research-progress"], mat-progress-bar')).some((sp) => !(sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role="navigation"], [role="banner"], .sidenav-with-history-container')) && isVisibleElement(sp));
+    const _skipSpin = (sp) => Boolean(sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role="navigation"], [role="banner"], .sidenav-with-history-container'));
+    const hasSpinner = Array.from(_spinScope.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner, [data-test-id*="research-progress"], mat-progress-bar')).some((sp) => !_skipSpin(sp) && isVisibleElement(sp)) || Array.from(document.querySelectorAll('[data-test-id*="research-progress"], mat-progress-bar')).some((sp) => !_skipSpin(sp) && isVisibleElement(sp));
     let err = false, len = 0, imgCnt = 0, svgCnt = 0, sig = "", unclosedFence = false, hasHeader = false, hasActions = false, cleanText = "";
     if (latest) {
       cleanText = normalizeLines(readStrippedInnerText(latest)); if (BARE_SENTINEL_RE.test(cleanText)) cleanText = "";

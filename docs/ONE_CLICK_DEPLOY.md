@@ -65,3 +65,29 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
 
 - Removes repo-owned CLI wrappers, autostart services (`systemd` / `launchd`), and all bridge symlinks/hooks/MCP entries across all 9 hosts.
 - Strictly preserves `bridge_work/`, `telemetry/`, `guard.json`, and all unrelated Claude Code / OpenCode / Amp / Hermes / Pi / omp settings.
+
+---
+
+## 4. Zero-Dependency Go Single Binary (`v4.0` Preview — Solo & Power Users)
+
+If you want a **single `6.8 MB` static binary** with **zero Python and zero Node.js runtime dependencies** (ideal for solo single-conversation users saving AGY quota, or fast `<7ms` hooks and warm-pool daemon management):
+
+```bash
+# Build for your current OS/arch (requires Go 1.22+, zero external dependencies)
+cd go && go build -ldflags="-s -w" -o ~/.local/bin/agy-bridge-go ./cmd/agy-bridge
+
+# Cross-compile for Linux amd64 from macOS (7.2 MB static binary)
+cd go && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/agy-bridge-linux-amd64 ./cmd/agy-bridge
+
+# Verify health and run your first native Web Gemini relay
+agy-bridge-go doctor
+agy-bridge-go pools --json
+agy-bridge-go run --preview "Audit src/auth.py"
+agy-bridge-go run --native --tool-mode canvas "Build a status dashboard"
+
+# Power-user warm-pool daemon & telemetry
+agy-bridge-go daemon start --pool-size 2
+agy-bridge-go daemon status --json
+agy-bridge-go usage --days 7 --json
+agy-bridge-go autopilot status --json
+```

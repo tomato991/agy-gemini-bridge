@@ -2,6 +2,22 @@
 
 All notable changes to `agy-gemini-bridge` are documented in this file.
 
+## [Unreleased] - v3.6.0 Gemini Web Tools & v4.0-alpha2 Go Single Binary
+
+### Added
+- **Go v4.0 Single Binary (Zero Third-Party Dependencies, `go/`)**:
+  - **Phase 1 (`v4.0.0-alpha1`, PR #86)**: Zero-dep Go stdlib static binary (`6.6 MB` macOS arm64 / `7.0 MB` Linux amd64) with native RFC 6455 WebSocket CDP client (`go/internal/cdp`), embedded pure-ASCII `AGY_DOM_JS v5` (`go/internal/dom`), `<7ms` fast-exit `guard` hook (`6.56 ms` p50 vs `53.76 ms` Python = `8.2x`), `6.29 ms` `run --preview` (`22.7x`), `7.05 ms` stdio JSON-RPC 2.0 `mcp-server` (4-tool cap), `doctor`, `setup`, and Strangler-Fig Python fallback.
+  - **Phase 2 (`v4.0.0-alpha2`)**: Native Go warm-pool CDP tab daemon (`go/internal/daemon` over `0o600` AF_UNIX with P0 foreground seat reservation `POOL_RESERVED_FOR_P0`, 25-turn tab recycle watermark, and hung-renderer quarantine), multi-account waterfill lease router + 429/402 circuit breaker + bounded TTL response cache + loopback-only `oMLX :9999` / `:11435` local LLM client (`go/internal/pool`), and native `daemon`, `pools`, `usage`, `autopilot`, and `--local-llm` / `--daemon-socket` CLI commands.
+- **Tier 1 Gemini Web Native CLI Powers (`v3.6.0`, PR #85)**:
+  - Upgraded `AGY_DOM_JS` to `__v: 5` across both `gemini_dom_js.py` and `go/internal/dom/agy_dom.js`: added `enableToolMode` (`create_image`, `deep_research`, `canvas`), 2026 `@` mention skill selection (`selectSkillSlash` + `/` fallback + chip-preserving `append: true` paste), idempotent `confirmResearchPlan`, `extractCitedSources`, and `extractCanvasArtifact` (switching 2026 `inline-preview` to `Code` view, `<= 512 KiB` cap).
+  - Added `--skill` (fail-closed SHA-256 verification against `skills/web/*/manifest.json`) and `--tool-mode` (`create_image|deep_research|canvas`, `>= 600s` default timeout floor for `deep_research`) to `bridge.py` with zero new MCP tools.
+- **Illustrated Bilingual Visual Documentation (`README.md`, `README.zh-CN.md`, `docs/ONE_CLICK_DEPLOY.md`, `assets/`)**:
+  - Added `assets/v400_go_quickstart_and_benchmarks.svg` (Solo vs Heavy Power User tracks + M5 Max Go vs Python latency chart) and `assets/v360_gemini_tools_and_skills_flow.svg` (Deep Research, Canvas, Create Image, and `@Skills` fail-closed pipeline).
+
+### Fixed
+- **v3.6.0 Fail-Closed & Reused-Tab Hardening (`bridge.py`, `gemini_dom_js.py`, `relay_daemon.py`, `go/internal/dom/agy_dom.js`)**:
+  - Fixed `cmd_relay` overwriting the `deep_research` 600s timeout floor when `timeout_explicit=False`, gated cross-pool failover and explicit `--mode local-llm|http-api|cdp|bundle` against silently dropping `--skill` or `--tool-mode`, reversed `confirmResearchPlan` scan + excluded sidebar buttons for reused SPA tabs, gated `window.monaco.editor.getModels()` on a visible Canvas panel, narrowed `selectSkillSlash` fallback regex to `firstLine`, widened Deep Research spinner detection in `settleCheck`, and fixed `POOL_RESERVED_FOR_P0` when `fg_waiters > 0` in `relay_daemon.py`.
+
 ## [3.5.0] - 2026-12-15
 
 ### Added

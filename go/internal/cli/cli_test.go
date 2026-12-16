@@ -21,7 +21,7 @@ func invoke(t *testing.T, args ...string) string {
 }
 
 func TestVersion(t *testing.T) {
-	if got := invoke(t, "version"); got != "4.0.0-alpha1 (go-phase1)\n" {
+	if got := invoke(t, "version"); got != "4.0.0-alpha2 (go-phase2)\n" {
 		t.Fatalf("version text: %q", got)
 	}
 	var row map[string]string

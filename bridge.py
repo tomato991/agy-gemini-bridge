@@ -1422,9 +1422,10 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
     account_urls, has_multi = _resolve_configured_account_urls(cfg), bool(not explicit_gem_url and (cfg.get("gemini_account_urls") or cfg.get("gemini_account_indices")))
     is_heavy = wr.is_heavy_model_request(target_model, target_thinking) if hasattr(wr, "is_heavy_model_request") else ("neon" in target_model.lower())
     has_atts, casc_en = bool(snapshot_path is not None or extra_attachments), bool(cfg.get("model_cascade_enabled", True))
+    eff_cross_pool = bool(allow_cross_pool_fallback and not str(tool_mode or "").strip() and not str(skill_name or "").strip())
     if casc_en and pr and hasattr(pr, "build_model_cascade"):
-        loc_ok = _local_llm_probe_ok(str(cfg.get("local_llm_url") or llm_url or DEFAULT_LLM_URL), cfg) if (allow_cross_pool_fallback and not has_files_or_diff and bool(cfg.get("allow_local_heavy_fallback"))) else False
-        cascade = list(pr.build_model_cascade(target_model, target_thinking, task_type=task_type, has_files_or_diff=has_files_or_diff, prompt_chars=prompt_chars, local_healthy=loc_ok, api_available=(_check_http_api_pool_status(cfg)[0] if allow_cross_pool_fallback else False), cfg=cfg)) or [("web", str(target_model), str(target_thinking))]
+        loc_ok = _local_llm_probe_ok(str(cfg.get("local_llm_url") or llm_url or DEFAULT_LLM_URL), cfg) if (eff_cross_pool and not has_files_or_diff and bool(cfg.get("allow_local_heavy_fallback"))) else False
+        cascade = list(pr.build_model_cascade(target_model, target_thinking, task_type=task_type, has_files_or_diff=has_files_or_diff, prompt_chars=prompt_chars, local_healthy=loc_ok, api_available=(_check_http_api_pool_status(cfg)[0] if eff_cross_pool else False), cfg=cfg)) or [("web", str(target_model), str(target_thinking))]
     else:
         cascade = [("web", str(target_model), str(target_thinking)), *((("web", m, str(target_thinking)) for m in ("4 Hydrogen",) if m.lower() != str(target_model).strip().lower()) if casc_en else ())]
     tried_urls, dead_urls, hop_errors, cascade_hops, cascade_idx = [], [], [], 0, 0
@@ -1476,6 +1477,8 @@ def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode:
         cascade_idx, cascade_hops = cascade_idx + 1, cascade_hops + 1
         tried_urls.clear()
     def _harness_fallback(orig_exc: BaseException, hop_m: str, hop_th: str, att_u: Optional[str], a_idx: Optional[int], lsd_u: Optional[str], hop_tmo: int) -> Tuple[str, Dict[str, Any], str, str, str]:
+        if str(tool_mode or "").strip() or str(skill_name or "").strip():
+            raise orig_exc
         errs, rsn, cdp_ov = [], str(orig_exc)[:200], getattr(wr, "relay_via_cdp", None)
         eff_u, eff_m = str(cfg.get("local_llm_url") or llm_url or DEFAULT_LLM_URL), str(cfg.get("local_llm_model") or llm_model or DEFAULT_LLM_MODEL)
         fb_m = str(target_model) if (model_explicit and str(target_model).strip().lower() not in ("", "4 neon", "4 carbon", "4 hydrogen", "pro", "fast", "thinking", "flash")) else None
@@ -1712,6 +1715,8 @@ def _run_relay_pipeline(c: Dict[str, Any]) -> Dict[str, Any]:
     root, task_id, mode, wr = c["root"], c["task_id"], c["mode"], _mod("web_relay")
     if mode == "ego-browser" and (c["no_launch"] or c["reuse_existing"]):
         raise BridgeError("Argument conflict: --mode ego-browser cannot be combined with --no-launch or --reuse-existing" + (" (browser_policy='existing-only' is active)" if _effective_no_launch_from_policy() else ""))
+    if mode in ("local-llm", "http-api", "cdp", "bundle") and (str(c.get("tool_mode") or "").strip() or str(c.get("skill_name") or "").strip()):
+        raise BridgeError(f"Argument conflict: --mode {mode} cannot be combined with --skill or --tool-mode (requires Web Gemini browser channel)")
     em_auto = None if (c.get("prefer_local_llm") and not c["model_explicit"]) else (str(c["model"]) if (c["model_explicit"] or str(c["model"]).strip().lower() not in ("", "4 neon")) else None)
     eff_tt = "everyday" if (c.get("prefer_local_llm") and not c["model_explicit"] and c["task_type"] == "research") else c["task_type"]
     sel_mode, auto_r = select_auto_mode(cdp_url=c["cdp_url"], llm_url=c["llm_url"], prompt_chars=len(c["prompt_text"]), prompt_tokens=_estimate_text_tokens(c["prompt_text"]), reuse_existing=c["reuse_existing"], no_launch=c["no_launch"], has_attach=bool(c["extra_atts"] or c["has_files_or_diff"]), active_port_file=c["ap_file"], task_type=eff_tt, model=em_auto, cfg=(None if c["explicit_nl_check"] else c["cfg"]), local_llm_auto=(None if c["explicit_nl_check"] else (True if c.get("prefer_local_llm") else _effective_local_llm_auto(c["cfg"]))), tool_mode=c.get("tool_mode", ""), skill_name=c.get("skill_name", "")) if mode == "auto" else (mode, "")
@@ -1817,10 +1822,8 @@ def cmd_relay(args: argparse.Namespace) -> Dict[str, Any]:
     prompt_eff, eff_preset, eff_compact = _apply_poteto_preset_if_active(prompt_text, preset=getattr(args, "preset", None), compact=getattr(args, "compact", None), task_type=tt, cfg=cfg)
     raw_b, raw_tok = len(prompt_eff.encode("utf-8")), _estimate_text_tokens(prompt_eff)
     rcfg = {**_relay_opts(args, prefer_gem_slots=True, default_transport="compat", default_use_warm=False), "root": root, "task_id": task_id, "prompt_text": prompt_eff, "inbox_meta": inbox_meta, "extra_atts": extra_atts, "project": getattr(args, "project", None) or inbox_meta.get("repo_path"), "files": (), "snapshots_root": None, "cfg": cfg, "model": t_model, "thinking": t_think, "wait_allow": _validate_bounded_float(getattr(args, "wait_allow", DEFAULT_WAIT_ALLOW_SECONDS), "--wait-allow", MIN_WAIT_ALLOW_SECONDS, MAX_WAIT_ALLOW_SECONDS), "upload_to": _validate_bounded_float(getattr(args, "upload_timeout", DEFAULT_UPLOAD_TIMEOUT_SECONDS), "--upload-timeout", MIN_UPLOAD_TIMEOUT_SECONDS, MAX_UPLOAD_TIMEOUT_SECONDS), "inline_fallback": bool(getattr(args, "inline_small_attachment_fallback", False)), "has_files_or_diff": False, "is_synthetic": is_synth, "task_type": tt, "sync": sync}
-    if str(rcfg.get("tool_mode") or "").strip().lower() == "deep_research" and not getattr(args, "timeout_explicit", False):
-        rcfg["timeout"] = max(600, int(rcfg["timeout"]))
     if not getattr(args, "timeout_explicit", False):
-        rcfg["timeout"] = resolve_default_timeout_s(t_model, t_think, files_or_diff=bool(extra_atts), is_heavy_task=tt in ("architecture", "blind-audit"), is_exec_task=tt in ("content-draft", "design-canvas", "data-analysis"))
+        rcfg["timeout"] = resolve_default_timeout_s(t_model, t_think, files_or_diff=bool(extra_atts), is_heavy_task=tt in ("architecture", "blind-audit"), is_exec_task=tt in ("content-draft", "design-canvas", "data-analysis"), tool_mode=str(rcfg.get("tool_mode") or ""))
     res = _run_relay_pipeline(rcfg)
     if res["bundle"]:
         _record_telemetry_event(root, event_type="relay", task_id=task_id, task_type=tt, repo_name=str(inbox_meta.get("repo") or ""), channel="bundle", web_model=t_model, thinking_level=t_think, raw_input_bytes=raw_b, raw_input_tokens_est=raw_tok, condensed_result_bytes=0, condensed_result_tokens_est=0, latency_s=0.0, status="bundle", synthetic=is_synth, note=res["auto_reason"] or "explicit_bundle")
