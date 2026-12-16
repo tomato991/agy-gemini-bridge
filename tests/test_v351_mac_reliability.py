@@ -295,3 +295,227 @@ def test_mac_sidecar_transient_omlx_failure_does_not_poison_eff_cfg(
     assert gov2["local_allowed"] is True
     assert gov2["local_reason"] == "ok"
     assert gov2["local_llm_model"] == "qwen4-oQ4e-mtp"
+
+
+# ---------------------------------------------------------------------------
+# v3.5.2 Concurrency Seal (Dot Astra 6.3 + Host AGY audit)
+# ---------------------------------------------------------------------------
+
+def _race_governor(tmp_path: Path, **overrides: Any) -> Dict[str, Any]:
+    kwargs: Dict[str, Any] = dict(
+        now=1700000000.0,
+        state={},
+        chrome_probe={"reachable": False, "state": "unreachable"},
+        ego_probe={"reachable": True, "channel": "ego-browser-warm"},
+        slot_summary={"max_slots": 4, "busy_slots": 0, "free_slots": 4},
+        account_pool={"healthy_accounts": 1},
+        local_health=(False, {}),
+        active_jobs_list=[],
+        web_breaker={"open": False},
+        proxy_audit={"split_brain": False},
+    )
+    kwargs.update(overrides)
+    return swarm_sidecar.evaluate_governor(
+        tmp_path,
+        {
+            "mode": "advisory",
+            "relay_pool_size": 3,
+            "local_llm_auto": False,
+            "sidecar_max_concurrency": 2,
+            "sidecar_enabled": True,
+        },
+        **kwargs,
+    )
+
+
+def test_governor_single_seat_env_blocks_sidecar_without_live_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected_status(**kwargs: Any) -> Dict[str, Any]:
+        pytest.fail("injected browser probes must not touch daemon IPC")
+
+    monkeypatch.setenv("AGY_BRIDGE_RELAY_POOL_SIZE", "1")
+    monkeypatch.setattr(relay_daemon, "daemon_status", unexpected_status)
+    result = _race_governor(tmp_path)
+    assert result["warm_pool_seats"] == result["max_slots"] == 1
+    assert result["sidecar_cap"] == 0
+    assert result["web_allowed"] is False
+
+
+@pytest.mark.parametrize("active,tabs", [(1, {}), (0, {"p1": {"busy": True}})])
+def test_governor_live_pool_and_foreground_load_override_static_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, active: int, tabs: Dict[str, Any]
+) -> None:
+    monkeypatch.setenv("AGY_BRIDGE_RELAY_POOL_SIZE", "4")
+    result = _race_governor(
+        tmp_path,
+        daemon_status={"running": True, "pool_size": 2, "active_relays": active, "tabs": tabs},
+    )
+    assert result["warm_pool_seats"] == 2
+    assert result["free_slots"] == 1
+    assert result["sidecar_cap"] == 1
+    assert result["web_allowed"] is False
+    assert result["web_reason"] == "insufficient_free_slots:1<2"
+
+
+def test_governor_live_path_probes_once_and_tolerates_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = []
+
+    def status(*, timeout: float) -> Dict[str, Any]:
+        calls.append(timeout)
+        if len(calls) == 2:
+            raise TimeoutError
+        return {"running": True, "pool_size": 2, "active_relays": 1}
+
+    monkeypatch.setattr(swarm_sidecar.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        swarm_sidecar, "probe_chrome_devtools_fast", lambda **kw: {"reachable": False}
+    )
+    monkeypatch.setattr(
+        swarm_sidecar,
+        "_probe_ego_browser_for_sidecar",
+        lambda cfg: {"reachable": True, "channel": "ego-browser"},
+    )
+    monkeypatch.setattr(relay_daemon, "daemon_status", status)
+    monkeypatch.setenv("AGY_BRIDGE_RELAY_POOL_SIZE", "1")
+
+    first = _race_governor(tmp_path, chrome_probe=None, ego_probe=None)
+    second = _race_governor(tmp_path, chrome_probe=None, ego_probe=None)
+    assert calls == [0.15, 0.15]
+    assert (first["warm_pool_seats"], first["free_slots"]) == (2, 1)
+    assert (second["warm_pool_seats"], second["sidecar_cap"]) == (1, 0)
+    assert not first["web_allowed"] and not second["web_allowed"]
+
+
+@pytest.mark.parametrize("pool_size", [1, 2])
+def test_preferred_background_cannot_take_reserved_seat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pool_size: int
+) -> None:
+    from types import SimpleNamespace
+
+    daemon = relay_daemon.WarmPoolDaemon(
+        sock_path=tmp_path / "race.sock", pool_size=pool_size, prewarm_on_start=False
+    )
+    options = dict(model="4 Neon", thinking="XHigh", gemini_url=web_relay.DEFAULT_GEMINI_URL)
+    held = None
+    if pool_size == 2:
+        held = daemon._acquire_tab(preferred_tab="p1", task_id="held", **options)
+
+    ticks = iter((0.0, 2.0, 3.0))
+    monkeypatch.setattr(relay_daemon, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    preferred = f"p{pool_size}"
+    with pytest.raises(relay_daemon.RelayDaemonError) as err:
+        daemon._acquire_tab(
+            preferred_tab=preferred,
+            task_id="sidecar",
+            wait_timeout=1.0,
+            is_background=True,
+            **options,
+        )
+    assert err.value.error_code == "POOL_RESERVED_FOR_P0"
+    foreground = daemon._acquire_tab(preferred_tab=preferred, task_id="p0", **options)
+    assert foreground.tab_id == preferred
+    daemon._release_tab(foreground)
+    if held is not None:
+        daemon._release_tab(held)
+    assert daemon._active_relays == 0
+
+
+@pytest.mark.parametrize(("priority", "override", "expected"), [
+    ("background", None, 10.0),
+    ("background", 22, 22.0),
+    (0, None, 90.0),
+])
+def test_relay_background_default_wait_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, priority: Any, override: Any, expected: float
+) -> None:
+    daemon = relay_daemon.WarmPoolDaemon(
+        sock_path=tmp_path / "race.sock", pool_size=2, prewarm_on_start=False
+    )
+    monkeypatch.setattr(daemon, "_ensure_worker_alive", lambda: None)
+
+    class AcquiredArgs(Exception):
+        pass
+
+    def capture(**kwargs: Any) -> Any:
+        raise AcquiredArgs(kwargs)
+
+    monkeypatch.setattr(daemon, "_acquire_tab", capture)
+    params: Dict[str, Any] = {"timeout": 480, "priority": priority}
+    if override is not None:
+        params["acquire_timeout"] = override
+    with pytest.raises(AcquiredArgs) as exc:
+        daemon.handle_relay(params)
+    assert exc.value.args[0]["wait_timeout"] == expected
+
+
+@pytest.mark.parametrize("close_mode", ["hung", "resolved", "rejected", "throws"])
+def test_worker_replacement_published_before_bounded_close(tmp_path: Path, close_mode: str) -> None:
+    worker = relay_daemon._build_warm_pool_worker_script(
+        worker_sock_path=str(tmp_path / "w.sock"),
+        task_space_name="race-test",
+        pool_size=2,
+        default_gemini_url=web_relay.DEFAULT_GEMINI_URL,
+    )
+    reset = worker[
+        worker.index("async function resetTabForNewChat("):worker.index("function failTab(")
+    ]
+    harness = "const closeMode = " + json.dumps(close_mode) + "\n" + r"""
+const assert = require("node:assert/strict")
+const TAB_RECYCLE_TURNS = 25
+const TAB_RECYCLE_COOLDOWN_MS = 30000
+const fresh = {label: "fresh"}
+const tab = {tab_id: "p1", renderer_hung: true, page_label: "old"}
+const timers = new Map()
+let fireCloseStarted
+const closeStarted = new Promise((resolve) => { fireCloseStarted = resolve })
+let publishedBeforeClose = false
+let navigated = false
+let timerId = 0
+function setTimeout(callback, delay) {
+  assert.equal(delay, 2000)
+  timers.set(++timerId, callback)
+  return timerId
+}
+function clearTimeout(id) { timers.delete(id) }
+const page = {
+  close() {
+    publishedBeforeClose = pages.get("p1") === fresh && tab.page_label === "fresh"
+    fireCloseStarted()
+    if (closeMode === "throws") throw new Error("sync close error")
+    if (closeMode === "rejected") return Promise.reject(new Error("close rejected"))
+    if (closeMode === "hung") return new Promise(() => {})
+    return Promise.resolve()
+  }
+}
+const pages = new Map([["p1", page]])
+const task = {newPage: async () => fresh}
+async function gotoGemini(candidate) {
+  assert.equal(candidate, fresh)
+  navigated = true
+}
+""" + reset + r"""
+async function run() {
+  const result = resetTabForNewChat(page, tab, "https://gemini.google.com/app")
+  await closeStarted
+  assert.equal(publishedBeforeClose, true)
+  if (closeMode === "hung") {
+    assert.equal(navigated, false)
+    assert.equal(timers.size, 1)
+    timers.values().next().value()
+  }
+  assert.equal((await result).page, fresh)
+  assert.equal(navigated, true)
+  assert.equal(tab.renderer_hung, false)
+  assert.equal(timers.size, 0)
+  console.log("PASS")
+}
+run().catch((error) => { console.error(error); process.exitCode = 1 })
+"""
+    proc = subprocess.run(
+        ["node", "--unhandled-rejections=strict", "-e", harness],
+        capture_output=True, text=True, timeout=5, check=True,
+    )
+    assert proc.stdout.strip() == "PASS"

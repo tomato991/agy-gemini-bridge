@@ -239,10 +239,22 @@ async function resetTabForNewChat(page, tabState, targetUrl) {
     if (tabState.renderer_hung && task && typeof task.newPage === "function") {
       try {
         const fresh = await task.newPage();
-        try { if (page && typeof page.close === "function") await page.close(); } catch (_eClose) {}
-        pages.set(tabState.tab_id, fresh);
-        activePage = fresh;
-        if (fresh && fresh.label) tabState.page_label = String(fresh.label);
+        if (fresh) {
+          pages.set(tabState.tab_id, fresh);
+          activePage = fresh;
+          tabState.page_label = fresh.label ? String(fresh.label) : "";
+          if (page && page !== fresh && typeof page.close === "function") {
+            let closeTimer;
+            try {
+              await Promise.race([
+                Promise.resolve().then(() => page.close()),
+                new Promise((resolve) => { closeTimer = setTimeout(resolve, 2000); }),
+              ]).catch(() => {});
+            } finally {
+              clearTimeout(closeTimer);
+            }
+          }
+        }
       } catch (_eReplace) {}
     }
     await gotoGemini(activePage, targetUrl);
@@ -615,21 +627,26 @@ class WarmPoolDaemon:
             try:
                 while not self._stop_event.is_set():
                     chosen: Optional[TabSlot] = None
+                    free_slots = [s for s in self._tabs.values() if not s.busy]
+                    free_count = len(free_slots)
+                    # Reserve the only free seat, including on a one-tab pool.
+                    bg_blocked = is_background and (self._fg_waiters > 0 or free_count <= 1)
                     if preferred_tab:
-                        if (slot := self._tabs.get(preferred_tab)) is None:
+                        slot = self._tabs.get(preferred_tab)
+                        if slot is None:
                             raise RelayDaemonError(f"Unknown tab_id {preferred_tab!r}", error_code="INVALID_TAB")
-                        if not slot.busy and (not is_background or self._fg_waiters == 0):
+                        if not slot.busy and not bg_blocked:
                             chosen = slot
-                    elif free_slots := [s for s in self._tabs.values() if not s.busy]:
-                        bg_blocked = is_background and (self._fg_waiters > 0 or (self.pool_size >= 2 and len(free_slots) <= 1))
-                        if not bg_blocked:
-                            chosen = min(free_slots, key=lambda s: (0 if s.healthy else 1, 0 if s.warm else 1, 0 if s.gemini_url == gemini_url else 1, 0 if (s.active_model.lower() == want_model and (not want_think or s.active_thinking.lower() == want_think)) else 1, s.tab_id))
+                    elif free_slots and not bg_blocked:
+                        chosen = min(free_slots, key=lambda s: (0 if s.healthy else 1, 0 if s.warm else 1, 0 if s.gemini_url == gemini_url else 1, 0 if (s.active_model.lower() == want_model and (not want_think or s.active_thinking.lower() == want_think)) else 1, s.tab_id))
                     if chosen is not None:
-                        chosen.busy, chosen.active_task_id = True, task_id
+                        chosen.busy = True
+                        chosen.active_task_id = task_id
                         self._active_relays += 1
                         return chosen
-                    if (remaining := deadline - time.monotonic()) <= 0:
-                        if is_background and self.pool_size >= 2 and any(not s.busy for s in self._tabs.values()):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if is_background and free_count == 1:
                             raise RelayDaemonError(f"Remaining warm pool tab reserved for P0 foreground traffic (pool_size={self.pool_size})", error_code="POOL_RESERVED_FOR_P0")
                         raise RelayDaemonError(f"All {self.pool_size} warm pool tab(s) are busy; timed out waiting for a free tab", error_code="POOL_BUSY")
                     self._cond.wait(timeout=min(0.5, remaining))
@@ -667,7 +684,10 @@ class WarmPoolDaemon:
         preferred_tab, timeout_s, candidates = str(params.get("tab_id") or "").strip() or None, max(15, int(params.get("timeout") or 240)), web_relay._build_harness_model_candidates(model)
         default_wait = min(90.0, max(60.0, float(timeout_s) * 0.25))
         is_bg = _is_background_relay_request(params)
-        slot = self._acquire_tab(preferred_tab=preferred_tab, model=model, thinking=thinking, gemini_url=gemini_url, task_id=task_id, wait_timeout=max(5.0, float(params.get("acquire_timeout") or default_wait)), **({"is_background": True} if is_bg else {}))
+        requested_wait = params.get("acquire_timeout")
+        if requested_wait is None:
+            requested_wait = min(default_wait, 10.0) if is_bg else default_wait
+        slot = self._acquire_tab(preferred_tab=preferred_tab, model=model, thinking=thinking, gemini_url=gemini_url, task_id=task_id, wait_timeout=max(5.0, float(requested_wait)), **({"is_background": True} if is_bg else {}))
         worker_tab_state: Optional[Dict[str, Any]] = None
         try:
             self._touch_activity()
