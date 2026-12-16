@@ -264,7 +264,7 @@ func TestSafeSocketPath(t *testing.T) {
 			t.Fatal(fmt.Sprintf("%q, %q, %q", a, b, c))
 		}
 	}
-	if actual := SafeSocketPath("/tmp", "../daemon.sock"); actual != "/tmp/daemon.sock" {
-		t.Fatal(actual)
+	if actual, want := SafeSocketPath("/tmp", "../daemon.sock"), filepath.Join("/tmp", "daemon.sock"); actual != want {
+		t.Fatalf("got %q want %q", actual, want)
 	}
 }
