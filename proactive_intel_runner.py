@@ -118,10 +118,13 @@ def ingest_dropzone(
             items.append({"file": entry.name, "action": "would_ingest", "bytes": st.st_size})
             continue
 
-        raw_bytes = entry.read_bytes()
-        raw_text = raw_bytes.decode("utf-8", errors="replace")
+        try:
+            raw_text = intel_bus._read_regular_file_nofollow(entry)
+        except (OSError, ValueError):
+            skipped += 1
+            continue
         scan = intel_bus.scan_and_sanitize_intel(raw_text)
-        content_hash = _sha256_bytes(scan.get("sanitized", "").encode("utf-8")) if scan.get("ok") else _sha256_bytes(raw_bytes)
+        content_hash = _sha256_bytes((scan.get("sanitized") or raw_text).encode("utf-8"))
         if content_hash in seen:
             moved = _safe_move(entry, dz / "processed")
             skipped += 1
@@ -191,7 +194,7 @@ def ingest_from_doc(
     )
     content = str(pulled.get("content") or "")
     scan = intel_bus.scan_and_sanitize_intel(content)
-    content_hash = _sha256_bytes(scan.get("sanitized", "").encode("utf-8")) if scan.get("ok") else _sha256_bytes(content.encode("utf-8"))
+    content_hash = _sha256_bytes((scan.get("sanitized") or content).encode("utf-8"))
     if content_hash in _existing_hashes(bridge_root):
         return {"ok": True, "action": "duplicate_skipped", "source_doc": str(pulled.get("source_doc") or "")}
     res = intel_bus.sync_intel_content(
@@ -240,13 +243,20 @@ def run_overnight_radar(
         return {"ok": True, "action": "would_run_radar", "skill": skill, "tool_mode": tool_mode, "timeout_s": timeout_s}
 
     started = time.time()
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=max(90, int(timeout_s) + 60),
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=max(90, int(timeout_s) + 60),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "action": "radar_timeout",
+            "elapsed_s": round(time.time() - started, 2),
+        }
     elapsed_s = round(time.time() - started, 2)
     raw_out = (proc.stdout or "").strip()
     if proc.returncode != 0 or not raw_out:
@@ -262,6 +272,14 @@ def run_overnight_radar(
     with contextlib.suppress(ValueError):
         parsed = json.loads(raw_out)
         if isinstance(parsed, dict):
+            st = str(parsed.get("status") or "").strip().upper()
+            if parsed.get("ok") is False or st in ("ERROR", "FAILED", "TIMEOUT", "FAILED_TIMEOUT"):
+                return {
+                    "ok": False,
+                    "action": "radar_failed",
+                    "elapsed_s": elapsed_s,
+                    "error": str(parsed.get("error") or parsed.get("error_code") or st)[:400],
+                }
             cand = parsed.get("reply") or parsed.get("content") or parsed.get("output") or ""
             if isinstance(cand, str) and cand.strip():
                 reply_text = cand.strip()
