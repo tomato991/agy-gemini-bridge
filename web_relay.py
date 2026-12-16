@@ -4017,6 +4017,8 @@ def _record_surface_guard_from_payload(parsed: Any, *, channel: str, bridge_root
             },
             recovered=bool(sg.get("recovered", False)),
             guard_overhead_ms=sg.get("guard_overhead_ms"),
+            dom_ready_ms=sg.get("dom_ready_ms"),
+            renderer_stalled=bool(sg.get("renderer_stalled", False)),
             channel=str(channel or "web"),
             silent_fallback=bool(sg.get("silent_fallback", False)),
             duplicate_send=bool(sg.get("duplicate_send", False)),
@@ -4234,14 +4236,18 @@ async function uploadAttachments(page, filePaths, uploadTimeoutS = 30, debugUplo
   } finally { await page.evaluate(() => { try { const h = document.getElementById("__agy_detached_upload_host"); if (h) h.remove(); delete window.__agyCapturedFileInput; } catch (_e) {} }).catch(() => {}); }
 }
 async function ensureChatSurfaceGuard(page) {
+  const tDom0 = Date.now();
+  const hadDom = await page.evaluate(() => Boolean(window.__agyDom && window.__agyDom.__v === 4)).catch(() => false);
+  const domOk = hadDom ? true : await ensureAgyDom(page);
+  const domReadyMs = Math.max(0, Date.now() - tDom0);
+  const rendererStalled = Boolean(!domOk || domReadyMs >= 5000);
   const t0 = Date.now();
-  await ensureAgyDom(page);
   const probe = () => page.evaluate(() => (window.__agyDom && window.__agyDom.probeSurfaceGuard) ? window.__agyDom.probeSurfaceGuard() : null).catch(() => null);
   let st = await probe();
-  if (!st || typeof st !== "object") return { requested_surface: "chat", initial_surface: "unknown", active_surface: "unknown", ok: true, action: "proceed", error_code: "", recovered: false, guard_overhead_ms: Math.max(0, Date.now() - t0) };
+  if (!st || typeof st !== "object") return { requested_surface: "chat", initial_surface: "unknown", active_surface: "unknown", ok: true, action: "proceed", error_code: "", recovered: false, guard_overhead_ms: Math.max(0, Date.now() - t0), dom_ready_ms: domReadyMs, dom_reinjected: !hadDom, renderer_stalled: rendererStalled };
   const initS = String(st.active_surface || "unknown").toLowerCase();
   let recovered = false;
-  const mkSg = (ok, action, code, activeS) => ({ requested_surface: "chat", initial_surface: initS, active_surface: String(activeS || "unknown").toLowerCase(), ok: Boolean(ok), action: String(action || "proceed"), error_code: String(code || ""), recovered: Boolean(recovered), guard_overhead_ms: Math.max(0, Date.now() - t0) });
+  const mkSg = (ok, action, code, activeS) => ({ requested_surface: "chat", initial_surface: initS, active_surface: String(activeS || "unknown").toLowerCase(), ok: Boolean(ok), action: String(action || "proceed"), error_code: String(code || ""), recovered: Boolean(recovered), guard_overhead_ms: Math.max(0, Date.now() - t0), dom_ready_ms: domReadyMs, dom_reinjected: !hadDom, renderer_stalled: rendererStalled });
   const failSg = (prefix, msg, code, activeS) => { const e = new Error(prefix + msg); e.surfaceGuard = mkSg(false, "abort", code, activeS); throw e; };
   if (st.auth_error) failSg("AUTH_ERROR:", st.auth_error, "AUTH_OR_CHECKPOINT_REQUIRED", st.active_surface);
   if (st.human_checkpoint) failSg("CHECKPOINT_REQUIRED:", "Blocked before submit due to human approval or checkout dialog.", "AUTH_OR_CHECKPOINT_REQUIRED", st.active_surface);

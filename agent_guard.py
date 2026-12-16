@@ -1606,6 +1606,8 @@ def record_surface_guard_event(
     verdict: Optional[Dict[str, Any]] = None,
     recovered: bool = False,
     guard_overhead_ms: Optional[float] = None,
+    dom_ready_ms: Optional[float] = None,
+    renderer_stalled: bool = False,
     channel: str = "web",
     silent_fallback: bool = False,
     duplicate_send: bool = False,
@@ -1621,6 +1623,11 @@ def record_surface_guard_event(
         cand = float(guard_overhead_ms)
         if math.isfinite(cand) and cand >= 0.0:
             ov_val = round(cand, 2)
+    dom_val: Optional[float] = None
+    if dom_ready_ms is not None and not isinstance(dom_ready_ms, bool):
+        cand_dom = float(dom_ready_ms)
+        if math.isfinite(cand_dom) and cand_dom >= 0.0:
+            dom_val = round(cand_dom, 2)
     event: Dict[str, Any] = {
         "ts": str(timestamp or _utc_now_iso()),
         "requested_surface": str(requested_surface or DEFAULT_SURFACE).strip().lower(),
@@ -1636,6 +1643,10 @@ def record_surface_guard_event(
         "duplicate_send": bool(duplicate_send),
         "unauthorized_write": bool(unauthorized_write),
     }
+    if dom_val is not None:
+        event["dom_ready_ms"] = dom_val
+    if renderer_stalled:
+        event["renderer_stalled"] = True
     if bridge_root is None and os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("AGY_BRIDGE_ROOT", "").strip():
         return event
     line = json.dumps(event, ensure_ascii=True, separators=(",", ":")) + "\n"

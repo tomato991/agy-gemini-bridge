@@ -345,7 +345,7 @@ def detect_host_capability_profile(platform_name=None, *, cfg=None, env=None, po
                     models = models_probe(OMLX_CHAT_URL)
                 else:
                     ok, info = probe_local_llm_cached(
-                        OMLX_CHAT_URL, allow_live_probe=allow_live_probe, probe_timeout_s=0.2,
+                        OMLX_CHAT_URL, allow_live_probe=allow_live_probe, probe_timeout_s=1.0,
                         ttl_s=c.get("local_llm_health_ttl_s") or DEFAULT_LOCAL_HEALTH_TTL_S,
                         force_probe=allow_live_probe and not write_cache, write_cache=write_cache)
                     models = info.get("models") if ok else []
@@ -381,6 +381,7 @@ def detect_host_capability_profile(platform_name=None, *, cfg=None, env=None, po
             "preferred_browser": browsers[0], "browser_order": browsers, "auto_channel": auto_channel,
             "local_llm_url": url or DEFAULT_LOCAL_LLM_URL, "local_llm_source": source,
             "local_llm_model": model or DEFAULT_LOCAL_LLM_MODEL,
+            "local_llm_api_key_env": str(c.get("local_llm_api_key_env") or "").strip(),
             "local_llm_fallback_urls": _bu()._dedup_strs(fallbacks) if isinstance(fallbacks, (list, tuple)) else []}
 
 def mark_local_llm_unhealthy(llm_url=DEFAULT_LOCAL_LLM_URL, *, reason="error", ttl_s=DEFAULT_LOCAL_HEALTH_TTL_S, cache_dir=None):
