@@ -646,7 +646,7 @@ class WarmPoolDaemon:
                         return chosen
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        if is_background and free_count == 1:
+                        if is_background and (free_count == 1 or self._fg_waiters > 0):
                             raise RelayDaemonError(f"Remaining warm pool tab reserved for P0 foreground traffic (pool_size={self.pool_size})", error_code="POOL_RESERVED_FOR_P0")
                         raise RelayDaemonError(f"All {self.pool_size} warm pool tab(s) are busy; timed out waiting for a free tab", error_code="POOL_BUSY")
                     self._cond.wait(timeout=min(0.5, remaining))

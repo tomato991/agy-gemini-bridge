@@ -450,3 +450,83 @@ def test_fast_run_threads_skill_and_archives_canvas_artifact(tmp_path: Path, mon
     assert saved[0].endswith("/assets/canvas_artifact.html")
     assert Path(saved[0]).is_file()
     assert "<html><body>OK</body></html>" in Path(saved[0]).read_text(encoding="utf-8")
+
+
+def test_explicit_non_web_mode_rejects_skill_and_tool_mode(tmp_path: Path) -> None:
+    parser = bridge.build_parser()
+    for bad_mode in ("local-llm", "http-api", "cdp", "bundle"):
+        ns = parser.parse_args(["--bridge-root", str(tmp_path), "--no-sync", "run", "--mode", bad_mode, "--tool-mode", "canvas", "Build widget"])
+        with pytest.raises(bridge.BridgeError, match="cannot be combined with --skill or --tool-mode"):
+            bridge.cmd_run(ns)
+
+
+def test_dom_v5_regression_guards_monaco_and_reverse_confirm() -> None:
+    harness = r"""
+const domSrc = __DOM_SRC__;
+class MockEl {
+  constructor(tag, opts = {}) {
+    this.tagName = tag.toUpperCase();
+    this.nodeType = 1;
+    this.innerText = opts.text || "";
+    this.textContent = opts.text || "";
+    this.attrs = Object.assign({}, opts.attrs || {});
+    this.clicked = 0;
+    this.disabled = false;
+    this._inSidebar = Boolean(opts.inSidebar);
+  }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  getBoundingClientRect() { return { width: 120, height: 32 }; }
+  closest(sel) {
+    if (this._inSidebar && sel.includes("sidenav")) return this;
+    return null;
+  }
+  click() { this.clicked += 1; }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+}
+global.window = {
+  monaco: {
+    editor: {
+      getModels: () => [{ getValue: () => "<html>stale</html>", getLanguageId: () => "html" }],
+    },
+  },
+};
+global.location = { href: "https://gemini.google.com/app/test", pathname: "/app/test" };
+global.getComputedStyle = () => ({ display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto" });
+const oldBtn = new MockEl("button", { text: "Start research" });
+const newBtn = new MockEl("button", { text: "Start research" });
+const otherSkill = new MockEl("div", { text: "other-skill\nRuns agy-bridge-auditor internally" });
+const realSkill = new MockEl("div", { text: "agy-bridge-auditor\nAuditor skill" });
+let showSecondBtn = false;
+global.document = {
+  readyState: "complete",
+  body: new MockEl("body"),
+  querySelectorAll: (sel) => {
+    if (sel.includes("start-research")) return showSecondBtn ? [oldBtn, newBtn] : [oldBtn];
+    if (sel.includes('[role="listbox"] [role="option"]')) return [otherSkill, realSkill];
+    return [];
+  },
+  querySelector: () => null,
+};
+const api = eval("(" + domSrc + ")")(null);
+const c1 = api.confirmResearchPlan();
+showSecondBtn = true;
+const c2 = api.confirmResearchPlan();
+const canvasNoPanel = api.extractCanvasArtifact({});
+const skillPick = api.selectSkillSlash({ skillName: "agy-bridge-auditor" });
+console.log(JSON.stringify({
+  c1Clicked: c1.clicked,
+  c2Clicked: c2.clicked,
+  oldClicks: oldBtn.clicked,
+  newClicks: newBtn.clicked,
+  canvasFound: canvasNoPanel.found,
+  skillOk: skillPick.ok,
+  otherClicks: otherSkill.clicked,
+  realClicks: realSkill.clicked,
+}));
+""".replace("__DOM_SRC__", json.dumps(gemini_dom_js.AGY_DOM_JS))
+    res = _run_node(harness)
+    assert res["c1Clicked"] is True and res["oldClicks"] == 1
+    assert res["c2Clicked"] is True and res["newClicks"] == 1
+    assert res["canvasFound"] is False
+    assert res["skillOk"] is True and res["otherClicks"] == 0 and res["realClicks"] == 1
