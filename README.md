@@ -3,28 +3,37 @@
 # agy-gemini-bridge
 
 [![Release](https://img.shields.io/badge/release-v3.5.0-blue.svg)](CHANGELOG.md)
+[![Go Binary](https://img.shields.io/badge/go%20binary-v4.0--alpha2%20(0%20deps)-00ADD8.svg)](#go-single-binary-v40-preview)
 [![CI](https://github.com/tomato991/agy-gemini-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/tomato991/agy-gemini-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+ Zero Deps](https://img.shields.io/badge/python-3.8%2B%20stdlib%20only-3776AB.svg)](pyproject.toml)
-[![Tests: 1084 Offline](https://img.shields.io/badge/tests-1084%20offline-brightgreen.svg)](.github/workflows/ci.yml)
+[![Tests: 1093+ & Go Race](https://img.shields.io/badge/tests-1093%2B%20%2B%20Go%20race-brightgreen.svg)](.github/workflows/ci.yml)
 [![Agents: 9 Supported](https://img.shields.io/badge/agents-9%20supported-orange.svg)](#supported-coding-agents)
 
-**Use Web Gemini and local models from 9 coding agents without pasting whole repos or burning prompt cache -- zero API keys, zero third-party Python dependencies.**
+**Use Web Gemini (including Deep Research, Canvas, Create Image, and `@Skills`) and local models from 9 coding agents without pasting whole repos or burning prompt cache -- zero API keys, zero third-party dependencies.**
 
-`agy-gemini-bridge` keeps your main coding agent focused on writing code while moving heavy codebase exploration, diff audits, and noisy test logs out of your main context window. It works across **macOS, Linux, and Windows (WSL2)** using your existing signed-in Web Gemini browser session or an optional local OpenAI-compatible model (`oMLX :9999` on macOS or `:11435` on Linux) when you want traffic to stay 100% local.
+`agy-gemini-bridge` keeps your main coding agent focused on writing code while moving heavy codebase exploration, diff audits, Deep Research, Canvas code generation, and noisy test logs out of your main context window. It serves **both solo single-chat users** (via a **6.6 MB zero-dependency Go binary** with zero AGY quota spend) and **heavy concurrent multi-agent teams** (via a 2-tab parallel warm pool, multi-account lease router, `<2ms` Sidecar cache, and optional local OpenAI-compatible models such as `oMLX :9999` on macOS or `:11435` on Linux).
 
-- **9 coding agents, 60-second setup**: Auto-wires **OpenCode**, **Pi**, **omp**, **Amp**, **Hermes**, **OpenClaw**, **Vercel fx**, **Antigravity (AGY)**, and **Claude Code** on a pure Python 3.8+ standard-library core.
-- **2-tab parallel warm browser pool**: Keeps 2 Web Gemini tabs ready by default (`relay_pool_size=2`) so independent audits run concurrently instead of queuing behind one tab.
-- **Non-destructive log compaction and `<2ms` Sidecar cache**: Preserves native file reads intact, trims noisy shell/test logs (`>8 KiB`) in place, and serves workspace-scoped digests in under `2ms`.
-- **Explicit safety boundaries and human-approved daily relay**: Redacts secrets and host paths locally before any browser dispatch, hard-blocks uploads in `.agy-bridge-policy.toml` (`airgap = true`) repos, runs a `<7ms` Chat-surface guard, and gates external scheduled tasks behind `pack-context -> intake --from-doc -> approve --dispatch`.
+- **Two tracks, one repo**:
+  - **Solo / Casual Users**: Drop in the **6.6 MB Go single binary** (`v4.0-alpha2`, zero Python / zero Node / zero `pip`), toggle Chrome Remote Debugging once, and offload directly to your signed-in Web Gemini with **zero AGY quota spent**.
+  - **Heavy Concurrent Power Users**: Auto-wire all **9 coding agents** (**OpenCode**, **Pi**, **omp**, **Amp**, **Hermes**, **OpenClaw**, **Vercel fx**, **Antigravity (AGY)**, **Claude Code**) with a 2-tab parallel warm pool (`relay_pool_size=2..8`), P0 foreground seat reservation, multi-account circuit breaker, and `<2ms` Sidecar digest cache.
+- **Native Gemini Web Tools from CLI (`v3.6.0+`)**: Trigger `--tool-mode deep_research` (600s timeout floor + verified `## Cited Sources`), `--tool-mode canvas` (auto-exports `.html/.tsx/.py/.svg` artifacts), `--tool-mode create_image`, and SHA-256 pinned `--skill @agy-bridge-auditor` directly from terminal or agent tools.
+- **Explicit safety boundaries**: Local secret/path redaction + zero-network `run --preview`, `.agy-bridge-policy.toml` (`airgap = true`) hard-block, `<7ms` Chat-surface guard, and human-approved daily relay (`pack-context -> intake --from-doc -> approve --dispatch`).
 
-[Quick Start](#quick-start) | [How It Works](#how-it-works) | [Where It Fits](#where-it-fits) | [Supported Agents](#supported-coding-agents) | [Benchmarks](#benchmarks) | [Security](#security-and-privacy)
+[Quick Start](#quick-start) | [Go Single Binary (v4.0)](#go-single-binary-v40-preview) | [Gemini Web Tools & Skills](#gemini-web-native-tools-and-pinned-skills) | [How It Works](#how-it-works) | [Supported Agents](#supported-coding-agents) | [Benchmarks](#benchmarks) | [Security](#security-and-privacy)
 
 ---
 
 ## Quick Start
 
-**Prerequisites**: Python `3.8+` (zero `pip` or `npm` dependencies for the core), `git`, and Linux / macOS / Windows (or WSL2). Chrome `147+` is optional -- local log compaction, AST indexing, and local-model routing work immediately without a browser.
+Choose the path that fits your workflow:
+
+| Who You Are | Recommended Path | Prerequisites | Time to First Relay |
+| :--- | :--- | :--- | :--- |
+| **Multi-Agent / Team Developer** *(AGY, Claude Code, OpenCode, Pi, etc.)* | One-line `install.sh` / `install.ps1` (auto-wires all 9 hosts + Sidecar + warm pool) | Python `3.8+`, `git` *(Chrome optional)* | **60 seconds** |
+| **Solo / Single-Chat User** *(Minimal footprint, zero AGY quota spend)* | **Go Single Binary (`go/cmd/agy-bridge`)** -- standalone native CDP + MCP + Guard | Go `1.22+` to build *(or prebuilt static binary; 0 Python / 0 Node at runtime)* | **10 seconds** |
+
+### Option 1: One-Line Full Multi-Host Install (Linux / macOS / Windows)
 
 ```bash
 # Linux / macOS / WSL2 -- auto-detects installed agents and enables background Sidecar
@@ -41,13 +50,13 @@ curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/in
 irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.ps1 | iex
 ```
 
-### 1-Click AI Setup (Paste into Your Coding Agent)
+### Option 2: 1-Click AI Setup (Paste into Your Coding Agent)
 
 Copy and paste this prompt into Antigravity, Claude Code, OpenCode, Pi, or Codex. It previews changes first, pauses for your confirmation before editing any host config, and verifies health with `agy-bridge doctor` (zero browser cookie or Keychain access):
 
 ```text
 Install and verify agy-gemini-bridge (release v3.5.0) on my machine:
-1. Clone https://github.com/tomato991/agy-gemini-bridge at tag `v3.5.0` and run `agy-bridge setup --hosts auto --dry-run` (or `./install.sh --dry-run` on macOS/Linux; `.\install.ps1 -DryRun` on Windows) to preview the exact host config files it plans to touch.
+1. Clone https://github.com/tomato991/agy-gemini-bridge and run `agy-bridge setup --hosts auto --dry-run` (or `./install.sh --dry-run` on macOS/Linux; `.\install.ps1 -DryRun` on Windows) to preview the exact host config files it plans to touch.
 2. Pause and wait for my explicit confirmation before writing any config file.
 3. After I approve, apply from that same revision, run `agy-bridge doctor` (confirming the bundled stdio MCP server handshake and detected host hooks pass), and print the exact rollback command (`~/.local/share/agy-gemini-bridge/install.sh --uninstall` on macOS/Linux or `.\install.ps1 -Uninstall` on Windows).
 ```
@@ -59,15 +68,80 @@ Install and verify agy-gemini-bridge (release v3.5.0) on my machine:
    - **AGY / Claude Code / Amp / Hermes / OpenClaw / fx**: Open a fresh session -- plugins, MCP servers, hooks, and skills are already wired.
 2. **Connect Web Gemini once (optional, 3 seconds)**:
    - Open `chrome://inspect/#remote-debugging` in your signed-in Chrome and toggle it **ON** to reuse your existing login, or run `agy-bridge browser start` for an isolated `:9222` profile.
-3. **Verify health and run a real scoped audit**:
+3. **Verify health and run your first real tasks**:
    ```bash
    agy-bridge doctor                                                  # Check all 9 hosts, Chrome, local LLM, and Sidecar
    agy-bridge run "Audit auth edge cases" --project . --files src/auth.py src/jwt.py
    agy-bridge run "Review my uncommitted diff" --diff --preset wish-audit
+   agy-bridge run --tool-mode canvas "Build a single-file latency chart"
    agy-bridge usage --days 7 --show-cost                              # Inspect your own realized token savings
    ```
 
 Installed another agent later? Run `agy-bridge setup --hosts auto`. Want a clean rollback? Run `~/.local/share/agy-gemini-bridge/install.sh --uninstall` (preserves user configs, archives, and telemetry). See [docs/ONE_CLICK_DEPLOY.md](docs/ONE_CLICK_DEPLOY.md).
+
+---
+
+## Go Single Binary (v4.0 Preview)
+
+![Go Single Binary Quickstart and Benchmarks](assets/v400_go_quickstart_and_benchmarks.svg)
+
+The `go/` module (`v4.0.0-alpha2`, **zero third-party Go dependencies**, pure Go stdlib) compiles into a single **`6.6 MB`** (macOS arm64) / **`7.0 MB`** (Linux amd64) binary that runs **100% standalone without Python or Node.js** for core workflows, while falling back cleanly (Strangler-Fig pattern) to the Python suite when you invoke legacy heavy presets.
+
+### Build & Run in 10 Seconds
+
+```bash
+# Build the zero-dependency static binary
+cd go && go build -ldflags="-s -w" -o ~/.local/bin/agy-bridge-go ./cmd/agy-bridge
+
+# 1. Verify environment (Chrome CDP, embedded AGY_DOM_JS v5, local LLM)
+agy-bridge-go doctor
+agy-bridge-go pools --json
+
+# 2. Solo zero-AGY-quota Web Gemini relay (native Go RFC 6455 CDP + embedded DOM v5)
+agy-bridge-go run --preview "Audit src/auth.py"                    # 6.29 ms local secret redaction + SHA-256
+agy-bridge-go run --native "Explain the cache invalidation flow"
+agy-bridge-go run --native --tool-mode canvas "Build KPI widget"
+agy-bridge-go run --native --tool-mode deep_research "Compare Go vs Rust UDS IPC"
+
+# 3. Local-only zero-cloud relay (loopback oMLX :9999 or :11435, SSRF fail-closed)
+agy-bridge-go run --local-llm "Summarize these 40 lines of pytest failure output"
+
+# 4. Power-user persistent goroutine warm-pool daemon & fast CLI tools
+agy-bridge-go daemon start --pool-size 2                           # AF_UNIX 0o600 warm pool + P0 seat reserve
+agy-bridge-go daemon status --json
+agy-bridge-go usage --days 7 --json                                # Pure-Go JSONL telemetry aggregation
+agy-bridge-go autopilot status --json                              # Atomic guard.json control
+agy-bridge-go mcp-server                                           # 7.05 ms stdlib stdio JSON-RPC 2.0 (4 tools)
+```
+
+---
+
+## Gemini Web Native Tools and Pinned `@Skills`
+
+![Gemini Web Native CLI Powers](assets/v360_gemini_tools_and_skills_flow.svg)
+
+Drive Gemini Web's built-in interactive tools and verified read-only `@Skills` directly from the CLI or any coding agent -- with **zero extra MCP tools** (fixed 4-tool cap `<= 8`) and strict fail-closed guards (never silently downgrading `--skill` or `--tool-mode` to `local-llm`, `http-api`, or stale response cache):
+
+| Capability | CLI Flag | What It Does Automatically | Local Output |
+| :--- | :--- | :--- | :--- |
+| **Deep Research** | `--tool-mode deep_research` | Sets `>= 600s` default timeout floor, confirms the research plan once (idempotent `WeakSet`), tracks progress spinners, and extracts external links | `02_OUTBOX/<id>.result.md` with appended `## Cited Sources` |
+| **Canvas Code** | `--tool-mode canvas` | Switches 2026 inline `Preview` -> `Code` view, extracts Monaco / DOM code (`<= 512 KiB` cap), and rejects stale Monaco state when no Canvas panel is open | `03_ARCHIVE/<id>/assets/canvas_artifact.{html,tsx,py,svg}` |
+| **Create Image** | `--tool-mode create_image` | Opens Gemini Tools menu -> Create Image, waits for image render settle, and downloads generated visuals locally | `03_ARCHIVE/<id>/assets/*.{png,webp}` |
+| **Pinned `@Skills`** | `--skill agy-bridge-auditor` | Verifies SHA-256 against `skills/web/*/manifest.json`, triggers Gemini's 2026 `@` mentions panel (`/` fallback), preserves the Skill chip DOM, and appends your prompt | Fail-closed `SKILL_NOT_FOUND` if missing; verified Markdown result |
+
+```bash
+# Preview first (zero network, verifies pinned skill SHA-256 & secret redaction)
+agy-bridge run --preview --skill agy-bridge-auditor --tool-mode canvas "Audit cache layer"
+
+# Deep Research with automatic plan confirmation and verified cited URLs
+agy-bridge run --tool-mode deep_research "Benchmark SQLite WAL vs DuckDB for local agent telemetry"
+
+# Canvas artifact generation (auto-saved under 03_ARCHIVE/<task_id>/assets/)
+agy-bridge run --tool-mode canvas "Create an interactive token-budget waterfall HTML chart"
+
+# Invoke any of the 6 bundled read-only Web Skills (accepts slug, @slug, or /slug)
+agy-bridge run --skill @agy-bridge-auditor --diff "Blind audit my staged diff"
+```
 
 ---
 
@@ -80,7 +154,7 @@ Installed another agent later? Run `agy-bridge setup --hosts auto`. Want a clean
    - Noisy build/test logs (`>8 KiB`) are compacted in place to `head + failure diagnostics + tail` (full raw output is preserved under `~/.cache/agy-guard/`; valid JSON and `diff --git` patches pass untouched).
    - **AGY, OpenCode V2, Pi, and omp** share a 4-tuple scoped digest cache (`workspace_hash`, `permission_scope`, `file_sha256`, `read_range`), serving cached summaries and AST line ranges in `<2ms`.
 2. **2-Tab Parallel Warm Pool and Multi-Pool Routing**:
-   - Runs a persistent warm browser pool (`relay_pool_size=2` by default, configurable `1..8` in `guard.json`) so two independent research or blind-audit jobs execute in parallel without `POOL_BUSY` serialization.
+   - Runs a persistent warm browser pool (`relay_pool_size=2` by default, configurable `1..8` in `guard.json`) with **P0 foreground seat reservation** (`POOL_RESERVED_FOR_P0`), 25-turn tab recycling, and hung-renderer quarantine so concurrent audits run in parallel without starving foreground work.
    - Routes deep architecture reviews and large diffs to Web Gemini (`4 Neon / XHigh`), routine digests to fast Web Gemini (`4 Hydrogen / High`), and short triage or log compression to an optional local OpenAI-compatible server (`oMLX :9999` on macOS or `:11435` on Linux).
 3. **Gemini Agent Safety Guard and Human-Approved Daily Dev Relay**:
    - Every Web Gemini browser turn runs a `<7ms` Chat-surface preflight guard (`0` observed surface breaches) so routine bridge prompts never accidentally consume separate Gemini Agent Task quota.
@@ -99,7 +173,7 @@ Different tools solve different jobs. Here is how `agy-gemini-bridge` compares b
 
 | Category | Best Fit | Setup and Trade-offs |
 | :--- | :--- | :--- |
-| **`agy-gemini-bridge`** | Multi-agent coding workflows needing context compaction, parallel background reviews, and optional local-only fallback | Cross-platform (macOS, Linux, Windows/WSL2); pure Python 3.8+ core; uses your own Web Gemini session (not a hosted API endpoint) or a separately configured local model (`oMLX` / `:11435`). |
+| **`agy-gemini-bridge`** | Solo single-chat users (6.6 MB Go binary) AND multi-agent coding teams needing context compaction, parallel background reviews, Gemini Web tools, and optional local-only fallback | Cross-platform (macOS, Linux, Windows/WSL2); zero-dep Go binary (`v4.0` preview) + pure Python 3.8+ core; uses your own Web Gemini session (not a hosted API endpoint) or a separately configured local model (`oMLX` / `:11435`). |
 | **macOS Gemini Desktop Wrappers** | Quick background delegation from a Mac when you already use the native macOS Gemini desktop app | Lower setup friction for single-OS Mac workflows; tied to macOS and native desktop app behavior rather than cross-platform multi-agent hooks or in-place log compaction. |
 | **Paid API-Key Routers / Gateways** | Production apps or teams needing a managed HTTP API endpoint, per-key metering, and SLA guarantees | Standard OpenAI/Gemini API compatibility; requires paid provider API keys and per-token billing rather than reusing a personal browser subscription. |
 
@@ -129,6 +203,7 @@ Actual savings depend on repository size, file lengths, model mix, and session c
 
 | Observed Metric | Measured Result | Scope and Denominator |
 | :--- | :--- | :--- |
+| **Go v4.0 Single Binary Hot-Path** | **`6.29 ms`** `run --preview` (**`22.7x`**); **`6.56 ms`** `guard` (**`8.2x`**); **`7.05 ms`** `mcp-server` | Apple M5 Max 10-run p50 (`-ldflags="-s -w"`) vs Python 3.11 stdlib (`142.59 ms` preview / `53.76 ms` guard). Static binary: **`6.6 MB`** macOS arm64 / **`7.0 MB`** Linux amd64, **`0`** third-party deps. |
 | **Realized Fresh-Input Savings** | **`17.5% - 28.2%`** | Full-scope fresh input tokens saved after deducting re-read clawback across multi-session observational runs (`2,403` to `11,046` AGY steps); **not** a causal A/B test. |
 | **Cache-Read Reduction & Stability** | **`25.5% - 34.4%`** avoided; **`96.4% - 96.7%`** prompt-cache hit | Cache hit rate measures prompt-cache stability (`0` bridge-caused cache resets), distinct from realized token savings. Scoped Sidecar lookups return in **`<2ms`** (`79% - 86%` hit rate). |
 | **2-Tab Parallel Warm Pool** | **`32.3s`** wall time for 2 concurrent tasks | Live 2-way concurrent run: Task A (`23.6s` on `p1`, SPA reset) + Task B (`31.7s` on `p2`) overlapped cleanly with zero `POOL_BUSY` queueing (`p50 ~17s / p95 ~28s` steady-state Web relay). |
@@ -145,9 +220,13 @@ agy-bridge doctor                         # Read-only health check across all 9 
 agy-bridge run --preview "Audit auth" --project . --files src/auth.py  # Zero-network pre-dispatch preview (files, redactions, tokens, airgap)
 agy-bridge run "Audit auth edge cases" --project . --files src/auth.py src/jwt.py
 agy-bridge run "Review my uncommitted diff" --diff --preset wish-audit
+agy-bridge run --tool-mode deep_research "Survey 2026 local LLM quantization methods"
+agy-bridge run --tool-mode canvas "Build a clean interactive SVG benchmark page"
+agy-bridge run --skill @agy-bridge-auditor --diff "Audit security boundaries"
 agy-bridge intel sync --from-doc          # Pull, sanitize, and quarantine-scan external Gemini research into INTEL_INBOX
 agy-bridge intel promote <id> --repo .    # Approve an intel card into docs/INTEL_ROADMAP.md (14-day TTL)
 agy-bridge daemon status                  # Inspect 2-tab warm browser pool health (p1/p2)
+agy-bridge pools --json                   # Probe Chrome CDP, warm pool daemon, and local oMLX :9999 / :11435
 agy-bridge usage --days 7 --show-cost     # Realized savings, cache stability, and Multi-Host Saved breakdown
 agy-bridge guard mode hybrid|advisory|off # Switch guard behavior live across AGY, OpenCode, Pi, and omp
 agy-bridge scheduled pack-context --kind migration --repo .  # Build a redacted prompt for Gemini Agent
@@ -160,8 +239,8 @@ agy-bridge upgrade                        # Zero-restart pull + pre-gate + Hot-M
 ## Security and Privacy
 
 - **Explicit Data Boundary**: Dispatching a task to Web Gemini sends the reviewed, redacted payload through your own local browser session to Google Gemini. For sensitive or private repositories that must never leave your machine, drop `.agy-bridge-policy.toml` (`airgap = true`) in the repo root to hard-block external uploads while keeping local models (`oMLX :9999` / `:11435`) and in-place log compaction active.
-- **100% Local-First, Zero Phone-Home**: No remote telemetry, no third-party proxy servers, and zero third-party `pip`/`npm` runtime dependencies.
-- **Automatic Secret Redaction (`sanitizer.py`)**: Strips `.env`, private keys, JWT/OAuth/API tokens, proxy credentials, and personal host paths before anything touches a browser tab.
+- **100% Local-First, Zero Phone-Home**: No remote telemetry, no third-party proxy servers, and zero third-party `pip`/`npm`/Go runtime dependencies. Loopback-only SSRF enforcement blocks non-loopback `--local-url` and CDP endpoints.
+- **Automatic Secret Redaction (`sanitizer.py` & Go `cli`)**: Strips `.env`, private keys, JWT/OAuth/API tokens, proxy credentials, and personal host paths before anything touches a browser tab.
 - **Safe, Reversible Installs**: Every host config edit writes a `.bak.pre-agy-bridge` backup and `--uninstall` removes only bridge-owned entries. Read the full threat model in [SECURITY.md](SECURITY.md).
 
 ---
@@ -170,7 +249,7 @@ agy-bridge upgrade                        # Zero-restart pull + pre-gate + Hot-M
 
 - **Chinese Guide**: [README.zh-CN.md](README.zh-CN.md)
 - **Benchmarks, Receipts & 100-Point Rubrics**: [docs/benchmarks/README.md](docs/benchmarks/README.md)
-- **One-Click Multi-Host Deployment & Rollback**: [docs/ONE_CLICK_DEPLOY.md](docs/ONE_CLICK_DEPLOY.md)
+- **One-Click Multi-Host Deployment & Go Binary Guide**: [docs/ONE_CLICK_DEPLOY.md](docs/ONE_CLICK_DEPLOY.md)
 - **Architecture Deep Dive, CLI & `guard.json` Reference**: [docs/ARCHITECTURE_DEEP_DIVE.md](docs/ARCHITECTURE_DEEP_DIVE.md)
 - **Web Gemini Setup & Playbook**: [WEB_GEMINI_SETUP_AND_PLAYBOOK.md](WEB_GEMINI_SETUP_AND_PLAYBOOK.md)
 - **Host Plugins**: [Pi / omp Extension](plugins/pi-agy-bridge/README.md) | [OpenCode V2 Plugin](plugins/opencode-agy-bridge/README.md)

@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 600" width="1120" height="600" role="img">
+  <defs>
+    <marker id="arr-em" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-in" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#4F46E5"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="1118" height="598" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- HEADER -->
+  <text x="28" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">agy-gemini-bridge v4.0 (Go) -- Solo Zero-Quota &amp; Heavy Concurrent Engine</text>
+  <text x="28" y="55" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">One zero-dependency static binary (6.6 MB) serving both casual single-chat users and multi-agent power workflows</text>
+  <rect x="912" y="18" width="182" height="28" rx="14" fill="#ECFDF5" stroke="#059669" stroke-width="1.2"/>
+  <text x="1003" y="36" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="700" fill="#047857">Go Stdlib | 0 Deps</text>
+  <line x1="24" y1="68" x2="1096" y2="68" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- TOP LEFT CARD: SOLO / CASUAL USERS -->
+  <rect x="24" y="82" width="524" height="252" rx="12" fill="#FFFFFF" stroke="#059669" stroke-width="1.5"/>
+  <rect x="38" y="96" width="496" height="28" rx="7" fill="#047857"/>
+  <text x="286" y="114" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#FFFFFF">Track A: Solo / Single-Conversation Users (Save AGY Quota)</text>
+
+  <text x="42" y="146" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0F172A">10-Second Zero-Dependency Flow (No Python / No Node / No pip)</text>
+
+  <!-- 3-Step Pills -->
+  <rect x="42" y="160" width="146" height="58" rx="8" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.2"/>
+  <text x="115" y="179" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#047857">1. Single Binary</text>
+  <text x="115" y="196" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#334155">6.6 MB macOS arm64</text>
+  <text x="115" y="210" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#334155">7.0 MB Linux amd64</text>
+
+  <line x1="190" y1="189" x2="210" y2="189" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-em)"/>
+
+  <rect x="213" y="160" width="146" height="58" rx="8" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.2"/>
+  <text x="286" y="179" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#047857">2. Attach Chrome</text>
+  <text x="286" y="196" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#334155">chrome://inspect</text>
+  <text x="286" y="210" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#334155">Reuse existing login</text>
+
+  <line x1="361" y1="189" x2="381" y2="189" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-em)"/>
+
+  <rect x="384" y="160" width="148" height="58" rx="8" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.2"/>
+  <text x="458" y="179" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#047857">3. Native Relay</text>
+  <text x="458" y="196" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#334155">Go RFC 6455 CDP</text>
+  <text x="458" y="210" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#334155">+ Embedded DOM v5</text>
+
+  <rect x="42" y="232" width="490" height="44" rx="8" fill="#0F172A"/>
+  <text x="56" y="251" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#6EE7B7">$ agy-bridge run --native --tool-mode canvas "Build KPI dashboard"</text>
+  <text x="56" y="267" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#CBD5E1">$ agy-bridge run --preview "Audit auth"    # 6.29 ms local secret check</text>
+
+  <rect x="42" y="286" width="490" height="34" rx="7" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="287" y="307" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#047857">Result: Direct Web Gemini offload with 0 AGY quota consumed on heavy reads/research</text>
+
+  <!-- TOP RIGHT CARD: HEAVY CONCURRENT POWER USERS -->
+  <rect x="572" y="82" width="524" height="252" rx="12" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.5"/>
+  <rect x="586" y="96" width="496" height="28" rx="7" fill="#4338CA"/>
+  <text x="834" y="114" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#FFFFFF">Track B: Heavy Concurrent &amp; Multi-Agent Swarm Power Users</text>
+
+  <text x="590" y="146" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0F172A">Persistent Goroutine Warm Pool + Multi-Account Lease + Local LLM</text>
+
+  <rect x="590" y="160" width="238" height="58" rx="8" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1.2"/>
+  <text x="604" y="179" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#4338CA">Warm Pool Daemon (UDS)</text>
+  <text x="604" y="195" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#334155">2..8 warm tabs | P0 seat reserve</text>
+  <text x="604" y="209" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#334155">25-turn recycle &amp; hang quarantine</text>
+
+  <rect x="842" y="160" width="238" height="58" rx="8" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1.2"/>
+  <text x="856" y="179" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#4338CA">Pool Router &amp; Local LLM</text>
+  <text x="856" y="195" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#334155">Multi-account waterfill + 429/402 CB</text>
+  <text x="856" y="209" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#334155">oMLX :9999 / :11435 loopback fast-path</text>
+
+  <rect x="590" y="232" width="490" height="44" rx="8" fill="#0F172A"/>
+  <text x="604" y="251" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#A5B4FC">$ agy-bridge daemon start --pool-size 2    # AF_UNIX 0o600 warm pool</text>
+  <text x="604" y="267" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#CBD5E1">$ agy-bridge pools --json &amp;&amp; agy-bridge usage --days 7</text>
+
+  <rect x="590" y="286" width="490" height="34" rx="7" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1"/>
+  <text x="835" y="307" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#4338CA">Result: 17.5%-28.2% fresh input saved | 96.7% prompt-cache stability | &lt;2ms Sidecar</text>
+
+  <!-- BOTTOM BENCHMARK SECTION -->
+  <rect x="24" y="348" width="1072" height="232" rx="12" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.4"/>
+  <rect x="38" y="362" width="1044" height="28" rx="7" fill="#0F172A"/>
+  <text x="560" y="380" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#FFFFFF">Measured Latency Benchmarks (Apple M5 Max, 10-Run p50, -ldflags="-s -w")</text>
+
+  <!-- Legend -->
+  <rect x="44" y="402" width="14" height="10" rx="2" fill="#059669"/>
+  <text x="64" y="411" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0F172A">Go Single Binary (v4.0)</text>
+  <rect x="220" y="402" width="14" height="10" rx="2" fill="#94A3B8"/>
+  <text x="240" y="411" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#475569">Python 3.11 Stdlib Baseline</text>
+
+  <!-- Row 1: run preview -->
+  <text x="44" y="443" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0F172A">run --preview</text>
+  <text x="44" y="458" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#64748B">Secret redact + SHA-256</text>
+  <rect x="235" y="428" width="28" height="14" rx="4" fill="#059669"/>
+  <text x="272" y="439" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#047857">6.29 ms (p95 6.78 ms)</text>
+  <rect x="235" y="446" width="620" height="14" rx="4" fill="#CBD5E1"/>
+  <text x="864" y="457" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#475569">142.59 ms</text>
+  <rect x="962" y="432" width="114" height="24" rx="12" fill="#ECFDF5" stroke="#059669" stroke-width="1.2"/>
+  <text x="1019" y="448" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#047857">22.7x faster</text>
+
+  <!-- Row 2: guard hook -->
+  <text x="44" y="493" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0F172A">guard hook</text>
+  <text x="44" y="508" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#64748B">PreToolUse fast-exit</text>
+  <rect x="235" y="478" width="29" height="14" rx="4" fill="#059669"/>
+  <text x="272" y="489" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#047857">6.56 ms (min 5.44 ms)</text>
+  <rect x="235" y="496" width="234" height="14" rx="4" fill="#CBD5E1"/>
+  <text x="478" y="507" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#475569">53.76 ms</text>
+  <rect x="962" y="482" width="114" height="24" rx="12" fill="#ECFDF5" stroke="#059669" stroke-width="1.2"/>
+  <text x="1019" y="498" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#047857">8.2x faster</text>
+
+  <!-- Row 3: mcp-server handshake -->
+  <text x="44" y="543" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0F172A">mcp-server</text>
+  <text x="44" y="558" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#64748B">Stdio init + ping RPC</text>
+  <rect x="235" y="528" width="31" height="14" rx="4" fill="#4F46E5"/>
+  <text x="274" y="539" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#4338CA">7.05 ms (p95 9.14 ms) | 4-tool cap &lt;= 8</text>
+  <rect x="235" y="546" width="130" height="14" rx="4" fill="#CBD5E1"/>
+  <text x="374" y="557" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#475569">29.45 ms (Python shim)</text>
+  <rect x="962" y="532" width="114" height="24" rx="12" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.2"/>
+  <text x="1019" y="548" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#4338CA">4.2x faster</text>
+</svg>
