@@ -38,6 +38,7 @@ py-modules = [
   "patch_applier",
   "patch_factory",
   "pool_router",
+  "proactive_intel_runner",
   "prompt_presets",
   "relay_daemon",
   "sanitizer",

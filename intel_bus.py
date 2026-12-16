@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -12,6 +13,11 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 from _bridge_util import (
     _atomic_write_json,
@@ -111,6 +117,22 @@ def _load_index(bridge_root: Path) -> Dict[str, Any]:
         except (OSError, ValueError):
             pass
     return {"schema_version": INTEL_SCHEMA_VERSION, "updated_at": _utc_now_iso(), "items": {}}
+
+
+@contextlib.contextmanager
+def _index_lock(bridge_root: Path):
+    base = intel_inbox_dir(bridge_root)
+    base.mkdir(parents=True, exist_ok=True)
+    fh = open(base / ".index.lock", "a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            fh.close()
 
 
 def _save_index(bridge_root: Path, idx: Dict[str, Any]) -> None:
@@ -252,6 +274,26 @@ def sync_intel_content(
     now_epoch: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Sanitize, scan, and stage an external Gemini research report in INTEL_INBOX."""
+    with _index_lock(bridge_root):
+        return _sync_intel_content_unlocked(
+            bridge_root,
+            raw_content,
+            source_label=source_label,
+            kind=kind,
+            intel_id=intel_id,
+            now_epoch=now_epoch,
+        )
+
+
+def _sync_intel_content_unlocked(
+    bridge_root: Path,
+    raw_content: str,
+    *,
+    source_label: str = "inline",
+    kind: str = "radar",
+    intel_id: Optional[str] = None,
+    now_epoch: Optional[float] = None,
+) -> Dict[str, Any]:
     dirs = ensure_intel_dirs(bridge_root)
     idx = _load_index(bridge_root)
     scan = scan_and_sanitize_intel(raw_content)
@@ -408,6 +450,32 @@ def promote_intel_item(
     now_epoch: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Approve or reject a staged INTEL_INBOX item; approved items land in repo docs/."""
+    with _index_lock(bridge_root):
+        return _promote_intel_item_unlocked(
+            bridge_root,
+            intel_id,
+            repo_path=repo_path,
+            reject=reject,
+            reason=reason,
+            ttl_days=ttl_days,
+            fit_score=fit_score,
+            recommended_action=recommended_action,
+            now_epoch=now_epoch,
+        )
+
+
+def _promote_intel_item_unlocked(
+    bridge_root: Path,
+    intel_id: str,
+    *,
+    repo_path: Optional[Path] = None,
+    reject: bool = False,
+    reason: str = "",
+    ttl_days: Optional[int] = None,
+    fit_score: Optional[int] = None,
+    recommended_action: Optional[str] = None,
+    now_epoch: Optional[float] = None,
+) -> Dict[str, Any]:
     item_id = _validate_intel_id(intel_id)
     dirs = ensure_intel_dirs(bridge_root)
     idx = _load_index(bridge_root)
@@ -502,6 +570,19 @@ def promote_intel_item(
         "active_count": len(active_lines),
         "archived_count": len(archived_lines),
     }
+
+
+def pending_intel_hint(bridge_root: Path) -> str:
+    """Return a compact 1-line count hint when unreviewed intel sits in pending/."""
+    idx = _load_index(bridge_root)
+    pending = sum(
+        1
+        for item in idx.get("items", {}).values()
+        if isinstance(item, dict) and item.get("status") == "REVIEW_REQUIRED"
+    )
+    if pending <= 0:
+        return ""
+    return f"[intel-inbox: {pending} pending item(s) awaiting review -> run `agy-bridge intel list --status pending`]"
 
 
 def build_session_start_intel_brief(
