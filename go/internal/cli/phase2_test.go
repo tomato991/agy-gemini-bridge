@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -201,19 +202,21 @@ func TestAutopilotCLI(t *testing.T) {
 		}
 	}
 	info, err := os.Stat(p)
-	if err != nil || info.Mode().Perm() != 0600 {
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
 		t.Fatal(info, err)
 	}
 	b, _ := os.ReadFile(p)
 	if !bytes.Contains(b, []byte(`"keep":true`)) {
 		t.Fatal(string(b))
 	}
-	link := p + ".link"
-	if err := os.Symlink(p, link); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := guardMode(link, "hybrid"); err == nil {
-		t.Fatal("symlink accepted")
+	if runtime.GOOS != "windows" {
+		link := p + ".link"
+		if err := os.Symlink(p, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := guardMode(link, "hybrid"); err == nil {
+			t.Fatal("symlink accepted")
+		}
 	}
 	if err := os.WriteFile(p, []byte("bad"), 0600); err != nil {
 		t.Fatal(err)

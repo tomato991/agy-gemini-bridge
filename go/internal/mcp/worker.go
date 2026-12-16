@@ -13,17 +13,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
 type worker struct {
 	Sock string `json:"sock_path"`
-}
-
-func owned(fi os.FileInfo) bool {
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	return ok && st.Uid == uint32(os.Getuid())
 }
 
 func loadWorker(path string) (worker, error) {
