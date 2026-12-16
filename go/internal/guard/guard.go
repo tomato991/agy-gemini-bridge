@@ -138,7 +138,8 @@ func watched(name string) bool {
 	case "swarm", "invoke_subagent", "run_workflow", "search_web", "WebSearch",
 		"Grep", "grep_search", "mcp_agy-fast_fast_batch_search", "fast_batch_search",
 		"mcp_agy-gemini-bridge_bridge_run", "mcp_agy-gemini-bridge_bridge_jobs",
-		"bridge_run", "bridge_jobs", "run_command", "call_mcp_tool":
+		"mcp_agy-gemini-bridge_run", "mcp_agy-gemini-bridge_jobs",
+		"bridge_run", "bridge_jobs", "run", "jobs", "run_command", "call_mcp_tool":
 		return true
 	}
 	return readTool(name)
@@ -159,7 +160,7 @@ func secretCheckedTool(name string) bool {
 		return true
 	}
 	switch name {
-	case "mcp_agy-gemini-bridge_bridge_run", "bridge_run", "run":
+	case "mcp_agy-gemini-bridge_bridge_run", "mcp_agy-gemini-bridge_run", "bridge_run", "run":
 		return true
 	}
 	return false

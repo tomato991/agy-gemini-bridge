@@ -102,6 +102,10 @@ def test_mcp_stdio_handshake_matches_python_tool_set(go_binary: Path) -> None:
     go_tools = sorted(t["name"] for t in by_id[2]["result"]["tools"])
     assert len(go_tools) <= 8
     assert go_tools == py_tools
+    run_tool = next(t for t in by_id[2]["result"]["tools"] if t["name"] == "run")
+    run_props = run_tool["inputSchema"]["properties"]
+    for key in ("prompt", "instructions", "tool_mode", "skill", "model", "timeout", "preview", "priority", "cache"):
+        assert key in run_props, f"missing {key} in Go MCP run inputSchema"
 
 
 def test_usage_and_autopilot_live_schema_parity(go_binary: Path, tmp_path: Path) -> None:
@@ -142,6 +146,7 @@ def test_guard_hook_fast_allow_and_secret_block(go_binary: Path) -> None:
     p_allow = _run_go(go_binary, ["guard", "--platform", "agy", "--event", "PreToolUse"], stdin_text=allow_payload, env_extra={"AGY_BRIDGE_PYTHON_REPO": str(Path(tempfile.gettempdir()) / "no_py_repo")})
     assert p_allow.returncode == 0, p_allow.stderr
 
-    block_payload = json.dumps({"tool_name": "mcp_agy-gemini-bridge_bridge_run", "tool_input": {"files": [".env"]}})
-    p_block = _run_go(go_binary, ["guard", "--platform", "agy", "--event", "PreToolUse"], stdin_text=block_payload, env_extra={"AGY_BRIDGE_PYTHON_REPO": str(Path(tempfile.gettempdir()) / "no_py_repo")})
-    assert p_block.returncode == 2 or "deny" in (p_block.stdout + p_block.stderr).lower() or "block" in (p_block.stdout + p_block.stderr).lower()
+    for tool_name in ("mcp_agy-gemini-bridge_bridge_run", "mcp_agy-gemini-bridge_run", "run"):
+        block_payload = json.dumps({"tool_name": tool_name, "tool_input": {"files": [".env"]}})
+        p_block = _run_go(go_binary, ["guard", "--platform", "agy", "--event", "PreToolUse"], stdin_text=block_payload, env_extra={"AGY_BRIDGE_PYTHON_REPO": str(Path(tempfile.gettempdir()) / "no_py_repo")})
+        assert p_block.returncode == 2 or "deny" in (p_block.stdout + p_block.stderr).lower() or "block" in (p_block.stdout + p_block.stderr).lower(), f"{tool_name} was not blocked: {p_block.stdout} {p_block.stderr}"

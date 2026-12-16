@@ -29,7 +29,7 @@ func loadWorker(path string) (worker, error) {
 	if os.IsNotExist(err) {
 		return ep, nil
 	}
-	if err != nil || !info.Mode().IsRegular() || !owned(info) || info.Mode().Perm()&0022 != 0 || info.Size() > 65536 {
+	if err != nil || !info.Mode().IsRegular() || !owned(info) || !epochFilePermOK(info) || info.Size() > 65536 {
 		return ep, errors.New("invalid active worker epoch file")
 	}
 	data, err := os.ReadFile(path)
@@ -37,7 +37,7 @@ func loadWorker(path string) (worker, error) {
 		return ep, errors.New("invalid active worker epoch")
 	}
 	info, err = os.Lstat(ep.Sock)
-	if err != nil || info.Mode()&os.ModeSocket == 0 || !owned(info) {
+	if err != nil || !isSocketMode(info) || !owned(info) {
 		return ep, errors.New("active worker socket unavailable")
 	}
 	return ep, nil
@@ -106,7 +106,8 @@ func callerContext() map[string]any {
 				break
 			}
 		}
-		if key == "HOME" || key == "ANTIGRAVITY_CONVERSATION_ID" || key == "ANTIGRAVITY_SOURCE_METADATA" {
+		if key == "HOME" || key == "USERPROFILE" || key == "APPDATA" || key == "LOCALAPPDATA" ||
+			key == "ANTIGRAVITY_CONVERSATION_ID" || key == "ANTIGRAVITY_SOURCE_METADATA" {
 			env[key] = val
 		}
 	}

@@ -25,6 +25,10 @@ func owned(st os.FileInfo) bool {
 	return ok && owner.Uid == uint32(os.Getuid())
 }
 
+func isSocketMode(st os.FileInfo) bool {
+	return st.Mode()&os.ModeSocket != 0
+}
+
 func checkSocket(path string) error {
 	if err := verifyRuntimeDir(filepath.Dir(path)); err != nil {
 		return err
@@ -33,7 +37,7 @@ func checkSocket(path string) error {
 	if err != nil {
 		return err
 	}
-	if st.Mode()&os.ModeSocket == 0 || st.Mode().Perm() != 0o600 || !owned(st) {
+	if !isSocketMode(st) || st.Mode().Perm() != 0o600 || !owned(st) {
 		return errors.New("daemon socket must be owned by the current user and mode 0600")
 	}
 	return nil

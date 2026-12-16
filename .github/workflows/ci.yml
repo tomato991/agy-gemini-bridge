@@ -107,10 +107,11 @@ jobs:
 
       - name: Go vet, race tests & static build
         working-directory: go
+        shell: bash
         run: |
           go vet ./...
           go test -race -cover ./...
-          go build -ldflags="-s -w" ./cmd/agy-bridge
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" ./cmd/agy-bridge
 
       - name: Cross-Language Go <-> Python Contract Parity Tests
         run: pytest -q tests/test_v400_go_contract_parity.py

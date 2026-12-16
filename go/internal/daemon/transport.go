@@ -46,6 +46,12 @@ func (s *Server) Serve(ctx context.Context) error {
 	if !s.started.CompareAndSwap(false, true) {
 		return errors.New("daemon server already started")
 	}
+	closePool := true
+	defer func() {
+		if closePool {
+			s.pool.Close()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -62,7 +68,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if inode.Mode()&os.ModeSocket == 0 {
+	if !isSocketMode(inode) {
 		return errors.New("daemon path is not a socket")
 	}
 	defer func() {
@@ -73,6 +79,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err := os.Chmod(s.path, 0o600); err != nil {
 		return err
 	}
+	closePool = false
 	return s.serve(ctx, l)
 }
 

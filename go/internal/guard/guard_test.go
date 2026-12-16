@@ -103,7 +103,8 @@ func TestWatchedSet(t *testing.T) {
 	names := strings.Fields(`read_file Read view_file mcp_agy-fast_fast_read_slices fast_read_slices
         swarm invoke_subagent run_workflow search_web WebSearch Grep grep_search
         mcp_agy-fast_fast_batch_search fast_batch_search mcp_agy-gemini-bridge_bridge_run
-        mcp_agy-gemini-bridge_bridge_jobs bridge_run bridge_jobs run_command call_mcp_tool`)
+        mcp_agy-gemini-bridge_bridge_jobs mcp_agy-gemini-bridge_run mcp_agy-gemini-bridge_jobs
+        bridge_run bridge_jobs run jobs run_command call_mcp_tool`)
 	for _, name := range names {
 		if !watched(name) {
 			t.Errorf("missing %s", name)
@@ -144,6 +145,11 @@ func TestStandalone(t *testing.T) {
 		{"agy", `{"toolCall":{"name":"view_file","args":{"AbsolutePath":"cfg/.env.prod"}}}`, "deny"},
 		{"agy", `{"toolCall":{"name":"fast_read_slices","args":{"slices":[{"path":"x.PEM"}]}}}`, "deny"},
 		{"agy", `{"toolCall":{"name":"call_mcp_tool","args":{"ToolName":"read_file","Arguments":"{\"Path\":\"secret.key\"}"}}}`, "deny"},
+		{"agy", `{"toolCall":{"name":"run","args":{"files":[".env"]}}}`, "deny"},
+		{"agy", `{"toolCall":{"name":"mcp_agy-gemini-bridge_run","args":{"files":["cfg/.env.prod"]}}}`, "deny"},
+		{"agy", `{"toolCall":{"name":"call_mcp_tool","args":{"ToolName":"run","Arguments":"{\"files\":[\"cert.pem\"]}"}}}`, "deny"},
+		{"claude", `{"tool_name":"run","tool_input":{"files":["secret.key"]}}`, "deny"},
+		{"claude", `{"tool_name":"mcp_agy-gemini-bridge_run","tool_input":{"files":[".env"]}}`, "deny"},
 		{"claude", `{"tool_name":"Read","tool_input":{"file_path":"C:\\config\\login.KEY"}}`, "deny"},
 		{"claude", `{"tool_name":"Read","tool_input":{"file_path":"ordinary.md"}}`, "allow"},
 		{"agy", `{"toolCall":{"name":"read_file","args":{"Path":"cfg/.environment"}}}`, "allow"},
