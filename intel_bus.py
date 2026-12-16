@@ -504,6 +504,19 @@ def promote_intel_item(
     }
 
 
+def pending_intel_hint(bridge_root: Path) -> str:
+    """Return a compact 1-line count hint when unreviewed intel sits in pending/."""
+    idx = _load_index(bridge_root)
+    pending = sum(
+        1
+        for item in idx.get("items", {}).values()
+        if isinstance(item, dict) and item.get("status") == "REVIEW_REQUIRED"
+    )
+    if pending <= 0:
+        return ""
+    return f"[intel-inbox: {pending} pending item(s) awaiting review -> run `agy-bridge intel list --status pending`]"
+
+
 def build_session_start_intel_brief(
     workspace_dir: Path,
     *,

@@ -661,6 +661,9 @@ def _handle_session_start(plat, payload=None, *, opts=None, mode=None):
             brief = _ib.build_session_start_intel_brief(cwd, max_chars=int(opts.get("intel_brief_max_chars") or 1200))
             if brief:
                 msg = f"{msg}\n{brief}"
+            hint = _ib.pending_intel_hint(_ib.resolve_bridge_root())
+            if hint:
+                msg = f"{msg}\n{hint}"
     return _hook_msg_response(plat, "SessionStart", msg)
 
 def _norm_prompt(text):
