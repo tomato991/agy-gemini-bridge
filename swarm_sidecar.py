@@ -484,6 +484,7 @@ def evaluate_governor(
     active_jobs_list: Optional[Sequence[Mapping[str, Any]]] = None,
     web_breaker: Optional[Mapping[str, Any]] = None,
     proxy_audit: Optional[Mapping[str, Any]] = None,
+    daemon_status: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Fail-closed governor separating Web Gemini and local-model eligibility."""
     b_root = resolve_bridge_root(bridge_root)
@@ -681,12 +682,40 @@ def evaluate_governor(
     eff_sidecar_cap = sidecar_cap
     warm_pool_seats: Optional[int] = None
     if web_channel in ("ego-browser", "ego-browser-warm"):
-        raw_pool = _opt_int(eff_cfg.get("relay_pool_size"))
+        status = daemon_status
+        if status is None and chrome_probe is None and ego_probe is None:
+            with contextlib.suppress(Exception):
+                rd = _try_mod("relay_daemon")
+                if rd is not None:
+                    ds_kw: Dict[str, Any] = {"timeout": 0.15}
+                    if _fn_accepts_kwarg(rd.daemon_status, "sock_path"):
+                        cand_sock = b_root.parent / "relay.sock"
+                        if cand_sock.exists() or os.environ.get("PYTEST_CURRENT_TEST"):
+                            ds_kw["sock_path"] = cand_sock
+                    status = rd.daemon_status(**ds_kw)
+        raw_pool: Optional[int] = None
+        daemon_busy = 0
+        if isinstance(status, Mapping) and status.get("running") is True:
+            pool_size = status.get("pool_size")
+            if type(pool_size) is int and pool_size > 0:
+                raw_pool = pool_size
+            with contextlib.suppress(TypeError, ValueError, OverflowError):
+                daemon_busy = max(0, int(status.get("active_relays") or 0))
+            tabs = status.get("tabs")
+            if isinstance(tabs, Mapping):
+                daemon_busy = max(
+                    daemon_busy,
+                    sum(1 for tab in tabs.values() if isinstance(tab, Mapping) and tab.get("busy") is True),
+                )
+        if raw_pool is None:
+            raw_pool = _opt_int(os.environ.get("AGY_BRIDGE_RELAY_POOL_SIZE"))
+        if raw_pool is None:
+            raw_pool = _opt_int(eff_cfg.get("relay_pool_size"))
         warm_pool_seats = max(1, min(8, raw_pool if raw_pool is not None else 2))
         eff_max_slots = min(max_slots, warm_pool_seats)
-        live_web_busy = max(busy_slots, p0_bg_web + sidecar_web_active)
+        live_web_busy = max(busy_slots, p0_bg_web + sidecar_web_active, daemon_busy)
         eff_free_slots = max(0, eff_max_slots - live_web_busy)
-        eff_sidecar_cap = min(sidecar_cap, max(1, eff_max_slots - 1))
+        eff_sidecar_cap = min(sidecar_cap, max(0, eff_max_slots - 1))
 
     # SAFETY: Strictly reserve >= 1 free slot for P0 foreground traffic at all times.
     if eff_free_slots < 2:
