@@ -70,13 +70,13 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
 
 ## 4. Zero-Dependency Go Single Binary (`v4.0` Preview — Solo & Power Users)
 
-If you want a **single `6.6 MB` static binary** with **zero Python and zero Node.js runtime dependencies** (ideal for solo single-conversation users saving AGY quota, or fast `<7ms` hooks and warm-pool daemon management):
+If you want a **single `6.8 MB` static binary** with **zero Python and zero Node.js runtime dependencies** (ideal for solo single-conversation users saving AGY quota, or fast `<7ms` hooks and warm-pool daemon management):
 
 ```bash
 # Build for your current OS/arch (requires Go 1.22+, zero external dependencies)
 cd go && go build -ldflags="-s -w" -o ~/.local/bin/agy-bridge-go ./cmd/agy-bridge
 
-# Cross-compile for Linux amd64 from macOS (7.0 MB static binary)
+# Cross-compile for Linux amd64 from macOS (7.2 MB static binary)
 cd go && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/agy-bridge-linux-amd64 ./cmd/agy-bridge
 
 # Verify health and run your first native Web Gemini relay

@@ -14,7 +14,7 @@
 
 写代码时真正把上下文和额度烧干的，往往不是你敲的那几句指令，而是动辄整本读入的大文件、几十 KB 的编译报错日志、深度资料调研和反复全库扫描。`agy-gemini-bridge` 同时照顾两类开发者：
 
-- **轻量个人 / 单对话省钱用户（零 AGY 消耗）**：提供 **`6.6 MB` 零依赖 Go 单文件二进制（`v4.0-alpha2`）**，无需 Python、无需 Node、无需 `pip`/`venv`，连上已登录 Chrome 后直接把代码审查、Deep Research 和 Canvas 生成卸载到 Web Gemini，**完全不消耗 AGY 额度**。
+- **轻量个人 / 单对话省钱用户（零 AGY 消耗）**：提供 **`6.8 MB` 零依赖 Go 单文件二进制（`v4.0-alpha2`）**，无需 Python、无需 Node、无需 `pip`/`venv`，连上已登录 Chrome 后直接把代码审查、Deep Research 和 Canvas 生成卸载到 Web Gemini，**完全不消耗 AGY 额度**。
 - **高并发重度多 Agent 用户**：60 秒一键接入 **OpenCode、Pi、omp、Amp、Hermes、OpenClaw、Vercel fx、Antigravity (AGY)、Claude Code** 全部 9 款宿主，内置双标签并行热池（默认 `relay_pool_size=2`，支持 `1..8` + P0 前台席位保护）、多账号熔断路由、`<2ms` Sidecar 缓存与本地回环 `oMLX :9999` / `:11435` 快速通道。
 - **命令行直调 Gemini Web 原生重武器（`v3.6.0+`）**：一行命令直调 `--tool-mode deep_research`（600s 保底 + 自动点击开始研究 + 抽取 `## Cited Sources` 引用源）、`--tool-mode canvas`（自动切 `Code` 视图并导出 `.html/.tsx/.py/.svg`）、`--tool-mode create_image`（生图并归档本地）以及 SHA-256 锁定校验的 `--skill @agy-bridge-auditor`。
 - **透明的数据边界与人工审批日常接力**：发往浏览器前本地自动脱敏密钥与个人路径；私密仓库放 `.agy-bridge-policy.toml`（`airgap = true`）即可硬阻断外部上传；内置 `<7ms` Chat 界面安全预检与人工审批闭环。
@@ -84,7 +84,7 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
 
 ![Go 单文件版快速上手与实测性能对比](assets/v400_go_quickstart_and_benchmarks.svg)
 
-`go/` 模块（`v4.0.0-alpha2`，**纯 Go 标准库、零第三方依赖**）直接编译为单个静态二进制（macOS arm64 **`6.6 MB`** / Linux amd64 **`7.0 MB`**）。个人用户可完全脱离 Python/Node 独立跑通原生 Web Gemini CDP 与 MCP 服务；重度用户则可启用常驻 Goroutine 热池守护进程与多账号路由，遇到尚未迁移的旧版重型命令时自动通过绞杀榕模式无感透传给 Python 引擎。
+`go/` 模块（`v4.0.0-alpha2`，**纯 Go 标准库、零第三方依赖**）直接编译为单个静态二进制（macOS arm64 **`6.8 MB`** / Linux amd64 **`7.2 MB`**）。个人用户可完全脱离 Python/Node 独立跑通原生 Web Gemini CDP 与 MCP 服务；重度用户则可启用常驻 Goroutine 热池守护进程与多账号路由，遇到尚未迁移的旧版重型命令时自动通过绞杀榕模式无感透传给 Python 引擎。
 
 ### 10 秒编译并上手
 
@@ -171,7 +171,7 @@ agy-bridge run --skill @agy-bridge-auditor --diff "盲审我当前暂存区改�
 
 | 工具品类 | 最适合的场景 | 架构形态与客观取舍 |
 | :--- | :--- | :--- |
-| **`agy-gemini-bridge`** | 兼顾**单对话省钱个人用户（6.6 MB Go 单文件版）**与**跨平台多 Agent 重度并发团队**（日志压缩、并行盲审、Gemini 原生工具、本地模型兜底） | 支持 macOS / Linux / Windows (WSL2)；Go 零依赖单文件（`v4.0` 抢先版）+ 纯 Python 3.8+ 完整核心；复用个人 Web Gemini 会话（非托管 API 网关）或本机回环模型（`oMLX :9999` / `:11435`）。 |
+| **`agy-gemini-bridge`** | 兼顾**单对话省钱个人用户（6.8 MB Go 单文件版）**与**跨平台多 Agent 重度并发团队**（日志压缩、并行盲审、Gemini 原生工具、本地模型兜底） | 支持 macOS / Linux / Windows (WSL2)；Go 零依赖单文件（`v4.0` 抢先版）+ 纯 Python 3.8+ 完整核心；复用个人 Web Gemini 会话（非托管 API 网关）或本机回环模型（`oMLX :9999` / `:11435`）。 |
 | **macOS 桌面 App 封装类工具** | 仅在 Mac 上使用原生 Gemini 桌面应用，希望快速把桌面端变成单一后台子代理 | 单平台 Mac 场景上手轻量；强绑定 macOS 与桌面端行为，通常不含跨 OS 兼容、多宿主钩子体系或大日志原地压缩。 |
 | **付费 API Key 路由 / 网关** | 需要标准 HTTP API 端点、团队配额计量与商业 SLA 的服务或应用 | 遵循标准 API 协议、适合生产级服务端集成；需要付费 API Key 并按 Token 计费，而非复用个人浏览器订阅。 |
 
@@ -201,7 +201,7 @@ agy-bridge run --skill @agy-bridge-auditor --diff "盲审我当前暂存区改�
 
 | 实测维度 | 观测结果 | 统计口径与分母说明 |
 | :--- | :--- | :--- |
-| **Go v4.0 单文件版热路径实测** | `run --preview` **`6.29 ms`**（**`22.7x`**）；`guard` **`6.56 ms`**（**`8.2x`**）；`mcp-server` **`7.05 ms`** | Apple M5 Max 10 轮 p50（`-ldflags="-s -w"`）对比 Python 3.11 标准库（`142.59 ms` / `53.76 ms`）。静态产物体积：macOS arm64 **`6.6 MB`** / Linux amd64 **`7.0 MB`**，零三方依赖。 |
+| **Go v4.0 单文件版热路径实测** | `run --preview` **`5.24 - 6.29 ms`**（**`22.7x`**）；`guard` **`6.56 ms`**（**`8.2x`**）；`usage` **`15.55 ms`**（3.3 MB 日志）；`pools` **`11.09 ms`** | Apple M5 Max（`-ldflags="-s -w"`）对比 Python 3.11 标准库（`142.59 ms` / `53.76 ms`）。静态产物体积：macOS arm64 **`6.8 MB`** / Linux amd64 **`7.2 MB`**，零三方依赖。 |
 | **全口径新输入净省幅** | **`17.5% - 28.2%`** | 多会话观测工作流（`2,403` 至 `11,046` 步 AGY 真实轨迹）在扣除重读回撤后的净新输入省幅；**明确标注为观测数据，非因果 A/B 实测**。 |
 | **缓存读减负与命中稳定度** | 缓存读减负 **`25.5% - 34.4%`**；提示词缓存命中 **`96.4% - 96.7%`** | 提示词缓存命中率衡量的是「不破坏主模型缓存」的稳定度（工具责任缓存清零为 `0`），不等于省钱比例；Sidecar 摘要本地查询 **`<2ms`**（命中率 `79% - 86%`）。 |
 | **双标签并行热池实测** | 2 路并发总耗时 **`32.3s`** | 真实双路同时提交：任务 A（`p1` SPA 热复用 `23.6s`）与任务 B（`p2` `31.7s`）完全重叠并发，零 `POOL_BUSY` 排队（稳态 Web 卸载 `p50 ~17s / p95 ~28s`）。 |
@@ -244,7 +244,7 @@ agy-bridge upgrade                        # 零重启热更新（拉取 + 预检
 ### 常见问题 FAQ
 
 - **我只是个人单对话使用，不想装 Python 也不想配一堆宿主插件，能直接用吗？**
-  - 可以！直接编译或下载 **`6.6 MB` Go 单文件二进制（`go/cmd/agy-bridge`）**，在 Chrome 里打开一次 `chrome://inspect/#remote-debugging`，即可直接运行 `agy-bridge-go run --native ...` 或 `agy-bridge-go mcp-server`，零 Python、零 Node、零 AGY 额度消耗。
+  - 可以！直接编译或下载 **`6.8 MB` Go 单文件二进制（`go/cmd/agy-bridge`）**，在 Chrome 里打开一次 `chrome://inspect/#remote-debugging`，即可直接运行 `agy-bridge-go run --native ...` 或 `agy-bridge-go mcp-server`，零 Python、零 Node、零 AGY 额度消耗。
 - **我没装 Antigravity (AGY)，只用 Claude Code / OpenCode / Pi 能用吗？**
   - 可以。安装脚本自动跳过未安装的宿主，日志原地压缩、Sidecar 摘要缓存与各宿主原生工具全部独立生效。
 - **不想开后台常驻 Sidecar 怎么关？**

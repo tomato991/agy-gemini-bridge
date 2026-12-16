@@ -12,10 +12,10 @@
 
 **Use Web Gemini (including Deep Research, Canvas, Create Image, and `@Skills`) and local models from 9 coding agents without pasting whole repos or burning prompt cache -- zero API keys, zero third-party dependencies.**
 
-`agy-gemini-bridge` keeps your main coding agent focused on writing code while moving heavy codebase exploration, diff audits, Deep Research, Canvas code generation, and noisy test logs out of your main context window. It serves **both solo single-chat users** (via a **6.6 MB zero-dependency Go binary** with zero AGY quota spend) and **heavy concurrent multi-agent teams** (via a 2-tab parallel warm pool, multi-account lease router, `<2ms` Sidecar cache, and optional local OpenAI-compatible models such as `oMLX :9999` on macOS or `:11435` on Linux).
+`agy-gemini-bridge` keeps your main coding agent focused on writing code while moving heavy codebase exploration, diff audits, Deep Research, Canvas code generation, and noisy test logs out of your main context window. It serves **both solo single-chat users** (via a **6.8 MB zero-dependency Go binary** with zero AGY quota spend) and **heavy concurrent multi-agent teams** (via a 2-tab parallel warm pool, multi-account lease router, `<2ms` Sidecar cache, and optional local OpenAI-compatible models such as `oMLX :9999` on macOS or `:11435` on Linux).
 
 - **Two tracks, one repo**:
-  - **Solo / Casual Users**: Drop in the **6.6 MB Go single binary** (`v4.0-alpha2`, zero Python / zero Node / zero `pip`), toggle Chrome Remote Debugging once, and offload directly to your signed-in Web Gemini with **zero AGY quota spent**.
+  - **Solo / Casual Users**: Drop in the **6.8 MB Go single binary** (`v4.0-alpha2`, zero Python / zero Node / zero `pip`), toggle Chrome Remote Debugging once, and offload directly to your signed-in Web Gemini with **zero AGY quota spent**.
   - **Heavy Concurrent Power Users**: Auto-wire all **9 coding agents** (**OpenCode**, **Pi**, **omp**, **Amp**, **Hermes**, **OpenClaw**, **Vercel fx**, **Antigravity (AGY)**, **Claude Code**) with a 2-tab parallel warm pool (`relay_pool_size=2..8`), P0 foreground seat reservation, multi-account circuit breaker, and `<2ms` Sidecar digest cache.
 - **Native Gemini Web Tools from CLI (`v3.6.0+`)**: Trigger `--tool-mode deep_research` (600s timeout floor + verified `## Cited Sources`), `--tool-mode canvas` (auto-exports `.html/.tsx/.py/.svg` artifacts), `--tool-mode create_image`, and SHA-256 pinned `--skill @agy-bridge-auditor` directly from terminal or agent tools.
 - **Explicit safety boundaries**: Local secret/path redaction + zero-network `run --preview`, `.agy-bridge-policy.toml` (`airgap = true`) hard-block, `<7ms` Chat-surface guard, and human-approved daily relay (`pack-context -> intake --from-doc -> approve --dispatch`).
@@ -85,7 +85,7 @@ Installed another agent later? Run `agy-bridge setup --hosts auto`. Want a clean
 
 ![Go Single Binary Quickstart and Benchmarks](assets/v400_go_quickstart_and_benchmarks.svg)
 
-The `go/` module (`v4.0.0-alpha2`, **zero third-party Go dependencies**, pure Go stdlib) compiles into a single **`6.6 MB`** (macOS arm64) / **`7.0 MB`** (Linux amd64) binary that runs **100% standalone without Python or Node.js** for core workflows, while falling back cleanly (Strangler-Fig pattern) to the Python suite when you invoke legacy heavy presets.
+The `go/` module (`v4.0.0-alpha2`, **zero third-party Go dependencies**, pure Go stdlib) compiles into a single **`6.8 MB`** (macOS arm64) / **`7.2 MB`** (Linux amd64) binary that runs **100% standalone without Python or Node.js** for core workflows, while falling back cleanly (Strangler-Fig pattern) to the Python suite when you invoke legacy heavy presets.
 
 ### Build & Run in 10 Seconds
 
@@ -173,7 +173,7 @@ Different tools solve different jobs. Here is how `agy-gemini-bridge` compares b
 
 | Category | Best Fit | Setup and Trade-offs |
 | :--- | :--- | :--- |
-| **`agy-gemini-bridge`** | Solo single-chat users (6.6 MB Go binary) AND multi-agent coding teams needing context compaction, parallel background reviews, Gemini Web tools, and optional local-only fallback | Cross-platform (macOS, Linux, Windows/WSL2); zero-dep Go binary (`v4.0` preview) + pure Python 3.8+ core; uses your own Web Gemini session (not a hosted API endpoint) or a separately configured local model (`oMLX` / `:11435`). |
+| **`agy-gemini-bridge`** | Solo single-chat users (6.8 MB Go binary) AND multi-agent coding teams needing context compaction, parallel background reviews, Gemini Web tools, and optional local-only fallback | Cross-platform (macOS, Linux, Windows/WSL2); zero-dep Go binary (`v4.0` preview) + pure Python 3.8+ core; uses your own Web Gemini session (not a hosted API endpoint) or a separately configured local model (`oMLX` / `:11435`). |
 | **macOS Gemini Desktop Wrappers** | Quick background delegation from a Mac when you already use the native macOS Gemini desktop app | Lower setup friction for single-OS Mac workflows; tied to macOS and native desktop app behavior rather than cross-platform multi-agent hooks or in-place log compaction. |
 | **Paid API-Key Routers / Gateways** | Production apps or teams needing a managed HTTP API endpoint, per-key metering, and SLA guarantees | Standard OpenAI/Gemini API compatibility; requires paid provider API keys and per-token billing rather than reusing a personal browser subscription. |
 
@@ -203,7 +203,7 @@ Actual savings depend on repository size, file lengths, model mix, and session c
 
 | Observed Metric | Measured Result | Scope and Denominator |
 | :--- | :--- | :--- |
-| **Go v4.0 Single Binary Hot-Path** | **`6.29 ms`** `run --preview` (**`22.7x`**); **`6.56 ms`** `guard` (**`8.2x`**); **`7.05 ms`** `mcp-server` | Apple M5 Max 10-run p50 (`-ldflags="-s -w"`) vs Python 3.11 stdlib (`142.59 ms` preview / `53.76 ms` guard). Static binary: **`6.6 MB`** macOS arm64 / **`7.0 MB`** Linux amd64, **`0`** third-party deps. |
+| **Go v4.0 Single Binary Hot-Path** | **`5.24 - 6.29 ms`** `run --preview` (**`22.7x`**); **`6.56 ms`** `guard` (**`8.2x`**); **`15.55 ms`** `usage` (3.3 MB JSONL); **`11.09 ms`** `pools` | Apple M5 Max (`-ldflags="-s -w"`) vs Python 3.11 stdlib (`142.59 ms` preview / `53.76 ms` guard). Static binary: **`6.8 MB`** macOS arm64 / **`7.2 MB`** Linux amd64, **`0`** third-party deps. |
 | **Realized Fresh-Input Savings** | **`17.5% - 28.2%`** | Full-scope fresh input tokens saved after deducting re-read clawback across multi-session observational runs (`2,403` to `11,046` AGY steps); **not** a causal A/B test. |
 | **Cache-Read Reduction & Stability** | **`25.5% - 34.4%`** avoided; **`96.4% - 96.7%`** prompt-cache hit | Cache hit rate measures prompt-cache stability (`0` bridge-caused cache resets), distinct from realized token savings. Scoped Sidecar lookups return in **`<2ms`** (`79% - 86%` hit rate). |
 | **2-Tab Parallel Warm Pool** | **`32.3s`** wall time for 2 concurrent tasks | Live 2-way concurrent run: Task A (`23.6s` on `p1`, SPA reset) + Task B (`31.7s` on `p2`) overlapped cleanly with zero `POOL_BUSY` queueing (`p50 ~17s / p95 ~28s` steady-state Web relay). |
