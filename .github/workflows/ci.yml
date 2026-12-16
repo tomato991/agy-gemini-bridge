@@ -71,7 +71,8 @@ jobs:
             tests/test_wave10_*.py \
             tests/test_wave11_*.py \
             tests/test_wave12_*.py \
-            tests/test_wave13_*.py
+            tests/test_wave13_*.py \
+            tests/test_v360_tier1_cli.py
 
       - name: Run Cross-Platform Multi-Host & Plugin Suite (macOS / Windows)
         if: matrix.suite == 'cross-platform'
@@ -79,3 +80,26 @@ jobs:
           AGY_BRIDGE_NO_LAUNCH: "1"
           AGY_BRIDGE_SKIP_SERVICE_ACTIVATE: "1"
         run: pytest -q test_v300_cli_docs.py tests/test_wave10_cpt_metrics.py tests/test_wave11_opencode_plugin.py tests/test_wave12_oneclick_deploy.py tests/test_wave13_opencode_and_pi_plugins.py tests/test_wave13_ultra_hosts_wiring.py tests/test_wave13_telemetry_closure.py
+
+  go-phase1:
+    name: Go Phase 1 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go 1.22
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - name: Go vet, race tests & static build
+        working-directory: go
+        run: |
+          go vet ./...
+          go test -race -cover ./...
+          go build -ldflags="-s -w" ./cmd/agy-bridge

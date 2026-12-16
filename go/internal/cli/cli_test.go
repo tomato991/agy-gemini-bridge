@@ -93,3 +93,36 @@ func TestPreviewRejectsTraversalAndUnknownOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestSkillPrefixNormalizationAndStandaloneFallback(t *testing.T) {
+	text := invoke(t, "run", "--preview", "--skill", "@agy-bridge-auditor", "hello")
+	var row map[string]any
+	if err := json.Unmarshal([]byte(text), &row); err != nil || row["skill"] != "agy-bridge-auditor" {
+		t.Fatalf("expected stripped @ skill, got %s (%v)", text, err)
+	}
+	t.Setenv("AGY_BRIDGE_PYTHON_REPO", t.TempDir())
+	var out, errOut bytes.Buffer
+	if rc := run([]string{"analytics"}, strings.NewReader(""), &out, &errOut); rc != 2 {
+		t.Fatalf("expected exit 2 without python fallback, got rc=%d err=%s", rc, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "AGY_BRIDGE_PYTHON_REPO") {
+		t.Fatalf("expected actionable fallback error, got %q", errOut.String())
+	}
+}
+
+func TestStandaloneMCPServerBridgeRunPreview(t *testing.T) {
+	t.Setenv("AGY_MCP_ACTIVE_EPOCH_FILE", filepath.Join(t.TempDir(), "missing_epoch.json"))
+	in := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bridge_run","arguments":{"instructions":"audit sk-secret999","preview":true,"skill":"@agy-bridge-auditor","tool_mode":"deep_research"}}}`,
+	}, "\n") + "\n"
+	var out, errOut bytes.Buffer
+	if rc := run([]string{"mcp-server"}, strings.NewReader(in), &out, &errOut); rc != 0 {
+		t.Fatalf("mcp-server failed rc=%d err=%s", rc, errOut.String())
+	}
+	s := out.String()
+	if strings.Contains(s, "sk-secret999") || !strings.Contains(s, `"bridge_run"`) || !strings.Contains(s, `PREVIEW`) {
+		t.Fatalf("unexpected mcp-server output: %s", s)
+	}
+}

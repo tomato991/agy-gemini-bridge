@@ -236,10 +236,10 @@ func TestConcurrentEvaluate(t *testing.T) {
 }
 
 func TestRelayGemini(t *testing.T) {
-	for _, mode := range []string{"task", "unknown", "deep_research", "canvas"} {
+	for _, mode := range []string{"task", "unknown", "deep_research", "canvas", "none_skill"} {
 		t.Run(mode, func(t *testing.T) {
 			blocked := mode == "task" || mode == "unknown"
-			var sent, polls, drConfirms atomic.Int32
+			var sent, polls, drConfirms, skillCalls atomic.Int32
 			addr := mock(t, "/devtools/browser/111", func(c net.Conn, q cmd) {
 				switch q.Method {
 				case "Target.createTarget":
@@ -266,10 +266,20 @@ func TestRelayGemini(t *testing.T) {
 					surf := "chat"
 					if blocked {
 						surf = mode
+					} else if mode == "none_skill" {
+						surf = "none"
 					}
 					v = map[string]string{"active_surface": surf}
 				case blocked && strings.Contains(expr, "d."):
 					t.Error("unsafe action")
+				case strings.Contains(expr, "d.selectSkillSlash"):
+					if mode == "none_skill" {
+						if !strings.Contains(expr, `"append":true`) || !strings.Contains(expr, `skillName:arg.skill`) {
+							t.Errorf("expected append:true and skillName in expr: %s", expr)
+						}
+						skillCalls.Add(1)
+					}
+					v = true
 				case strings.Contains(expr, "d.send()"):
 					sent.Add(1)
 					v = 2
@@ -294,7 +304,12 @@ func TestRelayGemini(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			out, err := c.RelayGemini(ctx, RelayRequest{Prompt: "a\n\"b", ToolMode: mode, DomJS: "()=>({__v:5})"})
+			req := RelayRequest{Prompt: "a\n\"b", ToolMode: mode, DomJS: "()=>({__v:5})"}
+			if mode == "none_skill" {
+				req.ToolMode = ""
+				req.Skill = "agy-bridge-auditor"
+			}
+			out, err := c.RelayGemini(ctx, req)
 			if blocked {
 				if err == nil || !strings.Contains(err.Error(), "Task") {
 					t.Fatal("expected refusal", err)
@@ -303,6 +318,9 @@ func TestRelayGemini(t *testing.T) {
 			}
 			if err != nil || out.Text != "answer" || sent.Load() != 1 || polls.Load() < 3 {
 				t.Fatal(out, err)
+			}
+			if mode == "none_skill" && skillCalls.Load() != 1 {
+				t.Fatalf("expected 1 skill call, got %d", skillCalls.Load())
 			}
 			if mode == "canvas" && string(out.CanvasArtifact) != `{"body":"artifact"}` {
 				t.Fatal("canvas")
