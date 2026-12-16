@@ -567,8 +567,12 @@ def evaluate_governor(
         loc_rsn: str,
         web_cb_rsn: str = "",
         web_ch: str = "",
+        eff_free_slots: Optional[int] = None,
+        eff_max_slots: Optional[int] = None,
+        eff_sidecar_cap: Optional[int] = None,
+        warm_pool_seats: Optional[int] = None,
     ) -> Dict[str, Any]:
-        return {
+        out = {
             "web_allowed": bool(web_ok),
             "web_reason": web_rsn,
             "web_channel": web_ch,
@@ -577,18 +581,21 @@ def evaluate_governor(
             "local_reason": loc_rsn,
             "local_llm_model": eff_cfg.get("local_llm_model"),
             "metrics_scope": "macos_alignment_only" if sys.platform == "darwin" else sys.platform,
-            "free_slots": int(free_slots),
-            "max_slots": int(max_slots),
+            "free_slots": int(free_slots if eff_free_slots is None else eff_free_slots),
+            "max_slots": int(max_slots if eff_max_slots is None else eff_max_slots),
             "heavy_busy": int(heavy_busy),
             "p0_active": int(p0_active),
             "sidecar_active": int(sidecar_web_active),
-            "sidecar_cap": int(sidecar_cap),
+            "sidecar_cap": int(sidecar_cap if eff_sidecar_cap is None else eff_sidecar_cap),
             "p1_pace_s": float(p1_pace),
             "p2_pace_s": float(p2_pace),
             "next_p1_in_s": float(next_p1_in_s),
             "next_p1_local_in_s": float(next_p1_local_in_s),
             "next_p2_in_s": float(next_p2_in_s),
         }
+        if warm_pool_seats is not None:
+            out["warm_pool_seats"] = int(warm_pool_seats)
+        return out
 
     # Global hard pauses fail-closed for both Web and Local pools.
     if str(eff_cfg.get("mode") or "").strip().lower() == "off":
@@ -608,15 +615,22 @@ def evaluate_governor(
         if lh is None:
             pr = _try_mod("pool_router")
             if pr is not None and hasattr(pr, "probe_local_llm_cached"):
+                probe_cfg = dict(eff_cfg)
+                probe_cfg["local_llm_health_ttl_s"] = min(30.0, float(probe_cfg.get("local_llm_health_ttl_s") or 30.0))
                 if sys.platform == "darwin" and hasattr(pr, "detect_host_capability_profile"):
-                    profile = pr.detect_host_capability_profile(cfg=eff_cfg, write_cache=True)
-                    eff_cfg.update({k: profile[k] for k in ("local_llm_url", "local_llm_model")})
-                llm_url = str(eff_cfg.get("local_llm_url") or getattr(pr, "DEFAULT_LOCAL_LLM_URL", "http://127.0.0.1:11435/v1/chat/completions"))
-                ttl_s = min(LOCAL_HEALTH_REFRESH_S, float(eff_cfg.get("local_llm_health_ttl_s") or LOCAL_HEALTH_REFRESH_S))
+                    profile = pr.detect_host_capability_profile(cfg=probe_cfg, write_cache=True)
+                    if profile.get("local_llm_source") == "omlx" or not str(eff_cfg.get("local_llm_url") or "").strip():
+                        for k in ("local_llm_url", "local_llm_model", "local_llm_api_key_env"):
+                            if profile.get(k):
+                                probe_cfg[k] = profile[k]
+                                if profile.get("local_llm_source") == "omlx":
+                                    eff_cfg[k] = profile[k]
+                llm_url = str(probe_cfg.get("local_llm_url") or getattr(pr, "DEFAULT_LOCAL_LLM_URL", "http://127.0.0.1:11435/v1/chat/completions"))
+                ttl_s = min(LOCAL_HEALTH_REFRESH_S, float(probe_cfg.get("local_llm_health_ttl_s") or LOCAL_HEALTH_REFRESH_S))
                 lh_kw: Dict[str, Any] = {"llm_url": llm_url, "ttl_s": ttl_s, "allow_live_probe": True}
                 if _fn_accepts_kwarg(pr.probe_local_llm_cached, "probe_timeout_s"):
-                    lh_kw["probe_timeout_s"] = 0.15
-                api_key_env = str(eff_cfg.get("local_llm_api_key_env") or "").strip() or None
+                    lh_kw["probe_timeout_s"] = 1.0
+                api_key_env = str(probe_cfg.get("local_llm_api_key_env") or "").strip() or None
                 if api_key_env and _fn_accepts_kwarg(pr.probe_local_llm_cached, "api_key_env"):
                     lh_kw["api_key_env"] = api_key_env
                 with contextlib.suppress(Exception):
@@ -627,7 +641,8 @@ def evaluate_governor(
                 local_reason = "ok"
             else:
                 info = lh[1] if isinstance(lh[1], Mapping) else {}
-                local_reason = str(info.get("reason") or "local_llm_unhealthy")
+                raw_rsn = str(info.get("reason") or "local_llm_unhealthy")
+                local_reason = f"auth_rejected:{raw_rsn}" if raw_rsn in ("http_401", "http_403") else raw_rsn
 
     # Host-wide Web breaker and Chrome proxy split-brain check (fail-closed for Web, Local stays independent).
     wb = web_breaker if web_breaker is not None else _read_web_breaker_state(b_root, eff_now)
@@ -660,12 +675,43 @@ def evaluate_governor(
     if legacy_held:
         return _result(False, "legacy_lock_held", local_allowed, local_reason)
 
-    # SAFETY: Strictly reserve >= 1 free slot for P0 foreground traffic at all times.
-    if free_slots < 2:
-        return _result(False, f"insufficient_free_slots:{free_slots}<2", local_allowed, local_reason)
+    # Align warm-pool seat budget on ego-browser so Sidecar never saturates all warm tabs and starves P0 foreground jobs.
+    eff_max_slots = max_slots
+    eff_free_slots = free_slots
+    eff_sidecar_cap = sidecar_cap
+    warm_pool_seats: Optional[int] = None
+    if web_channel in ("ego-browser", "ego-browser-warm"):
+        raw_pool = _opt_int(eff_cfg.get("relay_pool_size"))
+        warm_pool_seats = max(1, min(8, raw_pool if raw_pool is not None else 2))
+        eff_max_slots = min(max_slots, warm_pool_seats)
+        live_web_busy = max(busy_slots, p0_bg_web + sidecar_web_active)
+        eff_free_slots = max(0, eff_max_slots - live_web_busy)
+        eff_sidecar_cap = min(sidecar_cap, max(1, eff_max_slots - 1))
 
-    if sidecar_web_active >= sidecar_cap:
-        return _result(False, f"sidecar_concurrency_cap:{sidecar_web_active}>={sidecar_cap}", local_allowed, local_reason)
+    # SAFETY: Strictly reserve >= 1 free slot for P0 foreground traffic at all times.
+    if eff_free_slots < 2:
+        return _result(
+            False,
+            f"insufficient_free_slots:{eff_free_slots}<2",
+            local_allowed,
+            local_reason,
+            eff_free_slots=eff_free_slots,
+            eff_max_slots=eff_max_slots,
+            eff_sidecar_cap=eff_sidecar_cap,
+            warm_pool_seats=warm_pool_seats,
+        )
+
+    if sidecar_web_active >= eff_sidecar_cap:
+        return _result(
+            False,
+            f"sidecar_concurrency_cap:{sidecar_web_active}>={eff_sidecar_cap}",
+            local_allowed,
+            local_reason,
+            eff_free_slots=eff_free_slots,
+            eff_max_slots=eff_max_slots,
+            eff_sidecar_cap=eff_sidecar_cap,
+            warm_pool_seats=warm_pool_seats,
+        )
 
     acct_pool = account_pool
     if acct_pool is None:
@@ -674,12 +720,12 @@ def evaluate_governor(
             with contextlib.suppress(Exception):
                 acct_pool = pr.get_account_pool_status(b_root, cfg=eff_cfg)
     if not isinstance(acct_pool, Mapping):
-        return _result(False, "account_pool_unavailable", local_allowed, local_reason)
+        return _result(False, "account_pool_unavailable", local_allowed, local_reason, eff_free_slots=eff_free_slots, eff_max_slots=eff_max_slots, eff_sidecar_cap=eff_sidecar_cap, warm_pool_seats=warm_pool_seats)
     # INV-W9-4: Single-account errors/cooldowns/quarantines are isolated per account as long as >= 1 healthy account exists.
     if int(acct_pool.get("healthy_accounts") or 0) <= 0:
-        return _result(False, "no_healthy_accounts", local_allowed, local_reason)
+        return _result(False, "no_healthy_accounts", local_allowed, local_reason, eff_free_slots=eff_free_slots, eff_max_slots=eff_max_slots, eff_sidecar_cap=eff_sidecar_cap, warm_pool_seats=warm_pool_seats)
 
-    return _result(True, "ok", local_allowed, local_reason, web_ch=web_channel)
+    return _result(True, "ok", local_allowed, local_reason, web_ch=web_channel, eff_free_slots=eff_free_slots, eff_max_slots=eff_max_slots, eff_sidecar_cap=eff_sidecar_cap, warm_pool_seats=warm_pool_seats)
 
 
 def _prune_archive_dir(adir: Path, max_entries: int = ARCHIVE_MAX_ENTRIES, *, ext: str = ".meta.json") -> None:

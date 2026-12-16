@@ -193,12 +193,36 @@ def _send_ipc_request(sock_path: Path, payload: Dict[str, Any], *, timeout: floa
         with contextlib.suppress(OSError):
             sock.close()
 
+def _resolve_tab_recycle_turns() -> int:
+    raw = str(os.environ.get("AGY_BRIDGE_TAB_RECYCLE_TURNS") or "").strip()
+    if raw:
+        with contextlib.suppress(ValueError):
+            val = int(raw)
+            return 0 if val <= 0 else max(5, min(200, val))
+    return 25
+
+
+def _is_background_relay_request(params: Dict[str, Any]) -> bool:
+    prio = params.get("priority")
+    if isinstance(prio, int) and not isinstance(prio, bool):
+        if prio > 0:
+            return True
+    elif isinstance(prio, str) and prio.strip().lower() in ("1", "low", "background", "sidecar"):
+        return True
+    for k in ("caller_kind", "source"):
+        v = str(params.get(k) or "").strip().lower()
+        if v.startswith("swarm_sidecar") or v in ("sidecar", "background"):
+            return True
+    return False
+
+
 def _build_warm_pool_worker_script(*, worker_sock_path: str, task_space_name: str, pool_size: int, default_gemini_url: str, prewarm_on_start: bool = True) -> str:
     """Build the long-lived Node.js worker script for `ego-browser nodejs`."""
-    state_js = 'const pageNames = Array.from({ length: POOL_SIZE }, (_, i) => "p" + String(i + 1)), pages = new Map(), tabStates = new Map();\nlet task = null;\nfunction initTabState(tabId) { const st = { tab_id: tabId, warm: false, healthy: true, active_model: "", active_thinking: "", gemini_url: DEFAULT_GEMINI_URL, chat_url: "", uses: 0, last_error: "", last_used_at: null }; tabStates.set(tabId, st); return st; }\nfunction invalidateTabState(tabId, errMsg) { const st = tabStates.get(tabId) || initTabState(tabId); st.warm = false; st.healthy = false; st.active_model = ""; st.active_thinking = ""; st.last_error = String(errMsg || ""); return st; }\n'
+    recycle_turns = _resolve_tab_recycle_turns()
+    state_js = 'const pageNames = Array.from({ length: POOL_SIZE }, (_, i) => "p" + String(i + 1)), pages = new Map(), tabStates = new Map();\nlet task = null;\nfunction initTabState(tabId) { const st = { tab_id: tabId, warm: false, healthy: true, active_model: "", active_thinking: "", gemini_url: DEFAULT_GEMINI_URL, chat_url: "", uses: 0, recycles: 0, needs_recycle: false, renderer_hung: false, last_recycled_at: 0, last_error: "", last_used_at: null }; tabStates.set(tabId, st); return st; }\nfunction invalidateTabState(tabId, errMsg) { const st = tabStates.get(tabId) || initTabState(tabId); st.warm = false; st.healthy = false; st.active_model = ""; st.active_thinking = ""; st.last_error = String(errMsg || ""); return st; }\n'
     cfg_defs = "\n".join([
         'const fs = await import("node:fs"); const net = await import("node:net"); const path = await import("node:path");',
-        f"const WORKER_SOCK_PATH = {json.dumps(worker_sock_path)}, TASK_SPACE_NAME = {json.dumps(task_space_name)}, POOL_SIZE = {int(pool_size)}, DEFAULT_GEMINI_URL = {json.dumps(default_gemini_url)}, PREWARM_ON_START = {'true' if prewarm_on_start else 'false'}, NEW_CHAT_SELECTORS = {json.dumps(list(NEW_CHAT_SELECTORS))};",
+        f"const WORKER_SOCK_PATH = {json.dumps(worker_sock_path)}, TASK_SPACE_NAME = {json.dumps(task_space_name)}, POOL_SIZE = {int(pool_size)}, DEFAULT_GEMINI_URL = {json.dumps(default_gemini_url)}, PREWARM_ON_START = {'true' if prewarm_on_start else 'false'}, TAB_RECYCLE_TURNS = {int(recycle_turns)}, TAB_RECYCLE_COOLDOWN_MS = 30000, NEW_CHAT_SELECTORS = {json.dumps(list(NEW_CHAT_SELECTORS))};",
         state_js,
         web_relay._build_ego_shared_js_defs(),
     ])
@@ -206,7 +230,25 @@ def _build_warm_pool_worker_script(*, worker_sock_path: str, task_space_name: st
 function isCustomGemUrl(url) { return String(url || "").includes("/gem/"); }
 function accountPrefix(pathname) { const m = String(pathname || "").match(/^(\/u\/\d+)(?:\/|$)/); return m ? m[1] : ""; }
 function sameGeminiRoute(curUrl, targetUrl) { try { const a = new URL(curUrl), b = new URL(targetUrl); if (a.origin !== b.origin) return false; if (isCustomGemUrl(targetUrl)) return a.pathname === b.pathname; return /^(\/u\/\d+)?\/app(\/|$)/.test(a.pathname) && accountPrefix(a.pathname) === accountPrefix(b.pathname); } catch (_e) { return false; } }
+function isRendererHangError(msg) { return /page\.evaluate timed out|renderer stopped responding|target closed|execution context was destroyed/i.test(String(msg || "")); }
 async function resetTabForNewChat(page, tabState, targetUrl) {
+  const nowMs = Date.now(), turnHit = TAB_RECYCLE_TURNS > 0 && Number(tabState.uses || 0) >= TAB_RECYCLE_TURNS && (nowMs - Number(tabState.last_recycled_at || 0)) >= TAB_RECYCLE_COOLDOWN_MS, mustRecycle = Boolean(tabState.renderer_hung || tabState.needs_recycle || turnHit);
+  if (mustRecycle) {
+    const strategy = tabState.renderer_hung ? "hang_quarantine_recycle" : (tabState.needs_recycle ? "stalled_recycle" : "turn_watermark_recycle");
+    let activePage = page;
+    if (tabState.renderer_hung && task && typeof task.newPage === "function") {
+      try {
+        const fresh = await task.newPage();
+        try { if (page && typeof page.close === "function") await page.close(); } catch (_eClose) {}
+        pages.set(tabState.tab_id, fresh);
+        activePage = fresh;
+        if (fresh && fresh.label) tabState.page_label = String(fresh.label);
+      } catch (_eReplace) {}
+    }
+    await gotoGemini(activePage, targetUrl);
+    tabState.uses = 0; tabState.active_model = ""; tabState.active_thinking = ""; tabState.needs_recycle = false; tabState.renderer_hung = false; tabState.last_recycled_at = nowMs; tabState.recycles = Number(tabState.recycles || 0) + 1;
+    return { spaResetUsed: false, strategy, page: activePage };
+  }
   const curUrl = await page.url().catch(() => ""), canTrySpa = Boolean(tabState.warm && tabState.healthy && !isCustomGemUrl(targetUrl) && sameGeminiRoute(curUrl, targetUrl));
   if (canTrySpa) {
     const preCheck = await page.evaluate(({ previewSelectors }) => {
@@ -214,16 +256,16 @@ async function resetTabForNewChat(page, tabState, targetUrl) {
       let previews = 0; for (const sel of previewSelectors) try { document.querySelectorAll(sel).forEach((el) => { const r = el.getBoundingClientRect(), st = getComputedStyle(el); if (r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden") previews += 1; }); } catch (_e) {}
       return { boxVis, boxEmpty, responses, previews, isBaseApp: /^(\/u\/\d+)?\/app\/?$/.test(location.pathname || "") };
     }, { previewSelectors: UPLOAD_PREVIEW_SELECTORS });
-    if (preCheck && preCheck.boxVis && preCheck.boxEmpty && preCheck.responses === 0 && preCheck.previews === 0 && preCheck.isBaseApp) return { spaResetUsed: true, strategy: "already_clean" };
+    if (preCheck && preCheck.boxVis && preCheck.boxEmpty && preCheck.responses === 0 && preCheck.previews === 0 && preCheck.isBaseApp) return { spaResetUsed: true, strategy: "already_clean", page };
     const clickedNewChat = await page.evaluate(({ selectors }) => { for (const sel of selectors) for (const el of Array.from(document.querySelectorAll(sel))) { const r = el.getBoundingClientRect(), st = getComputedStyle(el), dis = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || el.classList.contains("mat-mdc-button-disabled"); if (r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && !dis) { el.click(); return { clicked: true, selector: sel }; } } return { clicked: false, selector: "" }; }, { selectors: NEW_CHAT_SELECTORS });
     if (clickedNewChat && clickedNewChat.clicked) {
       try {
         await page.waitForFunction(({ previewSelectors }) => { if (document.querySelectorAll('model-response, [data-test-id="model-response"]').length !== 0) return false; const box = document.querySelector('rich-textarea div[role="textbox"], rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], [data-test-id="prompt-input"][contenteditable="true"]'), r = box ? box.getBoundingClientRect() : null; if (!r || r.width <= 0 || r.height <= 0) return false; for (const sel of previewSelectors) try { if (Array.from(document.querySelectorAll(sel)).some((el) => { const pr = el.getBoundingClientRect(), ps = getComputedStyle(el); return pr.width > 0 && pr.height > 0 && ps.display !== "none" && ps.visibility !== "hidden"; })) return false; } catch (_e) {} return true; }, { previewSelectors: UPLOAD_PREVIEW_SELECTORS }, { timeout: 4000, polling: 50 });
-        return { spaResetUsed: true, strategy: "spa_new_chat" };
+        return { spaResetUsed: true, strategy: "spa_new_chat", page };
       } catch (_eSpaTimeout) {}
     }
   }
-  await gotoGemini(page, targetUrl); tabState.active_model = ""; tabState.active_thinking = ""; return { spaResetUsed: false, strategy: canTrySpa ? "goto_fallback" : "cold_goto" };
+  await gotoGemini(page, targetUrl); tabState.active_model = ""; tabState.active_thinking = ""; return { spaResetUsed: false, strategy: canTrySpa ? "goto_fallback" : "cold_goto", page };
 }
 function failTab(tabId, tabState, code, msg, extra = {}) { const inv = extra.invalidate !== false; if (inv) invalidateTabState(tabId, extra.stateErr || msg); return { ok: false, error_code: code, auth_error: Boolean(extra.auth_error), upload_error: Boolean(extra.upload_error), tab_id: tabId, tab_invalidated: inv, error: String(msg || ""), ...(extra.timeout_error ? { timeout_error: true } : {}), ...(extra.partial_md !== undefined ? { partial_md: extra.partial_md, partial_chars: extra.partial_md.length } : {}), ...(extra.chat_url !== undefined ? { chat_url: extra.chat_url } : {}), ...(extra.surface_guard ? { surface_guard: extra.surface_guard } : {}), ...(tabState ? { tab_state: tabState } : {}) }; }
 async function extractMd(page, minIdx) { return await page.evaluate(({ fnSrc, selectors, minIdx: m }) => (eval("(" + fnSrc + ")")({ selectors, minIndex: m }) || "").trim(), { fnSrc: EXTRACT_JS_SRC, selectors: RESPONSE_SELECTORS, minIdx }); }
@@ -238,7 +280,9 @@ async function handleRelay(params) {
   if (!page) return failTab(tabId, null, "TAB_NOT_FOUND", "Warm pool tab not initialized: " + tabId, { invalidate: false });
   page.__agyLastSurfaceGuard = null;
   try {
-    const tNewChatStart = Date.now(), resetInfo = await resetTabForNewChat(page, tabState, targetUrl), tNewChatEnd = Date.now(), tReadyStart = Date.now(), r0 = await waitReady(page, 45000), tReadyEnd = Date.now();
+    const tNewChatStart = Date.now(), resetInfo = await resetTabForNewChat(page, tabState, targetUrl);
+    if (resetInfo && resetInfo.page) page = resetInfo.page;
+    const tNewChatEnd = Date.now(), tReadyStart = Date.now(), r0 = await waitReady(page, 45000), tReadyEnd = Date.now();
     if (!r0.ok) { const isAuth = ["redirect:", "auth_gate:", "signin_required"].some((k) => r0.reason.includes(k)); return failTab(tabId, tabState, isAuth ? "AUTH_ERROR" : "READY_TIMEOUT", r0.reason, { auth_error: isAuth }); }
     tabState.warm = true; tabState.healthy = true; tabState.gemini_url = targetUrl; let idx = 0, lastErr = "", newChatMs = Math.max(0, tNewChatEnd - tNewChatStart), readyMs = Math.max(0, tReadyEnd - tReadyStart);
     while (idx < candidates.length) {
@@ -253,11 +297,11 @@ async function handleRelay(params) {
       if (waitOut.status === "mid_stream_timeout") { let partialMd = ""; try { partialMd = await extractMd(page, initialCount); } catch (_e) {} const chatUrl = await Promise.resolve(page.url()).catch(() => ""); return failTab(tabId, tabState, "TIMEOUT_ERROR", timeoutHintMsg("Timed out mid-stream while Gemini was still generating", taskId, retryTimeoutS, chatUrl, "If Web Gemini finished in Chrome, recover via"), { stateErr: "mid_stream_timeout", timeout_error: true, partial_md: partialMd, chat_url: chatUrl, surface_guard: page.__agyLastSurfaceGuard || null }); }
       const extractMinIdx = (waitOut.probe && typeof waitOut.probe.activeIdx === "number" && waitOut.probe.activeIdx >= 0) ? waitOut.probe.activeIdx : initialCount, tExtractStart = Date.now(), resultMd = await extractMd(page, extractMinIdx), savedAssets = await saveGeneratedAssets(page, extractMinIdx, assetsOutDir), tExtractEnd = Date.now();
       if (!resultMd && !savedAssets.length) { const chatUrl = await Promise.resolve(page.url()).catch(() => ""); return failTab(tabId, tabState, "TIMEOUT_ERROR", timeoutHintMsg("Timed out waiting for Gemini response via warm pool", taskId, retryTimeoutS, chatUrl, "Recover via"), { stateErr: "empty_response", timeout_error: true, partial_md: "", chat_url: chatUrl, surface_guard: page.__agyLastSurfaceGuard || null }); }
-      const chatUrl = await page.url().catch(() => ""), totalMs = Math.max(0, tExtractEnd - started); tabState.uses += 1; tabState.chat_url = chatUrl; tabState.last_error = ""; tabState.last_used_at = new Date().toISOString();
+      const chatUrl = await page.url().catch(() => ""), totalMs = Math.max(0, tExtractEnd - started); tabState.uses += 1; tabState.chat_url = chatUrl; tabState.last_error = ""; tabState.last_used_at = new Date().toISOString(); if (page.__agyLastSurfaceGuard && page.__agyLastSurfaceGuard.renderer_stalled) tabState.needs_recycle = true;
       return { ok: true, tab_id: tabId, spa_reset_used: Boolean(resetInfo.spaResetUsed), reset_strategy: String(resetInfo.strategy || ""), result_md: resultMd || ("# Result: " + taskId + "\n\nGenerated " + savedAssets.length + " visual asset(s).\n"), selected_model: pickedName, fallback_used: fallbackUsed, model_skipped: Boolean(skipped), wait_reason: String(waitOut.reason || ""), recovered_on_quiescence: Boolean(waitOut.quiescenceRecovered), possible_truncation: Boolean(waitOut.possibleTruncation), stall_recovered: Number(waitOut.stallRecovered || 0), latency_s: Math.round((totalMs / 1000) * 1000) / 1000, timing_ms: { new_chat_ms: newChatMs, ready_ms: readyMs, model_ms: Math.max(0, tModelEnd - tModelStart), upload_ms: Math.max(0, tUploadEnd - tUploadStart), send_ms: Math.max(0, tSendEnd - tSendStart), llm_and_wait_ms: Math.max(0, tLlmEnd - attemptStart), extract_ms: Math.max(0, tExtractEnd - tExtractStart), total_ms: totalMs }, saved_assets: savedAssets, chat_url: chatUrl, surface_guard: page.__agyLastSurfaceGuard || null, tab_state: tabState };
     }
     return failTab(tabId, tabState, "RELAY_ERROR", lastErr || "All Gemini model candidates failed", { stateErr: lastErr || "all_model_candidates_failed" });
-  } catch (err) { const msg = String(err && err.message ? err.message : err); const sg = (err && err.surfaceGuard) || page.__agyLastSurfaceGuard || null; if (msg.startsWith("AUTH_ERROR:")) return failTab(tabId, tabState, "AUTH_ERROR", msg.slice(11), { auth_error: true, surface_guard: sg }); if (msg.startsWith("UPLOAD_ERROR:")) { try { await gotoGemini(page, targetUrl); } catch (_eReset) {} return failTab(tabId, tabState, "UPLOAD_ERROR", msg.slice(13), { upload_error: true, surface_guard: sg }); } return failTab(tabId, tabState, "RELAY_ERROR", msg, { surface_guard: sg }); }
+  } catch (err) { const msg = String(err && err.message ? err.message : err); const sg = (err && err.surfaceGuard) || page.__agyLastSurfaceGuard || null; if (isRendererHangError(msg) || (sg && sg.renderer_stalled)) { tabState.renderer_hung = isRendererHangError(msg); tabState.needs_recycle = true; } if (msg.startsWith("AUTH_ERROR:")) return failTab(tabId, tabState, "AUTH_ERROR", msg.slice(11), { auth_error: true, surface_guard: sg }); if (msg.startsWith("UPLOAD_ERROR:")) { try { await gotoGemini(page, targetUrl); } catch (_eReset) {} return failTab(tabId, tabState, "UPLOAD_ERROR", msg.slice(13), { upload_error: true, surface_guard: sg }); } return failTab(tabId, tabState, "RELAY_ERROR", msg, { surface_guard: sg }); }
 }
 async function handleReset(params) {
   const targetTab = params && params.tab_id ? String(params.tab_id) : "", targetUrl = String((params && params.gemini_url) || DEFAULT_GEMINI_URL), ids = targetTab ? [targetTab] : pageNames.slice(), results = {};
@@ -537,6 +581,7 @@ class WarmPoolDaemon:
         self.default_gemini_url, self.prewarm_on_start = (default_gemini_url or "").strip() or web_relay.DEFAULT_GEMINI_URL, bool(prewarm_on_start)
         self._started_monotonic, self._started_iso = time.monotonic(), _utc_now_iso()
         self._last_activity_monotonic, self._requests_served, self._active_relays = self._started_monotonic, 0, 0
+        self._fg_waiters = 0
         self._cond, self._stop_event = threading.Condition(), threading.Event()
         self._tabs = {f"p{i}": TabSlot(tab_id=f"p{i}", gemini_url=self.default_gemini_url) for i in range(1, self.pool_size + 1)}
         self._keep_tabs_on_exit, self._server_sock = False, None
@@ -562,25 +607,36 @@ class WarmPoolDaemon:
             self._sync_tabs_from_worker(self._worker.start(startup_timeout=60.0).get("tabs"))
             self._write_pid_file()
 
-    def _acquire_tab(self, *, preferred_tab: Optional[str], model: str, thinking: str, gemini_url: str, task_id: str, wait_timeout: float = 30.0) -> TabSlot:
+    def _acquire_tab(self, *, preferred_tab: Optional[str], model: str, thinking: str, gemini_url: str, task_id: str, wait_timeout: float = 30.0, is_background: bool = False) -> TabSlot:
         deadline, want_model, want_think = time.monotonic() + max(1.0, float(wait_timeout)), (model or "").strip().lower(), (thinking or "").strip().lower()
         with self._cond:
-            while not self._stop_event.is_set():
-                chosen: Optional[TabSlot] = None
-                if preferred_tab:
-                    if (slot := self._tabs.get(preferred_tab)) is None:
-                        raise RelayDaemonError(f"Unknown tab_id {preferred_tab!r}", error_code="INVALID_TAB")
-                    if not slot.busy:
-                        chosen = slot
-                elif free_slots := [s for s in self._tabs.values() if not s.busy]:
-                    chosen = min(free_slots, key=lambda s: (0 if s.healthy else 1, 0 if s.warm else 1, 0 if s.gemini_url == gemini_url else 1, 0 if (s.active_model.lower() == want_model and (not want_think or s.active_thinking.lower() == want_think)) else 1, s.tab_id))
-                if chosen is not None:
-                    chosen.busy, chosen.active_task_id = True, task_id
-                    self._active_relays += 1
-                    return chosen
-                if (remaining := deadline - time.monotonic()) <= 0:
-                    raise RelayDaemonError(f"All {self.pool_size} warm pool tab(s) are busy; timed out waiting for a free tab", error_code="POOL_BUSY")
-                self._cond.wait(timeout=min(0.5, remaining))
+            if not is_background:
+                self._fg_waiters += 1
+            try:
+                while not self._stop_event.is_set():
+                    chosen: Optional[TabSlot] = None
+                    if preferred_tab:
+                        if (slot := self._tabs.get(preferred_tab)) is None:
+                            raise RelayDaemonError(f"Unknown tab_id {preferred_tab!r}", error_code="INVALID_TAB")
+                        if not slot.busy and (not is_background or self._fg_waiters == 0):
+                            chosen = slot
+                    elif free_slots := [s for s in self._tabs.values() if not s.busy]:
+                        bg_blocked = is_background and (self._fg_waiters > 0 or (self.pool_size >= 2 and len(free_slots) <= 1))
+                        if not bg_blocked:
+                            chosen = min(free_slots, key=lambda s: (0 if s.healthy else 1, 0 if s.warm else 1, 0 if s.gemini_url == gemini_url else 1, 0 if (s.active_model.lower() == want_model and (not want_think or s.active_thinking.lower() == want_think)) else 1, s.tab_id))
+                    if chosen is not None:
+                        chosen.busy, chosen.active_task_id = True, task_id
+                        self._active_relays += 1
+                        return chosen
+                    if (remaining := deadline - time.monotonic()) <= 0:
+                        if is_background and self.pool_size >= 2 and any(not s.busy for s in self._tabs.values()):
+                            raise RelayDaemonError(f"Remaining warm pool tab reserved for P0 foreground traffic (pool_size={self.pool_size})", error_code="POOL_RESERVED_FOR_P0")
+                        raise RelayDaemonError(f"All {self.pool_size} warm pool tab(s) are busy; timed out waiting for a free tab", error_code="POOL_BUSY")
+                    self._cond.wait(timeout=min(0.5, remaining))
+            finally:
+                if not is_background:
+                    self._fg_waiters = max(0, self._fg_waiters - 1)
+                    self._cond.notify_all()
         raise RelayDaemonError("Warm relay daemon is shutting down", error_code="SHUTTING_DOWN")
 
     def _release_tab(self, slot: TabSlot, worker_tab_state: Optional[Dict[str, Any]] = None) -> None:
@@ -610,7 +666,8 @@ class WarmPoolDaemon:
         gemini_url = str(params.get("gemini_url") or self.default_gemini_url).strip() or self.default_gemini_url
         preferred_tab, timeout_s, candidates = str(params.get("tab_id") or "").strip() or None, max(15, int(params.get("timeout") or 240)), web_relay._build_harness_model_candidates(model)
         default_wait = min(90.0, max(60.0, float(timeout_s) * 0.25))
-        slot = self._acquire_tab(preferred_tab=preferred_tab, model=model, thinking=thinking, gemini_url=gemini_url, task_id=task_id, wait_timeout=max(5.0, float(params.get("acquire_timeout") or default_wait)))
+        is_bg = _is_background_relay_request(params)
+        slot = self._acquire_tab(preferred_tab=preferred_tab, model=model, thinking=thinking, gemini_url=gemini_url, task_id=task_id, wait_timeout=max(5.0, float(params.get("acquire_timeout") or default_wait)), **({"is_background": True} if is_bg else {}))
         worker_tab_state: Optional[Dict[str, Any]] = None
         try:
             self._touch_activity()
@@ -797,16 +854,18 @@ def daemon_stop(*, sock_path: Optional[Union[str, Path]] = None, keep_tabs: bool
         _cleanup_stale_daemon_files(sock, pid_path)
         return {"ok": True, "stopped": True, "stale_cleaned": True}
 
-def relay_via_warm_pool(task_id: str, task_text: str, *, snapshot_path: Optional[Path] = None, extra_attachments: Sequence[Path] = (), assets_out_dir: Optional[Path] = None, gemini_url: str = web_relay.DEFAULT_GEMINI_URL, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 240, tool_mode: str = "", upload_timeout: float = 30.0, debug_upload: bool = False, sock_path: Optional[Union[str, Path]] = None, auto_start: bool = True, pool_size: Optional[int] = None, tab_id: Optional[str] = None, upload_stall_fast_fail_s: Optional[float] = None, bridge_root: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+def relay_via_warm_pool(task_id: str, task_text: str, *, snapshot_path: Optional[Path] = None, extra_attachments: Sequence[Path] = (), assets_out_dir: Optional[Path] = None, gemini_url: str = web_relay.DEFAULT_GEMINI_URL, model: str = "4 Neon", thinking: str = "XHigh", timeout: int = 240, tool_mode: str = "", upload_timeout: float = 30.0, debug_upload: bool = False, sock_path: Optional[Union[str, Path]] = None, auto_start: bool = True, pool_size: Optional[int] = None, tab_id: Optional[str] = None, upload_stall_fast_fail_s: Optional[float] = None, bridge_root: Optional[Union[str, Path]] = None, priority: Optional[Union[int, str]] = None, caller_kind: Optional[str] = None) -> Dict[str, Any]:
     """Send a task over the persistent Warm Ego Lite Tab Pool daemon with fail-closed staging."""
     sock, target_url = resolve_socket_path(sock_path), (gemini_url or "").strip() or web_relay.DEFAULT_GEMINI_URL
     if auto_start:
         ensure_daemon_started(sock_path=sock, pool_size=pool_size, default_gemini_url=target_url)
+    eff_caller = str(caller_kind or os.environ.get("AGY_BRIDGE_CALLER_KIND") or os.environ.get("AGY_BRIDGE_SOURCE") or "").strip()
+    eff_prio = priority if priority is not None else ("background" if eff_caller.lower().startswith("swarm_sidecar") else None)
     with web_relay._stage_relay_attachments("agy_warm_upload_", snapshot_path, extra_attachments) as (specs, attach_chars):
         candidates = web_relay._build_harness_model_candidates(model)
         ipc_timeout = max(90.0, float(timeout) * max(2, len(candidates)) + float(web_relay.resolve_stream_grace_seconds(timeout)) + 60.0)
         started_at = time.monotonic()
-        resp = _send_ipc_request(sock, {"op": "relay", "params": {"tab_id": tab_id or "", "task_id": task_id, "task_text": task_text, "attachments": [str(s["upload_path"]) for s in specs], "assets_out_dir": str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None else "", "gemini_url": target_url, "model": model, "thinking": thinking, "timeout": int(timeout), "tool_mode": tool_mode or "", "upload_timeout": float(upload_timeout), "upload_stall_fast_fail_s": float(web_relay.resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s)), "debug_upload": bool(debug_upload)}}, timeout=ipc_timeout)
+        resp = _send_ipc_request(sock, {"op": "relay", "params": {"tab_id": tab_id or "", "task_id": task_id, "task_text": task_text, "attachments": [str(s["upload_path"]) for s in specs], "assets_out_dir": str(Path(assets_out_dir).expanduser().resolve()) if assets_out_dir is not None else "", "gemini_url": target_url, "model": model, "thinking": thinking, "timeout": int(timeout), "tool_mode": tool_mode or "", "upload_timeout": float(upload_timeout), "upload_stall_fast_fail_s": float(web_relay.resolve_upload_stall_fast_fail_seconds(upload_stall_fast_fail_s)), "debug_upload": bool(debug_upload), **({"priority": eff_prio} if eff_prio is not None else {}), **({"caller_kind": eff_caller} if eff_caller else {})}}, timeout=ipc_timeout)
         web_relay._record_surface_guard_from_payload(resp, channel="ego-browser-warm", bridge_root=bridge_root)
         if not resp.get("ok"):
             err_msg = str(resp.get("error") or f"Warm pool relay failed ({task_id})")
