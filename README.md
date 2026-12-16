@@ -90,7 +90,12 @@ The `go/` module (`v4.0.0-alpha2`, **zero third-party Go dependencies**, pure Go
 ### Build & Run in 10 Seconds
 
 ```bash
-# Build the zero-dependency static binary
+# Option A: One-line verified binary installer (macOS / Linux; checks SHA256SUMS.txt)
+curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install-go.sh | bash
+# Or build locally from source with zero external dependencies (5 OS/arch targets incl. Windows .exe):
+./install-go.sh --from-source
+
+# Option B: Direct go build
 cd go && go build -ldflags="-s -w" -o ~/.local/bin/agy-bridge-go ./cmd/agy-bridge
 
 # 1. Verify environment (Chrome CDP, embedded AGY_DOM_JS v5, local LLM)

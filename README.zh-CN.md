@@ -86,10 +86,15 @@ irm https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install.p
 
 `go/` 模块（`v4.0.0-alpha2`，**纯 Go 标准库、零第三方依赖**）直接编译为单个静态二进制（macOS arm64 **`6.8 MB`** / Linux amd64 **`7.2 MB`**）。个人用户可完全脱离 Python/Node 独立跑通原生 Web Gemini CDP 与 MCP 服务；重度用户则可启用常驻 Goroutine 热池守护进程与多账号路由，遇到尚未迁移的旧版重型命令时自动通过绞杀榕模式无感透传给 Python 引擎。
 
-### 10 秒编译并上手
+### 10 秒安装或源码编译
 
 ```bash
-# 编译零依赖单文件二进制
+# 方式 A：一行命令安装带 SHA-256 校验的静态二进制（macOS / Linux）
+curl -fsSL https://raw.githubusercontent.com/tomato991/agy-gemini-bridge/main/install-go.sh | bash
+# 或本地零依赖源码编译（全支持 macOS / Linux / Windows 5 大平台）：
+./install-go.sh --from-source
+
+# 方式 B：直接 go build
 cd go && go build -ldflags="-s -w" -o ~/.local/bin/agy-bridge-go ./cmd/agy-bridge
 
 # 1. 环境体检（探测 Chrome CDP、内置 AGY_DOM_JS v5 与本地模型）
