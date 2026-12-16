@@ -983,7 +983,7 @@ def _relay_via_ego_browser(task_id: str, task_text: str, snapshot_path: Optional
         except (rd.RelayDaemonAuthError, rd.RelayDaemonUploadError, rd.RelayDaemonTimeoutError) as exc:
             _raise_relay_error(exc)
         except rd.RelayDaemonError as exc:
-            if strict_warm_pool:
+            if strict_warm_pool or getattr(exc, "error_code", "") == "SKILL_NOT_FOUND" or "SKILL_NOT_FOUND" in str(exc):
                 _raise_relay_error(exc)
     return _call_web_channel("ego-browser", wr.relay_via_ego_browser, {"task_id": task_id, "task_text": task_text, "snapshot_path": snapshot_path, "extra_attachments": extra_attachments, "assets_out_dir": assets_out_dir, "gemini_url": gemini_url, "model": model, "thinking": thinking, "timeout": timeout, "tool_mode": tool_mode, **skill_kw}, task_id, rows)
 
@@ -1645,7 +1645,7 @@ def select_auto_mode(*, cdp_url: str = DEFAULT_CDP_URL, llm_url: str = DEFAULT_L
                 return "local-llm", "local_llm_fast_path"
     if hasattr(wr, "is_browser_harness_available") and wr.is_browser_harness_available():
         return "browser-harness", "browser_harness_available"
-    if _playwright_available() and _probe_cdp_reachable(cdp_url, active_port_file=active_port_file):
+    if not requires_web_ui and _playwright_available() and _probe_cdp_reachable(cdp_url, active_port_file=active_port_file):
         return "cdp", "cdp_reachable"
     if reuse_existing or no_launch:
         det = ""
@@ -1752,7 +1752,7 @@ def _run_relay_pipeline(c: Dict[str, Any]) -> Dict[str, Any]:
                     non_loc_exp = bool(c["model_explicit"]) and bool(raw_m) and raw_m not in ("local", "local-llm", "qwen3.5-4b", llm_m)
                     fb_model = str(c["model"]) if non_loc_exp else "4 Hydrogen"
                     fb_think = str(c["thinking"]) if non_loc_exp else "High"
-                    fb_mode, fb_reason = select_auto_mode(cdp_url=c["cdp_url"], llm_url=c["llm_url"], prompt_chars=len(ct), prompt_tokens=_estimate_text_tokens(ct), reuse_existing=c["reuse_existing"], no_launch=c["no_launch"], has_attach=bool(cs is not None or cex or c["extra_atts"] or c["has_files_or_diff"]), active_port_file=c["ap_file"], task_type=c["task_type"], model=fb_model, cfg=eff_cfg, local_llm_auto=False)
+                    fb_mode, fb_reason = select_auto_mode(cdp_url=c["cdp_url"], llm_url=c["llm_url"], prompt_chars=len(ct), prompt_tokens=_estimate_text_tokens(ct), reuse_existing=c["reuse_existing"], no_launch=c["no_launch"], has_attach=bool(cs is not None or cex or c["extra_atts"] or c["has_files_or_diff"]), active_port_file=c["ap_file"], task_type=c["task_type"], model=fb_model, cfg=eff_cfg, local_llm_auto=False, tool_mode=c.get("tool_mode", ""), skill_name=c.get("skill_name", ""))
                     if fb_mode not in ("browser-harness", "ego-browser", "cdp"):
                         raise BridgeError(f"local-llm context overflow and no web channel available ({fb_reason})")
                     fb_text, fb_snap, fb_extras, fb_att = ct, cs, list(cex), None
@@ -1762,7 +1762,7 @@ def _run_relay_pipeline(c: Dict[str, Any]) -> Dict[str, Any]:
                         fb_snap = None if (not c["prefer_gem_slots"] and prep["transport"] in ("inline", "github-mcp")) else (prep["snapshot_path"] or (c.get("snap_file") if (not c["prefer_gem_slots"] and c["transport"] == "bundle") else None))
                         fb_extras, fb_text, fb_att = prep["extra_attachments"], prep["task_text"], prep["attachment_mode"]
                     aod = _bus_file(root, "02_OUTBOX", f"{ctid}_assets") if (fb_mode == "ego-browser" or c["tool_mode"]) else None
-                    w_md, w_meta, w_used_m, w_ch, w_att_ovr = _execute_web_relay_with_failover(root=root, task_id=ctid, selected_mode=fb_mode, task_text=fb_text, snapshot_path=fb_snap, extra_attachments=list(fb_extras), target_model=fb_model, target_thinking=fb_think, timeout=c["timeout"], explicit_gem_url=c["gem_url"], task_type=c["task_type"], cfg=c["cfg"], cdp_url=c["cdp_url"], llm_url=c["llm_url"], llm_model=c["llm_model"], wait_allow_seconds=c["wait_allow"], upload_timeout=c["upload_to"], debug_upload=c["debug_upload"], active_port_file=c["ap_file"], tool_mode=c["tool_mode"], skill_name=c.get("skill_name", ""), assets_out_dir=aod, use_warm=c["use_warm"], cold=c["cold"], strict_warm=c["strict_warm"], pool_size=c["pool_size"], inline_fallback=c["inline_fallback"], prompt_chars=len(fb_text), has_files_or_diff=bool(c["has_files_or_diff"] or fb_snap is not None or fb_extras), allow_cross_pool_fallback=True, model_explicit=non_loc_exp)
+                    w_md, w_meta, w_used_m, w_ch, w_att_ovr = _execute_web_relay_with_failover(root=root, task_id=ctid, selected_mode=fb_mode, task_text=fb_text, snapshot_path=fb_snap, extra_attachments=list(fb_extras), target_model=fb_model, target_thinking=fb_think, timeout=c["timeout"], explicit_gem_url=c["gem_url"], task_type=c["task_type"], cfg=c["cfg"], cdp_url=c["cdp_url"], llm_url=c["llm_url"], llm_model=c["llm_model"], wait_allow_seconds=c["wait_allow"], upload_timeout=c["upload_to"], debug_upload=c["debug_upload"], active_port_file=c["ap_file"], tool_mode=c["tool_mode"], skill_name=c.get("skill_name", ""), assets_out_dir=aod, use_warm=c["use_warm"], cold=c["cold"], strict_warm=c["strict_warm"], pool_size=c["pool_size"], inline_fallback=c["inline_fallback"], prompt_chars=len(fb_text), has_files_or_diff=bool(c["has_files_or_diff"] or fb_snap is not None or fb_extras), allow_cross_pool_fallback=(mode == "auto"), model_explicit=non_loc_exp)
                     w_meta = dict(w_meta or {})
                     w_meta["channel_failover_from"] = "local-llm"
                     w_meta["channel_failover_reason"] = "local_llm_context_overflow"

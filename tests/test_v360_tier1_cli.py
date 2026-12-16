@@ -530,3 +530,76 @@ console.log(JSON.stringify({
     assert res["c2Clicked"] is True and res["newClicks"] == 1
     assert res["canvasFound"] is False
     assert res["skillOk"] is True and res["otherClicks"] == 0 and res["realClicks"] == 1
+
+
+def test_select_auto_mode_never_routes_skill_or_tool_mode_to_cdp() -> None:
+    with mock.patch.object(bridge, "_local_llm_probe_ok", return_value=False), \
+         mock.patch.object(web_relay, "is_browser_harness_available", return_value=False), \
+         mock.patch.object(bridge, "_playwright_available", return_value=True), \
+         mock.patch.object(bridge, "_probe_cdp_reachable", return_value=True), \
+         mock.patch.object(web_relay, "is_ego_browser_available", return_value=True):
+        m_plain, _ = bridge.select_auto_mode(prompt_chars=50, local_llm_auto=False)
+        assert m_plain == "cdp"
+
+        m_skill, _ = bridge.select_auto_mode(prompt_chars=50, local_llm_auto=False, skill_name="agy-bridge-auditor")
+        assert m_skill == "ego-browser"
+
+        m_tool, _ = bridge.select_auto_mode(prompt_chars=50, local_llm_auto=False, tool_mode="canvas")
+        assert m_tool == "ego-browser"
+
+
+def test_dom_v5_guards_cancel_dtid_non_monaco_canvas_and_stale_progress() -> None:
+    harness = r"""
+const domSrc = __DOM_SRC__;
+class MockEl {
+  constructor(tag, opts = {}) {
+    this.tagName = tag.toUpperCase();
+    this.nodeType = 1;
+    this.innerText = opts.text || "";
+    this.textContent = opts.text || "";
+    this.attrs = Object.assign({}, opts.attrs || {});
+    this.clicked = 0;
+    this.disabled = false;
+    this._inSidebar = Boolean(opts.inSidebar);
+    this._qs = opts.qs || {};
+  }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  getBoundingClientRect() { return { width: 120, height: 32 }; }
+  closest(sel) { return (this._inSidebar && sel.includes("sidenav")) ? this : null; }
+  click() { this.clicked += 1; }
+  querySelectorAll(sel) { return this._qs[sel] || []; }
+  querySelector(sel) { const a = this.querySelectorAll(sel); return a.length ? a[0] : null; }
+}
+global.window = {
+  monaco: { editor: { getModels: () => [{ getValue: () => "<html>STALE_MONACO</html>", getLanguageId: () => "html" }] } },
+};
+global.location = { href: "https://gemini.google.com/app/test", pathname: "/app/test" };
+global.getComputedStyle = () => ({ display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto" });
+const cancelBtn = new MockEl("button", { text: "Cancel", attrs: { "data-test-id": "start-research-cancel" } });
+const sidebarBtn = new MockEl("button", { text: "Start research", inSidebar: true });
+const docNode = new MockEl("div", { text: "# Doc Canvas\nActual body" });
+const mdPanel = new MockEl("immersive-editor", { text: "# Doc Canvas\nActual body", qs: { '.markdown, .document-content, [data-test-id*="document" i]': [docNode] } });
+const doneBar = new MockEl("mat-progress-bar", { attrs: { "aria-valuenow": "100" } });
+const resp = new MockEl("model-response", { text: "Done response" });
+global.document = {
+  readyState: "complete",
+  body: new MockEl("body"),
+  querySelectorAll: (sel) => {
+    if (sel.includes("start-research")) return [sidebarBtn, cancelBtn];
+    if (sel.includes("immersive-editor")) return [mdPanel];
+    if (sel.includes("model-response")) return [resp];
+    if (sel.includes("research-progress") || sel.includes("mat-progress-bar")) return [doneBar];
+    return [];
+  },
+  querySelector: () => null,
+};
+const api = eval("(" + domSrc + ")")(null);
+const c = api.confirmResearchPlan();
+const art = api.extractCanvasArtifact({});
+const st = api.settleCheck({ minIndex: 0 });
+console.log(JSON.stringify({ clicked: c.clicked, cancelClicks: cancelBtn.clicked, sideClicks: sidebarBtn.clicked, artContent: art.content, hasSpinner: st.hasSpinner }));
+""".replace("__DOM_SRC__", json.dumps(gemini_dom_js.AGY_DOM_JS))
+    res = _run_node(harness)
+    assert res["clicked"] is False and res["cancelClicks"] == 0 and res["sideClicks"] == 0
+    assert "STALE_MONACO" not in res["artContent"] and "Actual body" in res["artContent"]
+    assert res["hasSpinner"] is False

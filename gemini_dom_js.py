@@ -431,7 +431,7 @@ _AGY_DOM_EXTRAS_JS = r"""
       const txt = (btn.innerText || btn.textContent || "").replace(/\s+/g, " ").trim();
       const aria = (btn.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
       const dtid = (btn.getAttribute("data-test-id") || "").toLowerCase();
-      if (labelRe.test(txt) || labelRe.test(aria) || dtid.includes("start-research")) {
+      if (labelRe.test(txt) || labelRe.test(aria) || /^start-research(?:-btn|-button)?$/.test(dtid)) {
         if (window.__agyDrClickedBtns.has(btn)) return { clicked: false, alreadyConfirmed: true, visible: true, label: txt || aria };
         window.__agyDrClickedBtns.add(btn);
         btn.click();
@@ -494,7 +494,8 @@ _AGY_DOM_EXTRAS_JS = r"""
     }
     if (!panel) return { found: false, title: "", ext: "", language: "", content: "", bytes: 0, truncated: false };
     let content = "", lang = "";
-    if (window.monaco && window.monaco.editor && typeof window.monaco.editor.getModels === "function") {
+    const hasMonacoMount = Boolean(panel.querySelector && panel.querySelector(".monaco-editor, .xap-monaco-container"));
+    if (hasMonacoMount && window.monaco && window.monaco.editor && typeof window.monaco.editor.getModels === "function") {
       try {
         const models = window.monaco.editor.getModels();
         if (Array.isArray(models) && models.length) {
@@ -711,7 +712,8 @@ _AGY_DOM_EXTRAS_JS = r"""
     const latest = hasTag ? nodes[activeTurn.index] : (nodes.length > minIdx ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTag ? activeTurn.index : (nodes.length - 1)) : -1, count = latest ? Math.max(nodes.length, minIdx + 1) : nodes.length;
     const _spinScope = latest || document.querySelector('chat-window, [data-test-id="chat-container"], .conversation-container, infinite-scroller, main') || document;
     const _skipSpin = (sp) => Boolean(sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role="navigation"], [role="banner"], .sidenav-with-history-container'));
-    const hasSpinner = Array.from(_spinScope.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner, [data-test-id*="research-progress"], mat-progress-bar')).some((sp) => !_skipSpin(sp) && isVisibleElement(sp)) || Array.from(document.querySelectorAll('[data-test-id*="research-progress"], mat-progress-bar')).some((sp) => !_skipSpin(sp) && isVisibleElement(sp));
+    const _isActiveSpin = (sp) => !_skipSpin(sp) && isVisibleElement(sp) && String((sp.getAttribute && sp.getAttribute("aria-valuenow")) || "") !== "100";
+    const hasSpinner = Array.from(_spinScope.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner, [data-test-id*="research-progress"], mat-progress-bar')).some(_isActiveSpin) || ((!latest || stopActive) && Array.from(document.querySelectorAll('[data-test-id*="research-progress"], mat-progress-bar')).some(_isActiveSpin));
     let err = false, len = 0, imgCnt = 0, svgCnt = 0, sig = "", unclosedFence = false, hasHeader = false, hasActions = false, cleanText = "";
     if (latest) {
       cleanText = normalizeLines(readStrippedInnerText(latest)); if (BARE_SENTINEL_RE.test(cleanText)) cleanText = "";
