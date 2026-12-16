@@ -374,7 +374,8 @@ def test_preview_includes_tool_mode_and_skill_and_fails_closed() -> None:
         bridge.cmd_run(ns_bad)
 
 
-def test_fast_run_threads_skill_and_archives_canvas_artifact(tmp_path: Path) -> None:
+def test_fast_run_threads_skill_and_archives_canvas_artifact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGY_BRIDGE_NO_LAUNCH", raising=False)
     captured: Dict[str, Any] = {}
 
     def fake_warm_pool(**kw: Any) -> Dict[str, Any]:
@@ -393,7 +394,8 @@ def test_fast_run_threads_skill_and_archives_canvas_artifact(tmp_path: Path) -> 
             "chat_url": "https://gemini.google.com/app/test",
         }
 
-    with mock.patch.object(bridge, "_should_use_warm_pool", return_value=True), \
+    with mock.patch.object(bridge, "_effective_no_launch_from_policy", return_value=False), \
+         mock.patch.object(bridge, "_should_use_warm_pool", return_value=True), \
          mock.patch.object(relay_daemon, "relay_via_warm_pool", side_effect=fake_warm_pool), \
          mock.patch.object(web_relay, "is_browser_harness_available", return_value=False), \
          mock.patch.object(bridge, "_playwright_available", return_value=False), \
