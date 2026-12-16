@@ -125,7 +125,23 @@ func native(ctx context.Context, req request, run func(context.Context, json.Raw
 		for _, name := range []string{"autopilot", "run", "jobs", "usage"} {
 			p := map[string]any{}
 			if name == "run" {
-				p = map[string]any{"prompt": map[string]string{"type": "string"}, "preview": map[string]string{"type": "boolean"}}
+				p = map[string]any{
+					"prompt":        map[string]string{"type": "string"},
+					"instructions":  map[string]string{"type": "string"},
+					"tool_mode":     map[string]string{"type": "string"},
+					"skill":         map[string]string{"type": "string"},
+					"model":         map[string]string{"type": "string"},
+					"thinking":      map[string]string{"type": "string"},
+					"cdp_url":       map[string]string{"type": "string"},
+					"timeout":       map[string]string{"type": "integer"},
+					"preview":       map[string]string{"type": "boolean"},
+					"native_cdp":    map[string]string{"type": "boolean"},
+					"local_llm":     map[string]string{"type": "boolean"},
+					"local_url":     map[string]string{"type": "string"},
+					"daemon_socket": map[string]string{"type": "string"},
+					"priority":      map[string]string{"type": "string"},
+					"cache":         map[string]string{"type": "boolean"},
+				}
 			}
 			tools = append(tools, map[string]any{"name": name, "inputSchema": map[string]any{"type": "object", "properties": p}})
 		}

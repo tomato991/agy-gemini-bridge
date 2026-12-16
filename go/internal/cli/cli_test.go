@@ -116,13 +116,22 @@ func TestStandaloneMCPServerBridgeRunPreview(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bridge_run","arguments":{"instructions":"audit sk-secret999","preview":true,"skill":"@agy-bridge-auditor","tool_mode":"deep_research"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run","arguments":{"prompt":"audit sk-secret888","preview":true,"skill":"@agy-bridge-auditor","tool_mode":"canvas","model":"4 Hydrogen","timeout":120,"priority":"P0","cache":true}}}`,
 	}, "\n") + "\n"
 	var out, errOut bytes.Buffer
 	if rc := run([]string{"mcp-server"}, strings.NewReader(in), &out, &errOut); rc != 0 {
 		t.Fatalf("mcp-server failed rc=%d err=%s", rc, errOut.String())
 	}
 	s := out.String()
-	if strings.Contains(s, "sk-secret999") || !strings.Contains(s, `"name":"run"`) || !strings.Contains(s, `PREVIEW`) {
+	if strings.Contains(s, "sk-secret999") || strings.Contains(s, "sk-secret888") || !strings.Contains(s, `"name":"run"`) || !strings.Contains(s, `PREVIEW`) {
 		t.Fatalf("unexpected mcp-server output: %s", s)
+	}
+	for _, prop := range []string{`"instructions"`, `"skill"`, `"tool_mode"`, `"model"`, `"timeout"`, `"priority"`, `"cache"`} {
+		if !strings.Contains(s, prop) {
+			t.Fatalf("tools/list schema missing %s: %s", prop, s)
+		}
+	}
+	if !strings.Contains(s, `"id":4`) || !strings.Contains(s, `\"tool_mode\":\"canvas\"`) {
+		t.Fatalf("canonical run call did not succeed: %s", s)
 	}
 }
