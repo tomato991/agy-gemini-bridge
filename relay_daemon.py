@@ -595,6 +595,7 @@ class WarmPoolDaemon:
         self._last_activity_monotonic, self._requests_served, self._active_relays = self._started_monotonic, 0, 0
         self._fg_waiters = 0
         self._cond, self._stop_event = threading.Condition(), threading.Event()
+        self._worker_start_lock = threading.Lock()
         self._tabs = {f"p{i}": TabSlot(tab_id=f"p{i}", gemini_url=self.default_gemini_url) for i in range(1, self.pool_size + 1)}
         self._keep_tabs_on_exit, self._server_sock = False, None
         self._worker = WarmPoolWorkerClient(public_sock=self.sock_path, pool_size=self.pool_size, default_gemini_url=self.default_gemini_url, prewarm_on_start=self.prewarm_on_start)
@@ -615,9 +616,12 @@ class WarmPoolDaemon:
         _atomic_write_text(self.pid_path, json.dumps(payload, indent=2) + "\n", mode=0o600)
 
     def _ensure_worker_alive(self) -> None:
-        if not self._worker.is_alive():
-            self._sync_tabs_from_worker(self._worker.start(startup_timeout=60.0).get("tabs"))
-            self._write_pid_file()
+        if self._worker.is_alive():
+            return
+        with self._worker_start_lock:
+            if not self._worker.is_alive():
+                self._sync_tabs_from_worker(self._worker.start(startup_timeout=60.0).get("tabs"))
+                self._write_pid_file()
 
     def _acquire_tab(self, *, preferred_tab: Optional[str], model: str, thinking: str, gemini_url: str, task_id: str, wait_timeout: float = 30.0, is_background: bool = False) -> TabSlot:
         deadline, want_model, want_think = time.monotonic() + max(1.0, float(wait_timeout)), (model or "").strip().lower(), (thinking or "").strip().lower()
