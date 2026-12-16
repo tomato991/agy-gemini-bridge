@@ -260,24 +260,24 @@ FIND_ACTIVE_TURN_JS = "(arg) => {\n" + _TURN_HELPERS_JS + "\n  return findActive
 def _build_paste_js(with_fallback: bool) -> str:
     fb = (
         '    let cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");\n'
-        '    if (!cur.trim()) { let ins = false; try { ins = document.execCommand("insertText", false, text); } catch (_eExec) {}\n'
+        '    if (!cur.trim() || (doAppend && !cur.includes(text.slice(0, 32)))) { let ins = false; try { ins = document.execCommand("insertText", false, doAppend ? ("\\n" + text) : text); } catch (_eExec) {}\n'
         '      cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");\n'
-        '      if (ins && cur.trim()) methodUsed = "execCommand"; else if (!cur.trim()) { el.textContent = text; el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "insertText", data: text})); cur = el.innerText !== undefined ? el.innerText : (el.textContent || ""); methodUsed = "dom_fallback"; }\n    }\n'
+        '      if (ins && cur.trim()) methodUsed = doAppend ? "execCommand_append" : "execCommand"; else if (!cur.trim() || (doAppend && !cur.includes(text.slice(0, 32)))) { if (doAppend) { const p = document.createElement("p"); p.textContent = text; el.appendChild(p); } else { el.textContent = text; } el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "insertText", data: text})); cur = el.innerText !== undefined ? el.innerText : (el.textContent || ""); methodUsed = doAppend ? "dom_append_fallback" : "dom_fallback"; }\n    }\n'
         if with_fallback else '    const cur = el.innerText !== undefined ? el.innerText : (el.textContent || "");\n'
     )
     fast_quill = (
-        '    if (el.classList && el.classList.contains("ql-editor")) { const p = document.createElement("p"); p.textContent = text; el.replaceChildren(p); el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "insertFromPaste"})); const fastCur = el.innerText !== undefined ? el.innerText : (el.textContent || ""); if (fastCur.trim()) return {ok: true, method: "dom_text_fast", length: fastCur.length, text: fastCur}; }\n'
+        '    if (el.classList && el.classList.contains("ql-editor")) { const p = document.createElement("p"); p.textContent = text; if (doAppend) el.appendChild(p); else el.replaceChildren(p); el.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "insertFromPaste"})); const fastCur = el.innerText !== undefined ? el.innerText : (el.textContent || ""); if (fastCur.trim()) return {ok: true, method: doAppend ? "dom_text_append" : "dom_text_fast", length: fastCur.length, text: fastCur}; }\n'
         if with_fallback else ""
     )
     return (
-        '({selectors, text}) => {\n  const ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(Array.isArray(selectors) ? selectors : []);\n'
+        '({selectors, text, append}) => {\n  const doAppend = Boolean(append), ordered = ["rich-textarea .ql-editor", ".ql-editor"].concat(Array.isArray(selectors) ? selectors : []);\n'
         '  let el = null; for (const sel of ordered) { const found = document.querySelector(sel); if (found) { el = found; break; } }\n'
-        '  if (!el) return {ok: false, reason: "no_element", text: ""}; el.focus(); let methodUsed = "synthetic_paste";\n  try {\n'
-        '    if (el.tagName && el.tagName.toLowerCase() === "textarea") { const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value"); if (proto && proto.set) proto.set.call(el, text); else el.value = text; el.dispatchEvent(new Event("input", {bubbles: true})); el.dispatchEvent(new Event("change", {bubbles: true})); const val = el.value || ""; return {ok: Boolean(val.trim()), method: "textarea_value", length: val.length, text: val}; }\n'
+        '  if (!el) return {ok: false, reason: "no_element", text: ""}; el.focus(); let methodUsed = doAppend ? "synthetic_paste_append" : "synthetic_paste";\n  try {\n'
+        '    if (el.tagName && el.tagName.toLowerCase() === "textarea") { const nextVal = doAppend && el.value ? (el.value + "\\n" + text) : text; const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value"); if (proto && proto.set) proto.set.call(el, nextVal); else el.value = nextVal; el.dispatchEvent(new Event("input", {bubbles: true})); el.dispatchEvent(new Event("change", {bubbles: true})); const val = el.value || ""; return {ok: Boolean(val.trim()), method: doAppend ? "textarea_append" : "textarea_value", length: val.length, text: val}; }\n'
         + fast_quill +
-        '    const sel = window.getSelection(); if (sel) { const r = document.createRange(); r.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(r); }\n'
-        '    try { document.execCommand("delete", false, null); } catch (_eDel) {}\n'
-        '    try { const dt = new DataTransfer(); dt.setData("text/plain", text); el.dispatchEvent(new ClipboardEvent("paste", {bubbles: true, cancelable: true, clipboardData: dt})); } catch (_ePaste) {}\n'
+        '    const sel = window.getSelection(); if (sel) { const r = document.createRange(); r.selectNodeContents(el); if (doAppend) r.collapse(false); sel.removeAllRanges(); sel.addRange(r); }\n'
+        '    if (!doAppend) { try { document.execCommand("delete", false, null); } catch (_eDel) {} }\n'
+        '    try { const dt = new DataTransfer(); dt.setData("text/plain", doAppend ? ("\\n" + text) : text); el.dispatchEvent(new ClipboardEvent("paste", {bubbles: true, cancelable: true, clipboardData: dt})); } catch (_ePaste) {}\n'
         + fb + '    return {ok: Boolean(cur.trim()), method: methodUsed, length: cur.length, text: cur};\n  } catch (err) { return {ok: false, reason: String(err), text: ""}; }\n}'
     )
 
@@ -391,9 +391,184 @@ _AGY_DOM_EXTRAS_JS = r"""
   const enableToolMode = (arg) => {
     const pat = String((typeof arg === "string" ? arg : (arg && (arg.pattern || arg.mode))) || "").trim();
     if (!pat) return false;
-    const re = new RegExp(pat === "create_image" ? "create image|\u751f\u6210\u56fe\u7247" : pat, "i");
-    for (const el of document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], [role="menu"] [role="menuitem"], [role="menu"] button, [role="listbox"] [role="option"], [data-base-ui-portal] [role="menuitem"], [data-base-ui-portal] button')) if (isVisibleElement(el) && re.test((el.innerText || el.getAttribute("aria-label") || "").trim())) { el.click(); return true; }
+    const modeMap = {
+      create_image: "create\\s+image|\u751f\u6210\u56fe\u7247",
+      deep_research: "deep\\s+research|\u6df1\u5ea6\u7814\u7a76",
+      canvas: "(?:^|\\b)canvas(?:\\b|$)|\u753b\u5e03",
+    };
+    const re = new RegExp(modeMap[pat.toLowerCase()] || pat, "i");
+    for (const el of document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], [role="menu"] [role="menuitem"], [role="menu"] button, [role="listbox"] [role="option"], [data-base-ui-portal] [role="menuitem"], [data-base-ui-portal] button, [data-test-id*="toolbox"] button, [data-test-id*="tool"] [role="menuitem"]')) if (isVisibleElement(el) && isButtonEnabled(el) && re.test((el.innerText || el.getAttribute("aria-label") || "").trim())) { el.click(); return true; }
     return false;
+  };
+  const selectSkillSlash = (arg) => {
+    const raw = String((typeof arg === "string" ? arg : (arg && (arg.skillName || arg.name))) || "").trim().replace(/^[@/]+/, "");
+    if (!raw) return { ok: false, reason: "empty_skill_name", seen: [] };
+    const esc = raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const exactLineRe = new RegExp("^[@\\/]?" + esc + "$", "i");
+    const tokenRe = new RegExp("(?:^|[\\s@/])" + esc + "(?:$|[\\s\\n])", "i");
+    const sels = '[role="listbox"] [role="option"], .at-mentions-v2-panel [role="option"], .at-mentions-v2-panel [role="menuitem"], .at-mentions-v2-panel button, .at-mentions-v2-panel mat-list-item, .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane mat-option, [data-test-id*="skill" i] [role="option"], [data-test-id*="slash" i] [role="option"], [data-base-ui-portal] [role="option"]';
+    const items = Array.from(document.querySelectorAll(sels)).filter((el) => isVisibleElement(el) && isButtonEnabled(el));
+    const seen = [];
+    let bestEl = null, bestTxt = "";
+    for (const el of items) {
+      const txt = (el.innerText || el.textContent || el.getAttribute("aria-label") || "").trim();
+      if (!txt) continue;
+      if (seen.length < 10) seen.push(txt.slice(0, 80));
+      const firstLine = txt.split("\n")[0].trim();
+      if (exactLineRe.test(firstLine)) { el.click(); return { ok: true, matched: txt }; }
+      if (!bestEl && tokenRe.test(txt)) { bestEl = el; bestTxt = txt; }
+    }
+    if (bestEl) { bestEl.click(); return { ok: true, matched: bestTxt }; }
+    return { ok: false, reason: "skill_not_found", seen };
+  };
+  const confirmResearchPlan = () => {
+    if (!window.__agyDrClickedBtns || !(window.__agyDrClickedBtns instanceof WeakSet)) window.__agyDrClickedBtns = new WeakSet();
+    const labelRe = /^(?:start\s+research|begin\s+research|\u5f00\u59cb\u7814\u7a76)$/i;
+    const cands = Array.from(document.querySelectorAll('button, [role="button"], button[data-test-id*="start-research" i], button[aria-label*="start research" i]'));
+    for (const btn of cands) {
+      if (!isVisibleElement(btn) || !isButtonEnabled(btn)) continue;
+      const txt = (btn.innerText || btn.textContent || "").replace(/\s+/g, " ").trim();
+      const aria = (btn.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+      const dtid = (btn.getAttribute("data-test-id") || "").toLowerCase();
+      if (labelRe.test(txt) || labelRe.test(aria) || dtid.includes("start-research")) {
+        if (window.__agyDrClickedBtns.has(btn)) return { clicked: false, alreadyConfirmed: true, visible: true, label: txt || aria };
+        window.__agyDrClickedBtns.add(btn);
+        btn.click();
+        return { clicked: true, alreadyConfirmed: false, visible: true, label: txt || aria };
+      }
+    }
+    return { clicked: false, alreadyConfirmed: false, visible: false, label: "" };
+  };
+  const extractCitedSources = (arg) => {
+    const minIdx = Number((arg && arg.minIndex) || 0), nodes = document.querySelectorAll(MODEL_RESPONSE_SEL);
+    const root = (nodes && nodes.length > minIdx) ? nodes[nodes.length - 1] : null;
+    const scopes = [];
+    if (root) scopes.push(root);
+    document.querySelectorAll('sources-list, [data-test-id*="source-list" i], [data-test-id*="sources-panel" i], [data-test-id*="citation" i]').forEach((el) => { if (isVisibleElement(el)) scopes.push(el); });
+    const skipHostRe = /(?:^|\.)(?:gemini|accounts|support|policies|myactivity)\.google\.com$/i;
+    const seen = new Set(), out = [];
+    for (const sc of scopes) {
+      if (!sc || !sc.querySelectorAll) continue;
+      for (const a of sc.querySelectorAll("a[href]")) {
+        const href = String(a.getAttribute("href") || a.href || "").trim();
+        if (!/^https?:\/\//i.test(href)) continue;
+        let parsed = null;
+        try { parsed = new URL(href); } catch (_eUrl) { continue; }
+        if (skipHostRe.test(parsed.hostname || "")) continue;
+        const normUrl = parsed.href;
+        if (seen.has(normUrl)) continue;
+        seen.add(normUrl);
+        const rawTitle = (a.getAttribute("title") || a.innerText || a.textContent || a.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+        out.push({ title: (rawTitle || parsed.hostname || normUrl).slice(0, 160), url: normUrl });
+        if (out.length >= 50) return out;
+      }
+    }
+    return out;
+  };
+  const extractCanvasArtifact = (arg) => {
+    const maxBytes = Math.max(1024, Math.min(524288, Number((arg && arg.maxBytes) || 524288)));
+    const panelSels = ['immersive-editor', 'code-immersive-panel', 'artifact-panel', 'extended-response-panel', '[data-test-id*="canvas" i]', '[data-test-id*="immersive" i]', '[data-test-id*="artifact" i]', '.canvas-container', '.immersive-panel'];
+    let panel = null;
+    for (const s of panelSels) {
+      for (const el of document.querySelectorAll(s)) {
+        if (isVisibleElement(el) && !(el.closest && el.closest("rich-textarea, model-response"))) { panel = el; break; }
+      }
+      if (panel) break;
+    }
+    if (!panel) {
+      const inlineChips = Array.from(document.querySelectorAll("immersive-entry-chip, inline-preview, xap-code-editor")).filter((el) => isVisibleElement(el));
+      if (inlineChips.length) panel = inlineChips[inlineChips.length - 1];
+    }
+    if (!panel) {
+      for (const el of document.querySelectorAll(".monaco-editor, .cm-editor")) {
+        if (isVisibleElement(el) && !(el.closest && el.closest("rich-textarea, model-response"))) { panel = el; break; }
+      }
+    }
+    let title = "";
+    if (panel) {
+      for (const ts of ['[data-test-id*="title" i]', '.title.gds-body-l', '.title-wrapper', '.panel-title', '.header-title', 'header h1', 'header h2', 'header h3', '.title']) {
+        const tn = panel.querySelector(ts);
+        if (tn && isVisibleElement(tn)) { const tv = (tn.innerText || tn.textContent || "").replace(/\s+/g, " ").trim(); if (tv) { title = tv.slice(0, 140); break; } }
+      }
+    }
+    let content = "", lang = "";
+    if (window.monaco && window.monaco.editor && typeof window.monaco.editor.getModels === "function") {
+      try {
+        const models = window.monaco.editor.getModels();
+        if (Array.isArray(models) && models.length) {
+          const m = models[models.length - 1];
+          const val = (m && typeof m.getValue === "function") ? String(m.getValue() || "") : "";
+          if (val.trim()) {
+            content = val;
+            if (m && typeof m.getLanguageId === "function") lang = String(m.getLanguageId() || "").toLowerCase();
+          }
+        }
+      } catch (_eMon) {}
+    }
+    if (!content && !panel) return { found: false, title: "", ext: "", language: "", content: "", bytes: 0, truncated: false };
+    if (!content && panel) {
+      const cm = panel.querySelector(".cm-content");
+      const monaco = panel.querySelector(".monaco-editor .view-lines, .xap-monaco-container .view-lines");
+      const preCode = panel.querySelector("pre code") || panel.querySelector("pre");
+      const ta = panel.querySelector("textarea");
+      const ce = Array.from(panel.querySelectorAll('[contenteditable="true"]')).find((el) => !(el.closest && el.closest("rich-textarea")));
+      const iframe = panel.querySelector("iframe");
+      if (cm) {
+        const lines = Array.from(cm.querySelectorAll(".cm-line"));
+        content = lines.length ? lines.map((l) => (l.innerText !== undefined ? l.innerText : (l.textContent || ""))).join("\n") : (cm.innerText !== undefined ? cm.innerText : (cm.textContent || ""));
+      } else if (monaco) {
+        const lines = Array.from(monaco.querySelectorAll(".view-line"));
+        content = lines.length ? lines.map((l) => (l.innerText !== undefined ? l.innerText : (l.textContent || ""))).join("\n") : (monaco.innerText !== undefined ? monaco.innerText : (monaco.textContent || ""));
+      } else if (preCode) {
+        const lm = String(preCode.className || "").match(/language-([a-zA-Z0-9_+-]+)/);
+        if (lm) lang = lm[1].toLowerCase();
+        content = preCode.innerText !== undefined ? preCode.innerText : (preCode.textContent || "");
+      } else if (ta && (ta.value || "").trim()) {
+        content = ta.value || "";
+      } else if (ce) {
+        content = ce.innerText !== undefined ? ce.innerText : (ce.textContent || "");
+      } else if (iframe && iframe.srcdoc && String(iframe.srcdoc).trim()) {
+        content = String(iframe.srcdoc);
+        lang = lang || "html";
+      } else if (!/^(?:immersive-entry-chip|inline-preview|xap-code-editor)$/i.test(String(panel.tagName || ""))) {
+        const docNode = panel.querySelector('.markdown, .document-content, [data-test-id*="document" i]') || panel;
+        content = readStrippedInnerText(docNode);
+      }
+    }
+    content = String(content || "").replace(/\r\n/g, "\n").replace(/\u00a0/g, " ").trimEnd();
+    if (!content.trim()) return { found: false, title, ext: "", language: lang, content: "", bytes: 0, truncated: false };
+    const extMap = { html: ".html", htm: ".html", svg: ".svg", tsx: ".tsx", ts: ".ts", typescript: ".ts", jsx: ".jsx", js: ".js", javascript: ".js", py: ".py", python: ".py", css: ".css", json: ".json", md: ".md", markdown: ".md", txt: ".txt" };
+    let ext = "";
+    const tm = title.match(/\.([a-zA-Z0-9]{1,8})(?:\s|$)/);
+    if (tm && extMap[tm[1].toLowerCase()]) ext = extMap[tm[1].toLowerCase()];
+    if (!ext && lang && extMap[lang]) ext = extMap[lang];
+    if (!ext) {
+      const head = content.trimStart().slice(0, 400);
+      if (/^(?:<!doctype\s+html|<html\b)/i.test(head)) { ext = ".html"; lang = lang || "html"; }
+      else if (/^<svg\b/i.test(head)) { ext = ".svg"; lang = lang || "svg"; }
+      else if (/\bimport\s+React\b|:\s*React\.FC\b|<\w+[\s\S]*\/>/.test(head) && /\b(?:interface|type)\s+\w+/.test(head)) { ext = ".tsx"; lang = lang || "tsx"; }
+      else if (/^(?:def\s+\w+\(|from\s+\w+\s+import\b|import\s+\w+|#!.*python)/m.test(head)) { ext = ".py"; lang = lang || "python"; }
+      else if (/^(?:export\s+(?:default\s+)?|interface\s+\w+|type\s+\w+\s*=)/m.test(head)) { ext = ".ts"; lang = lang || "ts"; }
+      else if (/^(?:function\s+\w+|const\s+\w+\s*=|let\s+\w+\s*=)/m.test(head)) { ext = ".js"; lang = lang || "js"; }
+      else if (/^[\[{]/.test(head)) { try { JSON.parse(content); ext = ".json"; lang = lang || "json"; } catch (_eJson) {} }
+      if (!ext) { ext = /^#{1,6}\s+/m.test(head) ? ".md" : ".txt"; lang = lang || (ext === ".md" ? "markdown" : "text"); }
+    }
+    let truncated = false;
+    const enc = typeof TextEncoder === "function" ? new TextEncoder() : null;
+    let byteLen = enc ? enc.encode(content).length : content.length;
+    if (byteLen > maxBytes) {
+      truncated = true;
+      let lo = 0, hi = Math.min(content.length, maxBytes);
+      if (enc) {
+        while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (enc.encode(content.slice(0, mid)).length <= maxBytes) lo = mid; else hi = mid - 1; }
+        content = content.slice(0, lo);
+        byteLen = enc.encode(content).length;
+      } else {
+        content = content.slice(0, maxBytes);
+        byteLen = content.length;
+      }
+    }
+    return { found: true, title, ext, language: lang, content, bytes: byteLen, truncated };
   };
   const openUploadMenu = (arg) => (arg && arg.clickItem) ? (""" + CLICK_UPLOAD_FILES_MENU_ITEM_JS + r""")() : (""" + OPEN_UPLOAD_MENU_JS + r""")();
   const _findSurfaceToggle = (labelLow) => {
@@ -534,7 +709,7 @@ _AGY_DOM_EXTRAS_JS = r"""
     const activeTurn = findActiveTurn({ selectors: ["model-response", '[data-test-id="model-response"]'] }), hasTag = Boolean(activeTurn && activeTurn.found && activeTurn.mode !== "no_baseline");
     const latest = hasTag ? nodes[activeTurn.index] : (nodes.length > minIdx ? nodes[nodes.length - 1] : null), activeIdx = latest ? (hasTag ? activeTurn.index : (nodes.length - 1)) : -1, count = latest ? Math.max(nodes.length, minIdx + 1) : nodes.length;
     const _spinScope = latest || document.querySelector('chat-window, [data-test-id="chat-container"], .conversation-container, infinite-scroller, main') || document;
-    const hasSpinner = Array.from(_spinScope.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner')).some((sp) => !(sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role="navigation"], [role="banner"], .sidenav-with-history-container')) && isVisibleElement(sp));
+    const hasSpinner = Array.from(_spinScope.querySelectorAll('[role="progressbar"], .loading-indicator, mat-spinner, [data-test-id*="research-progress"], mat-progress-bar')).some((sp) => !(sp.closest && sp.closest('uploader-file-preview, nav, header, bard-sidenav, mat-sidenav, [role="navigation"], [role="banner"], .sidenav-with-history-container')) && isVisibleElement(sp));
     let err = false, len = 0, imgCnt = 0, svgCnt = 0, sig = "", unclosedFence = false, hasHeader = false, hasActions = false, cleanText = "";
     if (latest) {
       cleanText = normalizeLines(readStrippedInnerText(latest)); if (BARE_SENTINEL_RE.test(cleanText)) cleanText = "";
@@ -552,9 +727,9 @@ _AGY_DOM_EXTRAS_JS = r"""
 """
 
 AGY_DOM_JS = (
-    "(arg) => {\n  if (window.__agyDom && window.__agyDom.__v === 4) return window.__agyDom;\n"
+    "(arg) => {\n  if (window.__agyDom && window.__agyDom.__v === 5) return window.__agyDom;\n"
     + _SHARED_STOP_CORE_JS + _SEND_EXTRAS_JS + _TURN_HELPERS_JS + _AGY_DOM_EXTRAS_JS
-    + "\n  const api = { __v: 4, checkAuth, isReady, probeSurfaceGuard, clickChatSurface, readPill, openModeMenu, pollOverlay, clickModelCandidate, enableToolMode, openUploadMenu, scoreInputs, probeUpload, dropzoneUpload, pasteText, send, stop, tagBaselineTurns, findActiveTurn, extractMarkdown, collectAssets, settleCheck, findActiveEditor, resolveComposerRoot, findSendButton, findStopButton, clickSendButton, clickStopButton, isStopActive, canDispatchEnter, isButtonEnabled, isExplicitlyHidden };\n"
+    + "\n  const api = { __v: 5, checkAuth, isReady, probeSurfaceGuard, clickChatSurface, readPill, openModeMenu, pollOverlay, clickModelCandidate, enableToolMode, selectSkillSlash, confirmResearchPlan, extractCitedSources, extractCanvasArtifact, openUploadMenu, scoreInputs, probeUpload, dropzoneUpload, pasteText, send, stop, tagBaselineTurns, findActiveTurn, extractMarkdown, collectAssets, settleCheck, findActiveEditor, resolveComposerRoot, findSendButton, findStopButton, clickSendButton, clickStopButton, isStopActive, canDispatchEnter, isButtonEnabled, isExplicitlyHidden };\n"
     + "  return (window.__agyDom = api);\n}"
 )
 
