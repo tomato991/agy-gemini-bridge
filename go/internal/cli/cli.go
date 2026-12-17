@@ -209,6 +209,8 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 		} else {
 			fmt.Fprintln(out, version+" (go-phase2)")
 		}
+	case "statusline":
+		return statusline(rest, in, out)
 	case "guard":
 		f := flag.NewFlagSet(command, flag.ContinueOnError)
 		f.SetOutput(errOut)
@@ -259,6 +261,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 			return fail(errors.New("unsupported native/preview option; no request dispatched"))
 		}
 		if heavy || (!native && !o.Preview && py != "") {
+			if err := checkForwardAttachments(rest); err != nil {
+				return fail(err)
+			}
 			return forward(py, args, in, out, errOut)
 		}
 		value, err := relay(context.Background(), o)
