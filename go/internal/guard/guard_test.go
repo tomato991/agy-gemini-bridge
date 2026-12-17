@@ -119,8 +119,8 @@ func TestPythonFallback(t *testing.T) {
 	resetEnv(t)
 	fakePython(t)
 	for _, c := range []struct{ event, body string }{
-		{"PreToolUse", "  {\"toolCall\": {\"name\":\"read_file\"}}\n\n"},
-		{"", `{"hook_event_name":"PreToolUse","tool_name":"Read"}`},
+		{"PreToolUse", "  {\"toolCall\": {\"name\":\"run_workflow\"}}\n\n"},
+		{"", `{"hook_event_name":"PreToolUse","tool_name":"run_workflow"}`},
 		{"PostToolUse", `{"tool_name":"Edit"}`},
 		{"SessionStart", "{}"},
 		{"Stop", ""},
@@ -189,6 +189,73 @@ func BenchmarkFastAllow(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if Run("agy", "PreToolUse", "", strings.NewReader(body), io.Discard, io.Discard) != 0 {
 			b.Fatal("hook failed")
+		}
+	}
+}
+
+func TestUnsafeAttachment(t *testing.T) {
+	resetEnv(t)
+	root := t.TempDir()
+	folder := filepath.Join(root, "real")
+	if err := os.Mkdir(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, ".env"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{"ancestor": folder, "alias": "real/.env", "dangling": "missing", "loop": "loop"} {
+		if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+			t.Skip(err)
+		}
+	}
+	for _, file := range []string{"alias", "ancestor/.env", "dangling", "loop"} {
+		body, _ := json.Marshal(map[string]any{"cwd": root, "toolCall": map[string]any{"name": "read_file", "args": map[string]any{"Path": file}}})
+		rc, out, _ := invoke("agy", "PreToolUse", "", string(body))
+		if rc != 0 || !strings.Contains(out, `"decision":"deny"`) || CheckAttachment(file, root, true) == nil {
+			t.Fatalf("not blocked: %q %d %s", file, rc, out)
+		}
+	}
+	for _, body := range []string{`{"toolCall":{"name":"read_file","args":"not JSON"}}`, `{"toolCall":{"name":"call_mcp_tool","args":{"ToolName":"run","Arguments":[]}}}`} {
+		rc, out, _ := invoke("agy", "PreToolUse", "", body)
+		if rc != 0 || !strings.Contains(out, `"decision":"deny"`) {
+			t.Fatalf("invalid args allowed: %d %s", rc, out)
+		}
+	}
+	fakePython(t)
+	rc, out, _ := invoke("agy", "PreToolUse", "guard.py", `{"toolCall":{"name":"read_file","args":{"Path":"ordinary.md"}}}`)
+	if rc != 0 || !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("policy failure allowed: %d %s", rc, out)
+	}
+}
+
+func TestSafeAttachment(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "plain.md"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckAttachment("plain.md", root, true); err != nil {
+		t.Fatal(err)
+	}
+	// Benign ancestor directory names (e.g. token-service) must NOT false-deny.
+	tokDir := filepath.Join(root, "token-service")
+	if err := os.Mkdir(tokDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tokDir, "main.py"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckAttachment("token-service/main.py", root, true); err != nil {
+		t.Fatalf("benign token-service dir denied: %v", err)
+	}
+	// Nonexistent path under a benign symlinked ancestor (like macOS /var -> /private/var) is allowed when !requireExisting.
+	realSub := filepath.Join(root, "real_sub")
+	if err := os.Mkdir(realSub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	symSub := filepath.Join(root, "sym_sub")
+	if err := os.Symlink(realSub, symSub); err == nil {
+		if err := CheckAttachment("sym_sub/future.py", root, false); err != nil {
+			t.Fatalf("missing file under benign symlinked parent denied: %v", err)
 		}
 	}
 }

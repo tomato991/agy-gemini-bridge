@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -90,6 +91,79 @@ def is_excluded_rel_path(rel_path: str) -> Tuple[bool, str]:
         return True, f"excluded_pattern:{bad_g}"
     ext = Path(low).suffix
     return (True, f"binary_extension:{ext}") if ext in BINARY_EXTENSIONS else (False, "")
+
+_SENSITIVE_DIR_GLOBS = (".ssh", ".aws", ".gnupg", ".kube", ".env", ".env.*")
+_SENSITIVE_FILE_GLOBS = (
+    *HARD_EXCLUDED_FILE_GLOBS,
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+)
+
+
+def _has_sensitive_segment(candidate: Path) -> bool:
+    parts = [p.lower() for p in candidate.parts if p and p not in ("/", "\\")]
+    if not parts:
+        return False
+    for comp in parts:
+        if any(fnmatch.fnmatch(comp, pat) for pat in _SENSITIVE_DIR_GLOBS):
+            return True
+    base = parts[-1]
+    return any(fnmatch.fnmatch(base, pat) for pat in _SENSITIVE_FILE_GLOBS)
+
+
+def resolve_outbound_path(path: Path, *, allow_missing: bool = False) -> Path:
+    """Reject sensitive lexical and resolved names; never forgive broken links."""
+    path = path.expanduser()
+    if ".." in path.parts:
+        raise ValueError("ambiguous attachment path")
+    if not allow_missing:
+        resolved = Path(os.path.realpath(path, strict=True))
+    else:
+        try:
+            resolved = Path(os.path.realpath(path, strict=True))
+        except FileNotFoundError:
+            cur, tail = path, []
+            while True:
+                if cur.exists():
+                    anc = Path(os.path.realpath(cur, strict=True))
+                    resolved = anc.joinpath(*reversed(tail)) if tail else anc
+                    break
+                if os.path.islink(cur):
+                    # Dangling symlink or broken link along the path — fail closed.
+                    raise ValueError("broken symlink path")
+                parent = cur.parent
+                if parent == cur:
+                    resolved = Path(os.path.realpath(path))
+                    break
+                tail.append(cur.name)
+                cur = parent
+    for candidate in (path, resolved):
+        if _has_sensitive_segment(candidate):
+            raise ValueError("sensitive file path")
+    return resolved
+
+
+def read_outbound_bytes(path: Path) -> bytes:
+    resolved = resolve_outbound_path(path)
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY") or os.open not in os.supports_dir_fd:
+        if not resolved.is_file():
+            raise OSError("attachment is not a regular file")
+        return resolved.read_bytes()
+    # Anchor every directory before opening the file; no validated component can
+    # be redirected through a symlink swapped in between validation and open.
+    df = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(resolved.anchor, df)
+    try:
+        for component in resolved.parts[1:-1]:
+            next_dir = os.open(component, df, dir_fd=directory)
+            os.close(directory)
+            directory = next_dir
+        fd = os.open(resolved.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise OSError("attachment is not a regular file")
+            return stream.read()
+    finally:
+        os.close(directory)
 
 
 def is_binary_bytes(raw: bytes) -> bool:
@@ -291,7 +365,11 @@ def _discover_files(proj: Path, specs: List[str], excl: List[Dict[str, str]], ex
     er, cands, seen = [p.resolve() for p in excl_roots], [], set()
     is_ex = lambda p: any(p == r or _within(p, r) for r in er)
     for item in specs:
-        res = Path(item).resolve() if Path(item).is_absolute() else (proj / item).resolve()
+        try:
+            res = resolve_outbound_path(proj / item)
+        except (OSError, ValueError):
+            excl.append({"path": item, "reason": "unsafe_or_missing_path"})
+            continue
         if not _within(res, proj):
             excl.append({"path": item, "reason": "outside_project_root"})
             continue
@@ -341,8 +419,8 @@ def build_clean_snapshot(
     for fp in cands:
         rel = fp.relative_to(proj).as_posix()
         try:
-            raw = fp.read_bytes()
-        except OSError as exc:
+            raw = read_outbound_bytes(fp)
+        except (OSError, ValueError) as exc:
             excl_rec.append({"path": rel, "reason": f"read_error:{exc}"})
             continue
         if is_binary_bytes(raw):

@@ -11,7 +11,7 @@ _READ_TOOL_NAMES = frozenset({"read_file", "Read", "mcp_agy-fast_fast_read_slice
 _DISPATCH_TOOL_NAMES = frozenset({"swarm", "invoke_subagent", "run_workflow"})
 _WEB_SEARCH_TOOL_NAMES = frozenset({"search_web", "WebSearch"})
 _SEARCH_TOOL_NAMES = frozenset({"Grep", "grep_search", "mcp_agy-fast_fast_batch_search", "fast_batch_search", "agy-fast:fast_batch_search", "agy-fast.fast_batch_search", "mcp_agy-fast_fast_search", "fast_search", "agy-fast:fast_search", "agy-fast.fast_search"}) | _WEB_SEARCH_TOOL_NAMES
-_BRIDGE_MCP_TOOL_NAMES = frozenset({"mcp_agy-gemini-bridge_bridge_run", "mcp_agy-gemini-bridge_bridge_jobs", "bridge_run", "bridge_jobs"})
+_BRIDGE_MCP_TOOL_NAMES = frozenset({"mcp_agy-gemini-bridge_bridge_run", "mcp_agy-gemini-bridge_bridge_jobs", "mcp_agy-gemini-bridge_run", "mcp_agy-gemini-bridge_jobs", "mcp_bridge_run", "mcp_bridge_jobs", "bridge_run", "bridge_jobs"})
 _PRE_CMD_TOOL_NAMES = frozenset({"run_command"})
 _FAST_ALLOW = {"claude": '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}\n', "agy": '{"decision":"allow"}\n'}
 
@@ -31,7 +31,7 @@ if __name__ == "__main__" and os.environ.get("AGY_GUARD_DISABLE_FAST_EXIT") != "
         _s0 = (_PRE_READ_STDIN := sys.stdin.read()).strip()
     except Exception:
         _s0 = ""
-    if (not _s0 or _s0 == "{}") and _fp_ev not in ("SessionStart", "Stop"):
+    if (not _s0 or _s0 == "{}") and _fp_ev not in ("SessionStart", "Stop", "PreToolUse"):
         sys.stdout.write(_FAST_ALLOW[_fp_plat] if _fp_ev == "PreToolUse" else "{}\n")
         sys.stdout.flush()
         sys.exit(0)
@@ -42,7 +42,7 @@ if __name__ == "__main__" and os.environ.get("AGY_GUARD_DISABLE_FAST_EXIT") != "
             if isinstance(_p0, dict) and (_fp_ev or str(_p0.get("hookEventName") or _p0.get("hook_event_name") or "").strip()) == "PreToolUse":
                 _tc0 = _p0.get("toolCall")
                 _tn0 = str((_tc0.get("name") if isinstance(_tc0, dict) else _p0.get("tool_name")) or "").strip()
-                if _tn0 != "call_mcp_tool" and _tn0 not in _READ_TOOL_NAMES and _tn0 not in _DISPATCH_TOOL_NAMES and _tn0 not in _SEARCH_TOOL_NAMES and _tn0 not in _BRIDGE_MCP_TOOL_NAMES and _tn0 not in _PRE_CMD_TOOL_NAMES:
+                if _tn0 and _tn0 != "call_mcp_tool" and _tn0 not in _READ_TOOL_NAMES and _tn0 not in _DISPATCH_TOOL_NAMES and _tn0 not in _SEARCH_TOOL_NAMES and _tn0 not in _BRIDGE_MCP_TOOL_NAMES and _tn0 not in _PRE_CMD_TOOL_NAMES:
                     sys.stdout.write(_FAST_ALLOW[_fp_plat])
                     sys.stdout.flush()
                     sys.exit(0)
@@ -84,7 +84,7 @@ SEARCH_TOOLS = _SEARCH_TOOL_NAMES
 _WEB_SEARCH_TOOLS = _WEB_SEARCH_TOOL_NAMES
 _HOT_DIGEST_EXTS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".cpp", ".cc", ".h", ".hpp", ".go", ".rs", ".java", ".vue", ".svelte", ".md"})
 _HOT_SKIP_SEGS = ("/.git/", "/node_modules/", "/__pycache__/", "/.pytest_cache/")
-BRIDGE_MCP_TOOLS = frozenset({"mcp_agy-gemini-bridge_bridge_run", "mcp_agy-gemini-bridge_bridge_jobs", "bridge_run", "bridge_jobs"})
+BRIDGE_MCP_TOOLS = _BRIDGE_MCP_TOOL_NAMES
 WIDE_READ_THRESHOLD, LARGE_FILE_LINE_THRESHOLD, LARGE_FILE_SCAN_CAP, LARGE_FILE_COUNT_LIMIT = 150, 300, 2005, 2
 CUM_LINES_SOFT_LIMIT, CUM_LINES_HARD_LIMIT, CUM_BYTES_SOFT_LIMIT, CUM_BYTES_HARD_LIMIT = 600, 900, 30 * 1024, 45 * 1024
 PER_FILE_SLICE_PROMOTE_LINES, SESSION_TTL_SECONDS, SESSION_MAP_TTL_SECONDS = 180, 86400, 86400
@@ -462,7 +462,9 @@ def _record_funnel_event(event, payload=None, *, platform="agy"):
     except Exception as exc:
         _log_guard_error(str(event.get("platform") or platform), ev, exc)
 
-def _emit(ev, plat, mode, payload, **kw): _record_funnel_event({"event": ev, "event_type": kw.pop("event_type", ev), "platform": plat, "mode": mode, **kw}, payload=payload, platform=plat)
+def _emit(ev, plat, mode, payload, **kw):
+    with contextlib.suppress(Exception):
+        _record_funnel_event({"event": ev, "event_type": kw.pop("event_type", ev), "platform": plat, "mode": mode, **kw}, payload=payload, platform=plat)
 def _find_exec_bin(ev, bname, fb):
     import shutil
     e = _s(os.environ.get(ev))
@@ -1913,7 +1915,9 @@ def _read_cached_digest_summary(b_root, rel_path, file_sha256, root_cid=None, *,
     return None, ""
 
 def _resolve_hot_mcp_sock():
-    rt = os.environ.get("AGY_BRIDGE_RUNTIME_DIR") or os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"agy-bridge-{os.getuid() if hasattr(os, 'getuid') else 0}")
+    data = os.environ.get("PLUGIN_DATA", "")
+    default_runtime = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"agy-bridge-{os.getuid() if hasattr(os, 'getuid') else 0}")
+    rt = os.environ.get("AGY_BRIDGE_RUNTIME_DIR") or (os.path.join(data, "mcp-runtime") if os.path.isabs(data) else default_runtime)
     ep_path = os.environ.get("AGY_MCP_ACTIVE_EPOCH_FILE") or os.path.join(rt, "active_epoch.json")
     if not os.path.isfile(ep_path):
         return ""
@@ -3375,7 +3379,7 @@ def _handle_bridge_mcp_pre(plat, payload, tname, args, mode):
     outer_args = _parse_args_dict(tc.get("args")) if isinstance(tc, dict) else _parse_args_dict(payload.get("tool_input") if isinstance(payload, dict) else None)
     if outer_name == "call_mcp_tool":
         srv, tn = _s(outer_args.get("ServerName") or outer_args.get("serverName")), _s(outer_args.get("ToolName") or outer_args.get("toolName") or outer_args.get("tool_name"))
-        if not ("agy-gemini-bridge" in srv and tn in ("run", "jobs", "bridge_run", "bridge_jobs")):
+        if not ((srv == "bridge" or "agy-gemini-bridge" in srv) and tn in ("run", "jobs", "bridge_run", "bridge_jobs")):
             return None
         en = tn if tn.startswith("bridge_") else f"bridge_{tn}"
         arg_key = "arguments" if ("arguments" in outer_args and "Arguments" not in outer_args) else "Arguments"
@@ -4065,10 +4069,100 @@ def _handle_stop(plat, payload, mode):
                 _emit("stop_sidecar_wake", plat, mode, eff_payload, episode_id=ep, status="ok")
     return {}
 
+def _pre_security_checked(payload):
+    if not isinstance(payload, dict):
+        return True
+    tc = payload.get("toolCall")
+    name = _s(tc.get("name")) if isinstance(tc, dict) else _s(payload.get("tool_name"))
+    return not name or name in _READ_TOOL_NAMES or name in BRIDGE_MCP_TOOLS or name == "call_mcp_tool"
+
+
+def _check_pre_sensitive_paths(payload):
+    from pathlib import Path
+    from sanitizer import resolve_outbound_path
+    def strict_args(raw):
+        if isinstance(raw, str):
+            raw = json.loads(raw)
+        if not isinstance(raw, dict):
+            raise ValueError("invalid protected tool input")
+        return raw
+
+    tc = payload.get("toolCall")
+    name, raw = ((tc.get("name"), tc.get("args")) if isinstance(tc, dict)
+                 else (payload.get("tool_name"), payload.get("tool_input")))
+    outer = strict_args(raw)
+    if name == "call_mcp_tool":
+        name = _s(outer.get("ToolName") or outer.get("toolName") or outer.get("tool_name"))
+        server = _s(outer.get("ServerName") or outer.get("serverName"))
+        if name not in _READ_TOOL_NAMES and not ((server == "bridge" or "agy-gemini-bridge" in server) and name in {"run", "jobs", "bridge_run", "bridge_jobs"}):
+            return
+        outer = strict_args(outer.get("Arguments", outer.get("arguments", {})))
+    base = Path(_extract_payload_cwd(payload))
+    project = outer.get("project")
+    if isinstance(project, str) and project.strip():
+        base = base / Path(project.strip()).expanduser()
+    path_fields = {"path", "paths", "filepath", "filepaths", "file_path", "file_paths", "absolutepath",
+                   "file", "files", "outlines", "slices", "lineranges", "extra_context", "extra_attachments"}
+
+    def check(value, key=""):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                check(v, k.lower())
+        elif isinstance(value, (tuple, list)):
+            for item in value:
+                check(item, key)
+        elif key in path_fields and isinstance(value, str):
+            paths = value.split(",") if key in {"files", "extra_attachments"} else [value]
+            for p in paths:
+                if key == "lineranges" and ":" in p:
+                    p = p.rsplit(":", 1)[0]
+                if p.strip():
+                    resolve_outbound_path(base / Path(p.strip()).expanduser(), allow_missing=True)
+        elif key in path_fields and value is not None:
+            raise ValueError("invalid protected path input")
+
+    check(outer)
+
+
+def _dedupe_preinvocation(payload, response):
+    """Suppress only consecutive identical advisory injections per conversation."""
+    if set(response) != {"injectSteps"}:
+        return response
+    cid = payload.get("conversationId") or payload.get("conversation_id")
+    if not isinstance(cid, str) or not cid.strip():
+        return response
+    messages = [step.get("systemMessage", {}).get("systemMessage") for step in response["injectSteps"]]
+    if not messages or not all(isinstance(msg, str) for msg in messages):
+        return response
+    normalized = ["\n".join(line.rstrip() for line in msg.splitlines()).strip() for msg in messages]
+    digest = hashlib.sha256(json.dumps(normalized, ensure_ascii=False).encode()).hexdigest()
+    try:
+        directory = _sessions_dir()
+        _ensure_secure_dir(_cache_root())
+        _ensure_secure_dir(directory)
+        key = hashlib.sha256(cid.encode()).hexdigest()
+        state = _j(directory, f"preinvocation_{key}.json")
+        def _check():
+            with contextlib.suppress(OSError, ValueError), open(state, encoding="utf-8") as fh:
+                if json.load(fh) == digest:
+                    return {}
+            _atomic_write_json(state, digest, mode=0o600, fsync=False)
+            return response
+        return _locked(_j(directory, f".preinvocation_{key}.json.lock"), _check)
+    except OSError:
+        # This is an advisory cache, never a security decision.
+        return response
+
+
 def evaluate_hook(platform: str, event: str | None, payload: dict) -> dict:
     """Evaluate a single hook invocation and return strict platform JSON."""
     if event is None and (raw_ev := payload.get("hookEventName") or payload.get("hook_event_name")):
         event = str(raw_ev).strip() or None
+    if event == "PreToolUse" and _pre_security_checked(payload):
+        try:
+            _check_pre_sensitive_paths(payload)
+        except (OSError, ValueError, RuntimeError):
+            return _deny_response(platform, "Sensitive or invalid protected input")
     if any(os.environ.get(n) == "1" for n in EXEMPT_ENV_VARS) or (mode := _resolve_mode()) == "off":
         if platform == "claude" and event == "PreToolUse" and _extract_tool_call(payload)[0] in READ_TOOLS:
             return {}
@@ -4085,13 +4179,15 @@ def evaluate_hook(platform: str, event: str | None, payload: dict) -> dict:
     if event == "SessionStart":
         return _handle_session_start(platform, payload, mode=mode)
     if event in ("PreInvocation", "UserPromptSubmit"):
-        return _handle_prompt_submit(platform, payload, mode)
+        response = _handle_prompt_submit(platform, payload, mode)
+        return _dedupe_preinvocation(payload, response) if platform == "agy" and event == "PreInvocation" else response
     if event == "PreToolUse":
         return _handle_pre_tool_use(platform, payload, mode)
     return _handle_post_tool_use(platform, payload, mode) if event == "PostToolUse" else (_handle_stop(platform, payload, mode) if event == "Stop" else _allow_response(platform, event))
 
 def main(argv=None) -> int:
     plat, ev = "agy", None
+    payload = None
     try:
         if (parsed := _fast_parse_cli(sys.argv[1:] if argv is None else argv)) is None:
             raise ValueError("Unsupported platform or event")
@@ -4110,8 +4206,12 @@ def main(argv=None) -> int:
         if plat == "agy" and ev == "PostToolUse" and isinstance(res, dict):
             res = {"overwriteResult": res["overwriteResult"]} if "overwriteResult" in res else {}
     except Exception as exc:
-        _log_guard_error(plat, ev or "unknown", exc)
-        res = {} if plat == "claude" and ev == "PreToolUse" else _allow_response(plat, ev)
+        with contextlib.suppress(Exception):
+            _log_guard_error(plat, ev or "unknown", exc)
+        if ev == "PreToolUse" and _pre_security_checked(payload):
+            res = _deny_response(plat, "Protected tool check failed")
+        else:
+            res = {} if plat == "claude" and ev == "PreToolUse" else _allow_response(plat, ev)
     sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
     sys.stdout.flush()
     return 0

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -42,6 +43,9 @@ func Run(platform, event, pyFallback string, in io.Reader, out, errOut io.Writer
 	raw, err := io.ReadAll(io.LimitReader(in, maxInput+1))
 	if err != nil || len(raw) > maxInput {
 		fmt.Fprintln(errOut, "guard: cannot read hook input")
+		if event == "PreToolUse" {
+			return reply(out, platform, event, true)
+		}
 		return 1
 	}
 	data := bytes.TrimSpace(raw)
@@ -57,8 +61,11 @@ func Run(platform, event, pyFallback string, in io.Reader, out, errOut io.Writer
 		effective = field(payload, "hookEventName", "hook_event_name")
 	}
 	name, args := toolCall(payload)
-	if valid && effective == "PreToolUse" && !watched(name) {
+	if valid && effective == "PreToolUse" && name != "" && !watched(name) {
 		return reply(out, platform, effective, false)
+	}
+	if effective == "PreToolUse" && ((!valid && !empty) || name == "" || secretReadAt(name, args, field(payload, "cwd", "Cwd"))) {
+		return reply(out, platform, effective, true)
 	}
 	if pyFallback != "" {
 		argv := []string{pyFallback, "--platform", platform}
@@ -66,18 +73,38 @@ func Run(platform, event, pyFallback string, in io.Reader, out, errOut io.Writer
 			argv = append(argv, "--event", event)
 		}
 		cmd := exec.Command("python3", argv...)
+		protected := effective == "PreToolUse" && (secretCheckedTool(name) || name == "call_mcp_tool")
+		var response bytes.Buffer
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(raw), out, errOut
+		if protected {
+			cmd.Stdout = &response
+		}
 		err = cmd.Run()
 		if err == nil {
+			if protected {
+				var result map[string]any
+				if json.Unmarshal(response.Bytes(), &result) != nil || result == nil {
+					return reply(out, platform, effective, true)
+				}
+				if _, err := out.Write(response.Bytes()); err != nil {
+					return 1
+				}
+			}
 			return 0
 		}
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
+			if effective == "PreToolUse" && (secretCheckedTool(name) || name == "call_mcp_tool") {
+				return reply(out, platform, effective, true)
+			}
 			return exit.ExitCode()
 		}
 		// A missing interpreter is standalone mode. Never mask a broken
 		// deployment or a Python policy failure with an allow response.
 		if !errors.Is(err, exec.ErrNotFound) && !errors.Is(err, os.ErrNotExist) {
+			if protected {
+				return reply(out, platform, effective, true)
+			}
 			fmt.Fprintln(errOut, "guard: cannot start Python policy:", err)
 			return 1
 		}
@@ -85,8 +112,7 @@ func Run(platform, event, pyFallback string, in io.Reader, out, errOut io.Writer
 	if platform == "claude" && !valid && !empty {
 		return reply(out, platform, "", false)
 	}
-	deny := effective == "PreToolUse" && secretRead(name, args)
-	return reply(out, platform, effective, deny)
+	return reply(out, platform, effective, false)
 }
 
 func reply(out io.Writer, platform, event string, deny bool) int {
@@ -166,40 +192,177 @@ func secretCheckedTool(name string) bool {
 	return false
 }
 
-func secretRead(name string, args any) bool {
+func secretReadAt(name string, args any, cwd string) bool {
 	args = decodeArgs(args)
 	if name == "call_mcp_tool" {
-		m, _ := args.(map[string]any)
+		m, ok := args.(map[string]any)
+		if !ok {
+			return true
+		}
 		name = field(m, "ToolName", "toolName", "tool_name")
-		var ok bool
+		if name == "" {
+			return true
+		}
 		if args, ok = m["Arguments"]; !ok {
 			args = m["arguments"]
 		}
 		args = decodeArgs(args)
 	}
-	return secretCheckedTool(name) && sensitive(args)
+	if !secretCheckedTool(name) {
+		return false
+	}
+	m, ok := args.(map[string]any)
+	if !ok {
+		return true
+	}
+	if project := field(m, "project", "Project"); project != "" && !readTool(name) {
+		if !filepath.IsAbs(project) {
+			project = filepath.Join(cwd, project)
+		}
+		cwd = project
+	}
+	return sensitive(m, cwd, "")
 }
 
-// Inspect nested path arrays and slice descriptors; never open a requested
-// file or echo its name. This is a filename guard, not a filesystem sandbox.
-func sensitive(v any) bool {
+func protectedName(p string) bool {
+	p = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(p)), `\`, "/")
+	parts := strings.Split(p, "/")
+	for _, component := range parts {
+		if component == "" {
+			continue
+		}
+		for _, pattern := range strings.Fields(".ssh .aws .gnupg .kube .env .env.*") {
+			if ok, _ := path.Match(pattern, component); ok {
+				return true
+			}
+		}
+	}
+	base := path.Base(strings.TrimRight(p, "/"))
+	if base != "" && base != "." && base != "/" {
+		for _, pattern := range strings.Fields("*.pem *.key *.p12 *.pfx *.jks .npmrc .pypirc .netrc *adc*.json *rclone.conf* *token* *.gguf *.safetensors *.pt *.bin id_rsa id_dsa id_ecdsa id_ed25519") {
+			if ok, _ := path.Match(pattern, base); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CheckAttachment rejects protected names and ambiguous symlink resolution.
+// Only the executing reader may authorize and open a file; a hook is advisory.
+func CheckAttachment(p, cwd string, requireExisting bool) error {
+	denied := errors.New("sensitive or unsafe attachment blocked")
+	if strings.TrimSpace(p) == "" || strings.ContainsRune(p, 0) {
+		return denied
+	}
+	for _, part := range strings.Split(filepath.ToSlash(p), "/") {
+		if part == ".." {
+			return denied
+		}
+	}
+	if protectedName(p) {
+		return denied
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(cwd, p)
+	}
+	if protectedName(p) {
+		return denied
+	}
+	resolved, err := filepath.EvalSymlinks(p)
+	if err == nil {
+		if protectedName(resolved) {
+			return denied
+		}
+		if requireExisting {
+			st, err := os.Stat(resolved)
+			if err != nil || !st.Mode().IsRegular() {
+				return denied
+			}
+		}
+		return nil
+	}
+	if requireExisting || !os.IsNotExist(err) {
+		return denied
+	}
+	// Resolve the deepest existing ancestor so benign system symlinks (e.g. macOS
+	// /var -> /private/var or /tmp -> /private/tmp) work for missing paths while
+	// dangling symlinks or symlinks targeting protected dirs are still denied.
+	var tail []string
+	cur := filepath.Clean(p)
+	for {
+		if st, e := os.Lstat(cur); e == nil {
+			if st.Mode()&os.ModeSymlink != 0 {
+				// Target or missing-tail component is a broken symlink -> fail closed.
+				if _, se := os.Stat(cur); se != nil {
+					return denied
+				}
+			}
+			anc, ae := filepath.EvalSymlinks(cur)
+			if ae != nil {
+				return denied
+			}
+			full := anc
+			for i := len(tail) - 1; i >= 0; i-- {
+				full = filepath.Join(full, tail[i])
+			}
+			if protectedName(full) {
+				return denied
+			}
+			return nil
+		} else if !os.IsNotExist(e) {
+			return denied
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+	return nil
+}
+
+func sensitive(v any, cwd, key string) bool {
+	watchedPath := false
+	switch key {
+	case "path", "absolutepath", "filepath", "file_path", "filepaths", "file_paths",
+		"file", "files", "outlines", "slices", "paths", "lineranges", "extra_context", "extra_attachments":
+		watchedPath = true
+	}
 	switch v := v.(type) {
 	case string:
-		file := path.Base(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(v)), `\`, "/"))
-		return file == ".env" || strings.HasPrefix(file, ".env.") ||
-			strings.HasSuffix(file, ".pem") || strings.HasSuffix(file, ".key")
+		if !watchedPath {
+			return false
+		}
+		items := []string{v}
+		if key == "files" || key == "extra_attachments" {
+			items = strings.Split(v, ",")
+		}
+		for _, p := range items {
+			if key == "lineranges" {
+				if i := strings.LastIndex(p, ":"); i >= 0 {
+					p = p[:i]
+				}
+			}
+			if strings.TrimSpace(p) != "" && CheckAttachment(p, cwd, false) != nil {
+				return true
+			}
+		}
 	case map[string]any:
-		for _, item := range v {
-			if sensitive(item) {
+		for k, item := range v {
+			if sensitive(item, cwd, strings.ToLower(k)) {
 				return true
 			}
 		}
 	case []any:
 		for _, item := range v {
-			if sensitive(item) {
+			if sensitive(item, cwd, key) {
 				return true
 			}
 		}
+	default:
+		return watchedPath && v != nil
 	}
 	return false
 }
