@@ -2,22 +2,19 @@
 """Stdlib stdio-to-UDS MCP shim for agy-gemini-bridge (v3.5.0)."""
 from __future__ import annotations
 import concurrent.futures, contextlib, fcntl, hashlib, json, os, pathlib, re, socket, struct, subprocess, sys, threading, time, uuid
+from mcp_runtime import _private_dir, _private_file_fd, _read_epoch, _runtime_dir
 SAFE_RETRY_TOOLS = frozenset({"tools/list", "bridge_status", "bridge_doctor", "bridge_autopilot", "bridge_usage", "bridge_jobs_peek"})
 PROTO_VERS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"})
 _SCRUB, _MAX_CL, _BAD, _PARSE_ERR = frozenset({"ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SOURCE_METADATA"}), 16_777_216, object(), {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
 SESSION_ID, _CALLER_PID = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or uuid.uuid4().hex[:12], os.getppid()
-_CTX_ENV = {k: v for k, v in os.environ.items() if k.startswith(("AGY_", "XDG_", "HTTP_", "HTTPS_", "ALL_", "NO_", "http_", "https_", "all_", "no_")) or k in ("HOME", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SOURCE_METADATA")}
+_CTX_ENV = {k: v for k, v in os.environ.items() if k.startswith(("AGY_", "XDG_", "HTTP_", "HTTPS_", "ALL_", "NO_", "http_", "https_", "all_", "no_")) or k in ("HOME", "PLUGIN_DATA", "PLUGIN_ROOT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SOURCE_METADATA")}
 _STDOUT_LOCK, _STATE = threading.Lock(), {"use_cl": False, "init": False}
 def safe_uds_sock_path(runtime_dir: pathlib.Path, epoch_id: str) -> pathlib.Path:
     tag = c if 0 < len(c := re.sub(r"[^A-Za-z0-9_-]", "", str(epoch_id or ""))) <= 10 else hashlib.sha256(str(epoch_id or "ep").encode()).hexdigest()[:10]
     return cand if len(str(cand := pathlib.Path(runtime_dir) / f"e_{tag}.sock").encode()) <= 95 else pathlib.Path(f"/tmp/ab-{os.getuid() if hasattr(os, 'getuid') else 0}") / f"e_{tag}.sock"
-def _read_epoch(ep_file):
-    with contextlib.suppress(OSError, ValueError), open(ep_file, "r", encoding="utf-8") as fh:
-        return d if isinstance((d := json.load(fh)), dict) else {}
-    return {}
 def _uds_exchange(sock_path, env_msg, timeout=None):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s, s.makefile("rb") as rf:
-        s.settimeout(float(timeout if timeout is not None else (os.environ.get("AGY_MCP_UDS_TIMEOUT") or "300.0")))
+        s.settimeout(float(timeout if timeout is not None else (os.environ.get("AGY_MCP_UDS_TIMEOUT") or "590.0")))
         s.connect(sock_path)
         raw = json.dumps(env_msg, ensure_ascii=False, separators=(",", ":")).encode()
         s.sendall(struct.pack("!I", len(raw)) + raw)
@@ -25,8 +22,8 @@ def _uds_exchange(sock_path, env_msg, timeout=None):
             raise EOFError("worker EOF")
         return json.loads(body.decode())
 def _ensure_worker(ep_file, lock_path, rt_dir, prev_sock=None):
-    os.makedirs(rt_dir, mode=0o700, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    _private_dir(rt_dir)
+    fd = _private_file_fd(lock_path, os.O_CREAT | os.O_RDWR)
     try:
         with contextlib.suppress(BlockingIOError):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -34,8 +31,8 @@ def _ensure_worker(ep_file, lock_path, rt_dir, prev_sock=None):
                 cand = os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", ".."))
                 root = env_r if ((env_r := os.environ.get("AGY_BRIDGE_REPO_ROOT", "").strip()) and os.path.isfile(os.path.join(env_r, "mcp_worker.py"))) else (cand if os.path.isfile(os.path.join(cand, "mcp_worker.py")) else os.path.expanduser("~/.local/share/agy-gemini-bridge"))
                 eid = f"shim-{int(time.time())}-{uuid.uuid4().hex[:6]}"
-                with contextlib.suppress(OSError):
-                    (sp := safe_uds_sock_path(pathlib.Path(rt_dir), eid)).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                sp = safe_uds_sock_path(pathlib.Path(rt_dir), eid)
+                _private_dir(sp.parent)
                 subprocess.Popen([sys.executable, "-B", os.path.join(root, "mcp_worker.py"), "--epoch", eid, "--sock", str(sp), "--active-epoch-file", ep_file, "--repo-root", root, "--write-active-epoch"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={k: v for k, v in os.environ.items() if k not in _SCRUB}, start_new_session=True)
         for _ in range(100):
             if (d := _read_epoch(ep_file)).get("sock_path") and d["sock_path"] != prev_sock and os.path.exists(d["sock_path"]):
@@ -55,6 +52,7 @@ def _write_out(payload, use_cl=None):
         sys.stdout.buffer.flush()
 def _dispatch(msg, rt_dir, ep_file, lock_path, use_cl):
     m, p, has_id = (msg.get("method"), msg.get("params") or {}, "id" in msg) if (is_d := isinstance(msg, dict)) else (None, {}, False)
+    _private_dir(rt_dir)
     ctx = {"cwd": os.getcwd(), "session_id": SESSION_ID, "caller_agy_pid": _CALLER_PID, "env": _CTX_ENV}
     if m == "notifications/cancelled":
         with contextlib.suppress(OSError):
@@ -99,7 +97,7 @@ def _read_msg(inp):
             return json.loads(s.decode()), use_cl
         return _BAD, use_cl
 def main():
-    rt_dir = os.environ.get("AGY_BRIDGE_RUNTIME_DIR") or os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"agy-bridge-{os.getuid() if hasattr(os, 'getuid') else 0}")
+    rt_dir = _runtime_dir()
     ep_file, lock_path = os.environ.get("AGY_MCP_ACTIVE_EPOCH_FILE") or os.path.join(rt_dir, "active_epoch.json"), os.path.join(rt_dir, "worker_spawn.lock")
     threading.Thread(target=_watch_epoch, args=(ep_file,), daemon=True).start()
     with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:

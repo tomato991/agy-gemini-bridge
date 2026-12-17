@@ -675,9 +675,16 @@ def _flush_sync_queue(root: Path, default_remote: str) -> Dict[str, Any]:
 
 def _read_safe_text(src: Path, cands: Sequence[str], *, max_bytes: Optional[int] = None, err_prefix: str = "Attachment", allow_bin_ext: bool = False) -> Tuple[Optional[str], int, Path, int, bool]:
     is_excl, is_bin, redact = _mod("is_excluded_rel_path"), _mod("is_binary_bytes"), _mod("redact_text")
-    if not (res := src.expanduser().resolve()).is_file():
+    from sanitizer import read_outbound_bytes, resolve_outbound_path
+    try:
+        res = resolve_outbound_path(src)
+    except FileNotFoundError as exc:
+        raise BridgeError(f"{err_prefix} not found") from exc
+    except (OSError, ValueError) as exc:
+        raise BridgeError(f"{err_prefix} rejected by sanitizer / blocked by security exclusion (unsafe path)") from exc
+    if not res.is_file():
         raise BridgeError(f"{err_prefix} not found: {res.name if max_bytes else res}")
-    for c in cands:
+    for c in (*cands, res.name):
         if (ex := is_excl(c))[0]:
             if allow_bin_ext and str(ex[1]).startswith("binary_extension:"):
                 sz = 0
@@ -686,8 +693,8 @@ def _read_safe_text(src: Path, cands: Sequence[str], *, max_bytes: Optional[int]
                 return None, 0, res, sz, True
             raise BridgeError(f"{err_prefix} '{c}' rejected by sanitizer / blocked by security exclusion ({ex[1]})")
     try:
-        rb = res.read_bytes()
-    except OSError as exc:
+        rb = read_outbound_bytes(res)
+    except (OSError, ValueError) as exc:
         raise BridgeError(f"Cannot read {err_prefix.lower()} {res.name}: {exc}") from exc
     if max_bytes is not None and len(rb) > max_bytes:
         raise BridgeError(f"Inline fallback rejected: {res.name} is {len(rb)} bytes (limit {max_bytes})")
@@ -903,11 +910,20 @@ def plan_bundle_attachments(files: Optional[Sequence[Union[str, Path]]], extra_t
     eff_in = max(512, int(cfg["inline_payload_max_bytes"])) if (isinstance(cfg, dict) and cfg.get("inline_payload_max_bytes") is not None and inline_max_bytes == DEFAULT_INLINE_TRANSPORT_BYTES) else int(inline_max_bytes)
     eff_hyb = max(256, int(cfg["hybrid_small_file_inline_bytes"])) if (isinstance(cfg, dict) and cfg.get("hybrid_small_file_inline_bytes") is not None and hybrid_small_file_bytes == DEFAULT_HYBRID_SMALL_FILE_BYTES) else int(hybrid_small_file_bytes)
     seen, entries, bins, total_fb, red_tot = set(), [], [], 0, 0
+    from sanitizer import resolve_outbound_path
     for item in raw_list:
-        if (key := str(item.expanduser().resolve())) in seen:
+        try:
+            res_key = str(resolve_outbound_path(item))
+        except FileNotFoundError:
+            res_key = ""
+        except (OSError, ValueError):
+            res_key = ""
+        if res_key and res_key in seen:
+            continue
+        red, rc, res, sz, is_b = _read_safe_text(item, (str(item),), err_prefix="Attachment", allow_bin_ext=True)
+        if (key := str(res)) in seen:
             continue
         seen.add(key)
-        red, rc, res, sz, is_b = _read_safe_text(item, (item.expanduser().resolve().name, str(item)), err_prefix="Attachment", allow_bin_ext=True)
         total_fb += sz
         if is_b:
             bins.append(res)
@@ -1417,7 +1433,31 @@ def _is_failover_eligible_error(exc: BaseException) -> Tuple[bool, str]:
             return True, tag
     return False, ""
 
-def _execute_web_relay_with_failover(*, root: Path, task_id: str, selected_mode: str, task_text: str, snapshot_path: Optional[Path], extra_attachments: Sequence[Path], target_model: str, target_thinking: str, timeout: int, explicit_gem_url: Optional[str], task_type: str, cfg: Dict[str, Any], cdp_url: str, llm_url: str, llm_model: str, wait_allow_seconds: float, upload_timeout: float, debug_upload: bool, active_port_file: Optional[Path], tool_mode: str, assets_out_dir: Optional[Path], use_warm: bool, cold: bool, strict_warm: bool, pool_size: Optional[int], inline_fallback: bool, prompt_chars: int, has_files_or_diff: bool, allow_cross_pool_fallback: bool, model_explicit: bool = False, skill_name: str = "") -> Tuple[str, Dict[str, Any], str, str, str]:
+def _execute_web_relay_with_failover(**kwargs):
+    """Pass private copies, never caller-controlled paths, to browser uploads."""
+    from _bridge_util import _atomic_write_bytes
+    from sanitizer import read_outbound_bytes, resolve_outbound_path
+    import tempfile
+    paths = [kwargs["snapshot_path"], *kwargs["extra_attachments"]]
+    if not any(paths):
+        return _execute_staged_web_relay(**kwargs)
+    with tempfile.TemporaryDirectory(prefix="agy_upload_") as tmp:
+        copies = []
+        for index, path in enumerate(paths):
+            if path is None:
+                copies.append(None)
+                continue
+            try:
+                source = resolve_outbound_path(Path(path))
+                target = Path(tmp) / str(index) / source.name
+                _atomic_write_bytes(target, read_outbound_bytes(source), mode=0o600, dir_mode=0o700)
+            except (OSError, ValueError) as exc:
+                raise BridgeError("Outgoing attachment cannot be staged safely") from exc
+            copies.append(target)
+        return _execute_staged_web_relay(**{**kwargs, "snapshot_path": copies[0], "extra_attachments": copies[1:]})
+
+
+def _execute_staged_web_relay(*, root: Path, task_id: str, selected_mode: str, task_text: str, snapshot_path: Optional[Path], extra_attachments: Sequence[Path], target_model: str, target_thinking: str, timeout: int, explicit_gem_url: Optional[str], task_type: str, cfg: Dict[str, Any], cdp_url: str, llm_url: str, llm_model: str, wait_allow_seconds: float, upload_timeout: float, debug_upload: bool, active_port_file: Optional[Path], tool_mode: str, assets_out_dir: Optional[Path], use_warm: bool, cold: bool, strict_warm: bool, pool_size: Optional[int], inline_fallback: bool, prompt_chars: int, has_files_or_diff: bool, allow_cross_pool_fallback: bool, model_explicit: bool = False, skill_name: str = "") -> Tuple[str, Dict[str, Any], str, str, str]:
     wr, pr = _mod("web_relay"), _mod("pool_router")
     account_urls, has_multi = _resolve_configured_account_urls(cfg), bool(not explicit_gem_url and (cfg.get("gemini_account_urls") or cfg.get("gemini_account_indices")))
     is_heavy = wr.is_heavy_model_request(target_model, target_thinking) if hasattr(wr, "is_heavy_model_request") else ("neon" in target_model.lower())
@@ -2080,8 +2120,9 @@ def _compute_response_cache_key(pr: Any, norm_prompt: str, snapshot_text: str, d
         [h.update(lbl.encode("utf-8")) or h.update(txt.encode("utf-8", errors="replace")) for lbl, txt in (("SNAPSHOT:\n", snapshot_text), ("DIFF:\n", diff_text), ("EXTRA:\n", extra_text)) if txt]
         for ap in sorted((Path(x) for x in extra_attachments), key=lambda p: p.name):
             h.update(f"ATTACH:{ap.name}\n".encode("utf-8"))
-            with contextlib.suppress(OSError):
-                h.update(ap.read_bytes())
+            with contextlib.suppress(OSError, ValueError):
+                from sanitizer import read_outbound_bytes
+                h.update(read_outbound_bytes(ap))
         files_digest = h.hexdigest()
     eff_think = str(thinking or "").strip()
     eff_tier = f"{str(model or '').strip()}:{eff_think}" if eff_think else str(model or "")

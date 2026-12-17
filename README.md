@@ -279,3 +279,27 @@ Thank you to the open-source Gemini developer community whose projects explore c
 - **[jamubc/gemini-mcp-tool](https://github.com/jamubc/gemini-mcp-tool)** & **[tkaufmann/claude-gemini-bridge](https://github.com/tkaufmann/claude-gemini-bridge)** (MIT): Official Gemini CLI MCP wrappers and Claude Code delegation hooks.
 
 **License**: [MIT License](LICENSE) (`Copyright (c) 2026 agy-gemini-bridge contributors`).
+
+### Optional Antigravity CLI status line
+
+With the Go binary on your PATH, add this to Antigravity CLI settings:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "agy-bridge statusline",
+    "stack_with_default": true
+  }
+}
+```
+
+The status line is read-only. It uses host-supplied quota and context fields,
+displays locally cached bridge data when available, and never dispatches work.
+`[offload]` is a hint, not a routing decision. For optional estimated savings, set
+`AGY_BRIDGE_STATUSLINE_USAGE_CACHE` to a private, precomputed
+`agy-bridge usage --json` snapshot. Missing data appears as `?`.
+
+When upgrading the plugin, restart any already-running compatibility MCP worker
+that reuses an explicitly configured runtime directory or epoch file. The
+attachment policy runs in the worker and does not retroactively patch live processes.

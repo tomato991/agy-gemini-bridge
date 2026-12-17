@@ -105,10 +105,11 @@ class TestPluginMetadataAndContracts(GuardBaseTestCase):
             spec["PreToolUse"][0]["matcher"],
             "read_file|mcp_agy-fast_fast_read_slices|view_file|call_mcp_tool",
         )
-        self.assertEqual(
-            spec["PostToolUse"][0]["matcher"],
-            "run_command|mcp_agy-fast_fast_run_checks|read_file|mcp_agy-fast_fast_read_slices|call_mcp_tool|mcp_agy-gemini-bridge_bridge_run|mcp_agy-gemini-bridge_bridge_jobs",
-        )
+        names = {"call_mcp_tool", "mcp_bridge_run", "mcp_agy-gemini-bridge_run",
+                 "mcp_agy-gemini-bridge_bridge_run", "bridge_run"}
+        for phase in ("PreToolUse", "PostToolUse"):
+            matchers = {name for entry in spec[phase] for name in entry["matcher"].split("|")}
+            self.assertTrue(names <= matchers, matchers)
         self.assertIn("--platform agy --event PreToolUse", spec["PreToolUse"][0]["hooks"][0]["command"])
 
 
@@ -592,9 +593,9 @@ class TestPromptsSessionStartStopAndSafety(GuardBaseTestCase):
         self.assertEqual(cached["ttl_s"], 120)
         env_cache.unlink(missing_ok=True)
 
-    def test_invalid_json_exception_and_exempt_env_fail_open_subprocess(self) -> None:
+    def test_invalid_json_exception_fails_closed_and_exempt_env_subprocess(self) -> None:
         env = dict(os.environ)
-        # 1) Invalid JSON via subprocess -> fail-open + error log
+        # 1) Invalid JSON via subprocess -> deny + error log
         proc = subprocess.run(
             ["python3", "-B", str(GUARD_SCRIPT), "--platform", "claude", "--event", "PreToolUse"],
             input="{broken json",
@@ -605,7 +606,7 @@ class TestPromptsSessionStartStopAndSafety(GuardBaseTestCase):
         )
         self.assertEqual(proc.returncode, 0)
         out = json.loads(proc.stdout)
-        self.assertEqual(out, {})  # Parse errors do not grant Claude permissions.
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
         err_log = self.home_dir / ".cache" / "agy-guard" / "guard_errors.log"
         self.assertTrue(err_log.is_file())
 
@@ -2265,8 +2266,8 @@ class TestGuardV270Upgrades(GuardBaseTestCase):
         for plat, ev, expected in (
             ("agy", "PreInvocation", {}),
             ("claude", "PreInvocation", {}),
-            ("agy", "PreToolUse", {"decision": "allow"}),
-            ("claude", "PreToolUse", {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}),
+            ("agy", "PreToolUse", agy_guard._deny_response("agy", "Sensitive or invalid protected input")),
+            ("claude", "PreToolUse", agy_guard._deny_response("claude", "Sensitive or invalid protected input")),
         ):
             p = subprocess.run(
                 ["python3", str(GUARD_SCRIPT), "--platform", plat, "--event", ev],

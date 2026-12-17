@@ -1819,7 +1819,8 @@ class SecurityAndReliabilityRegressionTests(unittest.TestCase):
             call_kw = harness_calls[0]
             self.assertEqual(call_kw["task_id"], task_id)
             self.assertEqual(call_kw["gemini_url"], bridge.DEFAULT_GEMINI_APP_URL)
-            self.assertEqual(call_kw["snapshot_path"], root.resolve() / "06_GEM_SLOTS" / "03_CODE_SNAPSHOT.txt")
+            self.assertEqual(call_kw["snapshot_path"].name, "03_CODE_SNAPSHOT.txt")
+            self.assertNotEqual(call_kw["snapshot_path"], root.resolve() / "06_GEM_SLOTS" / "03_CODE_SNAPSHOT.txt")
             self.assertNotIn("def compute():", call_kw["task_text"])
             self.assertTrue((root / "02_OUTBOX" / f"{task_id}.result.md").is_file())
 
@@ -1888,7 +1889,9 @@ class SecurityAndReliabilityRegressionTests(unittest.TestCase):
 
             self.assertEqual(relay_res["mode"], "ego-browser")
             self.assertEqual(len(ego_calls), 1)
-            self.assertEqual(ego_calls[0]["extra_attachments"], [extra_csv])
+            staged, = ego_calls[0]["extra_attachments"]
+            self.assertEqual(staged.name, extra_csv.name)
+            self.assertNotEqual(staged, extra_csv)
             self.assertEqual(len(relay_res["saved_assets"]), 1)
 
             collect_res = self._run_cli([
@@ -3229,7 +3232,9 @@ class CdpParityAndSecurityRegressionTests(unittest.TestCase):
             self.assertTrue(res["browser_reused"])
             self.assertEqual(res["gemini_account_prefix"], "/u/0")
             self.assertEqual(captured_cdp_kwargs["thinking"], "Low")
-            self.assertEqual(captured_cdp_kwargs["attachments"], (extra.resolve(),))
+            staged, = captured_cdp_kwargs["attachments"]
+            self.assertEqual(staged.name, extra.name)
+            self.assertNotEqual(staged, extra.resolve())
 
             # Also verify relay_via_web_gemini executes _upload_playwright_attachments, passes thinking,
             # closes created page, and never closes browser context
