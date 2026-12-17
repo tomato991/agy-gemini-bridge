@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -46,11 +47,11 @@ func boundedStatusJSON(in io.Reader, dst any) bool {
 
 func readStatusCache(path string, dst any) bool {
 	dir, err := os.Lstat(filepath.Dir(path))
-	if err != nil || !dir.IsDir() || dir.Mode().Perm()&0022 != 0 {
+	if err != nil || !dir.IsDir() || (runtime.GOOS != "windows" && dir.Mode().Perm()&0022 != 0) {
 		return false
 	}
 	st, err := os.Lstat(path)
-	if err != nil || !st.Mode().IsRegular() || st.Size() > maxStatuslineJSON || st.Mode().Perm()&0022 != 0 {
+	if err != nil || !st.Mode().IsRegular() || st.Size() > maxStatuslineJSON || (runtime.GOOS != "windows" && st.Mode().Perm()&0022 != 0) {
 		return false
 	}
 	f, err := os.Open(path)
