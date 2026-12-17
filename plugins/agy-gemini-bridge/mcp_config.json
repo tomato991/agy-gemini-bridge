@@ -8,6 +8,15 @@
       ],
       "env": {
         "AGY_BRIDGE_REPO_ROOT": "${PLUGIN_ROOT}/../.."
+      },
+      "timeoutSeconds": 600,
+      "tools": {
+        "run": {
+          "eager": true
+        },
+        "jobs": {
+          "eager": true
+        }
       }
     }
   }
