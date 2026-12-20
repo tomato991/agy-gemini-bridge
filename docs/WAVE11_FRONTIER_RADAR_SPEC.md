@@ -62,7 +62,7 @@ Upgrade `agy-gemini-bridge` with a generic, multi-project **Frontier Radar** sub
 
 - **Ruling**: **Strict P3 Tier Below P0 (Interactive), P1 (Audit/Log), and P2 (Idle Digest)**.
   - Add `evaluate_p3_radar_eligibility()` in `swarm_sidecar.py` integrated with `evaluate_governor()`:
-    - Requires ALL of: `web_allowed == True`, `p0_active == 0`, `p1_inflight == 0`, `p1_queued == 0`, `p2_inflight == 0`, `free_slots >= 2` (reserving at least 1 standard + 1 heavy slot for P0/P1), single-flight P3 mutex (`active_p3 <= 1`), Web circuit breaker closed (`not _is_breaker_open`), and per-source exponential cooldown expired.
+    - Requires ALL of: `web_allowed == True`, `p0_active == 0`, `p1_inflight == 0`, `p1_queued == 0`, `p2_inflight == 0`, `free_slots >= 2` (reserving at least 1 standard + 1 heavy slot for P0/P1), single-flight P3 mutex (`active_p3 == 0` pre-dispatch, acquired atomically with PID/TTL lease under shared governor `flock_exclusive` so post-acquire `active_p3 <= 1`), Web circuit breaker closed (`not _is_breaker_open`), and per-source exponential cooldown expired.
     - Per-source circuit breaker persisted in `radar_state.db` (`source_breakers` table): `3` consecutive failures trip cooldown (`30m -> 2h -> 12h`), allowing a single half-open probe after expiry.
     - Local L3A extraction checks loopback `oMLX :9999` / `:11435` cached health; if busy or unhealthy, immediately degrades to deterministic parser without blocking P0/P1/P2.
 
@@ -76,14 +76,14 @@ Upgrade `agy-gemini-bridge` with a generic, multi-project **Frontier Radar** sub
     - `project_cursors`: `project_id`, `last_review_at`, `updated_at`
     - `source_breakers`: `source_key`, `consecutive_failures`, `cooldown_until`, `last_status`, `last_error`, `updated_at`
     - `decision_log`: `id`, `card_id`, `project_id`, `from_status`, `to_status`, `reason`, `actor`, `decided_at`
-  - **External Read-Only Projections**: `<radar_work>/projects/<project_id>/latest.json` and `index.jsonl`, written via atomic temp-file + `os.replace` with `mode=0o644` (never `0o444`, avoiding Windows NTFS `os.replace` failures) plus bounded retry on transient `PermissionError`. Project/card IDs reject path traversal and Windows reserved device names.
+  - **External Read-Only Projections**: `<radar_work>/projects/<project_id>/latest.json` and `index.jsonl`, atomically rebuilt from `radar_state.db` under the shared `flock_exclusive` write lock via temp-file + `os.replace` with `mode=0o644` (never `0o444`, avoiding Windows NTFS `os.replace` failures) plus bounded retry on transient `PermissionError`. Project/card IDs reject path traversal and Windows reserved device names.
 
 ### Trade-Off 4: Offline L3A Extractor Chain & Sole-Publisher L3B Boundary
 
 - **Ruling**: **Local Loopback LLM -> Deterministic Stdlib Parser; FORBID Web Fast Lane Fallback**.
-  - **Why Web Fast Lane Is Forbidden for L3A**: Forwarding untrusted raw external web captures into an authenticated Web Gemini session exposes user Drive/Workspace context to indirect prompt injection and contends with P0–P2 browser tabs.
+  - **Why Web Fast Lane Is Forbidden for L3A**: Forwarding untrusted raw external web captures into an authenticated Web Gemini session exposes user Drive/Workspace context to indirect prompt injection and contends with P0-P2 browser tabs.
   - **L3A Extraction Chain**:
-    1. *Local Loopback LLM (`oMLX :9999` / `:11435`)*: Enforces loopback-only SSRF validation (`127.0.0.1` / `localhost` / `::1`), sets `tool_choice="none"` with zero tools, wraps untrusted capture inside a per-call `secrets.token_hex(16)` nonce fence (stripping any colliding nonce tokens from raw input), and parses strict JSON candidate output.
+    1. *Local Loopback LLM (`oMLX :9999` / `:11435`)*: Enforces strict loopback-only SSRF validation (`ipaddress` loopback check, zero userinfo, HTTP 3xx redirects disabled, `ProxyHandler({})`), sets `tool_choice="none"` with zero tools, wraps untrusted capture inside a per-call `secrets.token_hex(16)` nonce fence (stripping any colliding nonce tokens from raw input), and parses strict JSON candidate output.
     2. *Deterministic Stdlib Fallback*: When local LLM is disabled, offline, times out, or returns malformed JSON, extracts structured candidate dicts from embedded JSON blocks, frontmatter, or deterministic arXiv/GitHub/SPDX metadata patterns.
   - **L3B `radar_gate.py` (Sole Publisher, 5 Ordered Fail-Closed Gates)**:
     1. *Injection & Sanitization Gate*: Rejects raw captures or extracted fields containing prompt-injection directives (`ignore previous instructions`, `system prompt`, `run_command`, `tool_call`, `<SYSTEM_MESSAGE>`, shell pipe exec, exfil directives, nonce breakout), zero-width/control/replacement characters (`\ufffd`, `\u200b..\u200f`, `\ufeff`, `\u2060`), fenced code blocks (`` ``` ``), or personal host paths -> records `INJECTION_BLOCKED` in quarantine and blocks routing. Strips Unicode Emoji when required by project policy and rebuilds `radar_card.v1` strictly from length-capped whitelisted fields.
