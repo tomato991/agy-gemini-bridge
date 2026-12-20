@@ -413,6 +413,9 @@ def validate_registry(raw: Any) -> Dict[str, Any]:
         excluded_waves = _normalize_str_list(p.get("excluded_waves"), field_name=f"{pid}.excluded_waves")
         hard_redlines = _normalize_str_list(p.get("hard_redlines"), field_name=f"{pid}.hard_redlines")
         deny_cross = _normalize_str_list(p.get("deny_cross_source"), field_name=f"{pid}.deny_cross_source", lower=True)
+        north_star = str(p.get("north_star") or "").strip()[:280]
+        iteration_focus = _normalize_str_list(p.get("iteration_focus"), field_name=f"{pid}.iteration_focus")
+        stop_doing = _normalize_str_list(p.get("stop_doing"), field_name=f"{pid}.stop_doing")
         forbid_emoji = bool(p.get("forbid_emoji", any("emoji" in r.lower() for r in hard_redlines)))
         lic_policy = _normalize_license_policy(p.get("license_policy"), project_id=pid)
         repo_root = str(p.get("repo_root") or "").strip()
@@ -424,6 +427,9 @@ def validate_registry(raw: Any) -> Dict[str, Any]:
             "waves": waves,
             "default_target_waves": default_target_waves,
             "excluded_waves": excluded_waves,
+            "north_star": north_star,
+            "iteration_focus": iteration_focus,
+            "stop_doing": stop_doing,
             "forbid_emoji": forbid_emoji,
             "license_policy": lic_policy,
             "hard_redlines": hard_redlines,

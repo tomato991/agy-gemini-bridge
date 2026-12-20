@@ -376,14 +376,35 @@ def _last_topic_ok_epoch(radar_root: Path, topic_id: str, *, synthetic: bool = F
         conn.close()
 
 
-def _build_public_topic_prompt(topic: Mapping[str, Any], *, max_age_days: int = 14) -> str:
-    """Build a strictly PUBLIC-ONLY research prompt (zero private source or roadmap context)."""
+def _build_public_topic_prompt(
+    topic: Mapping[str, Any],
+    *,
+    max_age_days: int = 14,
+    subscribers: Sequence[Mapping[str, Any]] = (),
+) -> str:
+    """Build a strictly PUBLIC-ONLY research prompt aligned to each project's north-star and active iteration goals."""
     tid = str(topic.get("topic_id") or "")
     queries = "; ".join(str(q) for q in (topic.get("public_queries") or ()))
     sources = ", ".join(str(s) for s in (topic.get("sources") or ()))
+    goal_bits: List[str] = []
+    avoid_bits: List[str] = []
+    for proj in subscribers:
+        ns = str(proj.get("north_star") or "").strip()
+        if ns and ns not in goal_bits:
+            goal_bits.append(ns)
+        for f in (proj.get("iteration_focus") or ()):
+            fs = str(f).strip()
+            if fs and fs not in goal_bits:
+                goal_bits.append(fs)
+        for sd in (proj.get("stop_doing") or ()):
+            sds = str(sd).strip()
+            if sds and sds not in avoid_bits:
+                avoid_bits.append(sds)
+    focus_clause = f" Target engineering focus: {'; '.join(goal_bits[:6])}." if goal_bits else ""
+    avoid_clause = f" Exclude out-of-scope hype/topics: {'; '.join(avoid_bits[:5])}." if avoid_bits else ""
     return (
         f"Public frontier technology scan for topic '{tid}' over the last {max_age_days} days. "
-        f"Sources: {sources}. Public queries: {queries}. "
+        f"Sources: {sources}. Public queries: {queries}.{focus_clause}{avoid_clause} "
         "Search the live web for at most 3 high-signal primary engineering releases or papers published in the last 14 days "
         "(must have primary arXiv, DOI, or GitHub release URL; treat X/Twitter as lead-only). "
         "Return ONLY one raw JSON object (no markdown fences, no prose, no code blocks) with key 'cards' containing a JSON list. "
@@ -481,7 +502,8 @@ def sync_topics(
                 results.append({"topic_id": tid, "action": "deferred_p3_governor", "reason": gate.get("reason")})
                 continue
 
-        prompt = _build_public_topic_prompt(topic, max_age_days=max_age_days)
+        subscribers = radar_registry.projects_for_topic(registry, tid)
+        prompt = _build_public_topic_prompt(topic, max_age_days=max_age_days, subscribers=subscribers)
         if dry_run:
             results.append({"topic_id": tid, "action": "would_sync_topic", "cadence": cadence, "tool_mode": tool_mode or "web_search"})
             continue
