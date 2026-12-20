@@ -955,6 +955,7 @@ def _handle_uds_op(op, params, ctx):
                 max_cards=_opt_int(params.get("max_cards")),
                 max_tokens=_opt_int(params.get("max_tokens")),
                 mark_reviewed=bool(params.get("mark_reviewed", False)),
+                include_synthetic=bool(params.get("include_synthetic", False)),
             )
     return {"ok": False, "error": f"Unknown UDS op: {op}"}
 

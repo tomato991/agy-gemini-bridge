@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -20,7 +21,7 @@ RADAR_REGISTRY_SCHEMA = "agy_bridge.radar_registry.v1"
 DEFAULT_RADAR_CONFIG_PATH = Path.home() / ".config" / "agy-gemini-bridge" / "radar_registry.json"
 DEFAULT_RADAR_WORK_DIR = Path.home() / ".local" / "share" / "agy-gemini-bridge" / "radar_work"
 
-VALID_CADENCES = frozenset(("daily", "weekly", "manual"))
+VALID_CADENCES = frozenset(("12h", "daily", "weekly", "manual"))
 VALID_PROJECTION_MODES = frozenset(("external_readonly",))
 VALID_LICENSE_MODES = frozenset(("commercial_cleanroom", "commercial_pipeline", "open_source_mit"))
 VALID_UNKNOWN_ACTIONS = frozenset(("REJECT", "IDEA_ONLY"))
@@ -70,7 +71,7 @@ class RadarRegistryError(ValueError):
 def validate_safe_slug(value: str, *, field_name: str = "id") -> str:
     """Validate a cross-platform safe lowercase slug (no traversal or Windows device names)."""
     raw = str(value or "").strip().lower()
-    if not raw or ".." in raw or "/" in raw or "\\" in raw or not _SAFE_SLUG_RE.match(raw):
+    if not raw or raw.endswith(".") or ".." in raw or "/" in raw or "\\" in raw or not _SAFE_SLUG_RE.match(raw):
         raise RadarRegistryError(f"Invalid {field_name}: {value!r}")
     stem = raw.split(".", 1)[0]
     if stem in _WIN_RESERVED_NAMES:
@@ -162,8 +163,19 @@ def default_registry_template() -> Dict[str, Any]:
                 "keywords": ["video", "storyboard", "vqa", "character", "aigc", "diffusion"],
             },
             {
+                "topic_id": "ai-browser-automation",
+                "cadence": "12h",
+                "deep_research_threshold": 0.85,
+                "sources": ["github_releases", "arxiv:cs.SE", "arxiv:cs.AI", "x_leads_degradable"],
+                "public_queries": [
+                    "CDP browser automation AI agent accessibility tree Playwright Stagehand Chrome DevTools MCP",
+                    "headless browser agent self-healing playbook token efficiency benchmark",
+                ],
+                "keywords": ["browser", "cdp", "playwright", "mcp", "dom", "accessibility", "agent", "chrome", "firefox"],
+            },
+            {
                 "topic_id": "coding-agents-mcp",
-                "cadence": "daily",
+                "cadence": "12h",
                 "deep_research_threshold": 0.85,
                 "sources": ["github_releases", "arxiv:cs.SE"],
                 "public_queries": [
@@ -216,6 +228,21 @@ def default_registry_template() -> Dict[str, Any]:
                 "forbid_emoji": False,
                 "license_policy": copy.deepcopy(LICENSE_POLICY_PRESETS["commercial_pipeline"]),
                 "hard_redlines": [],
+                "deny_cross_source": [],
+            },
+            {
+                "id": "cairn-browser",
+                "repo_root": "~/repos/cairn-browser",
+                "projection_mode": "external_readonly",
+                "topics": ["ai-browser-automation"],
+                "waves": ["V3", "V3.1", "V4"],
+                "default_target_waves": ["V3.1"],
+                "excluded_waves": [],
+                "forbid_emoji": True,
+                "license_policy": copy.deepcopy(LICENSE_POLICY_PRESETS["open_source_mit"]),
+                "hard_redlines": [
+                    "MIT open-source cleanroom; zero CAPTCHA bypass or auth circumvention",
+                ],
                 "deny_cross_source": [],
             },
             {
@@ -288,7 +315,10 @@ def validate_registry(raw: Any) -> Dict[str, Any]:
     if schema != RADAR_REGISTRY_SCHEMA:
         raise RadarRegistryError(f"Unsupported radar registry schema: {schema!r} (expected {RADAR_REGISTRY_SCHEMA!r})")
 
-    raw_defaults = raw.get("defaults") if isinstance(raw.get("defaults"), Mapping) else {}
+    raw_defaults_in = raw.get("defaults")
+    if raw_defaults_in is not None and not isinstance(raw_defaults_in, Mapping):
+        raise RadarRegistryError("defaults must be a JSON object")
+    raw_defaults = raw_defaults_in if isinstance(raw_defaults_in, Mapping) else {}
     defaults = dict(DEFAULT_LIMITS)
     for key, (lo, hi) in (
         ("max_age_days", (1, 90)),
@@ -298,20 +328,26 @@ def validate_registry(raw: Any) -> Dict[str, Any]:
         ("brief_max_tokens", (100, 600)),
     ):
         if key in raw_defaults:
+            raw_v = raw_defaults[key]
+            if isinstance(raw_v, bool):
+                raise RadarRegistryError(f"defaults.{key} must be an integer, not bool")
             try:
-                val = int(raw_defaults[key])
+                val = int(raw_v)
             except (TypeError, ValueError) as exc:
                 raise RadarRegistryError(f"defaults.{key} must be an integer") from exc
             if val < lo or val > hi:
                 raise RadarRegistryError(f"defaults.{key} out of allowed bounds [{lo}, {hi}]: {val}")
             defaults[key] = val
     if "min_snr" in raw_defaults:
+        raw_s = raw_defaults["min_snr"]
+        if isinstance(raw_s, bool):
+            raise RadarRegistryError("defaults.min_snr must be a float, not bool")
         try:
-            snr = float(raw_defaults["min_snr"])
+            snr = float(raw_s)
         except (TypeError, ValueError) as exc:
             raise RadarRegistryError("defaults.min_snr must be a float") from exc
-        if snr < 0.0 or snr > 1.0:
-            raise RadarRegistryError(f"defaults.min_snr out of [0.0, 1.0]: {snr}")
+        if not math.isfinite(snr) or snr < 0.0 or snr > 1.0:
+            raise RadarRegistryError(f"defaults.min_snr out of finite [0.0, 1.0]: {snr}")
         defaults["min_snr"] = snr
 
     raw_topics = raw.get("topics")
@@ -333,8 +369,8 @@ def validate_registry(raw: Any) -> Dict[str, Any]:
             dr_thresh = float(t.get("deep_research_threshold", 0.85))
         except (TypeError, ValueError) as exc:
             raise RadarRegistryError(f"Topic {tid!r} invalid deep_research_threshold") from exc
-        if dr_thresh < 0.0 or dr_thresh > 1.0:
-            raise RadarRegistryError(f"Topic {tid!r} deep_research_threshold out of [0, 1]: {dr_thresh}")
+        if not math.isfinite(dr_thresh) or dr_thresh < 0.0 or dr_thresh > 1.0:
+            raise RadarRegistryError(f"Topic {tid!r} deep_research_threshold out of finite [0, 1]: {dr_thresh}")
         sources = _normalize_str_list(t.get("sources"), field_name=f"topics[{tid}].sources")
         if not sources:
             raise RadarRegistryError(f"Topic {tid!r} requires at least one source")
@@ -419,7 +455,7 @@ def load_registry(
         raise RadarRegistryError(f"Radar registry not found: {target}")
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise RadarRegistryError(f"Failed to read radar registry {target}: {exc}") from exc
     return validate_registry(raw)
 

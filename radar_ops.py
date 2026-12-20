@@ -17,8 +17,10 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import shutil
 import stat
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -39,6 +41,12 @@ import radar_registry
 
 VALID_DROPZONE_EXTS = (".md", ".txt", ".json")
 DEFAULT_P3_LEASE_TTL_S = 900.0
+CADENCE_SECONDS = {
+    "12h": 43200.0,
+    "daily": 86400.0,
+    "weekly": 604800.0,
+}
+_OUTER_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n```\s*$", re.S | re.I)
 
 
 def _is_synthetic_env(explicit: bool = False) -> bool:
@@ -350,6 +358,262 @@ def sync_from_doc(
     )
 
 
+def _last_topic_ok_epoch(radar_root: Path, topic_id: str, *, synthetic: bool = False) -> float:
+    db_path = radar_gate.state_db_path(radar_root)
+    if not db_path.is_file():
+        return 0.0
+    conn = radar_gate._open_conn(db_path)
+    try:
+        row = conn.execute(
+            "SELECT finished_at FROM radar_runs WHERE topic_id = ? AND status = 'OK' AND synthetic = ? ORDER BY finished_at DESC LIMIT 1",
+            (str(topic_id), 1 if synthetic else 0),
+        ).fetchone()
+        if not row:
+            return 0.0
+        dt = radar_gate._now_dt(str(row["finished_at"]))
+        return dt.timestamp()
+    finally:
+        conn.close()
+
+
+def _build_public_topic_prompt(topic: Mapping[str, Any], *, max_age_days: int = 14) -> str:
+    """Build a strictly PUBLIC-ONLY research prompt (zero private source or roadmap context)."""
+    tid = str(topic.get("topic_id") or "")
+    queries = "; ".join(str(q) for q in (topic.get("public_queries") or ()))
+    sources = ", ".join(str(s) for s in (topic.get("sources") or ()))
+    return (
+        f"Public frontier technology scan for topic '{tid}' over the last {max_age_days} days. "
+        f"Sources: {sources}. Public queries: {queries}. "
+        "Search the live web for at most 3 high-signal primary engineering releases or papers published in the last 14 days "
+        "(must have primary arXiv, DOI, or GitHub release URL; treat X/Twitter as lead-only). "
+        "Return ONLY one raw JSON object (no markdown fences, no prose, no code blocks) with key 'cards' containing a JSON list. "
+        "Each card object must include: id, version, published_at (YYYY-MM-DD), "
+        "source ({kind, primary_url, lead_url, authors, org}), "
+        "license ({paper_spdx, code_spdx, weights_spdx, assets_spdx, transitive_risk}), "
+        "scores ({primary_evidence, quantitative_delta, domain_match, relevance, evidence, transferability}), "
+        "claim (<=240 chars plain text), evidence (<=280 chars quantitative metrics)."
+    )
+
+
+def _extract_cards_from_reply(reply_text: str) -> List[Dict[str, Any]]:
+    raw = str(reply_text or "").strip()
+    if not raw:
+        return []
+    # Strip only a single outer JSON fence if the model wrapped its JSON output.
+    m = _OUTER_JSON_FENCE_RE.match(raw)
+    if m:
+        raw = m.group(1).strip()
+    elif not raw.startswith("{") and not raw.startswith("["):
+        first_brace = raw.find("{")
+        last_brace = raw.rfind("}")
+        if first_brace >= 0 and last_brace > first_brace:
+            raw = raw[first_brace : last_brace + 1].strip()
+    parsed = json.loads(raw)
+    if isinstance(parsed, list):
+        return [x for x in parsed if isinstance(x, dict)]
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("cards"), list):
+            return [x for x in parsed["cards"] if isinstance(x, dict)]
+        return [parsed]
+    return []
+
+
+def sync_topics(
+    bridge_root: Path,
+    radar_root: Path,
+    registry: Mapping[str, Any],
+    *,
+    topic_filter: str = "",
+    project_filter: Optional[str] = None,
+    tool_mode: str = "",
+    timeout_s: int = 240,
+    force: bool = False,
+    respect_p3_gate: bool = True,
+    use_local_llm: bool = False,
+    local_llm_url: Optional[str] = None,
+    local_llm_model: str = "",
+    synthetic: bool = False,
+    dry_run: bool = False,
+    now_iso: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Track B P3-governed active public topic scan via Web Gemini -> L2 quarantine -> L3B sole publisher."""
+    now_dt = radar_gate._now_dt(now_iso)
+    now_epoch = now_dt.timestamp()
+    defaults = registry.get("defaults") or {}
+    max_age_days = int(defaults.get("max_age_days", 14))
+    bridge_script = Path(__file__).resolve().parent / "bridge.py"
+
+    allowed_topics = None
+    if project_filter:
+        proj = radar_registry.get_project(registry, project_filter)
+        allowed_topics = set(proj.get("topics") or ())
+
+    results: List[Dict[str, Any]] = []
+    published_total = 0
+    failed_total = 0
+
+    for topic in registry.get("topics") or ():
+        tid = str(topic.get("topic_id") or "")
+        if topic_filter and tid != topic_filter.strip().lower():
+            continue
+        if allowed_topics is not None and tid not in allowed_topics:
+            continue
+        cadence = str(topic.get("cadence") or "daily").lower()
+        if cadence == "manual" and not force:
+            results.append({"topic_id": tid, "action": "skipped_manual"})
+            continue
+        interval_s = CADENCE_SECONDS.get(cadence, 86400.0)
+        if not force:
+            last_ok = _last_topic_ok_epoch(radar_root, tid, synthetic=synthetic)
+            if last_ok > 0.0 and (now_epoch - last_ok) < interval_s:
+                results.append({"topic_id": tid, "action": "skipped_cadence", "next_due_in_s": round(interval_s - (now_epoch - last_ok), 1)})
+                continue
+
+        source_key = f"web_radar:{tid}"
+        is_open, brk = radar_gate.is_source_breaker_open(radar_root, source_key, synthetic=synthetic, now_epoch=now_epoch)
+        if is_open:
+            results.append({"topic_id": tid, "action": "skipped_breaker_open", "breaker": brk})
+            continue
+
+        if respect_p3_gate and not dry_run:
+            gate = check_p3_governor_gate(bridge_root, radar_root, source_key=source_key, synthetic=synthetic)
+            if not gate.get("allowed"):
+                results.append({"topic_id": tid, "action": "deferred_p3_governor", "reason": gate.get("reason")})
+                continue
+
+        prompt = _build_public_topic_prompt(topic, max_age_days=max_age_days)
+        if dry_run:
+            results.append({"topic_id": tid, "action": "would_sync_topic", "cadence": cadence, "tool_mode": tool_mode or "web_search"})
+            continue
+
+        run_id = f"topic-{tid}-{now_dt.strftime('%Y%m%d-%H%M%S')}"
+        cmd = [
+            sys.executable,
+            "-B",
+            str(bridge_script),
+            "--bridge-root",
+            str(bridge_root),
+            "run",
+            prompt,
+            "--mode",
+            "auto",
+            "--type",
+            "research",
+            "--model",
+            "4 Hydrogen",
+            "--thinking",
+            "High",
+            "--title",
+            f"Frontier Radar: {tid}",
+            "--timeout",
+            str(max(90, int(timeout_s))),
+            "--no-cache",
+        ]
+        if tool_mode:
+            cmd.extend(["--tool-mode", tool_mode])
+        if synthetic:
+            cmd.append("--synthetic")
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=max(120, int(timeout_s) + 60),
+                check=False,
+            )
+            raw_out = (proc.stdout or "").strip()
+            if proc.returncode != 0 or not raw_out:
+                raise RuntimeError(f"bridge_exit={proc.returncode}: {(proc.stderr or raw_out)[:300]}")
+            reply_text = raw_out
+            with contextlib.suppress(ValueError):
+                parsed_out = json.loads(raw_out)
+                if isinstance(parsed_out, dict):
+                    st_out = str(parsed_out.get("status") or "").upper()
+                    if parsed_out.get("ok") is False or st_out in ("ERROR", "FAILED", "TIMEOUT", "FAILED_TIMEOUT"):
+                        raise RuntimeError(str(parsed_out.get("error") or parsed_out.get("error_code") or st_out))
+                    reply_text = str(parsed_out.get("result_md") or parsed_out.get("reply") or parsed_out.get("content") or raw_out)
+            cards = _extract_cards_from_reply(reply_text)
+        except Exception as exc:
+            failed_total += 1
+            st_fail, err_code = _classify_fetch_error(exc)
+            radar_gate.record_run_status(
+                radar_root,
+                run_id=run_id,
+                topic_id=tid,
+                source_kind="web_radar",
+                source_key=source_key,
+                status=st_fail,
+                error_code=err_code,
+                error_detail=str(exc),
+                synthetic=synthetic,
+                now_iso=now_iso,
+            )
+            results.append({"topic_id": tid, "status": st_fail, "error": str(exc)[:240]})
+            continue
+
+        if not cards:
+            radar_gate.record_run_status(
+                radar_root,
+                run_id=run_id,
+                topic_id=tid,
+                source_kind="web_radar",
+                source_key=source_key,
+                status="OK",
+                synthetic=synthetic,
+                now_iso=now_iso,
+            )
+            results.append({"topic_id": tid, "status": "OK", "cards_found": 0, "published": 0})
+            continue
+
+        topic_pub = 0
+        topic_items: List[Dict[str, Any]] = []
+        for idx, card_dict in enumerate(cards[:5]):
+            card_dict.setdefault("topic_id", tid)
+            ing = radar_gate.ingest_raw_capture(
+                radar_root,
+                registry,
+                json.dumps(card_dict, ensure_ascii=True),
+                run_id=f"{run_id}-{idx}",
+                topic_id=tid,
+                project_id=project_filter,
+                source_kind=str((card_dict.get("source") or {}).get("kind") or "web"),
+                use_local_llm=use_local_llm,
+                local_llm_url=local_llm_url,
+                local_llm_model=local_llm_model,
+                synthetic=synthetic,
+                now_iso=now_iso,
+            )
+            pub_n = len(ing.get("published") or ())
+            topic_pub += pub_n
+            published_total += pub_n
+            topic_items.append({
+                "status": ing.get("status"),
+                "published": pub_n,
+                "skipped": len(ing.get("skipped") or ()),
+                "blocked": len(ing.get("blocked") or ()),
+                "reason": ing.get("reason") or "",
+            })
+        radar_gate.record_run_status(
+            radar_root,
+            run_id=run_id,
+            topic_id=tid,
+            source_kind="web_radar",
+            source_key=source_key,
+            status="OK",
+            synthetic=synthetic,
+            now_iso=now_iso,
+        )
+        results.append({"topic_id": tid, "status": "OK", "cards_found": len(cards), "published": topic_pub, "items": topic_items})
+
+    return {
+        "ok": failed_total == 0,
+        "published": published_total,
+        "failed": failed_total,
+        "topics": results,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--bridge-root", default=None, help="Override bridge_work root")
@@ -364,14 +628,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init", parents=[common], help="Write default multi-project radar_registry.json")
     p_init.add_argument("--overwrite", action="store_true", default=False, help="Overwrite existing registry")
 
-    p_sync = sub.add_parser("sync", parents=[common], help="Drain Track A dropzone/doc or governed sync")
-    p_sync.add_argument("--source", choices=("dropzone", "from-doc", "all"), default="dropzone")
+    p_sync = sub.add_parser("sync", parents=[common], help="Drain Track A dropzone/doc or P3-governed topic scan")
+    p_sync.add_argument("--source", choices=("dropzone", "from-doc", "topics", "all"), default="dropzone")
     p_sync.add_argument("--dropzone", default=None, help="Dropzone directory path")
     p_sync.add_argument("--doc-name", default=None, help="Optional Google Doc name filter")
     p_sync.add_argument("--remote", default="gdrive:", help="rclone remote prefix")
     p_sync.add_argument("--search-root", default="", help="Optional remote folder")
     p_sync.add_argument("--topic", default="", help="Optional topic_id hint")
     p_sync.add_argument("--project", default=None, help="Optional project filter")
+    p_sync.add_argument("--tool-mode", default="", choices=("", "deep_research"), help="Optional Gemini Web tool mode for topic scan")
+    p_sync.add_argument("--timeout", type=int, default=240, help="Per-topic timeout seconds")
+    p_sync.add_argument("--force", action="store_true", default=False, help="Run topics immediately ignoring cadence interval")
+    p_sync.add_argument("--no-p3-gate", action="store_true", default=False, help="Bypass P3 idle-slot deferral for manual interactive runs")
     p_sync.add_argument("--use-local-llm", action="store_true", default=False, help="Enable loopback oMLX/:11435 L3A extraction")
     p_sync.add_argument("--local-llm-url", default=None, help="Explicit loopback L3A URL")
     p_sync.add_argument("--local-llm-model", default="", help="Explicit L3A model name")
@@ -482,6 +750,7 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
             max_cards=args.max_cards,
             max_tokens=args.max_tokens,
             mark_reviewed=bool(args.mark_reviewed),
+            include_synthetic=synthetic,
             now_iso=args.now,
         )
         _emit(res, as_json=bool(args.json), text_override=res["brief_text"])
@@ -493,6 +762,7 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
             args.project,
             status=args.status,
             include_expired=bool(args.include_expired),
+            include_synthetic=synthetic,
             now_iso=args.now,
         )
         payload = {"ok": True, "project": args.project, "count": len(cards), "cards": cards}
@@ -578,7 +848,7 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 out["dropzone"] = dz_res
                 if not dz_res.get("ok"):
                     out["ok"] = False
-            if args.source in ("from-doc", "all"):
+            if args.source in ("from-doc",):
                 doc_res = sync_from_doc(
                     b_root,
                     r_root,
@@ -597,6 +867,27 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 out["from_doc"] = doc_res
                 if not doc_res.get("ok"):
+                    out["ok"] = False
+            if args.source in ("topics", "all"):
+                topic_res = sync_topics(
+                    b_root,
+                    r_root,
+                    registry,
+                    topic_filter=args.topic,
+                    project_filter=args.project,
+                    tool_mode=args.tool_mode,
+                    timeout_s=args.timeout,
+                    force=bool(args.force),
+                    respect_p3_gate=not bool(args.no_p3_gate),
+                    use_local_llm=bool(args.use_local_llm),
+                    local_llm_url=llm_url,
+                    local_llm_model=llm_model,
+                    synthetic=synthetic,
+                    dry_run=bool(args.dry_run),
+                    now_iso=args.now,
+                )
+                out["topics"] = topic_res
+                if not topic_res.get("ok"):
                     out["ok"] = False
             _emit(out, as_json=True)
             return 0 if out["ok"] else 1

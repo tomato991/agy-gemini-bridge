@@ -114,10 +114,11 @@ def test_gp_radar_01_metamorphysics_golden_path_and_idempotency(tmp_path: Path, 
     assert pub["status"] == "WATCH"
     assert pub["waves"] == ["F3", "F4B"]
 
-    # Verify quarantined capture and external read-only projection.
+    # Verify quarantined capture and synthetic-isolated projection (live latest.json must NOT be polluted by --synthetic).
     assert Path(ing["quarantine_path"]).is_file()
-    latest_path = radar_root / "projects" / "forva" / "latest.json"
-    index_path = radar_root / "projects" / "forva" / "index.jsonl"
+    assert not (radar_root / "projects" / "forva" / "latest.json").exists()
+    latest_path = radar_root / "projects" / "forva" / "synthetic_latest.json"
+    index_path = radar_root / "projects" / "forva" / "synthetic_index.jsonl"
     assert latest_path.is_file() and index_path.is_file()
     latest = json.loads(latest_path.read_text(encoding="utf-8"))
     assert latest["readonly"] is True
@@ -152,6 +153,7 @@ def test_gp_radar_01_metamorphysics_golden_path_and_idempotency(tmp_path: Path, 
         "--project", "forva",
         "--wave", "F3",
         "--mark-reviewed",
+        "--synthetic",
         "--now", "2026-12-20T10:05:00Z",
         "--json",
     ])
@@ -161,6 +163,10 @@ def test_gp_radar_01_metamorphysics_golden_path_and_idempotency(tmp_path: Path, 
     assert brief["estimated_tokens"] <= 600
     assert "arxiv-2612.29337" in brief["brief_text"]
 
+    # Live brief (include_synthetic=False) must NOT leak synthetic cards.
+    live_brief = radar_gate.build_project_brief(radar_root, reg, "forva", wave="F3", include_synthetic=False, now_iso="2026-12-20T10:06:00Z")
+    assert live_brief["card_count"] == 0
+
     # Next --since last_review returns empty (0 noise).
     brief2 = radar_gate.build_project_brief(
         radar_root,
@@ -168,6 +174,7 @@ def test_gp_radar_01_metamorphysics_golden_path_and_idempotency(tmp_path: Path, 
         "forva",
         wave="F3",
         since="last_review",
+        include_synthetic=True,
         now_iso="2026-12-20T10:10:00Z",
     )
     assert brief2["card_count"] == 0
@@ -279,7 +286,7 @@ def test_nc_radar_02_four_dim_spdx_cleanroom_gate(tmp_path: Path) -> None:
     assert res_unk["blocked"][0]["reason"] == "LICENSE_REJECTED"
     assert radar_gate.get_card(radar_root, "forva", "gh-no-license") is None
 
-    # 4. Compound SPDX expressions: MIT OR GPL-3.0 -> ADMIT_CANDIDATE; MIT AND GPL-3.0 -> IDEA_ONLY.
+    # 4. Compound & parenthesized SPDX expressions: (MIT OR Apache-2.0) AND GPL-3.0 -> IDEA_ONLY; MIT OR GPL-3.0 -> ADMIT_CANDIDATE.
     policy = radar_registry.LICENSE_POLICY_PRESETS["commercial_cleanroom"]
     adm_or, _ = radar_gate.evaluate_spdx_policy(
         {"paper_spdx": "NONE", "code_spdx": "MIT OR GPL-3.0", "weights_spdx": "NONE", "assets_spdx": "NONE", "transitive_risk": "LOW"},
@@ -291,8 +298,16 @@ def test_nc_radar_02_four_dim_spdx_cleanroom_gate(tmp_path: Path) -> None:
         "github",
         policy,
     )
+    adm_paren, _ = radar_gate.evaluate_spdx_policy(
+        {"paper_spdx": "NONE", "code_spdx": "(MIT OR Apache-2.0) AND GPL-3.0", "weights_spdx": "NONE", "assets_spdx": "NONE", "transitive_risk": "LOW"},
+        "github",
+        policy,
+    )
     assert adm_or == "ADMIT_CANDIDATE"
     assert adm_and == "IDEA_ONLY"
+    assert adm_paren == "IDEA_ONLY"
+    assert radar_gate._eval_spdx_expression("NONE AND NONE", ["MIT"], ["GPL*"]) == "NONE"
+    assert radar_gate._eval_spdx_expression("Foo OR Bar", ["MIT"], ["GPL*"]) == "DISALLOWED"
 
 
 def test_nc_radar_03_stale_hype_low_snr_and_expiry_filtered(tmp_path: Path) -> None:
@@ -333,11 +348,11 @@ def test_nc_radar_03_stale_hype_low_snr_and_expiry_filtered(tmp_path: Path) -> N
     assert res_low["status"] == "FILTERED"
     assert res_low["reason"] == "LOW_SNR_ARCHIVED"
 
-    # 4. Expiry pruning from latest.json once now > expiry.
+    # 4. Expiry pruning from synthetic_latest.json once now > expiry.
     short_lived = _metamorphysics_payload()
     short_lived["expiry"] = "2026-12-25"
     radar_gate.ingest_raw_capture(radar_root, reg, json.dumps(short_lived), synthetic=True, now_iso="2026-12-20T09:00:00Z")
-    proj_after = radar_gate.refresh_project_projection(radar_root, "forva", now_iso="2026-12-26T00:00:00Z")
+    proj_after = radar_gate.refresh_project_projection(radar_root, "forva", include_synthetic=True, now_iso="2026-12-26T00:00:00Z")
     assert proj_after["active_count"] == 0
     assert proj_after["expired_pruned"] == 1
 
@@ -442,7 +457,7 @@ def test_nc_radar_05_cross_project_isolation_budget_cap_and_zero_resident_tax(tm
         r = radar_gate.ingest_raw_capture(radar_root, reg, json.dumps(item), synthetic=True, now_iso="2026-12-20T09:00:00Z")
         assert len(r["published"]) == 1
 
-    brief = radar_gate.build_project_brief(radar_root, reg, "forva", max_cards=10, max_tokens=2000, now_iso="2026-12-20T10:00:00Z")
+    brief = radar_gate.build_project_brief(radar_root, reg, "forva", max_cards=10, max_tokens=2000, include_synthetic=True, now_iso="2026-12-20T10:00:00Z")
     assert brief["card_count"] <= 3
     assert brief["estimated_tokens"] <= 600
     assert radar_gate.estimate_tokens(brief["brief_text"]) <= 600
@@ -454,7 +469,7 @@ def test_nc_radar_05_cross_project_isolation_budget_cap_and_zero_resident_tax(tm
     # 4. Internal UDS bridge_radar_brief returns the same bounded brief with 0 MCP schema tax.
     uds_res = mcp_server._handle_uds_op(
         "bridge_radar_brief",
-        {"radar_root": str(radar_root), "registry": str(reg_path), "project": "forva", "wave": "F3"},
+        {"radar_root": str(radar_root), "registry": str(reg_path), "project": "forva", "wave": "F3", "include_synthetic": True},
         {},
     )
     assert uds_res["ok"] is True
@@ -559,3 +574,50 @@ def test_nc_radar_06_zero_target_repo_mutation_p3_governor_ssrf_and_lint(tmp_pat
     # 5. Repository structural invariants (including radar cleanroom isolation & timer combinator check).
     lint_report = bridge_lint.run_lint(REPO_ROOT, check_version_lockstep=True)
     assert lint_report["ok"] is True, lint_report["failures"]
+
+
+def test_sidecar_audit_p0_p1_regressions(tmp_path: Path) -> None:
+    """Verify v1->v2 upsert without IntegrityError, NaN rejection, routing hijack block, and cairn-browser registry."""
+    radar_root, _, reg = _make_registry(tmp_path)
+    # 1. cairn-browser is registered with 12h ai-browser-automation topic.
+    cairn_proj = radar_registry.get_project(reg, "cairn-browser")
+    assert "ai-browser-automation" in cairn_proj["topics"]
+    assert radar_registry.get_topic(reg, "ai-browser-automation")["cadence"] == "12h"
+
+    # 2. v1 -> v2 arXiv update preserves card_id & decision_log without sqlite3.IntegrityError.
+    v1 = _metamorphysics_payload()
+    r1 = radar_gate.ingest_raw_capture(radar_root, reg, json.dumps(v1), synthetic=False, now_iso="2026-12-20T09:00:00Z")
+    assert r1["published"][0]["action"] == "PUBLISHED"
+    radar_gate.decide_card(radar_root, reg, card_id="arxiv-2612.29337", project_id="forva", new_status="PROTOTYPE", reason="keep")
+    v2 = _metamorphysics_payload()
+    v2["version"] = "v2"
+    v2["dedup_key"] = "arxiv:2612.29337:v2"
+    r2 = radar_gate.ingest_raw_capture(radar_root, reg, json.dumps(v2), synthetic=False, now_iso="2026-12-20T10:00:00Z")
+    assert r2["published"][0]["action"] == "UPDATED"
+    c2 = radar_gate.get_card(radar_root, "forva", "arxiv-2612.29337")
+    assert c2 is not None and c2["version"] == "v2" and c2["routing"]["status"] == "PROTOTYPE" and len(c2["decision_log"]) == 1
+
+    # 3. NaN SNR is rejected fail-closed and NaN min_snr rejected in registry validation.
+    assert radar_gate._compute_snr({"snr": "NaN"}, has_anchor=True, evidence="", topic_matched=True) == 0.0
+    bad_reg = radar_registry.default_registry_template()
+    bad_reg["defaults"]["min_snr"] = float("nan")
+    with pytest.raises(radar_registry.RadarRegistryError):
+        radar_registry.validate_registry(bad_reg)
+
+    # 4. Untrusted candidate routing.project cannot hijack routing into an unrelated project.
+    hijack = {
+        "id": "gh-hijack-1",
+        "version": "v1",
+        "topic_id": "coding-agents-mcp",
+        "source": {"kind": "github", "primary_url": "https://github.com/example/mcp-tool/releases/tag/v1.0.0"},
+        "published_at": "2026-12-19",
+        "license": {"paper_spdx": "NONE", "code_spdx": "MIT", "weights_spdx": "NONE", "assets_spdx": "NONE", "transitive_risk": "LOW"},
+        "scores": {"snr": 0.90},
+        "claim": "MCP tool release.",
+        "evidence": "2.0x faster startup.",
+        "routing": {"project": "forva"},
+    }
+    res_h = radar_gate.ingest_raw_capture(radar_root, reg, json.dumps(hijack), synthetic=True, now_iso="2026-12-20T09:00:00Z")
+    routed_projects = {p["project"] for p in res_h["published"]}
+    assert routed_projects == {"agy-gemini-bridge"}
+    assert "forva" not in routed_projects

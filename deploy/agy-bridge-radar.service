@@ -6,4 +6,4 @@ After=network-online.target
 Type=oneshot
 Environment=AGY_BRIDGE_NO_LAUNCH=1
 Environment=PYTHONUNBUFFERED=1
-ExecStart=%h/.local/bin/agy-bridge radar sync --source dropzone --json
+ExecStart=%h/.local/bin/agy-bridge radar sync --source all --json

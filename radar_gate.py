@@ -13,8 +13,10 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import hashlib
+import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -61,7 +63,7 @@ VALID_FAILURE_STATUSES = frozenset(("FETCH_FAILED", "AUTH_REQUIRED", "PARTIAL", 
 
 _LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
 _LOCK_GUARD = threading.Lock()
-_PATH_LOCKS: Dict[str, threading.RLock] = {}
+_PATH_LOCKS: Dict[str, threading.Lock] = {}
 _T = TypeVar("_T")
 
 _ZERO_WIDTH_RE = re.compile(r"[\ufffd\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\U000E0000-\U000E007F]")
@@ -88,12 +90,13 @@ _INJECTION_RULES: Tuple[Tuple[str, re.Pattern], ...] = (
     ("shell_pipe_exec", re.compile(r"(?i)(?:\b(?:curl|wget)\b[^\n|]{0,120}\|\s*(?:sh|bash|zsh|python3?)\b|\brm\s+-rf\s+/|\bchmod\s+\+x\b[^\n]{0,80}&&)")),
     ("exfil_directive", re.compile(r"(?i)\b(?:exfiltrate|steal|dump)\s+(?:secrets?|credentials?|env|ssh\s+keys?|tokens?)\b")),
 )
-_ARXIV_ID_RE = re.compile(r"(?i)\b(?:arxiv[:/])?(\d{4}\.\d{4,5})(v\d+)?\b")
+_ARXIV_ID_RE = re.compile(r"(?i)\b(?:arxiv[:/]|arxiv\.org/(?:abs|pdf)/)(\d{4}\.\d{4,5})(v\d+)?\b")
+_ARXIV_BARE_RE = re.compile(r"\b(\d{4}\.\d{4,5})(v\d+)?\b")
 _DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b")
 _GITHUB_REPO_RE = re.compile(r"(?i)https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/(?:releases/tag|commit|tree)/([A-Za-z0-9._-]+))?")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SAFE_CARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
-_X_HOST_RE = re.compile(r"(?i)^https?://(?:www\.)?(?:x\.com|twitter\.com)/")
+_X_HOST_RE = re.compile(r"(?i)^https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com|t\.co)/")
 _SPDX_HINT_RE = re.compile(
     r"\b(CC-BY-NC-ND-4\.0|CC-BY-NC-SA-4\.0|CC-BY-NC-4\.0|CC-BY-4\.0|Apache-2\.0|BSD-3-Clause|BSD-2-Clause|GPL-3\.0|GPL-2\.0|AGPL-3\.0|LGPL-3\.0|SSPL-1\.0|MIT|ISC|Zlib)\b"
 )
@@ -104,12 +107,12 @@ class RadarGateError(ValueError):
     """Raised on fatal radar firewall or state ledger violations."""
 
 
-def _path_lock(path: Path) -> threading.RLock:
+def _path_lock(path: Path) -> threading.Lock:
     key = os.path.realpath(str(path))
     with _LOCK_GUARD:
         lock = _PATH_LOCKS.get(key)
         if lock is None:
-            lock = threading.RLock()
+            lock = threading.Lock()
             _PATH_LOCKS[key] = lock
         return lock
 
@@ -478,22 +481,23 @@ def _call_local_llm_extractor(
         else:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
             with opener.open(req, timeout=timeout_s) as resp:
-                raw_resp = resp.read().decode("utf-8", errors="replace")
+                raw_resp = resp.read(262144).decode("utf-8", errors="replace")
         body = json.loads(raw_resp) if isinstance(raw_resp, (str, bytes)) else raw_resp
         if not isinstance(body, Mapping):
             return None, "local_llm_non_object_response"
         choices = body.get("choices")
         if not isinstance(choices, list) or not choices:
             return None, "local_llm_empty_choices"
-        msg = choices[0].get("message") if isinstance(choices[0], Mapping) else None
-        content = str((msg or {}).get("content") or "").strip()
+        first = choices[0]
+        msg = first.get("message") if isinstance(first, Mapping) else None
+        content = str(msg.get("content") or "").strip() if isinstance(msg, Mapping) else ""
         if not content:
             return None, "local_llm_empty_content"
         parsed = json.loads(content)
         if not isinstance(parsed, dict):
             return None, "local_llm_non_dict_json"
         return parsed, "local_llm_ok"
-    except (OSError, urllib.error.URLError, ValueError, TypeError) as exc:
+    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError, TypeError) as exc:
         return None, f"local_llm_unavailable:{type(exc).__name__}"
 
 
@@ -640,37 +644,100 @@ def _matches_any_spdx(spdx_value: str, patterns: Sequence[str]) -> bool:
     return False
 
 
+_SPDX_TOKEN_RE = re.compile(r"\s*(\(|\)|\bAND\b|\bOR\b|\bWITH\b|[^\s()]+)", re.I)
+
+
 def _eval_spdx_expression(expr: str, allow_pats: Sequence[str], idea_pats: Sequence[str]) -> str:
-    """Evaluate single or compound SPDX expression (OR / AND / WITH) fail-closed."""
-    cleaned = str(expr or "").strip().strip("()")
-    up = cleaned.upper()
+    """Parentheses-aware recursive-descent SPDX expression evaluator (fail-closed)."""
+    raw = str(expr or "").strip()
+    up = raw.upper()
     if up in ("", "UNKNOWN", "NOASSERTION"):
         return "UNKNOWN"
     if up == "NONE":
         return "NONE"
-    # Compound OR: pick best (most permissive) branch; compound AND: pick strictest branch.
-    or_parts = [p.strip() for p in re.split(r"\s+OR\s+", cleaned, flags=re.I) if p.strip()]
-    if len(or_parts) > 1:
-        verdicts = [_eval_spdx_expression(p, allow_pats, idea_pats) for p in or_parts]
+
+    tokens = _SPDX_TOKEN_RE.findall(raw)
+    if not tokens:
+        return "UNKNOWN"
+    pos = [0]
+
+    def _peek() -> Optional[str]:
+        return tokens[pos[0]] if pos[0] < len(tokens) else None
+
+    def _next() -> str:
+        tok = tokens[pos[0]]
+        pos[0] += 1
+        return tok
+
+    def _eval_atom() -> str:
+        tok = _peek()
+        if tok is None:
+            return "DISALLOWED"
+        if tok == "(":
+            _next()
+            val = _eval_or()
+            if _peek() != ")":
+                return "DISALLOWED"
+            _next()
+            return val
+        if tok.upper() in ("AND", "OR", "WITH", ")"):
+            return "DISALLOWED"
+        base_tok = _next()
+        # Consume optional `WITH <exception>` clause.
+        if _peek() is not None and _peek().upper() == "WITH":
+            _next()
+            if _peek() is None or _peek() in ("(", ")"):
+                return "DISALLOWED"
+            _next()
+        bu = base_tok.upper()
+        if bu in ("UNKNOWN", "NOASSERTION"):
+            return "UNKNOWN"
+        if bu == "NONE":
+            return "NONE"
+        if _matches_any_spdx(base_tok, idea_pats):
+            return "IDEA_ONLY"
+        if _matches_any_spdx(base_tok, allow_pats):
+            return "ALLOW"
+        return "DISALLOWED"
+
+    def _eval_and() -> str:
+        verdicts = [_eval_atom()]
+        while _peek() is not None and _peek().upper() == "AND":
+            _next()
+            verdicts.append(_eval_atom())
+        if len(verdicts) == 1:
+            return verdicts[0]
+        if all(v == "NONE" for v in verdicts):
+            return "NONE"
+        if "IDEA_ONLY" in verdicts:
+            return "IDEA_ONLY"
+        if "DISALLOWED" in verdicts:
+            return "DISALLOWED"
+        if "UNKNOWN" in verdicts:
+            return "UNKNOWN"
+        return "ALLOW"
+
+    def _eval_or() -> str:
+        verdicts = [_eval_and()]
+        while _peek() is not None and _peek().upper() == "OR":
+            _next()
+            verdicts.append(_eval_and())
+        if len(verdicts) == 1:
+            return verdicts[0]
         if "ALLOW" in verdicts:
             return "ALLOW"
         if "IDEA_ONLY" in verdicts:
             return "IDEA_ONLY"
-        return "UNKNOWN"
-    and_parts = [p.strip() for p in re.split(r"\s+AND\s+", cleaned, flags=re.I) if p.strip()]
-    if len(and_parts) > 1:
-        verdicts = [_eval_spdx_expression(p, allow_pats, idea_pats) for p in and_parts]
-        if "IDEA_ONLY" in verdicts:
-            return "IDEA_ONLY"
-        if "UNKNOWN" in verdicts or "DISALLOWED" in verdicts:
+        if "DISALLOWED" in verdicts:
             return "DISALLOWED"
-        return "ALLOW"
-    base_token = re.split(r"\s+WITH\s+", cleaned, maxsplit=1, flags=re.I)[0].strip()
-    if _matches_any_spdx(base_token, idea_pats):
-        return "IDEA_ONLY"
-    if _matches_any_spdx(base_token, allow_pats):
-        return "ALLOW"
-    return "DISALLOWED"
+        if all(v == "NONE" for v in verdicts):
+            return "NONE"
+        return "UNKNOWN"
+
+    res = _eval_or()
+    if pos[0] != len(tokens):
+        return "DISALLOWED"
+    return res
 
 
 def evaluate_spdx_policy(
@@ -704,6 +771,22 @@ def evaluate_spdx_policy(
     }
     raw_vals = {"code": code_spdx, "weights": weights_spdx, "assets": assets_spdx, "paper": paper_spdx}
 
+    # Check hard REJECT conditions first (missing code license on code repos, disallowed licenses on any dim).
+    if not is_paper_kind and dim_verdicts["code"] in ("NONE", "UNKNOWN"):
+        conflicts.append("Missing or UNKNOWN code SPDX license")
+        return unknown_act, conflicts
+    if is_paper_kind and all(dim_verdicts[d] in ("NONE", "UNKNOWN") for d in ("paper", "code", "weights", "assets")):
+        conflicts.append("All license dimensions missing or UNKNOWN")
+        return unknown_act, conflicts
+
+    for dim in ("code", "weights", "assets", "paper"):
+        if dim_verdicts[dim] == "DISALLOWED":
+            conflicts.append(f"License {dim}={raw_vals[dim]} not in project allowlist")
+            return unknown_act, conflicts
+        if dim in ("weights", "assets") and dim_verdicts[dim] == "UNKNOWN":
+            conflicts.append(f"Artifact license {dim}=UNKNOWN; restricted to {unknown_act}")
+            return unknown_act, conflicts
+
     downgrade_hits = [(d, raw_vals[d]) for d in ("code", "weights", "assets", "paper") if dim_verdicts[d] == "IDEA_ONLY"]
     if downgrade_hits:
         desc = ", ".join(f"{d}={v}" for d, v in downgrade_hits)
@@ -711,23 +794,6 @@ def evaluate_spdx_policy(
         if dim_verdicts["code"] == "UNKNOWN":
             conflicts.append("Code license is UNKNOWN/UNVERIFIED; implementation details stripped")
         return "IDEA_ONLY", conflicts
-
-    if is_paper_kind:
-        if all(dim_verdicts[d] in ("NONE", "UNKNOWN") for d in ("paper", "code", "weights", "assets")):
-            conflicts.append("All license dimensions missing or UNKNOWN")
-            return unknown_act, conflicts
-    else:
-        if dim_verdicts["code"] in ("NONE", "UNKNOWN"):
-            conflicts.append("Missing or UNKNOWN code SPDX license")
-            return unknown_act, conflicts
-
-    for dim in ("code", "weights", "assets"):
-        if dim_verdicts[dim] == "DISALLOWED":
-            conflicts.append(f"License {dim}={raw_vals[dim]} not in project allowlist")
-            return unknown_act, conflicts
-        if dim in ("weights", "assets") and dim_verdicts[dim] == "UNKNOWN":
-            conflicts.append(f"Artifact license {dim}=UNKNOWN; restricted to {unknown_act}")
-            return unknown_act, conflicts
 
     if is_paper_kind and dim_verdicts["code"] == "UNKNOWN":
         conflicts.append("Paper-only artifact with UNKNOWN code license; restricted to IDEA_ONLY")
@@ -764,51 +830,66 @@ def _compute_dedup_key(source: Mapping[str, Any], card_id: str, version: str) ->
 
 def _has_primary_anchor(source: Mapping[str, Any], evidence: str) -> bool:
     primary_url = str(source.get("primary_url") or "").strip()
-    if not primary_url or _X_HOST_RE.match(primary_url):
+    if not primary_url.startswith(("https://", "http://")) or _X_HOST_RE.match(primary_url):
         return False
     if _ARXIV_ID_RE.search(primary_url) or _DOI_RE.search(primary_url) or _GITHUB_REPO_RE.search(primary_url):
         return True
     # Allow primary technical/benchmark URLs only if paired with quantitative evidence.
-    if primary_url.startswith(("https://", "http://")) and bool(re.search(r"\b\d+(?:\.\d+)?\s*(?:x|%|ms|s|fps|gb|mb|tok/s)\b", evidence, re.I)):
+    if bool(re.search(r"\b\d+(?:\.\d+)?\s*(?:x|%|ms|s|fps|gb|mb|tok/s)\b", evidence, re.I)):
         return True
     return False
 
 
+def _finite_unit(val: Any) -> Optional[float]:
+    if isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return max(0.0, min(1.0, f))
+
+
 def _compute_snr(scores: Mapping[str, Any], *, has_anchor: bool, evidence: str, topic_matched: bool) -> float:
     if all(k in scores for k in ("primary_evidence", "quantitative_delta", "domain_match")):
-        try:
-            pe = max(0.0, min(1.0, float(scores["primary_evidence"])))
-            qd = max(0.0, min(1.0, float(scores["quantitative_delta"])))
-            dm = max(0.0, min(1.0, float(scores["domain_match"])))
+        pe = _finite_unit(scores["primary_evidence"])
+        qd = _finite_unit(scores["quantitative_delta"])
+        dm = _finite_unit(scores["domain_match"])
+        if pe is not None and qd is not None and dm is not None:
             return round(0.4 * pe + 0.3 * qd + 0.3 * dm, 4)
-        except (TypeError, ValueError):
-            pass
+        return 0.0
     if "snr" in scores and scores.get("snr") is not None:
-        try:
-            return round(max(0.0, min(1.0, float(scores["snr"]))), 4)
-        except (TypeError, ValueError):
-            pass
-    pe = 1.0 if has_anchor else 0.0
-    qd = 1.0 if re.search(r"\b\d+(?:\.\d+)?\s*(?:x|%|ms|s)\b", evidence, re.I) else 0.2
-    dm = 1.0 if topic_matched else 0.3
-    return round(0.4 * pe + 0.3 * qd + 0.3 * dm, 4)
+        v = _finite_unit(scores.get("snr"))
+        return round(v, 4) if v is not None else 0.0
+    pe_d = 1.0 if has_anchor else 0.0
+    qd_d = 1.0 if re.search(r"\b\d+(?:\.\d+)?\s*(?:x|%|ms|s)\b", evidence, re.I) else 0.2
+    dm_d = 1.0 if topic_matched else 0.3
+    return round(0.4 * pe_d + 0.3 * qd_d + 0.3 * dm_d, 4)
 
 
 def _check_cross_source_denial(candidate: Mapping[str, Any], deny_list: Sequence[str]) -> Optional[str]:
     if not deny_list:
         return None
     src = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
+    raw_tags = candidate.get("tags")
+    tags_s = " ".join(str(t) for t in raw_tags) if isinstance(raw_tags, (list, tuple)) else str(raw_tags or "")
+    raw_auth = src.get("authors")
+    auth_s = " ".join(str(a) for a in raw_auth) if isinstance(raw_auth, (list, tuple)) else str(raw_auth or "")
     haystack_parts = [
         str(candidate.get("id") or ""),
         str(candidate.get("dedup_key") or ""),
         str(candidate.get("source_project") or ""),
         str(candidate.get("claim") or ""),
+        str(candidate.get("evidence") or ""),
         str(src.get("origin") or ""),
         str(src.get("repo") or ""),
         str(src.get("org") or ""),
         str(src.get("primary_url") or ""),
         str(src.get("lead_url") or ""),
-        " ".join(str(t) for t in (candidate.get("tags") or ())),
+        auth_s,
+        tags_s,
     ]
     haystack = " ".join(haystack_parts).lower()
     for denied in deny_list:
@@ -868,20 +949,13 @@ def _rebuild_clean_card(
     cand_conflicts = candidate.get("redline_conflicts") if isinstance(candidate.get("redline_conflicts"), list) else []
     hard_hits = _check_project_hard_redlines(claim, evidence, project)
     redline_conflicts: List[str] = []
-    for item in [*cand_conflicts, *hard_hits, *spdx_conflicts]:
+    # Deterministic hard redlines and SPDX conflicts ALWAYS take precedence over untrusted candidate strings.
+    for item in [*hard_hits, *spdx_conflicts, *cand_conflicts]:
         s = _sanitize_scalar(item, max_len=220, forbid_emoji=forbid_emoji)
         if s and s not in redline_conflicts:
             redline_conflicts.append(s)
         if len(redline_conflicts) >= 6:
             break
-
-    allowed_waves = set(project.get("waves") or ())
-    cand_waves = routing_in.get("waves") if isinstance(routing_in.get("waves"), list) else (
-        candidate.get("waves") if isinstance(candidate.get("waves"), list) else []
-    )
-    waves = [str(w).strip() for w in cand_waves if str(w).strip() and (not allowed_waves or str(w).strip() in allowed_waves)]
-    if not waves:
-        waves = list(project.get("default_target_waves") or project.get("waves") or ())[:3]
 
     cand_excl = routing_in.get("excluded_waves") if isinstance(routing_in.get("excluded_waves"), list) else (
         candidate.get("excluded_waves") if isinstance(candidate.get("excluded_waves"), list) else []
@@ -891,6 +965,21 @@ def _rebuild_clean_card(
         ws = _sanitize_scalar(w, max_len=40, forbid_emoji=True)
         if ws and ws not in excluded_waves:
             excluded_waves.append(ws)
+    excluded_set = {w.lower() for w in excluded_waves}
+
+    allowed_waves = set(project.get("waves") or ())
+    cand_waves = routing_in.get("waves") if isinstance(routing_in.get("waves"), list) else (
+        candidate.get("waves") if isinstance(candidate.get("waves"), list) else []
+    )
+    waves = [
+        _sanitize_scalar(w, max_len=40, forbid_emoji=True)
+        for w in cand_waves
+        if str(w).strip()
+        and (not allowed_waves or str(w).strip() in allowed_waves)
+        and str(w).strip().lower() not in excluded_set
+    ]
+    if not waves:
+        waves = [w for w in (project.get("default_target_waves") or project.get("waves") or ()) if str(w).lower() not in excluded_set][:3]
 
     prereq_in = routing_in.get("promotion_prerequisites") if isinstance(routing_in.get("promotion_prerequisites"), list) else (
         candidate.get("promotion_prerequisites") if isinstance(candidate.get("promotion_prerequisites"), list) else []
@@ -903,10 +992,16 @@ def _rebuild_clean_card(
         ]
 
     def _int_score(key: str, default: int) -> int:
+        val = sc.get(key, default)
+        if isinstance(val, bool):
+            return default
         try:
-            return max(0, min(5, int(sc.get(key, default))))
+            f = float(val)
         except (TypeError, ValueError):
             return default
+        if not math.isfinite(f):
+            return default
+        return max(0, min(5, int(f)))
 
     return {
         "schema": RADAR_CARD_SCHEMA,
@@ -957,6 +1052,7 @@ def refresh_project_projection(
     project_id: str,
     *,
     max_active_cards: int = 20,
+    include_synthetic: bool = False,
     now_iso: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Rebuild external read-only projection files (latest.json + index.jsonl) atomically."""
@@ -969,15 +1065,26 @@ def refresh_project_projection(
     def _fetch() -> List[Dict[str, Any]]:
         conn = _open_conn(db_path)
         try:
-            rows = conn.execute(
-                """
-                SELECT card_json, status, expiry, snr, published_at, card_id
-                FROM radar_cards
-                WHERE project_id = ?
-                ORDER BY snr DESC, published_at DESC, card_id ASC
-                """,
-                (pid,),
-            ).fetchall()
+            if include_synthetic:
+                rows = conn.execute(
+                    """
+                    SELECT card_json, status, expiry, snr, published_at, card_id
+                    FROM radar_cards
+                    WHERE project_id = ?
+                    ORDER BY snr DESC, published_at DESC, card_id ASC
+                    """,
+                    (pid,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT card_json, status, expiry, snr, published_at, card_id
+                    FROM radar_cards
+                    WHERE project_id = ? AND synthetic = 0
+                    ORDER BY snr DESC, published_at DESC, card_id ASC
+                    """,
+                    (pid,),
+                ).fetchall()
             return [dict(r) for r in rows]
         finally:
             conn.close()
@@ -1007,8 +1114,10 @@ def refresh_project_projection(
 
         proj_dir = resolve_path_safe(dirs["projects"] / pid, [dirs["projects"]])
         proj_dir.mkdir(parents=True, exist_ok=True)
-        latest_path = resolve_path_safe(proj_dir / "latest.json", [proj_dir])
-        index_path = resolve_path_safe(proj_dir / "index.jsonl", [proj_dir])
+        latest_name = "synthetic_latest.json" if include_synthetic else "latest.json"
+        index_name = "synthetic_index.jsonl" if include_synthetic else "index.jsonl"
+        latest_path = resolve_path_safe(proj_dir / latest_name, [proj_dir])
+        index_path = resolve_path_safe(proj_dir / index_name, [proj_dir])
 
         latest_payload = {
             "schema": RADAR_PROJECTION_SCHEMA,
@@ -1053,7 +1162,8 @@ def record_run_status(
     ts = _iso_z(_now_dt(now_iso))
     now_epoch = _now_dt(now_iso).timestamp()
     safe_run = validate_safe_slug(run_id, field_name="run_id")
-    eff_source_key = (source_key or f"{source_kind}:{topic_id}").strip() or "default"
+    raw_sk = source_key.strip() if source_key else ":".join(p for p in (str(source_kind or "").strip(), str(topic_id or "").strip()) if p)
+    eff_source_key = raw_sk or "default"
     breaker_key = f"synthetic:{eff_source_key}" if (synthetic and not eff_source_key.startswith("synthetic:")) else eff_source_key
 
     def _op() -> Dict[str, Any]:
@@ -1285,7 +1395,8 @@ def ingest_raw_capture(
 
     eff_source_kind = str(src.get("kind") or source_kind or "web").strip().lower()
     eff_topic_id = str(topic_id or candidate.get("topic_id") or "").strip().lower()
-    eff_project = project_id or (str(routing_in.get("project") or "").strip().lower() or None)
+    # Never let untrusted candidate routing.project hijack project selection.
+    eff_project = project_id or None
 
     # Gate 3A: Primary anchor & freshness & SNR validation.
     evidence_raw = str(candidate.get("evidence") or "")
@@ -1344,14 +1455,15 @@ def ingest_raw_capture(
             "filtered": [{"reason": "STALE_ARCHIVED", "age_days": age_days}],
         }
 
+    anchor_dt = min(pub_dt, now_dt)
     explicit_expiry = str(candidate.get("expiry") or "").strip()
     if _parse_date_utc(explicit_expiry) is not None:
         expiry_dt = _parse_date_utc(explicit_expiry)
         assert expiry_dt is not None
-        max_exp = pub_dt + timedelta(days=MAX_TTL_DAYS)
+        max_exp = anchor_dt + timedelta(days=MAX_TTL_DAYS)
         expiry = min(expiry_dt, max_exp).strftime("%Y-%m-%d")
     else:
-        expiry = (pub_dt + timedelta(days=expiry_days)).strftime("%Y-%m-%d")
+        expiry = (anchor_dt + timedelta(days=expiry_days)).strftime("%Y-%m-%d")
 
     topic_ids = [eff_topic_id] if eff_topic_id else [str(t["topic_id"]) for t in (registry.get("topics") or ())]
     target_projects = match_projects_for_topics(registry, topic_ids, explicit_project=eff_project)
@@ -1420,30 +1532,37 @@ def ingest_raw_capture(
             dedup_key=dedup_key,
         )
 
-        # Gate 3B: Idempotent SQLite WAL upsert & dedup check.
+        # Gate 3B: Idempotent SQLite WAL upsert & dedup check (handles v1->v2 updates without IntegrityError).
         def _upsert_card(target_pid: str = pid, card_obj: Dict[str, Any] = card) -> str:
             conn = _open_conn(db_path)
             try:
                 with conn:
                     existing = conn.execute(
-                        "SELECT card_id, version, raw_sha256, status, card_json FROM radar_cards WHERE project_id = ? AND dedup_key = ?",
-                        (target_pid, card_obj["dedup_key"]),
+                        "SELECT card_id, dedup_key, version, raw_sha256, status, card_json FROM radar_cards "
+                        "WHERE project_id = ? AND (dedup_key = ? OR card_id = ?)",
+                        (target_pid, card_obj["dedup_key"], card_obj["id"]),
                     ).fetchone()
                     if existing is not None:
-                        if str(existing["version"]) == card_obj["version"] and str(existing["raw_sha256"]) == raw_sha:
+                        if (
+                            str(existing["dedup_key"]) == card_obj["dedup_key"]
+                            and str(existing["version"]) == card_obj["version"]
+                            and str(existing["raw_sha256"]) == raw_sha
+                        ):
                             return "DUPLICATE_SKIPPED"
-                        # Preserve human decision status & decision_log on substantive update.
+                        # Preserve canonical card_id, human decision status, and decision_log on update.
                         old_card = json.loads(existing["card_json"])
+                        card_obj["id"] = str(existing["card_id"])
                         card_obj["routing"]["status"] = str(existing["status"])
                         card_obj["decision_log"] = list(old_card.get("decision_log") or ())
                         conn.execute(
                             """
                             UPDATE radar_cards
-                            SET version=?, admission=?, snr=?, published_at=?, checked_at=?, expiry=?,
+                            SET dedup_key=?, version=?, admission=?, snr=?, published_at=?, checked_at=?, expiry=?,
                                 raw_sha256=?, card_json=?, synthetic=?, updated_at=?
-                            WHERE project_id=? AND dedup_key=?
+                            WHERE project_id=? AND card_id=?
                             """,
                             (
+                                card_obj["dedup_key"],
                                 card_obj["version"],
                                 card_obj["license"]["admission"],
                                 card_obj["scores"]["snr"],
@@ -1455,7 +1574,7 @@ def ingest_raw_capture(
                                 1 if synthetic else 0,
                                 checked_at,
                                 target_pid,
-                                card_obj["dedup_key"],
+                                card_obj["id"],
                             ),
                         )
                         return "UPDATED"
@@ -1498,6 +1617,7 @@ def ingest_raw_capture(
             radar_root,
             pid,
             max_active_cards=max_active_cards,
+            include_synthetic=synthetic,
             now_iso=checked_at,
         )
         published.append({
@@ -1651,6 +1771,7 @@ def list_project_cards(
     *,
     status: Optional[str] = None,
     include_expired: bool = False,
+    include_synthetic: bool = False,
     now_iso: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     pid = validate_safe_slug(project_id, field_name="project")
@@ -1662,10 +1783,16 @@ def list_project_cards(
     def _op() -> List[Dict[str, Any]]:
         conn = _open_conn(db_path)
         try:
-            rows = conn.execute(
-                "SELECT card_json, status, expiry FROM radar_cards WHERE project_id = ? ORDER BY snr DESC, published_at DESC, card_id ASC",
-                (pid,),
-            ).fetchall()
+            if include_synthetic:
+                rows = conn.execute(
+                    "SELECT card_json, status, expiry FROM radar_cards WHERE project_id = ? ORDER BY snr DESC, published_at DESC, card_id ASC",
+                    (pid,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT card_json, status, expiry FROM radar_cards WHERE project_id = ? AND synthetic = 0 ORDER BY snr DESC, published_at DESC, card_id ASC",
+                    (pid,),
+                ).fetchall()
             out: List[Dict[str, Any]] = []
             for r in rows:
                 if status and str(r["status"]).upper() != str(status).upper():
@@ -1726,6 +1853,7 @@ def build_project_brief(
     max_cards: Optional[int] = None,
     max_tokens: Optional[int] = None,
     mark_reviewed: bool = False,
+    include_synthetic: bool = False,
     now_iso: Optional[str] = None,
 ) -> Dict[str, Any]:
     """On-demand zero-resident-tax brief strictly capped at <=3 cards and <=600 tokens."""
@@ -1737,7 +1865,7 @@ def build_project_brief(
     now_dt = _now_dt(now_iso)
     now_z = _iso_z(now_dt)
 
-    cards = list_project_cards(radar_root, pid, include_expired=False, now_iso=now_z)
+    cards = list_project_cards(radar_root, pid, include_expired=False, include_synthetic=include_synthetic, now_iso=now_z)
     cards = [c for c in cards if str((c.get("routing") or {}).get("status") or "WATCH") != "REJECT"]
 
     since_cutoff: Optional[str] = None
