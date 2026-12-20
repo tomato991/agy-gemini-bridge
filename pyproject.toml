@@ -40,6 +40,8 @@ py-modules = [
   "pool_router",
   "proactive_intel_runner",
   "prompt_presets",
+  "radar_gate",
+  "radar_registry",
   "relay_daemon",
   "sanitizer",
   "swarm_sidecar",
