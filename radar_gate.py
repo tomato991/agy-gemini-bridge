@@ -97,6 +97,28 @@ _GITHUB_REPO_RE = re.compile(r"(?i)https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SAFE_CARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _X_HOST_RE = re.compile(r"(?i)^https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com|t\.co)/")
+_MD_LINK_URL_RE = re.compile(r"^\[[^\]]*\]\((https?://[^\s()]+)\)$")
+
+
+def _unwrap_url(raw: Any) -> str:
+    s = str(raw or "").strip()
+    m = _MD_LINK_URL_RE.match(s)
+    if m:
+        return m.group(1).strip()
+    return s
+
+
+def _normalize_source_kind(raw: Any) -> str:
+    sk = str(raw or "web").strip().lower()
+    if sk.startswith("arxiv"):
+        return "arxiv"
+    if sk.startswith("github"):
+        return "github"
+    if sk.startswith("doi"):
+        return "doi"
+    if sk in ("x", "twitter", "x_leads", "x_leads_degradable"):
+        return "x"
+    return sk or "web"
 _SPDX_HINT_RE = re.compile(
     r"\b(CC-BY-NC-ND-4\.0|CC-BY-NC-SA-4\.0|CC-BY-NC-4\.0|CC-BY-4\.0|Apache-2\.0|BSD-3-Clause|BSD-2-Clause|GPL-3\.0|GPL-2\.0|AGPL-3\.0|LGPL-3\.0|SSPL-1\.0|MIT|ISC|Zlib)\b"
 )
@@ -760,7 +782,7 @@ def evaluate_spdx_policy(
     trans_risk = str(license_info.get("transitive_risk") or "UNVERIFIED").strip().upper() or "UNVERIFIED"
 
     conflicts: List[str] = []
-    sk = str(source_kind or "").strip().lower()
+    sk = _normalize_source_kind(source_kind)
     is_paper_kind = sk in ("arxiv", "paper", "doi")
 
     dim_verdicts = {
@@ -807,11 +829,11 @@ def evaluate_spdx_policy(
 
 
 def _compute_dedup_key(source: Mapping[str, Any], card_id: str, version: str) -> str:
-    kind = str(source.get("kind") or "").strip().lower()
-    primary_url = str(source.get("primary_url") or "").strip()
+    kind = _normalize_source_kind(source.get("kind") or "")
+    primary_url = _unwrap_url(source.get("primary_url") or "")
     repo = str(source.get("repo") or "").strip()
 
-    m_arxiv = _ARXIV_ID_RE.search(primary_url) or _ARXIV_ID_RE.search(card_id)
+    m_arxiv = _ARXIV_ID_RE.search(primary_url) or _ARXIV_ID_RE.search(card_id) or _ARXIV_ID_RE.search(version)
     if kind == "arxiv" or m_arxiv:
         aid = m_arxiv.group(1) if m_arxiv else card_id
         ver = (m_arxiv.group(2) if (m_arxiv and m_arxiv.group(2)) else version) or "v1"
@@ -829,7 +851,7 @@ def _compute_dedup_key(source: Mapping[str, Any], card_id: str, version: str) ->
 
 
 def _has_primary_anchor(source: Mapping[str, Any], evidence: str) -> bool:
-    primary_url = str(source.get("primary_url") or "").strip()
+    primary_url = _unwrap_url(source.get("primary_url") or "")
     if not primary_url.startswith(("https://", "http://")) or _X_HOST_RE.match(primary_url):
         return False
     if _ARXIV_ID_RE.search(primary_url) or _DOI_RE.search(primary_url) or _GITHUB_REPO_RE.search(primary_url):
@@ -1001,6 +1023,8 @@ def _rebuild_clean_card(
             return default
         if not math.isfinite(f):
             return default
+        if 0.0 < f < 1.0:
+            return max(1, min(5, int(round(f * 5.0))))
         return max(0, min(5, int(f)))
 
     return {
@@ -1009,9 +1033,9 @@ def _rebuild_clean_card(
         "version": version,
         "dedup_key": dedup_key,
         "source": {
-            "kind": _sanitize_scalar(src.get("kind") or "web", max_len=24, forbid_emoji=True).lower(),
-            "primary_url": _sanitize_scalar(src.get("primary_url") or "", max_len=256, forbid_emoji=True),
-            "lead_url": _sanitize_scalar(src.get("lead_url") or "", max_len=256, forbid_emoji=True),
+            "kind": _normalize_source_kind(_sanitize_scalar(src.get("kind") or "web", max_len=32, forbid_emoji=True)),
+            "primary_url": _sanitize_scalar(_unwrap_url(src.get("primary_url") or ""), max_len=256, forbid_emoji=True),
+            "lead_url": _sanitize_scalar(_unwrap_url(src.get("lead_url") or ""), max_len=256, forbid_emoji=True),
             "authors": authors,
             "org": _sanitize_scalar(src.get("org") or "", max_len=64, forbid_emoji=forbid_emoji),
         },

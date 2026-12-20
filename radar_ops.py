@@ -388,8 +388,8 @@ def _build_public_topic_prompt(topic: Mapping[str, Any], *, max_age_days: int = 
         "(must have primary arXiv, DOI, or GitHub release URL; treat X/Twitter as lead-only). "
         "Return ONLY one raw JSON object (no markdown fences, no prose, no code blocks) with key 'cards' containing a JSON list. "
         "Each card object must include: id, version, published_at (YYYY-MM-DD), "
-        "source ({kind, primary_url, lead_url, authors, org}), "
-        "license ({paper_spdx, code_spdx, weights_spdx, assets_spdx, transitive_risk}), "
+        "source ({kind: 'arxiv'|'github'|'doi', primary_url: plain https URL without markdown brackets, lead_url, authors, org}), "
+        "license ({paper_spdx, code_spdx, weights_spdx, assets_spdx, transitive_risk}; use 'NONE' when no separate paper/weights/assets exist, 'UNKNOWN' only if present without a stated license), "
         "scores ({primary_evidence, quantitative_delta, domain_match, relevance, evidence, transferability}), "
         "claim (<=240 chars plain text), evidence (<=280 chars quantitative metrics)."
     )

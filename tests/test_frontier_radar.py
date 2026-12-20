@@ -621,3 +621,27 @@ def test_sidecar_audit_p0_p1_regressions(tmp_path: Path) -> None:
     routed_projects = {p["project"] for p in res_h["published"]}
     assert routed_projects == {"agy-gemini-bridge"}
     assert "forva" not in routed_projects
+
+    # 5. Markdown auto-linked URLs from Web Gemini DOM and arxiv:cs.RO kind normalize cleanly.
+    md_linked = {
+        "id": "arxiv-2612-14423-nablaengine",
+        "version": "arXiv:2612.14423v1",
+        "topic_id": "gpu-physics-sim",
+        "published_at": "2026-12-12",
+        "source": {
+            "kind": "arxiv:cs.RO",
+            "primary_url": "[https://arxiv.org/abs/2612.14423](https://arxiv.org/abs/2612.14423)",
+            "lead_url": "[https://github.com/sailab-ai/NablaEngine](https://github.com/sailab-ai/NablaEngine)",
+            "authors": ["Weyl Lu"],
+            "org": "UC Davis",
+        },
+        "license": {"paper_spdx": "UNKNOWN", "code_spdx": "Apache-2.0", "weights_spdx": "NONE", "assets_spdx": "BSD-3-Clause", "transitive_risk": "LOW"},
+        "scores": {"primary_evidence": 0.96, "quantitative_delta": 0.95, "domain_match": 0.98, "relevance": 0.97, "evidence": 0.94, "transferability": 0.92},
+        "claim": "NablaEngine differentiable GPU physics engine.",
+        "evidence": "5x forward throughput vs MuJoCo Warp up to 4096 worlds.",
+    }
+    res_md = radar_gate.ingest_raw_capture(radar_root, reg, json.dumps(md_linked), synthetic=True, now_iso="2026-12-20T10:00:00Z")
+    assert res_md["status"] == "OK" and len(res_md["published"]) == 1
+    assert res_md["published"][0]["admission"] == "ADMIT_CANDIDATE"
+    c_md = radar_gate.get_card(radar_root, "forva", "arxiv-2612-14423-nablaengine")
+    assert c_md is not None and c_md["source"]["primary_url"] == "https://arxiv.org/abs/2612.14423" and c_md["source"]["kind"] == "arxiv"
