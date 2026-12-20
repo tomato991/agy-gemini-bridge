@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly AGY <-> Gemini Bridge Frontier Radar Track-A Sync Timer
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=180
+Persistent=true
+
+[Install]
+WantedBy=timers.target

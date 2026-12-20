@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agy-bridge.radar</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__BRIDGE_BIN__</string>
+    <string>radar</string>
+    <string>sync</string>
+    <string>--source</string>
+    <string>dropzone</string>
+    <string>--json</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>AGY_BRIDGE_NO_LAUNCH</key>
+    <string>1</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>PATH</key>
+    <string>__BIN_DIR__:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>StandardOutPath</key>
+  <string>__LOG_DIR__/radar.launchd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__LOG_DIR__/radar.launchd.err.log</string>
+</dict>
+</plist>

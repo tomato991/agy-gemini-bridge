@@ -757,6 +757,62 @@ def evaluate_governor(
     return _result(True, "ok", local_allowed, local_reason, web_ch=web_channel, eff_free_slots=eff_free_slots, eff_max_slots=eff_max_slots, eff_sidecar_cap=eff_sidecar_cap, warm_pool_seats=warm_pool_seats)
 
 
+def evaluate_p3_radar_eligibility(
+    bridge_root: Path,
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    gov: Optional[Mapping[str, Any]] = None,
+    p1_inflight: int = 0,
+    p1_queued: int = 0,
+    p2_inflight: int = 0,
+    active_p3: int = 0,
+    radar_root: Optional[Path] = None,
+    source_key: str = "",
+    synthetic: bool = False,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Fail-closed P3 Frontier Radar gate strictly below P0 (interactive), P1 (audit/log), and P2 (digest)."""
+    eff_now = float(now) if now is not None else time.time()
+    eff_gov = dict(gov) if isinstance(gov, Mapping) else evaluate_governor(bridge_root, dict(cfg or {}), now=eff_now)
+    free_slots = int(eff_gov.get("free_slots") or 0)
+    p0_active = int(eff_gov.get("p0_active") or 0)
+
+    def _deny(reason: str) -> Dict[str, Any]:
+        return {
+            "allowed": False,
+            "reason": reason,
+            "priority": "P3",
+            "free_slots": free_slots,
+            "p0_active": p0_active,
+        }
+
+    if int(active_p3) > 0:
+        return _deny("p3_already_active")
+    if not bool(eff_gov.get("web_allowed")):
+        return _deny(str(eff_gov.get("web_reason") or "web_paused"))
+    if p0_active > 0:
+        return _deny("p0_active")
+    if int(p1_inflight) > 0 or int(p1_queued) > 0:
+        return _deny("p1_preempts_p3")
+    if int(p2_inflight) > 0:
+        return _deny("p2_preempts_p3")
+    if free_slots < 2:
+        return _deny(f"reserved_slots_insufficient:{free_slots}<2")
+    if radar_root is not None and source_key:
+        rg = _try_mod("radar_gate")
+        if rg is not None and hasattr(rg, "is_source_breaker_open"):
+            is_open, brk = rg.is_source_breaker_open(Path(radar_root), source_key, synthetic=synthetic, now_epoch=eff_now)
+            if is_open:
+                return _deny(f"radar_source_breaker_open:{brk.get('cooldown_remaining_s')}s")
+    return {
+        "allowed": True,
+        "reason": "p3_allowed",
+        "priority": "P3",
+        "free_slots": free_slots,
+        "p0_active": p0_active,
+    }
+
+
 def _prune_archive_dir(adir: Path, max_entries: int = ARCHIVE_MAX_ENTRIES, *, ext: str = ".meta.json") -> None:
     if not adir.is_dir():
         return

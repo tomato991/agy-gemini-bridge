@@ -936,11 +936,31 @@ def _handle_uds_op(op, params, ctx):
     if op == "bridge_fanout":
         rows = [json.loads(t) if t.strip().startswith("{") else {"ok": not e, "text": t} for sp in (params.get("specs") if isinstance(params.get("specs"), list) else ()) if isinstance(sp, dict) for t, e in [_handle_run_tool({**sp, "background": True}, ctx=ctx)]]
         return {"ok": bool(rows), "job_ids": [r["job_id"] for r in rows if r.get("job_id")], "jobs": rows}
+    if op == "bridge_radar_brief":
+        import radar_gate, radar_registry
+        with _scoped_ctx_env(ctx):
+            b_root = resolve_bridge_root(params.get("bridge_root") or None)
+            r_root = radar_registry.resolve_radar_root(params.get("radar_root") or None, bridge_root=b_root if params.get("bridge_root") else None)
+            reg_p = radar_registry.resolve_registry_path(params.get("registry") or None, radar_root=r_root, bridge_root=b_root)
+            reg = radar_registry.load_registry(reg_p, allow_default_template=True)
+            proj = _s(params, "project")
+            if not proj:
+                return {"ok": False, "error": "project is required"}
+            return radar_gate.build_project_brief(
+                r_root,
+                reg,
+                proj,
+                wave=params.get("wave") or None,
+                since=params.get("since") or None,
+                max_cards=_opt_int(params.get("max_cards")),
+                max_tokens=_opt_int(params.get("max_tokens")),
+                mark_reviewed=bool(params.get("mark_reviewed", False)),
+            )
     return {"ok": False, "error": f"Unknown UDS op: {op}"}
 
 _TOOL_HANDLERS = {"autopilot": _handle_autopilot_tool, "run": _handle_run_tool, "jobs": _handle_jobs_tool, "usage": _handle_usage_tool}
 _STATIC_RPC = {"ping": {}, "tools/list": {"tools": TOOL_DEFINITIONS}, "resources/list": {"resources": []}, "resources/templates/list": {"resourceTemplates": []}, "prompts/list": {"prompts": []}}
-_UDS_METHODS = frozenset({"bridge_ask", "bridge_digest", "bridge_jobs", "bridge_fanout"})
+_UDS_METHODS = frozenset({"bridge_ask", "bridge_digest", "bridge_jobs", "bridge_fanout", "bridge_radar_brief"})
 _rpc_err = lambda rid, code, msg: {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": msg}}
 
 def handle_jsonrpc_message(msg: Any) -> Optional[Dict[str, Any]]:
