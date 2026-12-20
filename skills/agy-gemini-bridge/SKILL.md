@@ -34,4 +34,4 @@ Offload reasoning to Local `:11435` or Web Gemini, reading only condensed `03_AR
 
 ## 3. Deep Reference
 
-For CLI flags (`setup`, `doctor`, `lint`, `eval-context`, `upgrade`, `patch-apply`, `factory`, `land`, `github-mcp`), 7-folder bus, `06_GEM_SLOTS/`, and red lines, read [references/MANUAL.md](./references/MANUAL.md).
+For CLI flags (`setup`, `doctor`, `lint`, `eval-context`, `upgrade`, `patch-apply`, `factory`, `land`, `github-mcp`, `radar`), 7-folder bus, `06_GEM_SLOTS/`, and red lines, read [references/MANUAL.md](./references/MANUAL.md).
