@@ -46,6 +46,13 @@ CADENCE_SECONDS = {
     "daily": 86400.0,
     "weekly": 604800.0,
 }
+# Fixed wall-clock slots (launchd StartCalendarInterval / systemd OnCalendar) fire exactly one
+# cadence apart, but the previous run's finished_at is later than its slot by the run duration.
+# Without a grace window, elapsed is always slightly < interval and the whole round is skipped
+# (effective cadence doubles). Grace = min(1h, 10% of interval).
+CADENCE_GRACE_MAX_S = 3600.0
+CADENCE_GRACE_RATIO = 0.10
+ACCOUNT_URL_ENV = "AGY_BRIDGE_RADAR_ACCOUNT_URL"
 _OUTER_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n```\s*$", re.S | re.I)
 
 
@@ -358,6 +365,21 @@ def sync_from_doc(
     )
 
 
+def cadence_remaining_s(interval_s: float, elapsed_s: float) -> float:
+    """Seconds until a topic is due; <= 0 means due now (grace-tolerant)."""
+    grace = min(CADENCE_GRACE_MAX_S, float(interval_s) * CADENCE_GRACE_RATIO)
+    return (float(interval_s) - grace) - float(elapsed_s)
+
+
+def resolve_account_url(registry: Mapping[str, Any]) -> str:
+    """Optional Gemini account pin: env wins over registry defaults.account_url; empty = pool default."""
+    env = str(os.environ.get(ACCOUNT_URL_ENV) or "").strip()
+    url = env or str((registry.get("defaults") or {}).get("account_url") or "").strip()
+    if url and not url.startswith("https://gemini.google.com/"):
+        return ""
+    return url
+
+
 def _last_topic_ok_epoch(radar_root: Path, topic_id: str, *, synthetic: bool = False) -> float:
     db_path = radar_gate.state_db_path(radar_root)
     if not db_path.is_file():
@@ -486,9 +508,11 @@ def sync_topics(
         interval_s = CADENCE_SECONDS.get(cadence, 86400.0)
         if not force:
             last_ok = _last_topic_ok_epoch(radar_root, tid, synthetic=synthetic)
-            if last_ok > 0.0 and (now_epoch - last_ok) < interval_s:
-                results.append({"topic_id": tid, "action": "skipped_cadence", "next_due_in_s": round(interval_s - (now_epoch - last_ok), 1)})
-                continue
+            if last_ok > 0.0:
+                remaining = cadence_remaining_s(interval_s, now_epoch - last_ok)
+                if remaining > 0.0:
+                    results.append({"topic_id": tid, "action": "skipped_cadence", "next_due_in_s": round(remaining, 1)})
+                    continue
 
         source_key = f"web_radar:{tid}"
         is_open, brk = radar_gate.is_source_breaker_open(radar_root, source_key, synthetic=synthetic, now_epoch=now_epoch)
@@ -533,6 +557,9 @@ def sync_topics(
         ]
         if tool_mode:
             cmd.extend(["--tool-mode", tool_mode])
+        account_url = resolve_account_url(registry)
+        if account_url:
+            cmd.extend(["--account-url", account_url])
         if synthetic:
             cmd.append("--synthetic")
 

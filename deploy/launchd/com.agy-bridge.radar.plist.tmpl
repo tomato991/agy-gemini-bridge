@@ -22,8 +22,21 @@
     <key>PATH</key>
     <string>__BIN_DIR__:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
   </dict>
-  <key>StartInterval</key>
-  <integer>43200</integer>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict>
+      <key>Hour</key>
+      <integer>8</integer>
+      <key>Minute</key>
+      <integer>5</integer>
+    </dict>
+    <dict>
+      <key>Hour</key>
+      <integer>20</integer>
+      <key>Minute</key>
+      <integer>5</integer>
+    </dict>
+  </array>
   <key>StandardOutPath</key>
   <string>__LOG_DIR__/radar.launchd.out.log</string>
   <key>StandardErrorPath</key>
