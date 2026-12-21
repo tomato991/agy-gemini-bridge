@@ -23,6 +23,7 @@ import stat
 import subprocess
 import sys
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -366,7 +367,9 @@ def sync_from_doc(
 
 
 def cadence_remaining_s(interval_s: float, elapsed_s: float) -> float:
-    """Seconds until a topic is due; <= 0 means due now (grace-tolerant)."""
+    """Seconds until a topic is due, measured to the grace-adjusted boundary; <= 0 means due now."""
+    interval_s = max(0.0, float(interval_s))
+    elapsed_s = max(0.0, float(elapsed_s))
     grace = min(CADENCE_GRACE_MAX_S, float(interval_s) * CADENCE_GRACE_RATIO)
     return (float(interval_s) - grace) - float(elapsed_s)
 
@@ -375,7 +378,11 @@ def resolve_account_url(registry: Mapping[str, Any]) -> str:
     """Optional Gemini account pin: env wins over registry defaults.account_url; empty = pool default."""
     env = str(os.environ.get(ACCOUNT_URL_ENV) or "").strip()
     url = env or str((registry.get("defaults") or {}).get("account_url") or "").strip()
-    if url and not url.startswith("https://gemini.google.com/"):
+    if not url:
+        return ""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or parts.netloc != "gemini.google.com" or parts.query or parts.fragment or not parts.path.endswith("/app"):
+        print(f"radar: ignoring invalid account_url {url!r} (expected https://gemini.google.com/[u/N/]app)", file=sys.stderr)
         return ""
     return url
 
@@ -494,6 +501,7 @@ def sync_topics(
     results: List[Dict[str, Any]] = []
     published_total = 0
     failed_total = 0
+    account_url = resolve_account_url(registry)
 
     for topic in registry.get("topics") or ():
         tid = str(topic.get("topic_id") or "")
@@ -539,6 +547,7 @@ def sync_topics(
             str(bridge_script),
             "--bridge-root",
             str(bridge_root),
+            "--no-sync",  # radar is local-only: launchd PATH has no rclone, and no Drive remote is needed
             "run",
             prompt,
             "--mode",
@@ -557,7 +566,6 @@ def sync_topics(
         ]
         if tool_mode:
             cmd.extend(["--tool-mode", tool_mode])
-        account_url = resolve_account_url(registry)
         if account_url:
             cmd.extend(["--account-url", account_url])
         if synthetic:

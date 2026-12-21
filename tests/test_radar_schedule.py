@@ -30,6 +30,10 @@ def test_cadence_still_skips_a_truly_recent_run() -> None:
     assert radar_ops.cadence_remaining_s(HALF_DAY, HALF_DAY - 3600.0 - 1.0) > 0.0
 
 
+def test_cadence_remaining_clamps_negative_inputs() -> None:
+    assert radar_ops.cadence_remaining_s(-5.0, -5.0) == 0.0
+
+
 def test_cadence_grace_is_capped_at_one_hour() -> None:
     weekly = radar_ops.CADENCE_SECONDS["weekly"]
     assert radar_ops.cadence_remaining_s(weekly, weekly - 3601.0) > 0.0
@@ -45,8 +49,18 @@ def test_account_pin_is_off_by_default_and_env_wins(monkeypatch: pytest.MonkeyPa
     assert radar_ops.resolve_account_url(reg) == "https://gemini.google.com/u/1/app"
 
 
-def test_account_pin_rejects_non_gemini_urls(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(radar_ops.ACCOUNT_URL_ENV, "https://evil.example/app")
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "https://evil.example/app",
+        "http://gemini.google.com/app",
+        "https://gemini.google.com.evil.example/app",
+        "https://gemini.google.com/app?authuser=2",
+        "https://gemini.google.com/u/2/other",
+    ],
+)
+def test_account_pin_rejects_non_gemini_urls(monkeypatch: pytest.MonkeyPatch, bad: str) -> None:
+    monkeypatch.setenv(radar_ops.ACCOUNT_URL_ENV, bad)
     assert radar_ops.resolve_account_url({}) == ""
 
 
@@ -86,6 +100,7 @@ def test_sync_topics_dispatches_inside_grace_and_passes_account(tmp_path: Path, 
         )
     assert out["topics"][0].get("action") != "skipped_cadence"
     assert seen, "topic scan must be dispatched inside the grace window"
+    assert "--no-sync" in seen[0] and seen[0].index("--no-sync") < seen[0].index("run")
     assert "--account-url" in seen[0]
     assert seen[0][seen[0].index("--account-url") + 1] == "https://gemini.google.com/u/2/app"
 
