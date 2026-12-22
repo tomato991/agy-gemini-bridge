@@ -440,7 +440,7 @@ def _build_public_topic_prompt(
         "Each card object must include: id, version, published_at (YYYY-MM-DD), "
         "source ({kind: 'arxiv'|'github'|'doi', primary_url: plain https URL without markdown brackets, lead_url, authors, org}), "
         "license ({paper_spdx, code_spdx, weights_spdx, assets_spdx, transitive_risk}; use 'NONE' when no separate paper/weights/assets exist, 'UNKNOWN' only if present without a stated license), "
-        "scores ({primary_evidence, quantitative_delta, domain_match, relevance, evidence, transferability}), "
+        "scores ({primary_evidence, quantitative_delta, domain_match: floats strictly in 0.0-1.0 NOT 0-10; relevance, evidence, transferability: ints 1-5}), "
         "claim (<=240 chars plain text), evidence (<=280 chars quantitative metrics)."
     )
 
