@@ -142,3 +142,17 @@ def test_systemd_timer_matches_launchd_slots() -> None:
     raw = (REPO_ROOT / "deploy/agy-bridge-radar.timer").read_text(encoding="utf-8")
     assert "OnCalendar=*-*-* 08,20:05:00" in raw
     assert "Persistent=true" in raw
+
+
+def test_snr_fails_closed_on_out_of_range_scores() -> None:
+    """Web Gemini returning 0-10 scale scores (e.g. 9.0) must NOT silently clamp to 1.0."""
+    bad = {"primary_evidence": 9.0, "quantitative_delta": 8.0, "domain_match": 9.5}
+    assert radar_gate._compute_snr(bad, has_anchor=True, evidence="10x", topic_matched=True) == 0.0
+    assert radar_gate._compute_snr({"snr": 1.5}, has_anchor=True, evidence="10x", topic_matched=True) == 0.0
+    good = {"primary_evidence": 0.9, "quantitative_delta": 0.8, "domain_match": 0.9}
+    assert radar_gate._compute_snr(good, has_anchor=True, evidence="10x", topic_matched=True) == pytest.approx(0.87)
+
+
+def test_topic_prompt_specifies_unit_score_range() -> None:
+    prompt = radar_ops._build_public_topic_prompt({"topic_id": "coding-agents-mcp", "public_queries": ["q"], "sources": ["arxiv:cs.SE"]})
+    assert "0.0-1.0" in prompt and "NOT 0-10" in prompt

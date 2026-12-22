@@ -99,6 +99,9 @@ def test_overnight_radar_invokes_deep_research_and_ingests(tmp_path: Path) -> No
     assert res["action"] == "synced"
     assert "--tool-mode" in captured_cmd and "deep_research" in captured_cmd
     assert "--skill" in captured_cmd and "@tech-breakthrough-radar" in captured_cmd
+    assert "--prompt" not in captured_cmd
+    assert "--no-sync" in captured_cmd and captured_cmd.index("--no-sync") < captured_cmd.index("run")
+    assert captured_cmd[captured_cmd.index("run") + 1] == runner.DEFAULT_RADAR_PROMPT
 
     items = intel_bus.list_intel_items(bridge_root, status="pending")
     assert items["count"] == 1

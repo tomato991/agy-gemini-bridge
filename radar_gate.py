@@ -869,9 +869,9 @@ def _finite_unit(val: Any) -> Optional[float]:
         f = float(val)
     except (TypeError, ValueError):
         return None
-    if not math.isfinite(f):
+    if not math.isfinite(f) or f < 0.0 or f > 1.0:
         return None
-    return max(0.0, min(1.0, f))
+    return f
 
 
 def _compute_snr(scores: Mapping[str, Any], *, has_anchor: bool, evidence: str, topic_matched: bool) -> float:
