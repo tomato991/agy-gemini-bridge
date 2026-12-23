@@ -150,3 +150,16 @@ Upgrade `agy-gemini-bridge` with a generic, multi-project **Frontier Radar** sub
 
 - **Rejected as Runtime Dependencies**: `google/GNM` (`requires-python >= 3.12`, TF/OpenCV/JAX/LLVM), `google/esmeralda` (GCP/Terraform/Apigee), `google/ax` cluster/K8s/Substrate, `google/agentmesh` control plane/relay, `google/adk-go` / `adk-python`, `google/mcp-security`, `google/lightflow` package (`PyYAML`/`jsonschema`), `google/go-lru` module import, `google/abfs-casfs` (`GPL-2.0-only`).
 - **Contract Preservation**: `intel_bus.py` consumes only `radar_gate.py`-published events (never raw untrusted captures); L3A stays strictly loopback `oMLX` (`tool_choice="none"` + nonce fence) -> deterministic stdlib parser with zero Web Fast Lane fallback.
+
+---
+
+## 6. Wave 12 Follow-On: Ultrafast-Embodied Forensic Audit (`2026-12-22`, Host + Dot Astra 6.3)
+
+Source audited: `ultrafast-embodied/ultrafast-embodied` (`Apache-2.0` on original code only; `GR00T-N1.7` / `Cosmos-Reason2-2B` under NVIDIA Open Model License; `LIBERO` data `CC BY 4.0`). Repo's own `docs/correctness.md` refutes the tweet's "lossless" claim (`RTX 5090` `action-checks.json`: `15/20` frames passed, overall `FAIL`; `90.6%` page claim vs `89.4%` JSON; `4090` `max_steps=520` vs `720` baselines; `RUA` requires `8x A800 80GB TP8` and only shortens action gaps, not control frequency).
+
+### 6.1 Immediate Design Adoption vs Resource-Deferred High-Impact Reserve
+
+| Track | ID | Disposition | Scope & Quantitative Gate | Redlines |
+| :--- | :--- | :--- | :--- | :--- |
+| Immediate (`ABSORB_DESIGN`) | `W12-PREFETCH-01` | `PLANNED` | Cancellable speculative prefetch, deterministic prefix preparation, and on-demand context building inspired by Molmo's 4/24 wasted-prefix finding. Replay 100 real queue traces (`prefetch` vs `on-demand + cancel`, preparation phase only): wasted prefetch **`>= -50%`**, E2E P95 **`>= -10%`**, zero correctness/auth/duplicate-request regressions. | Never speculatively execute external tools; pure Python 3.8+ stdlib; zero GPU dependency; zero code import from `ultrafast-embodied`. |
+| Resource-Deferred High-Impact | `W12-EMBODIED-RUNTIME-RESERVE` | `DEFERRED_HIGH_IMPACT` | Preserve a cleanroom evaluation harness slot for local embodied-policy inference (strict `docs/correctness.md`-grade numerical checks, matched step/weight/clock provenance) once a dedicated single-GPU target is budgeted and justified by product demand. | No RTX 4090/5090 purchase or `8x A800` lease now; never cite unverified vendor/blog speedups as lossless. |
