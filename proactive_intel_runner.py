@@ -227,7 +227,9 @@ def run_overnight_radar(
         str(bridge_script),
         "--bridge-root",
         str(bridge_root),
+        "--no-sync",
         "run",
+        prompt,
         "--mode",
         "auto",
         "--tool-mode",
@@ -236,8 +238,6 @@ def run_overnight_radar(
         skill,
         "--timeout",
         str(max(60, int(timeout_s))),
-        "--prompt",
-        prompt,
     ]
     if dry_run:
         return {"ok": True, "action": "would_run_radar", "skill": skill, "tool_mode": tool_mode, "timeout_s": timeout_s}

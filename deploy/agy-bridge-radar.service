@@ -1,0 +1,9 @@
+[Unit]
+Description=AGY <-> Gemini Bridge Frontier Radar Track-A Sync
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=AGY_BRIDGE_NO_LAUNCH=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/agy-bridge radar sync --source all --json

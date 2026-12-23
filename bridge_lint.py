@@ -273,6 +273,14 @@ def _check_fast_import_hygiene(root: Path, ctx: Optional[_LintCache] = None) -> 
         top = {e.name[:-3] for e in os.scandir(ctx._root_s) if e.name.endswith(".py") and not e.name.startswith("test_") and e.name not in ("conftest.py", "__init__.py")}
         if missing := sorted(top - set(re.findall(r'"([A-Za-z0-9_]+)"', pp[lb:rb]))):
             out.append(f"fast_import_hygiene: pyproject.toml py-modules missing {missing}")
+    if (rg_txt := ctx.text("radar_gate.py")) is not None and (rg_tree := _ast_or_err(ctx, "radar_gate.py", "fast_import_hygiene", out)) is not None:
+        if bad_rg := _bad_imports(rg_tree, frozenset(("web_relay", "playwright")), top_only=False):
+            out.append(f"fast_import_hygiene: radar_gate.py cleanroom forbids imports {bad_rg}")
+    for tmpl_rel in ("deploy/launchd/com.agy-bridge.radar.plist.tmpl", "deploy/agy-bridge-radar.service"):
+        if (t_txt := ctx.text(tmpl_rel)) is not None:
+            for ln in t_txt.splitlines():
+                if ("ExecStart=" in ln or "<string>" in ln) and any(comb in ln for comb in ("&&", "||", ";", "|", "$(", "$")):
+                    out.append(f"fast_import_hygiene: shell combinator in unattended timer {tmpl_rel}: {ln.strip()}")
     return _res("fast_import_hygiene", out)
 
 

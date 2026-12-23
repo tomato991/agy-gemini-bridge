@@ -1,0 +1,10 @@
+[Unit]
+Description=Fixed 08:05 and 20:05 AGY <-> Gemini Bridge Frontier Radar Sync Timer
+
+[Timer]
+OnCalendar=*-*-* 08,20:05:00
+RandomizedDelaySec=180
+Persistent=true
+
+[Install]
+WantedBy=timers.target
