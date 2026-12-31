@@ -1377,6 +1377,62 @@ class TestDotAstraFinalFourEdgeCases(PR3BaseTest):
         self.assertNotIn("TOP SECRET MISSING TASK REPLY", raw_disk)
         self.assertNotIn("result", json.loads(raw_disk))
 
+    def test_bound_followup_snapshot_mismatch_scrubs_result_and_keeps_bound_snapshot(self) -> None:
+        self._write_prepared("ga-snap-mm", snapshot="snap-A", conv_id="c-snap-mm", task_id="t-snap-mm")
+        runner = mock.Mock(return_value={
+            "ok": True, "status": "ok", "conv_id": "c-snap-mm", "task_id": "t-snap-mm",
+            "snapshot": "snap-B", "result": "TOP SECRET SNAPSHOT B REPLY",
+        })
+        fin = mcp._execute_gemini_app_job(
+            self.b_root, "ga-snap-mm",
+            {"prompt": "x", "conv_id": "c-snap-mm", "task_id": "t-snap-mm", "snapshot": "snap-A"},
+            runner=runner,
+        )
+        self.assertEqual(fin["state"], "MAYBE_SENT")
+        self.assertEqual(fin["code"], "snapshot_binding_mismatch")
+        self.assertNotIn("result", fin)
+        self.assertEqual(fin.get("snapshot"), "snap-A")
+        disk_path = mcp._gemini_app_job_path(self.b_root, "ga-snap-mm")
+        disk = json.loads(disk_path.read_text(encoding="utf-8"))
+        self.assertEqual(disk.get("snapshot"), "snap-A")
+        self.assertNotIn("result", disk)
+        self.assertNotIn("TOP SECRET SNAPSHOT B REPLY", disk_path.read_text(encoding="utf-8"))
+
+    def test_bound_followup_missing_snapshot_reply_scrubs_result_and_initial_no_backfill(self) -> None:
+        self._write_prepared("ga-snap-missing", snapshot="snap-A", conv_id="c-snap-miss", task_id="t-snap-miss")
+        runner = mock.Mock(return_value={
+            "ok": True, "status": "ok", "conv_id": "c-snap-miss", "task_id": "t-snap-miss",
+            "result": "TOP SECRET MISSING SNAPSHOT REPLY",
+        })
+        fin = mcp._execute_gemini_app_job(
+            self.b_root, "ga-snap-missing",
+            {"prompt": "x", "conv_id": "c-snap-miss", "task_id": "t-snap-miss", "snapshot": "snap-A"},
+            runner=runner,
+        )
+        self.assertEqual(fin["state"], "MAYBE_SENT")
+        self.assertEqual(fin["code"], "missing_bound_snapshot_in_reply")
+        self.assertNotIn("result", fin)
+        self.assertEqual(fin.get("snapshot"), "snap-A")
+        disk_path = mcp._gemini_app_job_path(self.b_root, "ga-snap-missing")
+        disk = json.loads(disk_path.read_text(encoding="utf-8"))
+        self.assertEqual(disk.get("snapshot"), "snap-A")
+        self.assertNotIn("result", disk)
+        self.assertNotIn("TOP SECRET MISSING SNAPSHOT REPLY", disk_path.read_text(encoding="utf-8"))
+
+        self._write_prepared("ga-init-no-snap")
+        init_runner = mock.Mock(return_value={"ok": True, "status": "ok", "conv_id": "c-init-ns", "result": "ok"})
+        fin_init = mcp._execute_gemini_app_job(
+            self.b_root, "ga-init-no-snap",
+            {"prompt": "x", "snapshot": "caller-supplied-snap"},
+            runner=init_runner,
+        )
+        self.assertEqual(fin_init["state"], "SUCCEEDED")
+        self.assertIsNone(fin_init.get("snapshot"))
+        self.assertNotIn("snapshot", fin_init)
+        init_disk = json.loads(mcp._gemini_app_job_path(self.b_root, "ga-init-no-snap").read_text(encoding="utf-8"))
+        self.assertIsNone(init_disk.get("snapshot"))
+        self.assertNotIn("snapshot", init_disk)
+
 
 if __name__ == "__main__":
     unittest.main()

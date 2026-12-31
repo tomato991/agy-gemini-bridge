@@ -1231,10 +1231,28 @@ def _execute_gemini_app_job(
             hb_t.join(timeout=2.0)
         target, fields = _classify_gemini_app_outcome(out)
         fields.setdefault("upstream_retry_policy", u_policy)
-        snap = (out.get("snapshot") or out.get("snapshot_id") or out.get("snapshot_dir")) if isinstance(out, dict) else None
-        snap = snap or req.get("snapshot") or req.get("snapshot_dir")
-        if snap:
-            fields["snapshot"] = str(snap)
+        raw_ret_snap = (out.get("snapshot") or out.get("snapshot_id") or out.get("snapshot_dir")) if isinstance(out, dict) else None
+        ret_snap = raw_ret_snap if isinstance(raw_ret_snap, str) and raw_ret_snap else ""
+        bound_snapshot = req.get("snapshot") or req.get("snapshot_dir")
+        is_followup = bool(req.get("conv_id") or req.get("task_id") or req.get("followup_job_id"))
+        if is_followup and bound_snapshot:
+            if not ret_snap or ret_snap != str(bound_snapshot):
+                fields.pop("snapshot", None)
+                fields.pop("result", None)
+                target = "MAYBE_SENT"
+                if ret_snap:
+                    fields["code"] = "snapshot_binding_mismatch"
+                    fields["error"] = "snapshot_binding_mismatch: runner returned snapshot different from bound snapshot"
+                else:
+                    fields["code"] = "missing_bound_snapshot_in_reply"
+                    fields["error"] = "missing_bound_snapshot_in_reply: runner omitted bound snapshot"
+                fields["auto_retried"] = None
+                fields["retry_status"] = "UNKNOWN"
+                fields["completed_ts"] = time.time()
+            else:
+                fields["snapshot"] = ret_snap
+        elif ret_snap:
+            fields["snapshot"] = ret_snap
         bound_conv = req.get("conv_id")
         ret_conv = out.get("conv_id") if isinstance(out, dict) else None
         if bound_conv and ret_conv and str(bound_conv) != str(ret_conv):
