@@ -1147,6 +1147,23 @@ def _check_workspace_transport(*, bridge_root: Path, repo_root: Path) -> Dict[st
         **(res.get("data") or {}),
     )
 
+def _check_gemini_app_optional(platform_name: Optional[str] = None) -> Dict[str, Any]:
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat != "darwin":
+        return _chk("gemini_app", "Gemini.app (Opt-in)", "SKIP", f"macOS only (platform={plat})", available=False, reason="unsupported_platform")
+    try:
+        import gemini_app_backend  # noqa: PLC0415
+        st = gemini_app_backend.get_gemini_app_health(platform_name=plat, probe_ax=False)
+    except Exception as exc:
+        return _chk("gemini_app", "Gemini.app (Opt-in)", "WARN", f"probe unavailable: {type(exc).__name__}", "agy-bridge gemini-app check", available=False, reason="probe_error")
+    reason = str(st.get("reason") or "unknown")
+    if reason == "gemini_app_not_installed":
+        return _chk("gemini_app", "Gemini.app (Opt-in)", "SKIP", "not installed (optional macOS Task Mode channel)", **st)
+    if st.get("available"):
+        return _chk("gemini_app", "Gemini.app (Opt-in)", "PASS", f"v{st.get('version')} helper ready (tested={st.get('version_tested')}, auto=false)", **st)
+    rem = "agy-bridge gemini-app build-helper" if reason == "helper_not_built" else "agy-bridge gemini-app check"
+    return _chk("gemini_app", "Gemini.app (Opt-in)", "WARN", f"v{st.get('version')} reason={reason} (auto=false)", rem, **st)
+
 def run_doctor(*, offline: bool = False, workspace: Optional[str] = None, timeout: float = 5.0, cdp_url: Optional[str] = None, cli_root: Optional[str] = None, repo_root: Optional[Path] = None, discovery_snapshot: Optional[Path] = None, cold_discovery: bool = True, platform_name: Optional[str] = None) -> Dict[str, Any]:
     """Run strictly read-only environment, plugin, browser-channel, and network diagnostics."""
     root, ws, paths = guard_ops._resolve_repo_root(repo_root), workspace or os.getcwd(), guard_ops.inspect_bridge_paths(cli_root=cli_root)
@@ -1172,6 +1189,7 @@ def run_doctor(*, offline: bool = False, workspace: Optional[str] = None, timeou
         _CheckRow("multi_host", "Multi-Host Hooks", lambda: _check_multi_host_integrations(root)),
         _CheckRow("guard_config", "Guard Config", lambda: _check_guard_config(workspace=ws, repo_root=root, bridge_root=b_root)),
         _CheckRow("browser_channels", "Browser Channels", lambda: chk_br), _CheckRow("optional_channels", "Optional Channels", lambda: chk_opt),
+        _CheckRow("gemini_app", "Gemini.app (Opt-in)", lambda: _check_gemini_app_optional(platform_name)),
         _CheckRow("workspace_transport", "Workspace & Skills", lambda: _check_workspace_transport(bridge_root=b_root, repo_root=root)),
         _CheckRow("gemini_network", "Gemini Reachability", lambda: _check_gemini_network(offline=offline, timeout=timeout)),
     ))

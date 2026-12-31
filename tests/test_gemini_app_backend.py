@@ -159,14 +159,272 @@ class TestGeminiAppBackend(unittest.TestCase):
                 gab.validate_edit_mode_preconditions(proj, allow_edit=True, env={}, home_dir=base / "h")
             self.assertEqual(c2.exception.code, "dirty_worktree")
 
-    def test_cli_run_disabled_in_pr1_and_fast_cli_dispatch(self) -> None:
-        with mock.patch("sys.stdout") as fake_out:
-            rc = fast_cli.main(["gemini-app", "run", "--dir", "/tmp"])
-        self.assertEqual(rc, 2)
-        emitted = "".join(call.args[0] for call in fake_out.write.call_args_list)
-        payload = json.loads(emitted)
-        self.assertEqual(payload["status"], "not_enabled")
-        self.assertEqual(payload["reason"], "pr1_foundation_send_disabled")
+    def test_cli_run_gates_on_platform_and_airgap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "toy"
+            proj.mkdir()
+            (proj / ".agy-bridge-policy.toml").write_text("airgap = true\n", encoding="utf-8")
+            with mock.patch.object(sys, "platform", "linux"), mock.patch("sys.stdout") as fake_out:
+                rc = fast_cli.main(["gemini-app", "run", "--dir", str(proj), "--prompt", "hi"])
+            self.assertEqual(rc, 2)
+            payload = json.loads("".join(call.args[0] for call in fake_out.write.call_args_list))
+            self.assertEqual(payload["code"], "unsupported_platform")
+            self.assertFalse(payload["auto_retried"])
+
+            res = gab.run_gemini_app_task(
+                proj, "hi", platform_name="darwin", env={}, is_running_fn=lambda: True,
+                mounts_root=Path(tmp) / "m", manifests_root=Path(tmp) / "o", state_dir=Path(tmp) / "s",
+                helper_bin=Path(tmp) / "h",
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "airgap_blocked")
+            self.assertFalse(res["auto_retried"])
+
+    def test_dist_files_lookup_and_fast_cli_bridge_root_forwarding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vendor = base / "share" / "agy-gemini-bridge" / "integrations" / "geminidock"
+            vendor.mkdir(parents=True)
+            swift_fp = vendor / "ax_helper.swift"
+            swift_fp.write_text("// stub\n", encoding="utf-8")
+
+            class _FakeRec:
+                parts = ("share", "agy-gemini-bridge", "integrations", "geminidock", "ax_helper.swift")
+
+            class _FakeDist:
+                files = [_FakeRec()]
+                def locate_file(self, _rec):
+                    return swift_fp
+
+            with mock.patch.object(gab, "REPO_ROOT", base / "no_checkout"), \
+                 mock.patch("importlib.metadata.distribution", return_value=_FakeDist()):
+                self.assertEqual(gab._default_vendor_dir(), vendor)
+
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("ok\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+            br = base / "fc-bridge"
+            with mock.patch("sys.stdout") as fake_out:
+                rc = fast_cli.main([
+                    "--bridge-root", str(br), "gemini-app", "snapshot-preview", "--dir", str(proj), "--task-id", "fc-01",
+                ])
+            self.assertEqual(rc, 0)
+            payload = json.loads("".join(call.args[0] for call in fake_out.write.call_args_list))
+            Path(payload["snapshot_dir"]).resolve().relative_to(br.resolve())
+
+    def test_pr2_readonly_handoff_and_tamper_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("clean\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+            snap = gab.build_sanitized_snapshot(
+                proj, "ro-01", mounts_root=base / "m", manifests_root=base / "o", env={}, home_dir=base / "h",
+            )
+            sdir = Path(snap["snapshot_dir"])
+            handoff = sdir / ".gemini-task" / "20261231-070000-0123456789abcdef0123456789abcdef"
+            handoff.mkdir(parents=True)
+            (handoff / "brief.md").write_text("b\n", encoding="utf-8")
+            (handoff / "result.md").write_text("ok\nDONE\n", encoding="utf-8")
+            (handoff / ".alive").write_text("1.0\n", encoding="utf-8")
+            self.assertTrue(gab.verify_snapshot_readonly(sdir, Path(snap["manifest_path"]), allowed_handoff_dirs=(".gemini-task",))["ok"])
+            (handoff / "extra.sh").write_text("rm -rf /\n", encoding="utf-8")
+            bad = gab.verify_snapshot_readonly(sdir, Path(snap["manifest_path"]), allowed_handoff_dirs=(".gemini-task",))
+            self.assertEqual(bad["status"], "readonly_violation")
+
+    def test_pr2_build_helper_and_mocked_run_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_app = base / "Gemini.app" / "Contents"
+            fake_app.mkdir(parents=True)
+            (fake_app / "Info.plist").write_bytes(
+                b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                b'<key>CFBundleShortVersionString</key><string>1.159.5.1849</string></dict></plist>'
+            )
+            h_bin = base / "bin" / "gemini-ax-helper"
+
+            def _fake_runner(cmd, **_kw):
+                exe = Path(cmd[0]).name
+                if exe == "swiftc":
+                    Path(cmd[cmd.index("-o") + 1]).write_text("#!/bin/sh\n", encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if exe == "lipo":
+                    return subprocess.CompletedProcess(cmd, 0, "arm64\n", "")
+                if exe == "codesign":
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if Path(cmd[0]) == h_bin:
+                    sub = cmd[1]
+                    if sub == "check":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "gemini_running": True, "connected_folders": [str(base / "m")]}), "")
+                    if sub == "composer-ready":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "composer_ready": False, "gemini_running": True}), "")
+                    if sub == "read-model":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "model_readable": False, "model_tier": ""}), "")
+                    if sub == "resolve-mount":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "folder_mode": "exact"}), "")
+                return subprocess.CompletedProcess(cmd, 1, "", "unexpected")
+
+            built = gab.build_ax_helper(helper_bin=h_bin, platform_name="darwin", runner=_fake_runner)
+            self.assertTrue(built["ok"])
+            self.assertTrue(h_bin.is_file())
+
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+
+            # Closed Gemini.app fails fast with zero retry.
+            closed = gab.run_gemini_app_task(
+                proj, "hi", task_id="closed-01", platform_name="darwin", env={}, home_dir=base / "h",
+                app_path=base / "Gemini.app", helper_bin=h_bin, mounts_root=base / "m",
+                manifests_root=base / "o", state_dir=base / "s", is_running_fn=lambda: False, runner=_fake_runner,
+            )
+            self.assertEqual(closed["code"], "gemini_app_not_running")
+            self.assertFalse(closed["auto_retried"])
+
+            # Untested version with missing AX controls fails closed.
+            bad_ax = gab.run_gemini_app_task(
+                proj, "hi", task_id="badax-01", platform_name="darwin", env={}, home_dir=base / "h",
+                app_path=base / "Gemini.app", helper_bin=h_bin, mounts_root=base / "m",
+                manifests_root=base / "o", state_dir=base / "s", is_running_fn=lambda: True, runner=_fake_runner,
+            )
+            self.assertEqual(bad_ax["code"], "gemini_app_unsupported_version")
+            self.assertFalse(bad_ax["auto_retried"])
+
+    def test_pr2_allow_edit_returns_unified_diff_without_touching_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_app = base / "Gemini.app" / "Contents"
+            fake_app.mkdir(parents=True)
+            (fake_app / "Info.plist").write_bytes(
+                b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                b'<key>CFBundleShortVersionString</key><string>1.153.4</string></dict></plist>'
+            )
+            h_bin = base / "bin" / "gemini-ax-helper"
+            h_bin.parent.mkdir(parents=True)
+            h_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(str(h_bin), 0o700)
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("line1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+
+            def _runner(cmd, **_kw):
+                if Path(cmd[0]) == h_bin:
+                    sub = cmd[1]
+                    if sub == "check":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "gemini_running": True}), "")
+                    if sub == "composer-ready":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "composer_ready": True}), "")
+                    if sub == "read-model":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "model_readable": True, "model_tier": "Neon"}), "")
+                    if sub == "resolve-mount":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "folder_mode": "exact"}), "")
+                # Simulate gemini-app-run editing the snapshot copy and writing result.md.
+                sdir = Path(cmd[cmd.index("--dir") + 1])
+                (sdir / "a.txt").write_text("line1\nline2\n", encoding="utf-8")
+                hd = sdir / ".gemini-task" / "20261231_070100"
+                hd.mkdir(parents=True)
+                (hd / "result.md").write_text("edited\nDONE\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+            res = gab.run_gemini_app_task(
+                proj, "add line2", task_id="edit-01", allow_edit=True, platform_name="darwin", env={},
+                home_dir=base / "h", app_path=base / "Gemini.app", helper_bin=h_bin,
+                mounts_root=base / "m", manifests_root=base / "o", state_dir=base / "s",
+                is_running_fn=lambda: True, runner=_runner,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertIn("+line2", res["unified_diff"])
+            self.assertEqual((proj / "a.txt").read_text(encoding="utf-8"), "line1\n")
+            self.assertFalse(res["auto_retried"])
+
+    def test_pr2_watchdog_aborts_sleeping_child_on_app_exit(self) -> None:
+        calls = {"n": 0}
+
+        def _flip_running() -> bool:
+            calls["n"] += 1
+            return calls["n"] < 2
+
+        rc, _out, _err, closed = gab._run_supervised_upstream(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            env=dict(os.environ),
+            timeout_sec=15.0,
+            is_running_fn=_flip_running,
+            poll_sec=0.1,
+        )
+        self.assertTrue(closed)
+        self.assertEqual(rc, 130)
+
+    def test_pr2_handoff_dir_regex_and_malformed_depth_and_pool_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("clean\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+            snap = gab.build_sanitized_snapshot(
+                proj, "ro-regex", mounts_root=base / "m", manifests_root=base / "o", env={}, home_dir=base / "h",
+            )
+            bad_dir = Path(snap["snapshot_dir"]) / ".gemini-task" / "not-a-valid-ts"
+            bad_dir.mkdir(parents=True)
+            (bad_dir / "result.md").write_text("spoof\n", encoding="utf-8")
+            chk = gab.verify_snapshot_readonly(
+                Path(snap["snapshot_dir"]), Path(snap["manifest_path"]), allowed_handoff_dirs=(".gemini-task",),
+            )
+            self.assertEqual(chk["status"], "readonly_violation")
+
+            with self.assertRaises(gab.GeminiAppPolicyError) as ctx:
+                gab._upstream_env(
+                    helper_bin=base / "h", state_dir=base / "s", mounts_root=base / "m",
+                    base_env={"AGY_BRIDGE_DEPTH": "abc"},
+                )
+            self.assertEqual(ctx.exception.code, "recursion_blocked")
+
+            pool_err = gab.run_pool_command(
+                "prepare-pool",
+                mounts_root=base / "m",
+                helper_bin=base / "missing-helper",
+                state_dir=base / "s",
+                vendor_dir=base / "bad-vendor",
+                platform_name="darwin",
+            )
+            self.assertFalse(pool_err["ok"])
+            self.assertEqual(pool_err["code"], "vendor_checksum_mismatch")
+
+            # Verify codesign fallback path in build_ax_helper.
+            h_bin = base / "bin" / "gemini-ax-helper"
+            cs_calls = {"n": 0}
+
+            def _cs_runner(cmd, **_kw):
+                exe = Path(cmd[0]).name
+                if exe == "swiftc":
+                    Path(cmd[cmd.index("-o") + 1]).write_text("#!/bin/sh\n", encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if exe == "lipo":
+                    return subprocess.CompletedProcess(cmd, 0, "arm64\n", "")
+                if exe == "codesign":
+                    cs_calls["n"] += 1
+                    return subprocess.CompletedProcess(cmd, 1 if cs_calls["n"] == 1 else 0, "", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            built = gab.build_ax_helper(helper_bin=h_bin, platform_name="darwin", runner=_cs_runner)
+            self.assertTrue(built["ok"])
+            self.assertEqual(cs_calls["n"], 3)
+
+    def test_pr2_doctor_check_skips_on_non_macos(self) -> None:
+        import dx_ops  # noqa: E402
+
+        chk = dx_ops._check_gemini_app_optional(platform_name="linux")
+        self.assertEqual(chk["status"], "SKIP")
+        self.assertEqual(chk["id"], "gemini_app")
 
     def test_snapshot_preserves_tracked_dotfiles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

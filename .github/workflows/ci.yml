@@ -115,3 +115,18 @@ jobs:
 
       - name: Cross-Language Go <-> Python Contract Parity Tests
         run: pytest -q tests/test_v400_go_contract_parity.py
+
+  geminidock-swift-smoke:
+    name: GeminiDock Swift Helper Compile (macos-latest)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Swift helper compiles with warnings-as-errors
+        run: |
+          swiftc -O -warnings-as-errors -framework Cocoa -framework ApplicationServices \
+            integrations/geminidock/ax_helper.swift -o /tmp/gemini-ax-helper
+          lipo -archs /tmp/gemini-ax-helper
+          codesign -v /tmp/gemini-ax-helper
+          rm -f /tmp/gemini-ax-helper
