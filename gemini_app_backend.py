@@ -1332,7 +1332,30 @@ def run_gemini_app_task(
     baseline_dir = s_dir / "baselines" / tid
 
     try:
-        if is_followup and snap_dir.is_dir() and manifest_path.is_file():
+        if is_followup and snap_dir.is_dir() and os.path.lexists(str(manifest_path)):
+            try:
+                manifest_resolved = manifest_path.resolve(strict=True)
+                manifest_resolved.relative_to(o_root)
+            except (OSError, ValueError):
+                raise GeminiAppPolicyError("unsafe_manifest", "Manifest escapes manifests root or is missing")
+            m_text, m_err = _safe_read_handoff_file(manifest_path, max_bytes=MAX_HANDOFF_BYTES)
+            if m_err:
+                raise GeminiAppPolicyError("unsafe_manifest", m_err)
+            try:
+                m_obj = json.loads(m_text)
+            except ValueError:
+                raise GeminiAppPolicyError("unsafe_manifest", "Manifest is not valid JSON")
+            if not isinstance(m_obj, dict) or str(m_obj.get("task_id") or "") != tid:
+                raise GeminiAppPolicyError("unsafe_manifest", "Manifest task_id mismatch")
+            resolved_src = str(m_obj.get("source_dir") or "").strip()
+            if not resolved_src or not os.path.isdir(resolved_src) or os.path.islink(resolved_src):
+                raise GeminiAppPolicyError("missing_source_dir", "Followup requires existing non-symlink source_dir in manifest")
+            validate_project_dir(
+                Path(resolved_src),
+                env=dict(cur_env),
+                home_dir=home_dir,
+                remotes_override=remotes_override,
+            )
             if allow_edit and not baseline_dir.is_dir():
                 return {
                     "ok": False,
@@ -1353,14 +1376,6 @@ def run_gemini_app_task(
                         "violations": pre_chk["violations"],
                         "auto_retried": False,
                     }
-            resolved_src = str(json.loads(manifest_path.read_text(encoding="utf-8")).get("source_dir") or "")
-            if resolved_src and os.path.lexists(resolved_src):
-                validate_project_dir(
-                    Path(resolved_src),
-                    env=dict(cur_env),
-                    home_dir=home_dir,
-                    remotes_override=remotes_override,
-                )
         else:
             if project_dir is None:
                 raise GeminiAppPolicyError("missing_dir", "--dir is required when no existing snapshot matches --task-id")
@@ -2178,7 +2193,7 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_route.add_argument("--json", action="store_true", default=True)
     p_mcp = sub.add_parser("mcp")
     p_mcp.add_argument("--bridge-root", default=argparse.SUPPRESS)
-    p_mcp.add_argument("mcp_action", nargs="?", default="list", choices=("list",))
+    p_mcp.add_argument("mcp_action", nargs="?", default="list", choices=("list", "registration-guide"))
     p_mcp.add_argument("--json", action="store_true", default=True)
     p_presets = sub.add_parser("presets")
     p_presets.add_argument("--bridge-root", default=argparse.SUPPRESS)
@@ -2285,6 +2300,21 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         res = route_gemini_feature(args.feature)
         return _emit(res, 0 if res.get("ok") else 2)
     if args.action == "mcp":
+        if getattr(args, "mcp_action", "list") == "registration-guide":
+            srv_path = (_default_ext_vendor_dir() / "gemini_readonly_mcp.py").resolve()
+            return _emit(
+                {
+                    "ok": True,
+                    "name": "agy-public-readonly",
+                    "command": sys.executable,
+                    "arguments": ["-I", "-B", str(srv_path)],
+                    "environment": {},
+                    "allow_full_file_access": False,
+                    "approval": "HUMAN_REQUIRED",
+                    "note": "Register manually in Gemini.app Settings > Connected Apps. If the UI forces full file access, abort and leave BLOCKED.",
+                },
+                0,
+            )
         try:
             return _emit(list_bundled_mcp_connectors(), 0)
         except GeminiAppPolicyError as exc:

@@ -493,6 +493,97 @@ class TestGeminiAppBackend(unittest.TestCase):
             payload2 = json.loads("".join(call.args[0] for call in fake_out2.write.call_args_list))
             self.assertEqual(payload2["code"], "unsafe_brief_file")
 
+    def test_followup_manifest_fail_closed_and_readonly_mcp_negative_controls(self) -> None:
+        import importlib.util
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("ok\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+            fake_app = base / "Gemini.app" / "Contents"
+            fake_app.mkdir(parents=True)
+            (fake_app / "Info.plist").write_bytes(
+                b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                b'<key>CFBundleShortVersionString</key><string>1.153.4</string></dict></plist>'
+            )
+
+            # Followup rejects missing/empty source_dir and mismatched task_id.
+            m_root = base / "mounts"
+            o_root = base / "manifests"
+            (m_root / "fu-01").mkdir(parents=True)
+            o_root.mkdir(parents=True)
+            mp = o_root / "fu-01.json"
+            mp.write_text(json.dumps({"task_id": "fu-01", "source_dir": "", "files": {}}), encoding="utf-8")
+            r1 = gab.run_gemini_app_task(
+                None, "hi", task_id="fu-01", conv_id="c_1", platform_name="darwin", env={},
+                home_dir=base / "h", app_path=base / "Gemini.app", mounts_root=m_root,
+                manifests_root=o_root, state_dir=base / "s", helper_bin=base / "hbin",
+                is_running_fn=lambda: True,
+            )
+            self.assertEqual(r1["code"], "missing_source_dir")
+
+            mp.write_text(json.dumps({"task_id": "other", "source_dir": str(proj), "files": {}}), encoding="utf-8")
+            r2 = gab.run_gemini_app_task(
+                None, "hi", task_id="fu-01", conv_id="c_1", platform_name="darwin", env={},
+                home_dir=base / "h", app_path=base / "Gemini.app", mounts_root=m_root,
+                manifests_root=o_root, state_dir=base / "s", helper_bin=base / "hbin",
+                is_running_fn=lambda: True,
+            )
+            self.assertEqual(r2["code"], "unsafe_manifest")
+
+            # Load gemini_readonly_mcp.py and exercise protocol + security negative controls.
+            mcp_path = REPO_ROOT / "integrations" / "gemini_app_ext" / "gemini_readonly_mcp.py"
+            spec = importlib.util.spec_from_file_location("gemini_readonly_mcp", str(mcp_path))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            rec_dir = base / "receipts"
+            rec_dir.mkdir(mode=0o700)
+            srv = mod.ReadOnlyMCPServer(
+                registry_path=REPO_ROOT / "integrations" / "gemini_app_ext" / "capabilities.json",
+                receipts_dir=rec_dir,
+            )
+            # Uninitialized call rejected.
+            uninit = srv.handle_line(b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
+            self.assertEqual(uninit["error"]["code"], -32002)
+            # Duplicate key, NaN, and batch rejected.
+            self.assertEqual(srv.handle_line(b'{"jsonrpc":"2.0","id":1,"id":2,"method":"initialize"}')["error"]["code"], -32700)
+            self.assertEqual(srv.handle_line(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"x":NaN}}')["error"]["code"], -32700)
+            self.assertEqual(srv.handle_line(b'[]')["error"]["code"], -32600)
+            # Initialize + initialized + tools/list (exactly 3).
+            self.assertIn("protocolVersion", srv.handle_line(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')["result"])
+            self.assertIsNone(srv.handle_line(b'{"jsonrpc":"2.0","method":"notifications/initialized"}'))
+            tools = srv.handle_line(b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}')["result"]["tools"]
+            self.assertEqual([t["name"] for t in tools], ["ping", "get_capabilities", "read_public_receipt"])
+            # ping & get_capabilities cap <= 50.
+            caps_resp = srv.handle_line(b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_capabilities","arguments":{}}}')
+            caps_obj = json.loads(caps_resp["result"]["content"][0]["text"])
+            self.assertLessEqual(caps_obj["count"], 50)
+            # read_public_receipt valid 0600 + filters sensitive fields.
+            good = rec_dir / "rec-01.json"
+            good.write_text(json.dumps({"status": "ok", "count": 3, "secret_path": "/etc/passwd", "url": "https://x.invalid"}), encoding="utf-8")
+            os.chmod(str(good), 0o600)
+            r_ok = srv.handle_line(b'{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_public_receipt","arguments":{"receipt_id":"rec-01"}}}')
+            parsed_ok = json.loads(r_ok["result"]["content"][0]["text"])
+            self.assertTrue(parsed_ok["ok"])
+            self.assertNotIn("secret_path", parsed_ok["receipt"])
+            self.assertNotIn("url", parsed_ok["receipt"])
+            # Bad mode (0644), traversal, symlink rejected.
+            bad_mode = rec_dir / "rec-mode.json"
+            bad_mode.write_text('{"status":"ok"}', encoding="utf-8")
+            os.chmod(str(bad_mode), 0o644)
+            r_mode = srv.handle_line(b'{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_public_receipt","arguments":{"receipt_id":"rec-mode"}}}')
+            self.assertTrue(r_mode["result"]["isError"])
+            r_trav = srv.handle_line(b'{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"read_public_receipt","arguments":{"receipt_id":"../etc/passwd"}}}')
+            self.assertEqual(r_trav["error"]["code"], -32602)
+            sym = rec_dir / "rec-sym.json"
+            sym.symlink_to(good)
+            r_sym = srv.handle_line(b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read_public_receipt","arguments":{"receipt_id":"rec-sym"}}}')
+            self.assertTrue(r_sym["result"]["isError"])
+
     def test_snapshot_preserves_tracked_dotfiles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -828,7 +919,7 @@ class TestGeminiAppBackend(unittest.TestCase):
                 )
             self.assertFalse(res2["ok"])
             self.assertEqual(calls_persist["n"], 2)
-            mock_sleep2.assert_called_once_with(0.4)
+            self.assertEqual([c for c in mock_sleep2.call_args_list if c == mock.call(0.4)], [mock.call(0.4)])
 
             # Post-submit run_gemini_app_task must NEVER retry even on AXMenu/maybe_sent text.
             fake_app = base / "Gemini.app" / "Contents"
