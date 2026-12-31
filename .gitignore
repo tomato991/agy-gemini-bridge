@@ -29,6 +29,9 @@ dist/
 *rclone.conf*
 *token*
 
+# Local compiled GeminiDock helper (built into ~/.agy-bridge/gemini-app/bin/)
+integrations/geminidock/gemini-ax-helper
+
 # Logs, temporary files, and OS metadata
 *.log
 *.tmp
