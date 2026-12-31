@@ -5,7 +5,7 @@ from __future__ import annotations
 import os, sys
 
 _VERSION = "3.5.0"
-_FAST_SUBCOMMANDS = frozenset("help version --version presets lint gc eval-context upgrade patch-apply factory land doctor setup pools guard status stats usage ask digest jobs fanout swarm-brief sidecar collab scheduled worker-canary".split())
+_FAST_SUBCOMMANDS = frozenset("help version --version presets lint gc eval-context upgrade patch-apply factory land doctor setup pools guard status stats usage ask digest jobs fanout swarm-brief sidecar collab scheduled worker-canary gemini-app".split())
 _HELP_TEXT = (
     "usage: agy-bridge [-h] [--bridge-root BRIDGE_ROOT] [--remote REMOTE] [--no-sync]\n"
     "  subcommands: init status unlock pack relay run ask digest fanout swarm-brief daemon sync-worker github-pull handoff usage autopilot jobs submit pull-doc collect stats browser watch analytics mount umount presets pools guard setup doctor upgrade patch-apply factory land lint gc eval-context sidecar collab scheduled\n"
@@ -185,7 +185,7 @@ def _cmd_usage_or_pools(cmd, args):
     api_ok, api_info, harness_st = *pr.check_http_api_available(cfg), {}
     with contextlib.suppress(Exception):
         harness_st = importlib.import_module("web_relay").get_browser_harness_status(require_existing_daemon=False)
-    return {"status": "OK", "command": "pools", "bridge_root": str(root), "local_llm": {"healthy": bool(local_ok), "url": str(local_info["llm_url"]) if (local_ok and local_info.get("llm_url")) else llm_url, "detail": local_info}, "web_accounts": pr.get_account_pool_status(root, cfg=cfg), "http_api": {"available": bool(api_ok), **api_info}, "browser_harness": harness_st}
+    return {"status": "OK", "command": "pools", "bridge_root": str(root), "local_llm": {"healthy": bool(local_ok), "url": str(local_info["llm_url"]) if (local_ok and local_info.get("llm_url")) else llm_url, "detail": local_info}, "web_accounts": pr.get_account_pool_status(root, cfg=cfg), "http_api": {"available": bool(api_ok), **api_info}, "browser_harness": harness_st, "gemini_app": {"available": False, "reason": "unsupported_platform"} if sys.platform != "darwin" else importlib.import_module("gemini_app_backend").get_gemini_app_health()}
 
 _CANARY_ROLES = ("research", "blind-review")
 
@@ -370,6 +370,7 @@ def main(argv=None) -> int:
         "sidecar": ("swarm_sidecar", 1, True),
         "collab": ("collab_sessions", 2, False),
         "scheduled": ("agent_guard", 2, True),
+        "gemini-app": ("gemini_app_backend", 2, True),
     }
     if cmd in _RAW_CLI_MODS:
         import importlib, json

@@ -28,6 +28,7 @@ py-modules = [
   "dx_ops",
   "eval_context_ablation",
   "fast_cli",
+  "gemini_app_backend",
   "gemini_dom_js",
   "github_mcp",
   "guard_ops",
@@ -46,4 +47,13 @@ py-modules = [
   "upgrade_ops",
   "usage_report",
   "web_relay",
+]
+
+[tool.setuptools.data-files]
+"share/agy-gemini-bridge/integrations/geminidock" = [
+  "integrations/geminidock/ax_helper.swift",
+  "integrations/geminidock/gemini-app-run",
+  "integrations/geminidock/run_status.py",
+  "integrations/geminidock/LICENSE",
+  "integrations/geminidock/UPSTREAM.md",
 ]
