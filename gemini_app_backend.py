@@ -96,7 +96,7 @@ DEFAULT_EXT_HELPER_BIN = DEFAULT_BIN_DIR / "gemini-app-controls"
 MAX_HANDOFF_BYTES = 2 * 1024 * 1024
 MAX_BRIEF_BYTES = 1024 * 1024
 VALID_PROBE_VIEWS: Tuple[str, ...] = ("library", "images", "videos", "scheduled", "custom", "agent", "new-chat")
-VALID_FILTER_ACTIONS: Tuple[str, ...] = ("status", "all", "needs-attention")
+VALID_FILTER_ACTIONS: Tuple[str, ...] = ("status", "all", "needs-attention", "ready", "in-progress")
 VALID_OPEN_VIEWS: Tuple[str, ...] = ("images", "videos", "library", "scheduled", "customize", "students", "your_day", "newchat", "needsattention", "vega")
 _CONV_ID_RE = re.compile(r"^c_[0-9a-f]{8,32}$")
 _AX_UI_THREAD_LOCK = threading.Lock()
@@ -278,8 +278,8 @@ def _git_remotes(project_dir: Path) -> List[str]:
         if proc.returncode != 0:
             return []
         return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    except Exception:
-        return []
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GeminiAppPolicyError("git_remote_check_failed", "Cannot verify git remotes") from exc
 
 
 def validate_project_dir(
@@ -302,7 +302,7 @@ def validate_project_dir(
     if resolved == home_resolved:
         raise GeminiAppPolicyError("denied_root", "Refusing $HOME as a project root")
     for sys_root in _SYSTEM_ROOTS:
-        if str(resolved) == sys_root:
+        if str(resolved) in (sys_root, os.path.realpath(sys_root)):
             raise GeminiAppPolicyError("denied_root", "Refusing system root: {}".format(sys_root))
     parts_lower = [p.lower() for p in resolved.parts]
     if "office" in parts_lower or "pnc" in parts_lower:
@@ -886,21 +886,90 @@ def _get_foreground_app(platform_name: Optional[str] = None) -> Dict[str, Any]:
         return {"name": "", "pid": None}
 
 
-def _latest_unfinished_conv_ids(state_dir: Path) -> set:
-    """Mirror upstream gemini-app-run _latest_task_unfinished_conv_ids."""
+def _read_json_shared_once(path: Path, max_bytes: int) -> Optional[Dict[str, Any]]:
+    try:
+        lst = os.lstat(str(path))
+    except OSError:
+        return None
+    if not stat.S_ISREG(lst.st_mode):
+        return None
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    fd = -1
+    locked = False
+    try:
+        fd = os.open(str(path), flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
+            return None
+        if _fcntl is not None:
+            acquired = False
+            for _ in range(5):
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_SH | _fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    time.sleep(0.01)
+            if not acquired:
+                return None
+            locked = True
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        if not raw.strip():
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    finally:
+        if fd >= 0:
+            if locked and _fcntl is not None:
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_json_shared(path: Path, max_bytes: int = 16 * 1024 * 1024) -> Optional[Dict[str, Any]]:
+    """Read a JSON object under a bounded non-blocking shared lock with one retry."""
+    for attempt in range(2):
+        data = _read_json_shared_once(path, max_bytes)
+        if data is not None:
+            return data
+        if attempt == 0:
+            time.sleep(0.01)
+    return None
+
+
+def _latest_unfinished_conv_ids(state_dir: Path) -> Optional[set]:
+    """Mirror upstream gemini-app-run _latest_task_unfinished_conv_ids (fail closed on unreadable state)."""
     latest: Dict[str, Tuple[float, str, str]] = {}
     tasks_dir = Path(state_dir).expanduser() / "tasks"
     if not tasks_dir.is_dir():
         return set()
-    for sf in tasks_dir.glob("*.json"):
+    for sf in sorted(tasks_dir.glob("*.json")):
         if sf.is_symlink():
             continue
-        try:
-            st = json.loads(sf.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not isinstance(st, dict):
-            continue
+        st = _read_json_shared(sf)
+        if st is None:
+            return None
         cid = str(st.get("conv_id") or "")
         if not cid:
             continue
@@ -921,18 +990,15 @@ def _latest_unfinished_conv_ids(state_dir: Path) -> set:
 def _count_free_pool_slots(state_dir: Path, mounts_root: Optional[Path] = None) -> int:
     s_dir = Path(state_dir).expanduser()
     pool_file = s_dir / "conv_pool.json"
-    if not pool_file.is_file() or pool_file.is_symlink():
-        return 0
-    try:
-        data = json.loads(pool_file.read_text(encoding="utf-8"))
-    except Exception:
-        return 0
-    if not isinstance(data, dict):
+    data = _read_json_shared(pool_file)
+    if data is None:
         return 0
     convs = data.get("conversations")
     if not isinstance(convs, dict):
         return 0
     unfinished_convs = _latest_unfinished_conv_ids(s_dir)
+    if unfinished_convs is None:
+        return 0
     target_mount = os.path.realpath(str(Path(mounts_root).expanduser())) if mounts_root is not None else ""
     now = time.time()
     count = 0
@@ -948,7 +1014,7 @@ def _count_free_pool_slots(state_dir: Path, mounts_root: Optional[Path] = None) 
             continue
         last_done = entry.get("last_done")
         last_outcome = str(entry.get("last_outcome") or "").strip().lower()
-        if last_done is False:
+        if last_done is not None and last_done is not True:
             continue
         if last_outcome and last_outcome != "done":
             continue
@@ -1034,19 +1100,35 @@ def _copy_baseline_tree(snapshot_dir: Path, baseline_dir: Path) -> None:
         shutil.rmtree(str(baseline_dir))
     baseline_dir.mkdir(parents=True, mode=0o700)
     for cur_root, dirs, files in os.walk(str(snapshot_dir), followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d != ".gemini-task")
+        dirs[:] = sorted(d for d in dirs if not (d == ".gemini-task" and cur_root == str(snapshot_dir)))
         for fname in sorted(files):
             src = Path(cur_root) / fname
             rel = src.relative_to(snapshot_dir)
             dst = baseline_dir / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(src), str(dst))
+            shutil.copy2(str(src), str(dst), follow_symlinks=False)
+
+
+def _diff_is_binary(raw: Optional[bytes]) -> bool:
+    if raw is None:
+        return False
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return b"\x00" in raw
+
+
+def _diff_text_lines(raw: Optional[bytes]) -> List[str]:
+    if not raw:
+        return []
+    return re.findall(r"[^\n]*\n|[^\n]+", raw.decode("utf-8"))
 
 
 def _patch_no_eof_newline(diff_lines: Sequence[str]) -> str:
     out: List[str] = []
-    for line in diff_lines:
-        if line.startswith(("--- ", "+++ ", "@@ ")):
+    for i, line in enumerate(diff_lines):
+        if i < 2 or line.startswith("@@ "):
             out.append(line if line.endswith("\n") else line + "\n")
         elif line.endswith("\n"):
             out.append(line)
@@ -1055,13 +1137,49 @@ def _patch_no_eof_newline(diff_lines: Sequence[str]) -> str:
     return "".join(out)
 
 
+def _read_diff_regular_bytes(path: Optional[Path]) -> Tuple[Optional[bytes], bool]:
+    """Read a regular file without following symlinks or blocking on special files."""
+    if path is None:
+        return None, False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(str(path), flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None, True
+        chunks: List[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks), False
+    except OSError:
+        return None, True
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _compute_unified_diff(baseline_dir: Path, edited_dir: Path) -> str:
     def _collect(root: Path) -> Dict[str, Path]:
         out: Dict[str, Path] = {}
         if not root.is_dir():
             return out
         for cur_root, dirs, files in os.walk(str(root), followlinks=False):
-            dirs[:] = sorted(d for d in dirs if d != ".gemini-task")
+            dirs[:] = sorted(d for d in dirs if not (d == ".gemini-task" and cur_root == str(root)))
+            kept_dirs: List[str] = []
+            for dname in dirs:
+                dp = Path(cur_root) / dname
+                if dp.is_symlink():
+                    out[dp.relative_to(root).as_posix()] = dp
+                else:
+                    kept_dirs.append(dname)
+            dirs[:] = kept_dirs
             for fname in sorted(files):
                 fp = Path(cur_root) / fname
                 out[fp.relative_to(root).as_posix()] = fp
@@ -1094,19 +1212,25 @@ def _compute_unified_diff(baseline_dir: Path, edited_dir: Path) -> str:
         if b_st is not None and not stat.S_ISREG(b_st.st_mode):
             chunks.append("Special file removed/replaced at a/{}\n".format(rel))
             continue
-        b_raw: Optional[bytes] = bp.read_bytes() if b_st is not None and bp is not None else None
-        e_raw: Optional[bytes] = ep.read_bytes() if e_st is not None and ep is not None else None
+        b_raw, b_special = _read_diff_regular_bytes(bp)
+        e_raw, e_special = _read_diff_regular_bytes(ep)
+        if b_special:
+            chunks.append("Special file removed/replaced at a/{}\n".format(rel))
+            continue
+        if e_special:
+            chunks.append("Special file created/modified at b/{}\n".format(rel))
+            continue
         if b_raw is not None and e_raw is not None and b_raw == e_raw:
             continue
-        if (b_raw is not None and b"\x00" in b_raw) or (e_raw is not None and b"\x00" in e_raw):
-            chunks.append("Binary files a/{0} and b/{0} differ\n".format(rel))
+        if _diff_is_binary(b_raw) or _diff_is_binary(e_raw):
+            chunks.append("diff --git a/{0} b/{0}\nBinary files a/{0} and b/{0} differ\n".format(rel))
             continue
         if b_raw is None and e_raw is not None:
             header = "diff --git a/{0} b/{0}\nnew file mode 100644\n".format(rel)
             if not e_raw:
                 chunks.append(header + "--- /dev/null\n+++ b/{0}\n".format(rel))
             else:
-                e_lines = e_raw.decode("utf-8", errors="replace").splitlines(keepends=True)
+                e_lines = _diff_text_lines(e_raw)
                 diff = list(difflib.unified_diff([], e_lines, fromfile="/dev/null", tofile="b/" + rel))
                 chunks.append(header + _patch_no_eof_newline(diff))
             continue
@@ -1115,12 +1239,12 @@ def _compute_unified_diff(baseline_dir: Path, edited_dir: Path) -> str:
             if not b_raw:
                 chunks.append(header + "--- a/{0}\n+++ /dev/null\n".format(rel))
             else:
-                b_lines = b_raw.decode("utf-8", errors="replace").splitlines(keepends=True)
+                b_lines = _diff_text_lines(b_raw)
                 diff = list(difflib.unified_diff(b_lines, [], fromfile="a/" + rel, tofile="/dev/null"))
                 chunks.append(header + _patch_no_eof_newline(diff))
             continue
-        b_lines = (b_raw or b"").decode("utf-8", errors="replace").splitlines(keepends=True)
-        e_lines = (e_raw or b"").decode("utf-8", errors="replace").splitlines(keepends=True)
+        b_lines = _diff_text_lines(b_raw)
+        e_lines = _diff_text_lines(e_raw)
         diff = list(difflib.unified_diff(b_lines, e_lines, fromfile="a/" + rel, tofile="b/" + rel))
         if diff:
             chunks.append("diff --git a/{0} b/{0}\n".format(rel) + _patch_no_eof_newline(diff))
@@ -1141,26 +1265,38 @@ def _list_task_state_files(state_dir: Path) -> set:
     return {p.name for p in tasks_dir.glob("*.json")}
 
 
-def _find_task_state_metadata(state_dir: Path, snap_dir: Path, before_files: set) -> Dict[str, Any]:
+def _find_task_state_metadata(
+    state_dir: Path,
+    snap_dir: Path,
+    before_files: set,
+    since: float = 0.0,
+    conv_id: Optional[str] = None,
+) -> Dict[str, Any]:
     tasks_dir = state_dir / "tasks"
     if not tasks_dir.is_dir():
         return {}
     snap_resolved = str(Path(snap_dir).resolve())
-    candidates: List[Tuple[float, Dict[str, Any]]] = []
+    target_conv = str(conv_id).strip() if conv_id is not None else ""
+    candidates: List[Tuple[int, float, Dict[str, Any]]] = []
     for fp in tasks_dir.glob("*.json"):
-        if fp.name in before_files:
-            continue
         try:
             st = fp.stat()
-            data = json.loads(fp.read_text(encoding="utf-8"))
+            if fp.name in before_files and st.st_mtime < since:
+                continue
+            data = _read_json_shared(fp)
+            if data is None:
+                continue
         except Exception:
             continue
-        if isinstance(data, dict) and str(data.get("dir") or "") == snap_resolved:
-            candidates.append((st.st_mtime, data))
+        if not (isinstance(data, dict) and str(data.get("dir") or "") == snap_resolved):
+            continue
+        rec_conv = str(data.get("conv_id") or "").strip()
+        exact_conv = 1 if (target_conv and rec_conv == target_conv) else 0
+        candidates.append((exact_conv, st.st_mtime, data))
     if not candidates:
         return {}
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    return candidates[0][1]
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
 
 
 def _extract_retry_telemetry(meta: Dict[str, Any]) -> Dict[str, Any]:
@@ -1474,6 +1610,8 @@ def run_gemini_app_task(
         if use_existing_followup:
             if manifest_path.parent.resolve() != o_root:
                 raise GeminiAppPolicyError("unsafe_manifest", "Manifest escapes manifests root")
+            if snap_dir.is_symlink() or snap_dir.resolve().parent != m_root:
+                raise GeminiAppPolicyError("unsafe_snapshot", "Snapshot dir escapes mounts root")
             m_text, m_err = _safe_read_handoff_file(manifest_path, max_bytes=MAX_HANDOFF_BYTES)
             if m_err:
                 raise GeminiAppPolicyError("unsafe_manifest", m_err)
@@ -1486,12 +1624,22 @@ def run_gemini_app_task(
             resolved_src = str(m_obj.get("source_dir") or "").strip()
             if not resolved_src or not os.path.isdir(resolved_src) or os.path.islink(resolved_src):
                 raise GeminiAppPolicyError("missing_source_dir", "Followup requires existing non-symlink source_dir in manifest")
-            validate_project_dir(
-                Path(resolved_src),
-                env=dict(cur_env),
-                home_dir=home_dir,
-                remotes_override=remotes_override,
-            )
+            if allow_edit:
+                src_info = validate_edit_mode_preconditions(
+                    Path(resolved_src),
+                    allow_edit=True,
+                    env=dict(cur_env),
+                    home_dir=home_dir,
+                    remotes_override=remotes_override,
+                )
+            else:
+                src_info = validate_project_dir(
+                    Path(resolved_src),
+                    env=dict(cur_env),
+                    home_dir=home_dir,
+                    remotes_override=remotes_override,
+                )
+            resolved_src = src_info["resolved_dir"]
             if allow_edit and not baseline_dir.is_dir():
                 return _blocked(
                     "missing_baseline",
@@ -1583,7 +1731,7 @@ def run_gemini_app_task(
     try:
         if not use_existing_followup:
             snap = build_sanitized_snapshot(
-                Path(project_dir),  # type: ignore[arg-type]
+                Path(resolved_src),
                 tid,
                 mounts_root=m_root,
                 manifests_root=o_root,
@@ -1595,7 +1743,6 @@ def run_gemini_app_task(
             manifest_path = Path(snap["manifest_path"])
             created_snap = True
             created_manifest = True
-            resolved_src = str(Path(project_dir).expanduser().resolve())  # type: ignore[arg-type]
             if allow_edit:
                 created_baseline = True
                 _copy_baseline_tree(snap_dir, baseline_dir)
@@ -1659,7 +1806,7 @@ def run_gemini_app_task(
     fg_after = _get_foreground_app(platform_name=plat) if runner is None else {"name": "", "pid": None}
 
     elapsed = round(time.time() - started_ts, 2)
-    meta = _find_task_state_metadata(s_dir, snap_dir, before_state_files)
+    meta = _find_task_state_metadata(s_dir, snap_dir, before_state_files, since=started_ts, conv_id=conv_id)
     retry_info = _extract_retry_telemetry(meta)
     if app_closed_mid_run:
         res_closed: Dict[str, Any] = {
@@ -1905,6 +2052,97 @@ def toggle_gemini_app_sidebar(
         state_dir=state_dir,
         platform_name=platform_name,
         use_lease=True,
+        runner=runner,
+    )
+
+
+def _run_ui_mutation_l1_command(
+    action: str,
+    *,
+    allow_ui_mutate: bool = False,
+    project_dir: Optional[Path] = None,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    if not allow_ui_mutate:
+        return {
+            "ok": False,
+            "status": "BLOCKED",
+            "code": "ui_mutate_not_allowed",
+            "error": "Pass --allow-ui-mutate to permit this UI-mutating L1 action",
+        }
+    try:
+        _check_ext_airgap(project_dir=project_dir)
+    except GeminiAppPolicyError as exc:
+        return {"ok": False, "status": "BLOCKED", "code": exc.code, "error": exc.message}
+    return _run_ext_helper_command(
+        [action],
+        helper_bin=helper_bin,
+        state_dir=state_dir,
+        platform_name=platform_name,
+        use_lease=True,
+        runner=runner,
+    )
+
+
+def toggle_gemini_app_mini_chat(
+    *,
+    allow_ui_mutate: bool = False,
+    project_dir: Optional[Path] = None,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    return _run_ui_mutation_l1_command(
+        "mini-chat-toggle",
+        allow_ui_mutate=allow_ui_mutate,
+        project_dir=project_dir,
+        helper_bin=helper_bin,
+        state_dir=state_dir,
+        platform_name=platform_name,
+        runner=runner,
+    )
+
+
+def open_gemini_app_search(
+    *,
+    allow_ui_mutate: bool = False,
+    project_dir: Optional[Path] = None,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    return _run_ui_mutation_l1_command(
+        "search-open",
+        allow_ui_mutate=allow_ui_mutate,
+        project_dir=project_dir,
+        helper_bin=helper_bin,
+        state_dir=state_dir,
+        platform_name=platform_name,
+        runner=runner,
+    )
+
+
+def open_gemini_app_settings(
+    *,
+    allow_ui_mutate: bool = False,
+    project_dir: Optional[Path] = None,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    return _run_ui_mutation_l1_command(
+        "settings-open",
+        allow_ui_mutate=allow_ui_mutate,
+        project_dir=project_dir,
+        helper_bin=helper_bin,
+        state_dir=state_dir,
+        platform_name=platform_name,
         runner=runner,
     )
 
@@ -2434,6 +2672,14 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_toggle.add_argument("--ext-helper-bin", default=None)
     p_toggle.add_argument("--state-dir", default=None)
     p_toggle.add_argument("--json", action="store_true", default=True)
+    for name in ("mini-chat-toggle", "search-open", "settings-open"):
+        p = sub.add_parser(name)
+        p.add_argument("--bridge-root", default=argparse.SUPPRESS)
+        p.add_argument("--allow-ui-mutate", action="store_true", default=False)
+        p.add_argument("--dir", required=False, default=None)
+        p.add_argument("--ext-helper-bin", default=None)
+        p.add_argument("--state-dir", default=None)
+        p.add_argument("--json", action="store_true", default=True)
     p_probe = sub.add_parser("probe-view")
     p_probe.add_argument("--bridge-root", default=argparse.SUPPRESS)
     p_probe.add_argument("--view", required=True, choices=VALID_PROBE_VIEWS)
@@ -2586,6 +2832,19 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
             state_dir=_root_or(args.state_dir, "state", DEFAULT_STATE_DIR),
         )
         return _emit(res, 0 if res.get("ok") else 2)
+    if args.action in ("mini-chat-toggle", "search-open", "settings-open"):
+        ui_fn = {
+            "mini-chat-toggle": toggle_gemini_app_mini_chat,
+            "search-open": open_gemini_app_search,
+            "settings-open": open_gemini_app_settings,
+        }[args.action]
+        res = ui_fn(
+            allow_ui_mutate=bool(args.allow_ui_mutate),
+            project_dir=Path(args.dir) if args.dir else None,
+            helper_bin=_root_or(args.ext_helper_bin, "bin/gemini-app-controls", DEFAULT_EXT_HELPER_BIN),
+            state_dir=_root_or(args.state_dir, "state", DEFAULT_STATE_DIR),
+        )
+        return _emit(res, 0 if res.get("ok") else 2)
     if args.action == "probe-view":
         res = probe_gemini_app_view(
             args.view,
@@ -2605,7 +2864,48 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         return _emit(res, 0 if res.get("ok") else 2)
     if args.action == "mcp":
         if getattr(args, "mcp_action", "list") == "registration-guide":
-            srv_path = (_default_ext_vendor_dir() / "gemini_readonly_mcp.py").resolve()
+            srv_path = Path(_default_ext_vendor_dir()).expanduser().resolve() / "gemini_readonly_mcp.py"
+            try:
+                st = os.lstat(str(srv_path))
+            except OSError:
+                st = None
+            if st is None or stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return _emit(
+                    {
+                        "ok": False,
+                        "status": "BLOCKED",
+                        "code": "mcp_server_missing",
+                        "error": "gemini_readonly_mcp.py missing or not a regular non-symlink file",
+                    },
+                    2,
+                )
+            reg_path = srv_path.parent / "capabilities.json"
+            try:
+                rst = os.lstat(str(reg_path))
+            except OSError:
+                rst = None
+            reg_bad = (
+                rst is None
+                or stat.S_ISLNK(rst.st_mode)
+                or not stat.S_ISREG(rst.st_mode)
+                or rst.st_uid not in (0, os.getuid())
+            )
+            if reg_bad or (rst is not None and (rst.st_mode & 0o022) != 0):
+                return _emit(
+                    {
+                        "ok": False,
+                        "status": "BLOCKED",
+                        "code": "registry_mode_rejected",
+                        "error": (
+                            "capabilities.json missing, symlink, non-regular, wrong owner, or group/world-writable at "
+                            + str(reg_path)
+                            + " - run `chmod go-w "
+                            + str(reg_path)
+                            + "` or install the wheel copy before registering MCP"
+                        ),
+                    },
+                    2,
+                )
             return _emit(
                 {
                     "ok": True,
