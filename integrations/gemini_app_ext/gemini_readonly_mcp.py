@@ -28,7 +28,7 @@ MAX_LINE_BYTES = 65536
 MAX_RECEIPT_BYTES = 32768
 MAX_CAPABILITIES_BYTES = 512 * 1024
 MAX_CAPABILITIES_RETURNED = 50
-_RECEIPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_RECEIPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _VALID_STATUSES = (
     "LIVE_VERIFIED",
     "SCHEMA_ONLY",
@@ -207,7 +207,7 @@ def _tool_get_capabilities(args: Dict[str, Any], registry_path: Optional[Path] =
 
 
 def _safe_open_receipt_bytes(receipt_id: str, receipts_dir: Path) -> bytes:
-    if not _RECEIPT_ID_RE.match(receipt_id):
+    if not _RECEIPT_ID_RE.fullmatch(receipt_id):
         raise ValueError("invalid_receipt_id")
     if "\x00" in receipt_id:
         raise ValueError("invalid_receipt_id")
@@ -273,7 +273,7 @@ def _tool_read_public_receipt(args: Dict[str, Any], receipts_dir: Optional[Path]
     if set(args.keys()) != {"receipt_id"}:
         raise _ProtocolError(-32602, "invalid_arguments")
     rid = args.get("receipt_id")
-    if not isinstance(rid, str) or not _RECEIPT_ID_RE.match(rid):
+    if not isinstance(rid, str) or not _RECEIPT_ID_RE.fullmatch(rid):
         raise _ProtocolError(-32602, "invalid_receipt_id")
     raw = _safe_open_receipt_bytes(rid, receipts_dir if receipts_dir is not None else _DEFAULT_RECEIPTS_DIR)
     data = _strict_json_loads(raw.decode("utf-8"))
@@ -310,7 +310,7 @@ class ReadOnlyMCPServer:
 
     def handle_line(self, raw_line: bytes) -> Optional[Dict[str, Any]]:
         if len(raw_line) > MAX_LINE_BYTES:
-            raise _ProtocolError(-32600, "line_too_large")
+            return self._err(None, -32600, "line_too_large")
         try:
             payload = _strict_json_loads(raw_line.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
@@ -386,19 +386,12 @@ def main() -> int:
         if not line:
             return 0
         if len(line) > MAX_LINE_BYTES:
-            err_frame = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "line_too_large"}}
+            err_frame = srv.handle_line(line)
             sys.stdout.write(json.dumps(err_frame, ensure_ascii=True) + "\n")
             sys.stdout.flush()
             sys.stderr.write("protocol_error:line_too_large\n")
             return 2
-        try:
-            resp = srv.handle_line(line)
-        except _ProtocolError as exc:
-            err_frame = {"jsonrpc": "2.0", "id": None, "error": {"code": exc.code, "message": exc.message}}
-            sys.stdout.write(json.dumps(err_frame, ensure_ascii=True) + "\n")
-            sys.stdout.flush()
-            sys.stderr.write("protocol_error:{}\n".format(exc.message))
-            return 2
+        resp = srv.handle_line(line)
         if resp is not None:
             sys.stdout.write(json.dumps(resp, ensure_ascii=True) + "\n")
             sys.stdout.flush()

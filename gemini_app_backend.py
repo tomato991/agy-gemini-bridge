@@ -886,21 +886,90 @@ def _get_foreground_app(platform_name: Optional[str] = None) -> Dict[str, Any]:
         return {"name": "", "pid": None}
 
 
-def _latest_unfinished_conv_ids(state_dir: Path) -> set:
-    """Mirror upstream gemini-app-run _latest_task_unfinished_conv_ids."""
+def _read_json_shared_once(path: Path, max_bytes: int) -> Optional[Dict[str, Any]]:
+    try:
+        lst = os.lstat(str(path))
+    except OSError:
+        return None
+    if not stat.S_ISREG(lst.st_mode):
+        return None
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    fd = -1
+    locked = False
+    try:
+        fd = os.open(str(path), flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
+            return None
+        if _fcntl is not None:
+            acquired = False
+            for _ in range(5):
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_SH | _fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    time.sleep(0.01)
+            if not acquired:
+                return None
+            locked = True
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        if not raw.strip():
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    finally:
+        if fd >= 0:
+            if locked and _fcntl is not None:
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_json_shared(path: Path, max_bytes: int = 16 * 1024 * 1024) -> Optional[Dict[str, Any]]:
+    """Read a JSON object under a bounded non-blocking shared lock with one retry."""
+    for attempt in range(2):
+        data = _read_json_shared_once(path, max_bytes)
+        if data is not None:
+            return data
+        if attempt == 0:
+            time.sleep(0.01)
+    return None
+
+
+def _latest_unfinished_conv_ids(state_dir: Path) -> Optional[set]:
+    """Mirror upstream gemini-app-run _latest_task_unfinished_conv_ids (fail closed on unreadable state)."""
     latest: Dict[str, Tuple[float, str, str]] = {}
     tasks_dir = Path(state_dir).expanduser() / "tasks"
     if not tasks_dir.is_dir():
         return set()
-    for sf in tasks_dir.glob("*.json"):
+    for sf in sorted(tasks_dir.glob("*.json")):
         if sf.is_symlink():
             continue
-        try:
-            st = json.loads(sf.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not isinstance(st, dict):
-            continue
+        st = _read_json_shared(sf)
+        if st is None:
+            return None
         cid = str(st.get("conv_id") or "")
         if not cid:
             continue
@@ -921,18 +990,15 @@ def _latest_unfinished_conv_ids(state_dir: Path) -> set:
 def _count_free_pool_slots(state_dir: Path, mounts_root: Optional[Path] = None) -> int:
     s_dir = Path(state_dir).expanduser()
     pool_file = s_dir / "conv_pool.json"
-    if not pool_file.is_file() or pool_file.is_symlink():
-        return 0
-    try:
-        data = json.loads(pool_file.read_text(encoding="utf-8"))
-    except Exception:
-        return 0
-    if not isinstance(data, dict):
+    data = _read_json_shared(pool_file)
+    if data is None:
         return 0
     convs = data.get("conversations")
     if not isinstance(convs, dict):
         return 0
     unfinished_convs = _latest_unfinished_conv_ids(s_dir)
+    if unfinished_convs is None:
+        return 0
     target_mount = os.path.realpath(str(Path(mounts_root).expanduser())) if mounts_root is not None else ""
     now = time.time()
     count = 0
@@ -1055,6 +1121,34 @@ def _patch_no_eof_newline(diff_lines: Sequence[str]) -> str:
     return "".join(out)
 
 
+def _read_diff_regular_bytes(path: Optional[Path]) -> Tuple[Optional[bytes], bool]:
+    """Read a regular file without following symlinks or blocking on special files."""
+    if path is None:
+        return None, False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(str(path), flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None, True
+        chunks: List[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks), False
+    except OSError:
+        return None, True
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _compute_unified_diff(baseline_dir: Path, edited_dir: Path) -> str:
     def _collect(root: Path) -> Dict[str, Path]:
         out: Dict[str, Path] = {}
@@ -1094,8 +1188,14 @@ def _compute_unified_diff(baseline_dir: Path, edited_dir: Path) -> str:
         if b_st is not None and not stat.S_ISREG(b_st.st_mode):
             chunks.append("Special file removed/replaced at a/{}\n".format(rel))
             continue
-        b_raw: Optional[bytes] = bp.read_bytes() if b_st is not None and bp is not None else None
-        e_raw: Optional[bytes] = ep.read_bytes() if e_st is not None and ep is not None else None
+        b_raw, b_special = _read_diff_regular_bytes(bp)
+        e_raw, e_special = _read_diff_regular_bytes(ep)
+        if b_special:
+            chunks.append("Special file removed/replaced at a/{}\n".format(rel))
+            continue
+        if e_special:
+            chunks.append("Special file created/modified at b/{}\n".format(rel))
+            continue
         if b_raw is not None and e_raw is not None and b_raw == e_raw:
             continue
         if (b_raw is not None and b"\x00" in b_raw) or (e_raw is not None and b"\x00" in e_raw):
@@ -1909,6 +2009,97 @@ def toggle_gemini_app_sidebar(
     )
 
 
+def _run_ui_mutation_l1_command(
+    action: str,
+    *,
+    allow_ui_mutate: bool = False,
+    project_dir: Optional[Path] = None,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    if not allow_ui_mutate:
+        return {
+            "ok": False,
+            "status": "BLOCKED",
+            "code": "ui_mutate_not_allowed",
+            "error": "Pass --allow-ui-mutate to permit this UI-mutating L1 action",
+        }
+    try:
+        _check_ext_airgap(project_dir=project_dir)
+    except GeminiAppPolicyError as exc:
+        return {"ok": False, "status": "BLOCKED", "code": exc.code, "error": exc.message}
+    return _run_ext_helper_command(
+        [action],
+        helper_bin=helper_bin,
+        state_dir=state_dir,
+        platform_name=platform_name,
+        use_lease=True,
+        runner=runner,
+    )
+
+
+def toggle_gemini_app_mini_chat(
+    *,
+    allow_ui_mutate: bool = False,
+    project_dir: Optional[Path] = None,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    return _run_ui_mutation_l1_command(
+        "mini-chat-toggle",
+        allow_ui_mutate=allow_ui_mutate,
+        project_dir=project_dir,
+        helper_bin=helper_bin,
+        state_dir=state_dir,
+        platform_name=platform_name,
+        runner=runner,
+    )
+
+
+def open_gemini_app_search(
+    *,
+    allow_ui_mutate: bool = False,
+    project_dir: Optional[Path] = None,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    return _run_ui_mutation_l1_command(
+        "search-open",
+        allow_ui_mutate=allow_ui_mutate,
+        project_dir=project_dir,
+        helper_bin=helper_bin,
+        state_dir=state_dir,
+        platform_name=platform_name,
+        runner=runner,
+    )
+
+
+def open_gemini_app_settings(
+    *,
+    allow_ui_mutate: bool = False,
+    project_dir: Optional[Path] = None,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    return _run_ui_mutation_l1_command(
+        "settings-open",
+        allow_ui_mutate=allow_ui_mutate,
+        project_dir=project_dir,
+        helper_bin=helper_bin,
+        state_dir=state_dir,
+        platform_name=platform_name,
+        runner=runner,
+    )
+
+
 def probe_gemini_app_view(
     view: str,
     *,
@@ -2434,6 +2625,14 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_toggle.add_argument("--ext-helper-bin", default=None)
     p_toggle.add_argument("--state-dir", default=None)
     p_toggle.add_argument("--json", action="store_true", default=True)
+    for name in ("mini-chat-toggle", "search-open", "settings-open"):
+        p = sub.add_parser(name)
+        p.add_argument("--bridge-root", default=argparse.SUPPRESS)
+        p.add_argument("--allow-ui-mutate", action="store_true", default=False)
+        p.add_argument("--dir", required=False, default=None)
+        p.add_argument("--ext-helper-bin", default=None)
+        p.add_argument("--state-dir", default=None)
+        p.add_argument("--json", action="store_true", default=True)
     p_probe = sub.add_parser("probe-view")
     p_probe.add_argument("--bridge-root", default=argparse.SUPPRESS)
     p_probe.add_argument("--view", required=True, choices=VALID_PROBE_VIEWS)
@@ -2586,6 +2785,19 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
             state_dir=_root_or(args.state_dir, "state", DEFAULT_STATE_DIR),
         )
         return _emit(res, 0 if res.get("ok") else 2)
+    if args.action in ("mini-chat-toggle", "search-open", "settings-open"):
+        ui_fn = {
+            "mini-chat-toggle": toggle_gemini_app_mini_chat,
+            "search-open": open_gemini_app_search,
+            "settings-open": open_gemini_app_settings,
+        }[args.action]
+        res = ui_fn(
+            allow_ui_mutate=bool(args.allow_ui_mutate),
+            project_dir=Path(args.dir) if args.dir else None,
+            helper_bin=_root_or(args.ext_helper_bin, "bin/gemini-app-controls", DEFAULT_EXT_HELPER_BIN),
+            state_dir=_root_or(args.state_dir, "state", DEFAULT_STATE_DIR),
+        )
+        return _emit(res, 0 if res.get("ok") else 2)
     if args.action == "probe-view":
         res = probe_gemini_app_view(
             args.view,
@@ -2605,7 +2817,21 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         return _emit(res, 0 if res.get("ok") else 2)
     if args.action == "mcp":
         if getattr(args, "mcp_action", "list") == "registration-guide":
-            srv_path = (_default_ext_vendor_dir() / "gemini_readonly_mcp.py").resolve()
+            srv_path = Path(_default_ext_vendor_dir()).expanduser().resolve() / "gemini_readonly_mcp.py"
+            try:
+                st = os.lstat(str(srv_path))
+            except OSError:
+                st = None
+            if st is None or stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return _emit(
+                    {
+                        "ok": False,
+                        "status": "BLOCKED",
+                        "code": "mcp_server_missing",
+                        "error": "gemini_readonly_mcp.py missing or not a regular non-symlink file",
+                    },
+                    2,
+                )
             return _emit(
                 {
                     "ok": True,

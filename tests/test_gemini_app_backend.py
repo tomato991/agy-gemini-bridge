@@ -1685,5 +1685,271 @@ class TestGeminiAppBackend(unittest.TestCase):
             self.assertEqual(fp_by_name[tool].get("risk"), "BLOCKED", "unmapped tool {} must be BLOCKED risk".format(tool))
 
 
+    def _load_mcp_module(self):
+        import importlib.util
+
+        mcp_path = REPO_ROOT / "integrations" / "gemini_app_ext" / "gemini_readonly_mcp.py"
+        spec = importlib.util.spec_from_file_location("gemini_readonly_mcp_regress", str(mcp_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_mcp_receipt_trailing_newline_and_direct_oversize_handle_line(self) -> None:
+        mod = self._load_mcp_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = Path(tmp)
+            good = rec_dir / "abc.json"
+            good.write_text('{"status":"ok","count":2}', encoding="utf-8")
+            os.chmod(str(good), 0o600)
+            srv = mod.ReadOnlyMCPServer(receipts_dir=rec_dir)
+            srv.handle_line(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+
+            ok_resp = srv.handle_line(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "read_public_receipt", "arguments": {"receipt_id": "abc"}},
+                    }
+                ).encode("utf-8")
+            )
+            self.assertNotIn("error", ok_resp)
+
+            for bad_rid in ("abc\n", "abc\r\n", "abc\nxyz"):
+                raw = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "read_public_receipt", "arguments": {"receipt_id": bad_rid}},
+                    }
+                ).encode("utf-8")
+                resp = srv.handle_line(raw)
+                self.assertEqual(resp["error"]["code"], -32602, bad_rid)
+                self.assertEqual(resp["error"]["message"], "invalid_receipt_id")
+                with self.assertRaises(ValueError):
+                    mod._safe_open_receipt_bytes(bad_rid, rec_dir)
+
+            oversize = b'{"jsonrpc":"2.0","id":9,"method":"ping","pad":"' + (b"a" * mod.MAX_LINE_BYTES) + b'"}\n'
+            self.assertGreater(len(oversize), mod.MAX_LINE_BYTES)
+            direct = srv.handle_line(oversize)
+            self.assertIsInstance(direct, dict)
+            self.assertEqual(direct["jsonrpc"], "2.0")
+            self.assertIsNone(direct["id"])
+            self.assertEqual(direct["error"], {"code": -32600, "message": "line_too_large"})
+
+    def test_mcp_registration_guide_missing_and_symlink_fail_closed(self) -> None:
+        def run_guide(case: str, mode: str):
+            root = Path(tmp) / case
+            ext_dir = root / "integrations" / "gemini_app_ext"
+            ext_dir.mkdir(parents=True)
+            script_copy = root / "gemini_app_backend.py"
+            script_copy.write_bytes((REPO_ROOT / "gemini_app_backend.py").read_bytes())
+            srv_link = ext_dir / "gemini_readonly_mcp.py"
+            if mode == "regular":
+                srv_link.write_text("# server\n", encoding="utf-8")
+            elif mode == "symlink":
+                target = ext_dir / "real_server.py"
+                target.write_text("# target\n", encoding="utf-8")
+                srv_link.symlink_to(target)
+            proc = subprocess.run(
+                [sys.executable, str(script_copy), "mcp", "registration-guide"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            return proc.returncode, json.loads(proc.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rc_missing, p_missing = run_guide("missing", "missing")
+            self.assertEqual(rc_missing, 2)
+            self.assertFalse(p_missing["ok"])
+            self.assertEqual(p_missing["status"], "BLOCKED")
+            self.assertEqual(p_missing["code"], "mcp_server_missing")
+            self.assertNotIn("arguments", p_missing)
+
+            rc_sym, p_sym = run_guide("symlink", "symlink")
+            self.assertEqual(rc_sym, 2)
+            self.assertFalse(p_sym["ok"])
+            self.assertEqual(p_sym["code"], "mcp_server_missing")
+
+            rc_ok, p_ok = run_guide("regular", "regular")
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(p_ok["ok"])
+            self.assertTrue(p_ok["arguments"][-1].endswith("gemini_readonly_mcp.py"))
+
+    def test_pool_slots_fail_closed_on_corrupt_and_concurrent_writes(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            mounts = base / "mounts"
+            mounts.mkdir()
+            s_dir = base / "state"
+            (s_dir / "tasks").mkdir(parents=True)
+            m_real = os.path.realpath(str(mounts))
+            payload = json.dumps(
+                {
+                    "conversations": {
+                        "c_free": {
+                            "status": "idle",
+                            "reserved_until": 0,
+                            "mount_dir": m_real,
+                            "last_done": True,
+                            "last_outcome": "done",
+                        }
+                    }
+                }
+            )
+            pool_file = s_dir / "conv_pool.json"
+            pool_file.write_text(payload, encoding="utf-8")
+            self.assertEqual(gab._count_free_pool_slots(s_dir, mounts), 1)
+
+            pool_file.write_text('{"conversations": {"c_free":', encoding="utf-8")
+            self.assertEqual(gab._count_free_pool_slots(s_dir, mounts), 0)
+            pool_file.write_text("", encoding="utf-8")
+            self.assertEqual(gab._count_free_pool_slots(s_dir, mounts), 0)
+
+            pool_file.write_text(payload, encoding="utf-8")
+            stop = {"done": False}
+            errors = []
+
+            def _writer() -> None:
+                try:
+                    for i in range(40):
+                        tmp_p = s_dir / ("conv_pool.json.tmp.%d" % i)
+                        tmp_p.write_text(payload, encoding="utf-8")
+                        os.replace(str(tmp_p), str(pool_file))
+                        time.sleep(0.001)
+                except Exception as exc:
+                    errors.append(exc)
+                finally:
+                    stop["done"] = True
+
+            wt = threading.Thread(target=_writer, daemon=True)
+            wt.start()
+            observed = []
+            while not stop["done"]:
+                observed.append(gab._count_free_pool_slots(s_dir, mounts))
+            wt.join(timeout=5)
+            self.assertEqual(errors, [])
+            self.assertTrue(all(v == 1 for v in observed), observed)
+            self.assertEqual(gab._count_free_pool_slots(s_dir, mounts), 1)
+
+            (s_dir / "tasks" / "broken.json").write_text("{truncated", encoding="utf-8")
+            self.assertEqual(gab._count_free_pool_slots(s_dir, mounts), 0)
+
+    def test_compute_unified_diff_special_files_and_symlinks_nonblocking(self) -> None:
+        import socket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            b_dir = base / "b"
+            e_dir = base / "e"
+            b_dir.mkdir()
+            e_dir.mkdir()
+            (b_dir / "keep.txt").write_text("old\n", encoding="utf-8")
+            (e_dir / "keep.txt").write_text("new\n", encoding="utf-8")
+            (e_dir / "link_to_fifo").symlink_to(e_dir / "fifo_created")
+            sock_path = e_dir / "sock_node"
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.bind(str(sock_path))
+                if hasattr(os, "mkfifo"):
+                    os.mkfifo(str(e_dir / "fifo_created"))
+                start = time.monotonic()
+                patch = gab._compute_unified_diff(b_dir, e_dir)
+                elapsed = time.monotonic() - start
+            finally:
+                sock.close()
+            self.assertLess(elapsed, 2.0)
+            self.assertIn("-old", patch)
+            self.assertIn("+new", patch)
+            self.assertIn("Symlink modified/created at b/link_to_fifo", patch)
+            self.assertIn("Special file created/modified at b/sock_node", patch)
+            if hasattr(os, "mkfifo"):
+                self.assertIn("Special file created/modified at b/fifo_created", patch)
+
+    def test_ui_mutation_cli_gated_by_allow_ui_mutate_and_airgap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            stub = base / "gemini-app-controls"
+            calls_log = base / "calls.log"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "log = Path(%r)\n"
+                "with log.open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(sys.argv[1] + '\\n')\n"
+                "print(json.dumps({'ok': True, 'action': sys.argv[1]}))\n" % str(calls_log),
+                encoding="utf-8",
+            )
+            os.chmod(str(stub), 0o700)
+            s_dir = base / "state"
+            proj = base / "proj"
+            proj.mkdir()
+
+            with mock.patch("sys.platform", "darwin"):
+                for action in ("mini-chat-toggle", "search-open", "settings-open"):
+                    before = calls_log.read_text(encoding="utf-8") if calls_log.exists() else ""
+                    buf = io.StringIO()
+                    with mock.patch("sys.stdout", buf):
+                        rc = gab.cli_main(
+                            [
+                                action,
+                                "--ext-helper-bin",
+                                str(stub),
+                                "--state-dir",
+                                str(s_dir),
+                                "--dir",
+                                str(proj),
+                            ]
+                        )
+                    self.assertEqual(rc, 2, action)
+                    denied = json.loads(buf.getvalue())
+                    self.assertFalse(denied["ok"])
+                    self.assertEqual(denied["status"], "BLOCKED")
+                    self.assertNotEqual(denied.get("code"), "")
+                    after_deny = calls_log.read_text(encoding="utf-8") if calls_log.exists() else ""
+                    self.assertEqual(after_deny, before, "helper invoked without --allow-ui-mutate")
+
+                    buf_ok = io.StringIO()
+                    with mock.patch("sys.stdout", buf_ok):
+                        rc_ok = gab.cli_main(
+                            [
+                                action,
+                                "--allow-ui-mutate",
+                                "--ext-helper-bin",
+                                str(stub),
+                                "--state-dir",
+                                str(s_dir),
+                                "--dir",
+                                str(proj),
+                            ]
+                        )
+                    self.assertEqual(rc_ok, 0, action)
+                    ok_payload = json.loads(buf_ok.getvalue())
+                    self.assertTrue(ok_payload["ok"])
+                    self.assertEqual(ok_payload["action"], action)
+
+            ag_dir = base / "airgapped"
+            ag_dir.mkdir()
+            (ag_dir / ".agy-bridge-policy.toml").write_text("airgap = true\n", encoding="utf-8")
+            ag_res = gab.open_gemini_app_search(
+                allow_ui_mutate=True,
+                project_dir=ag_dir,
+                helper_bin=stub,
+                state_dir=s_dir,
+                platform_name="darwin",
+            )
+            self.assertFalse(ag_res["ok"])
+            self.assertEqual(ag_res["code"], "airgap_blocked")
+            self.assertFalse(gab.toggle_gemini_app_mini_chat()["ok"])
+            self.assertFalse(gab.open_gemini_app_settings()["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()
