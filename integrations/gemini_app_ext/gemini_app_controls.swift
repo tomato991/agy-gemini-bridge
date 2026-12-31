@@ -328,6 +328,24 @@ private func isTempChatActive(in window: AXUIElement) -> Bool {
     return false
 }
 
+private func isAgentHome(in window: AXUIElement) -> Bool {
+    if findFirst(in: window, maxDepth: 16, skipSubtree: isSidebarOutline, matching: {
+        axID($0) == "agent_gemini_takeover_cta"
+    }) != nil {
+        return true
+    }
+    if let pane = locatePanes(in: window).content,
+       let composer = findComposer(in: pane) {
+        let help = axHelp(composer).lowercased()
+        if help.contains("@")
+            || help.contains("\u{5173}\u{8054}\u{5e94}\u{7528}")
+            || help.contains("connected apps") {
+            return true
+        }
+    }
+    return false
+}
+
 private func readObservedMode(in window: AXUIElement) -> String {
     let askButton = findFirst(in: window, maxDepth: 16, skipSubtree: isSidebarOutline) {
         axID($0) == "chat-input-mode-ask"
@@ -347,8 +365,13 @@ private func readObservedMode(in window: AXUIElement) -> String {
     if let assignButton, axBool(assignButton, kAXValueAttribute) == true {
         return "assign"
     }
-    if askButton == nil && assignButton == nil && isTempChatActive(in: window) {
-        return "ask"
+    if askButton == nil && assignButton == nil {
+        if isTempChatActive(in: window) {
+            return "ask"
+        }
+        if isAgentHome(in: window) {
+            return "agent_home"
+        }
     }
     return "unknown"
 }
@@ -359,17 +382,35 @@ private func findComposer(in contentPane: AXUIElement) -> AXUIElement? {
     }
 }
 
-private func findNextModelMenuItem(for app: NSRunningApplication) -> AXUIElement? {
+private func checkComposerEmptyForSend(_ composer: AXUIElement) -> String? {
+    var raw: CFTypeRef?
+    let status = AXUIElementCopyAttributeValue(composer, kAXValueAttribute as CFString, &raw)
+    if status == .noValue {
+        return nil
+    }
+    guard status == .success, let value = raw as? String else {
+        return "composer_value_unreadable"
+    }
+    if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return "composer_has_draft"
+    }
+    return nil
+}
+
+private func findModelStepMenuItem(
+    for app: NSRunningApplication,
+    titles: [String],
+    cmdChar targetCmdChar: String
+) -> AXUIElement? {
     let appElement = AXUIElementCreateApplication(app.processIdentifier)
     guard let menuBarRef = axCopy(appElement, kAXMenuBarAttribute) else { return nil }
     let menuBar = menuBarRef as! AXUIElement
-    let targetTitles = ["\u{4e0b}\u{4e00}\u{4e2a}\u{6a21}\u{578b}", "Next Model", "Next model"]
     return findFirst(in: menuBar, maxDepth: 5) { element in
         guard axRole(element) == "AXMenuItem" else { return false }
         let title = axTitle(element)
-        if targetTitles.contains(title) { return true }
+        if titles.contains(title) { return true }
         let cmdChar = axString(element, "AXMenuItemCmdChar")
-        return cmdChar == "]" && (title.contains("\u{6a21}\u{578b}") || title.lowercased().contains("model"))
+        return cmdChar == targetCmdChar && (title.contains("\u{6a21}\u{578b}") || title.lowercased().contains("model"))
     }
 }
 
@@ -612,17 +653,22 @@ private func handleModelRead() -> Never {
     ], exitCode: label.isEmpty ? 1 : 0)
 }
 
-private func handleModelNext() -> Never {
+private func handleModelStep(
+    titles: [String],
+    cmdChar: String,
+    allowSelectorFallback: Bool,
+    notFoundError: String
+) -> Never {
     let (app, window) = requireLiveWindow()
     let beforeLabel = readModelLabel(in: window)
     var triggered = false
 
-    if let menuItem = findNextModelMenuItem(for: app) {
+    if let menuItem = findModelStepMenuItem(for: app, titles: titles, cmdChar: cmdChar) {
         if safePress(menuItem) == .success {
             triggered = true
         }
     }
-    if !triggered, let selector = findFirst(in: window, maxDepth: 16, skipSubtree: isSidebarOutline, matching: {
+    if !triggered, allowSelectorFallback, let selector = findFirst(in: window, maxDepth: 16, skipSubtree: isSidebarOutline, matching: {
         axID($0) == "tab_stop_model_selector"
     }) {
         if safePress(selector) == .success {
@@ -636,7 +682,7 @@ private func handleModelNext() -> Never {
             "before_label": beforeLabel,
             "after_label": beforeLabel,
             "changed": false,
-            "error": "next_model_control_not_found",
+            "error": notFoundError,
         ], exitCode: 1)
     }
 
@@ -655,6 +701,216 @@ private func handleModelNext() -> Never {
         "ok": true,
         "before_label": beforeLabel,
         "after_label": afterLabel,
+        "changed": changed,
+    ])
+}
+
+private func handleModelNext() -> Never {
+    handleModelStep(
+        titles: ["\u{4e0b}\u{4e00}\u{4e2a}\u{6a21}\u{578b}", "Next Model", "Next model"],
+        cmdChar: "]",
+        allowSelectorFallback: true,
+        notFoundError: "next_model_control_not_found"
+    )
+}
+
+private func handleModelPrev() -> Never {
+    handleModelStep(
+        titles: ["\u{4e0a}\u{4e00}\u{4e2a}\u{6a21}\u{578b}", "Previous Model", "Previous model"],
+        cmdChar: "[",
+        allowSelectorFallback: false,
+        notFoundError: "prev_model_control_not_found"
+    )
+}
+
+private func findSidebarFilterButton(in sidebar: AXUIElement) -> AXUIElement? {
+    findFirst(in: sidebar, maxDepth: 12) { element in
+        axRole(element) == "AXButton" && axID(element) == "sidebar.taskFilterMenu"
+    }
+}
+
+private func matchesFilterTarget(label: String, action: String) -> Bool {
+    let normalized = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch action {
+    case "all":
+        return normalized == "\u{5168}\u{90e8}" || normalized == "all"
+    case "needs-attention":
+        return normalized == "\u{9700}\u{8981}\u{6ce8}\u{610f}" || normalized == "needs attention"
+    default:
+        return false
+    }
+}
+
+private func findFilterMenuItem(
+    for app: NSRunningApplication,
+    window: AXUIElement,
+    button: AXUIElement,
+    action: String
+) -> AXUIElement? {
+    let predicate: (AXUIElement) -> Bool = { element in
+        guard axRole(element) == "AXMenuItem" else { return false }
+        let title = axTitle(element)
+        if matchesFilterTarget(label: title, action: action) { return true }
+        let desc = axDesc(element)
+        return matchesFilterTarget(label: desc, action: action)
+    }
+    if let item = findFirst(in: button, maxDepth: 6, matching: predicate) {
+        return item
+    }
+    let appElement = AXUIElementCreateApplication(app.processIdentifier)
+    if let windows = axCopy(appElement, kAXWindowsAttribute) as? [AXUIElement] {
+        for win in windows where !CFEqual(win, window) {
+            if let item = findFirst(in: win, maxDepth: 8, matching: predicate) {
+                return item
+            }
+        }
+    }
+    for child in axChildren(appElement) {
+        let role = axRole(child)
+        if role == "AXMenu" || role == "AXPopover" {
+            if let item = findFirst(in: child, maxDepth: 6, matching: predicate) {
+                return item
+            }
+        }
+    }
+    return findFirst(in: window, maxDepth: 16, matching: predicate)
+}
+
+private func handleSidebarFilter(action: String) -> Never {
+    let (app, window) = requireLiveWindow()
+    guard let sidebar = locatePanes(in: window).sidebar else {
+        emitJSON(["ok": false, "error": "sidebar_not_found"], exitCode: 1)
+    }
+    guard let filterButton = findSidebarFilterButton(in: sidebar) else {
+        emitJSON(["ok": false, "error": "sidebar_filter_button_not_found"], exitCode: 1)
+    }
+    let previousLabel = parseFilterLabel(from: axDesc(filterButton))
+    if action == "status" {
+        emitJSON([
+            "ok": true,
+            "filter_label": previousLabel,
+        ])
+    }
+    if matchesFilterTarget(label: previousLabel, action: action) {
+        emitJSON([
+            "ok": true,
+            "filter_label": previousLabel,
+            "previous_label": previousLabel,
+            "changed": false,
+        ])
+    }
+    let openStatus = safePress(filterButton)
+    guard openStatus == .success else {
+        emitJSON([
+            "ok": false,
+            "filter_label": previousLabel,
+            "previous_label": previousLabel,
+            "changed": false,
+            "error": "filter_menu_press_failed_\(openStatus.rawValue)",
+        ], exitCode: 1)
+    }
+
+    var menuItem: AXUIElement?
+    let menuDeadline = Date().addingTimeInterval(0.8)
+    while Date() < menuDeadline {
+        Thread.sleep(forTimeInterval: 0.1)
+        if let found = findFilterMenuItem(for: app, window: window, button: filterButton, action: action) {
+            menuItem = found
+            break
+        }
+    }
+    guard let targetItem = menuItem else {
+        _ = postKeyToPID(app.processIdentifier, virtualKey: 53)
+        emitJSON([
+            "ok": false,
+            "filter_label": previousLabel,
+            "previous_label": previousLabel,
+            "changed": false,
+            "error": "filter_menu_item_not_found",
+        ], exitCode: 1)
+    }
+    let pickStatus = safePress(targetItem)
+    guard pickStatus == .success else {
+        _ = postKeyToPID(app.processIdentifier, virtualKey: 53)
+        emitJSON([
+            "ok": false,
+            "filter_label": previousLabel,
+            "previous_label": previousLabel,
+            "changed": false,
+            "error": "filter_menu_item_press_failed_\(pickStatus.rawValue)",
+        ], exitCode: 1)
+    }
+
+    var afterLabel = previousLabel
+    let verifyDeadline = Date().addingTimeInterval(1.0)
+    while Date() < verifyDeadline {
+        Thread.sleep(forTimeInterval: 0.1)
+        if let freshSidebar = locatePanes(in: window).sidebar,
+           let freshButton = findSidebarFilterButton(in: freshSidebar) {
+            let candidate = parseFilterLabel(from: axDesc(freshButton))
+            afterLabel = candidate
+            if matchesFilterTarget(label: candidate, action: action) {
+                break
+            }
+        }
+    }
+    let verified = matchesFilterTarget(label: afterLabel, action: action)
+    let changed = afterLabel != previousLabel
+    if !verified {
+        emitJSON([
+            "ok": false,
+            "filter_label": afterLabel,
+            "previous_label": previousLabel,
+            "changed": changed,
+            "error": "filter_not_verified",
+        ], exitCode: 1)
+    }
+    emitJSON([
+        "ok": true,
+        "filter_label": afterLabel,
+        "previous_label": previousLabel,
+        "changed": changed,
+    ])
+}
+
+private func handleSidebarToggle() -> Never {
+    let (_, window) = requireLiveWindow()
+    let sidebarBefore = (locatePanes(in: window).sidebar != nil)
+    guard let toggleButton = findFirst(in: window, maxDepth: 16, skipSubtree: isSidebarOutline, matching: {
+        axRole($0) == "AXButton" && axID($0) == "sidebar_toggle"
+    }) else {
+        emitJSON([
+            "ok": false,
+            "sidebar_before": sidebarBefore,
+            "sidebar_after": sidebarBefore,
+            "changed": false,
+            "error": "sidebar_toggle_not_found",
+        ], exitCode: 1)
+    }
+    let status = safePress(toggleButton)
+    guard status == .success else {
+        emitJSON([
+            "ok": false,
+            "sidebar_before": sidebarBefore,
+            "sidebar_after": sidebarBefore,
+            "changed": false,
+            "error": "sidebar_toggle_press_failed_\(status.rawValue)",
+        ], exitCode: 1)
+    }
+    var sidebarAfter = sidebarBefore
+    let deadline = Date().addingTimeInterval(0.8)
+    while Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.1)
+        sidebarAfter = (locatePanes(in: window).sidebar != nil)
+        if sidebarAfter != sidebarBefore {
+            break
+        }
+    }
+    let changed = (sidebarAfter != sidebarBefore)
+    emitJSON([
+        "ok": true,
+        "sidebar_before": sidebarBefore,
+        "sidebar_after": sidebarAfter,
         "changed": changed,
     ])
 }
@@ -922,16 +1178,20 @@ private func extractAssistantText(before: [String], after: [String], prompt: Str
     return added.joined(separator: "\n")
 }
 
-private func postReturnToPID(_ pid: pid_t) -> Bool {
+private func postKeyToPID(_ pid: pid_t, virtualKey: CGKeyCode) -> Bool {
     guard let source = CGEventSource(stateID: .hidSystemState),
-          let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
-          let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false) else {
+          let keyDown = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
+          let keyUp = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false) else {
         return false
     }
     keyDown.postToPid(pid)
     Thread.sleep(forTimeInterval: 0.05)
     keyUp.postToPid(pid)
     return true
+}
+
+private func postReturnToPID(_ pid: pid_t) -> Bool {
+    postKeyToPID(pid, virtualKey: 36)
 }
 
 private func chatResponse(
@@ -1034,10 +1294,18 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
             chatResponse(ok: false, status: "failed", observedMode: observedMode, modelLabel: preToggleModelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "temp_chat_press_failed", exitCode: 1)
         }
         didEnterTempChat = true
+        var tempActivated = false
         let tempDeadline = Date().addingTimeInterval(1.2)
         while Date() < tempDeadline {
             Thread.sleep(forTimeInterval: 0.15)
-            if isTempChatActive(in: window) { break }
+            if isTempChatActive(in: window) {
+                tempActivated = true
+                break
+            }
+        }
+        if !tempActivated {
+            restoreRegularModeIfEnteredTemp()
+            chatResponse(ok: false, status: "failed", observedMode: readObservedMode(in: window), modelLabel: readModelLabel(in: window), text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "temp_chat_not_activated", exitCode: 1)
         }
         observedMode = readObservedMode(in: window)
     }
@@ -1059,6 +1327,11 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
         chatResponse(ok: false, status: "focus_changed", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: midCheck, error: "frontmost_changed_before_input", exitCode: 1)
     }
 
+    if let draftError = checkComposerEmptyForSend(composer) {
+        restoreRegularModeIfEnteredTemp()
+        chatResponse(ok: false, status: "failed", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: draftError, exitCode: 1)
+    }
+
     let baselineTexts = collectContentTexts(in: contentPane, composer: composer)
     let setStatus = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, prompt as CFTypeRef)
     guard setStatus == .success else {
@@ -1077,6 +1350,10 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
     if frontBefore.pid > 0 && preSendFront.pid > 0 && preSendFront.pid != frontBefore.pid {
         restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "focus_changed", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: preSendFront, error: "frontmost_changed_before_send", exitCode: 1)
+    }
+    if tempChat && !isTempChatActive(in: window) {
+        restoreRegularModeIfEnteredTemp()
+        chatResponse(ok: false, status: "failed", observedMode: readObservedMode(in: window), modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "temp_chat_not_activated", exitCode: 1)
     }
 
     var sendAttempted = false
@@ -1186,10 +1463,23 @@ private func run() {
         handleModeStatus()
     case "sidebar-list":
         handleSidebarList()
+    case "sidebar-filter":
+        let action = rest.first ?? "status"
+        guard action == "status" || action == "all" || action == "needs-attention" else {
+            emitJSON(["ok": false, "error": "invalid_filter_action"], exitCode: 1)
+        }
+        guard rest.count <= 1 else {
+            emitJSON(["ok": false, "error": "unexpected_args"], exitCode: 1)
+        }
+        handleSidebarFilter(action: action)
+    case "sidebar-toggle":
+        handleSidebarToggle()
     case "model-read":
         handleModelRead()
     case "model-next":
         handleModelNext()
+    case "model-prev":
+        handleModelPrev()
     case "view-probe":
         var view = ""
         var restore = false
