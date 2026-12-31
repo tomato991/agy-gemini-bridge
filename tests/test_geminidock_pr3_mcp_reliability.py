@@ -917,5 +917,252 @@ class TestDeadlineLifecycleAndReliability(PR3BaseTest):
         self.assertEqual(runner.call_count, 1)
 
 
+class TestDotAstraFinalNineFixes(PR3BaseTest):
+    def test_generic_runner_requires_trusted_marker_and_upstream_policy(self) -> None:
+        generic = mock.Mock(return_value={"ok": True, "status": "ok"})
+        for key in ("runner", "gemini_app_runner"):
+            with self.subTest(key=key):
+                out, is_err = self._run({"prompt": "generic", "mode": "gemini-app"}, ctx={key: generic, **self.ctx_a})
+                self.assertTrue(is_err, out)
+                self.assertEqual(json.loads(out)["code"], "single_dispatch_unavailable")
+        generic.assert_not_called()
+        self.assertEqual(mcp._list_gemini_app_job_records(self.b_root), [])
+
+        marked = mock.Mock(return_value={"ok": True, "status": "ok", "conv_id": "c-marked"})
+        marked.is_single_dispatch = True
+        out_m, err_m = self._run({"prompt": "marked", "mode": "gemini-app"}, ctx={"runner": marked, **self.ctx_a})
+        self.assertFalse(err_m, out_m)
+        self.assertEqual(json.loads(out_m)["upstream_retry_policy"], "single_dispatch")
+        self.assertEqual(marked.call_count, 1)
+
+        ctx_marked = mock.Mock(return_value={"ok": True, "status": "ok", "conv_id": "c-ctxmark"})
+        out_c, err_c = self._run({"prompt": "ctx mark", "mode": "gemini-app"}, ctx={"runner": ctx_marked, "_trusted_single_dispatch": True, **self.ctx_a})
+        self.assertFalse(err_c, out_c)
+        self.assertEqual(json.loads(out_c)["upstream_retry_policy"], "single_dispatch")
+
+        out_u, err_u = self._run({"prompt": "upstream generic", "mode": "gemini-app", "allow_upstream_autocontinue": True}, ctx={"runner": generic, **self.ctx_a})
+        self.assertFalse(err_u, out_u)
+        self.assertEqual(json.loads(out_u)["upstream_retry_policy"], "upstream_auto_continue")
+        self.assertEqual(generic.call_count, 1)
+
+    def test_orphan_running_dead_worker_and_expired_lease_becomes_maybe_sent(self) -> None:
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_pid = dead.pid
+        dead.wait(timeout=5.0)
+        now = time.time()
+        paths = []
+        for idx, extra in enumerate(({"upstream_running": True}, {})):
+            jid = f"ga-orphan-run-{idx}"
+            p, _ = self._write_prepared(
+                jid, state="RUNNING", status="running", worker_pid=dead_pid,
+                heartbeat_ts=now - 120.0, updated_ts=now - 120.0, lease_ttl_s=1.0,
+                state_history=["PREPARED", "SENT", "RUNNING"], **extra,
+            )
+            paths.append(p)
+        recovered = {r["job_id"]: r for r in mcp._recover_gemini_app_jobs(self.b_root) if r.get("job_id", "").startswith("ga-orphan-run-")}
+        self.assertEqual(len(recovered), 2)
+        for p in paths:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(rec["state"], "MAYBE_SENT")
+            self.assertEqual(rec["code"], "orphan_running_worker_dead")
+            self.assertEqual(rec["state_history"], ["PREPARED", "SENT", "RUNNING", "MAYBE_SENT"])
+
+    def test_job_id_followup_rejects_maybe_sent_empty_conv_and_unknown_task(self) -> None:
+        runner = mock.Mock(return_value={"ok": True, "status": "ok"})
+        ctx = {"gemini_app_dispatcher": runner, **self.ctx_a}
+        self._write_prepared("ga-ms-prior", state="MAYBE_SENT", status="maybe_sent", conv_id="conv-ms", state_history=["PREPARED", "SENT", "RUNNING", "MAYBE_SENT"])
+        self._write_prepared("ga-empty-conv", state="SUCCEEDED", status="done", conv_id="", task_id="t-empty", state_history=["PREPARED", "SENT", "RUNNING", "SUCCEEDED"])
+        for jid in ("ga-ms-prior", "ga-empty-conv", "ga-does-not-exist"):
+            out, is_err = self._run({"prompt": "follow", "mode": "gemini-app", "job_id": jid}, ctx=ctx)
+            self.assertTrue(is_err, out)
+        out_t, err_t = self._run({"prompt": "follow", "mode": "gemini-app", "task_id": "task-only-unknown"}, ctx=ctx)
+        self.assertTrue(err_t, out_t)
+        self.assertEqual(json.loads(out_t)["code"], "followup_missing_prior_record")
+        runner.assert_not_called()
+
+    def test_uds_bridge_jobs_passes_ctx_for_dual_identity_isolation(self) -> None:
+        self._write_prepared("ga-uds-own", conv_id="conv-uds")
+        prev = getattr(mcp._DISPATCH_CTX, "current", None)
+        mcp._DISPATCH_CTX.current = dict(self.ctx_a)
+        try:
+            res_b = mcp._handle_uds_op("bridge_jobs", {"action": "status", "job_id": "ga-uds-own"}, self.ctx_b)
+            self.assertFalse(res_b["ok"])
+            self.assertIn("job_forbidden", res_b["text"])
+            res_a = mcp._handle_uds_op("bridge_jobs", {"action": "status", "job_id": "ga-uds-own"}, self.ctx_a)
+            self.assertTrue(res_a["ok"], res_a)
+        finally:
+            mcp._DISPATCH_CTX.current = prev
+
+    def test_hot_revocation_from_disk_and_effective_no_launch_block_dispatch(self) -> None:
+        import bridge
+        runner = mock.Mock(return_value={"ok": True, "status": "ok"})
+        ctx = {"gemini_app_dispatcher": runner, **self.ctx_a}
+        for disk_cfg, expected_code in (
+            ({"airgap": True}, "gemini_app_airgap_blocked"),
+            ({"gemini_app": {"enabled": False}}, "gemini_app_disabled"),
+        ):
+            self.guard_path.unlink(missing_ok=True)
+            args = {"prompt": "revoke me", "mode": "gemini-app"}
+            p, perr = mcp._parse_run_args(args, bridge, autopilot, ctx=ctx, _platform_name="darwin")
+            self.assertIsNone(perr, perr)
+            self.guard_path.write_text(json.dumps(disk_cfg), encoding="utf-8")
+            out, is_err = mcp._handle_gemini_app_run(p, args, ctx)
+            self.assertTrue(is_err, out)
+            self.assertEqual(json.loads(out)["code"], expected_code)
+            self.guard_path.unlink(missing_ok=True)
+        runner.assert_not_called()
+
+        with mock.patch.object(autopilot, "effective_no_launch", return_value=True):
+            out_nl, err_nl = self._run({"prompt": "nl", "mode": "gemini-app"}, ctx=ctx)
+            self.assertTrue(err_nl, out_nl)
+            self.assertEqual(json.loads(out_nl)["code"], "unsupported_no_launch")
+        with mock.patch.object(autopilot, "effective_no_launch", side_effect=[False, True]):
+            out_hnl, err_hnl = self._run({"prompt": "hot nl", "mode": "gemini-app"}, ctx=ctx)
+            self.assertTrue(err_hnl, out_hnl)
+            self.assertEqual(json.loads(out_hnl)["code"], "unsupported_no_launch")
+        runner.assert_not_called()
+
+    def test_symlink_fifo_hardlink_oversize_job_json_rejected_and_no_fd_leak(self) -> None:
+        real_p, _ = self._write_prepared("ga-real-read")
+        self.assertEqual(mcp._read_json_file(real_p)["job_id"], "ga-real-read")
+        jdir = real_p.parent
+        sym_p = jdir / "ga-sym-read.json"
+        sym_p.symlink_to(real_p)
+        fifo_p = jdir / "ga-fifo-read.json"
+        os.mkfifo(fifo_p)
+        hard_p = jdir / "ga-hard-read.json"
+        os.link(real_p, hard_p)
+        big_p = mcp._gemini_app_job_path(self.b_root, "ga-big-read")
+        mcp._write_json_0600(big_p, {"job_id": "ga-big-read", "pad": "x" * (300 * 1024)})
+
+        for bad in (sym_p, fifo_p, hard_p, big_p):
+            self.assertIsNone(mcp._read_json_file(bad), bad.name)
+
+        fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+        mcp._read_json_file(sym_p)
+        mcp._ga_worker_lock_held(real_p)
+        before = len(os.listdir(fd_dir))
+        for _ in range(50):
+            self.assertIsNone(mcp._read_json_file(sym_p))
+            self.assertIsNone(mcp._read_json_file(fifo_p))
+            self.assertFalse(mcp._ga_worker_lock_held(real_p))
+        after = len(os.listdir(fd_dir))
+        self.assertLessEqual(after, before, f"fd count grew from {before} to {after}")
+        fifo_p.unlink()
+        sym_p.unlink()
+        hard_p.unlink()
+
+    def test_expired_remaining_budget_and_missing_conv_pool_fail_before_runner(self) -> None:
+        clock = {"t": 100.0}
+        self._write_prepared("ga-rem-expire")
+        runner = mock.Mock(return_value={"ok": True, "status": "ok"})
+
+        def _expire_gate():
+            clock["t"] = 105.0
+            return None
+
+        with mock.patch("time.monotonic", side_effect=lambda: clock["t"]):
+            fin = mcp._execute_gemini_app_job(
+                self.b_root, "ga-rem-expire", {"prompt": "x"},
+                runner=runner, pool_busy_fn=lambda: False, sleep_fn=lambda _s: None,
+                deadline=105.0, pre_dispatch_fn=_expire_gate,
+            )
+        self.assertEqual(fin["state"], "FAILED")
+        self.assertEqual(fin["code"], "pre_submit_deadline_exceeded")
+        self.assertEqual(fin["state_history"], ["PREPARED", "FAILED"])
+        runner.assert_not_called()
+
+        sd = self.tmp / "empty_pool_state"
+        sd.mkdir()
+        busy_fn = mcp._resolve_ga_pool_busy_fn({"gemini_app_state_dir": str(sd)}, {"gemini_app": {"enabled": True}})
+        self.assertIsNotNone(busy_fn)
+        self.assertIs(busy_fn(), True)
+        self._write_prepared("ga-missing-pool-file")
+        fin_p = mcp._execute_gemini_app_job(
+            self.b_root, "ga-missing-pool-file", {"prompt": "x"},
+            runner=runner, pool_busy_fn=busy_fn, sleep_fn=lambda _s: None, total_timeout_s=60.0,
+        )
+        self.assertEqual(fin_p["state"], "FAILED")
+        self.assertEqual(fin_p["code"], "pool_all_busy")
+        runner.assert_not_called()
+
+    def test_cancel_cas_refuses_submitted_and_cancels_prepared(self) -> None:
+        for st in ("SENT", "RUNNING", "MAYBE_SENT"):
+            jid = f"ga-cas-{st.lower()}"
+            p, _ = self._write_prepared(jid, state=st, status=mcp._gemini_app_public_status(st))
+            out, is_err = self._jobs({"action": "cancel", "job_id": jid})
+            self.assertTrue(is_err, out)
+            payload = json.loads(out)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["code"], "already_submitted_cannot_cancel")
+            self.assertEqual(payload["state"], st)
+            self.assertEqual(json.loads(p.read_text(encoding="utf-8"))["state"], st)
+
+        self._write_prepared("ga-cas-prep")
+        ok_out, ok_err = self._jobs({"action": "cancel", "job_id": "ga-cas-prep"})
+        self.assertFalse(ok_err, ok_out)
+        self.assertEqual(json.loads(ok_out)["state"], "CANCELLED")
+
+    def test_thread_start_failure_updates_state_without_flock_deadlock(self) -> None:
+        runner = mock.Mock(return_value={"ok": True, "status": "ok"})
+        ctx = {"gemini_app_dispatcher": runner, **self.ctx_a}
+        proceed = threading.Event()
+        done = threading.Event()
+        box = []
+
+        def _target():
+            proceed.wait(timeout=5.0)
+            try:
+                box.append(self._run({"prompt": "x", "mode": "gemini-app"}, ctx=ctx))
+            finally:
+                done.set()
+
+        outer = threading.Thread(target=_target, daemon=True)
+        outer.start()
+        try:
+            with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("start boom")):
+                proceed.set()
+                finished = done.wait(timeout=5.0)
+        finally:
+            outer.join(timeout=5.0)
+        self.assertTrue(finished, "thread.start failure handler deadlocked on jobs flock")
+        self.assertEqual(len(box), 1)
+        out, is_err = box[0]
+        self.assertTrue(is_err, out)
+        self.assertEqual(json.loads(out)["code"], "worker_start_failed")
+        recs = mcp._list_gemini_app_job_records(self.b_root)
+        self.assertEqual(len(recs), 1)
+        rec = recs[0]
+        self.assertEqual(rec["state"], "FAILED")
+        self.assertEqual(rec["code"], "worker_start_failed")
+        self.assertEqual(rec["state_history"], ["PREPARED", "FAILED"])
+        self.assertNotIn(rec["job_id"], mcp._GA_THREADS)
+        self.assertNotIn(rec["job_id"], mcp._GA_LIVE_JOBS)
+        runner.assert_not_called()
+
+    def test_returned_task_id_cross_checked_and_shutdown_tracks_health_threads(self) -> None:
+        self._write_prepared("ga-task-bind", conv_id="c-bound", task_id="t-bound")
+        runner = mock.Mock(return_value={"ok": True, "status": "ok", "conv_id": "c-bound", "task_id": "t-other"})
+        fin = mcp._execute_gemini_app_job(self.b_root, "ga-task-bind", {"prompt": "x", "conv_id": "c-bound", "task_id": "t-bound"}, runner=runner)
+        self.assertEqual(fin["state"], "FAILED")
+        self.assertEqual(fin["code"], "task_id_mismatch")
+        self.assertEqual(fin["task_id"], "t-bound")
+
+        stop_ev = threading.Event()
+        t = threading.Thread(target=lambda: stop_ev.wait(timeout=10.0), daemon=True, name="test-health-probe")
+        with mcp._LOCAL_HEALTH_LOCK:
+            mcp._HEALTH_PROBE_THREADS.add(t)
+        t.start()
+        try:
+            mid = mcp.shutdown_gemini_app_workers(timeout_s=0.05)
+            self.assertFalse(mid["ok"], mid)
+        finally:
+            stop_ev.set()
+            t.join(timeout=2.0)
+            with mcp._LOCAL_HEALTH_LOCK:
+                mcp._HEALTH_PROBE_THREADS.discard(t)
+        self.assertEqual(mcp.shutdown_gemini_app_workers(timeout_s=1.0), {"ok": True, "active_workers": 0})
+
+
 if __name__ == "__main__":
     unittest.main()
