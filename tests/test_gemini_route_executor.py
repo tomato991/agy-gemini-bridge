@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -22,6 +23,13 @@ from integrations.gemini_app_ext import route_executor  # noqa: E402
 
 def _completed(argv, returncode=0, stdout="", stderr=""):
     return subprocess.CompletedProcess(list(argv), returncode, stdout=stdout, stderr=stderr)
+
+
+def _make_executable(directory, name):
+    path = Path(directory) / name
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+    path.chmod(0o755)
+    return path
 
 
 class RouteExecutorDryRunTests(unittest.TestCase):
@@ -97,12 +105,57 @@ class RouteExecutorDryRunTests(unittest.TestCase):
         run_mock.assert_not_called()
 
     def test_explicit_binary_path_allowlist(self):
-        res = route_executor.plan_route("image", binary_path="/opt/tools/not-gflow")
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["code"], "binary_path_rejected")
-        ok_res = route_executor.plan_route("image", binary_path="/opt/tools/gflow")
-        self.assertTrue(ok_res["ok"])
-        self.assertEqual(ok_res["argv"][0], "/opt/tools/gflow")
+        with tempfile.TemporaryDirectory() as tmp:
+            good = _make_executable(tmp, "gflow")
+            res = route_executor.plan_route("image", binary_path=str(Path(tmp) / "not-gflow"))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "binary_path_rejected")
+            ok_res = route_executor.plan_route("image", binary_path=str(good))
+            self.assertTrue(ok_res["ok"])
+            self.assertEqual(ok_res["argv"][0], str(good))
+
+    def test_explicit_binary_path_rejects_missing_nonexec_dir_and_broken_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "gflow"
+            nonexec = Path(tmp) / "agy-bridge"
+            nonexec.write_text("#!/bin/sh\n", encoding="ascii")
+            nonexec.chmod(0o644)
+            as_dir = Path(tmp) / "dir"
+            (as_dir / "gflow").mkdir(parents=True)
+            broken_dir = Path(tmp) / "broken"
+            broken_dir.mkdir()
+            broken = broken_dir / "gflow"
+            broken.symlink_to(Path(tmp) / "does-not-exist")
+
+            for candidate, feature in (
+                (missing, "image"),
+                (nonexec, "deep-research"),
+                (as_dir / "gflow", "image"),
+                (broken, "image"),
+            ):
+                with self.subTest(path=str(candidate)):
+                    res = route_executor.plan_route(feature, binary_path=str(candidate))
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["code"], "binary_path_rejected")
+                    runner = mock.Mock()
+                    exec_res = route_executor.execute_route(
+                        feature, execute=True, binary_path=str(candidate), runner=runner
+                    )
+                    self.assertFalse(exec_res["ok"])
+                    self.assertFalse(exec_res["executed"])
+                    self.assertEqual(exec_res["attempts"], 0)
+                    runner.assert_not_called()
+
+    def test_refused_routes_report_not_executed_zero_attempts(self):
+        for feature in ("gif", "screen-share", "unknown-xyz", "blocked"):
+            for execute_flag in (False, True):
+                with self.subTest(feature=feature, execute=execute_flag):
+                    res = route_executor.execute_route(feature, execute=execute_flag)
+                    self.assertFalse(res["ok"])
+                    self.assertTrue(res["refused"])
+                    self.assertFalse(res["executed"])
+                    self.assertEqual(res["attempts"], 0)
+                    self.assertEqual(res["dry_run"], not execute_flag)
 
 
 class RouteExecutorExecTests(unittest.TestCase):
@@ -186,6 +239,42 @@ class RouteExecutorExecTests(unittest.TestCase):
         res = route_executor.execute_route("image", prompt="x", execute=True, runner=runner)
         self.assertFalse(res["ok"])
         self.assertEqual(res["code"], "exec_os_error")
+        self.assertFalse(res["executed"])
+        self.assertEqual(res["attempts"], 1)
+        self.assertFalse(res["retried"])
+        self.assertFalse(res["fallback"])
+        self.assertEqual(runner.call_count, 1)
+
+    def test_env_and_cwd_forwarded_to_runner(self):
+        runner = mock.Mock(return_value=_completed([], 0, stdout="ok"))
+        custom_env = {"PATH": "/usr/bin", "CUSTOM_FLAG": "1"}
+        with tempfile.TemporaryDirectory() as tmp:
+            res = route_executor.execute_route(
+                "image",
+                prompt="env check",
+                execute=True,
+                runner=runner,
+                which=lambda name: None,
+                env=custom_env,
+                cwd=tmp,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(runner.call_count, 1)
+        kwargs = runner.call_args.kwargs
+        self.assertEqual(kwargs["env"], custom_env)
+        self.assertEqual(kwargs["cwd"], tmp)
+
+    def test_runner_timeout_reports_attempts_and_no_retry(self):
+        runner = mock.Mock(side_effect=subprocess.TimeoutExpired(["gflow"], 5))
+        res = route_executor.execute_route(
+            "image", prompt="slow", execute=True, runner=runner, timeout=5
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "exec_timeout")
+        self.assertEqual(res["attempts"], 1)
+        self.assertFalse(res["retried"])
+        self.assertIsNone(res["returncode"])
+        self.assertFalse(res["fallback"])
         self.assertEqual(runner.call_count, 1)
 
 

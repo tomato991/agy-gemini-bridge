@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -127,13 +128,28 @@ def _resolve_binary(
 ) -> Dict[str, Any]:
     expected = OWNER_BINARIES[owner]
     if binary_path:
-        if Path(binary_path).name != expected:
+        path = Path(binary_path).expanduser()
+        if path.name != expected:
             return {
                 "ok": False,
                 "code": "binary_path_rejected",
                 "reason": f"Explicit binary basename must be {expected!r} for owner {owner!r}",
             }
-        return {"ok": True, "binary": str(binary_path)}
+        try:
+            mode = path.stat().st_mode
+            valid_file = stat.S_ISREG(mode) and os.access(path, os.X_OK)
+        except OSError:
+            valid_file = False
+        if not valid_file:
+            return {
+                "ok": False,
+                "code": "binary_path_rejected",
+                "reason": (
+                    f"Explicit binary {str(path)!r} must exist and be an "
+                    "executable regular file"
+                ),
+            }
+        return {"ok": True, "binary": str(path)}
     found = which(expected)
     return {"ok": True, "binary": found if found else expected}
 
@@ -215,8 +231,10 @@ def execute_route(
     plan = plan_route(feature, prompt=prompt, binary_path=binary_path, which=which)
     plan["airgap"] = airgap_active
     if not plan["ok"]:
-        if execute:
-            plan["dry_run"] = False
+        plan["dry_run"] = not execute
+        plan["executed"] = False
+        plan["attempts"] = 0
+        plan["retried"] = False
         return plan
     if not execute:
         return plan
@@ -230,6 +248,7 @@ def execute_route(
             "fail_closed": True,
             "refused": True,
             "attempts": 0,
+            "retried": False,
             "fallback": False,
         })
         return plan
@@ -244,6 +263,8 @@ def execute_route(
             text=True,
             timeout=timeout,
             check=False,
+            env=env,
+            cwd=cwd,
         )
     except subprocess.TimeoutExpired as exc:
         out_text = _as_text(getattr(exc, "stdout", ""))
@@ -255,7 +276,9 @@ def execute_route(
             "code": "exec_timeout",
             "executed": True,
             "error": "timeout expired",
+            "returncode": None,
             "attempts": 1,
+            "retried": False,
             "fallback": False,
         })
         return plan
@@ -268,7 +291,9 @@ def execute_route(
             "code": "exec_os_error",
             "executed": False,
             "error": msg,
-            "attempts": 0,
+            "returncode": None,
+            "attempts": 1,
+            "retried": False,
             "fallback": False,
         })
         return plan
