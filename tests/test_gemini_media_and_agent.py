@@ -340,7 +340,7 @@ class TestGeminiMediaAndAgentContract(unittest.TestCase):
         self.assertEqual(_flag_value(rcmd, "--aspect"), "16:9")
 
     def test_agent_blocks_airgap_and_non_readonly_and_at_mentions(self):
-        (self.proj / ".agy-bridge.json").write_text(json.dumps({"airgap": True}), encoding="utf-8")
+        (self.proj / ".agy-bridge-policy.toml").write_text("airgap = true\n", encoding="utf-8")
         (self.proj / "notes.txt").write_text("clean project notes\n", encoding="utf-8")
 
         calls = []
@@ -371,7 +371,7 @@ class TestGeminiMediaAndAgentContract(unittest.TestCase):
         self.assertEqual(calls, [])
 
         # Remove airgap file for remaining negative checks.
-        (self.proj / ".agy-bridge.json").unlink()
+        (self.proj / ".agy-bridge-policy.toml").unlink()
 
         r_mode = run_agent("Summarize the repo", mode="write")
         self.assertIs(r_mode["ok"], False)
@@ -682,7 +682,7 @@ class TestGeminiMediaAndAgentContract(unittest.TestCase):
             rec_calls.append(list(cmd))
             return _completed(cmd, {"ok": True, "status": "submitted"})
 
-        rec_env = {"AGY_BRIDGE_GEMINI_APP_DEPTH": "1"}
+        rec_env = {"AGY_BRIDGE_DEPTH": "1"}
         for res in (
             gab.run_gemini_app_image(
                 "img", submit=True, helper_bin=self.helper_bin, state_dir=self.state_dir,
