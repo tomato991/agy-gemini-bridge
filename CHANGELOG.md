@@ -14,6 +14,9 @@ All notable changes to `agy-gemini-bridge` are documented in this file.
   - Added `--skill` (fail-closed SHA-256 verification against `skills/web/*/manifest.json`) and `--tool-mode` (`create_image|deep_research|canvas`, `>= 600s` default timeout floor for `deep_research`) to `bridge.py` with zero new MCP tools.
 - **Illustrated Bilingual Visual Documentation (`README.md`, `README.zh-CN.md`, `docs/ONE_CLICK_DEPLOY.md`, `assets/`)**:
   - Added `assets/v400_go_quickstart_and_benchmarks.svg` (Solo vs Heavy Power User tracks + M5 Max Go vs Python latency chart) and `assets/v360_gemini_tools_and_skills_flow.svg` (Deep Research, Canvas, Create Image, and `@Skills` fail-closed pipeline).
+- **macOS Gemini.app Roadmap and Companion Documentation (`docs/GEMINI_APP_INTEGRATION_ROADMAP.md`, `integrations/gemini_app_ext/README.md`, `README.md`, `README.zh-CN.md`)**:
+  - Added the authoritative Gemini.app integration roadmap and threat model (`app-sandbox=false`, `automation.apple-events=true`, `network.server=true`; sanitized snapshot limits, `airgap=true` hard block, L1-L5 matrix, upstream auto-continue Option A disclosure vs planned PR-3 Option B single-dispatch wrapper, PR #96 `7daa2ea` -> PR #97 -> PR-3 -> PR-4 exit gates, and manual `Settings > Connected Apps` `AllowFullFileAccess: false` checklist).
+  - Documented new `gemini_app_controls.swift` actions (`sidebar-filter`, `sidebar-toggle`, `model-prev`, `agent_home` detection, `composer_has_draft` and temp-chat activation/restore guards) and `gemini_readonly_mcp.py` (`ping` protocol/tool support plus bounded `get_capabilities`/`read_public_receipt`), with honest `21/120 LIVE_VERIFIED` status counts and synced bilingual README notes.
 
 ### Fixed
 - **v3.6.0 Fail-Closed & Reused-Tab Hardening (`bridge.py`, `gemini_dom_js.py`, `relay_daemon.py`, `go/internal/dom/agy_dom.js`)**:
