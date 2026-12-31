@@ -1033,7 +1033,9 @@ class TestDotAstraFinalNineFixes(PR3BaseTest):
         hard_p = jdir / "ga-hard-read.json"
         os.link(real_p, hard_p)
         big_p = mcp._gemini_app_job_path(self.b_root, "ga-big-read")
-        mcp._write_json_0600(big_p, {"job_id": "ga-big-read", "pad": "x" * (300 * 1024)})
+        with self.assertRaises(ValueError):
+            mcp._write_json_0600(big_p, {"job_id": "ga-big-read", "pad": "x" * (300 * 1024)})
+        big_p.write_bytes(json.dumps({"job_id": "ga-big-read", "pad": "x" * (300 * 1024)}).encode("utf-8"))
 
         for bad in (sym_p, fifo_p, hard_p, big_p):
             self.assertIsNone(mcp._read_json_file(bad), bad.name)
@@ -1294,6 +1296,86 @@ class TestDotAstraFinalFourEdgeCases(PR3BaseTest):
         )
         self.assertEqual(fin_t["state"], "MAYBE_SENT")
         self.assertEqual(fin_t["code"], "missing_bound_id_in_reply")
+
+    def test_oversized_error_metadata_without_result_capped_or_rejected(self) -> None:
+        err_p = mcp._gemini_app_job_path(self.b_root, "ga-big-error-only")
+        mcp._write_json_0600(err_p, {"job_id": "ga-big-error-only", "state": "FAILED", "error": "é" * (300 * 1024), "message": "m" * (200 * 1024)})
+        self.assertLessEqual(err_p.stat().st_size, 256 * 1024)
+        loaded = mcp._read_json_file(err_p)
+        self.assertIsNotNone(loaded)
+        self.assertNotIn("result", loaded)
+        self.assertLessEqual(len(loaded["error"]), 4096)
+        self.assertLessEqual(len(loaded["message"]), 4096)
+        with self.assertRaises(ValueError):
+            mcp._write_json_0600(err_p, {"job_id": "ga-big-error-only", "meta": "x" * (300 * 1024)})
+
+    def test_succeeded_then_maybe_sent_then_newer_failed_still_blocks(self) -> None:
+        now = time.time()
+        self._write_prepared("ga-chain-succ", state="SUCCEEDED", status="done", conv_id="conv-ms-chain", created_ts=now - 200, updated_ts=now - 200)
+        self._write_prepared("ga-chain-ms", state="MAYBE_SENT", status="maybe_sent", conv_id="conv-ms-chain", created_ts=now - 100, updated_ts=now - 100)
+        self._write_prepared("ga-chain-fail", state="FAILED", status="error", conv_id="conv-ms-chain", created_ts=now - 10, updated_ts=now - 10)
+        runner = mock.Mock(return_value={"ok": True, "status": "ok", "conv_id": "conv-ms-chain"})
+        ctx = {"gemini_app_dispatcher": runner, **self.ctx_a}
+        for extra in ({"job_id": "ga-chain-succ"}, {"conv_id": "conv-ms-chain"}):
+            out, is_err = self._run({"prompt": "follow", "mode": "gemini-app", **extra}, ctx=ctx)
+            self.assertTrue(is_err, out)
+            self.assertIn("followup_", out)
+        runner.assert_not_called()
+
+    def test_project_snapshot_strict_match_and_snapshot_persisted(self) -> None:
+        proj = self.tmp / "proj-ps"
+        proj.mkdir()
+        snap_dir = str(self.tmp / "snap-ps")
+        runner = mock.Mock(return_value={"ok": True, "status": "ok", "conv_id": "conv-ps", "task_id": "t-ps", "snapshot_dir": snap_dir, "result": "ok"})
+        ctx = {"gemini_app_dispatcher": runner, **self.ctx_a}
+        out, is_err = self._run({"prompt": "first", "mode": "gemini-app", "project": str(proj)}, ctx=ctx)
+        self.assertFalse(is_err, out)
+        jid = json.loads(out)["job_id"]
+        disk = json.loads(mcp._gemini_app_job_path(self.b_root, jid).read_text(encoding="utf-8"))
+        self.assertEqual(disk["snapshot"], snap_dir)
+        self.assertEqual(disk["project"], str(proj))
+        for extra, field in (
+            ({"snapshot": snap_dir}, "project"),
+            ({"project": str(proj)}, "snapshot"),
+            ({"project": str(self.tmp), "snapshot": snap_dir}, "project"),
+            ({"project": str(proj), "snapshot": "other-snap"}, "snapshot"),
+        ):
+            with self.subTest(field=field, extra=extra):
+                out_f, err_f = self._run({"prompt": "f", "mode": "gemini-app", "job_id": jid, **extra}, ctx=ctx)
+                self.assertTrue(err_f, out_f)
+                self.assertIn(f"followup_binding_mismatch:{field}", out_f)
+        self.assertEqual(runner.call_count, 1)
+        out_ok, err_ok = self._run({"prompt": "f", "mode": "gemini-app", "job_id": jid, "project": str(proj), "snapshot": snap_dir}, ctx=ctx)
+        self.assertFalse(err_ok, out_ok)
+        self.assertEqual(runner.call_count, 2)
+
+    def test_none_config_loader_return_fails_closed(self) -> None:
+        merged = mcp._merge_gemini_app_guard_cfg(None, autopilot)
+        self.assertTrue(merged["airgap"])
+        self.assertTrue(merged["policy_unreadable"])
+        self.assertEqual(merged["gemini_app"], {"enabled": False})
+        runner = mock.Mock(return_value={"ok": True, "status": "ok", "conv_id": "c-none"})
+        ctx = {"gemini_app_dispatcher": runner, **self.ctx_a}
+        with mock.patch.object(autopilot, "load_autopilot_config", return_value=None):
+            out, is_err = self._run({"prompt": "none cfg", "mode": "gemini-app"}, ctx=ctx, platform_name="darwin")
+        self.assertTrue(is_err, out)
+        self.assertIn(json.loads(out)["code"], ("policy_unreadable", "gemini_app_disabled"))
+        with mock.patch.object(autopilot, "load_autopilot_config", side_effect=[{"gemini_app": {"enabled": True}}, None]):
+            out_h, err_h = self._run({"prompt": "hot none cfg", "mode": "gemini-app"}, ctx=ctx, platform_name="darwin")
+        self.assertTrue(err_h, out_h)
+        self.assertIn(json.loads(out_h)["code"], ("policy_unreadable", "gemini_app_disabled"))
+        runner.assert_not_called()
+
+    def test_missing_bound_id_in_reply_scrubs_sensitive_result(self) -> None:
+        self._write_prepared("ga-miss-scrub", conv_id="c-miss-s", task_id="t-miss-s")
+        runner = mock.Mock(return_value={"ok": True, "status": "ok", "conv_id": "c-miss-s", "result": "TOP SECRET MISSING TASK REPLY"})
+        fin = mcp._execute_gemini_app_job(self.b_root, "ga-miss-scrub", {"prompt": "x", "conv_id": "c-miss-s", "task_id": "t-miss-s"}, runner=runner)
+        self.assertEqual(fin["state"], "MAYBE_SENT")
+        self.assertEqual(fin["code"], "missing_bound_id_in_reply")
+        self.assertNotIn("result", fin)
+        raw_disk = mcp._gemini_app_job_path(self.b_root, "ga-miss-scrub").read_text(encoding="utf-8")
+        self.assertNotIn("TOP SECRET MISSING TASK REPLY", raw_disk)
+        self.assertNotIn("result", json.loads(raw_disk))
 
 
 if __name__ == "__main__":

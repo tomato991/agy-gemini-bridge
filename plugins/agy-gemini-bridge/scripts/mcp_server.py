@@ -365,7 +365,7 @@ def _handle_autopilot_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
 def _merge_gemini_app_guard_cfg(cfg: Dict[str, Any], ap_mod: Any) -> Dict[str, Any]:
     out = dict(cfg) if isinstance(cfg, dict) else {}
     raw: Dict[str, Any] = {}
-    unreadable = cfg is not None and not isinstance(cfg, dict)
+    unreadable = not isinstance(cfg, dict)
     try:
         gp = ap_mod.guard_config_path()
         gpath = Path(str(gp)).expanduser() if gp else None
@@ -555,24 +555,29 @@ def _write_json_0600(path: Path, data: Dict[str, Any]) -> None:
     path = Path(path)
     cap = 256 * 1024
     raw = json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
-    if len(raw) > cap and isinstance(data, dict) and "result" in data:
+    if len(raw) > cap and isinstance(data, dict):
         data = dict(data)
-        res = data.get("result")
-        orig_str = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False, default=str)
-        data["result_orig_bytes"] = len(orig_str.encode("utf-8"))
-        data["result_truncated"] = True
-        lo, hi = 0, len(orig_str)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            data["result"] = orig_str[:mid]
-            if len(json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")) <= cap:
-                lo = mid
-            else:
-                hi = mid - 1
-        data["result"] = orig_str[:lo]
+        for key in ("error", "message"):
+            if isinstance(data.get(key), str) and len(data[key]) > 4096:
+                data[key] = data[key][:4096]
+                data[f"{key}_truncated"] = True
+        if "result" in data:
+            res = data.get("result")
+            orig_str = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False, default=str)
+            data["result_orig_bytes"] = len(orig_str.encode("utf-8"))
+            data["result_truncated"] = True
+            lo, hi = 0, len(orig_str)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                data["result"] = orig_str[:mid]
+                if len(json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")) <= cap:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            data["result"] = orig_str[:lo]
         raw = json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
-        if len(raw) > cap:
-            raise ValueError("job record exceeds 256 KiB write cap")
+    if len(raw) > cap:
+        raise ValueError("job record exceeds 256 KiB write cap")
     dfd = _open_jobs_dir_fd(path.parent, create=True)
     tmp_name = f".{path.name}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
     fd = -1
@@ -693,10 +698,10 @@ def _validate_gemini_app_followup(bridge_root: Path, *, conv_id: Optional[str], 
     for field, keys in (("conv_id", conv_keys), ("task_id", task_keys)):
         for key in keys:
             sharing = [r for r in all_recs if str(r.get(field) or "") == key]
-            if sharing and str(sharing[0].get("state") or "").upper() in ("MAYBE_SENT", "RUNNING", "SENT", "PREPARED"):
-                st_latest = str(sharing[0].get("state") or "").upper()
-                if st_latest in ("RUNNING", "SENT", "PREPARED"):
-                    return f"followup_in_flight: latest job sharing {field} is {st_latest}"
+            active_states = {str(r.get("state") or "").upper() for r in sharing} & {"MAYBE_SENT", "RUNNING", "SENT", "PREPARED"}
+            if active_states:
+                if active_states & {"RUNNING", "SENT", "PREPARED"}:
+                    return f"followup_in_flight: active job sharing {field} is in {sorted(active_states & {'RUNNING', 'SENT', 'PREPARED'})[0]}"
                 return "followup_binding_mismatch:state:latest_not_succeeded"
     if str(rec.get("state") or "").upper() != "SUCCEEDED":
         return "followup_binding_mismatch:state"
@@ -720,9 +725,9 @@ def _validate_gemini_app_followup(bridge_root: Path, *, conv_id: Optional[str], 
         return "followup_binding_mismatch:task_id"
     rec_proj = rec.get("project") or rec.get("project_dir")
     rec_snap = rec.get("snapshot") or rec.get("snapshot_id")
-    if project and rec_proj and str(project) != str(rec_proj):
+    if rec_proj and str(project or "") != str(rec_proj):
         return "followup_binding_mismatch:project"
-    if snapshot and rec_snap and str(snapshot) != str(rec_snap):
+    if rec_snap and str(snapshot or "") != str(rec_snap):
         return "followup_binding_mismatch:snapshot"
     prior_mode = str(rec.get("mode") or "readonly").strip().lower()
     if prior_mode == "readonly" and ga_mode == "edit":
@@ -1226,6 +1231,10 @@ def _execute_gemini_app_job(
             hb_t.join(timeout=2.0)
         target, fields = _classify_gemini_app_outcome(out)
         fields.setdefault("upstream_retry_policy", u_policy)
+        snap = (out.get("snapshot") or out.get("snapshot_id") or out.get("snapshot_dir")) if isinstance(out, dict) else None
+        snap = snap or req.get("snapshot") or req.get("snapshot_dir")
+        if snap:
+            fields["snapshot"] = str(snap)
         bound_conv = req.get("conv_id")
         ret_conv = out.get("conv_id") if isinstance(out, dict) else None
         if bound_conv and ret_conv and str(bound_conv) != str(ret_conv):
@@ -1245,6 +1254,7 @@ def _execute_gemini_app_job(
             fields["error"] = "followup_task_id_mismatch: runner returned task_id different from bound task"
             fields["completed_ts"] = time.time()
         if target == "SUCCEEDED" and ((bound_conv and not ret_conv) or (bound_task and not ret_task)):
+            fields.pop("result", None)
             target = "MAYBE_SENT"
             fields["code"] = "missing_bound_id_in_reply"
             fields["error"] = "missing_bound_id_in_reply: runner omitted bound conv_id or task_id"
@@ -1273,6 +1283,8 @@ def _parse_run_args(args, b_mod, ap_mod, ctx=None, _platform_name=None):
     try:
         with _scoped_ctx_env(ctx):
             cfg = ap_mod.load_autopilot_config()
+        if not isinstance(cfg, dict):
+            cfg, cfg_load_failed = {}, True
     except Exception:
         cfg, cfg_load_failed = {}, True
     diff = bool(args.get("diff", False))
@@ -1316,7 +1328,7 @@ def _parse_run_args(args, b_mod, ap_mod, ctx=None, _platform_name=None):
         for bad_field, bad_val in (("files", bool(fl) or bool(rf)), ("diff", diff), ("no_launch", bool(args.get("no_launch")) or pol_nl_early)):
             if bad_val:
                 return None, _json_resp({"ok": False, "error": f"unsupported_constraint:{bad_field}: {bad_field} is not supported on explicit mode='gemini-app'", "code": f"unsupported_{bad_field}", "field": bad_field, "channel": "gemini-app"}, is_error=True)[0]
-        cfg = _merge_gemini_app_guard_cfg(cfg, ap_mod)
+        cfg = _merge_gemini_app_guard_cfg(None if cfg_load_failed else cfg, ap_mod)
         if cfg_load_failed:
             cfg["policy_unreadable"] = True
             cfg["airgap"] = True
@@ -1544,6 +1556,7 @@ def _handle_gemini_app_run(p: Dict[str, Any], args: Dict[str, Any], ctx: Optiona
             rec: Dict[str, Any] = {
                 "job_id": jid, "channel": "gemini-app", "mode": ga_mode, "session_hash": shash, "owner": owner,
                 "task_id": eff_task_id, "conv_id": eff_conv_id, "project": p.get("project"),
+                "snapshot": args.get("snapshot") or args.get("snapshot_id"),
                 "state": "PREPARED", "status": "running", "state_history": ["PREPARED"],
                 "auto_retried": None, "retry_status": "UNKNOWN", "retry_count": 0, "upstream_retry_policy": u_policy,
                 "timeout_seconds": timeout_s_total, "timeout_min": timeout_min_val,
@@ -1558,7 +1571,7 @@ def _handle_gemini_app_run(p: Dict[str, Any], args: Dict[str, Any], ctx: Optiona
             req = {
                 "job_id": jid, "prompt": p["prompt"], "project_dir": p.get("project"), "channel": "gemini-app",
                 "mode": ga_mode, "session_hash": shash, "owner": owner,
-                "task_id": eff_task_id, "conv_id": eff_conv_id,
+                "task_id": eff_task_id, "conv_id": eff_conv_id, "snapshot": args.get("snapshot") or args.get("snapshot_id"),
                 "timeout_seconds": timeout_s_total, "timeout_min": timeout_min_val,
                 "upstream_retry_policy": u_policy,
             }
