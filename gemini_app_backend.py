@@ -278,8 +278,8 @@ def _git_remotes(project_dir: Path) -> List[str]:
         if proc.returncode != 0:
             return []
         return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    except Exception:
-        return []
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GeminiAppPolicyError("git_remote_check_failed", "Cannot verify git remotes") from exc
 
 
 def validate_project_dir(
@@ -302,7 +302,7 @@ def validate_project_dir(
     if resolved == home_resolved:
         raise GeminiAppPolicyError("denied_root", "Refusing $HOME as a project root")
     for sys_root in _SYSTEM_ROOTS:
-        if str(resolved) == sys_root:
+        if str(resolved) in (sys_root, os.path.realpath(sys_root)):
             raise GeminiAppPolicyError("denied_root", "Refusing system root: {}".format(sys_root))
     parts_lower = [p.lower() for p in resolved.parts]
     if "office" in parts_lower or "pnc" in parts_lower:
@@ -1014,7 +1014,7 @@ def _count_free_pool_slots(state_dir: Path, mounts_root: Optional[Path] = None) 
             continue
         last_done = entry.get("last_done")
         last_outcome = str(entry.get("last_outcome") or "").strip().lower()
-        if last_done is False:
+        if last_done is not None and last_done is not True:
             continue
         if last_outcome and last_outcome != "done":
             continue
@@ -1100,19 +1100,35 @@ def _copy_baseline_tree(snapshot_dir: Path, baseline_dir: Path) -> None:
         shutil.rmtree(str(baseline_dir))
     baseline_dir.mkdir(parents=True, mode=0o700)
     for cur_root, dirs, files in os.walk(str(snapshot_dir), followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d != ".gemini-task")
+        dirs[:] = sorted(d for d in dirs if not (d == ".gemini-task" and cur_root == str(snapshot_dir)))
         for fname in sorted(files):
             src = Path(cur_root) / fname
             rel = src.relative_to(snapshot_dir)
             dst = baseline_dir / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(src), str(dst))
+            shutil.copy2(str(src), str(dst), follow_symlinks=False)
+
+
+def _diff_is_binary(raw: Optional[bytes]) -> bool:
+    if raw is None:
+        return False
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return b"\x00" in raw
+
+
+def _diff_text_lines(raw: Optional[bytes]) -> List[str]:
+    if not raw:
+        return []
+    return re.findall(r"[^\n]*\n|[^\n]+", raw.decode("utf-8"))
 
 
 def _patch_no_eof_newline(diff_lines: Sequence[str]) -> str:
     out: List[str] = []
-    for line in diff_lines:
-        if line.startswith(("--- ", "+++ ", "@@ ")):
+    for i, line in enumerate(diff_lines):
+        if i < 2 or line.startswith("@@ "):
             out.append(line if line.endswith("\n") else line + "\n")
         elif line.endswith("\n"):
             out.append(line)
@@ -1155,7 +1171,15 @@ def _compute_unified_diff(baseline_dir: Path, edited_dir: Path) -> str:
         if not root.is_dir():
             return out
         for cur_root, dirs, files in os.walk(str(root), followlinks=False):
-            dirs[:] = sorted(d for d in dirs if d != ".gemini-task")
+            dirs[:] = sorted(d for d in dirs if not (d == ".gemini-task" and cur_root == str(root)))
+            kept_dirs: List[str] = []
+            for dname in dirs:
+                dp = Path(cur_root) / dname
+                if dp.is_symlink():
+                    out[dp.relative_to(root).as_posix()] = dp
+                else:
+                    kept_dirs.append(dname)
+            dirs[:] = kept_dirs
             for fname in sorted(files):
                 fp = Path(cur_root) / fname
                 out[fp.relative_to(root).as_posix()] = fp
@@ -1198,7 +1222,7 @@ def _compute_unified_diff(baseline_dir: Path, edited_dir: Path) -> str:
             continue
         if b_raw is not None and e_raw is not None and b_raw == e_raw:
             continue
-        if (b_raw is not None and b"\x00" in b_raw) or (e_raw is not None and b"\x00" in e_raw):
+        if _diff_is_binary(b_raw) or _diff_is_binary(e_raw):
             chunks.append("Binary files a/{0} and b/{0} differ\n".format(rel))
             continue
         if b_raw is None and e_raw is not None:
@@ -1206,7 +1230,7 @@ def _compute_unified_diff(baseline_dir: Path, edited_dir: Path) -> str:
             if not e_raw:
                 chunks.append(header + "--- /dev/null\n+++ b/{0}\n".format(rel))
             else:
-                e_lines = e_raw.decode("utf-8", errors="replace").splitlines(keepends=True)
+                e_lines = _diff_text_lines(e_raw)
                 diff = list(difflib.unified_diff([], e_lines, fromfile="/dev/null", tofile="b/" + rel))
                 chunks.append(header + _patch_no_eof_newline(diff))
             continue
@@ -1215,12 +1239,12 @@ def _compute_unified_diff(baseline_dir: Path, edited_dir: Path) -> str:
             if not b_raw:
                 chunks.append(header + "--- a/{0}\n+++ /dev/null\n".format(rel))
             else:
-                b_lines = b_raw.decode("utf-8", errors="replace").splitlines(keepends=True)
+                b_lines = _diff_text_lines(b_raw)
                 diff = list(difflib.unified_diff(b_lines, [], fromfile="a/" + rel, tofile="/dev/null"))
                 chunks.append(header + _patch_no_eof_newline(diff))
             continue
-        b_lines = (b_raw or b"").decode("utf-8", errors="replace").splitlines(keepends=True)
-        e_lines = (e_raw or b"").decode("utf-8", errors="replace").splitlines(keepends=True)
+        b_lines = _diff_text_lines(b_raw)
+        e_lines = _diff_text_lines(e_raw)
         diff = list(difflib.unified_diff(b_lines, e_lines, fromfile="a/" + rel, tofile="b/" + rel))
         if diff:
             chunks.append("diff --git a/{0} b/{0}\n".format(rel) + _patch_no_eof_newline(diff))
@@ -1241,22 +1265,31 @@ def _list_task_state_files(state_dir: Path) -> set:
     return {p.name for p in tasks_dir.glob("*.json")}
 
 
-def _find_task_state_metadata(state_dir: Path, snap_dir: Path, before_files: set) -> Dict[str, Any]:
+def _find_task_state_metadata(
+    state_dir: Path,
+    snap_dir: Path,
+    before_files: set,
+    since: float = 0.0,
+    conv_id: Optional[str] = None,
+) -> Dict[str, Any]:
     tasks_dir = state_dir / "tasks"
     if not tasks_dir.is_dir():
         return {}
     snap_resolved = str(Path(snap_dir).resolve())
     candidates: List[Tuple[float, Dict[str, Any]]] = []
     for fp in tasks_dir.glob("*.json"):
-        if fp.name in before_files:
-            continue
         try:
             st = fp.stat()
+            if fp.name in before_files and st.st_mtime < since:
+                continue
             data = json.loads(fp.read_text(encoding="utf-8"))
         except Exception:
             continue
-        if isinstance(data, dict) and str(data.get("dir") or "") == snap_resolved:
-            candidates.append((st.st_mtime, data))
+        if not (isinstance(data, dict) and str(data.get("dir") or "") == snap_resolved):
+            continue
+        if conv_id is not None and str(data.get("conv_id") or "") != str(conv_id):
+            continue
+        candidates.append((st.st_mtime, data))
     if not candidates:
         return {}
     candidates.sort(key=lambda item: item[0], reverse=True)
@@ -1574,6 +1607,8 @@ def run_gemini_app_task(
         if use_existing_followup:
             if manifest_path.parent.resolve() != o_root:
                 raise GeminiAppPolicyError("unsafe_manifest", "Manifest escapes manifests root")
+            if snap_dir.is_symlink() or snap_dir.resolve().parent != m_root:
+                raise GeminiAppPolicyError("unsafe_snapshot", "Snapshot dir escapes mounts root")
             m_text, m_err = _safe_read_handoff_file(manifest_path, max_bytes=MAX_HANDOFF_BYTES)
             if m_err:
                 raise GeminiAppPolicyError("unsafe_manifest", m_err)
@@ -1586,12 +1621,22 @@ def run_gemini_app_task(
             resolved_src = str(m_obj.get("source_dir") or "").strip()
             if not resolved_src or not os.path.isdir(resolved_src) or os.path.islink(resolved_src):
                 raise GeminiAppPolicyError("missing_source_dir", "Followup requires existing non-symlink source_dir in manifest")
-            validate_project_dir(
-                Path(resolved_src),
-                env=dict(cur_env),
-                home_dir=home_dir,
-                remotes_override=remotes_override,
-            )
+            if allow_edit:
+                src_info = validate_edit_mode_preconditions(
+                    Path(resolved_src),
+                    allow_edit=True,
+                    env=dict(cur_env),
+                    home_dir=home_dir,
+                    remotes_override=remotes_override,
+                )
+            else:
+                src_info = validate_project_dir(
+                    Path(resolved_src),
+                    env=dict(cur_env),
+                    home_dir=home_dir,
+                    remotes_override=remotes_override,
+                )
+            resolved_src = src_info["resolved_dir"]
             if allow_edit and not baseline_dir.is_dir():
                 return _blocked(
                     "missing_baseline",
@@ -1683,7 +1728,7 @@ def run_gemini_app_task(
     try:
         if not use_existing_followup:
             snap = build_sanitized_snapshot(
-                Path(project_dir),  # type: ignore[arg-type]
+                Path(resolved_src),
                 tid,
                 mounts_root=m_root,
                 manifests_root=o_root,
@@ -1695,7 +1740,6 @@ def run_gemini_app_task(
             manifest_path = Path(snap["manifest_path"])
             created_snap = True
             created_manifest = True
-            resolved_src = str(Path(project_dir).expanduser().resolve())  # type: ignore[arg-type]
             if allow_edit:
                 created_baseline = True
                 _copy_baseline_tree(snap_dir, baseline_dir)
@@ -1759,7 +1803,7 @@ def run_gemini_app_task(
     fg_after = _get_foreground_app(platform_name=plat) if runner is None else {"name": "", "pid": None}
 
     elapsed = round(time.time() - started_ts, 2)
-    meta = _find_task_state_metadata(s_dir, snap_dir, before_state_files)
+    meta = _find_task_state_metadata(s_dir, snap_dir, before_state_files, since=started_ts, conv_id=conv_id)
     retry_info = _extract_retry_telemetry(meta)
     if app_closed_mid_run:
         res_closed: Dict[str, Any] = {

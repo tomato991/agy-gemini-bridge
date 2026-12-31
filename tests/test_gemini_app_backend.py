@@ -1540,6 +1540,7 @@ class TestGeminiAppBackend(unittest.TestCase):
             self.assertEqual(pre_ping, {"jsonrpc": "2.0", "id": 10, "result": {}})
             self.assertIsNone(srv.handle_line(b'{"jsonrpc":"2.0","method":"ping"}'))
             srv.handle_line(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+            srv.handle_line(b'{"jsonrpc":"2.0","method":"notifications/initialized"}')
             post_ping = srv.handle_line(b'{"jsonrpc":"2.0","id":11,"method":"ping"}')
             self.assertEqual(post_ping, {"jsonrpc": "2.0", "id": 11, "result": {}})
 
@@ -1553,21 +1554,33 @@ class TestGeminiAppBackend(unittest.TestCase):
             self.assertEqual(r_sym["error"]["code"], -32000)
             self.assertEqual(r_sym["error"]["message"], "registry_unavailable")
 
-            # Oversized stdin line emits valid JSON-RPC error frame and exits 2.
+            # Oversized stdin line with newline drains and keeps serving; unterminated flood exits 2.
             oversized = b'{"jsonrpc":"2.0","id":1,"method":"ping","pad":"' + (b"x" * (mod.MAX_LINE_BYTES + 100)) + b'"}\n'
             proc = subprocess.run(
                 [sys.executable, "-I", "-B", str(mcp_path)],
-                input=oversized,
+                input=oversized + b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n',
                 capture_output=True,
                 timeout=5.0,
                 check=False,
             )
-            self.assertEqual(proc.returncode, 2)
-            frame = json.loads(proc.stdout.decode("utf-8").strip())
-            self.assertEqual(frame["jsonrpc"], "2.0")
+            self.assertEqual(proc.returncode, 0)
+            frames = [json.loads(ln) for ln in proc.stdout.decode("utf-8").splitlines()]
+            self.assertEqual(len(frames), 2)
+            self.assertIsNone(frames[0]["id"])
+            self.assertEqual(frames[0]["error"], {"code": -32600, "message": "line_too_large"})
+            self.assertEqual(frames[1], {"jsonrpc": "2.0", "id": 2, "result": {}})
+
+            proc_flood = subprocess.run(
+                [sys.executable, "-I", "-B", str(mcp_path)],
+                input=b"x" * (mod.MAX_DRAIN_BYTES + 4096),
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(proc_flood.returncode, 2)
+            frame = json.loads(proc_flood.stdout.decode("utf-8").strip())
             self.assertIsNone(frame["id"])
-            self.assertEqual(frame["error"]["code"], -32600)
-            self.assertEqual(frame["error"]["message"], "line_too_large")
+            self.assertEqual(frame["error"], {"code": -32600, "message": "line_too_large"})
 
             # mcp registration-guide CLI payload check.
             buf = io.StringIO()
@@ -1592,6 +1605,8 @@ class TestGeminiAppBackend(unittest.TestCase):
                 "conversations": {
                     "c_ok_done": {"status": "idle", "reserved_until": 0, "mount_dir": m_real, "last_done": True, "last_outcome": "done"},
                     "c_bad_flag": {"status": "idle", "reserved_until": 0, "mount_dir": m_real, "last_done": False, "last_outcome": "done"},
+                    "c_int_zero": {"status": "idle", "reserved_until": 0, "mount_dir": m_real, "last_done": 0, "last_outcome": "done"},
+                    "c_str_false": {"status": "idle", "reserved_until": 0, "mount_dir": m_real, "last_done": "false", "last_outcome": "done"},
                     "c_timeout": {"status": "idle", "reserved_until": 0, "mount_dir": m_real, "last_done": True, "last_outcome": "timeout"},
                     "c_needs_attn": {"status": "idle", "reserved_until": 0, "mount_dir": m_real, "last_done": None, "last_outcome": "needs_attention"},
                     "c_unfinished_task": {"status": "idle", "reserved_until": 0, "mount_dir": m_real},
@@ -1703,6 +1718,7 @@ class TestGeminiAppBackend(unittest.TestCase):
             os.chmod(str(good), 0o600)
             srv = mod.ReadOnlyMCPServer(receipts_dir=rec_dir)
             srv.handle_line(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+            srv.handle_line(b'{"jsonrpc":"2.0","method":"notifications/initialized"}')
 
             ok_resp = srv.handle_line(
                 json.dumps(
@@ -1949,6 +1965,332 @@ class TestGeminiAppBackend(unittest.TestCase):
             self.assertEqual(ag_res["code"], "airgap_blocked")
             self.assertFalse(gab.toggle_gemini_app_mini_chat()["ok"])
             self.assertFalse(gab.open_gemini_app_settings()["ok"])
+
+    def _ready_mcp(self, mod, **kwargs):
+        srv = mod.ReadOnlyMCPServer(**kwargs)
+        init = srv.handle_line(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}')
+        srv.handle_line(b'{"jsonrpc":"2.0","method":"notifications/initialized"}')
+        return srv, init
+
+    def test_k2_system_root_canonical_and_git_remote_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            real_etc = Path(os.path.realpath("/etc"))
+            with self.assertRaises(gab.GeminiAppPolicyError) as c_etc:
+                gab.validate_project_dir(real_etc, env={}, home_dir=home)
+            self.assertEqual(c_etc.exception.code, "denied_root")
+            with self.assertRaises(gab.GeminiAppPolicyError):
+                gab.validate_project_dir(Path("/etc"), env={}, home_dir=home)
+
+            plain = base / "plain"
+            plain.mkdir()
+            repo = base / "repo"
+            (repo / ".git").mkdir(parents=True)
+            for boom in (subprocess.TimeoutExpired(["git"], 5), OSError("git spawn failed")):
+                with mock.patch.object(gab.subprocess, "run", side_effect=boom):
+                    self.assertEqual(gab._git_remotes(plain), [])
+                    with self.assertRaises(gab.GeminiAppPolicyError) as c_git:
+                        gab.validate_project_dir(repo, env={}, home_dir=home)
+                    self.assertEqual(c_git.exception.code, "git_remote_check_failed")
+
+    def test_k2_diff_dir_symlink_nested_task_dir_and_exact_lf_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            snap = base / "snap"
+            b_dir = base / "baseline"
+            e_dir = base / "edited"
+            (snap / "sub" / ".gemini-task").mkdir(parents=True)
+            (snap / ".gemini-task" / "run1").mkdir(parents=True)
+            (snap / "sub" / ".gemini-task" / "keep.txt").write_bytes(b"one\rtwo\x0cend")
+            (snap / ".gemini-task" / "run1" / "brief.md").write_text("root handoff\n", encoding="utf-8")
+            gab._copy_baseline_tree(snap, b_dir)
+            self.assertFalse((b_dir / ".gemini-task").exists())
+            self.assertTrue((b_dir / "sub" / ".gemini-task" / "keep.txt").is_file())
+
+            (e_dir / "sub" / ".gemini-task").mkdir(parents=True)
+            (e_dir / ".gemini-task").mkdir()
+            (e_dir / "sub" / ".gemini-task" / "keep.txt").write_bytes(b"one\rtwo\x0cEND")
+            (e_dir / ".gemini-task" / "brief.md").write_text("edited handoff\n", encoding="utf-8")
+            outside_target = base / "outside_target"
+            outside_target.mkdir()
+            (e_dir / "dir_link").symlink_to(outside_target, target_is_directory=True)
+
+            patch = gab._compute_unified_diff(b_dir, e_dir)
+            self.assertIn("sub/.gemini-task/keep.txt", patch)
+            self.assertNotIn(".gemini-task/brief.md", patch)
+            self.assertIn("Symlink modified/created at b/dir_link", patch)
+            self.assertEqual(patch.count("\\ No newline at end of file"), 2)
+            self.assertNotIn("\ufffd", patch)
+
+            b_sql = base / "b_sql"
+            e_sql = base / "e_sql"
+            b_sql.mkdir()
+            e_sql.mkdir()
+            (b_sql / "q.sql").write_bytes(b"-- end")
+            (e_sql / "q.sql").write_bytes(b"-- end\n")
+            sql_patch = gab._compute_unified_diff(b_sql, e_sql)
+            self.assertIn("--- end\n\\ No newline at end of file\n", sql_patch)
+
+            (b_sql / "q.sql").write_bytes(b"\xff\xfe\x80")
+            (e_sql / "q.sql").write_bytes(b"\xff\xfe\x81")
+            bin_patch = gab._compute_unified_diff(b_sql, e_sql)
+            self.assertIn("Binary files a/q.sql and b/q.sql differ", bin_patch)
+            self.assertNotIn("\ufffd", bin_patch)
+
+    def test_k2_followup_snap_symlink_and_edit_preconditions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_app = base / "Gemini.app" / "Contents"
+            fake_app.mkdir(parents=True)
+            (fake_app / "Info.plist").write_bytes(
+                b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                b'<key>CFBundleShortVersionString</key><string>1.153.4</string></dict></plist>'
+            )
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("clean\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+
+            m_root = base / "m"
+            o_root = base / "o"
+            s_dir = base / "s"
+            m_root.mkdir()
+            o_root.mkdir()
+            outside = base / "outside_snap"
+            outside.mkdir()
+            (m_root / "fu-sym").symlink_to(outside, target_is_directory=True)
+            (o_root / "fu-sym.json").write_text(
+                json.dumps({"task_id": "fu-sym", "source_dir": str(proj), "files": {}}), encoding="utf-8"
+            )
+            calls = []
+
+            def _runner(cmd, **kw):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+            r_sym = gab.run_gemini_app_task(
+                None, "follow up", task_id="fu-sym", conv_id="c_1", platform_name="darwin", env={},
+                home_dir=base / "h", app_path=base / "Gemini.app", mounts_root=m_root,
+                manifests_root=o_root, state_dir=s_dir, helper_bin=base / "hbin",
+                is_running_fn=lambda: True, runner=_runner,
+            )
+            self.assertFalse(r_sym["ok"])
+            self.assertEqual(r_sym["code"], "unsafe_snapshot")
+            self.assertEqual(calls, [])
+
+            tid = "fu-edit"
+            gab.build_sanitized_snapshot(proj, tid, mounts_root=m_root, manifests_root=o_root, env={}, home_dir=base / "h")
+            snap_dir = m_root / tid
+            gab._copy_baseline_tree(snap_dir, s_dir / "baselines" / tid)
+            (proj / "a.txt").write_text("dirty uncommitted\n", encoding="utf-8")
+            r_edit = gab.run_gemini_app_task(
+                proj, "edit", task_id=tid, conv_id="c_edit", allow_edit=True, platform_name="darwin", env={},
+                home_dir=base / "h", app_path=base / "Gemini.app", mounts_root=m_root,
+                manifests_root=o_root, state_dir=s_dir, helper_bin=base / "hbin",
+                is_running_fn=lambda: True, runner=_runner,
+            )
+            self.assertFalse(r_edit["ok"])
+            self.assertEqual(r_edit["code"], "dirty_worktree")
+            self.assertEqual(calls, [])
+
+    def test_k2_task_state_in_place_mtime_and_conv_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            s_dir = base / "state"
+            t_dir = s_dir / "tasks"
+            t_dir.mkdir(parents=True)
+            snap = base / "mounts" / "tid1"
+            snap.mkdir(parents=True)
+            fp = t_dir / "t1.json"
+            payload = {"dir": str(snap.resolve()), "conv_id": "c1", "continue_count": 2}
+            fp.write_text(json.dumps(payload), encoding="utf-8")
+            os.utime(str(fp), (1000.0, 1000.0))
+            self.assertEqual(gab._find_task_state_metadata(s_dir, snap, {"t1.json"}, since=2000.0, conv_id="c1"), {})
+            now = time.time()
+            os.utime(str(fp), (now, now))
+            got = gab._find_task_state_metadata(s_dir, snap, {"t1.json"}, since=now - 5.0, conv_id="c1")
+            self.assertEqual(got["continue_count"], 2)
+            self.assertEqual(gab._find_task_state_metadata(s_dir, snap, {"t1.json"}, since=now - 5.0, conv_id="other"), {})
+
+    def test_mcp_recursion_registry_shape_and_query_oracle_closed(self) -> None:
+        mod = self._load_mcp_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            reg_path = base / "caps.json"
+            reg_path.write_text(
+                json.dumps(
+                    {
+                        "capabilities": [
+                            {
+                                "id": "visible_cap",
+                                "layer": 1,
+                                "kind": "ax_chat",
+                                "risk": "LOW",
+                                "status": "SCHEMA_ONLY",
+                                "owner": "publicteam",
+                                "target": "HiddenTargetXYZ",
+                                "description": "HiddenDescXYZ",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(str(reg_path), 0o600)
+            srv, _ = self._ready_mcp(mod, registry_path=reg_path, receipts_dir=base / "rec")
+
+            rec = srv.handle_line(b"[" * 40000)
+            self.assertEqual(rec["error"]["code"], -32700)
+            ping = srv.handle_line(b'{"jsonrpc":"2.0","id":5,"method":"ping"}')
+            self.assertEqual(ping["result"], {})
+
+            def _query(q):
+                raw = json.dumps(
+                    {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "get_capabilities", "arguments": {"query": q}}}
+                ).encode("utf-8")
+                resp = srv.handle_line(raw)
+                return json.loads(resp["result"]["content"][0]["text"])
+
+            self.assertEqual(_query("HiddenTargetXYZ")["count"], 0)
+            self.assertEqual(_query("HiddenDescXYZ")["count"], 0)
+            self.assertEqual(_query("visible_cap")["count"], 1)
+            self.assertEqual(_query("publicteam")["count"], 1)
+
+            canary = "CANARY_LAYER_778899"
+            bad_regs = (
+                [],
+                {"capabilities": {}},
+                {"capabilities": ["not_dict"]},
+                {"capabilities": [{"id": "x", "layer": canary}]},
+                {"capabilities": [{"id": "x", "layer": True}]},
+            )
+            for bad in bad_regs:
+                reg_path.write_text(json.dumps(bad), encoding="utf-8")
+                os.chmod(str(reg_path), 0o600)
+                resp = srv.handle_line(
+                    b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_capabilities","arguments":{}}}'
+                )
+                self.assertEqual(resp["error"]["code"], -32000)
+                self.assertEqual(resp["error"]["message"], "registry_unavailable")
+                self.assertNotIn(canary, json.dumps(resp))
+
+    def test_mcp_protocol_ids_init_order_unknown_tool_and_blank_lines(self) -> None:
+        mod = self._load_mcp_module()
+        srv = mod.ReadOnlyMCPServer()
+
+        for bad_id in ("true", "null", "[]", "1.5", "{}"):
+            raw = ('{"jsonrpc":"2.0","id":' + bad_id + ',"method":"ping"}').encode("utf-8")
+            resp = srv.handle_line(raw)
+            self.assertEqual(resp["error"]["code"], -32600, bad_id)
+            self.assertIsNone(resp["id"])
+        self.assertIsNone(srv.handle_line(b"   \n\t"))
+        self.assertIsNone(srv.handle_line(b'{"jsonrpc":"2.0","method":"initialize","params":{}}'))
+        self.assertEqual(srv.handle_line(b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}')["error"]["code"], -32002)
+
+        init1 = srv.handle_line(b'{"jsonrpc":"2.0","id":"init-1","method":"initialize","params":{"protocolVersion":"2024-11-05"}}')
+        self.assertEqual(init1["result"]["protocolVersion"], "2024-11-05")
+        self.assertEqual(srv.handle_line(b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}')["error"]["code"], -32002)
+        self.assertEqual(
+            srv.handle_line(b'{"jsonrpc":"2.0","id":3,"method":"notifications/initialized"}')["error"]["code"], -32600
+        )
+        self.assertIsNone(srv.handle_line(b'{"jsonrpc":"2.0","method":"notifications/initialized"}'))
+        dup = srv.handle_line(b'{"jsonrpc":"2.0","id":4,"method":"initialize","params":{}}')
+        self.assertEqual(dup["error"]["code"], -32600)
+        unknown_tool = srv.handle_line(
+            b'{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nope","arguments":{}}}'
+        )
+        self.assertEqual(unknown_tool["error"]["code"], -32602)
+        init_fresh = mod.ReadOnlyMCPServer().handle_line(
+            b'{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}'
+        )
+        self.assertEqual(init_fresh["result"]["protocolVersion"], mod.PROTOCOL_VERSION)
+
+        blank_proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(REPO_ROOT / "integrations" / "gemini_app_ext" / "gemini_readonly_mcp.py")],
+            input=b"\n  \t\n" + b"[" * 40000 + b"\n" + b'{"jsonrpc":"2.0","id":7,"method":"ping"}\n',
+            capture_output=True,
+            timeout=5.0,
+            check=False,
+        )
+        self.assertEqual(blank_proc.returncode, 0)
+        self.assertEqual(blank_proc.stderr, b"")
+        frames = [json.loads(ln) for ln in blank_proc.stdout.decode("utf-8").splitlines()]
+        self.assertEqual([f.get("error", {}).get("code") for f in frames], [-32700, None])
+        self.assertEqual(frames[1]["result"], {})
+
+    def test_mcp_dir_mode_and_strict_receipt_schema_filtering(self) -> None:
+        mod = self._load_mcp_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = Path(tmp) / "rec"
+            rec_dir.mkdir(mode=0o700)
+            good_sha = "a" * 64
+            receipt_path = rec_dir / "r-strict.json"
+            receipt_path.write_text(
+                json.dumps(
+                    {
+                        "receipt_id": "r-strict",
+                        "status": "LIVE_VERIFIED",
+                        "sha256": good_sha,
+                        "timestamp": "2026-12-31T12:34:56Z",
+                        "value": 1.25,
+                        "count": True,
+                        "metric": "bad\nINJECT_CANARY",
+                        "model_label": "evil; $(id)",
+                        "extra_key": "should_not_leak",
+                    }
+                )
+                .replace('"count": true', '"count": true, "elapsed_sec": 1e999'),
+                encoding="utf-8",
+            )
+            os.chmod(str(receipt_path), 0o600)
+            srv, _ = self._ready_mcp(mod, receipts_dir=rec_dir)
+            ok = srv.handle_line(
+                b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_public_receipt","arguments":{"receipt_id":"r-strict"}}}'
+            )
+            body = json.loads(ok["result"]["content"][0]["text"])
+            self.assertTrue(body["ok"])
+            rec = body["receipt"]
+            self.assertEqual(rec["sha256"], good_sha)
+            self.assertEqual(rec["timestamp"], "2026-12-31T12:34:56Z")
+            self.assertEqual(rec["value"], 1.25)
+            self.assertEqual(rec["status"], "LIVE_VERIFIED")
+            self.assertEqual(rec["receipt_id"], "r-strict")
+            for dropped in ("count", "elapsed_sec", "metric", "model_label", "extra_key"):
+                self.assertNotIn(dropped, rec)
+            self.assertNotIn("INJECT_CANARY", json.dumps(ok))
+
+            mismatch = rec_dir / "r-mismatch.json"
+            mismatch.write_text('{"receipt_id":"other-id","status":"LIVE_VERIFIED"}', encoding="utf-8")
+            os.chmod(str(mismatch), 0o600)
+            r_mm = srv.handle_line(
+                b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_public_receipt","arguments":{"receipt_id":"r-mismatch"}}}'
+            )
+            self.assertTrue(r_mm["result"]["isError"])
+            self.assertIn("receipt_id_mismatch", r_mm["result"]["content"][0]["text"])
+
+            deep = rec_dir / "r-deep.json"
+            deep.write_text('{"metric":' + "[" * 3000 + "]" * 3000 + "}", encoding="utf-8")
+            os.chmod(str(deep), 0o600)
+            r_deep = srv.handle_line(
+                b'{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_public_receipt","arguments":{"receipt_id":"r-deep"}}}'
+            )
+            self.assertTrue(r_deep["result"]["isError"])
+            self.assertIn("receipt_invalid_json", r_deep["result"]["content"][0]["text"])
+
+            os.chmod(str(rec_dir), 0o777)
+            try:
+                with self.assertRaises(ValueError):
+                    mod._safe_open_receipt_bytes("r-strict", rec_dir)
+                r_mode = srv.handle_line(
+                    b'{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_public_receipt","arguments":{"receipt_id":"r-strict"}}}'
+                )
+                self.assertTrue(r_mode["result"]["isError"])
+                self.assertIn("receipt_dir_untrusted", r_mode["result"]["content"][0]["text"])
+            finally:
+                os.chmod(str(rec_dir), 0o700)
 
 
 if __name__ == "__main__":
