@@ -771,6 +771,10 @@ private func matchesFilterTarget(label: String, action: String) -> Bool {
         return normalized == "\u{5168}\u{90e8}" || normalized == "all"
     case "needs-attention":
         return normalized == "\u{9700}\u{8981}\u{6ce8}\u{610f}" || normalized == "needs attention"
+    case "ready":
+        return normalized == "\u{51c6}\u{5907}\u{5c31}\u{7eea}" || normalized == "ready"
+    case "in-progress":
+        return normalized == "\u{8fdb}\u{884c}\u{4e2d}" || normalized == "in progress"
     default:
         return false
     }
@@ -805,7 +809,7 @@ private func findFilterMenuItem(
         }
         return nil
     }
-    if let item = findItemInContainers(inside: button, maxDepth: 16) {
+    if let item = findItemInContainers(inside: button, maxDepth: 8) {
         return item
     }
     if let menu = findOpenFilterMenu(for: app, window: window, button: button),
@@ -916,7 +920,7 @@ private func handleSidebarFilter(action: String) -> Never {
         ])
     }
     let openStatus = safePress(filterButton)
-    guard openStatus == .success else {
+    guard openStatus == .success || openStatus == .cannotComplete else {
         emitJSON([
             "ok": false,
             "filter_label": previousLabel,
@@ -927,7 +931,7 @@ private func handleSidebarFilter(action: String) -> Never {
     }
 
     var menuItem: AXUIElement?
-    let menuDeadline = Date().addingTimeInterval(0.8)
+    let menuDeadline = Date().addingTimeInterval(1.0)
     while Date() < menuDeadline {
         Thread.sleep(forTimeInterval: 0.1)
         let activeWindow = primaryWindow(for: app) ?? window
@@ -947,7 +951,7 @@ private func handleSidebarFilter(action: String) -> Never {
         ], exitCode: 1)
     }
     let pickStatus = safePress(targetItem)
-    guard pickStatus == .success else {
+    guard pickStatus == .success || pickStatus == .cannotComplete else {
         dismissOpenFilterMenu(for: app, window: window, button: filterButton, item: targetItem)
         emitJSON([
             "ok": false,
@@ -1709,7 +1713,8 @@ private func run() {
         handleSidebarList()
     case "sidebar-filter":
         let action = rest.first ?? "status"
-        guard action == "status" || action == "all" || action == "needs-attention" else {
+        guard action == "status" || action == "all" || action == "needs-attention"
+                || action == "ready" || action == "in-progress" else {
             emitJSON(["ok": false, "error": "invalid_filter_action"], exitCode: 1)
         }
         guard rest.count <= 1 else {
