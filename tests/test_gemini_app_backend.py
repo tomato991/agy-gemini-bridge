@@ -1765,12 +1765,21 @@ class TestGeminiAppBackend(unittest.TestCase):
             script_copy = root / "gemini_app_backend.py"
             script_copy.write_bytes((REPO_ROOT / "gemini_app_backend.py").read_bytes())
             srv_link = ext_dir / "gemini_readonly_mcp.py"
-            if mode == "regular":
+            if mode == "regular" or mode == "cap_0664" or mode == "cap_missing":
                 srv_link.write_text("# server\n", encoding="utf-8")
+                os.chmod(str(srv_link), 0o644)
             elif mode == "symlink":
                 target = ext_dir / "real_server.py"
                 target.write_text("# target\n", encoding="utf-8")
                 srv_link.symlink_to(target)
+            if mode == "cap_0664":
+                cap_path = ext_dir / "capabilities.json"
+                cap_path.write_text('{"capabilities": []}\n', encoding="utf-8")
+                os.chmod(str(cap_path), 0o664)
+            elif mode != "cap_missing":
+                cap_path = ext_dir / "capabilities.json"
+                cap_path.write_text('{"capabilities": []}\n', encoding="utf-8")
+                os.chmod(str(cap_path), 0o644)
             proc = subprocess.run(
                 [sys.executable, str(script_copy), "mcp", "registration-guide"],
                 capture_output=True,
@@ -1797,6 +1806,19 @@ class TestGeminiAppBackend(unittest.TestCase):
             self.assertEqual(rc_ok, 0)
             self.assertTrue(p_ok["ok"])
             self.assertTrue(p_ok["arguments"][-1].endswith("gemini_readonly_mcp.py"))
+
+            rc_664, p_664 = run_guide("cap_0664", "cap_0664")
+            self.assertEqual(rc_664, 2)
+            self.assertFalse(p_664["ok"])
+            self.assertEqual(p_664["status"], "BLOCKED")
+            self.assertEqual(p_664["code"], "registry_mode_rejected")
+            self.assertIn("chmod go-w", p_664["error"])
+            self.assertNotIn("arguments", p_664)
+
+            rc_missing_reg, p_missing_reg = run_guide("cap_missing", "cap_missing")
+            self.assertEqual(rc_missing_reg, 2)
+            self.assertEqual(p_missing_reg["status"], "BLOCKED")
+            self.assertEqual(p_missing_reg["code"], "registry_mode_rejected")
 
     def test_pool_slots_fail_closed_on_corrupt_and_concurrent_writes(self) -> None:
         import threading
@@ -2115,7 +2137,128 @@ class TestGeminiAppBackend(unittest.TestCase):
             os.utime(str(fp), (now, now))
             got = gab._find_task_state_metadata(s_dir, snap, {"t1.json"}, since=now - 5.0, conv_id="c1")
             self.assertEqual(got["continue_count"], 2)
-            self.assertEqual(gab._find_task_state_metadata(s_dir, snap, {"t1.json"}, since=now - 5.0, conv_id="other"), {})
+            fallback = gab._find_task_state_metadata(s_dir, snap, {"t1.json"}, since=now - 5.0, conv_id="other")
+            self.assertEqual(fallback.get("conv_id"), "c1")
+
+    def test_find_task_state_metadata_redispatch_and_whitespace_conv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            s_dir = base / "state"
+            t_dir = s_dir / "tasks"
+            t_dir.mkdir(parents=True)
+            snap = base / "mounts" / "tid-redispatch"
+            snap.mkdir(parents=True)
+            now = time.time()
+
+            old_fp = t_dir / "t1.json"
+            old_fp.write_text(
+                json.dumps({"dir": str(snap.resolve()), "conv_id": "orig-conv", "continue_count": 0}),
+                encoding="utf-8",
+            )
+            os.utime(str(old_fp), (now - 100.0, now - 100.0))
+
+            # Upstream redispatched into a new conversation ID, retry counters must survive.
+            new_fp = t_dir / "t2.json"
+            new_fp.write_text(
+                json.dumps({
+                    "dir": str(snap.resolve()),
+                    "conv_id": "  redispatched-conv  ",
+                    "continue_count": 3,
+                    "redispatch_count": 1,
+                    "quality_followups": 1,
+                }),
+                encoding="utf-8",
+            )
+            os.utime(str(new_fp), (now, now))
+            since = now - 5.0
+            got = gab._find_task_state_metadata(
+                s_dir, snap, {"t1.json"}, since=since, conv_id="  orig-conv  "
+            )
+            self.assertEqual(got.get("conv_id"), "  redispatched-conv  ")
+            retry = gab._extract_retry_telemetry(got)
+            self.assertEqual(retry["continue_count"], 3)
+            self.assertEqual(retry["redispatch_count"], 1)
+            self.assertTrue(retry["auto_retried"])
+
+            # Normalized conv_id.strip() matches exact record when multiple candidates exist.
+            exact_fp = t_dir / "t3.json"
+            exact_fp.write_text(
+                json.dumps({"dir": str(snap.resolve()), "conv_id": " redispatched-conv\n", "continue_count": 4}),
+                encoding="utf-8",
+            )
+            os.utime(str(exact_fp), (now - 1.0, now - 1.0))
+            preferred = gab._find_task_state_metadata(
+                s_dir, snap, set(), since=since, conv_id="redispatched-conv"
+            )
+            # Both t2 and t3 normalize to redispatched-conv, newest wins among exact matches.
+            self.assertIn(preferred.get("continue_count"), (3, 4))
+            other_fp = t_dir / "t4.json"
+            other_fp.write_text(
+                json.dumps({"dir": str(snap.resolve()), "conv_id": "unrelated", "continue_count": 9}),
+                encoding="utf-8",
+            )
+            os.utime(str(other_fp), (now + 10.0, now + 10.0))
+            chosen = gab._find_task_state_metadata(
+                s_dir, snap, set(), since=since, conv_id="\tredispatched-conv  "
+            )
+            self.assertEqual(str(chosen.get("conv_id")).strip(), "redispatched-conv")
+
+    def test_compute_unified_diff_empty_then_binary_standalone_header(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            b_dir = base / "baseline"
+            e_dir = base / "edited"
+            b_dir.mkdir()
+            e_dir.mkdir()
+
+            (b_dir / "a.txt").write_bytes(b"")
+            (e_dir / "a.txt").write_bytes(b"")
+            (b_dir / "b_empty.txt").write_bytes(b"")
+            (e_dir / "b_new_empty.txt").write_bytes(b"")
+            (b_dir / "z.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00old")
+            (e_dir / "z.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00new")
+
+            patch = gab._compute_unified_diff(b_dir, e_dir)
+            self.assertIn("diff --git a/z.png b/z.png\nBinary files a/z.png and b/z.png differ\n", patch)
+            bin_idx = patch.index("Binary files a/z.png and b/z.png differ")
+            self.assertTrue(patch[:bin_idx].endswith("diff --git a/z.png b/z.png\n"))
+
+            # Exclude binary hunk cleanly and verify empty create/delete apply cleanly.
+            text_lines = [
+                ln for ln in patch.splitlines(keepends=True)
+                if not ln.startswith("diff --git a/z.png ")
+                and not ln.startswith("Binary files a/z.png ")
+            ]
+            repo = base / "apply_repo"
+            _init_git_repo(repo)
+            (repo / "a.txt").write_bytes(b"")
+            (repo / "b_empty.txt").write_bytes(b"")
+            (repo / "z.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00old")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, capture_output=True)
+
+            patch_file = base / "text_only.patch"
+            patch_file.write_text("".join(text_lines), encoding="utf-8")
+            chk = subprocess.run(
+                ["git", "-C", str(repo), "apply", "--check", str(patch_file)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stderr + "\nPATCH:\n" + "".join(text_lines))
+            # Full patch including binary header must pass git apply --check on clean baseline.
+            full_patch_file = base / "full.patch"
+            full_patch_file.write_text(patch, encoding="utf-8")
+            full_chk = subprocess.run(
+                ["git", "-C", str(repo), "apply", "--check", str(full_patch_file)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(full_chk.returncode, 0, full_chk.stderr)
+            app = subprocess.run(
+                ["git", "-C", str(repo), "apply", str(patch_file)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(app.returncode, 0, app.stderr)
+            self.assertTrue((repo / "b_new_empty.txt").is_file())
+            self.assertFalse((repo / "b_empty.txt").exists())
 
     def test_sidebar_filter_ready_in_progress_and_invalid_choice(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

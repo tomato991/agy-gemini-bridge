@@ -1223,7 +1223,7 @@ def _compute_unified_diff(baseline_dir: Path, edited_dir: Path) -> str:
         if b_raw is not None and e_raw is not None and b_raw == e_raw:
             continue
         if _diff_is_binary(b_raw) or _diff_is_binary(e_raw):
-            chunks.append("Binary files a/{0} and b/{0} differ\n".format(rel))
+            chunks.append("diff --git a/{0} b/{0}\nBinary files a/{0} and b/{0} differ\n".format(rel))
             continue
         if b_raw is None and e_raw is not None:
             header = "diff --git a/{0} b/{0}\nnew file mode 100644\n".format(rel)
@@ -1276,7 +1276,8 @@ def _find_task_state_metadata(
     if not tasks_dir.is_dir():
         return {}
     snap_resolved = str(Path(snap_dir).resolve())
-    candidates: List[Tuple[float, Dict[str, Any]]] = []
+    target_conv = str(conv_id).strip() if conv_id is not None else ""
+    candidates: List[Tuple[int, float, Dict[str, Any]]] = []
     for fp in tasks_dir.glob("*.json"):
         try:
             st = fp.stat()
@@ -1289,13 +1290,13 @@ def _find_task_state_metadata(
             continue
         if not (isinstance(data, dict) and str(data.get("dir") or "") == snap_resolved):
             continue
-        if conv_id is not None and str(data.get("conv_id") or "") != str(conv_id):
-            continue
-        candidates.append((st.st_mtime, data))
+        rec_conv = str(data.get("conv_id") or "").strip()
+        exact_conv = 1 if (target_conv and rec_conv == target_conv) else 0
+        candidates.append((exact_conv, st.st_mtime, data))
     if not candidates:
         return {}
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    return candidates[0][1]
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
 
 
 def _extract_retry_telemetry(meta: Dict[str, Any]) -> Dict[str, Any]:
@@ -2875,6 +2876,33 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
                         "status": "BLOCKED",
                         "code": "mcp_server_missing",
                         "error": "gemini_readonly_mcp.py missing or not a regular non-symlink file",
+                    },
+                    2,
+                )
+            reg_path = srv_path.parent / "capabilities.json"
+            try:
+                rst = os.lstat(str(reg_path))
+            except OSError:
+                rst = None
+            reg_bad = (
+                rst is None
+                or stat.S_ISLNK(rst.st_mode)
+                or not stat.S_ISREG(rst.st_mode)
+                or rst.st_uid not in (0, os.getuid())
+            )
+            if reg_bad or (rst is not None and (rst.st_mode & 0o022) != 0):
+                return _emit(
+                    {
+                        "ok": False,
+                        "status": "BLOCKED",
+                        "code": "registry_mode_rejected",
+                        "error": (
+                            "capabilities.json missing, symlink, non-regular, wrong owner, or group/world-writable at "
+                            + str(reg_path)
+                            + " - run `chmod go-w "
+                            + str(reg_path)
+                            + "` or install the wheel copy before registering MCP"
+                        ),
                     },
                     2,
                 )

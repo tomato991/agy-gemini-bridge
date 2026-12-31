@@ -576,13 +576,18 @@ private func handleModeStatus() -> Never {
     ])
 }
 
-private func requireLiveWindow() -> (NSRunningApplication, AXUIElement) {
+private func requireRunningApp() -> NSRunningApplication {
     guard AXIsProcessTrusted() else {
         emitJSON(["ok": false, "error": "ax_not_trusted"], exitCode: 1)
     }
     guard let app = findGeminiApp() else {
         emitJSON(["ok": false, "error": "gemini_not_running"], exitCode: 1)
     }
+    return app
+}
+
+private func requireLiveWindow() -> (NSRunningApplication, AXUIElement) {
+    let app = requireRunningApp()
     guard let window = primaryWindow(for: app) else {
         emitJSON(["ok": false, "error": "gemini_window_not_found"], exitCode: 1)
     }
@@ -1594,7 +1599,9 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
     }
 
     let frontAfter = frontmostAppInfo()
-    restoreRegularModeIfEnteredTemp()
+    if generationFinished && !lastExtracted.isEmpty {
+        restoreRegularModeIfEnteredTemp()
+    }
     let focusChanged = frontBefore.pid > 0 && frontAfter.pid > 0 && frontAfter.pid != frontBefore.pid
     if focusChanged {
         chatResponse(ok: false, status: "focus_changed", observedMode: observedMode, modelLabel: modelLabel, text: lastExtracted, tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontAfter, error: "frontmost_changed_during_chat", exitCode: 1)
@@ -1694,7 +1701,7 @@ private func findSettingsMenuItem(for app: NSRunningApplication) -> AXUIElement?
 }
 
 private func handleSettingsOpen() -> Never {
-    let (app, _) = requireLiveWindow()
+    let app = requireRunningApp()
     guard let item = findSettingsMenuItem(for: app) else {
         emitJSON([
             "ok": false,
