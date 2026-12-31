@@ -1,13 +1,17 @@
 """Mocked unit tests for zero-retry single-dispatch Task Mode driver."""
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -532,6 +536,151 @@ class SingleDispatchTests(unittest.TestCase):
         import ast
 
         ast.parse(raw.decode("utf-8"), filename=str(module_path), feature_version=(3, 8))
+
+    def test_concurrent_dispatch_calls_invoke_helper_once(self):
+        workers = 8
+        barrier = threading.Barrier(workers)
+        call_lock = threading.Lock()
+        dispatch_call_count = 0
+
+        def on_dispatch(_cmd, _kw):
+            nonlocal dispatch_call_count
+            with call_lock:
+                dispatch_call_count += 1
+            time.sleep(0.05)
+            return _completed({"ok": True, "code": 0, "conv_id": "c_concurrent01"})
+
+        runner = _FakeRunner(on_dispatch=on_dispatch)
+
+        def worker():
+            barrier.wait(timeout=10)
+            return sd.dispatch_task(
+                snapshot_dir=self.snap,
+                brief_path=self.brief,
+                state_dir=self.state_dir,
+                helper_bin=self.helper_bin,
+                runner=runner,
+                check_conv_status=False,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(lambda _i: worker(), range(workers)))
+
+        self.assertEqual(dispatch_call_count, 1)
+        self.assertEqual(runner.dispatch_count, 1)
+        for res in results:
+            self.assertNotEqual(res.get("status"), "BLOCKED")
+            self.assertEqual(res.get("dispatch_attempts"), 1)
+        self.assertEqual(self._state_on_disk()["status"], "RUNNING")
+        lock_file = self.state_dir / sd.LOCK_FILENAME
+        self.assertTrue(lock_file.is_file())
+        self.assertEqual(stat.S_IMODE(os.lstat(str(lock_file)).st_mode), 0o600)
+
+    def test_handoff_dir_fileexists_race_rechecks_lstat_and_fails_closed(self):
+        real_mkdir = os.mkdir
+
+        def make_race(setup_kind):
+            def fake_mkdir(path, mode=0o777):
+                if os.path.basename(str(path)) == "racecase1":
+                    p = str(path)
+                    if setup_kind == "symlink":
+                        real_dir = self.base / "real-target"
+                        real_dir.mkdir(exist_ok=True)
+                        os.symlink(str(real_dir), p)
+                    elif setup_kind == "world_writable":
+                        real_mkdir(p, 0o700)
+                        os.chmod(p, 0o777)
+                    elif setup_kind == "group_writable":
+                        real_mkdir(p, 0o700)
+                        os.chmod(p, 0o770)
+                    else:
+                        with open(p, "w", encoding="utf-8") as fh:
+                            fh.write("not a dir")
+                    raise FileExistsError(17, "File exists", p)
+                return real_mkdir(path, mode)
+
+            return fake_mkdir
+
+        for kind in ("symlink", "world_writable", "group_writable", "regular_file"):
+            with self.subTest(kind=kind):
+                snap_dir = self.base / ("race_snap_" + kind)
+                snap_dir.mkdir()
+                sdir = self.state_dir / kind
+                runner = _FakeRunner()
+                with mock.patch("os.mkdir", side_effect=make_race(kind)):
+                    out = sd.dispatch_task(
+                        snapshot_dir=snap_dir,
+                        brief_path=self.brief,
+                        state_dir=sdir,
+                        helper_bin=self.helper_bin,
+                        runner=runner,
+                        task_id="racecase1",
+                    )
+                self.assertEqual(out["status"], "BLOCKED")
+                self.assertEqual(out["code"], "invalid_task_dir")
+                self.assertFalse(out["ok"])
+                self.assertEqual(out["dispatch_attempts"], 0)
+                self.assertEqual(runner.dispatch_count, 0)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits required")
+    def test_handoff_dir_fileexists_race_accepts_safe_dir(self):
+        real_mkdir = os.mkdir
+
+        def fake_mkdir(path, mode=0o777):
+            if os.path.basename(str(path)) == "racecase2":
+                real_mkdir(path, 0o700)
+                os.chmod(path, 0o700)
+                raise FileExistsError(17, "File exists", str(path))
+            return real_mkdir(path, mode)
+
+        with mock.patch("os.mkdir", side_effect=fake_mkdir):
+            tid, task_dir, result_path, err = sd._prepare_handoff_dir(
+                str(self.snap),
+                str(self.brief),
+                "brief text\n",
+                task_id="racecase2",
+            )
+        self.assertIsNone(err)
+        self.assertEqual(tid, "racecase2")
+        self.assertTrue(Path(task_dir, "brief.md").is_file())
+        self.assertEqual(Path(result_path).name, "result.md")
+
+    def test_public_result_cancelled_shape(self):
+        direct = sd._public_result({"status": "CANCELLED", "dispatch_attempts": 1})
+        self.assertEqual(direct["status"], "CANCELLED")
+        self.assertFalse(direct["ok"])
+        self.assertEqual(direct["code"], "cancelled")
+        self.assertEqual(direct["dispatch_attempts"], 1)
+        self.assertFalse(direct["auto_retried"])
+
+        self.state_dir.mkdir(mode=0o700)
+        state_file = self.state_dir / sd.STATE_FILENAME
+        state_file.write_text(
+            json.dumps(
+                {
+                    "status": "CANCELLED",
+                    "snapshot_dir": str(self.snap),
+                    "state_dir": str(self.state_dir),
+                    "task_id": "cancelled-task",
+                    "dispatch_attempts": 1,
+                    "history": ["PREPARED", "SENT", "CANCELLED"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(str(state_file), 0o600)
+        runner = _FakeRunner()
+        observed = sd.observe_task(
+            state_dir=self.state_dir,
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        self.assertEqual(observed["status"], "CANCELLED")
+        self.assertFalse(observed["ok"])
+        self.assertEqual(observed["code"], "cancelled")
+        self.assertEqual(observed["dispatch_attempts"], 1)
+        self.assertFalse(observed["auto_retried"])
+        self.assertEqual(runner.calls, [])
 
     @staticmethod
     def _read_json_at(directory):

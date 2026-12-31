@@ -8,7 +8,9 @@ strictly read-only observation of ``.gemini-task/<ts>/result.md``.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
+import fcntl
 import json
 import math
 import os
@@ -25,6 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 MAX_BRIEF_BYTES = 1024 * 1024
 MAX_RESULT_BYTES = 2 * 1024 * 1024
 STATE_FILENAME = "state.json"
+LOCK_FILENAME = "dispatch.lock"
 STATE_DIR_MODE = 0o700
 STATE_FILE_MODE = 0o600
 DEFAULT_DISPATCH_TIMEOUT_SEC = 150.0
@@ -277,6 +280,30 @@ def load_state(state_dir: Any = None, state_path: Any = None) -> Optional[Dict[s
     if err is not None or data is None:
         return None
     return data
+
+
+@contextlib.contextmanager
+def _exclusive_state_lock(state_dir: str):
+    """Hold an exclusive flock on a 0600 lockfile inside state_dir."""
+    lock_path = os.path.join(state_dir, LOCK_FILENAME)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, STATE_FILE_MODE)
+    try:
+        os.fchmod(fd, STATE_FILE_MODE)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise OSError("dispatch lockfile is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _persist_state(state: Dict[str, Any], path: Path) -> Dict[str, Any]:
@@ -577,7 +604,20 @@ def _prepare_handoff_dir(
         try:
             os.mkdir(task_dir, 0o700)
         except FileExistsError:
-            pass
+            try:
+                st_td = os.lstat(task_dir)
+            except OSError as exc:
+                return "", "", "", {"code": "invalid_task_dir", "error": str(exc)}
+            if (
+                stat.S_ISLNK(st_td.st_mode)
+                or not stat.S_ISDIR(st_td.st_mode)
+                or (hasattr(os, "getuid") and st_td.st_uid != os.getuid())
+                or (st_td.st_mode & 0o022) != 0
+            ):
+                return "", "", "", {
+                    "code": "invalid_task_dir",
+                    "error": "unsafe pre-existing task handoff directory",
+                }
         except OSError as exc:
             return "", "", "", {"code": "invalid_task_dir", "error": str(exc)}
 
@@ -703,6 +743,9 @@ def _public_result(state: Dict[str, Any], **extra: Any) -> Dict[str, Any]:
     elif st == "FAILED":
         out["ok"] = False
         out.setdefault("code", "failed")
+    elif st == "CANCELLED":
+        out["ok"] = False
+        out.setdefault("code", "cancelled")
     out["dispatch_attempts"] = int(out.get("dispatch_attempts") or 0)
     out["auto_retried"] = False
     out.update(extra)
@@ -816,7 +859,55 @@ def dispatch_task(
         }
 
     target = _locate_state_path(state_dir=s_dir, state_path=state_path) or (Path(s_dir) / STATE_FILENAME)
-    existing = load_state(state_dir=s_dir, state_path=target)
+    prep_err: Optional[Dict[str, Any]] = None
+    tid = ""
+    task_dir = ""
+    result_path = ""
+    try:
+        with _exclusive_state_lock(s_dir):
+            existing = load_state(state_dir=s_dir, state_path=target)
+            if existing is None:
+                tid, task_dir, result_path, prep_err = _prepare_handoff_dir(
+                    snap, brief_abs, brief_text, task_id
+                )
+                if prep_err is None and tid:
+                    created_ts = _now()
+                    state = {
+                        "version": 1,
+                        "status": "PREPARED",
+                        "code": "prepared",
+                        "ok": False,
+                        "task_id": tid,
+                        "snapshot_dir": snap,
+                        "state_dir": s_dir,
+                        "brief_path": brief_abs,
+                        "brief_copy": os.path.join(task_dir, "brief.md"),
+                        "task_dir": task_dir,
+                        "handoff_dir": task_dir,
+                        "result_path": result_path,
+                        "conv_id": "",
+                        "mount_dir": str(mount_dir or snap),
+                        "model": str(model or ""),
+                        "dispatch_attempts": 0,
+                        "continuation_count": 0,
+                        "quality_followups": 0,
+                        "redispatch_count": 0,
+                        "created_at": round(created_ts, 4),
+                        "history": [],
+                    }
+                    _persist_state(state, target)
+                    state["dispatch_attempts"] = 1
+                    _persist_state(state, target)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "status": "BLOCKED",
+            "code": "state_lock_failed",
+            "error": str(exc),
+            "dispatch_attempts": 0,
+            "auto_retried": False,
+        }
+
     if existing is not None:
         existing.setdefault("snapshot_dir", snap)
         existing.setdefault("state_dir", s_dir)
@@ -828,39 +919,10 @@ def dispatch_task(
             check_conv_status=check_conv_status,
         )
 
-    tid, task_dir, result_path, prep_err = _prepare_handoff_dir(snap, brief_abs, brief_text, task_id)
     if prep_err is not None or not tid:
         err_out = dict(prep_err or {"code": "invalid_task_dir"})
         err_out.update({"ok": False, "status": "BLOCKED", "dispatch_attempts": 0, "auto_retried": False})
         return err_out
-
-    created_ts = _now()
-    state: Dict[str, Any] = {
-        "version": 1,
-        "status": "PREPARED",
-        "code": "prepared",
-        "ok": False,
-        "task_id": tid,
-        "snapshot_dir": snap,
-        "state_dir": s_dir,
-        "brief_path": brief_abs,
-        "brief_copy": os.path.join(task_dir, "brief.md"),
-        "task_dir": task_dir,
-        "handoff_dir": task_dir,
-        "result_path": result_path,
-        "conv_id": "",
-        "mount_dir": str(mount_dir or snap),
-        "model": str(model or ""),
-        "dispatch_attempts": 0,
-        "continuation_count": 0,
-        "quality_followups": 0,
-        "redispatch_count": 0,
-        "created_at": round(created_ts, 4),
-        "history": [],
-    }
-    _persist_state(state, target)
-    state["dispatch_attempts"] = 1
-    _persist_state(state, target)
 
     prompt = _build_prompt(snap, tid, str(mount_dir or ""))
     helper_args = ["dispatch", "--dir", snap, "--prompt", prompt, "--skip-post-wait"]
