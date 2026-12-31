@@ -637,10 +637,10 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     sub = parser.add_subparsers(dest="action", required=True)
     for name in ("check", "status", "pool-status"):
         p = sub.add_parser(name)
-        p.add_argument("--bridge-root", default=None)
+        p.add_argument("--bridge-root", default=argparse.SUPPRESS)
         p.add_argument("--json", action="store_true", default=True)
     p_snap = sub.add_parser("snapshot-preview")
-    p_snap.add_argument("--bridge-root", default=None)
+    p_snap.add_argument("--bridge-root", default=argparse.SUPPRESS)
     p_snap.add_argument("--dir", required=True)
     p_snap.add_argument("--task-id", default="preview-{}".format(int(time.time())))
     p_snap.add_argument("--mounts-root", default=None)
@@ -648,30 +648,13 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_snap.add_argument("--json", action="store_true", default=True)
     for name in ("run", "followup", "prepare-pool", "pool-free"):
         p = sub.add_parser(name)
-        p.add_argument("--bridge-root", default=None)
+        p.add_argument("--bridge-root", default=argparse.SUPPRESS)
         p.add_argument("--dir", required=False)
         p.add_argument("--allow-edit", action="store_true", default=False)
         p.add_argument("--json", action="store_true", default=True)
 
-    raw_args = list(argv) if argv is not None else sys.argv[1:]
-    # Accept --bridge-root either before or after the subcommand without clobbering.
-    top_br: Optional[str] = None
-    filtered: List[str] = []
-    idx = 0
-    while idx < len(raw_args):
-        tok = raw_args[idx]
-        if tok == "--bridge-root" and idx + 1 < len(raw_args):
-            top_br = raw_args[idx + 1]
-            idx += 2
-            continue
-        if tok.startswith("--bridge-root="):
-            top_br = tok.split("=", 1)[1]
-            idx += 1
-            continue
-        filtered.append(tok)
-        idx += 1
-    args = parser.parse_args(filtered)
-    br_val = top_br or getattr(args, "bridge_root", None)
+    args = parser.parse_args(list(argv) if argv is not None else sys.argv[1:])
+    br_val = getattr(args, "bridge_root", None)
     if args.action in ("check", "status", "pool-status"):
         st = get_gemini_app_health()
         return _emit({"status": "OK", "command": "gemini-app " + args.action, "gemini_app": st}, 0)

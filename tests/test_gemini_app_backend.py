@@ -260,6 +260,22 @@ class TestGeminiAppBackend(unittest.TestCase):
             Path(payload["snapshot_dir"]).resolve().relative_to(br.resolve())
             Path(payload["manifest_path"]).resolve().relative_to(br.resolve())
 
+            # Missing --bridge-root value must fail via argparse instead of consuming --json.
+            with mock.patch("sys.stderr"), self.assertRaises(SystemExit) as bad_exit:
+                gab.cli_main(["snapshot-preview", "--dir", str(proj), "--bridge-root", "--json"])
+            self.assertEqual(bad_exit.exception.code, 2)
+
+            # Last override wins across full and abbreviated spellings.
+            br2 = base / "custom-bridge-2"
+            with mock.patch("sys.stdout") as fake_out2:
+                rc2 = gab.cli_main([
+                    "snapshot-preview", "--dir", str(proj), "--task-id", "br-02",
+                    "--bridge-root", str(br), "--bridge-r", str(br2),
+                ])
+            self.assertEqual(rc2, 0)
+            payload2 = json.loads("".join(call.args[0] for call in fake_out2.write.call_args_list))
+            Path(payload2["snapshot_dir"]).resolve().relative_to(br2.resolve())
+
     def test_default_vendor_dir_checks_user_base_and_dist_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
