@@ -645,6 +645,122 @@ class TestGeminiMediaAndAgentContract(unittest.TestCase):
         self.assertEqual(missing_res["status"], "UNKNOWN")
         self.assertEqual(miss_calls, [])
 
+    def test_agent_unverified_nonce_downgrades_rendered_and_wrong_task_negative_control(self):
+        def run_agent(task_id, payload):
+            def fake_runner(cmd, **kwargs):
+                return _completed(cmd, payload)
+
+            return gab.run_gemini_app_agent(
+                "Inspect the repository",
+                self.proj,
+                mode="readonly",
+                submit=True,
+                task_id=task_id,
+                mounts_root=self.mounts_root,
+                manifests_root=self.manifests_root,
+                helper_bin=self.helper_bin,
+                state_dir=self.state_dir,
+                platform_name="darwin",
+                env={},
+                runner=fake_runner,
+            )
+
+        res = run_agent(
+            "agent-nonce-unverified",
+            {"ok": True, "status": "rendered", "submitted": True, "nonce_found": False},
+        )
+        self.assertEqual(res["status"], "SUBMITTED")
+        self.assertEqual(res["code"], "unverified_task_identity")
+        self.assertIs(res["auto_retried"], False)
+        self.assertIs(res["os_sandbox"], False)
+        self.assertEqual(res["connectors_allowed"], [])
+
+        verified = run_agent(
+            "agent-nonce-verified",
+            {"ok": True, "status": "rendered", "submitted": True, "nonce_found": True},
+        )
+        self.assertEqual(verified["status"], "RENDERED")
+
+        seeded = run_agent("task-a", {"ok": True, "status": "submitted", "submitted": True})
+        self.assertIs(seeded["ok"], True)
+        self.assertTrue(self._receipt_path("task-a").is_file())
+
+        def wrong_task_runner(cmd, **kwargs):
+            return _completed(
+                cmd,
+                {"ok": True, "status": "ok", "nonce_match_state": "not_found", "is_running": True},
+            )
+
+        st = gab.get_gemini_app_agent_status(
+            "task-a",
+            helper_bin=self.helper_bin,
+            state_dir=self.state_dir,
+            platform_name="darwin",
+            env={},
+            runner=wrong_task_runner,
+        )
+        self.assertIs(st["correlated"], False)
+        self.assertEqual(st["code"], "nonce_not_visible")
+
+    def test_nested_helper_payload_redacts_secrets_and_forwards_policy(self):
+        secret = "sk-abcdefghijklmnopqrstuvwxyz1234567890"
+        task_id = "agent-nested-redact"
+
+        def nested_runner(cmd, **kwargs):
+            return _completed(
+                cmd,
+                {
+                    "ok": True,
+                    "status": "submitted",
+                    "submitted": True,
+                    "meta": {"nested": [secret]},
+                },
+            )
+
+        res = gab.run_gemini_app_agent(
+            "Inspect the repository",
+            self.proj,
+            mode="readonly",
+            submit=True,
+            task_id=task_id,
+            mounts_root=self.mounts_root,
+            manifests_root=self.manifests_root,
+            helper_bin=self.helper_bin,
+            state_dir=self.state_dir,
+            platform_name="darwin",
+            env={},
+            runner=nested_runner,
+        )
+        self.assertIs(res["ok"], True)
+        rpath = self._receipt_path(task_id)
+        self.assertTrue(rpath.is_file())
+        self.assertNotIn(secret, rpath.read_text(encoding="utf-8"))
+
+        policy_calls = []
+
+        def policy_runner(cmd, **kwargs):
+            policy_calls.append(list(cmd))
+            return _completed(cmd, {"ok": True, "status": "submitted", "submitted": True})
+
+        blocked = gab.run_gemini_app_agent(
+            "Inspect the repository",
+            self.proj,
+            mode="readonly",
+            submit=True,
+            task_id="agent-remote-blocked",
+            mounts_root=self.mounts_root,
+            manifests_root=self.manifests_root,
+            helper_bin=self.helper_bin,
+            state_dir=self.state_dir,
+            platform_name="darwin",
+            env={},
+            remotes_override=("git@gitlab.wd.in:pnc/repo.git",),
+            runner=policy_runner,
+        )
+        self.assertIs(blocked["ok"], False)
+        self.assertEqual(blocked["status"], "BLOCKED")
+        self.assertEqual(policy_calls, [])
+
     def test_non_macos_and_recursion_and_unsafe_brief_cli(self):
         calls = []
 
