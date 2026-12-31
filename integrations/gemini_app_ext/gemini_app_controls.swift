@@ -697,7 +697,14 @@ private func matchesViewSignature(_ view: String, in window: AXUIElement) -> Boo
     case "images":
         return hasTextAreaDesc(containing: ["\u{521b}\u{4f5c}\u{7684}\u{56fe}\u{7247}", "Describe an image"])
     case "videos":
-        if hasTextAreaDesc(containing: ["\u{521b}\u{4f5c}\u{7684}\u{89c6}\u{9891}", "Describe a video"]) {
+        if hasTextAreaDesc(containing: [
+            "\u{63cf}\u{8ff0}\u{8981}\u{521b}\u{4f5c}\u{7684}\u{89c6}\u{9891}",
+            "\u{521b}\u{4f5c}\u{7684}\u{89c6}\u{9891}",
+            "\u{63cf}\u{8ff0}\u{8981}\u{751f}\u{6210}\u{7684} GIF",
+            "\u{751f}\u{6210}\u{7684} GIF",
+            "Describe a video",
+            "Describe a GIF",
+        ]) {
             return true
         }
         return hasButtonDesc("\u{89c6}\u{9891}\u{5bbd}\u{9ad8}\u{6bd4}")
@@ -2065,10 +2072,16 @@ private func selectVideoMenuOption(
             return (false, before, after, "menu_readback_mismatch")
         }
     } else {
-        if matchTitles.contains("GIF"), after.contains("视频"), !after.contains("GIF") {
+        // Non-strict fallback (video format): tolerate the value staying "格式",
+        // but never accept a readback that switched to GIF or another mismatch.
+        let trimmedAfter = after.trimmingCharacters(in: .whitespacesAndNewlines)
+        let afterLower = trimmedAfter.lowercased()
+        guard !afterLower.contains("gif") else {
             return (false, before, after, "menu_readback_mismatch")
         }
-        if matchTitles.contains("视频"), after.contains("GIF"), !after.contains("视频") {
+        let matchedExpected = expectedReadbackSubstrings.contains(where: { after.contains($0) })
+        let stayedFormatPlaceholder = trimmedAfter == "格式" || trimmedAfter == "视频格式"
+        guard matchedExpected || stayedFormatPlaceholder else {
             return (false, before, after, "menu_readback_mismatch")
         }
     }
@@ -2103,6 +2116,18 @@ private func guardedReturnEligible(
         && frontmostAppInfo().pid == app.processIdentifier
 }
 
+private func livePostSendWindow(expectedPID: pid_t) -> AXUIElement? {
+    guard AXIsProcessTrusted(), !isScreenLocked(),
+          let liveApp = findGeminiApp(),
+          liveApp.processIdentifier == expectedPID else {
+        return nil
+    }
+    guard case .ok(let window) = lookupPrimaryWindow(for: liveApp) else {
+        return nil
+    }
+    return window
+}
+
 private func confirmTriggeredSend(
     app: NSRunningApplication,
     baselineTexts: [String],
@@ -2110,14 +2135,20 @@ private func confirmTriggeredSend(
     initialComposer: AXUIElement,
     timeoutSec: Double,
     allowTextChange: Bool = true,
-    extraCheck: (() -> Bool)? = nil
+    extraCheck: ((AXUIElement) -> Bool)? = nil
 ) -> (confirmed: Bool, sawStop: Bool) {
+    let expectedPID = app.processIdentifier
     let composerDesc = axDesc(initialComposer)
     let deadline = Date().addingTimeInterval(min(4.0, max(1.5, timeoutSec)))
     var sawStop = false
     while Date() < deadline {
         Thread.sleep(forTimeInterval: 0.2)
-        guard case .ok(let window) = lookupPrimaryWindow(for: app) else { continue }
+        // Post-send guard: abort to maybe_sent immediately if app exited, relaunched,
+        // locked, or a dialog/ambiguous window appeared. Never reuse stale handles.
+        guard let live = livePostSendWindow(expectedPID: expectedPID) else {
+            return (false, sawStop)
+        }
+        let window = live
         let pane = locatePanes(in: window).content ?? window
         if findStopButton(in: pane) != nil {
             sawStop = true
@@ -2125,7 +2156,7 @@ private func confirmTriggeredSend(
         }
         let activeComposer = findFirst(in: pane, maxDepth: 14, skipSubtree: isSidebarOutline, matching: { element in
             axRole(element) == "AXTextArea" && axDesc(element) == composerDesc
-        }) ?? initialComposer
+        }) ?? findComposer(in: pane)
         if composerIsEmpty(activeComposer) {
             return (true, sawStop)
         }
@@ -2135,7 +2166,7 @@ private func confirmTriggeredSend(
                 return (true, sawStop)
             }
         }
-        if let extraCheck, extraCheck() {
+        if let extraCheck, extraCheck(window) {
             return (true, sawStop)
         }
     }
@@ -2150,10 +2181,15 @@ private func settledMediaStatus(
     sawStopInitial: Bool,
     timeoutSec: Double
 ) -> String {
+    let expectedPID = app.processIdentifier
+    let composerDesc = axDesc(initialComposer)
     var sawStop = sawStopInitial
     let deadline = Date().addingTimeInterval(min(timeoutSec, 90.0))
     while Date() < deadline {
-        guard case .ok(let window) = lookupPrimaryWindow(for: app) else { break }
+        guard let live = livePostSendWindow(expectedPID: expectedPID) else {
+            return "maybe_sent"
+        }
+        let window = live
         let pane = locatePanes(in: window).content ?? window
         if findStopButton(in: pane) != nil {
             sawStop = true
@@ -2161,10 +2197,9 @@ private func settledMediaStatus(
             continue
         }
         if sawStop {
-            let composerDesc = axDesc(initialComposer)
             let activeComposer = findFirst(in: pane, maxDepth: 14, skipSubtree: isSidebarOutline, matching: { element in
                 axRole(element) == "AXTextArea" && axDesc(element) == composerDesc
-            }) ?? initialComposer
+            }) ?? findComposer(in: pane)
             let nowTexts = collectContentTexts(in: pane, composer: activeComposer)
             let hasNewContent = !extractAssistantText(before: baselineTexts, after: nowTexts, prompt: prompt).isEmpty
                 || nowTexts != baselineTexts
@@ -2299,12 +2334,13 @@ private func handleImageGen(
         ], exitCode: 1)
     }
     let sendPane = locatePanes(in: sendWindow).content ?? sendWindow
+    let sendComposer = findTextAreaByDesc(in: sendPane, needles: imageDescs) ?? findComposer(in: sendPane) ?? composer
     var sendAttempted = false
     if let sendButton = findMediaSendButton(in: sendPane) {
         sendAttempted = true
         _ = safePress(sendButton)
-    } else if guardedReturnEligible(composer: composer, app: app, allowFocus: allowFocus, focusIfNeeded: false),
-              axBool(composer, kAXFocusedAttribute) == true,
+    } else if guardedReturnEligible(composer: sendComposer, app: app, allowFocus: allowFocus, focusIfNeeded: false),
+              axBool(sendComposer, kAXFocusedAttribute) == true,
               frontmostAppInfo().pid == app.processIdentifier {
         sendAttempted = true
         _ = postReturnToPID(app.processIdentifier)
@@ -2337,6 +2373,14 @@ private func handleImageGen(
         app: app, baselineTexts: baselineTexts, prompt: prompt, initialComposer: composer,
         sawStopInitial: confirmation.sawStop, timeoutSec: timeoutSec
     )
+    guard finalStatus != "maybe_sent" else {
+        emitJSON([
+            "ok": false, "status": "maybe_sent", "view": "images", "submitted": true,
+            "error": "post_send_poll_interrupted",
+            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+            "frontmost_before": frontmostDict(frontBefore), "frontmost_after": frontmostDict(frontmostAppInfo()),
+        ], exitCode: 1)
+    }
     emitJSON([
         "ok": true, "status": finalStatus, "view": "images", "submitted": true,
         "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
@@ -2376,7 +2420,11 @@ private func handleVideoGen(
 
     let (_, liveWindow) = requireLiveWindowResult()
     let contentPane = locatePanes(in: liveWindow).content ?? liveWindow
-    let videoDescs = ["创作的视频", "Describe a video"]
+    let videoDescs = [
+        "描述要创作的视频", "创作的视频",
+        "描述要生成的 GIF", "生成的 GIF",
+        "Describe a video", "Describe a GIF",
+    ]
     guard let composer = findTextAreaByDesc(in: contentPane, needles: videoDescs) else {
         emitJSON([
             "ok": false, "status": "failed", "view": "videos", "error": "composer_not_found",
@@ -2446,12 +2494,12 @@ private func handleVideoGen(
     }
 
     let formatTitles: [String] = format == "gif" ? ["GIF"] : ["视频"]
-    let formatExpected: [String] = format == "gif" ? ["GIF"] : ["视频"]
+    let formatExpected: [String] = format == "gif" ? ["GIF", "gif"] : ["视频", "Video"]
     let formatResult = selectVideoMenuOption(
         buttonDesc: "视频格式",
         matchTitles: formatTitles,
         expectedReadbackSubstrings: formatExpected,
-        requireStrictReadback: false,
+        requireStrictReadback: format == "gif",
         for: app,
         allowFocus: allowFocus
     )
@@ -2526,12 +2574,13 @@ private func handleVideoGen(
     if case .ok(let currentWindow) = lookupPrimaryWindow(for: app) {
         sendPane = locatePanes(in: currentWindow).content ?? currentWindow
     }
+    let sendComposer = findTextAreaByDesc(in: sendPane, needles: videoDescs) ?? findComposer(in: sendPane) ?? freshComposer
     var sendAttempted = false
     if let sendButton = findMediaSendButton(in: sendPane) {
         sendAttempted = true
         _ = safePress(sendButton)
-    } else if guardedReturnEligible(composer: freshComposer, app: app, allowFocus: allowFocus, focusIfNeeded: true),
-              axBool(freshComposer, kAXFocusedAttribute) == true,
+    } else if guardedReturnEligible(composer: sendComposer, app: app, allowFocus: allowFocus, focusIfNeeded: true),
+              axBool(sendComposer, kAXFocusedAttribute) == true,
               frontmostAppInfo().pid == app.processIdentifier {
         sendAttempted = true
         _ = postReturnToPID(app.processIdentifier)
@@ -2567,6 +2616,16 @@ private func handleVideoGen(
         app: app, baselineTexts: baselineTexts, prompt: prompt, initialComposer: freshComposer,
         sawStopInitial: confirmation.sawStop, timeoutSec: timeoutSec
     )
+    guard finalStatus != "maybe_sent" else {
+        emitJSON([
+            "ok": false, "status": "maybe_sent", "view": "videos", "submitted": true,
+            "error": "post_send_poll_interrupted",
+            "aspect_value_before": aspectResult.before, "aspect_value_after": aspectResult.after,
+            "format_value_before": formatResult.before, "format_value_after": formatResult.after,
+            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+            "frontmost_before": frontmostDict(frontBefore), "frontmost_after": frontmostDict(frontmostAppInfo()),
+        ], exitCode: 1)
+    }
     emitJSON([
         "ok": true, "status": finalStatus, "view": "videos", "submitted": true,
         "aspect_value_before": aspectResult.before, "aspect_value_after": aspectResult.after,
@@ -2597,6 +2656,26 @@ private func findElementByID(_ identifier: String, in root: AXUIElement) -> AXUI
 private func readPresence(in window: AXUIElement) -> String {
     guard let spark = findElementByID("your_gemini_presence_spark", in: window) else { return "" }
     return axString(spark, kAXValueAttribute)
+}
+
+private func emitAgentMaybeSent(
+    error: String,
+    presenceAfter: String,
+    composerKind: String,
+    nonceFound: Bool,
+    preFingerprint: String,
+    frontBefore: (name: String, pid: Int32)
+) -> Never {
+    emitJSON([
+        "ok": false, "status": "maybe_sent", "view": "agent", "submitted": true,
+        "error": error,
+        "presence_after": presenceAfter,
+        "composer_kind": composerKind, "nonce_found": nonceFound,
+        "pre_fingerprint": preFingerprint,
+        "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+        "frontmost_before": frontmostDict(frontBefore),
+        "frontmost_after": frontmostDict(frontmostAppInfo()),
+    ], exitCode: 1)
 }
 
 private func handleAgentSend(
@@ -2669,6 +2748,8 @@ private func handleAgentSend(
             "submitted": false,
             "local_artifact_path": jsonNull(),
             "artifact_sha256": jsonNull(),
+            "frontmost_before": frontmostDict(frontBefore),
+            "frontmost_after": frontmostDict(frontmostAppInfo()),
         ], exitCode: 0)
     }
 
@@ -2729,9 +2810,10 @@ private func handleAgentSend(
     }
 
     // Post-trigger: preserve the scene on maybe_sent; never clear or Escape.
+    let expectedPID = app.processIdentifier
     var nonceSeen = false
-    let extraConfirm: () -> Bool = {
-        guard case .ok(let window) = lookupPrimaryWindow(for: app) else { return false }
+    var lastPresence = presenceBefore
+    let extraConfirm: (AXUIElement) -> Bool = { window in
         let pane = locatePanes(in: window).content ?? window
         if !nonce.isEmpty {
             let texts = collectContentTexts(in: pane, composer: nil)
@@ -2749,25 +2831,36 @@ private func handleAgentSend(
         allowTextChange: false, extraCheck: extraConfirm
     )
     guard confirmation.confirmed else {
-        emitJSON([
-            "ok": false, "status": "maybe_sent", "view": "agent", "submitted": true,
-            "error": "send_not_confirmed",
-            "presence_after": readPresence(in: primaryWindow(for: app) ?? liveWindow),
-            "composer_kind": composerKind, "nonce_found": nonceSeen,
-            "pre_fingerprint": preFingerprint,
-            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
-        ], exitCode: 1)
+        let currentPresence = livePostSendWindow(expectedPID: expectedPID)
+            .map { readPresence(in: $0) } ?? lastPresence
+        emitAgentMaybeSent(
+            error: "send_not_confirmed", presenceAfter: currentPresence,
+            composerKind: composerKind, nonceFound: nonceSeen,
+            preFingerprint: preFingerprint, frontBefore: frontBefore
+        )
     }
 
+    var sawStop = confirmation.sawStop
     var lastReply = ""
     var lastReplyChange = Date()
     var replySettled = false
     let settleDeadline = Date().addingTimeInterval(min(timeoutSec, confirmation.sawStop ? 30.0 : 5.0))
     while Date() < settleDeadline {
         Thread.sleep(forTimeInterval: 0.25)
-        guard case .ok(let window) = lookupPrimaryWindow(for: app) else { continue }
+        guard let live = livePostSendWindow(expectedPID: expectedPID) else {
+            emitAgentMaybeSent(
+                error: "post_send_poll_interrupted", presenceAfter: lastPresence,
+                composerKind: composerKind, nonceFound: nonceSeen,
+                preFingerprint: preFingerprint, frontBefore: frontBefore
+            )
+        }
+        let window = live
         let pane = locatePanes(in: window).content ?? window
         let stopActive = findStopButton(in: pane) != nil
+        if stopActive {
+            sawStop = true
+        }
+        lastPresence = readPresence(in: window)
         let texts = collectContentTexts(in: pane, composer: nil)
         if !nonce.isEmpty, occurrenceCount(of: nonce, in: texts) > 0 {
             nonceSeen = true
@@ -2783,13 +2876,24 @@ private func handleAgentSend(
         }
     }
 
-    let finalWindow = primaryWindow(for: app) ?? liveWindow
+    guard let finalLive = livePostSendWindow(expectedPID: expectedPID) else {
+        emitAgentMaybeSent(
+            error: "post_send_poll_interrupted", presenceAfter: lastPresence,
+            composerKind: composerKind, nonceFound: nonceSeen,
+            preFingerprint: preFingerprint, frontBefore: frontBefore
+        )
+    }
+    let finalWindow = finalLive
     let finalPane = locatePanes(in: finalWindow).content ?? finalWindow
     let finalTexts = collectContentTexts(in: finalPane, composer: nil)
     if !nonce.isEmpty, occurrenceCount(of: nonce, in: finalTexts) > 0 {
         nonceSeen = true
     }
-    let finalStatus = replySettled ? "rendered" : "submitted"
+    let finalStopActive = findStopButton(in: finalPane) != nil
+    let changedContent = !extractAssistantText(before: baselineTexts, after: finalTexts, prompt: prompt).isEmpty
+    let stopClearedWithChangedContent = sawStop && !finalStopActive && changedContent && replySettled
+    let nonceWithSettledText = nonceSeen && replySettled && !finalStopActive
+    let finalStatus = (stopClearedWithChangedContent || nonceWithSettledText) ? "rendered" : "submitted"
     emitJSON([
         "ok": true, "status": finalStatus, "view": "agent", "submitted": true,
         "presence_after": readPresence(in: finalWindow),
