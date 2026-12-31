@@ -260,6 +260,16 @@ agy-bridge upgrade                        # Zero-restart pull + pre-gate + Hot-M
 - **Host Plugins**: [Pi / omp Extension](plugins/pi-agy-bridge/README.md) | [OpenCode V2 Plugin](plugins/opencode-agy-bridge/README.md)
 - **Project Docs**: [CHANGELOG.md](CHANGELOG.md) | [SECURITY.md](SECURITY.md) | [CONTRIBUTING.md](CONTRIBUTING.md) | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | [llms.txt](llms.txt)
 
+### Optional macOS Gemini.app Companion
+
+An optional macOS-only AX companion and adapter (`integrations/gemini_app_ext/`, `gemini_app_backend.py`) drives native `Gemini.app` (`com.google.GeminiMacOS`) alongside Web Gemini via `agy-bridge gemini-app ...` (`mode-status`, `conversations`, `models`, `chat`, `task --preset`, `capabilities`, `route`, and `mcp`). It leaves vendored `integrations/geminidock/` untouched.
+
+- **Honest status**: the 120-entry registry is **21 `LIVE_VERIFIED`**, 38 `SCHEMA_ONLY`, 42 `GUI_CONFIRM_REQUIRED`, 6 `DELEGATED`, 8 `BLOCKED`, and 5 `UNKNOWN`. The new `sidebar-filter`, `model-prev`, `sidebar-toggle`, and `agent_home` detection paths are implemented but still pending live promotion.
+- **Security and airgap**: `Gemini.app 1.159.5.1849` runs with `app-sandbox=false`, `automation.apple-events=true`, and `network.server=true`. Redacted `0400` snapshot mounts and external SHA-256 manifests verify only the mounted copy (`readonly_violation` on drift), not the rest of the host or cloud egress. `airgap = true` in `.agy-bridge-policy.toml` hard-blocks bridge-initiated Gemini.app cloud dispatch while keeping loopback local models active.
+- **Focus, retries, and inbound MCP**: URL `open-view`/`open-conv` require `--allow-focus` because Gemini.app activates about 2s later. Upstream Task Mode can auto-continue: PR #97 discloses retry telemetry (`upstream_auto_continue`) and `--require-single-dispatch` currently fails closed (`single_dispatch_unavailable`); the PR-3 single-dispatch wrapper is planned. The optional read-only MCP pilot (`ping`, `get_capabilities` cap 50, `read_public_receipt` <=32 KiB) is not yet registered and requires manual **Settings > Connected Apps** setup with `AllowFullFileAccess: false` (abort if forced `true`).
+
+Details: [Gemini.app Integration Roadmap](docs/GEMINI_APP_INTEGRATION_ROADMAP.md) | [`gemini_app_ext` README](integrations/gemini_app_ext/README.md).
+
 If this fits your coding workflow, a star on GitHub helps other developers discover it.
 
 ### Credits (Code Adapted)
