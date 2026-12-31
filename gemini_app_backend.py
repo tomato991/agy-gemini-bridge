@@ -34,6 +34,7 @@ import sysconfig
 import tarfile
 import threading
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -103,6 +104,12 @@ _AX_UI_THREAD_LOCK = threading.Lock()
 _ALLOWED_HANDOFF_FILES = frozenset(("brief.md", "result.md", ".alive"))
 _HANDOFF_DIR_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{32}$")
 TESTED_GEMINI_APP_VERSIONS: Tuple[str, ...] = ("1.153.4",)
+VALID_VIDEO_FORMATS: Tuple[str, ...] = ("video", "gif")
+VALID_VIDEO_ASPECTS: Tuple[str, ...] = ("16:9", "9:16")
+VALID_AGENT_MODES: Tuple[str, ...] = ("readonly",)
+_CONNECTOR_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_AT_MENTION_RE = re.compile(r"@([A-Za-z0-9_.-]*)")
+_MAX_MVA_RECEIPT_BYTES = 256 * 1024
 VENDOR_SHA256: Dict[str, str] = {
     "ax_helper.swift": "ca08844e5f74c33ceba7291bf5a81e96490bf8bfc892d952e584d6bd86ea9a40",
     "gemini-app-run": "ab82eca277e488dd482478bd45b0a66fc73bff2f5aa11c571f8f95f5ee9b0af1",
@@ -2357,6 +2364,755 @@ def run_gemini_app_chat(
     )
 
 
+_MVA_STATUS_MAP = {
+    "dry_run": "DRY_RUN",
+    "submitted": "SUBMITTED",
+    "rendered": "RENDERED",
+    "exported": "EXPORTED",
+    "maybe_sent": "MAYBE_SENT",
+    "failed": "FAILED",
+    "focus_changed": "FAILED",
+    "blocked_by_dialog": "BLOCKED",
+    "ambiguous_window": "BLOCKED",
+    "not_submittable": "BLOCKED",
+    "unknown": "UNKNOWN",
+}
+_MVA_SUCCESS_STATUSES = frozenset(("DRY_RUN", "SUBMITTED", "RENDERED", "EXPORTED"))
+_MVA_PROMPT_KEYS = frozenset(("prompt", "prompt_text", "brief", "brief_text"))
+
+
+def _check_at_mentions(text: str, connectors: Sequence[str]) -> Optional[str]:
+    """Allow '@' handles only when explicitly authorized by the connectors list."""
+    conn_list = list(connectors or ())
+    for c in conn_list:
+        if not isinstance(c, str) or not _CONNECTOR_NAME_RE.fullmatch(c):
+            return "invalid_connector"
+    norm = unicodedata.normalize("NFKC", text or "")
+    allowed = {c.lower() for c in conn_list}
+    for match in _AT_MENTION_RE.finditer(norm):
+        token = match.group(1)
+        if not conn_list or not token or token.lower() not in allowed:
+            return "unauthorized_at_mention"
+    return None
+
+
+def _mva_receipts_dir(state_dir: Path) -> Path:
+    return Path(state_dir).expanduser() / "media_agent_receipts"
+
+
+def _write_mva_receipt(state_dir: Path, task_id: str, payload: Dict[str, Any]) -> None:
+    """Atomically persist a media/agent receipt under an exclusive flock."""
+    _safe_task_id(task_id)
+    rdir = _mva_receipts_dir(state_dir)
+    rdir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(rdir), 0o700)
+    except OSError:
+        pass
+    st = os.lstat(str(rdir))
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, os.getuid()):
+        raise GeminiAppPolicyError("unsafe_receipt_dir", "Receipt directory is not a safe regular directory")
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    lfd = os.open(str(rdir / ".lock"), os.O_CREAT | os.O_RDWR | nofollow, 0o600)
+    tmp_path: Optional[Path] = None
+    try:
+        lst = os.fstat(lfd)
+        if not stat.S_ISREG(lst.st_mode):
+            raise GeminiAppPolicyError("unsafe_receipt_lock", "Receipt lock is not a regular file")
+        os.fchmod(lfd, 0o600)
+        if _fcntl is not None:
+            _fcntl.flock(lfd, _fcntl.LOCK_EX)
+        try:
+            raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            if len(raw) > _MAX_MVA_RECEIPT_BYTES:
+                trimmed = dict(payload)
+                trimmed["helper_payload"] = {}
+                raw = json.dumps(trimmed, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            tmp_path = rdir / "{}.{}.tmp".format(task_id, uuid.uuid4().hex)
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+            try:
+                view = memoryview(raw)
+                written = 0
+                while written < len(view):
+                    written += os.write(fd, view[written:])
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            final_path = rdir / "{}.json".format(task_id)
+            os.replace(str(tmp_path), str(final_path))
+            tmp_path = None
+            dfd = os.open(str(rdir), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        finally:
+            if _fcntl is not None:
+                try:
+                    _fcntl.flock(lfd, _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    finally:
+        try:
+            os.close(lfd)
+        except OSError:
+            pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _read_mva_receipt(state_dir: Path, task_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Read a persisted receipt verifying ownership, link count, and permissions."""
+    if not task_id or not _SAFE_TASK_ID_RE.fullmatch(str(task_id)):
+        return None, "invalid_task_id"
+    rdir = _mva_receipts_dir(state_dir)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    dfd = -1
+    fd = -1
+    try:
+        dfd = os.open(str(rdir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
+        dst = os.fstat(dfd)
+        if (
+            not stat.S_ISDIR(dst.st_mode)
+            or dst.st_uid not in (0, os.getuid())
+            or (dst.st_mode & 0o077) != 0
+        ):
+            return None, "unsafe_receipt_dir"
+        fd = os.open("{}.json".format(task_id), os.O_RDONLY | nofollow, dir_fd=dfd)
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_nlink != 1
+            or fst.st_uid not in (0, os.getuid())
+            or (fst.st_mode & 0o077) != 0
+            or not (0 < fst.st_size <= _MAX_MVA_RECEIPT_BYTES)
+        ):
+            return None, "unsafe_receipt_file"
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, _MAX_MVA_RECEIPT_BYTES - total + 1))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > _MAX_MVA_RECEIPT_BYTES:
+                return None, "oversize_receipt"
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+        if not isinstance(data, dict):
+            return None, "invalid_receipt_json"
+        return data, None
+    except FileNotFoundError:
+        return None, "receipt_not_found"
+    except (OSError, ValueError):
+        return None, "receipt_read_failed"
+    finally:
+        for _fd in (fd, dfd):
+            if _fd >= 0:
+                try:
+                    os.close(_fd)
+                except OSError:
+                    pass
+
+
+def _map_mva_status(raw_status: str, ok_flag: bool, rc: int) -> str:
+    """Map Swift helper statuses to normalized uppercase receipt statuses."""
+    mapped = _MVA_STATUS_MAP.get(str(raw_status or "").strip().lower())
+    if mapped in _MVA_SUCCESS_STATUSES:
+        return mapped if (rc == 0 and ok_flag) else "FAILED"
+    if mapped is not None:
+        return mapped
+    return "UNKNOWN" if (rc == 0 and ok_flag) else "FAILED"
+
+
+def _sanitize_mva_helper_payload(data: Dict[str, Any], san: Any) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in (data or {}).items():
+        ks = str(key)
+        if ks.lower() in _MVA_PROMPT_KEYS:
+            continue
+        if isinstance(val, str):
+            red, _ = san.redact_text(val)
+            out[ks] = red[:2000]
+        elif isinstance(val, (int, float, bool)) or val is None:
+            out[ks] = val
+        elif isinstance(val, (list, dict)):
+            try:
+                out[ks] = json.loads(json.dumps(val, ensure_ascii=False, default=str))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _mva_base_receipt(
+    *,
+    task_id: str,
+    capability: str,
+    allow_focus: bool,
+    prompt_sha: str = "",
+    nonce: str = "",
+    redaction_count: int = 0,
+    snapshot_id: Optional[str] = None,
+    snapshot_manifest_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    return {
+        "ok": False,
+        "status": "BLOCKED",
+        "code": "",
+        "error": "",
+        "task_id": task_id,
+        "backend": "gemini_app_native",
+        "capability": capability,
+        "submitted": False,
+        "dry_run": True,
+        "auto_retried": False,
+        "redaction_count": int(redaction_count),
+        "prompt_sha256": prompt_sha,
+        "nonce": nonce,
+        "snapshot_id": snapshot_id,
+        "snapshot_manifest_sha256": snapshot_manifest_sha256,
+        "local_artifact_path": None,
+        "artifact_sha256": None,
+        "foreground_before": {"name": "", "pid": None},
+        "foreground_after": {"name": "", "pid": None},
+        "helper_payload": {},
+        "silent_background": not bool(allow_focus),
+    }
+
+
+def _mva_block(
+    receipt: Dict[str, Any],
+    code: str,
+    error: str,
+    *,
+    s_dir: Optional[Path] = None,
+    persist: bool = False,
+) -> Dict[str, Any]:
+    receipt.update({"ok": False, "status": "BLOCKED", "code": code, "error": error})
+    if persist and s_dir is not None and _SAFE_TASK_ID_RE.fullmatch(receipt["task_id"]):
+        try:
+            _write_mva_receipt(s_dir, receipt["task_id"], receipt)
+        except Exception:
+            pass
+    return receipt
+
+
+def _run_mva_submission(
+    *,
+    brief_text: str,
+    capability: str,
+    sub_args: List[str],
+    submit: bool,
+    allow_focus: bool,
+    timeout_sec: float,
+    task_id: Optional[str],
+    task_prefix: str,
+    nonce: str = "",
+    redacted_prompt: str,
+    redaction_count: int,
+    snapshot_id: Optional[str] = None,
+    snapshot_manifest_sha256: Optional[str] = None,
+    project_dir: Optional[Path] = None,
+    helper_bin: Optional[Path],
+    state_dir: Optional[Path],
+    platform_name: Optional[str],
+    env: Optional[Dict[str, str]],
+    runner: Optional[Callable[..., Any]],
+) -> Dict[str, Any]:
+    plat = platform_name if platform_name is not None else sys.platform
+    s_dir = (state_dir if state_dir is not None else DEFAULT_STATE_DIR).expanduser().resolve()
+    tid = task_id if task_id is not None else "{}-{}-{}".format(task_prefix, int(time.time()), uuid.uuid4().hex[:8])
+    prompt_sha = hashlib.sha256(redacted_prompt.encode("utf-8")).hexdigest()
+    receipt = _mva_base_receipt(
+        task_id=tid if isinstance(tid, str) else str(tid),
+        capability=capability,
+        allow_focus=allow_focus,
+        prompt_sha=prompt_sha,
+        nonce=nonce,
+        redaction_count=redaction_count,
+        snapshot_id=snapshot_id,
+        snapshot_manifest_sha256=snapshot_manifest_sha256,
+    )
+    persist = bool(submit)
+    try:
+        _safe_task_id(tid)
+    except GeminiAppPolicyError as exc:
+        return _mva_block(receipt, exc.code, exc.message)
+    receipt["task_id"] = tid
+
+    if plat != "darwin":
+        return _mva_block(receipt, "unsupported_platform", "macOS only", s_dir=s_dir, persist=persist)
+    try:
+        _check_recursion(env=env)
+        _check_ext_airgap(project_dir=project_dir)
+    except GeminiAppPolicyError as exc:
+        return _mva_block(receipt, exc.code, exc.message, s_dir=s_dir, persist=persist)
+    try:
+        ts = float(timeout_sec)
+    except (TypeError, ValueError):
+        return _mva_block(receipt, "invalid_timeout", "timeout_sec must be a positive number", s_dir=s_dir, persist=persist)
+    if not (0 < ts <= 3600):
+        return _mva_block(receipt, "invalid_timeout", "timeout_sec must be in (0, 3600]", s_dir=s_dir, persist=persist)
+    if not brief_text or not brief_text.strip():
+        return _mva_block(receipt, "empty_prompt", "Brief text is empty", s_dir=s_dir, persist=persist)
+
+    h_bin = Path(helper_bin).expanduser() if helper_bin is not None else DEFAULT_EXT_HELPER_BIN
+    if not h_bin.is_file():
+        return _mva_block(receipt, "helper_not_built", "Run build-ext-helper first", s_dir=s_dir, persist=persist)
+
+    prompts_dir = s_dir / "prompts"
+    prompts_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(prompts_dir), 0o700)
+    except OSError:
+        pass
+    prompt_file = prompts_dir / "{}.{}.txt".format(tid, uuid.uuid4().hex)
+    # Keep --prompt-file right after the subcommand verb for stable argv layout.
+    cmd = [sub_args[0], "--prompt-file", str(prompt_file)] + list(sub_args[1:])
+    if submit:
+        cmd.append("--submit")
+    if allow_focus:
+        cmd.append("--allow-focus")
+    cmd.extend(["--timeout", str(float(ts))])
+
+    fg_before = dict(receipt["foreground_before"])
+    fg_after = dict(receipt["foreground_after"])
+    timed_out = False
+    data: Dict[str, Any] = {}
+    rc = 1
+    stderr_text = ""
+    try:
+        fd = os.open(str(prompt_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            raw_prompt = redacted_prompt.encode("utf-8")
+            view = memoryview(raw_prompt)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+        finally:
+            os.close(fd)
+        os.chmod(str(prompt_file), 0o600)
+
+        run_fn = runner if runner is not None else subprocess.run
+        with _ax_ui_lease(s_dir):
+            if runner is None:
+                fg_before = _get_foreground_app(platform_name=plat)
+            try:
+                proc = run_fn(
+                    [str(h_bin)] + cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=max(10.0, ts + 15.0),
+                    env=dict(env) if env is not None else None,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                proc = None
+            except Exception as exc:
+                stderr_text = str(exc)
+                proc = None
+            if runner is None:
+                fg_after = _get_foreground_app(platform_name=plat)
+    finally:
+        try:
+            if prompt_file.exists() or prompt_file.is_symlink():
+                prompt_file.unlink()
+        except OSError:
+            pass
+
+    if not timed_out and proc is not None:
+        rc = int(getattr(proc, "returncode", 1))
+        stderr_text = str(getattr(proc, "stderr", "") or "")
+        raw = str(getattr(proc, "stdout", "") or "").strip()
+        if raw:
+            try:
+                parsed = json.loads(raw.splitlines()[-1])
+                if isinstance(parsed, dict):
+                    data = parsed
+            except ValueError:
+                data = {"ok": False, "error": raw[:300]}
+        if "frontmost_before" in data and data.get("frontmost_before") not in (None, ""):
+            fg_before = _normalize_foreground(data.get("frontmost_before"))
+        if "frontmost_after" in data and data.get("frontmost_after") not in (None, ""):
+            fg_after = _normalize_foreground(data.get("frontmost_after"))
+
+    san = _load_sanitizer()
+    receipt["foreground_before"] = fg_before
+    receipt["foreground_after"] = fg_after
+    receipt["helper_payload"] = _sanitize_mva_helper_payload(data, san)
+
+    if timed_out:
+        receipt.update({
+            "ok": False,
+            "status": "MAYBE_SENT" if submit else "FAILED",
+            "code": "timeout_expired",
+            "error": "{} timed out".format(sub_args[0]),
+            "submitted": bool(submit),
+            "dry_run": not bool(submit),
+            "local_artifact_path": None,
+            "artifact_sha256": None,
+        })
+    elif proc is None:
+        receipt.update({
+            "ok": False,
+            "status": "FAILED",
+            "code": "helper_invocation_failed",
+            "error": stderr_text[:300] or "helper invocation failed",
+            "local_artifact_path": None,
+            "artifact_sha256": None,
+        })
+    else:
+        ok_flag = bool(data.get("ok", False))
+        raw_status = str(data.get("status") or "")
+        status = _map_mva_status(raw_status, ok_flag, rc)
+        # Never claim EXPORTED without a verified local regular file + sha256.
+        if status == "EXPORTED":
+            status = "RENDERED"
+        ok = bool(rc == 0 and ok_flag and status in _MVA_SUCCESS_STATUSES)
+        receipt.update({
+            "ok": ok,
+            "status": status,
+            "code": "" if ok else str(data.get("code") or raw_status or status),
+            "error": "" if ok else str(data.get("error") or stderr_text.strip()[:300]),
+            "submitted": bool(submit and status in ("SUBMITTED", "RENDERED", "MAYBE_SENT", "EXPORTED")),
+            "dry_run": bool(status == "DRY_RUN" or not submit),
+            "local_artifact_path": None,
+            "artifact_sha256": None,
+        })
+
+    if persist:
+        try:
+            _write_mva_receipt(s_dir, tid, receipt)
+            receipt["receipt_persisted"] = True
+        except Exception as exc:
+            receipt["receipt_persisted"] = False
+            if receipt.get("ok"):
+                receipt["ok"] = False
+                receipt["status"] = "UNKNOWN"
+                receipt["code"] = "receipt_persist_failed"
+                receipt["error"] = str(exc)[:300]
+    return receipt
+
+
+def run_gemini_app_image(
+    brief_text: str,
+    *,
+    submit: bool = False,
+    allow_focus: bool = False,
+    timeout_sec: float = 120.0,
+    project_dir: Optional[Path] = None,
+    task_id: Optional[str] = None,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Generate an image in Gemini.app via the Swift controls helper (zero auto-retry)."""
+    redacted, redactions = _load_sanitizer().redact_text(brief_text or "")
+    return _run_mva_submission(
+        brief_text=brief_text,
+        capability="image",
+        sub_args=["image-gen"],
+        submit=submit,
+        allow_focus=allow_focus,
+        timeout_sec=timeout_sec,
+        task_id=task_id,
+        task_prefix="img",
+        redacted_prompt=redacted,
+        redaction_count=redactions,
+        project_dir=project_dir,
+        helper_bin=helper_bin,
+        state_dir=state_dir,
+        platform_name=platform_name,
+        env=env,
+        runner=runner,
+    )
+
+
+def run_gemini_app_video(
+    brief_text: str,
+    *,
+    video_format: str = "video",
+    aspect: str = "16:9",
+    submit: bool = False,
+    allow_focus: bool = False,
+    timeout_sec: float = 180.0,
+    project_dir: Optional[Path] = None,
+    task_id: Optional[str] = None,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Generate a video or GIF in Gemini.app via the Swift controls helper (zero auto-retry)."""
+    redacted, redactions = _load_sanitizer().redact_text(brief_text or "")
+    if video_format not in VALID_VIDEO_FORMATS:
+        rcpt = _mva_base_receipt(task_id=task_id or "invalid", capability="video", allow_focus=allow_focus)
+        return _mva_block(rcpt, "invalid_video_format", "Expected one of: {}".format(", ".join(VALID_VIDEO_FORMATS)))
+    if aspect not in VALID_VIDEO_ASPECTS:
+        rcpt = _mva_base_receipt(task_id=task_id or "invalid", capability="video", allow_focus=allow_focus)
+        return _mva_block(rcpt, "invalid_video_aspect", "Expected one of: {}".format(", ".join(VALID_VIDEO_ASPECTS)))
+    return _run_mva_submission(
+        brief_text=brief_text,
+        capability="video",
+        sub_args=["video-gen", "--format", video_format, "--aspect", aspect],
+        submit=submit,
+        allow_focus=allow_focus,
+        timeout_sec=timeout_sec,
+        task_id=task_id,
+        task_prefix="vid",
+        redacted_prompt=redacted,
+        redaction_count=redactions,
+        project_dir=project_dir,
+        helper_bin=helper_bin,
+        state_dir=state_dir,
+        platform_name=platform_name,
+        env=env,
+        runner=runner,
+    )
+
+
+def run_gemini_app_agent(
+    brief_text: str,
+    project_dir: Path,
+    *,
+    mode: str = "readonly",
+    connectors: Sequence[str] = (),
+    submit: bool = False,
+    allow_focus: bool = False,
+    timeout_sec: float = 180.0,
+    task_id: Optional[str] = None,
+    mounts_root: Optional[Path] = None,
+    manifests_root: Optional[Path] = None,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Dispatch a read-only Gemini.app agent task with sanitized snapshot and @ guards."""
+    nonce = uuid.uuid4().hex[:12]
+    tid = task_id if task_id is not None else "agent-{}-{}".format(int(time.time()), uuid.uuid4().hex[:8])
+    redacted, redactions = _load_sanitizer().redact_text(brief_text or "")
+
+    def _early_block(code: str, msg: str) -> Dict[str, Any]:
+        rcpt = _mva_base_receipt(task_id=tid if isinstance(tid, str) else "invalid", capability="agent", allow_focus=allow_focus, nonce=nonce, redaction_count=redactions)
+        return _mva_block(rcpt, code, msg)
+
+    if mode not in VALID_AGENT_MODES:
+        return _early_block("unsupported_agent_mode", "Expected one of: {}".format(", ".join(VALID_AGENT_MODES)))
+    for c in connectors or ():
+        if not isinstance(c, str) or not _CONNECTOR_NAME_RE.fullmatch(c):
+            return _early_block("invalid_connector", "Invalid connector name: {}".format(c))
+    try:
+        validate_project_dir(project_dir)
+        _check_ext_airgap(project_dir=project_dir)
+    except GeminiAppPolicyError as exc:
+        return _early_block(exc.code, exc.message)
+    mention_err = _check_at_mentions(brief_text, connectors)
+    if mention_err is None:
+        mention_err = _check_at_mentions(redacted, connectors)
+    if mention_err is not None:
+        return _early_block(mention_err, "Unauthorized or invalid '@' mention in agent brief")
+
+    prompt_body = redacted
+    snapshot_id: Optional[str] = None
+    snapshot_manifest_sha256: Optional[str] = None
+    if submit:
+        try:
+            snap = build_sanitized_snapshot(
+                project_dir,
+                tid,
+                mounts_root=mounts_root,
+                manifests_root=manifests_root,
+            )
+        except GeminiAppPolicyError as exc:
+            rcpt = _mva_base_receipt(
+                task_id=tid if isinstance(tid, str) else "invalid",
+                capability="agent",
+                allow_focus=allow_focus,
+                nonce=nonce,
+                redaction_count=redactions,
+            )
+            s_dir_blk = (state_dir if state_dir is not None else DEFAULT_STATE_DIR).expanduser().resolve()
+            out = _mva_block(rcpt, exc.code, exc.message)
+            if _SAFE_TASK_ID_RE.fullmatch(out["task_id"]):
+                try:
+                    _write_mva_receipt(s_dir_blk, out["task_id"], out)
+                except Exception:
+                    pass
+            return out
+        except Exception as exc:
+            rcpt = _mva_base_receipt(task_id=tid if isinstance(tid, str) else "invalid", capability="agent", allow_focus=allow_focus, nonce=nonce, redaction_count=redactions)
+            return _mva_block(rcpt, "snapshot_failed", str(exc)[:300])
+        snapshot_id = str(
+            snap.get("snapshot_id")
+            or (Path(str(snap["snapshot_dir"])).name if snap.get("snapshot_dir") else tid)
+        )
+        manifest_path_str = snap.get("manifest_path")
+        manifest_file = Path(str(manifest_path_str)) if manifest_path_str else None
+        if manifest_file is not None and manifest_file.is_file():
+            snapshot_manifest_sha256 = _sha256_file(manifest_file)
+        else:
+            manifest_obj = snap.get("manifest") if isinstance(snap.get("manifest"), dict) else snap
+            snapshot_manifest_sha256 = hashlib.sha256(
+                json.dumps(manifest_obj, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()
+        header = (
+            "[agy-task:{}:{}]\n"
+            "Snapshot folder (read-only sanitized copy inside connected mounts): {}\n"
+            "Do not modify files outside this snapshot.\n\n"
+        ).format(tid, nonce, snapshot_id)
+        prompt_body = header + redacted
+
+    sub_args = ["agent-send", "--nonce", nonce]
+    for c in connectors or ():
+        sub_args.extend(["--connector", c])
+    return _run_mva_submission(
+        brief_text=brief_text,
+        capability="agent",
+        sub_args=sub_args,
+        submit=submit,
+        allow_focus=allow_focus,
+        timeout_sec=timeout_sec,
+        task_id=tid,
+        task_prefix="agent",
+        nonce=nonce,
+        redacted_prompt=prompt_body,
+        redaction_count=redactions,
+        snapshot_id=snapshot_id,
+        snapshot_manifest_sha256=snapshot_manifest_sha256,
+        project_dir=project_dir,
+        helper_bin=helper_bin,
+        state_dir=state_dir,
+        platform_name=platform_name,
+        env=env,
+        runner=runner,
+    )
+
+
+def get_gemini_app_agent_status(
+    task_id: str,
+    *,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Strictly read-only status correlation by nonce against a persisted agent receipt."""
+    base = {
+        "ok": False,
+        "status": "UNKNOWN",
+        "code": "",
+        "task_id": task_id,
+        "backend": "gemini_app_native",
+        "correlated": False,
+        "local_artifact_path": None,
+        "artifact_sha256": None,
+        "auto_retried": False,
+    }
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat != "darwin":
+        base["status"] = "BLOCKED"
+        base["code"] = "unsupported_platform"
+        return base
+
+    s_dir = (state_dir if state_dir is not None else DEFAULT_STATE_DIR).expanduser().resolve()
+    receipt, err = _read_mva_receipt(s_dir, task_id)
+    if receipt is None or err is not None:
+        base["code"] = err or "receipt_not_found"
+        return base
+
+    nonce = str(receipt.get("nonce") or "")
+    local_artifact_path = receipt.get("local_artifact_path")
+    artifact_sha256 = receipt.get("artifact_sha256")
+    base["local_artifact_path"] = local_artifact_path
+    base["artifact_sha256"] = artifact_sha256
+    base["nonce"] = nonce
+    base["receipt_status"] = receipt.get("status", "UNKNOWN")
+    if not nonce:
+        base["code"] = "missing_nonce"
+        return base
+
+    h_bin = Path(helper_bin).expanduser() if helper_bin is not None else DEFAULT_EXT_HELPER_BIN
+    if not h_bin.is_file():
+        base["status"] = "BLOCKED"
+        base["code"] = "helper_not_built"
+        return base
+
+    run_fn = runner if runner is not None else subprocess.run
+    rc = 1
+    data: Dict[str, Any] = {}
+    try:
+        proc = run_fn(
+            [str(h_bin), "agent-status", "--nonce", nonce],
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            env=dict(env) if env is not None else None,
+            check=False,
+        )
+        rc = int(getattr(proc, "returncode", 1))
+        raw = str(getattr(proc, "stdout", "") or "").strip()
+        if raw:
+            try:
+                parsed = json.loads(raw.splitlines()[-1])
+                if isinstance(parsed, dict):
+                    data = parsed
+            except ValueError:
+                data = {}
+    except Exception:
+        rc = 1
+        data = {}
+
+    helper_ok = bool(rc == 0 and data.get("ok", True))
+    nm = str(data.get("nonce_match_state") or data.get("nonceMatchState") or "")
+    receipt_status = receipt.get("status", "UNKNOWN")
+    out: Dict[str, Any] = dict(base)
+    if nm == "matched":
+        out.update({
+            "ok": True,
+            "correlated": True,
+            "status": receipt_status,
+            "code": "",
+            "live_presence": data.get("live_presence"),
+            "is_running": bool(data.get("is_running", False)),
+            "task_pill_found": bool(data.get("task_pill_found", False)),
+        })
+    elif nm == "ambiguous":
+        out.update({
+            "ok": False,
+            "correlated": False,
+            "status": "UNKNOWN",
+            "code": "ambiguous_nonce_match",
+            "live_presence": data.get("live_presence"),
+            "is_running": bool(data.get("is_running", False)),
+            "task_pill_found": bool(data.get("task_pill_found", False)),
+        })
+    else:
+        out.update({
+            "ok": bool(helper_ok),
+            "correlated": False,
+            "status": receipt_status,
+            "code": "nonce_not_visible",
+            "live_state": "not_visible_in_active_view",
+            "live_presence": data.get("live_presence"),
+            "is_running": bool(data.get("is_running", False)),
+            "task_pill_found": bool(data.get("task_pill_found", False)),
+        })
+    out["local_artifact_path"] = local_artifact_path
+    out["artifact_sha256"] = artifact_sha256
+    return out
+
+
 def get_gemini_app_health(
     *,
     platform_name: Optional[str] = None,
@@ -2697,6 +3453,51 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_chat.add_argument("--ext-helper-bin", default=None)
     p_chat.add_argument("--state-dir", default=None)
     p_chat.add_argument("--json", action="store_true", default=True)
+    p_image = sub.add_parser("image")
+    p_image.add_argument("--bridge-root", default=argparse.SUPPRESS)
+    p_image.add_argument("--brief", required=True)
+    p_image.add_argument("--dir", default=None)
+    p_image.add_argument("--task-id", default=None)
+    p_image.add_argument("--submit", action="store_true", default=False)
+    p_image.add_argument("--allow-focus", action="store_true", default=False)
+    p_image.add_argument("--timeout", type=float, default=120.0)
+    p_image.add_argument("--ext-helper-bin", default=None)
+    p_image.add_argument("--state-dir", default=None)
+    p_image.add_argument("--json", action="store_true", default=True)
+    p_video = sub.add_parser("video")
+    p_video.add_argument("--bridge-root", default=argparse.SUPPRESS)
+    p_video.add_argument("--brief", required=True)
+    p_video.add_argument("--format", required=True, choices=VALID_VIDEO_FORMATS)
+    p_video.add_argument("--aspect", required=True, choices=VALID_VIDEO_ASPECTS)
+    p_video.add_argument("--dir", default=None)
+    p_video.add_argument("--task-id", default=None)
+    p_video.add_argument("--submit", action="store_true", default=False)
+    p_video.add_argument("--allow-focus", action="store_true", default=False)
+    p_video.add_argument("--timeout", type=float, default=180.0)
+    p_video.add_argument("--ext-helper-bin", default=None)
+    p_video.add_argument("--state-dir", default=None)
+    p_video.add_argument("--json", action="store_true", default=True)
+    p_agent = sub.add_parser("agent")
+    p_agent.add_argument("--bridge-root", default=argparse.SUPPRESS)
+    p_agent.add_argument("--brief", required=True)
+    p_agent.add_argument("--project", required=True)
+    p_agent.add_argument("--mode", default="readonly", choices=VALID_AGENT_MODES)
+    p_agent.add_argument("--connector", action="append", default=[])
+    p_agent.add_argument("--task-id", default=None)
+    p_agent.add_argument("--submit", action="store_true", default=False)
+    p_agent.add_argument("--allow-focus", action="store_true", default=False)
+    p_agent.add_argument("--timeout", type=float, default=180.0)
+    p_agent.add_argument("--mounts-root", default=None)
+    p_agent.add_argument("--manifests-root", default=None)
+    p_agent.add_argument("--ext-helper-bin", default=None)
+    p_agent.add_argument("--state-dir", default=None)
+    p_agent.add_argument("--json", action="store_true", default=True)
+    p_agent_status = sub.add_parser("agent-status")
+    p_agent_status.add_argument("--bridge-root", default=argparse.SUPPRESS)
+    p_agent_status.add_argument("--task-id", required=True)
+    p_agent_status.add_argument("--ext-helper-bin", default=None)
+    p_agent_status.add_argument("--state-dir", default=None)
+    p_agent_status.add_argument("--json", action="store_true", default=True)
     p_snap = sub.add_parser("snapshot-preview")
     p_snap.add_argument("--bridge-root", default=argparse.SUPPRESS)
     p_snap.add_argument("--dir", required=True)
@@ -2949,6 +3750,71 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
             state_dir=_root_or(args.state_dir, "state", DEFAULT_STATE_DIR),
         )
         return _emit(res, 0 if res.get("ok") else 2)
+    if args.action in ("image", "video", "agent"):
+        brief_text, b_err = _safe_read_handoff_file(Path(args.brief).expanduser(), max_bytes=MAX_BRIEF_BYTES)
+        if b_err or brief_text is None:
+            return _emit({"ok": False, "status": "BLOCKED", "code": "unsafe_brief_file", "error": b_err, "auto_retried": False}, 2)
+        if args.task_id is not None:
+            try:
+                _safe_task_id(args.task_id)
+            except GeminiAppPolicyError as exc:
+                return _emit({"ok": False, "status": "BLOCKED", "code": exc.code, "error": exc.message, "auto_retried": False}, 2)
+        ts_val = float(args.timeout)
+        if not (0 < ts_val <= 3600):
+            return _emit({"ok": False, "status": "BLOCKED", "code": "invalid_timeout", "error": "timeout must be in (0, 3600]", "auto_retried": False}, 2)
+        ext_bin = _root_or(args.ext_helper_bin, "bin/gemini-app-controls", DEFAULT_EXT_HELPER_BIN)
+        s_dir_arg = _root_or(args.state_dir, "state", DEFAULT_STATE_DIR)
+        if args.action == "image":
+            res = run_gemini_app_image(
+                brief_text,
+                submit=bool(args.submit),
+                allow_focus=bool(args.allow_focus),
+                timeout_sec=ts_val,
+                project_dir=Path(args.dir).expanduser() if args.dir else None,
+                task_id=args.task_id,
+                helper_bin=ext_bin,
+                state_dir=s_dir_arg,
+            )
+        elif args.action == "video":
+            res = run_gemini_app_video(
+                brief_text,
+                video_format=args.format,
+                aspect=args.aspect,
+                submit=bool(args.submit),
+                allow_focus=bool(args.allow_focus),
+                timeout_sec=ts_val,
+                project_dir=Path(args.dir).expanduser() if args.dir else None,
+                task_id=args.task_id,
+                helper_bin=ext_bin,
+                state_dir=s_dir_arg,
+            )
+        else:
+            res = run_gemini_app_agent(
+                brief_text,
+                Path(args.project).expanduser(),
+                mode=args.mode,
+                connectors=list(args.connector or []),
+                submit=bool(args.submit),
+                allow_focus=bool(args.allow_focus),
+                timeout_sec=ts_val,
+                task_id=args.task_id,
+                mounts_root=_root_or(args.mounts_root, "mounts", DEFAULT_MOUNTS_ROOT),
+                manifests_root=_root_or(args.manifests_root, "manifests", DEFAULT_MANIFESTS_ROOT),
+                helper_bin=ext_bin,
+                state_dir=s_dir_arg,
+            )
+        return _emit(res, 0 if res.get("ok") is True else 2)
+    if args.action == "agent-status":
+        try:
+            _safe_task_id(args.task_id)
+        except GeminiAppPolicyError as exc:
+            return _emit({"ok": False, "status": "UNKNOWN", "code": exc.code, "task_id": args.task_id, "backend": "gemini_app_native", "correlated": False, "auto_retried": False}, 2)
+        res = get_gemini_app_agent_status(
+            args.task_id,
+            helper_bin=_root_or(args.ext_helper_bin, "bin/gemini-app-controls", DEFAULT_EXT_HELPER_BIN),
+            state_dir=_root_or(args.state_dir, "state", DEFAULT_STATE_DIR),
+        )
+        return _emit(res, 0 if res.get("ok") is True else 2)
     if args.action == "task":
         task_prompt = args.prompt or ""
         if args.brief:
