@@ -186,16 +186,78 @@ private func findGeminiApp() -> NSRunningApplication? {
     NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID).first
 }
 
-private func primaryWindow(for app: NSRunningApplication) -> AXUIElement? {
+private enum WindowLookupResult {
+    case ok(AXUIElement)
+    case none
+    case ambiguous(Int)
+    case blockedByDialog(String)
+}
+
+private func windowLookupErrorCode(_ result: WindowLookupResult) -> String {
+    switch result {
+    case .ok:
+        return "unknown"
+    case .none:
+        return "gemini_window_not_found"
+    case .ambiguous:
+        return "ambiguous_window"
+    case .blockedByDialog:
+        return "blocked_by_dialog"
+    }
+}
+
+private func lookupPrimaryWindow(for app: NSRunningApplication) -> WindowLookupResult {
     let appElement = AXUIElementCreateApplication(app.processIdentifier)
-    guard let windows = axCopy(appElement, kAXWindowsAttribute) as? [AXUIElement],
-          !windows.isEmpty else {
-        return nil
+    // Always inspect kAXWindowsAttribute fresh: sheets/dialogs and view teardowns
+    // can replace the window list between any two AX operations.
+    guard let windows = axCopy(appElement, kAXWindowsAttribute) as? [AXUIElement] else {
+        return .none
     }
-    if let mainWindow = asAXElement(axCopy(appElement, kAXMainWindowAttribute)) {
-        return mainWindow
+
+    let interactiveOrTextRoles: Set<String> = [
+        "AXButton", "AXTextField", "AXTextArea", "AXStaticText",
+    ]
+    for window in windows {
+        let role = axRole(window)
+        if role == "AXSystemDialog" || axString(window, kAXSubroleAttribute) == "AXSystemDialog" {
+            let title = axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasControls = findFirst(in: window, maxDepth: 10, matching: { element in
+                interactiveOrTextRoles.contains(axRole(element))
+            }) != nil
+            if !title.isEmpty || hasControls {
+                return .blockedByDialog(title.isEmpty ? "AXSystemDialog" : title)
+            }
+        }
     }
-    return windows.first
+
+    let stdWindows = windows.filter { window in
+        axString(window, kAXSubroleAttribute) == "AXStandardWindow"
+    }
+    for stdWindow in stdWindows {
+        if let sheet = findFirst(in: stdWindow, maxDepth: 8, matching: { axRole($0) == "AXSheet" }) {
+            let title = axTitle(sheet).trimmingCharacters(in: .whitespacesAndNewlines)
+            return .blockedByDialog(title.isEmpty ? "AXSheet" : title)
+        }
+    }
+
+    if stdWindows.isEmpty {
+        return .none
+    }
+    if stdWindows.count > 1 {
+        return .ambiguous(stdWindows.count)
+    }
+    if let mainWindow = asAXElement(axCopy(appElement, kAXMainWindowAttribute)),
+       axString(mainWindow, kAXSubroleAttribute) == "AXStandardWindow" {
+        return .ok(mainWindow)
+    }
+    return .ok(stdWindows[0])
+}
+
+private func primaryWindow(for app: NSRunningApplication) -> AXUIElement? {
+    if case .ok(let window) = lookupPrimaryWindow(for: app) {
+        return window
+    }
+    return nil
 }
 
 private func walkElements(
@@ -592,6 +654,120 @@ private func requireLiveWindow() -> (NSRunningApplication, AXUIElement) {
         emitJSON(["ok": false, "error": "gemini_window_not_found"], exitCode: 1)
     }
     return (app, window)
+}
+
+private func requireLiveWindowResult() -> (NSRunningApplication, AXUIElement) {
+    guard AXIsProcessTrusted() else {
+        emitJSON(["ok": false, "error": "ax_not_trusted"], exitCode: 1)
+    }
+    if isScreenLocked() {
+        emitJSON(["ok": false, "error": "screen_locked"], exitCode: 1)
+    }
+    guard let app = findGeminiApp() else {
+        emitJSON(["ok": false, "error": "gemini_not_running"], exitCode: 1)
+    }
+    switch lookupPrimaryWindow(for: app) {
+    case .ok(let window):
+        return (app, window)
+    case .none:
+        emitJSON(["ok": false, "error": "gemini_window_not_found"], exitCode: 1)
+    case .ambiguous(let count):
+        emitJSON(["ok": false, "error": "ambiguous_window", "window_count": count], exitCode: 1)
+    case .blockedByDialog(let reason):
+        emitJSON(["ok": false, "error": "blocked_by_dialog", "detail": reason], exitCode: 1)
+    }
+}
+
+private func matchesViewSignature(_ view: String, in window: AXUIElement) -> Bool {
+    let contentPane = locatePanes(in: window).content ?? window
+    func hasTextAreaDesc(containing needles: [String]) -> Bool {
+        findFirst(in: contentPane, maxDepth: 16, skipSubtree: isSidebarOutline, matching: { element in
+            guard axRole(element) == "AXTextArea" else { return false }
+            let desc = axDesc(element).lowercased()
+            return needles.contains(where: { desc.contains($0.lowercased()) })
+        }) != nil
+    }
+    func hasButtonDesc(_ target: String) -> Bool {
+        findFirst(in: contentPane, maxDepth: 16, skipSubtree: isSidebarOutline, matching: { element in
+            axRole(element) == "AXButton" && axDesc(element) == target
+        }) != nil
+    }
+
+    switch view {
+    case "images":
+        return hasTextAreaDesc(containing: ["\u{521b}\u{4f5c}\u{7684}\u{56fe}\u{7247}", "Describe an image"])
+    case "videos":
+        if hasTextAreaDesc(containing: ["\u{521b}\u{4f5c}\u{7684}\u{89c6}\u{9891}", "Describe a video"]) {
+            return true
+        }
+        return hasButtonDesc("\u{89c6}\u{9891}\u{5bbd}\u{9ad8}\u{6bd4}")
+            && hasButtonDesc("\u{89c6}\u{9891}\u{683c}\u{5f0f}")
+    case "agent":
+        if findFirst(in: contentPane, maxDepth: 16, skipSubtree: isSidebarOutline, matching: { element in
+            let identifier = axID(element)
+            return identifier == "your_gemini_current_task_pill_accessibility"
+                || identifier == "your_gemini_presence_spark"
+        }) != nil {
+            return true
+        }
+        let taskComposer = findFirst(in: contentPane, maxDepth: 16, skipSubtree: isSidebarOutline, matching: { element in
+            axRole(element) == "AXTextArea"
+                && axDesc(element) == "\u{63a5}\u{4e0b}\u{6765}\u{505a}\u{4ec0}\u{4e48}\u{ff1f}"
+        }) != nil
+        return taskComposer || (hasButtonDesc("\u{5bf9}\u{8bdd}") && hasButtonDesc("\u{4efb}\u{52a1}"))
+    default:
+        return false
+    }
+}
+
+private func findOpenMenus(in window: AXUIElement) -> [AXUIElement] {
+    var menus: [AXUIElement] = []
+    walkElements(root: window, maxDepth: 20) { element, _ in
+        let role = axRole(element)
+        if role == "AXMenu" || role == "AXPopover" {
+            menus.append(element)
+        }
+        return true
+    }
+    return menus
+}
+
+private func ensureNoOpenMenus(
+    for app: NSRunningApplication,
+    allowFocus: Bool,
+    timeoutSec: Double = 1.0
+) -> Bool {
+    let deadline = Date().addingTimeInterval(max(0.0, timeoutSec))
+    while true {
+        guard case .ok(let window) = lookupPrimaryWindow(for: app) else {
+            return false
+        }
+        let openMenus = findOpenMenus(in: window)
+        if openMenus.isEmpty {
+            return true
+        }
+        for menu in openMenus {
+            _ = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
+        }
+        Thread.sleep(forTimeInterval: 0.08)
+        if case .ok(let freshWindow) = lookupPrimaryWindow(for: app),
+           findOpenMenus(in: freshWindow).isEmpty {
+            return true
+        }
+        // Escape is a global key event to Gemini's PID: only permitted when the
+        // caller explicitly allowed focus and Gemini is genuinely frontmost.
+        if allowFocus, frontmostAppInfo().pid == app.processIdentifier {
+            _ = postKeyToPID(app.processIdentifier, virtualKey: 53)
+        }
+        if Date() >= deadline {
+            break
+        }
+        Thread.sleep(forTimeInterval: 0.08)
+    }
+    guard case .ok(let window) = lookupPrimaryWindow(for: app) else {
+        return false
+    }
+    return findOpenMenus(in: window).isEmpty
 }
 
 private func isKnownNavButton(desc: String, id: String) -> Bool {
@@ -1088,39 +1264,117 @@ private func contentFingerprint(in window: AXUIElement) -> [String] {
     return items
 }
 
+private func pressAXRowFallback(_ button: AXUIElement) {
+    guard let cell = asAXElement(axCopy(button, kAXParentAttribute)) else { return }
+    // Parent may be an intermediate group or the row itself.
+    var current: AXUIElement? = cell
+    for _ in 0..<4 {
+        guard let node = current else { return }
+        if axRole(node) == "AXRow" {
+            if axActions(node).contains("AXShowDefaultUI") {
+                _ = AXUIElementPerformAction(node, "AXShowDefaultUI" as CFString)
+            }
+            _ = AXUIElementSetAttributeValue(node, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+            return
+        }
+        current = asAXElement(axCopy(node, kAXParentAttribute))
+    }
+}
+
 private func pressNavWithFallback(_ button: AXUIElement, in window: AXUIElement, before: [String]) -> AXError {
     let status = safePress(button)
     if status == .success { return .success }
     // SwiftUI AXOutline tears down rows synchronously during AXPress on some views,
-    // returning -25205/-25200 even though navigation succeeded.
-    if status == .actionUnsupported || status == .failure {
+    // returning -25205/-25200 even though navigation succeeded. Only accept a
+    // changed content fingerprint, never the mere presence of sidebar buttons.
+    if status == .attributeUnsupported || status == .failure || status == .actionUnsupported {
         Thread.sleep(forTimeInterval: 0.45)
         let after = contentFingerprint(in: window)
         if !after.isEmpty && after != before {
             return .success
         }
     }
-    if let cell = asAXElement(axCopy(button, kAXParentAttribute)) {
-        if let row = asAXElement(axCopy(cell, kAXParentAttribute)) {
-            if axRole(row) == "AXRow" {
-                if axActions(row).contains("AXShowDefaultUI") {
-                    _ = AXUIElementPerformAction(row, "AXShowDefaultUI" as CFString)
-                    Thread.sleep(forTimeInterval: 0.35)
-                    let after = contentFingerprint(in: window)
-                    if !after.isEmpty && after != before {
-                        return .success
-                    }
-                }
-                _ = AXUIElementSetAttributeValue(row, kAXSelectedAttribute as CFString, kCFBooleanTrue)
-                Thread.sleep(forTimeInterval: 0.35)
-                let after = contentFingerprint(in: window)
-                if !after.isEmpty && after != before {
-                    return .success
+    pressAXRowFallback(button)
+    Thread.sleep(forTimeInterval: 0.35)
+    let after = contentFingerprint(in: window)
+    if !after.isEmpty && after != before {
+        return .success
+    }
+    return status
+}
+
+private func navigateToView(
+    _ view: String,
+    for app: NSRunningApplication,
+    timeoutSec: Double = 3.0
+) -> (ok: Bool, error: String) {
+    guard navViewMap.contains(where: { $0.key == view }) else {
+        return (false, "invalid_view")
+    }
+    let initialLookup = lookupPrimaryWindow(for: app)
+    guard case .ok(let initialWindow) = initialLookup else {
+        return (false, windowLookupErrorCode(initialLookup))
+    }
+    if matchesViewSignature(view, in: initialWindow) {
+        return (true, "")
+    }
+    guard let sidebar = locatePanes(in: initialWindow).sidebar else {
+        return (false, "sidebar_not_found")
+    }
+    guard let button = findNavButton(forView: view, in: sidebar) else {
+        return (false, "nav_button_not_found")
+    }
+
+    let deadline = Date().addingTimeInterval(max(0.2, timeoutSec))
+    let firstStatus = safePress(button)
+    let toleratedTeardownStatuses: Set<AXError> = [.attributeUnsupported, .failure]
+    guard firstStatus == .success || firstStatus == .cannotComplete || toleratedTeardownStatuses.contains(firstStatus) else {
+        return (false, "nav_press_failed_\(firstStatus.rawValue)")
+    }
+
+    if firstStatus == .cannotComplete {
+        // One explicit retry on -25204, then rely solely on signature polling.
+        Thread.sleep(forTimeInterval: 0.12)
+        if case .ok(let freshWindow) = lookupPrimaryWindow(for: app),
+           let freshSidebar = locatePanes(in: freshWindow).sidebar,
+           let retryButton = findNavButton(forView: view, in: freshSidebar) {
+            _ = safePress(retryButton)
+        } else {
+            _ = safePress(button)
+        }
+    }
+
+    var didRowFallback = false
+    let rowFallbackAt = Date().addingTimeInterval(min(0.7, max(0.1, timeoutSec * 0.25)))
+    while true {
+        // Fresh window lookup on every poll iteration; never reuse stale windows.
+        if case .ok(let freshWindow) = lookupPrimaryWindow(for: app) {
+            if matchesViewSignature(view, in: freshWindow) {
+                return (true, "")
+            }
+            if !didRowFallback, Date() >= rowFallbackAt {
+                didRowFallback = true
+                if let freshSidebar = locatePanes(in: freshWindow).sidebar,
+                   let freshButton = findNavButton(forView: view, in: freshSidebar) {
+                    pressAXRowFallback(freshButton)
+                } else {
+                    pressAXRowFallback(button)
                 }
             }
         }
+        if Date() >= deadline {
+            break
+        }
+        Thread.sleep(forTimeInterval: 0.1)
     }
-    return status
+
+    if case .ok(let finalWindow) = lookupPrimaryWindow(for: app),
+       matchesViewSignature(view, in: finalWindow) {
+        return (true, "")
+    }
+    // -25205/-25200 are tolerated above only because this signature poll passed;
+    // reaching here means arrival was never verified.
+    return (false, "view_navigation_unverified")
 }
 
 private func handleViewProbe(view: String, restore: Bool) -> Never {
