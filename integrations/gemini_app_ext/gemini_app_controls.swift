@@ -416,10 +416,13 @@ private func checkComposerEmptyForSend(_ composer: AXUIElement) -> String? {
     return nil
 }
 
-private func clearDraft(_ composer: AXUIElement, prompt: String) {
-    guard let cur = axText(composer, kAXValueAttribute) else { return }
-    let t = { (s: String) in s.trimmingCharacters(in: .whitespacesAndNewlines) }
-    guard cur == prompt || t(cur) == t(prompt) else { return }
+private func clearDraft(_ composer: AXUIElement, prompt: String, expectedPID: pid_t) {
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(composer, &pid) == .success,
+          pid == expectedPID,
+          findGeminiApp()?.processIdentifier == expectedPID,
+          let cur = axText(composer, kAXValueAttribute),
+          cur == prompt else { return }
     _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, "" as CFTypeRef)
 }
 
@@ -686,13 +689,19 @@ private func handleModelStep(
 ) -> Never {
     let (app, window) = requireLiveWindow()
     let beforeLabel = readModelLabel(in: window)
-    var triggered = false
 
-    if let menuItem = findModelStepMenuItem(for: app, titles: titles, cmdChar: cmdChar) {
-        if axEnabled(menuItem), safePress(menuItem) == .success {
-            triggered = true
-        }
+    guard let menuItem = findModelStepMenuItem(for: app, titles: titles, cmdChar: cmdChar),
+          axBool(menuItem, kAXEnabledAttribute) == true else {
+        emitJSON([
+            "ok": false,
+            "before_label": beforeLabel,
+            "after_label": beforeLabel,
+            "changed": false,
+            "error": "menu_item_unavailable_or_disabled",
+        ], exitCode: 1)
     }
+
+    var triggered = (safePress(menuItem) == .success)
     if !triggered, allowSelectorFallback, let selector = findFirst(in: window, maxDepth: 16, skipSubtree: isSidebarOutline, matching: {
         axID($0) == "tab_stop_model_selector"
     }) {
@@ -723,11 +732,12 @@ private func handleModelStep(
     }
     let changed = !beforeLabel.isEmpty && !afterLabel.isEmpty && beforeLabel != afterLabel
     emitJSON([
-        "ok": true,
+        "ok": changed,
         "before_label": beforeLabel,
         "after_label": afterLabel,
         "changed": changed,
-    ])
+        "error": changed ? "" : "model_label_not_changed",
+    ], exitCode: changed ? 0 : 1)
 }
 
 private func handleModelNext() -> Never {
@@ -735,7 +745,7 @@ private func handleModelNext() -> Never {
         titles: ["\u{4e0b}\u{4e00}\u{4e2a}\u{6a21}\u{578b}", "Next Model", "Next model"],
         cmdChar: "]",
         allowSelectorFallback: false,
-        notFoundError: "next_model_control_not_found"
+        notFoundError: "menu_item_unavailable_or_disabled"
     )
 }
 
@@ -744,7 +754,7 @@ private func handleModelPrev() -> Never {
         titles: ["\u{4e0a}\u{4e00}\u{4e2a}\u{6a21}\u{578b}", "Previous Model", "Previous model"],
         cmdChar: "[",
         allowSelectorFallback: false,
-        notFoundError: "prev_model_control_not_found"
+        notFoundError: "menu_item_unavailable_or_disabled"
     )
 }
 
@@ -1421,7 +1431,7 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
     let baselineTexts = collectContentTexts(in: contentPane, composer: composer)
     let setStatus = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, prompt as CFTypeRef)
     guard setStatus == .success else {
-        clearDraft(composer, prompt: prompt)
+        clearDraft(composer, prompt: prompt, expectedPID: app.processIdentifier)
         restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "failed", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "composer_set_failed_\(setStatus.rawValue)", exitCode: 1)
     }
@@ -1429,19 +1439,19 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
     let readback = axString(composer, kAXValueAttribute)
     let expectedTrimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
     guard readback == prompt || readback.trimmingCharacters(in: .whitespacesAndNewlines) == expectedTrimmed else {
-        clearDraft(composer, prompt: prompt)
+        clearDraft(composer, prompt: prompt, expectedPID: app.processIdentifier)
         restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "failed", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "composer_readback_mismatch", exitCode: 1)
     }
 
     let preSendFront = frontmostAppInfo()
     if frontBefore.pid > 0 && preSendFront.pid > 0 && preSendFront.pid != frontBefore.pid {
-        clearDraft(composer, prompt: prompt)
+        clearDraft(composer, prompt: prompt, expectedPID: app.processIdentifier)
         restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "focus_changed", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: preSendFront, error: "frontmost_changed_before_send", exitCode: 1)
     }
     if tempChat && !isTempChatActive(in: window) {
-        clearDraft(composer, prompt: prompt)
+        clearDraft(composer, prompt: prompt, expectedPID: app.processIdentifier)
         restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "failed", observedMode: readObservedMode(in: window), modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "temp_chat_not_activated", exitCode: 1)
     }
@@ -1465,8 +1475,6 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
         }
     }
     guard sendAttempted else {
-        clearDraft(composer, prompt: prompt)
-        restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "maybe_sent", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "send_trigger_unconfirmed", exitCode: 1)
     }
 
@@ -1495,8 +1503,6 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
         }
     }
     guard sendConfirmed else {
-        clearDraft(composer, prompt: prompt)
-        restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "maybe_sent", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "send_not_confirmed", exitCode: 1)
     }
 
