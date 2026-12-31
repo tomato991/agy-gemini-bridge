@@ -1475,3 +1475,205 @@ class TestDotAstraFinalFourEdgeCases(PR3BaseTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPR98Round2ReviewFixes(PR3BaseTest):
+    def test_overlapping_upstream_deadlines_refcounted_patch_and_restore(self) -> None:
+        fake_orig_calls = []
+
+        def _fake_supervised(cmd, *, env, timeout_sec, is_running_fn, poll_sec=1.0):
+            fake_orig_calls.append({"cmd": list(cmd), "timeout_sec": timeout_sec, "poll_sec": poll_sec})
+            return (0, "ok", "", False)
+
+        orig_supervised = getattr(gab, "_run_supervised_upstream", None)
+        a_inside = threading.Event()
+        b_inside = threading.Event()
+        a_done = threading.Event()
+        results = {}
+
+        def _fake_run_task(proj, prompt, **kw):
+            tag = kw.get("task_id")
+            if tag == "job-A":
+                a_inside.set()
+                self.assertTrue(b_inside.wait(timeout=5.0))
+                results["A"] = gab._run_supervised_upstream(["cmdA"], env={}, timeout_sec=999.0, is_running_fn=lambda: True)
+                return {"ok": True, "status": "SUCCEEDED"}
+            b_inside.set()
+            self.assertTrue(a_done.wait(timeout=5.0))
+            results["B"] = gab._run_supervised_upstream(["cmdB"], env={}, timeout_sec=999.0, is_running_fn=lambda: True)
+            return {"ok": True, "status": "SUCCEEDED"}
+
+        with mock.patch.object(mcp, "GEMINI_APP_SINGLE_DISPATCH_RUNNER", None), \
+                mock.patch.object(gab, "_run_supervised_upstream", _fake_supervised, create=True), \
+                mock.patch.object(gab, "run_gemini_app_task", side_effect=_fake_run_task):
+            runner, _ = mcp._gemini_app_single_dispatch_runner({}, {})
+            errors = []
+
+            def _job_a():
+                try:
+                    runner({"task_id": "job-A", "prompt": "a", "remaining_timeout_s": 60.0})
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    a_done.set()
+
+            def _job_b():
+                try:
+                    self.assertTrue(a_inside.wait(timeout=5.0))
+                    runner({"task_id": "job-B", "prompt": "b", "remaining_timeout_s": 30.0})
+                except BaseException as exc:
+                    errors.append(exc)
+
+            ta = threading.Thread(target=_job_a)
+            tb = threading.Thread(target=_job_b)
+            ta.start()
+            tb.start()
+            ta.join(timeout=10.0)
+            tb.join(timeout=10.0)
+            self.assertFalse(errors, errors)
+            self.assertFalse(ta.is_alive() or tb.is_alive())
+            self.assertIs(getattr(gab, "_run_supervised_upstream", None), _fake_supervised)
+            self.assertEqual(mcp._GA_SUPERVISED_STATE["active"], 0)
+            self.assertIsNone(mcp._GA_SUPERVISED_STATE["orig"])
+            self.assertEqual(len(fake_orig_calls), 2)
+            self.assertEqual(fake_orig_calls[0]["cmd"], ["cmdA"])
+            self.assertEqual(fake_orig_calls[1]["cmd"], ["cmdB"])
+            self.assertLessEqual(fake_orig_calls[0]["timeout_sec"], 60.0)
+            self.assertGreater(fake_orig_calls[0]["timeout_sec"], 50.0)
+            self.assertLessEqual(results["B"][0], 0)
+            self.assertLessEqual(fake_orig_calls[1]["timeout_sec"], 30.0)
+            self.assertGreater(fake_orig_calls[1]["timeout_sec"], 20.0)
+
+    def test_mixed_batch_applies_bridge_wait_cap_with_pending_legacy(self) -> None:
+        self._write_prepared("ga-mix-cap", state="SUCCEEDED")
+        with mock.patch.object(autopilot, "get_job", return_value={"job_id": "legacy-pend", "status": "running"}), \
+                mock.patch.dict(os.environ, {"AGY_BRIDGE_MAX_WAIT_S": "0.4"}, clear=False):
+            os.environ.pop("AGY_BRIDGE_ALLOW_LONG_SYNC", None)
+            t0 = time.monotonic()
+            out, is_err = self._jobs({"action": "wait", "job_ids": ["ga-mix-cap", "legacy-pend"], "wait_mode": "all"})
+            elapsed = time.monotonic() - t0
+        self.assertFalse(is_err, out)
+        res = json.loads(out)
+        self.assertTrue(res.get("ok"), res)
+        self.assertTrue(res.get("timed_out"), res)
+        self.assertIn("ga-mix-cap", res.get("completed_ids") or [])
+        self.assertIn("legacy-pend", res.get("pending_ids") or [])
+        self.assertLess(elapsed, 5.0)
+        self.assertGreaterEqual(elapsed, 0.3)
+
+    def test_legacy_batch_poll_sleeps_outside_scoped_env_lock(self) -> None:
+        custom_jobs = self.tmp / "caller_jobs"
+        custom_jobs.mkdir(parents=True, exist_ok=True)
+        ctx = {"owner": "owner-A", "session_id": "sess-A", "env": {"AGY_BRIDGE_JOBS_DIR": str(custom_jobs), "PR3_TEST_ENV_OVERRIDE": "yes"}}
+        orig_env_val = os.environ.get("PR3_TEST_ENV_OVERRIDE")
+        self.assertNotEqual(orig_env_val, "yes")
+        lock_free_during_poll = threading.Event()
+        stop_probe = threading.Event()
+
+        def _probe_lock():
+            time.sleep(0.08)
+            acquired = mcp._ENV_MUTATE_LOCK.acquire(timeout=0.2)
+            if acquired:
+                lock_free_during_poll.set()
+                mcp._ENV_MUTATE_LOCK.release()
+            stop_probe.set()
+
+        def _fake_get_job(jid, include_result=True):
+            self.assertEqual(os.environ.get("PR3_TEST_ENV_OVERRIDE"), "yes")
+            self.assertEqual(os.environ.get("AGY_BRIDGE_JOBS_DIR"), str(custom_jobs))
+            return {"job_id": jid, "status": "running"}
+
+        with mock.patch.object(autopilot, "get_job", side_effect=_fake_get_job):
+            pt = threading.Thread(target=_probe_lock)
+            pt.start()
+            out, is_err = self._jobs({"action": "wait", "job_ids": ["leg-1", "leg-2"], "timeout_seconds": 0.6}, ctx=ctx)
+            pt.join(timeout=3.0)
+        self.assertFalse(is_err, out)
+        self.assertTrue(lock_free_during_poll.is_set(), "batch poll slept while holding _ENV_MUTATE_LOCK")
+        self.assertEqual(os.environ.get("PR3_TEST_ENV_OVERRIDE"), orig_env_val)
+
+    def test_toml_fallback_datetime_space_and_nested_aot_parity(self) -> None:
+        import tomllib
+        good_cases = [
+            'airgap = false\nlast_updated = 2026-12-31 12:00:00Z\n',
+            'airgap = false\nlast_updated = 2026-12-31T12:00:00+00:00\n',
+            'airgap = false\nlocal_dt = 2026-12-31 12:00:00.123\nlocal_d = 2026-12-31\nlocal_t = 12:00:00\n',
+            (
+                'airgap = false\n[[servers]]\nname = "one"\n[servers.tls]\nenabled = true\n[servers.tls.deep]\nport = 443\n'
+                '[[servers]]\nname = "two"\n[servers.tls]\nenabled = false\n[[servers.endpoints]]\nurl = "https://example.test"\n'
+            ),
+        ]
+        def _shape(v):
+            if isinstance(v, dict):
+                return {k: _shape(x) for k, x in v.items()}
+            if isinstance(v, list):
+                return [_shape(x) for x in v]
+            return "scalar"
+
+        for text in good_cases:
+            with self.subTest(text=text):
+                std = tomllib.loads(text)
+                fb = mcp._PolicyTomlParser(text).parse()
+                self.assertEqual(_shape(fb), _shape(std))
+                self.assertEqual(fb.get("airgap"), std.get("airgap"))
+        nested = mcp._PolicyTomlParser(good_cases[-1]).parse()
+        self.assertIs(nested["servers"][0]["tls"]["enabled"], True)
+        self.assertEqual(int(nested["servers"][0]["tls"]["deep"]["port"]), 443)
+        self.assertIs(nested["servers"][1]["tls"]["enabled"], False)
+        self.assertEqual(nested["servers"][1]["endpoints"][0]["url"], "https://example.test")
+
+        pol_dir = self.tmp / "proj_toml"
+        pol_dir.mkdir(parents=True, exist_ok=True)
+        pol_file = pol_dir / ".agy-bridge-policy.toml"
+        pol_file.write_text(good_cases[3], encoding="utf-8")
+        std_pol = mcp._read_ga_project_policy(pol_dir)
+        with mock.patch.dict(sys.modules, {"tomllib": None, "tomli": None}):
+            fb_pol = mcp._read_ga_project_policy(pol_dir)
+        self.assertEqual(fb_pol, std_pol)
+        self.assertFalse(fb_pol["policy_unreadable"])
+        self.assertFalse(fb_pol["airgap"])
+
+        for bad in (
+            'airgap = false\nlast_updated = 2026-12-31 12:00:00Z trailing\n',
+            'airgap = false\nlast_updated = 2026-12-31  12:00:00Z\n',
+            'airgap = false\n[[servers]]\n[servers.missing_list]\nx = 1\n[broken\n',
+        ):
+            with self.subTest(bad=bad):
+                pol_file.write_text(bad, encoding="utf-8")
+                with mock.patch.dict(sys.modules, {"tomllib": None, "tomli": None}):
+                    bad_pol = mcp._read_ga_project_policy(pol_dir)
+                self.assertTrue(bad_pol["policy_unreadable"])
+                self.assertTrue(bad_pol["airgap"])
+
+    def test_drain_lease_uses_only_explicit_or_registered_controller(self) -> None:
+        class DrainController:
+            def __init__(self):
+                self.is_draining = False
+                self.entered = 0
+
+            def try_enter(self):
+                if self.is_draining:
+                    return False
+                self.entered += 1
+                return True
+
+            def leave(self):
+                self.entered -= 1
+
+        stray = DrainController()
+        self.assertIsNotNone(stray)
+        lease, busy = mcp._acquire_ga_drain_lease({})
+        self.assertIsNone(lease)
+        self.assertFalse(busy)
+
+        try:
+            mcp.register_ga_drain_controller(stray)
+            lease2, busy2 = mcp._acquire_ga_drain_lease({})
+            self.assertIs(lease2, stray)
+            self.assertFalse(busy2)
+            stray.is_draining = True
+            lease3, busy3 = mcp._acquire_ga_drain_lease({})
+            self.assertIsNone(lease3)
+            self.assertTrue(busy3)
+        finally:
+            mcp.register_ga_drain_controller(None)

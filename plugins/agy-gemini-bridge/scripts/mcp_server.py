@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency Python 3 stdio/UDS MCP server for agy-gemini-bridge (v3.5.0)."""
 from __future__ import annotations
-import argparse, atexit, contextlib, difflib, errno, gc, hashlib, inspect, io, json, math, os, re, stat, sys, threading, time
+import argparse, atexit, contextlib, difflib, errno, hashlib, inspect, io, json, math, os, re, stat, sys, threading, time
 try:
     import fcntl as _fcntl
 except ImportError:
@@ -39,7 +39,8 @@ _GA_INFLIGHT_CONVS: Dict[str, str] = {}
 _GA_LEASE_TTL_S = 30.0
 _GA_SUPERVISED_TL = threading.local()
 _GA_SUPERVISED_LOCK = threading.Lock()
-_GA_SUPERVISED_ORIG = None
+_GA_SUPERVISED_STATE: Dict[str, Any] = {"active": 0, "orig": None, "prev": None}
+_GA_DRAIN_CONTROLLER: Optional[Any] = None
 GEMINI_APP_SINGLE_DISPATCH_RUNNER = None
 GEMINI_APP_SLEEP_FN = None
 
@@ -781,7 +782,8 @@ def _validate_ga_model_name(raw: Any) -> Optional[str]:
 
 
 def _supervised_with_deadline(cmd: Any, *, env: Any, timeout_sec: float, is_running_fn: Any, poll_sec: float = 1.0) -> Any:
-    orig = _GA_SUPERVISED_ORIG
+    with _GA_SUPERVISED_LOCK:
+        orig = _GA_SUPERVISED_STATE.get("orig")
     if orig is None:
         raise RuntimeError("supervised upstream runner unavailable")
     dl_mono = getattr(_GA_SUPERVISED_TL, "deadline_monotonic", None)
@@ -792,6 +794,39 @@ def _supervised_with_deadline(cmd: Any, *, env: Any, timeout_sec: float, is_runn
         timeout_sec = min(float(timeout_sec), remaining)
         poll_sec = min(float(poll_sec or 1.0), float(timeout_sec))
     return orig(cmd, env=env, timeout_sec=timeout_sec, is_running_fn=is_running_fn, poll_sec=poll_sec)
+
+
+@contextlib.contextmanager
+def _scoped_supervised_deadline(gab: Any, deadline_mono: float):
+    st = _GA_SUPERVISED_STATE
+    entered = False
+    with _GA_SUPERVISED_LOCK:
+        cur = getattr(gab, "_run_supervised_upstream", None)
+        if st["active"] == 0:
+            st["orig"] = cur if callable(cur) and getattr(cur, "__name__", "") != "_supervised_with_deadline" else None
+            st["prev"] = cur
+        if st["orig"] is not None:
+            if cur is not _supervised_with_deadline:
+                gab._run_supervised_upstream = _supervised_with_deadline
+            st["active"] += 1
+            entered = True
+    prev_dl = getattr(_GA_SUPERVISED_TL, "deadline_monotonic", None)
+    _GA_SUPERVISED_TL.deadline_monotonic = deadline_mono
+    try:
+        yield entered
+    finally:
+        if prev_dl is None:
+            _GA_SUPERVISED_TL.__dict__.pop("deadline_monotonic", None)
+        else:
+            _GA_SUPERVISED_TL.deadline_monotonic = prev_dl
+        if entered:
+            with _GA_SUPERVISED_LOCK:
+                st["active"] = max(0, st["active"] - 1)
+                if st["active"] == 0:
+                    if getattr(gab, "_run_supervised_upstream", None) is _supervised_with_deadline:
+                        gab._run_supervised_upstream = st["prev"]
+                    st["orig"] = None
+                    st["prev"] = None
 
 
 def _gemini_app_single_dispatch_runner(ctx: Optional[Dict[str, Any]], cfg: Dict[str, Any]) -> Tuple[Any, bool]:
@@ -809,7 +844,6 @@ def _gemini_app_single_dispatch_runner(ctx: Optional[Dict[str, Any]], cfg: Dict[
     if callable(GEMINI_APP_SINGLE_DISPATCH_RUNNER):
         return GEMINI_APP_SINGLE_DISPATCH_RUNNER, True
     def _upstream_runner(req: Dict[str, Any]) -> Dict[str, Any]:
-        global _GA_SUPERVISED_ORIG
         import gemini_app_backend as gab
         raw_rem = req.get("remaining_timeout_s") if req.get("remaining_timeout_s") is not None else req.get("timeout_seconds")
         try:
@@ -824,18 +858,7 @@ def _gemini_app_single_dispatch_runner(ctx: Optional[Dict[str, Any]], cfg: Dict[
         tmo_min_val = max(0.0001, rem_s / 60.0)
         model_name = _validate_ga_model_name(req.get("model")) if req.get("model") is not None else None
         run_env = {**os.environ, **ctx_env, "GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC": f"{max(0.2, rem_s):.3f}"}
-        prev_supervised = None
-        patched_supervised = False
-        with _GA_SUPERVISED_LOCK:
-            cur_supervised = getattr(gab, "_run_supervised_upstream", None)
-            if callable(cur_supervised) and getattr(cur_supervised, "__name__", "") != "_supervised_with_deadline":
-                prev_supervised = cur_supervised
-                _GA_SUPERVISED_ORIG = cur_supervised
-                gab._run_supervised_upstream = _supervised_with_deadline
-                patched_supervised = True
-        prev_dl = getattr(_GA_SUPERVISED_TL, "deadline_monotonic", None)
-        _GA_SUPERVISED_TL.deadline_monotonic = time.monotonic() + rem_s
-        try:
+        with _scoped_supervised_deadline(gab, time.monotonic() + rem_s):
             proj = Path(str(req["project_dir"])) if req.get("project_dir") else None
             return gab.run_gemini_app_task(
                 proj,
@@ -848,15 +871,6 @@ def _gemini_app_single_dispatch_runner(ctx: Optional[Dict[str, Any]], cfg: Dict[
                 timeout_min=tmo_min_val,
                 env=run_env,
             )
-        finally:
-            if patched_supervised:
-                with _GA_SUPERVISED_LOCK:
-                    if getattr(gab, "_run_supervised_upstream", None) is _supervised_with_deadline:
-                        gab._run_supervised_upstream = prev_supervised
-            if prev_dl is None:
-                _GA_SUPERVISED_TL.__dict__.pop("deadline_monotonic", None)
-            else:
-                _GA_SUPERVISED_TL.deadline_monotonic = prev_dl
     return _upstream_runner, False
 
 
@@ -1041,6 +1055,16 @@ class _PolicyTomlParser:
         while self.i < self.n and self.s[self.i] not in " \t\r\n,]}#":
             self.i += 1
         tok = self.s[start:self.i]
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", tok) and self.i + 1 < self.n and self.s[self.i] == " " and self.s[self.i + 1].isdigit():
+            saved_i = self.i
+            self.i += 1
+            tstart = self.i
+            while self.i < self.n and self.s[self.i] not in " \t\r\n,]}#":
+                self.i += 1
+            combined = f"{tok} {self.s[tstart:self.i]}"
+            if _TOML_DT_RE.match(combined) and ":" in combined[11:]:
+                return combined
+            self.i = saved_i
         if tok == "true":
             return True
         if tok == "false":
@@ -1128,13 +1152,21 @@ class _PolicyTomlParser:
         self.i += len(closing)
         self._end_stmt()
         cur = self.data
+        resolved: list = []
         for part in path[:-1]:
             nxt = cur.get(part)
             if nxt is None:
                 nxt = {}
                 cur[part] = nxt
+            if isinstance(nxt, list):
+                if not nxt or not isinstance(nxt[-1], dict):
+                    self._bad()
+                resolved.append((part, len(nxt) - 1))
+                cur = nxt[-1]
+                continue
             if not isinstance(nxt, dict):
                 self._bad()
+            resolved.append(part)
             cur = nxt
         last = path[-1]
         if is_arr:
@@ -1148,7 +1180,7 @@ class _PolicyTomlParser:
             lst.append(ntbl)
             self.cur = ntbl
             return
-        tkey = tuple(path)
+        tkey = tuple([*resolved, last])
         if tkey in self.explicit_tables:
             self._bad()
         self.explicit_tables.add(tkey)
@@ -1913,21 +1945,23 @@ def _has_nonblank_arg(args: Dict[str, Any], key: str) -> bool:
     return not (isinstance(v, str) and not v.strip())
 
 
+def register_ga_drain_controller(drain: Any) -> None:
+    global _GA_DRAIN_CONTROLLER
+    ok = drain is not None and callable(getattr(drain, "try_enter", None)) and callable(getattr(drain, "leave", None))
+    with _GA_LOCK:
+        _GA_DRAIN_CONTROLLER = drain if ok else None
+
+
 def _acquire_ga_drain_lease(ctx: Optional[Dict[str, Any]]) -> Tuple[Any, bool]:
     c = ctx if isinstance(ctx, dict) else {}
     explicit = c.get("drain_controller")
-    cands = []
-    if explicit is not None and callable(getattr(explicit, "try_enter", None)) and callable(getattr(explicit, "leave", None)):
-        cands = [explicit]
-    else:
-        for obj in gc.get_objects():
-            if type(obj).__name__ == "DrainController" and callable(getattr(obj, "try_enter", None)) and callable(getattr(obj, "leave", None)):
-                cands.append(obj)
-    if not cands:
+    if explicit is None:
+        with _GA_LOCK:
+            explicit = _GA_DRAIN_CONTROLLER
+    if explicit is None or not callable(getattr(explicit, "try_enter", None)) or not callable(getattr(explicit, "leave", None)):
         return None, False
-    for drain in cands:
-        if not getattr(drain, "is_draining", False) and drain.try_enter():
-            return drain, False
+    if not getattr(explicit, "is_draining", False) and explicit.try_enter():
+        return explicit, False
     return None, True
 
 
@@ -2369,6 +2403,8 @@ def _wait_mixed_ga_jobs_batch(clean_ids: list, wm: str, args: Dict[str, Any], b_
     inc = bool(args.get("include_full_text", False))
     raw_w = args.get("wait_seconds") if _has_nonblank_arg(args, "wait_seconds") else args.get("timeout_seconds")
     tmo = _clamp_gemini_app_wait_seconds(raw_w, default=120.0)
+    if any(cid not in ga_ids for cid in clean_ids):
+        tmo = min(tmo, _cap_mcp_wait_seconds(raw_w))
     dl = time.monotonic() + tmo
     term_legacy = getattr(autopilot, "_TERMINAL_JOB_STATUSES", frozenset({"done", "error", "cancelled", "failed", "not_found"}))
     cev = ctx_j.get("cancel_event") if isinstance(ctx_j, dict) else None
@@ -2399,6 +2435,26 @@ def _wait_mixed_ga_jobs_batch(clean_ids: list, wm: str, args: Dict[str, Any], b_
         if has_cev and cev.is_set():
             return _json_resp({"ok": False, "cancelled": True, "error": "Wait cancelled by notifications/cancelled", "completed_ids": done_ids, "pending_ids": pend_ids, "jobs": snaps}, is_error=True)
         time.sleep(min(0.05, rem))
+
+
+def _wait_legacy_jobs_batch_scoped(autopilot: Any, ids: list, wm: str, timeout_s: float, inc: bool, ctx_j: Dict[str, Any]) -> Dict[str, Any]:
+    raw_env = ctx_j.get("env") if isinstance(ctx_j, dict) else None
+    diff = {k: v for k, v in raw_env.items() if isinstance(k, str) and isinstance(v, str) and v and os.environ.get(k) != v} if isinstance(raw_env, dict) else {}
+    if not diff:
+        return autopilot.wait_jobs(ids, wait_mode=wm, timeout_s=timeout_s, include_full_text=inc)
+    term = getattr(autopilot, "_TERMINAL_JOB_STATUSES", frozenset({"done", "error", "cancelled", "failed", "not_found"}))
+    dl, snaps = time.monotonic() + max(0.0, float(timeout_s)), {}
+    while True:
+        done_ids, pend_ids = [], []
+        for jid in ids:
+            rec = _call_with_ctx_env(ctx_j, autopilot.get_job, jid, include_result=inc) or {"job_id": jid, "status": "not_found"}
+            snaps[jid] = rec
+            (done_ids if str(rec.get("status") or "unknown") in term else pend_ids).append(jid)
+        done = bool((wm == "any" and done_ids) or (wm == "all" and not pend_ids))
+        rem = dl - time.monotonic()
+        if done or rem <= 0.0:
+            return {"ok": True, "wait_mode": wm, "timed_out": not done, "completed_ids": done_ids, "pending_ids": pend_ids, "jobs": snaps}
+        time.sleep(min(0.2, rem))
 
 
 def _handle_jobs_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Tuple[str, bool]:
@@ -2448,7 +2504,7 @@ def _handle_jobs_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
                 ga_ids.add(cid)
         if ga_ids:
             return _wait_mixed_ga_jobs_batch(clean_ids, wm, args, b_root_j, ctx_j, autopilot, ga_ids)
-        mr = _call_with_ctx_env(ctx_j, autopilot.wait_jobs, [str(x) for x in jids], wait_mode=wm, timeout_s=_cap_mcp_wait_seconds(args.get("timeout_seconds")), include_full_text=bool(args.get("include_full_text", False)))
+        mr = _wait_legacy_jobs_batch_scoped(autopilot, [str(x) for x in jids], wm, _cap_mcp_wait_seconds(args.get("timeout_seconds")), bool(args.get("include_full_text", False)), ctx_j)
         if isinstance(mr, dict) and mr.get("ok") and isinstance(mr.get("jobs"), dict):
             _record_batch_consume_events(mr["jobs"])
         return _json_resp(mr, not bool(mr.get("ok")))
