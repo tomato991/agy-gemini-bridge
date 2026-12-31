@@ -782,33 +782,50 @@ private func findFilterMenuItem(
     button: AXUIElement,
     action: String
 ) -> AXUIElement? {
-    let predicate: (AXUIElement) -> Bool = { element in
-        guard axRole(element) == "AXMenuItem" else { return false }
-        let title = axTitle(element)
-        if matchesFilterTarget(label: title, action: action) { return true }
-        let desc = axDesc(element)
-        return matchesFilterTarget(label: desc, action: action)
+    let isContainer: (AXUIElement) -> Bool = { element in
+        let role = axRole(element)
+        return role == "AXMenu" || role == "AXPopover"
     }
-    if let item = findFirst(in: button, maxDepth: 6, matching: predicate) {
+    let itemPredicate: (AXUIElement) -> Bool = { element in
+        let role = axRole(element)
+        guard role == "AXMenuItem" || role == "AXButton" else { return false }
+        if matchesFilterTarget(label: axTitle(element), action: action) { return true }
+        return matchesFilterTarget(label: axDesc(element), action: action)
+    }
+    func findItemInContainers(inside root: AXUIElement, maxDepth: Int) -> AXUIElement? {
+        var containers: [AXUIElement] = []
+        walkElements(root: root, maxDepth: maxDepth) { element, _ in
+            if isContainer(element) { containers.append(element) }
+            return true
+        }
+        for container in containers {
+            if let item = findFirst(in: container, maxDepth: maxDepth, matching: itemPredicate) {
+                return item
+            }
+        }
+        return nil
+    }
+    if let item = findItemInContainers(inside: button, maxDepth: 16) {
+        return item
+    }
+    if let menu = findOpenFilterMenu(for: app, window: window, button: button),
+       let item = findFirst(in: menu, maxDepth: 10, matching: itemPredicate) {
         return item
     }
     let appElement = AXUIElementCreateApplication(app.processIdentifier)
     if let windows = axCopy(appElement, kAXWindowsAttribute) as? [AXUIElement] {
         for win in windows where !CFEqual(win, window) {
-            if let item = findFirst(in: win, maxDepth: 8, matching: predicate) {
+            if let item = findItemInContainers(inside: win, maxDepth: 16) {
                 return item
             }
         }
     }
-    for child in axChildren(appElement) {
-        let role = axRole(child)
-        if role == "AXMenu" || role == "AXPopover" {
-            if let item = findFirst(in: child, maxDepth: 6, matching: predicate) {
-                return item
-            }
+    for child in axChildren(appElement) where isContainer(child) {
+        if let item = findFirst(in: child, maxDepth: 10, matching: itemPredicate) {
+            return item
         }
     }
-    return findFirst(in: window, maxDepth: 16, matching: predicate)
+    return findItemInContainers(inside: window, maxDepth: 16)
 }
 
 private func findOpenFilterMenu(
@@ -820,17 +837,21 @@ private func findOpenFilterMenu(
         let role = axRole(element)
         return role == "AXMenu" || role == "AXPopover"
     }
-    if let menu = findFirst(in: button, maxDepth: 4, matching: isMenuOrPopover) {
+    if let menu = findFirst(in: button, maxDepth: 16, matching: isMenuOrPopover) {
         return menu
     }
     let appElement = AXUIElementCreateApplication(app.processIdentifier)
     for child in axChildren(appElement) where isMenuOrPopover(child) {
         return child
     }
+    if let sidebar = locatePanes(in: window).sidebar,
+       let menu = findFirst(in: sidebar, maxDepth: 16, matching: isMenuOrPopover) {
+        return menu
+    }
     if let windows = axCopy(appElement, kAXWindowsAttribute) as? [AXUIElement] {
         for win in windows where !CFEqual(win, window) {
             if isMenuOrPopover(win) { return win }
-            if let menu = findFirst(in: win, maxDepth: 4, matching: isMenuOrPopover) {
+            if let menu = findFirst(in: win, maxDepth: 16, matching: isMenuOrPopover) {
                 return menu
             }
         }
@@ -846,20 +867,25 @@ private func dismissOpenFilterMenu(
 ) {
     let activeWindow = primaryWindow(for: app) ?? window
     var candidateMenu: AXUIElement?
-    if let item, let parent = asAXElement(axCopy(item, kAXParentAttribute)) {
-        let role = axRole(parent)
-        if role == "AXMenu" || role == "AXPopover" {
-            candidateMenu = parent
+    if let item {
+        var current: AXUIElement? = item
+        for _ in 0..<8 {
+            guard let node = current,
+                  let parent = asAXElement(axCopy(node, kAXParentAttribute)) else { break }
+            let role = axRole(parent)
+            if role == "AXMenu" || role == "AXPopover" {
+                candidateMenu = parent
+                break
+            }
+            current = parent
         }
     }
     if candidateMenu == nil {
         candidateMenu = findOpenFilterMenu(for: app, window: activeWindow, button: button)
     }
     guard let menu = candidateMenu else { return }
-    if axActions(menu).contains(kAXCancelAction as String) {
-        if AXUIElementPerformAction(menu, kAXCancelAction as CFString) == .success {
-            return
-        }
+    if AXUIElementPerformAction(menu, kAXCancelAction as CFString) == .success {
+        return
     }
     guard findOpenFilterMenu(for: app, window: activeWindow, button: button) != nil else { return }
     guard frontmostAppInfo().pid == app.processIdentifier else { return }
