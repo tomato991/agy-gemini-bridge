@@ -818,6 +818,13 @@ def relay_via_http_api(prompt, *, base_url, api_key, model, timeout_s=120.0, cfg
         raise RuntimeError("HTTP API returned empty text response")
     return text
 
+def is_gemini_app_enabled(cfg: Any) -> bool:
+    """Strictly check opt-in gemini-app config; fail closed on missing or non-bool values."""
+    if not isinstance(cfg, dict):
+        return False
+    ga = cfg.get("gemini_app")
+    return (isinstance(ga, dict) and ga.get("enabled") is True) or (cfg.get("gemini_app_enabled") is True)
+
 def build_model_cascade(primary_model, primary_thinking, *, task_type="research", has_files_or_diff=False, has_attachments=False, prompt_chars=0, local_healthy=False, api_available=False, primary_pool=None, cfg=None):
     c = cfg or {}
     lm = str(c.get("local_llm_model") or DEFAULT_LOCAL_LLM_MODEL).strip() or DEFAULT_LOCAL_LLM_MODEL
@@ -844,6 +851,8 @@ def build_model_cascade(primary_model, primary_thinking, *, task_type="research"
         raw.append(("local-llm", lm, "Low"))
     dedup, seen = [], set()
     for p_n, m_n, t_l in raw:
+        if p_n == "gemini-app":
+            continue
         if (k := (p_n, m_n.strip().lower())) not in seen:
             seen.add(k)
             dedup.append((p_n, m_n, t_l))
@@ -857,15 +866,31 @@ def _tgt(pn, ch, m, t, tn, in_max, ai=None, au=None):
 
 def select_execution_plan(*, prompt, task_type="research", files=None, diff=False, total_attachment_bytes=0, model=None, thinking=None, mode="auto", source="cli", bridge_root=None, cfg=None, allow_live_probe=True, platform_name=None):
     c, fl = dict(cfg or {}), list(files) if files else []
-    profile = detect_host_capability_profile(platform_name, cfg=c, allow_live_probe=allow_live_probe, write_cache=True)
-    c.update({k: v for k, v in profile.items() if k.startswith("local_llm_")})
     has_att, ptxt, tn, mn = bool(fl or diff or total_attachment_bytes > 0), prompt or "", (task_type or "research").strip().lower(), (mode or "auto").strip().lower()
     in_max = int(c.get("inline_payload_max_bytes", DEFAULT_INLINE_PAYLOAD_MAX_BYTES) or 0)
     re_max = int(c.get("reingest_max_chars", DEFAULT_REINGEST_MAX_CHARS) or 0)
+    att_mode, tk = ("none" if not has_att else ("all-inline" if total_attachment_bytes <= in_max else "hybrid-single-bundle")), ("heavy" if tn in _HEAVY_TASKS else ("execution" if tn in _EXEC_TASKS else "everyday"))
+    if mn == "gemini-app":
+        if not is_gemini_app_enabled(c):
+            raise ValueError("gemini_app_disabled")
+        eff_plat = str(platform_name or sys.platform).strip().lower()
+        if eff_plat != "darwin":
+            raise ValueError("gemini_app_unsupported_platform")
+        ga_cfg = c.get("gemini_app")
+        if bool(c.get("airgap")) or (isinstance(ga_cfg, dict) and bool(ga_cfg.get("airgap"))):
+            raise ValueError("gemini_app_airgap_blocked")
+        td_m, td_t = _TIER_DEF[tk]
+        def_m = str(c.get(f"default_{tk}_model") or td_m).strip() or td_m
+        def_t = str(c.get(f"default_{tk}_thinking") or td_t).strip() or td_t
+        cm = (model or def_m).strip()
+        ct = (thinking or ("High" if (model and "hydrogen" in model.lower()) else def_t)).strip()
+        prim = _tgt("gemini-app", "gemini-app", cm, ct, tn, in_max)
+        return ExecutionPlan(prim, (), att_mode, re_max, f"explicit_mode_gemini_app:{source}")
+    profile = detect_host_capability_profile(platform_name, cfg=c, allow_live_probe=allow_live_probe, write_cache=True)
+    c.update({k: v for k, v in profile.items() if k.startswith("local_llm_")})
     loc_m = str(c.get("local_llm_model") or DEFAULT_LOCAL_LLM_MODEL).strip() or DEFAULT_LOCAL_LLM_MODEL
     loc_u = str(c.get("local_llm_url") or DEFAULT_LOCAL_LLM_URL).strip() or DEFAULT_LOCAL_LLM_URL
     loc_ttl = float(c.get("local_llm_health_ttl_s", DEFAULT_LOCAL_HEALTH_TTL_S) or 0)
-    att_mode, tk = ("none" if not has_att else ("all-inline" if total_attachment_bytes <= in_max else "hybrid-single-bundle")), ("heavy" if tn in _HEAVY_TASKS else ("execution" if tn in _EXEC_TASKS else "everyday"))
     if (model is None or not str(model).strip()) and tn in _FAST_WEB_TASK_TYPES:
         def_m, def_t = "4 Hydrogen", "High"
     else:
@@ -900,7 +925,7 @@ def select_execution_plan(*, prompt, task_type="research", files=None, diff=Fals
         prim, rsn = _tgt("web-gemini", w_ch, cm, ct, tn, in_max, p_idx, p_url), (f"explicit_mode_{mn}:{source}" if mn in _WEB_CHS else f"auto_web_gemini:{elig_r}")
     casc = build_model_cascade(prim.model, prim.thinking, task_type=tn, has_files_or_diff=has_att, has_attachments=has_att, prompt_chars=len(ptxt), local_healthy=loc_ok, api_available=api_ok, primary_pool=prim.pool, cfg=c)
     fb_list = [_tgt("web-gemini", prim.channel, prim.model, prim.thinking, tn, in_max, ai, au) for ai, au in h_accts[1:]] if (prim.pool == "web-gemini" and len(h_accts) > 1) else []
-    fb_list.extend(_tgt("web-gemini", w_ch, cm2, ct2, tn, in_max, p_idx, p_url) if cp2 == "web-gemini" else _tgt(cp2, cp2, cm2, ct2, tn, in_max) for cp2, cm2, ct2 in casc[1:])
+    fb_list.extend(_tgt("web-gemini", w_ch, cm2, ct2, tn, in_max, p_idx, p_url) if cp2 == "web-gemini" else _tgt(cp2, cp2, cm2, ct2, tn, in_max) for cp2, cm2, ct2 in casc[1:] if cp2 != "gemini-app" and prim.pool != "gemini-app")
     for target in (prim, *fb_list):
         if target.pool == "local-llm":
             target.local_llm_url = loc_u

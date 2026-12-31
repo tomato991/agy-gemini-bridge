@@ -12,6 +12,9 @@ SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18
 MAX_FRAME_BYTES, _PROC_ROOT, _UNSET = 16 * 1024 * 1024, "/proc", object()
 _VALID_PRESETS = ("wish-plan", "wish-audit", "wish-implement", "wish-debug", "wish-compress", "wish-patch")
 _SAFE_SOURCE_RE = re.compile(r"^[a-z0-9_.-]{1,40}\Z")
+_GEMINI_APP_MODES = frozenset({"readonly", "edit"})
+_SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,96}\Z")
+GEMINI_APP_SINGLE_DISPATCH_RUNNER = None
 
 def _resolve_run_source(args: Dict[str, Any], default: str) -> str:
     raw = args.get("source")
@@ -284,6 +287,12 @@ TOOL_DEFINITIONS = [
         "no_cache": _prop("boolean", "Bypass TTL response cache.", default=False), "background": _prop("boolean", "Dispatch detached background job."),
         "reuse_existing": _prop("boolean", "Reuse existing Chrome/Web Gemini tab."), "no_launch": _prop("boolean", "Never launch new browser."),
         "timeout_seconds": _prop("integer", "Timeout in seconds (default 360 for 4 Neon/XHigh/files up to 900s, 240 for 4 Hydrogen High, 180 for Low override)."),
+        "gemini_app_mode": _prop("string", "Opt-in gemini-app mode when explicitly passing mode='gemini-app' (requires config opt-in).", enum=("readonly", "edit"), default="readonly"),
+        "owner": _prop("string", "Optional owner binding for explicit gemini-app jobs."),
+        "session_id": _prop("string", "Optional caller session ID binding for explicit gemini-app jobs."),
+        "conv_id": _prop("string", "Optional Gemini.app conversation ID for followup."),
+        "task_id": _prop("string", "Optional Gemini.app task/snapshot ID."),
+        "allow_upstream_autocontinue": _prop("boolean", "Explicitly allow upstream auto-continue when no single-dispatch runner is enabled."),
         "trigger_id": _prop("string", "Optional trigger correlation ID."), "decision_id": _prop("string", "Optional decision correlation ID."),
         "role": _prop("string", "Optional target role label."), "toolSummary": _prop("string", "Optional brief 2-5 word summary."),
     }, ["prompt"]),
@@ -326,6 +335,129 @@ def _handle_autopilot_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     handlers = {"off": lambda: autopilot.autopilot_disable(stop_daemon=bool(args.get("stop_daemon", False))), "status": autopilot.autopilot_status, "pools": lambda: fn() if callable(fn := getattr(autopilot, "autopilot_pools", None)) else {"ok": True, "status": autopilot.autopilot_status()}, "daemon_start": lambda: autopilot.trigger_background_warm_daemon(force=True)}
     return _json_resp(handlers[act]()) if act in handlers else (_fmt_err(f"Unknown autopilot action: {act!r}", "Valid actions: on, off, status, pools, hybrid, enforce, advisory, sensitivity, daemon_start, daemon_stop, daemon_reset."), True)
 
+def _merge_gemini_app_guard_cfg(cfg: Dict[str, Any], ap_mod: Any) -> Dict[str, Any]:
+    out = dict(cfg or {})
+    raw: Dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        from _bridge_util import load_guard_config_file as _lgcf
+        loaded = _lgcf(ap_mod.guard_config_path())
+        if isinstance(loaded, dict):
+            raw = loaded
+    if "gemini_app" not in out and "gemini_app" in raw:
+        out["gemini_app"] = raw["gemini_app"]
+    if "gemini_app_enabled" not in out and "gemini_app_enabled" in raw:
+        out["gemini_app_enabled"] = raw["gemini_app_enabled"]
+    if "airgap" not in out and "airgap" in raw:
+        out["airgap"] = raw["airgap"]
+    return out
+
+def _gemini_app_jobs_dir(bridge_root: Path) -> Path:
+    return Path(bridge_root) / "00_STATE" / "gemini_app_jobs"
+
+def _gemini_app_job_path(bridge_root: Path, job_id: str) -> Path:
+    jid = str(job_id or "").strip()
+    fname = f"{jid}.json" if _SAFE_JOB_ID_RE.fullmatch(jid) else f"h-{hashlib.sha256(jid.encode('utf-8')).hexdigest()[:32]}.json"
+    return _gemini_app_jobs_dir(bridge_root) / fname
+
+def _write_json_0600(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(OSError):
+        os.chmod(str(path.parent), 0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    raw = json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, raw)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(str(tmp), 0o600)
+    os.replace(str(tmp), str(path))
+    with contextlib.suppress(OSError):
+        dfd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
+def _read_json_file(path: Path) -> Optional[Dict[str, Any]]:
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        if path.is_file() and isinstance(d := json.loads(path.read_text(encoding="utf-8")), dict):
+            return d
+    return None
+
+def _list_gemini_app_job_records(bridge_root: Path) -> list:
+    jdir = _gemini_app_jobs_dir(bridge_root)
+    out = []
+    if jdir.is_dir():
+        for p in jdir.glob("*.json"):
+            if isinstance(rec := _read_json_file(p), dict):
+                out.append(rec)
+    out.sort(key=lambda r: float(r.get("updated_ts") or r.get("created_ts") or 0.0), reverse=True)
+    return out
+
+def _find_gemini_app_followup_record(bridge_root: Path, conv_id: Optional[str], task_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    recs = _list_gemini_app_job_records(bridge_root)
+    if conv_id:
+        for rec in recs:
+            if rec.get("conv_id") == conv_id:
+                return rec
+    if task_id:
+        for rec in recs:
+            if rec.get("task_id") == task_id:
+                return rec
+    return None
+
+def _validate_gemini_app_followup(bridge_root: Path, *, conv_id: Optional[str], session_hash: str, owner: str, ga_mode: str, task_id: Optional[str] = None) -> Optional[str]:
+    if not conv_id and not task_id:
+        return None
+    rec = _find_gemini_app_followup_record(bridge_root, conv_id, task_id)
+    if rec is None:
+        return None
+    if rec.get("channel") != "gemini-app":
+        return "followup_binding_mismatch:channel"
+    if rec.get("session_hash") != session_hash:
+        return "followup_binding_mismatch:session_hash"
+    if rec.get("owner") != owner:
+        return "followup_binding_mismatch:owner"
+    if task_id and rec.get("task_id") and rec.get("task_id") != task_id:
+        return "followup_binding_mismatch:task_id"
+    if conv_id and rec.get("conv_id") and rec.get("conv_id") != conv_id:
+        return "followup_binding_mismatch:conv_id"
+    prior_mode = str(rec.get("mode") or "readonly").strip().lower()
+    if prior_mode == "readonly" and ga_mode == "edit":
+        return "followup_mode_escalation_denied:readonly->edit"
+    if prior_mode != ga_mode:
+        return "followup_binding_mismatch:mode"
+    return None
+
+def _gemini_app_single_dispatch_runner(ctx: Optional[Dict[str, Any]], cfg: Dict[str, Any]) -> Tuple[Any, bool]:
+    if isinstance(ctx, dict):
+        for k in ("gemini_app_dispatcher", "single_dispatch_runner", "gemini_app_runner"):
+            cand = ctx.get(k)
+            if callable(cand):
+                return cand, k in ("gemini_app_dispatcher", "single_dispatch_runner") or ctx.get("single_dispatch_enabled") is True
+    if callable(GEMINI_APP_SINGLE_DISPATCH_RUNNER):
+        return GEMINI_APP_SINGLE_DISPATCH_RUNNER, True
+    ga_cfg = cfg.get("gemini_app") if isinstance(cfg, dict) else None
+    sd_cfg = isinstance(ga_cfg, dict) and (ga_cfg.get("single_dispatch_enabled") is True)
+    if isinstance(ctx, dict) and callable(ctx.get("runner")):
+        return ctx["runner"], sd_cfg or ctx.get("single_dispatch_enabled") is True
+    def _upstream_runner(req: Dict[str, Any]) -> Dict[str, Any]:
+        import gemini_app_backend as gab
+        tmo_s = float(req.get("timeout_seconds") or 600.0)
+        proj = Path(str(req["project_dir"])) if req.get("project_dir") else None
+        return gab.run_gemini_app_task(
+            proj,
+            str(req.get("prompt") or ""),
+            task_id=req.get("task_id"),
+            conv_id=req.get("conv_id"),
+            allow_edit=req.get("mode") == "edit",
+            require_single_dispatch=False,
+            timeout_min=max(0.05, tmo_s / 60.0),
+        )
+    return _upstream_runner, sd_cfg
+
 def _parse_run_args(args, b_mod, ap_mod, ctx=None):
     if not (prompt := _s(args, "prompt")):
         return None, _fmt_err("Missing required parameter: 'prompt'", "Pass prompt='...' to run.")
@@ -339,7 +471,36 @@ def _parse_run_args(args, b_mod, ap_mod, ctx=None):
     diff = bool(args.get("diff", False))
     m, th, def_tmo = ap_mod.resolve_model_routing(cfg, task_type=tt, files=fl, diff=diff, model=_s(args, "model") or None, thinking=_s(args, "thinking") or None, source="mcp_run")
     mode, tr = _s(args, "mode", "auto"), _s(args, "transport", "auto")
+    mode_norm = mode.strip().lower()
     proj = _s(args, "project") or (str(ctx["cwd"]) if ctx.get("cwd") and (fl or diff or tr == "github-mcp") else None)
+    ga_mode = "readonly"
+    ga_session_hash: Optional[str] = None
+    ga_owner = ""
+    conv_id = _s(args, "conv_id") or None
+    task_id_arg = _s(args, "task_id") or None
+    allow_upstream_autocontinue = args.get("allow_upstream_autocontinue") is True
+    if mode_norm == "gemini-app":
+        import pool_router
+        cfg = _merge_gemini_app_guard_cfg(cfg, ap_mod)
+        if not pool_router.is_gemini_app_enabled(cfg):
+            return None, _json_resp({"ok": False, "error": "gemini_app_disabled", "channel": "gemini-app"}, is_error=True)[0]
+        if proj:
+            with contextlib.suppress(Exception):
+                import tomllib
+                pol_file = Path(proj) / ".agy-bridge-policy.toml"
+                if pol_file.is_file() and isinstance(toml_d := tomllib.loads(pol_file.read_text(encoding="utf-8")), dict):
+                    if toml_d.get("airgap") is True or str(toml_d.get("tier") or "").strip().lower() == "airgap":
+                        cfg = {**cfg, "airgap": True}
+        plat_ovr = (ctx.get("platform_name") if isinstance(ctx, dict) else None) or args.get("platform_name") or None
+        try:
+            pool_router.select_execution_plan(prompt=prompt, task_type=tt, files=fl, diff=diff, model=_s(args, "model") or None, thinking=_s(args, "thinking") or None, mode="gemini-app", source="mcp_run", cfg=cfg, allow_live_probe=False, platform_name=plat_ovr)
+        except ValueError as exc:
+            return None, _json_resp({"ok": False, "error": str(exc), "channel": "gemini-app"}, is_error=True)[0]
+        raw_gam = args.get("gemini_app_mode")
+        ga_mode = "readonly" if raw_gam is None or (isinstance(raw_gam, str) and not raw_gam.strip()) else str(raw_gam).strip().lower()
+        if ga_mode not in _GEMINI_APP_MODES:
+            return None, _json_resp({"ok": False, "error": "invalid_gemini_app_mode", "gemini_app_mode": raw_gam, "allowed": sorted(_GEMINI_APP_MODES)}, is_error=True)[0]
+        mode = "gemini-app"
     eff_tmo = int(vfn(def_tmo, files=fl, project=proj)) if callable(vfn := getattr(ap_mod, "compute_volume_aware_timeout", None)) else int(def_tmo)
     exp_tmo = max(10, min(900, int(args["timeout_seconds"]))) if args.get("timeout_seconds") is not None else None
     pol_nl, rnl, rre = ap_mod.effective_no_launch(cfg=cfg), args.get("no_launch"), args.get("reuse_existing")
@@ -347,6 +508,11 @@ def _parse_run_args(args, b_mod, ap_mod, ctx=None):
     trig, dec, sh, off = _resolve_attribution_ids(_s(args, "trigger_id") or None, _s(args, "decision_id") or None, ctx=ctx)
     cm = _resolve_caller_meta(ctx)
     agy_sid = _s(args, "agy_session_id") or cm.get("conversation_id") or cm.get("root_conversation_id") or cm.get("root_session_hash") or sh
+    if mode_norm == "gemini-app":
+        raw_sid = _s(args, "session_id") or (str(ctx.get("session_id") or "").strip() if isinstance(ctx, dict) else "")
+        sid_basis = raw_sid or str(sh or "") or str(agy_sid or "") or "default-session"
+        ga_session_hash = hashlib.sha256(sid_basis.encode("utf-8")).hexdigest()[:32]
+        ga_owner = _s(args, "owner") or str(cm.get("caller_kind") or "") or "default"
     art_sha = _s(args, "artifact_content_sha256") or hashlib.sha256(f"{tt}|{prompt}".encode("utf-8", errors="ignore")).hexdigest()
     return {
         "prompt": prompt, "title": _s(args, "title") or prompt.splitlines()[0][:64].strip() or "Bridge Task",
@@ -359,6 +525,8 @@ def _parse_run_args(args, b_mod, ap_mod, ctx=None):
         "caller_meta": cm, "agy_session_id": agy_sid, "artifact_content_sha256": art_sha,
         "source": _resolve_run_source(args, "") or None,
         "is_synthetic": bool(args.get("synthetic", False)) or (os.environ.get("AGY_BRIDGE_SYNTHETIC") == "1"),
+        "gemini_app_mode": ga_mode, "ga_session_hash": ga_session_hash, "ga_owner": ga_owner,
+        "conv_id": conv_id, "task_id": task_id_arg, "allow_upstream_autocontinue": allow_upstream_autocontinue,
     }, None
 
 def _make_run_ns(p, b_mod):
@@ -406,11 +574,95 @@ def _wait_slots(ap, b_root, is_h, lock_ff):
             return False
     return _are_all_browser_slots_busy(ap, b_root, is_heavy=is_h)
 
+def _handle_gemini_app_run(p: Dict[str, Any], args: Dict[str, Any], ctx: Optional[Dict[str, Any]]) -> Tuple[str, bool]:
+    b_root = Path(str(ctx["bridge_root"])).expanduser().resolve() if isinstance(ctx, dict) and ctx.get("bridge_root") else resolve_bridge_root(None)
+    conv_id = p.get("conv_id") or None
+    task_id = p.get("task_id") or None
+    ferr = _validate_gemini_app_followup(b_root, conv_id=conv_id, task_id=task_id, session_hash=str(p["ga_session_hash"]), owner=str(p["ga_owner"]), ga_mode=str(p["gemini_app_mode"]))
+    if ferr is not None:
+        return _json_resp({"ok": False, "error": ferr, "channel": "gemini-app"}, is_error=True)
+    runner, sd_enabled = _gemini_app_single_dispatch_runner(ctx, p["cfg"])
+    if not sd_enabled and not p.get("allow_upstream_autocontinue"):
+        return _json_resp({"ok": False, "error": "single_dispatch_unavailable", "code": "single_dispatch_unavailable", "channel": "gemini-app", "hint": "Enable a single-dispatch runner or explicitly pass allow_upstream_autocontinue=true."}, is_error=True)
+    jid = f"ga-{uuid4_hex()[:16]}"
+    now_ts = time.time()
+    rec: Dict[str, Any] = {
+        "job_id": jid,
+        "channel": "gemini-app",
+        "mode": str(p["gemini_app_mode"]),
+        "session_hash": str(p["ga_session_hash"]),
+        "owner": str(p["ga_owner"]),
+        "task_id": task_id,
+        "conv_id": conv_id,
+        "state": "PREPARED",
+        "status": "running",
+        "auto_retried": False,
+        "created_ts": now_ts,
+        "updated_ts": now_ts,
+    }
+    jpath = _gemini_app_job_path(b_root, jid)
+    _write_json_0600(jpath, rec)
+    req = {
+        "job_id": jid,
+        "prompt": p["prompt"],
+        "project_dir": p.get("project"),
+        "channel": "gemini-app",
+        "mode": str(p["gemini_app_mode"]),
+        "session_hash": str(p["ga_session_hash"]),
+        "owner": str(p["ga_owner"]),
+        "task_id": task_id,
+        "conv_id": conv_id,
+        "timeout_seconds": p["timeout_s"],
+    }
+    rec.update({"state": "SENT", "updated_ts": time.time()})
+    _write_json_0600(jpath, rec)
+    try:
+        out = runner(req)
+    except BaseException as exc:
+        rec.update({"state": "FAILED", "status": "error", "error": f"{type(exc).__name__}: {exc}", "updated_ts": time.time()})
+        _write_json_0600(jpath, rec)
+        return _json_resp({"ok": False, "job_id": jid, "channel": "gemini-app", "state": "FAILED", "error": rec["error"]}, is_error=True)
+    res_dict = dict(out) if isinstance(out, dict) else {"ok": True, "result": out}
+    if res_dict.get("conv_id") and not rec.get("conv_id"):
+        rec["conv_id"] = str(res_dict["conv_id"])
+    ok = bool(res_dict.get("ok", True))
+    rec.update({"state": "SUCCEEDED" if ok else "FAILED", "status": "done" if ok else "error", "updated_ts": time.time()})
+    if res_dict.get("error"):
+        rec["error"] = str(res_dict["error"])
+    _write_json_0600(jpath, rec)
+    return _json_resp({"ok": ok, "job_id": jid, "channel": "gemini-app", "mode": rec["mode"], "conv_id": rec["conv_id"], "task_id": rec["task_id"], "state": rec["state"], "status": rec["status"], **{k: v for k, v in res_dict.items() if k not in ("ok", "job_id", "channel", "mode", "conv_id", "task_id", "state", "status")}}, is_error=not ok)
+
+def _list_gemini_app_job_rows(b_root: Path, prefix: str = "") -> list:
+    rows = [{"job_id": r.get("job_id"), "channel": "gemini-app", "status": r.get("status") or "running", "state": r.get("state"), "mode": r.get("mode"), "conv_id": r.get("conv_id"), "task_id": r.get("task_id"), "updated_ts": r.get("updated_ts")} for r in _list_gemini_app_job_records(b_root)]
+    return [r for r in rows if str(r.get("job_id") or "").startswith(prefix)] if prefix else rows
+
+def _handle_gemini_app_jobs_tool(args: Dict[str, Any], b_root: Path, act: str) -> Optional[Tuple[str, bool]]:
+    jid = _s(args, "job_id")
+    if not jid:
+        return None
+    jpath = _gemini_app_job_path(b_root, jid)
+    if not jpath.is_file():
+        return None
+    rec = _read_json_file(jpath)
+    if not isinstance(rec, dict) or rec.get("channel") != "gemini-app":
+        return None
+    if act == "status":
+        return _json_resp({"ok": True, "job": rec, "job_id": jid, "state": rec.get("state"), "status": rec.get("status"), "channel": "gemini-app", "mode": rec.get("mode")})
+    if act == "cancel":
+        if str(rec.get("state") or "") == "PREPARED":
+            rec.update({"state": "CANCELLED", "status": "cancelled", "updated_ts": time.time()})
+            _write_json_0600(jpath, rec)
+            return _json_resp({"ok": True, "job_id": jid, "state": "CANCELLED", "status": "cancelled"})
+        return _json_resp({"ok": True, "job_id": jid, "state": rec.get("state"), "status": rec.get("status"), "already_sent": True})
+    return None
+
 def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Tuple[str, bool]:
     import autopilot, bridge
     p, err = _parse_run_args(args, bridge, autopilot, ctx=ctx)
     if err is not None or p is None:
         return err or "Invalid run arguments", True
+    if p.get("mode") == "gemini-app":
+        return _handle_gemini_app_run(p, args, ctx)
     try:
         import analytics as _analytics
         eff_role = _analytics.normalize_role_label(_s(args, "role") or p["model"])
@@ -566,9 +818,18 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None)
 def _handle_jobs_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     import autopilot
     act = _s(args, "action", "list").lower()
+    ctx_j = getattr(_DISPATCH_CTX, "current", None) or {}
+    b_root_j = Path(str(args["bridge_root"])).expanduser().resolve() if args.get("bridge_root") else (Path(str(ctx_j["bridge_root"])).expanduser().resolve() if isinstance(ctx_j, dict) and ctx_j.get("bridge_root") else resolve_bridge_root(None))
     if act == "list":
-        jobs = autopilot.list_jobs(limit=max(1, min(100, int(args.get("limit") or 20))), status_filter=args.get("status_filter") or None, prefix=_s(args, "prefix") or None)
-        return _json_resp({"ok": True, "count": len(jobs), "jobs": jobs})
+        lim = max(1, min(100, int(args.get("limit") or 20)))
+        ga_list = _list_gemini_app_job_rows(b_root_j, _s(args, "prefix"))
+        jobs = autopilot.list_jobs(limit=lim, status_filter=args.get("status_filter") or None, prefix=_s(args, "prefix") or None)
+        combined = (ga_list + list(jobs or []))[:lim]
+        return _json_resp({"ok": True, "count": len(combined), "jobs": combined})
+    if act in ("status", "cancel"):
+        ga_hit = _handle_gemini_app_jobs_tool(args, b_root_j, act)
+        if ga_hit is not None:
+            return ga_hit
     if act == "handoff":
         import bridge
         ctx = getattr(_DISPATCH_CTX, "current", None) or {}
