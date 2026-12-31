@@ -1,7 +1,7 @@
 # Gemini.app Integration Architecture, Verification Ledger, and Roadmap
 
 Status: authoritative engineering reference and phased roadmap.
-Baseline commit: `d7f2a4d` (PR #97 review/audit hardening on top of merged PR #96 `7daa2ea`).
+Baseline commit: PR #97 merged at `6e7ef9a` (review/audit hardening on top of merged PR #96 `7daa2ea`; pre-merge review head `d7f2a4d`).
 Probed application: `/Applications/Gemini.app`, bundle `com.google.GeminiMacOS`, version `1.159.5.1849`.
 Capability SSOT: `integrations/gemini_app_ext/capabilities.json` (`agy_gemini_app_capabilities/1`).
 
@@ -260,7 +260,7 @@ PR-3 Option B replaces reliance on upstream auto-continue with a bridge-owned di
 
 ### 6.1 Sequence Overview
 
-`PR #96 (merged 7daa2ea) -> PR #97 (open, review/audit hardening) -> PR-3 (planned: pool_router + mcp_server opt-in, Option B wrapper, durable lifecycle) -> PR-4 (planned: live single-dispatch proof, route --exec opt-in, connector guides and receipt-gated promotion)`
+`PR #96 (merged 7daa2ea) -> PR #97 (merged 6e7ef9a, review/audit hardening) -> PR-3 (planned: pool_router + mcp_server opt-in, Option B wrapper, durable lifecycle) -> PR-4 (planned: live single-dispatch proof, route --exec opt-in, connector guides and receipt-gated promotion)`
 
 ### 6.2 PR #96: Vendored Foundation and Task Mode Firewall (Merged `7daa2ea`)
 
@@ -272,7 +272,7 @@ Delivered:
 
 Exit gate status: met for PR-1 scope (foundation, checksums, policy negative controls, lint, and PR review). Live dispatch remained intentionally disabled at that gate.
 
-### 6.3 PR #97: Runtime, Companion, Registry, and Review/Audit Hardening (Open; Current HEAD `d7f2a4d`)
+### 6.3 PR #97: Runtime, Companion, Registry, and Review/Audit Hardening (Merged `6e7ef9a`; pre-merge review head `d7f2a4d`)
 
 Delivered scope:
 
@@ -285,7 +285,7 @@ Delivered scope:
 - `gemini_readonly_mcp.py` (`ping` protocol method and tool, `get_capabilities` cap 50, `read_public_receipt` bounded and permission-checked) with strict JSON duplicate-key rejection and 64 KiB line limit.
 - Option A upstream retry disclosure, follow-up manifest validation, `result.md` link/hardlink/size checks in both modes, `--brief` bounded safe reads, atomic snapshot `mkdir`, global AX lock, real `slots_free`, unified diff handling for missing-newline and empty-file changes, and `auto_retried` consistency on follow-ups.
 
-Remaining exit gates before PR #97 merge/promotion:
+PR #97 merged at `6e7ef9a`. Remaining post-merge exit gates before live promotion:
 
 1. `/opt/homebrew/bin/python3.11 bridge_lint.py --repo .` passes 11/11; unit suites (`tests/test_gemini_app_backend.py`, DX/invariant suites) and CI (including macOS `geminidock-swift-smoke`) are green; `git diff --check` is clean; `git diff integrations/geminidock/` is 0 bytes.
 2. Live baseline remains honestly `21/120 LIVE_VERIFIED` unless a specific pending item in Section 4.2 has its own new live receipt. `agent_home`, `sidebar-filter`, `model-prev`, and `sidebar-toggle` do not get promoted by unit stubs.

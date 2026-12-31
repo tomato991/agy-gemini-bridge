@@ -334,6 +334,229 @@ class RouteExecutorCliTests(unittest.TestCase):
                 run_mock.assert_not_called()
 
 
+class RouteExecutorPr99FixTests(unittest.TestCase):
+    def setUp(self):
+        self.env_patcher = mock.patch.dict(os.environ, {}, clear=True)
+        self.env_patcher.start()
+        self.addCleanup(self.env_patcher.stop)
+
+    def test_gem_and_gems_planner_only_without_valid_gem_url(self):
+        for feature in ("gem", "gems"):
+            for execute_flag in (False, True):
+                with self.subTest(feature=feature, execute=execute_flag):
+                    runner = mock.Mock()
+                    res = route_executor.execute_route(
+                        feature, prompt="review my code", execute=execute_flag, runner=runner
+                    )
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["code"], "planner_only_missing_gem_url")
+                    self.assertFalse(res["executed"])
+                    self.assertEqual(res["argv"], [])
+                    self.assertEqual(res["attempts"], 0)
+                    runner.assert_not_called()
+
+    def test_gem_with_explicit_valid_gem_url_builds_canonical_argv(self):
+        url = "https://gemini.google.com/gem/example123"
+        runner = mock.Mock(return_value=_completed([], 0, stdout="gem reply"))
+        res = route_executor.execute_route(
+            "gem",
+            prompt="review my code",
+            execute=True,
+            runner=runner,
+            which=lambda name: None,
+            gem_url=url,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["argv"], ["agy-bridge", "run", "--gem-url", url, "review my code"])
+        self.assertNotIn("gems", res["argv"])
+        self.assertEqual(runner.call_count, 1)
+
+        bad = route_executor.execute_route(
+            "gems", prompt="x", execute=True, gem_url="not-a-valid-url", runner=runner
+        )
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["code"], "invalid_gem_url")
+        self.assertEqual(runner.call_count, 1)
+
+    def test_scheduled_planner_only_never_passes_prompt_as_action(self):
+        for feature in ("scheduled", "schedule"):
+            with self.subTest(feature=feature):
+                runner = mock.Mock()
+                res = route_executor.execute_route(
+                    feature, prompt="run daily summary", execute=True, runner=runner
+                )
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["code"], "planner_only_structured_action_required")
+                self.assertFalse(res["executed"])
+                self.assertEqual(res["argv"], [])
+                runner.assert_not_called()
+
+    def test_tts_and_audio_planner_only_never_invoke_t2i(self):
+        for feature in ("tts", "audio"):
+            with self.subTest(feature=feature):
+                runner = mock.Mock()
+                res = route_executor.execute_route(
+                    feature, prompt="read this aloud", execute=True, runner=runner
+                )
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["code"], "planner_only_tts_command")
+                self.assertIn("gflow-cli TTS workflow", res["hint"])
+                self.assertNotIn("t2i", res["argv"])
+                self.assertEqual(res["argv"], [])
+                runner.assert_not_called()
+
+    def test_deep_research_660s_budget_default_and_overrides(self):
+        runner = mock.Mock(return_value=_completed([], 0, stdout="done"))
+        res_dr = route_executor.execute_route(
+            "deep-research", prompt="topic", execute=True, runner=runner, which=lambda name: None
+        )
+        self.assertTrue(res_dr["ok"])
+        self.assertEqual(runner.call_args.kwargs["timeout"], 660.0)
+        self.assertEqual(res_dr["timeout_sec"], 660.0)
+
+        res_img = route_executor.execute_route(
+            "image", prompt="cube", execute=True, runner=runner, which=lambda name: None
+        )
+        self.assertTrue(res_img["ok"])
+        self.assertEqual(runner.call_args.kwargs["timeout"], 300.0)
+
+        res_ov = route_executor.execute_route(
+            "deep-research", prompt="topic", execute=True, runner=runner, timeout_sec=42.0
+        )
+        self.assertTrue(res_ov["ok"])
+        self.assertEqual(runner.call_args.kwargs["timeout"], 42.0)
+
+        res_legacy = route_executor.execute_route(
+            "deep-research", prompt="topic", execute=True, runner=runner, timeout=55.0
+        )
+        self.assertEqual(runner.call_args.kwargs["timeout"], 55.0)
+        self.assertEqual(res_legacy["timeout_sec"], 55.0)
+
+    def test_cli_timeout_and_gem_url_options_forwarded(self):
+        fake = _completed(["x"], 0, stdout="ok")
+        with mock.patch("shutil.which", return_value=None):
+            with mock.patch("subprocess.run", return_value=fake) as run_mock:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = route_executor.main([
+                        "--feature", "deep-research",
+                        "--prompt", "topic",
+                        "--timeout", "725",
+                        "--exec",
+                        "--json",
+                    ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(run_mock.call_args.kwargs["timeout"], 725.0)
+
+        url = "https://gemini.google.com/gem/abc"
+        with mock.patch("shutil.which", return_value=None):
+            with mock.patch("subprocess.run", return_value=fake) as run_mock:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = route_executor.main([
+                        "--feature", "gem",
+                        "--prompt", "hello",
+                        "--gem-url", url,
+                        "--exec",
+                        "--json",
+                    ])
+        self.assertEqual(rc, 0)
+        self.assertIn("--gem-url", run_mock.call_args.args[0])
+        self.assertIn(url, run_mock.call_args.args[0])
+
+    def test_rc0_prose_mentioning_quota_succeeds_and_rc1_stdout_quota_flagged(self):
+        ok_runner = mock.Mock(return_value=_completed(
+            [], 0, stdout="Your API quota and 429 budget usage are healthy", stderr=""
+        ))
+        res = route_executor.execute_route("image", prompt="draw", execute=True, runner=ok_runner)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["code"], "executed")
+        self.assertFalse(res.get("quota_limited", False))
+
+        fail_runner = mock.Mock(return_value=_completed([], 1, stdout="quota exceeded on account", stderr=""))
+        fail_res = route_executor.execute_route("image", prompt="draw", execute=True, runner=fail_runner)
+        self.assertFalse(fail_res["ok"])
+        self.assertEqual(fail_res["code"], "quota_exhausted")
+
+    def test_web_relay_retry_telemetry_reports_bridge_failover_honestly(self):
+        ok_runner = mock.Mock(return_value=_completed([], 0, stdout="answer"))
+        res_ok = route_executor.execute_route("deep-research", prompt="q", execute=True, runner=ok_runner)
+        self.assertTrue(res_ok["ok"])
+        self.assertIsNone(res_ok["retried"])
+        self.assertEqual(res_ok["child_retry_policy"], "bridge_account_failover")
+
+        err_runner = mock.Mock(return_value=_completed([], 1, stderr="upstream error"))
+        res_err = route_executor.execute_route("deep-research", prompt="q", execute=True, runner=err_runner)
+        self.assertFalse(res_err["ok"])
+        self.assertEqual(res_err["code"], "exec_failed")
+        self.assertIsNone(res_err["retried"])
+        self.assertEqual(res_err["child_retry_policy"], "bridge_account_failover")
+
+        to_runner = mock.Mock(side_effect=subprocess.TimeoutExpired(["agy-bridge"], 660))
+        res_to = route_executor.execute_route("deep-research", prompt="q", execute=True, runner=to_runner)
+        self.assertEqual(res_to["code"], "exec_timeout")
+        self.assertIsNone(res_to["retried"])
+        self.assertEqual(res_to["child_retry_policy"], "bridge_account_failover")
+
+        gflow_runner = mock.Mock(return_value=_completed([], 0, stdout="ok"))
+        res_gf = route_executor.execute_route("image", prompt="x", execute=True, runner=gflow_runner)
+        self.assertIs(res_gf["retried"], False)
+
+        pre_block_runner = mock.Mock()
+        res_block = route_executor.execute_route(
+            "deep-research", prompt="q", execute=True, airgap=True, runner=pre_block_runner
+        )
+        self.assertIs(res_block["retried"], False)
+        pre_block_runner.assert_not_called()
+
+    def test_repo_airgap_true_policy_blocks_image_and_malformed_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pol = Path(tmp) / ".agy-bridge-policy.toml"
+            pol.write_text("airgap = true\n", encoding="utf-8")
+            runner = mock.Mock()
+            res = route_executor.execute_route(
+                "image", prompt="draw", execute=True, cwd=tmp, runner=runner
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "airgap_blocked")
+            self.assertTrue(res["airgap"])
+            self.assertFalse(res["executed"])
+            runner.assert_not_called()
+
+            pol.write_text("airgap = false\n", encoding="utf-8")
+            ok_runner = mock.Mock(return_value=_completed([], 0, stdout="ok"))
+            ok_res = route_executor.execute_route(
+                "image", prompt="draw", execute=True, cwd=tmp, runner=ok_runner
+            )
+            self.assertTrue(ok_res["ok"])
+            self.assertFalse(ok_res["airgap"])
+            self.assertEqual(ok_runner.call_count, 1)
+
+            for bad_text in ("airgap = maybe\n", "airgap = 'yes'\n", "[[[unclosed\n"):
+                with self.subTest(bad_text=bad_text):
+                    pol.write_text(bad_text, encoding="utf-8")
+                    bad_runner = mock.Mock()
+                    bad_res = route_executor.execute_route(
+                        "image", prompt="draw", execute=True, cwd=tmp, runner=bad_runner
+                    )
+                    self.assertFalse(bad_res["ok"])
+                    self.assertEqual(bad_res["code"], "policy_invalid")
+                    self.assertFalse(bad_res["executed"])
+                    bad_runner.assert_not_called()
+
+            pol.unlink()
+            target = Path(tmp) / "external-policy.toml"
+            target.write_text("airgap = false\n", encoding="utf-8")
+            pol.symlink_to(target)
+            link_runner = mock.Mock()
+            link_res = route_executor.execute_route(
+                "image", prompt="draw", execute=True, cwd=tmp, runner=link_runner
+            )
+            self.assertFalse(link_res["ok"])
+            self.assertEqual(link_res["code"], "policy_invalid")
+            link_runner.assert_not_called()
+
+
 class ConnectorGuidesSsotTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
