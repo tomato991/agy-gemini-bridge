@@ -68,9 +68,15 @@ private func axCopy(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
     return value
 }
 
+private func axText(_ element: AXUIElement, _ attribute: String) -> String? {
+    guard let value = axCopy(element, attribute) else { return nil }
+    if let s = value as? String { return s }
+    if let a = value as? NSAttributedString { return a.string }
+    return nil
+}
+
 private func axString(_ element: AXUIElement, _ attribute: String) -> String {
-    guard let value = axCopy(element, attribute) else { return "" }
-    return (value as? String) ?? ""
+    axText(element, attribute) ?? ""
 }
 
 private func axBool(_ element: AXUIElement, _ attribute: String) -> Bool? {
@@ -80,8 +86,8 @@ private func axBool(_ element: AXUIElement, _ attribute: String) -> Bool? {
     return nil
 }
 
-private func asAXUIElement(_ ref: CFTypeRef) -> AXUIElement? {
-    guard CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+private func asAXElement(_ ref: CFTypeRef?) -> AXUIElement? {
+    guard let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
     return unsafeBitCast(ref, to: AXUIElement.self)
 }
 
@@ -186,8 +192,7 @@ private func primaryWindow(for app: NSRunningApplication) -> AXUIElement? {
           !windows.isEmpty else {
         return nil
     }
-    if let main = axCopy(appElement, kAXMainWindowAttribute),
-       let mainWindow = asAXUIElement(main) {
+    if let mainWindow = asAXElement(axCopy(appElement, kAXMainWindowAttribute)) {
         return mainWindow
     }
     return windows.first
@@ -411,14 +416,20 @@ private func checkComposerEmptyForSend(_ composer: AXUIElement) -> String? {
     return nil
 }
 
+private func clearDraft(_ composer: AXUIElement, prompt: String) {
+    guard let cur = axText(composer, kAXValueAttribute) else { return }
+    let t = { (s: String) in s.trimmingCharacters(in: .whitespacesAndNewlines) }
+    guard cur == prompt || t(cur) == t(prompt) else { return }
+    _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, "" as CFTypeRef)
+}
+
 private func findModelStepMenuItem(
     for app: NSRunningApplication,
     titles: [String],
     cmdChar targetCmdChar: String
 ) -> AXUIElement? {
     let appElement = AXUIElementCreateApplication(app.processIdentifier)
-    guard let menuBarRef = axCopy(appElement, kAXMenuBarAttribute),
-          let menuBar = asAXUIElement(menuBarRef) else { return nil }
+    guard let menuBar = asAXElement(axCopy(appElement, kAXMenuBarAttribute)) else { return nil }
     return findFirst(in: menuBar, maxDepth: 5) { element in
         guard axRole(element) == "AXMenuItem" else { return false }
         let title = axTitle(element)
@@ -678,7 +689,7 @@ private func handleModelStep(
     var triggered = false
 
     if let menuItem = findModelStepMenuItem(for: app, titles: titles, cmdChar: cmdChar) {
-        if safePress(menuItem) == .success {
+        if axEnabled(menuItem), safePress(menuItem) == .success {
             triggered = true
         }
     }
@@ -723,7 +734,7 @@ private func handleModelNext() -> Never {
     handleModelStep(
         titles: ["\u{4e0b}\u{4e00}\u{4e2a}\u{6a21}\u{578b}", "Next Model", "Next model"],
         cmdChar: "]",
-        allowSelectorFallback: true,
+        allowSelectorFallback: false,
         notFoundError: "next_model_control_not_found"
     )
 }
@@ -825,8 +836,7 @@ private func dismissOpenFilterMenu(
 ) {
     let activeWindow = primaryWindow(for: app) ?? window
     var candidateMenu: AXUIElement?
-    if let item, let parentRef = axCopy(item, kAXParentAttribute),
-       let parent = asAXUIElement(parentRef) {
+    if let item, let parent = asAXElement(axCopy(item, kAXParentAttribute)) {
         let role = axRole(parent)
         if role == "AXMenu" || role == "AXPopover" {
             candidateMenu = parent
@@ -841,8 +851,8 @@ private func dismissOpenFilterMenu(
             return
         }
     }
-    guard frontmostAppInfo().pid == app.processIdentifier else { return }
     guard findOpenFilterMenu(for: app, window: activeWindow, button: button) != nil else { return }
+    guard frontmostAppInfo().pid == app.processIdentifier else { return }
     _ = postKeyToPID(app.processIdentifier, virtualKey: 53)
 }
 
@@ -946,7 +956,7 @@ private func handleSidebarFilter(action: String) -> Never {
 }
 
 private func handleSidebarToggle() -> Never {
-    let (_, window) = requireLiveWindow()
+    let (app, window) = requireLiveWindow()
     let sidebarBefore = (locatePanes(in: window).sidebar != nil)
     guard let toggleButton = findFirst(in: window, maxDepth: 16, skipSubtree: isSidebarOutline, matching: {
         axRole($0) == "AXButton" && axID($0) == "sidebar_toggle"
@@ -973,18 +983,20 @@ private func handleSidebarToggle() -> Never {
     let deadline = Date().addingTimeInterval(0.8)
     while Date() < deadline {
         Thread.sleep(forTimeInterval: 0.1)
-        sidebarAfter = (locatePanes(in: window).sidebar != nil)
+        let freshWindow = primaryWindow(for: app) ?? window
+        sidebarAfter = (locatePanes(in: freshWindow).sidebar != nil)
         if sidebarAfter != sidebarBefore {
             break
         }
     }
     let changed = (sidebarAfter != sidebarBefore)
     emitJSON([
-        "ok": true,
+        "ok": changed,
         "sidebar_before": sidebarBefore,
         "sidebar_after": sidebarAfter,
         "changed": changed,
-    ])
+        "error": changed ? "" : "sidebar_toggle_not_verified",
+    ], exitCode: changed ? 0 : 1)
 }
 
 private func findNavButton(forView view: String, in sidebar: AXUIElement) -> AXUIElement? {
@@ -1026,10 +1038,8 @@ private func pressNavWithFallback(_ button: AXUIElement, in window: AXUIElement,
             return .success
         }
     }
-    if let parentRef = axCopy(button, kAXParentAttribute),
-       let cell = asAXUIElement(parentRef) {
-        if let grandParentRef = axCopy(cell, kAXParentAttribute),
-           let row = asAXUIElement(grandParentRef) {
+    if let cell = asAXElement(axCopy(button, kAXParentAttribute)) {
+        if let row = asAXElement(axCopy(cell, kAXParentAttribute)) {
             if axRole(row) == "AXRow" {
                 if axActions(row).contains("AXShowDefaultUI") {
                     _ = AXUIElementPerformAction(row, "AXShowDefaultUI" as CFString)
@@ -1060,7 +1070,7 @@ private func handleViewProbe(view: String, restore: Bool) -> Never {
             "error": "invalid_view",
         ], exitCode: 1)
     }
-    let (_, window) = requireLiveWindow()
+    let (app, window) = requireLiveWindow()
     let (sidebarPane, _) = locatePanes(in: window)
     guard let sidebar = sidebarPane else {
         emitJSON([
@@ -1097,7 +1107,8 @@ private func handleViewProbe(view: String, restore: Bool) -> Never {
 
     Thread.sleep(forTimeInterval: 0.45)
 
-    let (_, contentPane) = locatePanes(in: window)
+    let postWindow = primaryWindow(for: app) ?? window
+    let (_, contentPane) = locatePanes(in: postWindow)
     var controls: [[String: Any]] = []
     if let contentPane {
         let probeAttrs = [kAXRoleAttribute, "AXIdentifier", kAXDescriptionAttribute, kAXHelpAttribute]
@@ -1126,7 +1137,8 @@ private func handleViewProbe(view: String, restore: Bool) -> Never {
     }
 
     if restore && view != "new-chat" {
-        if let freshSidebar = locatePanes(in: window).sidebar {
+        let restoreWindow = primaryWindow(for: app) ?? postWindow
+        if let freshSidebar = locatePanes(in: restoreWindow).sidebar {
             if let prevID = previousSelectedConvID,
                let prevButton = findFirst(in: freshSidebar, maxDepth: 12, matching: { axID($0) == prevID }) {
                 _ = safePress(prevButton)
@@ -1256,6 +1268,8 @@ private func postKeyToPID(_ pid: pid_t, virtualKey: CGKeyCode) -> Bool {
           let keyUp = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false) else {
         return false
     }
+    keyDown.flags = []
+    keyUp.flags = []
     keyDown.postToPid(pid)
     Thread.sleep(forTimeInterval: 0.05)
     keyUp.postToPid(pid)
@@ -1407,6 +1421,7 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
     let baselineTexts = collectContentTexts(in: contentPane, composer: composer)
     let setStatus = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, prompt as CFTypeRef)
     guard setStatus == .success else {
+        clearDraft(composer, prompt: prompt)
         restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "failed", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "composer_set_failed_\(setStatus.rawValue)", exitCode: 1)
     }
@@ -1414,16 +1429,19 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
     let readback = axString(composer, kAXValueAttribute)
     let expectedTrimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
     guard readback == prompt || readback.trimmingCharacters(in: .whitespacesAndNewlines) == expectedTrimmed else {
+        clearDraft(composer, prompt: prompt)
         restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "failed", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "composer_readback_mismatch", exitCode: 1)
     }
 
     let preSendFront = frontmostAppInfo()
     if frontBefore.pid > 0 && preSendFront.pid > 0 && preSendFront.pid != frontBefore.pid {
+        clearDraft(composer, prompt: prompt)
         restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "focus_changed", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: preSendFront, error: "frontmost_changed_before_send", exitCode: 1)
     }
     if tempChat && !isTempChatActive(in: window) {
+        clearDraft(composer, prompt: prompt)
         restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "failed", observedMode: readObservedMode(in: window), modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "temp_chat_not_activated", exitCode: 1)
     }
@@ -1436,9 +1454,18 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
         sendAttempted = (AXUIElementPerformAction(composer, kAXConfirmAction as CFString) == .success)
     }
     if !sendAttempted {
-        sendAttempted = postReturnToPID(app.processIdentifier)
+        if axBool(composer, kAXFocusedAttribute) != true {
+            _ = AXUIElementSetAttributeValue(composer, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        let nowFront = frontmostAppInfo()
+        if axBool(composer, kAXFocusedAttribute) == true,
+           nowFront.pid == app.processIdentifier {
+            sendAttempted = postReturnToPID(app.processIdentifier)
+        }
     }
     guard sendAttempted else {
+        clearDraft(composer, prompt: prompt)
         restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "maybe_sent", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "send_trigger_unconfirmed", exitCode: 1)
     }
@@ -1455,8 +1482,9 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
             break
         }
         let activeComposer = findComposer(in: activePane)
-        let currentComposerVal = activeComposer.map { axString($0, kAXValueAttribute) } ?? ""
-        if currentComposerVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let activeComposer,
+           let v = axText(activeComposer, kAXValueAttribute),
+           v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             sendConfirmed = true
             break
         }
@@ -1467,6 +1495,7 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
         }
     }
     guard sendConfirmed else {
+        clearDraft(composer, prompt: prompt)
         restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "maybe_sent", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "send_not_confirmed", exitCode: 1)
     }
@@ -1589,8 +1618,7 @@ private func handleSearchOpen() -> Never {
 
 private func findSettingsMenuItem(for app: NSRunningApplication) -> AXUIElement? {
     let appElement = AXUIElementCreateApplication(app.processIdentifier)
-    guard let menuBarRef = axCopy(appElement, kAXMenuBarAttribute),
-          let menuBar = asAXUIElement(menuBarRef) else { return nil }
+    guard let menuBar = asAXElement(axCopy(appElement, kAXMenuBarAttribute)) else { return nil }
     let titles: Set<String> = [
         "\u{8bbe}\u{7f6e}",
         "\u{8bbe}\u{7f6e}\u{2026}",
