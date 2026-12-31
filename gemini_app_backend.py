@@ -2637,6 +2637,7 @@ def _run_mva_submission(
     platform_name: Optional[str],
     env: Optional[Dict[str, str]],
     runner: Optional[Callable[..., Any]],
+    connectors: Sequence[str] = (),
 ) -> Dict[str, Any]:
     plat = platform_name if platform_name is not None else sys.platform
     s_dir = (state_dir if state_dir is not None else DEFAULT_STATE_DIR).expanduser().resolve()
@@ -2652,6 +2653,10 @@ def _run_mva_submission(
         snapshot_id=snapshot_id,
         snapshot_manifest_sha256=snapshot_manifest_sha256,
     )
+    if capability == "agent":
+        receipt["connectors_allowed"] = list(connectors or ())
+        receipt["sandboxed"] = False
+        receipt["os_sandbox"] = False
     persist = bool(submit)
     try:
         _safe_task_id(tid)
@@ -2799,6 +2804,13 @@ def _run_mva_submission(
             "local_artifact_path": None,
             "artifact_sha256": None,
         })
+        if capability == "agent" and submit and status == "RENDERED" and data.get("nonce_found") is not True:
+            receipt.update({
+                "ok": False,
+                "status": "SUBMITTED" if receipt["submitted"] else "MAYBE_SENT",
+                "code": "unverified_task_identity",
+                "error": "Task nonce not verified in rendered output",
+            })
 
     if persist:
         try:
@@ -2919,8 +2931,14 @@ def run_gemini_app_agent(
     tid = task_id if task_id is not None else "agent-{}-{}".format(int(time.time()), uuid.uuid4().hex[:8])
     redacted, redactions = _load_sanitizer().redact_text(brief_text or "")
 
+    def _agent_fields(rcpt: Dict[str, Any]) -> Dict[str, Any]:
+        rcpt["connectors_allowed"] = list(connectors or ())
+        rcpt["sandboxed"] = False
+        rcpt["os_sandbox"] = False
+        return rcpt
+
     def _early_block(code: str, msg: str) -> Dict[str, Any]:
-        rcpt = _mva_base_receipt(task_id=tid if isinstance(tid, str) else "invalid", capability="agent", allow_focus=allow_focus, nonce=nonce, redaction_count=redactions)
+        rcpt = _agent_fields(_mva_base_receipt(task_id=tid if isinstance(tid, str) else "invalid", capability="agent", allow_focus=allow_focus, nonce=nonce, redaction_count=redactions))
         return _mva_block(rcpt, code, msg)
 
     if mode not in VALID_AGENT_MODES:
@@ -2962,7 +2980,7 @@ def run_gemini_app_agent(
                 redaction_count=redactions,
             )
             s_dir_blk = (state_dir if state_dir is not None else DEFAULT_STATE_DIR).expanduser().resolve()
-            out = _mva_block(rcpt, exc.code, exc.message)
+            out = _mva_block(_agent_fields(rcpt), exc.code, exc.message)
             if _SAFE_TASK_ID_RE.fullmatch(out["task_id"]):
                 try:
                     _write_mva_receipt(s_dir_blk, out["task_id"], out)
@@ -2971,7 +2989,7 @@ def run_gemini_app_agent(
             return out
         except Exception as exc:
             rcpt = _mva_base_receipt(task_id=tid if isinstance(tid, str) else "invalid", capability="agent", allow_focus=allow_focus, nonce=nonce, redaction_count=redactions)
-            return _mva_block(rcpt, "snapshot_failed", str(exc)[:300])
+            return _mva_block(_agent_fields(rcpt), "snapshot_failed", str(exc)[:300])
         snapshot_id = str(
             snap.get("snapshot_id")
             or (Path(str(snap["snapshot_dir"])).name if snap.get("snapshot_dir") else tid)
@@ -3015,6 +3033,7 @@ def run_gemini_app_agent(
         platform_name=platform_name,
         env=env,
         runner=runner,
+        connectors=connectors,
     )
 
 
