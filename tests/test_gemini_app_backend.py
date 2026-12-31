@@ -426,6 +426,73 @@ class TestGeminiAppBackend(unittest.TestCase):
         self.assertEqual(chk["status"], "SKIP")
         self.assertEqual(chk["id"], "gemini_app")
 
+    def test_capabilities_registry_route_mcp_and_open_guards(self) -> None:
+        reg = gab.load_capabilities_registry()
+        self.assertEqual(reg["counts"]["first_party_tools"], 59)
+        self.assertEqual(reg["counts"]["bundled_mcp_connectors"], 9)
+        self.assertEqual(reg["counts"]["total_entries"], 120)
+        q_mcp = gab.query_capabilities(layer=3)
+        self.assertGreaterEqual(q_mcp["matched_count"], 10)
+        mcp_info = gab.list_bundled_mcp_connectors()
+        self.assertTrue(mcp_info["ok"])
+        self.assertEqual(gab.route_gemini_feature("image")["owner"], "gflow-cli")
+        self.assertEqual(gab.route_gemini_feature("deep-research")["owner"], "web_relay")
+        self.assertEqual(gab.route_gemini_feature("gif")["owner"], "gemini-app")
+        self.assertEqual(gab.route_gemini_feature("screen-share")["owner"], "SKIP")
+        # Focus opt-in and strict ID validation.
+        self.assertEqual(gab.open_gemini_view("videos", allow_focus=False, platform_name="darwin")["code"], "focus_opt_in_required")
+        self.assertEqual(gab.open_gemini_view("bad", allow_focus=True, platform_name="darwin")["code"], "invalid_view")
+        self.assertEqual(gab.open_gemini_conversation("../../etc", allow_focus=True, platform_name="darwin")["code"], "invalid_conv_id")
+        seen_cmds = []
+        ok_open = gab.open_gemini_conversation(
+            "sidebar.conversation.c_0123456789abcdef",
+            allow_focus=True,
+            platform_name="darwin",
+            runner=lambda cmd, **_kw: (seen_cmds.append(cmd), subprocess.CompletedProcess(cmd, 0, "", ""))[1],
+        )
+        self.assertTrue(ok_open["ok"])
+        self.assertEqual(seen_cmds[0][-1], "googlegemini://conversation/c_0123456789abcdef")
+
+    def test_preset_high_risk_gate_brief_guard_and_snap_toctou(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("ok\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+
+            # High-risk preset blocked without --allow-high-risk.
+            blk = gab.run_gemini_app_preset("macos-script", proj, "say hi", allow_high_risk=False)
+            self.assertEqual(blk["code"], "high_risk_opt_in_required")
+            self.assertFalse(blk["auto_retried"])
+
+            # Existing snapshot dir fails closed without leaving orphan manifest.
+            m_root = base / "mounts"
+            o_root = base / "manifests"
+            (m_root / "dup-dir").mkdir(parents=True)
+            with self.assertRaises(gab.GeminiAppPolicyError) as ctx:
+                gab.build_sanitized_snapshot(proj, "dup-dir", mounts_root=m_root, manifests_root=o_root, env={}, home_dir=base / "h")
+            self.assertEqual(ctx.exception.code, "snapshot_exists")
+            self.assertFalse((o_root / "dup-dir.json").exists())
+
+            # CLI --brief symlink rejected fail-closed.
+            real_b = base / "real_brief.md"
+            real_b.write_text("hello\n", encoding="utf-8")
+            sym_b = base / "sym_brief.md"
+            sym_b.symlink_to(real_b)
+            with mock.patch("sys.stdout") as fake_out:
+                rc = gab.cli_main(["chat", "--brief", str(sym_b)])
+            self.assertEqual(rc, 2)
+            payload = json.loads("".join(call.args[0] for call in fake_out.write.call_args_list))
+            self.assertEqual(payload["code"], "unsafe_brief_file")
+
+            with mock.patch("sys.stdout") as fake_out2:
+                rc2 = gab.cli_main(["run", "--dir", str(proj), "--brief", str(sym_b)])
+            self.assertEqual(rc2, 2)
+            payload2 = json.loads("".join(call.args[0] for call in fake_out2.write.call_args_list))
+            self.assertEqual(payload2["code"], "unsafe_brief_file")
+
     def test_snapshot_preserves_tracked_dotfiles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

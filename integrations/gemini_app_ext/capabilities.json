@@ -1,0 +1,1976 @@
+{
+  "schema": "agy_gemini_app_capabilities/1",
+  "app_bundle_id": "com.google.GeminiMacOS",
+  "app_version_probed": "1.159.5.1849",
+  "counts": {
+    "total_entries": 120,
+    "first_party_tools": 59,
+    "bundled_mcp_connectors": 9,
+    "external_url_routes": 13,
+    "internal_url_routes": 26
+  },
+  "presets": {
+    "code-review": {
+      "risk": "LOW",
+      "allow_edit": false,
+      "tools": [
+        "view_file",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+        "find_folders"
+      ]
+    },
+    "drive-read": {
+      "risk": "MED",
+      "allow_edit": false,
+      "tools": [
+        "download_from_drive",
+        "export_from_drive"
+      ]
+    },
+    "browser-inspect": {
+      "risk": "MED",
+      "allow_edit": false,
+      "tools": [
+        "browser_list_pages",
+        "browser_navigate",
+        "browser_new_page",
+        "browser_snapshot",
+        "browser_find",
+        "browser_scroll",
+        "browser_select_page",
+        "browser_wait_for"
+      ]
+    },
+    "cua-inspect": {
+      "risk": "MED",
+      "allow_edit": false,
+      "tools": [
+        "read_screen",
+        "read_som",
+        "take_screenshot",
+        "wait"
+      ]
+    },
+    "code-edit": {
+      "risk": "HIGH_WRITE",
+      "allow_edit": true,
+      "requires_high_risk_flag": true,
+      "tools": [
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content"
+      ]
+    },
+    "compute": {
+      "risk": "HIGH_EXEC",
+      "allow_edit": false,
+      "requires_high_risk_flag": true,
+      "tools": [
+        "run_command",
+        "run_python",
+        "command_status",
+        "send_command_input",
+        "close_stream"
+      ]
+    },
+    "macos-script": {
+      "risk": "HIGH_EXEC",
+      "allow_edit": false,
+      "requires_high_risk_flag": true,
+      "tools": [
+        "run_applescript",
+        "run_script"
+      ]
+    },
+    "browser-interact": {
+      "risk": "MED",
+      "allow_edit": false,
+      "tools": [
+        "browser_click",
+        "browser_fill",
+        "browser_fill_form",
+        "browser_handle_dialog"
+      ]
+    },
+    "browser-script": {
+      "risk": "HIGH_EXEC",
+      "allow_edit": false,
+      "requires_high_risk_flag": true,
+      "tools": [
+        "browser_evaluate_script"
+      ]
+    },
+    "cua-interact": {
+      "risk": "HIGH_EXEC",
+      "allow_edit": false,
+      "requires_high_risk_flag": true,
+      "tools": [
+        "click",
+        "click_element",
+        "double_click",
+        "drag_and_drop",
+        "hotkey",
+        "key_down",
+        "key_up",
+        "middle_click",
+        "mouse_down",
+        "mouse_up",
+        "move",
+        "open_app",
+        "press_key",
+        "right_click",
+        "scroll",
+        "triple_click",
+        "type"
+      ]
+    },
+    "clipboard": {
+      "risk": "HIGH_PRIVACY",
+      "allow_edit": false,
+      "requires_high_risk_flag": true,
+      "tools": [
+        "get_clipboard",
+        "set_clipboard",
+        "generate_and_paste",
+        "paste_to_cursor"
+      ]
+    },
+    "drive-upload": {
+      "risk": "HIGH_EXTERNAL",
+      "allow_edit": false,
+      "requires_high_risk_flag": true,
+      "tools": [
+        "upload_to_drive"
+      ]
+    },
+    "folder-connect": {
+      "risk": "HIGH_PRIVACY",
+      "allow_edit": false,
+      "requires_high_risk_flag": true,
+      "tools": [
+        "connect_folders"
+      ]
+    },
+    "mcp-check": {
+      "risk": "HIGH_EXEC",
+      "allow_edit": false,
+      "requires_high_risk_flag": true,
+      "tools": [
+        "start_mcp_server"
+      ]
+    }
+  },
+  "raw_routes": {
+    "googlegemini": [
+      "googlegemini://?target=customize",
+      "googlegemini://?target=images",
+      "googlegemini://?target=library",
+      "googlegemini://?target=scheduled",
+      "googlegemini://?target=students",
+      "googlegemini://?target=videos",
+      "googlegemini://?target=your_day",
+      "googlegemini://auth-complete",
+      "googlegemini://conversation/",
+      "googlegemini://needsattention?ext_src=app_shortcut",
+      "googlegemini://newchat",
+      "googlegemini://newchat?ext_src=app_shortcut",
+      "googlegemini://vega?ext_src=app_shortcut"
+    ],
+    "gemini": [
+      "gemini://?target=customize",
+      "gemini://?target=images",
+      "gemini://?target=library",
+      "gemini://?target=scheduled",
+      "gemini://?target=students",
+      "gemini://?target=videos",
+      "gemini://?target=your_day",
+      "gemini://app/media",
+      "gemini://app/media/app-icon",
+      "gemini://app/media/cua-screenshot",
+      "gemini://app/media/virtual-display/",
+      "gemini://app/transcript",
+      "gemini://auth-complete",
+      "gemini://conversation/",
+      "gemini://link-action/",
+      "gemini://needsattention?ext_src=app_shortcut",
+      "gemini://newchat",
+      "gemini://newchat?ext_src=app_shortcut",
+      "gemini://settings/computer-use",
+      "gemini://settings/notifications",
+      "gemini://settings/open-source-licenses",
+      "gemini://settings/speak-to-window",
+      "gemini://settings/tasks",
+      "gemini://test-terminal",
+      "gemini://vega?ext_src=app_shortcut",
+      "gemini://view-logs"
+    ]
+  },
+  "capabilities": [
+    {
+      "id": "ui.task.run",
+      "layer": 1,
+      "kind": "ax_task",
+      "target": "chat-input-mode-assign",
+      "shortcut": "Cmd+.",
+      "risk": "HIGH_AGENT",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "mounted_snapshot",
+        "ax_trusted"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app run --dir ./repo --prompt '...'",
+      "description": "Run Task Mode on sanitized snapshot (readonly default; --allow-edit returns diff)"
+    },
+    {
+      "id": "ui.task.followup",
+      "layer": 1,
+      "kind": "ax_task",
+      "target": "chat-input-mode-assign",
+      "shortcut": null,
+      "risk": "HIGH_AGENT",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "mounted_snapshot",
+        "ax_trusted"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app followup --conv-id <id> --task-id <tid> --prompt '...'",
+      "description": "Follow up in an existing Task Mode conversation"
+    },
+    {
+      "id": "ui.task.pool_prepare",
+      "layer": 1,
+      "kind": "ax_task",
+      "target": "prepare-pool",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "ax_trusted",
+        "mounts_connected"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app prepare-pool --count 2",
+      "description": "Pre-create reusable Task Mode slots"
+    },
+    {
+      "id": "ui.chat.ask",
+      "layer": 1,
+      "kind": "ax_chat",
+      "target": "chat-input-mode-ask",
+      "shortcut": "Shift+Cmd+O",
+      "risk": "MED",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "ax_trusted"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app chat --prompt '...'",
+      "description": "Send sanitized prompt in regular Ask mode"
+    },
+    {
+      "id": "ui.chat.temp",
+      "layer": 1,
+      "kind": "ax_chat",
+      "target": "tempChat_button",
+      "shortcut": "Shift+Cmd+N",
+      "risk": "MED",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "ax_trusted"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app chat --temp-chat --prompt '...'",
+      "description": "Send sanitized prompt in temporary chat and restore Ask mode"
+    },
+    {
+      "id": "ui.mode.status",
+      "layer": 1,
+      "kind": "ax_read",
+      "target": "mode-status",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "ax_trusted"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app mode-status",
+      "description": "Read observed mode, model label, temp-chat availability, and frontmost app"
+    },
+    {
+      "id": "ui.conversations.list",
+      "layer": 1,
+      "kind": "ax_read",
+      "target": "sidebar-list",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "ax_trusted"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app conversations",
+      "description": "List nav items, notebooks, conversations, pinned, and ready flags"
+    },
+    {
+      "id": "ui.model.read",
+      "layer": 1,
+      "kind": "ax_read",
+      "target": "tab_stop_model_selector",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "ax_trusted"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app models",
+      "description": "Read active model tier label"
+    },
+    {
+      "id": "ui.model.next",
+      "layer": 1,
+      "kind": "ax_menu",
+      "target": "tab_stop_model_selector",
+      "shortcut": "Shift+Cmd+]",
+      "risk": "LOW",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "ax_trusted"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app models --next",
+      "description": "Cycle to next model (live switch unverified)"
+    },
+    {
+      "id": "ui.model.prev",
+      "layer": 1,
+      "kind": "menu_shortcut",
+      "target": "previous_model",
+      "shortcut": "Shift+Cmd+[",
+      "risk": "LOW",
+      "status": "SCHEMA_ONLY",
+      "requires": [],
+      "owner": "gemini-app",
+      "example": "Menu: Edit > Previous Model",
+      "description": "Cycle to previous model"
+    },
+    {
+      "id": "ui.probe.view",
+      "layer": 1,
+      "kind": "ax_read",
+      "target": "probe-view",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "ax_trusted"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app probe-view --view images --restore",
+      "description": "Inspect structural controls inside sidebar view and restore"
+    },
+    {
+      "id": "ui.mini_chat",
+      "layer": 1,
+      "kind": "menu_shortcut",
+      "target": "collapse_button",
+      "shortcut": "Cmd+\\",
+      "risk": "LOW",
+      "status": "SCHEMA_ONLY",
+      "requires": [],
+      "owner": "gemini-app",
+      "example": "Shortcut: Opt+Space or Cmd+\\",
+      "description": "Toggle mini chat window"
+    },
+    {
+      "id": "ui.sidebar.toggle",
+      "layer": 1,
+      "kind": "menu_shortcut",
+      "target": "sidebar_toggle",
+      "shortcut": "Ctrl+Cmd+S",
+      "risk": "LOW",
+      "status": "SCHEMA_ONLY",
+      "requires": [],
+      "owner": "gemini-app",
+      "example": "Shortcut: Ctrl+Cmd+S",
+      "description": "Show/hide sidebar"
+    },
+    {
+      "id": "ui.search",
+      "layer": 1,
+      "kind": "menu_shortcut",
+      "target": "sidebar_header_search",
+      "shortcut": "Shift+Cmd+F",
+      "risk": "LOW",
+      "status": "SCHEMA_ONLY",
+      "requires": [],
+      "owner": "gemini-app",
+      "example": "Shortcut: Shift+Cmd+F",
+      "description": "Search conversations"
+    },
+    {
+      "id": "ui.recent_conv",
+      "layer": 1,
+      "kind": "menu_shortcut",
+      "target": "recent_conversation_1_9",
+      "shortcut": "Cmd+1..9",
+      "risk": "LOW",
+      "status": "SCHEMA_ONLY",
+      "requires": [],
+      "owner": "gemini-app",
+      "example": "Shortcut: Cmd+1..Cmd+9",
+      "description": "Jump to recent conversation 1-9"
+    },
+    {
+      "id": "ui.settings",
+      "layer": 1,
+      "kind": "menu_shortcut",
+      "target": "settings",
+      "shortcut": "Cmd+,",
+      "risk": "LOW",
+      "status": "SCHEMA_ONLY",
+      "requires": [],
+      "owner": "gemini-app",
+      "example": "Shortcut: Cmd+,",
+      "description": "Open Gemini.app Settings"
+    },
+    {
+      "id": "intent.ask",
+      "layer": 1,
+      "kind": "app_intent",
+      "target": "AskGeminiIntent",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "SCHEMA_ONLY",
+      "requires": [],
+      "owner": "gemini-app",
+      "example": "Shortcuts: AskGeminiIntent (no prompt param)",
+      "description": "System navigation launcher only (no prompt parameter)"
+    },
+    {
+      "id": "intent.attention",
+      "layer": 1,
+      "kind": "app_intent",
+      "target": "ConversationsNeedingAttentionIntent",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "SCHEMA_ONLY",
+      "requires": [],
+      "owner": "gemini-app",
+      "example": "Shortcuts: ConversationsNeedingAttentionIntent",
+      "description": "Open conversations needing attention"
+    },
+    {
+      "id": "intent.open_conv",
+      "layer": 1,
+      "kind": "app_intent",
+      "target": "OpenConversationIntent(target)",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "SCHEMA_ONLY",
+      "requires": [],
+      "owner": "gemini-app",
+      "example": "Shortcuts: OpenConversationIntent",
+      "description": "Open specific conversation target"
+    },
+    {
+      "id": "url.open_view.images",
+      "layer": 1,
+      "kind": "url_scheme",
+      "target": "googlegemini://?target=images",
+      "shortcut": null,
+      "risk": "FOCUS",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "user_focus_optin"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app open-view --view images --allow-focus",
+      "description": "Open Gemini.app images view (activates app after ~2s)"
+    },
+    {
+      "id": "url.open_view.videos",
+      "layer": 1,
+      "kind": "url_scheme",
+      "target": "googlegemini://?target=videos",
+      "shortcut": null,
+      "risk": "FOCUS",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "user_focus_optin"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app open-view --view videos --allow-focus",
+      "description": "Open Gemini.app videos view (activates app after ~2s)"
+    },
+    {
+      "id": "url.open_view.library",
+      "layer": 1,
+      "kind": "url_scheme",
+      "target": "googlegemini://?target=library",
+      "shortcut": null,
+      "risk": "FOCUS",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "user_focus_optin"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app open-view --view library --allow-focus",
+      "description": "Open Gemini.app library view (activates app after ~2s)"
+    },
+    {
+      "id": "url.open_view.scheduled",
+      "layer": 1,
+      "kind": "url_scheme",
+      "target": "googlegemini://?target=scheduled",
+      "shortcut": null,
+      "risk": "FOCUS",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "user_focus_optin"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app open-view --view scheduled --allow-focus",
+      "description": "Open Gemini.app scheduled view (activates app after ~2s)"
+    },
+    {
+      "id": "url.open_view.customize",
+      "layer": 1,
+      "kind": "url_scheme",
+      "target": "googlegemini://?target=customize",
+      "shortcut": null,
+      "risk": "FOCUS",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "user_focus_optin"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app open-view --view customize --allow-focus",
+      "description": "Open Gemini.app customize view (activates app after ~2s)"
+    },
+    {
+      "id": "url.open_view.students",
+      "layer": 1,
+      "kind": "url_scheme",
+      "target": "googlegemini://?target=students",
+      "shortcut": null,
+      "risk": "FOCUS",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "user_focus_optin"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app open-view --view students --allow-focus",
+      "description": "Open Gemini.app students view (activates app after ~2s)"
+    },
+    {
+      "id": "url.open_view.your_day",
+      "layer": 1,
+      "kind": "url_scheme",
+      "target": "googlegemini://?target=your_day",
+      "shortcut": null,
+      "risk": "FOCUS",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "user_focus_optin"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app open-view --view your_day --allow-focus",
+      "description": "Open Gemini.app your_day view (activates app after ~2s)"
+    },
+    {
+      "id": "url.open_view.newchat",
+      "layer": 1,
+      "kind": "url_scheme",
+      "target": "googlegemini://newchat",
+      "shortcut": null,
+      "risk": "FOCUS",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "user_focus_optin"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app open-view --view newchat --allow-focus",
+      "description": "Open Gemini.app newchat view (activates app after ~2s)"
+    },
+    {
+      "id": "url.open_view.needsattention",
+      "layer": 1,
+      "kind": "url_scheme",
+      "target": "googlegemini://needsattention",
+      "shortcut": null,
+      "risk": "FOCUS",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "user_focus_optin"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app open-view --view needsattention --allow-focus",
+      "description": "Open Gemini.app needsattention view (activates app after ~2s)"
+    },
+    {
+      "id": "url.open_view.vega",
+      "layer": 1,
+      "kind": "url_scheme",
+      "target": "googlegemini://vega",
+      "shortcut": null,
+      "risk": "FOCUS",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "user_focus_optin"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app open-view --view vega --allow-focus",
+      "description": "Open Gemini.app vega view (activates app after ~2s)"
+    },
+    {
+      "id": "url.open_conv",
+      "layer": 1,
+      "kind": "url_scheme",
+      "target": "googlegemini://conversation/<id>",
+      "shortcut": null,
+      "risk": "FOCUS",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "user_focus_optin"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app open-conv --id c_<hex> --allow-focus",
+      "description": "Open specific conversation by c_<hex> ID (activates app)"
+    },
+    {
+      "id": "tool.client_workspace_agent.download_from_drive",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "download_from_drive",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset drive-read --dir ./repo --prompt '...'",
+      "description": "Download a file from Google Drive by its file ID. Saves the file to the given destination path on the local filesystem,"
+    },
+    {
+      "id": "tool.client_workspace_agent.export_from_drive",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "export_from_drive",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset drive-read --dir ./repo --prompt '...'",
+      "description": "Exports a Google Workspace file (Docs, Sheets, Slides) to a specified format and save it to the local Mac filesystem. Su"
+    },
+    {
+      "id": "tool.client_workspace_agent.upload_to_drive",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "upload_to_drive",
+      "shortcut": null,
+      "risk": "HIGH_EXTERNAL",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset drive-upload --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Upload a local file from the Mac filesystem to Google Drive. Local desktop tasks should keep files on the local Mac file"
+    },
+    {
+      "id": "tool.desktop_browser_tools_agent.browser_click",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "browser_click",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset browser-interact --dir ./repo --prompt '...'",
+      "description": "Clicks the element with the given uid from the latest browser_snapshot of that page. Set include_snapshot to true when y"
+    },
+    {
+      "id": "tool.desktop_browser_tools_agent.browser_evaluate_script",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "browser_evaluate_script",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset browser-script --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Runs a JavaScript function in the page and returns its JSON-serializable result. Only available when the user has turned"
+    },
+    {
+      "id": "tool.desktop_browser_tools_agent.browser_fill",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "browser_fill",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset browser-interact --dir ./repo --prompt '...'",
+      "description": "Sets the value of an input, textarea or select element identified by uid, replacing any existing text. For checkboxes an"
+    },
+    {
+      "id": "tool.desktop_browser_tools_agent.browser_fill_form",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "browser_fill_form",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset browser-interact --dir ./repo --prompt '...'",
+      "description": "Fills several form fields in one call: each element is {\"uid\": ..., \"value\": ...} using uids from the latest browser_sna"
+    },
+    {
+      "id": "tool.desktop_browser_tools_agent.browser_find",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "browser_find",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset browser-inspect --dir ./repo --prompt '...'",
+      "description": "Finds elements on the page by visible text, accessibility role, or CSS selector and returns only those elements (with ui"
+    },
+    {
+      "id": "tool.desktop_browser_tools_agent.browser_handle_dialog",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "browser_handle_dialog",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset browser-interact --dir ./repo --prompt '...'",
+      "description": "Accepts or dismisses a JavaScript dialog (alert, confirm, prompt, beforeunload) that a page opened. If a browser_* call"
+    },
+    {
+      "id": "tool.desktop_browser_tools_agent.browser_list_pages",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "browser_list_pages",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset browser-inspect --dir ./repo --prompt '...'",
+      "description": "Lists the open browser tabs in the active browser target (in-app browser panel, isolated CUA browser window, or connecte"
+    },
+    {
+      "id": "tool.desktop_browser_tools_agent.browser_navigate",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "browser_navigate",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset browser-inspect --dir ./repo --prompt '...'",
+      "description": "Navigates a browser tab: to a URL (type \"url\", the default), or back / forward in its history, or reload. For type \"url\""
+    },
+    {
+      "id": "tool.desktop_browser_tools_agent.browser_new_page",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "browser_new_page",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset browser-inspect --dir ./repo --prompt '...'",
+      "description": "Opens a new tab at the given URL in the target browser (in-app browser panel, isolated CUA browser window, or connected"
+    },
+    {
+      "id": "tool.desktop_browser_tools_agent.browser_scroll",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "browser_scroll",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset browser-inspect --dir ./repo --prompt '...'",
+      "description": "Scrolls a tab: by page/half/to end in a direction, or scrolls the element with the given uid into view. Works on backgro"
+    },
+    {
+      "id": "tool.desktop_browser_tools_agent.browser_select_page",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "browser_select_page",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset browser-inspect --dir ./repo --prompt '...'",
+      "description": "Makes an existing tab the current page for subsequent browser_* calls and, by default, brings it to the front so the use"
+    },
+    {
+      "id": "tool.desktop_browser_tools_agent.browser_snapshot",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "browser_snapshot",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset browser-inspect --dir ./repo --prompt '...'",
+      "description": "Returns the accessibility tree of the current viewport as text: one line per element with its uid, role, name, state and"
+    },
+    {
+      "id": "tool.desktop_browser_tools_agent.browser_wait_for",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "browser_wait_for",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset browser-inspect --dir ./repo --prompt '...'",
+      "description": "Waits until the given text appears anywhere on the page, then returns. Use after a click or navigation that loads conten"
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.click",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "click",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Left clicks at the coordinate."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.click_element",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "click_element",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Click an element by index from client:read_som result."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.double_click",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "double_click",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Double clicks at the coordinate."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.drag_and_drop",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "drag_and_drop",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Drags item from start_y and start_x to end_y and end_x."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.get_clipboard",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "get_clipboard",
+      "shortcut": null,
+      "risk": "HIGH_PRIVACY",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset clipboard --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Read the current system clipboard content."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.hotkey",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "hotkey",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Presses a key combination."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.key_down",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "key_down",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Presses and holds the specified key."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.key_up",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "key_up",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Releases the specified key."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.middle_click",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "middle_click",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Middle clicks at the coordinate."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.mouse_down",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "mouse_down",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Presses and holds the mouse button at the coordinate."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.mouse_up",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "mouse_up",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Releases the mouse button at the coordinate."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.move",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "move",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Move the cursor to the specified position."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.open_app",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "open_app",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Launch an application in the background and move its window to the virtual display. If the result is the error \"There ar"
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.press_key",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "press_key",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Press the specified key and release it."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.read_screen",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "read_screen",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-inspect --dir ./repo --prompt '...'",
+      "description": "Read the full accessibility tree of the target application."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.read_som",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "read_som",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-inspect --dir ./repo --prompt '...'",
+      "description": "Set-of-Marks element enumeration for the target application."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.request_take_control",
+      "layer": 5,
+      "kind": "first_party_tool",
+      "target": "request_take_control",
+      "shortcut": null,
+      "risk": "BLOCKED",
+      "status": "BLOCKED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "Human handoff required (2FA/CAPTCHA/password)",
+      "description": "Asks the user to take control of the Virtual Display to do a step only they should do (sign-in, password, 2FA or one-tim"
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.right_click",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "right_click",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Right clicks at the coordinate."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.run_applescript",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "run_applescript",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset macos-script --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Execute AppleScript code in the background (without stealing focus) to automate and interact with scriptable macOS appli"
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.run_script",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "run_script",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset macos-script --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Computer Use: the only tool for reading or operating the UI of native macOS apps. Runs a JavaScript snippet in an isolat"
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.scroll",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "scroll",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Scrolls up, down, left, or right at a coordinate."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.set_clipboard",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "set_clipboard",
+      "shortcut": null,
+      "risk": "HIGH_PRIVACY",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset clipboard --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Set the system clipboard to the given text."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.take_screenshot",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "take_screenshot",
+      "shortcut": null,
+      "risk": "MED",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-inspect --dir ./repo --prompt '...'",
+      "description": "Returns a screenshot of the desktop GUI. If save_path is provided, also saves the screenshot to disk within a connected"
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.triple_click",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "triple_click",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Triple clicks at the coordinate."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.type",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "type",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-interact --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Types text."
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.wait",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "wait",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset cua-inspect --dir ./repo --prompt '...'",
+      "description": "Waits for the specified number of seconds."
+    },
+    {
+      "id": "tool.device_tools_agent.close_stream",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "close_stream",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset compute --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Close the stream session."
+    },
+    {
+      "id": "tool.device_tools_agent.command_status",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "command_status",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset compute --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Get the status of a previously launched background command by its ID. Returns the current status (running or done), capt"
+    },
+    {
+      "id": "tool.device_tools_agent.connect_folders",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "connect_folders",
+      "shortcut": null,
+      "risk": "HIGH_PRIVACY",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset folder-connect --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Request the user to connect (grant access) to local folders."
+    },
+    {
+      "id": "tool.device_tools_agent.find_by_name",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "find_by_name",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset code-review --dir ./repo --prompt '...'",
+      "description": "Search for files and subdirectories within a specified directory. Results are capped at 50 matches. Results include the"
+    },
+    {
+      "id": "tool.device_tools_agent.find_folders",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "find_folders",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset code-review --dir ./repo --prompt '...'",
+      "description": "Search the user's home directory for folders whose name matches a pattern, or which contain files matching a pattern, wi"
+    },
+    {
+      "id": "tool.device_tools_agent.generate_and_paste",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "generate_and_paste",
+      "shortcut": null,
+      "risk": "HIGH_PRIVACY",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset clipboard --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Generate content using Gemini and paste it into another application. Provide a Prompt describing what to generate and th"
+    },
+    {
+      "id": "tool.device_tools_agent.grep_search",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "grep_search",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset code-review --dir ./repo --prompt '...'",
+      "description": "Search for text content inside files within the connected folder. For each match, returns the filename, line number, and"
+    },
+    {
+      "id": "tool.device_tools_agent.list_dir",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "list_dir",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset code-review --dir ./repo --prompt '...'",
+      "description": "List the contents of a directory, i.e. all files and subdirectories that are children of the directory. Directory path m"
+    },
+    {
+      "id": "tool.device_tools_agent.multi_replace_file_content",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "multi_replace_file_content",
+      "shortcut": null,
+      "risk": "HIGH_WRITE",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset code-edit --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Make multiple, non-contiguous edits to the same file. Use this instead of client:replace_file_content when you need to c"
+    },
+    {
+      "id": "tool.device_tools_agent.paste_to_cursor",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "paste_to_cursor",
+      "shortcut": null,
+      "risk": "HIGH_PRIVACY",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset clipboard --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Paste content into another application at the cursor position. Opens the app and pastes. Use Format \"html\" for rich cont"
+    },
+    {
+      "id": "tool.device_tools_agent.replace_file_content",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "replace_file_content",
+      "shortcut": null,
+      "risk": "HIGH_WRITE",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset code-edit --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Edit an existing file by replacing a specific block of text. This tool is safer than client:write_to_file because it mat"
+    },
+    {
+      "id": "tool.device_tools_agent.run_command",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "run_command",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset compute --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Run a shell command directly on the user's machine. The operating system is macOS. The shell is bash."
+    },
+    {
+      "id": "tool.device_tools_agent.run_python",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "run_python",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset compute --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Run a Python 3 snippet on the user's machine and return its stdout, stderr, and exit code. The operating system is macOS"
+    },
+    {
+      "id": "tool.device_tools_agent.send_command_input",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "send_command_input",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset compute --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Send standard input to a running command or to terminate a command. Use this to interact with REPLs, interactive command"
+    },
+    {
+      "id": "tool.device_tools_agent.start_mcp_server",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "start_mcp_server",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset mcp-check --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Register and start a custom local stdio MCP (Model Context Protocol) server on the user's Mac after explicit user approv"
+    },
+    {
+      "id": "tool.device_tools_agent.view_file",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "view_file",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "mounted_snapshot"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset code-review --dir ./repo --prompt '...'",
+      "description": "View the contents of a file from the connected folder."
+    },
+    {
+      "id": "tool.device_tools_agent.write_to_file",
+      "layer": 2,
+      "kind": "first_party_tool",
+      "target": "write_to_file",
+      "shortcut": null,
+      "risk": "HIGH_WRITE",
+      "status": "LIVE_VERIFIED",
+      "requires": [
+        "human_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app task --preset code-edit --dir ./repo --prompt '...' --allow-high-risk",
+      "description": "Create a new file or overwrite an existing file with text content in the connected folder. The file and any parent direc"
+    },
+    {
+      "id": "mcp.connector.autodesk",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "autodesk",
+      "shortcut": null,
+      "risk": "GUI_OPTIN",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "user_gui_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app mcp list --json  # enable 'autodesk' in Settings > Connected Apps",
+      "description": "Built-in Gemini.app Desktop MCP connector: autodesk"
+    },
+    {
+      "id": "mcp.connector.blender",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "blender",
+      "shortcut": null,
+      "risk": "GUI_OPTIN",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "user_gui_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app mcp list --json  # enable 'blender' in Settings > Connected Apps",
+      "description": "Built-in Gemini.app Desktop MCP connector: blender"
+    },
+    {
+      "id": "mcp.connector.calendar",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "calendar",
+      "shortcut": null,
+      "risk": "GUI_OPTIN",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "user_gui_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app mcp list --json  # enable 'calendar' in Settings > Connected Apps",
+      "description": "Built-in Gemini.app Desktop MCP connector: calendar"
+    },
+    {
+      "id": "mcp.connector.git",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "git",
+      "shortcut": null,
+      "risk": "GUI_OPTIN",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "user_gui_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app mcp list --json  # enable 'git' in Settings > Connected Apps",
+      "description": "Built-in Gemini.app Desktop MCP connector: git"
+    },
+    {
+      "id": "mcp.connector.mail",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "mail",
+      "shortcut": null,
+      "risk": "GUI_OPTIN",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "user_gui_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app mcp list --json  # enable 'mail' in Settings > Connected Apps",
+      "description": "Built-in Gemini.app Desktop MCP connector: mail"
+    },
+    {
+      "id": "mcp.connector.messages",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "messages",
+      "shortcut": null,
+      "risk": "GUI_OPTIN",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "user_gui_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app mcp list --json  # enable 'messages' in Settings > Connected Apps",
+      "description": "Built-in Gemini.app Desktop MCP connector: messages"
+    },
+    {
+      "id": "mcp.connector.notes",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "notes",
+      "shortcut": null,
+      "risk": "GUI_OPTIN",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "user_gui_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app mcp list --json  # enable 'notes' in Settings > Connected Apps",
+      "description": "Built-in Gemini.app Desktop MCP connector: notes"
+    },
+    {
+      "id": "mcp.connector.obsidian",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "obsidian",
+      "shortcut": null,
+      "risk": "GUI_OPTIN",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "user_gui_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app mcp list --json  # enable 'obsidian' in Settings > Connected Apps",
+      "description": "Built-in Gemini.app Desktop MCP connector: obsidian"
+    },
+    {
+      "id": "mcp.connector.reminders",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "reminders",
+      "shortcut": null,
+      "risk": "GUI_OPTIN",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "user_gui_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "agy-bridge gemini-app mcp list --json  # enable 'reminders' in Settings > Connected Apps",
+      "description": "Built-in Gemini.app Desktop MCP connector: reminders"
+    },
+    {
+      "id": "mcp.pack.travel_planning_booking",
+      "layer": 3,
+      "kind": "google_pack",
+      "target": "travel_planning_booking",
+      "shortcut": null,
+      "risk": "GUI_OPTIN",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "user_gui_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "Open Gemini.app customize view to inspect Google pack 'travel_planning_booking'",
+      "description": "Google connector pack observed in customize view: travel_planning_booking"
+    },
+    {
+      "id": "mcp.pack.business",
+      "layer": 3,
+      "kind": "google_pack",
+      "target": "business",
+      "shortcut": null,
+      "risk": "GUI_OPTIN",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "user_gui_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "Open Gemini.app customize view to inspect Google pack 'business'",
+      "description": "Google connector pack observed in customize view: business"
+    },
+    {
+      "id": "mcp.pack.personal_productivity",
+      "layer": 3,
+      "kind": "google_pack",
+      "target": "personal_productivity",
+      "shortcut": null,
+      "risk": "GUI_OPTIN",
+      "status": "SCHEMA_ONLY",
+      "requires": [
+        "user_gui_approval"
+      ],
+      "owner": "gemini-app",
+      "example": "Open Gemini.app customize view to inspect Google pack 'personal_productivity'",
+      "description": "Google connector pack observed in customize view: personal_productivity"
+    },
+    {
+      "id": "mcp.inbound.pilot",
+      "layer": 3,
+      "kind": "reverse_mcp",
+      "target": "start_mcp_server",
+      "shortcut": null,
+      "risk": "HIGH_EXEC",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "requires": [
+        "user_gui_approval",
+        "no_shell_no_push"
+      ],
+      "owner": "gemini-app",
+      "example": "Register minimal read-only stdio MCP (ping, get_capabilities, read_public_receipt) via Settings > Connected Apps",
+      "description": "Inbound bidirectional MCP pilot (not yet registered)"
+    },
+    {
+      "id": "delegate.image.generate",
+      "layer": 4,
+      "kind": "delegated",
+      "target": "image",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "DELEGATED",
+      "requires": [],
+      "owner": "gflow-cli",
+      "example": "gflow --model nano3 t2i '...' (4K upscale/layers/SVG, 0 Veo credits)",
+      "description": "Use gflow-cli for reproducible image generation; Gemini.app images view is template launcher only"
+    },
+    {
+      "id": "delegate.video.generate",
+      "layer": 4,
+      "kind": "delegated",
+      "target": "video",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "DELEGATED",
+      "requires": [],
+      "owner": "gflow-cli",
+      "example": "gflow t2v/i2v/r2v (Veo 3.1 / Omni 1.2 + captions + TTS)",
+      "description": "Use gflow-cli for deterministic video export; Gemini.app videos view supports quick templates/GIF"
+    },
+    {
+      "id": "delegate.deep_research",
+      "layer": 4,
+      "kind": "delegated",
+      "target": "deep-research",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "DELEGATED",
+      "requires": [],
+      "owner": "web_relay",
+      "example": "agy-bridge run --tool-mode deep_research '...'",
+      "description": "Use existing Web channel for automated plan confirm + cited URLs"
+    },
+    {
+      "id": "delegate.canvas",
+      "layer": 4,
+      "kind": "delegated",
+      "target": "canvas",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "DELEGATED",
+      "requires": [],
+      "owner": "web_relay",
+      "example": "agy-bridge run --tool-mode canvas '...'",
+      "description": "Use existing Web channel saving artifacts under 03_ARCHIVE/<task_id>/assets/"
+    },
+    {
+      "id": "delegate.scheduled",
+      "layer": 4,
+      "kind": "delegated",
+      "target": "scheduled",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "DELEGATED",
+      "requires": [],
+      "owner": "web_relay",
+      "example": "agy-bridge scheduled ...",
+      "description": "Manage scheduled actions via existing bridge workflow; no auto-fire in App"
+    },
+    {
+      "id": "delegate.gems",
+      "layer": 4,
+      "kind": "delegated",
+      "target": "gems",
+      "shortcut": null,
+      "risk": "LOW",
+      "status": "DELEGATED",
+      "requires": [],
+      "owner": "web_relay",
+      "example": "Use 06_GEM_SLOTS/ and skills/web/",
+      "description": "Manage reusable Web Gems/Skills via existing bridge workflow"
+    },
+    {
+      "id": "blocked.antigravity_switch",
+      "layer": 5,
+      "kind": "blocked",
+      "target": "codeModeSwitcherButton / Shift+Cmd+A",
+      "shortcut": null,
+      "risk": "BLOCKED",
+      "status": "BLOCKED",
+      "requires": [
+        "forbidden"
+      ],
+      "owner": "SKIP",
+      "example": "Do not automate",
+      "description": "Private Antigravity protocol switching; do not automate"
+    },
+    {
+      "id": "blocked.screen_share",
+      "layer": 5,
+      "kind": "blocked",
+      "target": "screen_share_button",
+      "shortcut": null,
+      "risk": "BLOCKED",
+      "status": "BLOCKED",
+      "requires": [
+        "forbidden"
+      ],
+      "owner": "SKIP",
+      "example": "Do not automate",
+      "description": "Live desktop screen capture privacy risk; do not automate"
+    },
+    {
+      "id": "blocked.mic_voice",
+      "layer": 5,
+      "kind": "blocked",
+      "target": "mic_button / stc_button",
+      "shortcut": null,
+      "risk": "BLOCKED",
+      "status": "BLOCKED",
+      "requires": [
+        "forbidden"
+      ],
+      "owner": "SKIP",
+      "example": "Do not automate",
+      "description": "Live audio input/hotword risk; do not automate"
+    },
+    {
+      "id": "blocked.route.test_terminal",
+      "layer": 5,
+      "kind": "blocked",
+      "target": "gemini://test-terminal",
+      "shortcut": null,
+      "risk": "BLOCKED",
+      "status": "BLOCKED",
+      "requires": [
+        "forbidden"
+      ],
+      "owner": "SKIP",
+      "example": "Do not automate",
+      "description": "Internal debug route; audit-only"
+    },
+    {
+      "id": "blocked.route.view_logs",
+      "layer": 5,
+      "kind": "blocked",
+      "target": "gemini://view-logs",
+      "shortcut": null,
+      "risk": "BLOCKED",
+      "status": "BLOCKED",
+      "requires": [
+        "forbidden"
+      ],
+      "owner": "SKIP",
+      "example": "Do not automate",
+      "description": "Internal diagnostic route; audit-only"
+    },
+    {
+      "id": "blocked.route.private_media",
+      "layer": 5,
+      "kind": "blocked",
+      "target": "gemini://app/media/*",
+      "shortcut": null,
+      "risk": "BLOCKED",
+      "status": "BLOCKED",
+      "requires": [
+        "forbidden"
+      ],
+      "owner": "SKIP",
+      "example": "Do not automate",
+      "description": "Internal media/virtual-display routes; audit-only"
+    },
+    {
+      "id": "blocked.route.auth_complete",
+      "layer": 5,
+      "kind": "blocked",
+      "target": "googlegemini://auth-complete",
+      "shortcut": null,
+      "risk": "BLOCKED",
+      "status": "BLOCKED",
+      "requires": [
+        "forbidden"
+      ],
+      "owner": "SKIP",
+      "example": "Do not automate",
+      "description": "OAuth callback route; never invoke directly"
+    },
+    {
+      "id": "route.settings.computer-use",
+      "layer": 5,
+      "kind": "internal_url",
+      "target": "gemini://settings/computer-use",
+      "shortcut": null,
+      "risk": "AUDIT_ONLY",
+      "status": "UNKNOWN",
+      "requires": [],
+      "owner": "SKIP",
+      "example": "Audit-only metadata (unverified external open)",
+      "description": "Internal Gemini.app settings route: computer-use"
+    },
+    {
+      "id": "route.settings.notifications",
+      "layer": 5,
+      "kind": "internal_url",
+      "target": "gemini://settings/notifications",
+      "shortcut": null,
+      "risk": "AUDIT_ONLY",
+      "status": "UNKNOWN",
+      "requires": [],
+      "owner": "SKIP",
+      "example": "Audit-only metadata (unverified external open)",
+      "description": "Internal Gemini.app settings route: notifications"
+    },
+    {
+      "id": "route.settings.open-source-licenses",
+      "layer": 5,
+      "kind": "internal_url",
+      "target": "gemini://settings/open-source-licenses",
+      "shortcut": null,
+      "risk": "AUDIT_ONLY",
+      "status": "UNKNOWN",
+      "requires": [],
+      "owner": "SKIP",
+      "example": "Audit-only metadata (unverified external open)",
+      "description": "Internal Gemini.app settings route: open-source-licenses"
+    },
+    {
+      "id": "route.settings.speak-to-window",
+      "layer": 5,
+      "kind": "internal_url",
+      "target": "gemini://settings/speak-to-window",
+      "shortcut": null,
+      "risk": "AUDIT_ONLY",
+      "status": "UNKNOWN",
+      "requires": [],
+      "owner": "SKIP",
+      "example": "Audit-only metadata (unverified external open)",
+      "description": "Internal Gemini.app settings route: speak-to-window"
+    },
+    {
+      "id": "route.settings.tasks",
+      "layer": 5,
+      "kind": "internal_url",
+      "target": "gemini://settings/tasks",
+      "shortcut": null,
+      "risk": "AUDIT_ONLY",
+      "status": "UNKNOWN",
+      "requires": [],
+      "owner": "SKIP",
+      "example": "Audit-only metadata (unverified external open)",
+      "description": "Internal Gemini.app settings route: tasks"
+    }
+  ]
+}

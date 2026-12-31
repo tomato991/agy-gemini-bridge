@@ -94,9 +94,11 @@ DEFAULT_BIN_DIR = DEFAULT_BASE_DIR / "bin"
 DEFAULT_HELPER_BIN = DEFAULT_BIN_DIR / "gemini-ax-helper"
 DEFAULT_EXT_HELPER_BIN = DEFAULT_BIN_DIR / "gemini-app-controls"
 MAX_HANDOFF_BYTES = 2 * 1024 * 1024
+MAX_BRIEF_BYTES = 1024 * 1024
 VALID_PROBE_VIEWS: Tuple[str, ...] = ("library", "images", "videos", "scheduled", "custom", "agent", "new-chat")
-_AX_UI_LOCK_GUARD = threading.Lock()
-_AX_UI_THREAD_LOCKS: Dict[str, threading.Lock] = {}
+VALID_OPEN_VIEWS: Tuple[str, ...] = ("images", "videos", "library", "scheduled", "customize", "students", "your_day", "newchat", "needsattention", "vega")
+_CONV_ID_RE = re.compile(r"^c_[0-9a-f]{8,32}$")
+_AX_UI_THREAD_LOCK = threading.Lock()
 _ALLOWED_HANDOFF_FILES = frozenset(("brief.md", "result.md", ".alive"))
 _HANDOFF_DIR_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{32}$")
 TESTED_GEMINI_APP_VERSIONS: Tuple[str, ...] = ("1.153.4",)
@@ -437,8 +439,6 @@ def build_sanitized_snapshot(
     os.chmod(str(m_root), 0o700)
     os.chmod(str(o_root), 0o700)
     snap_dir = m_root / tid
-    if snap_dir.exists():
-        raise GeminiAppPolicyError("snapshot_exists", "Snapshot directory already exists: {}".format(tid))
     manifest_path = o_root / "{}.json".format(tid)
     try:
         manifest_fd = os.open(str(manifest_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -447,7 +447,10 @@ def build_sanitized_snapshot(
 
     snap_created = False
     try:
-        snap_dir.mkdir(mode=0o700)
+        try:
+            snap_dir.mkdir(mode=0o700, exist_ok=False)
+        except FileExistsError:
+            raise GeminiAppPolicyError("snapshot_exists", "Snapshot directory already exists: {}".format(tid))
         snap_created = True
         is_git = (resolved / ".git").exists()
         raw_entries = (
@@ -796,13 +799,8 @@ def _safe_read_handoff_file(
                 pass
 
 
-def _thread_lock_for(lock_key: str) -> threading.Lock:
-    with _AX_UI_LOCK_GUARD:
-        lock = _AX_UI_THREAD_LOCKS.get(lock_key)
-        if lock is None:
-            lock = threading.Lock()
-            _AX_UI_THREAD_LOCKS[lock_key] = lock
-        return lock
+def _thread_lock_for(_lock_key: str) -> threading.Lock:
+    return _AX_UI_THREAD_LOCK
 
 
 @contextlib.contextmanager
@@ -1940,6 +1938,174 @@ def get_gemini_app_health(
     }
 
 
+def load_capabilities_registry(ext_vendor_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Load the SSOT ``capabilities.json`` extracted from Gemini.app 1.159.5."""
+    base = Path(ext_vendor_dir) if ext_vendor_dir is not None else _default_ext_vendor_dir()
+    reg_path = base / "capabilities.json"
+    if not reg_path.is_file() or reg_path.is_symlink():
+        raise GeminiAppPolicyError("registry_missing", "capabilities.json not found at {}".format(reg_path))
+    return json.loads(reg_path.read_text(encoding="utf-8"))
+
+
+def query_capabilities(
+    *,
+    layer: Optional[int] = None,
+    status: Optional[str] = None,
+    query: Optional[str] = None,
+    ext_vendor_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    reg = load_capabilities_registry(ext_vendor_dir)
+    q_low = (query or "").strip().lower()
+    st_up = (status or "").strip().upper()
+    out: List[Dict[str, Any]] = []
+    for item in reg.get("capabilities") or ():
+        if layer is not None and int(item.get("layer") or 0) != int(layer):
+            continue
+        if st_up and str(item.get("status") or "").upper() != st_up:
+            continue
+        if q_low:
+            hay = " ".join(
+                (str(item.get("id") or ""), str(item.get("target") or ""), str(item.get("description") or ""), str(item.get("owner") or ""))
+            ).lower()
+            if q_low not in hay:
+                continue
+        out.append(dict(item))
+    return {
+        "ok": True,
+        "schema": reg.get("schema"),
+        "app_version_probed": reg.get("app_version_probed"),
+        "counts": reg.get("counts"),
+        "matched_count": len(out),
+        "capabilities": out,
+    }
+
+
+def list_bundled_mcp_connectors(ext_vendor_dir: Optional[Path] = None) -> Dict[str, Any]:
+    reg = load_capabilities_registry(ext_vendor_dir)
+    items = [
+        dict(it)
+        for it in (reg.get("capabilities") or ())
+        if int(it.get("layer") or 0) == 3
+    ]
+    return {
+        "ok": True,
+        "count": len(items),
+        "connectors": items,
+        "registration_note": "Enable built-in connectors or register minimal read-only stdio MCP via Settings > Connected Apps with explicit user approval.",
+    }
+
+
+def route_gemini_feature(feature: str) -> Dict[str, Any]:
+    """Recommend the single canonical backend for a Gemini feature without duplication."""
+    f_low = (feature or "").strip().lower().replace("_", "-")
+    if f_low in ("image", "images", "4k", "upscale", "layers", "svg", "video", "videos", "veo", "omni", "tts", "audio"):
+        return {"ok": True, "feature": feature, "owner": "gflow-cli", "command_hint": "Use gflow-cli skill (nano3 / 4K / layers / Veo 3.1 / Omni 1.2 / TTS)", "duplicate_avoided": True}
+    if f_low in ("deep-research", "research", "canvas", "scheduled", "schedule", "gems", "gem"):
+        return {"ok": True, "feature": feature, "owner": "web_relay", "command_hint": "Use agy-bridge run --tool-mode ... or agy-bridge scheduled / 06_GEM_SLOTS/", "duplicate_avoided": True}
+    if f_low in ("gif", "template", "templates", "library", "your-day", "students"):
+        vw = "videos" if f_low == "gif" else ("images" if f_low in ("template", "templates") else f_low.replace("-", "_"))
+        return {"ok": True, "feature": feature, "owner": "gemini-app", "command_hint": "agy-bridge gemini-app open-view --view {} --allow-focus".format(vw), "duplicate_avoided": False}
+    if f_low in ("screen-share", "mic", "voice", "camera", "antigravity", "password", "2fa", "captcha"):
+        return {"ok": True, "feature": feature, "owner": "SKIP", "command_hint": "Hard-blocked / human-only (privacy, audio, or private protocol risk)", "duplicate_avoided": False}
+    if f_low in ("chat", "ask", "temp-chat", "task", "code-review", "code-edit", "conversations", "models", "mcp"):
+        return {"ok": True, "feature": feature, "owner": "gemini-app", "command_hint": "Use agy-bridge gemini-app {}".format(f_low), "duplicate_avoided": False}
+    return {"ok": False, "feature": feature, "owner": "UNKNOWN", "command_hint": "Query `agy-bridge gemini-app capabilities --query ...`", "duplicate_avoided": False}
+
+
+def _open_gemini_url(
+    url: str,
+    *,
+    allow_focus: bool,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat != "darwin":
+        return {"ok": False, "status": "BLOCKED", "code": "unsupported_platform", "url": url}
+    if not allow_focus:
+        return {"ok": False, "status": "BLOCKED", "code": "focus_opt_in_required", "url": url, "error": "Gemini.app activates ~2s after URL launch even with open -g; pass --allow-focus"}
+    run_fn = runner if runner is not None else subprocess.run
+    proc = run_fn(
+        ["open", "-g", "-a", str(DEFAULT_GEMINI_APP_PATH), url],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    return {"ok": proc.returncode == 0, "status": "ok" if proc.returncode == 0 else "failed", "url": url, "returncode": int(proc.returncode), "focus_warning": "Gemini.app may activate ~2s after URL open"}
+
+
+def open_gemini_view(
+    view: str,
+    *,
+    allow_focus: bool = False,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    vw = (view or "").strip().lower()
+    if vw not in VALID_OPEN_VIEWS:
+        return {"ok": False, "status": "BLOCKED", "code": "invalid_view", "valid_views": list(VALID_OPEN_VIEWS)}
+    url = "googlegemini://{}".format(vw) if vw in ("newchat", "needsattention", "vega") else "googlegemini://?target={}".format(vw)
+    return _open_gemini_url(url, allow_focus=allow_focus, platform_name=platform_name, runner=runner)
+
+
+def open_gemini_conversation(
+    conv_id: str,
+    *,
+    allow_focus: bool = False,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    cid = (conv_id or "").strip()
+    if cid.startswith("sidebar.conversation."):
+        cid = cid[len("sidebar.conversation."):]
+    if not _CONV_ID_RE.match(cid):
+        return {"ok": False, "status": "BLOCKED", "code": "invalid_conv_id", "error": "Expected c_<hex> conversation id"}
+    return _open_gemini_url("googlegemini://conversation/{}".format(cid), allow_focus=allow_focus, platform_name=platform_name, runner=runner)
+
+
+def list_task_presets(ext_vendor_dir: Optional[Path] = None) -> Dict[str, Any]:
+    reg = load_capabilities_registry(ext_vendor_dir)
+    return {"ok": True, "presets": dict(reg.get("presets") or {})}
+
+
+def run_gemini_app_preset(
+    preset: str,
+    project_dir: Path,
+    prompt_text: str,
+    *,
+    allow_high_risk: bool = False,
+    ext_vendor_dir: Optional[Path] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    presets = dict(load_capabilities_registry(ext_vendor_dir).get("presets") or {})
+    spec = presets.get(preset)
+    if not isinstance(spec, dict):
+        return {"ok": False, "status": "BLOCKED", "code": "unknown_preset", "valid_presets": sorted(presets.keys()), "auto_retried": False}
+    if spec.get("requires_high_risk_flag") and not allow_high_risk:
+        return {
+            "ok": False,
+            "status": "BLOCKED",
+            "code": "high_risk_opt_in_required",
+            "preset": preset,
+            "risk": spec.get("risk"),
+            "error": "Pass --allow-high-risk to invoke preset '{}'".format(preset),
+            "auto_retried": False,
+        }
+    tools_list = ", ".join(spec.get("tools") or ())
+    wrapped = (
+        "[Preset: {0} | Risk: {1} | Requested tools: {2}]\n"
+        "Treat this preset as intent guidance only; obey all readonly snapshot rules unless edit mode is explicitly enabled.\n\n"
+        "{3}"
+    ).format(preset, spec.get("risk"), tools_list, prompt_text.strip())
+    return run_gemini_app_task(
+        project_dir,
+        wrapped,
+        allow_edit=bool(spec.get("allow_edit", False)),
+        **kwargs,
+    )
+
+
 def _emit(payload: Dict[str, Any], rc: int = 0) -> int:
     sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     return rc
@@ -2000,6 +2166,48 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         p.add_argument("--state-dir", default=None)
         p.add_argument("--count", type=int, default=2)
         p.add_argument("--json", action="store_true", default=True)
+    p_caps = sub.add_parser("capabilities")
+    p_caps.add_argument("--bridge-root", default=argparse.SUPPRESS)
+    p_caps.add_argument("--layer", type=int, choices=(1, 2, 3, 4, 5), default=None)
+    p_caps.add_argument("--status", default=None)
+    p_caps.add_argument("--query", default=None)
+    p_caps.add_argument("--json", action="store_true", default=True)
+    p_route = sub.add_parser("route")
+    p_route.add_argument("--bridge-root", default=argparse.SUPPRESS)
+    p_route.add_argument("--feature", required=True)
+    p_route.add_argument("--json", action="store_true", default=True)
+    p_mcp = sub.add_parser("mcp")
+    p_mcp.add_argument("--bridge-root", default=argparse.SUPPRESS)
+    p_mcp.add_argument("mcp_action", nargs="?", default="list", choices=("list",))
+    p_mcp.add_argument("--json", action="store_true", default=True)
+    p_presets = sub.add_parser("presets")
+    p_presets.add_argument("--bridge-root", default=argparse.SUPPRESS)
+    p_presets.add_argument("--json", action="store_true", default=True)
+    p_ov = sub.add_parser("open-view")
+    p_ov.add_argument("--bridge-root", default=argparse.SUPPRESS)
+    p_ov.add_argument("--view", required=True, choices=VALID_OPEN_VIEWS)
+    p_ov.add_argument("--allow-focus", action="store_true", default=False)
+    p_ov.add_argument("--json", action="store_true", default=True)
+    p_oc = sub.add_parser("open-conv")
+    p_oc.add_argument("--bridge-root", default=argparse.SUPPRESS)
+    p_oc.add_argument("--id", required=True)
+    p_oc.add_argument("--allow-focus", action="store_true", default=False)
+    p_oc.add_argument("--json", action="store_true", default=True)
+    p_task = sub.add_parser("task")
+    p_task.add_argument("--bridge-root", default=argparse.SUPPRESS)
+    p_task.add_argument("--preset", required=True)
+    p_task.add_argument("--dir", required=True)
+    p_task.add_argument("--prompt", default=None)
+    p_task.add_argument("--brief", default=None)
+    p_task.add_argument("--task-id", default=None)
+    p_task.add_argument("--timeout", type=float, default=10.0)
+    p_task.add_argument("--poll", type=float, default=2.0)
+    p_task.add_argument("--allow-high-risk", action="store_true", default=False)
+    p_task.add_argument("--mounts-root", default=None)
+    p_task.add_argument("--manifests-root", default=None)
+    p_task.add_argument("--state-dir", default=None)
+    p_task.add_argument("--helper-bin", default=None)
+    p_task.add_argument("--json", action="store_true", default=True)
     for name in ("run", "followup"):
         p = sub.add_parser(name)
         p.add_argument("--bridge-root", default=argparse.SUPPRESS)
@@ -2067,10 +2275,37 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
             state_dir=_root_or(args.state_dir, "state", DEFAULT_STATE_DIR),
         )
         return _emit(res, 0 if res.get("ok") else 2)
+    if args.action == "capabilities":
+        try:
+            res = query_capabilities(layer=args.layer, status=args.status, query=args.query)
+            return _emit(res, 0)
+        except GeminiAppPolicyError as exc:
+            return _emit({"ok": False, "status": "BLOCKED", "code": exc.code, "error": exc.message}, 2)
+    if args.action == "route":
+        res = route_gemini_feature(args.feature)
+        return _emit(res, 0 if res.get("ok") else 2)
+    if args.action == "mcp":
+        try:
+            return _emit(list_bundled_mcp_connectors(), 0)
+        except GeminiAppPolicyError as exc:
+            return _emit({"ok": False, "status": "BLOCKED", "code": exc.code, "error": exc.message}, 2)
+    if args.action == "presets":
+        try:
+            return _emit(list_task_presets(), 0)
+        except GeminiAppPolicyError as exc:
+            return _emit({"ok": False, "status": "BLOCKED", "code": exc.code, "error": exc.message}, 2)
+    if args.action == "open-view":
+        res = open_gemini_view(args.view, allow_focus=bool(args.allow_focus))
+        return _emit(res, 0 if res.get("ok") else 2)
+    if args.action == "open-conv":
+        res = open_gemini_conversation(args.id, allow_focus=bool(args.allow_focus))
+        return _emit(res, 0 if res.get("ok") else 2)
     if args.action == "chat":
         chat_prompt = args.prompt or ""
         if args.brief:
-            chat_prompt = Path(args.brief).expanduser().read_text(encoding="utf-8")
+            chat_prompt, b_err = _safe_read_handoff_file(Path(args.brief).expanduser(), max_bytes=MAX_BRIEF_BYTES)
+            if b_err:
+                return _emit({"ok": False, "status": "BLOCKED", "code": "unsafe_brief_file", "error": b_err, "auto_retried": False}, 2)
         res = run_gemini_app_chat(
             chat_prompt,
             temp_chat=bool(args.temp_chat),
@@ -2079,6 +2314,28 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
             helper_bin=_root_or(args.ext_helper_bin, "bin/gemini-app-controls", DEFAULT_EXT_HELPER_BIN),
             state_dir=_root_or(args.state_dir, "state", DEFAULT_STATE_DIR),
         )
+        return _emit(res, 0 if res.get("ok") else 2)
+    if args.action == "task":
+        task_prompt = args.prompt or ""
+        if args.brief:
+            task_prompt, b_err = _safe_read_handoff_file(Path(args.brief).expanduser(), max_bytes=MAX_BRIEF_BYTES)
+            if b_err:
+                return _emit({"ok": False, "status": "BLOCKED", "code": "unsafe_brief_file", "error": b_err, "auto_retried": False}, 2)
+        res = run_gemini_app_preset(
+            args.preset,
+            Path(args.dir),
+            task_prompt,
+            allow_high_risk=bool(args.allow_high_risk),
+            task_id=args.task_id,
+            timeout_min=float(args.timeout),
+            poll_sec=float(args.poll),
+            mounts_root=_root_or(args.mounts_root, "mounts", DEFAULT_MOUNTS_ROOT),
+            manifests_root=_root_or(args.manifests_root, "manifests", DEFAULT_MANIFESTS_ROOT),
+            state_dir=_root_or(args.state_dir, "state", DEFAULT_STATE_DIR),
+            helper_bin=_root_or(args.helper_bin, "bin/gemini-ax-helper", DEFAULT_HELPER_BIN),
+        )
+        if res.get("status") == "readonly_violation":
+            return _emit(res, 3)
         return _emit(res, 0 if res.get("ok") else 2)
     if args.action in ("check", "status"):
         st = get_gemini_app_health(
@@ -2113,7 +2370,9 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
 
     prompt_text = args.prompt or ""
     if args.brief:
-        prompt_text = Path(args.brief).expanduser().read_text(encoding="utf-8")
+        prompt_text, b_err = _safe_read_handoff_file(Path(args.brief).expanduser(), max_bytes=MAX_BRIEF_BYTES)
+        if b_err:
+            return _emit({"ok": False, "status": "BLOCKED", "code": "unsafe_brief_file", "error": b_err, "auto_retried": False}, 2)
     if args.action == "followup" and not args.conv_id:
         return _emit({"ok": False, "status": "BLOCKED", "code": "missing_conv_id", "error": "followup requires --conv-id"}, 2)
     res = run_gemini_app_task(
