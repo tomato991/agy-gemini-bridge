@@ -823,7 +823,7 @@ def is_gemini_app_enabled(cfg: Any) -> bool:
     if not isinstance(cfg, dict):
         return False
     ga = cfg.get("gemini_app")
-    return (isinstance(ga, dict) and ga.get("enabled") is True) or (cfg.get("gemini_app_enabled") is True)
+    return isinstance(ga, dict) and ga.get("enabled") is True
 
 def build_model_cascade(primary_model, primary_thinking, *, task_type="research", has_files_or_diff=False, has_attachments=False, prompt_chars=0, local_healthy=False, api_available=False, primary_pool=None, cfg=None):
     c = cfg or {}
