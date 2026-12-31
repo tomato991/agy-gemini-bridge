@@ -1,0 +1,542 @@
+"""Mocked unit tests for zero-retry single-dispatch Task Mode driver."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from integrations.gemini_app_ext import single_dispatch as sd  # noqa: E402
+
+
+class _FakeRunner:
+    """Deterministic gemini-ax-helper stand-in that never launches processes."""
+
+    def __init__(self, on_dispatch=None, on_conv_status=None):
+        self.on_dispatch = on_dispatch
+        self.on_conv_status = on_conv_status
+        self.calls = []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(list(cmd))
+        subcmd = cmd[1] if len(cmd) > 1 else ""
+        if subcmd == "dispatch":
+            assert kwargs.get("check") is False
+            assert kwargs.get("timeout") is not None
+            if self.on_dispatch is not None:
+                return self.on_dispatch(cmd, kwargs)
+            return _completed({"ok": True, "code": 0, "conv_id": "c_0123456789abcdef"})
+        if subcmd == "conv-status":
+            if self.on_conv_status is not None:
+                return self.on_conv_status(cmd, kwargs)
+            return _completed(
+                {
+                    "ok": True,
+                    "code": 0,
+                    "conv_found": True,
+                    "in_progress": True,
+                    "needs_attention": False,
+                }
+            )
+        raise AssertionError("unexpected helper subcommand: {}".format(subcmd))
+
+    @property
+    def dispatch_count(self):
+        return sum(1 for cmd in self.calls if len(cmd) > 1 and cmd[1] == "dispatch")
+
+    @property
+    def subcommands(self):
+        return [cmd[1] for cmd in self.calls if len(cmd) > 1]
+
+
+def _completed(payload, returncode=0):
+    return subprocess.CompletedProcess(
+        args=["fake-helper"],
+        returncode=returncode,
+        stdout=json.dumps(payload) + "\n",
+        stderr="",
+    )
+
+
+class SingleDispatchTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="sd-unit-")
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.snap = self.base / "snapshot"
+        self.snap.mkdir()
+        self.state_dir = self.base / "state"
+        self.brief = self.base / "brief.md"
+        self.brief.write_text("# Task\nDo the assigned work safely.\n", encoding="utf-8")
+        self.helper_bin = self.base / "gemini-ax-helper"
+
+    def _state_on_disk(self):
+        raw = (self.state_dir / sd.STATE_FILENAME).read_text(encoding="utf-8")
+        return json.loads(raw)
+
+    def _write_result(self, text):
+        result_path = Path(self.snap) / ".gemini-task"
+        dirs = [p for p in result_path.iterdir() if p.is_dir() and not p.is_symlink()]
+        self.assertTrue(dirs)
+        rfile = dirs[0] / "result.md"
+        rfile.write_text(text, encoding="utf-8")
+        return rfile
+
+    def test_happy_path_full_transition_and_single_dispatch(self):
+        seen_statuses = []
+
+        def on_dispatch(_cmd, _kw):
+            seen_statuses.append(self._state_on_disk()["status"])
+            return _completed({"ok": True, "code": 0, "conv_id": "c_0123456789abcdef"})
+
+        runner = _FakeRunner(on_dispatch=on_dispatch)
+        sent = sd.dispatch_task(
+            snapshot_dir=self.snap,
+            brief_path=self.brief,
+            state_dir=self.state_dir,
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        self.assertEqual(seen_statuses, ["PREPARED"])
+        self.assertEqual(sent["status"], "RUNNING")
+        self.assertEqual(sent["dispatch_attempts"], 1)
+        self.assertEqual(sent["history"], ["PREPARED", "SENT", "RUNNING"])
+        self.assertTrue(Path(sent["brief_copy"]).is_file())
+        self.assertRegex(sent["task_id"], sd._HANDOFF_DIR_RE)
+        self.assertEqual(runner.dispatch_count, 1)
+
+        self._write_result("Progress\n\nAll finished\nDONE\n")
+        final = sd.poll_until_terminal(
+            state_dir=self.state_dir,
+            deadline_sec=1.0,
+            poll_interval_sec=0.01,
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        self.assertEqual(final["status"], "SUCCEEDED")
+        self.assertTrue(final["ok"])
+        self.assertEqual(final["code"], "ok")
+        self.assertEqual(final["dispatch_attempts"], 1)
+        self.assertEqual(runner.dispatch_count, 1)
+        self.assertEqual(final["history"], ["PREPARED", "SENT", "RUNNING", "SUCCEEDED"])
+        persisted = self._state_on_disk()
+        self.assertEqual(persisted["status"], "SUCCEEDED")
+        self.assertEqual(persisted["history"], final["history"])
+        for cmd in runner.calls:
+            self.assertEqual(cmd[0], str(self.helper_bin))
+            self.assertNotIn("gemini-app-run", " ".join(cmd))
+
+    def test_stopped_without_done_fails_once_without_continuation(self):
+        def on_conv_status(_cmd, _kw):
+            return _completed(
+                {
+                    "ok": True,
+                    "code": 0,
+                    "conv_found": True,
+                    "in_progress": False,
+                    "needs_attention": False,
+                }
+            )
+
+        runner = _FakeRunner(on_conv_status=on_conv_status)
+        sent = sd.dispatch_task(
+            self.snap,
+            self.brief,
+            self.state_dir,
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        self.assertEqual(sent["status"], "RUNNING")
+        self._write_result("Halfway through the checklist, no completion marker.\n")
+
+        result = sd.poll_until_terminal(
+            state_dir=self.state_dir,
+            deadline_sec=2.0,
+            poll_interval_sec=0.01,
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        self.assertEqual(result["status"], "FAILED")
+        self.assertEqual(result["code"], "stopped_without_done")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["dispatch_attempts"], 1)
+        self.assertEqual(runner.dispatch_count, 1)
+        self.assertIn("conv-status", runner.subcommands)
+        for forbidden in ("stop-conv", "click-stop", "continue-conv", "steer-conv"):
+            self.assertNotIn(forbidden, runner.subcommands)
+        self.assertEqual(self._state_on_disk()["code"], "stopped_without_done")
+
+    def test_timeout_and_ambiguous_dispatch_become_maybe_sent_once(self):
+        cases = []
+
+        def raise_timeout(_cmd, _kw):
+            raise subprocess.TimeoutExpired(cmd=["fake-helper"], timeout=1)
+
+        def raise_runtime(_cmd, _kw):
+            raise RuntimeError("simulated AX bridge crash after launch")
+
+        cases.append(("timeout_exception", raise_timeout))
+        cases.append(("generic_exception", raise_runtime))
+        cases.append(
+            (
+                "maybe_sent_marker",
+                lambda _c, _k: _completed(
+                    {"ok": False, "code": 14, "error": "send unconfirmed (MAYBE_SENT)"},
+                    returncode=14,
+                ),
+            )
+        )
+        cases.append(
+            (
+                "timeout_payload",
+                lambda _c, _k: _completed(
+                    {"ok": False, "code": 13, "timeout": True, "error": "helper timed out"},
+                    returncode=13,
+                ),
+            )
+        )
+        cases.append(
+            (
+                "clean_exit_without_conv_id",
+                lambda _c, _k: _completed({"ok": True, "code": 0}, returncode=0),
+            )
+        )
+
+        for label, behavior in cases:
+            with self.subTest(case=label):
+                case_root = self.base / label
+                snap = case_root / "snapshot"
+                snap.mkdir(parents=True)
+                brief = case_root / "brief.md"
+                brief.write_text("task\n", encoding="utf-8")
+                sdir = case_root / "state"
+                runner = _FakeRunner(on_dispatch=behavior)
+
+                first = sd.dispatch_task(
+                    snapshot_dir=snap,
+                    brief_path=brief,
+                    state_dir=sdir,
+                    helper_bin=self.helper_bin,
+                    runner=runner,
+                )
+                self.assertEqual(first["status"], "MAYBE_SENT")
+                self.assertEqual(first["dispatch_attempts"], 1)
+                self.assertEqual(runner.dispatch_count, 1)
+                self.assertEqual(self._read_json_at(sdir)["status"], "MAYBE_SENT")
+
+                polled = sd.poll_until_terminal(
+                    state_dir=sdir,
+                    deadline_sec=0.03,
+                    poll_interval_sec=0.005,
+                    helper_bin=self.helper_bin,
+                    runner=runner,
+                )
+                self.assertEqual(polled["status"], "MAYBE_SENT")
+                self.assertEqual(polled["dispatch_attempts"], 1)
+                self.assertEqual(runner.dispatch_count, 1)
+
+    def test_recovery_on_persisted_sent_and_maybe_sent_never_dispatches(self):
+        for initial_status in ("SENT", "MAYBE_SENT"):
+            with self.subTest(initial=initial_status):
+                case_root = self.base / ("recover_" + initial_status)
+                snap = case_root / "snapshot"
+                task_dir = snap / ".gemini-task" / "20261231-120000-0123456789abcdef0123456789abcdef"
+                task_dir.mkdir(parents=True)
+                sdir = case_root / "state"
+                sdir.mkdir()
+                state_file = sdir / sd.STATE_FILENAME
+                manual = {
+                    "status": initial_status,
+                    "snapshot_dir": str(snap),
+                    "state_dir": str(sdir),
+                    "task_id": task_dir.name,
+                    "result_path": str(task_dir / "result.md"),
+                    "conv_id": "c_abcdef0123456789",
+                    "dispatch_attempts": 1,
+                    "history": [initial_status],
+                }
+                state_file.write_text(json.dumps(manual), encoding="utf-8")
+                os.chmod(str(state_file), 0o600)
+
+                def active_cs(_cmd, _kw):
+                    return _completed(
+                        {
+                            "ok": True,
+                            "conv_found": True,
+                            "in_progress": True,
+                            "needs_attention": False,
+                        }
+                    )
+
+                runner = _FakeRunner(on_conv_status=active_cs)
+                observed = sd.observe_task(
+                    state_dir=sdir,
+                    helper_bin=self.helper_bin,
+                    runner=runner,
+                )
+                self.assertIn(observed["status"], (initial_status, "RUNNING"))
+                self.assertEqual(observed["dispatch_attempts"], 1)
+                self.assertEqual(runner.dispatch_count, 0)
+                for cmd in runner.calls:
+                    self.assertNotEqual(cmd[1], "dispatch")
+
+                if initial_status == "MAYBE_SENT":
+                    still = sd.poll_until_terminal(
+                        state_dir=sdir,
+                        deadline_sec=0.02,
+                        poll_interval_sec=0.005,
+                        helper_bin=self.helper_bin,
+                        runner=runner,
+                    )
+                    self.assertEqual(still["status"], "MAYBE_SENT")
+                    self.assertEqual(runner.dispatch_count, 0)
+
+                (task_dir / "result.md").write_text("Recovered result\nDONE\n", encoding="utf-8")
+                done = sd.observe_task(
+                    state_dir=sdir,
+                    helper_bin=self.helper_bin,
+                    runner=runner,
+                )
+                self.assertEqual(done["status"], "SUCCEEDED")
+                self.assertEqual(done["dispatch_attempts"], 1)
+                self.assertEqual(runner.dispatch_count, 0)
+
+        # Re-invoking dispatch_task on an already-attempted state_dir must not redispatch.
+        runner = _FakeRunner()
+        first = sd.dispatch_task(
+            self.snap,
+            self.brief,
+            self.state_dir,
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        self.assertEqual(first["status"], "RUNNING")
+        again = sd.dispatch_task(
+            self.snap,
+            self.brief,
+            self.state_dir,
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        self.assertNotEqual(again["status"], "BLOCKED")
+        self.assertEqual(runner.dispatch_count, 1)
+
+    def test_pre_dispatch_rejections_never_call_helper(self):
+        runner = _FakeRunner()
+
+        blocked_airgap = sd.dispatch_task(
+            self.snap,
+            self.brief,
+            self.state_dir / "airgap",
+            airgap=True,
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        self.assertFalse(blocked_airgap["ok"])
+        self.assertEqual(blocked_airgap["code"], "airgap_blocked")
+        self.assertEqual(blocked_airgap["dispatch_attempts"], 0)
+        self.assertFalse((self.state_dir / "airgap").exists())
+
+        outside_target = self.base / "real-brief.md"
+        outside_target.write_text("real brief\n", encoding="utf-8")
+        link_brief = self.base / "link-brief.md"
+        link_brief.symlink_to(outside_target)
+        blocked_link = sd.dispatch_task(
+            self.snap,
+            link_brief,
+            self.state_dir / "link",
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        self.assertFalse(blocked_link["ok"])
+        self.assertEqual(blocked_link["code"], "unsafe_brief_file")
+        self.assertEqual(blocked_link["dispatch_attempts"], 0)
+
+        huge_brief = self.base / "huge-brief.md"
+        huge_brief.write_bytes(b"x" * (sd.MAX_BRIEF_BYTES + 1))
+        blocked_huge = sd.dispatch_task(
+            self.snap,
+            huge_brief,
+            self.state_dir / "huge",
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        self.assertFalse(blocked_huge["ok"])
+        self.assertEqual(blocked_huge["code"], "unsafe_brief_file")
+        self.assertEqual(blocked_huge["dispatch_attempts"], 0)
+
+        snap_link = self.base / "snap-link"
+        snap_link.symlink_to(self.snap, target_is_directory=True)
+        blocked_snap = sd.dispatch_task(
+            snap_link,
+            self.brief,
+            self.state_dir / "snaplink",
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        self.assertFalse(blocked_snap["ok"])
+        self.assertEqual(blocked_snap["code"], "invalid_snapshot_dir")
+        self.assertEqual(runner.calls, [])
+        self.assertEqual(runner.dispatch_count, 0)
+
+    def test_safe_result_rejects_symlink_oversize_and_hardlink(self):
+        scenarios = ("symlink", "oversize", "hardlink")
+        for kind in scenarios:
+            with self.subTest(kind=kind):
+                case_root = self.base / ("result_" + kind)
+                snap = case_root / "snapshot"
+                task_dir = snap / ".gemini-task" / "20261231-120001-fedcba9876543210fedcba9876543210"
+                task_dir.mkdir(parents=True)
+                sdir = case_root / "state"
+                sdir.mkdir()
+                state_file = sdir / sd.STATE_FILENAME
+                manual = {
+                    "status": "RUNNING",
+                    "code": "running",
+                    "snapshot_dir": str(snap),
+                    "state_dir": str(sdir),
+                    "task_id": task_dir.name,
+                    "result_path": str(task_dir / "result.md"),
+                    "conv_id": "c_abcdef0123456789",
+                    "dispatch_attempts": 1,
+                    "history": ["PREPARED", "SENT", "RUNNING"],
+                }
+                state_file.write_text(json.dumps(manual), encoding="utf-8")
+                os.chmod(str(state_file), 0o600)
+                result_path = task_dir / "result.md"
+                decoy = case_root / "decoy.md"
+                if kind == "symlink":
+                    decoy.write_text("DONE\n", encoding="utf-8")
+                    result_path.symlink_to(decoy)
+                elif kind == "hardlink":
+                    decoy.write_text("DONE\n", encoding="utf-8")
+                    os.link(str(decoy), str(result_path))
+                else:
+                    payload = bytearray(b"y" * (sd.MAX_RESULT_BYTES + 16))
+                    payload[-5:] = b"DONE\n"
+                    result_path.write_bytes(bytes(payload))
+
+                runner = _FakeRunner()
+                observed = sd.observe_task(
+                    state_dir=sdir,
+                    helper_bin=self.helper_bin,
+                    runner=runner,
+                )
+                self.assertNotEqual(observed["status"], "SUCCEEDED")
+                self.assertEqual(observed["status"], "FAILED")
+                self.assertEqual(observed["code"], "unsafe_result_file")
+                self.assertEqual(observed["dispatch_attempts"], 1)
+                self.assertEqual(runner.dispatch_count, 0)
+                self.assertEqual(runner.calls, [])
+                if kind in ("symlink", "hardlink"):
+                    self.assertEqual(decoy.read_text(encoding="utf-8"), "DONE\n")
+
+    def test_brief_already_in_handoff_dir_reuses_task_folder(self):
+        handoff_id = "20261231-123045-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        task_dir = self.snap / ".gemini-task" / handoff_id
+        task_dir.mkdir(parents=True)
+        inner_brief = task_dir / "brief.md"
+        inner_brief.write_text("in place brief\n", encoding="utf-8")
+        runner = _FakeRunner()
+        out = sd.dispatch_task(
+            self.snap,
+            inner_brief,
+            self.state_dir,
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        self.assertEqual(out["task_id"], handoff_id)
+        self.assertEqual(out["result_path"], str(task_dir / "result.md"))
+        children = list((self.snap / ".gemini-task").iterdir())
+        self.assertEqual(children, [task_dir])
+        self.assertEqual(runner.dispatch_count, 1)
+        dispatch_cmd = [c for c in runner.calls if c[1] == "dispatch"][0]
+        self.assertIn("--dir", dispatch_cmd)
+        self.assertEqual(dispatch_cmd[dispatch_cmd.index("--dir") + 1], str(self.snap))
+        self.assertIn("--prompt", dispatch_cmd)
+        self.assertIn(handoff_id, dispatch_cmd[dispatch_cmd.index("--prompt") + 1])
+
+    def test_deadline_returns_running_when_conv_active(self):
+        runner = _FakeRunner()
+        sd.dispatch_task(
+            self.snap,
+            self.brief,
+            self.state_dir,
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        out = sd.poll_until_terminal(
+            state_dir=self.state_dir,
+            deadline_sec=0.02,
+            poll_interval_sec=0.005,
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        self.assertEqual(out["status"], "RUNNING")
+        self.assertEqual(out["dispatch_attempts"], 1)
+        self.assertTrue(out.get("deadline_expired"))
+        self.assertEqual(runner.dispatch_count, 1)
+        self.assertEqual(self._state_on_disk()["status"], "RUNNING")
+
+    def test_load_state_public_helper(self):
+        self.assertIsNone(sd.load_state(self.state_dir))
+        runner = _FakeRunner()
+        sd.dispatch_task(
+            self.snap,
+            self.brief,
+            self.state_dir,
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        loaded = sd.load_state(self.state_dir)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["status"], "RUNNING")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits required")
+    def test_state_file_0600_and_state_dir_0700(self):
+        os.chmod(str(self.base), 0o700)
+        runner = _FakeRunner()
+        out = sd.dispatch_task(
+            self.snap,
+            self.brief,
+            self.state_dir,
+            helper_bin=self.helper_bin,
+            runner=runner,
+        )
+        sdir_mode = stat.S_IMODE(os.lstat(str(self.state_dir)).st_mode)
+        self.assertEqual(sdir_mode, 0o700)
+        sfile = Path(out["state_file"])
+        for _ in range(2):
+            fmode = stat.S_IMODE(os.lstat(str(sfile)).st_mode)
+            self.assertEqual(fmode, 0o600)
+        self._write_result("Done marker\nDONE\n")
+        done = sd.observe_task(state_dir=self.state_dir, helper_bin=self.helper_bin, runner=runner)
+        self.assertEqual(done["status"], "SUCCEEDED")
+        self.assertEqual(stat.S_IMODE(os.lstat(str(sfile)).st_mode), 0o600)
+        leftovers = [p.name for p in self.state_dir.iterdir() if p.name.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_strict_ascii_and_py38_grammar_and_no_semicolons(self):
+        module_path = Path(sd.__file__)
+        raw = module_path.read_bytes()
+        self.assertTrue(raw.decode("utf-8").isascii())
+        self.assertNotIn(bytes([59]), raw)
+        import ast
+
+        ast.parse(raw.decode("utf-8"), filename=str(module_path), feature_version=(3, 8))
+
+    @staticmethod
+    def _read_json_at(directory):
+        return json.loads((Path(directory) / sd.STATE_FILENAME).read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()
