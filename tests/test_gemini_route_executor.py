@@ -339,6 +339,19 @@ class RouteExecutorPr99FixTests(unittest.TestCase):
         self.env_patcher = mock.patch.dict(os.environ, {}, clear=True)
         self.env_patcher.start()
         self.addCleanup(self.env_patcher.stop)
+        self.home_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home_tmp.cleanup)
+        self.home = Path(self.home_tmp.name)
+        self.env_patcher2 = mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=False)
+        self.env_patcher2.start()
+        self.addCleanup(self.env_patcher2.stop)
+
+    def _write_guard(self, data):
+        cfg_dir = self.home / ".config" / "agy-gemini-bridge"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        guard_file = cfg_dir / "guard.json"
+        guard_file.write_text(json.dumps(data), encoding="utf-8")
+        return guard_file
 
     def test_gem_and_gems_planner_only_without_valid_gem_url(self):
         for feature in ("gem", "gems"):
@@ -392,6 +405,11 @@ class RouteExecutorPr99FixTests(unittest.TestCase):
             "http://gemini.google.com/gem/example123",
             "https://evil.example.com/gem/example123",
             "https://gemini.google.com.evil.example.com/gem/example123",
+            "https://www.gemini.google.com/gem/example123",
+            "https://user@gemini.google.com/gem/example123",
+            "https://gemini.google.com:443/gem/example123",
+            "https://gemini.google.com/app?usp=sharing",
+            "https://gemini.google.com/app#frag",
         )
         for feature in ("gem", "gems"):
             for bad_url in bad_urls:
@@ -432,6 +450,74 @@ class RouteExecutorPr99FixTests(unittest.TestCase):
                     self.assertEqual(argv[argv.index("--gem-url") + 1], url)
                     called_argv = runner.call_args.args[0]
                     self.assertEqual(called_argv, argv)
+
+    def test_gem_url_query_and_fragment_immediately_after_id_accepted(self):
+        for url in (
+            "https://gemini.google.com/gem/example123?usp=sharing",
+            "https://gemini.google.com/gem/example123#frag",
+            "https://gemini.google.com/gem/example123?usp=sharing#frag",
+            "https://gemini.google.com/u/2/gem/AbC_9-0?usp=sharing",
+            "https://gemini.google.com/gem/example123/edit?usp=sharing#frag",
+        ):
+            for feature in ("gem", "gems"):
+                with self.subTest(feature=feature, gem_url=url):
+                    res = route_executor.plan_route(feature, prompt="hello", gem_url=url)
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(res["code"], "planned")
+                    self.assertEqual(res["argv"][res["argv"].index("--gem-url") + 1], url)
+                    self.assertEqual(
+                        res["argv"][res["argv"].index("--mode") + 1], "ego-browser"
+                    )
+
+    def test_wrong_host_gem_links_rejected_even_with_query_or_fragment(self):
+        for url in (
+            "https://evil.example.com/gem/example123?usp=sharing",
+            "https://gemini.google.com.evil.example.com/gem/example123?usp=sharing",
+            "https://gemini.google.com.evil.example.com/gem/example123#frag",
+            "http://gemini.google.com/gem/example123?usp=sharing",
+        ):
+            with self.subTest(gem_url=url):
+                res = route_executor.plan_route("gem", prompt="hello", gem_url=url)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["code"], "invalid_gem_url")
+                self.assertEqual(res["argv"], [])
+
+    def test_gem_existing_only_browser_policy_selects_cdp_mode(self):
+        guard_file = self._write_guard({"browser_policy": "existing-only"})
+        before = guard_file.read_text(encoding="utf-8")
+        for feature in ("gem", "gems"):
+            with self.subTest(feature=feature):
+                runner = mock.Mock(return_value=_completed([], 0, stdout="gem reply"))
+                res = route_executor.execute_route(
+                    feature, prompt="review", execute=True,
+                    runner=runner, which=lambda name: None,
+                    gem_url="https://gemini.google.com/gem/example123?usp=sharing",
+                )
+                self.assertTrue(res["ok"])
+                argv = res["argv"]
+                self.assertEqual(argv[argv.index("--mode") + 1], "cdp")
+                self.assertIn("--no-cache", argv)
+                self.assertNotIn("ego-browser", argv)
+                self.assertNotIn("bundle", argv)
+                self.assertNotIn("gems", argv)
+                self.assertEqual(runner.call_args.args[0], argv)
+        self.assertEqual(guard_file.read_text(encoding="utf-8"), before)
+
+        # Explicit env mapping works for dry-run planning too.
+        plan = route_executor.plan_route(
+            "gem", prompt="x", gem_url="https://gemini.google.com/gem/abc",
+            env={"HOME": str(self.home)},
+        )
+        self.assertTrue(plan["ok"])
+        self.assertEqual(plan["argv"][plan["argv"].index("--mode") + 1], "cdp")
+
+        # Non-existing-only policies keep ego-browser.
+        for policy in ("existing-first", "warm-pool"):
+            self._write_guard({"browser_policy": policy})
+            other = route_executor.plan_route(
+                "gem", prompt="x", gem_url="https://gemini.google.com/gem/abc"
+            )
+            self.assertEqual(other["argv"][other["argv"].index("--mode") + 1], "ego-browser")
 
     def test_scheduled_planner_only_never_passes_prompt_as_action(self):
         for feature in ("scheduled", "schedule"):

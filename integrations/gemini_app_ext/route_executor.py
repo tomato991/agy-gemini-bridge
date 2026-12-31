@@ -18,6 +18,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from urllib.parse import urlsplit
 
 try:
     import tomllib
@@ -89,7 +90,7 @@ _AIRGAP_KEY_RE = re.compile(r"^\s*airgap\s*=", re.I | re.M)
 _AIRGAP_TIER_RE = re.compile(r"^\s*tier\s*=\s*['\"]airgap['\"]", re.I | re.M)
 
 ROUTE_EXECUTOR_SCHEMA = "gemini_l4_route_executor/1"
-_GEM_URL_RE = re.compile(r"https://gemini\.google\.com/(?:u/\d+/)?gem/[A-Za-z0-9_-]+(?:/.*)?")
+_GEM_PATH_RE = re.compile(r"^/(?:u/\d+/)?gem/[A-Za-z0-9_-]+(?:/.*)?$")
 
 
 def _classify_feature(feature: str) -> Dict[str, str]:
@@ -110,7 +111,29 @@ def _classify_feature(feature: str) -> Dict[str, str]:
 def _is_valid_gem_url(gem_url: Optional[str]) -> bool:
     if not isinstance(gem_url, str) or not gem_url.strip():
         return False
-    return _GEM_URL_RE.fullmatch(gem_url.strip()) is not None
+    try:
+        parts = urlsplit(gem_url.strip())
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and parts.netloc == "gemini.google.com"
+        and _GEM_PATH_RE.match(parts.path) is not None
+    )
+
+
+def _guard_browser_policy(env: Optional[Mapping[str, str]] = None) -> str:
+    """Read browser_policy from ~/.config/agy-gemini-bridge/guard.json (read-only)."""
+    environ = os.environ if env is None else env
+    home = environ.get("HOME") or os.path.expanduser("~")
+    guard_path = Path(home) / ".config" / "agy-gemini-bridge" / "guard.json"
+    try:
+        data = json.loads(guard_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("browser_policy") or "").strip().lower()
 
 
 def _build_argv(
@@ -119,6 +142,7 @@ def _build_argv(
     prompt: str,
     binary: str,
     gem_url: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> List[str]:
     text = prompt if isinstance(prompt, str) else str(prompt or "")
     if owner == "gflow-cli":
@@ -133,8 +157,9 @@ def _build_argv(
         if feature == "canvas":
             return [binary, "run", "--tool-mode", "canvas", text]
         if feature in ("gem", "gems") and _is_valid_gem_url(gem_url):
+            mode = "cdp" if _guard_browser_policy(env) == "existing-only" else "ego-browser"
             argv = [
-                binary, "run", "--no-cache", "--mode", "ego-browser",
+                binary, "run", "--no-cache", "--mode", mode,
                 "--gem-url", str(gem_url).strip(),
             ]
             return argv + ([text] if text else [])
@@ -276,6 +301,7 @@ def plan_route(
     binary_path: Optional[str] = None,
     which: Optional[Callable[[str], Optional[str]]] = None,
     gem_url: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Build a fail-closed delegation plan without executing anything."""
     info = _classify_feature(feature)
@@ -311,7 +337,9 @@ def plan_route(
     if not bin_info["ok"]:
         return _base_result(info, bin_info["code"], bin_info["reason"])
 
-    argv = _build_argv(owner, info["feature"], prompt or "", bin_info["binary"], gem_url=gem_url)
+    argv = _build_argv(
+        owner, info["feature"], prompt or "", bin_info["binary"], gem_url=gem_url, env=env
+    )
     if not argv:
         return _base_result(info, "planner_only_unsupported_route", "No canonical delegation argv for route")
     return {
@@ -369,7 +397,9 @@ def execute_route(
     """
     policy_info = _load_repo_policy(cwd)
     airgap_active = _is_airgap(airgap=airgap, env=env, cwd=cwd, policy_info=policy_info)
-    plan = plan_route(feature, prompt=prompt, binary_path=binary_path, which=which, gem_url=gem_url)
+    plan = plan_route(
+        feature, prompt=prompt, binary_path=binary_path, which=which, gem_url=gem_url, env=env
+    )
     plan["airgap"] = airgap_active
     plan["policy_error"] = policy_info.get("error")
     if not plan["ok"]:
