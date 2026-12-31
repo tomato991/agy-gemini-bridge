@@ -201,7 +201,7 @@ Audit-only internal settings routes (`UNKNOWN`, risk `AUDIT_ONLY`, owner `SKIP`)
 | 20 | `tool.device_tools_agent.view_file` | Task Mode tool | File content read from connected snapshot observed working. |
 | 21 | `tool.device_tools_agent.write_to_file` | Task Mode tool (edit mode) | File write observed only in isolated snapshot/diff context; `code-edit` preset requires a clean git tree and `--allow-high-risk`. |
 
-Version pinning caveat: live proofs were collected on `Gemini.app 1.159.5.1849`, but `TESTED_GEMINI_APP_VERSIONS` in `gemini_app_backend.py` intentionally remains `("1.153.4",)` pending investigation of a Step 5 frontmost-app observation anomaly (`07:11:21-07:11:40` after an `AXMenu` flake). `version_tested` is therefore expected to report `false` on `1.159.5.1849` at this baseline.
+Version pinning caveat: live probes were captured on `Gemini.app 1.159.5.1849`, while `TESTED_GEMINI_APP_VERSIONS` in `gemini_app_backend.py` intentionally remains `("1.153.4",)` pending Step 5 frontmost observation (resolution of the Step 5 frontmost-app observation anomaly at `07:11:21-07:11:40` after an `AXMenu` flake). Because `1.159.5.1849` is not yet in that tuple, callers truthfully see `version_tested: false` on `Gemini.app 1.159.5.1849` at this baseline; this is expected behavior, not a probe failure.
 
 ### 4.2 Pending `UNVERIFIED` Implementation Checks (Not Promoted)
 
