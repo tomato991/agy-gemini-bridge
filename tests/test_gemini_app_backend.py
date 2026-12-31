@@ -168,6 +168,76 @@ class TestGeminiAppBackend(unittest.TestCase):
         self.assertEqual(payload["status"], "not_enabled")
         self.assertEqual(payload["reason"], "pr1_foundation_send_disabled")
 
+    def test_snapshot_preserves_tracked_dotfiles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / ".gitignore").write_text("*.log\n", encoding="utf-8")
+            wf = proj / ".github" / "workflows"
+            wf.mkdir(parents=True)
+            (wf / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "dotfiles"], check=True, capture_output=True)
+
+            snap = gab.build_sanitized_snapshot(
+                proj,
+                "task-dotfiles-01",
+                mounts_root=base / "mounts",
+                manifests_root=base / "manifests",
+                env={},
+                home_dir=base / "fakehome",
+            )
+            sdir = Path(snap["snapshot_dir"])
+            self.assertTrue((sdir / ".gitignore").is_file())
+            self.assertTrue((sdir / ".github" / "workflows" / "ci.yml").is_file())
+            self.assertFalse((sdir / "gitignore").exists())
+            self.assertFalse((sdir / "github").exists())
+
+    def test_snapshot_refuses_manifest_overwrite_across_mount_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+
+            shared_manifests = base / "manifests"
+            first = gab.build_sanitized_snapshot(
+                proj,
+                "same-id",
+                mounts_root=base / "mounts-a",
+                manifests_root=shared_manifests,
+                env={},
+                home_dir=base / "fakehome",
+            )
+            orig_manifest = Path(first["manifest_path"]).read_text(encoding="utf-8")
+
+            with self.assertRaises(gab.GeminiAppPolicyError) as ctx:
+                gab.build_sanitized_snapshot(
+                    proj,
+                    "same-id",
+                    mounts_root=base / "mounts-b",
+                    manifests_root=shared_manifests,
+                    env={},
+                    home_dir=base / "fakehome",
+                )
+            self.assertEqual(ctx.exception.code, "manifest_exists")
+            self.assertEqual(Path(first["manifest_path"]).read_text(encoding="utf-8"), orig_manifest)
+            self.assertFalse((base / "mounts-b" / "same-id").exists())
+
+    def test_bridge_main_routes_gemini_app(self) -> None:
+        import bridge  # noqa: E402
+
+        args = bridge.build_parser().parse_args(["gemini-app", "check"])
+        self.assertEqual(args.subcommand, "gemini-app")
+        with mock.patch("sys.stdout") as fake_out:
+            rc = bridge.cmd_gemini_app(args)
+        self.assertEqual(rc, 0)
+        payload = json.loads("".join(call.args[0] for call in fake_out.write.call_args_list))
+        self.assertEqual(payload["command"], "gemini-app check")
+
     def test_python38_ast_compile_clean(self) -> None:
         src = (REPO_ROOT / "gemini_app_backend.py").read_text(encoding="utf-8")
         compile(src, "gemini_app_backend.py", "exec")

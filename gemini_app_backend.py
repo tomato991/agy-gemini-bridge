@@ -27,13 +27,28 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent
-VENDOR_DIR = REPO_ROOT / "integrations" / "geminidock"
+
+
+def _default_vendor_dir() -> Path:
+    local = REPO_ROOT / "integrations" / "geminidock"
+    if local.is_dir():
+        return local
+    data_root = sysconfig.get_path("data")
+    if data_root:
+        installed = Path(data_root) / "share" / "agy-gemini-bridge" / "integrations" / "geminidock"
+        if installed.is_dir():
+            return installed
+    return local
+
+
+VENDOR_DIR = _default_vendor_dir()
 DEFAULT_GEMINI_APP_PATH = Path("/Applications/Gemini.app")
 DEFAULT_MOUNTS_ROOT = Path.home() / ".agy-bridge" / "gemini-app" / "mounts"
 DEFAULT_MANIFESTS_ROOT = Path.home() / ".agy-bridge" / "gemini-app" / "manifests"
@@ -305,7 +320,7 @@ def _iter_git_archive_entries(project_dir: Path, max_bytes: int, max_files: int)
         for member in tf.getmembers():
             if not member.isfile() or member.issym() or member.islnk():
                 continue
-            rel = member.name.lstrip("./")
+            rel = member.name[2:] if member.name.startswith("./") else member.name
             if is_sensitive_rel_path(rel):
                 continue
             if len(entries) >= max_files:
@@ -377,41 +392,64 @@ def build_sanitized_snapshot(
     snap_dir = m_root / tid
     if snap_dir.exists():
         raise GeminiAppPolicyError("snapshot_exists", "Snapshot directory already exists: {}".format(tid))
-    snap_dir.mkdir(mode=0o700)
-
-    is_git = (resolved / ".git").exists()
-    raw_entries = (
-        _iter_git_archive_entries(resolved, max_repo_bytes, max_files)
-        if is_git
-        else _iter_plain_dir_entries(resolved, max_repo_bytes, max_files)
-    )
-    san = _load_sanitizer()
-    file_hashes: Dict[str, str] = {}
-    total_bytes = 0
-    total_redactions = 0
-    for rel, raw in raw_entries:
-        dst = (snap_dir / rel).resolve()
-        if snap_dir not in dst.parents:
-            raise GeminiAppPolicyError("path_escape", "Refusing path escaping snapshot dir: {}".format(rel))
-        written_len, red = _redact_and_write_bytes(raw, dst, san)
-        total_bytes += written_len
-        total_redactions += red
-        file_hashes[rel] = _sha256_file(dst)
-
-    manifest = {
-        "schema": "agy_gemini_app_snapshot/1",
-        "task_id": tid,
-        "source_dir": str(resolved),
-        "snapshot_dir": str(snap_dir),
-        "created_ts": time.time(),
-        "file_count": len(file_hashes),
-        "total_bytes": total_bytes,
-        "redaction_count": total_redactions,
-        "files": file_hashes,
-    }
     manifest_path = o_root / "{}.json".format(tid)
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(str(manifest_path), 0o600)
+    try:
+        manifest_fd = os.open(str(manifest_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise GeminiAppPolicyError("manifest_exists", "Snapshot manifest already exists: {}".format(tid))
+
+    snap_created = False
+    try:
+        snap_dir.mkdir(mode=0o700)
+        snap_created = True
+        is_git = (resolved / ".git").exists()
+        raw_entries = (
+            _iter_git_archive_entries(resolved, max_repo_bytes, max_files)
+            if is_git
+            else _iter_plain_dir_entries(resolved, max_repo_bytes, max_files)
+        )
+        san = _load_sanitizer()
+        file_hashes: Dict[str, str] = {}
+        total_bytes = 0
+        total_redactions = 0
+        for rel, raw in raw_entries:
+            dst = (snap_dir / rel).resolve()
+            if snap_dir not in dst.parents:
+                raise GeminiAppPolicyError("path_escape", "Refusing path escaping snapshot dir: {}".format(rel))
+            written_len, red = _redact_and_write_bytes(raw, dst, san)
+            total_bytes += written_len
+            total_redactions += red
+            file_hashes[rel] = _sha256_file(dst)
+
+        manifest = {
+            "schema": "agy_gemini_app_snapshot/1",
+            "task_id": tid,
+            "source_dir": str(resolved),
+            "snapshot_dir": str(snap_dir),
+            "created_ts": time.time(),
+            "file_count": len(file_hashes),
+            "total_bytes": total_bytes,
+            "redaction_count": total_redactions,
+            "files": file_hashes,
+        }
+        payload = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            written += os.write(manifest_fd, view[written:])
+        os.close(manifest_fd)
+        manifest_fd = -1
+        os.chmod(str(manifest_path), 0o600)
+    except BaseException:
+        if manifest_fd >= 0:
+            os.close(manifest_fd)
+        try:
+            manifest_path.unlink()
+        except OSError:
+            pass
+        if snap_created:
+            shutil.rmtree(str(snap_dir), ignore_errors=True)
+        raise
     return {
         "ok": True,
         "task_id": tid,
