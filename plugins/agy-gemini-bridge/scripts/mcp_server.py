@@ -1574,7 +1574,7 @@ def _handle_gemini_app_run(p: Dict[str, Any], args: Dict[str, Any], ctx: Optiona
             rec: Dict[str, Any] = {
                 "job_id": jid, "channel": "gemini-app", "mode": ga_mode, "session_hash": shash, "owner": owner,
                 "task_id": eff_task_id, "conv_id": eff_conv_id, "project": p.get("project"),
-                "snapshot": args.get("snapshot") or args.get("snapshot_id"),
+                "snapshot": (prior_rec.get("snapshot") or prior_rec.get("snapshot_id")) if isinstance(prior_rec, dict) else None,
                 "state": "PREPARED", "status": "running", "state_history": ["PREPARED"],
                 "auto_retried": None, "retry_status": "UNKNOWN", "retry_count": 0, "upstream_retry_policy": u_policy,
                 "timeout_seconds": timeout_s_total, "timeout_min": timeout_min_val,

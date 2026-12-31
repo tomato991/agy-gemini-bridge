@@ -1433,6 +1433,42 @@ class TestDotAstraFinalFourEdgeCases(PR3BaseTest):
         self.assertIsNone(init_disk.get("snapshot"))
         self.assertNotIn("snapshot", init_disk)
 
+    def test_initial_prepared_snapshot_ignores_caller_claimed_snapshot(self) -> None:
+        release = threading.Event()
+        entered = threading.Event()
+
+        def _runner(req):
+            entered.set()
+            release.wait(timeout=5.0)
+            return {"ok": True, "status": "ok", "conv_id": "conv-init-neg", "task_id": "t-init-neg", "result": "ok"}
+
+        runner = mock.Mock(side_effect=_runner)
+        ctx = {"gemini_app_dispatcher": runner, **self.ctx_a}
+        try:
+            out, is_err = self._run(
+                {"prompt": "initial", "mode": "gemini-app", "snapshot": "/tmp/caller-claimed"},
+                ctx=ctx,
+            )
+            self.assertFalse(is_err, out)
+            jid = json.loads(out)["job_id"]
+            jpath = mcp._gemini_app_job_path(self.b_root, jid)
+            prep = json.loads(jpath.read_text(encoding="utf-8"))
+            self.assertIsNone(prep.get("snapshot"))
+            self.assertTrue(entered.wait(timeout=5.0))
+            inflight = json.loads(jpath.read_text(encoding="utf-8"))
+            self.assertIsNone(inflight.get("snapshot"))
+        finally:
+            release.set()
+        deadline = time.time() + 5.0
+        disk = {}
+        while time.time() < deadline:
+            disk = json.loads(jpath.read_text(encoding="utf-8"))
+            if disk.get("state") in ("SUCCEEDED", "FAILED", "MAYBE_SENT"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(disk.get("state"), "SUCCEEDED", disk)
+        self.assertIsNone(disk.get("snapshot"))
+
 
 if __name__ == "__main__":
     unittest.main()
