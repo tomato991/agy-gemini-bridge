@@ -80,6 +80,11 @@ private func axBool(_ element: AXUIElement, _ attribute: String) -> Bool? {
     return nil
 }
 
+private func asAXUIElement(_ ref: CFTypeRef) -> AXUIElement? {
+    guard CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+    return unsafeBitCast(ref, to: AXUIElement.self)
+}
+
 private func axChildren(_ element: AXUIElement) -> [AXUIElement] {
     guard let children = axCopy(element, kAXChildrenAttribute) as? [AXUIElement] else {
         return []
@@ -181,8 +186,9 @@ private func primaryWindow(for app: NSRunningApplication) -> AXUIElement? {
           !windows.isEmpty else {
         return nil
     }
-    if let main = axCopy(appElement, kAXMainWindowAttribute) {
-        return (main as! AXUIElement)
+    if let main = axCopy(appElement, kAXMainWindowAttribute),
+       let mainWindow = asAXUIElement(main) {
+        return mainWindow
     }
     return windows.first
 }
@@ -388,10 +394,18 @@ private func checkComposerEmptyForSend(_ composer: AXUIElement) -> String? {
     if status == .noValue {
         return nil
     }
-    guard status == .success, let value = raw as? String else {
+    guard status == .success, let rawValue = raw else {
         return "composer_value_unreadable"
     }
-    if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    let text: String
+    if let value = rawValue as? String {
+        text = value
+    } else if let attributed = rawValue as? NSAttributedString {
+        text = attributed.string
+    } else {
+        return "composer_value_unreadable"
+    }
+    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         return "composer_has_draft"
     }
     return nil
@@ -403,8 +417,8 @@ private func findModelStepMenuItem(
     cmdChar targetCmdChar: String
 ) -> AXUIElement? {
     let appElement = AXUIElementCreateApplication(app.processIdentifier)
-    guard let menuBarRef = axCopy(appElement, kAXMenuBarAttribute) else { return nil }
-    let menuBar = menuBarRef as! AXUIElement
+    guard let menuBarRef = axCopy(appElement, kAXMenuBarAttribute),
+          let menuBar = asAXUIElement(menuBarRef) else { return nil }
     return findFirst(in: menuBar, maxDepth: 5) { element in
         guard axRole(element) == "AXMenuItem" else { return false }
         let title = axTitle(element)
@@ -811,8 +825,8 @@ private func dismissOpenFilterMenu(
 ) {
     let activeWindow = primaryWindow(for: app) ?? window
     var candidateMenu: AXUIElement?
-    if let item, let parentRef = axCopy(item, kAXParentAttribute) {
-        let parent = parentRef as! AXUIElement
+    if let item, let parentRef = axCopy(item, kAXParentAttribute),
+       let parent = asAXUIElement(parentRef) {
         let role = axRole(parent)
         if role == "AXMenu" || role == "AXPopover" {
             candidateMenu = parent
@@ -1012,10 +1026,10 @@ private func pressNavWithFallback(_ button: AXUIElement, in window: AXUIElement,
             return .success
         }
     }
-    if let parent = axCopy(button, kAXParentAttribute) {
-        let cell = parent as! AXUIElement
-        if let grandParent = axCopy(cell, kAXParentAttribute) {
-            let row = grandParent as! AXUIElement
+    if let parentRef = axCopy(button, kAXParentAttribute),
+       let cell = asAXUIElement(parentRef) {
+        if let grandParentRef = axCopy(cell, kAXParentAttribute),
+           let row = asAXUIElement(grandParentRef) {
             if axRole(row) == "AXRow" {
                 if axActions(row).contains("AXShowDefaultUI") {
                     _ = AXUIElementPerformAction(row, "AXShowDefaultUI" as CFString)
@@ -1425,6 +1439,7 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
         sendAttempted = postReturnToPID(app.processIdentifier)
     }
     guard sendAttempted else {
+        restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "maybe_sent", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "send_trigger_unconfirmed", exitCode: 1)
     }
 
@@ -1452,6 +1467,7 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
         }
     }
     guard sendConfirmed else {
+        restoreRegularModeIfEnteredTemp()
         chatResponse(ok: false, status: "maybe_sent", observedMode: observedMode, modelLabel: modelLabel, text: "", tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontmostAppInfo(), error: "send_not_confirmed", exitCode: 1)
     }
 
@@ -1507,6 +1523,118 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
     chatResponse(ok: false, status: "output_unverified", observedMode: observedMode, modelLabel: modelLabel, text: lastExtracted, tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontAfter, error: generationFinished ? "assistant_text_not_extracted" : "generation_timeout", exitCode: 1)
 }
 
+private func handleMiniChatToggle() -> Never {
+    let (app, window) = requireLiveWindow()
+    guard let button = findFirst(in: window, maxDepth: 16, skipSubtree: isSidebarOutline, matching: {
+        axRole($0) == "AXButton" && axID($0) == "collapse_button"
+    }) else {
+        emitJSON([
+            "ok": false,
+            "toggled": false,
+            "error": "mini_chat_button_not_found",
+        ], exitCode: 1)
+    }
+    let valueBefore = axString(button, kAXValueAttribute)
+    let status = safePress(button)
+    guard status == .success else {
+        emitJSON([
+            "ok": false,
+            "toggled": false,
+            "error": "mini_chat_press_failed_\(status.rawValue)",
+        ], exitCode: 1)
+    }
+    var toggled = true
+    if !valueBefore.isEmpty {
+        Thread.sleep(forTimeInterval: 0.2)
+        if let freshWindow = primaryWindow(for: app),
+           let freshButton = findFirst(in: freshWindow, maxDepth: 16, skipSubtree: isSidebarOutline, matching: {
+               axRole($0) == "AXButton" && axID($0) == "collapse_button"
+           }) {
+            let valueAfter = axString(freshButton, kAXValueAttribute)
+            if !valueAfter.isEmpty {
+                toggled = valueAfter != valueBefore
+            }
+        }
+    }
+    emitJSON([
+        "ok": true,
+        "toggled": toggled,
+    ])
+}
+
+private func handleSearchOpen() -> Never {
+    let (_, window) = requireLiveWindow()
+    guard let button = findFirst(in: window, maxDepth: 16, matching: {
+        axRole($0) == "AXButton" && axID($0) == "sidebar_header_search"
+    }) else {
+        emitJSON([
+            "ok": false,
+            "opened": false,
+            "error": "search_button_not_found",
+        ], exitCode: 1)
+    }
+    let status = safePress(button)
+    guard status == .success else {
+        emitJSON([
+            "ok": false,
+            "opened": false,
+            "error": "search_press_failed_\(status.rawValue)",
+        ], exitCode: 1)
+    }
+    emitJSON([
+        "ok": true,
+        "opened": true,
+    ])
+}
+
+private func findSettingsMenuItem(for app: NSRunningApplication) -> AXUIElement? {
+    let appElement = AXUIElementCreateApplication(app.processIdentifier)
+    guard let menuBarRef = axCopy(appElement, kAXMenuBarAttribute),
+          let menuBar = asAXUIElement(menuBarRef) else { return nil }
+    let titles: Set<String> = [
+        "\u{8bbe}\u{7f6e}",
+        "\u{8bbe}\u{7f6e}\u{2026}",
+        "\u{8bbe}\u{7f6e}...",
+        "Settings",
+        "Settings...",
+        "Settings\u{2026}",
+        "Preferences",
+        "Preferences...",
+        "Preferences\u{2026}",
+    ]
+    return findFirst(in: menuBar, maxDepth: 5) { element in
+        guard axRole(element) == "AXMenuItem" else { return false }
+        let title = axTitle(element)
+        if titles.contains(title) { return true }
+        let cmdChar = axString(element, "AXMenuItemCmdChar")
+        let modifiers = axString(element, "AXMenuItemCmdModifiers")
+        return cmdChar == "," && (modifiers.isEmpty || modifiers == "0")
+    }
+}
+
+private func handleSettingsOpen() -> Never {
+    let (app, _) = requireLiveWindow()
+    guard let item = findSettingsMenuItem(for: app) else {
+        emitJSON([
+            "ok": false,
+            "opened": false,
+            "error": "settings_menu_item_not_found",
+        ], exitCode: 1)
+    }
+    let status = safePress(item)
+    guard status == .success else {
+        emitJSON([
+            "ok": false,
+            "opened": false,
+            "error": "settings_press_failed_\(status.rawValue)",
+        ], exitCode: 1)
+    }
+    emitJSON([
+        "ok": true,
+        "opened": true,
+    ])
+}
+
 private func run() {
     let args = Array(CommandLine.arguments.dropFirst())
     guard let subcommand = args.first else {
@@ -1530,6 +1658,12 @@ private func run() {
         handleSidebarFilter(action: action)
     case "sidebar-toggle":
         handleSidebarToggle()
+    case "mini-chat-toggle":
+        handleMiniChatToggle()
+    case "search-open":
+        handleSearchOpen()
+    case "settings-open":
+        handleSettingsOpen()
     case "model-read":
         handleModelRead()
     case "model-next":
