@@ -1666,6 +1666,8 @@ class TestGeminiAppBackend(unittest.TestCase):
                 for args, check in (
                     (["sidebar-filter", "status", "--ext-helper-bin", str(stub), "--state-dir", str(s_dir)], lambda p: p["filter_label"] == "status"),
                     (["sidebar-filter", "needs-attention", "--ext-helper-bin", str(stub), "--state-dir", str(s_dir)], lambda p: p["changed"]),
+                    (["sidebar-filter", "ready", "--ext-helper-bin", str(stub), "--state-dir", str(s_dir)], lambda p: p["filter_label"] == "ready"),
+                    (["sidebar-filter", "in-progress", "--ext-helper-bin", str(stub), "--state-dir", str(s_dir)], lambda p: p["filter_label"] == "in-progress"),
                     (["models", "--prev", "--ext-helper-bin", str(stub), "--state-dir", str(s_dir)], lambda p: p["after_label"] == "Flash"),
                     (["sidebar-toggle", "--ext-helper-bin", str(stub), "--state-dir", str(s_dir)], lambda p: p["sidebar_after"] is False),
                 ):
@@ -2114,6 +2116,47 @@ class TestGeminiAppBackend(unittest.TestCase):
             got = gab._find_task_state_metadata(s_dir, snap, {"t1.json"}, since=now - 5.0, conv_id="c1")
             self.assertEqual(got["continue_count"], 2)
             self.assertEqual(gab._find_task_state_metadata(s_dir, snap, {"t1.json"}, since=now - 5.0, conv_id="other"), {})
+
+    def test_sidebar_filter_ready_in_progress_and_invalid_choice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            helper = base / "helper"
+            helper.write_text("", encoding="utf-8")
+            s_dir = base / "state"
+            s_dir.mkdir()
+            calls = []
+
+            def fake_runner(cmd: list, **kwargs: object) -> subprocess.CompletedProcess:
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True}), "")
+
+            for action in ("ready", "in-progress"):
+                res = gab.filter_gemini_app_sidebar(
+                    action, helper_bin=helper, state_dir=s_dir, platform_name="darwin", runner=fake_runner
+                )
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(calls[-1], [str(helper), "sidebar-filter", action])
+        rejected = gab.filter_gemini_app_sidebar("not-a-filter", platform_name="darwin")
+        self.assertFalse(rejected["ok"])
+        self.assertEqual(rejected["code"], "invalid_filter_action")
+        with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            gab.cli_main(["sidebar-filter", "not-a-filter"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_find_task_state_metadata_skips_corrupt_and_unreadable_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            s_dir = base / "state"
+            t_dir = s_dir / "tasks"
+            t_dir.mkdir(parents=True)
+            snap = base / "snap"
+            snap.mkdir()
+            (t_dir / "corrupt.json").write_text('{"dir": "unterminated', encoding="utf-8")
+            (t_dir / "unreadable.json").mkdir()
+            good = {"dir": str(snap.resolve()), "conv_id": "c_good", "continue_count": 1}
+            (t_dir / "good.json").write_text(json.dumps(good), encoding="utf-8")
+            got = gab._find_task_state_metadata(s_dir, snap, set(), conv_id=None)
+            self.assertEqual(got, good)
 
     def test_mcp_recursion_registry_shape_and_query_oracle_closed(self) -> None:
         mod = self._load_mcp_module()

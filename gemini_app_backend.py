@@ -96,7 +96,7 @@ DEFAULT_EXT_HELPER_BIN = DEFAULT_BIN_DIR / "gemini-app-controls"
 MAX_HANDOFF_BYTES = 2 * 1024 * 1024
 MAX_BRIEF_BYTES = 1024 * 1024
 VALID_PROBE_VIEWS: Tuple[str, ...] = ("library", "images", "videos", "scheduled", "custom", "agent", "new-chat")
-VALID_FILTER_ACTIONS: Tuple[str, ...] = ("status", "all", "needs-attention")
+VALID_FILTER_ACTIONS: Tuple[str, ...] = ("status", "all", "needs-attention", "ready", "in-progress")
 VALID_OPEN_VIEWS: Tuple[str, ...] = ("images", "videos", "library", "scheduled", "customize", "students", "your_day", "newchat", "needsattention", "vega")
 _CONV_ID_RE = re.compile(r"^c_[0-9a-f]{8,32}$")
 _AX_UI_THREAD_LOCK = threading.Lock()
@@ -1282,7 +1282,9 @@ def _find_task_state_metadata(
             st = fp.stat()
             if fp.name in before_files and st.st_mtime < since:
                 continue
-            data = json.loads(fp.read_text(encoding="utf-8"))
+            data = _read_json_shared(fp)
+            if data is None:
+                continue
         except Exception:
             continue
         if not (isinstance(data, dict) and str(data.get("dir") or "") == snap_resolved):
