@@ -2529,22 +2529,37 @@ def _map_mva_status(raw_status: str, ok_flag: bool, rc: int) -> str:
     return "UNKNOWN" if (rc == 0 and ok_flag) else "FAILED"
 
 
+def _redact_json_value(val: Any, san: Any, depth: int = 0) -> Any:
+    """Recursively redact strings in JSON-like helper payload values."""
+    if isinstance(val, str):
+        red, _ = san.redact_text(val)
+        return red[:512]
+    if isinstance(val, (bool, int, float)) or val is None:
+        return val
+    if depth >= 6:
+        red, _ = san.redact_text(str(val))
+        return red[:512]
+    if isinstance(val, list):
+        return [_redact_json_value(v, san, depth + 1) for v in val[:64]]
+    if isinstance(val, dict):
+        out_d: Dict[str, Any] = {}
+        for k, v in list(val.items())[:64]:
+            out_d[str(k)] = _redact_json_value(v, san, depth + 1)
+        return out_d
+    red, _ = san.redact_text(str(val))
+    return red[:512]
+
+
 def _sanitize_mva_helper_payload(data: Dict[str, Any], san: Any) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for key, val in (data or {}).items():
         ks = str(key)
         if ks.lower() in _MVA_PROMPT_KEYS:
             continue
-        if isinstance(val, str):
-            red, _ = san.redact_text(val)
-            out[ks] = red[:2000]
-        elif isinstance(val, (int, float, bool)) or val is None:
-            out[ks] = val
-        elif isinstance(val, (list, dict)):
-            try:
-                out[ks] = json.loads(json.dumps(val, ensure_ascii=False, default=str))
-            except (TypeError, ValueError):
-                continue
+        try:
+            out[ks] = _redact_json_value(val, san)
+        except Exception:
+            continue
     return out
 
 
@@ -2896,6 +2911,8 @@ def run_gemini_app_agent(
     platform_name: Optional[str] = None,
     env: Optional[Dict[str, str]] = None,
     runner: Optional[Callable[..., Any]] = None,
+    home_dir: Optional[Path] = None,
+    remotes_override: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Dispatch a read-only Gemini.app agent task with sanitized snapshot and @ guards."""
     nonce = uuid.uuid4().hex[:12]
@@ -2912,7 +2929,7 @@ def run_gemini_app_agent(
         if not isinstance(c, str) or not _CONNECTOR_NAME_RE.fullmatch(c):
             return _early_block("invalid_connector", "Invalid connector name: {}".format(c))
     try:
-        validate_project_dir(project_dir)
+        validate_project_dir(project_dir, home_dir=home_dir, remotes_override=remotes_override)
         _check_ext_airgap(project_dir=project_dir)
     except GeminiAppPolicyError as exc:
         return _early_block(exc.code, exc.message)
@@ -2932,6 +2949,9 @@ def run_gemini_app_agent(
                 tid,
                 mounts_root=mounts_root,
                 manifests_root=manifests_root,
+                home_dir=home_dir,
+                remotes_override=remotes_override,
+                env=env,
             )
         except GeminiAppPolicyError as exc:
             rcpt = _mva_base_receipt(
