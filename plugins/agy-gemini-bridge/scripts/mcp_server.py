@@ -1053,7 +1053,8 @@ class _PolicyTomlParser:
 
     def _dt_value(self, token: str) -> Any:
         try:
-            if len(token) == 10:
+            token = re.sub(r"\.([0-9]+)(?=[Zz+-]|$)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), token)
+            if len(token) == 10 and token[4] == "-":
                 return datetime.date.fromisoformat(token)
             if "-" not in token:
                 return datetime.time.fromisoformat(token)

@@ -1807,5 +1807,75 @@ class TestPR98Round3ReviewFixes(PR3BaseTest):
                 self.assertTrue(fb_pol["policy_unreadable"])
 
 
+class TestPR98Round4ReviewFixes(PR3BaseTest):
+    def test_toml_fallback_local_times_with_fractional_seconds_not_dates(self) -> None:
+        import datetime
+        import tomllib
+
+        text = (
+            "airgap = false\n"
+            "t_ten_chars = 12:00:00.1\n"
+            "t_short_frac = 07:08:09.25\n"
+            "local_d = 2026-12-31\n"
+        )
+        fb = mcp._PolicyTomlParser(text).parse()
+        std = tomllib.loads(text)
+        self.assertEqual(fb, std)
+        self.assertIs(type(fb["t_ten_chars"]), datetime.time)
+        self.assertEqual(fb["t_ten_chars"], datetime.time(12, 0, 0, 100000))
+        self.assertEqual(fb["t_short_frac"], datetime.time(7, 8, 9, 250000))
+        self.assertIs(type(fb["local_d"]), datetime.date)
+
+        pol_dir = self.tmp / "proj_local_time"
+        pol_dir.mkdir(parents=True, exist_ok=True)
+        (pol_dir / ".agy-bridge-policy.toml").write_text(text, encoding="utf-8")
+        with mock.patch.dict(sys.modules, {"tomllib": None, "tomli": None}):
+            pol = mcp._read_ga_project_policy(pol_dir)
+        self.assertEqual(pol, {"airgap": False, "policy_unreadable": False, "present": True})
+
+    def test_toml_fallback_normalizes_fractional_seconds_to_six_digits(self) -> None:
+        import datetime
+
+        text = (
+            "airgap = false\n"
+            "dt_z = 2026-12-31T12:00:00.1234Z\n"
+            "dt_off = 2026-12-31T12:00:00.1234+05:30\n"
+            "dt_trunc = 2026-12-31T12:00:00.1234569Z\n"
+            "t_frac = 12:00:00.1234\n"
+            "t_trunc = 12:00:00.9999999\n"
+        )
+        real_dt_fromiso = datetime.datetime.fromisoformat
+        real_t_fromiso = datetime.time.fromisoformat
+
+        def strict_dt_fromiso(value: str) -> datetime.datetime:
+            frac = value.split(".", 1)[1] if "." in value else ""
+            frac_digits = frac.split("+", 1)[0].split("-", 1)[0]
+            if frac and len(frac_digits) not in (3, 6):
+                raise ValueError(f"Python 3.10 incompatible fraction: {value}")
+            return real_dt_fromiso(value)
+
+        def strict_t_fromiso(value: str) -> datetime.time:
+            frac = value.split(".", 1)[1] if "." in value else ""
+            if frac and len(frac) not in (3, 6):
+                raise ValueError(f"Python 3.10 incompatible fraction: {value}")
+            return real_t_fromiso(value)
+
+        dt_shim = type("DtShim", (), {"fromisoformat": staticmethod(strict_dt_fromiso)})
+        t_shim = type("TimeShim", (), {"fromisoformat": staticmethod(strict_t_fromiso)})
+        dt_mod_shim = type("DatetimeModShim", (), {
+            "date": datetime.date, "time": t_shim, "datetime": dt_shim, "timezone": datetime.timezone,
+        })()
+        with mock.patch.object(mcp, "datetime", dt_mod_shim):
+            fb = mcp._PolicyTomlParser(text).parse()
+
+        self.assertEqual(fb["dt_z"], datetime.datetime(2026, 12, 31, 12, 0, 0, 123400, tzinfo=datetime.timezone.utc))
+        self.assertEqual(fb["dt_z"].microsecond, 123400)
+        self.assertEqual(fb["dt_off"].microsecond, 123400)
+        self.assertEqual(fb["dt_off"].utcoffset(), datetime.timedelta(hours=5, minutes=30))
+        self.assertEqual(fb["dt_trunc"].microsecond, 123456)
+        self.assertEqual(fb["t_frac"], datetime.time(12, 0, 0, 123400))
+        self.assertEqual(fb["t_trunc"].microsecond, 999999)
+
+
 if __name__ == "__main__":
     unittest.main()
