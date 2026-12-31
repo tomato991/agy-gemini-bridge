@@ -65,8 +65,14 @@ Safety, silent-operation, and honesty guarantees:
 - **Zero cross-backend fallback:** native `Gemini.app` media commands never fall back to `gflow-cli` (the separate 4K/layers/Veo path), and `gflow-cli` paths never silently switch to native `Gemini.app`.
 - **Receipt states and no auto-retry:** receipts report `DRY_RUN`, `SUBMITTED`, `RENDERED`, `EXPORTED`, `MAYBE_SENT`, `FAILED`, `BLOCKED`, or `UNKNOWN`, always with `auto_retried: false`. `local_artifact_path` stays `null` until a downloaded file has actually been read and its SHA-256 verified; uncertain sends are never blindly retried.
 - **Window and menu hardening:** only `AXStandardWindow` windows are accepted, blocking modal dialogs fail closed, and menu actions require an `openMenus == 0` gate. Navigation uses composer-based signatures and tolerates SwiftUI `-25205`/`-25200` AX errors only after verifying arrival at the target view.
-- **Agent mention and mount guards:** prompts containing `@` or full-width `＠` (checked after NFKC normalization) are rejected unless covered by an explicit `--connector` allowlist. Project context is a read-only sanitized snapshot placed inside the connected `mounts/` directory; `airgap` mode is hard-blocked. Receipts are locked (`0600`), written atomically, and correlated by nonce.
-- **Verification honesty:** `TESTED_GEMINI_APP_VERSIONS` remains `("1.153.4",)`, and `capabilities.json` entries are promoted only after live verification with receipts. Nothing here claims unverified live results or "unlimited" quotas.
+- **Agent mention and mount guards:** prompts containing `@` or full-width `＠` (checked after NFKC normalization) are rejected unless covered by an explicit `--connector` allowlist. The fail-closed `@` guard currently also rejects email-like strings (e.g. `user@domain.com`) when no `--connector` allowlist is passed (PR #101 follow-up). Project context is placed in a `0700`/`0400` read-only sanitized snapshot inside the connected `mounts/` directory, which is **not** an OS sandbox: `Gemini.app` retains access to folders granted in Settings. `agent` execution requires explicit `--submit` opt-in with `airgap` fail-closed (enabled `airgap` blocks execution). Receipts are locked (`0600`), written atomically, and correlated by nonce.
+- **Verification honesty:** there is no global version promotion: `TESTED_GEMINI_APP_VERSIONS` remains `("1.153.4",)` and `capabilities.json` stays unchanged. Per-feature live evidence on `Gemini.app` `1.159.5.1849`:
+  - `image --submit`: reached `SUBMITTED` (not `RENDERED` or `EXPORTED`).
+  - `video --format gif --aspect 16:9 --submit`: reached `RENDERED` (`local_artifact_path: null`).
+  - `video --format video --submit`: experimental / dry-run verified only (not yet live-submitted).
+  - `agent --submit`: reached `SUBMITTED` (`nonce_found: false`; unverified `rendered` is downgraded to `SUBMITTED` with `code: unverified_task_identity`).
+  - `before/after` `frontmost` samples do **not** prove zero transient focus changes.
+  - `capabilities.json` entries are promoted only after live verification with receipts. Nothing here claims unverified live results or "unlimited" quotas.
 
 ## Read-Only Stdio MCP Server (`gemini_readonly_mcp.py`)
 
