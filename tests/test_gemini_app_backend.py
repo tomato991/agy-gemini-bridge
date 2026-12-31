@@ -238,6 +238,40 @@ class TestGeminiAppBackend(unittest.TestCase):
         payload = json.loads("".join(call.args[0] for call in fake_out.write.call_args_list))
         self.assertEqual(payload["command"], "gemini-app check")
 
+    def test_snapshot_preview_honors_bridge_root(self) -> None:
+        import bridge  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("ok\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+
+            br = base / "custom-bridge"
+            args = bridge.build_parser().parse_args(
+                ["--bridge-root", str(br), "gemini-app", "snapshot-preview", "--dir", str(proj), "--task-id", "br-01"]
+            )
+            with mock.patch("sys.stdout") as fake_out:
+                rc = bridge.cmd_gemini_app(args)
+            self.assertEqual(rc, 0)
+            payload = json.loads("".join(call.args[0] for call in fake_out.write.call_args_list))
+            Path(payload["snapshot_dir"]).resolve().relative_to(br.resolve())
+            Path(payload["manifest_path"]).resolve().relative_to(br.resolve())
+
+    def test_default_vendor_dir_checks_user_base_and_dist_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vendor = base / "share" / "agy-gemini-bridge" / "integrations" / "geminidock"
+            vendor.mkdir(parents=True)
+            (vendor / "ax_helper.swift").write_text("// stub\n", encoding="utf-8")
+            with mock.patch.object(gab, "REPO_ROOT", base / "no_checkout"), \
+                 mock.patch("sysconfig.get_path", return_value=str(base / "no_prefix")), \
+                 mock.patch("site.USER_BASE", str(base)), \
+                 mock.patch("importlib.metadata.distribution", side_effect=FileNotFoundError("no dist")):
+                self.assertEqual(gab._default_vendor_dir(), vendor)
+
     def test_python38_ast_compile_clean(self) -> None:
         src = (REPO_ROOT / "gemini_app_backend.py").read_text(encoding="utf-8")
         compile(src, "gemini_app_backend.py", "exec")

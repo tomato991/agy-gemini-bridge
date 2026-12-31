@@ -370,7 +370,7 @@ def main(argv=None) -> int:
         "sidecar": ("swarm_sidecar", 1, True),
         "collab": ("collab_sessions", 2, False),
         "scheduled": ("agent_guard", 2, True),
-        "gemini-app": ("gemini_app_backend", 2, False),
+        "gemini-app": ("gemini_app_backend", 2, True),
     }
     if cmd in _RAW_CLI_MODS:
         import importlib, json

@@ -40,9 +40,26 @@ def _default_vendor_dir() -> Path:
     local = REPO_ROOT / "integrations" / "geminidock"
     if local.is_dir():
         return local
+    try:
+        import importlib.metadata as _im
+        dist = _im.distribution("agy-gemini-bridge")
+        for rec in dist.files or ():
+            if rec.parts[-2:] == ("geminidock", "ax_helper.swift"):
+                located = Path(dist.locate_file(rec)).parent
+                if located.is_dir():
+                    return located
+    except Exception:
+        pass
+    import site
+    candidates: List[str] = []
     data_root = sysconfig.get_path("data")
     if data_root:
-        installed = Path(data_root) / "share" / "agy-gemini-bridge" / "integrations" / "geminidock"
+        candidates.append(data_root)
+    user_base = getattr(site, "USER_BASE", None)
+    if user_base:
+        candidates.append(str(user_base))
+    for base in candidates:
+        installed = Path(base) / "share" / "agy-gemini-bridge" / "integrations" / "geminidock"
         if installed.is_dir():
             return installed
     return local
@@ -616,11 +633,14 @@ def _emit(payload: Dict[str, Any], rc: int = 0) -> int:
 
 def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="agy-bridge gemini-app")
+    parser.add_argument("--bridge-root", default=None)
     sub = parser.add_subparsers(dest="action", required=True)
     for name in ("check", "status", "pool-status"):
         p = sub.add_parser(name)
+        p.add_argument("--bridge-root", default=None)
         p.add_argument("--json", action="store_true", default=True)
     p_snap = sub.add_parser("snapshot-preview")
+    p_snap.add_argument("--bridge-root", default=None)
     p_snap.add_argument("--dir", required=True)
     p_snap.add_argument("--task-id", default="preview-{}".format(int(time.time())))
     p_snap.add_argument("--mounts-root", default=None)
@@ -628,21 +648,43 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_snap.add_argument("--json", action="store_true", default=True)
     for name in ("run", "followup", "prepare-pool", "pool-free"):
         p = sub.add_parser(name)
+        p.add_argument("--bridge-root", default=None)
         p.add_argument("--dir", required=False)
         p.add_argument("--allow-edit", action="store_true", default=False)
         p.add_argument("--json", action="store_true", default=True)
 
-    args = parser.parse_args(list(argv) if argv is not None else sys.argv[1:])
+    raw_args = list(argv) if argv is not None else sys.argv[1:]
+    # Accept --bridge-root either before or after the subcommand without clobbering.
+    top_br: Optional[str] = None
+    filtered: List[str] = []
+    idx = 0
+    while idx < len(raw_args):
+        tok = raw_args[idx]
+        if tok == "--bridge-root" and idx + 1 < len(raw_args):
+            top_br = raw_args[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--bridge-root="):
+            top_br = tok.split("=", 1)[1]
+            idx += 1
+            continue
+        filtered.append(tok)
+        idx += 1
+    args = parser.parse_args(filtered)
+    br_val = top_br or getattr(args, "bridge_root", None)
     if args.action in ("check", "status", "pool-status"):
         st = get_gemini_app_health()
         return _emit({"status": "OK", "command": "gemini-app " + args.action, "gemini_app": st}, 0)
     if args.action == "snapshot-preview":
+        br_path = Path(br_val).expanduser() if br_val else None
+        mounts_root = Path(args.mounts_root) if args.mounts_root else ((br_path / "gemini-app" / "mounts") if br_path else None)
+        manifests_root = Path(args.manifests_root) if args.manifests_root else ((br_path / "gemini-app" / "manifests") if br_path else None)
         try:
             res = build_sanitized_snapshot(
                 Path(args.dir),
                 args.task_id,
-                mounts_root=Path(args.mounts_root) if args.mounts_root else None,
-                manifests_root=Path(args.manifests_root) if args.manifests_root else None,
+                mounts_root=mounts_root,
+                manifests_root=manifests_root,
             )
             return _emit(res, 0)
         except GeminiAppPolicyError as exc:
