@@ -337,9 +337,9 @@ private func isAgentHome(in window: AXUIElement) -> Bool {
     if let pane = locatePanes(in: window).content,
        let composer = findComposer(in: pane) {
         let help = axHelp(composer).lowercased()
-        if help.contains("@")
-            || help.contains("\u{5173}\u{8054}\u{5e94}\u{7528}")
-            || help.contains("connected apps") {
+        if help.contains("\u{5173}\u{8054}\u{5e94}\u{7528}")
+            || help.contains("connected apps")
+            || help.contains("\u{8f93}\u{5165} @ \u{53ef}\u{6307}\u{5b9a}") {
             return true
         }
     }
@@ -776,6 +776,62 @@ private func findFilterMenuItem(
     return findFirst(in: window, maxDepth: 16, matching: predicate)
 }
 
+private func findOpenFilterMenu(
+    for app: NSRunningApplication,
+    window: AXUIElement,
+    button: AXUIElement
+) -> AXUIElement? {
+    let isMenuOrPopover: (AXUIElement) -> Bool = { element in
+        let role = axRole(element)
+        return role == "AXMenu" || role == "AXPopover"
+    }
+    if let menu = findFirst(in: button, maxDepth: 4, matching: isMenuOrPopover) {
+        return menu
+    }
+    let appElement = AXUIElementCreateApplication(app.processIdentifier)
+    for child in axChildren(appElement) where isMenuOrPopover(child) {
+        return child
+    }
+    if let windows = axCopy(appElement, kAXWindowsAttribute) as? [AXUIElement] {
+        for win in windows where !CFEqual(win, window) {
+            if isMenuOrPopover(win) { return win }
+            if let menu = findFirst(in: win, maxDepth: 4, matching: isMenuOrPopover) {
+                return menu
+            }
+        }
+    }
+    return findFirst(in: window, maxDepth: 16, matching: isMenuOrPopover)
+}
+
+private func dismissOpenFilterMenu(
+    for app: NSRunningApplication,
+    window: AXUIElement,
+    button: AXUIElement,
+    item: AXUIElement? = nil
+) {
+    let activeWindow = primaryWindow(for: app) ?? window
+    var candidateMenu: AXUIElement?
+    if let item, let parentRef = axCopy(item, kAXParentAttribute) {
+        let parent = parentRef as! AXUIElement
+        let role = axRole(parent)
+        if role == "AXMenu" || role == "AXPopover" {
+            candidateMenu = parent
+        }
+    }
+    if candidateMenu == nil {
+        candidateMenu = findOpenFilterMenu(for: app, window: activeWindow, button: button)
+    }
+    guard let menu = candidateMenu else { return }
+    if axActions(menu).contains(kAXCancelAction as String) {
+        if AXUIElementPerformAction(menu, kAXCancelAction as CFString) == .success {
+            return
+        }
+    }
+    guard frontmostAppInfo().pid == app.processIdentifier else { return }
+    guard findOpenFilterMenu(for: app, window: activeWindow, button: button) != nil else { return }
+    _ = postKeyToPID(app.processIdentifier, virtualKey: 53)
+}
+
 private func handleSidebarFilter(action: String) -> Never {
     let (app, window) = requireLiveWindow()
     guard let sidebar = locatePanes(in: window).sidebar else {
@@ -814,13 +870,14 @@ private func handleSidebarFilter(action: String) -> Never {
     let menuDeadline = Date().addingTimeInterval(0.8)
     while Date() < menuDeadline {
         Thread.sleep(forTimeInterval: 0.1)
-        if let found = findFilterMenuItem(for: app, window: window, button: filterButton, action: action) {
+        let activeWindow = primaryWindow(for: app) ?? window
+        if let found = findFilterMenuItem(for: app, window: activeWindow, button: filterButton, action: action) {
             menuItem = found
             break
         }
     }
     guard let targetItem = menuItem else {
-        _ = postKeyToPID(app.processIdentifier, virtualKey: 53)
+        dismissOpenFilterMenu(for: app, window: window, button: filterButton)
         emitJSON([
             "ok": false,
             "filter_label": previousLabel,
@@ -831,7 +888,7 @@ private func handleSidebarFilter(action: String) -> Never {
     }
     let pickStatus = safePress(targetItem)
     guard pickStatus == .success else {
-        _ = postKeyToPID(app.processIdentifier, virtualKey: 53)
+        dismissOpenFilterMenu(for: app, window: window, button: filterButton, item: targetItem)
         emitJSON([
             "ok": false,
             "filter_label": previousLabel,
@@ -845,7 +902,8 @@ private func handleSidebarFilter(action: String) -> Never {
     let verifyDeadline = Date().addingTimeInterval(1.0)
     while Date() < verifyDeadline {
         Thread.sleep(forTimeInterval: 0.1)
-        if let freshSidebar = locatePanes(in: window).sidebar,
+        if let freshWindow = primaryWindow(for: app),
+           let freshSidebar = locatePanes(in: freshWindow).sidebar,
            let freshButton = findSidebarFilterButton(in: freshSidebar) {
             let candidate = parseFilterLabel(from: axDesc(freshButton))
             afterLabel = candidate
@@ -1438,9 +1496,7 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
     }
 
     let frontAfter = frontmostAppInfo()
-    if generationFinished && !lastExtracted.isEmpty {
-        restoreRegularModeIfEnteredTemp()
-    }
+    restoreRegularModeIfEnteredTemp()
     let focusChanged = frontBefore.pid > 0 && frontAfter.pid > 0 && frontAfter.pid != frontBefore.pid
     if focusChanged {
         chatResponse(ok: false, status: "focus_changed", observedMode: observedMode, modelLabel: modelLabel, text: lastExtracted, tempChat: tempChat, frontBefore: frontBefore, frontAfter: frontAfter, error: "frontmost_changed_during_chat", exitCode: 1)
