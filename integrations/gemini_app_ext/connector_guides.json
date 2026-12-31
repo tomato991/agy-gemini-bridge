@@ -1,0 +1,560 @@
+{
+  "schema": "gemini_connector_guides/1",
+  "source": "capabilities.json",
+  "policy": "Human-in-the-loop only. Nothing in this catalog auto-enables a connector, pack, intent, or route.",
+  "auto_enable": false,
+  "guides": [
+    {
+      "id": "mcp.connector.autodesk",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "autodesk",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "setup_surface": "Gemini.app > Settings > Connected Apps (autodesk)",
+      "consent_required": true,
+      "security_notes": [
+        "Connects Autodesk account data and cloud projects to Gemini context.",
+        "OAuth scopes may expose design files and project metadata; grant only what is needed."
+      ],
+      "human_verification_steps": [
+        "Open Settings > Connected Apps manually and review requested Autodesk OAuth scopes.",
+        "Sign in with the intended Autodesk account and confirm the permission prompt in GUI.",
+        "Run `agy-bridge gemini-app mcp list --json` and verify autodesk state before use."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "mcp.connector.blender",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "blender",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "setup_surface": "Gemini.app > Settings > Connected Apps (blender)",
+      "consent_required": true,
+      "security_notes": [
+        "Bridges Gemini to a local or remote Blender MCP endpoint that can manipulate scenes.",
+        "Scene execution and Python operator calls can modify project files; keep human confirmation on."
+      ],
+      "human_verification_steps": [
+        "Confirm the Blender MCP server you intend to use is running locally and trusted.",
+        "Toggle blender on only in Settings > Connected Apps and review the GUI consent dialog.",
+        "Verify connector status via `agy-bridge gemini-app mcp list --json`."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "mcp.connector.calendar",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "calendar",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "setup_surface": "Gemini.app > Settings > Connected Apps (calendar)",
+      "consent_required": true,
+      "security_notes": [
+        "Exposes calendar events, attendees, and meeting locations.",
+        "Event creation or edits can send notifications to external attendees; review every write."
+      ],
+      "human_verification_steps": [
+        "Review requested calendar OAuth read/write scopes in Settings > Connected Apps.",
+        "Select only the specific calendars you want Gemini to access.",
+        "Confirm a test read in the UI before allowing any event write."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "mcp.connector.git",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "git",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "setup_surface": "Gemini.app > Settings > Connected Apps (git)",
+      "consent_required": true,
+      "security_notes": [
+        "Repository access can expose source code, commit history, and local branches.",
+        "Push, reset, or branch-mutating operations must never run without explicit human review."
+      ],
+      "human_verification_steps": [
+        "Open Settings > Connected Apps and review the git connector permissions.",
+        "Point it only at repositories you have approved for Gemini access.",
+        "Verify `git status` and recent commit history after a read-only test."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "mcp.connector.mail",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "mail",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "setup_surface": "Gemini.app > Settings > Connected Apps (mail)",
+      "consent_required": true,
+      "security_notes": [
+        "Mail access exposes private correspondence, contacts, and attachments.",
+        "Sending or deleting mail externally is irreversible; require per-action human approval."
+      ],
+      "human_verification_steps": [
+        "Inspect OAuth scopes in Settings > Connected Apps and prefer read-only scope if offered.",
+        "Verify the account identity on the provider consent screen.",
+        "Test with a single read-only query and confirm no unsolicited send occurs."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "mcp.connector.messages",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "messages",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "setup_surface": "Gemini.app > Settings > Connected Apps (messages)",
+      "consent_required": true,
+      "security_notes": [
+        "Messages contains private personal and contact communication.",
+        "Outbound messages to contacts must always be composed and confirmed by a human."
+      ],
+      "human_verification_steps": [
+        "Grant macOS Messages/Automation permission prompts manually in System Settings.",
+        "Confirm in Settings > Connected Apps that only messages is enabled.",
+        "Verify read access on a non-sensitive test conversation before broader use."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "mcp.connector.notes",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "notes",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "setup_surface": "Gemini.app > Settings > Connected Apps (notes)",
+      "consent_required": true,
+      "security_notes": [
+        "Notes may contain personal, credential, or confidential reference material.",
+        "Note edits or deletions can sync across iCloud devices; keep writes human-confirmed."
+      ],
+      "human_verification_steps": [
+        "Review macOS Notes automation permission dialogs manually.",
+        "Enable notes in Settings > Connected Apps only after reviewing scopes.",
+        "Check a known test note to confirm correct account and folder binding."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "mcp.connector.obsidian",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "obsidian",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "setup_surface": "Gemini.app > Settings > Connected Apps (obsidian)",
+      "consent_required": true,
+      "security_notes": [
+        "Obsidian vaults are local folders of markdown files that may contain sensitive notes.",
+        "Write or rename operations can break links or overwrite vault files."
+      ],
+      "human_verification_steps": [
+        "Confirm the exact vault path in Settings > Connected Apps.",
+        "Check folder access permission prompts in macOS System Settings.",
+        "Verify read-only listing of vault notes before permitting any edit."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "mcp.connector.reminders",
+      "layer": 3,
+      "kind": "mcp_connector",
+      "target": "reminders",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "setup_surface": "Gemini.app > Settings > Connected Apps (reminders)",
+      "consent_required": true,
+      "security_notes": [
+        "Reminders exposes personal tasks, deadlines, and shared list membership.",
+        "Adding or completing reminders alters synced personal state."
+      ],
+      "human_verification_steps": [
+        "Approve Reminders access in the macOS privacy prompt yourself.",
+        "Toggle reminders on in Settings > Connected Apps after reviewing scopes.",
+        "Confirm list visibility and run a read-only check first."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "mcp.pack.travel_planning_booking",
+      "layer": 3,
+      "kind": "google_pack",
+      "target": "travel_planning_booking",
+      "status": "SCHEMA_ONLY",
+      "setup_surface": "Gemini.app > Customize view (Google pack: travel_planning_booking)",
+      "consent_required": true,
+      "security_notes": [
+        "Pack schema is observed only; booking actions can incur real monetary cost.",
+        "May request Google account travel, hotel, or payment profile details."
+      ],
+      "human_verification_steps": [
+        "Open Gemini.app Customize view manually and inspect the travel_planning_booking pack.",
+        "Read individual connector permissions inside the pack before enabling any item.",
+        "Never let an agent complete a booking without live human payment confirmation."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "mcp.pack.business",
+      "layer": 3,
+      "kind": "google_pack",
+      "target": "business",
+      "status": "SCHEMA_ONLY",
+      "setup_surface": "Gemini.app > Customize view (Google pack: business)",
+      "consent_required": true,
+      "security_notes": [
+        "Business pack bundles Workspace/business tools whose scopes are not yet verified.",
+        "Enabling a whole pack can grant broader Drive, Sheets, or Admin access than intended."
+      ],
+      "human_verification_steps": [
+        "Inspect each sub-connector inside Customize view rather than enabling the pack blindly.",
+        "Review Google OAuth scope screens and reject admin-wide scopes unless required.",
+        "Record which sub-connectors were enabled and verify via read-only probes."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "mcp.pack.personal_productivity",
+      "layer": 3,
+      "kind": "google_pack",
+      "target": "personal_productivity",
+      "status": "SCHEMA_ONLY",
+      "setup_surface": "Gemini.app > Customize view (Google pack: personal_productivity)",
+      "consent_required": true,
+      "security_notes": [
+        "Personal productivity pack combines personal Google data sources under one bundle.",
+        "Scope creep risk: enabling the pack may expose mail, tasks, drive, or notes together."
+      ],
+      "human_verification_steps": [
+        "Open Customize view and expand personal_productivity to inspect member connectors.",
+        "Enable only individual needed connectors and review each OAuth consent screen.",
+        "Confirm no bulk personal data export occurs during initial sync."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "mcp.inbound.pilot",
+      "layer": 3,
+      "kind": "reverse_mcp",
+      "target": "start_mcp_server",
+      "status": "GUI_CONFIRM_REQUIRED",
+      "setup_surface": "Gemini.app > Settings > Connected Apps (register custom stdio MCP server)",
+      "consent_required": true,
+      "security_notes": [
+        "Registers a local stdio MCP server that Gemini.app launches with user privileges.",
+        "Pilot toolset must stay minimal and read-only (ping, get_capabilities, read_public_receipt) with no shell and no push.",
+        "Requires human_approval and no_shell_no_push per capabilities registry."
+      ],
+      "human_verification_steps": [
+        "Audit the exact server script path and command arguments before registration.",
+        "Confirm the GUI approval prompt for start_mcp_server in Settings > Connected Apps.",
+        "Verify only the three pilot read-only tools are listed and test with a local receipt read."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "intent.ask",
+      "layer": 1,
+      "kind": "app_intent",
+      "target": "AskGeminiIntent",
+      "intent_name": "AskGeminiIntent",
+      "status": "SCHEMA_ONLY",
+      "setup_surface": "macOS Shortcuts.app (AppIntent: AskGeminiIntent)",
+      "consent_required": true,
+      "security_notes": [
+        "System navigation launcher only; schema exposes no prompt parameter.",
+        "Do not pass untrusted text expecting AskGeminiIntent to ingest a prompt argument."
+      ],
+      "human_verification_steps": [
+        "Open Shortcuts.app and add AskGeminiIntent manually to inspect its parameters.",
+        "Run the shortcut by hand and confirm Gemini opens in the expected view."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "intent.attention",
+      "layer": 1,
+      "kind": "app_intent",
+      "target": "ConversationsNeedingAttentionIntent",
+      "intent_name": "ConversationsNeedingAttentionIntent",
+      "status": "SCHEMA_ONLY",
+      "setup_surface": "macOS Shortcuts.app (AppIntent: ConversationsNeedingAttentionIntent)",
+      "consent_required": true,
+      "security_notes": [
+        "Navigates to conversations needing attention; may switch app focus when invoked.",
+        "Shortcut automations should not chain unreviewed follow-up actions."
+      ],
+      "human_verification_steps": [
+        "Inspect ConversationsNeedingAttentionIntent in Shortcuts.app manually.",
+        "Run once with Gemini open to verify only the attention list view opens."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "intent.open_conv",
+      "layer": 1,
+      "kind": "app_intent",
+      "target": "OpenConversationIntent(target)",
+      "intent_name": "OpenConversationIntent",
+      "status": "SCHEMA_ONLY",
+      "setup_surface": "macOS Shortcuts.app (AppIntent: OpenConversationIntent(target))",
+      "consent_required": true,
+      "security_notes": [
+        "Opens a specific conversation target which may contain sensitive task context.",
+        "Target parameter handling is schema-only and not live-verified."
+      ],
+      "human_verification_steps": [
+        "Select OpenConversationIntent in Shortcuts.app and inspect its target parameter.",
+        "Supply a non-sensitive conversation target manually and verify the opened thread."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "tool.desktop_computer_use_agent.request_take_control",
+      "layer": 5,
+      "kind": "first_party_tool",
+      "target": "request_take_control",
+      "status": "BLOCKED",
+      "setup_surface": "Human-only handoff on Virtual Display (never automated)",
+      "consent_required": true,
+      "security_notes": [
+        "Involves credentials, passwords, 2FA, or one-time codes that must stay human-entered.",
+        "Automation must never capture, type, or store the user's secret input."
+      ],
+      "human_verification_steps": [
+        "Pause automation immediately and let the human take control of the Virtual Display.",
+        "Resume only after the human explicitly confirms handoff completion."
+      ],
+      "blocked_reason": "Human handoff required for sign-in, password, 2FA, or one-time secrets; agent automation is blocked.",
+      "auto_enable": false
+    },
+    {
+      "id": "blocked.antigravity_switch",
+      "layer": 5,
+      "kind": "blocked",
+      "target": "codeModeSwitcherButton / Shift+Cmd+A",
+      "status": "BLOCKED",
+      "setup_surface": "None (forbidden control; audit-only metadata)",
+      "consent_required": true,
+      "security_notes": [
+        "Switches to private Antigravity protocol/mode with unreviewed capabilities.",
+        "Clicking or sending its shortcut can bypass intended task mode boundaries."
+      ],
+      "human_verification_steps": [
+        "Do not click codeModeSwitcherButton or send Shift+Cmd+A.",
+        "Confirm mode-status remains in ask or approved assign mode."
+      ],
+      "blocked_reason": "Private Antigravity protocol switching; explicitly forbidden to automate.",
+      "auto_enable": false
+    },
+    {
+      "id": "blocked.screen_share",
+      "layer": 5,
+      "kind": "blocked",
+      "target": "screen_share_button",
+      "status": "BLOCKED",
+      "setup_surface": "None (forbidden control; audit-only metadata)",
+      "consent_required": true,
+      "security_notes": [
+        "Live desktop screen capture can leak unrelated windows, credentials, and notifications.",
+        "L4 route_executor refuses screen-share features fail-closed."
+      ],
+      "human_verification_steps": [
+        "Never invoke screen_share_button via AX or shortcuts.",
+        "Use local offline screenshot review by a human instead if needed."
+      ],
+      "blocked_reason": "Live desktop screen capture privacy risk; do not automate.",
+      "auto_enable": false
+    },
+    {
+      "id": "blocked.mic_voice",
+      "layer": 5,
+      "kind": "blocked",
+      "target": "mic_button / stc_button",
+      "status": "BLOCKED",
+      "setup_surface": "None (forbidden control; audit-only metadata)",
+      "consent_required": true,
+      "security_notes": [
+        "Live microphone capture and hotword listening create ambient audio privacy risk.",
+        "Background audio recording can capture bystanders without consent."
+      ],
+      "human_verification_steps": [
+        "Never press mic_button or stc_button programmatically.",
+        "Check macOS Control Center microphone indicator remains inactive."
+      ],
+      "blocked_reason": "Live audio input and hotword privacy risk; do not automate.",
+      "auto_enable": false
+    },
+    {
+      "id": "blocked.route.test_terminal",
+      "layer": 5,
+      "kind": "blocked",
+      "target": "gemini://test-terminal",
+      "status": "BLOCKED",
+      "setup_surface": "None (forbidden URL route; audit-only metadata)",
+      "consent_required": true,
+      "security_notes": [
+        "Internal debug terminal route may expose developer tooling or arbitrary execution hooks.",
+        "Must never be opened via open(1), AppleScript, or URL scheme handlers by agents."
+      ],
+      "human_verification_steps": [
+        "Do not open gemini://test-terminal from automation.",
+        "Audit only its static presence in capabilities.json."
+      ],
+      "blocked_reason": "Internal debug route; audit-only and forbidden to invoke.",
+      "auto_enable": false
+    },
+    {
+      "id": "blocked.route.view_logs",
+      "layer": 5,
+      "kind": "blocked",
+      "target": "gemini://view-logs",
+      "status": "BLOCKED",
+      "setup_surface": "None (forbidden URL route; audit-only metadata)",
+      "consent_required": true,
+      "security_notes": [
+        "Diagnostic logs can contain tokens, account identifiers, or private prompt metadata.",
+        "Automated log viewing or scraping risks leaking sensitive diagnostics."
+      ],
+      "human_verification_steps": [
+        "Do not open gemini://view-logs via automation.",
+        "Only a human inspecting app diagnostics locally should view logs."
+      ],
+      "blocked_reason": "Internal diagnostic route; audit-only and forbidden to invoke.",
+      "auto_enable": false
+    },
+    {
+      "id": "blocked.route.private_media",
+      "layer": 5,
+      "kind": "blocked",
+      "target": "gemini://app/media/*",
+      "status": "BLOCKED",
+      "setup_surface": "None (forbidden URL namespace; audit-only metadata)",
+      "consent_required": true,
+      "security_notes": [
+        "Covers internal media, virtual-display, and CUA screenshot routes.",
+        "Direct invocation could expose virtual display buffers or internal media state."
+      ],
+      "human_verification_steps": [
+        "Do not open gemini://app/media, app-icon, cua-screenshot, or virtual-display URLs via agents.",
+        "Use only reviewed public view routes with explicit focus opt-in when appropriate."
+      ],
+      "blocked_reason": "Internal media and virtual-display routes; audit-only and forbidden to invoke.",
+      "auto_enable": false
+    },
+    {
+      "id": "blocked.route.auth_complete",
+      "layer": 5,
+      "kind": "blocked",
+      "target": "googlegemini://auth-complete",
+      "status": "BLOCKED",
+      "setup_surface": "None (forbidden OAuth callback route; audit-only metadata)",
+      "consent_required": true,
+      "security_notes": [
+        "Directly opening auth-complete can spoof or confuse OAuth callback completion.",
+        "Forged callback invocation risks session or account linking corruption."
+      ],
+      "human_verification_steps": [
+        "Never call googlegemini://auth-complete or gemini://auth-complete directly.",
+        "Let the OS handle the real OAuth redirect from the browser sign-in flow only."
+      ],
+      "blocked_reason": "OAuth callback route; never invoke directly.",
+      "auto_enable": false
+    },
+    {
+      "id": "route.settings.computer-use",
+      "layer": 5,
+      "kind": "internal_url",
+      "target": "gemini://settings/computer-use",
+      "status": "UNKNOWN",
+      "setup_surface": "Gemini.app Settings UI (manual navigation only)",
+      "consent_required": true,
+      "security_notes": [
+        "Computer-use settings govern high-impact screen and input control features.",
+        "External URL open behavior is unverified; blind opening could toggle or focus risky settings."
+      ],
+      "human_verification_steps": [
+        "Open Gemini.app Settings manually via Cmd+, and navigate to Computer Use.",
+        "Verify the observed setting state on screen before and after any human change."
+      ],
+      "blocked_reason": "Status UNKNOWN and audit-only: external open of internal settings URL is unverified; execution refused by L4.",
+      "auto_enable": false
+    },
+    {
+      "id": "route.settings.notifications",
+      "layer": 5,
+      "kind": "internal_url",
+      "target": "gemini://settings/notifications",
+      "status": "UNKNOWN",
+      "setup_surface": "Gemini.app Settings UI (manual navigation only)",
+      "consent_required": true,
+      "security_notes": [
+        "Notification settings affect system-level alerts and banner contents.",
+        "External URL open behavior is unverified (audit-only)."
+      ],
+      "human_verification_steps": [
+        "Open Settings manually with Cmd+, and select Notifications in the GUI.",
+        "Confirm changes in System Settings > Notifications if redirected there."
+      ],
+      "blocked_reason": "Status UNKNOWN and audit-only: external open of internal settings URL is unverified; execution refused by L4.",
+      "auto_enable": false
+    },
+    {
+      "id": "route.settings.open-source-licenses",
+      "layer": 5,
+      "kind": "internal_url",
+      "target": "gemini://settings/open-source-licenses",
+      "status": "UNKNOWN",
+      "setup_surface": "Gemini.app Settings UI (manual navigation only)",
+      "consent_required": true,
+      "security_notes": [
+        "Read-only license listing, but external deep-link routing remains unverified.",
+        "Opening unverified gemini:// URLs can activate the app unexpectedly."
+      ],
+      "human_verification_steps": [
+        "Open Settings manually with Cmd+, and select Open Source Licenses.",
+        "Confirm the license pane renders inside the app."
+      ],
+      "blocked_reason": "Status UNKNOWN and audit-only: external open of internal settings URL is unverified; execution refused by L4.",
+      "auto_enable": false
+    },
+    {
+      "id": "route.settings.speak-to-window",
+      "layer": 5,
+      "kind": "internal_url",
+      "target": "gemini://settings/speak-to-window",
+      "status": "UNKNOWN",
+      "setup_surface": "Gemini.app Settings UI (manual navigation only)",
+      "consent_required": true,
+      "security_notes": [
+        "Speak-to-window relates to voice or window narration features and microphone use.",
+        "Unverified deep link must not be used to bypass consent around audio features."
+      ],
+      "human_verification_steps": [
+        "Navigate to Settings > Speak to Window manually in Gemini.app.",
+        "Check microphone permissions in macOS System Settings before enabling."
+      ],
+      "blocked_reason": "Status UNKNOWN and audit-only: external open of internal settings URL is unverified; execution refused by L4.",
+      "auto_enable": false
+    },
+    {
+      "id": "route.settings.tasks",
+      "layer": 5,
+      "kind": "internal_url",
+      "target": "gemini://settings/tasks",
+      "status": "UNKNOWN",
+      "setup_surface": "Gemini.app Settings UI (manual navigation only)",
+      "consent_required": true,
+      "security_notes": [
+        "Task settings can control scheduled or background agent behavior.",
+        "Unverified deep link could alter user expectations about task automation state."
+      ],
+      "human_verification_steps": [
+        "Open Settings manually with Cmd+, and inspect Tasks settings on screen.",
+        "Review any enabled scheduled tasks with the human owner before leaving Settings."
+      ],
+      "blocked_reason": "Status UNKNOWN and audit-only: external open of internal settings URL is unverified; execution refused by L4.",
+      "auto_enable": false
+    }
+  ]
+}

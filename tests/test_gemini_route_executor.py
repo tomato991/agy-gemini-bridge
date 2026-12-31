@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""Behavior tests for L4 route_executor and L3/L5/intent connector_guides SSOT."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EXT_DIR = REPO_ROOT / "integrations" / "gemini_app_ext"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from integrations.gemini_app_ext import route_executor  # noqa: E402
+
+
+def _completed(argv, returncode=0, stdout="", stderr=""):
+    return subprocess.CompletedProcess(list(argv), returncode, stdout=stdout, stderr=stderr)
+
+
+class RouteExecutorDryRunTests(unittest.TestCase):
+    def setUp(self):
+        self.env_patcher = mock.patch.dict(os.environ, {}, clear=True)
+        self.env_patcher.start()
+        self.addCleanup(self.env_patcher.stop)
+
+    def test_image_defaults_to_gflow_cli_dry_run(self):
+        with mock.patch("subprocess.run") as run_mock:
+            res = route_executor.execute_route("image", prompt="a red cube", execute=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["owner"], "gflow-cli")
+        self.assertTrue(res["dry_run"])
+        self.assertFalse(res["executed"])
+        self.assertIsInstance(res["argv"], list)
+        self.assertTrue(all(isinstance(x, str) for x in res["argv"]))
+        self.assertEqual(Path(res["argv"][0]).name, "gflow")
+        self.assertIn("a red cube", res["argv"])
+        run_mock.assert_not_called()
+
+    def test_deep_research_defaults_to_web_relay_dry_run(self):
+        with mock.patch("subprocess.run") as run_mock:
+            res = route_executor.execute_route("deep-research", prompt="compare models")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["owner"], "web_relay")
+        self.assertTrue(res["dry_run"])
+        self.assertFalse(res["executed"])
+        self.assertIsInstance(res["argv"], list)
+        self.assertEqual(Path(res["argv"][0]).name, "agy-bridge")
+        self.assertIn("deep_research", res["argv"])
+        run_mock.assert_not_called()
+
+    def test_gif_refused_gemini_app_owner_no_cross_exec(self):
+        for execute_flag in (False, True):
+            with self.subTest(execute=execute_flag):
+                with mock.patch("subprocess.run") as run_mock:
+                    res = route_executor.execute_route("gif", prompt="make a gif", execute=execute_flag)
+                self.assertFalse(res["ok"])
+                self.assertFalse(res["executed"])
+                self.assertEqual(res["owner"], "gemini-app")
+                self.assertTrue(res["code"])
+                self.assertTrue(res["refused"])
+                self.assertEqual(res["argv"], [])
+                run_mock.assert_not_called()
+
+    def test_screen_share_skip_blocked(self):
+        with mock.patch("subprocess.run") as run_mock:
+            res = route_executor.execute_route("screen-share", execute=True)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["executed"])
+        self.assertEqual(res["owner"], "SKIP")
+        self.assertIn("skip", res["code"])
+        self.assertEqual(res["argv"], [])
+        run_mock.assert_not_called()
+
+    def test_unknown_feature_blocked(self):
+        with mock.patch("subprocess.run") as run_mock:
+            res = route_executor.execute_route("unknown-xyz", execute=True)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["executed"])
+        self.assertEqual(res["owner"], "UNKNOWN")
+        self.assertIn("unknown", res["code"])
+        self.assertEqual(res["argv"], [])
+        run_mock.assert_not_called()
+
+    def test_blocked_owner_feature_refused(self):
+        with mock.patch("subprocess.run") as run_mock:
+            res = route_executor.execute_route("blocked", execute=True)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["owner"], "BLOCKED")
+        self.assertIn("blocked", res["code"])
+        run_mock.assert_not_called()
+
+    def test_explicit_binary_path_allowlist(self):
+        res = route_executor.plan_route("image", binary_path="/opt/tools/not-gflow")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "binary_path_rejected")
+        ok_res = route_executor.plan_route("image", binary_path="/opt/tools/gflow")
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(ok_res["argv"][0], "/opt/tools/gflow")
+
+
+class RouteExecutorExecTests(unittest.TestCase):
+    def setUp(self):
+        self.env_patcher = mock.patch.dict(os.environ, {}, clear=True)
+        self.env_patcher.start()
+        self.addCleanup(self.env_patcher.stop)
+
+    def test_exec_with_airgap_flag_fails_closed(self):
+        runner = mock.Mock()
+        res = route_executor.execute_route("deep-research", prompt="hi", execute=True, airgap=True, runner=runner)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["executed"])
+        self.assertIn("airgap", res["code"])
+        runner.assert_not_called()
+
+    def test_exec_with_airgap_env_fails_closed(self):
+        runner = mock.Mock()
+        with mock.patch.dict(os.environ, {"AGY_AIRGAP": "1"}, clear=False):
+            res = route_executor.execute_route("image", prompt="hi", execute=True, runner=runner)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["executed"])
+        self.assertIn("airgap", res["code"])
+        runner.assert_not_called()
+
+    def test_exec_invokes_runner_once_with_shell_false_no_fallback(self):
+        cases = (
+            ("image", "gflow"),
+            ("deep-research", "agy-bridge"),
+        )
+        for feature, bin_name in cases:
+            with self.subTest(feature=feature):
+                runner = mock.Mock(return_value=_completed([], 0, stdout="ok"))
+                res = route_executor.execute_route(
+                    feature,
+                    prompt="safe prompt",
+                    execute=True,
+                    runner=runner,
+                    which=lambda name: None,
+                )
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["executed"])
+                self.assertFalse(res["dry_run"])
+                self.assertEqual(runner.call_count, 1)
+                call_args, call_kwargs = runner.call_args
+                self.assertIsInstance(call_args[0], list)
+                self.assertEqual(call_args[0][0], bin_name)
+                self.assertIs(call_kwargs["shell"], False)
+                self.assertFalse(res["fallback"])
+                self.assertEqual(res["attempts"], 1)
+
+    def test_exec_failure_never_falls_back_to_other_channel(self):
+        runner = mock.Mock(return_value=_completed([], 1, stderr="boom"))
+        res = route_executor.execute_route(
+            "deep-research", prompt="q", execute=True, runner=runner, which=lambda name: None
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "exec_failed")
+        self.assertEqual(runner.call_count, 1)
+        self.assertFalse(res["fallback"])
+
+    def test_quota_signals_stop_cleanly_without_retry(self):
+        signals = ("429 Too Many Requests", "quota exceeded", "Rate Limit hit", "credits exhausted")
+        for text in signals:
+            with self.subTest(signal=text):
+                runner = mock.Mock(return_value=_completed([], 1, stderr=text))
+                res = route_executor.execute_route(
+                    "image", prompt="draw", execute=True, runner=runner, which=lambda name: None
+                )
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["code"], "quota_exhausted")
+                self.assertTrue(res["quota_limited"])
+                self.assertTrue(res["fail_closed"])
+                self.assertFalse(res["retried"])
+                self.assertFalse(res["fallback"])
+                self.assertEqual(res["attempts"], 1)
+                self.assertEqual(runner.call_count, 1)
+
+    def test_runner_oserror_fails_closed_without_retry(self):
+        runner = mock.Mock(side_effect=FileNotFoundError("no such binary"))
+        res = route_executor.execute_route("image", prompt="x", execute=True, runner=runner)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "exec_os_error")
+        self.assertEqual(runner.call_count, 1)
+
+
+class RouteExecutorCliTests(unittest.TestCase):
+    def setUp(self):
+        self.env_patcher = mock.patch.dict(os.environ, {}, clear=True)
+        self.env_patcher.start()
+        self.addCleanup(self.env_patcher.stop)
+
+    def _run_cli(self, argv):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = route_executor.main(argv)
+        return rc, buf.getvalue()
+
+    def test_cli_dry_run_json(self):
+        with mock.patch("subprocess.run") as run_mock:
+            rc, out = self._run_cli(["--feature", "image", "--prompt", "sunset", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["owner"], "gflow-cli")
+        self.assertTrue(data["dry_run"])
+        self.assertFalse(data["executed"])
+        run_mock.assert_not_called()
+
+    def test_cli_exec_json_with_mocked_subprocess(self):
+        fake = _completed(["x"], 0, stdout="done")
+        with mock.patch("shutil.which", return_value=None):
+            with mock.patch("subprocess.run", return_value=fake) as run_mock:
+                rc, out = self._run_cli(["--feature", "deep-research", "--prompt", "topic", "--exec", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["executed"])
+        self.assertFalse(data["dry_run"])
+        self.assertEqual(run_mock.call_count, 1)
+        self.assertIs(run_mock.call_args.kwargs["shell"], False)
+
+    def test_cli_airgap_exec_returns_nonzero_and_json_ok_false(self):
+        with mock.patch("subprocess.run") as run_mock:
+            rc, out = self._run_cli(["--feature", "image", "--exec", "--airgap", "--json"])
+        self.assertNotEqual(rc, 0)
+        data = json.loads(out)
+        self.assertFalse(data["ok"])
+        self.assertFalse(data["executed"])
+        self.assertIn("airgap", data["code"])
+        run_mock.assert_not_called()
+
+    def test_cli_refusal_returns_nonzero(self):
+        for feat in ("gif", "screen-share", "unknown-xyz"):
+            with self.subTest(feature=feat):
+                with mock.patch("subprocess.run") as run_mock:
+                    rc, out = self._run_cli(["--feature", feat, "--exec", "--json"])
+                self.assertEqual(rc, 1)
+                self.assertFalse(json.loads(out)["ok"])
+                run_mock.assert_not_called()
+
+
+class ConnectorGuidesSsotTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.caps = json.loads((EXT_DIR / "capabilities.json").read_text(encoding="utf-8"))
+        cls.doc = json.loads((EXT_DIR / "connector_guides.json").read_text(encoding="utf-8"))
+        cls.guides = cls.doc["guides"]
+        cls.by_id = {g["id"]: g for g in cls.guides}
+
+    def test_expected_entries_present_with_matching_status(self):
+        cap_entries = {c["id"]: c for c in self.caps["capabilities"]}
+        expected_ids = {
+            c["id"]
+            for c in self.caps["capabilities"]
+            if c.get("layer") in (3, 5) or c.get("kind") == "app_intent"
+        }
+        self.assertEqual(len(self.guides), len(self.by_id), "duplicate guide IDs")
+        self.assertEqual(set(self.by_id), expected_ids)
+        for gid in sorted(expected_ids):
+            with self.subTest(id=gid):
+                cap = cap_entries[gid]
+                guide = self.by_id[gid]
+                self.assertEqual(guide["status"], cap["status"])
+                self.assertIs(guide["auto_enable"], False)
+                self.assertTrue(guide["setup_surface"])
+                self.assertIsInstance(guide["consent_required"], bool)
+                self.assertTrue(guide["security_notes"])
+                self.assertIsInstance(guide["human_verification_steps"], list)
+                self.assertTrue(guide["human_verification_steps"])
+
+    def test_specific_counts_and_named_groups(self):
+        l3_ids = [c["id"] for c in self.caps["capabilities"] if c.get("layer") == 3]
+        self.assertEqual(len(l3_ids), 13)
+        for cid in l3_ids:
+            self.assertIn(cid, self.by_id)
+        self.assertIn("mcp.inbound.pilot", self.by_id)
+        self.assertEqual(len([g for g in self.guides if g.get("kind") == "google_pack"]), 3)
+        self.assertEqual(len([g for g in self.guides if g.get("kind") == "mcp_connector"]), 9)
+
+        intent_names = {g.get("intent_name") for g in self.guides if g.get("kind") == "app_intent"}
+        self.assertEqual(
+            intent_names,
+            {"AskGeminiIntent", "ConversationsNeedingAttentionIntent", "OpenConversationIntent"},
+        )
+
+        l5 = [c for c in self.caps["capabilities"] if c.get("layer") == 5]
+        unknown_l5 = [c["id"] for c in l5 if c["status"] == "UNKNOWN"]
+        blocked_l5 = [c["id"] for c in l5 if c["status"] == "BLOCKED"]
+        self.assertEqual(len(unknown_l5), 5)
+        self.assertEqual(len(blocked_l5), 8)
+        for gid in unknown_l5 + blocked_l5:
+            self.assertTrue(self.by_id[gid].get("blocked_reason"))
+            self.assertIs(self.by_id[gid]["auto_enable"], False)
+
+
+if __name__ == "__main__":
+    unittest.main()
